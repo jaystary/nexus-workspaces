@@ -1,0 +1,688 @@
+{{- /* Feature: WS1c */ -}}
+{{- /* SPEC.md section 5.2 and W7/W20/U8/U9/U19: default deny-all and explicit allow-list NetworkPolicies + CNI policy. */ -}}
+{{- $inst := .Values.installation -}}
+{{- $stream := .Values.stream -}}
+{{- if and (empty $inst) (empty $stream) -}}
+{{- $inst = (fromYaml (.Files.Get "defaults/installation.yaml")).installation -}}
+{{- $stream = (fromYaml (.Files.Get "defaults/stream.yaml")).stream -}}
+{{- end -}}
+{{- $ctx := dict "inst" $inst "stream" $stream "releaseService" .Release.Service -}}
+{{- $ns := include "boundary.namespace" $ctx -}}
+{{- $release := include "boundary.releaseName" $ctx -}}
+{{- $prefix := include "boundary.labelPrefix" $ctx -}}
+{{- $identityHost := include "boundary.identityHost" $ctx -}}
+{{- $gatewayNs := include "boundary.serviceNamespace" $inst.core.gateway.service -}}
+{{- $telemetryNs := include "boundary.serviceNamespace" $inst.core.telemetry.service -}}
+{{- $isAdmin := eq $stream.access "admin" -}}
+{{- $apiServerEgress := required "installation.host.apiServerEgress is required" $inst.host.apiServerEgress -}}
+{{- $cniKind := required "installation.host.cniPolicyKind is required" $inst.host.cniPolicyKind -}}
+{{- $apiServerCidrs := $inst.host.apiServerCidrs | default list -}}
+{{- if eq $apiServerEgress "cidrs" -}}
+{{- if eq (len $apiServerCidrs) 0 -}}
+{{- fail "installation.host.apiServerCidrs must be non-empty when host.apiServerEgress is cidrs" -}}
+{{- end -}}
+{{- else if eq $apiServerEgress "cniEntity" -}}
+{{- if gt (len $apiServerCidrs) 0 -}}
+{{- fail "installation.host.apiServerCidrs must be empty when host.apiServerEgress is cniEntity" -}}
+{{- end -}}
+{{- else -}}
+{{- fail (printf "unsupported installation.host.apiServerEgress %q" $apiServerEgress) -}}
+{{- end -}}
+{{- $hasIdentityService := not (empty $inst.identity.service) -}}
+{{- $hasIdentityPodSelector := not (empty $inst.identity.podSelector) -}}
+{{- $hasIdentityCidrs := gt (len ($inst.identity.egressCidrs | default list)) 0 -}}
+{{- if and (or $hasIdentityService $hasIdentityPodSelector) $hasIdentityCidrs -}}
+{{- fail "installation.identity must specify either service+podSelector or egressCidrs, not both" -}}
+{{- end -}}
+{{- if and (not $hasIdentityCidrs) (not (and $hasIdentityService $hasIdentityPodSelector)) -}}
+{{- fail "installation.identity must specify either service+podSelector or egressCidrs" -}}
+{{- end -}}
+{{- if and (ne $cniKind "CiliumNetworkPolicy") (ne $cniKind "CalicoNetworkPolicy") -}}
+{{- fail (printf "unsupported installation.host.cniPolicyKind %q (supported: CiliumNetworkPolicy, CalicoNetworkPolicy)" $cniKind) -}}
+{{- end -}}
+---
+# 0. Default deny-all ingress and egress for every pod in stream-<name>.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" $ctx | nindent 4 }}
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+---
+# 1. Workload pods <-> workload pods within the same Stream.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-workload-intra-stream
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" $ctx | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      vcluster.loft.sh/managed-by: {{ $release | quote }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              vcluster.loft.sh/managed-by: {{ $release | quote }}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              vcluster.loft.sh/managed-by: {{ $release | quote }}
+---
+# 2. Workload pods -> own control plane (API port 8443 TCP only, U19).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-workload-to-control-plane
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" $ctx | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      vcluster.loft.sh/managed-by: {{ $release | quote }}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: vcluster
+              release: {{ $release | quote }}
+            matchExpressions:
+              - key: vcluster.loft.sh/managed-by
+                operator: DoesNotExist
+      ports:
+        - protocol: TCP
+          port: 8443
+---
+# 3a. Control plane -> same-Stream workload pods (webhooks and aggregated APIs, U19).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-control-plane-to-workloads
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" $ctx | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: vcluster
+      release: {{ $release | quote }}
+    matchExpressions:
+      - key: vcluster.loft.sh/managed-by
+        operator: DoesNotExist
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              vcluster.loft.sh/managed-by: {{ $release | quote }}
+---
+# 3b. Workload pods <- own control plane (webhooks and aggregated APIs, U19).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-workload-from-control-plane
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" $ctx | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      vcluster.loft.sh/managed-by: {{ $release | quote }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: vcluster
+              release: {{ $release | quote }}
+            matchExpressions:
+              - key: vcluster.loft.sh/managed-by
+                operator: DoesNotExist
+---
+# 4a. Workload pods -> own host-side CoreDNS (port 1053 UDP/TCP only, U9, U19).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-workload-to-coredns
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" $ctx | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      vcluster.loft.sh/managed-by: {{ $release | quote }}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: coredns
+              app.kubernetes.io/instance: {{ $release | quote }}
+            matchExpressions:
+              - key: vcluster.loft.sh/managed-by
+                operator: DoesNotExist
+      ports:
+        - protocol: UDP
+          port: 1053
+        - protocol: TCP
+          port: 1053
+---
+# 4b. Host-side CoreDNS <- own workload pods (port 1053 UDP/TCP only, U9, U19).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-coredns-ingress
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" $ctx | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: coredns
+      app.kubernetes.io/instance: {{ $release | quote }}
+    matchExpressions:
+      - key: vcluster.loft.sh/managed-by
+        operator: DoesNotExist
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              vcluster.loft.sh/managed-by: {{ $release | quote }}
+      ports:
+        - protocol: UDP
+          port: 1053
+        - protocol: TCP
+          port: 1053
+---
+# 5. Host-side CoreDNS -> own control plane API port and host.dns (solely to resolve vc-<name>.stream-<name>.svc, U9).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-coredns-egress
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" $ctx | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: coredns
+      app.kubernetes.io/instance: {{ $release | quote }}
+    matchExpressions:
+      - key: vcluster.loft.sh/managed-by
+        operator: DoesNotExist
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: vcluster
+              release: {{ $release | quote }}
+            matchExpressions:
+              - key: vcluster.loft.sh/managed-by
+                operator: DoesNotExist
+      ports:
+        - protocol: TCP
+          port: 8443
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $inst.host.dns.namespace | quote }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $inst.host.dns.podSelector | nindent 14 }}
+      ports:
+        - protocol: UDP
+          port: {{ $inst.host.dns.port }}
+        - protocol: TCP
+          port: {{ $inst.host.dns.port }}
+---
+# 6-8. Workload pods -> core.gateway, core.telemetry, and core.kernel iff usesKernel: true (W20).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-workload-to-core
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" $ctx | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      vcluster.loft.sh/managed-by: {{ $release | quote }}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $gatewayNs | quote }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $inst.core.gateway.podSelector | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ $inst.core.gateway.port }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $telemetryNs | quote }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $inst.core.telemetry.podSelector | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ $inst.core.telemetry.port }}
+    {{- if $stream.usesKernel }}
+    {{- $kernelNs := include "boundary.serviceNamespace" $inst.core.kernel.service }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $kernelNs | quote }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $inst.core.kernel.podSelector | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ $inst.core.kernel.port }}
+    {{- end }}
+{{- range $offer := ($stream.offers | default list) }}
+---
+# 9a. Cross-Stream offer ingress narrowed to vcluster.loft.sh/namespace: {{ $offer.namespace }} (U3).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ printf "allow-offer-%s" $offer.service | quote }}
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" $ctx | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      vcluster.loft.sh/managed-by: {{ $release | quote }}
+      vcluster.loft.sh/namespace: {{ $offer.namespace | quote }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchExpressions:
+              - key: {{ printf "%s/stream" $prefix | quote }}
+                operator: Exists
+          podSelector:
+            matchExpressions:
+              - key: vcluster.loft.sh/managed-by
+                operator: Exists
+      ports:
+        - protocol: TCP
+          port: {{ $offer.port }}
+{{- end }}
+{{- if gt (len ($stream.reaches | default list)) 0 }}
+---
+# 9b. Cross-Stream reaches egress from workload pods to declared target Streams and ports.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-workload-reaches
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" $ctx | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      vcluster.loft.sh/managed-by: {{ $release | quote }}
+  policyTypes:
+    - Egress
+  egress:
+    {{- range $reach := $stream.reaches }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ printf "stream-%s" $reach.stream | quote }}
+          podSelector:
+            matchLabels:
+              vcluster.loft.sh/managed-by: {{ printf "vc-%s" $reach.stream | quote }}
+      ports:
+        - protocol: TCP
+          port: {{ $reach.port }}
+    {{- end }}
+{{- end }}
+---
+# 10a. Control plane -> identity service (service+podSelector XOR egressCidrs on identity.port).
+# Host DNS for control plane is NEVER opened here; it lives exclusively in the host.cniPolicyKind rule below (U8).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-control-plane-to-identity
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" $ctx | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: vcluster
+      release: {{ $release | quote }}
+    matchExpressions:
+      - key: vcluster.loft.sh/managed-by
+        operator: DoesNotExist
+  policyTypes:
+    - Egress
+  egress:
+    {{- if $hasIdentityService }}
+    {{- $identityNs := include "boundary.serviceNamespace" $inst.identity.service }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $identityNs | quote }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $inst.identity.podSelector | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ $inst.identity.port }}
+    {{- else }}
+    - to:
+        {{- range $cidr := $inst.identity.egressCidrs }}
+        - ipBlock:
+            cidr: {{ $cidr | quote }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ $inst.identity.port }}
+    {{- end }}
+{{- if eq $cniKind "CiliumNetworkPolicy" }}
+---
+# 10b/11. Control plane hostname-scoped DNS to host.dns (identity.issuer only) and optional kube-apiserver entity (U8).
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: allow-control-plane-cni-egress
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" $ctx | nindent 4 }}
+spec:
+  endpointSelector:
+    matchLabels:
+      app: vcluster
+      release: {{ $release | quote }}
+    matchExpressions:
+      - key: vcluster.loft.sh/managed-by
+        operator: DoesNotExist
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            "k8s:io.kubernetes.pod.namespace": {{ $inst.host.dns.namespace | quote }}
+            {{- range $k := keys $inst.host.dns.podSelector | sortAlpha }}
+            {{ printf "k8s:%s" $k | quote }}: {{ index $inst.host.dns.podSelector $k | quote }}
+            {{- end }}
+      toPorts:
+        - ports:
+            - port: {{ $inst.host.dns.port | toString | quote }}
+              protocol: UDP
+            - port: {{ $inst.host.dns.port | toString | quote }}
+              protocol: TCP
+          rules:
+            dns:
+              - matchName: {{ $identityHost | quote }}
+    {{- if eq $apiServerEgress "cniEntity" }}
+    - toEntities:
+        - kube-apiserver
+    {{- end }}
+{{- if and $isAdmin (eq $apiServerEgress "cniEntity") }}
+---
+# 11b. Snapshot jobs (access: admin) -> host API server via CNI entity selector (U8).
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: allow-snapshot-to-host-apiserver
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" $ctx | nindent 4 }}
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: control-plane-snapshot
+      app.kubernetes.io/instance: {{ $release | quote }}
+    matchExpressions:
+      - key: vcluster.loft.sh/managed-by
+        operator: DoesNotExist
+  egress:
+    - toEntities:
+        - kube-apiserver
+{{- end }}
+{{- else if eq $cniKind "CalicoNetworkPolicy" }}
+---
+# 10b/11. Control plane hostname-scoped DNS to host.dns (identity.issuer only) and optional host API server rule (U8).
+apiVersion: crd.projectcalico.org/v1
+kind: {{ $cniKind }}
+metadata:
+  name: allow-control-plane-cni-egress
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" $ctx | nindent 4 }}
+spec:
+  selector: {{ printf "app == 'vcluster' && release == '%s' && !has(vcluster.loft.sh/managed-by)" $release | quote }}
+  types:
+    - Egress
+  egress:
+    - action: Allow
+      protocol: UDP
+      destination:
+        namespaceSelector: {{ printf "kubernetes.io/metadata.name == '%s'" $inst.host.dns.namespace | quote }}
+        selector: {{ include "boundary.calicoSelector" $inst.host.dns.podSelector | quote }}
+        ports:
+          - {{ $inst.host.dns.port }}
+        domains:
+          - {{ $identityHost | quote }}
+    - action: Allow
+      protocol: TCP
+      destination:
+        namespaceSelector: {{ printf "kubernetes.io/metadata.name == '%s'" $inst.host.dns.namespace | quote }}
+        selector: {{ include "boundary.calicoSelector" $inst.host.dns.podSelector | quote }}
+        ports:
+          - {{ $inst.host.dns.port }}
+        domains:
+          - {{ $identityHost | quote }}
+    {{- if eq $apiServerEgress "cniEntity" }}
+    - action: Allow
+      protocol: TCP
+      destination:
+        services:
+          name: kubernetes
+          namespace: default
+    {{- end }}
+{{- if and $isAdmin (eq $apiServerEgress "cniEntity") }}
+---
+# 11b. Snapshot jobs (access: admin) -> host API server via CNI policy (U8).
+apiVersion: crd.projectcalico.org/v1
+kind: {{ $cniKind }}
+metadata:
+  name: allow-snapshot-to-host-apiserver
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" $ctx | nindent 4 }}
+spec:
+  selector: {{ printf "app.kubernetes.io/name == 'control-plane-snapshot' && app.kubernetes.io/instance == '%s' && !has(vcluster.loft.sh/managed-by)" $release | quote }}
+  types:
+    - Egress
+  egress:
+    - action: Allow
+      protocol: TCP
+      destination:
+        services:
+          name: kubernetes
+          namespace: default
+{{- end }}
+{{- end }}
+{{- if eq $apiServerEgress "cidrs" }}
+---
+# 11a. Control plane -> host API server via standard NetworkPolicy ipBlock rules (host.apiServerEgress: cidrs, U8).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-control-plane-to-host-apiserver
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" $ctx | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: vcluster
+      release: {{ $release | quote }}
+    matchExpressions:
+      - key: vcluster.loft.sh/managed-by
+        operator: DoesNotExist
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        {{- range $cidr := $apiServerCidrs }}
+        - ipBlock:
+            cidr: {{ $cidr | quote }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+{{- if $isAdmin }}
+---
+# 11b. Snapshot jobs (access: admin) -> host API server via standard NetworkPolicy ipBlock rules (U8).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-snapshot-to-host-apiserver
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" $ctx | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: control-plane-snapshot
+      app.kubernetes.io/instance: {{ $release | quote }}
+    matchExpressions:
+      - key: vcluster.loft.sh/managed-by
+        operator: DoesNotExist
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        {{- range $cidr := $apiServerCidrs }}
+        - ipBlock:
+            cidr: {{ $cidr | quote }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+{{- end }}
+{{- end }}
+{{- if $isAdmin }}
+---
+# 12. Snapshot jobs (access: admin) -> own control plane API port 8443 TCP (Vorschlag, SPEC.md section 5.2).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-snapshot-to-control-plane
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" $ctx | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: control-plane-snapshot
+      app.kubernetes.io/instance: {{ $release | quote }}
+    matchExpressions:
+      - key: vcluster.loft.sh/managed-by
+        operator: DoesNotExist
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: vcluster
+              release: {{ $release | quote }}
+            matchExpressions:
+              - key: vcluster.loft.sh/managed-by
+                operator: DoesNotExist
+      ports:
+        - protocol: TCP
+          port: 8443
+{{- end }}
+---
+# 13. Control plane ingress (API port 8443 TCP only, U19): own workloads, host-side CoreDNS,
+# admin snapshot jobs, delivery, controller, and entry Gateway data-plane pods.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-control-plane-ingress
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" $ctx | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: vcluster
+      release: {{ $release | quote }}
+    matchExpressions:
+      - key: vcluster.loft.sh/managed-by
+        operator: DoesNotExist
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              vcluster.loft.sh/managed-by: {{ $release | quote }}
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: coredns
+              app.kubernetes.io/instance: {{ $release | quote }}
+            matchExpressions:
+              - key: vcluster.loft.sh/managed-by
+                operator: DoesNotExist
+        {{- if $isAdmin }}
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: control-plane-snapshot
+              app.kubernetes.io/instance: {{ $release | quote }}
+            matchExpressions:
+              - key: vcluster.loft.sh/managed-by
+                operator: DoesNotExist
+        {{- end }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $inst.delivery.namespace | quote }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $inst.delivery.podSelector | nindent 14 }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $inst.controller.namespace | quote }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $inst.controller.podSelector | nindent 14 }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $inst.entry.dataPlaneNamespace | quote }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $inst.entry.podSelector | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 8443

@@ -1,0 +1,88 @@
+{{- /* Feature: WS1c */ -}}
+{{- /* SPEC.md section 5.1 and W23: three ResourceQuotas isolating control plane, workloads, and storage/objects. */ -}}
+{{- $inst := .Values.installation -}}
+{{- $stream := .Values.stream -}}
+{{- if and (empty $inst) (empty $stream) -}}
+{{- $inst = (fromYaml (.Files.Get "defaults/installation.yaml")).installation -}}
+{{- $stream = (fromYaml (.Files.Get "defaults/stream.yaml")).stream -}}
+{{- end -}}
+{{- $ctx := dict "inst" $inst "stream" $stream "releaseService" .Release.Service -}}
+{{- $ns := include "boundary.namespace" $ctx -}}
+{{- $sizeName := required "stream.size is required" $stream.size -}}
+{{- $size := index $inst.sizes $sizeName -}}
+{{- if not $size -}}
+{{- fail (printf "stream.size %q not found in installation.sizes" $sizeName) -}}
+{{- end -}}
+{{- $cp := $size.controlPlane -}}
+{{- $wl := $size.workloads -}}
+{{- $totalStorage := include "boundary.sumByteQuantities" (dict "a" $cp.storage "b" $wl.storage) -}}
+{{- $totalEphemeralStorage := include "boundary.sumByteQuantities" (dict "a" $cp.ephemeralStorage "b" $wl.ephemeralStorage) -}}
+{{- $totalClaims := add (int $wl.claims) 1 -}}
+---
+# Quota 1 (SPEC.md section 5.1): control plane, host-side CoreDNS, and snapshot jobs.
+# Kubernetes PriorityClass scope permits only cpu, memory, and pods; limits equal requests (Vorschlag);
+# pod cap 4 covers control plane, CoreDNS, CronJob, and PreSync Job.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: control-plane-quota
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" $ctx | nindent 4 }}
+spec:
+  scopeSelector:
+    matchExpressions:
+      - scopeName: PriorityClass
+        operator: In
+        values:
+          - workspace-control-plane
+  hard:
+    requests.cpu: {{ $cp.cpu | toString | quote }}
+    limits.cpu: {{ $cp.cpu | toString | quote }}
+    requests.memory: {{ $cp.memory | toString | quote }}
+    limits.memory: {{ $cp.memory | toString | quote }}
+    pods: "4"
+---
+# Quota 2 (SPEC.md section 5.1): synced workload pods (NotIn also matches pods without a PriorityClass).
+# Limits equal requests (Vorschlag).
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: workload-quota
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" $ctx | nindent 4 }}
+spec:
+  scopeSelector:
+    matchExpressions:
+      - scopeName: PriorityClass
+        operator: NotIn
+        values:
+          - workspace-control-plane
+  hard:
+    requests.cpu: {{ $wl.cpu | toString | quote }}
+    limits.cpu: {{ $wl.cpu | toString | quote }}
+    requests.memory: {{ $wl.memory | toString | quote }}
+    limits.memory: {{ $wl.memory | toString | quote }}
+    pods: {{ $wl.pods | toString | quote }}
+---
+# Quota 3 (SPEC.md section 5.1): unscoped persistent + ephemeral storage (control plane + workloads),
+# PVCs (+1 for control-plane SQLite PVC), Services/Secrets/ConfigMaps, and hard ban on LoadBalancer/NodePort.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: storage-objects-quota
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" $ctx | nindent 4 }}
+spec:
+  hard:
+    requests.storage: {{ $totalStorage | quote }}
+    requests.ephemeral-storage: {{ $totalEphemeralStorage | quote }}
+    limits.ephemeral-storage: {{ $totalEphemeralStorage | quote }}
+    persistentvolumeclaims: {{ $totalClaims | toString | quote }}
+    services: {{ $wl.objects | toString | quote }}
+    secrets: {{ $wl.objects | toString | quote }}
+    configmaps: {{ $wl.objects | toString | quote }}
+    services.loadbalancers: "0"
+    services.nodeports: "0"

@@ -1,0 +1,190 @@
+{{- /* Feature: WS1c */ -}}
+{{- /* SPEC.md sections 4.4 (item 3), 4.6, 5.2, 5.3, and U9/U10/U19: host-side CoreDNS without forwarder. */ -}}
+{{- $inst := .Values.installation -}}
+{{- $stream := .Values.stream -}}
+{{- if and (empty $inst) (empty $stream) -}}
+{{- $inst = (fromYaml (.Files.Get "defaults/installation.yaml")).installation -}}
+{{- $stream = (fromYaml (.Files.Get "defaults/stream.yaml")).stream -}}
+{{- end -}}
+{{- $ctx := dict "inst" $inst "stream" $stream "releaseService" .Release.Service -}}
+{{- $ns := include "boundary.namespace" $ctx -}}
+{{- $release := include "boundary.releaseName" $ctx -}}
+{{- $prefix := include "boundary.labelPrefix" $ctx -}}
+{{- $replicas := include "boundary.replicas" $ctx -}}
+{{- $ringKey := toString (required "stream.ring is required" $stream.ring) -}}
+{{- $ring := index $inst.rings $ringKey -}}
+{{- if not $ring -}}
+{{- fail (printf "stream.ring %q not found in installation.rings" $ringKey) -}}
+{{- end -}}
+{{- $corednsImage := required (printf "installation.rings[%s].images.coredns is required" $ringKey) $ring.images.coredns -}}
+{{- $corefile := `.:1053 {
+    errors
+    health {
+        lameduck 5s
+    }
+    ready
+    kubernetes cluster.local in-addr.arpa ip6.arpa {
+        kubeconfig /var/run/coredns/kubeconfig/config
+        pods insecure
+        fallthrough in-addr.arpa ip6.arpa
+        ttl 30
+    }
+    cache 30
+    loop
+    reload
+    loadbalance
+}
+` -}}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: coredns
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" $ctx | nindent 4 }}
+    app.kubernetes.io/name: coredns
+    app.kubernetes.io/instance: {{ $release | quote }}
+data:
+  Corefile: |
+{{ $corefile | indent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: coredns
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" $ctx | nindent 4 }}
+    app.kubernetes.io/name: coredns
+    app.kubernetes.io/instance: {{ $release | quote }}
+spec:
+  replicas: {{ $replicas }}
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: coredns
+      app.kubernetes.io/instance: {{ $release | quote }}
+  template:
+    metadata:
+      annotations:
+        checksum/corefile: {{ $corefile | sha256sum | quote }}
+      labels:
+        {{- include "boundary.commonLabels" $ctx | nindent 8 }}
+        app.kubernetes.io/name: coredns
+        app.kubernetes.io/instance: {{ $release | quote }}
+        {{ $prefix }}/task: betrieb
+    spec:
+      automountServiceAccountToken: false
+      priorityClassName: workspace-control-plane
+      nodeSelector:
+        {{- toYaml $inst.pools.controlPlane.nodeSelector | nindent 8 }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: coredns
+          image: {{ $corednsImage | quote }}
+          imagePullPolicy: IfNotPresent
+          args:
+            - -conf
+            - /etc/coredns/Corefile
+          ports:
+            - name: dns
+              containerPort: 1053
+              protocol: UDP
+            - name: dns-tcp
+              containerPort: 1053
+              protocol: TCP
+            - name: health
+              containerPort: 8080
+              protocol: TCP
+            - name: ready
+              containerPort: 8181
+              protocol: TCP
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          # Bounded container resources (Vorschlag) fitting inside control-plane quota.
+          resources:
+            requests:
+              cpu: 20m
+              memory: 64Mi
+              ephemeral-storage: 64Mi
+            limits:
+              cpu: 100m
+              memory: 128Mi
+              ephemeral-storage: 128Mi
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: health
+              scheme: HTTP
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: ready
+              scheme: HTTP
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          volumeMounts:
+            - name: config-volume
+              mountPath: /etc/coredns
+              readOnly: true
+            - name: kubeconfig
+              mountPath: /var/run/coredns/kubeconfig
+              readOnly: true
+      volumes:
+        - name: config-volume
+          configMap:
+            name: coredns
+            items:
+              - key: Corefile
+                path: Corefile
+        - name: kubeconfig
+          secret:
+            secretName: {{ printf "%s-coredns" $release | quote }}
+            defaultMode: 288
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ printf "kube-dns-x-kube-system-x-%s" $release | quote }}
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" $ctx | nindent 4 }}
+    app.kubernetes.io/name: coredns
+    app.kubernetes.io/instance: {{ $release | quote }}
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: coredns
+    app.kubernetes.io/instance: {{ $release | quote }}
+  ports:
+    - name: dns
+      port: 53
+      targetPort: 1053
+      protocol: UDP
+    - name: dns-tcp
+      port: 53
+      targetPort: 1053
+      protocol: TCP

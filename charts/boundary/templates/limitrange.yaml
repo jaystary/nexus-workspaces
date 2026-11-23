@@ -1,0 +1,29 @@
+{{- /* Feature: WS1c */ -}}
+{{- /* SPEC.md section 5.1: LimitRange supplying default container requests and limits (Vorschlag). */ -}}
+{{- $inst := .Values.installation -}}
+{{- $stream := .Values.stream -}}
+{{- if and (empty $inst) (empty $stream) -}}
+{{- $inst = (fromYaml (.Files.Get "defaults/installation.yaml")).installation -}}
+{{- $stream = (fromYaml (.Files.Get "defaults/stream.yaml")).stream -}}
+{{- end -}}
+{{- $ctx := dict "inst" $inst "stream" $stream "releaseService" .Release.Service -}}
+{{- $ns := include "boundary.namespace" $ctx -}}
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: workload-defaults
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" $ctx | nindent 4 }}
+spec:
+  limits:
+    - type: Container
+      # Default container requests and limits (Vorschlag) so pods omitting resources count against quota.
+      defaultRequest:
+        cpu: 100m
+        memory: 128Mi
+        ephemeral-storage: 256Mi
+      default:
+        cpu: 500m
+        memory: 512Mi
+        ephemeral-storage: 1Gi
