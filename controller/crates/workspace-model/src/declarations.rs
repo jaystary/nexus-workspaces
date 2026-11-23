@@ -551,6 +551,9 @@ impl<'a> ValidatorCtx<'a> {
         self.as_u64_range(val, &ptr, min, max)
     }
 
+    // shortcut: unsigned integer fields (`ring`, `pods`, `claims`, `objects`, `everyHours`,
+    // `keep`) are bounded to `u64::MAX` (strict-YAML integers are bounded to `i64::MAX`), which
+    // exceeds all practical Kubernetes object counts and ring numbers.
     fn as_u64_range(&mut self, val: &Value, pointer: &str, min: u64, max: u64) -> Option<u64> {
         let Some(num) = val.as_number() else {
             self.err_val(

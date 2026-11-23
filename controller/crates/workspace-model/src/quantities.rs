@@ -5,7 +5,6 @@
 //! All resource calculations use checked integer arithmetic (`u128`) with zero floating-point
 //! conversions so capacity sums never suffer precision drift or silent wrap-around.
 
-use core::cmp::Ordering;
 use core::fmt;
 
 use crate::domain::{validate_dns_label, validate_rfc1035_label};
@@ -16,10 +15,10 @@ use crate::{
 /// Maximum safe integer allowed by the Draft 2020-12 schemas for `modelTokensPerDay` (`2^53 - 1`).
 pub const MAX_SAFE_MODEL_TOKENS: u64 = 9_007_199_254_740_991;
 
-/// Sub-byte scaling factor (`10^9` nanobytes per byte) used for exact decimal byte quantities.
-const NANOBYTES_PER_BYTE: u128 = 1_000_000_000;
-
 /// Exact positive CPU quantity in integer millicores (`SPEC.md` §4.2, `installation.schema.json`).
+///
+/// `shortcut: CPU and byte quantities are bounded to u128 rather than arbitrary-precision
+/// decimals; widen only if an installation ever declares quantities above 2^128.`
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct CpuMillicores(u128);
 
@@ -116,52 +115,31 @@ impl fmt::Display for CpuMillicores {
     }
 }
 
-/// Exact non-negative byte quantity with nanobyte (`10^-9` byte) fractional precision.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct ExactBytes {
-    whole: u128,
-    nano: u64,
-    /// Set when an input carried non-zero fractional digits beyond `10^-9` bytes.
-    has_sub_nano_remainder: bool,
-}
+/// Exact non-negative byte quantity in whole bytes, rounding fractional inputs up to the next
+/// whole byte to match Kubernetes `resource.Quantity.Value()` quota accounting.
+///
+/// `shortcut: Byte quantities are bounded to u128 whole bytes rather than arbitrary-precision
+/// decimals; widen only if an installation ever declares quantities above 2^128 bytes.`
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct ExactBytes(u128);
 
 impl ExactBytes {
     /// Zero bytes (identity element for capacity summation).
-    pub const ZERO: Self = Self {
-        whole: 0,
-        nano: 0,
-        has_sub_nano_remainder: false,
-    };
+    pub const ZERO: Self = Self(0);
 
-    /// Whole byte floor component.
+    /// Whole byte value (ceiling-rounded on parse to match Kubernetes `resource.Quantity`).
     #[must_use]
     pub const fn whole_bytes(self) -> u128 {
-        self.whole
-    }
-
-    /// Fractional component in nanobytes (`0..1_000_000_000`).
-    #[must_use]
-    pub const fn nanobytes(self) -> u64 {
-        self.nano
+        self.0
     }
 
     /// Checked addition returning `None` on `u128` overflow.
     #[must_use]
     pub const fn checked_add(self, rhs: Self) -> Option<Self> {
-        let nano_sum = self.nano as u128 + rhs.nano as u128;
-        let carry = nano_sum / NANOBYTES_PER_BYTE;
-        let nano = (nano_sum % NANOBYTES_PER_BYTE) as u64;
-        let Some(base) = self.whole.checked_add(rhs.whole) else {
-            return None;
-        };
-        let Some(whole) = base.checked_add(carry) else {
-            return None;
-        };
-        Some(Self {
-            whole,
-            nano,
-            has_sub_nano_remainder: self.has_sub_nano_remainder || rhs.has_sub_nano_remainder,
-        })
+        match self.0.checked_add(rhs.0) {
+            Some(sum) => Some(Self(sum)),
+            None => None,
+        }
     }
 
     /// Parses a positive byte quantity matching `installation.schema.json` `$defs/byteQuantity`:
@@ -204,78 +182,48 @@ impl ExactBytes {
             .ok_or("byte quantity overflows supported integer range")?;
 
         let Some(raw_frac) = frac_str else {
-            return Ok(Self {
-                whole: whole_from_int,
-                nano: 0,
-                has_sub_nano_remainder: false,
-            });
+            return Ok(Self(whole_from_int));
         };
 
         let trimmed_frac = raw_frac.trim_end_matches('0');
         if trimmed_frac.is_empty() {
-            return Ok(Self {
-                whole: whole_from_int,
-                nano: 0,
-                has_sub_nano_remainder: false,
-            });
+            return Ok(Self(whole_from_int));
         }
 
-        // Right-to-left Horner evaluation of `(0.<frac>) * (multiplier * 10^9)`.
-        // Maximum intermediate term is `9 * Ei * 10^9 + Ei * 10^9 < 1.2e28 << u128::MAX (3.4e38)`.
-        let scaled_mult = multiplier
-            .checked_mul(NANOBYTES_PER_BYTE)
-            .ok_or("byte quantity multiplier overflow")?;
+        // Right-to-left Horner evaluation of `ceil((0.<frac>) * multiplier)` in exact `u128`.
+        // Maximum intermediate term is `9 * Ei + Ei < 1.2e19 << u128::MAX (3.4e38)`.
         let mut cur_q = 0u128;
-        let mut has_sub_nano_remainder = false;
+        let mut has_remainder = false;
         for byte in trimmed_frac.bytes().rev() {
             let digit = u128::from(byte - b'0');
             let numerator = digit
-                .checked_mul(scaled_mult)
+                .checked_mul(multiplier)
                 .and_then(|v| v.checked_add(cur_q))
                 .ok_or("byte quantity fractional calculation overflow")?;
             if !numerator.is_multiple_of(10) {
-                has_sub_nano_remainder = true;
+                has_remainder = true;
             }
             cur_q = numerator / 10;
         }
 
-        let extra_whole = cur_q / NANOBYTES_PER_BYTE;
-        let nano = (cur_q % NANOBYTES_PER_BYTE) as u64;
+        let extra_whole = if has_remainder {
+            cur_q
+                .checked_add(1)
+                .ok_or("byte quantity overflows supported integer range")?
+        } else {
+            cur_q
+        };
         let total_whole = whole_from_int
             .checked_add(extra_whole)
             .ok_or("byte quantity overflows supported integer range")?;
 
-        Ok(Self {
-            whole: total_whole,
-            nano,
-            has_sub_nano_remainder,
-        })
-    }
-}
-
-impl Ord for ExactBytes {
-    fn cmp(&self, other: &Self) -> Ordering {
-        (self.whole, self.nano, self.has_sub_nano_remainder).cmp(&(
-            other.whole,
-            other.nano,
-            other.has_sub_nano_remainder,
-        ))
-    }
-}
-
-impl PartialOrd for ExactBytes {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
+        Ok(Self(total_whole))
     }
 }
 
 impl fmt::Display for ExactBytes {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.nano == 0 && !self.has_sub_nano_remainder {
-            write!(f, "{}B", self.whole)
-        } else {
-            write!(f, "{}.{:09}B", self.whole, self.nano)
-        }
+        write!(f, "{}B", self.0)
     }
 }
 
@@ -706,8 +654,33 @@ pub fn url_host(raw: &str) -> Option<&str> {
     Some(authority.split(':').next().unwrap_or(authority))
 }
 
+/// Extracts the trimmed path prefix (without leading or trailing `/`) from a URL, or `""` if none.
+#[must_use]
+pub fn url_path_prefix(raw: &str) -> &str {
+    let Some((_, rest)) = raw.split_once("://") else {
+        return "";
+    };
+    match rest.split_once('/') {
+        Some((_, path)) => path.trim_matches('/'),
+        None => "",
+    }
+}
+
+/// Returns `true` when `host` is a dotted 4-octet all-digit IPv4 literal (e.g. `10.96.0.12`).
+#[must_use]
+pub fn is_ipv4_literal_host(host: &str) -> bool {
+    let mut count = 0usize;
+    for seg in host.split('.') {
+        count += 1;
+        if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+    }
+    count == 4
+}
+
 /// Returns `true` if a URL's path portion contains `.` or `..` traversal segments (including
-/// percent-encoded `%2e` / `%2E` traversal tricks).
+/// percent-encoded `%2e`/`%2f`/`%5c` separator or dot tricks).
 #[must_use]
 pub fn url_has_path_traversal(raw: &str) -> bool {
     let path = match raw.split_once("://") {
@@ -717,6 +690,10 @@ pub fn url_has_path_traversal(raw: &str) -> bool {
         },
         None => raw,
     };
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("%2f") || lower.contains("%5c") || lower.contains('\\') {
+        return true;
+    }
     path.split('/').any(is_dot_or_encoded_dot_segment)
 }
 
@@ -880,6 +857,9 @@ fn is_pure_ipv6_addr(addr: &str) -> bool {
 }
 
 /// Validates a Kubernetes label key (`installation.schema.json` `$defs/k8sLabelMap`).
+///
+/// `shortcut: Enforces Kubernetes's 253-character DNS subdomain cap on the optional prefix in
+/// addition to the 317-character overall schema bound; matches Kubernetes API server validation.`
 #[must_use]
 pub fn is_k8s_label_key(raw: &str) -> bool {
     if raw.is_empty() || raw.len() > 317 {
@@ -942,6 +922,27 @@ pub fn oci_chart_authority(raw: &str) -> Option<&str> {
     url_authority(raw)
 }
 
+/// Extracts the repository path (between `oci://host[:port]/` and `:<semver>@sha256:...`) from a
+/// validated OCI chart reference.
+#[must_use]
+pub fn oci_chart_repo_path(raw: &str) -> Option<&str> {
+    let rest = raw.strip_prefix("oci://")?;
+    let (before_digest, _) = rest.split_once("@sha256:")?;
+    let (_, repo_and_ver) = before_digest.split_once('/')?;
+    let (repo, _) = repo_and_ver.rsplit_once(':')?;
+    Some(repo)
+}
+
+/// Extracts the explicit semver chart version from a validated OCI chart reference.
+#[must_use]
+pub fn oci_chart_version(raw: &str) -> Option<&str> {
+    let rest = raw.strip_prefix("oci://")?;
+    let (before_digest, _) = rest.split_once("@sha256:")?;
+    let (_, repo_and_ver) = before_digest.split_once('/')?;
+    let (_, version) = repo_and_ver.rsplit_once(':')?;
+    Some(version)
+}
+
 /// Validates a digest-pinned container image reference matching `installation.schema.json` `$defs/pinnedImageRef`.
 #[must_use]
 pub fn is_pinned_image_ref(raw: &str) -> bool {
@@ -975,6 +976,41 @@ pub fn pinned_image_authority(raw: &str) -> Option<&str> {
     } else {
         Some(authority)
     }
+}
+
+/// Extracts the repository path (between `<host[:port]>/` and `[:tag]@sha256:...`) from a
+/// validated pinned image reference.
+#[must_use]
+pub fn pinned_image_repo_path(raw: &str) -> Option<&str> {
+    let (before_digest, _) = raw.split_once("@sha256:")?;
+    let (_, repo_and_tag) = before_digest.split_once('/')?;
+    match repo_and_tag.rsplit_once(':') {
+        Some((repo, _)) => Some(repo),
+        None => Some(repo_and_tag),
+    }
+}
+
+/// Extracts the optional explicit tag (without leading `:`) from a validated pinned image reference.
+#[must_use]
+pub fn pinned_image_tag(raw: &str) -> Option<&str> {
+    let (before_digest, _) = raw.split_once("@sha256:")?;
+    let (_, repo_and_tag) = before_digest.split_once('/')?;
+    repo_and_tag.rsplit_once(':').map(|(_, tag)| tag)
+}
+
+/// Checks whether an OCI chart/image repository path lies under `registry_prefix` on a segment
+/// boundary (`""` permits any path on the mirrored registry host).
+#[must_use]
+pub fn repo_matches_registry_prefix(repo_path: &str, registry_prefix: &str) -> bool {
+    if registry_prefix.is_empty() {
+        return true;
+    }
+    if repo_path == registry_prefix {
+        return true;
+    }
+    repo_path
+        .strip_prefix(registry_prefix)
+        .is_some_and(|rest| rest.starts_with('/'))
 }
 
 fn is_hex64(s: &str) -> bool {
@@ -1143,16 +1179,21 @@ mod tests {
     fn byte_quantities_compute_exact_checked_values_without_float_drift() {
         let g15 = ExactBytes::parse("1.5Gi").unwrap();
         assert_eq!(g15.whole_bytes(), 1_610_612_736);
-        assert_eq!(g15.nanobytes(), 0);
 
         let g3 = g15.checked_add(g15).unwrap();
         assert_eq!(g3, ExactBytes::parse("3Gi").unwrap());
 
+        // Kubernetes `resource.Quantity.Value()` rounds fractional bytes up (0.3Ki = 307.2 -> 308B).
         let frac_ki = ExactBytes::parse("0.3Ki").unwrap();
-        assert_eq!(frac_ki.whole_bytes(), 307);
-        assert_eq!(frac_ki.nanobytes(), 200_000_000);
+        assert_eq!(frac_ki.whole_bytes(), 308);
         let ten_frac = (0..10).fold(ExactBytes::ZERO, |acc, _| acc.checked_add(frac_ki).unwrap());
-        assert_eq!(ten_frac, ExactBytes::parse("3Ki").unwrap());
+        assert_eq!(ten_frac.whole_bytes(), 3080);
+
+        // Even tiny positive fractions never truncate down to 0 bytes.
+        assert_eq!(
+            ExactBytes::parse("0.0000000001Ki").unwrap().whole_bytes(),
+            1
+        );
 
         assert_eq!(ExactBytes::parse("100k").unwrap().whole_bytes(), 100_000);
         assert_eq!(
@@ -1241,8 +1282,25 @@ mod tests {
         assert!(url_has_path_traversal(
             "https://git.example.org/org/%2e%2e/other.git"
         ));
+        assert!(url_has_path_traversal(
+            "https://git.example.org/org/..%2fother.git"
+        ));
+        assert!(url_has_path_traversal(
+            "https://git.example.org/org/..%5cother.git"
+        ));
         assert!(!url_has_path_traversal(
             "https://git.example.org/org/repo.git"
         ));
+        assert!(is_ipv4_literal_host("10.96.0.12"));
+        assert!(!is_ipv4_literal_host("git.example.org"));
+        assert!(repo_matches_registry_prefix(
+            "library/charts/vcluster",
+            "library"
+        ));
+        assert!(!repo_matches_registry_prefix(
+            "library-evil/charts/vcluster",
+            "library"
+        ));
+        assert!(repo_matches_registry_prefix("any/path", ""));
     }
 }

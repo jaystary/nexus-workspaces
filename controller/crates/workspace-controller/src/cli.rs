@@ -89,7 +89,7 @@ where
 {
     let mut base: Option<PathBuf> = None;
     let mut head: Option<PathBuf> = None;
-    let mut format = OutputFormat::Json;
+    let mut format: Option<OutputFormat> = None;
     let mut u18_matrix: Option<PathBuf> = None;
     let mut host_k8s_minor: Option<String> = None;
 
@@ -102,24 +102,39 @@ where
         match flag {
             "-h" | "--help" => return Ok(Command::Help),
             "--base" => {
+                if base.is_some() {
+                    return Err(ControllerError::CliUsage {
+                        detail: "`--base` may only be specified once",
+                    });
+                }
                 let value = iter.next().ok_or(ControllerError::CliUsage {
                     detail: "`--base` requires a directory argument",
                 })?;
                 base = Some(PathBuf::from(value));
             }
             "--head" => {
+                if head.is_some() {
+                    return Err(ControllerError::CliUsage {
+                        detail: "`--head` may only be specified once",
+                    });
+                }
                 let value = iter.next().ok_or(ControllerError::CliUsage {
                     detail: "`--head` requires a directory argument",
                 })?;
                 head = Some(PathBuf::from(value));
             }
             "--format" => {
+                if format.is_some() {
+                    return Err(ControllerError::CliUsage {
+                        detail: "`--format` may only be specified once",
+                    });
+                }
                 let value = iter.next().ok_or(ControllerError::CliUsage {
                     detail: "`--format` requires `json` or `text`",
                 })?;
                 match value.to_str() {
-                    Some("json") => format = OutputFormat::Json,
-                    Some("text") => format = OutputFormat::Text,
+                    Some("json") => format = Some(OutputFormat::Json),
+                    Some("text") => format = Some(OutputFormat::Text),
                     _ => {
                         return Err(ControllerError::CliUsage {
                             detail: "`--format` must be `json` or `text`",
@@ -128,12 +143,22 @@ where
                 }
             }
             "--u18-matrix" => {
+                if u18_matrix.is_some() {
+                    return Err(ControllerError::CliUsage {
+                        detail: "`--u18-matrix` may only be specified once",
+                    });
+                }
                 let value = iter.next().ok_or(ControllerError::CliUsage {
                     detail: "`--u18-matrix` requires a file path argument",
                 })?;
                 u18_matrix = Some(PathBuf::from(value));
             }
             "--host-k8s-minor" => {
+                if host_k8s_minor.is_some() {
+                    return Err(ControllerError::CliUsage {
+                        detail: "`--host-k8s-minor` may only be specified once",
+                    });
+                }
                 let value = iter.next().ok_or(ControllerError::CliUsage {
                     detail: "`--host-k8s-minor` requires a MAJOR.MINOR version argument",
                 })?;
@@ -162,7 +187,7 @@ where
     Ok(Command::Check(CheckArgs {
         base,
         head,
-        format,
+        format: format.unwrap_or_default(),
         u18_matrix,
         host_k8s_minor,
     }))
@@ -183,6 +208,11 @@ where
         match flag {
             "-h" | "--help" => return Ok(Command::Help),
             "--config" => {
+                if config.is_some() {
+                    return Err(ControllerError::CliUsage {
+                        detail: "`--config` may only be specified once",
+                    });
+                }
                 let value = iter.next().ok_or(ControllerError::CliUsage {
                     detail: "`--config` requires a file path",
                 })?;
@@ -276,6 +306,28 @@ mod tests {
         );
         assert_eq!(
             parse_args(os_args(&["serve", "--bogus"]))
+                .unwrap_err()
+                .code(),
+            "cli-usage"
+        );
+        assert_eq!(
+            parse_args(os_args(&[
+                "check", "--base", "a", "--base", "b", "--head", "c"
+            ]))
+            .unwrap_err()
+            .code(),
+            "cli-usage"
+        );
+        assert_eq!(
+            parse_args(os_args(&[
+                "check", "--base", "a", "--head", "b", "--format", "json", "--format", "text"
+            ]))
+            .unwrap_err()
+            .code(),
+            "cli-usage"
+        );
+        assert_eq!(
+            parse_args(os_args(&["serve", "--config", "a", "--config", "b"]))
                 .unwrap_err()
                 .code(),
             "cli-usage"

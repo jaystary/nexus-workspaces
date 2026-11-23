@@ -283,11 +283,16 @@ fn positive_fixtures_pass_for_both_disjoint_vocabularies_zentrale_swap_and_boots
         "lifecycle: draining",
         "lifecycle: sleeping",
     );
-    // Upgrade ring 0 kubernetesVersion 1.35.10 -> 1.36.6.
+    // Upgrade ring 0 kubernetesVersion 1.35.10 -> 1.36.6 (and matching images.kubernetes tag).
     valid_nw.replace_in_head(
         "installation.yaml",
         "kubernetesVersion: 1.35.10",
         "kubernetesVersion: 1.36.6",
+    );
+    valid_nw.replace_in_head(
+        "installation.yaml",
+        "kubernetes: registry.nordwerk.example.org/mirror/loft-sh/kubernetes:1.35.10@",
+        "kubernetes: registry.nordwerk.example.org/mirror/loft-sh/kubernetes:v1.36.6@",
     );
     let r = valid_nw.run();
     assert!(r.is_ok(), "valid nordwerk PR failed: {:?}", r.findings);
@@ -381,6 +386,82 @@ fn u18_matrix_matches_charts_pins_vcluster_ring_defaults_and_enforces_host_minor
     assert_eq!(missing_u18.status.code(), Some(2));
 }
 
+fn expected_schema_code_for_invalid_fixture(category: &str, fname: &str) -> &'static str {
+    match (category, fname) {
+        // installation (28)
+        ("installation", "extra-top-level-property.yaml")
+        | ("installation", "extra-installation-property.yaml")
+        | ("installation", "task-budget-field.yaml")
+        | ("installation", "price-field-in-usage-kinds.yaml") => "schema-unknown-field",
+        ("installation", "bad-schema-version.yaml")
+        | ("installation", "invalid-provisioner.yaml") => "schema-invalid-const",
+        ("installation", "factory-name-31-chars.yaml")
+        | ("installation", "identity-missing-group-scheme-placeholder.yaml")
+        | ("installation", "bad-image-digest.yaml")
+        | ("installation", "bad-chart-ref-no-digest.yaml")
+        | ("installation", "bad-chart-ref-no-version.yaml")
+        | ("installation", "invalid-ring-key.yaml")
+        | ("installation", "core-service-leading-digit.yaml")
+        | ("installation", "bad-cidr.yaml")
+        | ("installation", "bad-spiffe-id.yaml")
+        | ("installation", "declassification-stream-36-chars.yaml")
+        | ("installation", "entry-domain-over-214-chars.yaml") => "schema-invalid-format",
+        ("installation", "identity-both-incluster-and-cidrs.yaml")
+        | ("installation", "identity-neither-incluster-nor-cidrs.yaml")
+        | ("installation", "identity-service-without-podselector.yaml") => {
+            "schema-identity-target-invalid"
+        }
+        ("installation", "host-cidrs-mode-empty-cidrs.yaml")
+        | ("installation", "empty-pod-selector.yaml") => "schema-empty-collection",
+        ("installation", "host-cidrs-mode-missing-cidrs.yaml")
+        | ("installation", "host-missing-cni-policy-kind.yaml")
+        | ("installation", "missing-coredns-image.yaml") => "schema-missing-field",
+        ("installation", "host-cnientity-with-cidrs.yaml") => "schema-host-egress-invalid",
+        ("installation", "negative-model-tokens.yaml")
+        | ("installation", "zero-snapshot-interval.yaml") => "schema-out-of-range",
+        // stream (31)
+        ("stream", "extra-top-level-property.yaml")
+        | ("stream", "extra-stream-property.yaml")
+        | ("stream", "stream-factory-field.yaml")
+        | ("stream", "task-budget-field.yaml")
+        | ("stream", "price-field.yaml") => "schema-unknown-field",
+        ("stream", "bad-schema-version.yaml") => "schema-invalid-const",
+        ("stream", "name-36-chars.yaml")
+        | ("stream", "name-empty.yaml")
+        | ("stream", "name-leading-digit.yaml")
+        | ("stream", "name-leading-hyphen.yaml")
+        | ("stream", "name-trailing-hyphen.yaml")
+        | ("stream", "name-trailing-newline.yaml")
+        | ("stream", "name-uppercase.yaml")
+        | ("stream", "offer-service-58-chars.yaml")
+        | ("stream", "offer-service-leading-digit.yaml")
+        | ("stream", "bad-output-data-class.yaml")
+        | ("stream", "reach-stream-36-chars.yaml")
+        | ("stream", "reach-service-58-chars.yaml")
+        | ("stream", "delivery-path-traversal.yaml") => "schema-invalid-format",
+        ("stream", "offer-port-zero.yaml")
+        | ("stream", "offer-port-out-of-range.yaml")
+        | ("stream", "negative-model-tokens.yaml")
+        | ("stream", "negative-ring.yaml") => "schema-out-of-range",
+        ("stream", "invalid-lifecycle.yaml")
+        | ("stream", "invalid-access.yaml")
+        | ("stream", "invalid-pool.yaml")
+        | ("stream", "invalid-runtime.yaml") => "schema-invalid-enum",
+        ("stream", "missing-offers.yaml")
+        | ("stream", "missing-reaches.yaml")
+        | ("stream", "missing-ring.yaml") => "schema-missing-field",
+        ("stream", "uses-kernel-string.yaml") => "schema-invalid-type",
+        // tombstones (6)
+        ("tombstones", "bad-schema-version.yaml") => "schema-invalid-const",
+        ("tombstones", "duplicate-tombstones.yaml") => "schema-duplicate-item",
+        ("tombstones", "extra-property.yaml") => "schema-unknown-field",
+        ("tombstones", "invalid-dns-label.yaml")
+        | ("tombstones", "name-36-chars.yaml")
+        | ("tombstones", "name-leading-digit.yaml") => "schema-invalid-format",
+        other => panic!("unmapped invalid fixture {other:?}"),
+    }
+}
+
 #[test]
 fn exact_schema_parity_rejects_all_65_invalid_declaration_fixtures() {
     let invalid_root = fixtures_dir().join("invalid");
@@ -408,12 +489,14 @@ fn exact_schema_parity_rejects_all_65_invalid_declaration_fixtures() {
             total_checked += 1;
             let fname = path.file_name().unwrap().to_str().unwrap();
             let raw = fs::read_to_string(&path).unwrap();
+            let expected_code = expected_schema_code_for_invalid_fixture(category, fname);
 
-            // 1. Direct single-file strict-YAML + schema validator check (never masked by U18 or cross-file rules).
+            // 1. Direct single-file strict-YAML + schema validator check asserting the exact
+            //    intended schema finding code (never masked by U18 or cross-file rules).
             match parse_strict_yaml_with_spans(&raw) {
                 Err(yaml_err) => {
                     // `price-field-in-usage-kinds.yaml` has unquoted `priceUsd: 0.05` which strict-YAML refuses;
-                    // verify it ALSO fails schema-unknown-field (`W21`) when scalar is quoted or integer.
+                    // verify it ALSO fails schema-unknown-field (`W21`) when scalar is integer.
                     assert_eq!(
                         fname, "price-field-in-usage-kinds.yaml",
                         "unexpected strict-YAML parse failure on {category}/{fname}: {yaml_err}"
@@ -430,8 +513,8 @@ fn exact_schema_parity_rejects_all_65_invalid_declaration_fixtures() {
                     assert!(
                         findings
                             .iter()
-                            .any(|f| f.code == "schema-unknown-field" && f.rule_ref == "W21"),
-                        "expected W21 unknown-field rejection for priceUsd, got {findings:?}"
+                            .any(|f| f.code == expected_code && f.rule_ref == "W21"),
+                        "expected {expected_code} (W21) rejection for priceUsd, got {findings:?}"
                     );
                 }
                 Ok((val, spans)) => {
@@ -470,8 +553,8 @@ fn exact_schema_parity_rejects_all_65_invalid_declaration_fixtures() {
                         "PARITY FAILURE: invalid fixture `fixtures/invalid/{category}/{fname}` was accepted!"
                     );
                     assert!(
-                        findings.iter().all(|f| f.code.starts_with("schema-")),
-                        "expected schema-* finding for {category}/{fname}, got {findings:?}"
+                        findings.iter().any(|f| f.code == expected_code),
+                        "fixture `fixtures/invalid/{category}/{fname}` failed with wrong code: expected `{expected_code}`, got {findings:?}"
                     );
                 }
             }
@@ -493,6 +576,37 @@ fn exact_schema_parity_rejects_all_65_invalid_declaration_fixtures() {
         }
     }
     assert_eq!(total_checked, 65);
+
+    // 3. Positive schema boundary corpus (exact max lengths and boundary values must pass).
+    let pr_boundary = PrFixture::from_vocab("nordwerk");
+    let max_factory = format!("f{}z", "a".repeat(28)); // 30 chars
+    let max_stream = format!("a{}9", "b".repeat(33)); // 35 chars RFC 1035
+    let max_offer_svc = format!("s{}0", "t".repeat(55)); // 57 chars RFC 1035
+    let fit_reach_svc = format!("r{}1", "q".repeat(25)); // 27 chars -> 35 + 1 + 27 = 63 chars!
+    pr_boundary.replace_in_head(
+        "installation.yaml",
+        "factory: nordwerk",
+        &format!("factory: {max_factory}"),
+    );
+    pr_boundary.replace_in_head("installation.yaml", "cpu: 500m", "cpu: \"0.50\"");
+    let offering = format!(
+        "schema: workspaces/v1\nstream:\n  name: {max_stream}\n  lifecycle: active\n  size: small\n  pool: shared\n  runtime: default\n  access: gitops\n  usesKernel: false\n  dataClass: normal\n  modelTokensPerDay: 0\n  offers:\n    - namespace: ns-a\n      service: {max_offer_svc}\n      port: 65535\n    - namespace: ns-b\n      service: {fit_reach_svc}\n      port: 1\n  reaches: []\n  ring: 1\n"
+    );
+    let reaching = format!(
+        "schema: workspaces/v1\nstream:\n  name: consumer-a\n  lifecycle: sleeping\n  size: small\n  pool: shared\n  runtime: default\n  access: gitops\n  usesKernel: false\n  dataClass: normal\n  modelTokensPerDay: 9007199254740991\n  offers: []\n  reaches:\n    - stream: {max_stream}\n      service: {fit_reach_svc}\n      port: 1\n  ring: 1\n"
+    );
+    fs::write(
+        pr_boundary.head.join(format!("streams/{max_stream}.yaml")),
+        offering,
+    )
+    .unwrap();
+    fs::write(pr_boundary.head.join("streams/consumer-a.yaml"), reaching).unwrap();
+    let boundary_rep = pr_boundary.run();
+    assert!(
+        boundary_rep.is_ok(),
+        "valid boundary corpus failed check: {:?}",
+        boundary_rep.findings
+    );
 }
 
 #[test]
@@ -678,17 +792,30 @@ fn w2_names_tombstones_and_deletion_refusal_fixtures() {
     let rep = pr.run();
     assert_refused(&rep, "missing-tombstones-file", "W2");
 
-    // 11. Invalid `.yml` extension and subdirectory inside `streams/`.
+    // 11. Invalid `.yml` extension, dot-prefixed hidden Stream file (H1 bypass guard), and
+    //     subdirectory inside `streams/`.
     let pr = PrFixture::from_vocab("nordwerk");
     fs::copy(
         pr.head.join("streams/werkstatt.yaml"),
         pr.head.join("streams/extra.yml"),
     )
     .unwrap();
+    fs::copy(
+        pr.head.join("streams/versand.yaml"),
+        pr.head.join("streams/.hidden.yaml"),
+    )
+    .unwrap();
     fs::create_dir_all(pr.head.join("streams/nested")).unwrap();
     let rep = pr.run();
     assert_refused(&rep, "invalid-stream-filename", "W2");
     assert_refused(&rep, "unexpected-stream-entry", "W2");
+    assert!(
+        rep.findings
+            .iter()
+            .any(|f| f.code == "invalid-stream-filename" && f.path == "streams/.hidden.yaml"),
+        "dot-prefixed file inside streams/ must be explicitly refused, got {:?}",
+        rep.findings
+    );
 }
 
 #[test]
@@ -818,8 +945,39 @@ fn w40_rings_and_u18_version_monotonicity_refusal_fixtures() {
         "kubernetesVersion: 1.35.10",
         "kubernetesVersion: 1.35.9",
     );
+    pr.replace_in_head(
+        "installation.yaml",
+        "kubernetes: registry.nordwerk.example.org/mirror/loft-sh/kubernetes:1.35.10@",
+        "kubernetes: registry.nordwerk.example.org/mirror/loft-sh/kubernetes:1.35.9@",
+    );
     let rep = pr.run();
     assert_refused(&rep, "ring-version-downgrade", "W40");
+
+    // 22b. Mismatched `images.kubernetes` tag vs declared `kubernetesVersion` (prevents silent image downgrade).
+    let pr_img_drift = PrFixture::from_vocab("nordwerk");
+    pr_img_drift.replace_in_head(
+        "installation.yaml",
+        "kubernetes: registry.nordwerk.example.org/mirror/loft-sh/kubernetes:1.35.10@",
+        "kubernetes: registry.nordwerk.example.org/mirror/loft-sh/kubernetes:1.34.13@",
+    );
+    assert_refused(
+        &pr_img_drift.run(),
+        "ring-k8s-image-version-mismatch",
+        "W40",
+    );
+
+    // 22c. Un-admitted vCluster chart version outside the U18 matrix.
+    let pr_vc_ver = PrFixture::from_vocab("suedlicht");
+    pr_vc_ver.replace_in_head(
+        "installation.yaml",
+        "vcluster:0.38.0@sha256:",
+        "vcluster:0.20.0@sha256:",
+    );
+    assert_refused(
+        &pr_vc_ver.run(),
+        "ring-vcluster-version-not-admitted",
+        "U18",
+    );
 
     // 23. Moving Stream to a ring with lower kubernetesVersion (suedlicht ring 0 1.36.6 -> ring 1 1.34.13).
     let pr = PrFixture::from_vocab("suedlicht");
@@ -839,6 +997,11 @@ fn w40_rings_and_u18_version_monotonicity_refusal_fixtures() {
         "installation.yaml",
         "kubernetesVersion: 1.36.6",
         "kubernetesVersion: 1.37.0",
+    );
+    pr.replace_in_head(
+        "installation.yaml",
+        "kubernetes: mirror.suedlicht.example.net/library/kubernetes:1.36.6@",
+        "kubernetes: mirror.suedlicht.example.net/library/kubernetes:1.37.0@",
     );
     let rep = pr.run();
     assert_refused(&rep, "ring-k8s-version-not-admitted", "U18");
@@ -1040,7 +1203,7 @@ fn w31_cross_installation_and_consistency_refusal_fixtures_and_determinism() {
     );
     assert_refused(&pr.run(), "spiffe-stream-prefix-forbidden", "W31");
 
-    // 43. Ring chart / image pointing at foreign registry host outside `installation.registry.url`.
+    // 43. Ring chart / image pointing at foreign registry host OR outside registry path prefix.
     let pr = PrFixture::from_vocab("nordwerk");
     pr.replace_in_head(
         "installation.yaml",
@@ -1049,7 +1212,15 @@ fn w31_cross_installation_and_consistency_refusal_fixtures_and_determinism() {
     );
     assert_refused(&pr.run(), "ring-registry-host-mismatch", "W31");
 
-    // 44. URL path traversal (`..`) in Stream delivery.repo and installation git.declarationRepo.
+    let pr_prefix = PrFixture::from_vocab("suedlicht");
+    pr_prefix.replace_in_head(
+        "installation.yaml",
+        "oci://mirror.suedlicht.example.net/library/charts/vcluster:0.38.0@",
+        "oci://mirror.suedlicht.example.net/other-project/charts/vcluster:0.38.0@",
+    );
+    assert_refused(&pr_prefix.run(), "ring-registry-host-mismatch", "W31");
+
+    // 44. URL path traversal (`..` and encoded `..%2f`) in Stream delivery.repo.
     let pr = PrFixture::from_vocab("suedlicht");
     pr.replace_in_head(
         "streams/harbor-ops.yaml",
@@ -1058,7 +1229,16 @@ fn w31_cross_installation_and_consistency_refusal_fixtures_and_determinism() {
     );
     assert_refused(&pr.run(), "url-path-traversal", "W31");
 
-    // 45. URL targeting another Stream's virtual cluster service (`*.stream-*.svc`).
+    let pr_enc = PrFixture::from_vocab("suedlicht");
+    pr_enc.replace_in_head(
+        "streams/harbor-ops.yaml",
+        "repo: https://code.suedlicht.example.net/suedlicht/harbor-ops.git",
+        "repo: https://code.suedlicht.example.net/suedlicht/..%2fother/harbor-ops.git",
+    );
+    assert_refused(&pr_enc.run(), "url-path-traversal", "W31");
+
+    // 45. URL targeting another Stream's virtual cluster service (`*.stream-*.svc` or search-path `*.stream-*`)
+    //     or raw IPv4 literal host.
     let pr = PrFixture::from_vocab("nordwerk");
     pr.replace_in_head(
         "streams/lagerplanung.yaml",
@@ -1066,6 +1246,22 @@ fn w31_cross_installation_and_consistency_refusal_fixtures_and_determinism() {
         "repo: https://vc-versand.stream-versand.svc:443/repo.git",
     );
     assert_refused(&pr.run(), "cross-stream-url-forbidden", "W31");
+
+    let pr_short = PrFixture::from_vocab("nordwerk");
+    pr_short.replace_in_head(
+        "streams/lagerplanung.yaml",
+        "repo: https://git.nordwerk.example.org/nordwerk/lagerplanung.git",
+        "repo: https://vc-versand.stream-versand/repo.git",
+    );
+    assert_refused(&pr_short.run(), "cross-stream-url-forbidden", "W31");
+
+    let pr_ip = PrFixture::from_vocab("suedlicht");
+    pr_ip.replace_in_head(
+        "streams/harbor-ops.yaml",
+        "repo: https://code.suedlicht.example.net/suedlicht/harbor-ops.git",
+        "repo: https://10.96.0.12/suedlicht/harbor-ops.git",
+    );
+    assert_refused(&pr_ip.run(), "ip-literal-url-forbidden", "W31");
 
     // 46. Installation system namespace colliding with reserved `stream-*` prefix.
     let pr = PrFixture::from_vocab("suedlicht");

@@ -13,8 +13,10 @@ use crate::declarations::{
 };
 use crate::domain::{AccessMode, Lifecycle};
 use crate::quantities::{
-    CpuMillicores, ExactBytes, oci_chart_authority, pinned_image_authority, spiffe_path,
-    spiffe_trust_domain, url_authority, url_has_path_traversal, url_host,
+    CpuMillicores, ExactBytes, is_ipv4_literal_host, oci_chart_authority, oci_chart_repo_path,
+    oci_chart_version, pinned_image_authority, pinned_image_repo_path, pinned_image_tag,
+    repo_matches_registry_prefix, spiffe_path, spiffe_trust_domain, url_authority,
+    url_has_path_traversal, url_host, url_path_prefix,
 };
 use crate::strict_yaml::{SpanMap, join_index, join_pointer};
 use crate::u18::U18Matrix;
@@ -482,8 +484,46 @@ fn check_rings_and_u18(
     };
     let h_rings = &head_inst.doc.installation.rings;
 
-    // Verify every head ring's virtual Kubernetes minor is admitted by the U18 matrix.
+    // Verify every head ring's vCluster chart version, virtual Kubernetes minor, and tagged
+    // `images.kubernetes` version match the U18 matrix and declared `kubernetesVersion`.
     for (&ring_id, pin) in h_rings {
+        if let Some(vc_ver) = oci_chart_version(&pin.vcluster_chart)
+            && !opts.u18_matrix.is_vcluster_version_admitted(vc_ver)
+        {
+            let ptr = format!("/installation/rings/{ring_id}/vclusterChart");
+            push_head(
+                findings,
+                head_inst,
+                &ptr,
+                "ring-vcluster-version-not-admitted",
+                "U18",
+                format!(
+                    "ring `{ring_id}` vclusterChart version `{vc_ver}` is not in the U18 compatibility matrix (`SPEC.md` §10.3)"
+                ),
+            );
+        }
+
+        // shortcut: digest-only `images.kubernetes` references without an explicit tag cannot be
+        // checked for semver match offline without OCI manifest inspection; enforce OCI label
+        // parity in the WS10a live probe.
+        if let Some(raw_tag) = pinned_image_tag(&pin.images.kubernetes) {
+            let normalized_tag = raw_tag.strip_prefix('v').unwrap_or(raw_tag);
+            let declared_ver = pin.kubernetes_version.to_string();
+            if normalized_tag != declared_ver {
+                let ptr = format!("/installation/rings/{ring_id}/images/kubernetes");
+                push_head(
+                    findings,
+                    head_inst,
+                    &ptr,
+                    "ring-k8s-image-version-mismatch",
+                    "W40",
+                    format!(
+                        "ring `{ring_id}` `images.kubernetes` tag `{raw_tag}` does not match declared `kubernetesVersion` `{declared_ver}` (`W40`)"
+                    ),
+                );
+            }
+        }
+
         let minor = pin.kubernetes_version.minor_pair();
         if !opts
             .u18_matrix
@@ -1050,14 +1090,19 @@ fn check_installation_consistency_and_w31(
         );
     }
 
-    // W31 / SPEC.md §§4.2, 7.4: all ring charts and images must come from `installation.registry.url`.
+    // W31 / SPEC.md §§4.2, 7.4: all ring charts and images must come from `installation.registry.url`
+    // (matching both authority `host[:port]` and any configured registry path prefix).
     if let Some(reg_auth) = url_authority(&inst.registry.url) {
+        let reg_prefix = url_path_prefix(&inst.registry.url);
         for (&ring_id, pin) in &inst.rings {
             for (field, chart_ref) in [
                 ("vclusterChart", pin.vcluster_chart.as_str()),
                 ("boundaryChart", pin.boundary_chart.as_str()),
             ] {
-                if oci_chart_authority(chart_ref) != Some(reg_auth) {
+                let auth_ok = oci_chart_authority(chart_ref) == Some(reg_auth);
+                let path_ok = oci_chart_repo_path(chart_ref)
+                    .is_some_and(|repo| repo_matches_registry_prefix(repo, reg_prefix));
+                if !(auth_ok && path_ok) {
                     let ptr = format!("/installation/rings/{ring_id}/{field}");
                     push_head(
                         findings,
@@ -1066,7 +1111,8 @@ fn check_installation_consistency_and_w31(
                         "ring-registry-host-mismatch",
                         "W31",
                         format!(
-                            "ring `{ring_id}` `{field}` must be mirrored at `installation.registry.url` host `{reg_auth}` (`W31`)"
+                            "ring `{ring_id}` `{field}` must be mirrored under `installation.registry.url` (`{}`) (`W31`)",
+                            inst.registry.url
                         ),
                     );
                 }
@@ -1076,7 +1122,10 @@ fn check_installation_consistency_and_w31(
                 ("kubernetes", pin.images.kubernetes.as_str()),
                 ("coredns", pin.images.coredns.as_str()),
             ] {
-                if pinned_image_authority(img_ref) != Some(reg_auth) {
+                let auth_ok = pinned_image_authority(img_ref) == Some(reg_auth);
+                let path_ok = pinned_image_repo_path(img_ref)
+                    .is_some_and(|repo| repo_matches_registry_prefix(repo, reg_prefix));
+                if !(auth_ok && path_ok) {
                     let ptr = format!("/installation/rings/{ring_id}/images/{field}");
                     push_head(
                         findings,
@@ -1085,25 +1134,30 @@ fn check_installation_consistency_and_w31(
                         "ring-registry-host-mismatch",
                         "W31",
                         format!(
-                            "ring `{ring_id}` image `{field}` must be mirrored at `installation.registry.url` host `{reg_auth}` (`W31`)"
+                            "ring `{ring_id}` image `{field}` must be mirrored under `installation.registry.url` (`{}`) (`W31`)",
+                            inst.registry.url
                         ),
                     );
                 }
             }
-            if let Some(rw) = &pin.images.rewrite_hosts
-                && pinned_image_authority(rw) != Some(reg_auth)
-            {
-                let ptr = format!("/installation/rings/{ring_id}/images/rewriteHosts");
-                push_head(
-                    findings,
-                    head_inst,
-                    &ptr,
-                    "ring-registry-host-mismatch",
-                    "W31",
-                    format!(
-                        "ring `{ring_id}` image `rewriteHosts` must be mirrored at `installation.registry.url` host `{reg_auth}` (`W31`)"
-                    ),
-                );
+            if let Some(rw) = &pin.images.rewrite_hosts {
+                let auth_ok = pinned_image_authority(rw) == Some(reg_auth);
+                let path_ok = pinned_image_repo_path(rw)
+                    .is_some_and(|repo| repo_matches_registry_prefix(repo, reg_prefix));
+                if !(auth_ok && path_ok) {
+                    let ptr = format!("/installation/rings/{ring_id}/images/rewriteHosts");
+                    push_head(
+                        findings,
+                        head_inst,
+                        &ptr,
+                        "ring-registry-host-mismatch",
+                        "W31",
+                        format!(
+                            "ring `{ring_id}` image `rewriteHosts` must be mirrored under `installation.registry.url` (`{}`) (`W31`)",
+                            inst.registry.url
+                        ),
+                    );
+                }
             }
         }
     }
@@ -1176,8 +1230,18 @@ fn check_installation_consistency_and_w31(
                 "cross-stream-url-forbidden",
                 "W31",
                 format!(
-                    "`{ptr}` must not target a Stream namespace service (`*.stream-*.svc`) (`W31`)"
+                    "`{ptr}` must not target a Stream namespace service (`*.stream-*`) (`W31`)"
                 ),
+            );
+        }
+        if check_host && url_host(raw_url).is_some_and(is_ipv4_literal_host) {
+            push_head(
+                findings,
+                head_inst,
+                &ptr,
+                "ip-literal-url-forbidden",
+                "W31",
+                format!("`{ptr}` must use a DNS hostname rather than a raw IPv4 literal (`W31`)"),
             );
         }
     }
@@ -1201,7 +1265,17 @@ fn check_installation_consistency_and_w31(
                     "/stream/delivery/repo",
                     "cross-stream-url-forbidden",
                     "W31",
-                    "`/stream/delivery/repo` must not target a Stream namespace service (`*.stream-*.svc`) (`W31`)",
+                    "`/stream/delivery/repo` must not target a Stream namespace service (`*.stream-*`) (`W31`)",
+                );
+            }
+            if url_host(&del.repo).is_some_and(is_ipv4_literal_host) {
+                push_head(
+                    findings,
+                    &entry.loaded,
+                    "/stream/delivery/repo",
+                    "ip-literal-url-forbidden",
+                    "W31",
+                    "`/stream/delivery/repo` must use a DNS hostname rather than a raw IPv4 literal (`W31`)",
                 );
             }
         }
@@ -1275,6 +1349,11 @@ fn targets_stream_cluster_service(raw_url: &str) -> bool {
         return false;
     };
     let labels: Vec<&str> = host.split('.').collect();
+    // Matches both `<svc>.stream-<name>` (in-cluster DNS search-path form) and
+    // `<svc>.stream-<name>.svc[.cluster.local]`.
+    if labels.len() == 2 && labels[1].starts_with(STREAM_NAMESPACE_PREFIX) {
+        return true;
+    }
     labels
         .windows(2)
         .any(|w| w[0].starts_with(STREAM_NAMESPACE_PREFIX) && w[1] == "svc")
@@ -1485,15 +1564,19 @@ installation:
 
     #[test]
     fn exhaustive_72_cell_lifecycle_and_uses_kernel_transition_matrix() {
-        let all_states = [
-            Lifecycle::Active,
-            Lifecycle::Draining,
-            Lifecycle::Sleeping,
-            Lifecycle::Detached,
-        ];
+        use Lifecycle::{Active, Detached, Draining, Sleeping};
+        let all_states = [Active, Draining, Sleeping, Detached];
         let opts = ValidationOptions::default();
 
-        // 8 new-Stream cells (4 states x 2 usesKernel).
+        // Hard-coded literal oracle transcribed directly from `SPEC.md` §4.6 (independent of
+        // implementation `match` arms so misreadings cannot cancel out).
+        let allowed_new: [(Lifecycle, bool); 4] = [
+            (Active, false),
+            (Active, true),
+            (Sleeping, false),
+            (Sleeping, true),
+        ];
+
         let empty_base = make_set(&[], &[]);
         for lc in all_states {
             for uses_k in [false, true] {
@@ -1502,7 +1585,7 @@ installation:
                     &[("alpha", lc, AccessMode::Gitops, uses_k, "small", 1)],
                 );
                 let findings = validate_declaration_pr(&empty_base, &head, &opts);
-                let expected_ok = matches!(lc, Lifecycle::Active | Lifecycle::Sleeping);
+                let expected_ok = allowed_new.contains(&(lc, uses_k));
                 assert_eq!(
                     findings.is_empty(),
                     expected_ok,
@@ -1511,7 +1594,56 @@ installation:
             }
         }
 
-        // All 64 existing-Stream cells (4 base_lc x 4 head_lc x 2 base_k x 2 head_k).
+        // All 38 permitted existing-Stream `(base_lc, base_k, head_lc, head_k)` cells per SPEC §4.6.
+        let allowed_existing: [(Lifecycle, bool, Lifecycle, bool); 38] = [
+            // From (Active, false)
+            (Active, false, Active, false),
+            (Active, false, Active, true),
+            (Active, false, Draining, false),
+            (Active, false, Draining, true),
+            (Active, false, Sleeping, false),
+            (Active, false, Detached, false),
+            // From (Active, true)
+            (Active, true, Active, true),
+            (Active, true, Draining, true),
+            // From (Draining, false)
+            (Draining, false, Draining, false),
+            (Draining, false, Draining, true),
+            (Draining, false, Active, false),
+            (Draining, false, Active, true),
+            (Draining, false, Sleeping, false),
+            (Draining, false, Detached, false),
+            // From (Draining, true)
+            (Draining, true, Draining, true),
+            (Draining, true, Active, true),
+            (Draining, true, Sleeping, true),
+            (Draining, true, Detached, true),
+            // From (Sleeping, false)
+            (Sleeping, false, Sleeping, false),
+            (Sleeping, false, Sleeping, true),
+            (Sleeping, false, Active, false),
+            (Sleeping, false, Active, true),
+            (Sleeping, false, Detached, false),
+            (Sleeping, false, Detached, true),
+            // From (Sleeping, true)
+            (Sleeping, true, Sleeping, false),
+            (Sleeping, true, Sleeping, true),
+            (Sleeping, true, Active, false),
+            (Sleeping, true, Active, true),
+            (Sleeping, true, Detached, false),
+            (Sleeping, true, Detached, true),
+            // From (Detached, false)
+            (Detached, false, Detached, false),
+            (Detached, false, Detached, true),
+            (Detached, false, Active, false),
+            (Detached, false, Active, true),
+            // From (Detached, true)
+            (Detached, true, Detached, false),
+            (Detached, true, Detached, true),
+            (Detached, true, Active, false),
+            (Detached, true, Active, true),
+        ];
+
         for b_lc in all_states {
             for h_lc in all_states {
                 for b_k in [false, true] {
@@ -1521,31 +1653,7 @@ installation:
                         let head =
                             make_set(&[], &[("alpha", h_lc, AccessMode::Gitops, h_k, "small", 1)]);
                         let findings = validate_declaration_pr(&base, &head, &opts);
-
-                        let disable_kernel_ok = !(b_k
-                            && !h_k
-                            && !matches!(b_lc, Lifecycle::Sleeping | Lifecycle::Detached));
-                        let enable_during_drain_exit_ok = !(!b_k
-                            && h_k
-                            && b_lc == Lifecycle::Draining
-                            && matches!(h_lc, Lifecycle::Sleeping | Lifecycle::Detached));
-                        let lc_ok = match (b_lc, h_lc) {
-                            (Lifecycle::Active, Lifecycle::Active | Lifecycle::Draining) => true,
-                            (Lifecycle::Active, Lifecycle::Sleeping | Lifecycle::Detached) => {
-                                !b_k && !h_k
-                            }
-                            (Lifecycle::Draining, _) => true,
-                            (
-                                Lifecycle::Sleeping,
-                                Lifecycle::Sleeping | Lifecycle::Active | Lifecycle::Detached,
-                            ) => true,
-                            (Lifecycle::Sleeping, Lifecycle::Draining) => false,
-                            (Lifecycle::Detached, Lifecycle::Detached | Lifecycle::Active) => true,
-                            (Lifecycle::Detached, Lifecycle::Draining | Lifecycle::Sleeping) => {
-                                false
-                            }
-                        };
-                        let expected_ok = disable_kernel_ok && enable_during_drain_exit_ok && lc_ok;
+                        let expected_ok = allowed_existing.contains(&(b_lc, b_k, h_lc, h_k));
                         assert_eq!(
                             findings.is_empty(),
                             expected_ok,

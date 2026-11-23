@@ -8,8 +8,10 @@
 //! `W36`, `W38`, `W40`, `U18`), emitting deterministic JSON or sanitized text reports.
 
 use core::fmt;
-use std::fs;
-use std::io::Write;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -81,29 +83,21 @@ pub fn run_check(args: &CheckArgs) -> Result<CheckReport, ControllerError> {
 
     let u18_matrix = match args.u18_matrix.as_deref() {
         Some(path) => {
-            let meta = fs::metadata(path).map_err(|err| {
-                if err.kind() == std::io::ErrorKind::NotFound {
-                    ControllerError::U18MatrixFileNotFound
-                } else {
-                    ControllerError::Io {
-                        context: "inspecting U18 compatibility matrix file",
+            let content = read_bounded_regular_file(path, MAX_DECLARATION_FILE_BYTES, false)
+                .map_err(|kind| match kind {
+                    BoundedReadError::NotFound => ControllerError::U18MatrixFileNotFound,
+                    BoundedReadError::TooLarge => ControllerError::Io {
+                        context: "reading U18 compatibility matrix file (exceeds 1 MiB limit)",
+                    },
+                    BoundedReadError::Symlink | BoundedReadError::NotRegularFile => {
+                        ControllerError::Io {
+                            context: "reading U18 compatibility matrix file (must be a regular file)",
+                        }
                     }
-                }
-            })?;
-            if meta.len() > MAX_DECLARATION_FILE_BYTES {
-                return Err(ControllerError::Io {
-                    context: "reading U18 compatibility matrix file (exceeds 1 MiB limit)",
-                });
-            }
-            let content = fs::read_to_string(path).map_err(|err| {
-                if err.kind() == std::io::ErrorKind::NotFound {
-                    ControllerError::U18MatrixFileNotFound
-                } else {
-                    ControllerError::Io {
+                    BoundedReadError::Io(_) => ControllerError::Io {
                         context: "reading U18 compatibility matrix file",
-                    }
-                }
-            })?;
+                    },
+                })?;
             U18Matrix::from_strict_yaml(&content)?
         }
         None => U18Matrix::default_pins(),
@@ -389,9 +383,6 @@ fn load_streams_dir(
 
     for (os_name, path, file_type) in children {
         let name = os_name.to_string_lossy();
-        if name.starts_with('.') {
-            continue;
-        }
         let rel = format!("streams/{name}");
         if file_type.is_symlink() {
             if let Some(stem) = name.strip_suffix(".yaml") {
@@ -405,6 +396,24 @@ fn load_streams_dir(
                 1,
                 "D20",
                 "symlinks are forbidden inside declaration trees",
+            ));
+            continue;
+        }
+        if name.starts_with('.') {
+            // Never skip dotfiles inside `streams/`: Go `filepath.Match` globs (`streams/*.yaml`)
+            // match leading dots, so silently ignoring dotfiles would let an unchecked Stream file
+            // pass `check` and reach delivery (`SPEC.md` §4.1).
+            if let Some(stem) = name.strip_suffix(".yaml") {
+                set.present_stream_stems.insert(stem.to_owned());
+            }
+            findings.push(CheckFinding::new(
+                "invalid-stream-filename",
+                side,
+                rel,
+                1,
+                1,
+                "W2",
+                "dot-prefixed entries are forbidden inside `streams/` (`SPEC.md` §4.1)",
             ));
             continue;
         }
@@ -465,6 +474,76 @@ fn load_streams_dir(
     Ok(())
 }
 
+enum BoundedReadError {
+    NotFound,
+    Symlink,
+    NotRegularFile,
+    TooLarge,
+    Io(std::io::ErrorKind),
+}
+
+/// Reads a regular UTF-8 file up to `max_bytes` without blocking on FIFOs or following swapped
+/// symlinks (verified via `fstat` and Unix `(dev, ino)` identity match after opening).
+fn read_bounded_regular_file(
+    path: &Path,
+    max_bytes: u64,
+    reject_symlinks: bool,
+) -> Result<String, BoundedReadError> {
+    let pre_meta = if reject_symlinks {
+        fs::symlink_metadata(path)
+    } else {
+        fs::metadata(path)
+    }
+    .map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            BoundedReadError::NotFound
+        } else {
+            BoundedReadError::Io(err.kind())
+        }
+    })?;
+
+    if reject_symlinks && pre_meta.file_type().is_symlink() {
+        return Err(BoundedReadError::Symlink);
+    }
+    if !pre_meta.file_type().is_file() {
+        return Err(BoundedReadError::NotRegularFile);
+    }
+    if pre_meta.len() > max_bytes {
+        return Err(BoundedReadError::TooLarge);
+    }
+
+    let file = File::open(path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            BoundedReadError::NotFound
+        } else {
+            BoundedReadError::Io(err.kind())
+        }
+    })?;
+    let fd_meta = file
+        .metadata()
+        .map_err(|err| BoundedReadError::Io(err.kind()))?;
+    if !fd_meta.file_type().is_file() {
+        return Err(BoundedReadError::NotRegularFile);
+    }
+    #[cfg(unix)]
+    if reject_symlinks && (pre_meta.dev() != fd_meta.dev() || pre_meta.ino() != fd_meta.ino()) {
+        return Err(BoundedReadError::Symlink);
+    }
+    if fd_meta.len() > max_bytes {
+        return Err(BoundedReadError::TooLarge);
+    }
+
+    let mut content = String::new();
+    let limit = max_bytes.saturating_add(1);
+    file.take(limit)
+        .read_to_string(&mut content)
+        .map_err(|err| BoundedReadError::Io(err.kind()))?;
+    if content.len() as u64 > max_bytes {
+        return Err(BoundedReadError::TooLarge);
+    }
+    Ok(content)
+}
+
 fn read_and_parse_strict(
     path: &Path,
     rel: &str,
@@ -472,38 +551,35 @@ fn read_and_parse_strict(
     checked: &mut usize,
     findings: &mut Vec<CheckFinding>,
 ) -> Option<(serde_json::Value, SpanMap)> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(err) => {
+    let content = match read_bounded_regular_file(path, MAX_DECLARATION_FILE_BYTES, true) {
+        Ok(text) => text,
+        Err(BoundedReadError::Symlink) => {
             findings.push(CheckFinding::new(
-                "declaration-unreadable",
+                "declaration-symlink-forbidden",
                 side,
                 rel,
                 1,
                 1,
                 "D20",
-                format!("failed to inspect declaration file ({})", err.kind()),
+                "symlinks are forbidden inside declaration trees",
             ));
             return None;
         }
-    };
-
-    if meta.len() > MAX_DECLARATION_FILE_BYTES {
-        findings.push(CheckFinding::new(
-            "declaration-too-large",
-            side,
-            rel,
-            1,
-            1,
-            "D20",
-            format!("declaration file exceeds maximum size of {MAX_DECLARATION_FILE_BYTES} bytes"),
-        ));
-        return None;
-    }
-
-    let content = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(err) => {
+        Err(BoundedReadError::TooLarge) => {
+            findings.push(CheckFinding::new(
+                "declaration-too-large",
+                side,
+                rel,
+                1,
+                1,
+                "D20",
+                format!(
+                    "declaration file exceeds maximum size of {MAX_DECLARATION_FILE_BYTES} bytes"
+                ),
+            ));
+            return None;
+        }
+        Err(BoundedReadError::NotRegularFile) => {
             findings.push(CheckFinding::new(
                 "declaration-unreadable",
                 side,
@@ -511,7 +587,31 @@ fn read_and_parse_strict(
                 1,
                 1,
                 "D20",
-                format!("failed to read UTF-8 declaration file ({})", err.kind()),
+                "declaration path must be a regular file",
+            ));
+            return None;
+        }
+        Err(BoundedReadError::NotFound) => {
+            findings.push(CheckFinding::new(
+                "declaration-unreadable",
+                side,
+                rel,
+                1,
+                1,
+                "D20",
+                "declaration file disappeared before reading",
+            ));
+            return None;
+        }
+        Err(BoundedReadError::Io(kind)) => {
+            findings.push(CheckFinding::new(
+                "declaration-unreadable",
+                side,
+                rel,
+                1,
+                1,
+                "D20",
+                format!("failed to read UTF-8 declaration file ({kind})"),
             ));
             return None;
         }

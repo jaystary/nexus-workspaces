@@ -40,11 +40,13 @@ pub type K8sMinor = (u64, u64);
 /// Mapping of host Kubernetes minor to admitted virtual minors and their compatibility status.
 pub type HostToVirtualMap = BTreeMap<K8sMinor, BTreeMap<K8sMinor, CompatibilityStatus>>;
 
-/// Admitted virtual Kubernetes minor versions and host-to-virtual compatibility table (`U18`).
+/// Admitted virtual Kubernetes minor versions, admitted vCluster chart versions, and
+/// host-to-virtual compatibility table (`U18`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct U18Matrix {
     host_to_virtual: HostToVirtualMap,
     admitted_virtual_minors: BTreeSet<K8sMinor>,
+    admitted_vcluster_versions: Option<BTreeSet<String>>,
 }
 
 impl Default for U18Matrix {
@@ -55,7 +57,7 @@ impl Default for U18Matrix {
 
 impl U18Matrix {
     /// Default admitted matrix matching `charts/pins/vcluster-ring-defaults.yaml` (`WS1a`,
-    /// vCluster OSS `0.37.7`, virtual minors `1.34`, `1.35`, `1.36`).
+    /// vCluster OSS `0.37.7` / `0.38.0`, virtual minors `1.34`, `1.35`, `1.36`).
     #[must_use]
     pub fn default_pins() -> Self {
         let mut host_to_virtual = BTreeMap::new();
@@ -72,18 +74,21 @@ impl U18Matrix {
             host_to_virtual.insert(host, row);
         }
         let admitted_virtual_minors = BTreeSet::from([(1, 34), (1, 35), (1, 36)]);
+        let admitted_vcluster_versions =
+            Some(BTreeSet::from(["0.37.7".to_owned(), "0.38.0".to_owned()]));
         Self {
             host_to_virtual,
             admitted_virtual_minors,
+            admitted_vcluster_versions,
         }
     }
 
     /// Loads a [`U18Matrix`] from strict YAML.
     ///
     /// Supports:
-    /// 1. Full `charts/pins/vcluster-ring-defaults.yaml` (`kubernetesCompatibilityMatrix.hostToVirtual`)
-    /// 2. Standalone `hostToVirtual` mapping (`{ "1.35": { "1.35": "tested", ... } }`)
-    /// 3. Standalone `admittedVirtualMinors` list (`["1.34", "1.35", "1.36"]`)
+    /// 1. Full `charts/pins/vcluster-ring-defaults.yaml` (`vclusterChart` + `kubernetesCompatibilityMatrix.hostToVirtual`)
+    /// 2. Standalone `hostToVirtual` mapping (with optional `vclusterVersions`)
+    /// 3. Standalone `admittedVirtualMinors` list (with optional `vclusterVersions`)
     pub fn from_strict_yaml(yaml: &str) -> Result<Self, ModelError> {
         let root = parse_strict_yaml(yaml)?;
         let Some(root_obj) = root.as_object() else {
@@ -92,6 +97,8 @@ impl U18Matrix {
                 reason: "U18 matrix YAML root must be a mapping",
             });
         };
+
+        let admitted_vcluster_versions = parse_vcluster_versions(root_obj)?;
 
         let container = match root_obj.get("kubernetesCompatibilityMatrix") {
             Some(Value::Object(inner)) => inner,
@@ -102,6 +109,11 @@ impl U18Matrix {
                 });
             }
             None => root_obj,
+        };
+
+        let admitted_vcluster_versions = match admitted_vcluster_versions {
+            Some(set) => Some(set),
+            None => parse_vcluster_versions(container)?,
         };
 
         if let Some(h2v_val) = container.get("hostToVirtual") {
@@ -159,6 +171,7 @@ impl U18Matrix {
             return Ok(Self {
                 host_to_virtual,
                 admitted_virtual_minors,
+                admitted_vcluster_versions,
             });
         }
 
@@ -192,6 +205,7 @@ impl U18Matrix {
             return Ok(Self {
                 host_to_virtual: BTreeMap::new(),
                 admitted_virtual_minors,
+                admitted_vcluster_versions,
             });
         }
 
@@ -211,6 +225,16 @@ impl U18Matrix {
     #[must_use]
     pub fn admitted_virtual_minors(&self) -> &BTreeSet<(u64, u64)> {
         &self.admitted_virtual_minors
+    }
+
+    /// Returns `true` if `vcluster_version` is admitted by this U18 matrix (or if the matrix
+    /// file is a standalone virtual-minor-only override).
+    #[must_use]
+    pub fn is_vcluster_version_admitted(&self, vcluster_version: &str) -> bool {
+        match &self.admitted_vcluster_versions {
+            Some(set) => set.contains(vcluster_version),
+            None => true,
+        }
     }
 
     /// Returns `true` if `host_minor` is present in `hostToVirtual`.
@@ -237,6 +261,75 @@ impl U18Matrix {
     }
 }
 
+fn parse_vcluster_versions(
+    obj: &serde_json::Map<String, Value>,
+) -> Result<Option<BTreeSet<String>>, ModelError> {
+    if let Some(chart_val) = obj.get("vclusterChart") {
+        let Some(chart_obj) = chart_val.as_object() else {
+            return Err(ModelError::ConfigInvalid {
+                field: "u18Matrix",
+                reason: "`vclusterChart` must be a mapping",
+            });
+        };
+        let Some(ver) = chart_obj.get("version").and_then(Value::as_str) else {
+            return Err(ModelError::ConfigInvalid {
+                field: "u18Matrix",
+                reason: "`vclusterChart.version` must be a string",
+            });
+        };
+        if ver.is_empty() {
+            return Err(ModelError::ConfigInvalid {
+                field: "u18Matrix",
+                reason: "`vclusterChart.version` must be non-empty",
+            });
+        }
+        let mut set = BTreeSet::from([ver.to_owned()]);
+        if let Some(next_obj) = chart_obj
+            .get("nextEligibleRelease")
+            .and_then(Value::as_object)
+            && let Some(next_ver) = next_obj.get("version").and_then(Value::as_str)
+            && !next_ver.is_empty()
+        {
+            set.insert(next_ver.to_owned());
+        }
+        return Ok(Some(set));
+    }
+
+    if let Some(list_val) = obj.get("vclusterVersions") {
+        let Some(items) = list_val.as_array() else {
+            return Err(ModelError::ConfigInvalid {
+                field: "u18Matrix",
+                reason: "`vclusterVersions` must be a list of chart version strings",
+            });
+        };
+        if items.is_empty() {
+            return Err(ModelError::ConfigInvalid {
+                field: "u18Matrix",
+                reason: "`vclusterVersions` must not be empty",
+            });
+        }
+        let mut set = BTreeSet::new();
+        for item in items {
+            let Some(v) = item.as_str() else {
+                return Err(ModelError::ConfigInvalid {
+                    field: "u18Matrix",
+                    reason: "`vclusterVersions` entries must be strings",
+                });
+            };
+            if v.is_empty() {
+                return Err(ModelError::ConfigInvalid {
+                    field: "u18Matrix",
+                    reason: "`vclusterVersions` entries must be non-empty",
+                });
+            }
+            set.insert(v.to_owned());
+        }
+        return Ok(Some(set));
+    }
+
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,6 +344,9 @@ mod tests {
         assert!(!matrix.is_virtual_minor_admitted((1, 37), None));
         assert!(matrix.is_virtual_minor_admitted((1, 35), Some((1, 36))));
         assert!(!matrix.is_virtual_minor_admitted((1, 35), Some((1, 33))));
+        assert!(matrix.is_vcluster_version_admitted("0.37.7"));
+        assert!(matrix.is_vcluster_version_admitted("0.38.0"));
+        assert!(!matrix.is_vcluster_version_admitted("0.20.0"));
     }
 
     #[test]
