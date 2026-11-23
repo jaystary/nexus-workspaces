@@ -401,9 +401,47 @@ pub async fn run_change_detector<D, S>(
     }
 
     let mut observed: BTreeMap<StreamName, (Lifecycle, Option<String>)> = BTreeMap::new();
+
+    // Seed initial baseline without emitting duplicate StreamChanged events on the first tick,
+    // since `DeliveryReconciler::run` already performs a startup full reconcile pass.
+    let seed_streams = tokio::select! {
+        biased;
+        changed = shutdown.changed() => {
+            if changed.is_err() || *shutdown.borrow() {
+                return;
+            }
+            None
+        }
+        res = discovery.list_streams() => res.ok(),
+    };
+    if let Some(streams) = seed_streams {
+        for snap in streams {
+            let secret_rv = if matches!(snap.lifecycle, Lifecycle::Active | Lifecycle::Draining) {
+                let secret_name = DeliveryConfig::source_access_secret_name(&snap.name);
+                let read_res = tokio::select! {
+                    biased;
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            return;
+                        }
+                        continue;
+                    }
+                    res = store.get_source_access_secret(&snap.namespace, &secret_name) => res,
+                };
+                read_res
+                    .ok()
+                    .flatten()
+                    .and_then(|s| s.metadata.resource_version)
+            } else {
+                None
+            };
+            observed.insert(snap.name, (snap.lifecycle, secret_rv));
+        }
+    }
+
     let mut ticker = tokio::time::interval(poll_interval);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    // Skip immediate tick so we do not duplicate the reconciler's initial full resync.
+    // Skip immediate tick so we wait one full `poll_interval` after seeding.
     ticker.tick().await;
 
     loop {

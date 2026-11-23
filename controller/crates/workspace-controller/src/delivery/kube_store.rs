@@ -2,11 +2,13 @@
 //!
 //! Feature: WS5
 //!
-//! Enforces strict scope boundaries (`W6`, `W31`, `W37`):
+//! Enforces strict scope and RBAC boundaries (`W6`, `W31`, `W37`):
 //! - Source access Secrets (`vc-<name>-access`) are strictly read-only (`get_opt` only).
-//! - Delivery Secret mutations (`create`, `replace`, `delete`) are permanently bound to
-//!   `installation.delivery.namespace` and verified with `metadata.resourceVersion` /
-//!   `Preconditions { uid, resource_version }` against TOCTOU swaps.
+//! - Delivery Secret writes use Server-Side Apply (`Patch::Apply`, `force = false`, field manager
+//!   `workspace-controller`), requiring only `create` + `patch` verbs — never `update` (`PUT`).
+//! - Under `SPEC.md` §5.6 item (3) (`DeliveryAccessMode::SpecRbacWriteOnly`), the adapter issues
+//!   exclusively `apply` (`create`/`patch`) and `delete` calls against `delivery.namespace`, never
+//!   `get`, `list`, or `update`.
 //! - Zero delete or write operations exist on `Namespace`, `PersistentVolumeClaim`, or
 //!   `PersistentVolume`.
 
@@ -15,10 +17,10 @@ use core::str::FromStr;
 
 use k8s_openapi::api::core::v1::{Namespace, Secret};
 use kube::Api;
-use kube::api::{DeleteParams, ListParams, PostParams, Preconditions};
+use kube::api::{DeleteParams, ListParams, Patch, PatchParams, Preconditions};
 use workspace_model::domain::{DnsLabel, Lifecycle, StreamName};
 
-use crate::delivery::adapter::{DeliveryConfig, DeliveryError};
+use crate::delivery::adapter::{DeliveryConfig, DeliveryError, MANAGED_BY_VALUE};
 
 /// Observed runtime state of a declared Stream namespace on the host cluster.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,26 +47,30 @@ pub trait DeliverySecretStore: Send + Sync {
     ) -> impl Future<Output = Result<Option<Secret>, DeliveryError>> + Send;
 
     /// Reads a Secret by name inside `delivery_namespace()`. Returns `Ok(None)` on `404 Not Found`.
+    ///
+    /// Called only in [`crate::delivery::DeliveryAccessMode::ClientVerified`]; never invoked under
+    /// `SPEC.md` §5.6 write-only RBAC (`SpecRbacWriteOnly`).
     fn get_delivery_secret(
         &self,
         name: &str,
     ) -> impl Future<Output = Result<Option<Secret>, DeliveryError>> + Send;
 
     /// Lists Secrets inside `delivery_namespace()` matching `label_selector`.
+    ///
+    /// Called only in [`crate::delivery::DeliveryAccessMode::ClientVerified`]; never invoked under
+    /// `SPEC.md` §5.6 write-only RBAC (`SpecRbacWriteOnly`).
     fn list_delivery_secrets(
         &self,
         label_selector: &str,
     ) -> impl Future<Output = Result<Vec<Secret>, DeliveryError>> + Send;
 
-    /// Creates a new Secret strictly inside `delivery_namespace()`.
-    fn create_delivery_secret(
-        &self,
-        secret: &Secret,
-    ) -> impl Future<Output = Result<Secret, DeliveryError>> + Send;
-
-    /// Replaces an existing Secret strictly inside `delivery_namespace()`, preserving
-    /// `metadata.resource_version` for optimistic concurrency.
-    fn replace_delivery_secret(
+    /// Creates or updates a Secret strictly inside `delivery_namespace()` via Kubernetes
+    /// Server-Side Apply (`PATCH` with `fieldManager = workspace-controller`, `force = false`).
+    ///
+    /// Uses exclusively the `create` and `patch` RBAC verbs (`SPEC.md` §5.6 item 3) — zero `get`,
+    /// `list`, or `update` verbs — and refuses to overwrite fields owned by another manager
+    /// (`409 Conflict`).
+    fn apply_delivery_secret(
         &self,
         name: &str,
         secret: &Secret,
@@ -72,9 +78,9 @@ pub trait DeliverySecretStore: Send + Sync {
 
     /// Deletes an existing Secret strictly inside `delivery_namespace()`.
     ///
-    /// Passes `Preconditions { uid, resource_version }` when supplied to prevent TOCTOU deletion
-    /// of a swapped unowned Secret. Returns `Ok(true)` when deleted and `Ok(false)` when already
-    /// absent (`404 Not Found`).
+    /// Passes `Preconditions { uid, resource_version }` when supplied (in `ClientVerified` mode)
+    /// or performs a VAP-guarded direct delete (in `SpecRbacWriteOnly` mode). Returns `Ok(true)`
+    /// when deleted and `Ok(false)` when already absent (`404 Not Found`).
     fn delete_delivery_secret(
         &self,
         name: &str,
@@ -142,7 +148,7 @@ impl DeliverySecretStore for KubeDeliveryStore {
         source_namespace: &str,
         secret_name: &str,
     ) -> Result<Option<Secret>, DeliveryError> {
-        // Read-only Api handle: never exposes create/replace/patch/delete against source namespaces.
+        // Read-only Api handle: never exposes create/patch/update/delete against source namespaces.
         let source_api: Api<Secret> = Api::namespaced(self.client.clone(), source_namespace);
         source_api
             .get_opt(secret_name)
@@ -170,24 +176,19 @@ impl DeliverySecretStore for KubeDeliveryStore {
         Ok(list.items)
     }
 
-    async fn create_delivery_secret(&self, secret: &Secret) -> Result<Secret, DeliveryError> {
-        self.verify_target_namespace(secret)?;
-        self.delivery_api
-            .create(&PostParams::default(), secret)
-            .await
-            .map_err(|err| classify_kube_error("create_delivery_secret", &err))
-    }
-
-    async fn replace_delivery_secret(
+    async fn apply_delivery_secret(
         &self,
         name: &str,
         secret: &Secret,
     ) -> Result<Secret, DeliveryError> {
         self.verify_target_namespace(secret)?;
+        // Server-Side Apply without `force`: requires ONLY `create` + `patch` (SPEC.md §5.6 item 3)
+        // and rejects field conflicts against other managers with 409 Conflict.
+        let params = PatchParams::apply(MANAGED_BY_VALUE);
         self.delivery_api
-            .replace(name, &PostParams::default(), secret)
+            .patch(name, &params, &Patch::Apply(secret))
             .await
-            .map_err(|err| classify_kube_error("replace_delivery_secret", &err))
+            .map_err(|err| classify_kube_error("apply_delivery_secret", &err))
     }
 
     async fn delete_delivery_secret(
@@ -272,10 +273,12 @@ impl StreamDiscovery for KubeStreamDiscovery {
     }
 }
 
-/// Parses and validates a host Kubernetes [`Namespace`] as a [`StreamSnapshot`] (`SPEC.md` §4.4,
-/// `W2`, `W31`).
+/// Parses and validates a host Kubernetes [`Namespace`] as a [`StreamSnapshot`] (`SPEC.md` §4.4
+/// item 1, D3, `W2`, `W31`).
 ///
-/// Rejects (returns `None` with a structured warning) any namespace that:
+/// By `SPEC.md` D3, one installation owns one host cluster, and §4.4 item (1) labels `stream-<name>`
+/// with the Stream, its lifecycle, pool, runtime, and `usesKernel` under `labelPrefix`. Rejects
+/// (returns `None` with a structured warning) any namespace that:
 /// - is terminating (`metadata.deletion_timestamp.is_some()`),
 /// - lacks a valid `<labelPrefix>/stream` or `<labelPrefix>/lifecycle` label,
 /// - does not have `metadata.name == stream-<stream>`, or
@@ -425,7 +428,7 @@ mod tests {
         assert!(parse_stream_namespace(&cfg, &spoof_ns).is_none());
 
         // Different installation label -> refused (W31).
-        let mut foreign_labels = ok_labels.clone();
+        let mut foreign_labels = ok_labels;
         foreign_labels.insert(cfg.installation_label_key(), "other-inst".to_owned());
         let foreign_ns = make_namespace("stream-harbor", foreign_labels);
         assert!(parse_stream_namespace(&cfg, &foreign_ns).is_none());

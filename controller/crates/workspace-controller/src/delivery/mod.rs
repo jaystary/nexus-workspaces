@@ -20,8 +20,9 @@ use workspace_model::LOCAL_OPERATIONAL_TASK_LABEL;
 pub use adapter::{
     ARGOCD_SECRET_TYPE_CLUSTER_VALUE, ARGOCD_SECRET_TYPE_LABEL_KEY, ClusterAccess, ClusterAuth,
     DEFAULT_DELIVERY_POLL_SECS, DEFAULT_DELIVERY_RESYNC_SECS, DEFAULT_SECRET_NAME_PREFIX,
-    DeliveryAction, DeliveryAdapter, DeliveryConfig, DeliveryError, MANAGED_BY_VALUE,
-    ReconcileOutcome, ReconcileReport,
+    DeliveryAccessMode, DeliveryAction, DeliveryAdapter, DeliveryConfig, DeliveryError,
+    MANAGED_BY_VALUE, MAX_DELIVERY_RESYNC_SECS, MIN_DELIVERY_RESYNC_SECS, ReconcileOutcome,
+    ReconcileReport,
 };
 pub use argocd::{
     ArgoCdDeliveryAdapter, KUBECONFIG_SECRET_KEY, build_desired_cluster_secret,
@@ -34,7 +35,7 @@ pub use kube_store::{
 };
 pub use reconciler::{DeliveryEvent, DeliveryReconciler, run_change_detector};
 
-/// Bounded channel capacity for coalescing delivery reconciliation trigger events.
+/// Bounded channel capacity for coalescing delivery reconciliation trigger events *(Vorschlag)*.
 const EVENT_CHANNEL_CAPACITY: usize = 128;
 
 /// Spawns the leader-scoped Kubernetes delivery access reconciler and its change-detector task.

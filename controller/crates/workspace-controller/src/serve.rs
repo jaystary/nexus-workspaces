@@ -475,8 +475,16 @@ fn ensure_leader_task_started(
     active: &mut Option<(watch::Sender<bool>, JoinHandle<()>)>,
     spawner: Option<&LeaderTaskSpawner>,
 ) {
-    if active.is_some() {
-        return;
+    if let Some((_, handle)) = active.as_ref() {
+        if !handle.is_finished() {
+            return;
+        }
+        // Reap unexpectedly terminated task so leadership renewal self-heals via respawn.
+        let _ = active.take();
+        tracing::warn!(
+            event = "leader_task_exited_unexpectedly",
+            task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+        );
     }
     if let Some(spawn_fn) = spawner {
         let (stop_tx, stop_rx) = watch::channel(false);

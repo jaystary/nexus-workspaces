@@ -1,38 +1,40 @@
-//! Argo CD implementation of [`DeliveryAdapter`] and hardened kubeconfig extractor (`SPEC.md`
-//! §§4.4, 4.6, 5.5, 7.3; `W6`, `W18`, `W31`, `W33`).
+//! Argo CD implementation of [`DeliveryAdapter`] and strict-YAML kubeconfig extractor (`SPEC.md`
+//! §§4.4, 4.6, 5.5, 5.6, 7.3; `W6`, `W18`, `W31`, `W33`).
 //!
 //! Feature: WS5
 //!
-//! - Parses exported virtual-cluster kubeconfig Secrets (`vc-<name>-access`) via `saphyr-parser`
-//!   without ever logging credentials or reading local filesystem paths referenced in YAML.
+//! - Parses exported virtual-cluster kubeconfig Secrets (`vc-<name>-access`) via
+//!   `workspace_model::strict_yaml::parse_strict_yaml` (`D20`) without ever logging credentials or
+//!   reading local filesystem paths referenced in YAML.
 //! - Writes, updates, and deletes `argocd.argoproj.io/secret-type: cluster` Secrets strictly
 //!   within `installation.delivery.namespace`, targeting
 //!   `https://vc-<name>.stream-<name>.svc:443` with `tlsClientConfig.insecure: false`.
-//! - Enforces a strict ownership guard (`<labelPrefix>/managed-by: workspace-controller` AND
-//!   `<labelPrefix>/installation: <installation.name>` AND cluster secret-type/stream labels) so
-//!   unrelated Secrets can never be overwritten or deleted.
+//! - Uses Server-Side Apply (`Patch::Apply`, `force = false`) and `delete` — matching `SPEC.md`
+//!   §5.6 item (3) (`create`, `patch`, `delete` — zero `get`, `list`, or `update` in
+//!   `DeliveryAccessMode::SpecRbacWriteOnly`), while also supporting client-side ownership checks
+//!   and orphan sweeps in `DeliveryAccessMode::ClientVerified`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 
 use k8s_openapi::ByteString;
 use k8s_openapi::api::core::v1::Secret;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
-use saphyr_parser::{Event, Parser, ScalarStyle};
 use serde::Serialize;
+use serde_json::{Map, Value};
 use workspace_model::domain::StreamName;
 use workspace_model::error::Redacted;
+use workspace_model::strict_yaml::parse_strict_yaml;
 
 use crate::delivery::adapter::{
     ARGOCD_SECRET_TYPE_CLUSTER_VALUE, ARGOCD_SECRET_TYPE_LABEL_KEY, ClusterAccess, ClusterAuth,
-    DeliveryAction, DeliveryAdapter, DeliveryConfig, DeliveryError, MANAGED_BY_VALUE,
+    DeliveryAccessMode, DeliveryAction, DeliveryAdapter, DeliveryConfig, DeliveryError,
+    MANAGED_BY_VALUE,
 };
 use crate::delivery::kube_store::DeliverySecretStore;
 
-/// Maximum permitted kubeconfig YAML byte size in `vc-<name>-access` (1 MiB DoS bound).
+/// Maximum permitted kubeconfig YAML byte size in `vc-<name>-access` (1 MiB DoS bound *(Vorschlag)*).
 const MAX_KUBECONFIG_BYTES: usize = 1024 * 1024;
-
-/// Maximum permitted YAML container nesting depth inside an exported kubeconfig.
-const MAX_KUBECONFIG_DEPTH: usize = 32;
 
 /// Key holding the exported kubeconfig YAML inside `vc-<name>-access` (`SPEC.md` §4.4, U6).
 pub const KUBECONFIG_SECRET_KEY: &str = "config";
@@ -42,6 +44,10 @@ pub const KUBECONFIG_SECRET_KEY: &str = "config";
 pub struct ArgoCdDeliveryAdapter<S> {
     config: DeliveryConfig,
     store: S,
+    /// Tracks the last observed server `metadata.resourceVersion` per Stream in
+    /// [`DeliveryAccessMode::SpecRbacWriteOnly`] so unchanged Server-Side Apply responses
+    /// (`RV_before == RV_after`, zero etcd writes) classify cleanly as [`DeliveryAction::Noop`].
+    last_applied_rv: Arc<Mutex<BTreeMap<StreamName, Option<String>>>>,
 }
 
 impl<S> ArgoCdDeliveryAdapter<S>
@@ -59,7 +65,11 @@ where
                 expected_namespace: config.delivery_namespace().as_str().to_owned(),
             });
         }
-        Ok(Self { config, store })
+        Ok(Self {
+            config,
+            store,
+            last_applied_rv: Arc::new(Mutex::new(BTreeMap::new())),
+        })
     }
 
     /// Borrows the adapter's validated delivery configuration.
@@ -72,6 +82,27 @@ where
     #[must_use]
     pub const fn store(&self) -> &S {
         &self.store
+    }
+
+    fn record_applied_rv(&self, stream: &StreamName, new_rv: Option<String>) -> DeliveryAction {
+        let mut guard = self
+            .last_applied_rv
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let prev = guard.insert(stream.clone(), new_rv.clone());
+        match prev {
+            None => DeliveryAction::Created,
+            Some(prev_rv) if prev_rv.is_some() && prev_rv == new_rv => DeliveryAction::Noop,
+            Some(_) => DeliveryAction::Updated,
+        }
+    }
+
+    fn clear_applied_rv(&self, stream: &StreamName) {
+        let mut guard = self
+            .last_applied_rv
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(stream);
     }
 }
 
@@ -93,21 +124,37 @@ where
         let secret_name = self.config.cluster_secret_name(&access.stream);
         let desired = build_desired_cluster_secret(&self.config, access)?;
 
-        match self.store.get_delivery_secret(&secret_name).await? {
-            None => {
-                self.store.create_delivery_secret(&desired).await?;
-                Ok(DeliveryAction::Created)
-            }
-            Some(existing) => {
-                verify_owned_secret(&self.config, &existing, Some(&access.stream))?;
-                if is_secret_in_sync(&self.config, &existing, &desired) {
-                    return Ok(DeliveryAction::Noop);
-                }
-                let updated = merge_owned_secret_update(&self.config, &existing, desired);
-                self.store
-                    .replace_delivery_secret(&secret_name, &updated)
+        match self.config.access_mode() {
+            DeliveryAccessMode::SpecRbacWriteOnly => {
+                // Exact SPEC.md §5.6 item (3): Server-Side Apply uses ONLY `create` + `patch`
+                // (never `get`, `list`, or `update`). Server returns identical `resourceVersion`
+                // on unchanged payloads (zero etcd writes) and rejects conflicting managers (409)
+                // or VAP violations (403).
+                let applied = self
+                    .store
+                    .apply_delivery_secret(&secret_name, &desired)
                     .await?;
-                Ok(DeliveryAction::Updated)
+                Ok(self.record_applied_rv(&access.stream, applied.metadata.resource_version))
+            }
+            DeliveryAccessMode::ClientVerified => {
+                match self.store.get_delivery_secret(&secret_name).await? {
+                    None => {
+                        self.store
+                            .apply_delivery_secret(&secret_name, &desired)
+                            .await?;
+                        Ok(DeliveryAction::Created)
+                    }
+                    Some(existing) => {
+                        verify_owned_secret(&self.config, &existing, Some(&access.stream))?;
+                        if is_secret_in_sync(&existing, &desired) {
+                            return Ok(DeliveryAction::Noop);
+                        }
+                        self.store
+                            .apply_delivery_secret(&secret_name, &desired)
+                            .await?;
+                        Ok(DeliveryAction::Updated)
+                    }
+                }
             }
         }
     }
@@ -117,29 +164,55 @@ where
         stream: &StreamName,
     ) -> Result<DeliveryAction, DeliveryError> {
         let secret_name = self.config.cluster_secret_name(stream);
-        let Some(existing) = self.store.get_delivery_secret(&secret_name).await? else {
-            return Ok(DeliveryAction::Noop);
-        };
 
-        verify_owned_secret(&self.config, &existing, Some(stream))?;
+        match self.config.access_mode() {
+            DeliveryAccessMode::SpecRbacWriteOnly => {
+                // Exact SPEC.md §5.6 item (3): direct `delete` guarded server-side by the §5.5
+                // ValidatingAdmissionPolicy; `404 Not Found` maps to `Noop`.
+                let deleted = self
+                    .store
+                    .delete_delivery_secret(&secret_name, None, None)
+                    .await?;
+                self.clear_applied_rv(stream);
+                Ok(if deleted {
+                    DeliveryAction::Deleted
+                } else {
+                    DeliveryAction::Noop
+                })
+            }
+            DeliveryAccessMode::ClientVerified => {
+                let Some(existing) = self.store.get_delivery_secret(&secret_name).await? else {
+                    return Ok(DeliveryAction::Noop);
+                };
 
-        let deleted = self
-            .store
-            .delete_delivery_secret(
-                &secret_name,
-                existing.metadata.uid.as_deref(),
-                existing.metadata.resource_version.as_deref(),
-            )
-            .await?;
+                verify_owned_secret(&self.config, &existing, Some(stream))?;
 
-        if deleted {
-            Ok(DeliveryAction::Deleted)
-        } else {
-            Ok(DeliveryAction::Noop)
+                let deleted = self
+                    .store
+                    .delete_delivery_secret(
+                        &secret_name,
+                        existing.metadata.uid.as_deref(),
+                        existing.metadata.resource_version.as_deref(),
+                    )
+                    .await?;
+
+                Ok(if deleted {
+                    DeliveryAction::Deleted
+                } else {
+                    DeliveryAction::Noop
+                })
+            }
         }
     }
 
     async fn list_owned_registrations(&self) -> Result<Vec<StreamName>, DeliveryError> {
+        if self.config.access_mode() == DeliveryAccessMode::SpecRbacWriteOnly {
+            // SPEC.md §5.6 item (3) intentionally omits `list` on Secrets in `delivery.namespace`;
+            // under §4.6 every Stream moves through `detached` before deletion, removing its
+            // registration prior to namespace removal.
+            return Ok(Vec::new());
+        }
+
         let selector = owned_label_selector(&self.config);
         let secrets = self.store.list_delivery_secrets(&selector).await?;
         let mut streams = BTreeSet::new();
@@ -306,7 +379,7 @@ struct ArgoCdTlsClientConfig<'a> {
     key_data: Option<&'a str>,
 }
 
-/// Builds the canonical Argo CD cluster `Secret` for `access`.
+/// Builds the canonical Argo CD cluster `Secret` for `access` ready for Server-Side Apply.
 pub fn build_desired_cluster_secret(
     config: &DeliveryConfig,
     access: &ClusterAccess,
@@ -341,12 +414,6 @@ pub fn build_desired_cluster_secret(
             reason: "failed to encode delivery cluster JSON configuration",
         })?;
 
-    let fingerprint = compute_secret_fingerprint(
-        access.stream.as_str(),
-        &access.server,
-        config_json.as_bytes(),
-    );
-
     let mut labels = BTreeMap::new();
     labels.insert(
         ARGOCD_SECRET_TYPE_LABEL_KEY.to_owned(),
@@ -358,9 +425,6 @@ pub fn build_desired_cluster_secret(
         config.installation_label_key(),
         config.installation_name().as_str().to_owned(),
     );
-
-    let mut annotations = BTreeMap::new();
-    annotations.insert(config.fingerprint_annotation_key(), fingerprint);
 
     let mut data = BTreeMap::new();
     data.insert(
@@ -378,7 +442,6 @@ pub fn build_desired_cluster_secret(
             name: Some(config.cluster_secret_name(&access.stream)),
             namespace: Some(config.delivery_namespace().as_str().to_owned()),
             labels: Some(labels),
-            annotations: Some(annotations),
             ..ObjectMeta::default()
         },
         type_: Some("Opaque".to_owned()),
@@ -387,7 +450,7 @@ pub fn build_desired_cluster_secret(
     })
 }
 
-fn is_secret_in_sync(config: &DeliveryConfig, existing: &Secret, desired: &Secret) -> bool {
+fn is_secret_in_sync(existing: &Secret, desired: &Secret) -> bool {
     let existing_type = existing.type_.as_deref().unwrap_or("Opaque");
     if existing_type != "Opaque" {
         return false;
@@ -409,71 +472,7 @@ fn is_secret_in_sync(config: &DeliveryConfig, existing: &Secret, desired: &Secre
         }
     }
 
-    let fp_key = config.fingerprint_annotation_key();
-    let existing_fp = existing
-        .metadata
-        .annotations
-        .as_ref()
-        .and_then(|a| a.get(&fp_key));
-    let desired_fp = desired
-        .metadata
-        .annotations
-        .as_ref()
-        .and_then(|a| a.get(&fp_key));
-
-    existing_fp.is_some() && existing_fp == desired_fp
-}
-
-fn merge_owned_secret_update(
-    config: &DeliveryConfig,
-    existing: &Secret,
-    desired: Secret,
-) -> Secret {
-    let mut labels = existing.metadata.labels.clone().unwrap_or_default();
-    if let Some(desired_labels) = desired.metadata.labels {
-        for (k, v) in desired_labels {
-            labels.insert(k, v);
-        }
-    }
-
-    let mut annotations = existing.metadata.annotations.clone().unwrap_or_default();
-    let fp_key = config.fingerprint_annotation_key();
-    if let Some(fp_val) = desired
-        .metadata
-        .annotations
-        .as_ref()
-        .and_then(|a| a.get(&fp_key))
-    {
-        annotations.insert(fp_key, fp_val.clone());
-    }
-
-    Secret {
-        metadata: ObjectMeta {
-            name: desired.metadata.name,
-            namespace: desired.metadata.namespace,
-            uid: existing.metadata.uid.clone(),
-            resource_version: existing.metadata.resource_version.clone(),
-            creation_timestamp: existing.metadata.creation_timestamp.clone(),
-            finalizers: existing.metadata.finalizers.clone(),
-            labels: Some(labels),
-            annotations: Some(annotations),
-            ..ObjectMeta::default()
-        },
-        type_: Some("Opaque".to_owned()),
-        data: desired.data,
-        ..Secret::default()
-    }
-}
-
-/// Computes a non-reversible `sha256:<hex>` fingerprint over canonical cluster Secret fields.
-fn compute_secret_fingerprint(name: &str, server: &str, config_json: &[u8]) -> String {
-    let mut preimage = Vec::with_capacity(name.len() + server.len() + config_json.len() + 2);
-    preimage.extend_from_slice(name.as_bytes());
-    preimage.push(0);
-    preimage.extend_from_slice(server.as_bytes());
-    preimage.push(0);
-    preimage.extend_from_slice(config_json);
-    format!("sha256:{}", sha256_hex(&preimage))
+    true
 }
 
 /// Extracts and validates [`ClusterAccess`] from a Stream's exported `vc-<name>-access` Secret
@@ -518,9 +517,10 @@ pub fn extract_cluster_access_from_secret(
     parse_kubeconfig_yaml(stream, yaml_text)
 }
 
-/// Parses an exported Kubernetes kubeconfig YAML document with `saphyr-parser`, refusing
-/// ambiguous/unsafe YAML features, local file-path credential references, insecure TLS settings,
-/// and cross-Stream or cross-installation server URLs (`W31`).
+/// Parses an exported Kubernetes kubeconfig YAML document via
+/// `workspace_model::strict_yaml::parse_strict_yaml` (`SPEC.md` D20), refusing ambiguous/unsafe
+/// YAML features, local file-path credential references, insecure TLS settings, and cross-Stream
+/// or cross-installation server URLs (`W31`).
 ///
 /// Error messages never echo raw YAML tokens, certificates, private keys, or bearer tokens.
 pub fn parse_kubeconfig_yaml(
@@ -534,14 +534,13 @@ pub fn parse_kubeconfig_yaml(
         });
     }
 
-    let root =
-        parse_hardened_yaml(yaml_text).map_err(|reason| DeliveryError::InvalidKubeconfig {
-            stream: stream.as_str().to_owned(),
-            reason,
-        })?;
+    let root = parse_strict_yaml(yaml_text).map_err(|_| DeliveryError::InvalidKubeconfig {
+        stream: stream.as_str().to_owned(),
+        reason: "exported kubeconfig failed strict YAML validation",
+    })?;
 
     let root_map = root
-        .as_mapping()
+        .as_object()
         .ok_or_else(|| DeliveryError::InvalidKubeconfig {
             stream: stream.as_str().to_owned(),
             reason: "kubeconfig root must be a YAML mapping",
@@ -552,7 +551,7 @@ pub fn parse_kubeconfig_yaml(
     let contexts = parse_optional_named_entries(root_map, "contexts", "context", stream)?;
 
     let current_context = match root_map.get("current-context") {
-        None | Some(YamlNode::Null) => None,
+        None | Some(Value::Null) => None,
         Some(node) => {
             let s = node
                 .as_str()
@@ -572,18 +571,21 @@ pub fn parse_kubeconfig_yaml(
     let (cluster_map, user_map) =
         resolve_cluster_and_user(&clusters, &users, &contexts, current_context, stream)?;
 
-    // Refuse any local filesystem path references so untrusted kubeconfigs cannot request LFI.
+    // Refuse any local filesystem path credential references in either map independently so a
+    // `null` in `cluster` can never mask a file path in `user`.
     for forbidden_file_key in [
         "certificate-authority",
         "client-certificate",
         "client-key",
         "tokenFile",
     ] {
-        if let Some(node) = cluster_map
+        let in_cluster = cluster_map
             .get(forbidden_file_key)
-            .or_else(|| user_map.get(forbidden_file_key))
-            && !matches!(node, YamlNode::Null)
-        {
+            .is_some_and(|v| !v.is_null());
+        let in_user = user_map
+            .get(forbidden_file_key)
+            .is_some_and(|v| !v.is_null());
+        if in_cluster || in_user {
             return Err(DeliveryError::InvalidKubeconfig {
                 stream: stream.as_str().to_owned(),
                 reason: "file-path credential references are forbidden; inline base64 data is required",
@@ -591,12 +593,12 @@ pub fn parse_kubeconfig_yaml(
         }
     }
 
-    // Refuse insecure-skip-tls-verify: true unconditionally.
+    // Refuse insecure-skip-tls-verify: true unconditionally (parse_strict_yaml already rejects
+    // YAML 1.1 plain `yes`/`on` booleans).
     if let Some(insecure_node) = cluster_map.get("insecure-skip-tls-verify") {
         let is_insecure = match insecure_node {
-            YamlNode::Bool(b) => *b,
-            YamlNode::Str(s) => s.eq_ignore_ascii_case("true"),
-            YamlNode::Null => false,
+            Value::Bool(b) => *b,
+            Value::Null => false,
             _ => {
                 return Err(DeliveryError::InvalidKubeconfig {
                     stream: stream.as_str().to_owned(),
@@ -613,7 +615,7 @@ pub fn parse_kubeconfig_yaml(
 
     let raw_server = cluster_map
         .get("server")
-        .and_then(YamlNode::as_str)
+        .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| DeliveryError::InvalidKubeconfig {
@@ -624,7 +626,7 @@ pub fn parse_kubeconfig_yaml(
 
     let raw_ca = cluster_map
         .get("certificate-authority-data")
-        .and_then(YamlNode::as_str)
+        .and_then(Value::as_str)
         .ok_or_else(|| DeliveryError::InvalidKubeconfig {
             stream: stream.as_str().to_owned(),
             reason: "kubeconfig cluster is missing required `certificate-authority-data`",
@@ -689,13 +691,16 @@ pub fn parse_kubeconfig_yaml(
     })
 }
 
+type JsonMap = Map<String, Value>;
+type NamedSectionMap<'a> = BTreeMap<&'a str, &'a JsonMap>;
+
 fn optional_non_empty_str<'a>(
-    map: &'a BTreeMap<String, YamlNode>,
+    map: &'a JsonMap,
     key: &'static str,
     stream: &StreamName,
 ) -> Result<Option<&'a str>, DeliveryError> {
     match map.get(key) {
-        None | Some(YamlNode::Null) => Ok(None),
+        None | Some(Value::Null) => Ok(None),
         Some(node) => {
             let s = node
                 .as_str()
@@ -733,11 +738,11 @@ fn validate_kubeconfig_server_url(
 }
 
 fn parse_named_entries<'a>(
-    root: &'a BTreeMap<String, YamlNode>,
+    root: &'a JsonMap,
     list_key: &'static str,
     inner_key: &'static str,
     stream: &StreamName,
-) -> Result<BTreeMap<&'a str, &'a BTreeMap<String, YamlNode>>, DeliveryError> {
+) -> Result<NamedSectionMap<'a>, DeliveryError> {
     let Some(list_node) = root.get(list_key) else {
         return Err(DeliveryError::InvalidKubeconfig {
             stream: stream.as_str().to_owned(),
@@ -748,24 +753,24 @@ fn parse_named_entries<'a>(
 }
 
 fn parse_optional_named_entries<'a>(
-    root: &'a BTreeMap<String, YamlNode>,
+    root: &'a JsonMap,
     list_key: &'static str,
     inner_key: &'static str,
     stream: &StreamName,
-) -> Result<BTreeMap<&'a str, &'a BTreeMap<String, YamlNode>>, DeliveryError> {
+) -> Result<NamedSectionMap<'a>, DeliveryError> {
     match root.get(list_key) {
-        None | Some(YamlNode::Null) => Ok(BTreeMap::new()),
+        None | Some(Value::Null) => Ok(BTreeMap::new()),
         Some(list_node) => parse_named_entry_sequence(list_node, inner_key, stream),
     }
 }
 
 fn parse_named_entry_sequence<'a>(
-    list_node: &'a YamlNode,
+    list_node: &'a Value,
     inner_key: &'static str,
     stream: &StreamName,
-) -> Result<BTreeMap<&'a str, &'a BTreeMap<String, YamlNode>>, DeliveryError> {
+) -> Result<NamedSectionMap<'a>, DeliveryError> {
     let items = list_node
-        .as_sequence()
+        .as_array()
         .ok_or_else(|| DeliveryError::InvalidKubeconfig {
             stream: stream.as_str().to_owned(),
             reason: "kubeconfig section must be a YAML sequence",
@@ -773,14 +778,14 @@ fn parse_named_entry_sequence<'a>(
     let mut map = BTreeMap::new();
     for item in items {
         let entry = item
-            .as_mapping()
+            .as_object()
             .ok_or_else(|| DeliveryError::InvalidKubeconfig {
                 stream: stream.as_str().to_owned(),
                 reason: "kubeconfig list entry must be a YAML mapping",
             })?;
         let name = entry
             .get("name")
-            .and_then(YamlNode::as_str)
+            .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| DeliveryError::InvalidKubeconfig {
@@ -789,7 +794,7 @@ fn parse_named_entry_sequence<'a>(
             })?;
         let inner = entry
             .get(inner_key)
-            .and_then(YamlNode::as_mapping)
+            .and_then(Value::as_object)
             .ok_or_else(|| DeliveryError::InvalidKubeconfig {
                 stream: stream.as_str().to_owned(),
                 reason: "kubeconfig list entry is missing nested mapping",
@@ -804,16 +809,13 @@ fn parse_named_entry_sequence<'a>(
     Ok(map)
 }
 
-type YamlMapping = BTreeMap<String, YamlNode>;
-type NamedSectionMap<'a> = BTreeMap<&'a str, &'a YamlMapping>;
-
 fn resolve_cluster_and_user<'a>(
     clusters: &NamedSectionMap<'a>,
     users: &NamedSectionMap<'a>,
     contexts: &NamedSectionMap<'a>,
     current_context: Option<&str>,
     stream: &StreamName,
-) -> Result<(&'a YamlMapping, &'a YamlMapping), DeliveryError> {
+) -> Result<(&'a JsonMap, &'a JsonMap), DeliveryError> {
     if let Some(ctx_name) = current_context {
         let ctx = contexts
             .get(ctx_name)
@@ -847,12 +849,12 @@ fn resolve_cluster_and_user<'a>(
 fn resolve_from_context<'a>(
     clusters: &NamedSectionMap<'a>,
     users: &NamedSectionMap<'a>,
-    ctx: &'a YamlMapping,
+    ctx: &'a JsonMap,
     stream: &StreamName,
-) -> Result<(&'a YamlMapping, &'a YamlMapping), DeliveryError> {
+) -> Result<(&'a JsonMap, &'a JsonMap), DeliveryError> {
     let cluster_name = ctx
         .get("cluster")
-        .and_then(YamlNode::as_str)
+        .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| DeliveryError::InvalidKubeconfig {
@@ -861,7 +863,7 @@ fn resolve_from_context<'a>(
         })?;
     let user_name = ctx
         .get("user")
-        .and_then(YamlNode::as_str)
+        .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| DeliveryError::InvalidKubeconfig {
@@ -884,219 +886,6 @@ fn resolve_from_context<'a>(
     Ok((cluster, user))
 }
 
-enum YamlNode {
-    Null,
-    Bool(bool),
-    Str(String),
-    Seq(Vec<YamlNode>),
-    Map(BTreeMap<String, YamlNode>),
-}
-
-impl YamlNode {
-    fn as_str(&self) -> Option<&str> {
-        match self {
-            Self::Str(s) => Some(s.as_str()),
-            _ => None,
-        }
-    }
-
-    fn as_sequence(&self) -> Option<&[YamlNode]> {
-        match self {
-            Self::Seq(items) => Some(items.as_slice()),
-            _ => None,
-        }
-    }
-
-    fn as_mapping(&self) -> Option<&BTreeMap<String, YamlNode>> {
-        match self {
-            Self::Map(map) => Some(map),
-            _ => None,
-        }
-    }
-}
-
-enum YamlFrame {
-    Seq(Vec<YamlNode>),
-    Map {
-        entries: BTreeMap<String, YamlNode>,
-        pending_key: Option<String>,
-    },
-}
-
-/// Hardened single-document YAML parser built directly on `saphyr-parser`.
-///
-/// Refuses `%YAML`/`%TAG` directives, anchors, aliases, explicit tags, merge keys (`<<`),
-/// duplicate keys, multiple documents, non-string keys, and excessive container nesting, while
-/// returning static error messages that never echo secret scalar contents.
-fn parse_hardened_yaml(input: &str) -> Result<YamlNode, &'static str> {
-    for raw_line in input.lines() {
-        let trimmed = raw_line.trim_start();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if trimmed.starts_with("%YAML") || trimmed.starts_with("%TAG") {
-            return Err("YAML directives are forbidden in exported kubeconfig");
-        }
-        break;
-    }
-
-    let mut parser = Parser::new_from_str(input);
-    let mut stack: Vec<YamlFrame> = Vec::new();
-    let mut root: Option<YamlNode> = None;
-    let mut doc_count: usize = 0;
-    let mut in_document = false;
-
-    for item in &mut parser {
-        let (event, _span) = item.map_err(|_| "invalid YAML syntax in exported kubeconfig")?;
-        match event {
-            Event::Nothing | Event::StreamStart | Event::StreamEnd => {}
-            Event::DocumentStart(_) => {
-                doc_count = doc_count.saturating_add(1);
-                if doc_count > 1 {
-                    return Err("multiple YAML documents are forbidden in exported kubeconfig");
-                }
-                in_document = true;
-            }
-            Event::DocumentEnd => {
-                in_document = false;
-            }
-            Event::Alias(_) => {
-                return Err("YAML aliases are forbidden in exported kubeconfig");
-            }
-            Event::SequenceStart(anchor_id, tag) => {
-                if anchor_id != 0 || tag.is_some() {
-                    return Err("YAML anchors and tags are forbidden in exported kubeconfig");
-                }
-                if expecting_map_key(&stack) {
-                    return Err("YAML mapping keys must be strings");
-                }
-                if stack.len() >= MAX_KUBECONFIG_DEPTH {
-                    return Err("kubeconfig YAML nesting exceeds maximum depth");
-                }
-                stack.push(YamlFrame::Seq(Vec::new()));
-            }
-            Event::SequenceEnd => {
-                let Some(YamlFrame::Seq(items)) = stack.pop() else {
-                    return Err("mismatched YAML sequence end");
-                };
-                attach_yaml_node(&mut stack, &mut root, YamlNode::Seq(items))?;
-            }
-            Event::MappingStart(anchor_id, tag) => {
-                if anchor_id != 0 || tag.is_some() {
-                    return Err("YAML anchors and tags are forbidden in exported kubeconfig");
-                }
-                if expecting_map_key(&stack) {
-                    return Err("YAML mapping keys must be strings");
-                }
-                if stack.len() >= MAX_KUBECONFIG_DEPTH {
-                    return Err("kubeconfig YAML nesting exceeds maximum depth");
-                }
-                stack.push(YamlFrame::Map {
-                    entries: BTreeMap::new(),
-                    pending_key: None,
-                });
-            }
-            Event::MappingEnd => {
-                let Some(YamlFrame::Map {
-                    entries,
-                    pending_key: None,
-                }) = stack.pop()
-                else {
-                    return Err("mismatched or incomplete YAML mapping");
-                };
-                attach_yaml_node(&mut stack, &mut root, YamlNode::Map(entries))?;
-            }
-            Event::Scalar(raw, style, anchor_id, tag) => {
-                if anchor_id != 0 || tag.is_some() {
-                    return Err("YAML anchors and tags are forbidden in exported kubeconfig");
-                }
-                if !in_document {
-                    return Err("scalar outside YAML document");
-                }
-                if expecting_map_key(&stack) {
-                    if style == ScalarStyle::Plain && raw == "<<" {
-                        return Err("YAML merge keys are forbidden in exported kubeconfig");
-                    }
-                    if raw.is_empty() && style == ScalarStyle::Plain {
-                        return Err("empty YAML mapping key is forbidden");
-                    }
-                    let Some(YamlFrame::Map {
-                        entries,
-                        pending_key,
-                    }) = stack.last_mut()
-                    else {
-                        return Err("internal YAML parser state error");
-                    };
-                    if entries.contains_key(raw.as_ref()) {
-                        return Err("duplicate YAML mapping key in exported kubeconfig");
-                    }
-                    *pending_key = Some(raw.into_owned());
-                } else {
-                    let node = match style {
-                        ScalarStyle::Plain => match raw.as_ref() {
-                            "" | "null" | "~" => YamlNode::Null,
-                            "true" | "True" | "TRUE" => YamlNode::Bool(true),
-                            "false" | "False" | "FALSE" => YamlNode::Bool(false),
-                            _ => YamlNode::Str(raw.into_owned()),
-                        },
-                        ScalarStyle::SingleQuoted
-                        | ScalarStyle::DoubleQuoted
-                        | ScalarStyle::Literal
-                        | ScalarStyle::Folded => YamlNode::Str(raw.into_owned()),
-                    };
-                    attach_yaml_node(&mut stack, &mut root, node)?;
-                }
-            }
-        }
-    }
-
-    if !stack.is_empty() {
-        return Err("unclosed YAML container in exported kubeconfig");
-    }
-
-    root.ok_or("exported kubeconfig contains no YAML document")
-}
-
-fn expecting_map_key(stack: &[YamlFrame]) -> bool {
-    matches!(
-        stack.last(),
-        Some(YamlFrame::Map {
-            pending_key: None,
-            ..
-        })
-    )
-}
-
-fn attach_yaml_node(
-    stack: &mut [YamlFrame],
-    root: &mut Option<YamlNode>,
-    node: YamlNode,
-) -> Result<(), &'static str> {
-    match stack.last_mut() {
-        None => {
-            if root.is_some() {
-                return Err("multiple YAML root values are forbidden");
-            }
-            *root = Some(node);
-            Ok(())
-        }
-        Some(YamlFrame::Seq(items)) => {
-            items.push(node);
-            Ok(())
-        }
-        Some(YamlFrame::Map {
-            entries,
-            pending_key,
-        }) => {
-            let key = pending_key
-                .take()
-                .ok_or("YAML mapping value without preceding key")?;
-            entries.insert(key, node);
-            Ok(())
-        }
-    }
-}
-
 /// Strictly validates an RFC 4648 standard base64 string (stripping ASCII whitespace line-wraps),
 /// enforces canonical zero padding bits and non-empty decoded bytes, and returns a clean
 /// single-line standard base64 string matching `schemas/contracts/delivery.schema.json`.
@@ -1116,13 +905,12 @@ pub fn canonicalize_std_base64(raw: &str) -> Result<String, &'static str> {
     let last_chunk_idx = (clean.len() / 4) - 1;
     let (chunks, _) = clean.as_chunks::<4>();
     for (idx, chunk) in chunks.iter().enumerate() {
-        let Some(v0) = b64_val(chunk[0]) else {
+        if b64_val(chunk[0]).is_none() {
             return Err("invalid base64 character");
-        };
+        }
         let Some(v1) = b64_val(chunk[1]) else {
             return Err("invalid base64 character");
         };
-        let _ = v0;
 
         if chunk[2] == b'=' {
             if chunk[3] != b'=' || idx != last_chunk_idx || (v1 & 0x0f) != 0 {
@@ -1156,174 +944,9 @@ const fn b64_val(b: u8) -> Option<u8> {
     }
 }
 
-/// Pure safe Rust FIPS 180-4 SHA-256 returning a 64-character lowercase hexadecimal digest.
-pub(crate) fn sha256_hex(data: &[u8]) -> String {
-    const K: [u32; 64] = [
-        0x428a_2f98,
-        0x7137_4491,
-        0xb5c0_fbcf,
-        0xe9b5_dba5,
-        0x3956_c25b,
-        0x59f1_11f1,
-        0x923f_82a4,
-        0xab1c_5ed5,
-        0xd807_aa98,
-        0x1283_5b01,
-        0x2431_85be,
-        0x550c_7dc3,
-        0x72be_5d74,
-        0x80de_b1fe,
-        0x9bdc_06a7,
-        0xc19b_f174,
-        0xe49b_69c1,
-        0xefbe_4786,
-        0x0fc1_9dc6,
-        0x240c_a1cc,
-        0x2de9_2c6f,
-        0x4a74_84aa,
-        0x5cb0_a9dc,
-        0x76f9_88da,
-        0x983e_5152,
-        0xa831_c66d,
-        0xb003_27c8,
-        0xbf59_7fc7,
-        0xc6e0_0bf3,
-        0xd5a7_9147,
-        0x06ca_6351,
-        0x1429_2967,
-        0x27b7_0a85,
-        0x2e1b_2138,
-        0x4d2c_6dfc,
-        0x5338_0d13,
-        0x650a_7354,
-        0x766a_0abb,
-        0x81c2_c92e,
-        0x9272_2c85,
-        0xa2bf_e8a1,
-        0xa81a_664b,
-        0xc24b_8b70,
-        0xc76c_51a3,
-        0xd192_e819,
-        0xd699_0624,
-        0xf40e_3585,
-        0x106a_a070,
-        0x19a4_c116,
-        0x1e37_6c08,
-        0x2748_774c,
-        0x34b0_bcb5,
-        0x391c_0cb3,
-        0x4ed8_aa4a,
-        0x5b9c_ca4f,
-        0x682e_6ff3,
-        0x748f_82ee,
-        0x78a5_636f,
-        0x84c8_7814,
-        0x8cc7_0208,
-        0x90be_fffa,
-        0xa450_6ceb,
-        0xbef9_a3f7,
-        0xc671_78f2,
-    ];
-
-    let mut state: [u32; 8] = [
-        0x6a09_e667,
-        0xbb67_ae85,
-        0x3c6e_f372,
-        0xa54f_f53a,
-        0x510e_527f,
-        0x9b05_688c,
-        0x1f83_d9ab,
-        0x5be0_cd19,
-    ];
-
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity(data.len().saturating_add(72));
-    padded.extend_from_slice(data);
-    padded.push(0x80);
-    while (padded.len() % 64) != 56 {
-        padded.push(0);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
-
-    let (blocks, _) = padded.as_chunks::<64>();
-    for block in blocks {
-        let mut w = [0_u32; 64];
-        let (words, _) = block.as_chunks::<4>();
-        for (i, word) in words.iter().enumerate() {
-            w[i] = u32::from_be_bytes(*word);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = h
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-
-        state[0] = state[0].wrapping_add(a);
-        state[1] = state[1].wrapping_add(b);
-        state[2] = state[2].wrapping_add(c);
-        state[3] = state[3].wrapping_add(d);
-        state[4] = state[4].wrapping_add(e);
-        state[5] = state[5].wrapping_add(f);
-        state[6] = state[6].wrapping_add(g);
-        state[7] = state[7].wrapping_add(h);
-    }
-
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(64);
-    for word in state {
-        for byte in word.to_be_bytes() {
-            out.push(HEX[(byte >> 4) as usize] as char);
-            out.push(HEX[(byte & 0x0f) as usize] as char);
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn sha256_matches_nist_fips_180_4_vectors() {
-        assert_eq!(
-            sha256_hex(b""),
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
-        assert_eq!(
-            sha256_hex(b"abc"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-        assert_eq!(
-            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
-            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
-        );
-    }
 
     #[test]
     fn canonicalize_std_base64_accepts_wrapped_valid_and_rejects_malformed() {
@@ -1394,7 +1017,7 @@ users:
             ClusterAuth::BearerToken { .. }
         ));
 
-        // Insecure TLS refused.
+        // Insecure TLS refused (including YAML 1.1 ambiguous `yes` rejected by strict YAML).
         let insecure_yaml = r#"
 apiVersion: v1
 kind: Config
@@ -1416,6 +1039,14 @@ users:
             "delivery-insecure-tls-forbidden"
         );
 
+        let ambiguous_insecure = insecure_yaml.replace("true", "yes");
+        assert_eq!(
+            parse_kubeconfig_yaml(&stream, &ambiguous_insecure)
+                .unwrap_err()
+                .code(),
+            "delivery-kubeconfig-invalid"
+        );
+
         // Wrong stream server URL refused (W31).
         let wrong_server = mtls_yaml.replace("harbor", "other");
         assert_eq!(
@@ -1425,26 +1056,30 @@ users:
             "delivery-server-url-mismatch"
         );
 
-        // File-path credential reference refused (no host LFI).
-        let lfi_yaml = r#"
+        // File-path credential reference in user map NOT masked by null in cluster map.
+        let masked_lfi_yaml = r#"
 apiVersion: v1
 kind: Config
 clusters:
   - name: vc
     cluster:
       server: https://vc-harbor.stream-harbor.svc:443
-      certificate-authority: /etc/hosts
+      certificate-authority-data: Q0EtQ0VSVC1WMQ==
+      client-key: null
 users:
   - name: vc
     user:
+      client-key: /etc/hosts
       token: synthetic-token
 "#;
         assert_eq!(
-            parse_kubeconfig_yaml(&stream, lfi_yaml).unwrap_err().code(),
+            parse_kubeconfig_yaml(&stream, masked_lfi_yaml)
+                .unwrap_err()
+                .code(),
             "delivery-kubeconfig-invalid"
         );
 
-        // YAML anchor refused.
+        // YAML anchor & undefined alias both refused by strict YAML.
         let anchor_yaml = r#"
 apiVersion: v1
 kind: Config

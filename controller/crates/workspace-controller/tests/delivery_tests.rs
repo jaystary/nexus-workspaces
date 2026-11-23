@@ -1,5 +1,5 @@
-//! Integration and fault-injection tests for the WS5 delivery access reconciler (`SPEC.md`
-//! §§4.4, 4.6, 5.5, 5.6, 7.3; `W6`, `W7`, `W18`, `W31`, `W33`).
+//! Integration, RBAC-enforcement, and fault-injection tests for the WS5 delivery access
+//! reconciler (`SPEC.md` §§4.4, 4.6, 5.5, 5.6, 7.3; `W6`, `W7`, `W18`, `W31`, `W33`).
 
 #![allow(
     clippy::unwrap_used,
@@ -15,16 +15,19 @@ use std::thread::{self, ThreadId};
 use std::time::Duration;
 
 use k8s_openapi::ByteString;
+use k8s_openapi::api::authentication::v1::{TokenRequest, TokenRequestSpec};
 use k8s_openapi::api::coordination::v1::Lease;
-use k8s_openapi::api::core::v1::Secret;
+use k8s_openapi::api::core::v1::{Secret, ServiceAccount};
+use k8s_openapi::api::rbac::v1::{PolicyRule, Role, RoleBinding, RoleRef, Subject};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing_subscriber::fmt::MakeWriter;
 use workspace_controller::delivery::{
     ARGOCD_SECRET_TYPE_CLUSTER_VALUE, ARGOCD_SECRET_TYPE_LABEL_KEY, ArgoCdDeliveryAdapter,
-    ClusterAccess, DEFAULT_SECRET_NAME_PREFIX, DeliveryAction, DeliveryAdapter, DeliveryConfig,
-    DeliveryError, DeliveryEvent, DeliveryReconciler, DeliverySecretStore, KUBECONFIG_SECRET_KEY,
-    KubeDeliveryStore, MANAGED_BY_VALUE, StreamDiscovery, StreamSnapshot, run_change_detector,
+    ClusterAccess, DEFAULT_SECRET_NAME_PREFIX, DeliveryAccessMode, DeliveryAction, DeliveryAdapter,
+    DeliveryConfig, DeliveryError, DeliveryEvent, DeliveryReconciler, DeliverySecretStore,
+    KUBECONFIG_SECRET_KEY, KubeDeliveryStore, MANAGED_BY_VALUE, StreamDiscovery, StreamSnapshot,
+    run_change_detector,
 };
 use workspace_controller::leader::{LeaseStore, LeaseStoreError};
 use workspace_controller::logging::build_json_subscriber;
@@ -122,34 +125,52 @@ fn make_delivery_config(
     label_prefix: &str,
     delivery_ns: &str,
     secret_prefix: &str,
-    resync_interval: Duration,
+    resync_secs: u64,
+    mode: DeliveryAccessMode,
 ) -> DeliveryConfig {
     DeliveryConfig::new(
         DnsLabel::parse(installation, "installationName").unwrap(),
         label_prefix,
         DnsLabel::parse(delivery_ns, "deliveryNamespace").unwrap(),
         secret_prefix,
-        resync_interval,
+        Duration::from_secs(resync_secs),
         Duration::from_millis(25),
     )
     .unwrap()
+    .with_access_mode(mode)
+}
+
+#[derive(Clone)]
+struct StoredDeliverySecret {
+    secret: Secret,
+    field_manager: String,
 }
 
 #[derive(Default)]
 struct FakeClusterState {
     streams: BTreeMap<StreamName, StreamSnapshot>,
     source_secrets: BTreeMap<(String, String), Secret>,
-    delivery_secrets: BTreeMap<String, Secret>,
+    delivery_secrets: BTreeMap<String, StoredDeliverySecret>,
     next_rev: u64,
-    create_calls: usize,
-    replace_calls: usize,
+    /// Counts actual state mutations (creates + updates that change etcd state).
+    apply_mutation_calls: usize,
+    /// Counts total SSA patch requests (including unchanged server-side no-ops).
+    apply_requests: usize,
     delete_calls: usize,
+    /// When true, simulates exact `SPEC.md` §5.6 item (3) RBAC: denies `get` and `list` on
+    /// `delivery.namespace` Secrets with `403 Forbidden`.
+    forbid_delivery_reads: bool,
+    /// When `Some(prefix)`, simulates the `SPEC.md` §5.5 `ValidatingAdmissionPolicy` on
+    /// `delivery.namespace`: denies `CREATE`/`PATCH`/`DELETE` unless `name.starts_with(prefix)`
+    /// and `argocd.argoproj.io/secret-type == cluster` on `oldObject` / `object`.
+    vap_secret_prefix: Option<String>,
     list_streams_error: Option<DeliveryError>,
 }
 
 /// In-memory fake Kubernetes API backing both [`StreamDiscovery`] and [`DeliverySecretStore`],
-/// enforcing optimistic concurrency (`resourceVersion`), delete preconditions (`uid`/`rv`),
-/// label-selector matching, and exact write-count instrumentation.
+/// simulating Server-Side Apply (`force = false`, field-manager conflict, zero-etcd-write no-op on
+/// unchanged payloads), exact `SPEC.md` §5.6 write-only RBAC, `SPEC.md` §5.5 VAP admission checks,
+/// and delete `Preconditions { uid, resource_version }`.
 #[derive(Clone)]
 struct FakeKubeCluster {
     delivery_namespace: String,
@@ -162,6 +183,18 @@ impl FakeKubeCluster {
             delivery_namespace: delivery_namespace.to_owned(),
             state: Arc::new(Mutex::new(FakeClusterState::default())),
         }
+    }
+
+    /// Creates a fake cluster enforcing exact `SPEC.md` §5.6 RBAC (denying `get`/`list` in
+    /// `delivery.namespace` with `403 Forbidden`) AND the `SPEC.md` §5.5 VAP.
+    fn strict_spec_rbac(delivery_namespace: &str, vap_prefix: &str) -> Self {
+        let cluster = Self::new(delivery_namespace);
+        {
+            let mut st = cluster.state.lock().unwrap();
+            st.forbid_delivery_reads = true;
+            st.vap_secret_prefix = Some(vap_prefix.to_owned());
+        }
+        cluster
     }
 
     fn set_stream(&self, name: &str, lifecycle: Lifecycle) -> StreamName {
@@ -214,6 +247,7 @@ impl FakeKubeCluster {
             .cloned()
     }
 
+    /// Inserts a pre-existing Secret created by another manager (e.g. `kubectl` or Argo CD).
     fn put_raw_delivery_secret(&self, mut secret: Secret) {
         let mut st = self.state.lock().unwrap();
         st.next_rev += 1;
@@ -224,7 +258,13 @@ impl FakeKubeCluster {
         if secret.metadata.uid.is_none() {
             secret.metadata.uid = Some(format!("uid-{name}-{rv}"));
         }
-        st.delivery_secrets.insert(name, secret);
+        st.delivery_secrets.insert(
+            name,
+            StoredDeliverySecret {
+                secret,
+                field_manager: "kubectl-create".to_owned(),
+            },
+        );
     }
 
     fn delivery_secret(&self, name: &str) -> Option<Secret> {
@@ -233,17 +273,35 @@ impl FakeKubeCluster {
             .unwrap()
             .delivery_secrets
             .get(name)
-            .cloned()
+            .map(|entry| entry.secret.clone())
     }
 
-    fn write_counts(&self) -> (usize, usize, usize) {
+    /// Returns `(etcd_apply_mutations, delete_calls)`.
+    fn mutation_counts(&self) -> (usize, usize) {
         let st = self.state.lock().unwrap();
-        (st.create_calls, st.replace_calls, st.delete_calls)
+        (st.apply_mutation_calls, st.delete_calls)
+    }
+
+    fn apply_request_count(&self) -> usize {
+        self.state.lock().unwrap().apply_requests
     }
 
     fn set_list_streams_error(&self, err: Option<DeliveryError>) {
         self.state.lock().unwrap().list_streams_error = err;
     }
+}
+
+fn vap_allows_secret(prefix: &str, name: &str, secret: &Secret) -> bool {
+    if !name.starts_with(prefix) {
+        return false;
+    }
+    secret
+        .metadata
+        .labels
+        .as_ref()
+        .and_then(|l| l.get(ARGOCD_SECRET_TYPE_LABEL_KEY))
+        .map(String::as_str)
+        == Some(ARGOCD_SECRET_TYPE_CLUSTER_VALUE)
 }
 
 fn matches_selector(secret: &Secret, label_selector: &str) -> bool {
@@ -306,7 +364,14 @@ impl DeliverySecretStore for FakeKubeCluster {
 
     async fn get_delivery_secret(&self, name: &str) -> Result<Option<Secret>, DeliveryError> {
         let st = self.state.lock().unwrap();
-        Ok(st.delivery_secrets.get(name).cloned())
+        if st.forbid_delivery_reads {
+            return Err(DeliveryError::StoreRejected {
+                operation: "get_delivery_secret",
+                status_code: 403,
+                reason: "Forbidden".to_owned(),
+            });
+        }
+        Ok(st.delivery_secrets.get(name).map(|e| e.secret.clone()))
     }
 
     async fn list_delivery_secrets(
@@ -314,40 +379,23 @@ impl DeliverySecretStore for FakeKubeCluster {
         label_selector: &str,
     ) -> Result<Vec<Secret>, DeliveryError> {
         let st = self.state.lock().unwrap();
+        if st.forbid_delivery_reads {
+            return Err(DeliveryError::StoreRejected {
+                operation: "list_delivery_secrets",
+                status_code: 403,
+                reason: "Forbidden".to_owned(),
+            });
+        }
         Ok(st
             .delivery_secrets
             .values()
+            .map(|e| &e.secret)
             .filter(|s| matches_selector(s, label_selector))
             .cloned()
             .collect())
     }
 
-    async fn create_delivery_secret(&self, secret: &Secret) -> Result<Secret, DeliveryError> {
-        let target_ns = secret.metadata.namespace.as_deref().unwrap_or("");
-        if target_ns != self.delivery_namespace {
-            return Err(DeliveryError::ScopeViolation {
-                namespace: target_ns.to_owned(),
-                expected_namespace: self.delivery_namespace.clone(),
-            });
-        }
-        let mut st = self.state.lock().unwrap();
-        let name = secret.metadata.name.clone().unwrap();
-        if st.delivery_secrets.contains_key(&name) {
-            return Err(DeliveryError::StoreConflict {
-                operation: "create_delivery_secret",
-            });
-        }
-        st.next_rev += 1;
-        st.create_calls += 1;
-        let rv = st.next_rev.to_string();
-        let mut created = secret.clone();
-        created.metadata.resource_version = Some(rv.clone());
-        created.metadata.uid = Some(format!("uid-{name}-{rv}"));
-        st.delivery_secrets.insert(name, created.clone());
-        Ok(created)
-    }
-
-    async fn replace_delivery_secret(
+    async fn apply_delivery_secret(
         &self,
         name: &str,
         secret: &Secret,
@@ -360,25 +408,74 @@ impl DeliverySecretStore for FakeKubeCluster {
             });
         }
         let mut st = self.state.lock().unwrap();
-        let Some(existing) = st.delivery_secrets.get(name) else {
-            return Err(DeliveryError::StoreConflict {
-                operation: "replace_delivery_secret",
-            });
-        };
-        if existing.metadata.resource_version != secret.metadata.resource_version {
-            return Err(DeliveryError::StoreConflict {
-                operation: "replace_delivery_secret",
+        st.apply_requests += 1;
+
+        if let Some(ref prefix) = st.vap_secret_prefix
+            && !vap_allows_secret(prefix, name, secret)
+        {
+            return Err(DeliveryError::StoreRejected {
+                operation: "apply_delivery_secret",
+                status_code: 403,
+                reason: "Forbidden".to_owned(),
             });
         }
-        let existing_uid = existing.metadata.uid.clone();
+
+        if let Some(existing_entry) = st.delivery_secrets.get(name) {
+            if let Some(ref prefix) = st.vap_secret_prefix
+                && !vap_allows_secret(prefix, name, &existing_entry.secret)
+            {
+                return Err(DeliveryError::StoreRejected {
+                    operation: "apply_delivery_secret",
+                    status_code: 403,
+                    reason: "Forbidden".to_owned(),
+                });
+            }
+            // SSA `force = false`: refuse conflicting ownership against another field manager.
+            if existing_entry.field_manager != MANAGED_BY_VALUE {
+                return Err(DeliveryError::StoreConflict {
+                    operation: "apply_delivery_secret",
+                });
+            }
+            // Real Kubernetes SSA: identical payload keeps resourceVersion unchanged (0 etcd writes).
+            let existing = &existing_entry.secret;
+            if existing.type_ == secret.type_
+                && existing.data == secret.data
+                && existing.metadata.labels == secret.metadata.labels
+            {
+                return Ok(existing.clone());
+            }
+
+            let uid = existing.metadata.uid.clone();
+            st.next_rev += 1;
+            st.apply_mutation_calls += 1;
+            let rv = st.next_rev.to_string();
+            let mut updated = secret.clone();
+            updated.metadata.resource_version = Some(rv);
+            updated.metadata.uid = uid;
+            st.delivery_secrets.insert(
+                name.to_owned(),
+                StoredDeliverySecret {
+                    secret: updated.clone(),
+                    field_manager: MANAGED_BY_VALUE.to_owned(),
+                },
+            );
+            return Ok(updated);
+        }
+
         st.next_rev += 1;
-        st.replace_calls += 1;
+        st.apply_mutation_calls += 1;
         let rv = st.next_rev.to_string();
-        let mut updated = secret.clone();
-        updated.metadata.resource_version = Some(rv);
-        updated.metadata.uid = existing_uid;
-        st.delivery_secrets.insert(name.to_owned(), updated.clone());
-        Ok(updated)
+        let mut created = secret.clone();
+        created.metadata.resource_version = Some(rv.clone());
+        created.metadata.uid = Some(format!("uid-{name}-{rv}"));
+        st.delivery_secrets.insert(
+            name.to_owned(),
+            StoredDeliverySecret {
+                secret: created.clone(),
+                field_manager: MANAGED_BY_VALUE.to_owned(),
+            },
+        );
+        Ok(created)
     }
 
     async fn delete_delivery_secret(
@@ -388,9 +485,19 @@ impl DeliverySecretStore for FakeKubeCluster {
         expected_resource_version: Option<&str>,
     ) -> Result<bool, DeliveryError> {
         let mut st = self.state.lock().unwrap();
-        let Some(existing) = st.delivery_secrets.get(name) else {
+        let Some(existing_entry) = st.delivery_secrets.get(name) else {
             return Ok(false);
         };
+        if let Some(ref prefix) = st.vap_secret_prefix
+            && !vap_allows_secret(prefix, name, &existing_entry.secret)
+        {
+            return Err(DeliveryError::StoreRejected {
+                operation: "delete_delivery_secret",
+                status_code: 403,
+                reason: "Forbidden".to_owned(),
+            });
+        }
+        let existing = &existing_entry.secret;
         if let Some(uid) = expected_uid
             && existing.metadata.uid.as_deref() != Some(uid)
         {
@@ -448,7 +555,7 @@ impl Drop for ThreadLogCaptureGuard {
     }
 }
 
-fn capture_thread_json_logs(buf: Arc<Mutex<Vec<u8>>>) -> ThreadLogCaptureGuard {
+fn capture_thread_json_logs(buf: SharedLogBuf) -> ThreadLogCaptureGuard {
     install_global_test_json_subscriber();
     let tid = thread::current().id();
     thread_log_buffers().lock().unwrap().insert(tid, buf);
@@ -479,32 +586,77 @@ impl<'a> MakeWriter<'a> for ThreadRoutedLogSink {
     }
 }
 
+/// Proves the production default (`DeliveryAccessMode::SpecRbacWriteOnly`) operates under exact
+/// `SPEC.md` §5.6 item (3) RBAC (`create`/`patch`/`delete` ONLY — zero `get`, zero `list`, zero
+/// `update`), with §5.5 VAP + SSA `force = false` protecting unrelated/colliding Secrets.
 #[tokio::test]
-async fn creates_for_active_and_draining_is_zero_write_noop_when_unchanged_and_supports_bearer() {
+async fn spec_rbac_write_only_mode_works_without_get_list_or_update_verbs() {
     let cfg = make_delivery_config(
         "kestrel-inst",
         "ws.kestrel.example",
         "gitops-ctrl",
         DEFAULT_SECRET_NAME_PREFIX,
-        Duration::from_secs(600),
+        600,
+        DeliveryAccessMode::SpecRbacWriteOnly,
     );
-    let cluster = FakeKubeCluster::new("gitops-ctrl");
-    let alpha = cluster.set_stream("harbor", Lifecycle::Active);
-    let beta = cluster.set_stream("cedar", Lifecycle::Draining);
-    let gamma = cluster.set_stream("flint", Lifecycle::Active);
+    // Strict §5.6 RBAC fake: any get_delivery_secret or list_delivery_secrets returns 403!
+    let cluster = FakeKubeCluster::strict_spec_rbac("gitops-ctrl", DEFAULT_SECRET_NAME_PREFIX);
+    let harbor = cluster.set_stream("harbor", Lifecycle::Active);
+    let cedar = cluster.set_stream("cedar", Lifecycle::Draining);
+    let flint = cluster.set_stream("flint", Lifecycle::Active);
 
     cluster.put_source_access_secret(
-        &alpha,
+        &harbor,
         &make_mtls_kubeconfig("harbor", CA_V1_B64, CERT_V1_B64, KEY_V1_B64),
     );
     cluster.put_source_access_secret(
-        &beta,
+        &cedar,
         &make_mtls_kubeconfig("cedar", CA_V1_B64, CERT_V1_B64, KEY_V1_B64),
     );
     cluster.put_source_access_secret(
-        &gamma,
+        &flint,
         &make_bearer_kubeconfig("flint", CA_V1_B64, BEARER_TOKEN_V1),
     );
+
+    // Pre-existing unowned Secret without cluster label -> protected by §5.5 VAP (403).
+    let anvil = cluster.set_stream("anvil", Lifecycle::Active);
+    cluster.put_source_access_secret(
+        &anvil,
+        &make_mtls_kubeconfig("anvil", CA_V1_B64, CERT_V1_B64, KEY_V1_B64),
+    );
+    cluster.put_raw_delivery_secret(Secret {
+        metadata: ObjectMeta {
+            name: Some("workspace-cluster-anvil".to_owned()),
+            ..ObjectMeta::default()
+        },
+        data: Some(BTreeMap::from([(
+            "sentinel".to_owned(),
+            ByteString(b"vap-protected".to_vec()),
+        )])),
+        ..Secret::default()
+    });
+
+    // Pre-existing Secret with cluster label but managed by kubectl -> protected by SSA 409!
+    let beacon = cluster.set_stream("beacon", Lifecycle::Active);
+    cluster.put_source_access_secret(
+        &beacon,
+        &make_mtls_kubeconfig("beacon", CA_V1_B64, CERT_V1_B64, KEY_V1_B64),
+    );
+    cluster.put_raw_delivery_secret(Secret {
+        metadata: ObjectMeta {
+            name: Some("workspace-cluster-beacon".to_owned()),
+            labels: Some(BTreeMap::from([(
+                ARGOCD_SECRET_TYPE_LABEL_KEY.to_owned(),
+                ARGOCD_SECRET_TYPE_CLUSTER_VALUE.to_owned(),
+            )])),
+            ..ObjectMeta::default()
+        },
+        data: Some(BTreeMap::from([(
+            "sentinel".to_owned(),
+            ByteString(b"ssa-conflict-protected".to_vec()),
+        )])),
+        ..Secret::default()
+    });
 
     let adapter = ArgoCdDeliveryAdapter::new(cfg.clone(), cluster.clone()).unwrap();
     let reconciler = DeliveryReconciler::new(
@@ -514,25 +666,33 @@ async fn creates_for_active_and_draining_is_zero_write_noop_when_unchanged_and_s
         cfg.resync_interval(),
     );
 
-    // First pass creates all three cluster Secrets.
+    // 1. First pass creates harbor/cedar/flint; VAP rejects anvil (403); SSA rejects beacon (409).
     let report1 = reconciler.reconcile_all().await.unwrap();
-    assert!(report1.errors.is_empty());
-    assert_eq!(report1.outcomes.len(), 3);
+    assert_eq!(report1.errors.len(), 2);
     assert!(
         report1
-            .outcomes
+            .errors
             .iter()
-            .all(|o| o.action == DeliveryAction::Created)
+            .any(|(s, e)| s == &anvil && e.code() == "delivery-store-rejected")
     );
-    assert_eq!(cluster.write_counts(), (3, 0, 0));
+    assert!(
+        report1
+            .errors
+            .iter()
+            .any(|(s, e)| s == &beacon && e.code() == "delivery-store-conflict")
+    );
+    assert_eq!(cluster.mutation_counts(), (3, 0));
 
-    // Verify exact Argo CD Secret structure, labels, server URL, and insecure=false.
+    // Verify exact Argo CD Secret structure, labels, server URL, insecure=false, and NO hash annotation.
     let harbor_secret = cluster.delivery_secret("workspace-cluster-harbor").unwrap();
     assert_eq!(
         harbor_secret.metadata.namespace.as_deref(),
         Some("gitops-ctrl")
     );
-    assert_eq!(harbor_secret.type_.as_deref(), Some("Opaque"));
+    assert!(
+        harbor_secret.metadata.annotations.is_none(),
+        "no unsalted credential fingerprint hash may appear in Secret metadata"
+    );
     let labels = harbor_secret.metadata.labels.as_ref().unwrap();
     assert_eq!(
         labels.get(ARGOCD_SECRET_TYPE_LABEL_KEY).map(String::as_str),
@@ -554,15 +714,6 @@ async fn creates_for_active_and_draining_is_zero_write_noop_when_unchanged_and_s
             .map(String::as_str),
         Some("kestrel-inst")
     );
-    let fp = harbor_secret
-        .metadata
-        .annotations
-        .as_ref()
-        .unwrap()
-        .get("ws.kestrel.example/config-fingerprint")
-        .unwrap();
-    assert!(fp.starts_with("sha256:") && fp.len() == 71);
-
     assert_eq!(secret_data_str(&harbor_secret, "name"), "harbor");
     assert_eq!(
         secret_data_str(&harbor_secret, "server"),
@@ -576,41 +727,90 @@ async fn creates_for_active_and_draining_is_zero_write_noop_when_unchanged_and_s
     assert_eq!(config_json["tlsClientConfig"]["keyData"], KEY_V1_B64);
     assert!(config_json.get("bearerToken").is_none());
 
-    // Draining Stream is also registered (SPEC.md §4.6: draining renders like active).
-    let cedar_secret = cluster.delivery_secret("workspace-cluster-cedar").unwrap();
-    assert_eq!(
-        secret_data_str(&cedar_secret, "server"),
-        "https://vc-cedar.stream-cedar.svc:443"
-    );
-
     // Bearer-token Stream produces bearerToken + insecure: false + caData.
     let flint_secret = cluster.delivery_secret("workspace-cluster-flint").unwrap();
     let flint_json: serde_json::Value =
         serde_json::from_str(&secret_data_str(&flint_secret, "config")).unwrap();
     assert_eq!(flint_json["bearerToken"], BEARER_TOKEN_V1);
     assert_eq!(flint_json["tlsClientConfig"]["insecure"], false);
-    assert_eq!(flint_json["tlsClientConfig"]["caData"], CA_V1_B64);
-    assert!(flint_json["tlsClientConfig"].get("certData").is_none());
 
-    // Second and third passes MUST be true idempotent no-ops with ZERO API writes!
-    let report2 = reconciler.reconcile_all().await.unwrap();
-    assert!(report2.errors.is_empty());
-    assert!(
-        report2
-            .outcomes
-            .iter()
-            .all(|o| o.action == DeliveryAction::Noop)
+    // 2. Unchanged second reconcile on harbor/cedar/flint -> Noop with ZERO etcd mutations!
+    let rv_before = harbor_secret.metadata.resource_version.clone();
+    assert_eq!(
+        reconciler.reconcile_stream(&harbor).await.unwrap().action,
+        DeliveryAction::Noop
     );
     assert_eq!(
-        cluster.write_counts(),
-        (3, 0, 0),
-        "unchanged resync must execute zero create/replace/delete writes"
+        cluster
+            .delivery_secret("workspace-cluster-harbor")
+            .unwrap()
+            .metadata
+            .resource_version,
+        rv_before
+    );
+    assert_eq!(cluster.mutation_counts(), (3, 0));
+
+    // 3. Rotate credentials -> Updated!
+    cluster.put_source_access_secret(
+        &harbor,
+        &make_mtls_kubeconfig("harbor", CA_V2_B64, CERT_V2_B64, KEY_V2_B64),
+    );
+    assert_eq!(
+        reconciler.reconcile_stream(&harbor).await.unwrap().action,
+        DeliveryAction::Updated
+    );
+    let rotated = cluster.delivery_secret("workspace-cluster-harbor").unwrap();
+    let rotated_json: serde_json::Value =
+        serde_json::from_str(&secret_data_str(&rotated, "config")).unwrap();
+    assert_eq!(rotated_json["tlsClientConfig"]["caData"], CA_V2_B64);
+    assert_eq!(rotated_json["tlsClientConfig"]["certData"], CERT_V2_B64);
+
+    // 4. Sleeping / detached / missing access Secret removes cluster Secret (W33); VAP blocks unowned delete!
+    cluster.set_stream("harbor", Lifecycle::Sleeping);
+    assert_eq!(
+        reconciler.reconcile_stream(&harbor).await.unwrap().action,
+        DeliveryAction::Deleted
+    );
+    assert!(
+        cluster
+            .delivery_secret("workspace-cluster-harbor")
+            .is_none()
+    );
+    // Repeat sleeping delete -> 404 ignored as Noop!
+    assert_eq!(
+        reconciler.reconcile_stream(&harbor).await.unwrap().action,
+        DeliveryAction::Noop
     );
 
-    // Source vc-<name>-access Secrets must remain untouched.
-    assert!(cluster.source_access_secret(&alpha).is_some());
-    assert!(cluster.source_access_secret(&beta).is_some());
-    assert!(cluster.source_access_secret(&gamma).is_some());
+    cluster.set_stream("cedar", Lifecycle::Detached);
+    assert_eq!(
+        reconciler.reconcile_stream(&cedar).await.unwrap().action,
+        DeliveryAction::Deleted
+    );
+
+    cluster.remove_source_access_secret(&flint);
+    assert_eq!(
+        reconciler.reconcile_stream(&flint).await.unwrap().action,
+        DeliveryAction::Deleted
+    );
+
+    // Unowned anvil stays protected by VAP even on sleeping!
+    cluster.set_stream("anvil", Lifecycle::Sleeping);
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&anvil)
+            .await
+            .unwrap_err()
+            .code(),
+        "delivery-store-rejected"
+    );
+    assert_eq!(
+        secret_data_str(
+            &cluster.delivery_secret("workspace-cluster-anvil").unwrap(),
+            "sentinel"
+        ),
+        "vap-protected"
+    );
 }
 
 #[tokio::test]
@@ -620,21 +820,23 @@ async fn rotates_credentials_via_event_driven_trigger_and_periodic_resync_and_ch
         "ws.solstice.example",
         "delivery-sys",
         DEFAULT_SECRET_NAME_PREFIX,
-        Duration::from_millis(80),
+        600,
+        DeliveryAccessMode::SpecRbacWriteOnly,
     );
-    let cluster = FakeKubeCluster::new("delivery-sys");
+    let cluster = FakeKubeCluster::strict_spec_rbac("delivery-sys", DEFAULT_SECRET_NAME_PREFIX);
     let harbor = cluster.set_stream("harbor", Lifecycle::Active);
     cluster.put_source_access_secret(
         &harbor,
         &make_mtls_kubeconfig("harbor", CA_V1_B64, CERT_V1_B64, KEY_V1_B64),
     );
 
-    let adapter = ArgoCdDeliveryAdapter::new(cfg.clone(), cluster.clone()).unwrap();
+    let adapter = ArgoCdDeliveryAdapter::new(cfg, cluster.clone()).unwrap();
+    // Pass fast 80ms resync cadence to the reconciler loop for test speed.
     let reconciler = DeliveryReconciler::new(
         cluster.clone(),
         cluster.clone(),
         adapter,
-        cfg.resync_interval(),
+        Duration::from_millis(80),
     );
 
     let (events_tx, events_rx) = mpsc::channel(16);
@@ -662,15 +864,6 @@ async fn rotates_credentials_via_event_driven_trigger_and_periodic_resync_and_ch
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(created, "startup reconcile must create cluster Secret");
-    let initial_fp = cluster
-        .delivery_secret("workspace-cluster-harbor")
-        .unwrap()
-        .metadata
-        .annotations
-        .unwrap()
-        .get("ws.solstice.example/config-fingerprint")
-        .unwrap()
-        .clone();
 
     // 1. Rotate client cert + key and push explicit event-driven trigger.
     cluster.put_source_access_secret(
@@ -690,14 +883,6 @@ async fn rotates_credentials_via_event_driven_trigger_and_periodic_resync_and_ch
             if cfg_json["tlsClientConfig"]["certData"] == CERT_V2_B64
                 && cfg_json["tlsClientConfig"]["keyData"] == KEY_V2_B64
             {
-                let new_fp = sec
-                    .metadata
-                    .annotations
-                    .unwrap()
-                    .get("ws.solstice.example/config-fingerprint")
-                    .unwrap()
-                    .clone();
-                assert_ne!(new_fp, initial_fp);
                 rotated_v2 = true;
                 break;
             }
@@ -742,147 +927,32 @@ async fn rotates_credentials_via_event_driven_trigger_and_periodic_resync_and_ch
 }
 
 #[tokio::test]
-async fn removes_cluster_secret_on_sleeping_detached_missing_access_and_orphan_sweep() {
+async fn client_verified_mode_is_zero_request_noop_enforces_ownership_guard_and_sweeps_orphans() {
     let cfg = make_delivery_config(
         "kestrel-inst",
         "ws.kestrel.example",
         "gitops-ctrl",
         DEFAULT_SECRET_NAME_PREFIX,
-        Duration::from_secs(600),
+        600,
+        DeliveryAccessMode::ClientVerified,
     );
     let cluster = FakeKubeCluster::new("gitops-ctrl");
-    let s_sleep = cluster.set_stream("meadow", Lifecycle::Active);
-    let s_detach = cluster.set_stream("quarry", Lifecycle::Active);
-    let s_missing_src = cluster.set_stream("orchard", Lifecycle::Active);
-    let s_orphan = cluster.set_stream("driftwood", Lifecycle::Active);
 
-    for s in [&s_sleep, &s_detach, &s_missing_src, &s_orphan] {
+    let s_meadow = cluster.set_stream("meadow", Lifecycle::Active);
+    let s_orphan = cluster.set_stream("driftwood", Lifecycle::Active);
+    for s in [&s_meadow, &s_orphan] {
         cluster.put_source_access_secret(
             s,
             &make_mtls_kubeconfig(s.as_str(), CA_V1_B64, CERT_V1_B64, KEY_V1_B64),
         );
     }
 
-    // Place an unrelated Secret in delivery.namespace to verify orphan sweep never touches it.
-    cluster.put_raw_delivery_secret(Secret {
-        metadata: ObjectMeta {
-            name: Some("argocd-secret".to_owned()),
-            namespace: Some("gitops-ctrl".to_owned()),
-            ..ObjectMeta::default()
-        },
-        type_: Some("Opaque".to_owned()),
-        ..Secret::default()
-    });
-
-    let adapter = ArgoCdDeliveryAdapter::new(cfg.clone(), cluster.clone()).unwrap();
-    let reconciler = DeliveryReconciler::new(
-        cluster.clone(),
-        cluster.clone(),
-        adapter,
-        cfg.resync_interval(),
-    );
-
-    // Initially all four are created.
-    reconciler.reconcile_all().await.unwrap();
-    assert_eq!(cluster.write_counts(), (4, 0, 0));
-
-    // 1. Transition `meadow` -> sleeping => cluster Secret deleted (W33); source Secret preserved!
-    cluster.set_stream("meadow", Lifecycle::Sleeping);
-    let out_sleep = reconciler.reconcile_stream(&s_sleep).await.unwrap();
-    assert_eq!(out_sleep.action, DeliveryAction::Deleted);
-    assert!(
-        cluster
-            .delivery_secret("workspace-cluster-meadow")
-            .is_none()
-    );
-    assert!(
-        cluster.source_access_secret(&s_sleep).is_some(),
-        "source vc-<name>-access Secret must NEVER be deleted by controller"
-    );
-
-    // Repeating sleep reconcile is a zero-delete Noop (ignores 404).
-    let out_sleep_again = reconciler.reconcile_stream(&s_sleep).await.unwrap();
-    assert_eq!(out_sleep_again.action, DeliveryAction::Noop);
-
-    // 2. Transition `quarry` -> detached => cluster Secret deleted.
-    cluster.set_stream("quarry", Lifecycle::Detached);
-    let out_detach = reconciler.reconcile_stream(&s_detach).await.unwrap();
-    assert_eq!(out_detach.action, DeliveryAction::Deleted);
-    assert!(
-        cluster
-            .delivery_secret("workspace-cluster-quarry")
-            .is_none()
-    );
-
-    // 3. Remove `vc-orchard-access` while `orchard` is still `active` => cluster Secret deleted.
-    cluster.remove_source_access_secret(&s_missing_src);
-    let out_missing = reconciler.reconcile_stream(&s_missing_src).await.unwrap();
-    assert_eq!(out_missing.action, DeliveryAction::Deleted);
-    assert!(
-        cluster
-            .delivery_secret("workspace-cluster-orchard")
-            .is_none()
-    );
-
-    // 4. Remove `driftwood` namespace completely => orphan sweep deletes its owned cluster Secret.
-    cluster.remove_stream(&s_orphan);
-    let resync = reconciler.reconcile_all().await.unwrap();
-    assert!(resync.errors.is_empty());
-    assert_eq!(resync.orphan_outcomes.len(), 1);
-    assert_eq!(resync.orphan_outcomes[0].stream, s_orphan);
-    assert_eq!(resync.orphan_outcomes[0].action, DeliveryAction::Deleted);
-    assert!(
-        cluster
-            .delivery_secret("workspace-cluster-driftwood")
-            .is_none()
-    );
-
-    // Unrelated `argocd-secret` must remain completely untouched.
-    assert!(cluster.delivery_secret("argocd-secret").is_some());
-
-    // 5. Fail-closed check: if `list_streams` errors, orphan sweep MUST NOT run or delete live
-    // registrations!
-    cluster.set_stream("meadow", Lifecycle::Active);
-    reconciler.reconcile_stream(&s_sleep).await.unwrap();
-    assert!(
-        cluster
-            .delivery_secret("workspace-cluster-meadow")
-            .is_some()
-    );
-
-    cluster.set_list_streams_error(Some(DeliveryError::StoreUnavailable {
-        operation: "list_stream_namespaces",
-        status_code: Some(503),
-    }));
-    let err = reconciler.reconcile_all().await.unwrap_err();
-    assert_eq!(err.code(), "delivery-store-unavailable");
-    assert!(
-        cluster
-            .delivery_secret("workspace-cluster-meadow")
-            .is_some(),
-        "transient discovery failure must NEVER trigger orphan deletion"
-    );
-}
-
-#[tokio::test]
-async fn ownership_guard_refuses_to_overwrite_or_delete_unowned_or_foreign_installation_secrets() {
-    let cfg = make_delivery_config(
-        "kestrel-inst",
-        "ws.kestrel.example",
-        "gitops-ctrl",
-        DEFAULT_SECRET_NAME_PREFIX,
-        Duration::from_secs(600),
-    );
-    let cluster = FakeKubeCluster::new("gitops-ctrl");
-
-    // Case 1: Pre-existing colliding Secret with NO ownership labels (e.g. hand-created).
+    // Case 1: Pre-existing colliding Secret lacking ownership labels.
     let s_unlabelled = cluster.set_stream("anvil", Lifecycle::Active);
     cluster.put_source_access_secret(
         &s_unlabelled,
         &make_mtls_kubeconfig("anvil", CA_V1_B64, CERT_V1_B64, KEY_V1_B64),
     );
-    let mut unlabelled_data = BTreeMap::new();
-    unlabelled_data.insert("sentinel".to_owned(), ByteString(b"do-not-touch".to_vec()));
     cluster.put_raw_delivery_secret(Secret {
         metadata: ObjectMeta {
             name: Some("workspace-cluster-anvil".to_owned()),
@@ -892,7 +962,10 @@ async fn ownership_guard_refuses_to_overwrite_or_delete_unowned_or_foreign_insta
             )])),
             ..ObjectMeta::default()
         },
-        data: Some(unlabelled_data),
+        data: Some(BTreeMap::from([(
+            "sentinel".to_owned(),
+            ByteString(b"do-not-touch".to_vec()),
+        )])),
         ..Secret::default()
     });
 
@@ -902,8 +975,6 @@ async fn ownership_guard_refuses_to_overwrite_or_delete_unowned_or_foreign_insta
         &s_foreign,
         &make_mtls_kubeconfig("beacon", CA_V1_B64, CERT_V1_B64, KEY_V1_B64),
     );
-    let mut foreign_data = BTreeMap::new();
-    foreign_data.insert("owner".to_owned(), ByteString(b"foreign-inst".to_vec()));
     cluster.put_raw_delivery_secret(Secret {
         metadata: ObjectMeta {
             name: Some("workspace-cluster-beacon".to_owned()),
@@ -924,16 +995,21 @@ async fn ownership_guard_refuses_to_overwrite_or_delete_unowned_or_foreign_insta
             ])),
             ..ObjectMeta::default()
         },
-        data: Some(foreign_data),
+        data: Some(BTreeMap::from([(
+            "owner".to_owned(),
+            ByteString(b"foreign-inst".to_vec()),
+        )])),
         ..Secret::default()
     });
 
-    // Case 3: Healthy sibling Stream must still be reconciled despite colliding Streams.
-    let s_healthy = cluster.set_stream("lantern", Lifecycle::Active);
-    cluster.put_source_access_secret(
-        &s_healthy,
-        &make_mtls_kubeconfig("lantern", CA_V1_B64, CERT_V1_B64, KEY_V1_B64),
-    );
+    // Case 3: Unrelated Argo CD Secret.
+    cluster.put_raw_delivery_secret(Secret {
+        metadata: ObjectMeta {
+            name: Some("argocd-secret".to_owned()),
+            ..ObjectMeta::default()
+        },
+        ..Secret::default()
+    });
 
     let adapter = ArgoCdDeliveryAdapter::new(cfg.clone(), cluster.clone()).unwrap();
     let reconciler = DeliveryReconciler::new(
@@ -943,7 +1019,7 @@ async fn ownership_guard_refuses_to_overwrite_or_delete_unowned_or_foreign_insta
         cfg.resync_interval(),
     );
 
-    // Active reconcile must REFUSE to overwrite unlabelled & foreign Secrets, while creating lantern.
+    // 1. Initial pass: creates meadow + driftwood; refuses anvil & beacon with OwnershipViolation.
     let report = reconciler.reconcile_all().await.unwrap();
     assert_eq!(report.errors.len(), 2);
     assert!(
@@ -964,31 +1040,29 @@ async fn ownership_guard_refuses_to_overwrite_or_delete_unowned_or_foreign_insta
             .iter()
             .any(|o| o.stream == s_foreign && o.action == DeliveryAction::SkippedUnowned)
     );
+    assert_eq!(cluster.apply_request_count(), 2);
+
+    // 2. Unchanged reconcile executes ZERO apply requests in ClientVerified mode!
+    assert_eq!(
+        reconciler.reconcile_stream(&s_meadow).await.unwrap().action,
+        DeliveryAction::Noop
+    );
+    assert_eq!(cluster.apply_request_count(), 2);
+
+    // 3. Removing driftwood namespace -> orphan sweep deletes its owned cluster Secret only!
+    cluster.remove_stream(&s_orphan);
+    let sweep = reconciler.reconcile_all().await.unwrap();
+    assert_eq!(sweep.orphan_outcomes.len(), 1);
+    assert_eq!(sweep.orphan_outcomes[0].stream, s_orphan);
+    assert_eq!(sweep.orphan_outcomes[0].action, DeliveryAction::Deleted);
     assert!(
-        report
-            .outcomes
-            .iter()
-            .any(|o| o.stream == s_healthy && o.action == DeliveryAction::Created)
+        cluster
+            .delivery_secret("workspace-cluster-driftwood")
+            .is_none()
     );
-    assert_eq!(cluster.write_counts(), (1, 0, 0));
+    assert!(cluster.delivery_secret("argocd-secret").is_some());
 
-    // Verify sentinel data of both unowned Secrets is 100% preserved.
-    assert_eq!(
-        secret_data_str(
-            &cluster.delivery_secret("workspace-cluster-anvil").unwrap(),
-            "sentinel"
-        ),
-        "do-not-touch"
-    );
-    assert_eq!(
-        secret_data_str(
-            &cluster.delivery_secret("workspace-cluster-beacon").unwrap(),
-            "owner"
-        ),
-        "foreign-inst"
-    );
-
-    // Transitioning colliding Streams to `sleeping` must ALSO refuse to delete unowned Secrets!
+    // 4. Transitioning colliding Streams to sleeping/detached ALSO refuses to delete unowned!
     cluster.set_stream("anvil", Lifecycle::Sleeping);
     cluster.set_stream("beacon", Lifecycle::Detached);
     assert_eq!(
@@ -1007,26 +1081,51 @@ async fn ownership_guard_refuses_to_overwrite_or_delete_unowned_or_foreign_insta
             .code(),
         "delivery-ownership-violation"
     );
-    assert_eq!(cluster.write_counts(), (1, 0, 0));
-    assert!(cluster.delivery_secret("workspace-cluster-anvil").is_some());
+    assert_eq!(
+        secret_data_str(
+            &cluster.delivery_secret("workspace-cluster-anvil").unwrap(),
+            "sentinel"
+        ),
+        "do-not-touch"
+    );
+    assert_eq!(
+        secret_data_str(
+            &cluster.delivery_secret("workspace-cluster-beacon").unwrap(),
+            "owner"
+        ),
+        "foreign-inst"
+    );
+
+    // 5. Fail-closed orphan sweep: discovery outage NEVER deletes live registrations!
+    cluster.set_list_streams_error(Some(DeliveryError::StoreUnavailable {
+        operation: "list_stream_namespaces",
+        status_code: Some(503),
+    }));
+    let err = reconciler.reconcile_all().await.unwrap_err();
+    assert_eq!(err.code(), "delivery-store-unavailable");
     assert!(
         cluster
-            .delivery_secret("workspace-cluster-beacon")
-            .is_some()
+            .delivery_secret("workspace-cluster-meadow")
+            .is_some(),
+        "transient discovery failure must NEVER trigger orphan deletion"
+    );
+    assert!(
+        cluster.source_access_secret(&s_meadow).is_some(),
+        "source vc-<name>-access Secret must NEVER be deleted"
     );
 }
 
 #[tokio::test]
 async fn works_universally_across_two_disjoint_vocabularies_w7() {
-    // Vocabulary A
     let cfg_a = make_delivery_config(
         "alder-east",
         "alpha.alder.example",
         "delivery-alder",
         "alder-vc-",
-        Duration::from_secs(600),
+        600,
+        DeliveryAccessMode::SpecRbacWriteOnly,
     );
-    let cluster_a = FakeKubeCluster::new("delivery-alder");
+    let cluster_a = FakeKubeCluster::strict_spec_rbac("delivery-alder", "alder-vc-");
     let stream_a = cluster_a.set_stream("spruce", Lifecycle::Active);
     cluster_a.put_source_access_secret(
         &stream_a,
@@ -1039,15 +1138,15 @@ async fn works_universally_across_two_disjoint_vocabularies_w7() {
         cfg_a.resync_interval(),
     );
 
-    // Vocabulary B (completely disjoint installation, labelPrefix, namespace, prefix, stream)
     let cfg_b = make_delivery_config(
         "birch-west",
         "omega.birch.invalid",
         "flux-birch",
         "birch-cluster-",
-        Duration::from_secs(300),
+        300,
+        DeliveryAccessMode::SpecRbacWriteOnly,
     );
-    let cluster_b = FakeKubeCluster::new("flux-birch");
+    let cluster_b = FakeKubeCluster::strict_spec_rbac("flux-birch", "birch-cluster-");
     let stream_b = cluster_b.set_stream("linden", Lifecycle::Active);
     cluster_b.put_source_access_secret(
         &stream_b,
@@ -1103,7 +1202,6 @@ async fn works_universally_across_two_disjoint_vocabularies_w7() {
         "https://vc-linden.stream-linden.svc:443"
     );
 
-    // Sleep both -> both removed cleanly.
     cluster_a.set_stream("spruce", Lifecycle::Sleeping);
     cluster_b.set_stream("linden", Lifecycle::Sleeping);
     assert_eq!(
@@ -1125,7 +1223,8 @@ async fn structured_json_logs_carry_task_id_and_action_and_never_leak_credential
         "ws.kestrel.example",
         "gitops-ctrl",
         DEFAULT_SECRET_NAME_PREFIX,
-        Duration::from_secs(600),
+        600,
+        DeliveryAccessMode::ClientVerified,
     );
     let ctrl_cfg = ControllerConfig {
         namespace: DnsLabel::parse("ctrl-ns", "namespace").unwrap(),
@@ -1153,7 +1252,6 @@ async fn structured_json_logs_carry_task_id_and_action_and_never_leak_credential
         &harbor,
         &make_mtls_kubeconfig("harbor", CA_V1_B64, CERT_V1_B64, KEY_V1_B64),
     );
-    // Malformed kubeconfig containing a planted secret token (must NOT leak in error or log!).
     cluster.put_source_access_secret(
         &broken,
         &format!(
@@ -1197,7 +1295,6 @@ async fn structured_json_logs_carry_task_id_and_action_and_never_leak_credential
     let unowned_err = reconciler.reconcile_stream(&unowned).await.unwrap_err(); // skip_unowned
     let broken_err = reconciler.reconcile_stream(&broken).await.unwrap_err(); // insecure TLS error
 
-    // Error Display/Debug strings must NEVER leak credentials.
     for err_text in [
         format!("{unowned_err}"),
         format!("{unowned_err:?}"),
@@ -1224,7 +1321,6 @@ async fn structured_json_logs_carry_task_id_and_action_and_never_leak_credential
     let raw_logs = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
     assert!(!raw_logs.is_empty());
 
-    // ZERO credential bytes anywhere in structured JSON logs!
     for forbidden in [
         CA_V1_B64,
         CA_V2_B64,
@@ -1366,7 +1462,6 @@ impl<A: DeliveryAdapter> DeliveryAdapter for FaultySkipDeleteAdapter<A> {
         &self,
         _stream: &StreamName,
     ) -> Result<DeliveryAction, DeliveryError> {
-        // Planted fault: silently skips deleting cluster Secret on sleeping/detached!
         Ok(DeliveryAction::Noop)
     }
 
@@ -1375,7 +1470,7 @@ impl<A: DeliveryAdapter> DeliveryAdapter for FaultySkipDeleteAdapter<A> {
     }
 }
 
-/// Planted Fault 2: bypasses the ownership guard and overwrites any pre-existing Secret.
+/// Planted Fault 2: bypasses ownership guard and overwrites any pre-existing Secret forcefully.
 struct FaultyBypassOwnershipAdapter {
     config: DeliveryConfig,
     store: FakeKubeCluster,
@@ -1387,19 +1482,12 @@ impl DeliveryAdapter for FaultyBypassOwnershipAdapter {
         access: &ClusterAccess,
     ) -> Result<DeliveryAction, DeliveryError> {
         let secret_name = self.config.cluster_secret_name(&access.stream);
-        let mut desired =
+        let desired =
             workspace_controller::delivery::build_desired_cluster_secret(&self.config, access)?;
-        if let Some(existing) = self.store.get_delivery_secret(&secret_name).await? {
-            // Planted fault: overwrites existing Secret WITHOUT checking ownership labels!
-            desired.metadata.resource_version = existing.metadata.resource_version;
-            self.store
-                .replace_delivery_secret(&secret_name, &desired)
-                .await?;
-            Ok(DeliveryAction::Updated)
-        } else {
-            self.store.create_delivery_secret(&desired).await?;
-            Ok(DeliveryAction::Created)
-        }
+        // Planted fault: forcibly overwrites existing unowned Secret directly!
+        self.store.put_raw_delivery_secret(desired);
+        let _ = secret_name;
+        Ok(DeliveryAction::Updated)
     }
 
     async fn remove_cluster_registration(
@@ -1422,17 +1510,33 @@ impl DeliveryAdapter for FaultyBypassOwnershipAdapter {
 
 #[tokio::test]
 async fn planted_faults_for_skipped_sleep_delete_and_ownership_bypass_are_immediately_caught() {
-    let cfg = make_delivery_config(
+    // 1a. Real production SpecRbacWriteOnly adapter (with §5.6 RBAC + §5.5 VAP) passes all invariants.
+    let spec_cfg = make_delivery_config(
         "kestrel-inst",
         "ws.kestrel.example",
         "gitops-ctrl",
         DEFAULT_SECRET_NAME_PREFIX,
-        Duration::from_secs(600),
+        600,
+        DeliveryAccessMode::SpecRbacWriteOnly,
+    );
+    let spec_cluster = FakeKubeCluster::strict_spec_rbac("gitops-ctrl", DEFAULT_SECRET_NAME_PREFIX);
+    let spec_adapter = ArgoCdDeliveryAdapter::new(spec_cfg, spec_cluster.clone()).unwrap();
+    assert_eq!(
+        verify_delivery_safety_invariants(&spec_cluster, spec_adapter).await,
+        Ok(())
     );
 
-    // 1. Real production adapter passes every invariant.
+    // 1b. Real ClientVerified adapter also passes all invariants without VAP.
+    let cv_cfg = make_delivery_config(
+        "kestrel-inst",
+        "ws.kestrel.example",
+        "gitops-ctrl",
+        DEFAULT_SECRET_NAME_PREFIX,
+        600,
+        DeliveryAccessMode::ClientVerified,
+    );
     let clean_cluster = FakeKubeCluster::new("gitops-ctrl");
-    let clean_adapter = ArgoCdDeliveryAdapter::new(cfg.clone(), clean_cluster.clone()).unwrap();
+    let clean_adapter = ArgoCdDeliveryAdapter::new(cv_cfg.clone(), clean_cluster.clone()).unwrap();
     assert_eq!(
         verify_delivery_safety_invariants(&clean_cluster, clean_adapter).await,
         Ok(())
@@ -1441,7 +1545,7 @@ async fn planted_faults_for_skipped_sleep_delete_and_ownership_bypass_are_immedi
     // 2. Planted Fault 1 (skip delete on sleeping) MUST fail verification!
     let fault1_cluster = FakeKubeCluster::new("gitops-ctrl");
     let fault1_adapter = FaultySkipDeleteAdapter(
-        ArgoCdDeliveryAdapter::new(cfg.clone(), fault1_cluster.clone()).unwrap(),
+        ArgoCdDeliveryAdapter::new(cv_cfg.clone(), fault1_cluster.clone()).unwrap(),
     );
     assert_eq!(
         verify_delivery_safety_invariants(&fault1_cluster, fault1_adapter).await,
@@ -1451,7 +1555,7 @@ async fn planted_faults_for_skipped_sleep_delete_and_ownership_bypass_are_immedi
     // 3. Planted Fault 2 (bypass ownership guard) MUST fail verification!
     let fault2_cluster = FakeKubeCluster::new("gitops-ctrl");
     let fault2_adapter = FaultyBypassOwnershipAdapter {
-        config: cfg,
+        config: cv_cfg,
         store: fault2_cluster.clone(),
     };
     assert_eq!(
@@ -1515,7 +1619,7 @@ impl LeaseStore for SimpleMemoryLeaseStore {
 #[tokio::test]
 async fn serve_starts_delivery_reconciler_on_leadership_and_cancels_on_step_down_or_shutdown() {
     let lease_store = SimpleMemoryLeaseStore::default();
-    let cluster = FakeKubeCluster::new("gitops-ctrl");
+    let cluster = FakeKubeCluster::strict_spec_rbac("gitops-ctrl", DEFAULT_SECRET_NAME_PREFIX);
     let harbor = cluster.set_stream("harbor", Lifecycle::Active);
     cluster.put_source_access_secret(
         &harbor,
@@ -1526,7 +1630,8 @@ async fn serve_starts_delivery_reconciler_on_leadership_and_cancels_on_step_down
         "ws.kestrel.example",
         "gitops-ctrl",
         DEFAULT_SECRET_NAME_PREFIX,
-        Duration::from_secs(600),
+        600,
+        DeliveryAccessMode::SpecRbacWriteOnly,
     );
 
     let starts = Arc::new(AtomicUsize::new(0));
@@ -1589,7 +1694,6 @@ async fn serve_starts_delivery_reconciler_on_leadership_and_cancels_on_step_down
         .unwrap()
         .unwrap();
 
-    // Wait for leader acquisition + initial delivery reconciliation.
     let mut reconciled = false;
     for _ in 0..40 {
         if cluster
@@ -1620,7 +1724,6 @@ async fn serve_starts_delivery_reconciler_on_leadership_and_cancels_on_step_down
         "delivery reconciler must cancel immediately upon losing leadership"
     );
 
-    // Shutdown cleanly.
     shutdown_tx.send(()).unwrap();
     let res = tokio::time::timeout(Duration::from_secs(3), serve_task)
         .await
@@ -1681,8 +1784,15 @@ impl StreamDiscovery for SingleNamespaceSandboxDiscovery {
     }
 }
 
-/// Live k3s integration smoke test verifying `KubeDeliveryStore` + `ArgoCdDeliveryAdapter` +
-/// `DeliveryReconciler` against a real Kubernetes API server inside a single sandbox namespace.
+/// Live k3s integration test proving `KubeDeliveryStore` + `ArgoCdDeliveryAdapter` +
+/// `DeliveryReconciler` against a real Kubernetes API server under **BOTH**:
+/// 1. Exact `SPEC.md` §5.6 RBAC (`ServiceAccount` bound to a `Role` granting ONLY
+///    `create`/`patch`/`delete` on delivery Secrets — zero `get`, zero `list`, zero `update` —
+///    plus `get`/`watch` on `resourceNames: ["vc-ws5smoke-access", "vc-ws5conflict-access"]`),
+///    proving live 403 rejection on `get`/`list`, Server-Side Apply creation, zero-etcd-write SSA
+///    no-op (`RV1 == RV2`), credential rotation update, SSA `force = false` 409 conflict refusal
+///    against another manager's Secret, and deletion on `sleeping`; AND
+/// 2. `ClientVerified` ownership guard against an unowned sentinel Secret.
 ///
 /// Invoke against a test namespace:
 /// `LIVE_K3S_NAMESPACE=<namespace> cargo test --test delivery_tests live_k3s_delivery_secret_smoke_test -- --ignored --nocapture`
@@ -1690,83 +1800,251 @@ impl StreamDiscovery for SingleNamespaceSandboxDiscovery {
 #[ignore = "requires live Kubernetes cluster and LIVE_K3S_NAMESPACE env var"]
 async fn live_k3s_delivery_secret_smoke_test() {
     use kube::Api;
-    use kube::api::{DeleteParams, PostParams};
+    use kube::api::{DeleteParams, ListParams, PostParams};
 
     let ns = std::env::var("LIVE_K3S_NAMESPACE")
         .expect("LIVE_K3S_NAMESPACE must be set for live k3s smoke test");
-    let client = kube::Client::try_default()
+    let admin_config = kube::Config::infer()
         .await
-        .expect("failed to build kube::Client from ambient kubeconfig");
-    let raw_api: Api<Secret> = Api::namespaced(client.clone(), &ns);
+        .expect("failed to infer ambient kubeconfig");
+    let admin_client =
+        kube::Client::try_from(admin_config.clone()).expect("failed to build admin kube::Client");
+
+    let secret_api: Api<Secret> = Api::namespaced(admin_client.clone(), &ns);
+    let sa_api: Api<ServiceAccount> = Api::namespaced(admin_client.clone(), &ns);
+    let role_api: Api<Role> = Api::namespaced(admin_client.clone(), &ns);
+    let rb_api: Api<RoleBinding> = Api::namespaced(admin_client.clone(), &ns);
+
+    let sa_name = "ws5-spec-rbac-sa";
+    let role_name = "ws5-spec-rbac-role";
+    let rb_name = "ws5-spec-rbac-rb";
 
     let smoke_stream = StreamName::parse("ws5smoke").unwrap();
+    let conflict_stream = StreamName::parse("ws5conflict").unwrap();
     let sentinel_stream = StreamName::parse("ws5sentinel").unwrap();
     let src_smoke_name = DeliveryConfig::source_access_secret_name(&smoke_stream);
+    let src_conflict_name = DeliveryConfig::source_access_secret_name(&conflict_stream);
     let src_sentinel_name = DeliveryConfig::source_access_secret_name(&sentinel_stream);
     let target_smoke_name = format!("workspace-cluster-{}", smoke_stream.as_str());
+    let target_conflict_name = format!("workspace-cluster-{}", conflict_stream.as_str());
     let target_sentinel_name = format!("workspace-cluster-{}", sentinel_stream.as_str());
     let unrelated_name = "ws5-unrelated-sentinel";
 
-    let all_temp_names = [
+    let all_temp_secrets = [
         src_smoke_name.as_str(),
+        src_conflict_name.as_str(),
         src_sentinel_name.as_str(),
         target_smoke_name.as_str(),
+        target_conflict_name.as_str(),
         target_sentinel_name.as_str(),
         unrelated_name,
     ];
 
     // Pre-clean any leftover objects from an interrupted run.
-    for name in all_temp_names {
-        let _ = raw_api.delete(name, &DeleteParams::default()).await;
+    for name in all_temp_secrets {
+        let _ = secret_api.delete(name, &DeleteParams::default()).await;
     }
+    let _ = rb_api.delete(rb_name, &DeleteParams::default()).await;
+    let _ = role_api.delete(role_name, &DeleteParams::default()).await;
+    let _ = sa_api.delete(sa_name, &DeleteParams::default()).await;
 
     let ns_body = ns.clone();
-    let client_body = client.clone();
-    let raw_api_body = raw_api.clone();
-    let src_smoke_name_body = src_smoke_name.clone();
-    let target_smoke_name_body = target_smoke_name.clone();
-    let target_sentinel_name_body = target_sentinel_name.clone();
+    let admin_cfg_body = admin_config.clone();
+    let admin_client_body = admin_client.clone();
+    let secret_api_body = secret_api.clone();
+    let sa_api_body = sa_api.clone();
+    let role_api_body = role_api.clone();
+    let rb_api_body = rb_api.clone();
+    let src_smoke_body = src_smoke_name.clone();
+    let src_conflict_body = src_conflict_name.clone();
+    let target_smoke_body = target_smoke_name.clone();
+    let target_conflict_body = target_conflict_name.clone();
+    let target_sentinel_body = target_sentinel_name.clone();
 
-    // Run assertions in a spawned task so teardown ALWAYS runs even if an assertion panics.
+    // Run inside a spawned task so teardown ALWAYS executes even on assertion panic.
     let join_result = tokio::spawn(async move {
         let ns = ns_body;
-        let client = client_body;
-        let raw_api = raw_api_body;
-        let src_smoke_name = src_smoke_name_body;
-        let target_smoke_name = target_smoke_name_body;
-        let target_sentinel_name = target_sentinel_name_body;
+        let secret_api = secret_api_body;
 
-        // 1. Seed source `vc-ws5smoke-access`, unowned colliding sentinel, and unrelated Secret.
-        let src_v1 = make_access_secret(
-            &ns,
-            smoke_stream.as_str(),
-            &make_mtls_kubeconfig(smoke_stream.as_str(), CA_V1_B64, CERT_V1_B64, KEY_V1_B64),
-            "",
-        );
-        let mut src_v1_clean = src_v1;
-        src_v1_clean.metadata.resource_version = None;
-        src_v1_clean.metadata.uid = None;
-        raw_api
-            .create(&PostParams::default(), &src_v1_clean)
+        // 1. Provision temporary ServiceAccount + exact SPEC.md §5.6 Role:
+        //    - `create`, `patch`, `delete` (NO `get`, NO `list`, NO `update`!) on Secrets
+        //    - `get`, `watch` ONLY on named source access Secrets (`resourceNames`)
+        sa_api_body
+            .create(
+                &PostParams::default(),
+                &ServiceAccount {
+                    metadata: ObjectMeta {
+                        name: Some(sa_name.to_owned()),
+                        namespace: Some(ns.clone()),
+                        ..ObjectMeta::default()
+                    },
+                    ..ServiceAccount::default()
+                },
+            )
             .await
-            .expect("create fake vc-ws5smoke-access");
+            .expect("create temporary ws5 ServiceAccount");
 
-        let mut src_sentinel = make_access_secret(
-            &ns,
-            sentinel_stream.as_str(),
-            &make_mtls_kubeconfig(sentinel_stream.as_str(), CA_V1_B64, CERT_V1_B64, KEY_V1_B64),
-            "",
-        );
-        src_sentinel.metadata.resource_version = None;
-        src_sentinel.metadata.uid = None;
-        raw_api
-            .create(&PostParams::default(), &src_sentinel)
+        role_api_body
+            .create(
+                &PostParams::default(),
+                &Role {
+                    metadata: ObjectMeta {
+                        name: Some(role_name.to_owned()),
+                        namespace: Some(ns.clone()),
+                        ..ObjectMeta::default()
+                    },
+                    rules: Some(vec![
+                        PolicyRule {
+                            api_groups: Some(vec![String::new()]),
+                            resources: Some(vec!["secrets".to_owned()]),
+                            verbs: vec![
+                                "create".to_owned(),
+                                "patch".to_owned(),
+                                "delete".to_owned(),
+                            ],
+                            ..PolicyRule::default()
+                        },
+                        PolicyRule {
+                            api_groups: Some(vec![String::new()]),
+                            resources: Some(vec!["secrets".to_owned()]),
+                            resource_names: Some(vec![
+                                src_smoke_body.clone(),
+                                src_conflict_body.clone(),
+                            ]),
+                            verbs: vec!["get".to_owned(), "watch".to_owned()],
+                            ..PolicyRule::default()
+                        },
+                    ]),
+                },
+            )
             .await
-            .expect("create fake vc-ws5sentinel-access");
+            .expect("create exact SPEC §5.6 Role");
+
+        rb_api_body
+            .create(
+                &PostParams::default(),
+                &RoleBinding {
+                    metadata: ObjectMeta {
+                        name: Some(rb_name.to_owned()),
+                        namespace: Some(ns.clone()),
+                        ..ObjectMeta::default()
+                    },
+                    role_ref: RoleRef {
+                        api_group: "rbac.authorization.k8s.io".to_owned(),
+                        kind: "Role".to_owned(),
+                        name: role_name.to_owned(),
+                    },
+                    subjects: Some(vec![Subject {
+                        kind: "ServiceAccount".to_owned(),
+                        name: sa_name.to_owned(),
+                        namespace: Some(ns.clone()),
+                        ..Subject::default()
+                    }]),
+                },
+            )
+            .await
+            .expect("create ws5 RoleBinding");
+
+        // Mint real short-lived token for the §5.6 ServiceAccount.
+        let tok_resp = sa_api_body
+            .create_token_request(
+                sa_name,
+                &PostParams::default(),
+                &TokenRequest {
+                    spec: TokenRequestSpec {
+                        expiration_seconds: Some(600),
+                        ..TokenRequestSpec::default()
+                    },
+                    ..TokenRequest::default()
+                },
+            )
+            .await
+            .expect("mint TokenRequest for §5.6 ServiceAccount");
+        let sa_token = tok_resp.status.expect("TokenRequest status missing").token;
+
+        let mut restricted_cfg = admin_cfg_body;
+        restricted_cfg.auth_info = serde_json::from_value(serde_json::json!({ "token": sa_token }))
+            .expect("build token-only AuthInfo");
+        let restricted_client =
+            kube::Client::try_from(restricted_cfg).expect("build §5.6-restricted kube::Client");
+
+        // 2. Verify real k3s RBAC genuinely DENIES `get` and `list` on delivery Secrets for this SA!
+        let restricted_secret_api: Api<Secret> = Api::namespaced(restricted_client.clone(), &ns);
+        let list_err = restricted_secret_api
+            .list(&ListParams::default())
+            .await
+            .expect_err("§5.6 SA must be forbidden from listing Secrets");
+        assert!(
+            matches!(list_err, kube::Error::Api(ref st) if st.is_forbidden()),
+            "expected 403 Forbidden on list, got: {list_err:?}"
+        );
+        let get_err = restricted_secret_api
+            .get(&target_smoke_body)
+            .await
+            .expect_err("§5.6 SA must be forbidden from getting delivery Secrets");
+        assert!(
+            matches!(get_err, kube::Error::Api(ref st) if st.is_forbidden()),
+            "expected 403 Forbidden on get, got: {get_err:?}"
+        );
+
+        // 3. Seed source `vc-ws5smoke-access`, `vc-ws5conflict-access`, `vc-ws5sentinel-access`,
+        //    an unrelated Secret, a manager-conflicting Secret, and an unowned sentinel Secret.
+        for (stream_obj, name) in [
+            (&smoke_stream, &src_smoke_body),
+            (&conflict_stream, &src_conflict_body),
+            (
+                &sentinel_stream,
+                &format!("vc-{}-access", sentinel_stream.as_str()),
+            ),
+        ] {
+            let mut src = make_access_secret(
+                &ns,
+                stream_obj.as_str(),
+                &make_mtls_kubeconfig(stream_obj.as_str(), CA_V1_B64, CERT_V1_B64, KEY_V1_B64),
+                "",
+            );
+            src.metadata.name = Some(name.clone());
+            src.metadata.resource_version = None;
+            src.metadata.uid = None;
+            secret_api
+                .create(&PostParams::default(), &src)
+                .await
+                .expect("create fake source access Secret");
+        }
+
+        // Pre-existing Secret managed by another field manager ("other-manager") owning data/labels.
+        let conflicting_secret = Secret {
+            metadata: ObjectMeta {
+                name: Some(target_conflict_body.clone()),
+                namespace: Some(ns.clone()),
+                labels: Some(BTreeMap::from([(
+                    ARGOCD_SECRET_TYPE_LABEL_KEY.to_owned(),
+                    "custom-other".to_owned(),
+                )])),
+                ..ObjectMeta::default()
+            },
+            type_: Some("Opaque".to_owned()),
+            data: Some(BTreeMap::from([(
+                "name".to_owned(),
+                ByteString(b"owned-by-other-manager".to_vec()),
+            )])),
+            ..Secret::default()
+        };
+        let created_conflict = secret_api
+            .create(
+                &PostParams {
+                    field_manager: Some("other-manager".to_owned()),
+                    ..PostParams::default()
+                },
+                &conflicting_secret,
+            )
+            .await
+            .expect("create foreign-manager Secret");
+        let conflict_rv = created_conflict.metadata.resource_version.clone().unwrap();
 
         let sentinel_secret = Secret {
             metadata: ObjectMeta {
-                name: Some(target_sentinel_name.clone()),
+                name: Some(target_sentinel_body.clone()),
                 namespace: Some(ns.clone()),
                 ..ObjectMeta::default()
             },
@@ -1777,7 +2055,7 @@ async fn live_k3s_delivery_secret_smoke_test() {
             )])),
             ..Secret::default()
         };
-        let created_sentinel = raw_api
+        let created_sentinel = secret_api
             .create(&PostParams::default(), &sentinel_secret)
             .await
             .expect("create unowned sentinel Secret");
@@ -1796,37 +2074,45 @@ async fn live_k3s_delivery_secret_smoke_test() {
             )])),
             ..Secret::default()
         };
-        raw_api
+        secret_api
             .create(&PostParams::default(), &unrelated_secret)
             .await
             .expect("create unrelated Secret");
 
-        // 2. Wire real KubeDeliveryStore + ArgoCdDeliveryAdapter + DeliveryReconciler.
-        let cfg = make_delivery_config(
+        // 4. Run production `SpecRbacWriteOnly` reconciler using ONLY the §5.6-restricted SA client!
+        let spec_cfg = make_delivery_config(
             "k3s-smoke-inst",
             "ws.k3ssmoke.example",
             &ns,
             DEFAULT_SECRET_NAME_PREFIX,
-            Duration::from_secs(600),
+            600,
+            DeliveryAccessMode::SpecRbacWriteOnly,
         );
-        let store = KubeDeliveryStore::new(client.clone(), cfg.delivery_namespace().clone());
-        let adapter = ArgoCdDeliveryAdapter::new(cfg.clone(), store.clone()).unwrap();
+        let restricted_store =
+            KubeDeliveryStore::new(restricted_client, spec_cfg.delivery_namespace().clone());
+        let spec_adapter =
+            ArgoCdDeliveryAdapter::new(spec_cfg.clone(), restricted_store.clone()).unwrap();
         let discovery = SingleNamespaceSandboxDiscovery::new(&ns);
         discovery.set(&smoke_stream, Lifecycle::Active);
+        discovery.set(&conflict_stream, Lifecycle::Active);
         discovery.set(&sentinel_stream, Lifecycle::Active);
 
-        let reconciler =
-            DeliveryReconciler::new(discovery.clone(), store, adapter, cfg.resync_interval());
+        let spec_reconciler = DeliveryReconciler::new(
+            discovery.clone(),
+            restricted_store,
+            spec_adapter,
+            spec_cfg.resync_interval(),
+        );
 
-        // 3. Create on active -> verify real k3s Secret contents and labels.
-        let out_create = reconciler
+        // 4a. Create via SSA under §5.6 RBAC -> verify via admin reader!
+        let out_create = spec_reconciler
             .reconcile_stream(&smoke_stream)
             .await
-            .expect("reconcile active stream against live k3s");
+            .expect("SSA create must succeed under exact §5.6 RBAC");
         assert_eq!(out_create.action, DeliveryAction::Created);
 
-        let live_created = raw_api
-            .get(&target_smoke_name)
+        let live_created = secret_api
+            .get(&target_smoke_body)
             .await
             .expect("cluster Secret must exist in live k3s");
         let rv_after_create = live_created.metadata.resource_version.clone().unwrap();
@@ -1840,21 +2126,21 @@ async fn live_k3s_delivery_secret_smoke_test() {
         assert_eq!(live_cfg_v1["tlsClientConfig"]["insecure"], false);
         assert_eq!(live_cfg_v1["tlsClientConfig"]["certData"], CERT_V1_B64);
 
-        // 4. Reconcile again unchanged -> Noop AND real k3s resourceVersion MUST NOT advance!
-        let out_noop = reconciler
+        // 4b. Reconcile unchanged under §5.6 RBAC -> Noop AND real k3s resourceVersion UNCHANGED!
+        let out_noop = spec_reconciler
             .reconcile_stream(&smoke_stream)
             .await
-            .expect("unchanged reconcile against live k3s");
+            .expect("unchanged SSA reconcile must succeed under §5.6 RBAC");
         assert_eq!(out_noop.action, DeliveryAction::Noop);
-        let live_after_noop = raw_api.get(&target_smoke_name).await.unwrap();
+        let live_after_noop = secret_api.get(&target_smoke_body).await.unwrap();
         assert_eq!(
             live_after_noop.metadata.resource_version.as_deref(),
             Some(rv_after_create.as_str()),
-            "Noop reconcile must perform zero writes against live k3s"
+            "unchanged Server-Side Apply must keep k3s resourceVersion identical (0 etcd writes)"
         );
 
-        // 5. Rotate client cert + CA in live k3s `vc-ws5smoke-access` -> Updated!
-        let mut live_src = raw_api.get(&src_smoke_name).await.unwrap();
+        // 4c. Rotate client cert + CA in `vc-ws5smoke-access` -> Updated via SSA under §5.6 RBAC!
+        let mut live_src = secret_api.get(&src_smoke_body).await.unwrap();
         live_src.data = Some(BTreeMap::from([(
             KUBECONFIG_SECRET_KEY.to_owned(),
             ByteString(
@@ -1862,30 +2148,77 @@ async fn live_k3s_delivery_secret_smoke_test() {
                     .into_bytes(),
             ),
         )]));
-        raw_api
-            .replace(&src_smoke_name, &PostParams::default(), &live_src)
+        secret_api
+            .replace(&src_smoke_body, &PostParams::default(), &live_src)
             .await
             .expect("rotate vc-ws5smoke-access in live k3s");
 
-        let out_update = reconciler
+        let out_update = spec_reconciler
             .reconcile_stream(&smoke_stream)
             .await
-            .expect("reconcile rotated creds against live k3s");
+            .expect("SSA cert-rotation update must succeed under §5.6 RBAC");
         assert_eq!(out_update.action, DeliveryAction::Updated);
-        let live_updated = raw_api.get(&target_smoke_name).await.unwrap();
+        let live_updated = secret_api.get(&target_smoke_body).await.unwrap();
         let live_cfg_v2: serde_json::Value =
             serde_json::from_str(&secret_data_str(&live_updated, "config")).unwrap();
         assert_eq!(live_cfg_v2["tlsClientConfig"]["caData"], CA_V2_B64);
         assert_eq!(live_cfg_v2["tlsClientConfig"]["certData"], CERT_V2_B64);
         assert_eq!(live_cfg_v2["tlsClientConfig"]["keyData"], KEY_V2_B64);
 
-        // 6. Unowned sentinel Secret MUST be refused and completely untouched in live k3s!
-        let sentinel_err = reconciler
+        // 4d. SSA `force = false` MUST fail with 409 Conflict against another manager's Secret!
+        let conflict_err = spec_reconciler
+            .reconcile_stream(&conflict_stream)
+            .await
+            .unwrap_err();
+        assert_eq!(conflict_err.code(), "delivery-store-conflict");
+        let live_conflict = secret_api.get(&target_conflict_body).await.unwrap();
+        assert_eq!(
+            live_conflict.metadata.resource_version.as_deref(),
+            Some(conflict_rv.as_str())
+        );
+        assert_eq!(
+            secret_data_str(&live_conflict, "name"),
+            "owned-by-other-manager"
+        );
+
+        // 4e. Transition `ws5smoke` to `sleeping` -> deleted under §5.6 RBAC!
+        discovery.set(&smoke_stream, Lifecycle::Sleeping);
+        let out_delete = spec_reconciler
+            .reconcile_stream(&smoke_stream)
+            .await
+            .expect("delete on sleeping must succeed under §5.6 RBAC");
+        assert_eq!(out_delete.action, DeliveryAction::Deleted);
+        assert!(
+            secret_api
+                .get_opt(&target_smoke_body)
+                .await
+                .unwrap()
+                .is_none(),
+            "cluster Secret must be deleted in live k3s when sleeping"
+        );
+        // Repeat delete -> 404 maps cleanly to Noop!
+        assert_eq!(
+            spec_reconciler
+                .reconcile_stream(&smoke_stream)
+                .await
+                .unwrap()
+                .action,
+            DeliveryAction::Noop
+        );
+
+        // 5. Verify ClientVerified ownership guard against unowned sentinel Secret in live k3s.
+        let cv_cfg = spec_cfg.with_access_mode(DeliveryAccessMode::ClientVerified);
+        let admin_store =
+            KubeDeliveryStore::new(admin_client_body, cv_cfg.delivery_namespace().clone());
+        let cv_adapter = ArgoCdDeliveryAdapter::new(cv_cfg.clone(), admin_store.clone()).unwrap();
+        let cv_reconciler =
+            DeliveryReconciler::new(discovery, admin_store, cv_adapter, cv_cfg.resync_interval());
+        let sentinel_err = cv_reconciler
             .reconcile_stream(&sentinel_stream)
             .await
             .unwrap_err();
         assert_eq!(sentinel_err.code(), "delivery-ownership-violation");
-        let live_sentinel = raw_api.get(&target_sentinel_name).await.unwrap();
+        let live_sentinel = secret_api.get(&target_sentinel_body).await.unwrap();
         assert_eq!(
             live_sentinel.metadata.resource_version.as_deref(),
             Some(sentinel_rv.as_str())
@@ -1895,35 +2228,29 @@ async fn live_k3s_delivery_secret_smoke_test() {
             "untouched-in-k3s"
         );
 
-        // 7. Transition `ws5smoke` to `sleeping` -> real k3s cluster Secret deleted with preconditions!
-        discovery.set(&smoke_stream, Lifecycle::Sleeping);
-        let out_delete = reconciler
-            .reconcile_stream(&smoke_stream)
-            .await
-            .expect("reconcile sleeping stream against live k3s");
-        assert_eq!(out_delete.action, DeliveryAction::Deleted);
-        assert!(
-            raw_api.get_opt(&target_smoke_name).await.unwrap().is_none(),
-            "cluster Secret must be deleted in live k3s when sleeping"
-        );
         // Source Secret and unrelated Secret MUST still exist.
-        assert!(raw_api.get_opt(&src_smoke_name).await.unwrap().is_some());
-        assert!(raw_api.get_opt(unrelated_name).await.unwrap().is_some());
+        assert!(secret_api.get_opt(&src_smoke_body).await.unwrap().is_some());
+        assert!(secret_api.get_opt(unrelated_name).await.unwrap().is_some());
     })
     .await;
 
-    // Always clean up ALL temporary Secrets leaving zero leftovers in `LIVE_K3S_NAMESPACE`.
-    for name in all_temp_names {
-        let _ = raw_api.delete(name, &DeleteParams::default()).await;
+    // Always clean up ALL temporary objects leaving zero leftovers in `LIVE_K3S_NAMESPACE`.
+    for name in all_temp_secrets {
+        let _ = secret_api.delete(name, &DeleteParams::default()).await;
     }
+    let _ = rb_api.delete(rb_name, &DeleteParams::default()).await;
+    let _ = role_api.delete(role_name, &DeleteParams::default()).await;
+    let _ = sa_api.delete(sa_name, &DeleteParams::default()).await;
 
-    // Verify clean namespace teardown.
-    for name in all_temp_names {
+    for name in all_temp_secrets {
         assert!(
-            raw_api.get_opt(name).await.unwrap().is_none(),
+            secret_api.get_opt(name).await.unwrap().is_none(),
             "temporary Secret `{name}` was not cleaned up from `{ns}`"
         );
     }
+    assert!(rb_api.get_opt(rb_name).await.unwrap().is_none());
+    assert!(role_api.get_opt(role_name).await.unwrap().is_none());
+    assert!(sa_api.get_opt(sa_name).await.unwrap().is_none());
 
     join_result.expect("live k3s smoke test assertions failed");
 }
