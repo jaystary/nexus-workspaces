@@ -16,6 +16,7 @@
 
 toolchain | rust | 1.99.1 | 2026-10-16 | 122310 | rust-lang (org) | Apache-2.0 OR MIT | pass | https://github.com/rust-lang/rust/releases/tag/1.99.1
 tool | cargo-deny | 0.20.2 | 2026-07-09 | 2505 | EmbarkStudios (org) | Apache-2.0 OR MIT | pass | https://github.com/EmbarkStudios/cargo-deny/releases/tag/0.20.2
+tool | helm | 3.22.1 | 2026-10-15 | 30468 | helm (org) | Apache-2.0 | pass | https://github.com/helm/helm/releases/tag/v3.22.1
 action | actions/checkout | 3d3c42e5aac5ba805825da76410c181273ba90b1 | 2026-07-20 | 9038 | actions (org) | MIT | pass | https://github.com/actions/checkout/releases/tag/v7.0.1
 
 # Feature: WS1a — vCluster OSS chart and mirrored container images.

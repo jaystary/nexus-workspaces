@@ -85,5 +85,38 @@ jobs:
           fi
           cargo deny --version
 
+      - name: Install pinned Helm
+        run: |
+          set -eu
+          helm_version="3.22.1"
+          if ! helm version --short 2>/dev/null | grep -q "^v${helm_version}[+]"; then
+            arch="$(uname -m)"
+            case "$arch" in
+              x86_64)
+                helm_arch="amd64"
+                helm_sha="896cf63684a42a723d61c980369d6e588330927deb13676ca0d85006dd6da0ea"
+                ;;
+              aarch64|arm64)
+                helm_arch="arm64"
+                helm_sha="4c29e286b279d170fa048ddfc3e4e83dcd069ca9c52102766ba672d7149e694d"
+                ;;
+              *)
+                echo "error: unsupported architecture $arch for pinned Helm ${helm_version}" >&2
+                exit 1
+                ;;
+            esac
+            archive="helm-v${helm_version}-linux-${helm_arch}.tar.gz"
+            tmp="$(mktemp -d)"
+            trap 'rm -rf "$tmp"' EXIT
+            curl -fsSL "https://get.helm.sh/${archive}" -o "$tmp/${archive}"
+            printf '%s  %s\n' "$helm_sha" "$tmp/${archive}" | sha256sum -c -
+            tar -xzf "$tmp/${archive}" -C "$tmp"
+            mkdir -p "$RUNNER_TEMP/bin"
+            install -m 0755 "$tmp/linux-${helm_arch}/helm" "$RUNNER_TEMP/bin/helm"
+            echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+            export PATH="$RUNNER_TEMP/bin:$PATH"
+          fi
+          helm version --short
+
       - name: Run pre-ci checks
         run: make pre-ci
