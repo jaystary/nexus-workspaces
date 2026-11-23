@@ -697,6 +697,7 @@ class RepositoryChecksTest(unittest.TestCase):
 
             plant = tmp_root / "source-plant"
             (plant / "src").mkdir(parents=True)
+            shutil.copy2(REPO_ROOT / "rust-toolchain.toml", plant / "rust-toolchain.toml")
             (plant / "Cargo.toml").write_text(
                 "[package]\n"
                 'name = "source-plant"\n'
@@ -709,7 +710,7 @@ class RepositoryChecksTest(unittest.TestCase):
                 encoding="utf-8",
             )
             (plant / "src" / "lib.rs").write_text("//! Feature: WS0b\n", encoding="utf-8")
-            subprocess.run(
+            lock_proc = subprocess.run(
                 [
                     "cargo",
                     "generate-lockfile",
@@ -717,9 +718,14 @@ class RepositoryChecksTest(unittest.TestCase):
                     str(plant / "Cargo.toml"),
                 ],
                 cwd=plant,
-                check=True,
                 capture_output=True,
                 text=True,
+                check=False,
+            )
+            self.assertEqual(
+                lock_proc.returncode,
+                0,
+                msg=f"cargo generate-lockfile failed:\n{lock_proc.stdout}{lock_proc.stderr}",
             )
 
             proc = subprocess.run(
@@ -765,6 +771,7 @@ class RepositoryChecksTest(unittest.TestCase):
             (dep / "src" / "lib.rs").write_text("//! Feature: WS0b\n", encoding="utf-8")
             plant = tmp_root / "ban-plant"
             (plant / "src").mkdir(parents=True)
+            shutil.copy2(REPO_ROOT / "rust-toolchain.toml", plant / "rust-toolchain.toml")
             (plant / "Cargo.toml").write_text(
                 "[package]\n"
                 'name = "ban-plant"\n'
@@ -777,7 +784,7 @@ class RepositoryChecksTest(unittest.TestCase):
                 encoding="utf-8",
             )
             (plant / "src" / "lib.rs").write_text("//! Feature: WS0b\n", encoding="utf-8")
-            subprocess.run(
+            lock_proc = subprocess.run(
                 [
                     "cargo",
                     "generate-lockfile",
@@ -786,9 +793,14 @@ class RepositoryChecksTest(unittest.TestCase):
                     str(plant / "Cargo.toml"),
                 ],
                 cwd=plant,
-                check=True,
                 capture_output=True,
                 text=True,
+                check=False,
+            )
+            self.assertEqual(
+                lock_proc.returncode,
+                0,
+                msg=f"cargo generate-lockfile failed:\n{lock_proc.stdout}{lock_proc.stderr}",
             )
             proc = subprocess.run(
                 [
