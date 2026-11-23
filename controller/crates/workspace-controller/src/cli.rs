@@ -1,6 +1,6 @@
 //! Command-line argument parser for `workspace-controller`.
 //!
-//! Feature: WS4a
+//! Feature: WS4a, WS4b
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -21,6 +21,11 @@ pub struct CheckArgs {
     pub base: PathBuf,
     pub head: PathBuf,
     pub format: OutputFormat,
+    /// Optional path to a strict-YAML `U18` Kubernetes compatibility matrix
+    /// (defaults to the embedded `charts/pins/vcluster-ring-defaults.yaml` matrix).
+    pub u18_matrix: Option<PathBuf>,
+    /// Optional host Kubernetes minor version (`MAJOR.MINOR`) checked against the U18 matrix.
+    pub host_k8s_minor: Option<String>,
 }
 
 /// Arguments for `workspace-controller serve`.
@@ -43,7 +48,7 @@ pub const USAGE_TEXT: &str = "\
 workspace-controller
 
 USAGE:
-  workspace-controller check --base <dir> --head <dir> [--format json|text]
+  workspace-controller check --base <dir> --head <dir> [--format json|text] [--u18-matrix <path>] [--host-k8s-minor <X.Y>]
   workspace-controller serve [--config <path>]
   workspace-controller --help
   workspace-controller --version
@@ -85,6 +90,8 @@ where
     let mut base: Option<PathBuf> = None;
     let mut head: Option<PathBuf> = None;
     let mut format = OutputFormat::Json;
+    let mut u18_matrix: Option<PathBuf> = None;
+    let mut host_k8s_minor: Option<String> = None;
 
     while let Some(arg) = iter.next() {
         let Some(flag) = arg.to_str() else {
@@ -120,6 +127,23 @@ where
                     }
                 }
             }
+            "--u18-matrix" => {
+                let value = iter.next().ok_or(ControllerError::CliUsage {
+                    detail: "`--u18-matrix` requires a file path argument",
+                })?;
+                u18_matrix = Some(PathBuf::from(value));
+            }
+            "--host-k8s-minor" => {
+                let value = iter.next().ok_or(ControllerError::CliUsage {
+                    detail: "`--host-k8s-minor` requires a MAJOR.MINOR version argument",
+                })?;
+                let Some(minor_str) = value.to_str() else {
+                    return Err(ControllerError::CliUsage {
+                        detail: "`--host-k8s-minor` must be valid UTF-8",
+                    });
+                };
+                host_k8s_minor = Some(minor_str.to_owned());
+            }
             _ => {
                 return Err(ControllerError::CliUsage {
                     detail: "unexpected argument to `check`",
@@ -135,7 +159,13 @@ where
         detail: "`check` requires `--head <dir>`",
     })?;
 
-    Ok(Command::Check(CheckArgs { base, head, format }))
+    Ok(Command::Check(CheckArgs {
+        base,
+        head,
+        format,
+        u18_matrix,
+        host_k8s_minor,
+    }))
 }
 
 fn parse_serve_args<I>(mut iter: I) -> Result<Command, ControllerError>
@@ -180,7 +210,17 @@ mod tests {
     #[test]
     fn parses_check_and_serve_subcommands() {
         let cmd = parse_args(os_args(&[
-            "check", "--base", "dir-a", "--head", "dir-b", "--format", "text",
+            "check",
+            "--base",
+            "dir-a",
+            "--head",
+            "dir-b",
+            "--format",
+            "text",
+            "--u18-matrix",
+            "pins.yaml",
+            "--host-k8s-minor",
+            "1.35",
         ]))
         .unwrap();
         assert_eq!(
@@ -189,6 +229,8 @@ mod tests {
                 base: PathBuf::from("dir-a"),
                 head: PathBuf::from("dir-b"),
                 format: OutputFormat::Text,
+                u18_matrix: Some(PathBuf::from("pins.yaml")),
+                host_k8s_minor: Some("1.35".to_owned()),
             })
         );
 

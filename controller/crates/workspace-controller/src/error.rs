@@ -1,6 +1,6 @@
 //! Typed errors for `workspace-controller` (`nexus_v2/REPORT.md` section 3.10).
 //!
-//! Feature: WS4a
+//! Feature: WS4a, WS4b
 
 use core::fmt;
 use workspace_model::error::{ErrorClass, ModelError};
@@ -13,6 +13,8 @@ pub enum ControllerError {
     },
     Model(ModelError),
     ConfigFileNotFound,
+    U18MatrixFileNotFound,
+    InvalidHostK8sMinor,
     DirectoryNotFound {
         label: &'static str,
     },
@@ -44,6 +46,8 @@ impl ControllerError {
             Self::CliUsage { .. } => "cli-usage",
             Self::Model(err) => err.code(),
             Self::ConfigFileNotFound => "config-file-not-found",
+            Self::U18MatrixFileNotFound => "u18-matrix-file-not-found",
+            Self::InvalidHostK8sMinor => "invalid-host-k8s-minor",
             Self::DirectoryNotFound { .. } => "directory-not-found",
             Self::Io { .. } => "io-error",
             Self::ProbeBindFailed => "probe-bind-failed",
@@ -61,6 +65,8 @@ impl ControllerError {
         match self {
             Self::CliUsage { .. }
             | Self::ConfigFileNotFound
+            | Self::U18MatrixFileNotFound
+            | Self::InvalidHostK8sMinor
             | Self::DirectoryNotFound { .. }
             | Self::LeaseOperationRejected { .. } => ErrorClass::Invalid,
             Self::Model(err) => err.class(),
@@ -86,6 +92,12 @@ impl fmt::Display for ControllerError {
             Self::CliUsage { detail } => write!(f, "invalid CLI arguments: {detail}"),
             Self::Model(err) => err.fmt(f),
             Self::ConfigFileNotFound => f.write_str("configuration file does not exist"),
+            Self::U18MatrixFileNotFound => {
+                f.write_str("U18 compatibility matrix file does not exist")
+            }
+            Self::InvalidHostK8sMinor => f.write_str(
+                "`--host-k8s-minor` must have canonical MAJOR.MINOR format (e.g. `1.35`)",
+            ),
             Self::DirectoryNotFound { label } => {
                 write!(
                     f,

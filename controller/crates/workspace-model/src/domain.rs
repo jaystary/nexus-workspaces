@@ -1,6 +1,6 @@
 //! Typed domain primitives for workspace declarations (`SPEC.md` sections 4.2 and 4.3).
 //!
-//! Feature: WS4a
+//! Feature: WS4a, WS4b
 
 use core::fmt;
 use core::str::FromStr;
@@ -35,6 +35,15 @@ pub fn validate_dns_label(value: &str, max_len: usize) -> Result<(), DnsLabelRea
         .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
     if !(first_ok && last_ok) {
         return Err(DnsLabelReason::InvalidBoundary);
+    }
+    Ok(())
+}
+
+/// Validates a lowercase RFC 1035 DNS label (must start with `[a-z]`) bounded by `max_len` bytes.
+pub fn validate_rfc1035_label(value: &str, max_len: usize) -> Result<(), DnsLabelReason> {
+    validate_dns_label(value, max_len)?;
+    if !value.as_bytes().first().is_some_and(u8::is_ascii_lowercase) {
+        return Err(DnsLabelReason::InvalidLeadingLetter);
     }
     Ok(())
 }
@@ -75,15 +84,15 @@ impl<'de> Deserialize<'de> for DnsLabel {
     }
 }
 
-/// Validated Stream name (DNS label of 1..=35 characters, `SPEC.md` section 4.3).
+/// Validated Stream name (RFC 1035 label of 1..=35 characters, `SPEC.md` section 4.3).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
 pub struct StreamName(String);
 
 impl StreamName {
-    /// Parses a Stream name enforcing the 1..=35 character DNS-label rule.
+    /// Parses a Stream name enforcing the 1..=35 character RFC 1035 label rule.
     pub fn parse(value: &str) -> Result<Self, ModelError> {
-        validate_dns_label(value, MAX_STREAM_NAME_LEN)
+        validate_rfc1035_label(value, MAX_STREAM_NAME_LEN)
             .map_err(|reason| ModelError::InvalidStreamName { reason })?;
         Ok(Self(value.to_owned()))
     }
@@ -155,15 +164,15 @@ impl<'de> Deserialize<'de> for StreamName {
     }
 }
 
-/// Validated offered Service name (DNS label of 1..=57 characters, `SPEC.md` section 4.3).
+/// Validated offered Service name (RFC 1035 label of 1..=57 characters, `SPEC.md` section 4.3).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
 pub struct OfferServiceName(String);
 
 impl OfferServiceName {
-    /// Parses an offered Service name enforcing the 1..=57 character DNS-label rule.
+    /// Parses an offered Service name enforcing the 1..=57 character RFC 1035 label rule.
     pub fn parse(value: &str) -> Result<Self, ModelError> {
-        validate_dns_label(value, MAX_OFFER_SERVICE_NAME_LEN)
+        validate_rfc1035_label(value, MAX_OFFER_SERVICE_NAME_LEN)
             .map_err(|reason| ModelError::InvalidOfferServiceName { reason })?;
         Ok(Self(value.to_owned()))
     }
@@ -404,6 +413,12 @@ mod tests {
                 reason: DnsLabelReason::InvalidBoundary
             })
         );
+        assert_eq!(
+            StreamName::parse("1stream"),
+            Err(ModelError::InvalidStreamName {
+                reason: DnsLabelReason::InvalidLeadingLetter
+            })
+        );
     }
 
     #[test]
@@ -419,6 +434,12 @@ mod tests {
                 reason: DnsLabelReason::TooLong {
                     max: MAX_OFFER_SERVICE_NAME_LEN
                 }
+            })
+        );
+        assert_eq!(
+            OfferServiceName::parse("9svc"),
+            Err(ModelError::InvalidOfferServiceName {
+                reason: DnsLabelReason::InvalidLeadingLetter
             })
         );
     }
