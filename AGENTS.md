@@ -5,7 +5,7 @@ Working rules for people and coding agents in this repository. Short on purpose:
 ## Where things are
 
 - `SPEC.md` is the specification. Read the sections your issue names, not the whole file.
-- The work is the issues of this repository and nothing else. They follow the parts of `SPEC.md` section 13.
+- The work is the issues of this repository and nothing else. They follow the parts of `SPEC.md` section 14, and each is proven through the harness of section 13.
 - The kernel is another repository. Its `REPORT.md` is the source for everything about the kernel; this repository never changes it.
 
 ## What the layer has to be
