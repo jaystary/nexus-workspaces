@@ -1,5 +1,5 @@
 # Maintenance-gate ledger for every external toolchain, tool, action, crate, chart, and image.
-# Feature: WS0b
+# Feature: WS0b, WS4a
 #
 # Gate rules (AGENTS.md; kernel REPORT.md section 8.2):
 #   - Not archived; a commit within 6 months; a release within 12 months
@@ -17,3 +17,14 @@
 toolchain | rust | 1.99.1 | 2026-10-16 | 122310 | rust-lang (org) | Apache-2.0 OR MIT | pass | https://github.com/rust-lang/rust/releases/tag/1.99.1
 tool | cargo-deny | 0.20.2 | 2026-07-09 | 2505 | EmbarkStudios (org) | Apache-2.0 OR MIT | pass | https://github.com/EmbarkStudios/cargo-deny/releases/tag/0.20.2
 action | actions/checkout | 3d3c42e5aac5ba805825da76410c181273ba90b1 | 2026-07-20 | 9038 | actions (org) | MIT | pass | https://github.com/actions/checkout/releases/tag/v7.0.1
+crate | k8s-openapi | 0.29.0 | 2026-10-28 | 446 | Arnavion (+4 contributors) | Apache-2.0 | exception:D11 | https://github.com/Arnavion/k8s-openapi/releases/tag/v0.29.0
+crate | kube | 5.1.0 | 2026-11-12 | 3869 | kube-rs (org) | Apache-2.0 | pass | https://github.com/kube-rs/kube/releases/tag/5.1.0
+crate | opentelemetry | 0.33.1 | 2026-10-09 | 2777 | open-telemetry (org) | Apache-2.0 | pass | https://github.com/open-telemetry/opentelemetry-rust/releases/tag/opentelemetry-0.33.1
+crate | opentelemetry-otlp | 0.33.1 | 2026-10-09 | 2777 | open-telemetry (org) | Apache-2.0 | pass | https://github.com/open-telemetry/opentelemetry-rust/releases/tag/opentelemetry-0.33.1
+crate | opentelemetry_sdk | 0.33.1 | 2026-10-09 | 2777 | open-telemetry (org) | Apache-2.0 | pass | https://github.com/open-telemetry/opentelemetry-rust/releases/tag/opentelemetry-0.33.1
+crate | saphyr-parser | 0.3.4 | 2026-11-11 | 340 | saphyr-rs (org) | MIT OR Apache-2.0 | exception:D20 | https://github.com/saphyr-rs/saphyr/releases/tag/v0.3.4
+crate | serde | 1.0.229 | 2026-07-18 | 10999 | serde-rs (org) | MIT OR Apache-2.0 | pass | https://github.com/serde-rs/serde/releases/tag/v1.0.229
+crate | serde_json | 1.0.154 | 2026-10-11 | 5686 | serde-rs (org) | MIT OR Apache-2.0 | pass | https://github.com/serde-rs/json/releases/tag/v1.0.154
+crate | tokio | 1.54.1 | 2026-10-21 | 33771 | tokio-rs (org) | MIT | pass | https://github.com/tokio-rs/tokio/releases/tag/tokio-1.54.1
+crate | tracing | 0.1.44 | 2025-12-18 | 7018 | tokio-rs (org) | MIT | pass | https://github.com/tokio-rs/tracing/releases/tag/tracing-0.1.44
+crate | tracing-subscriber | 0.3.23 | 2026-03-13 | 7018 | tokio-rs (org) | MIT | pass | https://github.com/tokio-rs/tracing/releases/tag/tracing-subscriber-0.3.23
