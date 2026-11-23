@@ -1,6 +1,6 @@
 //! Single Rust controller binary and runtime library (`SPEC.md` D9, D11, §14.2).
 //!
-//! Feature: WS4a
+//! Feature: WS4a, WS5
 //!
 //! Defines zero custom resources (`W8`), zero hardcoded installation/Factory/Stream names (`W7`),
 //! and zero model clients (`AGENTS.md` rule 4).
@@ -9,6 +9,7 @@
 
 pub mod check;
 pub mod cli;
+pub mod delivery;
 pub mod error;
 pub mod leader;
 pub mod logging;
