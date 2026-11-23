@@ -354,7 +354,7 @@ checks:
     unverified: true
 
   - id: cni-apiserver-egress-contract
-    title: CNI kube-apiserver entity support or stable host.apiServerCidrs contract
+    title: CNI policy kind (host.dns filtering) and kube-apiserver egress contract
     category: networking-cni
     specRefs:
       - SPEC.md §4.2
@@ -376,26 +376,30 @@ checks:
       command: kubectl get service/kubernetes endpoints/kubernetes -n default -o json
       parameters: []
     expectedInvariant: >-
-      Either the host CNI provides entity-based kube-apiserver egress policies
-      (host.apiServerEgress: cniEntity, e.g. Cilium CiliumNetworkPolicy CRD) or
-      every live default/kubernetes endpoint IP and cluster API service IP falls
-      within the stable documented host.apiServerCidrs declared in
-      installation.yaml (host.apiServerEgress: cidrs) with zero imperative
-      CIDR-patching CronJobs, allowing control planes to reach the host API server
-      while denying workload pods.
+      In both host.apiServerEgress modes (cniEntity and cidrs), the host CNI
+      provides host.cniPolicyKind (e.g. CiliumNetworkPolicy, Vorschlag) for
+      hostname-scoped host.dns filtering of identity.issuer (never for workloads
+      or via plain NetworkPolicy). API egress uses cniEntity (host.apiServerCidrs
+      empty or omitted) or cidrs covering default/kubernetes Service and
+      Endpoints with zero patching CronJobs. This readback checks API
+      Service/Endpoints; host.cniPolicyKind and host.dns filtering are confirmed
+      in early probe U8.
     failureMode:
       severity: blocker
       blocks:
         - early-probe
         - stream-provisioning
       symptom: >-
-        vCluster control planes lose host API connectivity on endpoint IP rotation
-        or Stream workload pods inadvertently gain egress to the host API server.
+        Control planes cannot resolve identity.issuer via hostname-scoped DNS
+        filtering, lose host API connectivity on endpoint IP rotation, or Stream
+        workload pods gain unintended host DNS or API server egress.
       remediation: >-
-        Adopt a CNI with kube-apiserver entity selectors or declare deterministic
+        Deploy a CNI providing host.cniPolicyKind for hostname-scoped host.dns
+        filtering in both modes, configure cniEntity or deterministic
         host.apiServerCidrs in factory-iac outputs feeding installation.yaml, and
         remove any imperative NetworkPolicy-patching CronJob.
     remediationOwner: factory-iac
+    vorschlag: true
     unverified: true
 
   - id: karpenter-crds-and-controller
@@ -740,9 +744,10 @@ checks:
     unverified: true
 
   - id: storage-volume-snapshot-class
-    title: VolumeSnapshot CRDs and Retain VolumeSnapshotClass ready
+    title: VolumeSnapshot CRDs and Delete-policy VolumeSnapshotClass ready
     category: storage-cost
     specRefs:
+      - SPEC.md §4.2
       - SPEC.md §10.1
       - SPEC.md §10.3
       - SPEC.md §10.4
@@ -765,18 +770,22 @@ checks:
     expectedInvariant: >-
       snapshot.storage.k8s.io/v1 CRDs (VolumeSnapshot, VolumeSnapshotContent,
       VolumeSnapshotClass) are Established and the named VolumeSnapshotClass uses
-      driver ebs.csi.aws.com with deletionPolicy Retain so admin Stream scheduled
-      and PreSync upgrade snapshots restore consistently (U16 unverified).
+      driver ebs.csi.aws.com with deletionPolicy Delete so snapshots.keep pruning
+      deletes underlying cloud snapshots without leaks while admin Stream
+      scheduled and PreSync upgrade snapshots restore consistently (U16
+      unverified; storage.controlPlaneClass StorageClass keeps reclaimPolicy
+      Retain).
     failureMode:
       severity: high
       blocks:
         - admin-snapshots
       symptom: >-
         Admin Stream scheduled snapshots or PreSync upgrade hooks fail to create
-        VolumeSnapshots or lose backing snapshots on object cleanup.
+        VolumeSnapshots, or snapshots.keep pruning leaks orphaned underlying EBS
+        snapshots.
       remediation: >-
-        Install external-snapshotter v1 CRDs and declare the Retain
-        VolumeSnapshotClass for ebs.csi.aws.com in factory-iac.
+        Install external-snapshotter v1 CRDs and declare the deletionPolicy
+        Delete VolumeSnapshotClass for ebs.csi.aws.com in factory-iac.
     remediationOwner: factory-iac
     unverified: true
 
@@ -932,7 +941,8 @@ checks:
       clusterspiffeids.spire.spiffe.io CRD is Established and SPIRE Controller
       Manager is reconciling so the boundary chart declaratively registers
       spiffe://<trustDomain>/stream/<name> (Vorschlag) matching only pods with
-      vcluster.loft.sh/managed-by in stream-<name>, never the control-plane pod.
+      vcluster.loft.sh/managed-by: vc-<name> in stream-<name>, never the
+      control-plane pod, host-side CoreDNS, or snapshot jobs.
     failureMode:
       severity: blocker
       blocks:

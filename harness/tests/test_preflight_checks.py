@@ -268,6 +268,31 @@ class TestPreflightChecks(unittest.TestCase):
         errors = preflight.validate_doc_parity(self.doc_text, self.data)
         self.assertEqual(errors, [], "\n".join(errors))
 
+    def test_spec_v3_host_contract_alignments(self) -> None:
+        by_id = {c["id"]: c for c in self.data["checks"]}
+
+        # 1. VolumeSnapshotClass uses deletionPolicy Delete (while StorageClass stays Retain).
+        vsc = by_id["storage-volume-snapshot-class"]
+        self.assertIn("deletionPolicy Delete", vsc["expectedInvariant"])
+        self.assertNotIn("deletionPolicy Retain", vsc["expectedInvariant"])
+        self.assertIn("reclaimPolicy Retain", by_id["storage-encrypted-gp3-class"]["expectedInvariant"])
+        self.assertIn("deletionPolicy: Delete", self.doc_text)
+        self.assertNotIn("deletionPolicy: Retain", self.doc_text)
+
+        # 2. host.cniPolicyKind and host.dns are required in both cniEntity and cidrs modes.
+        cni = by_id["cni-apiserver-egress-contract"]
+        self.assertIn("host.cniPolicyKind", cni["expectedInvariant"])
+        self.assertIn("host.dns", cni["expectedInvariant"])
+        self.assertIn("both host.apiServerEgress modes", cni["expectedInvariant"])
+        self.assertIn("host.cniPolicyKind", self.doc_text)
+        self.assertIn("host.dns", self.doc_text)
+
+        # 3. Syncer marker label matches Helm release name vc-<name>.
+        spire = by_id["core-spire-controller-manager-crd"]
+        self.assertIn("vcluster.loft.sh/managed-by: vc-<name>", spire["expectedInvariant"])
+        self.assertIn("vcluster.loft.sh/managed-by: vc-<name>", self.doc_text)
+        self.assertNotIn("vcluster.loft.sh/managed-by: <name>", self.doc_text)
+
     def test_all_ws0c_files_pass_hygiene_and_feature_headers(self) -> None:
         targets = (DOC_PATH, CHECKS_PATH, SCHEMA_PATH, PREFLIGHT_SCRIPT_PATH, SELF_PATH)
         all_findings: list[str] = []
