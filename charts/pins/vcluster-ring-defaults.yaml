@@ -1,0 +1,346 @@
+# Feature: WS1a
+# Universal pinned vCluster OSS release defaults, immutable container image digests,
+# W32 open-source compliance rules, and U18 host-to-virtual Kubernetes compatibility matrix.
+# SPEC.md sections 4.2 (rings), 4.4, 10.3, 12 (W32), 14 Part 1, and 14.1 (U1, U10, U18).
+
+schema: workspaces-pins/v1
+
+vclusterChart:
+  name: vcluster
+  version: "0.37.7"
+  releaseDate: "2026-11-10"
+  gitTag: "v0.37.7"
+  gitCommit: "adc74eec1ae047b441e0db6f4c46d2fab298ace5"
+  upstreamRepository: "https://charts.loft.sh"
+  upstreamArchiveUrl: "https://charts.loft.sh/charts/vcluster-0.37.7.tgz"
+  archiveSha256: "sha256:bc858bd6d75b02f09f4397ce3278807eff9f92132a58252b0108145272c50f94"
+  ociChartLayerDigest: "sha256:bc858bd6d75b02f09f4397ce3278807eff9f92132a58252b0108145272c50f94"
+  mirroringNote: >-
+    Upstream distributes the vCluster Helm chart archive via https://charts.loft.sh rather than a
+    public OCI chart registry. Each installation verifies archiveSha256, pushes vcluster-0.37.7.tgz
+    to its mirrored OCI registry at installation.registry.url (where the OCI chart content layer
+    digest equals ociChartLayerDigest), and pins the resulting mirrored OCI ref and manifest digest
+    in installation.rings[ring].vclusterChart.
+  nextEligibleRelease:
+    version: "0.38.0"
+    releaseDate: "2026-11-17"
+    eligibleFrom: "2026-11-24"
+    source: "https://github.com/loft-sh/vcluster/releases/tag/v0.38.0"
+    configProTagsUnchanged: true
+
+defaultRing:
+  kubernetesMinor: "1.36"
+  kubernetesVersion: "1.36.6"
+  images:
+    vcluster:
+      registry: "ghcr.io"
+      repository: "loft-sh/vcluster-oss"
+      tag: "0.37.7"
+      digest: "sha256:2a9da1bd0b0e8e99b0b461f76f8dac3790ed5e7834bbe6d5997cfe3c364f008c"
+      ref: "ghcr.io/loft-sh/vcluster-oss:0.37.7@sha256:2a9da1bd0b0e8e99b0b461f76f8dac3790ed5e7834bbe6d5997cfe3c364f008c"
+      depsKey: "ghcr.io/loft-sh/vcluster-oss"
+      platforms:
+        - "linux/amd64"
+        - "linux/arm64"
+      required: true
+      role: "Open-source vCluster control-plane and syncer image (overrides upstream chart default loft-sh/vcluster-pro)."
+    kubernetes:
+      registry: "ghcr.io"
+      repository: "loft-sh/kubernetes"
+      tag: "v1.36.6"
+      digest: "sha256:967b956bd407adcacc5e6323bb20346c58e190d8a292cc63dea7cef60b5e9cbc"
+      ref: "ghcr.io/loft-sh/kubernetes:v1.36.6@sha256:967b956bd407adcacc5e6323bb20346c58e190d8a292cc63dea7cef60b5e9cbc"
+      depsKey: "ghcr.io/loft-sh/kubernetes:1.36"
+      platforms:
+        - "linux/amd64"
+        - "linux/arm64"
+      required: true
+      role: "Virtual Kubernetes control-plane binaries (kube-apiserver, kube-controller-manager, kine)."
+    coredns:
+      registry: "docker.io"
+      repository: "coredns/coredns"
+      tag: "1.15.0"
+      digest: "sha256:0a9d8c8ddf34347eb59aad9a8784f0710de88d6d112726d11d271f9bc6daca26"
+      ref: "docker.io/coredns/coredns:1.15.0@sha256:0a9d8c8ddf34347eb59aad9a8784f0710de88d6d112726d11d271f9bc6daca26"
+      depsKey: "docker.io/coredns/coredns"
+      platforms:
+        - "linux/amd64"
+        - "linux/arm64"
+      required: true
+      role: "Host-side CoreDNS Deployment owned by the boundary chart (controlPlane.coredns.enabled: false); runs as numeric non-root UID 65532:65532."
+    rewriteHosts:
+      registry: "mirror.gcr.io"
+      repository: "library/alpine"
+      tag: "3.24.4"
+      digest: "sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf"
+      ref: "mirror.gcr.io/library/alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf"
+      depsKey: "mirror.gcr.io/library/alpine"
+      platforms:
+        - "linux/amd64"
+        - "linux/arm64"
+      required: false
+      role: "Optional sync.toHost.pods.rewriteHosts initContainer image replacing upstream EOL alpine:3.20; disable and omit if U7 finds a restricted Pod Security conflict."
+
+vclusterValuesDefaults:
+  telemetry:
+    enabled: false
+  controlPlane:
+    advanced:
+      defaultImageRegistry: ""
+    distro:
+      k8s:
+        enabled: true
+        version: ""
+        image:
+          registry: "ghcr.io"
+          repository: "loft-sh/kubernetes"
+          tag: "v1.36.6@sha256:967b956bd407adcacc5e6323bb20346c58e190d8a292cc63dea7cef60b5e9cbc"
+    backingStore:
+      database:
+        embedded:
+          enabled: true
+    statefulSet:
+      image:
+        registry: "ghcr.io"
+        repository: "loft-sh/vcluster-oss"
+        tag: "0.37.7@sha256:2a9da1bd0b0e8e99b0b461f76f8dac3790ed5e7834bbe6d5997cfe3c364f008c"
+    coredns:
+      enabled: false
+      embedded: false
+  sync:
+    toHost:
+      pods:
+        enabled: true
+        rewriteHosts:
+          enabled: true
+          initContainer:
+            image:
+              registry: "mirror.gcr.io"
+              repository: "library/alpine"
+              tag: "3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf"
+      services:
+        enabled: true
+      persistentVolumeClaims:
+        enabled: true
+      networkPolicies:
+        enabled: false
+    fromHost:
+      nodes:
+        enabled: false
+      runtimeClasses:
+        enabled: true
+  networking:
+    advanced:
+      fallbackHostCluster: false
+  policies:
+    podSecurityStandard: ""
+    resourceQuota:
+      enabled: false
+    limitRange:
+      enabled: false
+    networkPolicy:
+      enabled: false
+  rbac:
+    enableVolumeSnapshotRules:
+      enabled: false
+
+ossCompliance:
+  requirementId: "W32"
+  upstreamSource:
+    repository: "https://github.com/loft-sh/vcluster"
+    tag: "v0.37.7"
+    commit: "adc74eec1ae047b441e0db6f4c46d2fab298ace5"
+    verifiedAt: "2026-11-23"
+    auditedFiles:
+      - "config/config.go"
+      - "pkg/pro/embedded_etcd.go"
+      - "pkg/pro/embedded_kubevip.go"
+      - "pkg/pro/external_database.go"
+      - "pkg/pro/integrated_coredns.go"
+      - "pkg/pro/namespace_sync.go"
+      - "pkg/pro/patches.go"
+      - "pkg/pro/privatenodes.go"
+      - "pkg/pro/proxy.go"
+      - "pkg/pro/standalone.go"
+      - "pkg/controllers/resources/pods/scheduling/config.go"
+  requiredValues:
+    "telemetry.enabled": false
+    "controlPlane.coredns.enabled": false
+    "controlPlane.coredns.embedded": false
+    "sync.toHost.networkPolicies.enabled": false
+    "networking.advanced.fallbackHostCluster": false
+  forbiddenImagePatterns:
+    - "vcluster-pro"
+    - "vcluster-pro-fips"
+    - "vcluster-enterprise"
+    - "loft-enterprise"
+    - "loft-sh/enterprise"
+    - "loft-sh/platform"
+    - "kubernetes-fips"
+  forbiddenProKeys:
+    - path: "pro"
+      kind: "bool_false_only"
+      sourceRef: "config/config.go:90 (Config.Pro)"
+    - path: "platform"
+      kind: "presence"
+      sourceRef: "config/config.go:108,1229 (IsProFeatureEnabled: c.Platform != nil)"
+    - path: "sleep"
+      kind: "presence"
+      sourceRef: "config/config.go:99,1217 (IsProFeatureEnabled: c.Sleep != nil)"
+    - path: "sleepMode"
+      kind: "presence"
+      sourceRef: "config/config.go:3695 (SleepMode); SPEC.md section 15 (vendor sleep mode)"
+    - path: "snapshots"
+      kind: "presence"
+      sourceRef: "config/config.go:102,1221 (IsProFeatureEnabled: c.Snapshots != nil)"
+    - path: "deletion"
+      kind: "presence"
+      sourceRef: "config/config.go:105,1225 (IsProFeatureEnabled: c.Deletion != nil)"
+    - path: "external"
+      kind: "presence"
+      sourceRef: "legacy vCluster Platform integration block"
+    - path: "privateNodes"
+      kind: "disabled_struct"
+      sourceRef: "config/config.go:72,1201; pkg/pro/privatenodes.go; SPEC.md D15"
+    - path: "networking.resolveDNS"
+      kind: "empty_only"
+      sourceRef: "config/config.go:1831 (product:\"pro\"), 1160 (IsProFeatureEnabled)"
+    - path: "controlPlane.coredns.embedded"
+      kind: "bool_false_only"
+      sourceRef: "config/config.go:2486 (product:\"pro\"), 1164; pkg/pro/integrated_coredns.go"
+    - path: "controlPlane.backingStore.database.external"
+      kind: "disabled_struct"
+      sourceRef: "config/config.go:1168; pkg/pro/external_database.go"
+    - path: "controlPlane.backingStore.etcd.embedded"
+      kind: "disabled_struct"
+      sourceRef: "config/config.go:2335,2373,2383 (product:\"pro\"), 1172; pkg/pro/embedded_etcd.go"
+    - path: "controlPlane.hostPathMapper"
+      kind: "disabled_struct"
+      sourceRef: "config/config.go:2014 (product:\"pro\"), 1180 (IsProFeatureEnabled)"
+    - path: "controlPlane.standalone"
+      kind: "disabled_struct"
+      sourceRef: "config/config.go:2002; pkg/pro/privatenodes.go; pkg/pro/standalone.go"
+    - path: "controlPlane.advanced.cloudControllerManager.kubeOvn"
+      kind: "disabled_struct"
+      sourceRef: "config/config.go:168 (product:\"pro\")"
+    - path: "controlPlane.advanced.kubeVip"
+      kind: "disabled_struct"
+      sourceRef: "config/config.go:2635; pkg/pro/embedded_kubevip.go"
+    - path: "policies.centralAdmission"
+      kind: "disabled_struct"
+      sourceRef: "config/config.go:2961 (product:\"pro\"), 1176 (IsProFeatureEnabled)"
+    - path: "experimental.denyProxyRequests"
+      kind: "empty_only"
+      sourceRef: "config/config.go:3381 (product:\"pro\"), 1184 (IsProFeatureEnabled)"
+    - path: "experimental.proxy.customResources"
+      kind: "empty_only"
+      sourceRef: "config/config.go:2663; pkg/pro/proxy.go (StartCustomResourceProxy)"
+    - path: "sync.toHost.customResources"
+      kind: "empty_only"
+      sourceRef: "config/config.go:1398,1188 (IsProFeatureEnabled)"
+    - path: "sync.fromHost.customResources"
+      kind: "empty_only"
+      sourceRef: "config/config.go:1505,1188 (IsProFeatureEnabled)"
+    - path: "sync.toHost.namespaces"
+      kind: "disabled_struct"
+      sourceRef: "config/config.go:1401,1192; pkg/pro/namespace_sync.go"
+    - path: "sync.toHost.pods.hybridScheduling"
+      kind: "disabled_struct"
+      sourceRef: "config/config.go:1754,1196; pkg/controllers/resources/pods/scheduling/config.go"
+    - path: "sync.toHost.resourceClaims"
+      kind: "disabled_struct"
+      sourceRef: "config/config.go:1404,1209; SPEC.md section 5.4"
+    - path: "sync.toHost.resourceClaimTemplates"
+      kind: "disabled_struct"
+      sourceRef: "config/config.go:1407,1205 (IsProFeatureEnabled)"
+    - path: "sync.fromHost.deviceClasses"
+      kind: "disabled_struct"
+      sourceRef: "config/config.go:1213 (IsProFeatureEnabled)"
+    - path: "sync.toHost.*.patches"
+      kind: "empty_only"
+      sourceRef: "pkg/pro/patches.go (ApplyPatchesHostObject / ApplyPatchesVirtualObject)"
+    - path: "sync.toHost.gatewayApi.*.patches"
+      kind: "empty_only"
+      sourceRef: "pkg/pro/patches.go (ApplyPatchesHostObject / ApplyPatchesVirtualObject)"
+    - path: "sync.fromHost.*.patches"
+      kind: "empty_only"
+      sourceRef: "pkg/pro/patches.go (ApplyPatchesHostObject / ApplyPatchesVirtualObject)"
+
+kubernetesCompatibilityMatrix:
+  requirementId: "U18"
+  probeStatus: "unverified"
+  probeNote: >-
+    Host-to-virtual compatibility statuses below are taken from upstream vCluster v0.37.7 release
+    metadata and documentation; live host-cluster verification runs in the full probe (WS10a).
+  sources:
+    vclusterK8sVersionMap: "https://github.com/loft-sh/vcluster/blob/v0.37.7/config/default_extra_values.go"
+    vclusterCompatGenerator: "https://github.com/loft-sh/vcluster/blob/v0.37.7/hack/compat-matrix/main.go"
+    vclusterReleaseImages136: "https://github.com/loft-sh/vcluster/releases/download/v0.37.7/vcluster-images-k8s-1.36.txt"
+    vclusterReleaseImages135: "https://github.com/loft-sh/vcluster/releases/download/v0.37.7/vcluster-images-k8s-1.35.txt"
+    vclusterDocsMatrix: "https://github.com/loft-sh/vcluster-docs/blob/64dd6ca23cb0db568f601f8d8d97c571aab4a79c/static/api/k8s-compatibility.json"
+    vclusterDocsLifecycle: "https://github.com/loft-sh/vcluster-docs/blob/64dd6ca23cb0db568f601f8d8d97c571aab4a79c/docs/_partials/vcluster_supported_versions.mdx"
+  vclusterDefaultVirtualMinor: "1.36"
+  virtualKubernetesImages:
+    "1.36":
+      version: "1.36.6"
+      inK8sVersionMap: true
+      releaseDate: "2026-10-28"
+      registry: "ghcr.io"
+      repository: "loft-sh/kubernetes"
+      tag: "v1.36.6"
+      digest: "sha256:967b956bd407adcacc5e6323bb20346c58e190d8a292cc63dea7cef60b5e9cbc"
+      ref: "ghcr.io/loft-sh/kubernetes:v1.36.6@sha256:967b956bd407adcacc5e6323bb20346c58e190d8a292cc63dea7cef60b5e9cbc"
+      depsKey: "ghcr.io/loft-sh/kubernetes:1.36"
+      platforms:
+        - "linux/amd64"
+        - "linux/arm64"
+      upstreamRelease: "https://github.com/kubernetes/kubernetes/releases/tag/v1.36.6"
+    "1.35":
+      version: "1.35.10"
+      inK8sVersionMap: true
+      releaseDate: "2026-10-28"
+      registry: "ghcr.io"
+      repository: "loft-sh/kubernetes"
+      tag: "v1.35.10"
+      digest: "sha256:6113017f3f3508497063a82c3b3b553f5b9475c4383dbbe2a4d5479a47141286"
+      ref: "ghcr.io/loft-sh/kubernetes:v1.35.10@sha256:6113017f3f3508497063a82c3b3b553f5b9475c4383dbbe2a4d5479a47141286"
+      depsKey: "ghcr.io/loft-sh/kubernetes:1.35"
+      platforms:
+        - "linux/amd64"
+        - "linux/arm64"
+      upstreamRelease: "https://github.com/kubernetes/kubernetes/releases/tag/v1.35.10"
+    "1.34":
+      version: "1.34.13"
+      inK8sVersionMap: false
+      releaseDate: "2026-10-28"
+      registry: "ghcr.io"
+      repository: "loft-sh/kubernetes"
+      tag: "v1.34.13"
+      digest: "sha256:ca525788c33d9fbd8e982911e5ee25ed3f365a46d70b0a01448b06ac8ed6eafe"
+      ref: "ghcr.io/loft-sh/kubernetes:v1.34.13@sha256:ca525788c33d9fbd8e982911e5ee25ed3f365a46d70b0a01448b06ac8ed6eafe"
+      depsKey: "ghcr.io/loft-sh/kubernetes:1.34"
+      platforms:
+        - "linux/amd64"
+        - "linux/arm64"
+      upstreamRelease: "https://github.com/kubernetes/kubernetes/releases/tag/v1.34.13"
+  hostToVirtual:
+    "1.36":
+      "1.36": "tested"
+      "1.35": "compatible"
+      "1.34": "compatible"
+    "1.35":
+      "1.36": "compatible"
+      "1.35": "tested"
+      "1.34": "compatible"
+    "1.34":
+      "1.36": "compatible"
+      "1.35": "compatible"
+      "1.34": "tested"
+  statusDefinitions:
+    tested: "Officially tested and supported by upstream vCluster conformance tests."
+    compatible: "Expected to work per upstream compatibility matrix; verify in U18 probe before production rollout."
+  upgradePolicy:
+    downgradeAllowed: false
+    hostUpgradeRule: >-
+      Host cluster Kubernetes upgrades wait until every active ring's pinned vCluster release and
+      virtual Kubernetes version are supported on the target host version (SPEC.md section 10.3, U18).
