@@ -1,9 +1,11 @@
 schema: workspaces/preflight-checks/v1
 description: >-
-  Read-only host cluster preflight checks verifying the universal base composition
-  contract required before installing nexus-workspaces on a standing development host,
-  a throwaway probe host, or a production host cluster.
+  Read-only host cluster and namespace-sandbox preflight checks verifying the
+  universal base composition contract required before installing nexus-workspaces
+  on a namespace-scoped sandbox, a standing development host, a throwaway probe
+  host, or a production host cluster.
 targetHosts:
+  - namespace-sandbox
   - standing-dev-host
   - throwaway-probe-host
   - production-host
@@ -34,6 +36,7 @@ checks:
     requirements:
       - U18
     appliesTo:
+      - namespace-sandbox
       - standing-dev-host
       - throwaway-probe-host
       - production-host
@@ -47,7 +50,9 @@ checks:
     expectedInvariant: >-
       Host Kubernetes major.minor version falls within the supported compatibility
       window of the pinned open-source vCluster release declared in installation.yaml
-      rings (minimum 1.33 for GA CEL admission and APF, upper bound verified by U18).
+      rings (minimum 1.33 for GA CEL admission and APF; verified namespace-sandbox
+      baseline k3s 1.35.10 with vCluster 0.37.7, with 0.38.0 eligible from
+      2026-11-24; full host matrix verified by U18).
     failureMode:
       severity: blocker
       blocks:
@@ -290,7 +295,8 @@ checks:
         - stream-provisioning
       symptom: >-
         A synced workload pod can fetch the host node IAM role credentials from
-        169.254.169.254, violating host credential isolation (U8).
+        the EC2 instance metadata service (IMDS), violating host credential
+        isolation (U8).
       remediation: >-
         Set http_tokens = "required" and http_put_response_hop_limit = 1 in every
         EC2 launch template and Karpenter EC2NodeClass metadataOptions in factory-iac.
@@ -361,9 +367,10 @@ checks:
       parameters: []
     expectedInvariant: >-
       Either the host CNI provides entity-based kube-apiserver egress policies
-      (e.g. Cilium CiliumNetworkPolicy CRD) or every live default/kubernetes
-      endpoint IP and cluster API service IP falls within the stable documented
-      host.apiServerCidrs declared in installation.yaml with zero imperative
+      (host.apiServerEgress: cniEntity, e.g. Cilium CiliumNetworkPolicy CRD) or
+      every live default/kubernetes endpoint IP and cluster API service IP falls
+      within the stable documented host.apiServerCidrs declared in
+      installation.yaml (host.apiServerEgress: cidrs) with zero imperative
       CIDR-patching CronJobs, allowing control planes to reach the host API server
       while denying workload pods.
     failureMode:
@@ -1044,10 +1051,10 @@ checks:
       verb: query
       readOnly: true
       target: Telemetry metrics alerting rules API
-      command: curl -fsS --max-time 10 --cacert {{host.internalCaBundlePath}} "{{core.telemetry.metricsQueryUrl}}/api/v1/rules"
+      command: curl -fsS --max-time 10 --cacert {{host.internalCaBundlePath}} "{{core.metricsQuery}}/api/v1/rules"
       parameters:
         - host.internalCaBundlePath
-        - core.telemetry.metricsQueryUrl
+        - core.metricsQuery
     expectedInvariant: >-
       Metrics alerting backend serves loaded, non-errored alert rules covering
       all six SPEC.md §10.5 host ceilings (delivery controller memory/sync lag,
@@ -1367,3 +1374,144 @@ checks:
         VPC/in-cluster runner connectivity in factory-iac.
     remediationOwner: factory-iac
     vorschlag: true
+
+  - id: sandbox-namespace-quotas-and-psa
+    title: Namespace sandbox enforces ResourceQuotas and baseline Pod Security
+    category: namespace-sandbox
+    specRefs:
+      - SPEC.md §5.1
+      - SPEC.md §5.3
+      - SPEC.md §13
+    requirements: []
+    appliesTo:
+      - namespace-sandbox
+    probe:
+      kind: k8s-object
+      verb: get
+      readOnly: true
+      target: ResourceQuota and Pod Security labels in {{sandbox.namespace}}
+      command: kubectl get resourcequota -n {{sandbox.namespace}} -o json
+      parameters:
+        - sandbox.namespace
+    expectedInvariant: >-
+      Sandbox namespace enforces Pod Security Admission at baseline (or stricter)
+      and binds a ResourceQuota capping compute, storage, and services (verified
+      baseline: 8 CPU requests / 16 limits, 8 GiB memory requests / 12 GiB limits,
+      100 pods, 20 PVCs, 200 GiB storage, 0 NodePort, and 0 LoadBalancer services)
+      with sufficient free headroom for namespace-scoped vCluster smoke tests.
+    failureMode:
+      severity: blocker
+      blocks:
+        - namespace-sandbox
+      symptom: >-
+        Sandbox namespace lacks bounded quotas, allows NodePort/LoadBalancer
+        services, permits privileged pods, or has exhausted pod/PVC headroom for
+        vCluster lifecycle checks.
+      remediation: >-
+        Apply the namespace sandbox ResourceQuota, LimitRange defaults, and
+        pod-security.kubernetes.io/enforce=baseline label, and clean up leftover
+        pods or PVCs in the sandbox namespace.
+    remediationOwner: host-operator
+
+  - id: sandbox-namespace-rbac-boundary
+    title: Namespace sandbox holds scoped namespace RBAC and zero cluster privileges
+    category: namespace-sandbox
+    specRefs:
+      - SPEC.md §5.6
+      - SPEC.md §13
+    requirements: []
+    appliesTo:
+      - namespace-sandbox
+    probe:
+      kind: k8s-auth-can-i
+      verb: query
+      readOnly: true
+      target: Namespace-scoped RBAC boundary in {{sandbox.namespace}}
+      command: kubectl auth can-i --list -n {{sandbox.namespace}}
+      parameters:
+        - sandbox.namespace
+    expectedInvariant: >-
+      Current sandbox principal can manage namespace-scoped vCluster objects
+      (pods, statefulsets, services, persistentvolumeclaims, secrets, configmaps,
+      roles, rolebindings, resourcequotas) inside its assigned namespace and holds
+      no cluster-scoped permissions (create namespaces, create clusterroles, get
+      nodes), requiring rbac.clusterRole.enabled=false and --create-namespace=false
+      for virtual cluster creation.
+    failureMode:
+      severity: blocker
+      blocks:
+        - namespace-sandbox
+      symptom: >-
+        Sandbox principal either cannot launch a namespace-scoped vCluster or
+        holds unintended cluster-wide privileges violating sandbox isolation.
+      remediation: >-
+        Bind a namespace-scoped Role for the sandbox slot, revoke cluster-wide
+        ClusterRoleBindings, and invoke vCluster with rbac.clusterRole.enabled=false
+        and --create-namespace=false.
+    remediationOwner: host-operator
+
+  - id: sandbox-helm-cli-version
+    title: Supported open-source helm CLI available in sandbox environment
+    category: namespace-sandbox
+    specRefs:
+      - SPEC.md §4.4
+      - SPEC.md §13
+    requirements: []
+    appliesTo:
+      - namespace-sandbox
+    probe:
+      kind: cli-version
+      verb: get
+      readOnly: true
+      target: helm CLI version
+      command: helm version --short
+      parameters: []
+    expectedInvariant: >-
+      Open-source helm v3 CLI is installed and runnable in the sandbox
+      environment (verified baseline 3.22.1, minimum supported 3.14.0) for chart
+      linting, template rendering, and vCluster chart packaging.
+    failureMode:
+      severity: blocker
+      blocks:
+        - namespace-sandbox
+      symptom: >-
+        Helm chart linting, template checks, or vCluster Helm chart rendering
+        fail due to a missing or incompatible helm CLI version.
+      remediation: >-
+        Install a pinned open-source helm v3 release (baseline 3.22.1) in the
+        sandbox environment.
+    remediationOwner: host-operator
+
+  - id: sandbox-vcluster-cli-version
+    title: Supported open-source vcluster CLI available in sandbox environment
+    category: namespace-sandbox
+    specRefs:
+      - SPEC.md §13
+      - SPEC.md §14
+      - WS0c
+    requirements: []
+    appliesTo:
+      - namespace-sandbox
+    probe:
+      kind: cli-version
+      verb: get
+      readOnly: true
+      target: open-source vcluster CLI version
+      command: vcluster --version
+      parameters: []
+    expectedInvariant: >-
+      Open-source vcluster CLI is installed and matches a supported release
+      (verified baseline 0.37.7; 0.38.0 released 2026-11-17 qualifies under the
+      7-day rule from 2026-11-24) so namespace-scoped create/connect/delete
+      smoke tests execute without commercial platform features.
+    failureMode:
+      severity: blocker
+      blocks:
+        - namespace-sandbox
+      symptom: >-
+        Namespace-scoped vCluster lifecycle smoke tests cannot run or fail due to
+        missing or unsupported vcluster CLI flags.
+      remediation: >-
+        Install the pinned open-source vcluster CLI release (baseline 0.37.7, or
+        0.38.0 from 2026-11-24 onward) in the sandbox environment.
+    remediationOwner: host-operator

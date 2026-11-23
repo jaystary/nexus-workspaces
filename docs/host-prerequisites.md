@@ -1,8 +1,8 @@
 # Host Cluster Prerequisites and Base Composition Contract
 
-This document defines the universal, machine-checkable prerequisite contract that **any** host cluster — a standing development host, a throwaway probe host (`SPEC.md §13`), or a production installation — must satisfy before `nexus-workspaces` is installed on top of it.
+This document defines the universal, machine-checkable prerequisite contract that **any** host environment — a lightweight **namespace-scoped Kubernetes sandbox** (`namespace-sandbox`), a standing development host (`standing-dev-host`), a throwaway probe host (`throwaway-probe-host`, `SPEC.md §13`), or a production installation (`production-host`) — must satisfy before `nexus-workspaces` workloads or verification checks run on top of it.
 
-Host cluster bootstrap and cloud infrastructure provisioning are outside `nexus-workspaces` (`SPEC.md §15`) and belong to `factory-iac`. Every prerequisite below pairs with an executable, strictly read-only check in [`harness/preflight-checks.yaml`](../harness/preflight-checks.yaml), validated against [`harness/preflight-checks.schema.json`](../harness/preflight-checks.schema.json).
+Host cluster bootstrap and cloud infrastructure provisioning are outside `nexus-workspaces` (`SPEC.md §15`) and belong to `factory-iac`. Every prerequisite below pairs with an executable, strictly read-only check in [`harness/preflight-checks.yaml`](../harness/preflight-checks.yaml), validated against [`harness/preflight-checks.schema.json`](../harness/preflight-checks.schema.json) by [`harness/preflight.py`](../harness/preflight.py).
 
 **Marks.** `*(Vorschlag)*` marks a starting value without an external source until measurement or an owner decision replaces it. `*(unverified)*` marks a product or host fact derived from documentation or code that the cloud harness (`SPEC.md §13`, `§14.1`) must confirm live.
 
@@ -43,9 +43,9 @@ An installation consists of one host cluster hosting one Factory (`SPEC.md §3.1
 ### 2.3 CNI and Host `NetworkPolicy` Enforcement
 
 - **Ingress and egress `NetworkPolicy` enforcement (`cni-network-policy-enforcement`, `U8` *(unverified)*, `W26`):** The host CNI must enforce both ingress and egress Kubernetes `NetworkPolicy` rules on 100% of nodes, including default-deny egress in Stream namespaces (`SPEC.md §5.2`).
-- **`kube-apiserver` egress contract (`cni-apiserver-egress-contract`, `U8` *(unverified)*, `W26`):** `SPEC.md §5.2` allows a vCluster control plane to reach the host Kubernetes API server while denying synced workload pods (`U8`). Because standard Kubernetes `NetworkPolicy` cannot match dynamic API server IPs by identity, the host must satisfy **one** of:
-  1. **Entity-based CNI selector:** A CNI supporting `kube-apiserver` entity policies (for example, Cilium with `CiliumNetworkPolicy` `toEntities: [kube-apiserver]`), **or**
-  2. **Stable documented `host.apiServerCidrs`:** Deterministic host API endpoint CIDRs exported by `factory-iac` into `installation.yaml` that cover all `default/kubernetes` endpoint IPs and the cluster API service IP.
+- **`kube-apiserver` egress contract (`cni-apiserver-egress-contract`, `U8` *(unverified)*, `W26`):** `SPEC.md §5.2` allows a vCluster control plane to reach the host Kubernetes API server while denying synced workload pods (`U8`). Because standard Kubernetes `NetworkPolicy` cannot match dynamic API server IPs by identity, the host must satisfy **one** of the two `host.apiServerEgress` modes declared in `installation.yaml` (`SPEC.md §4.2`):
+  1. **Entity-based CNI selector (`host.apiServerEgress: cniEntity`):** A CNI supporting `kube-apiserver` entity policies (for example, Cilium with `CiliumNetworkPolicy` `toEntities: [kube-apiserver]`), **or**
+  2. **Stable documented CIDRs (`host.apiServerEgress: cidrs` with `host.apiServerCidrs`):** Deterministic host API endpoint CIDRs exported by `factory-iac` into `installation.yaml` that cover all `default/kubernetes` endpoint IPs and the cluster API service IP.
 
   Imperative CronJobs that patch floating endpoint IPs into `NetworkPolicy` objects violate the single-writer invariant and are prohibited.
 
@@ -89,7 +89,7 @@ Core services are non-replaceable parts of an installation that must continue op
   4. Isolation of binding-adapter and credential-injection routes (`W9`),
   5. Per-step entitlement grants (`SPEC.md §3.1` D5) and live authorization checks, and
   6. Proxying the Zentrale OIDC token endpoint for workload client assertions (`SPEC.md §5.2` *(Vorschlag)*).
-- **Telemetry and metrics query (`core-otel-collector-service`, `W13`, `W41`):** OTel Collector ingesting OTLP traces/metrics and deriving Stream identity exclusively from the sending pod's IP (`k8sattributes` processor, never trusting sender-written attributes *(Vorschlag)*; `SPEC.md §5.2`), paired with a Prometheus-compatible metrics query endpoint for `workspace-controller` hourly host-usage reporting (`SPEC.md §9`).
+- **Telemetry and metrics query (`core-otel-collector-service`, `W13`, `W41`):** OTel Collector ingesting OTLP traces/metrics and deriving Stream identity exclusively from the sending pod's IP (`k8sattributes` processor, never trusting sender-written attributes *(Vorschlag)*; `SPEC.md §5.2`), paired with the Prometheus-compatible `core.metricsQuery` endpoint (`SPEC.md §4.2`, `§9`) for `workspace-controller` hourly host-usage reporting.
 - **Host scaling ceiling alerts (`core-host-ceiling-alerts`, `W41`, `W42`):** Loaded alerting rules covering all six `SPEC.md §10.5` host ceilings *(Vorschlag; ceilings calibrated in `U14`)*:
   1. Delivery controller memory usage and sync lag,
   2. Host API server watch latency,
@@ -117,7 +117,86 @@ Core services are non-replaceable parts of an installation that must continue op
 
 ---
 
-## 3. Requirement and Fact Traceability Table
+## 3. Namespace-Scoped Kubernetes Sandbox Profile (`namespace-sandbox`)
+
+Before provisioning a full cloud `factory-iac` host cluster, local-adjacent development and CI smoke verification can run inside a **namespace-scoped Kubernetes sandbox slot** on a shared single-cluster k3s/Kubernetes environment. This profile carries strictly namespace-scoped RBAC (no cluster-wide role creation or namespace creation rights) and never substitutes for full host verification (`standing-dev-host`, `throwaway-probe-host`, `production-host`).
+
+### 3.1 Verified Baseline Toolset
+
+| Component | Verified Baseline | Notes |
+|---|---|---|
+| Host Kubernetes / k3s | `1.35.10` | Exposes GA `admissionregistration.k8s.io/v1` (`ValidatingAdmissionPolicy`) and `flowcontrol.apiserver.k8s.io/v1` (APF); checked via `k8s-version-window` |
+| `helm` | `3.22.1` | Chart linting, template rendering, and vCluster packaging; checked via `sandbox-helm-cli-version` |
+| `vcluster` (open-source) | `0.37.7` | Active pin prior to `2026-11-24`; `0.38.0` (released `2026-11-17`) qualifies under the 7-day rule from `2026-11-24` (`SPEC.md §14`); checked via `sandbox-vcluster-cli-version` |
+
+### 3.2 Namespace-Scoped vCluster Invocation Contract
+
+Because a sandbox slot holds namespace-scoped RBAC only (`sandbox-namespace-rbac-boundary`), creating a virtual cluster inside a sandbox namespace MUST disable cluster-scoped RBAC rendering and skip namespace creation:
+
+```yaml
+rbac:
+  clusterRole:
+    enabled: false
+```
+
+Standard non-interactive lifecycle smoke test contract:
+
+```sh
+vcluster create <name> -n <sandbox-namespace> --connect=false --create-namespace=false -f <values-file>
+vcluster connect <name> -n <sandbox-namespace> -- kubectl get ns
+vcluster delete <name> -n <sandbox-namespace>
+kubectl get pods,pvc -n <sandbox-namespace>
+```
+
+Every smoke test must delete temporary virtual clusters and confirm zero leftover pods or PVCs remain in `<sandbox-namespace>`.
+
+### 3.3 Namespace Sandbox Constraints (`sandbox-namespace-quotas-and-psa`)
+
+| Constraint | Baseline Value | Enforcement Purpose |
+|---|---|---|
+| Pod Security Admission | `pod-security.kubernetes.io/enforce: baseline` (`warn: restricted` recommended) | Blocks privileged containers and host namespace escapes while allowing namespace-scoped vCluster smoke tests |
+| CPU quota | `8` requests / `16` limits | Bounds compute per sandbox slot |
+| Memory quota | `8 GiB` (`8Gi`) requests / `12 GiB` (`12Gi`) limits | Bounds memory per sandbox slot |
+| Object count quotas | `100` pods, `20` PVCs | Prevents runaway pod or volume-claim proliferation |
+| Storage quota | `200 GiB` (`200Gi`) `requests.storage` | Bounds persistent volume consumption |
+| Restricted service types | `services.nodeports: 0`, `services.loadbalancers: 0` | Prohibits `NodePort` and `LoadBalancer` Services inside the sandbox |
+| Container `LimitRange` defaults | `defaultRequest: 100m` CPU / `256Mi` memory; `default: 2` CPU / `2Gi` memory *(Vorschlag)* | Ensures pods omitting explicit requests still pass quota admission |
+
+### 3.4 Verification Boundary: Namespace Sandbox vs Full `factory-iac` Host
+
+| Capability Area | Verifiable in `namespace-sandbox` | Requires Full Cluster-Scoped `factory-iac` Host |
+|---|---|---|
+| Kubernetes API reachability & version floor | Yes (`k8s-version-window`, verified `1.35.10`) | Yes (plus EKS private endpoint & IAM break-glass `W41`) |
+| Namespace `ResourceQuota`, `LimitRange`, `NodePort`/`LoadBalancer` denial & PSA `baseline` | Yes (`sandbox-namespace-quotas-and-psa`) | Yes (plus Stream `restricted` enforcement `U7` and CEL `A8`) |
+| Namespace-scoped RBAC confinement & vCluster `create`/`connect`/`delete` smoke lifecycle | Yes (`sandbox-namespace-rbac-boundary`, `rbac.clusterRole.enabled: false` + `--create-namespace=false`) | Yes (full syncer `ClusterRole` `U20` + `W29` + multi-Stream isolation) |
+| Local `helm` (`3.22.1`) and open-source `vcluster` (`0.37.7` / `0.38.0+`) CLI readiness | Yes (`sandbox-helm-cli-version`, `sandbox-vcluster-cli-version`) | CI runner image / host harness pin |
+| Cluster-scoped CEL `ValidatingAdmissionPolicy` (`A1`–`A8`) & APF (`FlowSchema`, `PriorityLevelConfiguration`) | **Skipped** (requires cluster-scoped write/enforce) | Required (`k8s-cel-vap-ga`, `k8s-apf-ga`, `WS3a`) |
+| Node inspection, kubelet `/proxy/configz` (`podPidsLimit`), EC2 IMDSv2 hop limit `1` | **Skipped** (no cluster `nodes` access) | Required (`kubelet-pod-pids-limit`, `node-imds-hop-limit`, `W30`, `U8`) |
+| CNI `NetworkPolicy` ingress/egress & `kube-apiserver` entity / `host.apiServerCidrs` | **Skipped** (no host CNI or node-level probe) | Required (`cni-network-policy-enforcement`, `cni-apiserver-egress-contract`, `U8`, `W26`) |
+| Karpenter v1 (`NodePool`, `EC2NodeClass` default/sandboxed), `controlPlane`/`shared` pools, Kata `RuntimeClass` | **Skipped** (cluster-scoped & bare-metal/KVM nodes) | Required (`U15`, `W22`, `W30`) |
+| Gateway API Experimental CRDs (`TLSRoute`) & TLS passthrough controller | **Skipped** (cluster-scoped CRDs & entry Gateway) | Required (`gateway-api-experimental-crds`, `entry-gateway-tls-passthrough`, `U22`) |
+| EBS CSI `csi-snapshotter`, KMS `Retain` `gp3` `StorageClass`, `VolumeSnapshotClass`, AWS SCAD / CUR 2.0 | **Skipped** (cloud storage & billing APIs) | Required (`U13`, `U16`, `W13`, `W39`) |
+| Core services (SPIRE + `csi.spiffe.io` + `ClusterSPIFFEID`, Core Gateway, OTel pod-IP collector, ceiling alerts, Rust `kernel-node`) | **Skipped** (cluster-scoped core deployment) | Required (`U21`, `U23`, `W13`, `W17`, `W41`, `W42`) |
+| Zentrale services (Keycloak >= 26.6 RFC 7523, Forgejo, Argo CD, OCI mirror) & `workspace-ci` Lease | **Skipped** (full host installation & runner topology) | Required (`U5`, `U11`, `U17`, `U24`, `W15`, `W16`, `W19`, `W32`, `W35`, `W37`) |
+
+### 3.5 Read-Only Preflight CLI (`harness/preflight.py`)
+
+[`harness/preflight.py`](../harness/preflight.py) provides strictly read-only verification of this contract without mutating any cluster object:
+
+- **Offline / `make pre-ci` catalog validation:**
+  ```sh
+  python3 harness/preflight.py --dry-run
+  ```
+  Validates `harness/preflight-checks.yaml` against `harness/preflight-checks.schema.json` (Draft 2020-12), enforces unique IDs, `readOnly: true`, read-only command allowlists, parameter-placeholder parity, required `U*`/`W*` coverage, and 1-to-1 documentation traceability parity.
+- **Live namespace-sandbox preflight:**
+  ```sh
+  python3 harness/preflight.py --profile namespace-sandbox
+  ```
+  Runs the five read-only sandbox checks (`kubectl version`, `kubectl get resourcequota` / namespace PSA check, `kubectl auth can-i`, `helm version`, `vcluster --version`) against the active `kubectl` namespace context and explicitly marks all cluster-scoped `factory-iac` checks as `SKIPPED`.
+
+---
+
+## 4. Requirement and Fact Traceability Table
 
 Every host assumption (`U7, U8, U13, U15, U16, U18, U21, U22, U23, U24, W13, W17, W30, W41, W42`) maps 1-to-1 to explicit read-only check IDs in [`harness/preflight-checks.yaml`](../harness/preflight-checks.yaml). Note: `U23` and `U24` extend the early probe matrix (`SPEC.md §14.1`, tracked in `WS0a`).
 
@@ -139,17 +218,21 @@ Every host assumption (`U7, U8, U13, U15, U16, U18, U21, U22, U23, U24, W13, W17
 | `W41` | `SPEC.md §10.2`, `§12` | Core services (SPIRE, Gateway, Telemetry, ceiling alerts, `kernel-node`) and cloud-IAM break-glass operate while Zentrale is down | `k8s-private-endpoint-breakglass`, `core-spire-server-and-agent`, `core-gateway-service`, `core-otel-collector-service`, `core-host-ceiling-alerts`, `core-kernel-node-deployment`, `core-kernel-node-readyz` |
 | `W42` | `SPEC.md §10.5`, `§12` | Host telemetry measures and alerts on all six section 10.5 scaling ceilings | `core-host-ceiling-alerts` |
 
-Additional supporting checks in `harness/preflight-checks.yaml` covering Zentrale and harness contracts:
+Additional supporting checks in `harness/preflight-checks.yaml` covering Zentrale, CI harness, and namespace-sandbox contracts:
 
 | Check ID | Scope | Additional `U*`/`W*` / Spec Mapping |
 |---|---|---|
 | `zentrale-identity-oidc-rfc7523` | Zentrale Identity (Keycloak >= 26.6, RFC 7523 static JWKS, separate audiences) | `U5`, `W15`, `W16` (`SPEC.md §5.7`, `§7.1`) |
 | `zentrale-delivery-argocd-capabilities` | Zentrale Delivery (Argo CD Matrix, multi-source, `PreSync`, non-cascading deletion, host RBAC) | `U11`, `U17`, `W19`, `W37` (`SPEC.md §4.4`, `§7.3`, `§10.3`) |
 | `ci-harness-runner-topology` | Standing dev-host `workspace-ci` namespace, `workspace-dev-host` Lease, private runner reachability | `SPEC.md §13` |
+| `sandbox-namespace-quotas-and-psa` | Namespace sandbox `ResourceQuota` bounds (`8`/`16` CPU, `8Gi`/`12Gi` memory, `100` pods, `20` PVCs, `200Gi` storage, `0` NodePort/LoadBalancer) and Pod Security `baseline` | `SPEC.md §5.1`, `§5.3`, `§13` |
+| `sandbox-namespace-rbac-boundary` | Namespace sandbox RBAC confinement (namespace vCluster verbs present, zero cluster-wide permissions, requiring `rbac.clusterRole.enabled: false` + `--create-namespace=false`) | `SPEC.md §5.6`, `§13` |
+| `sandbox-helm-cli-version` | Open-source `helm` CLI readiness (verified baseline `3.22.1`) | `SPEC.md §4.4`, `§13` |
+| `sandbox-vcluster-cli-version` | Open-source `vcluster` CLI readiness (verified baseline `0.37.7`, `0.38.0` eligible from `2026-11-24`) | `SPEC.md §13`, `§14`, `WS0c` |
 
 ---
 
-## 4. Delta Checklist for `factory-iac` (Before Train 2 Opens)
+## 5. Delta Checklist for `factory-iac` (Before Train 2 Opens)
 
 Comparing this contract against the existing platform IaC highlights 13 concrete gaps that `factory-iac` must supply in a clean workspace-host profile before Train 2 (`WS2a`–`WS2c`) begins cloud verification. None of these items modifies any existing production cluster.
 
