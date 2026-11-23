@@ -1,0 +1,7 @@
+# Feature: WS1d
+apiVersion: v2
+name: installation
+description: Host-level workspace layer objects (host AppProject and ApplicationSet; admission policies and PriorityClasses added in WS3a).
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
