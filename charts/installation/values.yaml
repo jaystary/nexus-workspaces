@@ -1,0 +1,142 @@
+# Feature: WS1d
+# Universal schema-valid placeholder defaults (W7: zero installation-specific names).
+# Override with `-f installation.yaml` when rendering a real installation.
+schema: workspaces/v1
+installation:
+  name: default-installation
+  factory: default-factory
+  modelTokensPerDay: 10000000
+  capacity:
+    cpu: "32"
+    memory: 64Gi
+  identity:
+    issuer: https://id.example.invalid/realms/default
+    service: id-system/idp-http
+    port: 8443
+    podSelector:
+      app.kubernetes.io/name: idp-core
+    adminUrl: https://id.example.invalid/admin/realms/default
+    tokenProxyPath: /oidc/token
+    groupClaim: groups
+    groupScheme: /{factory}/{stream}/{role}
+  git:
+    declarationRepo: https://git.example.invalid/workspace/declarations.git
+    apiUrl: https://git.example.invalid/api/v1
+    provider: forgejo
+    statusContext: workspace
+  delivery:
+    namespace: delivery-system
+    podSelector:
+      app.kubernetes.io/name: argocd-application-controller
+    catalogSources:
+      - oci://registry.example.invalid/catalog
+  controller:
+    namespace: workspace-controller
+    podSelector:
+      app.kubernetes.io/name: workspace-controller
+    serviceAccount: workspace-controller-sa
+    identityClientId: workspace-controller
+    webhookSecretName: git-webhook-hmac
+  registry:
+    url: oci://registry.example.invalid
+  core:
+    kernel:
+      service: kernel-system/kernel-api
+      port: 8443
+      podSelector:
+        app.kubernetes.io/name: kernel-node
+    gateway:
+      service: gateway-system/model-gateway
+      port: 8080
+      podSelector:
+        app.kubernetes.io/name: model-gateway
+    telemetry:
+      service: telemetry-system/otel-collector
+      port: 4317
+      podSelector:
+        app.kubernetes.io/name: otel-collector
+    kernelAudience: workspace-kernel-api
+    trustDomain: trust.example.invalid
+    kernelSpiffeId: spiffe://trust.example.invalid/core/kernel
+    controllerSpiffeId: spiffe://trust.example.invalid/core/workspace-controller
+    spiffeTrustBundleConfigMap: trust-system/spire-bundle
+    metricsQuery: https://metrics.example.invalid/api/v1/query
+    usageKinds:
+      cpu:
+        name: host_cpu_mcpu_h
+        unit: mcpu-hour
+      memory:
+        name: host_mem_mib_h
+        unit: mib-hour
+      storage:
+        name: host_vol_gib_h
+        unit: gib-hour
+      ownNode:
+        name: host_node_h
+        unit: node-hour
+  entry:
+    gateway: entry-system/stream-api-gw
+    dataPlaneNamespace: entry-system
+    podSelector:
+      gateway.networking.k8s.io/gateway-name: stream-api-gw
+    domain: streams.example.invalid
+  host:
+    apiServerEgress: cniEntity
+    cniPolicyKind: CiliumNetworkPolicy
+    dns:
+      namespace: kube-system
+      podSelector:
+        k8s-app: kube-dns
+      port: 53
+  storage:
+    controlPlaneClass: standard-retain
+    volumeSnapshotClass: standard-vsc-delete
+  rings:
+    "0":
+      vclusterChart: oci://registry.example.invalid/charts/vcluster:0.37.7@sha256:0000000000000000000000000000000000000000000000000000000000000000
+      boundaryChart: oci://registry.example.invalid/charts/boundary:0.1.0@sha256:0000000000000000000000000000000000000000000000000000000000000001
+      kubernetesVersion: 1.36.6
+      images:
+        vcluster: registry.example.invalid/mirror/loft-sh/vcluster-oss:0.37.7@sha256:2a9da1bd0b0e8e99b0b461f76f8dac3790ed5e7834bbe6d5997cfe3c364f008c
+        kubernetes: registry.example.invalid/mirror/loft-sh/kubernetes:v1.36.6@sha256:967b956bd407adcacc5e6323bb20346c58e190d8a292cc63dea7cef60b5e9cbc
+        coredns: registry.example.invalid/mirror/coredns/coredns:1.15.0@sha256:0a9d8c8ddf34347eb59aad9a8784f0710de88d6d112726d11d271f9bc6daca26
+  sizes:
+    small:
+      controlPlane:
+        cpu: 500m
+        memory: 1Gi
+        storage: 5Gi
+        ephemeralStorage: 2Gi
+      workloads:
+        cpu: "2"
+        memory: 4Gi
+        storage: 20Gi
+        ephemeralStorage: 10Gi
+        pods: 30
+        claims: 10
+        objects: 50
+  pools:
+    controlPlane:
+      nodeSelector:
+        workspace.example.invalid/pool: control-plane
+    shared:
+      nodeSelector:
+        workspace.example.invalid/pool: shared-workloads
+    own:
+      provisioner: karpenter
+      nodeClass: default-node-class
+      sandboxedNodeClass: sandboxed-node-class
+  runtimes:
+    allowed:
+      - runc
+      - kata
+    sandboxed: kata
+  dataClasses:
+    - public
+    - normal
+    - confidential
+  hostedModelClearance: normal
+  snapshots:
+    everyHours: 24
+    keep: 7
+  labelPrefix: workspace.example.invalid

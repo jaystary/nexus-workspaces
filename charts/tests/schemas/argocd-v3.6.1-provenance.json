@@ -1,0 +1,40 @@
+{
+  "feature": "WS1d",
+  "source": {
+    "repository": "https://github.com/argoproj/argo-cd",
+    "tag": "v3.6.1",
+    "commit": "94037c4d4e1af4bd0651d37a179fbd9e347e668c",
+    "releaseDate": "2026-11-04",
+    "license": "Apache-2.0",
+    "organization": "argoproj",
+    "stars": 24677,
+    "releaseUrl": "https://github.com/argoproj/argo-cd/releases/tag/v3.6.1"
+  },
+  "note": "Extracted verbatim from spec.versions[0].schema.openAPIV3Schema of the pinned upstream Argo CD v3.6.1 CRDs with prose OpenAPI description annotations omitted to keep schema fixtures compact; every property (including fields named description), type, required, items, enum, format, pattern, maxLength, and x-kubernetes-* constraint is preserved unchanged.",
+  "schemas": {
+    "argocd-applicationset-v1alpha1.openapi.json": {
+      "kind": "ApplicationSet",
+      "apiVersion": "argoproj.io/v1alpha1",
+      "upstreamPath": "manifests/crds/applicationset-crd.yaml",
+      "upstreamUrl": "https://github.com/argoproj/argo-cd/blob/94037c4d4e1af4bd0651d37a179fbd9e347e668c/manifests/crds/applicationset-crd.yaml",
+      "upstreamRawSha256": "sha256:980128848a8d2152b946aec6a11cdd1174b38b04587f4fba94537c040fd84202",
+      "extractedSchemaSha256": "sha256:90e14f5f237ffd4b2ef0b147c339206f5d72352bee27f10d1b96737bc4f4823c"
+    },
+    "argocd-appproject-v1alpha1.openapi.json": {
+      "kind": "AppProject",
+      "apiVersion": "argoproj.io/v1alpha1",
+      "upstreamPath": "manifests/crds/appproject-crd.yaml",
+      "upstreamUrl": "https://github.com/argoproj/argo-cd/blob/94037c4d4e1af4bd0651d37a179fbd9e347e668c/manifests/crds/appproject-crd.yaml",
+      "upstreamRawSha256": "sha256:084150a2feccd188a1dee09cd8a3a259dfacecdfb7e10037df78900f60816482",
+      "extractedSchemaSha256": "sha256:79c1f208cdad9b778acd0b0210853e376b8ba99a3138f2741d88f1f413def8a9"
+    },
+    "argocd-application-v1alpha1.openapi.json": {
+      "kind": "Application",
+      "apiVersion": "argoproj.io/v1alpha1",
+      "upstreamPath": "manifests/crds/application-crd.yaml",
+      "upstreamUrl": "https://github.com/argoproj/argo-cd/blob/94037c4d4e1af4bd0651d37a179fbd9e347e668c/manifests/crds/application-crd.yaml",
+      "upstreamRawSha256": "sha256:9fd0da3e7097ad6d1af614fabd5c960bc7ddb00d768c3ef485a2fda6e9460df8",
+      "extractedSchemaSha256": "sha256:cdc5c305efac42c5fcf83a2f02ef3bace6faee39ad349b8e4312c250d984f9dd"
+    }
+  }
+}

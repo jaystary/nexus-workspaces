@@ -1,0 +1,255 @@
+{{- /*
+Feature: WS1d
+Argo CD ApplicationSet joining installation.yaml and streams/*.yaml via a
+Matrix of two Git files generators with distinct pathParamPrefix values,
+goTemplate + missingkey=error, templatePatch multi-source rendering, and
+preserveResourcesOnDeletion (SPEC.md §§4.1, 4.4, 4.6, 7.3; W1, W19, W37; U11, U17).
+*/ -}}
+{{- $deliveryNs := required "installation.delivery.namespace is required" .Values.installation.delivery.namespace -}}
+{{- $declRepo := required "installation.git.declarationRepo is required" .Values.installation.git.declarationRepo -}}
+{{- $revision := include "installation.declarationRevision" . -}}
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: {{ include "installation.applicationSetName" . | quote }}
+  namespace: {{ $deliveryNs | quote }}
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+spec:
+  goTemplate: true
+  goTemplateOptions:
+    - missingkey=error
+  syncPolicy:
+    preserveResourcesOnDeletion: true
+  generators:
+    - matrix:
+        generators:
+          - git:
+              repoURL: {{ $declRepo | quote }}
+              revision: {{ $revision | quote }}
+              pathParamPrefix: installationFile
+              files:
+                - path: installation.yaml
+          - git:
+              repoURL: {{ $declRepo | quote }}
+              revision: {{ $revision | quote }}
+              pathParamPrefix: streamFile
+              files:
+                - path: "streams/*.yaml"
+  template:
+    metadata:
+      name: {{`'stream-{{ .stream.name }}'`}}
+      namespace: {{ $deliveryNs | quote }}
+      labels:
+        {{`'{{ .installation.labelPrefix }}/installation': '{{ .installation.name }}'`}}
+        {{`'{{ .installation.labelPrefix }}/stream': '{{ .stream.name }}'`}}
+        app.kubernetes.io/part-of: workspace-layer
+    spec:
+      project: {{ include "installation.hostProjectName" . | quote }}
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: {{`'stream-{{ .stream.name }}'`}}
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+  templatePatch: |
+{{`    {{- $ringKey := printf "%v" .stream.ring -}}
+    {{- $ring := index .installation.rings $ringKey -}}
+    {{- $size := index .installation.sizes .stream.size -}}
+    {{- $awake := or (eq .stream.lifecycle "active") (eq .stream.lifecycle "draining") -}}
+    {{- $detached := eq .stream.lifecycle "detached" -}}
+    {{- $vclusterRepoURL := regexReplaceAll ":[^:/]+@sha256:[0-9a-f]{64}$" $ring.vclusterChart "" -}}
+    {{- $vclusterDigest := regexReplaceAll "^.*@(sha256:[0-9a-f]{64})$" $ring.vclusterChart "$1" -}}
+    {{- $boundaryRepoURL := regexReplaceAll ":[^:/]+@sha256:[0-9a-f]{64}$" $ring.boundaryChart "" -}}
+    {{- $boundaryDigest := regexReplaceAll "^.*@(sha256:[0-9a-f]{64})$" $ring.boundaryChart "$1" -}}
+    {{- $vcImg := splitn "/" 2 $ring.images.vcluster -}}
+    {{- $vcRepo := regexReplaceAll ":[^:/]+@sha256:[0-9a-f]{64}$" $vcImg._1 "" -}}
+    {{- $vcTag := regexReplaceAll "^.*:([^:/]+@sha256:[0-9a-f]{64})$" $vcImg._1 "$1" -}}
+    {{- $k8sImg := splitn "/" 2 $ring.images.kubernetes -}}
+    {{- $k8sRepo := regexReplaceAll ":[^:/]+@sha256:[0-9a-f]{64}$" $k8sImg._1 "" -}}
+    {{- $k8sTag := regexReplaceAll "^.*:([^:/]+@sha256:[0-9a-f]{64})$" $k8sImg._1 "$1" -}}
+    {{- $hasRewriteHosts := and (hasKey $ring.images "rewriteHosts") (ne (index $ring.images "rewriteHosts") "") -}}
+    {{- $gwParts := splitList "/" .installation.entry.gateway -}}
+    {{- $serverUrl := printf "https://vc-%s.stream-%s.svc:443" .stream.name .stream.name -}}
+    spec:
+      sources:
+        - repoURL: {{ $vclusterRepoURL | quote }}
+          path: .
+          targetRevision: {{ $vclusterDigest | quote }}
+          helm:
+            releaseName: {{ printf "vc-%s" .stream.name | quote }}
+            valuesObject:
+              telemetry:
+                enabled: false
+              controlPlane:
+                advanced:
+                  defaultImageRegistry: ""
+                distro:
+                  k8s:
+                    enabled: true
+                    version: ""
+                    image:
+                      registry: {{ $k8sImg._0 | quote }}
+                      repository: {{ $k8sRepo | quote }}
+                      tag: {{ $k8sTag | quote }}
+                    apiServer:
+                      extraArgs:
+                        - {{ printf "--service-account-issuer=https://sa.%s.%s" .stream.name .installation.entry.domain | quote }}
+                backingStore:
+                  database:
+                    embedded:
+                      enabled: true
+                coredns:
+                  enabled: false
+                  embedded: false
+                statefulSet:
+                  image:
+                    registry: {{ $vcImg._0 | quote }}
+                    repository: {{ $vcRepo | quote }}
+                    tag: {{ $vcTag | quote }}
+                  highAvailability:
+                    replicas: {{ if $awake }}1{{ else }}0{{ end }}
+                  pods:
+                    labels:
+                      {{ printf "%s/task" .installation.labelPrefix | quote }}: betrieb
+                  scheduling:
+                    priorityClassName: workspace-control-plane
+                    nodeSelector: {{- .installation.pools.controlPlane.nodeSelector | toYaml | nindent 18 }}
+                  resources:
+                    requests:
+                      cpu: {{ $size.controlPlane.cpu | quote }}
+                      memory: {{ $size.controlPlane.memory | quote }}
+                      ephemeral-storage: {{ $size.controlPlane.ephemeralStorage | quote }}
+                    limits:
+                      cpu: {{ $size.controlPlane.cpu | quote }}
+                      memory: {{ $size.controlPlane.memory | quote }}
+                      ephemeral-storage: {{ $size.controlPlane.ephemeralStorage | quote }}
+                  persistence:
+                    volumeClaim:
+                      enabled: true
+                      retentionPolicy: Retain
+                      size: {{ $size.controlPlane.storage | quote }}
+                      storageClass: {{ .installation.storage.controlPlaneClass | quote }}
+                tlsRoute:
+                  enabled: {{ not $detached }}
+                  {{- if not $detached }}
+                  host: {{ printf "%s.%s" .stream.name .installation.entry.domain | quote }}
+                  parentRefs:
+                    - name: {{ index $gwParts 1 | quote }}
+                      namespace: {{ index $gwParts 0 | quote }}
+                  {{- end }}
+              exportKubeConfig:
+                additionalSecrets:
+                  - name: {{ printf "vc-%s-access" .stream.name | quote }}
+                    server: {{ $serverUrl | quote }}
+                  - name: {{ printf "vc-%s-coredns" .stream.name | quote }}
+                    server: {{ $serverUrl | quote }}
+                    serviceAccount:
+                      name: coredns
+                      namespace: kube-system
+                      clusterRole: view
+              sync:
+                toHost:
+                  pods:
+                    enabled: true
+                    priorityClassName: workspace-workload
+                    {{- if eq .stream.runtime "sandboxed" }}
+                    runtimeClassName: {{ .installation.runtimes.sandboxed | quote }}
+                    {{- else }}
+                    runtimeClassName: ""
+                    {{- end }}
+                    {{- if eq .stream.pool "own" }}
+                    enforceTolerations:
+                      - {{ printf "%s/pool=%s:NoSchedule" .installation.labelPrefix .stream.name | quote }}
+                    {{- else }}
+                    enforceTolerations: []
+                    {{- end }}
+                    {{- if $hasRewriteHosts }}
+                    {{- $rwImg := splitn "/" 2 (index $ring.images "rewriteHosts") }}
+                    {{- $rwRepo := regexReplaceAll ":[^:/]+@sha256:[0-9a-f]{64}$" $rwImg._1 "" }}
+                    {{- $rwTag := regexReplaceAll "^.*:([^:/]+@sha256:[0-9a-f]{64})$" $rwImg._1 "$1" }}
+                    rewriteHosts:
+                      enabled: true
+                      initContainer:
+                        image:
+                          registry: {{ $rwImg._0 | quote }}
+                          repository: {{ $rwRepo | quote }}
+                          tag: {{ $rwTag | quote }}
+                    {{- else }}
+                    rewriteHosts:
+                      enabled: false
+                    {{- end }}
+                  services:
+                    enabled: true
+                  persistentVolumeClaims:
+                    enabled: true
+                  configMaps:
+                    enabled: true
+                    all: false
+                  secrets:
+                    enabled: true
+                    all: false
+                  networkPolicies:
+                    enabled: false
+                fromHost:
+                  nodes:
+                    enabled: false
+                    selector:
+                      labels:
+                        {{- if eq .stream.pool "own" }}
+                        {{ printf "%s/pool" .installation.labelPrefix | quote }}: {{ .stream.name | quote }}
+                        {{- else }}
+                        {{- .installation.pools.shared.nodeSelector | toYaml | nindent 20 }}
+                        {{- end }}
+                  runtimeClasses:
+                    enabled: true
+              networking:
+                advanced:
+                  fallbackHostCluster: false
+                replicateServices:
+                  fromHost:
+                    - from: {{ printf "stream-%s/kube-dns-x-kube-system-x-vc-%s" .stream.name .stream.name | quote }}
+                      to: kube-system/kube-dns
+                    - from: {{ .installation.core.gateway.service | quote }}
+                      to: workspace/gateway
+                    - from: {{ .installation.core.telemetry.service | quote }}
+                      to: workspace/telemetry
+                    {{- if .stream.usesKernel }}
+                    - from: {{ .installation.core.kernel.service | quote }}
+                      to: workspace/kernel
+                    {{- end }}
+                    {{- range .stream.reaches }}
+                    - from: {{ printf "stream-%s/offer-%s" .stream .service | quote }}
+                      to: {{ printf "workspace/%s-%s" .stream .service | quote }}
+                    {{- end }}
+                  {{- if eq (len .stream.offers) 0 }}
+                  toHost: []
+                  {{- else }}
+                  toHost:
+                    {{- range .stream.offers }}
+                    - from: {{ printf "%s/%s" .namespace .service | quote }}
+                      to: {{ printf "offer-%s" .service | quote }}
+                    {{- end }}
+                  {{- end }}
+              policies:
+                podSecurityStandard: ""
+                resourceQuota:
+                  enabled: false
+                limitRange:
+                  enabled: false
+                networkPolicy:
+                  enabled: false
+              rbac:
+                clusterRole:
+                  enabled: {{ not $detached }}
+                enableVolumeSnapshotRules:
+                  enabled: false
+        - repoURL: {{ $boundaryRepoURL | quote }}
+          path: .
+          targetRevision: {{ $boundaryDigest | quote }}
+          helm:
+            releaseName: {{ printf "boundary-%s" .stream.name | quote }}
+            valuesObject:
+              installation: {{- .installation | toYaml | nindent 12 }}
+              stream: {{- .stream | toYaml | nindent 12 }}`}}
