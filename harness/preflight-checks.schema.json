@@ -1,0 +1,260 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://workspace.example.org/schemas/preflight-checks/v1.json",
+  "title": "Workspace Layer Host Cluster Preflight Checks",
+  "description": "Strict Draft 2020-12 schema for read-only host cluster prerequisite verification checks shared across standing development hosts, throwaway probe hosts, and production installations.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "description",
+    "targetHosts",
+    "requiredCoverage",
+    "checks"
+  ],
+  "properties": {
+    "schema": {
+      "const": "workspaces/preflight-checks/v1"
+    },
+    "description": {
+      "type": "string",
+      "minLength": 10,
+      "maxLength": 500
+    },
+    "targetHosts": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": [
+          "standing-dev-host",
+          "throwaway-probe-host",
+          "production-host"
+        ]
+      }
+    },
+    "requiredCoverage": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^(U|W)[1-9][0-9]*$"
+      }
+    },
+    "checks": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/preflightCheck"
+      }
+    }
+  },
+  "$defs": {
+    "preflightCheck": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "title",
+        "category",
+        "specRefs",
+        "requirements",
+        "appliesTo",
+        "probe",
+        "expectedInvariant",
+        "failureMode",
+        "remediationOwner"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{2,62}$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 140
+        },
+        "category": {
+          "type": "string",
+          "enum": [
+            "kubernetes-core",
+            "node-kubelet",
+            "networking-cni",
+            "compute-karpenter-kata",
+            "entry-gateway-api",
+            "storage-cost",
+            "core-services",
+            "zentrale-services",
+            "ci-harness"
+          ]
+        },
+        "specRefs": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^(SPEC\\.md §[0-9]+(\\.[0-9]+)*|REPORT §[0-9]+(\\.[0-9]+)*|nexus_v2 N[0-9]+[a-z]?|WS[0-9]+[a-z]?)$"
+          }
+        },
+        "requirements": {
+          "type": "array",
+          "uniqueItems": true,
+          "description": "Zero or more U*/W* requirement or unverified-fact IDs covered by this check; empty only for harness prerequisites defined in SPEC.md §13 without a numbered U*/W* ID.",
+          "items": {
+            "type": "string",
+            "pattern": "^(U|W)[1-9][0-9]*$"
+          }
+        },
+        "appliesTo": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": [
+              "standing-dev-host",
+              "throwaway-probe-host",
+              "production-host"
+            ]
+          }
+        },
+        "probe": {
+          "$ref": "#/$defs/readOnlyProbe"
+        },
+        "expectedInvariant": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 600
+        },
+        "failureMode": {
+          "$ref": "#/$defs/failureMode"
+        },
+        "remediationOwner": {
+          "type": "string",
+          "enum": [
+            "factory-iac",
+            "kernel-release",
+            "host-operator"
+          ]
+        },
+        "vorschlag": {
+          "type": "boolean"
+        },
+        "unverified": {
+          "type": "boolean"
+        }
+      }
+    },
+    "readOnlyProbe": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "verb",
+        "readOnly",
+        "target",
+        "command",
+        "parameters"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "k8s-api-version",
+            "k8s-api-resource",
+            "k8s-object",
+            "k8s-node-configz",
+            "http-get",
+            "cloud-api-read"
+          ]
+        },
+        "verb": {
+          "type": "string",
+          "enum": [
+            "get",
+            "list",
+            "head",
+            "query"
+          ]
+        },
+        "readOnly": {
+          "const": true
+        },
+        "target": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 240
+        },
+        "command": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 600,
+          "not": {
+            "pattern": "(^|[;&|\\s])((kubectl|helm|tofu|terraform|terragrunt|git)\\s+([^;&|]*\\s)?(apply|create|delete|patch|replace|edit|scale|annotate|label|exec|run|attach|cp|cordon|uncordon|drain|taint|rollout|set|autoscale|expose|debug|install|upgrade|uninstall|rollback|destroy|import|untaint|push|commit|reset|checkout|merge|rebase)\\b|curl\\s+[^;&|]*((^|\\s)(-X|--request)[\\s=]*(POST|PUT|PATCH|DELETE)\\b|(^|\\s)((-d|-F|-T)(\\S*|\\s|$)|(--data|--data-raw|--data-binary|--data-urlencode|--form|--upload-file)(\\s|=|$)|(-[A-Za-z]*k[A-Za-z]*|--insecure)(\\s|$)))|aws\\s+([^;&|]*\\s)?(create|delete|put|update|modify|attach|detach|terminate|run|start|stop|schedule|tag|untag|revoke|authorize)-[a-z0-9-]+\\b)|[<>]|\\|\\s*(sh|bash|zsh)\\b"
+          }
+        },
+        "parameters": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[a-zA-Z][a-zA-Z0-9._-]{1,80}$"
+          }
+        }
+      }
+    },
+    "failureMode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "severity",
+        "blocks",
+        "symptom",
+        "remediation"
+      ],
+      "properties": {
+        "severity": {
+          "type": "string",
+          "enum": [
+            "blocker",
+            "high"
+          ]
+        },
+        "blocks": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": [
+              "installation-bootstrap",
+              "early-probe",
+              "stream-provisioning",
+              "sandboxed-streams",
+              "admin-snapshots",
+              "kernel-integration",
+              "cost-attribution",
+              "outage-resilience",
+              "ci-harness"
+            ]
+          }
+        },
+        "symptom": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 450
+        },
+        "remediation": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 450
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,1369 @@
+schema: workspaces/preflight-checks/v1
+description: >-
+  Read-only host cluster preflight checks verifying the universal base composition
+  contract required before installing nexus-workspaces on a standing development host,
+  a throwaway probe host, or a production host cluster.
+targetHosts:
+  - standing-dev-host
+  - throwaway-probe-host
+  - production-host
+requiredCoverage:
+  - U7
+  - U8
+  - U13
+  - U15
+  - U16
+  - U18
+  - U21
+  - U22
+  - U23
+  - U24
+  - W13
+  - W17
+  - W30
+  - W41
+  - W42
+checks:
+  - id: k8s-version-window
+    title: Host Kubernetes version inside pinned vCluster compatibility window
+    category: kubernetes-core
+    specRefs:
+      - SPEC.md §4.2
+      - SPEC.md §10.3
+      - SPEC.md §14.1
+    requirements:
+      - U18
+    appliesTo:
+      - standing-dev-host
+      - throwaway-probe-host
+      - production-host
+    probe:
+      kind: k8s-api-version
+      verb: get
+      readOnly: true
+      target: /version
+      command: kubectl get --raw /version
+      parameters: []
+    expectedInvariant: >-
+      Host Kubernetes major.minor version falls within the supported compatibility
+      window of the pinned open-source vCluster release declared in installation.yaml
+      rings (minimum 1.33 for GA CEL admission and APF, upper bound verified by U18).
+    failureMode:
+      severity: blocker
+      blocks:
+        - installation-bootstrap
+        - early-probe
+      symptom: >-
+        vCluster syncer or control-plane API resources fail schema negotiation or
+        unsupported host-version checks during Stream provisioning.
+      remediation: >-
+        Align the host Kubernetes minor version in factory-iac with the supported
+        vCluster compatibility matrix before installing or upgrading rings.
+    remediationOwner: factory-iac
+    unverified: true
+
+  - id: k8s-cel-vap-ga
+    title: CEL ValidatingAdmissionPolicy v1 GA API available
+    category: kubernetes-core
+    specRefs:
+      - SPEC.md §5.5
+      - SPEC.md §12
+    requirements:
+      - U18
+      - W22
+      - W25
+    appliesTo:
+      - standing-dev-host
+      - throwaway-probe-host
+      - production-host
+    probe:
+      kind: k8s-api-resource
+      verb: get
+      readOnly: true
+      target: /apis/admissionregistration.k8s.io/v1
+      command: kubectl get --raw /apis/admissionregistration.k8s.io/v1
+      parameters: []
+    expectedInvariant: >-
+      API group admissionregistration.k8s.io/v1 advertises ValidatingAdmissionPolicy
+      and ValidatingAdmissionPolicyBinding resources so host admission rules A1-A8
+      evaluate in-process without an external admission webhook.
+    failureMode:
+      severity: blocker
+      blocks:
+        - installation-bootstrap
+        - stream-provisioning
+      symptom: >-
+        Installation chart fails to apply ValidatingAdmissionPolicy resources or
+        leaves Stream placement, runtime, priority, and namespace guards unenforced.
+      remediation: >-
+        Upgrade the host Kubernetes control plane in factory-iac to a version with
+        GA admissionregistration.k8s.io/v1 ValidatingAdmissionPolicy enabled.
+    remediationOwner: factory-iac
+
+  - id: k8s-apf-ga
+    title: API Priority and Fairness v1 GA API available
+    category: kubernetes-core
+    specRefs:
+      - SPEC.md §5.6
+      - SPEC.md §12
+    requirements:
+      - U18
+      - W28
+    appliesTo:
+      - standing-dev-host
+      - throwaway-probe-host
+      - production-host
+    probe:
+      kind: k8s-api-resource
+      verb: get
+      readOnly: true
+      target: /apis/flowcontrol.apiserver.k8s.io/v1
+      command: kubectl get --raw /apis/flowcontrol.apiserver.k8s.io/v1
+      parameters: []
+    expectedInvariant: >-
+      API group flowcontrol.apiserver.k8s.io/v1 advertises PriorityLevelConfiguration
+      and FlowSchema resources so all vCluster syncers share one bounded priority
+      level with per-Stream flow separation.
+    failureMode:
+      severity: blocker
+      blocks:
+        - installation-bootstrap
+        - stream-provisioning
+      symptom: >-
+        Installation or boundary charts cannot create syncer PriorityLevelConfiguration
+        or FlowSchema objects, allowing one noisy Stream to starve the host API server.
+      remediation: >-
+        Ensure flowcontrol.apiserver.k8s.io/v1 is enabled on the host API server
+        in factory-iac.
+    remediationOwner: factory-iac
+
+  - id: k8s-pod-security-admission
+    title: Pod Security Admission active for Stream restricted enforcement
+    category: kubernetes-core
+    specRefs:
+      - SPEC.md §5.3
+      - SPEC.md §6
+      - SPEC.md §14.1
+    requirements:
+      - U7
+    appliesTo:
+      - standing-dev-host
+      - throwaway-probe-host
+      - production-host
+    probe:
+      kind: k8s-object
+      verb: list
+      readOnly: true
+      target: namespaces (pod-security.kubernetes.io/enforce labels)
+      command: kubectl get namespaces -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.metadata.labels.pod-security\.kubernetes\.io/enforce}{"\n"}{end}'
+      parameters: []
+    expectedInvariant: >-
+      Built-in PodSecurity admission is active on the host API server so Stream
+      namespaces enforce restricted (Vorschlag) pod security, dropping Linux
+      capabilities including NET_RAW (or namespace baseline only if U7 fails for
+      the control plane, paired with CEL policy A8 enforcing restricted on every
+      synced workload pod).
+    failureMode:
+      severity: blocker
+      blocks:
+        - installation-bootstrap
+        - early-probe
+        - stream-provisioning
+      symptom: >-
+        Privileged or NET_RAW-capable workload pods bypass pod security enforcement,
+        invalidating host isolation and source-IP attribution assumptions (U7, U21).
+      remediation: >-
+        Verify PodSecurity admission is not disabled in kube-apiserver and apply
+        pod-security.kubernetes.io/enforce labels on host-managed namespaces in factory-iac.
+    remediationOwner: factory-iac
+    vorschlag: true
+    unverified: true
+
+  - id: k8s-private-endpoint-breakglass
+    title: Private host API endpoint with cloud-IAM break-glass access
+    category: kubernetes-core
+    specRefs:
+      - SPEC.md §3.1
+      - SPEC.md §10.2
+      - SPEC.md §12
+    requirements:
+      - W41
+    appliesTo:
+      - standing-dev-host
+      - throwaway-probe-host
+      - production-host
+    probe:
+      kind: cloud-api-read
+      verb: query
+      readOnly: true
+      target: EKS cluster endpoint and authentication config
+      command: aws eks describe-cluster --name {{host.clusterName}} --query '{private:cluster.resourcesVpcConfig.endpointPrivateAccess,public:cluster.resourcesVpcConfig.endpointPublicAccess,authMode:cluster.accessConfig.authenticationMode}'
+      parameters:
+        - host.clusterName
+    expectedInvariant: >-
+      Host cluster exposes private API access only (endpointPrivateAccess true,
+      endpointPublicAccess false) and uses cloud-provider IAM authentication
+      (API authentication mode) for incident-assumed break-glass administration
+      so host administration works while the OIDC identity service is down (D16).
+    failureMode:
+      severity: blocker
+      blocks:
+        - installation-bootstrap
+        - outage-resilience
+      symptom: >-
+        Host API is publicly exposed or break-glass administration fails during an
+        identity-service outage because authentication depends on OIDC.
+      remediation: >-
+        Configure private-only EKS API access and cloud-IAM API authentication with
+        an incident-assumed break-glass access entry in factory-iac.
+    remediationOwner: factory-iac
+    vorschlag: true
+
+  - id: kubelet-pod-pids-limit
+    title: Kubelet podPidsLimit enforced on every workload node pool
+    category: node-kubelet
+    specRefs:
+      - SPEC.md §5.4
+      - SPEC.md §12
+    requirements:
+      - W30
+    appliesTo:
+      - standing-dev-host
+      - throwaway-probe-host
+      - production-host
+    probe:
+      kind: k8s-node-configz
+      verb: get
+      readOnly: true
+      target: /api/v1/nodes/{{node.name}}/proxy/configz
+      command: kubectl get --raw "/api/v1/nodes/{{node.name}}/proxy/configz"
+      parameters:
+        - node.name
+    expectedInvariant: >-
+      Every node running Stream workloads reports .kubeletconfig.podPidsLimit set
+      to a positive integer at or below 4096 (Vorschlag) and never -1 or 0,
+      bounding per-pod process creation on shared and own workload nodes.
+    failureMode:
+      severity: blocker
+      blocks:
+        - early-probe
+        - stream-provisioning
+      symptom: >-
+        A workload pod can exhaust the node PID table via a fork bomb, disrupting
+        co-located Streams and node daemons (W30 failure).
+      remediation: >-
+        Configure kubelet.config.podPidsLimit (4096 Vorschlag) in AL2023 NodeConfig
+        userData for every managed node launch template and Karpenter EC2NodeClass
+        in factory-iac.
+    remediationOwner: factory-iac
+    vorschlag: true
+
+  - id: node-imds-hop-limit
+    title: Worker nodes enforce IMDSv2 with hop limit 1
+    category: node-kubelet
+    specRefs:
+      - SPEC.md §5.2
+      - SPEC.md §5.6
+      - SPEC.md §14.1
+    requirements:
+      - U8
+    appliesTo:
+      - standing-dev-host
+      - throwaway-probe-host
+      - production-host
+    probe:
+      kind: cloud-api-read
+      verb: query
+      readOnly: true
+      target: EC2 instance MetadataOptions for cluster worker nodes
+      command: aws ec2 describe-instances --filters "Name=tag:kubernetes.io/cluster/{{host.clusterName}},Values=owned" "Name=instance-state-name,Values=running" --query 'Reservations[].Instances[].{id:InstanceId,tokens:MetadataOptions.HttpTokens,hop:MetadataOptions.HttpPutResponseHopLimit}'
+      parameters:
+        - host.clusterName
+    expectedInvariant: >-
+      Every running worker node instance reports HttpTokens == "required" and
+      HttpPutResponseHopLimit == 1 so synced workload pods cannot retrieve host
+      node IAM credentials from EC2 instance metadata.
+    failureMode:
+      severity: blocker
+      blocks:
+        - early-probe
+        - stream-provisioning
+      symptom: >-
+        A synced workload pod can fetch the host node IAM role credentials from
+        169.254.169.254, violating host credential isolation (U8).
+      remediation: >-
+        Set http_tokens = "required" and http_put_response_hop_limit = 1 in every
+        EC2 launch template and Karpenter EC2NodeClass metadataOptions in factory-iac.
+    remediationOwner: factory-iac
+
+  - id: cni-network-policy-enforcement
+    title: Host CNI enforces Kubernetes NetworkPolicy ingress and egress
+    category: networking-cni
+    specRefs:
+      - SPEC.md §5.2
+      - SPEC.md §12
+      - SPEC.md §14.1
+    requirements:
+      - U8
+      - W26
+    appliesTo:
+      - standing-dev-host
+      - throwaway-probe-host
+      - production-host
+    probe:
+      kind: k8s-object
+      verb: list
+      readOnly: true
+      target: kube-system CNI DaemonSets
+      command: kubectl get daemonset -n kube-system -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.status.numberReady}{"/"}{.status.desiredNumberScheduled}{"\n"}{end}'
+      parameters: []
+    expectedInvariant: >-
+      Host CNI DaemonSet (e.g. aws-node with enableNetworkPolicy=true and enforcing
+      mode standard/strict, or Cilium with policy enforcement active) is Ready on
+      100% of nodes and actively enforces default-deny ingress and egress Kubernetes
+      NetworkPolicies (U8 unverified until live probe confirms denial).
+    failureMode:
+      severity: blocker
+      blocks:
+        - early-probe
+        - stream-provisioning
+      symptom: >-
+        Default-deny egress NetworkPolicies in Stream namespaces are accepted by
+        the API server but not enforced in the data plane, exposing host DNS,
+        registry, Git, and other Streams.
+      remediation: >-
+        Enable NetworkPolicy enforcement in the host CNI configuration in factory-iac
+        and confirm every node runs a Ready CNI agent pod.
+    remediationOwner: factory-iac
+    unverified: true
+
+  - id: cni-apiserver-egress-contract
+    title: CNI kube-apiserver entity support or stable host.apiServerCidrs contract
+    category: networking-cni
+    specRefs:
+      - SPEC.md §4.2
+      - SPEC.md §5.2
+      - SPEC.md §5.6
+      - SPEC.md §14.1
+    requirements:
+      - U8
+      - W26
+    appliesTo:
+      - standing-dev-host
+      - throwaway-probe-host
+      - production-host
+    probe:
+      kind: k8s-object
+      verb: get
+      readOnly: true
+      target: default/kubernetes Endpoints
+      command: kubectl get endpoints kubernetes -n default -o jsonpath='{range .subsets[*].addresses[*]}{.ip}{"\n"}{end}'
+      parameters: []
+    expectedInvariant: >-
+      Either the host CNI provides entity-based kube-apiserver egress policies
+      (e.g. Cilium CiliumNetworkPolicy CRD) or every live default/kubernetes
+      endpoint IP and cluster API service IP falls within the stable documented
+      host.apiServerCidrs declared in installation.yaml with zero imperative
+      CIDR-patching CronJobs, allowing control planes to reach the host API server
+      while denying workload pods.
+    failureMode:
+      severity: blocker
+      blocks:
+        - early-probe
+        - stream-provisioning
+      symptom: >-
+        vCluster control planes lose host API connectivity on endpoint IP rotation
+        or Stream workload pods inadvertently gain egress to the host API server.
+      remediation: >-
+        Adopt a CNI with kube-apiserver entity selectors or declare deterministic
+        host.apiServerCidrs in factory-iac outputs feeding installation.yaml, and
+        remove any imperative NetworkPolicy-patching CronJob.
+    remediationOwner: factory-iac
+    unverified: true
+
+  - id: karpenter-crds-and-controller
+    title: Karpenter v1 CRDs established and controller available
+    category: compute-karpenter-kata
+    specRefs:
+      - SPEC.md §4.2
+      - SPEC.md §5.4
+    requirements:
+      - U15
+      - W22
+    appliesTo:
+      - standing-dev-host
+      - throwaway-probe-host
+      - production-host
+    probe:
+      kind: k8s-api-resource
+      verb: get
+      readOnly: true
+      target: Karpenter v1 CRDs (NodePool, EC2NodeClass, NodeClaim)
+      command: kubectl get crd nodepools.karpenter.sh ec2nodeclasses.karpenter.k8s.aws nodeclaims.karpenter.sh -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.status.conditions[?(@.type=="Established")].status}{"\n"}{end}'
+      parameters: []
+    expectedInvariant: >-
+      Karpenter v1 CRDs (nodepools.karpenter.sh, ec2nodeclasses.karpenter.k8s.aws,
+      nodeclaims.karpenter.sh) are Established and the Karpenter controller is
+      Available with IAM permissions scoped to cluster-owned NodePools so own-pool
+      Streams provision and consolidate cleanly (Karpenter is the v1 provisioner,
+      Vorschlag).
+    failureMode:
+      severity: blocker
+      blocks:
+        - early-probe
+        - stream-provisioning
+        - sandboxed-streams
+      symptom: >-
+        Boundary chart fails to render Karpenter NodePools for pool: own Streams
+        or own-pool pods remain Pending indefinitely.
+      remediation: >-
+        Install Karpenter v1 with scoped cluster IAM permissions unconditionally
+        on every workspace host cluster in factory-iac.
+    remediationOwner: factory-iac
+    vorschlag: true
+
+  - id: node-pools-controlplane-and-shared
+    title: Dedicated host-labelled controlPlane and shared node pools configured
+    category: compute-karpenter-kata
+    specRefs:
+      - SPEC.md §4.2
+      - SPEC.md §5.4
+      - SPEC.md §5.5
+      - SPEC.md §12
+    requirements:
+      - W22
+      - W30
+    appliesTo:
+      - standing-dev-host
+      - throwaway-probe-host
+      - production-host
+    probe:
+      kind: k8s-object
+      verb: list
+      readOnly: true
+      target: host Nodes (pool labels and taints)
+      command: kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.metadata.labels}{"\t"}{.spec.taints}{"\n"}{end}'
+      parameters: []
+    expectedInvariant: >-
+      Host exposes disjoint host-managed node pools for pools.controlPlane.nodeSelector
+      (at least one Ready node tainted against workload pods) and
+      pools.shared.nodeSelector (disjoint from core, Zentrale, GPU, controlPlane,
+      and own Stream pools), with WhenEmpty consolidation enabled on autoscaled
+      pools so idle own pools scale to zero.
+    failureMode:
+      severity: blocker
+      blocks:
+        - installation-bootstrap
+        - early-probe
+        - stream-provisioning
+      symptom: >-
+        Control planes cannot schedule, workload pods land on core/Zentrale/control-plane
+        nodes, or sleeping/idle own pools fail to consolidate to zero nodes.
+      remediation: >-
+        Provision dedicated controlPlane and shared node pools with disjoint host
+        labels, workload-blocking taints on controlPlane, and WhenEmpty consolidation
+        in factory-iac.
+    remediationOwner: factory-iac
+
+  - id: karpenter-ec2nodeclasses-default-and-sandboxed
+    title: Karpenter EC2NodeClass objects ready for default and sandboxedNodeClass
+    category: compute-karpenter-kata
+    specRefs:
+      - SPEC.md §4.2
+      - SPEC.md §5.4
+      - SPEC.md §14.1
+    requirements:
+      - U13
+      - U15
+      - W30
+    appliesTo:
+      - standing-dev-host
+      - throwaway-probe-host
+      - production-host
+    probe:
+      kind: k8s-object
+      verb: list
+      readOnly: true
+      target: Karpenter EC2NodeClass resources
+      command: kubectl get ec2nodeclasses.karpenter.k8s.aws -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}'
+      parameters: []
+    expectedInvariant: >-
+      Both EC2NodeClass objects named in installation.yaml (pools.own.nodeClass for
+      default runtime and pools.own.sandboxedNodeClass for bare-metal or
+      virtualization-capable Kata nodes) report Ready=True and apply KMS root-volume
+      encryption, IMDSv2 hop limit 1, kubelet podPidsLimit (4096 Vorschlag), and
+      cost-allocation tags.
+    failureMode:
+      severity: blocker
+      blocks:
+        - early-probe
+        - stream-provisioning
+        - sandboxed-streams
+      symptom: >-
+        Own-pool NodePools reference missing or unready EC2NodeClasses, preventing
+        node launch or spawning nodes missing podPidsLimit, encryption, or billing tags.
+      remediation: >-
+        Declare Ready default and bare-metal/virtualization-capable sandboxed
+        EC2NodeClass resources with kubelet podPidsLimit and billing tags in factory-iac.
+    remediationOwner: factory-iac
+    vorschlag: true
+    unverified: true
+
+  - id: kata-runtimeclass-and-virtualization
+    title: Kata Containers RuntimeClass registered with virtualization-capable scheduling
+    category: compute-karpenter-kata
+    specRefs:
+      - SPEC.md §4.2
+      - SPEC.md §5.4
+      - SPEC.md §14.1
+    requirements:
+      - U15
+    appliesTo:
+      - standing-dev-host
+      - throwaway-probe-host
+      - production-host
+    probe:
+      kind: k8s-object
+      verb: get
+      readOnly: true
+      target: RuntimeClass {{runtimes.sandboxed}}
+      command: kubectl get runtimeclass {{runtimes.sandboxed}} -o json
+      parameters:
+        - runtimes.sandboxed
+    expectedInvariant: >-
+      The sandboxed RuntimeClass declared in installation.yaml (Kata Containers
+      with Cloud Hypervisor kata-clh-runtime-rs, Vorschlag) exists with a scheduling
+      nodeSelector targeting virtualization-capable host nodes (bare-metal or KVM
+      enabled), explicit pod overhead reservations, guest seccomp enabled
+      (disable_guest_seccomp = false), and a Ready Kata DaemonSet on matching nodes
+      (U15 unverified until live micro-VM probe succeeds).
+    failureMode:
+      severity: blocker
+      blocks:
+        - early-probe
+        - sandboxed-streams
+      symptom: >-
+        Sandboxed Stream pods fail admission or fail sandbox creation because the
+        RuntimeClass, hypervisor handler, or KVM hardware virtualization is absent.
+      remediation: >-
+        Deploy pinned Kata Containers (with guest seccomp enabled) and its
+        RuntimeClass targeting bare-metal/virtualization-capable Karpenter nodes
+        in factory-iac.
+    remediationOwner: factory-iac
+    vorschlag: true
+    unverified: true
+
+  - id: gateway-api-experimental-crds
+    title: Gateway API Experimental-channel CRDs installed with TLSRoute
+    category: entry-gateway-api
+    specRefs:
+      - SPEC.md §4.2
+      - SPEC.md §4.4
+      - SPEC.md §14.1
+    requirements:
+      - U22
+    appliesTo:
+      - standing-dev-host
+      - throwaway-probe-host
+      - production-host
+    probe:
+      kind: k8s-api-resource
+      verb: get
+      readOnly: true
+      target: Gateway API CRDs (Gateway, GatewayClass, TLSRoute)
+      command: kubectl get crd gateways.gateway.networking.k8s.io gatewayclasses.gateway.networking.k8s.io tlsroutes.gateway.networking.k8s.io -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.metadata.annotations.gateway\.networking\.k8s\.io/bundle-version}{"\t"}{.metadata.annotations.gateway\.networking\.k8s\.io/channel}{"\n"}{end}'
+      parameters: []
+    expectedInvariant: >-
+      Gateway API Experimental-channel CRDs (pinned by release version and SHA-256
+      digest at least 7 days old) are Established, including TLSRoute
+      (gateway.networking.k8s.io/v1alpha2 or v1alpha3) required for vCluster
+      controlPlane.tlsRoute (U22 unverified).
+    failureMode:
+      severity: blocker
+      blocks:
+        - installation-bootstrap
+        - early-probe
+        - stream-provisioning
+      symptom: >-
+        Standard-channel Gateway API lacks TLSRoute, causing every Stream
+        Application sync to fail when rendering controlPlane.tlsRoute.
+      remediation: >-
+        Install digest-pinned Gateway API Experimental-channel CRDs in factory-iac.
+    remediationOwner: factory-iac
+    vorschlag: true
+    unverified: true
+
+  - id: entry-gateway-tls-passthrough
+    title: Entry Gateway controller programmed with TLS passthrough listener
+    category: entry-gateway-api
+    specRefs:
+      - SPEC.md §4.2
+      - SPEC.md §4.4
+      - SPEC.md §14.1
+    requirements:
+      - U22
+    appliesTo:
+      - standing-dev-host
+      - throwaway-probe-host
+      - production-host
+    probe:
+      kind: k8s-object
+      verb: get
+      readOnly: true
+      target: Gateway {{entry.gateway.namespace}}/{{entry.gateway.name}}
+      command: kubectl get gateways.gateway.networking.k8s.io {{entry.gateway.name}} -n {{entry.gateway.namespace}} -o jsonpath='{.status.conditions[?(@.type=="Programmed")].status}{"\t"}{range .spec.listeners[*]}{.name}:{.protocol}:{.tls.mode}:{.hostname}{" "}{end}'
+      parameters:
+        - entry.gateway.name
+        - entry.gateway.namespace
+    expectedInvariant: >-
+      A maintained open-source Gateway controller serves entry.gateway with
+      Programmed=True and exposes a TLS listener with protocol TLS, tls.mode
+      Passthrough, wildcard hostname for entry.domain, and allowedRoutes matching
+      Stream namespaces so each virtual API server terminates its own TLS and
+      receives caller OIDC tokens unchanged (U22 unverified).
+    failureMode:
+      severity: blocker
+      blocks:
+        - early-probe
+        - stream-provisioning
+      symptom: >-
+        Stream TLSRoutes stay unattached or TLS termination at the Gateway breaks
+        virtual API server certificates and caller OIDC authentication.
+      remediation: >-
+        Deploy a maintained open-source Gateway API controller with TLSRoute
+        passthrough support and declare the entry Gateway in factory-iac.
+    remediationOwner: factory-iac
+    vorschlag: true
+    unverified: true
+
+  - id: storage-ebs-csi-driver
+    title: EBS CSI driver ready with csi-snapshotter sidecar enabled
+    category: storage-cost
+    specRefs:
+      - SPEC.md §9
+      - SPEC.md §10.1
+      - SPEC.md §14.1
+    requirements:
+      - U13
+      - U16
+    appliesTo:
+      - standing-dev-host
+      - throwaway-probe-host
+      - production-host
+    probe:
+      kind: k8s-object
+      verb: get
+      readOnly: true
+      target: kube-system/ebs-csi-controller Deployment
+      command: kubectl get deployment ebs-csi-controller -n kube-system -o jsonpath='{.status.availableReplicas}{"/"}{.spec.replicas}{"\t"}{range .spec.template.spec.containers[*]}{.name}{" "}{end}'
+      parameters: []
+    expectedInvariant: >-
+      EBS CSI controller Deployment is Available, includes the csi-snapshotter
+      sidecar container, propagates cost-allocation tags onto created EBS volumes,
+      and holds scoped IAM permissions for KMS-encrypted volume and snapshot
+      operations.
+    failureMode:
+      severity: blocker
+      blocks:
+        - early-probe
+        - stream-provisioning
+        - admin-snapshots
+        - cost-attribution
+      symptom: >-
+        Control-plane SQLite PVCs stay Pending, VolumeSnapshots stay NotReady
+        because csi-snapshotter is absent, or EBS volumes lack billing tags.
+      remediation: >-
+        Enable csi-snapshotter, scoped snapshot IAM boundary actions, and
+        extraVolumeTags/PVC-tag propagation on the EBS CSI addon in factory-iac.
+    remediationOwner: factory-iac
+    unverified: true
+
+  - id: storage-encrypted-gp3-class
+    title: Encrypted gp3 StorageClass with Retain policy configured
+    category: storage-cost
+    specRefs:
+      - SPEC.md §4.4
+      - SPEC.md §10.1
+      - SPEC.md §14.1
+    requirements:
+      - U13
+      - U16
+    appliesTo:
+      - standing-dev-host
+      - throwaway-probe-host
+      - production-host
+    probe:
+      kind: k8s-object
+      verb: get
+      readOnly: true
+      target: StorageClass {{storage.controlPlaneClass}}
+      command: kubectl get storageclass {{storage.controlPlaneClass}} -o jsonpath='{.provisioner}{"\t"}{.reclaimPolicy}{"\t"}{.volumeBindingMode}{"\t"}{.parameters.type}{"\t"}{.parameters.encrypted}{"\t"}{.parameters.kmsKeyId}{"\t"}{.allowVolumeExpansion}'
+      parameters:
+        - storage.controlPlaneClass
+    expectedInvariant: >-
+      StorageClass declared in installation.yaml uses provisioner ebs.csi.aws.com,
+      reclaimPolicy Retain, volumeBindingMode WaitForFirstConsumer, type gp3,
+      encrypted "true", an explicit KMS key ID, and allowVolumeExpansion true so
+      Stream control-plane and workload volumes stay encrypted and survive accidental
+      claim removal.
+    failureMode:
+      severity: blocker
+      blocks:
+        - early-probe
+        - stream-provisioning
+        - admin-snapshots
+      symptom: >-
+        Control-plane SQLite volumes are unencrypted, fail zonal binding, or are
+        silently deleted when a claim is removed.
+      remediation: >-
+        Declare the encrypted KMS-backed gp3 StorageClass with Retain and
+        WaitForFirstConsumer in factory-iac.
+    remediationOwner: factory-iac
+
+  - id: storage-volume-snapshot-class
+    title: VolumeSnapshot CRDs and Retain VolumeSnapshotClass ready
+    category: storage-cost
+    specRefs:
+      - SPEC.md §10.1
+      - SPEC.md §10.3
+      - SPEC.md §10.4
+      - SPEC.md §14.1
+    requirements:
+      - U16
+      - W39
+    appliesTo:
+      - standing-dev-host
+      - throwaway-probe-host
+      - production-host
+    probe:
+      kind: k8s-object
+      verb: get
+      readOnly: true
+      target: VolumeSnapshotClass {{storage.volumeSnapshotClass}}
+      command: kubectl get volumesnapshotclasses.snapshot.storage.k8s.io {{storage.volumeSnapshotClass}} -o jsonpath='{.driver}{"\t"}{.deletionPolicy}'
+      parameters:
+        - storage.volumeSnapshotClass
+    expectedInvariant: >-
+      snapshot.storage.k8s.io/v1 CRDs (VolumeSnapshot, VolumeSnapshotContent,
+      VolumeSnapshotClass) are Established and the named VolumeSnapshotClass uses
+      driver ebs.csi.aws.com with deletionPolicy Retain so admin Stream scheduled
+      and PreSync upgrade snapshots restore consistently (U16 unverified).
+    failureMode:
+      severity: high
+      blocks:
+        - admin-snapshots
+      symptom: >-
+        Admin Stream scheduled snapshots or PreSync upgrade hooks fail to create
+        VolumeSnapshots or lose backing snapshots on object cleanup.
+      remediation: >-
+        Install external-snapshotter v1 CRDs and declare the Retain
+        VolumeSnapshotClass for ebs.csi.aws.com in factory-iac.
+    remediationOwner: factory-iac
+    unverified: true
+
+  - id: cost-allocation-tags-and-scad
+    title: Split Cost Allocation Data and cost-allocation tags active
+    category: storage-cost
+    specRefs:
+      - SPEC.md §9
+      - SPEC.md §12
+      - SPEC.md §14.1
+    requirements:
+      - U13
+      - W13
+    appliesTo:
+      - standing-dev-host
+      - throwaway-probe-host
+      - production-host
+    probe:
+      kind: cloud-api-read
+      verb: query
+      readOnly: true
+      target: AWS BCM Data Exports (CUR 2.0 + EKS Split Cost Allocation Data)
+      command: aws bcm-data-exports list-exports --region us-east-1 --query 'Exports[].{name:ExportName,status:ExportStatus.StatusCode}'
+      parameters: []
+    expectedInvariant: >-
+      Hourly CUR 2.0 export with INCLUDE_SPLIT_COST_ALLOCATION_DATA=TRUE is
+      HEALTHY and projects aws:eks:namespace, karpenter.sh/nodepool, installation
+      tags, and EBS volume tags onto the cloud bill so pod compute, own-pool
+      nodes, and volumes attribute to Streams without workload cooperation
+      (U13 unverified until read on the bill).
+    failureMode:
+      severity: high
+      blocks:
+        - cost-attribution
+      symptom: >-
+        Stream compute, own-pool node, or EBS volume costs appear unallocated in
+        the billing export and Cost Ledger, failing W13 and U13.
+      remediation: >-
+        Activate EKS Split Cost Allocation Data and cost-allocation tags in the
+        payer account and configure the CUR 2.0 SQL export in factory-iac.
+    remediationOwner: factory-iac
+    unverified: true
+
+  - id: core-spire-server-and-agent
+    title: Core SPIRE server, agent DaemonSet, and trust bundle ready
+    category: core-services
+    specRefs:
+      - SPEC.md §2
+      - SPEC.md §5.7
+      - SPEC.md §10.2
+      - SPEC.md §12
+    requirements:
+      - U23
+      - W17
+      - W41
+    appliesTo:
+      - standing-dev-host
+      - throwaway-probe-host
+      - production-host
+    probe:
+      kind: k8s-object
+      verb: list
+      readOnly: true
+      target: SPIRE server StatefulSet, agent DaemonSet, and bundle ConfigMap in {{core.trustRoot.namespace}}
+      command: kubectl get statefulset,daemonset,configmap -n {{core.trustRoot.namespace}} -o jsonpath='{range .items[*]}{.kind}/{.metadata.name}{"\n"}{end}'
+      parameters:
+        - core.trustRoot.namespace
+    expectedInvariant: >-
+      SPIRE server StatefulSet (backed by encrypted persistent storage with
+      rebootstrap_mode = "never"), SPIRE agent DaemonSet (Ready on all nodes),
+      and public trust bundle ConfigMap exist in the core trust-root namespace
+      and continue issuing SVIDs while every Zentrale service is down.
+    failureMode:
+      severity: blocker
+      blocks:
+        - installation-bootstrap
+        - early-probe
+        - kernel-integration
+        - outage-resilience
+      symptom: >-
+        Workloads and workspace-controller cannot obtain SPIFFE X.509-SVIDs for
+        kernel or gateway authentication, or trust root fails during Zentrale outage.
+      remediation: >-
+        Deploy SPIRE server and agent DaemonSet with persistent key storage and
+        ConfigMap bundle publisher in factory-iac without Zentrale dependencies.
+    remediationOwner: factory-iac
+    unverified: true
+
+  - id: core-spire-csi-driver
+    title: SPIFFE ephemeral CSI driver csi.spiffe.io registered
+    category: core-services
+    specRefs:
+      - SPEC.md §4.4
+      - SPEC.md §5.7
+      - SPEC.md §12
+    requirements:
+      - U23
+      - W17
+    appliesTo:
+      - standing-dev-host
+      - throwaway-probe-host
+      - production-host
+    probe:
+      kind: k8s-object
+      verb: get
+      readOnly: true
+      target: CSIDriver csi.spiffe.io
+      command: kubectl get csidriver csi.spiffe.io -o jsonpath='{.spec.volumeLifecycleModes}{"\t"}{.spec.podInfoOnMount}'
+      parameters: []
+    expectedInvariant: >-
+      CSIDriver csi.spiffe.io is registered with Ephemeral volumeLifecycleModes,
+      its DaemonSet is Ready on every workload node, and the kubelet plugin
+      directory enforces mode 0700 so synced workload pods mount the SPIFFE
+      Workload API socket without hostPath access (U23 unverified).
+    failureMode:
+      severity: blocker
+      blocks:
+        - early-probe
+        - stream-provisioning
+        - kernel-integration
+      symptom: >-
+        Synced workload pods fail volume mount for csi.spiffe.io or cannot fetch
+        their Stream X.509-SVID from the Workload API socket.
+      remediation: >-
+        Deploy the pinned spiffe-csi driver DaemonSet and CSIDriver object in
+        factory-iac with 0700 plugin directory permissions.
+    remediationOwner: factory-iac
+    unverified: true
+
+  - id: core-spire-controller-manager-crd
+    title: SPIRE Controller Manager and ClusterSPIFFEID CRD ready
+    category: core-services
+    specRefs:
+      - SPEC.md §4.4
+      - SPEC.md §5.7
+      - SPEC.md §12
+    requirements:
+      - U23
+      - W17
+    appliesTo:
+      - standing-dev-host
+      - throwaway-probe-host
+      - production-host
+    probe:
+      kind: k8s-api-resource
+      verb: get
+      readOnly: true
+      target: CRD clusterspiffeids.spire.spiffe.io
+      command: kubectl get crd clusterspiffeids.spire.spiffe.io -o jsonpath='{.status.conditions[?(@.type=="Established")].status}'
+      parameters: []
+    expectedInvariant: >-
+      clusterspiffeids.spire.spiffe.io CRD is Established and SPIRE Controller
+      Manager is reconciling so the boundary chart declaratively registers
+      spiffe://<trustDomain>/stream/<name> (Vorschlag) matching only pods with
+      vcluster.loft.sh/managed-by in stream-<name>, never the control-plane pod.
+    failureMode:
+      severity: blocker
+      blocks:
+        - installation-bootstrap
+        - early-probe
+        - stream-provisioning
+      symptom: >-
+        Boundary chart cannot apply per-Stream ClusterSPIFFEID registrations or
+        SPIRE issues no identity to synced workload pods.
+      remediation: >-
+        Deploy SPIRE Controller Manager alongside SPIRE server in factory-iac and
+        install its ClusterSPIFFEID CRD.
+    remediationOwner: factory-iac
+    vorschlag: true
+    unverified: true
+
+  - id: core-gateway-service
+    title: Core Gateway service ready for Stream caps, clearance, and attribution
+    category: core-services
+    specRefs:
+      - SPEC.md §3.1
+      - SPEC.md §5.2
+      - SPEC.md §6
+      - SPEC.md §10.2
+      - SPEC.md §14.1
+      - WS2c
+    requirements:
+      - U21
+      - W9
+      - W10
+      - W11
+      - W41
+    appliesTo:
+      - standing-dev-host
+      - throwaway-probe-host
+      - production-host
+    probe:
+      kind: k8s-object
+      verb: get
+      readOnly: true
+      target: Service {{core.gateway.namespace}}/{{core.gateway.service}}
+      command: kubectl get service {{core.gateway.service}} -n {{core.gateway.namespace}} -o jsonpath='{.spec.clusterIP}{"\t"}{range .spec.ports[*]}{.name}:{.port}{" "}{end}'
+      parameters:
+        - core.gateway.namespace
+        - core.gateway.service
+    expectedInvariant: >-
+      Core Gateway Service (open-source product selected in WS2c) is Ready with
+      healthy endpoints, survives Zentrale outages, identifies callers by SPIFFE
+      X.509-SVID mTLS or fail-closed pod-IP-to-namespace mapping guarded against
+      pod-IP recycling (U21 unverified), enforces Stream and Factory day token
+      caps, hostedModelClearance, binding-adapter route separation, D5 per-step
+      grants, live authorization checks, and proxies the OIDC token endpoint.
+    failureMode:
+      severity: blocker
+      blocks:
+        - early-probe
+        - stream-provisioning
+        - kernel-integration
+        - outage-resilience
+      symptom: >-
+        Stream pods cannot reach models or the OIDC token proxy, or gateway fails
+        to attribute callers, enforce caps/clearance, or isolate credential routes.
+      remediation: >-
+        Deploy the WS2c-selected open-source core Gateway service in factory-iac
+        with SPIFFE mTLS/IP attribution and route separation configured.
+    remediationOwner: factory-iac
+    vorschlag: true
+    unverified: true
+
+  - id: core-otel-collector-service
+    title: Core OTel Collector ready with pod-IP Stream enrichment and metrics query
+    category: core-services
+    specRefs:
+      - SPEC.md §5.2
+      - SPEC.md §9
+      - SPEC.md §10.2
+      - SPEC.md §12
+    requirements:
+      - W13
+      - W41
+    appliesTo:
+      - standing-dev-host
+      - throwaway-probe-host
+      - production-host
+    probe:
+      kind: k8s-object
+      verb: get
+      readOnly: true
+      target: Service {{core.telemetry.namespace}}/{{core.telemetry.service}}
+      command: kubectl get service {{core.telemetry.service}} -n {{core.telemetry.namespace}} -o jsonpath='{.spec.clusterIP}{"\t"}{range .spec.ports[*]}{.name}:{.port}{" "}{end}'
+      parameters:
+        - core.telemetry.namespace
+        - core.telemetry.service
+    expectedInvariant: >-
+      Core OTel Collector Service is Ready on its OTLP port, attributes incoming
+      spans and metrics to a Stream strictly from the sending pod's source IP
+      via k8sattributes enrichment (never trusting client-written Stream attributes,
+      Vorschlag), exposes a Prometheus-compatible metrics query endpoint for
+      controller hourly usage booking, and runs independently of Zentrale services.
+    failureMode:
+      severity: high
+      blocks:
+        - cost-attribution
+        - outage-resilience
+      symptom: >-
+        Workloads can spoof Stream telemetry attribution, telemetry ingest fails
+        during Zentrale outages, or controller hourly usage queries fail.
+      remediation: >-
+        Deploy OTel Collector with k8sattributes pod-IP Stream enrichment and a
+        Prometheus-compatible metrics query backend in factory-iac.
+    remediationOwner: factory-iac
+    vorschlag: true
+
+  - id: core-host-ceiling-alerts
+    title: Alerting rules loaded for all six host scaling ceilings
+    category: core-services
+    specRefs:
+      - SPEC.md §10.5
+      - SPEC.md §12
+    requirements:
+      - W41
+      - W42
+    appliesTo:
+      - standing-dev-host
+      - throwaway-probe-host
+      - production-host
+    probe:
+      kind: http-get
+      verb: query
+      readOnly: true
+      target: Telemetry metrics alerting rules API
+      command: curl -fsS --max-time 10 --cacert {{host.internalCaBundlePath}} "{{core.telemetry.metricsQueryUrl}}/api/v1/rules"
+      parameters:
+        - host.internalCaBundlePath
+        - core.telemetry.metricsQueryUrl
+    expectedInvariant: >-
+      Metrics alerting backend serves loaded, non-errored alert rules covering
+      all six SPEC.md §10.5 host ceilings (delivery controller memory/sync lag,
+      host API server watch latency, control-plane capacity share, free subnet
+      pod IP count, own node pool count and share of nodes under 50% utilized,
+      and active Stream count) without depending on Zentrale services.
+    failureMode:
+      severity: high
+      blocks:
+        - outage-resilience
+      symptom: >-
+        Host cluster approaches subnet IP, watch latency, or delivery saturation
+        silently without firing W42 ceiling alarms.
+      remediation: >-
+        Configure Prometheus/Mimir recording and alerting rules for all six
+        SPEC.md §10.5 metrics in factory-iac.
+    remediationOwner: factory-iac
+    vorschlag: true
+
+  - id: core-kernel-node-deployment
+    title: Rust kernel-node Deployment digest-pinned over TLS PostgreSQL
+    category: core-services
+    specRefs:
+      - SPEC.md §2
+      - SPEC.md §4.2
+      - SPEC.md §8.2
+      - SPEC.md §10.2
+      - nexus_v2 N52a
+      - nexus_v2 N52b
+      - nexus_v2 N52c
+    requirements:
+      - W41
+    appliesTo:
+      - standing-dev-host
+      - throwaway-probe-host
+      - production-host
+    probe:
+      kind: k8s-object
+      verb: get
+      readOnly: true
+      target: Deployment {{core.kernel.namespace}}/{{core.kernel.deployment}}
+      command: kubectl get deployment {{core.kernel.deployment}} -n {{core.kernel.namespace}} -o jsonpath='{.status.availableReplicas}{"/"}{.spec.replicas}{"\t"}{range .spec.template.spec.containers[*]}{.name}={.image}{" "}{end}'
+      parameters:
+        - core.kernel.deployment
+        - core.kernel.namespace
+    expectedInvariant: >-
+      Rust kernel-node Deployment (nexus_v2 N52a-N52c) is Available, pulls its
+      image strictly by immutable SHA-256 digest from the installation OCI mirror,
+      connects to PostgreSQL over verified TLS (sslmode=verify-full or verify-ca),
+      handles SIGTERM graceful shutdown, exports OTLP spans, and presents its
+      SPIFFE server SVID for mTLS and OIDC edge clients.
+    failureMode:
+      severity: blocker
+      blocks:
+        - installation-bootstrap
+        - kernel-integration
+        - outage-resilience
+      symptom: >-
+        kernel-node fails to start against TLS PostgreSQL, drops spans, lacks
+        digest pinning, or fails to serve core SPIFFE clients during Zentrale outages.
+      remediation: >-
+        Deploy the N52a-N52c digest-pinned kernel-node container over TLS-enforced
+        PostgreSQL in factory-iac.
+    remediationOwner: kernel-release
+
+  - id: core-kernel-node-readyz
+    title: Rust kernel-node unauthenticated readiness probe healthy
+    category: core-services
+    specRefs:
+      - SPEC.md §10.2
+      - nexus_v2 N52a
+    requirements:
+      - W41
+    appliesTo:
+      - standing-dev-host
+      - throwaway-probe-host
+      - production-host
+    probe:
+      kind: http-get
+      verb: get
+      readOnly: true
+      target: kernel-node /readyz endpoint
+      command: curl -fsS --max-time 10 --cacert {{core.trustRoot.caBundlePath}} "https://{{core.kernel.service}}.{{core.kernel.namespace}}.svc:{{core.kernel.port}}/readyz"
+      parameters:
+        - core.trustRoot.caBundlePath
+        - core.kernel.service
+        - core.kernel.namespace
+        - core.kernel.port
+    expectedInvariant: >-
+      kernel-node responds HTTP 200 on its unauthenticated /readyz endpoint over
+      verified trust-root TLS, confirming PostgreSQL journal connectivity, loaded
+      declarations, and SPIFFE readiness independently of Zentrale availability.
+    failureMode:
+      severity: blocker
+      blocks:
+        - kernel-integration
+        - outage-resilience
+      symptom: >-
+        kernel-node fails kubelet readiness probes or rejects unauthenticated
+        /readyz checks with HTTP 401, blocking Gate and usage calls.
+      remediation: >-
+        Ensure kernel-node includes N52a /healthz and /readyz handlers and its
+        TLS PostgreSQL connection and trust bundle are healthy.
+    remediationOwner: kernel-release
+
+  - id: zentrale-identity-oidc-rfc7523
+    title: Zentrale OIDC provider >= 26.6 ready with RFC 7523 static JWKS auth
+    category: zentrale-services
+    specRefs:
+      - SPEC.md §5.7
+      - SPEC.md §7.1
+      - REPORT §5.4
+    requirements:
+      - U5
+      - W15
+      - W16
+    appliesTo:
+      - standing-dev-host
+      - throwaway-probe-host
+      - production-host
+    probe:
+      kind: http-get
+      verb: get
+      readOnly: true
+      target: OIDC discovery document {{identity.issuer}}/.well-known/openid-configuration
+      command: curl -fsS --max-time 10 --cacert {{host.internalCaBundlePath}} "{{identity.issuer}}/.well-known/openid-configuration"
+      parameters:
+        - host.internalCaBundlePath
+        - identity.issuer
+    expectedInvariant: >-
+      Identity service (Keycloak >= 26.6) serves OIDC discovery and jwks_uri over
+      verified HTTPS, supports private_key_jwt / RFC 7523 client assertions against
+      per-Stream static JWKS bound to named clients with zero static client secrets
+      (U5 unverified), issues separate audience-scoped tokens for Streams
+      (aud: stream-<name>, Vorschlag) and kernel edge (aud: core.kernelAudience),
+      and exposes its admin API via controller service-account client assertion.
+    failureMode:
+      severity: blocker
+      blocks:
+        - early-probe
+        - stream-provisioning
+      symptom: >-
+        Virtual API servers reject OIDC login tokens or Keycloak rejects virtual
+        service-account JWT client assertions (U5, W15, W16).
+      remediation: >-
+        Deploy Keycloak >= 26.6 with RFC 7523 Kubernetes service-account client
+        authentication and separate audience scopes in factory-iac.
+    remediationOwner: factory-iac
+    vorschlag: true
+    unverified: true
+
+  - id: zentrale-git-forgejo-contract
+    title: Zentrale Git service supports webhooks, branch protection, and OIDC status API
+    category: zentrale-services
+    specRefs:
+      - SPEC.md §7.2
+      - SPEC.md §8.3
+    requirements:
+      - U24
+      - W35
+    appliesTo:
+      - standing-dev-host
+      - throwaway-probe-host
+      - production-host
+    probe:
+      kind: http-get
+      verb: get
+      readOnly: true
+      target: Git API version endpoint {{git.apiUrl}}/version
+      command: curl -fsS --max-time 10 --cacert {{host.internalCaBundlePath}} "{{git.apiUrl}}/version"
+      parameters:
+        - host.internalCaBundlePath
+        - git.apiUrl
+    expectedInvariant: >-
+      Git service (Forgejo) serves its HTTPS API with OIDC login, hosts the
+      declaration repository with branch protection requiring the Gate commit
+      status, permits HMAC-SHA256 webhook delivery to the in-cluster
+      workspace-controller Service hostname, and accepts non-static identity-service
+      token authentication for commit-status writes (U24 unverified).
+    failureMode:
+      severity: blocker
+      blocks:
+        - early-probe
+        - stream-provisioning
+        - kernel-integration
+      symptom: >-
+        Declaration pull requests cannot trigger workspace-controller webhooks,
+        enforce required Gate checks, or write commit statuses without static PATs.
+      remediation: >-
+        Configure Forgejo OIDC login, webhook host allowlist for workspace-controller,
+        branch protection on the declaration repo, and non-static status API auth
+        in factory-iac.
+    remediationOwner: factory-iac
+    unverified: true
+
+  - id: zentrale-delivery-argocd-capabilities
+    title: Zentrale Argo CD supports Matrix, multi-source, and PreSync hooks
+    category: zentrale-services
+    specRefs:
+      - SPEC.md §4.4
+      - SPEC.md §7.3
+      - SPEC.md §10.3
+    requirements:
+      - U11
+      - U17
+      - W19
+      - W37
+    appliesTo:
+      - standing-dev-host
+      - throwaway-probe-host
+      - production-host
+    probe:
+      kind: k8s-object
+      verb: list
+      readOnly: true
+      target: Argo CD controllers in {{delivery.namespace}}
+      command: kubectl get deployment -n {{delivery.namespace}} -l app.kubernetes.io/part-of=argocd -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.status.availableReplicas}{"/"}{.spec.replicas}{"\n"}{end}'
+      parameters:
+        - delivery.namespace
+    expectedInvariant: >-
+      Argo CD repo-server, applicationset-controller, and application-controller
+      are Available with Application, AppProject, and ApplicationSet CRDs
+      Established, supporting Matrix Git generators with pathParamPrefix, Go
+      templates with templatePatch, multi-source Applications, PreSync hooks,
+      non-cascading deletion (PreserveResourcesOnDeletion), and scoped host RBAC
+      for installation and boundary resource kinds (U11, U17 unverified).
+    failureMode:
+      severity: blocker
+      blocks:
+        - installation-bootstrap
+        - early-probe
+        - stream-provisioning
+        - admin-snapshots
+      symptom: >-
+        Stream ApplicationSet fails to render two-source Applications, controller
+        RBAC denies boundary resources, or Application removal cascades deletions.
+      remediation: >-
+        Deploy pinned Argo CD with ApplicationSet enabled and extend its host
+        ClusterRole to cover workspace installation and boundary object kinds
+        in factory-iac.
+    remediationOwner: factory-iac
+    unverified: true
+
+  - id: zentrale-oci-registry-mirror
+    title: Zentrale OCI registry mirror reachable by nodes and blocked from workloads
+    category: zentrale-services
+    specRefs:
+      - SPEC.md §7.4
+      - SPEC.md §12
+      - REPORT §8.2
+    requirements:
+      - U8
+      - W32
+    appliesTo:
+      - standing-dev-host
+      - throwaway-probe-host
+      - production-host
+    probe:
+      kind: http-get
+      verb: head
+      readOnly: true
+      target: OCI Distribution v2 endpoint {{registry.url}}/v2/
+      command: curl -fsSI --max-time 10 --cacert {{host.internalCaBundlePath}} "{{registry.url}}/v2/"
+      parameters:
+        - host.internalCaBundlePath
+        - registry.url
+    expectedInvariant: >-
+      OCI Distribution v2 mirror responds cleanly for node image and Helm chart
+      digest pulls, carries mirrored open-source images and charts pinned by
+      SHA-256 digest (at least 7 days old), and has no network path from Stream
+      workload pods.
+    failureMode:
+      severity: blocker
+      blocks:
+        - installation-bootstrap
+        - early-probe
+        - stream-provisioning
+      symptom: >-
+        Host nodes fail ImagePullBackOff on digest-pinned vCluster/core images or
+        workload pods bypass node pulls to reach the mirror directly.
+      remediation: >-
+        Provision the mirrored OCI registry with node pull credentials and deny
+        workload egress to registry endpoints in factory-iac.
+    remediationOwner: factory-iac
+
+  - id: ci-harness-runner-topology
+    title: Standing dev-host CI namespace and serialization Lease provisioned
+    category: ci-harness
+    specRefs:
+      - SPEC.md §13
+    requirements: []
+    appliesTo:
+      - standing-dev-host
+    probe:
+      kind: k8s-object
+      verb: get
+      readOnly: true
+      target: Lease workspace-ci/workspace-dev-host
+      command: kubectl get lease workspace-dev-host -n workspace-ci -o jsonpath='{.metadata.name}{"\t"}{.metadata.namespace}{"\t"}{.spec.leaseDurationSeconds}'
+      parameters: []
+    expectedInvariant: >-
+      Standing development host provides the dedicated workspace-ci namespace,
+      coordination.k8s.io/v1 Lease workspace-dev-host (Vorschlag) for serializing
+      host-level PR runs, private cluster reachability from CI harness runners,
+      and complete isolation from any existing platform cluster.
+    failureMode:
+      severity: blocker
+      blocks:
+        - early-probe
+        - ci-harness
+      symptom: >-
+        Pull-request harness runs cannot reach the private development host API
+        or collide on shared host-level admission and priority objects.
+      remediation: >-
+        Provision the dedicated standing development host with namespace
+        workspace-ci, Lease workspace-dev-host, minimal harness RBAC, and private
+        VPC/in-cluster runner connectivity in factory-iac.
+    remediationOwner: factory-iac
+    vorschlag: true
