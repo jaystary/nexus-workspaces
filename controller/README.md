@@ -5,11 +5,11 @@ Cargo workspace for the workspace layer's single Rust controller (`SPEC.md` D9, 
 ## Layout
 
 - `crates/workspace-model/`: pure library crate containing typed domain primitives (`StreamName`, `OfferServiceName`, `Lifecycle`, `AccessMode`, `PoolKind`, `RuntimeKind`), typed errors and `Redacted<T>`, the strict-YAML subset reader built on `saphyr-parser` (D20), and the typed `ControllerConfig` loader. Strictly zero Kubernetes, async runtime, or network dependencies.
-- `crates/workspace-controller/`: single Rust controller binary (`workspace-controller`) with `check` and `serve` subcommands, structured JSON logging on `stderr`, direct OpenTelemetry SDK tracing with Mode C graceful degradation, HTTP `/healthz` and `/readyz` probes, namespace-scoped `coordination.k8s.io/v1` `Lease` leader election, and bounded `SIGTERM`/`SIGINT` graceful drain.
+- `crates/workspace-controller/`: single Rust controller binary (`workspace-controller`) with `check` and `serve` subcommands, structured JSON logging on `stderr`, direct OpenTelemetry SDK tracing with Mode C graceful degradation, HTTP `/healthz` and `/readyz` probes, namespace-scoped `coordination.k8s.io/v1` `Lease` leader election (clock-skew-safe observed-record algorithm), and bounded `SIGTERM`/`SIGINT` graceful drain.
 
 ## Usage
 
-Offline declaration check (zero network):
+Offline declaration check (zero network; exit `0` valid, `1` declaration findings, `2` CLI/tool error):
 
 ```sh
 workspace-controller check --base <base-dir> --head <head-dir> [--format json|text]
@@ -25,18 +25,24 @@ workspace-controller serve [--config <path>]
 
 All installation-specific values come from strict-YAML configuration or environment variables (`W7` — no hardcoded installation, Factory, or Stream names):
 
-- `WORKSPACE_CONTROLLER_NAMESPACE` (fallback: `POD_NAMESPACE`): controller namespace for `Lease` leader election (required)
-- `WORKSPACE_CONTROLLER_HOLDER_IDENTITY` (fallbacks: `POD_NAME`, `HOSTNAME`): unique replica identity for `Lease` acquisition (required)
+- `WORKSPACE_CONTROLLER_NAMESPACE` > file `namespace` > `POD_NAMESPACE`: controller namespace for `Lease` leader election (required)
+- `WORKSPACE_CONTROLLER_HOLDER_IDENTITY` > `POD_NAME` > file `holderIdentity` > `HOSTNAME`: unique replica identity for `Lease` acquisition (required)
 - `WORKSPACE_CONTROLLER_LEASE_NAME` (default: `workspace-controller-leader`)
 - `WORKSPACE_CONTROLLER_LEASE_DURATION_SECS` (default: `15`, range `3..=300`)
-- `WORKSPACE_CONTROLLER_LEASE_RENEW_INTERVAL_SECS` (default: `5`, strictly less than lease duration)
-- `WORKSPACE_CONTROLLER_PROBE_ADDR` (default: `0.0.0.0:8081`)
+- `WORKSPACE_CONTROLLER_LEASE_RENEW_INTERVAL_SECS` (default: `5`, must leave `>= 2s` margin before lease duration)
+- `WORKSPACE_CONTROLLER_PROBE_ADDR` (default: `0.0.0.0:8081`; supports IPv4 or IPv6 `SocketAddr`)
 - `WORKSPACE_CONTROLLER_SHUTDOWN_GRACE_SECS` (default: `15`, range `1..=120`)
-- `WORKSPACE_CONTROLLER_LOG_LEVEL` (default: `info`; `error`, `warn`, `info`, or `debug`)
+- `WORKSPACE_CONTROLLER_LOG_LEVEL` (default: `info`; `error`, `warn`, `info`, or `debug`; `RUST_LOG` is intentionally ignored to enforce the four-level policy)
 - `WORKSPACE_CONTROLLER_INSTALLATION_NAME` (optional DNS label attached as an OTel resource attribute)
-- `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `OTEL_EXPORTER_OTLP_ENDPOINT` (optional; unset = Mode C without export)
+- `WORKSPACE_CONTROLLER_WEBHOOK_HMAC_SECRET` (optional redacted secret placeholder for inbound webhook verification)
+- `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` (used verbatim) / `OTEL_EXPORTER_OTLP_ENDPOINT` (base `http://` URL; `/v1/traces` appended automatically; unset = Mode C without export)
 - `OTEL_SERVICE_NAME` (default: `workspace-controller`)
-- `OTEL_EXPORTER_OTLP_HEADERS` (optional `k=v,...`, redacted in logs and `Debug`)
+- `OTEL_EXPORTER_OTLP_HEADERS` (optional W3C baggage `k=v,...` with percent-decoding, redacted in logs and `Debug`)
+
+## Probes and Leader Election
+
+- `GET /healthz`: returns `200 OK` while the controller process is alive (`503` after drain completes).
+- `GET /readyz`: returns `200 OK` with `{"status":"ready","leader":true|false}` once connected to the Kubernetes API server (decoupled from leadership so `RollingUpdate` Deployments do not deadlock), and `503 Service Unavailable` during startup, API/RBAC failures, or `SIGTERM` drain.
 
 ## Operating in Mode C
 

@@ -8,13 +8,31 @@ use workspace_model::error::{ErrorClass, ModelError};
 /// Unified typed error for `workspace-controller`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControllerError {
-    CliUsage { detail: &'static str },
+    CliUsage {
+        detail: &'static str,
+    },
     Model(ModelError),
-    DirectoryNotFound { label: &'static str },
-    Io { context: &'static str },
+    ConfigFileNotFound,
+    DirectoryNotFound {
+        label: &'static str,
+    },
+    Io {
+        context: &'static str,
+    },
     ProbeBindFailed,
     KubernetesConfigFailed,
-    LeaseOperationFailed { operation: &'static str },
+    LeaseOperationRejected {
+        operation: &'static str,
+        status_code: u16,
+        reason: String,
+    },
+    LeaseOperationFailed {
+        operation: &'static str,
+        status_code: Option<u16>,
+    },
+    LeaseOperationTimedOut {
+        operation: &'static str,
+    },
     RuntimeInitFailed,
 }
 
@@ -25,25 +43,32 @@ impl ControllerError {
         match self {
             Self::CliUsage { .. } => "cli-usage",
             Self::Model(err) => err.code(),
+            Self::ConfigFileNotFound => "config-file-not-found",
             Self::DirectoryNotFound { .. } => "directory-not-found",
             Self::Io { .. } => "io-error",
             Self::ProbeBindFailed => "probe-bind-failed",
             Self::KubernetesConfigFailed => "kube-config-failed",
+            Self::LeaseOperationRejected { .. } => "lease-operation-rejected",
             Self::LeaseOperationFailed { .. } => "lease-operation-failed",
+            Self::LeaseOperationTimedOut { .. } => "lease-operation-timed-out",
             Self::RuntimeInitFailed => "runtime-init-failed",
         }
     }
 
-    /// Error class separating non-retryable input errors from retryable external/port failures.
+    /// Error class separating non-retryable input/RBAC errors from retryable external/port failures.
     #[must_use]
     pub const fn class(&self) -> ErrorClass {
         match self {
-            Self::CliUsage { .. } | Self::DirectoryNotFound { .. } => ErrorClass::Invalid,
+            Self::CliUsage { .. }
+            | Self::ConfigFileNotFound
+            | Self::DirectoryNotFound { .. }
+            | Self::LeaseOperationRejected { .. } => ErrorClass::Invalid,
             Self::Model(err) => err.class(),
             Self::Io { .. }
             | Self::ProbeBindFailed
             | Self::KubernetesConfigFailed
             | Self::LeaseOperationFailed { .. }
+            | Self::LeaseOperationTimedOut { .. }
             | Self::RuntimeInitFailed => ErrorClass::Unavailable,
         }
     }
@@ -60,6 +85,7 @@ impl fmt::Display for ControllerError {
         match self {
             Self::CliUsage { detail } => write!(f, "invalid CLI arguments: {detail}"),
             Self::Model(err) => err.fmt(f),
+            Self::ConfigFileNotFound => f.write_str("configuration file does not exist"),
             Self::DirectoryNotFound { label } => {
                 write!(
                     f,
@@ -71,8 +97,27 @@ impl fmt::Display for ControllerError {
             Self::KubernetesConfigFailed => {
                 f.write_str("failed to initialize Kubernetes client configuration")
             }
-            Self::LeaseOperationFailed { operation } => {
-                write!(f, "Kubernetes Lease operation `{operation}` failed")
+            Self::LeaseOperationRejected {
+                operation,
+                status_code,
+                reason,
+            } => write!(
+                f,
+                "Kubernetes Lease operation `{operation}` rejected ({status_code} {reason})"
+            ),
+            Self::LeaseOperationFailed {
+                operation,
+                status_code: Some(code),
+            } => write!(
+                f,
+                "Kubernetes Lease operation `{operation}` failed with HTTP {code}"
+            ),
+            Self::LeaseOperationFailed {
+                operation,
+                status_code: None,
+            } => write!(f, "Kubernetes Lease operation `{operation}` failed"),
+            Self::LeaseOperationTimedOut { operation } => {
+                write!(f, "Kubernetes Lease operation `{operation}` timed out")
             }
             Self::RuntimeInitFailed => f.write_str("failed to initialize async controller runtime"),
         }

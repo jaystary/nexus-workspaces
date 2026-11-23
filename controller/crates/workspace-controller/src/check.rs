@@ -3,10 +3,12 @@
 //! Feature: WS4a
 //!
 //! Runs completely offline with zero network I/O. In `WS4a` it validates that both `--base` and
-//! `--head` directories exist and parses all YAML declarations through the strict-YAML subset
-//! reader (`SPEC.md` D20), emitting deterministic JSON or human-readable output ready for `WS4b`
-//! schema and cross-Stream rules.
+//! `--head` directories exist, refuses symlinks inside checked declaration trees, caps declaration
+//! file sizes, skips hidden dot-directories (e.g. `.git`, `.github`), and parses all YAML
+//! declarations through the strict-YAML subset reader (`SPEC.md` D20), emitting deterministic JSON
+//! or sanitized text output ready for `WS4b` schema and cross-Stream rules.
 
+use core::fmt;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -17,6 +19,33 @@ use workspace_model::strict_yaml::parse_strict_yaml;
 
 use crate::cli::{CheckArgs, OutputFormat};
 use crate::error::ControllerError;
+
+/// Maximum permitted size of a single declaration YAML file (1 MiB).
+pub const MAX_DECLARATION_FILE_BYTES: u64 = 1024 * 1024;
+
+/// Typed overall outcome of `workspace-controller check`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CheckStatus {
+    Ok,
+    Failed,
+}
+
+impl CheckStatus {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+impl fmt::Display for CheckStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// Which declaration tree produced a finding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -40,7 +69,7 @@ pub struct CheckFinding {
 /// Structured top-level report returned by `workspace-controller check`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckReport {
-    pub status: String,
+    pub status: CheckStatus,
     pub base_files_checked: usize,
     pub head_files_checked: usize,
     pub findings: Vec<CheckFinding>,
@@ -50,7 +79,7 @@ impl CheckReport {
     /// Returns `true` when zero findings were recorded.
     #[must_use]
     pub fn is_ok(&self) -> bool {
-        self.findings.is_empty()
+        self.status == CheckStatus::Ok && self.findings.is_empty()
     }
 }
 
@@ -69,9 +98,9 @@ pub fn run_check(args: &CheckArgs) -> Result<CheckReport, ControllerError> {
     });
 
     let status = if findings.is_empty() {
-        "ok".to_owned()
+        CheckStatus::Ok
     } else {
-        "failed".to_owned()
+        CheckStatus::Failed
     };
 
     Ok(CheckReport {
@@ -112,15 +141,17 @@ pub fn write_report<W: Write>(
                 context: "writing check summary",
             })?;
             for finding in &report.findings {
+                let safe_path = sanitize_text_line(&finding.path);
+                let safe_message = sanitize_text_line(&finding.message);
                 writeln!(
                     writer,
                     "[{}] {:?} {}:{}:{} {}",
                     finding.code,
                     finding.side,
-                    finding.path,
+                    safe_path,
                     finding.line,
                     finding.column,
-                    finding.message
+                    safe_message
                 )
                 .map_err(|_| ControllerError::Io {
                     context: "writing check finding",
@@ -131,6 +162,22 @@ pub fn write_report<W: Write>(
     Ok(())
 }
 
+/// Escapes ASCII control characters (including `\n`, `\r`, and ANSI `\x1b`) in text output so
+/// untrusted declaration paths or keys cannot forge output lines or terminal escape sequences.
+fn sanitize_text_line(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if ch.is_control() {
+            for escaped in ch.escape_default() {
+                out.push(escaped);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn ensure_dir(path: &Path, label: &'static str) -> Result<(), ControllerError> {
     match fs::metadata(path) {
         Ok(meta) if meta.is_dir() => Ok(()),
@@ -138,24 +185,67 @@ fn ensure_dir(path: &Path, label: &'static str) -> Result<(), ControllerError> {
     }
 }
 
+fn rel_posix_path(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
 fn check_tree(
     root: &Path,
     side: TreeSide,
     findings: &mut Vec<CheckFinding>,
 ) -> Result<usize, ControllerError> {
-    let files = collect_yaml_files(root)?;
+    let files = collect_yaml_files(root, side, findings)?;
     let mut checked = 0usize;
 
     for file in files {
-        let rel = file
-            .strip_prefix(root)
-            .unwrap_or(&file)
-            .to_string_lossy()
-            .replace('\\', "/");
+        let rel = rel_posix_path(root, &file);
+        let meta = match fs::symlink_metadata(&file) {
+            Ok(meta) => meta,
+            Err(err) => {
+                findings.push(CheckFinding {
+                    code: "declaration-unreadable".to_owned(),
+                    side,
+                    path: rel,
+                    line: 1,
+                    column: 1,
+                    message: format!("failed to inspect declaration file ({})", err.kind()),
+                });
+                continue;
+            }
+        };
 
-        let content = fs::read_to_string(&file).map_err(|_| ControllerError::Io {
-            context: "reading YAML declaration file",
-        })?;
+        if meta.len() > MAX_DECLARATION_FILE_BYTES {
+            findings.push(CheckFinding {
+                code: "declaration-too-large".to_owned(),
+                side,
+                path: rel,
+                line: 1,
+                column: 1,
+                message: format!(
+                    "declaration file exceeds maximum size of {MAX_DECLARATION_FILE_BYTES} bytes"
+                ),
+            });
+            continue;
+        }
+
+        let content = match fs::read_to_string(&file) {
+            Ok(text) => text,
+            Err(err) => {
+                findings.push(CheckFinding {
+                    code: "declaration-unreadable".to_owned(),
+                    side,
+                    path: rel,
+                    line: 1,
+                    column: 1,
+                    message: format!("failed to read UTF-8 declaration file ({})", err.kind()),
+                });
+                continue;
+            }
+        };
+
         checked = checked.saturating_add(1);
 
         if let Err(err) = parse_strict_yaml(&content) {
@@ -177,7 +267,11 @@ fn check_tree(
     Ok(checked)
 }
 
-fn collect_yaml_files(root: &Path) -> Result<Vec<PathBuf>, ControllerError> {
+fn collect_yaml_files(
+    root: &Path,
+    side: TreeSide,
+    findings: &mut Vec<CheckFinding>,
+) -> Result<Vec<PathBuf>, ControllerError> {
     let mut stack = vec![root.to_path_buf()];
     let mut out = Vec::new();
 
@@ -190,20 +284,35 @@ fn collect_yaml_files(root: &Path) -> Result<Vec<PathBuf>, ControllerError> {
             let entry = entry.map_err(|_| ControllerError::Io {
                 context: "reading directory entry",
             })?;
+            let path = entry.path();
+            let file_name = entry.file_name();
+            let is_hidden = file_name.to_str().is_some_and(|name| name.starts_with('.'));
             let file_type = entry.file_type().map_err(|_| ControllerError::Io {
                 context: "reading file type",
             })?;
-            if file_type.is_symlink() {
-                continue;
-            }
-            children.push((entry.path(), file_type.is_dir(), file_type.is_file()));
+            children.push((path, is_hidden, file_type));
         }
         children.sort_by(|a, b| a.0.cmp(&b.0));
 
-        for (path, is_dir, is_file) in children {
-            if is_dir {
+        for (path, is_hidden, file_type) in children {
+            if is_hidden {
+                // Skip VCS and CI metadata directories such as `.git` and `.github`.
+                continue;
+            }
+            if file_type.is_symlink() {
+                findings.push(CheckFinding {
+                    code: "declaration-symlink-forbidden".to_owned(),
+                    side,
+                    path: rel_posix_path(root, &path),
+                    line: 1,
+                    column: 1,
+                    message: "symlinks are forbidden inside declaration trees".to_owned(),
+                });
+                continue;
+            }
+            if file_type.is_dir() {
                 stack.push(path);
-            } else if is_file && is_yaml_file(&path) {
+            } else if file_type.is_file() && is_yaml_file(&path) {
                 out.push(path);
             }
         }

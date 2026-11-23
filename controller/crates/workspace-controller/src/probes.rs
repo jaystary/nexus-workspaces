@@ -14,11 +14,14 @@ use tokio::task::JoinHandle;
 
 use crate::error::ControllerError;
 
-/// Maximum bytes read from a probe HTTP request before rejecting the connection.
+/// Maximum bytes read from a probe HTTP request before rejecting with `431`.
 const MAX_PROBE_REQUEST_BYTES: usize = 4096;
 
-/// Per-connection I/O timeout so stalled clients cannot hold resources or delay shutdown.
-const PROBE_IO_TIMEOUT: Duration = Duration::from_secs(2);
+/// Short per-connection I/O timeout so idle peers cannot starve kubelet probes or delay drain.
+const PROBE_IO_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Maximum time an incoming probe waits for a concurrency permit before being shed.
+const PROBE_PERMIT_WAIT: Duration = Duration::from_millis(100);
 
 /// Maximum concurrent probe connections served simultaneously.
 const MAX_CONCURRENT_PROBES: usize = 64;
@@ -48,6 +51,9 @@ impl ProbeState {
     }
 
     /// Updates the readiness and leader flags (`/readyz`).
+    ///
+    /// Readiness is decoupled from leadership so RollingUpdate Deployments do not deadlock while
+    /// standby replicas wait for leader election (`leader` is exposed in the JSON body).
     pub fn set_ready(&self, ready: bool, leader: bool) {
         self.leader.store(leader, Ordering::Release);
         self.ready.store(ready, Ordering::Release);
@@ -117,12 +123,18 @@ impl ProbeServer {
                     accepted = listener.accept() => {
                         match accepted {
                             Ok((stream, _peer)) => {
-                                let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
-                                    drop(stream);
-                                    continue;
-                                };
+                                let sem = Arc::clone(&semaphore);
                                 let state_clone = state.clone();
                                 tokio::spawn(async move {
+                                    let Ok(Ok(permit)) = tokio::time::timeout(
+                                        PROBE_PERMIT_WAIT,
+                                        sem.acquire_owned(),
+                                    )
+                                    .await
+                                    else {
+                                        drop(stream);
+                                        return;
+                                    };
                                     let _permit = permit;
                                     handle_connection(stream, &state_clone).await;
                                 });
@@ -158,6 +170,7 @@ impl ProbeServer {
 async fn handle_connection(mut stream: TcpStream, state: &ProbeState) {
     let mut buf = [0_u8; MAX_PROBE_REQUEST_BYTES];
     let mut read_len = 0usize;
+    let mut headers_complete = false;
 
     let read_result = tokio::time::timeout(PROBE_IO_TIMEOUT, async {
         while read_len < buf.len() {
@@ -166,7 +179,8 @@ async fn handle_connection(mut stream: TcpStream, state: &ProbeState) {
                 break;
             }
             read_len += n;
-            if buf[..read_len].windows(4).any(|w| w == b"\r\n\r\n") {
+            if has_header_terminator(&buf[..read_len]) {
+                headers_complete = true;
                 break;
             }
         }
@@ -178,7 +192,20 @@ async fn handle_connection(mut stream: TcpStream, state: &ProbeState) {
         return;
     }
 
-    let (status_line, body, head_only) = route_probe_request(&buf[..read_len], state);
+    let (status_line, body, head_only) = if !headers_complete {
+        if read_len >= buf.len() {
+            (
+                "431 Request Header Fields Too Large",
+                "{\"status\":\"header-too-large\"}\n",
+                false,
+            )
+        } else {
+            ("400 Bad Request", "{\"status\":\"bad-request\"}\n", false)
+        }
+    } else {
+        route_probe_request(&buf[..read_len], state)
+    };
+
     let response = if head_only {
         format!(
             "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -196,6 +223,10 @@ async fn handle_connection(mut stream: TcpStream, state: &ProbeState) {
         stream.shutdown().await
     })
     .await;
+}
+
+fn has_header_terminator(buf: &[u8]) -> bool {
+    buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.windows(2).any(|w| w == b"\n\n")
 }
 
 fn route_probe_request(raw: &[u8], state: &ProbeState) -> (&'static str, &'static str, bool) {

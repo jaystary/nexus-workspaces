@@ -21,7 +21,6 @@ allow = [
     "ISC",
     "MIT",
     "Unicode-3.0",
-    "Zlib",
 ]
 unused-allowed-license = "deny"
 include-dev = true

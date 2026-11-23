@@ -5,6 +5,8 @@
 //! This crate is intentionally free of Kubernetes client, async runtime, and network I/O
 //! dependencies so declaration parsing and validation remain deterministic and offline-testable.
 
+#![forbid(unsafe_code)]
+
 pub mod config;
 pub mod domain;
 pub mod error;

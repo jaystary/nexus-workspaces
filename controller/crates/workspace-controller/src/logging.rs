@@ -38,12 +38,14 @@ pub fn active_span_id() -> String {
 }
 
 /// Builds a structured JSON `tracing` subscriber writing one JSON object per line to `writer`.
+///
+/// Enforces the four-level policy (`error`, `warn`, `info`, `debug`) directly from [`LogLevel`]
+/// without reading `RUST_LOG`, preventing uncontrolled `trace` output from third-party libraries.
 pub fn build_json_subscriber<W>(level: LogLevel, writer: W) -> impl Subscriber + Send + Sync
 where
     W: for<'a> MakeWriter<'a> + Send + Sync + 'static,
 {
-    let filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(level.as_str()));
+    let filter = EnvFilter::new(level.as_str());
 
     let json_layer = tracing_subscriber::fmt::layer()
         .json()

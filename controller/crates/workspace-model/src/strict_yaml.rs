@@ -3,10 +3,13 @@
 //! Feature: WS4a
 //!
 //! Refuses YAML constructs that carry ambiguity across YAML 1.1 / 1.2 parsers or allow implicit
-//! aliasing: anchors, aliases, explicit tags, merge keys (`<<`), duplicate mapping keys, multiple
-//! documents, non-string mapping keys, and plain scalars typed differently by YAML 1.1 and 1.2
-//! (such as `yes`, `no`, `on`, `off`, `y`, `n`, `~`, `True`, `012`, `0x1F`, `1_000`, floats,
-//! exponents, sexagesimal numbers, or unquoted ISO dates).
+//! aliasing: `%YAML` directives, anchors, aliases, explicit tags, merge keys (`<<`), duplicate
+//! mapping keys, multiple documents, non-string mapping keys, and plain scalars typed differently
+//! by YAML 1.1 and 1.2 (such as `yes`, `no`, `on`, `off`, `y`, `n`, `~`, `True`, `012`, `0x1F`,
+//! `1_000`, floats, exponents, sexagesimal numbers, or unquoted ISO dates).
+//!
+//! Error messages intentionally omit raw scalar values so secret fields in strict-YAML configs
+//! can never echo into structured logs if a value fails scalar validation.
 
 use saphyr_parser::{Event, Parser, ScalarStyle, Span};
 use serde_json::{Map, Number, Value};
@@ -26,6 +29,8 @@ enum Frame {
 
 /// Parses a single strict-YAML document into a [`serde_json::Value`].
 pub fn parse_strict_yaml(input: &str) -> Result<Value, ModelError> {
+    reject_yaml_directives(input)?;
+
     let mut parser = Parser::new_from_str(input);
     let mut stack: Vec<Frame> = Vec::new();
     let mut root: Option<Value> = None;
@@ -38,13 +43,19 @@ pub fn parse_strict_yaml(input: &str) -> Result<Value, ModelError> {
             Err(scan_err) => {
                 let marker = scan_err.marker();
                 let info = scan_err.info();
+                // Pinned to `saphyr-parser = "=0.3.4"`: undefined `*alias` tokens fail in the
+                // scanner with this exact string before emitting `Event::Alias`. Covered by
+                // `rejects_anchors_and_aliases_with_coordinates` so upgrades cannot drift silently.
                 let (kind, detail) = if info == "while parsing node, found unknown anchor" {
                     (
                         StrictYamlErrorKind::AliasForbidden,
                         "YAML aliases are forbidden".to_owned(),
                     )
                 } else {
-                    (StrictYamlErrorKind::Syntax, info.to_owned())
+                    (
+                        StrictYamlErrorKind::Syntax,
+                        "invalid YAML syntax".to_owned(),
+                    )
                 };
                 return Err(ModelError::StrictYaml {
                     kind,
@@ -198,6 +209,32 @@ pub fn parse_strict_yaml(input: &str) -> Result<Value, ModelError> {
     })
 }
 
+/// Rejects leading `%YAML` or `%TAG` directives so documents cannot request YAML 1.1 semantics
+/// or declare custom tag handles.
+fn reject_yaml_directives(input: &str) -> Result<(), ModelError> {
+    for (idx, raw_line) in input.lines().enumerate() {
+        let trimmed = raw_line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with("%YAML") || trimmed.starts_with("%TAG") {
+            let kind = if trimmed.starts_with("%TAG") {
+                StrictYamlErrorKind::TagForbidden
+            } else {
+                StrictYamlErrorKind::Syntax
+            };
+            return Err(yaml_err(
+                kind,
+                idx.saturating_add(1),
+                1,
+                "YAML directives (%YAML / %TAG) are forbidden in strict YAML",
+            ));
+        }
+        break;
+    }
+    Ok(())
+}
+
 fn span_coords(span: Span) -> (usize, usize) {
     (span.start.line(), span.start.col().saturating_add(1))
 }
@@ -293,11 +330,12 @@ fn set_pending_key(
             pending_key,
         }) => {
             if entries.contains_key(&key) {
+                let safe_key: String = key.escape_debug().collect();
                 return Err(yaml_err(
                     StrictYamlErrorKind::DuplicateKey,
                     line,
                     column,
-                    format!("duplicate mapping key `{key}`"),
+                    format!("duplicate mapping key `{safe_key}`"),
                 ));
             }
             *pending_key = Some(key);
@@ -385,7 +423,7 @@ fn parse_mapping_key(
             StrictYamlErrorKind::NonStringKey,
             line,
             column,
-            format!("plain non-string mapping key `{raw}` must be quoted"),
+            "plain non-string mapping key must be quoted",
         )),
     }
 }
@@ -421,7 +459,7 @@ fn parse_plain_scalar(raw: &str, line: usize, column: usize) -> Result<Value, Mo
             StrictYamlErrorKind::AmbiguousScalar,
             line,
             column,
-            format!("ambiguous plain scalar `{raw}` must be quoted"),
+            "ambiguous YAML 1.1 plain keyword scalar must be quoted",
         ));
     }
 
@@ -430,7 +468,7 @@ fn parse_plain_scalar(raw: &str, line: usize, column: usize) -> Result<Value, Mo
             StrictYamlErrorKind::AmbiguousScalar,
             line,
             column,
-            format!("special float plain scalar `{raw}` must be quoted"),
+            "special float plain scalar must be quoted",
         ));
     }
 
@@ -439,7 +477,7 @@ fn parse_plain_scalar(raw: &str, line: usize, column: usize) -> Result<Value, Mo
             StrictYamlErrorKind::AmbiguousScalar,
             line,
             column,
-            format!("unquoted timestamp-like scalar `{raw}` must be quoted"),
+            "unquoted timestamp-like scalar must be quoted",
         ));
     }
 
@@ -448,7 +486,7 @@ fn parse_plain_scalar(raw: &str, line: usize, column: usize) -> Result<Value, Mo
             StrictYamlErrorKind::AmbiguousScalar,
             line,
             column,
-            format!("sexagesimal-like plain scalar `{raw}` must be quoted"),
+            "sexagesimal-like plain scalar must be quoted",
         ));
     }
 
@@ -460,7 +498,7 @@ fn parse_plain_scalar(raw: &str, line: usize, column: usize) -> Result<Value, Mo
 }
 
 fn is_yaml11_ambiguous_keyword(raw: &str) -> bool {
-    if raw == "~" {
+    if raw == "~" || raw == "." {
         return true;
     }
     matches!(
@@ -480,24 +518,31 @@ fn is_ambiguous_special_float(raw: &str) -> bool {
     )
 }
 
-/// Detects YAML 1.1 ISO-8601 date/timestamp scalars (`YYYY-MM-DD` with optional time suffix).
+/// Detects YAML 1.1 ISO-8601 date/timestamp scalars (`YYYY-MM-DD` or `YYYY-M-D` with optional time).
 fn is_yaml11_timestamp_like(raw: &str) -> bool {
     let bytes = raw.as_bytes();
-    if bytes.len() < 10 {
+    if bytes.len() < 8 {
         return false;
     }
-    let date_prefix = bytes[0..4].iter().all(u8::is_ascii_digit)
-        && bytes[4] == b'-'
-        && bytes[5..7].iter().all(u8::is_ascii_digit)
-        && bytes[7] == b'-'
-        && bytes[8..10].iter().all(u8::is_ascii_digit);
-    if !date_prefix {
+    if !bytes[0..4].iter().all(u8::is_ascii_digit) || bytes[4] != b'-' {
         return false;
     }
-    bytes.len() == 10 || matches!(bytes[10], b'T' | b't' | b' ')
+    let rest = &raw[5..];
+    let Some((month, after_month)) = rest.split_once('-') else {
+        return false;
+    };
+    if !(1..=2).contains(&month.len()) || !month.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let day_len = after_month.bytes().take_while(u8::is_ascii_digit).count();
+    if !(1..=2).contains(&day_len) {
+        return false;
+    }
+    let trailing = &after_month.as_bytes()[day_len..];
+    trailing.is_empty() || matches!(trailing[0], b'T' | b't' | b' ')
 }
 
-/// Detects YAML 1.1 base-60 sexagesimal numbers like `1:30` or `12:34:56`.
+/// Detects YAML 1.1 base-60 sexagesimal integers and floats (`1:30`, `1_0:30`, `1:30.5`).
 fn is_yaml11_sexagesimal(raw: &str) -> bool {
     let body = raw
         .strip_prefix('+')
@@ -506,17 +551,34 @@ fn is_yaml11_sexagesimal(raw: &str) -> bool {
     if !body.contains(':') {
         return false;
     }
-    let mut parts = body.split(':');
+    let (head, frac_opt) = match body.split_once('.') {
+        Some((h, f)) => (h, Some(f)),
+        None => (body, None),
+    };
+    if let Some(frac) = frac_opt
+        && (!frac.bytes().all(|b| b.is_ascii_digit() || b == b'_')
+            || !frac.bytes().any(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+
+    let mut parts = head.split(':');
     let Some(first) = parts.next() else {
         return false;
     };
-    if first.is_empty() || !first.bytes().all(|b| b.is_ascii_digit()) {
+    if !first.bytes().any(|b| b.is_ascii_digit())
+        || !first.bytes().all(|b| b.is_ascii_digit() || b == b'_')
+    {
         return false;
     }
     let mut saw_part = false;
     for part in parts {
         saw_part = true;
-        if part.is_empty() || part.len() > 2 || !part.bytes().all(|b| b.is_ascii_digit()) {
+        let digit_count = part.bytes().filter(u8::is_ascii_digit).count();
+        if digit_count == 0
+            || digit_count > 2
+            || !part.bytes().all(|b| b.is_ascii_digit() || b == b'_')
+        {
             return false;
         }
     }
@@ -555,7 +617,7 @@ fn classify_numeric_like_scalar(
             StrictYamlErrorKind::AmbiguousScalar,
             line,
             column,
-            format!("hexadecimal plain scalar `{raw}` must be quoted"),
+            "hexadecimal plain scalar must be quoted",
         )));
     }
     if let Some(oct_body) = rest.strip_prefix("0o").or_else(|| rest.strip_prefix("0O"))
@@ -568,7 +630,7 @@ fn classify_numeric_like_scalar(
             StrictYamlErrorKind::AmbiguousScalar,
             line,
             column,
-            format!("octal plain scalar `{raw}` must be quoted"),
+            "octal plain scalar must be quoted",
         )));
     }
     if let Some(bin_body) = rest.strip_prefix("0b").or_else(|| rest.strip_prefix("0B"))
@@ -581,7 +643,7 @@ fn classify_numeric_like_scalar(
             StrictYamlErrorKind::AmbiguousScalar,
             line,
             column,
-            format!("binary plain scalar `{raw}` must be quoted"),
+            "binary plain scalar must be quoted",
         )));
     }
 
@@ -594,7 +656,7 @@ fn classify_numeric_like_scalar(
                 StrictYamlErrorKind::AmbiguousScalar,
                 line,
                 column,
-                format!("underscore-separated number `{raw}` must be quoted"),
+                "underscore-separated numeric scalar must be quoted",
             )));
         }
         if sign == Some('+') {
@@ -602,7 +664,7 @@ fn classify_numeric_like_scalar(
                 StrictYamlErrorKind::AmbiguousScalar,
                 line,
                 column,
-                format!("leading `+` numeric scalar `{raw}` must be quoted"),
+                "leading `+` numeric scalar must be quoted",
             )));
         }
         if rest.len() > 1 && rest.starts_with('0') {
@@ -610,7 +672,7 @@ fn classify_numeric_like_scalar(
                 StrictYamlErrorKind::AmbiguousScalar,
                 line,
                 column,
-                format!("leading-zero numeric scalar `{raw}` must be quoted"),
+                "leading-zero numeric scalar must be quoted",
             )));
         }
         if sign == Some('-') && rest == "0" {
@@ -627,7 +689,7 @@ fn classify_numeric_like_scalar(
                 StrictYamlErrorKind::UnsupportedNumber,
                 line,
                 column,
-                format!("integer `{raw}` is outside the supported 64-bit signed range"),
+                "integer is outside the supported 64-bit signed range",
             ))),
         };
     }
@@ -638,7 +700,7 @@ fn classify_numeric_like_scalar(
             StrictYamlErrorKind::UnsupportedNumber,
             line,
             column,
-            format!("fractional or exponent numeric scalar `{raw}` must be quoted"),
+            "fractional or exponent numeric scalar must be quoted",
         )));
     }
 
@@ -748,11 +810,7 @@ stream:
             err,
             ModelError::StrictYaml {
                 kind: StrictYamlErrorKind::AnchorForbidden,
-                line: 2,
-                ..
-            } | ModelError::StrictYaml {
-                kind: StrictYamlErrorKind::AnchorForbidden,
-                line: 1,
+                line: 1 | 2,
                 ..
             }
         ));
@@ -771,7 +829,19 @@ stream:
     }
 
     #[test]
-    fn rejects_tags_merge_keys_duplicate_keys_and_multi_docs() {
+    fn rejects_directives_tags_merge_keys_duplicate_keys_and_multi_docs() {
+        let directive = "%YAML 1.1\n---\na: 1\n";
+        assert_eq!(
+            parse_strict_yaml(directive).unwrap_err().code(),
+            "yaml-syntax-error"
+        );
+
+        let tag_dir = "%TAG !e! tag:example.invalid,2026:\n---\na: 1\n";
+        assert_eq!(
+            parse_strict_yaml(tag_dir).unwrap_err().code(),
+            "yaml-tag-forbidden"
+        );
+
         let tagged = "val: !!str hello\n";
         assert_eq!(
             parse_strict_yaml(tagged).unwrap_err().code(),
@@ -811,7 +881,7 @@ stream:
     }
 
     #[test]
-    fn rejects_yaml11_ambiguous_scalars_and_non_integer_numbers() {
+    fn rejects_yaml11_ambiguous_scalars_and_never_echoes_raw_values() {
         for sample in [
             "flag: yes\n",
             "flag: no\n",
@@ -825,6 +895,7 @@ stream:
             "flag: FALSE\n",
             "flag: NULL\n",
             "flag: ~\n",
+            "flag: .\n",
             "num: 012\n",
             "num: 00\n",
             "num: +42\n",
@@ -836,7 +907,10 @@ stream:
             "num: .inf\n",
             "num: -.nan\n",
             "time: 12:30\n",
+            "time: 1:30.5\n",
+            "time: 1_0:30\n",
             "date: 2026-11-23\n",
+            "date: 2026-1-5T10:00:00Z\n",
         ] {
             let err = parse_strict_yaml(sample).unwrap_err();
             assert_eq!(
@@ -845,6 +919,16 @@ stream:
                 "expected ambiguous scalar refusal for {sample:?}, got {err:?}"
             );
         }
+
+        // Planted secret-like scalar failures must never echo raw scalar values in error messages.
+        let secret_octal = "webhookHmacSecret: 009988776655\n";
+        let err_octal = parse_strict_yaml(secret_octal).unwrap_err();
+        assert!(!err_octal.to_string().contains("009988776655"));
+
+        let secret_huge = "webhookHmacSecret: 99999999999999999999999999\n";
+        let err_huge = parse_strict_yaml(secret_huge).unwrap_err();
+        assert_eq!(err_huge.code(), "yaml-unsupported-number");
+        assert!(!err_huge.to_string().contains("99999999999999999999999999"));
 
         for sample in ["cpu: 0.5\n", "val: 1e5\n", "val: -2.5e+4\n"] {
             let err = parse_strict_yaml(sample).unwrap_err();

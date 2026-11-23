@@ -13,7 +13,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use k8s_openapi::api::coordination::v1::{Lease, LeaseSpec};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{MicroTime, ObjectMeta};
@@ -22,7 +22,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 use tracing_subscriber::fmt::MakeWriter;
-use workspace_controller::check::{CheckReport, run_check, write_report};
+use workspace_controller::check::{CheckReport, CheckStatus, run_check, write_report};
 use workspace_controller::cli::{CheckArgs, OutputFormat};
 use workspace_controller::leader::{LeaseStore, LeaseStoreError};
 use workspace_controller::logging::{active_span_id, active_trace_id, build_json_subscriber};
@@ -151,6 +151,24 @@ impl LeaseStore for MemoryLeaseStore {
     }
 }
 
+/// LeaseStore whose operations never resolve, simulating a partitioned Kubernetes API server.
+#[derive(Clone, Default)]
+struct HangingLeaseStore;
+
+impl LeaseStore for HangingLeaseStore {
+    async fn get_lease(&self, _name: &str) -> Result<Option<Lease>, LeaseStoreError> {
+        core::future::pending().await
+    }
+
+    async fn create_lease(&self, _lease: &Lease) -> Result<Lease, LeaseStoreError> {
+        core::future::pending().await
+    }
+
+    async fn replace_lease(&self, _name: &str, _lease: &Lease) -> Result<Lease, LeaseStoreError> {
+        core::future::pending().await
+    }
+}
+
 async fn http_request(addr: SocketAddr, request: &str) -> (u16, String) {
     let mut stream = TcpStream::connect(addr).await.unwrap();
     stream.write_all(request.as_bytes()).await.unwrap();
@@ -228,10 +246,12 @@ fn workspace_model_has_zero_kube_or_network_dependencies_direct_or_transitive() 
 
     for banned in forbidden {
         assert!(
-            !manifest_text
-                .lines()
-                .any(|line| line.trim_start().starts_with(&format!("{banned} "))
-                    || line.trim_start().starts_with(&format!("{banned}="))),
+            !manifest_text.lines().any(|line| {
+                let trimmed = line.trim_start();
+                trimmed.starts_with(&format!("{banned} "))
+                    || trimmed.starts_with(&format!("{banned}="))
+                    || trimmed.starts_with(&format!("{banned}."))
+            }),
             "workspace-model/Cargo.toml must not depend on `{banned}`"
         );
     }
@@ -374,8 +394,44 @@ fn json_logs_are_structured_carry_trace_context_and_never_leak_secrets() {
     assert!(saw_config_loaded, "expected `config_loaded` JSON event");
 }
 
+#[test]
+fn serve_config_error_stderr_json_never_echoes_planted_secret_value() {
+    let tmp = make_temp_dir("ws4a-secret-cfg-test");
+    let cfg_path = tmp.join("bad-config.yaml");
+    let planted_numeric_secret = "0099887766554433";
+    fs::write(
+        &cfg_path,
+        format!(
+            "namespace: ctrl-ns\nholderIdentity: h-0\nwebhookHmacSecret: {planted_numeric_secret}\n"
+        ),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_workspace-controller");
+    let out = Command::new(bin)
+        .args(["serve", "--config", cfg_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(!stderr.trim().is_empty(), "expected JSON error on stderr");
+    assert!(
+        !stderr.contains(planted_numeric_secret),
+        "planted secret value leaked through config error log: {stderr}"
+    );
+    for line in stderr.lines() {
+        let parsed: serde_json::Value =
+            serde_json::from_str(line).expect("stderr config error must be JSON");
+        assert_eq!(parsed["event"], "config_invalid");
+        assert_eq!(parsed["error_code"], "yaml-ambiguous-scalar");
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
 #[tokio::test]
-async fn serve_transitions_readiness_on_lease_and_drains_cleanly_on_shutdown() {
+async fn serve_reports_standby_ready_transitions_to_leader_and_releases_on_shutdown() {
     let held_by_peer = Lease {
         metadata: ObjectMeta {
             name: Some("controller-test-lease".to_owned()),
@@ -415,16 +471,26 @@ async fn serve_transitions_readiness_on_lease_and_drains_cleanly_on_shutdown() {
         .unwrap()
         .unwrap();
 
-    // While another replica holds the Lease: /healthz is 200, /readyz is 503.
+    // Healthy standby connected to the API server: /healthz 200, /readyz 200 with leader=false.
     let (hz_status, hz_body) =
         http_request(addr, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
     assert_eq!(hz_status, 200);
     assert!(hz_body.contains("\"ok\""));
 
-    let (rz_status, rz_body) =
-        http_request(addr, "GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
-    assert_eq!(rz_status, 503);
-    assert!(rz_body.contains("\"not-ready\""));
+    let mut standby_ready = false;
+    for _ in 0..30 {
+        let (rz_status, rz_body) =
+            http_request(addr, "GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        if rz_status == 200 && rz_body.contains("\"leader\":false") {
+            standby_ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        standby_ready,
+        "healthy standby must report /readyz 200 with leader=false so RollingUpdate does not deadlock"
+    );
 
     let (nf_status, _) =
         http_request(addr, "GET /unknown HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
@@ -434,21 +500,26 @@ async fn serve_transitions_readiness_on_lease_and_drains_cleanly_on_shutdown() {
         http_request(addr, "POST /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
     assert_eq!(na_status, 405);
 
-    // Peer releases Lease -> this instance acquires leadership and /readyz becomes 200.
+    // Oversized header without terminator is rejected with 431 instead of being routed.
+    let oversized = format!("GET /healthz HTTP/1.1\r\nX-Pad: {}", "a".repeat(5000));
+    let (big_status, _) = http_request(addr, &oversized).await;
+    assert_eq!(big_status, 431);
+
+    // Peer releases Lease -> this instance acquires leadership and /readyz flips leader=true.
     store.clear_holder();
-    let mut became_ready = false;
+    let mut became_leader = false;
     for _ in 0..30 {
         let (status, body) =
             http_request(addr, "GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
         if status == 200 && body.contains("\"leader\":true") {
-            became_ready = true;
+            became_leader = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(
-        became_ready,
-        "controller never acquired leadership and flipped /readyz to 200"
+        became_leader,
+        "controller never acquired leadership and flipped /readyz leader=true"
     );
     assert_eq!(
         store.current_holder().as_deref(),
@@ -469,6 +540,52 @@ async fn serve_transitions_readiness_on_lease_and_drains_cleanly_on_shutdown() {
         store.current_holder(),
         None,
         "graceful shutdown must release the leader Lease"
+    );
+}
+
+#[tokio::test]
+async fn serve_drains_promptly_when_lease_store_hangs_forever() {
+    let config = sample_test_config(None);
+    let (addr_tx, addr_rx) = oneshot::channel();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+
+    let serve_task = tokio::spawn(async move {
+        run_serve_with_store(
+            config,
+            HangingLeaseStore,
+            async {
+                let _ = shutdown_rx.await;
+            },
+            Some(addr_tx),
+        )
+        .await
+    });
+
+    let addr = tokio::time::timeout(Duration::from_secs(3), addr_rx)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // While the first Lease call is hung: /healthz is 200, /readyz is 503.
+    let (hz_status, _) =
+        http_request(addr, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    assert_eq!(hz_status, 200);
+    let (rz_status, _) =
+        http_request(addr, "GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    assert_eq!(rz_status, 503);
+
+    // Shutdown fires while get_lease() is pending -> must abort cleanly well within grace period.
+    let start = Instant::now();
+    shutdown_tx.send(()).unwrap();
+    let serve_result = tokio::time::timeout(Duration::from_secs(3), serve_task)
+        .await
+        .expect("serve hung on shutdown during pending Lease API call")
+        .unwrap();
+    assert!(serve_result.is_ok(), "serve failed: {serve_result:?}");
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "shutdown drain took unexpectedly long: {:?}",
+        start.elapsed()
     );
 }
 
@@ -521,12 +638,19 @@ async fn serve_degrades_gracefully_when_otel_collector_is_unreachable() {
 }
 
 #[test]
-fn check_subcommand_runs_offline_and_emits_structured_json() {
+fn check_subcommand_runs_offline_refuses_symlinks_skips_hidden_dirs_and_sanitizes_text() {
     let tmp = make_temp_dir("ws4a-check-test");
     let base_dir = tmp.join("base");
     let head_dir = tmp.join("head");
     fs::create_dir_all(base_dir.join("streams")).unwrap();
     fs::create_dir_all(head_dir.join("streams")).unwrap();
+    // Hidden VCS/CI workflow directory containing YAML 1.1 `on:` must be skipped.
+    fs::create_dir_all(head_dir.join(".github/workflows")).unwrap();
+    fs::write(
+        head_dir.join(".github/workflows/ci.yml"),
+        "name: ci\non: [push]\n",
+    )
+    .unwrap();
 
     fs::write(
         base_dir.join("installation.yaml"),
@@ -552,6 +676,7 @@ fn check_subcommand_runs_offline_and_emits_structured_json() {
     };
     let report = run_check(&args).unwrap();
     assert!(report.is_ok());
+    assert_eq!(report.status, CheckStatus::Ok);
     assert_eq!(report.base_files_checked, 1);
     assert_eq!(report.head_files_checked, 2);
 
@@ -560,7 +685,7 @@ fn check_subcommand_runs_offline_and_emits_structured_json() {
     let parsed: CheckReport = serde_json::from_slice(&rendered).unwrap();
     assert_eq!(parsed, report);
 
-    // Compiled binary check: passes cleanly on valid strict YAML.
+    // Compiled binary check: passes cleanly on valid strict YAML (exit 0).
     let bin = env!("CARGO_BIN_EXE_workspace-controller");
     let ok_out = Command::new(bin)
         .args([
@@ -574,15 +699,29 @@ fn check_subcommand_runs_offline_and_emits_structured_json() {
         ])
         .output()
         .unwrap();
-    assert!(
-        ok_out.status.success(),
+    assert_eq!(
+        ok_out.status.code(),
+        Some(0),
         "expected exit 0, stderr: {}",
         String::from_utf8_lossy(&ok_out.stderr)
     );
     let cli_report: CheckReport = serde_json::from_slice(&ok_out.stdout).unwrap();
-    assert_eq!(cli_report.status, "ok");
+    assert_eq!(cli_report.status, CheckStatus::Ok);
 
-    // Plant an ambiguous YAML 1.1 scalar in head -> binary must exit non-zero with finding code.
+    // Missing directory returns exit code 2 (tool error, distinct from exit 1 findings).
+    let missing_out = Command::new(bin)
+        .args([
+            "check",
+            "--base",
+            tmp.join("does-not-exist").to_str().unwrap(),
+            "--head",
+            head_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(missing_out.status.code(), Some(2));
+
+    // Plant an ambiguous YAML 1.1 scalar in head -> exit 1 with finding code.
     fs::write(
         head_dir.join("streams/alpha.yaml"),
         "schema: workspaces/v1\nstream:\n  name: alpha\n  usesKernel: yes\n",
@@ -600,15 +739,63 @@ fn check_subcommand_runs_offline_and_emits_structured_json() {
         ])
         .output()
         .unwrap();
-    assert!(
-        !bad_out.status.success(),
-        "expected non-zero exit on ambiguous scalar"
-    );
+    assert_eq!(bad_out.status.code(), Some(1));
     let bad_report: CheckReport = serde_json::from_slice(&bad_out.stdout).unwrap();
-    assert_eq!(bad_report.status, "failed");
+    assert_eq!(bad_report.status, CheckStatus::Failed);
     assert_eq!(bad_report.findings.len(), 1);
     assert_eq!(bad_report.findings[0].code, "yaml-ambiguous-scalar");
     assert_eq!(bad_report.findings[0].line, 4);
+
+    // Duplicate key containing newline/ANSI escape must be sanitized in text mode.
+    fs::write(
+        head_dir.join("streams/alpha.yaml"),
+        "\"bad\\nstatus=ok\\u001b[31m\": 1\n\"bad\\nstatus=ok\\u001b[31m\": 2\n",
+    )
+    .unwrap();
+    let text_out = Command::new(bin)
+        .args([
+            "check",
+            "--base",
+            base_dir.to_str().unwrap(),
+            "--head",
+            head_dir.to_str().unwrap(),
+            "--format",
+            "text",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(text_out.status.code(), Some(1));
+    let text_stdout = String::from_utf8(text_out.stdout).unwrap();
+    assert_eq!(
+        text_stdout.lines().count(),
+        2,
+        "control characters in YAML keys must not forge extra output lines: {text_stdout:?}"
+    );
+    assert!(!text_stdout.contains('\x1b'));
+
+    // Plant a symlink in head -> must be refused explicitly (never silently skipped).
+    #[cfg(unix)]
+    {
+        fs::write(
+            head_dir.join("streams/alpha.yaml"),
+            "schema: workspaces/v1\nstream:\n  name: alpha\n",
+        )
+        .unwrap();
+        let target = tmp.join("outside.yaml");
+        fs::write(&target, "schema: workspaces/v1\n").unwrap();
+        std::os::unix::fs::symlink(&target, head_dir.join("streams/link.yaml")).unwrap();
+
+        let sym_report = run_check(&args).unwrap();
+        assert_eq!(sym_report.status, CheckStatus::Failed);
+        assert!(
+            sym_report
+                .findings
+                .iter()
+                .any(|f| f.code == "declaration-symlink-forbidden" && f.path == "streams/link.yaml"),
+            "expected symlink refusal finding, got {:?}",
+            sym_report.findings
+        );
+    }
 
     let _ = fs::remove_dir_all(&tmp);
 }

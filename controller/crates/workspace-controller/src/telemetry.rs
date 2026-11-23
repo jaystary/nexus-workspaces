@@ -15,19 +15,17 @@ use opentelemetry::{Context, KeyValue};
 use opentelemetry_otlp::{Protocol, SpanExporter, WithExportConfig, WithHttpConfig};
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::runtime::Tokio as OtelTokioRuntime;
-use opentelemetry_sdk::trace::SdkTracerProvider;
 use opentelemetry_sdk::trace::span_processor_with_async_runtime::BatchSpanProcessor;
+use opentelemetry_sdk::trace::{SdkTracer, SdkTracerProvider};
 use workspace_model::config::ControllerConfig;
 
 /// Bounded export timeout for OTLP HTTP requests so an unreachable collector never stalls drain.
 const OTLP_EXPORT_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Bounded shutdown flush timeout during `SIGTERM` graceful drain.
-const TELEMETRY_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
-
 /// Lifecycle handle for the direct OpenTelemetry tracer provider.
 pub struct TelemetryGuard {
     provider: SdkTracerProvider,
+    tracer: SdkTracer,
     export_enabled: bool,
 }
 
@@ -87,9 +85,11 @@ impl TelemetryGuard {
         };
 
         global::set_tracer_provider(provider.clone());
+        let tracer = provider.tracer("workspace-controller");
 
         Self {
             provider,
+            tracer,
             export_enabled,
         }
     }
@@ -100,13 +100,7 @@ impl TelemetryGuard {
         self.export_enabled
     }
 
-    /// Creates a tracer scoped to `workspace-controller` from this provider.
-    #[must_use]
-    pub fn tracer(&self) -> opentelemetry_sdk::trace::SdkTracer {
-        self.provider.tracer("workspace-controller")
-    }
-
-    /// Starts an OpenTelemetry span carrying optional `task_id` and `stream` attributes and
+    /// Starts an OpenTelemetry span carrying `task_id` and optional `stream` attributes and
     /// executes `f` inside that span's active [`Context`].
     pub fn in_operation_span<F, R>(
         &self,
@@ -118,7 +112,6 @@ impl TelemetryGuard {
     where
         F: FnOnce(&Context) -> R,
     {
-        let tracer = self.tracer();
         let mut attrs = Vec::with_capacity(2);
         if let Some(task) = task_id {
             attrs.push(KeyValue::new("workspace.task_id", task.to_owned()));
@@ -126,24 +119,23 @@ impl TelemetryGuard {
         if let Some(stream_name) = stream {
             attrs.push(KeyValue::new("workspace.stream", stream_name.to_owned()));
         }
-        let span = tracer
+        let span = self
+            .tracer
             .span_builder(operation)
             .with_kind(SpanKind::Internal)
             .with_attributes(attrs)
-            .start(&tracer);
+            .start(&self.tracer);
         let cx = Context::current_with_span(span);
         let _guard = cx.clone().attach();
         f(&cx)
     }
 
-    /// Flushes and shuts down the tracer provider within a bounded timeout.
-    pub async fn shutdown(self) {
+    /// Flushes and shuts down the tracer provider within `timeout`.
+    pub async fn shutdown(self, timeout: Duration) {
         let provider = self.provider;
         let result = tokio::time::timeout(
-            TELEMETRY_SHUTDOWN_TIMEOUT,
-            tokio::task::spawn_blocking(move || {
-                provider.shutdown_with_timeout(TELEMETRY_SHUTDOWN_TIMEOUT)
-            }),
+            timeout,
+            tokio::task::spawn_blocking(move || provider.shutdown_with_timeout(timeout)),
         )
         .await;
 
