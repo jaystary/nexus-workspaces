@@ -25,8 +25,14 @@ vclusterChart:
     version: "0.38.0"
     releaseDate: "2026-11-17"
     eligibleFrom: "2026-11-24"
+    gitCommit: "85fed7e0d0c49d3cebda636e9be84b49985cd6a7"
     source: "https://github.com/loft-sh/vcluster/releases/tag/v0.38.0"
-    configProTagsUnchanged: true
+    configDiffSource: "https://github.com/loft-sh/vcluster/compare/v0.37.7...v0.38.0"
+    configDiffSummary: >-
+      Direct diff of config/config.go between v0.37.7 (adc74eec1ae0) and v0.38.0 (85fed7e0d0c4)
+      changes only the loft-sh/api import (v4 to v5), a deprecation comment on Integrations.Istio,
+      and the new Integrations.Observability field; all product:"pro" tags and IsProFeatureEnabled()
+      checks are identical.
 
 defaultRing:
   kubernetesMinor: "1.36"
@@ -55,7 +61,9 @@ defaultRing:
         - "linux/amd64"
         - "linux/arm64"
       required: true
-      role: "Virtual Kubernetes control-plane binaries (kube-apiserver, kube-controller-manager, kine)."
+      role: >-
+        Virtual Kubernetes control-plane binaries (kube-apiserver, kube-controller-manager, kine);
+        startup with tag-plus-digest pinning is exercised in U1 (unverified).
     coredns:
       registry: "docker.io"
       repository: "coredns/coredns"
@@ -67,7 +75,9 @@ defaultRing:
         - "linux/amd64"
         - "linux/arm64"
       required: true
-      role: "Host-side CoreDNS Deployment owned by the boundary chart (controlPlane.coredns.enabled: false); runs as numeric non-root UID 65532:65532."
+      role: >-
+        Host-side CoreDNS Deployment owned by the boundary chart (controlPlane.coredns.enabled: false);
+        OCI image config declares numeric non-root User 65532:65532 (restricted PSS compliance verified in U7, unverified).
     rewriteHosts:
       registry: "mirror.gcr.io"
       repository: "library/alpine"
@@ -79,7 +89,11 @@ defaultRing:
         - "linux/amd64"
         - "linux/arm64"
       required: false
-      role: "Optional sync.toHost.pods.rewriteHosts initContainer image replacing upstream EOL alpine:3.20; disable and omit if U7 finds a restricted Pod Security conflict."
+      role: >-
+        Optional sync.toHost.pods.rewriteHosts initContainer image (Vorschlag: Alpine 3.24.4 replacing
+        upstream EOL alpine:3.20; mirror.gcr.io matches upstream chart default registry with identical
+        OCI index digest on docker.io/library/alpine:3.24.4; disable and omit if U7 finds a restricted
+        Pod Security conflict).
 
 vclusterValuesDefaults:
   telemetry:
@@ -153,6 +167,10 @@ ossCompliance:
     verifiedAt: "2026-11-23"
     auditedFiles:
       - "config/config.go"
+      - "chart/templates/clusterrole.yaml"
+      - "chart/templates/tlsroute.yaml"
+      - "pkg/controllers/resources/pods/scheduling/config.go"
+      - "pkg/controllers/resources/pods/translate.go"
       - "pkg/pro/embedded_etcd.go"
       - "pkg/pro/embedded_kubevip.go"
       - "pkg/pro/external_database.go"
@@ -162,7 +180,8 @@ ossCompliance:
       - "pkg/pro/privatenodes.go"
       - "pkg/pro/proxy.go"
       - "pkg/pro/standalone.go"
-      - "pkg/controllers/resources/pods/scheduling/config.go"
+      - "pkg/util/translate/single_namespace.go"
+      - "pkg/util/translate/types.go"
   requiredValues:
     "telemetry.enabled": false
     "controlPlane.coredns.enabled": false
@@ -173,9 +192,12 @@ ossCompliance:
     - "vcluster-pro"
     - "vcluster-pro-fips"
     - "vcluster-enterprise"
+    - "vcluster-platform"
     - "loft-enterprise"
     - "loft-sh/enterprise"
     - "loft-sh/platform"
+    - "loft-sh/vcluster-platform"
+    - "loft-sh/loft"
     - "kubernetes-fips"
   forbiddenProKeys:
     - path: "pro"
@@ -198,7 +220,7 @@ ossCompliance:
       sourceRef: "config/config.go:105,1225 (IsProFeatureEnabled: c.Deletion != nil)"
     - path: "external"
       kind: "presence"
-      sourceRef: "legacy vCluster Platform integration block"
+      sourceRef: "config/config.go:1017 (replaced by Config.Platform); pre-0.20 vCluster Platform external block"
     - path: "privateNodes"
       kind: "disabled_struct"
       sourceRef: "config/config.go:72,1201; pkg/pro/privatenodes.go; SPEC.md D15"
@@ -249,7 +271,7 @@ ossCompliance:
       sourceRef: "config/config.go:1754,1196; pkg/controllers/resources/pods/scheduling/config.go"
     - path: "sync.toHost.resourceClaims"
       kind: "disabled_struct"
-      sourceRef: "config/config.go:1404,1209; SPEC.md section 5.4"
+      sourceRef: "config/config.go:1404,1209 (IsProFeatureEnabled)"
     - path: "sync.toHost.resourceClaimTemplates"
       kind: "disabled_struct"
       sourceRef: "config/config.go:1407,1205 (IsProFeatureEnabled)"
@@ -285,6 +307,7 @@ kubernetesCompatibilityMatrix:
       version: "1.36.6"
       inK8sVersionMap: true
       releaseDate: "2026-10-28"
+      imageCreatedAt: "2026-10-28T19:11:14Z"
       registry: "ghcr.io"
       repository: "loft-sh/kubernetes"
       tag: "v1.36.6"
@@ -294,11 +317,13 @@ kubernetesCompatibilityMatrix:
       platforms:
         - "linux/amd64"
         - "linux/arm64"
+      imageSource: "https://github.com/loft-sh/kubernetes/pkgs/container/kubernetes"
       upstreamRelease: "https://github.com/kubernetes/kubernetes/releases/tag/v1.36.6"
     "1.35":
       version: "1.35.10"
       inK8sVersionMap: true
       releaseDate: "2026-10-28"
+      imageCreatedAt: "2026-10-28T19:07:57Z"
       registry: "ghcr.io"
       repository: "loft-sh/kubernetes"
       tag: "v1.35.10"
@@ -308,11 +333,17 @@ kubernetesCompatibilityMatrix:
       platforms:
         - "linux/amd64"
         - "linux/arm64"
+      imageSource: "https://github.com/loft-sh/kubernetes/pkgs/container/kubernetes"
       upstreamRelease: "https://github.com/kubernetes/kubernetes/releases/tag/v1.35.10"
     "1.34":
       version: "1.34.13"
       inK8sVersionMap: false
+      releaseAssetNote: >-
+        Listed in loft-sh/vcluster-docs static/api/k8s-compatibility.json (lastUpdated 2026-08-21)
+        with an official ghcr.io/loft-sh/kubernetes:v1.34.13 image, but omitted from v0.37.7
+        config/default_extra_values.go K8SVersionMap; prefer 1.35 or 1.36 for new rings.
       releaseDate: "2026-10-28"
+      imageCreatedAt: "2026-10-28T08:56:54Z"
       registry: "ghcr.io"
       repository: "loft-sh/kubernetes"
       tag: "v1.34.13"
@@ -322,6 +353,7 @@ kubernetesCompatibilityMatrix:
       platforms:
         - "linux/amd64"
         - "linux/arm64"
+      imageSource: "https://github.com/loft-sh/kubernetes/pkgs/container/kubernetes"
       upstreamRelease: "https://github.com/kubernetes/kubernetes/releases/tag/v1.34.13"
   hostToVirtual:
     "1.36":

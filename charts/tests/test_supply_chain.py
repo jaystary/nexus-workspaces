@@ -16,13 +16,17 @@ import unittest
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+DEPS_PATH = REPO_ROOT / "deps.txt"
 PINS_PATH = REPO_ROOT / "charts" / "pins" / "vcluster-ring-defaults.yaml"
 CHECK_RULES_PATH = REPO_ROOT / "tools" / "check-rules" / "check_rules.py"
 
 SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
-DIGEST_PIN_RE = re.compile(r"@sha256:[0-9a-f]{64}$")
+DIGEST_PIN_RE = re.compile(r"@(sha256:[0-9a-f]{64})$")
 EXACT_SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$")
 MINOR_VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+$")
+ARCHIVE_SHA_LINE_RE = re.compile(
+    r"^#\s*archive-sha256:\s*([A-Za-z0-9._-]+)\s+([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)\s+(sha256:[0-9a-f]{64})\s*$"
+)
 
 
 def _load_check_rules() -> Any:
@@ -43,6 +47,71 @@ def load_ring_defaults(path: Path = PINS_PATH) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise ValueError(f"{path} must parse as a YAML mapping")
     return data
+
+
+def parse_chart_archive_digests(deps_path: Path = DEPS_PATH) -> dict[tuple[str, str], str]:
+    """Parses machine-checked `# archive-sha256: <chart> <version> sha256:<hex>` lines from deps.txt."""
+    digests: dict[tuple[str, str], str] = {}
+    for line in deps_path.read_text(encoding="utf-8").splitlines():
+        match = ARCHIVE_SHA_LINE_RE.match(line.strip())
+        if match:
+            digests[(match.group(1), match.group(2))] = match.group(3)
+    return digests
+
+
+def build_approved_images(pins: dict[str, Any]) -> dict[str, list[tuple[str, str]]]:
+    """Builds allow-lists of `(canonical_repository, sha256_digest)` tuples from ring defaults and U18."""
+    approved: dict[str, list[tuple[str, str]]] = {
+        "all": [],
+        "vcluster": [],
+        "kubernetes": [],
+        "coredns": [],
+        "rewriteHosts": [],
+    }
+    default_images = pins.get("defaultRing", {}).get("images", {})
+    for role in ("vcluster", "kubernetes", "coredns", "rewriteHosts"):
+        spec = default_images.get(role)
+        if isinstance(spec, dict):
+            repo = spec.get("repository")
+            digest = spec.get("digest")
+            if isinstance(repo, str) and isinstance(digest, str):
+                pair = (repo, digest)
+                if pair not in approved[role]:
+                    approved[role].append(pair)
+                if pair not in approved["all"]:
+                    approved["all"].append(pair)
+
+    vk_images = pins.get("kubernetesCompatibilityMatrix", {}).get("virtualKubernetesImages", {})
+    if isinstance(vk_images, dict):
+        for spec in vk_images.values():
+            if isinstance(spec, dict):
+                repo = spec.get("repository")
+                digest = spec.get("digest")
+                if isinstance(repo, str) and isinstance(digest, str):
+                    pair = (repo, digest)
+                    if pair not in approved["kubernetes"]:
+                        approved["kubernetes"].append(pair)
+                    if pair not in approved["all"]:
+                        approved["all"].append(pair)
+
+    return approved
+
+
+def _repo_matches(candidate: str, canonical_repo: str) -> bool:
+    """Segment-boundary repository match allowing mirror prefixes without partial-segment spoofing."""
+    return candidate == canonical_repo or candidate.endswith(f"/{canonical_repo}")
+
+
+def _extract_repo_and_digest(image_ref: str) -> tuple[str, str | None]:
+    """Extracts `(repository_path_without_tag, sha256_digest_or_None)` from an image ref string."""
+    digest_match = DIGEST_PIN_RE.search(image_ref)
+    digest = digest_match.group(1) if digest_match else None
+    without_digest = image_ref[: digest_match.start()] if digest_match else image_ref
+    # Strip :tag if colon appears after the final slash.
+    last_slash = without_digest.rfind("/")
+    last_colon = without_digest.rfind(":")
+    repo_part = without_digest[:last_colon] if last_colon > last_slash else without_digest
+    return repo_part, digest
 
 
 def _resolve_dotted(doc: Any, path: str) -> tuple[bool, Any]:
@@ -124,27 +193,36 @@ def _is_disabled_struct(val: Any) -> bool:
     return True
 
 
-def _extract_image_refs(values: Any) -> list[tuple[str, str]]:
-    """Extracts `(path, image_ref)` from both structured `{registry?, repository, tag}` and string `image` keys."""
-    refs: list[tuple[str, str]] = []
+def _extract_image_entries(values: Any) -> list[tuple[str, str, bool]]:
+    """Extracts `(path, image_ref, has_repository)` for every structured or string image in a values overlay."""
+    refs: list[tuple[str, str, bool]] = []
+
+    def _record_dict_image(node: dict[str, Any], trail: list[str]) -> None:
+        registry = node.get("registry", "")
+        repository = node.get("repository")
+        tag = node.get("tag", "")
+        has_repo = isinstance(repository, str) and bool(repository.strip())
+        repo_str = repository.strip() if has_repo else ""
+        reg_str = registry.strip() if isinstance(registry, str) else ""
+        tag_str = tag.strip() if isinstance(tag, str) else ""
+        prefix = f"{reg_str}/{repo_str}" if (reg_str and repo_str) else (repo_str or reg_str)
+        combined = f"{prefix}:{tag_str}" if (prefix and tag_str) else (tag_str or prefix)
+        refs.append((".".join(trail), combined, has_repo))
 
     def _walk(node: Any, trail: list[str]) -> None:
         if isinstance(node, dict):
-            if "repository" in node and isinstance(node.get("repository"), str):
-                registry = node.get("registry", "")
-                repository = node.get("repository", "")
-                tag = node.get("tag", "")
-                prefix = f"{registry}/{repository}" if isinstance(registry, str) and registry else repository
-                combined = f"{prefix}:{tag}" if isinstance(tag, str) and tag else prefix
-                refs.append((".".join(trail), combined))
+            is_image_key = bool(trail) and trail[-1] == "image"
+            has_repo_key = "repository" in node
+            if is_image_key or has_repo_key:
+                _record_dict_image(node, trail)
             for key in sorted(node.keys()):
                 val = node[key]
                 next_trail = trail + [str(key)]
                 if key == "image" and isinstance(val, str) and val.strip():
-                    refs.append((".".join(next_trail), val.strip()))
+                    refs.append((".".join(next_trail), val.strip(), True))
                 elif key == "defaultImageRegistry" and isinstance(val, str) and val.strip():
-                    refs.append((".".join(next_trail), val.strip()))
-                else:
+                    refs.append((".".join(next_trail), val.strip(), True))
+                elif isinstance(val, (dict, list)):
                     _walk(val, next_trail)
         elif isinstance(node, list):
             for idx, item in enumerate(node):
@@ -164,8 +242,22 @@ def _image_matches_forbidden(image_ref: str, forbidden_patterns: list[str]) -> s
     return None
 
 
-def audit_vcluster_values(values: dict[str, Any], compliance: dict[str, Any]) -> list[str]:
-    """Audits rendered or baseline vCluster Helm values for W32 OSS-only and digest-pinning compliance."""
+def _matches_approved_pair(image_ref: str, approved_pairs: list[tuple[str, str]]) -> bool:
+    repo_part, digest = _extract_repo_and_digest(image_ref)
+    if digest is None:
+        return False
+    for canonical_repo, approved_digest in approved_pairs:
+        if digest == approved_digest and _repo_matches(repo_part, canonical_repo):
+            return True
+    return False
+
+
+def audit_vcluster_values(
+    values: dict[str, Any],
+    compliance: dict[str, Any],
+    approved_images: dict[str, list[tuple[str, str]]] | None = None,
+) -> list[str]:
+    """Audits authored or template-rendered vCluster Helm values overlays for W32 OSS-only and pin compliance."""
     violations: list[str] = []
     if not isinstance(values, dict):
         return ["W32_INVALID_VALUES: vCluster values must be a YAML mapping"]
@@ -198,10 +290,10 @@ def audit_vcluster_values(values: dict[str, Any], compliance: dict[str, Any]) ->
         )
     else:
         repo = cp_img.get("repository")
-        if not isinstance(repo, str) or not repo.endswith("loft-sh/vcluster-oss"):
+        if not isinstance(repo, str) or not _repo_matches(repo, "loft-sh/vcluster-oss"):
             violations.append(
                 f"W32_VCLUSTER_IMAGE_REPO controlPlane.statefulSet.image.repository: "
-                f"expected repository ending with `loft-sh/vcluster-oss`, found {repo!r}"
+                f"expected `loft-sh/vcluster-oss` (or mirror prefix), found {repo!r}"
             )
 
     # 3. Explicit Kubernetes distro image guard when k8s distro is enabled.
@@ -214,10 +306,10 @@ def audit_vcluster_values(values: dict[str, Any], compliance: dict[str, Any]) ->
             )
         else:
             k8s_repo = k8s_img.get("repository")
-            if not isinstance(k8s_repo, str) or not k8s_repo.endswith("loft-sh/kubernetes"):
+            if not isinstance(k8s_repo, str) or not _repo_matches(k8s_repo, "loft-sh/kubernetes"):
                 violations.append(
                     f"W32_K8S_IMAGE_REPO controlPlane.distro.k8s.image.repository: "
-                    f"expected repository ending with `loft-sh/kubernetes`, found {k8s_repo!r}"
+                    f"expected `loft-sh/kubernetes` (or mirror prefix), found {k8s_repo!r}"
                 )
 
     # 4. rewriteHosts initContainer image guard (upstream chart defaults to enabled + EOL alpine:3.20).
@@ -230,17 +322,37 @@ def audit_vcluster_values(values: dict[str, Any], compliance: dict[str, Any]) ->
                 "must pin rewriteHosts image by digest or set rewriteHosts.enabled: false"
             )
 
-    # 5. Scan every image reference in values for commercial/pro repos and mutable tags.
-    for img_path, img_ref in _extract_image_refs(values):
+    role_by_path = {
+        "controlPlane.statefulSet.image": "vcluster",
+        "controlPlane.distro.k8s.image": "kubernetes",
+        "sync.toHost.pods.rewriteHosts.initContainer.image": "rewriteHosts",
+    }
+
+    # 5. Scan every image reference in values for commercial repos, missing repos, mutable tags, and approved pins.
+    for img_path, img_ref, has_repo in _extract_image_entries(values):
         matched = _image_matches_forbidden(img_ref, forbidden_patterns)
         if matched is not None:
             violations.append(
                 f"W32_FORBIDDEN_IMAGE {img_path}: image `{img_ref}` matches forbidden commercial pattern `{matched}`"
             )
-        if not img_path.endswith("defaultImageRegistry") and not DIGEST_PIN_RE.search(img_ref):
+        if img_path.endswith("defaultImageRegistry"):
+            continue
+        if not has_repo:
+            violations.append(
+                f"W32_IMAGE_MISSING_REPO {img_path}: structured image dict must declare non-empty `repository`"
+            )
+        if not DIGEST_PIN_RE.search(img_ref):
             violations.append(
                 f"W32_UNPINNED_IMAGE {img_path}: image `{img_ref}` must be pinned with `@sha256:<64-hex>`"
             )
+        elif approved_images is not None:
+            expected_role = role_by_path.get(img_path, "all")
+            allowed_pairs = approved_images.get(expected_role, [])
+            if not _matches_approved_pair(img_ref, allowed_pairs):
+                violations.append(
+                    f"W32_UNAPPROVED_IMAGE {img_path}: image `{img_ref}` does not match any approved pinned "
+                    f"({expected_role}) repository and digest"
+                )
 
     # 6. Check all declared forbidden product:"pro" and licence-gated keys.
     for rule in compliance.get("forbiddenProKeys", []):
@@ -289,10 +401,14 @@ def audit_ring_pins(
     pins: dict[str, Any],
     dep_entries: list[Any],
     today: date,
+    chart_archive_digests: dict[tuple[str, str], str] | None = None,
 ) -> list[str]:
     """Audits charts/pins/vcluster-ring-defaults.yaml for deps.txt parity, W32, and U18 integrity."""
     violations: list[str] = []
     deps_by_kind_name = {(e.kind, e.name): e for e in dep_entries}
+    archive_digests = (
+        chart_archive_digests if chart_archive_digests is not None else parse_chart_archive_digests()
+    )
 
     compliance = pins.get("ossCompliance", {})
     forbidden_patterns = [str(p) for p in compliance.get("forbiddenImagePatterns", [])]
@@ -328,7 +444,7 @@ def audit_ring_pins(
             )
         return entry
 
-    # 1. Chart pin parity.
+    # 1. Chart pin and archive SHA-256 parity against deps.txt.
     chart = pins.get("vclusterChart", {})
     chart_name = chart.get("name", "")
     chart_ver = chart.get("version", "")
@@ -343,16 +459,29 @@ def audit_ring_pins(
     if layer_sha != chart_sha:
         violations.append("PIN_CHART_LAYER_MISMATCH: ociChartLayerDigest must match archiveSha256")
     archive_url = chart.get("upstreamArchiveUrl", "")
-    if not isinstance(archive_url, str) or not archive_url.startswith("https://") or chart_ver not in archive_url:
+    if (
+        not isinstance(archive_url, str)
+        or not archive_url.startswith("https://")
+        or not archive_url.endswith(f"/vcluster-{chart_ver}.tgz")
+    ):
         violations.append(f"PIN_CHART_ARCHIVE_URL: invalid upstreamArchiveUrl {archive_url!r}")
     chart_entry = _check_dep_entry("chart", chart_name, chart_ver, "vclusterChart")
     if chart_entry is not None and chart.get("releaseDate") != chart_entry.release_date.isoformat():
         violations.append(
             f"PIN_CHART_DATE_MISMATCH: releaseDate `{chart.get('releaseDate')}` differs from deps.txt `{chart_entry.release_date.isoformat()}`"
         )
+    ledger_archive_sha = archive_digests.get((chart_name, chart_ver))
+    if ledger_archive_sha is None:
+        violations.append(
+            f"PIN_CHART_SHA256_MISSING: deps.txt missing `# archive-sha256: {chart_name} {chart_ver} sha256:...`"
+        )
+    elif chart_sha != ledger_archive_sha:
+        violations.append(
+            f"PIN_CHART_SHA256_MISMATCH: archiveSha256 `{chart_sha}` differs from deps.txt `{ledger_archive_sha}`"
+        )
 
     # 2. Image pin parity (defaultRing.images and kubernetesCompatibilityMatrix.virtualKubernetesImages).
-    def _audit_image_spec(spec: dict[str, Any], context: str) -> None:
+    def _audit_image_spec(spec: dict[str, Any], context: str) -> Any:
         reg = spec.get("registry", "")
         repo = spec.get("repository", "")
         tag = spec.get("tag", "")
@@ -373,8 +502,8 @@ def audit_ring_pins(
             violations.append(f"PIN_IMAGE_PLATFORMS {context}: must include linux/amd64 and linux/arm64")
         if not isinstance(deps_key, str) or not deps_key:
             violations.append(f"PIN_IMAGE_DEPS_KEY {context}: missing depsKey")
-        else:
-            _check_dep_entry("image", deps_key, f"{tag}@{digest}", context)
+            return None
+        return _check_dep_entry("image", deps_key, f"{tag}@{digest}", context)
 
     default_ring = pins.get("defaultRing", {})
     default_images = default_ring.get("images", {})
@@ -385,9 +514,10 @@ def audit_ring_pins(
         if isinstance(default_images[img_key], dict):
             _audit_image_spec(default_images[img_key], f"defaultRing.images.{img_key}")
 
-    # 3. Verify vclusterValuesDefaults matches defaultRing pins and passes W32.
+    # 3. Verify vclusterValuesDefaults matches defaultRing pins and passes W32 with approved-image binding.
+    approved_images = build_approved_images(pins)
     defaults_vals = pins.get("vclusterValuesDefaults", {})
-    violations.extend(audit_vcluster_values(defaults_vals, compliance))
+    violations.extend(audit_vcluster_values(defaults_vals, compliance, approved_images=approved_images))
     if isinstance(default_images.get("vcluster"), dict):
         expected_vc_tag = f"{default_images['vcluster']['tag']}@{default_images['vcluster']['digest']}"
         _, val_vc_tag = _resolve_dotted(defaults_vals, "controlPlane.statefulSet.image.tag")
@@ -403,18 +533,25 @@ def audit_ring_pins(
                 f"PIN_VALUES_MISMATCH controlPlane.distro.k8s.image.tag: `{val_k8s_tag}` != `{expected_k8s_tag}`"
             )
     rw_enabled_exists, rw_enabled = _resolve_dotted(defaults_vals, "sync.toHost.pods.rewriteHosts.enabled")
-    if (not rw_enabled_exists or rw_enabled is not False) and isinstance(default_images.get("rewriteHosts"), dict):
-        expected_rw_tag = f"{default_images['rewriteHosts']['tag']}@{default_images['rewriteHosts']['digest']}"
-        _, val_rw_tag = _resolve_dotted(
-            defaults_vals, "sync.toHost.pods.rewriteHosts.initContainer.image.tag"
-        )
-        if val_rw_tag != expected_rw_tag:
+    if not rw_enabled_exists or rw_enabled is not False:
+        if not isinstance(default_images.get("rewriteHosts"), dict):
             violations.append(
-                f"PIN_VALUES_MISMATCH sync.toHost.pods.rewriteHosts.initContainer.image.tag: "
-                f"`{val_rw_tag}` != `{expected_rw_tag}`"
+                "PIN_IMAGE_MISSING defaultRing.images.rewriteHosts: required while rewriteHosts.enabled is not false"
             )
+        else:
+            expected_rw_tag = (
+                f"{default_images['rewriteHosts']['tag']}@{default_images['rewriteHosts']['digest']}"
+            )
+            _, val_rw_tag = _resolve_dotted(
+                defaults_vals, "sync.toHost.pods.rewriteHosts.initContainer.image.tag"
+            )
+            if val_rw_tag != expected_rw_tag:
+                violations.append(
+                    f"PIN_VALUES_MISMATCH sync.toHost.pods.rewriteHosts.initContainer.image.tag: "
+                    f"`{val_rw_tag}` != `{expected_rw_tag}`"
+                )
 
-    # 4. U18 Kubernetes compatibility matrix validation.
+    # 4. U18 Kubernetes compatibility matrix and version/date cross-checks.
     matrix = pins.get("kubernetesCompatibilityMatrix", {})
     if matrix.get("requirementId") != "U18":
         violations.append(f"U18_REQ_ID: expected `U18`, found {matrix.get('requirementId')!r}")
@@ -445,12 +582,33 @@ def audit_ring_pins(
                 violations.append(f"U18_MINOR_FORMAT {minor}: must match MAJOR.MINOR")
             spec = vk_images[minor]
             if isinstance(spec, dict):
-                _audit_image_spec(spec, f"kubernetesCompatibilityMatrix.virtualKubernetesImages.{minor}")
-                up_rel = spec.get("upstreamRelease", "")
-                if not isinstance(up_rel, str) or not up_rel.startswith("https://"):
-                    violations.append(f"U18_UPSTREAM_RELEASE {minor}: must be an https:// URL")
+                dep_entry = _audit_image_spec(
+                    spec, f"kubernetesCompatibilityMatrix.virtualKubernetesImages.{minor}"
+                )
+                ver = spec.get("version", "")
+                tag = spec.get("tag", "")
+                if not isinstance(ver, str) or not EXACT_SEMVER_RE.match(ver) or not ver.startswith(f"{minor}."):
+                    violations.append(
+                        f"PIN_K8S_VERSION_MISMATCH virtualKubernetesImages.{minor}.version: "
+                        f"`{ver}` does not match minor `{minor}`"
+                    )
+                if tag != f"v{ver}":
+                    violations.append(
+                        f"PIN_K8S_VERSION_MISMATCH virtualKubernetesImages.{minor}.tag: "
+                        f"`{tag}` != `v{ver}`"
+                    )
+                if dep_entry is not None and spec.get("releaseDate") != dep_entry.release_date.isoformat():
+                    violations.append(
+                        f"PIN_K8S_DATE_MISMATCH virtualKubernetesImages.{minor}.releaseDate: "
+                        f"`{spec.get('releaseDate')}` != deps.txt `{dep_entry.release_date.isoformat()}`"
+                    )
+                for url_field in ("imageSource", "upstreamRelease"):
+                    url_val = spec.get(url_field, "")
+                    if not isinstance(url_val, str) or not url_val.startswith("https://"):
+                        violations.append(f"U18_SOURCE_URL {minor}.{url_field}: must be an https:// URL")
 
     default_minor = default_ring.get("kubernetesMinor")
+    default_version = default_ring.get("kubernetesVersion")
     if matrix.get("vclusterDefaultVirtualMinor") != default_minor:
         violations.append(
             f"U18_DEFAULT_MINOR_MISMATCH: `{matrix.get('vclusterDefaultVirtualMinor')}` != `{default_minor}`"
@@ -458,6 +616,16 @@ def audit_ring_pins(
     if default_minor in vk_images and isinstance(default_images.get("kubernetes"), dict):
         if vk_images[default_minor].get("ref") != default_images["kubernetes"].get("ref"):
             violations.append("U18_DEFAULT_IMAGE_MISMATCH: defaultRing.images.kubernetes differs from matrix default")
+        if default_version != vk_images[default_minor].get("version"):
+            violations.append(
+                f"PIN_K8S_VERSION_MISMATCH defaultRing.kubernetesVersion: "
+                f"`{default_version}` != `{vk_images[default_minor].get('version')}`"
+            )
+        if default_images["kubernetes"].get("tag") != f"v{default_version}":
+            violations.append(
+                f"PIN_K8S_VERSION_MISMATCH defaultRing.images.kubernetes.tag: "
+                f"`{default_images['kubernetes'].get('tag')}` != `v{default_version}`"
+            )
 
     status_defs = matrix.get("statusDefinitions", {})
     host_to_virtual = matrix.get("hostToVirtual", {})
@@ -480,10 +648,6 @@ def audit_ring_pins(
                     violations.append(
                         f"U18_STATUS_UNKNOWN {host_minor}->{v_minor}: `{status}` not in statusDefinitions"
                     )
-            if host_minor in row and row[host_minor] != "tested":
-                violations.append(
-                    f"U18_DIAGONAL_STATUS {host_minor}->{host_minor}: expected `tested`, found `{row[host_minor]}`"
-                )
 
     upgrade_policy = matrix.get("upgradePolicy", {})
     if upgrade_policy.get("downgradeAllowed") is not False:
@@ -510,7 +674,9 @@ class SupplyChainAndW32Tests(unittest.TestCase):
         cls.pins = load_ring_defaults()
         cls.today = datetime.now(timezone.utc).date()
         cls.dep_entries, cls.dep_findings = CHECK_RULES.parse_deps_ledger(REPO_ROOT, cls.today)
+        cls.archive_digests = parse_chart_archive_digests(DEPS_PATH)
         cls.compliance = cls.pins["ossCompliance"]
+        cls.approved_images = build_approved_images(cls.pins)
 
     def test_deps_ledger_passes_maintenance_gate_and_age_rule(self) -> None:
         self.assertEqual(
@@ -540,7 +706,7 @@ class SupplyChainAndW32Tests(unittest.TestCase):
                     self.assertRegex(entry.pin, DIGEST_PIN_RE)
 
     def test_ring_defaults_and_deps_parity(self) -> None:
-        violations = audit_ring_pins(self.pins, self.dep_entries, self.today)
+        violations = audit_ring_pins(self.pins, self.dep_entries, self.today, self.archive_digests)
         self.assertEqual(violations, [], f"ring defaults audit failed: {violations}")
 
     def test_ring_defaults_is_w7_universal(self) -> None:
@@ -552,18 +718,40 @@ class SupplyChainAndW32Tests(unittest.TestCase):
         self.assertEqual(findings, [], f"W7 violations in charts/pins/: {[f.format() for f in findings]}")
 
     def test_default_vcluster_values_passes_w32_audit(self) -> None:
-        violations = audit_vcluster_values(self.pins["vclusterValuesDefaults"], self.compliance)
+        violations = audit_vcluster_values(
+            self.pins["vclusterValuesDefaults"], self.compliance, approved_images=self.approved_images
+        )
         self.assertEqual(violations, [], f"baseline vclusterValuesDefaults failed W32: {violations}")
+
+        with self.subTest(case="mirrored approved images pass W32"):
+            mirrored = copy.deepcopy(self.pins["vclusterValuesDefaults"])
+            mirrored["controlPlane"]["statefulSet"]["image"]["registry"] = "registry.example.org"
+            mirrored["controlPlane"]["statefulSet"]["image"]["repository"] = "mirror/ghcr.io/loft-sh/vcluster-oss"
+            mirrored["controlPlane"]["distro"]["k8s"]["image"]["registry"] = "registry.example.org"
+            mirrored["controlPlane"]["distro"]["k8s"]["image"]["repository"] = "mirror/ghcr.io/loft-sh/kubernetes"
+            mirrored["sync"]["toHost"]["pods"]["rewriteHosts"]["initContainer"]["image"][
+                "registry"
+            ] = "registry.example.org"
+            mirrored["sync"]["toHost"]["pods"]["rewriteHosts"]["initContainer"]["image"][
+                "repository"
+            ] = "mirror/library/alpine"
+            self.assertEqual(
+                audit_vcluster_values(mirrored, self.compliance, approved_images=self.approved_images),
+                [],
+            )
 
         with self.subTest(case="rewriteHosts disabled without initContainer image passes"):
             mutated = copy.deepcopy(self.pins["vclusterValuesDefaults"])
             mutated["sync"]["toHost"]["pods"]["rewriteHosts"] = {"enabled": False}
-            self.assertEqual(audit_vcluster_values(mutated, self.compliance), [])
+            self.assertEqual(
+                audit_vcluster_values(mutated, self.compliance, approved_images=self.approved_images),
+                [],
+            )
 
         with self.subTest(case="rewriteHosts omitted without initContainer image fails"):
             mutated = copy.deepcopy(self.pins["vclusterValuesDefaults"])
             del mutated["sync"]["toHost"]["pods"]["rewriteHosts"]
-            violations = audit_vcluster_values(mutated, self.compliance)
+            violations = audit_vcluster_values(mutated, self.compliance, approved_images=self.approved_images)
             self.assertTrue(any("W32_REWRITEHOSTS_IMAGE_MISSING" in v for v in violations))
 
         with self.subTest(case="ossCompliance forbiddenProKeys covers SPEC.md v3 required keys with sourceRef"):
@@ -590,48 +778,132 @@ class SupplyChainAndW32Tests(unittest.TestCase):
         self.assertIn("1.34", matrix["virtualKubernetesImages"])
         self.assertTrue(matrix["virtualKubernetesImages"]["1.36"]["inK8sVersionMap"])
         self.assertTrue(matrix["virtualKubernetesImages"]["1.35"]["inK8sVersionMap"])
+        self.assertFalse(matrix["virtualKubernetesImages"]["1.34"]["inK8sVersionMap"])
         self.assertEqual(matrix["hostToVirtual"]["1.36"]["1.36"], "tested")
         self.assertEqual(matrix["hostToVirtual"]["1.35"]["1.35"], "tested")
         self.assertEqual(matrix["hostToVirtual"]["1.34"]["1.34"], "tested")
         self.assertFalse(matrix["upgradePolicy"]["downgradeAllowed"])
 
-    def test_w32_rejects_planted_commercial_image_repos_and_unpinned_tags(self) -> None:
+    def test_w32_rejects_every_forbidden_image_pattern_with_exact_code(self) -> None:
         base = self.pins["vclusterValuesDefaults"]
         digest = "sha256:" + "a" * 64
-        cases: list[tuple[str, str, Any]] = [
-            ("vcluster-pro repo", "controlPlane.statefulSet.image.repository", "loft-sh/vcluster-pro"),
+        for pattern in self.compliance["forbiddenImagePatterns"]:
+            with self.subTest(forbidden_pattern=pattern):
+                mutated = copy.deepcopy(base)
+                # Inject into rewriteHosts (not guarded by vcluster/k8s specific repo checks) to verify
+                # forbiddenImagePatterns itself catches every declared commercial pattern.
+                _set_nested(
+                    mutated,
+                    "sync.toHost.pods.rewriteHosts.initContainer.image",
+                    {"registry": "ghcr.io", "repository": f"mirror/{pattern}", "tag": f"1.0.0@{digest}"},
+                )
+                violations = audit_vcluster_values(
+                    mutated, self.compliance, approved_images=self.approved_images
+                )
+                self.assertTrue(
+                    any("W32_FORBIDDEN_IMAGE" in v for v in violations),
+                    f"forbidden pattern `{pattern}` did not produce W32_FORBIDDEN_IMAGE: {violations}",
+                )
+                self.assertTrue(
+                    any("W32_UNAPPROVED_IMAGE" in v for v in violations),
+                    f"forbidden pattern `{pattern}` did not produce W32_UNAPPROVED_IMAGE: {violations}",
+                )
+
+    def test_w32_rejects_planted_commercial_spoofing_missing_repo_and_unpinned_tags(self) -> None:
+        base = self.pins["vclusterValuesDefaults"]
+        fake_digest = "sha256:" + "b" * 64
+        cases: list[tuple[str, str, Any, str]] = [
+            (
+                "vcluster-pro repo",
+                "controlPlane.statefulSet.image.repository",
+                "loft-sh/vcluster-pro",
+                "W32_FORBIDDEN_IMAGE",
+            ),
             (
                 "mirrored vcluster-pro repo",
                 "controlPlane.statefulSet.image.repository",
                 "mirror/ghcr.io/loft-sh/vcluster-pro",
+                "W32_FORBIDDEN_IMAGE",
             ),
-            ("vcluster-pro-fips repo", "controlPlane.statefulSet.image.repository", "loft-sh/vcluster-pro-fips"),
             (
-                "vcluster-enterprise repo",
-                "controlPlane.statefulSet.image.repository",
-                "loft-sh/vcluster-enterprise",
+                "vcluster-platform on rewriteHosts",
+                "sync.toHost.pods.rewriteHosts.initContainer.image",
+                {"registry": "ghcr.io", "repository": "loft-sh/vcluster-platform", "tag": f"1.0.0@{fake_digest}"},
+                "W32_FORBIDDEN_IMAGE",
             ),
-            ("kubernetes-fips repo", "controlPlane.distro.k8s.image.repository", "loft-sh/kubernetes-fips"),
+            (
+                "mirror-spoofed pro digest under vcluster-oss name",
+                "controlPlane.statefulSet.image.tag",
+                f"0.37.7@{fake_digest}",
+                "W32_UNAPPROVED_IMAGE",
+            ),
+            (
+                "partial-segment spoofed vcluster-oss suffix",
+                "controlPlane.statefulSet.image.repository",
+                "evil/xloft-sh/vcluster-oss",
+                "W32_VCLUSTER_IMAGE_REPO",
+            ),
             (
                 "string image with pro repo",
                 "controlPlane.coredns.deployment.image",
-                f"ghcr.io/loft-sh/vcluster-pro:0.37.7@{digest}",
+                f"ghcr.io/loft-sh/vcluster-pro:0.37.7@{fake_digest}",
+                "W32_FORBIDDEN_IMAGE",
             ),
-            ("unpinned vcluster tag", "controlPlane.statefulSet.image.tag", "0.37.7"),
-            ("unpinned kubernetes tag", "controlPlane.distro.k8s.image.tag", "v1.36.6"),
-            ("unpinned rewriteHosts tag", "sync.toHost.pods.rewriteHosts.initContainer.image.tag", "3.24.4"),
+            (
+                "unpinned vcluster tag",
+                "controlPlane.statefulSet.image.tag",
+                "0.37.7",
+                "W32_UNPINNED_IMAGE",
+            ),
+            (
+                "unpinned kubernetes tag",
+                "controlPlane.distro.k8s.image.tag",
+                "v1.36.6",
+                "W32_UNPINNED_IMAGE",
+            ),
+            (
+                "unpinned rewriteHosts tag",
+                "sync.toHost.pods.rewriteHosts.initContainer.image.tag",
+                "3.24.4",
+                "W32_UNPINNED_IMAGE",
+            ),
+            (
+                "image dict without repository and mutable tag",
+                "sync.toHost.pods.rewriteHosts.initContainer.image",
+                {"registry": "docker.io", "tag": "3.20"},
+                "W32_IMAGE_MISSING_REPO",
+            ),
         ]
-        for label, dotted_path, bad_value in cases:
+        for label, dotted_path, bad_value, expected_code in cases:
             with self.subTest(fault=label):
                 mutated = copy.deepcopy(base)
                 _set_nested(mutated, dotted_path, bad_value)
-                violations = audit_vcluster_values(mutated, self.compliance)
-                self.assertTrue(violations, f"planted fault `{label}` was not rejected by W32 audit")
+                violations = audit_vcluster_values(
+                    mutated, self.compliance, approved_images=self.approved_images
+                )
+                self.assertTrue(
+                    any(expected_code in v for v in violations),
+                    f"planted fault `{label}` did not produce `{expected_code}`: {violations}",
+                )
+
+        with self.subTest(fault="image dict without repository also triggers W32_UNPINNED_IMAGE"):
+            mutated = copy.deepcopy(base)
+            _set_nested(
+                mutated,
+                "sync.toHost.pods.rewriteHosts.initContainer.image",
+                {"registry": "docker.io", "tag": "3.20"},
+            )
+            violations = audit_vcluster_values(
+                mutated, self.compliance, approved_images=self.approved_images
+            )
+            self.assertTrue(any("W32_UNPINNED_IMAGE" in v for v in violations))
 
         with self.subTest(fault="missing controlPlane.statefulSet.image"):
             mutated = copy.deepcopy(base)
             del mutated["controlPlane"]["statefulSet"]["image"]
-            violations = audit_vcluster_values(mutated, self.compliance)
+            violations = audit_vcluster_values(
+                mutated, self.compliance, approved_images=self.approved_images
+            )
             self.assertTrue(
                 any("W32_VCLUSTER_IMAGE_MISSING" in v for v in violations),
                 f"missing controlPlane.statefulSet.image was not rejected: {violations}",
@@ -639,28 +911,47 @@ class SupplyChainAndW32Tests(unittest.TestCase):
 
     def test_w32_rejects_planted_telemetry_and_boundary_regressions(self) -> None:
         base = self.pins["vclusterValuesDefaults"]
-        cases: list[tuple[str, Any]] = [
-            ("telemetry.enabled true", lambda d: _set_nested(d, "telemetry.enabled", True)),
-            ("telemetry.enabled string false", lambda d: _set_nested(d, "telemetry.enabled", "false")),
-            ("telemetry key missing", lambda d: d.pop("telemetry")),
-            ("telemetry.enabled missing", lambda d: d["telemetry"].pop("enabled")),
-            ("controlPlane.coredns.enabled true", lambda d: _set_nested(d, "controlPlane.coredns.enabled", True)),
-            ("controlPlane.coredns.embedded true", lambda d: _set_nested(d, "controlPlane.coredns.embedded", True)),
+        cases: list[tuple[str, Any, str]] = [
+            ("telemetry.enabled true", lambda d: _set_nested(d, "telemetry.enabled", True), "W32_REQUIRED_VALUE"),
+            (
+                "telemetry.enabled string false",
+                lambda d: _set_nested(d, "telemetry.enabled", "false"),
+                "W32_REQUIRED_VALUE",
+            ),
+            ("telemetry key missing", lambda d: d.pop("telemetry"), "W32_REQUIRED_MISSING"),
+            ("telemetry.enabled missing", lambda d: d["telemetry"].pop("enabled"), "W32_REQUIRED_MISSING"),
+            (
+                "controlPlane.coredns.enabled true",
+                lambda d: _set_nested(d, "controlPlane.coredns.enabled", True),
+                "W32_REQUIRED_VALUE",
+            ),
+            (
+                "controlPlane.coredns.embedded true",
+                lambda d: _set_nested(d, "controlPlane.coredns.embedded", True),
+                "W32_PRO_KEY",
+            ),
             (
                 "sync.toHost.networkPolicies.enabled true",
                 lambda d: _set_nested(d, "sync.toHost.networkPolicies.enabled", True),
+                "W32_REQUIRED_VALUE",
             ),
             (
                 "networking.advanced.fallbackHostCluster true",
                 lambda d: _set_nested(d, "networking.advanced.fallbackHostCluster", True),
+                "W32_REQUIRED_VALUE",
             ),
         ]
-        for label, mutate in cases:
+        for label, mutate, expected_code in cases:
             with self.subTest(fault=label):
                 mutated = copy.deepcopy(base)
                 mutate(mutated)
-                violations = audit_vcluster_values(mutated, self.compliance)
-                self.assertTrue(violations, f"planted fault `{label}` was not rejected by W32 audit")
+                violations = audit_vcluster_values(
+                    mutated, self.compliance, approved_images=self.approved_images
+                )
+                self.assertTrue(
+                    any(expected_code in v for v in violations),
+                    f"planted fault `{label}` did not produce `{expected_code}`: {violations}",
+                )
 
     def test_w32_rejects_planted_licence_gated_pro_keys(self) -> None:
         base = self.pins["vclusterValuesDefaults"]
@@ -743,37 +1034,59 @@ class SupplyChainAndW32Tests(unittest.TestCase):
             with self.subTest(fault=label):
                 mutated = copy.deepcopy(base)
                 _set_nested(mutated, dotted_path, bad_value)
-                violations = audit_vcluster_values(mutated, self.compliance)
+                violations = audit_vcluster_values(
+                    mutated, self.compliance, approved_images=self.approved_images
+                )
                 self.assertTrue(
                     any("W32_PRO_KEY" in v for v in violations),
                     f"planted pro key `{label}` did not produce W32_PRO_KEY violation: {violations}",
                 )
 
-    def test_ring_pins_audit_rejects_deps_drift_and_young_release(self) -> None:
+    def test_ring_pins_audit_rejects_deps_drift_version_mismatch_and_young_release(self) -> None:
         with self.subTest(fault="missing deps entry"):
             trimmed = [e for e in self.dep_entries if e.name != "docker.io/coredns/coredns"]
-            violations = audit_ring_pins(self.pins, trimmed, self.today)
+            violations = audit_ring_pins(self.pins, trimmed, self.today, self.archive_digests)
             self.assertTrue(any("PIN_DEPS_MISSING" in v for v in violations))
 
-        with self.subTest(fault="digest mismatch"):
+        with self.subTest(fault="image digest mismatch"):
             mutated_pins = copy.deepcopy(self.pins)
             fake_digest = "sha256:" + "0" * 64
             mutated_pins["defaultRing"]["images"]["coredns"]["digest"] = fake_digest
             mutated_pins["defaultRing"]["images"]["coredns"]["ref"] = (
                 f"docker.io/coredns/coredns:1.15.0@{fake_digest}"
             )
-            violations = audit_ring_pins(mutated_pins, self.dep_entries, self.today)
+            violations = audit_ring_pins(mutated_pins, self.dep_entries, self.today, self.archive_digests)
             self.assertTrue(any("PIN_DEPS_MISMATCH" in v for v in violations))
+
+        with self.subTest(fault="chart archiveSha256 and ociChartLayerDigest both mutated together"):
+            mutated_pins = copy.deepcopy(self.pins)
+            fake_digest = "sha256:" + "f" * 64
+            mutated_pins["vclusterChart"]["archiveSha256"] = fake_digest
+            mutated_pins["vclusterChart"]["ociChartLayerDigest"] = fake_digest
+            violations = audit_ring_pins(mutated_pins, self.dep_entries, self.today, self.archive_digests)
+            self.assertTrue(any("PIN_CHART_SHA256_MISMATCH" in v for v in violations))
 
         with self.subTest(fault="chart version mismatch"):
             mutated_pins = copy.deepcopy(self.pins)
             mutated_pins["vclusterChart"]["version"] = "0.38.0"
-            violations = audit_ring_pins(mutated_pins, self.dep_entries, self.today)
+            violations = audit_ring_pins(mutated_pins, self.dep_entries, self.today, self.archive_digests)
             self.assertTrue(any("PIN_DEPS_MISMATCH" in v for v in violations))
+
+        with self.subTest(fault="defaultRing.kubernetesVersion drift"):
+            mutated_pins = copy.deepcopy(self.pins)
+            mutated_pins["defaultRing"]["kubernetesVersion"] = "1.37.0"
+            violations = audit_ring_pins(mutated_pins, self.dep_entries, self.today, self.archive_digests)
+            self.assertTrue(any("PIN_K8S_VERSION_MISMATCH" in v for v in violations))
+
+        with self.subTest(fault="rewriteHosts enabled without pin in defaultRing.images"):
+            mutated_pins = copy.deepcopy(self.pins)
+            del mutated_pins["defaultRing"]["images"]["rewriteHosts"]
+            violations = audit_ring_pins(mutated_pins, self.dep_entries, self.today, self.archive_digests)
+            self.assertTrue(any("PIN_IMAGE_MISSING defaultRing.images.rewriteHosts" in v for v in violations))
 
         with self.subTest(fault="release younger than 7 days"):
             # On 2026-11-16, vcluster 0.37.7 (released 2026-11-10) is only 6 days old.
-            violations = audit_ring_pins(self.pins, self.dep_entries, date(2026, 11, 16))
+            violations = audit_ring_pins(self.pins, self.dep_entries, date(2026, 11, 16), self.archive_digests)
             self.assertTrue(any("PIN_DEP_TOO_NEW" in v for v in violations))
 
 
