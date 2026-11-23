@@ -4,7 +4,11 @@ This document defines the universal, machine-checkable prerequisite contract tha
 
 Host cluster bootstrap and cloud infrastructure provisioning are outside `nexus-workspaces` (`SPEC.md §15`) and belong to `factory-iac`. Every prerequisite below pairs with an executable, strictly read-only check in [`harness/preflight-checks.yaml`](../harness/preflight-checks.yaml), validated against [`harness/preflight-checks.schema.json`](../harness/preflight-checks.schema.json) by [`harness/preflight.py`](../harness/preflight.py).
 
-**Marks.** `*(Vorschlag)*` marks a starting value without an external source until measurement or an owner decision replaces it. `*(unverified)*` marks a product or host fact derived from documentation or code that the cloud harness (`SPEC.md §13`, `§14.1`) must confirm live.
+**Marks & Spec Alignment.** This contract aligns with `SPEC.md` v3 (delivered by dependency `WS0a`, including `A8`, `U23`, `U24`, and `§4.2` fields). `*(Vorschlag)*` marks a starting value without an external source until measurement or an owner decision replaces it. `*(unverified)*` marks a product or host fact derived from documentation or code that the cloud harness (`SPEC.md §13`, `§14.1`) must confirm live.
+
+**Probe Parameter Provenance.** Placeholders in `harness/preflight-checks.yaml` come from two sources:
+1. **`installation.yaml` fields (`SPEC.md §4.2`):** `runtimes.sandboxed`, `storage.controlPlaneClass`, `storage.volumeSnapshotClass`, `core.metricsQuery`, `identity.issuer`, `git.apiUrl`, `delivery.namespace`, `registry.url`, plus `namespace`/`name` parts split from `SPEC.md §4.2` `namespace/name` coordinates (`entry.gateway`, `core.gateway.service`, `core.telemetry.service`, `core.kernel.service`, `core.spiffeTrustBundleConfigMap` -> `core.trustRoot.namespace`).
+2. **Harness / host runtime context parameters (outside `installation.yaml`):** `host.clusterName`, `host.curExportArn`, `host.internalCaBundlePath`, `core.trustRoot.caBundlePath`, `core.kernel.deployment`, `node.name`, and `sandbox.namespace`.
 
 ---
 
@@ -24,19 +28,21 @@ An installation consists of one host cluster hosting one Factory (`SPEC.md §3.1
 
 ### 2.1 Kubernetes Control Plane and API Capabilities
 
-- **Version compatibility window (`k8s-version-window`, `U18` *(unverified)*):** The host Kubernetes minor version must lie within the compatibility matrix of the pinned open-source vCluster release declared in `installation.yaml` `rings` (`SPEC.md §4.2`, `§10.3`). Host upgrades wait until every active ring's vCluster pin supports the target host minor version.
-- **CEL `ValidatingAdmissionPolicy` GA (`k8s-cel-vap-ga`, `U18`, `W22`, `W25`):** `admissionregistration.k8s.io/v1` must expose `ValidatingAdmissionPolicy` and `ValidatingAdmissionPolicyBinding` so host admission rules `A1`–`A8` (`SPEC.md §5.5`) run inside `kube-apiserver` without an external webhook.
-- **API Priority and Fairness GA (`k8s-apf-ga`, `U18`, `W28`):** `flowcontrol.apiserver.k8s.io/v1` must expose `PriorityLevelConfiguration` and `FlowSchema` so all vCluster syncers share one bounded priority level with per-Stream flow isolation (`SPEC.md §5.6`).
-- **Pod Security Admission (`k8s-pod-security-admission`, `U7` *(unverified)*):** Built-in `PodSecurity` admission must be active on `kube-apiserver`. Stream namespaces enforce `pod-security.kubernetes.io/enforce: restricted` *(Vorschlag)* (`SPEC.md §5.3`). If `U7` proves that the vCluster control plane cannot run under `restricted`, the namespace label may fall back to `baseline` **only** while CEL policy `A8` enforces `restricted` on every synced workload pod so Linux capabilities (including `NET_RAW`) remain dropped for all tenant workloads (`SPEC.md §6`).
-- **Private API endpoint and cloud-IAM break-glass (`k8s-private-endpoint-breakglass`, `W41`):** The host Kubernetes API must be private-only (`endpointPrivateAccess: true`, `endpointPublicAccess: false` on AWS EKS) and support cloud-provider IAM authentication (`API` access mode) for an incident-assumed break-glass role with zero standing human admin bindings (`SPEC.md §3.1` D16, `§10.2` *(Vorschlag)*). Break-glass must work while the Zentrale OIDC identity service is down.
+- **Version compatibility window (`k8s-version-window`, `U18` *(unverified)*):** The host Kubernetes minor version must lie within the compatibility matrix of the pinned open-source vCluster release declared in `installation.yaml` `rings` (`SPEC.md §4.2`, `§10.3`) — starting window `1.33`–`1.37` *(Vorschlag; matches `SPEC.md §14.2` `k8s-openapi` support, above GA APF in `1.29` and GA CEL `ValidatingAdmissionPolicy` in `1.30`)*. Host upgrades wait until every active ring's vCluster pin supports the target host minor version.
+- **CEL `ValidatingAdmissionPolicy` GA (`k8s-cel-vap-ga`, `U18` *(unverified)*, `W22`, `W25`):** `admissionregistration.k8s.io/v1` must expose `ValidatingAdmissionPolicy` and `ValidatingAdmissionPolicyBinding` so host admission rules `A1`–`A8` (`SPEC.md §5.5`) run inside `kube-apiserver` without an external webhook.
+- **API Priority and Fairness GA (`k8s-apf-ga`, `U18` *(unverified)*, `W28`):** `flowcontrol.apiserver.k8s.io/v1` must expose `PriorityLevelConfiguration` and `FlowSchema` so all vCluster syncers share one bounded priority level with per-Stream flow isolation (`SPEC.md §5.6`).
+- **Pod Security Admission (`k8s-pod-security-admission`, `U7` *(unverified)*):** Built-in `PodSecurity` admission must be active on `kube-apiserver` (configuration verified via namespace labels; live enforcement verified by early probe `U7`). Stream namespaces enforce `pod-security.kubernetes.io/enforce: restricted` *(Vorschlag)* (`SPEC.md §5.3`). If `U7` proves that the vCluster control plane cannot run under `restricted`, the namespace label may fall back to `baseline` **only** while CEL policy `A8` enforces `restricted` on every synced workload pod so Linux capabilities (including `NET_RAW`) remain dropped for all tenant workloads (`SPEC.md §6`).
+- **Private API endpoint and cloud-IAM break-glass (`k8s-private-endpoint-breakglass`, `W41`):** The host Kubernetes API must restrict access to private VPC endpoints (`endpointPrivateAccess: true`, `endpointPublicAccess: false` on AWS EKS *(Vorschlag)*) and support cloud-provider IAM authentication (`API` access mode) for an incident-assumed break-glass role with zero standing human admin bindings (`SPEC.md §3.1` D16, `§10.2` *(Vorschlag)*). Break-glass must work while the Zentrale OIDC identity service is down.
 
 ### 2.2 Node Configuration and Kubelet Hardening
 
-- **Kubelet `podPidsLimit` (`kubelet-pod-pids-limit`, `W30`):** Every worker node that can run Stream workloads (`shared` and `own` pools) must enforce kubelet `podPidsLimit` at `4096` *(Vorschlag)* (`SPEC.md §5.4`, `§12`; never `-1` or `0`). Exact read-only readback command (executed only by the host operator or preflight harness principal — never granted to syncers, agents, or tenants):
+- **Kubelet `podPidsLimit` (`kubelet-pod-pids-limit`, `W30`):** Every worker node that can run Stream workloads (`shared` and `own` pools) must enforce kubelet `podPidsLimit` at a positive integer at or below `4096` *(Vorschlag)* (`SPEC.md §5.4`, `§12`; never `-1` or `0`). Exact host-operator readback command:
 
   ```sh
   kubectl get --raw "/api/v1/nodes/{{node.name}}/proxy/configz" | jq -e '.kubeletconfig.podPidsLimit'
   ```
+
+  **Privilege warning:** `nodes/proxy` `GET` is a high-privilege host-operator capability (on clusters without fine-grained kubelet authorization, `nodes/proxy` `GET` can reach kubelet debug/exec websocket endpoints) and is therefore **not** an ordinary least-privilege read. It must NEVER be granted to vCluster syncers, workloads, or `workspace-controller`; use an isolated break-glass/preflight host-operator principal only, supplemented by IaC launch-template and `EC2NodeClass` `NodeConfig` inspection.
 
 - **IMDSv2 hop limit 1 (`node-imds-hop-limit`, `U8`):** Every host EC2 node (managed node groups and Karpenter `EC2NodeClass` launch templates) must enforce `HttpTokens: required` and `HttpPutResponseHopLimit: 1` so synced workload pods cannot retrieve host node IAM credentials via EC2 instance metadata (`SPEC.md §5.2`, `§5.6`).
 
@@ -181,18 +187,18 @@ Every smoke test must delete temporary virtual clusters and confirm zero leftove
 
 ### 3.5 Read-Only Preflight CLI (`harness/preflight.py`)
 
-[`harness/preflight.py`](../harness/preflight.py) provides strictly read-only verification of this contract without mutating any cluster object:
+[`harness/preflight.py`](../harness/preflight.py) provides strictly read-only verification of this contract without mutating any cluster object (requires Python 3.11+ stdlib plus `PyYAML` `6.0.1+` and `jsonschema` `4.10.3+` for Draft 2020-12 validation, matching the repository rule checker in `WS0b`):
 
-- **Offline / `make pre-ci` catalog validation:**
+- **Offline catalog validation (standalone command wired into `make pre-ci` once `WS0b` adds the repository `Makefile`):**
   ```sh
   python3 harness/preflight.py --dry-run
   ```
-  Validates `harness/preflight-checks.yaml` against `harness/preflight-checks.schema.json` (Draft 2020-12), enforces unique IDs, `readOnly: true`, read-only command allowlists, parameter-placeholder parity, required `U*`/`W*` coverage, and 1-to-1 documentation traceability parity.
+  Validates `harness/preflight-checks.yaml` against `harness/preflight-checks.schema.json` (Draft 2020-12), enforces unique IDs, `readOnly: true`, strict read-only command allowlists (blocking mutating verbs, shell redirections, kubectl impersonation flags, curl mutating flags, and AWS secret-read actions), parameter-placeholder parity, `unverified: true` on all `U*` checks, required `U*`/`W*` coverage, and 1-to-1 documentation traceability parity.
 - **Live namespace-sandbox preflight:**
   ```sh
   python3 harness/preflight.py --profile namespace-sandbox
   ```
-  Runs the five read-only sandbox checks (`kubectl version`, `kubectl get resourcequota` / namespace PSA check, `kubectl auth can-i`, `helm version`, `vcluster --version`) against the active `kubectl` namespace context and explicitly marks all cluster-scoped `factory-iac` checks as `SKIPPED`.
+  Runs the five read-only sandbox checks (`kubectl get --raw /version`, fail-closed `kubectl get resourcequota,limitrange` + `kubectl get namespace` PSA check, `kubectl auth can-i --list` plus 9 namespace and 12 cluster-scoped `--all-namespaces` `can-i` probes, `helm version --short`, and date-gated `vcluster --version`) against the active `kubectl` namespace context and explicitly marks all 31 cluster-scoped `factory-iac` checks as `SKIPPED`.
 
 ---
 
@@ -234,7 +240,7 @@ Additional supporting checks in `harness/preflight-checks.yaml` covering Zentral
 
 ## 5. Delta Checklist for `factory-iac` (Before Train 2 Opens)
 
-Comparing this contract against the existing platform IaC highlights 13 concrete gaps that `factory-iac` must supply in a clean workspace-host profile before Train 2 (`WS2a`–`WS2c`) begins cloud verification. None of these items modifies any existing production cluster.
+Comparing this contract against the existing platform IaC snapshot inspected for `WS0c` (`sfa/infra/cell/eks.tf`, `sfa/infra/kata/README.md`, `sfa/infra/spire/README.md`, `sfa/tools/ausrollen/ausserhalb-iac.md` — re-verified when `factory-iac` extracts the workspace-host profile) highlights 13 concrete gaps that `factory-iac` must supply before Train 2 (`WS2a`–`WS2c`) begins cloud verification. None of these items modifies any existing production cluster.
 
 - [ ] **1. Kubelet `podPidsLimit` on all workload pools (`W30`):** Existing managed EKS launch templates omit AL2023 `NodeConfig` user data for `podPidsLimit`. Add `kubelet.config.podPidsLimit: 4096` *(Vorschlag)* to every workload managed launch template and Karpenter `EC2NodeClass`, verifiable via `/proxy/configz`.
 - [ ] **2. Declarative `kube-apiserver` egress without imperative CIDR patching (`U8`):** Existing AWS VPC CNI setup relies on an imperative endpoint-patching CronJob for floating API server IPs. Either adopt a CNI with `kube-apiserver` entity selectors (e.g., Cilium) or export deterministic `host.apiServerCidrs` into `installation.yaml` and retire the patching CronJob.

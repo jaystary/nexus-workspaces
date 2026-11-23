@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+from datetime import date
 import io
 import json
 from pathlib import Path
@@ -109,7 +110,9 @@ def make_mock_sandbox_runner(
     k8s_git: str = "v1.35.10+k3s1",
     quota_hard: dict[str, str] | None = None,
     quota_used: dict[str, str] | None = None,
-    quota_items: list[dict[str, Any]] | None = None,
+    quota_scopes: list[str] | None = None,
+    include_quota: bool = True,
+    include_limitrange: bool = True,
     ns_labels: dict[str, str] | None = None,
     ns_get_forbidden: bool = False,
     denied_ns_perms: set[tuple[str, str]] | None = None,
@@ -155,25 +158,42 @@ def make_mock_sandbox_runner(
         if cmd[:3] == ["kubectl", "config", "view"]:
             return preflight.CommandResult(0, f"{namespace}\n", "")
 
-        if cmd[:2] == ["kubectl", "version"]:
-            payload = {
-                "clientVersion": {"major": k8s_major, "minor": k8s_minor, "gitVersion": k8s_git},
-                "serverVersion": {"major": k8s_major, "minor": k8s_minor, "gitVersion": k8s_git},
-            }
+        if cmd == ["kubectl", "get", "--raw", "/version"]:
+            payload = {"major": k8s_major, "minor": k8s_minor, "gitVersion": k8s_git}
             return preflight.CommandResult(0, json.dumps(payload), "")
 
-        if cmd[:3] == ["kubectl", "get", "resourcequota"]:
-            items = (
-                quota_items
-                if quota_items is not None
-                else [
+        if cmd[:3] == ["kubectl", "get", "resourcequota,limitrange"]:
+            items: list[dict[str, Any]] = []
+            if include_quota:
+                rq_spec: dict[str, Any] = {"hard": hard}
+                if quota_scopes:
+                    rq_spec["scopes"] = quota_scopes
+                items.append(
                     {
+                        "apiVersion": "v1",
+                        "kind": "ResourceQuota",
                         "metadata": {"name": "slot", "namespace": namespace},
-                        "spec": {"hard": hard},
+                        "spec": rq_spec,
                         "status": {"hard": hard, "used": used},
                     }
-                ]
-            )
+                )
+            if include_limitrange:
+                items.append(
+                    {
+                        "apiVersion": "v1",
+                        "kind": "LimitRange",
+                        "metadata": {"name": "defaults", "namespace": namespace},
+                        "spec": {
+                            "limits": [
+                                {
+                                    "type": "Container",
+                                    "default": {"cpu": "2", "memory": "2Gi"},
+                                    "defaultRequest": {"cpu": "100m", "memory": "256Mi"},
+                                }
+                            ]
+                        },
+                    }
+                )
             return preflight.CommandResult(0, json.dumps({"apiVersion": "v1", "items": items}), "")
 
         if cmd[:3] == ["kubectl", "get", "namespace"]:
@@ -183,9 +203,18 @@ def make_mock_sandbox_runner(
                 )
             return preflight.CommandResult(
                 0,
-                json.dumps({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": namespace, "labels": labels}}),
+                json.dumps(
+                    {
+                        "apiVersion": "v1",
+                        "kind": "Namespace",
+                        "metadata": {"name": namespace, "labels": labels},
+                    }
+                ),
                 "",
             )
+
+        if cmd[:4] == ["kubectl", "auth", "can-i", "--list"]:
+            return preflight.CommandResult(0, "Resources   Verbs\n*.*         [*]\n", "")
 
         if cmd[:3] == ["kubectl", "auth", "can-i"]:
             verb = cmd[3]
@@ -290,9 +319,10 @@ class TestPreflightChecks(unittest.TestCase):
         self.assertEqual(report["skippedCount"], report["totalChecks"] - 5)
         self.assertGreaterEqual(report["skippedCount"], 20)
 
-    def test_preflight_cli_dry_run_rejects_planted_invalid_catalog(self) -> None:
+    def test_preflight_cli_dry_run_rejects_planted_invalid_catalog_without_traceback(self) -> None:
         broken = copy.deepcopy(self.data)
-        broken["checks"][0]["probe"]["command"] = "vcluster create sneaky -n slot"
+        del broken["checks"][0]["id"]
+        broken["checks"][1]["probe"]["command"] = "vcluster create sneaky -n slot"
         with tempfile.TemporaryDirectory() as tmpdir:
             bad_yaml = Path(tmpdir) / "bad.yaml"
             bad_yaml.write_text(yaml.safe_dump(broken), encoding="utf-8")
@@ -303,6 +333,8 @@ class TestPreflightChecks(unittest.TestCase):
                     "--dry-run",
                     "--checks",
                     str(bad_yaml),
+                    "--doc",
+                    str(DOC_PATH),
                 ],
                 capture_output=True,
                 text=True,
@@ -310,6 +342,15 @@ class TestPreflightChecks(unittest.TestCase):
             )
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("FAILED", proc.stderr)
+            self.assertNotIn("Traceback", proc.stderr)
+
+    def test_preflight_malformed_schema_returns_clean_error(self) -> None:
+        bad_schema = {
+            "$schema": preflight.DRAFT_2020_12_URI,
+            "type": 123,
+        }
+        errors = preflight.validate_preflight_dataset(self.data, bad_schema)
+        self.assertTrue(any("invalid Draft 2020-12 schema" in e for e in errors), errors)
 
     # --- Live namespace-sandbox profile tests (mocked read-only runner) ---
 
@@ -318,7 +359,7 @@ class TestPreflightChecks(unittest.TestCase):
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             rc = preflight.main(
-                ["--profile", "namespace-sandbox", "--json"],
+                ["--profile", "namespace-sandbox", "--today", "2026-11-23", "--json"],
                 runner=runner,
             )
         self.assertEqual(rc, 0, buf.getvalue())
@@ -331,13 +372,14 @@ class TestPreflightChecks(unittest.TestCase):
         for cmd in recorded:
             preflight.assert_readonly_argv(cmd)
 
-    def test_namespace_sandbox_allows_forbidden_namespace_get_with_valid_quota(self) -> None:
+    def test_namespace_sandbox_fails_closed_when_namespace_get_forbidden(self) -> None:
         runner, _ = make_mock_sandbox_runner(ns_get_forbidden=True)
-        ns, outcomes = preflight.run_namespace_sandbox_profile(self.data, runner=runner)
-        self.assertEqual(ns, "sandbox-slot")
+        _, outcomes = preflight.run_namespace_sandbox_profile(
+            self.data, runner=runner, today=date(2026, 11, 23)
+        )
         by_id = {o.id: o for o in outcomes}
-        self.assertEqual(by_id["sandbox-namespace-quotas-and-psa"].status, "PASS")
-        self.assertIn("namespace GET forbidden", by_id["sandbox-namespace-quotas-and-psa"].detail)
+        self.assertEqual(by_id["sandbox-namespace-quotas-and-psa"].status, "FAIL")
+        self.assertIn("fail-closed", by_id["sandbox-namespace-quotas-and-psa"].detail)
 
     def test_namespace_sandbox_planted_fault_nodeport_and_loadbalancer_rejected(self) -> None:
         for key in ("services.nodeports", "services.loadbalancers"):
@@ -355,69 +397,136 @@ class TestPreflightChecks(unittest.TestCase):
                 }
                 bad_hard[key] = "1"
                 runner, _ = make_mock_sandbox_runner(quota_hard=bad_hard)
-                _, outcomes = preflight.run_namespace_sandbox_profile(self.data, runner=runner)
+                _, outcomes = preflight.run_namespace_sandbox_profile(
+                    self.data, runner=runner, today=date(2026, 11, 23)
+                )
                 by_id = {o.id: o for o in outcomes}
                 self.assertEqual(by_id["sandbox-namespace-quotas-and-psa"].status, "FAIL")
                 self.assertIn(key, by_id["sandbox-namespace-quotas-and-psa"].detail)
 
-    def test_namespace_sandbox_planted_fault_missing_quota_rejected(self) -> None:
-        runner, _ = make_mock_sandbox_runner(quota_items=[])
-        _, outcomes = preflight.run_namespace_sandbox_profile(self.data, runner=runner)
-        by_id = {o.id: o for o in outcomes}
-        self.assertEqual(by_id["sandbox-namespace-quotas-and-psa"].status, "FAIL")
-        self.assertIn("no ResourceQuota", by_id["sandbox-namespace-quotas-and-psa"].detail)
+    def test_namespace_sandbox_planted_fault_below_baseline_and_missing_limitrange_rejected(
+        self,
+    ) -> None:
+        small_hard = {
+            "requests.cpu": "4",
+            "limits.cpu": "16",
+            "requests.memory": "8Gi",
+            "limits.memory": "12Gi",
+            "pods": "100",
+            "persistentvolumeclaims": "20",
+            "requests.storage": "200Gi",
+            "services.nodeports": "0",
+            "services.loadbalancers": "0",
+        }
+        runner, _ = make_mock_sandbox_runner(quota_hard=small_hard, include_limitrange=False)
+        _, outcomes = preflight.run_namespace_sandbox_profile(
+            self.data, runner=runner, today=date(2026, 11, 23)
+        )
+        detail = {o.id: o for o in outcomes}["sandbox-namespace-quotas-and-psa"].detail
+        self.assertEqual({o.id: o for o in outcomes}["sandbox-namespace-quotas-and-psa"].status, "FAIL")
+        self.assertIn("below sandbox baseline", detail)
+        self.assertIn("LimitRange", detail)
+
+    def test_namespace_sandbox_planted_fault_scoped_only_or_missing_quota_rejected(self) -> None:
+        for kwargs in ({"include_quota": False}, {"quota_scopes": ["BestEffort"]}):
+            with self.subTest(kwargs=kwargs):
+                runner, _ = make_mock_sandbox_runner(**kwargs)
+                _, outcomes = preflight.run_namespace_sandbox_profile(
+                    self.data, runner=runner, today=date(2026, 11, 23)
+                )
+                by_id = {o.id: o for o in outcomes}
+                self.assertEqual(by_id["sandbox-namespace-quotas-and-psa"].status, "FAIL")
+                self.assertIn("no unscoped ResourceQuota", by_id["sandbox-namespace-quotas-and-psa"].detail)
 
     def test_namespace_sandbox_planted_fault_privileged_psa_rejected(self) -> None:
         runner, _ = make_mock_sandbox_runner(
             ns_labels={"pod-security.kubernetes.io/enforce": "privileged"}
         )
-        _, outcomes = preflight.run_namespace_sandbox_profile(self.data, runner=runner)
+        _, outcomes = preflight.run_namespace_sandbox_profile(
+            self.data, runner=runner, today=date(2026, 11, 23)
+        )
         by_id = {o.id: o for o in outcomes}
         self.assertEqual(by_id["sandbox-namespace-quotas-and-psa"].status, "FAIL")
         self.assertIn("enforce", by_id["sandbox-namespace-quotas-and-psa"].detail)
 
     def test_namespace_sandbox_planted_fault_missing_ns_rbac_rejected(self) -> None:
         runner, _ = make_mock_sandbox_runner(denied_ns_perms={("create", "statefulsets.apps")})
-        _, outcomes = preflight.run_namespace_sandbox_profile(self.data, runner=runner)
+        _, outcomes = preflight.run_namespace_sandbox_profile(
+            self.data, runner=runner, today=date(2026, 11, 23)
+        )
         by_id = {o.id: o for o in outcomes}
         self.assertEqual(by_id["sandbox-namespace-rbac-boundary"].status, "FAIL")
         self.assertIn("statefulsets.apps", by_id["sandbox-namespace-rbac-boundary"].detail)
 
     def test_namespace_sandbox_planted_fault_leaked_cluster_rbac_rejected(self) -> None:
-        runner, _ = make_mock_sandbox_runner(
-            allowed_cluster_perms={("create", "clusterroles.rbac.authorization.k8s.io")}
-        )
-        _, outcomes = preflight.run_namespace_sandbox_profile(self.data, runner=runner)
-        by_id = {o.id: o for o in outcomes}
-        self.assertEqual(by_id["sandbox-namespace-rbac-boundary"].status, "FAIL")
-        self.assertIn("unexpected cluster-scoped", by_id["sandbox-namespace-rbac-boundary"].detail)
+        for leaked in (
+            ("create", "clusterroles.rbac.authorization.k8s.io"),
+            ("get", "secrets"),
+            ("create", "pods"),
+            ("*", "*"),
+            ("impersonate", "users"),
+        ):
+            with self.subTest(leaked=leaked):
+                runner, _ = make_mock_sandbox_runner(allowed_cluster_perms={leaked})
+                _, outcomes = preflight.run_namespace_sandbox_profile(
+                    self.data, runner=runner, today=date(2026, 11, 23)
+                )
+                by_id = {o.id: o for o in outcomes}
+                self.assertEqual(by_id["sandbox-namespace-rbac-boundary"].status, "FAIL")
+                self.assertIn("unexpected cluster-scoped", by_id["sandbox-namespace-rbac-boundary"].detail)
 
-    def test_namespace_sandbox_planted_fault_old_k8s_and_cli_versions_rejected(self) -> None:
+    def test_namespace_sandbox_k8s_window_and_pinned_cli_versions(self) -> None:
+        # Too old and too new k8s minor versions both fail bounded window 1.33-1.37.
+        for bad_minor, bad_git in (("31", "v1.31.4"), ("38", "v1.38.0")):
+            with self.subTest(k8s=bad_git):
+                runner, _ = make_mock_sandbox_runner(k8s_minor=bad_minor, k8s_git=bad_git)
+                _, outcomes = preflight.run_namespace_sandbox_profile(
+                    self.data, runner=runner, today=date(2026, 11, 23)
+                )
+                self.assertEqual({o.id: o for o in outcomes}["k8s-version-window"].status, "FAIL")
+
+        # Older helm and unpinned/pre-cutoff vcluster fail; 0.38.0 passes on 2026-11-24.
         runner, _ = make_mock_sandbox_runner(
-            k8s_minor="31",
-            k8s_git="v1.31.4",
-            helm_out="v2.17.0\n",
-            vcluster_out="vcluster version 0.19.5\n",
+            helm_out="v3.20.0\n", vcluster_out="vcluster version 0.37.6\n"
         )
-        _, outcomes = preflight.run_namespace_sandbox_profile(self.data, runner=runner)
+        _, outcomes = preflight.run_namespace_sandbox_profile(
+            self.data, runner=runner, today=date(2026, 11, 23)
+        )
         by_id = {o.id: o for o in outcomes}
-        self.assertEqual(by_id["k8s-version-window"].status, "FAIL")
         self.assertEqual(by_id["sandbox-helm-cli-version"].status, "FAIL")
         self.assertEqual(by_id["sandbox-vcluster-cli-version"].status, "FAIL")
 
-    def test_namespace_sandbox_planted_fault_empty_context_namespace_rejected(self) -> None:
-        runner, _ = make_mock_sandbox_runner(namespace="")
-        ns, outcomes = preflight.run_namespace_sandbox_profile(self.data, runner=runner)
-        self.assertIsNone(ns)
-        self.assertEqual(len(outcomes), 1)
-        self.assertEqual(outcomes[0].status, "FAIL")
+        runner_038, _ = make_mock_sandbox_runner(vcluster_out="vcluster version 0.38.0\n")
+        _, before_cutoff = preflight.run_namespace_sandbox_profile(
+            self.data, runner=runner_038, today=date(2026, 11, 23)
+        )
+        self.assertEqual(
+            {o.id: o for o in before_cutoff}["sandbox-vcluster-cli-version"].status, "FAIL"
+        )
+        _, on_cutoff = preflight.run_namespace_sandbox_profile(
+            self.data, runner=runner_038, today=date(2026, 11, 24)
+        )
+        self.assertEqual({o.id: o for o in on_cutoff}["sandbox-vcluster-cli-version"].status, "PASS")
+
+    def test_namespace_sandbox_invalid_or_empty_namespace_rejected(self) -> None:
+        for bad_ns in ("", "../escape", "INVALID_NS"):
+            with self.subTest(namespace=bad_ns):
+                runner, _ = make_mock_sandbox_runner(namespace=bad_ns)
+                ns, outcomes = preflight.run_namespace_sandbox_profile(
+                    self.data, runner=runner, today=date(2026, 11, 23)
+                )
+                self.assertIsNone(ns)
+                self.assertEqual(len(outcomes), 1)
+                self.assertEqual(outcomes[0].status, "FAIL")
 
     # --- Runtime read-only guard and quantity parser tests ---
 
-    def test_runtime_readonly_argv_guard_blocks_mutating_commands(self) -> None:
+    def test_runtime_readonly_argv_guard_blocks_mutating_and_impersonation_commands(self) -> None:
         mutating_argvs = [
             ["kubectl", "delete", "pod", "demo"],
             ["kubectl", "apply", "-f", "manifest.yaml"],
+            ["kubectl", "--as", "get", "delete", "ns", "demo"],
+            ["kubectl", "--as=system:admin", "get", "pods"],
             ["kubectl", "auth", "reconcile", "-f", "rbac.yaml"],
             ["kubectl", "config", "set-context", "--current"],
             ["helm", "install", "demo", "chart"],
@@ -461,6 +570,12 @@ class TestPreflightChecks(unittest.TestCase):
         self.assertTrue(any("nonexistent-category" in e for e in errors), errors)
         self.assertTrue(any("readOnly" in e for e in errors), errors)
 
+    def test_planted_fault_missing_unverified_flag_on_u_fact_rejected(self) -> None:
+        broken = copy.deepcopy(self.data)
+        broken["checks"][0].pop("unverified", None)
+        errors = preflight.validate_preflight_dataset(broken, self.schema)
+        self.assertTrue(any("without unverified: true" in e for e in errors), errors)
+
     def test_planted_fault_missing_required_requirement_id_rejected(self) -> None:
         broken = copy.deepcopy(self.data)
         for check in broken["checks"]:
@@ -490,9 +605,11 @@ class TestPreflightChecks(unittest.TestCase):
                     f"semantic validator failed to reject verb {bad_verb}: {errors}",
                 )
 
-    def test_planted_fault_mutating_command_with_get_verb_rejected(self) -> None:
+    def test_planted_fault_mutating_or_secret_command_with_get_verb_rejected(self) -> None:
         sneaky_commands = [
             "kubectl -n kube-system delete pod target-pod",
+            "kubectl --as get delete ns target-ns",
+            "kubectl --as=system:admin get pods",
             "kubectl apply -f manifest.yaml",
             "kubectl auth reconcile -f rbac.yaml",
             "helm install demo chart",
@@ -500,10 +617,20 @@ class TestPreflightChecks(unittest.TestCase):
             "vcluster delete sneaky -n slot",
             "curl -fsS -X POST https://example.org/mutate",
             "curl -fsS -XPOST https://example.org/mutate",
+            "curl -fsSXPOST https://example.org/mutate",
+            "curl -fsSX DELETE https://example.org/mutate",
+            "curl -fsSd 'x=1' https://example.org/mutate",
             "curl -fsS --data 'x=1' https://example.org/mutate",
+            "curl -fsS --data-ascii 'x=1' https://example.org/mutate",
+            "curl -fsS --json '{}' https://example.org/mutate",
+            "curl -fsS -K /tmp/req.cfg https://example.org/mutate",
+            "curl -fsS --config /tmp/req.cfg https://example.org/mutate",
             "curl -fsS -k https://example.org/insecure",
             "aws ec2 create-snapshot --volume-id vol-01234567",
             "aws --region eu-central-1 ec2 create-snapshot --volume-id vol-01234567",
+            "aws secretsmanager get-secret-value --secret-id prod/db",
+            "aws ssm get-parameter --name /prod/key --with-decryption",
+            "aws ecr get-login-password --region eu-central-1",
             "kubectl get nodes > output.txt",
         ]
         for bad_cmd in sneaky_commands:
