@@ -1,6 +1,10 @@
 # Feature: WS1d
 # Universal schema-valid placeholder defaults (W7: zero installation-specific names).
+# Present so `make check-helm` (`helm lint` and `helm template` with no `-f`) passes.
 # Override with `-f installation.yaml` when rendering a real installation.
+# Note for WS3a+: Helm deep-merges nested maps (`identity`, `podSelector`, `nodeSelector`,
+# `rings`) from this file into `-f` overlays; templates reading map selectors or `oneOf`
+# branches must account for `.example.invalid` placeholder keys or use explicit overrides.
 schema: workspaces/v1
 installation:
   name: default-installation

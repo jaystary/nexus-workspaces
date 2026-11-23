@@ -2,6 +2,10 @@
 Feature: WS1d
 Host-level Argo CD AppProject bounding the workspace ApplicationSet's allowed
 sources, destinations, and Kubernetes resource kinds (SPEC.md §§4.4, 7.3; W19).
+Note: Argo CD namespaceResourceWhitelist applies across all allowed destinations;
+protecting Argo CD's own Secrets in delivery.namespace relies additionally on
+the delivery.namespace Secret-guard ValidatingAdmissionPolicy rendered in WS3a
+(SPEC.md §5.5). delivery.namespace must be Argo CD's control-plane namespace.
 */ -}}
 {{- $deliveryNs := required "installation.delivery.namespace is required" .Values.installation.delivery.namespace -}}
 {{- $cniKind := required "installation.host.cniPolicyKind is required" .Values.installation.host.cniPolicyKind -}}

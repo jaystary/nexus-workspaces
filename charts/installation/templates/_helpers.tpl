@@ -1,19 +1,15 @@
 {{/*
 Feature: WS1d
 Shared Helm template helpers for the host-level installation chart.
+Fixed Argo CD object names and default branch (workspace-host, workspace-streams, HEAD)
+are universal chart constants (Vorschlag) with zero unschema'd installation inputs.
 */}}
 
-{{- define "installation.hostProjectName" -}}
-{{- dig "hostProjectName" "workspace-host" (.Values.argocd | default dict) -}}
-{{- end -}}
+{{- define "installation.hostProjectName" -}}workspace-host{{- end -}}
 
-{{- define "installation.applicationSetName" -}}
-{{- dig "applicationSetName" "workspace-streams" (.Values.argocd | default dict) -}}
-{{- end -}}
+{{- define "installation.applicationSetName" -}}workspace-streams{{- end -}}
 
-{{- define "installation.declarationRevision" -}}
-{{- dig "declarationRevision" "HEAD" (.Values.argocd | default dict) -}}
-{{- end -}}
+{{- define "installation.declarationRevision" -}}HEAD{{- end -}}
 
 {{- define "installation.labels" -}}
 {{- $prefix := required "installation.labelPrefix is required" .Values.installation.labelPrefix -}}
@@ -34,21 +30,18 @@ app.kubernetes.io/part-of: workspace-layer
 {{- end -}}
 {{- end -}}
 
+{{- /*
+shortcut: installation.schema.json declares host.cniPolicyKind without an explicit API group;
+real Calico uses crd.projectcalico.org/NetworkPolicy while synthetic fixture declarations use
+CalicoNetworkPolicy. Replace this lookup with an explicit schema field once host.cniPolicyGroup
+is added to SPEC.md §4.2 and installation.schema.json.
+*/ -}}
 {{- define "installation.cniPolicyGroup" -}}
-{{- $override := dig "cniPolicyGroup" "" (.Values.argocd | default dict) -}}
-{{- if $override -}}
-  {{- if contains "*" $override -}}
-    {{- fail (printf "argocd.cniPolicyGroup must not contain wildcards, got %q" $override) -}}
-  {{- end -}}
-  {{- $override -}}
+{{- $kind := required "installation.host.cniPolicyKind is required" .Values.installation.host.cniPolicyKind -}}
+{{- if eq $kind "CiliumNetworkPolicy" -}}cilium.io
+{{- else if eq $kind "CalicoNetworkPolicy" -}}crd.projectcalico.org
 {{- else -}}
-  {{- $kind := required "installation.host.cniPolicyKind is required" .Values.installation.host.cniPolicyKind -}}
-  {{- if eq $kind "CiliumNetworkPolicy" -}}cilium.io
-  {{- else if eq $kind "CalicoNetworkPolicy" -}}crd.projectcalico.org
-  {{- else if eq $kind "AntreaNetworkPolicy" -}}crd.antrea.io
-  {{- else -}}
-    {{- fail (printf "unsupported installation.host.cniPolicyKind %q; set argocd.cniPolicyGroup explicitly" $kind) -}}
-  {{- end -}}
+  {{- fail (printf "unsupported installation.host.cniPolicyKind %q" $kind) -}}
 {{- end -}}
 {{- end -}}
 

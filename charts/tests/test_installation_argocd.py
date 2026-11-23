@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Feature: WS1d
-"""Offline render, Argo CD CRD schema, Go-template, W1/W7/W18/W19/W32/W37, and planted-fault tests for charts/installation."""
+"""Offline render, Argo CD & vCluster CRD/values schema, Go-template, W1/W7/W18/W19/W32/W37, and planted-fault tests for charts/installation."""
 
 from __future__ import annotations
 
@@ -25,6 +25,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 CHART_DIR = REPO_ROOT / "charts" / "installation"
 SCHEMAS_DIR = REPO_ROOT / "charts" / "tests" / "schemas"
 PROVENANCE_PATH = SCHEMAS_DIR / "argocd-v3.6.1-provenance.json"
+VCLUSTER_VALUES_SCHEMA_PATH = SCHEMAS_DIR / "vcluster-v0.37.7-values.schema.json"
 INSTALLATION_SCHEMA_PATH = REPO_ROOT / "schemas" / "installation.schema.json"
 FIXTURES_DIR = REPO_ROOT / "fixtures"
 CHECK_RULES_PATH = REPO_ROOT / "tools" / "check-rules" / "check_rules.py"
@@ -33,9 +34,9 @@ SUPPLY_CHAIN_TEST_PATH = REPO_ROOT / "charts" / "tests" / "test_supply_chain.py"
 CASCADING_FINALIZER = "resources-finalizer.argocd.argoproj.io"
 IN_CLUSTER_SERVER = "https://kubernetes.default.svc"
 
-# Exact function allow-list provided by Argo CD v3.6.1 (applicationset/utils/utils.go:31-48)
-# plus Go text/template built-ins and keywords. Helm-only helpers (include, required, lookup)
-# are intentionally excluded so tests fail if any Helm-only function leaks into templatePatch.
+# Exact function allow-list provided by Argo CD v3.6.1 (applicationset/utils/utils.go:31-48,
+# Masterminds/sprig v3 GenericFuncMap minus env/expandenv/getHostByName) plus Go text/template
+# built-ins and keywords. Helm-only helpers (include, required, lookup) are excluded.
 ARGOCD_ALLOWED_TEMPLATE_IDENTIFIERS: frozenset[str] = frozenset(
     {
         # Go text/template keywords and built-ins
@@ -71,12 +72,14 @@ ARGOCD_ALLOWED_TEMPLATE_IDENTIFIERS: frozenset[str] = frozenset(
         "normalize",
         "slugify",
         "tpl",
-        # Masterminds/sprig v3 functions used in our ApplicationSet templates
+        # Masterminds/sprig v3 functions verified in sprig/functions.go
         "default",
         "dig",
         "dict",
+        "fail",
         "hasKey",
         "indent",
+        "int",
         "list",
         "nindent",
         "quote",
@@ -130,7 +133,6 @@ BASE_NAMESPACE_WHITELIST: frozenset[tuple[str, str]] = frozenset(
 CNI_KIND_TO_GROUP: dict[str, str] = {
     "CiliumNetworkPolicy": "cilium.io",
     "CalicoNetworkPolicy": "crd.projectcalico.org",
-    "AntreaNetworkPolicy": "crd.antrea.io",
 }
 
 OBJECT_META_SCHEMA: dict[str, Any] = {
@@ -149,7 +151,10 @@ OBJECT_META_SCHEMA: dict[str, Any] = {
 GO_TEMPLATE_ACTION_RE = re.compile(r"\{\{-?\s*(.*?)\s*-?\}\}", re.DOTALL)
 GO_TEMPLATE_STRING_RE = re.compile(r'"(?:\\.|[^"\\])*"')
 GO_TEMPLATE_IDENT_RE = re.compile(r"(?<![.$A-Za-z0-9_])([A-Za-z_][A-Za-z0-9_]*)\b")
+GO_TEMPLATE_DOT_PATH_RE = re.compile(r"(?<![A-Za-z0-9_$])\.([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)")
+GO_TEMPLATE_VAR_PATH_RE = re.compile(r"(\$[A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)")
 OCI_CHART_REF_RE = re.compile(r"^(oci://.+):[^:/]+@(sha256:[0-9a-f]{64})$")
+TAGGED_IMAGE_REF_RE = re.compile(r"^([^/]+)/(.+):([^:/]+@sha256:[0-9a-f]{64})$")
 
 
 def _load_module(name: str, path: Path) -> Any:
@@ -254,8 +259,7 @@ def render_chart(
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         raise RuntimeError(f"helm template failed ({proc.returncode}):\n{proc.stderr}\n{proc.stdout}")
-    docs = [d for d in yaml.safe_load_all(proc.stdout) if d is not None]
-    return docs
+    return [d for d in yaml.safe_load_all(proc.stdout) if d is not None]
 
 
 def extract_manifest_by_kind(docs: list[dict[str, Any]], kind: str) -> dict[str, Any]:
@@ -292,6 +296,13 @@ def expected_host_source_repos(installation: dict[str, Any]) -> list[str]:
         if repo not in repos:
             repos.append(repo)
     return repos
+
+
+def split_tagged_image(ref: str) -> tuple[str, str, str]:
+    m = TAGGED_IMAGE_REF_RE.match(ref)
+    if m is None:
+        raise AssertionError(f"expected tagged digest-pinned image ref, got {ref!r}")
+    return m.group(1), m.group(2), m.group(3)
 
 
 def audit_applicationset(
@@ -400,6 +411,10 @@ def audit_applicationset(
     if automated.get("prune") is not True or automated.get("selfHeal") is not True:
         violations.append(
             "APPSET_SYNC_AUTOMATED: template.spec.syncPolicy.automated must set prune: true and selfHeal: true"
+        )
+    if automated.get("allowEmpty") is True:
+        violations.append(
+            "W37_ALLOW_EMPTY_FORBIDDEN: template.spec.syncPolicy.automated.allowEmpty must not be true"
         )
     sync_opts = tmpl_sync.get("syncOptions", [])
     if isinstance(sync_opts, list) and any(
@@ -545,6 +560,75 @@ def extract_template_identifiers(template_text: str) -> set[str]:
     return idents
 
 
+def _resolve_strict_key_path(root_obj: Any, dotted_path: str) -> tuple[bool, Any]:
+    cur = root_obj
+    for seg in dotted_path.split("."):
+        if not isinstance(cur, dict) or seg not in cur:
+            return False, None
+        cur = cur[seg]
+    return True, cur
+
+
+def audit_template_missing_keys(template_text: str, params: dict[str, Any]) -> list[str]:
+    """Enforces Go text/template `missingkey=error` semantics for every field lookup in template/templatePatch."""
+    missing: list[str] = []
+    inst = params.get("installation", {})
+    stream = params.get("stream", {})
+    ring_key = str(int(stream["ring"])) if isinstance(stream, dict) and "ring" in stream else ""
+    var_contexts: dict[str, Any] = {
+        "$ring": inst.get("rings", {}).get(ring_key) if isinstance(inst, dict) else None,
+        "$size": inst.get("sizes", {}).get(stream.get("size")) if isinstance(inst, dict) and isinstance(stream, dict) else None,
+    }
+    range_stack: list[str] = []
+
+    for match in GO_TEMPLATE_ACTION_RE.finditer(template_text):
+        body = match.group(1).strip()
+        if body.startswith("/*") and body.endswith("*/"):
+            continue
+        without_strings = GO_TEMPLATE_STRING_RE.sub(" ", body)
+
+        if without_strings.startswith("range "):
+            target = without_strings[len("range ") :].strip().lstrip(".")
+            range_stack.append(target)
+            ok, _ = _resolve_strict_key_path(params, target)
+            if not ok:
+                missing.append(f"MISSING_KEY .{target}")
+            continue
+        if without_strings.startswith(("if ", "with ")):
+            range_stack.append("")
+        elif without_strings == "end":
+            if range_stack:
+                range_stack.pop()
+            continue
+
+        active_range = next((r for r in reversed(range_stack) if r), "")
+
+        for dot_match in GO_TEMPLATE_DOT_PATH_RE.finditer(without_strings):
+            path = dot_match.group(1)
+            if active_range:
+                ok_arr, items = _resolve_strict_key_path(params, active_range)
+                if not ok_arr or not isinstance(items, list):
+                    missing.append(f"MISSING_KEY .{active_range}")
+                else:
+                    for idx, item in enumerate(items):
+                        ok_item, _ = _resolve_strict_key_path(item, path)
+                        if not ok_item:
+                            missing.append(f"MISSING_KEY .{active_range}[{idx}].{path}")
+            else:
+                ok, _ = _resolve_strict_key_path(params, path)
+                if not ok:
+                    missing.append(f"MISSING_KEY .{path}")
+
+        for var_match in GO_TEMPLATE_VAR_PATH_RE.finditer(without_strings):
+            var_name, path = var_match.group(1), var_match.group(2)
+            if var_name in var_contexts:
+                ok, _ = _resolve_strict_key_path(var_contexts[var_name], path)
+                if not ok:
+                    missing.append(f"MISSING_KEY {var_name}.{path}")
+
+    return sorted(set(missing))
+
+
 def simulate_argocd_matrix_params(
     appset: dict[str, Any],
     installation_doc: dict[str, Any],
@@ -592,6 +676,10 @@ def simulate_argocd_matrix_params(
 
 def evaluate_go_template_via_helm(template_text: str, context: dict[str, Any]) -> str:
     """Evaluates an Argo CD Go template using Helm's real Go text/template + Sprig engine."""
+    missing = audit_template_missing_keys(template_text, context)
+    if missing:
+        raise KeyError(f"missingkey=error violation(s): {missing}")
+
     with tempfile.TemporaryDirectory(prefix="ws1d-gotmpl-") as tmp_dir:
         tmp_path = Path(tmp_dir)
         (tmp_path / "templates").mkdir()
@@ -613,7 +701,6 @@ def evaluate_go_template_via_helm(template_text: str, context: dict[str, Any]) -
         )
         if proc.returncode != 0:
             raise RuntimeError(f"Go template evaluation failed:\n{proc.stderr}\n{proc.stdout}")
-        # Strip Helm's `---` / `# Source:` header lines before returning rendered text.
         lines = proc.stdout.splitlines()
         cleaned: list[str] = []
         skip_header = True
@@ -622,10 +709,17 @@ def evaluate_go_template_via_helm(template_text: str, context: dict[str, Any]) -
                 continue
             skip_header = False
             cleaned.append(line)
-        rendered = "\n".join(cleaned)
-        if "<no value>" in rendered:
-            raise AssertionError(f"missing key produced '<no value>' during Go template evaluation:\n{rendered}")
-        return rendered
+        return "\n".join(cleaned)
+
+
+def _deep_merge_strategic(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
+    merged = copy.deepcopy(base)
+    for key, val in patch.items():
+        if isinstance(val, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge_strategic(merged[key], val)
+        else:
+            merged[key] = copy.deepcopy(val)
+    return merged
 
 
 def render_generated_application(
@@ -637,7 +731,6 @@ def render_generated_application(
     """Evaluates ApplicationSet spec.template and spec.templatePatch into a concrete Application manifest."""
     params = simulate_argocd_matrix_params(appset, installation_doc, stream_doc, stream_filename)
 
-    # Render template YAML (preserving Argo CD's template.metadata + template.spec evaluation).
     base_tmpl_yaml = yaml.safe_dump(
         {
             "apiVersion": "argoproj.io/v1alpha1",
@@ -656,14 +749,10 @@ def render_generated_application(
     if not isinstance(rendered_patch, dict):
         raise AssertionError(f"rendered templatePatch must be a YAML mapping, got: {patch_text!r}")
 
-    # Apply Argo CD StrategicMergePatch semantics (spec.sources replaced, project preserved).
-    app = copy.deepcopy(rendered_base)
-    if "metadata" in rendered_patch and isinstance(rendered_patch["metadata"], dict):
-        app.setdefault("metadata", {}).update(rendered_patch["metadata"])
-    if "spec" in rendered_patch and isinstance(rendered_patch["spec"], dict):
-        saved_project = app["spec"]["project"]
-        app["spec"].update(rendered_patch["spec"])
-        app["spec"]["project"] = saved_project
+    if isinstance(rendered_patch.get("spec"), dict) and "project" in rendered_patch["spec"]:
+        raise AssertionError("templatePatch must not attempt to modify spec.project")
+
+    app = _deep_merge_strategic(rendered_base, rendered_patch)
     app["metadata"]["namespace"] = appset["metadata"]["namespace"]
     return app
 
@@ -680,7 +769,6 @@ def _canonicalize_for_w7(text: str, installation: dict[str, Any]) -> str:
     ]
     reg_base = registry_oci_base(installation["registry"]["url"])
     replacements.append((reg_base, "<REGISTRY_OCI>"))
-    # Sort longest-first so more specific strings replace before shorter substrings.
     result = text
     for old, new in sorted(replacements, key=lambda kv: len(kv[0]), reverse=True):
         result = result.replace(old, new)
@@ -695,11 +783,16 @@ class InstallationArgoCDChartTests(unittest.TestCase):
         cls.appset_validator = load_argocd_validator("argocd-applicationset-v1alpha1.openapi.json")
         cls.appproject_validator = load_argocd_validator("argocd-appproject-v1alpha1.openapi.json")
         cls.app_validator = load_argocd_validator("argocd-application-v1alpha1.openapi.json")
+        vcluster_values_schema = json.loads(VCLUSTER_VALUES_SCHEMA_PATH.read_text(encoding="utf-8"))
+        jsonschema.Draft202012Validator.check_schema(vcluster_values_schema)
+        cls.vcluster_values_validator = jsonschema.Draft202012Validator(vcluster_values_schema)
+
         cls.installation_validator = jsonschema.Draft202012Validator(
             json.loads(INSTALLATION_SCHEMA_PATH.read_text(encoding="utf-8"))
         )
         cls.pins = SUPPLY_CHAIN.load_ring_defaults()
         cls.compliance = cls.pins["ossCompliance"]
+        cls.approved_images = SUPPLY_CHAIN.build_approved_images(cls.pins)
 
         cls.nordwerk_path = FIXTURES_DIR / "nordwerk" / "installation.yaml"
         cls.suedlicht_path = FIXTURES_DIR / "suedlicht" / "installation.yaml"
@@ -713,7 +806,7 @@ class InstallationArgoCDChartTests(unittest.TestCase):
         cls.suedlicht_manifests = render_chart(cls.suedlicht_path, release_name="sl-install")
         cls.swap_manifests = render_chart(cls.swap_path, release_name="nw-swap")
 
-    def test_pinned_argocd_crd_schemas_provenance_and_strictness(self) -> None:
+    def test_pinned_argocd_and_vcluster_schemas_provenance_and_strictness(self) -> None:
         prov = json.loads(PROVENANCE_PATH.read_text(encoding="utf-8"))
         src = prov["source"]
         self.assertEqual(src["repository"], "https://github.com/argoproj/argo-cd")
@@ -722,9 +815,8 @@ class InstallationArgoCDChartTests(unittest.TestCase):
         self.assertEqual(src["license"], "Apache-2.0")
         self.assertGreaterEqual(src["stars"], 1000)
 
-        rel_date = date.fromisoformat(src["releaseDate"])
         today = datetime.now(timezone.utc).date()
-        self.assertGreaterEqual(today - rel_date, timedelta(days=7))
+        self.assertGreaterEqual(today - date.fromisoformat(src["releaseDate"]), timedelta(days=7))
 
         for filename, meta in prov["schemas"].items():
             path = SCHEMAS_DIR / filename
@@ -732,11 +824,20 @@ class InstallationArgoCDChartTests(unittest.TestCase):
             digest = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
             self.assertEqual(digest, meta["extractedSchemaSha256"], f"digest mismatch for {filename}")
 
-        # Verify strictness: a typo in ApplicationSet.spec.syncPolicy must fail CRD schema validation.
+        vc_meta = prov["vclusterValuesSchema"]
+        self.assertEqual(vc_meta["tag"], "v0.37.7")
+        self.assertGreaterEqual(today - date.fromisoformat(vc_meta["releaseDate"]), timedelta(days=7))
+        vc_digest = "sha256:" + hashlib.sha256(VCLUSTER_VALUES_SCHEMA_PATH.read_bytes()).hexdigest()
+        self.assertEqual(vc_digest, vc_meta["extractedSchemaSha256"])
+
+        # Strictness: unknown Argo CD field must fail CRD validation.
         appset = copy.deepcopy(extract_manifest_by_kind(self.nordwerk_manifests, "ApplicationSet"))
         appset["spec"]["syncPolicy"]["preserveResourceOnDeletion"] = True
-        errors = list(self.appset_validator.iter_errors(appset))
-        self.assertTrue(errors, "strict Argo CD ApplicationSet CRD validator must reject unknown fields")
+        self.assertTrue(list(self.appset_validator.iter_errors(appset)))
+
+        # Strictness: unknown vCluster key must fail vCluster v0.37.7 values.schema.json validation.
+        bad_vc = {"telemetry": {"enabled": False}, "nonExistentTopLevelKey": True}
+        self.assertTrue(list(self.vcluster_values_validator.iter_errors(bad_vc)))
 
     def test_default_values_schema_valid_and_helm_lint_clean(self) -> None:
         default_vals = yaml.safe_load((CHART_DIR / "values.yaml").read_text(encoding="utf-8"))
@@ -759,7 +860,32 @@ class InstallationArgoCDChartTests(unittest.TestCase):
         self.assertEqual(audit_applicationset(appset, default_vals["installation"]), [])
         self.assertEqual(audit_host_appproject(appproj, default_vals["installation"]), [])
 
-        # Confirm W7 check finds zero forbidden names under charts/installation/.
+        # Confirm real pinned digests in default values pass FULL approved_images W32 audit end-to-end.
+        synthetic_stream = {
+            "schema": "workspaces/v1",
+            "stream": {
+                "name": "sample-stream",
+                "lifecycle": "active",
+                "size": "small",
+                "pool": "shared",
+                "runtime": "default",
+                "access": "gitops",
+                "usesKernel": True,
+                "dataClass": "normal",
+                "modelTokensPerDay": 1000000,
+                "offers": [],
+                "reaches": [],
+                "ring": 0,
+            },
+        }
+        app = render_generated_application(appset, default_vals, synthetic_stream, "sample-stream.yaml")
+        vc_vals = app["spec"]["sources"][0]["helm"]["valuesObject"]
+        self.assertEqual(list(self.vcluster_values_validator.iter_errors(vc_vals)), [])
+        self.assertEqual(
+            SUPPLY_CHAIN.audit_vcluster_values(vc_vals, self.compliance, approved_images=self.approved_images),
+            [],
+        )
+
         w7_findings = [
             f for f in CHECK_RULES.check_w7_universality(REPO_ROOT) if f.path.startswith("charts/installation/")
         ]
@@ -774,8 +900,7 @@ class InstallationArgoCDChartTests(unittest.TestCase):
         for label, inst, docs in cases:
             with self.subTest(fixture=label):
                 self.assertEqual(len(docs), 2, f"{label}: expected exactly ApplicationSet + AppProject")
-                kinds = {d["kind"] for d in docs}
-                self.assertEqual(kinds, {"ApplicationSet", "AppProject"})
+                self.assertEqual({d["kind"] for d in docs}, {"ApplicationSet", "AppProject"})
 
                 appset = extract_manifest_by_kind(docs, "ApplicationSet")
                 appproj = extract_manifest_by_kind(docs, "AppProject")
@@ -788,6 +913,35 @@ class InstallationArgoCDChartTests(unittest.TestCase):
 
                 self.assertEqual(audit_applicationset(appset, inst), [])
                 self.assertEqual(audit_host_appproject(appproj, inst), [])
+
+    def test_rendered_manifests_satisfy_delivery_contract_fixtures(self) -> None:
+        for env_name, manifests in (("nordwerk", self.nordwerk_manifests), ("suedlicht", self.suedlicht_manifests)):
+            contract = yaml.safe_load((FIXTURES_DIR / env_name / "contracts" / "delivery.yaml").read_text(encoding="utf-8"))
+            appset = extract_manifest_by_kind(manifests, "ApplicationSet")
+            appproj = extract_manifest_by_kind(manifests, "AppProject")
+
+            with self.subTest(env=env_name):
+                # hostProject allowedClusterKinds exact match
+                rendered_cluster_kinds = {e["kind"] for e in appproj["spec"]["clusterResourceWhitelist"]}
+                self.assertEqual(rendered_cluster_kinds, set(contract["hostProject"]["allowedClusterKinds"]))
+
+                # hostProject allowedNamespaceKinds admitted in namespaceResourceWhitelist
+                rendered_ns_kinds = {e["kind"] for e in appproj["spec"]["namespaceResourceWhitelist"]}
+                self.assertTrue(set(contract["hostProject"]["allowedNamespaceKinds"]).issubset(rendered_ns_kinds))
+
+                # generator files & distinct prefixes match delivery contract
+                gen = contract["generator"]
+                children = appset["spec"]["generators"][0]["matrix"]["generators"]
+                paths = {c["git"]["files"][0]["path"] for c in children}
+                self.assertEqual(paths, {gen["installationFile"], gen["streamsGlob"]})
+                self.assertTrue(gen["distinctPathParamPrefixes"])
+                self.assertNotEqual(children[0]["git"]["pathParamPrefix"], children[1]["git"]["pathParamPrefix"])
+
+                # deletionSafety flags
+                ds = contract["deletionSafety"]
+                self.assertIs(appset["spec"]["syncPolicy"]["preserveResourcesOnDeletion"], ds["preserveResourcesOnApplicationDeletion"])
+                self.assertTrue(ds["cascadingFinalizerAbsent"])
+                self.assertFalse(appset["spec"]["template"]["metadata"].get("finalizers"))
 
     def test_w7_disjoint_vocabulary_no_leaks_and_structural_isomorphism(self) -> None:
         nw_text = yaml.safe_dump_all(self.nordwerk_manifests, sort_keys=True)
@@ -815,7 +969,6 @@ class InstallationArgoCDChartTests(unittest.TestCase):
         ):
             self.assertNotIn(forbidden_in_sl, sl_text)
 
-        # W7: two renders with disjoint invented names differ only where their inputs differ.
         self.assertEqual(
             _canonicalize_for_w7(nw_text, self.nordwerk_doc["installation"]),
             _canonicalize_for_w7(sl_text, self.suedlicht_doc["installation"]),
@@ -892,6 +1045,7 @@ class InstallationArgoCDChartTests(unittest.TestCase):
             appset = extract_manifest_by_kind(manifests, "ApplicationSet")
             appproj = extract_manifest_by_kind(manifests, "AppProject")
             allowed_repos = set(appproj["spec"]["sourceRepos"])
+            gw_ns, gw_name = inst["entry"]["gateway"].split("/", 1)
 
             stream_files = sorted(streams_dir.glob("*.yaml"))
             self.assertGreaterEqual(len(stream_files), 5)
@@ -905,6 +1059,7 @@ class InstallationArgoCDChartTests(unittest.TestCase):
                 detached = lifecycle == "detached"
                 ring = inst["rings"][str(stream["ring"])]
                 size = inst["sizes"][stream["size"]]
+                expected_host = f"{stream_name}.{inst['entry']['domain']}"
 
                 with self.subTest(env=env_name, stream=stream_name, lifecycle=lifecycle):
                     app = render_generated_application(appset, inst_doc, stream_doc, stream_path.name)
@@ -918,14 +1073,9 @@ class InstallationArgoCDChartTests(unittest.TestCase):
                     self.assertEqual(app["metadata"]["name"], f"stream-{stream_name}")
                     self.assertEqual(app["metadata"]["namespace"], inst["delivery"]["namespace"])
                     self.assertFalse(app["metadata"].get("finalizers"))
-                    self.assertEqual(
-                        app["metadata"]["labels"][f"{inst['labelPrefix']}/stream"],
-                        stream_name,
-                    )
-                    self.assertEqual(
-                        app["metadata"]["labels"][f"{inst['labelPrefix']}/installation"],
-                        inst["name"],
-                    )
+                    self.assertEqual(app["metadata"]["labels"][f"{inst['labelPrefix']}/stream"], stream_name)
+                    self.assertEqual(app["metadata"]["labels"][f"{inst['labelPrefix']}/installation"], inst["name"])
+                    self.assertEqual(app["metadata"]["labels"]["app.kubernetes.io/part-of"], "workspace-layer")
 
                     # 3. Project & destination scoping (W1, W19).
                     self.assertEqual(app["spec"]["project"], appproj["metadata"]["name"])
@@ -964,24 +1114,80 @@ class InstallationArgoCDChartTests(unittest.TestCase):
                     self.assertEqual(bd_vals["installation"], inst)
                     self.assertEqual(bd_vals["stream"], stream)
 
-                    # 6. Source 1 vCluster typed values match SPEC.md §4.4, §4.6, §5.2, §5.4, W20, W24, W32.
+                    # 6. Validate Source 1 vCluster valuesObject against official vCluster v0.37.7 values.schema.json!
                     vc_vals = vc_src["helm"]["valuesObject"]
-                    self.assertIs(vc_vals["telemetry"]["enabled"], False)
-                    self.assertIs(vc_vals["controlPlane"]["coredns"]["enabled"], False)
-                    self.assertIs(vc_vals["controlPlane"]["coredns"]["embedded"], False)
-                    self.assertIs(vc_vals["sync"]["toHost"]["networkPolicies"]["enabled"], False)
-                    self.assertIs(vc_vals["networking"]["advanced"]["fallbackHostCluster"], False)
+                    vc_schema_errors = list(self.vcluster_values_validator.iter_errors(vc_vals))
+                    self.assertEqual(
+                        vc_schema_errors,
+                        [],
+                        f"vCluster v0.37.7 values.schema.json errors: {[e.message for e in vc_schema_errors]}",
+                    )
 
-                    replicas = vc_vals["controlPlane"]["statefulSet"]["highAvailability"]["replicas"]
+                    # 7. Assert every leaf of Source 1 vCluster values (SPEC.md §§4.4, 4.6, 5.2, 5.4, W20, W24, W32).
+                    self.assertIs(vc_vals["telemetry"]["enabled"], False)
+                    cp = vc_vals["controlPlane"]
+                    self.assertEqual(cp["advanced"], {"defaultImageRegistry": ""})
+                    self.assertEqual(cp["backingStore"], {"database": {"embedded": {"enabled": True}}})
+                    self.assertEqual(cp["coredns"], {"enabled": False, "embedded": False})
+
+                    k8s_reg, k8s_repo, k8s_tag = split_tagged_image(ring["images"]["kubernetes"])
+                    self.assertEqual(
+                        cp["distro"]["k8s"],
+                        {
+                            "enabled": True,
+                            "version": "",
+                            "image": {"registry": k8s_reg, "repository": k8s_repo, "tag": k8s_tag},
+                            "apiServer": {
+                                "extraArgs": [
+                                    f"--service-account-issuer=https://sa.{stream_name}.{inst['entry']['domain']}"
+                                ]
+                            },
+                        },
+                    )
+
+                    vc_reg, vc_repo, vc_tag = split_tagged_image(ring["images"]["vcluster"])
+                    ss = cp["statefulSet"]
+                    self.assertEqual(ss["image"], {"registry": vc_reg, "repository": vc_repo, "tag": vc_tag})
+                    replicas = ss["highAvailability"]["replicas"]
                     self.assertIs(type(replicas), int)
                     self.assertEqual(replicas, 1 if awake else 0)
+                    self.assertEqual(ss["pods"]["labels"], {f"{inst['labelPrefix']}/task": "betrieb"})
+                    self.assertEqual(
+                        ss["scheduling"],
+                        {
+                            "priorityClassName": "workspace-control-plane",
+                            "nodeSelector": inst["pools"]["controlPlane"]["nodeSelector"],
+                        },
+                    )
+                    expected_cp_res = {
+                        "cpu": size["controlPlane"]["cpu"],
+                        "memory": size["controlPlane"]["memory"],
+                        "ephemeral-storage": size["controlPlane"]["ephemeralStorage"],
+                    }
+                    self.assertEqual(ss["resources"], {"requests": expected_cp_res, "limits": expected_cp_res})
+                    self.assertEqual(
+                        ss["persistence"]["volumeClaim"],
+                        {
+                            "enabled": True,
+                            "retentionPolicy": "Retain",
+                            "size": size["controlPlane"]["storage"],
+                            "storageClass": inst["storage"]["controlPlaneClass"],
+                        },
+                    )
 
-                    self.assertIs(vc_vals["controlPlane"]["tlsRoute"]["enabled"], not detached)
-                    self.assertIs(vc_vals["rbac"]["clusterRole"]["enabled"], not detached)
-                    self.assertIs(vc_vals["rbac"]["enableVolumeSnapshotRules"]["enabled"], False)
-
-                    expected_issuer = f"--service-account-issuer=https://sa.{stream_name}.{inst['entry']['domain']}"
-                    self.assertIn(expected_issuer, vc_vals["controlPlane"]["distro"]["k8s"]["apiServer"]["extraArgs"])
+                    if detached:
+                        self.assertEqual(cp["tlsRoute"], {"enabled": False})
+                        self.assertEqual(cp["proxy"], {"extraSANs": []})
+                    else:
+                        self.assertEqual(
+                            cp["tlsRoute"],
+                            {
+                                "enabled": True,
+                                "host": expected_host,
+                                "parentRefs": [{"name": gw_name, "namespace": gw_ns}],
+                            },
+                        )
+                        self.assertEqual(cp["proxy"], {"extraSANs": [expected_host]})
 
                     expected_server = f"https://vc-{stream_name}.stream-{stream_name}.svc:443"
                     self.assertEqual(
@@ -1000,16 +1206,15 @@ class InstallationArgoCDChartTests(unittest.TestCase):
                         ],
                     )
 
-                    # Control-plane resources, persistence, scheduling, and Task label.
-                    ss = vc_vals["controlPlane"]["statefulSet"]
-                    self.assertEqual(ss["scheduling"]["priorityClassName"], "workspace-control-plane")
-                    self.assertEqual(ss["scheduling"]["nodeSelector"], inst["pools"]["controlPlane"]["nodeSelector"])
-                    self.assertEqual(ss["pods"]["labels"], {f"{inst['labelPrefix']}/task": "betrieb"})
-                    self.assertEqual(ss["persistence"]["volumeClaim"]["storageClass"], inst["storage"]["controlPlaneClass"])
-                    self.assertEqual(ss["persistence"]["volumeClaim"]["size"], size["controlPlane"]["storage"])
+                    to_host = vc_vals["sync"]["toHost"]
+                    self.assertEqual(to_host["services"], {"enabled": True})
+                    self.assertEqual(to_host["persistentVolumeClaims"], {"enabled": True})
+                    self.assertEqual(to_host["configMaps"], {"enabled": True, "all": False})
+                    self.assertEqual(to_host["secrets"], {"enabled": True, "all": False})
+                    self.assertEqual(to_host["networkPolicies"], {"enabled": False})
 
-                    # Workload pool, runtime, priority, and rewriteHosts.
-                    to_pods = vc_vals["sync"]["toHost"]["pods"]
+                    to_pods = to_host["pods"]
+                    self.assertIs(to_pods["enabled"], True)
                     self.assertEqual(to_pods["priorityClassName"], "workspace-workload")
                     expected_rc = inst["runtimes"]["sandboxed"] if stream["runtime"] == "sandboxed" else ""
                     self.assertEqual(to_pods["runtimeClassName"], expected_rc)
@@ -1018,56 +1223,89 @@ class InstallationArgoCDChartTests(unittest.TestCase):
                             to_pods["enforceTolerations"],
                             [f"{inst['labelPrefix']}/pool={stream_name}:NoSchedule"],
                         )
-                        self.assertEqual(
-                            vc_vals["sync"]["fromHost"]["nodes"]["selector"]["labels"],
-                            {f"{inst['labelPrefix']}/pool": stream_name},
-                        )
+                        expected_node_labels = {f"{inst['labelPrefix']}/pool": stream_name}
                     else:
                         self.assertEqual(to_pods["enforceTolerations"], [])
-                        self.assertEqual(
-                            vc_vals["sync"]["fromHost"]["nodes"]["selector"]["labels"],
-                            inst["pools"]["shared"]["nodeSelector"],
-                        )
-                    has_rw = bool(ring["images"].get("rewriteHosts"))
-                    self.assertIs(to_pods["rewriteHosts"]["enabled"], has_rw)
+                        expected_node_labels = inst["pools"]["shared"]["nodeSelector"]
+                    self.assertEqual(
+                        vc_vals["sync"]["fromHost"],
+                        {
+                            "nodes": {"enabled": False, "selector": {"labels": expected_node_labels}},
+                            "runtimeClasses": {"enabled": True},
+                        },
+                    )
 
-                    # Replicated services (W20: kernel replicated iff usesKernel).
-                    from_host = vc_vals["networking"]["replicateServices"]["fromHost"]
-                    from_host_targets = {entry["to"] for entry in from_host}
-                    self.assertIn("kube-system/kube-dns", from_host_targets)
-                    self.assertIn("workspace/gateway", from_host_targets)
-                    self.assertIn("workspace/telemetry", from_host_targets)
-                    if stream["usesKernel"]:
-                        self.assertIn("workspace/kernel", from_host_targets)
+                    rw_ref = ring["images"].get("rewriteHosts")
+                    if rw_ref:
+                        rw_reg, rw_repo, rw_tag = split_tagged_image(rw_ref)
+                        self.assertEqual(
+                            to_pods["rewriteHosts"],
+                            {
+                                "enabled": True,
+                                "initContainer": {
+                                    "image": {"registry": rw_reg, "repository": rw_repo, "tag": rw_tag}
+                                },
+                            },
+                        )
                     else:
-                        self.assertNotIn("workspace/kernel", from_host_targets)
+                        self.assertEqual(to_pods["rewriteHosts"], {"enabled": False})
+
+                    self.assertEqual(vc_vals["networking"]["advanced"], {"fallbackHostCluster": False})
+                    from_host_list = vc_vals["networking"]["replicateServices"]["fromHost"]
+                    expected_from_host = [
+                        {
+                            "from": f"stream-{stream_name}/kube-dns-x-kube-system-x-vc-{stream_name}",
+                            "to": "kube-system/kube-dns",
+                        },
+                        {"from": inst["core"]["gateway"]["service"], "to": "workspace/gateway"},
+                        {"from": inst["core"]["telemetry"]["service"], "to": "workspace/telemetry"},
+                    ]
+                    if stream["usesKernel"]:
+                        expected_from_host.append(
+                            {"from": inst["core"]["kernel"]["service"], "to": "workspace/kernel"}
+                        )
                     for reach in stream["reaches"]:
-                        self.assertIn(
+                        expected_from_host.append(
                             {
                                 "from": f"stream-{reach['stream']}/offer-{reach['service']}",
                                 "to": f"workspace/{reach['stream']}-{reach['service']}",
-                            },
-                            from_host,
+                            }
                         )
-                    to_host = vc_vals["networking"]["replicateServices"]["toHost"]
+                    self.assertEqual(from_host_list, expected_from_host)
                     self.assertEqual(
-                        to_host,
+                        vc_vals["networking"]["replicateServices"]["toHost"],
                         [
                             {"from": f"{o['namespace']}/{o['service']}", "to": f"offer-{o['service']}"}
                             for o in stream["offers"]
                         ],
                     )
 
-                    # W32 OSS audit on rendered vCluster values.
+                    self.assertEqual(
+                        vc_vals["policies"],
+                        {
+                            "podSecurityStandard": "",
+                            "resourceQuota": {"enabled": False},
+                            "limitRange": {"enabled": False},
+                            "networkPolicy": {"enabled": False},
+                        },
+                    )
+                    self.assertEqual(
+                        vc_vals["rbac"],
+                        {
+                            "clusterRole": {"enabled": not detached},
+                            "enableVolumeSnapshotRules": {"enabled": False},
+                        },
+                    )
+
+                    # 8. W32 OSS audit on rendered vCluster values.
                     w32_violations = SUPPLY_CHAIN.audit_vcluster_values(
                         vc_vals, self.compliance, approved_images=None
                     )
                     if env_name == "nordwerk":
-                        # Nordwerk uses mirror/loft-sh/* canonical repo suffixes, so full audit passes cleanly.
                         self.assertEqual(w32_violations, [], f"W32 violations: {w32_violations}")
                     else:
-                        # Suedlicht uses custom non-loft-sh repo paths (library/vcluster-oss); ensure zero
-                        # Pro keys, zero forbidden image patterns, zero unpinned digests, zero required-value errors.
+                        # Suedlicht fixture intentionally uses non-loft-sh synthetic mirror paths (library/*);
+                        # confirm zero Pro keys, zero forbidden patterns, zero unpinned digests, zero required-value errors.
                         non_repo_violations = [
                             v
                             for v in w32_violations
@@ -1077,14 +1315,48 @@ class InstallationArgoCDChartTests(unittest.TestCase):
 
         self.assertEqual(evaluated_count, 10)
 
+    def test_large_ring_number_lookup_avoids_float_scientific_notation(self) -> None:
+        appset = extract_manifest_by_kind(self.nordwerk_manifests, "ApplicationSet")
+        inst_doc = copy.deepcopy(self.nordwerk_doc)
+        inst_doc["installation"]["rings"]["1000000"] = copy.deepcopy(inst_doc["installation"]["rings"]["1"])
+        stream_path = FIXTURES_DIR / "nordwerk" / "streams" / "lagerplanung.yaml"
+        stream_doc = yaml.safe_load(stream_path.read_text(encoding="utf-8"))
+        # Simulate Go JSON unmarshaling turning large integers into float64.
+        stream_doc["stream"]["ring"] = 1000000.0
+        app = render_generated_application(appset, inst_doc, stream_doc, stream_path.name)
+        self.assertEqual(list(self.app_validator.iter_errors(app)), [])
+
+    def test_template_patch_fails_closed_on_tagless_image_mismatched_filename_and_missing_key(self) -> None:
+        appset = extract_manifest_by_kind(self.nordwerk_manifests, "ApplicationSet")
+        stream_path = FIXTURES_DIR / "nordwerk" / "streams" / "lagerplanung.yaml"
+        stream_doc = yaml.safe_load(stream_path.read_text(encoding="utf-8"))
+
+        with self.subTest(fault="tagless pinnedImageRef fails closed"):
+            bad_inst = copy.deepcopy(self.nordwerk_doc)
+            bad_inst["installation"]["rings"]["1"]["images"]["vcluster"] = (
+                "registry.nordwerk.example.org/mirror/loft-sh/vcluster-oss@sha256:" + "3" * 64
+            )
+            with self.assertRaises(RuntimeError) as ctx:
+                render_generated_application(appset, bad_inst, stream_doc, stream_path.name)
+            self.assertIn("must include :tag@sha256:<64-hex>", str(ctx.exception))
+
+        with self.subTest(fault="mismatched stream filename fails closed (W2)"):
+            with self.assertRaises(RuntimeError) as ctx:
+                render_generated_application(appset, self.nordwerk_doc, stream_doc, "wrong-file.yaml")
+            self.assertIn("does not match stream.name", str(ctx.exception))
+
+        with self.subTest(fault="missing key caught by strict missingkey=error checker"):
+            bad_inst = copy.deepcopy(self.nordwerk_doc)
+            del bad_inst["installation"]["entry"]["domain"]
+            with self.assertRaises(KeyError) as ctx:
+                render_generated_application(appset, bad_inst, stream_doc, stream_path.name)
+            self.assertIn("installation.entry.domain", str(ctx.exception))
+
     def test_planted_fault_cascading_finalizer_in_template_fails(self) -> None:
         appset = copy.deepcopy(extract_manifest_by_kind(self.nordwerk_manifests, "ApplicationSet"))
         appset["spec"]["template"]["metadata"]["finalizers"] = [CASCADING_FINALIZER]
         violations = audit_applicationset(appset, self.nordwerk_doc["installation"])
-        self.assertTrue(
-            any(v.startswith("W37_CASCADING_FINALIZER:") for v in violations),
-            f"expected W37_CASCADING_FINALIZER, got {violations}",
-        )
+        self.assertTrue(any(v.startswith("W37_CASCADING_FINALIZER:") for v in violations))
 
     def test_planted_fault_cascading_finalizer_in_template_patch_fails(self) -> None:
         appset = copy.deepcopy(extract_manifest_by_kind(self.nordwerk_manifests, "ApplicationSet"))
@@ -1092,19 +1364,40 @@ class InstallationArgoCDChartTests(unittest.TestCase):
             f"metadata:\n  finalizers:\n    - {CASCADING_FINALIZER}\n" + appset["spec"]["templatePatch"]
         )
         violations = audit_applicationset(appset, self.nordwerk_doc["installation"])
-        self.assertTrue(
-            any(v.startswith("W37_CASCADING_FINALIZER:") for v in violations),
-            f"expected W37_CASCADING_FINALIZER, got {violations}",
-        )
+        self.assertTrue(any(v.startswith("W37_CASCADING_FINALIZER:") for v in violations))
 
-    def test_planted_fault_preserve_resources_false_fails(self) -> None:
-        appset = copy.deepcopy(extract_manifest_by_kind(self.nordwerk_manifests, "ApplicationSet"))
-        appset["spec"]["syncPolicy"]["preserveResourcesOnDeletion"] = False
-        violations = audit_applicationset(appset, self.nordwerk_doc["installation"])
-        self.assertTrue(
-            any(v.startswith("W37_PRESERVE_RESOURCES_DISABLED:") for v in violations),
-            f"expected W37_PRESERVE_RESOURCES_DISABLED, got {violations}",
-        )
+    def test_planted_fault_preserve_resources_false_and_sync_policy_regressions_fail(self) -> None:
+        base = extract_manifest_by_kind(self.nordwerk_manifests, "ApplicationSet")
+
+        with self.subTest(fault="preserveResourcesOnDeletion=false"):
+            mutated = copy.deepcopy(base)
+            mutated["spec"]["syncPolicy"]["preserveResourcesOnDeletion"] = False
+            violations = audit_applicationset(mutated, self.nordwerk_doc["installation"])
+            self.assertTrue(any(v.startswith("W37_PRESERVE_RESOURCES_DISABLED:") for v in violations))
+
+        with self.subTest(fault="CreateNamespace=true"):
+            mutated = copy.deepcopy(base)
+            mutated["spec"]["template"]["spec"]["syncPolicy"]["syncOptions"] = ["CreateNamespace=true"]
+            violations = audit_applicationset(mutated, self.nordwerk_doc["installation"])
+            self.assertTrue(any(v.startswith("W6_CREATE_NAMESPACE_FORBIDDEN:") for v in violations))
+
+        with self.subTest(fault="prune=false"):
+            mutated = copy.deepcopy(base)
+            mutated["spec"]["template"]["spec"]["syncPolicy"]["automated"]["prune"] = False
+            violations = audit_applicationset(mutated, self.nordwerk_doc["installation"])
+            self.assertTrue(any(v.startswith("APPSET_SYNC_AUTOMATED:") for v in violations))
+
+        with self.subTest(fault="allowEmpty=true"):
+            mutated = copy.deepcopy(base)
+            mutated["spec"]["template"]["spec"]["syncPolicy"]["automated"]["allowEmpty"] = True
+            violations = audit_applicationset(mutated, self.nordwerk_doc["installation"])
+            self.assertTrue(any(v.startswith("W37_ALLOW_EMPTY_FORBIDDEN:") for v in violations))
+
+        with self.subTest(fault="missing missingkey=error"):
+            mutated = copy.deepcopy(base)
+            mutated["spec"]["goTemplateOptions"] = []
+            violations = audit_applicationset(mutated, self.nordwerk_doc["installation"])
+            self.assertTrue(any(v.startswith("U11_MISSINGKEY_ERROR:") for v in violations))
 
     def test_planted_fault_missing_or_duplicate_or_clobbering_path_param_prefix_fails(self) -> None:
         base = extract_manifest_by_kind(self.nordwerk_manifests, "ApplicationSet")
@@ -1128,20 +1421,16 @@ class InstallationArgoCDChartTests(unittest.TestCase):
             mutated["spec"]["generators"][0]["matrix"]["generators"][0]["git"]["pathParamPrefix"] = "installation"
             violations = audit_applicationset(mutated, self.nordwerk_doc["installation"])
             self.assertTrue(any(v.startswith("U11_PATH_PARAM_PREFIX:") for v in violations))
-            # Also confirm Matrix evaluation itself fails when pathParamPrefix clobbers `.installation`.
             stream_path = FIXTURES_DIR / "nordwerk" / "streams" / "lagerplanung.yaml"
             stream_doc = yaml.safe_load(stream_path.read_text(encoding="utf-8"))
-            with self.assertRaises((RuntimeError, AssertionError)):
+            with self.assertRaises((KeyError, RuntimeError, AssertionError)):
                 render_generated_application(mutated, self.nordwerk_doc, stream_doc, stream_path.name)
 
     def test_planted_fault_wildcard_cluster_resources_in_host_appproject_fails(self) -> None:
         appproj = copy.deepcopy(extract_manifest_by_kind(self.nordwerk_manifests, "AppProject"))
         appproj["spec"]["clusterResourceWhitelist"].append({"group": "*", "kind": "*"})
         violations = audit_host_appproject(appproj, self.nordwerk_doc["installation"])
-        self.assertTrue(
-            any(v.startswith("W19_CLUSTER_WILDCARD:") for v in violations),
-            f"expected W19_CLUSTER_WILDCARD, got {violations}",
-        )
+        self.assertTrue(any(v.startswith("W19_CLUSTER_WILDCARD:") for v in violations))
 
     def test_planted_fault_wildcard_namespace_or_source_or_destination_fails(self) -> None:
         base = extract_manifest_by_kind(self.nordwerk_manifests, "AppProject")
