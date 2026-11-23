@@ -19,6 +19,11 @@ hostProject:
     - ClusterRole
     - ClusterRoleBinding
     - ClusterSPIFFEID
+  allowedNamespaceKinds:
+    - CalicoNetworkPolicy
+    - TLSRoute
+    - AppProject
+    - Application
   allowedNamespacePatterns:
     - stream-*
     - deploy-ctrl

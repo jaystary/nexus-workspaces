@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://schemas.workspace.example.org/v1/tombstones.schema.json",
   "title": "Workspace Layer Stream Tombstones Declaration",
-  "description": "Strict Draft 2020-12 schema for tombstones.yaml (SPEC.md sections 4.1 and 4.6). Lists every permanently retired Stream name (unique 1..35 character DNS labels; W2).",
+  "description": "Strict Draft 2020-12 schema for tombstones.yaml (SPEC.md sections 4.1 and 4.6). Lists every permanently retired Stream name (unique 1..35 character RFC 1035 labels; W2).",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -27,7 +27,7 @@
       "type": "string",
       "minLength": 1,
       "maxLength": 35,
-      "pattern": "^[a-z0-9](?:[a-z0-9-]{0,33}[a-z0-9])?$"
+      "pattern": "^[a-z](?:[a-z0-9-]{0,33}[a-z0-9])?$"
     }
   }
 }

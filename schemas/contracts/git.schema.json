@@ -138,6 +138,7 @@
         "gateSuffix",
         "branchProtectionEnforced",
         "authorIdentityExposed",
+        "checkPublisher",
         "recomputeOnPushAndBaseChange"
       ],
       "properties": {
@@ -163,6 +164,25 @@
           "type": "boolean",
           "const": true,
           "description": "Kernel fact reader verifies commit-status author/origin so unprivileged committers cannot forge <statusContext>/check."
+        },
+        "checkPublisher": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Authorized OIDC identity against which the kernel code fact reader verifies <statusContext>/check commit statuses (SPEC.md section 7.2, K6).",
+          "required": [
+            "issuer",
+            "subject"
+          ],
+          "properties": {
+            "issuer": {
+              "$ref": "#/$defs/httpsUrl"
+            },
+            "subject": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            }
+          }
         },
         "recomputeOnPushAndBaseChange": {
           "type": "boolean",
@@ -521,11 +541,32 @@
         }
       }
     },
+    "gitActor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "subject",
+        "login"
+      ],
+      "properties": {
+        "subject": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "login": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      }
+    },
     "commitSignature": {
       "type": "object",
       "additionalProperties": false,
       "required": [
         "commitSha",
+        "author",
         "verified",
         "format",
         "reason"
@@ -533,6 +574,9 @@
       "properties": {
         "commitSha": {
           "$ref": "#/$defs/gitSha"
+        },
+        "author": {
+          "$ref": "#/$defs/gitActor"
         },
         "verified": {
           "type": "boolean"
@@ -639,9 +683,11 @@
     "pullRequestFacts": {
       "type": "object",
       "additionalProperties": false,
+      "description": "Normalized adapter projection of pull-request facts read by the kernel code fact port (SPEC.md section 7.2, K6).",
       "required": [
         "repository",
         "pullRequestNumber",
+        "author",
         "baseBranch",
         "baseCommit",
         "headCommit",
@@ -658,6 +704,9 @@
         "pullRequestNumber": {
           "type": "integer",
           "minimum": 1
+        },
+        "author": {
+          "$ref": "#/$defs/gitActor"
         },
         "baseBranch": {
           "type": "string",

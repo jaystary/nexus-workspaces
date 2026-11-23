@@ -1,4 +1,4 @@
-# Invalid counter-example: tombstone entry exceeds 35-char DNS label limit
+# Invalid counter-example: tombstone entry exceeds 35-char RFC 1035 limit
 schema: workspaces/v1
 tombstones:
 - aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa

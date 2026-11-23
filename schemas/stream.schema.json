@@ -34,7 +34,7 @@
       "properties": {
         "name": {
           "$ref": "#/$defs/streamName",
-          "description": "Stream name (DNS label, 1 to 35 characters so kube-dns-x-kube-system-x-vc-<name> fits in 63 chars and vc-<name> fits StatefulSet hash limits)."
+          "description": "Stream name (RFC 1035 label, 1 to 35 characters starting with [a-z] so kube-dns-x-kube-system-x-vc-<name> fits in 63 chars, vc-<name> fits StatefulSet hash limits, and <stream>-<service> is a valid Kubernetes Service name)."
         },
         "lifecycle": {
           "type": "string",
@@ -77,7 +77,8 @@
         },
         "modelTokensPerDay": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "maximum": 9007199254740991
         },
         "delivery": {
           "type": "object",
@@ -172,13 +173,13 @@
       "type": "string",
       "minLength": 1,
       "maxLength": 35,
-      "pattern": "^[a-z0-9](?:[a-z0-9-]{0,33}[a-z0-9])?$"
+      "pattern": "^[a-z](?:[a-z0-9-]{0,33}[a-z0-9])?$"
     },
     "offerServiceName": {
       "type": "string",
       "minLength": 1,
       "maxLength": 57,
-      "pattern": "^[a-z0-9](?:[a-z0-9-]{0,55}[a-z0-9])?$"
+      "pattern": "^[a-z](?:[a-z0-9-]{0,55}[a-z0-9])?$"
     },
     "portNumber": {
       "type": "integer",

@@ -13,6 +13,7 @@ from typing import Any
 import unittest
 
 import jsonschema
+from jsonschema import Draft202012Validator, ValidationError, validators
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -33,14 +34,98 @@ EXPECTED_SCHEMAS: frozenset[str] = frozenset(
     }
 )
 
-W7_FORBIDDEN_RE = re.compile(
-    r"(?<![a-z0-9])(?:nordwerk|suedlicht|lagerplanung|versand|abrechnung|werkstatt|pruefstand|"
-    r"harbor-ops|beacon-lab|compass-dr|lantern-dev|anchor-old)(?![a-z0-9])",
+# Lookarounds and numeric backreferences are forbidden so patterns stay portable across validators.
+UNPORTABLE_REGEX_RE = re.compile(r"\(\?[=!<]|\\[1-9]")
+
+# W21: declarations hold no Task budget and no price.
+W21_FORBIDDEN_KEY_RE = re.compile(
+    r"(?:budget|price|cost|currency|usd|eur|billing|rate)",
     re.IGNORECASE,
 )
 
-# Lookarounds and numeric backreferences are forbidden so patterns stay portable across validators.
-UNPORTABLE_REGEX_RE = re.compile(r"\(\?[=!<]|\\[1-9]")
+
+def _ecma262_pattern_to_python(pattern: str) -> re.Pattern[str]:
+    """Compiles an ECMA-262 (non-multiline) regex so `^`/`$` do not match before a trailing `\\n`."""
+    out: list[str] = []
+    in_char_class = False
+    escaped = False
+    for ch in pattern:
+        if escaped:
+            out.append("\\" + ch)
+            escaped = False
+            continue
+        if ch == "\\":
+            escaped = True
+            continue
+        if in_char_class:
+            if ch == "]":
+                in_char_class = False
+            out.append(ch)
+            continue
+        if ch == "[":
+            in_char_class = True
+            out.append(ch)
+        elif ch == "^":
+            out.append(r"\A")
+        elif ch == "$":
+            out.append(r"\Z")
+        else:
+            out.append(ch)
+    if escaped:
+        out.append("\\")
+    return re.compile("".join(out))
+
+
+def _ecma262_pattern(validator: Any, patrn: str, instance: Any, schema: Any) -> Any:
+    if not validator.is_type(instance, "string"):
+        return
+    if not _ecma262_pattern_to_python(patrn).search(instance):
+        yield ValidationError(f"{instance!r} does not match {patrn!r}")
+
+
+def _ecma262_pattern_properties(
+    validator: Any, pattern_properties: dict[str, Any], instance: Any, schema: Any
+) -> Any:
+    if not validator.is_type(instance, "object"):
+        return
+    for pattern, subschema in pattern_properties.items():
+        compiled = _ecma262_pattern_to_python(pattern)
+        for k, v in instance.items():
+            if compiled.search(k):
+                yield from validator.descend(v, subschema, path=k, schema_path=pattern)
+
+
+def _ecma262_additional_properties(
+    validator: Any, aP: Any, instance: Any, schema: Any
+) -> Any:
+    if not validator.is_type(instance, "object"):
+        return
+    properties = schema.get("properties", {})
+    pattern_properties = schema.get("patternProperties", {})
+    compiled_patterns = [_ecma262_pattern_to_python(p) for p in pattern_properties]
+    extras = set()
+    for k in instance:
+        if k in properties:
+            continue
+        if any(p.search(k) for p in compiled_patterns):
+            continue
+        extras.add(k)
+    if validator.is_type(aP, "object"):
+        for extra in extras:
+            yield from validator.descend(instance[extra], aP, path=extra)
+    elif not aP and extras:
+        ordered = ", ".join(repr(e) for e in sorted(extras))
+        yield ValidationError(f"Additional properties are not allowed ({ordered} was unexpected)")
+
+
+Ecma262Draft202012Validator = validators.extend(
+    Draft202012Validator,
+    validators={
+        "pattern": _ecma262_pattern,
+        "patternProperties": _ecma262_pattern_properties,
+        "additionalProperties": _ecma262_additional_properties,
+    },
+)
 
 
 def load_json(path: Path) -> dict[str, Any]:
@@ -83,7 +168,7 @@ def find_object_nodes_without_additional_properties_false(
             or "properties" in node
             or "patternProperties" in node
         )
-        # Only skip pure if/then/else condition fragments that constrain sibling properties of a closed parent.
+        # Only skip pure if/then/else condition fragments constraining sibling properties of a closed parent.
         is_condition_fragment = (
             node.get("type") is None
             and path.endswith((".if", ".then", ".else"))
@@ -95,14 +180,16 @@ def find_object_nodes_without_additional_properties_false(
                 missing.append(path)
 
         for key, value in node.items():
-            if key in {"properties", "patternProperties", "$defs"} and isinstance(value, dict):
+            if key in {"properties", "patternProperties", "$defs", "dependentSchemas"} and isinstance(
+                value, dict
+            ):
                 for sub_key, sub_val in value.items():
                     missing.extend(
                         find_object_nodes_without_additional_properties_false(
                             sub_val, f"{path}.{key}.{sub_key}"
                         )
                     )
-            elif key in {"allOf", "anyOf", "oneOf"} and isinstance(value, list):
+            elif key in {"allOf", "anyOf", "oneOf", "prefixItems"} and isinstance(value, list):
                 for idx, item in enumerate(value):
                     missing.extend(
                         find_object_nodes_without_additional_properties_false(
@@ -115,21 +202,28 @@ def find_object_nodes_without_additional_properties_false(
                         value, f"{path}.{key}"
                     )
                 )
+            elif key == "additionalProperties" and isinstance(value, dict):
+                missing.extend(
+                    find_object_nodes_without_additional_properties_false(
+                        value, f"{path}.additionalProperties"
+                    )
+                )
     return missing
 
 
-def collect_object_node_paths(node: Any, path: tuple[Any, ...] = ()) -> list[tuple[Any, ...]]:
-    """Returns mutation paths to every dict node explicitly setting `additionalProperties: false`."""
-    found: list[tuple[Any, ...]] = []
+def collect_property_names(node: Any) -> set[str]:
+    """Collects every declared property key in a JSON Schema."""
+    names: set[str] = set()
     if isinstance(node, dict):
-        if node.get("additionalProperties") is False:
-            found.append(path)
-        for key, value in node.items():
-            found.extend(collect_object_node_paths(value, path + (key,)))
+        props = node.get("properties")
+        if isinstance(props, dict):
+            names.update(props.keys())
+        for val in node.values():
+            names.update(collect_property_names(val))
     elif isinstance(node, list):
-        for idx, value in enumerate(node):
-            found.extend(collect_object_node_paths(value, path + (idx,)))
-    return found
+        for item in node:
+            names.update(collect_property_names(item))
+    return names
 
 
 def strip_all_additional_properties_false(node: Any) -> Any:
@@ -171,7 +265,7 @@ def iter_regex_patterns(node: Any, path: str = "$") -> list[tuple[str, str]]:
 
 
 def extract_vocabulary(fixture_dir: Path) -> set[str]:
-    """Extracts invented installation, Factory, Stream, service, and provider names."""
+    """Extracts invented installation, Factory, Stream, service, tombstone, and provider names."""
     vocab: set[str] = set()
     inst = load_yaml(fixture_dir / "installation.yaml")["installation"]
     vocab.update(
@@ -251,32 +345,533 @@ def extract_vocabulary(fixture_dir: Path) -> set[str]:
     return vocab
 
 
+# Every invalid counter-example fixture is mapped to:
+#   relative_path_under_fixtures_invalid -> (schema_rel, expected_keywords_set, expected_instance_path)
+INVALID_FIXTURE_EXPECTATIONS: dict[str, tuple[str, set[str], tuple[Any, ...]]] = {
+    # installation (28)
+    "installation/extra-top-level-property.yaml": (
+        "installation.schema.json",
+        {"additionalProperties"},
+        (),
+    ),
+    "installation/extra-installation-property.yaml": (
+        "installation.schema.json",
+        {"additionalProperties"},
+        ("installation",),
+    ),
+    "installation/task-budget-field.yaml": (
+        "installation.schema.json",
+        {"additionalProperties"},
+        ("installation",),
+    ),
+    "installation/price-field-in-usage-kinds.yaml": (
+        "installation.schema.json",
+        {"additionalProperties"},
+        ("installation", "core", "usageKinds", "cpu"),
+    ),
+    "installation/bad-schema-version.yaml": (
+        "installation.schema.json",
+        {"const"},
+        ("schema",),
+    ),
+    "installation/factory-name-31-chars.yaml": (
+        "installation.schema.json",
+        {"maxLength", "pattern"},
+        ("installation", "factory"),
+    ),
+    "installation/identity-both-incluster-and-cidrs.yaml": (
+        "installation.schema.json",
+        {"oneOf"},
+        ("installation", "identity"),
+    ),
+    "installation/identity-neither-incluster-nor-cidrs.yaml": (
+        "installation.schema.json",
+        {"oneOf"},
+        ("installation", "identity"),
+    ),
+    "installation/identity-service-without-podselector.yaml": (
+        "installation.schema.json",
+        {"oneOf"},
+        ("installation", "identity"),
+    ),
+    "installation/identity-missing-group-scheme-placeholder.yaml": (
+        "installation.schema.json",
+        {"pattern"},
+        ("installation", "identity", "groupScheme"),
+    ),
+    "installation/host-cidrs-mode-empty-cidrs.yaml": (
+        "installation.schema.json",
+        {"minItems"},
+        ("installation", "host", "apiServerCidrs"),
+    ),
+    "installation/host-cidrs-mode-missing-cidrs.yaml": (
+        "installation.schema.json",
+        {"required"},
+        ("installation", "host"),
+    ),
+    "installation/host-cnientity-with-cidrs.yaml": (
+        "installation.schema.json",
+        {"maxItems"},
+        ("installation", "host", "apiServerCidrs"),
+    ),
+    "installation/host-missing-cni-policy-kind.yaml": (
+        "installation.schema.json",
+        {"required"},
+        ("installation", "host"),
+    ),
+    "installation/bad-image-digest.yaml": (
+        "installation.schema.json",
+        {"minLength", "pattern"},
+        ("installation", "rings", "0", "images", "vcluster"),
+    ),
+    "installation/bad-chart-ref-no-digest.yaml": (
+        "installation.schema.json",
+        {"minLength", "pattern"},
+        ("installation", "rings", "0", "vclusterChart"),
+    ),
+    "installation/bad-chart-ref-no-version.yaml": (
+        "installation.schema.json",
+        {"pattern"},
+        ("installation", "rings", "0", "vclusterChart"),
+    ),
+    "installation/missing-coredns-image.yaml": (
+        "installation.schema.json",
+        {"required"},
+        ("installation", "rings", "0", "images"),
+    ),
+    "installation/invalid-ring-key.yaml": (
+        "installation.schema.json",
+        {"additionalProperties"},
+        ("installation", "rings"),
+    ),
+    "installation/empty-pod-selector.yaml": (
+        "installation.schema.json",
+        {"minProperties"},
+        ("installation", "core", "kernel", "podSelector"),
+    ),
+    "installation/core-service-leading-digit.yaml": (
+        "installation.schema.json",
+        {"pattern"},
+        ("installation", "core", "kernel", "service"),
+    ),
+    "installation/invalid-provisioner.yaml": (
+        "installation.schema.json",
+        {"const"},
+        ("installation", "pools", "own", "provisioner"),
+    ),
+    "installation/negative-model-tokens.yaml": (
+        "installation.schema.json",
+        {"minimum"},
+        ("installation", "modelTokensPerDay"),
+    ),
+    "installation/zero-snapshot-interval.yaml": (
+        "installation.schema.json",
+        {"minimum"},
+        ("installation", "snapshots", "everyHours"),
+    ),
+    "installation/bad-cidr.yaml": (
+        "installation.schema.json",
+        {"oneOf"},
+        ("installation", "host", "apiServerCidrs", 0),
+    ),
+    "installation/bad-spiffe-id.yaml": (
+        "installation.schema.json",
+        {"pattern"},
+        ("installation", "core", "kernelSpiffeId"),
+    ),
+    "installation/declassification-stream-36-chars.yaml": (
+        "installation.schema.json",
+        {"maxLength", "pattern"},
+        ("installation", "declassifications", 0, "stream"),
+    ),
+    "installation/entry-domain-over-214-chars.yaml": (
+        "installation.schema.json",
+        {"maxLength"},
+        ("installation", "entry", "domain"),
+    ),
+    # stream (31)
+    "stream/extra-top-level-property.yaml": (
+        "stream.schema.json",
+        {"additionalProperties"},
+        (),
+    ),
+    "stream/extra-stream-property.yaml": (
+        "stream.schema.json",
+        {"additionalProperties"},
+        ("stream",),
+    ),
+    "stream/stream-factory-field.yaml": (
+        "stream.schema.json",
+        {"additionalProperties"},
+        ("stream",),
+    ),
+    "stream/task-budget-field.yaml": (
+        "stream.schema.json",
+        {"additionalProperties"},
+        ("stream",),
+    ),
+    "stream/price-field.yaml": (
+        "stream.schema.json",
+        {"additionalProperties"},
+        ("stream",),
+    ),
+    "stream/name-36-chars.yaml": (
+        "stream.schema.json",
+        {"maxLength", "pattern"},
+        ("stream", "name"),
+    ),
+    "stream/name-leading-digit.yaml": (
+        "stream.schema.json",
+        {"pattern"},
+        ("stream", "name"),
+    ),
+    "stream/name-leading-hyphen.yaml": (
+        "stream.schema.json",
+        {"pattern"},
+        ("stream", "name"),
+    ),
+    "stream/name-trailing-hyphen.yaml": (
+        "stream.schema.json",
+        {"pattern"},
+        ("stream", "name"),
+    ),
+    "stream/name-empty.yaml": (
+        "stream.schema.json",
+        {"minLength", "pattern"},
+        ("stream", "name"),
+    ),
+    "stream/name-trailing-newline.yaml": (
+        "stream.schema.json",
+        {"pattern"},
+        ("stream", "name"),
+    ),
+    "stream/name-uppercase.yaml": (
+        "stream.schema.json",
+        {"pattern"},
+        ("stream", "name"),
+    ),
+    "stream/offer-service-58-chars.yaml": (
+        "stream.schema.json",
+        {"maxLength", "pattern"},
+        ("stream", "offers", 0, "service"),
+    ),
+    "stream/offer-service-leading-digit.yaml": (
+        "stream.schema.json",
+        {"pattern"},
+        ("stream", "offers", 0, "service"),
+    ),
+    "stream/offer-port-zero.yaml": (
+        "stream.schema.json",
+        {"minimum"},
+        ("stream", "offers", 0, "port"),
+    ),
+    "stream/offer-port-out-of-range.yaml": (
+        "stream.schema.json",
+        {"maximum"},
+        ("stream", "offers", 0, "port"),
+    ),
+    "stream/bad-output-data-class.yaml": (
+        "stream.schema.json",
+        {"pattern"},
+        ("stream", "offers", 0, "outputDataClass"),
+    ),
+    "stream/reach-stream-36-chars.yaml": (
+        "stream.schema.json",
+        {"maxLength", "pattern"},
+        ("stream", "reaches", 0, "stream"),
+    ),
+    "stream/reach-service-58-chars.yaml": (
+        "stream.schema.json",
+        {"maxLength", "pattern"},
+        ("stream", "reaches", 0, "service"),
+    ),
+    "stream/invalid-lifecycle.yaml": (
+        "stream.schema.json",
+        {"enum"},
+        ("stream", "lifecycle"),
+    ),
+    "stream/invalid-access.yaml": (
+        "stream.schema.json",
+        {"enum"},
+        ("stream", "access"),
+    ),
+    "stream/invalid-pool.yaml": (
+        "stream.schema.json",
+        {"enum"},
+        ("stream", "pool"),
+    ),
+    "stream/invalid-runtime.yaml": (
+        "stream.schema.json",
+        {"enum"},
+        ("stream", "runtime"),
+    ),
+    "stream/bad-schema-version.yaml": (
+        "stream.schema.json",
+        {"const"},
+        ("schema",),
+    ),
+    "stream/negative-model-tokens.yaml": (
+        "stream.schema.json",
+        {"minimum"},
+        ("stream", "modelTokensPerDay"),
+    ),
+    "stream/delivery-path-traversal.yaml": (
+        "stream.schema.json",
+        {"pattern"},
+        ("stream", "delivery", "path"),
+    ),
+    "stream/uses-kernel-string.yaml": (
+        "stream.schema.json",
+        {"type"},
+        ("stream", "usesKernel"),
+    ),
+    "stream/negative-ring.yaml": (
+        "stream.schema.json",
+        {"minimum"},
+        ("stream", "ring"),
+    ),
+    "stream/missing-offers.yaml": (
+        "stream.schema.json",
+        {"required"},
+        ("stream",),
+    ),
+    "stream/missing-reaches.yaml": (
+        "stream.schema.json",
+        {"required"},
+        ("stream",),
+    ),
+    "stream/missing-ring.yaml": (
+        "stream.schema.json",
+        {"required"},
+        ("stream",),
+    ),
+    # tombstones (6)
+    "tombstones/extra-property.yaml": (
+        "tombstones.schema.json",
+        {"additionalProperties"},
+        (),
+    ),
+    "tombstones/duplicate-tombstones.yaml": (
+        "tombstones.schema.json",
+        {"uniqueItems"},
+        ("tombstones",),
+    ),
+    "tombstones/name-36-chars.yaml": (
+        "tombstones.schema.json",
+        {"maxLength", "pattern"},
+        ("tombstones", 0),
+    ),
+    "tombstones/name-leading-digit.yaml": (
+        "tombstones.schema.json",
+        {"pattern"},
+        ("tombstones", 0),
+    ),
+    "tombstones/invalid-dns-label.yaml": (
+        "tombstones.schema.json",
+        {"pattern"},
+        ("tombstones", 0),
+    ),
+    "tombstones/bad-schema-version.yaml": (
+        "tombstones.schema.json",
+        {"const"},
+        ("schema",),
+    ),
+    # contracts (21)
+    "contracts/identity-static-secret-allowed.yaml": (
+        "contracts/identity.schema.json",
+        {"const"},
+        ("workloadClientAssertion", "staticClientSecretAllowed"),
+    ),
+    "contracts/identity-extra-property.yaml": (
+        "contracts/identity.schema.json",
+        {"additionalProperties"},
+        (),
+    ),
+    "contracts/identity-shared-audience.yaml": (
+        "contracts/identity.schema.json",
+        {"const"},
+        ("humanTokens", "separateAudienceTokens"),
+    ),
+    "contracts/identity-token-ttl-over-900.yaml": (
+        "contracts/identity.schema.json",
+        {"maximum"},
+        ("humanTokens", "maxLifetimeSeconds"),
+    ),
+    "contracts/identity-private-jwk-parameter.yaml": (
+        "contracts/identity.schema.json",
+        {"oneOf"},
+        ("samplePayloads", "publicJwks", "keys", 0),
+    ),
+    "contracts/git-static-token-allowed.yaml": (
+        "contracts/git.schema.json",
+        {"const"},
+        ("auth", "staticTokenAllowed"),
+    ),
+    "contracts/git-http-remote.yaml": (
+        "contracts/git.schema.json",
+        {"const"},
+        ("remoteScheme",),
+    ),
+    "contracts/git-extra-property.yaml": (
+        "contracts/git.schema.json",
+        {"additionalProperties"},
+        (),
+    ),
+    "contracts/git-rotation-over-90-days.yaml": (
+        "contracts/git.schema.json",
+        {"maximum"},
+        ("webhook", "secretRotationDays"),
+    ),
+    "contracts/git-dual-secret-disabled.yaml": (
+        "contracts/git.schema.json",
+        {"const"},
+        ("webhook", "dualSecretOverlapSupported"),
+    ),
+    "contracts/git-webhook-not-trigger-only.yaml": (
+        "contracts/git.schema.json",
+        {"const"},
+        ("webhook", "triggerOnlyReadFromGit"),
+    ),
+    "contracts/git-branch-protection-disabled.yaml": (
+        "contracts/git.schema.json",
+        {"const"},
+        ("commitStatus", "branchProtectionEnforced"),
+    ),
+    "contracts/git-missing-check-publisher.yaml": (
+        "contracts/git.schema.json",
+        {"required"},
+        ("commitStatus",),
+    ),
+    "contracts/git-status-missing-author.yaml": (
+        "contracts/git.schema.json",
+        {"required"},
+        ("samplePayloads", "commitStatusRead"),
+    ),
+    "contracts/git-pr-facts-missing-author.yaml": (
+        "contracts/git.schema.json",
+        {"required"},
+        ("samplePayloads", "pullRequestFacts"),
+    ),
+    "contracts/delivery-cascading-finalizer.yaml": (
+        "contracts/delivery.schema.json",
+        {"const"},
+        ("deletionSafety", "cascadingFinalizerAbsent"),
+    ),
+    "contracts/delivery-preserve-resources-false.yaml": (
+        "contracts/delivery.schema.json",
+        {"const"},
+        ("deletionSafety", "preserveResourcesOnApplicationDeletion"),
+    ),
+    "contracts/delivery-extra-property.yaml": (
+        "contracts/delivery.schema.json",
+        {"additionalProperties"},
+        (),
+    ),
+    "contracts/registry-tag-only-pull.yaml": (
+        "contracts/registry.schema.json",
+        {"const"},
+        ("pullPolicy", "mutableTagOnlyPullAllowed"),
+    ),
+    "contracts/registry-stream-reachable.yaml": (
+        "contracts/registry.schema.json",
+        {"const"},
+        ("pullPolicy", "reachableFromStreamWorkloads"),
+    ),
+    "contracts/registry-extra-property.yaml": (
+        "contracts/registry.schema.json",
+        {"additionalProperties"},
+        (),
+    ),
+}
+
+
 class SchemaSuiteTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.schemas: dict[str, dict[str, Any]] = {}
-        cls.validators: dict[str, jsonschema.Draft202012Validator] = {}
+        cls.validators: dict[str, Any] = {}
         for rel in sorted(EXPECTED_SCHEMAS):
             schema = load_json(SCHEMAS_DIR / rel)
             cls.schemas[rel] = schema
-            cls.validators[rel] = jsonschema.Draft202012Validator(schema)
+            cls.validators[rel] = Ecma262Draft202012Validator(schema)
 
-    def _validate_def(self, schema_rel: str, def_name: str, payload: Any) -> list[str]:
+    def _validate_def(self, schema_rel: str, def_name: str, payload: Any) -> list[Any]:
         base = self.schemas[schema_rel]
         subschema = {
             "$schema": DRAFT_2020_12_URI,
             "$defs": base["$defs"],
             "$ref": f"#/$defs/{def_name}",
         }
-        validator = jsonschema.Draft202012Validator(subschema)
-        return [err.message for err in validator.iter_errors(payload)]
+        validator = Ecma262Draft202012Validator(subschema)
+        return list(validator.iter_errors(payload))
 
-    def test_all_schemas_present_and_meta_valid(self) -> None:
+    def _assert_contracts_align_with_installation(
+        self, inst: dict[str, Any], contracts_dir: Path
+    ) -> None:
+        id_c = load_yaml(contracts_dir / "identity.yaml")
+        self.assertEqual(id_c["discovery"]["issuer"], inst["identity"]["issuer"])
+        self.assertEqual(id_c["adminJwksApi"]["baseUrl"], inst["identity"]["adminUrl"])
+        self.assertEqual(
+            id_c["workloadClientAssertion"]["tokenProxyPath"],
+            inst["identity"]["tokenProxyPath"],
+        )
+        self.assertEqual(id_c["humanTokens"]["workspace"]["groupClaim"], inst["identity"]["groupClaim"])
+        self.assertEqual(
+            id_c["humanTokens"]["workspace"]["groupScheme"], inst["identity"]["groupScheme"]
+        )
+        self.assertEqual(id_c["humanTokens"]["kernel"]["audience"], inst["core"]["kernelAudience"])
+
+        git_c = load_yaml(contracts_dir / "git.yaml")
+        self.assertEqual(git_c["apiUrl"], inst["git"]["apiUrl"])
+        self.assertEqual(git_c["declarationRepo"], inst["git"]["declarationRepo"])
+        self.assertEqual(git_c["provider"], inst["git"]["provider"])
+        self.assertEqual(git_c["commitStatus"]["statusContext"], inst["git"]["statusContext"])
+        self.assertEqual(git_c["commitStatus"]["checkPublisher"]["issuer"], inst["identity"]["issuer"])
+        self.assertEqual(
+            git_c["commitStatus"]["checkPublisher"]["subject"],
+            inst["controller"]["identityClientId"],
+        )
+        if "samplePayloads" in git_c:
+            status_author = git_c["samplePayloads"]["commitStatusRead"]["author"]
+            self.assertEqual(status_author["issuer"], git_c["commitStatus"]["checkPublisher"]["issuer"])
+            self.assertEqual(
+                status_author["subject"], git_c["commitStatus"]["checkPublisher"]["subject"]
+            )
+            pr_facts = git_c["samplePayloads"]["pullRequestFacts"]
+            for approval in pr_facts["approvals"]:
+                self.assertNotEqual(
+                    approval["subject"],
+                    pr_facts["author"]["subject"],
+                    "Sample PR approval must come from someone other than the PR author",
+                )
+
+        del_c = load_yaml(contracts_dir / "delivery.yaml")
+        self.assertEqual(del_c["clusterRegistration"]["namespace"], inst["delivery"]["namespace"])
+        self.assertIn(inst["host"]["cniPolicyKind"], del_c["hostProject"]["allowedNamespaceKinds"])
+
+        reg_c = load_yaml(contracts_dir / "registry.yaml")
+        self.assertEqual(reg_c["url"], inst["registry"]["url"])
+
+    def test_all_schemas_present_meta_valid_and_universal_w7_w21(self) -> None:
         discovered = {
             path.relative_to(SCHEMAS_DIR).as_posix()
             for path in SCHEMAS_DIR.rglob("*.schema.json")
         }
         self.assertEqual(discovered, EXPECTED_SCHEMAS)
+
+        # Build W7 forbidden vocabulary dynamically from both fixture sets (including tombstones).
+        fixture_names: set[str] = set()
+        for set_name in ("nordwerk", "suedlicht"):
+            base = FIXTURES_DIR / set_name
+            inst = load_yaml(base / "installation.yaml")["installation"]
+            fixture_names.update({inst["name"], inst["factory"]})
+            fixture_names.update(load_yaml(base / "tombstones.yaml")["tombstones"])
+            for sp in (base / "streams").glob("*.yaml"):
+                fixture_names.add(load_yaml(sp)["stream"]["name"])
+        w7_dynamic_re = re.compile(
+            r"(?<![a-z0-9])(?:" + "|".join(re.escape(n) for n in sorted(fixture_names)) + r")(?![a-z0-9])",
+            re.IGNORECASE,
+        )
 
         for rel, schema in self.schemas.items():
             with self.subTest(schema=rel):
@@ -284,8 +879,8 @@ class SchemaSuiteTest(unittest.TestCase):
                 jsonschema.Draft202012Validator.check_schema(schema)
                 raw = (SCHEMAS_DIR / rel).read_text(encoding="utf-8")
                 self.assertIsNone(
-                    W7_FORBIDDEN_RE.search(raw),
-                    f"{rel} must not contain installation/Factory/Stream names (W7)",
+                    w7_dynamic_re.search(raw),
+                    f"{rel} must not contain installation/Factory/Stream/tombstone names (W7)",
                 )
                 for ptr, pat in iter_regex_patterns(schema):
                     self.assertIsNone(
@@ -293,6 +888,36 @@ class SchemaSuiteTest(unittest.TestCase):
                         f"{rel} {ptr} uses non-portable regex feature: {pat}",
                     )
                     re.compile(pat)
+
+        # W21: scan every property name in the three declaration schemas for budget/price terms.
+        for decl_schema in ("installation.schema.json", "stream.schema.json", "tombstones.schema.json"):
+            for prop_name in collect_property_names(self.schemas[decl_schema]):
+                self.assertIsNone(
+                    W21_FORBIDDEN_KEY_RE.search(prop_name),
+                    f"{decl_schema} declares forbidden budget/price property `{prop_name}` (W21)",
+                )
+
+    def test_shared_defs_are_identical_across_schemas(self) -> None:
+        defs_by_name: dict[str, dict[str, Any]] = {}
+        for rel, schema in sorted(self.schemas.items()):
+            for def_name, def_body in schema.get("$defs", {}).items():
+                defs_by_name.setdefault(def_name, {})[rel] = def_body
+
+        shared_count = 0
+        for def_name, occurrences in sorted(defs_by_name.items()):
+            if len(occurrences) < 2:
+                continue
+            shared_count += 1
+            items = list(occurrences.items())
+            ref_schema, ref_body = items[0]
+            for other_schema, other_body in items[1:]:
+                with self.subTest(def_name=def_name, a=ref_schema, b=other_schema):
+                    self.assertEqual(
+                        ref_body,
+                        other_body,
+                        f"Shared $defs.{def_name} drifted between {ref_schema} and {other_schema}",
+                    )
+        self.assertGreaterEqual(shared_count, 8)
 
     def test_all_object_schemas_enforce_additional_properties_false(self) -> None:
         for rel, schema in self.schemas.items():
@@ -358,6 +983,8 @@ class SchemaSuiteTest(unittest.TestCase):
                 errors = list(self.validators[schema_rel].iter_errors(c_doc))
                 self.assertEqual(errors, [], f"{c_path} failed: {errors}")
 
+            self._assert_contracts_align_with_installation(inst, base / "contracts")
+
         self.assertEqual(lifecycles_seen, {"active", "draining", "sleeping", "detached"})
         self.assertEqual(access_seen, {"gitops", "admin"})
         self.assertEqual(pools_seen, {"shared", "own"})
@@ -370,13 +997,13 @@ class SchemaSuiteTest(unittest.TestCase):
         self.assertEqual(host_egress_modes_seen, {"cniEntity", "cidrs"})
         self.assertEqual(rewrite_hosts_seen, {True, False})
 
-    def test_exact_boundary_lengths_accepted(self) -> None:
+    def test_exact_boundary_lengths_and_quantities_accepted(self) -> None:
         base_stream = load_yaml(FIXTURES_DIR / "nordwerk" / "streams" / "lagerplanung.yaml")
         boundary_stream = copy.deepcopy(base_stream)
-        boundary_stream["stream"]["name"] = "a" + "b" * 33 + "c"  # exactly 35 chars
-        boundary_stream["stream"]["offers"][0]["service"] = "s" + "t" * 55 + "u"  # exactly 57 chars
-        boundary_stream["stream"]["reaches"][0]["stream"] = "x" + "y" * 33 + "z"  # exactly 35 chars
-        boundary_stream["stream"]["reaches"][0]["service"] = "p" + "q" * 55 + "r"  # exactly 57 chars
+        boundary_stream["stream"]["name"] = "a" + "b" * 33 + "9"  # exactly 35 chars, RFC 1035
+        boundary_stream["stream"]["offers"][0]["service"] = "s" + "t" * 55 + "0"  # exactly 57 chars
+        boundary_stream["stream"]["reaches"][0]["stream"] = "x" + "y" * 33 + "1"  # exactly 35 chars
+        boundary_stream["stream"]["reaches"][0]["service"] = "p" + "q" * 55 + "2"  # exactly 57 chars
         self.assertEqual(
             list(self.validators["stream.schema.json"].iter_errors(boundary_stream)),
             [],
@@ -384,7 +1011,7 @@ class SchemaSuiteTest(unittest.TestCase):
 
         boundary_tombstones = {
             "schema": "workspaces/v1",
-            "tombstones": ["a" + "b" * 33 + "c"],
+            "tombstones": ["a" + "b" * 33 + "9"],
         }
         self.assertEqual(
             list(self.validators["tombstones.schema.json"].iter_errors(boundary_tombstones)),
@@ -397,9 +1024,18 @@ class SchemaSuiteTest(unittest.TestCase):
             [],
         )
 
+        # Trailing newline in tombstones must be rejected even alongside clean name (ECMA-262).
+        newline_tombstones = {"schema": "workspaces/v1", "tombstones": ["abc\n", "abc"]}
+        newline_errors = list(self.validators["tombstones.schema.json"].iter_errors(newline_tombstones))
+        self.assertEqual(
+            [(e.validator, tuple(e.absolute_path)) for e in newline_errors],
+            [("pattern", ("tombstones", 0))],
+        )
+
         base_inst = load_yaml(FIXTURES_DIR / "nordwerk" / "installation.yaml")
         boundary_inst = copy.deepcopy(base_inst)
         boundary_inst["installation"]["factory"] = "f" + "a" * 28 + "z"  # exactly 30 chars
+        boundary_inst["installation"]["sizes"]["small"]["controlPlane"]["cpu"] = "0.50"
         self.assertEqual(
             list(self.validators["installation.schema.json"].iter_errors(boundary_inst)),
             [],
@@ -417,37 +1053,39 @@ class SchemaSuiteTest(unittest.TestCase):
             f"nordwerk and suedlicht fixture vocabularies must be completely disjoint (W7): {sorted(overlap)}",
         )
 
-    def test_all_invalid_counter_example_fixtures_rejected(self) -> None:
+    def test_all_invalid_counter_example_fixtures_rejected_for_exact_reason(self) -> None:
         inv_root = FIXTURES_DIR / "invalid"
-        all_invalid = sorted(inv_root.rglob("*.yaml"))
-        self.assertGreaterEqual(len(all_invalid), 60)
+        discovered = {p.relative_to(inv_root).as_posix() for p in inv_root.rglob("*.yaml")}
+        expected = set(INVALID_FIXTURE_EXPECTATIONS.keys())
+        self.assertEqual(
+            discovered,
+            expected,
+            f"Mismatch between fixtures/invalid/ files and INVALID_FIXTURE_EXPECTATIONS: "
+            f"unmapped={sorted(discovered - expected)}, missing={sorted(expected - discovered)}",
+        )
 
-        checked = 0
-        for path in all_invalid:
-            rel = path.relative_to(inv_root)
-            category = rel.parts[0]
-            if category == "installation":
-                schema_rel = "installation.schema.json"
-            elif category == "stream":
-                schema_rel = "stream.schema.json"
-            elif category == "tombstones":
-                schema_rel = "tombstones.schema.json"
-            elif category == "contracts":
-                prefix = path.name.split("-", 1)[0]
-                schema_rel = f"contracts/{prefix}.schema.json"
-            else:
-                self.fail(f"Unexpected invalid fixture category: {rel}")
-
-            doc = load_yaml(path)
+        for rel_str, (schema_rel, exp_keywords, exp_path) in sorted(
+            INVALID_FIXTURE_EXPECTATIONS.items()
+        ):
+            doc = load_yaml(inv_root / rel_str)
             errors = list(self.validators[schema_rel].iter_errors(doc))
-            with self.subTest(fixture=rel.as_posix(), schema=schema_rel):
+            with self.subTest(fixture=rel_str, schema=schema_rel):
                 self.assertTrue(
                     errors,
-                    f"Invalid fixture {rel} was unexpectedly accepted by {schema_rel}",
+                    f"Invalid fixture {rel_str} was unexpectedly accepted by {schema_rel}",
                 )
-            checked += 1
-
-        self.assertEqual(checked, len(all_invalid))
+                actual_paths = {tuple(e.absolute_path) for e in errors}
+                actual_keywords = {e.validator for e in errors}
+                self.assertEqual(
+                    actual_paths,
+                    {exp_path},
+                    f"{rel_str} failed at unexpected path(s): {[(e.validator, tuple(e.absolute_path), e.message) for e in errors]}",
+                )
+                self.assertEqual(
+                    actual_keywords,
+                    exp_keywords,
+                    f"{rel_str} failed with unexpected keyword(s): {[(e.validator, tuple(e.absolute_path), e.message) for e in errors]}",
+                )
 
     def test_zentrale_swap_leaves_streams_tombstones_and_schemas_untouched_w18(self) -> None:
         orig_dir = FIXTURES_DIR / "nordwerk"
@@ -472,21 +1110,38 @@ class SchemaSuiteTest(unittest.TestCase):
             self.assertEqual(list(self.validators[schema_rel].iter_errors(swap_c)), [])
             self.assertNotEqual(orig_c["provider"], swap_c["provider"])
 
+        self._assert_contracts_align_with_installation(
+            orig_inst["installation"], orig_dir / "contracts"
+        )
+        self._assert_contracts_align_with_installation(
+            swap_inst["installation"], swap_dir / "contracts"
+        )
+
         for unchanged_key in (
             "name",
             "factory",
+            "modelTokensPerDay",
+            "capacity",
             "core",
+            "entry",
+            "storage",
             "sizes",
             "pools",
             "runtimes",
             "dataClasses",
             "hostedModelClearance",
             "declassifications",
+            "snapshots",
             "labelPrefix",
         ):
             self.assertEqual(
                 orig_inst["installation"][unchanged_key],
                 swap_inst["installation"][unchanged_key],
+            )
+        for host_key in ("apiServerEgress", "cniPolicyKind", "dns"):
+            self.assertEqual(
+                orig_inst["installation"]["host"][host_key],
+                swap_inst["installation"]["host"][host_key],
             )
 
         tomb_doc = load_yaml(orig_dir / "tombstones.yaml")
@@ -509,36 +1164,51 @@ class SchemaSuiteTest(unittest.TestCase):
         # D19: kernel human token must reject stream-* audience.
         bad_kernel_tok = copy.deepcopy(nw_id["kernelHumanToken"])
         bad_kernel_tok["aud"] = "stream-lagerplanung"
-        self.assertTrue(
-            self._validate_def("contracts/identity.schema.json", "kernelHumanTokenClaims", bad_kernel_tok)
+        self.assertEqual(
+            {(e.validator, tuple(e.absolute_path)) for e in self._validate_def(
+                "contracts/identity.schema.json", "kernelHumanTokenClaims", bad_kernel_tok
+            )},
+            {("not", ("aud",))},
         )
 
         # D19: workspace human token must require stream-* audience.
         bad_ws_tok = copy.deepcopy(nw_id["workspaceHumanToken"])
         bad_ws_tok["aud"] = "nordwerk-kernel-api"
-        self.assertTrue(
-            self._validate_def("contracts/identity.schema.json", "workspaceHumanTokenClaims", bad_ws_tok)
+        self.assertEqual(
+            {(e.validator, tuple(e.absolute_path)) for e in self._validate_def(
+                "contracts/identity.schema.json", "workspaceHumanTokenClaims", bad_ws_tok
+            )},
+            {("pattern", ("aud",))},
         )
 
         # Kernel human claim must not accept human=false.
         bad_human_flag = copy.deepcopy(nw_id["kernelHumanToken"])
         bad_human_flag["human"] = False
-        self.assertTrue(
-            self._validate_def("contracts/identity.schema.json", "kernelHumanTokenClaims", bad_human_flag)
+        self.assertEqual(
+            {(e.validator, tuple(e.absolute_path)) for e in self._validate_def(
+                "contracts/identity.schema.json", "kernelHumanTokenClaims", bad_human_flag
+            )},
+            {("oneOf", ("human",))},
         )
 
         # Discovery must include private_key_jwt for RFC 7523 assertions.
         bad_disc = copy.deepcopy(nw_id["oidcDiscovery"])
         bad_disc["token_endpoint_auth_methods_supported"] = ["client_secret_basic"]
-        self.assertTrue(
-            self._validate_def("contracts/identity.schema.json", "oidcDiscoveryDocument", bad_disc)
+        self.assertEqual(
+            {(e.validator, tuple(e.absolute_path)) for e in self._validate_def(
+                "contracts/identity.schema.json", "oidcDiscoveryDocument", bad_disc
+            )},
+            {("contains", ("token_endpoint_auth_methods_supported",))},
         )
 
         # Git contract wire invariants (N51d / section 7.2).
         nw_git = load_yaml(FIXTURES_DIR / "nordwerk" / "contracts" / "git.yaml")["samplePayloads"]
         renamed_missing_prev = {"path": "streams/new.yaml", "status": "renamed"}
-        self.assertTrue(
-            self._validate_def("contracts/git.schema.json", "changedPath", renamed_missing_prev)
+        self.assertEqual(
+            {(e.validator, tuple(e.absolute_path)) for e in self._validate_def(
+                "contracts/git.schema.json", "changedPath", renamed_missing_prev
+            )},
+            {("required", ())},
         )
         renamed_with_prev = {
             "path": "streams/new.yaml",
@@ -552,18 +1222,25 @@ class SchemaSuiteTest(unittest.TestCase):
 
         bad_sig = {
             "commitSha": "a" * 40,
+            "author": {"subject": "urn:nordwerk:person:0001", "login": "tobias-keller"},
             "verified": True,
             "format": "none",
             "reason": "unsigned",
         }
-        self.assertTrue(
-            self._validate_def("contracts/git.schema.json", "commitSignature", bad_sig)
+        self.assertEqual(
+            {e.validator for e in self._validate_def(
+                "contracts/git.schema.json", "commitSignature", bad_sig
+            )},
+            {"required", "enum"},
         )
 
         bad_pr_hook = copy.deepcopy(nw_git["webhookEvent"])
         del bad_pr_hook["pullRequestNumber"]
-        self.assertTrue(
-            self._validate_def("contracts/git.schema.json", "webhookPayload", bad_pr_hook)
+        self.assertEqual(
+            {(e.validator, tuple(e.absolute_path)) for e in self._validate_def(
+                "contracts/git.schema.json", "webhookPayload", bad_pr_hook
+            )},
+            {("required", ())},
         )
         valid_push_hook = copy.deepcopy(bad_pr_hook)
         valid_push_hook["event"] = "push"
@@ -576,39 +1253,55 @@ class SchemaSuiteTest(unittest.TestCase):
         nw_del = load_yaml(FIXTURES_DIR / "nordwerk" / "contracts" / "delivery.yaml")["samplePayloads"]
         bad_reg = copy.deepcopy(nw_del["clusterRegistration"])
         bad_reg["tlsClientConfig"]["insecure"] = True
-        self.assertTrue(
-            self._validate_def("contracts/delivery.schema.json", "clusterRegistrationPayload", bad_reg)
+        self.assertEqual(
+            {(e.validator, tuple(e.absolute_path)) for e in self._validate_def(
+                "contracts/delivery.schema.json", "clusterRegistrationPayload", bad_reg
+            )},
+            {("const", ("tlsClientConfig", "insecure"))},
         )
 
         bad_app = copy.deepcopy(nw_del["application"])
         bad_app["finalizers"] = ["resources-finalizer.argocd.argoproj.io"]
-        self.assertTrue(
-            self._validate_def("contracts/delivery.schema.json", "nonCascadingApplicationSpec", bad_app)
+        self.assertEqual(
+            {(e.validator, tuple(e.absolute_path)) for e in self._validate_def(
+                "contracts/delivery.schema.json", "nonCascadingApplicationSpec", bad_app
+            )},
+            {("maxItems", ("finalizers",))},
         )
 
         bad_proj = copy.deepcopy(nw_del["streamProject"])
         bad_proj["destinations"].append(
             {"server": "https://vc-other.stream-other.svc:443", "namespace": "*"}
         )
-        self.assertTrue(
-            self._validate_def("contracts/delivery.schema.json", "streamProjectSpec", bad_proj)
+        self.assertEqual(
+            {(e.validator, tuple(e.absolute_path)) for e in self._validate_def(
+                "contracts/delivery.schema.json", "streamProjectSpec", bad_proj
+            )},
+            {("maxItems", ("destinations",))},
         )
 
         # Registry contract wire invariants (section 7.4, W26).
         nw_reg = load_yaml(FIXTURES_DIR / "nordwerk" / "contracts" / "registry.yaml")["samplePayloads"]
         bad_pull_tag = copy.deepcopy(nw_reg["pullRequest"])
         bad_pull_tag["reference"] = "latest"
-        self.assertTrue(
-            self._validate_def("contracts/registry.schema.json", "ociPullRequest", bad_pull_tag)
+        self.assertEqual(
+            {(e.validator, tuple(e.absolute_path)) for e in self._validate_def(
+                "contracts/registry.schema.json", "ociPullRequest", bad_pull_tag
+            )},
+            {("pattern", ("reference",))},
         )
         bad_pull_caller = copy.deepcopy(nw_reg["pullRequest"])
         bad_pull_caller["caller"] = "stream-workload"
-        self.assertTrue(
-            self._validate_def("contracts/registry.schema.json", "ociPullRequest", bad_pull_caller)
+        self.assertEqual(
+            {(e.validator, tuple(e.absolute_path)) for e in self._validate_def(
+                "contracts/registry.schema.json", "ociPullRequest", bad_pull_caller
+            )},
+            {("const", ("caller",))},
         )
 
     def test_planted_schema_weakening_caught(self) -> None:
-        """Planted removal of `additionalProperties: false` is caught by negative fixtures and audit."""
+        """Planted removals of additionalProperties, const, enum, oneOf, allOf, bounds, uniqueItems, and required are caught."""
+        # 1. Removing additionalProperties: false leaks extra-property / budget / price / factory fixtures.
         extra_prop_cases: dict[str, list[Path]] = {
             "installation.schema.json": [
                 FIXTURES_DIR / "invalid/installation/extra-top-level-property.yaml",
@@ -645,37 +1338,108 @@ class SchemaSuiteTest(unittest.TestCase):
         for schema_rel, fixtures in extra_prop_cases.items():
             strict_validator = self.validators[schema_rel]
             weakened_schema = strip_all_additional_properties_false(self.schemas[schema_rel])
-            weak_validator = jsonschema.Draft202012Validator(weakened_schema)
-
+            weak_validator = Ecma262Draft202012Validator(weakened_schema)
+            # Structural guard must also immediately fail on the weakened schema.
+            self.assertTrue(
+                find_object_nodes_without_additional_properties_false(weakened_schema)
+            )
             for fixture_path in fixtures:
                 doc = load_yaml(fixture_path)
-                with self.subTest(schema=schema_rel, fixture=fixture_path.name):
-                    self.assertTrue(
-                        list(strict_validator.iter_errors(doc)),
-                        f"Strict {schema_rel} must reject {fixture_path.name}",
-                    )
-                    self.assertEqual(
-                        list(weak_validator.iter_errors(doc)),
-                        [],
-                        f"Weakened {schema_rel} without additionalProperties: false should have leaked {fixture_path.name}",
-                    )
+                with self.subTest(mutation="strip_additionalProperties", schema=schema_rel, fixture=fixture_path.name):
+                    self.assertTrue(list(strict_validator.iter_errors(doc)))
+                    self.assertEqual(list(weak_validator.iter_errors(doc)), [])
 
-        # Single-node planted weakening: removing additionalProperties: false from ANY object node
-        # in ANY of the 7 schemas must be caught immediately by the structural guard.
-        for schema_rel, schema in self.schemas.items():
-            node_paths = collect_object_node_paths(schema)
-            self.assertGreater(len(node_paths), 0)
-            for node_path in node_paths:
-                mutated = copy.deepcopy(schema)
-                cur: Any = mutated
-                for key in node_path:
-                    cur = cur[key]
-                del cur["additionalProperties"]
-                missing = find_object_nodes_without_additional_properties_false(mutated)
-                self.assertTrue(
-                    missing,
-                    f"Planted removal of additionalProperties: false at {schema_rel}:{node_path} was not detected",
+        # 2. Targeted planted removals of const, enum, oneOf, allOf (if/then), bounds, uniqueItems, required.
+        def _mutate_and_verify(
+            label: str,
+            schema_rel: str,
+            fixture_rel: str,
+            mutator: Any,
+        ) -> None:
+            doc = load_yaml(FIXTURES_DIR / "invalid" / fixture_rel)
+            self.assertTrue(
+                list(self.validators[schema_rel].iter_errors(doc)),
+                f"{label}: strict schema must reject {fixture_rel}",
+            )
+            mutated = copy.deepcopy(self.schemas[schema_rel])
+            mutator(mutated)
+            weak = Ecma262Draft202012Validator(mutated)
+            with self.subTest(mutation=label, schema=schema_rel, fixture=fixture_rel):
+                self.assertEqual(
+                    list(weak.iter_errors(doc)),
+                    [],
+                    f"{label}: weakened schema should have leaked {fixture_rel}",
                 )
+
+        _mutate_and_verify(
+            "drop_schema_const",
+            "stream.schema.json",
+            "stream/bad-schema-version.yaml",
+            lambda s: s["properties"]["schema"].pop("const"),
+        )
+        _mutate_and_verify(
+            "drop_lifecycle_enum",
+            "stream.schema.json",
+            "stream/invalid-lifecycle.yaml",
+            lambda s: s["properties"]["stream"]["properties"]["lifecycle"].pop("enum"),
+        )
+        _mutate_and_verify(
+            "drop_identity_oneOf",
+            "installation.schema.json",
+            "installation/identity-both-incluster-and-cidrs.yaml",
+            lambda s: s["properties"]["installation"]["properties"]["identity"].pop("oneOf"),
+        )
+        _mutate_and_verify(
+            "drop_host_if_then_allOf",
+            "installation.schema.json",
+            "installation/host-cidrs-mode-empty-cidrs.yaml",
+            lambda s: s["properties"]["installation"]["properties"]["host"].pop("allOf"),
+        )
+        _mutate_and_verify(
+            "drop_cniPolicyKind_required",
+            "installation.schema.json",
+            "installation/host-missing-cni-policy-kind.yaml",
+            lambda s: s["properties"]["installation"]["properties"]["host"]["required"].remove(
+                "cniPolicyKind"
+            ),
+        )
+        def _relax_stream_len(s: dict[str, Any]) -> None:
+            s["$defs"]["streamName"].pop("maxLength")
+            s["$defs"]["streamName"]["pattern"] = "^[a-z][a-z0-9-]*[a-z0-9]$"
+        _mutate_and_verify(
+            "relax_stream_name_35_bound",
+            "stream.schema.json",
+            "stream/name-36-chars.yaml",
+            _relax_stream_len,
+        )
+        _mutate_and_verify(
+            "drop_tombstones_uniqueItems",
+            "tombstones.schema.json",
+            "tombstones/duplicate-tombstones.yaml",
+            lambda s: s["properties"]["tombstones"].pop("uniqueItems"),
+        )
+        _mutate_and_verify(
+            "drop_git_checkPublisher_required",
+            "contracts/git.schema.json",
+            "contracts/git-missing-check-publisher.yaml",
+            lambda s: s["properties"]["commitStatus"]["required"].remove("checkPublisher"),
+        )
+        _mutate_and_verify(
+            "drop_delivery_cascading_const",
+            "contracts/delivery.schema.json",
+            "contracts/delivery-cascading-finalizer.yaml",
+            lambda s: s["properties"]["deletionSafety"]["properties"]["cascadingFinalizerAbsent"].pop(
+                "const"
+            ),
+        )
+        _mutate_and_verify(
+            "drop_registry_tag_pull_const",
+            "contracts/registry.schema.json",
+            "contracts/registry-tag-only-pull.yaml",
+            lambda s: s["properties"]["pullPolicy"]["properties"]["mutableTagOnlyPullAllowed"].pop(
+                "const"
+            ),
+        )
 
 
 if __name__ == "__main__":

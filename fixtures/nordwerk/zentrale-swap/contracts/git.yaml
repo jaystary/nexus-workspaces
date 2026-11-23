@@ -24,6 +24,9 @@ commitStatus:
   gateSuffix: gate
   branchProtectionEnforced: true
   authorIdentityExposed: true
+  checkPublisher:
+    issuer: https://sso.alt-id.nordwerk.example.org/oidc
+    subject: nordwerk-ws-controller-v2
   recomputeOnPushAndBaseChange: true
 endpoints:
   getPullRequest:

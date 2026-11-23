@@ -1,4 +1,4 @@
-# Invalid counter-example: reaches[].service exceeds 57-char DNS label limit
+# Invalid counter-example: reaches[].service exceeds 57-char RFC 1035 limit
 schema: workspaces/v1
 stream:
   name: lagerplanung

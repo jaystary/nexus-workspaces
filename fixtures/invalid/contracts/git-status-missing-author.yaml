@@ -25,6 +25,9 @@ commitStatus:
   gateSuffix: gate
   branchProtectionEnforced: true
   authorIdentityExposed: true
+  checkPublisher:
+    issuer: https://id.nordwerk.example.org/realms/nordwerk
+    subject: nordwerk-ws-controller
   recomputeOnPushAndBaseChange: true
 endpoints:
   getPullRequest:
@@ -71,6 +74,9 @@ samplePayloads:
   pullRequestFacts:
     repository: https://git.nordwerk.example.org/nordwerk/declarations.git
     pullRequestNumber: 12
+    author:
+      subject: urn:nordwerk:person:0001
+      login: tobias-keller
     baseBranch: main
     baseCommit: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
     headCommit: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
@@ -85,6 +91,9 @@ samplePayloads:
       submittedAt: '2026-11-23T12:05:00Z'
     commitSignatures:
     - commitSha: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+      author:
+        subject: urn:nordwerk:person:0001
+        login: tobias-keller
       verified: true
       format: ssh
       signer: urn:nordwerk:person:0001
@@ -96,7 +105,7 @@ samplePayloads:
       commitSha: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
       description: Offline declaration check passed
       author:
-        subject: urn:nordwerk:service:ws-controller
+        subject: nordwerk-ws-controller
         login: ws-controller-bot
         issuer: https://id.nordwerk.example.org/realms/nordwerk
       updatedAt: '2026-11-23T12:00:00Z'

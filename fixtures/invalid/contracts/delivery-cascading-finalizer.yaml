@@ -20,6 +20,11 @@ hostProject:
   - ClusterRole
   - ClusterRoleBinding
   - ClusterSPIFFEID
+  allowedNamespaceKinds:
+  - CiliumNetworkPolicy
+  - TLSRoute
+  - AppProject
+  - Application
   allowedNamespacePatterns:
   - stream-*
   - argocd-sys

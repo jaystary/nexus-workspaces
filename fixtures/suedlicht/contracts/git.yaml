@@ -24,6 +24,9 @@ commitStatus:
   gateSuffix: gate
   branchProtectionEnforced: true
   authorIdentityExposed: true
+  checkPublisher:
+    issuer: https://auth.suedlicht.example.net/oauth2
+    subject: suedlicht-layer-ctrl
   recomputeOnPushAndBaseChange: true
 endpoints:
   getPullRequest:
@@ -66,13 +69,16 @@ samplePayloads:
     commitSha: "2222222222222222222222222222222222222222"
     description: All declaration checks green
     author:
-      subject: urn:suedlicht:service:layer-reconciler
+      subject: suedlicht-layer-ctrl
       login: sl-reconciler
       issuer: https://auth.suedlicht.example.net/oauth2
     updatedAt: "2026-11-23T14:30:00Z"
   pullRequestFacts:
     repository: https://code.suedlicht.example.net/suedlicht/manifests.git
     pullRequestNumber: 7
+    author:
+      subject: urn:suedlicht:member:0011
+      login: jonas-lindner
     baseBranch: trunk
     baseCommit: "1111111111111111111111111111111111111111"
     headCommit: "2222222222222222222222222222222222222222"
@@ -89,6 +95,9 @@ samplePayloads:
         submittedAt: "2026-11-23T14:32:00Z"
     commitSignatures:
       - commitSha: "2222222222222222222222222222222222222222"
+        author:
+          subject: urn:suedlicht:member:0011
+          login: jonas-lindner
         verified: true
         format: openpgp
         signer: urn:suedlicht:member:0011
@@ -100,7 +109,7 @@ samplePayloads:
         commitSha: "2222222222222222222222222222222222222222"
         description: All declaration checks green
         author:
-          subject: urn:suedlicht:service:layer-reconciler
+          subject: suedlicht-layer-ctrl
           login: sl-reconciler
           issuer: https://auth.suedlicht.example.net/oauth2
         updatedAt: "2026-11-23T14:30:00Z"

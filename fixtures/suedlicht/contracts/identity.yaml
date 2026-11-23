@@ -64,6 +64,11 @@ samplePayloads:
     jwks_uri: https://auth.suedlicht.example.net/oauth2/keys
     token_endpoint: https://auth.suedlicht.example.net/oauth2/token
     authorization_endpoint: https://auth.suedlicht.example.net/oauth2/auth
+    response_types_supported:
+      - code
+    subject_types_supported:
+      - public
+      - pairwise
     id_token_signing_alg_values_supported:
       - EdDSA
       - PS256
@@ -103,10 +108,12 @@ samplePayloads:
   workloadAssertion:
     iss: https://sa.harbor-ops.clusters.suedlicht.example.net
     sub: stream-harbor-ops-sa
-    aud: https://auth.suedlicht.example.net/oauth2/token
+    aud:
+      - https://auth.suedlicht.example.net/oauth2/token
     jti: sl-assert-20261123-0042
     exp: 1795479000
     iat: 1795478400
+    nbf: 1795478400
   jwksRegistration:
     stream: harbor-ops
     issuer: https://sa.harbor-ops.clusters.suedlicht.example.net
