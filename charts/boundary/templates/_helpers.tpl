@@ -1,32 +1,38 @@
 {{/* Feature: WS1c */}}
 {{/* Helper templates for charts/boundary (SPEC.md sections 4.2-4.6, 5.1-5.4). */}}
 
+{{- define "boundary.requireInputs" -}}
+{{- if empty .Values.installation -}}
+{{- fail "installation values are required" -}}
+{{- end -}}
+{{- if empty .Values.stream -}}
+{{- fail "stream values are required" -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "boundary.namespace" -}}
-{{- $stream := .stream -}}
-{{- $name := required "stream.name is required" $stream.name -}}
+{{- $name := required "stream.name is required" .Values.stream.name -}}
 {{- printf "stream-%s" $name -}}
 {{- end -}}
 
 {{- define "boundary.releaseName" -}}
-{{- $stream := .stream -}}
-{{- $name := required "stream.name is required" $stream.name -}}
+{{- $name := required "stream.name is required" .Values.stream.name -}}
 {{- printf "vc-%s" $name -}}
 {{- end -}}
 
 {{- define "boundary.labelPrefix" -}}
-{{- $inst := .inst -}}
-{{- required "installation.labelPrefix is required" $inst.labelPrefix -}}
+{{- required "installation.labelPrefix is required" .Values.installation.labelPrefix -}}
 {{- end -}}
 
 {{- define "boundary.commonLabels" -}}
 {{- $prefix := include "boundary.labelPrefix" . -}}
 app.kubernetes.io/part-of: workspace-boundary
-app.kubernetes.io/managed-by: {{ .releaseService | quote }}
-{{ $prefix }}/stream: {{ .stream.name | quote }}
+app.kubernetes.io/managed-by: {{ .Release.Service | quote }}
+{{ $prefix }}/stream: {{ .Values.stream.name | quote }}
 {{- end -}}
 
 {{- define "boundary.replicas" -}}
-{{- $lc := required "stream.lifecycle is required" .stream.lifecycle -}}
+{{- $lc := required "stream.lifecycle is required" .Values.stream.lifecycle -}}
 {{- if or (eq $lc "active") (eq $lc "draining") -}}
 1
 {{- else if or (eq $lc "sleeping") (eq $lc "detached") -}}
@@ -47,26 +53,15 @@ app.kubernetes.io/managed-by: {{ .releaseService | quote }}
 
 {{/* Extracts the hostname (without scheme, port, or path) from installation.identity.issuer. */}}
 {{- define "boundary.identityHost" -}}
-{{- $issuer := required "installation.identity.issuer is required" .inst.identity.issuer -}}
-{{- $parsed := urlParse $issuer -}}
-{{- $hostPort := get $parsed "host" -}}
-{{- if not $hostPort -}}
-{{- fail (printf "cannot extract host from installation.identity.issuer %q" $issuer) -}}
+{{- $issuer := required "installation.identity.issuer is required" .Values.installation.identity.issuer -}}
+{{- $hostname := get (urlParse $issuer) "hostname" -}}
+{{- if not $hostname -}}
+{{- fail (printf "cannot extract hostname from installation.identity.issuer %q" $issuer) -}}
 {{- end -}}
-{{- first (splitList ":" $hostPort) -}}
-{{- end -}}
-
-{{/* Formats a Kubernetes podSelector label map as a deterministic Calico selector expression. */}}
-{{- define "boundary.calicoSelector" -}}
-{{- $parts := list -}}
-{{- range $k := keys . | sortAlpha -}}
-{{- $v := index $ $k -}}
-{{- $parts = append $parts (printf "%s == '%s'" $k $v) -}}
-{{- end -}}
-{{- join " && " $parts -}}
+{{- $hostname -}}
 {{- end -}}
 
-{{/* Sums two Kubernetes byte quantities (e.g., 5Gi + 20Gi -> 25Gi, 500Mi + 20Gi -> 20980Mi). */}}
+{{/* Sums two Kubernetes byte quantities (e.g., 5Gi + 20Gi -> 25Gi, 500Mi + 2Gi -> 2548Mi). */}}
 {{- define "boundary.sumByteQuantities" -}}
 {{- $a := toString .a -}}
 {{- $b := toString .b -}}

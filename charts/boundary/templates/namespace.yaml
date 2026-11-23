@@ -1,14 +1,8 @@
 {{- /* Feature: WS1c */ -}}
 {{- /* SPEC.md sections 4.4 (item 1), 5.3, and W1/W3/W37: single host Namespace per Stream. */ -}}
-{{- $inst := .Values.installation -}}
-{{- $stream := .Values.stream -}}
-{{- if and (empty $inst) (empty $stream) -}}
-{{- $inst = (fromYaml (.Files.Get "defaults/installation.yaml")).installation -}}
-{{- $stream = (fromYaml (.Files.Get "defaults/stream.yaml")).stream -}}
-{{- end -}}
-{{- $ctx := dict "inst" $inst "stream" $stream "releaseService" .Release.Service -}}
-{{- $ns := include "boundary.namespace" $ctx -}}
-{{- $prefix := include "boundary.labelPrefix" $ctx -}}
+{{- include "boundary.requireInputs" . -}}
+{{- $ns := include "boundary.namespace" . -}}
+{{- $prefix := include "boundary.labelPrefix" . -}}
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -16,11 +10,11 @@ metadata:
   annotations:
     argocd.argoproj.io/sync-options: Prune=false,Delete=false
   labels:
-    {{- include "boundary.commonLabels" $ctx | nindent 4 }}
-    {{ $prefix }}/lifecycle: {{ $stream.lifecycle | quote }}
-    {{ $prefix }}/pool: {{ $stream.pool | quote }}
-    {{ $prefix }}/runtime: {{ $stream.runtime | quote }}
-    {{ $prefix }}/uses-kernel: {{ $stream.usesKernel | toString | quote }}
+    {{- include "boundary.commonLabels" . | nindent 4 }}
+    {{ $prefix }}/lifecycle: {{ .Values.stream.lifecycle | quote }}
+    {{ $prefix }}/pool: {{ .Values.stream.pool | quote }}
+    {{ $prefix }}/runtime: {{ .Values.stream.runtime | quote }}
+    {{ $prefix }}/uses-kernel: {{ .Values.stream.usesKernel | toString | quote }}
     pod-security.kubernetes.io/enforce: restricted
     pod-security.kubernetes.io/audit: restricted
     pod-security.kubernetes.io/warn: restricted

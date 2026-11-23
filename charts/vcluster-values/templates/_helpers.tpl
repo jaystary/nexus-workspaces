@@ -1,8 +1,17 @@
 {{/* Feature: WS1c */}}
 {{/* Helper templates for charts/vcluster-values (SPEC.md sections 4.4, 4.6, 5.2, 5.4, 5.6, W24, W32). */}}
 
+{{- define "vclusterValues.requireInputs" -}}
+{{- if empty .Values.installation -}}
+{{- fail "installation values are required" -}}
+{{- end -}}
+{{- if empty .Values.stream -}}
+{{- fail "stream values are required" -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "vclusterValues.replicas" -}}
-{{- $lc := required "stream.lifecycle is required" .stream.lifecycle -}}
+{{- $lc := required "stream.lifecycle is required" .Values.stream.lifecycle -}}
 {{- if or (eq $lc "active") (eq $lc "draining") -}}
 1
 {{- else if or (eq $lc "sleeping") (eq $lc "detached") -}}

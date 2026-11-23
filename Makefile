@@ -45,8 +45,20 @@ check-helm:
 		printf '%s\n' "$$charts" | while IFS= read -r chart_file; do \
 			[ -n "$$chart_file" ] || continue; \
 			chart_dir=$$(dirname "$$chart_file"); \
-			helm lint "$$chart_dir"; \
-			helm template pre-ci-check "$$chart_dir" >/dev/null; \
+			ci_files=""; \
+			if [ -d "$$chart_dir/ci" ]; then \
+				ci_files=$$(find "$$chart_dir/ci" -maxdepth 1 -type f -name '*-values.yaml' | sort); \
+			fi; \
+			if [ -n "$$ci_files" ]; then \
+				printf '%s\n' "$$ci_files" | while IFS= read -r vf; do \
+					[ -n "$$vf" ] || continue; \
+					helm lint "$$chart_dir" -f "$$vf"; \
+					helm template pre-ci-check "$$chart_dir" -f "$$vf" >/dev/null; \
+				done; \
+			else \
+				helm lint "$$chart_dir"; \
+				helm template pre-ci-check "$$chart_dir" >/dev/null; \
+			fi; \
 		done; \
 	fi
 

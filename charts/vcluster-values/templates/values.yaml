@@ -1,17 +1,13 @@
 {{- /* Feature: WS1c */ -}}
 {{- /* Renders the vCluster OSS Helm values overlay for one Stream (SPEC.md sections 4.4, 4.6, 5.2, 5.4, 5.6, 5.7). */ -}}
+{{- include "vclusterValues.requireInputs" . -}}
 {{- $inst := .Values.installation -}}
 {{- $stream := .Values.stream -}}
-{{- if and (empty $inst) (empty $stream) -}}
-{{- $inst = (fromYaml (.Files.Get "defaults/installation.yaml")).installation -}}
-{{- $stream = (fromYaml (.Files.Get "defaults/stream.yaml")).stream -}}
-{{- end -}}
-{{- $ctx := dict "inst" $inst "stream" $stream -}}
 {{- $name := required "stream.name is required" $stream.name -}}
 {{- $ns := printf "stream-%s" $name -}}
 {{- $release := printf "vc-%s" $name -}}
 {{- $prefix := required "installation.labelPrefix is required" $inst.labelPrefix -}}
-{{- $replicas := include "vclusterValues.replicas" $ctx -}}
+{{- $replicas := include "vclusterValues.replicas" . -}}
 {{- $sizeName := required "stream.size is required" $stream.size -}}
 {{- $size := index $inst.sizes $sizeName -}}
 {{- if not $size -}}

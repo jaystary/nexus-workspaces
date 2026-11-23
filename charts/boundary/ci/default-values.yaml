@@ -1,6 +1,5 @@
 # Feature: WS1c
-# Universal, schema-valid placeholder installation using the approved WS1a ring pins,
-# used ONLY when both `.Values.installation` and `.Values.stream` are omitted.
+# Universal, schema-valid CI values file for `make check-helm` (never bundled into chart defaults).
 schema: workspaces/v1
 installation:
   name: example-host
@@ -141,3 +140,16 @@ installation:
     everyHours: 24
     keep: 7
   labelPrefix: workspace.example.org
+stream:
+  name: sample-stream
+  lifecycle: active
+  size: small
+  pool: shared
+  runtime: default
+  access: gitops
+  usesKernel: false
+  dataClass: normal
+  modelTokensPerDay: 1000000
+  offers: []
+  reaches: []
+  ring: 0

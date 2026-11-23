@@ -1,22 +1,19 @@
 {{- /* Feature: WS1c */ -}}
 {{- /* SPEC.md sections 4.4 (item 3), 4.6, 5.2, 5.3, and U9/U10/U19: host-side CoreDNS without forwarder. */ -}}
-{{- $inst := .Values.installation -}}
-{{- $stream := .Values.stream -}}
-{{- if and (empty $inst) (empty $stream) -}}
-{{- $inst = (fromYaml (.Files.Get "defaults/installation.yaml")).installation -}}
-{{- $stream = (fromYaml (.Files.Get "defaults/stream.yaml")).stream -}}
-{{- end -}}
-{{- $ctx := dict "inst" $inst "stream" $stream "releaseService" .Release.Service -}}
-{{- $ns := include "boundary.namespace" $ctx -}}
-{{- $release := include "boundary.releaseName" $ctx -}}
-{{- $prefix := include "boundary.labelPrefix" $ctx -}}
-{{- $replicas := include "boundary.replicas" $ctx -}}
-{{- $ringKey := toString (required "stream.ring is required" $stream.ring) -}}
-{{- $ring := index $inst.rings $ringKey -}}
+{{- include "boundary.requireInputs" . -}}
+{{- $ns := include "boundary.namespace" . -}}
+{{- $release := include "boundary.releaseName" . -}}
+{{- $prefix := include "boundary.labelPrefix" . -}}
+{{- $replicas := include "boundary.replicas" . -}}
+{{- $ringKey := toString (required "stream.ring is required" .Values.stream.ring) -}}
+{{- $ring := index .Values.installation.rings $ringKey -}}
 {{- if not $ring -}}
 {{- fail (printf "stream.ring %q not found in installation.rings" $ringKey) -}}
 {{- end -}}
 {{- $corednsImage := required (printf "installation.rings[%s].images.coredns is required" $ringKey) $ring.images.coredns -}}
+{{- if not (regexMatch "@sha256:[0-9a-f]{64}$" (toString $corednsImage)) -}}
+{{- fail (printf "coredns image ref %q must include an immutable @sha256:<64-hex> digest" $corednsImage) -}}
+{{- end -}}
 {{- $corefile := `.:1053 {
     errors
     health {
@@ -42,7 +39,7 @@ metadata:
   name: coredns
   namespace: {{ $ns | quote }}
   labels:
-    {{- include "boundary.commonLabels" $ctx | nindent 4 }}
+    {{- include "boundary.commonLabels" . | nindent 4 }}
     app.kubernetes.io/name: coredns
     app.kubernetes.io/instance: {{ $release | quote }}
 data:
@@ -55,7 +52,7 @@ metadata:
   name: coredns
   namespace: {{ $ns | quote }}
   labels:
-    {{- include "boundary.commonLabels" $ctx | nindent 4 }}
+    {{- include "boundary.commonLabels" . | nindent 4 }}
     app.kubernetes.io/name: coredns
     app.kubernetes.io/instance: {{ $release | quote }}
 spec:
@@ -71,7 +68,7 @@ spec:
       annotations:
         checksum/corefile: {{ $corefile | sha256sum | quote }}
       labels:
-        {{- include "boundary.commonLabels" $ctx | nindent 8 }}
+        {{- include "boundary.commonLabels" . | nindent 8 }}
         app.kubernetes.io/name: coredns
         app.kubernetes.io/instance: {{ $release | quote }}
         {{ $prefix }}/task: betrieb
@@ -79,7 +76,7 @@ spec:
       automountServiceAccountToken: false
       priorityClassName: workspace-control-plane
       nodeSelector:
-        {{- toYaml $inst.pools.controlPlane.nodeSelector | nindent 8 }}
+        {{- toYaml .Values.installation.pools.controlPlane.nodeSelector | nindent 8 }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -171,7 +168,7 @@ metadata:
   name: {{ printf "kube-dns-x-kube-system-x-%s" $release | quote }}
   namespace: {{ $ns | quote }}
   labels:
-    {{- include "boundary.commonLabels" $ctx | nindent 4 }}
+    {{- include "boundary.commonLabels" . | nindent 4 }}
     app.kubernetes.io/name: coredns
     app.kubernetes.io/instance: {{ $release | quote }}
 spec:

@@ -1,5 +1,7 @@
 # Feature: WS1c
-# Renders the open-source vCluster Helm values overlay from installation.yaml + stream.yaml.
+# Canonical open-source vCluster Helm values overlay renderer from installation.yaml + stream.yaml
+# (all rendered keys verified against pinned vcluster-0.37.7.tgz values.schema.json and templates;
+# WS1d ApplicationSet templatePatch is tested for exact YAML equivalence against this chart).
 # Output is a vCluster values YAML document (not Kubernetes manifests), so `helm lint` emits
 # a non-fatal metadata warning while exiting 0.
 apiVersion: v2

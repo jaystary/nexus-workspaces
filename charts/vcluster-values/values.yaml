@@ -1,7 +1,7 @@
 # Feature: WS1c
-# Keep `installation` and `stream` empty so Helm deep-merge never leaks placeholder
-# selectors, identity fields, or ring images into caller-supplied declarations.
-# Bare `helm lint` / `helm template` (both maps empty) falls back to `defaults/*.yaml`.
+# Both `installation` and `stream` MUST be supplied via `-f` (charts fail closed if empty).
+# Empty defaults ensure Helm deep-merge never leaks placeholder selectors, identity targets,
+# or ring images into caller-supplied declarations. CI lint/template uses `ci/*-values.yaml`.
 schema: workspaces/v1
 installation: {}
 stream: {}
