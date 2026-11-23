@@ -1,0 +1,32 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.99"
+version = "0.0.0"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+# An error is a value: outside tests no unwrap, no expect, no panicking macro,
+# no exit outside main, and no stdout/stderr printing past structured logging.
+# Every allow attribute must state its reason.
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+exit = "deny"
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+allow_attributes_without_reason = "deny"
+
+# Arithmetic overflow aborts instead of silently wrapping in release builds.
+[profile.release]
+overflow-checks = true

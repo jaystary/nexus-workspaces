@@ -1,0 +1,71 @@
+# Feature: WS0b. Offline repository verification workflow for pull requests and main.
+name: pre-ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pre-ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  pre-ci:
+    runs-on: nexus-workspaces-runner
+    timeout-minutes: 30
+    env:
+      # Bounded build parallelism keeps peak memory within the 4096 MiB runner pod limit.
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Ensure cargo bin is on PATH
+        run: |
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Install build and validation prerequisites
+        run: |
+          set -eu
+          export PATH="$HOME/.cargo/bin:$PATH"
+          missing=0
+          if ! command -v cc >/dev/null 2>&1; then missing=1; fi
+          if ! command -v rustup >/dev/null 2>&1; then missing=1; fi
+          if ! python3 -c "import jsonschema, yaml" >/dev/null 2>&1; then missing=1; fi
+          if [ "$missing" -ne 0 ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends \
+              build-essential \
+              ca-certificates \
+              python3-jsonschema \
+              python3-yaml \
+              rustup
+          fi
+
+      - name: Activate pinned Rust toolchain
+        run: |
+          set -eu
+          if ! rustc --version 2>/dev/null | grep -q '^rustc 1\.99\.1 ' \
+             || ! cargo fmt --version >/dev/null 2>&1 \
+             || ! cargo clippy --version >/dev/null 2>&1; then
+            rustup set profile minimal
+            rustup show active-toolchain
+          fi
+          rustc --version
+          cargo --version
+          cargo fmt --version
+          cargo clippy --version
+
+      - name: Install pinned cargo-deny
+        run: |
+          set -eu
+          if [ "$(cargo deny --version 2>/dev/null || true)" != "cargo-deny 0.20.2" ]; then
+            make deny-install
+          fi
+          cargo deny --version
+
+      - name: Run pre-ci checks
+        run: make pre-ci

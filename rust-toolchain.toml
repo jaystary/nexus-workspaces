@@ -1,0 +1,5 @@
+[toolchain]
+channel = "1.99.1"
+profile = "minimal"
+# rust-analyzer and rust-src support editors and language servers out of the box.
+components = ["rustfmt", "clippy", "rust-analyzer", "rust-src"]

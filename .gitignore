@@ -1,0 +1,9 @@
+controller/target/
+**/target/
+**/__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.DS_Store
+*.tmp
+*.swp
