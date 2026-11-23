@@ -1,0 +1,27 @@
+{{- /*
+Feature: WS3a
+Shared API Priority and Fairness (APF) PriorityLevelConfiguration for all vCluster
+syncers (SPEC.md §§4.4, 5.6; W6, W28). Per-Stream FlowSchemas in charts/boundary
+reference this priority level and distinguish flows by syncer user so one Stream's
+API churn queues behind its own requests.
+All numeric concurrency and queuing parameters are starting values (Vorschlag)
+to be calibrated under U14 load measurements.
+*/ -}}
+apiVersion: flowcontrol.apiserver.k8s.io/v1
+kind: PriorityLevelConfiguration
+metadata:
+  name: {{ include "installation.syncerPriorityLevelName" . | quote }}
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+spec:
+  type: Limited
+  limited:
+    nominalConcurrencyShares: 20
+    borrowingLimitPercent: 0
+    lendablePercent: 0
+    limitResponse:
+      type: Queue
+      queuing:
+        queues: 64
+        handSize: 6
+        queueLengthLimit: 50

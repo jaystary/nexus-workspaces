@@ -89,3 +89,106 @@ is added to SPEC.md §4.2 and installation.schema.json.
 - {{ $repo | quote }}
 {{- end -}}
 {{- end -}}
+
+{{/*
+Feature: WS3a
+Universal chart constants (Vorschlag) and fail-closed input validators for
+PriorityClasses, syncer APF, and CEL ValidatingAdmissionPolicies.
+*/}}
+{{- define "installation.controlPlanePriorityClassName" -}}workspace-control-plane{{- end -}}
+
+{{- define "installation.workloadPriorityClassName" -}}workspace-workload{{- end -}}
+
+{{- define "installation.syncerPriorityLevelName" -}}workspace-syncers{{- end -}}
+
+{{- define "installation.validatedLabelPrefix" -}}
+{{- $prefix := required "installation.labelPrefix is required" .Values.installation.labelPrefix -}}
+{{- if not (regexMatch "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$" $prefix) -}}
+  {{- fail (printf "installation.labelPrefix must be a qualified DNS name, got %q" $prefix) -}}
+{{- end -}}
+{{- if gt (len $prefix) 253 -}}
+  {{- fail (printf "installation.labelPrefix exceeds 253 characters: %q" $prefix) -}}
+{{- end -}}
+{{- $prefix -}}
+{{- end -}}
+
+{{- define "installation.validateDnsLabel" -}}
+{{- $name := .name -}}
+{{- $val := .value -}}
+{{- if or (not (kindIs "string" $val)) (not (regexMatch "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$" $val)) -}}
+  {{- fail (printf "%s must be a valid RFC 1123 DNS label, got %q" $name $val) -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "installation.validateDnsSubdomain" -}}
+{{- $name := .name -}}
+{{- $val := .value -}}
+{{- if or (not (kindIs "string" $val)) (gt (len $val) 253) (not (regexMatch "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$" $val)) -}}
+  {{- fail (printf "%s must be a valid RFC 1123 DNS subdomain, got %q" $name $val) -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "installation.nodeSelectorCelCondition" -}}
+{{- $fieldName := .name -}}
+{{- $selector := .selector -}}
+{{- $labelPrefix := .labelPrefix -}}
+{{- $mapExpr := .mapExpr -}}
+{{- if not (kindIs "map" $selector) -}}
+  {{- fail (printf "%s must be a map" $fieldName) -}}
+{{- end -}}
+{{- $placeholderPrefix := "workspace.example.invalid/" -}}
+{{- $stripPlaceholder := or (ne $labelPrefix "workspace.example.invalid") (gt (len $selector) 1) -}}
+{{- $effective := dict -}}
+{{- range $k, $v := $selector -}}
+  {{- if and $stripPlaceholder (hasPrefix $placeholderPrefix $k) -}}
+    {{- /* Ignore untouched values.yaml placeholder selector key after Helm map merge. */ -}}
+  {{- else -}}
+    {{- if or (gt (len $k) 317) (not (regexMatch "^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*/)?[A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$" $k)) -}}
+      {{- fail (printf "%s contains invalid Kubernetes label key %q" $fieldName $k) -}}
+    {{- end -}}
+    {{- if or (not (kindIs "string" $v)) (gt (len $v) 63) (not (regexMatch "^([A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?)?$" $v)) -}}
+      {{- fail (printf "%s[%q] contains invalid Kubernetes label value %q" $fieldName $k $v) -}}
+    {{- end -}}
+    {{- $_ := set $effective $k $v -}}
+  {{- end -}}
+{{- end -}}
+{{- $sortedKeys := keys $effective | sortAlpha -}}
+{{- if eq (len $sortedKeys) 0 -}}
+  {{- fail (printf "%s must declare at least one label key" $fieldName) -}}
+{{- end -}}
+{{- $clauses := list -}}
+{{- range $k := $sortedKeys -}}
+  {{- $v := index $effective $k -}}
+  {{- $clauses = append $clauses (printf "(%s in %s && %s[%s] == %s)" ($k | toJson) $mapExpr $mapExpr ($k | toJson) ($v | toJson)) -}}
+{{- end -}}
+{{- join " && " $clauses -}}
+{{- end -}}
+
+{{- define "installation.nodeSelectorHasKey" -}}
+{{- $selector := .selector -}}
+{{- $labelPrefix := .labelPrefix -}}
+{{- $targetKey := .key -}}
+{{- $placeholderPrefix := "workspace.example.invalid/" -}}
+{{- $stripPlaceholder := or (ne $labelPrefix "workspace.example.invalid") (gt (len $selector) 1) -}}
+{{- if and (kindIs "map" $selector) (hasKey $selector $targetKey) (not (and $stripPlaceholder (hasPrefix $placeholderPrefix $targetKey))) -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{- define "installation.validatedAllowedRuntimesCelList" -}}
+{{- $allowed := required "installation.runtimes.allowed is required" .Values.installation.runtimes.allowed -}}
+{{- if or (not (kindIs "slice" $allowed)) (eq (len $allowed) 0) -}}
+  {{- fail "installation.runtimes.allowed must be a non-empty list" -}}
+{{- end -}}
+{{- $seen := dict -}}
+{{- $items := list -}}
+{{- range $idx, $rt := $allowed -}}
+  {{- include "installation.validateDnsSubdomain" (dict "name" (printf "installation.runtimes.allowed[%d]" $idx) "value" $rt) -}}
+  {{- if hasKey $seen $rt -}}
+    {{- fail (printf "installation.runtimes.allowed contains duplicate runtime %q" $rt) -}}
+  {{- end -}}
+  {{- $_ := set $seen $rt true -}}
+  {{- $items = append $items ($rt | toJson) -}}
+{{- end -}}
+[{{ join ", " $items }}]
+{{- end -}}

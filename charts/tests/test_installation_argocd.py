@@ -762,11 +762,23 @@ def _canonicalize_for_w7(text: str, installation: dict[str, Any]) -> str:
     replacements: list[tuple[str, str]] = [
         (installation["git"]["declarationRepo"], "<DECL_REPO>"),
         (installation["delivery"]["namespace"], "<DELIVERY_NS>"),
+        (installation["controller"]["namespace"], "<CTRL_NS>"),
+        (installation["controller"]["serviceAccount"], "<CTRL_SA>"),
         (installation["labelPrefix"], "<LABEL_PREFIX>"),
         (installation["name"], "<INSTALL_NAME>"),
         (installation["host"]["cniPolicyKind"], "<CNI_KIND>"),
         (CNI_KIND_TO_GROUP[installation["host"]["cniPolicyKind"]], "<CNI_GROUP>"),
+        (json.dumps(installation["runtimes"]["sandboxed"]), '"<RT_SANDBOXED>"'),
     ]
+    for idx, rt in enumerate(installation["runtimes"]["allowed"]):
+        if rt != installation["runtimes"]["sandboxed"]:
+            replacements.append((json.dumps(rt), f'"<RT_ALLOWED_{idx}>"'))
+    for idx, (k, v) in enumerate(sorted(installation["pools"]["controlPlane"]["nodeSelector"].items())):
+        replacements.append((json.dumps(k), f'"<CP_NS_KEY_{idx}>"'))
+        replacements.append((json.dumps(v), f'"<CP_NS_VAL_{idx}>"'))
+    for idx, (k, v) in enumerate(sorted(installation["pools"]["shared"]["nodeSelector"].items())):
+        replacements.append((json.dumps(k), f'"<SH_NS_KEY_{idx}>"'))
+        replacements.append((json.dumps(v), f'"<SH_NS_VAL_{idx}>"'))
     reg_base = registry_oci_base(installation["registry"]["url"])
     replacements.append((reg_base, "<REGISTRY_OCI>"))
     result = text
@@ -852,7 +864,7 @@ class InstallationArgoCDChartTests(unittest.TestCase):
         self.assertEqual(lint.returncode, 0, f"helm lint failed:\n{lint.stderr}\n{lint.stdout}")
 
         docs = render_chart(None, release_name="pre-ci-check")
-        self.assertEqual(len(docs), 2)
+        self.assertEqual(len(docs), 23)
         appset = extract_manifest_by_kind(docs, "ApplicationSet")
         appproj = extract_manifest_by_kind(docs, "AppProject")
         self.assertEqual(list(self.appset_validator.iter_errors(appset)), [])
@@ -899,8 +911,22 @@ class InstallationArgoCDChartTests(unittest.TestCase):
         )
         for label, inst, docs in cases:
             with self.subTest(fixture=label):
-                self.assertEqual(len(docs), 2, f"{label}: expected exactly ApplicationSet + AppProject")
-                self.assertEqual({d["kind"] for d in docs}, {"ApplicationSet", "AppProject"})
+                self.assertEqual(
+                    len(docs),
+                    23,
+                    f"{label}: expected ApplicationSet, AppProject, 2 PriorityClasses, 1 PLC, 9 VAPs, 9 VAPBindings",
+                )
+                self.assertEqual(
+                    {d["kind"] for d in docs},
+                    {
+                        "ApplicationSet",
+                        "AppProject",
+                        "PriorityClass",
+                        "PriorityLevelConfiguration",
+                        "ValidatingAdmissionPolicy",
+                        "ValidatingAdmissionPolicyBinding",
+                    },
+                )
 
                 appset = extract_manifest_by_kind(docs, "ApplicationSet")
                 appproj = extract_manifest_by_kind(docs, "AppProject")
@@ -944,8 +970,8 @@ class InstallationArgoCDChartTests(unittest.TestCase):
                 self.assertFalse(appset["spec"]["template"]["metadata"].get("finalizers"))
 
     def test_w7_disjoint_vocabulary_no_leaks_and_structural_isomorphism(self) -> None:
-        nw_text = yaml.safe_dump_all(self.nordwerk_manifests, sort_keys=True)
-        sl_text = yaml.safe_dump_all(self.suedlicht_manifests, sort_keys=True)
+        nw_text = yaml.safe_dump_all(self.nordwerk_manifests, sort_keys=True, width=10_000)
+        sl_text = yaml.safe_dump_all(self.suedlicht_manifests, sort_keys=True, width=10_000)
 
         for forbidden_in_nw in (
             "suedlicht",
