@@ -1,0 +1,18 @@
+schema: workspaces/v1
+stream:
+  name: versand
+  lifecycle: active
+  size: medium
+  pool: own
+  runtime: sandboxed
+  access: admin
+  usesKernel: true
+  dataClass: vertraulich
+  modelTokensPerDay: 1500000
+  offers:
+    - namespace: fracht
+      service: status-feed
+      port: 8443
+      outputDataClass: normal
+  reaches: []
+  ring: 0

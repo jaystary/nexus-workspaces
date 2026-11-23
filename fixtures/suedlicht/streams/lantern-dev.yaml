@@ -1,0 +1,18 @@
+schema: workspaces/v1
+stream:
+  name: lantern-dev
+  lifecycle: sleeping
+  size: xl
+  pool: own
+  runtime: default
+  access: admin
+  usesKernel: false
+  dataClass: open
+  modelTokensPerDay: 800000
+  delivery:
+    repo: https://code.suedlicht.example.net/suedlicht/lantern-dev.git
+    path: apps
+    revision: trunk
+  offers: []
+  reaches: []
+  ring: 0

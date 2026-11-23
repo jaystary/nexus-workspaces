@@ -1,0 +1,945 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.workspace.example.org/v1/installation.schema.json",
+  "title": "Workspace Layer Installation Declaration",
+  "description": "Strict Draft 2020-12 schema for installation.yaml (SPEC.md sections 4.1 and 4.2). Rejects Task budgets, prices, and undeclared properties (W3, W21).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "installation"
+  ],
+  "properties": {
+    "schema": {
+      "type": "string",
+      "const": "workspaces/v1"
+    },
+    "installation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "factory",
+        "modelTokensPerDay",
+        "capacity",
+        "identity",
+        "git",
+        "delivery",
+        "controller",
+        "registry",
+        "core",
+        "entry",
+        "host",
+        "storage",
+        "rings",
+        "sizes",
+        "pools",
+        "runtimes",
+        "dataClasses",
+        "hostedModelClearance",
+        "snapshots",
+        "labelPrefix"
+      ],
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/dnsLabel",
+          "description": "Installation name (RFC 1123 DNS label)."
+        },
+        "factory": {
+          "$ref": "#/$defs/factoryName",
+          "description": "The single Factory of this installation (D10, W3; DNS label, 1 to 30 characters)."
+        },
+        "modelTokensPerDay": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991,
+          "description": "Shared daily model token cap enforced at the gateway for all Streams in the installation."
+        },
+        "capacity": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "cpu",
+            "memory"
+          ],
+          "properties": {
+            "cpu": {
+              "$ref": "#/$defs/cpuQuantity"
+            },
+            "memory": {
+              "$ref": "#/$defs/byteQuantity"
+            }
+          }
+        },
+        "identity": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "issuer",
+            "port",
+            "adminUrl",
+            "tokenProxyPath",
+            "groupClaim",
+            "groupScheme"
+          ],
+          "properties": {
+            "issuer": {
+              "$ref": "#/$defs/httpsUrl"
+            },
+            "service": {
+              "$ref": "#/$defs/namespacedServiceName"
+            },
+            "port": {
+              "$ref": "#/$defs/portNumber"
+            },
+            "podSelector": {
+              "$ref": "#/$defs/k8sLabelMap"
+            },
+            "egressCidrs": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {
+                "$ref": "#/$defs/cidr"
+              }
+            },
+            "adminUrl": {
+              "$ref": "#/$defs/httpsUrl"
+            },
+            "tokenProxyPath": {
+              "$ref": "#/$defs/urlPath"
+            },
+            "groupClaim": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9_.:-]+$"
+            },
+            "groupScheme": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "pattern": "^(?:[A-Za-z0-9_./:-]|\\{(?:factory|stream|role)\\})+$",
+              "allOf": [
+                {
+                  "pattern": "\\{factory\\}"
+                },
+                {
+                  "pattern": "\\{stream\\}"
+                },
+                {
+                  "pattern": "\\{role\\}"
+                }
+              ]
+            }
+          },
+          "oneOf": [
+            {
+              "description": "In-cluster identity service targeted via Kubernetes Service and podSelector.",
+              "required": [
+                "service",
+                "podSelector"
+              ],
+              "not": {
+                "required": [
+                  "egressCidrs"
+                ]
+              }
+            },
+            {
+              "description": "External identity service targeted via explicit egressCidrs.",
+              "required": [
+                "egressCidrs"
+              ],
+              "not": {
+                "anyOf": [
+                  {
+                    "required": [
+                      "service"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "podSelector"
+                    ]
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "git": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "declarationRepo",
+            "apiUrl",
+            "provider",
+            "statusContext"
+          ],
+          "properties": {
+            "declarationRepo": {
+              "$ref": "#/$defs/httpsUrl"
+            },
+            "apiUrl": {
+              "$ref": "#/$defs/httpsUrl"
+            },
+            "provider": {
+              "$ref": "#/$defs/providerName"
+            },
+            "statusContext": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 63,
+              "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$"
+            }
+          }
+        },
+        "delivery": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "namespace",
+            "podSelector",
+            "catalogSources"
+          ],
+          "properties": {
+            "namespace": {
+              "$ref": "#/$defs/dnsLabel"
+            },
+            "podSelector": {
+              "$ref": "#/$defs/k8sLabelMap"
+            },
+            "catalogSources": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": {
+                "$ref": "#/$defs/httpsOrOciUrl"
+              }
+            }
+          }
+        },
+        "controller": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "namespace",
+            "podSelector",
+            "serviceAccount",
+            "identityClientId",
+            "webhookSecretName"
+          ],
+          "properties": {
+            "namespace": {
+              "$ref": "#/$defs/dnsLabel"
+            },
+            "podSelector": {
+              "$ref": "#/$defs/k8sLabelMap"
+            },
+            "serviceAccount": {
+              "$ref": "#/$defs/dnsSubdomain"
+            },
+            "identityClientId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9._:@/-]+$"
+            },
+            "webhookSecretName": {
+              "$ref": "#/$defs/dnsSubdomain"
+            }
+          }
+        },
+        "registry": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "url"
+          ],
+          "properties": {
+            "url": {
+              "$ref": "#/$defs/httpsOrOciUrl"
+            }
+          }
+        },
+        "core": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kernel",
+            "gateway",
+            "telemetry",
+            "kernelAudience",
+            "trustDomain",
+            "kernelSpiffeId",
+            "controllerSpiffeId",
+            "spiffeTrustBundleConfigMap",
+            "metricsQuery",
+            "usageKinds"
+          ],
+          "properties": {
+            "kernel": {
+              "$ref": "#/$defs/coreServiceEndpoint"
+            },
+            "gateway": {
+              "$ref": "#/$defs/coreServiceEndpoint"
+            },
+            "telemetry": {
+              "$ref": "#/$defs/coreServiceEndpoint"
+            },
+            "kernelAudience": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "pattern": "^[A-Za-z0-9._:@/-]+$"
+            },
+            "trustDomain": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255,
+              "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,253}[a-z0-9])?$"
+            },
+            "kernelSpiffeId": {
+              "$ref": "#/$defs/spiffeId"
+            },
+            "controllerSpiffeId": {
+              "$ref": "#/$defs/spiffeId"
+            },
+            "spiffeTrustBundleConfigMap": {
+              "$ref": "#/$defs/namespacedSubdomain"
+            },
+            "metricsQuery": {
+              "$ref": "#/$defs/httpOrHttpsUrl"
+            },
+            "usageKinds": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "cpu",
+                "memory",
+                "storage",
+                "ownNode"
+              ],
+              "properties": {
+                "cpu": {
+                  "$ref": "#/$defs/usageKindSpec"
+                },
+                "memory": {
+                  "$ref": "#/$defs/usageKindSpec"
+                },
+                "storage": {
+                  "$ref": "#/$defs/usageKindSpec"
+                },
+                "ownNode": {
+                  "$ref": "#/$defs/usageKindSpec"
+                }
+              }
+            }
+          }
+        },
+        "entry": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "gateway",
+            "dataPlaneNamespace",
+            "podSelector",
+            "domain"
+          ],
+          "properties": {
+            "gateway": {
+              "$ref": "#/$defs/namespacedDnsLabel"
+            },
+            "dataPlaneNamespace": {
+              "$ref": "#/$defs/dnsLabel"
+            },
+            "podSelector": {
+              "$ref": "#/$defs/k8sLabelMap"
+            },
+            "domain": {
+              "$ref": "#/$defs/entryDomain"
+            }
+          }
+        },
+        "host": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "apiServerEgress",
+            "cniPolicyKind",
+            "dns"
+          ],
+          "properties": {
+            "apiServerEgress": {
+              "type": "string",
+              "enum": [
+                "cniEntity",
+                "cidrs"
+              ]
+            },
+            "cniPolicyKind": {
+              "type": "string",
+              "minLength": 2,
+              "maxLength": 63,
+              "pattern": "^[A-Z][A-Za-z0-9]{1,62}$"
+            },
+            "apiServerCidrs": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": {
+                "$ref": "#/$defs/cidr"
+              }
+            },
+            "dns": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "namespace",
+                "podSelector",
+                "port"
+              ],
+              "properties": {
+                "namespace": {
+                  "$ref": "#/$defs/dnsLabel"
+                },
+                "podSelector": {
+                  "$ref": "#/$defs/k8sLabelMap"
+                },
+                "port": {
+                  "$ref": "#/$defs/portNumber"
+                }
+              }
+            }
+          },
+          "allOf": [
+            {
+              "if": {
+                "properties": {
+                  "apiServerEgress": {
+                    "const": "cidrs"
+                  }
+                },
+                "required": [
+                  "apiServerEgress"
+                ]
+              },
+              "then": {
+                "required": [
+                  "apiServerCidrs"
+                ],
+                "properties": {
+                  "apiServerCidrs": {
+                    "minItems": 1
+                  }
+                }
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "apiServerEgress": {
+                    "const": "cniEntity"
+                  }
+                },
+                "required": [
+                  "apiServerEgress"
+                ]
+              },
+              "then": {
+                "properties": {
+                  "apiServerCidrs": {
+                    "maxItems": 0
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "storage": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "controlPlaneClass",
+            "volumeSnapshotClass"
+          ],
+          "properties": {
+            "controlPlaneClass": {
+              "$ref": "#/$defs/dnsSubdomain"
+            },
+            "volumeSnapshotClass": {
+              "$ref": "#/$defs/dnsSubdomain"
+            }
+          }
+        },
+        "rings": {
+          "type": "object",
+          "minProperties": 1,
+          "patternProperties": {
+            "^(?:0|[1-9][0-9]*)$": {
+              "$ref": "#/$defs/ringPin"
+            }
+          },
+          "additionalProperties": false
+        },
+        "sizes": {
+          "type": "object",
+          "minProperties": 1,
+          "patternProperties": {
+            "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$": {
+              "$ref": "#/$defs/sizeClass"
+            }
+          },
+          "additionalProperties": false
+        },
+        "pools": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "controlPlane",
+            "shared",
+            "own"
+          ],
+          "properties": {
+            "controlPlane": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "nodeSelector"
+              ],
+              "properties": {
+                "nodeSelector": {
+                  "$ref": "#/$defs/k8sLabelMap"
+                }
+              }
+            },
+            "shared": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "nodeSelector"
+              ],
+              "properties": {
+                "nodeSelector": {
+                  "$ref": "#/$defs/k8sLabelMap"
+                }
+              }
+            },
+            "own": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "provisioner",
+                "nodeClass",
+                "sandboxedNodeClass"
+              ],
+              "properties": {
+                "provisioner": {
+                  "type": "string",
+                  "const": "karpenter"
+                },
+                "nodeClass": {
+                  "$ref": "#/$defs/dnsSubdomain"
+                },
+                "sandboxedNodeClass": {
+                  "$ref": "#/$defs/dnsSubdomain"
+                }
+              }
+            }
+          }
+        },
+        "runtimes": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "allowed",
+            "sandboxed"
+          ],
+          "properties": {
+            "allowed": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {
+                "$ref": "#/$defs/dnsSubdomain"
+              }
+            },
+            "sandboxed": {
+              "$ref": "#/$defs/dnsSubdomain"
+            }
+          }
+        },
+        "dataClasses": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/dnsLabel"
+          }
+        },
+        "hostedModelClearance": {
+          "$ref": "#/$defs/dnsLabel"
+        },
+        "declassifications": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "stream",
+              "service",
+              "outputDataClass"
+            ],
+            "properties": {
+              "stream": {
+                "$ref": "#/$defs/streamName"
+              },
+              "service": {
+                "$ref": "#/$defs/offerServiceName"
+              },
+              "outputDataClass": {
+                "$ref": "#/$defs/dnsLabel"
+              }
+            }
+          }
+        },
+        "snapshots": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "everyHours",
+            "keep"
+          ],
+          "properties": {
+            "everyHours": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "keep": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        },
+        "labelPrefix": {
+          "$ref": "#/$defs/qualifiedDnsName"
+        }
+      }
+    }
+  },
+  "$defs": {
+    "dnsLabel": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 63,
+      "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
+    },
+    "factoryName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 30,
+      "pattern": "^[a-z0-9](?:[a-z0-9-]{0,28}[a-z0-9])?$"
+    },
+    "streamName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 35,
+      "pattern": "^[a-z](?:[a-z0-9-]{0,33}[a-z0-9])?$"
+    },
+    "offerServiceName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 57,
+      "pattern": "^[a-z](?:[a-z0-9-]{0,55}[a-z0-9])?$"
+    },
+    "dnsSubdomain": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 253,
+      "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$"
+    },
+    "qualifiedDnsName": {
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 253,
+      "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
+    },
+    "entryDomain": {
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 214,
+      "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$",
+      "description": "Domain bounded at 214 chars so sa.<35-char-stream>.<domain> stays within 253 chars."
+    },
+    "namespacedDnsLabel": {
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 127,
+      "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
+    },
+    "namespacedServiceName": {
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 127,
+      "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?/[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$"
+    },
+    "namespacedSubdomain": {
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 317,
+      "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$"
+    },
+    "providerName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 32,
+      "pattern": "^[a-z][a-z0-9-]{0,31}$"
+    },
+    "portNumber": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65535
+    },
+    "httpsUrl": {
+      "type": "string",
+      "minLength": 9,
+      "maxLength": 2048,
+      "pattern": "^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*(?::(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(?:/[A-Za-z0-9._~:@!$&'()*+,;=%/-]*)?$"
+    },
+    "httpOrHttpsUrl": {
+      "type": "string",
+      "minLength": 8,
+      "maxLength": 2048,
+      "pattern": "^https?://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*(?::(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(?:/[A-Za-z0-9._~:@!$&'()*+,;=%/-]*)?$"
+    },
+    "httpsOrOciUrl": {
+      "type": "string",
+      "minLength": 7,
+      "maxLength": 2048,
+      "pattern": "^(?:https|oci)://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*(?::(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(?:/[A-Za-z0-9._~:@!$&'()*+,;=%/-]*)?$"
+    },
+    "urlPath": {
+      "type": "string",
+      "minLength": 2,
+      "maxLength": 512,
+      "pattern": "^/(?:[A-Za-z0-9._~-]+(?:/[A-Za-z0-9._~-]+)*)$"
+    },
+    "spiffeId": {
+      "type": "string",
+      "minLength": 12,
+      "maxLength": 2048,
+      "pattern": "^spiffe://[a-z0-9](?:[a-z0-9._-]{0,253}[a-z0-9])?(?:/(?:[A-Za-z0-9_-][A-Za-z0-9._-]*|\\.[A-Za-z0-9_-][A-Za-z0-9._-]*))+$"
+    },
+    "cidr": {
+      "type": "string",
+      "oneOf": [
+        {
+          "pattern": "^(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/(?:3[0-2]|[12]?[0-9])$"
+        },
+        {
+          "pattern": "^(?:(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,7}:|(?:[0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,5}(?::[0-9a-fA-F]{1,4}){1,2}|(?:[0-9a-fA-F]{1,4}:){1,4}(?::[0-9a-fA-F]{1,4}){1,3}|(?:[0-9a-fA-F]{1,4}:){1,3}(?::[0-9a-fA-F]{1,4}){1,4}|(?:[0-9a-fA-F]{1,4}:){1,2}(?::[0-9a-fA-F]{1,4}){1,5}|[0-9a-fA-F]{1,4}:(?::[0-9a-fA-F]{1,4}){1,6}|:(?:(?::[0-9a-fA-F]{1,4}){1,7}|:))/(?:12[0-8]|1[01][0-9]|[1-9]?[0-9])$"
+        }
+      ]
+    },
+    "cpuQuantity": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 32,
+      "pattern": "^(?:[1-9][0-9]*m|[1-9][0-9]*(?:\\.[0-9]{1,3})?|0\\.(?:[1-9][0-9]{0,2}|0[1-9][0-9]?|00[1-9]))$"
+    },
+    "byteQuantity": {
+      "type": "string",
+      "minLength": 2,
+      "maxLength": 32,
+      "pattern": "^(?:[1-9][0-9]*(?:\\.[0-9]+)?|0\\.0*[1-9][0-9]*)(?:Ki|Mi|Gi|Ti|Pi|Ei|k|M|G|T|P|E)$"
+    },
+    "k8sLabelMap": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {
+        "type": "string",
+        "maxLength": 317
+      },
+      "patternProperties": {
+        "^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*/)?[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$": {
+          "type": "string",
+          "maxLength": 63,
+          "pattern": "^(?:[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?)?$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "coreServiceEndpoint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "service",
+        "port",
+        "podSelector"
+      ],
+      "properties": {
+        "service": {
+          "$ref": "#/$defs/namespacedServiceName"
+        },
+        "port": {
+          "$ref": "#/$defs/portNumber"
+        },
+        "podSelector": {
+          "$ref": "#/$defs/k8sLabelMap"
+        }
+      }
+    },
+    "usageKindSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "unit"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-z][a-z0-9._-]{0,63}$"
+        },
+        "unit": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[A-Za-z0-9._/-]{1,64}$"
+        }
+      }
+    },
+    "ociChartRef": {
+      "type": "string",
+      "minLength": 84,
+      "maxLength": 1024,
+      "pattern": "^oci://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*(?::(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(?:/[a-z0-9]+(?:(?:[._]|__|[-]+)[a-z0-9]+)*)+:(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z.-]+)?@sha256:[0-9a-f]{64}$"
+    },
+    "pinnedImageRef": {
+      "type": "string",
+      "minLength": 75,
+      "maxLength": 1024,
+      "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*(?::(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(?:/[a-z0-9]+(?:(?:[._]|__|[-]+)[a-z0-9]+)*)+(?::[A-Za-z0-9_][A-Za-z0-9._-]{0,127})?@sha256:[0-9a-f]{64}$"
+    },
+    "ringPin": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "vclusterChart",
+        "boundaryChart",
+        "kubernetesVersion",
+        "images"
+      ],
+      "properties": {
+        "vclusterChart": {
+          "$ref": "#/$defs/ociChartRef"
+        },
+        "boundaryChart": {
+          "$ref": "#/$defs/ociChartRef"
+        },
+        "kubernetesVersion": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)$"
+        },
+        "images": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "vcluster",
+            "kubernetes",
+            "coredns"
+          ],
+          "properties": {
+            "vcluster": {
+              "$ref": "#/$defs/pinnedImageRef"
+            },
+            "kubernetes": {
+              "$ref": "#/$defs/pinnedImageRef"
+            },
+            "coredns": {
+              "$ref": "#/$defs/pinnedImageRef"
+            },
+            "rewriteHosts": {
+              "$ref": "#/$defs/pinnedImageRef"
+            }
+          }
+        }
+      }
+    },
+    "sizeClass": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "controlPlane",
+        "workloads"
+      ],
+      "properties": {
+        "controlPlane": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "cpu",
+            "memory",
+            "storage",
+            "ephemeralStorage"
+          ],
+          "properties": {
+            "cpu": {
+              "$ref": "#/$defs/cpuQuantity"
+            },
+            "memory": {
+              "$ref": "#/$defs/byteQuantity"
+            },
+            "storage": {
+              "$ref": "#/$defs/byteQuantity"
+            },
+            "ephemeralStorage": {
+              "$ref": "#/$defs/byteQuantity"
+            }
+          }
+        },
+        "workloads": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "cpu",
+            "memory",
+            "storage",
+            "ephemeralStorage",
+            "pods",
+            "claims",
+            "objects"
+          ],
+          "properties": {
+            "cpu": {
+              "$ref": "#/$defs/cpuQuantity"
+            },
+            "memory": {
+              "$ref": "#/$defs/byteQuantity"
+            },
+            "storage": {
+              "$ref": "#/$defs/byteQuantity"
+            },
+            "ephemeralStorage": {
+              "$ref": "#/$defs/byteQuantity"
+            },
+            "pods": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "claims": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "objects": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        }
+      }
+    }
+  }
+}

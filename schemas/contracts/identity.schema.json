@@ -1,0 +1,905 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.workspace.example.org/v1/contracts/identity.schema.json",
+  "title": "Zentrale Identity Service Contract",
+  "description": "Strict Draft 2020-12 contract schema for the replaceable Zentrale identity service (SPEC.md sections 5.7, 6, 7.1, D19, W15, W16, W18).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract",
+    "provider",
+    "discovery",
+    "humanTokens",
+    "workloadClientAssertion",
+    "adminJwksApi",
+    "keySetRotation"
+  ],
+  "properties": {
+    "contract": {
+      "type": "string",
+      "const": "workspaces.zentrale.identity/v1"
+    },
+    "provider": {
+      "$ref": "#/$defs/providerName"
+    },
+    "discovery": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "issuer",
+        "jwksUri",
+        "tokenEndpoint",
+        "authorizationEndpoint",
+        "supportedSigningAlgorithms",
+        "tokenEndpointAuthMethods"
+      ],
+      "properties": {
+        "issuer": {
+          "$ref": "#/$defs/httpsUrl"
+        },
+        "jwksUri": {
+          "$ref": "#/$defs/httpsUrl"
+        },
+        "tokenEndpoint": {
+          "$ref": "#/$defs/httpsUrl"
+        },
+        "authorizationEndpoint": {
+          "$ref": "#/$defs/httpsUrl"
+        },
+        "supportedSigningAlgorithms": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": [
+              "RS256",
+              "RS384",
+              "RS512",
+              "PS256",
+              "PS384",
+              "PS512",
+              "ES256",
+              "ES384",
+              "ES512",
+              "EdDSA"
+            ]
+          }
+        },
+        "tokenEndpointAuthMethods": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "contains": {
+            "const": "private_key_jwt"
+          }
+        }
+      }
+    },
+    "humanTokens": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "separateAudienceTokens",
+        "maxLifetimeSeconds",
+        "workspace",
+        "kernel"
+      ],
+      "properties": {
+        "separateAudienceTokens": {
+          "type": "boolean",
+          "const": true,
+          "description": "D19: separate audience-scoped tokens for workspace virtual API servers vs the kernel Client API."
+        },
+        "maxLifetimeSeconds": {
+          "type": "integer",
+          "minimum": 60,
+          "maximum": 900
+        },
+        "workspace": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "audiencePrefix",
+            "requiredClaims",
+            "groupClaim",
+            "groupScheme"
+          ],
+          "properties": {
+            "audiencePrefix": {
+              "type": "string",
+              "const": "stream-"
+            },
+            "requiredClaims": {
+              "type": "array",
+              "minItems": 4,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "allOf": [
+                {
+                  "contains": {
+                    "const": "iss"
+                  }
+                },
+                {
+                  "contains": {
+                    "const": "aud"
+                  }
+                },
+                {
+                  "contains": {
+                    "const": "sub"
+                  }
+                },
+                {
+                  "contains": {
+                    "const": "exp"
+                  }
+                }
+              ]
+            },
+            "groupClaim": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9_.:-]+$"
+            },
+            "groupScheme": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "pattern": "^(?:[A-Za-z0-9_./:-]|\\{(?:factory|stream|role)\\})+$",
+              "allOf": [
+                {
+                  "pattern": "\\{factory\\}"
+                },
+                {
+                  "pattern": "\\{stream\\}"
+                },
+                {
+                  "pattern": "\\{role\\}"
+                }
+              ]
+            }
+          }
+        },
+        "kernel": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "audience",
+            "requiredClaims"
+          ],
+          "properties": {
+            "audience": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "pattern": "^[A-Za-z0-9._:@/-]+$",
+              "not": {
+                "pattern": "^stream-"
+              }
+            },
+            "requiredClaims": {
+              "type": "array",
+              "minItems": 7,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "allOf": [
+                {
+                  "contains": {
+                    "const": "iss"
+                  }
+                },
+                {
+                  "contains": {
+                    "const": "aud"
+                  }
+                },
+                {
+                  "contains": {
+                    "const": "sub"
+                  }
+                },
+                {
+                  "contains": {
+                    "const": "exp"
+                  }
+                },
+                {
+                  "contains": {
+                    "const": "nbf"
+                  }
+                },
+                {
+                  "contains": {
+                    "const": "roles"
+                  }
+                },
+                {
+                  "contains": {
+                    "const": "human"
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    "workloadClientAssertion": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "clientAssertionType",
+        "tokenProxyPath",
+        "staticClientSecretAllowed",
+        "issuerPerStreamBoundToClients",
+        "maxLifetimeSeconds"
+      ],
+      "properties": {
+        "clientAssertionType": {
+          "type": "string",
+          "const": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+        },
+        "tokenProxyPath": {
+          "$ref": "#/$defs/urlPath"
+        },
+        "staticClientSecretAllowed": {
+          "type": "boolean",
+          "const": false
+        },
+        "issuerPerStreamBoundToClients": {
+          "type": "boolean",
+          "const": true
+        },
+        "maxLifetimeSeconds": {
+          "type": "integer",
+          "minimum": 60,
+          "maximum": 600
+        }
+      }
+    },
+    "adminJwksApi": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "baseUrl",
+        "authMethod",
+        "staticSecretAllowed",
+        "jwksSourcePath",
+        "syncIntervalSeconds",
+        "operations"
+      ],
+      "properties": {
+        "baseUrl": {
+          "$ref": "#/$defs/httpsUrl"
+        },
+        "authMethod": {
+          "type": "string",
+          "const": "rfc7523_client_assertion"
+        },
+        "staticSecretAllowed": {
+          "type": "boolean",
+          "const": false
+        },
+        "jwksSourcePath": {
+          "type": "string",
+          "const": "/openid/v1/jwks"
+        },
+        "syncIntervalSeconds": {
+          "type": "integer",
+          "minimum": 60,
+          "maximum": 86400
+        },
+        "operations": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "register",
+            "rotate",
+            "remove"
+          ],
+          "properties": {
+            "register": {
+              "$ref": "#/$defs/httpOperation"
+            },
+            "rotate": {
+              "$ref": "#/$defs/httpOperation"
+            },
+            "remove": {
+              "$ref": "#/$defs/httpOperation"
+            }
+          }
+        }
+      }
+    },
+    "keySetRotation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "dualKeyOverlapRequired",
+        "zeroDowntimeReload"
+      ],
+      "properties": {
+        "dualKeyOverlapRequired": {
+          "type": "boolean",
+          "const": true
+        },
+        "zeroDowntimeReload": {
+          "type": "boolean",
+          "const": true
+        }
+      }
+    },
+    "samplePayloads": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "oidcDiscovery": {
+          "$ref": "#/$defs/oidcDiscoveryDocument"
+        },
+        "publicJwks": {
+          "$ref": "#/$defs/publicJwks"
+        },
+        "workspaceHumanToken": {
+          "$ref": "#/$defs/workspaceHumanTokenClaims"
+        },
+        "kernelHumanToken": {
+          "$ref": "#/$defs/kernelHumanTokenClaims"
+        },
+        "workloadAssertion": {
+          "$ref": "#/$defs/workloadClientAssertionClaims"
+        },
+        "jwksRegistration": {
+          "$ref": "#/$defs/staticJwksRegistration"
+        }
+      }
+    }
+  },
+  "$defs": {
+    "providerName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 32,
+      "pattern": "^[a-z][a-z0-9-]{0,31}$"
+    },
+    "streamName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 35,
+      "pattern": "^[a-z](?:[a-z0-9-]{0,33}[a-z0-9])?$"
+    },
+    "httpsUrl": {
+      "type": "string",
+      "minLength": 9,
+      "maxLength": 2048,
+      "pattern": "^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*(?::(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(?:/[A-Za-z0-9._~:@!$&'()*+,;=%/-]*)?$"
+    },
+    "streamSaIssuerUrl": {
+      "type": "string",
+      "minLength": 14,
+      "maxLength": 261,
+      "pattern": "^https://sa\\.[a-z](?:[a-z0-9-]{0,33}[a-z0-9])?\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
+    },
+    "urlPath": {
+      "type": "string",
+      "minLength": 2,
+      "maxLength": 512,
+      "pattern": "^/(?:[A-Za-z0-9._~-]+(?:/[A-Za-z0-9._~-]+)*)$"
+    },
+    "httpOperation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "method",
+        "pathTemplate"
+      ],
+      "properties": {
+        "method": {
+          "type": "string",
+          "enum": [
+            "GET",
+            "POST",
+            "PUT",
+            "PATCH",
+            "DELETE"
+          ]
+        },
+        "pathTemplate": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 512,
+          "pattern": "^/[A-Za-z0-9._~/{}-]+$"
+        }
+      }
+    },
+    "base64Url": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_-]+$"
+    },
+    "base64Std": {
+      "type": "string",
+      "minLength": 4,
+      "pattern": "^[A-Za-z0-9+/]+=*$"
+    },
+    "publicJwk": {
+      "description": "Normalized public JSON Web Key projection; optional X.509 public metadata (x5c, x5t, x5t#S256) is permitted while private key parameters (d, p, q, dp, dq, qi, oth) are rejected.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kty",
+            "kid",
+            "use",
+            "alg",
+            "n",
+            "e"
+          ],
+          "properties": {
+            "kty": {
+              "const": "RSA"
+            },
+            "kid": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "use": {
+              "const": "sig"
+            },
+            "alg": {
+              "type": "string",
+              "enum": [
+                "RS256",
+                "RS384",
+                "RS512",
+                "PS256",
+                "PS384",
+                "PS512"
+              ]
+            },
+            "n": {
+              "$ref": "#/$defs/base64Url"
+            },
+            "e": {
+              "$ref": "#/$defs/base64Url"
+            },
+            "x5c": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "$ref": "#/$defs/base64Std"
+              }
+            },
+            "x5t": {
+              "$ref": "#/$defs/base64Url"
+            },
+            "x5t#S256": {
+              "$ref": "#/$defs/base64Url"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kty",
+            "kid",
+            "use",
+            "alg",
+            "crv",
+            "x",
+            "y"
+          ],
+          "properties": {
+            "kty": {
+              "const": "EC"
+            },
+            "kid": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "use": {
+              "const": "sig"
+            },
+            "alg": {
+              "type": "string",
+              "enum": [
+                "ES256",
+                "ES384",
+                "ES512"
+              ]
+            },
+            "crv": {
+              "type": "string",
+              "enum": [
+                "P-256",
+                "P-384",
+                "P-521"
+              ]
+            },
+            "x": {
+              "$ref": "#/$defs/base64Url"
+            },
+            "y": {
+              "$ref": "#/$defs/base64Url"
+            },
+            "x5c": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "$ref": "#/$defs/base64Std"
+              }
+            },
+            "x5t": {
+              "$ref": "#/$defs/base64Url"
+            },
+            "x5t#S256": {
+              "$ref": "#/$defs/base64Url"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kty",
+            "kid",
+            "use",
+            "alg",
+            "crv",
+            "x"
+          ],
+          "properties": {
+            "kty": {
+              "const": "OKP"
+            },
+            "kid": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "use": {
+              "const": "sig"
+            },
+            "alg": {
+              "const": "EdDSA"
+            },
+            "crv": {
+              "type": "string",
+              "enum": [
+                "Ed25519",
+                "Ed448"
+              ]
+            },
+            "x": {
+              "$ref": "#/$defs/base64Url"
+            },
+            "x5c": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "$ref": "#/$defs/base64Std"
+              }
+            },
+            "x5t": {
+              "$ref": "#/$defs/base64Url"
+            },
+            "x5t#S256": {
+              "$ref": "#/$defs/base64Url"
+            }
+          }
+        }
+      ]
+    },
+    "publicJwks": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "keys"
+      ],
+      "properties": {
+        "keys": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/publicJwk"
+          }
+        }
+      }
+    },
+    "oidcDiscoveryDocument": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Normalized adapter projection of the OIDC Discovery 1.0 document; provider-specific extra metadata fields are discarded by the adapter.",
+      "required": [
+        "issuer",
+        "jwks_uri",
+        "token_endpoint",
+        "authorization_endpoint",
+        "response_types_supported",
+        "subject_types_supported",
+        "id_token_signing_alg_values_supported",
+        "token_endpoint_auth_methods_supported"
+      ],
+      "properties": {
+        "issuer": {
+          "$ref": "#/$defs/httpsUrl"
+        },
+        "jwks_uri": {
+          "$ref": "#/$defs/httpsUrl"
+        },
+        "token_endpoint": {
+          "$ref": "#/$defs/httpsUrl"
+        },
+        "authorization_endpoint": {
+          "$ref": "#/$defs/httpsUrl"
+        },
+        "response_types_supported": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          }
+        },
+        "subject_types_supported": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": [
+              "public",
+              "pairwise"
+            ]
+          }
+        },
+        "id_token_signing_alg_values_supported": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 32
+          }
+        },
+        "token_endpoint_auth_methods_supported": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "contains": {
+            "const": "private_key_jwt"
+          }
+        }
+      }
+    },
+    "workspaceHumanTokenClaims": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Normalized adapter projection of workspace virtual API server human token claims (D19); the configured identity.groupClaim is mapped to groups and provider-specific extra claims are ignored at the adapter boundary.",
+      "required": [
+        "iss",
+        "aud",
+        "sub",
+        "exp",
+        "groups"
+      ],
+      "properties": {
+        "iss": {
+          "$ref": "#/$defs/httpsUrl"
+        },
+        "aud": {
+          "type": "string",
+          "pattern": "^stream-[a-z](?:[a-z0-9-]{0,33}[a-z0-9])?$"
+        },
+        "sub": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "exp": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "iat": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "nbf": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "groups": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          }
+        }
+      }
+    },
+    "kernelHumanTokenClaims": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Normalized adapter projection of kernel Client API edge human token claims (D19, SPEC.md section 7.1); provider-specific extra claims are ignored at the adapter boundary.",
+      "required": [
+        "iss",
+        "aud",
+        "sub",
+        "exp",
+        "nbf",
+        "roles",
+        "human"
+      ],
+      "properties": {
+        "iss": {
+          "$ref": "#/$defs/httpsUrl"
+        },
+        "aud": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^[A-Za-z0-9._:@/-]+$",
+          "not": {
+            "pattern": "^stream-"
+          }
+        },
+        "sub": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "exp": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "nbf": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "iat": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "roles": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "human": {
+          "oneOf": [
+            {
+              "type": "boolean",
+              "const": true
+            },
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            }
+          ]
+        }
+      }
+    },
+    "workloadClientAssertionClaims": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Normalized adapter projection of an RFC 7523 workload ServiceAccount client assertion JWT; Kubernetes-specific metadata claims (such as kubernetes.io) are stripped during normalization.",
+      "required": [
+        "iss",
+        "sub",
+        "aud",
+        "jti",
+        "exp",
+        "iat"
+      ],
+      "properties": {
+        "iss": {
+          "$ref": "#/$defs/streamSaIssuerUrl"
+        },
+        "sub": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "aud": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/httpsUrl"
+            },
+            {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {
+                "$ref": "#/$defs/httpsUrl"
+              }
+            }
+          ]
+        },
+        "jti": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 128
+        },
+        "exp": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "iat": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "nbf": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "staticJwksRegistration": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "stream",
+        "issuer",
+        "allowedClientIds",
+        "jwks"
+      ],
+      "properties": {
+        "stream": {
+          "$ref": "#/$defs/streamName"
+        },
+        "issuer": {
+          "$ref": "#/$defs/streamSaIssuerUrl"
+        },
+        "allowedClientIds": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "jwks": {
+          "$ref": "#/$defs/publicJwks"
+        }
+      }
+    }
+  }
+}

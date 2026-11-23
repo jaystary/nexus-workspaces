@@ -1,0 +1,14 @@
+schema: workspaces/v1
+stream:
+  name: pruefstand
+  lifecycle: detached
+  size: small
+  pool: shared
+  runtime: sandboxed
+  access: gitops
+  usesKernel: false
+  dataClass: normal
+  modelTokensPerDay: 0
+  offers: []
+  reaches: []
+  ring: 0

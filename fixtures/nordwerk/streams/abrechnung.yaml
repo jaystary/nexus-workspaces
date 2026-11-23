@@ -1,0 +1,21 @@
+schema: workspaces/v1
+stream:
+  name: abrechnung
+  lifecycle: draining
+  size: small
+  pool: shared
+  runtime: default
+  access: gitops
+  usesKernel: true
+  dataClass: normal
+  modelTokensPerDay: 1000000
+  delivery:
+    repo: https://git.nordwerk.example.org/nordwerk/abrechnung.git
+    path: manifests/prod
+    revision: release/v2.4
+  offers: []
+  reaches:
+    - stream: lagerplanung
+      service: lager-api
+      port: 8080
+  ring: 1

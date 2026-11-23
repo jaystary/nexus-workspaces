@@ -1,0 +1,14 @@
+schema: workspaces/v1
+stream:
+  name: anchor-old
+  lifecycle: detached
+  size: compact
+  pool: shared
+  runtime: sandboxed
+  access: gitops
+  usesKernel: false
+  dataClass: secret
+  modelTokensPerDay: 0
+  offers: []
+  reaches: []
+  ring: 0

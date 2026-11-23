@@ -1,0 +1,4 @@
+# Invalid counter-example: tombstone entry starts with digit (RFC 1035)
+schema: workspaces/v1
+tombstones:
+- 9retired

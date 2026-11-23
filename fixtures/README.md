@@ -1,8 +1,9 @@
 # Fixtures
 
-Disjoint invented declaration fixture sets (`nordwerk/` and `suedlicht/`) and negative counter-examples used to prove schema validation (`WS1b`), universality (`W7`, `WS1c`), and `check` rules (`WS4b`).
+Disjoint invented declaration fixture sets (`nordwerk/` and `suedlicht/`) and negative counter-examples (`invalid/`) used to prove schema validation (`WS1b`), universality (`W7`, `WS1c`), Zentrale service replacement (`W18`), and `check` rules (`WS4b`).
 
-- `nordwerk/`: first invented installation, Factory, and Stream vocabulary (`WS1b`).
-- `suedlicht/`: second disjoint invented vocabulary proving `W7` universality (`WS1b`, `WS1c`).
+- `nordwerk/`: first invented installation, Factory, Stream, tombstone, and Zentrale contract set (`WS1b`), plus `nordwerk/zentrale-swap/` demonstrating `W18` replacement of all four Zentrale services without modifying `streams/*.yaml`, `tombstones.yaml`, or declaration schemas.
+- `suedlicht/`: second completely disjoint invented vocabulary proving `W7` universality (`WS1b`, `WS1c`).
+- `invalid/`: single-defect counter-example fixtures covering declaration and contract schema rejections (`W1`, `W2`, `W3`, `W21`).
 
 Only invented names and synthetic data may appear here (`AGENTS.md`).
