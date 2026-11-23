@@ -85,5 +85,15 @@ jobs:
           fi
           cargo deny --version
 
+      - name: Install pinned helm
+        run: |
+          set -eu
+          if ! helm version --short 2>/dev/null | grep -q '^v3\.22\.1+'; then
+            HELM_INSTALL_DIR="$RUNNER_TEMP/bin" make helm-install
+            echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+            export PATH="$RUNNER_TEMP/bin:$PATH"
+          fi
+          helm version --short
+
       - name: Run pre-ci checks
         run: make pre-ci
