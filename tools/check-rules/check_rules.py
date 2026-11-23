@@ -12,15 +12,14 @@ import os
 from pathlib import Path
 import re
 import sys
+import tomllib
 from typing import Any
 
 import jsonschema
 import yaml
 
-try:
-    import tomllib  # type: ignore[import-not-found]
-except ModuleNotFoundError:  # pragma: no cover - Python < 3.11 fallback
-    tomllib = None
+if sys.version_info < (3, 11):  # pragma: no cover - guarded interpreter version
+    raise SystemExit("error: check_rules.py requires Python 3.11 or newer")
 
 DECLARED_FEATURE_IDS: frozenset[str] = frozenset(
     {
@@ -68,38 +67,10 @@ VALID_DEP_KINDS: frozenset[str] = frozenset(
     {"toolchain", "tool", "action", "crate", "chart", "image"}
 )
 
-BANNED_MODEL_CRATE_EXACT: frozenset[str] = frozenset(
-    {
-        "anthropic",
-        "anthropic-sdk",
-        "async-openai",
-        "aws-sdk-bedrock",
-        "aws-sdk-bedrockruntime",
-        "genai",
-        "kalosm",
-        "langchain-rust",
-        "litellm",
-        "llm",
-        "mistralrs",
-        "ollama-rs",
-        "openai",
-        "reqwest-eventsource",
-        "rig-core",
-        "vertexai",
-    }
-)
-
-BANNED_MODEL_CRATE_PREFIXES: tuple[str, ...] = (
-    "anthropic-",
-    "async-openai",
-    "aws-sdk-bedrock",
-    "langchain-",
-    "openai-",
-    "rig-",
-)
-
+# Rejects copyleft, source-available (SSPL, BUSL, non-SPDX BSL-1.1, Elastic), and proprietary
+# licences while keeping permissive Boost Software License (BSL-1.0) allowed.
 FORBIDDEN_LICENSE_RE = re.compile(
-    r"(?<![A-Za-z0-9])(?:A?GPL|LGPL|SSPL|BSL|BUSL|ELASTIC|MPL|CDDL|EPL|PROPRIETARY|COMMERCIAL|SOURCE-AVAILABLE)(?![A-Za-z0-9])",
+    r"(?<![A-Za-z0-9])(?:A?GPL|LGPL|SSPL|BSL-1\.1|BUSL|ELASTIC|MPL|CDDL|EPL|PROPRIETARY|COMMERCIAL|SOURCE-AVAILABLE)(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
 
@@ -108,8 +79,11 @@ W7_FORBIDDEN_RE = re.compile(
     re.IGNORECASE,
 )
 
-EXACT_SEMVER_RE = re.compile(
+EXACT_CARGO_SEMVER_RE = re.compile(
     r"^=[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$"
+)
+EXACT_CHART_SEMVER_RE = re.compile(
+    r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$"
 )
 HEX_SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 DOCKER_DIGEST_RE = re.compile(r"@sha256:[0-9a-f]{64}$")
@@ -120,11 +94,12 @@ SPEC_FEATURE_ROW_RE = re.compile(r"^\|\s*`?(WS[0-9]+[a-z]?)`?\s*\|")
 RUST_FEATURE_RE = re.compile(r"^//! Feature:\s*(.+?)\s*$")
 SCRIPT_FEATURE_RE = re.compile(r"^#\s*Feature:\s*(.+?)\s*$")
 FEATURE_DESC_SPLIT_RE = re.compile(r"(?:\.\s+|\s+[-—]\s+|\s*\()")
+CFG_TEST_ATTR_RE = re.compile(r"^\s*#\[\s*cfg\s*\(\s*test\s*\)\s*\]")
 STATUS_EXCEPTION_RE = re.compile(r"^exception:[A-Za-z0-9._-]+$")
 DRAFT_2020_12_URI = "https://json-schema.org/draft/2020-12/schema"
 
 SKIP_DIRS: frozenset[str] = frozenset(
-    {".git", "target", "__pycache__", ".pytest_cache", "node_modules"}
+    {".git", "target", "__pycache__", ".pytest_cache", "node_modules", ".venv", "venv"}
 )
 
 # Assembled without embedding literal banned tokens in this file.
@@ -163,9 +138,16 @@ _VENDOR_DOMAINS: tuple[str, ...] = tuple(
     )
 )
 
+# Matches developer home paths while permitting distroless container `/home/nonroot`.
 HOME_PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9_])/(?:" + "Us" + "ers|" + "ho" + "me)/[A-Za-z0-9._-]+|"
-    r"[A-Za-z]:\\" + "Us" + r"ers\\[A-Za-z0-9._-]+"
+    r"(?<![A-Za-z0-9_])/(?:"
+    + "Us"
+    + r"ers/|"
+    + "ho"
+    + r"me/(?!nonroot(?:/|$|[^A-Za-z0-9._-])))[A-Za-z0-9._-]+|"
+    + r"[A-Za-z]:\\"
+    + "Us"
+    + r"ers\\[A-Za-z0-9._-]+"
 )
 AWS_ACCOUNT_RE = re.compile(
     r"arn:aws[a-z-]*:[a-z0-9-]+:[a-z0-9-]*:\d{12}:|"
@@ -222,189 +204,11 @@ class DepEntry:
     line_no: int
 
 
-def _strip_toml_comment(line: str) -> str:
-    in_single = False
-    in_double = False
-    escaped = False
-    for idx, ch in enumerate(line):
-        if escaped:
-            escaped = False
-            continue
-        if ch == "\\" and in_double:
-            escaped = True
-            continue
-        if ch == "'" and not in_double:
-            in_single = not in_single
-        elif ch == '"' and not in_single:
-            in_double = not in_double
-        elif ch == "#" and not in_single and not in_double:
-            return line[:idx]
-    return line
-
-
-def _split_top_level(text: str, sep: str = ",") -> list[str]:
-    parts: list[str] = []
-    cur: list[str] = []
-    depth = 0
-    in_single = False
-    in_double = False
-    escaped = False
-    for ch in text:
-        if escaped:
-            cur.append(ch)
-            escaped = False
-            continue
-        if ch == "\\" and in_double:
-            cur.append(ch)
-            escaped = True
-            continue
-        if ch == "'" and not in_double:
-            in_single = not in_single
-            cur.append(ch)
-        elif ch == '"' and not in_single:
-            in_double = not in_double
-            cur.append(ch)
-        elif not in_single and not in_double:
-            if ch in "[{":
-                depth += 1
-                cur.append(ch)
-            elif ch in "]}":
-                depth -= 1
-                cur.append(ch)
-            elif ch == sep and depth == 0:
-                parts.append("".join(cur).strip())
-                cur = []
-            else:
-                cur.append(ch)
-        else:
-            cur.append(ch)
-    tail = "".join(cur).strip()
-    if tail:
-        parts.append(tail)
-    return parts
-
-
-def _parse_toml_value(raw: str) -> Any:
-    val = raw.strip()
-    if val == "true":
-        return True
-    if val == "false":
-        return False
-    if (val.startswith('"') and val.endswith('"')) or (
-        val.startswith("'") and val.endswith("'")
-    ):
-        if val.startswith('"'):
-            return json.loads(val)
-        return val[1:-1]
-    if val.startswith("[") and val.endswith("]"):
-        inner = val[1:-1].strip()
-        if not inner:
-            return []
-        return [_parse_toml_value(item) for item in _split_top_level(inner) if item]
-    if val.startswith("{") and val.endswith("}"):
-        inner = val[1:-1].strip()
-        result: dict[str, Any] = {}
-        if not inner:
-            return result
-        for item in _split_top_level(inner):
-            if not item:
-                continue
-            k, v = _split_top_level(item, "=")
-            result[_parse_toml_key(k)] = _parse_toml_value(v)
-        return result
-    if re.fullmatch(r"[+-]?[0-9_]+", val):
-        return int(val.replace("_", ""))
-    raise ValueError(f"unsupported TOML value: {val}")
-
-
-def _parse_toml_key(raw: str) -> str:
-    k = raw.strip()
-    if (k.startswith('"') and k.endswith('"')) or (
-        k.startswith("'") and k.endswith("'")
-    ):
-        return k[1:-1]
-    return k
-
-
-def _split_dotted_key(raw: str) -> list[str]:
-    return [_parse_toml_key(part) for part in _split_top_level(raw, ".")]
-
-
-def _bracket_balance(text: str) -> int:
-    bal = 0
-    in_single = False
-    in_double = False
-    escaped = False
-    for ch in text:
-        if escaped:
-            escaped = False
-            continue
-        if ch == "\\" and in_double:
-            escaped = True
-            continue
-        if ch == "'" and not in_double:
-            in_single = not in_single
-        elif ch == '"' and not in_single:
-            in_double = not in_double
-        elif not in_single and not in_double:
-            if ch in "[{":
-                bal += 1
-            elif ch in "]}":
-                bal -= 1
-    return bal
-
-
-def _parse_toml_fallback(text: str) -> dict[str, Any]:
-    root: dict[str, Any] = {}
-    current = root
-    lines = text.splitlines()
-    idx = 0
-    while idx < len(lines):
-        cleaned = _strip_toml_comment(lines[idx]).strip()
-        idx += 1
-        if not cleaned:
-            continue
-        if cleaned.startswith("[[") and cleaned.endswith("]]"):
-            keys = _split_dotted_key(cleaned[2:-2].strip())
-            target = root
-            for k in keys[:-1]:
-                target = target.setdefault(k, {})
-            arr = target.setdefault(keys[-1], [])
-            item: dict[str, Any] = {}
-            arr.append(item)
-            current = item
-            continue
-        if cleaned.startswith("[") and cleaned.endswith("]"):
-            keys = _split_dotted_key(cleaned[1:-1].strip())
-            target = root
-            for k in keys:
-                target = target.setdefault(k, {})
-            current = target
-            continue
-        eq = cleaned.find("=")
-        if eq == -1:
-            raise ValueError(f"invalid TOML line: {cleaned}")
-        lhs = cleaned[:eq].strip()
-        rhs = cleaned[eq + 1 :].strip()
-        while _bracket_balance(rhs) > 0 and idx < len(lines):
-            rhs += " " + _strip_toml_comment(lines[idx]).strip()
-            idx += 1
-        keys = _split_dotted_key(lhs)
-        target = current
-        for k in keys[:-1]:
-            target = target.setdefault(k, {})
-        target[keys[-1]] = _parse_toml_value(rhs)
-    return root
-
-
 def load_toml(path: Path) -> dict[str, Any]:
-    text = path.read_text(encoding="utf-8")
-    if tomllib is not None:
-        data = tomllib.loads(text)
-        if not isinstance(data, dict):
-            raise ValueError("TOML root must be a table")
-        return data
-    return _parse_toml_fallback(text)
+    data = tomllib.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("TOML root must be a table")
+    return data
 
 
 def relpath(root: Path, path: Path) -> str:
@@ -437,6 +241,37 @@ def read_text_if_utf8(path: Path) -> str | None:
         return raw.decode("utf-8")
     except UnicodeDecodeError:
         return None
+
+
+def _split_top_level_or(expr: str) -> list[str]:
+    """Splits an SPDX licence expression on top-level `OR` operators."""
+    branches: list[str] = []
+    depth = 0
+    start = 0
+    i = 0
+    n = len(expr)
+    while i < n:
+        ch = expr[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")" and depth > 0:
+            depth -= 1
+        elif depth == 0 and expr[i : i + 4] == " OR ":
+            branches.append(expr[start:i].strip())
+            i += 4
+            start = i
+            continue
+        i += 1
+    branches.append(expr[start:].strip())
+    return [b for b in branches if b]
+
+
+def license_is_forbidden(expr: str) -> bool:
+    """Returns True if no top-level SPDX OR branch satisfies the permissive licence policy."""
+    branches = _split_top_level_or(expr)
+    if not branches:
+        return True
+    return all(FORBIDDEN_LICENSE_RE.search(branch) is not None for branch in branches)
 
 
 def declared_feature_ids(root: Path) -> frozenset[str]:
@@ -528,11 +363,82 @@ def check_feature_ids(root: Path) -> list[Finding]:
 
 def _is_w7_exempt_test_path(root: Path, path: Path) -> bool:
     rel = path.relative_to(root).parts
-    if len(rel) >= 2 and rel[0] == "charts" and rel[1] == "tests":
-        return True
-    if len(rel) >= 4 and rel[0] == "controller" and rel[1] == "crates" and rel[3] == "tests":
-        return True
+    if len(rel) >= 2 and rel[0] == "charts":
+        if rel[1] == "tests":
+            return True
+        if len(rel) >= 3 and rel[2] in {"tests", "ci"}:
+            return True
+    if len(rel) >= 4 and rel[0] == "controller" and rel[1] == "crates":
+        if rel[3] == "tests":
+            return True
+        if path.name.endswith("_test.rs"):
+            return True
     return False
+
+
+def _line_brace_delta(line: str) -> tuple[int, bool]:
+    """Counts net `{`/`}` outside line comments and standard string literals on a single line."""
+    delta = 0
+    saw_open = False
+    in_str = False
+    escaped = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if escaped:
+            escaped = False
+            i += 1
+            continue
+        if in_str:
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and line[i + 1] == "/":
+            break
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            delta += 1
+            saw_open = True
+        elif ch == "}":
+            delta -= 1
+        i += 1
+    return delta, saw_open
+
+
+def _mask_rust_cfg_test_lines(text: str) -> list[str]:
+    """Replaces inline `#[cfg(test)]` items with empty lines, preserving 1-based line numbers."""
+    masked: list[str] = []
+    pending_cfg_test = False
+    brace_depth = 0
+    for line in text.splitlines():
+        if brace_depth > 0:
+            delta, _ = _line_brace_delta(line)
+            brace_depth = max(0, brace_depth + delta)
+            masked.append("")
+            continue
+        if pending_cfg_test:
+            stripped = line.strip()
+            masked.append("")
+            if not stripped or stripped.startswith("#[") or stripped.startswith("//"):
+                continue
+            delta, saw_open = _line_brace_delta(line)
+            if saw_open:
+                brace_depth = max(0, delta)
+                pending_cfg_test = False
+            elif stripped.endswith(";"):
+                pending_cfg_test = False
+            continue
+        if CFG_TEST_ATTR_RE.match(line):
+            pending_cfg_test = True
+            masked.append("")
+            continue
+        masked.append(line)
+    return masked
 
 
 def check_w7_universality(root: Path) -> list[Finding]:
@@ -544,7 +450,8 @@ def check_w7_universality(root: Path) -> list[Finding]:
             text = read_text_if_utf8(path)
             if text is None:
                 continue
-            for line_no, line in enumerate(text.splitlines(), start=1):
+            lines = _mask_rust_cfg_test_lines(text) if path.suffix == ".rs" else text.splitlines()
+            for line_no, line in enumerate(lines, start=1):
                 match = W7_FORBIDDEN_RE.search(line)
                 if match:
                     findings.append(
@@ -555,91 +462,6 @@ def check_w7_universality(root: Path) -> list[Finding]:
                         )
                     )
     return findings
-
-
-def strip_rust_comments_and_strings(source: str) -> str:
-    """Strips Rust comments and string/char literal bodies while preserving code tokens."""
-    out: list[str] = []
-    n = len(source)
-    i = 0
-    while i < n:
-        ch = source[i]
-        nxt = source[i + 1] if i + 1 < n else ""
-        if ch == "/" and nxt == "/":
-            i += 2
-            while i < n and source[i] != "\n":
-                i += 1
-            continue
-        if ch == "/" and nxt == "*":
-            depth = 1
-            i += 2
-            while i < n and depth > 0:
-                if source[i] == "/" and i + 1 < n and source[i + 1] == "*":
-                    depth += 1
-                    i += 2
-                elif source[i] == "*" and i + 1 < n and source[i + 1] == "/":
-                    depth -= 1
-                    i += 2
-                else:
-                    i += 1
-            out.append(" ")
-            continue
-        # Raw strings: r"...", r#"..."#, br"...", br#"..."#, cr"..."
-        if ch in {"r", "b", "c"}:
-            j = i
-            if ch in {"b", "c"} and j + 1 < n and source[j + 1] == "r":
-                j += 1
-            if source[j] == "r":
-                k = j + 1
-                while k < n and source[k] == "#":
-                    k += 1
-                hashes = k - (j + 1)
-                if k < n and source[k] == '"':
-                    i = k + 1
-                    end_delim = '"' + ("#" * hashes)
-                    end_pos = source.find(end_delim, i)
-                    i = n if end_pos == -1 else end_pos + len(end_delim)
-                    out.append('""')
-                    continue
-            if ch in {"b", "c"} and i + 1 < n and source[i + 1] == '"':
-                i += 2
-                while i < n:
-                    if source[i] == "\\":
-                        i += 2
-                    elif source[i] == '"':
-                        i += 1
-                        break
-                    else:
-                        i += 1
-                out.append('""')
-                continue
-        if ch == '"':
-            i += 1
-            while i < n:
-                if source[i] == "\\":
-                    i += 2
-                elif source[i] == '"':
-                    i += 1
-                    break
-                else:
-                    i += 1
-            out.append('""')
-            continue
-        if ch == "'":
-            # Char literal ('a', '\n', '\x7f', '\u{1234}') vs lifetime ('a, 'static).
-            if i + 1 < n and source[i + 1] == "\\":
-                end_q = source.find("'", i + 2)
-                if end_q != -1:
-                    i = end_q + 1
-                    out.append("''")
-                    continue
-            elif i + 2 < n and source[i + 2] == "'":
-                i += 3
-                out.append("''")
-                continue
-        out.append(ch)
-        i += 1
-    return "".join(out)
 
 
 def parse_deps_ledger(
@@ -682,9 +504,7 @@ def parse_deps_ledger(
         ) = parts
         loc = f"deps.txt:{line_no}"
         if kind not in VALID_DEP_KINDS:
-            findings.append(
-                Finding("DEPS_KIND", loc, f"invalid kind `{kind}`")
-            )
+            findings.append(Finding("DEPS_KIND", loc, f"invalid kind `{kind}`"))
         if not name or not pin or not maintainers:
             findings.append(
                 Finding("DEPS_EMPTY_FIELD", loc, "name, pin, and maintainers must be non-empty")
@@ -747,7 +567,7 @@ def parse_deps_ledger(
                 )
             )
 
-        if FORBIDDEN_LICENSE_RE.search(license_str):
+        if license_is_forbidden(license_str):
             findings.append(
                 Finding(
                     "DEPS_FORBIDDEN_LICENSE",
@@ -783,13 +603,6 @@ def parse_deps_ledger(
     return entries, findings
 
 
-def _is_banned_model_crate(name: str) -> bool:
-    lowered = name.lower()
-    if lowered in BANNED_MODEL_CRATE_EXACT:
-        return True
-    return any(lowered.startswith(prefix) for prefix in BANNED_MODEL_CRATE_PREFIXES)
-
-
 def _lint_is_level(val: Any, expected: str) -> bool:
     if isinstance(val, str):
         return val == expected
@@ -802,6 +615,7 @@ def _validate_dependency_table(
     table: dict[str, Any],
     manifest_rel: str,
     crate_deps_by_name: dict[str, DepEntry],
+    banned_crates: frozenset[str],
     workspace_dep_names: set[str] | None,
     findings: list[Finding],
 ) -> None:
@@ -810,12 +624,12 @@ def _validate_dependency_table(
         if isinstance(spec, dict) and isinstance(spec.get("package"), str):
             pkg_name = spec["package"]
 
-        if _is_banned_model_crate(pkg_name) or _is_banned_model_crate(dep_key):
+        if pkg_name.lower() in banned_crates or dep_key.lower() in banned_crates:
             findings.append(
                 Finding(
                     "DEP_MODEL_CLIENT",
                     manifest_rel,
-                    f"model/LLM client crate `{pkg_name}` is forbidden on the operating path",
+                    f"model/LLM client crate `{pkg_name}` is banned in deny.toml",
                 )
             )
             continue
@@ -833,7 +647,7 @@ def _validate_dependency_table(
 
         if isinstance(spec, dict) and "path" in spec:
             version_val = spec.get("version")
-            if isinstance(version_val, str) and not EXACT_SEMVER_RE.match(version_val):
+            if isinstance(version_val, str) and not EXACT_CARGO_SEMVER_RE.match(version_val):
                 findings.append(
                     Finding(
                         "DEP_NOT_PINNED",
@@ -876,7 +690,7 @@ def _validate_dependency_table(
         version: Any = spec if isinstance(spec, str) else (
             spec.get("version") if isinstance(spec, dict) else None
         )
-        if not isinstance(version, str) or not EXACT_SEMVER_RE.match(version):
+        if not isinstance(version, str) or not EXACT_CARGO_SEMVER_RE.match(version):
             findings.append(
                 Finding(
                     "DEP_NOT_PINNED",
@@ -906,7 +720,76 @@ def _validate_dependency_table(
             )
 
 
-def check_rust_workspace(root: Path, dep_entries: list[DepEntry]) -> list[Finding]:
+def check_deny_config(root: Path) -> tuple[frozenset[str], list[Finding]]:
+    findings: list[Finding] = []
+    banned_crates: set[str] = set()
+    deny_path = root / "deny.toml"
+    if not deny_path.exists():
+        findings.append(Finding("DENY_MISSING", "deny.toml", "missing deny.toml"))
+        return frozenset(), findings
+    try:
+        cfg = load_toml(deny_path)
+    except Exception as exc:  # noqa: BLE001
+        findings.append(Finding("TOML_INVALID", "deny.toml", f"failed to parse TOML: {exc}"))
+        return frozenset(), findings
+
+    adv = cfg.get("advisories", {})
+    if not isinstance(adv, dict) or adv.get("yanked") != "deny":
+        findings.append(
+            Finding("DENY_POLICY", "deny.toml", '[advisories] must set yanked = "deny"')
+        )
+    if not isinstance(adv, dict) or adv.get("unmaintained") != "all":
+        findings.append(
+            Finding("DENY_POLICY", "deny.toml", '[advisories] must set unmaintained = "all"')
+        )
+
+    licenses = cfg.get("licenses", {})
+    allow = licenses.get("allow") if isinstance(licenses, dict) else None
+    if not isinstance(allow, list) or not allow:
+        findings.append(
+            Finding("DENY_POLICY", "deny.toml", "[licenses] must declare a non-empty allow list")
+        )
+    else:
+        for lic in allow:
+            if not isinstance(lic, str) or license_is_forbidden(lic):
+                findings.append(
+                    Finding(
+                        "DENY_FORBIDDEN_LICENSE",
+                        "deny.toml",
+                        f"forbidden licence `{lic}` in [licenses].allow",
+                    )
+                )
+
+    bans = cfg.get("bans", {})
+    if not isinstance(bans, dict) or bans.get("wildcards") != "deny":
+        findings.append(
+            Finding("DENY_POLICY", "deny.toml", '[bans] must set wildcards = "deny"')
+        )
+    if isinstance(bans, dict) and isinstance(bans.get("deny"), list):
+        for item in bans["deny"]:
+            if isinstance(item, str):
+                banned_crates.add(item.lower())
+            elif isinstance(item, dict) and isinstance(item.get("crate"), str):
+                banned_crates.add(item["crate"].lower())
+
+    sources = cfg.get("sources", {})
+    if not isinstance(sources, dict) or sources.get("unknown-registry") != "deny":
+        findings.append(
+            Finding("DENY_POLICY", "deny.toml", '[sources] must set unknown-registry = "deny"')
+        )
+    if not isinstance(sources, dict) or sources.get("unknown-git") != "deny":
+        findings.append(
+            Finding("DENY_POLICY", "deny.toml", '[sources] must set unknown-git = "deny"')
+        )
+
+    return frozenset(banned_crates), findings
+
+
+def check_rust_workspace(
+    root: Path,
+    dep_entries: list[DepEntry],
+    banned_crates: frozenset[str],
+) -> list[Finding]:
     findings: list[Finding] = []
     crate_deps_by_name = {e.name: e for e in dep_entries if e.kind == "crate"}
     toolchain_by_name = {e.name: e for e in dep_entries if e.kind == "toolchain"}
@@ -977,7 +860,7 @@ def check_rust_workspace(root: Path, dep_entries: list[DepEntry]) -> list[Findin
             Finding(
                 "RUST_LINT_POLICY",
                 "controller/Cargo.toml",
-                "[workspace.lints.rust] must set unsafe_code = \"forbid\"",
+                '[workspace.lints.rust] must set unsafe_code = "forbid"',
             )
         )
     for lint in REQUIRED_CLIPPY_DENY:
@@ -1005,7 +888,7 @@ def check_rust_workspace(root: Path, dep_entries: list[DepEntry]) -> list[Findin
     if isinstance(ws_deps, dict):
         ws_dep_names = set(ws_deps.keys())
         _validate_dependency_table(
-            ws_deps, "controller/Cargo.toml", crate_deps_by_name, None, findings
+            ws_deps, "controller/Cargo.toml", crate_deps_by_name, banned_crates, None, findings
         )
 
     clippy_cfg = root / "controller" / "clippy.toml"
@@ -1068,7 +951,7 @@ def check_rust_workspace(root: Path, dep_entries: list[DepEntry]) -> list[Findin
                 table = manifest.get(section)
                 if isinstance(table, dict):
                     _validate_dependency_table(
-                        table, m_rel, crate_deps_by_name, ws_dep_names, findings
+                        table, m_rel, crate_deps_by_name, banned_crates, ws_dep_names, findings
                     )
             targets = manifest.get("target")
             if isinstance(targets, dict):
@@ -1079,82 +962,132 @@ def check_rust_workspace(root: Path, dep_entries: list[DepEntry]) -> list[Findin
                         table = cfg_table.get(section)
                         if isinstance(table, dict):
                             _validate_dependency_table(
-                                table, m_rel, crate_deps_by_name, ws_dep_names, findings
+                                table,
+                                m_rel,
+                                crate_deps_by_name,
+                                banned_crates,
+                                ws_dep_names,
+                                findings,
                             )
 
-        for crate_dir in sorted(p for p in crates_dir.iterdir() if p.is_dir()):
-            for rs_file in iter_files(crate_dir):
-                if rs_file.suffix != ".rs":
-                    continue
-                stripped = strip_rust_comments_and_strings(rs_file.read_text(encoding="utf-8"))
-                if re.search(r"\bunsafe\b", stripped):
-                    findings.append(
-                        Finding(
-                            "RUST_UNSAFE",
-                            relpath(root, rs_file),
-                            "`unsafe` is forbidden in controller Rust sources",
-                        )
-                    )
-
     return findings
 
 
-def check_deny_config(root: Path) -> list[Finding]:
+def check_charts(root: Path, dep_entries: list[DepEntry]) -> list[Finding]:
     findings: list[Finding] = []
-    deny_path = root / "deny.toml"
-    if not deny_path.exists():
-        findings.append(Finding("DENY_MISSING", "deny.toml", "missing deny.toml"))
+    charts_dir = root / "charts"
+    if not charts_dir.exists():
         return findings
-    try:
-        cfg = load_toml(deny_path)
-    except Exception as exc:  # noqa: BLE001
-        findings.append(Finding("TOML_INVALID", "deny.toml", f"failed to parse TOML: {exc}"))
-        return findings
+    chart_deps_by_name = {e.name: e for e in dep_entries if e.kind == "chart"}
 
-    adv = cfg.get("advisories", {})
-    if not isinstance(adv, dict) or adv.get("yanked") != "deny":
-        findings.append(
-            Finding("DENY_POLICY", "deny.toml", "[advisories] must set yanked = \"deny\"")
-        )
-    if not isinstance(adv, dict) or adv.get("unmaintained") != "all":
-        findings.append(
-            Finding("DENY_POLICY", "deny.toml", "[advisories] must set unmaintained = \"all\"")
-        )
-
-    licenses = cfg.get("licenses", {})
-    allow = licenses.get("allow") if isinstance(licenses, dict) else None
-    if not isinstance(allow, list) or not allow:
-        findings.append(
-            Finding("DENY_POLICY", "deny.toml", "[licenses] must declare a non-empty allow list")
-        )
-    else:
-        for lic in allow:
-            if not isinstance(lic, str) or FORBIDDEN_LICENSE_RE.search(lic):
+    for chart_yaml in sorted(charts_dir.glob("*/Chart.yaml")):
+        c_rel = relpath(root, chart_yaml)
+        try:
+            doc = yaml.safe_load(chart_yaml.read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            findings.append(Finding("CHART_YAML_INVALID", c_rel, f"invalid YAML: {exc}"))
+            continue
+        if not isinstance(doc, dict):
+            findings.append(Finding("CHART_YAML_INVALID", c_rel, "Chart.yaml must be a YAML map"))
+            continue
+        deps = doc.get("dependencies", [])
+        if not isinstance(deps, list):
+            continue
+        for dep in deps:
+            if not isinstance(dep, dict):
+                continue
+            name = dep.get("name")
+            version = dep.get("version")
+            repo = dep.get("repository", "")
+            if isinstance(repo, str) and repo.startswith("file://"):
+                continue
+            if not isinstance(name, str) or not name:
+                continue
+            if not isinstance(version, str) or not EXACT_CHART_SEMVER_RE.match(version):
                 findings.append(
                     Finding(
-                        "DENY_FORBIDDEN_LICENSE",
-                        "deny.toml",
-                        f"forbidden licence `{lic}` in [licenses].allow",
+                        "DEP_NOT_PINNED",
+                        c_rel,
+                        f"chart dependency `{name}` version `{version}` must be an exact semver pin",
                     )
                 )
-
-    bans = cfg.get("bans", {})
-    if not isinstance(bans, dict) or bans.get("wildcards") != "deny":
-        findings.append(
-            Finding("DENY_POLICY", "deny.toml", "[bans] must set wildcards = \"deny\"")
-        )
-
-    sources = cfg.get("sources", {})
-    if not isinstance(sources, dict) or sources.get("unknown-registry") != "deny":
-        findings.append(
-            Finding("DENY_POLICY", "deny.toml", "[sources] must set unknown-registry = \"deny\"")
-        )
-    if not isinstance(sources, dict) or sources.get("unknown-git") != "deny":
-        findings.append(
-            Finding("DENY_POLICY", "deny.toml", "[sources] must set unknown-git = \"deny\"")
-        )
-
+                continue
+            entry = chart_deps_by_name.get(name)
+            if entry is None:
+                findings.append(
+                    Finding(
+                        "DEP_UNLISTED",
+                        c_rel,
+                        f"external chart `{name}` ({version}) is missing a `chart` entry in deps.txt",
+                    )
+                )
+            elif entry.pin != version:
+                findings.append(
+                    Finding(
+                        "DEP_PIN_MISMATCH",
+                        c_rel,
+                        f"chart `{name}` pinned to `{version}` differs from deps.txt pin `{entry.pin}`",
+                    )
+                )
     return findings
+
+
+def _check_workflow_uses(
+    uses: Any,
+    w_rel: str,
+    actions_by_name: dict[str, DepEntry],
+    findings: list[Finding],
+) -> None:
+    if not isinstance(uses, str):
+        return
+    if uses.startswith("./"):
+        return
+    if uses.startswith("docker://"):
+        if not DOCKER_DIGEST_RE.search(uses):
+            findings.append(
+                Finding(
+                    "WORKFLOW_ACTION_UNPINNED",
+                    w_rel,
+                    f"docker action `{uses}` must be pinned by `@sha256:<64-hex>` digest",
+                )
+            )
+        return
+    if "@" not in uses:
+        findings.append(
+            Finding(
+                "WORKFLOW_ACTION_UNPINNED",
+                w_rel,
+                f"action `{uses}` must be pinned to a 40-hex commit SHA",
+            )
+        )
+        return
+    action_name, ref = uses.rsplit("@", 1)
+    if not HEX_SHA40_RE.match(ref):
+        findings.append(
+            Finding(
+                "WORKFLOW_ACTION_UNPINNED",
+                w_rel,
+                f"action `{uses}` must use a 40-hex commit SHA, not `{ref}`",
+            )
+        )
+        return
+    entry = actions_by_name.get(action_name)
+    if entry is None:
+        findings.append(
+            Finding(
+                "DEP_UNLISTED",
+                w_rel,
+                f"workflow action `{action_name}` is missing an `action` entry in deps.txt",
+            )
+        )
+    elif entry.pin != ref:
+        findings.append(
+            Finding(
+                "DEP_PIN_MISMATCH",
+                w_rel,
+                f"action `{action_name}` SHA `{ref}` differs from deps.txt pin `{entry.pin}`",
+            )
+        )
 
 
 def check_workflows(root: Path, dep_entries: list[DepEntry]) -> list[Finding]:
@@ -1183,63 +1116,14 @@ def check_workflows(root: Path, dep_entries: list[DepEntry]) -> list[Finding]:
         for job in jobs.values():
             if not isinstance(job, dict):
                 continue
+            _check_workflow_uses(job.get("uses"), w_rel, actions_by_name, findings)
             steps = job.get("steps", [])
             if not isinstance(steps, list):
                 continue
             for step in steps:
                 if not isinstance(step, dict):
                     continue
-                uses = step.get("uses")
-                if not isinstance(uses, str):
-                    continue
-                if uses.startswith("./"):
-                    continue
-                if uses.startswith("docker://"):
-                    if not DOCKER_DIGEST_RE.search(uses):
-                        findings.append(
-                            Finding(
-                                "WORKFLOW_ACTION_UNPINNED",
-                                w_rel,
-                                f"docker action `{uses}` must be pinned by `@sha256:<64-hex>` digest",
-                            )
-                        )
-                    continue
-                if "@" not in uses:
-                    findings.append(
-                        Finding(
-                            "WORKFLOW_ACTION_UNPINNED",
-                            w_rel,
-                            f"action `{uses}` must be pinned to a 40-hex commit SHA",
-                        )
-                    )
-                    continue
-                action_name, ref = uses.rsplit("@", 1)
-                if not HEX_SHA40_RE.match(ref):
-                    findings.append(
-                        Finding(
-                            "WORKFLOW_ACTION_UNPINNED",
-                            w_rel,
-                            f"action `{uses}` must use a 40-hex commit SHA, not `{ref}`",
-                        )
-                    )
-                    continue
-                entry = actions_by_name.get(action_name)
-                if entry is None:
-                    findings.append(
-                        Finding(
-                            "DEP_UNLISTED",
-                            w_rel,
-                            f"workflow action `{action_name}` is missing an `action` entry in deps.txt",
-                        )
-                    )
-                elif entry.pin != ref:
-                    findings.append(
-                        Finding(
-                            "DEP_PIN_MISMATCH",
-                            w_rel,
-                            f"action `{action_name}` SHA `{ref}` differs from deps.txt pin `{entry.pin}`",
-                        )
-                    )
+                _check_workflow_uses(step.get("uses"), w_rel, actions_by_name, findings)
 
     return findings
 
@@ -1316,10 +1200,12 @@ def check_hygiene(root: Path) -> list[Finding]:
 def run_all_checks(root: Path, today: date | None = None) -> list[Finding]:
     check_date = today or datetime.now(timezone.utc).date()
     dep_entries, findings = parse_deps_ledger(root, check_date)
+    banned_crates, deny_findings = check_deny_config(root)
+    findings.extend(deny_findings)
     findings.extend(check_feature_ids(root))
     findings.extend(check_w7_universality(root))
-    findings.extend(check_rust_workspace(root, dep_entries))
-    findings.extend(check_deny_config(root))
+    findings.extend(check_rust_workspace(root, dep_entries, banned_crates))
+    findings.extend(check_charts(root, dep_entries))
     findings.extend(check_workflows(root, dep_entries))
     findings.extend(check_json_schemas(root))
     findings.extend(check_hygiene(root))

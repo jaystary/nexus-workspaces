@@ -4,6 +4,7 @@
 export DENY_VERSION = 0.20.2
 DENY_SHA256_X86_64 = 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
 DENY_SHA256_AARCH64 = 995c82be0defc7a025cae49a2aa2644ce8245c9a3318fc4103907c6a285e8c7d
+DENY_INSTALL_DIR ?= $(HOME)/.cargo/bin
 CARGO_DENY_FLAGS ?=
 
 pre-ci: check-rules check-tests check-helm check-rust deny
@@ -52,8 +53,9 @@ check-helm:
 check-rust:
 	cargo fmt --manifest-path controller/Cargo.toml --all --check
 	CLIPPY_CONF_DIR="$(CURDIR)/controller" cargo clippy --manifest-path controller/Cargo.toml --workspace --all-targets --all-features --locked -- -D warnings
-	cargo test --manifest-path controller/Cargo.toml --workspace --locked
+	cargo test --manifest-path controller/Cargo.toml --workspace --all-features --locked
 
+# Fetches the RustSec advisory database unless CARGO_DENY_FLAGS=--offline is set with a cached DB.
 deny:
 	test "$$(cargo deny --version)" = "cargo-deny $(DENY_VERSION)"
 	cargo deny $(CARGO_DENY_FLAGS) --locked --config deny.toml --manifest-path controller/Cargo.toml check
@@ -61,10 +63,15 @@ deny:
 # Installs the pinned cargo-deny release binary verified by SHA-256 digest (Linux x86_64/aarch64).
 deny-install:
 	@set -eu; \
+	os=$$(uname -s); \
+	if [ "$$os" != "Linux" ]; then \
+		printf 'error: deny-install supports Linux only (found %s); install cargo-deny %s manually\n' "$$os" "$(DENY_VERSION)" >&2; \
+		exit 1; \
+	fi; \
 	arch=$$(uname -m); \
 	case "$$arch" in \
 		x86_64) target="x86_64-unknown-linux-musl"; sha="$(DENY_SHA256_X86_64)" ;; \
-		aarch64|arm64) target="aarch64-unknown-linux-musl"; sha="$(DENY_SHA256_AARCH64)" ;; \
+		aarch64) target="aarch64-unknown-linux-musl"; sha="$(DENY_SHA256_AARCH64)" ;; \
 		*) printf 'error: unsupported architecture %s; install cargo-deny %s manually\n' "$$arch" "$(DENY_VERSION)" >&2; exit 1 ;; \
 	esac; \
 	archive="cargo-deny-$(DENY_VERSION)-$$target.tar.gz"; \
@@ -74,5 +81,5 @@ deny-install:
 	curl -fsSL "$$url" -o "$$tmp/$$archive"; \
 	printf '%s  %s\n' "$$sha" "$$tmp/$$archive" | sha256sum -c -; \
 	tar -xzf "$$tmp/$$archive" -C "$$tmp"; \
-	mkdir -p "$$HOME/.cargo/bin"; \
-	install -m 0755 "$$tmp/cargo-deny-$(DENY_VERSION)-$$target/cargo-deny" "$$HOME/.cargo/bin/cargo-deny"
+	mkdir -p "$(DENY_INSTALL_DIR)"; \
+	install -m 0755 "$$tmp/cargo-deny-$(DENY_VERSION)-$$target/cargo-deny" "$(DENY_INSTALL_DIR)/cargo-deny"

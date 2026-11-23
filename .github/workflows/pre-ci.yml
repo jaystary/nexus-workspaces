@@ -22,6 +22,8 @@ jobs:
       CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Ensure cargo bin is on PATH
         run: |
@@ -32,14 +34,29 @@ jobs:
           set -eu
           export PATH="$HOME/.cargo/bin:$PATH"
           missing=0
-          if ! command -v cc >/dev/null 2>&1; then missing=1; fi
-          if ! command -v rustup >/dev/null 2>&1; then missing=1; fi
-          if ! python3 -c "import jsonschema, yaml" >/dev/null 2>&1; then missing=1; fi
+          for tool in cc curl make rustup; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              missing=1
+            fi
+          done
+          if ! python3 -c "import jsonschema, yaml; assert hasattr(jsonschema, 'Draft202012Validator')" >/dev/null 2>&1; then
+            missing=1
+          fi
           if [ "$missing" -ne 0 ]; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends \
+            if [ "$(id -u)" -eq 0 ]; then
+              apt_prefix=""
+            elif command -v sudo >/dev/null 2>&1; then
+              apt_prefix="sudo"
+            else
+              echo "error: missing prerequisites and neither root nor sudo is available" >&2
+              exit 1
+            fi
+            $apt_prefix apt-get update
+            $apt_prefix apt-get install -y --no-install-recommends \
               build-essential \
               ca-certificates \
+              curl \
+              make \
               python3-jsonschema \
               python3-yaml \
               rustup
@@ -51,8 +68,7 @@ jobs:
           if ! rustc --version 2>/dev/null | grep -q '^rustc 1\.99\.1 ' \
              || ! cargo fmt --version >/dev/null 2>&1 \
              || ! cargo clippy --version >/dev/null 2>&1; then
-            rustup set profile minimal
-            rustup show active-toolchain
+            rustup toolchain install
           fi
           rustc --version
           cargo --version
@@ -63,7 +79,9 @@ jobs:
         run: |
           set -eu
           if [ "$(cargo deny --version 2>/dev/null || true)" != "cargo-deny 0.20.2" ]; then
-            make deny-install
+            DENY_INSTALL_DIR="$RUNNER_TEMP/bin" make deny-install
+            echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+            export PATH="$RUNNER_TEMP/bin:$PATH"
           fi
           cargo deny --version
 

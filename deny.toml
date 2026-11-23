@@ -46,12 +46,14 @@ deny = [
     { crate = "genai" },
     { crate = "kalosm" },
     { crate = "langchain-rust" },
+    { crate = "litellm" },
     { crate = "llm" },
     { crate = "mistralrs" },
     { crate = "ollama-rs" },
     { crate = "openai" },
     { crate = "reqwest-eventsource" },
     { crate = "rig-core" },
+    { crate = "vertexai" },
 ]
 
 # crates.io only until an explicit review admits a pinned repository (e.g. kernel client in WS8a).

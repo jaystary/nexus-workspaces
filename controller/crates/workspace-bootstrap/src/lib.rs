@@ -27,7 +27,7 @@ impl fmt::Display for InvalidStreamName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Empty => f.write_str("stream name must not be empty"),
-            Self::TooLong => f.write_str("stream name exceeds 56 characters"),
+            Self::TooLong => write!(f, "stream name exceeds {MAX_STREAM_NAME_LEN} characters"),
             Self::InvalidCharacter => {
                 f.write_str("stream name may contain only lowercase ASCII letters, digits, and '-'")
             }
