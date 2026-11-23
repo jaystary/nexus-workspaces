@@ -1,0 +1,4 @@
+# Invalid counter-example: tombstone entry exceeds 35-char DNS label limit
+schema: workspaces/v1
+tombstones:
+- aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa

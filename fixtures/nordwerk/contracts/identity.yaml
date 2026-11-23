@@ -1,0 +1,118 @@
+contract: workspaces.zentrale.identity/v1
+provider: keycloak-oidc
+discovery:
+  issuer: https://id.nordwerk.example.org/realms/nordwerk
+  jwksUri: https://id.nordwerk.example.org/realms/nordwerk/protocol/openid-connect/certs
+  tokenEndpoint: https://id.nordwerk.example.org/realms/nordwerk/protocol/openid-connect/token
+  authorizationEndpoint: https://id.nordwerk.example.org/realms/nordwerk/protocol/openid-connect/auth
+  supportedSigningAlgorithms:
+    - RS256
+    - ES256
+  tokenEndpointAuthMethods:
+    - private_key_jwt
+humanTokens:
+  separateAudienceTokens: true
+  maxLifetimeSeconds: 900
+  workspace:
+    audiencePrefix: stream-
+    requiredClaims:
+      - iss
+      - aud
+      - sub
+      - exp
+      - groups
+    groupClaim: groups
+    groupScheme: /{factory}/{stream}/{role}
+  kernel:
+    audience: nordwerk-kernel-api
+    requiredClaims:
+      - iss
+      - aud
+      - sub
+      - exp
+      - nbf
+      - roles
+      - human
+workloadClientAssertion:
+  clientAssertionType: urn:ietf:params:oauth:client-assertion-type:jwt-bearer
+  tokenProxyPath: /oidc/token
+  staticClientSecretAllowed: false
+  issuerPerStreamBoundToClients: true
+  maxLifetimeSeconds: 600
+adminJwksApi:
+  baseUrl: https://id.nordwerk.example.org/admin/realms/nordwerk
+  authMethod: rfc7523_client_assertion
+  staticSecretAllowed: false
+  jwksSourcePath: /openid/v1/jwks
+  syncIntervalSeconds: 3600
+  operations:
+    register:
+      method: POST
+      pathTemplate: /clients/{clientId}/external-issuers
+    rotate:
+      method: PUT
+      pathTemplate: /clients/{clientId}/external-issuers/{stream}
+    remove:
+      method: DELETE
+      pathTemplate: /clients/{clientId}/external-issuers/{stream}
+keySetRotation:
+  dualKeyOverlapRequired: true
+  zeroDowntimeReload: true
+samplePayloads:
+  oidcDiscovery:
+    issuer: https://id.nordwerk.example.org/realms/nordwerk
+    jwks_uri: https://id.nordwerk.example.org/realms/nordwerk/protocol/openid-connect/certs
+    token_endpoint: https://id.nordwerk.example.org/realms/nordwerk/protocol/openid-connect/token
+    authorization_endpoint: https://id.nordwerk.example.org/realms/nordwerk/protocol/openid-connect/auth
+    id_token_signing_alg_values_supported:
+      - RS256
+      - ES256
+    token_endpoint_auth_methods_supported:
+      - private_key_jwt
+  publicJwks:
+    keys:
+      - kty: EC
+        kid: nw-lagerplanung-2026-11
+        use: sig
+        alg: ES256
+        crv: P-256
+        x: MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4
+        y: 4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM
+  workspaceHumanToken:
+    iss: https://id.nordwerk.example.org/realms/nordwerk
+    aud: stream-lagerplanung
+    sub: urn:nordwerk:person:0001
+    exp: 1795479300
+    iat: 1795478400
+    groups:
+      - /nordwerk/lagerplanung/gitops
+  kernelHumanToken:
+    iss: https://id.nordwerk.example.org/realms/nordwerk
+    aud: nordwerk-kernel-api
+    sub: urn:nordwerk:person:0001
+    exp: 1795479300
+    nbf: 1795478400
+    roles:
+      - factory-reviewer
+    human: true
+  workloadAssertion:
+    iss: https://sa.lagerplanung.streams.nordwerk.example.org
+    sub: stream-lagerplanung-workload
+    aud: https://id.nordwerk.example.org/realms/nordwerk/protocol/openid-connect/token
+    jti: nw-assert-20261123-0001
+    exp: 1795479000
+    iat: 1795478400
+  jwksRegistration:
+    stream: lagerplanung
+    issuer: https://sa.lagerplanung.streams.nordwerk.example.org
+    allowedClientIds:
+      - stream-lagerplanung-workload
+    jwks:
+      keys:
+        - kty: EC
+          kid: nw-lagerplanung-2026-11
+          use: sig
+          alg: ES256
+          crv: P-256
+          x: MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4
+          y: 4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM

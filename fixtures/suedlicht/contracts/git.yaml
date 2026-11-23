@@ -1,0 +1,107 @@
+contract: workspaces.zentrale.git/v1
+provider: gitlab
+remoteScheme: https
+apiUrl: https://code.suedlicht.example.net/api/v4
+declarationRepo: https://code.suedlicht.example.net/suedlicht/manifests.git
+auth:
+  humanLogin: oidc
+  controllerAuth: oidc_token
+  kernelFactReaderAuth: oidc_token
+  staticTokenAllowed: false
+webhook:
+  events:
+    - push
+    - pull_request
+    - pull_request_base_update
+  signatureAlgorithm: hmac-sha256
+  signatureHeader: X-Gitlab-Signature-256
+  secretRotationDays: 90
+  dualSecretOverlapSupported: true
+  triggerOnlyReadFromGit: true
+commitStatus:
+  statusContext: sl-verify
+  checkSuffix: check
+  gateSuffix: gate
+  branchProtectionEnforced: true
+  authorIdentityExposed: true
+  recomputeOnPushAndBaseChange: true
+endpoints:
+  getPullRequest:
+    method: GET
+    pathTemplate: /projects/{projectId}/merge_requests/{iid}
+  listChangedFiles:
+    method: GET
+    pathTemplate: /projects/{projectId}/merge_requests/{iid}/diffs
+  listReviews:
+    method: GET
+    pathTemplate: /projects/{projectId}/merge_requests/{iid}/approvals
+  listCommits:
+    method: GET
+    pathTemplate: /projects/{projectId}/merge_requests/{iid}/commits
+  listCommitStatuses:
+    method: GET
+    pathTemplate: /projects/{projectId}/repository/commits/{sha}/statuses
+  createCommitStatus:
+    method: POST
+    pathTemplate: /projects/{projectId}/statuses/{sha}
+samplePayloads:
+  webhookEvent:
+    event: pull_request_base_update
+    deliveryId: sl-hook-0099
+    repository:
+      fullName: suedlicht/manifests
+      cloneUrl: https://code.suedlicht.example.net/suedlicht/manifests.git
+    pullRequestNumber: 7
+    baseBranch: trunk
+    baseCommit: "1111111111111111111111111111111111111111"
+    headCommit: "2222222222222222222222222222222222222222"
+    signature: sha256=fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210
+  commitStatusWrite:
+    context: sl-verify/check
+    state: success
+    description: All declaration checks green
+  commitStatusRead:
+    context: sl-verify/check
+    state: success
+    commitSha: "2222222222222222222222222222222222222222"
+    description: All declaration checks green
+    author:
+      subject: urn:suedlicht:service:layer-reconciler
+      login: sl-reconciler
+      issuer: https://auth.suedlicht.example.net/oauth2
+    updatedAt: "2026-11-23T14:30:00Z"
+  pullRequestFacts:
+    repository: https://code.suedlicht.example.net/suedlicht/manifests.git
+    pullRequestNumber: 7
+    baseBranch: trunk
+    baseCommit: "1111111111111111111111111111111111111111"
+    headCommit: "2222222222222222222222222222222222222222"
+    changedPaths:
+      - path: streams/harbor-ops.yaml
+        status: modified
+      - path: tombstones.yaml
+        status: modified
+    approvals:
+      - subject: urn:suedlicht:member:0042
+        login: katrin-holz
+        state: approved
+        commitSha: "2222222222222222222222222222222222222222"
+        submittedAt: "2026-11-23T14:32:00Z"
+    commitSignatures:
+      - commitSha: "2222222222222222222222222222222222222222"
+        verified: true
+        format: openpgp
+        signer: urn:suedlicht:member:0011
+        keyFingerprint: 0123456789ABCDEF0123456789ABCDEF01234567
+        reason: valid
+    statuses:
+      - context: sl-verify/check
+        state: success
+        commitSha: "2222222222222222222222222222222222222222"
+        description: All declaration checks green
+        author:
+          subject: urn:suedlicht:service:layer-reconciler
+          login: sl-reconciler
+          issuer: https://auth.suedlicht.example.net/oauth2
+        updatedAt: "2026-11-23T14:30:00Z"
+    fetchedAt: "2026-11-23T14:35:00Z"

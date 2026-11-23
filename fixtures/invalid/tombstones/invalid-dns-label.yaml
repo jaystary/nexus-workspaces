@@ -1,0 +1,4 @@
+# Invalid counter-example: tombstone entry contains underscore
+schema: workspaces/v1
+tombstones:
+- bad_stream

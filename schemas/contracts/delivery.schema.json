@@ -1,0 +1,588 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.workspace.example.org/v1/contracts/delivery.schema.json",
+  "title": "Zentrale Delivery Service Contract",
+  "description": "Strict Draft 2020-12 contract schema for the replaceable Zentrale delivery service (SPEC.md sections 4.4, 7.3, 10.3, W18, W19, W37, U6, U11, U17).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract",
+    "provider",
+    "clusterRegistration",
+    "hostProject",
+    "streamProject",
+    "generator",
+    "deletionSafety",
+    "preSyncHook"
+  ],
+  "properties": {
+    "contract": {
+      "type": "string",
+      "const": "workspaces.zentrale.delivery/v1"
+    },
+    "provider": {
+      "$ref": "#/$defs/providerName"
+    },
+    "clusterRegistration": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "namespace",
+        "secretNamePrefix",
+        "secretTypeLabel",
+        "serverUrlTemplate",
+        "kubeconfigSourceSecretTemplate",
+        "renewIntervalSeconds",
+        "removedWhenSleepingOrDetached"
+      ],
+      "properties": {
+        "namespace": {
+          "$ref": "#/$defs/dnsLabel"
+        },
+        "secretNamePrefix": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 28,
+          "pattern": "^[a-z0-9][a-z0-9-]{0,26}-$"
+        },
+        "secretTypeLabel": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "key",
+            "value"
+          ],
+          "properties": {
+            "key": {
+              "$ref": "#/$defs/k8sLabelKey"
+            },
+            "value": {
+              "$ref": "#/$defs/k8sLabelValue"
+            }
+          }
+        },
+        "serverUrlTemplate": {
+          "type": "string",
+          "minLength": 16,
+          "maxLength": 512,
+          "pattern": "^https://[A-Za-z0-9._:{}/-]+$",
+          "allOf": [
+            {
+              "pattern": "\\{stream\\}"
+            }
+          ]
+        },
+        "kubeconfigSourceSecretTemplate": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 128,
+          "pattern": "^[a-z0-9{}-]+$",
+          "allOf": [
+            {
+              "pattern": "\\{stream\\}"
+            }
+          ]
+        },
+        "renewIntervalSeconds": {
+          "type": "integer",
+          "minimum": 60,
+          "maximum": 3600
+        },
+        "removedWhenSleepingOrDetached": {
+          "type": "boolean",
+          "const": true
+        }
+      }
+    },
+    "hostProject": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "scopedToDeclarationRepoAndRegistry",
+        "allowedClusterKinds",
+        "allowedNamespacePatterns"
+      ],
+      "properties": {
+        "scopedToDeclarationRepoAndRegistry": {
+          "type": "boolean",
+          "const": true
+        },
+        "allowedClusterKinds": {
+          "type": "array",
+          "minItems": 6,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Z][A-Za-z0-9]{1,62}$"
+          },
+          "allOf": [
+            {
+              "contains": {
+                "const": "Namespace"
+              }
+            },
+            {
+              "contains": {
+                "const": "NodePool"
+              }
+            },
+            {
+              "contains": {
+                "const": "FlowSchema"
+              }
+            },
+            {
+              "contains": {
+                "const": "ClusterRole"
+              }
+            },
+            {
+              "contains": {
+                "const": "ClusterRoleBinding"
+              }
+            },
+            {
+              "contains": {
+                "const": "ClusterSPIFFEID"
+              }
+            }
+          ]
+        },
+        "allowedNamespacePatterns": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z0-9*-]+$"
+          }
+        }
+      }
+    },
+    "streamProject": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "onePerStream",
+        "admitsOnlyStreamAndCatalogSources",
+        "admitsOnlyOwnVirtualClusterDestination",
+        "removedWhenDetached"
+      ],
+      "properties": {
+        "onePerStream": {
+          "type": "boolean",
+          "const": true
+        },
+        "admitsOnlyStreamAndCatalogSources": {
+          "type": "boolean",
+          "const": true
+        },
+        "admitsOnlyOwnVirtualClusterDestination": {
+          "type": "boolean",
+          "const": true
+        },
+        "removedWhenDetached": {
+          "type": "boolean",
+          "const": true
+        }
+      }
+    },
+    "generator": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "installationFile",
+        "streamsGlob",
+        "distinctPathParamPrefixes",
+        "typedValueRendering",
+        "sourcesPerStream"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "matrix_multi_source"
+        },
+        "installationFile": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "streamsGlob": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "distinctPathParamPrefixes": {
+          "type": "boolean",
+          "const": true
+        },
+        "typedValueRendering": {
+          "type": "boolean",
+          "const": true
+        },
+        "sourcesPerStream": {
+          "type": "integer",
+          "const": 2
+        }
+      }
+    },
+    "deletionSafety": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "preserveResourcesOnApplicationDeletion",
+        "cascadingFinalizerAbsent",
+        "namespacePruneDisabled",
+        "namespaceDeleteDisabled"
+      ],
+      "properties": {
+        "preserveResourcesOnApplicationDeletion": {
+          "type": "boolean",
+          "const": true
+        },
+        "cascadingFinalizerAbsent": {
+          "type": "boolean",
+          "const": true
+        },
+        "namespacePruneDisabled": {
+          "type": "boolean",
+          "const": true
+        },
+        "namespaceDeleteDisabled": {
+          "type": "boolean",
+          "const": true
+        }
+      }
+    },
+    "preSyncHook": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "supported",
+        "blocksSyncOnFailure",
+        "phaseName"
+      ],
+      "properties": {
+        "supported": {
+          "type": "boolean",
+          "const": true
+        },
+        "blocksSyncOnFailure": {
+          "type": "boolean",
+          "const": true
+        },
+        "phaseName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[A-Za-z][A-Za-z0-9_-]{0,63}$"
+        }
+      }
+    },
+    "samplePayloads": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "clusterRegistration": {
+          "$ref": "#/$defs/clusterRegistrationPayload"
+        },
+        "streamProject": {
+          "$ref": "#/$defs/streamProjectSpec"
+        },
+        "application": {
+          "$ref": "#/$defs/nonCascadingApplicationSpec"
+        },
+        "preSyncHook": {
+          "$ref": "#/$defs/preSyncHookSpec"
+        }
+      }
+    }
+  },
+  "$defs": {
+    "providerName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 32,
+      "pattern": "^[a-z][a-z0-9-]{0,31}$"
+    },
+    "dnsLabel": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 63,
+      "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
+    },
+    "streamName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 35,
+      "pattern": "^[a-z0-9](?:[a-z0-9-]{0,33}[a-z0-9])?$"
+    },
+    "dnsSubdomain": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 253,
+      "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$"
+    },
+    "k8sLabelKey": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 317,
+      "pattern": "^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*/)?[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$"
+    },
+    "k8sLabelValue": {
+      "type": "string",
+      "maxLength": 63,
+      "pattern": "^(?:[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?)?$"
+    },
+    "k8sLabelMap": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {
+        "type": "string",
+        "maxLength": 317
+      },
+      "patternProperties": {
+        "^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*/)?[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$": {
+          "type": "string",
+          "maxLength": 63,
+          "pattern": "^(?:[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?)?$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "httpsUrl": {
+      "type": "string",
+      "minLength": 9,
+      "maxLength": 2048,
+      "pattern": "^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*(?::(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(?:/[A-Za-z0-9._~:@!$&'()*+,;=%/-]*)?$"
+    },
+    "httpsOrOciUrl": {
+      "type": "string",
+      "minLength": 7,
+      "maxLength": 2048,
+      "pattern": "^(?:https|oci)://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*(?::(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(?:/[A-Za-z0-9._~:@!$&'()*+,;=%/-]*)?$"
+    },
+    "base64Std": {
+      "type": "string",
+      "minLength": 4,
+      "pattern": "^[A-Za-z0-9+/]+=*$"
+    },
+    "clusterRegistrationPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "stream",
+        "secretName",
+        "server",
+        "labels",
+        "tlsClientConfig"
+      ],
+      "properties": {
+        "stream": {
+          "$ref": "#/$defs/streamName"
+        },
+        "secretName": {
+          "$ref": "#/$defs/dnsLabel"
+        },
+        "server": {
+          "$ref": "#/$defs/httpsUrl"
+        },
+        "labels": {
+          "$ref": "#/$defs/k8sLabelMap"
+        },
+        "tlsClientConfig": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "insecure",
+            "caData",
+            "certData",
+            "keyData"
+          ],
+          "properties": {
+            "insecure": {
+              "type": "boolean",
+              "const": false
+            },
+            "caData": {
+              "$ref": "#/$defs/base64Std"
+            },
+            "certData": {
+              "$ref": "#/$defs/base64Std"
+            },
+            "keyData": {
+              "$ref": "#/$defs/base64Std"
+            }
+          }
+        }
+      }
+    },
+    "streamProjectSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "stream",
+        "sourceRepos",
+        "destinations"
+      ],
+      "properties": {
+        "stream": {
+          "$ref": "#/$defs/streamName"
+        },
+        "sourceRepos": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/httpsOrOciUrl"
+          }
+        },
+        "destinations": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "server",
+              "namespace"
+            ],
+            "properties": {
+              "server": {
+                "$ref": "#/$defs/httpsUrl"
+              },
+              "namespace": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              }
+            }
+          }
+        }
+      }
+    },
+    "nonCascadingApplicationSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "ApplicationSet-generated multi-source host Application (2 sources: vCluster chart and boundary chart) without cascading deletion finalizers (W37, U17).",
+      "required": [
+        "stream",
+        "project",
+        "finalizers",
+        "preserveResourcesOnDeletion",
+        "sources",
+        "destination",
+        "syncPolicy"
+      ],
+      "properties": {
+        "stream": {
+          "$ref": "#/$defs/streamName"
+        },
+        "project": {
+          "$ref": "#/$defs/dnsLabel"
+        },
+        "finalizers": {
+          "type": "array",
+          "maxItems": 0,
+          "description": "W37/U17: generated Applications must not carry cascading deletion finalizers."
+        },
+        "preserveResourcesOnDeletion": {
+          "type": "boolean",
+          "const": true
+        },
+        "sources": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "repoUrl",
+              "chart",
+              "targetRevision"
+            ],
+            "properties": {
+              "repoUrl": {
+                "$ref": "#/$defs/httpsOrOciUrl"
+              },
+              "chart": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "targetRevision": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              }
+            }
+          }
+        },
+        "destination": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "server",
+            "namespace"
+          ],
+          "properties": {
+            "server": {
+              "$ref": "#/$defs/httpsUrl"
+            },
+            "namespace": {
+              "$ref": "#/$defs/dnsLabel"
+            }
+          }
+        },
+        "syncPolicy": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "prune",
+            "selfHeal"
+          ],
+          "properties": {
+            "prune": {
+              "type": "boolean"
+            },
+            "selfHeal": {
+              "type": "boolean"
+            }
+          }
+        }
+      }
+    },
+    "preSyncHookSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "phase",
+        "failurePolicy",
+        "serviceAccountName",
+        "targetStream"
+      ],
+      "properties": {
+        "phase": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "failurePolicy": {
+          "type": "string",
+          "const": "fail_sync"
+        },
+        "serviceAccountName": {
+          "$ref": "#/$defs/dnsSubdomain"
+        },
+        "targetStream": {
+          "$ref": "#/$defs/streamName"
+        }
+      }
+    }
+  }
+}

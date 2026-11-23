@@ -1,0 +1,17 @@
+schema: workspaces/v1
+stream:
+  name: beacon-lab
+  lifecycle: active
+  size: standard
+  pool: own
+  runtime: sandboxed
+  access: admin
+  usesKernel: false
+  dataClass: internal
+  modelTokensPerDay: 2500000
+  offers: []
+  reaches:
+    - stream: harbor-ops
+      service: berth-api
+      port: 9000
+  ring: 0

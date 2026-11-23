@@ -1,0 +1,46 @@
+contract: workspaces.zentrale.git/v1
+provider: gitea
+remoteScheme: https
+apiUrl: https://scm.alt-git.nordwerk.example.org/api/v4
+declarationRepo: https://scm.alt-git.nordwerk.example.org/nordwerk/declarations.git
+auth:
+  humanLogin: oidc
+  controllerAuth: oidc_token
+  kernelFactReaderAuth: oidc_token
+  staticTokenAllowed: false
+webhook:
+  events:
+    - push
+    - pull_request
+    - pull_request_base_update
+  signatureAlgorithm: hmac-sha256
+  signatureHeader: X-Gitea-Signature-256
+  secretRotationDays: 60
+  dualSecretOverlapSupported: true
+  triggerOnlyReadFromGit: true
+commitStatus:
+  statusContext: nw-gate
+  checkSuffix: check
+  gateSuffix: gate
+  branchProtectionEnforced: true
+  authorIdentityExposed: true
+  recomputeOnPushAndBaseChange: true
+endpoints:
+  getPullRequest:
+    method: GET
+    pathTemplate: /projects/{projectId}/merge_requests/{iid}
+  listChangedFiles:
+    method: GET
+    pathTemplate: /projects/{projectId}/merge_requests/{iid}/changes
+  listReviews:
+    method: GET
+    pathTemplate: /projects/{projectId}/merge_requests/{iid}/approvals
+  listCommits:
+    method: GET
+    pathTemplate: /projects/{projectId}/merge_requests/{iid}/commits
+  listCommitStatuses:
+    method: GET
+    pathTemplate: /projects/{projectId}/repository/commits/{sha}/statuses
+  createCommitStatus:
+    method: POST
+    pathTemplate: /projects/{projectId}/statuses/{sha}

@@ -1,0 +1,201 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.workspace.example.org/v1/stream.schema.json",
+  "title": "Workspace Layer Stream Declaration",
+  "description": "Strict Draft 2020-12 schema for streams/<name>.yaml (SPEC.md sections 4.1 and 4.3). Enforces 1..35 char Stream names, 1..57 char offered service names, and rejects Factory names, Task budgets, prices, and undeclared properties (D10, W1, W2, W3, W21).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "stream"
+  ],
+  "properties": {
+    "schema": {
+      "type": "string",
+      "const": "workspaces/v1"
+    },
+    "stream": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "lifecycle",
+        "size",
+        "pool",
+        "runtime",
+        "access",
+        "usesKernel",
+        "dataClass",
+        "modelTokensPerDay",
+        "offers",
+        "reaches",
+        "ring"
+      ],
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/streamName",
+          "description": "Stream name (DNS label, 1 to 35 characters so kube-dns-x-kube-system-x-vc-<name> fits in 63 chars and vc-<name> fits StatefulSet hash limits)."
+        },
+        "lifecycle": {
+          "type": "string",
+          "enum": [
+            "active",
+            "draining",
+            "sleeping",
+            "detached"
+          ]
+        },
+        "size": {
+          "$ref": "#/$defs/dnsLabel"
+        },
+        "pool": {
+          "type": "string",
+          "enum": [
+            "shared",
+            "own"
+          ]
+        },
+        "runtime": {
+          "type": "string",
+          "enum": [
+            "default",
+            "sandboxed"
+          ]
+        },
+        "access": {
+          "type": "string",
+          "enum": [
+            "gitops",
+            "admin"
+          ]
+        },
+        "usesKernel": {
+          "type": "boolean"
+        },
+        "dataClass": {
+          "$ref": "#/$defs/dnsLabel"
+        },
+        "modelTokensPerDay": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "delivery": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "repo",
+            "path",
+            "revision"
+          ],
+          "properties": {
+            "repo": {
+              "$ref": "#/$defs/httpsUrl"
+            },
+            "path": {
+              "$ref": "#/$defs/relativeRepoPath"
+            },
+            "revision": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*(?:\\.[A-Za-z0-9_-]+)*(?:/[A-Za-z0-9][A-Za-z0-9_-]*(?:\\.[A-Za-z0-9_-]+)*)*$"
+            }
+          }
+        },
+        "offers": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "namespace",
+              "service",
+              "port"
+            ],
+            "properties": {
+              "namespace": {
+                "$ref": "#/$defs/dnsLabel"
+              },
+              "service": {
+                "$ref": "#/$defs/offerServiceName"
+              },
+              "port": {
+                "$ref": "#/$defs/portNumber"
+              },
+              "outputDataClass": {
+                "$ref": "#/$defs/dnsLabel",
+                "description": "Optional effective output data class; defaults to stream.dataClass. Lowering below stream.dataClass requires a matching Class-3 installation.declassifications entry."
+              }
+            }
+          }
+        },
+        "reaches": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "stream",
+              "service",
+              "port"
+            ],
+            "properties": {
+              "stream": {
+                "$ref": "#/$defs/streamName"
+              },
+              "service": {
+                "$ref": "#/$defs/offerServiceName"
+              },
+              "port": {
+                "$ref": "#/$defs/portNumber"
+              }
+            }
+          }
+        },
+        "ring": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    }
+  },
+  "$defs": {
+    "dnsLabel": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 63,
+      "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
+    },
+    "streamName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 35,
+      "pattern": "^[a-z0-9](?:[a-z0-9-]{0,33}[a-z0-9])?$"
+    },
+    "offerServiceName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 57,
+      "pattern": "^[a-z0-9](?:[a-z0-9-]{0,55}[a-z0-9])?$"
+    },
+    "portNumber": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65535
+    },
+    "httpsUrl": {
+      "type": "string",
+      "minLength": 9,
+      "maxLength": 2048,
+      "pattern": "^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*(?::(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(?:/[A-Za-z0-9._~:@!$&'()*+,;=%/-]*)?$"
+    },
+    "relativeRepoPath": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "pattern": "^(?:\\.|(?:[A-Za-z0-9_][A-Za-z0-9._-]*|\\.[A-Za-z0-9_-][A-Za-z0-9._-]*)(?:/(?:[A-Za-z0-9_][A-Za-z0-9._-]*|\\.[A-Za-z0-9_-][A-Za-z0-9._-]*))*)$"
+    }
+  }
+}

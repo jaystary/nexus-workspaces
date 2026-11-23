@@ -1,0 +1,18 @@
+schema: workspaces/v1
+stream:
+  name: werkstatt
+  lifecycle: sleeping
+  size: large
+  pool: own
+  runtime: default
+  access: admin
+  usesKernel: false
+  dataClass: public
+  modelTokensPerDay: 500000
+  delivery:
+    repo: https://git.nordwerk.example.org/nordwerk/werkstatt.git
+    path: .
+    revision: main
+  offers: []
+  reaches: []
+  ring: 1

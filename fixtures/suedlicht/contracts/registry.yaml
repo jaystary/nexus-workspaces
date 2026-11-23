@@ -1,0 +1,32 @@
+contract: workspaces.zentrale.registry/v1
+provider: harbor
+url: oci://mirror.suedlicht.example.net/library
+ociDistributionVersion: v2
+transport:
+  tlsRequired: true
+  baseApiPath: /v2/
+pullPolicy:
+  pullByDigestRequired: true
+  mutableTagOnlyPullAllowed: false
+  reachableFromStreamWorkloads: false
+  reachableFromHostNodes: true
+  chartsMirroredAsOci: true
+  imagesMirroredByDigest: true
+isolation:
+  perStreamPrivateImageIsolation: false
+licenseGate:
+  openSourcePermissiveOnly: true
+samplePayloads:
+  manifestDescriptor:
+    mediaType: application/vnd.oci.image.manifest.v1+json
+    digest: sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+    size: 4096
+    artifactType: application/vnd.cncf.helm.config.v1+json
+  pullRequest:
+    repository: library/vcluster-oss
+    reference: sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+    acceptedMediaTypes:
+      - application/vnd.oci.image.manifest.v1+json
+    caller: host-node
+  pinnedImage: mirror.suedlicht.example.net/library/vcluster-oss:0.38.0@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+  pinnedChart: oci://mirror.suedlicht.example.net/library/charts/vcluster:0.38.0@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
