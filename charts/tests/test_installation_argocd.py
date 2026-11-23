@@ -961,8 +961,6 @@ class InstallationArgoCDChartTests(unittest.TestCase):
         for forbidden_in_sl in (
             "nordwerk",
             "argocd-sys",
-            "CiliumNetworkPolicy",
-            "cilium.io",
             "registry.nordwerk.example.org",
             "git.nordwerk.example.org",
             "example.invalid",

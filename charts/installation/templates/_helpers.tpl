@@ -30,16 +30,9 @@ app.kubernetes.io/part-of: workspace-layer
 {{- end -}}
 {{- end -}}
 
-{{- /*
-shortcut: installation.schema.json declares host.cniPolicyKind without an explicit API group;
-real Calico uses crd.projectcalico.org/NetworkPolicy while synthetic fixture declarations use
-CalicoNetworkPolicy. Replace this lookup with an explicit schema field once host.cniPolicyGroup
-is added to SPEC.md §4.2 and installation.schema.json.
-*/ -}}
 {{- define "installation.cniPolicyGroup" -}}
 {{- $kind := required "installation.host.cniPolicyKind is required" .Values.installation.host.cniPolicyKind -}}
 {{- if eq $kind "CiliumNetworkPolicy" -}}cilium.io
-{{- else if eq $kind "CalicoNetworkPolicy" -}}crd.projectcalico.org
 {{- else -}}
   {{- fail (printf "unsupported installation.host.cniPolicyKind %q" $kind) -}}
 {{- end -}}
