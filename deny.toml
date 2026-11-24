@@ -1,0 +1,64 @@
+# Feature: WS0b. cargo-deny policy over external crates: advisories, licences, bans, and sources
+# (AGENTS.md; aligned with the kernel's deny.toml).
+
+[graph]
+all-features = true
+
+# RustSec advisory database: vulnerabilities, yanked crates, and unmaintained crates are errors.
+[advisories]
+yanked = "deny"
+unmaintained = "all"
+ignore = []
+
+# Strictly permissive SPDX licences only. Copyleft (GPL/LGPL/AGPL/MPL), source-available
+# (SSPL/BSL/BUSL/Elastic), and proprietary licences are rejected.
+[licenses]
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+# shortcut: unused-allowed-license = "allow" while bootstrap workspace has zero external crates,
+# replace with "deny" in WS4a when external dependencies are added so unused entries cannot drift.
+unused-allowed-license = "allow"
+include-dev = true
+
+# Unpublished workspace crates carry no SPDX licence; publishable crates are checked like external
+# dependencies (used by the planted-licence verification tests).
+[licenses.private]
+ignore = true
+
+# No wildcard versions; allow internal unpublished workspace path dependencies; no model or LLM
+# client crates anywhere in the controller dependency tree (SPEC.md section 11 / AGENTS.md rule 4).
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+    { crate = "anthropic" },
+    { crate = "anthropic-sdk" },
+    { crate = "async-openai" },
+    { crate = "aws-sdk-bedrock" },
+    { crate = "aws-sdk-bedrockruntime" },
+    { crate = "genai" },
+    { crate = "kalosm" },
+    { crate = "langchain-rust" },
+    { crate = "litellm" },
+    { crate = "llm" },
+    { crate = "mistralrs" },
+    { crate = "ollama-rs" },
+    { crate = "openai" },
+    { crate = "reqwest-eventsource" },
+    { crate = "rig-core" },
+    { crate = "vertexai" },
+]
+
+# crates.io only until an explicit review admits a pinned repository (e.g. kernel client in WS8a).
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
