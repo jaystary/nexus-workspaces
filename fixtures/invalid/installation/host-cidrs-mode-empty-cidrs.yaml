@@ -80,8 +80,9 @@ installation:
     domain: clusters.suedlicht.example.net
   host:
     apiServerEgress: cidrs
-    cniPolicyKind: CalicoNetworkPolicy
+    cniPolicyKind: CiliumNetworkPolicy
     apiServerCidrs: []
+    apiServerPort: 6443
     dns:
       namespace: dns-system
       podSelector:
