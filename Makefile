@@ -1,10 +1,14 @@
 # Feature: WS0b. Offline verification entry points for local work and CI.
-.PHONY: pre-ci check-rules check-tests check-helm check-rust deny deny-install
+.PHONY: pre-ci check-rules check-tests check-helm check-rust deny deny-install helm-install
 
 export DENY_VERSION = 0.20.2
 DENY_SHA256_X86_64 = 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
 DENY_SHA256_AARCH64 = 995c82be0defc7a025cae49a2aa2644ce8245c9a3318fc4103907c6a285e8c7d
 DENY_INSTALL_DIR ?= $(HOME)/.cargo/bin
+export HELM_VERSION = 3.22.1
+HELM_SHA256_X86_64 = 896cf63684a42a723d61c980369d6e588330927deb13676ca0d85006dd6da0ea
+HELM_SHA256_AARCH64 = 4c29e286b279d170fa048ddfc3e4e83dcd069ca9c52102766ba672d7149e694d
+HELM_INSTALL_DIR ?= $(HOME)/.local/bin
 CARGO_DENY_FLAGS ?=
 
 pre-ci: check-rules check-tests check-helm check-rust deny
@@ -45,8 +49,20 @@ check-helm:
 		printf '%s\n' "$$charts" | while IFS= read -r chart_file; do \
 			[ -n "$$chart_file" ] || continue; \
 			chart_dir=$$(dirname "$$chart_file"); \
-			helm lint "$$chart_dir"; \
-			helm template pre-ci-check "$$chart_dir" >/dev/null; \
+			ci_files=""; \
+			if [ -d "$$chart_dir/ci" ]; then \
+				ci_files=$$(find "$$chart_dir/ci" -maxdepth 1 -type f -name '*-values.yaml' | sort); \
+			fi; \
+			if [ -n "$$ci_files" ]; then \
+				printf '%s\n' "$$ci_files" | while IFS= read -r vf; do \
+					[ -n "$$vf" ] || continue; \
+					helm lint "$$chart_dir" -f "$$vf"; \
+					helm template pre-ci-check "$$chart_dir" -f "$$vf" >/dev/null; \
+				done; \
+			else \
+				helm lint "$$chart_dir"; \
+				helm template pre-ci-check "$$chart_dir" >/dev/null; \
+			fi; \
 		done; \
 	fi
 
@@ -83,3 +99,27 @@ deny-install:
 	tar -xzf "$$tmp/$$archive" -C "$$tmp"; \
 	mkdir -p "$(DENY_INSTALL_DIR)"; \
 	install -m 0755 "$$tmp/cargo-deny-$(DENY_VERSION)-$$target/cargo-deny" "$(DENY_INSTALL_DIR)/cargo-deny"
+
+# Installs the pinned Helm release binary verified by SHA-256 digest (Linux x86_64/aarch64).
+helm-install:
+	@set -eu; \
+	os=$$(uname -s); \
+	if [ "$$os" != "Linux" ]; then \
+		printf 'error: helm-install supports Linux only (found %s); install helm %s manually\n' "$$os" "$(HELM_VERSION)" >&2; \
+		exit 1; \
+	fi; \
+	arch=$$(uname -m); \
+	case "$$arch" in \
+		x86_64) target="linux-amd64"; sha="$(HELM_SHA256_X86_64)" ;; \
+		aarch64) target="linux-arm64"; sha="$(HELM_SHA256_AARCH64)" ;; \
+		*) printf 'error: unsupported architecture %s; install helm %s manually\n' "$$arch" "$(HELM_VERSION)" >&2; exit 1 ;; \
+	esac; \
+	archive="helm-v$(HELM_VERSION)-$$target.tar.gz"; \
+	url="https://get.helm.sh/$$archive"; \
+	tmp=$$(mktemp -d); \
+	trap 'rm -rf "$$tmp"' EXIT; \
+	curl -fsSL "$$url" -o "$$tmp/$$archive"; \
+	printf '%s  %s\n' "$$sha" "$$tmp/$$archive" | sha256sum -c -; \
+	tar -xzf "$$tmp/$$archive" -C "$$tmp"; \
+	mkdir -p "$(HELM_INSTALL_DIR)"; \
+	install -m 0755 "$$tmp/$$target/helm" "$(HELM_INSTALL_DIR)/helm"

@@ -1,0 +1,259 @@
+{{- /* Feature: WS1c */ -}}
+{{- /* Renders the vCluster OSS Helm values overlay for one Stream (SPEC.md sections 4.4, 4.6, 5.2, 5.4, 5.6, 5.7). */ -}}
+{{- include "vclusterValues.requireInputs" . -}}
+{{- $inst := .Values.installation -}}
+{{- $stream := .Values.stream -}}
+{{- $name := required "stream.name is required" $stream.name -}}
+{{- $ns := printf "stream-%s" $name -}}
+{{- $release := printf "vc-%s" $name -}}
+{{- $prefix := required "installation.labelPrefix is required" $inst.labelPrefix -}}
+{{- $replicas := include "vclusterValues.replicas" . -}}
+{{- $sizeName := required "stream.size is required" $stream.size -}}
+{{- $size := index $inst.sizes $sizeName -}}
+{{- if not $size -}}
+{{- fail (printf "stream.size %q not found in installation.sizes" $sizeName) -}}
+{{- end -}}
+{{- $ringKey := toString (required "stream.ring is required" $stream.ring) -}}
+{{- $ring := index $inst.rings $ringKey -}}
+{{- if not $ring -}}
+{{- fail (printf "stream.ring %q not found in installation.rings" $ringKey) -}}
+{{- end -}}
+{{- $pool := required "stream.pool is required" $stream.pool -}}
+{{- if and (ne $pool "shared") (ne $pool "own") -}}
+{{- fail (printf "invalid stream.pool %q (expected shared or own)" $pool) -}}
+{{- end -}}
+{{- $runtime := required "stream.runtime is required" $stream.runtime -}}
+{{- if and (ne $runtime "default") (ne $runtime "sandboxed") -}}
+{{- fail (printf "invalid stream.runtime %q (expected default or sandboxed)" $runtime) -}}
+{{- end -}}
+{{- $hasRewriteHosts := hasKey $ring.images "rewriteHosts" -}}
+{{- $rewriteHostsRef := index $ring.images "rewriteHosts" | default "" -}}
+telemetry:
+  enabled: false
+controlPlane:
+  advanced:
+    defaultImageRegistry: ""
+  distro:
+    k8s:
+      enabled: true
+      version: ""
+      image:
+        {{- include "vclusterValues.imageBlock" (required "ring vcluster kubernetes image is required" $ring.images.kubernetes) | nindent 8 }}
+      apiServer:
+        enabled: true
+        extraArgs:
+          - {{ printf "--service-account-issuer=https://sa.%s.%s" $name (required "installation.entry.domain is required" $inst.entry.domain) | quote }}
+      securityContext:
+        allowPrivilegeEscalation: false
+        runAsNonRoot: true
+        runAsUser: 12345
+        runAsGroup: 12345
+        capabilities:
+          drop:
+            - ALL
+        seccompProfile:
+          type: RuntimeDefault
+      # Bounded initContainer resources (Vorschlag) fitting inside control-plane quota.
+      resources:
+        requests:
+          cpu: 40m
+          memory: 64Mi
+          ephemeral-storage: 256Mi
+        limits:
+          cpu: 100m
+          memory: 256Mi
+          ephemeral-storage: 512Mi
+  backingStore:
+    database:
+      embedded:
+        enabled: true
+  coredns:
+    enabled: false
+    embedded: false
+  statefulSet:
+    image:
+      {{- include "vclusterValues.imageBlock" (required "ring vcluster image is required" $ring.images.vcluster) | nindent 6 }}
+    highAvailability:
+      replicas: {{ $replicas }}
+    persistence:
+      volumeClaim:
+        enabled: true
+        retentionPolicy: Retain
+        size: {{ $size.controlPlane.storage | toString | quote }}
+        storageClass: {{ required "installation.storage.controlPlaneClass is required" $inst.storage.controlPlaneClass | quote }}
+        accessModes:
+          - ReadWriteOnce
+    scheduling:
+      priorityClassName: workspace-control-plane
+      nodeSelector:
+        {{- toYaml $inst.pools.controlPlane.nodeSelector | nindent 8 }}
+    pods:
+      labels:
+        {{ $prefix }}/stream: {{ $name | quote }}
+        {{ $prefix }}/task: betrieb
+    security:
+      podSecurityContext:
+        runAsNonRoot: true
+        runAsUser: 12345
+        runAsGroup: 12345
+        fsGroup: 12345
+        seccompProfile:
+          type: RuntimeDefault
+      containerSecurityContext:
+        allowPrivilegeEscalation: false
+        runAsNonRoot: true
+        runAsUser: 12345
+        runAsGroup: 12345
+        capabilities:
+          drop:
+            - ALL
+        seccompProfile:
+          type: RuntimeDefault
+    # Bounded control-plane container resources (Vorschlag) fitting inside control-plane quota.
+    resources:
+      requests:
+        cpu: 200m
+        memory: 256Mi
+        ephemeral-storage: 512Mi
+      limits:
+        cpu: 300m
+        memory: 768Mi
+        ephemeral-storage: 1Gi
+exportKubeConfig:
+  additionalSecrets:
+    - name: {{ printf "%s-access" $release | quote }}
+      namespace: {{ $ns | quote }}
+      context: {{ $release | quote }}
+      server: {{ printf "https://%s.%s.svc:443" $release $ns | quote }}
+    - name: {{ printf "%s-coredns" $release | quote }}
+      namespace: {{ $ns | quote }}
+      context: {{ printf "%s-coredns" $release | quote }}
+      server: {{ printf "https://%s.%s.svc:443" $release $ns | quote }}
+      serviceAccount:
+        name: coredns
+        namespace: kube-system
+        clusterRole: view
+sync:
+  toHost:
+    pods:
+      enabled: true
+      priorityClassName: workspace-workload
+      {{- if eq $runtime "sandboxed" }}
+      runtimeClassName: {{ required "installation.runtimes.sandboxed is required" $inst.runtimes.sandboxed | quote }}
+      {{- else }}
+      runtimeClassName: ""
+      {{- end }}
+      {{- if eq $pool "own" }}
+      enforceTolerations:
+        - {{ printf "%s/pool=%s:NoSchedule" $prefix $name | quote }}
+      {{- else }}
+      enforceTolerations: []
+      {{- end }}
+      {{- if and $hasRewriteHosts (not (empty $rewriteHostsRef)) }}
+      rewriteHosts:
+        enabled: true
+        initContainer:
+          image:
+            {{- include "vclusterValues.imageBlock" $rewriteHostsRef | nindent 12 }}
+          # Bounded rewriteHosts initContainer resources (Vorschlag) for workload quota accounting.
+          resources:
+            requests:
+              cpu: 30m
+              memory: 64Mi
+              ephemeral-storage: 64Mi
+            limits:
+              cpu: 30m
+              memory: 64Mi
+              ephemeral-storage: 64Mi
+      {{- else }}
+      rewriteHosts:
+        enabled: false
+      {{- end }}
+    services:
+      enabled: true
+    endpoints:
+      enabled: true
+    endpointSlices:
+      enabled: true
+    persistentVolumeClaims:
+      enabled: true
+    configMaps:
+      enabled: true
+      all: false
+    secrets:
+      enabled: true
+      all: false
+    networkPolicies:
+      enabled: false
+    ingresses:
+      enabled: false
+    priorityClasses:
+      enabled: false
+    storageClasses:
+      enabled: false
+    persistentVolumes:
+      enabled: false
+  fromHost:
+    nodes:
+      enabled: false
+      selector:
+        all: false
+        labels:
+          {{- if eq $pool "own" }}
+          {{ $prefix }}/pool: {{ $name | quote }}
+          {{- else }}
+          {{- toYaml $inst.pools.shared.nodeSelector | nindent 10 }}
+          {{- end }}
+    runtimeClasses:
+      enabled: true
+    storageClasses:
+      enabled: false
+    csiDrivers:
+      enabled: false
+    csiNodes:
+      enabled: false
+    csiStorageCapacities:
+      enabled: false
+networking:
+  advanced:
+    fallbackHostCluster: false
+  replicateServices:
+    fromHost:
+      - from: {{ required "installation.core.gateway.service is required" $inst.core.gateway.service | quote }}
+        to: workspace/gateway
+      - from: {{ required "installation.core.telemetry.service is required" $inst.core.telemetry.service | quote }}
+        to: workspace/telemetry
+      {{- if $stream.usesKernel }}
+      - from: {{ required "installation.core.kernel.service is required" $inst.core.kernel.service | quote }}
+        to: workspace/kernel
+      {{- end }}
+      - from: {{ printf "%s/kube-dns-x-kube-system-x-%s" $ns $release | quote }}
+        to: kube-system/kube-dns
+      {{- range $reach := ($stream.reaches | default list) }}
+      - from: {{ printf "stream-%s/offer-%s" $reach.stream $reach.service | quote }}
+        to: {{ printf "workspace/%s-%s" $reach.stream $reach.service | quote }}
+      {{- end }}
+    {{- if gt (len ($stream.offers | default list)) 0 }}
+    toHost:
+      {{- range $offer := $stream.offers }}
+      - from: {{ printf "%s/%s" $offer.namespace $offer.service | quote }}
+        to: {{ printf "offer-%s" $offer.service | quote }}
+      {{- end }}
+    {{- else }}
+    toHost: []
+    {{- end }}
+policies:
+  podSecurityStandard: ""
+  resourceQuota:
+    enabled: false
+  limitRange:
+    enabled: false
+  networkPolicy:
+    enabled: false
+rbac:
+  role:
+    enabled: true
+  clusterRole:
+    enabled: {{ if eq $stream.lifecycle "detached" }}false{{ else }}"auto"{{ end }}
+  enableVolumeSnapshotRules:
+    enabled: false
