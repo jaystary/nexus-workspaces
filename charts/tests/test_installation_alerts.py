@@ -547,6 +547,46 @@ class InstallationAlertsChartTests(unittest.TestCase):
             self.assertFalse(report.passed)
             self.assertTrue(any("VORSCHLAG" in v for v in report.violations))
 
+    def test_standalone_installation_without_core_keeps_w42_prometheus_rule_in_controller_namespace(self) -> None:
+        sa_path = FIXTURES_DIR / "standalone" / "installation.yaml"
+        sa_doc = yaml.safe_load(sa_path.read_text(encoding="utf-8"))
+        sa_inst = sa_doc["installation"]
+        self.assertNotIn("core", sa_inst)
+
+        docs = render_chart(sa_path, release_name="sa-install")
+        sa_rule = extract_prometheus_rule(docs)
+        self.assertEqual(sa_rule["metadata"]["namespace"], sa_inst["controller"]["namespace"])
+        self.assertEqual(list(self.prom_validator.iter_errors(sa_rule)), [])
+
+        report = ALERT_EVAL.evaluate_seeded_alerts(sa_rule, sa_inst)
+        self.assertTrue(report.passed, f"standalone W42 evaluation failed: {report.violations}")
+        self.assertEqual(report.rules_checked, len(ALERT_EVAL.REQUIRED_ALERT_NAMES))
+        self.assertEqual(len(report.ceilings_covered), 6)
+
+    def test_fail_closed_on_empty_or_partial_core_in_installation_chart(self) -> None:
+        sa_doc = yaml.safe_load((FIXTURES_DIR / "standalone" / "installation.yaml").read_text(encoding="utf-8"))
+        partial_core = {
+            "kernel": copy.deepcopy(self.nordwerk_doc["installation"]["core"]["kernel"]),
+            "gateway": copy.deepcopy(self.nordwerk_doc["installation"]["core"]["gateway"]),
+        }
+        for label, bad_core in (
+            ("null", None),
+            ("empty_map", {}),
+            ("non_map", "invalid"),
+            ("partial_core_missing_telemetry_and_trust_domain", partial_core),
+        ):
+            with self.subTest(bad_core=label):
+                mutated = copy.deepcopy(sa_doc)
+                mutated["installation"]["core"] = bad_core
+                with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False, encoding="utf-8") as fh:
+                    yaml.safe_dump(mutated, fh, sort_keys=False)
+                    tmp_path = Path(fh.name)
+                try:
+                    with self.assertRaises(RuntimeError):
+                        render_chart(tmp_path, release_name="bad-core")
+                finally:
+                    tmp_path.unlink(missing_ok=True)
+
 
 if __name__ == "__main__":
     unittest.main()

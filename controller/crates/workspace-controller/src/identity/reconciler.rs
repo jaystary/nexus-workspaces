@@ -17,6 +17,8 @@
 use core::fmt;
 use core::future::Future;
 use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,12 +33,18 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
 use workspace_model::LOCAL_OPERATIONAL_TASK_LABEL;
+use workspace_model::config::ControllerConfig;
 use workspace_model::domain::{Lifecycle, StreamName};
 use workspace_model::error::ErrorClass;
 
-use crate::identity::adapter::{DeleteOutcome, IdentityAdapter, UpsertOutcome};
+use crate::delivery::adapter::validate_dns_subdomain;
+use crate::identity::adapter::{
+    DeleteOutcome, IdentityAdapter, StreamClientIdTemplate, UpsertOutcome,
+};
 use crate::identity::jwks::{KubeVirtualJwksFetcher, VirtualJwksFetcher};
-use crate::identity::keycloak::{KeycloakAdapterConfig, KeycloakIdentityAdapter};
+use crate::identity::keycloak::{
+    DEFAULT_SA_TOKEN_PATH, KeycloakAdapterConfig, KeycloakIdentityAdapter,
+};
 use crate::identity::{IdentityError, StreamSaIssuer, validate_entry_domain};
 use crate::logging::{active_span_id, active_trace_id};
 use crate::serve::LeaderWorker;
@@ -855,4 +863,233 @@ pub fn build_in_cluster_identity_worker(
     let (tx, rx) = mpsc::channel(trigger_buffer.max(1));
     let worker = IdentityLeaderWorker::new(reconciler, source, rx);
     Ok((worker, tx))
+}
+
+/// Default bounded capacity of the identity trigger channel *(Vorschlag)*.
+pub const DEFAULT_IDENTITY_TRIGGER_BUFFER: usize = 64;
+
+/// Maximum permitted identity periodic resync interval in seconds (24 hours, *(Vorschlag)*).
+pub const MAX_IDENTITY_RESYNC_SECS: u64 = 86_400;
+
+/// Maximum permitted identity CA bundle PEM size read from disk (1 MiB, *(Vorschlag)*).
+const MAX_IDENTITY_CA_PEM_BYTES: u64 = 1024 * 1024;
+
+/// Unified runtime configuration for the leader-scoped `WS6` identity JWKS reconciler inside
+/// `workspace-controller serve` (`SPEC.md` §§4.2, 5.7, 7.1, `W7`, `W16`).
+///
+/// Requires zero kernel configuration and works identically in standalone and kernel-connected
+/// installations.
+#[derive(Debug, Clone)]
+pub struct IdentityRuntimeConfig {
+    label_prefix: String,
+    reconciler: IdentityReconcilerConfig,
+    keycloak: KeycloakAdapterConfig,
+    trigger_buffer: usize,
+}
+
+impl IdentityRuntimeConfig {
+    /// Constructs and validates an [`IdentityRuntimeConfig`], verifying `label_prefix`,
+    /// `reconciler`, and `keycloak` endpoints/CA fail-closed without performing any network I/O.
+    pub fn new(
+        label_prefix: impl Into<String>,
+        reconciler: IdentityReconcilerConfig,
+        keycloak: KeycloakAdapterConfig,
+    ) -> Result<Self, IdentityError> {
+        let label_prefix = label_prefix.into();
+        validate_dns_subdomain(&label_prefix).map_err(|reason| IdentityError::InvalidConfig {
+            field: "labelPrefix",
+            reason,
+        })?;
+        // Fail closed on malformed URLs, empty client IDs, or unparseable CA PEMs immediately at
+        // configuration load time without requiring an active Tokio runtime.
+        keycloak.validate()?;
+        Ok(Self {
+            label_prefix,
+            reconciler,
+            keycloak,
+            trigger_buffer: DEFAULT_IDENTITY_TRIGGER_BUFFER,
+        })
+    }
+
+    /// Loads optional `WS6` identity reconciler configuration from [`ControllerConfig`] and
+    /// environment variables mirroring `installation.yaml` (`SPEC.md` §4.2, `W7`).
+    ///
+    /// Returns `Ok(None)` when `WORKSPACE_CONTROLLER_IDENTITY_ADMIN_URL` is unset (or
+    /// `WORKSPACE_CONTROLLER_IDENTITY_ENABLED=false`) so minimal startup runs without identity
+    /// reconciliation. Fails closed on partial or invalid configuration.
+    pub fn from_controller_config_and_env<F>(
+        _controller: &ControllerConfig,
+        env_lookup: F,
+    ) -> Result<Option<Self>, IdentityError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let non_empty = |key: &str| -> Option<String> {
+            env_lookup(key).and_then(|raw| {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_owned())
+                }
+            })
+        };
+
+        let explicit_toggle = match non_empty("WORKSPACE_CONTROLLER_IDENTITY_ENABLED") {
+            None => None,
+            Some(raw) => match raw.to_ascii_lowercase().as_str() {
+                "true" | "1" => Some(true),
+                "false" | "0" => Some(false),
+                _ => {
+                    return Err(IdentityError::InvalidConfig {
+                        field: "identityEnabled",
+                        reason: "must be a boolean (`true` or `false`)",
+                    });
+                }
+            },
+        };
+        if explicit_toggle == Some(false) {
+            return Ok(None);
+        }
+
+        let raw_admin_url = non_empty("WORKSPACE_CONTROLLER_IDENTITY_ADMIN_URL");
+        if explicit_toggle.is_none() && raw_admin_url.is_none() {
+            return Ok(None);
+        }
+
+        let admin_url = raw_admin_url.ok_or(IdentityError::InvalidConfig {
+            field: "adminUrl",
+            reason: "must be configured via WORKSPACE_CONTROLLER_IDENTITY_ADMIN_URL when identity reconciliation is enabled",
+        })?;
+        let label_prefix =
+            non_empty("WORKSPACE_CONTROLLER_LABEL_PREFIX").ok_or(IdentityError::InvalidConfig {
+                field: "labelPrefix",
+                reason: "must be configured via WORKSPACE_CONTROLLER_LABEL_PREFIX when identity reconciliation is enabled",
+            })?;
+        let entry_domain =
+            non_empty("WORKSPACE_CONTROLLER_ENTRY_DOMAIN").ok_or(IdentityError::InvalidConfig {
+                field: "entryDomain",
+                reason: "must be configured via WORKSPACE_CONTROLLER_ENTRY_DOMAIN when identity reconciliation is enabled",
+            })?;
+        let controller_client_id = non_empty("WORKSPACE_CONTROLLER_IDENTITY_CLIENT_ID").ok_or(
+            IdentityError::InvalidConfig {
+                field: "controllerClientId",
+                reason: "must be configured via WORKSPACE_CONTROLLER_IDENTITY_CLIENT_ID when identity reconciliation is enabled",
+            },
+        )?;
+
+        let mut keycloak = if let Some(token_endpoint) =
+            non_empty("WORKSPACE_CONTROLLER_OIDC_TOKEN_ENDPOINT")
+        {
+            KeycloakAdapterConfig::new(admin_url, token_endpoint, controller_client_id)
+        } else if let Some(issuer) = non_empty("WORKSPACE_CONTROLLER_IDENTITY_ISSUER") {
+            KeycloakAdapterConfig::from_installation(admin_url, &issuer, controller_client_id)
+        } else {
+            return Err(IdentityError::InvalidConfig {
+                field: "tokenEndpoint",
+                reason: "must configure WORKSPACE_CONTROLLER_IDENTITY_ISSUER or WORKSPACE_CONTROLLER_OIDC_TOKEN_ENDPOINT when identity reconciliation is enabled",
+            });
+        };
+
+        if let Some(sa_path) = non_empty("WORKSPACE_CONTROLLER_SA_TOKEN_FILE") {
+            keycloak.sa_token_path = PathBuf::from(sa_path);
+        } else {
+            keycloak.sa_token_path = PathBuf::from(DEFAULT_SA_TOKEN_PATH);
+        }
+
+        if let Some(tpl_raw) = non_empty("WORKSPACE_CONTROLLER_IDENTITY_CLIENT_ID_TEMPLATE") {
+            keycloak.client_id_template = StreamClientIdTemplate::parse(&tpl_raw)?;
+        }
+
+        if let Some(ca_path) = non_empty("WORKSPACE_CONTROLLER_IDENTITY_CA_BUNDLE_FILE") {
+            let meta = fs::metadata(&ca_path).map_err(|_| IdentityError::InvalidConfig {
+                field: "caCertPem",
+                reason: "identity CA bundle file could not be read",
+            })?;
+            if meta.len() == 0 || meta.len() > MAX_IDENTITY_CA_PEM_BYTES {
+                return Err(IdentityError::InvalidConfig {
+                    field: "caCertPem",
+                    reason: "identity CA bundle file must be non-empty and <= 1 MiB",
+                });
+            }
+            let bytes = fs::read(&ca_path).map_err(|_| IdentityError::InvalidConfig {
+                field: "caCertPem",
+                reason: "identity CA bundle file could not be read",
+            })?;
+            keycloak.ca_cert_pem = Some(bytes);
+        }
+
+        let mut reconciler = IdentityReconcilerConfig::new(entry_domain)?;
+        if let Some(raw_secs) = non_empty("WORKSPACE_CONTROLLER_IDENTITY_RESYNC_SECS") {
+            let secs = raw_secs
+                .parse::<u64>()
+                .map_err(|_| IdentityError::InvalidConfig {
+                    field: "resyncInterval",
+                    reason: "must be an integer between 1 and 86400 seconds",
+                })?;
+            if secs == 0 || secs > MAX_IDENTITY_RESYNC_SECS {
+                return Err(IdentityError::InvalidConfig {
+                    field: "resyncInterval",
+                    reason: "must be an integer between 1 and 86400 seconds",
+                });
+            }
+            reconciler = reconciler.with_resync_interval(Duration::from_secs(secs))?;
+        }
+
+        Self::new(label_prefix, reconciler, keycloak).map(Some)
+    }
+
+    /// Layer label prefix (`installation.labelPrefix`).
+    #[must_use]
+    pub fn label_prefix(&self) -> &str {
+        &self.label_prefix
+    }
+
+    /// Validated reconciler configuration.
+    #[must_use]
+    pub const fn reconciler(&self) -> &IdentityReconcilerConfig {
+        &self.reconciler
+    }
+
+    /// Validated Keycloak adapter configuration.
+    #[must_use]
+    pub const fn keycloak(&self) -> &KeycloakAdapterConfig {
+        &self.keycloak
+    }
+
+    /// Event trigger channel capacity.
+    #[must_use]
+    pub const fn trigger_buffer(&self) -> usize {
+        self.trigger_buffer
+    }
+}
+
+/// Spawns the leader-scoped Kubernetes `WS6` identity JWKS reconciler task.
+///
+/// Exits cleanly as soon as `shutdown_rx` signals `true` or closes (on `SIGTERM` or leadership
+/// step-down).
+pub fn spawn_kube_identity_reconciler(
+    host_client: kube::Client,
+    config: IdentityRuntimeConfig,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<JoinHandle<()>, IdentityError> {
+    let source = KubeStreamNamespaceSource::new(host_client.clone(), config.label_prefix())?;
+    let fetcher = KubeVirtualJwksFetcher::new(host_client);
+    let adapter = KeycloakIdentityAdapter::new(config.keycloak().clone())?;
+    let reconciler = IdentityReconciler::new(config.reconciler().clone(), fetcher, adapter);
+    let (_trigger_tx, mut trigger_rx) = mpsc::channel(config.trigger_buffer().max(1));
+
+    tracing::info!(
+        event = "identity_reconciler_started",
+        task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+        entry_domain = %config.reconciler().entry_domain,
+        resync_secs = config.reconciler().resync_interval.as_secs(),
+    );
+
+    Ok(tokio::spawn(async move {
+        let _keep_triggers_open = _trigger_tx;
+        reconciler
+            .run_loop(&source, &mut trigger_rx, &mut shutdown_rx)
+            .await;
+    }))
 }

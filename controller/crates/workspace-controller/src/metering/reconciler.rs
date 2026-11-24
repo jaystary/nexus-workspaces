@@ -16,6 +16,7 @@ use crate::metering::buffer::{
 use crate::metering::client::{KernelMeteringClient, UsageAppendOutcome, UsageAppendRequest};
 use crate::metering::metrics::{MetricsSource, aggregate_stream_usage};
 use crate::metering::{MeteringConfig, MeteringError, MeteringStreamDiscovery};
+use crate::probes::ProbeState;
 
 /// Clock source supplying current UTC Unix epoch seconds (abstracted for deterministic tests).
 pub trait Clock: Send + Sync {
@@ -81,6 +82,7 @@ pub struct MeteringPassReport {
     pub skipped_empty: usize,
     pub deferred: usize,
     pub failed_permanent: usize,
+    pub auth_config_errors: usize,
     pub evicted_on_enqueue: usize,
     pub pending_remaining: usize,
 }
@@ -97,8 +99,11 @@ impl MeteringPassReport {
             StreamMeteringOutcome::SkippedEmpty => {
                 self.skipped_empty = self.skipped_empty.saturating_add(1);
             }
-            StreamMeteringOutcome::Deferred { .. } => {
+            StreamMeteringOutcome::Deferred { error_code } => {
                 self.deferred = self.deferred.saturating_add(1);
+                if error_code == "metering-auth-config-error" {
+                    self.auth_config_errors = self.auth_config_errors.saturating_add(1);
+                }
             }
             StreamMeteringOutcome::FailedPermanent { .. } => {
                 self.failed_permanent = self.failed_permanent.saturating_add(1);
@@ -115,6 +120,9 @@ impl MeteringPassReport {
         self.skipped_empty = self.skipped_empty.saturating_add(other.skipped_empty);
         self.deferred = self.deferred.saturating_add(other.deferred);
         self.failed_permanent = self.failed_permanent.saturating_add(other.failed_permanent);
+        self.auth_config_errors = self
+            .auth_config_errors
+            .saturating_add(other.auth_config_errors);
         self.evicted_on_enqueue = self
             .evicted_on_enqueue
             .saturating_add(other.evicted_on_enqueue);
@@ -140,6 +148,10 @@ pub struct MeteringReconciler<D, M, K, C> {
     pending: PendingBucketBuffer,
     last_enqueued_hour: Option<UtcHourBucket>,
     startup_backfill_completed: bool,
+    probe_state: Option<ProbeState>,
+    auth_config_error_total: u64,
+    auth_config_healthy: bool,
+    last_auth_config_error: Option<String>,
 }
 
 impl<D, M, K, C> MeteringReconciler<D, M, K, C>
@@ -167,7 +179,62 @@ where
             pending,
             last_enqueued_hour: None,
             startup_backfill_completed: false,
+            probe_state: None,
+            auth_config_error_total: 0,
+            auth_config_healthy: true,
+            last_auth_config_error: None,
         })
+    }
+
+    /// Attaches the controller's shared [`ProbeState`] so persistent HTTP `401` credential/config
+    /// refusals degrade `/readyz` to `503` and increment `/metrics` immediately while keeping
+    /// completed UTC hours buffered for replay.
+    #[must_use]
+    pub fn with_probe_state(mut self, probe_state: ProbeState) -> Self {
+        self.probe_state = Some(probe_state);
+        self
+    }
+
+    /// Cumulative count of persistent HTTP `401` credential/configuration errors observed.
+    #[must_use]
+    pub const fn auth_config_error_total(&self) -> u64 {
+        self.auth_config_error_total
+    }
+
+    /// Returns `true` when metering has no active persistent HTTP `401` authentication config error.
+    #[must_use]
+    pub const fn auth_config_healthy(&self) -> bool {
+        self.auth_config_healthy
+    }
+
+    /// Last persistent HTTP `401` refusal code currently degrading metering auth readiness, if any.
+    #[must_use]
+    pub fn last_auth_config_error(&self) -> Option<&str> {
+        self.last_auth_config_error.as_deref()
+    }
+
+    fn record_auth_config_error(&mut self, refused: &str) {
+        self.auth_config_error_total = self.auth_config_error_total.saturating_add(1);
+        self.auth_config_healthy = false;
+        self.last_auth_config_error = Some(refused.to_owned());
+        if let Some(ref probes) = self.probe_state {
+            probes.record_metering_auth_config_error();
+        }
+    }
+
+    fn clear_auth_config_error(&mut self) {
+        if !self.auth_config_healthy {
+            self.auth_config_healthy = true;
+            self.last_auth_config_error = None;
+            if let Some(ref probes) = self.probe_state {
+                probes.clear_metering_auth_config_error();
+            }
+            tracing::info!(
+                event = "metering_auth_config_recovered",
+                task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                auth_config_error_total = self.auth_config_error_total,
+            );
+        }
     }
 
     /// Borrows the current bounded pending-bucket replay buffer (for diagnostics and tests).
@@ -480,10 +547,12 @@ where
         bucket: UtcHourBucket,
         streams: &[crate::metering::StreamMeteringTarget],
     ) -> usize {
+        let factory = self.config.factory_name().as_str();
         let mut evicted_count = 0usize;
         for target in streams {
             let key = PendingBucketKey::new(bucket, target.stream.clone());
             let insert_res = self.pending.upsert(
+                factory,
                 key,
                 PendingPayload::AwaitingMetrics {
                     target: target.clone(),
@@ -496,7 +565,7 @@ where
                     task_id = LOCAL_OPERATIONAL_TASK_LABEL,
                     evicted_stream = %evicted_key.stream,
                     evicted_hour_utc = %evicted_key.bucket.format_utc_hour(),
-                    evicted_idempotency_key = %evicted_key.idempotency_key(),
+                    evicted_idempotency_key = %evicted_key.idempotency_key(factory),
                     max_pending_buckets = self.pending.max_entries(),
                     evicted_total = self.pending.evicted_total(),
                 );
@@ -513,7 +582,7 @@ where
     ) -> StreamMeteringOutcome {
         let standing_task = key.stream.standing_task();
         let hour_utc = key.bucket.format_utc_hour();
-        let idempotency_key = key.idempotency_key();
+        let idempotency_key = key.idempotency_key(self.config.factory_name().as_str());
 
         let tracer = global::tracer("workspace-controller");
         let mut span = tracer
@@ -740,6 +809,7 @@ where
             let entry_count = request.entries_len();
             match self.kernel.usage_append(&request).await {
                 Ok(UsageAppendOutcome::Recorded(receipt)) => {
+                    self.clear_auth_config_error();
                     self.pending.remove(key);
                     let outcome = StreamMeteringOutcome::Accepted { entry_count };
                     span.set_attribute(KeyValue::new("workspace.outcome", outcome.as_str()));
@@ -762,7 +832,12 @@ where
                     outcome
                 }
                 Err(err) => {
-                    if err.class() == ErrorClass::Unavailable {
+                    if matches!(err, MeteringError::IdempotencyConflict { .. }) {
+                        self.clear_auth_config_error();
+                    }
+                    if err.class() == ErrorClass::Unavailable
+                        || matches!(err, MeteringError::AuthConfigError { .. })
+                    {
                         circuit.kernel_unavailable = true;
                     }
                     self.handle_stage_error(
@@ -831,6 +906,32 @@ where
         span: &mut opentelemetry::global::BoxedSpan,
     ) -> StreamMeteringOutcome {
         let error_code = err.code();
+        if let MeteringError::AuthConfigError { refused, .. } = err {
+            self.record_auth_config_error(refused);
+            self.pending.record_deferred_attempt(key, updated_payload);
+            let attempts = self.pending.get(key).map_or(1, |e| e.attempts);
+            span.set_attribute(KeyValue::new("workspace.outcome", "deferred"));
+            span.set_attribute(KeyValue::new("workspace.error_code", error_code));
+            span.end();
+            tracing::error!(
+                event = "metering_auth_config_error",
+                task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                standing_task = %standing_task,
+                stream = %key.stream,
+                hour_utc = %hour_utc,
+                idempotency_key = %idempotency_key,
+                attempts,
+                refused = %refused,
+                auth_config_error_total = self.auth_config_error_total,
+                error_code,
+                error_class = err.class().as_str(),
+                detail = %err,
+                outcome = "deferred",
+                trace_id = %trace_id,
+                span_id = %span_id,
+            );
+            return StreamMeteringOutcome::Deferred { error_code };
+        }
         if err.class() == ErrorClass::Unavailable {
             self.pending.record_deferred_attempt(key, updated_payload);
             let attempts = self.pending.get(key).map_or(1, |e| e.attempts);

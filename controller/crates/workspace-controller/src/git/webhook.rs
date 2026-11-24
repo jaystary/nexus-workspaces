@@ -4,7 +4,7 @@
 //! (`SPEC.md` §7.2; `schemas/contracts/git.schema.json`).
 //!
 //! Security properties:
-//! - Authenticates every request with `ring::hmac::verify` (constant-time HMAC-SHA256) BEFORE
+//! - Authenticates every request with `aws_lc_rs::hmac::verify` (constant-time HMAC-SHA256) BEFORE
 //!   parsing JSON.
 //! - Supports dual-secret overlap (`current` + optional `previous`) for 90-day rotation without
 //!   downtime (§7.2).
@@ -24,7 +24,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ring::hmac;
+use aws_lc_rs::hmac;
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -256,7 +256,7 @@ fn read_bounded_secret_file(path: &std::path::Path) -> Result<Option<Vec<u8>>, H
 }
 
 /// Verifies an inbound `sha256=<64-hex>` webhook signature header against `secrets` using
-/// constant-time [`ring::hmac::verify`].
+/// constant-time [`aws_lc_rs::hmac::verify`].
 ///
 /// Checks both `current` and (when configured) `previous` without short-circuiting so dual-secret
 /// overlap works transparently without leaking which slot matched via timing. Rejects missing,
@@ -295,7 +295,7 @@ pub fn verify_webhook_hmac(
 }
 
 /// Computes a canonical `sha256=<64-lowercase-hex>` HMAC-SHA256 signature header value using
-/// [`ring::hmac::sign`].
+/// [`aws_lc_rs::hmac::sign`].
 #[must_use]
 pub fn compute_webhook_hmac_header(secret: &[u8], body: &[u8]) -> String {
     let key = hmac::Key::new(hmac::HMAC_SHA256, secret);

@@ -23,9 +23,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use ring::digest;
-use ring::rand::SystemRandom;
-use ring::signature::{Ed25519KeyPair, KeyPair};
+use aws_lc_rs::digest;
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::WebPkiClientVerifier;
@@ -398,7 +398,7 @@ impl EphemeralSpiffePki {
     }
 
     fn build_tls13_mtls_server_config(&self) -> Arc<ServerConfig> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let ca_certs: Vec<CertificateDer<'static>> =
             CertificateDer::pem_slice_iter(self.ca_cert_pem.as_bytes())
                 .map(Result::unwrap)
@@ -447,9 +447,16 @@ fn kernel_pin_and_gate_openapi_subset_match_serialized_dtos() {
     assert_eq!(decode_lowercase_hex(openapi_sha).unwrap().len(), 32);
     assert!(pin["decided_layer_wires"]["k3_usage_append"]["stream_tasks_endpoint"].is_null());
 
-    let oa_raw =
-        fs::read_to_string(kernel_contract_dir().join("gate-openapi-subset.json")).unwrap();
-    let oa: Value = serde_json::from_str(&oa_raw).unwrap();
+    let subset_path = kernel_contract_dir().join("gate-openapi-subset.json");
+    let oa_bytes = fs::read(&subset_path).unwrap();
+    let computed_subset_sha =
+        encode_lowercase_hex(digest::digest(&digest::SHA256, &oa_bytes).as_ref());
+    assert_eq!(
+        pin["openapi"]["subset_sha256"].as_str(),
+        Some(computed_subset_sha.as_str()),
+        "kernel-pin.json openapi.subset_sha256 must match actual SHA-256 of gate-openapi-subset.json"
+    );
+    let oa: Value = serde_json::from_slice(&oa_bytes).unwrap();
     assert_eq!(oa["openapi"].as_str(), Some("3.1.0"));
     assert_eq!(
         oa["paths"]["/v1/gate"]["post"]["operationId"].as_str(),
@@ -982,6 +989,15 @@ impl UnifiedMtlsMockKernel {
                                         let d = digest::digest(&digest::SHA256, &body);
                                         let sig = kp.sign(d.as_ref());
                                         let n = seq_c.fetch_add(1, Ordering::SeqCst) + 1;
+                                        // Simulate a receipt replay attack when `stream == "replayed-change-b"`:
+                                        // return a VALID Ed25519-signed open receipt belonging to change A!
+                                        let receipt_key = if req.stream == "replayed-change-b" {
+                                            let mut change_a = req.clone();
+                                            change_a.body.head_sha = "f".repeat(40);
+                                            change_a.canonical_request_key(&exp).unwrap()
+                                        } else {
+                                            req.canonical_request_key(&exp).unwrap()
+                                        };
                                         let resp = CodeGateResponse {
                                             open: true,
                                             class: cls,
@@ -992,10 +1008,7 @@ impl UnifiedMtlsMockKernel {
                                             }],
                                             chain: format!("evidenz/{}", req.factory),
                                             chain_seq: n,
-                                            key: format!(
-                                                "sha256:{}",
-                                                encode_lowercase_hex(d.as_ref())
-                                            ),
+                                            key: receipt_key,
                                             digest: format!(
                                                 "sha256:{}",
                                                 encode_lowercase_hex(d.as_ref())
@@ -1178,10 +1191,10 @@ async fn shared_spiffe_mtls_transport_serves_ws8a_ws8b_and_ws8c_with_strict_wire
     let shared_transport =
         HttpKernelTransport::spiffe_mtls(&mock.base_url(), mtls, Duration::from_secs(5)).unwrap();
 
-    // WS8a over shared SPIFFE mTLS transport (`class: 0`, `class: 2`, and `403 gate-denied`).
-    let gate_client = HttpKernelGateClient::from_transport(shared_transport.clone())
-        .unwrap()
-        .with_key_list(key_list);
+    // WS8a over shared SPIFFE mTLS transport (`class: 0`, `class: 2`, `403 gate-denied`, and
+    // cross-change receipt replay rejection with valid Ed25519 signature).
+    let gate_client =
+        HttpKernelGateClient::from_transport(shared_transport.clone(), key_list).unwrap();
 
     let req_class0 = CodeGateRequest::new(
         "acme",
@@ -1199,6 +1212,10 @@ async fn shared_spiffe_mtls_transport_serves_ws8a_ws8b_and_ws8c_with_strict_wire
     let resp0 = gate_client.evaluate_code_gate(&req_class0).await.unwrap();
     assert!(resp0.open);
     assert_eq!(resp0.class, 0);
+    assert_eq!(
+        resp0.key,
+        req_class0.canonical_request_key(ctrl_spiffe).unwrap()
+    );
 
     let req_class2 = CodeGateRequest::new(
         "acme",
@@ -1216,6 +1233,27 @@ async fn shared_spiffe_mtls_transport_serves_ws8a_ws8b_and_ws8c_with_strict_wire
     let resp2 = gate_client.evaluate_code_gate(&req_class2).await.unwrap();
     assert!(resp2.open);
     assert_eq!(resp2.class, 2);
+
+    // Regression (Point 1 BLOCKING): a valid Ed25519-signed open receipt belonging to change A
+    // returned in answer to change B MUST be rejected with `ReceiptKeyMismatch`!
+    let req_replayed_b = CodeGateRequest::new(
+        "acme",
+        "replayed-change-b",
+        "betrieb/replayed-change-b",
+        vec!["streams/replayed-change-b.yaml".to_owned()],
+        CodeChangeBody {
+            repository: "acme/declarations".to_owned(),
+            pull_request: 99,
+            base_sha: "7".repeat(40),
+            head_sha: "8".repeat(40),
+        },
+        1_795_496_810_482,
+    );
+    assert_eq!(
+        gate_client.evaluate_code_gate(&req_replayed_b).await,
+        Err(KernelGateError::ReceiptKeyMismatch),
+        "valid signed open receipt from change A MUST be rejected when returned for change B"
+    );
 
     let req_denied = CodeGateRequest::new(
         "acme",
@@ -1297,7 +1335,7 @@ async fn shared_spiffe_mtls_transport_serves_ws8a_ws8b_and_ws8c_with_strict_wire
         "idempotent replay must return identical receipt"
     );
     assert_eq!(rec1.chain, "verbrauch/acme/betrieb/alpha");
-    assert_eq!(rec1.key, "host-usage/alpha/2026-11-24T05Z");
+    assert_eq!(rec1.key, "host-usage/acme/alpha/2026-11-24T05Z");
 
     let conflicting = UsageAppendRequest::new(
         "acme",
@@ -1316,7 +1354,7 @@ async fn shared_spiffe_mtls_transport_serves_ws8a_ws8b_and_ws8c_with_strict_wire
 
     // Verify strict wire hygiene across EVERY call from WS8a, WS8b, and WS8c.
     let calls = mock.calls();
-    assert_eq!(calls.len(), 10);
+    assert_eq!(calls.len(), 11);
     for call in &calls {
         assert_ne!(
             call.path, "/v1/stream-tasks",
@@ -1405,8 +1443,17 @@ fn kernel_transport_auth_xor_conflict_and_scheme_guards() {
             .is_err()
     );
 
-    // `BearerHttp` forbids non-loopback `http://` AND `http://localhost`, permitting only
-    // numeric loopback `http://127.0.0.1` / `http://[::1]`.
+    // `BearerHttp` forbids `https://`, non-loopback `http://`, AND `http://localhost`, permitting
+    // ONLY numeric loopback plain `http://127.0.0.1` / `http://[::1]`.
+    assert!(
+        KernelTransportConfig::bearer_http(
+            "https://kernel.internal:8443",
+            BearerTokenSource::Static(Redacted::new("jwt".to_owned())),
+            None,
+            Duration::from_secs(5),
+        )
+        .is_err()
+    );
     assert!(
         KernelTransportConfig::bearer_http(
             "http://kernel.internal:8443",
@@ -1443,6 +1490,32 @@ fn kernel_transport_auth_xor_conflict_and_scheme_guards() {
         )
         .is_ok()
     );
+
+    // Production env configuration NEVER silently falls into Bearer mode when SPIFFE vars are
+    // absent, and rejects `WORKSPACE_CONTROLLER_KERNEL_AUTH_MODE=bearer-loopback` over `https://`.
+    let silent_bearer = KernelTransportConfig::from_env_exclusive(
+        "https://kernel.example.org:8443",
+        Duration::from_secs(5),
+        |k| match k {
+            "WORKSPACE_CONTROLLER_KERNEL_BEARER_TOKEN_FILE" => Some("edge.jwt".to_owned()),
+            _ => None,
+        },
+    );
+    assert_eq!(silent_bearer, Err(KernelTransportError::AuthModeConflict));
+
+    let https_loopback_mode = KernelTransportConfig::from_env_exclusive(
+        "https://127.0.0.1:8443",
+        Duration::from_secs(5),
+        |k| match k {
+            "WORKSPACE_CONTROLLER_KERNEL_AUTH_MODE" => Some("bearer-loopback".to_owned()),
+            "WORKSPACE_CONTROLLER_KERNEL_BEARER_TOKEN_FILE" => Some("edge.jwt".to_owned()),
+            _ => None,
+        },
+    );
+    assert!(matches!(
+        https_loopback_mode,
+        Err(KernelTransportError::InvalidConfig { .. })
+    ));
 
     // Setting `WORKSPACE_CONTROLLER_KERNEL_CA_BUNDLE_FILE` alongside SPIFFE mTLS env vars MUST
     // fail closed with `AuthModeConflict` rather than being silently ignored.
@@ -1707,14 +1780,30 @@ async fn live_kernel_node_gate_end_to_end() {
     let cell_key_list =
         Arc::new(CellKeyList::from_json_bytes(&serde_json::to_vec(&keys_list).unwrap()).unwrap());
 
+    // Optionally verify upstream `openapi.json` SHA-256 against `fixtures/kernel-contract/kernel-pin.json`
+    // when `NEXUS_V2_OPENAPI_JSON` is provided (e.g. via `make verify-kernel-live`).
+    if let Ok(oa_path) = std::env::var("NEXUS_V2_OPENAPI_JSON") {
+        let pin_raw = fs::read_to_string(kernel_contract_dir().join("kernel-pin.json")).unwrap();
+        let pin: Value = serde_json::from_str(&pin_raw).unwrap();
+        let upstream_bytes = fs::read(&oa_path).expect("failed to read NEXUS_V2_OPENAPI_JSON");
+        let got_sha =
+            encode_lowercase_hex(digest::digest(&digest::SHA256, &upstream_bytes).as_ref());
+        assert_eq!(
+            pin["openapi"]["sha256"].as_str(),
+            Some(got_sha.as_str()),
+            "upstream nexus_v2 openapi.json SHA-256 drifted from kernel-pin.json"
+        );
+        println!("LIVE_OPENAPI_SHA256_MATCH sha256={got_sha}");
+    }
+
     let client = HttpKernelGateClient::new_bearer_http(
         &format!("http://{listen_addr}"),
         BearerTokenSource::Static(Redacted::new(valid_jwt)),
-        None,
+        controller_sub,
+        Arc::clone(&cell_key_list),
         Duration::from_secs(5),
     )
-    .unwrap()
-    .with_key_list(Arc::clone(&cell_key_list));
+    .unwrap();
 
     let mut ok_facts = serde_json::Map::new();
     ok_facts.insert("ok".to_owned(), Value::Bool(true));
@@ -1855,11 +1944,11 @@ async fn live_kernel_node_gate_end_to_end() {
     let denied_client = HttpKernelGateClient::new_bearer_http(
         &format!("http://{listen_addr}"),
         BearerTokenSource::Static(Redacted::new(denied_jwt)),
-        None,
+        "spiffe://acme.example.org/unauthorized-caller",
+        Arc::clone(&cell_key_list),
         Duration::from_secs(5),
     )
-    .unwrap()
-    .with_key_list(Arc::clone(&cell_key_list));
+    .unwrap();
     assert_eq!(
         denied_client.evaluate_code_gate(&req2).await,
         Err(KernelGateError::Refused {
@@ -1881,11 +1970,11 @@ async fn live_kernel_node_gate_end_to_end() {
     let wrong_aud_client = HttpKernelGateClient::new_bearer_http(
         &format!("http://{listen_addr}"),
         BearerTokenSource::Static(Redacted::new(wrong_aud_jwt)),
-        None,
+        controller_sub,
+        cell_key_list,
         Duration::from_secs(5),
     )
-    .unwrap()
-    .with_key_list(cell_key_list);
+    .unwrap();
     assert_eq!(
         wrong_aud_client.evaluate_code_gate(&req2).await,
         Err(KernelGateError::Refused {

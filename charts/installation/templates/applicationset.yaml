@@ -64,6 +64,29 @@ spec:
     {{- $size := index .installation.sizes .stream.size -}}
     {{- $awake := or (eq .stream.lifecycle "active") (eq .stream.lifecycle "draining") -}}
     {{- $detached := eq .stream.lifecycle "detached" -}}
+    {{- $hasCore := false -}}
+    {{- if hasKey .installation "core" -}}
+      {{- $coreVal := index .installation "core" -}}
+      {{- if or (eq $coreVal nil) (ne (printf "%T" $coreVal) "map[string]interface {}") -}}
+        {{- fail "installation.core must be omitted or a complete object" -}}
+      {{- end -}}
+      {{- if eq (len $coreVal) 0 -}}
+        {{- fail "installation.core must be omitted or a complete object" -}}
+      {{- end -}}
+      {{- if or (not (hasKey $coreVal "kernel")) (not (hasKey $coreVal "gateway")) (not (hasKey $coreVal "telemetry")) (not (hasKey $coreVal "kernelAudience")) (not (hasKey $coreVal "trustDomain")) (not (hasKey $coreVal "kernelSpiffeId")) (not (hasKey $coreVal "controllerSpiffeId")) (not (hasKey $coreVal "spiffeTrustBundleConfigMap")) (not (hasKey $coreVal "metricsQuery")) (not (hasKey $coreVal "usageKinds")) -}}
+        {{- fail "installation.core must be omitted or a complete object" -}}
+      {{- end -}}
+      {{- if or (eq (index $coreVal "kernel") nil) (eq (index $coreVal "gateway") nil) (eq (index $coreVal "telemetry") nil) (eq (index $coreVal "kernelAudience") nil) (eq (index $coreVal "trustDomain") nil) (eq (index $coreVal "kernelSpiffeId") nil) (eq (index $coreVal "controllerSpiffeId") nil) (eq (index $coreVal "spiffeTrustBundleConfigMap") nil) (eq (index $coreVal "metricsQuery") nil) (eq (index $coreVal "usageKinds") nil) -}}
+        {{- fail "installation.core must be omitted or a complete object" -}}
+      {{- end -}}
+      {{- if or (eq (len (index $coreVal "kernel")) 0) (eq (len (index $coreVal "gateway")) 0) (eq (len (index $coreVal "telemetry")) 0) (eq (len (index $coreVal "kernelAudience")) 0) (eq (len (index $coreVal "trustDomain")) 0) (eq (len (index $coreVal "kernelSpiffeId")) 0) (eq (len (index $coreVal "controllerSpiffeId")) 0) (eq (len (index $coreVal "spiffeTrustBundleConfigMap")) 0) (eq (len (index $coreVal "metricsQuery")) 0) (eq (len (index $coreVal "usageKinds")) 0) -}}
+        {{- fail "installation.core must be omitted or a complete object" -}}
+      {{- end -}}
+      {{- $hasCore = true -}}
+    {{- end -}}
+    {{- if and .stream.usesKernel (not $hasCore) -}}
+      {{- fail (printf "stream %q declares usesKernel: true but installation.core is absent" .stream.name) -}}
+    {{- end -}}
     {{- if not (regexMatch "^oci://.+:[^:/]+@sha256:[0-9a-f]{64}$" $ring.vclusterChart) -}}
       {{- fail (printf "ring %s vclusterChart must be oci://<repo>:<tag>@sha256:<64-hex>, got %q" $ringKey $ring.vclusterChart) -}}
     {{- end -}}
@@ -94,7 +117,9 @@ spec:
     {{- end -}}
     {{- $gwParts := splitList "/" .installation.entry.gateway -}}
     {{- $entryHost := printf "%s.%s" .stream.name .installation.entry.domain -}}
-    {{- $serverUrl := printf "https://vc-%s.stream-%s.svc:443" .stream.name .stream.name -}}
+    {{- $saIssuer := printf "https://sa.%s.%s" .stream.name .installation.entry.domain -}}
+    {{- $internalHost := printf "vc-%s.stream-%s.svc" .stream.name .stream.name -}}
+    {{- $serverUrl := printf "https://%s:443" $internalHost -}}
     spec:
       sources:
         - repoURL: {{ $vclusterRepoURL | quote }}
@@ -118,7 +143,8 @@ spec:
                       tag: {{ $k8sTag | quote }}
                     apiServer:
                       extraArgs:
-                        - {{ printf "--service-account-issuer=https://sa.%s.%s" .stream.name .installation.entry.domain | quote }}
+                        - {{ printf "--service-account-issuer=%s" $saIssuer | quote }}
+                        - {{ printf "--api-audiences=%s,https://kubernetes.default.svc.cluster.local,https://kubernetes.default.svc,https://kubernetes.default" $saIssuer | quote }}
                 backingStore:
                   database:
                     embedded:
@@ -127,6 +153,7 @@ spec:
                   {{- if not $detached }}
                   extraSANs:
                     - {{ $entryHost | quote }}
+                    - {{ $internalHost | quote }}
                   {{- else }}
                   extraSANs: []
                   {{- end }}
@@ -241,13 +268,16 @@ spec:
                   fromHost:
                     - from: {{ printf "stream-%s/kube-dns-x-kube-system-x-vc-%s" .stream.name .stream.name | quote }}
                       to: kube-system/kube-dns
-                    - from: {{ .installation.core.gateway.service | quote }}
+                    {{- if $hasCore }}
+                    {{- $core := index .installation "core" }}
+                    - from: {{ $core.gateway.service | quote }}
                       to: workspace/gateway
-                    - from: {{ .installation.core.telemetry.service | quote }}
+                    - from: {{ $core.telemetry.service | quote }}
                       to: workspace/telemetry
                     {{- if .stream.usesKernel }}
-                    - from: {{ .installation.core.kernel.service | quote }}
+                    - from: {{ $core.kernel.service | quote }}
                       to: workspace/kernel
+                    {{- end }}
                     {{- end }}
                     {{- range .stream.reaches }}
                     - from: {{ printf "stream-%s/offer-%s" .stream .service | quote }}

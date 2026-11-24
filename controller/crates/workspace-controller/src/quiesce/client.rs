@@ -21,7 +21,6 @@
 
 use core::fmt;
 use core::future::Future;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -64,8 +63,17 @@ pub const MIN_KERNEL_TIMEOUT_MS: u64 = 50;
 /// Maximum permitted kernel request timeout in seconds *(Vorschlag)*.
 pub const MAX_KERNEL_TIMEOUT_SECS: u64 = 60;
 
-/// Maximum HTTP response body size accepted from `K4`/`K5` calls (256 KiB).
-pub const MAX_KERNEL_RESPONSE_BYTES: usize = 256 * 1024;
+/// Maximum HTTP response body size accepted from `K4`/`K5` calls (1 MiB, matching `kernel-node`
+/// `BODY_MAX` and [`crate::kernel_transport::MAX_KERNEL_RESPONSE_BYTES`]).
+///
+/// Fail-closed behavior on overflow: if a Stream accumulates so many open runs/holds/timers that
+/// `POST /v1/stream-open` exceeds 1 MiB, the transport rejects the response with
+/// [`QuiesceError::ProtocolError`] (`response-too-large`), which fails closed in the PR Gate K4
+/// pre-check and blocks `draining -> sleeping|detached` until open runs drain below the bound (or
+/// the Stream is split). `POST /v1/stream-quiesce` itself remains unaffected because its response
+/// is a fixed-size `{chain, chain_seq}` journal receipt, so quiescing continues preventing new runs
+/// from starting while the backlog drains.
+pub const MAX_KERNEL_RESPONSE_BYTES: usize = crate::kernel_transport::MAX_KERNEL_RESPONSE_BYTES;
 
 /// Maximum length of chain/hold/run identifiers accepted in `K4`/`K5` responses.
 const MAX_WIRE_IDENT_LEN: usize = 256;
@@ -427,24 +435,19 @@ impl HttpKernelQuiesceClient {
         Ok(Self { transport })
     }
 
-    /// Constructs an explicit opt-in pre-`N51a` / test [`HttpKernelQuiesceClient`] using
-    /// `Authorization: Bearer <jwt>` with zero TLS client certificate.
+    /// Constructs an explicit opt-in loopback-only pre-`N51a` / test [`HttpKernelQuiesceClient`]
+    /// using `Authorization: Bearer <jwt>` over numeric loopback `http://127.0.0.1` / `http://[::1]`.
     pub fn new_bearer_http(
         base_url: impl AsRef<str>,
         token_source: BearerTokenSource,
-        ca_bundle_path: Option<&Path>,
         timeout: Duration,
     ) -> Result<Self, QuiesceError> {
         validate_timeout(timeout)?;
-        let transport = HttpKernelTransport::bearer_http(
-            base_url.as_ref(),
-            token_source,
-            ca_bundle_path,
-            timeout,
-        )
-        .map_err(map_config_transport_err)?
-        .with_max_response_bytes(MAX_KERNEL_RESPONSE_BYTES)
-        .map_err(map_config_transport_err)?;
+        let transport =
+            HttpKernelTransport::bearer_http(base_url.as_ref(), token_source, None, timeout)
+                .map_err(map_config_transport_err)?
+                .with_max_response_bytes(MAX_KERNEL_RESPONSE_BYTES)
+                .map_err(map_config_transport_err)?;
         Ok(Self { transport })
     }
 
@@ -744,22 +747,28 @@ mod tests {
             .is_ok()
         );
 
-        // BearerHttp allows loopback http:// and refuses non-loopback http://.
+        // BearerHttp allows ONLY numeric loopback http:// and refuses non-loopback and https://.
         let tok = BearerTokenSource::Static(Redacted::new("jwt.payload.sig".to_owned()));
         assert!(
             HttpKernelQuiesceClient::new_bearer_http(
                 "http://127.0.0.1:8080",
                 tok.clone(),
-                None,
                 Duration::from_secs(2)
             )
             .is_ok()
         );
         assert!(
             HttpKernelQuiesceClient::new_bearer_http(
+                "https://127.0.0.1:8443",
+                tok.clone(),
+                Duration::from_secs(2)
+            )
+            .is_err()
+        );
+        assert!(
+            HttpKernelQuiesceClient::new_bearer_http(
                 "http://kernel.internal:8080",
                 tok,
-                None,
                 Duration::from_secs(2)
             )
             .is_err()

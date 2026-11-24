@@ -124,6 +124,14 @@ pub enum MeteringError {
         operation: &'static str,
         status_code: Option<u16>,
     },
+    /// Persistent HTTP 401 credential/configuration refusal (any `401` code other than transient
+    /// `*-expired` or `*-early` rotation codes). Keeps the completed UTC hour buffered while
+    /// surfacing an operator-visible metric and degrading `/readyz` until credentials recover.
+    AuthConfigError {
+        operation: &'static str,
+        status_code: u16,
+        refused: String,
+    },
     KernelRejected {
         operation: &'static str,
         status_code: u16,
@@ -163,6 +171,7 @@ impl MeteringError {
             Self::MetricsUnavailable { .. } => "metering-metrics-unavailable",
             Self::MetricsInvalidResponse { .. } => "metering-metrics-invalid-response",
             Self::KernelUnavailable { .. } => "metering-kernel-unavailable",
+            Self::AuthConfigError { .. } => "metering-auth-config-error",
             Self::KernelRejected { .. } => "metering-kernel-rejected",
             Self::KernelInvalidResponse { .. } => "metering-kernel-invalid-response",
             Self::IdempotencyConflict { .. } => "metering-idempotency-conflict",
@@ -187,6 +196,7 @@ impl MeteringError {
             | Self::MissingStreamTasksVerification { .. }
             | Self::QuantityOverflow { .. }
             | Self::MetricsInvalidResponse { .. }
+            | Self::AuthConfigError { .. }
             | Self::KernelRejected { .. }
             | Self::KernelInvalidResponse { .. }
             | Self::IdempotencyConflict { .. }
@@ -245,6 +255,14 @@ impl fmt::Display for MeteringError {
                 operation,
                 status_code: None,
             } => write!(f, "kernel `{operation}` unavailable"),
+            Self::AuthConfigError {
+                operation,
+                status_code,
+                refused,
+            } => write!(
+                f,
+                "kernel `{operation}` authentication configuration error ({status_code} {refused})"
+            ),
             Self::KernelRejected {
                 operation,
                 status_code,
@@ -981,11 +999,26 @@ pub fn spawn_kube_metering_reconciler(
     config: MeteringConfig,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Result<JoinHandle<()>, MeteringError> {
+    spawn_kube_metering_reconciler_with_probes(client, config, None, shutdown_rx)
+}
+
+/// Spawns the leader-scoped hourly host-usage metering reconciler loop wired to the controller's
+/// shared [`crate::probes::ProbeState`] so persistent HTTP `401` credential/configuration errors
+/// degrade `/readyz` and increment `/metrics` immediately while keeping buckets buffered.
+pub fn spawn_kube_metering_reconciler_with_probes(
+    client: kube::Client,
+    config: MeteringConfig,
+    probe_state: Option<crate::probes::ProbeState>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Result<JoinHandle<()>, MeteringError> {
     let discovery = KubeMeteringStreamDiscovery::new(client.clone(), config.clone());
     let cluster_reader = KubeHostClusterMetricsReader::new(client);
     let metrics = PrometheusKubeMetricsSource::from_config(&config, cluster_reader)?;
     let kernel = HttpKernelMeteringClient::from_transport_config(config.kernel_transport())?;
-    let reconciler = MeteringReconciler::new(config, discovery, metrics, kernel, SystemClock)?;
+    let mut reconciler = MeteringReconciler::new(config, discovery, metrics, kernel, SystemClock)?;
+    if let Some(probes) = probe_state {
+        reconciler = reconciler.with_probe_state(probes);
+    }
     Ok(tokio::spawn(reconciler.run(shutdown_rx)))
 }
 

@@ -4,7 +4,7 @@
 //! HTTP/1.1 transport (`SPEC.md` §§4.2, 8.3 `K2`, 10.2 `W41`).
 //!
 //! Security properties:
-//! - Uses `rustls` + `ring` exclusively for all TLS, X.509 chain verification, and signature
+//! - Uses `rustls` + `aws-lc-rs` exclusively for all TLS, X.509 chain verification, and signature
 //!   verification (zero hand-rolled cryptography, zero `unsafe`).
 //! - Verifies the controller's client X.509-SVID (`svid.pem` + `svid.key`) carries the exact
 //!   configured `core.controllerSpiffeId` SPIFFE URI SAN and matches its private key.
@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use ring::digest;
+use aws_lc_rs::digest;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::verify_server_cert_signed_by_trust_anchor;
 use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
@@ -277,6 +277,12 @@ impl ReloadingSpiffeClientConfig {
 
         Ok(client_config)
     }
+
+    /// Returns the pinned controller SPIFFE ID URI expected on the client X.509-SVID (`K2`).
+    #[must_use]
+    pub fn expected_client_spiffe_id(&self) -> &str {
+        &self.config.expected_client_spiffe_id
+    }
 }
 
 fn compute_triple_fingerprint(a: &[u8], b: &[u8], c: &[u8]) -> [u8; 32] {
@@ -336,7 +342,7 @@ fn build_spiffe_client_config(
         .map_err(|_| MtlsError::PemParseFailed { label: "svid.key" })?;
 
     let (roots, bundle_count) = parse_root_store_pem(bundle_pem, "bundle.pem")?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
 
     let verifier = Arc::new(SpiffeServerCertVerifier {
         roots: Arc::new(roots),
@@ -358,36 +364,19 @@ fn build_spiffe_client_config(
     Ok((client_config, bundle_count))
 }
 
-/// Builds a standard WebPKI HTTPS [`ClientConfig`] using `rustls` + `ring` and a PEM CA trust
+/// Builds a TLS 1.3 WebPKI HTTPS [`ClientConfig`] using `rustls` + `aws-lc-rs` and a PEM CA trust
 /// bundle (used for HTTPS calls to `git.apiUrl` and OIDC token endpoints).
 pub fn build_https_client_config_from_ca_bundle(
     ca_bundle_path: &Path,
 ) -> Result<Arc<ClientConfig>, MtlsError> {
     let bundle_pem = read_bounded_pem_file(ca_bundle_path, "ca-bundle.pem")?;
     let (roots, _) = parse_root_store_pem(&bundle_pem, "ca-bundle.pem")?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let config = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|_| MtlsError::ClientConfigBuildFailed)?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Ok(Arc::new(config))
-}
-
-/// Builds a strict TLS 1.3 WebPKI HTTPS [`ClientConfig`] (no client certificate, session
-/// resumption disabled) for kernel Client API `BearerHttp` over `https://` (`nexus_v2#137`).
-pub fn build_tls13_https_client_config_from_ca_bundle(
-    ca_bundle_path: &Path,
-) -> Result<Arc<ClientConfig>, MtlsError> {
-    let bundle_pem = read_bounded_pem_file(ca_bundle_path, "ca-bundle.pem")?;
-    let (roots, _) = parse_root_store_pem(&bundle_pem, "ca-bundle.pem")?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut config = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|_| MtlsError::ClientConfigBuildFailed)?
         .with_root_certificates(roots)
         .with_no_client_auth();
-    config.resumption = rustls::client::Resumption::disabled();
     Ok(Arc::new(config))
 }
 
@@ -420,7 +409,7 @@ fn parse_root_store_pem(
 }
 
 /// Custom [`ServerCertVerifier`] verifying X.509 server certificates against the SPIFFE trust
-/// bundle via `rustls` + `ring` AND enforcing exact SPIFFE URI SAN identity matching (`K2`).
+/// bundle via `rustls` + `aws-lc-rs` AND enforcing exact SPIFFE URI SAN identity matching (`K2`).
 struct SpiffeServerCertVerifier {
     roots: Arc<RootCertStore>,
     expected_spiffe_id: String,
@@ -962,7 +951,7 @@ impl ByteStream {
     }
 }
 
-/// Executes one bounded HTTP/1.1 request over TLS (`rustls` + `ring`) within `timeout`.
+/// Executes one bounded HTTP/1.1 request over TLS (`rustls` + `aws-lc-rs`) within `timeout`.
 pub async fn http1_roundtrip_tls(
     connect_addr: &str,
     tls_config: Arc<ClientConfig>,

@@ -19,12 +19,13 @@ pub use mtls::{
     AsyncTlsClientStream, AsyncTlsServerStream, Http1Error, Http1Response,
     MAX_HTTP_RESPONSE_HEADER_BYTES, MAX_TLS_PEM_FILE_BYTES, MtlsError, ReloadingSpiffeClientConfig,
     SpiffeMtlsConfig, build_http1_request, build_https_client_config_from_ca_bundle,
-    build_tls13_https_client_config_from_ca_bundle, extract_uri_sans_from_x509_der,
-    http1_roundtrip_plain, http1_roundtrip_tls, verify_exact_spiffe_uri_san,
+    extract_uri_sans_from_x509_der, http1_roundtrip_plain, http1_roundtrip_tls,
+    verify_exact_spiffe_uri_san,
 };
 pub use pipeline::{
-    DetachedPruneReporterHook, FailClosedPreGateHook, GitGateRuntimeConfig, GitTokenSourceConfig,
-    PipelineError, PrGateOutcome, PrGatePipeline, PreGateHook, PreGateTransitionRequirements,
+    DisabledQuiesceClient, FailClosedPreGateHook, GitGateRuntimeConfig, GitTokenSourceConfig,
+    KernelGateEndpointConfig, LivePreGateHook, PipelineError, PrGateOutcome, PrGatePipeline,
+    PreGateHook, PreGateTransitionRequirements, QuiescePreGateVerifier, StandaloneNoKernel,
     WebhookSecretSourceConfig, start_git_gate_webhook_server, stop_webhook_server,
     validate_declaration_trees,
 };

@@ -7,8 +7,7 @@
 {{- $release := include "boundary.releaseName" . -}}
 {{- $prefix := include "boundary.labelPrefix" . -}}
 {{- $identityHost := include "boundary.identityHost" . -}}
-{{- $gatewayNs := include "boundary.serviceNamespace" $inst.core.gateway.service -}}
-{{- $telemetryNs := include "boundary.serviceNamespace" $inst.core.telemetry.service -}}
+{{- $hasCore := eq (include "boundary.hasCore" .) "true" -}}
 {{- $isAdmin := eq $stream.access "admin" -}}
 {{- $apiServerEgress := required "installation.host.apiServerEgress is required" $inst.host.apiServerEgress -}}
 {{- $cniKind := required "installation.host.cniPolicyKind is required" $inst.host.cniPolicyKind -}}
@@ -258,6 +257,9 @@ spec:
           port: {{ $inst.host.dns.port }}
         - protocol: TCP
           port: {{ $inst.host.dns.port }}
+{{- if $hasCore }}
+{{- $gatewayNs := include "boundary.serviceNamespace" $inst.core.gateway.service }}
+{{- $telemetryNs := include "boundary.serviceNamespace" $inst.core.telemetry.service }}
 ---
 # 6-8. Workload pods -> core.gateway, core.telemetry, and core.kernel iff usesKernel: true (W20).
 apiVersion: networking.k8s.io/v1
@@ -307,6 +309,7 @@ spec:
         - protocol: TCP
           port: {{ $inst.core.kernel.port }}
     {{- end }}
+{{- end }}
 {{- range $offer := ($stream.offers | default list) }}
 ---
 # 9a. Cross-Stream offer ingress narrowed to vcluster.loft.sh/namespace: {{ $offer.namespace }} (U3).

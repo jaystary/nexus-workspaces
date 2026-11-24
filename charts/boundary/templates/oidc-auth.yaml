@@ -23,10 +23,13 @@
 {{- fail (printf "installation.identity.issuer must use https://, got %q" $issuer) -}}
 {{- end -}}
 {{- $groupClaim := required "installation.identity.groupClaim is required" $inst.identity.groupClaim -}}
-{{- $kernelAudience := required "installation.core.kernelAudience is required" $inst.core.kernelAudience -}}
+{{- $hasCore := eq (include "boundary.hasCore" .) "true" -}}
 {{- $audience := $ns -}}
+{{- if $hasCore -}}
+{{- $kernelAudience := required "installation.core.kernelAudience is required" $inst.core.kernelAudience -}}
 {{- if eq (toString $kernelAudience) $audience -}}
 {{- fail (printf "D19 violation: installation.core.kernelAudience %q must never equal Stream audience %q" $kernelAudience $audience) -}}
+{{- end -}}
 {{- end -}}
 apiVersion: v1
 kind: ConfigMap

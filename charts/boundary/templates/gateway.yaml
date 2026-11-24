@@ -7,7 +7,7 @@
 {{- $name := required "stream.name is required" $stream.name -}}
 {{- $ns := include "boundary.namespace" . -}}
 {{- $lifecycle := include "boundary.lifecycle" . -}}
-{{- $spiffeId := include "boundary.spiffeId" . -}}
+{{- $hasCore := eq (include "boundary.hasCore" .) "true" -}}
 {{- $dataClasses := $inst.dataClasses | default list -}}
 {{- if eq (len $dataClasses) 0 -}}
 {{- fail "installation.dataClasses must be non-empty" -}}
@@ -63,7 +63,8 @@
 {{- end -}}
 {{- $usesKernel := index $stream "usesKernel" -}}
 {{- $hostedModelsAllowed := le $streamIdx $clearanceIdx -}}
-{{- if ne $lifecycle "detached" }}
+{{- if and $hasCore (ne $lifecycle "detached") }}
+{{- $spiffeId := include "boundary.spiffeId" . -}}
 # shortcut: replace ConfigMap contract with selected gateway CRD once WS2c selects the product on dev host.
 apiVersion: v1
 kind: ConfigMap

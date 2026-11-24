@@ -60,7 +60,10 @@ crate | tokio | 1.54.1 | 2026-10-21 | 33771 | tokio-rs (org) | MIT | pass | http
 crate | tracing | 0.1.44 | 2025-12-18 | 7018 | tokio-rs (org) | MIT | pass | https://github.com/tokio-rs/tracing/releases/tag/tracing-0.1.44
 crate | tracing-subscriber | 0.3.23 | 2026-03-13 | 7018 | tokio-rs (org) | MIT | pass | https://github.com/tokio-rs/tracing/releases/tag/tracing-subscriber-0.3.23
 
-# Feature: WS8a — Direct crypto and TLS crates (already present in Cargo.lock via kube/ring + rustls-tls; zero new transitive crates).
-# Note: ring 0.17.14 is the latest upstream crates.io release (active commits through 2026-11-07 by 6 committers) and is already the pinned transitive crypto provider of kube/rustls.
-crate | ring | 0.17.14 | 2025-03-11 | 4150 | briansmith (+5 contributors) | Apache-2.0 AND ISC | pass | https://crates.io/crates/ring/0.17.14
+# Feature: WS8a — Direct crypto and TLS crates aligned with the kernel TLS and key-verification
+# stack (owner decision of 2026-11-24 admitting rustls with aws-lc-rs as a star-rule exception and
+# banning ring, whose last release 2025-03-11 fails the maintenance gate; aws-lc-sys 0.47.0,
+# rustls-webpki 0.103.17, and ed25519-dalek 3.0.0 matching kernel-keys strict verification).
+crate | aws-lc-rs | 1.19.0 | 2026-10-28 | 678 | aws (org) | ISC AND (Apache-2.0 OR ISC) | exception:owner-2026-11-24 | https://github.com/aws/aws-lc-rs/releases/tag/v1.19.0
+crate | ed25519-dalek | 3.0.0 | 2026-07-06 | 1215 | dalek-cryptography (org) | BSD-3-Clause | pass | https://github.com/dalek-cryptography/curve25519-dalek/releases/tag/ed25519-3.0.0
 crate | rustls | 0.23.46 | 2026-10-14 | 7783 | rustls (org) | Apache-2.0 OR ISC OR MIT | pass | https://github.com/rustls/rustls/releases/tag/v/0.23.46

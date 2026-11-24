@@ -38,11 +38,32 @@ All installation-specific values come from strict-YAML configuration or environm
 - `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` (used verbatim) / `OTEL_EXPORTER_OTLP_ENDPOINT` (base `http://` URL; `/v1/traces` appended automatically; unset = Mode C without export)
 - `OTEL_SERVICE_NAME` (default: `workspace-controller`)
 - `OTEL_EXPORTER_OTLP_HEADERS` (optional W3C baggage `k=v,...` with percent-decoding, redacted in logs and `Debug`)
+- `WORKSPACE_CONTROLLER_KERNEL_AUTH_MODE` (`spiffe-mtls` default over `https://`; `bearer-loopback` explicit opt-in restricted strictly to numeric loopback plain `http://127.0.0.1` / `http://[::1]` test harnesses — production `https://` never falls back to Bearer mode)
+- `WORKSPACE_CONTROLLER_KERNEL_KEY_LIST_FILE` (mandatory whenever kernel `POST /v1/gate` is enabled; JSON Cell `KeyList` validated strictly against weak/small-order Ed25519 keys via `ed25519-dalek`)
+- `WORKSPACE_CONTROLLER_KERNEL_CALLER_SUBJECT` (required in `bearer-loopback` mode for Gate receipt `key` binding; in `spiffe-mtls` mode the pinned controller SPIFFE ID is used automatically)
 
-## Probes and Leader Election
+## Probes, Metrics, and Leader Election
 
 - `GET /healthz`: returns `200 OK` while the controller process is alive (`503` after drain completes).
-- `GET /readyz`: returns `200 OK` with `{"status":"ready","leader":true|false}` once connected to the Kubernetes API server (decoupled from leadership so `RollingUpdate` Deployments do not deadlock), and `503 Service Unavailable` during startup, API/RBAC failures, or `SIGTERM` drain.
+- `GET /readyz`: returns `200 OK` with `{"status":"ready","leader":true|false}` once connected to the Kubernetes API server and free of persistent metering `401` authentication configuration errors (decoupled from leadership so `RollingUpdate` Deployments do not deadlock), and `503 Service Unavailable` during startup, API/RBAC failures, `SIGTERM` drain, or active metering `401` credential configuration errors (`{"status":"not-ready","leader":...,"reason":"metering-auth-config-error"}`).
+- `GET /metrics`: exposes Prometheus text exposition metrics including `workspace_metering_auth_config_error_total` (counter) and `workspace_metering_auth_config_healthy` (gauge `1` healthy / `0` degraded).
+
+## Metering Replay and Restart Semantics
+
+- Completed UTC hours are booked under deterministic idempotency key `host-usage/<factory>/<stream>/<YYYY-MM-DDTHH>Z` (`POST /v1/usage-append`).
+- Only explicit payload rejections (`400 usage-kind-unknown`, `400 node-request-invalid`) and `403` refusals drop a bucket permanently; transient outages, unrecognized `400` codes (`node-call-unknown`, `journal-stale`), `3xx`/`404`/`5xx`, and all `401` responses keep the bucket buffered for retry. Persistent `401` codes (anything other than transient `*-expired` / `*-early` rotation codes) immediately increment `workspace_metering_auth_config_error_total` and degrade `/readyz` to `503` until a subsequent flush succeeds.
+- **Restart conflict semantics:** if a controller restart recomputes a different `used` total for an already-committed UTC hour, `kernel-node` refuses the conflicting write with `400 journal-key-conflict-digest` and the controller logs the conflict and drops the conflicting retry so the first committed value in the journal stands.
+
+## Live Kernel Binary Verification
+
+`make pre-ci` stays strictly offline. To verify `WS8a` end-to-end against compiled `nexus_v2` binaries (`kernel-node` and `key-stand-in`) and optionally verify the upstream `openapi.json` SHA-256 against `fixtures/kernel-contract/kernel-pin.json`:
+
+```sh
+NEXUS_LIVE_KERNEL_NODE_BIN=/path/to/kernel-node \
+NEXUS_LIVE_KEY_STAND_IN_BIN=/path/to/key-stand-in \
+NEXUS_V2_OPENAPI_JSON=/path/to/kernel/crates/kernel-node/openapi.json \
+make verify-kernel-live
+```
 
 ## Operating in Mode C
 

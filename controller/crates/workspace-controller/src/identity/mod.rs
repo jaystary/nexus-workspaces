@@ -31,11 +31,12 @@ pub use keycloak::{
     RFC7523_JWT_BEARER_ASSERTION_TYPE,
 };
 pub use reconciler::{
-    DEFAULT_INITIAL_RETRY_BACKOFF, DEFAULT_JWKS_RESYNC_INTERVAL, DEFAULT_MAX_RETRY_BACKOFF,
-    IdentityLeaderWorker, IdentityReconciler, IdentityReconcilerConfig, IdentityTrigger,
-    InClusterIdentityWorker, KubeStreamNamespaceSource, ReconcileAction, ReconcileOutcome,
-    ReconcilePassSummary, StreamIdentitySource, StreamIdentityTarget,
-    build_in_cluster_identity_worker,
+    DEFAULT_IDENTITY_TRIGGER_BUFFER, DEFAULT_INITIAL_RETRY_BACKOFF, DEFAULT_JWKS_RESYNC_INTERVAL,
+    DEFAULT_MAX_RETRY_BACKOFF, IdentityLeaderWorker, IdentityReconciler, IdentityReconcilerConfig,
+    IdentityRuntimeConfig, IdentityTrigger, InClusterIdentityWorker, KubeStreamNamespaceSource,
+    MAX_IDENTITY_RESYNC_SECS, ReconcileAction, ReconcileOutcome, ReconcilePassSummary,
+    StreamIdentitySource, StreamIdentityTarget, build_in_cluster_identity_worker,
+    spawn_kube_identity_reconciler,
 };
 
 /// Maximum `entry.domain` length so `https://sa.<35-char-stream>.<domain>` stays within 261 bytes

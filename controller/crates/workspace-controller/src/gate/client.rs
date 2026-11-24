@@ -2,15 +2,16 @@
 //!
 //! Pull-request `Gate` (`kind: "code"`) kernel client aligned to live `nexus_v2` `POST /v1/gate`
 //! (`openapi.json` pinned in `fixtures/kernel-contract/kernel-pin.json`), backed by the shared
-//! [`HttpKernelTransport`] (`SpiffeMtls` primary, opt-in `BearerHttp` pre-`N51a`) and optional
-//! Cell `KeyList` Ed25519 digest-signature verification (`SPEC.md` §§8.1–8.3; `K2`, `K6`, `K7`,
-//! `W35`).
+//! [`HttpKernelTransport`] (`SpiffeMtls` primary, opt-in loopback `BearerHttp` pre-`N51a`) with
+//! mandatory receipt request-key binding (`parsed.key == request.canonical_request_key(caller)`)
+//! and mandatory strict Ed25519 Cell `KeyList` signature verification (`SPEC.md` §§8.1–8.3; `K2`,
+//! `K6`, `K7`, `W35`).
 //!
 //! Request `body` identifies ONLY the change (`repository`, `pull_request`, `base_sha`, `head_sha`)
-//! so `nexus_v2#140` (`N51d`) reads approvals, signatures, changed paths, and check statuses
-//! directly from Git without taking claims from the request. Production `PrGatePipeline`
-//! intentionally sends zero `evidence` blocks (so production Gates stay fail-closed until `#140`
-//! merges onto `nexus_v2@main`).
+//! preserving exact repository casing so `nexus_v2#140` (`N51d`) matches its configured forge
+//! allowlist and reads approvals, signatures, changed paths, and check statuses directly from Git
+//! without taking claims from the request. Production `PrGatePipeline` intentionally sends zero
+//! `evidence` blocks (so production Gates stay fail-closed until `#140` merges onto `nexus_v2@main`).
 //!
 //! shortcut: drop optional pre-`#140` `evidence` signed fact-block test helpers once `nexus_v2#140`
 //! (`N51d`) merges the Git `Facts` port, and swap underlying transport framing to `nexus-client`
@@ -25,18 +26,19 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use aws_lc_rs::digest;
+use aws_lc_rs::signature::Ed25519KeyPair;
+use ed25519_dalek::{Signature as DalekSignature, VerifyingKey as DalekVerifyingKey};
 use k8s_openapi::jiff::Timestamp;
-use ring::digest;
-use ring::signature::{ED25519, Ed25519KeyPair, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 use workspace_model::error::ErrorClass;
 
 use crate::gate::mtls::{MtlsError, ReloadingSpiffeClientConfig};
 use crate::kernel_transport::{
     BearerTokenSource, HttpKernelTransport, KernelErrorEnvelope, KernelTransport,
-    KernelTransportError, KernelWireRequest, MAX_CANONICAL_INT, MAX_KERNEL_RESPONSE_BYTES,
-    canonical_json_bytes, classify_kernel_refusal, decode_lowercase_hex, encode_lowercase_hex,
-    parse_kernel_error_envelope,
+    KernelTransportConfig, KernelTransportError, KernelWireRequest, MAX_CANONICAL_INT,
+    MAX_KERNEL_RESPONSE_BYTES, canonical_json_bytes, classify_kernel_refusal, decode_lowercase_hex,
+    encode_lowercase_hex, parse_kernel_error_envelope,
 };
 
 /// Fixed change kind for declaration repository pull requests (`SPEC.md` §8.1).
@@ -136,7 +138,9 @@ impl CodeChangeBody {
     }
 }
 
-/// Normalizes either an `<owner>/<name>` slug or a declaration repository URL into `<owner>/<name>`.
+/// Normalizes either an `<owner>/<name>` slug or a declaration repository URL into `<owner>/<name>`,
+/// preserving exact character casing verbatim (never lowercasing) so the slug matches Forgejo and
+/// `nexus_v2#140`'s `forge` repository allowlist exactly.
 pub fn normalize_repository_slug(raw: &str) -> Result<String, KernelGateError> {
     if is_valid_repository_slug(raw) {
         return Ok(raw.to_owned());
@@ -429,7 +433,8 @@ pub fn sign_fact_block(
     })
 }
 
-/// Verifies a [`SignedFactBlock`] signature against a 32-byte Ed25519 public key.
+/// Strictly verifies a [`SignedFactBlock`] Ed25519 signature against a 32-byte public key,
+/// rejecting weak/small-order public keys and non-canonical signatures (matching `kernel-keys`).
 pub fn verify_fact_block_signature(
     block: &str,
     factory: &str,
@@ -437,6 +442,12 @@ pub fn verify_fact_block_signature(
     public_key: &[u8; 32],
 ) -> Result<(), KernelGateError> {
     validate_fact_block_entry(block, fact_block)?;
+    let vk = DalekVerifyingKey::from_bytes(public_key)
+        .ok()
+        .filter(|k| !k.is_weak())
+        .ok_or(KernelGateError::SignatureInvalid {
+            reason: "weak or invalid Ed25519 public key",
+        })?;
     let digest_bytes =
         compute_fact_block_digest(block, factory, &fact_block.key, &fact_block.facts)?;
     let sig_bytes = decode_lowercase_hex(&fact_block.sig)
@@ -444,10 +455,13 @@ pub fn verify_fact_block_signature(
         .ok_or(KernelGateError::SignatureInvalid {
             reason: "fact block signature must be 128 lowercase hex characters",
         })?;
-    UnparsedPublicKey::new(&ED25519, public_key)
-        .verify(&digest_bytes, &sig_bytes)
+    let sig =
+        DalekSignature::from_slice(&sig_bytes).map_err(|_| KernelGateError::SignatureInvalid {
+            reason: "fact block signature is not 64 bytes",
+        })?;
+    vk.verify_strict(&digest_bytes, &sig)
         .map_err(|_| KernelGateError::SignatureInvalid {
-            reason: "Ed25519 fact block signature verification failed",
+            reason: "Ed25519 fact block strict signature verification failed",
         })
 }
 
@@ -570,15 +584,19 @@ impl CodeGateResponse {
         })
     }
 
-    /// Verifies that `sig` is a valid Ed25519 signature over the raw 32 bytes of `digest` under a
-    /// Cell [`CellKeyList`] key authorized for [`CellKeyKind::Gate`] at `at_ms` (Unix ms).
+    /// Strictly verifies that `sig` is a valid RFC 8032 §5.1.7 Ed25519 signature over the raw 32
+    /// bytes of `digest` under a Cell [`CellKeyList`] key authorized for [`CellKeyKind::Gate`] at
+    /// `at_ms` (Unix ms), matching `nexus_v2` `kernel-keys::Key::verifies`.
     ///
-    /// Note on cryptographic scope: `POST /v1/gate` (`Judged`) does not include the evidence
-    /// chain's `prev` digest or the `rules` bundle digest, so this check verifies key-window
-    /// signature validity over the returned `digest` while wire authenticity of `open`, `class`,
-    /// and `results` is enforced by pinned-SPIFFE TLS 1.3 mTLS (`core.kernelSpiffeId`). Full
-    /// independent reconstruction of `digest` requires reading back the stored journal record via
-    /// `/v1/records`.
+    /// Cryptographic scope:
+    /// - `digest` and `sig` prove that a valid Cell `gate` key signed the returned journal record
+    ///   digest (which covers `prev` and record data, so it is not independently recomputable from
+    ///   the response alone without reading the record back via `/v1/records`).
+    /// - `HttpKernelGateClient::evaluate_code_gate` additionally enforces
+    ///   `parsed.key == request.canonical_request_key(caller_subject)` so a stored receipt for
+    ///   change A cannot be replayed for change B.
+    /// - `open`, `class`, and `results` are protected in transit only by the authenticated TLS 1.3
+    ///   SPIFFE mTLS channel (`core.kernelSpiffeId`).
     pub fn verify_signature(
         &self,
         key_list: &CellKeyList,
@@ -651,6 +669,7 @@ impl CellKeyKind {
 pub struct CellKeyEntry {
     pub id: String,
     pub public: [u8; 32],
+    verifying_key: DalekVerifyingKey,
     pub kinds: BTreeSet<CellKeyKind>,
     /// Inclusive validity start in Unix epoch milliseconds.
     pub from_ms: i64,
@@ -659,6 +678,52 @@ pub struct CellKeyEntry {
 }
 
 impl CellKeyEntry {
+    /// Constructs a validated [`CellKeyEntry`], refusing invalid curve points and all eight
+    /// small-order Ed25519 torsion point encodings (`VerifyingKey::is_weak()`, matching
+    /// `nexus_v2` `kernel-keys/src/lib.rs:178`).
+    pub fn new(
+        id: impl Into<String>,
+        public: [u8; 32],
+        kinds: BTreeSet<CellKeyKind>,
+        from_ms: i64,
+        until_ms: Option<i64>,
+    ) -> Result<Self, KernelGateError> {
+        let id = id.into();
+        if id.trim().is_empty() || id.bytes().any(|b| b.is_ascii_control()) {
+            return Err(KernelGateError::InvalidConfig {
+                field: "cellKeyList.id",
+                reason: "key id must be non-empty without control characters",
+            });
+        }
+        if kinds.is_empty() {
+            return Err(KernelGateError::InvalidConfig {
+                field: "cellKeyList.kinds",
+                reason: "each key must declare at least one kind",
+            });
+        }
+        if until_ms.is_some_and(|until| until <= from_ms) {
+            return Err(KernelGateError::InvalidConfig {
+                field: "cellKeyList.until",
+                reason: "`until` must be strictly later than `from`",
+            });
+        }
+        let verifying_key = DalekVerifyingKey::from_bytes(&public)
+            .ok()
+            .filter(|k| !k.is_weak())
+            .ok_or(KernelGateError::InvalidConfig {
+                field: "cellKeyList.public",
+                reason: "invalid or weak small-order Ed25519 public key is forbidden",
+            })?;
+        Ok(Self {
+            id,
+            public,
+            verifying_key,
+            kinds,
+            from_ms,
+            until_ms,
+        })
+    }
+
     /// Returns `true` iff this key is authorized for `kind`.
     #[must_use]
     pub fn signs(&self, kind: CellKeyKind) -> bool {
@@ -672,13 +737,13 @@ impl CellKeyEntry {
             .is_ok_and(|at| self.from_ms <= at && self.until_ms.is_none_or(|until| at < until))
     }
 
-    /// Verifies an Ed25519 signature over `message` under this public key.
+    /// Strictly verifies an Ed25519 signature over `message` under this public key (RFC 8032
+    /// §5.1.7: rejects weak/small-order keys, non-canonical `S`, and small-order `R`, matching
+    /// `nexus_v2` `kernel-keys/src/lib.rs:130`).
     #[must_use]
     pub fn verifies(&self, message: &[u8], sig: &[u8]) -> bool {
-        sig.len() == 64
-            && UnparsedPublicKey::new(&ED25519, &self.public)
-                .verify(message, sig)
-                .is_ok()
+        DalekSignature::from_slice(sig)
+            .is_ok_and(|s| self.verifying_key.verify_strict(message, &s).is_ok())
     }
 }
 
@@ -772,12 +837,6 @@ impl CellKeyList {
                     field: "cellKeyList.public",
                     reason: "public key must be exactly 32 bytes",
                 })?;
-            if public.iter().all(|&b| b == 0) {
-                return Err(KernelGateError::InvalidConfig {
-                    field: "cellKeyList.public",
-                    reason: "all-zero weak Ed25519 public key is forbidden",
-                });
-            }
             if entry.kinds.is_empty() {
                 return Err(KernelGateError::InvalidConfig {
                     field: "cellKeyList.kinds",
@@ -812,13 +871,9 @@ impl CellKeyList {
                 }
                 None => None,
             };
-            keys.push(CellKeyEntry {
-                id: entry.id,
-                public,
-                kinds,
-                from_ms,
-                until_ms,
-            });
+            keys.push(CellKeyEntry::new(
+                entry.id, public, kinds, from_ms, until_ms,
+            )?);
         }
         Ok(Self { keys })
     }
@@ -921,7 +976,10 @@ pub enum KernelGateError {
     MalformedResponse {
         reason: &'static str,
     },
-    /// Receipt Ed25519 signature failed verification against the configured Cell `KeyList`.
+    /// Receipt `key` did not match `request.canonical_request_key(caller_subject)` (prevents
+    /// replaying a signed receipt from change A as the answer to change B).
+    ReceiptKeyMismatch,
+    /// Receipt Ed25519 signature failed strict verification against the configured Cell `KeyList`.
     SignatureInvalid {
         reason: &'static str,
     },
@@ -942,6 +1000,7 @@ impl KernelGateError {
             Self::HttpStatus { .. } => "kernel-gate-http-status",
             Self::ResponseTooLarge { .. } => "kernel-gate-response-too-large",
             Self::MalformedResponse { .. } => "kernel-gate-malformed-response",
+            Self::ReceiptKeyMismatch => "kernel-gate-receipt-key-mismatch",
             Self::SignatureInvalid { .. } => "kernel-gate-signature-invalid",
         }
     }
@@ -950,9 +1009,10 @@ impl KernelGateError {
     #[must_use]
     pub fn class(&self) -> ErrorClass {
         match self {
-            Self::InvalidConfig { .. } | Self::AuthModeConflict | Self::SignatureInvalid { .. } => {
-                ErrorClass::Invalid
-            }
+            Self::InvalidConfig { .. }
+            | Self::AuthModeConflict
+            | Self::ReceiptKeyMismatch
+            | Self::SignatureInvalid { .. } => ErrorClass::Invalid,
             Self::Refused {
                 status_code,
                 refused,
@@ -1061,6 +1121,9 @@ impl fmt::Display for KernelGateError {
             Self::MalformedResponse { reason } => {
                 write!(f, "malformed kernel Gate response: {reason}")
             }
+            Self::ReceiptKeyMismatch => f.write_str(
+                "kernel Gate receipt `key` does not match canonical request key for caller",
+            ),
             Self::SignatureInvalid { reason } => {
                 write!(f, "kernel Gate receipt signature invalid: {reason}")
             }
@@ -1080,82 +1143,122 @@ pub trait KernelGateClient: Send + Sync {
 }
 
 /// Real [`KernelGateClient`] calling live `nexus_v2` `POST /v1/gate` over the shared
-/// [`HttpKernelTransport`] (`SpiffeMtls` primary; opt-in `BearerHttp` pre-`N51a`), with optional
-/// Ed25519 receipt signature verification against a Cell [`CellKeyList`].
+/// [`HttpKernelTransport`] (`SpiffeMtls` primary; opt-in loopback `BearerHttp` pre-`N51a`).
+///
+/// Every `200` Gate response is unconditionally bound to the submitted request and caller via
+/// `parsed.key == request.canonical_request_key(caller_subject)` AND strictly verified against the
+/// required Cell [`CellKeyList`] (`ed25519-dalek` `verify_strict`).
 #[derive(Clone)]
 pub struct HttpKernelGateClient {
     transport: HttpKernelTransport,
-    key_list: Option<Arc<CellKeyList>>,
+    caller_subject: String,
+    key_list: Arc<CellKeyList>,
 }
 
 /// Backward-compatible alias preserving the `WS8a` SPIFFE mTLS client name.
 pub type MtlsHttpKernelGateClient = HttpKernelGateClient;
 
 impl HttpKernelGateClient {
-    /// Constructs a primary production SPIFFE X.509-SVID mTLS [`HttpKernelGateClient`].
+    /// Constructs a primary production SPIFFE X.509-SVID mTLS [`HttpKernelGateClient`] with a
+    /// mandatory Cell [`CellKeyList`].
     ///
     /// Strictly requires `https://` for `kernel_base_url` (plain `http://` is never permitted,
-    /// even on loopback, in `SpiffeMtls` mode).
+    /// even on loopback, in `SpiffeMtls` mode), and binds receipt `key` verification to
+    /// `mtls.expected_client_spiffe_id()`.
     pub fn new(
         kernel_base_url: &str,
         mtls: Arc<ReloadingSpiffeClientConfig>,
+        key_list: Arc<CellKeyList>,
         timeout: Duration,
     ) -> Result<Self, KernelGateError> {
-        Self::new_spiffe_mtls(kernel_base_url, mtls, timeout)
+        Self::new_spiffe_mtls(kernel_base_url, mtls, key_list, timeout)
     }
 
-    /// Constructs a primary production SPIFFE X.509-SVID mTLS [`HttpKernelGateClient`].
+    /// Constructs a primary production SPIFFE X.509-SVID mTLS [`HttpKernelGateClient`] with a
+    /// mandatory Cell [`CellKeyList`].
     pub fn new_spiffe_mtls(
         kernel_base_url: &str,
         mtls: Arc<ReloadingSpiffeClientConfig>,
+        key_list: Arc<CellKeyList>,
         timeout: Duration,
     ) -> Result<Self, KernelGateError> {
+        let caller_subject = mtls.expected_client_spiffe_id().to_owned();
         let transport = HttpKernelTransport::spiffe_mtls(kernel_base_url, mtls, timeout)?
             .with_max_response_bytes(MAX_KERNEL_GATE_RESPONSE_BYTES)?;
         Ok(Self {
             transport,
-            key_list: None,
+            caller_subject,
+            key_list,
         })
     }
 
-    /// Constructs an explicit opt-in pre-`N51a` / live-verification [`HttpKernelGateClient`]
-    /// sending `Authorization: Bearer <jwt>` with zero TLS client certificate.
+    /// Constructs an explicit opt-in loopback-only pre-`N51a` / live-verification
+    /// [`HttpKernelGateClient`] sending `Authorization: Bearer <jwt>` over numeric loopback plain
+    /// `http://127.0.0.1` / `http://[::1]`, with mandatory `caller_subject` (matching the edge JWT
+    /// `sub` claim) and mandatory Cell [`CellKeyList`].
     pub fn new_bearer_http(
         kernel_base_url: &str,
         token_source: BearerTokenSource,
-        ca_bundle_path: Option<&Path>,
+        caller_subject: impl Into<String>,
+        key_list: Arc<CellKeyList>,
         timeout: Duration,
     ) -> Result<Self, KernelGateError> {
+        let caller_subject = caller_subject.into();
+        validate_caller_subject(&caller_subject)?;
         let transport = HttpKernelTransport::bearer_http(
             kernel_base_url,
             token_source,
-            ca_bundle_path,
+            Some(caller_subject.clone()),
             timeout,
         )?
         .with_max_response_bytes(MAX_KERNEL_GATE_RESPONSE_BYTES)?;
         Ok(Self {
             transport,
-            key_list: None,
+            caller_subject,
+            key_list,
         })
     }
 
-    /// Wraps an already-constructed shared [`HttpKernelTransport`].
-    pub fn from_transport(transport: HttpKernelTransport) -> Result<Self, KernelGateError> {
+    /// Wraps an already-constructed shared [`HttpKernelTransport`] with a mandatory Cell
+    /// [`CellKeyList`]. Derives `caller_subject` from `transport.caller_subject()` (the pinned
+    /// controller SPIFFE ID in `SpiffeMtls` mode, or explicit `caller_subject` in loopback
+    /// `BearerHttp` mode) and fails closed if missing.
+    pub fn from_transport(
+        transport: HttpKernelTransport,
+        key_list: Arc<CellKeyList>,
+    ) -> Result<Self, KernelGateError> {
+        let caller_subject = transport
+            .caller_subject()
+            .ok_or(KernelGateError::InvalidConfig {
+                field: "callerSubject",
+                reason: "callerSubject is required to bind Gate receipts to requests",
+            })?
+            .to_owned();
+        validate_caller_subject(&caller_subject)?;
         let bounded = transport.with_max_response_bytes(
             MAX_KERNEL_GATE_RESPONSE_BYTES.min(MAX_KERNEL_RESPONSE_BYTES),
         )?;
         Ok(Self {
             transport: bounded,
-            key_list: None,
+            caller_subject,
+            key_list,
         })
     }
 
-    /// Attaches a Cell [`CellKeyList`] so every `200` Gate response has its Ed25519 `sig`
-    /// verified strictly over the raw 32 bytes of `digest` at `request.time`.
+    /// Constructs a client from a validated [`KernelTransportConfig`] (`SpiffeMtls` primary or
+    /// opt-in loopback `BearerHttp`) and a mandatory Cell [`CellKeyList`].
+    pub fn from_transport_config(
+        config: &KernelTransportConfig,
+        key_list: Arc<CellKeyList>,
+    ) -> Result<Self, KernelGateError> {
+        let transport = HttpKernelTransport::from_config(config)?;
+        Self::from_transport(transport, key_list)
+    }
+
+    /// Returns the authenticated caller subject used to verify `parsed.key == canonical_request_key`.
     #[must_use]
-    pub fn with_key_list(mut self, key_list: Arc<CellKeyList>) -> Self {
-        self.key_list = Some(key_list);
-        self
+    pub fn caller_subject(&self) -> &str {
+        &self.caller_subject
     }
 
     /// Borrows the underlying file-reloading SPIFFE mTLS provider when operating in `SpiffeMtls`
@@ -1172,6 +1275,7 @@ impl KernelGateClient for HttpKernelGateClient {
         request: &CodeGateRequest,
     ) -> Result<CodeGateResponse, KernelGateError> {
         request.validate()?;
+        let expected_key = request.canonical_request_key(&self.caller_subject)?;
 
         let body = serde_json::to_vec(request).map_err(|_| KernelGateError::MalformedResponse {
             reason: "failed to serialize CodeGateRequest JSON",
@@ -1207,12 +1311,32 @@ impl KernelGateClient for HttpKernelGateClient {
         })?;
         parsed.validate()?;
 
-        if let Some(ref key_list) = self.key_list {
-            let _ = parsed.verify_signature(key_list, request.time)?;
+        // Bind the receipt cryptographically to this exact request + caller subject so a stored
+        // open receipt for change A can never be replayed as the answer to change B.
+        if parsed.key != expected_key {
+            return Err(KernelGateError::ReceiptKeyMismatch);
         }
+
+        // Unconditionally verify the Ed25519 journal record signature against the Cell KeyList.
+        let _ = parsed.verify_signature(&self.key_list, request.time)?;
 
         Ok(parsed)
     }
+}
+
+fn validate_caller_subject(raw: &str) -> Result<(), KernelGateError> {
+    if raw.is_empty()
+        || raw.len() > MAX_WIRE_IDENT_LEN
+        || raw
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(KernelGateError::InvalidConfig {
+            field: "callerSubject",
+            reason: "callerSubject must be 1..=256 printable non-whitespace characters",
+        });
+    }
+    Ok(())
 }
 
 fn is_valid_segment(raw: &str) -> bool {
@@ -1314,8 +1438,8 @@ fn parse_utc_rfc3339_ms(raw: &str, field: &'static str) -> Result<i64, KernelGat
 mod tests {
     use super::*;
     use crate::gate::mtls::SpiffeMtlsConfig;
-    use ring::rand::SystemRandom;
-    use ring::signature::KeyPair;
+    use aws_lc_rs::rand::SystemRandom;
+    use aws_lc_rs::signature::KeyPair;
     use std::path::PathBuf;
 
     fn sample_response(class: u8) -> CodeGateResponse {
@@ -1398,6 +1522,23 @@ mod tests {
 
     #[test]
     fn mtls_client_refuses_plain_http_even_on_loopback() {
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let pub_arr: [u8; 32] = kp.public_key().as_ref().try_into().unwrap();
+        let key_list = Arc::new(
+            CellKeyList::from_entries(vec![
+                CellKeyEntry::new(
+                    "gate-1",
+                    pub_arr,
+                    BTreeSet::from([CellKeyKind::Gate]),
+                    0,
+                    None,
+                )
+                .unwrap(),
+            ])
+            .unwrap(),
+        );
         let mtls = Arc::new(ReloadingSpiffeClientConfig::new_lazy(
             SpiffeMtlsConfig::new(
                 PathBuf::from("svid.pem"),
@@ -1412,13 +1553,120 @@ mod tests {
             MtlsHttpKernelGateClient::new(
                 "http://127.0.0.1:8443",
                 Arc::clone(&mtls),
+                Arc::clone(&key_list),
                 Duration::from_secs(5)
             )
             .is_err()
         );
-        assert!(
-            MtlsHttpKernelGateClient::new("https://127.0.0.1:8443", mtls, Duration::from_secs(5))
-                .is_ok()
+        let ok = MtlsHttpKernelGateClient::new(
+            "https://127.0.0.1:8443",
+            mtls,
+            key_list,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(
+            ok.caller_subject(),
+            "spiffe://trust.example.org/workspace-controller"
         );
+    }
+
+    #[test]
+    fn key_list_rejects_all_eight_small_order_ed25519_points_and_non_canonical_signatures() {
+        // Canonical encodings of the 8 small-order torsion points on Curve25519 / Ed25519
+        // (matching `curve25519_dalek::constants::EIGHT_TORSION` / `VerifyingKey::is_weak`).
+        const EIGHT_SMALL_ORDER_KEYS: [&str; 8] = [
+            // 1. Identity (0, 1)
+            "0100000000000000000000000000000000000000000000000000000000000000",
+            // 2. Order 2: (0, -1)
+            "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+            // 3. Order 4 (positive)
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            // 4. Order 4 (negative)
+            "0000000000000000000000000000000000000000000000000000000000000080",
+            // 5. Order 8
+            "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+            // 6. Order 8 (negated x)
+            "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+            // 7. Order 8
+            "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+            // 8. Order 8 (negated x)
+            "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+        ];
+
+        for (idx, weak_hex) in EIGHT_SMALL_ORDER_KEYS.iter().enumerate() {
+            let doc = serde_json::json!({
+                "keys": [{
+                    "id": format!("weak-{idx}"),
+                    "scheme": "ed25519",
+                    "public": weak_hex,
+                    "kinds": ["gate"],
+                    "from": "2020-01-01T00:00:00Z"
+                }]
+            });
+            let res = CellKeyList::from_json_bytes(&serde_json::to_vec(&doc).unwrap());
+            assert!(
+                res.is_err(),
+                "small-order Ed25519 public key #{idx} ({weak_hex}) MUST be rejected at key-list load time"
+            );
+        }
+
+        // Verify non-canonical signature scalar S >= L is rejected by `verify_strict`, and
+        // malleable R = small-order point is rejected.
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let pub_arr: [u8; 32] = kp.public_key().as_ref().try_into().unwrap();
+        let entry = CellKeyEntry::new(
+            "gate-strict",
+            pub_arr,
+            BTreeSet::from([CellKeyKind::Gate]),
+            0,
+            None,
+        )
+        .unwrap();
+
+        let msg = [0x42_u8; 32];
+        let valid_sig = kp.sign(&msg);
+        assert!(entry.verifies(&msg, valid_sig.as_ref()));
+
+        // Add Ed25519 group order L (little-endian) to S so S_bad = S + L >= L (non-canonical).
+        const ED25519_L_LE: [u8; 32] = [
+            0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9,
+            0xde, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x10,
+        ];
+        let mut malleable_sig = [0u8; 64];
+        malleable_sig.copy_from_slice(valid_sig.as_ref());
+        let mut carry: u16 = 0;
+        for i in 0..32 {
+            let sum = u16::from(malleable_sig[32 + i]) + u16::from(ED25519_L_LE[i]) + carry;
+            malleable_sig[32 + i] = (sum & 0xff) as u8;
+            carry = sum >> 8;
+        }
+        assert!(
+            !entry.verifies(&msg, &malleable_sig),
+            "non-canonical Ed25519 signature S + L MUST be rejected by strict verification"
+        );
+    }
+
+    #[test]
+    fn repository_slug_preserves_exact_mixed_case_verbatim() {
+        let slug = normalize_repository_slug("Acme-Org/Cluster.Declarations").unwrap();
+        assert_eq!(slug, "Acme-Org/Cluster.Declarations");
+
+        let from_url =
+            normalize_repository_slug("https://Git.Example.Org/Acme-Org/Cluster.Declarations.git")
+                .unwrap();
+        assert_eq!(from_url, "Acme-Org/Cluster.Declarations");
+
+        let body = CodeChangeBody::from_declaration_repo(
+            "https://git.example.org/Acme-Org/Cluster.Declarations.git",
+            7,
+            "a".repeat(40),
+            "b".repeat(40),
+        )
+        .unwrap();
+        assert_eq!(body.repository, "Acme-Org/Cluster.Declarations");
     }
 }

@@ -1041,53 +1041,73 @@ fn check_installation_consistency_and_w31(
         }
     }
 
-    // W31 / K2: SPIFFE IDs must belong to this installation's trustDomain, stay distinct, and
-    // never impersonate a Stream SVID (`/stream/...`).
-    for (ptr, spiffe_id, label) in [
-        (
-            "/installation/core/kernelSpiffeId",
-            inst.core.kernel_spiffe_id.as_str(),
-            "kernelSpiffeId",
-        ),
-        (
-            "/installation/core/controllerSpiffeId",
-            inst.core.controller_spiffe_id.as_str(),
-            "controllerSpiffeId",
-        ),
-    ] {
-        if spiffe_trust_domain(spiffe_id) != Some(inst.core.trust_domain.as_str()) {
+    // W31 / K2 / W20: when `installation.core` is present, verify SPIFFE IDs belong to this
+    // installation's trustDomain, stay distinct, and never impersonate `/stream/...`.
+    // When `installation.core` is omitted (standalone mode), fail closed if any Stream sets
+    // `usesKernel: true`.
+    if let Some(ref core) = inst.core {
+        for (ptr, spiffe_id, label) in [
+            (
+                "/installation/core/kernelSpiffeId",
+                core.kernel_spiffe_id.as_str(),
+                "kernelSpiffeId",
+            ),
+            (
+                "/installation/core/controllerSpiffeId",
+                core.controller_spiffe_id.as_str(),
+                "controllerSpiffeId",
+            ),
+        ] {
+            if spiffe_trust_domain(spiffe_id) != Some(core.trust_domain.as_str()) {
+                push_head(
+                    findings,
+                    head_inst,
+                    ptr,
+                    "spiffe-trust-domain-mismatch",
+                    "W31",
+                    format!(
+                        "`{label}` trust domain does not match `installation.core.trustDomain` (`{}`) (`W31`)",
+                        core.trust_domain
+                    ),
+                );
+            }
+            if spiffe_path(spiffe_id).is_some_and(|p| p == "/stream" || p.starts_with("/stream/")) {
+                push_head(
+                    findings,
+                    head_inst,
+                    ptr,
+                    "spiffe-stream-prefix-forbidden",
+                    "W31",
+                    format!("`{label}` must not use the reserved `/stream/` SPIFFE path prefix"),
+                );
+            }
+        }
+        if core.kernel_spiffe_id == core.controller_spiffe_id {
             push_head(
                 findings,
                 head_inst,
-                ptr,
-                "spiffe-trust-domain-mismatch",
+                "/installation/core/controllerSpiffeId",
+                "spiffe-identity-collision",
                 "W31",
-                format!(
-                    "`{label}` trust domain does not match `installation.core.trustDomain` (`{}`) (`W31`)",
-                    inst.core.trust_domain
-                ),
+                "`controllerSpiffeId` must be distinct from `kernelSpiffeId` (`K2`)",
             );
         }
-        if spiffe_path(spiffe_id).is_some_and(|p| p == "/stream" || p.starts_with("/stream/")) {
-            push_head(
-                findings,
-                head_inst,
-                ptr,
-                "spiffe-stream-prefix-forbidden",
-                "W31",
-                format!("`{label}` must not use the reserved `/stream/` SPIFFE path prefix"),
-            );
+    } else {
+        for entry in &head.streams {
+            if entry.loaded.doc.stream.uses_kernel {
+                push_head(
+                    findings,
+                    &entry.loaded,
+                    "/stream/usesKernel",
+                    "uses-kernel-requires-core",
+                    "W20",
+                    format!(
+                        "Stream `{}` declares `usesKernel: true`, which requires `installation.core` to be configured (`SPEC.md` §4.2, `W20`)",
+                        entry.loaded.doc.stream.name
+                    ),
+                );
+            }
         }
-    }
-    if inst.core.kernel_spiffe_id == inst.core.controller_spiffe_id {
-        push_head(
-            findings,
-            head_inst,
-            "/installation/core/controllerSpiffeId",
-            "spiffe-identity-collision",
-            "W31",
-            "`controllerSpiffeId` must be distinct from `kernelSpiffeId` (`K2`)",
-        );
     }
 
     // W31 / SPEC.md §§4.2, 7.4: all ring charts and images must come from `installation.registry.url`
@@ -1195,12 +1215,14 @@ fn check_installation_consistency_and_w31(
                 inst.registry.url.as_str(),
                 true,
             ),
-            (
-                "/installation/core/metricsQuery".to_owned(),
-                inst.core.metrics_query.as_str(),
-                true,
-            ),
         ];
+        if let Some(ref core) = inst.core {
+            list.push((
+                "/installation/core/metricsQuery".to_owned(),
+                core.metrics_query.as_str(),
+                true,
+            ));
+        }
         for (idx, src) in inst.delivery.catalog_sources.iter().enumerate() {
             list.push((
                 join_index("/installation/delivery/catalogSources", idx),
@@ -1304,23 +1326,25 @@ fn check_installation_consistency_and_w31(
             "/installation/host/dns/namespace",
             inst.host.dns.namespace.as_str(),
         ),
-        (
-            "/installation/core/kernel/service",
-            namespace_prefix(&inst.core.kernel.service),
-        ),
-        (
-            "/installation/core/gateway/service",
-            namespace_prefix(&inst.core.gateway.service),
-        ),
-        (
-            "/installation/core/telemetry/service",
-            namespace_prefix(&inst.core.telemetry.service),
-        ),
-        (
-            "/installation/core/spiffeTrustBundleConfigMap",
-            namespace_prefix(&inst.core.spiffe_trust_bundle_config_map),
-        ),
     ];
+    if let Some(ref core) = inst.core {
+        system_namespaces.push((
+            "/installation/core/kernel/service",
+            namespace_prefix(&core.kernel.service),
+        ));
+        system_namespaces.push((
+            "/installation/core/gateway/service",
+            namespace_prefix(&core.gateway.service),
+        ));
+        system_namespaces.push((
+            "/installation/core/telemetry/service",
+            namespace_prefix(&core.telemetry.service),
+        ));
+        system_namespaces.push((
+            "/installation/core/spiffeTrustBundleConfigMap",
+            namespace_prefix(&core.spiffe_trust_bundle_config_map),
+        ));
+    }
     if let IdentityTarget::InCluster { service, .. } = &inst.identity.target {
         system_namespaces.push(("/installation/identity/service", namespace_prefix(service)));
     }
@@ -1829,5 +1853,59 @@ installation:
         assert_eq!(strict_ring.len(), 1);
         assert_eq!(strict_ring[0].code, "stream-ring-version-downgrade");
         assert!(run_without("rings_and_u18", &base_ring, &head_ring).is_empty());
+    }
+
+    #[test]
+    fn standalone_installation_without_core_accepts_non_kernel_streams_and_rejects_uses_kernel() {
+        let mut base = make_set(
+            &[],
+            &[(
+                "alpha",
+                Lifecycle::Active,
+                AccessMode::Gitops,
+                false,
+                "small",
+                0,
+            )],
+        );
+        if let Some(ref mut inst) = base.installation {
+            inst.doc.installation.core = None;
+        }
+        let head_ok = base.clone();
+        let opts = ValidationOptions::default();
+        assert!(
+            validate_declaration_pr(&base, &head_ok, &opts).is_empty(),
+            "standalone installation with usesKernel=false must pass with zero findings"
+        );
+
+        let mut head_bad = make_set(
+            &[],
+            &[
+                (
+                    "alpha",
+                    Lifecycle::Active,
+                    AccessMode::Gitops,
+                    false,
+                    "small",
+                    0,
+                ),
+                (
+                    "beta",
+                    Lifecycle::Active,
+                    AccessMode::Gitops,
+                    true,
+                    "small",
+                    0,
+                ),
+            ],
+        );
+        if let Some(ref mut inst) = head_bad.installation {
+            inst.doc.installation.core = None;
+        }
+        let findings = validate_declaration_pr(&base, &head_bad, &opts);
+        assert_eq!(findings.len(), 1, "expected 1 finding, got {findings:?}");
+        assert_eq!(findings[0].code, "uses-kernel-requires-core");
+        assert_eq!(findings[0].rule_ref, "W20");
+        assert_eq!(findings[0].path, "streams/beta.yaml");
     }
 }

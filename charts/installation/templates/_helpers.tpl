@@ -11,6 +11,29 @@ are universal chart constants (Vorschlag) with zero unschema'd installation inpu
 
 {{- define "installation.declarationRevision" -}}HEAD{{- end -}}
 
+{{- /*
+Returns "true" when installation.core is configured as a complete object, or "false" when
+installation.core is omitted (standalone mode). Fails closed on explicit null, empty {},
+non-map values, or partial core objects missing any required key.
+*/ -}}
+{{- define "installation.hasCore" -}}
+{{- $inst := .Values.installation -}}
+{{- if not (hasKey $inst "core") -}}
+false
+{{- else -}}
+  {{- $core := index $inst "core" -}}
+  {{- if or (not (kindIs "map" $core)) (empty $core) -}}
+    {{- fail "installation.core must be omitted or a complete object" -}}
+  {{- end -}}
+  {{- range $reqKey := list "kernel" "gateway" "telemetry" "kernelAudience" "trustDomain" "kernelSpiffeId" "controllerSpiffeId" "spiffeTrustBundleConfigMap" "metricsQuery" "usageKinds" -}}
+    {{- if or (not (hasKey $core $reqKey)) (empty (index $core $reqKey)) -}}
+      {{- fail (printf "installation.core.%s is required when installation.core is present" $reqKey) -}}
+    {{- end -}}
+  {{- end -}}
+true
+{{- end -}}
+{{- end -}}
+
 {{- define "installation.labels" -}}
 {{- $prefix := required "installation.labelPrefix is required" .Values.installation.labelPrefix -}}
 {{- $name := required "installation.name is required" .Values.installation.name -}}

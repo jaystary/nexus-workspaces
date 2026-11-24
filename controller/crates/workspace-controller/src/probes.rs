@@ -4,7 +4,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -26,22 +26,27 @@ const PROBE_PERMIT_WAIT: Duration = Duration::from_millis(100);
 /// Maximum concurrent probe connections served simultaneously.
 const MAX_CONCURRENT_PROBES: usize = 64;
 
-/// Shared liveness and readiness flags observed by the HTTP probe server.
+/// Shared liveness, readiness, and operator metric flags observed by the HTTP probe server.
 #[derive(Debug, Clone)]
 pub struct ProbeState {
     alive: Arc<AtomicBool>,
     ready: Arc<AtomicBool>,
     leader: Arc<AtomicBool>,
+    metering_auth_healthy: Arc<AtomicBool>,
+    metering_auth_config_error_total: Arc<AtomicU64>,
 }
 
 impl ProbeState {
-    /// Creates an initial probe state (`alive = true`, `ready = false`, `leader = false`).
+    /// Creates an initial probe state (`alive = true`, `ready = false`, `leader = false`,
+    /// `metering_auth_healthy = true`).
     #[must_use]
     pub fn new() -> Self {
         Self {
             alive: Arc::new(AtomicBool::new(true)),
             ready: Arc::new(AtomicBool::new(false)),
             leader: Arc::new(AtomicBool::new(false)),
+            metering_auth_healthy: Arc::new(AtomicBool::new(true)),
+            metering_auth_config_error_total: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -59,22 +64,69 @@ impl ProbeState {
         self.ready.store(ready, Ordering::Release);
     }
 
+    /// Records a persistent metering kernel `401` credential/configuration error (any `401` code
+    /// other than transient `*-expired`/`*-early` rotation codes).
+    ///
+    /// Increments `workspace_metering_auth_config_error_total` and degrades `/readyz` to `503` so
+    /// operators detect misconfigured credentials immediately rather than waiting for buffer
+    /// eviction (`WS8c`).
+    pub fn record_metering_auth_config_error(&self) {
+        self.metering_auth_config_error_total
+            .fetch_add(1, Ordering::Relaxed);
+        self.metering_auth_healthy.store(false, Ordering::Release);
+    }
+
+    /// Clears the metering authentication configuration error state after a subsequent kernel
+    /// flush succeeds, restoring `/readyz` and `workspace_metering_auth_config_healthy` to healthy.
+    pub fn clear_metering_auth_config_error(&self) {
+        self.metering_auth_healthy.store(true, Ordering::Release);
+    }
+
+    /// Returns whether metering authentication is free of persistent `401` config errors.
+    #[must_use]
+    pub fn is_metering_auth_healthy(&self) -> bool {
+        self.metering_auth_healthy.load(Ordering::Acquire)
+    }
+
+    /// Cumulative count of persistent metering `401` credential/configuration errors observed.
+    #[must_use]
+    pub fn metering_auth_config_error_total(&self) -> u64 {
+        self.metering_auth_config_error_total
+            .load(Ordering::Relaxed)
+    }
+
     /// Returns whether the process reports healthy.
     #[must_use]
     pub fn is_alive(&self) -> bool {
         self.alive.load(Ordering::Acquire)
     }
 
-    /// Returns whether the controller reports ready.
+    /// Returns whether the controller reports ready (both API/leader-loop readiness AND absence
+    /// of persistent metering auth configuration errors).
     #[must_use]
     pub fn is_ready(&self) -> bool {
-        self.ready.load(Ordering::Acquire)
+        self.ready.load(Ordering::Acquire) && self.metering_auth_healthy.load(Ordering::Acquire)
     }
 
     /// Returns whether this instance currently holds the leader Lease.
     #[must_use]
     pub fn is_leader(&self) -> bool {
         self.leader.load(Ordering::Acquire)
+    }
+
+    /// Renders Prometheus text exposition metrics for `/metrics`.
+    #[must_use]
+    pub fn render_prometheus_metrics(&self) -> String {
+        let total = self.metering_auth_config_error_total();
+        let healthy = u8::from(self.is_metering_auth_healthy());
+        format!(
+            "# HELP workspace_metering_auth_config_error_total Total persistent HTTP 401 kernel authentication configuration errors observed by WS8c metering (excludes transient *-expired and *-early codes).\n\
+             # TYPE workspace_metering_auth_config_error_total counter\n\
+             workspace_metering_auth_config_error_total {total}\n\
+             # HELP workspace_metering_auth_config_healthy 1 when WS8c metering has no active persistent HTTP 401 authentication configuration error, 0 when degraded.\n\
+             # TYPE workspace_metering_auth_config_healthy gauge\n\
+             workspace_metering_auth_config_healthy {healthy}\n"
+        )
     }
 }
 
@@ -192,15 +244,21 @@ async fn handle_connection(mut stream: TcpStream, state: &ProbeState) {
         return;
     }
 
-    let (status_line, body, head_only) = if !headers_complete {
+    let (status_line, content_type, body, head_only) = if !headers_complete {
         if read_len >= buf.len() {
             (
                 "431 Request Header Fields Too Large",
-                "{\"status\":\"header-too-large\"}\n",
+                "application/json",
+                "{\"status\":\"header-too-large\"}\n".to_owned(),
                 false,
             )
         } else {
-            ("400 Bad Request", "{\"status\":\"bad-request\"}\n", false)
+            (
+                "400 Bad Request",
+                "application/json",
+                "{\"status\":\"bad-request\"}\n".to_owned(),
+                false,
+            )
         }
     } else {
         route_probe_request(&buf[..read_len], state)
@@ -208,12 +266,12 @@ async fn handle_connection(mut stream: TcpStream, state: &ProbeState) {
 
     let response = if head_only {
         format!(
-            "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         )
     } else {
         format!(
-            "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         )
     };
@@ -229,20 +287,43 @@ fn has_header_terminator(buf: &[u8]) -> bool {
     buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.windows(2).any(|w| w == b"\n\n")
 }
 
-fn route_probe_request(raw: &[u8], state: &ProbeState) -> (&'static str, &'static str, bool) {
+fn route_probe_request(
+    raw: &[u8],
+    state: &ProbeState,
+) -> (&'static str, &'static str, String, bool) {
     let Ok(text) = core::str::from_utf8(raw) else {
-        return ("400 Bad Request", "{\"status\":\"bad-request\"}\n", false);
+        return (
+            "400 Bad Request",
+            "application/json",
+            "{\"status\":\"bad-request\"}\n".to_owned(),
+            false,
+        );
     };
     let Some(request_line) = text.lines().next() else {
-        return ("400 Bad Request", "{\"status\":\"bad-request\"}\n", false);
+        return (
+            "400 Bad Request",
+            "application/json",
+            "{\"status\":\"bad-request\"}\n".to_owned(),
+            false,
+        );
     };
 
     let mut parts = request_line.split_whitespace();
     let Some(method) = parts.next() else {
-        return ("400 Bad Request", "{\"status\":\"bad-request\"}\n", false);
+        return (
+            "400 Bad Request",
+            "application/json",
+            "{\"status\":\"bad-request\"}\n".to_owned(),
+            false,
+        );
     };
     let Some(target) = parts.next() else {
-        return ("400 Bad Request", "{\"status\":\"bad-request\"}\n", false);
+        return (
+            "400 Bad Request",
+            "application/json",
+            "{\"status\":\"bad-request\"}\n".to_owned(),
+            false,
+        );
     };
 
     let head_only = match method {
@@ -251,7 +332,8 @@ fn route_probe_request(raw: &[u8], state: &ProbeState) -> (&'static str, &'stati
         _ => {
             return (
                 "405 Method Not Allowed",
-                "{\"status\":\"method-not-allowed\"}\n",
+                "application/json",
+                "{\"status\":\"method-not-allowed\"}\n".to_owned(),
                 false,
             );
         }
@@ -261,11 +343,17 @@ fn route_probe_request(raw: &[u8], state: &ProbeState) -> (&'static str, &'stati
     match path {
         "/healthz" => {
             if state.is_alive() {
-                ("200 OK", "{\"status\":\"ok\"}\n", head_only)
+                (
+                    "200 OK",
+                    "application/json",
+                    "{\"status\":\"ok\"}\n".to_owned(),
+                    head_only,
+                )
             } else {
                 (
                     "503 Service Unavailable",
-                    "{\"status\":\"unhealthy\"}\n",
+                    "application/json",
+                    "{\"status\":\"unhealthy\"}\n".to_owned(),
                     head_only,
                 )
             }
@@ -275,24 +363,48 @@ fn route_probe_request(raw: &[u8], state: &ProbeState) -> (&'static str, &'stati
                 if state.is_leader() {
                     (
                         "200 OK",
-                        "{\"status\":\"ready\",\"leader\":true}\n",
+                        "application/json",
+                        "{\"status\":\"ready\",\"leader\":true}\n".to_owned(),
                         head_only,
                     )
                 } else {
                     (
                         "200 OK",
-                        "{\"status\":\"ready\",\"leader\":false}\n",
+                        "application/json",
+                        "{\"status\":\"ready\",\"leader\":false}\n".to_owned(),
                         head_only,
                     )
                 }
+            } else if !state.is_metering_auth_healthy() {
+                let leader = state.is_leader();
+                (
+                    "503 Service Unavailable",
+                    "application/json",
+                    format!(
+                        "{{\"status\":\"not-ready\",\"leader\":{leader},\"reason\":\"metering-auth-config-error\"}}\n"
+                    ),
+                    head_only,
+                )
             } else {
                 (
                     "503 Service Unavailable",
-                    "{\"status\":\"not-ready\",\"leader\":false}\n",
+                    "application/json",
+                    "{\"status\":\"not-ready\",\"leader\":false}\n".to_owned(),
                     head_only,
                 )
             }
         }
-        _ => ("404 Not Found", "{\"status\":\"not-found\"}\n", head_only),
+        "/metrics" => (
+            "200 OK",
+            "text/plain; version=0.0.4; charset=utf-8",
+            state.render_prometheus_metrics(),
+            head_only,
+        ),
+        _ => (
+            "404 Not Found",
+            "application/json",
+            "{\"status\":\"not-found\"}\n".to_owned(),
+            head_only,
+        ),
     }
 }

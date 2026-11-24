@@ -27,7 +27,6 @@
         "delivery",
         "controller",
         "registry",
-        "core",
         "entry",
         "host",
         "storage",
@@ -264,6 +263,7 @@
         },
         "core": {
           "type": "object",
+          "description": "Optional core/kernel service coordinates, SPIFFE trust domain, and metering usage kinds. May be omitted in standalone installations where every Stream sets usesKernel: false; required whenever any Stream sets usesKernel: true (enforced by workspace-controller check).",
           "additionalProperties": false,
           "required": [
             "kernel",

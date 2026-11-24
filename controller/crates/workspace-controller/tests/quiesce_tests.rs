@@ -158,7 +158,6 @@ impl MockKernelServer {
         HttpKernelQuiesceClient::new_bearer_http(
             self.base_url(),
             BearerTokenSource::Static(Redacted::new("test-quiesce-bearer-jwt".to_owned())),
-            None,
             timeout,
         )
         .unwrap()
@@ -1005,7 +1004,6 @@ async fn pr_gate_refuses_every_blocking_condition_and_passes_once_drained_and_qu
     let dead_client = HttpKernelQuiesceClient::new_bearer_http(
         format!("http://{closed_addr}"),
         BearerTokenSource::Static(Redacted::new("test-quiesce-bearer-jwt".to_owned())),
-        None,
         Duration::from_millis(250),
     )
     .unwrap();

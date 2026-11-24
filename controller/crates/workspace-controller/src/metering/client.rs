@@ -10,8 +10,10 @@
 //! - Errors:
 //!   - `400 {"code":"journal-key-conflict-digest","class":"invalid"}` -> [`MeteringError::IdempotencyConflict`]
 //!   - `400 {"code":"usage-kind-unknown"|"node-request-invalid","class":"invalid"}` -> [`MeteringError::KernelRejected`]
-//!   - `403 {"refused":"usage-denied"|"stream-denied"}` -> [`MeteringError::KernelRejected`]
-//!   - `401`/`408`/`429`/`503` -> [`MeteringError::KernelUnavailable`] (buffered for replay)
+//!   - `403 {"refused":"usage-denied"|"stream-denied"|...}` -> [`MeteringError::KernelRejected`]
+//!   - `401 {"refused":"*-expired"|"*-early"}` -> [`MeteringError::KernelUnavailable`] (buffered)
+//!   - Any other `401` refusal -> [`MeteringError::AuthConfigError`] (buffered + operator metric & readiness degraded)
+//!   - Every other unrecognized `400` (`node-call-unknown`, `journal-stale`, etc.), `3xx`, `404`, `408`, `413`, `429`, `5xx` -> [`MeteringError::KernelUnavailable`] (never drops a completed hour on an unknown answer)
 //! - No `/v1/stream-tasks` endpoint exists in `nexus_v2#138`; task-lookup filtering is strictly
 //!   optional and defaults to booking all host pod/PVC/own-pool-node usage kinds under
 //!   `betrieb/<stream>`.
@@ -22,20 +24,18 @@
 
 use core::future::Future;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use workspace_model::domain::StreamName;
-use workspace_model::error::ErrorClass;
 use workspace_model::quantities::{is_factory_name, is_usage_kind_name};
 
 use crate::gate::mtls::ReloadingSpiffeClientConfig;
 use crate::kernel_transport::{
     BearerTokenSource, HttpKernelTransport, KernelErrorEnvelope, KernelTransport,
     KernelTransportConfig, KernelTransportError, KernelWireRequest, MAX_CANONICAL_INT,
-    classify_kernel_refusal, parse_kernel_error_envelope, sanitize_wire_snippet,
+    parse_kernel_error_envelope,
 };
 use crate::metering::MeteringError;
 use crate::metering::buffer::{UtcHourBucket, parse_idempotency_key};
@@ -139,10 +139,11 @@ impl UsageAppendRequest {
             }
         }
 
+        let factory = factory.into();
         let req = Self {
-            factory: factory.into(),
+            key: bucket.idempotency_key(&factory, &stream),
+            factory,
             task: stream.standing_task(),
-            key: bucket.idempotency_key(&stream),
             stream,
             from,
             to,
@@ -152,7 +153,7 @@ impl UsageAppendRequest {
         Ok(req)
     }
 
-    /// Deterministic idempotency key `host-usage/<stream>/<YYYY-MM-DDTHH>Z`.
+    /// Deterministic idempotency key `host-usage/<factory>/<stream>/<YYYY-MM-DDTHH>Z`.
     #[must_use]
     pub fn idempotency_key(&self) -> &str {
         &self.key
@@ -168,7 +169,7 @@ impl UsageAppendRequest {
     /// - `factory` is a valid non-empty Factory DNS label (`1..=30` chars),
     /// - `stream` is a valid Stream name (`1..=35` RFC 1035 label),
     /// - `task` equals exact `betrieb/<stream>`,
-    /// - `key` parses as canonical `host-usage/<stream>/<YYYY-MM-DDTHH>Z` matching `stream`,
+    /// - `key` parses as canonical `host-usage/<factory>/<stream>/<YYYY-MM-DDTHH>Z` matching `factory` and `stream`,
     /// - `from <= to <= MAX_CANONICAL_INT` and matches `[bucket.start_ms, bucket.end_ms]`,
     /// - `used` is non-empty, contains only valid declared usage kind names, and every quantity
     ///   is in `1..=MAX_CANONICAL_INT`.
@@ -192,11 +193,17 @@ impl UsageAppendRequest {
                 reason: "must equal `betrieb/<stream>`",
             });
         }
-        let (key_stream, key_bucket) =
+        let (key_factory, key_stream, key_bucket) =
             parse_idempotency_key(&self.key).map_err(|_| MeteringError::InvalidRequest {
                 field: "key",
-                reason: "must use deterministic format `host-usage/<stream>/<YYYY-MM-DDTHH>Z`",
+                reason: "must use deterministic format `host-usage/<factory>/<stream>/<YYYY-MM-DDTHH>Z`",
             })?;
+        if key_factory != self.factory {
+            return Err(MeteringError::InvalidRequest {
+                field: "key",
+                reason: "key factory segment does not match request factory",
+            });
+        }
         if key_stream != self.stream {
             return Err(MeteringError::InvalidRequest {
                 field: "key",
@@ -368,20 +375,18 @@ impl HttpKernelMeteringClient {
         Ok(Self { transport })
     }
 
-    /// Constructs an explicit opt-in pre-`N51a` / test [`HttpKernelMeteringClient`] sending
-    /// `Authorization: Bearer <jwt>` with zero TLS client certificate.
+    /// Constructs an explicit opt-in loopback-only pre-`N51a` / test [`HttpKernelMeteringClient`]
+    /// sending `Authorization: Bearer <jwt>` over numeric loopback `http://127.0.0.1` / `http://[::1]`.
     pub fn new_bearer_http(
         base_url: &str,
         token_source: BearerTokenSource,
-        ca_bundle_path: Option<&Path>,
         timeout: Duration,
     ) -> Result<Self, MeteringError> {
         validate_http_timeout(timeout)?;
-        let transport =
-            HttpKernelTransport::bearer_http(base_url, token_source, ca_bundle_path, timeout)
-                .map_err(map_config_transport_err)?
-                .with_max_response_bytes(MAX_KERNEL_METERING_RESPONSE_BYTES)
-                .map_err(map_config_transport_err)?;
+        let transport = HttpKernelTransport::bearer_http(base_url, token_source, None, timeout)
+            .map_err(map_config_transport_err)?
+            .with_max_response_bytes(MAX_KERNEL_METERING_RESPONSE_BYTES)
+            .map_err(map_config_transport_err)?;
         Ok(Self { transport })
     }
 
@@ -447,46 +452,60 @@ impl KernelMeteringClient for HttpKernelMeteringClient {
     }
 }
 
+/// Returns `true` when an HTTP 401 refusal code reflects transient clock skew or credential
+/// rotation (`*-expired` / `*-early`) rather than a persistent credential configuration mismatch.
+fn is_transient_auth_refusal(refused: &str) -> bool {
+    refused.ends_with("-expired") || refused.ends_with("-early")
+}
+
 fn classify_usage_append_error(status: u16, body: &[u8], request_key: &str) -> MeteringError {
     match parse_kernel_error_envelope(status, body) {
-        KernelErrorEnvelope::Failure { code, class } => {
+        KernelErrorEnvelope::Failure { code, .. } => {
             if code == "journal-key-conflict-digest" {
                 return MeteringError::IdempotencyConflict {
                     idempotency_key: request_key.to_owned(),
                     detail: code,
                 };
             }
-            if class == "unavailable"
-                || matches!(status, 408 | 429)
-                || (500..=599).contains(&status)
+            // Drop the hour ONLY on explicit payload contract rejections (`usage-kind-unknown`,
+            // `node-request-invalid`). Keep every other 400 (including `node-call-unknown` before
+            // `#138` merges and `journal-stale`) and all 408/413/503 responses buffered!
+            if status == 400
+                && matches!(code.as_str(), "usage-kind-unknown" | "node-request-invalid")
             {
-                return MeteringError::KernelUnavailable {
+                return MeteringError::KernelRejected {
                     operation: "usage_append",
-                    status_code: Some(status),
+                    status_code: status,
+                    reason: code,
                 };
             }
-            MeteringError::KernelRejected {
+            MeteringError::KernelUnavailable {
                 operation: "usage_append",
-                status_code: status,
-                reason: code,
+                status_code: Some(status),
             }
         }
         KernelErrorEnvelope::Refused { refused } => {
-            // Every HTTP 401 refusal (including trust-bundle lag `workload-chain` or SVID/token
-            // rotation) is a caller-authentication failure rather than a payload error: keep the
-            // completed UTC hour buffered for retry so billing data is never dropped. Only 403
-            // (`usage-denied`, `stream-denied`) rejects permanently.
-            if status == 401 || classify_kernel_refusal(status, &refused) == ErrorClass::Unavailable
-            {
+            if status == 403 {
+                return MeteringError::KernelRejected {
+                    operation: "usage_append",
+                    status_code: status,
+                    reason: refused,
+                };
+            }
+            // Every HTTP 401 keeps the completed UTC hour buffered so billing data is never
+            // dropped. Transient `*-expired`/`*-early` codes stay `KernelUnavailable`; every other
+            // `401` refusal (e.g. `token-audience`, `workload-chain`, `caller-both`) surfaces an
+            // operator-visible `AuthConfigError` (Prometheus metric + `/readyz` 503).
+            if is_transient_auth_refusal(&refused) {
                 MeteringError::KernelUnavailable {
                     operation: "usage_append",
                     status_code: Some(status),
                 }
             } else {
-                MeteringError::KernelRejected {
+                MeteringError::AuthConfigError {
                     operation: "usage_append",
                     status_code: status,
-                    reason: refused,
+                    refused,
                 }
             }
         }
@@ -501,20 +520,22 @@ fn classify_usage_append_error(status: u16, body: &[u8], request_key: &str) -> M
                     },
                 };
             }
-            if matches!(status, 401 | 408 | 429) || (500..=599).contains(&status) {
-                return MeteringError::KernelUnavailable {
+            if status == 401 {
+                return MeteringError::AuthConfigError {
                     operation: "usage_append",
-                    status_code: Some(status),
+                    status_code: status,
+                    refused: if snippet.is_empty() {
+                        "http-401-opaque".to_owned()
+                    } else {
+                        snippet
+                    },
                 };
             }
-            MeteringError::KernelRejected {
+            // Never drop a completed UTC hour on an unrecognized answer (3xx redirects such as 307,
+            // proxy 404, 408, 413, 429, 5xx, or opaque 400): keep buffered for retry.
+            MeteringError::KernelUnavailable {
                 operation: "usage_append",
-                status_code: status,
-                reason: if snippet.is_empty() {
-                    sanitize_wire_snippet("empty response")
-                } else {
-                    snippet
-                },
+                status_code: Some(status),
             }
         }
     }
@@ -554,11 +575,8 @@ fn map_runtime_transport_err(err: KernelTransportError) -> MeteringError {
             reason: "usage-append request body exceeds 1 MiB kernel BODY_MAX",
         },
         KernelTransportError::ResponseTooLarge { .. }
-        | KernelTransportError::MalformedResponse { .. } => MeteringError::KernelInvalidResponse {
-            operation: "usage_append",
-            reason: "malformed or oversized kernel HTTP response",
-        },
-        KernelTransportError::Mtls(_)
+        | KernelTransportError::MalformedResponse { .. }
+        | KernelTransportError::Mtls(_)
         | KernelTransportError::BearerTokenUnavailable { .. }
         | KernelTransportError::ConnectFailed
         | KernelTransportError::TlsHandshakeFailed
@@ -1163,7 +1181,7 @@ mod tests {
         let valid =
             UsageAppendRequest::new("acme", stream.clone(), bucket, valid_entries.clone()).unwrap();
         assert_eq!(valid.task, "betrieb/kern");
-        assert_eq!(valid.key, "host-usage/kern/2026-11-23T14Z");
+        assert_eq!(valid.key, "host-usage/acme/kern/2026-11-23T14Z");
         assert_eq!(
             valid.from,
             u64::try_from(bucket.start_unix_secs()).unwrap() * 1000
@@ -1247,8 +1265,8 @@ mod tests {
     }
 
     #[test]
-    fn classifies_wire_138_conflict_refusal_and_unavailable_errors() {
-        let key = "host-usage/kern/2026-11-23T14Z";
+    fn classifies_wire_138_conflict_refusal_auth_config_and_unknown_buffered_errors() {
+        let key = "host-usage/acme/kern/2026-11-23T14Z";
         let conflict = classify_usage_append_error(
             400,
             br#"{"code":"journal-key-conflict-digest","class":"invalid"}"#,
@@ -1262,20 +1280,18 @@ mod tests {
             }
         );
 
-        let unknown_kind = classify_usage_append_error(
-            400,
-            br#"{"code":"usage-kind-unknown","class":"invalid"}"#,
-            key,
-        );
-        assert_eq!(
-            unknown_kind,
-            MeteringError::KernelRejected {
-                operation: "usage_append",
-                status_code: 400,
-                reason: "usage-kind-unknown".to_owned(),
-            }
-        );
-
+        // ONLY `usage-kind-unknown`, `node-request-invalid`, and 403 refusals reject permanently.
+        for permanent_code in ["usage-kind-unknown", "node-request-invalid"] {
+            let body = format!(r#"{{"code":"{permanent_code}","class":"invalid"}}"#);
+            assert_eq!(
+                classify_usage_append_error(400, body.as_bytes(), key),
+                MeteringError::KernelRejected {
+                    operation: "usage_append",
+                    status_code: 400,
+                    reason: permanent_code.to_owned(),
+                }
+            );
+        }
         let denied = classify_usage_append_error(403, br#"{"refused":"usage-denied"}"#, key);
         assert_eq!(
             denied,
@@ -1286,18 +1302,75 @@ mod tests {
             }
         );
 
-        let unavail = classify_usage_append_error(
-            503,
-            br#"{"code":"journal-unavailable","class":"unavailable"}"#,
-            key,
-        );
-        assert_eq!(
-            unavail,
-            MeteringError::KernelUnavailable {
-                operation: "usage_append",
-                status_code: Some(503),
-            }
-        );
+        // Unrecognized 400 codes (`node-call-unknown` against 9bc016e, `journal-stale`, etc.),
+        // redirects (`307`), proxy `404`, and `503` MUST remain buffered as `KernelUnavailable`.
+        for (status, body) in [
+            (
+                400_u16,
+                br#"{"code":"node-call-unknown","class":"invalid"}"#.as_slice(),
+            ),
+            (
+                400_u16,
+                br#"{"code":"journal-stale","class":"invalid"}"#.as_slice(),
+            ),
+            (
+                400_u16,
+                br#"{"code":"future-error-code","class":"invalid"}"#.as_slice(),
+            ),
+            (404_u16, br#"Not Found"#.as_slice()),
+            (307_u16, br#"Temporary Redirect"#.as_slice()),
+            (
+                503_u16,
+                br#"{"code":"journal-unavailable","class":"unavailable"}"#.as_slice(),
+            ),
+        ] {
+            assert_eq!(
+                classify_usage_append_error(status, body, key),
+                MeteringError::KernelUnavailable {
+                    operation: "usage_append",
+                    status_code: Some(status),
+                },
+                "HTTP {status} must stay buffered as KernelUnavailable"
+            );
+        }
+
+        // Transient 401 rotation/clock-skew codes (`*-expired`, `*-early`) stay `KernelUnavailable`.
+        for transient in [
+            "token-expired",
+            "token-early",
+            "workload-expired",
+            "workload-early",
+            "cert-expired",
+            "cert-early",
+        ] {
+            let body = format!(r#"{{"refused":"{transient}"}}"#);
+            assert_eq!(
+                classify_usage_append_error(401, body.as_bytes(), key),
+                MeteringError::KernelUnavailable {
+                    operation: "usage_append",
+                    status_code: Some(401),
+                }
+            );
+        }
+
+        // Persistent 401 credential/configuration codes surface `AuthConfigError` (buffered + readiness/metric).
+        for config_code in [
+            "token-audience",
+            "token-missing",
+            "workload-chain",
+            "workload-id",
+            "caller-both",
+        ] {
+            let body = format!(r#"{{"refused":"{config_code}"}}"#);
+            assert_eq!(
+                classify_usage_append_error(401, body.as_bytes(), key),
+                MeteringError::AuthConfigError {
+                    operation: "usage_append",
+                    status_code: 401,
+                    refused: config_code.to_owned(),
+                }
+            );
+        }
     }
 
     #[test]
