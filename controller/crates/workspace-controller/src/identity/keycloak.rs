@@ -842,10 +842,9 @@ fn desired_idp_config(stream: &StreamName, issuer: &StreamSaIssuer) -> [(&'stati
         // Pinned so a drifted skew cannot stretch the assertion's activity window.
         ("allowedClockSkew", "0".to_owned()),
         ("supportsClientAssertions", "true".to_owned()),
-        // shortcut: a replayed assertion is refused, so a workload presents each projected token
-        // once; revisit with the host proof if kubelet's refresh (80 % of 600 s) outlives the
-        // 300 s access token of the realm default.
-        ("supportsClientAssertionReuse", "false".to_owned()),
+        // A projected token lives at least 600 s and stays the same for 480 s, so it is presented
+        // again on every access-token refresh and restart; its age bounds the reuse (SPEC.md §5.7).
+        ("supportsClientAssertionReuse", "true".to_owned()),
         (
             "fedClientAssertionMaxExp",
             CLIENT_ASSERTION_MAX_AGE_SECS.to_owned(),

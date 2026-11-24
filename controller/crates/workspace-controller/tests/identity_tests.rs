@@ -7,8 +7,8 @@
 //! `keycloak_live_*` test at the end of this file) with cryptographic 2048-bit RS256
 //! (SHA-256 + RSA PKCS#1 v1.5) JWT verification, proving:
 //! 1. Controller authenticates via RFC 7523 projected SA JWT (zero `client_secret`) and Stream A's
-//!    virtual SA JWT is accepted for Stream A's client (rejecting a wrong `aud`, an expired or
-//!    replayed assertion, and one issued more than 600 s ago).
+//!    virtual SA JWT is accepted for Stream A's client, again within its 600 s age (rejecting a
+//!    wrong or second `aud`, another subject, an expired assertion and one older than 600 s).
 //! 2. Cross-Stream isolation (`W16`): Stream A's JWT is refused when asserting as Stream B's client.
 //! 3. Planted global-issuer fault is caught by the cross-Stream isolation check.
 //! 4. Key rotation updates static JWKS (dual-key overlap -> old key retired) and unchanged JWKS is
@@ -628,8 +628,8 @@ fn unix_now_secs() -> u64 {
 // workload assertion selects the identity provider by its `iss`, then the client by
 // (`jwt.credential.issuer` = provider alias, `jwt.credential.sub` = assertion `sub`); a `client_id`
 // form parameter naming another client, a wrong or second audience, an inactive or too old
-// assertion and a replayed `jti` are refused with `400`, an unknown issuer, subject or key with
-// `401`. Confidential clients carry a generated `secret` on every GET.
+// assertion and, where the provider refuses reuse, a replayed `jti` are refused with `400`, an
+// unknown issuer, subject or key with `401`. Confidential clients carry a generated `secret` on every GET.
 
 #[derive(Debug, Clone, Default)]
 struct MockKeycloakMetrics {
@@ -1654,6 +1654,14 @@ fn make_controller_sa_jwt(key: &TestRsaKeypair, issuer: &str, audience: &str, jt
     }))
 }
 
+/// Keycloak's `error_description` in a token-endpoint error body.
+fn error_description(body: &str) -> String {
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| v["error_description"].as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
 /// Signs a virtual service-account token of the Stream's workload subject with a fresh `jti`.
 fn make_workload_sa_jwt(
     key: &TestRsaKeypair,
@@ -1688,7 +1696,7 @@ impl AssertionTarget for MockKeycloakServer {
 }
 
 /// Own-Stream assertions are accepted and each Stream's assertion is refused for the other
-/// Stream's client (`W16`); every presentation mints a fresh assertion, since a replay is refused.
+/// Stream's client (`W16`).
 async fn assert_cross_stream_isolation(
     target: &impl AssertionTarget,
     stream_a_client_id: &str,
@@ -1803,23 +1811,6 @@ async fn rfc7523_auth_own_stream_accepted_and_cross_stream_refused() {
     .await
     .unwrap();
 
-    // A replayed assertion is refused.
-    let once = mint_a();
-    assert_eq!(
-        server
-            .present_workload_assertion("stream-stream-a", &once)
-            .await
-            .0,
-        200
-    );
-    assert_eq!(
-        server
-            .present_workload_assertion("stream-stream-a", &once)
-            .await
-            .0,
-        400
-    );
-
     // Forged issuer signed by Stream A's key against Stream B's client is refused.
     let forged_iss_jwt =
         make_workload_sa_jwt(&key_a, &stream_b, entry_domain, &server.realm_issuer());
@@ -1831,55 +1822,83 @@ async fn rfc7523_auth_own_stream_accepted_and_cross_stream_refused() {
         401
     );
 
-    // Contract claim checks (M2): wrong `aud` (also the token endpoint), an assertion issued more
-    // than 600 s ago, and an expired one are all refused!
-    for wrong_aud in [
-        "https://wrong-audience.example.org/token".to_owned(),
-        server.token_endpoint(),
-    ] {
-        let wrong_aud_jwt = make_workload_sa_jwt(&key_a, &stream_a, entry_domain, &wrong_aud);
-        assert_eq!(
-            server
-                .present_workload_assertion("stream-stream-a", &wrong_aud_jwt)
-                .await
-                .0,
-            400
-        );
-    }
-
+    // An assertion may be presented again within its 600 s age, since kubelet hands out the same
+    // projected token for 480 s; one issued 400 s ago is still accepted (Keycloak's default is 300 s).
     let now = unix_now_secs();
     let iss_a = StreamSaIssuer::for_stream(&stream_a, entry_domain).unwrap();
-    let too_old_jwt = key_a.sign_rs256_jwt(&json!({
-        "iss": iss_a.as_str(),
-        "sub": STREAM_WORKLOAD_SUBJECT,
-        "aud": server.realm_issuer(),
-        "jti": "too-old-jti-0001",
-        "iat": now - 700, // issued before the 600 s assertion lifetime, not yet expired
-        "exp": now + 100,
-    }));
-    assert_eq!(
-        server
-            .present_workload_assertion("stream-stream-a", &too_old_jwt)
-            .await
-            .0,
-        400
-    );
+    let aud = json!(server.realm_issuer());
+    let signed = |iat: u64, exp: u64, aud: Value, sub: &str| {
+        key_a.sign_rs256_jwt(&json!({
+            "iss": iss_a.as_str(), "sub": sub, "aud": aud,
+            "jti": format!("claims-a-{iat}-{exp}"), "iat": iat, "exp": exp,
+        }))
+    };
+    let sub = STREAM_WORKLOAD_SUBJECT;
+    for jwt in [mint_a(), signed(now - 400, now + 200, aud.clone(), sub)] {
+        for _ in 0..2 {
+            let (status, body) = server
+                .present_workload_assertion("stream-stream-a", &jwt)
+                .await;
+            assert_eq!(status, 200, "{body}");
+        }
+    }
 
-    let expired_jwt = key_a.sign_rs256_jwt(&json!({
-        "iss": iss_a.as_str(),
-        "sub": STREAM_WORKLOAD_SUBJECT,
-        "aud": server.realm_issuer(),
-        "jti": "expired-jti-0001",
-        "iat": now - 700,
-        "exp": now - 100,
-    }));
-    assert_eq!(
-        server
-            .present_workload_assertion("stream-stream-a", &expired_jwt)
-            .await
-            .0,
-        400
-    );
+    // Contract claim checks (M2): each refusal hits exactly one cause and Keycloak's reason for it.
+    let other_aud = json!("https://wrong-audience.example.org/token");
+    let two_aud = json!([server.realm_issuer(), "https://git.example.org"]);
+    let refusals = [
+        (
+            "wrong audience",
+            signed(now, now + 600, other_aud, sub),
+            400,
+            "Invalid token audience",
+        ),
+        (
+            "token endpoint as audience",
+            signed(now, now + 600, json!(server.token_endpoint()), sub),
+            400,
+            "Invalid token audience",
+        ),
+        (
+            "second audience",
+            signed(now, now + 600, two_aud, sub),
+            400,
+            "Multiple audiences not allowed",
+        ),
+        (
+            "issued more than 600 s ago",
+            signed(now - 700, now + 100, aud.clone(), sub),
+            400,
+            "Token was issued too far in the past to be used now",
+        ),
+        (
+            "expired within its age",
+            signed(now - 200, now - 10, aud.clone(), sub),
+            400,
+            "Token is not active",
+        ),
+        (
+            "another subject",
+            signed(
+                now,
+                now + 600,
+                aud.clone(),
+                "system:serviceaccount:default:other",
+            ),
+            401,
+            "Invalid client or Invalid client credentials",
+        ),
+    ];
+    for (case, jwt, status, reason) in refusals {
+        let (got, body) = server
+            .present_workload_assertion("stream-stream-a", &jwt)
+            .await;
+        assert_eq!(
+            (got, error_description(&body).as_str()),
+            (status, reason),
+            "{case}"
+        );
+    }
 
     let m = server.metrics();
     assert_eq!(m.token_exchanges, 1);
@@ -3457,64 +3476,68 @@ async fn keycloak_live_registers_rotates_removes_and_refuses_foreign_assertions(
         .await;
     assert_eq!(status, 401);
 
-    // Negative cases: replay, expiry, age, audience, subject, and the generated secret.
-    let once = mint_a();
-    assert_eq!(kc.present_assertion("stream-alpha", &once).await.0, 200);
-    let (status, body) = kc.present_assertion("stream-alpha", &once).await;
-    assert_eq!(
-        (status, body["error_description"].as_str()),
-        (400, Some("Token reuse detected"))
-    );
+    // Reuse within the 600 s age: the same token twice, also one issued 400 s ago, beyond
+    // Keycloak's default age of 300 s for an `oidc` provider.
     let now = unix_now_secs();
-    let signed = |claims: Value| key_a1.sign_rs256_jwt(&claims);
+    let sub = STREAM_WORKLOAD_SUBJECT;
+    let signed = |iat: u64, exp: u64, aud: Value, sub: &str| {
+        key_a1.sign_rs256_jwt(&json!({
+            "iss": alpha_issuer.as_str(), "sub": sub, "aud": aud,
+            "jti": format!("live-{iat}-{exp}"), "iat": iat, "exp": exp,
+        }))
+    };
+    let aud = json!(realm_issuer);
+    for jwt in [mint_a(), signed(now - 400, now + 200, aud.clone(), sub)] {
+        for _ in 0..2 {
+            let (status, body) = kc.present_assertion("stream-alpha", &jwt).await;
+            assert_eq!(status, 200, "{body}");
+        }
+    }
+
+    // Negative cases: each hits exactly one cause and asserts Keycloak's reason for it.
+    let token_endpoint = json!(format!("{realm_issuer}/protocol/openid-connect/token"));
+    let two_aud = json!([realm_issuer, "https://other.example.org"]);
+    let other_sub = "system:serviceaccount:default:other";
     let refused = [
         (
-            "expired",
-            signed(
-                json!({"iss": alpha_issuer.as_str(), "sub": STREAM_WORKLOAD_SUBJECT,
-                "aud": realm_issuer, "jti": "live-expired-1", "iat": now - 700, "exp": now - 100}),
-            ),
+            "expired within its age",
+            signed(now - 200, now - 10, aud.clone(), sub),
             400,
+            "Token is not active",
         ),
         (
             "issued more than 600 s ago",
-            signed(
-                json!({"iss": alpha_issuer.as_str(), "sub": STREAM_WORKLOAD_SUBJECT,
-                "aud": realm_issuer, "jti": "live-old-1", "iat": now - 700, "exp": now + 100}),
-            ),
+            signed(now - 700, now + 100, aud.clone(), sub),
             400,
+            "Token was issued too far in the past to be used now",
         ),
         (
             "token endpoint as audience",
-            make_workload_sa_jwt(
-                &key_a1,
-                &alpha,
-                entry_domain,
-                &format!("{realm_issuer}/protocol/openid-connect/token"),
-            ),
+            signed(now, now + 600, token_endpoint, sub),
             400,
+            "Invalid token audience",
         ),
         (
             "second audience",
-            signed(
-                json!({"iss": alpha_issuer.as_str(), "sub": STREAM_WORKLOAD_SUBJECT,
-                "aud": [realm_issuer, "https://other.example.org"], "jti": "live-aud-2",
-                "iat": now, "exp": now + 600}),
-            ),
+            signed(now, now + 600, two_aud, sub),
             400,
+            "Multiple audiences not allowed",
         ),
         (
             "another subject",
-            signed(json!({"iss": alpha_issuer.as_str(),
-                "sub": "system:serviceaccount:default:other", "aud": realm_issuer,
-                "jti": "live-sub-1", "iat": now, "exp": now + 600})),
+            signed(now, now + 600, aud.clone(), other_sub),
             401,
+            "Invalid client or Invalid client credentials",
         ),
     ];
-    for (case, jwt, expected) in refused {
-        let (status, body) = kc.present_assertion("stream-alpha", &jwt).await;
-        println!("refused ({case}): {status} {body}");
-        assert_eq!(status, expected, "{case}: {body}");
+    for (case, jwt, status, reason) in refused {
+        let (got, body) = kc.present_assertion("stream-alpha", &jwt).await;
+        println!("refused ({case}): {got} {body}");
+        assert_eq!(
+            (got, body["error_description"].as_str()),
+            (status, Some(reason)),
+            "{case}"
+        );
     }
     let admin = kc.master_token().await;
     let (_, clients) = kc
