@@ -410,6 +410,19 @@ def _expected_network_policy_specs(
     cilium_dns_match = {"k8s:io.kubernetes.pod.namespace": inst["host"]["dns"]["namespace"]}
     for k, v in sorted(inst["host"]["dns"]["podSelector"].items()):
         cilium_dns_match[f"k8s:{k}"] = v
+    clean_identity_host = identity_host.rstrip(".").lower()
+    expected_cp_dns_names = list(
+        dict.fromkeys(
+            candidate
+            for candidate in (
+                clean_identity_host,
+                f"{clean_identity_host}.stream-{name}.svc.cluster.local",
+                f"{clean_identity_host}.svc.cluster.local",
+                f"{clean_identity_host}.cluster.local",
+            )
+            if len(candidate) <= 253
+        )
+    )
     cilium_egress: list[dict[str, Any]] = [
         {
             "toEndpoints": [{"matchLabels": cilium_dns_match}],
@@ -419,7 +432,7 @@ def _expected_network_policy_specs(
                         {"port": str(inst["host"]["dns"]["port"]), "protocol": "UDP"},
                         {"port": str(inst["host"]["dns"]["port"]), "protocol": "TCP"},
                     ],
-                    "rules": {"dns": [{"matchName": identity_host}]},
+                    "rules": {"dns": [{"matchName": h} for h in expected_cp_dns_names]},
                 }
             ],
         }
@@ -1984,6 +1997,40 @@ class BoundaryAndVClusterValuesTests(unittest.TestCase):
             v_v = audit_rendered_vcluster_values(mutated_v, nw_inst, lp_stream, self.compliance)
             self.assertTrue(any("U7_" in m or "W32_" in m for m in v_v), v_v)
 
+        with self.subTest(fault="inject wildcard matchPattern or extra matchName into allow-control-plane-cni-egress (U8)"):
+            mutated_wc = copy.deepcopy(lp_b_docs)
+            cnp_wc = next(
+                d
+                for d in mutated_wc
+                if d.get("kind") == "CiliumNetworkPolicy"
+                and d.get("metadata", {}).get("name") == "allow-control-plane-cni-egress"
+            )
+            cnp_wc["spec"]["egress"][0]["toPorts"][0]["rules"]["dns"].append({"matchPattern": "*"})
+            v_wc = audit_boundary_manifests(mutated_wc, nw_inst, lp_stream, self.compliance)
+            self.assertTrue(any("CILIUM_SPEC_MISMATCH allow-control-plane-cni-egress" in m for m in v_wc), v_wc)
+
+            mutated_ex = copy.deepcopy(lp_b_docs)
+            cnp_ex = next(
+                d
+                for d in mutated_ex
+                if d.get("kind") == "CiliumNetworkPolicy"
+                and d.get("metadata", {}).get("name") == "allow-control-plane-cni-egress"
+            )
+            cnp_ex["spec"]["egress"][0]["toPorts"][0]["rules"]["dns"].append({"matchName": "exfil.attacker.example"})
+            v_ex = audit_boundary_manifests(mutated_ex, nw_inst, lp_stream, self.compliance)
+            self.assertTrue(any("CILIUM_SPEC_MISMATCH allow-control-plane-cni-egress" in m for m in v_ex), v_ex)
+
+            mutated_ep = copy.deepcopy(lp_b_docs)
+            cnp_ep = next(
+                d
+                for d in mutated_ep
+                if d.get("kind") == "CiliumNetworkPolicy"
+                and d.get("metadata", {}).get("name") == "allow-control-plane-cni-egress"
+            )
+            cnp_ep["spec"]["endpointSelector"] = {}
+            v_ep = audit_boundary_manifests(mutated_ep, nw_inst, lp_stream, self.compliance)
+            self.assertTrue(any("CILIUM_SPEC_MISMATCH allow-control-plane-cni-egress" in m for m in v_ep), v_ep)
+
     def test_standalone_fixture_without_core_renders_cleanly_and_fails_closed_when_uses_kernel_true(self) -> None:
         sa_inst_path = FIXTURES_DIR / "standalone" / "installation.yaml"
         sa_inst = yaml.safe_load(sa_inst_path.read_text(encoding="utf-8"))
@@ -2042,6 +2089,101 @@ class BoundaryAndVClusterValuesTests(unittest.TestCase):
                     with self.subTest(bad_core=bad_label, chart=chart_label):
                         with self.assertRaises(AssertionError):
                             fn([bad_inst_file, ok_stream_path])
+
+    def test_cilium_v1_20_5_control_plane_dns_ndots5_exact_matchname_and_u8_denial(self) -> None:
+        ctrl_tests = _load_module(
+            "nexus_test_installation_controller_cilium",
+            REPO_ROOT / "charts" / "tests" / "test_installation_controller.py",
+        )
+        base_inst = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "installation.yaml").read_text(encoding="utf-8"))
+        base_stream = yaml.safe_load(
+            (FIXTURES_DIR / "nordwerk" / "streams" / "lagerplanung.yaml").read_text(encoding="utf-8")
+        )
+        stream_ns = f"stream-{base_stream['stream']['name']}"
+
+        in_cluster_inst = copy.deepcopy(base_inst)
+        in_cluster_inst["installation"]["identity"]["issuer"] = (
+            "https://keycloak.zentrale.svc.cluster.local:8443/realms/factory"
+        )
+
+        # Near-253-char hostnames test Cilium MaxFQDNLength=255 / RFC 1035 <=253 guard on search expansions:
+        #   - stream-lagerplanung.svc.cluster.local adds 38 chars (".stream-lagerplanung.svc.cluster.local")
+        #   - svc.cluster.local adds 18 chars (".svc.cluster.local")
+        #   - cluster.local adds 14 chars (".cluster.local")
+        long_host = f"{'a' * 60}.{'b' * 60}.{'c' * 60}.example.org"  # 194 chars -> all 4 fit (232 <= 253)
+        mid_long_host = f"{'a' * 60}.{'b' * 60}.{'c' * 60}.{'d' * 40}.example.org"  # 235 chars -> 3 fit (253 <= 253)
+        very_long_host = f"{'a' * 60}.{'b' * 60}.{'c' * 60}.{'d' * 41}.example.org"  # 236 chars -> 2 fit (250 <= 253)
+        max_long_host = f"{'a' * 60}.{'b' * 60}.{'c' * 60}.{'d' * 47}.example.org"  # 242 chars -> 1 fits (bare only)
+        long_inst = copy.deepcopy(base_inst)
+        long_inst["installation"]["identity"]["issuer"] = f"https://{long_host}/realms/factory"
+        mid_long_inst = copy.deepcopy(base_inst)
+        mid_long_inst["installation"]["identity"]["issuer"] = f"https://{mid_long_host}/realms/factory"
+        very_long_inst = copy.deepcopy(base_inst)
+        very_long_inst["installation"]["identity"]["issuer"] = f"https://{very_long_host}/realms/factory"
+        max_long_inst = copy.deepcopy(base_inst)
+        max_long_inst["installation"]["identity"]["issuer"] = f"https://{max_long_host}/realms/factory"
+
+        cases = (
+            ("external-issuer", base_inst, "id.nordwerk.example.org", 4),
+            ("in-cluster-svc-issuer", in_cluster_inst, "keycloak.zentrale.svc.cluster.local", 4),
+            ("long-issuer-all-4-fit", long_inst, long_host, 4),
+            ("mid-long-issuer-3-fit", mid_long_inst, mid_long_host, 3),
+            ("very-long-issuer-2-fit", very_long_inst, very_long_host, 2),
+            ("max-long-issuer-1-fits", max_long_inst, max_long_host, 1),
+        )
+        for label, inst_doc, expected_host, expected_count in cases:
+            with self.subTest(case=label):
+                _, docs, _, _ = self._render_from_dicts(inst_doc, base_stream)
+                cnp = next(
+                    d
+                    for d in docs
+                    if d.get("kind") == "CiliumNetworkPolicy"
+                    and d.get("metadata", {}).get("name") == "allow-control-plane-cni-egress"
+                )
+                dns_rules = [
+                    r
+                    for eg in cnp["spec"]["egress"]
+                    for tp in eg.get("toPorts", [])
+                    for r in tp.get("rules", {}).get("dns", [])
+                ]
+                self.assertEqual(len(dns_rules), expected_count, f"{label}: unexpected dns rules {dns_rules!r}")
+                for r in dns_rules:
+                    self.assertNotIn("matchPattern", r, f"{label}: control-plane CNP must never use matchPattern")
+                    ctrl_tests.cilium_validate_dns_rule(r)
+                    self.assertLessEqual(len(r["matchName"]), 253)
+
+                compiled = ctrl_tests.cilium_compile_dns_rules(dns_rules)
+                self.assertIsNotNone(compiled.search(f"{expected_host}."))
+                for suffix in (f"{stream_ns}.svc.cluster.local", "svc.cluster.local", "cluster.local"):
+                    expanded = f"{expected_host}.{suffix}"
+                    if len(expanded) <= 253:
+                        self.assertIsNotNone(compiled.search(f"{expanded}."))
+                    else:
+                        self.assertIsNone(compiled.search(f"{expanded}."))
+
+                for forbidden in (
+                    "example.org.",
+                    "attacker.com.",
+                    "svc.attacker.com.",
+                    "cluster.local.attacker.com.",
+                    f"sub.{expected_host}.",
+                    "kubernetes.default.svc.cluster.local.",
+                    "vc-other.stream-other.svc.cluster.local.",
+                    f"example.org.{stream_ns}.svc.cluster.local.",
+                    f"{expected_host}.\n",
+                ):
+                    self.assertIsNone(
+                        compiled.search(forbidden),
+                        f"{label}: allow-control-plane-cni-egress MUST refuse {forbidden!r}",
+                    )
+
+        # Hostname exceeding 253 chars MUST fail closed in boundary.identityHost (Cilium MaxFQDNLength / RFC 1035).
+        overlong_inst = copy.deepcopy(base_inst)
+        overlong_host = f"{'a' * 60}.{'b' * 60}.{'c' * 60}.{'d' * 60}.example.org"  # 255 chars > 253
+        overlong_inst["installation"]["identity"]["issuer"] = f"https://{overlong_host}/realms/factory"
+        with self.assertRaises(AssertionError) as ctx:
+            self._render_from_dicts(overlong_inst, base_stream)
+        self.assertIn("1..=253 characters", str(ctx.exception))
 
 
 if __name__ == "__main__":

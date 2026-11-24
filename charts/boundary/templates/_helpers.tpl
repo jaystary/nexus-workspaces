@@ -216,14 +216,18 @@ app.kubernetes.io/managed-by: {{ .Release.Service | quote }}
 {{- index $parts 0 -}}
 {{- end -}}
 
-{{/* Extracts the hostname (without scheme, port, or path) from installation.identity.issuer. */}}
+{{/* Extracts the normalized lowercase hostname (without scheme, port, path, or trailing dot) from installation.identity.issuer. */}}
 {{- define "boundary.identityHost" -}}
 {{- $issuer := required "installation.identity.issuer is required" .Values.installation.identity.issuer -}}
 {{- $hostname := get (urlParse $issuer) "hostname" -}}
 {{- if not $hostname -}}
 {{- fail (printf "cannot extract hostname from installation.identity.issuer %q" $issuer) -}}
 {{- end -}}
-{{- $hostname -}}
+{{- $clean := trimSuffix "." (lower $hostname) -}}
+{{- if or (empty $clean) (gt (len $clean) 253) -}}
+{{- fail (printf "installation.identity.issuer hostname must be 1..=253 characters, got %q" $issuer) -}}
+{{- end -}}
+{{- $clean -}}
 {{- end -}}
 
 {{/* Sums two Kubernetes byte quantities (e.g., 5Gi + 20Gi -> 25Gi, 500Mi + 2Gi -> 2548Mi). */}}

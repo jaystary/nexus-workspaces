@@ -7,6 +7,15 @@
 {{- $release := include "boundary.releaseName" . -}}
 {{- $prefix := include "boundary.labelPrefix" . -}}
 {{- $identityHost := include "boundary.identityHost" . -}}
+{{- $cleanIdentityHost := trimSuffix "." (lower $identityHost) -}}
+{{- $cpDnsMatchNames := list $cleanIdentityHost -}}
+{{- range $suffix := list (printf "%s.svc.cluster.local" $ns) "svc.cluster.local" "cluster.local" -}}
+  {{- $expanded := printf "%s.%s" $cleanIdentityHost $suffix -}}
+  {{- if le (len $expanded) 253 -}}
+    {{- $cpDnsMatchNames = append $cpDnsMatchNames $expanded -}}
+  {{- end -}}
+{{- end -}}
+{{- $cpDnsMatchNames = uniq $cpDnsMatchNames -}}
 {{- $hasCore := eq (include "boundary.hasCore" .) "true" -}}
 {{- $isAdmin := eq $stream.access "admin" -}}
 {{- $apiServerEgress := required "installation.host.apiServerEgress is required" $inst.host.apiServerEgress -}}
@@ -445,9 +454,14 @@ spec:
               protocol: UDP
             - port: {{ $inst.host.dns.port | toString | quote }}
               protocol: TCP
+          # Exact literal matchName rules (zero wildcards) for identity.issuer and its three
+          # cluster-local ClusterFirst ndots:5 search-path expansions so Alpine/musl probes in
+          # vcluster-oss and Go OIDC discovery do not abort or retry on Cilium REFUSED (U8).
           rules:
             dns:
-              - matchName: {{ $identityHost | quote }}
+              {{- range $name := $cpDnsMatchNames }}
+              - matchName: {{ $name | quote }}
+              {{- end }}
     {{- if eq $apiServerEgress "cniEntity" }}
     - toEntities:
         - kube-apiserver

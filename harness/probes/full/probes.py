@@ -4124,20 +4124,116 @@ class LiveProbeBackend:
 
             if cilium_present:
                 try:
-                    cnp = self._kubectl_json(
-                        ["get", "ciliumnetworkpolicies.cilium.io", "allow-control-plane-cni-egress", "-n", ns]
+                    cnp_list = self._kubectl_json(
+                        ["get", "ciliumnetworkpolicies.cilium.io", "-n", ns]
                     )
-                    dns_rules = [
-                        r.get("matchName")
-                        for eg in ((cnp.get("spec") or {}).get("egress") or [])
-                        for tp in (eg.get("toPorts") or [])
-                        for r in ((tp.get("rules") or {}).get("dns") or [])
+                    cnp_items = [
+                        item
+                        for item in (cnp_list.get("items") or [])
+                        if isinstance(item, Mapping)
                     ]
-                    if dns_rules != [identity_host]:
+                    by_cnp_name = {
+                        str((item.get("metadata") or {}).get("name", "")): item
+                        for item in cnp_items
+                    }
+                    allowed_cnp_names = {"allow-control-plane-cni-egress"}
+                    if fixture.declaration.get("stream", {}).get("access") == "admin" and inst["host"].get("apiServerEgress") == "cniEntity":
+                        allowed_cnp_names.add("allow-snapshot-to-host-apiserver")
+                    rogue_cnps = sorted(set(by_cnp_name) - allowed_cnp_names)
+                    if rogue_cnps:
                         errors.append(
-                            f"{ns}/CiliumNetworkPolicy/allow-control-plane-cni-egress: dns matchName={dns_rules!r} "
-                            f"!= [{identity_host!r}]"
+                            f"{ns}: unexpected CiliumNetworkPolicy object(s) {rogue_cnps!r} "
+                            f"(allowed: {sorted(allowed_cnp_names)!r})"
                         )
+                    cnp = by_cnp_name.get("allow-control-plane-cni-egress")
+                    if cnp is None:
+                        errors.append(f"{ns}: missing CiliumNetworkPolicy/allow-control-plane-cni-egress")
+                    else:
+                        spec = cnp.get("spec") or {}
+                        ep_sel = spec.get("endpointSelector") or {}
+                        ep_labels = ep_sel.get("matchLabels") or {} if isinstance(ep_sel, Mapping) else {}
+                        ep_exprs = ep_sel.get("matchExpressions") or [] if isinstance(ep_sel, Mapping) else []
+                        has_cp_guard = any(
+                            isinstance(ex, Mapping)
+                            and ex.get("key") == "vcluster.loft.sh/managed-by"
+                            and ex.get("operator") == "DoesNotExist"
+                            for ex in ep_exprs
+                        )
+                        if (
+                            not isinstance(ep_sel, Mapping)
+                            or not ep_sel
+                            or ep_labels.get("app") != "vcluster"
+                            or ep_labels.get("release") != fixture.release_name
+                            or not has_cp_guard
+                        ):
+                            errors.append(
+                                f"{ns}/CiliumNetworkPolicy/allow-control-plane-cni-egress: "
+                                f"broad/invalid endpointSelector={ep_sel!r}"
+                            )
+                        raw_dns_rules = [
+                            r
+                            for eg in (spec.get("egress") or [])
+                            for tp in (eg.get("toPorts") or [])
+                            for r in ((tp.get("rules") or {}).get("dns") or [])
+                        ]
+                        clean_id_host = identity_host.rstrip(".").lower()
+                        expected_dns_rules = list(
+                            dict.fromkeys(
+                                candidate
+                                for candidate in (
+                                    clean_id_host,
+                                    f"{clean_id_host}.{ns}.svc.cluster.local",
+                                    f"{clean_id_host}.svc.cluster.local",
+                                    f"{clean_id_host}.cluster.local",
+                                )
+                                if len(candidate) <= 253
+                            )
+                        )
+                        has_pattern = any(isinstance(r, Mapping) and "matchPattern" in r for r in raw_dns_rules)
+                        dns_rules = [
+                            r.get("matchName") if isinstance(r, Mapping) else None
+                            for r in raw_dns_rules
+                        ]
+                        if has_pattern or dns_rules != expected_dns_rules:
+                            errors.append(
+                                f"{ns}/CiliumNetworkPolicy/allow-control-plane-cni-egress: dns matchName={dns_rules!r} "
+                                f"(hasPattern={has_pattern}) != {expected_dns_rules!r}"
+                            )
+                        for eg in spec.get("egress") or []:
+                            if not isinstance(eg, Mapping):
+                                continue
+                            bad_entities = [ent for ent in (eg.get("toEntities") or []) if ent != "kube-apiserver"]
+                            if bad_entities:
+                                errors.append(
+                                    f"{ns}/CiliumNetworkPolicy/allow-control-plane-cni-egress: "
+                                    f"forbidden toEntities={bad_entities!r}"
+                                )
+                            if eg.get("toCIDR") or eg.get("toCIDRSet") or eg.get("toFQDNs"):
+                                errors.append(
+                                    f"{ns}/CiliumNetworkPolicy/allow-control-plane-cni-egress: "
+                                    f"unexpected toCIDR/toFQDNs egress rule"
+                                )
+                            for tp in eg.get("toPorts") or []:
+                                if isinstance(tp, Mapping) and not ((tp.get("rules") or {}).get("dns") or []):
+                                    errors.append(
+                                        f"{ns}/CiliumNetworkPolicy/allow-control-plane-cni-egress: "
+                                        f"toPorts rule missing L7 rules.dns"
+                                    )
+                    snap_cnp = by_cnp_name.get("allow-snapshot-to-host-apiserver")
+                    if snap_cnp is not None:
+                        snap_spec = snap_cnp.get("spec") or {}
+                        snap_ep = snap_spec.get("endpointSelector") or {}
+                        snap_exprs = snap_ep.get("matchExpressions") or [] if isinstance(snap_ep, Mapping) else []
+                        snap_guard = any(
+                            isinstance(ex, Mapping)
+                            and ex.get("key") == "vcluster.loft.sh/managed-by"
+                            and ex.get("operator") == "DoesNotExist"
+                            for ex in snap_exprs
+                        )
+                        if not snap_guard or snap_spec.get("egress") != [{"toEntities": ["kube-apiserver"]}]:
+                            errors.append(
+                                f"{ns}/CiliumNetworkPolicy/allow-snapshot-to-host-apiserver: unexpected spec={snap_spec!r}"
+                            )
                 except Exception as exc:  # noqa: BLE001
                     errors.append(f"{ns} CiliumNetworkPolicy: {exc}")
 
