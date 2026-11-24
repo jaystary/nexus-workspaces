@@ -19,9 +19,9 @@ use crate::quantities::{
     is_group_claim, is_group_scheme, is_identity_client_id, is_k8s_label_key, is_k8s_label_value,
     is_kernel_audience, is_namespaced_dns_label, is_namespaced_service_name,
     is_namespaced_subdomain, is_oci_chart_ref, is_offer_service_name, is_pinned_image_ref,
-    is_provider_name, is_qualified_dns_name, is_relative_repo_path, is_spiffe_id,
-    is_status_context, is_stream_name, is_trust_domain, is_url_path, is_usage_kind_name,
-    is_valid_url, is_workload_subject, parse_ring_key,
+    is_provider_name, is_qualified_dns_name, is_relative_repo_path, is_rfc1035_service_name,
+    is_spiffe_id, is_status_context, is_stream_name, is_trust_domain, is_url_path,
+    is_usage_kind_name, is_valid_url, is_workload_subject, parse_ring_key,
 };
 use crate::strict_yaml::{SpanMap, join_index, join_pointer};
 
@@ -222,6 +222,34 @@ pub struct CoreServiceEndpoint {
     pub pod_selector: BTreeMap<String, String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatewayServicePort {
+    pub name: String,
+    pub port: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatewayTokenLimitService {
+    pub name: String,
+    pub port: u16,
+    pub domain: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreGatewayEndpoint {
+    pub service: String,
+    pub port: u16,
+    pub pod_selector: BTreeMap<String, String>,
+    pub gateway_name: String,
+    pub hosted_backend: String,
+    pub self_hosted_backend: String,
+    pub identity_backend: String,
+    pub identity_token_path: Option<String>,
+    pub token_limit_service: GatewayTokenLimitService,
+    pub kernel_ext_auth: Option<GatewayServicePort>,
+    pub kernel_ext_proc: Option<GatewayServicePort>,
+}
+
 /// Exact canonical integer CPU usage unit emitted by `workspace-controller` (`SPEC.md` §9).
 pub const CANONICAL_CPU_USAGE_UNIT: &str = "mcpu-s";
 
@@ -251,7 +279,7 @@ pub struct UsageKindsSpec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoreSpec {
     pub kernel: CoreServiceEndpoint,
-    pub gateway: CoreServiceEndpoint,
+    pub gateway: CoreGatewayEndpoint,
     pub telemetry: CoreServiceEndpoint,
     pub kernel_audience: String,
     pub trust_domain: String,
@@ -1730,6 +1758,213 @@ fn validate_registry(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<Registry
     Some(RegistrySpec { url: url? })
 }
 
+fn validate_gateway_service_port(
+    ctx: &mut ValidatorCtx<'_>,
+    val: &Value,
+    pointer: &str,
+) -> Option<GatewayServicePort> {
+    let obj = ctx.require_object(val, pointer)?;
+    ctx.check_closed_keys(obj, pointer, &["name", "port"]);
+    let name = ctx.require_formatted_string(
+        obj,
+        pointer,
+        "name",
+        is_rfc1035_service_name,
+        "schema",
+        "must be a valid RFC 1035 Service name (1..=63)",
+    );
+    let port = ctx.require_port(obj, pointer, "port");
+    Some(GatewayServicePort {
+        name: name?,
+        port: port?,
+    })
+}
+
+fn validate_gateway_token_limit_service(
+    ctx: &mut ValidatorCtx<'_>,
+    val: &Value,
+    pointer: &str,
+) -> Option<GatewayTokenLimitService> {
+    let obj = ctx.require_object(val, pointer)?;
+    ctx.check_closed_keys(obj, pointer, &["name", "port", "domain"]);
+    let name = ctx.require_formatted_string(
+        obj,
+        pointer,
+        "name",
+        is_rfc1035_service_name,
+        "schema",
+        "must be a valid RFC 1035 Service name (1..=63)",
+    );
+    let port = ctx.require_port(obj, pointer, "port");
+    let domain = ctx.require_formatted_string(
+        obj,
+        pointer,
+        "domain",
+        is_dns_label,
+        "schema",
+        "must be a valid DNS label (1..=63)",
+    );
+    Some(GatewayTokenLimitService {
+        name: name?,
+        port: port?,
+        domain: domain?,
+    })
+}
+
+fn validate_core_gateway(
+    ctx: &mut ValidatorCtx<'_>,
+    val: &Value,
+    pointer: &str,
+) -> Option<CoreGatewayEndpoint> {
+    let obj = ctx.require_object(val, pointer)?;
+    ctx.check_closed_keys(
+        obj,
+        pointer,
+        &[
+            "service",
+            "port",
+            "podSelector",
+            "gatewayName",
+            "hostedBackend",
+            "selfHostedBackend",
+            "identityBackend",
+            "identityTokenPath",
+            "tokenLimitService",
+            "kernelExtAuth",
+            "kernelExtProc",
+        ],
+    );
+    let service = ctx.require_formatted_string(
+        obj,
+        pointer,
+        "service",
+        is_namespaced_service_name,
+        "schema",
+        "must be `<namespace>/<rfc1035-service>`",
+    );
+    let port = ctx.require_port(obj, pointer, "port");
+    let pod_selector = ctx.require_k8s_label_map(obj, pointer, "podSelector");
+
+    let gateway_name = ctx.require_formatted_string(
+        obj,
+        pointer,
+        "gatewayName",
+        is_rfc1035_service_name,
+        "schema",
+        "must be an RFC 1035 label (1..=63)",
+    );
+    let hosted_backend = ctx.require_formatted_string(
+        obj,
+        pointer,
+        "hostedBackend",
+        is_rfc1035_service_name,
+        "schema",
+        "must be an RFC 1035 label (1..=63)",
+    );
+    let self_hosted_backend = ctx.require_formatted_string(
+        obj,
+        pointer,
+        "selfHostedBackend",
+        is_rfc1035_service_name,
+        "schema",
+        "must be an RFC 1035 label (1..=63)",
+    );
+    let identity_backend = ctx.require_formatted_string(
+        obj,
+        pointer,
+        "identityBackend",
+        is_rfc1035_service_name,
+        "schema",
+        "must be an RFC 1035 label (1..=63)",
+    );
+
+    let mut opt_ok = true;
+    let identity_token_path = match obj.get("identityTokenPath") {
+        Some(v) => {
+            let ptr = join_pointer(pointer, "identityTokenPath");
+            match ctx.as_string(v, &ptr) {
+                Some(s) if is_url_path(&s) => Some(s),
+                Some(_) => {
+                    ctx.err_val(
+                        &ptr,
+                        "schema-invalid-format",
+                        "schema",
+                        format!(
+                            "`{}` must be a clean URL path starting with `/` without `.` or `..` segments",
+                            display_ptr(&ptr)
+                        ),
+                    );
+                    opt_ok = false;
+                    None
+                }
+                None => {
+                    opt_ok = false;
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+
+    let token_limit_service = match obj.get("tokenLimitService") {
+        Some(v) => validate_gateway_token_limit_service(
+            ctx,
+            v,
+            &join_pointer(pointer, "tokenLimitService"),
+        ),
+        None => {
+            let ptr = join_pointer(pointer, "tokenLimitService");
+            ctx.err_val(
+                &ptr,
+                "schema-missing-field",
+                "schema",
+                format!("missing required field `{}`", display_ptr(&ptr)),
+            );
+            None
+        }
+    };
+    let kernel_ext_auth = match obj.get("kernelExtAuth") {
+        Some(v) => {
+            let parsed =
+                validate_gateway_service_port(ctx, v, &join_pointer(pointer, "kernelExtAuth"));
+            if parsed.is_none() {
+                opt_ok = false;
+            }
+            parsed
+        }
+        None => None,
+    };
+    let kernel_ext_proc = match obj.get("kernelExtProc") {
+        Some(v) => {
+            let parsed =
+                validate_gateway_service_port(ctx, v, &join_pointer(pointer, "kernelExtProc"));
+            if parsed.is_none() {
+                opt_ok = false;
+            }
+            parsed
+        }
+        None => None,
+    };
+
+    if !opt_ok {
+        return None;
+    }
+
+    Some(CoreGatewayEndpoint {
+        service: service?,
+        port: port?,
+        pod_selector: pod_selector?,
+        gateway_name: gateway_name?,
+        hosted_backend: hosted_backend?,
+        self_hosted_backend: self_hosted_backend?,
+        identity_backend: identity_backend?,
+        identity_token_path,
+        token_limit_service: token_limit_service?,
+        kernel_ext_auth,
+        kernel_ext_proc,
+    })
+}
+
 fn validate_core_endpoint(
     ctx: &mut ValidatorCtx<'_>,
     val: &Value,
@@ -1817,7 +2052,7 @@ fn validate_core(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<CoreSpec> {
         .and_then(|v| validate_core_endpoint(ctx, v, "/installation/core/kernel"));
     let gateway = ctx
         .require_field(obj, p, "gateway")
-        .and_then(|v| validate_core_endpoint(ctx, v, "/installation/core/gateway"));
+        .and_then(|v| validate_core_gateway(ctx, v, "/installation/core/gateway"));
     let telemetry = ctx
         .require_field(obj, p, "telemetry")
         .and_then(|v| validate_core_endpoint(ctx, v, "/installation/core/telemetry"));

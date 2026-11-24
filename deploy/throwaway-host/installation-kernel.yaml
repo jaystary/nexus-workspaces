@@ -52,7 +52,16 @@ installation:
       service: ws-core/model-gateway
       port: 8443
       podSelector:
-        app.kubernetes.io/name: model-gateway
+        gateway.networking.k8s.io/gateway-name: model-gateway
+      gatewayName: model-gateway
+      hostedBackend: hosted-models
+      selfHostedBackend: self-hosted-models
+      identityBackend: identity-token-endpoint
+      identityTokenPath: /realms/throwaway/protocol/openid-connect/token
+      tokenLimitService:
+        name: gateway-ratelimit
+        port: 8081
+        domain: workspace-tokens
     telemetry:
       service: obs-sys/prometheus
       port: 9090

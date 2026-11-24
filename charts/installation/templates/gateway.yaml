@@ -1,0 +1,130 @@
+{{- /*
+Feature: WS2c
+Installation-level agentgateway v1.7.0 policies and OIDC token proxy route (SPEC.md §§4.2, 5.2, 6, U21;
+owner decisions 1B + 2A):
+  1. AgentgatewayPolicy/workspace-gateway-prerouting (phase: PreRouting on Gateway/<gatewayName>
+     sectionName: stream-mtls): strips spoofed caller identity headers (`x-workspace-stream`,
+     `x-forwarded-for`, `x-forwarded-client-cert`) and unconditionally overwrites
+     `x-agw-verified-stream` from the verified SPIFFE X.509-SVID URI.
+  2. HTTPRoute/workspace-identity-token-proxy + AgentgatewayPolicy/workspace-identity-token-proxy:
+     exposes installation.identity.tokenProxyPath (POST) on the strict SPIFFE-only stream-mtls
+     listener so Stream workloads can exchange short-lived projected ServiceAccount JWTs (RFC 7523)
+     at the identity provider without direct NetworkPolicy egress to the identity service.
+Rendered only when installation.core is present and core.gateway.gatewayName is configured
+(omitted completely in standalone mode).
+*/ -}}
+{{- $inst := .Values.installation -}}
+{{- $hasCore := eq (include "installation.hasCore" .) "true" -}}
+{{- if $hasCore -}}
+{{- $gw := $inst.core.gateway -}}
+{{- if not (kindIs "map" $gw) -}}
+  {{- fail "installation.core.gateway must be a map when installation.core is present" -}}
+{{- end -}}
+{{- $ctrlNs := required "installation.controller.namespace is required" $inst.controller.namespace -}}
+{{- $gatewayNs := include "installation.serviceNamespace" (dict "name" "installation.core.gateway.service" "value" $gw.service) -}}
+{{- if or (hasPrefix "stream-" $gatewayNs) (has $gatewayNs (list "kube-system" "kube-public" "kube-node-lease" "default")) (eq $gatewayNs $ctrlNs) -}}
+  {{- fail (printf "installation.core.gateway.service namespace %q must not target reserved, controller, or stream-* namespace" $gatewayNs) -}}
+{{- end -}}
+{{- $gwName := required "installation.core.gateway.gatewayName is required when installation.core is present" $gw.gatewayName -}}
+{{- include "installation.validateRfc1035Label" (dict "name" "installation.core.gateway.gatewayName" "value" $gwName) -}}
+{{- $identityBackend := required "installation.core.gateway.identityBackend is required when installation.core is present" $gw.identityBackend -}}
+{{- include "installation.validateRfc1035Label" (dict "name" "installation.core.gateway.identityBackend" "value" $identityBackend) -}}
+{{- $tokenProxyPath := include "installation.validateAbsPath" (dict "name" "installation.identity.tokenProxyPath" "value" (required "installation.identity.tokenProxyPath is required" $inst.identity.tokenProxyPath)) -}}
+{{- $identityTokenPath := "" -}}
+{{- if and (hasKey $gw "identityTokenPath") (not (empty (index $gw "identityTokenPath"))) -}}
+  {{- $identityTokenPath = include "installation.validateAbsPath" (dict "name" "installation.core.gateway.identityTokenPath" "value" (index $gw "identityTokenPath")) -}}
+{{- end -}}
+{{- $trustDomain := toString (required "installation.core.trustDomain is required" $inst.core.trustDomain) -}}
+{{- if not (regexMatch "^[a-z0-9](?:[a-z0-9._-]{0,253}[a-z0-9])?$" $trustDomain) -}}
+  {{- fail (printf "invalid installation.core.trustDomain %q" $trustDomain) -}}
+{{- end -}}
+{{- $spiffePrefix := printf "spiffe://%s/stream/" $trustDomain -}}
+---
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: workspace-gateway-prerouting
+  namespace: {{ $gatewayNs | quote }}
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+    app.kubernetes.io/component: gateway-settings
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: {{ $gwName | quote }}
+      sectionName: stream-mtls
+  traffic:
+    phase: PreRouting
+    transformation:
+      request:
+        remove:
+          - x-workspace-stream
+          - x-forwarded-for
+          - x-forwarded-client-cert
+          - x-forwarded-host
+          - x-forwarded-proto
+          - forwarded
+        set:
+          - name: x-agw-verified-stream
+            value: {{ printf "has(source.spiffeId) && source.spiffeId.startsWith('%s') && size(source.spiffeId.stripPrefix('%s')) > 0 && !source.spiffeId.stripPrefix('%s').contains('/') ? source.spiffeId.stripPrefix('%s') : ''" $spiffePrefix $spiffePrefix $spiffePrefix $spiffePrefix | quote }}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: workspace-identity-token-proxy
+  namespace: {{ $gatewayNs | quote }}
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+    app.kubernetes.io/component: gateway-settings
+spec:
+  parentRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: {{ $gwName | quote }}
+      sectionName: stream-mtls
+  rules:
+    - name: identity-token-proxy
+      matches:
+        - path:
+            type: Exact
+            value: {{ $tokenProxyPath | quote }}
+          method: POST
+      {{- if not (empty $identityTokenPath) }}
+      filters:
+        - type: URLRewrite
+          urlRewrite:
+            path:
+              type: ReplaceFullPath
+              replaceFullPath: {{ $identityTokenPath | quote }}
+      {{- end }}
+      backendRefs:
+        - group: agentgateway.dev
+          kind: AgentgatewayBackend
+          name: {{ $identityBackend | quote }}
+---
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: workspace-identity-token-proxy
+  namespace: {{ $gatewayNs | quote }}
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+    app.kubernetes.io/component: gateway-settings
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: workspace-identity-token-proxy
+  traffic:
+    authorization:
+      action: Require
+      policy:
+        matchExpressions:
+          - {{ printf "has(source.spiffeId) && source.spiffeId.startsWith('%s') && size(source.spiffeId.stripPrefix('%s')) > 0 && !source.spiffeId.stripPrefix('%s').contains('/') && (!has(source.unverifiedWorkload) || source.unverifiedWorkload.namespace == 'stream-' + source.spiffeId.stripPrefix('%s'))" $spiffePrefix $spiffePrefix $spiffePrefix $spiffePrefix | quote }}
+    transformation:
+      response:
+        set:
+          - name: x-agw-verified-stream
+            value: {{ printf "source.spiffeId.stripPrefix('%s')" $spiffePrefix | quote }}
+{{- end -}}

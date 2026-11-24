@@ -184,6 +184,7 @@ pub struct LifecycleConfig {
     installation_name: DnsLabel,
     label_prefix: String,
     delivery_namespace: DnsLabel,
+    gateway_namespace: Option<DnsLabel>,
     pod_grace_period_secs: u32,
     resync_interval: Duration,
     requeue_delay: Duration,
@@ -240,12 +241,22 @@ impl LifecycleConfig {
             installation_name,
             label_prefix,
             delivery_namespace,
+            gateway_namespace: None,
             pod_grace_period_secs,
             resync_interval,
             requeue_delay,
             allow_missing_crds: false,
             spire_enabled: true,
         })
+    }
+
+    /// Configures the host namespace holding per-Stream declarative `agentgateway` `HTTPRoute`
+    /// and `AgentgatewayPolicy` resources (`installation.core.gateway.service`'s namespace;
+    /// `SPEC.md` §§4.4 item 6, 4.6; `WS2c`).
+    #[must_use]
+    pub fn with_gateway_namespace(mut self, gateway_namespace: Option<DnsLabel>) -> Self {
+        self.gateway_namespace = gateway_namespace;
+        self
     }
 
     /// Configures whether missing optional CRD groups (`404 Not Found` on CRD API paths) are
@@ -379,6 +390,16 @@ impl LifecycleConfig {
             None => DEFAULT_CONTROL_PLANE_REQUEUE_SECS,
         };
 
+        let gateway_namespace = match non_empty("WORKSPACE_CONTROLLER_GATEWAY_NAMESPACE") {
+            Some(raw) => Some(DnsLabel::parse(&raw, "gatewayNamespace").map_err(|_| {
+                LifecycleError::InvalidConfig {
+                    field: "gatewayNamespace",
+                    reason: "must be a valid lowercase RFC 1123 DNS label (1..=63 characters)",
+                }
+            })?),
+            None => None,
+        };
+
         let cfg = Self::new(
             installation_name,
             label_prefix,
@@ -386,7 +407,8 @@ impl LifecycleConfig {
             grace_secs,
             Duration::from_secs(resync_secs),
             Duration::from_secs(requeue_secs),
-        )?;
+        )?
+        .with_gateway_namespace(gateway_namespace);
         Ok(Some(cfg))
     }
 
@@ -406,6 +428,13 @@ impl LifecycleConfig {
     #[must_use]
     pub const fn delivery_namespace(&self) -> &DnsLabel {
         &self.delivery_namespace
+    }
+
+    /// Optional core gateway namespace for cross-namespace `HTTPRoute`/`AgentgatewayPolicy`
+    /// detached prune checks (`SPEC.md` §§4.4 item 6, 4.6; `WS2c`).
+    #[must_use]
+    pub const fn gateway_namespace(&self) -> Option<&DnsLabel> {
+        self.gateway_namespace.as_ref()
     }
 
     /// Bounded pod termination grace period cap (`1..=30`s per rule `A7`).
@@ -1289,7 +1318,13 @@ pub fn spec_controller_rbac(stream: &StreamName, webhook_secret_name: &str) -> C
         },
         PolicyRule {
             api_groups: Some(vec!["gateway.networking.k8s.io".to_owned()]),
-            resources: Some(vec!["tlsroutes".to_owned()]),
+            resources: Some(vec!["tlsroutes".to_owned(), "httproutes".to_owned()]),
+            verbs: read_only(),
+            ..PolicyRule::default()
+        },
+        PolicyRule {
+            api_groups: Some(vec!["agentgateway.dev".to_owned()]),
+            resources: Some(vec!["agentgatewaypolicies".to_owned()]),
             verbs: read_only(),
             ..PolicyRule::default()
         },

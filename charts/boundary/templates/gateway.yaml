@@ -1,6 +1,6 @@
-{{- /* Feature: WS3b */ -}}
-{{- /* SPEC.md sections 4.4 (item 6), 4.6, 6, W3, W9, W10, W11, and D5: per-Stream declarative gateway policy. */ -}}
-{{- /* shortcut: declarative ConfigMap placeholder kept in stream-<name> pending owner gateway product and companion sign-off in #11 (WS2c, docs/gateway-selection.md); charts/installation/templates/host-appproject.yaml already admits installation.core.gateway.service's namespace so migrating to the selected gateway CRD moves policy objects out of stream-<name>, removes syncer namespace-Role ConfigMap write reachability, and decouples installationModelTokensPerDay into a single gateway-level object (binding-adapter route denial remains a gateway built-in fail-closed default). */ -}}
+{{- /* Feature: WS2c */ -}}
+{{- /* SPEC.md sections 4.4 (item 6), 4.6, 5.2, 6, W3, W9, W10, W11, D5, and U21 (strict SPIFFE-only 2A + envoyproxy/ratelimit 1B). */ -}}
+{{- /* Per-Stream agentgateway v1.7.0 HTTPRoute and AgentgatewayPolicy objects rendered into installation.core.gateway.service's namespace (outside stream-<name> and syncer Role reach). */ -}}
 {{- include "boundary.requireInputs" . -}}
 {{- $inst := .Values.installation -}}
 {{- $stream := .Values.stream -}}
@@ -13,7 +13,9 @@
 {{- fail "installation.dataClasses must be non-empty" -}}
 {{- end -}}
 {{- $clearance := required "installation.hostedModelClearance is required" $inst.hostedModelClearance -}}
+{{- include "boundary.validateDnsLabel" (dict "name" "installation.hostedModelClearance" "value" $clearance) -}}
 {{- $dataClass := required "stream.dataClass is required" $stream.dataClass -}}
+{{- include "boundary.validateDnsLabel" (dict "name" "stream.dataClass" "value" $dataClass) -}}
 {{- $streamIdx := -1 -}}
 {{- $clearanceIdx := -1 -}}
 {{- range $idx, $cls := $dataClasses -}}
@@ -63,26 +65,252 @@
 {{- end -}}
 {{- $usesKernel := index $stream "usesKernel" -}}
 {{- $hostedModelsAllowed := le $streamIdx $clearanceIdx -}}
-{{- if and $hasCore (ne $lifecycle "detached") }}
+{{- if $hasCore -}}
+{{- if gt $streamTokens 4294967295 -}}
+{{- fail (printf "stream.modelTokensPerDay %d exceeds agentgateway uint32 limitOverride ceiling (4294967295)" $streamTokens) -}}
+{{- end -}}
+{{- if gt $instTokens 4294967295 -}}
+{{- fail (printf "installation.modelTokensPerDay %d exceeds agentgateway uint32 limitOverride ceiling (4294967295)" $instTokens) -}}
+{{- end -}}
+{{- $gw := $inst.core.gateway -}}
+{{- if not (kindIs "map" $gw) -}}
+{{- fail "installation.core.gateway must be a map" -}}
+{{- end -}}
+{{- $gwService := required "installation.core.gateway.service is required" $gw.service -}}
+{{- $gwNs := include "boundary.serviceNamespace" $gwService -}}
+{{- include "boundary.validateDnsLabel" (dict "name" "installation.core.gateway.service namespace" "value" $gwNs) -}}
+{{- if or (hasPrefix "stream-" $gwNs) (eq $gwNs "kube-system") (eq $gwNs "kube-public") (eq $gwNs "kube-node-lease") (eq $gwNs "default") (eq $gwNs $inst.controller.namespace) -}}
+{{- fail (printf "installation.core.gateway.service namespace %q must not target a reserved, controller, or stream-* namespace" $gwNs) -}}
+{{- end -}}
+{{- $gwName := required "installation.core.gateway.gatewayName is required" $gw.gatewayName -}}
+{{- include "boundary.validateRfc1035Label" (dict "name" "installation.core.gateway.gatewayName" "value" $gwName) -}}
+{{- $hostedBackend := required "installation.core.gateway.hostedBackend is required" $gw.hostedBackend -}}
+{{- include "boundary.validateRfc1035Label" (dict "name" "installation.core.gateway.hostedBackend" "value" $hostedBackend) -}}
+{{- $selfHostedBackend := required "installation.core.gateway.selfHostedBackend is required" $gw.selfHostedBackend -}}
+{{- include "boundary.validateRfc1035Label" (dict "name" "installation.core.gateway.selfHostedBackend" "value" $selfHostedBackend) -}}
+{{- $rls := required "installation.core.gateway.tokenLimitService is required" $gw.tokenLimitService -}}
+{{- if not (kindIs "map" $rls) -}}
+{{- fail "installation.core.gateway.tokenLimitService must be a map" -}}
+{{- end -}}
+{{- $rlsName := required "installation.core.gateway.tokenLimitService.name is required" $rls.name -}}
+{{- include "boundary.validateRfc1035Label" (dict "name" "installation.core.gateway.tokenLimitService.name" "value" $rlsName) -}}
+{{- $rawRlsPort := index $rls "port" -}}
+{{- if not (or (kindIs "int" $rawRlsPort) (kindIs "int64" $rawRlsPort) (kindIs "float64" $rawRlsPort)) -}}
+{{- fail (printf "installation.core.gateway.tokenLimitService.port must be an integer, got %T" $rawRlsPort) -}}
+{{- end -}}
+{{- $rlsPort := int64 $rawRlsPort -}}
+{{- if or (ne (float64 $rlsPort) (float64 $rawRlsPort)) (lt $rlsPort 1) (gt $rlsPort 65535) -}}
+{{- fail (printf "installation.core.gateway.tokenLimitService.port must be an integer in 1..65535, got %v" $rawRlsPort) -}}
+{{- end -}}
+{{- $rlsDomain := required "installation.core.gateway.tokenLimitService.domain is required" $rls.domain -}}
+{{- include "boundary.validateDnsLabel" (dict "name" "installation.core.gateway.tokenLimitService.domain" "value" $rlsDomain) -}}
+{{- $hasExtAuth := and (hasKey $gw "kernelExtAuth") (not (empty (index $gw "kernelExtAuth"))) -}}
+{{- $extAuthName := "" -}}
+{{- $extAuthPort := int64 0 -}}
+{{- if $hasExtAuth -}}
+{{- $extAuth := index $gw "kernelExtAuth" -}}
+{{- if not (kindIs "map" $extAuth) -}}
+{{- fail "installation.core.gateway.kernelExtAuth must be a map" -}}
+{{- end -}}
+{{- $extAuthName = required "installation.core.gateway.kernelExtAuth.name is required" $extAuth.name -}}
+{{- include "boundary.validateRfc1035Label" (dict "name" "installation.core.gateway.kernelExtAuth.name" "value" $extAuthName) -}}
+{{- $rawEaPort := index $extAuth "port" -}}
+{{- if not (or (kindIs "int" $rawEaPort) (kindIs "int64" $rawEaPort) (kindIs "float64" $rawEaPort)) -}}
+{{- fail (printf "installation.core.gateway.kernelExtAuth.port must be an integer, got %T" $rawEaPort) -}}
+{{- end -}}
+{{- $extAuthPort = int64 $rawEaPort -}}
+{{- if or (ne (float64 $extAuthPort) (float64 $rawEaPort)) (lt $extAuthPort 1) (gt $extAuthPort 65535) -}}
+{{- fail (printf "installation.core.gateway.kernelExtAuth.port must be an integer in 1..65535, got %v" $rawEaPort) -}}
+{{- end -}}
+{{- end -}}
+{{- $hasExtProc := and (hasKey $gw "kernelExtProc") (not (empty (index $gw "kernelExtProc"))) -}}
+{{- $extProcName := "" -}}
+{{- $extProcPort := int64 0 -}}
+{{- if $hasExtProc -}}
+{{- $extProc := index $gw "kernelExtProc" -}}
+{{- if not (kindIs "map" $extProc) -}}
+{{- fail "installation.core.gateway.kernelExtProc must be a map" -}}
+{{- end -}}
+{{- $extProcName = required "installation.core.gateway.kernelExtProc.name is required" $extProc.name -}}
+{{- include "boundary.validateRfc1035Label" (dict "name" "installation.core.gateway.kernelExtProc.name" "value" $extProcName) -}}
+{{- $rawEpPort := index $extProc "port" -}}
+{{- if not (or (kindIs "int" $rawEpPort) (kindIs "int64" $rawEpPort) (kindIs "float64" $rawEpPort)) -}}
+{{- fail (printf "installation.core.gateway.kernelExtProc.port must be an integer, got %T" $rawEpPort) -}}
+{{- end -}}
+{{- $extProcPort = int64 $rawEpPort -}}
+{{- if or (ne (float64 $extProcPort) (float64 $rawEpPort)) (lt $extProcPort 1) (gt $extProcPort 65535) -}}
+{{- fail (printf "installation.core.gateway.kernelExtProc.port must be an integer in 1..65535, got %v" $rawEpPort) -}}
+{{- end -}}
+{{- end -}}
+{{- if ne $lifecycle "detached" }}
 {{- $spiffeId := include "boundary.spiffeId" . -}}
-# shortcut: replace ConfigMap placeholder with selected gateway CRD in installation.core.gateway.service's namespace once owner approves product and companion choices in #11 (WS2c, docs/gateway-selection.md).
-apiVersion: v1
-kind: ConfigMap
+{{- $routeName := printf "workspace-stream-%s-models" $name -}}
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
 metadata:
-  name: {{ printf "workspace-gateway-%s" $name | quote }}
-  namespace: {{ $ns | quote }}
+  name: {{ $routeName | quote }}
+  namespace: {{ $gwNs | quote }}
   labels:
     {{- include "boundary.commonLabels" . | nindent 4 }}
     app.kubernetes.io/component: gateway-settings
-data:
-  policy.yaml: |
-    stream: {{ $name | quote }}
-    dataClass: {{ $dataClass | quote }}
-    hostedModelClearance: {{ $clearance | quote }}
-    hostedModelsAllowed: {{ $hostedModelsAllowed }}
-    modelTokensPerDay: {{ printf "%d" $streamTokens }}
-    installationModelTokensPerDay: {{ printf "%d" $instTokens }}
-    spiffeId: {{ $spiffeId | quote }}
-    bindingAdapterRoutesDenied: true
-    stepGrantRequired: {{ $usesKernel }}
+spec:
+  parentRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: {{ $gwName | quote }}
+      sectionName: stream-mtls
+  rules:
+    - name: hosted-models
+      matches:
+        - path:
+            type: PathPrefix
+            value: /v1/hosted/
+          headers:
+            - type: Exact
+              name: x-agw-verified-stream
+              value: {{ $name | quote }}
+      {{- if $hostedModelsAllowed }}
+      filters:
+        - type: URLRewrite
+          urlRewrite:
+            path:
+              type: ReplacePrefixMatch
+              replacePrefixMatch: /v1/
+      backendRefs:
+        - group: agentgateway.dev
+          kind: AgentgatewayBackend
+          name: {{ $hostedBackend | quote }}
+      {{- end }}
+    - name: self-hosted-models
+      matches:
+        - path:
+            type: PathPrefix
+            value: /v1/self-hosted/
+          headers:
+            - type: Exact
+              name: x-agw-verified-stream
+              value: {{ $name | quote }}
+      filters:
+        - type: URLRewrite
+          urlRewrite:
+            path:
+              type: ReplacePrefixMatch
+              replacePrefixMatch: /v1/
+      backendRefs:
+        - group: agentgateway.dev
+          kind: AgentgatewayBackend
+          name: {{ $selfHostedBackend | quote }}
+{{- $spiffeAuthExpr := printf "has(source.spiffeId) && source.spiffeId == '%s' && (!has(source.unverifiedWorkload) || source.unverifiedWorkload.namespace == '%s')" $spiffeId $ns -}}
+{{- if not $hostedModelsAllowed }}
+{{- $hostedDenyBody := dict "error" "hosted_model_clearance_exceeded" "attributedStream" $name "dataClass" $dataClass "hostedModelClearance" $clearance | toJson }}
+---
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: {{ printf "workspace-%s-hosted-deny" $name | quote }}
+  namespace: {{ $gwNs | quote }}
+  labels:
+    {{- include "boundary.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: gateway-settings
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: {{ $routeName | quote }}
+      sectionName: hosted-models
+  traffic:
+    authorization:
+      action: Require
+      policy:
+        matchExpressions:
+          - {{ $spiffeAuthExpr | quote }}
+    directResponse:
+      status: 403
+      headers:
+        - name: content-type
+          value: "'application/json'"
+        - name: x-agw-verified-stream
+          value: {{ printf "'%s'" $name | quote }}
+      body: {{ $hostedDenyBody | quote }}
+{{- end }}
+---
+{{- $zeroCapBody := dict "error" "daily_token_cap_zero" "attributedStream" $name | toJson }}
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: {{ printf "workspace-stream-%s" $name | quote }}
+  namespace: {{ $gwNs | quote }}
+  labels:
+    {{- include "boundary.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: gateway-settings
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: {{ $routeName | quote }}
+      {{- if not $hostedModelsAllowed }}
+      sectionName: self-hosted-models
+      {{- end }}
+  traffic:
+    authorization:
+      action: Require
+      policy:
+        matchExpressions:
+          - {{ $spiffeAuthExpr | quote }}
+    transformation:
+      response:
+        set:
+          - name: x-agw-verified-stream
+            value: {{ printf "'%s'" $name | quote }}
+    {{- if or (eq $streamTokens 0) (eq $instTokens 0) }}
+    directResponse:
+      status: 429
+      headers:
+        - name: content-type
+          value: "'application/json'"
+        - name: x-agw-verified-stream
+          value: {{ printf "'%s'" $name | quote }}
+      body: {{ $zeroCapBody | quote }}
+    {{- else }}
+    rateLimit:
+      global:
+        domain: {{ $rlsDomain | quote }}
+        failureMode: FailClosed
+        backendRef:
+          group: ""
+          kind: Service
+          name: {{ $rlsName | quote }}
+          port: {{ printf "%d" $rlsPort }}
+        descriptors:
+          - unit: Tokens
+            entries:
+              - name: stream
+                expression: {{ printf "'%s'" $name | quote }}
+            limitOverride: {{ printf "{\"unit\":\"day\",\"requestsPerUnit\":%d}" $streamTokens | quote }}
+          - unit: Tokens
+            entries:
+              - name: installation
+                expression: "'all'"
+            limitOverride: {{ printf "{\"unit\":\"day\",\"requestsPerUnit\":%d}" $instTokens | quote }}
+    {{- if and $usesKernel $hasExtAuth }}
+    extAuth:
+      backendRef:
+        group: ""
+        kind: Service
+        name: {{ $extAuthName | quote }}
+        port: {{ printf "%d" $extAuthPort }}
+      failureMode: FailClosed
+      grpc: {}
+    {{- end }}
+    {{- if and $usesKernel $hasExtProc }}
+    extProc:
+      backendRef:
+        group: ""
+        kind: Service
+        name: {{ $extProcName | quote }}
+        port: {{ printf "%d" $extProcPort }}
+      failureMode: FailClosed
+    {{- end }}
+    {{- end }}
+{{- end }}
 {{- end }}

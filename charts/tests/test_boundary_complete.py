@@ -226,33 +226,63 @@ CLUSTER_SPIFFE_ID_SCHEMA: dict[str, Any] = {
     },
 }
 
-GATEWAY_POLICY_SCHEMA: dict[str, Any] = {
-    "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "type": "object",
-    "additionalProperties": False,
-    "required": [
-        "stream",
-        "dataClass",
-        "hostedModelClearance",
-        "hostedModelsAllowed",
-        "modelTokensPerDay",
-        "installationModelTokensPerDay",
-        "spiffeId",
-        "bindingAdapterRoutesDenied",
-        "stepGrantRequired",
-    ],
-    "properties": {
-        "stream": {"type": "string", "minLength": 1, "maxLength": 35},
-        "dataClass": {"type": "string", "minLength": 1},
-        "hostedModelClearance": {"type": "string", "minLength": 1},
-        "hostedModelsAllowed": {"type": "boolean"},
-        "modelTokensPerDay": {"type": "integer", "minimum": 0},
-        "installationModelTokensPerDay": {"type": "integer", "minimum": 0},
-        "spiffeId": {"type": "string", "pattern": "^spiffe://"},
-        "bindingAdapterRoutesDenied": {"const": True},
-        "stepGrantRequired": {"type": "boolean"},
-    },
-}
+GATEWAY_CRDS_DIR = REPO_ROOT / "deploy" / "throwaway-gateway" / "crds"
+
+
+def _openapi_v3_to_jsonschema(node: Any) -> Any:
+    """Converts Kubernetes CRD openAPIV3Schema into Draft 2020-12 JSON Schema."""
+    if isinstance(node, list):
+        return [_openapi_v3_to_jsonschema(item) for item in node]
+    if not isinstance(node, dict):
+        return node
+    out: dict[str, Any] = {}
+    for k, v in node.items():
+        if k in {
+            "x-kubernetes-validations",
+            "x-kubernetes-list-type",
+            "x-kubernetes-list-map-keys",
+            "x-kubernetes-map-type",
+            "x-kubernetes-preserve-unknown-fields",
+            "x-kubernetes-embedded-resource",
+            "x-kubernetes-int-or-string",
+            "nullable",
+        }:
+            continue
+        out[k] = _openapi_v3_to_jsonschema(v)
+    if node.get("x-kubernetes-int-or-string"):
+        out.pop("type", None)
+        out["type"] = ["integer", "string"]
+    if node.get("nullable") and "type" in out:
+        t = out["type"]
+        out["type"] = (t + ["null"]) if isinstance(t, list) else [t, "null"]
+    return out
+
+
+def load_crd_validator(crd_filename: str, version_name: str) -> jsonschema.Draft202012Validator:
+    crd_doc = yaml.safe_load((GATEWAY_CRDS_DIR / crd_filename).read_text(encoding="utf-8"))
+    for ver in crd_doc["spec"]["versions"]:
+        if ver["name"] == version_name:
+            schema = _openapi_v3_to_jsonschema(ver["schema"]["openAPIV3Schema"])
+            schema["$schema"] = "https://json-schema.org/draft/2020-12/schema"
+            # Disallow unknown keys on rendered spec objects so misspelled CRD fields fail closed.
+            def _close_objects(n: Any) -> None:
+                if isinstance(n, dict):
+                    if n.get("type") == "object" and "properties" in n and "additionalProperties" not in n:
+                        n["additionalProperties"] = False
+                    for val in n.values():
+                        _close_objects(val)
+                elif isinstance(n, list):
+                    for val in n:
+                        _close_objects(val)
+
+            _close_objects(schema.get("properties", {}).get("spec", {}))
+            jsonschema.Draft202012Validator.check_schema(schema)
+            return jsonschema.Draft202012Validator(schema)
+    raise AssertionError(f"version {version_name!r} not found in CRD {crd_filename}")
+
+
+HTTPROUTE_CRD_VALIDATOR = load_crd_validator("gateway-api-httproutes.yaml", "v1")
+AGENTGATEWAY_POLICY_CRD_VALIDATOR = load_crd_validator("agentgateway-agentgatewaypolicies.yaml", "v1alpha1")
 
 KARPENTER_NODEPOOL_SCHEMA: dict[str, Any] = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -470,7 +500,6 @@ FLOWSCHEMA_SCHEMA: dict[str, Any] = {
 
 AUTH_CONFIG_VALIDATOR = jsonschema.Draft202012Validator(AUTHENTICATION_CONFIG_SCHEMA)
 SPIFFE_VALIDATOR = jsonschema.Draft202012Validator(CLUSTER_SPIFFE_ID_SCHEMA)
-GATEWAY_POLICY_VALIDATOR = jsonschema.Draft202012Validator(GATEWAY_POLICY_SCHEMA)
 NODEPOOL_VALIDATOR = jsonschema.Draft202012Validator(KARPENTER_NODEPOOL_SCHEMA)
 FLOWSCHEMA_VALIDATOR = jsonschema.Draft202012Validator(FLOWSCHEMA_SCHEMA)
 
@@ -807,60 +836,284 @@ def audit_complete_boundary_objects(
                     f"W19_ROOT_APP_UNEXPECTED: lifecycle={lifecycle}, has_delivery={has_delivery}, found {len(root_apps)}"
                 )
 
-    # 4. Gateway policy ConfigMap (W3, W9, W10, W11, D5, A-09).
-    gw_cm = by_kind_name.get(("ConfigMap", f"workspace-gateway-{name}"))
+    # 4. Agentgateway v1.7.0 per-Stream HTTPRoute + AgentgatewayPolicy objects (W3, W9, W10, W11, D5, U21, A-09).
+    # Placeholder ConfigMap/workspace-gateway-<name> must never exist anymore.
+    legacy_gw_cm = by_kind_name.get(("ConfigMap", f"workspace-gateway-{name}"))
+    if legacy_gw_cm is not None:
+        violations.append("WS2C_LEGACY_GATEWAY_CONFIGMAP: shortcut ConfigMap placeholder must be replaced by real CRDs")
+
+    http_routes = [d for d in docs if d.get("kind") == "HTTPRoute"]
+    agw_policies = [d for d in docs if d.get("kind") == "AgentgatewayPolicy"]
     if detached or not has_core:
-        if gw_cm is not None:
+        if http_routes or agw_policies:
             code = "A09_DETACHED_LEAK_GATEWAY" if detached else "STANDALONE_LEAK_GATEWAY"
-            violations.append(f"{code}: gateway ConfigMap must be omitted when detached or standalone")
+            violations.append(
+                f"{code}: gateway HTTPRoute/AgentgatewayPolicy must be omitted when detached or standalone"
+            )
     else:
-        if gw_cm is None:
-            violations.append(f"W10_GATEWAY_CM_MISSING: ConfigMap/workspace-gateway-{name} missing")
+        gw_cfg = core["gateway"]
+        gw_ns, _ = gw_cfg["service"].split("/", 1)
+        gw_name = gw_cfg["gatewayName"]
+        hosted_backend = gw_cfg["hostedBackend"]
+        self_hosted_backend = gw_cfg["selfHostedBackend"]
+        rls_cfg = gw_cfg["tokenLimitService"]
+        classes = inst["dataClasses"]
+        expected_hosted_allowed = classes.index(stream["dataClass"]) <= classes.index(inst["hostedModelClearance"])
+        route_name = f"workspace-stream-{name}-models"
+        base_pol_name = f"workspace-stream-{name}"
+        deny_pol_name = f"workspace-{name}-hosted-deny"
+
+        # 4a. HTTPRoute validation against pinned gateway-api v1.7.0 CRD schema.
+        if len(http_routes) != 1:
+            violations.append(f"U21_HTTPROUTE_COUNT: expected 1 HTTPRoute, found {len(http_routes)}")
         else:
-            if gw_cm.get("metadata", {}).get("namespace") != ns:
-                violations.append(f"W10_GATEWAY_CM_NS: {gw_cm.get('metadata', {}).get('namespace')!r}")
-            raw_policy = (gw_cm.get("data") or {}).get("policy.yaml")
-            if not isinstance(raw_policy, str) or not raw_policy.strip():
-                violations.append("W10_GATEWAY_POLICY_MISSING")
+            hr = http_routes[0]
+            for err in HTTPROUTE_CRD_VALIDATOR.iter_errors(hr):
+                violations.append(f"U21_HTTPROUTE_CRD_SCHEMA: {err.message}")
+            hr_meta = hr.get("metadata", {})
+            if hr_meta.get("name") != route_name:
+                violations.append(f"U21_HTTPROUTE_NAME: expected {route_name!r}, found {hr_meta.get('name')!r}")
+            if hr_meta.get("namespace") != gw_ns:
+                violations.append(f"U21_HTTPROUTE_NS: expected {gw_ns!r}, found {hr_meta.get('namespace')!r}")
+            if hr_meta.get("namespace") == ns:
+                violations.append("U21_HTTPROUTE_IN_STREAM_NS: gateway route must reside outside stream-<name>")
+            parent_refs = (hr.get("spec") or {}).get("parentRefs") or []
+            expected_parents = [
+                {
+                    "group": "gateway.networking.k8s.io",
+                    "kind": "Gateway",
+                    "name": gw_name,
+                    "sectionName": "stream-mtls",
+                }
+            ]
+            if any(p.get("sectionName") != "stream-mtls" for p in parent_refs):
+                violations.append(
+                    f"U21_NON_SPIFFE_FALLBACK_LISTENER: strict 2A allows only stream-mtls listener, found {parent_refs!r}"
+                )
+            if parent_refs != expected_parents:
+                violations.append(f"U21_HTTPROUTE_PARENTS: expected {expected_parents!r}, found {parent_refs!r}")
+
+            rules = (hr.get("spec") or {}).get("rules") or []
+            hosted_rule: dict[str, Any] = {
+                "name": "hosted-models",
+                "matches": [
+                    {
+                        "path": {"type": "PathPrefix", "value": "/v1/hosted/"},
+                        "headers": [{"type": "Exact", "name": "x-agw-verified-stream", "value": name}],
+                    }
+                ],
+            }
+            if expected_hosted_allowed:
+                hosted_rule["filters"] = [
+                    {
+                        "type": "URLRewrite",
+                        "urlRewrite": {"path": {"type": "ReplacePrefixMatch", "replacePrefixMatch": "/v1/"}},
+                    }
+                ]
+                hosted_rule["backendRefs"] = [
+                    {"group": "agentgateway.dev", "kind": "AgentgatewayBackend", "name": hosted_backend}
+                ]
+            expected_rules = [
+                hosted_rule,
+                {
+                    "name": "self-hosted-models",
+                    "matches": [
+                        {
+                            "path": {"type": "PathPrefix", "value": "/v1/self-hosted/"},
+                            "headers": [{"type": "Exact", "name": "x-agw-verified-stream", "value": name}],
+                        }
+                    ],
+                    "filters": [
+                        {
+                            "type": "URLRewrite",
+                            "urlRewrite": {"path": {"type": "ReplacePrefixMatch", "replacePrefixMatch": "/v1/"}},
+                        }
+                    ],
+                    "backendRefs": [
+                        {"group": "agentgateway.dev", "kind": "AgentgatewayBackend", "name": self_hosted_backend}
+                    ],
+                },
+            ]
+            if rules != expected_rules:
+                violations.append(f"U21_HTTPROUTE_RULES: expected {expected_rules!r}, found {rules!r}")
+            if not expected_hosted_allowed and hosted_backend in json.dumps(hr):
+                violations.append(
+                    f"W10_FAIL_OPEN_HOSTED_BACKEND_PRESENT: restricted stream HTTPRoute must never reference {hosted_backend!r}"
+                )
+
+        # 4b. AgentgatewayPolicy validation against pinned agentgateway v1.7.0 CRD schema.
+        for pol in agw_policies:
+            for err in AGENTGATEWAY_POLICY_CRD_VALIDATOR.iter_errors(pol):
+                violations.append(f"U21_AGW_POLICY_CRD_SCHEMA ({pol.get('metadata', {}).get('name')}): {err.message}")
+            if (pol.get("metadata") or {}).get("namespace") != gw_ns:
+                violations.append(
+                    f"U21_AGW_POLICY_NS ({pol.get('metadata', {}).get('name')}): expected {gw_ns!r}, "
+                    f"found {(pol.get('metadata') or {}).get('namespace')!r}"
+                )
+
+        expected_expr = (
+            f"has(source.spiffeId) && source.spiffeId == '{expected_spiffe}' && "
+            f"(!has(source.unverifiedWorkload) || source.unverifiedWorkload.namespace == '{ns}')"
+        )
+        deny_pol = by_kind_name.get(("AgentgatewayPolicy", deny_pol_name))
+        if expected_hosted_allowed:
+            if deny_pol is not None:
+                violations.append(
+                    f"W10_UNEXPECTED_HOSTED_DENY: dataClass={stream['dataClass']!r} <= clearance={inst['hostedModelClearance']!r}"
+                )
+        else:
+            if deny_pol is None:
+                violations.append(
+                    f"W10_HOSTED_MODEL_CLEARANCE_MISMATCH: missing AgentgatewayPolicy/{deny_pol_name} for dataClass={stream['dataClass']!r}"
+                )
             else:
-                if SCI_NOTATION_RE.search(raw_policy):
+                expected_deny_target = [
+                    {
+                        "group": "gateway.networking.k8s.io",
+                        "kind": "HTTPRoute",
+                        "name": route_name,
+                        "sectionName": "hosted-models",
+                    }
+                ]
+                if (deny_pol.get("spec") or {}).get("targetRefs") != expected_deny_target:
                     violations.append(
-                        f"W11_GATEWAY_SCI_NOTATION: token caps must render as exact integers: {raw_policy!r}"
+                        f"W10_HOSTED_DENY_TARGET: expected {expected_deny_target!r}, found {(deny_pol.get('spec') or {}).get('targetRefs')!r}"
                     )
-                pol = yaml.safe_load(raw_policy)
-                for err in GATEWAY_POLICY_VALIDATOR.iter_errors(pol):
-                    violations.append(f"W10_GATEWAY_SCHEMA: {err.message}")
-                if isinstance(pol, dict):
-                    classes = inst["dataClasses"]
-                    expected_allowed = classes.index(stream["dataClass"]) <= classes.index(inst["hostedModelClearance"])
-                    if pol.get("stream") != name:
-                        violations.append(f"W11_GATEWAY_STREAM: {pol.get('stream')!r}")
-                    if pol.get("dataClass") != stream["dataClass"]:
-                        violations.append(f"W10_GATEWAY_DATACLASS: {pol.get('dataClass')!r}")
-                    if pol.get("hostedModelClearance") != inst["hostedModelClearance"]:
-                        violations.append(f"W10_GATEWAY_CLEARANCE: {pol.get('hostedModelClearance')!r}")
-                    if pol.get("hostedModelsAllowed") is not expected_allowed:
+                deny_traffic = (deny_pol.get("spec") or {}).get("traffic") or {}
+                deny_authz = deny_traffic.get("authorization") or {}
+                if deny_authz.get("action") != "Require" or (deny_authz.get("policy") or {}).get("matchExpressions") != [expected_expr]:
+                    violations.append(f"W10_HOSTED_DENY_AUTHZ: expected Require [{expected_expr!r}], found {deny_authz!r}")
+                dr = deny_traffic.get("directResponse") or {}
+                if dr.get("status") != 403:
+                    violations.append(f"W10_HOSTED_DENY_STATUS: expected 403, found {dr.get('status')!r}")
+                expected_dr_headers = [
+                    {"name": "content-type", "value": "'application/json'"},
+                    {"name": "x-agw-verified-stream", "value": f"'{name}'"},
+                ]
+                if dr.get("headers") != expected_dr_headers:
+                    violations.append(f"W10_HOSTED_DENY_HEADERS: expected {expected_dr_headers!r}, found {dr.get('headers')!r}")
+                try:
+                    dr_body = json.loads(str(dr.get("body", "")))
+                except json.JSONDecodeError:
+                    violations.append(f"W10_HOSTED_DENY_BODY_JSON: invalid JSON {dr.get('body')!r}")
+                else:
+                    if (
+                        dr_body.get("error") != "hosted_model_clearance_exceeded"
+                        or dr_body.get("attributedStream") != name
+                        or dr_body.get("dataClass") != stream["dataClass"]
+                        or dr_body.get("hostedModelClearance") != inst["hostedModelClearance"]
+                    ):
+                        violations.append(f"W10_HOSTED_DENY_BODY_MISMATCH: {dr_body!r}")
+
+        base_pol = by_kind_name.get(("AgentgatewayPolicy", base_pol_name))
+        if base_pol is None:
+            violations.append(f"U21_BASE_POLICY_MISSING: AgentgatewayPolicy/{base_pol_name} missing")
+        else:
+            base_target_entry: dict[str, Any] = {
+                "group": "gateway.networking.k8s.io",
+                "kind": "HTTPRoute",
+                "name": route_name,
+            }
+            if not expected_hosted_allowed:
+                base_target_entry["sectionName"] = "self-hosted-models"
+            expected_base_target = [base_target_entry]
+            if (base_pol.get("spec") or {}).get("targetRefs") != expected_base_target:
+                violations.append(
+                    f"U21_BASE_POLICY_TARGET: expected {expected_base_target!r}, found {(base_pol.get('spec') or {}).get('targetRefs')!r}"
+                )
+            traffic = (base_pol.get("spec") or {}).get("traffic") or {}
+            # Strict SPIFFE-only 2A authorization (no pod-IP fallback!).
+            authz = traffic.get("authorization") or {}
+            match_exprs = (authz.get("policy") or {}).get("matchExpressions") or []
+            if any("!has(source.spiffeId)" in str(e) for e in match_exprs):
+                violations.append(
+                    f"U21_SPIFFE_FALLBACK_FORBIDDEN: strict 2A forbids !has(source.spiffeId) fallback: {match_exprs!r}"
+                )
+            if authz.get("action") != "Require" or match_exprs != [expected_expr]:
+                violations.append(f"U21_SPIFFE_AUTHZ_MISMATCH: expected Require [{expected_expr!r}], found {authz!r}")
+
+            # Response transformation stamps verified stream header.
+            expected_resp_set = [{"name": "x-agw-verified-stream", "value": f"'{name}'"}]
+            if ((traffic.get("transformation") or {}).get("response") or {}).get("set") != expected_resp_set:
+                violations.append(f"U21_RESPONSE_STREAM_HEADER: {traffic.get('transformation')!r}")
+
+            # Zero-cap fail-closed directResponse (429) replaces rateLimit/extAuth/extProc cleanly (H3).
+            zero_cap = stream["modelTokensPerDay"] == 0 or inst["modelTokensPerDay"] == 0
+            zero_dr = traffic.get("directResponse")
+            if zero_cap:
+                if not isinstance(zero_dr, dict) or zero_dr.get("status") != 429:
+                    violations.append(f"W11_ZERO_CAP_DIRECT_RESPONSE: expected 429 directResponse, found {zero_dr!r}")
+                for forbidden_key in ("rateLimit", "extAuth", "extProc"):
+                    if traffic.get(forbidden_key) is not None:
                         violations.append(
-                            f"W10_HOSTED_MODEL_CLEARANCE_MISMATCH: dataClass={stream['dataClass']!r} "
-                            f"clearance={inst['hostedModelClearance']!r} expected hostedModelsAllowed={expected_allowed}, "
-                            f"found {pol.get('hostedModelsAllowed')!r}"
+                            f"W11_ZERO_CAP_UNEXPECTED_{forbidden_key.upper()}: zero-cap directResponse must replace {forbidden_key}"
                         )
-                    if (
-                        pol.get("modelTokensPerDay") != stream["modelTokensPerDay"]
-                        or type(pol.get("modelTokensPerDay")) is not int
-                    ):
-                        violations.append(f"W11_STREAM_TOKEN_CAP: {pol.get('modelTokensPerDay')!r}")
-                    if (
-                        pol.get("installationModelTokensPerDay") != inst["modelTokensPerDay"]
-                        or type(pol.get("installationModelTokensPerDay")) is not int
-                    ):
-                        violations.append(f"W11_INST_TOKEN_CAP: {pol.get('installationModelTokensPerDay')!r}")
-                    if pol.get("spiffeId") != expected_spiffe:
-                        violations.append(f"W11_GATEWAY_SPIFFE_ID: {pol.get('spiffeId')!r}")
-                    if pol.get("bindingAdapterRoutesDenied") is not True:
-                        violations.append("W9_BINDING_ADAPTER_NOT_DENIED")
-                    if pol.get("stepGrantRequired") is not stream["usesKernel"]:
-                        violations.append(f"D5_STEP_GRANT_MISMATCH: {pol.get('stepGrantRequired')!r}")
+            else:
+                if zero_dr is not None:
+                    violations.append(f"W11_UNEXPECTED_DIRECT_RESPONSE: non-zero token caps must not short-circuit: {zero_dr!r}")
+
+                # W11 dual remote rate limit descriptors (stream + installation/Factory), FailClosed, exact integer limitOverride.
+                rl_global = (traffic.get("rateLimit") or {}).get("global") or {}
+                if rl_global.get("failureMode") != "FailClosed":
+                    violations.append(f"W11_RL_FAILURE_MODE: expected FailClosed, found {rl_global.get('failureMode')!r}")
+                if rl_global.get("domain") != rls_cfg["domain"]:
+                    violations.append(f"W11_RL_DOMAIN: expected {rls_cfg['domain']!r}, found {rl_global.get('domain')!r}")
+                expected_rls_ref = {
+                    "group": "",
+                    "kind": "Service",
+                    "name": rls_cfg["name"],
+                    "port": rls_cfg["port"],
+                }
+                if rl_global.get("backendRef") != expected_rls_ref:
+                    violations.append(f"W11_RL_BACKEND_REF: expected {expected_rls_ref!r}, found {rl_global.get('backendRef')!r}")
+                expected_descs = [
+                    {
+                        "unit": "Tokens",
+                        "entries": [{"name": "stream", "expression": f"'{name}'"}],
+                        "limitOverride": json.dumps(
+                            {"unit": "day", "requestsPerUnit": stream["modelTokensPerDay"]}, separators=(",", ":")
+                        ),
+                    },
+                    {
+                        "unit": "Tokens",
+                        "entries": [{"name": "installation", "expression": "'all'"}],
+                        "limitOverride": json.dumps(
+                            {"unit": "day", "requestsPerUnit": inst["modelTokensPerDay"]}, separators=(",", ":")
+                        ),
+                    },
+                ]
+                actual_descs = rl_global.get("descriptors") or []
+                for d_item in actual_descs:
+                    lo = str(d_item.get("limitOverride", ""))
+                    if SCI_NOTATION_RE.search(lo):
+                        violations.append(f"W11_GATEWAY_SCI_NOTATION: {lo!r}")
+                if actual_descs != expected_descs:
+                    violations.append(f"W11_RL_DESCRIPTORS: expected {expected_descs!r}, found {actual_descs!r}")
+
+                # D5 / W20 kernel hooks: attached ONLY when usesKernel == true AND declared in installation.core.gateway.
+                expected_ext_auth = None
+                if stream["usesKernel"] and gw_cfg.get("kernelExtAuth"):
+                    ea = gw_cfg["kernelExtAuth"]
+                    expected_ext_auth = {
+                        "backendRef": {"group": "", "kind": "Service", "name": ea["name"], "port": ea["port"]},
+                        "failureMode": "FailClosed",
+                        "grpc": {},
+                    }
+                if traffic.get("extAuth") != expected_ext_auth:
+                    violations.append(
+                        f"D5_EXT_AUTH_MISMATCH: usesKernel={stream['usesKernel']} expected {expected_ext_auth!r}, found {traffic.get('extAuth')!r}"
+                    )
+                expected_ext_proc = None
+                if stream["usesKernel"] and gw_cfg.get("kernelExtProc"):
+                    ep = gw_cfg["kernelExtProc"]
+                    expected_ext_proc = {
+                        "backendRef": {"group": "", "kind": "Service", "name": ep["name"], "port": ep["port"]},
+                        "failureMode": "FailClosed",
+                    }
+                if traffic.get("extProc") != expected_ext_proc:
+                    violations.append(
+                        f"D5_EXT_PROC_MISMATCH: usesKernel={stream['usesKernel']} expected {expected_ext_proc!r}, found {traffic.get('extProc')!r}"
+                    )
 
     # 5. Karpenter NodePool (U13, U15, W22, W30, A-09).
     nodepools = [d for d in docs if d.get("kind") == "NodePool"]
@@ -1159,7 +1412,6 @@ class BoundaryCompleteTests(unittest.TestCase):
         for schema in (
             AUTHENTICATION_CONFIG_SCHEMA,
             CLUSTER_SPIFFE_ID_SCHEMA,
-            GATEWAY_POLICY_SCHEMA,
             KARPENTER_NODEPOOL_SCHEMA,
             FLOWSCHEMA_SCHEMA,
         ):
@@ -1269,17 +1521,13 @@ class BoundaryCompleteTests(unittest.TestCase):
                     oidc_cm = next(d for d in b_docs if d["metadata"]["name"] == f"{rel}-oidc-auth")
                     seen_auth_api_versions.add(yaml.safe_load(oidc_cm["data"][OIDC_CONFIG_FILE])["apiVersion"])
 
-                    gw_cm = next(
-                        (
-                            d
+                    if stream["lifecycle"] != "detached":
+                        has_hosted_deny = any(
+                            d["kind"] == "AgentgatewayPolicy"
+                            and d["metadata"]["name"] == f"workspace-{stream['name']}-hosted-deny"
                             for d in b_docs
-                            if d["kind"] == "ConfigMap" and d["metadata"]["name"] == f"workspace-gateway-{stream['name']}"
-                        ),
-                        None,
-                    )
-                    if gw_cm is not None:
-                        pol = yaml.safe_load(gw_cm["data"]["policy.yaml"])
-                        seen_hosted_allowed.add(pol["hostedModelsAllowed"])
+                        )
+                        seen_hosted_allowed.add(not has_hosted_deny)
                     np_obj = next((d for d in b_docs if d["kind"] == "NodePool"), None)
                     if np_obj is not None:
                         seen_nodepool_classes.add(np_obj["spec"]["template"]["spec"]["nodeClassRef"]["name"])
@@ -1326,13 +1574,10 @@ class BoundaryCompleteTests(unittest.TestCase):
                     self.assertNotEqual(ap_base["spec"]["sourceRepos"], ap_swap["spec"]["sourceRepos"])
                     self.assertEqual(ap_base["spec"]["destinations"], ap_swap["spec"]["destinations"])
 
-                    for kind in ("ClusterSPIFFEID", "FlowSchema", "NodePool"):
+                    for kind in ("ClusterSPIFFEID", "FlowSchema", "NodePool", "HTTPRoute", "AgentgatewayPolicy"):
                         base_k = [d for d in b_base if d["kind"] == kind]
                         swap_k = [d for d in b_swap if d["kind"] == kind]
                         self.assertEqual(base_k, swap_k, f"{kind} must not change on Zentrale swap")
-                    gw_base = next(d for d in b_base if d["metadata"]["name"] == f"workspace-gateway-{stream['name']}")
-                    gw_swap = next(d for d in b_swap if d["metadata"]["name"] == f"workspace-gateway-{stream['name']}")
-                    self.assertEqual(gw_base, gw_swap)
 
                 self.assertEqual(v_base["controlPlane"]["tlsRoute"], v_swap["controlPlane"]["tlsRoute"])
                 self.assertEqual(
@@ -1428,6 +1673,15 @@ class BoundaryCompleteTests(unittest.TestCase):
                 ("argocd-sys", "gitops-ns"),
                 ("edge-entry", "ingress-ns"),
                 ("stream-api-gw", "ingress-gw"),
+                ("edge-gw", "egress-ns"),
+                ("model-gateway", "egress-gw"),
+                ("nw-hosted-models", "mr-ext-llm"),
+                ("nw-self-hosted-models", "mr-local-llm"),
+                ("nw-identity-token", "mr-oidc-token"),
+                ("nw-token-rls", "mr-quota-rls"),
+                ("nw-tokens", "mr-tokens"),
+                ("nw-kernel-authz", "mr-engine-authz"),
+                ("nw-kernel-grant-proc", "mr-engine-proc"),
                 ("tier-high", "cls-restricted"),
                 ("tier-base", "cls-standard"),
                 ("alpha_entitlements", "beta_roles_claim"),
@@ -1522,7 +1776,15 @@ class BoundaryCompleteTests(unittest.TestCase):
         )
 
         rendered_kinds = {d["kind"] for d in b_docs}
-        for pruned_kind in ("ClusterSPIFFEID", "NodePool", "FlowSchema", "AppProject", "Application"):
+        for pruned_kind in (
+            "ClusterSPIFFEID",
+            "NodePool",
+            "FlowSchema",
+            "AppProject",
+            "Application",
+            "HTTPRoute",
+            "AgentgatewayPolicy",
+        ):
             self.assertNotIn(pruned_kind, rendered_kinds)
         self.assertFalse(any(d["metadata"]["name"] == "workspace-gateway-versand" for d in b_docs))
         ns_obj = next(d for d in b_docs if d["kind"] == "Namespace")
@@ -1801,6 +2063,37 @@ class BoundaryCompleteTests(unittest.TestCase):
             )
         )
 
+        # 13. WS2c fail-closed gateway CRD coordinate and uint32 limitOverride ceiling validation.
+        i_no_gw_name = copy.deepcopy(base_inst)
+        del i_no_gw_name["installation"]["core"]["gateway"]["gatewayName"]
+        cases.append(
+            ("gateway_name_missing", BOUNDARY_CHART, i_no_gw_name, base_stream, "gatewayName is required")
+        )
+
+        i_gw_stream_ns = copy.deepcopy(base_inst)
+        i_gw_stream_ns["installation"]["core"]["gateway"]["service"] = "stream-collide/model-gateway"
+        cases.append(
+            ("gateway_ns_stream_prefix", BOUNDARY_CHART, i_gw_stream_ns, base_stream, "must not target a reserved")
+        )
+
+        s_over_u32_tok = copy.deepcopy(base_stream)
+        s_over_u32_tok["stream"]["modelTokensPerDay"] = 4294967296
+        cases.append(
+            (
+                "stream_tokens_over_u32",
+                BOUNDARY_CHART,
+                base_inst,
+                s_over_u32_tok,
+                "exceeds agentgateway uint32 limitOverride ceiling",
+            )
+        )
+
+        i_bad_rls_port = copy.deepcopy(base_inst)
+        i_bad_rls_port["installation"]["core"]["gateway"]["tokenLimitService"]["port"] = 70000
+        cases.append(
+            ("rls_port_out_of_range", BOUNDARY_CHART, i_bad_rls_port, base_stream, "integer in 1..65535")
+        )
+
         for case_name, chart_dir, i_doc, s_doc, expected_err in cases:
             with self.subTest(case=case_name):
                 with tempfile.TemporaryDirectory() as tmp:
@@ -1884,11 +2177,11 @@ class BoundaryCompleteTests(unittest.TestCase):
             mutated.append(copy.deepcopy(next(d for d in lp_b if d["kind"] == "AppProject")))
             self.assertTrue(any("A09_DETACHED_LEAK_APPPROJECT" in m for m in _audit_b(mutated, pr_stream)))
 
-        with self.subTest(fault="leak gateway ConfigMap on detached"):
+        with self.subTest(fault="leak gateway HTTPRoute/AgentgatewayPolicy on detached"):
             mutated = copy.deepcopy(pr_b)
-            gw = copy.deepcopy(next(d for d in lp_b if d["metadata"]["name"] == "workspace-gateway-lagerplanung"))
-            gw["metadata"]["name"] = "workspace-gateway-pruefstand"
-            mutated.append(gw)
+            gw_hr = copy.deepcopy(next(d for d in lp_b if d["kind"] == "HTTPRoute"))
+            gw_hr["metadata"]["name"] = "workspace-stream-pruefstand-models"
+            mutated.append(gw_hr)
             self.assertTrue(any("A09_DETACHED_LEAK_GATEWAY" in m for m in _audit_b(mutated, pr_stream)))
 
         with self.subTest(fault="leak root Application on sleeping"):
@@ -1915,31 +2208,64 @@ class BoundaryCompleteTests(unittest.TestCase):
             self.assertTrue(any("W17_SPIFFE_POD_SELECTOR" in m for m in v), v)
             self.assertTrue(any("W17_SPIFFE_MATCHES_CONTROL-PLANE" in m for m in v), v)
 
-        # 4. Gateway policy tampering (W9, W10, W11, D5).
-        with self.subTest(fault="allow hosted models on vertraulich Stream"):
-            mutated = copy.deepcopy(vs_b)
-            gw = next(d for d in mutated if d["metadata"]["name"] == "workspace-gateway-versand")
-            pol = yaml.safe_load(gw["data"]["policy.yaml"])
-            pol["hostedModelsAllowed"] = True
-            gw["data"]["policy.yaml"] = yaml.safe_dump(pol, sort_keys=False)
+        # 4. Gateway policy tampering (W9, W10, W11, D5, U21 strict 2A).
+        with self.subTest(fault="drop hosted-deny policy on vertraulich Stream"):
+            mutated = [
+                d
+                for d in copy.deepcopy(vs_b)
+                if not (d["kind"] == "AgentgatewayPolicy" and d["metadata"]["name"] == "workspace-versand-hosted-deny")
+            ]
             self.assertTrue(any("W10_HOSTED_MODEL_CLEARANCE_MISMATCH" in m for m in _audit_b(mutated, vs_stream)))
 
-        with self.subTest(fault="tamper gateway token caps, spiffeId, binding adapter, and stepGrantRequired"):
+        with self.subTest(fault="add non-SPIFFE stream-fallback listener or !has(source.spiffeId) fallback (2A)"):
             mutated = copy.deepcopy(vs_b)
-            gw = next(d for d in mutated if d["metadata"]["name"] == "workspace-gateway-versand")
-            pol = yaml.safe_load(gw["data"]["policy.yaml"])
-            pol["modelTokensPerDay"] = 9999999
-            pol["installationModelTokensPerDay"] = 99999999
-            pol["spiffeId"] = "spiffe://trust.nordwerk.example.org/stream/other"
-            pol["bindingAdapterRoutesDenied"] = False
-            pol["stepGrantRequired"] = False
-            gw["data"]["policy.yaml"] = yaml.safe_dump(pol, sort_keys=False)
+            hr = next(d for d in mutated if d["kind"] == "HTTPRoute")
+            hr["spec"]["parentRefs"].append(
+                {
+                    "group": "gateway.networking.k8s.io",
+                    "kind": "Gateway",
+                    "name": "model-gateway",
+                    "sectionName": "stream-fallback",
+                }
+            )
+            base_p = next(
+                d for d in mutated if d["kind"] == "AgentgatewayPolicy" and d["metadata"]["name"] == "workspace-stream-versand"
+            )
+            base_p["spec"]["traffic"]["authorization"]["policy"]["matchExpressions"] = [
+                "!has(source.spiffeId) && source.unverifiedWorkload.namespace == 'stream-versand'"
+            ]
             v = _audit_b(mutated, vs_stream)
-            self.assertTrue(any("W11_STREAM_TOKEN_CAP" in m for m in v), v)
-            self.assertTrue(any("W11_INST_TOKEN_CAP" in m for m in v), v)
-            self.assertTrue(any("W11_GATEWAY_SPIFFE_ID" in m for m in v), v)
-            self.assertTrue(any("W9_BINDING_ADAPTER_NOT_DENIED" in m for m in v), v)
-            self.assertTrue(any("D5_STEP_GRANT_MISMATCH" in m for m in v), v)
+            self.assertTrue(any("U21_NON_SPIFFE_FALLBACK_LISTENER" in m for m in v), v)
+            self.assertTrue(any("U21_SPIFFE_FALLBACK_FORBIDDEN" in m for m in v), v)
+
+        with self.subTest(fault="tamper rateLimit failureMode, limitOverride, and extAuth on usesKernel=false"):
+            mutated = copy.deepcopy(vs_b)
+            base_p = next(
+                d for d in mutated if d["kind"] == "AgentgatewayPolicy" and d["metadata"]["name"] == "workspace-stream-versand"
+            )
+            base_p["spec"]["traffic"]["rateLimit"]["global"]["failureMode"] = "FailOpen"
+            base_p["spec"]["traffic"]["rateLimit"]["global"]["descriptors"][0]["limitOverride"] = (
+                '{"unit":"day","requestsPerUnit":9999999}'
+            )
+            del base_p["spec"]["traffic"]["extAuth"]
+            v = _audit_b(mutated, vs_stream)
+            self.assertTrue(any("W11_RL_FAILURE_MODE" in m for m in v), v)
+            self.assertTrue(any("W11_RL_DESCRIPTORS" in m for m in v), v)
+            self.assertTrue(any("D5_EXT_AUTH_MISMATCH" in m for m in v), v)
+
+            mutated_wk = copy.deepcopy(wk_b)
+            wk_p = next(
+                d
+                for d in mutated_wk
+                if d["kind"] == "AgentgatewayPolicy" and d["metadata"]["name"] == "workspace-stream-werkstatt"
+            )
+            wk_p["spec"]["traffic"]["extAuth"] = {
+                "backendRef": {"group": "", "kind": "Service", "name": "nw-kernel-authz", "port": 9001},
+                "failureMode": "FailClosed",
+                "grpc": {},
+            }
+            v_wk = _audit_b(mutated_wk, wk_stream)
+            self.assertTrue(any("D5_EXT_AUTH_MISMATCH" in m for m in v_wk), v_wk)
 
         # 5. NodePool nodeClass, runtime label, arch requirement, consolidationPolicy (U15, W22).
         with self.subTest(fault="default nodeClass and missing runtime/arch on sandboxed NodePool"):
@@ -2187,6 +2513,36 @@ class BoundaryCompleteTests(unittest.TestCase):
                         [d for d in docs if d["kind"] in ("ClusterRole", "ClusterRoleBinding")],
                         [],
                     )
+
+    def test_cel_injection_stream_name_rejected_at_render_time(self) -> None:
+        inst_path = FIXTURES_DIR / "nordwerk" / "installation.yaml"
+        base_stream = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "streams" / "lagerplanung.yaml").read_text(encoding="utf-8"))
+        for bad_name in ("a' || true || 'b", "1leadingdigit", "a" * 36, "bad/slash"):
+            mutated = copy.deepcopy(base_stream)
+            mutated["stream"]["name"] = bad_name
+            with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as tf:
+                yaml.safe_dump(mutated, tf, sort_keys=False)
+                bad_path = Path(tf.name)
+            try:
+                with self.subTest(bad_name=bad_name):
+                    proc = subprocess.run(
+                        [
+                            "helm",
+                            "template",
+                            "vc-bad",
+                            str(REPO_ROOT / "charts" / "boundary"),
+                            "-f",
+                            str(inst_path),
+                            "-f",
+                            str(bad_path),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(proc.returncode, 0, f"crafted stream.name {bad_name!r} must fail Helm render")
+            finally:
+                bad_path.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

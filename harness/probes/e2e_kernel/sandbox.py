@@ -208,6 +208,15 @@ def build_synthetic_installation_doc(
                 "service": "core-sys/model-gateway",
                 "port": 8443,
                 "podSelector": {"app.kubernetes.io/name": "model-gateway"},
+                "gatewayName": "model-gateway",
+                "hostedBackend": "hosted-models",
+                "selfHostedBackend": "self-hosted-models",
+                "identityBackend": "identity-token-endpoint",
+                "tokenLimitService": {
+                    "name": "gateway-ratelimit",
+                    "port": 8081,
+                    "domain": "workspace-tokens",
+                },
             },
             "telemetry": {
                 "service": "core-sys/otel-collector",

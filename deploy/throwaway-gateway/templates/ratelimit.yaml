@@ -1,0 +1,236 @@
+{{- /* Feature: WS2c */ -}}
+{{- /* Shared 24-hour Envoy rls.proto token counter (owner decision 1B): envoyproxy/ratelimit + Valkey. */ -}}
+{{- $ns := required "namespace is required" .Values.namespace -}}
+{{- $rlsImg := include "throwawayGateway.pinnedImage" (dict "name" "ratelimit" "ref" .Values.images.ratelimit) -}}
+{{- $valkeyImg := include "throwawayGateway.pinnedImage" (dict "name" "valkey" "ref" .Values.images.valkey) -}}
+{{- $rlsSvc := required "rateLimitServiceName is required" .Values.rateLimitServiceName -}}
+{{- $rlsDomain := required "rateLimitDomain is required" .Values.rateLimitDomain -}}
+{{- if or (not (kindIs "string" $rlsDomain)) (not (regexMatch "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$" $rlsDomain)) -}}
+{{- fail (printf "rateLimitDomain must be a valid DNS label, got %q" $rlsDomain) -}}
+{{- end -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: gateway-valkey
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwawayGateway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: gateway-valkey
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: gateway-valkey
+  ports:
+    - name: redis
+      port: 6379
+      targetPort: redis
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway-valkey
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwawayGateway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: gateway-valkey
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: gateway-valkey
+  template:
+    metadata:
+      labels:
+        {{- include "throwawayGateway.labels" . | nindent 8 }}
+        app.kubernetes.io/name: gateway-valkey
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: valkey
+          image: {{ $valkeyImg | quote }}
+          imagePullPolicy: IfNotPresent
+          args:
+            - valkey-server
+            - --save
+            - ""
+            - --appendonly
+            - "no"
+            - --bind
+            - "0.0.0.0"
+            - --port
+            - "6379"
+            - --dir
+            - /tmp
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          ports:
+            - name: redis
+              containerPort: 6379
+              protocol: TCP
+          readinessProbe:
+            tcpSocket:
+              port: redis
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            requests:
+              cpu: 25m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 256Mi
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: gateway-ratelimit-config
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwawayGateway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: gateway-ratelimit
+data:
+  config.yaml: |
+    domain: {{ $rlsDomain | quote }}
+    descriptors:
+      - key: stream
+        rate_limit:
+          unit: day
+          requests_per_unit: 1
+      - key: installation
+        rate_limit:
+          unit: day
+          requests_per_unit: 1
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $rlsSvc | quote }}
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwawayGateway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: gateway-ratelimit
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: gateway-ratelimit
+  ports:
+    - name: grpc
+      port: 8081
+      targetPort: grpc
+      protocol: TCP
+      appProtocol: kubernetes.io/h2c
+    - name: http
+      port: 8080
+      targetPort: http
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway-ratelimit
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwawayGateway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: gateway-ratelimit
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: gateway-ratelimit
+  template:
+    metadata:
+      labels:
+        {{- include "throwawayGateway.labels" . | nindent 8 }}
+        app.kubernetes.io/name: gateway-ratelimit
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: ratelimit
+          image: {{ $rlsImg | quote }}
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/ratelimit
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          env:
+            - name: LOG_LEVEL
+              value: info
+            - name: USE_STATSD
+              value: "false"
+            - name: REDIS_SOCKET_TYPE
+              value: tcp
+            - name: REDIS_URL
+              value: gateway-valkey:6379
+            - name: RUNTIME_ROOT
+              value: /data
+            - name: RUNTIME_SUBDIRECTORY
+              value: ratelimit
+            - name: RUNTIME_WATCH_ROOT
+              value: "false"
+            - name: RUNTIME_IGNOREDOTFILES
+              value: "true"
+            - name: PORT
+              value: "8080"
+            - name: GRPC_PORT
+              value: "8081"
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+            - name: grpc
+              containerPort: 8081
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /healthcheck
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          volumeMounts:
+            - name: config
+              mountPath: /data/ratelimit/config
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            requests:
+              cpu: 25m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 256Mi
+      volumes:
+        - name: config
+          configMap:
+            name: gateway-ratelimit-config
+        - name: tmp
+          emptyDir:
+            sizeLimit: 16Mi

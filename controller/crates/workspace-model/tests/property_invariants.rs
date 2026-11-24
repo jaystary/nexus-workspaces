@@ -109,6 +109,14 @@ installation:
       port: 8080
       podSelector:
         app: gateway
+      gatewayName: model-gateway
+      hostedBackend: hosted-models
+      selfHostedBackend: self-hosted-models
+      identityBackend: identity-token
+      tokenLimitService:
+        name: token-rls
+        port: 8081
+        domain: prop-tokens
     telemetry:
       service: obs-sys/otel
       port: 4317

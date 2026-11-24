@@ -1242,6 +1242,42 @@ fn check_installation_consistency_and_w31(
         }
     }
 
+    // W11 / D22: when installation.core is present, agentgateway's Envoy rls.proto limitOverride
+    // uses uint32 requestsPerUnit (ceiling 4_294_967_295). Reject larger caps at PR check time so
+    // check never admits a declaration that charts/boundary/templates/gateway.yaml refuses.
+    if inst.core.is_some() {
+        let max_u32 = u64::from(u32::MAX);
+        if inst.model_tokens_per_day > max_u32 {
+            push_head(
+                findings,
+                head_inst,
+                "/installation/modelTokensPerDay",
+                "gateway-token-cap-exceeds-u32",
+                "W11",
+                format!(
+                    "`installation.modelTokensPerDay` ({}) exceeds agentgateway uint32 limitOverride ceiling ({max_u32})",
+                    inst.model_tokens_per_day
+                ),
+            );
+        }
+        for entry in &head.streams {
+            let stream = &entry.loaded.doc.stream;
+            if stream.model_tokens_per_day > max_u32 {
+                push_head(
+                    findings,
+                    &entry.loaded,
+                    "/stream/modelTokensPerDay",
+                    "gateway-token-cap-exceeds-u32",
+                    "W11",
+                    format!(
+                        "stream `{}` `modelTokensPerDay` ({}) exceeds agentgateway uint32 limitOverride ceiling ({max_u32})",
+                        stream.name, stream.model_tokens_per_day
+                    ),
+                );
+            }
+        }
+    }
+
     // W31: forbid URL path traversal (`..` / `.`) and targeting Stream virtual-cluster services.
     let inst_urls: Vec<(String, &str, bool)> = {
         let mut list = vec![
@@ -1282,6 +1318,13 @@ fn check_installation_consistency_and_w31(
                 core.metrics_query.as_str(),
                 true,
             ));
+            if let Some(ref token_path) = core.gateway.identity_token_path {
+                list.push((
+                    "/installation/core/gateway/identityTokenPath".to_owned(),
+                    token_path.as_str(),
+                    false,
+                ));
+            }
         }
         for (idx, src) in inst.delivery.catalog_sources.iter().enumerate() {
             list.push((
@@ -1502,6 +1545,14 @@ installation:
       port: 8080
       podSelector:
         app: gateway
+      gatewayName: model-gateway
+      hostedBackend: hosted-models
+      selfHostedBackend: self-hosted-models
+      identityBackend: identity-token
+      tokenLimitService:
+        name: token-rls
+        port: 8081
+        domain: sample-tokens
     telemetry:
       service: obs-sys/otel
       port: 4317

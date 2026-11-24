@@ -1,0 +1,247 @@
+{{- /* Feature: WS2c */ -}}
+{{- /* Pinned agentgateway v1.7.0 controller Deployment, Service, GatewayClass, and RBAC. */ -}}
+{{- $ns := required "namespace is required" .Values.namespace -}}
+{{- $ctrlImg := include "throwawayGateway.pinnedImage" (dict "name" "agentgatewayController" "ref" .Values.images.agentgatewayController) -}}
+{{- $proxy := .Values.images.agentgatewayProxy -}}
+{{- $proxyDigest := required "images.agentgatewayProxy.digest is required" $proxy.digest -}}
+{{- if not (regexMatch "^sha256:[0-9a-f]{64}$" $proxyDigest) -}}
+{{- fail (printf "images.agentgatewayProxy.digest must be sha256:<64-hex>, got %q" $proxyDigest) -}}
+{{- end -}}
+{{- $gwClass := required "gatewayClassName is required" .Values.gatewayClassName -}}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: agentgateway
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwawayGateway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: agentgateway
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ printf "agentgateway-%s" $ns | quote }}
+  labels:
+    {{- include "throwawayGateway.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [namespaces, nodes, pods, services, configmaps, secrets, serviceaccounts]
+    verbs: [get, list, watch]
+  - apiGroups: [discovery.k8s.io]
+    resources: [endpointslices]
+    verbs: [get, list, watch]
+  - apiGroups: [agentgateway.dev]
+    resources: [agentgatewaybackends, agentgatewaymodels, agentgatewayparameters, agentgatewaypolicies]
+    verbs: [get, list, watch]
+  - apiGroups: [agentgateway.dev]
+    resources: [agentgatewaybackends/status, agentgatewaymodels/status, agentgatewayparameters/status, agentgatewaypolicies/status]
+    verbs: [get, patch, update]
+  - apiGroups: [apiextensions.k8s.io]
+    resources: [customresourcedefinitions]
+    verbs: [get, list, watch]
+  - apiGroups: [authentication.k8s.io]
+    resources: [tokenreviews]
+    verbs: [create]
+  - apiGroups: [gateway.networking.k8s.io]
+    resources: [backendtlspolicies, gateways, grpcroutes, httproutes, listenersets, referencegrants, tcproutes, tlsroutes]
+    verbs: [get, list, watch]
+  - apiGroups: [gateway.networking.k8s.io]
+    resources: [backendtlspolicies/status, gatewayclasses/status, gateways/status, grpcroutes/status, httproutes/status, listenersets/status, tcproutes/status, tlsroutes/status]
+    verbs: [patch, update]
+  - apiGroups: [gateway.networking.k8s.io]
+    resources: [gatewayclasses]
+    verbs: [create, get, list, patch, update, watch]
+  - apiGroups: [certificates.k8s.io]
+    resources: [clustertrustbundles]
+    verbs: [get, list, watch]
+  - apiGroups: [apps]
+    resources: [daemonsets, deployments]
+    verbs: [get, list, watch]
+  - apiGroups: [autoscaling]
+    resources: [horizontalpodautoscalers]
+    verbs: [get, list, watch]
+  - apiGroups: [policy]
+    resources: [poddisruptionbudgets]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ printf "agentgateway-%s" $ns | quote }}
+  labels:
+    {{- include "throwawayGateway.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ printf "agentgateway-%s" $ns | quote }}
+subjects:
+  - kind: ServiceAccount
+    name: agentgateway
+    namespace: {{ $ns | quote }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: agentgateway-deployer
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwawayGateway.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [configmaps, secrets, serviceaccounts, services]
+    verbs: [create, delete, get, list, patch, update, watch]
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [create, patch]
+  - apiGroups: [apps]
+    resources: [daemonsets, deployments]
+    verbs: [create, delete, get, list, patch, update, watch]
+  - apiGroups: [autoscaling]
+    resources: [horizontalpodautoscalers]
+    verbs: [create, delete, get, list, patch, update, watch]
+  - apiGroups: [policy]
+    resources: [poddisruptionbudgets]
+    verbs: [create, delete, get, list, patch, update, watch]
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [create, get, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: agentgateway-deployer
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwawayGateway.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: agentgateway-deployer
+subjects:
+  - kind: ServiceAccount
+    name: agentgateway
+    namespace: {{ $ns | quote }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: agentgateway
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwawayGateway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: agentgateway
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: agentgateway
+  ports:
+    - name: grpc-xds-agw
+      port: 9978
+      targetPort: grpc-xds-agw
+      protocol: TCP
+    - name: health
+      port: 9093
+      targetPort: health
+      protocol: TCP
+    - name: metrics
+      port: 9092
+      targetPort: metrics
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agentgateway
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwawayGateway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: agentgateway
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: agentgateway
+  template:
+    metadata:
+      labels:
+        {{- include "throwawayGateway.labels" . | nindent 8 }}
+        app.kubernetes.io/name: agentgateway
+    spec:
+      serviceAccountName: agentgateway
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: controller
+          image: {{ $ctrlImg | quote }}
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop:
+                - ALL
+          ports:
+            - containerPort: 9978
+              name: grpc-xds-agw
+              protocol: TCP
+            - containerPort: 9093
+              name: health
+              protocol: TCP
+            - containerPort: 9092
+              name: metrics
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          startupProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            initialDelaySeconds: 1
+            periodSeconds: 2
+            failureThreshold: 60
+          env:
+            - name: AGW_PROXY_IMAGE_REGISTRY
+              value: {{ $proxy.registry | quote }}
+            - name: AGW_PROXY_IMAGE_REPOSITORY
+              value: {{ $proxy.repository | quote }}
+            - name: AGW_PROXY_IMAGE_TAG
+              value: {{ printf "%s@%s" $proxy.tag $proxyDigest | quote }}
+            - name: AGW_LOG_LEVEL
+              value: info
+            - name: AGW_XDS_SERVICE_NAME
+              value: agentgateway
+            - name: AGW_AGENTGATEWAY_XDS_SERVICE_PORT
+              value: "9978"
+            - name: AGW_XDS_MODE
+              value: tls
+            - name: AGW_AGENTGATEWAY_CLASS_NAME
+              value: {{ $gwClass | quote }}
+            - name: AGW_ENABLE_AGENTGATEWAY_MODELS
+              value: "true"
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: {{ $gwClass | quote }}
+  labels:
+    {{- include "throwawayGateway.labels" . | nindent 4 }}
+spec:
+  controllerName: agentgateway.dev/agentgateway

@@ -310,6 +310,16 @@ def extract_vocabulary(fixture_dir: Path) -> set[str]:
     )
     if "service" in inst["identity"]:
         vocab.add(inst["identity"]["service"])
+    gw = inst["core"]["gateway"]
+    for gw_key in ("gatewayName", "hostedBackend", "selfHostedBackend", "identityBackend"):
+        if gw_key in gw:
+            vocab.add(gw[gw_key])
+    if "tokenLimitService" in gw:
+        vocab.add(gw["tokenLimitService"]["name"])
+        vocab.add(gw["tokenLimitService"]["domain"])
+    for hook_key in ("kernelExtAuth", "kernelExtProc"):
+        if hook_key in gw:
+            vocab.add(gw[hook_key]["name"])
     for kind_cfg in inst["core"]["usageKinds"].values():
         vocab.add(kind_cfg["name"])
     vocab.update(inst["delivery"]["catalogSources"])
@@ -346,7 +356,7 @@ def extract_vocabulary(fixture_dir: Path) -> set[str]:
 # Every invalid counter-example fixture is mapped to:
 #   relative_path_under_fixtures_invalid -> (schema_rel, expected_keywords_set, expected_instance_path)
 INVALID_FIXTURE_EXPECTATIONS: dict[str, tuple[str, set[str], tuple[Any, ...]]] = {
-    # installation (34)
+    # installation (37)
     "installation/extra-top-level-property.yaml": (
         "installation.schema.json",
         {"additionalProperties"},
@@ -516,6 +526,31 @@ INVALID_FIXTURE_EXPECTATIONS: dict[str, tuple[str, set[str], tuple[Any, ...]]] =
         "installation.schema.json",
         {"const"},
         ("installation", "core", "usageKinds", "ownNode", "unit"),
+    ),
+    "installation/gateway-bad-hosted-backend.yaml": (
+        "installation.schema.json",
+        {"pattern"},
+        ("installation", "core", "gateway", "hostedBackend"),
+    ),
+    "installation/gateway-token-limit-service-bad-port.yaml": (
+        "installation.schema.json",
+        {"maximum"},
+        ("installation", "core", "gateway", "tokenLimitService", "port"),
+    ),
+    "installation/gateway-extra-property.yaml": (
+        "installation.schema.json",
+        {"additionalProperties"},
+        ("installation", "core", "gateway"),
+    ),
+    "installation/gateway-missing-token-limit-service.yaml": (
+        "installation.schema.json",
+        {"required"},
+        ("installation", "core", "gateway"),
+    ),
+    "installation/gateway-identity-token-path-traversal.yaml": (
+        "installation.schema.json",
+        {"pattern"},
+        ("installation", "core", "gateway", "identityTokenPath"),
     ),
     # stream (31)
     "stream/extra-top-level-property.yaml": (
@@ -1352,6 +1387,7 @@ class SchemaSuiteTest(unittest.TestCase):
                 FIXTURES_DIR / "invalid/installation/task-budget-field.yaml",
                 FIXTURES_DIR / "invalid/installation/price-field-in-usage-kinds.yaml",
                 FIXTURES_DIR / "invalid/installation/invalid-ring-key.yaml",
+                FIXTURES_DIR / "invalid/installation/gateway-extra-property.yaml",
             ],
             "stream.schema.json": [
                 FIXTURES_DIR / "invalid/stream/extra-top-level-property.yaml",

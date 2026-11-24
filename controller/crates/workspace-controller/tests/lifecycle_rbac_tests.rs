@@ -45,9 +45,9 @@ use workspace_controller::lifecycle::{
     LifecycleStreamDiscovery, LifecycleStreamSnapshot, MAX_POD_GRACE_PERIOD_SECS,
     MIN_POD_GRACE_PERIOD_SECS, ObjectRef, PodCleanupOutcome, PodCleanupReconciler,
     UNVERIFIED_CHECK_GATEWAY_SETTINGS, UNVERIFIED_CHECK_IDENTITY_REGISTRATION,
-    VCLUSTER_MANAGED_BY_LABEL_KEY, VCLUSTER_NAMESPACE_LABEL_KEY, is_active_control_plane_pod,
-    is_synced_workload_pod, parse_lifecycle_stream_namespace, spec_controller_rbac,
-    verify_controller_rbac_spec_w37, verify_rbac_rules_w37,
+    VCLUSTER_MANAGED_BY_LABEL_KEY, VCLUSTER_NAMESPACE_LABEL_KEY, agentgateway_stream_resources,
+    is_active_control_plane_pod, is_synced_workload_pod, parse_lifecycle_stream_namespace,
+    spec_controller_rbac, verify_controller_rbac_spec_w37, verify_rbac_rules_w37,
 };
 use workspace_controller::logging::build_json_subscriber;
 use workspace_controller::rbac::{
@@ -3195,4 +3195,84 @@ async fn live_real_host_vcluster_sleep_cleanup_and_wake_proof() {
     }
 
     join_result.expect("live host vCluster WS7 sleep cleanup and wake proof failed");
+}
+
+#[test]
+fn ws2c_gateway_namespace_config_descriptors_and_rbac_pass_w37() {
+    let ctrl_cfg = ControllerConfig::from_yaml_and_env(
+        Some("namespace: ctrl-ns\nholderIdentity: ctrl-0\ninstallationName: kestrel-inst\n"),
+        |_| None,
+    )
+    .unwrap();
+    let env_ok = |key: &str| -> Option<String> {
+        match key {
+            "WORKSPACE_CONTROLLER_DELIVERY_NAMESPACE" => Some("argocd-sys".to_owned()),
+            "WORKSPACE_CONTROLLER_LABEL_PREFIX" => Some("ws.nordwerk.example.org".to_owned()),
+            "WORKSPACE_CONTROLLER_GATEWAY_NAMESPACE" => Some("edge-gw".to_owned()),
+            _ => None,
+        }
+    };
+    let cfg = LifecycleConfig::from_controller_config_and_env(&ctrl_cfg, env_ok)
+        .unwrap()
+        .expect("lifecycle config active");
+    assert_eq!(
+        cfg.gateway_namespace().map(DnsLabel::as_str),
+        Some("edge-gw")
+    );
+
+    let env_bad = |key: &str| -> Option<String> {
+        match key {
+            "WORKSPACE_CONTROLLER_DELIVERY_NAMESPACE" => Some("argocd-sys".to_owned()),
+            "WORKSPACE_CONTROLLER_LABEL_PREFIX" => Some("ws.nordwerk.example.org".to_owned()),
+            "WORKSPACE_CONTROLLER_GATEWAY_NAMESPACE" => Some("INVALID_GW!".to_owned()),
+            _ => None,
+        }
+    };
+    let err = LifecycleConfig::from_controller_config_and_env(&ctrl_cfg, env_bad).unwrap_err();
+    assert_eq!(err.code(), "lifecycle-config-invalid");
+
+    let descs = agentgateway_stream_resources("edge-gw");
+    assert_eq!(descs.len(), 2);
+    assert_eq!(descs[0].group, "gateway.networking.k8s.io");
+    assert_eq!(descs[0].kind, "HTTPRoute");
+    assert_eq!(descs[0].plural, "httproutes");
+    assert_eq!(descs[0].namespace.as_deref(), Some("edge-gw"));
+    assert_eq!(descs[1].group, "agentgateway.dev");
+    assert_eq!(descs[1].kind, "AgentgatewayPolicy");
+    assert_eq!(descs[1].plural, "agentgatewaypolicies");
+    assert_eq!(descs[1].namespace.as_deref(), Some("edge-gw"));
+
+    let stream = StreamName::parse("versand").unwrap();
+    let rbac = spec_controller_rbac(&stream, "git-hook-hmac");
+    verify_controller_rbac_spec_w37(&rbac).expect("WS2c gateway RBAC rules must satisfy W37");
+    assert!(rbac.cluster_readonly_rules.iter().any(|r| {
+        r.api_groups
+            .as_deref()
+            .is_some_and(|g| g.iter().any(|x| x == "gateway.networking.k8s.io"))
+            && r.resources
+                .as_deref()
+                .is_some_and(|res| res.iter().any(|x| x == "httproutes"))
+    }));
+    assert!(rbac.cluster_readonly_rules.iter().any(|r| {
+        r.api_groups
+            .as_deref()
+            .is_some_and(|g| g.iter().any(|x| x == "agentgateway.dev"))
+            && r.resources
+                .as_deref()
+                .is_some_and(|res| res.iter().any(|x| x == "agentgatewaypolicies"))
+    }));
+
+    // M1: standalone serve config MUST reject stray WORKSPACE_CONTROLLER_GATEWAY_NAMESPACE
+    // unconditionally, even when lifecycle is disabled (lifecycle == None).
+    let stray_gw_err =
+        workspace_controller::serve::ServeSubsystemsConfig::from_controller_config_and_env(
+            &ctrl_cfg,
+            |k| match k {
+                "WORKSPACE_CONTROLLER_GATEWAY_NAMESPACE" => Some("edge-gw".to_owned()),
+                _ => None,
+            },
+        )
+        .err()
+        .expect("stray WORKSPACE_CONTROLLER_GATEWAY_NAMESPACE in standalone mode must fail closed");
+    assert_eq!(stray_gw_err.code(), "config-invalid");
 }

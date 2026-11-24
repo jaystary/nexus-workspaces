@@ -100,7 +100,7 @@ pub struct DetachedPruneReport {
 }
 
 /// Optional custom-resource descriptor for declarative gateway settings inspected during detached
-/// prune verification (`SPEC.md` §§4.4 item 6, 4.6).
+/// prune verification (`SPEC.md` §§4.4 item 6, 4.6; `WS2c`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GatewayResourceDescriptor {
     pub group: String,
@@ -108,6 +108,29 @@ pub struct GatewayResourceDescriptor {
     pub kind: String,
     pub plural: String,
     pub namespace: Option<String>,
+}
+
+/// Returns the standard `agentgateway v1.7.0` per-Stream declarative resource descriptors
+/// (`HTTPRoute` and `AgentgatewayPolicy` in `installation.core.gateway.service`'s namespace;
+/// `SPEC.md` §§4.4 item 6, 4.6; `WS2c`).
+#[must_use]
+pub fn agentgateway_stream_resources(gateway_namespace: &str) -> Vec<GatewayResourceDescriptor> {
+    vec![
+        GatewayResourceDescriptor {
+            group: "gateway.networking.k8s.io".to_owned(),
+            version: "v1".to_owned(),
+            kind: "HTTPRoute".to_owned(),
+            plural: "httproutes".to_owned(),
+            namespace: Some(gateway_namespace.to_owned()),
+        },
+        GatewayResourceDescriptor {
+            group: "agentgateway.dev".to_owned(),
+            version: "v1alpha1".to_owned(),
+            kind: "AgentgatewayPolicy".to_owned(),
+            plural: "agentgatewaypolicies".to_owned(),
+            namespace: Some(gateway_namespace.to_owned()),
+        },
+    ]
 }
 
 /// Read-only callback verifying whether a Stream's external identity-service issuer registration
@@ -147,27 +170,48 @@ pub trait DetachedPruneInspector: Send + Sync {
 pub struct KubeDetachedPruneInspector {
     client: kube::Client,
     config: LifecycleConfig,
-    gateway_resource: Option<GatewayResourceDescriptor>,
+    gateway_resources: Vec<GatewayResourceDescriptor>,
     identity_checker: Option<IdentityPruneCheckFn>,
 }
 
 impl KubeDetachedPruneInspector {
     /// Creates a read-only detached-prune inspector for `config`.
+    ///
+    /// When `config.gateway_namespace()` is set, automatically configures read-only inspection of
+    /// `agentgateway v1.7.0` per-Stream `HTTPRoute` and `AgentgatewayPolicy` resources in that
+    /// namespace (`WS2c`).
     #[must_use]
     pub fn new(client: kube::Client, config: LifecycleConfig) -> Self {
+        let gateway_resources = config
+            .gateway_namespace()
+            .map(|ns| agentgateway_stream_resources(ns.as_str()))
+            .unwrap_or_default();
         Self {
             client,
             config,
-            gateway_resource: None,
+            gateway_resources,
             identity_checker: None,
         }
     }
 
-    /// Configures the declarative gateway-settings resource descriptor (`SPEC.md` §4.4 item 6).
+    /// Configures a declarative gateway-settings resource descriptor (`SPEC.md` §4.4 item 6).
     #[must_use]
     pub fn with_gateway_resource(mut self, descriptor: GatewayResourceDescriptor) -> Self {
-        self.gateway_resource = Some(descriptor);
+        self.gateway_resources.push(descriptor);
         self
+    }
+
+    /// Replaces the declarative gateway-settings resource descriptors (`SPEC.md` §4.4 item 6).
+    #[must_use]
+    pub fn with_gateway_resources(mut self, descriptors: Vec<GatewayResourceDescriptor>) -> Self {
+        self.gateway_resources = descriptors;
+        self
+    }
+
+    /// Returns the configured declarative gateway-settings descriptors.
+    #[must_use]
+    pub fn gateway_resources(&self) -> &[GatewayResourceDescriptor] {
+        &self.gateway_resources
     }
 
     /// Attaches the read-only identity-service issuer registration check (`SPEC.md` §4.6, `WS6`).
@@ -421,37 +465,63 @@ impl DetachedPruneInspector for KubeDetachedPruneInspector {
             remaining.insert(obj);
         }
 
-        // 6. Gateway settings object (`SPEC.md` §4.4 item 6): fail closed via `unverified_checks`
-        //    until Part 3 (`WS2c`/`WS3b`) supplies the chosen gateway API descriptor.
-        if let Some(ref gw) = self.gateway_resource {
-            let gw_gvk = GroupVersionKind::gvk(&gw.group, &gw.version, &gw.kind);
-            let objs = match gw.namespace.as_deref() {
-                Some(ns) => {
-                    self.list_dynamic_namespaced(
-                        &gw_gvk,
-                        &gw.plural,
-                        ns,
-                        &[&stream_selector],
-                        &[stream_ns.as_str(), stream.as_str()],
-                        "list_gateway_settings",
-                    )
-                    .await?
+        // 6. Declarative gateway settings (`SPEC.md` §4.4 item 6; `WS2c`): inspect every
+        //    configured gateway CRD (`HTTPRoute` + `AgentgatewayPolicy` in `<core.gateway.namespace>`)
+        //    by label selector AND deterministic candidate names. In kernel-integrated mode without
+        //    configured gateway descriptors, fail closed via `unverified_checks`; in standalone mode
+        //    (`spire_enabled() == false`, no `installation.core`), no gateway exists to prune.
+        if !self.gateway_resources.is_empty() {
+            let gw_route_name = format!("workspace-stream-{}-models", stream.as_str());
+            let gw_policy_name = format!("workspace-stream-{}", stream.as_str());
+            let gw_hosted_deny_name = format!("workspace-{}-hosted-deny", stream.as_str());
+            for gw in &self.gateway_resources {
+                let gw_gvk = GroupVersionKind::gvk(&gw.group, &gw.version, &gw.kind);
+                let candidate_names: Vec<&str> = match gw.kind.as_str() {
+                    "HTTPRoute" => {
+                        vec![gw_route_name.as_str(), stream_ns.as_str(), stream.as_str()]
+                    }
+                    "AgentgatewayPolicy" => vec![
+                        gw_policy_name.as_str(),
+                        gw_hosted_deny_name.as_str(),
+                        stream_ns.as_str(),
+                        stream.as_str(),
+                    ],
+                    _ => vec![
+                        gw_route_name.as_str(),
+                        gw_policy_name.as_str(),
+                        gw_hosted_deny_name.as_str(),
+                        stream_ns.as_str(),
+                        stream.as_str(),
+                    ],
+                };
+                let objs = match gw.namespace.as_deref() {
+                    Some(ns) => {
+                        self.list_dynamic_namespaced(
+                            &gw_gvk,
+                            &gw.plural,
+                            ns,
+                            &[&stream_selector],
+                            &candidate_names,
+                            "list_gateway_settings",
+                        )
+                        .await?
+                    }
+                    None => {
+                        self.list_dynamic_cluster(
+                            &gw_gvk,
+                            &gw.plural,
+                            &stream_selector,
+                            &candidate_names,
+                            "list_gateway_settings",
+                        )
+                        .await?
+                    }
+                };
+                for obj in objs {
+                    remaining.insert(obj);
                 }
-                None => {
-                    self.list_dynamic_cluster(
-                        &gw_gvk,
-                        &gw.plural,
-                        &stream_selector,
-                        &[stream_ns.as_str(), stream.as_str()],
-                        "list_gateway_settings",
-                    )
-                    .await?
-                }
-            };
-            for obj in objs {
-                remaining.insert(obj);
             }
-        } else {
+        } else if self.config.spire_enabled() {
             unverified.insert(UNVERIFIED_CHECK_GATEWAY_SETTINGS.to_owned());
         }
 

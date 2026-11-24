@@ -48,6 +48,14 @@ installation:
       port: 8080
       podSelector:
         app.kubernetes.io/name: edge-gateway
+      gatewayName: model-gateway
+      hostedBackend: nw-hosted-models
+      selfHostedBackend: nw-self-hosted-models
+      identityBackend: nw-identity-token
+      tokenLimitService:
+        name: nw-token-rls
+        port: 8081
+        domain: nw-tokens
     telemetry:
       service: obs-sys/otel-collector
       port: 4317
