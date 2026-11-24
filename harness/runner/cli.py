@@ -275,6 +275,7 @@ def run_live_sandbox_lease_smoke(
         timeout_seconds=5.0,
         poll_interval_seconds=0.2,
         wait_for_pr_drain=False,
+        auto_renew=False,
     )
     lease_b = ExclusiveHostLease(
         active_backend,
@@ -285,6 +286,7 @@ def run_live_sandbox_lease_smoke(
         timeout_seconds=0.0,
         poll_interval_seconds=0.1,
         wait_for_pr_drain=False,
+        auto_renew=False,
     )
 
     try:
@@ -292,6 +294,21 @@ def run_live_sandbox_lease_smoke(
             active_backend.delete_lease(namespace, lease_name)
 
         record_a = lease_a.acquire()
+
+        # Isolated runs must also be refused while the exclusive Lease is held (H6).
+        try:
+            wait_until_lease_free(
+                active_backend,
+                name=lease_name,
+                namespace=namespace,
+                timeout_seconds=0.0,
+            )
+        except LeaseAcquisitionTimeoutError:
+            pass
+        else:
+            raise RuntimeError(
+                f"Lease isolation failure: wait_until_lease_free allowed run while {namespace}/{lease_name} was held by {holder_a}"
+            )
 
         # Contender B must be cleanly refused while A holds the active Lease.
         try:
@@ -303,14 +320,43 @@ def run_live_sandbox_lease_smoke(
                 f"Lease serialization failure: {holder_b} acquired {namespace}/{lease_name} while held by {holder_a}"
             )
 
+        # Holder A renews the Lease explicitly; resourceVersion must advance and B stays refused.
+        renewed_a = lease_a.renew()
+        if renewed_a.holder_identity != holder_a or lease_a.renew_count < 1:
+            raise RuntimeError(
+                f"Lease renewal failure: holder={renewed_a.holder_identity!r} renew_count={lease_a.renew_count}"
+            )
+        if not renewed_a.resource_version or renewed_a.resource_version == record_a.resource_version:
+            raise RuntimeError(
+                f"Lease renewal did not advance resourceVersion: before={record_a.resource_version!r} "
+                f"after={renewed_a.resource_version!r}"
+            )
+        try:
+            lease_b.acquire()
+        except LeaseAcquisitionTimeoutError:
+            pass
+        else:
+            raise RuntimeError(
+                f"Lease serialization failure after renewal: {holder_b} acquired {namespace}/{lease_name} while held by {holder_a}"
+            )
+
         lease_a.release()
+
+        # Once released, wait_until_lease_free must pass immediately.
+        wait_until_lease_free(
+            active_backend,
+            name=lease_name,
+            namespace=namespace,
+            timeout_seconds=0.0,
+        )
 
         # After A releases, B must be able to acquire and release cleanly.
         record_b = lease_b.acquire()
         lease_b.release()
-        if record_b.lease_transitions < 1:
+        if record_b.lease_transitions < 1 or record_b.took_over_expired:
             raise RuntimeError(
-                f"expected leaseTransitions >= 1 after handoff, got {record_b.lease_transitions}"
+                f"expected clean handoff with leaseTransitions >= 1 and tookOverExpired=False, "
+                f"got transitions={record_b.lease_transitions} expired={record_b.took_over_expired}"
             )
         return record_a
     finally:

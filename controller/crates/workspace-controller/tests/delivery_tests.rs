@@ -784,6 +784,37 @@ async fn spec_rbac_write_only_mode_works_without_get_list_or_update_verbs() {
         DeliveryAction::Noop
     );
 
+    // 4b. Wake (`sleeping` -> `active`): re-registers cluster Secret cleanly and becomes Noop again!
+    cluster.set_stream("harbor", Lifecycle::Active);
+    assert_eq!(
+        reconciler.reconcile_stream(&harbor).await.unwrap().action,
+        DeliveryAction::Created
+    );
+    let woken = cluster.delivery_secret("workspace-cluster-harbor").unwrap();
+    let woken_rv = woken.metadata.resource_version.clone();
+    let woken_json: serde_json::Value =
+        serde_json::from_str(&secret_data_str(&woken, "config")).unwrap();
+    assert_eq!(woken_json["tlsClientConfig"]["caData"], CA_V2_B64);
+    assert_eq!(woken_json["tlsClientConfig"]["certData"], CERT_V2_B64);
+    assert_eq!(
+        reconciler.reconcile_stream(&harbor).await.unwrap().action,
+        DeliveryAction::Noop
+    );
+    assert_eq!(
+        cluster
+            .delivery_secret("workspace-cluster-harbor")
+            .unwrap()
+            .metadata
+            .resource_version,
+        woken_rv
+    );
+    // Return harbor to sleeping to leave post-sleep state clean.
+    cluster.set_stream("harbor", Lifecycle::Sleeping);
+    assert_eq!(
+        reconciler.reconcile_stream(&harbor).await.unwrap().action,
+        DeliveryAction::Deleted
+    );
+
     cluster.set_stream("cedar", Lifecycle::Detached);
     assert_eq!(
         reconciler.reconcile_stream(&cedar).await.unwrap().action,
@@ -2255,4 +2286,760 @@ async fn live_k3s_delivery_secret_smoke_test() {
     assert!(sa_api.get_opt(sa_name).await.unwrap().is_none());
 
     join_result.expect("live k3s smoke test assertions failed");
+}
+
+/// Live `vcluster 0.37.7` full-lifecycle delivery reconciler proof (`WS5`, Issue `#16`):
+/// exercises production `KubeStreamDiscovery` + `KubeDeliveryStore` + `ArgoCdDeliveryAdapter` +
+/// `DeliveryReconciler` under exact `SPEC.md` §5.6 write-only RBAC against a real vCluster
+/// exported access Secret (`vc-<stream>-access`), proving:
+/// 1. Active Stream creates `argocd.argoproj.io/secret-type: cluster` Secret targeting the
+///    vCluster, AND the credentials decoded from that written cluster Secret authenticate live
+///    over strict TLS against the vCluster API server;
+/// 2. Unchanged reconcile is a zero-etcd-write `Noop` (identical `resourceVersion`);
+/// 3. Rotating `vc-<stream>-access` renews the delivery Secret idempotently without touching
+///    unrelated or unowned Secrets (protected by SSA `409 Conflict` and `ClientVerified`
+///    `OwnershipViolation`);
+/// 4. Transitioning to `sleeping` removes the delivery Secret completely (repeat is `Noop`);
+/// 5. Transitioning back to `active` (wake) re-registers the delivery Secret cleanly and
+///    re-authenticates live against the vCluster;
+/// 6. Transitioning to `detached` removes the delivery Secret completely.
+///
+/// Invoke via:
+/// `WS5_LIVE_VCLUSTER_KUBECONFIG=<local.kubeconfig> WS5_LIVE_EXPORTED_KUBECONFIG=<canonical.kubeconfig> WS5_LIVE_STREAM_NAME=<stream> cargo test --test delivery_tests live_vcluster_delivery_reconciler_full_lifecycle_proof -- --ignored --nocapture`
+#[tokio::test]
+#[ignore = "requires a live vCluster kubeconfig via WS5_LIVE_VCLUSTER_KUBECONFIG and WS5_LIVE_EXPORTED_KUBECONFIG"]
+async fn live_vcluster_delivery_reconciler_full_lifecycle_proof() {
+    use k8s_openapi::api::core::v1::Namespace;
+    use k8s_openapi::api::rbac::v1::{ClusterRole, ClusterRoleBinding};
+    use kube::Api;
+    use kube::api::{DeleteParams, ListParams, Patch, PatchParams, PostParams};
+    use workspace_controller::delivery::KubeStreamDiscovery;
+    use workspace_controller::rbac::{
+        ServerUrlPolicy, VirtualClusterAuth, VirtualClusterCredentials,
+        build_kube_config_from_credentials, parse_virtual_kubeconfig_yaml,
+    };
+
+    let local_kc_path = std::env::var("WS5_LIVE_VCLUSTER_KUBECONFIG")
+        .expect("set WS5_LIVE_VCLUSTER_KUBECONFIG to the live vCluster local kubeconfig path");
+    let exported_kc_path = std::env::var("WS5_LIVE_EXPORTED_KUBECONFIG")
+        .expect("set WS5_LIVE_EXPORTED_KUBECONFIG to the canonical exported vCluster kubeconfig");
+    let stream_raw = std::env::var("WS5_LIVE_STREAM_NAME")
+        .expect("set WS5_LIVE_STREAM_NAME to the running vCluster stream name");
+    let stream = StreamName::parse(&stream_raw).expect("valid WS5_LIVE_STREAM_NAME");
+    let conflict_stream = StreamName::parse("ws5unowned").expect("valid conflict stream");
+
+    let local_kc_yaml =
+        std::fs::read_to_string(&local_kc_path).expect("read WS5_LIVE_VCLUSTER_KUBECONFIG");
+    let exported_kc_yaml =
+        std::fs::read_to_string(&exported_kc_path).expect("read WS5_LIVE_EXPORTED_KUBECONFIG");
+
+    let parsed_local =
+        workspace_model::strict_yaml::parse_strict_yaml(&local_kc_yaml).expect("strict YAML");
+    let local_server_url = parsed_local["clusters"][0]["cluster"]["server"]
+        .as_str()
+        .expect("local vCluster server URL")
+        .to_owned();
+    let local_creds = parse_virtual_kubeconfig_yaml(
+        &stream,
+        &local_kc_yaml,
+        &ServerUrlPolicy::ExactHttps(local_server_url.clone()),
+    )
+    .expect("parse live vCluster admin kubeconfig");
+    let admin_cfg = build_kube_config_from_credentials(&local_creds)
+        .await
+        .expect("build TLS-verified admin kube::Config");
+    let admin_client = kube::Client::try_from(admin_cfg.clone()).expect("build admin kube::Client");
+
+    let label_prefix = "ws.ws5live.example";
+    let inst_name = "ws5-live-inst";
+    let delivery_ns = "ws5-delivery-sys";
+    let stream_ns = stream.namespace();
+    let conflict_ns = conflict_stream.namespace();
+    let src_secret_name = DeliveryConfig::source_access_secret_name(&stream);
+    let conflict_src_name = DeliveryConfig::source_access_secret_name(&conflict_stream);
+    let target_secret_name = format!("{DEFAULT_SECRET_NAME_PREFIX}{}", stream.as_str());
+    let conflict_target_name = format!("{DEFAULT_SECRET_NAME_PREFIX}{}", conflict_stream.as_str());
+    let unrelated_secret_name = "argocd-unrelated-sentinel";
+
+    let sa_name = "ws5-live-ctrl";
+    let cr_name = "ws5-live-ns-readonly";
+    let crb_name = "ws5-live-ns-readonly";
+
+    let ns_api: Api<Namespace> = Api::all(admin_client.clone());
+    let cr_api: Api<ClusterRole> = Api::all(admin_client.clone());
+    let crb_api: Api<ClusterRoleBinding> = Api::all(admin_client.clone());
+
+    let ns_api_body = ns_api.clone();
+    let cr_api_body = cr_api.clone();
+    let crb_api_body = crb_api.clone();
+    let stream_ns_body = stream_ns.clone();
+    let conflict_ns_body = conflict_ns.clone();
+
+    let join_result = tokio::spawn(async move {
+        let ns_api = ns_api_body;
+        let cr_api = cr_api_body;
+        let crb_api = crb_api_body;
+        let stream_ns = stream_ns_body;
+        let conflict_ns = conflict_ns_body;
+
+        let cfg = make_delivery_config(
+            inst_name,
+            label_prefix,
+            delivery_ns,
+            DEFAULT_SECRET_NAME_PREFIX,
+            600,
+            DeliveryAccessMode::SpecRbacWriteOnly,
+        );
+
+        // 1. Provision `delivery-sys`, `stream-<stream>`, and `stream-<conflict>` namespaces.
+        let apply_ns = |name: String, labels: BTreeMap<String, String>| {
+            let ns_api = ns_api.clone();
+            async move {
+                let obj = Namespace {
+                    metadata: ObjectMeta {
+                        name: Some(name.clone()),
+                        labels: Some(labels),
+                        ..ObjectMeta::default()
+                    },
+                    ..Namespace::default()
+                };
+                ns_api
+                    .patch(
+                        &name,
+                        &PatchParams::apply("ws5-live-test").force(),
+                        &Patch::Apply(&obj),
+                    )
+                    .await
+                    .expect("apply namespace inside live vCluster");
+            }
+        };
+
+        apply_ns(delivery_ns.to_owned(), BTreeMap::new()).await;
+        apply_ns(
+            stream_ns.clone(),
+            BTreeMap::from([
+                (cfg.stream_label_key(), stream.as_str().to_owned()),
+                (cfg.lifecycle_label_key(), "active".to_owned()),
+                (cfg.installation_label_key(), inst_name.to_owned()),
+            ]),
+        )
+        .await;
+        apply_ns(
+            conflict_ns.clone(),
+            BTreeMap::from([
+                (cfg.stream_label_key(), conflict_stream.as_str().to_owned()),
+                (cfg.lifecycle_label_key(), "active".to_owned()),
+                (cfg.installation_label_key(), inst_name.to_owned()),
+            ]),
+        )
+        .await;
+
+        // 2. Provision exact SPEC.md §5.6 write-only delivery RBAC + read-only namespace discovery +
+        //    resourceNames-scoped source access Secret read RBAC for `ws5-live-ctrl`.
+        let delivery_sa_api: Api<ServiceAccount> =
+            Api::namespaced(admin_client.clone(), delivery_ns);
+        let delivery_role_api: Api<Role> = Api::namespaced(admin_client.clone(), delivery_ns);
+        let delivery_rb_api: Api<RoleBinding> = Api::namespaced(admin_client.clone(), delivery_ns);
+        let delivery_sec_api: Api<Secret> = Api::namespaced(admin_client.clone(), delivery_ns);
+
+        let _ = delivery_sa_api
+            .patch(
+                sa_name,
+                &PatchParams::apply("ws5-live-test").force(),
+                &Patch::Apply(&ServiceAccount {
+                    metadata: ObjectMeta {
+                        name: Some(sa_name.to_owned()),
+                        namespace: Some(delivery_ns.to_owned()),
+                        ..ObjectMeta::default()
+                    },
+                    ..ServiceAccount::default()
+                }),
+            )
+            .await
+            .expect("create ServiceAccount");
+
+        cr_api
+            .patch(
+                cr_name,
+                &PatchParams::apply("ws5-live-test").force(),
+                &Patch::Apply(&ClusterRole {
+                    metadata: ObjectMeta {
+                        name: Some(cr_name.to_owned()),
+                        ..ObjectMeta::default()
+                    },
+                    rules: Some(vec![PolicyRule {
+                        api_groups: Some(vec![String::new()]),
+                        resources: Some(vec!["namespaces".to_owned()]),
+                        verbs: vec!["get".to_owned(), "list".to_owned(), "watch".to_owned()],
+                        ..PolicyRule::default()
+                    }]),
+                    ..ClusterRole::default()
+                }),
+            )
+            .await
+            .expect("apply ClusterRole");
+
+        crb_api
+            .patch(
+                crb_name,
+                &PatchParams::apply("ws5-live-test").force(),
+                &Patch::Apply(&ClusterRoleBinding {
+                    metadata: ObjectMeta {
+                        name: Some(crb_name.to_owned()),
+                        ..ObjectMeta::default()
+                    },
+                    role_ref: RoleRef {
+                        api_group: "rbac.authorization.k8s.io".to_owned(),
+                        kind: "ClusterRole".to_owned(),
+                        name: cr_name.to_owned(),
+                    },
+                    subjects: Some(vec![Subject {
+                        kind: "ServiceAccount".to_owned(),
+                        name: sa_name.to_owned(),
+                        namespace: Some(delivery_ns.to_owned()),
+                        ..Subject::default()
+                    }]),
+                }),
+            )
+            .await
+            .expect("apply ClusterRoleBinding");
+
+        delivery_role_api
+            .patch(
+                "ws5-live-delivery",
+                &PatchParams::apply("ws5-live-test").force(),
+                &Patch::Apply(&Role {
+                    metadata: ObjectMeta {
+                        name: Some("ws5-live-delivery".to_owned()),
+                        namespace: Some(delivery_ns.to_owned()),
+                        ..ObjectMeta::default()
+                    },
+                    rules: Some(vec![PolicyRule {
+                        api_groups: Some(vec![String::new()]),
+                        resources: Some(vec!["secrets".to_owned()]),
+                        verbs: vec!["create".to_owned(), "patch".to_owned(), "delete".to_owned()],
+                        ..PolicyRule::default()
+                    }]),
+                }),
+            )
+            .await
+            .expect("apply delivery write-only Role");
+
+        delivery_rb_api
+            .patch(
+                "ws5-live-delivery",
+                &PatchParams::apply("ws5-live-test").force(),
+                &Patch::Apply(&RoleBinding {
+                    metadata: ObjectMeta {
+                        name: Some("ws5-live-delivery".to_owned()),
+                        namespace: Some(delivery_ns.to_owned()),
+                        ..ObjectMeta::default()
+                    },
+                    role_ref: RoleRef {
+                        api_group: "rbac.authorization.k8s.io".to_owned(),
+                        kind: "Role".to_owned(),
+                        name: "ws5-live-delivery".to_owned(),
+                    },
+                    subjects: Some(vec![Subject {
+                        kind: "ServiceAccount".to_owned(),
+                        name: sa_name.to_owned(),
+                        namespace: Some(delivery_ns.to_owned()),
+                        ..Subject::default()
+                    }]),
+                }),
+            )
+            .await
+            .expect("apply delivery RoleBinding");
+
+        for (ns, allowed_secret) in [
+            (&stream_ns, &src_secret_name),
+            (&conflict_ns, &conflict_src_name),
+        ] {
+            let r_api: Api<Role> = Api::namespaced(admin_client.clone(), ns);
+            let rb_api: Api<RoleBinding> = Api::namespaced(admin_client.clone(), ns);
+            r_api
+                .patch(
+                    "ws5-live-source-read",
+                    &PatchParams::apply("ws5-live-test").force(),
+                    &Patch::Apply(&Role {
+                        metadata: ObjectMeta {
+                            name: Some("ws5-live-source-read".to_owned()),
+                            namespace: Some(ns.clone()),
+                            ..ObjectMeta::default()
+                        },
+                        rules: Some(vec![PolicyRule {
+                            api_groups: Some(vec![String::new()]),
+                            resources: Some(vec!["secrets".to_owned()]),
+                            resource_names: Some(vec![allowed_secret.clone()]),
+                            verbs: vec!["get".to_owned(), "watch".to_owned()],
+                            ..PolicyRule::default()
+                        }]),
+                    }),
+                )
+                .await
+                .expect("apply stream source-read Role");
+            rb_api
+                .patch(
+                    "ws5-live-source-read",
+                    &PatchParams::apply("ws5-live-test").force(),
+                    &Patch::Apply(&RoleBinding {
+                        metadata: ObjectMeta {
+                            name: Some("ws5-live-source-read".to_owned()),
+                            namespace: Some(ns.clone()),
+                            ..ObjectMeta::default()
+                        },
+                        role_ref: RoleRef {
+                            api_group: "rbac.authorization.k8s.io".to_owned(),
+                            kind: "Role".to_owned(),
+                            name: "ws5-live-source-read".to_owned(),
+                        },
+                        subjects: Some(vec![Subject {
+                            kind: "ServiceAccount".to_owned(),
+                            name: sa_name.to_owned(),
+                            namespace: Some(delivery_ns.to_owned()),
+                            ..Subject::default()
+                        }]),
+                    }),
+                )
+                .await
+                .expect("apply stream source-read RoleBinding");
+        }
+
+        let tok_resp = delivery_sa_api
+            .create_token_request(
+                sa_name,
+                &PostParams::default(),
+                &TokenRequest {
+                    spec: TokenRequestSpec {
+                        expiration_seconds: Some(600),
+                        ..TokenRequestSpec::default()
+                    },
+                    ..TokenRequest::default()
+                },
+            )
+            .await
+            .expect("mint TokenRequest for ws5-live-ctrl");
+        let sa_token = tok_resp.status.expect("TokenRequest status").token;
+
+        let mut restricted_cfg = admin_cfg.clone();
+        restricted_cfg.auth_info = serde_json::from_value(serde_json::json!({ "token": sa_token }))
+            .expect("build token-only AuthInfo");
+        let restricted_client =
+            kube::Client::try_from(restricted_cfg).expect("build §5.6-restricted kube::Client");
+
+        // Verify real k8s RBAC genuinely forbids `get`/`list` in `delivery-sys`.
+        let restricted_del_api: Api<Secret> =
+            Api::namespaced(restricted_client.clone(), delivery_ns);
+        assert!(matches!(
+            restricted_del_api.list(&ListParams::default()).await,
+            Err(kube::Error::Api(ref st)) if st.is_forbidden()
+        ));
+        assert!(matches!(
+            restricted_del_api.get(&target_secret_name).await,
+            Err(kube::Error::Api(ref st)) if st.is_forbidden()
+        ));
+
+        // 3. Seed REAL vCluster 0.37.7 exported kubeconfig in `stream-<stream>/vc-<stream>-access`,
+        //    plus colliding foreign-manager Secret + unrelated Secret in `delivery-sys`.
+        let stream_sec_api: Api<Secret> = Api::namespaced(admin_client.clone(), &stream_ns);
+        let conflict_sec_api: Api<Secret> = Api::namespaced(admin_client.clone(), &conflict_ns);
+        let mut live_src = make_access_secret(&stream_ns, stream.as_str(), &exported_kc_yaml, "");
+        live_src.metadata.resource_version = None;
+        live_src.metadata.uid = None;
+        stream_sec_api
+            .patch(
+                &src_secret_name,
+                &PatchParams::apply("ws5-live-test").force(),
+                &Patch::Apply(&live_src),
+            )
+            .await
+            .expect("seed real exported vc-<stream>-access Secret");
+
+        let mut conflict_src = make_access_secret(
+            &conflict_ns,
+            conflict_stream.as_str(),
+            &make_mtls_kubeconfig(conflict_stream.as_str(), CA_V1_B64, CERT_V1_B64, KEY_V1_B64),
+            "",
+        );
+        conflict_src.metadata.resource_version = None;
+        conflict_src.metadata.uid = None;
+        conflict_sec_api
+            .patch(
+                &conflict_src_name,
+                &PatchParams::apply("ws5-live-test").force(),
+                &Patch::Apply(&conflict_src),
+            )
+            .await
+            .expect("seed conflict source Secret");
+
+        let _ = delivery_sec_api
+            .delete(&conflict_target_name, &DeleteParams::default())
+            .await;
+        let foreign_secret = delivery_sec_api
+            .create(
+                &PostParams {
+                    field_manager: Some("kubectl-external".to_owned()),
+                    ..PostParams::default()
+                },
+                &Secret {
+                    metadata: ObjectMeta {
+                        name: Some(conflict_target_name.clone()),
+                        namespace: Some(delivery_ns.to_owned()),
+                        labels: Some(BTreeMap::from([(
+                            ARGOCD_SECRET_TYPE_LABEL_KEY.to_owned(),
+                            "custom-external".to_owned(),
+                        )])),
+                        ..ObjectMeta::default()
+                    },
+                    type_: Some("Opaque".to_owned()),
+                    data: Some(BTreeMap::from([(
+                        "name".to_owned(),
+                        ByteString(b"foreign-untouched".to_vec()),
+                    )])),
+                    ..Secret::default()
+                },
+            )
+            .await
+            .expect("create unowned foreign-manager Secret");
+        let foreign_rv = foreign_secret.metadata.resource_version.clone().unwrap();
+
+        let _ = delivery_sec_api
+            .delete(unrelated_secret_name, &DeleteParams::default())
+            .await;
+        let unrelated_secret = delivery_sec_api
+            .create(
+                &PostParams::default(),
+                &Secret {
+                    metadata: ObjectMeta {
+                        name: Some(unrelated_secret_name.to_owned()),
+                        namespace: Some(delivery_ns.to_owned()),
+                        ..ObjectMeta::default()
+                    },
+                    type_: Some("Opaque".to_owned()),
+                    data: Some(BTreeMap::from([(
+                        "sentinel".to_owned(),
+                        ByteString(b"keep-intact".to_vec()),
+                    )])),
+                    ..Secret::default()
+                },
+            )
+            .await
+            .expect("create unrelated delivery Secret");
+        let unrelated_rv = unrelated_secret.metadata.resource_version.clone().unwrap();
+
+        // Helper: authenticate directly against live vCluster using credentials decoded from written Secret.
+        let verify_delivery_secret_authenticates_live = |sec: &Secret, server_url: String| {
+            let cfg_raw = secret_data_str(sec, "config");
+            let stream_for_creds = stream.clone();
+            async move {
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&cfg_raw).expect("valid Argo CD cluster config JSON");
+                assert_eq!(parsed["tlsClientConfig"]["insecure"], false);
+                let ca = parsed["tlsClientConfig"]["caData"]
+                    .as_str()
+                    .expect("caData")
+                    .to_owned();
+                let auth = if let Some(tok) = parsed.get("bearerToken").and_then(|v| v.as_str()) {
+                    VirtualClusterAuth::BearerToken {
+                        token: Redacted::new(tok.to_owned()),
+                    }
+                } else {
+                    let cert = parsed["tlsClientConfig"]["certData"]
+                        .as_str()
+                        .expect("certData")
+                        .to_owned();
+                    let key = parsed["tlsClientConfig"]["keyData"]
+                        .as_str()
+                        .expect("keyData")
+                        .to_owned();
+                    VirtualClusterAuth::ClientCert {
+                        cert_data: Redacted::new(cert),
+                        key_data: Redacted::new(key),
+                    }
+                };
+                let creds = VirtualClusterCredentials {
+                    stream: stream_for_creds,
+                    server: server_url,
+                    ca_data: Redacted::new(ca),
+                    auth,
+                };
+                let client_cfg = build_kube_config_from_credentials(&creds)
+                    .await
+                    .expect("build strict TLS kube::Config from written delivery Secret");
+                let client = kube::Client::try_from(client_cfg)
+                    .expect("build kube::Client from delivery Secret");
+                let ns_check: Api<Namespace> = Api::all(client);
+                let default_ns = ns_check.get("default").await.expect(
+                    "credentials in written delivery Secret must authenticate live to vCluster",
+                );
+                assert_eq!(default_ns.metadata.name.as_deref(), Some("default"));
+            }
+        };
+
+        // 4. Run production DeliveryReconciler with `KubeStreamDiscovery` + `KubeDeliveryStore` using
+        //    ONLY the §5.6-restricted ServiceAccount client!
+        let discovery = KubeStreamDiscovery::new(restricted_client.clone(), cfg.clone());
+        let store =
+            KubeDeliveryStore::new(restricted_client.clone(), cfg.delivery_namespace().clone());
+        let adapter = ArgoCdDeliveryAdapter::new(cfg.clone(), store.clone()).unwrap();
+        let reconciler = DeliveryReconciler::new(discovery, store, adapter, cfg.resync_interval());
+
+        // 4a. Active Stream -> Creates Argo CD cluster Secret & authenticates live against vCluster!
+        let created_out = reconciler
+            .reconcile_stream(&stream)
+            .await
+            .expect("active Stream delivery registration");
+        assert_eq!(created_out.action, DeliveryAction::Created);
+
+        let live_sec_v1 = delivery_sec_api
+            .get(&target_secret_name)
+            .await
+            .expect("delivery cluster Secret created");
+        let rv_v1 = live_sec_v1.metadata.resource_version.clone().unwrap();
+        let labels_v1 = live_sec_v1.metadata.labels.as_ref().unwrap();
+        assert_eq!(
+            labels_v1
+                .get(ARGOCD_SECRET_TYPE_LABEL_KEY)
+                .map(String::as_str),
+            Some(ARGOCD_SECRET_TYPE_CLUSTER_VALUE)
+        );
+        assert_eq!(
+            labels_v1
+                .get(&cfg.managed_by_label_key())
+                .map(String::as_str),
+            Some(MANAGED_BY_VALUE)
+        );
+        assert_eq!(
+            labels_v1.get(&cfg.stream_label_key()).map(String::as_str),
+            Some(stream.as_str())
+        );
+        assert_eq!(
+            secret_data_str(&live_sec_v1, "server"),
+            DeliveryConfig::virtual_cluster_server_url(&stream)
+        );
+        verify_delivery_secret_authenticates_live(&live_sec_v1, local_server_url.clone()).await;
+
+        // 4b. Unchanged reconcile -> Noop with identical resourceVersion (zero etcd writes)!
+        let noop_out = reconciler
+            .reconcile_stream(&stream)
+            .await
+            .expect("unchanged delivery reconcile");
+        assert_eq!(noop_out.action, DeliveryAction::Noop);
+        assert_eq!(
+            delivery_sec_api
+                .get(&target_secret_name)
+                .await
+                .unwrap()
+                .metadata
+                .resource_version
+                .as_deref(),
+            Some(rv_v1.as_str())
+        );
+
+        // 4c. Unowned Secret is protected under BOTH SpecRbacWriteOnly (SSA 409) & ClientVerified!
+        let conflict_err = reconciler
+            .reconcile_stream(&conflict_stream)
+            .await
+            .unwrap_err();
+        assert_eq!(conflict_err.code(), "delivery-store-conflict");
+
+        let cv_cfg = cfg
+            .clone()
+            .with_access_mode(DeliveryAccessMode::ClientVerified);
+        let cv_disc = KubeStreamDiscovery::new(admin_client.clone(), cv_cfg.clone());
+        let cv_store =
+            KubeDeliveryStore::new(admin_client.clone(), cv_cfg.delivery_namespace().clone());
+        let cv_adapter = ArgoCdDeliveryAdapter::new(cv_cfg.clone(), cv_store.clone()).unwrap();
+        let cv_reconciler =
+            DeliveryReconciler::new(cv_disc, cv_store, cv_adapter, cv_cfg.resync_interval());
+        let ownership_err = cv_reconciler
+            .reconcile_stream(&conflict_stream)
+            .await
+            .unwrap_err();
+        assert_eq!(ownership_err.code(), "delivery-ownership-violation");
+
+        // 4d. Rotate source access Secret -> renews delivery Secret idempotently without touching unowned!
+        let mut rotated_src = make_access_secret(
+            &stream_ns,
+            stream.as_str(),
+            &make_mtls_kubeconfig(stream.as_str(), CA_V2_B64, CERT_V2_B64, KEY_V2_B64),
+            "",
+        );
+        rotated_src.metadata.resource_version = None;
+        rotated_src.metadata.uid = None;
+        stream_sec_api
+            .patch(
+                &src_secret_name,
+                &PatchParams::apply("ws5-live-test").force(),
+                &Patch::Apply(&rotated_src),
+            )
+            .await
+            .expect("rotate vc-<stream>-access");
+
+        let rotated_out = reconciler
+            .reconcile_stream(&stream)
+            .await
+            .expect("rotated delivery reconcile");
+        assert_eq!(rotated_out.action, DeliveryAction::Updated);
+        let live_sec_v2 = delivery_sec_api.get(&target_secret_name).await.unwrap();
+        let rv_v2 = live_sec_v2.metadata.resource_version.clone().unwrap();
+        assert_ne!(rv_v2, rv_v1);
+        let v2_json: serde_json::Value =
+            serde_json::from_str(&secret_data_str(&live_sec_v2, "config")).unwrap();
+        assert_eq!(v2_json["tlsClientConfig"]["caData"], CA_V2_B64);
+        assert_eq!(v2_json["tlsClientConfig"]["certData"], CERT_V2_B64);
+        assert_eq!(v2_json["tlsClientConfig"]["keyData"], KEY_V2_B64);
+
+        // Repeat after rotation -> Noop with identical RV!
+        assert_eq!(
+            reconciler.reconcile_stream(&stream).await.unwrap().action,
+            DeliveryAction::Noop
+        );
+        assert_eq!(
+            delivery_sec_api
+                .get(&target_secret_name)
+                .await
+                .unwrap()
+                .metadata
+                .resource_version
+                .as_deref(),
+            Some(rv_v2.as_str())
+        );
+        // Unowned & unrelated Secrets completely untouched!
+        assert_eq!(
+            delivery_sec_api
+                .get(&conflict_target_name)
+                .await
+                .unwrap()
+                .metadata
+                .resource_version
+                .as_deref(),
+            Some(foreign_rv.as_str())
+        );
+        assert_eq!(
+            delivery_sec_api
+                .get(unrelated_secret_name)
+                .await
+                .unwrap()
+                .metadata
+                .resource_version
+                .as_deref(),
+            Some(unrelated_rv.as_str())
+        );
+
+        // 4e. Sleeping -> removes delivery Secret completely; repeat is Noop!
+        apply_ns(
+            stream_ns.clone(),
+            BTreeMap::from([
+                (cfg.stream_label_key(), stream.as_str().to_owned()),
+                (cfg.lifecycle_label_key(), "sleeping".to_owned()),
+                (cfg.installation_label_key(), inst_name.to_owned()),
+            ]),
+        )
+        .await;
+        let sleep_out = reconciler
+            .reconcile_stream(&stream)
+            .await
+            .expect("sleeping delivery delete");
+        assert_eq!(sleep_out.action, DeliveryAction::Deleted);
+        assert!(
+            delivery_sec_api
+                .get_opt(&target_secret_name)
+                .await
+                .unwrap()
+                .is_none(),
+            "delivery cluster Secret must be completely absent while sleeping"
+        );
+        assert_eq!(
+            reconciler.reconcile_stream(&stream).await.unwrap().action,
+            DeliveryAction::Noop
+        );
+
+        // 4f. Wake (`sleeping` -> `active`) with REAL vCluster kubeconfig -> re-registers cleanly &
+        //     authenticates live against the vCluster API server!
+        stream_sec_api
+            .patch(
+                &src_secret_name,
+                &PatchParams::apply("ws5-live-test").force(),
+                &Patch::Apply(&live_src),
+            )
+            .await
+            .expect("restore real exported vc-<stream>-access on wake");
+        apply_ns(
+            stream_ns.clone(),
+            BTreeMap::from([
+                (cfg.stream_label_key(), stream.as_str().to_owned()),
+                (cfg.lifecycle_label_key(), "active".to_owned()),
+                (cfg.installation_label_key(), inst_name.to_owned()),
+            ]),
+        )
+        .await;
+        let wake_out = reconciler
+            .reconcile_stream(&stream)
+            .await
+            .expect("wake delivery re-registration");
+        assert_eq!(wake_out.action, DeliveryAction::Created);
+        let live_sec_wake = delivery_sec_api
+            .get(&target_secret_name)
+            .await
+            .expect("delivery cluster Secret re-registered on wake");
+        verify_delivery_secret_authenticates_live(&live_sec_wake, local_server_url).await;
+        assert_eq!(
+            reconciler.reconcile_stream(&stream).await.unwrap().action,
+            DeliveryAction::Noop
+        );
+
+        // 4g. Detached -> removes delivery Secret completely; unowned/unrelated Secrets STILL untouched!
+        apply_ns(
+            stream_ns.clone(),
+            BTreeMap::from([
+                (cfg.stream_label_key(), stream.as_str().to_owned()),
+                (cfg.lifecycle_label_key(), "detached".to_owned()),
+                (cfg.installation_label_key(), inst_name.to_owned()),
+            ]),
+        )
+        .await;
+        let detach_out = reconciler
+            .reconcile_stream(&stream)
+            .await
+            .expect("detached delivery delete");
+        assert_eq!(detach_out.action, DeliveryAction::Deleted);
+        assert!(
+            delivery_sec_api
+                .get_opt(&target_secret_name)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            delivery_sec_api
+                .get(&conflict_target_name)
+                .await
+                .unwrap()
+                .metadata
+                .resource_version
+                .as_deref(),
+            Some(foreign_rv.as_str())
+        );
+        assert_eq!(
+            delivery_sec_api
+                .get(unrelated_secret_name)
+                .await
+                .unwrap()
+                .metadata
+                .resource_version
+                .as_deref(),
+            Some(unrelated_rv.as_str())
+        );
+    })
+    .await;
+
+    // Always clean up temporary test resources inside the virtual cluster even on assertion failure.
+    let _ = crb_api.delete(crb_name, &DeleteParams::default()).await;
+    let _ = cr_api.delete(cr_name, &DeleteParams::default()).await;
+    let _ = ns_api.delete(&stream_ns, &DeleteParams::default()).await;
+    let _ = ns_api.delete(&conflict_ns, &DeleteParams::default()).await;
+    let _ = ns_api.delete(delivery_ns, &DeleteParams::default()).await;
+
+    join_result.expect("live vCluster WS5 delivery reconciler full lifecycle proof failed");
 }
