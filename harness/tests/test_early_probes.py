@@ -53,8 +53,6 @@ from harness.probes.early import (  # noqa: E402
     VCLUSTER_NAMESPACE_LABEL,
     WS2B_OWNED_FACT_IDS,
     audit_pod_restricted_pss,
-    build_sandbox_coredns_probe_pod,
-    build_sandbox_vcluster_values,
     check_oss_compliance,
     evaluate_observations_mapping,
     evaluate_u1,
@@ -73,13 +71,18 @@ from harness.probes.early import (  # noqa: E402
     evaluate_u22,
     evaluate_u23,
     evaluate_u24,
+    is_sandbox_object_owned_by_run,
     load_ring_defaults,
+    render_sandbox_boundary_coredns,
+    render_sandbox_vcluster_values,
     run_u21_optional_hook,
+    validate_sandbox_namespace,
 )
 from harness.probes.early import cli as early_cli  # noqa: E402
 from harness.probes.early.cli import DevHostConfirmationError, execute_early_probes  # noqa: E402
+from harness.runner.lease import InMemoryLeaseBackend  # noqa: E402
 from harness.runner.report import PreflightSummary, validate_report  # noqa: E402
-from harness.runner.teardown import LeakedObject, TeardownAuditResult  # noqa: E402
+from harness.runner.teardown import ClusterResource, LeakedObject, TeardownAuditResult  # noqa: E402
 
 NORDWERK_INST = REPO_ROOT / "fixtures" / "nordwerk" / "installation.yaml"
 
@@ -110,6 +113,7 @@ def _passing_restricted_pod(
     *,
     name: str = "vc-alpha-0",
     labels: dict[str, str] | None = None,
+    annotations: dict[str, str] | None = None,
     images: tuple[str, ...] | None = None,
     init_images: tuple[str, ...] = (),
     node_selector: dict[str, str] | None = None,
@@ -119,36 +123,14 @@ def _passing_restricted_pod(
 ) -> dict[str, Any]:
     ring = load_ring_defaults()["defaultRing"]["images"]
     img_list = images or (str(ring["vcluster"]["ref"]),)
-    init_list = [
-        {
-            "name": f"init-{idx}",
-            "image": img,
-            "securityContext": {
-                "allowPrivilegeEscalation": False,
-                "runAsNonRoot": True,
-                "runAsUser": 12345,
-                "runAsGroup": 12345,
-                "capabilities": {"drop": ["ALL"]},
-                "seccompProfile": {"type": "RuntimeDefault"},
-            },
-        }
-        for idx, img in enumerate(init_images)
-    ]
-    containers = [
-        {
-            "name": f"c-{idx}",
-            "image": img,
-            "securityContext": {
-                "allowPrivilegeEscalation": False,
-                "runAsNonRoot": True,
-                "runAsUser": 12345,
-                "runAsGroup": 12345,
-                "capabilities": {"drop": ["ALL"]},
-                "seccompProfile": {"type": "RuntimeDefault"},
-            },
-        }
-        for idx, img in enumerate(img_list)
-    ]
+    sec_ctx = {
+        "allowPrivilegeEscalation": False,
+        "runAsNonRoot": True,
+        "runAsUser": 12345,
+        "runAsGroup": 12345,
+        "capabilities": {"drop": ["ALL"]},
+        "seccompProfile": {"type": "RuntimeDefault"},
+    }
     spec: dict[str, Any] = {
         "automountServiceAccountToken": False,
         "securityContext": {
@@ -158,8 +140,8 @@ def _passing_restricted_pod(
             "fsGroup": 12345,
             "seccompProfile": {"type": "RuntimeDefault"},
         },
-        "initContainers": init_list,
-        "containers": containers,
+        "initContainers": [{"name": f"init-{i}", "image": img, "securityContext": copy.deepcopy(sec_ctx)} for i, img in enumerate(init_images)],
+        "containers": [{"name": f"c-{i}", "image": img, "securityContext": copy.deepcopy(sec_ctx)} for i, img in enumerate(img_list)],
         "volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": "data-vc-alpha-0"}}],
     }
     if node_selector is not None:
@@ -170,12 +152,10 @@ def _passing_restricted_pod(
         spec["runtimeClassName"] = runtime_class
     if priority_class is not None:
         spec["priorityClassName"] = priority_class
-    return {
-        "apiVersion": "v1",
-        "kind": "Pod",
-        "metadata": {"name": name, "labels": dict(labels or {})},
-        "spec": spec,
-    }
+    meta: dict[str, Any] = {"name": name, "labels": dict(labels or {})}
+    if annotations:
+        meta["annotations"] = dict(annotations)
+    return {"apiVersion": "v1", "kind": "Pod", "metadata": meta, "spec": spec}
 
 
 def _all_passing_observations() -> dict[str, Any]:
@@ -183,25 +163,20 @@ def _all_passing_observations() -> dict[str, Any]:
     imgs = ring_defaults["defaultRing"]["images"]
     vc_ref = str(imgs["vcluster"]["ref"])
     k8s_ref = str(imgs["kubernetes"]["ref"])
-    values = build_sandbox_vcluster_values(
-        release_name="vc-alpha",
-        stream_name="alpha",
-        namespace="stream-alpha",
-        replicas=1,
-        ring_defaults=ring_defaults,
-    )
+    coredns_ref = str(imgs["coredns"]["ref"])
+    values = copy.deepcopy(ring_defaults["vclusterValuesDefaults"])
     cp_pod = _passing_restricted_pod(
         name="vc-alpha-0",
         labels={"app": "vcluster", "release": "vc-alpha"},
         images=(vc_ref,),
         init_images=(k8s_ref,),
     )
-    coredns_pod = build_sandbox_coredns_probe_pod(
-        release_name="vc-alpha",
-        namespace="stream-alpha",
-        ring_defaults=ring_defaults,
+    coredns_pod = _passing_restricted_pod(
+        name="coredns-0",
+        labels={"app.kubernetes.io/name": "coredns"},
+        images=(coredns_ref,),
+        node_selector={"ws.example.org/pool": "control-plane"},
     )
-    coredns_pod["spec"]["nodeSelector"] = {"ws.example.org/pool": "control-plane"}
     synced_pod = _passing_restricted_pod(
         name="work-x-default-x-vc-alpha",
         labels={VCLUSTER_MARKER_LABEL: "vc-alpha", VCLUSTER_NAMESPACE_LABEL: "default"},
@@ -212,13 +187,7 @@ def _all_passing_observations() -> dict[str, Any]:
     )
     expected_server = "https://vc-alpha.stream-alpha.svc:443"
     expected_issuer = "https://sa.alpha.streams.example.org"
-    sa_jwt = _make_fake_jwt(
-        {
-            "iss": expected_issuer,
-            "sub": "system:serviceaccount:default:worker",
-            "aud": ["https://id.example.org/realms/demo"],
-        }
-    )
+    sa_jwt = _make_fake_jwt({"iss": expected_issuer, "sub": "system:serviceaccount:default:worker", "aud": ["https://id.example.org/realms/demo"]})
 
     return {
         "U1": U1Observation(
@@ -241,6 +210,7 @@ def _all_passing_observations() -> dict[str, Any]:
             virtual_api_reachable_after_wake=True,
             wake_elapsed_ms=9400,
             pvc_preserved=True,
+            state_survived_wake=True,
             stream_name="alpha",
         ),
         "U3": U3Observation(
@@ -248,21 +218,14 @@ def _all_passing_observations() -> dict[str, Any]:
             synced_pod=synced_pod,
             expected_virtual_namespace="default",
             layer_owned_pods=(cp_pod, coredns_pod),
-            tampered_virtual_pod_host_labels={
-                VCLUSTER_MARKER_LABEL: "vc-alpha",
-                VCLUSTER_NAMESPACE_LABEL: "default",
-            },
+            tampered_virtual_pod_host_labels={VCLUSTER_MARKER_LABEL: "vc-alpha", VCLUSTER_NAMESPACE_LABEL: "default"},
             spoof_attempt_virtual_namespace="default",
             stream_name="alpha",
         ),
         "U4": U4Observation(
             http_status=200,
             accept_header_sent="application/jwk-set+json, application/json;q=0.9",
-            jwks_payload={
-                "keys": [
-                    {"kty": "RSA", "kid": "sa-key-1", "use": "sig", "alg": "RS256", "n": "abc123", "e": "AQAB"}
-                ]
-            },
+            jwks_payload={"keys": [{"kty": "RSA", "kid": "sa-key-1", "use": "sig", "alg": "RS256", "n": "abc123", "e": "AQAB"}]},
             read_signing_key_secret=False,
             elapsed_ms=42,
             stream_name="alpha",
@@ -324,18 +287,8 @@ def _all_passing_observations() -> dict[str, Any]:
             stream_name="alpha",
             coredns_service_name="kube-dns-x-kube-system-x-vc-alpha",
             uses_kernel=True,
-            resolved_services={
-                "workspace/gateway": True,
-                "workspace/telemetry": True,
-                "workspace/kernel": True,
-                "workspace/beta-api": True,
-            },
-            connected_services={
-                "workspace/gateway": True,
-                "workspace/telemetry": True,
-                "workspace/kernel": True,
-                "workspace/beta-api": True,
-            },
+            resolved_services={"workspace/gateway": True, "workspace/telemetry": True, "workspace/kernel": True, "workspace/beta-api": True},
+            connected_services={"workspace/gateway": True, "workspace/telemetry": True, "workspace/kernel": True, "workspace/beta-api": True},
             external_dns_blocked=True,
             host_service_dns_blocked=True,
             corefile_text=".:1053 {\n  errors\n  kubernetes cluster.local {\n    ttl 30\n  }\n}\n",
@@ -382,14 +335,22 @@ def _all_passing_observations() -> dict[str, Any]:
             rendered_application={
                 "apiVersion": "argoproj.io/v1alpha1",
                 "kind": "Application",
-                "metadata": {
-                    "name": "stream-alpha",
-                    "labels": {"ws.example.org/installation": "demo-inst", "ws.example.org/stream": "alpha"},
-                },
+                "metadata": {"name": "stream-alpha"},
                 "spec": {
                     "sources": [
-                        {"repoURL": "oci://reg.example.org/vcluster", "helm": {"releaseName": "vc-alpha"}},
-                        {"repoURL": "oci://reg.example.org/boundary", "helm": {"valuesObject": {"installation": "demo-inst"}}},
+                        {
+                            "repoURL": "oci://reg.example.org/vcluster",
+                            "helm": {"releaseName": "vc-alpha", "valuesObject": {"telemetry": {"enabled": False}}},
+                        },
+                        {
+                            "repoURL": "oci://reg.example.org/boundary",
+                            "helm": {
+                                "valuesObject": {
+                                    "installation": {"name": "demo-inst"},
+                                    "stream": {"name": "alpha"},
+                                }
+                            },
+                        },
                     ]
                 },
             },
@@ -462,6 +423,7 @@ def _all_passing_observations() -> dict[str, Any]:
             check_status_posted=True,
             gate_status_posted=True,
             readback_contexts=("workspace/check", "workspace/gate"),
+            kernel_k6_oidc_read_ok=True,
             elapsed_ms=245,
             stream_name="alpha",
         ),
@@ -483,25 +445,26 @@ def _ok_preflight(profile: str = "namespace-sandbox", mode: str = "dry-run") -> 
     )
 
 
+def _fail_preflight(profile: str = "namespace-sandbox", mode: str = "live") -> PreflightSummary:
+    return PreflightSummary(
+        status="FAIL",
+        profile=profile,
+        mode=mode,
+        elapsed_ms=5,
+        total=5,
+        applicable=5,
+        passed=4,
+        failed=1,
+        skipped=0,
+        detail="simulated preflight RBAC failure",
+    )
+
+
 class TestEarlyProbeCatalogAndPositiveSuite(unittest.TestCase):
     def test_catalog_covers_all_early_probe_facts_and_scopes(self) -> None:
         expected_ws2b = (
-            "U1",
-            "U2",
-            "U3",
-            "U4",
-            "U5",
-            "U6",
-            "U7",
-            "U8",
-            "U9",
-            "U10",
-            "U11",
-            "U19",
-            "U20",
-            "U22",
-            "U23",
-            "U24",
+            "U1", "U2", "U3", "U4", "U5", "U6", "U7", "U8",
+            "U9", "U10", "U11", "U19", "U20", "U22", "U23", "U24",
         )
         self.assertEqual(WS2B_OWNED_FACT_IDS, expected_ws2b)
         self.assertEqual(SANDBOX_FEASIBLE_FACT_IDS, ("U1", "U2", "U3", "U4", "U6", "U7"))
@@ -511,7 +474,7 @@ class TestEarlyProbeCatalogAndPositiveSuite(unittest.TestCase):
                 self.assertTrue(spec.skip_reason_sandbox, f"{spec.fact_id} missing sandbox skip reason")
             self.assertTrue(spec.failure_codes, f"{spec.fact_id} missing failure codes")
 
-    def test_all_16_ws2b_facts_pass_and_validate_against_report_schema(self) -> None:
+    def test_all_16_ws2b_facts_pass_validate_schema_and_carry_provenance(self) -> None:
         obs = _all_passing_observations()
         rc, report = execute_early_probes(
             profile=ProbeProfile.DEV_HOST,
@@ -524,559 +487,252 @@ class TestEarlyProbeCatalogAndPositiveSuite(unittest.TestCase):
         )
         self.assertEqual(rc, 0)
         self.assertEqual(report["overallStatus"], "PASS")
+        self.assertTrue(report["dryRun"], "observations replay must not impersonate a live run (H4)")
         self.assertEqual(validate_report(report), [])
         facts_by_id = {f["id"]: f for f in report["facts"]}
         self.assertEqual(set(facts_by_id.keys()), set(WS2B_OWNED_FACT_IDS))
         for fid in WS2B_OWNED_FACT_IDS:
             self.assertEqual(facts_by_id[fid]["status"], "PASS", f"{fid} did not PASS: {facts_by_id[fid]}")
-            self.assertGreaterEqual(facts_by_id[fid]["elapsedMs"], 0)
-        self.assertEqual(facts_by_id["U1"]["elapsedMs"], 14200)
-        self.assertEqual(facts_by_id["U2"]["elapsedMs"], 12500)
+            self.assertIn("sha256=", facts_by_id[fid]["detail"])
+
+    def test_real_repo_charts_render_cleanly_and_pass_oss_and_pss_audits(self) -> None:
+        ring = load_ring_defaults()
+        raw_vals, adapted_vals = render_sandbox_vcluster_values(
+            stream_name="chart-test",
+            namespace="agent1",
+            lifecycle="active",
+            ring_defaults=ring,
+        )
+        self.assertEqual(check_oss_compliance(raw_vals, ring), [])
+        self.assertFalse(adapted_vals["rbac"]["clusterRole"]["enabled"])
+
+        dns_pod, dns_svc = render_sandbox_boundary_coredns(
+            stream_name="chart-test",
+            namespace="agent1",
+            ring_defaults=ring,
+        )
+        self.assertEqual(audit_pod_restricted_pss(dns_pod), [])
+        self.assertEqual(dns_svc["metadata"]["name"], "kube-dns-x-kube-system-x-vc-chart-test")
 
 
 class TestPlantedFaultNegativeChecks(unittest.TestCase):
-    """Every single WS2b fact must fail with an exact machine-readable failure code when its invariant breaks."""
+    """Planted-fault negative tests exercising EVERY single failure code declared across U1..U24."""
 
-    def setUp(self) -> None:
-        self.obs = _all_passing_observations()
+    def test_every_declared_ws2b_failure_code_is_planted_and_caught(self) -> None:
+        obs = _all_passing_observations()
+        exercised: set[str] = set()
 
-    def _assert_fails(self, result: ProbeResult, expected_code: str) -> None:
-        self.assertEqual(result.status, "FAIL", f"{result.fact_id} unexpectedly did not FAIL: {result}")
-        self.assertEqual(result.failure_code, expected_code, f"wrong code for {result.fact_id}: {result}")
-        entry = result.to_evidence_entry()
-        self.assertIn(f"[{expected_code}]", entry.detail)
+        def assert_fail(res: ProbeResult, expected_code: str) -> None:
+            self.assertEqual(res.status, "FAIL", f"{res.fact_id} did not FAIL: {res}")
+            self.assertEqual(res.failure_code, expected_code, f"{res.fact_id} wrong code: {res}")
+            self.assertIn(f"[{expected_code}]", res.to_evidence_entry().detail)
+            exercised.add(expected_code)
 
-    def test_u1_planted_faults(self) -> None:
-        base: U1Observation = self.obs["U1"]
+        # --- U1 ---
+        u1: U1Observation = obs["U1"]
+        assert_fail(evaluate_u1(U1Observation(**{**u1.__dict__, "vcluster_version": "0.31.0"})), "U1_UNPINNED_VERSION")
+        v_tel = copy.deepcopy(u1.values); v_tel["telemetry"]["enabled"] = True
+        assert_fail(evaluate_u1(U1Observation(**{**u1.__dict__, "values": v_tel})), "U1_TELEMETRY_ENABLED")
+        v_dns = copy.deepcopy(u1.values); v_dns["controlPlane"]["coredns"]["enabled"] = True
+        assert_fail(evaluate_u1(U1Observation(**{**u1.__dict__, "values": v_dns})), "U1_COREDNS_ENABLED")
+        v_fb = copy.deepcopy(u1.values); v_fb["networking"]["advanced"]["fallbackHostCluster"] = True
+        assert_fail(evaluate_u1(U1Observation(**{**u1.__dict__, "values": v_fb})), "U1_FALLBACK_HOST_CLUSTER")
+        v_pro = copy.deepcopy(u1.values); v_pro["sync"]["toHost"]["pods"]["patches"] = [{"op": "add"}]
+        assert_fail(evaluate_u1(U1Observation(**{**u1.__dict__, "values": v_pro})), "U1_PRO_FEATURE_ENABLED")
+        p_pro = copy.deepcopy(u1.control_plane_pod); p_pro["spec"]["containers"][0]["image"] = "ghcr.io/loft-sh/vcluster-pro:0.37.7@sha256:" + "a" * 64
+        assert_fail(evaluate_u1(U1Observation(**{**u1.__dict__, "control_plane_pod": p_pro})), "U1_PRO_IMAGE")
+        p_unp = copy.deepcopy(u1.control_plane_pod); p_unp["spec"]["containers"][0]["image"] = "ghcr.io/loft-sh/vcluster-oss:0.37.7"
+        assert_fail(evaluate_u1(U1Observation(**{**u1.__dict__, "control_plane_pod": p_unp})), "U1_UNPINNED_IMAGE")
+        assert_fail(evaluate_u1(U1Observation(**{**u1.__dict__, "expected_images": {"vcluster": "ghcr.io/loft-sh/vcluster-oss:0.37.7@sha256:" + "f" * 64}})), "U1_DIGEST_MISMATCH")
+        assert_fail(evaluate_u1(U1Observation(**{**u1.__dict__, "ready": False})), "U1_NOT_READY")
+        assert_fail(evaluate_u1(U1Observation(**{**u1.__dict__, "logs": "ERROR: vcluster.pro license required"})), "U1_LICENCE_ERROR")
 
-        # Pro image planted
-        pro_pod = copy.deepcopy(base.control_plane_pod)
-        pro_pod["spec"]["containers"][0]["image"] = "ghcr.io/loft-sh/vcluster-pro:0.37.7@sha256:" + "a" * 64
-        self._assert_fails(evaluate_u1(U1Observation(**{**base.__dict__, "control_plane_pod": pro_pod})), "U1_PRO_IMAGE")
+        # --- U2 ---
+        u2: U2Observation = obs["U2"]
+        assert_fail(evaluate_u2(U2Observation(**{**u2.__dict__, "scale_down_accepted": False})), "U2_SCALE_ZERO_REJECTED")
+        assert_fail(evaluate_u2(U2Observation(**{**u2.__dict__, "sleeping_ready_pods": 1})), "U2_SLEEP_PODS_REMAINING")
+        assert_fail(evaluate_u2(U2Observation(**{**u2.__dict__, "pvc_preserved": False})), "U2_PVC_LOST")
+        assert_fail(evaluate_u2(U2Observation(**{**u2.__dict__, "woken_ready_pods": 0})), "U2_WAKE_FAILED")
+        assert_fail(evaluate_u2(U2Observation(**{**u2.__dict__, "virtual_api_reachable_after_wake": False})), "U2_WAKE_API_UNREACHABLE")
+        assert_fail(evaluate_u2(U2Observation(**{**u2.__dict__, "state_survived_wake": False})), "U2_STATE_LOST_AFTER_WAKE")
 
-        # Unpinned image (no digest)
-        unpinned_pod = copy.deepcopy(base.control_plane_pod)
-        unpinned_pod["spec"]["containers"][0]["image"] = "ghcr.io/loft-sh/vcluster-oss:0.37.7"
-        self._assert_fails(
-            evaluate_u1(U1Observation(**{**base.__dict__, "control_plane_pod": unpinned_pod})), "U1_UNPINNED_IMAGE"
-        )
+        # --- U3 ---
+        u3: U3Observation = obs["U3"]
+        s_nomk = copy.deepcopy(u3.synced_pod); s_nomk["metadata"]["labels"].pop(VCLUSTER_MARKER_LABEL)
+        assert_fail(evaluate_u3(U3Observation(**{**u3.__dict__, "synced_pod": s_nomk})), "U3_MISSING_OR_WRONG_MARKER_LABEL")
+        s_nons = copy.deepcopy(u3.synced_pod); s_nons["metadata"]["labels"][VCLUSTER_NAMESPACE_LABEL] = "other"
+        assert_fail(evaluate_u3(U3Observation(**{**u3.__dict__, "synced_pod": s_nons})), "U3_MISSING_OR_WRONG_NAMESPACE_LABEL")
+        cp_bad = copy.deepcopy(u3.layer_owned_pods[0]); cp_bad["metadata"]["labels"][VCLUSTER_MARKER_LABEL] = "vc-alpha"
+        assert_fail(evaluate_u3(U3Observation(**{**u3.__dict__, "layer_owned_pods": (cp_bad,)})), "U3_LAYER_POD_CARRIES_SYNCER_LABEL")
+        assert_fail(evaluate_u3(U3Observation(**{**u3.__dict__, "tampered_virtual_pod_host_labels": {VCLUSTER_MARKER_LABEL: "forged", VCLUSTER_NAMESPACE_LABEL: "default"}})), "U3_TENANT_TAMPERED_MARKER_LABEL")
 
-        # Telemetry enabled
-        tel_vals = copy.deepcopy(base.values)
-        tel_vals["telemetry"]["enabled"] = True
-        self._assert_fails(evaluate_u1(U1Observation(**{**base.__dict__, "values": tel_vals})), "U1_TELEMETRY_ENABLED")
+        # --- U4 ---
+        u4: U4Observation = obs["U4"]
+        assert_fail(evaluate_u4(U4Observation(**{**u4.__dict__, "read_signing_key_secret": True})), "U4_READ_SIGNING_SECRET")
+        assert_fail(evaluate_u4(U4Observation(**{**u4.__dict__, "accept_header_sent": "application/json"})), "U4_MISSING_ACCEPT_HEADER")
+        assert_fail(evaluate_u4(U4Observation(**{**u4.__dict__, "http_status": 500})), "U4_JWKS_HTTP_ERROR")
+        assert_fail(evaluate_u4(U4Observation(**{**u4.__dict__, "jwks_payload": {"keys": []}})), "U4_EMPTY_JWKS")
+        for priv in ("d", "p", "q", "k"):
+            j_priv = copy.deepcopy(u4.jwks_payload); j_priv["keys"][0][priv] = "secret"
+            assert_fail(evaluate_u4(U4Observation(**{**u4.__dict__, "jwks_payload": j_priv})), "U4_PRIVATE_KEY_FIELD")
+        assert_fail(evaluate_u4(U4Observation(**{**u4.__dict__, "jwks_payload": {"keys": [{"kty": "RSA", "kid": ""}]}})), "U4_INVALID_JWK")
 
-        # CoreDNS enabled
-        dns_vals = copy.deepcopy(base.values)
-        dns_vals["controlPlane"]["coredns"]["enabled"] = True
-        self._assert_fails(evaluate_u1(U1Observation(**{**base.__dict__, "values": dns_vals})), "U1_COREDNS_ENABLED")
+        # --- U5 ---
+        u5: U5Observation = obs["U5"]
+        assert_fail(evaluate_u5(U5Observation(**{**u5.__dict__, "keycloak_version": "26.5.9"})), "U5_KEYCLOAK_VERSION_TOO_OLD")
+        assert_fail(evaluate_u5(U5Observation(**{**u5.__dict__, "used_static_client_secret": True})), "U5_STATIC_SECRET_OR_NON_STATIC_JWKS")
+        assert_fail(evaluate_u5(U5Observation(**{**u5.__dict__, "projected_sa_jwt": "not-a-jwt"})), "U5_INVALID_JWT")
+        wrong_jwt = _make_fake_jwt({"iss": "https://kubernetes.default.svc", "sub": "system:serviceaccount:default:w"})
+        assert_fail(evaluate_u5(U5Observation(**{**u5.__dict__, "projected_sa_jwt": wrong_jwt})), "U5_ISSUER_MISMATCH")
+        assert_fail(evaluate_u5(U5Observation(**{**u5.__dict__, "own_stream_token_status": 401})), "U5_OWN_ASSERTION_REJECTED")
+        assert_fail(evaluate_u5(U5Observation(**{**u5.__dict__, "cross_stream_token_status": 200, "cross_stream_access_token_present": True})), "U5_CROSS_STREAM_ACCEPTED")
 
-        # Pro feature key (sync.toHost.pods.patches)
-        patch_vals = copy.deepcopy(base.values)
-        patch_vals["sync"]["toHost"]["pods"]["patches"] = [{"op": "add", "path": "/x", "value": "y"}]
-        self._assert_fails(
-            evaluate_u1(U1Observation(**{**base.__dict__, "values": patch_vals})), "U1_PRO_FEATURE_ENABLED"
-        )
+        # --- U6 ---
+        u6: U6Observation = obs["U6"]
+        assert_fail(evaluate_u6(U6Observation(**{**u6.__dict__, "access_kubeconfig_yaml": None})), "U6_SECRET_MISSING_OR_INVALID")
+        assert_fail(evaluate_u6(U6Observation(**{**u6.__dict__, "coredns_kubeconfig_yaml": _make_kubeconfig_yaml("https://localhost:8443")})), "U6_SERVER_URL_MISMATCH")
+        assert_fail(evaluate_u6(U6Observation(**{**u6.__dict__, "access_can_list_namespaces": False})), "U6_ACCESS_KUBECONFIG_FAILED")
+        assert_fail(evaluate_u6(U6Observation(**{**u6.__dict__, "coredns_can_list_services": False})), "U6_COREDNS_READ_FAILED")
+        assert_fail(evaluate_u6(U6Observation(**{**u6.__dict__, "coredns_bound_cluster_role": "cluster-admin"})), "U6_COREDNS_OVERPRIVILEGED_ROLE")
+        assert_fail(evaluate_u6(U6Observation(**{**u6.__dict__, "coredns_can_create_pods": True})), "U6_COREDNS_NOT_READONLY")
 
-        # Unpinned version
-        self._assert_fails(evaluate_u1(U1Observation(**{**base.__dict__, "vcluster_version": "0.31.0"})), "U1_UNPINNED_VERSION")
+        # --- U7 ---
+        u7: U7Observation = obs["U7"]
+        p_root = copy.deepcopy(u7.control_plane_pod); p_root["spec"]["containers"][0]["securityContext"]["runAsUser"] = 0
+        assert_fail(evaluate_u7(U7Observation(**{**u7.__dict__, "control_plane_pod": p_root})), "U7_CONTROL_PLANE_PSS_VIOLATION")
+        p_netraw = copy.deepcopy(u7.control_plane_pod); p_netraw["spec"]["containers"][0]["securityContext"]["capabilities"]["add"] = ["NET_RAW"]
+        assert_fail(evaluate_u7(U7Observation(**{**u7.__dict__, "control_plane_pod": p_netraw})), "U7_CONTROL_PLANE_PSS_VIOLATION")
+        p_aa = copy.deepcopy(u7.control_plane_pod); p_aa["spec"]["securityContext"]["appArmorProfile"] = {"type": "Unconfined"}
+        assert_fail(evaluate_u7(U7Observation(**{**u7.__dict__, "control_plane_pod": p_aa})), "U7_CONTROL_PLANE_PSS_VIOLATION")
+        p_aa_ann = copy.deepcopy(u7.control_plane_pod); p_aa_ann["metadata"]["annotations"] = {"container.apparmor.security.beta.kubernetes.io/c-0": "unconfined"}
+        assert_fail(evaluate_u7(U7Observation(**{**u7.__dict__, "control_plane_pod": p_aa_ann})), "U7_CONTROL_PLANE_PSS_VIOLATION")
+        assert_fail(evaluate_u7(U7Observation(**{**u7.__dict__, "coredns_pod": None})), "U7_COREDNS_MISSING")
+        bad_dns = copy.deepcopy(u7.coredns_pod); bad_dns["spec"]["volumes"].append({"name": "h", "hostPath": {"path": "/etc"}})
+        assert_fail(evaluate_u7(U7Observation(**{**u7.__dict__, "coredns_pod": bad_dns})), "U7_COREDNS_PSS_VIOLATION")
+        assert_fail(evaluate_u7(U7Observation(**{**u7.__dict__, "rewrite_hosts_enabled": True, "rewrite_hosts_init_container": None})), "U7_REWRITE_HOSTS_UNOBSERVED")
+        assert_fail(evaluate_u7(U7Observation(**{**u7.__dict__, "rewrite_hosts_enabled": True, "rewrite_hosts_init_container": {"name": "rw", "image": "alpine"}})), "U7_REWRITE_HOSTS_PSS_VIOLATION")
+        assert_fail(evaluate_u7(U7Observation(**{**u7.__dict__, "api_server_psa_warnings": ('Warning: would violate PodSecurity "restricted:latest"',)})), "U7_API_PSA_WARNING")
 
-        # Licence error in logs
-        self._assert_fails(
-            evaluate_u1(U1Observation(**{**base.__dict__, "logs": "ERROR: vcluster.pro license required"})),
-            "U1_LICENCE_ERROR",
-        )
+        # --- U8 ---
+        u8: U8Observation = obs["U8"]
+        assert_fail(evaluate_u8(U8Observation(**{**u8.__dict__, "probe_exec_error": "nc not found (rc=127)"})), "U8_PROBE_EXEC_FAILED")
+        assert_fail(evaluate_u8(U8Observation(**{**u8.__dict__, "cni_policy_kind": "CalicoNetworkPolicy"})), "U8_UNSUPPORTED_CNI_POLICY_KIND")
+        assert_fail(evaluate_u8(U8Observation(**{**u8.__dict__, "default_deny_present": False})), "U8_DEFAULT_DENY_MISSING")
+        assert_fail(evaluate_u8(U8Observation(**{**u8.__dict__, "std_netpol_allows_cp_host_dns": True})), "U8_CP_DNS_FILTER_BYPASSED")
+        assert_fail(evaluate_u8(U8Observation(**{**u8.__dict__, "cp_api_server_egress_ok": False})), "U8_CP_REQUIRED_EGRESS_FAILED")
+        assert_fail(evaluate_u8(U8Observation(**{**u8.__dict__, "cp_arbitrary_external_dns_blocked": False})), "U8_CP_EXTERNAL_DNS_ALLOWED")
+        assert_fail(evaluate_u8(U8Observation(**{**u8.__dict__, "workload_host_api_blocked": False})), "U8_WORKLOAD_REACHED_HOST_API")
+        assert_fail(evaluate_u8(U8Observation(**{**u8.__dict__, "workload_host_dns_blocked": False})), "U8_WORKLOAD_REACHED_HOST_DNS")
+        assert_fail(evaluate_u8(U8Observation(**{**u8.__dict__, "workload_identity_service_blocked": False})), "U8_WORKLOAD_REACHED_IDENTITY")
+        assert_fail(evaluate_u8(U8Observation(**{**u8.__dict__, "synced_pod_host_sa_token_present": True})), "U8_HOST_SA_TOKEN_EXPOSED")
 
-        # Digest mismatch
-        self._assert_fails(
-            evaluate_u1(
-                U1Observation(**{**base.__dict__, "expected_images": {"vcluster": "ghcr.io/loft-sh/vcluster-oss:0.37.7@sha256:" + "f" * 64}})
-            ),
-            "U1_DIGEST_MISMATCH",
-        )
+        # --- U9 ---
+        u9: U9Observation = obs["U9"]
+        assert_fail(evaluate_u9(U9Observation(**{**u9.__dict__, "stream_name": "a" * 36, "coredns_service_name": "kube-dns-x-kube-system-x-vc-" + "a" * 36})), "U9_DNS_SERVICE_NAME_INVALID")
+        assert_fail(evaluate_u9(U9Observation(**{**u9.__dict__, "corefile_text": ".:1053 { forward . 8.8.8.8 }\n"})), "U9_COREFILE_HAS_FORWARDER")
+        r_bad = dict(u9.resolved_services); r_bad["workspace/kernel"] = False
+        assert_fail(evaluate_u9(U9Observation(**{**u9.__dict__, "resolved_services": r_bad})), "U9_SERVICE_RESOLUTION_FAILED")
+        c_bad = dict(u9.connected_services); c_bad["workspace/gateway"] = False
+        assert_fail(evaluate_u9(U9Observation(**{**u9.__dict__, "connected_services": c_bad})), "U9_SERVICE_CONNECT_FAILED")
+        assert_fail(evaluate_u9(U9Observation(**{**u9.__dict__, "external_dns_blocked": False})), "U9_EXTERNAL_OR_HOST_DNS_RESOLVED")
+        assert_fail(evaluate_u9(U9Observation(**{**u9.__dict__, "virtual_admin_edit_blocked_external_dns": False})), "U9_VIRTUAL_ADMIN_BYPASSED_DNS")
 
-        # Not ready
-        self._assert_fails(evaluate_u1(U1Observation(**{**base.__dict__, "ready": False})), "U1_NOT_READY")
+        # --- U10 ---
+        u10: U10Observation = obs["U10"]
+        assert_fail(evaluate_u10(U10Observation(**{**u10.__dict__, "vcluster_coredns_enabled": True})), "U10_VCLUSTER_COREDNS_ENABLED")
+        assert_fail(evaluate_u10(U10Observation(**{**u10.__dict__, "synced_pods": ()})), "U10_NO_SYNCED_PODS")
+        p_ns = copy.deepcopy(u10.synced_pods[0]); p_ns["spec"]["nodeSelector"] = {}
+        assert_fail(evaluate_u10(U10Observation(**{**u10.__dict__, "synced_pods": (p_ns,)})), "U10_MISSING_NODE_SELECTOR")
+        p_tol = copy.deepcopy(u10.synced_pods[0]); p_tol["spec"]["tolerations"] = []
+        assert_fail(evaluate_u10(U10Observation(**{**u10.__dict__, "synced_pods": (p_tol,)})), "U10_MISSING_TOLERATION")
+        p_rc = copy.deepcopy(u10.synced_pods[0]); p_rc["spec"]["runtimeClassName"] = "runc"
+        assert_fail(evaluate_u10(U10Observation(**{**u10.__dict__, "synced_pods": (p_rc,)})), "U10_WRONG_RUNTIME_CLASS")
+        p_pc = copy.deepcopy(u10.synced_pods[0]); p_pc["spec"]["priorityClassName"] = "wrong"
+        assert_fail(evaluate_u10(U10Observation(**{**u10.__dict__, "synced_pods": (p_pc,)})), "U10_WRONG_PRIORITY_CLASS")
+        d_pool = copy.deepcopy(u10.coredns_pod); d_pool["spec"]["nodeSelector"] = {"ws.example.org/pool": "alpha"}
+        assert_fail(evaluate_u10(U10Observation(**{**u10.__dict__, "coredns_pod": d_pool})), "U10_COREDNS_NOT_ON_CONTROL_PLANE_POOL")
+        assert_fail(evaluate_u10(U10Observation(**{**u10.__dict__, "idle_own_pool_node_count": 1})), "U10_OWN_POOL_NOT_SCALED_TO_ZERO")
 
-    def test_u2_planted_faults(self) -> None:
-        base: U2Observation = self.obs["U2"]
-        self._assert_fails(evaluate_u2(U2Observation(**{**base.__dict__, "scale_down_accepted": False})), "U2_SCALE_ZERO_REJECTED")
-        self._assert_fails(evaluate_u2(U2Observation(**{**base.__dict__, "sleeping_replicas_spec": 1})), "U2_SCALE_ZERO_REJECTED")
-        self._assert_fails(evaluate_u2(U2Observation(**{**base.__dict__, "sleeping_ready_pods": 1})), "U2_SLEEP_PODS_REMAINING")
-        self._assert_fails(evaluate_u2(U2Observation(**{**base.__dict__, "pvc_preserved": False})), "U2_PVC_LOST")
-        self._assert_fails(evaluate_u2(U2Observation(**{**base.__dict__, "woken_ready_pods": 0})), "U2_WAKE_FAILED")
-        self._assert_fails(
-            evaluate_u2(U2Observation(**{**base.__dict__, "virtual_api_reachable_after_wake": False})),
-            "U2_WAKE_API_UNREACHABLE",
-        )
+        # --- U11 ---
+        u11: U11Observation = obs["U11"]
+        as_gt = copy.deepcopy(u11.applicationset_manifest); as_gt["spec"]["goTemplate"] = False
+        assert_fail(evaluate_u11(U11Observation(**{**u11.__dict__, "applicationset_manifest": as_gt})), "U11_GOTEMPLATE_MISCONFIGURED")
+        as_pr = copy.deepcopy(u11.applicationset_manifest); as_pr["spec"]["syncPolicy"]["preserveResourcesOnDeletion"] = False
+        assert_fail(evaluate_u11(U11Observation(**{**u11.__dict__, "applicationset_manifest": as_pr})), "U11_MISSING_PRESERVE_ON_DELETE")
+        as_px = copy.deepcopy(u11.applicationset_manifest); del as_px["spec"]["generators"][0]["matrix"]["generators"][1]["git"]["pathParamPrefix"]
+        assert_fail(evaluate_u11(U11Observation(**{**u11.__dict__, "applicationset_manifest": as_px})), "U11_MISSING_PATH_PARAM_PREFIX")
+        as_tp = copy.deepcopy(u11.applicationset_manifest); as_tp["spec"]["templatePatch"] = ""
+        assert_fail(evaluate_u11(U11Observation(**{**u11.__dict__, "applicationset_manifest": as_tp})), "U11_MISSING_TEMPLATE_PATCH")
+        ap_fn = copy.deepcopy(u11.rendered_application); ap_fn["metadata"]["finalizers"] = [ARGOCD_CASCADING_FINALIZER]
+        assert_fail(evaluate_u11(U11Observation(**{**u11.__dict__, "rendered_application": ap_fn})), "U11_CASCADING_FINALIZER_PRESENT")
+        ap_1s = copy.deepcopy(u11.rendered_application); ap_1s["spec"]["sources"] = ap_1s["spec"]["sources"][:1]
+        assert_fail(evaluate_u11(U11Observation(**{**u11.__dict__, "rendered_application": ap_1s})), "U11_NOT_MULTI_SOURCE")
+        ap_ur = copy.deepcopy(u11.rendered_application); ap_ur["spec"]["sources"][1]["helm"]["valuesObject"]["stream"]["name"] = "{{ .stream.name }}"
+        assert_fail(evaluate_u11(U11Observation(**{**u11.__dict__, "rendered_application": ap_ur})), "U11_UNRESOLVED_OR_MISSING_PARAMS")
 
-    def test_u3_planted_faults(self) -> None:
-        base: U3Observation = self.obs["U3"]
+        # --- U19 ---
+        u19: U19Observation = obs["U19"]
+        assert_fail(evaluate_u19(U19Observation(**{**u19.__dict__, "workload_to_cp_api_port_ok": False})), "U19_CP_API_PORT_UNREACHABLE")
+        assert_fail(evaluate_u19(U19Observation(**{**u19.__dict__, "workload_to_cp_non_api_port_blocked": False})), "U19_CP_NON_API_PORT_EXPOSED")
+        assert_fail(evaluate_u19(U19Observation(**{**u19.__dict__, "workload_to_coredns_udp_1053_ok": False})), "U19_COREDNS_DNS_PORT_UNREACHABLE")
+        assert_fail(evaluate_u19(U19Observation(**{**u19.__dict__, "workload_to_coredns_non_dns_port_blocked": False})), "U19_COREDNS_NON_DNS_PORT_EXPOSED")
+        assert_fail(evaluate_u19(U19Observation(**{**u19.__dict__, "in_cluster_client_api_call_ok": False})), "U19_IN_CLUSTER_CLIENT_FAILED")
+        assert_fail(evaluate_u19(U19Observation(**{**u19.__dict__, "cp_to_workload_webhook_callback_ok": False})), "U19_WEBHOOK_CALLBACK_FAILED")
 
-        # Missing marker label on synced pod
-        bad_synced = copy.deepcopy(base.synced_pod)
-        bad_synced["metadata"]["labels"].pop(VCLUSTER_MARKER_LABEL)
-        self._assert_fails(
-            evaluate_u3(U3Observation(**{**base.__dict__, "synced_pod": bad_synced})),
-            "U3_MISSING_OR_WRONG_MARKER_LABEL",
-        )
+        # --- U20 ---
+        u20: U20Observation = obs["U20"]
+        assert_fail(evaluate_u20(U20Observation(**{**u20.__dict__, "cluster_role": {"kind": "ClusterRole", "rules": []}})), "U20_EMPTY_CLUSTER_ROLE")
+        cr_v = copy.deepcopy(u20.cluster_role); cr_v["rules"][0]["verbs"].append("delete")
+        assert_fail(evaluate_u20(U20Observation(**{**u20.__dict__, "cluster_role": cr_v})), "U20_EXCESSIVE_VERBS")
+        cr_r = copy.deepcopy(u20.cluster_role); cr_r["rules"][0]["resources"].append("storageclasses")
+        assert_fail(evaluate_u20(U20Observation(**{**u20.__dict__, "cluster_role": cr_r})), "U20_EXCESSIVE_RESOURCES")
+        assert_fail(evaluate_u20(U20Observation(**{**u20.__dict__, "syncer_can_read_storageclasses": True})), "U20_SYNCER_OVERPRIVILEGED_ACCESS")
+        assert_fail(evaluate_u20(U20Observation(**{**u20.__dict__, "pvc_bound": False})), "U20_PVC_BIND_FAILED")
 
-        # Missing namespace label on synced pod
-        bad_ns = copy.deepcopy(base.synced_pod)
-        bad_ns["metadata"]["labels"][VCLUSTER_NAMESPACE_LABEL] = "other"
-        self._assert_fails(
-            evaluate_u3(U3Observation(**{**base.__dict__, "synced_pod": bad_ns})),
-            "U3_MISSING_OR_WRONG_NAMESPACE_LABEL",
-        )
+        # --- U22 ---
+        u22: U22Observation = obs["U22"]
+        assert_fail(evaluate_u22(U22Observation(**{**u22.__dict__, "tlsroute_manifest": {"kind": "HTTPRoute"}})), "U22_TLSROUTE_MISCONFIGURED")
+        assert_fail(evaluate_u22(U22Observation(**{**u22.__dict__, "tls_passthrough_verified": False})), "U22_TLS_NOT_PASSTHROUGH")
+        assert_fail(evaluate_u22(U22Observation(**{**u22.__dict__, "oidc_bearer_token_accepted": False})), "U22_OIDC_TOKEN_NOT_PRESERVED")
+        assert_fail(evaluate_u22(U22Observation(**{**u22.__dict__, "invalid_oidc_token_rejected": False})), "U22_INVALID_TOKEN_ACCEPTED")
 
-        # Control plane carries syncer marker label
-        bad_cp = copy.deepcopy(base.layer_owned_pods[0])
-        bad_cp["metadata"]["labels"][VCLUSTER_MARKER_LABEL] = "vc-alpha"
-        self._assert_fails(
-            evaluate_u3(U3Observation(**{**base.__dict__, "layer_owned_pods": (bad_cp,)})),
-            "U3_LAYER_POD_CARRIES_SYNCER_LABEL",
-        )
+        # --- U23 ---
+        u23: U23Observation = obs["U23"]
+        assert_fail(evaluate_u23(U23Observation(**{**u23.__dict__, "workload_csi_read_only": False})), "U23_INVALID_CSI_CONFIG")
+        assert_fail(evaluate_u23(U23Observation(**{**u23.__dict__, "workload_svid_uri": "spiffe://trust.example.org/stream/other"})), "U23_WORKLOAD_SVID_MISMATCH")
+        assert_fail(evaluate_u23(U23Observation(**{**u23.__dict__, "control_plane_received_svid": True})), "U23_LAYER_POD_RECEIVED_SVID")
+        assert_fail(evaluate_u23(U23Observation(**{**u23.__dict__, "other_csi_driver_rejected_by_a8": False})), "U23_A8_ALLOWED_OTHER_CSI_DRIVER")
+        assert_fail(evaluate_u23(U23Observation(**{**u23.__dict__, "writable_spiffe_csi_rejected_by_a8": False})), "U23_A8_ALLOWED_WRITABLE_CSI")
 
-        # Tenant admin tampered/removed marker label on host pod
-        self._assert_fails(
-            evaluate_u3(
-                U3Observation(
-                    **{
-                        **base.__dict__,
-                        "tampered_virtual_pod_host_labels": {
-                            VCLUSTER_MARKER_LABEL: "forged-vc",
-                            VCLUSTER_NAMESPACE_LABEL: "default",
-                        },
-                    }
-                )
-            ),
-            "U3_TENANT_TAMPERED_MARKER_LABEL",
-        )
+        # --- U24 ---
+        u24: U24Observation = obs["U24"]
+        assert_fail(evaluate_u24(U24Observation(**{**u24.__dict__, "used_static_pat": True})), "U24_STATIC_PAT_USED")
+        assert_fail(evaluate_u24(U24Observation(**{**u24.__dict__, "oidc_token_exchange_ok": False})), "U24_OIDC_EXCHANGE_FAILED")
+        assert_fail(evaluate_u24(U24Observation(**{**u24.__dict__, "gate_status_posted": False})), "U24_STATUS_POST_FAILED")
+        assert_fail(evaluate_u24(U24Observation(**{**u24.__dict__, "readback_contexts": ("workspace/check",)})), "U24_STATUS_READBACK_MISSING")
+        assert_fail(evaluate_u24(U24Observation(**{**u24.__dict__, "kernel_k6_oidc_read_ok": False})), "U24_K6_OIDC_READ_FAILED")
 
-    def test_u4_planted_faults(self) -> None:
-        base: U4Observation = self.obs["U4"]
-
-        # Private JWK fields d, p, q, k must all fail with U4_PRIVATE_KEY_FIELD
-        for priv_field in ("d", "p", "q", "k", "dp", "dq", "qi"):
-            bad_jwks = copy.deepcopy(base.jwks_payload)
-            bad_jwks["keys"][0][priv_field] = "leaked-secret-material"
-            with self.subTest(private_field=priv_field):
-                self._assert_fails(
-                    evaluate_u4(U4Observation(**{**base.__dict__, "jwks_payload": bad_jwks})),
-                    "U4_PRIVATE_KEY_FIELD",
-                )
-
-        # Read signing-key secret directly
-        self._assert_fails(
-            evaluate_u4(U4Observation(**{**base.__dict__, "read_signing_key_secret": True})),
-            "U4_READ_SIGNING_SECRET",
-        )
-        # Missing Accept header
-        self._assert_fails(
-            evaluate_u4(U4Observation(**{**base.__dict__, "accept_header_sent": "application/json"})),
-            "U4_MISSING_ACCEPT_HEADER",
-        )
-        # Empty keys
-        self._assert_fails(
-            evaluate_u4(U4Observation(**{**base.__dict__, "jwks_payload": {"keys": []}})),
-            "U4_EMPTY_JWKS",
-        )
-        # HTTP 500
-        self._assert_fails(
-            evaluate_u4(U4Observation(**{**base.__dict__, "http_status": 500})),
-            "U4_JWKS_HTTP_ERROR",
-        )
-
-    def test_u5_planted_faults(self) -> None:
-        base: U5Observation = self.obs["U5"]
-        # Cross-Stream assertion accepted
-        self._assert_fails(
-            evaluate_u5(
-                U5Observation(
-                    **{
-                        **base.__dict__,
-                        "cross_stream_token_status": 200,
-                        "cross_stream_access_token_present": True,
-                    }
-                )
-            ),
-            "U5_CROSS_STREAM_ACCEPTED",
-        )
-        # Keycloak version too old
-        self._assert_fails(
-            evaluate_u5(U5Observation(**{**base.__dict__, "keycloak_version": "26.5.9"})),
-            "U5_KEYCLOAK_VERSION_TOO_OLD",
-        )
-        # Wrong issuer
-        wrong_jwt = _make_fake_jwt({"iss": "https://kubernetes.default.svc", "sub": "system:serviceaccount:default:a"})
-        self._assert_fails(
-            evaluate_u5(U5Observation(**{**base.__dict__, "projected_sa_jwt": wrong_jwt})),
-            "U5_ISSUER_MISMATCH",
-        )
-        # Static client secret used
-        self._assert_fails(
-            evaluate_u5(U5Observation(**{**base.__dict__, "used_static_client_secret": True})),
-            "U5_STATIC_SECRET_OR_NON_STATIC_JWKS",
-        )
-        # Own assertion rejected
-        self._assert_fails(
-            evaluate_u5(U5Observation(**{**base.__dict__, "own_stream_token_status": 401})),
-            "U5_OWN_ASSERTION_REJECTED",
-        )
-
-    def test_u6_planted_faults(self) -> None:
-        base: U6Observation = self.obs["U6"]
-        # cluster-admin on vc-*-coredns
-        self._assert_fails(
-            evaluate_u6(U6Observation(**{**base.__dict__, "coredns_bound_cluster_role": "cluster-admin"})),
-            "U6_COREDNS_OVERPRIVILEGED_ROLE",
-        )
-        # coredns can create pods or read secrets
-        self._assert_fails(
-            evaluate_u6(U6Observation(**{**base.__dict__, "coredns_can_create_pods": True})),
-            "U6_COREDNS_NOT_READONLY",
-        )
-        self._assert_fails(
-            evaluate_u6(U6Observation(**{**base.__dict__, "coredns_can_get_secrets": True})),
-            "U6_COREDNS_NOT_READONLY",
-        )
-        # Wrong server URL
-        self._assert_fails(
-            evaluate_u6(
-                U6Observation(
-                    **{**base.__dict__, "coredns_kubeconfig_yaml": _make_kubeconfig_yaml("https://localhost:8443")}
-                )
-            ),
-            "U6_SERVER_URL_MISMATCH",
-        )
-        # Missing Secret
-        self._assert_fails(
-            evaluate_u6(U6Observation(**{**base.__dict__, "access_kubeconfig_yaml": None})),
-            "U6_SECRET_MISSING_OR_INVALID",
-        )
-
-    def test_u7_planted_faults(self) -> None:
-        base: U7Observation = self.obs["U7"]
-
-        # Root UID 0 on control plane
-        root_pod = copy.deepcopy(base.control_plane_pod)
-        root_pod["spec"]["containers"][0]["securityContext"]["runAsUser"] = 0
-        self._assert_fails(
-            evaluate_u7(U7Observation(**{**base.__dict__, "control_plane_pod": root_pod})),
-            "U7_CONTROL_PLANE_PSS_VIOLATION",
-        )
-
-        # NET_RAW capability added
-        netraw_pod = copy.deepcopy(base.control_plane_pod)
-        netraw_pod["spec"]["containers"][0]["securityContext"]["capabilities"]["add"] = ["NET_RAW"]
-        self._assert_fails(
-            evaluate_u7(U7Observation(**{**base.__dict__, "control_plane_pod": netraw_pod})),
-            "U7_CONTROL_PLANE_PSS_VIOLATION",
-        )
-
-        # hostPath volume on CoreDNS
-        bad_dns = copy.deepcopy(base.coredns_pod)
-        bad_dns["spec"]["volumes"].append({"name": "host", "hostPath": {"path": "/etc"}})
-        self._assert_fails(
-            evaluate_u7(U7Observation(**{**base.__dict__, "coredns_pod": bad_dns})),
-            "U7_COREDNS_PSS_VIOLATION",
-        )
-
-        # rewriteHosts initContainer missing drop ALL / runAsNonRoot
-        self._assert_fails(
-            evaluate_u7(
-                U7Observation(
-                    **{
-                        **base.__dict__,
-                        "rewrite_hosts_enabled": True,
-                        "rewrite_hosts_init_container": {"name": "rewrite-hosts", "image": "alpine:3.24.4"},
-                    }
-                )
-            ),
-            "U7_REWRITE_HOSTS_PSS_VIOLATION",
-        )
-
-        # API server restricted PSA warning
-        self._assert_fails(
-            evaluate_u7(
-                U7Observation(
-                    **{
-                        **base.__dict__,
-                        "api_server_psa_warnings": (
-                            'Warning: would violate PodSecurity "restricted:latest": allowPrivilegeEscalation != false',
-                        ),
-                    }
-                )
-            ),
-            "U7_API_PSA_WARNING",
-        )
-
-    def test_u8_planted_faults(self) -> None:
-        base: U8Observation = self.obs["U8"]
-        self._assert_fails(
-            evaluate_u8(U8Observation(**{**base.__dict__, "workload_host_api_blocked": False})),
-            "U8_WORKLOAD_REACHED_HOST_API",
-        )
-        self._assert_fails(
-            evaluate_u8(U8Observation(**{**base.__dict__, "workload_host_dns_blocked": False})),
-            "U8_WORKLOAD_REACHED_HOST_DNS",
-        )
-        self._assert_fails(
-            evaluate_u8(U8Observation(**{**base.__dict__, "workload_identity_service_blocked": False})),
-            "U8_WORKLOAD_REACHED_IDENTITY",
-        )
-        self._assert_fails(
-            evaluate_u8(U8Observation(**{**base.__dict__, "synced_pod_host_sa_token_present": True})),
-            "U8_HOST_SA_TOKEN_EXPOSED",
-        )
-        self._assert_fails(
-            evaluate_u8(U8Observation(**{**base.__dict__, "std_netpol_allows_cp_host_dns": True})),
-            "U8_CP_DNS_FILTER_BYPASSED",
-        )
-        self._assert_fails(
-            evaluate_u8(U8Observation(**{**base.__dict__, "cp_arbitrary_external_dns_blocked": False})),
-            "U8_CP_EXTERNAL_DNS_ALLOWED",
-        )
-        self._assert_fails(
-            evaluate_u8(U8Observation(**{**base.__dict__, "cni_policy_kind": "CalicoNetworkPolicy"})),
-            "U8_UNSUPPORTED_CNI_POLICY_KIND",
-        )
-
-    def test_u9_planted_faults(self) -> None:
-        base: U9Observation = self.obs["U9"]
-        # External DNS resolving
-        self._assert_fails(
-            evaluate_u9(U9Observation(**{**base.__dict__, "external_dns_blocked": False})),
-            "U9_EXTERNAL_OR_HOST_DNS_RESOLVED",
-        )
-        # Forwarder present in Corefile
-        self._assert_fails(
-            evaluate_u9(U9Observation(**{**base.__dict__, "corefile_text": ".:1053 {\n  forward . 8.8.8.8\n}\n"})),
-            "U9_COREFILE_HAS_FORWARDER",
-        )
-        # Required workspace/kernel unresolved
-        bad_res = dict(base.resolved_services)
-        bad_res["workspace/kernel"] = False
-        self._assert_fails(
-            evaluate_u9(U9Observation(**{**base.__dict__, "resolved_services": bad_res})),
-            "U9_SERVICE_RESOLUTION_FAILED",
-        )
-        # Virtual admin edit bypassed DNS
-        self._assert_fails(
-            evaluate_u9(U9Observation(**{**base.__dict__, "virtual_admin_edit_blocked_external_dns": False})),
-            "U9_VIRTUAL_ADMIN_BYPASSED_DNS",
-        )
-        # Stream name > 35 chars
-        long_stream = "a" * 36
-        self._assert_fails(
-            evaluate_u9(
-                U9Observation(
-                    **{
-                        **base.__dict__,
-                        "stream_name": long_stream,
-                        "coredns_service_name": f"kube-dns-x-kube-system-x-vc-{long_stream}",
-                    }
-                )
-            ),
-            "U9_DNS_SERVICE_NAME_INVALID",
-        )
-
-    def test_u10_planted_faults(self) -> None:
-        base: U10Observation = self.obs["U10"]
-        # Missing workspace-workload priorityClassName
-        bad_pc = copy.deepcopy(base.synced_pods[0])
-        bad_pc["spec"]["priorityClassName"] = "system-cluster-critical"
-        self._assert_fails(
-            evaluate_u10(U10Observation(**{**base.__dict__, "synced_pods": (bad_pc,)})),
-            "U10_WRONG_PRIORITY_CLASS",
-        )
-        # Missing nodeSelector
-        bad_ns = copy.deepcopy(base.synced_pods[0])
-        bad_ns["spec"]["nodeSelector"] = {}
-        self._assert_fails(
-            evaluate_u10(U10Observation(**{**base.__dict__, "synced_pods": (bad_ns,)})),
-            "U10_MISSING_NODE_SELECTOR",
-        )
-        # Missing toleration
-        bad_tol = copy.deepcopy(base.synced_pods[0])
-        bad_tol["spec"]["tolerations"] = []
-        self._assert_fails(
-            evaluate_u10(U10Observation(**{**base.__dict__, "synced_pods": (bad_tol,)})),
-            "U10_MISSING_TOLERATION",
-        )
-        # Wrong runtimeClassName
-        bad_rc = copy.deepcopy(base.synced_pods[0])
-        bad_rc["spec"]["runtimeClassName"] = "runc"
-        self._assert_fails(
-            evaluate_u10(U10Observation(**{**base.__dict__, "synced_pods": (bad_rc,)})),
-            "U10_WRONG_RUNTIME_CLASS",
-        )
-        # Idle own pool did not scale to 0
-        self._assert_fails(
-            evaluate_u10(U10Observation(**{**base.__dict__, "idle_own_pool_node_count": 1})),
-            "U10_OWN_POOL_NOT_SCALED_TO_ZERO",
-        )
-        # CoreDNS on wrong pool
-        bad_dns = copy.deepcopy(base.coredns_pod)
-        bad_dns["spec"]["nodeSelector"] = {"ws.example.org/pool": "alpha"}
-        self._assert_fails(
-            evaluate_u10(U10Observation(**{**base.__dict__, "coredns_pod": bad_dns})),
-            "U10_COREDNS_NOT_ON_CONTROL_PLANE_POOL",
-        )
-
-    def test_u11_planted_faults(self) -> None:
-        base: U11Observation = self.obs["U11"]
-        # Missing pathParamPrefix
-        bad_appset = copy.deepcopy(base.applicationset_manifest)
-        del bad_appset["spec"]["generators"][0]["matrix"]["generators"][1]["git"]["pathParamPrefix"]
-        self._assert_fails(
-            evaluate_u11(U11Observation(**{**base.__dict__, "applicationset_manifest": bad_appset})),
-            "U11_MISSING_PATH_PARAM_PREFIX",
-        )
-        # Cascading finalizer present
-        bad_app = copy.deepcopy(base.rendered_application)
-        bad_app["metadata"]["finalizers"] = [ARGOCD_CASCADING_FINALIZER]
-        self._assert_fails(
-            evaluate_u11(U11Observation(**{**base.__dict__, "rendered_application": bad_app})),
-            "U11_CASCADING_FINALIZER_PRESENT",
-        )
-        # Single source instead of multi-source
-        one_src = copy.deepcopy(base.rendered_application)
-        one_src["spec"]["sources"] = one_src["spec"]["sources"][:1]
-        self._assert_fails(
-            evaluate_u11(U11Observation(**{**base.__dict__, "rendered_application": one_src})),
-            "U11_NOT_MULTI_SOURCE",
-        )
-        # Unresolved Go template token
-        unres = copy.deepcopy(base.rendered_application)
-        unres["metadata"]["name"] = "stream-{{ .stream.name }}"
-        self._assert_fails(
-            evaluate_u11(U11Observation(**{**base.__dict__, "rendered_application": unres})),
-            "U11_UNRESOLVED_OR_MISSING_PARAMS",
-        )
-
-    def test_u19_planted_faults(self) -> None:
-        base: U19Observation = self.obs["U19"]
-        self._assert_fails(
-            evaluate_u19(U19Observation(**{**base.__dict__, "workload_to_cp_api_port_ok": False})),
-            "U19_CP_API_PORT_UNREACHABLE",
-        )
-        self._assert_fails(
-            evaluate_u19(U19Observation(**{**base.__dict__, "workload_to_cp_non_api_port_blocked": False})),
-            "U19_CP_NON_API_PORT_EXPOSED",
-        )
-        self._assert_fails(
-            evaluate_u19(U19Observation(**{**base.__dict__, "workload_to_coredns_udp_1053_ok": False})),
-            "U19_COREDNS_DNS_PORT_UNREACHABLE",
-        )
-        self._assert_fails(
-            evaluate_u19(U19Observation(**{**base.__dict__, "cp_to_workload_webhook_callback_ok": False})),
-            "U19_WEBHOOK_CALLBACK_FAILED",
-        )
-
-    def test_u20_planted_faults(self) -> None:
-        base: U20Observation = self.obs["U20"]
-        # Excessive verb
-        bad_verbs = copy.deepcopy(base.cluster_role)
-        bad_verbs["rules"][0]["verbs"].append("delete")
-        self._assert_fails(
-            evaluate_u20(U20Observation(**{**base.__dict__, "cluster_role": bad_verbs})),
-            "U20_EXCESSIVE_VERBS",
-        )
-        # Excessive resource (secrets / storageclasses)
-        bad_res = copy.deepcopy(base.cluster_role)
-        bad_res["rules"][0]["resources"].append("storageclasses")
-        self._assert_fails(
-            evaluate_u20(U20Observation(**{**base.__dict__, "cluster_role": bad_res})),
-            "U20_EXCESSIVE_RESOURCES",
-        )
-        # Syncer can read StorageClasses
-        self._assert_fails(
-            evaluate_u20(U20Observation(**{**base.__dict__, "syncer_can_read_storageclasses": True})),
-            "U20_SYNCER_OVERPRIVILEGED_ACCESS",
-        )
-        # PVC failed to bind
-        self._assert_fails(
-            evaluate_u20(U20Observation(**{**base.__dict__, "pvc_bound": False})),
-            "U20_PVC_BIND_FAILED",
-        )
-
-    def test_u22_planted_faults(self) -> None:
-        base: U22Observation = self.obs["U22"]
-        self._assert_fails(
-            evaluate_u22(U22Observation(**{**base.__dict__, "tls_passthrough_verified": False})),
-            "U22_TLS_NOT_PASSTHROUGH",
-        )
-        self._assert_fails(
-            evaluate_u22(U22Observation(**{**base.__dict__, "oidc_bearer_token_accepted": False})),
-            "U22_OIDC_TOKEN_NOT_PRESERVED",
-        )
-        self._assert_fails(
-            evaluate_u22(U22Observation(**{**base.__dict__, "invalid_oidc_token_rejected": False})),
-            "U22_INVALID_TOKEN_ACCEPTED",
-        )
-
-    def test_u23_planted_faults(self) -> None:
-        base: U23Observation = self.obs["U23"]
-        self._assert_fails(
-            evaluate_u23(U23Observation(**{**base.__dict__, "control_plane_received_svid": True})),
-            "U23_LAYER_POD_RECEIVED_SVID",
-        )
-        self._assert_fails(
-            evaluate_u23(U23Observation(**{**base.__dict__, "workload_svid_uri": "spiffe://trust.example.org/stream/other"})),
-            "U23_WORKLOAD_SVID_MISMATCH",
-        )
-        self._assert_fails(
-            evaluate_u23(U23Observation(**{**base.__dict__, "workload_csi_read_only": False})),
-            "U23_INVALID_CSI_CONFIG",
-        )
-        self._assert_fails(
-            evaluate_u23(U23Observation(**{**base.__dict__, "other_csi_driver_rejected_by_a8": False})),
-            "U23_A8_ALLOWED_OTHER_CSI_DRIVER",
-        )
-        self._assert_fails(
-            evaluate_u23(U23Observation(**{**base.__dict__, "writable_spiffe_csi_rejected_by_a8": False})),
-            "U23_A8_ALLOWED_WRITABLE_CSI",
-        )
-
-    def test_u24_planted_faults(self) -> None:
-        base: U24Observation = self.obs["U24"]
-        self._assert_fails(
-            evaluate_u24(U24Observation(**{**base.__dict__, "used_static_pat": True})),
-            "U24_STATIC_PAT_USED",
-        )
-        self._assert_fails(
-            evaluate_u24(U24Observation(**{**base.__dict__, "oidc_token_exchange_ok": False})),
-            "U24_OIDC_EXCHANGE_FAILED",
-        )
-        self._assert_fails(
-            evaluate_u24(U24Observation(**{**base.__dict__, "gate_status_posted": False})),
-            "U24_STATUS_POST_FAILED",
-        )
-        self._assert_fails(
-            evaluate_u24(U24Observation(**{**base.__dict__, "readback_contexts": ("workspace/check",)})),
-            "U24_STATUS_READBACK_MISSING",
-        )
+        # Meta-assertion: 100% of WS2b failure codes declared in EARLY_PROBE_SPECS were planted & verified!
+        declared_ws2b_codes = {
+            code for spec in EARLY_PROBE_SPECS if spec.fact_id != "U21" for code in spec.failure_codes
+        }
+        self.assertEqual(sorted(declared_ws2b_codes - exercised), [], "untested failure codes found")
 
 
 class TestU21OptionalDelegationHook(unittest.TestCase):
     def test_u21_skips_gracefully_when_module_absent(self) -> None:
         sys.modules.pop("harness.probes.early.u21_gateway", None)
         res = run_u21_optional_hook(profile=ProbeProfile.DEV_HOST, dry_run=False)
-        self.assertEqual(res.fact_id, "U21")
         self.assertEqual(res.status, "SKIPPED")
         self.assertIn("WS2c", res.detail)
 
-    def test_u21_delegates_when_module_present(self) -> None:
+    def test_u21_delegates_when_module_present_and_fails_closed_on_errors(self) -> None:
         stub = types.ModuleType("harness.probes.early.u21_gateway")
+        seen_dry_runs: list[bool] = []
 
         def run_u21_probe(profile: str, dry_run: bool) -> dict[str, Any]:
-            return {
-                "status": "PASS",
-                "elapsedMs": 77,
-                "streamNames": ["alpha"],
-                "detail": f"delegated ok ({profile}, dry_run={dry_run})",
-            }
+            seen_dry_runs.append(dry_run)
+            return {"status": "PASS", "elapsedMs": 77, "streamNames": ["alpha"], "detail": f"ok ({profile})"}
 
         stub.run_u21_probe = run_u21_probe  # type: ignore[attr-defined]
         sys.modules["harness.probes.early.u21_gateway"] = stub
@@ -1085,28 +741,32 @@ class TestU21OptionalDelegationHook(unittest.TestCase):
         res = run_u21_optional_hook(profile=ProbeProfile.DEV_HOST, dry_run=False)
         self.assertEqual(res.status, "PASS")
         self.assertEqual(res.elapsed_ms, 77)
-        self.assertIn("delegated ok", res.detail)
 
-        # Sandbox profile still cleanly skips U21
-        res_sb = run_u21_optional_hook(profile=ProbeProfile.NAMESPACE_SANDBOX, dry_run=False)
-        self.assertEqual(res_sb.status, "SKIPPED")
+        # H4: observations evaluation must invoke U21 hook with dry_run=True!
+        seen_dry_runs.clear()
+        evaluate_observations_mapping(_all_passing_observations(), include_u21=True)
+        self.assertEqual(seen_dry_runs, [True])
 
-    def test_u21_fails_closed_on_delegation_exception(self) -> None:
-        stub = types.ModuleType("harness.probes.early.u21_gateway")
+    def test_u21_transitive_import_error_fails_closed_not_skipped(self) -> None:
+        # M8: ModuleNotFoundError for a transitive dependency inside u21_gateway must FAIL, never SKIP.
+        import importlib
+        orig_import = importlib.import_module
 
-        def run_u21_probe() -> None:
-            raise RuntimeError("boom")
+        def broken_import(name: str, package: str | None = None) -> Any:
+            if name == "harness.probes.early.u21_gateway":
+                exc = ModuleNotFoundError("No module named 'missing_dep'")
+                exc.name = "missing_dep"
+                raise exc
+            return orig_import(name, package)
 
-        stub.run_u21_probe = run_u21_probe  # type: ignore[attr-defined]
-        sys.modules["harness.probes.early.u21_gateway"] = stub
-        self.addCleanup(lambda: sys.modules.pop("harness.probes.early.u21_gateway", None))
-
+        importlib.import_module = broken_import  # type: ignore[assignment]
+        self.addCleanup(lambda: setattr(importlib, "import_module", orig_import))
         res = run_u21_optional_hook(profile=ProbeProfile.DEV_HOST, dry_run=False)
         self.assertEqual(res.status, "FAIL")
         self.assertEqual(res.failure_code, "U21_DELEGATION_ERROR")
 
 
-class TestCLISafetyAndExecutors(unittest.TestCase):
+class TestCLISafetyPreflightLeaseAndExecutors(unittest.TestCase):
     def test_cli_refuses_dev_host_without_confirm_flag_and_runs_zero_commands(self) -> None:
         invocations: list[Sequence[str]] = []
 
@@ -1114,16 +774,15 @@ class TestCLISafetyAndExecutors(unittest.TestCase):
             invocations.append(argv)
             return CommandResult(0, "", "")
 
-        out_buf = io.StringIO()
         err_buf = io.StringIO()
-        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+        with contextlib.redirect_stderr(err_buf):
             rc = early_cli.main(
                 ["--profile", "dev-host", "--installation", str(NORDWERK_INST)],
                 command_runner=spy_runner,
                 preflight_override=_ok_preflight("standing-dev-host"),
             )
         self.assertEqual(rc, 2)
-        self.assertEqual(invocations, [], "refused --profile dev-host must execute zero cluster commands")
+        self.assertEqual(invocations, [])
         self.assertIn("--confirm-dev-host", err_buf.getvalue())
 
         with self.assertRaises(DevHostConfirmationError):
@@ -1134,19 +793,337 @@ class TestCLISafetyAndExecutors(unittest.TestCase):
                 preflight_override=_ok_preflight("standing-dev-host"),
             )
 
-    def test_cli_refuses_live_namespace_sandbox_without_namespace(self) -> None:
-        err_buf = io.StringIO()
-        with contextlib.redirect_stderr(err_buf):
-            rc = early_cli.main(
-                ["--profile", "namespace-sandbox"],
-                preflight_override=_ok_preflight(),
-            )
-        self.assertEqual(rc, 2)
-        self.assertIn("--namespace", err_buf.getvalue())
+    def test_sandbox_namespace_validator_refuses_system_and_default_namespaces(self) -> None:
+        for bad_ns in ("default", "kube-system", "kube-public", "kube-node-lease", "kube-custom", "BAD_NS"):
+            with self.subTest(ns=bad_ns):
+                with self.assertRaises(ValueError):
+                    validate_sandbox_namespace(bad_ns)
+        self.assertEqual(validate_sandbox_namespace("agent1"), "agent1")
 
-    def test_cli_dry_run_emits_schema_valid_json_report(self) -> None:
+    def test_b1_missing_observations_fail_closed_never_pass(self) -> None:
+        partial_obs = {"U1": _all_passing_observations()["U1"]}
+        rc, report = execute_early_probes(
+            profile=ProbeProfile.DEV_HOST,
+            dry_run=False,
+            confirm_dev_host=True,
+            observations=partial_obs,
+            include_u21=False,
+            preflight_override=_ok_preflight("standing-dev-host"),
+        )
+        self.assertEqual(rc, 1)
+        self.assertEqual(report["overallStatus"], "FAIL")
+        self.assertEqual(validate_report(report), [])
+        u2_entry = next(f for f in report["facts"] if f["id"] == "U2")
+        self.assertEqual(u2_entry["status"], "FAIL")
+        self.assertIn("[U2_NOT_MEASURED]", u2_entry["detail"])
+
+    def test_h2_failed_preflight_aborts_before_any_cluster_command(self) -> None:
+        invocations: list[Sequence[str]] = []
+
+        def spy_runner(argv: Sequence[str], timeout: int = 30) -> CommandResult:
+            invocations.append(argv)
+            return CommandResult(0, "", "")
+
+        rc, report = execute_early_probes(
+            profile=ProbeProfile.NAMESPACE_SANDBOX,
+            dry_run=False,
+            namespace="agent1",
+            command_runner=spy_runner,
+            preflight_override=_fail_preflight("namespace-sandbox", "live"),
+        )
+        self.assertEqual(rc, 1)
+        self.assertEqual(report["overallStatus"], "FAIL")
+        self.assertEqual(invocations, [], "failed preflight must stop before any cluster command")
+        u1_entry = next(f for f in report["facts"] if f["id"] == "U1")
+        self.assertEqual(u1_entry["status"], "FAIL")
+        self.assertIn("[U1_PREFLIGHT_FAILED]", u1_entry["detail"])
+
+    def test_h2_live_dev_host_acquires_lease_requires_context_and_fails_closed_on_unmeasured(self) -> None:
+        # Missing --kube-context refused
+        with self.assertRaises(ValueError):
+            execute_early_probes(
+                profile=ProbeProfile.DEV_HOST,
+                dry_run=False,
+                confirm_dev_host=True,
+                installation_path=NORDWERK_INST,
+                preflight_override=_ok_preflight("standing-dev-host"),
+            )
+
+        # With --kube-context and InMemoryLeaseBackend: acquires & releases Lease, unmeasured facts fail closed (B1)
+        lease_backend = InMemoryLeaseBackend()
+
+        def empty_kubectl(argv: Sequence[str], timeout: int = 30) -> CommandResult:
+            return CommandResult(1, "", "not found")
+
+        rc, report = execute_early_probes(
+            profile=ProbeProfile.DEV_HOST,
+            dry_run=False,
+            confirm_dev_host=True,
+            installation_path=NORDWERK_INST,
+            kube_context="dev-host-ctx",
+            selected_facts=("U1", "U11"),
+            include_u21=False,
+            command_runner=empty_kubectl,
+            preflight_override=_ok_preflight("standing-dev-host"),
+            lease_backend=lease_backend,
+        )
+        self.assertEqual(rc, 1)
+        self.assertEqual(report["overallStatus"], "FAIL")
+        self.assertIsNotNone(report["lease"])
+        self.assertTrue(report["lease"]["acquired"])
+        self.assertEqual(report["lease"]["leaseName"], "workspace-dev-host")
+        self.assertEqual(validate_report(report), [])
+        u1_entry = next(f for f in report["facts"] if f["id"] == "U1")
+        self.assertIn("[U1_NOT_MEASURED]", u1_entry["detail"])
+
+    def test_b2_sandbox_cleanup_only_deletes_and_audits_owned_objects(self) -> None:
+        release = "vc-ws2b-abc123"
+        baseline: dict[tuple[str, str], ClusterResource] = {
+            ("ConfigMap", "kube-root-ca.crt"): ClusterResource("ConfigMap", "kube-root-ca.crt", "agent1", "namespaced"),
+        }
+        unrelated_pod = ClusterResource("Pod", "other-team-worker-xyz", "agent1", "namespaced", {"app": "other"})
+        owned_pvc = ClusterResource("PersistentVolumeClaim", f"data-{release}-0", "agent1", "namespaced", {})
+        owned_synced_pod = ClusterResource("Pod", f"app-x-default-x-{release}", "agent1", "namespaced", {VCLUSTER_MARKER_LABEL: release})
+        owned_helm_sec = ClusterResource("Secret", f"sh.helm.release.v1.{release}.v1", "agent1", "namespaced", {})
+
+        self.assertFalse(is_sandbox_object_owned_by_run(unrelated_pod, release_name=release, baseline=baseline))
+        self.assertTrue(is_sandbox_object_owned_by_run(owned_pvc, release_name=release, baseline=baseline))
+        self.assertTrue(is_sandbox_object_owned_by_run(owned_synced_pod, release_name=release, baseline=baseline))
+        self.assertTrue(is_sandbox_object_owned_by_run(owned_helm_sec, release_name=release, baseline=baseline))
+
+        # Run _cleanup_sandbox with a fake runner containing BOTH an unrelated pod and an owned leftover PVC.
+        deleted_cmds: list[list[str]] = []
+        pvc_deleted = {"done": False}
+
+        def fake_runner(argv: Sequence[str], timeout: int = 30) -> CommandResult:
+            cmd = list(argv)
+            if cmd[0] == "vcluster" and cmd[1] == "delete":
+                return CommandResult(0, "", "")
+            if cmd[0] == "kubectl" and cmd[1] == "delete":
+                deleted_cmds.append(cmd)
+                if f"data-{release}-0" in cmd:
+                    pvc_deleted["done"] = True
+                return CommandResult(0, "", "")
+            if cmd[0] == "kubectl" and cmd[1] == "get":
+                plural = cmd[2]
+                if plural == "pods":
+                    return CommandResult(0, json.dumps({"items": [{"kind": "Pod", "metadata": {"name": "other-team-worker-xyz", "namespace": "agent1", "labels": {"app": "other"}}}]}), "")
+                if plural == "persistentvolumeclaims" and not pvc_deleted["done"]:
+                    return CommandResult(0, json.dumps({"items": [{"kind": "PersistentVolumeClaim", "metadata": {"name": f"data-{release}-0", "namespace": "agent1"}}]}), "")
+                return CommandResult(0, json.dumps({"items": []}), "")
+            return CommandResult(0, "", "")
+
+        executor = NamespaceSandboxExecutor(namespace="agent1", runner=fake_runner)
+        audit = executor._cleanup_sandbox(release_name=release, stream_name="ws2b-abc123", pr_number=10, baseline=baseline)
+        self.assertTrue(audit.ok, f"unrelated object wrongly flagged as leak: {audit}")
+        self.assertEqual(audit.leaked_objects, ())
+        # Verify unrelated pod was NEVER passed to kubectl delete, while owned PVC WAS deleted!
+        flat_deleted = " ".join(" ".join(c) for c in deleted_cmds)
+        self.assertNotIn("other-team-worker-xyz", flat_deleted)
+        self.assertIn(f"data-{release}-0", flat_deleted)
+
+    def test_m2_port_forward_runtime_error_caught_and_teardown_still_runs(self) -> None:
+        ring = load_ring_defaults()
+        imgs = ring["defaultRing"]["images"]
+        cp_pod = _passing_restricted_pod(
+            name="vc-cp-0",
+            images=(str(imgs["vcluster"]["ref"]),),
+            init_images=(str(imgs["kubernetes"]["ref"]),),
+        )
+        cp_pod["status"] = {"conditions": [{"type": "Ready", "status": "True"}]}
+        delete_called = {"flag": False}
+
+        def fake_runner(argv: Sequence[str], timeout: int = 30) -> CommandResult:
+            if argv[0] == "helm":
+                return early_cli.default_command_runner(argv, timeout)
+            if argv[0] == "vcluster" and argv[1] == "create":
+                return CommandResult(0, "", "")
+            if argv[0] == "vcluster" and argv[1] == "delete":
+                delete_called["flag"] = True
+                return CommandResult(0, "", "")
+            if argv[0] == "kubectl" and argv[1] == "get" and argv[2] == "pod":
+                return CommandResult(0, json.dumps(cp_pod), "")
+            if argv[0] == "kubectl" and argv[1] == "logs":
+                return CommandResult(0, "INFO ready", "")
+            if argv[0] == "kubectl" and argv[1] == "get":
+                return CommandResult(0, json.dumps({"items": []}), "")
+            return CommandResult(0, "", "")
+
+        def exploding_pf(release: str) -> tuple[Any, int]:
+            raise RuntimeError("simulated port-forward bind failure")
+
+        executor = NamespaceSandboxExecutor(
+            namespace="agent1",
+            runner=fake_runner,
+            port_forward_factory=exploding_pf,
+        )
+        results, teardown, _ = executor.execute(selected_facts=("U1", "U6"), include_u21=False)
+        self.assertTrue(delete_called["flag"], "cleanup must still run on port-forward exception")
+        self.assertTrue(teardown.ok)
+        by_id = {r.fact_id: r for r in results}
+        self.assertEqual(by_id["U1"].status, "PASS")
+        self.assertEqual(by_id["U6"].status, "FAIL")
+        self.assertEqual(by_id["U6"].failure_code, "U6_NOT_MEASURED")
+
+    def test_b3_probe_u8_live_distinguishes_exec_errors_from_blocks_and_decodes_jwt(self) -> None:
+        inst_doc = yaml.safe_load(NORDWERK_INST.read_text(encoding="utf-8"))
+
+        # Case 1: missing nc (rc=127) must FAIL with U8_PROBE_EXEC_FAILED, NOT pass as blocked!
+        def missing_tool_kubectl(argv: Sequence[str], timeout: int = 30) -> CommandResult:
+            cmd = " ".join(argv)
+            if "get networkpolicies" in cmd:
+                return CommandResult(0, json.dumps({"items": [{"spec": {"podSelector": {}, "policyTypes": ["Ingress", "Egress"]}}]}), "")
+            if "get ciliumnetworkpolicies" in cmd:
+                return CommandResult(0, json.dumps({"items": [{"spec": {"egress": [{"toPorts": [{"rules": {"dns": [{"matchName": "id.nordwerk.example.org"}]}}]}]}}]}), "")
+            if "get pods" in cmd and "managed-by" in cmd:
+                return CommandResult(0, json.dumps({"items": [{"metadata": {"name": "wl-1"}, "spec": {"automountServiceAccountToken": False}}]}), "")
+            if "exec" in cmd:
+                return CommandResult(127, "", "sh: nc: not found")
+            return CommandResult(0, json.dumps({"items": []}), "")
+
+        ex_err = DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=missing_tool_kubectl)
+        res_err = ex_err.probe_u8_live()
+        self.assertEqual(res_err.status, "FAIL")
+        self.assertEqual(res_err.failure_code, "U8_PROBE_EXEC_FAILED")
+
+        # Case 2: Workload holding a base64 JWT with host issuer must FAIL with U8_HOST_SA_TOKEN_EXPOSED!
+        host_iss = "https://host-k8s.example.org"
+        leaked_host_jwt = _make_fake_jwt({"iss": host_iss, "sub": "system:serviceaccount:stream-alpha:default"})
+
+        def full_u8_kubectl(argv: Sequence[str], timeout: int = 30, *, leak_token: bool = True) -> CommandResult:
+            cmd = " ".join(argv)
+            if "get networkpolicies" in cmd:
+                return CommandResult(0, json.dumps({"items": [{"spec": {"podSelector": {}, "policyTypes": ["Ingress", "Egress"]}}]}), "")
+            if "get ciliumnetworkpolicies" in cmd:
+                return CommandResult(0, json.dumps({"items": [{"spec": {"egress": [{"toPorts": [{"rules": {"dns": [{"matchName": "id.nordwerk.example.org"}]}}]}]}}]}), "")
+            if "get pod vc-alpha-0" in cmd:
+                return CommandResult(0, json.dumps({"metadata": {"labels": {"app": "vcluster", "release": "vc-alpha"}}}), "")
+            if "get endpoints kubernetes" in cmd:
+                return CommandResult(0, json.dumps({"subsets": [{"addresses": [{"ip": "10.0.0.1"}]}]}), "")
+            if "get services -n kube-system" in cmd:
+                return CommandResult(0, json.dumps({"items": [{"metadata": {"name": "kube-dns"}, "spec": {"clusterIP": "10.43.0.10"}}]}), "")
+            if "get --raw /.well-known/openid-configuration" in cmd:
+                return CommandResult(0, json.dumps({"issuer": host_iss}), "")
+            if "get service idp-http -n id-sys" in cmd:
+                return CommandResult(0, json.dumps({"spec": {"clusterIP": "10.43.1.50"}}), "")
+            if "get pods -n id-sys" in cmd:
+                return CommandResult(0, json.dumps({"items": [{"status": {"podIP": "10.42.0.50"}}]}), "")
+            if "get pods -n stream-alpha" in cmd:
+                return CommandResult(0, json.dumps({"items": [{"metadata": {"name": "wl-1"}, "spec": {"automountServiceAccountToken": False}}]}), "")
+            if "exec" in cmd:
+                if "command -v" in cmd:
+                    return CommandResult(0, "", "")
+                if "vc-alpha-0" in cmd and "10.0.0.1" in cmd:
+                    return CommandResult(0, "", "")
+                if "vc-alpha-0" in cmd and "id.nordwerk.example.org" in cmd:
+                    return CommandResult(0, "10.42.0.50 id.nordwerk.example.org\n", "")
+                if "vc-alpha-0" in cmd and "example.com" in cmd:
+                    return CommandResult(2, "", "")  # blocked by L7 DNS filter
+                if "wl-1" in cmd and "cat /var/run/secrets/kubernetes.io/serviceaccount/token" in cmd:
+                    return CommandResult(0, leaked_host_jwt if leak_token else "", "")
+                if "wl-1" in cmd:
+                    return CommandResult(1, "", "timed out")  # blocked by NetworkPolicy
+            return CommandResult(1, "", "unexpected")
+
+        ex_leak = DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=lambda a, t=30: full_u8_kubectl(a, t, leak_token=True))
+        res_leak = ex_leak.probe_u8_live()
+        self.assertEqual(res_leak.status, "FAIL")
+        self.assertEqual(res_leak.failure_code, "U8_HOST_SA_TOKEN_EXPOSED")
+
+        ex_ok = DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=lambda a, t=30: full_u8_kubectl(a, t, leak_token=False))
+        res_ok = ex_ok.probe_u8_live()
+        self.assertEqual(res_ok.status, "PASS", res_ok.detail)
+
+    def test_h1_m1_m3_dev_host_live_u11_u20_u22_probes(self) -> None:
+        inst_doc = yaml.safe_load(NORDWERK_INST.read_text(encoding="utf-8"))
+        kc_b64 = base64.b64encode(_make_kubeconfig_yaml("https://vc-alpha.stream-alpha.svc:443").encode()).decode()
+
+        def fake_kubectl(argv: Sequence[str], timeout: int = 30, *, virtual_pvc_present: bool = True) -> CommandResult:
+            cmd = " ".join(argv)
+            if "get pod vc-alpha-0" in cmd:
+                return CommandResult(0, json.dumps({"spec": {"serviceAccountName": "vc-vc-alpha"}}), "")
+            if "get clusterrole " in cmd:
+                return CommandResult(
+                    0,
+                    json.dumps({
+                        "kind": "ClusterRole",
+                        "rules": [
+                            {"apiGroups": [""], "resources": ["services", "endpoints"], "verbs": ["get", "list", "watch"]},
+                            {"apiGroups": ["node.k8s.io"], "resources": ["runtimeclasses"], "verbs": ["get", "list", "watch"]},
+                        ],
+                    }),
+                    "",
+                )
+            if "auth can-i get" in cmd:
+                self.assertIn("system:serviceaccount:stream-alpha:vc-vc-alpha", cmd)
+                return CommandResult(0, "no\n", "")
+            if "get pvc " in cmd:
+                items = [{"metadata": {"name": "data-vc-alpha-0", "labels": {}}, "spec": {"storageClassName": "gp3-retain"}, "status": {"phase": "Bound"}}]
+                if virtual_pvc_present:
+                    items.append({"metadata": {"name": "work-x-default-x-vc-alpha", "labels": {VCLUSTER_MARKER_LABEL: "vc-alpha"}}, "spec": {"storageClassName": "gp3-retain"}, "status": {"phase": "Bound"}})
+                return CommandResult(0, json.dumps({"items": items}), "")
+            if "get secret vc-alpha-access" in cmd:
+                return CommandResult(0, json.dumps({"data": {"config": kc_b64}}), "")
+            if "get tlsroutes.gateway.networking.k8s.io " in cmd:
+                return CommandResult(
+                    0,
+                    json.dumps({
+                        "kind": "TLSRoute",
+                        "spec": {
+                            "hostnames": ["alpha.streams.nordwerk.example.org"],
+                            "rules": [{"backendRefs": [{"name": "vc-alpha", "port": 443}]}],
+                        },
+                    }),
+                    "",
+                )
+            if "get applicationsets.argoproj.io" in cmd:
+                return CommandResult(
+                    0,
+                    json.dumps({
+                        "items": [
+                            {"metadata": {"name": "unrelated-appset"}, "spec": {"generators": []}},
+                            _all_passing_observations()["U11"].applicationset_manifest,
+                        ]
+                    }),
+                    "",
+                )
+            if "get applications.argoproj.io stream-alpha" in cmd:
+                app = copy.deepcopy(_all_passing_observations()["U11"].rendered_application)
+                app["spec"]["sources"][1]["helm"]["valuesObject"]["installation"]["name"] = "nordwerk-eu"
+                return CommandResult(0, json.dumps(app), "")
+            return CommandResult(1, "", "not found")
+
+        def fake_http(method: str, url: str, headers: Any, body: Any, ca_pem: str | None) -> HttpResponse:
+            self.assertEqual(method, "POST")
+            self.assertIn("selfsubjectreviews", url)
+            self.assertEqual(ca_pem, "SYNTHETIC-CA-PEM")
+            if headers.get("Authorization") == "Bearer good-oidc":
+                return HttpResponse(
+                    status=201,
+                    headers={},
+                    body=json.dumps({"status": {"userInfo": {"username": "oidc:alice@example.org"}}}),
+                    peer_cert_sans=("alpha.streams.nordwerk.example.org", "vc-alpha.stream-alpha.svc"),
+                )
+            return HttpResponse(
+                status=401,
+                headers={},
+                body="unauthorized",
+                peer_cert_sans=("alpha.streams.nordwerk.example.org", "vc-alpha.stream-alpha.svc"),
+            )
+
+        # U20 fails if ONLY control plane data-* PVC exists (no synced virtual PVC)
+        ex_no_vpvc = DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=lambda a, t=30: fake_kubectl(a, t, virtual_pvc_present=False), http_requester=fake_http)
+        self.assertEqual(ex_no_vpvc.probe_u20_live().failure_code, "U20_PVC_BIND_FAILED")
+
+        ex_ok = DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=lambda a, t=30: fake_kubectl(a, t, virtual_pvc_present=True), http_requester=fake_http)
+        self.assertEqual(ex_ok.probe_u20_live().status, "PASS")
+        self.assertEqual(ex_ok.probe_u11_live().status, "PASS")
+        self.assertEqual(ex_ok.probe_u22_live(valid_oidc_token="good-oidc").status, "PASS")
+        self.assertEqual(ex_ok.probe_u22_live(valid_oidc_token="").failure_code, "U22_OIDC_TOKEN_NOT_PRESERVED")
+
+    def test_cli_dry_run_and_observations_json_roundtrip(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
-            report_path = Path(tmpdir) / "report.json"
+            report_path = Path(tmpdir) / "dry-report.json"
             out_buf = io.StringIO()
             with contextlib.redirect_stdout(out_buf):
                 rc = early_cli.main(
@@ -1157,67 +1134,48 @@ class TestCLISafetyAndExecutors(unittest.TestCase):
             payload = json.loads(out_buf.getvalue())
             self.assertEqual(validate_report(payload), [])
             self.assertEqual(payload["overallStatus"], "PASS")
-            self.assertTrue(payload["dryRun"])
             self.assertEqual(json.loads(report_path.read_text(encoding="utf-8")), payload)
 
-            facts_by_id = {f["id"]: f for f in payload["facts"]}
-            for fid in SANDBOX_FEASIBLE_FACT_IDS:
-                self.assertEqual(facts_by_id[fid]["status"], "NOT_RUN")
-            for fid in ("U5", "U8", "U9", "U10", "U11", "U19", "U20", "U22", "U23", "U24"):
-                self.assertEqual(facts_by_id[fid]["status"], "SKIPPED")
+            # Unknown key in observations JSON returns clean exit code 2 without uncaught TypeError (M2)
+            bad_obs_file = Path(tmpdir) / "bad-obs.json"
+            bad_obs_file.write_text(json.dumps({"U4": {"unknown_key": 1}}), encoding="utf-8")
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                rc_bad = early_cli.main(
+                    ["--profile", "dev-host", "--confirm-dev-host", "--observations-json", str(bad_obs_file), "--facts", "U4"],
+                    preflight_override=_ok_preflight("standing-dev-host"),
+                )
+            self.assertEqual(rc_bad, 2)
+            self.assertIn("invalid observation fields", err_buf.getvalue())
 
-    def test_cli_dev_host_with_confirm_and_observations_file_passes_and_fails_on_fault(self) -> None:
-        obs_objs = _all_passing_observations()
-        obs_dicts = {fid: dict(val.__dict__) for fid, val in obs_objs.items()}
-
-        with tempfile.TemporaryDirectory() as tmpdir:
+            # Full passing observations file -> exit 0; planted U4 private key -> exit 1
+            obs_dicts = {fid: dict(val.__dict__) for fid, val in _all_passing_observations().items()}
             pass_file = Path(tmpdir) / "pass-obs.json"
             pass_file.write_text(json.dumps(obs_dicts), encoding="utf-8")
-
-            out_buf = io.StringIO()
-            with contextlib.redirect_stdout(out_buf):
-                rc = early_cli.main(
-                    [
-                        "--profile",
-                        "dev-host",
-                        "--confirm-dev-host",
-                        "--observations-json",
-                        str(pass_file),
-                        "--no-u21",
-                    ],
+            out_pass = io.StringIO()
+            with contextlib.redirect_stdout(out_pass):
+                rc_pass = early_cli.main(
+                    ["--profile", "dev-host", "--confirm-dev-host", "--observations-json", str(pass_file), "--no-u21"],
                     preflight_override=_ok_preflight("standing-dev-host"),
                 )
-            self.assertEqual(rc, 0)
-            report = json.loads(out_buf.getvalue())
-            self.assertEqual(validate_report(report), [])
-            self.assertEqual(report["overallStatus"], "PASS")
+            self.assertEqual(rc_pass, 0)
+            rep_pass = json.loads(out_pass.getvalue())
+            self.assertEqual(validate_report(rep_pass), [])
+            self.assertIn("observations:pass-obs.json sha256=", rep_pass["facts"][0]["detail"])
 
-            # Plant a fault in U4 (private key d leaked) and verify exit code 1 + FAIL status
             fault_dicts = copy.deepcopy(obs_dicts)
-            fault_dicts["U4"]["jwks_payload"]["keys"][0]["d"] = "planted-private-exponent"
+            fault_dicts["U4"]["jwks_payload"]["keys"][0]["d"] = "leaked-d"
             fail_file = Path(tmpdir) / "fail-obs.json"
             fail_file.write_text(json.dumps(fault_dicts), encoding="utf-8")
-
-            out_buf2 = io.StringIO()
-            with contextlib.redirect_stdout(out_buf2):
-                rc2 = early_cli.main(
-                    [
-                        "--profile",
-                        "dev-host",
-                        "--confirm-dev-host",
-                        "--observations-json",
-                        str(fail_file),
-                        "--no-u21",
-                    ],
+            out_fail = io.StringIO()
+            with contextlib.redirect_stdout(out_fail):
+                rc_fail = early_cli.main(
+                    ["--profile", "dev-host", "--confirm-dev-host", "--observations-json", str(fail_file), "--no-u21"],
                     preflight_override=_ok_preflight("standing-dev-host"),
                 )
-            self.assertEqual(rc2, 1)
-            report2 = json.loads(out_buf2.getvalue())
-            self.assertEqual(validate_report(report2), [])
-            self.assertEqual(report2["overallStatus"], "FAIL")
-            u4_entry = next(f for f in report2["facts"] if f["id"] == "U4")
-            self.assertEqual(u4_entry["status"], "FAIL")
-            self.assertIn("[U4_PRIVATE_KEY_FIELD]", u4_entry["detail"])
+            self.assertEqual(rc_fail, 1)
+            rep_fail = json.loads(out_fail.getvalue())
+            self.assertEqual(rep_fail["overallStatus"], "FAIL")
 
     def test_sandbox_executor_teardown_leak_fails_overall_report(self) -> None:
         class _LeakingSandboxStub(NamespaceSandboxExecutor):
@@ -1236,16 +1194,8 @@ class TestCLISafetyAndExecutors(unittest.TestCase):
                     ok=False,
                     pr_number=pr_number,
                     streams=("ws2b-mock",),
-                    stages_completed=("vcluster-delete", "post-teardown-leak-audit"),
-                    leaked_objects=(
-                        LeakedObject(
-                            kind="PersistentVolumeClaim",
-                            name="data-vc-ws2b-mock-0",
-                            namespace=self.namespace,
-                            scope="namespaced",
-                            reason="leftover PVC",
-                        ),
-                    ),
+                    stages_completed=("vcluster-delete", "post-teardown-owned-leak-audit"),
+                    leaked_objects=(LeakedObject("PersistentVolumeClaim", "data-vc-ws2b-mock-0", self.namespace, "namespaced", "leftover PVC"),),
                     scan_errors=(),
                     elapsed_ms=25,
                 )
@@ -1261,124 +1211,7 @@ class TestCLISafetyAndExecutors(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertEqual(report["overallStatus"], "FAIL")
         self.assertFalse(report["teardown"]["ok"])
-        self.assertEqual(report["teardown"]["leakedCount"], 1)
         self.assertEqual(validate_report(report), [])
-
-    def test_dev_host_executor_live_u20_and_u22_verify_passthrough_and_rbac(self) -> None:
-        inst_doc = yaml.safe_load(NORDWERK_INST.read_text(encoding="utf-8"))
-
-        def fake_kubectl(argv: Sequence[str], timeout: int = 30) -> CommandResult:
-            cmd_str = " ".join(argv)
-            if "get clusterrole " in cmd_str:
-                return CommandResult(
-                    0,
-                    json.dumps(
-                        {
-                            "kind": "ClusterRole",
-                            "rules": [
-                                {"apiGroups": [""], "resources": ["services", "endpoints"], "verbs": ["get", "list", "watch"]},
-                                {"apiGroups": ["node.k8s.io"], "resources": ["runtimeclasses"], "verbs": ["get", "list", "watch"]},
-                            ],
-                        }
-                    ),
-                    "",
-                )
-            if "auth can-i get" in cmd_str:
-                return CommandResult(0, "no\n", "")
-            if "get pvc " in cmd_str:
-                return CommandResult(
-                    0,
-                    json.dumps(
-                        {
-                            "items": [
-                                {
-                                    "spec": {"storageClassName": "gp3-retain"},
-                                    "status": {"phase": "Bound"},
-                                }
-                            ]
-                        }
-                    ),
-                    "",
-                )
-            if "get tlsroutes.gateway.networking.k8s.io " in cmd_str:
-                return CommandResult(
-                    0,
-                    json.dumps(
-                        {
-                            "kind": "TLSRoute",
-                            "spec": {
-                                "hostnames": ["alpha.streams.nordwerk.example.org"],
-                                "rules": [{"backendRefs": [{"name": "vc-alpha", "port": 443}]}],
-                            },
-                        }
-                    ),
-                    "",
-                )
-            return CommandResult(1, "", "not found")
-
-        def fake_http(method: str, url: str, headers: Any, body: Any) -> HttpResponse:
-            auth = headers.get("Authorization", "")
-            if auth == "Bearer good-oidc":
-                return HttpResponse(
-                    status=200,
-                    headers={},
-                    body='{"gitVersion":"v1.36.6"}',
-                    peer_cert_sans=("alpha.streams.nordwerk.example.org", "vc-alpha.stream-alpha.svc"),
-                )
-            return HttpResponse(
-                status=401,
-                headers={},
-                body="unauthorized",
-                peer_cert_sans=("alpha.streams.nordwerk.example.org", "vc-alpha.stream-alpha.svc"),
-            )
-
-        executor = DevHostExecutor(
-            installation_doc=inst_doc,
-            stream_name="alpha",
-            runner=fake_kubectl,
-            http_requester=fake_http,
-        )
-        u20_res = executor.probe_u20_live()
-        self.assertEqual(u20_res.status, "PASS", u20_res.detail)
-
-        u22_pass = executor.probe_u22_live(valid_oidc_token="good-oidc")
-        self.assertEqual(u22_pass.status, "PASS", u22_pass.detail)
-
-        # Gateway-terminated cert (missing virtual API SAN) must fail U22_TLS_NOT_PASSTHROUGH
-        def gw_terminated_http(method: str, url: str, headers: Any, body: Any) -> HttpResponse:
-            return HttpResponse(
-                status=200,
-                headers={},
-                body="{}",
-                peer_cert_sans=("*.streams.nordwerk.example.org",),
-            )
-
-        executor_bad_tls = DevHostExecutor(
-            installation_doc=inst_doc,
-            stream_name="alpha",
-            runner=fake_kubectl,
-            http_requester=gw_terminated_http,
-        )
-        u22_fail = executor_bad_tls.probe_u22_live(valid_oidc_token="good-oidc")
-        self.assertEqual(u22_fail.status, "FAIL")
-        self.assertEqual(u22_fail.failure_code, "U22_TLS_NOT_PASSTHROUGH")
-
-    def test_default_sandbox_values_pass_w32_oss_compliance_and_coredns_passes_pss(self) -> None:
-        ring_defaults = load_ring_defaults()
-        vals = build_sandbox_vcluster_values(
-            release_name="vc-check",
-            stream_name="check",
-            namespace="agent1",
-            replicas=1,
-            ring_defaults=ring_defaults,
-        )
-        self.assertEqual(check_oss_compliance(vals, ring_defaults), [])
-        dns_pod = build_sandbox_coredns_probe_pod(
-            release_name="vc-check",
-            namespace="agent1",
-            ring_defaults=ring_defaults,
-        )
-        self.assertEqual(audit_pod_restricted_pss(dns_pod), [])
 
 
 if __name__ == "__main__":

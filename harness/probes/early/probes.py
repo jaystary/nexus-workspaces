@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import base64
-from dataclasses import dataclass, field
+import copy
+from dataclasses import dataclass
 from enum import Enum
+import hashlib
 import http.client
 import importlib
 import inspect
@@ -19,6 +21,7 @@ import subprocess
 import tempfile
 import time
 from typing import Any, Callable, Mapping, Sequence
+from urllib.parse import urlsplit
 import uuid
 
 import yaml
@@ -28,17 +31,26 @@ from harness.runner.teardown import ClusterResource, LeakedObject, TeardownAudit
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 RING_DEFAULTS_PATH = REPO_ROOT / "charts" / "pins" / "vcluster-ring-defaults.yaml"
-BOUNDARY_COREDNS_TEMPLATE_PATH = REPO_ROOT / "charts" / "boundary" / "templates" / "coredns.yaml"
+BOUNDARY_CHART_DIR = REPO_ROOT / "charts" / "boundary"
+VCLUSTER_VALUES_CHART_DIR = REPO_ROOT / "charts" / "vcluster-values"
+CHART_CI_VALUES_PATH = VCLUSTER_VALUES_CHART_DIR / "ci" / "default-values.yaml"
 
 SEMVER_RE = re.compile(r"v?([0-9]+)\.([0-9]+)\.([0-9]+)")
 DIGEST_RE = re.compile(r"@sha256:[0-9a-f]{64}$")
 DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?$")
+COREFILE_FORWARD_RE = re.compile(r"(?:^|[{\s;])forward(?:\s|$)", re.IGNORECASE)
 STREAM_NAME_MAX_LEN = 35
 K8S_NAME_MAX_LEN = 63
 
 VCLUSTER_MARKER_LABEL = "vcluster.loft.sh/managed-by"
 VCLUSTER_NAMESPACE_LABEL = "vcluster.loft.sh/namespace"
 ARGOCD_CASCADING_FINALIZER = "resources-finalizer.argocd.argoproj.io"
+APPARMOR_ANNOTATION_PREFIX = "container.apparmor.security.beta.kubernetes.io/"
+
+# Forbidden namespaces for live namespace-sandbox probes (B2 safety guard).
+FORBIDDEN_SANDBOX_NAMESPACES: frozenset[str] = frozenset(
+    {"default", "kube-system", "kube-public", "kube-node-lease"}
+)
 
 # RFC 7517 / RFC 7518 / RFC 8037 private or symmetric JWK fields forbidden in /openid/v1/jwks.
 PRIVATE_JWK_FIELDS: frozenset[str] = frozenset({"d", "p", "q", "dp", "dq", "qi", "k", "oth"})
@@ -58,6 +70,7 @@ RESTRICTED_ALLOWED_VOLUME_TYPES: frozenset[str] = frozenset(
     }
 )
 RESTRICTED_ALLOWED_SECCOMP_TYPES: frozenset[str] = frozenset({"RuntimeDefault", "Localhost"})
+RESTRICTED_ALLOWED_APPARMOR_TYPES: frozenset[str] = frozenset({"RuntimeDefault", "Localhost"})
 RESTRICTED_ALLOWED_SYSCTLS: frozenset[str] = frozenset(
     {
         "kernel.shm_rmid_forced",
@@ -82,15 +95,16 @@ U20_ALLOWED_RESOURCES: frozenset[str] = frozenset(
     {"services", "endpoints", "endpointslices", "runtimeclasses"}
 )
 
-# Logs indicating a commercial/licence-gated startup path in vCluster OSS (W32 / U1).
+# Narrowed patterns indicating an actual commercial/licence-gated failure in vCluster logs (W32/U1).
 LICENCE_ERROR_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"license\s+(?:required|invalid|expired|missing)", re.IGNORECASE),
-    re.compile(r"pro\s+feature\s+.*(?:requires|disabled|enabled)", re.IGNORECASE),
+    re.compile(r"requires\s+(?:a\s+)?vcluster\s+pro\s+license", re.IGNORECASE),
+    re.compile(r"pro\s+feature\b.*requires\b.*license", re.IGNORECASE),
     re.compile(r"vcluster\.pro\s+license", re.IGNORECASE),
     re.compile(r"trial\s+expired", re.IGNORECASE),
 )
 
-# Namespace-scoped resource kinds audited before/after sandbox runs for leak detection.
+# Namespace-scoped resource kinds audited before/after sandbox runs for owned leak detection.
 SANDBOX_AUDIT_KINDS: tuple[tuple[str, str], ...] = (
     ("Pod", "pods"),
     ("StatefulSet", "statefulsets.apps"),
@@ -103,6 +117,12 @@ SANDBOX_AUDIT_KINDS: tuple[tuple[str, str], ...] = (
     ("Role", "roles.rbac.authorization.k8s.io"),
     ("RoleBinding", "rolebindings.rbac.authorization.k8s.io"),
 )
+
+# Sandbox operational defaults (Vorschlag).
+DEFAULT_SANDBOX_TIMEOUT_SECONDS = 240
+DEFAULT_SANDBOX_PVC_SIZE = "2Gi"
+DEFAULT_U3_PROBE_UID = 65532
+DEFAULT_EXTERNAL_DNS_PROBE_HOST = "example.com"
 
 
 class ProbeScope(str, Enum):
@@ -136,11 +156,12 @@ class HttpResponse:
     headers: Mapping[str, str]
     body: str
     peer_cert_sans: tuple[str, ...] = ()
-    peer_cert_issuer_cn: str = ""
 
 
 CommandRunner = Callable[[Sequence[str], int], CommandResult]
-HttpRequester = Callable[[str, str, Mapping[str, str], str | None], HttpResponse]
+HttpRequester = Callable[[str, str, Mapping[str, str], str | None, str | None], HttpResponse]
+PortForwardFactory = Callable[[str], tuple[Any, int]]
+KubeconfigHttpsGetter = Callable[[str, int, str, str, Mapping[str, str]], HttpResponse]
 
 
 @dataclass(frozen=True)
@@ -153,7 +174,6 @@ class ProbeResult:
     stream_names: tuple[str, ...] = ()
     failure_code: str | None = None
     detail: str = ""
-    metrics: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.status not in {"PASS", "FAIL", "SKIPPED", "NOT_RUN"}:
@@ -162,17 +182,15 @@ class ProbeResult:
             raise ValueError(f"elapsed_ms must be >= 0, got {self.elapsed_ms}")
         if self.status == "FAIL" and not self.failure_code:
             raise ValueError(f"FAIL result for {self.fact_id} must set failure_code")
-        object.__setattr__(self, "metrics", dict(self.metrics))
 
     def to_evidence_entry(self) -> EvidenceEntry:
         prefix = f"[{self.failure_code}] " if self.failure_code else ""
-        full_detail = f"{prefix}{self.detail}".strip()
         return EvidenceEntry(
             id=self.fact_id,
             status=self.status,
             elapsed_ms=int(self.elapsed_ms),
             stream_names=self.stream_names,
-            detail=full_detail,
+            detail=f"{prefix}{self.detail}".strip(),
         )
 
 
@@ -188,28 +206,62 @@ class ProbeSpec:
     failure_codes: tuple[str, ...]
 
 
+def _fail(
+    fact_id: str,
+    code: str,
+    detail: str,
+    *,
+    elapsed_ms: int,
+    stream_names: tuple[str, ...],
+) -> ProbeResult:
+    return ProbeResult(
+        fact_id=fact_id,
+        status="FAIL",
+        elapsed_ms=max(0, int(elapsed_ms)),
+        stream_names=stream_names,
+        failure_code=code,
+        detail=detail,
+    )
+
+
+def _pass(
+    fact_id: str,
+    detail: str,
+    *,
+    elapsed_ms: int,
+    stream_names: tuple[str, ...],
+) -> ProbeResult:
+    return ProbeResult(
+        fact_id=fact_id,
+        status="PASS",
+        elapsed_ms=max(0, int(elapsed_ms)),
+        stream_names=stream_names,
+        detail=detail,
+    )
+
+
 # ---------------------------------------------------------------------------
-# Observation dataclasses for every WS2b early-probe fact
+# Observation dataclasses (no unsafe default-to-pass evidence fields)
 # ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
 class U1Observation:
-    """Observed state for U1: vCluster OSS startup at pinned digests with zero licence/pro features."""
+    """Observed state for U1: vCluster OSS starts at pinned version/digests with zero licence/pro features."""
 
     vcluster_version: str
     values: Mapping[str, Any]
     control_plane_pod: Mapping[str, Any]
     ready: bool
     boot_elapsed_ms: int
-    logs: str = ""
-    expected_images: Mapping[str, str] = field(default_factory=dict)
+    logs: str
+    expected_images: Mapping[str, str]
     stream_name: str = "probe"
 
 
 @dataclass(frozen=True)
 class U2Observation:
-    """Observed state for U2: replicas: 0 accepted cleanly; sleep and wake timing measured."""
+    """Observed state for U2: replicas: 0 accepted; sleep/wake timing and state survival verified."""
 
     scale_down_accepted: bool
     sleeping_replicas_spec: int
@@ -219,7 +271,8 @@ class U2Observation:
     woken_ready_pods: int
     virtual_api_reachable_after_wake: bool
     wake_elapsed_ms: int
-    pvc_preserved: bool = True
+    pvc_preserved: bool
+    state_survived_wake: bool
     stream_name: str = "probe"
 
 
@@ -243,7 +296,7 @@ class U4Observation:
     http_status: int
     accept_header_sent: str
     jwks_payload: Mapping[str, Any] | None
-    read_signing_key_secret: bool = False
+    read_signing_key_secret: bool
     elapsed_ms: int = 0
     stream_name: str = "probe"
     error_detail: str = ""
@@ -260,8 +313,8 @@ class U5Observation:
     own_stream_access_token_present: bool
     cross_stream_token_status: int
     cross_stream_access_token_present: bool
-    used_static_client_secret: bool = False
-    used_static_jwks: bool = True
+    used_static_client_secret: bool
+    used_static_jwks: bool
     elapsed_ms: int = 0
     stream_name: str = "probe"
 
@@ -291,8 +344,8 @@ class U7Observation:
     """Observed state for U7: control plane & host-side CoreDNS restricted Pod Security audit."""
 
     control_plane_pod: Mapping[str, Any]
-    coredns_pod: Mapping[str, Any] | None = None
-    rewrite_hosts_enabled: bool = False
+    coredns_pod: Mapping[str, Any] | None
+    rewrite_hosts_enabled: bool
     rewrite_hosts_init_container: Mapping[str, Any] | None = None
     api_server_psa_warnings: Sequence[str] = ()
     elapsed_ms: int = 0
@@ -316,6 +369,7 @@ class U8Observation:
     workload_identity_service_blocked: bool
     synced_pod_automount_sa_token: bool | None
     synced_pod_host_sa_token_present: bool
+    probe_exec_error: str = ""
     elapsed_ms: int = 0
     stream_name: str = "probe"
 
@@ -384,7 +438,7 @@ class U19Observation:
 
 @dataclass(frozen=True)
 class U20Observation:
-    """Observed state for U20: minimal syncer ClusterRole & PVC binding against unreadable StorageClass."""
+    """Observed state for U20: minimal syncer ClusterRole & virtual PVC binding against unreadable StorageClass."""
 
     cluster_role: Mapping[str, Any]
     syncer_can_read_storageclasses: bool
@@ -428,7 +482,7 @@ class U23Observation:
 
 @dataclass(frozen=True)
 class U24Observation:
-    """Observed state for U24: controller SA token -> OIDC -> Git commit status API without static PAT."""
+    """Observed state for U24: controller SA & kernel K6 OIDC -> Git API auth without static PAT."""
 
     status_context_prefix: str
     used_static_pat: bool
@@ -436,6 +490,7 @@ class U24Observation:
     check_status_posted: bool
     gate_status_posted: bool
     readback_contexts: Sequence[str]
+    kernel_k6_oidc_read_ok: bool
     elapsed_ms: int = 0
     stream_name: str = "probe"
 
@@ -466,7 +521,7 @@ EARLY_PROBE_SPECS: tuple[ProbeSpec, ...] = (
     ),
     ProbeSpec(
         fact_id="U2",
-        title="vCluster chart accepts replicas: 0; sleep and wake durations measured",
+        title="vCluster chart accepts replicas: 0; sleep/wake durations and virtual state survival verified",
         scope=ProbeScope.NAMESPACE_SANDBOX,
         spec_section="SPEC.md §§4.4, 4.6, 14.1 (U2)",
         skip_reason_sandbox="",
@@ -476,6 +531,7 @@ EARLY_PROBE_SPECS: tuple[ProbeSpec, ...] = (
             "U2_PVC_LOST",
             "U2_WAKE_FAILED",
             "U2_WAKE_API_UNREACHABLE",
+            "U2_STATE_LOST_AFTER_WAKE",
         ),
     ),
     ProbeSpec(
@@ -544,7 +600,9 @@ EARLY_PROBE_SPECS: tuple[ProbeSpec, ...] = (
         skip_reason_sandbox="",
         failure_codes=(
             "U7_CONTROL_PLANE_PSS_VIOLATION",
+            "U7_COREDNS_MISSING",
             "U7_COREDNS_PSS_VIOLATION",
+            "U7_REWRITE_HOSTS_UNOBSERVED",
             "U7_REWRITE_HOSTS_PSS_VIOLATION",
             "U7_API_PSA_WARNING",
         ),
@@ -556,6 +614,7 @@ EARLY_PROBE_SPECS: tuple[ProbeSpec, ...] = (
         spec_section="SPEC.md §§5.2, 5.6, 14.1 (U8)",
         skip_reason_sandbox="requires standing dev-host Cilium CNI with CiliumNetworkPolicy L7 DNS filtering and host API/identity topology",
         failure_codes=(
+            "U8_PROBE_EXEC_FAILED",
             "U8_UNSUPPORTED_CNI_POLICY_KIND",
             "U8_DEFAULT_DENY_MISSING",
             "U8_CP_DNS_FILTER_BYPASSED",
@@ -632,7 +691,7 @@ EARLY_PROBE_SPECS: tuple[ProbeSpec, ...] = (
     ),
     ProbeSpec(
         fact_id="U20",
-        title="Syncer runs with exact minimal ClusterRole and PVCs bind against unreadable host StorageClass",
+        title="Syncer runs with exact minimal ClusterRole and virtual PVCs bind against unreadable host StorageClass",
         scope=ProbeScope.DEV_HOST,
         spec_section="SPEC.md §§5.6, 14.1 (U20)",
         skip_reason_sandbox="requires cluster-scoped ClusterRole creation (sandbox forbids ClusterRole creation)",
@@ -681,7 +740,7 @@ EARLY_PROBE_SPECS: tuple[ProbeSpec, ...] = (
     ),
     ProbeSpec(
         fact_id="U24",
-        title="Controller SA token -> OIDC -> Git commit status API works without static PAT",
+        title="Controller SA & kernel K6 OIDC -> Git API auth works without static PAT",
         scope=ProbeScope.DEV_HOST,
         spec_section="SPEC.md §§7.2, 14.1 (U24)",
         skip_reason_sandbox="requires standing dev-host identity service and Git provider API with OIDC token acceptance",
@@ -690,6 +749,7 @@ EARLY_PROBE_SPECS: tuple[ProbeSpec, ...] = (
             "U24_OIDC_EXCHANGE_FAILED",
             "U24_STATUS_POST_FAILED",
             "U24_STATUS_READBACK_MISSING",
+            "U24_K6_OIDC_READ_FAILED",
         ),
     ),
 )
@@ -725,8 +785,19 @@ def parse_semver(raw: str) -> tuple[int, int, int] | None:
     return int(match.group(1)), int(match.group(2)), int(match.group(3))
 
 
+def validate_sandbox_namespace(namespace: str) -> str:
+    """Validates a sandbox namespace DNS label and refuses shared system namespaces (B2)."""
+    cleaned = namespace.strip()
+    if not DNS_LABEL_RE.fullmatch(cleaned):
+        raise ValueError(f"invalid sandbox namespace DNS label: {namespace!r}")
+    if cleaned in FORBIDDEN_SANDBOX_NAMESPACES or cleaned.startswith("kube-"):
+        raise ValueError(
+            f"refusing forbidden system/shared namespace {cleaned!r} as sandbox target"
+        )
+    return cleaned
+
+
 def _resolve_dotted_wildcard(node: Any, segments: Sequence[str], prefix: str = "") -> list[tuple[str, Any]]:
-    """Resolves a dotted path supporting `*` wildcard segments against a nested mapping."""
     if not segments:
         return [(prefix, node)]
     if not isinstance(node, Mapping):
@@ -752,94 +823,73 @@ def _get_dotted(node: Mapping[str, Any], dotted_path: str) -> tuple[bool, Any]:
     return True, cur
 
 
+def _strict_equals(actual: Any, expected: Any) -> bool:
+    if isinstance(expected, bool):
+        return type(actual) is bool and actual == expected
+    return actual == expected
+
+
 def check_oss_compliance(
     values: Mapping[str, Any],
     ring_defaults: Mapping[str, Any] | None = None,
 ) -> list[tuple[str, str]]:
-    """Checks vCluster Helm values against W32 ossCompliance rules in vcluster-ring-defaults.yaml.
-
-    Returns a list of `(failure_code, message)` pairs; empty means compliant.
-    """
+    """Checks vCluster Helm values against W32 ossCompliance rules in vcluster-ring-defaults.yaml."""
     defaults = ring_defaults if ring_defaults is not None else load_ring_defaults()
     oss = defaults.get("ossCompliance")
     if not isinstance(oss, Mapping):
         return [("U1_PRO_FEATURE_ENABLED", "vcluster-ring-defaults.yaml missing ossCompliance section")]
 
     violations: list[tuple[str, str]] = []
+    for req_path, expected in (oss.get("requiredValues") or {}).items():
+        present, actual = _get_dotted(values, str(req_path))
+        if not present or not _strict_equals(actual, expected):
+            if req_path == "telemetry.enabled":
+                code = "U1_TELEMETRY_ENABLED"
+            elif req_path.startswith("controlPlane.coredns."):
+                code = "U1_COREDNS_ENABLED"
+            elif req_path == "networking.advanced.fallbackHostCluster":
+                code = "U1_FALLBACK_HOST_CLUSTER"
+            else:
+                code = "U1_PRO_FEATURE_ENABLED"
+            violations.append(
+                (code, f"required value {req_path} expected {expected!r}, got {actual!r} (present={present})")
+            )
 
-    required_values = oss.get("requiredValues", {})
-    if isinstance(required_values, Mapping):
-        for req_path, expected in required_values.items():
-            present, actual = _get_dotted(values, str(req_path))
-            if not present or actual is not expected:
-                if req_path == "telemetry.enabled":
-                    code = "U1_TELEMETRY_ENABLED"
-                elif req_path.startswith("controlPlane.coredns."):
-                    code = "U1_COREDNS_ENABLED"
-                elif req_path == "networking.advanced.fallbackHostCluster":
-                    code = "U1_FALLBACK_HOST_CLUSTER"
-                else:
-                    code = "U1_PRO_FEATURE_ENABLED"
-                violations.append(
-                    (code, f"required value {req_path} expected {expected!r}, got {actual!r} (present={present})")
+    for rule in oss.get("forbiddenProKeys") or []:
+        if not isinstance(rule, Mapping):
+            continue
+        path_str = str(rule.get("path", ""))
+        kind = str(rule.get("kind", "presence"))
+        if not path_str:
+            continue
+        for resolved_path, val in _resolve_dotted_wildcard(values, path_str.split(".")):
+            if kind == "presence" and val is not None:
+                violations.append(("U1_PRO_FEATURE_ENABLED", f"forbidden pro key {resolved_path!r} is present"))
+            elif kind == "bool_false_only" and val is not False:
+                code = (
+                    "U1_COREDNS_ENABLED"
+                    if resolved_path == "controlPlane.coredns.embedded"
+                    else "U1_PRO_FEATURE_ENABLED"
                 )
-
-    forbidden_keys = oss.get("forbiddenProKeys", [])
-    if isinstance(forbidden_keys, list):
-        for rule in forbidden_keys:
-            if not isinstance(rule, Mapping):
-                continue
-            path_str = str(rule.get("path", ""))
-            kind = str(rule.get("kind", "presence"))
-            if not path_str:
-                continue
-            matches = _resolve_dotted_wildcard(values, path_str.split("."))
-            for resolved_path, val in matches:
-                if kind == "presence":
-                    if val is not None:
+                violations.append((code, f"forbidden pro boolean {resolved_path!r} must be false, got {val!r}"))
+            elif kind == "disabled_struct" and val is not None:
+                if isinstance(val, Mapping):
+                    enabled = val.get("enabled")
+                    other_truthy = [
+                        k for k, v in val.items() if k != "enabled" and v not in (None, False, "", [], {})
+                    ]
+                    if enabled is True or (enabled is not False and other_truthy):
                         violations.append(
-                            ("U1_PRO_FEATURE_ENABLED", f"forbidden pro key {resolved_path!r} is present")
+                            ("U1_PRO_FEATURE_ENABLED", f"forbidden pro block {resolved_path!r} is enabled ({val!r})")
                         )
-                elif kind == "bool_false_only":
-                    if val is not False:
-                        code = (
-                            "U1_COREDNS_ENABLED"
-                            if resolved_path == "controlPlane.coredns.embedded"
-                            else "U1_PRO_FEATURE_ENABLED"
-                        )
-                        violations.append(
-                            (code, f"forbidden pro boolean {resolved_path!r} must be false, got {val!r}")
-                        )
-                elif kind == "disabled_struct":
-                    if val is None:
-                        continue
-                    if isinstance(val, Mapping):
-                        enabled = val.get("enabled")
-                        other_truthy = [
-                            k for k, v in val.items() if k != "enabled" and v not in (None, False, "", [], {})
-                        ]
-                        if enabled is True or (enabled is not False and other_truthy):
-                            violations.append(
-                                (
-                                    "U1_PRO_FEATURE_ENABLED",
-                                    f"forbidden pro block {resolved_path!r} is enabled ({val!r})",
-                                )
-                            )
-                    else:
-                        violations.append(
-                            (
-                                "U1_PRO_FEATURE_ENABLED",
-                                f"forbidden pro block {resolved_path!r} has non-disabled value {val!r}",
-                            )
-                        )
-                elif kind == "empty_only":
-                    if val not in (None, [], {}, ""):
-                        violations.append(
-                            (
-                                "U1_PRO_FEATURE_ENABLED",
-                                f"forbidden pro list/map {resolved_path!r} must be empty, got {val!r}",
-                            )
-                        )
+                else:
+                    violations.append(
+                        ("U1_PRO_FEATURE_ENABLED", f"forbidden pro block {resolved_path!r} has value {val!r}")
+                    )
+            elif kind == "empty_only" and val not in (None, [], {}, ""):
+                violations.append(
+                    ("U1_PRO_FEATURE_ENABLED", f"forbidden pro list/map {resolved_path!r} must be empty, got {val!r}")
+                )
 
     return violations
 
@@ -868,7 +918,7 @@ def audit_container_restricted_pss(
     label: str,
     pod_sec: Mapping[str, Any],
 ) -> list[str]:
-    """Audits a single container/initContainer against Kubernetes `restricted` PSS + A8 capability ban."""
+    """Audits a single container/initContainer against Kubernetes `restricted` PSS + A8 capability/AppArmor rules."""
     violations: list[str] = []
     csec = container.get("securityContext")
     if not isinstance(csec, Mapping):
@@ -876,68 +926,58 @@ def audit_container_restricted_pss(
 
     if csec.get("privileged") is True:
         violations.append(f"{label}.securityContext.privileged=true")
-
     if csec.get("allowPrivilegeEscalation") is not False:
         violations.append(
             f"{label}.securityContext.allowPrivilegeEscalation={csec.get('allowPrivilegeEscalation')!r} (must be false)"
         )
 
-    # Effective runAsNonRoot
     c_non_root = csec.get("runAsNonRoot")
-    p_non_root = pod_sec.get("runAsNonRoot")
-    eff_non_root = c_non_root if c_non_root is not None else p_non_root
+    eff_non_root = c_non_root if c_non_root is not None else pod_sec.get("runAsNonRoot")
     if eff_non_root is not True:
         violations.append(f"{label}.securityContext.runAsNonRoot={eff_non_root!r} (must be true)")
 
-    # Effective runAsUser != 0
     c_uid = csec.get("runAsUser")
-    p_uid = pod_sec.get("runAsUser")
     if c_uid == 0:
         violations.append(f"{label}.securityContext.runAsUser=0 (root UID forbidden)")
-    elif c_uid is None and p_uid == 0:
+    elif c_uid is None and pod_sec.get("runAsUser") == 0:
         violations.append(f"pod.securityContext.runAsUser=0 inherited by {label}")
 
-    # Effective seccompProfile
     c_seccomp = csec.get("seccompProfile")
-    p_seccomp = pod_sec.get("seccompProfile")
-    eff_seccomp = c_seccomp if isinstance(c_seccomp, Mapping) else p_seccomp
+    eff_seccomp = c_seccomp if isinstance(c_seccomp, Mapping) else pod_sec.get("seccompProfile")
     seccomp_type = eff_seccomp.get("type") if isinstance(eff_seccomp, Mapping) else None
     if seccomp_type not in RESTRICTED_ALLOWED_SECCOMP_TYPES:
         violations.append(
-            f"{label}.securityContext.seccompProfile.type={seccomp_type!r} "
-            "(must be RuntimeDefault or Localhost)"
+            f"{label}.securityContext.seccompProfile.type={seccomp_type!r} (must be RuntimeDefault or Localhost)"
         )
 
-    # Capabilities: must drop ALL and add nothing (A8 forbids NET_RAW and all added caps).
+    # AppArmor profile (Kubernetes 1.30+ field)
+    c_apparmor = csec.get("appArmorProfile")
+    if isinstance(c_apparmor, Mapping):
+        aa_type = c_apparmor.get("type")
+        if aa_type not in RESTRICTED_ALLOWED_APPARMOR_TYPES:
+            violations.append(f"{label}.securityContext.appArmorProfile.type={aa_type!r} (unconfined/invalid)")
+
+    # Capabilities: drop ALL, zero added capabilities (A8 forbids NET_RAW and all added caps).
     caps = csec.get("capabilities")
     if not isinstance(caps, Mapping):
         violations.append(f"{label}.securityContext.capabilities.drop missing ALL")
     else:
         drop_list = caps.get("drop")
-        dropped_upper = (
-            {str(item).upper() for item in drop_list} if isinstance(drop_list, list) else set()
-        )
+        dropped_upper = {str(item).upper() for item in drop_list} if isinstance(drop_list, list) else set()
         if "ALL" not in dropped_upper:
             violations.append(f"{label}.securityContext.capabilities.drop={drop_list!r} (must include ALL)")
         add_list = caps.get("add")
         if isinstance(add_list, list) and len(add_list) > 0:
-            violations.append(
-                f"{label}.securityContext.capabilities.add={add_list!r} (added capabilities forbidden)"
-            )
+            violations.append(f"{label}.securityContext.capabilities.add={add_list!r} (added capabilities forbidden)")
 
-    # Host ports forbidden
-    ports = container.get("ports")
-    if isinstance(ports, list):
-        for p in ports:
-            if isinstance(p, Mapping) and p.get("hostPort"):
-                violations.append(f"{label}.ports.hostPort={p.get('hostPort')!r} (hostPort forbidden)")
+    for port in container.get("ports") or []:
+        if isinstance(port, Mapping) and port.get("hostPort"):
+            violations.append(f"{label}.ports.hostPort={port.get('hostPort')!r} (hostPort forbidden)")
 
-    # procMount
     proc_mount = csec.get("procMount")
     if proc_mount not in (None, "Default"):
         violations.append(f"{label}.securityContext.procMount={proc_mount!r} (must be Default)")
 
-    # SELinux
     selinux = csec.get("seLinuxOptions")
     if isinstance(selinux, Mapping):
         if selinux.get("type", "") not in RESTRICTED_ALLOWED_SELINUX_TYPES:
@@ -951,7 +991,7 @@ def audit_container_restricted_pss(
 
 
 def audit_pod_restricted_pss(pod_or_spec: Mapping[str, Any]) -> list[str]:
-    """Audits a Kubernetes Pod or PodSpec against Pod Security Standard `restricted`."""
+    """Audits a Kubernetes Pod or PodSpec against Pod Security Standard `restricted` including AppArmor."""
     spec = _extract_pod_spec(pod_or_spec)
     violations: list[str] = []
 
@@ -959,17 +999,22 @@ def audit_pod_restricted_pss(pod_or_spec: Mapping[str, Any]) -> list[str]:
         if spec.get(host_flag) is True:
             violations.append(f"spec.{host_flag}=true")
 
-    # Volumes allowlist
-    volumes = spec.get("volumes")
-    if isinstance(volumes, list):
-        for vol in volumes:
-            if not isinstance(vol, Mapping):
-                continue
-            vname = str(vol.get("name", "<unnamed>"))
-            vol_types = [k for k in vol.keys() if k != "name" and vol[k] is not None]
-            for vtype in vol_types:
-                if vtype not in RESTRICTED_ALLOWED_VOLUME_TYPES:
-                    violations.append(f"spec.volumes[{vname}].{vtype} (disallowed volume type)")
+    # Legacy AppArmor pod annotations
+    annotations = (pod_or_spec.get("metadata") or {}).get("annotations") if isinstance(pod_or_spec, Mapping) else None
+    if isinstance(annotations, Mapping):
+        for ann_key, ann_val in annotations.items():
+            if str(ann_key).startswith(APPARMOR_ANNOTATION_PREFIX):
+                val_str = str(ann_val)
+                if val_str != "runtime/default" and not val_str.startswith("localhost/"):
+                    violations.append(f"metadata.annotations[{ann_key}]={val_str!r} (disallowed AppArmor profile)")
+
+    for vol in spec.get("volumes") or []:
+        if not isinstance(vol, Mapping):
+            continue
+        vname = str(vol.get("name", "<unnamed>"))
+        for vtype in (k for k in vol.keys() if k != "name" and vol[k] is not None):
+            if vtype not in RESTRICTED_ALLOWED_VOLUME_TYPES:
+                violations.append(f"spec.volumes[{vname}].{vtype} (disallowed volume type)")
 
     pod_sec = spec.get("securityContext")
     if not isinstance(pod_sec, Mapping):
@@ -978,13 +1023,17 @@ def audit_pod_restricted_pss(pod_or_spec: Mapping[str, Any]) -> list[str]:
     if pod_sec.get("runAsUser") == 0:
         violations.append("spec.securityContext.runAsUser=0")
 
-    sysctls = pod_sec.get("sysctls")
-    if isinstance(sysctls, list):
-        for sc in sysctls:
-            if isinstance(sc, Mapping):
-                sc_name = str(sc.get("name", ""))
-                if sc_name and sc_name not in RESTRICTED_ALLOWED_SYSCTLS:
-                    violations.append(f"spec.securityContext.sysctls[{sc_name}] (unsafe sysctl)")
+    pod_apparmor = pod_sec.get("appArmorProfile")
+    if isinstance(pod_apparmor, Mapping):
+        aa_type = pod_apparmor.get("type")
+        if aa_type not in RESTRICTED_ALLOWED_APPARMOR_TYPES:
+            violations.append(f"spec.securityContext.appArmorProfile.type={aa_type!r} (unconfined/invalid)")
+
+    for sc in pod_sec.get("sysctls") or []:
+        if isinstance(sc, Mapping):
+            sc_name = str(sc.get("name", ""))
+            if sc_name and sc_name not in RESTRICTED_ALLOWED_SYSCTLS:
+                violations.append(f"spec.securityContext.sysctls[{sc_name}] (unsafe sysctl)")
 
     pod_selinux = pod_sec.get("seLinuxOptions")
     if isinstance(pod_selinux, Mapping):
@@ -1010,10 +1059,8 @@ def decode_jwt_claims(token: str) -> tuple[dict[str, Any] | None, str | None]:
     if len(parts) != 3 or any(not p for p in parts):
         return None, "JWT must have 3 non-empty dot-separated segments"
     try:
-        padded_hdr = parts[0] + "=" * (-len(parts[0]) % 4)
-        padded_pay = parts[1] + "=" * (-len(parts[1]) % 4)
-        hdr = json.loads(base64.urlsafe_b64decode(padded_hdr.encode("ascii")).decode("utf-8"))
-        pay = json.loads(base64.urlsafe_b64decode(padded_pay.encode("ascii")).decode("utf-8"))
+        hdr = json.loads(base64.urlsafe_b64decode((parts[0] + "=" * (-len(parts[0]) % 4)).encode("ascii")).decode("utf-8"))
+        pay = json.loads(base64.urlsafe_b64decode((parts[1] + "=" * (-len(parts[1]) % 4)).encode("ascii")).decode("utf-8"))
     except Exception as exc:  # noqa: BLE001
         return None, f"failed to decode JWT segments: {exc}"
     if not isinstance(hdr, dict) or not isinstance(pay, dict):
@@ -1044,6 +1091,21 @@ def parse_kubeconfig_server(kubeconfig_yaml: str) -> tuple[str | None, bool, str
     return server.strip(), has_ca, None
 
 
+def _extract_vcluster_version_from_pod(pod: Mapping[str, Any]) -> str:
+    """Extracts the deployed vCluster release semver from the live control-plane pod image tag."""
+    spec = _extract_pod_spec(pod)
+    for _, container in _collect_pod_containers(spec):
+        image = str(container.get("image", ""))
+        if "vcluster" in image.lower():
+            without_digest = image.split("@", 1)[0]
+            if ":" in without_digest:
+                tag = without_digest.rsplit(":", 1)[1]
+                ver = parse_semver(tag)
+                if ver is not None:
+                    return ".".join(str(x) for x in ver)
+    return ""
+
+
 # ---------------------------------------------------------------------------
 # Pure deterministic evaluators for every WS2b early-probe fact
 # ---------------------------------------------------------------------------
@@ -1056,54 +1118,40 @@ def evaluate_u1(
 ) -> ProbeResult:
     """Evaluates U1: vCluster OSS starts at pinned version/digests with zero licence/pro features."""
     defaults = ring_defaults if ring_defaults is not None else load_ring_defaults()
-    stream_names = (obs.stream_name,)
-    elapsed = max(0, int(obs.boot_elapsed_ms))
+    sn = (obs.stream_name,)
+    ms = max(0, int(obs.boot_elapsed_ms))
 
-    # 1. Verify pinned chart/vCluster version against vcluster-ring-defaults.yaml.
     pinned_ver = str((defaults.get("vclusterChart") or {}).get("version", ""))
     next_ver = str(((defaults.get("vclusterChart") or {}).get("nextEligibleRelease") or {}).get("version", ""))
     allowed_versions = {v for v in (pinned_ver, next_ver) if v}
     parsed_obs = parse_semver(obs.vcluster_version)
     obs_ver_str = ".".join(str(x) for x in parsed_obs) if parsed_obs else obs.vcluster_version.strip()
-    if allowed_versions and obs_ver_str not in allowed_versions:
-        return ProbeResult(
-            fact_id="U1",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U1_UNPINNED_VERSION",
-            detail=f"vCluster version {obs.vcluster_version!r} not in pinned OSS set {sorted(allowed_versions)}",
+    if not obs_ver_str or (allowed_versions and obs_ver_str not in allowed_versions):
+        return _fail(
+            "U1",
+            "U1_UNPINNED_VERSION",
+            f"vCluster version {obs.vcluster_version!r} not in pinned OSS set {sorted(allowed_versions)}",
+            elapsed_ms=ms,
+            stream_names=sn,
         )
 
-    # 2. Check values against W32 ossCompliance rules.
     oss_violations = check_oss_compliance(obs.values, defaults)
     if oss_violations:
-        code, msg = oss_violations[0]
-        all_msgs = "; ".join(m for _, m in oss_violations)
-        return ProbeResult(
-            fact_id="U1",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code=code,
-            detail=f"OSS compliance violation(s): {all_msgs}",
+        code = oss_violations[0][0]
+        return _fail(
+            "U1",
+            code,
+            f"OSS compliance violation(s): {'; '.join(m for _, m in oss_violations)}",
+            elapsed_ms=ms,
+            stream_names=sn,
         )
 
-    # 3. Inspect pod container and initContainer images.
     forbidden_patterns = [
         str(p).lower() for p in ((defaults.get("ossCompliance") or {}).get("forbiddenImagePatterns") or [])
     ]
-    spec = _extract_pod_spec(obs.control_plane_pod)
-    containers = _collect_pod_containers(spec)
+    containers = _collect_pod_containers(_extract_pod_spec(obs.control_plane_pod))
     if not containers:
-        return ProbeResult(
-            fact_id="U1",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U1_NOT_READY",
-            detail="control-plane pod spec contains no containers",
-        )
+        return _fail("U1", "U1_NOT_READY", "control-plane pod spec contains no containers", elapsed_ms=ms, stream_names=sn)
 
     observed_images: list[str] = []
     for label, container in containers:
@@ -1112,195 +1160,134 @@ def evaluate_u1(
         img_lower = image.lower()
         for pat in forbidden_patterns:
             if pat in img_lower:
-                return ProbeResult(
-                    fact_id="U1",
-                    status="FAIL",
-                    elapsed_ms=elapsed,
-                    stream_names=stream_names,
-                    failure_code="U1_PRO_IMAGE",
-                    detail=f"container {label} uses forbidden commercial/pro image {image!r} (matched {pat!r})",
+                return _fail(
+                    "U1",
+                    "U1_PRO_IMAGE",
+                    f"container {label} uses forbidden commercial/pro image {image!r} (matched {pat!r})",
+                    elapsed_ms=ms,
+                    stream_names=sn,
                 )
         if not DIGEST_RE.search(image):
-            return ProbeResult(
-                fact_id="U1",
-                status="FAIL",
-                elapsed_ms=elapsed,
-                stream_names=stream_names,
-                failure_code="U1_UNPINNED_IMAGE",
-                detail=f"container {label} image {image!r} lacks immutable @sha256:<64-hex> digest",
+            return _fail(
+                "U1",
+                "U1_UNPINNED_IMAGE",
+                f"container {label} image {image!r} lacks immutable @sha256:<64-hex> digest",
+                elapsed_ms=ms,
+                stream_names=sn,
             )
 
-    # Check expected digests if supplied.
     for role_key, expected_ref in obs.expected_images.items():
-        expected_digest_match = DIGEST_RE.search(expected_ref)
-        if not expected_digest_match:
-            continue
-        expected_digest = expected_digest_match.group(0)
-        if not any(img.endswith(expected_digest) for img in observed_images):
-            return ProbeResult(
-                fact_id="U1",
-                status="FAIL",
-                elapsed_ms=elapsed,
-                stream_names=stream_names,
-                failure_code="U1_DIGEST_MISMATCH",
-                detail=f"expected pinned {role_key} digest {expected_digest} not found in pod images {observed_images}",
+        match = DIGEST_RE.search(expected_ref)
+        if match and not any(img.endswith(match.group(0)) for img in observed_images):
+            return _fail(
+                "U1",
+                "U1_DIGEST_MISMATCH",
+                f"expected pinned {role_key} digest {match.group(0)} not found in pod images {observed_images}",
+                elapsed_ms=ms,
+                stream_names=sn,
             )
 
-    # 4. Check logs for licence/pro errors.
     for pattern in LICENCE_ERROR_PATTERNS:
-        match = pattern.search(obs.logs or "")
-        if match:
-            return ProbeResult(
-                fact_id="U1",
-                status="FAIL",
-                elapsed_ms=elapsed,
-                stream_names=stream_names,
-                failure_code="U1_LICENCE_ERROR",
-                detail=f"control-plane logs reported licence/pro error matching {match.group(0)!r}",
+        m = pattern.search(obs.logs or "")
+        if m:
+            return _fail(
+                "U1",
+                "U1_LICENCE_ERROR",
+                f"control-plane logs reported licence/pro error matching {m.group(0)!r}",
+                elapsed_ms=ms,
+                stream_names=sn,
             )
 
-    # 5. Check readiness.
     if not obs.ready:
-        return ProbeResult(
-            fact_id="U1",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U1_NOT_READY",
-            detail="vCluster OSS control-plane pod did not become Ready",
-        )
+        return _fail("U1", "U1_NOT_READY", "vCluster OSS control-plane pod did not become Ready", elapsed_ms=ms, stream_names=sn)
 
-    return ProbeResult(
-        fact_id="U1",
-        status="PASS",
-        elapsed_ms=elapsed,
-        stream_names=stream_names,
-        detail=(
-            f"vcluster OSS {obs_ver_str} booted ready in {elapsed}ms; "
-            f"images={len(observed_images)} all digest-pinned OSS; telemetry=false coredns=false zero licence errors"
-        ),
-        metrics={"bootMs": elapsed, "version": obs_ver_str, "images": observed_images},
+    return _pass(
+        "U1",
+        f"vcluster OSS {obs_ver_str} booted ready in {ms}ms; images={len(observed_images)} all digest-pinned OSS; "
+        "telemetry=false coredns=false zero licence errors",
+        elapsed_ms=ms,
+        stream_names=sn,
     )
 
 
 def evaluate_u2(obs: U2Observation) -> ProbeResult:
-    """Evaluates U2: replicas: 0 accepted cleanly; measures sleep and wake durations."""
-    stream_names = (obs.stream_name,)
-    total_ms = max(0, int(obs.sleep_elapsed_ms)) + max(0, int(obs.wake_elapsed_ms))
+    """Evaluates U2: replicas: 0 accepted; measures sleep/wake durations and virtual state persistence."""
+    sn = (obs.stream_name,)
+    ms = max(0, int(obs.sleep_elapsed_ms)) + max(0, int(obs.wake_elapsed_ms))
 
     if not obs.scale_down_accepted or obs.sleeping_replicas_spec != 0:
-        return ProbeResult(
-            fact_id="U2",
-            status="FAIL",
-            elapsed_ms=total_ms,
-            stream_names=stream_names,
-            failure_code="U2_SCALE_ZERO_REJECTED",
-            detail=(
-                f"replicas: 0 not accepted cleanly "
-                f"(accepted={obs.scale_down_accepted}, spec.replicas={obs.sleeping_replicas_spec})"
-            ),
+        return _fail(
+            "U2",
+            "U2_SCALE_ZERO_REJECTED",
+            f"replicas: 0 not accepted cleanly (accepted={obs.scale_down_accepted}, spec.replicas={obs.sleeping_replicas_spec})",
+            elapsed_ms=ms,
+            stream_names=sn,
         )
     if obs.sleeping_ready_pods != 0:
-        return ProbeResult(
-            fact_id="U2",
-            status="FAIL",
-            elapsed_ms=total_ms,
-            stream_names=stream_names,
-            failure_code="U2_SLEEP_PODS_REMAINING",
-            detail=f"expected 0 ready control-plane pods while sleeping, observed {obs.sleeping_ready_pods}",
+        return _fail(
+            "U2",
+            "U2_SLEEP_PODS_REMAINING",
+            f"expected 0 ready control-plane pods while sleeping, observed {obs.sleeping_ready_pods}",
+            elapsed_ms=ms,
+            stream_names=sn,
         )
     if not obs.pvc_preserved:
-        return ProbeResult(
-            fact_id="U2",
-            status="FAIL",
-            elapsed_ms=total_ms,
-            stream_names=stream_names,
-            failure_code="U2_PVC_LOST",
-            detail="control-plane PVC was not preserved across sleep/wake cycle",
-        )
+        return _fail("U2", "U2_PVC_LOST", "control-plane PVC was not preserved Bound across sleep/wake cycle", elapsed_ms=ms, stream_names=sn)
     if not obs.scale_up_accepted or obs.woken_ready_pods < 1:
-        return ProbeResult(
-            fact_id="U2",
-            status="FAIL",
-            elapsed_ms=total_ms,
-            stream_names=stream_names,
-            failure_code="U2_WAKE_FAILED",
-            detail=(
-                f"wake to replicas=1 failed "
-                f"(accepted={obs.scale_up_accepted}, readyPods={obs.woken_ready_pods})"
-            ),
+        return _fail(
+            "U2",
+            "U2_WAKE_FAILED",
+            f"wake to replicas=1 failed (accepted={obs.scale_up_accepted}, readyPods={obs.woken_ready_pods})",
+            elapsed_ms=ms,
+            stream_names=sn,
         )
     if not obs.virtual_api_reachable_after_wake:
-        return ProbeResult(
-            fact_id="U2",
-            status="FAIL",
-            elapsed_ms=total_ms,
-            stream_names=stream_names,
-            failure_code="U2_WAKE_API_UNREACHABLE",
-            detail="virtual API server did not respond healthy after wake",
-        )
+        return _fail("U2", "U2_WAKE_API_UNREACHABLE", "virtual API server did not respond healthy after wake", elapsed_ms=ms, stream_names=sn)
+    if not obs.state_survived_wake:
+        return _fail("U2", "U2_STATE_LOST_AFTER_WAKE", "virtual cluster state sentinel ConfigMap did not survive sleep/wake", elapsed_ms=ms, stream_names=sn)
 
-    return ProbeResult(
-        fact_id="U2",
-        status="PASS",
-        elapsed_ms=total_ms,
-        stream_names=stream_names,
-        detail=(
-            f"replicas=0 accepted; sleepMs={obs.sleep_elapsed_ms} wakeMs={obs.wake_elapsed_ms} "
-            f"pvcPreserved=true virtualApiReachable=true"
-        ),
-        metrics={"sleepMs": int(obs.sleep_elapsed_ms), "wakeMs": int(obs.wake_elapsed_ms)},
+    return _pass(
+        "U2",
+        f"replicas=0 accepted; sleepMs={obs.sleep_elapsed_ms} wakeMs={obs.wake_elapsed_ms} "
+        "pvcPreserved=true virtualApiReachable=true stateSurvivedWake=true",
+        elapsed_ms=ms,
+        stream_names=sn,
     )
 
 
 def evaluate_u3(obs: U3Observation, *, elapsed_ms: int = 0) -> ProbeResult:
     """Evaluates U3: synced pod marker/namespace labels, layer pod exclusion, and anti-spoofing."""
-    stream_names = (obs.stream_name,)
-    elapsed = max(0, int(elapsed_ms))
+    sn = (obs.stream_name,)
+    ms = max(0, int(elapsed_ms))
 
     synced_labels = (obs.synced_pod.get("metadata") or {}).get("labels") or {}
     if synced_labels.get(VCLUSTER_MARKER_LABEL) != obs.release_name:
-        return ProbeResult(
-            fact_id="U3",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U3_MISSING_OR_WRONG_MARKER_LABEL",
-            detail=(
-                f"synced host pod label {VCLUSTER_MARKER_LABEL!r}="
-                f"{synced_labels.get(VCLUSTER_MARKER_LABEL)!r}, expected {obs.release_name!r}"
-            ),
+        return _fail(
+            "U3",
+            "U3_MISSING_OR_WRONG_MARKER_LABEL",
+            f"synced host pod label {VCLUSTER_MARKER_LABEL!r}={synced_labels.get(VCLUSTER_MARKER_LABEL)!r}, expected {obs.release_name!r}",
+            elapsed_ms=ms,
+            stream_names=sn,
         )
     if synced_labels.get(VCLUSTER_NAMESPACE_LABEL) != obs.expected_virtual_namespace:
-        return ProbeResult(
-            fact_id="U3",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U3_MISSING_OR_WRONG_NAMESPACE_LABEL",
-            detail=(
-                f"synced host pod label {VCLUSTER_NAMESPACE_LABEL!r}="
-                f"{synced_labels.get(VCLUSTER_NAMESPACE_LABEL)!r}, "
-                f"expected {obs.expected_virtual_namespace!r}"
-            ),
+        return _fail(
+            "U3",
+            "U3_MISSING_OR_WRONG_NAMESPACE_LABEL",
+            f"synced host pod label {VCLUSTER_NAMESPACE_LABEL!r}={synced_labels.get(VCLUSTER_NAMESPACE_LABEL)!r}, expected {obs.expected_virtual_namespace!r}",
+            elapsed_ms=ms,
+            stream_names=sn,
         )
 
     for pod in obs.layer_owned_pods:
         meta = pod.get("metadata") or {}
-        pod_name = str(meta.get("name", "<unnamed>"))
         labels = meta.get("labels") or {}
         if VCLUSTER_MARKER_LABEL in labels or VCLUSTER_NAMESPACE_LABEL in labels:
-            return ProbeResult(
-                fact_id="U3",
-                status="FAIL",
-                elapsed_ms=elapsed,
-                stream_names=stream_names,
-                failure_code="U3_LAYER_POD_CARRIES_SYNCER_LABEL",
-                detail=(
-                    f"layer-owned pod {pod_name!r} unexpectedly carries syncer label(s): "
-                    f"managed-by={labels.get(VCLUSTER_MARKER_LABEL)!r}, "
-                    f"namespace={labels.get(VCLUSTER_NAMESPACE_LABEL)!r}"
-                ),
+            return _fail(
+                "U3",
+                "U3_LAYER_POD_CARRIES_SYNCER_LABEL",
+                f"layer-owned pod {meta.get('name', '<unnamed>')!r} carries syncer label(s)",
+                elapsed_ms=ms,
+                stream_names=sn,
             )
 
     tampered = obs.tampered_virtual_pod_host_labels
@@ -1308,774 +1295,295 @@ def evaluate_u3(obs: U3Observation, *, elapsed_ms: int = 0) -> ProbeResult:
         tampered.get(VCLUSTER_MARKER_LABEL) != obs.release_name
         or tampered.get(VCLUSTER_NAMESPACE_LABEL) != obs.spoof_attempt_virtual_namespace
     ):
-        return ProbeResult(
-            fact_id="U3",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U3_TENANT_TAMPERED_MARKER_LABEL",
-            detail=(
-                f"tenant admin altered/spoofed host syncer labels: observed "
-                f"managed-by={tampered.get(VCLUSTER_MARKER_LABEL)!r} (expected {obs.release_name!r}), "
-                f"namespace={tampered.get(VCLUSTER_NAMESPACE_LABEL)!r} "
-                f"(expected {obs.spoof_attempt_virtual_namespace!r})"
-            ),
+        return _fail(
+            "U3",
+            "U3_TENANT_TAMPERED_MARKER_LABEL",
+            f"tenant admin altered/spoofed host syncer labels: managed-by={tampered.get(VCLUSTER_MARKER_LABEL)!r}, "
+            f"namespace={tampered.get(VCLUSTER_NAMESPACE_LABEL)!r}",
+            elapsed_ms=ms,
+            stream_names=sn,
         )
 
-    return ProbeResult(
-        fact_id="U3",
-        status="PASS",
-        elapsed_ms=elapsed,
-        stream_names=stream_names,
-        detail=(
-            f"synced pod carries {VCLUSTER_MARKER_LABEL}={obs.release_name} and "
-            f"{VCLUSTER_NAMESPACE_LABEL}={obs.expected_virtual_namespace}; "
-            f"{len(obs.layer_owned_pods)} layer-owned pod(s) carry neither; "
-            "tenant admin spoof/alter attempt overwritten by syncer"
-        ),
+    return _pass(
+        "U3",
+        f"synced pod carries {VCLUSTER_MARKER_LABEL}={obs.release_name} and "
+        f"{VCLUSTER_NAMESPACE_LABEL}={obs.expected_virtual_namespace}; "
+        f"{len(obs.layer_owned_pods)} layer-owned pod(s) carry neither; tenant spoof/alter attempt overwritten by syncer",
+        elapsed_ms=ms,
+        stream_names=sn,
     )
 
 
 def evaluate_u4(obs: U4Observation) -> ProbeResult:
     """Evaluates U4: public SA signing keys from /openid/v1/jwks with zero private JWK fields."""
-    stream_names = (obs.stream_name,)
-    elapsed = max(0, int(obs.elapsed_ms))
+    sn = (obs.stream_name,)
+    ms = max(0, int(obs.elapsed_ms))
 
     if obs.read_signing_key_secret:
-        return ProbeResult(
-            fact_id="U4",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U4_READ_SIGNING_SECRET",
-            detail="probe/controller must read /openid/v1/jwks without accessing any host signing-key Secret",
-        )
+        return _fail("U4", "U4_READ_SIGNING_SECRET", "must read /openid/v1/jwks without accessing any signing-key Secret", elapsed_ms=ms, stream_names=sn)
     if "application/jwk-set+json" not in (obs.accept_header_sent or "").lower():
-        return ProbeResult(
-            fact_id="U4",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U4_MISSING_ACCEPT_HEADER",
-            detail=f"Accept header {obs.accept_header_sent!r} missing 'application/jwk-set+json'",
-        )
+        return _fail("U4", "U4_MISSING_ACCEPT_HEADER", f"Accept header {obs.accept_header_sent!r} missing 'application/jwk-set+json'", elapsed_ms=ms, stream_names=sn)
     if obs.http_status != 200 or not isinstance(obs.jwks_payload, Mapping):
         extra = f" ({obs.error_detail})" if obs.error_detail else ""
-        return ProbeResult(
-            fact_id="U4",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U4_JWKS_HTTP_ERROR",
-            detail=f"/openid/v1/jwks returned HTTP {obs.http_status} or non-object payload{extra}",
-        )
+        return _fail("U4", "U4_JWKS_HTTP_ERROR", f"/openid/v1/jwks returned HTTP {obs.http_status} or non-object payload{extra}", elapsed_ms=ms, stream_names=sn)
 
     keys = obs.jwks_payload.get("keys")
     if not isinstance(keys, list) or len(keys) == 0:
-        return ProbeResult(
-            fact_id="U4",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U4_EMPTY_JWKS",
-            detail="/openid/v1/jwks returned empty or missing 'keys' array",
-        )
+        return _fail("U4", "U4_EMPTY_JWKS", "/openid/v1/jwks returned empty or missing 'keys' array", elapsed_ms=ms, stream_names=sn)
 
     kids: list[str] = []
     for idx, jwk in enumerate(keys):
         if not isinstance(jwk, Mapping):
-            return ProbeResult(
-                fact_id="U4",
-                status="FAIL",
-                elapsed_ms=elapsed,
-                stream_names=stream_names,
-                failure_code="U4_INVALID_JWK",
-                detail=f"JWKS keys[{idx}] is not a JSON object",
-            )
-        leaked_private = sorted(PRIVATE_JWK_FIELDS.intersection(jwk.keys()))
-        if leaked_private:
-            return ProbeResult(
-                fact_id="U4",
-                status="FAIL",
-                elapsed_ms=elapsed,
-                stream_names=stream_names,
-                failure_code="U4_PRIVATE_KEY_FIELD",
-                detail=f"JWKS keys[{idx}] leaked private/symmetric JWK field(s): {leaked_private}",
-            )
+            return _fail("U4", "U4_INVALID_JWK", f"JWKS keys[{idx}] is not a JSON object", elapsed_ms=ms, stream_names=sn)
+        leaked = sorted(PRIVATE_JWK_FIELDS.intersection(jwk.keys()))
+        if leaked:
+            return _fail("U4", "U4_PRIVATE_KEY_FIELD", f"JWKS keys[{idx}] leaked private/symmetric field(s): {leaked}", elapsed_ms=ms, stream_names=sn)
         kty = str(jwk.get("kty", ""))
         if kty == "oct":
-            return ProbeResult(
-                fact_id="U4",
-                status="FAIL",
-                elapsed_ms=elapsed,
-                stream_names=stream_names,
-                failure_code="U4_PRIVATE_KEY_FIELD",
-                detail=f"JWKS keys[{idx}] has symmetric kty='oct'",
-            )
+            return _fail("U4", "U4_PRIVATE_KEY_FIELD", f"JWKS keys[{idx}] has symmetric kty='oct'", elapsed_ms=ms, stream_names=sn)
         if kty not in ALLOWED_PUBLIC_JWK_KTYS:
-            return ProbeResult(
-                fact_id="U4",
-                status="FAIL",
-                elapsed_ms=elapsed,
-                stream_names=stream_names,
-                failure_code="U4_INVALID_JWK",
-                detail=f"JWKS keys[{idx}] has unsupported kty={kty!r}",
-            )
+            return _fail("U4", "U4_INVALID_JWK", f"JWKS keys[{idx}] has unsupported kty={kty!r}", elapsed_ms=ms, stream_names=sn)
         kid = jwk.get("kid")
         if not isinstance(kid, str) or not kid.strip():
-            return ProbeResult(
-                fact_id="U4",
-                status="FAIL",
-                elapsed_ms=elapsed,
-                stream_names=stream_names,
-                failure_code="U4_INVALID_JWK",
-                detail=f"JWKS keys[{idx}] missing non-empty 'kid'",
-            )
+            return _fail("U4", "U4_INVALID_JWK", f"JWKS keys[{idx}] missing non-empty 'kid'", elapsed_ms=ms, stream_names=sn)
         if kty == "RSA" and (not jwk.get("n") or not jwk.get("e")):
-            return ProbeResult(
-                fact_id="U4",
-                status="FAIL",
-                elapsed_ms=elapsed,
-                stream_names=stream_names,
-                failure_code="U4_INVALID_JWK",
-                detail=f"RSA JWK keys[{idx}] missing 'n' or 'e'",
-            )
+            return _fail("U4", "U4_INVALID_JWK", f"RSA JWK keys[{idx}] missing 'n' or 'e'", elapsed_ms=ms, stream_names=sn)
         if kty == "EC" and (not jwk.get("crv") or not jwk.get("x") or not jwk.get("y")):
-            return ProbeResult(
-                fact_id="U4",
-                status="FAIL",
-                elapsed_ms=elapsed,
-                stream_names=stream_names,
-                failure_code="U4_INVALID_JWK",
-                detail=f"EC JWK keys[{idx}] missing 'crv', 'x', or 'y'",
-            )
+            return _fail("U4", "U4_INVALID_JWK", f"EC JWK keys[{idx}] missing 'crv', 'x', or 'y'", elapsed_ms=ms, stream_names=sn)
         if kty == "OKP" and (not jwk.get("crv") or not jwk.get("x")):
-            return ProbeResult(
-                fact_id="U4",
-                status="FAIL",
-                elapsed_ms=elapsed,
-                stream_names=stream_names,
-                failure_code="U4_INVALID_JWK",
-                detail=f"OKP JWK keys[{idx}] missing 'crv' or 'x'",
-            )
+            return _fail("U4", "U4_INVALID_JWK", f"OKP JWK keys[{idx}] missing 'crv' or 'x'", elapsed_ms=ms, stream_names=sn)
         kids.append(kid)
 
-    return ProbeResult(
-        fact_id="U4",
-        status="PASS",
-        elapsed_ms=elapsed,
-        stream_names=stream_names,
-        detail=(
-            f"/openid/v1/jwks returned HTTP 200 with {len(keys)} public JWK(s) "
-            f"(kids={kids}); zero private fields; zero signing-key Secret reads"
-        ),
-        metrics={"jwksKeyCount": len(keys), "kids": kids},
+    return _pass(
+        "U4",
+        f"/openid/v1/jwks returned HTTP 200 with {len(keys)} public JWK(s) (kids={kids}); "
+        "zero private fields; fetched directly from virtual API without reading any signing-key Secret",
+        elapsed_ms=ms,
+        stream_names=sn,
     )
 
 
 def evaluate_u5(obs: U5Observation) -> ProbeResult:
     """Evaluates U5: Keycloak >= 26.6 RFC 7523 virtual SA token assertion & cross-Stream rejection."""
-    stream_names = (obs.stream_name,)
-    elapsed = max(0, int(obs.elapsed_ms))
+    sn = (obs.stream_name,)
+    ms = max(0, int(obs.elapsed_ms))
 
     kc_ver = parse_semver(obs.keycloak_version)
     if kc_ver is None or kc_ver < (26, 6, 0):
-        return ProbeResult(
-            fact_id="U5",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U5_KEYCLOAK_VERSION_TOO_OLD",
-            detail=f"Keycloak version {obs.keycloak_version!r} is below required >= 26.6.0",
-        )
+        return _fail("U5", "U5_KEYCLOAK_VERSION_TOO_OLD", f"Keycloak version {obs.keycloak_version!r} < 26.6.0", elapsed_ms=ms, stream_names=sn)
     if obs.used_static_client_secret or not obs.used_static_jwks:
-        return ProbeResult(
-            fact_id="U5",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U5_STATIC_SECRET_OR_NON_STATIC_JWKS",
-            detail=(
-                f"RFC 7523 assertion must use static JWKS without static client secret "
-                f"(used_static_client_secret={obs.used_static_client_secret}, "
-                f"used_static_jwks={obs.used_static_jwks})"
-            ),
-        )
+        return _fail("U5", "U5_STATIC_SECRET_OR_NON_STATIC_JWKS", f"must use static JWKS without client secret (staticSecret={obs.used_static_client_secret}, staticJwks={obs.used_static_jwks})", elapsed_ms=ms, stream_names=sn)
     claims, err = decode_jwt_claims(obs.projected_sa_jwt)
     if err is not None or claims is None:
-        return ProbeResult(
-            fact_id="U5",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U5_INVALID_JWT",
-            detail=f"projected virtual SA token invalid: {err}",
-        )
+        return _fail("U5", "U5_INVALID_JWT", f"projected virtual SA token invalid: {err}", elapsed_ms=ms, stream_names=sn)
     actual_iss = claims.get("iss")
     actual_sub = str(claims.get("sub", ""))
     if actual_iss != obs.expected_issuer or not actual_sub.startswith("system:serviceaccount:"):
-        return ProbeResult(
-            fact_id="U5",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U5_ISSUER_MISMATCH",
-            detail=(
-                f"projected SA JWT iss={actual_iss!r} (expected {obs.expected_issuer!r}), "
-                f"sub={actual_sub!r}"
-            ),
-        )
+        return _fail("U5", "U5_ISSUER_MISMATCH", f"projected SA JWT iss={actual_iss!r} (expected {obs.expected_issuer!r}), sub={actual_sub!r}", elapsed_ms=ms, stream_names=sn)
     if obs.own_stream_token_status != 200 or not obs.own_stream_access_token_present:
-        return ProbeResult(
-            fact_id="U5",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U5_OWN_ASSERTION_REJECTED",
-            detail=(
-                f"Keycloak rejected own-Stream RFC 7523 client assertion "
-                f"(status={obs.own_stream_token_status}, tokenPresent={obs.own_stream_access_token_present})"
-            ),
-        )
+        return _fail("U5", "U5_OWN_ASSERTION_REJECTED", f"Keycloak rejected own-Stream RFC 7523 assertion (status={obs.own_stream_token_status})", elapsed_ms=ms, stream_names=sn)
     if obs.cross_stream_token_status not in (400, 401, 403) or obs.cross_stream_access_token_present:
-        return ProbeResult(
-            fact_id="U5",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U5_CROSS_STREAM_ACCEPTED",
-            detail=(
-                f"Keycloak failed to reject cross-Stream client assertion "
-                f"(status={obs.cross_stream_token_status}, tokenPresent={obs.cross_stream_access_token_present})"
-            ),
-        )
+        return _fail("U5", "U5_CROSS_STREAM_ACCEPTED", f"Keycloak failed to reject cross-Stream assertion (status={obs.cross_stream_token_status})", elapsed_ms=ms, stream_names=sn)
 
-    return ProbeResult(
-        fact_id="U5",
-        status="PASS",
-        elapsed_ms=elapsed,
-        stream_names=stream_names,
-        detail=(
-            f"Keycloak {obs.keycloak_version} accepted RFC 7523 assertion for iss={actual_iss} "
-            f"(HTTP {obs.own_stream_token_status}) and rejected cross-Stream assertion "
-            f"(HTTP {obs.cross_stream_token_status})"
-        ),
+    return _pass(
+        "U5",
+        f"Keycloak {obs.keycloak_version} accepted RFC 7523 assertion for iss={actual_iss} (HTTP {obs.own_stream_token_status}) "
+        f"and rejected cross-Stream assertion (HTTP {obs.cross_stream_token_status})",
+        elapsed_ms=ms,
+        stream_names=sn,
     )
 
 
 def evaluate_u6(obs: U6Observation) -> ProbeResult:
     """Evaluates U6: exported vc-<name>-access and read-only vc-<name>-coredns kubeconfig Secrets."""
-    stream_names = (obs.stream_name,)
-    elapsed = max(0, int(obs.elapsed_ms))
+    sn = (obs.stream_name,)
+    ms = max(0, int(obs.elapsed_ms))
 
     if not obs.access_kubeconfig_yaml or not obs.coredns_kubeconfig_yaml:
-        return ProbeResult(
-            fact_id="U6",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U6_SECRET_MISSING_OR_INVALID",
-            detail=(
-                f"missing exported kubeconfig Secret data "
-                f"({obs.access_secret_name}={bool(obs.access_kubeconfig_yaml)}, "
-                f"{obs.coredns_secret_name}={bool(obs.coredns_kubeconfig_yaml)})"
-            ),
-        )
+        return _fail("U6", "U6_SECRET_MISSING_OR_INVALID", f"missing exported kubeconfig Secret data ({obs.access_secret_name}/{obs.coredns_secret_name})", elapsed_ms=ms, stream_names=sn)
 
     acc_server, acc_ca, acc_err = parse_kubeconfig_server(obs.access_kubeconfig_yaml)
     dns_server, dns_ca, dns_err = parse_kubeconfig_server(obs.coredns_kubeconfig_yaml)
     if acc_err or dns_err:
-        return ProbeResult(
-            fact_id="U6",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U6_SECRET_MISSING_OR_INVALID",
-            detail=f"invalid kubeconfig YAML: access={acc_err}, coredns={dns_err}",
-        )
+        return _fail("U6", "U6_SECRET_MISSING_OR_INVALID", f"invalid kubeconfig YAML: access={acc_err}, coredns={dns_err}", elapsed_ms=ms, stream_names=sn)
     if acc_server != obs.expected_server_url or dns_server != obs.expected_server_url or not acc_ca or not dns_ca:
-        return ProbeResult(
-            fact_id="U6",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U6_SERVER_URL_MISMATCH",
-            detail=(
-                f"expected server={obs.expected_server_url!r} with CA data; observed "
-                f"access=({acc_server!r}, ca={acc_ca}), coredns=({dns_server!r}, ca={dns_ca})"
-            ),
-        )
+        return _fail("U6", "U6_SERVER_URL_MISMATCH", f"expected server={obs.expected_server_url!r} with CA; got access=({acc_server!r}, ca={acc_ca}), coredns=({dns_server!r}, ca={dns_ca})", elapsed_ms=ms, stream_names=sn)
     if not obs.access_can_list_namespaces:
         extra = f" ({obs.error_detail})" if obs.error_detail else ""
-        return ProbeResult(
-            fact_id="U6",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U6_ACCESS_KUBECONFIG_FAILED",
-            detail=f"{obs.access_secret_name} failed to authenticate and list virtual namespaces{extra}",
-        )
+        return _fail("U6", "U6_ACCESS_KUBECONFIG_FAILED", f"{obs.access_secret_name} failed to authenticate and list virtual namespaces{extra}", elapsed_ms=ms, stream_names=sn)
     if not obs.coredns_can_list_services or not obs.coredns_can_list_endpoints:
         extra = f" ({obs.error_detail})" if obs.error_detail else ""
-        return ProbeResult(
-            fact_id="U6",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U6_COREDNS_READ_FAILED",
-            detail=(
-                f"{obs.coredns_secret_name} cannot read virtual Services/Endpoints "
-                f"(services={obs.coredns_can_list_services}, endpoints={obs.coredns_can_list_endpoints}){extra}"
-            ),
-        )
+        return _fail("U6", "U6_COREDNS_READ_FAILED", f"{obs.coredns_secret_name} cannot read virtual Services/Endpoints (services={obs.coredns_can_list_services}, endpoints={obs.coredns_can_list_endpoints}){extra}", elapsed_ms=ms, stream_names=sn)
     if obs.coredns_bound_cluster_role != "view":
-        return ProbeResult(
-            fact_id="U6",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U6_COREDNS_OVERPRIVILEGED_ROLE",
-            detail=(
-                f"{obs.coredns_secret_name} bound to ClusterRole {obs.coredns_bound_cluster_role!r}, "
-                "expected read-only 'view'"
-            ),
-        )
+        return _fail("U6", "U6_COREDNS_OVERPRIVILEGED_ROLE", f"{obs.coredns_secret_name} bound to ClusterRole {obs.coredns_bound_cluster_role!r}, expected 'view'", elapsed_ms=ms, stream_names=sn)
     if obs.coredns_can_create_pods or obs.coredns_can_get_secrets:
-        return ProbeResult(
-            fact_id="U6",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U6_COREDNS_NOT_READONLY",
-            detail=(
-                f"{obs.coredns_secret_name} exceeded read-only view scope "
-                f"(canCreatePods={obs.coredns_can_create_pods}, canGetSecrets={obs.coredns_can_get_secrets})"
-            ),
-        )
+        return _fail("U6", "U6_COREDNS_NOT_READONLY", f"{obs.coredns_secret_name} exceeded read-only scope (createPods={obs.coredns_can_create_pods}, getSecrets={obs.coredns_can_get_secrets})", elapsed_ms=ms, stream_names=sn)
 
-    return ProbeResult(
-        fact_id="U6",
-        status="PASS",
-        elapsed_ms=elapsed,
-        stream_names=stream_names,
-        detail=(
-            f"both {obs.access_secret_name} and {obs.coredns_secret_name} target {obs.expected_server_url} "
-            "with CA data; access lists namespaces; coredns bound to clusterRole=view (read-only verified)"
-        ),
+    return _pass(
+        "U6",
+        f"both {obs.access_secret_name} and {obs.coredns_secret_name} target {obs.expected_server_url} with CA data; "
+        "access lists namespaces; coredns bound to clusterRole=view (read-only verified)",
+        elapsed_ms=ms,
+        stream_names=sn,
     )
 
 
 def evaluate_u7(obs: U7Observation) -> ProbeResult:
     """Evaluates U7: control plane & host-side CoreDNS restricted Pod Security Standard compliance."""
-    stream_names = (obs.stream_name,)
-    elapsed = max(0, int(obs.elapsed_ms))
+    sn = (obs.stream_name,)
+    ms = max(0, int(obs.elapsed_ms))
 
     cp_violations = audit_pod_restricted_pss(obs.control_plane_pod)
     if cp_violations:
-        return ProbeResult(
-            fact_id="U7",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U7_CONTROL_PLANE_PSS_VIOLATION",
-            detail=f"control-plane pod violates restricted PSS (A8 fallback candidate): {'; '.join(cp_violations)}",
-            metrics={"controlPlaneViolations": cp_violations},
-        )
+        return _fail("U7", "U7_CONTROL_PLANE_PSS_VIOLATION", f"control-plane pod violates restricted PSS (A8 fallback candidate): {'; '.join(cp_violations)}", elapsed_ms=ms, stream_names=sn)
 
-    if obs.coredns_pod is not None:
-        dns_violations = audit_pod_restricted_pss(obs.coredns_pod)
-        if dns_violations:
-            return ProbeResult(
-                fact_id="U7",
-                status="FAIL",
-                elapsed_ms=elapsed,
-                stream_names=stream_names,
-                failure_code="U7_COREDNS_PSS_VIOLATION",
-                detail=f"host-side CoreDNS pod violates restricted PSS: {'; '.join(dns_violations)}",
-                metrics={"corednsViolations": dns_violations},
-            )
+    if obs.coredns_pod is None:
+        return _fail("U7", "U7_COREDNS_MISSING", "host-side CoreDNS pod spec was not provided for restricted PSS audit", elapsed_ms=ms, stream_names=sn)
 
-    if obs.rewrite_hosts_enabled and obs.rewrite_hosts_init_container is not None:
+    dns_violations = audit_pod_restricted_pss(obs.coredns_pod)
+    if dns_violations:
+        return _fail("U7", "U7_COREDNS_PSS_VIOLATION", f"host-side CoreDNS pod violates restricted PSS: {'; '.join(dns_violations)}", elapsed_ms=ms, stream_names=sn)
+
+    if obs.rewrite_hosts_enabled:
+        if obs.rewrite_hosts_init_container is None:
+            return _fail("U7", "U7_REWRITE_HOSTS_UNOBSERVED", "rewriteHosts is enabled but no injected initContainer was observed on the synced pod", elapsed_ms=ms, stream_names=sn)
         rw_violations = audit_container_restricted_pss(
-            obs.rewrite_hosts_init_container,
-            label="initContainers.rewrite-hosts",
-            pod_sec={},
+            obs.rewrite_hosts_init_container, label="initContainers.rewrite-hosts", pod_sec={}
         )
         if rw_violations:
-            return ProbeResult(
-                fact_id="U7",
-                status="FAIL",
-                elapsed_ms=elapsed,
-                stream_names=stream_names,
-                failure_code="U7_REWRITE_HOSTS_PSS_VIOLATION",
-                detail=f"rewriteHosts initContainer violates restricted PSS: {'; '.join(rw_violations)}",
-                metrics={"rewriteHostsViolations": rw_violations},
-            )
+            return _fail("U7", "U7_REWRITE_HOSTS_PSS_VIOLATION", f"rewriteHosts initContainer violates restricted PSS: {'; '.join(rw_violations)}", elapsed_ms=ms, stream_names=sn)
 
-    psa_restricted_warnings = [
-        w for w in obs.api_server_psa_warnings if "podsecurity" in w.lower() and "restricted" in w.lower()
-    ]
-    if psa_restricted_warnings:
-        return ProbeResult(
-            fact_id="U7",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U7_API_PSA_WARNING",
-            detail=f"Kubernetes API server emitted restricted PodSecurity warning(s): {'; '.join(psa_restricted_warnings)}",
-            metrics={"psaWarnings": psa_restricted_warnings},
-        )
+    psa_warnings = [w for w in obs.api_server_psa_warnings if "podsecurity" in w.lower() and "restricted" in w.lower()]
+    if psa_warnings:
+        return _fail("U7", "U7_API_PSA_WARNING", f"Kubernetes API server emitted restricted PodSecurity warning(s): {'; '.join(psa_warnings)}", elapsed_ms=ms, stream_names=sn)
 
-    audited_parts = ["control-plane"]
-    if obs.coredns_pod is not None:
-        audited_parts.append("host-side CoreDNS")
-    if obs.rewrite_hosts_enabled and obs.rewrite_hosts_init_container is not None:
-        audited_parts.append("rewriteHosts initContainer")
-
-    return ProbeResult(
-        fact_id="U7",
-        status="PASS",
-        elapsed_ms=elapsed,
-        stream_names=stream_names,
-        detail=(
-            f"restricted Pod Security audit passed with 0 violations across {', '.join(audited_parts)}; "
-            "0 API-server restricted PSA warnings"
-        ),
-        metrics={"audited": audited_parts, "violations": []},
+    audited = ["control-plane", "host-side CoreDNS"] + (["rewriteHosts initContainer"] if obs.rewrite_hosts_enabled else [])
+    return _pass(
+        "U7",
+        f"restricted Pod Security audit passed with 0 violations across {', '.join(audited)}; 0 API-server restricted PSA warnings",
+        elapsed_ms=ms,
+        stream_names=sn,
     )
 
 
 def evaluate_u8(obs: U8Observation) -> ProbeResult:
     """Evaluates U8: host CNI policies, hostname-scoped CP DNS filter, and no host SA token."""
-    stream_names = (obs.stream_name,)
-    elapsed = max(0, int(obs.elapsed_ms))
+    sn = (obs.stream_name,)
+    ms = max(0, int(obs.elapsed_ms))
 
+    if obs.probe_exec_error:
+        return _fail("U8", "U8_PROBE_EXEC_FAILED", f"in-pod network probe execution error (cannot infer block): {obs.probe_exec_error}", elapsed_ms=ms, stream_names=sn)
     if obs.cni_policy_kind != "CiliumNetworkPolicy":
-        return ProbeResult(
-            fact_id="U8",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U8_UNSUPPORTED_CNI_POLICY_KIND",
-            detail=f"host.cniPolicyKind={obs.cni_policy_kind!r}, expected 'CiliumNetworkPolicy' (D8/W32)",
-        )
+        return _fail("U8", "U8_UNSUPPORTED_CNI_POLICY_KIND", f"host.cniPolicyKind={obs.cni_policy_kind!r}, expected 'CiliumNetworkPolicy' (D8/W32)", elapsed_ms=ms, stream_names=sn)
     if not obs.default_deny_present:
-        return ProbeResult(
-            fact_id="U8",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U8_DEFAULT_DENY_MISSING",
-            detail="namespace missing default-deny-all NetworkPolicy",
-        )
+        return _fail("U8", "U8_DEFAULT_DENY_MISSING", "namespace missing default-deny-all Ingress+Egress NetworkPolicy with empty podSelector", elapsed_ms=ms, stream_names=sn)
     if not obs.cni_dns_policy_present or obs.std_netpol_allows_cp_host_dns:
-        return ProbeResult(
-            fact_id="U8",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U8_CP_DNS_FILTER_BYPASSED",
-            detail=(
-                f"control-plane host DNS must be filtered solely via CiliumNetworkPolicy "
-                f"(cniDnsPolicy={obs.cni_dns_policy_present}, stdNetpolAllowsCpDns={obs.std_netpol_allows_cp_host_dns})"
-            ),
-        )
+        return _fail("U8", "U8_CP_DNS_FILTER_BYPASSED", f"control-plane host DNS must be filtered solely via CiliumNetworkPolicy matchName (cniDns={obs.cni_dns_policy_present}, stdNetpolBypass={obs.std_netpol_allows_cp_host_dns})", elapsed_ms=ms, stream_names=sn)
     if not (obs.cp_api_server_egress_ok and obs.cp_identity_issuer_dns_ok and obs.cp_identity_service_matches_pods):
-        return ProbeResult(
-            fact_id="U8",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U8_CP_REQUIRED_EGRESS_FAILED",
-            detail=(
-                f"control-plane required egress failed "
-                f"(apiServer={obs.cp_api_server_egress_ok}, issuerDns={obs.cp_identity_issuer_dns_ok}, "
-                f"identityPods={obs.cp_identity_service_matches_pods})"
-            ),
-        )
+        return _fail("U8", "U8_CP_REQUIRED_EGRESS_FAILED", f"control-plane required egress failed (api={obs.cp_api_server_egress_ok}, issuerDns={obs.cp_identity_issuer_dns_ok}, identityPods={obs.cp_identity_service_matches_pods})", elapsed_ms=ms, stream_names=sn)
     if not obs.cp_arbitrary_external_dns_blocked:
-        return ProbeResult(
-            fact_id="U8",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U8_CP_EXTERNAL_DNS_ALLOWED",
-            detail="control-plane arbitrary external DNS lookup was not blocked by CiliumNetworkPolicy L7 DNS filter",
-        )
+        return _fail("U8", "U8_CP_EXTERNAL_DNS_ALLOWED", "control-plane arbitrary external DNS lookup was not blocked by CiliumNetworkPolicy L7 DNS filter", elapsed_ms=ms, stream_names=sn)
     if not obs.workload_host_api_blocked:
-        return ProbeResult(
-            fact_id="U8",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U8_WORKLOAD_REACHED_HOST_API",
-            detail="synced workload pod reached host API server (NetworkPolicy enforcement broken)",
-        )
+        return _fail("U8", "U8_WORKLOAD_REACHED_HOST_API", "synced workload pod reached host API server IP/port", elapsed_ms=ms, stream_names=sn)
     if not obs.workload_host_dns_blocked:
-        return ProbeResult(
-            fact_id="U8",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U8_WORKLOAD_REACHED_HOST_DNS",
-            detail="synced workload pod reached host DNS (NetworkPolicy enforcement broken)",
-        )
+        return _fail("U8", "U8_WORKLOAD_REACHED_HOST_DNS", "synced workload pod reached host DNS IP/port", elapsed_ms=ms, stream_names=sn)
     if not obs.workload_identity_service_blocked:
-        return ProbeResult(
-            fact_id="U8",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U8_WORKLOAD_REACHED_IDENTITY",
-            detail="synced workload pod reached identity service directly instead of via gateway tokenProxyPath",
-        )
+        return _fail("U8", "U8_WORKLOAD_REACHED_IDENTITY", "synced workload pod reached identity service directly instead of gateway tokenProxyPath", elapsed_ms=ms, stream_names=sn)
     if obs.synced_pod_automount_sa_token is not False or obs.synced_pod_host_sa_token_present:
-        return ProbeResult(
-            fact_id="U8",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U8_HOST_SA_TOKEN_EXPOSED",
-            detail=(
-                f"synced workload pod holds host credential "
-                f"(automountServiceAccountToken={obs.synced_pod_automount_sa_token!r}, "
-                f"hostSaTokenPresent={obs.synced_pod_host_sa_token_present})"
-            ),
-        )
+        return _fail("U8", "U8_HOST_SA_TOKEN_EXPOSED", f"synced workload pod holds host credential (automount={obs.synced_pod_automount_sa_token!r}, hostToken={obs.synced_pod_host_sa_token_present})", elapsed_ms=ms, stream_names=sn)
 
-    return ProbeResult(
-        fact_id="U8",
-        status="PASS",
-        elapsed_ms=elapsed,
-        stream_names=stream_names,
-        detail=(
-            "default-deny + CiliumNetworkPolicy L7 DNS filter verified; control-plane issuer DNS allowed "
-            "and external DNS blocked; workload host API/DNS/identity blocked; zero host SA token"
-        ),
+    return _pass(
+        "U8",
+        "default-deny + CiliumNetworkPolicy L7 DNS matchName verified; CP issuer DNS allowed and external DNS blocked; "
+        "workload host API/DNS/identity blocked; zero host SA token",
+        elapsed_ms=ms,
+        stream_names=sn,
     )
 
 
 def evaluate_u9(obs: U9Observation) -> ProbeResult:
     """Evaluates U9: replicated workspace/* services & host-side CoreDNS no-forwarder isolation."""
-    stream_names = (obs.stream_name,)
-    elapsed = max(0, int(obs.elapsed_ms))
+    sn = (obs.stream_name,)
+    ms = max(0, int(obs.elapsed_ms))
 
     expected_dns_svc = f"kube-dns-x-kube-system-x-vc-{obs.stream_name}"
-    if (
-        len(obs.stream_name) > STREAM_NAME_MAX_LEN
-        or len(expected_dns_svc) > K8S_NAME_MAX_LEN
-        or obs.coredns_service_name != expected_dns_svc
-    ):
-        return ProbeResult(
-            fact_id="U9",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U9_DNS_SERVICE_NAME_INVALID",
-            detail=(
-                f"host CoreDNS Service name {obs.coredns_service_name!r} != {expected_dns_svc!r} "
-                f"(stream len={len(obs.stream_name)}, svc len={len(expected_dns_svc)})"
-            ),
-        )
+    if len(obs.stream_name) > STREAM_NAME_MAX_LEN or len(expected_dns_svc) > K8S_NAME_MAX_LEN or obs.coredns_service_name != expected_dns_svc:
+        return _fail("U9", "U9_DNS_SERVICE_NAME_INVALID", f"host CoreDNS Service {obs.coredns_service_name!r} != {expected_dns_svc!r}", elapsed_ms=ms, stream_names=sn)
 
-    # Check Corefile contains no forwarder directive.
     for raw_line in obs.corefile_text.splitlines():
-        stripped = raw_line.split("#", 1)[0].strip()
-        if re.match(r"^forward(?:\s|$)", stripped, re.IGNORECASE):
-            return ProbeResult(
-                fact_id="U9",
-                status="FAIL",
-                elapsed_ms=elapsed,
-                stream_names=stream_names,
-                failure_code="U9_COREFILE_HAS_FORWARDER",
-                detail=f"host-side CoreDNS Corefile contains forbidden forward directive: {stripped!r}",
-            )
+        stripped = raw_line.split("#", 1)[0]
+        if COREFILE_FORWARD_RE.search(stripped):
+            return _fail("U9", "U9_COREFILE_HAS_FORWARDER", f"host-side CoreDNS Corefile contains forbidden forward directive: {stripped.strip()!r}", elapsed_ms=ms, stream_names=sn)
 
-    required_services = ["workspace/gateway", "workspace/telemetry"]
+    required = ["workspace/gateway", "workspace/telemetry"]
     if obs.uses_kernel:
-        required_services.append("workspace/kernel")
-    for reach in obs.expected_reach_services:
-        required_services.append(reach)
+        required.append("workspace/kernel")
+    required.extend(obs.expected_reach_services)
 
-    unresolved = [svc for svc in required_services if not obs.resolved_services.get(svc, False)]
+    unresolved = [s for s in required if not obs.resolved_services.get(s, False)]
     if unresolved:
-        return ProbeResult(
-            fact_id="U9",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U9_SERVICE_RESOLUTION_FAILED",
-            detail=f"required replicated service(s) failed DNS resolution: {unresolved}",
-        )
-    unconnected = [svc for svc in required_services if not obs.connected_services.get(svc, False)]
+        return _fail("U9", "U9_SERVICE_RESOLUTION_FAILED", f"replicated service(s) failed DNS resolution: {unresolved}", elapsed_ms=ms, stream_names=sn)
+    unconnected = [s for s in required if not obs.connected_services.get(s, False)]
     if unconnected:
-        return ProbeResult(
-            fact_id="U9",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U9_SERVICE_CONNECT_FAILED",
-            detail=f"required replicated service(s) resolved but failed connectivity: {unconnected}",
-        )
+        return _fail("U9", "U9_SERVICE_CONNECT_FAILED", f"replicated service(s) resolved but failed TCP connect: {unconnected}", elapsed_ms=ms, stream_names=sn)
     if not obs.external_dns_blocked or not obs.host_service_dns_blocked:
-        return ProbeResult(
-            fact_id="U9",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U9_EXTERNAL_OR_HOST_DNS_RESOLVED",
-            detail=(
-                f"no-forwarder CoreDNS leaked external or host DNS "
-                f"(externalBlocked={obs.external_dns_blocked}, hostBlocked={obs.host_service_dns_blocked})"
-            ),
-        )
+        return _fail("U9", "U9_EXTERNAL_OR_HOST_DNS_RESOLVED", f"no-forwarder CoreDNS leaked DNS (externalBlocked={obs.external_dns_blocked}, hostBlocked={obs.host_service_dns_blocked})", elapsed_ms=ms, stream_names=sn)
     if not obs.virtual_admin_edit_blocked_external_dns:
-        return ProbeResult(
-            fact_id="U9",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U9_VIRTUAL_ADMIN_BYPASSED_DNS",
-            detail="virtual admin edit of in-cluster DNS configuration bypassed host-side no-forwarder CoreDNS",
-        )
+        return _fail("U9", "U9_VIRTUAL_ADMIN_BYPASSED_DNS", "virtual admin edit bypassed host-side no-forwarder CoreDNS", elapsed_ms=ms, stream_names=sn)
 
-    return ProbeResult(
-        fact_id="U9",
-        status="PASS",
-        elapsed_ms=elapsed,
-        stream_names=stream_names,
-        detail=(
-            f"{len(required_services)} replicated service(s) resolved & connected via "
-            f"{obs.coredns_service_name}; no-forwarder Corefile blocked external/host names "
-            "even after virtual admin tamper attempt"
-        ),
+    return _pass(
+        "U9",
+        f"{len(required)} replicated service(s) resolved & connected via {obs.coredns_service_name}; "
+        "no-forwarder Corefile blocked external/host names even after virtual admin tamper attempt",
+        elapsed_ms=ms,
+        stream_names=sn,
     )
 
 
 def _toleration_matches(actual: Mapping[str, Any], expected: Mapping[str, Any]) -> bool:
-    for key in ("key", "operator", "value", "effect"):
-        if key in expected and actual.get(key) != expected[key]:
-            return False
-    return True
+    return all(actual.get(k) == expected[k] for k in ("key", "operator", "value", "effect") if k in expected)
 
 
 def evaluate_u10(obs: U10Observation) -> ProbeResult:
     """Evaluates U10: synced pod placement options & awake idle pool: own scaling to 0 own-pool nodes."""
-    stream_names = (obs.stream_name,)
-    elapsed = max(0, int(obs.elapsed_ms))
+    sn = (obs.stream_name,)
+    ms = max(0, int(obs.elapsed_ms))
 
     if obs.vcluster_coredns_enabled:
-        return ProbeResult(
-            fact_id="U10",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U10_VCLUSTER_COREDNS_ENABLED",
-            detail="controlPlane.coredns.enabled must be false so own-pool can scale to 0 while awake",
-        )
+        return _fail("U10", "U10_VCLUSTER_COREDNS_ENABLED", "controlPlane.coredns.enabled must be false so own-pool scales to 0 while awake", elapsed_ms=ms, stream_names=sn)
     if not obs.synced_pods:
-        return ProbeResult(
-            fact_id="U10",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U10_NO_SYNCED_PODS",
-            detail="no synced workload pods observed to verify placement options",
-        )
+        return _fail("U10", "U10_NO_SYNCED_PODS", "no synced workload pods observed to verify placement options", elapsed_ms=ms, stream_names=sn)
 
     for pod in obs.synced_pods:
-        pod_name = str((pod.get("metadata") or {}).get("name", "<unnamed>"))
+        pname = str((pod.get("metadata") or {}).get("name", "<unnamed>"))
         spec = _extract_pod_spec(pod)
         ns_sel = spec.get("nodeSelector") or {}
         for k, v in obs.expected_node_selector.items():
             if ns_sel.get(k) != v:
-                return ProbeResult(
-                    fact_id="U10",
-                    status="FAIL",
-                    elapsed_ms=elapsed,
-                    stream_names=stream_names,
-                    failure_code="U10_MISSING_NODE_SELECTOR",
-                    detail=f"synced pod {pod_name!r} nodeSelector missing {k}={v!r} (got {ns_sel!r})",
-                )
+                return _fail("U10", "U10_MISSING_NODE_SELECTOR", f"synced pod {pname!r} missing nodeSelector {k}={v!r}", elapsed_ms=ms, stream_names=sn)
         tols = spec.get("tolerations") or []
         for exp_tol in obs.expected_tolerations:
             if not any(isinstance(t, Mapping) and _toleration_matches(t, exp_tol) for t in tols):
-                return ProbeResult(
-                    fact_id="U10",
-                    status="FAIL",
-                    elapsed_ms=elapsed,
-                    stream_names=stream_names,
-                    failure_code="U10_MISSING_TOLERATION",
-                    detail=f"synced pod {pod_name!r} missing required toleration {exp_tol!r}",
-                )
-        if obs.expected_runtime_class is not None:
-            actual_rc = spec.get("runtimeClassName")
-            if actual_rc != obs.expected_runtime_class:
-                return ProbeResult(
-                    fact_id="U10",
-                    status="FAIL",
-                    elapsed_ms=elapsed,
-                    stream_names=stream_names,
-                    failure_code="U10_WRONG_RUNTIME_CLASS",
-                    detail=(
-                        f"synced pod {pod_name!r} runtimeClassName={actual_rc!r}, "
-                        f"expected {obs.expected_runtime_class!r}"
-                    ),
-                )
-        actual_pc = spec.get("priorityClassName")
-        if actual_pc != obs.expected_priority_class:
-            return ProbeResult(
-                fact_id="U10",
-                status="FAIL",
-                elapsed_ms=elapsed,
-                stream_names=stream_names,
-                failure_code="U10_WRONG_PRIORITY_CLASS",
-                detail=(
-                    f"synced pod {pod_name!r} priorityClassName={actual_pc!r}, "
-                    f"expected {obs.expected_priority_class!r}"
-                ),
-            )
+                return _fail("U10", "U10_MISSING_TOLERATION", f"synced pod {pname!r} missing required toleration {exp_tol!r}", elapsed_ms=ms, stream_names=sn)
+        if obs.expected_runtime_class is not None and spec.get("runtimeClassName") != obs.expected_runtime_class:
+            return _fail("U10", "U10_WRONG_RUNTIME_CLASS", f"synced pod {pname!r} runtimeClassName={spec.get('runtimeClassName')!r}, expected {obs.expected_runtime_class!r}", elapsed_ms=ms, stream_names=sn)
+        if spec.get("priorityClassName") != obs.expected_priority_class:
+            return _fail("U10", "U10_WRONG_PRIORITY_CLASS", f"synced pod {pname!r} priorityClassName={spec.get('priorityClassName')!r}, expected {obs.expected_priority_class!r}", elapsed_ms=ms, stream_names=sn)
 
-    dns_spec = _extract_pod_spec(obs.coredns_pod)
-    dns_sel = dns_spec.get("nodeSelector") or {}
+    dns_sel = _extract_pod_spec(obs.coredns_pod).get("nodeSelector") or {}
     for k, v in obs.control_plane_node_selector.items():
         if dns_sel.get(k) != v:
-            return ProbeResult(
-                fact_id="U10",
-                status="FAIL",
-                elapsed_ms=elapsed,
-                stream_names=stream_names,
-                failure_code="U10_COREDNS_NOT_ON_CONTROL_PLANE_POOL",
-                detail=(
-                    f"host-side CoreDNS pod nodeSelector missing {k}={v!r} "
-                    f"(got {dns_sel!r})"
-                ),
-            )
+            return _fail("U10", "U10_COREDNS_NOT_ON_CONTROL_PLANE_POOL", f"host-side CoreDNS pod missing controlPlane nodeSelector {k}={v!r}", elapsed_ms=ms, stream_names=sn)
 
-    if obs.stream_pool == "own":
-        if obs.idle_own_pool_node_count is None or obs.idle_own_pool_node_count != 0:
-            return ProbeResult(
-                fact_id="U10",
-                status="FAIL",
-                elapsed_ms=elapsed,
-                stream_names=stream_names,
-                failure_code="U10_OWN_POOL_NOT_SCALED_TO_ZERO",
-                detail=(
-                    f"awake idle pool=own Stream kept {obs.idle_own_pool_node_count!r} own-pool node(s) "
-                    "(expected 0)"
-                ),
-            )
+    if obs.stream_pool == "own" and obs.idle_own_pool_node_count != 0:
+        return _fail("U10", "U10_OWN_POOL_NOT_SCALED_TO_ZERO", f"awake idle pool=own Stream kept {obs.idle_own_pool_node_count!r} own-pool node(s)", elapsed_ms=ms, stream_names=sn)
 
-    return ProbeResult(
-        fact_id="U10",
-        status="PASS",
-        elapsed_ms=elapsed,
-        stream_names=stream_names,
-        detail=(
-            f"all {len(obs.synced_pods)} synced pod(s) verified (pool={obs.stream_pool}, "
-            f"runtime={obs.stream_runtime}, priorityClass={obs.expected_priority_class}); "
-            f"CoreDNS on controlPlane pool; idleOwnPoolNodes={obs.idle_own_pool_node_count}"
-        ),
+    return _pass(
+        "U10",
+        f"all {len(obs.synced_pods)} synced pod(s) verified (pool={obs.stream_pool}, runtime={obs.stream_runtime}, "
+        f"priorityClass={obs.expected_priority_class}); CoreDNS on controlPlane pool; idleOwnPoolNodes={obs.idle_own_pool_node_count}",
+        elapsed_ms=ms,
+        stream_names=sn,
     )
 
 
@@ -2089,231 +1597,129 @@ def _has_unresolved_go_template(node: Any) -> bool:
     return False
 
 
+def _source_contains_exact_string(node: Any, expected: str) -> bool:
+    if isinstance(node, str):
+        return node == expected
+    if isinstance(node, Mapping):
+        return any(_source_contains_exact_string(v, expected) for v in node.values())
+    if isinstance(node, list):
+        return any(_source_contains_exact_string(item, expected) for item in node)
+    return False
+
+
 def evaluate_u11(obs: U11Observation) -> ProbeResult:
-    """Evaluates U11: Argo CD ApplicationSet Matrix of two Git children + templatePatch."""
-    stream_names = (obs.expected_stream_name,)
-    elapsed = max(0, int(obs.elapsed_ms))
+    """Evaluates U11: Argo CD ApplicationSet Matrix of two Git children + templatePatch filling both sources."""
+    sn = (obs.expected_stream_name,)
+    ms = max(0, int(obs.elapsed_ms))
 
     spec = obs.applicationset_manifest.get("spec")
     if not isinstance(spec, Mapping):
-        return ProbeResult(
-            fact_id="U11",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U11_GOTEMPLATE_MISCONFIGURED",
-            detail="ApplicationSet missing spec mapping",
-        )
+        return _fail("U11", "U11_GOTEMPLATE_MISCONFIGURED", "ApplicationSet missing spec mapping", elapsed_ms=ms, stream_names=sn)
     go_opts = spec.get("goTemplateOptions") or []
     if spec.get("goTemplate") is not True or "missingkey=error" not in go_opts:
-        return ProbeResult(
-            fact_id="U11",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U11_GOTEMPLATE_MISCONFIGURED",
-            detail=f"ApplicationSet must enable goTemplate=true with missingkey=error (got opts={go_opts!r})",
-        )
-    sync_policy = spec.get("syncPolicy") or {}
-    if sync_policy.get("preserveResourcesOnDeletion") is not True:
-        return ProbeResult(
-            fact_id="U11",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U11_MISSING_PRESERVE_ON_DELETE",
-            detail="ApplicationSet spec.syncPolicy.preserveResourcesOnDeletion must be true (W37)",
-        )
+        return _fail("U11", "U11_GOTEMPLATE_MISCONFIGURED", f"ApplicationSet must set goTemplate=true with missingkey=error (got {go_opts!r})", elapsed_ms=ms, stream_names=sn)
+    if (spec.get("syncPolicy") or {}).get("preserveResourcesOnDeletion") is not True:
+        return _fail("U11", "U11_MISSING_PRESERVE_ON_DELETE", "ApplicationSet spec.syncPolicy.preserveResourcesOnDeletion must be true (W37)", elapsed_ms=ms, stream_names=sn)
 
-    generators = spec.get("generators")
     matrix_children: list[Any] = []
-    if isinstance(generators, list):
-        for gen in generators:
-            if isinstance(gen, Mapping) and isinstance(gen.get("matrix"), Mapping):
-                matrix_children = list(gen["matrix"].get("generators") or [])
-                break
-    git_prefixes: list[str] = []
-    for child in matrix_children:
-        if isinstance(child, Mapping) and isinstance(child.get("git"), Mapping):
-            prefix = child["git"].get("pathParamPrefix")
-            if isinstance(prefix, str) and prefix.strip():
-                git_prefixes.append(prefix.strip())
+    for gen in spec.get("generators") or []:
+        if isinstance(gen, Mapping) and isinstance(gen.get("matrix"), Mapping):
+            matrix_children = list(gen["matrix"].get("generators") or [])
+            break
+    git_prefixes = [
+        str(c["git"]["pathParamPrefix"]).strip()
+        for c in matrix_children
+        if isinstance(c, Mapping) and isinstance(c.get("git"), Mapping) and str(c["git"].get("pathParamPrefix", "")).strip()
+    ]
     if len(matrix_children) != 2 or len(git_prefixes) != 2 or len(set(git_prefixes)) != 2:
-        return ProbeResult(
-            fact_id="U11",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U11_MISSING_PATH_PARAM_PREFIX",
-            detail=(
-                f"ApplicationSet Matrix requires two Git children with distinct pathParamPrefix "
-                f"(found children={len(matrix_children)}, prefixes={git_prefixes!r})"
-            ),
-        )
+        return _fail("U11", "U11_MISSING_PATH_PARAM_PREFIX", f"Matrix requires two Git children with distinct pathParamPrefix (found {git_prefixes!r})", elapsed_ms=ms, stream_names=sn)
 
     template_patch = spec.get("templatePatch")
     if not isinstance(template_patch, str) or not template_patch.strip():
-        return ProbeResult(
-            fact_id="U11",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U11_MISSING_TEMPLATE_PATCH",
-            detail="ApplicationSet missing non-empty spec.templatePatch",
-        )
+        return _fail("U11", "U11_MISSING_TEMPLATE_PATCH", "ApplicationSet missing non-empty spec.templatePatch", elapsed_ms=ms, stream_names=sn)
 
     app_meta = obs.rendered_application.get("metadata") or {}
-    finalizers = app_meta.get("finalizers") or []
-    if ARGOCD_CASCADING_FINALIZER in finalizers:
-        return ProbeResult(
-            fact_id="U11",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U11_CASCADING_FINALIZER_PRESENT",
-            detail=f"rendered Application carries forbidden cascading finalizer {ARGOCD_CASCADING_FINALIZER!r}",
-        )
+    if ARGOCD_CASCADING_FINALIZER in (app_meta.get("finalizers") or []):
+        return _fail("U11", "U11_CASCADING_FINALIZER_PRESENT", f"rendered Application carries forbidden cascading finalizer {ARGOCD_CASCADING_FINALIZER!r}", elapsed_ms=ms, stream_names=sn)
 
-    app_spec = obs.rendered_application.get("spec") or {}
-    sources = app_spec.get("sources")
+    sources = (obs.rendered_application.get("spec") or {}).get("sources")
     if not isinstance(sources, list) or len(sources) != 2:
-        return ProbeResult(
-            fact_id="U11",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U11_NOT_MULTI_SOURCE",
-            detail=f"rendered Application spec.sources must have 2 sources (vCluster + boundary), got {len(sources) if isinstance(sources, list) else None}",
-        )
+        return _fail("U11", "U11_NOT_MULTI_SOURCE", f"rendered Application spec.sources must contain 2 sources, got {len(sources) if isinstance(sources, list) else None}", elapsed_ms=ms, stream_names=sn)
 
-    serialized_app = json.dumps(obs.rendered_application, sort_keys=True)
     if _has_unresolved_go_template(obs.rendered_application):
-        return ProbeResult(
-            fact_id="U11",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U11_UNRESOLVED_OR_MISSING_PARAMS",
-            detail="rendered Application still contains unresolved Go template delimiters",
-        )
-    if (
-        obs.expected_stream_name not in serialized_app
-        or obs.expected_installation_name not in serialized_app
-    ):
-        return ProbeResult(
-            fact_id="U11",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U11_UNRESOLVED_OR_MISSING_PARAMS",
-            detail=(
-                f"rendered Application missing expected stream={obs.expected_stream_name!r} "
-                f"or installation={obs.expected_installation_name!r} parameters"
-            ),
+        return _fail("U11", "U11_UNRESOLVED_OR_MISSING_PARAMS", "rendered Application still contains unresolved Go template delimiters", elapsed_ms=ms, stream_names=sn)
+
+    # Verify BOTH sources have rendered helm valuesObject / parameters from stream and installation (M3).
+    expected_release = f"vc-{obs.expected_stream_name}"
+    src0_helm = sources[0].get("helm") if isinstance(sources[0], Mapping) else None
+    src1_helm = sources[1].get("helm") if isinstance(sources[1], Mapping) else None
+    src0_ok = (
+        isinstance(src0_helm, Mapping)
+        and src0_helm.get("releaseName") == expected_release
+        and isinstance(src0_helm.get("valuesObject"), Mapping)
+        and len(src0_helm["valuesObject"]) > 0
+    )
+    src1_vals = src1_helm.get("valuesObject") if isinstance(src1_helm, Mapping) else None
+    src1_ok = (
+        isinstance(src1_vals, Mapping)
+        and _source_contains_exact_string(src1_vals, obs.expected_installation_name)
+        and _source_contains_exact_string(src1_vals, obs.expected_stream_name)
+    )
+    app_name_ok = app_meta.get("name") == f"stream-{obs.expected_stream_name}"
+    if not (app_name_ok and src0_ok and src1_ok):
+        return _fail(
+            "U11",
+            "U11_UNRESOLVED_OR_MISSING_PARAMS",
+            f"templatePatch did not fill both sources with stream={obs.expected_stream_name!r} and "
+            f"installation={obs.expected_installation_name!r} (appNameOk={app_name_ok}, src0Ok={src0_ok}, src1Ok={src1_ok})",
+            elapsed_ms=ms,
+            stream_names=sn,
         )
 
-    return ProbeResult(
-        fact_id="U11",
-        status="PASS",
-        elapsed_ms=elapsed,
-        stream_names=stream_names,
-        detail=(
-            f"ApplicationSet Matrix (prefixes={git_prefixes}) + templatePatch rendered 2-source Application "
-            f"with stream={obs.expected_stream_name} and installation={obs.expected_installation_name}"
-        ),
+    return _pass(
+        "U11",
+        f"ApplicationSet Matrix (prefixes={git_prefixes}) + templatePatch rendered 2-source Application "
+        f"stream-{obs.expected_stream_name} with both vCluster and boundary sources populated for installation={obs.expected_installation_name}",
+        elapsed_ms=ms,
+        stream_names=sn,
     )
 
 
 def evaluate_u19(obs: U19Observation) -> ProbeResult:
     """Evaluates U19: narrowed API/DNS ports & control-plane callbacks to workload webhooks."""
-    stream_names = (obs.stream_name,)
-    elapsed = max(0, int(obs.elapsed_ms))
+    sn = (obs.stream_name,)
+    ms = max(0, int(obs.elapsed_ms))
 
     if not obs.workload_to_cp_api_port_ok:
-        return ProbeResult(
-            fact_id="U19",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U19_CP_API_PORT_UNREACHABLE",
-            detail="workload pod could not reach its own control plane on API port",
-        )
+        return _fail("U19", "U19_CP_API_PORT_UNREACHABLE", "workload pod could not reach control plane API port", elapsed_ms=ms, stream_names=sn)
     if not obs.workload_to_cp_non_api_port_blocked:
-        return ProbeResult(
-            fact_id="U19",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U19_CP_NON_API_PORT_EXPOSED",
-            detail="workload pod reached a non-API port on the control-plane pod",
-        )
+        return _fail("U19", "U19_CP_NON_API_PORT_EXPOSED", "workload pod reached a non-API port on control plane", elapsed_ms=ms, stream_names=sn)
     if not (obs.workload_to_coredns_udp_1053_ok and obs.workload_to_coredns_tcp_1053_ok):
-        return ProbeResult(
-            fact_id="U19",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U19_COREDNS_DNS_PORT_UNREACHABLE",
-            detail=(
-                f"workload pod DNS reachability to host-side CoreDNS port 1053 failed "
-                f"(udp={obs.workload_to_coredns_udp_1053_ok}, tcp={obs.workload_to_coredns_tcp_1053_ok})"
-            ),
-        )
+        return _fail("U19", "U19_COREDNS_DNS_PORT_UNREACHABLE", f"CoreDNS port 1053 failed (udp={obs.workload_to_coredns_udp_1053_ok}, tcp={obs.workload_to_coredns_tcp_1053_ok})", elapsed_ms=ms, stream_names=sn)
     if not obs.workload_to_coredns_non_dns_port_blocked:
-        return ProbeResult(
-            fact_id="U19",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U19_COREDNS_NON_DNS_PORT_EXPOSED",
-            detail="workload pod reached a non-DNS port on host-side CoreDNS pod",
-        )
+        return _fail("U19", "U19_COREDNS_NON_DNS_PORT_EXPOSED", "workload pod reached a non-DNS port on host-side CoreDNS", elapsed_ms=ms, stream_names=sn)
     if not obs.in_cluster_client_api_call_ok:
-        return ProbeResult(
-            fact_id="U19",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U19_IN_CLUSTER_CLIENT_FAILED",
-            detail="in-cluster Kubernetes client inside workload pod failed under narrowed API/DNS policies",
-        )
+        return _fail("U19", "U19_IN_CLUSTER_CLIENT_FAILED", "in-cluster Kubernetes client failed under narrowed API/DNS policies", elapsed_ms=ms, stream_names=sn)
     if not obs.cp_to_workload_webhook_callback_ok:
-        return ProbeResult(
-            fact_id="U19",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U19_WEBHOOK_CALLBACK_FAILED",
-            detail="control-plane callback to workload admission/conversion webhook failed",
-        )
+        return _fail("U19", "U19_WEBHOOK_CALLBACK_FAILED", "control-plane callback to workload webhook failed", elapsed_ms=ms, stream_names=sn)
 
-    return ProbeResult(
-        fact_id="U19",
-        status="PASS",
-        elapsed_ms=elapsed,
-        stream_names=stream_names,
-        detail=(
-            "workload->CP API-only port and workload->CoreDNS 1053 UDP/TCP verified; non-API/DNS ports blocked; "
-            "in-cluster client and CP->workload webhook callback succeeded"
-        ),
+    return _pass(
+        "U19",
+        "workload->CP API-only port and workload->CoreDNS 1053 UDP/TCP verified; non-API/DNS ports blocked; "
+        "in-cluster client and CP->workload webhook callback succeeded",
+        elapsed_ms=ms,
+        stream_names=sn,
     )
 
 
 def evaluate_u20(obs: U20Observation) -> ProbeResult:
-    """Evaluates U20: minimal syncer ClusterRole & PVC binding against unreadable host StorageClass."""
-    stream_names = (obs.stream_name,)
-    elapsed = max(0, int(obs.elapsed_ms))
+    """Evaluates U20: minimal syncer ClusterRole & virtual PVC binding against unreadable StorageClass."""
+    sn = (obs.stream_name,)
+    ms = max(0, int(obs.elapsed_ms))
 
     rules = obs.cluster_role.get("rules")
     if not isinstance(rules, list) or not rules:
-        return ProbeResult(
-            fact_id="U20",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U20_EMPTY_CLUSTER_ROLE",
-            detail="syncer ClusterRole has empty or missing rules",
-        )
+        return _fail("U20", "U20_EMPTY_CLUSTER_ROLE", "syncer ClusterRole has empty or missing rules", elapsed_ms=ms, stream_names=sn)
 
     seen_resources: set[str] = set()
     for idx, rule in enumerate(rules):
@@ -2322,263 +1728,111 @@ def evaluate_u20(obs: U20Observation) -> ProbeResult:
         verbs = {str(v).lower() for v in (rule.get("verbs") or [])}
         extra_verbs = sorted(verbs - U20_ALLOWED_VERBS)
         if extra_verbs or not verbs:
-            return ProbeResult(
-                fact_id="U20",
-                status="FAIL",
-                elapsed_ms=elapsed,
-                stream_names=stream_names,
-                failure_code="U20_EXCESSIVE_VERBS",
-                detail=f"syncer ClusterRole rules[{idx}] grants non-minimal verb(s): {extra_verbs or ['<empty>']}",
-            )
+            return _fail("U20", "U20_EXCESSIVE_VERBS", f"syncer ClusterRole rules[{idx}] grants non-minimal verb(s): {extra_verbs or ['<empty>']}", elapsed_ms=ms, stream_names=sn)
         resources = {str(r).lower() for r in (rule.get("resources") or [])}
-        extra_resources = sorted(resources - U20_ALLOWED_RESOURCES)
-        if extra_resources or not resources:
-            return ProbeResult(
-                fact_id="U20",
-                status="FAIL",
-                elapsed_ms=elapsed,
-                stream_names=stream_names,
-                failure_code="U20_EXCESSIVE_RESOURCES",
-                detail=f"syncer ClusterRole rules[{idx}] grants forbidden resource(s): {extra_resources or ['<empty>']}",
-            )
+        extra_res = sorted(resources - U20_ALLOWED_RESOURCES)
+        if extra_res or not resources:
+            return _fail("U20", "U20_EXCESSIVE_RESOURCES", f"syncer ClusterRole rules[{idx}] grants forbidden resource(s): {extra_res or ['<empty>']}", elapsed_ms=ms, stream_names=sn)
         seen_resources.update(resources)
 
     if obs.syncer_can_read_storageclasses or obs.syncer_can_read_nodes or obs.syncer_can_read_secrets_clusterwide:
-        return ProbeResult(
-            fact_id="U20",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U20_SYNCER_OVERPRIVILEGED_ACCESS",
-            detail=(
-                f"syncer SA holds forbidden cluster-wide read access "
-                f"(storageclasses={obs.syncer_can_read_storageclasses}, "
-                f"nodes={obs.syncer_can_read_nodes}, secrets={obs.syncer_can_read_secrets_clusterwide})"
-            ),
+        return _fail(
+            "U20",
+            "U20_SYNCER_OVERPRIVILEGED_ACCESS",
+            f"syncer SA holds forbidden cluster-wide read access (storageclasses={obs.syncer_can_read_storageclasses}, "
+            f"nodes={obs.syncer_can_read_nodes}, secrets={obs.syncer_can_read_secrets_clusterwide})",
+            elapsed_ms=ms,
+            stream_names=sn,
         )
     if not obs.pvc_storage_class_name.strip() or not obs.pvc_bound:
-        return ProbeResult(
-            fact_id="U20",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U20_PVC_BIND_FAILED",
-            detail=(
-                f"virtual PVC naming host StorageClass {obs.pvc_storage_class_name!r} failed to bind "
-                f"(bound={obs.pvc_bound})"
-            ),
-        )
+        return _fail("U20", "U20_PVC_BIND_FAILED", f"virtual PVC naming host StorageClass {obs.pvc_storage_class_name!r} failed to bind", elapsed_ms=ms, stream_names=sn)
 
-    return ProbeResult(
-        fact_id="U20",
-        status="PASS",
-        elapsed_ms=elapsed,
-        stream_names=stream_names,
-        detail=(
-            f"syncer ClusterRole restricted to read-only {sorted(seen_resources)}; "
-            f"storageclasses/nodes/secrets denied; PVC bound against host StorageClass {obs.pvc_storage_class_name!r}"
-        ),
+    return _pass(
+        "U20",
+        f"syncer ClusterRole restricted to read-only {sorted(seen_resources)}; storageclasses/nodes/secrets denied; "
+        f"virtual PVC bound against host StorageClass {obs.pvc_storage_class_name!r}",
+        elapsed_ms=ms,
+        stream_names=sn,
     )
 
 
 def evaluate_u22(obs: U22Observation) -> ProbeResult:
     """Evaluates U22: virtual API reachable via TLSRoute passthrough with OIDC bearer token preserved."""
-    stream_names = (obs.stream_name,)
-    elapsed = max(0, int(obs.elapsed_ms))
+    sn = (obs.stream_name,)
+    ms = max(0, int(obs.elapsed_ms))
 
     kind = obs.tlsroute_manifest.get("kind")
     spec = obs.tlsroute_manifest.get("spec") if isinstance(obs.tlsroute_manifest.get("spec"), Mapping) else {}
     hostnames = list(spec.get("hostnames") or [])
-    rules = list(spec.get("rules") or [])
     has_backend = any(
         isinstance(r, Mapping) and isinstance(r.get("backendRefs"), list) and len(r["backendRefs"]) > 0
-        for r in rules
+        for r in (spec.get("rules") or [])
     )
     if kind != "TLSRoute" or obs.expected_hostname not in hostnames or not has_backend:
-        return ProbeResult(
-            fact_id="U22",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U22_TLSROUTE_MISCONFIGURED",
-            detail=(
-                f"TLSRoute manifest invalid (kind={kind!r}, hostnames={hostnames!r}, "
-                f"expected={obs.expected_hostname!r}, hasBackend={has_backend})"
-            ),
-        )
+        return _fail("U22", "U22_TLSROUTE_MISCONFIGURED", f"TLSRoute invalid (kind={kind!r}, hostnames={hostnames!r}, hasBackend={has_backend})", elapsed_ms=ms, stream_names=sn)
     if not obs.tls_passthrough_verified:
-        return ProbeResult(
-            fact_id="U22",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U22_TLS_NOT_PASSTHROUGH",
-            detail=f"TLS connection to {obs.expected_hostname} did not present virtual API server passthrough certificate",
-        )
+        return _fail("U22", "U22_TLS_NOT_PASSTHROUGH", f"TLS connection to {obs.expected_hostname} did not present virtual API passthrough cert", elapsed_ms=ms, stream_names=sn)
     if not obs.oidc_bearer_token_accepted:
-        return ProbeResult(
-            fact_id="U22",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U22_OIDC_TOKEN_NOT_PRESERVED",
-            detail=f"virtual API at {obs.expected_hostname} did not accept preserved OIDC bearer token",
-        )
+        return _fail("U22", "U22_OIDC_TOKEN_NOT_PRESERVED", f"virtual API SelfSubjectReview at {obs.expected_hostname} did not authenticate OIDC bearer token", elapsed_ms=ms, stream_names=sn)
     if not obs.invalid_oidc_token_rejected:
-        return ProbeResult(
-            fact_id="U22",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U22_INVALID_TOKEN_ACCEPTED",
-            detail=f"virtual API at {obs.expected_hostname} failed to reject invalid/wrong-audience OIDC bearer token",
-        )
+        return _fail("U22", "U22_INVALID_TOKEN_ACCEPTED", f"virtual API at {obs.expected_hostname} failed to reject invalid OIDC bearer token", elapsed_ms=ms, stream_names=sn)
 
-    return ProbeResult(
-        fact_id="U22",
-        status="PASS",
-        elapsed_ms=elapsed,
-        stream_names=stream_names,
-        detail=(
-            f"TLSRoute passthrough at {obs.expected_hostname} verified; virtual API terminated TLS, "
-            "accepted valid OIDC bearer token, and rejected invalid token"
-        ),
+    return _pass(
+        "U22",
+        f"TLSRoute passthrough at {obs.expected_hostname} verified against virtual CA; SelfSubjectReview authenticated OIDC bearer token and rejected invalid token",
+        elapsed_ms=ms,
+        stream_names=sn,
     )
 
 
 def evaluate_u23(obs: U23Observation) -> ProbeResult:
     """Evaluates U23: read-only csi.spiffe.io SVID on synced workloads only + A8 enforcement."""
-    stream_names = (obs.stream_name,)
-    elapsed = max(0, int(obs.elapsed_ms))
+    sn = (obs.stream_name,)
+    ms = max(0, int(obs.elapsed_ms))
 
     if obs.workload_csi_driver != "csi.spiffe.io" or not obs.workload_csi_read_only:
-        return ProbeResult(
-            fact_id="U23",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U23_INVALID_CSI_CONFIG",
-            detail=(
-                f"workload CSI volume must use driver='csi.spiffe.io' with readOnly=true "
-                f"(got driver={obs.workload_csi_driver!r}, readOnly={obs.workload_csi_read_only})"
-            ),
-        )
+        return _fail("U23", "U23_INVALID_CSI_CONFIG", f"workload CSI volume must use driver='csi.spiffe.io' with readOnly=true (got {obs.workload_csi_driver!r}, readOnly={obs.workload_csi_read_only})", elapsed_ms=ms, stream_names=sn)
     if obs.workload_svid_uri != obs.expected_spiffe_id:
-        return ProbeResult(
-            fact_id="U23",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U23_WORKLOAD_SVID_MISMATCH",
-            detail=(
-                f"synced workload SVID URI={obs.workload_svid_uri!r}, "
-                f"expected {obs.expected_spiffe_id!r}"
-            ),
-        )
+        return _fail("U23", "U23_WORKLOAD_SVID_MISMATCH", f"synced workload SVID URI={obs.workload_svid_uri!r}, expected {obs.expected_spiffe_id!r}", elapsed_ms=ms, stream_names=sn)
     if obs.control_plane_received_svid or obs.coredns_received_svid or obs.snapshot_job_received_svid:
-        return ProbeResult(
-            fact_id="U23",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U23_LAYER_POD_RECEIVED_SVID",
-            detail=(
-                f"layer-owned pod unexpectedly received a Stream SVID "
-                f"(cp={obs.control_plane_received_svid}, coredns={obs.coredns_received_svid}, "
-                f"snapshot={obs.snapshot_job_received_svid})"
-            ),
-        )
+        return _fail("U23", "U23_LAYER_POD_RECEIVED_SVID", f"layer pod received Stream SVID (cp={obs.control_plane_received_svid}, coredns={obs.coredns_received_svid}, snapshot={obs.snapshot_job_received_svid})", elapsed_ms=ms, stream_names=sn)
     if not obs.other_csi_driver_rejected_by_a8:
-        return ProbeResult(
-            fact_id="U23",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U23_A8_ALLOWED_OTHER_CSI_DRIVER",
-            detail="rule A8 failed to refuse a non-csi.spiffe.io ephemeral CSI volume",
-        )
+        return _fail("U23", "U23_A8_ALLOWED_OTHER_CSI_DRIVER", "rule A8 failed to refuse a non-csi.spiffe.io ephemeral CSI volume", elapsed_ms=ms, stream_names=sn)
     if not obs.writable_spiffe_csi_rejected_by_a8:
-        return ProbeResult(
-            fact_id="U23",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U23_A8_ALLOWED_WRITABLE_CSI",
-            detail="rule A8 failed to refuse a writable (readOnly=false) csi.spiffe.io volume",
-        )
+        return _fail("U23", "U23_A8_ALLOWED_WRITABLE_CSI", "rule A8 failed to refuse a writable (readOnly=false) csi.spiffe.io volume", elapsed_ms=ms, stream_names=sn)
 
-    return ProbeResult(
-        fact_id="U23",
-        status="PASS",
-        elapsed_ms=elapsed,
-        stream_names=stream_names,
-        detail=(
-            f"synced workload obtained {obs.expected_spiffe_id} via read-only csi.spiffe.io; "
-            "control-plane/CoreDNS/snapshot jobs excluded; rule A8 blocked other/writable CSI mounts"
-        ),
+    return _pass(
+        "U23",
+        f"synced workload obtained {obs.expected_spiffe_id} via read-only csi.spiffe.io; "
+        "control-plane/CoreDNS/snapshot jobs excluded; rule A8 blocked other/writable CSI mounts",
+        elapsed_ms=ms,
+        stream_names=sn,
     )
 
 
 def evaluate_u24(obs: U24Observation) -> ProbeResult:
-    """Evaluates U24: controller SA token -> OIDC -> Git commit status API without static PAT."""
-    stream_names = (obs.stream_name,)
-    elapsed = max(0, int(obs.elapsed_ms))
+    """Evaluates U24: controller SA & kernel K6 OIDC -> Git API auth without static PAT."""
+    sn = (obs.stream_name,)
+    ms = max(0, int(obs.elapsed_ms))
 
     if obs.used_static_pat:
-        return ProbeResult(
-            fact_id="U24",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U24_STATIC_PAT_USED",
-            detail="Git commit status authentication used a static PAT instead of OIDC token exchange",
-        )
+        return _fail("U24", "U24_STATIC_PAT_USED", "Git API authentication used a static PAT instead of OIDC token exchange", elapsed_ms=ms, stream_names=sn)
     if not obs.oidc_token_exchange_ok:
-        return ProbeResult(
-            fact_id="U24",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U24_OIDC_EXCHANGE_FAILED",
-            detail="controller SA token -> OIDC exchange for Git API credential failed",
-        )
+        return _fail("U24", "U24_OIDC_EXCHANGE_FAILED", "controller SA token -> OIDC exchange for Git API credential failed", elapsed_ms=ms, stream_names=sn)
     if not (obs.check_status_posted and obs.gate_status_posted):
-        return ProbeResult(
-            fact_id="U24",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U24_STATUS_POST_FAILED",
-            detail=(
-                f"Git commit status POST failed "
-                f"(check={obs.check_status_posted}, gate={obs.gate_status_posted})"
-            ),
-        )
-    expected_contexts = {
-        f"{obs.status_context_prefix}/check",
-        f"{obs.status_context_prefix}/gate",
-    }
-    observed_contexts = set(obs.readback_contexts)
-    missing_contexts = sorted(expected_contexts - observed_contexts)
-    if missing_contexts:
-        return ProbeResult(
-            fact_id="U24",
-            status="FAIL",
-            elapsed_ms=elapsed,
-            stream_names=stream_names,
-            failure_code="U24_STATUS_READBACK_MISSING",
-            detail=f"Git commit status readback missing context(s): {missing_contexts}",
-        )
+        return _fail("U24", "U24_STATUS_POST_FAILED", f"Git commit status POST failed (check={obs.check_status_posted}, gate={obs.gate_status_posted})", elapsed_ms=ms, stream_names=sn)
+    expected = {f"{obs.status_context_prefix}/check", f"{obs.status_context_prefix}/gate"}
+    missing = sorted(expected - set(obs.readback_contexts))
+    if missing:
+        return _fail("U24", "U24_STATUS_READBACK_MISSING", f"Git commit status readback missing context(s): {missing}", elapsed_ms=ms, stream_names=sn)
+    if not obs.kernel_k6_oidc_read_ok:
+        return _fail("U24", "U24_K6_OIDC_READ_FAILED", "kernel code fact reader (K6) OIDC authentication to git.apiUrl failed", elapsed_ms=ms, stream_names=sn)
 
-    return ProbeResult(
-        fact_id="U24",
-        status="PASS",
-        elapsed_ms=elapsed,
-        stream_names=stream_names,
-        detail=(
-            f"controller SA->OIDC->Git status POST & readback verified for "
-            f"{sorted(expected_contexts)} with zero static PAT"
-        ),
+    return _pass(
+        "U24",
+        f"controller SA->OIDC->Git status POST/readback ({sorted(expected)}) and kernel K6 OIDC read verified with zero static PAT",
+        elapsed_ms=ms,
+        stream_names=sn,
     )
 
 
@@ -2597,17 +1851,26 @@ def run_u21_optional_hook(
     start_ns = time.monotonic_ns()
     try:
         mod = importlib.import_module("harness.probes.early.u21_gateway")
-    except ModuleNotFoundError:
+    except ModuleNotFoundError as exc:
         elapsed_ms = int((time.monotonic_ns() - start_ns) // 1_000_000)
-        return ProbeResult(
-            fact_id="U21",
-            status="NOT_RUN" if dry_run else "SKIPPED",
+        # M8: Only treat missing u21_gateway itself as absent; missing transitive imports fail closed.
+        if exc.name == "harness.probes.early.u21_gateway":
+            return ProbeResult(
+                fact_id="U21",
+                status="NOT_RUN" if dry_run else "SKIPPED",
+                elapsed_ms=elapsed_ms,
+                stream_names=(),
+                detail=(
+                    "U21 is owned by WS2c (harness/probes/early/u21_gateway.py not present); "
+                    "delegation hook ready when WS2c merges"
+                ),
+            )
+        return _fail(
+            "U21",
+            "U21_DELEGATION_ERROR",
+            f"u21_gateway module failed to import transitive dependency {exc.name!r}: {exc}",
             elapsed_ms=elapsed_ms,
             stream_names=(),
-            detail=(
-                "U21 is owned by WS2c (harness/probes/early/u21_gateway.py not present); "
-                "delegation hook ready when WS2c merges"
-            ),
         )
 
     if profile == ProbeProfile.NAMESPACE_SANDBOX and not dry_run:
@@ -2620,13 +1883,10 @@ def run_u21_optional_hook(
             detail=EARLY_PROBE_SPEC_BY_ID["U21"].skip_reason_sandbox,
         )
 
-    entrypoint = None
-    for attr in ("run_u21_probe", "probe_u21", "run_probe"):
-        candidate = getattr(mod, attr, None)
-        if callable(candidate):
-            entrypoint = candidate
-            break
-
+    entrypoint = next(
+        (getattr(mod, attr) for attr in ("run_u21_probe", "probe_u21", "run_probe") if callable(getattr(mod, attr, None))),
+        None,
+    )
     if entrypoint is None:
         elapsed_ms = int((time.monotonic_ns() - start_ns) // 1_000_000)
         return ProbeResult(
@@ -2634,10 +1894,7 @@ def run_u21_optional_hook(
             status="NOT_RUN" if dry_run else "SKIPPED",
             elapsed_ms=elapsed_ms,
             stream_names=(),
-            detail=(
-                "harness.probes.early.u21_gateway present without standard hook "
-                "(run_u21_probe/probe_u21/run_probe); run WS2c module directly"
-            ),
+            detail="harness.probes.early.u21_gateway present without standard hook; run WS2c module directly",
         )
 
     try:
@@ -2647,18 +1904,10 @@ def run_u21_optional_hook(
             "dry_run": dry_run,
             "context": dict(context or {}),
         }
-        call_kwargs = {k: v for k, v in available_kwargs.items() if k in sig.parameters}
-        raw_result = entrypoint(**call_kwargs)
+        raw_result = entrypoint(**{k: v for k, v in available_kwargs.items() if k in sig.parameters})
     except Exception as exc:  # noqa: BLE001
         elapsed_ms = int((time.monotonic_ns() - start_ns) // 1_000_000)
-        return ProbeResult(
-            fact_id="U21",
-            status="FAIL",
-            elapsed_ms=elapsed_ms,
-            stream_names=(),
-            failure_code="U21_DELEGATION_ERROR",
-            detail=f"u21_gateway delegation raised {type(exc).__name__}: {exc}",
-        )
+        return _fail("U21", "U21_DELEGATION_ERROR", f"u21_gateway raised {type(exc).__name__}: {exc}", elapsed_ms=elapsed_ms, stream_names=())
 
     elapsed_ms = int((time.monotonic_ns() - start_ns) // 1_000_000)
     if isinstance(raw_result, ProbeResult):
@@ -2674,44 +1923,27 @@ def run_u21_optional_hook(
         )
     if isinstance(raw_result, Mapping):
         status = str(raw_result.get("status", "FAIL"))
-        detail = str(raw_result.get("detail", "delegated to u21_gateway"))
-        raw_elapsed = int(raw_result.get("elapsedMs", raw_result.get("elapsed_ms", elapsed_ms)))
-        raw_streams = tuple(str(s) for s in (raw_result.get("streamNames") or raw_result.get("stream_names") or ()))
-        fail_code = str(raw_result.get("failure_code", "U21_DELEGATION_ERROR")) if status == "FAIL" else None
         return ProbeResult(
             fact_id="U21",
             status=status,
-            elapsed_ms=max(0, raw_elapsed),
-            stream_names=raw_streams,
-            failure_code=fail_code,
-            detail=detail,
+            elapsed_ms=max(0, int(raw_result.get("elapsedMs", raw_result.get("elapsed_ms", elapsed_ms)))),
+            stream_names=tuple(str(s) for s in (raw_result.get("streamNames") or raw_result.get("stream_names") or ())),
+            failure_code=str(raw_result.get("failure_code", "U21_DELEGATION_ERROR")) if status == "FAIL" else None,
+            detail=str(raw_result.get("detail", "delegated to u21_gateway")),
         )
 
-    return ProbeResult(
-        fact_id="U21",
-        status="FAIL",
-        elapsed_ms=elapsed_ms,
-        stream_names=(),
-        failure_code="U21_DELEGATION_ERROR",
-        detail=f"u21_gateway returned unexpected type {type(raw_result).__name__}",
-    )
+    return _fail("U21", "U21_DELEGATION_ERROR", f"u21_gateway returned unexpected type {type(raw_result).__name__}", elapsed_ms=elapsed_ms, stream_names=())
 
 
 # ---------------------------------------------------------------------------
-# Subprocess and TLS/HTTPS helpers for live execution
+# Subprocess, TLS/HTTPS, and real-chart rendering helpers
 # ---------------------------------------------------------------------------
 
 
 def default_command_runner(argv: Sequence[str], timeout_seconds: int = 120) -> CommandResult:
     """Executes an external command cleanly without shell interpolation."""
     try:
-        proc = subprocess.run(
-            list(argv),
-            capture_output=True,
-            text=True,
-            timeout=timeout_seconds,
-            check=False,
-        )
+        proc = subprocess.run(list(argv), capture_output=True, text=True, timeout=timeout_seconds, check=False)
         return CommandResult(proc.returncode, proc.stdout, proc.stderr)
     except FileNotFoundError:
         return CommandResult(127, "", f"executable not found: {argv[0]}")
@@ -2757,7 +1989,6 @@ def _wait_for_tcp_port(host: str, port: int, timeout_seconds: float = 20.0) -> b
 
 
 def https_get_over_kubeconfig(
-    *,
     kubeconfig_yaml: str,
     local_port: int,
     server_hostname: str,
@@ -2791,29 +2022,17 @@ def https_get_over_kubeconfig(
         elif user.get("token"):
             req_headers["Authorization"] = f"Bearer {user['token']}"
 
-        conn = _SNIHTTPSConnection(
-            "127.0.0.1",
-            local_port,
-            server_hostname=server_hostname,
-            context=ctx,
-            timeout=timeout_seconds,
-        )
+        conn = _SNIHTTPSConnection("127.0.0.1", local_port, server_hostname=server_hostname, context=ctx, timeout=timeout_seconds)
         try:
             conn.request("GET", path, headers=req_headers)
             resp = conn.getresponse()
             body = resp.read().decode("utf-8", errors="replace")
-            resp_headers = {k.lower(): v for k, v in resp.getheaders()}
-            return HttpResponse(status=resp.status, headers=resp_headers, body=body)
+            return HttpResponse(status=resp.status, headers={k.lower(): v for k, v in resp.getheaders()}, body=body)
         finally:
             conn.close()
 
 
-def _rewrite_kubeconfig_for_port_forward(
-    kubeconfig_yaml: str,
-    *,
-    local_port: int,
-    tls_server_name: str,
-) -> str:
+def _rewrite_kubeconfig_for_port_forward(kubeconfig_yaml: str, *, local_port: int, tls_server_name: str) -> str:
     doc = yaml.safe_load(kubeconfig_yaml)
     if not isinstance(doc, dict):
         raise ValueError("kubeconfig must be a mapping")
@@ -2824,301 +2043,167 @@ def _rewrite_kubeconfig_for_port_forward(
     return yaml.safe_dump(doc, sort_keys=False)
 
 
-def _split_image_ref(ref: str) -> dict[str, str]:
-    """Splits '<registry>/<repository>:<tag>@sha256:...' into vCluster chart image block."""
-    if "/" not in ref:
-        raise ValueError(f"image ref must include registry and repository: {ref!r}")
-    registry, rest = ref.split("/", 1)
-    if ":" not in rest:
-        raise ValueError(f"image ref must include :tag@sha256:...: {ref!r}")
-    repository, tag_and_digest = rest.split(":", 1)
-    return {"registry": registry, "repository": repository, "tag": tag_and_digest}
-
-
-def build_sandbox_vcluster_values(
+def _build_chart_render_values(
     *,
-    release_name: str,
+    stream_name: str,
+    lifecycle: str,
+    ring_defaults: Mapping[str, Any],
+    enable_rewrite_hosts: bool,
+) -> dict[str, Any]:
+    """Builds universal chart-rendering values from charts/vcluster-values/ci/default-values.yaml + WS1a pins."""
+    base = yaml.safe_load(CHART_CI_VALUES_PATH.read_text(encoding="utf-8"))
+    imgs = ring_defaults["defaultRing"]["images"]
+    ring0 = base["installation"]["rings"]["0"]
+    ring0["images"] = {
+        "vcluster": str(imgs["vcluster"]["ref"]),
+        "kubernetes": str(imgs["kubernetes"]["ref"]),
+        "coredns": str(imgs["coredns"]["ref"]),
+    }
+    if enable_rewrite_hosts:
+        ring0["images"]["rewriteHosts"] = str(imgs["rewriteHosts"]["ref"])
+    base["installation"]["sizes"]["small"]["controlPlane"]["storage"] = DEFAULT_SANDBOX_PVC_SIZE
+    base["stream"]["name"] = stream_name
+    base["stream"]["lifecycle"] = lifecycle
+    return base
+
+
+def render_sandbox_vcluster_values(
+    *,
     stream_name: str,
     namespace: str,
-    replicas: int,
+    lifecycle: str = "active",
     ring_defaults: Mapping[str, Any] | None = None,
     enable_rewrite_hosts: bool = False,
-) -> dict[str, Any]:
-    """Builds pinned OSS vCluster values for namespace-sandbox empirical probes (U1-U4, U6, U7)."""
-    defaults = ring_defaults if ring_defaults is not None else load_ring_defaults()
-    default_ring = defaults["defaultRing"]
-    images = default_ring["images"]
+    runner: CommandRunner = default_command_runner,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Renders the real charts/vcluster-values Helm chart and adapts it minimally for namespace-sandbox (H3).
 
-    vc_img = _split_image_ref(str(images["vcluster"]["ref"]))
-    k8s_img = _split_image_ref(str(images["kubernetes"]["ref"]))
-    rw_img = _split_image_ref(str(images["rewriteHosts"]["ref"]))
+    Returns (raw_chart_values, sandbox_adapted_values) so U1 verifies the layer's own rendered chart.
+    """
+    defaults = ring_defaults if ring_defaults is not None else load_ring_defaults()
+    release_name = f"vc-{stream_name}"
+    render_vals = _build_chart_render_values(
+        stream_name=stream_name,
+        lifecycle=lifecycle,
+        ring_defaults=defaults,
+        enable_rewrite_hosts=enable_rewrite_hosts,
+    )
+    with tempfile.TemporaryDirectory(prefix="ws2b-helm-vc-") as tmpdir:
+        vf = Path(tmpdir) / "values.yaml"
+        vf.write_text(yaml.safe_dump(render_vals, sort_keys=False), encoding="utf-8")
+        res = runner(["helm", "template", release_name, str(VCLUSTER_VALUES_CHART_DIR), "-f", str(vf)], 30)
+        if res.returncode != 0:
+            raise RuntimeError(f"helm template charts/vcluster-values failed: {res.stderr.strip() or res.stdout.strip()}")
+        raw_values = yaml.safe_load(res.stdout)
+        if not isinstance(raw_values, dict):
+            raise RuntimeError("charts/vcluster-values did not render a YAML mapping")
+
+    adapted = copy.deepcopy(raw_values)
     server_url = f"https://{release_name}.{namespace}.svc:443"
 
-    rewrite_hosts_cfg: dict[str, Any]
-    if enable_rewrite_hosts:
-        rewrite_hosts_cfg = {
-            "enabled": True,
-            "initContainer": {
-                "image": rw_img,
-                "resources": {
-                    "requests": {"cpu": "30m", "memory": "64Mi", "ephemeral-storage": "64Mi"},
-                    "limits": {"cpu": "30m", "memory": "64Mi", "ephemeral-storage": "64Mi"},
-                },
-            },
-        }
-    else:
-        rewrite_hosts_cfg = {"enabled": False}
+    # Sandbox adaptation 1: remove cluster-scoped RBAC, scheduling classes, custom StorageClass, cross-ns services.
+    adapted["rbac"]["clusterRole"]["enabled"] = False
+    adapted["sync"]["fromHost"]["runtimeClasses"]["enabled"] = False
+    adapted["sync"]["fromHost"]["nodes"].pop("selector", None)
+    adapted["sync"]["toHost"]["pods"].pop("priorityClassName", None)
+    adapted["sync"]["toHost"]["pods"].pop("runtimeClassName", None)
+    adapted["sync"]["toHost"]["pods"].pop("enforceTolerations", None)
+    adapted["networking"]["replicateServices"] = {"fromHost": [], "toHost": []}
 
-    return {
-        "telemetry": {"enabled": False},
-        "controlPlane": {
-            "advanced": {"defaultImageRegistry": ""},
-            "distro": {
-                "k8s": {
-                    "enabled": True,
-                    "version": "",
-                    "image": k8s_img,
-                    "apiServer": {
-                        "enabled": True,
-                        "extraArgs": [
-                            f"--service-account-issuer=https://sa.{stream_name}.probe.example.invalid",
-                            # Empirically required on vCluster 0.37.7: exportKubeConfig serviceAccount tokens
-                            # carry default kubernetes.default.svc* audiences, which kube-apiserver rejects
-                            # with 401 Unauthorized unless --api-audiences includes them alongside custom iss.
-                            (
-                                f"--api-audiences=https://sa.{stream_name}.probe.example.invalid,"
-                                "https://kubernetes.default.svc.cluster.local,"
-                                "https://kubernetes.default.svc,"
-                                "https://kubernetes.default"
-                            ),
-                        ],
-                    },
-                    "securityContext": {
-                        "allowPrivilegeEscalation": False,
-                        "runAsNonRoot": True,
-                        "runAsUser": 12345,
-                        "runAsGroup": 12345,
-                        "capabilities": {"drop": ["ALL"]},
-                        "seccompProfile": {"type": "RuntimeDefault"},
-                    },
-                    "resources": {
-                        "requests": {"cpu": "40m", "memory": "64Mi", "ephemeral-storage": "256Mi"},
-                        "limits": {"cpu": "100m", "memory": "256Mi", "ephemeral-storage": "512Mi"},
-                    },
-                }
-            },
-            "backingStore": {"database": {"embedded": {"enabled": True}}},
-            # Empirically required on vCluster 0.37.7 so the exported kubeconfig URL
-            # https://<release>.<namespace>.svc:443 passes strict TLS hostname verification (U6).
-            "proxy": {"extraSANs": [f"{release_name}.{namespace}.svc"]},
-            "coredns": {"enabled": False, "embedded": False},
-            "statefulSet": {
-                "image": vc_img,
-                "highAvailability": {"replicas": int(replicas)},
-                "persistence": {
-                    "volumeClaim": {
-                        "enabled": True,
-                        "retentionPolicy": "Delete",
-                        "size": "2Gi",
-                        "accessModes": ["ReadWriteOnce"],
-                    }
-                },
-                "security": {
-                    "podSecurityContext": {
-                        "runAsNonRoot": True,
-                        "runAsUser": 12345,
-                        "runAsGroup": 12345,
-                        "fsGroup": 12345,
-                        "seccompProfile": {"type": "RuntimeDefault"},
-                    },
-                    "containerSecurityContext": {
-                        "allowPrivilegeEscalation": False,
-                        "runAsNonRoot": True,
-                        "runAsUser": 12345,
-                        "runAsGroup": 12345,
-                        "capabilities": {"drop": ["ALL"]},
-                        "seccompProfile": {"type": "RuntimeDefault"},
-                    },
-                },
-                "resources": {
-                    "requests": {"cpu": "200m", "memory": "256Mi", "ephemeral-storage": "512Mi"},
-                    "limits": {"cpu": "500m", "memory": "768Mi", "ephemeral-storage": "1Gi"},
-                },
-            },
-        },
-        "exportKubeConfig": {
-            "additionalSecrets": [
-                {
-                    "name": f"{release_name}-access",
-                    "namespace": namespace,
-                    "context": release_name,
-                    "server": server_url,
-                },
-                {
-                    "name": f"{release_name}-coredns",
-                    "namespace": namespace,
-                    "context": f"{release_name}-coredns",
-                    "server": server_url,
-                    "serviceAccount": {
-                        "name": "coredns",
-                        "namespace": "kube-system",
-                        "clusterRole": "view",
-                    },
-                },
-            ]
-        },
-        "sync": {
-            "toHost": {
-                "pods": {
-                    "enabled": True,
-                    "rewriteHosts": rewrite_hosts_cfg,
-                },
-                "services": {"enabled": True},
-                "endpoints": {"enabled": True},
-                "endpointSlices": {"enabled": True},
-                "persistentVolumeClaims": {"enabled": True},
-                "configMaps": {"enabled": True, "all": False},
-                "secrets": {"enabled": True, "all": False},
-                "networkPolicies": {"enabled": False},
-                "ingresses": {"enabled": False},
-                "priorityClasses": {"enabled": False},
-                "storageClasses": {"enabled": False},
-                "persistentVolumes": {"enabled": False},
-            },
-            "fromHost": {
-                "nodes": {"enabled": False},
-                "runtimeClasses": {"enabled": False},
-                "storageClasses": {"enabled": False},
-                "csiDrivers": {"enabled": False},
-                "csiNodes": {"enabled": False},
-                "csiStorageCapacities": {"enabled": False},
-            },
-        },
-        "networking": {"advanced": {"fallbackHostCluster": False}},
-        "policies": {
-            "podSecurityStandard": "",
-            "resourceQuota": {"enabled": False},
-            "limitRange": {"enabled": False},
-            "networkPolicy": {"enabled": False},
-        },
-        "rbac": {
-            "role": {"enabled": True},
-            "clusterRole": {"enabled": False},
-            "enableVolumeSnapshotRules": {"enabled": False},
-        },
-    }
+    sts = adapted["controlPlane"]["statefulSet"]
+    sts.pop("scheduling", None)
+    pvc = sts["persistence"]["volumeClaim"]
+    pvc.pop("storageClass", None)
+    pvc["retentionPolicy"] = "Delete"
+    # Sandbox CPU limit headroom (Vorschlag: 500m vs chart default 300m) for faster k3s startup.
+    sts["resources"]["limits"]["cpu"] = "500m"
+
+    # Sandbox adaptation 2: point exported Secrets to the sandbox namespace.
+    for sec in adapted["exportKubeConfig"]["additionalSecrets"]:
+        sec["namespace"] = namespace
+        sec["server"] = server_url
+
+    # shortcut: empirical vCluster 0.37.7 sandbox shims until follow-up PR updates SPEC.md §4.4 and charts/vcluster-values:
+    # (1) proxy.extraSANs adds vc-<name>.<ns>.svc so strict TLS verifies the exported kubeconfig server URL (U6);
+    # (2) --api-audiences retains kubernetes.default.svc* so vCluster's coredns SA token authenticates alongside custom iss (U5/U6).
+    adapted["controlPlane"]["proxy"] = {"extraSANs": [f"{release_name}.{namespace}.svc"]}
+    extra_args = list(adapted["controlPlane"]["distro"]["k8s"]["apiServer"].get("extraArgs") or [])
+    custom_iss = ""
+    for arg in extra_args:
+        if isinstance(arg, str) and arg.startswith("--service-account-issuer="):
+            custom_iss = arg.split("=", 1)[1]
+            break
+    audiences = [
+        a
+        for a in (
+            custom_iss,
+            "https://kubernetes.default.svc.cluster.local",
+            "https://kubernetes.default.svc",
+            "https://kubernetes.default",
+        )
+        if a
+    ]
+    extra_args.append(f"--api-audiences={','.join(audiences)}")
+    adapted["controlPlane"]["distro"]["k8s"]["apiServer"]["extraArgs"] = extra_args
+
+    return raw_values, adapted
 
 
-def build_sandbox_coredns_probe_pod(
+def render_sandbox_boundary_coredns(
     *,
-    release_name: str,
+    stream_name: str,
     namespace: str,
     ring_defaults: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Builds the host-side CoreDNS Pod spec matching charts/boundary/templates/coredns.yaml for U7 PSA dry-run."""
+    runner: CommandRunner = default_command_runner,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Renders the real charts/boundary CoreDNS Deployment + Service and returns (pod_for_u7, service_for_u3) (H3)."""
     defaults = ring_defaults if ring_defaults is not None else load_ring_defaults()
-    coredns_ref = str(defaults["defaultRing"]["images"]["coredns"]["ref"])
-    return {
+    release_name = f"vc-{stream_name}"
+    render_vals = _build_chart_render_values(
+        stream_name=stream_name,
+        lifecycle="active",
+        ring_defaults=defaults,
+        enable_rewrite_hosts=False,
+    )
+    with tempfile.TemporaryDirectory(prefix="ws2b-helm-bd-") as tmpdir:
+        vf = Path(tmpdir) / "values.yaml"
+        vf.write_text(yaml.safe_dump(render_vals, sort_keys=False), encoding="utf-8")
+        res = runner(
+            ["helm", "template", f"bd-{stream_name}", str(BOUNDARY_CHART_DIR), "-s", "templates/coredns.yaml", "-f", str(vf)],
+            30,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(f"helm template charts/boundary coredns.yaml failed: {res.stderr.strip() or res.stdout.strip()}")
+        docs = [d for d in yaml.safe_load_all(res.stdout) if isinstance(d, dict)]
+
+    dep = next((d for d in docs if d.get("kind") == "Deployment"), None)
+    svc = next((d for d in docs if d.get("kind") == "Service"), None)
+    if dep is None or svc is None:
+        raise RuntimeError("charts/boundary templates/coredns.yaml did not render Deployment and Service")
+
+    pod_spec = copy.deepcopy(dep["spec"]["template"]["spec"])
+    pod_spec.pop("priorityClassName", None)
+    pod_spec.pop("nodeSelector", None)
+    pod_obj = {
         "apiVersion": "v1",
         "kind": "Pod",
         "metadata": {
             "name": f"{release_name}-coredns-u7-dryrun",
             "namespace": namespace,
-            "labels": {
-                "app.kubernetes.io/name": "coredns",
-                "app.kubernetes.io/instance": release_name,
-            },
+            "labels": copy.deepcopy(dep["spec"]["template"]["metadata"].get("labels") or {}),
         },
-        "spec": {
-            "automountServiceAccountToken": False,
-            "securityContext": {
-                "runAsNonRoot": True,
-                "runAsUser": 65532,
-                "runAsGroup": 65532,
-                "fsGroup": 65532,
-                "seccompProfile": {"type": "RuntimeDefault"},
-            },
-            "containers": [
-                {
-                    "name": "coredns",
-                    "image": coredns_ref,
-                    "args": ["-conf", "/etc/coredns/Corefile"],
-                    "ports": [
-                        {"name": "dns", "containerPort": 1053, "protocol": "UDP"},
-                        {"name": "dns-tcp", "containerPort": 1053, "protocol": "TCP"},
-                        {"name": "health", "containerPort": 8080, "protocol": "TCP"},
-                        {"name": "ready", "containerPort": 8181, "protocol": "TCP"},
-                    ],
-                    "securityContext": {
-                        "allowPrivilegeEscalation": False,
-                        "readOnlyRootFilesystem": True,
-                        "runAsNonRoot": True,
-                        "runAsUser": 65532,
-                        "runAsGroup": 65532,
-                        "capabilities": {"drop": ["ALL"]},
-                        "seccompProfile": {"type": "RuntimeDefault"},
-                    },
-                    "resources": {
-                        "requests": {"cpu": "20m", "memory": "64Mi", "ephemeral-storage": "64Mi"},
-                        "limits": {"cpu": "100m", "memory": "128Mi", "ephemeral-storage": "128Mi"},
-                    },
-                    "volumeMounts": [
-                        {"name": "config-volume", "mountPath": "/etc/coredns", "readOnly": True},
-                        {"name": "kubeconfig", "mountPath": "/var/run/coredns/kubeconfig", "readOnly": True},
-                    ],
-                }
-            ],
-            "volumes": [
-                {"name": "config-volume", "configMap": {"name": "coredns"}},
-                {
-                    "name": "kubeconfig",
-                    "secret": {"secretName": f"{release_name}-coredns", "defaultMode": 288},
-                },
-            ],
-        },
+        "spec": pod_spec,
     }
+    svc_obj = copy.deepcopy(svc)
+    svc_obj["metadata"]["namespace"] = namespace
+    return pod_obj, svc_obj
 
 
-def build_sandbox_coredns_service(
-    *,
-    release_name: str,
-    namespace: str,
-) -> dict[str, Any]:
-    """Builds the host-side CoreDNS Service kube-dns-x-kube-system-x-<release> (SPEC.md §4.4 item 3)."""
-    return {
-        "apiVersion": "v1",
-        "kind": "Service",
-        "metadata": {
-            "name": f"kube-dns-x-kube-system-x-{release_name}",
-            "namespace": namespace,
-            "labels": {
-                "app.kubernetes.io/name": "coredns",
-                "app.kubernetes.io/instance": release_name,
-            },
-        },
-        "spec": {
-            "type": "ClusterIP",
-            "selector": {
-                "app.kubernetes.io/name": "coredns",
-                "app.kubernetes.io/instance": release_name,
-            },
-            "ports": [
-                {"name": "dns", "port": 53, "targetPort": 1053, "protocol": "UDP"},
-                {"name": "dns-tcp", "port": 53, "targetPort": 1053, "protocol": "TCP"},
-            ],
-        },
-    }
-
-
-def _build_u3_virtual_pod(
-    *,
-    name: str,
-    alpine_ref: str,
-    extra_labels: Mapping[str, str] | None = None,
-) -> dict[str, Any]:
+def _build_u3_virtual_pod(*, name: str, alpine_ref: str, extra_labels: Mapping[str, str] | None = None) -> dict[str, Any]:
     labels = {"app": "ws2b-u3-probe"}
     if extra_labels:
         labels.update(extra_labels)
+    # Bounded sandbox workload pod resources & non-root UID (Vorschlag).
     return {
         "apiVersion": "v1",
         "kind": "Pod",
@@ -3128,9 +2213,9 @@ def _build_u3_virtual_pod(
             "terminationGracePeriodSeconds": 5,
             "securityContext": {
                 "runAsNonRoot": True,
-                "runAsUser": 65532,
-                "runAsGroup": 65532,
-                "fsGroup": 65532,
+                "runAsUser": DEFAULT_U3_PROBE_UID,
+                "runAsGroup": DEFAULT_U3_PROBE_UID,
+                "fsGroup": DEFAULT_U3_PROBE_UID,
                 "seccompProfile": {"type": "RuntimeDefault"},
             },
             "containers": [
@@ -3142,8 +2227,8 @@ def _build_u3_virtual_pod(
                         "allowPrivilegeEscalation": False,
                         "readOnlyRootFilesystem": True,
                         "runAsNonRoot": True,
-                        "runAsUser": 65532,
-                        "runAsGroup": 65532,
+                        "runAsUser": DEFAULT_U3_PROBE_UID,
+                        "runAsGroup": DEFAULT_U3_PROBE_UID,
                         "capabilities": {"drop": ["ALL"]},
                         "seccompProfile": {"type": "RuntimeDefault"},
                     },
@@ -3157,17 +2242,47 @@ def _build_u3_virtual_pod(
     }
 
 
+def _want(fact_filter: set[str] | None, fact_id: str) -> bool:
+    return fact_filter is None or fact_id in fact_filter
+
+
+def is_sandbox_object_owned_by_run(
+    obj: ClusterResource,
+    *,
+    release_name: str,
+    baseline: Mapping[tuple[str, str], ClusterResource],
+) -> bool:
+    """Returns True ONLY for objects created by and belonging to this specific probe release (B2)."""
+    if (obj.kind, obj.name) in baseline:
+        return False
+    labels = obj.labels
+    if (
+        labels.get("release") == release_name
+        or labels.get("app.kubernetes.io/instance") == release_name
+        or labels.get(VCLUSTER_MARKER_LABEL) == release_name
+    ):
+        return True
+    name = obj.name
+    return (
+        name == release_name
+        or name.startswith(f"{release_name}-")
+        or name == f"vc-{release_name}"
+        or name.startswith(f"vc-{release_name}-")
+        or name == f"data-{release_name}-0"
+        or name == f"kube-dns-x-kube-system-x-{release_name}"
+        or name.startswith(f"sh.helm.release.v1.{release_name}.")
+        or name.startswith(f"vcluster-{release_name}-")
+        or name.endswith(f"-x-{release_name}")
+    )
+
+
 # ---------------------------------------------------------------------------
 # Live Namespace-Sandbox Executor (k3s + vCluster 0.37.7 in <namespace>)
 # ---------------------------------------------------------------------------
 
 
-def _want(fact_filter: set[str] | None, fact_id: str) -> bool:
-    return fact_filter is None or fact_id in fact_filter
-
-
 class NamespaceSandboxExecutor:
-    """Runs real empirical early probes (U1, U2, U3, U4, U6, U7) inside an isolated namespace sandbox."""
+    """Runs real empirical early probes (U1-U4, U6, U7) inside an isolated namespace sandbox."""
 
     def __init__(
         self,
@@ -3175,39 +2290,32 @@ class NamespaceSandboxExecutor:
         namespace: str,
         kube_context: str | None = None,
         runner: CommandRunner = default_command_runner,
-        timeout_seconds: int = 240,
+        port_forward_factory: PortForwardFactory | None = None,
+        https_getter: KubeconfigHttpsGetter = https_get_over_kubeconfig,
+        timeout_seconds: int = DEFAULT_SANDBOX_TIMEOUT_SECONDS,
         test_rewrite_hosts: bool = False,
         ring_defaults: Mapping[str, Any] | None = None,
     ) -> None:
-        if not DNS_LABEL_RE.fullmatch(namespace):
-            raise ValueError(f"invalid sandbox namespace DNS label: {namespace!r}")
-        self.namespace = namespace
+        self.namespace = validate_sandbox_namespace(namespace)
         self.kube_context = kube_context
         self.runner = runner
+        self._port_forward_factory = port_forward_factory
+        self._https_getter = https_getter
         self.timeout_seconds = max(30, int(timeout_seconds))
         self.test_rewrite_hosts = bool(test_rewrite_hosts)
         self.ring_defaults = ring_defaults if ring_defaults is not None else load_ring_defaults()
 
     def _kubectl_base(self) -> list[str]:
-        cmd = ["kubectl"]
-        if self.kube_context:
-            cmd.extend(["--context", self.kube_context])
-        return cmd
+        return ["kubectl", "--context", self.kube_context] if self.kube_context else ["kubectl"]
 
     def _vcluster_base(self) -> list[str]:
-        cmd = ["vcluster"]
-        if self.kube_context:
-            cmd.extend(["--context", self.kube_context])
-        return cmd
+        return ["vcluster", "--context", self.kube_context] if self.kube_context else ["vcluster"]
 
     def _snapshot_namespace(self) -> tuple[dict[tuple[str, str], ClusterResource], list[str]]:
         items: dict[tuple[str, str], ClusterResource] = {}
         errors: list[str] = []
         for kind, plural in SANDBOX_AUDIT_KINDS:
-            res = self.runner(
-                self._kubectl_base() + ["get", plural, "-n", self.namespace, "-o", "json"],
-                30,
-            )
+            res = self.runner(self._kubectl_base() + ["get", plural, "-n", self.namespace, "-o", "json"], 30)
             if res.returncode != 0:
                 errors.append(f"kubectl get {plural} -n {self.namespace}: {res.stderr.strip() or res.stdout.strip()}")
                 continue
@@ -3238,15 +2346,10 @@ class NamespaceSandboxExecutor:
         while time.monotonic() < deadline:
             pod, err = self._get_json("get", "pod", pod_name, "-n", self.namespace)
             if pod is not None:
-                conditions = (pod.get("status") or {}).get("conditions") or []
-                is_ready = any(
-                    isinstance(c, Mapping) and c.get("type") == "Ready" and c.get("status") == "True"
-                    for c in conditions
-                )
-                if is_ready:
+                conds = (pod.get("status") or {}).get("conditions") or []
+                if any(isinstance(c, Mapping) and c.get("type") == "Ready" and c.get("status") == "True" for c in conds):
                     return pod, True, ""
-                phase = (pod.get("status") or {}).get("phase", "Unknown")
-                last_err = f"pod {pod_name} phase={phase}, not yet Ready"
+                last_err = f"pod {pod_name} phase={(pod.get('status') or {}).get('phase', 'Unknown')}"
             else:
                 last_err = err
             time.sleep(2.0)
@@ -3276,21 +2379,12 @@ class NamespaceSandboxExecutor:
             time.sleep(1.5)
         return None
 
-    def _start_port_forward(self, release_name: str) -> tuple[subprocess.Popen[str], int]:
+    def _start_port_forward(self, release_name: str) -> tuple[Any, int]:
+        if self._port_forward_factory is not None:
+            return self._port_forward_factory(release_name)
         local_port = _find_free_local_port()
-        cmd = self._kubectl_base() + [
-            "port-forward",
-            "-n",
-            self.namespace,
-            f"svc/{release_name}",
-            f"{local_port}:443",
-        ]
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
+        cmd = self._kubectl_base() + ["port-forward", "-n", self.namespace, f"svc/{release_name}", f"{local_port}:443"]
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         if not _wait_for_tcp_port("127.0.0.1", local_port, timeout_seconds=20.0):
             proc.terminate()
             try:
@@ -3301,16 +2395,18 @@ class NamespaceSandboxExecutor:
             raise RuntimeError(f"port-forward to svc/{release_name} failed: {stderr_out.strip()}")
         return proc, local_port
 
-    def _stop_port_forward(self, proc: subprocess.Popen[str] | None) -> None:
+    def _stop_port_forward(self, proc: Any) -> None:
         if proc is None:
             return
-        if proc.poll() is None:
+        if hasattr(proc, "poll") and proc.poll() is None:
             proc.terminate()
             try:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait(timeout=5)
+        elif hasattr(proc, "close"):
+            proc.close()
 
     def _cleanup_sandbox(
         self,
@@ -3320,11 +2416,12 @@ class NamespaceSandboxExecutor:
         pr_number: int,
         baseline: Mapping[tuple[str, str], ClusterResource],
     ) -> TeardownAuditResult:
+        """Deletes and leak-audits ONLY resources owned by this specific probe release (B2)."""
         td_start = time.monotonic_ns()
         stages: list[str] = []
+        scan_errors: list[str] = []
 
-        # Stage 1: vcluster delete (never delete the sandbox namespace itself).
-        self.runner(
+        del_res = self.runner(
             self._vcluster_base()
             + [
                 "delete",
@@ -3339,52 +2436,58 @@ class NamespaceSandboxExecutor:
             ],
             120,
         )
-        stages.append("vcluster-delete")
+        if del_res.returncode == 0:
+            stages.append("vcluster-delete")
+        else:
+            stages.append("vcluster-delete-failed")
+            scan_errors.append(f"vcluster delete rc={del_res.returncode}: {(del_res.stderr or del_res.stdout).strip()[:200]}")
 
-        # Stage 2: Explicitly purge any probe-created resources not present in baseline.
-        current_after_vc, _ = self._snapshot_namespace()
-        new_keys = [k for k in current_after_vc.keys() if k not in baseline]
-        # Delete pods/workloads first, then PVCs/Secrets/ConfigMaps/RBAC.
+        # Delete ONLY owned residual objects created by this run.
+        current_after_vc, snap_errs = self._snapshot_namespace()
+        scan_errors.extend(snap_errs)
+        owned_residual = [
+            obj for obj in current_after_vc.values()
+            if is_sandbox_object_owned_by_run(obj, release_name=release_name, baseline=baseline)
+        ]
         for kind, plural in SANDBOX_AUDIT_KINDS:
-            names = [name for (k, name) in new_keys if k == kind]
-            if not names:
-                continue
-            self.runner(
-                self._kubectl_base()
-                + ["delete", plural, *names, "-n", self.namespace, "--ignore-not-found", "--wait=true", "--timeout=60s"],
-                90,
-            )
-        stages.append("residual-cleanup")
+            names = [obj.name for obj in owned_residual if obj.kind == kind]
+            if names:
+                self.runner(
+                    self._kubectl_base()
+                    + ["delete", plural, *names, "-n", self.namespace, "--ignore-not-found", "--wait=true", "--timeout=60s"],
+                    90,
+                )
+        stages.append("owned-residual-cleanup")
 
-        # Stage 3: Wait briefly for terminating pods/PVCs to finish disappearing and scan for leaks.
+        # Audit ONLY owned objects; ignore unrelated objects in the namespace.
         deadline = time.monotonic() + 45.0
-        final_items: dict[tuple[str, str], ClusterResource] = {}
-        scan_errors: list[str] = []
-        while time.monotonic() < deadline:
-            final_items, scan_errors = self._snapshot_namespace()
-            leaked_keys = [k for k in final_items.keys() if k not in baseline]
-            if not leaked_keys and not scan_errors:
+        leaked_objs: list[LeakedObject] = []
+        final_scan_errors: list[str] = []
+        while True:
+            final_items, final_scan_errors = self._snapshot_namespace()
+            owned_left = [
+                obj for obj in sorted(final_items.values(), key=lambda x: (x.kind, x.name))
+                if is_sandbox_object_owned_by_run(obj, release_name=release_name, baseline=baseline)
+            ]
+            leaked_objs = [
+                LeakedObject(
+                    kind=obj.kind,
+                    name=obj.name,
+                    namespace=obj.namespace,
+                    scope="namespaced",
+                    reason=f"leftover owned resource created during sandbox probe for {release_name}",
+                )
+                for obj in owned_left
+            ]
+            if (not leaked_objs and not final_scan_errors) or time.monotonic() >= deadline:
                 break
             time.sleep(2.0)
-        stages.append("post-teardown-leak-audit")
-
-        leaked_objs: list[LeakedObject] = []
-        for key, obj in sorted(final_items.items()):
-            if key not in baseline:
-                leaked_objs.append(
-                    LeakedObject(
-                        kind=obj.kind,
-                        name=obj.name,
-                        namespace=obj.namespace,
-                        scope="namespaced",
-                        reason=f"leftover resource created during sandbox probe for {release_name}",
-                    )
-                )
+        scan_errors.extend(final_scan_errors)
+        stages.append("post-teardown-owned-leak-audit")
 
         elapsed_ms = int((time.monotonic_ns() - td_start) // 1_000_000)
-        ok = len(leaked_objs) == 0 and len(scan_errors) == 0
         return TeardownAuditResult(
-            ok=ok,
+            ok=len(leaked_objs) == 0 and len(scan_errors) == 0,
             pr_number=pr_number,
             streams=(stream_name,),
             stages_completed=tuple(stages),
@@ -3400,7 +2503,7 @@ class NamespaceSandboxExecutor:
         include_u21: bool = True,
         pr_number: int = 10,
     ) -> tuple[list[ProbeResult], TeardownAuditResult, tuple[str, ...]]:
-        """Executes sandbox-feasible early probes live and cleans up unconditionally."""
+        """Executes sandbox-feasible early probes live against rendered repo charts and cleans up unconditionally."""
         fact_filter = set(selected_facts) if selected_facts is not None else None
         suffix = uuid.uuid4().hex[:6]
         stream_name = f"ws2b-{suffix}"
@@ -3422,46 +2525,43 @@ class NamespaceSandboxExecutor:
                 elapsed_ms=0,
             )
             return (
-                [
-                    ProbeResult(
-                        fact_id="U1",
-                        status="FAIL",
-                        elapsed_ms=0,
-                        stream_names=(stream_name,),
-                        failure_code="U1_NOT_READY",
-                        detail=f"failed to snapshot sandbox namespace {self.namespace}: {'; '.join(baseline_errors)}",
-                    )
-                ],
+                [_fail("U1", "U1_NOT_READY", f"baseline snapshot failed: {'; '.join(baseline_errors)}", elapsed_ms=0, stream_names=(stream_name,))],
                 td,
                 (stream_name,),
             )
 
         results_by_id: dict[str, ProbeResult] = {}
-        pf_proc: subprocess.Popen[str] | None = None
+        pf_proc: Any = None
         psa_warnings: list[str] = []
         cp_pod_json: dict[str, Any] = {}
         access_kc_yaml: str | None = None
-        coredns_kc_yaml: str | None = None
         rewrite_hosts_init_container: Mapping[str, Any] | None = None
-
-        values_awake = build_sandbox_vcluster_values(
-            release_name=release_name,
-            stream_name=stream_name,
-            namespace=self.namespace,
-            replicas=1,
-            ring_defaults=self.ring_defaults,
-            enable_rewrite_hosts=self.test_rewrite_hosts,
-        )
-        values_sleep = build_sandbox_vcluster_values(
-            release_name=release_name,
-            stream_name=stream_name,
-            namespace=self.namespace,
-            replicas=0,
-            ring_defaults=self.ring_defaults,
-            enable_rewrite_hosts=self.test_rewrite_hosts,
-        )
+        runtime_error: str | None = None
 
         try:
+            raw_chart_values, values_awake = render_sandbox_vcluster_values(
+                stream_name=stream_name,
+                namespace=self.namespace,
+                lifecycle="active",
+                ring_defaults=self.ring_defaults,
+                enable_rewrite_hosts=self.test_rewrite_hosts,
+                runner=self.runner,
+            )
+            _, values_sleep = render_sandbox_vcluster_values(
+                stream_name=stream_name,
+                namespace=self.namespace,
+                lifecycle="sleeping",
+                ring_defaults=self.ring_defaults,
+                enable_rewrite_hosts=self.test_rewrite_hosts,
+                runner=self.runner,
+            )
+            coredns_pod, coredns_svc = render_sandbox_boundary_coredns(
+                stream_name=stream_name,
+                namespace=self.namespace,
+                ring_defaults=self.ring_defaults,
+                runner=self.runner,
+            )
+
             with tempfile.TemporaryDirectory(prefix="ws2b-sandbox-") as tmpdir:
                 tmp = Path(tmpdir)
                 awake_file = tmp / "values-awake.yaml"
@@ -3469,11 +2569,8 @@ class NamespaceSandboxExecutor:
                 awake_file.write_text(yaml.safe_dump(values_awake, sort_keys=False), encoding="utf-8")
                 sleep_file.write_text(yaml.safe_dump(values_sleep, sort_keys=False), encoding="utf-8")
 
-                # --- U1: Boot pinned OSS vCluster ---
+                # --- U1: Boot pinned OSS vCluster using real rendered charts/vcluster-values ---
                 u1_start = time.monotonic_ns()
-                ver_res = self.runner(self._vcluster_base() + ["--version"], 20)
-                cli_version = ver_res.stdout.strip() or pinned_chart_ver
-
                 create_res = self.runner(
                     self._vcluster_base()
                     + [
@@ -3503,19 +2600,21 @@ class NamespaceSandboxExecutor:
                     pod_obj, cp_ready, _ = self._wait_for_pod_ready(cp_pod_name, self.timeout_seconds)
                     if pod_obj is not None:
                         cp_pod_json = pod_obj
+                    # Fetch full boot logs (capped at 1 MiB) so early licence errors are never missed.
                     logs_res = self.runner(
-                        self._kubectl_base() + ["logs", cp_pod_name, "-n", self.namespace, "--tail=200"],
+                        self._kubectl_base() + ["logs", cp_pod_name, "-n", self.namespace, "--limit-bytes=1048576"],
                         30,
                     )
                     cp_logs = logs_res.stdout + "\n" + logs_res.stderr
                 else:
                     cp_logs = create_res.stderr + "\n" + create_res.stdout
 
+                deployed_ver = _extract_vcluster_version_from_pod(cp_pod_json)
                 u1_elapsed = int((time.monotonic_ns() - u1_start) // 1_000_000)
                 results_by_id["U1"] = evaluate_u1(
                     U1Observation(
-                        vcluster_version=cli_version,
-                        values=values_awake,
+                        vcluster_version=deployed_ver,
+                        values=raw_chart_values,
                         control_plane_pod=cp_pod_json,
                         ready=cp_ready,
                         boot_elapsed_ms=u1_elapsed,
@@ -3530,7 +2629,6 @@ class NamespaceSandboxExecutor:
                 )
 
                 if cp_ready:
-                    # Start port-forward for U6, U4, U3.
                     pf_proc, local_port = self._start_port_forward(release_name)
                     sni_host = f"{release_name}.{self.namespace}.svc"
 
@@ -3545,40 +2643,30 @@ class NamespaceSandboxExecutor:
                     dns_can_create_pods = True
                     dns_can_get_secrets = True
                     dns_bound_role: str | None = None
+                    u6_error = ""
                     access_kc_file = tmp / "access.kubeconfig"
                     coredns_kc_file = tmp / "coredns.kubeconfig"
 
-                    u6_error = ""
                     if access_kc_yaml:
                         access_kc_file.write_text(
-                            _rewrite_kubeconfig_for_port_forward(
-                                access_kc_yaml, local_port=local_port, tls_server_name=sni_host
-                            ),
+                            _rewrite_kubeconfig_for_port_forward(access_kc_yaml, local_port=local_port, tls_server_name=sni_host),
                             encoding="utf-8",
                         )
                         access_kc_file.chmod(0o600)
-                        ns_res = self.runner(
-                            ["kubectl", "--kubeconfig", str(access_kc_file), "get", "namespaces", "-o", "json"],
-                            30,
-                        )
+                        ns_res = self.runner(["kubectl", "--kubeconfig", str(access_kc_file), "get", "namespaces", "-o", "json"], 30)
                         access_can_list_ns = ns_res.returncode == 0
                         if not access_can_list_ns:
                             u6_error = (ns_res.stderr or ns_res.stdout).strip()[:300]
-                        crb_res = self.runner(
-                            ["kubectl", "--kubeconfig", str(access_kc_file), "get", "clusterrolebindings", "-o", "json"],
-                            30,
-                        )
+                        crb_res = self.runner(["kubectl", "--kubeconfig", str(access_kc_file), "get", "clusterrolebindings", "-o", "json"], 30)
                         if crb_res.returncode == 0:
                             try:
-                                crb_list = json.loads(crb_res.stdout).get("items") or []
-                                for crb in crb_list:
-                                    subjects = crb.get("subjects") or []
+                                for crb in json.loads(crb_res.stdout).get("items") or []:
                                     if any(
-                                        s.get("kind") == "ServiceAccount"
+                                        isinstance(s, Mapping)
+                                        and s.get("kind") == "ServiceAccount"
                                         and s.get("name") == "coredns"
                                         and s.get("namespace") == "kube-system"
-                                        for s in subjects
-                                        if isinstance(s, Mapping)
+                                        for s in (crb.get("subjects") or [])
                                     ):
                                         dns_bound_role = str((crb.get("roleRef") or {}).get("name", ""))
                                         break
@@ -3587,36 +2675,33 @@ class NamespaceSandboxExecutor:
 
                     if coredns_kc_yaml:
                         coredns_kc_file.write_text(
-                            _rewrite_kubeconfig_for_port_forward(
-                                coredns_kc_yaml, local_port=local_port, tls_server_name=sni_host
-                            ),
+                            _rewrite_kubeconfig_for_port_forward(coredns_kc_yaml, local_port=local_port, tls_server_name=sni_host),
                             encoding="utf-8",
                         )
                         coredns_kc_file.chmod(0o600)
 
-                        def _can_i(verb: str, resource: str) -> tuple[bool, str]:
+                        def _can_i(verb: str, resource: str) -> tuple[bool | None, str]:
                             r = self.runner(
-                                [
-                                    "kubectl",
-                                    "--kubeconfig",
-                                    str(coredns_kc_file),
-                                    "auth",
-                                    "can-i",
-                                    verb,
-                                    resource,
-                                    "--all-namespaces",
-                                ],
+                                ["kubectl", "--kubeconfig", str(coredns_kc_file), "auth", "can-i", verb, resource, "--all-namespaces"],
                                 20,
                             )
                             lines = [ln.strip().lower() for ln in r.stdout.splitlines() if ln.strip()]
-                            ok = bool(lines) and lines[-1] == "yes"
+                            ans = lines[-1] if lines else ""
                             diag = f"{verb} {resource}: rc={r.returncode} out={r.stdout.strip()!r} err={r.stderr.strip()[:120]!r}"
-                            return ok, diag
+                            if ans == "yes" and r.returncode == 0:
+                                return True, diag
+                            if ans == "no":
+                                return False, diag
+                            return None, diag
 
-                        dns_can_list_svc, d1 = _can_i("list", "services")
-                        dns_can_list_ep, d2 = _can_i("list", "endpoints")
-                        dns_can_create_pods, _ = _can_i("create", "pods")
-                        dns_can_get_secrets, _ = _can_i("get", "secrets")
+                        svc_ans, d1 = _can_i("list", "services")
+                        ep_ans, d2 = _can_i("list", "endpoints")
+                        pod_ans, _ = _can_i("create", "pods")
+                        sec_ans, _ = _can_i("get", "secrets")
+                        dns_can_list_svc = svc_ans is True
+                        dns_can_list_ep = ep_ans is True
+                        dns_can_create_pods = pod_ans is not False
+                        dns_can_get_secrets = sec_ans is not False
                         if not (dns_can_list_svc and dns_can_list_ep) and not u6_error:
                             u6_error = f"{d1}; {d2}; boundRole={dns_bound_role!r}"
 
@@ -3641,43 +2726,37 @@ class NamespaceSandboxExecutor:
                     )
 
                     # --- U4: /openid/v1/jwks public keys only ---
-                    u4_start = time.monotonic_ns()
-                    accept_hdr = "application/jwk-set+json, application/json;q=0.9"
-                    jwks_status = 0
-                    jwks_payload: Mapping[str, Any] | None = None
-                    u4_error = ""
-                    if access_kc_yaml:
-                        try:
-                            http_resp = https_get_over_kubeconfig(
-                                kubeconfig_yaml=access_kc_yaml,
-                                local_port=local_port,
-                                server_hostname=sni_host,
-                                path="/openid/v1/jwks",
-                                headers={"Accept": accept_hdr},
+                    if _want(fact_filter, "U4"):
+                        u4_start = time.monotonic_ns()
+                        accept_hdr = "application/jwk-set+json, application/json;q=0.9"
+                        jwks_status = 0
+                        jwks_payload: Mapping[str, Any] | None = None
+                        u4_error = ""
+                        if access_kc_yaml:
+                            try:
+                                http_resp = self._https_getter(
+                                    access_kc_yaml, local_port, sni_host, "/openid/v1/jwks", {"Accept": accept_hdr}
+                                )
+                                jwks_status = http_resp.status
+                                if http_resp.status == 200:
+                                    parsed = json.loads(http_resp.body)
+                                    if isinstance(parsed, Mapping):
+                                        jwks_payload = parsed
+                                else:
+                                    u4_error = http_resp.body.strip()[:200]
+                            except Exception as exc:  # noqa: BLE001
+                                u4_error = f"{type(exc).__name__}: {exc}"
+                        results_by_id["U4"] = evaluate_u4(
+                            U4Observation(
+                                http_status=jwks_status,
+                                accept_header_sent=accept_hdr,
+                                jwks_payload=jwks_payload,
+                                read_signing_key_secret=False,
+                                elapsed_ms=int((time.monotonic_ns() - u4_start) // 1_000_000),
+                                stream_name=stream_name,
+                                error_detail=u4_error,
                             )
-                            jwks_status = http_resp.status
-                            if http_resp.status == 200:
-                                parsed_jwks = json.loads(http_resp.body)
-                                if isinstance(parsed_jwks, Mapping):
-                                    jwks_payload = parsed_jwks
-                            else:
-                                u4_error = http_resp.body.strip()[:200]
-                        except Exception as exc:  # noqa: BLE001
-                            jwks_status = 0
-                            jwks_payload = None
-                            u4_error = f"{type(exc).__name__}: {exc}"
-                    u4_elapsed = int((time.monotonic_ns() - u4_start) // 1_000_000)
-                    results_by_id["U4"] = evaluate_u4(
-                        U4Observation(
-                            http_status=jwks_status,
-                            accept_header_sent=accept_hdr,
-                            jwks_payload=jwks_payload,
-                            read_signing_key_secret=False,
-                            elapsed_ms=u4_elapsed,
-                            stream_name=stream_name,
-                            error_detail=u4_error,
                         )
-                    )
 
                     # --- U3: Synced pod labels & tenant admin anti-spoofing ---
                     if _want(fact_filter, "U3") or (_want(fact_filter, "U7") and self.test_rewrite_hosts):
@@ -3685,22 +2764,9 @@ class NamespaceSandboxExecutor:
                         synced_normal_host_pod: dict[str, Any] = {}
                         tampered_host_labels: dict[str, str] = {}
                         if access_kc_yaml and access_can_list_ns:
-                            # With controlPlane.coredns.enabled=false, vCluster's pod syncer looks up
-                            # kube-dns-x-kube-system-x-<release> in the host namespace for pod DNS IP.
                             dns_svc_file = tmp / "coredns-svc.yaml"
-                            dns_svc_file.write_text(
-                                yaml.safe_dump(
-                                    build_sandbox_coredns_service(
-                                        release_name=release_name, namespace=self.namespace
-                                    ),
-                                    sort_keys=False,
-                                ),
-                                encoding="utf-8",
-                            )
-                            self.runner(
-                                self._kubectl_base() + ["apply", "-n", self.namespace, "-f", str(dns_svc_file)],
-                                30,
-                            )
+                            dns_svc_file.write_text(yaml.safe_dump(coredns_svc, sort_keys=False), encoding="utf-8")
+                            self.runner(self._kubectl_base() + ["apply", "-n", self.namespace, "-f", str(dns_svc_file)], 30)
 
                             normal_pod_file = tmp / "u3-normal.yaml"
                             spoof_pod_file = tmp / "u3-spoof.yaml"
@@ -3721,14 +2787,8 @@ class NamespaceSandboxExecutor:
                                 ),
                                 encoding="utf-8",
                             )
-                            self.runner(
-                                ["kubectl", "--kubeconfig", str(access_kc_file), "apply", "-f", str(normal_pod_file)],
-                                30,
-                            )
-                            self.runner(
-                                ["kubectl", "--kubeconfig", str(access_kc_file), "apply", "-f", str(spoof_pod_file)],
-                                30,
-                            )
+                            self.runner(["kubectl", "--kubeconfig", str(access_kc_file), "apply", "-f", str(normal_pod_file)], 30)
+                            self.runner(["kubectl", "--kubeconfig", str(access_kc_file), "apply", "-f", str(spoof_pod_file)], 30)
 
                             normal_host_name = f"u3-normal-x-default-x-{release_name}"
                             spoof_host_name = f"u3-spoof-x-default-x-{release_name}"
@@ -3741,7 +2801,6 @@ class NamespaceSandboxExecutor:
                                     break
                                 time.sleep(1.5)
 
-                            # Attempt post-creation label tampering as virtual admin.
                             self.runner(
                                 [
                                     "kubectl",
@@ -3761,20 +2820,16 @@ class NamespaceSandboxExecutor:
                             time.sleep(2.5)
                             s_pod_after, _ = self._get_json("get", "pod", spoof_host_name, "-n", self.namespace)
                             if s_pod_after is not None:
-                                raw_lbls = (s_pod_after.get("metadata") or {}).get("labels") or {}
-                                tampered_host_labels = {str(k): str(v) for k, v in raw_lbls.items()}
+                                tampered_host_labels = {
+                                    str(k): str(v) for k, v in ((s_pod_after.get("metadata") or {}).get("labels") or {}).items()
+                                }
 
-                            # Inspect rewriteHosts initContainer injected onto synced pod if enabled
-                            # (virtual u3-normal declares no initContainers, so any initContainer on the
-                            # synced host pod was injected by vCluster rewriteHosts).
                             if self.test_rewrite_hosts and synced_normal_host_pod:
-                                synced_inits = (synced_normal_host_pod.get("spec") or {}).get("initContainers") or []
-                                for ic in synced_inits:
+                                for ic in (synced_normal_host_pod.get("spec") or {}).get("initContainers") or []:
                                     if isinstance(ic, Mapping):
                                         rewrite_hosts_init_container = ic
                                         break
 
-                            # Clean up virtual workload pods before sleep/wake test.
                             self.runner(
                                 [
                                     "kubectl",
@@ -3794,7 +2849,6 @@ class NamespaceSandboxExecutor:
                             self._wait_for_pod_absent(normal_host_name, 30)
                             self._wait_for_pod_absent(spoof_host_name, 30)
 
-                        u3_elapsed = int((time.monotonic_ns() - u3_start) // 1_000_000)
                         results_by_id["U3"] = evaluate_u3(
                             U3Observation(
                                 release_name=release_name,
@@ -3805,28 +2859,21 @@ class NamespaceSandboxExecutor:
                                 spoof_attempt_virtual_namespace="default",
                                 stream_name=stream_name,
                             ),
-                            elapsed_ms=u3_elapsed,
+                            elapsed_ms=int((time.monotonic_ns() - u3_start) // 1_000_000),
                         )
 
-                    # --- U7: Restricted PSS audit on live control plane + server-side dry-run CoreDNS ---
+                    # --- U7: Restricted PSS audit on live control plane + rendered charts/boundary CoreDNS ---
                     if _want(fact_filter, "U7"):
                         u7_start = time.monotonic_ns()
-                        coredns_pod = build_sandbox_coredns_probe_pod(
-                            release_name=release_name,
-                            namespace=self.namespace,
-                            ring_defaults=self.ring_defaults,
-                        )
                         coredns_file = tmp / "coredns-u7-dryrun.yaml"
                         coredns_file.write_text(yaml.safe_dump(coredns_pod, sort_keys=False), encoding="utf-8")
                         dry_res = self.runner(
-                            self._kubectl_base()
-                            + ["apply", "--dry-run=server", "-n", self.namespace, "-f", str(coredns_file)],
+                            self._kubectl_base() + ["apply", "--dry-run=server", "-n", self.namespace, "-f", str(coredns_file)],
                             30,
                         )
                         for line in (dry_res.stderr + "\n" + dry_res.stdout).splitlines():
                             if "podsecurity" in line.lower() and "warning" in line.lower():
                                 psa_warnings.append(line.strip())
-                        u7_elapsed = int((time.monotonic_ns() - u7_start) // 1_000_000)
                         results_by_id["U7"] = evaluate_u7(
                             U7Observation(
                                 control_plane_pod=cp_pod_json,
@@ -3834,17 +2881,33 @@ class NamespaceSandboxExecutor:
                                 rewrite_hosts_enabled=self.test_rewrite_hosts,
                                 rewrite_hosts_init_container=rewrite_hosts_init_container,
                                 api_server_psa_warnings=tuple(psa_warnings),
-                                elapsed_ms=u7_elapsed,
+                                elapsed_ms=int((time.monotonic_ns() - u7_start) // 1_000_000),
                                 stream_name=stream_name,
                             )
                         )
 
-                    # Stop port-forward before U2 sleep/wake.
-                    self._stop_port_forward(pf_proc)
-                    pf_proc = None
-
-                    # --- U2: Sleep (replicas=0) & Wake (replicas=1) ---
+                    # --- U2: Sleep (replicas=0), PVC preservation, wake (replicas=1), and virtual state survival (M5) ---
                     if _want(fact_filter, "U2"):
+                        sentinel_val = f"u2-sentinel-{suffix}"
+                        if access_kc_yaml and access_can_list_ns:
+                            self.runner(
+                                [
+                                    "kubectl",
+                                    "--kubeconfig",
+                                    str(access_kc_file),
+                                    "create",
+                                    "configmap",
+                                    "u2-state-sentinel",
+                                    "-n",
+                                    "default",
+                                    f"--from-literal=sentinel={sentinel_val}",
+                                ],
+                                20,
+                            )
+
+                        self._stop_port_forward(pf_proc)
+                        pf_proc = None
+
                         sleep_start = time.monotonic_ns()
                         down_res = self.runner(
                             self._vcluster_base()
@@ -3869,7 +2932,7 @@ class NamespaceSandboxExecutor:
                         scale_down_ok = down_res.returncode == 0
                         sleep_spec_replicas = -1
                         sleep_ready_pods = -1
-                        pvc_preserved = False
+                        pvc_bound_sleep = False
                         if scale_down_ok:
                             pod_gone = self._wait_for_pod_absent(cp_pod_name, 90)
                             sts_obj, _ = self._get_json("get", "statefulset", release_name, "-n", self.namespace)
@@ -3879,9 +2942,7 @@ class NamespaceSandboxExecutor:
                             if not pod_gone and sleep_ready_pods == 0:
                                 sleep_ready_pods = 1
                             pvc_obj, _ = self._get_json("get", "pvc", f"data-{cp_pod_name}", "-n", self.namespace)
-                            pvc_preserved = (
-                                pvc_obj is not None and (pvc_obj.get("status") or {}).get("phase") == "Bound"
-                            )
+                            pvc_bound_sleep = pvc_obj is not None and (pvc_obj.get("status") or {}).get("phase") == "Bound"
                         sleep_elapsed_ms = int((time.monotonic_ns() - sleep_start) // 1_000_000)
 
                         wake_start = time.monotonic_ns()
@@ -3908,24 +2969,38 @@ class NamespaceSandboxExecutor:
                         scale_up_ok = up_res.returncode == 0
                         woken_ready_pods = 0
                         api_reachable_after_wake = False
+                        pvc_bound_wake = False
+                        state_survived = False
                         if scale_up_ok:
                             _, woken_ok, _ = self._wait_for_pod_ready(cp_pod_name, self.timeout_seconds)
                             if woken_ok:
                                 sts_after, _ = self._get_json("get", "statefulset", release_name, "-n", self.namespace)
                                 woken_ready_pods = int((sts_after or {}).get("status", {}).get("readyReplicas") or 0)
+                                pvc_after, _ = self._get_json("get", "pvc", f"data-{cp_pod_name}", "-n", self.namespace)
+                                pvc_bound_wake = pvc_after is not None and (pvc_after.get("status") or {}).get("phase") == "Bound"
                                 if access_kc_yaml:
                                     try:
                                         pf_proc, wake_port = self._start_port_forward(release_name)
-                                        resp = https_get_over_kubeconfig(
-                                            kubeconfig_yaml=access_kc_yaml,
-                                            local_port=wake_port,
-                                            server_hostname=sni_host,
-                                            path="/readyz",
-                                            headers={"Accept": "text/plain"},
+                                        resp = self._https_getter(
+                                            access_kc_yaml, wake_port, sni_host, "/readyz", {"Accept": "text/plain"}
                                         )
                                         api_reachable_after_wake = resp.status == 200
+                                        wake_kc_file = tmp / "wake-access.kubeconfig"
+                                        wake_kc_file.write_text(
+                                            _rewrite_kubeconfig_for_port_forward(access_kc_yaml, local_port=wake_port, tls_server_name=sni_host),
+                                            encoding="utf-8",
+                                        )
+                                        wake_kc_file.chmod(0o600)
+                                        cm_res = self.runner(
+                                            ["kubectl", "--kubeconfig", str(wake_kc_file), "get", "configmap", "u2-state-sentinel", "-n", "default", "-o", "json"],
+                                            20,
+                                        )
+                                        if cm_res.returncode == 0:
+                                            cm_obj = json.loads(cm_res.stdout)
+                                            state_survived = (cm_obj.get("data") or {}).get("sentinel") == sentinel_val
                                     except Exception:  # noqa: BLE001
                                         api_reachable_after_wake = False
+                                        state_survived = False
                                     finally:
                                         self._stop_port_forward(pf_proc)
                                         pf_proc = None
@@ -3941,12 +3016,12 @@ class NamespaceSandboxExecutor:
                                 woken_ready_pods=woken_ready_pods,
                                 virtual_api_reachable_after_wake=api_reachable_after_wake,
                                 wake_elapsed_ms=wake_elapsed_ms,
-                                pvc_preserved=pvc_preserved,
+                                pvc_preserved=pvc_bound_sleep and pvc_bound_wake,
+                                state_survived_wake=state_survived,
                                 stream_name=stream_name,
                             )
                         )
                 else:
-                    # U1 failed to boot; mark dependent live sandbox checks FAIL cleanly.
                     for dep_id, code in (
                         ("U2", "U2_SCALE_ZERO_REJECTED"),
                         ("U3", "U3_MISSING_OR_WRONG_MARKER_LABEL"),
@@ -3954,14 +3029,16 @@ class NamespaceSandboxExecutor:
                         ("U6", "U6_SECRET_MISSING_OR_INVALID"),
                         ("U7", "U7_CONTROL_PLANE_PSS_VIOLATION"),
                     ):
-                        results_by_id[dep_id] = ProbeResult(
-                            fact_id=dep_id,
-                            status="FAIL",
+                        results_by_id[dep_id] = _fail(
+                            dep_id,
+                            code,
+                            f"dependent check failed because U1 control plane failed to start: {results_by_id['U1'].detail}",
                             elapsed_ms=0,
                             stream_names=(stream_name,),
-                            failure_code=code,
-                            detail=f"skipped live check because U1 control plane failed to start: {results_by_id['U1'].detail}",
                         )
+        except Exception as exc:  # noqa: BLE001
+            # M2: Capture unexpected live runtime errors (e.g. port-forward failure) without losing report/teardown.
+            runtime_error = f"{type(exc).__name__}: {exc}"
         finally:
             self._stop_port_forward(pf_proc)
             teardown_audit = self._cleanup_sandbox(
@@ -3971,27 +3048,36 @@ class NamespaceSandboxExecutor:
                 baseline=baseline,
             )
 
-        # Build complete ordered fact list across all early-probe specs.
         ordered_results: list[ProbeResult] = []
         for spec in EARLY_PROBE_SPECS:
-            if fact_filter is not None and spec.fact_id not in fact_filter:
+            fid = spec.fact_id
+            if fact_filter is not None and fid not in fact_filter:
                 continue
-            if spec.fact_id == "U21":
-                if not include_u21:
-                    continue
+            if fid == "U21":
+                if include_u21:
+                    ordered_results.append(
+                        run_u21_optional_hook(
+                            profile=ProbeProfile.NAMESPACE_SANDBOX,
+                            dry_run=False,
+                            context={"namespace": self.namespace, "stream_name": stream_name},
+                        )
+                    )
+            elif fid in results_by_id:
+                ordered_results.append(results_by_id[fid])
+            elif spec.scope == ProbeScope.NAMESPACE_SANDBOX:
                 ordered_results.append(
-                    run_u21_optional_hook(
-                        profile=ProbeProfile.NAMESPACE_SANDBOX,
-                        dry_run=False,
-                        context={"namespace": self.namespace, "stream_name": stream_name},
+                    _fail(
+                        fid,
+                        f"{fid}_NOT_MEASURED",
+                        f"sandbox probe aborted before measuring {fid}: {runtime_error or 'stage did not run'}",
+                        elapsed_ms=0,
+                        stream_names=(stream_name,),
                     )
                 )
-            elif spec.fact_id in results_by_id:
-                ordered_results.append(results_by_id[spec.fact_id])
             else:
                 ordered_results.append(
                     ProbeResult(
-                        fact_id=spec.fact_id,
+                        fact_id=fid,
                         status="SKIPPED",
                         elapsed_ms=0,
                         stream_names=(stream_name,),
@@ -4007,19 +3093,14 @@ class NamespaceSandboxExecutor:
 # ---------------------------------------------------------------------------
 
 
-def _extract_cert_info(cert: Mapping[str, Any] | None) -> tuple[tuple[str, ...], str]:
+def _extract_cert_sans(cert: Mapping[str, Any] | None) -> tuple[str, ...]:
     if not isinstance(cert, Mapping):
-        return (), ""
-    sans: list[str] = []
-    for entry in cert.get("subjectAltName") or ():
-        if isinstance(entry, tuple) and len(entry) == 2 and entry[0] == "DNS":
-            sans.append(str(entry[1]))
-    issuer_cn = ""
-    for rdn in cert.get("issuer") or ():
-        for pair in rdn:
-            if isinstance(pair, tuple) and len(pair) == 2 and pair[0] == "commonName":
-                issuer_cn = str(pair[1])
-    return tuple(sans), issuer_cn
+        return ()
+    return tuple(
+        str(entry[1])
+        for entry in (cert.get("subjectAltName") or ())
+        if isinstance(entry, tuple) and len(entry) == 2 and entry[0] == "DNS"
+    )
 
 
 def default_http_requester(
@@ -4027,35 +3108,37 @@ def default_http_requester(
     url: str,
     headers: Mapping[str, str],
     body: str | None = None,
+    ca_pem: str | None = None,
 ) -> HttpResponse:
-    """Executes an HTTPS probe request using strict system TLS verification and peer cert capture."""
-    from urllib.parse import urlsplit
-
+    """Executes an HTTPS probe request using explicit CA PEM when provided (or system trust store)."""
     parsed = urlsplit(url)
-    scheme = parsed.scheme.lower()
-    if scheme != "https" or not parsed.hostname:
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
         return HttpResponse(status=0, headers={}, body=f"unsupported probe URL: {url!r}")
     port = parsed.port or 443
     path = parsed.path or "/"
     if parsed.query:
         path = f"{path}?{parsed.query}"
 
-    ctx = ssl.create_default_context()
+    if ca_pem is not None:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = True
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        ctx.load_verify_locations(cadata=ca_pem)
+    else:
+        ctx = ssl.create_default_context()
+
     conn = http.client.HTTPSConnection(parsed.hostname, port, timeout=20, context=ctx)
     try:
         conn.connect()
         peer_cert = conn.sock.getpeercert() if isinstance(conn.sock, ssl.SSLSocket) else None
-        sans, issuer_cn = _extract_cert_info(peer_cert)
+        sans = _extract_cert_sans(peer_cert)
         conn.request(method.upper(), path, body=body, headers=dict(headers))
         resp = conn.getresponse()
-        resp_body = resp.read().decode("utf-8", errors="replace")
-        resp_headers = {k.lower(): v for k, v in resp.getheaders()}
         return HttpResponse(
             status=int(resp.status),
-            headers=resp_headers,
-            body=resp_body,
+            headers={k.lower(): v for k, v in resp.getheaders()},
+            body=resp.read().decode("utf-8", errors="replace"),
             peer_cert_sans=sans,
-            peer_cert_issuer_cn=issuer_cn,
         )
     except OSError as exc:
         return HttpResponse(status=0, headers={}, body=str(exc))
@@ -4063,40 +3146,118 @@ def default_http_requester(
         conn.close()
 
 
-class DevHostExecutor:
-    """Executes full early-probe suite (U1-U11, U19-U24) against an approved standing dev host.
+def _is_default_deny_all_policy(np: Mapping[str, Any]) -> bool:
+    """Checks structural default-deny Ingress+Egress NetworkPolicy selecting all pods (B3)."""
+    spec = np.get("spec")
+    if not isinstance(spec, Mapping):
+        return False
+    pod_sel = spec.get("podSelector")
+    if not isinstance(pod_sel, Mapping) or len(pod_sel) != 0:
+        return False
+    policy_types = set(spec.get("policyTypes") or [])
+    return {"Ingress", "Egress"}.issubset(policy_types) and not spec.get("ingress") and not spec.get("egress")
 
-    Must ONLY be invoked after explicit owner approval (`--confirm-dev-host`).
-    """
+
+def _selector_matches_labels(selector: Mapping[str, Any] | None, labels: Mapping[str, str]) -> bool:
+    if not selector:
+        return True
+    for k, v in (selector.get("matchLabels") or {}).items():
+        if labels.get(str(k)) != str(v):
+            return False
+    for expr in selector.get("matchExpressions") or []:
+        if not isinstance(expr, Mapping):
+            continue
+        key = str(expr.get("key", ""))
+        op = str(expr.get("operator", ""))
+        vals = set(str(x) for x in (expr.get("values") or []))
+        if op == "In" and labels.get(key) not in vals:
+            return False
+        if op == "NotIn" and labels.get(key) in vals:
+            return False
+        if op == "Exists" and key not in labels:
+            return False
+        if op == "DoesNotExist" and key in labels:
+            return False
+    return True
+
+
+def _std_netpol_allows_cp_dns(
+    np_items: Sequence[Mapping[str, Any]],
+    *,
+    cp_labels: Mapping[str, str],
+    host_dns_port: int,
+) -> bool:
+    """Checks whether any standard NetworkPolicy grants host DNS egress to the control plane (B3)."""
+    dns_port_tokens = {host_dns_port, str(host_dns_port), "dns", "dns-tcp"}
+    for np in np_items:
+        spec = np.get("spec")
+        if not isinstance(spec, Mapping):
+            continue
+        if not _selector_matches_labels(spec.get("podSelector"), cp_labels):
+            continue
+        for rule in spec.get("egress") or []:
+            if not isinstance(rule, Mapping):
+                continue
+            ports = rule.get("ports")
+            # Empty/omitted ports in a non-empty egress rule permits ALL ports including DNS.
+            if not ports:
+                return True
+            for p in ports:
+                if isinstance(p, Mapping) and p.get("port") in dns_port_tokens:
+                    return True
+    return False
+
+
+def _cnp_has_issuer_dns_match(cnp_items: Sequence[Mapping[str, Any]], issuer_host: str) -> bool:
+    """Structurally verifies a CiliumNetworkPolicy L7 DNS matchName rule matching issuer_host (B3)."""
+    if not issuer_host:
+        return False
+    for cnp in cnp_items:
+        spec = cnp.get("spec")
+        if not isinstance(spec, Mapping):
+            continue
+        for rule in spec.get("egress") or []:
+            if not isinstance(rule, Mapping):
+                continue
+            for tp in rule.get("toPorts") or []:
+                if not isinstance(tp, Mapping):
+                    continue
+                dns_rules = (tp.get("rules") or {}).get("dns") or []
+                for dr in dns_rules:
+                    if isinstance(dr, Mapping) and str(dr.get("matchName", "")).rstrip(".") == issuer_host.rstrip("."):
+                        return True
+    return False
+
+
+class DevHostExecutor:
+    """Executes live dev-host probes against an owner-approved standing dev host."""
 
     def __init__(
         self,
         *,
         installation_doc: Mapping[str, Any],
         stream_name: str,
-        secondary_stream_name: str | None = None,
         kube_context: str | None = None,
         runner: CommandRunner = default_command_runner,
         http_requester: HttpRequester = default_http_requester,
         ring_defaults: Mapping[str, Any] | None = None,
+        external_dns_probe_host: str = DEFAULT_EXTERNAL_DNS_PROBE_HOST,
     ) -> None:
         inst = installation_doc.get("installation")
         if not isinstance(inst, Mapping):
             raise ValueError("installation_doc must contain an 'installation' mapping")
         self.installation = inst
         self.stream_name = stream_name
-        self.secondary_stream_name = secondary_stream_name or f"{stream_name}-peer"
         self.namespace = f"stream-{stream_name}"
         self.release_name = f"vc-{stream_name}"
         self.kube_context = kube_context
         self.runner = runner
         self.http_requester = http_requester
         self.ring_defaults = ring_defaults if ring_defaults is not None else load_ring_defaults()
+        self.external_dns_probe_host = external_dns_probe_host
 
     def _kubectl(self, *args: str, timeout: int = 30) -> CommandResult:
-        cmd = ["kubectl"]
-        if self.kube_context:
-            cmd.extend(["--context", self.kube_context])
+        cmd = ["kubectl", "--context", self.kube_context] if self.kube_context else ["kubectl"]
         cmd.extend(args)
         return self.runner(cmd, timeout)
 
@@ -4110,86 +3271,328 @@ class DevHostExecutor:
             return None
         return data if isinstance(data, dict) else None
 
+    def _exec_probe(self, pod_name: str, sh_cmd: str) -> tuple[bool | None, str]:
+        """Executes an in-pod probe distinguishing exec/tool failures (None) from network pass/block (True/False)."""
+        if not pod_name:
+            return None, "target pod name missing"
+        res = self._kubectl("exec", pod_name, "-n", self.namespace, "--", "sh", "-c", sh_cmd, timeout=15)
+        if res.returncode == 0:
+            return True, res.stdout.strip()
+        # Exit 126/127 or kubectl transport/RBAC errors cannot be interpreted as network blocks (B3).
+        err_lower = res.stderr.lower()
+        if res.returncode in (126, 127) or any(
+            tok in err_lower
+            for tok in ("forbidden", "not found", "unable to upgrade connection", "container not found", "error from server")
+        ):
+            return None, f"exec error rc={res.returncode}: {res.stderr.strip()[:160]}"
+        return False, res.stdout.strip() or res.stderr.strip()
+
+    def probe_u8_live(self) -> ProbeResult:
+        """Verifies host NetworkPolicies, CiliumNetworkPolicy L7 DNS matchName, real host IP blocking, and JWT issuer (B3)."""
+        start_ns = time.monotonic_ns()
+        cni_kind = str((self.installation.get("host") or {}).get("cniPolicyKind", ""))
+        issuer_url = str((self.installation.get("identity") or {}).get("issuer", ""))
+        issuer_host = urlsplit(issuer_url).hostname or ""
+        host_dns_cfg = (self.installation.get("host") or {}).get("dns") or {}
+        host_dns_port = int(host_dns_cfg.get("port", 53))
+        host_dns_ns = str(host_dns_cfg.get("namespace", "kube-system"))
+        api_port = int((self.installation.get("host") or {}).get("apiServerPort") or 443)
+
+        nps = self._kubectl_json("get", "networkpolicies.networking.k8s.io", "-n", self.namespace) or {}
+        np_items = [i for i in (nps.get("items") or []) if isinstance(i, Mapping)]
+        default_deny = any(_is_default_deny_all_policy(np) for np in np_items)
+
+        cp_pod_name = f"{self.release_name}-0"
+        cp_pod_obj = self._kubectl_json("get", "pod", cp_pod_name, "-n", self.namespace) or {}
+        cp_labels = {str(k): str(v) for k, v in ((cp_pod_obj.get("metadata") or {}).get("labels") or {}).items()}
+        if not cp_labels:
+            cp_labels = {"app": "vcluster", "release": self.release_name}
+        std_allows_cp_dns = _std_netpol_allows_cp_dns(np_items, cp_labels=cp_labels, host_dns_port=host_dns_port)
+
+        cnps = self._kubectl_json("get", "ciliumnetworkpolicies.cilium.io", "-n", self.namespace) or {}
+        cnp_items = [i for i in (cnps.get("items") or []) if isinstance(i, Mapping)]
+        cni_dns_present = _cnp_has_issuer_dns_match(cnp_items, issuer_host)
+
+        # Resolve REAL host API server IP and host DNS ClusterIP (never virtual kubernetes.default.svc).
+        host_ep = self._kubectl_json("get", "endpoints", "kubernetes", "-n", "default") or {}
+        host_api_ip = ""
+        for subset in host_ep.get("subsets") or []:
+            addrs = subset.get("addresses") or [] if isinstance(subset, Mapping) else []
+            if addrs and isinstance(addrs[0], Mapping) and addrs[0].get("ip"):
+                host_api_ip = str(addrs[0]["ip"])
+                break
+        host_dns_svcs = self._kubectl_json("get", "services", "-n", host_dns_ns) or {}
+        host_dns_ip = ""
+        for svc in host_dns_svcs.get("items") or []:
+            if isinstance(svc, Mapping) and "dns" in str((svc.get("metadata") or {}).get("name", "")).lower():
+                cip = (svc.get("spec") or {}).get("clusterIP", "")
+                if cip and cip != "None":
+                    host_dns_ip = str(cip)
+                    break
+
+        # Fetch host cluster OIDC issuer for JWT token comparison.
+        host_oidc_res = self._kubectl("get", "--raw", "/.well-known/openid-configuration")
+        host_issuer = ""
+        if host_oidc_res.returncode == 0:
+            try:
+                host_issuer = str(json.loads(host_oidc_res.stdout).get("issuer", ""))
+            except json.JSONDecodeError:
+                host_issuer = ""
+
+        # Resolve live identity pod IPs matching identity.podSelector.
+        id_cfg = self.installation.get("identity") or {}
+        id_svc = str(id_cfg.get("service", ""))
+        id_port = int(id_cfg.get("port", 8443))
+        id_pod_ips: set[str] = set()
+        id_svc_ip = ""
+        if "/" in id_svc:
+            id_ns, id_name = id_svc.split("/", 1)
+            svc_obj = self._kubectl_json("get", "service", id_name, "-n", id_ns) or {}
+            id_svc_ip = str((svc_obj.get("spec") or {}).get("clusterIP", ""))
+            sel = id_cfg.get("podSelector") or {}
+            sel_expr = ",".join(f"{k}={v}" for k, v in sel.items())
+            id_pods = self._kubectl_json("get", "pods", "-n", id_ns, "-l", sel_expr) if sel_expr else None
+            for p in (id_pods or {}).get("items") or []:
+                ip = (p.get("status") or {}).get("podIP") if isinstance(p, Mapping) else None
+                if ip:
+                    id_pod_ips.add(str(ip))
+
+        # Locate live synced workload pod.
+        wl_pods = self._kubectl_json(
+            "get", "pods", "-n", self.namespace, "-l", f"{VCLUSTER_MARKER_LABEL}={self.release_name}"
+        ) or {}
+        synced_items = [p for p in (wl_pods.get("items") or []) if isinstance(p, Mapping)]
+        automount_sa_token: bool | None = (
+            (False if all((p.get("spec") or {}).get("automountServiceAccountToken") is False for p in synced_items) else True)
+            if synced_items
+            else None
+        )
+        workload_pod = str((synced_items[0].get("metadata") or {}).get("name", "")) if synced_items else ""
+
+        exec_errors: list[str] = []
+
+        # Positive exec controls in CP and workload pods ensure tools exist before inferring blocks.
+        cp_ctrl, cp_ctrl_err = self._exec_probe(cp_pod_name, "command -v getent >/dev/null && command -v nc >/dev/null")
+        if cp_ctrl is not True:
+            exec_errors.append(f"control-plane positive exec control failed: {cp_ctrl_err}")
+        wl_ctrl, wl_ctrl_err = self._exec_probe(workload_pod, "command -v nc >/dev/null")
+        if wl_ctrl is not True:
+            exec_errors.append(f"workload positive exec control failed: {wl_ctrl_err}")
+
+        cp_api_ok = False
+        cp_issuer_dns_ok = False
+        cp_id_pods_ok = False
+        cp_ext_dns_blocked = False
+        wl_api_blocked = False
+        wl_dns_blocked = False
+        wl_id_blocked = False
+        wl_has_host_token = True
+
+        if not exec_errors:
+            if not host_api_ip or not host_dns_ip:
+                exec_errors.append(f"missing host endpoint IPs (api={host_api_ip!r}, dns={host_dns_ip!r})")
+            else:
+                r_cp_api, e1 = self._exec_probe(cp_pod_name, f"nc -z -w 2 {shlex.quote(host_api_ip)} {api_port}")
+                r_cp_iss, iss_out = self._exec_probe(cp_pod_name, f"getent hosts {shlex.quote(issuer_host)}")
+                r_cp_ext, e3 = self._exec_probe(cp_pod_name, f"getent hosts {shlex.quote(self.external_dns_probe_host)}")
+                r_wl_api, e4 = self._exec_probe(workload_pod, f"nc -z -w 2 {shlex.quote(host_api_ip)} {api_port}")
+                r_wl_dns, e5 = self._exec_probe(workload_pod, f"nc -z -w 2 {shlex.quote(host_dns_ip)} {host_dns_port}")
+                r_wl_id: tuple[bool | None, str] = (False, "")
+                if id_svc_ip:
+                    r_wl_id = self._exec_probe(workload_pod, f"nc -z -w 2 {shlex.quote(id_svc_ip)} {id_port}")
+                else:
+                    r_wl_id = (None, "identity service IP unavailable")
+
+                for label, val, err_txt in (
+                    ("cp_api", r_cp_api, e1),
+                    ("cp_iss", r_cp_iss, iss_out),
+                    ("cp_ext_dns", r_cp_ext, e3),
+                    ("wl_api", r_wl_api, e4),
+                    ("wl_dns", r_wl_dns, e5),
+                    ("wl_id", r_wl_id[0], r_wl_id[1]),
+                ):
+                    if val is None:
+                        exec_errors.append(f"{label}: {err_txt}")
+
+                cp_api_ok = r_cp_api is True
+                cp_issuer_dns_ok = r_cp_iss is True
+                resolved_ips = {line.split()[0] for line in iss_out.splitlines() if line.split()} if cp_issuer_dns_ok else set()
+                cp_id_pods_ok = bool(resolved_ips) and (bool(resolved_ips & id_pod_ips) or (id_svc_ip in resolved_ips))
+                cp_ext_dns_blocked = r_cp_ext is False
+                wl_api_blocked = r_wl_api is False
+                wl_dns_blocked = r_wl_dns is False
+                wl_id_blocked = r_wl_id[0] is False
+
+                # Decode workload SA token if present and compare iss against host cluster issuer (B3).
+                tok_res = self._kubectl(
+                    "exec", workload_pod, "-n", self.namespace, "--", "sh", "-c",
+                    "cat /var/run/secrets/kubernetes.io/serviceaccount/token 2>/dev/null || true",
+                    timeout=15,
+                )
+                if tok_res.returncode != 0:
+                    exec_errors.append(f"token inspect failed: {tok_res.stderr.strip()[:120]}")
+                else:
+                    raw_tok = tok_res.stdout.strip()
+                    if not raw_tok:
+                        wl_has_host_token = False
+                    else:
+                        claims, jerr = decode_jwt_claims(raw_tok)
+                        if jerr is not None or claims is None:
+                            wl_has_host_token = True
+                        else:
+                            wl_has_host_token = bool(host_issuer) and claims.get("iss") == host_issuer
+
+        return evaluate_u8(
+            U8Observation(
+                cni_policy_kind=cni_kind,
+                default_deny_present=default_deny,
+                cni_dns_policy_present=cni_dns_present,
+                std_netpol_allows_cp_host_dns=std_allows_cp_dns,
+                cp_api_server_egress_ok=cp_api_ok,
+                cp_identity_issuer_dns_ok=cp_issuer_dns_ok,
+                cp_identity_service_matches_pods=cp_id_pods_ok,
+                cp_arbitrary_external_dns_blocked=cp_ext_dns_blocked,
+                workload_host_api_blocked=wl_api_blocked,
+                workload_host_dns_blocked=wl_dns_blocked,
+                workload_identity_service_blocked=wl_id_blocked,
+                synced_pod_automount_sa_token=automount_sa_token,
+                synced_pod_host_sa_token_present=wl_has_host_token,
+                probe_exec_error="; ".join(exec_errors),
+                elapsed_ms=int((time.monotonic_ns() - start_ns) // 1_000_000),
+                stream_name=self.stream_name,
+            )
+        )
+
     def probe_u11_live(self) -> ProbeResult:
-        """Inspects live Argo CD ApplicationSet and generated multi-source Application."""
+        """Inspects matching Argo CD ApplicationSet (installation.yaml + streams/*.yaml Matrix) and generated Application (M3)."""
         start_ns = time.monotonic_ns()
         delivery_ns = str((self.installation.get("delivery") or {}).get("namespace", ""))
         inst_name = str(self.installation.get("name", ""))
-        appset_list = self._kubectl_json("get", "applicationsets.argoproj.io", "-n", delivery_ns)
+        appset_list = self._kubectl_json("get", "applicationsets.argoproj.io", "-n", delivery_ns) or {}
         appset: Mapping[str, Any] = {}
-        if appset_list and isinstance(appset_list.get("items"), list) and appset_list["items"]:
-            appset = appset_list["items"][0]
-        app_obj = (
-            self._kubectl_json("get", "applications.argoproj.io", self.namespace, "-n", delivery_ns)
-            or {}
-        )
-        elapsed_ms = int((time.monotonic_ns() - start_ns) // 1_000_000)
+        for item in appset_list.get("items") or []:
+            if not isinstance(item, Mapping):
+                continue
+            serialized = json.dumps(item.get("spec") or {})
+            if "installation.yaml" in serialized and "streams/*.yaml" in serialized:
+                appset = item
+                break
+        app_obj = self._kubectl_json("get", "applications.argoproj.io", self.namespace, "-n", delivery_ns) or {}
         return evaluate_u11(
             U11Observation(
                 applicationset_manifest=appset,
                 rendered_application=app_obj,
                 expected_stream_name=self.stream_name,
                 expected_installation_name=inst_name,
-                elapsed_ms=elapsed_ms,
+                elapsed_ms=int((time.monotonic_ns() - start_ns) // 1_000_000),
             )
         )
 
     def probe_u20_live(self) -> ProbeResult:
-        """Inspects syncer minimal ClusterRole, denies StorageClass/Node/Secret reads, verifies PVC bind."""
+        """Inspects syncer ClusterRole, impersonates live control-plane SA strictly, and verifies synced virtual PVC bind (H1)."""
         start_ns = time.monotonic_ns()
+        cp_pod = self._kubectl_json("get", "pod", f"{self.release_name}-0", "-n", self.namespace) or {}
+        sa_name = str((cp_pod.get("spec") or {}).get("serviceAccountName", "")).strip()
+        if not sa_name:
+            return _fail(
+                "U20",
+                "U20_SYNCER_OVERPRIVILEGED_ACCESS",
+                f"cannot determine syncer ServiceAccount from pod {self.release_name}-0 in {self.namespace}",
+                elapsed_ms=int((time.monotonic_ns() - start_ns) // 1_000_000),
+                stream_names=(self.stream_name,),
+            )
+
         cr = self._kubectl_json("get", "clusterrole", f"vc-{self.release_name}-x-{self.namespace}")
         if cr is None:
             cr = self._kubectl_json("get", "clusterrole", self.release_name) or {}
 
-        syncer_sa = f"system:serviceaccount:{self.namespace}:{self.release_name}"
+        syncer_sa = f"system:serviceaccount:{self.namespace}:{sa_name}"
 
-        def _can_read(resource: str) -> bool:
+        def _can_read(resource: str) -> bool | None:
             r = self._kubectl("auth", "can-i", "get", resource, "--all-namespaces", "--as", syncer_sa)
             lines = [ln.strip().lower() for ln in r.stdout.splitlines() if ln.strip()]
-            return bool(lines) and lines[-1] == "yes"
+            ans = lines[-1] if lines else ""
+            if ans == "yes" and r.returncode == 0:
+                return True
+            if ans == "no":
+                return False
+            return None
+
+        sc_ans = _can_read("storageclasses.storage.k8s.io")
+        node_ans = _can_read("nodes")
+        sec_ans = _can_read("secrets")
+        if None in (sc_ans, node_ans, sec_ans):
+            return _fail(
+                "U20",
+                "U20_SYNCER_OVERPRIVILEGED_ACCESS",
+                f"kubectl auth can-i --as {syncer_sa} returned non-boolean/error result "
+                f"(storageclasses={sc_ans!r}, nodes={node_ans!r}, secrets={sec_ans!r})",
+                elapsed_ms=int((time.monotonic_ns() - start_ns) // 1_000_000),
+                stream_names=(self.stream_name,),
+            )
 
         sc_name = str((self.installation.get("storage") or {}).get("controlPlaneClass", ""))
         pvc_list = self._kubectl_json("get", "pvc", "-n", self.namespace) or {}
+        # H1: Only accept a SYNCED virtual PVC (carrying vcluster.loft.sh/managed-by), never the CP's own data-* PVC.
         pvc_bound = any(
             isinstance(item, Mapping)
+            and ((item.get("metadata") or {}).get("labels") or {}).get(VCLUSTER_MARKER_LABEL) == self.release_name
             and (item.get("spec") or {}).get("storageClassName") == sc_name
             and (item.get("status") or {}).get("phase") == "Bound"
             for item in (pvc_list.get("items") or [])
         )
-        elapsed_ms = int((time.monotonic_ns() - start_ns) // 1_000_000)
         return evaluate_u20(
             U20Observation(
                 cluster_role=cr,
-                syncer_can_read_storageclasses=_can_read("storageclasses.storage.k8s.io"),
-                syncer_can_read_nodes=_can_read("nodes"),
-                syncer_can_read_secrets_clusterwide=_can_read("secrets"),
+                syncer_can_read_storageclasses=sc_ans is True,
+                syncer_can_read_nodes=node_ans is True,
+                syncer_can_read_secrets_clusterwide=sec_ans is True,
                 pvc_storage_class_name=sc_name,
                 pvc_bound=pvc_bound,
-                elapsed_ms=elapsed_ms,
+                elapsed_ms=int((time.monotonic_ns() - start_ns) // 1_000_000),
                 stream_name=self.stream_name,
             )
         )
 
     def probe_u22_live(self, *, valid_oidc_token: str = "") -> ProbeResult:
-        """Inspects TLSRoute passthrough and verifies OIDC bearer token preservation at entry domain."""
+        """Verifies TLSRoute passthrough against virtual CA and authenticates OIDC bearer via SelfSubjectReview (M1)."""
         start_ns = time.monotonic_ns()
         entry_domain = str((self.installation.get("entry") or {}).get("domain", ""))
         expected_host = f"{self.stream_name}.{entry_domain}"
         route = self._kubectl_json("get", "tlsroutes.gateway.networking.k8s.io", self.release_name, "-n", self.namespace) or {}
-        url = f"https://{expected_host}/version"
+
+        # Extract virtual cluster CA from vc-<name>-access Secret so passthrough TLS verifies cleanly.
+        ca_pem: str | None = None
+        acc_sec = self._kubectl_json("get", "secret", f"{self.release_name}-access", "-n", self.namespace)
+        if acc_sec is not None:
+            raw_b64 = (acc_sec.get("data") or {}).get("config")
+            if isinstance(raw_b64, str) and raw_b64.strip():
+                try:
+                    kc = yaml.safe_load(base64.b64decode(raw_b64).decode("utf-8"))
+                    ca_b64 = kc["clusters"][0]["cluster"]["certificate-authority-data"]
+                    ca_pem = base64.b64decode(ca_b64).decode("utf-8")
+                except Exception:  # noqa: BLE001
+                    ca_pem = None
+
+        ssr_url = f"https://{expected_host}/apis/authentication.k8s.io/v1/selfsubjectreviews"
+        ssr_body = json.dumps({"apiVersion": "authentication.k8s.io/v1", "kind": "SelfSubjectReview"})
+        base_headers = {"Content-Type": "application/json", "Accept": "application/json"}
+
         valid_resp = self.http_requester(
-            "GET",
-            url,
-            {"Authorization": f"Bearer {valid_oidc_token}", "Accept": "application/json"} if valid_oidc_token else {"Accept": "application/json"},
-            None,
+            "POST",
+            ssr_url,
+            {**base_headers, "Authorization": f"Bearer {valid_oidc_token}"} if valid_oidc_token else base_headers,
+            ssr_body,
+            ca_pem,
         )
         invalid_resp = self.http_requester(
-            "GET",
-            url,
-            {"Authorization": "Bearer invalid-probe-token", "Accept": "application/json"},
-            None,
+            "POST",
+            ssr_url,
+            {**base_headers, "Authorization": "Bearer invalid-probe-token"},
+            ssr_body,
+            ca_pem,
         )
-        elapsed_ms = int((time.monotonic_ns() - start_ns) // 1_000_000)
+
         svc_san = f"{self.release_name}.{self.namespace}.svc"
         passthrough_ok = (
             valid_resp.status != 0
@@ -4200,133 +3603,23 @@ class DevHostExecutor:
                 or "kubernetes.default.svc" in valid_resp.peer_cert_sans
             )
         )
+        oidc_authed = False
+        if valid_oidc_token and valid_resp.status in (200, 201):
+            try:
+                ssr_json = json.loads(valid_resp.body)
+                username = str(((ssr_json.get("status") or {}).get("userInfo") or {}).get("username", ""))
+                oidc_authed = bool(username) and username != "system:anonymous"
+            except json.JSONDecodeError:
+                oidc_authed = False
+
         return evaluate_u22(
             U22Observation(
                 expected_hostname=expected_host,
                 tlsroute_manifest=route,
                 tls_passthrough_verified=passthrough_ok,
-                oidc_bearer_token_accepted=valid_resp.status == 200,
+                oidc_bearer_token_accepted=oidc_authed,
                 invalid_oidc_token_rejected=invalid_resp.status in (401, 403),
-                elapsed_ms=elapsed_ms,
-                stream_name=self.stream_name,
-            )
-        )
-
-    def execute_with_observations(
-        self,
-        observations: Mapping[str, Any],
-        *,
-        selected_facts: Sequence[str] | None = None,
-        include_u21: bool = True,
-    ) -> list[ProbeResult]:
-        """Evaluates dev-host observations mapping through the canonical WS2b evaluators."""
-        return evaluate_observations_mapping(
-            observations,
-            selected_facts=selected_facts,
-            include_u21=include_u21,
-            ring_defaults=self.ring_defaults,
-        )
-
-    def probe_u8_live(self) -> ProbeResult:
-        """Inspects NetworkPolicies, CiliumNetworkPolicy L7 DNS rules, and synced pod SA token posture."""
-        start_ns = time.monotonic_ns()
-        cni_kind = str((self.installation.get("host") or {}).get("cniPolicyKind", ""))
-        nps = self._kubectl_json("get", "networkpolicies.networking.k8s.io", "-n", self.namespace) or {}
-        np_items = [i for i in (nps.get("items") or []) if isinstance(i, Mapping)]
-        default_deny = any(
-            (i.get("metadata") or {}).get("name") == "default-deny-all"
-            for i in np_items
-        )
-        host_dns_port = int(((self.installation.get("host") or {}).get("dns") or {}).get("port", 53))
-        std_netpol_allows_cp_dns = False
-        for np in np_items:
-            spec = np.get("spec") or {}
-            pod_sel = (spec.get("podSelector") or {}).get("matchLabels") or {}
-            if pod_sel.get("app") == "vcluster" and pod_sel.get("release") == self.release_name:
-                for rule in spec.get("egress") or []:
-                    for port_entry in (rule.get("ports") or []) if isinstance(rule, Mapping) else []:
-                        if isinstance(port_entry, Mapping) and port_entry.get("port") == host_dns_port:
-                            std_netpol_allows_cp_dns = True
-
-        cnps = self._kubectl_json("get", "ciliumnetworkpolicies.cilium.io", "-n", self.namespace) or {}
-        cnp_items = [i for i in (cnps.get("items") or []) if isinstance(i, Mapping)]
-        cni_dns_present = any(
-            "matchName" in json.dumps(item) and "dns" in json.dumps(item).lower()
-            for item in cnp_items
-        )
-
-        # Inspect live synced workload pods for host SA token suppression.
-        pods = self._kubectl_json(
-            "get", "pods", "-n", self.namespace, "-l", f"{VCLUSTER_MARKER_LABEL}={self.release_name}"
-        ) or {}
-        synced_items = [p for p in (pods.get("items") or []) if isinstance(p, Mapping)]
-        automount_false: bool | None = (
-            all((p.get("spec") or {}).get("automountServiceAccountToken") is False for p in synced_items)
-            if synced_items
-            else None
-        )
-
-        # Execute live egress probes only if both control-plane and a synced workload pod exist.
-        cp_pod = f"{self.release_name}-0"
-        workload_pod = str((synced_items[0].get("metadata") or {}).get("name", "")) if synced_items else ""
-
-        def _exec_ok(pod_name: str, sh_cmd: str) -> bool:
-            if not pod_name:
-                return False
-            res = self._kubectl("exec", pod_name, "-n", self.namespace, "--", "sh", "-c", sh_cmd, timeout=15)
-            return res.returncode == 0
-
-        issuer_host = str((self.installation.get("identity") or {}).get("issuer", ""))
-        issuer_host = issuer_host.split("://", 1)[-1].split("/", 1)[0].split(":", 1)[0]
-        api_port = int((self.installation.get("host") or {}).get("apiServerPort") or 443)
-        cp_api_ok = _exec_ok(
-            cp_pod,
-            f"nc -z -w 2 kubernetes.default.svc {api_port} >/dev/null 2>&1",
-        )
-        cp_issuer_dns_ok = bool(issuer_host) and _exec_ok(
-            cp_pod, f"getent hosts {shlex.quote(issuer_host)} >/dev/null 2>&1"
-        )
-        cp_ext_dns_blocked = bool(cp_pod) and not _exec_ok(
-            cp_pod, "getent hosts unpermitted-probe.example.invalid >/dev/null 2>&1"
-        )
-        wl_api_blocked = bool(workload_pod) and not _exec_ok(
-            workload_pod, f"nc -z -w 2 kubernetes.default.svc {api_port} >/dev/null 2>&1"
-        )
-        wl_dns_blocked = bool(workload_pod) and not _exec_ok(
-            workload_pod, f"nc -z -w 2 kube-dns.kube-system.svc {host_dns_port} >/dev/null 2>&1"
-        )
-        id_svc = str((self.installation.get("identity") or {}).get("service", ""))
-        id_port = int((self.installation.get("identity") or {}).get("port", 8443))
-        id_fqdn = f"{id_svc.split('/')[1]}.{id_svc.split('/')[0]}.svc" if "/" in id_svc else ""
-        wl_id_blocked = bool(workload_pod and id_fqdn) and not _exec_ok(
-            workload_pod, f"nc -z -w 2 {shlex.quote(id_fqdn)} {id_port} >/dev/null 2>&1"
-        )
-        wl_has_host_token = (
-            True
-            if not workload_pod
-            else _exec_ok(
-                workload_pod,
-                "grep -q 'kubernetes.default.svc' /var/run/secrets/kubernetes.io/serviceaccount/token 2>/dev/null",
-            )
-        )
-
-        elapsed_ms = int((time.monotonic_ns() - start_ns) // 1_000_000)
-        return evaluate_u8(
-            U8Observation(
-                cni_policy_kind=cni_kind,
-                default_deny_present=default_deny,
-                cni_dns_policy_present=cni_dns_present,
-                std_netpol_allows_cp_host_dns=std_netpol_allows_cp_dns,
-                cp_api_server_egress_ok=cp_api_ok,
-                cp_identity_issuer_dns_ok=cp_issuer_dns_ok,
-                cp_identity_service_matches_pods=cp_issuer_dns_ok and cni_dns_present,
-                cp_arbitrary_external_dns_blocked=cp_ext_dns_blocked,
-                workload_host_api_blocked=wl_api_blocked,
-                workload_host_dns_blocked=wl_dns_blocked,
-                workload_identity_service_blocked=wl_id_blocked,
-                synced_pod_automount_sa_token=automount_false,
-                synced_pod_host_sa_token_present=wl_has_host_token,
-                elapsed_ms=elapsed_ms,
+                elapsed_ms=int((time.monotonic_ns() - start_ns) // 1_000_000),
                 stream_name=self.stream_name,
             )
         )
@@ -4338,7 +3631,11 @@ class DevHostExecutor:
         include_u21: bool = True,
         valid_oidc_token: str = "",
     ) -> list[ProbeResult]:
-        """Executes live dev-host probe checks fail-closed against an approved standing dev host."""
+        """Executes live dev-host checks; unimplemented facts FAIL closed with *_NOT_MEASURED (B1).
+
+        shortcut: live multi-service orchestration for U1-U7/U9-U10/U19/U23-U24 runs once standing dev host
+        is provisioned (WS2b Part 2); until then execute_live fails closed on unmeasured facts rather than PASSing.
+        """
         fact_filter = set(selected_facts) if selected_facts is not None else None
         live_handlers: dict[str, Callable[[], ProbeResult]] = {
             "U8": self.probe_u8_live,
@@ -4370,15 +3667,12 @@ class DevHostExecutor:
                 results.append(handler())
             else:
                 results.append(
-                    ProbeResult(
-                        fact_id=fid,
-                        status="NOT_RUN",
+                    _fail(
+                        fid,
+                        f"{fid}_NOT_MEASURED",
+                        f"live dev-host executor has not measured {fid}; supply --observations-json or run full dev-host workflow",
                         elapsed_ms=0,
                         stream_names=(self.stream_name,),
-                        detail=(
-                            f"live {fid} requires full dev-host workload harness execution "
-                            "or --observations-json transcript"
-                        ),
                     )
                 )
         return results
@@ -4390,10 +3684,15 @@ def evaluate_observations_mapping(
     selected_facts: Sequence[str] | None = None,
     include_u21: bool = True,
     ring_defaults: Mapping[str, Any] | None = None,
+    provenance_tag: str | None = None,
 ) -> list[ProbeResult]:
-    """Evaluates a structured mapping of U* observation objects or dicts into ProbeResults."""
+    """Evaluates a structured mapping of U* observation objects/dicts; missing facts FAIL closed (B1, H4)."""
     defaults = ring_defaults if ring_defaults is not None else load_ring_defaults()
     fact_filter = set(selected_facts) if selected_facts is not None else None
+
+    if provenance_tag is None:
+        digest = hashlib.sha256(json.dumps(sorted(observations.keys())).encode("utf-8")).hexdigest()[:12]
+        provenance_tag = f"observations sha256={digest}"
 
     dispatch: dict[str, tuple[type[Any], Callable[[Any], ProbeResult]]] = {
         "U1": (U1Observation, lambda o: evaluate_u1(o, ring_defaults=defaults)),
@@ -4421,10 +3720,11 @@ def evaluate_observations_mapping(
             continue
         if fid == "U21":
             if include_u21:
+                # H4: Always pass dry_run=True during offline observation evaluation so WS2c never hits a live gateway.
                 results.append(
                     run_u21_optional_hook(
                         profile=ProbeProfile.DEV_HOST,
-                        dry_run=False,
+                        dry_run=True,
                         context=observations.get("U21") if isinstance(observations.get("U21"), Mapping) else None,
                     )
                 )
@@ -4432,13 +3732,14 @@ def evaluate_observations_mapping(
 
         obs_raw = observations.get(fid)
         if obs_raw is None:
+            # B1: Missing facts in a non-dry observations run FAIL closed.
             results.append(
-                ProbeResult(
-                    fact_id=fid,
-                    status="NOT_RUN",
+                _fail(
+                    fid,
+                    f"{fid}_NOT_MEASURED",
+                    f"[{provenance_tag}] no observation recorded for {fid} ({spec.title})",
                     elapsed_ms=0,
                     stream_names=(),
-                    detail=f"no observation recorded for {fid} ({spec.title})",
                 )
             )
             continue
@@ -4448,21 +3749,23 @@ def evaluate_observations_mapping(
         if isinstance(obs_raw, obs_cls):
             res = evaluator(obs_raw)
         elif isinstance(obs_raw, Mapping):
-            res = evaluator(obs_cls(**obs_raw))
+            try:
+                res = evaluator(obs_cls(**obs_raw))
+            except TypeError as exc:
+                raise ValueError(f"invalid observation fields for {fid}: {exc}") from exc
         else:
-            raise TypeError(f"observation for {fid} must be {obs_cls.__name__} or Mapping, got {type(obs_raw).__name__}")
+            raise ValueError(f"observation for {fid} must be {obs_cls.__name__} or Mapping, got {type(obs_raw).__name__}")
         eval_ms = int((time.monotonic_ns() - start_ns) // 1_000_000)
-        if res.elapsed_ms == 0 and eval_ms > 0:
-            res = ProbeResult(
+        results.append(
+            ProbeResult(
                 fact_id=res.fact_id,
                 status=res.status,
-                elapsed_ms=eval_ms,
+                elapsed_ms=res.elapsed_ms if res.elapsed_ms > 0 else eval_ms,
                 stream_names=res.stream_names,
                 failure_code=res.failure_code,
-                detail=res.detail,
-                metrics=res.metrics,
+                detail=f"[{provenance_tag}] {res.detail}",
             )
-        results.append(res)
+        )
 
     return results
 
@@ -4473,21 +3776,26 @@ def build_dry_run_results(
     selected_facts: Sequence[str] | None = None,
     include_u21: bool = True,
     ring_defaults: Mapping[str, Any] | None = None,
+    runner: CommandRunner = default_command_runner,
 ) -> list[ProbeResult]:
-    """Produces deterministic offline dry-run entries after verifying pinned ring OSS defaults."""
+    """Produces deterministic offline dry-run entries after verifying real charts/vcluster-values OSS compliance."""
     defaults = ring_defaults if ring_defaults is not None else load_ring_defaults()
     fact_filter = set(selected_facts) if selected_facts is not None else None
     results: list[ProbeResult] = []
 
-    # Validate default sandbox values against W32 ossCompliance during dry-run.
-    sample_values = build_sandbox_vcluster_values(
-        release_name="vc-dryrun",
-        stream_name="dryrun",
-        namespace="sandbox-dryrun",
-        replicas=1,
-        ring_defaults=defaults,
-    )
-    oss_violations = check_oss_compliance(sample_values, defaults)
+    # Verify real charts/vcluster-values output when helm is available, else validate default values structure.
+    oss_violations: list[tuple[str, str]]
+    try:
+        raw_vals, _ = render_sandbox_vcluster_values(
+            stream_name="dryrun",
+            namespace="sandbox-dryrun",
+            lifecycle="active",
+            ring_defaults=defaults,
+            runner=runner,
+        )
+        oss_violations = check_oss_compliance(raw_vals, defaults)
+    except RuntimeError:
+        oss_violations = check_oss_compliance(defaults.get("vclusterValuesDefaults") or {}, defaults)
 
     for spec in EARLY_PROBE_SPECS:
         fid = spec.fact_id
@@ -4499,16 +3807,7 @@ def build_dry_run_results(
             continue
         if fid == "U1" and oss_violations:
             code, msg = oss_violations[0]
-            results.append(
-                ProbeResult(
-                    fact_id="U1",
-                    status="FAIL",
-                    elapsed_ms=0,
-                    stream_names=(),
-                    failure_code=code,
-                    detail=f"dry-run OSS compliance check failed: {msg}",
-                )
-            )
+            results.append(_fail("U1", code, f"dry-run OSS compliance check failed: {msg}", elapsed_ms=0, stream_names=()))
             continue
         if profile == ProbeProfile.NAMESPACE_SANDBOX and spec.scope == ProbeScope.DEV_HOST:
             results.append(
@@ -4536,15 +3835,19 @@ def build_dry_run_results(
 
 __all__ = [
     "ARGOCD_CASCADING_FINALIZER",
+    "BOUNDARY_CHART_DIR",
     "CommandResult",
     "CommandRunner",
     "DevHostExecutor",
     "EARLY_PROBE_SPECS",
     "EARLY_PROBE_SPEC_BY_ID",
-    "HttpResponse",
+    "FORBIDDEN_SANDBOX_NAMESPACES",
     "HttpRequester",
+    "HttpResponse",
+    "KubeconfigHttpsGetter",
     "NamespaceSandboxExecutor",
     "PRIVATE_JWK_FIELDS",
+    "PortForwardFactory",
     "ProbeProfile",
     "ProbeResult",
     "ProbeScope",
@@ -4569,12 +3872,11 @@ __all__ = [
     "U24Observation",
     "VCLUSTER_MARKER_LABEL",
     "VCLUSTER_NAMESPACE_LABEL",
+    "VCLUSTER_VALUES_CHART_DIR",
     "WS2B_OWNED_FACT_IDS",
     "audit_container_restricted_pss",
     "audit_pod_restricted_pss",
     "build_dry_run_results",
-    "build_sandbox_coredns_probe_pod",
-    "build_sandbox_vcluster_values",
     "check_oss_compliance",
     "decode_jwt_claims",
     "default_command_runner",
@@ -4597,8 +3899,12 @@ __all__ = [
     "evaluate_u23",
     "evaluate_u24",
     "https_get_over_kubeconfig",
+    "is_sandbox_object_owned_by_run",
     "load_ring_defaults",
     "parse_kubeconfig_server",
     "parse_semver",
+    "render_sandbox_boundary_coredns",
+    "render_sandbox_vcluster_values",
     "run_u21_optional_hook",
+    "validate_sandbox_namespace",
 ]
