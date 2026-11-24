@@ -1,0 +1,2567 @@
+//! Comprehensive `C` integration tests and planted-fault proofs for `WS8c`: hourly host usage
+//! metering under each Stream's standing kernel Task `betrieb/<stream>` (`SPEC.md` §§3.1 D14/D18,
+//! 4.2, 8.1, 8.3 `K3`, 9, 10.2, 12 `W7`/`W12`/`W14`/`W21`, 14 Part 8).
+//!
+//! Spins up real local loopback HTTP/1.1 mock `kernel-node` (`POST /v1/stream-tasks`,
+//! `POST /v1/usage-append`) and mock Prometheus (`/api/v1/query`) servers over `127.0.0.1:0` to
+//! verify wire serialization, idempotent UTC-hour keys, Task-label spoofing closure, outage
+//! buffering & replay, disjoint `usageKinds` vocabularies (`W7`), zero-price payloads (`W21`),
+//! and planted-fault detection.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "integration test crate helpers and assertions"
+)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Write};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use k8s_openapi::api::core::v1::{
+    Node, PersistentVolumeClaim, PersistentVolumeClaimSpec, PersistentVolumeClaimStatus, Pod,
+    VolumeResourceRequirements,
+};
+use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, Time};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tracing_subscriber::fmt::MakeWriter;
+use workspace_controller::lifecycle::VCLUSTER_MANAGED_BY_LABEL_KEY;
+use workspace_controller::logging::build_json_subscriber;
+use workspace_controller::metering::{
+    Clock, HostClusterMetricsReader, HttpKernelMeteringClient, KernelMeteringClient,
+    MeteringConfig, MeteringError, MeteringReconciler, MeteringStreamDiscovery, MetricsSource,
+    OwnPoolNodeSample, PodMetricSample, PrometheusKubeMetricsSource, PvcStorageSample,
+    StreamHostMetrics, StreamMeteringOutcome, StreamMeteringTarget, UsageAppendOutcome,
+    UsageAppendRequest, UsageEntry, UtcHourBucket,
+};
+use workspace_model::config::LogLevel;
+use workspace_model::declarations::{UsageKindSpec, UsageKindsSpec};
+use workspace_model::domain::{DnsLabel, Lifecycle, PoolKind, StreamName};
+use workspace_model::error::ErrorClass;
+
+// ---------------------------------------------------------------------------
+// Structured JSON log capture helper
+// ---------------------------------------------------------------------------
+
+/// Fallback global subscriber returning `Interest::sometimes()` so parallel test threads without a
+/// thread-local subscriber never poison `tracing`'s global callsite interest cache with `never()`.
+struct ParallelTestFallbackSubscriber;
+
+impl tracing::Subscriber for ParallelTestFallbackSubscriber {
+    fn register_callsite(
+        &self,
+        _metadata: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        tracing::subscriber::Interest::sometimes()
+    }
+
+    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+        false
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, _event: &tracing::Event<'_>) {}
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+fn ensure_parallel_safe_tracing() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let _ = tracing::subscriber::set_global_default(ParallelTestFallbackSubscriber);
+        tracing::callsite::rebuild_interest_cache();
+    });
+}
+
+#[derive(Clone, Default)]
+struct LogCapture {
+    buf: Arc<Mutex<Vec<u8>>>,
+}
+
+impl LogCapture {
+    fn lines(&self) -> Vec<serde_json::Value> {
+        let bytes = self.buf.lock().unwrap().clone();
+        let text = String::from_utf8(bytes).expect("JSON logs must be valid UTF-8");
+        text.lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).expect("every log line must be valid JSON"))
+            .collect()
+    }
+}
+
+struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+
+impl Write for CaptureWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> MakeWriter<'a> for LogCapture {
+    type Writer = CaptureWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        CaptureWriter(Arc::clone(&self.buf))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic test clock & in-memory discovery / Kubernetes state
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct TestClock {
+    now_secs: Arc<AtomicI64>,
+}
+
+impl TestClock {
+    fn at_iso(iso: &str) -> Self {
+        let ts: k8s_openapi::jiff::Timestamp = iso.parse().unwrap();
+        Self {
+            now_secs: Arc::new(AtomicI64::new(ts.as_second())),
+        }
+    }
+
+    fn set_iso(&self, iso: &str) {
+        let ts: k8s_openapi::jiff::Timestamp = iso.parse().unwrap();
+        self.now_secs.store(ts.as_second(), Ordering::Release);
+    }
+}
+
+impl Clock for TestClock {
+    fn now_unix_secs(&self) -> i64 {
+        self.now_secs.load(Ordering::Acquire)
+    }
+}
+
+#[derive(Clone, Default)]
+struct FakeDiscovery {
+    streams: Arc<Mutex<Vec<StreamMeteringTarget>>>,
+}
+
+impl FakeDiscovery {
+    fn new(streams: Vec<StreamMeteringTarget>) -> Self {
+        Self {
+            streams: Arc::new(Mutex::new(streams)),
+        }
+    }
+}
+
+impl MeteringStreamDiscovery for FakeDiscovery {
+    async fn list_streams(&self) -> Result<Vec<StreamMeteringTarget>, MeteringError> {
+        let mut list = self.streams.lock().unwrap().clone();
+        list.sort_by(|a, b| a.stream.cmp(&b.stream));
+        Ok(list)
+    }
+}
+
+#[derive(Clone, Default)]
+struct FakeClusterState {
+    pods_by_ns: BTreeMap<String, Vec<Pod>>,
+    pvcs_by_ns: BTreeMap<String, Vec<PersistentVolumeClaim>>,
+    nodes: Vec<Node>,
+}
+
+#[derive(Clone, Default)]
+struct FakeClusterReader {
+    state: Arc<Mutex<FakeClusterState>>,
+}
+
+impl FakeClusterReader {
+    fn add_pod(&self, ns: &str, pod: Pod) {
+        self.state
+            .lock()
+            .unwrap()
+            .pods_by_ns
+            .entry(ns.to_owned())
+            .or_default()
+            .push(pod);
+    }
+
+    fn add_pvc(&self, ns: &str, pvc: PersistentVolumeClaim) {
+        self.state
+            .lock()
+            .unwrap()
+            .pvcs_by_ns
+            .entry(ns.to_owned())
+            .or_default()
+            .push(pvc);
+    }
+
+    fn add_node(&self, node: Node) {
+        self.state.lock().unwrap().nodes.push(node);
+    }
+}
+
+impl HostClusterMetricsReader for FakeClusterReader {
+    async fn list_stream_pods(&self, namespace: &str) -> Result<Vec<Pod>, MeteringError> {
+        Ok(self
+            .state
+            .lock()
+            .unwrap()
+            .pods_by_ns
+            .get(namespace)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    async fn list_stream_pvcs(
+        &self,
+        namespace: &str,
+    ) -> Result<Vec<PersistentVolumeClaim>, MeteringError> {
+        Ok(self
+            .state
+            .lock()
+            .unwrap()
+            .pvcs_by_ns
+            .get(namespace)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    async fn list_own_pool_nodes(&self, label_selector: &str) -> Result<Vec<Node>, MeteringError> {
+        let Some((key, val)) = label_selector.split_once('=') else {
+            return Ok(Vec::new());
+        };
+        let nodes = self.state.lock().unwrap().nodes.clone();
+        Ok(nodes
+            .into_iter()
+            .filter(|n| {
+                n.metadata
+                    .labels
+                    .as_ref()
+                    .and_then(|m| m.get(key))
+                    .is_some_and(|v| v == val)
+            })
+            .collect())
+    }
+}
+
+#[derive(Clone, Default)]
+struct StaticMetricsSource {
+    by_stream_hour: Arc<Mutex<BTreeMap<(String, String), StreamHostMetrics>>>,
+    unavailable: Arc<AtomicBool>,
+}
+
+impl StaticMetricsSource {
+    fn set(&self, stream: &str, hour_utc: &str, metrics: StreamHostMetrics) {
+        self.by_stream_hour
+            .lock()
+            .unwrap()
+            .insert((stream.to_owned(), hour_utc.to_owned()), metrics);
+    }
+}
+
+impl MetricsSource for StaticMetricsSource {
+    async fn collect_stream_metrics(
+        &self,
+        target: &StreamMeteringTarget,
+        bucket: UtcHourBucket,
+    ) -> Result<StreamHostMetrics, MeteringError> {
+        if self.unavailable.load(Ordering::Acquire) {
+            return Err(MeteringError::MetricsUnavailable {
+                source: "static-mock",
+                status_code: Some(503),
+            });
+        }
+        Ok(self
+            .by_stream_hour
+            .lock()
+            .unwrap()
+            .get(&(target.stream.as_str().to_owned(), bucket.format_utc_hour()))
+            .cloned()
+            .unwrap_or_default())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Minimal HTTP/1.1 test server framing reader
+// ---------------------------------------------------------------------------
+
+struct IncomingHttpRequest {
+    method: String,
+    target: String,
+    headers: BTreeMap<String, String>,
+    body: Vec<u8>,
+}
+
+async fn read_http_request(stream: &mut TcpStream) -> Option<IncomingHttpRequest> {
+    let mut buf = Vec::with_capacity(2048);
+    let mut chunk = [0_u8; 4096];
+    let header_end = loop {
+        let n = stream.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+    };
+
+    let header_text = core::str::from_utf8(&buf[..header_end]).ok()?;
+    let mut lines = header_text.split("\r\n");
+    let req_line = lines.next()?;
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next()?.to_owned();
+    let target = parts.next()?.to_owned();
+
+    let mut headers = BTreeMap::new();
+    let mut content_len = 0usize;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let lower = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_owned();
+            if lower == "content-length" {
+                content_len = val.parse::<usize>().unwrap_or(0);
+            }
+            headers.insert(lower, val);
+        }
+    }
+
+    let body_start = header_end + 4;
+    while buf.len() < body_start + content_len {
+        let n = stream.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    let body = buf[body_start..(body_start + content_len).min(buf.len())].to_vec();
+    Some(IncomingHttpRequest {
+        method,
+        target,
+        headers,
+        body,
+    })
+}
+
+async fn write_json_response(stream: &mut TcpStream, status: &str, body: &str) {
+    let raw = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(raw.as_bytes()).await;
+    let _ = stream.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Real local loopback stateful HTTP mock `kernel-node` (K3 `N51b`)
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct MockKernelState {
+    /// Known valid application Task IDs keyed by `(factory, stream)`.
+    stream_tasks: BTreeMap<(String, String), BTreeSet<String>>,
+    /// Observed `POST /v1/stream-tasks` calls `(factory, stream)`.
+    stream_tasks_calls: Vec<(String, String)>,
+    /// Journal records keyed by `idempotency_key` -> canonical `UsageAppendRequest`.
+    journal_by_key: BTreeMap<String, UsageAppendRequest>,
+    /// Ordered log of every raw accepted/replayed HTTP body received on `/v1/usage-append`.
+    raw_append_bodies: Vec<String>,
+    /// Running kernel balance `kern.verbrauch_saldo` keyed by `(task, kind)`.
+    balances: BTreeMap<(String, String), u64>,
+    /// Total HTTP calls received on `/v1/usage-append` (including retries & outages).
+    append_http_calls: usize,
+}
+
+struct MockKernelServer {
+    addr: SocketAddr,
+    state: Arc<Mutex<MockKernelState>>,
+    outage: Arc<AtomicBool>,
+    stop_tx: watch::Sender<bool>,
+    task: JoinHandle<()>,
+}
+
+impl MockKernelServer {
+    async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = Arc::new(Mutex::new(MockKernelState::default()));
+        let outage = Arc::new(AtomicBool::new(false));
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+
+        let st = Arc::clone(&state);
+        let out = Arc::clone(&outage);
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    accepted = listener.accept() => {
+                        if let Ok((mut stream, _)) = accepted {
+                            let st_c = Arc::clone(&st);
+                            let out_c = Arc::clone(&out);
+                            tokio::spawn(async move {
+                                handle_kernel_conn(&mut stream, &st_c, &out_c).await;
+                            });
+                        }
+                    }
+                }
+            }
+        });
+
+        Self {
+            addr,
+            state,
+            outage,
+            stop_tx,
+            task,
+        }
+    }
+
+    fn base_url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    fn set_stream_tasks(&self, factory: &str, stream: &str, tasks: &[&str]) {
+        let set: BTreeSet<String> = tasks.iter().map(|t| (*t).to_owned()).collect();
+        self.state
+            .lock()
+            .unwrap()
+            .stream_tasks
+            .insert((factory.to_owned(), stream.to_owned()), set);
+    }
+
+    fn set_outage(&self, down: bool) {
+        self.outage.store(down, Ordering::Release);
+    }
+
+    fn journal(&self) -> BTreeMap<String, UsageAppendRequest> {
+        self.state.lock().unwrap().journal_by_key.clone()
+    }
+
+    fn balances(&self) -> BTreeMap<(String, String), u64> {
+        self.state.lock().unwrap().balances.clone()
+    }
+
+    fn stream_tasks_calls(&self) -> Vec<(String, String)> {
+        self.state.lock().unwrap().stream_tasks_calls.clone()
+    }
+
+    fn raw_append_bodies(&self) -> Vec<String> {
+        self.state.lock().unwrap().raw_append_bodies.clone()
+    }
+
+    fn append_http_calls(&self) -> usize {
+        self.state.lock().unwrap().append_http_calls
+    }
+
+    async fn shutdown(self) {
+        let _ = self.stop_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.task).await;
+    }
+}
+
+async fn handle_kernel_conn(
+    stream: &mut TcpStream,
+    state: &Arc<Mutex<MockKernelState>>,
+    outage: &Arc<AtomicBool>,
+) {
+    let Some(req) = read_http_request(stream).await else {
+        return;
+    };
+
+    if req.method == "POST" && req.target == "/v1/stream-tasks" {
+        if outage.load(Ordering::Acquire) {
+            write_json_response(
+                stream,
+                "503 Service Unavailable",
+                r#"{"code":"unavailable","reason":"kernel outage"}"#,
+            )
+            .await;
+            return;
+        }
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
+            write_json_response(stream, "400 Bad Request", r#"{"reason":"invalid json"}"#).await;
+            return;
+        };
+        let Some(factory) = val.get("factory").and_then(|v| v.as_str()) else {
+            write_json_response(stream, "400 Bad Request", r#"{"reason":"missing factory"}"#).await;
+            return;
+        };
+        let Some(st_name) = val.get("stream").and_then(|v| v.as_str()) else {
+            write_json_response(stream, "400 Bad Request", r#"{"reason":"missing stream"}"#).await;
+            return;
+        };
+        let tasks: Vec<String> = {
+            let mut guard = state.lock().unwrap();
+            guard
+                .stream_tasks_calls
+                .push((factory.to_owned(), st_name.to_owned()));
+            guard
+                .stream_tasks
+                .get(&(factory.to_owned(), st_name.to_owned()))
+                .map(|s| s.iter().cloned().collect())
+                .unwrap_or_default()
+        };
+        let body = serde_json::json!({ "tasks": tasks }).to_string();
+        write_json_response(stream, "200 OK", &body).await;
+        return;
+    }
+
+    if req.method == "POST" && req.target == "/v1/usage-append" {
+        {
+            let mut guard = state.lock().unwrap();
+            guard.append_http_calls += 1;
+        }
+        if outage.load(Ordering::Acquire) {
+            write_json_response(
+                stream,
+                "503 Service Unavailable",
+                r#"{"code":"unavailable","reason":"kernel outage"}"#,
+            )
+            .await;
+            return;
+        }
+
+        let raw_str = String::from_utf8_lossy(&req.body).into_owned();
+        let Ok(mut parsed) = serde_json::from_slice::<UsageAppendRequest>(&req.body) else {
+            write_json_response(
+                stream,
+                "400 Bad Request",
+                r#"{"code":"bad_request","reason":"invalid usage-append JSON"}"#,
+            )
+            .await;
+            return;
+        };
+        parsed.entries.sort_by(|a, b| a.kind.cmp(&b.kind));
+
+        if let Some(hdr_key) = req.headers.get("idempotency-key")
+            && hdr_key != &parsed.idempotency_key
+        {
+            write_json_response(
+                stream,
+                "400 Bad Request",
+                r#"{"code":"bad_request","reason":"header Idempotency-Key mismatches body"}"#,
+            )
+            .await;
+            return;
+        }
+
+        let response = {
+            let mut guard = state.lock().unwrap();
+            guard.raw_append_bodies.push(raw_str);
+            if let Some(existing) = guard.journal_by_key.get(&parsed.idempotency_key) {
+                if existing == &parsed {
+                    (
+                        "200 OK",
+                        r#"{"status":"duplicate_idempotent","idempotent_replay":true}"#,
+                    )
+                } else {
+                    (
+                        "409 Conflict",
+                        r#"{"code":"payload_mismatch","reason":"idempotency_key already bound to different payload"}"#,
+                    )
+                }
+            } else {
+                for entry in &parsed.entries {
+                    let bal = guard
+                        .balances
+                        .entry((parsed.task.clone(), entry.kind.clone()))
+                        .or_insert(0);
+                    *bal = bal.checked_add(entry.quantity).unwrap();
+                }
+                guard
+                    .journal_by_key
+                    .insert(parsed.idempotency_key.clone(), parsed);
+                ("201 Created", r#"{"status":"accepted"}"#)
+            }
+        };
+        write_json_response(stream, response.0, response.1).await;
+        return;
+    }
+
+    write_json_response(stream, "404 Not Found", r#"{"reason":"not found"}"#).await;
+}
+
+// ---------------------------------------------------------------------------
+// Real local loopback HTTP mock Prometheus server (`/api/v1/query`)
+// ---------------------------------------------------------------------------
+
+type PromSeriesMap = BTreeMap<(String, i64), Vec<(String, BTreeMap<String, String>, String)>>;
+
+#[derive(Default)]
+struct MockPromState {
+    /// Keyed by `(namespace, eval_time_unix_secs)` -> list of `(pod_name, extra_labels, cpu_sec_str)`.
+    cpu_vectors: PromSeriesMap,
+    /// Keyed by `(namespace, eval_time_unix_secs)` -> list of `(pod_name, extra_labels, mem_bytes_str)`.
+    mem_vectors: PromSeriesMap,
+}
+
+struct MockPromServer {
+    addr: SocketAddr,
+    state: Arc<Mutex<MockPromState>>,
+    outage: Arc<AtomicBool>,
+    stop_tx: watch::Sender<bool>,
+    task: JoinHandle<()>,
+}
+
+impl MockPromServer {
+    async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = Arc::new(Mutex::new(MockPromState::default()));
+        let outage = Arc::new(AtomicBool::new(false));
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+
+        let st = Arc::clone(&state);
+        let out = Arc::clone(&outage);
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    accepted = listener.accept() => {
+                        if let Ok((mut stream, _)) = accepted {
+                            let st_c = Arc::clone(&st);
+                            let out_c = Arc::clone(&out);
+                            tokio::spawn(async move {
+                                handle_prom_conn(&mut stream, &st_c, &out_c).await;
+                            });
+                        }
+                    }
+                }
+            }
+        });
+
+        Self {
+            addr,
+            state,
+            outage,
+            stop_tx,
+            task,
+        }
+    }
+
+    fn query_url(&self) -> String {
+        format!("http://{}/api/v1/query", self.addr)
+    }
+
+    fn set_outage(&self, down: bool) {
+        self.outage.store(down, Ordering::Release);
+    }
+
+    fn add_pod_series(
+        &self,
+        ns: &str,
+        bucket: UtcHourBucket,
+        pod: &str,
+        extra_labels: BTreeMap<String, String>,
+        cpu_seconds_str: &str,
+        avg_mem_bytes_str: &str,
+    ) {
+        let eval_time = bucket.end_unix_secs();
+        let mut guard = self.state.lock().unwrap();
+        guard
+            .cpu_vectors
+            .entry((ns.to_owned(), eval_time))
+            .or_default()
+            .push((
+                pod.to_owned(),
+                extra_labels.clone(),
+                cpu_seconds_str.to_owned(),
+            ));
+        guard
+            .mem_vectors
+            .entry((ns.to_owned(), eval_time))
+            .or_default()
+            .push((pod.to_owned(), extra_labels, avg_mem_bytes_str.to_owned()));
+    }
+
+    async fn shutdown(self) {
+        let _ = self.stop_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.task).await;
+    }
+}
+
+async fn handle_prom_conn(
+    stream: &mut TcpStream,
+    state: &Arc<Mutex<MockPromState>>,
+    outage: &Arc<AtomicBool>,
+) {
+    let Some(req) = read_http_request(stream).await else {
+        return;
+    };
+    if outage.load(Ordering::Acquire) {
+        write_json_response(
+            stream,
+            "503 Service Unavailable",
+            r#"{"status":"error","error":"outage"}"#,
+        )
+        .await;
+        return;
+    }
+
+    let Some((path, query_str)) = req.target.split_once('?') else {
+        write_json_response(stream, "400 Bad Request", r#"{"status":"error"}"#).await;
+        return;
+    };
+    if path != "/api/v1/query" {
+        write_json_response(stream, "404 Not Found", r#"{"status":"error"}"#).await;
+        return;
+    }
+
+    let mut query_expr = String::new();
+    let mut eval_time: i64 = 0;
+    for pair in query_str.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "query" {
+                query_expr = percent_decode(v);
+            } else if k == "time" {
+                eval_time = v.parse::<i64>().unwrap_or(0);
+            }
+        }
+    }
+
+    let ns = extract_promql_namespace(&query_expr).unwrap_or_default();
+    let is_cpu = query_expr.contains("container_cpu_usage_seconds_total");
+    let is_mem = query_expr.contains("container_memory_working_set_bytes");
+
+    let series = {
+        let guard = state.lock().unwrap();
+        if is_cpu {
+            guard
+                .cpu_vectors
+                .get(&(ns, eval_time))
+                .cloned()
+                .unwrap_or_default()
+        } else if is_mem {
+            guard
+                .mem_vectors
+                .get(&(ns, eval_time))
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        }
+    };
+
+    let result_json: Vec<serde_json::Value> = series
+        .into_iter()
+        .map(|(pod, mut labels, val)| {
+            labels.insert("pod".to_owned(), pod);
+            serde_json::json!({
+                "metric": labels,
+                "value": [eval_time, val],
+            })
+        })
+        .collect();
+
+    let body = serde_json::json!({
+        "status": "success",
+        "data": {
+            "resultType": "vector",
+            "result": result_json,
+        }
+    })
+    .to_string();
+    write_json_response(stream, "200 OK", &body).await;
+}
+
+fn extract_promql_namespace(promql: &str) -> Option<String> {
+    let after = promql.split("namespace=\"").nth(1)?;
+    let ns = after.split('"').next()?;
+    Some(ns.to_owned())
+}
+
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+// ---------------------------------------------------------------------------
+// Fixture builders
+// ---------------------------------------------------------------------------
+
+fn nordwerk_usage_kinds() -> UsageKindsSpec {
+    UsageKindsSpec {
+        cpu: UsageKindSpec {
+            name: "host_cpu_mcpu_h".to_owned(),
+            unit: "mcpu-hour".to_owned(),
+        },
+        memory: UsageKindSpec {
+            name: "host_mem_mib_h".to_owned(),
+            unit: "mib-hour".to_owned(),
+        },
+        storage: UsageKindSpec {
+            name: "host_vol_gib_h".to_owned(),
+            unit: "gib-hour".to_owned(),
+        },
+        own_node: UsageKindSpec {
+            name: "host_node_h".to_owned(),
+            unit: "node-hour".to_owned(),
+        },
+    }
+}
+
+fn suedlicht_usage_kinds() -> UsageKindsSpec {
+    UsageKindsSpec {
+        cpu: UsageKindSpec {
+            name: "compute_core_sec".to_owned(),
+            unit: "millicore-second".to_owned(),
+        },
+        memory: UsageKindSpec {
+            name: "ram_mb_sec".to_owned(),
+            unit: "megabyte-second".to_owned(),
+        },
+        storage: UsageKindSpec {
+            name: "disk_gb_day".to_owned(),
+            unit: "gigabyte-day".to_owned(),
+        },
+        own_node: UsageKindSpec {
+            name: "dedicated_host_min".to_owned(),
+            unit: "host-minute".to_owned(),
+        },
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "concise test fixture helper mirroring MeteringConfig::new"
+)]
+fn make_config(
+    inst: &str,
+    factory: &str,
+    label_prefix: &str,
+    kernel_url: &str,
+    metrics_url: &str,
+    usage_kinds: UsageKindsSpec,
+    backfill_hours: u32,
+    max_pending: usize,
+) -> MeteringConfig {
+    ensure_parallel_safe_tracing();
+    MeteringConfig::new(
+        DnsLabel::parse(inst, "installationName").unwrap(),
+        DnsLabel::parse(factory, "factory").unwrap(),
+        label_prefix,
+        kernel_url,
+        metrics_url,
+        usage_kinds,
+        Duration::from_secs(1),
+        backfill_hours,
+        max_pending,
+        Duration::from_secs(5),
+    )
+    .unwrap()
+}
+
+fn make_stream_target(
+    name: &str,
+    lifecycle: Lifecycle,
+    pool: PoolKind,
+    uses_kernel: bool,
+) -> StreamMeteringTarget {
+    let stream = StreamName::parse(name).unwrap();
+    StreamMeteringTarget {
+        namespace: stream.namespace(),
+        stream,
+        lifecycle,
+        pool,
+        uses_kernel,
+    }
+}
+
+fn make_k8s_pod(
+    name: &str,
+    ns: &str,
+    label_prefix: &str,
+    task_label: Option<&str>,
+    managed_by: Option<&str>,
+) -> Pod {
+    let mut labels = BTreeMap::new();
+    if let Some(t) = task_label {
+        labels.insert(format!("{label_prefix}/task"), t.to_owned());
+    }
+    if let Some(m) = managed_by {
+        labels.insert(VCLUSTER_MANAGED_BY_LABEL_KEY.to_owned(), m.to_owned());
+    }
+    Pod {
+        metadata: ObjectMeta {
+            name: Some(name.to_owned()),
+            namespace: Some(ns.to_owned()),
+            labels: Some(labels),
+            ..ObjectMeta::default()
+        },
+        ..Pod::default()
+    }
+}
+
+fn make_k8s_pvc(name: &str, ns: &str, capacity_str: &str) -> PersistentVolumeClaim {
+    PersistentVolumeClaim {
+        metadata: ObjectMeta {
+            name: Some(name.to_owned()),
+            namespace: Some(ns.to_owned()),
+            ..ObjectMeta::default()
+        },
+        spec: Some(PersistentVolumeClaimSpec {
+            resources: Some(VolumeResourceRequirements {
+                requests: Some(BTreeMap::from([(
+                    "storage".to_owned(),
+                    Quantity(capacity_str.to_owned()),
+                )])),
+                ..VolumeResourceRequirements::default()
+            }),
+            ..PersistentVolumeClaimSpec::default()
+        }),
+        status: Some(PersistentVolumeClaimStatus {
+            capacity: Some(BTreeMap::from([(
+                "storage".to_owned(),
+                Quantity(capacity_str.to_owned()),
+            )])),
+            ..PersistentVolumeClaimStatus::default()
+        }),
+    }
+}
+
+fn make_k8s_own_node(
+    name: &str,
+    label_prefix: &str,
+    stream: &str,
+    created_unix_secs: i64,
+    deleted_unix_secs: Option<i64>,
+) -> Node {
+    let mut labels = BTreeMap::new();
+    labels.insert(format!("{label_prefix}/stream"), stream.to_owned());
+    labels.insert(format!("{label_prefix}/pool"), "own".to_owned());
+    Node {
+        metadata: ObjectMeta {
+            name: Some(name.to_owned()),
+            labels: Some(labels),
+            creation_timestamp: Some(Time(
+                k8s_openapi::jiff::Timestamp::from_second(created_unix_secs).unwrap(),
+            )),
+            deletion_timestamp: deleted_unix_secs
+                .map(|s| Time(k8s_openapi::jiff::Timestamp::from_second(s).unwrap())),
+            ..ObjectMeta::default()
+        },
+        ..Node::default()
+    }
+}
+
+/// Checks `W21` recursively across any JSON value: zero price, cost, rate, currency, or billing
+/// fields may ever enter the kernel journal.
+fn assert_no_price_or_currency_fields(val: &serde_json::Value) {
+    const FORBIDDEN_KEYS: [&str; 12] = [
+        "price",
+        "cost",
+        "currency",
+        "rate",
+        "unit_price",
+        "unitPrice",
+        "usd",
+        "eur",
+        "amount",
+        "bill",
+        "billing",
+        "budget",
+    ];
+    match val {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                let lower = k.to_ascii_lowercase();
+                for forbidden in FORBIDDEN_KEYS {
+                    assert!(
+                        !lower.contains(&forbidden.to_ascii_lowercase()),
+                        "W21 violation: serialized kernel payload contains forbidden key `{k}`"
+                    );
+                }
+                assert_no_price_or_currency_fields(v);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                assert_no_price_or_currency_fields(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Shared `C` journal invariant checker used by both positive and planted-fault tests:
+/// 1. Every `(stream, hour_utc)` has AT MOST ONE journal entry (no duplicate keys / retries).
+/// 2. Every entry's `idempotency_key` equals canonical `host-usage/<stream>/<hour_utc>`.
+/// 3. The booked standing-Task CPU total matches the expected non-application CPU sum exactly.
+fn verify_standing_task_journal_invariant(
+    journal: &BTreeMap<String, UsageAppendRequest>,
+    stream: &str,
+    hour_utc: &str,
+    cpu_kind: &str,
+    expected_cpu: u64,
+) -> Result<(), String> {
+    let matching: Vec<&UsageAppendRequest> = journal
+        .values()
+        .filter(|r| r.stream.as_str() == stream && r.hour_utc == hour_utc)
+        .collect();
+    if matching.len() != 1 {
+        return Err(format!(
+            "expected exactly 1 journal record for ({stream}, {hour_utc}), found {}",
+            matching.len()
+        ));
+    }
+    let rec = matching[0];
+    let expected_key = format!("host-usage/{stream}/{hour_utc}");
+    if rec.idempotency_key != expected_key {
+        return Err(format!(
+            "non-deterministic idempotency_key `{}` != `{expected_key}`",
+            rec.idempotency_key
+        ));
+    }
+    let observed_cpu = rec
+        .entries
+        .iter()
+        .find(|e| e.kind == cpu_kind)
+        .map_or(0, |e| e.quantity);
+    if observed_cpu != expected_cpu {
+        return Err(format!(
+            "standing Task CPU mismatch for ({stream}, {hour_utc}): observed {observed_cpu} != expected {expected_cpu}"
+        ));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: Hourly usage appends once under `betrieb/<stream>` for BOTH
+// `usesKernel: true` AND `usesKernel: false` Streams (`D18`, full HTTP stack)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_hourly_metering_appends_once_for_both_uses_kernel_true_and_false_streams() {
+    let kernel_srv = MockKernelServer::start().await;
+    let prom_srv = MockPromServer::start().await;
+    let cluster = FakeClusterReader::default();
+
+    let label_prefix = "ws.nordwerk.example.org";
+    let kinds = nordwerk_usage_kinds();
+    let bucket = UtcHourBucket::new(2026, 11, 23, 14).unwrap();
+
+    // Stream 1: `kern` (`usesKernel: true`, `pool: own`)
+    // - vc-kern-0 (control plane, layer-owned, task=betrieb): 10.5 CPU-s = 10_500 ms, 2 MiB avg = 7_200 MiB-s
+    // - coredns-abc (host-side CoreDNS, layer-owned, task=betrieb): 1.25 CPU-s = 1_250 ms, 1 MiB avg = 3_600 MiB-s
+    // - snap-job-1 (snapshot job, layer-owned, task=betrieb): 0.5 CPU-s = 500 ms, 0.5 MiB avg = 1_800 MiB-s
+    // - PVC vc-kern-data: 5Gi -> 5 GiB-h
+    // - Own-pool node node-kern-1: alive full hour -> 3600 node-s
+    let kern_ns = "stream-kern";
+    cluster.add_pod(
+        kern_ns,
+        make_k8s_pod("vc-kern-0", kern_ns, label_prefix, Some("betrieb"), None),
+    );
+    cluster.add_pod(
+        kern_ns,
+        make_k8s_pod("coredns-abc", kern_ns, label_prefix, Some("betrieb"), None),
+    );
+    cluster.add_pod(
+        kern_ns,
+        make_k8s_pod("snap-job-1", kern_ns, label_prefix, Some("betrieb"), None),
+    );
+    cluster.add_pvc(kern_ns, make_k8s_pvc("vc-kern-data", kern_ns, "5Gi"));
+    cluster.add_node(make_k8s_own_node(
+        "node-kern-1",
+        label_prefix,
+        "kern",
+        bucket.start_unix_secs() - 600,
+        None,
+    ));
+    prom_srv.add_pod_series(
+        kern_ns,
+        bucket,
+        "vc-kern-0",
+        BTreeMap::new(),
+        "10.5",
+        "2097152",
+    );
+    prom_srv.add_pod_series(
+        kern_ns,
+        bucket,
+        "coredns-abc",
+        BTreeMap::new(),
+        "1.25",
+        "1048576",
+    );
+    prom_srv.add_pod_series(
+        kern_ns,
+        bucket,
+        "snap-job-1",
+        BTreeMap::new(),
+        "0.5",
+        "524288",
+    );
+    kernel_srv.set_stream_tasks("nordwerk", "kern", &["c-build-1"]);
+
+    // Stream 2: `werkstatt` (`usesKernel: false`, `pool: shared`)
+    // - vc-werkstatt-0 (control plane): 4 CPU-s = 4_000 ms, 1 MiB avg = 3_600 MiB-s
+    // - app-pod-0 (synced workload): 6 CPU-s = 6_000 ms, 3 MiB avg = 10_800 MiB-s
+    // - PVC data-0: 10Gi -> 10 GiB-h
+    let ws_ns = "stream-werkstatt";
+    cluster.add_pod(
+        ws_ns,
+        make_k8s_pod("vc-werkstatt-0", ws_ns, label_prefix, Some("betrieb"), None),
+    );
+    cluster.add_pod(
+        ws_ns,
+        make_k8s_pod("app-pod-0", ws_ns, label_prefix, None, Some("vc-werkstatt")),
+    );
+    cluster.add_pvc(ws_ns, make_k8s_pvc("data-0", ws_ns, "10Gi"));
+    prom_srv.add_pod_series(
+        ws_ns,
+        bucket,
+        "vc-werkstatt-0",
+        BTreeMap::new(),
+        "4",
+        "1048576",
+    );
+    prom_srv.add_pod_series(ws_ns, bucket, "app-pod-0", BTreeMap::new(), "6", "3145728");
+
+    let cfg = make_config(
+        "nordwerk-eu",
+        "nordwerk",
+        label_prefix,
+        &kernel_srv.base_url(),
+        &prom_srv.query_url(),
+        kinds.clone(),
+        24,
+        1024,
+    );
+    let discovery = FakeDiscovery::new(vec![
+        make_stream_target("kern", Lifecycle::Active, PoolKind::Own, true),
+        make_stream_target("werkstatt", Lifecycle::Active, PoolKind::Shared, false),
+    ]);
+    let metrics = PrometheusKubeMetricsSource::from_config(&cfg, cluster).unwrap();
+    let kernel_client =
+        HttpKernelMeteringClient::new(cfg.kernel_url(), cfg.http_timeout()).unwrap();
+    let clock = TestClock::at_iso("2026-11-23T15:05:00Z");
+
+    let mut reconciler =
+        MeteringReconciler::new(cfg, discovery, metrics, kernel_client, clock).unwrap();
+    let report = reconciler.reconcile_hour(bucket).await.unwrap();
+
+    assert_eq!(report.accepted, 2);
+    assert_eq!(report.duplicate_idempotent, 0);
+    assert_eq!(report.deferred, 0);
+    assert_eq!(report.failed_permanent, 0);
+    assert_eq!(reconciler.pending_len(), 0);
+
+    // K3 `stream-tasks` queried ONLY for `usesKernel: true` (`kern`), never for `werkstatt`.
+    assert_eq!(
+        kernel_srv.stream_tasks_calls(),
+        vec![("nordwerk".to_owned(), "kern".to_owned())]
+    );
+
+    let journal = kernel_srv.journal();
+    assert_eq!(journal.len(), 2);
+
+    let kern_rec = journal.get("host-usage/kern/2026-11-23T14Z").unwrap();
+    assert_eq!(kern_rec.factory, "nordwerk");
+    assert_eq!(kern_rec.task, "betrieb/kern");
+    assert_eq!(kern_rec.hour_utc, "2026-11-23T14Z");
+
+    let balances = kernel_srv.balances();
+    // kern: CPU = 10_500 + 1_250 + 500 = 12_250; Mem = 7_200 + 3_600 + 1_800 = 12_600; Storage = 5; OwnNode = 3600
+    assert_eq!(
+        balances.get(&("betrieb/kern".to_owned(), kinds.cpu.name.clone())),
+        Some(&12_250)
+    );
+    assert_eq!(
+        balances.get(&("betrieb/kern".to_owned(), kinds.memory.name.clone())),
+        Some(&12_600)
+    );
+    assert_eq!(
+        balances.get(&("betrieb/kern".to_owned(), kinds.storage.name.clone())),
+        Some(&5)
+    );
+    assert_eq!(
+        balances.get(&("betrieb/kern".to_owned(), kinds.own_node.name.clone())),
+        Some(&3_600)
+    );
+
+    // werkstatt: CPU = 4_000 + 6_000 = 10_000; Mem = 3_600 + 10_800 = 14_400; Storage = 10; OwnNode absent
+    let ws_rec = journal.get("host-usage/werkstatt/2026-11-23T14Z").unwrap();
+    assert_eq!(ws_rec.task, "betrieb/werkstatt");
+    assert_eq!(
+        balances.get(&("betrieb/werkstatt".to_owned(), kinds.cpu.name.clone())),
+        Some(&10_000)
+    );
+    assert_eq!(
+        balances.get(&("betrieb/werkstatt".to_owned(), kinds.memory.name.clone())),
+        Some(&14_400)
+    );
+    assert_eq!(
+        balances.get(&("betrieb/werkstatt".to_owned(), kinds.storage.name.clone())),
+        Some(&10)
+    );
+    assert_eq!(
+        balances.get(&("betrieb/werkstatt".to_owned(), kinds.own_node.name.clone())),
+        None
+    );
+
+    prom_srv.shutdown().await;
+    kernel_srv.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: Replaying the exact same UTC hour is strictly idempotent (`A-12`)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_replaying_same_utc_hour_is_idempotent_with_exact_deterministic_key() {
+    let kernel_srv = MockKernelServer::start().await;
+    let kinds = nordwerk_usage_kinds();
+    let bucket = UtcHourBucket::new(2026, 11, 23, 14).unwrap();
+
+    let metrics = StaticMetricsSource::default();
+    metrics.set(
+        "kern",
+        "2026-11-23T14Z",
+        StreamHostMetrics {
+            pods: vec![PodMetricSample {
+                pod_name: "vc-kern-0".to_owned(),
+                task_label: Some("betrieb".to_owned()),
+                is_synced_workload: false,
+                cpu_millicore_seconds: 5_000,
+                memory_mib_seconds: 7_200,
+            }],
+            pvcs: vec![PvcStorageSample {
+                pvc_name: "vc-kern-data".to_owned(),
+                storage_gib_hours: 5,
+            }],
+            own_pool_nodes: Vec::new(),
+        },
+    );
+    kernel_srv.set_stream_tasks("nordwerk", "kern", &[]);
+
+    let cfg = make_config(
+        "nordwerk-eu",
+        "nordwerk",
+        "ws.nordwerk.example.org",
+        &kernel_srv.base_url(),
+        "http://127.0.0.1:9090/api/v1/query",
+        kinds.clone(),
+        24,
+        1024,
+    );
+    let discovery = FakeDiscovery::new(vec![make_stream_target(
+        "kern",
+        Lifecycle::Active,
+        PoolKind::Shared,
+        true,
+    )]);
+    let client = HttpKernelMeteringClient::new(cfg.kernel_url(), cfg.http_timeout()).unwrap();
+    let clock = TestClock::at_iso("2026-11-23T15:01:00Z");
+
+    let mut reconciler = MeteringReconciler::new(cfg, discovery, metrics, client, clock).unwrap();
+
+    // First run appends once (`Accepted`).
+    let pass1 = reconciler.reconcile_hour(bucket).await.unwrap();
+    assert_eq!(pass1.accepted, 1);
+    assert_eq!(pass1.duplicate_idempotent, 0);
+
+    // Replaying exact same UTC hour produces the exact same key -> `DuplicateIdempotent`, 1 record!
+    let pass2 = reconciler.reconcile_hour(bucket).await.unwrap();
+    assert_eq!(pass2.accepted, 0);
+    assert_eq!(pass2.duplicate_idempotent, 1);
+    assert_eq!(
+        pass2.records[0].idempotency_key,
+        "host-usage/kern/2026-11-23T14Z"
+    );
+
+    assert_eq!(kernel_srv.append_http_calls(), 2);
+    assert_eq!(kernel_srv.journal().len(), 1);
+    assert_eq!(
+        kernel_srv
+            .balances()
+            .get(&("betrieb/kern".to_owned(), kinds.cpu.name.clone())),
+        Some(&5_000),
+        "idempotent replay must NEVER double-book kernel usage balances"
+    );
+    verify_standing_task_journal_invariant(
+        &kernel_srv.journal(),
+        "kern",
+        "2026-11-23T14Z",
+        &kinds.cpu.name,
+        5_000,
+    )
+    .unwrap();
+
+    kernel_srv.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Test 3: `usesKernel: true` excludes ONLY verified `stream-tasks` pods (`W14`)
+// and closes the `SPEC.md` v3 spoofed/unknown/unlabelled/betrieb loophole (`W12`)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_uses_kernel_true_excludes_only_verified_stream_tasks_and_catches_spoofing() {
+    let kernel_srv = MockKernelServer::start().await;
+    let prom_srv = MockPromServer::start().await;
+    let cluster = FakeClusterReader::default();
+
+    let label_prefix = "ws.nordwerk.example.org";
+    let kinds = nordwerk_usage_kinds();
+    let bucket = UtcHourBucket::new(2026, 11, 23, 14).unwrap();
+    let ns = "stream-lagerplanung";
+
+    // Known valid application Task belonging to `lagerplanung`: ONLY `c-planner-7`!
+    // Foreign stream `versand` owns `c-versand-99`, NOT `lagerplanung`.
+    kernel_srv.set_stream_tasks("nordwerk", "lagerplanung", &["c-planner-7"]);
+    kernel_srv.set_stream_tasks("nordwerk", "versand", &["c-versand-99"]);
+
+    // 1. Layer-owned control plane (`task = betrieb`, no syncer marker) -> INCLUDED (1000 ms)
+    cluster.add_pod(
+        ns,
+        make_k8s_pod("vc-lagerplanung-0", ns, label_prefix, Some("betrieb"), None),
+    );
+    prom_srv.add_pod_series(
+        ns,
+        bucket,
+        "vc-lagerplanung-0",
+        BTreeMap::new(),
+        "1",
+        "1048576",
+    );
+
+    // 2. Valid application-Task workload pod (`c-planner-7`, synced) -> EXCLUDED! (9000 ms)
+    cluster.add_pod(
+        ns,
+        make_k8s_pod(
+            "worker-valid",
+            ns,
+            label_prefix,
+            Some("c-planner-7"),
+            Some("vc-lagerplanung"),
+        ),
+    );
+    prom_srv.add_pod_series(ns, bucket, "worker-valid", BTreeMap::new(), "9", "5242880");
+
+    // 3. Unlabelled workload pod (`task = None`, synced) -> INCLUDED + warning (2000 ms)
+    cluster.add_pod(
+        ns,
+        make_k8s_pod(
+            "worker-unlabelled",
+            ns,
+            label_prefix,
+            None,
+            Some("vc-lagerplanung"),
+        ),
+    );
+    prom_srv.add_pod_series(
+        ns,
+        bucket,
+        "worker-unlabelled",
+        BTreeMap::new(),
+        "2",
+        "1048576",
+    );
+
+    // 4. `betrieb`-labelled workload pod (rule A5 defense-in-depth, synced) -> INCLUDED + warning (3000 ms)
+    cluster.add_pod(
+        ns,
+        make_k8s_pod(
+            "worker-betrieb",
+            ns,
+            label_prefix,
+            Some("betrieb"),
+            Some("vc-lagerplanung"),
+        ),
+    );
+    prom_srv.add_pod_series(
+        ns,
+        bucket,
+        "worker-betrieb",
+        BTreeMap::new(),
+        "3",
+        "1048576",
+    );
+
+    // 5. Spoofed / foreign-Stream Task workload pod (`c-versand-99`, synced) -> INCLUDED + warning (4000 ms)
+    cluster.add_pod(
+        ns,
+        make_k8s_pod(
+            "worker-spoofed",
+            ns,
+            label_prefix,
+            Some("c-versand-99"),
+            Some("vc-lagerplanung"),
+        ),
+    );
+    prom_srv.add_pod_series(
+        ns,
+        bucket,
+        "worker-spoofed",
+        BTreeMap::new(),
+        "4",
+        "1048576",
+    );
+
+    let cfg = make_config(
+        "nordwerk-eu",
+        "nordwerk",
+        label_prefix,
+        &kernel_srv.base_url(),
+        &prom_srv.query_url(),
+        kinds.clone(),
+        24,
+        1024,
+    );
+    let discovery = FakeDiscovery::new(vec![make_stream_target(
+        "lagerplanung",
+        Lifecycle::Active,
+        PoolKind::Shared,
+        true,
+    )]);
+    let metrics = PrometheusKubeMetricsSource::from_config(&cfg, cluster).unwrap();
+    let client = HttpKernelMeteringClient::new(cfg.kernel_url(), cfg.http_timeout()).unwrap();
+    let clock = TestClock::at_iso("2026-11-23T15:00:00Z");
+
+    ensure_parallel_safe_tracing();
+    let capture = LogCapture::default();
+    let subscriber = build_json_subscriber(LogLevel::Info, capture.clone());
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let mut reconciler = MeteringReconciler::new(cfg, discovery, metrics, client, clock).unwrap();
+    let report = reconciler.reconcile_hour(bucket).await.unwrap();
+    assert_eq!(report.accepted, 1);
+
+    // Expected CPU in betrieb/lagerplanung = 1000 (CP) + 2000 (unlabelled) + 3000 (betrieb) + 4000 (spoofed) = 10_000 ms!
+    // Valid application pod (9000 ms) is strictly EXCLUDED!
+    verify_standing_task_journal_invariant(
+        &kernel_srv.journal(),
+        "lagerplanung",
+        "2026-11-23T14Z",
+        &kinds.cpu.name,
+        10_000,
+    )
+    .unwrap();
+
+    // Expected memory = 4 included pods * 1 MiB = 4 * 3600 = 14_400 MiB-s (valid app pod's 5 MiB excluded).
+    assert_eq!(
+        kernel_srv
+            .balances()
+            .get(&("betrieb/lagerplanung".to_owned(), kinds.memory.name.clone())),
+        Some(&14_400)
+    );
+
+    // Structured warning logs emitted for spoofed/foreign, missing, and `betrieb` workload labels!
+    // Note: `build_json_subscriber` sets `.flatten_event(true)` so fields sit at the JSON root.
+    let log_lines = capture.lines();
+    let events: Vec<&str> = log_lines
+        .iter()
+        .filter_map(|v| v.get("event").and_then(|e| e.as_str()))
+        .collect();
+    assert!(
+        events.contains(&"metering_unverified_task_label_booked_to_standing_task"),
+        "expected spoofed/foreign Task warning in logs, got {events:?}"
+    );
+    assert!(
+        events.contains(&"metering_missing_task_label_booked_to_standing_task"),
+        "expected missing Task warning in logs, got {events:?}"
+    );
+    assert!(
+        events.contains(&"metering_standing_task_label_on_workload_pod"),
+        "expected betrieb-on-workload warning in logs, got {events:?}"
+    );
+    assert!(
+        events.contains(&"metering_usage_appended"),
+        "expected metering_usage_appended audit log, got {events:?}"
+    );
+    let appended_log = log_lines
+        .iter()
+        .find(|v| v.get("event").and_then(|e| e.as_str()) == Some("metering_usage_appended"))
+        .unwrap();
+    assert_eq!(
+        appended_log.get("task_id").and_then(|v| v.as_str()),
+        Some("betrieb")
+    );
+    assert_eq!(
+        appended_log.get("stream").and_then(|v| v.as_str()),
+        Some("lagerplanung")
+    );
+    assert_eq!(
+        appended_log.get("hour_utc").and_then(|v| v.as_str()),
+        Some("2026-11-23T14Z")
+    );
+    assert_eq!(
+        appended_log.get("idempotency_key").and_then(|v| v.as_str()),
+        Some("host-usage/lagerplanung/2026-11-23T14Z")
+    );
+    assert_eq!(
+        appended_log.get("outcome").and_then(|v| v.as_str()),
+        Some("accepted")
+    );
+    assert_no_price_or_currency_fields(appended_log);
+
+    prom_srv.shutdown().await;
+    kernel_srv.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Test 4: `usesKernel: false` includes EVERY pod even when carrying a Task label
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_uses_kernel_false_includes_all_pods_even_with_task_label() {
+    let kernel_srv = MockKernelServer::start().await;
+    let kinds = nordwerk_usage_kinds();
+    let bucket = UtcHourBucket::new(2026, 11, 23, 14).unwrap();
+
+    // Even if the kernel happens to know `app-task-99`, a `usesKernel: false` Stream never
+    // excludes workload pods from `betrieb/<stream>` (`SPEC.md` §9, `D18`).
+    kernel_srv.set_stream_tasks("nordwerk", "sandbox", &["app-task-99"]);
+
+    let metrics = StaticMetricsSource::default();
+    metrics.set(
+        "sandbox",
+        "2026-11-23T14Z",
+        StreamHostMetrics {
+            pods: vec![
+                PodMetricSample {
+                    pod_name: "vc-sandbox-0".to_owned(),
+                    task_label: Some("betrieb".to_owned()),
+                    is_synced_workload: false,
+                    cpu_millicore_seconds: 1_500,
+                    memory_mib_seconds: 3_600,
+                },
+                PodMetricSample {
+                    pod_name: "tenant-worker-1".to_owned(),
+                    task_label: Some("app-task-99".to_owned()),
+                    is_synced_workload: true,
+                    cpu_millicore_seconds: 8_500,
+                    memory_mib_seconds: 7_200,
+                },
+            ],
+            pvcs: Vec::new(),
+            own_pool_nodes: Vec::new(),
+        },
+    );
+
+    let cfg = make_config(
+        "nordwerk-eu",
+        "nordwerk",
+        "ws.nordwerk.example.org",
+        &kernel_srv.base_url(),
+        "http://127.0.0.1:9090/api/v1/query",
+        kinds.clone(),
+        24,
+        1024,
+    );
+    let discovery = FakeDiscovery::new(vec![make_stream_target(
+        "sandbox",
+        Lifecycle::Active,
+        PoolKind::Shared,
+        false,
+    )]);
+    let client = HttpKernelMeteringClient::new(cfg.kernel_url(), cfg.http_timeout()).unwrap();
+    let clock = TestClock::at_iso("2026-11-23T15:00:00Z");
+
+    let mut reconciler = MeteringReconciler::new(cfg, discovery, metrics, client, clock).unwrap();
+    let report = reconciler.reconcile_hour(bucket).await.unwrap();
+    assert_eq!(report.accepted, 1);
+
+    // Zero calls to `stream-tasks` for `usesKernel: false` Streams.
+    assert!(kernel_srv.stream_tasks_calls().is_empty());
+
+    // Total CPU = 1_500 + 8_500 = 10_000 (the task-labelled workload pod IS included!).
+    verify_standing_task_journal_invariant(
+        &kernel_srv.journal(),
+        "sandbox",
+        "2026-11-23T14Z",
+        &kinds.cpu.name,
+        10_000,
+    )
+    .unwrap();
+    assert_eq!(
+        kernel_srv
+            .balances()
+            .get(&("betrieb/sandbox".to_owned(), kinds.memory.name.clone())),
+        Some(&10_800)
+    );
+
+    kernel_srv.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Test 5: Kernel outage resilience (`SPEC.md` §10.2) — buffers 2 hours cleanly
+// and replays with EXACT original deterministic keys upon recovery
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_kernel_outage_buffers_two_hours_and_replays_exact_deterministic_keys_on_recovery() {
+    let kernel_srv = MockKernelServer::start().await;
+    let kinds = nordwerk_usage_kinds();
+    kernel_srv.set_stream_tasks("nordwerk", "kern", &["c-job-1"]);
+
+    let metrics = StaticMetricsSource::default();
+    // Hour 14Z metrics:
+    metrics.set(
+        "kern",
+        "2026-11-23T14Z",
+        StreamHostMetrics {
+            pods: vec![
+                PodMetricSample {
+                    pod_name: "vc-kern-0".to_owned(),
+                    task_label: Some("betrieb".to_owned()),
+                    is_synced_workload: false,
+                    cpu_millicore_seconds: 1_100,
+                    memory_mib_seconds: 2_000,
+                },
+                PodMetricSample {
+                    pod_name: "app-job".to_owned(),
+                    task_label: Some("c-job-1".to_owned()),
+                    is_synced_workload: true,
+                    cpu_millicore_seconds: 9_900,
+                    memory_mib_seconds: 8_000,
+                },
+            ],
+            pvcs: Vec::new(),
+            own_pool_nodes: Vec::new(),
+        },
+    );
+    metrics.set(
+        "plain",
+        "2026-11-23T14Z",
+        StreamHostMetrics {
+            pods: vec![PodMetricSample {
+                pod_name: "vc-plain-0".to_owned(),
+                task_label: Some("betrieb".to_owned()),
+                is_synced_workload: false,
+                cpu_millicore_seconds: 2_200,
+                memory_mib_seconds: 3_000,
+            }],
+            pvcs: Vec::new(),
+            own_pool_nodes: Vec::new(),
+        },
+    );
+    // Hour 15Z metrics (distinct quantities to prove each hour's exact snapshot is preserved!):
+    metrics.set(
+        "kern",
+        "2026-11-23T15Z",
+        StreamHostMetrics {
+            pods: vec![PodMetricSample {
+                pod_name: "vc-kern-0".to_owned(),
+                task_label: Some("betrieb".to_owned()),
+                is_synced_workload: false,
+                cpu_millicore_seconds: 1_500,
+                memory_mib_seconds: 2_500,
+            }],
+            pvcs: Vec::new(),
+            own_pool_nodes: Vec::new(),
+        },
+    );
+    metrics.set(
+        "plain",
+        "2026-11-23T15Z",
+        StreamHostMetrics {
+            pods: vec![PodMetricSample {
+                pod_name: "vc-plain-0".to_owned(),
+                task_label: Some("betrieb".to_owned()),
+                is_synced_workload: false,
+                cpu_millicore_seconds: 2_600,
+                memory_mib_seconds: 3_500,
+            }],
+            pvcs: Vec::new(),
+            own_pool_nodes: Vec::new(),
+        },
+    );
+
+    let cfg = make_config(
+        "nordwerk-eu",
+        "nordwerk",
+        "ws.nordwerk.example.org",
+        &kernel_srv.base_url(),
+        "http://127.0.0.1:9090/api/v1/query",
+        kinds.clone(),
+        24,
+        1024,
+    );
+    let discovery = FakeDiscovery::new(vec![
+        make_stream_target("kern", Lifecycle::Active, PoolKind::Shared, true),
+        make_stream_target("plain", Lifecycle::Active, PoolKind::Shared, false),
+    ]);
+    let client = HttpKernelMeteringClient::new(cfg.kernel_url(), cfg.http_timeout()).unwrap();
+    let clock = TestClock::at_iso("2026-11-23T15:02:00Z");
+
+    let mut reconciler =
+        MeteringReconciler::new(cfg, discovery, metrics, client, clock.clone()).unwrap();
+
+    // Put mock kernel into 503 outage mode for 2 hours!
+    kernel_srv.set_outage(true);
+
+    // Tick 1 at 15:02Z (completed hour 14Z): both Streams deferred cleanly.
+    let t1 = reconciler.reconcile_tick().await.unwrap();
+    assert_eq!(t1.accepted, 0);
+    assert_eq!(t1.deferred, 2);
+    assert_eq!(reconciler.pending_len(), 2);
+
+    // Tick 2 at 16:02Z (completed hour 15Z): both new buckets added, all 4 deferred cleanly.
+    clock.set_iso("2026-11-23T16:02:00Z");
+    let t2 = reconciler.reconcile_tick().await.unwrap();
+    assert_eq!(t2.accepted, 0);
+    assert_eq!(t2.deferred, 4);
+    assert_eq!(reconciler.pending_len(), 4);
+    assert!(kernel_srv.journal().is_empty());
+
+    // Verify exact deterministic keys held in chronological `(bucket, stream)` order in buffer.
+    let buffered_keys: Vec<String> = reconciler
+        .pending_buffer()
+        .keys_in_order()
+        .iter()
+        .map(|k| k.idempotency_key())
+        .collect();
+    assert_eq!(
+        buffered_keys,
+        vec![
+            "host-usage/kern/2026-11-23T14Z",
+            "host-usage/plain/2026-11-23T14Z",
+            "host-usage/kern/2026-11-23T15Z",
+            "host-usage/plain/2026-11-23T15Z",
+        ]
+    );
+
+    // Kernel recovers! Next tick at 16:05Z replays all 4 buffered buckets cleanly.
+    kernel_srv.set_outage(false);
+    clock.set_iso("2026-11-23T16:05:00Z");
+    let t3 = reconciler.reconcile_tick().await.unwrap();
+    assert_eq!(t3.accepted, 4);
+    assert_eq!(t3.deferred, 0);
+    assert_eq!(reconciler.pending_len(), 0);
+
+    let journal = kernel_srv.journal();
+    assert_eq!(journal.len(), 4);
+    verify_standing_task_journal_invariant(
+        &journal,
+        "kern",
+        "2026-11-23T14Z",
+        &kinds.cpu.name,
+        1_100,
+    )
+    .unwrap();
+    verify_standing_task_journal_invariant(
+        &journal,
+        "plain",
+        "2026-11-23T14Z",
+        &kinds.cpu.name,
+        2_200,
+    )
+    .unwrap();
+    verify_standing_task_journal_invariant(
+        &journal,
+        "kern",
+        "2026-11-23T15Z",
+        &kinds.cpu.name,
+        1_500,
+    )
+    .unwrap();
+    verify_standing_task_journal_invariant(
+        &journal,
+        "plain",
+        "2026-11-23T15Z",
+        &kinds.cpu.name,
+        2_600,
+    )
+    .unwrap();
+
+    // Total cumulative kernel balances across both hours:
+    assert_eq!(
+        kernel_srv
+            .balances()
+            .get(&("betrieb/kern".to_owned(), kinds.cpu.name.clone())),
+        Some(&(1_100 + 1_500))
+    );
+    assert_eq!(
+        kernel_srv
+            .balances()
+            .get(&("betrieb/plain".to_owned(), kinds.cpu.name.clone())),
+        Some(&(2_200 + 2_600))
+    );
+
+    kernel_srv.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Test 6: Sleeping Stream books retained PVC storage; completely empty Stream skips
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_sleeping_stream_books_retained_pvc_and_empty_stream_skips_cleanly() {
+    let kernel_srv = MockKernelServer::start().await;
+    let kinds = nordwerk_usage_kinds();
+    let bucket = UtcHourBucket::new(2026, 11, 23, 14).unwrap();
+
+    let metrics = StaticMetricsSource::default();
+    metrics.set(
+        "asleep",
+        "2026-11-23T14Z",
+        StreamHostMetrics {
+            pods: Vec::new(),
+            pvcs: vec![PvcStorageSample {
+                pvc_name: "vc-asleep-sqlite".to_owned(),
+                storage_gib_hours: 5,
+            }],
+            own_pool_nodes: Vec::new(),
+        },
+    );
+    metrics.set(
+        "empty-detached",
+        "2026-11-23T14Z",
+        StreamHostMetrics::default(),
+    );
+
+    let cfg = make_config(
+        "nordwerk-eu",
+        "nordwerk",
+        "ws.nordwerk.example.org",
+        &kernel_srv.base_url(),
+        "http://127.0.0.1:9090/api/v1/query",
+        kinds.clone(),
+        24,
+        1024,
+    );
+    let discovery = FakeDiscovery::new(vec![
+        make_stream_target("asleep", Lifecycle::Sleeping, PoolKind::Own, false),
+        make_stream_target(
+            "empty-detached",
+            Lifecycle::Detached,
+            PoolKind::Shared,
+            false,
+        ),
+    ]);
+    let client = HttpKernelMeteringClient::new(cfg.kernel_url(), cfg.http_timeout()).unwrap();
+    let clock = TestClock::at_iso("2026-11-23T15:00:00Z");
+
+    let mut reconciler = MeteringReconciler::new(cfg, discovery, metrics, client, clock).unwrap();
+    let report = reconciler.reconcile_hour(bucket).await.unwrap();
+
+    assert_eq!(report.accepted, 1);
+    assert_eq!(report.skipped_empty, 1);
+    assert_eq!(kernel_srv.journal().len(), 1);
+    let rec = kernel_srv
+        .journal()
+        .get("host-usage/asleep/2026-11-23T14Z")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        rec.entries,
+        vec![UsageEntry {
+            kind: kinds.storage.name,
+            quantity: 5,
+        }]
+    );
+
+    kernel_srv.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Test 7: Startup backfill window & bounded buffer eviction without panicking
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_startup_backfill_and_bounded_buffer_eviction() {
+    let kernel_srv = MockKernelServer::start().await;
+    let kinds = nordwerk_usage_kinds();
+    let metrics = StaticMetricsSource::default();
+    for h in ["2026-11-23T12Z", "2026-11-23T13Z", "2026-11-23T14Z"] {
+        metrics.set(
+            "alpha",
+            h,
+            StreamHostMetrics {
+                pods: vec![PodMetricSample {
+                    pod_name: "vc-alpha-0".to_owned(),
+                    task_label: Some("betrieb".to_owned()),
+                    is_synced_workload: false,
+                    cpu_millicore_seconds: 1_000,
+                    memory_mib_seconds: 500,
+                }],
+                pvcs: Vec::new(),
+                own_pool_nodes: Vec::new(),
+            },
+        );
+    }
+
+    // Part A: startup backfill of 3 hours converges cleanly and is idempotent on restart.
+    let cfg = make_config(
+        "nordwerk-eu",
+        "nordwerk",
+        "ws.nordwerk.example.org",
+        &kernel_srv.base_url(),
+        "http://127.0.0.1:9090/api/v1/query",
+        kinds.clone(),
+        3,
+        1024,
+    );
+    let discovery = FakeDiscovery::new(vec![make_stream_target(
+        "alpha",
+        Lifecycle::Active,
+        PoolKind::Shared,
+        false,
+    )]);
+    let client = HttpKernelMeteringClient::new(cfg.kernel_url(), cfg.http_timeout()).unwrap();
+    let clock = TestClock::at_iso("2026-11-23T15:10:00Z");
+
+    let mut r1 = MeteringReconciler::new(
+        cfg.clone(),
+        discovery.clone(),
+        metrics.clone(),
+        client.clone(),
+        clock.clone(),
+    )
+    .unwrap();
+    let rep1 = r1.reconcile_startup_backfill().await.unwrap();
+    assert_eq!(rep1.accepted, 3);
+    assert_eq!(kernel_srv.journal().len(), 3);
+
+    // Simulated controller restart runs startup backfill again -> all 3 idempotent!
+    let mut r2 = MeteringReconciler::new(
+        cfg,
+        discovery.clone(),
+        metrics.clone(),
+        client.clone(),
+        clock.clone(),
+    )
+    .unwrap();
+    let rep2 = r2.reconcile_startup_backfill().await.unwrap();
+    assert_eq!(rep2.accepted, 0);
+    assert_eq!(rep2.duplicate_idempotent, 3);
+    assert_eq!(kernel_srv.journal().len(), 3);
+
+    // Part B: buffer cap = 2 during outage evicts oldest deterministically without panicking.
+    kernel_srv.set_outage(true);
+    let small_cfg = make_config(
+        "nordwerk-eu",
+        "nordwerk",
+        "ws.nordwerk.example.org",
+        &kernel_srv.base_url(),
+        "http://127.0.0.1:9090/api/v1/query",
+        kinds,
+        3,
+        2,
+    );
+    let mut r_bounded =
+        MeteringReconciler::new(small_cfg, discovery, metrics, client, clock).unwrap();
+    let rep_evict = r_bounded.reconcile_startup_backfill().await.unwrap();
+    assert_eq!(rep_evict.evicted_on_enqueue, 1);
+    assert_eq!(rep_evict.deferred, 2);
+    assert_eq!(r_bounded.pending_len(), 2);
+    assert_eq!(r_bounded.pending_buffer().evicted_total(), 1);
+    let kept: Vec<String> = r_bounded
+        .pending_buffer()
+        .keys_in_order()
+        .iter()
+        .map(|k| k.bucket.format_utc_hour())
+        .collect();
+    assert_eq!(kept, vec!["2026-11-23T13Z", "2026-11-23T14Z"]);
+
+    kernel_srv.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Test 8: Disjoint `usageKinds` vocabularies (`W7` — zero hardcoded kind names)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_disjoint_usage_kinds_vocabularies_w7_zero_hardcoded_names() {
+    let kernel_a = MockKernelServer::start().await;
+    let kernel_b = MockKernelServer::start().await;
+    let bucket = UtcHourBucket::new(2026, 11, 23, 14).unwrap();
+
+    let raw_metrics = StreamHostMetrics {
+        pods: vec![PodMetricSample {
+            pod_name: "cp-0".to_owned(),
+            task_label: Some("betrieb".to_owned()),
+            is_synced_workload: false,
+            cpu_millicore_seconds: 12_345,
+            memory_mib_seconds: 67_890,
+        }],
+        pvcs: vec![PvcStorageSample {
+            pvc_name: "pvc-0".to_owned(),
+            storage_gib_hours: 15,
+        }],
+        own_pool_nodes: vec![OwnPoolNodeSample {
+            node_name: "node-0".to_owned(),
+            node_seconds: 3_600,
+        }],
+    };
+
+    // Vocabulary A: nordwerk
+    let kinds_a = nordwerk_usage_kinds();
+    let metrics_a = StaticMetricsSource::default();
+    metrics_a.set("versand", "2026-11-23T14Z", raw_metrics.clone());
+    let cfg_a = make_config(
+        "nordwerk-eu",
+        "nordwerk",
+        "ws.nordwerk.example.org",
+        &kernel_a.base_url(),
+        "http://127.0.0.1:9090/api/v1/query",
+        kinds_a.clone(),
+        24,
+        1024,
+    );
+    let mut rec_a = MeteringReconciler::new(
+        cfg_a.clone(),
+        FakeDiscovery::new(vec![make_stream_target(
+            "versand",
+            Lifecycle::Active,
+            PoolKind::Own,
+            false,
+        )]),
+        metrics_a,
+        HttpKernelMeteringClient::new(cfg_a.kernel_url(), cfg_a.http_timeout()).unwrap(),
+        TestClock::at_iso("2026-11-23T15:00:00Z"),
+    )
+    .unwrap();
+    rec_a.reconcile_hour(bucket).await.unwrap();
+
+    // Vocabulary B: suedlicht (completely disjoint installation, Factory, Stream, labelPrefix, usageKinds)
+    let kinds_b = suedlicht_usage_kinds();
+    let metrics_b = StaticMetricsSource::default();
+    metrics_b.set("harbor-ops", "2026-11-23T14Z", raw_metrics);
+    let cfg_b = make_config(
+        "suedlicht-ap",
+        "suedlicht",
+        "mesh.suedlicht.example.net",
+        &kernel_b.base_url(),
+        "http://127.0.0.1:9090/api/v1/query",
+        kinds_b.clone(),
+        24,
+        1024,
+    );
+    let mut rec_b = MeteringReconciler::new(
+        cfg_b.clone(),
+        FakeDiscovery::new(vec![make_stream_target(
+            "harbor-ops",
+            Lifecycle::Active,
+            PoolKind::Own,
+            false,
+        )]),
+        metrics_b,
+        HttpKernelMeteringClient::new(cfg_b.kernel_url(), cfg_b.http_timeout()).unwrap(),
+        TestClock::at_iso("2026-11-23T15:00:00Z"),
+    )
+    .unwrap();
+    rec_b.reconcile_hour(bucket).await.unwrap();
+
+    let rec_a_entry = kernel_a
+        .journal()
+        .get("host-usage/versand/2026-11-23T14Z")
+        .unwrap()
+        .clone();
+    let rec_b_entry = kernel_b
+        .journal()
+        .get("host-usage/harbor-ops/2026-11-23T14Z")
+        .unwrap()
+        .clone();
+
+    let kinds_set_a: BTreeSet<&str> = rec_a_entry
+        .entries
+        .iter()
+        .map(|e| e.kind.as_str())
+        .collect();
+    let kinds_set_b: BTreeSet<&str> = rec_b_entry
+        .entries
+        .iter()
+        .map(|e| e.kind.as_str())
+        .collect();
+    assert!(
+        kinds_set_a.is_disjoint(&kinds_set_b),
+        "W7: disjoint usageKinds vocabularies must share zero kind names"
+    );
+
+    let map_a: BTreeMap<&str, u64> = rec_a_entry
+        .entries
+        .iter()
+        .map(|e| (e.kind.as_str(), e.quantity))
+        .collect();
+    let map_b: BTreeMap<&str, u64> = rec_b_entry
+        .entries
+        .iter()
+        .map(|e| (e.kind.as_str(), e.quantity))
+        .collect();
+
+    assert_eq!(map_a.get(kinds_a.cpu.name.as_str()), Some(&12_345));
+    assert_eq!(map_a.get(kinds_a.memory.name.as_str()), Some(&67_890));
+    assert_eq!(map_a.get(kinds_a.storage.name.as_str()), Some(&15));
+    assert_eq!(map_a.get(kinds_a.own_node.name.as_str()), Some(&3_600));
+
+    assert_eq!(map_b.get(kinds_b.cpu.name.as_str()), Some(&12_345));
+    assert_eq!(map_b.get(kinds_b.memory.name.as_str()), Some(&67_890));
+    assert_eq!(map_b.get(kinds_b.storage.name.as_str()), Some(&15));
+    assert_eq!(map_b.get(kinds_b.own_node.name.as_str()), Some(&3_600));
+
+    kernel_a.shutdown().await;
+    kernel_b.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Test 9: Zero-price invariant (`W21`) on actual HTTP wire JSON payloads
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_zero_price_or_currency_fields_on_serialized_wire_payload_w21() {
+    let kernel_srv = MockKernelServer::start().await;
+    let kinds = nordwerk_usage_kinds();
+    let bucket = UtcHourBucket::new(2026, 11, 23, 14).unwrap();
+
+    let metrics = StaticMetricsSource::default();
+    metrics.set(
+        "abrechnung",
+        "2026-11-23T14Z",
+        StreamHostMetrics {
+            pods: vec![PodMetricSample {
+                pod_name: "vc-abrechnung-0".to_owned(),
+                task_label: Some("betrieb".to_owned()),
+                is_synced_workload: false,
+                cpu_millicore_seconds: 4_000,
+                memory_mib_seconds: 8_000,
+            }],
+            pvcs: vec![PvcStorageSample {
+                pvc_name: "vc-abrechnung-db".to_owned(),
+                storage_gib_hours: 10,
+            }],
+            own_pool_nodes: vec![OwnPoolNodeSample {
+                node_name: "node-a".to_owned(),
+                node_seconds: 3_600,
+            }],
+        },
+    );
+
+    let cfg = make_config(
+        "nordwerk-eu",
+        "nordwerk",
+        "ws.nordwerk.example.org",
+        &kernel_srv.base_url(),
+        "http://127.0.0.1:9090/api/v1/query",
+        kinds,
+        24,
+        1024,
+    );
+    let mut reconciler = MeteringReconciler::new(
+        cfg.clone(),
+        FakeDiscovery::new(vec![make_stream_target(
+            "abrechnung",
+            Lifecycle::Active,
+            PoolKind::Own,
+            false,
+        )]),
+        metrics,
+        HttpKernelMeteringClient::new(cfg.kernel_url(), cfg.http_timeout()).unwrap(),
+        TestClock::at_iso("2026-11-23T15:00:00Z"),
+    )
+    .unwrap();
+    reconciler.reconcile_hour(bucket).await.unwrap();
+
+    let raw_bodies = kernel_srv.raw_append_bodies();
+    assert_eq!(raw_bodies.len(), 1);
+    let wire_json: serde_json::Value = serde_json::from_str(&raw_bodies[0]).unwrap();
+    assert_no_price_or_currency_fields(&wire_json);
+
+    // Also verify `UsageAppendRequest` deserialization rejects injected price/currency fields.
+    let poisoned = r#"{
+        "factory": "nordwerk",
+        "stream": "abrechnung",
+        "task": "betrieb/abrechnung",
+        "idempotency_key": "host-usage/abrechnung/2026-11-23T14Z",
+        "hour_utc": "2026-11-23T14Z",
+        "currency": "EUR",
+        "entries": [{"kind": "host_cpu_mcpu_h", "quantity": 4000, "price": 12}]
+    }"#;
+    assert!(serde_json::from_str::<UsageAppendRequest>(poisoned).is_err());
+
+    kernel_srv.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Test 10: Planted fault (a) — including a valid application-Task pod in
+// `betrieb/<stream>` sums FAILS the `C` invariant check!
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_planted_fault_including_valid_application_task_pod_fails_c_invariant() {
+    let kernel_srv = MockKernelServer::start().await;
+    let kinds = nordwerk_usage_kinds();
+    let bucket = UtcHourBucket::new(2026, 11, 23, 14).unwrap();
+    kernel_srv.set_stream_tasks("nordwerk", "kern", &["c-verified-app"]);
+
+    let pods = vec![
+        PodMetricSample {
+            pod_name: "vc-kern-0".to_owned(),
+            task_label: Some("betrieb".to_owned()),
+            is_synced_workload: false,
+            cpu_millicore_seconds: 1_000,
+            memory_mib_seconds: 2_000,
+        },
+        PodMetricSample {
+            pod_name: "app-worker-1".to_owned(),
+            task_label: Some("c-verified-app".to_owned()),
+            is_synced_workload: true,
+            cpu_millicore_seconds: 7_500,
+            memory_mib_seconds: 9_000,
+        },
+    ];
+    let expected_standing_cpu = 1_000_u64;
+
+    // Planted fault: naively sums ALL pods (double-booking `c-verified-app` into `betrieb/kern`!).
+    let faulty_cpu_sum: u64 = pods.iter().map(|p| p.cpu_millicore_seconds).sum();
+    let faulty_req = UsageAppendRequest::new(
+        "nordwerk",
+        StreamName::parse("kern").unwrap(),
+        bucket,
+        vec![UsageEntry {
+            kind: kinds.cpu.name.clone(),
+            quantity: faulty_cpu_sum,
+        }],
+    )
+    .unwrap();
+    let client =
+        HttpKernelMeteringClient::new(&kernel_srv.base_url(), Duration::from_secs(5)).unwrap();
+    let outcome = client.usage_append(&faulty_req).await.unwrap();
+    assert_eq!(outcome, UsageAppendOutcome::Accepted);
+
+    // The C invariant MUST catch and FAIL on the planted double-booking fault!
+    let fault_check = verify_standing_task_journal_invariant(
+        &kernel_srv.journal(),
+        "kern",
+        "2026-11-23T14Z",
+        &kinds.cpu.name,
+        expected_standing_cpu,
+    );
+    assert!(
+        fault_check.is_err(),
+        "planted fault double-booking application-Task pod MUST fail C invariant"
+    );
+
+    // Control proof: running the real MeteringReconciler against a fresh mock kernel PASSES!
+    let clean_kernel = MockKernelServer::start().await;
+    clean_kernel.set_stream_tasks("nordwerk", "kern", &["c-verified-app"]);
+    let metrics = StaticMetricsSource::default();
+    metrics.set(
+        "kern",
+        "2026-11-23T14Z",
+        StreamHostMetrics {
+            pods,
+            pvcs: Vec::new(),
+            own_pool_nodes: Vec::new(),
+        },
+    );
+    let cfg = make_config(
+        "nordwerk-eu",
+        "nordwerk",
+        "ws.nordwerk.example.org",
+        &clean_kernel.base_url(),
+        "http://127.0.0.1:9090/api/v1/query",
+        kinds.clone(),
+        24,
+        1024,
+    );
+    let mut reconciler = MeteringReconciler::new(
+        cfg.clone(),
+        FakeDiscovery::new(vec![make_stream_target(
+            "kern",
+            Lifecycle::Active,
+            PoolKind::Shared,
+            true,
+        )]),
+        metrics,
+        HttpKernelMeteringClient::new(cfg.kernel_url(), cfg.http_timeout()).unwrap(),
+        TestClock::at_iso("2026-11-23T15:00:00Z"),
+    )
+    .unwrap();
+    reconciler.reconcile_hour(bucket).await.unwrap();
+    verify_standing_task_journal_invariant(
+        &clean_kernel.journal(),
+        "kern",
+        "2026-11-23T14Z",
+        &kinds.cpu.name,
+        expected_standing_cpu,
+    )
+    .unwrap();
+
+    clean_kernel.shutdown().await;
+    kernel_srv.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Test 11: Planted fault (b) — random/non-deterministic key on retry FAILS both
+// `HttpKernelMeteringClient` validation AND the `C` journal uniqueness invariant!
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_planted_fault_random_non_deterministic_key_on_retry_fails_c_tests() {
+    let kernel_srv = MockKernelServer::start().await;
+    let kinds = nordwerk_usage_kinds();
+    let stream = StreamName::parse("kern").unwrap();
+    let bucket = UtcHourBucket::new(2026, 11, 23, 14).unwrap();
+    let client =
+        HttpKernelMeteringClient::new(&kernel_srv.base_url(), Duration::from_secs(5)).unwrap();
+
+    // 1. Real client refuses non-deterministic / random UUID idempotency keys before hitting wire.
+    let random_key_req = UsageAppendRequest {
+        factory: "nordwerk".to_owned(),
+        stream: stream.clone(),
+        task: "betrieb/kern".to_owned(),
+        idempotency_key: "host-usage/kern/550e8400-e29b-41d4-a716-446655440000".to_owned(),
+        hour_utc: bucket.format_utc_hour(),
+        entries: vec![UsageEntry {
+            kind: kinds.cpu.name.clone(),
+            quantity: 1_000,
+        }],
+    };
+    let err = client.usage_append(&random_key_req).await.unwrap_err();
+    assert_eq!(err.code(), "metering-invalid-request");
+    assert_eq!(err.class(), ErrorClass::Invalid);
+    assert_eq!(
+        kernel_srv.append_http_calls(),
+        0,
+        "client must refuse non-deterministic key before touching wire"
+    );
+
+    // 2. Planted raw HTTP fault bypassing client validation with two distinct random keys on retry
+    //    produces duplicate journal entries and MUST FAIL the C journal uniqueness invariant!
+    for key in [
+        "host-usage/kern/rand-attempt-1",
+        "host-usage/kern/rand-attempt-2",
+    ] {
+        let body = serde_json::json!({
+            "factory": "nordwerk",
+            "stream": "kern",
+            "task": "betrieb/kern",
+            "idempotency_key": key,
+            "hour_utc": "2026-11-23T14Z",
+            "entries": [{"kind": &kinds.cpu.name, "quantity": 1000}]
+        })
+        .to_string();
+        let mut tcp = TcpStream::connect(kernel_srv.addr).await.unwrap();
+        let req = format!(
+            "POST /v1/usage-append HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nIdempotency-Key: {key}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        tcp.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        let _ = tcp.read_to_end(&mut resp).await;
+    }
+
+    // Two duplicate records landed in the kernel journal -> C invariant MUST fail!
+    let fault_check = verify_standing_task_journal_invariant(
+        &kernel_srv.journal(),
+        "kern",
+        "2026-11-23T14Z",
+        &kinds.cpu.name,
+        1_000,
+    );
+    assert!(
+        fault_check.is_err(),
+        "planted random-key retry fault MUST fail C uniqueness invariant"
+    );
+
+    kernel_srv.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Test 12: 409 payload mismatch on identical key fails permanently (never
+// misclassified as DuplicateIdempotent, never wedges retry buffer)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_idempotency_conflict_different_payload_same_key_fails_permanently() {
+    let kernel_srv = MockKernelServer::start().await;
+    let kinds = nordwerk_usage_kinds();
+    let stream = StreamName::parse("kern").unwrap();
+    let bucket = UtcHourBucket::new(2026, 11, 23, 14).unwrap();
+    let client =
+        HttpKernelMeteringClient::new(&kernel_srv.base_url(), Duration::from_secs(5)).unwrap();
+
+    // First booking accepted.
+    let first = UsageAppendRequest::new(
+        "nordwerk",
+        stream.clone(),
+        bucket,
+        vec![UsageEntry {
+            kind: kinds.cpu.name.clone(),
+            quantity: 1_000,
+        }],
+    )
+    .unwrap();
+    assert_eq!(
+        client.usage_append(&first).await.unwrap(),
+        UsageAppendOutcome::Accepted
+    );
+
+    // Replaying the same key with a DIFFERENT quantity -> 409 Conflict -> IdempotencyConflict!
+    let conflicting = UsageAppendRequest::new(
+        "nordwerk",
+        stream,
+        bucket,
+        vec![UsageEntry {
+            kind: kinds.cpu.name.clone(),
+            quantity: 9_999,
+        }],
+    )
+    .unwrap();
+    let err = client.usage_append(&conflicting).await.unwrap_err();
+    assert!(matches!(err, MeteringError::IdempotencyConflict { .. }));
+    assert_eq!(err.class(), ErrorClass::Invalid);
+
+    // Through the reconciler, a permanent conflict is recorded as FailedPermanent and dropped so
+    // it never wedges the pending buffer for subsequent hours.
+    let metrics = StaticMetricsSource::default();
+    metrics.set(
+        "kern",
+        "2026-11-23T14Z",
+        StreamHostMetrics {
+            pods: vec![PodMetricSample {
+                pod_name: "vc-kern-0".to_owned(),
+                task_label: Some("betrieb".to_owned()),
+                is_synced_workload: false,
+                cpu_millicore_seconds: 9_999,
+                memory_mib_seconds: 0,
+            }],
+            pvcs: Vec::new(),
+            own_pool_nodes: Vec::new(),
+        },
+    );
+    let cfg = make_config(
+        "nordwerk-eu",
+        "nordwerk",
+        "ws.nordwerk.example.org",
+        &kernel_srv.base_url(),
+        "http://127.0.0.1:9090/api/v1/query",
+        kinds,
+        24,
+        1024,
+    );
+    let mut reconciler = MeteringReconciler::new(
+        cfg,
+        FakeDiscovery::new(vec![make_stream_target(
+            "kern",
+            Lifecycle::Active,
+            PoolKind::Shared,
+            false,
+        )]),
+        metrics,
+        client,
+        TestClock::at_iso("2026-11-23T15:00:00Z"),
+    )
+    .unwrap();
+    let report = reconciler.reconcile_hour(bucket).await.unwrap();
+    assert_eq!(report.failed_permanent, 1);
+    assert_eq!(
+        report.records[0].outcome,
+        StreamMeteringOutcome::FailedPermanent {
+            error_code: "metering-idempotency-conflict"
+        }
+    );
+    assert_eq!(reconciler.pending_len(), 0);
+
+    kernel_srv.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Test 13: Prometheus telemetry outage (`503`) buffers `AwaitingMetrics` and
+// re-queries historical UTC hour cleanly on recovery (`SPEC.md` §10.2)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_prometheus_outage_buffers_awaiting_metrics_and_recovers_with_same_key() {
+    let kernel_srv = MockKernelServer::start().await;
+    let prom_srv = MockPromServer::start().await;
+    let cluster = FakeClusterReader::default();
+
+    let label_prefix = "ws.nordwerk.example.org";
+    let kinds = nordwerk_usage_kinds();
+    let bucket = UtcHourBucket::new(2026, 11, 23, 14).unwrap();
+    let ns = "stream-tele";
+
+    cluster.add_pod(
+        ns,
+        make_k8s_pod("vc-tele-0", ns, label_prefix, Some("betrieb"), None),
+    );
+    prom_srv.add_pod_series(ns, bucket, "vc-tele-0", BTreeMap::new(), "3.5", "1048576");
+
+    let cfg = make_config(
+        "nordwerk-eu",
+        "nordwerk",
+        label_prefix,
+        &kernel_srv.base_url(),
+        &prom_srv.query_url(),
+        kinds.clone(),
+        24,
+        1024,
+    );
+    let discovery = FakeDiscovery::new(vec![make_stream_target(
+        "tele",
+        Lifecycle::Active,
+        PoolKind::Shared,
+        false,
+    )]);
+    let metrics = PrometheusKubeMetricsSource::from_config(&cfg, cluster).unwrap();
+    let client = HttpKernelMeteringClient::new(cfg.kernel_url(), cfg.http_timeout()).unwrap();
+    let clock = TestClock::at_iso("2026-11-23T15:01:00Z");
+
+    let mut reconciler = MeteringReconciler::new(cfg, discovery, metrics, client, clock).unwrap();
+
+    // Prometheus is down (503) at the hour boundary.
+    prom_srv.set_outage(true);
+    let rep_down = reconciler.reconcile_tick().await.unwrap();
+    assert_eq!(rep_down.deferred, 1);
+    assert_eq!(reconciler.pending_len(), 1);
+    assert!(kernel_srv.journal().is_empty());
+
+    // Prometheus recovers: next tick re-queries historical hour 14Z and books once under exact key.
+    prom_srv.set_outage(false);
+    let rep_up = reconciler.reconcile_tick().await.unwrap();
+    assert_eq!(rep_up.accepted, 1);
+    assert_eq!(reconciler.pending_len(), 0);
+    verify_standing_task_journal_invariant(
+        &kernel_srv.journal(),
+        "tele",
+        "2026-11-23T14Z",
+        &kinds.cpu.name,
+        3_500,
+    )
+    .unwrap();
+
+    prom_srv.shutdown().await;
+    kernel_srv.shutdown().await;
+}
