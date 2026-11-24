@@ -1,3 +1,5 @@
+//! Feature: WS4a
+//!
 //! Integration tests for `workspace-controller` and `workspace-model` (`WS4a`).
 
 #![allow(
