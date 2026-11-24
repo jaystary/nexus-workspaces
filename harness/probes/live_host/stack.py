@@ -602,7 +602,8 @@ class Stack:
         forge.port = fwd.port
         self.forge = forge
         _, version = forge.api("GET", "/version")
-        forge.seed(repo_slug=self.repo_slug, writers=self.users)
+        # A personal access token for the author's pushes only; the controller signs in (`_controller`).
+        forge.seed(repo_slug=self.repo_slug, writers=self.users, token_users=self.users[:1])
         forge.register_signing_key(self.users[0])
         self.inst_doc = build_synthetic_installation_doc(
             installation_name=self.host.installation,

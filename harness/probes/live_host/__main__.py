@@ -31,10 +31,12 @@ SETTLE_SECS, POLL_SECS = 120, 30
 
 def _guarded(name: str, step, *args, **kwargs) -> list[CheckRecord]:  # type: ignore[no-untyped-def]
     t0 = time.monotonic()
+    # The step appends its checks here, so an exception late in a proof keeps the checks before it.
+    checks: list[CheckRecord] = []
     try:
-        checks = step(*args, **kwargs)
+        step(*args, checks=checks, **kwargs)
     except Exception as exc:  # noqa: BLE001 - a failed step is a failed check, the next proof still runs
-        checks = [CheckRecord(name, False, f"{type(exc).__name__}: {exc}"[:900])]
+        checks.append(CheckRecord(name, False, f"{type(exc).__name__}: {exc}"[:900]))
     ms = int((time.monotonic() - t0) * 1000)
     for c in checks:
         print(f"[live-host] {'PASS' if c.passed else 'FAIL'} {c.name}: {c.detail[:600]}", flush=True)
@@ -64,10 +66,10 @@ def main(argv: list[str] | None = None) -> int:
         stack = Stack(host, Path(tmp), plants=plants)
         try:
             # WS8a first: the controller's forge token is at most 900 s old while it runs.
-            checks += _guarded("live_host_core_up", lambda: (stack.up_core(), [])[1])
+            checks += _guarded("live_host_core_up", lambda checks: stack.up_core())
             if all(c.passed for c in checks):
                 checks += _guarded("ws8a_step_ran", prove_ws8a, stack)
-                checks += _guarded("live_host_stream_up", lambda: (stack.up_stream(), [])[1])
+                checks += _guarded("live_host_stream_up", lambda checks: stack.up_stream())
             if stack.vc is not None and stack.task_started:
                 checks += _guarded("ws8b_step_ran", prove_ws8b, stack)
                 checks += _guarded("ws8c_step_ran", prove_ws8c, stack, settle_secs=SETTLE_SECS, poll_secs=POLL_SECS)

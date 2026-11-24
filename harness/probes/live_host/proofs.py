@@ -47,28 +47,77 @@ def _jwt_claims(token: str) -> dict[str, Any]:
     return json.loads(base64.urlsafe_b64decode(parts[1] + pad))
 
 
-def prove_ws8a(stack: Stack) -> list[CheckRecord]:
+def _stream_files(stack: Stack, lifecycle: str) -> dict[str, str]:
+    """The declarations with the probe's Stream resized to `medium` and at `lifecycle`."""
+    h = stack.host
+    files = dict(stack.base_decl)
+    files[f"streams/{h.stream}.yaml"] = yaml.safe_dump(
+        build_synthetic_stream_doc(stream_name=h.stream, lifecycle=lifecycle, size="medium", uses_kernel=True), sort_keys=False
+    )
+    return files
+
+
+def _lifecycle_pr(stack: Stack, branch: str, lifecycle: str) -> tuple[str, int, int]:
+    """A pull request that sets the Stream to `lifecycle`, with green CI and a peer approval: head, number,
+    and the status of the approval."""
+    forge = stack.forge
+    assert forge is not None
+    author, reviewer, _, ci_user = stack.users
+    head = forge.push(branch=branch, files=_stream_files(stack, lifecycle), user=author, base="main")
+    forge.api("POST", f"/repos/{stack.repo_slug}/statuses/{head}", {"state": "success", "context": "ci"}, user=ci_user)
+    number = forge.open_pr(branch, user=author)
+    review, _ = forge.api("POST", f"/repos/{stack.repo_slug}/pulls/{number}/reviews", {"event": "APPROVED", "body": "live"}, user=reviewer)
+    return head, number, review
+
+
+def _settled_gate(stack: Stack, head: str, state: str, seconds: float = 120.0) -> dict[str, Any] | None:
+    """The newest `workspace/gate` status of `head` once it is `state` and no newer one came for 5 s: every
+    webhook (opened, approved) starts a Gate run, which first writes `pending`, and a merge in between is
+    refused by branch protection."""
+    forge = stack.forge
+    assert forge is not None
+    last: dict[str, Any] = {}
+
+    def settled() -> dict[str, Any] | None:
+        status, doc = forge.api("GET", f"/repos/{stack.repo_slug}/commits/{head}/statuses?page=1&limit=50")
+        gates = [s for s in doc if s.get("context") == "workspace/gate"] if status == 200 and isinstance(doc, list) else []
+        newest = max(gates, key=lambda s: int(s.get("id", 0)), default={})
+        stable = newest.get("status") == state and newest.get("id") == last.get("id")
+        last.clear()
+        last.update(newest)
+        return newest if stable else None
+
+    return _wait(settled, seconds, every=5.0)
+
+
+def prove_ws8a(stack: Stack, checks: list[CheckRecord]) -> None:
     """#19: Forgejo's webhook reaches the controller's Service, the Gate runs through the kernel, the
     commit status appears, branch protection refuses the merge without approval and allows it after."""
     forge, h = stack.forge, stack.host
     assert forge is not None
     author, reviewer, controller_user, ci_user = stack.users
     slug = stack.repo_slug
-    checks: list[CheckRecord] = []
     claims = _jwt_claims(stack.forge_token)
     lifetime = int(claims.get("exp", 0)) - int(claims.get("iat", 0))
+    left = int(claims.get("exp", 0)) - int(time.time())
+    # The token is the controller user's (Forgejo says whose it is), it is what the controller holds, and
+    # that user has no personal access token: the statuses below, written by that user, used this token.
+    me_status, me = forge.api("GET", "/user", bearer=stack.forge_token)
+    pats_status, pats = forge.api("GET", f"/users/{controller_user}/tokens", user=controller_user)
+    mounted = base64.b64decode(kubectl("-n", h.namespace, "get", "secret", "controller-forge", "-o", "jsonpath={.data.token}")).decode()
     checks.append(
         CheckRecord(
             "ws8a_forge_token_is_a_sign_in_token_of_at_most_900s",
-            bool(claims) and 0 < lifetime <= 900,
-            f"jwt={bool(claims)} exp-iat={lifetime}s (OAuth2 authorization-code flow of {controller_user})",
+            bool(claims) and 0 < lifetime <= 900 and left > 0
+            and me_status == 200 and (me or {}).get("login") == controller_user
+            and mounted == stack.forge_token
+            and pats_status == 200 and not pats,
+            f"jwt={bool(claims)} exp-iat={lifetime}s expires_in={left}s user_call={me_status} login={(me or {}).get('login')} "
+            f"mounted_in_controller={mounted == stack.forge_token} personal_tokens={pats_status}:{len(pats) if isinstance(pats, list) else pats}",
         )
     )
-    changed = dict(stack.base_decl)
+    changed = _stream_files(stack, "active")
     path = f"streams/{h.stream}.yaml"
-    changed[path] = yaml.safe_dump(
-        build_synthetic_stream_doc(stream_name=h.stream, lifecycle="active", size="medium", uses_kernel=True), sort_keys=False
-    )
     head = forge.push(branch="resize", files=changed, user=author, base="main")
     ci_status, _ = forge.api("POST", f"/repos/{slug}/statuses/{head}", {"state": "success", "context": "ci"}, user=ci_user)
     number = forge.open_pr("resize", user=author)
@@ -117,7 +166,6 @@ def prove_ws8a(stack: Stack) -> list[CheckRecord]:
             f"merge={merged_status} {merged_msg[:80]} merged={(pr_doc or {}).get('merged')} main_has_change={str(raw_main) == changed[path]}",
         )
     )
-    return checks
 
 
 # The rows of the node input #20 goes through: (call, subject) as `calls` names them.
