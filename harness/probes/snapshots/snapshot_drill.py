@@ -3,24 +3,17 @@
 """Snapshot and restore verification drill for `admin` Streams (SPEC.md §§10.1, 10.3, 10.4, U16, W39).
 
 Modes:
-  --dry-run  Offline verification:
-               1. Renders `charts/boundary` across `admin` (`active`, `sleeping`) and `gitops`
-                  fixtures and extracts the exact Helm-rendered Python runner script.
-               2. Executes the extracted runner against an in-process TLS mock Kubernetes API +
-                  RFC 6455 `v5.channel.k8s.io` WebSocket exec server across positive, edge-case,
-                  and planted-fault scenarios (verifying exact `container=syncer` and `/vcluster snapshot`
-                  exec invocation, failed snapshot self-cleanup, transient CSI error grace, stale
-                  unready cleanup, `PreSync` failure gating, and unchanged `sleeping` skip).
-               3. Runs a local SQLite WAL concurrent-write background sanity check (background only;
-                  live `/vcluster snapshot` over `kine` is proven in `--live` / `U16`).
-  --live     Dev-host `H` probe for `U16` and `W39` (requires explicit `--confirm-live` after owner's go):
-               - Verifies `VolumeSnapshotClass` `deletionPolicy: Delete`.
-               - Verifies `vc-<name>-snapshot` and `vc-<name>-presync-snapshot` RBAC via `kubectl auth can-i`
-                 (positive checks on scoped resources + negative checks denying Secrets/StatefulSet writes/other pods).
-               - Runs active virtual-API sentinel writes (`--vcluster-kubeconfig`) during scheduled snapshot.
-               - Optionally verifies failing `PreSync` hook blocks sync (`--verify-presync-fault`) and full
-                 sleep -> PVC swap -> `/vcluster restore` (with optional `--target-zone` cross-AZ check) -> wake ->
-                 sentinel consistency diff (`--exercise-restore`).
+  --dry-run          Offline verification:
+                       1. Renders `charts/boundary` across `admin` (`active`, `sleeping`) and `gitops`
+                          fixtures and extracts the exact Helm-rendered Python runner script.
+                       2. Executes the extracted runner against an in-process TLS mock Kubernetes API +
+                          RFC 6455 `v5.channel.k8s.io` WebSocket exec server across positive, edge-case,
+                          and planted-fault scenarios (verifying exact `container=syncer` and `/vcluster snapshot`
+                          exec invocation, failed snapshot self-cleanup, transient CSI error grace, stale
+                          unready cleanup, `PreSync` failure gating, and unchanged `sleeping` skip).
+                       3. Runs a local SQLite WAL concurrent-write background sanity check.
+  --live-namespace   Live drill in a namespace-scoped sandbox (see live_drill.py).
+  --live-host        Live drill on the throwaway host with deploy/throwaway-snapshots and Argo CD (see live_drill.py).
 """
 
 from __future__ import annotations
@@ -903,258 +896,28 @@ def build_restore_pod_manifest(
     }
 
 
-def _parse_selector(raw: str) -> dict[str, str]:
-    out: dict[str, str] = {}
-    for pair in raw.split(","):
-        if "=" not in pair:
-            raise ValueError(f"invalid nodeSelector pair {pair!r} (expected key=val)")
-        k, v = pair.split("=", 1)
-        out[k.strip()] = v.strip()
-    return out
-
-
-def run_live_drill(args: argparse.Namespace) -> dict[str, Any]:
-    """Live dev-host H probe orchestrator for U16 and W39 (run only after owner's go)."""
-    t0 = time.monotonic()
-    namespace = args.namespace
-    release = args.release
-    stream = release.removeprefix("vc-")
-    vsc = args.vsc
-    timeout_seconds = args.timeout
-    label_prefix = args.label_prefix
-    steps: dict[str, Any] = {}
-
-    # 1. Verify VolumeSnapshotClass uses deletionPolicy: Delete.
-    vsc_json = json.loads(_run_kubectl(["get", "volumesnapshotclass", vsc, "-o", "json"]).stdout)
-    if vsc_json.get("deletionPolicy") != "Delete":
-        raise RuntimeError(f"VolumeSnapshotClass {vsc} has deletionPolicy={vsc_json.get('deletionPolicy')!r}, expected 'Delete'")
-    steps["vsc_deletion_policy_delete"] = "pass"
-
-    # 2. Verify live namespace-scoped RBAC for snapshot ServiceAccounts (U16, §5.6).
-    steps["rbac_can_i"] = verify_live_rbac(namespace, release)
-
-    # 3. Seed baseline sentinel ConfigMaps + run background active writes during online snapshot if vcluster kubeconfig given.
-    sentinels: dict[str, str] = {}
-    stop_writers = threading.Event()
-    writer_errors: list[str] = []
-    writer_thread: threading.Thread | None = None
-    if args.vcluster_kubeconfig:
-        vc_kc = args.vcluster_kubeconfig
-        run_tag = secrets.token_hex(4)
-        for idx in range(5):
-            cm_name = f"ws9-sentinel-{run_tag}-{idx}"
-            val = hashlib.sha256(f"{run_tag}:{idx}".encode("utf-8")).hexdigest()
-            _run_kubectl(
-                [
-                    "--kubeconfig",
-                    vc_kc,
-                    "-n",
-                    "default",
-                    "create",
-                    "configmap",
-                    cm_name,
-                    f"--from-literal=checksum={val}",
-                ]
-            )
-            sentinels[cm_name] = val
-
-        def active_writer() -> None:
-            counter = 0
-            while not stop_writers.is_set():
-                counter += 1
-                cm_name = f"ws9-churn-{run_tag}-{counter}"
-                proc = _run_kubectl(
-                    [
-                        "--kubeconfig",
-                        vc_kc,
-                        "-n",
-                        "default",
-                        "create",
-                        "configmap",
-                        cm_name,
-                        f"--from-literal=seq={counter}",
-                    ],
-                    check=False,
-                )
-                if proc.returncode != 0 and not stop_writers.is_set():
-                    writer_errors.append(proc.stderr.strip())
-                    break
-                time.sleep(0.5)
-
-        writer_thread = threading.Thread(target=active_writer, daemon=True)
-        writer_thread.start()
-
-    # 4. Trigger one scheduled snapshot job via CronJob under active writes and wait for Complete.
-    job_name = f"{release}-drill-{int(time.time())}"
-    try:
-        _run_kubectl(["-n", namespace, "create", "job", job_name, f"--from=cronjob/{release}-snapshot"])
-        _run_kubectl(
-            ["-n", namespace, "wait", "--for=condition=Complete", f"job/{job_name}", f"--timeout={timeout_seconds}s"]
-        )
-        steps["scheduled_snapshot_job"] = "pass"
-    finally:
-        stop_writers.set()
-        if writer_thread is not None:
-            writer_thread.join(timeout=10.0)
-        _run_kubectl(["-n", namespace, "delete", "job", job_name, "--ignore-not-found=true"], check=False)
-
-    if writer_errors:
-        raise RuntimeError(f"active virtual API writer failed during snapshot: {writer_errors}")
-
-    # 5. Verify readyToUse == true VolumeSnapshot exists and capture metadata.
-    snaps = json.loads(
-        _run_kubectl(
-            [
-                "-n",
-                namespace,
-                "get",
-                "volumesnapshots",
-                "-l",
-                f"app.kubernetes.io/name=control-plane-snapshot,app.kubernetes.io/instance={release}",
-                "-o",
-                "json",
-            ]
-        ).stdout
-    ).get("items", [])
-    ready = [s for s in snaps if (s.get("status") or {}).get("readyToUse") is True]
-    if not ready:
-        raise RuntimeError(f"no readyToUse=true VolumeSnapshot found in {namespace} for {release}")
-    newest = sorted(ready, key=lambda s: s["metadata"]["creationTimestamp"])[-1]
-    snap_name = newest["metadata"]["name"]
-    snap_mode = (newest.get("metadata", {}).get("annotations") or {}).get(f"{label_prefix}/snapshot-mode", "")
-    steps["ready_snapshot"] = {
-        "name": snap_name,
-        "mode": snap_mode,
-        "restoreSize": newest.get("status", {}).get("restoreSize"),
-        "count_ready": len(ready),
-    }
-
-    # 6. Optional full restore drill (sleep -> PVC swap -> /vcluster restore -> cross-zone verify -> wake -> sentinel diff).
-    if args.exercise_restore:
-        pvc_name = f"data-{release}-0"
-        sts = json.loads(_run_kubectl(["-n", namespace, "get", "statefulset", release, "-o", "json"]).stdout)
-        if int((sts.get("spec") or {}).get("replicas", 1)) != 0:
-            raise RuntimeError(
-                f"StatefulSet {release} must be at replicas=0 (lifecycle: sleeping via declaration PR) before --exercise-restore"
-            )
-        pod_check = _run_kubectl(["-n", namespace, "get", "pod", f"{release}-0"], check=False)
-        if pod_check.returncode == 0:
-            raise RuntimeError(f"Pod {release}-0 still exists; wait for sleep cleanup before --exercise-restore")
-
-        _run_kubectl(["-n", namespace, "delete", "pvc", pvc_name, "--wait=true"])
-        pvc_manifest = {
-            "apiVersion": "v1",
-            "kind": "PersistentVolumeClaim",
-            "metadata": {"name": pvc_name, "namespace": namespace, "labels": {"app": "vcluster", "release": release}},
-            "spec": {
-                "accessModes": ["ReadWriteOnce"],
-                "storageClassName": args.storage_class,
-                "resources": {"requests": {"storage": args.storage_size}},
-                "dataSource": {
-                    "apiGroup": "snapshot.storage.k8s.io",
-                    "kind": "VolumeSnapshot",
-                    "name": snap_name,
-                },
-            },
-        }
-        _run_kubectl(["apply", "-f", "-"], input_text=yaml.safe_dump(pvc_manifest, sort_keys=False))
-
-        if snap_mode == "online-vcluster-kv":
-            restore_pod = build_restore_pod_manifest(
-                namespace=namespace,
-                stream=stream,
-                release=release,
-                label_prefix=label_prefix,
-                cp_node_selector=_parse_selector(args.cp_node_selector),
-                vcluster_image=args.vcluster_image,
-                k8s_image=args.k8s_image,
-                target_zone=args.target_zone,
-            )
-            _run_kubectl(["apply", "-f", "-"], input_text=yaml.safe_dump(restore_pod, sort_keys=False))
-            try:
-                _run_kubectl(
-                    [
-                        "-n",
-                        namespace,
-                        "wait",
-                        "--for=jsonpath={.status.phase}=Succeeded",
-                        f"pod/{release}-restore",
-                        f"--timeout={timeout_seconds}s",
-                    ]
-                )
-            finally:
-                _run_kubectl(["-n", namespace, "delete", "pod", f"{release}-restore", "--ignore-not-found=true"], check=False)
-
-        pv_name = _run_kubectl(["-n", namespace, "get", "pvc", pvc_name, "-o", "jsonpath={.spec.volumeName}"]).stdout.strip()
-        pv_zone = ""
-        if pv_name:
-            pv_zone = _run_kubectl(
-                ["get", "pv", pv_name, "-o", "jsonpath={.spec.nodeAffinity.required.nodeSelectorTerms[*].matchExpressions}"]
-            ).stdout.strip()
-            if args.target_zone and args.target_zone not in pv_zone:
-                raise RuntimeError(f"restored PV {pv_name} topology {pv_zone!r} does not match --target-zone {args.target_zone!r}")
-        steps["restore_pvc"] = {"pvc": pvc_name, "pv": pv_name, "topology": pv_zone, "mode": snap_mode}
-
-        if args.vcluster_kubeconfig and sentinels:
-            _run_kubectl(["-n", namespace, "rollout", "status", f"statefulset/{release}", f"--timeout={timeout_seconds}s"])
-            for cm_name, expected_val in sentinels.items():
-                actual = _run_kubectl(
-                    ["--kubeconfig", args.vcluster_kubeconfig, "-n", "default", "get", "configmap", cm_name, "-o", "jsonpath={.data.checksum}"]
-                ).stdout.strip()
-                if actual != expected_val:
-                    raise RuntimeError(f"restored sentinel {cm_name} mismatch: expected {expected_val!r}, got {actual!r}")
-            steps["restored_sentinel_verification"] = {"count": len(sentinels), "status": "pass"}
-
-    return {
-        "mode": "live",
-        "namespace": namespace,
-        "release": release,
-        "vsc": vsc,
-        "steps": steps,
-        "status": "pass",
-        "duration_seconds": round(time.monotonic() - t0, 3),
-    }
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="WS9 admin Stream snapshot and restore drill.")
-    mode_group = parser.add_mutually_exclusive_group(required=True)
-    mode_group.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Run offline render, mock TLS/WebSocket PreSync/CronJob drills, and SQLite WAL background sanity check.",
-    )
-    mode_group.add_argument("--live", action="store_true", help="Run live dev-host snapshot drill (requires --confirm-live).")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--dry-run", action="store_true", help="Offline render, mock API runner scenarios and SQLite WAL check.")
+    mode.add_argument("--live-namespace", metavar="NS", help="Live drill in a namespace-scoped sandbox without the snapshot API.")
+    mode.add_argument("--live-host", action="store_true", help="Live drill on the throwaway host with the CSI add-on and Argo CD.")
     parser.add_argument("--fixture-dir", type=Path, default=None, help="Optional fixture directory for --dry-run.")
-    parser.add_argument("--namespace", help="Target host namespace (stream-<name>) for --live.")
-    parser.add_argument("--release", help="Target vCluster release name (vc-<name>) for --live.")
-    parser.add_argument("--vsc", help="Target VolumeSnapshotClass name for --live.")
-    parser.add_argument("--label-prefix", default="workspace.example.org", help="Installation labelPrefix for --live.")
-    parser.add_argument("--vcluster-kubeconfig", help="Optional virtual-cluster kubeconfig for active write + restore diff.")
-    parser.add_argument("--exercise-restore", action="store_true", help="Run PVC replacement + /vcluster restore (requires Stream already sleeping).")
-    parser.add_argument("--storage-class", help="Control-plane StorageClass for --exercise-restore.")
-    parser.add_argument("--storage-size", default="5Gi", help="Control-plane PVC size for --exercise-restore.")
-    parser.add_argument("--cp-node-selector", help="Control-plane pool nodeSelector key=val for --exercise-restore.")
-    parser.add_argument("--vcluster-image", help="Pinned vcluster-oss image for --exercise-restore.")
-    parser.add_argument("--k8s-image", help="Pinned kubernetes image for --exercise-restore.")
-    parser.add_argument("--target-zone", help="Optional target AZ for cross-zone restore verification (U16).")
-    parser.add_argument("--timeout", type=int, default=600, help="Wait timeout in seconds for --live.")
-    parser.add_argument("--confirm-live", action="store_true", help="Explicit confirmation that owner's go was granted for --live.")
+    parser.add_argument("--storage-class", help="Control-plane StorageClass (default: deploy/throwaway-snapshots values).")
+    parser.add_argument("--snapshot-class", help="VolumeSnapshotClass (default: deploy/throwaway-snapshots values).")
+    parser.add_argument("--argocd-namespace", default="argocd-sys", help="Argo CD namespace of the throwaway host.")
+    parser.add_argument("--registry-namespace", default="registry-sys", help="OCI registry namespace of the throwaway host.")
+    parser.add_argument("--timeout", type=int, default=600, help="Wait limit in seconds for each live step.")
     args = parser.parse_args(argv)
 
     if args.dry_run:
         report = run_dry_run_drill(fixture_dir=args.fixture_dir)
     else:
-        if not args.confirm_live:
-            raise SystemExit("error: --live requires --confirm-live after owner's go (AGENTS.md)")
-        if not args.namespace or not args.release or not args.vsc:
-            raise SystemExit("error: --live requires --namespace, --release, and --vsc")
-        if args.exercise_restore and (not args.storage_class or not args.cp_node_selector or not args.vcluster_image or not args.k8s_image):
-            raise SystemExit(
-                "error: --exercise-restore requires --storage-class, --cp-node-selector, --vcluster-image, and --k8s-image"
-            )
-        report = run_live_drill(args)
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        from harness.probes.snapshots import live_drill
 
+        report = live_drill.run_namespace_drill(args.live_namespace, args.timeout) if args.live_namespace else live_drill.run_host_drill(args)
     print(json.dumps(report, indent=2, sort_keys=True))
     return 0
 
