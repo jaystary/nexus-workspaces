@@ -957,9 +957,13 @@ fn route_mock_keycloak(
         let iss = claims.get("iss").and_then(Value::as_str).unwrap_or("");
         let sub = claims.get("sub").and_then(Value::as_str).unwrap_or("");
 
-        // Controller: the installation's client bound to the host issuer (Keycloak `kubernetes`
-        // identity provider semantics: reuse permitted, at most 3600 s old).
+        // Controller: the installation's client bound to the host issuer and the controller's
+        // subject (Keycloak `kubernetes` identity provider: reuse permitted, at most 3600 s old
+        // *(unverified)*, SPEC.md §14.1 U5).
         if iss == st.expected_controller_issuer {
+            if sub != CONTROLLER_SA_SUBJECT {
+                return invalid_client_credentials();
+            }
             if client_id_param.as_deref() != Some(st.controller_client_id.as_str()) {
                 return invalid_client("client_id parameter does not match authenticated client");
             }
@@ -991,7 +995,10 @@ fn route_mock_keycloak(
             .idps
             .values()
             .find(|p| {
-                p.get("enabled").and_then(Value::as_bool) == Some(true)
+                matches!(
+                    p.get("providerId").and_then(Value::as_str),
+                    Some("oidc" | "keycloak-oidc")
+                ) && p.get("enabled").and_then(Value::as_bool) == Some(true)
                     && idp_config_str(p, "supportsClientAssertions") == Some("true")
                     && idp_config_str(p, "issuer") == Some(iss)
             })
@@ -1043,6 +1050,7 @@ fn route_mock_keycloak(
             return invalid_client("client_id parameter does not match authenticated client");
         }
         let Some(keys) = idp_config_str(&idp, "publicKeySignatureVerifier")
+            .filter(|_| idp_config_str(&idp, "useJwksUrl") == Some("false"))
             .and_then(|raw| PublicJwks::parse_and_validate(raw.as_bytes()).ok())
         else {
             st.metrics.workload_assertions_rejected += 1;
@@ -1063,6 +1071,25 @@ fn route_mock_keycloak(
         ) {
             st.metrics.workload_assertions_rejected += 1;
             return refusal;
+        }
+        let grant_refusal = if client.get("publicClient").and_then(Value::as_bool) != Some(false) {
+            Some("Public client not allowed to retrieve service account")
+        } else if client
+            .get("serviceAccountsEnabled")
+            .and_then(Value::as_bool)
+            != Some(true)
+        {
+            Some("Client not enabled to retrieve service account")
+        } else {
+            None
+        };
+        if let Some(description) = grant_refusal {
+            st.metrics.workload_assertions_rejected += 1;
+            return (
+                "401 Unauthorized",
+                json!({"error": "unauthorized_client", "error_description": description})
+                    .to_string(),
+            );
         }
         st.metrics.workload_assertions_accepted += 1;
         let seq = st.next_token_seq;
@@ -1246,6 +1273,19 @@ fn route_mock_idps(
             json!({"errorMessage": "Issuer URL already used"}).to_string(),
         )
     };
+    // Keycloak 26.8.2 refuses a provider that validates signatures from a JWKS URL it lacks.
+    let refused_config = |obj: &Map<String, Value>| {
+        (idp_config_str(obj, "useJwksUrl") == Some("true")
+            && idp_config_str(obj, "validateSignature") == Some("true")
+            && idp_config_str(obj, "jwksUrl").is_none_or(str::is_empty))
+        .then(|| {
+            (
+                "400 Bad Request",
+                json!({"errorMessage": "JWKS URL is required when 'Validate signatures' enabled and 'Use JWKS URL' enabled"})
+                    .to_string(),
+            )
+        })
+    };
 
     match (method, alias) {
         ("POST", None) => {
@@ -1267,6 +1307,9 @@ fn route_mock_idps(
                     "409 Conflict",
                     json!({"errorMessage": "exists"}).to_string(),
                 );
+            }
+            if let Some(refusal) = refused_config(&obj) {
+                return refusal;
             }
             if issuer_taken(st, &obj) {
                 return duplicate_issuer();
@@ -1296,6 +1339,9 @@ fn route_mock_idps(
                 return not_found();
             }
             obj.insert("alias".to_owned(), Value::String(alias.clone()));
+            if let Some(refusal) = refused_config(&obj) {
+                return refusal;
+            }
             if issuer_taken(st, &obj) {
                 return duplicate_issuer();
             }
@@ -1340,6 +1386,13 @@ fn validate_federated_assertion(
     let (Some(header), Some(payload)) = (decode_jwt_part(jwt, 0), decode_jwt_part(jwt, 1)) else {
         return Err(invalid_client("Failed to parse JWT"));
     };
+    // Keycloak cannot read a token whose time claims are not integers and refuses it as `401`.
+    if ["exp", "nbf", "iat"]
+        .iter()
+        .any(|claim| payload.get(*claim).is_some_and(|v| v.as_u64().is_none()))
+    {
+        return Err(invalid_client_credentials());
+    }
 
     if header.get("alg").and_then(Value::as_str) != Some("RS256") {
         return Err(invalid_client("Invalid signature algorithm"));
@@ -1354,12 +1407,16 @@ fn validate_federated_assertion(
         return Err(invalid_client_credentials());
     }
 
-    let audiences: Vec<&str> = match payload.get("aud") {
-        Some(Value::String(s)) => vec![s.as_str()],
-        Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).collect(),
-        _ => Vec::new(),
+    // Every array item counts as an audience, also one that is not a string.
+    let audiences: Vec<&Value> = match payload.get("aud") {
+        Some(Value::Array(items)) => items.iter().collect(),
+        Some(single) => vec![single],
+        None => Vec::new(),
     };
-    if !audiences.contains(&expected_aud) {
+    if !audiences
+        .iter()
+        .any(|aud| aud.as_str() == Some(expected_aud))
+    {
         return Err(invalid_client("Invalid token audience"));
     }
     if audiences.len() > 1 {
@@ -1641,11 +1698,14 @@ fn write_temp_sa_token(prefix: &str, jwt: &str) -> PathBuf {
     path
 }
 
+/// Subject of the controller's projected host service-account token, bound to its client.
+const CONTROLLER_SA_SUBJECT: &str = "system:serviceaccount:workspace-system:workspace-controller";
+
 fn make_controller_sa_jwt(key: &TestRsaKeypair, issuer: &str, audience: &str, jti: &str) -> String {
     let now = unix_now_secs();
     key.sign_rs256_jwt(&json!({
         "iss": issuer,
-        "sub": "system:serviceaccount:workspace-system:workspace-controller",
+        "sub": CONTROLLER_SA_SUBJECT,
         "aud": audience,
         "jti": format!("ctrl-jti-{jti}"),
         "iat": now,
@@ -1888,6 +1948,21 @@ async fn rfc7523_auth_own_stream_accepted_and_cross_stream_refused() {
             401,
             "Invalid client or Invalid client credentials",
         ),
+        (
+            "second audience that is not a string",
+            signed(now, now + 600, json!([server.realm_issuer(), 123]), sub),
+            400,
+            "Multiple audiences not allowed",
+        ),
+        (
+            "nbf that is not an integer",
+            key_a.sign_rs256_jwt(&json!({
+                "iss": iss_a.as_str(), "sub": sub, "aud": server.realm_issuer(),
+                "jti": "claims-a-nbf", "iat": now, "nbf": "invalid", "exp": now + 600,
+            })),
+            401,
+            "Invalid client or Invalid client credentials",
+        ),
     ];
     for (case, jwt, status, reason) in refusals {
         let (got, body) = server
@@ -1907,6 +1982,19 @@ async fn rfc7523_auth_own_stream_accepted_and_cross_stream_refused() {
     assert_eq!(m.admin_updates, 0);
     assert!(!m.saw_client_secret_param);
     assert!(!m.saw_secret_field_in_client_write);
+
+    // The generated secret Keycloak shows for the client does not authenticate it.
+    let realm_path = server
+        .realm_issuer()
+        .replacen(&format!("http://{}", server.addr), "", 1);
+    let (status, _) = raw_http_post(
+        server.addr,
+        &format!("{realm_path}/protocol/openid-connect/token"),
+        "application/x-www-form-urlencoded",
+        "grant_type=client_credentials&client_id=stream-stream-a&client_secret=kc-server-generated-unused",
+    )
+    .await;
+    assert_eq!(status, 401);
 
     let _ = fs::remove_dir_all(sa_path.parent().unwrap());
 }
@@ -3310,7 +3398,7 @@ async fn keycloak_live_registers_rotates_removes_and_refuses_foreign_assertions(
     let realm_issuer = format!("{base_url}/realms/{realm}");
     let host_issuer = "https://kubernetes.default.svc.cluster.local";
     let ctrl_client_id = "workspace-controller";
-    let ctrl_sub = "system:serviceaccount:workspace-system:workspace-controller";
+    let ctrl_sub = CONTROLLER_SA_SUBJECT;
     let entry_domain = "streams.werkhof.example.org";
     let ctrl_key = TestRsaKeypair::from_prime_offsets("host-ctrl-live", KEY_PAIR_CONTROLLER);
     let key_a1 = TestRsaKeypair::from_prime_offsets("alpha-k1", KEY_PAIR_STREAM_A_V1);
@@ -3526,6 +3614,21 @@ async fn keycloak_live_registers_rotates_removes_and_refuses_foreign_assertions(
         (
             "another subject",
             signed(now, now + 600, aud.clone(), other_sub),
+            401,
+            "Invalid client or Invalid client credentials",
+        ),
+        (
+            "second audience that is not a string",
+            signed(now, now + 600, json!([realm_issuer, 123]), sub),
+            400,
+            "Multiple audiences not allowed",
+        ),
+        (
+            "nbf that is not an integer",
+            key_a1.sign_rs256_jwt(&json!({
+                "iss": alpha_issuer.as_str(), "sub": sub, "aud": realm_issuer,
+                "jti": "live-nbf", "iat": now, "nbf": "invalid", "exp": now + 600,
+            })),
             401,
             "Invalid client or Invalid client credentials",
         ),
