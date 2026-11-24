@@ -1902,6 +1902,8 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
+ "ring",
+ "rustls",
  "serde",
  "serde_json",
  "tokio",
