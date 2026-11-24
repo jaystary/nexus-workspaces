@@ -1,5 +1,5 @@
 # Feature: WS0b. Offline verification entry points for local work and CI.
-.PHONY: pre-ci check-rules check-tests check-helm check-rust deny deny-install helm-install verify-kernel-live kani-proofs
+.PHONY: pre-ci check-rules check-tests check-helm check-rust deny deny-install helm-install verify-kernel-live e2e-sandbox kani-proofs
 
 export DENY_VERSION = 0.20.2
 DENY_SHA256_X86_64 = 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
@@ -85,6 +85,61 @@ verify-kernel-live:
 		exit 1; \
 	fi; \
 	cargo test --manifest-path controller/Cargo.toml --test kernel_wire_contract live_kernel_node_gate_end_to_end -- --ignored --nocapture
+
+# Dual-plane live end-to-end verification suite (Standalone + Kernel-Integrated 9 phases) on
+# k3s + vCluster against freshly built workspace-controller and pinned nexus_v2 binaries (outside pre-ci).
+# Exported as shell environment variables (never textually interpolated by Make) so untrusted
+# workflow inputs cannot inject shell syntax or split arguments.
+E2E_MODE ?= dual
+E2E_NAMESPACE ?=
+E2E_REPORT_OUT ?=
+E2E_DRY_RUN ?=
+E2E_REQUIRE_PREFIX ?=
+export E2E_MODE
+export E2E_NAMESPACE
+export E2E_REPORT_OUT
+export E2E_DRY_RUN
+export E2E_REQUIRE_PREFIX
+e2e-sandbox:
+	@set -eu; \
+	ns="$${E2E_NAMESPACE:-}"; \
+	if [ -z "$$ns" ]; then \
+		ns=$$(kubectl config view --minify --output 'jsonpath={..namespace}' 2>/dev/null || true); \
+	fi; \
+	if [ -z "$$ns" ]; then \
+		printf 'error: set E2E_NAMESPACE=<sandbox-namespace> (or select a namespaced kube context)\n' >&2; \
+		exit 1; \
+	fi; \
+	ctrl_bin="$${E2E_CONTROLLER_BIN:-}"; \
+	if [ "$${E2E_DRY_RUN:-}" != "1" ] && [ "$${E2E_DRY_RUN:-}" != "true" ]; then \
+		cargo build --manifest-path controller/Cargo.toml --bin workspace-controller --locked; \
+		if [ -z "$$ctrl_bin" ]; then \
+			ctrl_bin="$$(pwd)/controller/target/debug/workspace-controller"; \
+		fi; \
+	fi; \
+	set -- --mode "$${E2E_MODE:-dual}" --namespace "$$ns"; \
+	if [ -n "$${NEXUS_LIVE_KERNEL_NODE_BIN:-}" ]; then \
+		set -- "$$@" --kernel-node-bin "$$NEXUS_LIVE_KERNEL_NODE_BIN"; \
+	fi; \
+	if [ -n "$${NEXUS_LIVE_KEY_STAND_IN_BIN:-}" ]; then \
+		set -- "$$@" --key-stand-in-bin "$$NEXUS_LIVE_KEY_STAND_IN_BIN"; \
+	fi; \
+	if [ -n "$${NEXUS_V2_OPENAPI_JSON:-}" ]; then \
+		set -- "$$@" --openapi-json "$$NEXUS_V2_OPENAPI_JSON"; \
+	fi; \
+	if [ -n "$$ctrl_bin" ]; then \
+		set -- "$$@" --controller-bin "$$ctrl_bin"; \
+	fi; \
+	if [ -n "$${E2E_REPORT_OUT:-}" ]; then \
+		set -- "$$@" --report-out "$$E2E_REPORT_OUT"; \
+	fi; \
+	if [ "$${E2E_REQUIRE_PREFIX:-}" = "1" ] || [ "$${E2E_REQUIRE_PREFIX:-}" = "true" ]; then \
+		set -- "$$@" --require-e2e-namespace-prefix; \
+	fi; \
+	if [ "$${E2E_DRY_RUN:-}" = "1" ] || [ "$${E2E_DRY_RUN:-}" = "true" ]; then \
+		set -- "$$@" --dry-run; \
+	fi; \
+	python3 -m harness.probes.e2e_kernel "$$@"
 
 # Fetches the RustSec advisory database unless CARGO_DENY_FLAGS=--offline is set with a cached DB.
 deny:

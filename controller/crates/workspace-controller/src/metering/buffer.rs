@@ -141,6 +141,10 @@ impl UtcHourBucket {
 
     /// Computes the deterministic single-segment K3 idempotency key
     /// `host-usage.<factory>.<stream>.<YYYY-MM-DDTHH>Z` (`SPEC.md` §§8.3, 9; `nexus_v2#138`).
+    ///
+    /// Callers passing untrusted or unvalidated `factory` strings MUST use
+    /// [`Self::try_idempotency_key`]; both `factory` (RFC 1123 DNS label, 1..=30 chars) and
+    /// `stream` (RFC 1035 DNS label, 1..=35 chars) forbid `.`, ensuring unambiguous parsing.
     #[must_use]
     pub fn idempotency_key(self, factory: &str, stream: &StreamName) -> String {
         format!(
@@ -149,6 +153,27 @@ impl UtcHourBucket {
             stream.as_str(),
             self.format_utc_hour()
         )
+    }
+
+    /// Validated variant of [`Self::idempotency_key`] that explicitly refuses any `factory` or
+    /// `stream` containing `.` or violating DNS-label rules so `host-usage.<factory>.<stream>.<hour>Z`
+    /// can never collide or parse ambiguously across Factories and Streams.
+    pub fn try_idempotency_key(
+        self,
+        factory: &str,
+        stream: &StreamName,
+    ) -> Result<String, MeteringError> {
+        if factory.contains('.') || !is_factory_name(factory) {
+            return Err(MeteringError::InvalidIdempotencyKey {
+                reason: "factory must be a valid DNS label without `.`",
+            });
+        }
+        if stream.as_str().contains('.') || StreamName::parse(stream.as_str()).is_err() {
+            return Err(MeteringError::InvalidIdempotencyKey {
+                reason: "stream must be a valid RFC 1035 DNS label without `.`",
+            });
+        }
+        Ok(self.idempotency_key(factory, stream))
     }
 
     /// Converts a non-negative Unix epoch timestamp (UTC seconds) into the containing UTC hour.
@@ -307,9 +332,14 @@ pub fn parse_idempotency_key(
             reason: "must not contain extra segments after `<YYYY-MM-DDTHH>Z`",
         });
     }
-    if !is_factory_name(raw_factory) {
+    if raw_factory.contains('.') || !is_factory_name(raw_factory) {
         return Err(MeteringError::InvalidIdempotencyKey {
-            reason: "factory segment is not a valid Factory DNS label",
+            reason: "factory segment is not a valid Factory DNS label (`.` forbidden)",
+        });
+    }
+    if raw_stream.contains('.') {
+        return Err(MeteringError::InvalidIdempotencyKey {
+            reason: "stream segment must not contain `.`",
         });
     }
     let stream =
@@ -814,5 +844,17 @@ mod tests {
         assert!(parse_idempotency_key("other.fac-a.kern.2026-11-23T14Z").is_err());
         assert!(parse_idempotency_key("host-usage.INVALID.kern.2026-11-23T14Z").is_err());
         assert!(parse_idempotency_key("host-usage.fac-a.INVALID.2026-11-23T14Z").is_err());
+
+        // Dotted factory or stream names cannot construct or parse an ambiguous key
+        // (e.g. `("a.b", "c")` vs `("a", "b.c")` both yielding `host-usage.a.b.c.<hour>Z`).
+        assert!(parse_idempotency_key("host-usage.a.b.c.2026-11-23T14Z").is_err());
+        assert!(parse_idempotency_key("host-usage.fac.a.kern.2026-11-23T14Z").is_err());
+        let stream_c = StreamName::parse("c").unwrap();
+        assert!(bucket.try_idempotency_key("a.b", &stream_c).is_err());
+        assert!(bucket.try_idempotency_key("fac.a", &stream_c).is_err());
+        assert_eq!(
+            bucket.try_idempotency_key("fac-a", &stream_c).unwrap(),
+            "host-usage.fac-a.c.2026-11-23T14Z"
+        );
     }
 }

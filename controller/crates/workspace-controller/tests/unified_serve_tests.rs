@@ -617,6 +617,57 @@ fn subsystems_config_supports_standalone_zero_kernel_and_full_six_loops_and_fail
         .is_err(),
         "mixing SPIFFE mTLS with Bearer token must fail closed (K2 XOR)"
     );
+
+    // 4c. Guard (3) (`SPEC.md` §7.2): partial kernel, SPIFFE, quiesce-tuning, or metering-tuning
+    //     env vars must fail closed at startup rather than silently degrading to standalone mode.
+    let partial_cases: &[(&str, &[(&str, &str)])] = &[
+        (
+            "kernel_url_with_disabled_quiesce_and_metering",
+            &[
+                (
+                    "WORKSPACE_CONTROLLER_KERNEL_URL",
+                    "https://kernel.example.svc:8443",
+                ),
+                ("WORKSPACE_CONTROLLER_QUIESCE_ENABLED", "false"),
+                ("WORKSPACE_CONTROLLER_METERING_ENABLED", "false"),
+            ],
+        ),
+        (
+            "spiffe_cert_without_webhook_or_kernel_loops",
+            &[(
+                "WORKSPACE_CONTROLLER_SPIFFE_SVID_CERT_FILE",
+                "/var/run/spire/svid.pem",
+            )],
+        ),
+        (
+            "kernel_key_list_without_webhook",
+            &[(
+                "WORKSPACE_CONTROLLER_KERNEL_KEY_LIST_FILE",
+                "/etc/ws/keys.json",
+            )],
+        ),
+        (
+            "quiesce_resync_without_kernel_url",
+            &[("WORKSPACE_CONTROLLER_QUIESCE_RESYNC_SECS", "10")],
+        ),
+        (
+            "metering_poll_without_kernel_url",
+            &[("WORKSPACE_CONTROLLER_METERING_POLL_SECS", "30")],
+        ),
+    ];
+    for (case_name, overrides) in partial_cases {
+        let mut partial_env = BTreeMap::new();
+        for (k, v) in *overrides {
+            partial_env.insert(*k, *v);
+        }
+        assert!(
+            ServeSubsystemsConfig::from_controller_config_and_env(&ctrl, |k| {
+                partial_env.get(k).map(|v| (*v).to_owned())
+            })
+            .is_err(),
+            "Guard (3) partial kernel env case `{case_name}` must fail closed instead of degrading to standalone"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

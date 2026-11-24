@@ -1,0 +1,133 @@
+# Feature: WS8a, WS8b, WS8c, WS10a. On-demand / caller-triggered live kernel verification workflow.
+name: kernel-live
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_node_bin:
+        description: "Path on runner to pre-built nexus_v2 kernel-node binary"
+        required: true
+        type: string
+      key_stand_in_bin:
+        description: "Path on runner to pre-built nexus_v2 key-stand-in binary"
+        required: true
+        type: string
+      openapi_json:
+        description: "Optional path on runner to nexus_v2 kernel-node/openapi.json for pin hash check"
+        required: false
+        default: ""
+        type: string
+      run_e2e_sandbox:
+        description: "Also run full dual-plane k3s + vCluster live E2E suite (make e2e-sandbox)"
+        required: false
+        default: false
+        type: boolean
+      sandbox_namespace:
+        description: "Dedicated e2e-* k3s sandbox namespace matching ^e2e-[a-z0-9]([-a-z0-9]{0,57}[a-z0-9])?$ (required when run_e2e_sandbox is true)"
+        required: false
+        default: ""
+        type: string
+  workflow_call:
+    inputs:
+      kernel_node_bin:
+        required: true
+        type: string
+      key_stand_in_bin:
+        required: true
+        type: string
+      openapi_json:
+        required: false
+        default: ""
+        type: string
+      run_e2e_sandbox:
+        required: false
+        default: false
+        type: boolean
+      sandbox_namespace:
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kernel-live-${{ inputs.sandbox_namespace || 'wire-only' }}
+  cancel-in-progress: false
+
+jobs:
+  verify-kernel-live:
+    runs-on: nexus-workspaces-runner
+    timeout-minutes: 45
+    env:
+      CARGO_BUILD_JOBS: "2"
+      NEXUS_LIVE_KERNEL_NODE_BIN: ${{ inputs.kernel_node_bin }}
+      NEXUS_LIVE_KEY_STAND_IN_BIN: ${{ inputs.key_stand_in_bin }}
+      NEXUS_V2_OPENAPI_JSON: ${{ inputs.openapi_json }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Configure toolchain PATH, verify binary pins, and check prerequisites
+        env:
+          RUN_E2E_SANDBOX: ${{ inputs.run_e2e_sandbox }}
+          E2E_NAMESPACE: ${{ inputs.sandbox_namespace }}
+        run: |
+          set -eu
+          printf '%s\n%s\n' "$HOME/.cargo/bin" "$HOME/.local/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
+          command -v cargo >/dev/null
+          rustc --version
+          python3 --version
+          test -x "$NEXUS_LIVE_KERNEL_NODE_BIN"
+          test -x "$NEXUS_LIVE_KEY_STAND_IN_BIN"
+          if [ -n "${NEXUS_V2_OPENAPI_JSON:-}" ]; then
+            test -r "$NEXUS_V2_OPENAPI_JSON"
+          fi
+          python3 -c '
+          import hashlib, json, os, pathlib, re, sys
+          pin = json.loads(pathlib.Path("fixtures/kernel-contract/kernel-pin.json").read_text(encoding="utf-8"))
+          def sha(p: str) -> str:
+              h = hashlib.sha256()
+              with open(p, "rb") as fh:
+                  for chunk in iter(lambda: fh.read(65536), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+          for env_key, pin_key in (
+              ("NEXUS_LIVE_KERNEL_NODE_BIN", "kernel_node_sha256"),
+              ("NEXUS_LIVE_KEY_STAND_IN_BIN", "key_stand_in_sha256"),
+          ):
+              actual = sha(os.environ[env_key])
+              expected = pin["binaries"][pin_key]
+              if actual != expected:
+                  sys.exit(f"{env_key} SHA-256 mismatch: expected {expected}, got {actual}")
+          oa = os.environ.get("NEXUS_V2_OPENAPI_JSON", "")
+          if oa:
+              actual_oa = sha(oa)
+              expected_oa = pin["openapi"]["sha256"]
+              if actual_oa != expected_oa:
+                  sys.exit(f"NEXUS_V2_OPENAPI_JSON SHA-256 mismatch: expected {expected_oa}, got {actual_oa}")
+          if os.environ.get("RUN_E2E_SANDBOX", "false") == "true":
+              ns = os.environ.get("E2E_NAMESPACE", "")
+              if not re.fullmatch(r"e2e-[a-z0-9]([-a-z0-9]{0,57}[a-z0-9])?", ns):
+                  sys.exit(f"invalid sandbox_namespace (must match ^e2e-[a-z0-9]([-a-z0-9]{{0,57}}[a-z0-9])?$): {ns!r}")
+              import cryptography, jsonschema, yaml  # noqa: F401
+          '
+          if [ "${RUN_E2E_SANDBOX:-false}" = "true" ]; then
+            command -v kubectl >/dev/null
+            command -v vcluster >/dev/null
+            command -v helm >/dev/null
+          fi
+
+      - name: Run live SPIFFE mTLS kernel wire verification (all 5 controller calls)
+        run: make verify-kernel-live
+
+      - name: Run dual-plane live k3s + vCluster E2E suite
+        if: ${{ inputs.run_e2e_sandbox }}
+        env:
+          E2E_NAMESPACE: ${{ inputs.sandbox_namespace }}
+          E2E_REQUIRE_PREFIX: "1"
+        run: |
+          set -eu
+          make e2e-sandbox

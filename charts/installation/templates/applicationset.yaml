@@ -145,6 +145,7 @@ spec:
                       extraArgs:
                         - {{ printf "--service-account-issuer=%s" $saIssuer | quote }}
                         - {{ printf "--api-audiences=%s,https://kubernetes.default.svc.cluster.local,https://kubernetes.default.svc,https://kubernetes.default" $saIssuer | quote }}
+                        - "--authentication-config=/etc/kubernetes/auth/authentication-config.yaml"
                 backingStore:
                   database:
                     embedded:
@@ -188,6 +189,15 @@ spec:
                       retentionPolicy: Retain
                       size: {{ $size.controlPlane.storage | quote }}
                       storageClass: {{ .installation.storage.controlPlaneClass | quote }}
+                    addVolumes:
+                      - name: oidc-auth
+                        configMap:
+                          name: {{ printf "vc-%s-oidc-auth" .stream.name | quote }}
+                          defaultMode: 292
+                    addVolumeMounts:
+                      - name: oidc-auth
+                        mountPath: /etc/kubernetes/auth
+                        readOnly: true
                 tlsRoute:
                   enabled: {{ not $detached }}
                   {{- if not $detached }}

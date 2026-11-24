@@ -310,6 +310,76 @@ impl ServeSubsystemsConfig {
             }
         }
 
+        // Guard (3) (`SPEC.md` §7.2): fail closed at startup whenever any subset of kernel, SPIFFE
+        // mTLS, quiesce, or metering env vars is present without a complete kernel subsystem
+        // configuration so misconfigured deployments never silently degrade into standalone mode.
+        let non_empty = |key: &str| {
+            env_lookup(key)
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        };
+        let is_explicit_false =
+            |key: &str| non_empty(key).is_some_and(|v| v.eq_ignore_ascii_case("false") || v == "0");
+
+        let standalone = quiesce.is_none()
+            && metering.is_none()
+            && git_gate.as_ref().is_none_or(|g| g.kernel_gate.is_none());
+        if standalone {
+            const KERNEL_OR_SPIFFE_ENVS: &[&str] = &[
+                "WORKSPACE_CONTROLLER_KERNEL_API_URL",
+                "WORKSPACE_CONTROLLER_KERNEL_URL",
+                "WORKSPACE_CONTROLLER_KERNEL_KEY_LIST_FILE",
+                "WORKSPACE_CONTROLLER_KERNEL_AUTH_MODE",
+                "WORKSPACE_CONTROLLER_KERNEL_BEARER_TOKEN_FILE",
+                "WORKSPACE_CONTROLLER_KERNEL_CA_BUNDLE_FILE",
+                "WORKSPACE_CONTROLLER_KERNEL_CALLER_SUBJECT",
+                "WORKSPACE_CONTROLLER_KERNEL_TIMEOUT_SECS",
+                "WORKSPACE_CONTROLLER_SPIFFE_SVID_CERT_FILE",
+                "WORKSPACE_CONTROLLER_SPIFFE_SVID_KEY_FILE",
+                "WORKSPACE_CONTROLLER_SPIFFE_TRUST_BUNDLE_FILE",
+                "WORKSPACE_CONTROLLER_SPIFFE_CONTROLLER_ID",
+                "WORKSPACE_CONTROLLER_SPIFFE_KERNEL_ID",
+            ];
+            if KERNEL_OR_SPIFFE_ENVS.iter().any(|k| non_empty(k).is_some()) {
+                return Err(ControllerError::Model(ModelError::ConfigInvalid {
+                    field: "kernelConfig",
+                    reason: "partial kernel or SPIFFE mTLS environment variables are set without a complete kernel subsystem configuration; refusing silent standalone degradation",
+                }));
+            }
+        }
+
+        if quiesce.is_none() && !is_explicit_false("WORKSPACE_CONTROLLER_QUIESCE_ENABLED") {
+            const QUIESCE_TUNING_ENVS: &[&str] = &[
+                "WORKSPACE_CONTROLLER_QUIESCE_RESYNC_SECS",
+                "WORKSPACE_CONTROLLER_QUIESCE_BACKOFF_SECS",
+                "WORKSPACE_CONTROLLER_QUIESCE_MAX_BACKOFF_SECS",
+            ];
+            if QUIESCE_TUNING_ENVS.iter().any(|k| non_empty(k).is_some()) {
+                return Err(ControllerError::Model(ModelError::ConfigInvalid {
+                    field: "quiesce",
+                    reason: "quiesce tuning environment variables are set without WORKSPACE_CONTROLLER_KERNEL_URL or explicit WORKSPACE_CONTROLLER_QUIESCE_ENABLED=false",
+                }));
+            }
+        }
+
+        if metering.is_none() && !is_explicit_false("WORKSPACE_CONTROLLER_METERING_ENABLED") {
+            const METERING_TUNING_ENVS: &[&str] = &[
+                "WORKSPACE_CONTROLLER_METRICS_QUERY_URL",
+                "WORKSPACE_CONTROLLER_USAGE_KINDS_JSON",
+                "WORKSPACE_CONTROLLER_METERING_POLL_SECS",
+                "WORKSPACE_CONTROLLER_METERING_SETTLE_DELAY_SECS",
+                "WORKSPACE_CONTROLLER_METERING_BACKFILL_HOURS",
+                "WORKSPACE_CONTROLLER_METERING_MAX_PENDING_BUCKETS",
+                "WORKSPACE_CONTROLLER_METERING_HTTP_TIMEOUT_SECS",
+            ];
+            if METERING_TUNING_ENVS.iter().any(|k| non_empty(k).is_some()) {
+                return Err(ControllerError::Model(ModelError::ConfigInvalid {
+                    field: "metering",
+                    reason: "metering configuration or tuning environment variables are set without complete kernel metering settings or explicit WORKSPACE_CONTROLLER_METERING_ENABLED=false",
+                }));
+            }
+        }
+
         Ok(Self {
             delivery,
             identity,

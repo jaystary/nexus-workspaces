@@ -3304,5 +3304,98 @@ async fn standalone_pr_pipeline_runs_ws4b_without_kernel_and_fails_closed_on_use
     );
     assert_eq!(fail_statuses.last().unwrap().state, "failure");
 
+    // 4. Fail-closed boundary: if `base` declares `installation.core` (even when `head` omits it)
+    //    or if `head` declares a malformed/partial `installation.core` or a `usesKernel: true`
+    //    Stream (even with unrelated schema errors), standalone mode MUST fail closed with
+    //    `gate-kernel-not-configured` and NEVER post `<statusContext>/check = success` or
+    //    `<statusContext>/gate = success`.
+    let core_base_files = load_fixture_commit_files("nordwerk");
+    let sha_core_base = "7575757575757575757575757575757575757575";
+    let sha_core_base_head = "7777777777777777777777777777777777777777";
+    git_srv.insert_commit_tree(sha_core_base, core_base_files);
+    git_srv.insert_commit_tree(sha_core_base_head, load_fixture_commit_files("standalone"));
+    git_srv.insert_pr(43, "main", sha_core_base, sha_core_base_head);
+
+    let core_base_outcome = pipeline.evaluate_pull_request(43).await.unwrap();
+    assert!(!core_base_outcome.gate_open);
+    assert_eq!(core_base_outcome.gate_status, CommitStatusState::Error);
+    assert_eq!(
+        core_base_outcome.kernel_error_code,
+        Some("gate-kernel-not-configured")
+    );
+    let pr43_statuses: Vec<_> = git_srv
+        .statuses()
+        .into_iter()
+        .filter(|s| s.sha == sha_core_base_head)
+        .collect();
+    assert!(
+        !pr43_statuses.iter().any(|s| s.state == "success"),
+        "standalone fail-closed PR must NEVER publish success on check or gate: {pr43_statuses:?}"
+    );
+    assert!(
+        pr43_statuses
+            .iter()
+            .any(|s| s.context == "meridian-ws/gate" && s.state == "error"),
+        "standalone fail-closed PR must publish error on gate context: {pr43_statuses:?}"
+    );
+
+    // Malformed `core: {}` in head installation.yaml still triggers `gate-kernel-not-configured`.
+    let mut partial_core_head = load_fixture_commit_files("standalone");
+    let inst_with_empty_core = format!(
+        "{}\n  core: {{}}\n",
+        partial_core_head
+            .get("installation.yaml")
+            .unwrap()
+            .trim_end()
+    );
+    partial_core_head.insert("installation.yaml".to_owned(), inst_with_empty_core);
+    let sha_partial_core = "7676767676767676767676767676767676767676";
+    git_srv.insert_commit_tree(sha_partial_core, partial_core_head);
+    git_srv.insert_pr(44, "main", sha_base, sha_partial_core);
+
+    let partial_core_outcome = pipeline.evaluate_pull_request(44).await.unwrap();
+    assert!(!partial_core_outcome.gate_open);
+    assert_eq!(partial_core_outcome.gate_status, CommitStatusState::Error);
+    assert_eq!(
+        partial_core_outcome.kernel_error_code,
+        Some("gate-kernel-not-configured")
+    );
+
+    // Partial kernel env vars (missing KERNEL_API_URL while setting KEY_LIST_FILE) must fail
+    // closed at startup rather than silently falling into standalone mode.
+    let ctrl_cfg =
+        workspace_model::config::ControllerConfig::from_yaml_and_env(None, |k| match k {
+            "WORKSPACE_CONTROLLER_NAMESPACE" => Some("ws-ctrl".to_owned()),
+            "WORKSPACE_CONTROLLER_HOLDER_IDENTITY" => Some("ctrl-0".to_owned()),
+            "WORKSPACE_CONTROLLER_WEBHOOK_HMAC_SECRET" => Some("unit-hmac-secret".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+    let partial_env_err =
+        workspace_controller::gate::GitGateRuntimeConfig::from_controller_config_and_env(
+            &ctrl_cfg,
+            |k| match k {
+                "WORKSPACE_CONTROLLER_WEBHOOK_LISTEN_ADDR" => Some("127.0.0.1:0".to_owned()),
+                "WORKSPACE_CONTROLLER_GIT_API_URL" => {
+                    Some("https://git.example.org/api/v1".to_owned())
+                }
+                "WORKSPACE_CONTROLLER_GIT_DECLARATION_REPO" => {
+                    Some("https://git.example.org/org/decl.git".to_owned())
+                }
+                "WORKSPACE_CONTROLLER_GIT_STATUS_CONTEXT" => Some("workspace".to_owned()),
+                "WORKSPACE_CONTROLLER_GIT_TOKEN_FILE" => Some("/tmp/unused.jwt".to_owned()),
+                // Kernel key list set, but WORKSPACE_CONTROLLER_KERNEL_API_URL accidentally omitted!
+                "WORKSPACE_CONTROLLER_KERNEL_KEY_LIST_FILE" => Some("/tmp/keys.json".to_owned()),
+                _ => None,
+            },
+        );
+    assert!(matches!(
+        partial_env_err,
+        Err(workspace_controller::gate::PipelineError::InvalidConfig {
+            field: "kernelApiUrl",
+            ..
+        })
+    ));
+
     git_srv.shutdown().await;
 }

@@ -141,8 +141,14 @@ impl UsageAppendRequest {
         }
 
         let factory = factory.into();
+        let key = bucket.try_idempotency_key(&factory, &stream).map_err(|_| {
+            MeteringError::InvalidRequest {
+                field: "factory",
+                reason: "must be a valid lowercase RFC 1123 DNS label (1..=30 characters, no `.`)",
+            }
+        })?;
         let req = Self {
-            key: bucket.idempotency_key(&factory, &stream),
+            key,
             factory,
             task: stream.standing_task(),
             stream,
@@ -177,16 +183,16 @@ impl UsageAppendRequest {
     /// - `used` is non-empty, contains only valid declared usage kind names, and every quantity
     ///   is in `1..=MAX_CANONICAL_INT`.
     pub fn validate(&self) -> Result<(), MeteringError> {
-        if !is_factory_name(&self.factory) {
+        if self.factory.contains('.') || !is_factory_name(&self.factory) {
             return Err(MeteringError::InvalidRequest {
                 field: "factory",
-                reason: "must be a valid lowercase RFC 1123 DNS label (1..=30 characters)",
+                reason: "must be a valid lowercase RFC 1123 DNS label (1..=30 characters, no `.`)",
             });
         }
-        if StreamName::parse(self.stream.as_str()).is_err() {
+        if self.stream.as_str().contains('.') || StreamName::parse(self.stream.as_str()).is_err() {
             return Err(MeteringError::InvalidRequest {
                 field: "stream",
-                reason: "must be a valid RFC 1035 Stream name (1..=35 characters)",
+                reason: "must be a valid RFC 1035 Stream name (1..=35 characters, no `.`)",
             });
         }
         let expected_task = self.stream.standing_task();
@@ -1420,6 +1426,49 @@ mod tests {
         assert!(matches!(
             req.validate(),
             Err(MeteringError::InvalidRequest { field: "from", .. })
+        ));
+    }
+
+    #[test]
+    fn usage_append_request_rejects_dotted_factory_and_ambiguous_keys() {
+        let bucket = UtcHourBucket::new(2026, 11, 24, 14).unwrap();
+        let stream = StreamName::parse("kern").unwrap();
+        let err = UsageAppendRequest::new(
+            "fac.a",
+            stream.clone(),
+            bucket,
+            vec![UsageEntry {
+                kind: "host_cpu".to_owned(),
+                quantity: 10,
+            }],
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            MeteringError::InvalidRequest {
+                field: "factory",
+                ..
+            }
+        ));
+
+        let mut req = UsageAppendRequest::new(
+            "fac-a",
+            stream,
+            bucket,
+            vec![UsageEntry {
+                kind: "host_cpu".to_owned(),
+                quantity: 10,
+            }],
+        )
+        .unwrap();
+        req.factory = "a.b".to_owned();
+        req.key = "host-usage.a.b.kern.2026-11-24T14Z".to_owned();
+        assert!(matches!(
+            req.validate(),
+            Err(MeteringError::InvalidRequest {
+                field: "factory",
+                ..
+            })
         ));
     }
 

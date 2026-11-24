@@ -874,6 +874,14 @@ where
             // verification is bypassed with zero kernel calls.
             let quiesce_ready = true;
 
+            // Standalone `check = success` without a kernel decision is ONLY reachable when:
+            //   1. `transition_reqs.requires_kernel == false` (enforced above by returning early
+            //      with `gate-kernel-not-configured` whenever `base` or `head` declares
+            //      `installation.core` or any `usesKernel: true` Stream, even in raw YAML),
+            //   2. `check_passed == true` (full WS4b validation of `base` and `head` succeeded,
+            //      proving `head/installation.yaml` is valid with `core` absent), and
+            //   3. `detached_prune_ready == true` (all deleted Streams passed WS7 prune checks).
+            // Standalone mode NEVER publishes `<statusContext>/gate = success`.
             let (mut gate_open, mut gate_status, mut final_check_write) = if !check_passed {
                 (
                     false,
@@ -1365,14 +1373,17 @@ fn validate_declaration_trees_with_context(
     Option<GateChangeContext>,
 ) {
     let mut findings = Vec::new();
-    let (base_set, base_files_checked) = load_snapshot_tree(base, TreeSide::Base, &mut findings);
-    let (head_set, head_files_checked) = load_snapshot_tree(head, TreeSide::Head, &mut findings);
+    let (base_set, base_files_checked, base_raw_kernel) =
+        load_snapshot_tree(base, TreeSide::Base, &mut findings);
+    let (head_set, head_files_checked, head_raw_kernel) =
+        load_snapshot_tree(head, TreeSide::Head, &mut findings);
 
     let cross_findings = validate_declaration_pr(&base_set, &head_set, opts);
     findings.extend(cross_findings);
     sort_findings(&mut findings);
 
-    let transition_reqs = compute_transition_requirements(&base_set, &head_set);
+    let transition_reqs =
+        compute_transition_requirements(&base_set, &head_set, base_raw_kernel || head_raw_kernel);
     let gate_ctx = compute_gate_change_context(base, head, &base_set, &head_set);
     let status = if findings.is_empty() {
         CheckStatus::Ok
@@ -1475,9 +1486,10 @@ fn load_snapshot_tree(
     tree: &DeclarationTreeSnapshot,
     side: TreeSide,
     findings: &mut Vec<ValidationFinding>,
-) -> (DeclarationSet, usize) {
+) -> (DeclarationSet, usize, bool) {
     let mut set = DeclarationSet::default();
     let mut checked = 0usize;
+    let mut raw_mentions_kernel = false;
 
     let mut root_sorted: Vec<&TreeFileEntry> = tree.root_entries.iter().collect();
     root_sorted.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1529,6 +1541,13 @@ fn load_snapshot_tree(
                     &mut checked,
                     findings,
                 ) {
+                    if value
+                        .get("installation")
+                        .and_then(serde_json::Value::as_object)
+                        .is_some_and(|inst| inst.contains_key("core"))
+                    {
+                        raw_mentions_kernel = true;
+                    }
                     let (doc, schema_findings) =
                         validate_installation_value(&value, &spans, "installation.yaml", side);
                     findings.extend(schema_findings);
@@ -1675,6 +1694,15 @@ fn load_snapshot_tree(
             if let Some((value, spans)) =
                 parse_entry_strict(&entry.content, &rel, side, &mut checked, findings)
             {
+                if value
+                    .get("stream")
+                    .and_then(serde_json::Value::as_object)
+                    .and_then(|s| s.get("usesKernel"))
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+                {
+                    raw_mentions_kernel = true;
+                }
                 let (doc, schema_findings) = validate_stream_value(&value, &spans, &rel, side);
                 findings.extend(schema_findings);
                 if let Some(doc) = doc {
@@ -1691,7 +1719,7 @@ fn load_snapshot_tree(
         }
     }
 
-    (set, checked)
+    (set, checked, raw_mentions_kernel)
 }
 
 fn parse_entry_strict(
@@ -1772,6 +1800,7 @@ fn parse_entry_strict(
 fn compute_transition_requirements(
     base: &DeclarationSet,
     head: &DeclarationSet,
+    raw_mentions_kernel: bool,
 ) -> PreGateTransitionRequirements {
     let head_by_name: BTreeMap<&str, &StreamEntry> = head
         .streams
@@ -1813,10 +1842,11 @@ fn compute_transition_requirements(
         deleted.insert(stream_name);
     }
 
-    let requires_kernel = base
-        .installation
-        .as_ref()
-        .is_some_and(|i| i.doc.installation.core.is_some())
+    let requires_kernel = raw_mentions_kernel
+        || base
+            .installation
+            .as_ref()
+            .is_some_and(|i| i.doc.installation.core.is_some())
         || head
             .installation
             .as_ref()

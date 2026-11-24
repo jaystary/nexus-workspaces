@@ -20,6 +20,11 @@
     "subset_path": "fixtures/kernel-contract/gate-openapi-subset.json",
     "subset_sha256": "7b462f57bdef545a3583ebc31d2d83caf692ad406683add01a93c9d790a10b27"
   },
+  "binaries": {
+    "kernel_node_sha256": "a6c42400fb3f3adb969d12217124ca25feb663ea923f49b855bbb56673efceea",
+    "key_stand_in_sha256": "69d8c4c2ca9741833e5dde679e331ab108730ebed75394d1680e3e0ac4bbbe9b",
+    "profile": "linux-x86_64-debug"
+  },
   "decided_layer_wires": {
     "k2_spiffe_mtls": {
       "kernel_issue": 137,

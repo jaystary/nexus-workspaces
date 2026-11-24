@@ -340,16 +340,20 @@ pub fn is_dns_label(raw: &str) -> bool {
     validate_dns_label(raw, MAX_DNS_LABEL_LEN).is_ok()
 }
 
-/// Validates Factory name (`1..=30` RFC 1123 DNS label).
+/// Validates Factory name (`1..=30` lowercase RFC 1123 DNS label: `[a-z0-9-]`, never `.`).
+///
+/// Forbidding `.` in both Factory and Stream names guarantees that dot-delimited K3 single-segment
+/// usage keys (`host-usage.<factory>.<stream>.<YYYY-MM-DDTHH>Z`) parse unambiguously and stay
+/// injective across Factories and Streams.
 #[must_use]
 pub fn is_factory_name(raw: &str) -> bool {
-    validate_dns_label(raw, MAX_FACTORY_NAME_LEN).is_ok()
+    !raw.contains('.') && validate_dns_label(raw, MAX_FACTORY_NAME_LEN).is_ok()
 }
 
-/// Validates Stream name (`1..=35` RFC 1035 label starting with `[a-z]`).
+/// Validates Stream name (`1..=35` lowercase RFC 1035 DNS label starting with `[a-z]`, never `.`).
 #[must_use]
 pub fn is_stream_name(raw: &str) -> bool {
-    validate_rfc1035_label(raw, MAX_STREAM_NAME_LEN).is_ok()
+    !raw.contains('.') && validate_rfc1035_label(raw, MAX_STREAM_NAME_LEN).is_ok()
 }
 
 /// Validates offered/reached Service name (`1..=57` RFC 1035 label starting with `[a-z]`).
@@ -1302,5 +1306,18 @@ mod tests {
             "library"
         ));
         assert!(repo_matches_registry_prefix("any/path", ""));
+
+        // Factory and Stream names strictly forbid `.` (and `/`) so dot-delimited K3 usage keys
+        // (`host-usage.<factory>.<stream>.<YYYY-MM-DDTHH>Z`) can never be ambiguous.
+        assert!(is_factory_name("fac-a"));
+        assert!(!is_factory_name("fac.a"));
+        assert!(!is_factory_name("a.b"));
+        assert!(!is_factory_name("fac/a"));
+        assert!(!is_factory_name("."));
+        assert!(!is_factory_name(".."));
+        assert!(is_stream_name("stream-a"));
+        assert!(!is_stream_name("stream.a"));
+        assert!(!is_stream_name("a.b"));
+        assert!(!is_stream_name("stream/a"));
     }
 }
