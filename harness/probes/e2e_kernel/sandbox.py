@@ -1,5 +1,5 @@
 # Feature: WS10a, WS3a, WS5, WS6, WS7
-"""Namespace-scoped k3s + vCluster 0.37.7 sandbox, chart rendering, live CEL A1-A8, and zero-leak audit."""
+"""Namespace-scoped k3s + vCluster 0.38.0 sandbox, chart rendering, live CEL A1-A8, and zero-leak audit."""
 
 from __future__ import annotations
 
@@ -493,7 +493,7 @@ def rewrite_kubeconfig_local(kubeconfig_yaml: str, *, local_port: int, server_ur
 
 @dataclass
 class LiveVClusterHandle:
-    """Manages one throwaway vCluster 0.37.7 instance in the k3s sandbox namespace."""
+    """Manages one throwaway vCluster 0.38.0 instance in the k3s sandbox namespace."""
 
     namespace: str
     stream_name: str
@@ -541,7 +541,7 @@ class LiveVClusterHandle:
         except subprocess.TimeoutExpired:
             return CommandResult(124, "", f"vkubectl timed out after {timeout}s")
 
-    def create(self, adapted_values: Mapping[str, Any], chart_version: str = "0.37.7") -> None:
+    def create(self, adapted_values: Mapping[str, Any], chart_version: str = "0.38.0") -> None:
         val_file = self.work_dir / f"{self.release_name}-values.yaml"
         val_file.write_text(yaml.safe_dump(dict(adapted_values), sort_keys=False), encoding="utf-8")
         vcmd = ["vcluster", "--context", self.kube_context] if self.kube_context else ["vcluster"]

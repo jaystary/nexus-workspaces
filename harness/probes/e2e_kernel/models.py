@@ -15,9 +15,9 @@ from typing import Any, Mapping, Sequence
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_KERNEL_PIN_PATH = REPO_ROOT / "fixtures" / "kernel-contract" / "kernel-pin.json"
 DEFAULT_KERNEL_HANDOVER_ROOT = Path("/opt/nexus-kernel")
-PINNED_KERNEL_COMMIT = "c81cb026a00dab04b4cbd6f6e680b2eb20671a3b"
-PINNED_KERNEL_SHORT = "c81cb026"
-PINNED_VCLUSTER_VERSION = "0.37.7"
+PINNED_KERNEL_COMMIT = "c39c41cb4911a1ecfc1ada62daeffb4370871fdd"
+PINNED_KERNEL_SHORT = "c39c41cb"
+PINNED_VCLUSTER_VERSION = "0.38.0"
 
 VALID_MODES: frozenset[str] = frozenset({"dual", "standalone", "kernel"})
 E2E_NAMESPACE_PREFIX_RE = re.compile(r"^e2e-[a-z0-9]([-a-z0-9]{0,57}[a-z0-9])?$")
@@ -52,6 +52,7 @@ def load_kernel_pin(pin_path: Path | None = None) -> dict[str, Any]:
         ("binaries.kernel_node_sha256", bins.get("kernel_node_sha256")),
         ("binaries.kernel_worker_sha256", bins.get("kernel_worker_sha256")),
         ("binaries.key_stand_in_sha256", bins.get("key_stand_in_sha256")),
+        ("binaries.decl_sha256", bins.get("decl_sha256")),
     ):
         if not isinstance(val, str) or not HEX64_RE.fullmatch(val):
             raise ValueError(f"kernel pin {label} must be 64 lowercase hex chars, got {val!r}")

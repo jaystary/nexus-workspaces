@@ -540,7 +540,7 @@ class TestE2eKernelOffline(unittest.TestCase):
             self.assertEqual(([s["context"] for s in statuses], pages), (["ci-0", "ci-1", "ci-2"], 2))
             status_ids = [s.get("id") for s in statuses]
             self.assertTrue(all(isinstance(i, int) and i >= 1 for i in status_ids), f"status ids invalid: {status_ids}")
-            self.assertEqual(len(set(status_ids)), len(status_ids), "paged status ids must be unique for c81cb026")
+            self.assertEqual(len(set(status_ids)), len(status_ids), "paged status ids must be unique for c39c41cb")
 
             # A page shorter than `limit` is not the end; the total says more follows.
             total, first = get("/pulls/7/reviews?page=1&limit=50")

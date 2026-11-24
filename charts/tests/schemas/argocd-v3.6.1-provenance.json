@@ -39,16 +39,16 @@
   },
   "vclusterValuesSchema": {
     "repository": "https://github.com/loft-sh/vcluster",
-    "tag": "v0.37.7",
-    "commit": "adc74eec1ae047b441e0db6f4c46d2fab298ace5",
-    "releaseDate": "2026-11-10",
+    "tag": "v0.38.0",
+    "commit": "85fed7e0d0c49d3cebda636e9be84b49985cd6a7",
+    "releaseDate": "2026-11-17",
     "license": "Apache-2.0",
     "organization": "loft-sh",
-    "stars": 11397,
+    "stars": 11407,
     "upstreamPath": "chart/values.schema.json",
-    "upstreamUrl": "https://github.com/loft-sh/vcluster/blob/adc74eec1ae047b441e0db6f4c46d2fab298ace5/chart/values.schema.json",
-    "upstreamRawSha256": "sha256:86930948db1e62a6fd9eaa480602d2b528949aa79675b6ff8e6be30d1152cb13",
-    "extractedSchemaSha256": "sha256:d2a11e8af722ecd4d3628116fdd8553c3cd25f9cdb78c3d85d48ad0b759f7aa0",
-    "filename": "vcluster-v0.37.7-values.schema.json"
+    "upstreamUrl": "https://github.com/loft-sh/vcluster/blob/85fed7e0d0c49d3cebda636e9be84b49985cd6a7/chart/values.schema.json",
+    "upstreamRawSha256": "sha256:813d214f99526fc88b860e59d1e46d188d82fa7619438222ed87f67c95035efa",
+    "extractedSchemaSha256": "sha256:4ee30de906c56051cc42a817600b91616a0488435010fe5e3daf7dac729d1c2c",
+    "filename": "vcluster-v0.38.0-values.schema.json"
   }
 }

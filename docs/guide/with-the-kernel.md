@@ -51,7 +51,7 @@ People who call the kernel's Client API use a token from the same identity servi
 
 This runs the kernel and the controller on the test host's base from [`first-stream.md`](first-stream.md) (steps 1 to 3 done). It needs three things this repository does not contain:
 
-- **The kernel's handed-over build.** The kernel repository `nexus_v2`, built at the commit pinned in [`../../fixtures/kernel-contract/kernel-pin.json`](../../fixtures/kernel-contract/kernel-pin.json), hands over two directories on a Linux x86_64 machine: `/opt/nexus-kernel/<commit>/` with the binaries `kernel-node`, `kernel-worker` and `key-stand-in` (a stand-in signing service for the test host), and `/opt/nexus-kernel-image/<commit>/kernel.tar`, the kernel's multi-arch OCI image archive. The pin file holds the checksum of every binary and the archive's digest. How the kernel repository builds them is documented there.
+- **The kernel's handed-over build.** The kernel repository `nexus_v2`, built at the commit pinned in [`../../fixtures/kernel-contract/kernel-pin.json`](../../fixtures/kernel-contract/kernel-pin.json), hands over two directories on a Linux x86_64 machine: `/opt/nexus-kernel/<commit>/` with the binaries `kernel-node`, `kernel-worker`, `key-stand-in` (a stand-in signing service for the test host) and `decl`, and `/opt/nexus-kernel-image/<commit>/kernel.tar`, the kernel's multi-arch OCI image archive. The pin file holds the checksum of every binary and the archive's digest. How the kernel repository builds them is documented there.
 - **A checkout of `nexus_v2`** for its Helm chart in `kernel/deploy`.
 - **A Keycloak realm `throwaway` and a Forgejo repository `throwaway/declarations`** on the base. No script creates them; create them in the Keycloak and Forgejo admin consoles.
 
@@ -71,14 +71,14 @@ kubectl -n registry-sys port-forward svc/oci-registry 15000:5000 >/dev/null 2>&1
 REG_PF=$!
 python3 deploy/throwaway-host/scripts/oci-push.py --ca-file reg-ca.pem push-archive \
   --archive "$KERNEL_TAR" --repo nexus/kernel-node --tag "${COMMIT:0:8}" \
-  --expected-digest sha256:95a525e1866cda8dce2cfe73812c51d5ee834eec871facb0846dcea432adb057
+  --expected-digest sha256:34a1f9463bcacc5d69c1fd96a485ff731919d6e1142f9e50948dde52e94ace6f
 CTRL_DIGEST=$(python3 deploy/throwaway-host/scripts/oci-push.py --ca-file reg-ca.pem package-binary \
   --base-archive "$KERNEL_TAR" --binary controller/target/release/workspace-controller \
   --dest /usr/local/bin/workspace-controller --cmd serve --repo nexus/workspace-controller --tag 0.1.0)
 SIGNER_DIGEST=$(python3 deploy/throwaway-host/scripts/oci-push.py --ca-file reg-ca.pem package-binary \
   --base-archive "$KERNEL_TAR" --binary /opt/nexus-kernel/$COMMIT/key-stand-in \
   --dest /usr/local/bin/key-stand-in \
-  --expected-bin-sha256 1fdc42688a8efad9e0466988821c867a9520fb8df3c92cb7b3c4d7c52f8c21c1 \
+  --expected-bin-sha256 d11e0ae9353b96ae197f01e7552edafaf2a4ba93af9a3aaecbdb5b6b04e284b1 \
   --repo nexus/key-stand-in --tag "${COMMIT:0:8}")
 kill "$REG_PF"
 ```

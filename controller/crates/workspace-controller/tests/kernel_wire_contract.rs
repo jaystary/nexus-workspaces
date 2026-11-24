@@ -90,7 +90,7 @@ impl Drop for ChildGuard {
 }
 
 // ---------------------------------------------------------------------------
-// Test 1: Pinned `nexus_v2` `c81cb026` `openapi.json` + all 5 controller calls
+// Test 1: Pinned `nexus_v2` `c39c41cb` `openapi.json` + all 5 controller calls
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -99,19 +99,20 @@ fn kernel_pin_and_gate_openapi_subset_match_serialized_dtos() {
     let pin: Value = serde_json::from_str(&pin_raw).unwrap();
     assert_eq!(
         pin["commit"].as_str(),
-        Some("c81cb026a00dab04b4cbd6f6e680b2eb20671a3b")
+        Some("c39c41cb4911a1ecfc1ada62daeffb4370871fdd")
     );
-    assert_eq!(pin["short_commit"].as_str(), Some("c81cb026"));
-    assert_eq!(pin["pr"].as_u64(), Some(182));
-    assert_eq!(pin["openapi"]["routes_count"].as_u64(), Some(41));
+    assert_eq!(pin["short_commit"].as_str(), Some("c39c41cb"));
+    assert_eq!(pin["pr"].as_u64(), Some(186));
+    assert_eq!(pin["openapi"]["routes_count"].as_u64(), Some(43));
     assert_eq!(
         pin["openapi"]["sha256"].as_str(),
-        Some("0007787859cbeb63278758ecc0b1253aa0bf175792e8b20b47f1d7d5aaef299d")
+        Some("cc6e302bb27bcc0c9a085f31e6957505cf2c3fd7482d81cc361e3c99819444b1")
     );
     for bin_key in [
         "kernel_node_sha256",
         "kernel_worker_sha256",
         "key_stand_in_sha256",
+        "decl_sha256",
     ] {
         let hex = pin["binaries"][bin_key]
             .as_str()
@@ -138,16 +139,16 @@ fn kernel_pin_and_gate_openapi_subset_match_serialized_dtos() {
     assert_sha256_ref("image_manifest_digest", img_digest);
     assert_eq!(
         img_digest,
-        "sha256:95a525e1866cda8dce2cfe73812c51d5ee834eec871facb0846dcea432adb057"
+        "sha256:34a1f9463bcacc5d69c1fd96a485ff731919d6e1142f9e50948dde52e94ace6f"
     );
     for (plat, expected_digest) in [
         (
             "linux/amd64",
-            "sha256:b27b83b76327f31ab16ddcabc49ae5e49de2521c3826ed364e4c1d492f467180",
+            "sha256:d723431b207b812988da8069401c0597fd4bbda242e3527269a059988de44943",
         ),
         (
             "linux/arm64",
-            "sha256:ba9ce9ec3d3c14bf9d803d41d8677de9a37552c386533eedeae01c216cc2898e",
+            "sha256:468a44901cdf4889eeabe60244100f61e954b09ec89b5321f997778c64aeddad",
         ),
     ] {
         let plat_digest = pin["binaries"]["image_platform_digests"][plat]
@@ -1306,7 +1307,7 @@ fn kernel_transport_spiffe_only_and_retired_bearer_env_guards() {
 
 // ---------------------------------------------------------------------------
 // Test 5 (`#[ignore]`): LIVE end-to-end verification against REAL compiled
-// pinned `nexus_v2` (`c81cb026`) `kernel-node` + `key-stand-in` over REAL
+// pinned `nexus_v2` (`c39c41cb`) `kernel-node` + `key-stand-in` over REAL
 // TLS 1.3 SPIFFE X.509-SVID mTLS covering ALL 5 controller endpoints (`#137`,
 // `#138`, `#139`, `#140`) plus N55d `403 read-denied` least-privilege checks!
 // ---------------------------------------------------------------------------
@@ -1510,7 +1511,7 @@ fn mock_forge_pages_lists_like_forgejo() {
 }
 
 /// Minimal in-process HTTPS Forgejo mock serving `#140` endpoints for `Acme-Org/Declarations`
-/// over TLS 1.3 (`DNS: forge.test`) so live `kernel-node` (`c81cb026`) reads PR facts directly from
+/// over TLS 1.3 (`DNS: forge.test`) so live `kernel-node` (`c39c41cb`) reads PR facts directly from
 /// the forge without any caller-supplied evidence blocks! Routes are paths; lists are paged by
 /// [`forge_page`].
 async fn spawn_mock_https_forge(
@@ -1568,7 +1569,7 @@ async fn spawn_mock_https_forge(
 }
 
 #[tokio::test]
-#[ignore = "requires live compiled nexus_v2@c81cb026 binaries via KERNEL_HANDOVER_DIR or NEXUS_LIVE_KERNEL_NODE_BIN and NEXUS_LIVE_KEY_STAND_IN_BIN"]
+#[ignore = "requires live compiled nexus_v2@c39c41cb binaries via KERNEL_HANDOVER_DIR or NEXUS_LIVE_KERNEL_NODE_BIN and NEXUS_LIVE_KEY_STAND_IN_BIN"]
 async fn live_kernel_node_gate_end_to_end() {
     let pin_raw = fs::read_to_string(kernel_contract_dir().join("kernel-pin.json")).unwrap();
     let pin: Value = serde_json::from_str(&pin_raw).unwrap();
@@ -1616,6 +1617,14 @@ async fn live_kernel_node_gate_end_to_end() {
                 p.is_file().then(|| p.to_string_lossy().into_owned())
             })
         });
+    let decl_bin = std::env::var("NEXUS_LIVE_DECL_BIN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            handover_dir
+                .as_ref()
+                .map(|d| d.join("decl").to_string_lossy().into_owned())
+        });
     let openapi_json = std::env::var("NEXUS_V2_OPENAPI_JSON")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -1661,6 +1670,17 @@ async fn live_kernel_node_gate_end_to_end() {
             "kernel-worker binary SHA-256 drifted from kernel-pin.json"
         );
         println!("LIVE_BINARY_SHA256_MATCH binary=kernel-worker sha256={got_sha}");
+    }
+    if let Some(decl_path) = decl_bin.as_deref() {
+        let bytes = fs::read(decl_path)
+            .unwrap_or_else(|e| panic!("failed to read decl ({decl_path}): {e}"));
+        let got_sha = encode_lowercase_hex(digest::digest(&digest::SHA256, &bytes).as_ref());
+        assert_eq!(
+            pin["binaries"]["decl_sha256"].as_str(),
+            Some(got_sha.as_str()),
+            "decl binary SHA-256 drifted from kernel-pin.json"
+        );
+        println!("LIVE_BINARY_SHA256_MATCH binary=decl sha256={got_sha}");
     }
     if let Some(oa_path) = openapi_json.as_deref() {
         let upstream_bytes = fs::read(oa_path).expect("failed to read NEXUS_V2_OPENAPI_JSON");
@@ -1827,6 +1847,45 @@ async fn live_kernel_node_gate_end_to_end() {
         format!("/api/v1/repos/{repo_slug}/commits/{head_paged}/status"),
         json!({ "statuses": [{ "id": 3, "context": "ci", "status": "success" }] }),
     );
+    // PR #45 (`#185` / PR `#191` Forgejo null-list proof): `/commits/<sha>/status` returns
+    // `"statuses": null` (as stock Forgejo 17.0.1 emits on a head with no status); `c39c41cb`
+    // MUST treat `"statuses": null` as an empty list rather than failing with `facts-invalid`!
+    let base_null_status = "8".repeat(40);
+    let head_null_status = "9".repeat(40);
+    forge_routes.insert(
+        format!("/api/v1/repos/{repo_slug}/pulls/45"),
+        json!({
+            "user": { "login": "p-author" },
+            "base": { "sha": base_null_status },
+            "head": { "sha": head_null_status },
+        }),
+    );
+    forge_routes.insert(
+        format!("/api/v1/repos/{repo_slug}/pulls/45/reviews"),
+        json!([{
+            "id": 301,
+            "user": { "login": "p-reviewer" },
+            "state": "APPROVED",
+            "commit_id": head_null_status,
+            "dismissed": false,
+            "stale": false
+        }]),
+    );
+    forge_routes.insert(
+        format!("/api/v1/repos/{repo_slug}/pulls/45/commits"),
+        json!([{
+            "sha": head_null_status,
+            "commit": { "verification": { "verified": true } }
+        }]),
+    );
+    forge_routes.insert(
+        format!("/api/v1/repos/{repo_slug}/pulls/45/files"),
+        json!([{ "filename": "streams/payments.yaml" }]),
+    );
+    forge_routes.insert(
+        format!("/api/v1/repos/{repo_slug}/commits/{head_null_status}/status"),
+        json!({ "statuses": null }),
+    );
     let (forge_addr, forge_stop_tx, forge_handle) =
         spawn_mock_https_forge(forge_server_cfg, Arc::new(forge_routes)).await;
 
@@ -1850,7 +1909,7 @@ async fn live_kernel_node_gate_end_to_end() {
         .unwrap()
         .to_owned();
 
-    // 3. Configure real `kernel-node` (`c81cb026`) with `workloads` (SPIFFE TLS 1.3 mTLS), `forge`
+    // 3. Configure real `kernel-node` (`c39c41cb`) with `workloads` (SPIFFE TLS 1.3 mTLS), `forge`
     //    (`#140`), `usage_kinds` (`#138`), `chains.stream` (`#139`), top-level `spiffe_id` (`#170`),
     //    and strictly ONLY the 5 controller rights (ZERO read rows under `#173` N55d).
     let rng = SystemRandom::new();
@@ -2020,6 +2079,7 @@ async fn live_kernel_node_gate_end_to_end() {
             .env("NEXUS_NODE_LISTEN", &listen_addr)
             .env("NEXUS_NODE_INPUT", &node_input_path)
             .env_remove("NEXUS_NODE_DATABASE")
+            .env_remove("NEXUS_NODE_BLOBS_S3_BUCKET")
             .stdout(Stdio::null())
             .stderr(Stdio::from(stderr_file))
             .spawn()
@@ -2231,6 +2291,58 @@ async fn live_kernel_node_gate_end_to_end() {
         resp_paged.open, resp_paged.class, resp_paged.chain_seq
     );
 
+    // Case D3 (`#185` / PR `#191`): PR #45 has `"statuses": null` on Forgejo -> `kernel-node`
+    // MUST parse it cleanly as an empty status list (NEVER `facts-invalid`!), so `workspace-reviewed`
+    // evaluates `erfuellt` while `workspace-code` closes solely because `evidenz.code.checks.ci` is absent!
+    let req_null_status = CodeGateRequest::new(
+        "acme",
+        "payments",
+        "betrieb/payments",
+        vec!["streams/payments.yaml".to_owned()],
+        CodeChangeBody {
+            repository: repo_slug.to_owned(),
+            pull_request: 45,
+            base_sha: base_null_status,
+            head_sha: head_null_status,
+        },
+        now_ms + 5,
+    );
+    let resp_null_status = gate_client
+        .evaluate_code_gate(&req_null_status)
+        .await
+        .unwrap();
+    assert!(!resp_null_status.open);
+    assert_eq!(resp_null_status.class, 2);
+    assert_eq!(resp_null_status.chain_seq, 6);
+    assert!(
+        resp_null_status
+            .results
+            .iter()
+            .any(|r| r.rule == "workspace-reviewed" && r.outcome == "erfuellt"),
+        "expected workspace-reviewed=erfuellt when Forgejo returns statuses: null, got: {:?}",
+        resp_null_status.results
+    );
+    assert!(
+        resp_null_status
+            .results
+            .iter()
+            .any(|r| r.rule == "workspace-code" && r.outcome == "verletzt"),
+        "expected workspace-code=verletzt when ci status is absent under statuses: null, got: {:?}",
+        resp_null_status.results
+    );
+    assert!(
+        !resp_null_status
+            .results
+            .iter()
+            .any(|r| r.rule == "facts-invalid" || r.message.contains("facts-invalid")),
+        "Forgejo statuses: null must not produce facts-invalid on c39c41cb, got: {:?}",
+        resp_null_status.results
+    );
+    println!(
+        "LIVE_MTLS_GATE_FORGE_NULL_STATUSES open={} class={} seq={} reviewed=erfuellt facts_invalid=false",
+        resp_null_status.open, resp_null_status.class, resp_null_status.chain_seq
+    );
+
     // Case E: Unauthorized SPIFFE workload SVID -> `403 gate-denied` over real SPIFFE mTLS!
     let unauth_gate_client =
         HttpKernelGateClient::from_transport(unauth_transport.clone(), Arc::clone(&cell_key_list))
@@ -2374,7 +2486,7 @@ async fn live_kernel_node_gate_end_to_end() {
         mismatched_resp.status
     );
 
-    // Proof that legacy slash-separated keys are refused by live `kernel-node` (`c81cb026`, `400 node-request-invalid`).
+    // Proof that legacy slash-separated keys are refused by live `kernel-node` (`c39c41cb`, `400 node-request-invalid`).
     let slash_key_body = serde_json::to_vec(&json!({
         "factory": "acme",
         "stream": "payments",
@@ -2569,6 +2681,7 @@ async fn live_kernel_node_gate_end_to_end() {
             .env("NEXUS_NODE_LISTEN", format!("127.0.0.1:{unused_port}"))
             .env("NEXUS_NODE_INPUT", &wrong_input_path)
             .env_remove("NEXUS_NODE_DATABASE")
+            .env_remove("NEXUS_NODE_BLOBS_S3_BUCKET")
             .output()
             .expect("spawn kernel-node for node-certificate-trust-domain check");
         assert!(

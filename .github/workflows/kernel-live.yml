@@ -112,6 +112,7 @@ jobs:
           kn = os.environ.get("NEXUS_LIVE_KERNEL_NODE_BIN", "").strip()
           kw = os.environ.get("NEXUS_LIVE_KERNEL_WORKER_BIN", "").strip()
           ks = os.environ.get("NEXUS_LIVE_KEY_STAND_IN_BIN", "").strip()
+          dl = os.environ.get("NEXUS_LIVE_DECL_BIN", "").strip()
           oa = os.environ.get("NEXUS_V2_OPENAPI_JSON", "").strip()
           if not hdir and not kn and not ks:
               root = bins.get("handover_root") or "/opt/nexus-kernel"
@@ -123,6 +124,7 @@ jobs:
               kn = kn or str(hp / "kernel-node")
               kw = kw or str(hp / "kernel-worker")
               ks = ks or str(hp / "key-stand-in")
+              dl = dl or str(hp / "decl")
               oa = oa or str(hp / "openapi.json")
           else:
               if not kn or not ks:
@@ -130,6 +132,8 @@ jobs:
               kn_parent = pathlib.Path(kn).parent
               if not kw and (kn_parent / "kernel-worker").is_file():
                   kw = str(kn_parent / "kernel-worker")
+              if not dl and (kn_parent / "decl").is_file():
+                  dl = str(kn_parent / "decl")
               if not oa and (kn_parent / "openapi.json").is_file():
                   oa = str(kn_parent / "openapi.json")
           def sha(p: str) -> str:
@@ -155,6 +159,13 @@ jobs:
               expected_kw = bins["kernel_worker_sha256"]
               if actual_kw != expected_kw:
                   sys.exit(f"NEXUS_LIVE_KERNEL_WORKER_BIN SHA-256 mismatch: expected {expected_kw}, got {actual_kw}")
+          if dl:
+              if not (os.path.isfile(dl) and os.access(dl, os.X_OK)):
+                  sys.exit(f"NEXUS_LIVE_DECL_BIN is not an executable file: {dl}")
+              actual_dl = sha(dl)
+              expected_dl = bins["decl_sha256"]
+              if actual_dl != expected_dl:
+                  sys.exit(f"NEXUS_LIVE_DECL_BIN SHA-256 mismatch: expected {expected_dl}, got {actual_dl}")
           if oa:
               if not (os.path.isfile(oa) and os.access(oa, os.R_OK)):
                   sys.exit(f"NEXUS_V2_OPENAPI_JSON is not readable: {oa}")
@@ -175,6 +186,7 @@ jobs:
                       ("NEXUS_LIVE_KERNEL_NODE_BIN", kn),
                       ("NEXUS_LIVE_KERNEL_WORKER_BIN", kw),
                       ("NEXUS_LIVE_KEY_STAND_IN_BIN", ks),
+                      ("NEXUS_LIVE_DECL_BIN", dl),
                       ("NEXUS_V2_OPENAPI_JSON", oa),
                   ):
                       if "\n" in v or "\r" in v:

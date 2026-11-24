@@ -142,7 +142,11 @@ class ApplicationTest(unittest.TestCase):
     def test_archive_digest_matches_ring_pins(self) -> None:
         pins = yaml.safe_load((REPO_ROOT / "charts" / "pins" / "vcluster-ring-defaults.yaml").read_text(encoding="utf-8"))
         deps = (REPO_ROOT / "deps.txt").read_text(encoding="utf-8")
-        self.assertEqual(live_drill.archive_sha256("vcluster", "0.37.7", deps), pins["vclusterChart"]["archiveSha256"])
+        self.assertEqual(live_drill.archive_sha256("vcluster", "0.38.0", deps), pins["vclusterChart"]["archiveSha256"])
+        self.assertEqual(
+            live_drill.archive_sha256("vcluster", "0.37.7", deps),
+            pins["vclusterChart"]["previousSupportedRelease"]["archiveSha256"],
+        )
         with self.assertRaises(RuntimeError):
             live_drill.archive_sha256("vcluster", "9.9.9", deps)
 

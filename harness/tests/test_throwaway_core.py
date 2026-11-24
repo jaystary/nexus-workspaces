@@ -755,14 +755,14 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
                 argparse.Namespace(
                     archive=tar_path,
                     repo="nexus/kernel-node",
-                    tag="c81cb026",
+                    tag="c39c41cb",
                     expected_digest=img_idx_dig,
                 ),
             )
             self.assertIn(("nexus/kernel-node", amd_dig), fake_rc.manifests)
             self.assertIn(("nexus/kernel-node", arm_dig), fake_rc.manifests)
-            self.assertIn(("nexus/kernel-node", "c81cb026"), fake_rc.manifests)
-            top_mt, top_raw = fake_rc.manifests[("nexus/kernel-node", "c81cb026")]
+            self.assertIn(("nexus/kernel-node", "c39c41cb"), fake_rc.manifests)
+            top_mt, top_raw = fake_rc.manifests[("nexus/kernel-node", "c39c41cb")]
             self.assertEqual(top_mt, "application/vnd.oci.image.index.v1+json")
             self.assertEqual("sha256:" + hashlib.sha256(top_raw).hexdigest(), img_idx_dig)
 
@@ -773,7 +773,7 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
                     argparse.Namespace(
                         archive=tar_path,
                         repo="nexus/kernel-node",
-                        tag="c81cb026",
+                        tag="c39c41cb",
                         expected_digest="sha256:" + "0" * 64,
                     ),
                 )
