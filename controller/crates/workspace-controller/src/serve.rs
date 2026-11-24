@@ -1,12 +1,13 @@
 //! In-cluster controller runtime (`workspace-controller serve`).
 //!
-//! Feature: WS4a, WS5, WS7, WS8a
+//! Feature: WS4a, WS5, WS6, WS7, WS8a
 //!
 //! Coordinates structured JSON stderr logging, direct OpenTelemetry spans (with Mode C graceful
 //! degradation), `/healthz` and `/readyz` HTTP probes, optional HMAC-authenticated Git webhook /
 //! PR Gate HTTP server, namespace-scoped `Lease` leader election, leader-gated background
-//! reconcilers (delivery access, virtual `workspace-members` RBAC, and lifecycle pod cleanup /
-//! detached prune status), and bounded `SIGTERM`/`SIGINT` graceful drain.
+//! reconcilers (delivery access, identity JWKS/OIDC client binding, virtual `workspace-members`
+//! RBAC, and lifecycle pod cleanup / detached prune status), and bounded `SIGTERM`/`SIGINT`
+//! graceful drain.
 
 use core::future::Future;
 use std::env;
@@ -37,6 +38,17 @@ pub type LeaderTaskSpawner = Box<dyn Fn(watch::Receiver<bool>) -> JoinHandle<()>
 
 /// Backoff interval after a non-retryable RBAC/configuration rejection (`401`/`403`/`422`).
 const REJECTED_BACKOFF: Duration = Duration::from_secs(10);
+
+/// Bounded wait for a leader-scoped background task to acknowledge cancellation before aborting on
+/// leadership step-down (*(Vorschlag)*; kept short so Lease-expiry overlap stays tightly bounded;
+/// `SIGTERM`/`SIGINT` shutdown uses `task_budget` capped at 3 s).
+const WORKER_STEPDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Spawns leader-scoped background reconciliation work that stops on `cancel_rx == true`
+/// (within `WORKER_STEPDOWN_TIMEOUT` on step-down or `task_budget` on shutdown).
+pub trait LeaderWorker: Send + Sync {
+    fn spawn_leader_loop(&self, cancel_rx: watch::Receiver<bool>) -> JoinHandle<()>;
+}
 
 /// Pre-registered OS termination signal handle (`SIGTERM` / `SIGINT`).
 ///
@@ -344,6 +356,8 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
     };
 
     let store = KubeLeaseStore::new(client, config.namespace.as_str());
+    // shortcut: wire `identity::build_in_cluster_identity_worker` into `leader_spawner` once
+    // unified identity installation runtime config fields land in `ControllerConfig`.
     let serve_result = run_serve_with_store_and_leader_task(
         config,
         store,
@@ -384,8 +398,37 @@ where
     run_serve_with_store_and_leader_task(config, store, shutdown_signal, bound_addr_tx, None).await
 }
 
+/// Runs the controller runtime with an optional leader-gated background [`LeaderWorker`] (e.g.,
+/// [`crate::identity::IdentityLeaderWorker`]) that starts upon acquiring the Lease and is cancelled
+/// within the bounded step-down / shutdown drain budget before Lease release.
+pub async fn run_serve_with_worker<S, F, W>(
+    config: ControllerConfig,
+    store: S,
+    shutdown_signal: F,
+    bound_addr_tx: Option<oneshot::Sender<SocketAddr>>,
+    leader_worker: Option<W>,
+) -> Result<(), ControllerError>
+where
+    S: LeaseStore,
+    F: Future<Output = ()>,
+    W: LeaderWorker + 'static,
+{
+    let leader_spawner = leader_worker.map(|worker| -> LeaderTaskSpawner {
+        Box::new(move |stop_rx| worker.spawn_leader_loop(stop_rx))
+    });
+    run_serve_with_store_and_leader_task(
+        config,
+        store,
+        shutdown_signal,
+        bound_addr_tx,
+        leader_spawner,
+    )
+    .await
+}
+
 /// Runs the controller runtime over an injected [`LeaseStore`], shutdown trigger, and optional
-/// leader-scoped background task spawner (such as the delivery access reconciler).
+/// leader-scoped background task spawner (such as the delivery, RBAC, lifecycle, and identity
+/// reconcilers).
 pub async fn run_serve_with_store_and_leader_task<S, F>(
     config: ControllerConfig,
     store: S,
@@ -503,7 +546,7 @@ where
                     is_leader = false;
                     may_still_hold_lease = false;
                     last_renewed_at = None;
-                    stop_leader_task(&mut active_leader_task, Duration::from_secs(2)).await;
+                    stop_leader_task(&mut active_leader_task, WORKER_STEPDOWN_TIMEOUT).await;
                     tracing::warn!(
                         event = "leader_lost",
                         namespace = %config.namespace,
@@ -527,7 +570,7 @@ where
                 if is_leader {
                     is_leader = false;
                     last_renewed_at = None;
-                    stop_leader_task(&mut active_leader_task, Duration::from_secs(2)).await;
+                    stop_leader_task(&mut active_leader_task, WORKER_STEPDOWN_TIMEOUT).await;
                 }
                 probe_state.set_ready(true, false);
                 tracing::warn!(
@@ -543,7 +586,7 @@ where
                 if is_leader && (deadline_exceeded || err.class() == ErrorClass::Invalid) {
                     is_leader = false;
                     last_renewed_at = None;
-                    stop_leader_task(&mut active_leader_task, Duration::from_secs(2)).await;
+                    stop_leader_task(&mut active_leader_task, WORKER_STEPDOWN_TIMEOUT).await;
                     tracing::warn!(
                         event = "leader_stepped_down",
                         reason = "renew_deadline_or_rejection",

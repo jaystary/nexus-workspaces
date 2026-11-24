@@ -1,0 +1,1868 @@
+#!/usr/bin/env python3
+# Feature: WS3b
+"""Offline M checks, schema validations, real vCluster chart renders, and planted-fault tests for complete boundary and vCluster values (W4, W6, W7, W8, W9-W11, W17-W20, W22, W28-W32, W37, W40, U13, U15, U17, U22, U23, A-05, A-09)."""
+
+from __future__ import annotations
+
+import base64
+import copy
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+from typing import Any
+import unittest
+import urllib.request
+
+import jsonschema
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+BOUNDARY_CHART = REPO_ROOT / "charts" / "boundary"
+VCLUSTER_VALUES_CHART = REPO_ROOT / "charts" / "vcluster-values"
+INSTALLATION_CHART = REPO_ROOT / "charts" / "installation"
+FIXTURES_DIR = REPO_ROOT / "fixtures"
+SCHEMAS_DIR = REPO_ROOT / "charts" / "tests" / "schemas"
+VCLUSTER_VALUES_SCHEMA_PATH = SCHEMAS_DIR / "vcluster-v0.37.7-values.schema.json"
+
+TEST_BOUNDARY_PATH = REPO_ROOT / "charts" / "tests" / "test_boundary.py"
+TEST_INSTALL_PATH = REPO_ROOT / "charts" / "tests" / "test_installation_argocd.py"
+TEST_SUPPLY_CHAIN_PATH = REPO_ROOT / "charts" / "tests" / "test_supply_chain.py"
+CHECK_RULES_PATH = REPO_ROOT / "tools" / "check-rules" / "check_rules.py"
+
+CASCADING_FINALIZER = "resources-finalizer.argocd.argoproj.io"
+HOST_CLUSTER_SERVER = "https://kubernetes.default.svc"
+OIDC_MOUNT_PATH = "/etc/kubernetes/auth"
+OIDC_CONFIG_FILE = "authentication-config.yaml"
+OIDC_AUTH_ARG = f"--authentication-config={OIDC_MOUNT_PATH}/{OIDC_CONFIG_FILE}"
+SCI_NOTATION_RE = re.compile(r"\b\d+(?:\.\d+)?[eE][+-]?\d+\b")
+
+EXPECTED_CLAIM_VALIDATION_RULES: list[dict[str, str]] = [
+    {
+        "expression": "'exp' in claims && 'iat' in claims && claims.exp - claims.iat <= 900",
+        "message": "OIDC token must carry exp and iat within the 15-minute maximum lifetime",
+    },
+    {
+        "expression": "'sub' in claims && size(string(claims.sub)) > 0",
+        "message": "OIDC token must carry a non-empty sub claim",
+    },
+    {
+        "expression": "!('human' in claims) || claims.human == true",
+        "message": "Non-human tokens are not permitted on a Stream virtual API server",
+    },
+]
+
+EXPECTED_USER_VALIDATION_RULES: list[dict[str, str]] = [
+    {
+        "expression": "!user.username.startsWith('system:')",
+        "message": "OIDC username must not use the reserved system: prefix",
+    },
+    {
+        "expression": "!user.groups.exists(g, g.startsWith('system:'))",
+        "message": "OIDC groups must not use the reserved system: prefix",
+    },
+]
+
+
+def _load_module(name: str, path: Path) -> Any:
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load {path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+BOUNDARY = _load_module("nexus_ws3b_boundary", TEST_BOUNDARY_PATH)
+INSTALL = _load_module("nexus_ws3b_install", TEST_INSTALL_PATH)
+SUPPLY_CHAIN = _load_module("nexus_ws3b_supply_chain", TEST_SUPPLY_CHAIN_PATH)
+CHECK_RULES = _load_module("nexus_ws3b_check_rules", CHECK_RULES_PATH)
+
+# Strict Draft 2020-12 schemas mirroring upstream Kubernetes, SPIRE, Karpenter, and WS3b gateway contracts.
+AUTHENTICATION_CONFIG_SCHEMA: dict[str, Any] = {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["apiVersion", "kind", "jwt"],
+    "properties": {
+        "apiVersion": {"enum": ["apiserver.config.k8s.io/v1", "apiserver.config.k8s.io/v1beta1"]},
+        "kind": {"const": "AuthenticationConfiguration"},
+        "jwt": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 1,
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["issuer", "claimValidationRules", "claimMappings", "userValidationRules"],
+                "properties": {
+                    "issuer": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["url", "audiences"],
+                        "properties": {
+                            "url": {"type": "string", "pattern": "^https://"},
+                            "audiences": {
+                                "type": "array",
+                                "minItems": 1,
+                                "maxItems": 1,
+                                "items": {"type": "string", "minLength": 1},
+                            },
+                            "audienceMatchPolicy": {"type": "string"},
+                        },
+                    },
+                    "claimValidationRules": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["expression", "message"],
+                            "properties": {
+                                "expression": {"type": "string", "minLength": 1},
+                                "message": {"type": "string", "minLength": 1},
+                            },
+                        },
+                    },
+                    "claimMappings": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["username", "groups"],
+                        "properties": {
+                            "username": {
+                                "type": "object",
+                                "additionalProperties": False,
+                                "required": ["claim", "prefix"],
+                                "properties": {
+                                    "claim": {"type": "string", "minLength": 1},
+                                    "prefix": {"type": "string"},
+                                },
+                            },
+                            "groups": {
+                                "type": "object",
+                                "additionalProperties": False,
+                                "required": ["claim", "prefix"],
+                                "properties": {
+                                    "claim": {"type": "string", "minLength": 1},
+                                    "prefix": {"type": "string"},
+                                },
+                            },
+                        },
+                    },
+                    "userValidationRules": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["expression", "message"],
+                            "properties": {
+                                "expression": {"type": "string", "minLength": 1},
+                                "message": {"type": "string", "minLength": 1},
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    },
+}
+
+CLUSTER_SPIFFE_ID_SCHEMA: dict[str, Any] = {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["apiVersion", "kind", "metadata", "spec"],
+    "properties": {
+        "apiVersion": {"const": "spire.spiffe.io/v1alpha1"},
+        "kind": {"const": "ClusterSPIFFEID"},
+        "metadata": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["name", "labels"],
+            "properties": {
+                "name": {"type": "string", "minLength": 1, "maxLength": 63},
+                "labels": {"type": "object", "additionalProperties": {"type": "string"}},
+            },
+        },
+        "spec": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["spiffeIDTemplate", "namespaceSelector", "podSelector"],
+            "properties": {
+                "spiffeIDTemplate": {"type": "string", "pattern": "^spiffe://"},
+                "namespaceSelector": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["matchLabels"],
+                    "properties": {
+                        "matchLabels": {
+                            "type": "object",
+                            "minProperties": 1,
+                            "additionalProperties": {"type": "string"},
+                        }
+                    },
+                },
+                "podSelector": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["matchLabels"],
+                    "properties": {
+                        "matchLabels": {
+                            "type": "object",
+                            "minProperties": 1,
+                            "additionalProperties": {"type": "string"},
+                        }
+                    },
+                },
+            },
+        },
+    },
+}
+
+GATEWAY_POLICY_SCHEMA: dict[str, Any] = {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "additionalProperties": False,
+    "required": [
+        "stream",
+        "dataClass",
+        "hostedModelClearance",
+        "hostedModelsAllowed",
+        "modelTokensPerDay",
+        "installationModelTokensPerDay",
+        "spiffeId",
+        "bindingAdapterRoutesDenied",
+        "stepGrantRequired",
+    ],
+    "properties": {
+        "stream": {"type": "string", "minLength": 1, "maxLength": 35},
+        "dataClass": {"type": "string", "minLength": 1},
+        "hostedModelClearance": {"type": "string", "minLength": 1},
+        "hostedModelsAllowed": {"type": "boolean"},
+        "modelTokensPerDay": {"type": "integer", "minimum": 0},
+        "installationModelTokensPerDay": {"type": "integer", "minimum": 0},
+        "spiffeId": {"type": "string", "pattern": "^spiffe://"},
+        "bindingAdapterRoutesDenied": {"const": True},
+        "stepGrantRequired": {"type": "boolean"},
+    },
+}
+
+KARPENTER_NODEPOOL_SCHEMA: dict[str, Any] = {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["apiVersion", "kind", "metadata", "spec"],
+    "properties": {
+        "apiVersion": {"const": "karpenter.sh/v1"},
+        "kind": {"const": "NodePool"},
+        "metadata": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["name", "labels"],
+            "properties": {
+                "name": {"type": "string", "minLength": 1, "maxLength": 63},
+                "labels": {"type": "object", "additionalProperties": {"type": "string"}},
+            },
+        },
+        "spec": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["limits", "template", "disruption"],
+            "properties": {
+                "limits": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["cpu", "memory"],
+                    "properties": {
+                        "cpu": {"type": "string", "minLength": 1},
+                        "memory": {"type": "string", "minLength": 1},
+                    },
+                },
+                "template": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["metadata", "spec"],
+                    "properties": {
+                        "metadata": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["labels"],
+                            "properties": {
+                                "labels": {
+                                    "type": "object",
+                                    "minProperties": 3,
+                                    "additionalProperties": {"type": "string"},
+                                }
+                            },
+                        },
+                        "spec": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["nodeClassRef", "taints", "requirements", "expireAfter"],
+                            "properties": {
+                                "nodeClassRef": {
+                                    "type": "object",
+                                    "additionalProperties": False,
+                                    "required": ["group", "kind", "name"],
+                                    "properties": {
+                                        "group": {"const": "karpenter.k8s.aws"},
+                                        "kind": {"const": "EC2NodeClass"},
+                                        "name": {"type": "string", "minLength": 1},
+                                    },
+                                },
+                                "taints": {
+                                    "type": "array",
+                                    "minItems": 1,
+                                    "items": {
+                                        "type": "object",
+                                        "additionalProperties": False,
+                                        "required": ["key", "value", "effect"],
+                                        "properties": {
+                                            "key": {"type": "string", "minLength": 1},
+                                            "value": {"type": "string", "minLength": 1},
+                                            "effect": {"const": "NoSchedule"},
+                                        },
+                                    },
+                                },
+                                "requirements": {
+                                    "type": "array",
+                                    "minItems": 3,
+                                    "items": {
+                                        "type": "object",
+                                        "additionalProperties": False,
+                                        "required": ["key", "operator", "values"],
+                                        "properties": {
+                                            "key": {"type": "string", "minLength": 1},
+                                            "operator": {
+                                                "type": "string",
+                                                "enum": ["In", "NotIn", "Exists", "DoesNotExist"],
+                                            },
+                                            "values": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+                                        },
+                                    },
+                                },
+                                "expireAfter": {"type": "string", "minLength": 1},
+                            },
+                        },
+                    },
+                },
+                "disruption": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["consolidationPolicy", "consolidateAfter"],
+                    "properties": {
+                        "consolidationPolicy": {"const": "WhenEmpty"},
+                        "consolidateAfter": {"type": "string", "minLength": 1},
+                    },
+                },
+            },
+        },
+    },
+}
+
+FLOWSCHEMA_SCHEMA: dict[str, Any] = {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["apiVersion", "kind", "metadata", "spec"],
+    "properties": {
+        "apiVersion": {"const": "flowcontrol.apiserver.k8s.io/v1"},
+        "kind": {"const": "FlowSchema"},
+        "metadata": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["name", "labels"],
+            "properties": {
+                "name": {"type": "string", "minLength": 1, "maxLength": 63},
+                "labels": {"type": "object", "additionalProperties": {"type": "string"}},
+            },
+        },
+        "spec": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["matchingPrecedence", "priorityLevelConfiguration", "distinguisherMethod", "rules"],
+            "properties": {
+                "matchingPrecedence": {"type": "integer", "minimum": 1, "maximum": 10000},
+                "priorityLevelConfiguration": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["name"],
+                    "properties": {"name": {"type": "string", "minLength": 1}},
+                },
+                "distinguisherMethod": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["type"],
+                    "properties": {"type": {"enum": ["ByUser", "ByNamespace"]}},
+                },
+                "rules": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["subjects", "resourceRules", "nonResourceRules"],
+                        "properties": {
+                            "subjects": {
+                                "type": "array",
+                                "minItems": 1,
+                                "items": {
+                                    "type": "object",
+                                    "additionalProperties": False,
+                                    "required": ["kind", "serviceAccount"],
+                                    "properties": {
+                                        "kind": {"const": "ServiceAccount"},
+                                        "serviceAccount": {
+                                            "type": "object",
+                                            "additionalProperties": False,
+                                            "required": ["name", "namespace"],
+                                            "properties": {
+                                                "name": {"type": "string", "minLength": 1},
+                                                "namespace": {"type": "string", "minLength": 1},
+                                            },
+                                        },
+                                    },
+                                },
+                            },
+                            "resourceRules": {
+                                "type": "array",
+                                "minItems": 1,
+                                "items": {
+                                    "type": "object",
+                                    "additionalProperties": False,
+                                    "required": ["verbs", "apiGroups", "resources", "namespaces", "clusterScope"],
+                                    "properties": {
+                                        "verbs": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+                                        "apiGroups": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+                                        "resources": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+                                        "namespaces": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+                                        "clusterScope": {"type": "boolean"},
+                                    },
+                                },
+                            },
+                            "nonResourceRules": {
+                                "type": "array",
+                                "minItems": 1,
+                                "items": {
+                                    "type": "object",
+                                    "additionalProperties": False,
+                                    "required": ["verbs", "nonResourceURLs"],
+                                    "properties": {
+                                        "verbs": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+                                        "nonResourceURLs": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+                                    },
+                                },
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    },
+}
+
+AUTH_CONFIG_VALIDATOR = jsonschema.Draft202012Validator(AUTHENTICATION_CONFIG_SCHEMA)
+SPIFFE_VALIDATOR = jsonschema.Draft202012Validator(CLUSTER_SPIFFE_ID_SCHEMA)
+GATEWAY_POLICY_VALIDATOR = jsonschema.Draft202012Validator(GATEWAY_POLICY_SCHEMA)
+NODEPOOL_VALIDATOR = jsonschema.Draft202012Validator(KARPENTER_NODEPOOL_SCHEMA)
+FLOWSCHEMA_VALIDATOR = jsonschema.Draft202012Validator(FLOWSCHEMA_SCHEMA)
+
+
+def _sha256_file(path: Path) -> str:
+    return "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _resolve_verified_vcluster_archive(pins: dict[str, Any], tmp_dir: Path) -> Path | None:
+    """Resolves the SHA-256-verified pinned vCluster archive without developer home-dir assumptions.
+
+    Resolution order:
+    1. Explicit `VCLUSTER_CHART_ARCHIVE` env var (fails closed if missing or digest mismatches).
+    2. When `CI` or `NEXUS_FETCH_VCLUSTER_CHART=1` is set, fetches `upstreamArchiveUrl` into `tmp_dir`
+       and verifies `archiveSha256` (fails closed rather than silently skipping in CI).
+    3. Otherwise returns None for air-gapped local runs without network access.
+    """
+    chart_meta = pins["vclusterChart"]
+    expected_sha = str(chart_meta["archiveSha256"])
+    env_override = os.environ.get("VCLUSTER_CHART_ARCHIVE")
+    if env_override:
+        path = Path(env_override)
+        if not path.is_file():
+            raise AssertionError(f"VCLUSTER_CHART_ARCHIVE does not exist: {path}")
+        actual = _sha256_file(path)
+        if actual != expected_sha:
+            raise AssertionError(f"VCLUSTER_CHART_ARCHIVE digest mismatch: expected {expected_sha}, got {actual}")
+        return path
+
+    in_ci = os.environ.get("CI", "").lower() in ("1", "true", "yes")
+    force_fetch = os.environ.get("NEXUS_FETCH_VCLUSTER_CHART", "").lower() in ("1", "true", "yes")
+    if not (in_ci or force_fetch):
+        return None
+
+    url = str(chart_meta["upstreamArchiveUrl"])
+    dest = tmp_dir / f"vcluster-{chart_meta['version']}.tgz"
+    with urllib.request.urlopen(url, timeout=30) as resp:  # noqa: S310 - pinned https URL verified by SHA-256
+        dest.write_bytes(resp.read())
+    actual = _sha256_file(dest)
+    if actual != expected_sha:
+        dest.unlink(missing_ok=True)
+        raise AssertionError(f"downloaded vCluster archive digest mismatch: expected {expected_sha}, got {actual}")
+    return dest
+
+
+def _api_group_from_version(api_version: str) -> str:
+    return api_version.split("/", 1)[0] if "/" in api_version else ""
+
+
+def _parse_cpu_milli(qty: str) -> int:
+    s = str(qty).strip()
+    if s.endswith("m"):
+        return int(s[:-1])
+    return round(float(s) * 1000)
+
+
+def _expected_nodepool_limits(size_wl: dict[str, Any], is_sandboxed: bool) -> dict[str, str]:
+    cpu_milli = max(_parse_cpu_milli(str(size_wl["cpu"])) * 2, 96000 if is_sandboxed else 4000)
+    cpu_str = str(cpu_milli // 1000) if cpu_milli % 1000 == 0 else f"{cpu_milli}m"
+
+    mem_bytes = max(BOUNDARY._parse_byte_quantity(str(size_wl["memory"])) * 2, (192 if is_sandboxed else 8) * 1024**3)
+    if mem_bytes % 1024**4 == 0:
+        mem_str = f"{mem_bytes // 1024**4}Ti"
+    elif mem_bytes % 1024**3 == 0:
+        mem_str = f"{mem_bytes // 1024**3}Gi"
+    elif mem_bytes % 1024**2 == 0:
+        mem_str = f"{mem_bytes // 1024**2}Mi"
+    elif mem_bytes % 1024 == 0:
+        mem_str = f"{mem_bytes // 1024}Ki"
+    else:
+        mem_str = str(mem_bytes)
+    return {"cpu": cpu_str, "memory": mem_str}
+
+
+def _expected_auth_api_version(k8s_version: str) -> str:
+    parts = [int(p) for p in k8s_version.split("-", 1)[0].split(".")[:2]]
+    return "apiserver.config.k8s.io/v1" if tuple(parts) >= (1, 34) else "apiserver.config.k8s.io/v1beta1"
+
+
+def _label_selector_matches(selector: dict[str, Any], labels: dict[str, str]) -> bool:
+    for k, v in (selector.get("matchLabels") or {}).items():
+        if labels.get(k) != v:
+            return False
+    for expr in selector.get("matchExpressions") or []:
+        key = expr.get("key")
+        op = expr.get("operator")
+        vals = expr.get("values") or []
+        if op == "In" and labels.get(key) not in vals:
+            return False
+        if op == "NotIn" and labels.get(key) in vals:
+            return False
+        if op == "Exists" and key not in labels:
+            return False
+        if op == "DoesNotExist" and key in labels:
+            return False
+    return True
+
+
+def _expected_source_repos(inst: dict[str, Any], stream: dict[str, Any]) -> list[str]:
+    repos: list[str] = []
+    delivery = stream.get("delivery")
+    if isinstance(delivery, dict) and delivery.get("repo"):
+        repos.append(str(delivery["repo"]))
+    for src in inst["delivery"]["catalogSources"]:
+        if src not in repos:
+            repos.append(str(src))
+    return repos
+
+
+def audit_complete_boundary_objects(
+    docs: list[dict[str, Any]],
+    inst: dict[str, Any],
+    stream: dict[str, Any],
+    *,
+    appproject_validator: jsonschema.Draft202012Validator,
+    app_validator: jsonschema.Draft202012Validator,
+) -> list[str]:
+    """Audits every WS3b boundary object (OIDC auth, SPIFFE, delivery, gateway, NodePool, FlowSchema) and A-09 detach cleanup."""
+    violations: list[str] = []
+    name = stream["name"]
+    ns = f"stream-{name}"
+    release = f"vc-{name}"
+    prefix = inst["labelPrefix"]
+    lifecycle = stream["lifecycle"]
+    detached = lifecycle == "detached"
+    awake = lifecycle in ("active", "draining")
+    delivery_ns = inst["delivery"]["namespace"]
+    expected_server = f"https://{release}.{ns}.svc:443"
+    expected_spiffe = f"spiffe://{inst['core']['trustDomain']}/stream/{name}"
+    ring = inst["rings"][str(stream["ring"])]
+
+    by_kind_name: dict[tuple[str, str], dict[str, Any]] = {}
+    for doc in docs:
+        kind = str(doc.get("kind", ""))
+        meta = doc.get("metadata", {}) or {}
+        obj_name = str(meta.get("name", ""))
+        if kind == "CustomResourceDefinition":
+            violations.append(f"W8_CRD_DEFINED: {obj_name}")
+        by_kind_name[(kind, obj_name)] = doc
+
+    # 1. OIDC structured AuthenticationConfiguration ConfigMap (A-05, D19, W15, ring-aware v1beta1/v1).
+    oidc_cm = by_kind_name.get(("ConfigMap", f"{release}-oidc-auth"))
+    if oidc_cm is None:
+        violations.append(f"OIDC_CM_MISSING: ConfigMap/{release}-oidc-auth missing")
+    else:
+        if oidc_cm.get("metadata", {}).get("namespace") != ns:
+            violations.append(f"OIDC_CM_NS: expected {ns!r}, found {oidc_cm.get('metadata', {}).get('namespace')!r}")
+        raw_auth = (oidc_cm.get("data") or {}).get(OIDC_CONFIG_FILE)
+        if not isinstance(raw_auth, str) or not raw_auth.strip():
+            violations.append(f"OIDC_CONFIG_MISSING: missing data.{OIDC_CONFIG_FILE}")
+        else:
+            auth_cfg = yaml.safe_load(raw_auth)
+            for err in AUTH_CONFIG_VALIDATOR.iter_errors(auth_cfg):
+                violations.append(f"OIDC_SCHEMA_ERROR: {err.message}")
+            if isinstance(auth_cfg, dict):
+                expected_av = _expected_auth_api_version(str(ring["kubernetesVersion"]))
+                if auth_cfg.get("apiVersion") != expected_av:
+                    violations.append(
+                        f"OIDC_API_VERSION_SKEW: ring k8s={ring['kubernetesVersion']!r} requires "
+                        f"{expected_av!r}, found {auth_cfg.get('apiVersion')!r}"
+                    )
+            if isinstance(auth_cfg, dict) and auth_cfg.get("jwt"):
+                jwt_cfg = auth_cfg["jwt"][0]
+                issuer = jwt_cfg.get("issuer", {})
+                if issuer.get("url") != inst["identity"]["issuer"]:
+                    violations.append(
+                        f"OIDC_ISSUER_MISMATCH: expected {inst['identity']['issuer']!r}, found {issuer.get('url')!r}"
+                    )
+                audiences = issuer.get("audiences", [])
+                if audiences != [ns]:
+                    violations.append(f"D19_OIDC_AUDIENCE: expected {[ns]!r}, found {audiences!r}")
+                if inst["core"]["kernelAudience"] in audiences:
+                    violations.append("D19_KERNEL_AUDIENCE_REUSED: OIDC config must never accept core.kernelAudience")
+                cm_map = jwt_cfg.get("claimMappings", {})
+                if cm_map.get("username") != {"claim": "sub", "prefix": "oidc:"}:
+                    violations.append(f"OIDC_USERNAME_MAPPING: unexpected {cm_map.get('username')!r}")
+                if cm_map.get("groups") != {"claim": inst["identity"]["groupClaim"], "prefix": ""}:
+                    violations.append(f"OIDC_GROUPS_MAPPING: unexpected {cm_map.get('groups')!r}")
+                if jwt_cfg.get("claimValidationRules") != EXPECTED_CLAIM_VALIDATION_RULES:
+                    violations.append(
+                        f"OIDC_CLAIM_RULES_MISMATCH: expected exact {EXPECTED_CLAIM_VALIDATION_RULES!r}, "
+                        f"found {jwt_cfg.get('claimValidationRules')!r}"
+                    )
+                if jwt_cfg.get("userValidationRules") != EXPECTED_USER_VALIDATION_RULES:
+                    violations.append(
+                        f"OIDC_USER_RULES_MISMATCH: expected exact {EXPECTED_USER_VALIDATION_RULES!r}, "
+                        f"found {jwt_cfg.get('userValidationRules')!r}"
+                    )
+
+    # 2. SPIFFE ClusterSPIFFEID (W17, U23, A-09).
+    spiffe_objs = [d for d in docs if d.get("kind") == "ClusterSPIFFEID"]
+    if detached:
+        if spiffe_objs:
+            violations.append("A09_DETACHED_LEAK_SPIFFE: ClusterSPIFFEID must be omitted when detached")
+    else:
+        if len(spiffe_objs) != 1:
+            violations.append(f"W17_SPIFFE_COUNT: expected 1 ClusterSPIFFEID, found {len(spiffe_objs)}")
+        else:
+            sp = spiffe_objs[0]
+            for err in SPIFFE_VALIDATOR.iter_errors(sp):
+                violations.append(f"W17_SPIFFE_SCHEMA: {err.message}")
+            if sp.get("metadata", {}).get("name") != f"workspace-stream-{name}":
+                violations.append(f"W17_SPIFFE_NAME: unexpected {sp.get('metadata', {}).get('name')!r}")
+            if sp.get("metadata", {}).get("namespace") is not None:
+                violations.append("W17_SPIFFE_NAMESPACED: ClusterSPIFFEID must be cluster-scoped")
+            spec = sp.get("spec", {})
+            if spec.get("spiffeIDTemplate") != expected_spiffe:
+                violations.append(
+                    f"W17_SPIFFE_TEMPLATE: expected {expected_spiffe!r}, found {spec.get('spiffeIDTemplate')!r}"
+                )
+            if spec.get("namespaceSelector") != {"matchLabels": {"kubernetes.io/metadata.name": ns}}:
+                violations.append(f"W17_SPIFFE_NS_SELECTOR: {spec.get('namespaceSelector')!r}")
+            pod_sel = spec.get("podSelector", {})
+            if pod_sel != {"matchLabels": {"vcluster.loft.sh/managed-by": release}}:
+                violations.append(f"W17_SPIFFE_POD_SELECTOR: expected exact managed-by={release}, found {pod_sel!r}")
+            synced_labels = {"vcluster.loft.sh/managed-by": release, "vcluster.loft.sh/namespace": "app"}
+            cp_labels = {"app": "vcluster", "release": release, f"{prefix}/task": "betrieb"}
+            coredns_labels = {
+                "app.kubernetes.io/name": "coredns",
+                "app.kubernetes.io/instance": release,
+                f"{prefix}/task": "betrieb",
+            }
+            snap_labels = {"app.kubernetes.io/name": "control-plane-snapshot", "app.kubernetes.io/instance": release}
+            if not _label_selector_matches(pod_sel, synced_labels):
+                violations.append("W17_SPIFFE_NO_SYNCED_MATCH")
+            for role_name, non_synced in (
+                ("control-plane", cp_labels),
+                ("coredns", coredns_labels),
+                ("snapshot", snap_labels),
+            ):
+                if _label_selector_matches(pod_sel, non_synced):
+                    violations.append(f"W17_SPIFFE_MATCHES_{role_name.upper()}: non-synced pod must never receive Stream SVID")
+
+    # 3. Delivery AppProject + non-cascading root Application (W19, W37, U17, A-09).
+    app_projects = [d for d in docs if d.get("kind") == "AppProject"]
+    root_apps = [d for d in docs if d.get("kind") == "Application"]
+    if detached:
+        if app_projects:
+            violations.append("A09_DETACHED_LEAK_APPPROJECT: AppProject must be omitted when detached")
+        if root_apps:
+            violations.append("A09_DETACHED_LEAK_APPLICATION: root Application must be omitted when detached")
+    else:
+        if len(app_projects) != 1:
+            violations.append(f"W19_APPPROJECT_COUNT: expected 1 AppProject, found {len(app_projects)}")
+        else:
+            ap = app_projects[0]
+            for err in appproject_validator.iter_errors(ap):
+                violations.append(f"W19_APPPROJECT_CRD_ERROR: {err.message}")
+            if ap.get("metadata", {}).get("name") != ns:
+                violations.append(f"W19_APPPROJECT_NAME: expected {ns!r}, found {ap.get('metadata', {}).get('name')!r}")
+            if ap.get("metadata", {}).get("namespace") != delivery_ns:
+                violations.append(
+                    f"W19_APPPROJECT_NS: expected {delivery_ns!r}, found {ap.get('metadata', {}).get('namespace')!r}"
+                )
+            ap_spec = ap.get("spec", {})
+            if ap_spec.get("sourceNamespaces") != [delivery_ns]:
+                violations.append(
+                    f"W19_APPPROJECT_SOURCE_NS: expected {[delivery_ns]!r}, found {ap_spec.get('sourceNamespaces')!r}"
+                )
+            repos = ap_spec.get("sourceRepos", [])
+            for repo in repos:
+                if "*" in str(repo):
+                    violations.append(f"W19_APPPROJECT_WILDCARD_REPO: {repo!r}")
+            expected_repos = _expected_source_repos(inst, stream)
+            if repos != expected_repos:
+                violations.append(f"W19_APPPROJECT_REPOS: expected {expected_repos!r}, found {repos!r}")
+            dests = ap_spec.get("destinations", [])
+            expected_dests = [{"server": expected_server, "namespace": "*"}]
+            if dests != expected_dests:
+                violations.append(f"W19_APPPROJECT_DESTS: expected {expected_dests!r}, found {dests!r}")
+            for dst in dests:
+                if dst.get("server") in (HOST_CLUSTER_SERVER, "*"):
+                    violations.append(f"W19_APPPROJECT_HOST_DEST_FORBIDDEN: {dst!r}")
+            if ap_spec.get("roles"):
+                violations.append(f"W19_APPPROJECT_ROLES_FORBIDDEN: {ap_spec.get('roles')!r}")
+
+        has_delivery = bool(stream.get("delivery"))
+        if awake and has_delivery:
+            if len(root_apps) != 1:
+                violations.append(f"W19_ROOT_APP_COUNT: expected 1 Application, found {len(root_apps)}")
+            else:
+                ra = root_apps[0]
+                for err in app_validator.iter_errors(ra):
+                    violations.append(f"W19_ROOT_APP_CRD_ERROR: {err.message}")
+                ra_meta = ra.get("metadata", {})
+                if ra_meta.get("name") != f"stream-{name}-root":
+                    violations.append(f"W19_ROOT_APP_NAME: {ra_meta.get('name')!r}")
+                if ra_meta.get("namespace") != delivery_ns:
+                    violations.append(f"W19_ROOT_APP_NS: {ra_meta.get('namespace')!r}")
+                finalizers = ra_meta.get("finalizers")
+                if finalizers:
+                    if CASCADING_FINALIZER in finalizers:
+                        violations.append(f"W37_ROOT_APP_CASCADING_FINALIZER: {finalizers!r}")
+                    else:
+                        violations.append(f"W37_ROOT_APP_UNEXPECTED_FINALIZER: {finalizers!r}")
+                ra_spec = ra.get("spec", {})
+                if ra_spec.get("project") != ns:
+                    violations.append(f"W19_ROOT_APP_PROJECT: expected {ns!r}, found {ra_spec.get('project')!r}")
+                deliv = stream["delivery"]
+                expected_source = {
+                    "repoURL": deliv["repo"],
+                    "path": deliv["path"],
+                    "targetRevision": deliv["revision"],
+                }
+                if ra_spec.get("source") != expected_source:
+                    violations.append(
+                        f"W19_ROOT_APP_SOURCE: expected {expected_source!r}, found {ra_spec.get('source')!r}"
+                    )
+                if ra_spec.get("destination") != {"server": expected_server, "namespace": "default"}:
+                    violations.append(f"W19_ROOT_APP_DEST: {ra_spec.get('destination')!r}")
+                if ra_spec.get("destination", {}).get("server") == HOST_CLUSTER_SERVER:
+                    violations.append("W19_ROOT_APP_HOST_DEST_FORBIDDEN")
+                auto = ra_spec.get("syncPolicy", {}).get("automated", {})
+                if auto.get("prune") is not False or auto.get("selfHeal") is not True or auto.get("allowEmpty") is True:
+                    violations.append(f"W37_ROOT_APP_SYNCPOLICY: expected prune=false selfHeal=true, found {auto!r}")
+        else:
+            if root_apps:
+                violations.append(
+                    f"W19_ROOT_APP_UNEXPECTED: lifecycle={lifecycle}, has_delivery={has_delivery}, found {len(root_apps)}"
+                )
+
+    # 4. Gateway policy ConfigMap (W3, W9, W10, W11, D5, A-09).
+    gw_cm = by_kind_name.get(("ConfigMap", f"workspace-gateway-{name}"))
+    if detached:
+        if gw_cm is not None:
+            violations.append("A09_DETACHED_LEAK_GATEWAY: gateway ConfigMap must be omitted when detached")
+    else:
+        if gw_cm is None:
+            violations.append(f"W10_GATEWAY_CM_MISSING: ConfigMap/workspace-gateway-{name} missing")
+        else:
+            if gw_cm.get("metadata", {}).get("namespace") != ns:
+                violations.append(f"W10_GATEWAY_CM_NS: {gw_cm.get('metadata', {}).get('namespace')!r}")
+            raw_policy = (gw_cm.get("data") or {}).get("policy.yaml")
+            if not isinstance(raw_policy, str) or not raw_policy.strip():
+                violations.append("W10_GATEWAY_POLICY_MISSING")
+            else:
+                if SCI_NOTATION_RE.search(raw_policy):
+                    violations.append(
+                        f"W11_GATEWAY_SCI_NOTATION: token caps must render as exact integers: {raw_policy!r}"
+                    )
+                pol = yaml.safe_load(raw_policy)
+                for err in GATEWAY_POLICY_VALIDATOR.iter_errors(pol):
+                    violations.append(f"W10_GATEWAY_SCHEMA: {err.message}")
+                if isinstance(pol, dict):
+                    classes = inst["dataClasses"]
+                    expected_allowed = classes.index(stream["dataClass"]) <= classes.index(inst["hostedModelClearance"])
+                    if pol.get("stream") != name:
+                        violations.append(f"W11_GATEWAY_STREAM: {pol.get('stream')!r}")
+                    if pol.get("dataClass") != stream["dataClass"]:
+                        violations.append(f"W10_GATEWAY_DATACLASS: {pol.get('dataClass')!r}")
+                    if pol.get("hostedModelClearance") != inst["hostedModelClearance"]:
+                        violations.append(f"W10_GATEWAY_CLEARANCE: {pol.get('hostedModelClearance')!r}")
+                    if pol.get("hostedModelsAllowed") is not expected_allowed:
+                        violations.append(
+                            f"W10_HOSTED_MODEL_CLEARANCE_MISMATCH: dataClass={stream['dataClass']!r} "
+                            f"clearance={inst['hostedModelClearance']!r} expected hostedModelsAllowed={expected_allowed}, "
+                            f"found {pol.get('hostedModelsAllowed')!r}"
+                        )
+                    if (
+                        pol.get("modelTokensPerDay") != stream["modelTokensPerDay"]
+                        or type(pol.get("modelTokensPerDay")) is not int
+                    ):
+                        violations.append(f"W11_STREAM_TOKEN_CAP: {pol.get('modelTokensPerDay')!r}")
+                    if (
+                        pol.get("installationModelTokensPerDay") != inst["modelTokensPerDay"]
+                        or type(pol.get("installationModelTokensPerDay")) is not int
+                    ):
+                        violations.append(f"W11_INST_TOKEN_CAP: {pol.get('installationModelTokensPerDay')!r}")
+                    if pol.get("spiffeId") != expected_spiffe:
+                        violations.append(f"W11_GATEWAY_SPIFFE_ID: {pol.get('spiffeId')!r}")
+                    if pol.get("bindingAdapterRoutesDenied") is not True:
+                        violations.append("W9_BINDING_ADAPTER_NOT_DENIED")
+                    if pol.get("stepGrantRequired") is not stream["usesKernel"]:
+                        violations.append(f"D5_STEP_GRANT_MISMATCH: {pol.get('stepGrantRequired')!r}")
+
+    # 5. Karpenter NodePool (U13, U15, W22, W30, A-09).
+    nodepools = [d for d in docs if d.get("kind") == "NodePool"]
+    expect_nodepool = stream["pool"] == "own" and not detached
+    if not expect_nodepool:
+        if nodepools:
+            code = "A09_DETACHED_LEAK_NODEPOOL" if detached else "W22_SHARED_POOL_UNEXPECTED_NODEPOOL"
+            violations.append(f"{code}: NodePool must be omitted for pool={stream['pool']} lifecycle={lifecycle}")
+    else:
+        if len(nodepools) != 1:
+            violations.append(f"W22_NODEPOOL_COUNT: expected 1 NodePool, found {len(nodepools)}")
+        else:
+            np_obj = nodepools[0]
+            for err in NODEPOOL_VALIDATOR.iter_errors(np_obj):
+                violations.append(f"W22_NODEPOOL_SCHEMA: {err.message}")
+            if np_obj.get("metadata", {}).get("name") != f"workspace-own-{name}":
+                violations.append(f"W22_NODEPOOL_NAME: {np_obj.get('metadata', {}).get('name')!r}")
+            if np_obj.get("metadata", {}).get("namespace") is not None:
+                violations.append("W22_NODEPOOL_NAMESPACED: NodePool must be cluster-scoped")
+            np_spec = np_obj.get("spec", {})
+            is_sandboxed = stream["runtime"] == "sandboxed"
+            size_wl = inst["sizes"][stream["size"]]["workloads"]
+            expected_limits = _expected_nodepool_limits(size_wl, is_sandboxed)
+            if np_spec.get("limits") != expected_limits:
+                violations.append(
+                    f"W22_NODEPOOL_LIMITS: expected {expected_limits!r}, found {np_spec.get('limits')!r}"
+                )
+            t_labels = np_spec.get("template", {}).get("metadata", {}).get("labels", {})
+            expected_node_labels = {
+                f"{prefix}/pool": name,
+                f"{prefix}/stream": name,
+                f"{prefix}/installation": inst["name"],
+            }
+            if is_sandboxed:
+                expected_node_labels[f"{prefix}/runtime"] = inst["runtimes"]["sandboxed"]
+            if t_labels != expected_node_labels:
+                violations.append(f"U13_U15_NODEPOOL_LABELS: expected {expected_node_labels!r}, found {t_labels!r}")
+            t_spec = np_spec.get("template", {}).get("spec", {})
+            expected_nc = (
+                inst["pools"]["own"]["sandboxedNodeClass"] if is_sandboxed else inst["pools"]["own"]["nodeClass"]
+            )
+            if t_spec.get("nodeClassRef") != {
+                "group": "karpenter.k8s.aws",
+                "kind": "EC2NodeClass",
+                "name": expected_nc,
+            }:
+                violations.append(
+                    f"U15_NODEPOOL_NODECLASS: runtime={stream['runtime']!r} expected {expected_nc!r}, "
+                    f"found {t_spec.get('nodeClassRef')!r}"
+                )
+            expected_taints = [{"key": f"{prefix}/pool", "value": name, "effect": "NoSchedule"}]
+            if t_spec.get("taints") != expected_taints:
+                violations.append(f"W22_NODEPOOL_TAINTS: expected {expected_taints!r}, found {t_spec.get('taints')!r}")
+            reqs = t_spec.get("requirements", [])
+            expected_reqs = [
+                {"key": "kubernetes.io/os", "operator": "In", "values": ["linux"]},
+                {"key": "kubernetes.io/arch", "operator": "In", "values": ["amd64"]},
+                {"key": "karpenter.sh/capacity-type", "operator": "In", "values": ["on-demand"]},
+            ]
+            if reqs != expected_reqs:
+                violations.append(f"W22_NODEPOOL_REQUIREMENTS: expected {expected_reqs!r}, found {reqs!r}")
+            if np_spec.get("disruption", {}).get("consolidationPolicy") != "WhenEmpty":
+                violations.append(f"U10_NODEPOOL_CONSOLIDATION: {np_spec.get('disruption')!r}")
+
+    # 6. Syncer APF FlowSchema (W28, A-09).
+    flowschemas = [d for d in docs if d.get("kind") == "FlowSchema"]
+    if detached:
+        if flowschemas:
+            violations.append("A09_DETACHED_LEAK_FLOWSCHEMA: FlowSchema must be omitted when detached")
+    else:
+        if len(flowschemas) != 1:
+            violations.append(f"W28_FLOWSCHEMA_COUNT: expected 1 FlowSchema, found {len(flowschemas)}")
+        else:
+            fs = flowschemas[0]
+            for err in FLOWSCHEMA_VALIDATOR.iter_errors(fs):
+                violations.append(f"W28_FLOWSCHEMA_SCHEMA: {err.message}")
+            if fs.get("metadata", {}).get("name") != f"workspace-syncer-{name}":
+                violations.append(f"W28_FLOWSCHEMA_NAME: {fs.get('metadata', {}).get('name')!r}")
+            if fs.get("metadata", {}).get("namespace") is not None:
+                violations.append("W28_FLOWSCHEMA_NAMESPACED: FlowSchema must be cluster-scoped")
+            fs_spec = fs.get("spec", {})
+            if fs_spec.get("priorityLevelConfiguration") != {"name": "workspace-syncers"}:
+                violations.append(f"W28_PRIORITY_LEVEL: {fs_spec.get('priorityLevelConfiguration')!r}")
+            if fs_spec.get("distinguisherMethod") != {"type": "ByUser"}:
+                violations.append(f"W28_DISTINGUISHER: {fs_spec.get('distinguisherMethod')!r}")
+            rules = fs_spec.get("rules", [])
+            expected_subjects = [{"kind": "ServiceAccount", "serviceAccount": {"name": release, "namespace": ns}}]
+            if not rules or rules[0].get("subjects") != expected_subjects:
+                violations.append(f"W28_FLOWSCHEMA_SUBJECT: expected {expected_subjects!r}, found {rules!r}")
+
+    return sorted(violations)
+
+
+def audit_complete_vcluster_values(
+    vals: dict[str, Any],
+    inst: dict[str, Any],
+    stream: dict[str, Any],
+    *,
+    vcluster_values_validator: jsonschema.Draft202012Validator,
+    compliance: dict[str, Any],
+    approved_images: dict[str, list[tuple[str, str]]] | None = None,
+    allowed_short_mirror_repos: dict[str, str] | None = None,
+) -> list[str]:
+    """Audits WS3b vcluster-values additions (OIDC mount/arg, TLSRoute, proxy SAN, syncer SA name, detached RBAC) + official schema."""
+    violations: list[str] = []
+    for err in vcluster_values_validator.iter_errors(vals):
+        violations.append(f"VCLUSTER_SCHEMA_ERROR: {err.message}")
+    violations.extend(
+        BOUNDARY.audit_rendered_vcluster_values(
+            vals,
+            inst,
+            stream,
+            compliance,
+            approved_images=approved_images,
+            allowed_short_mirror_repos=allowed_short_mirror_repos,
+        )
+    )
+
+    name = stream["name"]
+    release = f"vc-{name}"
+    detached = stream["lifecycle"] == "detached"
+    entry_host = f"{name}.{inst['entry']['domain']}"
+    gw_ns, gw_name = inst["entry"]["gateway"].split("/", 1)
+    cp = vals.get("controlPlane", {})
+
+    # 1. Explicit syncer ServiceAccount name matching FlowSchema (W28).
+    sa = cp.get("advanced", {}).get("serviceAccount", {})
+    if sa != {"enabled": True, "name": release}:
+        violations.append(f"W28_SYNCER_SA_NAME: expected enabled=True name={release!r}, found {sa!r}")
+
+    # 2. OIDC --authentication-config arg + read-only ConfigMap volume mount (A-05).
+    extra_args = cp.get("distro", {}).get("k8s", {}).get("apiServer", {}).get("extraArgs", [])
+    if OIDC_AUTH_ARG not in extra_args:
+        violations.append(f"A05_OIDC_ARG_MISSING: expected {OIDC_AUTH_ARG!r} in {extra_args!r}")
+    pers = cp.get("statefulSet", {}).get("persistence", {})
+    add_vols = pers.get("addVolumes", [])
+    expected_vol = {"name": "oidc-auth", "configMap": {"name": f"{release}-oidc-auth", "defaultMode": 292}}
+    if expected_vol not in add_vols:
+        violations.append(f"A05_OIDC_VOLUME_MISSING: expected {expected_vol!r} in {add_vols!r}")
+    add_mounts = pers.get("addVolumeMounts", [])
+    expected_mount = {"name": "oidc-auth", "mountPath": OIDC_MOUNT_PATH, "readOnly": True}
+    if expected_mount not in add_mounts:
+        violations.append(f"A05_OIDC_MOUNT_MISSING: expected {expected_mount!r} in {add_mounts!r}")
+
+    # 3. Entry TLSRoute + TLS passthrough extraSANs (U22, A-09, WS1d parity).
+    tls_route = cp.get("tlsRoute", {})
+    proxy = cp.get("proxy", {})
+    if detached:
+        if tls_route != {"enabled": False}:
+            violations.append(f"A09_DETACHED_LEAK_TLSROUTE: expected disabled TLSRoute, found {tls_route!r}")
+        if proxy != {"extraSANs": []}:
+            violations.append(f"U22_DETACHED_EXTRASANS: expected empty extraSANs matching WS1d, found {proxy!r}")
+    else:
+        expected_tls = {
+            "enabled": True,
+            "host": entry_host,
+            "parentRefs": [{"name": gw_name, "namespace": gw_ns}],
+        }
+        if tls_route != expected_tls:
+            violations.append(f"U22_TLSROUTE_MISMATCH: expected {expected_tls!r}, found {tls_route!r}")
+        if proxy != {"extraSANs": [entry_host]}:
+            violations.append(f"U22_PROXY_SAN_MISMATCH: expected {[entry_host]!r}, found {proxy!r}")
+
+    # 4. Detached RBAC cleanup (A-09, W29).
+    expected_cr = False if detached else "auto"
+    if vals.get("rbac", {}).get("clusterRole", {}).get("enabled") != expected_cr:
+        violations.append(
+            f"A09_RBAC_CLUSTERROLE: expected {expected_cr!r}, found {vals.get('rbac', {}).get('clusterRole')!r}"
+        )
+
+    return sorted(violations)
+
+
+class BoundaryCompleteTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.pins = SUPPLY_CHAIN.load_ring_defaults()
+        cls.compliance = cls.pins["ossCompliance"]
+        cls.approved_images = SUPPLY_CHAIN.build_approved_images(cls.pins)
+        cls.appproject_validator = INSTALL.load_argocd_validator("argocd-appproject-v1alpha1.openapi.json")
+        cls.app_validator = INSTALL.load_argocd_validator("argocd-application-v1alpha1.openapi.json")
+        vc_schema = json.loads(VCLUSTER_VALUES_SCHEMA_PATH.read_text(encoding="utf-8"))
+        jsonschema.Draft202012Validator.check_schema(vc_schema)
+        cls.vcluster_values_validator = jsonschema.Draft202012Validator(vc_schema)
+        cls._archive_tmpdir = tempfile.TemporaryDirectory(prefix="ws3b-vcluster-archive-")
+        cls.vcluster_archive = _resolve_verified_vcluster_archive(cls.pins, Path(cls._archive_tmpdir.name))
+
+        for schema in (
+            AUTHENTICATION_CONFIG_SCHEMA,
+            CLUSTER_SPIFFE_ID_SCHEMA,
+            GATEWAY_POLICY_SCHEMA,
+            KARPENTER_NODEPOOL_SCHEMA,
+            FLOWSCHEMA_SCHEMA,
+        ):
+            jsonschema.Draft202012Validator.check_schema(schema)
+
+        cls.fixture_sets: list[tuple[str, Path, Path, dict[str, str] | None]] = [
+            ("nordwerk", FIXTURES_DIR / "nordwerk" / "installation.yaml", FIXTURES_DIR / "nordwerk" / "streams", None),
+            (
+                "nordwerk-zentrale-swap",
+                FIXTURES_DIR / "nordwerk" / "zentrale-swap" / "installation.yaml",
+                FIXTURES_DIR / "nordwerk" / "streams",
+                None,
+            ),
+            (
+                "suedlicht",
+                FIXTURES_DIR / "suedlicht" / "installation.yaml",
+                FIXTURES_DIR / "suedlicht" / "streams",
+                {"vcluster": "library/vcluster-oss", "kubernetes": "library/kubernetes"},
+            ),
+        ]
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._archive_tmpdir.cleanup()
+
+    def _render_from_dicts(
+        self,
+        inst_doc: dict[str, Any],
+        stream_doc: dict[str, Any],
+    ) -> tuple[str, list[dict[str, Any]], str, dict[str, Any]]:
+        rel = f"vc-{stream_doc['stream']['name']}"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            inst_p = tmp_dir / "installation.yaml"
+            stream_p = tmp_dir / "stream.yaml"
+            inst_p.write_text(yaml.safe_dump(inst_doc, sort_keys=False), encoding="utf-8")
+            stream_p.write_text(yaml.safe_dump(stream_doc, sort_keys=False), encoding="utf-8")
+            b_raw, b_docs = BOUNDARY.render_boundary([inst_p, stream_p], release_name=rel)
+            v_raw, v_vals = BOUNDARY.render_vcluster_values([inst_p, stream_p], release_name=rel)
+            return b_raw, b_docs, v_raw, v_vals
+
+    def _assert_admitted_by_host_appproject(
+        self,
+        docs: list[dict[str, Any]],
+        host_proj: dict[str, Any],
+    ) -> None:
+        allowed_cluster_gk = {(e["group"], e["kind"]) for e in host_proj["spec"]["clusterResourceWhitelist"]}
+        allowed_ns_gk = {(e["group"], e["kind"]) for e in host_proj["spec"]["namespaceResourceWhitelist"]}
+        allowed_dest_ns = {d["namespace"] for d in host_proj["spec"]["destinations"]}
+        for doc in docs:
+            gk = (_api_group_from_version(str(doc["apiVersion"])), str(doc["kind"]))
+            doc_ns = doc["metadata"].get("namespace")
+            if doc_ns is None:
+                self.assertIn(gk, allowed_cluster_gk, f"{gk} not in host AppProject clusterResourceWhitelist")
+            else:
+                self.assertIn(gk, allowed_ns_gk, f"{gk} not in host AppProject namespaceResourceWhitelist")
+                self.assertTrue(
+                    doc_ns in allowed_dest_ns or (doc_ns.startswith("stream-") and "stream-*" in allowed_dest_ns),
+                    f"namespace {doc_ns!r} not admitted by host AppProject destinations {allowed_dest_ns!r}",
+                )
+
+    def test_all_15_fixture_pairs_pass_complete_boundary_vcluster_and_host_appproject_audits(self) -> None:
+        pair_count = 0
+        seen_hosted_allowed: set[bool] = set()
+        seen_nodepool_classes: set[str] = set()
+        seen_root_app_states: set[bool] = set()
+        seen_auth_api_versions: set[str] = set()
+
+        for label, inst_path, streams_dir, short_repos in self.fixture_sets:
+            inst = yaml.safe_load(inst_path.read_text(encoding="utf-8"))["installation"]
+            install_docs = INSTALL.render_chart(inst_path, release_name=f"{label}-inst")
+            host_proj = INSTALL.extract_manifest_by_kind(install_docs, "AppProject")
+
+            for stream_path in sorted(streams_dir.glob("*.yaml")):
+                stream = yaml.safe_load(stream_path.read_text(encoding="utf-8"))["stream"]
+                rel = f"vc-{stream['name']}"
+                pair_count += 1
+                with self.subTest(fixture=label, stream=stream["name"], lifecycle=stream["lifecycle"]):
+                    b_raw, b_docs = BOUNDARY.render_boundary([inst_path, stream_path], release_name=rel)
+                    _, v_vals = BOUNDARY.render_vcluster_values([inst_path, stream_path], release_name=rel)
+
+                    self.assertNotIn(CASCADING_FINALIZER, b_raw)
+                    self.assertEqual(BOUNDARY.audit_boundary_manifests(b_docs, inst, stream, self.compliance), [])
+                    self.assertEqual(
+                        audit_complete_boundary_objects(
+                            b_docs,
+                            inst,
+                            stream,
+                            appproject_validator=self.appproject_validator,
+                            app_validator=self.app_validator,
+                        ),
+                        [],
+                    )
+                    self.assertEqual(
+                        audit_complete_vcluster_values(
+                            v_vals,
+                            inst,
+                            stream,
+                            vcluster_values_validator=self.vcluster_values_validator,
+                            compliance=self.compliance,
+                            allowed_short_mirror_repos=short_repos,
+                        ),
+                        [],
+                    )
+                    self._assert_admitted_by_host_appproject(b_docs, host_proj)
+
+                    oidc_cm = next(d for d in b_docs if d["metadata"]["name"] == f"{rel}-oidc-auth")
+                    seen_auth_api_versions.add(yaml.safe_load(oidc_cm["data"][OIDC_CONFIG_FILE])["apiVersion"])
+
+                    gw_cm = next(
+                        (
+                            d
+                            for d in b_docs
+                            if d["kind"] == "ConfigMap" and d["metadata"]["name"] == f"workspace-gateway-{stream['name']}"
+                        ),
+                        None,
+                    )
+                    if gw_cm is not None:
+                        pol = yaml.safe_load(gw_cm["data"]["policy.yaml"])
+                        seen_hosted_allowed.add(pol["hostedModelsAllowed"])
+                    np_obj = next((d for d in b_docs if d["kind"] == "NodePool"), None)
+                    if np_obj is not None:
+                        seen_nodepool_classes.add(np_obj["spec"]["template"]["spec"]["nodeClassRef"]["name"])
+                    seen_root_app_states.add(any(d["kind"] == "Application" for d in b_docs))
+
+        self.assertEqual(pair_count, 15)
+        self.assertEqual(seen_auth_api_versions, {"apiserver.config.k8s.io/v1"})
+        self.assertEqual(seen_hosted_allowed, {True, False})
+        self.assertEqual(seen_root_app_states, {True, False})
+        self.assertEqual(
+            seen_nodepool_classes,
+            {"nw-ec2-default", "nw-ec2-kata", "sl-std-nodes", "sl-microvm-nodes"},
+        )
+
+    def test_w18_zentrale_swap_changes_oidc_and_delivery_without_changing_core_objects(self) -> None:
+        base_inst_p = FIXTURES_DIR / "nordwerk" / "installation.yaml"
+        swap_inst_p = FIXTURES_DIR / "nordwerk" / "zentrale-swap" / "installation.yaml"
+        for stream_file in ("lagerplanung.yaml", "versand.yaml", "werkstatt.yaml", "pruefstand.yaml"):
+            stream_p = FIXTURES_DIR / "nordwerk" / "streams" / stream_file
+            stream = yaml.safe_load(stream_p.read_text(encoding="utf-8"))["stream"]
+            rel = f"vc-{stream['name']}"
+            with self.subTest(stream=stream["name"]):
+                _, b_base = BOUNDARY.render_boundary([base_inst_p, stream_p], rel)
+                _, b_swap = BOUNDARY.render_boundary([swap_inst_p, stream_p], rel)
+                _, v_base = BOUNDARY.render_vcluster_values([base_inst_p, stream_p], rel)
+                _, v_swap = BOUNDARY.render_vcluster_values([swap_inst_p, stream_p], rel)
+
+                oidc_base = yaml.safe_load(
+                    next(d for d in b_base if d["metadata"]["name"] == f"{rel}-oidc-auth")["data"][OIDC_CONFIG_FILE]
+                )
+                oidc_swap = yaml.safe_load(
+                    next(d for d in b_swap if d["metadata"]["name"] == f"{rel}-oidc-auth")["data"][OIDC_CONFIG_FILE]
+                )
+                self.assertEqual(oidc_base["jwt"][0]["issuer"]["url"], "https://id.nordwerk.example.org/realms/nordwerk")
+                self.assertEqual(oidc_swap["jwt"][0]["issuer"]["url"], "https://sso.alt-id.nordwerk.example.org/oidc")
+                self.assertEqual(oidc_base["jwt"][0]["claimMappings"]["groups"]["claim"], "groups")
+                self.assertEqual(oidc_swap["jwt"][0]["claimMappings"]["groups"]["claim"], "roles_paths")
+
+                if stream["lifecycle"] != "detached":
+                    ap_base = next(d for d in b_base if d["kind"] == "AppProject")
+                    ap_swap = next(d for d in b_swap if d["kind"] == "AppProject")
+                    self.assertEqual(ap_base["metadata"]["namespace"], "argocd-sys")
+                    self.assertEqual(ap_swap["metadata"]["namespace"], "gitops-alt")
+                    self.assertNotEqual(ap_base["spec"]["sourceRepos"], ap_swap["spec"]["sourceRepos"])
+                    self.assertEqual(ap_base["spec"]["destinations"], ap_swap["spec"]["destinations"])
+
+                    for kind in ("ClusterSPIFFEID", "FlowSchema", "NodePool"):
+                        base_k = [d for d in b_base if d["kind"] == kind]
+                        swap_k = [d for d in b_swap if d["kind"] == kind]
+                        self.assertEqual(base_k, swap_k, f"{kind} must not change on Zentrale swap")
+                    gw_base = next(d for d in b_base if d["metadata"]["name"] == f"workspace-gateway-{stream['name']}")
+                    gw_swap = next(d for d in b_swap if d["metadata"]["name"] == f"workspace-gateway-{stream['name']}")
+                    self.assertEqual(gw_base, gw_swap)
+
+                self.assertEqual(v_base["controlPlane"]["tlsRoute"], v_swap["controlPlane"]["tlsRoute"])
+                self.assertEqual(
+                    v_base["controlPlane"]["statefulSet"]["persistence"]["addVolumes"],
+                    v_swap["controlPlane"]["statefulSet"]["persistence"]["addVolumes"],
+                )
+
+    def test_w31_zero_cross_installation_references(self) -> None:
+        nw_inst_p = FIXTURES_DIR / "nordwerk" / "installation.yaml"
+        sl_inst_p = FIXTURES_DIR / "suedlicht" / "installation.yaml"
+        nw_only_tokens = (
+            "nordwerk",
+            "trust.nordwerk.example.org",
+            "argocd-sys",
+            "nw-ec2-default",
+            "nw-ec2-kata",
+            "edge-entry",
+            "stream-api-gw",
+            "streams.nordwerk.example.org",
+            "id.nordwerk.example.org",
+        )
+        sl_only_tokens = (
+            "suedlicht",
+            "spiffe.suedlicht.example.net",
+            "deploy-ctrl",
+            "sl-std-nodes",
+            "sl-microvm-nodes",
+            "ingress-mesh",
+            "tenant-gw",
+            "clusters.suedlicht.example.net",
+            "auth.suedlicht.example.net",
+        )
+        for sp in sorted((FIXTURES_DIR / "nordwerk" / "streams").glob("*.yaml")):
+            rel = f"vc-{sp.stem}"
+            combined = (
+                BOUNDARY.render_boundary([nw_inst_p, sp], rel)[0]
+                + "\n"
+                + BOUNDARY.render_vcluster_values([nw_inst_p, sp], rel)[0]
+            )
+            for tok in sl_only_tokens:
+                self.assertNotIn(tok, combined)
+        for sp in sorted((FIXTURES_DIR / "suedlicht" / "streams").glob("*.yaml")):
+            rel = f"vc-{sp.stem}"
+            combined = (
+                BOUNDARY.render_boundary([sl_inst_p, sp], rel)[0]
+                + "\n"
+                + BOUNDARY.render_vcluster_values([sl_inst_p, sp], rel)[0]
+            )
+            for tok in nw_only_tokens:
+                self.assertNotIn(tok, combined)
+
+    def test_w7_disjoint_vocabulary_own_pool_sandboxed_high_dataclass_isomorphism(self) -> None:
+        w7_findings = [
+            f
+            for f in CHECK_RULES.check_w7_universality(REPO_ROOT)
+            if f.path.startswith(("charts/boundary/", "charts/vcluster-values/"))
+        ]
+        self.assertEqual(w7_findings, [], f"W7 violations: {[f.format() for f in w7_findings]}")
+
+        inst_alpha = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "installation.yaml").read_text(encoding="utf-8"))
+        stream_alpha = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "streams" / "versand.yaml").read_text(encoding="utf-8"))
+        # Use unique, non-protocol-colliding input tokens on alpha (avoiding plain `groups`/`normal` substring hacks).
+        inst_alpha["installation"]["identity"]["groupClaim"] = "alpha_entitlements"
+        inst_alpha["installation"]["dataClasses"] = ["tier-open", "tier-base", "tier-high", "tier-top"]
+        inst_alpha["installation"]["hostedModelClearance"] = "tier-base"
+        inst_alpha["installation"]["declassifications"] = [
+            {"stream": "versand", "service": "status-feed", "outputDataClass": "tier-base"}
+        ]
+        stream_alpha["stream"]["dataClass"] = "tier-high"
+        stream_alpha["stream"]["offers"][0]["outputDataClass"] = "tier-base"
+        stream_alpha["stream"]["delivery"] = {
+            "repo": "https://git.nordwerk.example.org/nordwerk/versand.git",
+            "path": "deploy",
+            "revision": "main",
+        }
+
+        replacements = sorted(
+            [
+                ("ws.nordwerk.example.org", "tenancy.meridian.example.invalid"),
+                ("streams.nordwerk.example.org", "api.meridian.example.invalid"),
+                ("registry.nordwerk.example.org", "oci.meridian.example.invalid"),
+                ("id.nordwerk.example.org", "sso.meridian.example.invalid"),
+                ("trust.nordwerk.example.org", "spiffe.meridian.example.invalid"),
+                ("git.nordwerk.example.org", "scm.meridian.example.invalid"),
+                ("nw.example.org", "node.meridian.example.invalid"),
+                ("nordwerk-eu", "meridian-west"),
+                ("nordwerk", "meridian"),
+                ("versand", "cargo-hub"),
+                ("fracht", "freight-ns"),
+                ("status-feed", "signal-bus"),
+                ("nw-ec2-kata", "mr-metal-kata"),
+                ("nw-ec2-default", "mr-std-node"),
+                ("argocd-sys", "gitops-ns"),
+                ("edge-entry", "ingress-ns"),
+                ("stream-api-gw", "ingress-gw"),
+                ("tier-high", "cls-restricted"),
+                ("tier-base", "cls-standard"),
+                ("alpha_entitlements", "beta_roles_claim"),
+                ("kata", "microvm"),
+            ],
+            key=lambda pair: -len(pair[0]),
+        )
+        inst_beta = BOUNDARY._substitute_tokens(copy.deepcopy(inst_alpha), replacements)
+        stream_beta = BOUNDARY._substitute_tokens(copy.deepcopy(stream_alpha), replacements)
+
+        _, b_alpha, _, v_alpha = self._render_from_dicts(inst_alpha, stream_alpha)
+        _, b_beta, _, v_beta = self._render_from_dicts(inst_beta, stream_beta)
+
+        def _norm(obj: Any) -> Any:
+            text = yaml.safe_dump(obj, sort_keys=True)
+            for old, new in replacements:
+                text = text.replace(old, new)
+            return yaml.safe_load(text)
+
+        self.assertEqual(_norm(b_alpha), b_beta)
+        self.assertEqual(_norm(v_alpha), v_beta)
+
+    def test_w40_ring_pin_switch_updates_control_plane_and_oidc_api_version_deterministically(self) -> None:
+        inst_doc = yaml.safe_load((FIXTURES_DIR / "suedlicht" / "installation.yaml").read_text(encoding="utf-8"))
+        stream_r0 = yaml.safe_load((FIXTURES_DIR / "suedlicht" / "streams" / "harbor-ops.yaml").read_text(encoding="utf-8"))
+        stream_r0["stream"]["ring"] = 0  # k8s 1.36.6 -> apiserver.config.k8s.io/v1
+        stream_r1 = copy.deepcopy(stream_r0)
+        stream_r1["stream"]["ring"] = 1  # k8s 1.34.13 -> apiserver.config.k8s.io/v1
+
+        _, b0, _, v0 = self._render_from_dicts(inst_doc, stream_r0)
+        _, b1, _, v1 = self._render_from_dicts(inst_doc, stream_r1)
+        self.assertIn("1.36.6@", v0["controlPlane"]["distro"]["k8s"]["image"]["tag"])
+        self.assertIn("1.34.13@", v1["controlPlane"]["distro"]["k8s"]["image"]["tag"])
+        self.assertNotEqual(v0["controlPlane"]["distro"]["k8s"]["image"], v1["controlPlane"]["distro"]["k8s"]["image"])
+
+        auth0 = yaml.safe_load(
+            next(d for d in b0 if d["metadata"]["name"] == "vc-harbor-ops-oidc-auth")["data"][OIDC_CONFIG_FILE]
+        )
+        auth1 = yaml.safe_load(
+            next(d for d in b1 if d["metadata"]["name"] == "vc-harbor-ops-oidc-auth")["data"][OIDC_CONFIG_FILE]
+        )
+        self.assertEqual(auth0["apiVersion"], "apiserver.config.k8s.io/v1")
+        self.assertEqual(auth1["apiVersion"], "apiserver.config.k8s.io/v1")
+
+        # Also prove the k8s < 1.34 -> apiserver.config.k8s.io/v1beta1 branch on a synthetic legacy ring.
+        legacy_inst = copy.deepcopy(inst_doc)
+        legacy_inst["installation"]["rings"]["1"]["kubernetesVersion"] = "1.33.5"
+        legacy_inst["installation"]["rings"]["1"]["images"]["kubernetes"] = (
+            "mirror.suedlicht.example.net/library/kubernetes:1.33.5@sha256:" + "f" * 64
+        )
+        _, b_legacy, _, v_legacy = self._render_from_dicts(legacy_inst, stream_r1)
+        self.assertIn("1.33.5@", v_legacy["controlPlane"]["distro"]["k8s"]["image"]["tag"])
+        auth_legacy = yaml.safe_load(
+            next(d for d in b_legacy if d["metadata"]["name"] == "vc-harbor-ops-oidc-auth")["data"][OIDC_CONFIG_FILE]
+        )
+        self.assertEqual(auth_legacy["apiVersion"], "apiserver.config.k8s.io/v1beta1")
+
+    def test_detached_own_pool_stream_with_delivery_omits_every_cluster_and_cross_ns_object(self) -> None:
+        """Proves A-09 on a worst-case Stream (pool: own, runtime: sandboxed, delivery set, lifecycle: detached)."""
+        inst_doc = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "installation.yaml").read_text(encoding="utf-8"))
+        stream_doc = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "streams" / "versand.yaml").read_text(encoding="utf-8"))
+        stream_doc["stream"]["lifecycle"] = "detached"
+        stream_doc["stream"]["delivery"] = {
+            "repo": "https://git.nordwerk.example.org/nordwerk/versand.git",
+            "path": "deploy",
+            "revision": "main",
+        }
+        _, b_docs, _, v_vals = self._render_from_dicts(inst_doc, stream_doc)
+        self.assertEqual(
+            BOUNDARY.audit_boundary_manifests(b_docs, inst_doc["installation"], stream_doc["stream"], self.compliance),
+            [],
+        )
+        self.assertEqual(
+            audit_complete_boundary_objects(
+                b_docs,
+                inst_doc["installation"],
+                stream_doc["stream"],
+                appproject_validator=self.appproject_validator,
+                app_validator=self.app_validator,
+            ),
+            [],
+        )
+        self.assertEqual(
+            audit_complete_vcluster_values(
+                v_vals,
+                inst_doc["installation"],
+                stream_doc["stream"],
+                vcluster_values_validator=self.vcluster_values_validator,
+                compliance=self.compliance,
+            ),
+            [],
+        )
+
+        rendered_kinds = {d["kind"] for d in b_docs}
+        for pruned_kind in ("ClusterSPIFFEID", "NodePool", "FlowSchema", "AppProject", "Application"):
+            self.assertNotIn(pruned_kind, rendered_kinds)
+        self.assertFalse(any(d["metadata"]["name"] == "workspace-gateway-versand" for d in b_docs))
+        ns_obj = next(d for d in b_docs if d["kind"] == "Namespace")
+        self.assertEqual(ns_obj["metadata"]["annotations"]["argocd.argoproj.io/sync-options"], "Prune=false,Delete=false")
+        self.assertEqual(v_vals["controlPlane"]["statefulSet"]["persistence"]["volumeClaim"]["retentionPolicy"], "Retain")
+        self.assertEqual(v_vals["controlPlane"]["statefulSet"]["highAvailability"]["replicas"], 0)
+        self.assertEqual(v_vals["controlPlane"]["tlsRoute"], {"enabled": False})
+        self.assertIs(v_vals["rbac"]["clusterRole"]["enabled"], False)
+
+    def test_real_vcluster_0_37_7_chart_render_verifies_w4_w28_w29_u22_a05_and_a09(self) -> None:
+        if self.vcluster_archive is None:
+            self.skipTest("pinned vcluster-0.37.7.tgz archive not provided (set VCLUSTER_CHART_ARCHIVE or CI=1)")
+
+        for label, inst_path, streams_dir, _ in self.fixture_sets:
+            inst = yaml.safe_load(inst_path.read_text(encoding="utf-8"))["installation"]
+            install_docs = INSTALL.render_chart(inst_path, release_name=f"{label}-inst")
+            host_proj = INSTALL.extract_manifest_by_kind(install_docs, "AppProject")
+
+            for stream_path in sorted(streams_dir.glob("*.yaml")):
+                stream = yaml.safe_load(stream_path.read_text(encoding="utf-8"))["stream"]
+                name = stream["name"]
+                ns = f"stream-{name}"
+                rel = f"vc-{name}"
+                detached = stream["lifecycle"] == "detached"
+                awake = stream["lifecycle"] in ("active", "draining")
+
+                with self.subTest(fixture=label, stream=name, lifecycle=stream["lifecycle"]):
+                    _, b_docs = BOUNDARY.render_boundary([inst_path, stream_path], rel)
+                    v_raw, _ = BOUNDARY.render_vcluster_values([inst_path, stream_path], rel)
+                    with tempfile.TemporaryDirectory() as tmp:
+                        vp = Path(tmp) / "values.yaml"
+                        vp.write_text(v_raw, encoding="utf-8")
+                        proc = subprocess.run(
+                            ["helm", "template", rel, str(self.vcluster_archive), "-n", ns, "-f", str(vp)],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        self.assertEqual(proc.returncode, 0, f"real vcluster helm template failed:\n{proc.stderr}")
+                        vc_docs = [d for d in yaml.safe_load_all(proc.stdout) if d is not None]
+
+                    # W8: zero CRDs in combined render.
+                    self.assertFalse(any(d["kind"] == "CustomResourceDefinition" for d in vc_docs))
+
+                    # W6: zero duplicate (kind, name, namespace) across boundary + real vCluster combined render.
+                    combined = b_docs + vc_docs
+                    combined_ids: set[tuple[str, str, str | None]] = set()
+                    for doc in combined:
+                        obj_id = (doc["kind"], doc["metadata"]["name"], doc["metadata"].get("namespace"))
+                        self.assertNotIn(obj_id, combined_ids, f"W6 duplicate writer for {obj_id}")
+                        combined_ids.add(obj_id)
+
+                    # L8/W19: EVERY combined boundary + real vCluster object is admitted by host AppProject!
+                    self._assert_admitted_by_host_appproject(combined, host_proj)
+
+                    # W28: real vCluster ServiceAccount + StatefulSet serviceAccountName match FlowSchema exactly.
+                    sts = next(d for d in vc_docs if d["kind"] == "StatefulSet")
+                    sa_names = {d["metadata"]["name"] for d in vc_docs if d["kind"] == "ServiceAccount"}
+                    self.assertIn(rel, sa_names)
+                    self.assertEqual(sts["spec"]["replicas"], 1 if awake else 0)
+                    self.assertEqual(sts["spec"]["template"]["spec"]["serviceAccountName"], rel)
+                    if not detached:
+                        fs = next(d for d in b_docs if d["kind"] == "FlowSchema")
+                        self.assertEqual(
+                            fs["spec"]["rules"][0]["subjects"][0]["serviceAccount"],
+                            {"name": rel, "namespace": ns},
+                        )
+
+                    # A-05: real StatefulSet mounts vc-<name>-oidc-auth readOnly at /etc/kubernetes/auth and passes args.
+                    vols = {v["name"]: v for v in sts["spec"]["template"]["spec"]["volumes"]}
+                    self.assertEqual(vols["oidc-auth"]["configMap"], {"name": f"{rel}-oidc-auth", "defaultMode": 292})
+                    mounts = {m["name"]: m for m in sts["spec"]["template"]["spec"]["containers"][0]["volumeMounts"]}
+                    self.assertEqual(
+                        mounts["oidc-auth"], {"name": "oidc-auth", "mountPath": OIDC_MOUNT_PATH, "readOnly": True}
+                    )
+                    cfg_sec = next(
+                        d for d in vc_docs if d["kind"] == "Secret" and d["metadata"]["name"] == f"vc-config-{rel}"
+                    )
+                    vc_cfg = yaml.safe_load(base64.b64decode(cfg_sec["data"]["config.yaml"]).decode("utf-8"))
+                    api_args = vc_cfg["controlPlane"]["distro"]["k8s"]["apiServer"]["extraArgs"]
+                    self.assertIn(f"--service-account-issuer=https://sa.{name}.{inst['entry']['domain']}", api_args)
+                    self.assertIn(OIDC_AUTH_ARG, api_args)
+
+                    # W29 & A-09: minimal syncer ClusterRole when not detached; absent when detached.
+                    crs = [d for d in vc_docs if d["kind"] == "ClusterRole"]
+                    crbs = [d for d in vc_docs if d["kind"] == "ClusterRoleBinding"]
+                    tls_routes = [d for d in vc_docs if d["kind"] == "TLSRoute"]
+                    if detached:
+                        self.assertEqual(crs, [])
+                        self.assertEqual(crbs, [])
+                        self.assertEqual(tls_routes, [])
+                    else:
+                        self.assertEqual(len(crs), 1)
+                        self.assertEqual(len(crbs), 1)
+                        rules = crs[0]["rules"]
+                        expected_rules = [
+                            {
+                                "apiGroups": ["node.k8s.io"],
+                                "resources": ["runtimeclasses"],
+                                "verbs": ["get", "watch", "list"],
+                            },
+                            {"apiGroups": [""], "resources": ["services", "endpoints"], "verbs": ["get", "watch", "list"]},
+                        ]
+                        self.assertEqual(rules, expected_rules, f"W29 unexpected ClusterRole rules: {rules!r}")
+                        self.assertEqual(
+                            crbs[0]["subjects"],
+                            [{"kind": "ServiceAccount", "name": rel, "namespace": ns}],
+                        )
+                        self.assertEqual(len(tls_routes), 1)
+                        gw_ns, gw_name = inst["entry"]["gateway"].split("/", 1)
+                        self.assertEqual(tls_routes[0]["spec"]["hostnames"], [f"{name}.{inst['entry']['domain']}"])
+                        self.assertEqual(
+                            tls_routes[0]["spec"]["parentRefs"],
+                            [{"name": gw_name, "namespace": gw_ns}],
+                        )
+                        self.assertEqual(
+                            tls_routes[0]["spec"]["rules"],
+                            [{"backendRefs": [{"name": rel, "port": 443}]}],
+                        )
+
+    def test_fail_closed_helm_template_inputs_for_ws3b_templates(self) -> None:
+        base_inst = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "installation.yaml").read_text(encoding="utf-8"))
+        base_stream = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "streams" / "versand.yaml").read_text(encoding="utf-8"))
+
+        cases: list[tuple[str, Path, dict[str, Any], dict[str, Any], str]] = []
+
+        # 1. D19 violation: kernelAudience == stream-<name>.
+        i_d19 = copy.deepcopy(base_inst)
+        i_d19["installation"]["core"]["kernelAudience"] = "stream-versand"
+        cases.append(("d19_kernel_audience_collision", BOUNDARY_CHART, i_d19, base_stream, "D19 violation"))
+
+        # 2. Non-HTTPS identity.issuer.
+        i_http = copy.deepcopy(base_inst)
+        i_http["installation"]["identity"]["issuer"] = "http://id.nordwerk.example.org/realms/nordwerk"
+        cases.append(("non_https_issuer", BOUNDARY_CHART, i_http, base_stream, "must use https://"))
+
+        # 3. Missing ring kubernetesVersion.
+        i_no_k8s = copy.deepcopy(base_inst)
+        i_no_k8s["installation"]["rings"]["0"]["kubernetesVersion"] = ""
+        cases.append(("missing_k8s_version", BOUNDARY_CHART, i_no_k8s, base_stream, "kubernetesVersion is required"))
+
+        # 4. Wildcard in stream.delivery.repo (W19).
+        s_wild_repo = copy.deepcopy(base_stream)
+        s_wild_repo["stream"]["delivery"] = {
+            "repo": "https://git.nordwerk.example.org/*",
+            "path": ".",
+            "revision": "main",
+        }
+        cases.append(("wildcard_stream_delivery_repo", BOUNDARY_CHART, base_inst, s_wild_repo, "must not contain wildcards"))
+
+        # 5. Wildcard in installation.delivery.catalogSources (W19).
+        i_wild_cat = copy.deepcopy(base_inst)
+        i_wild_cat["installation"]["delivery"]["catalogSources"] = ["*"]
+        cases.append(("wildcard_catalog_source", BOUNDARY_CHART, i_wild_cat, base_stream, "must not contain wildcards"))
+
+        # 6. Unknown stream.dataClass.
+        s_bad_dc = copy.deepcopy(base_stream)
+        s_bad_dc["stream"]["dataClass"] = "unclassified"
+        cases.append(("unknown_dataclass", BOUNDARY_CHART, base_inst, s_bad_dc, "not found in installation.dataClasses"))
+
+        # 7. Unknown hostedModelClearance.
+        i_bad_cl = copy.deepcopy(base_inst)
+        i_bad_cl["installation"]["hostedModelClearance"] = "unknown-tier"
+        cases.append(("unknown_clearance", BOUNDARY_CHART, i_bad_cl, base_stream, "not found in installation.dataClasses"))
+
+        # 8. Negative / fractional / string modelTokensPerDay and string usesKernel.
+        s_neg_tok = copy.deepcopy(base_stream)
+        s_neg_tok["stream"]["modelTokensPerDay"] = -1
+        cases.append(("negative_stream_tokens", BOUNDARY_CHART, base_inst, s_neg_tok, "must be >= 0"))
+
+        s_frac_tok = copy.deepcopy(base_stream)
+        s_frac_tok["stream"]["modelTokensPerDay"] = 12.5
+        cases.append(("fractional_stream_tokens", BOUNDARY_CHART, base_inst, s_frac_tok, "must be a whole integer"))
+
+        s_str_tok = copy.deepcopy(base_stream)
+        s_str_tok["stream"]["modelTokensPerDay"] = "1000"
+        cases.append(("string_stream_tokens", BOUNDARY_CHART, base_inst, s_str_tok, "must be an integer"))
+
+        s_str_kern = copy.deepcopy(base_stream)
+        s_str_kern["stream"]["usesKernel"] = "true"
+        cases.append(("string_uses_kernel", BOUNDARY_CHART, base_inst, s_str_kern, "must be a boolean"))
+
+        # 9. Invalid trustDomain containing slash or missing.
+        i_bad_td = copy.deepcopy(base_inst)
+        i_bad_td["installation"]["core"]["trustDomain"] = "trust.nordwerk.example.org/extra"
+        cases.append(("slash_in_trust_domain", BOUNDARY_CHART, i_bad_td, base_stream, "invalid installation.core.trustDomain"))
+
+        i_no_td = copy.deepcopy(base_inst)
+        i_no_td["installation"]["core"]["trustDomain"] = ""
+        cases.append(("empty_trust_domain", BOUNDARY_CHART, i_no_td, base_stream, "trustDomain is required"))
+
+        # 10. Unsupported pools.own.provisioner, unknown pool, unknown runtime.
+        i_bad_prov = copy.deepcopy(base_inst)
+        i_bad_prov["installation"]["pools"]["own"]["provisioner"] = "cluster-autoscaler"
+        cases.append(("unsupported_provisioner", BOUNDARY_CHART, i_bad_prov, base_stream, "supports karpenter only"))
+
+        s_bad_pool = copy.deepcopy(base_stream)
+        s_bad_pool["stream"]["pool"] = "dedicated"
+        cases.append(("unknown_pool", BOUNDARY_CHART, base_inst, s_bad_pool, "invalid stream.pool"))
+
+        s_bad_rt = copy.deepcopy(base_stream)
+        s_bad_rt["stream"]["runtime"] = "firecracker"
+        cases.append(("unknown_runtime", BOUNDARY_CHART, base_inst, s_bad_rt, "invalid stream.runtime"))
+
+        # 11. Malformed installation.entry.gateway in vcluster-values.
+        i_bad_gw = copy.deepcopy(base_inst)
+        i_bad_gw["installation"]["entry"]["gateway"] = "missing-slash"
+        cases.append(("malformed_entry_gateway", VCLUSTER_VALUES_CHART, i_bad_gw, base_stream, "must be namespace/name"))
+
+        for case_name, chart_dir, i_doc, s_doc, expected_err in cases:
+            with self.subTest(case=case_name):
+                with tempfile.TemporaryDirectory() as tmp:
+                    ip = Path(tmp) / "inst.yaml"
+                    sp = Path(tmp) / "stream.yaml"
+                    ip.write_text(yaml.safe_dump(i_doc, sort_keys=False), encoding="utf-8")
+                    sp.write_text(yaml.safe_dump(s_doc, sort_keys=False), encoding="utf-8")
+                    proc = subprocess.run(
+                        ["helm", "template", "vc-bad", str(chart_dir), "-f", str(ip), "-f", str(sp)],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(proc.returncode, 0, f"expected helm failure for {case_name}")
+                    self.assertIn(expected_err, proc.stderr)
+
+    def test_planted_faults_are_rejected_by_ws3b_audits(self) -> None:
+        nw_inst_p = FIXTURES_DIR / "nordwerk" / "installation.yaml"
+        nw_inst = yaml.safe_load(nw_inst_p.read_text(encoding="utf-8"))["installation"]
+
+        lp_p = FIXTURES_DIR / "nordwerk" / "streams" / "lagerplanung.yaml"
+        lp_stream = yaml.safe_load(lp_p.read_text(encoding="utf-8"))["stream"]
+        vs_p = FIXTURES_DIR / "nordwerk" / "streams" / "versand.yaml"
+        vs_stream = yaml.safe_load(vs_p.read_text(encoding="utf-8"))["stream"]
+        wk_p = FIXTURES_DIR / "nordwerk" / "streams" / "werkstatt.yaml"
+        wk_stream = yaml.safe_load(wk_p.read_text(encoding="utf-8"))["stream"]
+        pr_p = FIXTURES_DIR / "nordwerk" / "streams" / "pruefstand.yaml"
+        pr_stream = yaml.safe_load(pr_p.read_text(encoding="utf-8"))["stream"]
+
+        _, lp_b = BOUNDARY.render_boundary([nw_inst_p, lp_p], "vc-lagerplanung")
+        _, lp_v = BOUNDARY.render_vcluster_values([nw_inst_p, lp_p], "vc-lagerplanung")
+        _, vs_b = BOUNDARY.render_boundary([nw_inst_p, vs_p], "vc-versand")
+        _, wk_b = BOUNDARY.render_boundary([nw_inst_p, wk_p], "vc-werkstatt")
+        _, pr_b = BOUNDARY.render_boundary([nw_inst_p, pr_p], "vc-pruefstand")
+        _, pr_v = BOUNDARY.render_vcluster_values([nw_inst_p, pr_p], "vc-pruefstand")
+
+        def _audit_b(docs: list[dict[str, Any]], stream: dict[str, Any]) -> list[str]:
+            return audit_complete_boundary_objects(
+                docs,
+                nw_inst,
+                stream,
+                appproject_validator=self.appproject_validator,
+                app_validator=self.app_validator,
+            )
+
+        def _audit_v(vals: dict[str, Any], stream: dict[str, Any]) -> list[str]:
+            return audit_complete_vcluster_values(
+                vals,
+                nw_inst,
+                stream,
+                vcluster_values_validator=self.vcluster_values_validator,
+                compliance=self.compliance,
+            )
+
+        # Baselines are clean.
+        self.assertEqual(_audit_b(lp_b, lp_stream), [])
+        self.assertEqual(_audit_v(lp_v, lp_stream), [])
+        self.assertEqual(_audit_b(vs_b, vs_stream), [])
+        self.assertEqual(_audit_b(wk_b, wk_stream), [])
+        self.assertEqual(_audit_b(pr_b, pr_stream), [])
+        self.assertEqual(_audit_v(pr_v, pr_stream), [])
+
+        # 1. Detached leaks (A-09).
+        with self.subTest(fault="leak ClusterSPIFFEID on detached"):
+            mutated = copy.deepcopy(pr_b)
+            mutated.append(copy.deepcopy(next(d for d in lp_b if d["kind"] == "ClusterSPIFFEID")))
+            self.assertTrue(any("A09_DETACHED_LEAK_SPIFFE" in m for m in _audit_b(mutated, pr_stream)))
+
+        with self.subTest(fault="leak NodePool on detached"):
+            mutated = copy.deepcopy(pr_b)
+            mutated.append(copy.deepcopy(next(d for d in vs_b if d["kind"] == "NodePool")))
+            self.assertTrue(any("A09_DETACHED_LEAK_NODEPOOL" in m for m in _audit_b(mutated, pr_stream)))
+
+        with self.subTest(fault="leak FlowSchema on detached"):
+            mutated = copy.deepcopy(pr_b)
+            mutated.append(copy.deepcopy(next(d for d in lp_b if d["kind"] == "FlowSchema")))
+            self.assertTrue(any("A09_DETACHED_LEAK_FLOWSCHEMA" in m for m in _audit_b(mutated, pr_stream)))
+
+        with self.subTest(fault="leak AppProject on detached"):
+            mutated = copy.deepcopy(pr_b)
+            mutated.append(copy.deepcopy(next(d for d in lp_b if d["kind"] == "AppProject")))
+            self.assertTrue(any("A09_DETACHED_LEAK_APPPROJECT" in m for m in _audit_b(mutated, pr_stream)))
+
+        with self.subTest(fault="leak gateway ConfigMap on detached"):
+            mutated = copy.deepcopy(pr_b)
+            gw = copy.deepcopy(next(d for d in lp_b if d["metadata"]["name"] == "workspace-gateway-lagerplanung"))
+            gw["metadata"]["name"] = "workspace-gateway-pruefstand"
+            mutated.append(gw)
+            self.assertTrue(any("A09_DETACHED_LEAK_GATEWAY" in m for m in _audit_b(mutated, pr_stream)))
+
+        with self.subTest(fault="leak root Application on sleeping"):
+            mutated = copy.deepcopy(wk_b)
+            mutated.append(copy.deepcopy(next(d for d in lp_b if d["kind"] == "Application")))
+            self.assertTrue(any("W19_ROOT_APP_UNEXPECTED" in m for m in _audit_b(mutated, wk_stream)))
+
+        # 2. Root Application cascading finalizer & automated.prune: true (W37/U17).
+        with self.subTest(fault="cascading finalizer and prune=true on root Application"):
+            mutated = copy.deepcopy(lp_b)
+            ra = next(d for d in mutated if d["kind"] == "Application")
+            ra["metadata"]["finalizers"] = [CASCADING_FINALIZER]
+            ra["spec"]["syncPolicy"]["automated"]["prune"] = True
+            v = _audit_b(mutated, lp_stream)
+            self.assertTrue(any("W37_ROOT_APP_CASCADING_FINALIZER" in m for m in v), v)
+            self.assertTrue(any("W37_ROOT_APP_SYNCPOLICY" in m for m in v), v)
+
+        # 3. SPIFFE podSelector widened to control plane (W17).
+        with self.subTest(fault="widen ClusterSPIFFEID podSelector to control plane"):
+            mutated = copy.deepcopy(lp_b)
+            sp = next(d for d in mutated if d["kind"] == "ClusterSPIFFEID")
+            sp["spec"]["podSelector"] = {"matchLabels": {"app": "vcluster"}}
+            v = _audit_b(mutated, lp_stream)
+            self.assertTrue(any("W17_SPIFFE_POD_SELECTOR" in m for m in v), v)
+            self.assertTrue(any("W17_SPIFFE_MATCHES_CONTROL-PLANE" in m for m in v), v)
+
+        # 4. Gateway policy tampering (W9, W10, W11, D5).
+        with self.subTest(fault="allow hosted models on vertraulich Stream"):
+            mutated = copy.deepcopy(vs_b)
+            gw = next(d for d in mutated if d["metadata"]["name"] == "workspace-gateway-versand")
+            pol = yaml.safe_load(gw["data"]["policy.yaml"])
+            pol["hostedModelsAllowed"] = True
+            gw["data"]["policy.yaml"] = yaml.safe_dump(pol, sort_keys=False)
+            self.assertTrue(any("W10_HOSTED_MODEL_CLEARANCE_MISMATCH" in m for m in _audit_b(mutated, vs_stream)))
+
+        with self.subTest(fault="tamper gateway token caps, spiffeId, binding adapter, and stepGrantRequired"):
+            mutated = copy.deepcopy(vs_b)
+            gw = next(d for d in mutated if d["metadata"]["name"] == "workspace-gateway-versand")
+            pol = yaml.safe_load(gw["data"]["policy.yaml"])
+            pol["modelTokensPerDay"] = 9999999
+            pol["installationModelTokensPerDay"] = 99999999
+            pol["spiffeId"] = "spiffe://trust.nordwerk.example.org/stream/other"
+            pol["bindingAdapterRoutesDenied"] = False
+            pol["stepGrantRequired"] = False
+            gw["data"]["policy.yaml"] = yaml.safe_dump(pol, sort_keys=False)
+            v = _audit_b(mutated, vs_stream)
+            self.assertTrue(any("W11_STREAM_TOKEN_CAP" in m for m in v), v)
+            self.assertTrue(any("W11_INST_TOKEN_CAP" in m for m in v), v)
+            self.assertTrue(any("W11_GATEWAY_SPIFFE_ID" in m for m in v), v)
+            self.assertTrue(any("W9_BINDING_ADAPTER_NOT_DENIED" in m for m in v), v)
+            self.assertTrue(any("D5_STEP_GRANT_MISMATCH" in m for m in v), v)
+
+        # 5. NodePool nodeClass, runtime label, arch requirement, consolidationPolicy (U15, W22).
+        with self.subTest(fault="default nodeClass and missing runtime/arch on sandboxed NodePool"):
+            mutated = copy.deepcopy(vs_b)
+            np_obj = next(d for d in mutated if d["kind"] == "NodePool")
+            np_obj["spec"]["template"]["spec"]["nodeClassRef"]["name"] = nw_inst["pools"]["own"]["nodeClass"]
+            del np_obj["spec"]["template"]["metadata"]["labels"][f"{nw_inst['labelPrefix']}/runtime"]
+            np_obj["spec"]["template"]["spec"]["requirements"] = [
+                r for r in np_obj["spec"]["template"]["spec"]["requirements"] if r["key"] != "kubernetes.io/arch"
+            ]
+            np_obj["spec"]["disruption"]["consolidationPolicy"] = "WhenEmptyOrUnderutilized"
+            v = _audit_b(mutated, vs_stream)
+            self.assertTrue(any("U15_NODEPOOL_NODECLASS" in m for m in v), v)
+            self.assertTrue(any("U13_U15_NODEPOOL_LABELS" in m for m in v), v)
+            self.assertTrue(any("W22_NODEPOOL_REQUIREMENTS" in m for m in v), v)
+            self.assertTrue(any("U10_NODEPOOL_CONSOLIDATION" in m for m in v), v)
+
+        # 6. Per-Stream AppProject host destination and wildcard repo (W19).
+        with self.subTest(fault="host destination and wildcard repo in AppProject"):
+            mutated = copy.deepcopy(lp_b)
+            ap = next(d for d in mutated if d["kind"] == "AppProject")
+            ap["spec"]["sourceRepos"].append("*")
+            ap["spec"]["destinations"].append({"server": HOST_CLUSTER_SERVER, "namespace": "*"})
+            v = _audit_b(mutated, lp_stream)
+            self.assertTrue(any("W19_APPPROJECT_WILDCARD_REPO" in m for m in v), v)
+            self.assertTrue(any("W19_APPPROJECT_HOST_DEST_FORBIDDEN" in m for m in v), v)
+
+        # 7. OIDC apiVersion skew (B1), kernel audience reuse (D19), weakened CEL lifetime/iat/human rules (M1/M6).
+        with self.subTest(fault="wrong OIDC apiVersion v1beta1 on k8s 1.35 ring"):
+            mutated = copy.deepcopy(lp_b)
+            cm = next(d for d in mutated if d["metadata"]["name"] == "vc-lagerplanung-oidc-auth")
+            cfg = yaml.safe_load(cm["data"][OIDC_CONFIG_FILE])
+            cfg["apiVersion"] = "apiserver.config.k8s.io/v1beta1"
+            cm["data"][OIDC_CONFIG_FILE] = yaml.safe_dump(cfg, sort_keys=False)
+            self.assertTrue(any("OIDC_API_VERSION_SKEW" in m for m in _audit_b(mutated, lp_stream)))
+
+        with self.subTest(fault="wrong OIDC apiVersion v1 on synthetic k8s 1.33 ring"):
+            legacy_nw = copy.deepcopy(nw_inst)
+            legacy_nw["rings"][str(lp_stream["ring"])]["kubernetesVersion"] = "1.33.4"
+            mutated = copy.deepcopy(lp_b)
+            cm = next(d for d in mutated if d["metadata"]["name"] == "vc-lagerplanung-oidc-auth")
+            cfg = yaml.safe_load(cm["data"][OIDC_CONFIG_FILE])
+            cfg["apiVersion"] = "apiserver.config.k8s.io/v1"
+            cm["data"][OIDC_CONFIG_FILE] = yaml.safe_dump(cfg, sort_keys=False)
+            self.assertTrue(
+                any(
+                    "OIDC_API_VERSION_SKEW" in m
+                    for m in audit_complete_boundary_objects(
+                        mutated,
+                        legacy_nw,
+                        lp_stream,
+                        appproject_validator=self.appproject_validator,
+                        app_validator=self.app_validator,
+                    )
+                )
+            )
+
+        with self.subTest(fault="reuse kernel audience in OIDC config"):
+            mutated = copy.deepcopy(lp_b)
+            cm = next(d for d in mutated if d["metadata"]["name"] == "vc-lagerplanung-oidc-auth")
+            cfg = yaml.safe_load(cm["data"][OIDC_CONFIG_FILE])
+            cfg["jwt"][0]["issuer"]["audiences"] = [nw_inst["core"]["kernelAudience"]]
+            cm["data"][OIDC_CONFIG_FILE] = yaml.safe_dump(cfg, sort_keys=False)
+            self.assertTrue(any("D19_KERNEL_AUDIENCE_REUSED" in m for m in _audit_b(mutated, lp_stream)))
+
+        with self.subTest(fault="weaken OIDC lifetime 900->9000, drop iat, or bypass human rule"):
+            for expr_idx, weakened in (
+                (0, "'exp' in claims && 'iat' in claims && claims.exp - claims.iat <= 9000"),
+                (0, "'exp' in claims && (!('iat' in claims) || claims.exp - claims.iat <= 900)"),
+                (2, "!('human' in claims) || true"),
+            ):
+                mutated = copy.deepcopy(lp_b)
+                cm = next(d for d in mutated if d["metadata"]["name"] == "vc-lagerplanung-oidc-auth")
+                cfg = yaml.safe_load(cm["data"][OIDC_CONFIG_FILE])
+                cfg["jwt"][0]["claimValidationRules"][expr_idx]["expression"] = weakened
+                cm["data"][OIDC_CONFIG_FILE] = yaml.safe_dump(cfg, sort_keys=False)
+                self.assertTrue(any("OIDC_CLAIM_RULES_MISMATCH" in m for m in _audit_b(mutated, lp_stream)))
+
+        # 8. vCluster values detached leaks & OIDC mount omission (A-05, A-09).
+        with self.subTest(fault="leave TLSRoute and ClusterRole enabled on detached"):
+            mutated = copy.deepcopy(pr_v)
+            mutated["controlPlane"]["tlsRoute"] = {
+                "enabled": True,
+                "host": "pruefstand.streams.nordwerk.example.org",
+                "parentRefs": [{"name": "stream-api-gw", "namespace": "edge-entry"}],
+            }
+            mutated["rbac"]["clusterRole"]["enabled"] = "auto"
+            v = _audit_v(mutated, pr_stream)
+            self.assertTrue(any("A09_DETACHED_LEAK_TLSROUTE" in m for m in v), v)
+            self.assertTrue(any("A09_RBAC_CLUSTERROLE" in m for m in v), v)
+
+        with self.subTest(fault="drop OIDC mount and arg from vcluster-values"):
+            mutated = copy.deepcopy(lp_v)
+            mutated["controlPlane"]["distro"]["k8s"]["apiServer"]["extraArgs"] = [
+                a for a in mutated["controlPlane"]["distro"]["k8s"]["apiServer"]["extraArgs"] if a != OIDC_AUTH_ARG
+            ]
+            mutated["controlPlane"]["statefulSet"]["persistence"]["addVolumeMounts"] = []
+            v = _audit_v(mutated, lp_stream)
+            self.assertTrue(any("A05_OIDC_ARG_MISSING" in m for m in v), v)
+            self.assertTrue(any("A05_OIDC_MOUNT_MISSING" in m for m in v), v)
+
+        # 9. FlowSchema wrong priority level, distinguisher, or cross-Stream subject (W28).
+        with self.subTest(fault="wrong FlowSchema priority level, distinguisher, and cross-Stream subject"):
+            mutated = copy.deepcopy(lp_b)
+            fs = next(d for d in mutated if d["kind"] == "FlowSchema")
+            fs["spec"]["priorityLevelConfiguration"]["name"] = "workload-high"
+            fs["spec"]["distinguisherMethod"]["type"] = "ByNamespace"
+            fs["spec"]["rules"][0]["subjects"][0]["serviceAccount"] = {
+                "name": "vc-versand",
+                "namespace": "stream-versand",
+            }
+            v = _audit_b(mutated, lp_stream)
+            self.assertTrue(any("W28_PRIORITY_LEVEL" in m for m in v), v)
+            self.assertTrue(any("W28_DISTINGUISHER" in m for m in v), v)
+            self.assertTrue(any("W28_FLOWSCHEMA_SUBJECT" in m for m in v), v)
+
+
+if __name__ == "__main__":
+    unittest.main()

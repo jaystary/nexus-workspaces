@@ -379,9 +379,8 @@
             },
             "cniPolicyKind": {
               "type": "string",
-              "minLength": 2,
-              "maxLength": 63,
-              "pattern": "^[A-Z][A-Za-z0-9]{1,62}$"
+              "const": "CiliumNetworkPolicy",
+              "description": "Namespace-scoped CNI policy kind for hostname-scoped control-plane DNS egress (v1 supports CiliumNetworkPolicy only under D8/W32)."
             },
             "apiServerCidrs": {
               "type": "array",
@@ -389,6 +388,10 @@
               "items": {
                 "$ref": "#/$defs/cidr"
               }
+            },
+            "apiServerPort": {
+              "$ref": "#/$defs/portNumber",
+              "description": "TCP port of the host Kubernetes API server (required when apiServerEgress is cidrs so ipBlock rules never open kubelet or etcd ports)."
             },
             "dns": {
               "type": "object",
@@ -425,7 +428,8 @@
               },
               "then": {
                 "required": [
-                  "apiServerCidrs"
+                  "apiServerCidrs",
+                  "apiServerPort"
                 ],
                 "properties": {
                   "apiServerCidrs": {
@@ -450,6 +454,11 @@
                   "apiServerCidrs": {
                     "maxItems": 0
                   }
+                },
+                "not": {
+                  "required": [
+                    "apiServerPort"
+                  ]
                 }
               }
             }

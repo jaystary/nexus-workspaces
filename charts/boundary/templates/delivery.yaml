@@ -1,0 +1,92 @@
+{{- /* Feature: WS3b */ -}}
+{{- /* SPEC.md sections 4.4 (item 5), 4.5, 4.6, 7.3, W19, W37, and U17: per-Stream Argo CD AppProject and non-cascading root Application. */ -}}
+{{- include "boundary.requireInputs" . -}}
+{{- $inst := .Values.installation -}}
+{{- $stream := .Values.stream -}}
+{{- $name := required "stream.name is required" $stream.name -}}
+{{- $ns := include "boundary.namespace" . -}}
+{{- $release := include "boundary.releaseName" . -}}
+{{- $lifecycle := include "boundary.lifecycle" . -}}
+{{- $deliveryNs := required "installation.delivery.namespace is required" $inst.delivery.namespace -}}
+{{- $serverUrl := include "boundary.virtualServerUrl" . -}}
+{{- $catalogSources := $inst.delivery.catalogSources | default list -}}
+{{- $hasDelivery := and (hasKey $stream "delivery") (not (empty (index $stream "delivery"))) -}}
+{{- $sourceRepos := list -}}
+{{- $deliveryRepo := "" -}}
+{{- $deliveryPath := "" -}}
+{{- $deliveryRevision := "" -}}
+{{- if $hasDelivery -}}
+  {{- $delivery := index $stream "delivery" -}}
+  {{- $deliveryRepo = required "stream.delivery.repo is required when stream.delivery is set" $delivery.repo -}}
+  {{- $deliveryPath = required "stream.delivery.path is required when stream.delivery is set" $delivery.path -}}
+  {{- $deliveryRevision = required "stream.delivery.revision is required when stream.delivery is set" $delivery.revision -}}
+  {{- if contains "*" (toString $deliveryRepo) -}}
+    {{- fail (printf "W19 violation: stream.delivery.repo %q must not contain wildcards" $deliveryRepo) -}}
+  {{- end -}}
+  {{- $sourceRepos = append $sourceRepos (toString $deliveryRepo) -}}
+{{- end -}}
+{{- range $src := $catalogSources -}}
+  {{- if contains "*" (toString $src) -}}
+    {{- fail (printf "W19 violation: installation.delivery.catalogSources entry %q must not contain wildcards" $src) -}}
+  {{- end -}}
+  {{- if not (has (toString $src) $sourceRepos) -}}
+    {{- $sourceRepos = append $sourceRepos (toString $src) -}}
+  {{- end -}}
+{{- end -}}
+{{- if ne $lifecycle "detached" }}
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: {{ $ns | quote }}
+  namespace: {{ $deliveryNs | quote }}
+  labels:
+    {{- include "boundary.commonLabels" . | nindent 4 }}
+spec:
+  description: {{ printf "Per-Stream delivery project scoped exclusively to virtual cluster %s." $release | quote }}
+  # Explicitly pins Application sources to the delivery control-plane namespace (matching host AppProject).
+  sourceNamespaces:
+    - {{ $deliveryNs | quote }}
+  {{- if gt (len $sourceRepos) 0 }}
+  sourceRepos:
+    {{- range $repo := $sourceRepos }}
+    - {{ $repo | quote }}
+    {{- end }}
+  {{- else }}
+  sourceRepos: []
+  {{- end }}
+  destinations:
+    - server: {{ $serverUrl | quote }}
+      namespace: "*"
+  # Scoped strictly to the Stream's own virtual cluster destination above (zero host-cluster destinations);
+  # allows root Applications to manage virtual Namespaces, CRDs, and workload RBAC per SPEC.md section 4.5.
+  # Protection of the controller-owned workspace-members ClusterRole/ClusterRoleBinding inside the virtual
+  # cluster is enforced by WS7 (Argo CD AppProject resource lists cannot filter by object name).
+  clusterResourceWhitelist:
+    - group: "*"
+      kind: "*"
+{{- if and $hasDelivery (or (eq $lifecycle "active") (eq $lifecycle "draining")) }}
+---
+# Non-cascading root Application: carries ZERO finalizers and automated.prune: false (W37, U17) so neither
+# pruning this Application on sleeping/detached nor automated sync deletes objects or PVCs inside the virtual cluster.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: {{ printf "stream-%s-root" $name | quote }}
+  namespace: {{ $deliveryNs | quote }}
+  labels:
+    {{- include "boundary.commonLabels" . | nindent 4 }}
+spec:
+  project: {{ $ns | quote }}
+  source:
+    repoURL: {{ $deliveryRepo | quote }}
+    path: {{ $deliveryPath | quote }}
+    targetRevision: {{ $deliveryRevision | quote }}
+  destination:
+    server: {{ $serverUrl | quote }}
+    namespace: default
+  syncPolicy:
+    automated:
+      prune: false
+      selfHeal: true
+{{- end }}
+{{- end }}

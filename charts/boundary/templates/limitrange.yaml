@@ -1,0 +1,28 @@
+{{- /* Feature: WS1c */ -}}
+{{- /* SPEC.md section 5.1 and W23: LimitRange supplying default container resources and per-pod ephemeral-storage cap (Vorschlag). */ -}}
+{{- include "boundary.requireInputs" . -}}
+{{- $ns := include "boundary.namespace" . -}}
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: workload-defaults
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" . | nindent 4 }}
+spec:
+  limits:
+    - type: Container
+      # Default container requests and limits (Vorschlag) so pods omitting resources count against quota.
+      defaultRequest:
+        cpu: 100m
+        memory: 128Mi
+        ephemeral-storage: 256Mi
+      default:
+        cpu: 500m
+        memory: 512Mi
+        ephemeral-storage: 1Gi
+    - type: Pod
+      # Per-pod ephemeral-storage cap (Vorschlag); paired with workload-quota `pods` cap so total
+      # workload ephemeral storage is bounded without starving control-plane restarts (W23).
+      max:
+        ephemeral-storage: 2Gi
