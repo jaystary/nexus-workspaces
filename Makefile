@@ -13,6 +13,7 @@ CARGO_DENY_FLAGS ?=
 # Per-harness Kani verification timeout in seconds *(Vorschlag)*.
 KANI_TIMEOUT ?= 300
 CONTROLLER_IMAGE_OUT ?= controller/target/workspace-controller.oci.tar
+IDENTITY_LIVE_TEST = keycloak_live_registers_rotates_removes_and_refuses_foreign_assertions
 
 pre-ci: check-rules check-tests check-helm check-rust deny
 
@@ -110,17 +111,32 @@ verify-kernel-live:
 
 # Live identity proof (Issue #17, U5): the Keycloak image pinned in deps.txt runs in a throwaway
 # loopback container that is removed on every exit, driven by the ignored `keycloak_live_*` test
-# (outside pre-ci). Startup wait of 120 s *(Vorschlag)*.
+# (outside pre-ci). Startup wait of 120 s *(Vorschlag)*. Without a working container runtime the
+# target is SKIPPED with exit code 77 (the automake skip code, never a pass); with
+# E2E_REQUIRE_RUNTIME=1 a missing or broken runtime fails with exit code 1.
 verify-identity-live:
 	@set -eu; \
 	if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then \
-		printf 'skip: verify-identity-live needs a running container runtime (docker); none found.\n'; \
-		exit 0; \
+		if [ "$${E2E_REQUIRE_RUNTIME:-0}" = 1 ]; then \
+			printf 'error: verify-identity-live needs a running container runtime (docker) and E2E_REQUIRE_RUNTIME=1\n' >&2; \
+			exit 1; \
+		fi; \
+		printf 'SKIPPED: verify-identity-live needs a running container runtime (docker); none found.\n' >&2; \
+		exit 77; \
 	fi; \
 	image=$$(awk -F ' [|] ' '$$1 == "image" && $$2 == "quay.io/keycloak/keycloak" { print $$2 ":" $$3 }' deps.txt); \
+	case "$$image" in \
+		quay.io/keycloak/keycloak:*@sha256:????????????????????????????????????????????????????????????????) ;; \
+		*) printf 'error: deps.txt has no digest-pinned quay.io/keycloak/keycloak entry\n' >&2; exit 1 ;; \
+	esac; \
+	if ! cargo test --manifest-path controller/Cargo.toml --locked -p workspace-controller --test identity_tests -- --ignored --exact --list $(IDENTITY_LIVE_TEST) | grep -qx '$(IDENTITY_LIVE_TEST): test'; then \
+		printf 'error: live test %s not found\n' '$(IDENTITY_LIVE_TEST)' >&2; \
+		exit 1; \
+	fi; \
 	name="ws-identity-kc-$$$$"; \
 	trap 'docker rm -f "$$name" >/dev/null 2>&1 || true' EXIT; \
-	trap 'exit 130' INT TERM; \
+	trap 'docker rm -f "$$name" >/dev/null 2>&1 || true; exit 130' INT; \
+	trap 'docker rm -f "$$name" >/dev/null 2>&1 || true; exit 143' TERM; \
 	KC_BOOTSTRAP_ADMIN_USERNAME=live-admin; \
 	KC_BOOTSTRAP_ADMIN_PASSWORD=$$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))'); \
 	export KC_BOOTSTRAP_ADMIN_USERNAME KC_BOOTSTRAP_ADMIN_PASSWORD; \
@@ -141,7 +157,7 @@ verify-identity-live:
 	WS_IDENTITY_KEYCLOAK_URL="$$url" \
 	WS_IDENTITY_KEYCLOAK_ADMIN_USER="$$KC_BOOTSTRAP_ADMIN_USERNAME" \
 	WS_IDENTITY_KEYCLOAK_ADMIN_PASSWORD="$$KC_BOOTSTRAP_ADMIN_PASSWORD" \
-	cargo test --manifest-path controller/Cargo.toml --locked -p workspace-controller --test identity_tests keycloak_live -- --ignored --nocapture
+	cargo test --manifest-path controller/Cargo.toml --locked -p workspace-controller --test identity_tests -- --ignored --nocapture --exact $(IDENTITY_LIVE_TEST)
 
 # Dual-plane live end-to-end verification suite (Standalone + Kernel-Integrated 9 phases) on
 # k3s + vCluster against freshly built workspace-controller and pinned nexus_v2 binaries (outside pre-ci).
