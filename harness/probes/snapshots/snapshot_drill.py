@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import base64
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 import hashlib
 import http.server
 import json
@@ -245,9 +246,10 @@ class MockClusterState:
     statefulset: dict[str, Any] | None = None
     pvc: dict[str, Any] | None = None
     pod: dict[str, Any] | None = None
-    jobs: list[dict[str, Any]] = field(default_factory=list)
-    job_list_polls: int = 0
-    clear_active_jobs_after_polls: int = 0
+    leases: dict[str, dict[str, Any]] = field(default_factory=dict)
+    lease_ops: list[str] = field(default_factory=list)
+    lease_gets: int = 0
+    drop_foreign_lease_after_gets: int = 0  # the foreign holder finishes after N reads of its Lease
     snapshots: dict[str, dict[str, Any]] = field(default_factory=dict)
     snapshot_ready_after_polls: int = 1
     snapshot_error: str | None = None
@@ -256,6 +258,7 @@ class MockClusterState:
     exec_exit_code: int = 0
     exec_stdout: str = "Successfully wrote snapshot to container:///data/snapshot-staging/state-snapshot.tar.gz.tmp\n"
     exec_stderr: str = ""
+    exec_stall: bool = False  # upgrade the exec stream, then never send its status
     exec_calls: list[dict[str, Any]] = field(default_factory=list)
     created_snapshots: list[str] = field(default_factory=list)
     deleted_snapshots: list[str] = field(default_factory=list)
@@ -317,6 +320,10 @@ class MockK8sServer:
                     "\r\n"
                 )
                 self.connection.sendall(resp.encode("ascii"))
+                if state.exec_stall:
+                    time.sleep(3)
+                    self.close_connection = True
+                    return
                 if state.exec_stdout:
                     self.connection.sendall(_ws_server_frame(0x2, b"\x01" + state.exec_stdout.encode("utf-8")))
                 if state.exec_stderr:
@@ -361,19 +368,13 @@ class MockK8sServer:
                     else:
                         self._send_json(200, state.pod)
                     return
-                if p.endswith("/jobs"):
-                    state.job_list_polls += 1
-                    if state.clear_active_jobs_after_polls and state.job_list_polls > state.clear_active_jobs_after_polls:
-                        items = [
-                            {
-                                "metadata": j["metadata"],
-                                "status": {"active": 0, "conditions": [{"type": "Complete", "status": "True"}]},
-                            }
-                            for j in state.jobs
-                        ]
-                    else:
-                        items = state.jobs
-                    self._send_json(200, {"apiVersion": "batch/v1", "kind": "JobList", "items": items})
+                if "/leases/" in p:
+                    name = p.rsplit("/", 1)[-1]
+                    state.lease_gets += 1
+                    if state.drop_foreign_lease_after_gets and state.lease_gets >= state.drop_foreign_lease_after_gets:
+                        state.leases.pop(name, None)
+                    lease = state.leases.get(name)
+                    self._send_json(200, lease) if lease else self._send_json(404, {"status": "Failure", "reason": "NotFound"})
                     return
                 if p.endswith("/volumesnapshots"):
                     self._send_json(
@@ -407,6 +408,16 @@ class MockK8sServer:
                 parsed = urlparse(self.path)
                 length = int(self.headers.get("Content-Length", "0"))
                 body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+                if parsed.path.endswith("/leases"):
+                    name = body["metadata"]["name"]
+                    if name in state.leases:
+                        self._send_json(409, {"status": "Failure", "reason": "AlreadyExists"})
+                        return
+                    body["metadata"].update(uid=f"uid-{len(state.lease_ops)}", resourceVersion="1")
+                    state.leases[name] = body
+                    state.lease_ops.append(f"create {body['spec']['holderIdentity'].split('/')[0]}")
+                    self._send_json(201, body)
+                    return
                 if parsed.path.endswith("/volumesnapshots"):
                     state.snapshot_seq += 1
                     name = body["metadata"]["name"]
@@ -418,10 +429,44 @@ class MockK8sServer:
                     return
                 self._send_json(404, {"status": "Failure", "message": f"unhandled POST {parsed.path}"})
 
+            def do_PUT(self) -> None:  # noqa: N802
+                if not self._check_auth():
+                    return
+                parsed = urlparse(self.path)
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+                name = parsed.path.rsplit("/", 1)[-1]
+                current = state.leases.get(name) if "/leases/" in parsed.path else None
+                if current is None:
+                    self._send_json(404, {"status": "Failure", "reason": "NotFound"})
+                    return
+                if body["metadata"].get("resourceVersion") != current["metadata"]["resourceVersion"]:
+                    self._send_json(409, {"status": "Failure", "reason": "Conflict"})
+                    return
+                body["metadata"]["resourceVersion"] = str(int(current["metadata"]["resourceVersion"]) + 1)
+                state.leases[name] = body
+                state.lease_ops.append(f"takeover {body['spec']['holderIdentity'].split('/')[0]}")
+                self._send_json(200, body)
+
             def do_DELETE(self) -> None:  # noqa: N802
                 if not self._check_auth():
                     return
                 parsed = urlparse(self.path)
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+                if "/leases/" in parsed.path:
+                    name = parsed.path.rsplit("/", 1)[-1]
+                    current = state.leases.get(name)
+                    pre = body.get("preconditions") or {}
+                    if current is None:
+                        self._send_json(404, {"status": "Failure", "reason": "NotFound"})
+                    elif (pre.get("uid"), pre.get("resourceVersion")) != (current["metadata"]["uid"], current["metadata"]["resourceVersion"]):
+                        self._send_json(409, {"status": "Failure", "reason": "Conflict"})
+                    else:
+                        del state.leases[name]
+                        state.lease_ops.append("release")
+                        self._send_json(200, {"status": "Success"})
+                    return
                 if "/volumesnapshots/" in parsed.path:
                     name = parsed.path.rsplit("/", 1)[-1]
                     if name in state.snapshots:
@@ -472,6 +517,7 @@ def execute_rendered_runner(
         env["K8S_TOKEN_PATH"] = str(token_path)
         env["POLL_INTERVAL_SECONDS"] = "0.02"
         env["WAIT_TIMEOUT_SECONDS"] = "5"
+        env["LOCK_WAIT_SECONDS"] = "5"
         env["ERROR_GRACE_SECONDS"] = "0.06"
         env["STALE_UNREADY_SECONDS"] = "60"
         if extra_env:
@@ -485,6 +531,17 @@ def execute_rendered_runner(
         )
 
 
+def held_lease(name: str, holder: str, *, age_seconds: float = 0.0, duration: int = 2160) -> dict[str, Any]:
+    """A Lease another run holds (or held, when age_seconds exceeds duration)."""
+    stamp = (datetime.now(timezone.utc) - timedelta(seconds=age_seconds)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    return {
+        "apiVersion": "coordination.k8s.io/v1",
+        "kind": "Lease",
+        "metadata": {"name": name, "uid": "uid-foreign", "resourceVersion": "7"},
+        "spec": {"holderIdentity": holder, "leaseDurationSeconds": duration, "acquireTime": stamp, "renewTime": stamp},
+    }
+
+
 def _assert_valid_vcluster_exec_call(call: dict[str, Any], release: str) -> None:
     if call.get("container") != "syncer":
         raise AssertionError(f"expected exec container='syncer', got {call.get('container')!r}")
@@ -493,10 +550,12 @@ def _assert_valid_vcluster_exec_call(call: dict[str, Any], release: str) -> None
         raise AssertionError(f"unexpected exec command argv: {cmd!r}")
     shell_body = cmd[2]
     for required_tok in (
-        "flock",
-        "/data/snapshot-staging/.lock",
+        "exec 9>/data/snapshot-staging/.lock",
+        "flock -n 9",
+        "rm -f /data/snapshot-staging/*.tmp",
         f"VCLUSTER_NAME={release}",
         "VCLUSTER_STORAGE_OPTIONS=",
+        "timeout ",
         "/vcluster snapshot",
         "gzip -t",
         "mv -f",
@@ -637,7 +696,8 @@ def run_dry_run_drill(fixture_dir: Path | None = None) -> dict[str, Any]:
             raise AssertionError(f"scenario unchanged_images failed: rc={p2.returncode} stderr={p2.stderr}")
         results["runner_scenarios"]["presync_unchanged_images_noop"] = "pass"
 
-        # Scenario 3: PreSync on ring upgrade -> waits for active CronJob, runs online exec, creates snapshot, prunes.
+        # Scenario 3: PreSync on ring upgrade -> waits for the Lease a scheduled run holds, runs online exec,
+        # creates snapshot, prunes, releases the Lease.
         old_sts = {
             "metadata": {"name": active_release, "generation": 4},
             "spec": {
@@ -669,15 +729,22 @@ def run_dry_run_drill(fixture_dir: Path | None = None) -> dict[str, Any]:
                 "metadata": {"name": active_pod},
                 "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}]},
             },
-            jobs=[{"metadata": {"name": f"{active_release}-snapshot-12345"}, "status": {"active": 1}}],
-            clear_active_jobs_after_polls=1,
+            leases={presync_env["LOCK_NAME"]: held_lease(presync_env["LOCK_NAME"], "scheduled/other")},
+            drop_foreign_lease_after_gets=2,
             snapshots=existing_snaps,
         )
         p3 = execute_rendered_runner(presync_script, presync_env, st3, tmp_dir, cert_path, key_path)
-        if p3.returncode != 0 or len(st3.exec_calls) != 1 or len(st3.created_snapshots) != 1 or len(st3.deleted_snapshots) != 1:
+        if (
+            p3.returncode != 0
+            or len(st3.exec_calls) != 1
+            or len(st3.created_snapshots) != 1
+            or len(st3.deleted_snapshots) != 1
+            or st3.lease_ops != ["create presync", "release"]
+            or st3.leases
+        ):
             raise AssertionError(
                 f"scenario presync_upgrade failed: rc={p3.returncode} execs={len(st3.exec_calls)} "
-                f"created={st3.created_snapshots} deleted={st3.deleted_snapshots} stderr={p3.stderr}"
+                f"created={st3.created_snapshots} deleted={st3.deleted_snapshots} lease_ops={st3.lease_ops} stderr={p3.stderr}"
             )
         _assert_valid_vcluster_exec_call(st3.exec_calls[0], active_release)
         results["runner_scenarios"]["presync_upgrade_online_snapshot_and_prune"] = "pass"
@@ -737,7 +804,7 @@ def run_dry_run_drill(fixture_dir: Path | None = None) -> dict[str, Any]:
         }
         st6 = MockClusterState(
             statefulset=sleep_sts,
-            pvc={"metadata": {"name": sleep_pvc}, "status": {"phase": "Bound"}},
+            pvc={"metadata": {"name": sleep_pvc, "uid": "pvc-before-restore"}, "status": {"phase": "Bound"}},
             pod=None,
         )
         p6a = execute_rendered_runner(sched_sleep_script, sched_sleep_env, st6, tmp_dir, cert_path, key_path)
@@ -747,6 +814,34 @@ def run_dry_run_drill(fixture_dir: Path | None = None) -> dict[str, Any]:
         if p6b.returncode != 0 or len(st6.created_snapshots) != 1 or st6.exec_calls:
             raise AssertionError(f"sleeping second tick was not skipped: created={st6.created_snapshots}")
         results["runner_scenarios"]["sleeping_stream_single_snapshot_then_skip"] = "pass"
+
+        # Scenario 7: a restore replaced the claim at the same StatefulSet generation -> the next tick snapshots again.
+        st6.pvc = {"metadata": {"name": sleep_pvc, "uid": "pvc-after-restore"}, "status": {"phase": "Bound"}}
+        p7 = execute_rendered_runner(sched_sleep_script, sched_sleep_env, st6, tmp_dir, cert_path, key_path)
+        if p7.returncode != 0 or len(st6.created_snapshots) != 2:
+            raise AssertionError(f"tick after a restore was skipped: created={st6.created_snapshots} stderr={p7.stderr}")
+        results["runner_scenarios"]["sleeping_stream_snapshots_again_after_restore"] = "pass"
+
+        # Scenario 8 (Planted Fault): a restore holds the Lease -> the scheduled run waits within its bound, fails
+        # with lock-busy, and neither snapshots nor touches the restore's Lease.
+        st8 = MockClusterState(
+            statefulset=sleep_sts,
+            pvc={"metadata": {"name": sleep_pvc, "uid": "pvc-x"}, "status": {"phase": "Bound"}},
+            pod=None,
+            leases={sched_sleep_env["LOCK_NAME"]: held_lease(sched_sleep_env["LOCK_NAME"], "restore/operator")},
+        )
+        p8 = execute_rendered_runner(
+            sched_sleep_script, sched_sleep_env, st8, tmp_dir, cert_path, key_path, extra_env={"LOCK_WAIT_SECONDS": "0.1"}
+        )
+        if (
+            p8.returncode == 0
+            or "ERROR[lock-busy]" not in p8.stderr
+            or st8.created_snapshots
+            or st8.lease_ops
+            or st8.leases[sched_sleep_env["LOCK_NAME"]]["spec"]["holderIdentity"] != "restore/operator"
+        ):
+            raise AssertionError(f"held restore Lease did not stop the scheduled run: rc={p8.returncode} stderr={p8.stderr}")
+        results["runner_scenarios"]["planted_fault_restore_lease_blocks_scheduled_run"] = "pass"
 
     results["status"] = "pass"
     return results
@@ -770,13 +865,15 @@ def verify_live_rbac(namespace: str, release: str) -> dict[str, Any]:
         (f"system:serviceaccount:{namespace}:{release}-snapshot", ["get", f"pods/{pod_name}"], True),
         (f"system:serviceaccount:{namespace}:{release}-snapshot", ["create", f"pods/{pod_name}", "--subresource=exec"], True),
         (f"system:serviceaccount:{namespace}:{release}-snapshot", ["create", "volumesnapshots.snapshot.storage.k8s.io"], True),
-        # CronJob SA negative checks (W6, zero Secrets, zero workload pods, zero Job list)
+        (f"system:serviceaccount:{namespace}:{release}-snapshot", ["update", f"leases.coordination.k8s.io/{release}-snapshot-lock"], True),
+        # CronJob SA negative checks (W6, zero Secrets, zero workload pods, zero Job list, no other Lease)
         (f"system:serviceaccount:{namespace}:{release}-snapshot", ["update", f"statefulsets.apps/{release}"], False),
         (f"system:serviceaccount:{namespace}:{release}-snapshot", ["get", "secrets"], False),
         (f"system:serviceaccount:{namespace}:{release}-snapshot", ["create", "pods/other-pod", "--subresource=exec"], False),
         (f"system:serviceaccount:{namespace}:{release}-snapshot", ["list", "jobs.batch"], False),
-        # PreSync SA positive check on Job list (for active CronJob wait)
-        (f"system:serviceaccount:{namespace}:{release}-presync-snapshot", ["list", "jobs.batch"], True),
+        (f"system:serviceaccount:{namespace}:{release}-snapshot", ["update", "leases.coordination.k8s.io/other-lease"], False),
+        (f"system:serviceaccount:{namespace}:{release}-presync-snapshot", ["delete", f"leases.coordination.k8s.io/{release}-snapshot-lock"], True),
+        (f"system:serviceaccount:{namespace}:{release}-presync-snapshot", ["list", "jobs.batch"], False),
         (f"system:serviceaccount:{namespace}:{release}-presync-snapshot", ["get", "secrets"], False),
     ]
     results: dict[str, str] = {}

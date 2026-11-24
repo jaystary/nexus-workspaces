@@ -48,7 +48,7 @@ class RenderedPartsTest(unittest.TestCase):
         argv = live_drill.staging_argv(docs)
         self.assertEqual(argv[:2], ["sh", "-c"])
         cmd = argv[2]
-        for part in ("flock /data/snapshot-staging/.lock sh -c", "VCLUSTER_NAME=vc-versand", "/vcluster snapshot", "gzip -t", "mv -f"):
+        for part in ("flock -n 9", "rm -f /data/snapshot-staging/*.tmp", "VCLUSTER_NAME=vc-versand", "timeout 300 /vcluster snapshot", "gzip -t", "mv -f"):
             self.assertIn(part, cmd)
         opts = cmd.split("VCLUSTER_STORAGE_OPTIONS=", 1)[1].split(" ", 1)[0]
         path = json.loads(base64.b64decode(opts))["container"]["path"]

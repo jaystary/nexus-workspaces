@@ -7,11 +7,14 @@ from __future__ import annotations
 import copy
 from datetime import datetime, timedelta, timezone
 import importlib.util
+import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 from typing import Any
 import unittest
 
@@ -138,7 +141,6 @@ def _audit_role_rules(
     role: dict[str, Any],
     *,
     release: str,
-    allow_job_list: bool,
     context: str,
 ) -> list[str]:
     violations: list[str] = []
@@ -149,9 +151,9 @@ def _audit_role_rules(
         ([""], ["pods"], [f"{release}-0"], ["get"]),
         ([""], ["pods/exec"], [f"{release}-0"], ["get", "create"]),
         (["snapshot.storage.k8s.io"], ["volumesnapshots"], None, ["get", "list", "create", "delete"]),
+        (["coordination.k8s.io"], ["leases"], None, ["create"]),
+        (["coordination.k8s.io"], ["leases"], [f"{release}-snapshot-lock"], ["get", "update", "delete"]),
     ]
-    if allow_job_list:
-        expected_rules.append((["batch"], ["jobs"], None, ["list"]))
 
     seen_rules: set[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...] | None, tuple[str, ...]]] = set()
     for idx, rule in enumerate(rules):
@@ -167,6 +169,8 @@ def _audit_role_rules(
             violations.append(f"W6_RBAC_MUTATE_STATEFULSET {context}.rule[{idx}]: statefulsets verbs={verbs!r} (get only)")
         if ("pods" in resources or "pods/exec" in resources) and res_names != (f"{release}-0",):
             violations.append(f"RBAC_UNSCOPED_PODS {context}.rule[{idx}]: must scope resourceNames to [{release}-0]")
+        if "leases" in resources and set(verbs) - {"create"} and res_names != (f"{release}-snapshot-lock",):
+            violations.append(f"RBAC_UNSCOPED_LEASE {context}.rule[{idx}]: must scope resourceNames to [{release}-snapshot-lock]")
         if "persistentvolumeclaims" in resources and res_names != (f"data-{release}-0",):
             violations.append(f"RBAC_UNSCOPED_PVC {context}.rule[{idx}]: must scope resourceNames to [data-{release}-0]")
         if "*" in groups or "*" in verbs:
@@ -178,7 +182,7 @@ def _audit_role_rules(
         for g, r, rn, v in expected_rules
     }
     if seen_rules != expected_set:
-        violations.append(f"RBAC_RULE_SET_MISMATCH {context}: expected {sorted(expected_set)!r}, found {sorted(seen_rules)!r}")
+        violations.append(f"RBAC_RULE_SET_MISMATCH {context}: expected {sorted(expected_set, key=repr)!r}, found {sorted(seen_rules, key=repr)!r}")
     return violations
 
 
@@ -279,6 +283,7 @@ def _audit_snapshot_pod_template(
         "TARGET_VCLUSTER_IMAGE": ring["images"]["vcluster"],
         "TARGET_KUBERNETES_IMAGE": ring["images"]["kubernetes"],
         "TARGET_KUBERNETES_VERSION": ring["kubernetesVersion"],
+        "LOCK_NAME": f"{release}-snapshot-lock",
     }
     for ek, ev in expected_env.items():
         if env_map.get(ek) != ev:
@@ -292,6 +297,24 @@ def _audit_snapshot_pod_template(
                 violations.append(f"W23_SNAP_RESOURCES {context}.{section}.{rk}: missing")
 
     return violations
+
+
+def _audit_run_budget(job_spec: dict[str, Any], context: str) -> list[str]:
+    """Every bounded wait of one run fits activeDeadlineSeconds, and the Lease outlives a killed run (SPEC.md section 10.1)."""
+    containers = (((job_spec.get("template") or {}).get("spec") or {}).get("containers")) or [{}]
+    env = {e.get("name"): e.get("value") for e in containers[0].get("env") or []}
+    try:
+        lock_wait, stage, wait = (float(env[k]) for k in ("LOCK_WAIT_SECONDS", "STAGE_TIMEOUT_SECONDS", "WAIT_TIMEOUT_SECONDS"))
+        lock_seconds = float(env["LOCK_SECONDS"])
+    except (KeyError, TypeError, ValueError):
+        return [f"RUN_BUDGET_ENV {context}: Lease and wait bounds missing from env"]
+    deadline = float(job_spec.get("activeDeadlineSeconds") or 0)
+    problems = []
+    if lock_wait + stage + 60 + wait > deadline:
+        problems.append(f"RUN_BUDGET {context}: waits {lock_wait}+{stage}+60+{wait}s exceed activeDeadlineSeconds={deadline}")
+    if lock_seconds <= deadline:
+        problems.append(f"RUN_LEASE {context}: Lease duration {lock_seconds}s must outlive activeDeadlineSeconds={deadline}")
+    return problems
 
 
 def audit_snapshot_manifests(
@@ -361,10 +384,10 @@ def audit_snapshot_manifests(
 
     cron_role = by_key.get(("Role", sa_name))
     if cron_role is not None:
-        violations.extend(_audit_role_rules(cron_role, release=release, allow_job_list=False, context="CronRole"))
+        violations.extend(_audit_role_rules(cron_role, release=release, context="CronRole"))
     presync_role = by_key.get(("Role", presync_name))
     if presync_role is not None:
-        violations.extend(_audit_role_rules(presync_role, release=release, allow_job_list=True, context="PreSyncRole"))
+        violations.extend(_audit_role_rules(presync_role, release=release, context="PreSyncRole"))
 
     for rb_name in (sa_name, presync_name):
         rb = by_key.get(("RoleBinding", rb_name))
@@ -406,6 +429,7 @@ def audit_snapshot_manifests(
         if cjspec.get("failedJobsHistoryLimit") != 3:
             violations.append(f"CRONJOB_FAILED_HISTORY: expected 3, found {cjspec.get('failedJobsHistoryLimit')!r}")
         jtmpl = (cjspec.get("jobTemplate") or {}).get("spec") or {}
+        violations.extend(_audit_run_budget(jtmpl, "CronJob"))
         if "ttlSecondsAfterFinished" in jtmpl:
             violations.append("CRONJOB_TTL_SHADOWS_HISTORY: omit ttlSecondsAfterFinished so failedJobsHistoryLimit retains evidence")
         violations.extend(
@@ -438,6 +462,7 @@ def audit_snapshot_manifests(
         if ann.get("argocd.argoproj.io/sync-wave") != "0":
             violations.append(f"PRESYNC_JOB_WAVE: expected sync-wave '0', found {ann.get('argocd.argoproj.io/sync-wave')!r}")
         jspec = job.get("spec") or {}
+        violations.extend(_audit_run_budget(jspec, "PreSyncJob"))
         if jspec.get("backoffLimit") != 0:
             violations.append(f"PRESYNC_BACKOFF_LIMIT: expected 0 so failures block sync fast, found {jspec.get('backoffLimit')!r}")
         violations.extend(
@@ -976,17 +1001,65 @@ class AdminSnapshotTests(unittest.TestCase):
                 self.assertEqual(p.returncode, 0, p.stderr)
                 self.assertIn("vc-versand-stale-unready", st.deleted_snapshots)
 
-            with self.subTest(edge="PreSync times out waiting on stuck CronJob (L4)"):
+            lock = presync_env["LOCK_NAME"]
+            with self.subTest(edge="PreSync bounds its wait for a Lease a scheduled run holds"):
+                st = DRILL.MockClusterState(
+                    statefulset=old_sts, pvc=bound_pvc, pod=ready_pod, leases={lock: DRILL.held_lease(lock, "scheduled/stuck")}
+                )
+                p = DRILL.execute_rendered_runner(presync_script, presync_env, st, tmp_dir, cert_p, key_p, extra_env={"LOCK_WAIT_SECONDS": "0.08"})
+                self.assertNotEqual(p.returncode, 0)
+                self.assertIn("ERROR[lock-busy]", p.stderr)
+                self.assertEqual((st.created_snapshots, st.exec_calls, st.lease_ops), ([], [], []))
+
+            with self.subTest(edge="the expired Lease of a killed run is taken over and released"):
                 st = DRILL.MockClusterState(
                     statefulset=old_sts,
                     pvc=bound_pvc,
                     pod=ready_pod,
-                    jobs=[{"metadata": {"name": "vc-versand-snapshot-stuck"}, "status": {"active": 1}}],
+                    leases={lock: DRILL.held_lease(lock, "scheduled/killed", age_seconds=3000, duration=2160)},
                 )
-                p = DRILL.execute_rendered_runner(presync_script, presync_env, st, tmp_dir, cert_p, key_p, extra_env={"WAIT_TIMEOUT_SECONDS": "0.08"})
+                p = DRILL.execute_rendered_runner(presync_script, presync_env, st, tmp_dir, cert_p, key_p)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertEqual(st.lease_ops, ["takeover presync", "release"])
+                self.assertEqual((len(st.created_snapshots), st.leases), (1, {}))
+
+            with self.subTest(edge="an orphaned exec holding the staging lock fails typed, Lease released"):
+                st = DRILL.MockClusterState(statefulset=old_sts, pvc=bound_pvc, pod=ready_pod, exec_exit_code=75)
+                p = DRILL.execute_rendered_runner(presync_script, presync_env, st, tmp_dir, cert_p, key_p)
                 self.assertNotEqual(p.returncode, 0)
-                self.assertIn("timed out waiting for active scheduled snapshot jobs", p.stderr)
-                self.assertEqual(st.created_snapshots, [])
+                self.assertIn("ERROR[stage-lock-busy]", p.stderr)
+                self.assertEqual((st.created_snapshots, st.leases), ([], {}))
+
+            with self.subTest(edge="a stalled exec stream ends at the exec deadline"):
+                st = DRILL.MockClusterState(statefulset=old_sts, pvc=bound_pvc, pod=ready_pod, exec_stall=True)
+                p = DRILL.execute_rendered_runner(
+                    presync_script, presync_env, st, tmp_dir, cert_p, key_p,
+                    extra_env={"STAGE_TIMEOUT_SECONDS": "0", "EXEC_SLACK_SECONDS": "0.5"},
+                )
+                self.assertNotEqual(p.returncode, 0)
+                self.assertIn("ERROR[exec-deadline]", p.stderr)
+                self.assertEqual((st.created_snapshots, st.leases), ([], {}))
+
+            with self.subTest(edge="SIGTERM while waiting for readiness deletes the unready snapshot and releases the Lease"):
+                st = DRILL.MockClusterState(statefulset=old_sts, pvc=bound_pvc, pod=ready_pod, snapshot_ready_after_polls=10**6)
+                token_path = tmp_dir / "sa.token"
+                token_path.write_text(st.expected_token, encoding="utf-8")
+                with DRILL.MockK8sServer(st, cert_p, key_p) as srv:
+                    env = {
+                        **os.environ, **presync_env,
+                        "KUBERNETES_SERVICE_HOST": "127.0.0.1", "KUBERNETES_SERVICE_PORT": str(srv.port),
+                        "K8S_CA_PATH": str(cert_p), "K8S_TOKEN_PATH": str(token_path), "POLL_INTERVAL_SECONDS": "0.02",
+                    }
+                    proc = subprocess.Popen([sys.executable, "-c", presync_script], env=env, stderr=subprocess.PIPE, text=True)
+                    deadline = time.monotonic() + 20
+                    while not st.created_snapshots and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                    proc.send_signal(signal.SIGTERM)
+                    _, err = proc.communicate(timeout=20)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("ERROR[terminated]", err)
+                self.assertEqual(len(st.created_snapshots), 1)
+                self.assertEqual((st.deleted_snapshots, st.leases), (st.created_snapshots, {}))
 
             with self.subTest(edge="Pod not Ready aborts online snapshot (L4)"):
                 unready_pod = {

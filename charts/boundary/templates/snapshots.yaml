@@ -20,6 +20,13 @@
 {{- $saName := printf "%s-snapshot" $release -}}
 {{- $presyncName := printf "%s-presync-snapshot" $release -}}
 {{- $podName := printf "%s-0" $release -}}
+{{- $lockName := printf "%s-snapshot-lock" $release -}}
+{{- /* Budget of one run (Vorschlag): Lease wait, bounded export, snapshot wait and slack fit the deadline; the Lease outlives a killed Job. */ -}}
+{{- $lockWait := 600 -}}
+{{- $stageTimeout := 300 -}}
+{{- $waitTimeout := 900 -}}
+{{- $activeDeadline := add $lockWait $stageTimeout 60 $waitTimeout 240 -}}
+{{- $lockSeconds := add $activeDeadline 60 -}}
 {{- $ringKey := toString (required "stream.ring is required" $stream.ring) -}}
 {{- $ring := index $inst.rings $ringKey -}}
 {{- if not $ring -}}
@@ -81,6 +88,7 @@ import hashlib
 import json
 import os
 import secrets
+import signal
 import socket
 import ssl
 import struct
@@ -109,15 +117,31 @@ POLL_INTERVAL = float(os.environ.get("POLL_INTERVAL_SECONDS", "5"))
 WAIT_TIMEOUT = float(os.environ.get("WAIT_TIMEOUT_SECONDS", "900"))
 ERROR_GRACE = float(os.environ.get("ERROR_GRACE_SECONDS", "60"))
 STALE_UNREADY_AGE = float(os.environ.get("STALE_UNREADY_SECONDS", "3600"))
+LOCK_NAME = os.environ["LOCK_NAME"]
+LOCK_SECONDS = int(os.environ["LOCK_SECONDS"])
+LOCK_WAIT = float(os.environ.get("LOCK_WAIT_SECONDS", "600"))
+STAGE_TIMEOUT = int(float(os.environ.get("STAGE_TIMEOUT_SECONDS", "300")))
+TERMINATION_LOG = os.environ.get("TERMINATION_LOG", "/dev/termination-log")
 CA_PATH = os.environ.get("K8S_CA_PATH", "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt")
 TOKEN_PATH = os.environ.get("K8S_TOKEN_PATH", "/var/run/secrets/kubernetes.io/serviceaccount/token")
-STAGING_PATH = "/data/snapshot-staging/state-snapshot.tar.gz"
+STAGING_DIR = "/data/snapshot-staging"
+STAGING_PATH = f"{STAGING_DIR}/state-snapshot.tar.gz"
+HOLDER = f"{MODE}/{os.environ.get('HOSTNAME', 'runner')}/{secrets.token_hex(3)}"
+LEASE_PATH = f"/apis/coordination.k8s.io/v1/namespaces/{NS}/leases"
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 API_HOST = os.environ["KUBERNETES_SERVICE_HOST"]
 API_PORT = int(os.environ["KUBERNETES_SERVICE_PORT"])
 AUTHORITY = f"[{API_HOST}]:{API_PORT}" if ":" in API_HOST else f"{API_HOST}:{API_PORT}"
 BASE_URL = f"https://{AUTHORITY}"
+
+
+class SnapshotFailure(RuntimeError):
+    """A failure with a stable reason that the Job's termination message carries."""
+
+    def __init__(self, reason, message):
+        super().__init__(message)
+        self.reason = reason
 
 
 def log(msg):
@@ -143,7 +167,7 @@ def make_ssl_context():
     return ssl.create_default_context(cafile=CA_PATH)
 
 
-def k8s_request(method, path, body=None, allow_404=False):
+def k8s_request(method, path, body=None, allow_404=False, allow=()):
     headers = {
         "Authorization": f"Bearer {load_token()}",
         "Accept": "application/json",
@@ -158,8 +182,8 @@ def k8s_request(method, path, body=None, allow_404=False):
             raw = resp.read().decode("utf-8")
             return resp.status, (json.loads(raw) if raw else {})
     except urllib.error.HTTPError as exc:
-        if allow_404 and exc.code == 404:
-            return 404, None
+        if (allow_404 and exc.code == 404) or exc.code in allow:
+            return exc.code, None
         detail = exc.read().decode("utf-8", errors="replace")
         raise RuntimeError(f"k8s {method} {path} failed ({exc.code}): {detail}") from exc
 
@@ -182,6 +206,7 @@ def _send_ws_frame(sock, opcode, payload):
 
 
 def exec_in_control_plane(command_argv):
+    """Runs argv in the syncer container through pods/exec and returns its exit code, within one total deadline."""
     params = [("container", "syncer"), ("stdout", "true"), ("stderr", "true")]
     for arg in command_argv:
         params.append(("command", arg))
@@ -189,10 +214,24 @@ def exec_in_control_plane(command_argv):
     path = f"/api/v1/namespaces/{NS}/pods/{POD_NAME}/exec?{query}"
     ws_key = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
     expected_accept = base64.b64encode(hashlib.sha1((ws_key + WS_GUID).encode("ascii")).digest()).decode("ascii")
+    # The remote command bounds itself with timeout(1); this deadline bounds a stalled stream on our side.
+    slack = float(os.environ.get("EXEC_SLACK_SECONDS", "60"))
+    deadline = time.monotonic() + STAGE_TIMEOUT + slack
 
     ctx = make_ssl_context()
-    raw_sock = socket.create_connection((API_HOST, API_PORT), timeout=WAIT_TIMEOUT)
+    raw_sock = socket.create_connection((API_HOST, API_PORT), timeout=30)
     tls_sock = ctx.wrap_socket(raw_sock, server_hostname=API_HOST)
+
+    def recv_chunk():
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise SnapshotFailure("exec-deadline", f"pods/exec in {POD_NAME} exceeded {STAGE_TIMEOUT + slack:.0f}s")
+        tls_sock.settimeout(left)
+        try:
+            return tls_sock.recv(4096)
+        except socket.timeout as exc:
+            raise SnapshotFailure("exec-deadline", f"pods/exec in {POD_NAME} exceeded {STAGE_TIMEOUT + slack:.0f}s") from exc
+
     try:
         req = (
             f"GET {path} HTTP/1.1\r\n"
@@ -209,7 +248,7 @@ def exec_in_control_plane(command_argv):
 
         buf = bytearray()
         while b"\r\n\r\n" not in buf:
-            chunk = tls_sock.recv(4096)
+            chunk = recv_chunk()
             if not chunk:
                 raise RuntimeError("pods/exec closed before HTTP upgrade response")
             buf.extend(chunk)
@@ -229,7 +268,7 @@ def exec_in_control_plane(command_argv):
 
         def recv_exact(n):
             while len(buf) < n:
-                chunk = tls_sock.recv(4096)
+                chunk = recv_chunk()
                 if not chunk:
                     raise EOFError("unexpected EOF in WebSocket frame")
                 buf.extend(chunk)
@@ -295,35 +334,91 @@ def exec_in_control_plane(command_argv):
         if exit_code is None:
             raise RuntimeError("pods/exec terminated without channel-3 Status frame")
         if exit_code != 0:
-            raise RuntimeError(f"pods/exec failed with exit code {exit_code}: {status_msg}")
+            log(f"pods/exec exited {exit_code}: {status_msg}")
+        return exit_code
     finally:
         tls_sock.close()
 
 
 def stage_online_vcluster_snapshot():
-    # Unique temp filename + flock serialize concurrent CronJob/PreSync staging safely.
+    """Stages the control plane's own key-value export next to its database (SPEC.md section 10.1)."""
     nonce = secrets.token_hex(4)
     tmp_path = f"{STAGING_PATH}.{MODE}.{nonce}.tmp"
     opts_b64 = base64.b64encode(
         json.dumps({"type": "container", "container": {"path": tmp_path}}).encode("utf-8")
     ).decode("ascii")
-    inner_cmd = (
+    # The Lease serialises every writer; the non-blocking file lock only catches an orphaned exec of an earlier
+    # holder, and the sweep removes what a killed run left. BusyBox timeout bounds the export itself.
+    shell_cmd = (
         "set -eu; "
+        f"mkdir -p {STAGING_DIR}; "
+        f"exec 9>{STAGING_DIR}/.lock; "
+        "flock -n 9 || { echo 'staging lock held by an orphaned exec' >&2; exit 75; }; "
+        f"rm -f {STAGING_DIR}/*.tmp; "
         f"trap 'rm -f {tmp_path}' EXIT; "
-        f"VCLUSTER_NAME={RELEASE} VCLUSTER_STORAGE_OPTIONS={opts_b64} /vcluster snapshot; "
+        f"VCLUSTER_NAME={RELEASE} VCLUSTER_STORAGE_OPTIONS={opts_b64} timeout {STAGE_TIMEOUT} /vcluster snapshot; "
         f"test -s {tmp_path}; "
         f"gzip -t {tmp_path}; "
         f"mv -f {tmp_path} {STAGING_PATH}; "
         "sync"
     )
-    # BusyBox flock in the vCluster image has no -w; the Job's activeDeadlineSeconds bounds the wait.
-    shell_cmd = (
-        "set -eu; "
-        "mkdir -p /data/snapshot-staging; "
-        f"flock /data/snapshot-staging/.lock sh -c {json.dumps(inner_cmd)}"
-    )
     log(f"staging consistent online vCluster key-value snapshot inside {POD_NAME} -> {STAGING_PATH}")
-    exec_in_control_plane(["sh", "-c", shell_cmd])
+    rc = exec_in_control_plane(["sh", "-c", shell_cmd])
+    if rc:
+        reason = {75: "stage-lock-busy", 143: "stage-timeout"}.get(rc, "stage-failed")
+        raise SnapshotFailure(reason, f"staging inside {POD_NAME} exited {rc}")
+
+
+def micro_now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def lease_expired(lease):
+    spec = lease.get("spec") or {}
+    renewed = parse_rfc3339(spec.get("renewTime") or spec.get("acquireTime") or "")
+    duration = int(spec.get("leaseDurationSeconds") or 0)
+    return renewed is None or (datetime.now(timezone.utc) - renewed).total_seconds() > duration
+
+
+def acquire_lock():
+    """Takes the Stream's one Lease that serialises scheduled snapshots, PreSync snapshots and restores."""
+    deadline = time.monotonic() + LOCK_WAIT
+    while True:
+        now = micro_now()
+        spec = {"holderIdentity": HOLDER, "leaseDurationSeconds": LOCK_SECONDS, "acquireTime": now, "renewTime": now}
+        body = {
+            "apiVersion": "coordination.k8s.io/v1",
+            "kind": "Lease",
+            "metadata": {"name": LOCK_NAME, "namespace": NS, "labels": {"app.kubernetes.io/instance": RELEASE}},
+            "spec": spec,
+        }
+        code, lease = k8s_request("POST", LEASE_PATH, body=body, allow=(409,))
+        if code != 409:
+            log(f"holding Lease {LOCK_NAME} as {HOLDER}")
+            return lease
+        code, current = k8s_request("GET", f"{LEASE_PATH}/{LOCK_NAME}", allow_404=True)
+        holder = ((current or {}).get("spec") or {}).get("holderIdentity", "")
+        if code != 404 and lease_expired(current):
+            current["spec"] = spec
+            code, lease = k8s_request("PUT", f"{LEASE_PATH}/{LOCK_NAME}", body=current, allow=(409,))
+            if code != 409:
+                log(f"took over the expired Lease {LOCK_NAME} from {holder!r}")
+                return lease
+        if time.monotonic() >= deadline:
+            raise SnapshotFailure("lock-busy", f"Lease {LOCK_NAME} still held by {holder!r} after {LOCK_WAIT:.0f}s")
+        log(f"waiting for Lease {LOCK_NAME} held by {holder!r}")
+        time.sleep(POLL_INTERVAL)
+
+
+def release_lock(lease):
+    meta = (lease or {}).get("metadata") or {}
+    body = {"preconditions": {"uid": meta.get("uid"), "resourceVersion": meta.get("resourceVersion")}}
+    try:
+        code, _ = k8s_request("DELETE", f"{LEASE_PATH}/{LOCK_NAME}", body=body, allow=(404, 409))
+        if code == 409:
+            log(f"warning: Lease {LOCK_NAME} changed hands before release")
+    except Exception as exc:
+        log(f"warning: could not release Lease {LOCK_NAME}: {exc}")
 
 
 def list_managed_snapshots():
@@ -336,29 +431,6 @@ def list_managed_snapshots():
         f"/apis/snapshot.storage.k8s.io/v1/namespaces/{NS}/volumesnapshots?labelSelector={selector}",
     )
     return obj.get("items") or []
-
-
-def wait_for_scheduled_jobs():
-    selector = urllib.parse.quote(
-        f"app.kubernetes.io/name=control-plane-snapshot,app.kubernetes.io/component=scheduled-snapshot,app.kubernetes.io/instance={RELEASE}",
-        safe="",
-    )
-    deadline = time.monotonic() + WAIT_TIMEOUT
-    while True:
-        _, obj = k8s_request("GET", f"/apis/batch/v1/namespaces/{NS}/jobs?labelSelector={selector}")
-        active = []
-        for job in obj.get("items") or []:
-            status = job.get("status") or {}
-            conds = {c.get("type"): c.get("status") for c in (status.get("conditions") or [])}
-            done = conds.get("Complete") == "True" or conds.get("Failed") == "True"
-            if int(status.get("active") or 0) > 0 or not done:
-                active.append(job.get("metadata", {}).get("name", "unknown"))
-        if not active:
-            return
-        if time.monotonic() >= deadline:
-            raise RuntimeError(f"timed out waiting for active scheduled snapshot jobs: {active}")
-        log(f"waiting for active scheduled snapshot job(s): {active}")
-        time.sleep(POLL_INTERVAL)
 
 
 def pod_is_ready(pod):
@@ -382,7 +454,7 @@ def delete_snapshot_best_effort(snap_name):
         log(f"warning: failed to clean up VolumeSnapshot {snap_name}: {exc}")
 
 
-def create_and_wait_snapshot(snap_mode, sts_generation):
+def create_and_wait_snapshot(snap_mode, sts_generation, pvc_uid):
     ts = time.strftime("%Y%m%d%H%M%S", time.gmtime())
     suffix = secrets.token_hex(3)
     # Bounded to <= 62 chars even for 35-char Stream names (38 + 1 + 1 + 1 + 14 + 1 + 6 = 62).
@@ -391,6 +463,7 @@ def create_and_wait_snapshot(snap_mode, sts_generation):
         f"{PREFIX}/snapshot-mode": snap_mode,
         f"{PREFIX}/snapshot-trigger": MODE,
         f"{PREFIX}/sts-generation": str(sts_generation),
+        f"{PREFIX}/pvc-uid": pvc_uid,
         f"{PREFIX}/target-vcluster-image": TARGET_VC_IMG,
         f"{PREFIX}/target-kubernetes-version": TARGET_K8S_VER,
     }
@@ -438,12 +511,14 @@ def create_and_wait_snapshot(snap_mode, sts_generation):
                     log(f"transient CSI error on {snap_name} (grace={ERROR_GRACE}s): {err_obj}")
                 last_error = err_obj
                 if now - first_error_at >= ERROR_GRACE:
-                    raise RuntimeError(f"VolumeSnapshot {snap_name} failed after {ERROR_GRACE}s grace: {last_error}")
+                    raise SnapshotFailure("snapshot-failed", f"VolumeSnapshot {snap_name} failed after {ERROR_GRACE}s grace: {last_error}")
             else:
                 first_error_at = None
                 last_error = None
             if now >= deadline:
-                raise RuntimeError(f"timed out waiting for VolumeSnapshot {snap_name} readyToUse=true (last_error={last_error})")
+                raise SnapshotFailure(
+                    "snapshot-timeout", f"timed out waiting for VolumeSnapshot {snap_name} readyToUse=true (last_error={last_error})"
+                )
             time.sleep(POLL_INTERVAL)
     except Exception:
         delete_snapshot_best_effort(snap_name)
@@ -489,11 +564,41 @@ def images_match(sts):
     return containers.get("syncer") == TARGET_VC_IMG and init_containers.get("kubernetes") == TARGET_K8S_IMG
 
 
+def get_statefulset():
+    return k8s_request("GET", f"/apis/apps/v1/namespaces/{NS}/statefulsets/{RELEASE}", allow_404=True)
+
+
 def main():
-    code, sts = k8s_request("GET", f"/apis/apps/v1/namespaces/{NS}/statefulsets/{RELEASE}", allow_404=True)
+    code, sts = get_statefulset()
     if code == 404:
         log(f"StatefulSet {RELEASE} does not exist yet (initial install); skipping snapshot")
         return 0
+    if MODE == "presync":
+        if images_match(sts):
+            log("control-plane images unchanged; skipping PreSync snapshot")
+            return 0
+        log("control-plane image change detected; preparing pre-upgrade snapshot")
+    elif MODE != "scheduled":
+        raise RuntimeError(f"unsupported MODE={MODE!r}")
+    lease = acquire_lock()
+    try:
+        return snapshot_under_lock()
+    finally:
+        release_lock(lease)
+
+
+def snapshot_under_lock():
+    # Read everything again under the Lease: a restore or another snapshot may have changed it while we waited.
+    code, sts = get_statefulset()
+    if code == 404:
+        log(f"StatefulSet {RELEASE} is gone; skipping snapshot")
+        return 0
+    sts_meta = sts.get("metadata") or {}
+    sts_spec = sts.get("spec") or {}
+    sts_status = sts.get("status") or {}
+    generation = int(sts_meta.get("generation") or 0)
+    observed = int(sts_status.get("observedGeneration") or 0)
+    replicas = 1 if sts_spec.get("replicas") is None else int(sts_spec.get("replicas"))
 
     pvc_code, pvc = k8s_request("GET", f"/api/v1/namespaces/{NS}/persistentvolumeclaims/{PVC_NAME}", allow_404=True)
     if pvc_code == 404:
@@ -502,21 +607,10 @@ def main():
     pvc_phase = (pvc.get("status") or {}).get("phase")
     if pvc_phase != "Bound":
         raise RuntimeError(f"PVC {PVC_NAME} is in phase {pvc_phase!r}, expected 'Bound'")
+    # A restore always replaces the claim, so its uid tells a restored volume from the one a snapshot was taken of.
+    pvc_uid = str((pvc.get("metadata") or {}).get("uid") or "")
 
-    sts_meta = sts.get("metadata") or {}
-    sts_spec = sts.get("spec") or {}
-    sts_status = sts.get("status") or {}
-    generation = int(sts_meta.get("generation") or 0)
-    observed = int(sts_status.get("observedGeneration") or 0)
-    replicas = 1 if sts_spec.get("replicas") is None else int(sts_spec.get("replicas"))
-
-    if MODE == "presync":
-        if images_match(sts):
-            log("control-plane images unchanged; skipping PreSync snapshot")
-            return 0
-        log("control-plane image change detected; preparing pre-upgrade snapshot")
-        wait_for_scheduled_jobs()
-    elif MODE == "scheduled":
+    if MODE == "scheduled":
         existing = list_managed_snapshots()
         if LIFECYCLE == "sleeping" or replicas == 0:
             for snap in existing:
@@ -525,10 +619,12 @@ def main():
                     (snap.get("status") or {}).get("readyToUse") is True
                     and ann.get(f"{PREFIX}/snapshot-mode") == "stopped-volume"
                     and ann.get(f"{PREFIX}/sts-generation") == str(generation)
+                    and pvc_uid
+                    and ann.get(f"{PREFIX}/pvc-uid") == pvc_uid
                 ):
                     log(
                         f"sleeping Stream unchanged since stopped-volume snapshot "
-                        f"{snap['metadata']['name']} (generation={generation}); skipping"
+                        f"{snap['metadata']['name']} (generation={generation}, pvc={pvc_uid}); skipping"
                     )
                     return 0
         elif USE_INTERVAL_GATE:
@@ -545,8 +641,6 @@ def main():
             if newest_ready is not None and (now_utc - newest_ready).total_seconds() < min_interval:
                 log(f"newest ready snapshot is younger than everyHours={EVERY_HOURS}h; skipping hourly tick")
                 return 0
-    else:
-        raise RuntimeError(f"unsupported MODE={MODE!r}")
 
     if replicas == 0:
         if observed != generation:
@@ -556,23 +650,35 @@ def main():
         pod_code, _ = k8s_request("GET", f"/api/v1/namespaces/{NS}/pods/{POD_NAME}", allow_404=True)
         if pod_code != 404:
             raise RuntimeError(f"Pod {POD_NAME} still exists while replicas=0; refusing dirty stopped-volume snapshot")
-        snap_name = create_and_wait_snapshot("stopped-volume", generation)
+        snap_name = create_and_wait_snapshot("stopped-volume", generation, pvc_uid)
     else:
         pod_code, pod = k8s_request("GET", f"/api/v1/namespaces/{NS}/pods/{POD_NAME}", allow_404=True)
         if pod_code == 404 or not pod_is_ready(pod):
             raise RuntimeError(f"Pod {POD_NAME} is not Running/Ready while replicas={replicas}; aborting snapshot")
         stage_online_vcluster_snapshot()
-        snap_name = create_and_wait_snapshot("online-vcluster-kv", generation)
+        snap_name = create_and_wait_snapshot("online-vcluster-kv", generation, pvc_uid)
 
     prune_old_snapshots(snap_name)
     return 0
 
 
+def _terminate(signum, _frame):
+    raise SnapshotFailure("terminated", f"received signal {signum}")
+
+
 if __name__ == "__main__":
+    # SIGTERM (activeDeadlineSeconds, eviction) unwinds like a failure: the unready snapshot and the Lease are released.
+    signal.signal(signal.SIGTERM, _terminate)
     try:
         raise SystemExit(main())
     except Exception as exc:
-        log(f"ERROR: {exc}")
+        reason = getattr(exc, "reason", "error")
+        log(f"ERROR[{reason}]: {exc}")
+        try:
+            with open(TERMINATION_LOG, "w", encoding="utf-8") as fh:
+                fh.write(f"{reason}: {exc}"[:1024])
+        except OSError:
+            pass
         raise SystemExit(1)
 ` -}}
 ---
@@ -621,6 +727,15 @@ rules:
   - apiGroups: ["snapshot.storage.k8s.io"]
     resources: ["volumesnapshots"]
     verbs: ["get", "list", "create", "delete"]
+  # One Lease serialises scheduled snapshots, PreSync snapshots and restores (SPEC.md section 10.1);
+  # Kubernetes cannot scope `create` by name, the other verbs are scoped to that Lease.
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["create"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    resourceNames: [{{ $lockName | quote }}]
+    verbs: ["get", "update", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -667,8 +782,7 @@ spec:
         app.kubernetes.io/component: scheduled-snapshot
     spec:
       backoffLimit: 1
-      # activeDeadlineSeconds (Vorschlag: 1200s) exceeds WAIT_TIMEOUT_SECONDS (900s) so cleanup finishes cleanly.
-      activeDeadlineSeconds: 1200
+      activeDeadlineSeconds: {{ $activeDeadline }}
       template:
         metadata:
           labels:
@@ -732,9 +846,17 @@ spec:
                   value: {{ $k8sImage | quote }}
                 - name: TARGET_KUBERNETES_VERSION
                   value: {{ $k8sVersion | quote }}
+                - name: LOCK_NAME
+                  value: {{ $lockName | quote }}
+                - name: LOCK_SECONDS
+                  value: {{ $lockSeconds | quote }}
+                - name: LOCK_WAIT_SECONDS
+                  value: {{ $lockWait | quote }}
+                - name: STAGE_TIMEOUT_SECONDS
+                  value: {{ $stageTimeout | quote }}
                 # Snapshot readiness wait timeout and transient CSI error grace window (Vorschlag).
                 - name: WAIT_TIMEOUT_SECONDS
-                  value: "900"
+                  value: {{ $waitTimeout | quote }}
                 - name: ERROR_GRACE_SECONDS
                   value: "60"
                 - name: STALE_UNREADY_SECONDS
@@ -808,10 +930,6 @@ rules:
     resources: ["persistentvolumeclaims"]
     resourceNames: [{{ $pvcName | quote }}]
     verbs: ["get"]
-  # List namespace Jobs so PreSync waits for any active scheduled snapshot Job (SPEC.md sections 5.1, 5.6, 10.3).
-  - apiGroups: ["batch"]
-    resources: ["jobs"]
-    verbs: ["list"]
   # Scoped solely to vc-<name>-0 for readiness check and online `/vcluster snapshot` staging (U16, section 5.6).
   - apiGroups: [""]
     resources: ["pods"]
@@ -825,6 +943,15 @@ rules:
   - apiGroups: ["snapshot.storage.k8s.io"]
     resources: ["volumesnapshots"]
     verbs: ["get", "list", "create", "delete"]
+  # One Lease serialises scheduled snapshots, PreSync snapshots and restores (SPEC.md section 10.1);
+  # Kubernetes cannot scope `create` by name, the other verbs are scoped to that Lease.
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["create"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    resourceNames: [{{ $lockName | quote }}]
+    verbs: ["get", "update", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -865,8 +992,7 @@ metadata:
     app.kubernetes.io/component: presync-snapshot
 spec:
   backoffLimit: 0
-  # activeDeadlineSeconds (Vorschlag: 1200s) exceeds WAIT_TIMEOUT_SECONDS (900s) so cleanup finishes cleanly.
-  activeDeadlineSeconds: 1200
+  activeDeadlineSeconds: {{ $activeDeadline }}
   template:
     metadata:
       labels:
@@ -930,9 +1056,17 @@ spec:
               value: {{ $k8sImage | quote }}
             - name: TARGET_KUBERNETES_VERSION
               value: {{ $k8sVersion | quote }}
+            - name: LOCK_NAME
+              value: {{ $lockName | quote }}
+            - name: LOCK_SECONDS
+              value: {{ $lockSeconds | quote }}
+            - name: LOCK_WAIT_SECONDS
+              value: {{ $lockWait | quote }}
+            - name: STAGE_TIMEOUT_SECONDS
+              value: {{ $stageTimeout | quote }}
             # Snapshot readiness wait timeout and transient CSI error grace window (Vorschlag).
             - name: WAIT_TIMEOUT_SECONDS
-              value: "900"
+              value: {{ $waitTimeout | quote }}
             - name: ERROR_GRACE_SECONDS
               value: "60"
             - name: STALE_UNREADY_SECONDS
