@@ -331,16 +331,17 @@ mod proofs {
         assert!(validate_virtual_scope(&role_ref.kind, &role_ref.name).is_ok());
     }
 
-    /// Proves directly on production `is_synced_workload_pod` and `is_active_control_plane_pod`:
+    /// Proves directly on production `is_synced_workload_pod` and `is_active_control_plane_pod`
+    /// for unlabeled host Pods (`labels: None`, avoiding `BTreeMap` symex blowup; labeled Pods and
+    /// predicate mutual exclusion are verified exhaustively in `tests/safety_invariants.rs`):
     /// - Any Pod lacking `vcluster.loft.sh/managed-by` is NEVER classified as a synced workload
     ///   pod across all namespace (`None`, matching, foreign), name, and phase combinations (`U3`).
     /// - Control-plane pod detection matches `vc-a-<ordinal>` in matching/`None` namespace iff the
     ///   pod phase is non-terminal (`None`/`Pending`/`Running`), and NEVER matches foreign
     ///   namespaces, foreign releases, or terminal `Succeeded`/`Failed` pods.
-    /// - `is_synced_workload_pod` and `is_active_control_plane_pod` are mutually exclusive.
     #[kani::proof]
     #[kani::unwind(14)]
-    fn verify_ws7_pod_cleanup_predicates_and_disjointness() {
+    fn verify_ws7_unlabeled_pod_cleanup_predicates() {
         let Ok(stream) = StreamName::parse("a") else {
             kani::assert(false, "`a` is a valid StreamName");
             return;
@@ -386,16 +387,11 @@ mod proofs {
             ..Pod::default()
         };
 
-        let is_synced = is_synced_workload_pod(&stream, &pod);
-        let is_active_cp = is_active_control_plane_pod(&stream, &pod);
-
         // Unlabeled pods are NEVER selected for synced-pod deletion (`U3`).
-        assert!(!is_synced);
-
-        // Mutual exclusion holds unconditionally.
-        assert!(!(is_synced && is_active_cp));
+        assert!(!is_synced_workload_pod(&stream, &pod));
 
         // Exact characterization of production `is_active_control_plane_pod` for unlabeled pods:
+        let is_active_cp = is_active_control_plane_pod(&stream, &pod);
         let ns_in_scope = ns_idx == 0 || ns_idx == 1;
         let cp_name = name_idx == 2;
         let non_terminal = phase_idx <= 2;
@@ -510,9 +506,9 @@ mod proofs {
     // WS8c: Production Metering Bounds, Parsers & Zero-Eviction Backfill Proofs
     // =======================================================================
 
-    /// Proves exact UTC calendar validation (including leap-year month lengths) and 3600s interval
-    /// invariants directly on production `UtcHourBucket::new`, `start_unix_secs`, `end_unix_secs`,
-    /// and `is_leap_year` over ALL `(year, month, day, hour)` combinations (`WS8c`).
+    /// Proves exact Gregorian leap-year & UTC calendar validation and 3600s interval invariants
+    /// directly on production `is_leap_year`, `UtcHourBucket::new`, `start_unix_secs`, and
+    /// `end_unix_secs` over ALL `(year, month, day, hour)` combinations (`WS8c`).
     #[kani::proof]
     #[kani::unwind(4)]
     fn verify_ws8c_utc_hour_bucket_bounds() {
@@ -521,11 +517,16 @@ mod proofs {
         let day: u8 = kani::any();
         let hour: u8 = kani::any();
 
+        // Independent inline Gregorian leap-year rule (non-circular check of production `is_leap_year`).
+        let expected_leap =
+            (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+        assert!(is_leap_year(year) == expected_leap);
+
         let expected_max_day = match month {
             1 | 3 | 5 | 7 | 8 | 10 | 12 => 31_u8,
             4 | 6 | 9 | 11 => 30_u8,
             2 => {
-                if is_leap_year(year) {
+                if expected_leap {
                     29_u8
                 } else {
                     28_u8

@@ -1712,13 +1712,16 @@ async fn ws8c_bounded_backfill_never_drops_unacknowledged_buckets_within_capacit
 
     // 1. Lock-step bisimulation between production `PendingBucketBuffer` and the exact Kani-verified
     //    `kani_model::BoundedBackfillModel` across capacities 1..=16, shuffled insertion orders,
-    //    outage retries, stage upgrades/downgrade attempts, and overflow eviction.
+    //    outage retries (`None` and `Some(Ready)` stage upgrades), downgrade resistance,
+    //    older-than-oldest arrival rejection, and newer-bucket overflow eviction.
     for cap in 1_usize..=16 {
         let mut buf = PendingBucketBuffer::new(cap).unwrap();
         let mut model = kani_model::BoundedBackfillModel::<16>::new(cap);
         assert_eq!(buf.is_empty(), model.is_empty());
 
-        let mut pairs: Vec<(u16, PendingBucketKey)> = (0..cap)
+        // Use hours `1..=cap` so hour `0` is strictly older than every buffered key and hour
+        // `cap + 1` (<= 17) is strictly newer than every buffered key.
+        let mut pairs: Vec<(u16, PendingBucketKey)> = (1..=cap)
             .map(|h| {
                 let bucket = UtcHourBucket::new(2026, 11, 24, u8::try_from(h).unwrap()).unwrap();
                 (
@@ -1768,7 +1771,8 @@ async fn ws8c_bounded_backfill_never_drops_unacknowledged_buckets_within_capacit
             assert_eq!(model.stage_of(*hour_id), Some(0));
         }
 
-        // Advance one entry to `Ready` (2) and prove re-upserting `AwaitingMetrics` (0) never downgrades it.
+        // Advance one entry to `Ready` (2) via `record_deferred_attempt(..., Some(Ready))` and
+        // prove both `upsert(..., Ready)` and `upsert(..., AwaitingMetrics)` preserve stage & zero eviction.
         let (sample_id, sample_key) = &pairs[0];
         let ready_req = UsageAppendRequest::new(
             "fac-buf",
@@ -1780,6 +1784,16 @@ async fn ws8c_bounded_backfill_never_drops_unacknowledged_buckets_within_capacit
             }],
         )
         .unwrap();
+        buf.record_deferred_attempt(sample_key, Some(PendingPayload::Ready(ready_req.clone())));
+        model.record_deferred_attempt(*sample_id, Some(2));
+        assert_eq!(buf.get(sample_key).unwrap().attempts, 2);
+        assert_eq!(model.attempts_of(*sample_id), Some(2));
+        assert_eq!(
+            buf.get(sample_key).unwrap().payload,
+            PendingPayload::Ready(ready_req.clone())
+        );
+        assert_eq!(model.stage_of(*sample_id), Some(2));
+
         let adv = buf.upsert(sample_key.clone(), PendingPayload::Ready(ready_req.clone()));
         let (m_adv_ins, m_adv_evict) = model.upsert(*sample_id, 2);
         assert_eq!(adv.inserted_new, m_adv_ins);
@@ -1802,9 +1816,38 @@ async fn ws8c_bounded_backfill_never_drops_unacknowledged_buckets_within_capacit
         );
         assert_eq!(model.stage_of(*sample_id), Some(2));
 
-        // Inserting one more newer bucket beyond `cap` stays strictly bounded at `cap` in both.
-        let extra_id = u16::try_from(cap).unwrap();
-        let extra_bucket = UtcHourBucket::new(2026, 11, 24, u8::try_from(cap).unwrap()).unwrap();
+        // Incoming bucket strictly older than oldest buffered key (hour 0 < hour 1) is rejected on
+        // arrival without disturbing any newer buffered entry (`buffer.rs` older-than-oldest path).
+        let older_bucket = UtcHourBucket::new(2026, 11, 24, 0).unwrap();
+        let older_key = PendingBucketKey::new(older_bucket, stream.clone());
+        let older_out = buf.upsert(
+            older_key.clone(),
+            PendingPayload::AwaitingMetrics {
+                target: target.clone(),
+            },
+        );
+        let (m_old_ins, m_old_evict) = model.upsert(0, 0);
+        assert_eq!(older_out.inserted_new, m_old_ins);
+        assert!(!older_out.inserted_new);
+        assert_eq!(
+            older_out
+                .evicted
+                .as_ref()
+                .map(|e| u16::from(e.bucket.hour())),
+            m_old_evict
+        );
+        assert_eq!(m_old_evict, Some(0));
+        assert!(buf.get(&older_key).is_none());
+        assert_eq!(buf.len(), model.len());
+        assert_eq!(buf.len(), cap);
+        assert_eq!(buf.evicted_total(), model.evicted_total());
+        assert_eq!(buf.evicted_total(), 1);
+
+        // Inserting one newer bucket beyond `cap` (hour `cap + 1`) evicts oldest buffered key
+        // (hour 1) while staying strictly bounded at `cap` in both.
+        let extra_id = u16::try_from(cap + 1).unwrap();
+        let extra_bucket =
+            UtcHourBucket::new(2026, 11, 24, u8::try_from(cap + 1).unwrap()).unwrap();
         let extra_key = PendingBucketKey::new(extra_bucket, stream.clone());
         let overflow = buf.upsert(
             extra_key,
@@ -1814,7 +1857,7 @@ async fn ws8c_bounded_backfill_never_drops_unacknowledged_buckets_within_capacit
         );
         let (m_ov_ins, m_ov_evict) = model.upsert(extra_id, 0);
         assert_eq!(overflow.inserted_new, m_ov_ins);
-        assert_eq!(overflow.evicted.is_some(), m_ov_evict.is_some());
+        assert!(overflow.inserted_new);
         assert_eq!(
             overflow
                 .evicted
@@ -1822,10 +1865,11 @@ async fn ws8c_bounded_backfill_never_drops_unacknowledged_buckets_within_capacit
                 .map(|e| u16::from(e.bucket.hour())),
             m_ov_evict
         );
+        assert_eq!(m_ov_evict, Some(1));
         assert_eq!(buf.len(), model.len());
         assert_eq!(buf.len(), cap);
         assert_eq!(buf.evicted_total(), model.evicted_total());
-        assert_eq!(buf.evicted_total(), 1);
+        assert_eq!(buf.evicted_total(), 2);
     }
 
     // 2. End-to-end startup backfill: 12 Streams * 24 hours = 288 buckets on buffer cap 16 -> 0 evictions.

@@ -6,6 +6,9 @@
 //! dependencies so declaration parsing and validation remain deterministic and offline-testable.
 
 #![forbid(unsafe_code)]
+// shortcut: crate-wide `unexpected_cfgs` allow because rustc rejects item-level `#[allow]` on a
+// `#[cfg(kani)]` item itself and `Cargo.toml` is frozen; replace with `[lints.rust] check-cfg = ['cfg(kani)']`
+// in `controller/Cargo.toml` once Cargo manifest edits are in scope.
 #![allow(
     unexpected_cfgs,
     reason = "Kani verification harnesses are gated behind #[cfg(kani)] without editing Cargo.toml"

@@ -241,8 +241,10 @@ mod proofs {
         }
     }
 
-    /// Proves exact bi-directional acceptance AND rejection (including non-ASCII UTF-8 inputs)
-    /// directly on production `validate_dns_label` and `validate_rfc1035_label` (`WS4b`).
+    /// Proves exact `Result<(), DnsLabelReason>` equivalence (both positive acceptance and exact
+    /// error variant precedence) directly on production `validate_dns_label` and
+    /// `validate_rfc1035_label` over ALL 0..=4-byte ASCII inputs (`ch < 0x80`), plus explicit
+    /// representative multi-byte UTF-8 non-ASCII cases (`WS4b`).
     #[kani::proof]
     #[kani::unwind(10)]
     fn verify_ws4b_dns_label_validators_exact_spec() {
@@ -268,24 +270,28 @@ mod proofs {
             let r1123 = validate_dns_label(s, max_len);
             let r1035 = validate_rfc1035_label(s, max_len);
 
-            if len == 0 {
-                assert!(r1123 == Err(DnsLabelReason::Empty));
-                assert!(r1035 == Err(DnsLabelReason::Empty));
+            let expected_1123 = if len == 0 {
+                Err(DnsLabelReason::Empty)
             } else if len > max_len {
-                assert!(r1123 == Err(DnsLabelReason::TooLong { max: max_len }));
-                assert!(r1035 == Err(DnsLabelReason::TooLong { max: max_len }));
+                Err(DnsLabelReason::TooLong { max: max_len })
+            } else if !all_allowed_chars {
+                Err(DnsLabelReason::InvalidCharacter)
+            } else if raw[0] == b'-' || raw[len - 1] == b'-' {
+                Err(DnsLabelReason::InvalidBoundary)
             } else {
-                let valid_edges = raw[0] != b'-' && raw[len - 1] != b'-';
-                let expected_1123 = all_allowed_chars && valid_edges;
-                let expected_1035 = expected_1123 && raw[0].is_ascii_lowercase();
+                Ok(())
+            };
+            let expected_1035 = match expected_1123 {
+                Err(reason) => Err(reason),
+                Ok(()) if raw[0].is_ascii_lowercase() => Ok(()),
+                Ok(()) => Err(DnsLabelReason::InvalidLeadingLetter),
+            };
 
-                // Bi-directional equivalence proves BOTH positive acceptance and negative rejection.
-                assert!(r1123.is_ok() == expected_1123);
-                assert!(r1035.is_ok() == expected_1035);
-            }
+            assert!(r1123 == expected_1123);
+            assert!(r1035 == expected_1035);
         }
 
-        // Non-ASCII UTF-8 inputs are ALWAYS rejected by both production validators.
+        // Representative multi-byte UTF-8 non-ASCII strings (all <= 4 bytes) fail with InvalidCharacter.
         let non_ascii_idx: u8 = kani::any();
         kani::assume(non_ascii_idx < 3);
         let non_ascii = match non_ascii_idx {
@@ -293,7 +299,7 @@ mod proofs {
             1 => "aä",
             _ => "éa",
         };
-        assert!(validate_dns_label(non_ascii, 4).is_err());
-        assert!(validate_rfc1035_label(non_ascii, 4).is_err());
+        assert!(validate_dns_label(non_ascii, 4) == Err(DnsLabelReason::InvalidCharacter));
+        assert!(validate_rfc1035_label(non_ascii, 4) == Err(DnsLabelReason::InvalidCharacter));
     }
 }
