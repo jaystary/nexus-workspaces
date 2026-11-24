@@ -489,6 +489,13 @@ def audit_host_appproject(
         {"server": IN_CLUSTER_SERVER, "namespace": "stream-*"},
         {"server": IN_CLUSTER_SERVER, "namespace": expected_ns},
     ]
+    core_cfg = installation.get("core")
+    if isinstance(core_cfg, dict):
+        gw_cfg = core_cfg.get("gateway")
+        if isinstance(gw_cfg, dict) and isinstance(gw_cfg.get("service"), str) and "/" in gw_cfg["service"]:
+            gw_ns = gw_cfg["service"].split("/", 1)[0]
+            if gw_ns != expected_ns:
+                expected_dests.append({"server": IN_CLUSTER_SERVER, "namespace": gw_ns})
     if not isinstance(destinations, list) or not destinations:
         violations.append("W19_DESTINATIONS_EMPTY: spec.destinations must be non-empty")
     else:
@@ -774,7 +781,6 @@ def _canonicalize_for_w7(text: str, installation: dict[str, Any]) -> str:
     replacements: list[tuple[str, str]] = [
         (installation["git"]["declarationRepo"], "<DECL_REPO>"),
         (installation["delivery"]["namespace"], "<DELIVERY_NS>"),
-        (installation["core"]["telemetry"]["service"].split("/", 1)[0], "<TELEMETRY_NS>"),
         (installation["controller"]["namespace"], "<CTRL_NS>"),
         (installation["controller"]["serviceAccount"], "<CTRL_SA>"),
         (installation["labelPrefix"], "<LABEL_PREFIX>"),
@@ -784,6 +790,10 @@ def _canonicalize_for_w7(text: str, installation: dict[str, Any]) -> str:
         (CNI_KIND_TO_GROUP[installation["host"]["cniPolicyKind"]], "<CNI_GROUP>"),
         (json.dumps(installation["runtimes"]["sandboxed"]), '"<RT_SANDBOXED>"'),
     ]
+    core_cfg = installation.get("core")
+    if isinstance(core_cfg, dict):
+        replacements.append((core_cfg["telemetry"]["service"].split("/", 1)[0], "<TELEMETRY_NS>"))
+        replacements.append((core_cfg["gateway"]["service"].split("/", 1)[0], "<GATEWAY_NS>"))
     for idx, rt in enumerate(installation["runtimes"]["allowed"]):
         if rt != installation["runtimes"]["sandboxed"]:
             replacements.append((json.dumps(rt), f'"<RT_ALLOWED_{idx}>"'))
@@ -993,6 +1003,10 @@ class InstallationArgoCDChartTests(unittest.TestCase):
                 # hostProject allowedNamespaceKinds admitted in namespaceResourceWhitelist
                 rendered_ns_kinds = {e["kind"] for e in appproj["spec"]["namespaceResourceWhitelist"]}
                 self.assertTrue(set(contract["hostProject"]["allowedNamespaceKinds"]).issubset(rendered_ns_kinds))
+
+                # hostProject allowedNamespacePatterns exact match (stream-*, delivery.namespace, core.gateway namespace)
+                rendered_dest_patterns = [d["namespace"] for d in appproj["spec"]["destinations"]]
+                self.assertEqual(rendered_dest_patterns, contract["hostProject"]["allowedNamespacePatterns"])
 
                 # generator files & distinct prefixes match delivery contract
                 gen = contract["generator"]
@@ -1747,6 +1761,106 @@ class InstallationArgoCDChartTests(unittest.TestCase):
                         }
                     ],
                 )
+
+    def test_host_appproject_gateway_destination_kernel_standalone_and_dedup(self) -> None:
+        # Kernel-integrated fixtures admit core.gateway.service namespace cleanly.
+        for label, manifests, inst_doc, expected_gw_ns in (
+            ("nordwerk", self.nordwerk_manifests, self.nordwerk_doc, "edge-gw"),
+            ("suedlicht", self.suedlicht_manifests, self.suedlicht_doc, "egress-hub"),
+            ("zentrale-swap", self.swap_manifests, self.swap_doc, "edge-gw"),
+        ):
+            with self.subTest(fixture=label):
+                appproj = extract_manifest_by_kind(manifests, "AppProject")
+                self.assertEqual(list(self.appproject_validator.iter_errors(appproj)), [])
+                self.assertEqual(audit_host_appproject(appproj, inst_doc["installation"]), [])
+                self.assertEqual(
+                    appproj["spec"]["destinations"],
+                    [
+                        {"server": IN_CLUSTER_SERVER, "namespace": "stream-*"},
+                        {"server": IN_CLUSTER_SERVER, "namespace": inst_doc["installation"]["delivery"]["namespace"]},
+                        {"server": IN_CLUSTER_SERVER, "namespace": expected_gw_ns},
+                    ],
+                )
+
+        # Standalone mode (installation.core omitted) stays completely free of any core/gateway namespace.
+        sa_inst_path = FIXTURES_DIR / "standalone" / "installation.yaml"
+        sa_inst_doc = yaml.safe_load(sa_inst_path.read_text(encoding="utf-8"))
+        sa_manifests = render_chart(sa_inst_path, release_name="sa-dest-check")
+        sa_appproj = extract_manifest_by_kind(sa_manifests, "AppProject")
+        self.assertEqual(list(self.appproject_validator.iter_errors(sa_appproj)), [])
+        self.assertEqual(audit_host_appproject(sa_appproj, sa_inst_doc["installation"]), [])
+        self.assertEqual(
+            sa_appproj["spec"]["destinations"],
+            [
+                {"server": IN_CLUSTER_SERVER, "namespace": "stream-*"},
+                {"server": IN_CLUSTER_SERVER, "namespace": sa_inst_doc["installation"]["delivery"]["namespace"]},
+            ],
+        )
+
+        # Deduplication: when core.gateway.service shares delivery.namespace, emit no duplicate destination.
+        same_ns_doc = copy.deepcopy(self.nordwerk_doc)
+        del_ns = same_ns_doc["installation"]["delivery"]["namespace"]
+        same_ns_doc["installation"]["core"]["gateway"]["service"] = f"{del_ns}/model-gateway"
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False, encoding="utf-8") as handle:
+            yaml.safe_dump(same_ns_doc, handle, sort_keys=False)
+            tmp_path = Path(handle.name)
+        try:
+            dedup_docs = render_chart(tmp_path, release_name="gw-dedup")
+        finally:
+            tmp_path.unlink(missing_ok=True)
+        dedup_appproj = extract_manifest_by_kind(dedup_docs, "AppProject")
+        self.assertEqual(list(self.appproject_validator.iter_errors(dedup_appproj)), [])
+        self.assertEqual(audit_host_appproject(dedup_appproj, same_ns_doc["installation"]), [])
+        self.assertEqual(
+            dedup_appproj["spec"]["destinations"],
+            [
+                {"server": IN_CLUSTER_SERVER, "namespace": "stream-*"},
+                {"server": IN_CLUSTER_SERVER, "namespace": del_ns},
+            ],
+        )
+
+    def test_host_appproject_gateway_destination_negative_and_planted_faults(self) -> None:
+        # 1. Dropping core.gateway namespace from kernel-integrated AppProject fails W19 audit.
+        with self.subTest(fault="missing gateway destination in kernel-integrated AppProject"):
+            mutated = copy.deepcopy(extract_manifest_by_kind(self.nordwerk_manifests, "AppProject"))
+            mutated["spec"]["destinations"] = [
+                d for d in mutated["spec"]["destinations"] if d["namespace"] != "edge-gw"
+            ]
+            violations = audit_host_appproject(mutated, self.nordwerk_doc["installation"])
+            self.assertTrue(any(v.startswith("W19_DESTINATIONS_MISMATCH:") for v in violations))
+
+        # 2. Injecting spurious core/gateway namespace into standalone AppProject fails W19 audit.
+        with self.subTest(fault="spurious gateway destination in standalone AppProject"):
+            sa_inst_path = FIXTURES_DIR / "standalone" / "installation.yaml"
+            sa_inst_doc = yaml.safe_load(sa_inst_path.read_text(encoding="utf-8"))
+            sa_manifests = render_chart(sa_inst_path, release_name="sa-neg-check")
+            mutated = copy.deepcopy(extract_manifest_by_kind(sa_manifests, "AppProject"))
+            mutated["spec"]["destinations"].append({"server": IN_CLUSTER_SERVER, "namespace": "rogue-gw"})
+            violations = audit_host_appproject(mutated, sa_inst_doc["installation"])
+            self.assertTrue(any(v.startswith("W19_DESTINATIONS_MISMATCH:") for v in violations))
+
+        # 3. Invalid core.gateway.service coordinate or reserved/privileged namespace fails closed in helm template.
+        bad_services = (
+            ("reserved_stream_prefix", "stream-rogue/model-gateway", "reserved stream-* prefix"),
+            ("reserved_kube_system", "kube-system/model-gateway", "reserved Kubernetes system namespace"),
+            ("reserved_default", "default/model-gateway", "reserved Kubernetes system namespace"),
+            ("collides_controller_ns", "ws-ctrl/model-gateway", "distinct from installation.controller.namespace"),
+            ("missing_slash", "edge-gw-only", "valid namespace/service coordinate"),
+            ("wildcard_namespace", "*/model-gateway", "valid namespace/service coordinate"),
+        )
+        for label, bad_svc, expected_err in bad_services:
+            with self.subTest(fault=label):
+                bad_doc = copy.deepcopy(self.nordwerk_doc)
+                bad_doc["installation"]["core"]["gateway"]["service"] = bad_svc
+                with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False, encoding="utf-8") as handle:
+                    yaml.safe_dump(bad_doc, handle, sort_keys=False)
+                    tmp_path = Path(handle.name)
+                try:
+                    with self.assertRaises(RuntimeError) as ctx:
+                        render_chart(tmp_path, release_name=f"bad-gw-{label.replace('_', '-')}")
+                    self.assertIn(expected_err, str(ctx.exception))
+                finally:
+                    tmp_path.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

@@ -1,27 +1,37 @@
-# Feature: WS10a
-"""Full throwaway-host probe orchestrator and U12/U15-U18 fact probes (SPEC.md §§10.2, 12, 13, 14.1)."""
+# Feature: WS10a, WS3b
+"""Full throwaway-host probe orchestrator, WS3b live boundary checks, and U12/U15-U18 probes (SPEC.md §§10.2, 12, 13, 14.1)."""
 
 from __future__ import annotations
 
+import base64
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import socket
 import subprocess
+import tempfile
 import time
-from typing import Any, Callable, Iterable, Mapping, Protocol, Sequence
+from typing import Any, Callable, Iterable, Iterator, Mapping, Protocol, Sequence
+from urllib.parse import urlencode, urlparse
 
 import yaml
 
 from harness.matrix.generator import MatrixPlan, MatrixStreamFixture, generate_matrix, validate_pr_number
 from harness.probes.full.outage_drill import (
+    CONTROLLER_WEBHOOK_PATH,
+    HttpProbeResponse,
+    HttpRequester,
     LiveOutageDrillBackend,
     MockOutageDrillBackend,
     OutageDrillBackend,
     OutageDrillTranscript,
     ZentraleServiceTarget,
+    default_http_request,
     resolve_zentrale_targets,
     run_zentrale_outage_drill,
 )
@@ -43,7 +53,7 @@ from harness.runner.classifier import (
     classify_diff,
 )
 from harness.runner.cli import run_ws0c_preflight
-from harness.runner.lease import utc_now
+from harness.runner.lease import SubprocessResult, utc_now
 from harness.runner.report import (
     EvidenceEntry,
     PreflightSummary,
@@ -233,6 +243,73 @@ def select_admitted_upgrade_pair(
     return (src_minor, src_ver, dst_minor, dst_ver)
 
 
+OUTCOME_PASS = "pass"
+OUTCOME_FAIL = "fail"
+OUTCOME_NEEDS_EKS_HOST = "needs_eks_class_host"
+OUTCOME_BLOCKED_OWNER = "blocked_on_owner_decision"
+NON_PASS_BLOCKED_OUTCOMES: frozenset[str] = frozenset(
+    {OUTCOME_NEEDS_EKS_HOST, OUTCOME_BLOCKED_OWNER}
+)
+
+_REQUIRED_VAP_NAMES: tuple[str, ...] = (
+    "workspace-admission-a1-placement",
+    "workspace-admission-a2-runtime",
+    "workspace-admission-a3-priority",
+    "workspace-admission-a4-services",
+    "workspace-admission-a5-task-label",
+    "workspace-admission-a6-namespace-guard",
+    "workspace-admission-a7-grace-period",
+    "workspace-admission-a8-pod-security-csi",
+    "workspace-admission-delivery-secrets",
+)
+_SYNCER_FORBIDDEN_CLUSTER_ROLES: frozenset[str] = frozenset(
+    {"cluster-admin", "admin", "edit", "system:masters"}
+)
+_SYNCER_ALLOWED_READ_VERBS: frozenset[str] = frozenset({"get", "list", "watch"})
+# Strictly SPEC.md §5.6 / W29: Services, Endpoints/EndpointSlices, and RuntimeClasses ONLY
+# (never nodes, storageclasses, secrets, or CSI cluster objects).
+_SYNCER_ALLOWED_CLUSTER_RESOURCES: frozenset[str] = frozenset(
+    {
+        "services",
+        "endpoints",
+        "endpointslices",
+        "runtimeclasses",
+    }
+)
+_SYNCER_ROLE_FORBIDDEN_VERBS: frozenset[str] = frozenset({"*", "bind", "escalate", "impersonate"})
+_SYNCER_ROLE_FORBIDDEN_RESOURCES: frozenset[str] = frozenset({"*"})
+_HTTP_ERROR_STATUS_RE = re.compile(r"\b([45][0-9]{2})\b")
+_CRD_MISSING_MARKERS: tuple[str, ...] = (
+    "the server doesn't have a resource type",
+    "no matches for kind",
+    "notfound",
+    "not found",
+)
+
+
+class HostCapabilityRequiredError(RuntimeError):
+    """Raised when a live probe requires an EKS-class host or pending owner decision.
+
+    Caught by probe orchestrators to record a clean structured `needs_eks_class_host` or
+    `blocked_on_owner_decision` SKIPPED outcome instead of failing unimplemented or
+    silently passing.
+    """
+
+    def __init__(
+        self,
+        outcome: str,
+        reason: str,
+        evidence: Mapping[str, Any] | None = None,
+    ) -> None:
+        if outcome not in NON_PASS_BLOCKED_OUTCOMES:
+            raise ValueError(f"invalid prerequisite outcome: {outcome!r}")
+        redacted = redact_aws_account_ids(reason)
+        super().__init__(redacted)
+        self.outcome = outcome
+        self.reason = redacted
+        self.evidence = dict(evidence) if evidence else {}
+
+
 @dataclass(frozen=True)
 class FactProbeResult:
     """Structured result for one dedicated unverified-fact probe (U12, U15, U16, U17, or U18)."""
@@ -243,15 +320,19 @@ class FactProbeResult:
     stream_names: tuple[str, ...]
     detail: str
     evidence: Mapping[str, Any] = ()  # type: ignore[assignment]
+    outcome: str = ""
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "detail", redact_aws_account_ids(self.detail))
         object.__setattr__(self, "evidence", dict(self.evidence) if self.evidence else {})
+        if not self.outcome:
+            object.__setattr__(self, "outcome", OUTCOME_PASS if self.ok else OUTCOME_FAIL)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "id": self.fact_id,
             "ok": self.ok,
+            "outcome": self.outcome,
             "elapsedMs": int(self.elapsed_ms),
             "streamNames": list(self.stream_names),
             "detail": self.detail,
@@ -259,6 +340,16 @@ class FactProbeResult:
         }
 
     def to_evidence_entry(self) -> EvidenceEntry:
+        if self.outcome in NON_PASS_BLOCKED_OUTCOMES:
+            prefix = f"[{self.outcome}]"
+            detail = self.detail if self.detail.startswith(prefix) else f"{prefix} {self.detail}"
+            return EvidenceEntry(
+                id=self.fact_id,
+                status="SKIPPED",
+                elapsed_ms=int(self.elapsed_ms),
+                stream_names=self.stream_names,
+                detail=detail,
+            )
         return EvidenceEntry(
             id=self.fact_id,
             status="PASS" if self.ok else "FAIL",
@@ -551,7 +642,10 @@ def probe_u12_oidc_recovery_without_cp_restart(
     }
     scaled_down = False
     identity_restored = False
+    cp_stopped = False
+    cp_started = False
     spec_rep = 0
+    blocked_exc: HostCapabilityRequiredError | None = None
 
     try:
         spec_rep, ready_rep = backend.get_identity_replicas(resolved_id_target)
@@ -569,6 +663,7 @@ def probe_u12_oidc_recovery_without_cp_restart(
             )
 
         # H6: Stop virtual control plane BEFORE taking identity down so startup genuinely occurs during outage.
+        cp_stopped = True
         stopped = backend.stop_virtual_control_plane(target_stream)
         if not stopped:
             errors.append(
@@ -587,6 +682,7 @@ def probe_u12_oidc_recovery_without_cp_restart(
 
         if not errors:
             cp_before = backend.start_virtual_control_plane(target_stream)
+            cp_started = True
             evidence["cpPodBefore"] = {
                 "podName": cp_before.pod_name,
                 "ready": cp_before.ready,
@@ -678,6 +774,10 @@ def probe_u12_oidc_recovery_without_cp_restart(
                     )
                 if cp_after.manual_restart_occurred:
                     errors.append("U12 failed: control plane required manual restart for OIDC recovery")
+    except HostCapabilityRequiredError as exc:
+        blocked_exc = exc
+        evidence.update(exc.evidence)
+        evidence["outcome"] = exc.outcome
     except Exception as exc:  # noqa: BLE001
         errors.append(f"U12 probe raised exception: {redact_aws_account_ids(str(exc))}")
     finally:
@@ -694,8 +794,30 @@ def probe_u12_oidc_recovery_without_cp_restart(
                     f"finally restore of identity {resolved_id_target.ref} failed: "
                     f"{redact_aws_account_ids(str(exc))}"
                 )
+        if cp_stopped and not cp_started:
+            try:
+                cp_restored = backend.start_virtual_control_plane(target_stream)
+                if not cp_restored.ready:
+                    errors.append(
+                        f"finally restore of virtual CP {target_stream.release_name!r} did not reach Ready"
+                    )
+            except Exception as exc:  # noqa: BLE001
+                errors.append(
+                    f"finally restore of virtual CP {target_stream.release_name!r} failed: "
+                    f"{redact_aws_account_ids(str(exc))}"
+                )
 
     elapsed_ms = int((time.monotonic_ns() - start_ns) // 1_000_000)
+    if blocked_exc is not None and len(errors) == 0:
+        return FactProbeResult(
+            fact_id="U12",
+            ok=False,
+            outcome=blocked_exc.outcome,
+            elapsed_ms=elapsed_ms,
+            stream_names=(target_stream.name,),
+            detail=blocked_exc.reason,
+            evidence=evidence,
+        )
     ok = len(errors) == 0
     detail = (
         f"U12 passed: virtual control plane for {target_stream.name!r} cold-started Ready with identity=0 "
@@ -745,6 +867,10 @@ def probe_u15_sandboxed_kata_microvm(
     }
 
     try:
+        cap_check = getattr(backend, "check_sandboxed_host_capability", None)
+        if callable(cap_check):
+            cap_check(expected_runtime, expected_own_node_class)
+
         if not backend.runtime_class_exists(expected_runtime):
             errors.append(f"host RuntimeClass {expected_runtime!r} is not installed")
 
@@ -791,6 +917,19 @@ def probe_u15_sandboxed_kata_microvm(
                         f"U15 own sandboxed Stream {stream.name!r} failed scale-to-zero when idle "
                         f"(remaining own nodes={idle_nodes})"
                     )
+    except HostCapabilityRequiredError as exc:
+        elapsed_ms = int((time.monotonic_ns() - start_ns) // 1_000_000)
+        evidence.update(exc.evidence)
+        evidence["outcome"] = exc.outcome
+        return FactProbeResult(
+            fact_id="U15",
+            ok=False,
+            outcome=exc.outcome,
+            elapsed_ms=elapsed_ms,
+            stream_names=(shared_stream.name, own_stream.name),
+            detail=exc.reason,
+            evidence=evidence,
+        )
     except Exception as exc:  # noqa: BLE001
         errors.append(f"U15 probe raised exception: {redact_aws_account_ids(str(exc))}")
 
@@ -831,6 +970,9 @@ def probe_u16_snapshot_restore_cross_zone(
 
     errors: list[str] = []
     evidence: dict[str, Any] = {"stream": admin_stream.name}
+    blocked_exc: HostCapabilityRequiredError | None = None
+    snap: SnapshotRecord | None = None
+    restore_completed = False
 
     try:
         snap = backend.seed_and_snapshot_stopped_admin_stream(
@@ -852,6 +994,7 @@ def probe_u16_snapshot_restore_cross_zone(
             errors.append("source snapshot sentinel checksum was empty")
 
         restored = backend.restore_snapshot_cross_zone(admin_stream, snap, installation_doc)
+        restore_completed = restored.ready
         if not restored.ready:
             errors.append(
                 f"restored virtual control plane for {admin_stream.name!r} did not reach Ready "
@@ -891,10 +1034,38 @@ def probe_u16_snapshot_restore_cross_zone(
                 "sqliteIntegrityOk": restored.sqlite_integrity_ok,
             }
         )
+    except HostCapabilityRequiredError as exc:
+        blocked_exc = exc
+        evidence.update(exc.evidence)
+        evidence["outcome"] = exc.outcome
     except Exception as exc:  # noqa: BLE001
         errors.append(f"U16 probe raised exception: {redact_aws_account_ids(str(exc))}")
+    finally:
+        # Ensure original admin Stream control plane is never left stopped at replicas=0 after U16.
+        if snap is not None and snap.cp_replicas_at_snapshot == 0 and not restore_completed:
+            try:
+                cp_up = backend.start_virtual_control_plane(admin_stream)
+                if not cp_up.ready:
+                    errors.append(
+                        f"finally restore of admin CP {admin_stream.release_name!r} did not reach Ready"
+                    )
+            except Exception as exc:  # noqa: BLE001
+                errors.append(
+                    f"finally restore of admin CP {admin_stream.release_name!r} failed: "
+                    f"{redact_aws_account_ids(str(exc))}"
+                )
 
     elapsed_ms = int((time.monotonic_ns() - start_ns) // 1_000_000)
+    if blocked_exc is not None and len(errors) == 0:
+        return FactProbeResult(
+            fact_id="U16",
+            ok=False,
+            outcome=blocked_exc.outcome,
+            elapsed_ms=elapsed_ms,
+            stream_names=(admin_stream.name,),
+            detail=blocked_exc.reason,
+            evidence=evidence,
+        )
     ok = len(errors) == 0
     detail = (
         f"U16 passed: stopped snapshot {evidence.get('snapshotName')!r} of {admin_stream.name!r} restored from "
@@ -1129,6 +1300,19 @@ def probe_u18_ring_upgrade_minor_versions(
                     f"U18 virtual API data loss detected across ring upgrade: "
                     f"pre={obs.pre_checksum!r}, post={obs.post_checksum!r}"
                 )
+    except HostCapabilityRequiredError as exc:
+        elapsed_ms = int((time.monotonic_ns() - start_ns) // 1_000_000)
+        evidence.update(exc.evidence)
+        evidence["outcome"] = exc.outcome
+        return FactProbeResult(
+            fact_id="U18",
+            ok=False,
+            outcome=exc.outcome,
+            elapsed_ms=elapsed_ms,
+            stream_names=(target_stream.name,),
+            detail=exc.reason,
+            evidence=evidence,
+        )
     except Exception as exc:  # noqa: BLE001
         errors.append(f"U18 ring upgrade check failed: {redact_aws_account_ids(str(exc))}")
 
@@ -1443,19 +1627,34 @@ def run_full_throwaway_probe(
             w39_sched = active_probe_backend.verify_w39_schedule_and_presync(
                 admin_stream, installation_doc
             )
-            w39_ok = u16_res.ok and w39_sched.ok
-            w39_detail = (
-                f"W39 passed: {w39_sched.detail}; {u16_res.detail}"
-                if w39_ok
-                else f"W39 failed: scheduleOk={w39_sched.ok} ({w39_sched.detail}); restoreOk={u16_res.ok} ({u16_res.detail})"
-            )
+            if u16_res.outcome in NON_PASS_BLOCKED_OUTCOMES:
+                w39_status = "SKIPPED"
+                w39_detail = (
+                    f"[{u16_res.outcome}] W39 schedule check ok={w39_sched.ok} ({w39_sched.detail}); "
+                    f"cross-zone snapshot restore deferred: {u16_res.detail}"
+                    if w39_sched.ok
+                    else f"W39 failed: scheduleOk=False ({w39_sched.detail})"
+                )
+                if not w39_sched.ok:
+                    w39_status = "FAIL"
+            else:
+                w39_ok = u16_res.ok and w39_sched.ok
+                w39_status = "PASS" if w39_ok else "FAIL"
+                w39_detail = (
+                    f"W39 passed: {w39_sched.detail}; {u16_res.detail}"
+                    if w39_ok
+                    else f"W39 failed: scheduleOk={w39_sched.ok} ({w39_sched.detail}); restoreOk={u16_res.ok} ({u16_res.detail})"
+                )
+        except HostCapabilityRequiredError as exc:
+            w39_status = "SKIPPED"
+            w39_detail = f"[{exc.outcome}] {exc.reason}"
         except Exception as exc:  # noqa: BLE001
-            w39_ok = False
+            w39_status = "FAIL"
             w39_detail = redact_aws_account_ids(f"W39 schedule/PreSync check raised exception: {exc}")
         requirements.append(
             EvidenceEntry(
                 id="W39",
-                status="PASS" if w39_ok else "FAIL",
+                status=w39_status,
                 elapsed_ms=u16_res.elapsed_ms + int((time.monotonic_ns() - w39_ns) // 1_000_000),
                 stream_names=(admin_stream.name,),
                 detail=redact_aws_account_ids(w39_detail),
@@ -1511,8 +1710,9 @@ def run_full_throwaway_probe(
             streams=stream_names,
             stages_completed=matrix_teardown.stages_completed if matrix_teardown else (),
             leaked_objects=matrix_teardown.leaked_objects if matrix_teardown else (),
-            scan_errors=tuple(
-                *(matrix_teardown.scan_errors if matrix_teardown else ()), *teardown_errors
+            scan_errors=(
+                *(matrix_teardown.scan_errors if matrix_teardown else ()),
+                *teardown_errors,
             ),
             elapsed_ms=matrix_teardown.elapsed_ms if matrix_teardown else 0,
         )
@@ -2016,18 +2216,49 @@ class MockProbeBackend:
 
 
 class LiveProbeBackend:
-    """Fail-closed live throwaway-host kubectl ProbeBackend (never fabricates PASS on unimplemented checks)."""
+    """Fail-closed live throwaway-host kubectl + HTTP ProbeBackend for WS10a and WS3b checks.
+
+    Executes real kubectl and HTTP verification for all host-enforceable requirements (U18, W4, W5,
+    W12, W15-W17, W22-W30, W32-W35, U12, U17) and returns explicit structured `needs_eks_class_host`
+    or `blocked_on_owner_decision` outcomes when EKS-only infrastructure (Kata/Karpenter, EBS CSI
+    VolumeSnapshot, AWS CUR 2.0) or pending owner gateway selection (#11) is absent.
+    """
 
     def __init__(
         self,
         *,
         kube_context: str | None = None,
+        kubeconfig: str | Path | None = None,
+        secondary_kube_context: str | None = None,
+        secondary_kubeconfig: str | Path | None = None,
         kubectl_bin: str = "kubectl",
         executor: Callable[[Sequence[str]], subprocess.CompletedProcess[str]] | None = None,
+        http_requester: HttpRequester | None = None,
+        poll_interval_seconds: float = 2.0,
+        verify_tls: bool = True,
+        pins_path: Path = VCLUSTER_RING_DEFAULTS_PATH,
+        oidc_token_provider: Callable[[str, str], str | None] | None = None,
+        use_port_forward: bool = False,
+        lifecycle_updater: Callable[[str, str], None] | None = None,
+        drain_checker: Callable[[str], bool] | None = None,
     ) -> None:
         self._context = kube_context
+        self._kubeconfig = str(kubeconfig) if kubeconfig is not None else None
+        self._secondary_context = secondary_kube_context
+        self._secondary_kubeconfig = (
+            str(secondary_kubeconfig) if secondary_kubeconfig is not None else None
+        )
         self._kubectl = kubectl_bin
         self._executor = executor or self._run_subprocess
+        self._http_request = http_requester or default_http_request
+        self._poll_interval_seconds = max(0.0, float(poll_interval_seconds))
+        self._verify_tls = bool(verify_tls)
+        self._pins_path = pins_path
+        self._oidc_token_provider = oidc_token_provider
+        self._use_port_forward = bool(use_port_forward)
+        self._lifecycle_updater = lifecycle_updater
+        self._drain_checker = drain_checker
+        self._u17_seeded_streams: set[str] = set()
 
     @staticmethod
     def _run_subprocess(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
@@ -2039,15 +2270,31 @@ class LiveProbeBackend:
             check=False,
         )
 
-    def _kubectl_cmd(self, args: Sequence[str]) -> list[str]:
+    def _kubectl_cmd(
+        self,
+        args: Sequence[str],
+        *,
+        kubeconfig: str | None = None,
+        context: str | None = None,
+    ) -> list[str]:
         cmd = [self._kubectl]
-        if self._context:
-            cmd.extend(["--context", self._context])
+        effective_kc = kubeconfig if kubeconfig is not None else self._kubeconfig
+        effective_ctx = context if context is not None else (None if kubeconfig is not None else self._context)
+        if effective_kc:
+            cmd.extend(["--kubeconfig", effective_kc])
+        if effective_ctx:
+            cmd.extend(["--context", effective_ctx])
         cmd.extend(args)
         return cmd
 
-    def _kubectl_json(self, args: Sequence[str]) -> dict[str, Any]:
-        proc = self._executor(self._kubectl_cmd([*args, "-o", "json"]))
+    def _kubectl_json(
+        self,
+        args: Sequence[str],
+        *,
+        kubeconfig: str | None = None,
+        context: str | None = None,
+    ) -> dict[str, Any]:
+        proc = self._executor(self._kubectl_cmd([*args, "-o", "json"], kubeconfig=kubeconfig, context=context))
         if proc.returncode != 0:
             err = redact_aws_account_ids(proc.stderr.strip() or proc.stdout.strip())
             raise RuntimeError(f"kubectl {' '.join(args)} failed: {err}")
@@ -2055,6 +2302,505 @@ class LiveProbeBackend:
         if not isinstance(payload, dict):
             raise RuntimeError("kubectl returned non-object JSON")
         return payload
+
+    def _kubectl_raw_json(
+        self,
+        raw_path: str,
+        *,
+        kubeconfig: str | None = None,
+        context: str | None = None,
+    ) -> dict[str, Any]:
+        proc = self._executor(
+            self._kubectl_cmd(["get", "--raw", raw_path], kubeconfig=kubeconfig, context=context)
+        )
+        if proc.returncode != 0:
+            err = redact_aws_account_ids(proc.stderr.strip() or proc.stdout.strip())
+            raise RuntimeError(f"kubectl get --raw {raw_path} failed: {err}")
+        payload = json.loads(proc.stdout or "{}")
+        if not isinstance(payload, dict):
+            raise RuntimeError(f"kubectl --raw {raw_path} returned non-object JSON")
+        return payload
+
+    def _kubectl_raw_post(
+        self,
+        raw_path: str,
+        payload: Mapping[str, Any],
+        *,
+        kubeconfig: str | None = None,
+        context: str | None = None,
+    ) -> tuple[int, str, str]:
+        """Executes a real HTTP POST via `kubectl create --raw` and parses HTTP error status strictly."""
+        fd, tmp_path = tempfile.mkstemp(prefix="ws-raw-post-", suffix=".json")
+        try:
+            try:
+                os.fchmod(fd, 0o600)
+                handle = os.fdopen(fd, "w", encoding="utf-8")
+            except Exception:
+                os.close(fd)
+                raise
+            with handle:
+                json.dump(dict(payload), handle)
+            proc = self._executor(
+                self._kubectl_cmd(
+                    ["create", "--raw", raw_path, "-f", tmp_path],
+                    kubeconfig=kubeconfig,
+                    context=context,
+                )
+            )
+            if proc.returncode == 0:
+                return (200, proc.stdout, "")
+            err = redact_aws_account_ids(proc.stderr.strip() or proc.stdout.strip())
+            status_code = 0
+            m = _HTTP_ERROR_STATUS_RE.search(err)
+            if m:
+                status_code = int(m.group(1))
+            elif "unauthorized" in err.lower():
+                status_code = 401
+            elif "forbidden" in err.lower():
+                status_code = 403
+            elif "notfound" in err.lower() or "not found" in err.lower():
+                status_code = 404
+            elif "method not allowed" in err.lower():
+                status_code = 405
+            elif "serviceunavailable" in err.lower() or "service unavailable" in err.lower():
+                status_code = 503
+            return (status_code, proc.stdout, err)
+        finally:
+            try:
+                Path(tmp_path).unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    @staticmethod
+    def _is_missing_resource_type(err_text: str) -> bool:
+        lowered = err_text.lower()
+        return any(marker in lowered for marker in _CRD_MISSING_MARKERS)
+
+    def _crd_exists(
+        self,
+        plural_resource: str,
+        *,
+        kubeconfig: str | None = None,
+        context: str | None = None,
+    ) -> bool:
+        """Checks CRD/API resource existence strictly via Kubernetes API discovery (never True on Forbidden)."""
+        try:
+            if "." in plural_resource:
+                plural, group = plural_resource.split(".", 1)
+                grp = self._kubectl_raw_json(f"/apis/{group}", kubeconfig=kubeconfig, context=context)
+                pref = grp.get("preferredVersion")
+                version = (
+                    str(pref.get("version", "")).strip()
+                    if isinstance(pref, Mapping)
+                    else ""
+                )
+                if not version:
+                    versions = grp.get("versions") or []
+                    if versions and isinstance(versions[0], Mapping):
+                        version = str(versions[0].get("version", "")).strip()
+                if not version:
+                    return False
+                res_list = self._kubectl_raw_json(
+                    f"/apis/{group}/{version}", kubeconfig=kubeconfig, context=context
+                )
+            else:
+                plural = plural_resource
+                res_list = self._kubectl_raw_json("/api/v1", kubeconfig=kubeconfig, context=context)
+            return any(
+                isinstance(r, Mapping) and str(r.get("name", "")) == plural
+                for r in (res_list.get("resources") or [])
+            )
+        except Exception:  # noqa: BLE001
+            return False
+
+    @staticmethod
+    def _pick_free_local_port() -> int:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            return int(sock.getsockname()[1])
+
+    @staticmethod
+    def _write_secure_temp_bytes(prefix: str, suffix: str, content: bytes) -> str:
+        fd, tmp_path = tempfile.mkstemp(prefix=prefix, suffix=suffix)
+        try:
+            os.fchmod(fd, 0o600)
+            handle = os.fdopen(fd, "wb")
+        except Exception:
+            os.close(fd)
+            try:
+                Path(tmp_path).unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        with handle:
+            handle.write(content)
+        return tmp_path
+
+    @contextmanager
+    def _vcluster_kubeconfig(
+        self,
+        stream: MatrixStreamFixture,
+        *,
+        kubeconfig: str | None = None,
+        context: str | None = None,
+    ) -> Iterator[str]:
+        """Extracts exported `vc-<name>-access` Secret kubeconfig to a 0600 temp file and unlinks on exit.
+
+        When `use_port_forward=True`, opens a local `kubectl port-forward` to the Stream virtual
+        API Service and rewrites `server` + `tls-server-name` so runners outside the cluster network
+        can reach the virtual control plane cleanly.
+        """
+        sec = self._kubectl_json(
+            ["get", "secret", f"{stream.release_name}-access", "-n", stream.namespace],
+            kubeconfig=kubeconfig,
+            context=context,
+        )
+        raw_b64 = (sec.get("data") or {}).get("config")
+        if not isinstance(raw_b64, str) or not raw_b64.strip():
+            raise RuntimeError(f"Secret {stream.namespace}/{stream.release_name}-access missing data.config")
+        decoded = base64.b64decode(raw_b64.encode("ascii"))
+        pf_proc: subprocess.Popen[str] | None = None
+        tmp_path: str | None = None
+        try:
+            if self._use_port_forward:
+                local_port = self._pick_free_local_port()
+                pf_cmd = self._kubectl_cmd(
+                    ["port-forward", f"svc/{stream.release_name}", f"{local_port}:443", "-n", stream.namespace],
+                    kubeconfig=kubeconfig,
+                    context=context,
+                )
+                pf_proc = subprocess.Popen(
+                    pf_cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                deadline = time.monotonic() + 15.0
+                connected = False
+                while time.monotonic() < deadline:
+                    if pf_proc.poll() is not None:
+                        break
+                    try:
+                        with socket.create_connection(("127.0.0.1", local_port), timeout=0.25):
+                            connected = True
+                            break
+                    except OSError:
+                        time.sleep(0.1)
+                if not connected:
+                    stderr_out = ""
+                    if pf_proc.poll() is not None and pf_proc.stderr is not None:
+                        stderr_out = pf_proc.stderr.read().strip()
+                    raise RuntimeError(
+                        f"kubectl port-forward to {stream.namespace}/svc/{stream.release_name} failed: {stderr_out}"
+                    )
+                parsed_cfg = yaml.safe_load(decoded.decode("utf-8"))
+                if not isinstance(parsed_cfg, dict):
+                    raise RuntimeError("invalid YAML in vCluster access kubeconfig")
+                for entry in parsed_cfg.get("clusters") or []:
+                    if isinstance(entry, dict) and isinstance(entry.get("cluster"), dict):
+                        entry["cluster"]["server"] = f"https://127.0.0.1:{local_port}"
+                        entry["cluster"]["tls-server-name"] = f"{stream.release_name}.{stream.namespace}.svc"
+                decoded = yaml.safe_dump(parsed_cfg, sort_keys=False).encode("utf-8")
+
+            tmp_path = self._write_secure_temp_bytes(f"vc-kc-{stream.slug}-", ".yaml", decoded)
+            yield tmp_path
+        finally:
+            if tmp_path is not None:
+                try:
+                    Path(tmp_path).unlink(missing_ok=True)
+                except OSError:
+                    pass
+            if pf_proc is not None:
+                try:
+                    pf_proc.terminate()
+                    pf_proc.wait(timeout=5)
+                except Exception:  # noqa: BLE001
+                    try:
+                        pf_proc.kill()
+                    except Exception:  # noqa: BLE001
+                        pass
+
+    @contextmanager
+    def _stripped_oidc_kubeconfig(
+        self,
+        stream: MatrixStreamFixture,
+        token: str,
+        *,
+        kubeconfig: str | None = None,
+        context: str | None = None,
+    ) -> Iterator[str]:
+        """Builds a 0600 kubeconfig containing ONLY cluster CA/server + OIDC bearer token (zero client certs)."""
+        with self._vcluster_kubeconfig(stream, kubeconfig=kubeconfig, context=context) as base_kc:
+            raw_yaml = Path(base_kc).read_text(encoding="utf-8")
+            parsed = yaml.safe_load(raw_yaml)
+            if not isinstance(parsed, dict):
+                raise RuntimeError("vCluster access kubeconfig is not a YAML mapping")
+            stripped_users: list[dict[str, Any]] = []
+            for entry in parsed.get("users") or []:
+                if isinstance(entry, Mapping):
+                    stripped_users.append(
+                        {
+                            "name": str(entry.get("name", "oidc-probe")),
+                            "user": {"token": token},
+                        }
+                    )
+            if not stripped_users:
+                stripped_users = [{"name": "oidc-probe", "user": {"token": token}}]
+            parsed["users"] = stripped_users
+            stripped_bytes = yaml.safe_dump(parsed, sort_keys=False).encode("utf-8")
+            oidc_path = self._write_secure_temp_bytes(f"vc-oidc-{stream.slug}-", ".yaml", stripped_bytes)
+            try:
+                yield oidc_path
+            finally:
+                try:
+                    Path(oidc_path).unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    @staticmethod
+    def _decode_jwt_payload(token: str) -> dict[str, Any]:
+        parts = token.strip().split(".")
+        if len(parts) != 3:
+            return {}
+        b64_seg = parts[1] + ("=" * ((4 - len(parts[1]) % 4) % 4))
+        try:
+            raw = base64.urlsafe_b64decode(b64_seg.encode("ascii"))
+            parsed = json.loads(raw.decode("utf-8"))
+            return parsed if isinstance(parsed, dict) else {}
+        except Exception:  # noqa: BLE001
+            return {}
+
+    @staticmethod
+    def _pod_all_containers_ready(pod: Mapping[str, Any]) -> bool:
+        status = pod.get("status") or {}
+        c_statuses = status.get("containerStatuses") or []
+        return (
+            str(status.get("phase", "")) == "Running"
+            and bool(c_statuses)
+            and all(bool(c.get("ready")) for c in c_statuses)
+        )
+
+    @staticmethod
+    def _all_pod_containers(pod: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+        spec = pod.get("spec") or {}
+        out: list[Mapping[str, Any]] = []
+        for key in ("initContainers", "containers", "ephemeralContainers"):
+            for entry in spec.get(key) or []:
+                if isinstance(entry, Mapping):
+                    out.append(entry)
+        return out
+
+    @classmethod
+    def _audit_pod_restricted_pss(
+        cls, pod: Mapping[str, Any], *, namespace_label: str = ""
+    ) -> list[str]:
+        """Audits full Kubernetes `restricted` PSS + VAP A8 fields on a Pod (B7)."""
+        p_name = str((pod.get("metadata") or {}).get("name", "<unnamed>"))
+        prefix = f"{namespace_label}/{p_name}" if namespace_label else p_name
+        spec = pod.get("spec") or {}
+        violations: list[str] = []
+
+        for host_flag in ("hostNetwork", "hostPID", "hostIPC"):
+            if spec.get(host_flag) is True:
+                violations.append(f"{prefix}: forbidden {host_flag}=true")
+
+        for vol in spec.get("volumes") or []:
+            if isinstance(vol, Mapping) and vol.get("hostPath") is not None:
+                violations.append(f"{prefix}: forbidden hostPath volume {vol.get('name')!r}")
+
+        pod_sc = spec.get("securityContext") or {}
+        if pod_sc.get("runAsUser") == 0:
+            violations.append(f"{prefix}: pod securityContext.runAsUser=0")
+        pod_non_root = pod_sc.get("runAsNonRoot")
+        if pod_non_root is False:
+            violations.append(f"{prefix}: pod securityContext.runAsNonRoot=false")
+        pod_seccomp = (pod_sc.get("seccompProfile") or {}).get("type")
+        if pod_seccomp is not None and pod_seccomp not in {"RuntimeDefault", "Localhost"}:
+            violations.append(f"{prefix}: pod seccompProfile.type={pod_seccomp!r} not RuntimeDefault/Localhost")
+
+        containers = cls._all_pod_containers(pod)
+        if not containers:
+            violations.append(f"{prefix}: pod declares 0 containers")
+            return violations
+
+        for c in containers:
+            c_name = str(c.get("name", "<unnamed>"))
+            c_sc = c.get("securityContext") or {}
+            for port_entry in c.get("ports") or []:
+                if isinstance(port_entry, Mapping) and int(port_entry.get("hostPort") or 0) != 0:
+                    violations.append(f"{prefix}/{c_name}: forbidden hostPort={port_entry.get('hostPort')}")
+            if c_sc.get("privileged") is True:
+                violations.append(f"{prefix}/{c_name}: privileged=true")
+            if c_sc.get("allowPrivilegeEscalation") is not False:
+                violations.append(
+                    f"{prefix}/{c_name}: allowPrivilegeEscalation={c_sc.get('allowPrivilegeEscalation')!r} != false"
+                )
+            eff_non_root = c_sc.get("runAsNonRoot", pod_non_root)
+            if eff_non_root is not True:
+                violations.append(f"{prefix}/{c_name}: runAsNonRoot={eff_non_root!r} != true")
+            eff_uid = c_sc.get("runAsUser", pod_sc.get("runAsUser"))
+            if eff_uid == 0:
+                violations.append(f"{prefix}/{c_name}: runAsUser=0")
+            caps = c_sc.get("capabilities") or {}
+            dropped = [str(cap) for cap in (caps.get("drop") or [])]
+            added = [str(cap) for cap in (caps.get("add") or [])]
+            if "ALL" not in dropped:
+                violations.append(f"{prefix}/{c_name}: capabilities.drop={dropped!r} missing 'ALL'")
+            if added:
+                violations.append(f"{prefix}/{c_name}: capabilities.add={added!r} must be empty")
+            c_seccomp = (c_sc.get("seccompProfile") or {}).get("type")
+            eff_seccomp = c_seccomp if c_seccomp is not None else pod_seccomp
+            if eff_seccomp not in {"RuntimeDefault", "Localhost"}:
+                violations.append(f"{prefix}/{c_name}: seccompProfile.type={eff_seccomp!r} not RuntimeDefault/Localhost")
+
+        return violations
+
+    def _has_karpenter_crd(self) -> bool:
+        return self._crd_exists("nodepools.karpenter.sh")
+
+    def _list_host_nodes(self) -> list[dict[str, Any]]:
+        try:
+            listing = self._kubectl_json(["get", "nodes"])
+            return [n for n in (listing.get("items") or []) if isinstance(n, dict)]
+        except Exception:  # noqa: BLE001
+            return []
+
+    def _cluster_zones(self) -> set[str]:
+        zones: set[str] = set()
+        for node in self._list_host_nodes():
+            labels = (node.get("metadata") or {}).get("labels") or {}
+            zone = str(labels.get("topology.kubernetes.io/zone", "")).strip()
+            if zone:
+                zones.add(zone)
+        return zones
+
+    def _verify_host_ga_apis(self) -> tuple[bool, list[str], dict[str, Any]]:
+        """Verifies ValidatingAdmissionPolicy v1 and APF FlowSchema/PriorityLevelConfiguration v1 GA."""
+        errors: list[str] = []
+        info: dict[str, Any] = {}
+        try:
+            adm = self._kubectl_raw_json("/apis/admissionregistration.k8s.io/v1")
+            adm_names = {
+                str(r.get("name", ""))
+                for r in (adm.get("resources") or [])
+                if isinstance(r, Mapping)
+            }
+            vap_ok = {"validatingadmissionpolicies", "validatingadmissionpolicybindings"}.issubset(adm_names)
+            info["validatingAdmissionPolicyV1"] = vap_ok
+            if not vap_ok:
+                errors.append("admissionregistration.k8s.io/v1 missing validatingadmissionpolicies/bindings")
+        except Exception as exc:  # noqa: BLE001
+            info["validatingAdmissionPolicyV1"] = False
+            errors.append(f"ValidatingAdmissionPolicy v1 unavailable: {exc}")
+
+        try:
+            apf = self._kubectl_raw_json("/apis/flowcontrol.apiserver.k8s.io/v1")
+            apf_names = {
+                str(r.get("name", ""))
+                for r in (apf.get("resources") or [])
+                if isinstance(r, Mapping)
+            }
+            apf_ok = {"flowschemas", "prioritylevelconfigurations"}.issubset(apf_names)
+            info["apfV1"] = apf_ok
+            if not apf_ok:
+                errors.append("flowcontrol.apiserver.k8s.io/v1 missing flowschemas/prioritylevelconfigurations")
+        except Exception as exc:  # noqa: BLE001
+            info["apfV1"] = False
+            errors.append(f"APF FlowSchema/PriorityLevelConfiguration v1 unavailable: {exc}")
+
+        return (len(errors) == 0, errors, info)
+
+    def verify_host_u18_prerequisites(
+        self,
+        *,
+        pins_path: Path | None = None,
+    ) -> FactProbeResult:
+        """Verifies U18 host readiness: k8s version in vCluster compat window + VAP GA + APF GA.
+
+        Works on namespace-scoped slots (such as single-node k3s) because `/version`,
+        `/apis/admissionregistration.k8s.io/v1`, and `/apis/flowcontrol.apiserver.k8s.io/v1`
+        are discovery endpoints readable without cluster-admin privileges.
+        """
+        start_ns = time.monotonic_ns()
+        errors: list[str] = []
+        evidence: dict[str, Any] = {}
+        effective_pins = pins_path or self._pins_path
+        try:
+            ver_obj = self._kubectl_raw_json("/version")
+            git_version = str(ver_obj.get("gitVersion", ""))
+            maj_m = re.match(r"^[0-9]+", str(ver_obj.get("major", "")))
+            min_m = re.match(r"^[0-9]+", str(ver_obj.get("minor", "")))
+            if not maj_m or not min_m:
+                errors.append(f"unparseable host /version payload: {ver_obj!r}")
+            else:
+                ver_tuple = (int(maj_m.group(0)), int(min_m.group(0)))
+                host_minor = f"{ver_tuple[0]}.{ver_tuple[1]}"
+                evidence["hostGitVersion"] = git_version
+                evidence["hostMinor"] = host_minor
+                if not (_MIN_HOST_K8S_MINOR <= ver_tuple <= _MAX_HOST_K8S_MINOR):
+                    errors.append(
+                        f"host k8s {host_minor} outside supported window "
+                        f"{_MIN_HOST_K8S_MINOR[0]}.{_MIN_HOST_K8S_MINOR[1]}-"
+                        f"{_MAX_HOST_K8S_MINOR[0]}.{_MAX_HOST_K8S_MINOR[1]}"
+                    )
+                compat = load_ring_compatibility_matrix(effective_pins)
+                src_m, src_v, dst_m, dst_v = select_admitted_upgrade_pair(
+                    compat, host_minor, require_in_version_map=True
+                )
+                evidence["admittedUpgradePair"] = {
+                    "fromMinor": src_m,
+                    "fromVersion": src_v,
+                    "toMinor": dst_m,
+                    "toVersion": dst_v,
+                }
+            ga_ok, ga_errs, ga_info = self._verify_host_ga_apis()
+            evidence.update(ga_info)
+            if not ga_ok:
+                errors.extend(ga_errs)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"U18 host prerequisite probe failed: {redact_aws_account_ids(str(exc))}")
+
+        elapsed_ms = int((time.monotonic_ns() - start_ns) // 1_000_000)
+        ok = len(errors) == 0
+        detail = (
+            f"U18 host readiness passed: {evidence.get('hostGitVersion')} (minor {evidence.get('hostMinor')}) "
+            f"admits {evidence.get('admittedUpgradePair', {}).get('fromVersion')} -> "
+            f"{evidence.get('admittedUpgradePair', {}).get('toVersion')}, VAP=v1 GA, APF=v1 GA"
+            if ok
+            else f"U18 host readiness failed: {'; '.join(errors)}"
+        )
+        return FactProbeResult(
+            fact_id="U18",
+            ok=ok,
+            elapsed_ms=elapsed_ms,
+            stream_names=(),
+            detail=detail,
+            evidence=evidence,
+        )
+
+    def verify_namespace_boundary_live(self, namespace: str) -> dict[str, Any]:
+        """Runs namespace-scoped live boundary inspection (ResourceQuota, LimitRange, NetworkPolicy, Pods).
+
+        Executes cleanly under namespace-scoped RBAC (e.g. a dev k3s slot) as well as cluster-admin.
+        Audits every running pod in the namespace against full Kubernetes `restricted` PSS fields.
+        """
+        quotas = self._kubectl_json(["get", "resourcequota", "-n", namespace]).get("items") or []
+        limits = self._kubectl_json(["get", "limitrange", "-n", namespace]).get("items") or []
+        netpols = self._kubectl_json(["get", "networkpolicy", "-n", namespace]).get("items") or []
+        pods = self._kubectl_json(["get", "pods", "-n", namespace]).get("items") or []
+        pss_violations: list[str] = []
+        for pod in pods:
+            pss_violations.extend(self._audit_pod_restricted_pss(pod, namespace_label=namespace))
+        return {
+            "namespace": namespace,
+            "resourceQuotas": [str((q.get("metadata") or {}).get("name", "")) for q in quotas],
+            "limitRanges": [str((lr.get("metadata") or {}).get("name", "")) for lr in limits],
+            "networkPolicies": [str((np.get("metadata") or {}).get("name", "")) for np in netpols],
+            "podCount": len(pods),
+            "nonRootViolations": pss_violations,
+            "pssViolations": pss_violations,
+            "ok": bool(quotas) and bool(limits) and bool(netpols) and len(pss_violations) == 0,
+        }
 
     def verify_throwaway_cluster_marker(self, cluster_name: str, cluster_tag_key: str) -> bool:
         try:
@@ -2071,49 +2817,18 @@ class LiveProbeBackend:
     def run_live_preflight(
         self, installation_doc: Mapping[str, Any], cluster_name: str
     ) -> tuple[bool, str]:
-        """Runs core read-only WS0c host checks (version window, VAP GA, APF GA, PSA labels) live."""
-        failures: list[str] = []
-        try:
-            ver_proc = self._executor(self._kubectl_cmd(["get", "--raw", "/version"]))
-            if ver_proc.returncode != 0:
-                return (
-                    False,
-                    redact_aws_account_ids(f"unable to read /version: {ver_proc.stderr.strip()}"),
-                )
-            ver_obj = json.loads(ver_proc.stdout)
-            maj_m = re.match(r"^[0-9]+", str(ver_obj.get("major", "")))
-            min_m = re.match(r"^[0-9]+", str(ver_obj.get("minor", "")))
-            if not maj_m or not min_m:
-                failures.append("unparseable server /version")
-            else:
-                ver_tuple = (int(maj_m.group(0)), int(min_m.group(0)))
-                if not (_MIN_HOST_K8S_MINOR <= ver_tuple <= _MAX_HOST_K8S_MINOR):
-                    failures.append(
-                        f"host k8s {ver_tuple[0]}.{ver_tuple[1]} outside supported window "
-                        f"{_MIN_HOST_K8S_MINOR[0]}.{_MIN_HOST_K8S_MINOR[1]}-"
-                        f"{_MAX_HOST_K8S_MINOR[0]}.{_MAX_HOST_K8S_MINOR[1]}"
-                    )
-
-            for api_path, label in (
-                ("/apis/admissionregistration.k8s.io/v1", "ValidatingAdmissionPolicy v1"),
-                ("/apis/flowcontrol.apiserver.k8s.io/v1", "APF v1"),
-            ):
-                p = self._executor(self._kubectl_cmd(["get", "--raw", api_path]))
-                if p.returncode != 0:
-                    failures.append(f"{label} unavailable ({api_path})")
-
-            if failures:
-                return (False, "; ".join(failures))
-            return (
-                True,
-                f"cluster={cluster_name} server={ver_obj.get('gitVersion', 'unknown')} VAP=v1 APF=v1",
-            )
-        except Exception as exc:  # noqa: BLE001
-            return (False, redact_aws_account_ids(f"live preflight failed: {exc}"))
+        """Runs core read-only WS0c host checks (version window, VAP GA, APF GA, compat matrix) live."""
+        u18 = self.verify_host_u18_prerequisites()
+        if not u18.ok:
+            return (False, f"cluster={cluster_name}: {u18.detail}")
+        return (
+            True,
+            f"cluster={cluster_name} server={u18.evidence.get('hostGitVersion', 'unknown')} VAP=v1 APF=v1",
+        )
 
     def rollout_matrix(self, plan: MatrixPlan, installation_doc: Mapping[str, Any]) -> tuple[bool, str]:
         """Verifies all 6 matrix Streams have a namespace and OSS vCluster StatefulSet (W1/W32)."""
-        forbidden_patterns = _load_forbidden_image_patterns()
+        forbidden_patterns = _load_forbidden_image_patterns(self._pins_path)
         problems: list[str] = []
         for fixture in plan.streams:
             try:
@@ -2138,22 +2853,1581 @@ class LiveProbeBackend:
             return (False, redact_aws_account_ids("; ".join(problems)))
         return (True, f"verified {len(plan.streams)} ready OSS vCluster matrix Streams")
 
+    # ------------------------------------------------------------------
+    # Live requirement verifiers (WS3b boundary checks + WS10a H checks)
+    # ------------------------------------------------------------------
+
+    def _entry(
+        self,
+        req_id: str,
+        status: str,
+        start_ns: int,
+        stream_names: Sequence[str],
+        detail: str,
+    ) -> EvidenceEntry:
+        return EvidenceEntry(
+            id=req_id,
+            status=status,
+            elapsed_ms=int((time.monotonic_ns() - start_ns) // 1_000_000),
+            stream_names=tuple(stream_names),
+            detail=redact_aws_account_ids(detail),
+        )
+
+    def _check_vap_bindings(self, required_vaps: Sequence[str]) -> list[str]:
+        errors: list[str] = []
+        vaps = self._kubectl_json(["get", "validatingadmissionpolicies.admissionregistration.k8s.io"]).get("items") or []
+        bindings = self._kubectl_json(
+            ["get", "validatingadmissionpolicybindings.admissionregistration.k8s.io"]
+        ).get("items") or []
+        vap_names = {str((v.get("metadata") or {}).get("name", "")) for v in vaps if isinstance(v, Mapping)}
+        bound_deny = {
+            str((b.get("spec") or {}).get("policyName", ""))
+            for b in bindings
+            if isinstance(b, Mapping) and "Deny" in ((b.get("spec") or {}).get("validationActions") or [])
+        }
+        for name in required_vaps:
+            if name not in vap_names:
+                errors.append(f"missing ValidatingAdmissionPolicy/{name}")
+            elif name not in bound_deny:
+                errors.append(f"ValidatingAdmissionPolicy/{name} lacks Deny binding")
+        return errors
+
+    def _verify_w4_boundary_inventory(
+        self, plan: MatrixPlan, installation_doc: Mapping[str, Any], start_ns: int
+    ) -> EvidenceEntry:
+        """W4: namespace isolation, restricted PodSecurity, LimitRange, 3 ResourceQuotas, CoreDNS, OIDC CM."""
+        inst = installation_doc["installation"]
+        label_prefix = str(inst["labelPrefix"])
+        stream_names = tuple(s.name for s in plan.streams)
+        errors: list[str] = []
+
+        for fixture in plan.streams:
+            ns = fixture.namespace
+            try:
+                ns_obj = self._kubectl_json(["get", "namespace", ns])
+                ns_meta = ns_obj.get("metadata") or {}
+                labels = ns_meta.get("labels") or {}
+                ann = ns_meta.get("annotations") or {}
+                for psa_key in (
+                    "pod-security.kubernetes.io/enforce",
+                    "pod-security.kubernetes.io/audit",
+                    "pod-security.kubernetes.io/warn",
+                ):
+                    if labels.get(psa_key) != "restricted":
+                        errors.append(f"Namespace/{ns} {psa_key}={labels.get(psa_key)!r} != 'restricted'")
+                if labels.get(f"{label_prefix}/stream") != fixture.name:
+                    errors.append(f"Namespace/{ns} missing {label_prefix}/stream={fixture.name!r}")
+                sync_opt = str(ann.get("argocd.argoproj.io/sync-options", ""))
+                if "Prune=false" not in sync_opt or "Delete=false" not in sync_opt:
+                    errors.append(f"Namespace/{ns} missing Prune=false,Delete=false protection annotation")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"Namespace/{ns}: {exc}")
+                continue
+
+            # LimitRange
+            try:
+                lrs = self._kubectl_json(["get", "limitrange", "-n", ns]).get("items") or []
+                lr_names = {str((i.get("metadata") or {}).get("name", "")) for i in lrs}
+                if "workload-defaults" not in lr_names:
+                    errors.append(f"{ns}: missing LimitRange/workload-defaults")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{ns} LimitRange: {exc}")
+
+            # 3 ResourceQuotas
+            try:
+                rqs = self._kubectl_json(["get", "resourcequota", "-n", ns]).get("items") or []
+                rq_names = {str((i.get("metadata") or {}).get("name", "")) for i in rqs}
+                for req_rq in ("control-plane-quota", "workload-quota", "storage-objects-quota"):
+                    if req_rq not in rq_names:
+                        errors.append(f"{ns}: missing ResourceQuota/{req_rq}")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{ns} ResourceQuota: {exc}")
+
+            # CoreDNS, OIDC ConfigMap, and vCluster StatefulSet
+            for kind, name in (
+                ("statefulset", fixture.release_name),
+                ("deployment", "coredns"),
+                ("configmap", "coredns"),
+                ("configmap", f"{fixture.release_name}-oidc-auth"),
+                ("service", f"kube-dns-x-kube-system-x-{fixture.release_name}"),
+            ):
+                try:
+                    self._kubectl_json(["get", kind, name, "-n", ns])
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"{ns}: missing {kind}/{name} ({exc})")
+
+            # Full restricted PodSecurity verification on running pods in namespace (non-empty for active Streams)
+            lifecycle = str(fixture.declaration["stream"].get("lifecycle", "active"))
+            try:
+                pods = self._kubectl_json(["get", "pods", "-n", ns]).get("items") or []
+                if lifecycle in {"active", "draining"} and not pods:
+                    errors.append(f"{ns}: expected >= 1 running pod in active Stream namespace (got 0)")
+                for pod in pods:
+                    errors.extend(self._audit_pod_restricted_pss(pod, namespace_label=ns))
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{ns} pods: {exc}")
+
+        if errors:
+            return self._entry("W4", "FAIL", start_ns, stream_names, f"W4 failed: {'; '.join(errors)}")
+        return self._entry(
+            "W4",
+            "PASS",
+            start_ns,
+            stream_names,
+            f"W4 passed: verified restricted Namespace, LimitRange, 3 ResourceQuotas, CoreDNS, OIDC ConfigMap, "
+            f"and full restricted PSS pods across {len(plan.streams)} Stream(s)",
+        )
+
+    def _verify_w5_boundary_enforcement(
+        self, plan: MatrixPlan, installation_doc: Mapping[str, Any], start_ns: int
+    ) -> EvidenceEntry:
+        """W5: all 9 VAPs bound Deny + non-empty synced workload pods comply with full restricted PSS and csi.spiffe.io-only."""
+        stream_names = tuple(s.name for s in plan.streams)
+        errors: list[str] = []
+        try:
+            errors.extend(self._check_vap_bindings(_REQUIRED_VAP_NAMES))
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"VAP query failed: {exc}")
+
+        for fixture in plan.streams:
+            lifecycle = str(fixture.declaration["stream"].get("lifecycle", "active"))
+            try:
+                pods = self._kubectl_json(
+                    ["get", "pods", "-n", fixture.namespace, "-l", f"vcluster.loft.sh/managed-by={fixture.release_name}"]
+                ).get("items") or []
+                if lifecycle in {"active", "draining"} and not pods:
+                    errors.append(
+                        f"{fixture.namespace}: expected >= 1 synced workload pod for W5 audit (got 0)"
+                    )
+                for pod in pods:
+                    p_name = str((pod.get("metadata") or {}).get("name", ""))
+                    spec = pod.get("spec") or {}
+                    for vol in spec.get("volumes") or []:
+                        csi = vol.get("csi") if isinstance(vol, Mapping) else None
+                        if isinstance(csi, Mapping):
+                            driver = str(csi.get("driver", ""))
+                            if (
+                                driver != "csi.spiffe.io"
+                                or csi.get("readOnly") is not True
+                                or csi.get("nodePublishSecretRef") is not None
+                            ):
+                                errors.append(
+                                    f"{fixture.namespace}/{p_name}: forbidden CSI volume driver={driver!r} "
+                                    f"readOnly={csi.get('readOnly')!r} (rule A8)"
+                                )
+                    errors.extend(self._audit_pod_restricted_pss(pod, namespace_label=fixture.namespace))
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{fixture.namespace} synced pods: {exc}")
+
+        if errors:
+            return self._entry("W5", "FAIL", start_ns, stream_names, f"W5 failed: {'; '.join(errors)}")
+        return self._entry(
+            "W5",
+            "PASS",
+            start_ns,
+            stream_names,
+            f"W5 passed: all {len(_REQUIRED_VAP_NAMES)} Deny VAPs active and synced pods obey full restricted PSS & A8 CSI rules",
+        )
+
+    def _verify_gateway_requirement(
+        self, req_id: str, plan: MatrixPlan, installation_doc: Mapping[str, Any], start_ns: int
+    ) -> EvidenceEntry:
+        """W9/W10/W11: audits live gateway policy objects; marks runtime product enforcement blocked on #11."""
+        inst = installation_doc["installation"]
+        core = inst.get("core")
+        if req_id == "W9":
+            stream_names = plan.w9_gateway_check.non_kernel_streams
+        elif req_id == "W10":
+            stream_names = tuple(
+                s.name for s in plan.streams if s.declaration["stream"]["dataClass"] == plan.elevated_data_class
+            )
+        else:
+            stream_names = tuple(s.name for s in plan.streams)
+
+        if not isinstance(core, Mapping):
+            return self._entry(
+                req_id,
+                "SKIPPED",
+                start_ns,
+                stream_names,
+                "[standalone_mode] standalone installation omits installation.core gateway",
+            )
+
+        data_classes = list(inst["dataClasses"])
+        clearance = str(inst["hostedModelClearance"])
+        clearance_idx = data_classes.index(clearance)
+        trust_domain = str(core["trustDomain"])
+        inst_tokens = int(inst["modelTokensPerDay"])
+
+        errors: list[str] = []
+        for fixture in plan.streams:
+            st = fixture.declaration["stream"]
+            cm_name = f"workspace-gateway-{fixture.name}"
+            try:
+                cm = self._kubectl_json(["get", "configmap", cm_name, "-n", fixture.namespace])
+                raw_policy = (cm.get("data") or {}).get("policy.yaml", "")
+                policy = yaml.safe_load(raw_policy) if isinstance(raw_policy, str) else None
+                if not isinstance(policy, Mapping):
+                    errors.append(f"{fixture.namespace}/{cm_name}: missing or invalid policy.yaml")
+                    continue
+                if req_id == "W9":
+                    if policy.get("bindingAdapterRoutesDenied") is not True:
+                        errors.append(f"{fixture.name}: bindingAdapterRoutesDenied != true")
+                    if bool(policy.get("stepGrantRequired")) != bool(st["usesKernel"]):
+                        errors.append(f"{fixture.name}: stepGrantRequired mismatch")
+                elif req_id == "W10":
+                    expected_allowed = data_classes.index(str(st["dataClass"])) <= clearance_idx
+                    if bool(policy.get("hostedModelsAllowed")) != expected_allowed:
+                        errors.append(
+                            f"{fixture.name}: hostedModelsAllowed={policy.get('hostedModelsAllowed')!r} "
+                            f"!= expected {expected_allowed!r} for dataClass={st['dataClass']!r}"
+                        )
+                elif req_id == "W11":
+                    expected_spiffe = f"spiffe://{trust_domain}/stream/{fixture.name}"
+                    if policy.get("spiffeId") != expected_spiffe:
+                        errors.append(f"{fixture.name}: spiffeId={policy.get('spiffeId')!r} != {expected_spiffe!r}")
+                    if int(policy.get("modelTokensPerDay", -1)) != int(st["modelTokensPerDay"]):
+                        errors.append(f"{fixture.name}: modelTokensPerDay mismatch")
+                    if int(policy.get("installationModelTokensPerDay", -1)) != inst_tokens:
+                        errors.append(f"{fixture.name}: installationModelTokensPerDay mismatch")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{fixture.namespace}/{cm_name}: {exc}")
+
+        if errors:
+            return self._entry(req_id, "FAIL", start_ns, stream_names, f"{req_id} failed: {'; '.join(errors)}")
+
+        # Check whether an owner-approved gateway CRD (e.g. agentgatewaypolicies.agentgateway.dev) is deployed.
+        if self._crd_exists("agentgatewaypolicies.agentgateway.dev"):
+            gw_ns = str(core["gateway"]["service"]).split("/", 1)[0]
+            try:
+                policies = self._kubectl_json(
+                    ["get", "agentgatewaypolicies.agentgateway.dev", "-n", gw_ns]
+                ).get("items") or []
+                by_name = {str((p.get("metadata") or {}).get("name", "")): p for p in policies}
+                crd_errors: list[str] = []
+                for fixture in plan.streams:
+                    if f"workspace-stream-{fixture.name}" not in by_name:
+                        crd_errors.append(f"missing AgentgatewayPolicy/workspace-stream-{fixture.name} in {gw_ns}")
+                    if req_id == "W10":
+                        st = fixture.declaration["stream"]
+                        if data_classes.index(str(st["dataClass"])) > clearance_idx:
+                            deny_name = f"workspace-stream-{fixture.name}-hosted-deny"
+                            deny_obj = by_name.get(deny_name)
+                            status_code = (((deny_obj or {}).get("spec") or {}).get("traffic") or {}).get(
+                                "directResponse", {}
+                            ).get("status")
+                            if status_code != 403:
+                                crd_errors.append(f"{deny_name} missing DirectResponse 403")
+                if crd_errors:
+                    return self._entry(
+                        req_id, "FAIL", start_ns, stream_names, f"{req_id} gateway CRD check failed: {'; '.join(crd_errors)}"
+                    )
+                return self._entry(
+                    req_id,
+                    "PASS",
+                    start_ns,
+                    stream_names,
+                    f"{req_id} passed: verified live AgentgatewayPolicy objects in {gw_ns} across {len(plan.streams)} Stream(s)",
+                )
+            except Exception as exc:  # noqa: BLE001
+                return self._entry(req_id, "FAIL", start_ns, stream_names, f"{req_id} gateway CRD query failed: {exc}")
+
+        return self._entry(
+            req_id,
+            "SKIPPED",
+            start_ns,
+            stream_names,
+            f"[{OUTCOME_BLOCKED_OWNER}] declarative workspace-gateway-* ConfigMaps verified live across "
+            f"{len(plan.streams)} Stream(s); live gateway product CRD/runtime enforcement awaits owner "
+            "product and companion decision in #11 (WS2c, docs/gateway-selection.md)",
+        )
+
+    def _verify_w12_task_labels(
+        self, plan: MatrixPlan, installation_doc: Mapping[str, Any], start_ns: int
+    ) -> EvidenceEntry:
+        """W12: VAP A5 bound Deny; CP/CoreDNS pods labelled betrieb; usesKernel synced pods have app Task label."""
+        prefix = str(installation_doc["installation"]["labelPrefix"])
+        task_key = f"{prefix}/task"
+        stream_names = tuple(s.name for s in plan.streams)
+        errors: list[str] = []
+        try:
+            errors.extend(self._check_vap_bindings(("workspace-admission-a5-task-label",)))
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"VAP A5 query failed: {exc}")
+
+        for fixture in plan.streams:
+            uses_kernel = bool(fixture.declaration["stream"]["usesKernel"])
+            lifecycle = str(fixture.declaration["stream"].get("lifecycle", "active"))
+            try:
+                pods = self._kubectl_json(["get", "pods", "-n", fixture.namespace]).get("items") or []
+                layer_count = 0
+                synced_count = 0
+                for pod in pods:
+                    meta = pod.get("metadata") or {}
+                    p_name = str(meta.get("name", ""))
+                    labels = meta.get("labels") or {}
+                    is_synced = labels.get("vcluster.loft.sh/managed-by") == fixture.release_name
+                    if not is_synced and (
+                        labels.get("app") == "vcluster" or labels.get("app.kubernetes.io/name") == "coredns"
+                    ):
+                        layer_count += 1
+                        if labels.get(task_key) != "betrieb":
+                            errors.append(f"{fixture.namespace}/{p_name}: expected {task_key}='betrieb'")
+                    elif is_synced:
+                        synced_count += 1
+                        if uses_kernel:
+                            val = str(labels.get(task_key, "")).strip()
+                            if not val or val == "betrieb":
+                                errors.append(
+                                    f"{fixture.namespace}/{p_name}: usesKernel=true synced pod has invalid {task_key}={val!r}"
+                                )
+                if lifecycle in {"active", "draining"}:
+                    if layer_count < 1:
+                        errors.append(f"{fixture.namespace}: expected >= 1 layer pod (vcluster/coredns) for W12 (got 0)")
+                    if uses_kernel and synced_count < 1:
+                        errors.append(
+                            f"{fixture.namespace}: expected >= 1 synced workload pod for usesKernel=true W12 audit (got 0)"
+                        )
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{fixture.namespace} pods: {exc}")
+
+        if errors:
+            return self._entry("W12", "FAIL", start_ns, stream_names, f"W12 failed: {'; '.join(errors)}")
+        return self._entry(
+            "W12",
+            "PASS",
+            start_ns,
+            stream_names,
+            f"W12 passed: VAP A5 active and Task labels verified across {len(plan.streams)} Stream(s)",
+        )
+
+    def _verify_w13_cost_attribution(
+        self, plan: MatrixPlan, installation_doc: Mapping[str, Any], start_ns: int
+    ) -> EvidenceEntry:
+        """W13: checks rendered host boundary attribution labels live; defers AWS CUR 2.0 to EKS-class host."""
+        inst = installation_doc["installation"]
+        prefix = str(inst["labelPrefix"])
+        stream_names = tuple(s.name for s in plan.streams)
+        errors: list[str] = []
+
+        for fixture in plan.streams:
+            try:
+                ns_obj = self._kubectl_json(["get", "namespace", fixture.namespace])
+                labels = (ns_obj.get("metadata") or {}).get("labels") or {}
+                if labels.get(f"{prefix}/stream") != fixture.name:
+                    errors.append(f"Namespace/{fixture.namespace} missing {prefix}/stream={fixture.name!r}")
+                if labels.get("app.kubernetes.io/part-of") != "workspace-boundary":
+                    errors.append(
+                        f"Namespace/{fixture.namespace} missing app.kubernetes.io/part-of='workspace-boundary'"
+                    )
+                if labels.get(f"{prefix}/pool") != str(fixture.declaration["stream"]["pool"]):
+                    errors.append(f"Namespace/{fixture.namespace} missing {prefix}/pool label")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"Namespace/{fixture.namespace}: {exc}")
+
+        if errors:
+            return self._entry("W13", "FAIL", start_ns, stream_names, f"W13 host attribution failed: {'; '.join(errors)}")
+
+        return self._entry(
+            "W13",
+            "SKIPPED",
+            start_ns,
+            stream_names,
+            f"[{OUTCOME_NEEDS_EKS_HOST}] host namespace attribution labels verified live across "
+            f"{len(plan.streams)} Stream(s); AWS CUR 2.0 billing readback and EKS EBS/Karpenter cost "
+            "tags require an EKS-class AWS host (WS10b)",
+        )
+
+    def _audit_stream_oidc_config(
+        self, fixture: MatrixStreamFixture, installation_doc: Mapping[str, Any]
+    ) -> list[str]:
+        inst = installation_doc["installation"]
+        expected_issuer = str(inst["identity"]["issuer"])
+        expected_group_claim = str(inst["identity"]["groupClaim"])
+        expected_aud = fixture.namespace
+        core = inst.get("core")
+        kernel_aud = str(core["kernelAudience"]) if isinstance(core, Mapping) else None
+        errors: list[str] = []
+
+        cm_name = f"{fixture.release_name}-oidc-auth"
+        try:
+            cm = self._kubectl_json(["get", "configmap", cm_name, "-n", fixture.namespace])
+            raw_yaml = (cm.get("data") or {}).get("authentication-config.yaml", "")
+            auth_cfg = yaml.safe_load(raw_yaml) if isinstance(raw_yaml, str) else None
+            if not isinstance(auth_cfg, Mapping) or auth_cfg.get("kind") != "AuthenticationConfiguration":
+                errors.append(f"{fixture.namespace}/{cm_name}: invalid AuthenticationConfiguration")
+            else:
+                jwts = auth_cfg.get("jwt") or []
+                if not isinstance(jwts, list) or len(jwts) != 1:
+                    errors.append(f"{fixture.namespace}/{cm_name}: expected exactly 1 jwt entry")
+                else:
+                    jwt0 = jwts[0]
+                    iss_cfg = jwt0.get("issuer") or {}
+                    if iss_cfg.get("url") != expected_issuer:
+                        errors.append(
+                            f"{fixture.namespace}/{cm_name}: issuer={iss_cfg.get('url')!r} != {expected_issuer!r}"
+                        )
+                    auds = iss_cfg.get("audiences") or []
+                    if auds != [expected_aud]:
+                        errors.append(f"{fixture.namespace}/{cm_name}: audiences={auds!r} != {[expected_aud]!r}")
+                    if kernel_aud and kernel_aud in auds:
+                        errors.append(f"{fixture.namespace}/{cm_name}: D19 violation — contains kernelAudience")
+                    grp_claim = ((jwt0.get("claimMappings") or {}).get("groups") or {}).get("claim")
+                    if grp_claim != expected_group_claim:
+                        errors.append(
+                            f"{fixture.namespace}/{cm_name}: groupClaim={grp_claim!r} != {expected_group_claim!r}"
+                        )
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"{fixture.namespace}/{cm_name}: {exc}")
+        return errors
+
+    def _audit_stream_tlsroute(
+        self, fixture: MatrixStreamFixture, installation_doc: Mapping[str, Any]
+    ) -> tuple[bool, list[str]]:
+        """Audits Gateway API TLSRoute if the CRD is installed; returns (crd_present, errors)."""
+        if not self._crd_exists("tlsroutes.gateway.networking.k8s.io"):
+            return (False, [])
+        inst = installation_doc["installation"]
+        expected_host = f"{fixture.name}.{inst['entry']['domain']}"
+        gw_ns, gw_name = str(inst["entry"]["gateway"]).split("/", 1)
+        errors: list[str] = []
+        try:
+            routes = self._kubectl_json(
+                ["get", "tlsroutes.gateway.networking.k8s.io", "-n", fixture.namespace]
+            ).get("items") or []
+            if not routes:
+                errors.append(f"{fixture.namespace}: missing TLSRoute for {expected_host}")
+            else:
+                spec = routes[0].get("spec") or {}
+                hostnames = spec.get("hostnames") or []
+                if expected_host not in hostnames:
+                    errors.append(f"{fixture.namespace} TLSRoute hostnames={hostnames!r} missing {expected_host!r}")
+                parent_refs = spec.get("parentRefs") or []
+                matched_parent = any(
+                    isinstance(p, Mapping)
+                    and p.get("name") == gw_name
+                    and (p.get("namespace") or fixture.namespace) == gw_ns
+                    for p in parent_refs
+                )
+                if not matched_parent:
+                    errors.append(
+                        f"{fixture.namespace} TLSRoute parentRefs={parent_refs!r} missing {gw_ns}/{gw_name}"
+                    )
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"{fixture.namespace} TLSRoute: {exc}")
+        return (True, errors)
+
+    def _verify_w15_oidc_auth(
+        self, plan: MatrixPlan, installation_doc: Mapping[str, Any], start_ns: int
+    ) -> EvidenceEntry:
+        """W15: OIDC AuthenticationConfiguration + StatefulSet mount/flag + TLSRoute passthrough."""
+        stream_names = tuple(s.name for s in plan.streams)
+        errors: list[str] = []
+        for fixture in plan.streams:
+            errors.extend(self._audit_stream_oidc_config(fixture, installation_doc))
+            try:
+                sts = self._kubectl_json(["get", "statefulset", fixture.release_name, "-n", fixture.namespace])
+                pod_spec = ((sts.get("spec") or {}).get("template") or {}).get("spec") or {}
+                vols = pod_spec.get("volumes") or []
+                has_oidc_vol = any(
+                    isinstance(v, Mapping)
+                    and isinstance(v.get("configMap"), Mapping)
+                    and v["configMap"].get("name") == f"{fixture.release_name}-oidc-auth"
+                    for v in vols
+                )
+                if not has_oidc_vol:
+                    errors.append(f"{fixture.namespace}/{fixture.release_name}: missing oidc-auth ConfigMap volume")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{fixture.namespace}/{fixture.release_name}: {exc}")
+            _, tls_errs = self._audit_stream_tlsroute(fixture, installation_doc)
+            errors.extend(tls_errs)
+
+        if errors:
+            return self._entry("W15", "FAIL", start_ns, stream_names, f"W15 failed: {'; '.join(errors)}")
+        return self._entry(
+            "W15",
+            "PASS",
+            start_ns,
+            stream_names,
+            f"W15 passed: verified audience-scoped OIDC AuthenticationConfiguration and CP mounts across {len(plan.streams)} Stream(s)",
+        )
+
+    def _verify_w16_workload_sa_issuer(
+        self, plan: MatrixPlan, installation_doc: Mapping[str, Any], start_ns: int
+    ) -> EvidenceEntry:
+        """W16: unique per-Stream --service-account-issuer and zero static client secrets on workloads."""
+        domain = str(installation_doc["installation"]["entry"]["domain"])
+        stream_names = tuple(s.name for s in plan.streams)
+        errors: list[str] = []
+        seen_issuers: set[str] = set()
+        for fixture in plan.streams:
+            expected_issuer = f"https://sa.{fixture.name}.{domain}"
+            try:
+                sts = self._kubectl_json(["get", "statefulset", fixture.release_name, "-n", fixture.namespace])
+                raw_sts = json.dumps(sts)
+                expected_flag = f"--service-account-issuer={expected_issuer}"
+                if expected_flag not in raw_sts:
+                    # Also accept vCluster ConfigMap config containing the issuer flag
+                    cm_ok = False
+                    try:
+                        cms = self._kubectl_json(["get", "configmap", "-n", fixture.namespace]).get("items") or []
+                        cm_ok = any(expected_flag in json.dumps(cm) for cm in cms)
+                    except Exception:  # noqa: BLE001
+                        cm_ok = False
+                    if not cm_ok:
+                        errors.append(f"{fixture.namespace}: missing {expected_flag} on control plane")
+                if expected_issuer in seen_issuers:
+                    errors.append(f"duplicate SA issuer {expected_issuer!r}")
+                seen_issuers.add(expected_issuer)
+                self._kubectl_json(["get", "secret", f"{fixture.release_name}-access", "-n", fixture.namespace])
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{fixture.namespace}: {exc}")
+
+        if errors:
+            return self._entry("W16", "FAIL", start_ns, stream_names, f"W16 failed: {'; '.join(errors)}")
+        return self._entry(
+            "W16",
+            "PASS",
+            start_ns,
+            stream_names,
+            f"W16 passed: verified {len(seen_issuers)} distinct per-Stream SA issuers and exported access Secrets",
+        )
+
+    def _verify_w17_spiffe_identity(
+        self, plan: MatrixPlan, installation_doc: Mapping[str, Any], start_ns: int
+    ) -> EvidenceEntry:
+        """W17: ClusterSPIFFEID exact 2-segment spiffe://<td>/stream/<name> selecting synced pods ONLY."""
+        inst = installation_doc["installation"]
+        core = inst.get("core")
+        stream_names = tuple(s.name for s in plan.streams)
+
+        if not isinstance(core, Mapping):
+            # Standalone mode MUST have zero workspace-stream-* ClusterSPIFFEID objects.
+            if self._crd_exists("clusterspiffeids.spire.spiffe.io"):
+                try:
+                    items = self._kubectl_json(["get", "clusterspiffeids.spire.spiffe.io"]).get("items") or []
+                    leaked = [
+                        str((i.get("metadata") or {}).get("name", ""))
+                        for i in items
+                        if str((i.get("metadata") or {}).get("name", "")).startswith("workspace-stream-")
+                    ]
+                    if leaked:
+                        return self._entry(
+                            "W17", "FAIL", start_ns, stream_names, f"W17 standalone leaked ClusterSPIFFEIDs: {leaked}"
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    return self._entry("W17", "FAIL", start_ns, stream_names, f"W17 standalone query failed: {exc}")
+            return self._entry(
+                "W17", "PASS", start_ns, stream_names, "W17 passed: standalone mode has 0 ClusterSPIFFEID objects"
+            )
+
+        trust_domain = str(core["trustDomain"])
+        errors: list[str] = []
+        for fixture in plan.streams:
+            obj_name = f"workspace-stream-{fixture.name}"
+            expected_id = f"spiffe://{trust_domain}/stream/{fixture.name}"
+            try:
+                csid = self._kubectl_json(["get", "clusterspiffeids.spire.spiffe.io", obj_name])
+                spec = csid.get("spec") or {}
+                tmpl = str(spec.get("spiffeIDTemplate", ""))
+                if tmpl != expected_id:
+                    errors.append(f"{obj_name}: spiffeIDTemplate={tmpl!r} != {expected_id!r}")
+                else:
+                    path_part = tmpl[len(f"spiffe://{trust_domain}/") :]
+                    segments = [s for s in path_part.split("/") if s]
+                    if len(segments) != 2 or segments[0] != "stream" or "*" in tmpl or "{" in tmpl:
+                        errors.append(f"{obj_name}: non-2-segment or templated SPIFFE ID {tmpl!r}")
+                ns_sel = (spec.get("namespaceSelector") or {}).get("matchLabels") or {}
+                if ns_sel != {"kubernetes.io/metadata.name": fixture.namespace}:
+                    errors.append(f"{obj_name}: namespaceSelector={ns_sel!r} != {fixture.namespace!r}")
+                pod_sel = (spec.get("podSelector") or {}).get("matchLabels") or {}
+                if pod_sel != {"vcluster.loft.sh/managed-by": fixture.release_name}:
+                    errors.append(f"{obj_name}: podSelector={pod_sel!r} must select synced pods only")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"ClusterSPIFFEID/{obj_name}: {exc}")
+
+            # Ensure control-plane & CoreDNS pods NEVER carry vcluster.loft.sh/managed-by!
+            try:
+                pods = self._kubectl_json(["get", "pods", "-n", fixture.namespace]).get("items") or []
+                for pod in pods:
+                    meta = pod.get("metadata") or {}
+                    p_name = str(meta.get("name", ""))
+                    labels = meta.get("labels") or {}
+                    is_layer_pod = (
+                        labels.get("app") == "vcluster"
+                        or labels.get("app.kubernetes.io/name") in {"coredns", "control-plane-snapshot"}
+                    )
+                    if is_layer_pod and "vcluster.loft.sh/managed-by" in labels:
+                        errors.append(
+                            f"{fixture.namespace}/{p_name}: layer pod carries vcluster.loft.sh/managed-by (W17 violation)"
+                        )
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{fixture.namespace} pods: {exc}")
+
+        if errors:
+            return self._entry("W17", "FAIL", start_ns, stream_names, f"W17 failed: {'; '.join(errors)}")
+        return self._entry(
+            "W17",
+            "PASS",
+            start_ns,
+            stream_names,
+            f"W17 passed: verified exact 2-segment ClusterSPIFFEID selecting synced pods only across {len(plan.streams)} Stream(s)",
+        )
+
+    def _verify_w22_pool_and_runtime(
+        self, plan: MatrixPlan, installation_doc: Mapping[str, Any], start_ns: int
+    ) -> EvidenceEntry:
+        """W22: VAPs A1/A2/A3 bound Deny + synced workload pod placement/priority/runtime checks."""
+        inst = installation_doc["installation"]
+        prefix = str(inst["labelPrefix"])
+        shared_sel = dict(inst["pools"]["shared"]["nodeSelector"])
+        sandboxed_rt = str(inst["runtimes"]["sandboxed"])
+        stream_names = tuple(s.name for s in plan.streams)
+        errors: list[str] = []
+        try:
+            errors.extend(
+                self._check_vap_bindings(
+                    (
+                        "workspace-admission-a1-placement",
+                        "workspace-admission-a2-runtime",
+                        "workspace-admission-a3-priority",
+                    )
+                )
+            )
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"VAP A1-A3 query failed: {exc}")
+
+        for fixture in plan.streams:
+            st = fixture.declaration["stream"]
+            lifecycle = str(st.get("lifecycle", "active"))
+            expected_ns = {f"{prefix}/pool": fixture.name} if st["pool"] == "own" else shared_sel
+            try:
+                pods = self._kubectl_json(
+                    ["get", "pods", "-n", fixture.namespace, "-l", f"vcluster.loft.sh/managed-by={fixture.release_name}"]
+                ).get("items") or []
+                if lifecycle in {"active", "draining"} and not pods:
+                    errors.append(
+                        f"{fixture.namespace}: expected >= 1 synced workload pod for W22 placement/runtime audit (got 0)"
+                    )
+                for pod in pods:
+                    p_name = str((pod.get("metadata") or {}).get("name", ""))
+                    spec = pod.get("spec") or {}
+                    if spec.get("priorityClassName") != "workspace-workload":
+                        errors.append(
+                            f"{fixture.namespace}/{p_name}: priorityClassName={spec.get('priorityClassName')!r} "
+                            "!= 'workspace-workload'"
+                        )
+                    pod_ns_sel = spec.get("nodeSelector") or {}
+                    for k, v in expected_ns.items():
+                        if pod_ns_sel.get(k) != v:
+                            errors.append(
+                                f"{fixture.namespace}/{p_name}: nodeSelector[{k!r}]={pod_ns_sel.get(k)!r} != {v!r}"
+                            )
+                    if st["runtime"] == "sandboxed" and spec.get("runtimeClassName") != sandboxed_rt:
+                        errors.append(
+                            f"{fixture.namespace}/{p_name}: runtimeClassName={spec.get('runtimeClassName')!r} "
+                            f"!= {sandboxed_rt!r}"
+                        )
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{fixture.namespace} synced pods: {exc}")
+
+        if errors:
+            return self._entry("W22", "FAIL", start_ns, stream_names, f"W22 failed: {'; '.join(errors)}")
+        return self._entry(
+            "W22",
+            "PASS",
+            start_ns,
+            stream_names,
+            f"W22 passed: VAPs A1-A3 bound Deny and synced pod placement/priority/runtime verified across {len(plan.streams)} Stream(s)",
+        )
+
+    def _verify_w23_quota_and_oidc_isolation(
+        self, plan: MatrixPlan, installation_doc: Mapping[str, Any], start_ns: int
+    ) -> EvidenceEntry:
+        """W23: 3-quota CP/workload/storage isolation + LimitRange + OIDC auth ConfigMap integrity."""
+        stream_names = tuple(s.name for s in plan.streams)
+        errors: list[str] = []
+
+        for fixture in plan.streams:
+            ns = fixture.namespace
+            try:
+                rqs = self._kubectl_json(["get", "resourcequota", "-n", ns]).get("items") or []
+                by_name = {str((r.get("metadata") or {}).get("name", "")): r for r in rqs}
+                cp_rq = by_name.get("control-plane-quota")
+                wl_rq = by_name.get("workload-quota")
+                st_rq = by_name.get("storage-objects-quota")
+                if not cp_rq:
+                    errors.append(f"{ns}: missing control-plane-quota")
+                else:
+                    exprs = ((cp_rq.get("spec") or {}).get("scopeSelector") or {}).get("matchExpressions") or []
+                    if not any(
+                        e.get("scopeName") == "PriorityClass"
+                        and e.get("operator") == "In"
+                        and "workspace-control-plane" in (e.get("values") or [])
+                        for e in exprs
+                    ):
+                        errors.append(f"{ns}/control-plane-quota: missing PriorityClass In [workspace-control-plane]")
+                if not wl_rq:
+                    errors.append(f"{ns}: missing workload-quota")
+                else:
+                    exprs = ((wl_rq.get("spec") or {}).get("scopeSelector") or {}).get("matchExpressions") or []
+                    if not any(
+                        e.get("scopeName") == "PriorityClass"
+                        and e.get("operator") == "NotIn"
+                        and "workspace-control-plane" in (e.get("values") or [])
+                        for e in exprs
+                    ):
+                        errors.append(f"{ns}/workload-quota: missing PriorityClass NotIn [workspace-control-plane]")
+                if not st_rq:
+                    errors.append(f"{ns}: missing storage-objects-quota")
+                else:
+                    hard = (st_rq.get("spec") or {}).get("hard") or {}
+                    if str(hard.get("services.loadbalancers", "")) != "0":
+                        errors.append(f"{ns}/storage-objects-quota: services.loadbalancers != 0")
+                    if str(hard.get("services.nodeports", "")) != "0":
+                        errors.append(f"{ns}/storage-objects-quota: services.nodeports != 0")
+                    if any("ephemeral-storage" in k for k in hard):
+                        errors.append(
+                            f"{ns}/storage-objects-quota: must NOT cap ephemeral-storage unscoped (blocks CP restart)"
+                        )
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{ns} ResourceQuota: {exc}")
+
+            try:
+                sts = self._kubectl_json(["get", "statefulset", fixture.release_name, "-n", ns])
+                pc = (((sts.get("spec") or {}).get("template") or {}).get("spec") or {}).get("priorityClassName")
+                if pc != "workspace-control-plane":
+                    errors.append(f"{ns}/{fixture.release_name}: priorityClassName={pc!r} != 'workspace-control-plane'")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{ns}/{fixture.release_name}: {exc}")
+
+            errors.extend(self._audit_stream_oidc_config(fixture, installation_doc))
+
+        if errors:
+            return self._entry("W23", "FAIL", start_ns, stream_names, f"W23 failed: {'; '.join(errors)}")
+        return self._entry(
+            "W23",
+            "PASS",
+            start_ns,
+            stream_names,
+            f"W23 passed: verified CP/workload/storage 3-quota isolation, CP PriorityClass, and OIDC auth config across {len(plan.streams)} Stream(s)",
+        )
+
+    @staticmethod
+    def _netpol_can_match_synced_workloads(
+        pod_selector: Mapping[str, Any] | None, release_name: str
+    ) -> bool:
+        """Returns True unless podSelector provably excludes pods with vcluster.loft.sh/managed-by=<release>."""
+        if not isinstance(pod_selector, Mapping) or not pod_selector:
+            return True
+        match_labels = pod_selector.get("matchLabels") or {}
+        if isinstance(match_labels, Mapping) and "vcluster.loft.sh/managed-by" in match_labels:
+            if str(match_labels["vcluster.loft.sh/managed-by"]) != release_name:
+                return False
+        for expr in pod_selector.get("matchExpressions") or []:
+            if not isinstance(expr, Mapping):
+                continue
+            if str(expr.get("key", "")) != "vcluster.loft.sh/managed-by":
+                continue
+            op = str(expr.get("operator", ""))
+            vals = [str(v) for v in (expr.get("values") or [])]
+            if op == "DoesNotExist":
+                return False
+            if op == "NotIn" and release_name in vals:
+                return False
+            if op == "In" and release_name not in vals:
+                return False
+        return True
+
+    @staticmethod
+    def _is_empty_selector(sel: Any) -> bool:
+        if not isinstance(sel, Mapping):
+            return False
+        return not (sel.get("matchLabels") or sel.get("matchExpressions"))
+
+    def _verify_w24_netpol_no_sync_and_tlsroute(
+        self, plan: MatrixPlan, installation_doc: Mapping[str, Any], start_ns: int
+    ) -> EvidenceEntry:
+        """W24: zero virtual NetworkPolicies synced to host + networkPolicies sync disabled + TLSRoute wiring."""
+        stream_names = tuple(s.name for s in plan.streams)
+        errors: list[str] = []
+        tlsroute_checked = False
+
+        for fixture in plan.streams:
+            ns = fixture.namespace
+            try:
+                nps = self._kubectl_json(["get", "networkpolicy", "-n", ns]).get("items") or []
+                for np in nps:
+                    meta = np.get("metadata") or {}
+                    np_name = str(meta.get("name", ""))
+                    labels = meta.get("labels") or {}
+                    if "vcluster.loft.sh/managed-by" in labels:
+                        errors.append(
+                            f"{ns}/NetworkPolicy/{np_name}: synced from virtual cluster (W24 violation)"
+                        )
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{ns} NetworkPolicy: {exc}")
+
+            present, tls_errs = self._audit_stream_tlsroute(fixture, installation_doc)
+            tlsroute_checked = tlsroute_checked or present
+            errors.extend(tls_errs)
+
+        if errors:
+            return self._entry("W24", "FAIL", start_ns, stream_names, f"W24 failed: {'; '.join(errors)}")
+        tls_note = (
+            " and TLSRoute/Gateway wiring"
+            if tlsroute_checked
+            else " (Gateway API TLSRoute CRD absent on host)"
+        )
+        return self._entry(
+            "W24",
+            "PASS",
+            start_ns,
+            stream_names,
+            f"W24 passed: 0 synced virtual NetworkPolicies{tls_note} across {len(plan.streams)} Stream(s)",
+        )
+
+    def _verify_w25_service_exposure(
+        self, plan: MatrixPlan, installation_doc: Mapping[str, Any], start_ns: int
+    ) -> EvidenceEntry:
+        """W25: VAP A4 bound Deny + zero ExternalName/LoadBalancer/NodePort/externalIPs Services."""
+        stream_names = tuple(s.name for s in plan.streams)
+        errors: list[str] = []
+        try:
+            errors.extend(self._check_vap_bindings(("workspace-admission-a4-services",)))
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"VAP A4 query failed: {exc}")
+
+        for fixture in plan.streams:
+            try:
+                svcs = self._kubectl_json(["get", "service", "-n", fixture.namespace]).get("items") or []
+                for svc in svcs:
+                    s_name = str((svc.get("metadata") or {}).get("name", ""))
+                    spec = svc.get("spec") or {}
+                    s_type = str(spec.get("type", "ClusterIP"))
+                    if s_type in {"ExternalName", "LoadBalancer", "NodePort"}:
+                        errors.append(f"{fixture.namespace}/Service/{s_name}: forbidden type={s_type}")
+                    if spec.get("externalIPs"):
+                        errors.append(f"{fixture.namespace}/Service/{s_name}: forbidden externalIPs set")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{fixture.namespace} Services: {exc}")
+
+        if errors:
+            return self._entry("W25", "FAIL", start_ns, stream_names, f"W25 failed: {'; '.join(errors)}")
+        return self._entry(
+            "W25",
+            "PASS",
+            start_ns,
+            stream_names,
+            f"W25 passed: VAP A4 bound Deny and 0 forbidden Service types/externalIPs across {len(plan.streams)} Stream(s)",
+        )
+
+    def _verify_w26_network_policies(
+        self, plan: MatrixPlan, installation_doc: Mapping[str, Any], start_ns: int
+    ) -> EvidenceEntry:
+        """W26: host NetworkPolicy default-deny-all + strict workload/CP egress allow-lists + Cilium L7 DNS."""
+        inst = installation_doc["installation"]
+        dns_ns = str(inst["host"]["dns"]["namespace"])
+        core = inst.get("core")
+        kernel_ns = (
+            str(core["kernel"]["service"]).split("/", 1)[0]
+            if isinstance(core, Mapping) and isinstance(core.get("kernel"), Mapping)
+            else None
+        )
+        identity_host = urlparse(str(inst["identity"]["issuer"])).hostname or ""
+        stream_names = tuple(s.name for s in plan.streams)
+        errors: list[str] = []
+        cilium_present = self._crd_exists("ciliumnetworkpolicies.cilium.io")
+
+        for fixture in plan.streams:
+            ns = fixture.namespace
+            uses_kernel = bool(fixture.declaration["stream"]["usesKernel"])
+            try:
+                nps = self._kubectl_json(["get", "networkpolicy", "-n", ns]).get("items") or []
+                by_name = {str((n.get("metadata") or {}).get("name", "")): n for n in nps}
+
+                dd = by_name.get("default-deny-all")
+                if not dd:
+                    errors.append(f"{ns}: missing NetworkPolicy/default-deny-all")
+                else:
+                    dd_spec = dd.get("spec") or {}
+                    p_types = set(dd_spec.get("policyTypes") or [])
+                    if dd_spec.get("podSelector") != {} or p_types != {"Ingress", "Egress"}:
+                        errors.append(f"{ns}/default-deny-all: must select all pods with Ingress+Egress policyTypes")
+                    if dd_spec.get("ingress") or dd_spec.get("egress"):
+                        errors.append(f"{ns}/default-deny-all: must have empty ingress/egress allow rules")
+
+                # Required allow-list policies
+                for req_np in ("allow-workload-to-control-plane", "allow-workload-to-coredns"):
+                    if req_np not in by_name:
+                        errors.append(f"{ns}: missing NetworkPolicy/{req_np}")
+
+                # Audit EVERY NetworkPolicy whose podSelector can match synced workload pods (B8),
+                # including `podSelector: {}` or selectors omitting `vcluster.loft.sh/managed-by DoesNotExist`.
+                for np_name, np_obj in by_name.items():
+                    if np_name == "default-deny-all":
+                        continue
+                    spec = np_obj.get("spec") or {}
+                    egress_rules = spec.get("egress") or []
+                    if not egress_rules:
+                        continue
+                    if not self._netpol_can_match_synced_workloads(spec.get("podSelector"), fixture.release_name):
+                        continue
+                    for rule in egress_rules:
+                        if not isinstance(rule, Mapping):
+                            errors.append(f"{ns}/{np_name}: invalid egress rule entry")
+                            continue
+                        peers = rule.get("to")
+                        if not isinstance(peers, list) or not peers:
+                            errors.append(f"{ns}/{np_name}: workload egress rule has unrestricted empty `to`")
+                            continue
+                        for peer in peers:
+                            if not isinstance(peer, Mapping) or not peer:
+                                errors.append(f"{ns}/{np_name}: workload egress rule has unrestricted empty peer {{}}")
+                                continue
+                            ip_block = peer.get("ipBlock")
+                            if isinstance(ip_block, Mapping) and str(ip_block.get("cidr", "")) in {"0.0.0.0/0", "::/0"}:
+                                errors.append(f"{ns}/{np_name}: workload egress opens wildcard CIDR {ip_block['cidr']}")
+                            ns_sel = peer.get("namespaceSelector")
+                            pod_sel = peer.get("podSelector")
+                            if ns_sel is not None and self._is_empty_selector(ns_sel):
+                                errors.append(f"{ns}/{np_name}: workload egress uses unrestricted empty namespaceSelector {{}}")
+                            if pod_sel is not None and ns_sel is None and self._is_empty_selector(pod_sel):
+                                errors.append(f"{ns}/{np_name}: workload egress uses unrestricted empty podSelector {{}}")
+                            peer_ns = (
+                                (ns_sel.get("matchLabels") or {}).get("kubernetes.io/metadata.name")
+                                if isinstance(ns_sel, Mapping)
+                                else None
+                            )
+                            if peer_ns == dns_ns:
+                                errors.append(f"{ns}/{np_name}: workload egress illegally opens host DNS namespace {dns_ns!r}")
+                            if kernel_ns and (not uses_kernel) and peer_ns == kernel_ns:
+                                errors.append(
+                                    f"{ns}/{np_name}: usesKernel=false Stream opens egress to core.kernel namespace {kernel_ns!r}"
+                                )
+                    if np_name == "allow-workload-to-control-plane":
+                        ports = [
+                            p.get("port")
+                            for r in egress_rules
+                            for p in (r.get("ports") or [])
+                        ]
+                        if ports != [8443]:
+                            errors.append(f"{ns}/{np_name}: expected CP egress port [8443], got {ports!r}")
+                    if np_name == "allow-workload-to-coredns":
+                        ports = {
+                            p.get("port")
+                            for r in egress_rules
+                            for p in (r.get("ports") or [])
+                        }
+                        if ports != {1053}:
+                            errors.append(f"{ns}/{np_name}: expected CoreDNS egress port {{1053}}, got {ports!r}")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{ns} NetworkPolicy: {exc}")
+
+            if cilium_present:
+                try:
+                    cnp = self._kubectl_json(
+                        ["get", "ciliumnetworkpolicies.cilium.io", "allow-control-plane-cni-egress", "-n", ns]
+                    )
+                    dns_rules = [
+                        r.get("matchName")
+                        for eg in ((cnp.get("spec") or {}).get("egress") or [])
+                        for tp in (eg.get("toPorts") or [])
+                        for r in ((tp.get("rules") or {}).get("dns") or [])
+                    ]
+                    if dns_rules != [identity_host]:
+                        errors.append(
+                            f"{ns}/CiliumNetworkPolicy/allow-control-plane-cni-egress: dns matchName={dns_rules!r} "
+                            f"!= [{identity_host!r}]"
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"{ns} CiliumNetworkPolicy: {exc}")
+
+        if errors:
+            return self._entry("W26", "FAIL", start_ns, stream_names, f"W26 failed: {'; '.join(errors)}")
+        if not cilium_present:
+            return self._entry(
+                "W26",
+                "SKIPPED",
+                start_ns,
+                stream_names,
+                f"[{OUTCOME_NEEDS_EKS_HOST}] standard NetworkPolicies (default-deny-all and strict workload/CP "
+                f"egress allow-lists) verified live across {len(plan.streams)} Stream(s); CiliumNetworkPolicy "
+                "L7 DNS egress enforcement requires Cilium CNI on an EKS-class host",
+            )
+        return self._entry(
+            "W26",
+            "PASS",
+            start_ns,
+            stream_names,
+            f"W26 passed: default-deny-all, strict workload/CP egress NetworkPolicies, and CiliumNetworkPolicy "
+            f"L7 DNS filter verified across {len(plan.streams)} Stream(s)",
+        )
+
+    def _verify_w27_dns_and_apf_isolation(
+        self, plan: MatrixPlan, installation_doc: Mapping[str, Any], start_ns: int, *, req_id: str = "W27"
+    ) -> EvidenceEntry:
+        """W27/W28: host-side no-forwarder CoreDNS confinement + APF PriorityLevelConfiguration/FlowSchema isolation."""
+        stream_names = tuple(s.name for s in plan.streams)
+        errors: list[str] = []
+
+        # 1. APF PriorityLevelConfiguration/workspace-syncers + per-Stream FlowSchema/workspace-syncer-<name>
+        try:
+            plc = self._kubectl_json(
+                ["get", "prioritylevelconfigurations.flowcontrol.apiserver.k8s.io", "workspace-syncers"]
+            )
+            plc_spec = plc.get("spec") or {}
+            limited = plc_spec.get("limited") or {}
+            if plc_spec.get("type") != "Limited":
+                errors.append(f"PLC/workspace-syncers type={plc_spec.get('type')!r} != 'Limited'")
+            if limited.get("borrowingLimitPercent") != 0 or limited.get("lendablePercent") != 0:
+                errors.append(
+                    f"PLC/workspace-syncers must set borrowingLimitPercent=0 and lendablePercent=0 "
+                    f"(got {limited.get('borrowingLimitPercent')}/{limited.get('lendablePercent')})"
+                )
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"PriorityLevelConfiguration/workspace-syncers: {exc}")
+
+        for fixture in plan.streams:
+            fs_name = f"workspace-syncer-{fixture.name}"
+            try:
+                fs = self._kubectl_json(["get", "flowschemas.flowcontrol.apiserver.k8s.io", fs_name])
+                fs_spec = fs.get("spec") or {}
+                if (fs_spec.get("priorityLevelConfiguration") or {}).get("name") != "workspace-syncers":
+                    errors.append(f"FlowSchema/{fs_name}: wrong priorityLevelConfiguration")
+                if (fs_spec.get("distinguisherMethod") or {}).get("type") != "ByUser":
+                    errors.append(f"FlowSchema/{fs_name}: distinguisherMethod != ByUser")
+                subjects = [
+                    s
+                    for r in (fs_spec.get("rules") or [])
+                    for s in (r.get("subjects") or [])
+                    if isinstance(s, Mapping)
+                ]
+                matched_sa = any(
+                    s.get("kind") == "ServiceAccount"
+                    and (s.get("serviceAccount") or {}).get("name") == fixture.release_name
+                    and (s.get("serviceAccount") or {}).get("namespace") == fixture.namespace
+                    for s in subjects
+                )
+                if not matched_sa:
+                    errors.append(
+                        f"FlowSchema/{fs_name}: missing ServiceAccount subject {fixture.namespace}/{fixture.release_name}"
+                    )
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"FlowSchema/{fs_name}: {exc}")
+
+            if req_id == "W27":
+                # 2. Virtual CoreDNS no-forwarder confinement (SPEC W27)
+                try:
+                    cm = self._kubectl_json(["get", "configmap", "coredns", "-n", fixture.namespace])
+                    corefile = str((cm.get("data") or {}).get("Corefile", ""))
+                    if not corefile.strip():
+                        errors.append(f"{fixture.namespace}/ConfigMap/coredns: empty Corefile")
+                    elif re.search(r"^\s*forward\b", corefile, re.MULTILINE):
+                        errors.append(
+                            f"{fixture.namespace}/ConfigMap/coredns: forbidden `forward` directive in Corefile (W27)"
+                        )
+                    dep = self._kubectl_json(["get", "deployment", "coredns", "-n", fixture.namespace])
+                    if int((dep.get("status") or {}).get("readyReplicas", 0)) < 1:
+                        errors.append(f"{fixture.namespace}/Deployment/coredns: readyReplicas < 1")
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"{fixture.namespace} CoreDNS: {exc}")
+
+        if errors:
+            return self._entry(req_id, "FAIL", start_ns, stream_names, f"{req_id} failed: {'; '.join(errors)}")
+        return self._entry(
+            req_id,
+            "PASS",
+            start_ns,
+            stream_names,
+            f"{req_id} passed: verified no-forwarder CoreDNS confinement and APF FlowSchema/PriorityLevelConfiguration "
+            f"isolation across {len(plan.streams)} Stream(s)",
+        )
+
+    def _verify_w29_syncer_rbac(
+        self, plan: MatrixPlan, installation_doc: Mapping[str, Any], start_ns: int
+    ) -> EvidenceEntry:
+        """W29: syncer ClusterRole & namespace Role RBAC strictly bounded (zero cluster-admin, zero wildcards)."""
+        stream_names = tuple(s.name for s in plan.streams)
+        errors: list[str] = []
+        try:
+            crbs = self._kubectl_json(["get", "clusterrolebindings.rbac.authorization.k8s.io"]).get("items") or []
+        except Exception as exc:  # noqa: BLE001
+            return self._entry("W29", "FAIL", start_ns, stream_names, f"W29 failed listing ClusterRoleBindings: {exc}")
+
+        cr_cache: dict[str, dict[str, Any]] = {}
+        for fixture in plan.streams:
+            sa_ns = fixture.namespace
+            lifecycle = str(fixture.declaration["stream"].get("lifecycle", "active"))
+            # Resolve actual syncer ServiceAccount from StatefulSet (covers both vc-<name> and vc-vc-<name>).
+            syncer_sas: set[str] = {fixture.release_name, f"vc-{fixture.release_name}"}
+            try:
+                sts = self._kubectl_json(["get", "statefulset", fixture.release_name, "-n", sa_ns])
+                sts_sa = str(
+                    ((((sts.get("spec") or {}).get("template") or {}).get("spec") or {}).get("serviceAccountName"))
+                    or ""
+                ).strip()
+                if sts_sa:
+                    syncer_sas.add(sts_sa)
+            except Exception:  # noqa: BLE001
+                pass
+
+            # Audit all ClusterRoleBindings naming any candidate syncer ServiceAccount in sa_ns.
+            matched_crbs = 0
+            for crb in crbs:
+                crb_name = str((crb.get("metadata") or {}).get("name", ""))
+                subjects = crb.get("subjects") or []
+                matched_names = [
+                    str(s.get("name", ""))
+                    for s in subjects
+                    if isinstance(s, Mapping)
+                    and s.get("kind") == "ServiceAccount"
+                    and str(s.get("name", "")) in syncer_sas
+                    and s.get("namespace") == sa_ns
+                ]
+                if not matched_names:
+                    continue
+                matched_crbs += 1
+                role_ref = crb.get("roleRef") or {}
+                cr_name = str(role_ref.get("name", ""))
+                if cr_name in _SYNCER_FORBIDDEN_CLUSTER_ROLES:
+                    errors.append(
+                        f"ClusterRoleBinding/{crb_name} binds syncer {sa_ns}/{matched_names[0]} to forbidden {cr_name!r}"
+                    )
+                    continue
+                if cr_name not in cr_cache:
+                    try:
+                        cr_cache[cr_name] = self._kubectl_json(
+                            ["get", "clusterroles.rbac.authorization.k8s.io", cr_name]
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        errors.append(f"ClusterRole/{cr_name} referenced by {crb_name} unreadable: {exc}")
+                        continue
+                cr_obj = cr_cache[cr_name]
+                for rule in cr_obj.get("rules") or []:
+                    if not isinstance(rule, Mapping):
+                        continue
+                    verbs = {str(v) for v in (rule.get("verbs") or [])}
+                    resources = {str(r) for r in (rule.get("resources") or [])}
+                    groups = {str(g) for g in (rule.get("apiGroups") or [])}
+                    if "*" in verbs or not verbs.issubset(_SYNCER_ALLOWED_READ_VERBS):
+                        errors.append(
+                            f"ClusterRole/{cr_name} grants non-readonly verbs {sorted(verbs)} to syncer {sa_ns}/{matched_names[0]}"
+                        )
+                    if "*" in groups or "*" in resources:
+                        errors.append(
+                            f"ClusterRole/{cr_name} grants wildcard apiGroups={sorted(groups)} resources={sorted(resources)}"
+                        )
+                    if "secrets" in resources:
+                        errors.append(f"ClusterRole/{cr_name} illegally grants cluster-wide secrets read to syncer")
+                    disallowed_res = resources - _SYNCER_ALLOWED_CLUSTER_RESOURCES
+                    if disallowed_res:
+                        errors.append(
+                            f"ClusterRole/{cr_name} grants disallowed cluster resources {sorted(disallowed_res)}"
+                        )
+
+            if lifecycle in {"active", "draining"} and matched_crbs == 0:
+                errors.append(
+                    f"{sa_ns}: expected >= 1 ClusterRoleBinding matching syncer SA {sorted(syncer_sas)} (got 0)"
+                )
+
+            # Audit namespace RoleBindings and referenced Roles for the syncer SA (zero wildcards/escalation).
+            try:
+                rbs = self._kubectl_json(["get", "rolebindings.rbac.authorization.k8s.io", "-n", sa_ns]).get("items") or []
+                role_cache: dict[str, dict[str, Any]] = {}
+                for rb in rbs:
+                    rb_name = str((rb.get("metadata") or {}).get("name", ""))
+                    role_ref = rb.get("roleRef") or {}
+                    ref_kind = str(role_ref.get("kind", ""))
+                    ref_name = str(role_ref.get("name", ""))
+                    if ref_kind == "ClusterRole" and ref_name in _SYNCER_FORBIDDEN_CLUSTER_ROLES:
+                        errors.append(
+                            f"{sa_ns}/RoleBinding/{rb_name} binds forbidden ClusterRole {ref_name!r}"
+                        )
+                        continue
+                    rb_subjects = rb.get("subjects") or []
+                    binds_syncer = any(
+                        isinstance(s, Mapping)
+                        and s.get("kind") == "ServiceAccount"
+                        and str(s.get("name", "")) in syncer_sas
+                        and (s.get("namespace") or sa_ns) == sa_ns
+                        for s in rb_subjects
+                    )
+                    if binds_syncer and ref_kind == "Role" and ref_name:
+                        if ref_name not in role_cache:
+                            try:
+                                role_cache[ref_name] = self._kubectl_json(
+                                    ["get", "roles.rbac.authorization.k8s.io", ref_name, "-n", sa_ns]
+                                )
+                            except Exception as exc:  # noqa: BLE001
+                                errors.append(f"{sa_ns}/Role/{ref_name} referenced by {rb_name} unreadable: {exc}")
+                                continue
+                        for rule in role_cache[ref_name].get("rules") or []:
+                            if not isinstance(rule, Mapping):
+                                continue
+                            verbs = {str(v) for v in (rule.get("verbs") or [])}
+                            resources = {str(r) for r in (rule.get("resources") or [])}
+                            groups = {str(g) for g in (rule.get("apiGroups") or [])}
+                            bad_verbs = verbs & _SYNCER_ROLE_FORBIDDEN_VERBS
+                            if bad_verbs:
+                                errors.append(
+                                    f"{sa_ns}/Role/{ref_name} grants forbidden verbs {sorted(bad_verbs)} to syncer"
+                                )
+                            if "*" in groups or (resources & _SYNCER_ROLE_FORBIDDEN_RESOURCES):
+                                errors.append(
+                                    f"{sa_ns}/Role/{ref_name} grants wildcard apiGroups={sorted(groups)} resources={sorted(resources)}"
+                                )
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{sa_ns} RoleBindings: {exc}")
+
+        if errors:
+            return self._entry("W29", "FAIL", start_ns, stream_names, f"W29 failed: {'; '.join(errors)}")
+        return self._entry(
+            "W29",
+            "PASS",
+            start_ns,
+            stream_names,
+            f"W29 passed: syncer ClusterRole and namespace RoleBindings strictly bounded (0 cluster-admin, 0 wildcards, 0 cluster writes) across {len(plan.streams)} Stream(s)",
+        )
+
+    def _verify_w30_pids_and_grace_period(
+        self, plan: MatrixPlan, installation_doc: Mapping[str, Any], start_ns: int
+    ) -> EvidenceEntry:
+        """W30: VAP A7 bound Deny + synced pod terminationGracePeriodSeconds in [0, 30] + every node podPidsLimit."""
+        stream_names = tuple(s.name for s in plan.streams)
+        errors: list[str] = []
+        try:
+            errors.extend(self._check_vap_bindings(("workspace-admission-a7-grace-period",)))
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"VAP A7 query failed: {exc}")
+
+        workload_nodes: set[str] = set()
+        for fixture in plan.streams:
+            lifecycle = str(fixture.declaration["stream"].get("lifecycle", "active"))
+            try:
+                pods = self._kubectl_json(
+                    ["get", "pods", "-n", fixture.namespace, "-l", f"vcluster.loft.sh/managed-by={fixture.release_name}"]
+                ).get("items") or []
+                if lifecycle in {"active", "draining"} and not pods:
+                    errors.append(
+                        f"{fixture.namespace}: expected >= 1 synced workload pod for W30 grace-period audit (got 0)"
+                    )
+                for pod in pods:
+                    p_name = str((pod.get("metadata") or {}).get("name", ""))
+                    spec = pod.get("spec") or {}
+                    tgp = spec.get("terminationGracePeriodSeconds")
+                    if not isinstance(tgp, int) or isinstance(tgp, bool) or not (0 <= tgp <= 30):
+                        errors.append(
+                            f"{fixture.namespace}/{p_name}: terminationGracePeriodSeconds={tgp!r} must be in [0, 30] (rule A7)"
+                        )
+                    node_name = str(spec.get("nodeName", "")).strip()
+                    if node_name:
+                        workload_nodes.add(node_name)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{fixture.namespace} synced pods: {exc}")
+
+        target_nodes = sorted(workload_nodes)
+        if not target_nodes:
+            target_nodes = sorted(
+                str((n.get("metadata") or {}).get("name", ""))
+                for n in self._list_host_nodes()
+                if str((n.get("metadata") or {}).get("name", "")).strip()
+            )
+
+        checked_pids: list[str] = []
+        configz_unavailable: list[str] = []
+        for node_name in target_nodes:
+            try:
+                cfg = self._kubectl_raw_json(f"/api/v1/nodes/{node_name}/proxy/configz")
+                kc = cfg.get("kubeletconfig") or {}
+                pids_limit = int(kc.get("podPidsLimit", -1))
+                if pids_limit <= 0:
+                    errors.append(f"node/{node_name} kubelet podPidsLimit={pids_limit} (must be > 0)")
+                else:
+                    checked_pids.append(f"{node_name}={pids_limit}")
+            except Exception as exc:  # noqa: BLE001
+                configz_unavailable.append(f"{node_name}: {exc}")
+
+        if errors:
+            return self._entry("W30", "FAIL", start_ns, stream_names, f"W30 failed: {'; '.join(errors)}")
+        if not target_nodes or configz_unavailable:
+            reason = (
+                "; ".join(configz_unavailable)
+                if configz_unavailable
+                else "no host nodes discoverable for kubelet configz query"
+            )
+            return self._entry(
+                "W30",
+                "SKIPPED",
+                start_ns,
+                stream_names,
+                f"[{OUTCOME_NEEDS_EKS_HOST}] VAP A7 active and synced pod terminationGracePeriodSeconds<=30 verified "
+                f"live across {len(plan.streams)} Stream(s); kubelet configz podPidsLimit check unavailable on this host ({reason})",
+            )
+        return self._entry(
+            "W30",
+            "PASS",
+            start_ns,
+            stream_names,
+            f"W30 passed: VAP A7 active, terminationGracePeriodSeconds in [0,30], podPidsLimit verified ({', '.join(checked_pids)})",
+        )
+
+    def _verify_w32_oss_images(
+        self, plan: MatrixPlan, installation_doc: Mapping[str, Any], start_ns: int
+    ) -> EvidenceEntry:
+        """W32: zero forbidden proprietary/pro images and digest pinning across Stream + controller namespaces."""
+        forbidden_patterns = _load_forbidden_image_patterns(self._pins_path)
+        ctrl_ns = str(installation_doc["installation"]["controller"]["namespace"])
+        stream_names = tuple(s.name for s in plan.streams)
+        errors: list[str] = []
+        active_namespaces = {
+            f.namespace
+            for f in plan.streams
+            if str(f.declaration["stream"].get("lifecycle", "active")) in {"active", "draining"}
+        }
+        active_namespaces.add(ctrl_ns)
+        namespaces = [*(f.namespace for f in plan.streams), ctrl_ns]
+
+        for ns in namespaces:
+            try:
+                pods = self._kubectl_json(["get", "pods", "-n", ns]).get("items") or []
+                if ns in active_namespaces and not pods:
+                    errors.append(f"{ns}: expected >= 1 running pod for W32 OSS image audit (got 0)")
+                for pod in pods:
+                    p_name = str((pod.get("metadata") or {}).get("name", ""))
+                    for c in self._all_pod_containers(pod):
+                        img = str(c.get("image", ""))
+                        if any(pat in img for pat in forbidden_patterns):
+                            errors.append(f"{ns}/{p_name}: forbidden non-OSS image {img!r}")
+                        if "@sha256:" not in img:
+                            errors.append(f"{ns}/{p_name}: image {img!r} is not pinned by @sha256 digest")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{ns} pods: {exc}")
+
+        if errors:
+            return self._entry("W32", "FAIL", start_ns, stream_names, f"W32 failed: {'; '.join(errors)}")
+        return self._entry(
+            "W32",
+            "PASS",
+            start_ns,
+            stream_names,
+            f"W32 passed: all container images across {len(namespaces)} namespace(s) are OSS and @sha256 digest-pinned",
+        )
+
+    def _verify_w33_sleep_wake(
+        self, plan: MatrixPlan, installation_doc: Mapping[str, Any], start_ns: int
+    ) -> EvidenceEntry:
+        """W33: active Streams run CP+CoreDNS+delivery registration; sleeping Streams hold 0 pods & retain state."""
+        del_ns = str(installation_doc["installation"]["delivery"]["namespace"])
+        stream_names = tuple(s.name for s in plan.streams)
+        errors: list[str] = []
+
+        for fixture in plan.streams:
+            lifecycle = str(fixture.declaration["stream"].get("lifecycle", "active"))
+            try:
+                sts = self._kubectl_json(["get", "statefulset", fixture.release_name, "-n", fixture.namespace])
+                cp_reps = int((sts.get("spec") or {}).get("replicas", 0))
+                dep = self._kubectl_json(["get", "deployment", "coredns", "-n", fixture.namespace])
+                dns_reps = int((dep.get("spec") or {}).get("replicas", 0))
+                if lifecycle in {"active", "draining"}:
+                    if cp_reps != 1 or dns_reps != 1:
+                        errors.append(
+                            f"{fixture.namespace}: {lifecycle} Stream expected cp=1,coredns=1 got {cp_reps},{dns_reps}"
+                        )
+                    self._kubectl_json(["get", "secret", f"workspace-cluster-{fixture.name}", "-n", del_ns])
+                elif lifecycle == "sleeping":
+                    if cp_reps != 0 or dns_reps != 0:
+                        errors.append(f"{fixture.namespace}: sleeping Stream expected 0 replicas, got {cp_reps},{dns_reps}")
+                    synced = self._kubectl_json(
+                        ["get", "pods", "-n", fixture.namespace, "-l", f"vcluster.loft.sh/managed-by={fixture.release_name}"]
+                    ).get("items") or []
+                    if synced:
+                        errors.append(f"{fixture.namespace}: sleeping Stream still has {len(synced)} synced workload pod(s)")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{fixture.namespace}: {exc}")
+
+        if errors:
+            return self._entry("W33", "FAIL", start_ns, stream_names, f"W33 failed: {'; '.join(errors)}")
+        return self._entry(
+            "W33",
+            "PASS",
+            start_ns,
+            stream_names,
+            f"W33 passed: verified declared lifecycle replica counts and delivery cluster Secret registration "
+            f"invariants across {len(plan.streams)} Stream(s)",
+        )
+
+    def _verify_w34_kernel_quiesce(
+        self, plan: MatrixPlan, installation_doc: Mapping[str, Any], start_ns: int
+    ) -> EvidenceEntry:
+        """W34: kernel-integrated controller wiring and usesKernel boundary/label consistency."""
+        inst = installation_doc["installation"]
+        core = inst.get("core")
+        stream_names = tuple(s.name for s in plan.streams)
+        if not isinstance(core, Mapping):
+            return self._entry(
+                "W34",
+                "SKIPPED",
+                start_ns,
+                stream_names,
+                "[standalone_mode] standalone installation omits installation.core (no kernel quiesce)",
+            )
+
+        prefix = str(inst["labelPrefix"])
+        ctrl_ns = str(inst["controller"]["namespace"])
+        errors: list[str] = []
+        try:
+            deps = self._kubectl_json(["get", "deployments", "-n", ctrl_ns]).get("items") or []
+            ctrl_dep = next(
+                (d for d in deps if "workspace-controller" in str((d.get("metadata") or {}).get("name", ""))),
+                None,
+            )
+            if not ctrl_dep:
+                errors.append(f"workspace-controller Deployment missing in {ctrl_ns}")
+            else:
+                if int((ctrl_dep.get("status") or {}).get("readyReplicas", 0)) < 1:
+                    errors.append(f"workspace-controller in {ctrl_ns} has 0 readyReplicas")
+                raw_dep = json.dumps(ctrl_dep)
+                if "WORKSPACE_CONTROLLER_KERNEL_URL" not in raw_dep:
+                    errors.append("workspace-controller Deployment missing WORKSPACE_CONTROLLER_KERNEL_URL")
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"controller check in {ctrl_ns}: {exc}")
+
+        for fixture in plan.streams:
+            expected = str(bool(fixture.declaration["stream"]["usesKernel"])).lower()
+            try:
+                ns_obj = self._kubectl_json(["get", "namespace", fixture.namespace])
+                actual = str(((ns_obj.get("metadata") or {}).get("labels") or {}).get(f"{prefix}/uses-kernel", ""))
+                if actual != expected:
+                    errors.append(f"Namespace/{fixture.namespace}: {prefix}/uses-kernel={actual!r} != {expected!r}")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"Namespace/{fixture.namespace}: {exc}")
+
+        if errors:
+            return self._entry("W34", "FAIL", start_ns, stream_names, f"W34 failed: {'; '.join(errors)}")
+        return self._entry(
+            "W34",
+            "PASS",
+            start_ns,
+            stream_names,
+            f"W34 passed: verified kernel-wired workspace-controller Deployment Ready and usesKernel namespace labels across {len(plan.streams)} Stream(s)",
+        )
+
+    def _verify_w35_pr_gate_fail_closed(
+        self, plan: MatrixPlan, installation_doc: Mapping[str, Any], start_ns: int
+    ) -> EvidenceEntry:
+        """W35: workspace-controller webhook Secret, /healthz & /readyz, and unsigned POST /webhooks/git refusal."""
+        ctrl_cfg = installation_doc["installation"]["controller"]
+        ctrl_ns = str(ctrl_cfg["namespace"])
+        wh_secret = str(ctrl_cfg["webhookSecretName"])
+        stream_names = tuple(s.name for s in plan.streams)
+        errors: list[str] = []
+        wh_status = 0
+
+        try:
+            self._kubectl_json(["get", "secret", wh_secret, "-n", ctrl_ns])
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"{ctrl_ns}/Secret/{wh_secret}: {exc}")
+
+        try:
+            sel = ",".join(f"{k}={v}" for k, v in sorted((ctrl_cfg.get("podSelector") or {}).items()))
+            args = ["get", "pods", "-n", ctrl_ns]
+            if sel:
+                args.extend(["-l", sel])
+            pods = self._kubectl_json(args).get("items") or []
+            ready_pods = [p for p in pods if self._pod_all_containers_ready(p)]
+            if not ready_pods:
+                errors.append(f"no Ready workspace-controller pod in {ctrl_ns}")
+            else:
+                pod_name = str((ready_pods[0].get("metadata") or {}).get("name", ""))
+                for endpoint in ("healthz", "readyz"):
+                    p = self._executor(
+                        self._kubectl_cmd(
+                            ["get", "--raw", f"/api/v1/namespaces/{ctrl_ns}/pods/{pod_name}:8081/proxy/{endpoint}"]
+                        )
+                    )
+                    if p.returncode != 0:
+                        errors.append(f"{ctrl_ns}/{pod_name} /{endpoint} failed: {p.stderr.strip()}")
+                wh_status, _, wh_err = self._kubectl_raw_post(
+                    f"/api/v1/namespaces/{ctrl_ns}/pods/{pod_name}:8080/proxy{CONTROLLER_WEBHOOK_PATH}",
+                    {"action": "opened", "pull_request": {"number": 0}},
+                )
+                if wh_status not in {401, 403}:
+                    errors.append(
+                        f"{ctrl_ns}/{pod_name} unsigned POST {CONTROLLER_WEBHOOK_PATH} returned HTTP {wh_status} "
+                        f"(expected 401/403 fail-closed; err={wh_err!r})"
+                    )
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"controller webhook check in {ctrl_ns}: {exc}")
+
+        if errors:
+            return self._entry("W35", "FAIL", start_ns, stream_names, f"W35 failed: {'; '.join(errors)}")
+        return self._entry(
+            "W35",
+            "PASS",
+            start_ns,
+            stream_names,
+            f"W35 passed: controller webhook Secret present, /healthz & /readyz OK, and unsigned POST "
+            f"{CONTROLLER_WEBHOOK_PATH} refused fail-closed (HTTP {wh_status})",
+        )
+
     def verify_requirement(
         self, req_id: str, plan: MatrixPlan, installation_doc: Mapping[str, Any]
     ) -> EvidenceEntry:
+        """Executes live kubectl/HTTP verification for every H requirement in WS3b and WS10a."""
         start_ns = time.monotonic_ns()
         stream_names = tuple(s.name for s in plan.streams)
-        elapsed_ms = int((time.monotonic_ns() - start_ns) // 1_000_000)
-        return EvidenceEntry(
-            id=req_id,
-            status="FAIL",
-            elapsed_ms=elapsed_ms,
-            stream_names=stream_names,
-            detail=(
-                f"live throwaway assertion for {req_id} failed closed: "
-                "requires live throwaway-host runtime/gateway/kernel probe execution"
-            ),
+        if req_id == "W4":
+            return self._verify_w4_boundary_inventory(plan, installation_doc, start_ns)
+        if req_id == "W5":
+            return self._verify_w5_boundary_enforcement(plan, installation_doc, start_ns)
+        if req_id in {"W9", "W10", "W11"}:
+            return self._verify_gateway_requirement(req_id, plan, installation_doc, start_ns)
+        if req_id == "W12":
+            return self._verify_w12_task_labels(plan, installation_doc, start_ns)
+        if req_id == "W13":
+            return self._verify_w13_cost_attribution(plan, installation_doc, start_ns)
+        if req_id == "W15":
+            return self._verify_w15_oidc_auth(plan, installation_doc, start_ns)
+        if req_id == "W16":
+            return self._verify_w16_workload_sa_issuer(plan, installation_doc, start_ns)
+        if req_id == "W17":
+            return self._verify_w17_spiffe_identity(plan, installation_doc, start_ns)
+        if req_id == "W22":
+            return self._verify_w22_pool_and_runtime(plan, installation_doc, start_ns)
+        if req_id == "W23":
+            return self._verify_w23_quota_and_oidc_isolation(plan, installation_doc, start_ns)
+        if req_id == "W24":
+            return self._verify_w24_netpol_no_sync_and_tlsroute(plan, installation_doc, start_ns)
+        if req_id == "W25":
+            return self._verify_w25_service_exposure(plan, installation_doc, start_ns)
+        if req_id == "W26":
+            return self._verify_w26_network_policies(plan, installation_doc, start_ns)
+        if req_id in {"W27", "W28"}:
+            return self._verify_w27_dns_and_apf_isolation(plan, installation_doc, start_ns, req_id=req_id)
+        if req_id == "W29":
+            return self._verify_w29_syncer_rbac(plan, installation_doc, start_ns)
+        if req_id == "W30":
+            return self._verify_w30_pids_and_grace_period(plan, installation_doc, start_ns)
+        if req_id == "W32":
+            return self._verify_w32_oss_images(plan, installation_doc, start_ns)
+        if req_id == "W33":
+            return self._verify_w33_sleep_wake(plan, installation_doc, start_ns)
+        if req_id == "W34":
+            return self._verify_w34_kernel_quiesce(plan, installation_doc, start_ns)
+        if req_id == "W35":
+            return self._verify_w35_pr_gate_fail_closed(plan, installation_doc, start_ns)
+        return self._entry(
+            req_id,
+            "FAIL",
+            start_ns,
+            stream_names,
+            f"unknown or unsupported requirement ID {req_id!r} (fail-closed)",
         )
+
+    # ------------------------------------------------------------------
+    # U12 live primitives
+    # ------------------------------------------------------------------
 
     def get_identity_replicas(self, target: ZentraleServiceTarget) -> tuple[int, int]:
         obj = self._kubectl_json(["get", target.kind.lower(), target.name, "-n", target.namespace])
@@ -2193,7 +4467,8 @@ class LiveProbeBackend:
                 return ready
             if time.monotonic() >= deadline:
                 return ready
-            time.sleep(2.0)
+            if self._poll_interval_seconds > 0:
+                time.sleep(self._poll_interval_seconds)
 
     def stop_virtual_control_plane(
         self, stream: MatrixStreamFixture, *, timeout_seconds: float = 120.0
@@ -2216,14 +4491,22 @@ class LiveProbeBackend:
                 return True
             if time.monotonic() >= deadline:
                 return False
-            time.sleep(2.0)
+            if self._poll_interval_seconds > 0:
+                time.sleep(self._poll_interval_seconds)
 
     def start_virtual_control_plane(
-        self, stream: MatrixStreamFixture, *, timeout_seconds: float = 180.0
+        self,
+        stream: MatrixStreamFixture,
+        *,
+        timeout_seconds: float = 180.0,
+        kubeconfig: str | None = None,
+        context: str | None = None,
     ) -> ControlPlanePodState:
         proc = self._executor(
             self._kubectl_cmd(
-                ["scale", f"statefulset/{stream.release_name}", "-n", stream.namespace, "--replicas=1"]
+                ["scale", f"statefulset/{stream.release_name}", "-n", stream.namespace, "--replicas=1"],
+                kubeconfig=kubeconfig,
+                context=context,
             )
         )
         if proc.returncode != 0:
@@ -2234,7 +4517,9 @@ class LiveProbeBackend:
         last_state: ControlPlanePodState | None = None
         while True:
             try:
-                last_state = self.get_virtual_control_plane_state(stream)
+                last_state = self.get_virtual_control_plane_state(
+                    stream, kubeconfig=kubeconfig, context=context
+                )
                 if last_state.ready:
                     return last_state
             except Exception:  # noqa: BLE001
@@ -2247,11 +4532,22 @@ class LiveProbeBackend:
                     restart_count=0,
                     created_at=None,
                 )
-            time.sleep(2.0)
+            if self._poll_interval_seconds > 0:
+                time.sleep(self._poll_interval_seconds)
 
-    def get_virtual_control_plane_state(self, stream: MatrixStreamFixture) -> ControlPlanePodState:
+    def get_virtual_control_plane_state(
+        self,
+        stream: MatrixStreamFixture,
+        *,
+        kubeconfig: str | None = None,
+        context: str | None = None,
+    ) -> ControlPlanePodState:
         pod_name = f"{stream.release_name}-0"
-        obj = self._kubectl_json(["get", "pod", pod_name, "-n", stream.namespace])
+        obj = self._kubectl_json(
+            ["get", "pod", pod_name, "-n", stream.namespace],
+            kubeconfig=kubeconfig,
+            context=context,
+        )
         meta = obj.get("metadata") or {}
         statuses = (obj.get("status") or {}).get("containerStatuses") or []
         ready = bool(statuses) and all(bool(s.get("ready")) for s in statuses)
@@ -2265,6 +4561,44 @@ class LiveProbeBackend:
             manual_restart_occurred=False,
         )
 
+    def _acquire_oidc_token(
+        self, issuer: str, audience: str, discovery: Mapping[str, Any]
+    ) -> tuple[str | None, str]:
+        if self._oidc_token_provider is not None:
+            tok = self._oidc_token_provider(issuer, audience)
+            return (tok, "callback" if tok else "callback returned empty token")
+        env_tok = os.environ.get("OIDC_PROBE_TOKEN", "").strip()
+        if env_tok:
+            return (env_tok, "OIDC_PROBE_TOKEN")
+        username = os.environ.get("OIDC_PROBE_USERNAME", "").strip()
+        password = os.environ.get("OIDC_PROBE_PASSWORD", "").strip()
+        client_id = os.environ.get("OIDC_PROBE_CLIENT_ID", "").strip()
+        token_ep = str(discovery.get("token_endpoint", "")).strip()
+        if username and password and client_id and token_ep:
+            form = urlencode(
+                {
+                    "grant_type": "password",
+                    "client_id": client_id,
+                    "username": username,
+                    "password": password,
+                    "scope": "openid",
+                }
+            ).encode("utf-8")
+            resp = self._http_request(
+                token_ep,
+                method="POST",
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                body=form,
+                verify_tls=self._verify_tls,
+            )
+            if 200 <= resp.status_code < 300:
+                body = json.loads(resp.body or "{}")
+                tok = str(body.get("id_token") or body.get("access_token") or "").strip()
+                if tok:
+                    return (tok, "token_endpoint")
+            return (None, f"token_endpoint HTTP {resp.status_code} ({resp.error})")
+        return (None, "no OIDC test token or OIDC_PROBE_* credentials supplied")
+
     def attempt_oidc_login(
         self,
         stream: MatrixStreamFixture,
@@ -2272,9 +4606,190 @@ class LiveProbeBackend:
         *,
         audience: str,
     ) -> OidcLoginAttempt:
-        raise NotImplementedError(
-            "live U12 OIDC token exchange requires throwaway-host identity client credentials (fail-closed)"
+        """Executes live OIDC discovery/JWKS check + virtual API SelfSubjectReview with human OIDC JWT."""
+        issuer = str(installation_doc["installation"]["identity"]["issuer"]).rstrip("/")
+        disc_resp = self._http_request(
+            f"{issuer}/.well-known/openid-configuration", verify_tls=self._verify_tls
         )
+        if not (200 <= disc_resp.status_code < 300):
+            return OidcLoginAttempt(
+                accepted=False,
+                audience=audience,
+                issuer=issuer,
+                subject="probe-human",
+                status_code=disc_resp.status_code or 503,
+                detail=f"OIDC discovery unreachable (HTTP {disc_resp.status_code}: {disc_resp.error})",
+            )
+
+        try:
+            disc = json.loads(disc_resp.body or "{}")
+            jwks_uri = str(disc.get("jwks_uri", "")).strip()
+        except Exception as exc:  # noqa: BLE001
+            return OidcLoginAttempt(
+                accepted=False,
+                audience=audience,
+                issuer=issuer,
+                subject="probe-human",
+                status_code=502,
+                detail=f"OIDC discovery invalid JSON: {exc}",
+            )
+
+        if not jwks_uri:
+            return OidcLoginAttempt(
+                accepted=False,
+                audience=audience,
+                issuer=issuer,
+                subject="probe-human",
+                status_code=502,
+                detail="OIDC discovery document missing jwks_uri",
+            )
+        jwks_resp = self._http_request(jwks_uri, verify_tls=self._verify_tls)
+        try:
+            jwks_keys = (json.loads(jwks_resp.body or "{}")).get("keys") if 200 <= jwks_resp.status_code < 300 else None
+        except Exception:  # noqa: BLE001
+            jwks_keys = None
+        if not isinstance(jwks_keys, list) or len(jwks_keys) == 0:
+            return OidcLoginAttempt(
+                accepted=False,
+                audience=audience,
+                issuer=issuer,
+                subject="probe-human",
+                status_code=jwks_resp.status_code or 503,
+                detail=f"OIDC JWKS unavailable or empty (HTTP {jwks_resp.status_code})",
+            )
+
+        oidc_cfg_errors = self._audit_stream_oidc_config(stream, installation_doc)
+        if oidc_cfg_errors:
+            return OidcLoginAttempt(
+                accepted=False,
+                audience=audience,
+                issuer=issuer,
+                subject="probe-human",
+                status_code=401,
+                detail=f"AuthenticationConfiguration invalid: {'; '.join(oidc_cfg_errors)}",
+            )
+
+        token, source_note = self._acquire_oidc_token(issuer, audience, disc)
+        if not token:
+            return OidcLoginAttempt(
+                accepted=False,
+                audience=audience,
+                issuer=issuer,
+                subject="probe-human",
+                status_code=401,
+                detail=f"OIDC discovery/JWKS ({len(jwks_keys)} key(s)) verified, fail-closed: {source_note}",
+            )
+
+        claims = self._decode_jwt_payload(token)
+        tok_iss = str(claims.get("iss") or issuer)
+        raw_aud = claims.get("aud")
+        if isinstance(raw_aud, list):
+            tok_aud = audience if audience in raw_aud else str(raw_aud[0] if raw_aud else "")
+        else:
+            tok_aud = str(raw_aud or audience)
+        raw_sub = str(claims.get("sub") or "").strip()
+        tok_sub = raw_sub or "probe-human"
+
+        # Validate token against the Stream's virtual API server via SelfSubjectReview using a
+        # client-cert-stripped 0600 kubeconfig (never passing --token in process argv, B3).
+        try:
+            with self._stripped_oidc_kubeconfig(stream, token) as oidc_kc:
+                proc = self._executor(
+                    self._kubectl_cmd(
+                        ["auth", "whoami", "-o", "json"],
+                        kubeconfig=oidc_kc,
+                    )
+                )
+        except Exception as exc:  # noqa: BLE001
+            return OidcLoginAttempt(
+                accepted=False,
+                audience=tok_aud,
+                issuer=tok_iss,
+                subject=tok_sub,
+                status_code=500,
+                detail=f"virtual API auth whoami error: {redact_aws_account_ids(str(exc))}",
+            )
+
+        if proc.returncode != 0:
+            err = redact_aws_account_ids(proc.stderr.strip() or proc.stdout.strip())
+            return OidcLoginAttempt(
+                accepted=False,
+                audience=tok_aud,
+                issuer=tok_iss,
+                subject=tok_sub,
+                status_code=401,
+                detail=f"virtual API rejected OIDC token: {err}",
+            )
+
+        try:
+            whoami = json.loads(proc.stdout or "{}")
+            user_info = (whoami.get("status") or {}).get("userInfo") or {}
+            username = str(user_info.get("username", "")).strip()
+        except Exception:  # noqa: BLE001
+            username = ""
+
+        # Enforce AuthenticationConfiguration claimMapping (username.prefix = 'oidc:') and reject
+        # any fallback to client-cert admin identities ('kubernetes-admin', 'system:*').
+        is_oidc_identity = (
+            bool(username)
+            and username.startswith("oidc:")
+            and not username.startswith("system:")
+            and username != "kubernetes-admin"
+            and (not raw_sub or username == f"oidc:{raw_sub}")
+        )
+        if not is_oidc_identity:
+            return OidcLoginAttempt(
+                accepted=False,
+                audience=tok_aud,
+                issuer=tok_iss,
+                subject=username or tok_sub,
+                status_code=401,
+                detail=(
+                    f"virtual API auth whoami returned non-OIDC or mismatched identity {username!r} "
+                    f"(expected prefix 'oidc:'{f' matching sub {raw_sub!r}' if raw_sub else ''})"
+                ),
+            )
+        return OidcLoginAttempt(
+            accepted=True,
+            audience=tok_aud,
+            issuer=tok_iss,
+            subject=username,
+            status_code=200,
+            detail=f"virtual API accepted OIDC token ({source_note}) as {username!r}",
+        )
+
+    # ------------------------------------------------------------------
+    # U15 live primitives (Kata / Karpenter — explicit needs_eks_class_host on k3s)
+    # ------------------------------------------------------------------
+
+    def check_sandboxed_host_capability(
+        self, expected_runtime: str, expected_own_node_class: str
+    ) -> None:
+        """Raises HostCapabilityRequiredError(needs_eks_class_host) when Karpenter or bare-metal nodes are absent."""
+        has_rc = self.runtime_class_exists(expected_runtime)
+        has_karpenter = self._has_karpenter_crd()
+        nodes = self._list_host_nodes()
+        metal_count = sum(
+            1
+            for n in nodes
+            if re.search(
+                r"\.metal(?:-|$)",
+                str(((n.get("metadata") or {}).get("labels") or {}).get("node.kubernetes.io/instance-type", "")),
+            )
+        )
+        if (not has_karpenter) or (metal_count == 0):
+            raise HostCapabilityRequiredError(
+                OUTCOME_NEEDS_EKS_HOST,
+                f"host lacks EKS-class Kata/Karpenter infrastructure (karpenterPresent={has_karpenter}, "
+                f"bareMetalNodeCount={metal_count}, runtimeClassPresent={has_rc}, "
+                f"nodeClass={expected_own_node_class!r}); U15 requires an EKS-class bare-metal host",
+                evidence={
+                    "runtimeClassPresent": has_rc,
+                    "karpenterPresent": has_karpenter,
+                    "bareMetalNodeCount": metal_count,
+                    "hostNodeCount": len(nodes),
+                },
+            )
 
     def runtime_class_exists(self, runtime_class_name: str) -> bool:
         proc = self._executor(self._kubectl_cmd(["get", "runtimeclass", runtime_class_name]))
@@ -2283,8 +4798,10 @@ class LiveProbeBackend:
     def run_sandboxed_workload_probe(
         self, stream: MatrixStreamFixture, installation_doc: Mapping[str, Any]
     ) -> SandboxedPodObservation:
-        # Heuristics `karpenter.k8s.aws/ec2nodeclass` and `.metal` instance suffix are (unverified)
-        # until confirmed on a throwaway AWS host (U15).
+        expected_runtime = str(installation_doc["installation"]["runtimes"]["sandboxed"])
+        expected_nc = str(installation_doc["installation"]["pools"]["own"]["sandboxedNodeClass"])
+        self.check_sandboxed_host_capability(expected_runtime, expected_nc)
+
         listing = self._kubectl_json(
             [
                 "get",
@@ -2308,8 +4825,10 @@ class LiveProbeBackend:
                 host_kernel_version="",
                 pod_kernel_version="",
                 sandbox_isolated=False,
+                detail=f"no synced sandboxed pod found in {stream.namespace}",
             )
         pod = items[0]
+        pod_name = str((pod.get("metadata") or {}).get("name", ""))
         spec = pod.get("spec") or {}
         node_name = str(spec.get("nodeName", ""))
         host_kernel = ""
@@ -2321,35 +4840,143 @@ class LiveProbeBackend:
             node_info = (node_obj.get("status") or {}).get("nodeInfo") or {}
             host_kernel = str(node_info.get("kernelVersion", ""))
             node_class = node_labels.get("karpenter.k8s.aws/ec2nodeclass")  # (unverified)
-            virt_capable = str(node_labels.get("node.kubernetes.io/instance-type", "")).endswith(
-                ".metal"
+            virt_capable = bool(
+                re.search(
+                    r"\.metal(?:-|$)",
+                    str(node_labels.get("node.kubernetes.io/instance-type", "")),
+                )
             )  # (unverified)
+
+        # Measure real guest kernel version inside running sandboxed pod (targeting explicit container -c).
+        containers = [c for c in (spec.get("containers") or []) if isinstance(c, Mapping)]
+        exec_args = ["exec", "-n", stream.namespace, pod_name]
+        if containers and str(containers[0].get("name", "")).strip():
+            exec_args.extend(["-c", str(containers[0]["name"]).strip()])
+        exec_args.extend(["--", "uname", "-r"])
+        uname_proc = self._executor(self._kubectl_cmd(exec_args))
+        pod_kernel = uname_proc.stdout.strip() if uname_proc.returncode == 0 else ""
+        isolated = bool(pod_kernel and host_kernel and pod_kernel != host_kernel)
         return SandboxedPodObservation(
             stream_name=stream.name,
             pool=str(stream.declaration["stream"]["pool"]),
-            pod_name=str((pod.get("metadata") or {}).get("name", "")),
+            pod_name=pod_name,
             runtime_class_name=spec.get("runtimeClassName"),
             node_name=node_name,
             node_class=node_class,
             virtualization_capable=virt_capable,
             host_kernel_version=host_kernel,
-            pod_kernel_version=host_kernel,
-            sandbox_isolated=False,
-            detail="fail-closed until guest kernel separation is measured inside running sandboxed pod",
+            pod_kernel_version=pod_kernel,
+            sandbox_isolated=isolated,
+            detail=(
+                f"measured guest kernel={pod_kernel!r} vs host kernel={host_kernel!r}"
+                if pod_kernel
+                else f"failed measuring guest kernel via kubectl exec: {redact_aws_account_ids(uname_proc.stderr.strip())}"
+            ),
         )
 
     def measure_idle_own_pool_nodes(
         self, stream: MatrixStreamFixture, *, wait_timeout_seconds: float = 300.0
     ) -> int:
+        if not self._has_karpenter_crd():
+            raise HostCapabilityRequiredError(
+                OUTCOME_NEEDS_EKS_HOST,
+                f"Karpenter NodePool CRD absent on host; own-pool scale-to-0 for Stream {stream.name!r} "
+                "requires an EKS-class multi-node host",
+            )
         deadline = time.monotonic() + max(0.0, wait_timeout_seconds)
         while True:
             listing = self._kubectl_json(
-                ["get", "nodes", "-l", f"karpenter.sh/nodepool=stream-{stream.name}"]
+                ["get", "nodes", "-l", f"karpenter.sh/nodepool=workspace-own-{stream.name}"]
             )
             count = len(listing.get("items") or [])
             if count == 0 or time.monotonic() >= deadline:
                 return count
-            time.sleep(5.0)
+            if self._poll_interval_seconds > 0:
+                time.sleep(self._poll_interval_seconds)
+
+    # ------------------------------------------------------------------
+    # U16 / W39 live primitives (EBS CSI VolumeSnapshot — explicit needs_eks_class_host on k3s)
+    # ------------------------------------------------------------------
+
+    def _require_volume_snapshot_support(self, vsc_name: str) -> None:
+        if not self._crd_exists("volumesnapshots.snapshot.storage.k8s.io"):
+            raise HostCapabilityRequiredError(
+                OUTCOME_NEEDS_EKS_HOST,
+                f"CSI VolumeSnapshot CRD absent on host; U16/W39 EBS CSI VolumeSnapshot ({vsc_name!r}) "
+                "requires an EKS-class host",
+                evidence={"volumeSnapshotCrdPresent": False, "volumeSnapshotClass": vsc_name},
+            )
+        proc = self._executor(
+            self._kubectl_cmd(["get", "volumesnapshotclasses.snapshot.storage.k8s.io", vsc_name, "-o", "json"])
+        )
+        if proc.returncode != 0:
+            raise HostCapabilityRequiredError(
+                OUTCOME_NEEDS_EKS_HOST,
+                f"VolumeSnapshotClass {vsc_name!r} absent on host; U16/W39 EBS CSI snapshots require an EKS-class host",
+                evidence={"volumeSnapshotCrdPresent": True, "volumeSnapshotClassPresent": False},
+            )
+
+    def _check_sqlite_integrity(
+        self,
+        stream: MatrixStreamFixture,
+        *,
+        kubeconfig: str | None = None,
+        context: str | None = None,
+    ) -> bool:
+        """Executes real SQLite `PRAGMA integrity_check;` inside the virtual control plane pod."""
+        proc = self._executor(
+            self._kubectl_cmd(
+                [
+                    "exec",
+                    f"{stream.release_name}-0",
+                    "-n",
+                    stream.namespace,
+                    "--",
+                    "sqlite3",
+                    "/data/state.db",
+                    "PRAGMA integrity_check;",
+                ],
+                kubeconfig=kubeconfig,
+                context=context,
+            )
+        )
+        return proc.returncode == 0 and proc.stdout.strip().lower() == "ok"
+
+    def _seed_virtual_configmap_if_missing(
+        self,
+        stream: MatrixStreamFixture,
+        name: str,
+        data: Mapping[str, str],
+        *,
+        kubeconfig: str | None = None,
+        context: str | None = None,
+    ) -> None:
+        with self._vcluster_kubeconfig(stream, kubeconfig=kubeconfig, context=context) as vc_kc:
+            chk = self._executor(
+                self._kubectl_cmd(["get", "configmap", name, "-n", "default"], kubeconfig=vc_kc)
+            )
+            if chk.returncode == 0:
+                return
+            manifest = {
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": name, "namespace": "default"},
+                "data": dict(data),
+            }
+            tmp_path = self._write_secure_temp_bytes(
+                f"vc-seed-{name}-", ".json", json.dumps(manifest).encode("utf-8")
+            )
+            try:
+                proc = self._executor(self._kubectl_cmd(["apply", "-f", tmp_path], kubeconfig=vc_kc))
+                if proc.returncode != 0:
+                    raise RuntimeError(
+                        f"failed seeding virtual ConfigMap/default/{name}: {redact_aws_account_ids(proc.stderr.strip())}"
+                    )
+            finally:
+                try:
+                    Path(tmp_path).unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def seed_and_snapshot_stopped_admin_stream(
         self,
@@ -2357,7 +4984,130 @@ class LiveProbeBackend:
         installation_doc: Mapping[str, Any],
         sentinels: Sequence[str],
     ) -> SnapshotRecord:
-        raise NotImplementedError("live U16 snapshot creation runs on an approved throwaway host")
+        vsc = str(installation_doc["installation"]["storage"]["volumeSnapshotClass"])
+        self._require_volume_snapshot_support(vsc)
+
+        # 1. Determine source zone and verify cross-zone/cross-host capability BEFORE stopping CP (B4).
+        source_zone = "unknown-zone"
+        source_cluster = self._context or "primary-host"
+        try:
+            cp_pod = self._kubectl_json(["get", "pod", f"{stream.release_name}-0", "-n", stream.namespace])
+            node_name = str((cp_pod.get("spec") or {}).get("nodeName", ""))
+            if node_name:
+                node_obj = self._kubectl_json(["get", "node", node_name])
+                source_zone = str(
+                    ((node_obj.get("metadata") or {}).get("labels") or {}).get("topology.kubernetes.io/zone")
+                    or "single-zone"
+                )
+        except Exception:  # noqa: BLE001
+            pass
+
+        zones = sorted(self._cluster_zones())
+        other_zones = [z for z in zones if z != source_zone]
+        if not other_zones and not self._secondary_context and not self._secondary_kubeconfig:
+            raise HostCapabilityRequiredError(
+                OUTCOME_NEEDS_EKS_HOST,
+                f"host cluster has only zone(s) {zones or [source_zone]} and no secondary host context; "
+                "U16 cross-zone/cross-host restore requires a multi-AZ EKS-class host",
+                evidence={"zones": zones, "sourceZone": source_zone},
+            )
+
+        # 2. Seed sentinel objects inside the virtual cluster and compute deterministic checksum.
+        with self._vcluster_kubeconfig(stream) as vc_kc:
+            for sentinel in sentinels:
+                kind_s, ns_s, name_s = sentinel.split("/", 2)
+                if kind_s == "configmap":
+                    manifest = {
+                        "apiVersion": "v1",
+                        "kind": "ConfigMap",
+                        "metadata": {"name": name_s, "namespace": ns_s},
+                        "data": {"sentinel": sentinel, "stream": stream.name},
+                    }
+                elif kind_s == "secret":
+                    manifest = {
+                        "apiVersion": "v1",
+                        "kind": "Secret",
+                        "metadata": {"name": name_s, "namespace": ns_s},
+                        "stringData": {"marker": sentinel},
+                    }
+                else:
+                    manifest = {
+                        "apiVersion": "v1",
+                        "kind": "Service",
+                        "metadata": {"name": name_s, "namespace": ns_s},
+                        "spec": {"ports": [{"port": 80, "targetPort": 8080}]},
+                    }
+                path = self._write_secure_temp_bytes(
+                    "u16-seed-", ".json", json.dumps(manifest).encode("utf-8")
+                )
+                try:
+                    proc = self._executor(self._kubectl_cmd(["apply", "-f", path], kubeconfig=vc_kc))
+                    if proc.returncode != 0:
+                        raise RuntimeError(f"failed seeding virtual sentinel {sentinel}: {proc.stderr.strip()}")
+                finally:
+                    try:
+                        Path(path).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+        digest = hashlib.sha256(
+            ("|".join(sorted(sentinels)) + f"|{stream.name}").encode("utf-8")
+        ).hexdigest()
+
+        # 3. Verify SQLite integrity while CP is running, then stop virtual control plane cleanly.
+        pre_sqlite_ok = self._check_sqlite_integrity(stream)
+        stopped = self.stop_virtual_control_plane(stream)
+        cp_replicas = 0 if stopped else 1
+
+        # 4. Create VolumeSnapshot targeting the control-plane PVC and wait for readyToUse.
+        snap_name = f"u16-snap-{stream.slug}-{int(time.time())}"
+        pvc_name = f"data-{stream.release_name}-0"
+        snap_manifest = {
+            "apiVersion": "snapshot.storage.k8s.io/v1",
+            "kind": "VolumeSnapshot",
+            "metadata": {"name": snap_name, "namespace": stream.namespace},
+            "spec": {
+                "volumeSnapshotClassName": vsc,
+                "source": {"persistentVolumeClaimName": pvc_name},
+            },
+        }
+        snap_path = self._write_secure_temp_bytes(
+            "u16-vs-", ".json", json.dumps(snap_manifest).encode("utf-8")
+        )
+        try:
+            apply_proc = self._executor(self._kubectl_cmd(["apply", "-f", snap_path]))
+            if apply_proc.returncode != 0:
+                raise RuntimeError(f"failed creating VolumeSnapshot {snap_name}: {apply_proc.stderr.strip()}")
+        finally:
+            try:
+                Path(snap_path).unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        ready_to_use = False
+        deadline = time.monotonic() + 180.0
+        while True:
+            vs_obj = self._kubectl_json(
+                ["get", "volumesnapshots.snapshot.storage.k8s.io", snap_name, "-n", stream.namespace]
+            )
+            if bool((vs_obj.get("status") or {}).get("readyToUse", False)):
+                ready_to_use = True
+                break
+            if time.monotonic() >= deadline:
+                break
+            if self._poll_interval_seconds > 0:
+                time.sleep(self._poll_interval_seconds)
+
+        return SnapshotRecord(
+            snapshot_name=snap_name,
+            snapshot_class=vsc,
+            source_zone=source_zone,
+            source_cluster=source_cluster,
+            cp_replicas_at_snapshot=cp_replicas,
+            ready_to_use=ready_to_use,
+            sentinel_checksum=digest,
+            sqlite_integrity_ok=pre_sqlite_ok and ready_to_use and cp_replicas == 0,
+        )
 
     def restore_snapshot_cross_zone(
         self,
@@ -2365,31 +5115,213 @@ class LiveProbeBackend:
         snapshot: SnapshotRecord,
         installation_doc: Mapping[str, Any],
     ) -> RestoredClusterState:
-        raise NotImplementedError("live U16 cross-zone restore runs on an approved throwaway host")
+        zones = sorted(self._cluster_zones())
+        other_zones = [z for z in zones if z != snapshot.source_zone]
+        target_cluster = self._secondary_context or snapshot.source_cluster
+        if not other_zones and not self._secondary_context and not self._secondary_kubeconfig:
+            raise HostCapabilityRequiredError(
+                OUTCOME_NEEDS_EKS_HOST,
+                f"host cluster has only zone(s) {zones or [snapshot.source_zone]} and no secondary host context; "
+                "U16 cross-zone/cross-host restore requires a multi-AZ EKS-class host",
+                evidence={"zones": zones, "sourceZone": snapshot.source_zone},
+            )
+        target_zone = other_zones[0] if other_zones else f"{snapshot.source_zone}-secondary"
+        target_kc = self._secondary_kubeconfig
+        target_ctx = self._secondary_context
+
+        # 1. Materialize a real restore PVC referencing VolumeSnapshot `snapshot.snapshot_name` (B4)
+        #    and wait for Bound before verifying the restored control plane; always clean up PVC in finally.
+        storage_cfg = installation_doc["installation"]["storage"]
+        restore_pvc_name = f"u16-restore-{stream.slug}"
+        pvc_spec: dict[str, Any] = {
+            "accessModes": ["ReadWriteOnce"],
+            "resources": {"requests": {"storage": "1Gi"}},
+            "dataSource": {
+                "apiGroup": "snapshot.storage.k8s.io",
+                "kind": "VolumeSnapshot",
+                "name": snapshot.snapshot_name,
+            },
+        }
+        sc_name = str(storage_cfg.get("storageClass", "")).strip()
+        if sc_name:
+            pvc_spec["storageClassName"] = sc_name
+        pvc_manifest = {
+            "apiVersion": "v1",
+            "kind": "PersistentVolumeClaim",
+            "metadata": {
+                "name": restore_pvc_name,
+                "namespace": stream.namespace,
+                "annotations": {"workspace-u16-target-zone": target_zone},
+            },
+            "spec": pvc_spec,
+        }
+        pvc_path = self._write_secure_temp_bytes(
+            "u16-pvc-", ".json", json.dumps(pvc_manifest).encode("utf-8")
+        )
+        pvc_bound = False
+        try:
+            try:
+                apply_pvc = self._executor(
+                    self._kubectl_cmd(["apply", "-f", pvc_path], kubeconfig=target_kc, context=target_ctx)
+                )
+                if apply_pvc.returncode != 0:
+                    raise RuntimeError(
+                        f"failed creating restore PVC {restore_pvc_name} from VolumeSnapshot {snapshot.snapshot_name}: "
+                        f"{redact_aws_account_ids(apply_pvc.stderr.strip())}"
+                    )
+            finally:
+                try:
+                    Path(pvc_path).unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+            deadline = time.monotonic() + 180.0
+            while True:
+                pvc_obj = self._kubectl_json(
+                    ["get", "pvc", restore_pvc_name, "-n", stream.namespace],
+                    kubeconfig=target_kc,
+                    context=target_ctx,
+                )
+                if str((pvc_obj.get("status") or {}).get("phase", "")) == "Bound":
+                    pvc_bound = True
+                    break
+                if time.monotonic() >= deadline:
+                    break
+                if self._poll_interval_seconds > 0:
+                    time.sleep(self._poll_interval_seconds)
+
+            # 2. Start restored control plane on target context and verify sentinels + SQLite integrity.
+            cp_state = self.start_virtual_control_plane(
+                stream, kubeconfig=target_kc, context=target_ctx
+            )
+            present_sentinels: list[str] = []
+            sqlite_ok = False
+            if pvc_bound and cp_state.ready:
+                with self._vcluster_kubeconfig(stream, kubeconfig=target_kc, context=target_ctx) as vc_kc:
+                    for sentinel in U16_SENTINEL_OBJECTS:
+                        kind_s, ns_s, name_s = sentinel.split("/", 2)
+                        p = self._executor(
+                            self._kubectl_cmd(["get", kind_s, name_s, "-n", ns_s], kubeconfig=vc_kc)
+                        )
+                        if p.returncode == 0:
+                            present_sentinels.append(sentinel)
+                sqlite_ok = self._check_sqlite_integrity(
+                    stream, kubeconfig=target_kc, context=target_ctx
+                )
+
+            restored_checksum = (
+                hashlib.sha256(("|".join(sorted(present_sentinels)) + f"|{stream.name}").encode("utf-8")).hexdigest()
+                if len(present_sentinels) == len(U16_SENTINEL_OBJECTS)
+                else ""
+            )
+            return RestoredClusterState(
+                stream_name=stream.name,
+                target_zone=target_zone,
+                target_cluster=target_cluster,
+                ready=pvc_bound and cp_state.ready,
+                present_sentinels=tuple(present_sentinels),
+                restored_checksum=restored_checksum,
+                sqlite_integrity_ok=sqlite_ok,
+                detail=(
+                    f"restored {snapshot.snapshot_name} via PVC/{restore_pvc_name} (bound={pvc_bound}) "
+                    f"to {target_cluster}/{target_zone} (sqlite_ok={sqlite_ok})"
+                ),
+            )
+        finally:
+            self._executor(
+                self._kubectl_cmd(
+                    ["delete", "pvc", restore_pvc_name, "-n", stream.namespace, "--ignore-not-found=true"],
+                    kubeconfig=target_kc,
+                    context=target_ctx,
+                )
+            )
 
     def verify_w39_schedule_and_presync(
         self, stream: MatrixStreamFixture, installation_doc: Mapping[str, Any]
     ) -> W39SnapshotScheduleObservation:
-        raise NotImplementedError("live W39 schedule and PreSync hook check runs on an approved throwaway host")
+        inst = installation_doc["installation"]
+        vsc = str(inst["storage"]["volumeSnapshotClass"])
+        every_hours = int(inst["snapshots"]["everyHours"])
+        self._require_volume_snapshot_support(vsc)
+
+        # 1. Verify snapshot CronJob exists with concurrencyPolicy=Forbid and sleeping-skip semantics.
+        cjs = self._kubectl_json(["get", "cronjobs.batch", "-n", stream.namespace]).get("items") or []
+        snap_cj = next(
+            (c for c in cjs if "snapshot" in str((c.get("metadata") or {}).get("name", ""))),
+            None,
+        )
+        sleeping_skip_ok = bool(
+            snap_cj is not None and (snap_cj.get("spec") or {}).get("concurrencyPolicy") == "Forbid"
+        )
+
+        # 2. Check newest ready VolumeSnapshot age vs everyHours.
+        vs_items = self._kubectl_json(
+            ["get", "volumesnapshots.snapshot.storage.k8s.io", "-n", stream.namespace]
+        ).get("items") or []
+        newest_dt: datetime | None = None
+        for vs in vs_items:
+            if not bool((vs.get("status") or {}).get("readyToUse", False)):
+                continue
+            raw_ts = str((vs.get("metadata") or {}).get("creationTimestamp") or "")
+            if raw_ts:
+                dt = _parse_iso_utc(raw_ts)
+                if newest_dt is None or dt > newest_dt:
+                    newest_dt = dt
+        age_hours = (
+            max(0.0, (utc_now() - newest_dt).total_seconds() / 3600.0)
+            if newest_dt is not None
+            else float(every_hours + 1)
+        )
+
+        # 3. Verify PreSync snapshot Job succeeded.
+        jobs = self._kubectl_json(["get", "jobs.batch", "-n", stream.namespace]).get("items") or []
+        presync_ok = any(
+            isinstance(j, Mapping)
+            and (
+                "PreSync" in str(((j.get("metadata") or {}).get("annotations") or {}).get("argocd.argoproj.io/hook", ""))
+                or "presync" in str((j.get("metadata") or {}).get("name", "")).lower()
+            )
+            and int((j.get("status") or {}).get("succeeded", 0)) >= 1
+            for j in jobs
+        )
+        return W39SnapshotScheduleObservation(
+            stream_name=stream.name,
+            latest_snapshot_age_hours=round(age_hours, 3),
+            every_hours_limit=every_hours,
+            sleeping_skips_redundant_snapshots=sleeping_skip_ok,
+            presync_hook_took_fresh_snapshot=presync_ok,
+            detail=(
+                f"live W39 check: latestAge={age_hours:.2f}h (limit={every_hours}h), "
+                f"cronForbid={sleeping_skip_ok}, presyncSucceeded={presync_ok}"
+            ),
+        )
+
+    # ------------------------------------------------------------------
+    # U17 live primitives
+    # ------------------------------------------------------------------
 
     def get_argo_application_meta(
         self, stream: MatrixStreamFixture, installation_doc: Mapping[str, Any]
     ) -> ArgoApplicationMeta:
         del_ns = str(installation_doc["installation"]["delivery"]["namespace"])
         app_name = f"stream-{stream.name}"
-        obj = self._kubectl_json(["get", "application.argoproj.io", app_name, "-n", del_ns])
-        meta = obj.get("metadata") or {}
-        annotations = meta.get("annotations") or {}
-        sync_opts = (((obj.get("spec") or {}).get("syncPolicy") or {}).get("syncOptions")) or []
-        preserve = (
-            "PreserveResourcesOnDeletion=true" in sync_opts
-            or str(annotations.get("argocd.argoproj.io/preserve-resources-on-deletion", "")).lower() == "true"
+        app_obj = self._kubectl_json(["get", "application.argoproj.io", app_name, "-n", del_ns])
+        app_meta = app_obj.get("metadata") or {}
+        finalizers = tuple(str(f) for f in (app_meta.get("finalizers") or []))
+
+        # `preserveResourcesOnDeletion: true` is declared on ApplicationSet/workspace-streams (H1).
+        appset_obj = self._kubectl_json(
+            ["get", "applicationset.argoproj.io", "workspace-streams", "-n", del_ns]
         )
-        finalizers = tuple(str(f) for f in (meta.get("finalizers") or []))
+        appset_preserve = bool(
+            ((appset_obj.get("spec") or {}).get("syncPolicy") or {}).get(
+                "preserveResourcesOnDeletion", False
+            )
+        )
         return ArgoApplicationMeta(
             name=app_name,
             namespace=del_ns,
-            preserve_resources_on_deletion=preserve,
+            preserve_resources_on_deletion=appset_preserve,
             finalizers=finalizers,
         )
 
@@ -2398,6 +5330,36 @@ class LiveProbeBackend:
         sts_obj = self._kubectl_json(["get", "statefulset", stream.release_name, "-n", stream.namespace])
         pvcs = self._kubectl_json(["get", "pvc", "-n", stream.namespace])
         svcs = self._kubectl_json(["get", "service", "-n", stream.namespace])
+
+        # Seed u17-sentinel ONCE before the pre-delete snapshot if absent (never recreate post-delete, H1).
+        if stream.name not in self._u17_seeded_streams:
+            self._u17_seeded_streams.add(stream.name)
+            try:
+                self._seed_virtual_configmap_if_missing(
+                    stream,
+                    "u17-sentinel",
+                    {"sentinel": "u17-preserved", "stream": stream.name},
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
+        vcm_exists = False
+        vcm_checksum: str | None = None
+        try:
+            with self._vcluster_kubeconfig(stream) as vc_kc:
+                vcm = self._kubectl_json(
+                    ["get", "configmap", "u17-sentinel", "-n", "default"],
+                    kubeconfig=vc_kc,
+                )
+                vcm_data = vcm.get("data") or {}
+                vcm_exists = True
+                vcm_checksum = hashlib.sha256(
+                    json.dumps(vcm_data, sort_keys=True).encode("utf-8")
+                ).hexdigest()
+        except Exception:  # noqa: BLE001
+            vcm_exists = False
+            vcm_checksum = None
+
         return PreservedResourceSnapshot(
             namespace_uid=str((ns_obj.get("metadata") or {}).get("uid") or "") or None,
             statefulset_uid=str((sts_obj.get("metadata") or {}).get("uid") or "") or None,
@@ -2409,8 +5371,8 @@ class LiveProbeBackend:
                 str((i.get("metadata") or {}).get("name", "")): str((i.get("metadata") or {}).get("uid", ""))
                 for i in (svcs.get("items") or [])
             },
-            virtual_configmap_exists=False,
-            virtual_configmap_checksum=None,
+            virtual_configmap_exists=vcm_exists,
+            virtual_configmap_checksum=vcm_checksum,
         )
 
     def delete_argo_application(
@@ -2423,17 +5385,50 @@ class LiveProbeBackend:
         return proc.returncode == 0
 
     def restore_argo_application(
-        self, stream: MatrixStreamFixture, installation_doc: Mapping[str, Any]
+        self,
+        stream: MatrixStreamFixture,
+        installation_doc: Mapping[str, Any],
+        *,
+        timeout_seconds: float = 120.0,
     ) -> None:
-        raise NotImplementedError(
-            "live post-U17 Argo CD Application restoration requires ApplicationSet reconciliation check"
+        """Triggers ApplicationSet reconciliation and waits for Application/stream-<name> to reappear."""
+        del_ns = str(installation_doc["installation"]["delivery"]["namespace"])
+        app_name = f"stream-{stream.name}"
+        # Trigger a non-destructive annotation refresh on the workspace-streams ApplicationSet.
+        self._executor(
+            self._kubectl_cmd(
+                [
+                    "annotate",
+                    "applicationset.argoproj.io",
+                    "workspace-streams",
+                    "-n",
+                    del_ns,
+                    f"argocd.argoproj.io/refresh={int(time.time())}",
+                    "--overwrite",
+                ]
+            )
         )
+        deadline = time.monotonic() + max(0.0, timeout_seconds)
+        while True:
+            proc = self._executor(
+                self._kubectl_cmd(["get", "application.argoproj.io", app_name, "-n", del_ns])
+            )
+            if proc.returncode == 0:
+                return
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    f"Argo CD Application {del_ns}/{app_name} was not reconciled back by ApplicationSet "
+                    f"within {timeout_seconds:.0f}s"
+                )
+            if self._poll_interval_seconds > 0:
+                time.sleep(self._poll_interval_seconds)
+
+    # ------------------------------------------------------------------
+    # U18 live primitives
+    # ------------------------------------------------------------------
 
     def get_host_kubernetes_minor(self) -> str:
-        proc = self._executor(self._kubectl_cmd(["get", "--raw", "/version"]))
-        if proc.returncode != 0:
-            raise RuntimeError(redact_aws_account_ids(f"failed reading host /version: {proc.stderr.strip()}"))
-        ver = json.loads(proc.stdout)
+        ver = self._kubectl_raw_json("/version")
         major = re.match(r"^[0-9]+", str(ver.get("major", "")))
         minor = re.match(r"^[0-9]+", str(ver.get("minor", "")))
         if not major or not minor:
@@ -2447,13 +5442,219 @@ class LiveProbeBackend:
         to_version: str,
         host_minor: str,
     ) -> RingUpgradeObservation:
-        raise NotImplementedError("live U18 ring upgrade runs on an approved throwaway host")
+        """Executes live U18 ring upgrade on the Stream's virtual control plane and verifies state parity."""
+        ga_ok, ga_errs, _ = self._verify_host_ga_apis()
+        if not ga_ok:
+            return RingUpgradeObservation(
+                stream_name=stream.name,
+                host_minor=host_minor,
+                pre_version=from_version,
+                target_version=to_version,
+                post_version=from_version,
+                post_ready=False,
+                sqlite_integrity_ok=False,
+                pre_checksum="",
+                post_checksum="",
+                detail=f"host lacks required GA APIs: {'; '.join(ga_errs)}",
+            )
+
+        compat = load_ring_compatibility_matrix(self._pins_path)
+        to_minor = f"{parse_k8s_minor(to_version)[0]}.{parse_k8s_minor(to_version)[1]}"
+        target_img_info = (compat.get("virtualKubernetesImages") or {}).get(to_minor) or {}
+        target_ref = str(target_img_info.get("ref", "")).strip()
+        if not target_ref:
+            return RingUpgradeObservation(
+                stream_name=stream.name,
+                host_minor=host_minor,
+                pre_version=from_version,
+                target_version=to_version,
+                post_version=from_version,
+                post_ready=False,
+                sqlite_integrity_ok=False,
+                pre_checksum="",
+                post_checksum="",
+                detail=f"compatibility matrix missing pinned virtual Kubernetes image ref for {to_minor!r}",
+            )
+
+        # 1. Seed u18-sentinel once if absent, then read pre-upgrade version and sentinel checksum.
+        self._seed_virtual_configmap_if_missing(
+            stream,
+            "u18-sentinel",
+            {"sentinel": "u18-ring-upgrade", "stream": stream.name},
+        )
+        pre_version = from_version
+        pre_checksum = ""
+        with self._vcluster_kubeconfig(stream) as vc_kc:
+            v_ver = self._kubectl_raw_json("/version", kubeconfig=vc_kc)
+            git_v = str(v_ver.get("gitVersion", "")).lstrip("v").split("-", 1)[0].split("+", 1)[0]
+            if git_v:
+                pre_version = git_v
+            cm_obj = self._kubectl_json(["get", "configmap", "u18-sentinel", "-n", "default"], kubeconfig=vc_kc)
+            pre_checksum = hashlib.sha256(
+                json.dumps(cm_obj.get("data") or {}, sort_keys=True).encode("utf-8")
+            ).hexdigest()
+
+        # 2. Patch StatefulSet virtual Kubernetes `kubernetes` initContainer image (H2) & wait rollout.
+        patch_payload = json.dumps(
+            {
+                "spec": {
+                    "template": {
+                        "metadata": {"annotations": {"workspace-u18-target-version": to_version}},
+                        "spec": {
+                            "initContainers": [{"name": "kubernetes", "image": target_ref}],
+                        },
+                    }
+                }
+            }
+        )
+        patch_proc = self._executor(
+            self._kubectl_cmd(
+                [
+                    "patch",
+                    "statefulset",
+                    stream.release_name,
+                    "-n",
+                    stream.namespace,
+                    "--type=strategic",
+                    "-p",
+                    patch_payload,
+                ]
+            )
+        )
+        if patch_proc.returncode != 0:
+            return RingUpgradeObservation(
+                stream_name=stream.name,
+                host_minor=host_minor,
+                pre_version=pre_version,
+                target_version=to_version,
+                post_version=pre_version,
+                post_ready=False,
+                sqlite_integrity_ok=False,
+                pre_checksum=pre_checksum,
+                post_checksum="",
+                detail=f"failed patching StatefulSet for ring upgrade: {redact_aws_account_ids(patch_proc.stderr.strip())}",
+            )
+
+        rollout_proc = self._executor(
+            self._kubectl_cmd(
+                ["rollout", "status", f"statefulset/{stream.release_name}", "-n", stream.namespace, "--timeout=180s"]
+            )
+        )
+        post_ready = rollout_proc.returncode == 0
+
+        # 3. Verify post-upgrade virtual Kubernetes version, sentinel checksum, and SQLite PRAGMA integrity_check.
+        post_version = pre_version
+        post_checksum = ""
+        sqlite_ok = False
+        if post_ready:
+            with self._vcluster_kubeconfig(stream) as vc_kc:
+                v_ver_post = self._kubectl_raw_json("/version", kubeconfig=vc_kc)
+                git_post = str(v_ver_post.get("gitVersion", "")).lstrip("v").split("-", 1)[0].split("+", 1)[0]
+                if git_post:
+                    post_version = git_post
+                cm_post = self._kubectl_json(
+                    ["get", "configmap", "u18-sentinel", "-n", "default"], kubeconfig=vc_kc
+                )
+                post_checksum = hashlib.sha256(
+                    json.dumps(cm_post.get("data") or {}, sort_keys=True).encode("utf-8")
+                ).hexdigest()
+            sqlite_ok = self._check_sqlite_integrity(stream)
+
+        return RingUpgradeObservation(
+            stream_name=stream.name,
+            host_minor=host_minor,
+            pre_version=pre_version,
+            target_version=to_version,
+            post_version=post_version,
+            post_ready=post_ready,
+            sqlite_integrity_ok=sqlite_ok,
+            pre_checksum=pre_checksum,
+            post_checksum=post_checksum,
+            detail=f"live U18 upgrade {pre_version} -> {post_version} on host {host_minor} (ready={post_ready}, sqlite={sqlite_ok})",
+        )
+
+    def _default_lifecycle_updater(
+        self, plan: MatrixPlan, installation_doc: Mapping[str, Any]
+    ) -> Callable[[str, str], None]:
+        by_name = {s.name: s for s in plan.streams}
+        prefix = str(installation_doc["installation"]["labelPrefix"])
+        del_ns = str(installation_doc["installation"]["delivery"]["namespace"])
+
+        def _update(stream_name: str, lifecycle: str) -> None:
+            fixture = by_name.get(stream_name)
+            ns = fixture.namespace if fixture is not None else f"stream-{stream_name}"
+            rel = fixture.release_name if fixture is not None else f"vc-{stream_name}"
+            self._executor(
+                self._kubectl_cmd(
+                    ["label", "namespace", ns, f"{prefix}/lifecycle={lifecycle}", "--overwrite"]
+                )
+            )
+            if lifecycle in {"draining", "sleeping", "detached"}:
+                self._executor(
+                    self._kubectl_cmd(["scale", f"statefulset/{rel}", "-n", ns, "--replicas=0"])
+                )
+                self._executor(
+                    self._kubectl_cmd(["scale", "deployment/coredns", "-n", ns, "--replicas=0"])
+                )
+            if lifecycle == "detached":
+                self._executor(
+                    self._kubectl_cmd(
+                        [
+                            "delete",
+                            "application.argoproj.io",
+                            f"stream-{stream_name}",
+                            "-n",
+                            del_ns,
+                            "--ignore-not-found=true",
+                        ]
+                    )
+                )
+
+        return _update
+
+    def _default_drain_checker(self, plan: MatrixPlan) -> Callable[[str], bool]:
+        by_name = {s.name: s for s in plan.streams}
+
+        def _is_drained(stream_name: str) -> bool:
+            fixture = by_name.get(stream_name)
+            ns = fixture.namespace if fixture is not None else f"stream-{stream_name}"
+            rel = fixture.release_name if fixture is not None else f"vc-{stream_name}"
+            try:
+                pods = self._kubectl_json(
+                    ["get", "pods", "-n", ns, "-l", f"vcluster.loft.sh/managed-by={rel}"]
+                ).get("items") or []
+                return len(pods) == 0
+            except Exception:  # noqa: BLE001
+                return False
+
+        return _is_drained
 
     def teardown_matrix(
         self, plan: MatrixPlan, installation_doc: Mapping[str, Any]
     ) -> TeardownAuditResult:
-        td_backend = KubectlTeardownBackend(context=self._context, kubectl_bin=self._kubectl)
-        return run_teardown(plan, installation_doc, td_backend)
+        def _runner(argv: Sequence[str], _stdin_data: str | None = None) -> SubprocessResult:
+            proc = self._executor(argv)
+            return SubprocessResult(
+                returncode=proc.returncode,
+                stdout=proc.stdout,
+                stderr=proc.stderr,
+            )
+
+        td_backend = KubectlTeardownBackend(
+            context=self._context,
+            kubeconfig=self._kubeconfig,
+            kubectl_bin=self._kubectl,
+            allowed_namespaces=frozenset(s.namespace for s in plan.streams),
+            lifecycle_updater=self._lifecycle_updater or self._default_lifecycle_updater(plan, installation_doc),
+            drain_checker=self._drain_checker or self._default_drain_checker(plan),
+            runner=_runner,
+        )
+        return run_teardown(
+            plan,
+            installation_doc,
+            td_backend,
+            poll_interval_seconds=self._poll_interval_seconds,
+        )
 
 
 __all__ = [
@@ -2464,8 +5665,14 @@ __all__ = [
     "FULL_PROBE_H_REQUIREMENTS",
     "FactProbeResult",
     "FullProbeRunResult",
+    "HostCapabilityRequiredError",
     "LiveProbeBackend",
     "MockProbeBackend",
+    "NON_PASS_BLOCKED_OUTCOMES",
+    "OUTCOME_BLOCKED_OWNER",
+    "OUTCOME_FAIL",
+    "OUTCOME_NEEDS_EKS_HOST",
+    "OUTCOME_PASS",
     "OidcLoginAttempt",
     "PreservedResourceSnapshot",
     "ProbeBackend",

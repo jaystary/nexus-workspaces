@@ -667,11 +667,13 @@ class AwsCliCloudTeardownBackend:
         region: str | None = None,
         vpc_id: str | None = None,
         kube_context: str | None = None,
+        kubeconfig: str | Path | None = None,
         executor: CommandExecutor = _default_executor,
     ) -> None:
         self._region = region
         self._vpc_id = vpc_id
         self._kube_context = kube_context
+        self._kubeconfig = str(kubeconfig) if kubeconfig is not None else None
         self._executor = executor
 
     def _aws_json(self, args: Sequence[str]) -> dict[str, Any]:
@@ -694,6 +696,8 @@ class AwsCliCloudTeardownBackend:
 
     def _kubectl_json(self, args: Sequence[str]) -> dict[str, Any]:
         cmd = ["kubectl"]
+        if self._kubeconfig:
+            cmd.extend(["--kubeconfig", self._kubeconfig])
         if self._kube_context:
             cmd.extend(["--context", self._kube_context])
         cmd.extend(args)
@@ -902,61 +906,70 @@ class AwsCliCloudTeardownBackend:
 
     def list_secrets(self, cluster_tag_key: str, cluster_name: str) -> list[CloudResource]:
         # Strictly list metadata only; NEVER call get-secret-value.
-        data = self._aws_json(
-            [
-                "secretsmanager",
-                "list-secrets",
-                "--filters",
-                f"Key=tag-key,Values={cluster_tag_key}",
-                f"Key=tag-value,Values={cluster_name}",
-            ]
+        tag_queries: tuple[tuple[str, str | None], ...] = (
+            (cluster_tag_key, cluster_name),
+            (f"kubernetes.io/cluster/{cluster_name}", None),
+            ("eks:cluster-name", cluster_name),
         )
-        found: list[CloudResource] = []
-        for sec in data.get("SecretList", []):
-            tags = self._aws_tags(sec.get("Tags"))
-            found.append(
-                CloudResource(
+        seen: dict[str, CloudResource] = {}
+        for t_key, t_val in tag_queries:
+            filters = [f"Key=tag-key,Values={t_key}"]
+            if t_val is not None:
+                filters.append(f"Key=tag-value,Values={t_val}")
+            data = self._aws_json(["secretsmanager", "list-secrets", "--filters", *filters])
+            for sec in data.get("SecretList", []):
+                name = str(sec.get("Name", ""))
+                if not name:
+                    continue
+                tags = self._aws_tags(sec.get("Tags"))
+                seen[name] = CloudResource(
                     kind="secret",
-                    resource_id=str(sec.get("Name", "")),
-                    name=str(sec.get("Name", "")),
+                    resource_id=name,
+                    name=name,
                     region=self._region,
                     state="active",
                     arn=redact_aws_account_ids(str(sec.get("ARN", ""))),
                     tags=tags,
                 ).sanitized()
-            )
-        return found
+        return list(seen.values())
 
     def list_retained_policy_resources(
         self, cluster_tag_key: str, cluster_name: str
     ) -> list[CloudResource]:
-        data = self._aws_json(
-            [
-                "resourcegroupstaggingapi",
-                "get-resources",
-                "--tag-filters",
-                f"Key={cluster_tag_key},Values={cluster_name}",
-                "--resource-type-filters",
-                "s3:bucket",
-                "dynamodb:table",
-                "kms:key",
-            ]
+        tag_filters: tuple[str, ...] = (
+            f"Key={cluster_tag_key},Values={cluster_name}",
+            f"Key=kubernetes.io/cluster/{cluster_name}",
+            f"Key=eks:cluster-name,Values={cluster_name}",
         )
-        found: list[CloudResource] = []
-        for mapping in data.get("ResourceTagMappingList", []):
-            raw_arn = str(mapping.get("ResourceARN", ""))
-            tags = self._aws_tags(mapping.get("Tags"))
-            if raw_arn.startswith("arn:aws") and ":kms:" in raw_arn:
-                kind = "kms_key"
-            elif raw_arn.startswith("arn:aws") and ":s3:" in raw_arn:
-                kind = "iac_state_bucket"
-            elif raw_arn.startswith("arn:aws") and ":dynamodb:" in raw_arn:
-                kind = "iac_state_lock_table"
-            else:
-                kind = "unknown_retained"
-            redacted_arn = redact_aws_account_ids(raw_arn)
-            found.append(
-                CloudResource(
+        seen: dict[str, CloudResource] = {}
+        for tf in tag_filters:
+            data = self._aws_json(
+                [
+                    "resourcegroupstaggingapi",
+                    "get-resources",
+                    "--tag-filters",
+                    tf,
+                    "--resource-type-filters",
+                    "s3:bucket",
+                    "dynamodb:table",
+                    "kms:key",
+                ]
+            )
+            for mapping in data.get("ResourceTagMappingList", []):
+                raw_arn = str(mapping.get("ResourceARN", ""))
+                if not raw_arn:
+                    continue
+                tags = self._aws_tags(mapping.get("Tags"))
+                if raw_arn.startswith("arn:aws") and ":kms:" in raw_arn:
+                    kind = "kms_key"
+                elif raw_arn.startswith("arn:aws") and ":s3:" in raw_arn:
+                    kind = "iac_state_bucket"
+                elif raw_arn.startswith("arn:aws") and ":dynamodb:" in raw_arn:
+                    kind = "iac_state_lock_table"
+                else:
+                    kind = "unknown_retained"
+                redacted_arn = redact_aws_account_ids(raw_arn)
+                seen[redacted_arn] = CloudResource(
                     kind=kind,
                     resource_id=redacted_arn,
                     name=redacted_arn.rsplit("/", 1)[-1].rsplit(":", 1)[-1],
@@ -964,8 +977,7 @@ class AwsCliCloudTeardownBackend:
                     arn=redacted_arn,
                     tags=tags,
                 ).sanitized()
-            )
-        return found
+        return list(seen.values())
 
     def list_k8s_pvcs(self, cluster_tag_key: str, cluster_name: str) -> list[CloudResource]:
         data = self._kubectl_json(["get", "persistentvolumeclaims", "--all-namespaces"])

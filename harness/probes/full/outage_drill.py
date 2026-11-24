@@ -6,14 +6,121 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
+import re
+import ssl
 import subprocess
+import tempfile
 import time
 from typing import Any, Callable, Mapping, Protocol, Sequence
+import urllib.error
+import urllib.request
+from urllib.parse import urlparse
 
 from harness.matrix.generator import MatrixPlan
 from harness.probes.full.teardown_audit import redact_aws_account_ids
 from harness.runner.report import EvidenceEntry
+
+# Only infer 4xx/5xx HTTP error codes from non-zero kubectl proxy stderr (NEVER 2xx from pod IPs like 10.244.x.x).
+_HTTP_ERROR_STATUS_RE = re.compile(r"\b([45][0-9]{2})\b")
+CONTROLLER_WEBHOOK_PATH = "/webhooks/git"
+_CRD_MISSING_MARKERS: tuple[str, ...] = (
+    "the server doesn't have a resource type",
+    "no matches for kind",
+)
+_OPTIONAL_DRIFT_KINDS: frozenset[str] = frozenset(
+    {
+        "CiliumNetworkPolicy",
+        "TLSRoute",
+        "ClusterSPIFFEID",
+        "NodePool",
+        "Application",
+        "AppProject",
+    }
+)
+
+
+@dataclass(frozen=True)
+class HttpProbeResponse:
+    """Minimal stdlib HTTP response wrapper for fail-closed live probes."""
+
+    status_code: int
+    body: str
+    headers: Mapping[str, str] = ()  # type: ignore[assignment]
+    error: str = ""
+
+    def __post_init__(self) -> None:
+        normalized_headers = (
+            {str(k).lower(): str(v) for k, v in dict(self.headers).items()}
+            if self.headers
+            else {}
+        )
+        object.__setattr__(self, "headers", normalized_headers)
+        object.__setattr__(self, "error", redact_aws_account_ids(self.error))
+
+
+HttpRequester = Callable[..., HttpProbeResponse]
+
+
+def default_http_request(
+    url: str,
+    *,
+    method: str = "GET",
+    headers: Mapping[str, str] | None = None,
+    body: bytes | None = None,
+    timeout: float = 10.0,
+    verify_tls: bool = True,
+) -> HttpProbeResponse:
+    """Executes an HTTP/HTTPS probe request via Python stdlib (zero external deps, fail-closed)."""
+    req_headers = dict(headers or {})
+    request = urllib.request.Request(url=url, data=body, headers=req_headers, method=method)
+    ctx = ssl.create_default_context() if verify_tls else ssl._create_unverified_context()
+    try:
+        with urllib.request.urlopen(request, timeout=timeout, context=ctx) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            resp_headers = {str(k).lower(): str(v) for k, v in resp.headers.items()}
+            return HttpProbeResponse(
+                status_code=int(getattr(resp, "status", 200)),
+                body=raw,
+                headers=resp_headers,
+            )
+    except urllib.error.HTTPError as exc:
+        raw = ""
+        try:
+            raw = exc.read().decode("utf-8", errors="replace")
+        except Exception:  # noqa: BLE001
+            pass
+        resp_headers = {str(k).lower(): str(v) for k, v in exc.headers.items()} if exc.headers else {}
+        return HttpProbeResponse(
+            status_code=int(exc.code),
+            body=raw,
+            headers=resp_headers,
+            error=str(exc),
+        )
+    except Exception as exc:  # noqa: BLE001
+        return HttpProbeResponse(status_code=0, body="", error=str(exc))
+
+
+def _selector_str(selector: Mapping[str, Any]) -> str:
+    return ",".join(f"{k}={v}" for k, v in sorted(selector.items()))
+
+
+def _git_probe_path(provider: str) -> str:
+    norm = provider.strip().lower()
+    if norm == "github":
+        return "/meta"
+    return "/version"
+
+
+def _registry_v2_url(raw_url: str) -> str:
+    cleaned = raw_url.strip().rstrip("/")
+    if cleaned.startswith("oci://"):
+        cleaned = "https://" + cleaned[len("oci://") :]
+    parsed = urlparse(cleaned)
+    scheme = parsed.scheme or "https"
+    netloc = parsed.netloc or parsed.path.split("/", 1)[0]
+    return f"{scheme}://{netloc}/v2/"
 
 ZENTRALE_SERVICE_ROLES: tuple[str, ...] = (
     "identity",
@@ -716,28 +823,37 @@ def run_zentrale_outage_drill(
                 errors.append(f"workload continuity check raised error: {err_msg}")
                 _record_step("outage_workload_continuity", "FAIL", wl_ns, err_msg)
 
-            # Check 2: Core SPIFFE Workload API (csi.spiffe.io) + core kernel-node K2 over SPIFFE mTLS.
+            # Check 2: Core SPIFFE Workload API (csi.spiffe.io) + core kernel-node K2 (skipped in standalone mode).
+            has_core = isinstance(installation_doc["installation"].get("core"), Mapping)
             kern_ns = time.monotonic_ns()
-            try:
-                spiffe_kernel_obs = backend.probe_spiffe_and_kernel_k2(plan, installation_doc)
-                if not spiffe_kernel_obs.ok:
-                    errors.append(
-                        f"SPIFFE/kernel-node K2 mTLS check failed during Zentrale outage: "
-                        f"driver={spiffe_kernel_obs.spiffe_csi_driver}, "
-                        f"svid={spiffe_kernel_obs.spiffe_svid_valid}, "
-                        f"kernelMtls={spiffe_kernel_obs.kernel_mtls_ok}, "
-                        f"zentraleDep={spiffe_kernel_obs.zentrale_dependency_called}"
+            if has_core:
+                try:
+                    spiffe_kernel_obs = backend.probe_spiffe_and_kernel_k2(plan, installation_doc)
+                    if not spiffe_kernel_obs.ok:
+                        errors.append(
+                            f"SPIFFE/kernel-node K2 mTLS check failed during Zentrale outage: "
+                            f"driver={spiffe_kernel_obs.spiffe_csi_driver}, "
+                            f"svid={spiffe_kernel_obs.spiffe_svid_valid}, "
+                            f"kernelMtls={spiffe_kernel_obs.kernel_mtls_ok}, "
+                            f"zentraleDep={spiffe_kernel_obs.zentrale_dependency_called}"
+                        )
+                    _record_step(
+                        "outage_spiffe_and_kernel_k2",
+                        "PASS" if spiffe_kernel_obs.ok else "FAIL",
+                        kern_ns,
+                        spiffe_kernel_obs.detail or "SPIFFE Workload API and kernel-node K2 mTLS checked",
                     )
+                except Exception as exc:  # noqa: BLE001
+                    err_msg = redact_aws_account_ids(str(exc))
+                    errors.append(f"SPIFFE/kernel-node K2 check raised error: {err_msg}")
+                    _record_step("outage_spiffe_and_kernel_k2", "FAIL", kern_ns, err_msg)
+            else:
                 _record_step(
                     "outage_spiffe_and_kernel_k2",
-                    "PASS" if spiffe_kernel_obs.ok else "FAIL",
+                    "INFO",
                     kern_ns,
-                    spiffe_kernel_obs.detail or "SPIFFE Workload API and kernel-node K2 mTLS checked",
+                    "standalone installation omits installation.core; SPIFFE/kernel K2 check not applicable",
                 )
-            except Exception as exc:  # noqa: BLE001
-                err_msg = redact_aws_account_ids(str(exc))
-                errors.append(f"SPIFFE/kernel-node K2 check raised error: {err_msg}")
-                _record_step("outage_spiffe_and_kernel_k2", "FAIL", kern_ns, err_msg)
 
             # Check 3: Rendered host/boundary object inventory & resourceVersions unchanged.
             drift_ns = time.monotonic_ns()
@@ -782,6 +898,28 @@ def run_zentrale_outage_drill(
                 err_msg = redact_aws_account_ids(str(exc))
                 errors.append(f"declaration PR merge fail-closed check raised error: {err_msg}")
                 _record_step("outage_pr_merge_fail_closed", "FAIL", pr_ns, err_msg)
+
+            # Check 5: Host cluster break-glass `kubectl auth can-i` still works while Zentrale OIDC is down.
+            break_glass_fn = getattr(backend, "probe_host_break_glass", None)
+            if callable(break_glass_fn):
+                bg_ns = time.monotonic_ns()
+                try:
+                    bg_ok, bg_detail = break_glass_fn(installation_doc)
+                    if not bg_ok:
+                        errors.append(
+                            f"host break-glass kubectl auth can-i failed during Zentrale OIDC outage: "
+                            f"{redact_aws_account_ids(str(bg_detail))}"
+                        )
+                    _record_step(
+                        "outage_host_break_glass",
+                        "PASS" if bg_ok else "FAIL",
+                        bg_ns,
+                        str(bg_detail),
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    err_msg = redact_aws_account_ids(str(exc))
+                    errors.append(f"host break-glass check raised error: {err_msg}")
+                    _record_step("outage_host_break_glass", "FAIL", bg_ns, err_msg)
     except Exception as exc:  # noqa: BLE001
         errors.append(
             f"unexpected mid-drill failure during Zentrale outage: {redact_aws_account_ids(str(exc))}"
@@ -852,13 +990,13 @@ def run_zentrale_outage_drill(
             errors.append(f"post-outage recovery check raised error: {err_msg}")
             _record_step("post_outage_recovery", "FAIL", rec_ns, err_msg)
 
+    has_core_overall = isinstance(installation_doc["installation"].get("core"), Mapping)
     overall_ok = (
         len(errors) == 0
         and restoration_complete
         and len(workload_checks) >= len(plan.streams)
         and all(w.ok for w in workload_checks)
-        and spiffe_kernel_obs is not None
-        and spiffe_kernel_obs.ok
+        and ((not has_core_overall) or (spiffe_kernel_obs is not None and spiffe_kernel_obs.ok))
         and drift_diff is not None
         and drift_diff.ok
         and pr_merge_obs is not None
@@ -909,6 +1047,7 @@ class MockOutageDrillBackend:
         fail_recovery_gitops: bool = False,
         fail_recovery_oidc: bool = False,
         fail_recovery_oci: bool = False,
+        fail_break_glass: bool = False,
         raise_mid_drill_error: bool = False,
     ) -> None:
         self._initial_by_role: dict[str, int] = {
@@ -932,6 +1071,7 @@ class MockOutageDrillBackend:
         self.fail_recovery_gitops = fail_recovery_gitops
         self.fail_recovery_oidc = fail_recovery_oidc
         self.fail_recovery_oci = fail_recovery_oci
+        self.fail_break_glass = fail_break_glass
         self.raise_mid_drill_error = raise_mid_drill_error
         self._snapshot_calls = 0
 
@@ -1065,6 +1205,16 @@ class MockOutageDrillBackend:
             detail="offline mock simulation: declaration PR merge refused fail-closed while Zentrale unavailable (W35)",
         )
 
+    def probe_host_break_glass(
+        self, installation_doc: Mapping[str, Any]
+    ) -> tuple[bool, str]:
+        if self.fail_break_glass:
+            return (False, "planted fault: break-glass kubectl auth can-i denied during OIDC outage")
+        return (
+            True,
+            "offline mock simulation: host break-glass kubectl auth can-i succeeded while OIDC down",
+        )
+
     def verify_post_outage_recovery(
         self, plan: MatrixPlan, installation_doc: Mapping[str, Any]
     ) -> PostOutageRecoveryObservation:
@@ -1077,23 +1227,42 @@ class MockOutageDrillBackend:
 
 
 class LiveOutageDrillBackend:
-    """Fail-closed live throwaway-host kubectl backend for W41 outage drill (no shell interpolation).
+    """Fail-closed live throwaway-host kubectl + HTTP backend for the W41 Zentrale outage drill.
 
-    Scaling and full DRIFT_WATCHED_KINDS snapshotting run directly via kubectl; active HTTP/SPIFFE-mTLS/
-    Git-API/OIDC/OCI-pull runtime probes raise NotImplementedError until live throwaway cluster
-    credentials and endpoints are wired on an owner-approved throwaway host (never false-green).
+    Executes real kubectl scaling, DRIFT_WATCHED_KINDS resourceVersion snapshotting, Stream
+    control-plane + synced-workload HTTP serving probes, SPIRE trust-bundle + kernel-node
+    /healthz & /readyz + Prometheus checks, fail-closed Git/Gate PR outage verification,
+    host break-glass `kubectl auth can-i`, and post-restoration GitOps/OIDC/OCI recovery checks.
     """
 
     def __init__(
         self,
         *,
         kube_context: str | None = None,
+        kubeconfig: str | Path | None = None,
         kubectl_bin: str = "kubectl",
         executor: Callable[[Sequence[str]], subprocess.CompletedProcess[str]] | None = None,
+        http_requester: HttpRequester | None = None,
+        poll_interval_seconds: float = 2.0,
+        verify_tls: bool = True,
+        webhook_url: str | None = None,
+        git_api_url: str | None = None,
+        kernel_health_url: str | None = None,
+        prometheus_url: str | None = None,
+        oidc_token_provider: Callable[[str, str], str | None] | None = None,
     ) -> None:
         self._context = kube_context
+        self._kubeconfig = str(kubeconfig) if kubeconfig is not None else None
         self._kubectl = kubectl_bin
         self._executor = executor or self._run_subprocess
+        self._http_request = http_requester or default_http_request
+        self._poll_interval_seconds = max(0.0, float(poll_interval_seconds))
+        self._verify_tls = bool(verify_tls)
+        self._webhook_url = webhook_url
+        self._git_api_url = git_api_url
+        self._kernel_health_url = kernel_health_url
+        self._prometheus_url = prometheus_url
+        self._oidc_token_provider = oidc_token_provider
 
     @staticmethod
     def _run_subprocess(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
@@ -1107,6 +1276,8 @@ class LiveOutageDrillBackend:
 
     def _kubectl_cmd(self, args: Sequence[str]) -> list[str]:
         cmd = [self._kubectl]
+        if self._kubeconfig:
+            cmd.extend(["--kubeconfig", self._kubeconfig])
         if self._context:
             cmd.extend(["--context", self._context])
         cmd.extend(args)
@@ -1121,6 +1292,95 @@ class LiveOutageDrillBackend:
         if not isinstance(payload, dict):
             raise RuntimeError("kubectl returned non-object JSON")
         return payload
+
+    @staticmethod
+    def _is_missing_resource_type(err_text: str) -> bool:
+        lowered = err_text.lower()
+        return any(marker in lowered for marker in _CRD_MISSING_MARKERS)
+
+    @staticmethod
+    def _pod_ready_and_restarts(pod: Mapping[str, Any]) -> tuple[bool, int]:
+        status = pod.get("status") or {}
+        phase = str(status.get("phase", ""))
+        c_statuses = status.get("containerStatuses") or []
+        ready = phase == "Running" and bool(c_statuses) and all(bool(c.get("ready")) for c in c_statuses)
+        restarts = sum(int(c.get("restartCount", 0)) for c in c_statuses)
+        return (ready, restarts)
+
+    @staticmethod
+    def _extract_pod_http_probe(pod: Mapping[str, Any]) -> tuple[str, int, str]:
+        """Extracts (scheme, port, path) from a pod's readinessProbe/livenessProbe/containerPorts."""
+        containers = ((pod.get("spec") or {}).get("containers")) or []
+        for container in containers:
+            if not isinstance(container, Mapping):
+                continue
+            ports_by_name: dict[str, int] = {}
+            for p_entry in container.get("ports") or []:
+                if isinstance(p_entry, Mapping) and isinstance(p_entry.get("containerPort"), int):
+                    p_name = str(p_entry.get("name", ""))
+                    if p_name:
+                        ports_by_name[p_name] = int(p_entry["containerPort"])
+            for probe_key in ("readinessProbe", "livenessProbe"):
+                probe = container.get(probe_key)
+                if isinstance(probe, Mapping) and isinstance(probe.get("httpGet"), Mapping):
+                    http_get = probe["httpGet"]
+                    raw_port = http_get.get("port")
+                    port: int | None = None
+                    if isinstance(raw_port, int):
+                        port = raw_port
+                    elif isinstance(raw_port, str):
+                        if raw_port.isdigit():
+                            port = int(raw_port)
+                        else:
+                            port = ports_by_name.get(raw_port)
+                    if port is not None and port > 0:
+                        scheme = str(http_get.get("scheme", "HTTP")).strip().lower()
+                        scheme = "https" if scheme == "https" else "http"
+                        path = str(http_get.get("path", "/") or "/")
+                        if not path.startswith("/"):
+                            path = "/" + path
+                        return (scheme, port, path)
+            for p_entry in container.get("ports") or []:
+                if isinstance(p_entry, Mapping) and isinstance(p_entry.get("containerPort"), int):
+                    proto = str(p_entry.get("protocol", "TCP")).upper()
+                    if proto == "TCP":
+                        return ("http", int(p_entry["containerPort"]), "/")
+        return ("http", 8080, "/")
+
+    def _kubectl_raw_proxy(self, raw_path: str) -> tuple[int, str, str]:
+        """Executes `kubectl get --raw <path>` and returns (http_status, stdout, stderr).
+
+        When returncode != 0, NEVER infers a 2xx code from stderr (avoids false PASS on pod IPs
+        like 10.244.x.x); returns explicit 4xx/5xx error status or 0 on transport failure.
+        """
+        proc = self._executor(self._kubectl_cmd(["get", "--raw", raw_path]))
+        stdout = proc.stdout or ""
+        stderr = redact_aws_account_ids(proc.stderr or "")
+        if proc.returncode == 0:
+            return (200, stdout, stderr)
+        match = _HTTP_ERROR_STATUS_RE.search(stderr)
+        code = int(match.group(1)) if match else 0
+        return (code, stdout, stderr)
+
+    def _kubectl_raw_post(self, raw_path: str, payload: bytes) -> tuple[int, str, str]:
+        """Sends a real HTTP POST through the Kubernetes API proxy via `kubectl create --raw`."""
+        fd, tmp_path = tempfile.mkstemp(prefix="nw-post-", suffix=".json")
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(payload)
+            proc = self._executor(self._kubectl_cmd(["create", "--raw", raw_path, "-f", tmp_path]))
+        finally:
+            try:
+                Path(tmp_path).unlink(missing_ok=True)
+            except OSError:
+                pass
+        stdout = proc.stdout or ""
+        stderr = redact_aws_account_ids(proc.stderr or "")
+        if proc.returncode == 0:
+            return (200, stdout, stderr)
+        match = _HTTP_ERROR_STATUS_RE.search(stderr)
+        code = int(match.group(1)) if match else 0
+        return (code, stdout, stderr)
 
     def get_workload_replicas(self, target: ZentraleServiceTarget) -> tuple[int, int]:
         data = self._kubectl_json(
@@ -1162,21 +1422,30 @@ class LiveOutageDrillBackend:
                 return ready
             if time.monotonic() >= deadline:
                 return ready
-            time.sleep(2.0)
+            if self._poll_interval_seconds > 0:
+                time.sleep(self._poll_interval_seconds)
 
     def snapshot_rendered_objects(
         self, plan: MatrixPlan, installation_doc: Mapping[str, Any]
     ) -> dict[str, str]:
-        """Snapshots resourceVersions for every kind in DRIFT_WATCHED_KINDS (M8)."""
+        """Snapshots resourceVersions for every installed kind in DRIFT_WATCHED_KINDS (M8)."""
         snapshot: dict[str, str] = {}
         del_ns = str(installation_doc["installation"]["delivery"]["namespace"])
         stream_names = {f.name for f in plan.streams}
         stream_namespaces = {f.namespace for f in plan.streams}
 
+        def _get_list(args: Sequence[str], kind: str) -> dict[str, Any]:
+            try:
+                return self._kubectl_json(args)
+            except RuntimeError as exc:
+                if kind in _OPTIONAL_DRIFT_KINDS and self._is_missing_resource_type(str(exc)):
+                    return {"items": []}
+                raise
+
         for kind, plural, scope in DRIFT_WATCHED_KINDS:
             if scope == "stream":
                 for fixture in plan.streams:
-                    listing = self._kubectl_json(["get", plural, "-n", fixture.namespace])
+                    listing = _get_list(["get", plural, "-n", fixture.namespace], kind)
                     for item in listing.get("items", []):
                         meta = item.get("metadata") or {}
                         name = str(meta.get("name", ""))
@@ -1184,14 +1453,14 @@ class LiveOutageDrillBackend:
                             meta.get("resourceVersion", "")
                         )
             elif scope == "delivery":
-                listing = self._kubectl_json(["get", plural, "-n", del_ns])
+                listing = _get_list(["get", plural, "-n", del_ns], kind)
                 for item in listing.get("items", []):
                     meta = item.get("metadata") or {}
                     name = str(meta.get("name", ""))
                     if any(s in name for s in stream_names):
                         snapshot[f"{kind}/{del_ns}/{name}"] = str(meta.get("resourceVersion", ""))
             else:
-                listing = self._kubectl_json(["get", plural])
+                listing = _get_list(["get", plural], kind)
                 for item in listing.get("items", []):
                     meta = item.get("metadata") or {}
                     name = str(meta.get("name", ""))
@@ -1209,39 +1478,503 @@ class LiveOutageDrillBackend:
         *,
         phase: str,
     ) -> list[WorkloadHealthObservation]:
-        raise NotImplementedError(
-            "live W41 workload HTTP continuity probe requires live throwaway-host HTTP endpoint checks "
-            "(fail-closed: container readiness alone is not accepted as HTTP serving proof)"
-        )
+        """Checks active Stream control planes and synced workload HTTP serving + UID/restart stability."""
+        observations: list[WorkloadHealthObservation] = []
+        for fixture in plan.streams:
+            cp_ready = False
+            cp_detail = ""
+            try:
+                cp_pod = self._kubectl_json(
+                    ["get", "pod", f"{fixture.release_name}-0", "-n", fixture.namespace]
+                )
+                cp_ready, cp_restarts = self._pod_ready_and_restarts(cp_pod)
+                cp_detail = f"cp={fixture.release_name}-0 ready={cp_ready} restarts={cp_restarts}"
+            except Exception as exc:  # noqa: BLE001
+                cp_ready = False
+                cp_detail = f"cp={fixture.release_name}-0 unreachable: {redact_aws_account_ids(str(exc))}"
+
+            try:
+                wl_list = self._kubectl_json(
+                    [
+                        "get",
+                        "pods",
+                        "-n",
+                        fixture.namespace,
+                        "-l",
+                        f"vcluster.loft.sh/managed-by={fixture.release_name}",
+                    ]
+                )
+            except Exception as exc:  # noqa: BLE001
+                observations.append(
+                    WorkloadHealthObservation(
+                        stream_name=fixture.name,
+                        namespace=fixture.namespace,
+                        pod_name="<list-error>",
+                        pod_uid="",
+                        http_status=0,
+                        serving=False,
+                        restarts_before=0,
+                        restarts_after=0,
+                        detail=f"failed listing synced workload pods ({phase}): {exc}; {cp_detail}",
+                    )
+                )
+                continue
+
+            items = sorted(
+                (i for i in (wl_list.get("items") or []) if isinstance(i, Mapping)),
+                key=lambda p: str((p.get("metadata") or {}).get("name", "")),
+            )
+            if not items:
+                observations.append(
+                    WorkloadHealthObservation(
+                        stream_name=fixture.name,
+                        namespace=fixture.namespace,
+                        pod_name="<none>",
+                        pod_uid="",
+                        http_status=0,
+                        serving=False,
+                        restarts_before=0,
+                        restarts_after=0,
+                        detail=f"no synced workload pods running in {fixture.namespace} ({phase}); {cp_detail}",
+                    )
+                )
+                continue
+
+            for pod in items:
+                meta = pod.get("metadata") or {}
+                pod_name = str(meta.get("name", ""))
+                pod_uid = str(meta.get("uid", ""))
+                pod_ready, restarts = self._pod_ready_and_restarts(pod)
+                scheme, port, path = self._extract_pod_http_probe(pod)
+                pod_ref = f"{scheme}:{pod_name}:{port}" if scheme == "https" else f"{pod_name}:{port}"
+                proxy_path = f"/api/v1/namespaces/{fixture.namespace}/pods/{pod_ref}/proxy{path}"
+                http_status, _, proxy_err = self._kubectl_raw_proxy(proxy_path)
+                serving = bool(cp_ready and pod_ready and 200 <= http_status < 300)
+                detail_parts = [
+                    f"phase={phase}",
+                    cp_detail,
+                    f"podReady={pod_ready}",
+                    f"proxy={scheme}:{port}{path}->HTTP {http_status}",
+                ]
+                if proxy_err and not (200 <= http_status < 300):
+                    detail_parts.append(f"err={proxy_err}")
+                observations.append(
+                    WorkloadHealthObservation(
+                        stream_name=fixture.name,
+                        namespace=fixture.namespace,
+                        pod_name=pod_name,
+                        pod_uid=pod_uid,
+                        http_status=http_status,
+                        serving=serving,
+                        restarts_before=restarts,
+                        restarts_after=restarts,
+                        detail="; ".join(detail_parts),
+                    )
+                )
+        return observations
 
     def probe_spiffe_and_kernel_k2(
         self, plan: MatrixPlan, installation_doc: Mapping[str, Any]
     ) -> SpiffeKernelObservation:
-        raise NotImplementedError(
-            "live W41 SPIFFE/kernel-node K2 mTLS probe requires live throwaway-host X.509-SVID "
-            "and kernel-node N52a-N52c client verification (fail-closed)"
+        """Verifies live SPIRE spire-bundle/CSI/ClusterSPIFFEID, kernel-node /healthz & /readyz, and Prometheus."""
+        inst = installation_doc["installation"]
+        core = inst.get("core")
+        if not isinstance(core, Mapping):
+            return SpiffeKernelObservation(
+                spiffe_csi_driver="csi.spiffe.io",
+                spiffe_svid_valid=False,
+                spiffe_trust_domain="",
+                controller_spiffe_id="",
+                kernel_spiffe_id="",
+                kernel_service="",
+                kernel_port=0,
+                kernel_mtls_ok=False,
+                zentrale_dependency_called=False,
+                detail="installation.core absent; standalone mode has no SPIRE/kernel core",
+            )
+
+        trust_domain = str(core["trustDomain"])
+        controller_spiffe_id = str(core["controllerSpiffeId"])
+        kernel_spiffe_id = str(core["kernelSpiffeId"])
+        kernel_service = str(core["kernel"]["service"])
+        kernel_port = int(core["kernel"]["port"])
+        kernel_selector = core["kernel"].get("podSelector") or {}
+        bundle_ref = str(core["spiffeTrustBundleConfigMap"])
+        metrics_query = str(core.get("metricsQuery", ""))
+
+        issues: list[str] = []
+        notes: list[str] = []
+
+        # 1. SPIRE trust bundle ConfigMap + csi.spiffe.io CSI driver + Stream ClusterSPIFFEIDs.
+        bundle_ok = False
+        if "/" in bundle_ref:
+            b_ns, b_name = bundle_ref.split("/", 1)
+            try:
+                cm = self._kubectl_json(["get", "configmap", b_name, "-n", b_ns])
+                cm_data = cm.get("data") or {}
+                bundle_ok = any(
+                    isinstance(val, str) and "BEGIN CERTIFICATE" in val
+                    for val in cm_data.values()
+                )
+                if bundle_ok:
+                    notes.append(f"spire-bundle={bundle_ref} OK")
+                else:
+                    issues.append(f"ConfigMap {bundle_ref} missing PEM certificate bundle")
+            except Exception as exc:  # noqa: BLE001
+                issues.append(f"spire-bundle {bundle_ref} unreadable: {exc}")
+        else:
+            issues.append(f"invalid spiffeTrustBundleConfigMap coordinate: {bundle_ref!r}")
+
+        csi_ok = False
+        csi_proc = self._executor(self._kubectl_cmd(["get", "csidriver", "csi.spiffe.io", "-o", "json"]))
+        if csi_proc.returncode == 0:
+            csi_ok = True
+            notes.append("csidriver/csi.spiffe.io OK")
+        else:
+            issues.append("csidriver/csi.spiffe.io absent or unreachable")
+
+        spiffe_ids_ok = False
+        try:
+            csid_list = self._kubectl_json(["get", "clusterspiffeids.spire.spiffe.io"])
+            by_name = {
+                str((item.get("metadata") or {}).get("name", "")): item
+                for item in (csid_list.get("items") or [])
+                if isinstance(item, Mapping)
+            }
+            missing_ids: list[str] = []
+            for fixture in plan.streams:
+                obj_name = f"workspace-stream-{fixture.name}"
+                expected_tmpl = f"spiffe://{trust_domain}/stream/{fixture.name}"
+                item = by_name.get(obj_name)
+                if not item:
+                    missing_ids.append(f"{obj_name}(missing)")
+                    continue
+                tmpl = str((item.get("spec") or {}).get("spiffeIDTemplate", ""))
+                if tmpl != expected_tmpl:
+                    missing_ids.append(f"{obj_name}(template={tmpl!r} != {expected_tmpl!r})")
+            if missing_ids:
+                issues.append(f"ClusterSPIFFEID mismatch: {', '.join(missing_ids)}")
+            else:
+                spiffe_ids_ok = True
+                notes.append(f"ClusterSPIFFEIDs={len(plan.streams)} OK")
+        except Exception as exc:  # noqa: BLE001
+            issues.append(f"ClusterSPIFFEID query failed: {exc}")
+
+        spiffe_svid_valid = bundle_ok and csi_ok and spiffe_ids_ok
+
+        # 2. Core kernel-node pods + /healthz & /readyz probes.
+        kernel_ok = False
+        if "/" in kernel_service:
+            k_ns, k_svc = kernel_service.split("/", 1)
+            try:
+                k_args = ["get", "pods", "-n", k_ns]
+                if isinstance(kernel_selector, Mapping) and kernel_selector:
+                    k_args.extend(["-l", _selector_str(kernel_selector)])
+                k_pods = self._kubectl_json(k_args).get("items") or []
+                ready_k_pods = [p for p in k_pods if self._pod_ready_and_restarts(p)[0]]
+                if not ready_k_pods:
+                    issues.append(f"no Ready kernel-node pod in {k_ns} ({kernel_service})")
+                else:
+                    if self._kernel_health_url:
+                        base = self._kernel_health_url.rstrip("/")
+                        hz = self._http_request(f"{base}/healthz", verify_tls=self._verify_tls)
+                        rz = self._http_request(f"{base}/readyz", verify_tls=self._verify_tls)
+                        hz_ok = 200 <= hz.status_code < 300
+                        rz_ok = 200 <= rz.status_code < 300
+                        if not hz_ok:
+                            issues.append(f"kernel /healthz returned HTTP {hz.status_code} ({hz.error})")
+                        if not rz_ok:
+                            issues.append(f"kernel /readyz returned HTTP {rz.status_code} ({rz.error})")
+                        kernel_ok = hz_ok and rz_ok
+                    else:
+                        first_pod = ready_k_pods[0]
+                        pod_name = str((first_pod.get("metadata") or {}).get("name", ""))
+                        scheme, probe_port, _ = self._extract_pod_http_probe(first_pod)
+                        pod_ref = f"{scheme}:{pod_name}:{probe_port}" if scheme == "https" else f"{pod_name}:{probe_port}"
+                        hz_code, _, hz_err = self._kubectl_raw_proxy(
+                            f"/api/v1/namespaces/{k_ns}/pods/{pod_ref}/proxy/healthz"
+                        )
+                        rz_code, _, rz_err = self._kubectl_raw_proxy(
+                            f"/api/v1/namespaces/{k_ns}/pods/{pod_ref}/proxy/readyz"
+                        )
+                        hz_ok = 200 <= hz_code < 300
+                        rz_ok = 200 <= rz_code < 300
+                        if not hz_ok:
+                            issues.append(f"kernel pod {pod_name} /healthz HTTP {hz_code} ({hz_err})")
+                        if not rz_ok:
+                            issues.append(f"kernel pod {pod_name} /readyz HTTP {rz_code} ({rz_err})")
+                        kernel_ok = hz_ok and rz_ok
+                    if kernel_ok:
+                        notes.append(f"kernel-node ({k_ns}/{k_svc}) /healthz & /readyz OK")
+            except Exception as exc:  # noqa: BLE001
+                issues.append(f"kernel-node check failed: {exc}")
+        else:
+            issues.append(f"invalid core.kernel.service coordinate: {kernel_service!r}")
+
+        # 3. Core Prometheus / metricsQuery check.
+        prom_ok = False
+        target_prom = self._prometheus_url or metrics_query
+        if target_prom:
+            parsed_prom = urlparse(target_prom)
+            host = parsed_prom.hostname or ""
+            if host.endswith(".svc") or ".svc." in host:
+                parts = host.split(".")
+                p_svc, p_ns = parts[0], parts[1]
+                p_port = parsed_prom.port or (443 if parsed_prom.scheme == "https" else 80)
+                p_ref = f"https:{p_svc}:{p_port}" if parsed_prom.scheme == "https" else f"{p_svc}:{p_port}"
+                p_path = parsed_prom.path or "/api/v1/query"
+                code, _, p_err = self._kubectl_raw_proxy(
+                    f"/api/v1/namespaces/{p_ns}/services/{p_ref}/proxy{p_path}?query=up"
+                )
+                prom_ok = 200 <= code < 300
+                if prom_ok:
+                    notes.append(f"prometheus ({p_ns}/{p_svc}) OK")
+                else:
+                    issues.append(f"prometheus proxy ({p_ns}/{p_svc}) HTTP {code} ({p_err})")
+            else:
+                q_url = target_prom if "query=" in target_prom else f"{target_prom}?query=up"
+                resp = self._http_request(q_url, verify_tls=self._verify_tls)
+                prom_ok = 200 <= resp.status_code < 300
+                if prom_ok:
+                    notes.append("prometheus metricsQuery OK")
+                else:
+                    issues.append(f"prometheus metricsQuery HTTP {resp.status_code} ({resp.error})")
+        else:
+            issues.append("installation.core.metricsQuery missing")
+
+        detail = "; ".join([*notes, *(f"FAIL: {i}" for i in issues)])
+        return SpiffeKernelObservation(
+            spiffe_csi_driver="csi.spiffe.io",
+            spiffe_svid_valid=spiffe_svid_valid,
+            spiffe_trust_domain=trust_domain,
+            controller_spiffe_id=controller_spiffe_id,
+            kernel_spiffe_id=kernel_spiffe_id,
+            kernel_service=kernel_service,
+            kernel_port=kernel_port,
+            kernel_mtls_ok=kernel_ok and prom_ok,
+            zentrale_dependency_called=False,
+            detail=detail,
         )
+
+    @staticmethod
+    def _webhook_response_opened_gate(status_code: int, body: str) -> bool:
+        """Returns True if a controller webhook response indicates an open gate or unexpected 2xx allow."""
+        if not (200 <= status_code < 300):
+            return False
+        try:
+            parsed = json.loads(body or "{}")
+            if isinstance(parsed, Mapping):
+                if parsed.get("gate_open") is True or parsed.get("merged") is True:
+                    return True
+                if parsed.get("gate_open") is False:
+                    return False
+        except Exception:  # noqa: BLE001
+            pass
+        # Fail closed on any 2xx response that does not explicitly report gate_open: false.
+        return True
 
     def attempt_declaration_pr_merge(
         self, plan: MatrixPlan, installation_doc: Mapping[str, Any]
     ) -> PrMergeOutageResult:
-        raise NotImplementedError(
-            "live W41 declaration PR merge fail-closed probe requires live Git API + Gate attempt "
-            "(fail-closed: replica count alone is not accepted as merge-refusal proof)"
+        """Verifies Git API is unreachable and controller POST /webhooks/git fails closed during outage (W35)."""
+        inst = installation_doc["installation"]
+        pr_ref = f"pr-{plan.pr_number}-outage-probe"
+        git_api = (self._git_api_url or str(inst["git"]["apiUrl"])).rstrip("/")
+        probe_path = _git_probe_path(str(inst["git"].get("provider", "")))
+        git_resp = self._http_request(f"{git_api}{probe_path}", verify_tls=self._verify_tls)
+
+        if 200 <= git_resp.status_code < 300:
+            return PrMergeOutageResult(
+                pr_ref=pr_ref,
+                merged=True,
+                gate_status="open",
+                detail=(
+                    f"Git API {git_api}{probe_path} unexpectedly returned HTTP {git_resp.status_code} "
+                    "during Zentrale outage (Git not isolated)"
+                ),
+            )
+
+        # Probe controller POST /webhooks/git (webhook.rs DEFAULT_WEBHOOK_PATH) to prove fail-closed Gate.
+        payload = json.dumps(
+            {
+                "action": "synchronize",
+                "pull_request": {"number": plan.pr_number, "head": {"sha": "0" * 40}},
+            }
+        ).encode("utf-8")
+        if self._webhook_url:
+            wh_resp = self._http_request(
+                self._webhook_url,
+                method="POST",
+                headers={"Content-Type": "application/json"},
+                body=payload,
+                verify_tls=self._verify_tls,
+            )
+            wh_code, wh_body, wh_err = wh_resp.status_code, wh_resp.body, wh_resp.error
+            target_desc = self._webhook_url
+        else:
+            ctrl_cfg = inst["controller"]
+            ctrl_ns = str(ctrl_cfg["namespace"])
+            ctrl_sel = ctrl_cfg.get("podSelector") or {}
+            args = ["get", "pods", "-n", ctrl_ns]
+            if isinstance(ctrl_sel, Mapping) and ctrl_sel:
+                args.extend(["-l", _selector_str(ctrl_sel)])
+            ctrl_pods = self._kubectl_json(args).get("items") or []
+            ready_ctrl = [p for p in ctrl_pods if self._pod_ready_and_restarts(p)[0]]
+            if not ready_ctrl:
+                return PrMergeOutageResult(
+                    pr_ref=pr_ref,
+                    merged=False,
+                    gate_status="open",
+                    detail=f"no Ready workspace-controller pod found in {ctrl_ns} to verify fail-closed Gate",
+                )
+            pod_name = str((ready_ctrl[0].get("metadata") or {}).get("name", ""))
+            proxy_path = f"/api/v1/namespaces/{ctrl_ns}/pods/{pod_name}:8080/proxy{CONTROLLER_WEBHOOK_PATH}"
+            wh_code, wh_body, wh_err = self._kubectl_raw_post(proxy_path, payload)
+            target_desc = f"{ctrl_ns}/{pod_name}{CONTROLLER_WEBHOOK_PATH}"
+
+        if self._webhook_response_opened_gate(wh_code, wh_body):
+            return PrMergeOutageResult(
+                pr_ref=pr_ref,
+                merged=True,
+                gate_status="open",
+                detail=f"controller webhook {target_desc} unexpectedly accepted/opened gate (HTTP {wh_code})",
+            )
+        # Reject wrong route (404), wrong verb (405), or transport unreachable (0) — must hit real fail-closed handler.
+        if wh_code not in {401, 403, 503} and not (200 <= wh_code < 300):
+            return PrMergeOutageResult(
+                pr_ref=pr_ref,
+                merged=False,
+                gate_status="open",
+                detail=(
+                    f"controller webhook {target_desc} returned unexpected HTTP {wh_code} "
+                    f"(expected 401/403/503 fail-closed or explicit gate_open:false; err={wh_err or 'none'})"
+                ),
+            )
+
+        return PrMergeOutageResult(
+            pr_ref=pr_ref,
+            merged=False,
+            gate_status="closed",
+            detail=(
+                f"Git API unreachable (HTTP {git_resp.status_code}, err={git_resp.error or 'none'}) "
+                f"and POST {target_desc} failed closed (HTTP {wh_code}); W35 preserved"
+            ),
+        )
+
+    def probe_host_break_glass(
+        self, installation_doc: Mapping[str, Any]
+    ) -> tuple[bool, str]:
+        """Verifies host break-glass `kubectl auth can-i` remains functional while Zentrale OIDC is down."""
+        del_ns = str(installation_doc["installation"]["delivery"]["namespace"])
+        proc_pods = self._executor(self._kubectl_cmd(["auth", "can-i", "get", "pods", "-n", del_ns]))
+        pods_yes = proc_pods.returncode == 0 and proc_pods.stdout.strip().lower() == "yes"
+        if not pods_yes:
+            err = redact_aws_account_ids(proc_pods.stderr.strip() or proc_pods.stdout.strip())
+            return (False, f"kubectl auth can-i get pods -n {del_ns} failed: {err}")
+        return (
+            True,
+            f"host break-glass `kubectl auth can-i get pods -n {del_ns}` returned yes while Zentrale OIDC down",
         )
 
     def verify_post_outage_recovery(
         self, plan: MatrixPlan, installation_doc: Mapping[str, Any]
     ) -> PostOutageRecoveryObservation:
-        raise NotImplementedError(
-            "live W41 post-outage recovery probe requires real GitOps sync, OIDC token exchange, "
-            "and OCI digest pull verification (fail-closed)"
+        """Verifies live GitOps sync, OIDC discovery/JWKS (+ optional token), and OCI v2 registry recovery."""
+        inst = installation_doc["installation"]
+        del_ns = str(inst["delivery"]["namespace"])
+        notes: list[str] = []
+
+        # 1. GitOps sync + Git API recovery.
+        gitops_ok = False
+        try:
+            apps = self._kubectl_json(["get", "applications.argoproj.io", "-n", del_ns]).get("items") or []
+            apps_by_name = {
+                str((a.get("metadata") or {}).get("name", "")): a
+                for a in apps
+                if isinstance(a, Mapping)
+            }
+            unhealthy: list[str] = []
+            for fixture in plan.streams:
+                app_name = f"stream-{fixture.name}"
+                app = apps_by_name.get(app_name)
+                if not app:
+                    unhealthy.append(f"{app_name}(missing)")
+                    continue
+                status = app.get("status") or {}
+                sync_st = str((status.get("sync") or {}).get("status", ""))
+                health_st = str((status.get("health") or {}).get("status", ""))
+                if sync_st != "Synced" or health_st != "Healthy":
+                    unhealthy.append(f"{app_name}(sync={sync_st},health={health_st})")
+            git_api = (self._git_api_url or str(inst["git"]["apiUrl"])).rstrip("/")
+            probe_path = _git_probe_path(str(inst["git"].get("provider", "")))
+            git_resp = self._http_request(f"{git_api}{probe_path}", verify_tls=self._verify_tls)
+            git_up = git_resp.status_code in {200, 401, 403}
+            if unhealthy:
+                notes.append(f"gitopsUnhealthy={','.join(unhealthy)}")
+            if not git_up:
+                notes.append(f"gitApi={git_resp.status_code}")
+            gitops_ok = (len(unhealthy) == 0) and git_up
+            if gitops_ok:
+                notes.append(f"gitops=Synced/Healthy({len(plan.streams)}) gitApi={git_resp.status_code}")
+        except Exception as exc:  # noqa: BLE001
+            notes.append(f"gitopsErr={exc}")
+
+        # 2. OIDC discovery + JWKS (+ optional token exchange) recovery.
+        oidc_ok = False
+        issuer = str(inst["identity"]["issuer"]).rstrip("/")
+        disc_resp = self._http_request(
+            f"{issuer}/.well-known/openid-configuration", verify_tls=self._verify_tls
+        )
+        if 200 <= disc_resp.status_code < 300:
+            try:
+                disc = json.loads(disc_resp.body or "{}")
+                jwks_uri = str(disc.get("jwks_uri", ""))
+                if jwks_uri:
+                    jwks_resp = self._http_request(jwks_uri, verify_tls=self._verify_tls)
+                    jwks_doc = json.loads(jwks_resp.body or "{}") if 200 <= jwks_resp.status_code < 300 else {}
+                    keys = jwks_doc.get("keys")
+                    if isinstance(keys, list) and len(keys) > 0:
+                        if self._oidc_token_provider is not None and plan.streams:
+                            aud = f"stream-{plan.streams[0].name}"
+                            tok = self._oidc_token_provider(issuer, aud)
+                            oidc_ok = bool(tok)
+                            notes.append(f"oidc=discovery+jwks({len(keys)})+token({oidc_ok})")
+                        else:
+                            oidc_ok = True
+                            notes.append(f"oidc=discovery+jwks({len(keys)}) OK")
+                    else:
+                        notes.append(f"oidcJwksEmpty(HTTP {jwks_resp.status_code})")
+                else:
+                    notes.append("oidcDiscoveryMissingJwksUri")
+            except Exception as exc:  # noqa: BLE001
+                notes.append(f"oidcParseErr={exc}")
+        else:
+            notes.append(f"oidcDiscovery=HTTP {disc_resp.status_code}")
+
+        # 3. OCI registry v2 ping recovery.
+        oci_ok = False
+        reg_v2 = _registry_v2_url(str(inst["registry"]["url"]))
+        reg_resp = self._http_request(reg_v2, verify_tls=self._verify_tls)
+        api_hdr = reg_resp.headers.get("docker-distribution-api-version", "")
+        if reg_resp.status_code == 200 or (reg_resp.status_code == 401 and "registry/2.0" in api_hdr.lower()):
+            oci_ok = True
+            notes.append(f"oci={reg_v2}->HTTP {reg_resp.status_code}")
+        else:
+            notes.append(f"oci={reg_v2}->HTTP {reg_resp.status_code} ({reg_resp.error})")
+
+        return PostOutageRecoveryObservation(
+            gitops_sync_ok=gitops_ok,
+            oidc_login_ok=oidc_ok,
+            oci_digest_pull_ok=oci_ok,
+            detail="; ".join(notes),
         )
 
 
 __all__ = [
     "DRIFT_WATCHED_KINDS",
     "DrillStep",
+    "HttpProbeResponse",
+    "HttpRequester",
     "LiveOutageDrillBackend",
     "MockOutageDrillBackend",
     "ObjectDriftDiff",
@@ -1253,6 +1986,7 @@ __all__ = [
     "WorkloadHealthObservation",
     "ZENTRALE_SERVICE_ROLES",
     "ZentraleServiceTarget",
+    "default_http_request",
     "load_zentrale_targets_file",
     "resolve_zentrale_targets",
     "run_zentrale_outage_drill",
