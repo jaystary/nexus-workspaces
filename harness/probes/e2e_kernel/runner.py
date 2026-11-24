@@ -82,7 +82,7 @@ from harness.probes.e2e_kernel.sandbox import (
 STANDALONE_STEPS: tuple[tuple[str, str], ...] = (
     ("SA-1", "Baseline snapshot & zero-kernel process isolation check"),
     ("SA-2", "Standalone workspace-controller check & chart render (usesKernel: false, no core)"),
-    ("SA-3", "Real vCluster 0.37.7 boot, strict TLS extraSANs, and coredns SA bearer check"),
+    ("SA-3", "Real vCluster 0.38.0 boot, strict TLS extraSANs, and coredns SA bearer check"),
     ("SA-4", "Live WS3a CEL ValidatingAdmissionPolicies (A1-A8, A5 admits Task-free workload)"),
     ("SA-5", "Live Standalone workspace-controller serve (probes, WS5, WS8a check-only) + WS6/WS7 Rust vCluster tests"),
     ("SA-6", "Live workload sync + direct active->sleeping cleanup, PVC survival, and wake (U2)"),
@@ -91,7 +91,7 @@ STANDALONE_STEPS: tuple[tuple[str, str], ...] = (
 
 KERNEL_PHASES: tuple[tuple[str, str], ...] = (
     ("Phase-0", "Baseline, measured kernel pin, SPIFFE PKI, mock Forgejo/Prometheus, real nexus_v2 kernel-node + key-stand-in"),
-    ("Phase-1", "Render charts/vcluster-values (usesKernel: true + core) and boot real vCluster 0.37.7 (U1, U6)"),
+    ("Phase-1", "Render charts/vcluster-values (usesKernel: true + core) and boot real vCluster 0.38.0 (U1, U6)"),
     ("Phase-2", "Live WS3a CEL ValidatingAdmissionPolicies (A1-A8 + delivery guard + A5 Task-label refusal)"),
     ("Phase-3", "Live workspace-controller serve over real SPIFFE X.509-SVID mTLS (probes, WS5) + WS6/WS7 Rust vCluster tests"),
     ("Phase-4", "WS8a webhook -> WS4b -> real POST /v1/gate (#140 Forgejo, Ed25519, D21 Class 2 vs Class 3, verletzt, C2SP checkpoint, sibling isolation)"),
@@ -860,7 +860,7 @@ class DualPlaneE2eRunner:
                     )
                 )
 
-                # Step 3: Boot throwaway standalone vCluster 0.37.7 + strict TLS + coredns SA bearer.
+                # Step 3: Boot throwaway standalone vCluster 0.38.0 + strict TLS + coredns SA bearer.
                 t0 = time.monotonic_ns()
                 vc = LiveVClusterHandle(
                     namespace=cfg.namespace,
@@ -1713,7 +1713,7 @@ class DualPlaneE2eRunner:
 
                 # ------------------------------------------------------------------
                 # Phase 1: Render charts/vcluster-values (usesKernel: true + core)
-                #          and boot real vCluster 0.37.7 (U1, U6)
+                #          and boot real vCluster 0.38.0 (U1, U6)
                 # ------------------------------------------------------------------
                 t0 = time.monotonic_ns()
                 raw_vc, adapted_vc, boundary_docs = render_vcluster_and_boundary_charts(

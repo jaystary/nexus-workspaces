@@ -25,7 +25,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 CHART_DIR = REPO_ROOT / "charts" / "installation"
 SCHEMAS_DIR = REPO_ROOT / "charts" / "tests" / "schemas"
 PROVENANCE_PATH = SCHEMAS_DIR / "argocd-v3.6.1-provenance.json"
-VCLUSTER_VALUES_SCHEMA_PATH = SCHEMAS_DIR / "vcluster-v0.37.7-values.schema.json"
+VCLUSTER_VALUES_SCHEMA_PATH = SCHEMAS_DIR / "vcluster-v0.38.0-values.schema.json"
 INSTALLATION_SCHEMA_PATH = REPO_ROOT / "schemas" / "installation.schema.json"
 FIXTURES_DIR = REPO_ROOT / "fixtures"
 CHECK_RULES_PATH = REPO_ROOT / "tools" / "check-rules" / "check_rules.py"
@@ -869,7 +869,7 @@ class InstallationArgoCDChartTests(unittest.TestCase):
             self.assertEqual(digest, meta["extractedSchemaSha256"], f"digest mismatch for {filename}")
 
         vc_meta = prov["vclusterValuesSchema"]
-        self.assertEqual(vc_meta["tag"], "v0.37.7")
+        self.assertEqual(vc_meta["tag"], "v0.38.0")
         self.assertGreaterEqual(today - date.fromisoformat(vc_meta["releaseDate"]), timedelta(days=7))
         vc_digest = "sha256:" + hashlib.sha256(VCLUSTER_VALUES_SCHEMA_PATH.read_bytes()).hexdigest()
         self.assertEqual(vc_digest, vc_meta["extractedSchemaSha256"])
@@ -879,7 +879,7 @@ class InstallationArgoCDChartTests(unittest.TestCase):
         appset["spec"]["syncPolicy"]["preserveResourceOnDeletion"] = True
         self.assertTrue(list(self.appset_validator.iter_errors(appset)))
 
-        # Strictness: unknown vCluster key must fail vCluster v0.37.7 values.schema.json validation.
+        # Strictness: unknown vCluster key must fail vCluster v0.38.0 values.schema.json validation.
         bad_vc = {"telemetry": {"enabled": False}, "nonExistentTopLevelKey": True}
         self.assertTrue(list(self.vcluster_values_validator.iter_errors(bad_vc)))
 
@@ -1219,13 +1219,13 @@ class InstallationArgoCDChartTests(unittest.TestCase):
                     self.assertEqual(bd_vals["installation"], inst)
                     self.assertEqual(bd_vals["stream"], stream)
 
-                    # 6. Validate Source 1 vCluster valuesObject against official vCluster v0.37.7 values.schema.json!
+                    # 6. Validate Source 1 vCluster valuesObject against official vCluster v0.38.0 values.schema.json!
                     vc_vals = vc_src["helm"]["valuesObject"]
                     vc_schema_errors = list(self.vcluster_values_validator.iter_errors(vc_vals))
                     self.assertEqual(
                         vc_schema_errors,
                         [],
-                        f"vCluster v0.37.7 values.schema.json errors: {[e.message for e in vc_schema_errors]}",
+                        f"vCluster v0.38.0 values.schema.json errors: {[e.message for e in vc_schema_errors]}",
                     )
 
                     # 7. Assert every leaf of Source 1 vCluster values (SPEC.md §§4.4, 4.6, 5.2, 5.4, W20, W24, W32).

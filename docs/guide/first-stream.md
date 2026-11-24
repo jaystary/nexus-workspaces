@@ -5,7 +5,7 @@ This guide brings up one Stream without the kernel on a single-node test host, r
 ## What you need
 
 - **A single-node Kubernetes 1.35 cluster** that you may wipe, with cluster-admin in `KUBECONFIG`. Providing it is yours; this repository has no command that creates one. The walkthrough was run on k3s `v1.35.10+k3s1` with 10 vCPU, 24 GiB memory and 100 GiB disk.
-- **Tools:** `make`, `kubectl` 1.35, `helm` 3.22.1, `vcluster` 0.37.7, `openssl` 3, `python3` with PyYAML, `base64`, `sed`. No Docker and no Rust toolchain.
+- **Tools:** `make`, `kubectl` 1.35, `helm` 3.22.1, `vcluster` 0.38.0 (or `0.37.7` for ring 1), `openssl` 3, `python3` with PyYAML, `base64`, `sed`. No Docker and no Rust toolchain.
 - **Internet access** from the node and your machine: the base and the Stream pull pinned upstream images, and `vcluster create` fetches its chart.
 - This repository; every command runs from its root, in `bash` or `zsh`.
 

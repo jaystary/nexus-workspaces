@@ -194,7 +194,7 @@ def _all_passing_observations() -> dict[str, Any]:
 
     return {
         "U1": U1Observation(
-            vcluster_version="0.37.7",
+            vcluster_version=str(ring_defaults["vclusterChart"]["version"]),
             values=values,
             control_plane_pod=cp_pod,
             ready=True,
@@ -538,7 +538,15 @@ class TestPlantedFaultNegativeChecks(unittest.TestCase):
 
         # --- U1 ---
         u1: U1Observation = obs["U1"]
+        self.assertEqual(evaluate_u1(u1).status, "PASS")
+        prev_rel = load_ring_defaults()["vclusterChart"].get("previousSupportedRelease")
+        if isinstance(prev_rel, dict) and prev_rel.get("version"):
+            self.assertEqual(
+                evaluate_u1(U1Observation(**{**u1.__dict__, "vcluster_version": str(prev_rel["version"])})).status,
+                "PASS",
+            )
         assert_fail(evaluate_u1(U1Observation(**{**u1.__dict__, "vcluster_version": "0.31.0"})), "U1_UNPINNED_VERSION")
+        assert_fail(evaluate_u1(U1Observation(**{**u1.__dict__, "vcluster_version": "0.36.0"})), "U1_UNPINNED_VERSION")
         v_tel = copy.deepcopy(u1.values); v_tel["telemetry"]["enabled"] = True
         assert_fail(evaluate_u1(U1Observation(**{**u1.__dict__, "values": v_tel})), "U1_TELEMETRY_ENABLED")
         v_dns = copy.deepcopy(u1.values); v_dns["controlPlane"]["coredns"]["enabled"] = True

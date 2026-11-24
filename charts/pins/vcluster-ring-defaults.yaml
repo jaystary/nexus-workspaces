@@ -7,31 +7,41 @@ schema: workspaces-pins/v1
 
 vclusterChart:
   name: vcluster
-  version: "0.37.7"
-  releaseDate: "2026-11-10"
-  gitTag: "v0.37.7"
-  gitCommit: "adc74eec1ae047b441e0db6f4c46d2fab298ace5"
+  version: "0.38.0"
+  releaseDate: "2026-11-17"
+  gitTag: "v0.38.0"
+  gitCommit: "85fed7e0d0c49d3cebda636e9be84b49985cd6a7"
   upstreamRepository: "https://charts.loft.sh"
-  upstreamArchiveUrl: "https://charts.loft.sh/charts/vcluster-0.37.7.tgz"
-  archiveSha256: "sha256:bc858bd6d75b02f09f4397ce3278807eff9f92132a58252b0108145272c50f94"
-  ociChartLayerDigest: "sha256:bc858bd6d75b02f09f4397ce3278807eff9f92132a58252b0108145272c50f94"
+  upstreamArchiveUrl: "https://charts.loft.sh/charts/vcluster-0.38.0.tgz"
+  archiveSha256: "sha256:01bb304b1aa201971a53c117d78ba709811e7388d2dca2b87a2d24f131045bc7"
+  ociChartLayerDigest: "sha256:01bb304b1aa201971a53c117d78ba709811e7388d2dca2b87a2d24f131045bc7"
   mirroringNote: >-
     Upstream distributes the vCluster Helm chart archive via https://charts.loft.sh rather than a
-    public OCI chart registry. Each installation verifies archiveSha256, pushes vcluster-0.37.7.tgz
+    public OCI chart registry. Each installation verifies archiveSha256, pushes vcluster-0.38.0.tgz
     to its mirrored OCI registry at installation.registry.url (where the OCI chart content layer
     digest equals ociChartLayerDigest), and pins the resulting mirrored OCI ref and manifest digest
     in installation.rings[ring].vclusterChart.
-  nextEligibleRelease:
-    version: "0.38.0"
-    releaseDate: "2026-11-17"
-    gitCommit: "85fed7e0d0c49d3cebda636e9be84b49985cd6a7"
-    source: "https://github.com/loft-sh/vcluster/releases/tag/v0.38.0"
+  previousSupportedRelease:
+    version: "0.37.7"
+    releaseDate: "2026-11-10"
+    endOfActiveSupport: "2026-12-08"
+    gitTag: "v0.37.7"
+    gitCommit: "adc74eec1ae047b441e0db6f4c46d2fab298ace5"
+    depsKey: "vcluster:0.37"
+    upstreamArchiveUrl: "https://charts.loft.sh/charts/vcluster-0.37.7.tgz"
+    archiveSha256: "sha256:bc858bd6d75b02f09f4397ce3278807eff9f92132a58252b0108145272c50f94"
+    imageDepsKey: "ghcr.io/loft-sh/vcluster-oss:0.37"
+    imageRef: "ghcr.io/loft-sh/vcluster-oss:0.37.7@sha256:2a9da1bd0b0e8e99b0b461f76f8dac3790ed5e7834bbe6d5997cfe3c364f008c"
+    imageDigest: "sha256:2a9da1bd0b0e8e99b0b461f76f8dac3790ed5e7834bbe6d5997cfe3c364f008c"
+    source: "https://github.com/loft-sh/vcluster/releases/tag/v0.37.7"
     configDiffSource: "https://github.com/loft-sh/vcluster/compare/v0.37.7...v0.38.0"
     configDiffSummary: >-
-      Direct diff of config/config.go between v0.37.7 (adc74eec1ae0) and v0.38.0 (85fed7e0d0c4)
-      changes only the loft-sh/api import (v4 to v5), a deprecation comment on Integrations.Istio,
-      and the new Integrations.Observability field; all product:"pro" tags and IsProFeatureEnabled()
-      checks are identical.
+      Direct diff of vcluster-0.37.7.tgz vs vcluster-0.38.0.tgz and config/config.go
+      (adc74eec1ae0 -> 85fed7e0d0c4) changes only the loft-sh/api import (v4 to v5), a deprecation
+      comment on Integrations.Istio, the new Integrations.Observability schema field, and
+      vcluster-kube-dns matching in templates/networkpolicy.yaml (unused while
+      policies.networkPolicy.enabled is false); all product:"pro" tags, IsProFeatureEnabled()
+      checks, TLSRoute v1, StatefulSet, Service, and RBAC templates are byte-identical.
 
 defaultRing:
   kubernetesMinor: "1.36"
@@ -40,9 +50,9 @@ defaultRing:
     vcluster:
       registry: "ghcr.io"
       repository: "loft-sh/vcluster-oss"
-      tag: "0.37.7"
-      digest: "sha256:2a9da1bd0b0e8e99b0b461f76f8dac3790ed5e7834bbe6d5997cfe3c364f008c"
-      ref: "ghcr.io/loft-sh/vcluster-oss:0.37.7@sha256:2a9da1bd0b0e8e99b0b461f76f8dac3790ed5e7834bbe6d5997cfe3c364f008c"
+      tag: "0.38.0"
+      digest: "sha256:d8214360f7c1c62eabce0f15ca39d5a701b95bfb82b4a4bc0e9233f591e7f3d4"
+      ref: "ghcr.io/loft-sh/vcluster-oss:0.38.0@sha256:d8214360f7c1c62eabce0f15ca39d5a701b95bfb82b4a4bc0e9233f591e7f3d4"
       depsKey: "ghcr.io/loft-sh/vcluster-oss"
       platforms:
         - "linux/amd64"
@@ -131,7 +141,7 @@ vclusterValuesDefaults:
       image:
         registry: "ghcr.io"
         repository: "loft-sh/vcluster-oss"
-        tag: "0.37.7@sha256:2a9da1bd0b0e8e99b0b461f76f8dac3790ed5e7834bbe6d5997cfe3c364f008c"
+        tag: "0.38.0@sha256:d8214360f7c1c62eabce0f15ca39d5a701b95bfb82b4a4bc0e9233f591e7f3d4"
     coredns:
       enabled: false
       embedded: false
@@ -176,9 +186,9 @@ ossCompliance:
   requirementId: "W32"
   upstreamSource:
     repository: "https://github.com/loft-sh/vcluster"
-    tag: "v0.37.7"
-    commit: "adc74eec1ae047b441e0db6f4c46d2fab298ace5"
-    verifiedAt: "2026-11-23"
+    tag: "v0.38.0"
+    commit: "85fed7e0d0c49d3cebda636e9be84b49985cd6a7"
+    verifiedAt: "2026-11-24"
     auditedFiles:
       - "config/config.go"
       - "chart/templates/clusterrole.yaml"
@@ -306,13 +316,13 @@ kubernetesCompatibilityMatrix:
   requirementId: "U18"
   probeStatus: "unverified"
   probeNote: >-
-    Host-to-virtual compatibility statuses below are taken from upstream vCluster v0.37.7 release
+    Host-to-virtual compatibility statuses below are taken from upstream vCluster v0.38.0 release
     metadata and documentation; live host-cluster verification runs in the full probe (WS10a).
   sources:
-    vclusterK8sVersionMap: "https://github.com/loft-sh/vcluster/blob/v0.37.7/config/default_extra_values.go"
-    vclusterCompatGenerator: "https://github.com/loft-sh/vcluster/blob/v0.37.7/hack/compat-matrix/main.go"
-    vclusterReleaseImages136: "https://github.com/loft-sh/vcluster/releases/download/v0.37.7/vcluster-images-k8s-1.36.txt"
-    vclusterReleaseImages135: "https://github.com/loft-sh/vcluster/releases/download/v0.37.7/vcluster-images-k8s-1.35.txt"
+    vclusterK8sVersionMap: "https://github.com/loft-sh/vcluster/blob/v0.38.0/config/default_extra_values.go"
+    vclusterCompatGenerator: "https://github.com/loft-sh/vcluster/blob/v0.38.0/hack/compat-matrix/main.go"
+    vclusterReleaseImages136: "https://github.com/loft-sh/vcluster/releases/download/v0.38.0/vcluster-images-k8s-1.36.txt"
+    vclusterReleaseImages135: "https://github.com/loft-sh/vcluster/releases/download/v0.38.0/vcluster-images-k8s-1.35.txt"
     vclusterDocsMatrix: "https://github.com/loft-sh/vcluster-docs/blob/64dd6ca23cb0db568f601f8d8d97c571aab4a79c/static/api/k8s-compatibility.json"
     vclusterDocsLifecycle: "https://github.com/loft-sh/vcluster-docs/blob/64dd6ca23cb0db568f601f8d8d97c571aab4a79c/docs/_partials/vcluster_supported_versions.mdx"
   vclusterDefaultVirtualMinor: "1.36"
@@ -354,7 +364,7 @@ kubernetesCompatibilityMatrix:
       inK8sVersionMap: false
       releaseAssetNote: >-
         Listed in loft-sh/vcluster-docs static/api/k8s-compatibility.json (lastUpdated 2026-08-21)
-        with an official ghcr.io/loft-sh/kubernetes:v1.34.13 image, but omitted from v0.37.7
+        with an official ghcr.io/loft-sh/kubernetes:v1.34.13 image, but omitted from v0.38.0
         config/default_extra_values.go K8SVersionMap; prefer 1.35 or 1.36 for new rings.
       releaseDate: "2026-10-28"
       imageCreatedAt: "2026-10-28T08:56:54Z"

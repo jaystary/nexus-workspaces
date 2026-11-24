@@ -1,9 +1,9 @@
 {
   "schema": "nexus-workspaces/kernel-contract-pin/v1",
   "repository": "jaystary/nexus_v2",
-  "commit": "c81cb026a00dab04b4cbd6f6e680b2eb20671a3b",
-  "short_commit": "c81cb026",
-  "pr": 182,
+  "commit": "c39c41cb4911a1ecfc1ada62daeffb4370871fdd",
+  "short_commit": "c39c41cb",
+  "pr": 186,
   "merged_prs_included": [
     143,
     157,
@@ -14,26 +14,30 @@
     179,
     180,
     181,
-    182
+    182,
+    184,
+    186,
+    191
   ],
   "openapi": {
     "source_path": "kernel/crates/kernel-node/openapi.json",
     "version": "3.1.0",
-    "routes_count": 41,
-    "sha256": "0007787859cbeb63278758ecc0b1253aa0bf175792e8b20b47f1d7d5aaef299d",
+    "routes_count": 43,
+    "sha256": "cc6e302bb27bcc0c9a085f31e6957505cf2c3fd7482d81cc361e3c99819444b1",
     "subset_path": "fixtures/kernel-contract/gate-openapi-subset.json",
     "subset_sha256": "7b462f57bdef545a3583ebc31d2d83caf692ad406683add01a93c9d790a10b27"
   },
   "binaries": {
     "handover_root": "/opt/nexus-kernel",
-    "kernel_node_sha256": "ddd0197d76f0d743cb553153407b15fa7406e28cddf5bd36f7f6c185a567717f",
-    "kernel_worker_sha256": "53c5227dd515a561cc378f3b95554c7a4273a895742514630ea5a9c984d542d9",
-    "key_stand_in_sha256": "1fdc42688a8efad9e0466988821c867a9520fb8df3c92cb7b3c4d7c52f8c21c1",
+    "kernel_node_sha256": "9c2e01ab47fbc4168e17efa3386b3533d1a31886110420d29e4f939815490a27",
+    "kernel_worker_sha256": "9e3bb4d538c0155c53c7fe7101a315e2eac5eb96fd9b4bd472512f4397757a32",
+    "key_stand_in_sha256": "d11e0ae9353b96ae197f01e7552edafaf2a4ba93af9a3aaecbdb5b6b04e284b1",
+    "decl_sha256": "599c980bd304b6da0e752418867dd21a7fda88945c68d5d1939f0dc8f7ae2740",
     "image_handover_root": "/opt/nexus-kernel-image",
-    "image_manifest_digest": "sha256:95a525e1866cda8dce2cfe73812c51d5ee834eec871facb0846dcea432adb057",
+    "image_manifest_digest": "sha256:34a1f9463bcacc5d69c1fd96a485ff731919d6e1142f9e50948dde52e94ace6f",
     "image_platform_digests": {
-      "linux/amd64": "sha256:b27b83b76327f31ab16ddcabc49ae5e49de2521c3826ed364e4c1d492f467180",
-      "linux/arm64": "sha256:ba9ce9ec3d3c14bf9d803d41d8677de9a37552c386533eedeae01c216cc2898e"
+      "linux/amd64": "sha256:d723431b207b812988da8069401c0597fd4bbda242e3527269a059988de44943",
+      "linux/arm64": "sha256:468a44901cdf4889eeabe60244100f61e954b09ec89b5321f997778c64aeddad"
     },
     "profile": "linux-x86_64-handover"
   },

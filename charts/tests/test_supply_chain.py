@@ -94,6 +94,16 @@ def build_approved_images(pins: dict[str, Any]) -> dict[str, list[tuple[str, str
                     if pair not in approved["all"]:
                         approved["all"].append(pair)
 
+    prev_rel = pins.get("vclusterChart", {}).get("previousSupportedRelease")
+    if isinstance(prev_rel, dict):
+        prev_digest = prev_rel.get("imageDigest")
+        if isinstance(prev_digest, str) and SHA256_RE.match(prev_digest):
+            pair = ("loft-sh/vcluster-oss", prev_digest)
+            if pair not in approved["vcluster"]:
+                approved["vcluster"].append(pair)
+            if pair not in approved["all"]:
+                approved["all"].append(pair)
+
     return approved
 
 
@@ -480,6 +490,85 @@ def audit_ring_pins(
             f"PIN_CHART_SHA256_MISMATCH: archiveSha256 `{chart_sha}` differs from deps.txt `{ledger_archive_sha}`"
         )
 
+    # 1b. Previous supported release parity against deps.txt (fail-closed whenever present).
+    if "previousSupportedRelease" in chart and chart["previousSupportedRelease"] is not None:
+        prev_rel = chart["previousSupportedRelease"]
+        if not isinstance(prev_rel, dict):
+            violations.append(
+                f"PIN_PREV_CHART_TYPE: previousSupportedRelease must be a mapping, got {type(prev_rel).__name__}"
+            )
+        else:
+            prev_ver = prev_rel.get("version", "")
+            prev_sha = prev_rel.get("archiveSha256", "")
+            prev_url = prev_rel.get("upstreamArchiveUrl", "")
+            prev_eos = prev_rel.get("endOfActiveSupport")
+            prev_deps_key = prev_rel.get("depsKey", "")
+            prev_img_deps_key = prev_rel.get("imageDepsKey", "")
+            prev_img_digest = prev_rel.get("imageDigest", "")
+            prev_img_ref = prev_rel.get("imageRef", "")
+            if not isinstance(prev_ver, str) or not EXACT_SEMVER_RE.match(prev_ver):
+                violations.append(f"PIN_PREV_CHART_VERSION: invalid semver {prev_ver!r}")
+            if not isinstance(prev_sha, str) or not SHA256_RE.match(prev_sha):
+                violations.append(f"PIN_PREV_CHART_SHA256: invalid archiveSha256 {prev_sha!r}")
+            if (
+                not isinstance(prev_url, str)
+                or not prev_url.startswith("https://")
+                or not prev_url.endswith(f"/vcluster-{prev_ver}.tgz")
+            ):
+                violations.append(f"PIN_PREV_CHART_ARCHIVE_URL: invalid upstreamArchiveUrl {prev_url!r}")
+            if prev_eos is not None:
+                if not isinstance(prev_eos, str):
+                    violations.append(f"PIN_PREV_CHART_EOS: invalid endOfActiveSupport {prev_eos!r}")
+                else:
+                    try:
+                        date.fromisoformat(prev_eos)
+                    except ValueError:
+                        violations.append(f"PIN_PREV_CHART_EOS: invalid ISO date {prev_eos!r}")
+            if not isinstance(prev_deps_key, str) or not prev_deps_key:
+                violations.append("PIN_PREV_CHART_DEPS_KEY: missing depsKey in previousSupportedRelease")
+            else:
+                prev_chart_entry = _check_dep_entry(
+                    "chart", prev_deps_key, prev_ver, "vclusterChart.previousSupportedRelease"
+                )
+                if (
+                    prev_chart_entry is not None
+                    and prev_rel.get("releaseDate") != prev_chart_entry.release_date.isoformat()
+                ):
+                    violations.append(
+                        f"PIN_PREV_CHART_DATE_MISMATCH: releaseDate `{prev_rel.get('releaseDate')}` differs from deps.txt `{prev_chart_entry.release_date.isoformat()}`"
+                    )
+            prev_ledger_sha = archive_digests.get((chart_name, prev_ver))
+            if prev_ledger_sha is None:
+                violations.append(
+                    f"PIN_PREV_CHART_SHA256_MISSING: deps.txt missing `# archive-sha256: {chart_name} {prev_ver} sha256:...`"
+                )
+            elif prev_sha != prev_ledger_sha:
+                violations.append(
+                    f"PIN_PREV_CHART_SHA256_MISMATCH: archiveSha256 `{prev_sha}` differs from deps.txt `{prev_ledger_sha}`"
+                )
+            if not isinstance(prev_img_digest, str) or not SHA256_RE.match(prev_img_digest):
+                violations.append(f"PIN_PREV_IMAGE_DIGEST: invalid imageDigest {prev_img_digest!r}")
+            expected_prev_ref = f"ghcr.io/loft-sh/vcluster-oss:{prev_ver}@{prev_img_digest}"
+            if prev_img_ref != expected_prev_ref:
+                violations.append(
+                    f"PIN_PREV_IMAGE_REF: imageRef `{prev_img_ref}` != `{expected_prev_ref}`"
+                )
+            if isinstance(prev_img_ref, str):
+                matched_prev = _image_matches_forbidden(prev_img_ref, forbidden_patterns)
+                if matched_prev is not None:
+                    violations.append(
+                        f"W32_FORBIDDEN_IMAGE vclusterChart.previousSupportedRelease: image `{prev_img_ref}` matches `{matched_prev}`"
+                    )
+            if not isinstance(prev_img_deps_key, str) or not prev_img_deps_key:
+                violations.append("PIN_PREV_IMAGE_DEPS_KEY: missing imageDepsKey in previousSupportedRelease")
+            elif isinstance(prev_img_digest, str) and SHA256_RE.match(prev_img_digest):
+                _check_dep_entry(
+                    "image",
+                    prev_img_deps_key,
+                    f"{prev_ver}@{prev_img_digest}",
+                    "vclusterChart.previousSupportedRelease.image",
+                )
+
     # 2. Image pin parity (defaultRing.images and kubernetesCompatibilityMatrix.virtualKubernetesImages).
     def _audit_image_spec(spec: dict[str, Any], context: str) -> Any:
         reg = spec.get("registry", "")
@@ -687,7 +776,9 @@ class SupplyChainAndW32Tests(unittest.TestCase):
         indexed = {(e.kind, e.name): e for e in self.dep_entries}
         required_deps = (
             ("chart", "vcluster"),
+            ("chart", "vcluster:0.37"),
             ("image", "ghcr.io/loft-sh/vcluster-oss"),
+            ("image", "ghcr.io/loft-sh/vcluster-oss:0.37"),
             ("image", "ghcr.io/loft-sh/kubernetes:1.36"),
             ("image", "ghcr.io/loft-sh/kubernetes:1.35"),
             ("image", "ghcr.io/loft-sh/kubernetes:1.34"),
@@ -834,7 +925,7 @@ class SupplyChainAndW32Tests(unittest.TestCase):
             (
                 "mirror-spoofed pro digest under vcluster-oss name",
                 "controlPlane.statefulSet.image.tag",
-                f"0.37.7@{fake_digest}",
+                f"0.38.0@{fake_digest}",
                 "W32_UNAPPROVED_IMAGE",
             ),
             (
@@ -846,13 +937,13 @@ class SupplyChainAndW32Tests(unittest.TestCase):
             (
                 "string image with pro repo",
                 "controlPlane.coredns.deployment.image",
-                f"ghcr.io/loft-sh/vcluster-pro:0.37.7@{fake_digest}",
+                f"ghcr.io/loft-sh/vcluster-pro:0.38.0@{fake_digest}",
                 "W32_FORBIDDEN_IMAGE",
             ),
             (
                 "unpinned vcluster tag",
                 "controlPlane.statefulSet.image.tag",
-                "0.37.7",
+                "0.38.0",
                 "W32_UNPINNED_IMAGE",
             ),
             (
@@ -1068,7 +1159,7 @@ class SupplyChainAndW32Tests(unittest.TestCase):
 
         with self.subTest(fault="chart version mismatch"):
             mutated_pins = copy.deepcopy(self.pins)
-            mutated_pins["vclusterChart"]["version"] = "0.38.0"
+            mutated_pins["vclusterChart"]["version"] = "0.39.0"
             violations = audit_ring_pins(mutated_pins, self.dep_entries, self.today, self.archive_digests)
             self.assertTrue(any("PIN_DEPS_MISMATCH" in v for v in violations))
 
@@ -1085,9 +1176,63 @@ class SupplyChainAndW32Tests(unittest.TestCase):
             self.assertTrue(any("PIN_IMAGE_MISSING defaultRing.images.rewriteHosts" in v for v in violations))
 
         with self.subTest(fault="release younger than 7 days"):
-            # On 2026-11-16, vcluster 0.37.7 (released 2026-11-10) is only 6 days old.
-            violations = audit_ring_pins(self.pins, self.dep_entries, date(2026, 11, 16), self.archive_digests)
+            # On 2026-11-23, vcluster 0.38.0 (released 2026-11-17) is only 6 days old.
+            violations = audit_ring_pins(self.pins, self.dep_entries, date(2026, 11, 23), self.archive_digests)
             self.assertTrue(any("PIN_DEP_TOO_NEW" in v for v in violations))
+
+        with self.subTest(fault="previousSupportedRelease chart archiveSha256 drift"):
+            mutated_pins = copy.deepcopy(self.pins)
+            mutated_pins["vclusterChart"]["previousSupportedRelease"]["archiveSha256"] = "sha256:" + "e" * 64
+            violations = audit_ring_pins(mutated_pins, self.dep_entries, self.today, self.archive_digests)
+            self.assertTrue(any("PIN_PREV_CHART_SHA256_MISMATCH" in v for v in violations))
+
+        with self.subTest(fault="previousSupportedRelease imageDigest drift"):
+            mutated_pins = copy.deepcopy(self.pins)
+            fake_digest = "sha256:" + "d" * 64
+            mutated_pins["vclusterChart"]["previousSupportedRelease"]["imageDigest"] = fake_digest
+            mutated_pins["vclusterChart"]["previousSupportedRelease"]["imageRef"] = (
+                f"ghcr.io/loft-sh/vcluster-oss:0.37.7@{fake_digest}"
+            )
+            violations = audit_ring_pins(mutated_pins, self.dep_entries, self.today, self.archive_digests)
+            self.assertTrue(any("PIN_DEPS_MISMATCH" in v for v in violations))
+
+        with self.subTest(fault="previousSupportedRelease missing imageDepsKey fails closed"):
+            mutated_pins = copy.deepcopy(self.pins)
+            del mutated_pins["vclusterChart"]["previousSupportedRelease"]["imageDepsKey"]
+            violations = audit_ring_pins(mutated_pins, self.dep_entries, self.today, self.archive_digests)
+            self.assertTrue(any("PIN_PREV_IMAGE_DEPS_KEY" in v for v in violations))
+
+        with self.subTest(fault="previousSupportedRelease missing depsKey fails closed"):
+            mutated_pins = copy.deepcopy(self.pins)
+            del mutated_pins["vclusterChart"]["previousSupportedRelease"]["depsKey"]
+            violations = audit_ring_pins(mutated_pins, self.dep_entries, self.today, self.archive_digests)
+            self.assertTrue(any("PIN_PREV_CHART_DEPS_KEY" in v for v in violations))
+
+        with self.subTest(fault="previousSupportedRelease commercial imageRef fails W32"):
+            mutated_pins = copy.deepcopy(self.pins)
+            mutated_pins["vclusterChart"]["previousSupportedRelease"]["imageRef"] = (
+                "ghcr.io/loft-sh/vcluster-pro:0.37.7@"
+                + mutated_pins["vclusterChart"]["previousSupportedRelease"]["imageDigest"]
+            )
+            violations = audit_ring_pins(mutated_pins, self.dep_entries, self.today, self.archive_digests)
+            self.assertTrue(any("W32_FORBIDDEN_IMAGE" in v for v in violations))
+
+        with self.subTest(fault="previousSupportedRelease non-mapping fails closed"):
+            mutated_pins = copy.deepcopy(self.pins)
+            mutated_pins["vclusterChart"]["previousSupportedRelease"] = "0.37.7"
+            violations = audit_ring_pins(mutated_pins, self.dep_entries, self.today, self.archive_digests)
+            self.assertTrue(any("PIN_PREV_CHART_TYPE" in v for v in violations))
+
+        with self.subTest(check="previousSupportedRelease 0.37.7 passes W32 values audit"):
+            prev_vals = copy.deepcopy(self.pins["vclusterValuesDefaults"])
+            prev_rel = self.pins["vclusterChart"]["previousSupportedRelease"]
+            prev_vals["controlPlane"]["statefulSet"]["image"]["tag"] = (
+                f"{prev_rel['version']}@{prev_rel['imageDigest']}"
+            )
+            violations = audit_vcluster_values(
+                prev_vals, self.compliance, approved_images=self.approved_images
+            )
+            self.assertEqual(violations, [], f"expected 0 W32 violations for 0.37.7 values, got: {violations}")
 
 
 if __name__ == "__main__":

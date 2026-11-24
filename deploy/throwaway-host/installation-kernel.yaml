@@ -105,6 +105,16 @@ installation:
     volumeSnapshotClass: local-path-vsc
   rings:
     "0":
+      vclusterChart: oci://oci-registry.registry-sys.svc.cluster.local:5000/charts/vcluster:0.38.0@sha256:01bb304b1aa201971a53c117d78ba709811e7388d2dca2b87a2d24f131045bc7
+      boundaryChart: oci://oci-registry.registry-sys.svc.cluster.local:5000/charts/boundary:0.1.0@sha256:0000000000000000000000000000000000000000000000000000000000000001
+      kubernetesVersion: 1.36.6
+      images:
+        vcluster: oci-registry.registry-sys.svc.cluster.local:5000/mirror/loft-sh/vcluster-oss:0.38.0@sha256:d8214360f7c1c62eabce0f15ca39d5a701b95bfb82b4a4bc0e9233f591e7f3d4
+        kubernetes: oci-registry.registry-sys.svc.cluster.local:5000/mirror/loft-sh/kubernetes:v1.36.6@sha256:967b956bd407adcacc5e6323bb20346c58e190d8a292cc63dea7cef60b5e9cbc
+        coredns: oci-registry.registry-sys.svc.cluster.local:5000/mirror/coredns/coredns:1.15.0@sha256:0a9d8c8ddf34347eb59aad9a8784f0710de88d6d112726d11d271f9bc6daca26
+        rewriteHosts: oci-registry.registry-sys.svc.cluster.local:5000/mirror/library/alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+        snapshot: oci-registry.registry-sys.svc.cluster.local:5000/mirror/library/python:3.14.10-alpine3.24@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67
+    "1":
       vclusterChart: oci://oci-registry.registry-sys.svc.cluster.local:5000/charts/vcluster:0.37.7@sha256:bc858bd6d75b02f09f4397ce3278807eff9f92132a58252b0108145272c50f94
       boundaryChart: oci://oci-registry.registry-sys.svc.cluster.local:5000/charts/boundary:0.1.0@sha256:0000000000000000000000000000000000000000000000000000000000000001
       kubernetesVersion: 1.35.10

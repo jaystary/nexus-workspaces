@@ -284,13 +284,30 @@ fn parse_vcluster_versions(
             });
         }
         let mut set = BTreeSet::from([ver.to_owned()]);
-        if let Some(next_obj) = chart_obj
-            .get("nextEligibleRelease")
-            .and_then(Value::as_object)
-            && let Some(next_ver) = next_obj.get("version").and_then(Value::as_str)
-            && !next_ver.is_empty()
-        {
-            set.insert(next_ver.to_owned());
+        for related_key in ["nextEligibleRelease", "previousSupportedRelease"] {
+            if let Some(rel_val) = chart_obj.get(related_key)
+                && !rel_val.is_null()
+            {
+                let Some(rel_obj) = rel_val.as_object() else {
+                    return Err(ModelError::ConfigInvalid {
+                        field: "u18Matrix",
+                        reason: "`vclusterChart` related release entry must be a mapping",
+                    });
+                };
+                let Some(rel_ver) = rel_obj.get("version").and_then(Value::as_str) else {
+                    return Err(ModelError::ConfigInvalid {
+                        field: "u18Matrix",
+                        reason: "`vclusterChart` related release `version` must be a string",
+                    });
+                };
+                if rel_ver.is_empty() {
+                    return Err(ModelError::ConfigInvalid {
+                        field: "u18Matrix",
+                        reason: "`vclusterChart` related release `version` must be non-empty",
+                    });
+                }
+                set.insert(rel_ver.to_owned());
+            }
         }
         return Ok(Some(set));
     }
@@ -373,5 +390,41 @@ kubernetesCompatibilityMatrix:
             U18Matrix::from_strict_yaml(bad_status).unwrap_err().code(),
             "config-invalid"
         );
+
+        let with_prev = r#"
+vclusterChart:
+  version: "0.38.0"
+  previousSupportedRelease:
+    version: "0.37.7"
+kubernetesCompatibilityMatrix:
+  hostToVirtual:
+    "1.34":
+      "1.35": compatible
+      "1.36": compatible
+    "1.35":
+      "1.35": tested
+      "1.36": compatible
+    "1.36":
+      "1.35": compatible
+      "1.36": tested
+"#;
+        let parsed_prev = U18Matrix::from_strict_yaml(with_prev).unwrap();
+        assert!(parsed_prev.is_vcluster_version_admitted("0.38.0"));
+        assert!(parsed_prev.is_vcluster_version_admitted("0.37.7"));
+        assert!(!parsed_prev.is_vcluster_version_admitted("0.36.0"));
+        assert!(parsed_prev.is_virtual_minor_admitted((1, 36), Some((1, 34))));
+        assert!(parsed_prev.is_virtual_minor_admitted((1, 35), Some((1, 36))));
+
+        for bad_prev in [
+            "vclusterChart:\n  version: \"0.38.0\"\n  previousSupportedRelease: \"0.37.7\"\n",
+            "vclusterChart:\n  version: \"0.38.0\"\n  previousSupportedRelease:\n    version: \"\"\n",
+            "vclusterChart:\n  version: \"0.38.0\"\n  nextEligibleRelease: {}\n",
+        ] {
+            assert_eq!(
+                U18Matrix::from_strict_yaml(bad_prev).unwrap_err().code(),
+                "config-invalid",
+                "malformed related release must fail closed: {bad_prev}"
+            );
+        }
     }
 }

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Feature: WS2a, WS5, WS7
-"""Opt-in live k3s + vCluster 0.37.7 verification runner for WS2a (#9), WS5 (#16), and WS7 (#18)."""
+"""Opt-in live k3s + vCluster 0.38.0 verification runner for WS2a (#9), WS5 (#16), and WS7 (#18)."""
 
 from __future__ import annotations
 
@@ -54,7 +54,7 @@ RESERVED_NAMESPACES: frozenset[str] = frozenset(
         "kube-node-lease",
     }
 )
-EXPECTED_VCLUSTER_CHART_VERSION = "0.37.7"
+EXPECTED_VCLUSTER_CHART_VERSION = "0.38.0"
 PROOF_PR_NUMBER = 91618
 WORKLOAD_DEPLOYMENT_NAME = "ws7-workload"
 WORKLOAD_POD_PREFIX = f"{WORKLOAD_DEPLOYMENT_NAME}-"
@@ -638,7 +638,7 @@ def run_ws5_ws7_live_proof(
     run_ws7: bool,
     kube_context: str | None = None,
 ) -> list[SuiteResult]:
-    """Boots one real vCluster 0.37.7 in `namespace` and runs live WS5 (#16) and/or WS7 (#18) proofs."""
+    """Boots one real vCluster 0.38.0 in `namespace` and runs live WS5 (#16) and/or WS7 (#18) proofs."""
     namespace = validate_live_namespace(namespace)
     results: list[SuiteResult] = []
     suffix = uuid.uuid4().hex[:6]
@@ -736,7 +736,7 @@ def run_ws5_ws7_live_proof(
                     CheckRecord("ws5_live_k3s_spec_rbac_smoke", ok_k3s, detail_k3s, ms_k3s)
                 )
 
-                # 2. Full lifecycle against REAL vCluster 0.37.7 exported access kubeconfig:
+                # 2. Full lifecycle against REAL vCluster 0.38.0 exported access kubeconfig:
                 #    active -> live TLS auth -> noop -> rotate (unowned untouched) -> sleeping -> wake -> detached.
                 canonical_kc = rewrite_kubeconfig_local(
                     vc.access_kubeconfig_raw,
@@ -1037,7 +1037,7 @@ def build_dry_run_report(namespace: str, only: str) -> dict[str, Any]:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Opt-in live k3s + vCluster 0.37.7 proof runner for WS2a (#9), WS5 (#16), and WS7 (#18)."
+        description="Opt-in live k3s + vCluster 0.38.0 proof runner for WS2a (#9), WS5 (#16), and WS7 (#18)."
     )
     parser.add_argument(
         "--live-namespace",

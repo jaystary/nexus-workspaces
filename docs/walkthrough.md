@@ -5,7 +5,7 @@
 This guide walks an operator step by step through:
 
 1. **Base Composition Bring-Up:** Deploying the declarative, digest-pinned single-node throwaway-host base stack (`deploy/throwaway-host/`) onto a fresh Kubernetes host cluster (`k3s v1.35.10+k3s1`, 10 vCPU / 24 GiB RAM / 100 GiB disk, `local-path` storage, full `cluster-admin`).
-2. **Standalone Workspace Path (`usesKernel: false`):** Installing `charts/installation`, `charts/boundary`, and open-source `vcluster 0.37.7` with real cluster-wide `ValidatingAdmissionPolicy` rules `A1`–`A8`, real APF `FlowSchema`, and real syncer `ClusterRole`s — with zero kernel dependency.
+2. **Standalone Workspace Path (`usesKernel: false`):** Installing `charts/installation`, `charts/boundary`, and open-source `vcluster 0.38.0` with real cluster-wide `ValidatingAdmissionPolicy` rules `A1`–`A8`, real APF `FlowSchema`, and real syncer `ClusterRole`s — with zero kernel dependency.
 3. **Kernel-Integrated Path (`usesKernel: true`):** Connecting the running base composition to `nexus_v2`'s `kernel/deploy/` chart and `workspace-controller` (staged cleanly for `WS-INST-4`).
 
 Every command below is generic and takes the target cluster exclusively from `KUBECONFIG`. Zero TLS keys, passwords, host IPs, or installation-specific names are committed to Git.
@@ -19,7 +19,7 @@ Every command below is generic and takes the target cluster exclusively from `KU
   - `kubectl` (`v1.35.x`)
   - `helm` (`3.22.1`, pinned in `deps.txt`)
   - `openssl` (`3.x`, for ephemeral throwaway PKI generation at apply time)
-  - `vcluster` (`0.37.7`, pinned in `deps.txt`, for Standalone Stream bring-up)
+  - `vcluster` (`0.38.0`, pinned in `deps.txt`, or `0.37.7` for ring 1, for Standalone Stream bring-up)
   - `python3` (`3.11+` with `PyYAML`, for offline checks and `admission_penetration.py`)
 
 ---
@@ -136,7 +136,7 @@ THROWAWAY_DELETE_CRDS=1 make throwaway-base-down
 
 ## Part 2: Standalone Workspace Path (`usesKernel: false`, Zero Kernel)
 
-A Standalone installation runs the full workspace boundary, host admission controls (`A1`–`A8`), APF isolation, and open-source `vcluster 0.37.7` Streams without deploying `nexus_v2` (`installation.core` is omitted and every Stream declares `usesKernel: false`).
+A Standalone installation runs the full workspace boundary, host admission controls (`A1`–`A8`), APF isolation, and open-source `vcluster 0.38.0` Streams without deploying `nexus_v2` (`installation.core` is omitted and every Stream declares `usesKernel: false`).
 
 ### 2.1 Prepare Single-Node Pool Labels
 
@@ -158,7 +158,7 @@ API_SVC_IP=$(kubectl get svc kubernetes -n default -o jsonpath='{.spec.clusterIP
 API_EP_IP=$(kubectl get endpoints kubernetes -n default -o jsonpath='{.subsets[0].addresses[0].ip}')
 ```
 
-Write `installation.yaml` (omitting `installation.core` for Standalone mode, setting `controller.namespace: ws-ctrl-standalone`, `storage.controlPlaneClass: local-path-retain`, `delivery.namespace: argocd-sys`, `identity.issuer: https://keycloak.id-sys.svc.cluster.local:8443/realms/master`, `git.apiUrl: https://forgejo.git-sys.svc.cluster.local/api/v1`, `registry.url: https://oci-registry.registry-sys.svc.cluster.local:5000`, `pools.controlPlane.nodeSelector: { ws.throwaway.example.invalid/cp-pool: "true" }`, `pools.shared.nodeSelector: { ws.throwaway.example.invalid/shared-pool: "true" }`, and `rings["0"]` pinned to `vcluster 0.37.7` + `kubernetes 1.35.10` + `coredns 1.15.0` from `deps.txt`).
+Write `installation.yaml` (omitting `installation.core` for Standalone mode, setting `controller.namespace: ws-ctrl-standalone`, `storage.controlPlaneClass: local-path-retain`, `delivery.namespace: argocd-sys`, `identity.issuer: https://keycloak.id-sys.svc.cluster.local:8443/realms/master`, `git.apiUrl: https://forgejo.git-sys.svc.cluster.local/api/v1`, `registry.url: https://oci-registry.registry-sys.svc.cluster.local:5000`, `pools.controlPlane.nodeSelector: { ws.throwaway.example.invalid/cp-pool: "true" }`, `pools.shared.nodeSelector: { ws.throwaway.example.invalid/shared-pool: "true" }`, and `rings["0"]` pinned to `vcluster 0.38.0` + `kubernetes 1.36.6` + `coredns 1.15.0` from `deps.txt`).
 
 Write `stream.yaml` conforming to `schemas/stream.schema.json` for a Standalone Stream:
 
@@ -201,7 +201,7 @@ kubectl get priorityclasses workspace-control-plane workspace-workload
 kubectl get prioritylevelconfiguration workspace-syncers
 ```
 
-### 2.4 Create a Standalone Stream (`charts/boundary` + `vcluster 0.37.7`)
+### 2.4 Create a Standalone Stream (`charts/boundary` + `vcluster 0.38.0`)
 
 Render and apply the Stream boundary (creates `Namespace/stream-sandbox` with `pod-security.kubernetes.io/enforce: restricted`, quotas, LimitRange, NetworkPolicies, FlowSchema, OIDC config, host-side CoreDNS, and least-privilege `workspace-controller` Role):
 
@@ -212,13 +212,14 @@ helm template sandbox-boundary charts/boundary \
   | kubectl apply -f -
 ```
 
-Render the vCluster values and boot `vcluster 0.37.7` with **real syncer `ClusterRole`s** (`rbac.clusterRole.enabled: "auto"`, never disabled):
+Render the vCluster values and boot `vcluster 0.38.0` with **real syncer `ClusterRole`s** (`rbac.clusterRole.enabled: "auto"`, never disabled):
 
 ```sh
 helm template sandbox-vc charts/vcluster-values \
   -f installation.yaml -f stream.yaml > vc-values.yaml
 
 vcluster create vc-sandbox -n stream-sandbox \
+  --chart-version 0.38.0 \
   --connect=false --create-namespace=false \
   -f vc-values.yaml
 ```
@@ -277,14 +278,14 @@ PF_PID=$!
 
 <!-- Feature: WS-INST-4 -->
 
-This section connects the running `throwaway-host-base` stack (Part 1) to `nexus_v2`'s `kernel/deploy/` Helm chart (pinned in `fixtures/kernel-contract/kernel-pin.json` at `c81cb026`, chart/values unchanged from `0a816560`), `key-stand-in`, and `charts/installation` (`2x workspace-controller` in kernel-integrated `spiffe-helper` mode), and verifies full pod-to-pod TLS 1.3 SPIFFE X.509-SVID mTLS end-to-end.
+This section connects the running `throwaway-host-base` stack (Part 1) to `nexus_v2`'s `kernel/deploy/` Helm chart (pinned in `fixtures/kernel-contract/kernel-pin.json` at `c39c41cb`, chart/values unchanged from `0a816560`), `key-stand-in`, and `charts/installation` (`2x workspace-controller` in kernel-integrated `spiffe-helper` mode), and verifies full pod-to-pod TLS 1.3 SPIFFE X.509-SVID mTLS end-to-end.
 
 ### 3.1 In-Cluster Image Push & Pull-Through Proxy Workflow
 
 On a single-node throwaway k3s host without node-level `/etc/rancher/k3s/registries.yaml` edits:
 
 1. `oci-registry.registry-sys.svc.cluster.local:5000` remains the authoritative, PVC-backed, HTTPS TLS-verified OCI Distribution v2 registry (`registry-sys/registry-ca`).
-2. `deploy/throwaway-host/scripts/oci-push.py` pushes the handed-over `nexus_v2` multi-arch OCI archive (`kernel.tar`, preserving exact index digest `sha256:95a525e1866cda8dce2cfe73812c51d5ee834eec871facb0846dcea432adb057`) and packages/pushes `workspace-controller` and `key-stand-in` on the pinned `gcr.io/distroless/cc-debian13:nonroot` base layers over verified HTTPS via `kubectl port-forward`:
+2. `deploy/throwaway-host/scripts/oci-push.py` pushes the handed-over `nexus_v2` multi-arch OCI archive (`kernel.tar`, preserving exact index digest `sha256:34a1f9463bcacc5d69c1fd96a485ff731919d6e1142f9e50948dde52e94ace6f`) and packages/pushes `workspace-controller` and `key-stand-in` on the pinned `gcr.io/distroless/cc-debian13:nonroot` base layers over verified HTTPS via `kubectl port-forward`:
    ```sh
    kubectl -n registry-sys get configmap registry-ca -o jsonpath='{.data.ca\.pem}' > /tmp/reg-ca.pem
    kubectl -n registry-sys port-forward svc/oci-registry 15000:5000 >/tmp/pf-reg.log 2>&1 &
@@ -292,23 +293,23 @@ On a single-node throwaway k3s host without node-level `/etc/rancher/k3s/registr
 
    # 1. Push handed-over nexus_v2 kernel.tar preserving exact multi-arch OCI index digest:
    python3 deploy/throwaway-host/scripts/oci-push.py --ca-file /tmp/reg-ca.pem push-archive \
-     --archive /opt/nexus-kernel-image/c81cb026a00dab04b4cbd6f6e680b2eb20671a3b/kernel.tar \
-     --repo nexus/kernel-node --tag c81cb026 \
-     --expected-digest sha256:95a525e1866cda8dce2cfe73812c51d5ee834eec871facb0846dcea432adb057
+     --archive /opt/nexus-kernel-image/c39c41cb4911a1ecfc1ada62daeffb4370871fdd/kernel.tar \
+     --repo nexus/kernel-node --tag c39c41cb \
+     --expected-digest sha256:34a1f9463bcacc5d69c1fd96a485ff731919d6e1142f9e50948dde52e94ace6f
 
    # 2. Package & push non-root (65532:65532) distroless workspace-controller & key-stand-in:
    CTRL_DIGEST=$(python3 deploy/throwaway-host/scripts/oci-push.py --ca-file /tmp/reg-ca.pem package-binary \
-     --base-archive /opt/nexus-kernel-image/c81cb026a00dab04b4cbd6f6e680b2eb20671a3b/kernel.tar \
+     --base-archive /opt/nexus-kernel-image/c39c41cb4911a1ecfc1ada62daeffb4370871fdd/kernel.tar \
      --binary controller/target/release/workspace-controller \
      --dest /usr/local/bin/workspace-controller --cmd serve \
      --repo nexus/workspace-controller --tag 0.1.0)
 
    SIGNER_DIGEST=$(python3 deploy/throwaway-host/scripts/oci-push.py --ca-file /tmp/reg-ca.pem package-binary \
-     --base-archive /opt/nexus-kernel-image/c81cb026a00dab04b4cbd6f6e680b2eb20671a3b/kernel.tar \
-     --binary /opt/nexus-kernel/c81cb026a00dab04b4cbd6f6e680b2eb20671a3b/key-stand-in \
+     --base-archive /opt/nexus-kernel-image/c39c41cb4911a1ecfc1ada62daeffb4370871fdd/kernel.tar \
+     --binary /opt/nexus-kernel/c39c41cb4911a1ecfc1ada62daeffb4370871fdd/key-stand-in \
      --dest /usr/local/bin/key-stand-in \
-     --expected-bin-sha256 1fdc42688a8efad9e0466988821c867a9520fb8df3c92cb7b3c4d7c52f8c21c1 \
-     --repo nexus/key-stand-in --tag c81cb026)
+     --expected-bin-sha256 d11e0ae9353b96ae197f01e7552edafaf2a4ba93af9a3aaecbdb5b6b04e284b1 \
+     --repo nexus/key-stand-in --tag c39c41cb)
 
    kill "$PF_PID" 2>/dev/null || true
    ```
@@ -354,7 +355,7 @@ Expected steady-state status:
 
 ### 3.4 Deploy Live Kernel-Integrated (`stream-kern01`) and Standalone (`stream-stand01`) Streams
 
-`deploy/throwaway-host/installation-kernel.yaml` mirrors `rings["0"].images` under `oci-registry.registry-sys.svc.cluster.local:5000/mirror/...` to satisfy `W31` (`workspace-controller check`). On a single-node throwaway k3s host without `/etc/rancher/k3s/registries.yaml` configured, either mirror those four digest-pinned ring images into `oci-registry` and overlay `rings["0"].images` to `localhost:30500/mirror/...` at render time, or supply a throwaway overlay with the same upstream pinned digests when invoking `helm template` for `charts/boundary` and `charts/vcluster-values` (`stream-kernel.yaml` and `stream-standalone.yaml`, plus the cluster's live `apiServerCidrs` overlay on Flannel), then boot real `vcluster 0.37.7` instances (`vc-kern01` and `vc-stand01`).
+`deploy/throwaway-host/installation-kernel.yaml` mirrors `rings["0"].images` (`vcluster 0.38.0` / `kubernetes 1.36.6`; `rings["1"]` retains `0.37.7` / `1.35.10`) under `oci-registry.registry-sys.svc.cluster.local:5000/mirror/...` to satisfy `W31` (`workspace-controller check`). On a single-node throwaway k3s host without `/etc/rancher/k3s/registries.yaml` configured, either mirror those four digest-pinned ring images into `oci-registry` and overlay `rings["0"].images` to `localhost:30500/mirror/...` at render time, or supply a throwaway overlay with the same upstream pinned digests when invoking `helm template` for `charts/boundary` and `charts/vcluster-values` (`stream-kernel.yaml` and `stream-standalone.yaml`, plus the cluster's live `apiServerCidrs` overlay on Flannel), then boot real `vcluster 0.38.0` instances (`vc-kern01` and `vc-stand01`).
 
 Verified live end-to-end integration matrix on `wegwerf-host` (`k3s v1.35.10+k3s1`, total footprint `92m` CPU / `3103 MiB` RAM = 12% of 24 GiB with full base + 2x `kernel-node` + 2x `workspace-controller` + 2x `vcluster` Streams):
 

@@ -285,7 +285,14 @@ fn positive_fixtures_pass_for_both_disjoint_vocabularies_zentrale_swap_and_boots
         "lifecycle: draining",
         "lifecycle: sleeping",
     );
-    // Upgrade ring 0 kubernetesVersion 1.35.10 -> 1.36.6 (and matching images.kubernetes tag).
+    // Upgrade ring 1 from vCluster 0.37.7 / kubernetesVersion 1.35.10 -> vCluster 0.38.0 / 1.36.6
+    // (canary ring 0 is already on 0.38.0 / 1.36.6; matching images.kubernetes tag updated too).
+    valid_nw.replace_in_head("installation.yaml", "vcluster:0.37.7@", "vcluster:0.38.0@");
+    valid_nw.replace_in_head(
+        "installation.yaml",
+        "vcluster-oss:0.37.7@",
+        "vcluster-oss:0.38.0@",
+    );
     valid_nw.replace_in_head(
         "installation.yaml",
         "kubernetesVersion: 1.35.10",
@@ -335,17 +342,41 @@ fn u18_matrix_matches_charts_pins_vcluster_ring_defaults_and_enforces_host_minor
     );
 
     let pr = PrFixture::from_vocab("suedlicht");
-    let (code, rep, _) = pr.run_cli(&[
-        "--u18-matrix",
-        pins_path.to_str().unwrap(),
-        "--host-k8s-minor",
-        "1.35",
-    ]);
-    assert_eq!(
-        code, 0,
-        "expected pass with --u18-matrix and host 1.35: {:?}",
-        rep.findings
-    );
+    for host_minor in ["1.34", "1.35", "1.36"] {
+        let (code, rep, _) = pr.run_cli(&[
+            "--u18-matrix",
+            pins_path.to_str().unwrap(),
+            "--host-k8s-minor",
+            host_minor,
+        ]);
+        assert_eq!(
+            code, 0,
+            "expected pass with --u18-matrix and host {host_minor}: {:?}",
+            rep.findings
+        );
+    }
+
+    // Canary ring 0 (vCluster 0.38.0 / k8s 1.36.6) + ring 1 (vCluster 0.37.7 / k8s 1.35.10)
+    // passes U18 across host Kubernetes 1.34, 1.35, and 1.36; moving a Stream from ring 1 up to
+    // ring 0 passes, while moving a Stream from ring 0 down to ring 1 is refused (W40).
+    let nw_upgrade = PrFixture::from_vocab("nordwerk");
+    nw_upgrade.replace_in_head("streams/lagerplanung.yaml", "ring: 1", "ring: 0");
+    for host_minor in ["1.34", "1.35", "1.36"] {
+        let (code, rep, _) = nw_upgrade.run_cli(&[
+            "--u18-matrix",
+            pins_path.to_str().unwrap(),
+            "--host-k8s-minor",
+            host_minor,
+        ]);
+        assert_eq!(
+            code, 0,
+            "expected nordwerk ring 1 -> ring 0 (0.37.7 -> 0.38.0) upgrade pass on host {host_minor}: {:?}",
+            rep.findings
+        );
+    }
+    let nw_downgrade = PrFixture::from_vocab("nordwerk");
+    nw_downgrade.replace_in_head("streams/versand.yaml", "ring: 0", "ring: 1");
+    assert_refused(&nw_downgrade.run(), "stream-ring-version-downgrade", "W40");
 
     // Unsupported host minor -> exit 1 with ring-k8s-version-not-admitted.
     let (code_bad_host, rep_bad_host, _) = pr.run_cli(&[

@@ -63,11 +63,11 @@ installation:
     volumeSnapshotClass: standard-vsc-delete
   rings:
     "0":
-      vclusterChart: oci://registry.example.invalid/charts/vcluster:0.37.7@sha256:0000000000000000000000000000000000000000000000000000000000000000
+      vclusterChart: oci://registry.example.invalid/charts/vcluster:0.38.0@sha256:0000000000000000000000000000000000000000000000000000000000000000
       boundaryChart: oci://registry.example.invalid/charts/boundary:0.1.0@sha256:0000000000000000000000000000000000000000000000000000000000000001
       kubernetesVersion: 1.36.6
       images:
-        vcluster: registry.example.invalid/mirror/loft-sh/vcluster-oss:0.37.7@sha256:2a9da1bd0b0e8e99b0b461f76f8dac3790ed5e7834bbe6d5997cfe3c364f008c
+        vcluster: registry.example.invalid/mirror/loft-sh/vcluster-oss:0.38.0@sha256:d8214360f7c1c62eabce0f15ca39d5a701b95bfb82b4a4bc0e9233f591e7f3d4
         kubernetes: registry.example.invalid/mirror/loft-sh/kubernetes:v1.36.6@sha256:967b956bd407adcacc5e6323bb20346c58e190d8a292cc63dea7cef60b5e9cbc
         coredns: registry.example.invalid/mirror/coredns/coredns:1.15.0@sha256:0a9d8c8ddf34347eb59aad9a8784f0710de88d6d112726d11d271f9bc6daca26
   sizes:

@@ -28,7 +28,7 @@ VCLUSTER_VALUES_CHART = REPO_ROOT / "charts" / "vcluster-values"
 INSTALLATION_CHART = REPO_ROOT / "charts" / "installation"
 FIXTURES_DIR = REPO_ROOT / "fixtures"
 SCHEMAS_DIR = REPO_ROOT / "charts" / "tests" / "schemas"
-VCLUSTER_VALUES_SCHEMA_PATH = SCHEMAS_DIR / "vcluster-v0.37.7-values.schema.json"
+VCLUSTER_VALUES_SCHEMA_PATH = SCHEMAS_DIR / "vcluster-v0.38.0-values.schema.json"
 
 TEST_BOUNDARY_PATH = REPO_ROOT / "charts" / "tests" / "test_boundary.py"
 TEST_INSTALL_PATH = REPO_ROOT / "charts" / "tests" / "test_installation_argocd.py"
@@ -1807,9 +1807,9 @@ class BoundaryCompleteTests(unittest.TestCase):
         self.assertEqual(v_vals["controlPlane"]["tlsRoute"], {"enabled": False})
         self.assertIs(v_vals["rbac"]["clusterRole"]["enabled"], False)
 
-    def test_real_vcluster_0_37_7_chart_render_verifies_w4_w28_w29_u22_a05_and_a09(self) -> None:
+    def test_real_vcluster_0_38_0_chart_render_verifies_w4_w28_w29_u22_a05_and_a09(self) -> None:
         if self.vcluster_archive is None:
-            self.skipTest("pinned vcluster-0.37.7.tgz archive not provided (set VCLUSTER_CHART_ARCHIVE or CI=1)")
+            self.skipTest("pinned vcluster-0.38.0.tgz archive not provided (set VCLUSTER_CHART_ARCHIVE or CI=1)")
 
         for label, inst_path, streams_dir, _ in self.fixture_sets:
             inst = yaml.safe_load(inst_path.read_text(encoding="utf-8"))["installation"]

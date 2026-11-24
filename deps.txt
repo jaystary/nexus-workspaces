@@ -29,13 +29,17 @@ host-pkg | make | 4.3-4.1build2 | 2024-04-08 | 0 | GNU / Ubuntu Developers (org)
 action | actions/checkout | 3d3c42e5aac5ba805825da76410c181273ba90b1 | 2026-07-20 | 9038 | actions (org) | MIT | pass | https://github.com/actions/checkout/releases/tag/v7.0.1
 
 # Feature: WS1a — vCluster OSS chart and mirrored container images.
-# Active vCluster OSS pin is 0.37.7 (upgrades move by explicit commit with verified digests, never by calendar date).
-# Upstream publishes the Helm chart archive at https://charts.loft.sh/charts/vcluster-0.37.7.tgz;
+# Active vCluster OSS pin is 0.38.0 (upgrades move by explicit commit with verified digests, never by calendar date).
+# Upstream publishes the Helm chart archive at https://charts.loft.sh/charts/vcluster-0.38.0.tgz;
 # the machine-checked line below binds its SHA-256 digest.
+# archive-sha256: vcluster 0.38.0 sha256:01bb304b1aa201971a53c117d78ba709811e7388d2dca2b87a2d24f131045bc7
+chart | vcluster | 0.38.0 | 2026-11-17 | 11407 | loft-sh (org) | Apache-2.0 | pass | https://github.com/loft-sh/vcluster/releases/tag/v0.38.0
+image | ghcr.io/loft-sh/vcluster-oss | 0.38.0@sha256:d8214360f7c1c62eabce0f15ca39d5a701b95bfb82b4a4bc0e9233f591e7f3d4 | 2026-11-17 | 11407 | loft-sh (org) | Apache-2.0 | pass | https://github.com/loft-sh/vcluster/releases/tag/v0.38.0
+# Previous supported vCluster OSS ring pin kept for staged ring-0 -> ring-1 canary rollout and 0.37.7 -> 0.38.0 upgrade verification (0.37 EOS 2026-12-08).
 # archive-sha256: vcluster 0.37.7 sha256:bc858bd6d75b02f09f4397ce3278807eff9f92132a58252b0108145272c50f94
-chart | vcluster | 0.37.7 | 2026-11-10 | 11397 | loft-sh (org) | Apache-2.0 | pass | https://github.com/loft-sh/vcluster/releases/tag/v0.37.7
-image | ghcr.io/loft-sh/vcluster-oss | 0.37.7@sha256:2a9da1bd0b0e8e99b0b461f76f8dac3790ed5e7834bbe6d5997cfe3c364f008c | 2026-11-10 | 11397 | loft-sh (org) | Apache-2.0 | pass | https://github.com/loft-sh/vcluster/releases/tag/v0.37.7
-# ghcr.io/loft-sh/kubernetes is built by loft-sh (org) as a release component of loft-sh/vcluster (11397 stars;
+chart | vcluster:0.37 | 0.37.7 | 2026-11-10 | 11397 | loft-sh (org) | Apache-2.0 | pass | https://github.com/loft-sh/vcluster/releases/tag/v0.37.7
+image | ghcr.io/loft-sh/vcluster-oss:0.37 | 0.37.7@sha256:2a9da1bd0b0e8e99b0b461f76f8dac3790ed5e7834bbe6d5997cfe3c364f008c | 2026-11-10 | 11397 | loft-sh (org) | Apache-2.0 | pass | https://github.com/loft-sh/vcluster/releases/tag/v0.37.7
+# ghcr.io/loft-sh/kubernetes is built by loft-sh (org) as a release component of loft-sh/vcluster (11407 stars;
 # companion build repo loft-sh/kubernetes has 1 star and repackages upstream kubernetes/kubernetes binaries, 129254 stars).
 # release_date records each GHCR image's verified OCI config created timestamp (2026-10-28T19:11:14Z, 19:07:57Z, 08:56:54Z).
 image | ghcr.io/loft-sh/kubernetes:1.36 | v1.36.6@sha256:967b956bd407adcacc5e6323bb20346c58e190d8a292cc63dea7cef60b5e9cbc | 2026-10-28 | 11397 | loft-sh (org); upstream kubernetes (org) | Apache-2.0 | pass | https://github.com/loft-sh/kubernetes/pkgs/container/kubernetes

@@ -1187,7 +1187,8 @@ def evaluate_u1(
 
     pinned_ver = str((defaults.get("vclusterChart") or {}).get("version", ""))
     next_ver = str(((defaults.get("vclusterChart") or {}).get("nextEligibleRelease") or {}).get("version", ""))
-    allowed_versions = {v for v in (pinned_ver, next_ver) if v}
+    prev_ver = str(((defaults.get("vclusterChart") or {}).get("previousSupportedRelease") or {}).get("version", ""))
+    allowed_versions = {v for v in (pinned_ver, next_ver, prev_ver) if v}
     parsed_obs = parse_semver(obs.vcluster_version)
     obs_ver_str = ".".join(str(x) for x in parsed_obs) if parsed_obs else obs.vcluster_version.strip()
     if not obs_ver_str or (allowed_versions and obs_ver_str not in allowed_versions):

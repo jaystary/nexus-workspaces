@@ -64,10 +64,10 @@ declarations:
           kinds: [gate, checkpoint, report]
           from: "1970-01-01T00:00:00Z"
   calls: []
-# Pinned `nexus_v2` `c81cb026` handover multi-arch OCI index digest (matching
+# Pinned `nexus_v2` `c39c41cb` handover multi-arch OCI index digest (matching
 # `fixtures/kernel-contract/kernel-pin.json`) pulled through the throwaway host's read-only
 # pull-through proxy (`localhost:30500` -> HTTPS verified `oci-registry`).
-image: localhost:30500/nexus/kernel-node@sha256:95a525e1866cda8dce2cfe73812c51d5ee834eec871facb0846dcea432adb057
+image: localhost:30500/nexus/kernel-node@sha256:34a1f9463bcacc5d69c1fd96a485ff731919d6e1142f9e50948dde52e94ace6f
 imagePullPolicy: IfNotPresent
 replicas: 2
 port: 8443

@@ -55,6 +55,15 @@ installation:
     volumeSnapshotClass: ebs-vsc-delete
   rings:
     "0":
+      vclusterChart: oci://registry.meridian.example.org/charts/vcluster:0.38.0@sha256:01bb304b1aa201971a53c117d78ba709811e7388d2dca2b87a2d24f131045bc7
+      boundaryChart: oci://registry.meridian.example.org/charts/boundary:0.1.0@sha256:2222222222222222222222222222222222222222222222222222222222222222
+      kubernetesVersion: 1.36.6
+      images:
+        vcluster: registry.meridian.example.org/mirror/loft-sh/vcluster-oss:0.38.0@sha256:d8214360f7c1c62eabce0f15ca39d5a701b95bfb82b4a4bc0e9233f591e7f3d4
+        kubernetes: registry.meridian.example.org/mirror/loft-sh/kubernetes:v1.36.6@sha256:967b956bd407adcacc5e6323bb20346c58e190d8a292cc63dea7cef60b5e9cbc
+        coredns: registry.meridian.example.org/mirror/coredns/coredns:1.15.0@sha256:0a9d8c8ddf34347eb59aad9a8784f0710de88d6d112726d11d271f9bc6daca26
+        snapshot: registry.meridian.example.org/mirror/library/python:3.14.10-alpine3.24@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67
+    "1":
       vclusterChart: oci://registry.meridian.example.org/charts/vcluster:0.37.7@sha256:1111111111111111111111111111111111111111111111111111111111111111
       boundaryChart: oci://registry.meridian.example.org/charts/boundary:0.1.0@sha256:2222222222222222222222222222222222222222222222222222222222222222
       kubernetesVersion: 1.35.10

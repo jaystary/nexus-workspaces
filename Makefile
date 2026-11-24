@@ -77,7 +77,7 @@ check-rust:
 
 # Live binary integration verification of ALL 5 controller kernel calls (`gate`, `usage-append`,
 # `stream-open`, `stream-quiesce`, `stream-resume`) over real TLS 1.3 SPIFFE X.509-SVID mTLS
-# against handed-over `nexus_v2@0a816560` binaries (defaults to `/opt/nexus-kernel/<pinned_commit>`
+# against handed-over `nexus_v2@c39c41cb` binaries (defaults to `/opt/nexus-kernel/<pinned_commit>`
 # when present, or explicit `KERNEL_HANDOVER_DIR` / `NEXUS_LIVE_*` paths; kept outside `pre-ci` so
 # `pre-ci` stays strictly offline per AGENTS.md; verifies all binary and `openapi.json` SHA-256
 # digests against `fixtures/kernel-contract/kernel-pin.json` fail-closed before execution).
@@ -101,6 +101,7 @@ verify-kernel-live:
 		export NEXUS_LIVE_KERNEL_NODE_BIN="$${NEXUS_LIVE_KERNEL_NODE_BIN:-$$hdir/kernel-node}"; \
 		export NEXUS_LIVE_KERNEL_WORKER_BIN="$${NEXUS_LIVE_KERNEL_WORKER_BIN:-$$hdir/kernel-worker}"; \
 		export NEXUS_LIVE_KEY_STAND_IN_BIN="$${NEXUS_LIVE_KEY_STAND_IN_BIN:-$$hdir/key-stand-in}"; \
+		export NEXUS_LIVE_DECL_BIN="$${NEXUS_LIVE_DECL_BIN:-$$hdir/decl}"; \
 		export NEXUS_V2_OPENAPI_JSON="$${NEXUS_V2_OPENAPI_JSON:-$$hdir/openapi.json}"; \
 	fi; \
 	if [ -z "$${NEXUS_LIVE_KERNEL_NODE_BIN:-}" ] || [ -z "$${NEXUS_LIVE_KEY_STAND_IN_BIN:-}" ]; then \
