@@ -21,8 +21,9 @@ pub use mtls::{
     verify_exact_spiffe_uri_san,
 };
 pub use pipeline::{
-    DetachedPruneReporterHook, FailClosedPreGateHook, GitGateRuntimeConfig, GitTokenSourceConfig,
+    DisabledPruneDiscovery, DisabledPruneInspector, DisabledQuiesceClient, FailClosedPreGateHook,
+    GitGateRuntimeConfig, GitTokenSourceConfig, KernelGateEndpointConfig, LivePreGateHook,
     PipelineError, PrGateOutcome, PrGatePipeline, PreGateHook, PreGateTransitionRequirements,
-    WebhookSecretSourceConfig, start_git_gate_webhook_server, stop_webhook_server,
-    validate_declaration_trees,
+    QuiescePreGateVerifier, StandaloneNoKernel, WebhookSecretSourceConfig,
+    start_git_gate_webhook_server, stop_webhook_server, validate_declaration_trees,
 };

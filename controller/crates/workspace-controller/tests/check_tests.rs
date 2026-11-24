@@ -1300,3 +1300,39 @@ fn w31_cross_installation_and_consistency_refusal_fixtures_and_determinism() {
     );
     assert!(rep1.findings.len() >= 3);
 }
+
+#[test]
+fn standalone_fixture_without_core_passes_and_uses_kernel_without_core_fails_closed() {
+    let pr_ok = PrFixture::from_vocab("standalone");
+    let (code_ok, rep_ok, _) = pr_ok.run_cli(&[]);
+    assert_eq!(code_ok, 0, "standalone fixture must pass check: {rep_ok:?}");
+    assert!(rep_ok.is_ok());
+    assert!(rep_ok.findings.is_empty());
+
+    // Negative standalone fixture: `installation.core` omitted while `streams/kernel-req.yaml` sets `usesKernel: true`.
+    let pr_bad = PrFixture::from_vocab("standalone-invalid");
+    let (code_bad, rep_bad, _) = pr_bad.run_cli(&[]);
+    assert_eq!(
+        code_bad, 1,
+        "standalone-invalid must fail closed: {rep_bad:?}"
+    );
+    assert!(!rep_bad.is_ok());
+    assert!(
+        rep_bad.findings.iter().any(|f| {
+            f.code == "uses-kernel-requires-core"
+                && f.rule_ref == "W20"
+                && f.path == "streams/kernel-req.yaml"
+        }),
+        "expected uses-kernel-requires-core on streams/kernel-req.yaml, got {:?}",
+        rep_bad.findings
+    );
+
+    // Enabling `usesKernel: true` in a PR against a standalone base also fails closed.
+    let pr_toggle = PrFixture::from_vocab("standalone");
+    pr_toggle.replace_in_head(
+        "streams/atelier.yaml",
+        "usesKernel: false",
+        "usesKernel: true",
+    );
+    assert_refused(&pr_toggle.run(), "uses-kernel-requires-core", "W20");
+}

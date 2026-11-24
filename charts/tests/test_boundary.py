@@ -180,9 +180,7 @@ def _expected_network_policy_specs(
     release = f"vc-{name}"
     prefix = inst["labelPrefix"]
     is_admin = stream["access"] == "admin"
-    gw_ns, _ = _split_service(inst["core"]["gateway"]["service"])
-    tel_ns, _ = _split_service(inst["core"]["telemetry"]["service"])
-    kernel_ns, _ = _split_service(inst["core"]["kernel"]["service"])
+    core = inst.get("core")
     identity_host = urlparse(inst["identity"]["issuer"]).hostname
     assert identity_host is not None
 
@@ -268,43 +266,47 @@ def _expected_network_policy_specs(
         },
     }
 
-    core_egress: list[dict[str, Any]] = [
-        {
-            "to": [
-                {
-                    "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": gw_ns}},
-                    "podSelector": {"matchLabels": inst["core"]["gateway"]["podSelector"]},
-                }
-            ],
-            "ports": [{"protocol": "TCP", "port": inst["core"]["gateway"]["port"]}],
-        },
-        {
-            "to": [
-                {
-                    "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": tel_ns}},
-                    "podSelector": {"matchLabels": inst["core"]["telemetry"]["podSelector"]},
-                }
-            ],
-            "ports": [{"protocol": "TCP", "port": inst["core"]["telemetry"]["port"]}],
-        },
-    ]
-    if stream["usesKernel"]:
-        core_egress.append(
+    if isinstance(core, dict):
+        gw_ns, _ = _split_service(core["gateway"]["service"])
+        tel_ns, _ = _split_service(core["telemetry"]["service"])
+        kernel_ns, _ = _split_service(core["kernel"]["service"])
+        core_egress: list[dict[str, Any]] = [
             {
                 "to": [
                     {
-                        "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": kernel_ns}},
-                        "podSelector": {"matchLabels": inst["core"]["kernel"]["podSelector"]},
+                        "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": gw_ns}},
+                        "podSelector": {"matchLabels": core["gateway"]["podSelector"]},
                     }
                 ],
-                "ports": [{"protocol": "TCP", "port": inst["core"]["kernel"]["port"]}],
-            }
-        )
-    std_specs["allow-workload-to-core"] = {
-        "podSelector": wl_sel,
-        "policyTypes": ["Egress"],
-        "egress": core_egress,
-    }
+                "ports": [{"protocol": "TCP", "port": core["gateway"]["port"]}],
+            },
+            {
+                "to": [
+                    {
+                        "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": tel_ns}},
+                        "podSelector": {"matchLabels": core["telemetry"]["podSelector"]},
+                    }
+                ],
+                "ports": [{"protocol": "TCP", "port": core["telemetry"]["port"]}],
+            },
+        ]
+        if stream["usesKernel"]:
+            core_egress.append(
+                {
+                    "to": [
+                        {
+                            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": kernel_ns}},
+                            "podSelector": {"matchLabels": core["kernel"]["podSelector"]},
+                        }
+                    ],
+                    "ports": [{"protocol": "TCP", "port": core["kernel"]["port"]}],
+                }
+            )
+        std_specs["allow-workload-to-core"] = {
+            "podSelector": wl_sel,
+            "policyTypes": ["Egress"],
+            "egress": core_egress,
+        }
 
     for offer in stream.get("offers", []):
         std_specs[f"allow-offer-{offer['service']}"] = {
@@ -619,10 +621,12 @@ def audit_boundary_manifests(
         ("Deployment", "coredns"),
         ("Service", svc_name),
     }
+    has_core = isinstance(inst.get("core"), dict)
     if lifecycle != "detached":
-        expected_objects.add(("ClusterSPIFFEID", f"workspace-stream-{name}"))
+        if has_core:
+            expected_objects.add(("ClusterSPIFFEID", f"workspace-stream-{name}"))
+            expected_objects.add(("ConfigMap", f"workspace-gateway-{name}"))
         expected_objects.add(("AppProject", ns))
-        expected_objects.add(("ConfigMap", f"workspace-gateway-{name}"))
         expected_objects.add(("FlowSchema", f"workspace-syncer-{name}"))
         if stream["pool"] == "own":
             expected_objects.add(("NodePool", f"workspace-own-{name}"))
@@ -659,6 +663,7 @@ def audit_boundary_manifests(
             f"{prefix}/lifecycle": lifecycle,
             f"{prefix}/pool": stream["pool"],
             f"{prefix}/runtime": stream["runtime"],
+            f"{prefix}/access": stream["access"],
             f"{prefix}/uses-kernel": str(stream["usesKernel"]).lower(),
             "pod-security.kubernetes.io/enforce": "restricted",
             "pod-security.kubernetes.io/audit": "restricted",
@@ -819,14 +824,16 @@ def audit_boundary_manifests(
             violations.append(f"U9_COREDNS_SVC_PORTS: expected UDP/TCP 53->1053, found {ports!r}")
 
     # 4. W20: No kernel deployment in workspace render; zero kernel namespace leakage when usesKernel=false.
-    kernel_ns, kernel_svc = _split_service(inst["core"]["kernel"]["service"])
-    for doc in docs:
-        if doc.get("kind") in ("Deployment", "StatefulSet", "DaemonSet", "Pod", "Job", "CronJob"):
-            text_blob = yaml.safe_dump(doc)
-            if kernel_svc in text_blob or inst["core"]["kernel"]["service"] in text_blob:
-                violations.append(
-                    f"W20_KERNEL_WORKLOAD: workspace rendered kernel workload in {doc['kind']}/{doc['metadata']['name']}"
-                )
+    core = inst.get("core")
+    if isinstance(core, dict):
+        kernel_ns, kernel_svc = _split_service(core["kernel"]["service"])
+        for doc in docs:
+            if doc.get("kind") in ("Deployment", "StatefulSet", "DaemonSet", "Pod", "Job", "CronJob"):
+                text_blob = yaml.safe_dump(doc)
+                if kernel_svc in text_blob or core["kernel"]["service"] in text_blob:
+                    violations.append(
+                        f"W20_KERNEL_WORKLOAD: workspace rendered kernel workload in {doc['kind']}/{doc['metadata']['name']}"
+                    )
 
     # 5. Exact NetworkPolicy and CiliumNetworkPolicy spec verification + generic absence invariants (M2, H3, W20, U8).
     nps = {d["metadata"]["name"]: d for d in docs if d.get("kind") == "NetworkPolicy"}
@@ -852,12 +859,13 @@ def audit_boundary_manifests(
         if actual_obj.get("spec") != exp_spec:
             violations.append(f"U8_CILIUM_SPEC_MISMATCH {c_name}: rendered spec differs from expected")
 
-    if not stream["usesKernel"]:
+    if not stream["usesKernel"] and isinstance(core, dict):
+        kernel_ns_check, _ = _split_service(core["kernel"]["service"])
         for np_name, np_obj in nps.items():
             for r in np_obj.get("spec", {}).get("egress", []):
                 for t in r.get("to", []):
                     t_ns = t.get("namespaceSelector", {}).get("matchLabels", {}).get("kubernetes.io/metadata.name")
-                    if t_ns == kernel_ns:
+                    if t_ns == kernel_ns_check:
                         violations.append(f"W20_KERNEL_NS_IN_NP {np_name}: kernel namespace leaked when usesKernel=false")
 
     return sorted(violations)
@@ -953,10 +961,19 @@ def audit_rendered_vcluster_values(
     if "vcluster.loft.sh/managed-by" in pod_labels:
         violations.append("U3_CP_MARKER_LABEL")
 
-    expected_issuer_arg = f"--service-account-issuer=https://sa.{name}.{inst['entry']['domain']}"
+    sa_issuer = f"https://sa.{name}.{inst['entry']['domain']}"
+    expected_issuer_arg = f"--service-account-issuer={sa_issuer}"
+    expected_audiences_arg = (
+        f"--api-audiences={sa_issuer},"
+        "https://kubernetes.default.svc.cluster.local,"
+        "https://kubernetes.default.svc,"
+        "https://kubernetes.default"
+    )
     extra_args = cp.get("distro", {}).get("k8s", {}).get("apiServer", {}).get("extraArgs", [])
     if expected_issuer_arg not in extra_args:
         violations.append(f"U5_SA_ISSUER_MISSING: expected {expected_issuer_arg!r} in {extra_args!r}")
+    if expected_audiences_arg not in extra_args:
+        violations.append(f"U5_API_AUDIENCES_MISSING: expected {expected_audiences_arg!r} in {extra_args!r}")
 
     # 6. Exported kubeconfigs (U6, W8).
     ekc = vals.get("exportKubeConfig", {})
@@ -1016,12 +1033,17 @@ def audit_rendered_vcluster_values(
     rep = vals.get("networking", {}).get("replicateServices", {})
     fh = rep.get("fromHost", [])
     th = rep.get("toHost", [])
-    expected_fh = [
-        {"from": inst["core"]["gateway"]["service"], "to": "workspace/gateway"},
-        {"from": inst["core"]["telemetry"]["service"], "to": "workspace/telemetry"},
-    ]
-    if stream["usesKernel"]:
-        expected_fh.append({"from": inst["core"]["kernel"]["service"], "to": "workspace/kernel"})
+    core = inst.get("core")
+    expected_fh: list[dict[str, str]] = []
+    if isinstance(core, dict):
+        expected_fh.extend(
+            [
+                {"from": core["gateway"]["service"], "to": "workspace/gateway"},
+                {"from": core["telemetry"]["service"], "to": "workspace/telemetry"},
+            ]
+        )
+        if stream["usesKernel"]:
+            expected_fh.append({"from": core["kernel"]["service"], "to": "workspace/kernel"})
     expected_fh.append({"from": f"{ns}/kube-dns-x-kube-system-x-{release}", "to": "kube-system/kube-dns"})
     for reach in stream.get("reaches", []):
         expected_fh.append(
@@ -1033,7 +1055,8 @@ def audit_rendered_vcluster_values(
     if fh != expected_fh:
         violations.append(f"W20_U9_REPLICATE_FROM_HOST: expected {expected_fh!r}, found {fh!r}")
     if not stream["usesKernel"] and any(
-        item.get("to") == "workspace/kernel" or item.get("from") == inst["core"]["kernel"]["service"]
+        item.get("to") == "workspace/kernel"
+        or (isinstance(core, dict) and item.get("from") == core["kernel"]["service"])
         for item in fh
     ):
         violations.append("W20_KERNEL_REPLICATED_WHEN_FALSE")
@@ -1836,6 +1859,38 @@ class BoundaryAndVClusterValuesTests(unittest.TestCase):
             mutated_v["controlPlane"]["statefulSet"]["highAvailability"]["replicas"] = 1
             v_v = audit_rendered_vcluster_values(mutated_v, nw_inst, ws_stream, self.compliance)
             self.assertTrue(any("U2_CP_REPLICAS" in m for m in v_v), v_v)
+
+    def test_standalone_fixture_without_core_renders_cleanly_and_fails_closed_when_uses_kernel_true(self) -> None:
+        sa_inst_path = FIXTURES_DIR / "standalone" / "installation.yaml"
+        sa_inst = yaml.safe_load(sa_inst_path.read_text(encoding="utf-8"))
+        self.assertNotIn("core", sa_inst["installation"])
+        for stream_file in sorted((FIXTURES_DIR / "standalone" / "streams").glob("*.yaml")):
+            sa_stream = yaml.safe_load(stream_file.read_text(encoding="utf-8"))
+            with self.subTest(stream=stream_file.name):
+                _, b_docs = render_boundary([sa_inst_path, stream_file])
+                _, v_vals = render_vcluster_values([sa_inst_path, stream_file])
+                self.assertEqual(audit_boundary_manifests(b_docs, sa_inst["installation"], sa_stream["stream"], self.compliance), [])
+                self.assertEqual(audit_rendered_vcluster_values(v_vals, sa_inst["installation"], sa_stream["stream"], self.compliance), [])
+                self.assertFalse(any(d.get("kind") == "ClusterSPIFFEID" for d in b_docs))
+                self.assertFalse(any(d.get("metadata", {}).get("name") == "allow-workload-to-core" for d in b_docs))
+                self.assertFalse(
+                    any(
+                        d.get("kind") == "ConfigMap"
+                        and d.get("metadata", {}).get("name") == f"workspace-gateway-{sa_stream['stream']['name']}"
+                        for d in b_docs
+                    )
+                )
+
+        bad_inst_path = FIXTURES_DIR / "standalone-invalid" / "installation.yaml"
+        bad_stream_path = FIXTURES_DIR / "standalone-invalid" / "streams" / "kernel-req.yaml"
+        for label, fn in (
+            ("boundary", render_boundary),
+            ("vcluster-values", render_vcluster_values),
+        ):
+            with self.subTest(fail_closed_chart=label):
+                with self.assertRaises(AssertionError) as ctx:
+                    fn([bad_inst_path, bad_stream_path])
+                self.assertIn("usesKernel: true", str(ctx.exception))
 
 
 if __name__ == "__main__":

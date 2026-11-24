@@ -56,8 +56,8 @@ use workspace_controller::rbac::{
     VirtualClusterRbacStore, VirtualRbacConfig, VirtualRbacGuard, VirtualRbacOutcome,
     VirtualRbacReconciler, WORKSPACE_MEMBERS_OBJECT_NAME, build_workspace_members_cluster_role,
     build_workspace_members_cluster_role_binding, extract_virtual_credentials_from_secret,
-    parse_rbac_stream_namespace, parse_rbac_stream_namespace_with_fallback,
-    parse_virtual_kubeconfig_yaml, workspace_members_policy_rules, workspace_members_role_ref,
+    parse_rbac_stream_namespace, parse_virtual_kubeconfig_yaml, workspace_members_policy_rules,
+    workspace_members_role_ref,
 };
 use workspace_model::config::{ControllerConfig, LogLevel};
 use workspace_model::domain::{AccessMode, DnsLabel, Lifecycle, StreamName};
@@ -1229,17 +1229,16 @@ users:
 }
 
 #[test]
-fn rbac_namespace_parser_handles_declared_access_fallback_and_fails_closed() {
+fn rbac_namespace_parser_requires_access_label_and_fails_closed() {
     let cfg = make_rbac_config(
         "kestrel-inst",
         "kestrel-fac",
         "ws.kestrel.example",
         "/{factory}/{stream}/{role}",
     );
-    let stream = StreamName::parse("harbor").unwrap();
 
-    // Namespace carrying only SPEC.md §4.4 item 1 labels (no `<labelPrefix>/access`).
-    let spec_only_ns = Namespace {
+    // Namespace missing `<labelPrefix>/access` fails closed (never guesses admin or gitops).
+    let missing_access_ns = Namespace {
         metadata: ObjectMeta {
             name: Some("stream-harbor".to_owned()),
             labels: Some(BTreeMap::from([
@@ -1250,32 +1249,43 @@ fn rbac_namespace_parser_handles_declared_access_fallback_and_fails_closed() {
         },
         ..Namespace::default()
     };
-    // Without declared_access fallback, missing access fails closed (never guesses admin or gitops).
-    assert!(parse_rbac_stream_namespace(&cfg, &spec_only_ns).is_none());
+    assert!(parse_rbac_stream_namespace(&cfg, &missing_access_ns).is_none());
 
-    // With declaration-backed access map, SPEC.md §4.4 item 1 namespace resolves cleanly!
-    let declared = BTreeMap::from([(stream.clone(), AccessMode::Admin)]);
-    let resolved =
-        parse_rbac_stream_namespace_with_fallback(&cfg, &spec_only_ns, &declared).unwrap();
-    assert_eq!(resolved.access, AccessMode::Admin);
+    // Invalid `<labelPrefix>/access` label value fails closed.
+    let mut invalid_access_ns = missing_access_ns.clone();
+    invalid_access_ns
+        .metadata
+        .labels
+        .as_mut()
+        .unwrap()
+        .insert(cfg.access_label_key(), "superuser".to_owned());
+    assert!(parse_rbac_stream_namespace(&cfg, &invalid_access_ns).is_none());
 
-    // If namespace label and declaration disagree, fail closed!
-    let mut conflicting_ns = spec_only_ns;
-    conflicting_ns
+    // Authoritative `<labelPrefix>/access` labels (`gitops` and `admin`) resolve cleanly.
+    let mut gitops_ns = missing_access_ns.clone();
+    gitops_ns
         .metadata
         .labels
         .as_mut()
         .unwrap()
         .insert(cfg.access_label_key(), "gitops".to_owned());
-    assert!(parse_rbac_stream_namespace_with_fallback(&cfg, &conflicting_ns, &declared).is_none());
-
-    // Matching label and declaration succeed.
-    let matching_decl = BTreeMap::from([(stream, AccessMode::Gitops)]);
     assert_eq!(
-        parse_rbac_stream_namespace_with_fallback(&cfg, &conflicting_ns, &matching_decl)
+        parse_rbac_stream_namespace(&cfg, &gitops_ns)
             .unwrap()
             .access,
         AccessMode::Gitops
+    );
+
+    let mut admin_ns = missing_access_ns;
+    admin_ns
+        .metadata
+        .labels
+        .as_mut()
+        .unwrap()
+        .insert(cfg.access_label_key(), "admin".to_owned());
+    assert_eq!(
+        parse_rbac_stream_namespace(&cfg, &admin_ns).unwrap().access,
+        AccessMode::Admin
     );
 
     // Env loader disabled when WORKSPACE_CONTROLLER_GROUP_SCHEME is unset; fails closed on partial.

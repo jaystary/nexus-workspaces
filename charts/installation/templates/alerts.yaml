@@ -25,6 +25,7 @@ shortcut: Starting thresholds and `for` windows below are universal chart consta
 to be calibrated from empirical U14 throwaway-host measurements; promote per-installation
 overrides (such as subnet free-IP floors) to installation.schema.json once U14 settles sizing.
 */ -}}
+{{- if eq (include "installation.hasCore" .) "true" -}}
 {{- $labelPrefix := include "installation.validatedLabelPrefix" . -}}
 {{- $promLabelPrefix := regexReplaceAll "[^a-zA-Z0-9_]" $labelPrefix "_" -}}
 {{- $deliveryNs := required "installation.delivery.namespace is required" .Values.installation.delivery.namespace -}}
@@ -218,3 +219,4 @@ spec:
             threshold: "20"
             threshold_status: "Vorschlag (pending U14 measurement)"
             spec_ref: "SPEC.md §10.5 (W42)"
+{{- end }}

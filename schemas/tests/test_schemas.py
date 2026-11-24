@@ -1471,6 +1471,44 @@ class SchemaSuiteTest(unittest.TestCase):
             ),
         )
 
+    def test_standalone_installation_without_core_validates_and_rejects_null_or_partial_core(self) -> None:
+        standalone_dir = FIXTURES_DIR / "standalone"
+        inst_doc = load_yaml(standalone_dir / "installation.yaml")
+        self.assertNotIn("core", inst_doc["installation"])
+        self.assertEqual(
+            list(self.validators["installation.schema.json"].iter_errors(inst_doc)),
+            [],
+        )
+
+        tomb_doc = load_yaml(standalone_dir / "tombstones.yaml")
+        self.assertEqual(
+            list(self.validators["tombstones.schema.json"].iter_errors(tomb_doc)),
+            [],
+        )
+
+        stream_files = sorted((standalone_dir / "streams").glob("*.yaml"))
+        self.assertGreaterEqual(len(stream_files), 2)
+        for sp in stream_files:
+            s_doc = load_yaml(sp)
+            self.assertEqual(
+                list(self.validators["stream.schema.json"].iter_errors(s_doc)),
+                [],
+            )
+            self.assertIs(s_doc["stream"]["usesKernel"], False)
+
+        # Explicit null or partial `core` object must still be rejected fail-closed.
+        null_core = copy.deepcopy(inst_doc)
+        null_core["installation"]["core"] = None
+        null_errors = list(self.validators["installation.schema.json"].iter_errors(null_core))
+        self.assertTrue(null_errors)
+        self.assertEqual({(e.validator, tuple(e.absolute_path)) for e in null_errors}, {("type", ("installation", "core"))})
+
+        partial_core = copy.deepcopy(inst_doc)
+        partial_core["installation"]["core"] = {}
+        partial_errors = list(self.validators["installation.schema.json"].iter_errors(partial_core))
+        self.assertTrue(partial_errors)
+        self.assertEqual({e.validator for e in partial_errors}, {"required"})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,14 @@
+schema: workspaces/v1
+stream:
+  name: kernel-req
+  lifecycle: active
+  size: small
+  pool: shared
+  runtime: default
+  access: gitops
+  usesKernel: true
+  dataClass: normal
+  modelTokensPerDay: 500000
+  offers: []
+  reaches: []
+  ring: 0

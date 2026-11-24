@@ -547,6 +547,12 @@ class InstallationAlertsChartTests(unittest.TestCase):
             self.assertFalse(report.passed)
             self.assertTrue(any("VORSCHLAG" in v for v in report.violations))
 
+    def test_standalone_installation_without_core_omits_prometheus_rule_cleanly(self) -> None:
+        sa_path = FIXTURES_DIR / "standalone" / "installation.yaml"
+        docs = render_chart(sa_path, release_name="sa-install")
+        self.assertEqual([d for d in docs if d.get("kind") == "PrometheusRule"], [])
+        self.assertTrue(any(d.get("kind") == "ApplicationSet" for d in docs))
+
 
 if __name__ == "__main__":
     unittest.main()

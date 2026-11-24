@@ -29,8 +29,8 @@ pub use reconciler::{
     RbacStreamDiscovery, RbacStreamSnapshot, SourceAccessSecretReader, VirtualRbacConfig,
     VirtualRbacOutcome, VirtualRbacPassReport, VirtualRbacReconciler,
     build_workspace_members_cluster_role, build_workspace_members_cluster_role_binding,
-    parse_rbac_stream_namespace, parse_rbac_stream_namespace_with_fallback, validate_group_scheme,
-    workspace_members_policy_rules, workspace_members_role_ref,
+    parse_rbac_stream_namespace, validate_group_scheme, workspace_members_policy_rules,
+    workspace_members_role_ref,
 };
 
 /// Spawns the leader-scoped Kubernetes virtual RBAC reconciler task.

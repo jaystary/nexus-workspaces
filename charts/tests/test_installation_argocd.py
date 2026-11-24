@@ -1162,6 +1162,13 @@ class InstallationArgoCDChartTests(unittest.TestCase):
                     self.assertEqual(cp["coredns"], {"enabled": False, "embedded": False})
 
                     k8s_reg, k8s_repo, k8s_tag = split_tagged_image(ring["images"]["kubernetes"])
+                    sa_issuer = f"https://sa.{stream_name}.{inst['entry']['domain']}"
+                    expected_audiences = (
+                        f"--api-audiences={sa_issuer},"
+                        "https://kubernetes.default.svc.cluster.local,"
+                        "https://kubernetes.default.svc,"
+                        "https://kubernetes.default"
+                    )
                     self.assertEqual(
                         cp["distro"]["k8s"],
                         {
@@ -1170,7 +1177,8 @@ class InstallationArgoCDChartTests(unittest.TestCase):
                             "image": {"registry": k8s_reg, "repository": k8s_repo, "tag": k8s_tag},
                             "apiServer": {
                                 "extraArgs": [
-                                    f"--service-account-issuer=https://sa.{stream_name}.{inst['entry']['domain']}"
+                                    f"--service-account-issuer={sa_issuer}",
+                                    expected_audiences,
                                 ]
                             },
                         },
@@ -1218,7 +1226,10 @@ class InstallationArgoCDChartTests(unittest.TestCase):
                                 "parentRefs": [{"name": gw_name, "namespace": gw_ns}],
                             },
                         )
-                        self.assertEqual(cp["proxy"], {"extraSANs": [expected_host]})
+                        self.assertEqual(
+                            cp["proxy"],
+                            {"extraSANs": [expected_host, f"vc-{stream_name}.stream-{stream_name}.svc"]},
+                        )
 
                     expected_server = f"https://vc-{stream_name}.stream-{stream_name}.svc:443"
                     self.assertEqual(
@@ -1497,6 +1508,47 @@ class InstallationArgoCDChartTests(unittest.TestCase):
             )
             violations = audit_host_appproject(mutated, self.nordwerk_doc["installation"])
             self.assertTrue(any(v.startswith("W19_CLUSTER_KINDS_MISMATCH:") for v in violations))
+
+    def test_standalone_installation_renders_argocd_applicationset_and_fails_closed_when_uses_kernel_true(self) -> None:
+        sa_inst_path = FIXTURES_DIR / "standalone" / "installation.yaml"
+        sa_inst_doc = yaml.safe_load(sa_inst_path.read_text(encoding="utf-8"))
+        manifests = render_chart(sa_inst_path, release_name="sa-install")
+        appset = extract_manifest_by_kind(manifests, "ApplicationSet")
+        self.assertEqual(audit_applicationset(appset, sa_inst_doc["installation"]), [])
+
+        for stream_path in sorted((FIXTURES_DIR / "standalone" / "streams").glob("*.yaml")):
+            stream_doc = yaml.safe_load(stream_path.read_text(encoding="utf-8"))
+            with self.subTest(stream=stream_path.name):
+                app = render_generated_application(appset, sa_inst_doc, stream_doc, stream_path.name)
+                vc_vals = app["spec"]["sources"][0]["helm"]["valuesObject"]
+                errs = list(self.vcluster_values_validator.iter_errors(vc_vals))
+                self.assertEqual(errs, [], [e.message for e in errs])
+                stream_name = stream_doc["stream"]["name"]
+                from_host = vc_vals["networking"]["replicateServices"]["fromHost"]
+                self.assertEqual(
+                    from_host,
+                    [
+                        {
+                            "from": f"stream-{stream_name}/kube-dns-x-kube-system-x-vc-{stream_name}",
+                            "to": "kube-system/kube-dns",
+                        }
+                    ],
+                )
+                self.assertEqual(
+                    vc_vals["controlPlane"]["proxy"],
+                    {
+                        "extraSANs": [
+                            f"{stream_name}.{sa_inst_doc['installation']['entry']['domain']}",
+                            f"vc-{stream_name}.stream-{stream_name}.svc",
+                        ]
+                    },
+                )
+
+        bad_stream_path = FIXTURES_DIR / "standalone-invalid" / "streams" / "kernel-req.yaml"
+        bad_stream_doc = yaml.safe_load(bad_stream_path.read_text(encoding="utf-8"))
+        with self.assertRaises(RuntimeError) as ctx:
+            render_generated_application(appset, sa_inst_doc, bad_stream_doc, bad_stream_path.name)
+        self.assertIn("usesKernel: true", str(ctx.exception))
 
 
 if __name__ == "__main__":

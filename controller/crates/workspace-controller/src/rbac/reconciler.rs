@@ -585,16 +585,13 @@ pub trait SourceAccessSecretReader: Send + Sync {
 
 /// Production read-only [`RbacStreamDiscovery`] backed by cluster-scoped `Api<Namespace>`.
 ///
-/// shortcut: resolves each Stream's `access` mode from an explicit declaration-backed map when
-/// supplied or from the `<labelPrefix>/access` host namespace label (failing closed if neither is
-/// present rather than guessing `admin` or silently downgrading); emit `<labelPrefix>/access` in
-/// the boundary chart (`WS3b`) and `SPEC.md` §4.4 item 1 or attach the Git declaration reader in
-/// `WS8a`.
+/// Resolves each Stream's `access` mode strictly from the `<labelPrefix>/access` host namespace
+/// label emitted by `charts/boundary` (`SPEC.md` §4.4 item 1), failing closed whenever the label
+/// is missing or invalid rather than guessing `admin` or silently downgrading.
 #[derive(Clone)]
 pub struct KubeRbacStreamDiscovery {
     namespaces: Api<Namespace>,
     config: VirtualRbacConfig,
-    declared_access: BTreeMap<StreamName, AccessMode>,
 }
 
 impl KubeRbacStreamDiscovery {
@@ -604,19 +601,7 @@ impl KubeRbacStreamDiscovery {
         Self {
             namespaces: Api::all(client),
             config,
-            declared_access: BTreeMap::new(),
         }
-    }
-
-    /// Supplies authoritative per-Stream `access` modes read from Stream declarations (used when a
-    /// host `stream-<name>` Namespace does not carry `<labelPrefix>/access`).
-    #[must_use]
-    pub fn with_declared_access(
-        mut self,
-        declared_access: BTreeMap<StreamName, AccessMode>,
-    ) -> Self {
-        self.declared_access = declared_access;
-        self
     }
 }
 
@@ -631,9 +616,7 @@ impl RbacStreamDiscovery for KubeRbacStreamDiscovery {
 
         let mut snapshots = Vec::new();
         for ns in &list.items {
-            if let Some(snap) =
-                parse_rbac_stream_namespace_with_fallback(&self.config, ns, &self.declared_access)
-            {
+            if let Some(snap) = parse_rbac_stream_namespace(&self.config, ns) {
                 snapshots.push(snap);
             }
         }
@@ -654,9 +637,7 @@ impl RbacStreamDiscovery for KubeRbacStreamDiscovery {
 
         Ok(maybe_ns
             .as_ref()
-            .and_then(|ns| {
-                parse_rbac_stream_namespace_with_fallback(&self.config, ns, &self.declared_access)
-            })
+            .and_then(|ns| parse_rbac_stream_namespace(&self.config, ns))
             .filter(|snap| snap.name == *stream))
     }
 }
@@ -690,23 +671,11 @@ impl SourceAccessSecretReader for KubeSourceAccessSecretReader {
 
 /// Parses and validates a host [`Namespace`] into an [`RbacStreamSnapshot`], failing closed on
 /// terminating namespaces, name/installation mismatches, or missing/invalid `lifecycle` or
-/// `access` labels.
+/// `<labelPrefix>/access` labels (`SPEC.md` §4.4 item 1).
 #[must_use]
 pub fn parse_rbac_stream_namespace(
     config: &VirtualRbacConfig,
     ns: &Namespace,
-) -> Option<RbacStreamSnapshot> {
-    parse_rbac_stream_namespace_with_fallback(config, ns, &BTreeMap::new())
-}
-
-/// Parses a host [`Namespace`] into an [`RbacStreamSnapshot`], resolving `access` from
-/// `<labelPrefix>/access` or falling back to `declared_access` when the namespace carries only
-/// `SPEC.md` §4.4 item 1 labels (failing closed if both disagree or neither provides a valid mode).
-#[must_use]
-pub fn parse_rbac_stream_namespace_with_fallback(
-    config: &VirtualRbacConfig,
-    ns: &Namespace,
-    declared_access: &BTreeMap<StreamName, AccessMode>,
 ) -> Option<RbacStreamSnapshot> {
     if ns.metadata.deletion_timestamp.is_some() {
         return None;
@@ -771,42 +740,23 @@ pub fn parse_rbac_stream_namespace_with_fallback(
     };
 
     let access_key = config.access_label_key();
-    let label_access = match labels.get(&access_key) {
-        Some(raw) => match AccessMode::from_str(raw) {
-            Ok(mode) => Some(mode),
-            Err(_) => {
-                tracing::warn!(
-                    event = "rbac_stream_namespace_ignored",
-                    reason = "invalid_access_label",
-                    namespace = ns_name,
-                    stream = %stream,
-                );
-                return None;
-            }
-        },
-        None => None,
+    let Some(raw_access) = labels.get(&access_key) else {
+        tracing::warn!(
+            event = "rbac_stream_namespace_ignored",
+            reason = "missing_access_label",
+            namespace = ns_name,
+            stream = %stream,
+        );
+        return None;
     };
-
-    let access = match (label_access, declared_access.get(&stream).copied()) {
-        (Some(lbl), Some(decl)) if lbl != decl => {
-            tracing::warn!(
-                event = "rbac_stream_namespace_ignored",
-                reason = "access_label_declaration_mismatch",
-                namespace = ns_name,
-                stream = %stream,
-            );
-            return None;
-        }
-        (Some(mode), _) | (None, Some(mode)) => mode,
-        (None, None) => {
-            tracing::warn!(
-                event = "rbac_stream_namespace_ignored",
-                reason = "missing_access_mode",
-                namespace = ns_name,
-                stream = %stream,
-            );
-            return None;
-        }
+    let Ok(access) = AccessMode::from_str(raw_access) else {
+        tracing::warn!(
+            event = "rbac_stream_namespace_ignored",
+            reason = "invalid_access_label",
+            namespace = ns_name,
+            stream = %stream,
+        );
+        return None;
     };
 
     Some(RbacStreamSnapshot {

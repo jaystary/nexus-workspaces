@@ -11,6 +11,33 @@ are universal chart constants (Vorschlag) with zero unschema'd installation inpu
 
 {{- define "installation.declarationRevision" -}}HEAD{{- end -}}
 
+{{- /*
+Returns "true" when installation.core is configured, or "false" in standalone mode
+(core omitted or nil).
+shortcut: Helm deep-merges the default placeholder core map from values.yaml into -f overlays;
+when labelPrefix is overridden and all placeholder sentinel fields remain untouched, treat
+installation.core as omitted; replace when Helm CI defaults move to a dedicated ci/values file.
+*/ -}}
+{{- define "installation.hasCore" -}}
+{{- $inst := .Values.installation -}}
+{{- if or (not (hasKey $inst "core")) (empty (index $inst "core")) -}}
+false
+{{- else -}}
+  {{- $core := index $inst "core" -}}
+  {{- $labelPrefix := toString (index $inst "labelPrefix" | default "") -}}
+  {{- $trustDomain := toString (index $core "trustDomain" | default "") -}}
+  {{- $metricsQuery := toString (index $core "metricsQuery" | default "") -}}
+  {{- $kernelSpiffe := toString (index $core "kernelSpiffeId" | default "") -}}
+  {{- $telMap := index $core "telemetry" | default dict -}}
+  {{- $telSvc := toString (index $telMap "service" | default "") -}}
+  {{- if and (ne $labelPrefix "workspace.example.invalid") (eq $trustDomain "trust.example.invalid") (eq $metricsQuery "https://metrics.example.invalid/api/v1/query") (eq $kernelSpiffe "spiffe://trust.example.invalid/core/kernel") (eq $telSvc "telemetry-system/otel-collector") -}}
+false
+  {{- else -}}
+true
+  {{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "installation.labels" -}}
 {{- $prefix := required "installation.labelPrefix is required" .Values.installation.labelPrefix -}}
 {{- $name := required "installation.name is required" .Values.installation.name -}}

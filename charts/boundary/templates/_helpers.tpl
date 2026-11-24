@@ -1,12 +1,23 @@
 {{/* Feature: WS1c */}}
 {{/* Helper templates for charts/boundary (SPEC.md sections 4.2-4.6, 5.1-5.4). */}}
 
+{{- define "boundary.hasCore" -}}
+{{- if and (hasKey .Values.installation "core") (not (empty (index .Values.installation "core"))) -}}
+true
+{{- else -}}
+false
+{{- end -}}
+{{- end -}}
+
 {{- define "boundary.requireInputs" -}}
 {{- if empty .Values.installation -}}
 {{- fail "installation values are required" -}}
 {{- end -}}
 {{- if empty .Values.stream -}}
 {{- fail "stream values are required" -}}
+{{- end -}}
+{{- if and .Values.stream.usesKernel (ne (include "boundary.hasCore" .) "true") -}}
+{{- fail (printf "stream %q declares usesKernel: true but installation.core is absent" (.Values.stream.name | default "")) -}}
 {{- end -}}
 {{- end -}}
 
@@ -56,7 +67,10 @@ app.kubernetes.io/managed-by: {{ .Release.Service | quote }}
 {{- end -}}
 
 {{- define "boundary.spiffeId" -}}
-{{- $name := required "stream.name is required" .Values.stream.name -}}
+{{- $name := toString (required "stream.name is required" .Values.stream.name) -}}
+{{- if or (contains "/" $name) (contains "*" $name) -}}
+{{- fail (printf "invalid stream.name %q for exact 2-segment SPIFFE ID spiffe://<trustDomain>/stream/<name>" $name) -}}
+{{- end -}}
 {{- $trustDomain := toString (required "installation.core.trustDomain is required" .Values.installation.core.trustDomain) -}}
 {{- if not (regexMatch "^[a-z0-9](?:[a-z0-9._-]{0,253}[a-z0-9])?$" $trustDomain) -}}
 {{- fail (printf "invalid installation.core.trustDomain %q (must be a bare SPIFFE trust domain without scheme or '/')" $trustDomain) -}}

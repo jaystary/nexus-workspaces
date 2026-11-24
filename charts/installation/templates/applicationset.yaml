@@ -64,6 +64,15 @@ spec:
     {{- $size := index .installation.sizes .stream.size -}}
     {{- $awake := or (eq .stream.lifecycle "active") (eq .stream.lifecycle "draining") -}}
     {{- $detached := eq .stream.lifecycle "detached" -}}
+    {{- $hasCore := false -}}
+    {{- if hasKey .installation "core" -}}
+      {{- if ne (index .installation "core") nil -}}
+        {{- $hasCore = true -}}
+      {{- end -}}
+    {{- end -}}
+    {{- if and .stream.usesKernel (not $hasCore) -}}
+      {{- fail (printf "stream %q declares usesKernel: true but installation.core is absent" .stream.name) -}}
+    {{- end -}}
     {{- if not (regexMatch "^oci://.+:[^:/]+@sha256:[0-9a-f]{64}$" $ring.vclusterChart) -}}
       {{- fail (printf "ring %s vclusterChart must be oci://<repo>:<tag>@sha256:<64-hex>, got %q" $ringKey $ring.vclusterChart) -}}
     {{- end -}}
@@ -94,7 +103,9 @@ spec:
     {{- end -}}
     {{- $gwParts := splitList "/" .installation.entry.gateway -}}
     {{- $entryHost := printf "%s.%s" .stream.name .installation.entry.domain -}}
-    {{- $serverUrl := printf "https://vc-%s.stream-%s.svc:443" .stream.name .stream.name -}}
+    {{- $saIssuer := printf "https://sa.%s.%s" .stream.name .installation.entry.domain -}}
+    {{- $internalHost := printf "vc-%s.stream-%s.svc" .stream.name .stream.name -}}
+    {{- $serverUrl := printf "https://%s:443" $internalHost -}}
     spec:
       sources:
         - repoURL: {{ $vclusterRepoURL | quote }}
@@ -118,7 +129,8 @@ spec:
                       tag: {{ $k8sTag | quote }}
                     apiServer:
                       extraArgs:
-                        - {{ printf "--service-account-issuer=https://sa.%s.%s" .stream.name .installation.entry.domain | quote }}
+                        - {{ printf "--service-account-issuer=%s" $saIssuer | quote }}
+                        - {{ printf "--api-audiences=%s,https://kubernetes.default.svc.cluster.local,https://kubernetes.default.svc,https://kubernetes.default" $saIssuer | quote }}
                 backingStore:
                   database:
                     embedded:
@@ -127,6 +139,7 @@ spec:
                   {{- if not $detached }}
                   extraSANs:
                     - {{ $entryHost | quote }}
+                    - {{ $internalHost | quote }}
                   {{- else }}
                   extraSANs: []
                   {{- end }}
@@ -241,13 +254,16 @@ spec:
                   fromHost:
                     - from: {{ printf "stream-%s/kube-dns-x-kube-system-x-vc-%s" .stream.name .stream.name | quote }}
                       to: kube-system/kube-dns
-                    - from: {{ .installation.core.gateway.service | quote }}
+                    {{- if $hasCore }}
+                    {{- $core := index .installation "core" }}
+                    - from: {{ $core.gateway.service | quote }}
                       to: workspace/gateway
-                    - from: {{ .installation.core.telemetry.service | quote }}
+                    - from: {{ $core.telemetry.service | quote }}
                       to: workspace/telemetry
                     {{- if .stream.usesKernel }}
-                    - from: {{ .installation.core.kernel.service | quote }}
+                    - from: {{ $core.kernel.service | quote }}
                       to: workspace/kernel
+                    {{- end }}
                     {{- end }}
                     {{- range .stream.reaches }}
                     - from: {{ printf "stream-%s/offer-%s" .stream .service | quote }}

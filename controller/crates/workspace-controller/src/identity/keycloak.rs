@@ -148,6 +148,40 @@ impl KeycloakAdapterConfig {
         Self::new(admin_url, token_endpoint, controller_client_id)
     }
 
+    /// Synchronously validates every configuration field (client ID, timeouts, SA token path,
+    /// HTTPS endpoints, and optional PEM CA bundle) without requiring an active Tokio runtime.
+    pub fn validate(&self) -> Result<(), IdentityError> {
+        validate_client_id(&self.controller_client_id, "controllerClientId")?;
+        if self.request_timeout.is_zero() {
+            return Err(IdentityError::InvalidConfig {
+                field: "requestTimeout",
+                reason: "must be greater than zero",
+            });
+        }
+        if self.sa_token_path.as_os_str().is_empty() {
+            return Err(IdentityError::InvalidConfig {
+                field: "saTokenPath",
+                reason: "must not be empty",
+            });
+        }
+        let _ = parse_verified_endpoint(&self.admin_url, "adminUrl", self.allow_loopback_http)?;
+        let token_ep = parse_verified_endpoint(
+            &self.token_endpoint,
+            "tokenEndpoint",
+            self.allow_loopback_http,
+        )?;
+        if token_ep.base_path.is_empty() {
+            return Err(IdentityError::InvalidConfig {
+                field: "tokenEndpoint",
+                reason: "token endpoint URL must include a non-empty path",
+            });
+        }
+        if let Some(pem) = self.ca_cert_pem.as_deref() {
+            let _ = parse_pem_certificates(pem)?;
+        }
+        Ok(())
+    }
+
     /// Enables `http://` ONLY for loopback addresses (`127.0.0.1` or `[::1]`) in offline loopback
     /// contract tests. Non-loopback `http://` URLs remain unconditionally refused.
     #[doc(hidden)]
