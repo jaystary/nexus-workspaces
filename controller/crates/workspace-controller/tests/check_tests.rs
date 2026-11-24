@@ -1323,6 +1323,46 @@ fn w31_cross_installation_and_consistency_refusal_fixtures_and_determinism() {
 }
 
 #[test]
+fn admin_stream_on_ring_without_snapshot_image_is_refused() {
+    // Counter-example fixture: the standalone set with ring 0 (sleeping admin Stream `studio`) lacking images.snapshot.
+    let pr_bad = PrFixture::from_vocab("snapshot-image-invalid");
+    let rep_bad = pr_bad.run();
+    assert!(
+        rep_bad.findings.iter().any(|f| {
+            f.code == "admin-stream-ring-without-snapshot-image"
+                && f.rule_ref == "W39"
+                && f.path == "streams/studio.yaml"
+        }),
+        "{rep_bad:?}"
+    );
+    assert_refused(&rep_bad, "admin-stream-ring-without-snapshot-image", "W39");
+
+    // A ring that carries only gitops Streams needs no snapshot image (suedlicht ring 1).
+    let pr_gitops = PrFixture::from_vocab("suedlicht");
+    let ring1 = "    \"1\":";
+    let inst = std::fs::read_to_string(pr_gitops.head.join("installation.yaml")).unwrap();
+    let start = inst.find(ring1).expect("suedlicht ring 1");
+    let snap = start
+        + inst[start..]
+            .find("        snapshot: ")
+            .expect("ring 1 snapshot image");
+    let end = snap + inst[snap..].find('\n').unwrap() + 1;
+    std::fs::write(
+        pr_gitops.head.join("installation.yaml"),
+        format!("{}{}", &inst[..snap], &inst[end..]),
+    )
+    .unwrap();
+    let rep_gitops = pr_gitops.run();
+    assert!(
+        !rep_gitops
+            .findings
+            .iter()
+            .any(|f| f.code == "admin-stream-ring-without-snapshot-image"),
+        "{rep_gitops:?}"
+    );
+}
+
+#[test]
 fn standalone_fixture_without_core_passes_and_uses_kernel_without_core_fails_closed() {
     let pr_ok = PrFixture::from_vocab("standalone");
     let (code_ok, rep_ok, _) = pr_ok.run_cli(&[]);

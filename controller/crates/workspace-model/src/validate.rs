@@ -600,6 +600,25 @@ fn check_rings_and_u18(
             continue;
         };
 
+        // The boundary chart renders snapshot jobs for every awake or sleeping `admin` Stream, and their only image
+        // source is the ring's `images.snapshot` (SPEC.md sections 4.2, 10.1): refuse here instead of at delivery.
+        if hs.access == AccessMode::Admin
+            && hs.lifecycle != Lifecycle::Detached
+            && h_pin.images.snapshot.is_none()
+        {
+            push_head(
+                findings,
+                &h_entry.loaded,
+                "/stream/ring",
+                "admin-stream-ring-without-snapshot-image",
+                "W39",
+                format!(
+                    "`access: admin` Stream `{}` runs on ring `{}`, which declares no `images.snapshot` for its snapshot jobs (`W39`)",
+                    hs.name, hs.ring
+                ),
+            );
+        }
+
         if let (Some(base_inst), Some(b_entry)) = (
             base.installation.as_ref(),
             base_by_name.get(hs.name.as_str()),

@@ -151,6 +151,7 @@ installation:
         vcluster: reg.prop.example.org/mirror/vcluster-oss:0.37.7@sha256:3333333333333333333333333333333333333333333333333333333333333333
         kubernetes: reg.prop.example.org/mirror/kubernetes:1.35.10@sha256:4444444444444444444444444444444444444444444444444444444444444444
         coredns: reg.prop.example.org/mirror/coredns:1.15.0@sha256:5555555555555555555555555555555555555555555555555555555555555555
+        snapshot: reg.prop.example.org/mirror/python:3.14.10-alpine3.24@sha256:6666666666666666666666666666666666666666666666666666666666666666
   sizes:
     small:
       controlPlane: {cpu: 500m, memory: 1Gi, storage: 5Gi, ephemeralStorage: 2Gi}

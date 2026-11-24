@@ -75,9 +75,11 @@
 {{- if and (not (hasPrefix "https://" $regRaw)) (not (hasPrefix "oci://" $regRaw)) -}}
 {{- fail (printf "installation.registry.url must start with https:// or oci://, got %q" $regRaw) -}}
 {{- end -}}
-{{- /* The runner image comes only from the installation (SPEC.md section 4.2, rings[ring].images.snapshot). */ -}}
+{{- /* The runner image comes only from the installation (SPEC.md section 4.2, rings[ring].images.snapshot); check */ -}}
+{{- /* refuses its absence (W39), an unpinned reference (W40) and a host outside registry.url (W31) first; this is */ -}}
+{{- /* the second line. */ -}}
 {{- $snapshotImage := required (printf "installation.rings[%s].images.snapshot is required for an access: admin Stream" $ringKey) (index $ring.images "snapshot") -}}
-{{- if not (regexMatch "@sha256:[0-9a-f]{64}$" (toString $snapshotImage)) -}}
+{{- if not (regexMatch "^[^/\\s@]+/[^\\s@]+@sha256:[0-9a-f]{64}$" (toString $snapshotImage)) -}}
 {{- fail (printf "snapshot image ref %q must include an immutable @sha256:<64-hex> digest" $snapshotImage) -}}
 {{- end -}}
 {{- $cpNodeSelector := required "installation.pools.controlPlane.nodeSelector is required" $inst.pools.controlPlane.nodeSelector -}}

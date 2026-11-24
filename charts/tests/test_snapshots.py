@@ -614,6 +614,17 @@ class AdminSnapshotTests(unittest.TestCase):
             tagged = copy.deepcopy(nw_inst)
             tagged["installation"]["rings"][ring_key]["images"]["snapshot"] = "registry.nordwerk.example.org/custom/python:3.14"
             self.assertIn("must include an immutable @sha256", render_err(tagged, nw_stream))
+        with self.subTest(fault="image without a registry host, or with text around it"):
+            for bad in ("python@sha256:" + "a" * 64, "x registry.nordwerk.example.org/p@sha256:" + "a" * 64):
+                broken = copy.deepcopy(nw_inst)
+                broken["installation"]["rings"][ring_key]["images"]["snapshot"] = bad
+                self.assertIn("must include an immutable @sha256", render_err(broken, nw_stream))
+        with self.subTest(fault="counter-example fixture fixtures/snapshot-image-invalid (check refuses it first, W39)"):
+            bad_dir = FIXTURES_DIR / "snapshot-image-invalid"
+            bad_inst = yaml.safe_load((bad_dir / "installation.yaml").read_text(encoding="utf-8"))
+            studio = yaml.safe_load((bad_dir / "streams" / "studio.yaml").read_text(encoding="utf-8"))
+            self.assertEqual(studio["stream"]["access"], "admin")
+            self.assertIn("images.snapshot is required", render_err(bad_inst, studio))
         with self.subTest(case="gitops Stream needs no images.snapshot"):
             gitops = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "streams" / "lagerplanung.yaml").read_text(encoding="utf-8"))
             self.assertEqual(gitops["stream"]["access"], "gitops")

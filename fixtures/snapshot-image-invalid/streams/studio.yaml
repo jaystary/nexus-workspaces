@@ -1,0 +1,18 @@
+schema: workspaces/v1
+stream:
+  name: studio
+  lifecycle: sleeping
+  size: medium
+  pool: own
+  runtime: sandboxed
+  access: admin
+  usesKernel: false
+  dataClass: public
+  modelTokensPerDay: 250000
+  delivery:
+    repo: https://git.meridian.example.org/meridian/studio.git
+    path: "."
+    revision: main
+  offers: []
+  reaches: []
+  ring: 0
