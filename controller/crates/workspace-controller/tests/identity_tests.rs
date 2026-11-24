@@ -55,6 +55,7 @@ use workspace_controller::identity::{
     PublicJwks, RFC7523_JWT_BEARER_ASSERTION_TYPE, ReconcileAction, StreamClientIdTemplate,
     StreamIdentitySource, StreamIdentityTarget, StreamSaIssuer, UpsertOutcome,
     VirtualClusterTlsPolicy, VirtualJwksFetcher, fetch_jwks_from_kubeconfig_yaml,
+    send_access_changes,
 };
 use workspace_controller::leader::{LeaseStore, LeaseStoreError};
 use workspace_controller::logging::build_json_subscriber;
@@ -3173,6 +3174,74 @@ async fn leader_gated_serve_starts_rotates_stops_on_leader_loss_and_shuts_down_c
     );
 
     let _ = fs::remove_dir_all(sa_path.parent().unwrap());
+}
+
+#[tokio::test]
+async fn access_secret_or_lifecycle_change_triggers_a_re_read_of_that_stream_only() {
+    let zeta = StreamName::parse("zeta").unwrap();
+    let eta = StreamName::parse("eta").unwrap();
+    let active = |stream: &StreamName, rev: &str| {
+        StreamIdentityTarget::new(stream.clone(), Lifecycle::Active).with_access_revision(rev)
+    };
+    let source = StaticStreamSource::default();
+    source.set(vec![active(&zeta, "rv-1"), active(&eta, "rv-7")]);
+    let (trigger_tx, mut trigger_rx) = mpsc::channel(8);
+    let (cancel_tx, mut cancel_rx) = watch::channel(false);
+    let poller = tokio::spawn({
+        let source = source.clone();
+        async move {
+            send_access_changes(
+                &source,
+                &trigger_tx,
+                Duration::from_millis(20),
+                &mut cancel_rx,
+            )
+            .await;
+        }
+    });
+    // The first poll sends every Stream, later polls nothing while nothing changes.
+    assert_eq!(
+        next_trigger(&mut trigger_rx).await,
+        Some(IdentityTrigger::Stream(active(&zeta, "rv-1")))
+    );
+    assert_eq!(
+        next_trigger(&mut trigger_rx).await,
+        Some(IdentityTrigger::Stream(active(&eta, "rv-7")))
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), trigger_rx.recv())
+            .await
+            .is_err(),
+        "an unchanged Stream must not be re-read before its resync"
+    );
+
+    // A new `vc-zeta-access` revision re-reads zeta alone.
+    source.set(vec![active(&zeta, "rv-2"), active(&eta, "rv-7")]);
+    assert_eq!(
+        next_trigger(&mut trigger_rx).await,
+        Some(IdentityTrigger::Stream(active(&zeta, "rv-2")))
+    );
+
+    // A lifecycle change (here detach) is sent at once as well.
+    let detached = StreamIdentityTarget::new(eta.clone(), Lifecycle::Detached);
+    source.set(vec![active(&zeta, "rv-2"), detached.clone()]);
+    assert_eq!(
+        next_trigger(&mut trigger_rx).await,
+        Some(IdentityTrigger::Stream(detached))
+    );
+
+    cancel_tx.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), poller)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+async fn next_trigger(rx: &mut mpsc::Receiver<IdentityTrigger>) -> Option<IdentityTrigger> {
+    tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .ok()
+        .flatten()
 }
 
 async fn wait_until<F: Fn() -> bool>(timeout: Duration, pred: F) -> bool {

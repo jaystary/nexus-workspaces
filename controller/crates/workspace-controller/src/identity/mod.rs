@@ -36,7 +36,7 @@ pub use reconciler::{
     IdentityRuntimeConfig, IdentityTrigger, InClusterIdentityWorker, KubeStreamNamespaceSource,
     MAX_IDENTITY_RESYNC_SECS, ReconcileAction, ReconcileOutcome, ReconcilePassSummary,
     StreamIdentitySource, StreamIdentityTarget, build_in_cluster_identity_worker,
-    spawn_kube_identity_reconciler,
+    send_access_changes, spawn_kube_identity_reconciler,
 };
 
 /// Maximum `entry.domain` length so `https://sa.<35-char-stream>.<domain>` stays within 261 bytes
