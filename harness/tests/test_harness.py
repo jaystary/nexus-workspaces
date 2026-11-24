@@ -8,6 +8,7 @@ import copy
 from datetime import datetime, timedelta, timezone
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -1520,6 +1521,53 @@ class TestRuleGuardsRegressions(unittest.TestCase):
                     self.check_rules.line_has_aws_account(sample),
                     f"false positive on {sample!r}",
                 )
+
+
+class TestLiveProofRunnerDryRunAndOptIn(unittest.TestCase):
+    def test_live_proof_runner_dry_run_and_reserved_namespace_guards(self) -> None:
+        from harness.probes import live_ws2a_ws5_ws7 as live_runner
+
+        for bad_ns in ("", "workspace-ci", "default", "kube-system", "stream-prod"):
+            with self.subTest(bad_ns=bad_ns):
+                with self.assertRaises(ValueError):
+                    live_runner.validate_live_namespace(bad_ns)
+                with self.assertRaises(ValueError):
+                    live_runner.run_ws2a_live_proof(bad_ns)
+                with self.assertRaises(ValueError):
+                    live_runner.run_ws5_ws7_live_proof(bad_ns, run_ws5=True, run_ws7=False)
+
+        # CLI --dry-run stays strictly offline and succeeds for all suites.
+        out_buf = io.StringIO()
+        with contextlib.redirect_stdout(out_buf):
+            rc = live_runner.main(["--dry-run", "--live-namespace", "sandbox-check", "--only", "all"])
+        self.assertEqual(rc, 0, out_buf.getvalue())
+        doc = json.loads(out_buf.getvalue())
+        self.assertTrue(doc["dryRun"])
+        self.assertEqual(doc["overallStatus"], "DRY_RUN")
+        self.assertEqual([s["suite"] for s in doc["suites"]], ["ws2a", "ws5", "ws7"])
+
+        # CLI refuses reserved namespace even in --dry-run.
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            rc_bad = live_runner.main(["--dry-run", "--live-namespace", "workspace-ci"])
+        self.assertEqual(rc_bad, 2)
+
+        # CLI without --dry-run and without --live-namespace exits 2 without touching k8s.
+        err_buf2 = io.StringIO()
+        with contextlib.redirect_stderr(err_buf2):
+            rc_missing = live_runner.main([])
+        self.assertEqual(rc_missing, 2)
+
+    @unittest.skipUnless(
+        os.environ.get("WS2A_LIVE_NAMESPACE"),
+        "opt-in live k3s test: set WS2A_LIVE_NAMESPACE=<sandbox-ns> to execute",
+    )
+    def test_live_ws2a_k8s_lease_and_teardown_zero_leak_in_sandbox_namespace(self) -> None:
+        from harness.probes import live_ws2a_ws5_ws7 as live_runner
+
+        ns = live_runner.validate_live_namespace(os.environ["WS2A_LIVE_NAMESPACE"])
+        result = live_runner.run_ws2a_live_proof(ns)
+        self.assertTrue(result.passed, json.dumps(result.to_dict(), indent=2))
 
 
 if __name__ == "__main__":

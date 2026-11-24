@@ -2202,7 +2202,55 @@ async fn live_real_vcluster_rbac_reconciler_proof() {
         "live drifted secrets/delete rule must be completely removed"
     );
 
-    // 3b. Prove REAL Kubernetes RBAC authorizer inside live vCluster enforces gitops view!
+    // 3b. Inject direct rogue create/delete pod rules into ClusterRole/workspace-members and prove
+    //     self-healing on next reconcile!
+    let mut direct_drifted = raw_cr_api.get(WORKSPACE_MEMBERS_OBJECT_NAME).await.unwrap();
+    direct_drifted
+        .rules
+        .get_or_insert_with(Vec::new)
+        .push(PolicyRule {
+            api_groups: Some(vec![String::new()]),
+            resources: Some(vec!["pods".to_owned()]),
+            verbs: vec!["create".to_owned(), "delete".to_owned()],
+            ..PolicyRule::default()
+        });
+    raw_cr_api
+        .replace(
+            WORKSPACE_MEMBERS_OBJECT_NAME,
+            &kube::api::PostParams {
+                field_manager: Some("drift-injector".to_owned()),
+                ..kube::api::PostParams::default()
+            },
+            &direct_drifted,
+        )
+        .await
+        .expect("inject direct rogue pods create/delete rule");
+
+    let out_direct_repaired = reconciler
+        .reconcile_virtual_cluster(&stream, AccessMode::Gitops, &guard)
+        .await
+        .expect("self-heal direct rogue rules in live vCluster");
+    assert_eq!(
+        out_direct_repaired,
+        VirtualRbacOutcome::Reconciled {
+            stream: stream.clone(),
+            access: AccessMode::Gitops,
+            role_action: RbacObjectAction::Updated,
+            binding_action: RbacObjectAction::Noop,
+        }
+    );
+    assert_eq!(
+        guard
+            .get_cluster_role(WORKSPACE_MEMBERS_OBJECT_NAME)
+            .await
+            .unwrap()
+            .unwrap()
+            .rules,
+        Some(workspace_members_policy_rules(AccessMode::Gitops)),
+        "direct rogue create/delete pod rules must be self-healed"
+    );
+
+    // 3c. Prove REAL Kubernetes RBAC authorizer inside live vCluster enforces gitops view!
     let sar_api: kube::Api<SubjectAccessReview> = kube::Api::all(raw_client.clone());
     let check_allowed = |group: String, verb: &str, resource: &str| {
         let sar_api = sar_api.clone();
@@ -2234,8 +2282,10 @@ async fn live_real_vcluster_rbac_reconciler_proof() {
     };
     let gitops_group = format!("/kestrel-fac/{}/gitops", stream.as_str());
     assert!(check_allowed(gitops_group.clone(), "get", "pods").await);
-    assert!(!check_allowed(gitops_group.clone(), "get", "secrets").await);
+    assert!(check_allowed(gitops_group.clone(), "list", "pods").await);
+    assert!(!check_allowed(gitops_group.clone(), "create", "pods").await);
     assert!(!check_allowed(gitops_group.clone(), "delete", "pods").await);
+    assert!(!check_allowed(gitops_group.clone(), "get", "secrets").await);
 
     // 4. Transition live Stream to `access: admin` -> ClusterRole updates in place to cluster-admin
     //    AND ClusterRoleBinding updates subjects in place with IDENTICAL UID & immutable roleRef!
@@ -2265,8 +2315,11 @@ async fn live_real_vcluster_rbac_reconciler_proof() {
     assert_eq!(live_admin_binding.role_ref, workspace_members_role_ref());
 
     let admin_group = format!("/kestrel-fac/{}/admin", stream.as_str());
-    assert!(check_allowed(admin_group.clone(), "get", "secrets").await);
-    assert!(check_allowed(admin_group, "delete", "pods").await);
+    assert!(check_allowed(admin_group.clone(), "get", "pods").await);
+    assert!(check_allowed(admin_group.clone(), "list", "pods").await);
+    assert!(check_allowed(admin_group.clone(), "create", "pods").await);
+    assert!(check_allowed(admin_group.clone(), "delete", "pods").await);
+    assert!(check_allowed(admin_group, "get", "secrets").await);
     assert!(!check_allowed(gitops_group, "get", "pods").await);
 
     // 5. Prove VirtualRbacGuard rejects writing a second RBAC object even with live client!
@@ -2673,4 +2726,473 @@ async fn live_real_k8s_lifecycle_cleanup_and_detached_prune_proof() {
     let _ = ns_api
         .delete(&ns_name, &kube::api::DeleteParams::default())
         .await;
+}
+
+/// Live host-side `vcluster 0.37.7` synced-pod sleep cleanup & wake proof (`WS7`, Issue `#18`):
+/// runs the production `PodCleanupReconciler` directly against a real running `vcluster 0.37.7`
+/// (`vc-<stream>`) and its real synced workload pod (`vcluster.loft.sh/managed-by: vc-<stream>`)
+/// inside a single sandbox namespace (`LIVE_K3S_NAMESPACE`, e.g. `agent2`), proving:
+/// 1. While control-plane pod `vc-<stream>-0` is running (`replicas: 1`), `PodCleanupReconciler`
+///    refuses to delete the real synced workload pod (`WaitingForControlPlaneStop`);
+/// 2. Scaling `StatefulSet/vc-<stream>` to `replicas: 0` stops the control plane while leaving the
+///    real synced workload pod orphaned (`U2`/`W33`);
+/// 3. `PodCleanupReconciler` then removes ONLY the real synced workload pod with bounded grace
+///    period and UID precondition (`Cleaned`), reaching 0 control-plane pods and 0 workload pods;
+/// 4. The real SQLite PVC (`data-vc-<stream>-0`), Services (`vc-<stream>`, `vc-<stream>-headless`),
+///    and exported access Secret (`vc-<stream>-access`) remain 100% intact (`W37`);
+/// 5. Waking (`replicas: 1`) brings `vc-<stream>-0` back Ready and the vCluster syncer recreates a
+///    fresh synced workload pod (with a new UID) from surviving SQLite state.
+///
+/// Invoke via:
+/// `LIVE_K3S_NAMESPACE=agent2 WS7_LIVE_STREAM_NAME=<stream> cargo test --test lifecycle_rbac_tests live_real_host_vcluster_sleep_cleanup_and_wake_proof -- --ignored --nocapture`
+#[tokio::test]
+#[ignore = "requires a live vCluster running in LIVE_K3S_NAMESPACE with a synced workload Deployment"]
+async fn live_real_host_vcluster_sleep_cleanup_and_wake_proof() {
+    use k8s_openapi::api::apps::v1::StatefulSet;
+    use kube::Api;
+    use kube::api::{DeleteParams, ListParams, Patch, PatchParams, Preconditions};
+
+    /// Test-only bridge exposing a single live sandbox namespace (`agent2`) as `stream-<stream>`
+    /// for `PodCleanupReconciler` without relaxing production `stream-<name>` namespace guards.
+    #[derive(Clone)]
+    struct SingleNamespaceHostPodBridge {
+        stream: StreamName,
+        lifecycle: Arc<Mutex<Lifecycle>>,
+        pod_api: Api<Pod>,
+    }
+
+    impl LifecycleStreamDiscovery for SingleNamespaceHostPodBridge {
+        async fn list_streams(&self) -> Result<Vec<LifecycleStreamSnapshot>, LifecycleError> {
+            Ok(vec![LifecycleStreamSnapshot {
+                name: self.stream.clone(),
+                namespace: self.stream.namespace(),
+                lifecycle: *self.lifecycle.lock().unwrap(),
+            }])
+        }
+
+        async fn get_stream(
+            &self,
+            stream: &StreamName,
+        ) -> Result<Option<LifecycleStreamSnapshot>, LifecycleError> {
+            if stream != &self.stream {
+                return Ok(None);
+            }
+            Ok(Some(LifecycleStreamSnapshot {
+                name: self.stream.clone(),
+                namespace: self.stream.namespace(),
+                lifecycle: *self.lifecycle.lock().unwrap(),
+            }))
+        }
+    }
+
+    impl HostCleanupStore for SingleNamespaceHostPodBridge {
+        async fn list_pods(&self, namespace: &str) -> Result<Vec<Pod>, LifecycleError> {
+            if namespace != self.stream.namespace() {
+                return Err(LifecycleError::ScopeViolation {
+                    namespace: namespace.to_owned(),
+                    reason: "unexpected stream namespace in single-namespace sandbox bridge",
+                });
+            }
+            let list = self
+                .pod_api
+                .list(&ListParams::default())
+                .await
+                .expect("list real pods in LIVE_K3S_NAMESPACE");
+            let mapped = list
+                .items
+                .into_iter()
+                .map(|mut pod| {
+                    pod.metadata.namespace = Some(self.stream.namespace());
+                    pod
+                })
+                .collect();
+            Ok(mapped)
+        }
+
+        async fn delete_pod(
+            &self,
+            namespace: &str,
+            pod_name: &str,
+            grace_period_seconds: u32,
+            expected_uid: Option<&str>,
+        ) -> Result<DeletePodOutcome, LifecycleError> {
+            if namespace != self.stream.namespace() {
+                return Err(LifecycleError::ScopeViolation {
+                    namespace: namespace.to_owned(),
+                    reason: "unexpected stream namespace in single-namespace sandbox bridge",
+                });
+            }
+            if !(MIN_POD_GRACE_PERIOD_SECS..=MAX_POD_GRACE_PERIOD_SECS)
+                .contains(&grace_period_seconds)
+            {
+                return Err(LifecycleError::GracePeriodOutOfBounds {
+                    requested: grace_period_seconds,
+                    min: MIN_POD_GRACE_PERIOD_SECS,
+                    max: MAX_POD_GRACE_PERIOD_SECS,
+                });
+            }
+            let params = DeleteParams {
+                grace_period_seconds: Some(grace_period_seconds),
+                preconditions: expected_uid.map(|uid| Preconditions {
+                    uid: Some(uid.to_owned()),
+                    resource_version: None,
+                }),
+                ..DeleteParams::default()
+            };
+            match self.pod_api.delete(pod_name, &params).await {
+                Ok(_) => Ok(DeletePodOutcome::Deleted),
+                Err(kube::Error::Api(status)) if status.is_not_found() => {
+                    Ok(DeletePodOutcome::NotFound)
+                }
+                Err(kube::Error::Api(status)) if status.is_conflict() || status.code == 412 => {
+                    Ok(DeletePodOutcome::PreconditionMismatch)
+                }
+                Err(err) => Err(LifecycleError::StoreUnavailable {
+                    operation: "delete_synced_pod",
+                    status_code: match err {
+                        kube::Error::Api(st) => Some(st.code),
+                        _ => None,
+                    },
+                }),
+            }
+        }
+    }
+
+    let host_ns = std::env::var("LIVE_K3S_NAMESPACE")
+        .expect("LIVE_K3S_NAMESPACE must be set for live host vCluster sleep cleanup proof");
+    let stream_raw = std::env::var("WS7_LIVE_STREAM_NAME")
+        .expect("WS7_LIVE_STREAM_NAME must be set to the running vCluster stream name");
+    let workload_prefix =
+        std::env::var("WS7_LIVE_WORKLOAD_PREFIX").unwrap_or_else(|_| "ws7-workload-".to_owned());
+    let stream = StreamName::parse(&stream_raw).expect("valid WS7_LIVE_STREAM_NAME");
+    let release = stream.vcluster_release();
+    let cp_pod_name = format!("{release}-0");
+    let pvc_name = format!("data-{release}-0");
+    let headless_svc_name = format!("{release}-headless");
+    let access_secret_name = format!("{release}-access");
+    let synced_selector = format!("{VCLUSTER_MANAGED_BY_LABEL_KEY}={release}");
+
+    let host_cfg = kube::Config::infer()
+        .await
+        .expect("infer ambient host kubeconfig");
+    let host_client = kube::Client::try_from(host_cfg).expect("build host kube::Client");
+
+    let pod_api: Api<Pod> = Api::namespaced(host_client.clone(), &host_ns);
+    let sts_api: Api<StatefulSet> = Api::namespaced(host_client.clone(), &host_ns);
+    let pvc_api: Api<PersistentVolumeClaim> = Api::namespaced(host_client.clone(), &host_ns);
+    let svc_api: Api<Service> = Api::namespaced(host_client.clone(), &host_ns);
+    let sec_api: Api<Secret> = Api::namespaced(host_client.clone(), &host_ns);
+
+    let sts_api_cleanup = sts_api.clone();
+    let release_cleanup = release.clone();
+
+    let join_result = tokio::spawn(async move {
+        // Pre-conditions: CP pod running, pinned synced workload pod exists, PVC Bound, Services + Secret present.
+        let cp_before = pod_api
+            .get(&cp_pod_name)
+            .await
+            .expect("vCluster control-plane pod must exist before sleep");
+        assert_eq!(
+            cp_before.status.as_ref().and_then(|s| s.phase.as_deref()),
+            Some("Running")
+        );
+        let synced_before = pod_api
+            .list(&ListParams::default().labels(&synced_selector))
+            .await
+            .expect("list synced pods before sleep")
+            .items;
+        let workload_before = synced_before
+            .iter()
+            .find(|pod| {
+                pod.metadata
+                    .name
+                    .as_deref()
+                    .is_some_and(|n| n.starts_with(&workload_prefix))
+            })
+            .expect("expected a real synced workload pod matching WS7_LIVE_WORKLOAD_PREFIX before sleep");
+        let pre_sleep_pod_name = workload_before.metadata.name.clone().unwrap();
+        let pre_sleep_pod_uid = workload_before.metadata.uid.clone().unwrap();
+
+        let pvc_before = pvc_api
+            .get(&pvc_name)
+            .await
+            .expect("SQLite PVC must exist before sleep");
+        assert_eq!(
+            pvc_before.status.as_ref().and_then(|s| s.phase.as_deref()),
+            Some("Bound")
+        );
+        let pvc_uid_before = pvc_before.metadata.uid.clone().expect("PVC UID before sleep");
+        let pvc_vol_before = pvc_before
+            .spec
+            .as_ref()
+            .and_then(|s| s.volume_name.clone())
+            .expect("PVC volumeName before sleep");
+        let svc_uid_before = svc_api
+            .get(&release)
+            .await
+            .expect("vCluster Service must exist before sleep")
+            .metadata
+            .uid
+            .expect("vCluster Service UID before sleep");
+        let headless_uid_before = svc_api
+            .get(&headless_svc_name)
+            .await
+            .expect("vCluster headless Service must exist before sleep")
+            .metadata
+            .uid
+            .expect("vCluster headless Service UID before sleep");
+        let access_sec_uid_before = sec_api
+            .get(&access_secret_name)
+            .await
+            .expect("exported access Secret must exist before sleep")
+            .metadata
+            .uid
+            .expect("exported access Secret UID before sleep");
+
+        let bridge = SingleNamespaceHostPodBridge {
+            stream: stream.clone(),
+            lifecycle: Arc::new(Mutex::new(Lifecycle::Sleeping)),
+            pod_api: pod_api.clone(),
+        };
+        let cfg = make_lifecycle_config("ws7-live-inst", "ws.ws7live.example", &host_ns, 10);
+        let reconciler = PodCleanupReconciler::new(cfg, bridge.clone(), bridge.clone());
+
+        // 1. Control plane > 0 -> WS7 MUST refuse to delete the synced workload pod!
+        let waiting = reconciler
+            .reconcile_stream(&stream)
+            .await
+            .expect("reconcile while CP running");
+        assert_eq!(
+            waiting,
+            PodCleanupOutcome::WaitingForControlPlaneStop {
+                stream: stream.clone(),
+                lifecycle: Lifecycle::Sleeping,
+                active_control_plane_pods: vec![cp_pod_name.clone()],
+            }
+        );
+        assert!(
+            pod_api
+                .get_opt(&pre_sleep_pod_name)
+                .await
+                .unwrap()
+                .is_some(),
+            "synced workload pod must NOT be deleted while control-plane pod is running"
+        );
+
+        // 2. Scale real vCluster StatefulSet to `replicas: 0` and wait for 0 control-plane pods.
+        let scale_down = serde_json::json!({ "spec": { "replicas": 0 } });
+        sts_api
+            .patch(
+                &release,
+                &PatchParams::default(),
+                &Patch::Merge(&scale_down),
+            )
+            .await
+            .expect("scale vCluster StatefulSet to replicas=0");
+
+        let mut cp_stopped = false;
+        for _ in 0..90 {
+            if pod_api.get_opt(&cp_pod_name).await.unwrap().is_none() {
+                cp_stopped = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        assert!(
+            cp_stopped,
+            "vCluster control-plane pod {cp_pod_name} did not stop within 90s"
+        );
+
+        // Real synced workload pod still lingers in host namespace after replicas=0 (U2/W33).
+        assert!(
+            pod_api
+                .get_opt(&pre_sleep_pod_name)
+                .await
+                .unwrap()
+                .is_some(),
+            "synced workload pod should still be present before WS7 cleanup runs"
+        );
+
+        // 3. Control plane == 0 -> WS7 deletes the real synced workload pod(s) cleanly!
+        let cleaned = reconciler
+            .reconcile_stream(&stream)
+            .await
+            .expect("reconcile sleeping cleanup after CP stopped");
+        assert!(
+            matches!(cleaned, PodCleanupOutcome::Cleaned { .. }),
+            "expected PodCleanupOutcome::Cleaned, got {cleaned:?}"
+        );
+        if let PodCleanupOutcome::Cleaned {
+            stream: cleaned_stream,
+            lifecycle,
+            removed_pods,
+            ..
+        } = cleaned
+        {
+            assert_eq!(cleaned_stream, stream);
+            assert_eq!(lifecycle, Lifecycle::Sleeping);
+            assert!(
+                removed_pods.contains(&pre_sleep_pod_name),
+                "expected {pre_sleep_pod_name} in removed_pods={removed_pods:?}"
+            );
+        }
+
+        let mut synced_gone = false;
+        for _ in 0..60 {
+            let remaining = pod_api
+                .list(&ListParams::default().labels(&synced_selector))
+                .await
+                .unwrap()
+                .items;
+            if remaining.is_empty() {
+                synced_gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        assert!(
+            synced_gone,
+            "synced workload pods did not finish terminating within 60s after WS7 delete"
+        );
+
+        // Repeat reconcile -> Noop!
+        assert_eq!(
+            reconciler.reconcile_stream(&stream).await.unwrap(),
+            PodCleanupOutcome::Noop {
+                stream: stream.clone(),
+                lifecycle: Lifecycle::Sleeping,
+            }
+        );
+
+        // 4. SQLite PVC (same UID & volumeName), Services (same UIDs), and exported Secret (same UID)
+        //    remain 100% intact across sleeping cleanup (W37)!
+        let pvc_during_sleep = pvc_api
+            .get(&pvc_name)
+            .await
+            .expect("SQLite PVC must survive sleeping cleanup");
+        assert_eq!(
+            pvc_during_sleep
+                .status
+                .as_ref()
+                .and_then(|s| s.phase.as_deref()),
+            Some("Bound")
+        );
+        assert_eq!(
+            pvc_during_sleep.metadata.uid.as_deref(),
+            Some(pvc_uid_before.as_str()),
+            "SQLite PVC UID must be unchanged during sleep"
+        );
+        assert_eq!(
+            pvc_during_sleep
+                .spec
+                .as_ref()
+                .and_then(|s| s.volume_name.as_deref()),
+            Some(pvc_vol_before.as_str()),
+            "SQLite PVC volumeName must be unchanged during sleep"
+        );
+        assert_eq!(
+            svc_api
+                .get(&release)
+                .await
+                .expect("vCluster Service must survive sleeping cleanup")
+                .metadata
+                .uid
+                .as_deref(),
+            Some(svc_uid_before.as_str()),
+            "vCluster Service UID must be unchanged during sleep"
+        );
+        assert_eq!(
+            svc_api
+                .get(&headless_svc_name)
+                .await
+                .expect("vCluster headless Service must survive sleeping cleanup")
+                .metadata
+                .uid
+                .as_deref(),
+            Some(headless_uid_before.as_str()),
+            "vCluster headless Service UID must be unchanged during sleep"
+        );
+        assert_eq!(
+            sec_api
+                .get(&access_secret_name)
+                .await
+                .expect("exported access Secret must survive sleeping cleanup")
+                .metadata
+                .uid
+                .as_deref(),
+            Some(access_sec_uid_before.as_str()),
+            "exported access Secret UID must be unchanged during sleep"
+        );
+
+        // 5. Wake (`replicas: 1`) -> CP becomes Ready AND pinned workload pod recreates with new UID!
+        *bridge.lifecycle.lock().unwrap() = Lifecycle::Active;
+        let scale_up = serde_json::json!({ "spec": { "replicas": 1 } });
+        sts_api
+            .patch(&release, &PatchParams::default(), &Patch::Merge(&scale_up))
+            .await
+            .expect("scale vCluster StatefulSet back to replicas=1");
+
+        let mut cp_ready = false;
+        for _ in 0..120 {
+            if let Some(pod) = pod_api.get_opt(&cp_pod_name).await.unwrap() {
+                let ready = pod
+                    .status
+                    .as_ref()
+                    .and_then(|s| s.conditions.as_ref())
+                    .is_some_and(|conds| {
+                        conds
+                            .iter()
+                            .any(|c| c.type_ == "Ready" && c.status == "True")
+                    });
+                if ready {
+                    cp_ready = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        assert!(
+            cp_ready,
+            "woken vCluster control-plane pod {cp_pod_name} did not become Ready within 120s"
+        );
+
+        let mut recreated_uid: Option<String> = None;
+        for _ in 0..90 {
+            let items = pod_api
+                .list(&ListParams::default().labels(&synced_selector))
+                .await
+                .unwrap()
+                .items;
+            if let Some(pod) = items.iter().find(|p| {
+                p.metadata
+                    .name
+                    .as_deref()
+                    .is_some_and(|n| n.starts_with(&workload_prefix))
+            }) && let Some(uid) = pod.metadata.uid.as_deref()
+                && uid != pre_sleep_pod_uid
+            {
+                recreated_uid = Some(uid.to_owned());
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        assert!(
+            recreated_uid.is_some(),
+            "woken vCluster did not recreate synced workload pod matching {workload_prefix}* with a fresh UID within 90s"
+        );
+    })
+    .await;
+
+    if join_result.is_err() {
+        let restore_up = serde_json::json!({ "spec": { "replicas": 1 } });
+        let _ = sts_api_cleanup
+            .patch(
+                &release_cleanup,
+                &PatchParams::default(),
+                &Patch::Merge(&restore_up),
+            )
+            .await;
+    }
+
+    join_result.expect("live host vCluster WS7 sleep cleanup and wake proof failed");
 }
