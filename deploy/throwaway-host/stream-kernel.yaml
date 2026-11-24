@@ -1,0 +1,16 @@
+# Feature: WS-INST-4
+# Schema-valid `workspaces/v1` declaration for the live Kernel-Integrated throwaway Stream.
+schema: workspaces/v1
+stream:
+  name: kern01
+  lifecycle: active
+  access: admin
+  size: small
+  ring: 0
+  pool: shared
+  runtime: default
+  usesKernel: true
+  dataClass: normal
+  modelTokensPerDay: 1000000
+  offers: []
+  reaches: []

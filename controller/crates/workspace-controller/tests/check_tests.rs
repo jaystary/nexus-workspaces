@@ -1364,3 +1364,55 @@ fn check_rejects_non_canonical_metering_usage_kind_units_across_all_four_kinds()
         );
     }
 }
+
+#[test]
+fn throwaway_host_installation_and_stream_declarations_pass_full_check_including_w31_and_u18() {
+    let deploy_dir = repo_root().join("deploy").join("throwaway-host");
+    let head = temp_dir("throwaway-check");
+    fs::create_dir_all(head.join("streams")).unwrap();
+    fs::copy(
+        deploy_dir.join("installation-kernel.yaml"),
+        head.join("installation.yaml"),
+    )
+    .unwrap();
+    fs::write(
+        head.join("tombstones.yaml"),
+        "schema: workspaces/v1\ntombstones: []\n",
+    )
+    .unwrap();
+    fs::copy(
+        deploy_dir.join("stream-kernel.yaml"),
+        head.join("streams").join("kern01.yaml"),
+    )
+    .unwrap();
+    fs::copy(
+        deploy_dir.join("stream-standalone.yaml"),
+        head.join("streams").join("stand01.yaml"),
+    )
+    .unwrap();
+
+    let args = CheckArgs {
+        base: head.clone(),
+        head: head.clone(),
+        format: OutputFormat::Json,
+        host_k8s_minor: Some("1.35".to_owned()),
+        u18_matrix: Some(
+            repo_root()
+                .join("charts")
+                .join("pins")
+                .join("vcluster-ring-defaults.yaml"),
+        ),
+    };
+    let report = run_check(&args).expect("run_check on throwaway declarations must execute");
+    assert_eq!(
+        report.status,
+        CheckStatus::Ok,
+        "deploy/throwaway-host declarations must pass workspace-controller check (W31, U18, W21): {report:?}"
+    );
+    assert!(
+        report.findings.is_empty(),
+        "findings: {:?}",
+        report.findings
+    );
+    let _ = fs::remove_dir_all(&head);
+}

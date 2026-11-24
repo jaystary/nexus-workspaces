@@ -1,0 +1,175 @@
+# Feature: WS-INST-4
+# Third validated installation example for `nexus_v2` `kernel/deploy/` (validated against
+# `values.schema.json` and live-tested on a single-node throwaway host with SPIRE `spire.helper`,
+# TLS `verify-full` PostgreSQL, Keycloak >= 26.6 JWKS, and Forgejo 17.0.1).
+#
+# Zero secrets, private keys, host IPv4 literals, or fixture installation names are committed here.
+# At live install time, `deploy/throwaway-host/scripts/core-up.sh` overlays the live `key-stand-in`
+# public key + canonical digest (`declarations.keys`) and ephemeral DB/CA/root Secrets & ConfigMaps.
+installation:
+  trustDomain: throwaway.example.invalid
+  factory: throwaway
+  controller: core/workspace-controller
+  kernel: core/kernel
+  issuer: https://keycloak.id-sys.svc.cluster.local:8443/realms/throwaway
+  audience: nexus-kernel
+  usageKinds:
+    host-cpu: mcpu-s
+    host-memory: mib-s
+    host-storage: gib-h
+    host-node: node-s
+forge:
+  endpoint: forgejo.git-sys.svc.cluster.local:443
+  name: forgejo.git-sys.svc.cluster.local
+  repositories:
+    - throwaway/declarations
+  roots: kern-forge-roots
+streams:
+  reads:
+    - demo-cap
+signer:
+  endpoint: key-stand-in.ws-core.svc.cluster.local:8080
+  key: node-1
+declarations:
+  authority:
+    capabilities: []
+    rows: []
+  gate:
+    digest: sha256:84a6e8c55851e22af49fe36e9c6658c7abc536f42edd36b4349b0019922bc58e
+    rules:
+      classes:
+        docs/readme.md: 0
+        installation.yaml: 3
+        tombstones.yaml: 3
+      names:
+        evidenz.code.approved: int
+      required:
+        code:
+          - workspace-reviewed
+      rules:
+        - gilt: 'art == "code"'
+          meldung: at least one peer approval is required
+          name: workspace-reviewed
+          regel: evidenz.code.approved >= 1
+  # Placeholder public key matching the kernel chart's `harbor.yaml`/`orchard.yaml` examples so
+  # offline schema/template validation passes; replaced ephemerally at install time by `core-up.sh`
+  # with the live public key emitted by `key-stand-in`.
+  keys:
+    digest: sha256:145e329db0d47e16b6903afbb9cc4b872f26f4f80a79e35885f9bdc56a1ad1a4
+    list:
+      keys:
+        - id: node-1
+          scheme: ed25519
+          public: 22d10810db610559ff9bb65c36c44244832d024d996ed2fc1a11e34a68618add
+          kinds: [gate, checkpoint, report]
+          from: "1970-01-01T00:00:00Z"
+  calls: []
+# Pinned `nexus_v2` `c81cb026` handover multi-arch OCI index digest (matching
+# `fixtures/kernel-contract/kernel-pin.json`) pulled through the throwaway host's read-only
+# pull-through proxy (`localhost:30500` -> HTTPS verified `oci-registry`).
+image: localhost:30500/nexus/kernel-node@sha256:95a525e1866cda8dce2cfe73812c51d5ee834eec871facb0846dcea432adb057
+imagePullPolicy: IfNotPresent
+replicas: 2
+port: 8443
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    cpu: 500m
+    memory: 256Mi
+migration:
+  role: kern_node
+  deadlineSeconds: 300
+secrets:
+  database: kern-node-db
+  migration: kern-migration-db
+  svid: ""
+  databaseCa: kern-db-ca
+# Live SPIRE X.509-SVID delivery via `spiffe-helper` 0.12.3 (pinned in `deps.txt`; digest-only form
+# required by `kernel/deploy/values.schema.json`).
+spire:
+  helper: ghcr.io/spiffe/spiffe-helper@sha256:58f28329f6be32ab5a80248931845157d858f0aebdf7e462217a43f019e3452f
+  driver: csi.spiffe.io
+  socket: spire-agent.sock
+edgeKeys:
+  url: https://keycloak.id-sys.svc.cluster.local:8443/realms/throwaway/protocol/openid-connect/certs
+  roots: kern-identity-roots
+  everyMs: 60000
+callers:
+  - namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: ws-ctrl
+    podSelector:
+      matchLabels:
+        app.kubernetes.io/name: workspace-controller
+  - namespaceSelector:
+      matchLabels:
+        ws.throwaway.example.invalid/uses-kernel: "true"
+    podSelector:
+      matchExpressions:
+        - key: vcluster.loft.sh/managed-by
+          operator: Exists
+egress:
+  database:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: db-sys
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: postgres
+      ports:
+        - port: 5432
+          protocol: TCP
+  dns:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+  forge:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: git-sys
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: forgejo
+      ports:
+        - port: 3000
+          protocol: TCP
+        - port: 443
+          protocol: TCP
+  issuer:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: id-sys
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: keycloak
+      ports:
+        - port: 8443
+          protocol: TCP
+  keyService:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ws-core
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: key-stand-in
+      ports:
+        - port: 8080
+          protocol: TCP
+  objectStore: []
+  collector: []
+  adapters: []

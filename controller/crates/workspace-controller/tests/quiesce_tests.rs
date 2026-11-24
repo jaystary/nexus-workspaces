@@ -90,8 +90,11 @@ enum FaultMode {
     Forbidden(String),
     /// Return HTTP 200 with `Transfer-Encoding: chunked` framing.
     ChunkedResponse,
-    /// Return HTTP 200 with invalid `chain_seq == 0` on quiesce/resume ack.
+    /// Return HTTP 200 with `chain_seq == 0` on quiesce/resume ack (malformed for quiesce, valid
+    /// idempotent no-op for resume on an un-quiesced Stream).
     ZeroChainSeqAck,
+    /// Return HTTP 200 with an empty `chain` on quiesce/resume ack.
+    EmptyAckChain,
     /// Return HTTP 200 with an invalid empty run chain entry in `stream-open`.
     EmptyRunChain,
 }
@@ -486,7 +489,10 @@ async fn handle_mock_kernel_connection(
                 _ => st.seq.max(1),
             };
             let ack = QuiesceAck {
-                chain: format!("ruhe/{}/{}", req.factory, req.stream),
+                chain: match &active_fault {
+                    Some(FaultMode::EmptyAckChain) => String::new(),
+                    _ => format!("ruhe/{}/{}", req.factory, req.stream),
+                },
                 chain_seq,
             };
             ("200 OK", serde_json::to_vec(&ack).unwrap())
@@ -522,10 +528,13 @@ async fn handle_mock_kernel_connection(
             }
             let chain_seq = match &active_fault {
                 Some(FaultMode::ZeroChainSeqAck) => 0,
-                _ => st.seq.max(1),
+                _ => st.seq,
             };
             let ack = QuiesceAck {
-                chain: format!("ruhe/{}/{}", req.factory, req.stream),
+                chain: match &active_fault {
+                    Some(FaultMode::EmptyAckChain) => String::new(),
+                    _ => format!("ruhe/{}/{}", req.factory, req.stream),
+                },
                 chain_seq,
             };
             ("200 OK", serde_json::to_vec(&ack).unwrap())
@@ -752,13 +761,13 @@ async fn draining_quiesces_refuses_begin_and_active_resumes_from_all_states() {
     let reconciler =
         QuiesceReconciler::new(cfg, source.clone(), kernel.client(Duration::from_secs(2)));
 
-    // Initially active: Begin succeeds.
+    // Initially active (cold un-quiesced Stream): idempotent resume returns chain_seq == 0; Begin succeeds.
     source.set("harbor", Lifecycle::Active, true);
     let pass = reconciler.reconcile_all().await.unwrap();
     assert!(!pass.needs_retry);
     assert!(matches!(
         pass.outcomes.as_slice(),
-        [QuiesceStreamOutcome::Resumed { ack, .. }] if ack.chain_seq >= 1 && !ack.chain.is_empty()
+        [QuiesceStreamOutcome::Resumed { ack, .. }] if ack.chain_seq == 0 && !ack.chain.is_empty()
     ));
     let (status, begin_ok) = kernel.call_begin("alder-fac", "harbor").await;
     assert_eq!(status, 200);
@@ -780,10 +789,14 @@ async fn draining_quiesces_refuses_begin_and_active_resumes_from_all_states() {
     assert!(!begin_refused.admitted);
     assert_eq!(begin_refused.runs, 1);
 
-    // 4a. Merge `active` directly from `draining` -> lifts quiesce, `Begin` succeeds again.
+    // 4a. Merge `active` directly from `draining` -> lifts quiesce (chain_seq >= 1), `Begin` succeeds again.
     source.set("harbor", Lifecycle::Active, true);
     let pass = reconciler.reconcile_all().await.unwrap();
     assert!(!pass.needs_retry);
+    assert!(matches!(
+        pass.outcomes.as_slice(),
+        [QuiesceStreamOutcome::Resumed { ack, .. }] if ack.chain_seq >= 1 && !ack.chain.is_empty()
+    ));
     assert!(!kernel.stream_state("alder-fac", "harbor").quiesced);
     let (status, begin_resumed) = kernel.call_begin("alder-fac", "harbor").await;
     assert_eq!(status, 200);
@@ -1580,10 +1593,52 @@ async fn activity_gate_catches_malformed_status_and_http_client_rejects_bad_ack_
     assert_eq!(rep.findings.len(), 1);
     assert_eq!(rep.findings[0].code, FINDING_UNREACHABLE);
 
-    // HTTP client rejects zero `chain_seq` and `403 stream-quiesce-denied` / `stream-resume-denied`.
+    // Cold un-quiesced Stream naturally returns `chain_seq == 0` on idempotent `stream_resume`
+    // (real nexus_v2 no-op on empty Stream journal chain).
     let kernel = MockKernelServer::start().await;
     let client = kernel.client(Duration::from_secs(2));
+    let cold_resume = client
+        .stream_resume("alder-fac", "cold")
+        .await
+        .expect("idempotent stream_resume on an un-quiesced Stream may return chain_seq == 0");
+    assert_eq!(cold_resume.chain_seq, 0);
+
+    // Reconciler fails closed if a previously quiesced Stream receives `chain_seq == 0` on resume.
+    let source = FakeStreamSource::default();
+    source.set("harbor", Lifecycle::Draining, true);
+    let reconciler = QuiesceReconciler::new(
+        make_quiesce_config("alder-inst", "alder-fac", "ws.alder.example", &kernel),
+        source.clone(),
+        kernel.client(Duration::from_secs(2)),
+    );
+    let drain_pass = reconciler.reconcile_all().await.unwrap();
+    assert_eq!(drain_pass.outcomes.len(), 1);
+    assert!(drain_pass.errors.is_empty());
+    source.set("harbor", Lifecycle::Active, true);
     kernel.set_fault(FaultMode::ZeroChainSeqAck);
+    let corrupted_resume_pass = reconciler.reconcile_all().await.unwrap();
+    assert_eq!(
+        corrupted_resume_pass.errors.len(),
+        1,
+        "lifting confirmed quiesce with chain_seq == 0 must fail closed"
+    );
+    assert_eq!(
+        corrupted_resume_pass.errors[0].1.code(),
+        "quiesce-kernel-malformed-response"
+    );
+
+    // HTTP client rejects zero `chain_seq` on quiesce (writes a journal entry), rejects empty
+    // `chain` on both quiesce & resume, and maps `403 stream-quiesce-denied` / `stream-resume-denied`.
+    assert_eq!(
+        client
+            .stream_quiesce("alder-fac", "harbor")
+            .await
+            .unwrap_err()
+            .code(),
+        "quiesce-kernel-malformed-response"
+    );
+
+    kernel.set_fault(FaultMode::EmptyAckChain);
     assert_eq!(
         client
             .stream_quiesce("alder-fac", "harbor")

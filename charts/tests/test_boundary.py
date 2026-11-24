@@ -662,6 +662,7 @@ def audit_boundary_manifests(
         ns_labels = ns_obj.get("metadata", {}).get("labels", {})
         expected_ns_labels = {
             f"{prefix}/stream": name,
+            f"{prefix}/installation": inst["name"],
             f"{prefix}/lifecycle": lifecycle,
             f"{prefix}/pool": stream["pool"],
             f"{prefix}/runtime": stream["runtime"],
@@ -1679,6 +1680,28 @@ class BoundaryAndVClusterValuesTests(unittest.TestCase):
                 BOUNDARY_CHART,
                 (i_unpinned_cd, base_stream),
                 "coredns image ref",
+            )
+        )
+
+        i_missing_inst_name = copy.deepcopy(base_inst)
+        i_missing_inst_name["installation"]["name"] = ""
+        cases.append(
+            (
+                "missing_installation_name",
+                BOUNDARY_CHART,
+                (i_missing_inst_name, base_stream),
+                "installation.name is required",
+            )
+        )
+
+        i_invalid_inst_name = copy.deepcopy(base_inst)
+        i_invalid_inst_name["installation"]["name"] = "Invalid_Inst!"
+        cases.append(
+            (
+                "invalid_installation_name",
+                BOUNDARY_CHART,
+                (i_invalid_inst_name, base_stream),
+                "installation.name must be a valid RFC 1123 DNS label",
             )
         )
 
