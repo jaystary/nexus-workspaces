@@ -68,23 +68,10 @@
 {{- if and (not (hasPrefix "https://" $regRaw)) (not (hasPrefix "oci://" $regRaw)) -}}
 {{- fail (printf "installation.registry.url must start with https:// or oci://, got %q" $regRaw) -}}
 {{- end -}}
-{{- /* Prefer explicit installation.rings[ring].images.snapshot when declared; otherwise mirror-align with rings[ring].images.vcluster. */ -}}
-{{- /* shortcut: fallback derives mirror prefix from rings[ring].images.vcluster until SPEC.md §4.2 and installation.schema.json add optional rings[ring].images.snapshot. */ -}}
-{{- $pinnedPythonPin := "3.14.10-alpine3.24@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67" -}}
-{{- $snapshotImage := index $ring.images "snapshot" | default "" -}}
-{{- if not (empty $snapshotImage) -}}
+{{- /* The runner image comes only from the installation (SPEC.md section 4.2, rings[ring].images.snapshot). */ -}}
+{{- $snapshotImage := required (printf "installation.rings[%s].images.snapshot is required for an access: admin Stream" $ringKey) (index $ring.images "snapshot") -}}
 {{- if not (regexMatch "@sha256:[0-9a-f]{64}$" (toString $snapshotImage)) -}}
 {{- fail (printf "snapshot image ref %q must include an immutable @sha256:<64-hex> digest" $snapshotImage) -}}
-{{- end -}}
-{{- else -}}
-{{- $vcRepo := regexReplaceAll ":[^:/]+@sha256:[0-9a-f]{64}$" (toString $vclusterImage) "" -}}
-{{- if regexMatch "/loft-sh/vcluster-oss$" $vcRepo -}}
-{{- $mirrorPrefix := regexReplaceAll "/loft-sh/vcluster-oss$" $vcRepo "" -}}
-{{- $snapshotImage = printf "%s/library/python:%s" $mirrorPrefix $pinnedPythonPin -}}
-{{- else -}}
-{{- $mirrorPrefix := regexReplaceAll "/[^/]+$" $vcRepo "" -}}
-{{- $snapshotImage = printf "%s/python:%s" $mirrorPrefix $pinnedPythonPin -}}
-{{- end -}}
 {{- end -}}
 {{- $cpNodeSelector := required "installation.pools.controlPlane.nodeSelector is required" $inst.pools.controlPlane.nodeSelector -}}
 {{- $runnerScript := `

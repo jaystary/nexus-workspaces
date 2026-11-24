@@ -130,17 +130,8 @@ def expected_cron_schedule_and_gate(every_hours: int) -> tuple[str, str]:
     return "0 * * * *", "true"
 
 
-def expected_snapshot_image(inst: dict[str, Any], stream: dict[str, Any], python_pin: str) -> str:
-    ring = inst["rings"][str(stream["ring"])]
-    explicit = ring["images"].get("snapshot")
-    if explicit:
-        return str(explicit)
-    vc_repo = re.sub(r":[^:/]+@sha256:[0-9a-f]{64}$", "", str(ring["images"]["vcluster"]))
-    if vc_repo.endswith("/loft-sh/vcluster-oss"):
-        mirror_prefix = vc_repo[: -len("/loft-sh/vcluster-oss")]
-        return f"{mirror_prefix}/library/python:{python_pin}"
-    mirror_prefix = vc_repo.rsplit("/", 1)[0]
-    return f"{mirror_prefix}/python:{python_pin}"
+def expected_snapshot_image(inst: dict[str, Any], stream: dict[str, Any]) -> str:
+    return str(inst["rings"][str(stream["ring"])]["images"]["snapshot"])
 
 
 def _audit_role_rules(
@@ -308,7 +299,6 @@ def audit_snapshot_manifests(
     inst: dict[str, Any],
     stream: dict[str, Any],
     compliance: dict[str, Any],
-    python_pin: str,
 ) -> list[str]:
     """Audits all snapshot objects in rendered charts/boundary manifests (W4, W6, W7, W17, W23, W32, W39, U16)."""
     violations: list[str] = []
@@ -396,7 +386,7 @@ def audit_snapshot_manifests(
             if ann.get("argocd.argoproj.io/sync-wave") != "-1":
                 violations.append(f"PRESYNC_RBAC_WAVE {hook_kind}/{presync_name}: expected sync-wave '-1'")
 
-    exp_img = expected_snapshot_image(inst, stream, python_pin)
+    exp_img = expected_snapshot_image(inst, stream)
     exp_sched, exp_gate = expected_cron_schedule_and_gate(int(inst["snapshots"]["everyHours"]))
 
     # 3. Scheduled CronJob.
@@ -530,7 +520,7 @@ class AdminSnapshotTests(unittest.TestCase):
                 stream = stream_doc["stream"]
                 with self.subTest(fixture=label, stream=stream["name"], access=stream["access"], lc=stream["lifecycle"]):
                     _, docs = render_boundary([inst_p, sp], f"vc-{stream['name']}")
-                    violations = audit_snapshot_manifests(docs, inst, stream, self.compliance, self.python_pin)
+                    violations = audit_snapshot_manifests(docs, inst, stream, self.compliance)
                     self.assertEqual(violations, [], f"snapshot violations: {violations}")
                     if stream["access"] == "admin" and stream["lifecycle"] != "detached":
                         admin_rendered += 1
@@ -547,7 +537,7 @@ class AdminSnapshotTests(unittest.TestCase):
                     s_copy = copy.deepcopy(base_admin_stream)
                     s_copy["stream"]["lifecycle"] = synth_lc
                     _, docs = self._render_from_dicts(inst_doc, s_copy)
-                    violations = audit_snapshot_manifests(docs, inst, s_copy["stream"], self.compliance, self.python_pin)
+                    violations = audit_snapshot_manifests(docs, inst, s_copy["stream"], self.compliance)
                     self.assertEqual(violations, [], f"synthesized {synth_lc} violations: {violations}")
                     synth_ns = f"stream-{s_copy['stream']['name']}"
                     snap_docs = [
@@ -561,42 +551,45 @@ class AdminSnapshotTests(unittest.TestCase):
         self.assertGreaterEqual(admin_rendered, 4)
         self.assertGreaterEqual(non_admin_or_detached, 6)
 
-    def test_mirror_image_alignment_and_explicit_ring_snapshot_image_override(self) -> None:
-        nw_inst_p = FIXTURES_DIR / "nordwerk" / "installation.yaml"
-        nw_stream_p = FIXTURES_DIR / "nordwerk" / "streams" / "versand.yaml"
-        sl_inst_p = FIXTURES_DIR / "suedlicht" / "installation.yaml"
-        sl_stream_p = FIXTURES_DIR / "suedlicht" / "streams" / "beacon-lab.yaml"
+    def test_runner_image_comes_only_from_ring_snapshot_image(self) -> None:
+        """SPEC.md section 4.2: rings[ring].images.snapshot is the sole source of the runner image."""
+        template = (BOUNDARY_CHART / "templates" / "snapshots.yaml").read_text(encoding="utf-8")
+        self.assertNotRegex(template, r"sha256:[0-9a-f]{64}", "snapshots.yaml must not carry a literal image digest")
+        self.assertNotIn("python:", template)
 
-        # Two-segment mirror prefix matches nordwerk's `/mirror/library/...` layout.
-        _, nw_docs = render_boundary([nw_inst_p, nw_stream_p], "vc-versand")
-        nw_cj = next(d for d in nw_docs if d["kind"] == "CronJob")
-        self.assertEqual(
-            nw_cj["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0]["image"],
-            f"registry.nordwerk.example.org/mirror/library/python:{self.python_pin}",
-        )
-
-        # Flat mirror layout matches suedlicht's `/library/...` layout without doubling `/library/library`.
-        _, sl_docs = render_boundary([sl_inst_p, sl_stream_p], "vc-beacon-lab")
-        sl_cj = next(d for d in sl_docs if d["kind"] == "CronJob")
-        self.assertEqual(
-            sl_cj["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0]["image"],
-            f"mirror.suedlicht.example.net/library/python:{self.python_pin}",
-        )
-
-        # Explicit rings[ring].images.snapshot takes precedence when supplied.
-        nw_inst = yaml.safe_load(nw_inst_p.read_text(encoding="utf-8"))
-        nw_stream = yaml.safe_load(nw_stream_p.read_text(encoding="utf-8"))
+        nw_inst = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "installation.yaml").read_text(encoding="utf-8"))
+        nw_stream = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "streams" / "versand.yaml").read_text(encoding="utf-8"))
+        ring_key = str(nw_stream["stream"]["ring"])
         custom_img = f"registry.nordwerk.example.org/custom/python:{self.python_pin}"
-        nw_inst["installation"]["rings"]["0"]["images"]["snapshot"] = custom_img
+        nw_inst["installation"]["rings"][ring_key]["images"]["snapshot"] = custom_img
         _, custom_docs = self._render_from_dicts(nw_inst, nw_stream)
-        self.assertEqual(
-            audit_snapshot_manifests(custom_docs, nw_inst["installation"], nw_stream["stream"], self.compliance, self.python_pin),
-            [],
-        )
+        self.assertEqual(audit_snapshot_manifests(custom_docs, nw_inst["installation"], nw_stream["stream"], self.compliance), [])
         for kind in ("CronJob", "Job"):
             obj = next(d for d in custom_docs if d["kind"] == kind)
             spec = obj["spec"]["jobTemplate"]["spec"]["template"]["spec"] if kind == "CronJob" else obj["spec"]["template"]["spec"]
             self.assertEqual(spec["containers"][0]["image"], custom_img)
+
+        def render_err(inst_doc: dict[str, Any], stream_doc: dict[str, Any]) -> str:
+            with self.assertRaises(AssertionError) as ctx:
+                self._render_from_dicts(inst_doc, stream_doc)
+            return str(ctx.exception)
+
+        with self.subTest(fault="admin Stream on a ring without images.snapshot"):
+            missing = copy.deepcopy(nw_inst)
+            del missing["installation"]["rings"][ring_key]["images"]["snapshot"]
+            self.assertIn(f"installation.rings[{ring_key}].images.snapshot is required", render_err(missing, nw_stream))
+        with self.subTest(fault="tag-only images.snapshot"):
+            tagged = copy.deepcopy(nw_inst)
+            tagged["installation"]["rings"][ring_key]["images"]["snapshot"] = "registry.nordwerk.example.org/custom/python:3.14"
+            self.assertIn("must include an immutable @sha256", render_err(tagged, nw_stream))
+        with self.subTest(case="gitops Stream needs no images.snapshot"):
+            gitops = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "streams" / "lagerplanung.yaml").read_text(encoding="utf-8"))
+            self.assertEqual(gitops["stream"]["access"], "gitops")
+            missing = copy.deepcopy(nw_inst)
+            for ring in missing["installation"]["rings"].values():
+                ring["images"].pop("snapshot", None)
+            _, docs = self._render_from_dicts(missing, gitops)
+            self.assertFalse(any(d.get("kind") in ("CronJob", "Job") for d in docs))
 
     def test_control_plane_quota_headroom_across_all_sizes_for_4_pods(self) -> None:
         """Verifies SPEC.md §5.1 / W23: CP + CoreDNS + CronJob + PreSync effective limits fit every size with headroom."""
@@ -655,7 +648,7 @@ class AdminSnapshotTests(unittest.TestCase):
         stream_doc["stream"]["name"] = "a" + "b123456789" * 3 + "cd35"  # exactly 35 chars
         self.assertEqual(len(stream_doc["stream"]["name"]), 35)
         _, docs = self._render_from_dicts(inst_doc, stream_doc)
-        violations = audit_snapshot_manifests(docs, inst_doc["installation"], stream_doc["stream"], self.compliance, self.python_pin)
+        violations = audit_snapshot_manifests(docs, inst_doc["installation"], stream_doc["stream"], self.compliance)
         self.assertEqual(violations, [])
 
     def test_helm_lint_passes_with_admin_stream_values(self) -> None:
@@ -790,33 +783,33 @@ class AdminSnapshotTests(unittest.TestCase):
 
         _, admin_docs = render_boundary([nw_inst_p, admin_p], "vc-versand")
         _, gitops_docs = render_boundary([nw_inst_p, gitops_p], "vc-lagerplanung")
-        self.assertEqual(audit_snapshot_manifests(admin_docs, nw_inst, admin_stream, self.compliance, self.python_pin), [])
-        self.assertEqual(audit_snapshot_manifests(gitops_docs, nw_inst, gitops_stream, self.compliance, self.python_pin), [])
+        self.assertEqual(audit_snapshot_manifests(admin_docs, nw_inst, admin_stream, self.compliance), [])
+        self.assertEqual(audit_snapshot_manifests(gitops_docs, nw_inst, gitops_stream, self.compliance), [])
 
         with self.subTest(fault="render snapshot CronJob for gitops Stream"):
             mutated = copy.deepcopy(gitops_docs)
             mutated.append(copy.deepcopy(next(d for d in admin_docs if d["kind"] == "CronJob")))
-            v = audit_snapshot_manifests(mutated, nw_inst, gitops_stream, self.compliance, self.python_pin)
+            v = audit_snapshot_manifests(mutated, nw_inst, gitops_stream, self.compliance)
             self.assertTrue(any("SNAP_UNEXPECTED_FOR_NON_ADMIN" in m for m in v), v)
 
         with self.subTest(fault="render snapshot Job for detached admin Stream"):
             detached_stream = copy.deepcopy(admin_stream)
             detached_stream["lifecycle"] = "detached"
-            v = audit_snapshot_manifests(admin_docs, nw_inst, detached_stream, self.compliance, self.python_pin)
+            v = audit_snapshot_manifests(admin_docs, nw_inst, detached_stream, self.compliance)
             self.assertTrue(any("SNAP_UNEXPECTED_FOR_NON_ADMIN" in m for m in v), v)
 
         with self.subTest(fault="omit PreSync hook annotation on Job"):
             mutated = copy.deepcopy(admin_docs)
             job = next(d for d in mutated if d["kind"] == "Job")
             del job["metadata"]["annotations"]["argocd.argoproj.io/hook"]
-            v = audit_snapshot_manifests(mutated, nw_inst, admin_stream, self.compliance, self.python_pin)
+            v = audit_snapshot_manifests(mutated, nw_inst, admin_stream, self.compliance)
             self.assertTrue(any("PRESYNC_HOOK_ANNOTATION" in m for m in v), v)
 
         with self.subTest(fault="omit PreSync wave -1 annotation on hook ServiceAccount (B1 regression)"):
             mutated = copy.deepcopy(admin_docs)
             sa = next(d for d in mutated if d["kind"] == "ServiceAccount" and d["metadata"]["name"] == "vc-versand-presync-snapshot")
             del sa["metadata"]["annotations"]["argocd.argoproj.io/sync-wave"]
-            v = audit_snapshot_manifests(mutated, nw_inst, admin_stream, self.compliance, self.python_pin)
+            v = audit_snapshot_manifests(mutated, nw_inst, admin_stream, self.compliance)
             self.assertTrue(any("PRESYNC_RBAC_WAVE" in m for m in v), v)
 
         with self.subTest(fault="grant update on statefulsets (W6 violation)"):
@@ -824,14 +817,14 @@ class AdminSnapshotTests(unittest.TestCase):
             role = next(d for d in mutated if d["kind"] == "Role" and d["metadata"]["name"] == "vc-versand-snapshot")
             sts_rule = next(r for r in role["rules"] if "statefulsets" in r["resources"])
             sts_rule["verbs"].append("update")
-            v = audit_snapshot_manifests(mutated, nw_inst, admin_stream, self.compliance, self.python_pin)
+            v = audit_snapshot_manifests(mutated, nw_inst, admin_stream, self.compliance)
             self.assertTrue(any("W6_RBAC_MUTATE_STATEFULSET" in m for m in v), v)
 
         with self.subTest(fault="grant get on secrets in PreSync Role"):
             mutated = copy.deepcopy(admin_docs)
             role = next(d for d in mutated if d["kind"] == "Role" and d["metadata"]["name"] == "vc-versand-presync-snapshot")
             role["rules"].append({"apiGroups": [""], "resources": ["secrets"], "verbs": ["get"]})
-            v = audit_snapshot_manifests(mutated, nw_inst, admin_stream, self.compliance, self.python_pin)
+            v = audit_snapshot_manifests(mutated, nw_inst, admin_stream, self.compliance)
             self.assertTrue(any("RBAC_FORBIDDEN_RESOURCE" in m for m in v), v)
 
         with self.subTest(fault="disguised snapshot or PreSync Role named workspace-controller cannot evade audit"):
@@ -848,7 +841,7 @@ class AdminSnapshotTests(unittest.TestCase):
                     "rules": [{"apiGroups": [""], "resources": ["secrets"], "verbs": ["get"]}],
                 }
                 mutated.append(fake_role)
-                v = audit_snapshot_manifests(mutated, nw_inst, gitops_stream, self.compliance, self.python_pin)
+                v = audit_snapshot_manifests(mutated, nw_inst, gitops_stream, self.compliance)
                 self.assertTrue(
                     any("SNAP_UNEXPECTED_FOR_NON_ADMIN" in m for m in v),
                     f"{label_mode} disguised Role should be flagged: {v}",
@@ -859,7 +852,7 @@ class AdminSnapshotTests(unittest.TestCase):
                 next(d for d in dup_ctrl if d["kind"] == "Role" and d["metadata"]["name"] == "workspace-controller")
             )
             dup_ctrl.append(ctrl_role)
-            v_dup = audit_snapshot_manifests(dup_ctrl, nw_inst, gitops_stream, self.compliance, self.python_pin)
+            v_dup = audit_snapshot_manifests(dup_ctrl, nw_inst, gitops_stream, self.compliance)
             self.assertTrue(any("SNAP_DUPLICATE_CTRL_ROLE" in m for m in v_dup), v_dup)
 
         with self.subTest(fault="remove resourceNames scope from pods/exec"):
@@ -867,7 +860,7 @@ class AdminSnapshotTests(unittest.TestCase):
             role = next(d for d in mutated if d["kind"] == "Role" and d["metadata"]["name"] == "vc-versand-snapshot")
             exec_rule = next(r for r in role["rules"] if "pods/exec" in r["resources"])
             del exec_rule["resourceNames"]
-            v = audit_snapshot_manifests(mutated, nw_inst, admin_stream, self.compliance, self.python_pin)
+            v = audit_snapshot_manifests(mutated, nw_inst, admin_stream, self.compliance)
             self.assertTrue(any("RBAC_UNSCOPED_PODS" in m for m in v), v)
 
         with self.subTest(fault="remove resourceNames scope from persistentvolumeclaims"):
@@ -875,42 +868,42 @@ class AdminSnapshotTests(unittest.TestCase):
             role = next(d for d in mutated if d["kind"] == "Role" and d["metadata"]["name"] == "vc-versand-snapshot")
             pvc_rule = next(r for r in role["rules"] if "persistentvolumeclaims" in r["resources"])
             del pvc_rule["resourceNames"]
-            v = audit_snapshot_manifests(mutated, nw_inst, admin_stream, self.compliance, self.python_pin)
+            v = audit_snapshot_manifests(mutated, nw_inst, admin_stream, self.compliance)
             self.assertTrue(any("RBAC_UNSCOPED_PVC" in m for m in v), v)
 
         with self.subTest(fault="omit workspace-control-plane priorityClassName"):
             mutated = copy.deepcopy(admin_docs)
             cj = next(d for d in mutated if d["kind"] == "CronJob")
             cj["spec"]["jobTemplate"]["spec"]["template"]["spec"]["priorityClassName"] = "workspace-workload"
-            v = audit_snapshot_manifests(mutated, nw_inst, admin_stream, self.compliance, self.python_pin)
+            v = audit_snapshot_manifests(mutated, nw_inst, admin_stream, self.compliance)
             self.assertTrue(any("A3_PRIORITY_CLASS" in m for m in v), v)
 
         with self.subTest(fault="inject vcluster.loft.sh/managed-by marker label on snapshot pod (U3/W17)"):
             mutated = copy.deepcopy(admin_docs)
             job = next(d for d in mutated if d["kind"] == "Job")
             job["spec"]["template"]["metadata"]["labels"]["vcluster.loft.sh/managed-by"] = "vc-versand"
-            v = audit_snapshot_manifests(mutated, nw_inst, admin_stream, self.compliance, self.python_pin)
+            v = audit_snapshot_manifests(mutated, nw_inst, admin_stream, self.compliance)
             self.assertTrue(any("U3_W17_MARKER_LABEL" in m for m in v), v)
 
         with self.subTest(fault="set concurrencyPolicy Allow on CronJob"):
             mutated = copy.deepcopy(admin_docs)
             cj = next(d for d in mutated if d["kind"] == "CronJob")
             cj["spec"]["concurrencyPolicy"] = "Allow"
-            v = audit_snapshot_manifests(mutated, nw_inst, admin_stream, self.compliance, self.python_pin)
+            v = audit_snapshot_manifests(mutated, nw_inst, admin_stream, self.compliance)
             self.assertTrue(any("CRONJOB_CONCURRENCY" in m for m in v), v)
 
         with self.subTest(fault="weaken restricted PSS readOnlyRootFilesystem"):
             mutated = copy.deepcopy(admin_docs)
             job = next(d for d in mutated if d["kind"] == "Job")
             job["spec"]["template"]["spec"]["containers"][0]["securityContext"]["readOnlyRootFilesystem"] = False
-            v = audit_snapshot_manifests(mutated, nw_inst, admin_stream, self.compliance, self.python_pin)
+            v = audit_snapshot_manifests(mutated, nw_inst, admin_stream, self.compliance)
             self.assertTrue(any("U7_RO_ROOTFS" in m for m in v), v)
 
         with self.subTest(fault="unpinned container image digest"):
             mutated = copy.deepcopy(admin_docs)
             cj = next(d for d in mutated if d["kind"] == "CronJob")
             cj["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0]["image"] = "registry.nordwerk.example.org/mirror/library/python:3.14-alpine"
-            v = audit_snapshot_manifests(mutated, nw_inst, admin_stream, self.compliance, self.python_pin)
+            v = audit_snapshot_manifests(mutated, nw_inst, admin_stream, self.compliance)
             self.assertTrue(any("W32_SNAP_UNPINNED" in m for m in v), v)
 
     def test_dry_run_drill_and_edge_case_runner_scenarios(self) -> None:

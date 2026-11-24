@@ -93,6 +93,21 @@ defaultRing:
         upstream EOL alpine:3.20; mirror.gcr.io matches upstream chart default registry with identical
         OCI index digest on docker.io/library/alpine:3.24.4; disable and omit if U7 finds a restricted
         Pod Security conflict).
+    snapshot:
+      registry: "docker.io"
+      repository: "library/python"
+      tag: "3.14.10-alpine3.24"
+      digest: "sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67"
+      ref: "docker.io/library/python:3.14.10-alpine3.24@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67"
+      depsKey: "docker.io/library/python"
+      platforms:
+        - "linux/amd64"
+        - "linux/arm64"
+      required: false
+      role: >-
+        Runner image of the snapshot CronJob and the Argo CD PreSync Job (rings[ring].images.snapshot,
+        SPEC.md section 4.2); required by the boundary chart for every ring that carries an awake or
+        sleeping access: admin Stream.
 
 vclusterValuesDefaults:
   telemetry:

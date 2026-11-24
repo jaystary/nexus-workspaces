@@ -1220,6 +1220,22 @@ fn w31_cross_installation_and_consistency_refusal_fixtures_and_determinism() {
     );
     assert_refused(&pr.run(), "ring-registry-host-mismatch", "W31");
 
+    let pr_snap = PrFixture::from_vocab("nordwerk");
+    pr_snap.replace_in_head(
+        "installation.yaml",
+        "snapshot: registry.nordwerk.example.org/mirror/library/python:",
+        "snapshot: docker.io/library/python:",
+    );
+    assert_refused(&pr_snap.run(), "ring-registry-host-mismatch", "W31");
+
+    let pr_snap_tag = PrFixture::from_vocab("nordwerk");
+    pr_snap_tag.replace_in_head(
+        "installation.yaml",
+        "python:3.14.10-alpine3.24@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67",
+        "python:3.14.10-alpine3.24",
+    );
+    assert_refused(&pr_snap_tag.run(), "schema-invalid-format", "W40");
+
     let pr_prefix = PrFixture::from_vocab("suedlicht");
     pr_prefix.replace_in_head(
         "installation.yaml",
