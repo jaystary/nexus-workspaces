@@ -107,6 +107,7 @@ A Stream switches by changing `usesKernel` in its declaration. Turning the kerne
 | [`controller/`](controller) | the controller and the model of the declarations, in Rust |
 | [`schemas/`](schemas) | JSON Schemas of the declarations and of the contracts with the shared services |
 | [`deploy/throwaway-host`](deploy/throwaway-host) | the base stack for a development host |
+| [`deploy/throwaway-snapshots`](deploy/throwaway-snapshots) | a snapshot-capable CSI add-on for that host, for the snapshot drill |
 | [`harness/`](harness) | probes and end-to-end suites that run against a real cluster |
 | [`docs/`](docs) | walkthrough, host prerequisites, runbooks |
 | [`SPEC.md`](SPEC.md) | the full specification |
