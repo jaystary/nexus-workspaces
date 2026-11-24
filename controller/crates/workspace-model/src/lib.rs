@@ -6,6 +6,13 @@
 //! dependencies so declaration parsing and validation remain deterministic and offline-testable.
 
 #![forbid(unsafe_code)]
+// shortcut: crate-wide `unexpected_cfgs` allow because rustc rejects item-level `#[allow]` on a
+// `#[cfg(kani)]` item itself and `Cargo.toml` is frozen; replace with `[lints.rust] check-cfg = ['cfg(kani)']`
+// in `controller/Cargo.toml` once Cargo manifest edits are in scope.
+#![allow(
+    unexpected_cfgs,
+    reason = "Kani verification harnesses are gated behind #[cfg(kani)] without editing Cargo.toml"
+)]
 
 pub mod config;
 pub mod declarations;
@@ -15,6 +22,9 @@ pub mod quantities;
 pub mod strict_yaml;
 pub mod u18;
 pub mod validate;
+
+#[cfg(kani)]
+mod kani_proofs;
 
 /// Schema version shared by workspace layer declarations (`SPEC.md` section 4.1).
 pub const WORKSPACE_SCHEMA_VERSION: &str = "workspaces/v1";
