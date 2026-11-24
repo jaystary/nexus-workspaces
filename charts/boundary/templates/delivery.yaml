@@ -43,6 +43,7 @@ metadata:
     {{- include "boundary.commonLabels" . | nindent 4 }}
 spec:
   description: {{ printf "Per-Stream delivery project scoped exclusively to virtual cluster %s." $release | quote }}
+  # Explicitly pins Application sources to the delivery control-plane namespace (matching host AppProject).
   sourceNamespaces:
     - {{ $deliveryNs | quote }}
   {{- if gt (len $sourceRepos) 0 }}
@@ -57,14 +58,16 @@ spec:
     - server: {{ $serverUrl | quote }}
       namespace: "*"
   # Scoped strictly to the Stream's own virtual cluster destination above (zero host-cluster destinations);
-  # allows gitops root Applications to manage virtual Namespaces, CRDs, and RBAC per SPEC.md section 4.5.
+  # allows root Applications to manage virtual Namespaces, CRDs, and workload RBAC per SPEC.md section 4.5.
+  # Protection of the controller-owned workspace-members ClusterRole/ClusterRoleBinding inside the virtual
+  # cluster is enforced by WS7 (Argo CD AppProject resource lists cannot filter by object name).
   clusterResourceWhitelist:
     - group: "*"
       kind: "*"
 {{- if and $hasDelivery (or (eq $lifecycle "active") (eq $lifecycle "draining")) }}
 ---
-# Non-cascading root Application: intentionally carries ZERO finalizers (W37, U17) so pruning this
-# Application on sleeping/detached leaves all objects inside the virtual cluster intact.
+# Non-cascading root Application: carries ZERO finalizers and automated.prune: false (W37, U17) so neither
+# pruning this Application on sleeping/detached nor automated sync deletes objects or PVCs inside the virtual cluster.
 apiVersion: argoproj.io/v1alpha1
 kind: Application
 metadata:
@@ -83,7 +86,7 @@ spec:
     namespace: default
   syncPolicy:
     automated:
-      prune: true
+      prune: false
       selfHeal: true
 {{- end }}
 {{- end }}

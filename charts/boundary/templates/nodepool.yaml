@@ -27,7 +27,19 @@
   {{- end -}}
   {{- $defaultNodeClass := required "installation.pools.own.nodeClass is required" $inst.pools.own.nodeClass -}}
   {{- $sandboxedNodeClass := required "installation.pools.own.sandboxedNodeClass is required" $inst.pools.own.sandboxedNodeClass -}}
-  {{- $nodeClass := ternary $sandboxedNodeClass $defaultNodeClass (eq $runtime "sandboxed") -}}
+  {{- $isSandboxed := eq $runtime "sandboxed" -}}
+  {{- $nodeClass := ternary $sandboxedNodeClass $defaultNodeClass $isSandboxed -}}
+  {{- $sandboxedRuntime := "" -}}
+  {{- if $isSandboxed -}}
+    {{- $sandboxedRuntime = required "installation.runtimes.sandboxed is required" $inst.runtimes.sandboxed -}}
+  {{- end -}}
+  {{- /* Karpenter limits cap total node capacity (not pod requests). Use 2x workloads with a 4 CPU / 8Gi default floor
+         and a 96 CPU / 192Gi bare-metal floor for sandboxed pools (Vorschlag; shortcut: replace with explicit
+         installation.pools.own.limits / sandboxedRequirements once U15 measures exact metal instance types). */ -}}
+  {{- $cpuFloorMilli := ternary 96000 4000 $isSandboxed -}}
+  {{- $memFloorBytes := ternary 206158430208 8589934592 $isSandboxed -}}
+  {{- $cpuLimit := include "boundary.scaleCpuWithFloor" (dict "qty" $size.workloads.cpu "mult" 2 "floorMilli" $cpuFloorMilli) -}}
+  {{- $memLimit := include "boundary.scaleByteWithFloor" (dict "qty" $size.workloads.memory "mult" 2 "floorBytes" $memFloorBytes) -}}
   {{- if ne $lifecycle "detached" }}
 apiVersion: karpenter.sh/v1
 kind: NodePool
@@ -37,16 +49,20 @@ metadata:
     {{- include "boundary.commonLabels" . | nindent 4 }}
     {{ $prefix }}/installation: {{ $instName | quote }}
 spec:
-  # Bounded from sizes[stream.size].workloads (Vorschlag).
+  # Capacity ceiling derived from 2x sizes[stream.size].workloads with kubelet/binpacking (default) or bare-metal (sandboxed) floor (Vorschlag).
   limits:
-    cpu: {{ $size.workloads.cpu | toString | quote }}
-    memory: {{ $size.workloads.memory | toString | quote }}
+    cpu: {{ $cpuLimit | quote }}
+    memory: {{ $memLimit | quote }}
   template:
     metadata:
       labels:
         {{ $prefix }}/pool: {{ $name | quote }}
         {{ $prefix }}/stream: {{ $name | quote }}
         {{ $prefix }}/installation: {{ $instName | quote }}
+        {{- if $isSandboxed }}
+        # Matches the sandboxed RuntimeClass scheduling.nodeSelector (shortcut: promote to installation.pools.own.sandboxedNodeLabels once U15 fixes node labels).
+        {{ $prefix }}/runtime: {{ $sandboxedRuntime | quote }}
+        {{- end }}
     spec:
       nodeClassRef:
         group: karpenter.k8s.aws
@@ -61,6 +77,11 @@ spec:
           operator: In
           values:
             - linux
+        # Architecture pinned to amd64 starting default (Vorschlag).
+        - key: kubernetes.io/arch
+          operator: In
+          values:
+            - amd64
         # On-demand capacity starting default (Vorschlag).
         - key: karpenter.sh/capacity-type
           operator: In

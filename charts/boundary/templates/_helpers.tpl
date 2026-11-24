@@ -57,8 +57,80 @@ app.kubernetes.io/managed-by: {{ .Release.Service | quote }}
 
 {{- define "boundary.spiffeId" -}}
 {{- $name := required "stream.name is required" .Values.stream.name -}}
-{{- $trustDomain := required "installation.core.trustDomain is required" .Values.installation.core.trustDomain -}}
+{{- $trustDomain := toString (required "installation.core.trustDomain is required" .Values.installation.core.trustDomain) -}}
+{{- if not (regexMatch "^[a-z0-9](?:[a-z0-9._-]{0,253}[a-z0-9])?$" $trustDomain) -}}
+{{- fail (printf "invalid installation.core.trustDomain %q (must be a bare SPIFFE trust domain without scheme or '/')" $trustDomain) -}}
+{{- end -}}
 {{- printf "spiffe://%s/stream/%s" $trustDomain $name -}}
+{{- end -}}
+
+{{/* Scales a Kubernetes CPU quantity by multiplier with an integer millicore floor (for Karpenter NodePool capacity limits). */}}
+{{- define "boundary.scaleCpuWithFloor" -}}
+{{- $raw := toString .qty -}}
+{{- $mult := int64 .mult -}}
+{{- $floorMilli := int64 .floorMilli -}}
+{{- $milli := int64 0 -}}
+{{- if hasSuffix "m" $raw -}}
+  {{- $num := trimSuffix "m" $raw -}}
+  {{- if not (regexMatch "^[0-9]+$" $num) -}}
+    {{- fail (printf "unsupported CPU quantity %q" $raw) -}}
+  {{- end -}}
+  {{- $milli = int64 $num -}}
+{{- else -}}
+  {{- if not (regexMatch "^[0-9]+(?:\\.[0-9]{1,3})?$" $raw) -}}
+    {{- fail (printf "unsupported CPU quantity %q" $raw) -}}
+  {{- end -}}
+  {{- $milli = int64 (round (mulf (float64 $raw) 1000.0) 0) -}}
+{{- end -}}
+{{- $scaled := mul $milli $mult -}}
+{{- if lt $scaled $floorMilli -}}
+  {{- $scaled = $floorMilli -}}
+{{- end -}}
+{{- if eq (mod $scaled 1000) 0 -}}
+  {{- printf "%d" (div $scaled 1000) -}}
+{{- else -}}
+  {{- printf "%dm" $scaled -}}
+{{- end -}}
+{{- end -}}
+
+{{/* Scales a Kubernetes byte quantity by multiplier with a byte floor (for Karpenter NodePool capacity limits). */}}
+{{- define "boundary.scaleByteWithFloor" -}}
+{{- $raw := toString .qty -}}
+{{- $multFactor := int64 .mult -}}
+{{- $floorBytes := int64 .floorBytes -}}
+{{- $num := regexFind "^[0-9]+(?:\\.[0-9]+)?" $raw -}}
+{{- $suf := trimPrefix $num $raw -}}
+{{- $units := dict
+  "Ki" 1024
+  "Mi" 1048576
+  "Gi" 1073741824
+  "Ti" 1099511627776
+  "Pi" 1125899906842624
+  "k" 1000
+  "M" 1000000
+  "G" 1000000000
+  "T" 1000000000000
+  "P" 1000000000000000
+-}}
+{{- if or (empty $num) (not (hasKey $units $suf)) -}}
+  {{- fail (printf "unsupported byte quantity %q" $raw) -}}
+{{- end -}}
+{{- $bytes := int64 (round (mulf (float64 $num) (float64 (index $units $suf))) 0) -}}
+{{- $scaled := mul $bytes $multFactor -}}
+{{- if lt $scaled $floorBytes -}}
+  {{- $scaled = $floorBytes -}}
+{{- end -}}
+{{- if eq (mod $scaled 1099511627776) 0 -}}
+  {{- printf "%dTi" (div $scaled 1099511627776) -}}
+{{- else if eq (mod $scaled 1073741824) 0 -}}
+  {{- printf "%dGi" (div $scaled 1073741824) -}}
+{{- else if eq (mod $scaled 1048576) 0 -}}
+  {{- printf "%dMi" (div $scaled 1048576) -}}
+{{- else if eq (mod $scaled 1024) 0 -}}
+  {{- printf "%dKi" (div $scaled 1024) -}}
+{{- else -}}
+  {{- printf "%d" $scaled -}}
+{{- end -}}
 {{- end -}}
 
 {{/* Returns the host namespace part of a `namespace/service` string. */}}

@@ -3,9 +3,21 @@
 {{- /* Retained in stream-<name> while scaled down in sleeping/detached (matching ConfigMap/coredns so the replicas=0 StatefulSet keeps no dangling volume ref); deleted with the namespace per SPEC.md section 4.6. */ -}}
 {{- include "boundary.requireInputs" . -}}
 {{- $inst := .Values.installation -}}
+{{- $stream := .Values.stream -}}
 {{- $ns := include "boundary.namespace" . -}}
 {{- $release := include "boundary.releaseName" . -}}
 {{- $lifecycle := include "boundary.lifecycle" . -}}
+{{- $ringKey := toString (required "stream.ring is required" $stream.ring) -}}
+{{- $ring := index $inst.rings $ringKey -}}
+{{- if not $ring -}}
+{{- fail (printf "stream.ring %q not found in installation.rings" $ringKey) -}}
+{{- end -}}
+{{- $k8sVer := required (printf "installation.rings[%s].kubernetesVersion is required" $ringKey) $ring.kubernetesVersion -}}
+{{- if not (regexMatch "^[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?$" (toString $k8sVer)) -}}
+{{- fail (printf "invalid kubernetesVersion %q in installation.rings[%s]" $k8sVer $ringKey) -}}
+{{- end -}}
+{{- /* AuthenticationConfiguration graduated to apiserver.config.k8s.io/v1 in Kubernetes 1.34; 1.30-1.33 require v1beta1. */ -}}
+{{- $authApiVersion := ternary "apiserver.config.k8s.io/v1" "apiserver.config.k8s.io/v1beta1" (semverCompare ">=1.34.0-0" (toString $k8sVer)) -}}
 {{- $issuer := required "installation.identity.issuer is required" $inst.identity.issuer -}}
 {{- if not (hasPrefix "https://" (toString $issuer)) -}}
 {{- fail (printf "installation.identity.issuer must use https://, got %q" $issuer) -}}
@@ -26,7 +38,7 @@ metadata:
     app.kubernetes.io/component: oidc-auth
 data:
   authentication-config.yaml: |
-    apiVersion: apiserver.config.k8s.io/v1
+    apiVersion: {{ $authApiVersion }}
     kind: AuthenticationConfiguration
     jwt:
       - issuer:
@@ -34,8 +46,8 @@ data:
           audiences:
             - {{ $audience | quote }}
         claimValidationRules:
-          - expression: "'exp' in claims && (!('iat' in claims) || claims.exp - claims.iat <= 900)"
-            message: "OIDC token must carry exp and stay within the 15-minute maximum lifetime"
+          - expression: "'exp' in claims && 'iat' in claims && claims.exp - claims.iat <= 900"
+            message: "OIDC token must carry exp and iat within the 15-minute maximum lifetime"
           - expression: "'sub' in claims && size(string(claims.sub)) > 0"
             message: "OIDC token must carry a non-empty sub claim"
           - expression: "!('human' in claims) || claims.human == true"
