@@ -1,0 +1,184 @@
+# Invalid counter-example: host apiServerEgress=cniEntity must not set apiServerPort
+installation:
+  capacity:
+    cpu: '64'
+    memory: 128Gi
+  controller:
+    identityClientId: nordwerk-ws-controller
+    namespace: ws-ctrl
+    podSelector:
+      app.kubernetes.io/name: workspace-controller
+    serviceAccount: ws-controller-sa
+    webhookSecretName: git-hook-hmac
+  core:
+    controllerSpiffeId: spiffe://trust.nordwerk.example.org/core/workspace-controller
+    gateway:
+      podSelector:
+        app.kubernetes.io/name: edge-gateway
+      port: 8080
+      service: edge-gw/model-gateway
+    kernel:
+      podSelector:
+        app.kubernetes.io/name: kernel-node
+      port: 8443
+      service: kern-sys/kernel-api
+    kernelAudience: nordwerk-kernel-api
+    kernelSpiffeId: spiffe://trust.nordwerk.example.org/core/kernel
+    metricsQuery: https://metrics.nordwerk.example.org/api/v1/query
+    spiffeTrustBundleConfigMap: trust-root/spire-bundle
+    telemetry:
+      podSelector:
+        app.kubernetes.io/name: otel-collector
+      port: 4317
+      service: obs-sys/otel-collector
+    trustDomain: trust.nordwerk.example.org
+    usageKinds:
+      cpu:
+        name: host_cpu_mcpu_h
+        unit: mcpu-hour
+      memory:
+        name: host_mem_mib_h
+        unit: mib-hour
+      ownNode:
+        name: host_node_h
+        unit: node-hour
+      storage:
+        name: host_vol_gib_h
+        unit: gib-hour
+  dataClasses:
+  - public
+  - normal
+  - vertraulich
+  - streng-vertraulich
+  declassifications:
+  - outputDataClass: normal
+    service: status-feed
+    stream: versand
+  delivery:
+    catalogSources:
+    - https://git.nordwerk.example.org/catalog/charts.git
+    - oci://registry.nordwerk.example.org/catalog
+    namespace: argocd-sys
+    podSelector:
+      app.kubernetes.io/name: argocd-application-controller
+  entry:
+    dataPlaneNamespace: edge-entry
+    domain: streams.nordwerk.example.org
+    gateway: edge-entry/stream-api-gw
+    podSelector:
+      gateway.networking.k8s.io/gateway-name: stream-api-gw
+  factory: nordwerk
+  git:
+    apiUrl: https://git.nordwerk.example.org/api/v1
+    declarationRepo: https://git.nordwerk.example.org/nordwerk/declarations.git
+    provider: forgejo
+    statusContext: workspace
+  host:
+    apiServerEgress: cniEntity
+    cniPolicyKind: CiliumNetworkPolicy
+    dns:
+      namespace: kube-system
+      podSelector:
+        k8s-app: kube-dns
+      port: 53
+    apiServerPort: 6443
+  hostedModelClearance: normal
+  identity:
+    adminUrl: https://id.nordwerk.example.org/admin/realms/nordwerk
+    groupClaim: groups
+    groupScheme: /{factory}/{stream}/{role}
+    issuer: https://id.nordwerk.example.org/realms/nordwerk
+    podSelector:
+      app.kubernetes.io/name: idp-core
+    port: 8443
+    service: id-sys/idp-http
+    tokenProxyPath: /oidc/token
+  labelPrefix: ws.nordwerk.example.org
+  modelTokensPerDay: 20000000
+  name: nordwerk-eu
+  pools:
+    controlPlane:
+      nodeSelector:
+        nw.example.org/pool: control-plane
+    own:
+      nodeClass: nw-ec2-default
+      provisioner: karpenter
+      sandboxedNodeClass: nw-ec2-kata
+    shared:
+      nodeSelector:
+        nw.example.org/pool: shared-workloads
+  registry:
+    url: https://registry.nordwerk.example.org
+  rings:
+    '0':
+      boundaryChart: oci://registry.nordwerk.example.org/charts/boundary:0.1.0@sha256:2222222222222222222222222222222222222222222222222222222222222222
+      images:
+        coredns: registry.nordwerk.example.org/mirror/coredns/coredns:1.12.1@sha256:5555555555555555555555555555555555555555555555555555555555555555
+        kubernetes: registry.nordwerk.example.org/mirror/loft-sh/kubernetes:1.33.4@sha256:4444444444444444444444444444444444444444444444444444444444444444
+        vcluster: registry.nordwerk.example.org/mirror/loft-sh/vcluster-oss:0.37.7@sha256:3333333333333333333333333333333333333333333333333333333333333333
+      kubernetesVersion: 1.33.4
+      vclusterChart: oci://registry.nordwerk.example.org/charts/vcluster:0.37.7@sha256:1111111111111111111111111111111111111111111111111111111111111111
+    '1':
+      boundaryChart: oci://registry.nordwerk.example.org/charts/boundary:0.1.0@sha256:2222222222222222222222222222222222222222222222222222222222222222
+      images:
+        coredns: registry.nordwerk.example.org/mirror/coredns/coredns:1.12.1@sha256:5555555555555555555555555555555555555555555555555555555555555555
+        kubernetes: registry.nordwerk.example.org/mirror/loft-sh/kubernetes:1.33.4@sha256:4444444444444444444444444444444444444444444444444444444444444444
+        rewriteHosts: registry.nordwerk.example.org/mirror/library/alpine:3.21.3@sha256:6666666666666666666666666666666666666666666666666666666666666666
+        vcluster: registry.nordwerk.example.org/mirror/loft-sh/vcluster-oss:0.37.7@sha256:3333333333333333333333333333333333333333333333333333333333333333
+      kubernetesVersion: 1.33.4
+      vclusterChart: oci://registry.nordwerk.example.org/charts/vcluster:0.37.7@sha256:1111111111111111111111111111111111111111111111111111111111111111
+  runtimes:
+    allowed:
+    - runc
+    - kata
+    sandboxed: kata
+  sizes:
+    large:
+      controlPlane:
+        cpu: '1'
+        ephemeralStorage: 2Gi
+        memory: 2Gi
+        storage: 10Gi
+      workloads:
+        claims: 50
+        cpu: '32'
+        ephemeralStorage: 160Gi
+        memory: 64Gi
+        objects: 600
+        pods: 300
+        storage: 500Gi
+    medium:
+      controlPlane:
+        cpu: '1'
+        ephemeralStorage: 2Gi
+        memory: 2Gi
+        storage: 5Gi
+      workloads:
+        claims: 25
+        cpu: '8'
+        ephemeralStorage: 40Gi
+        memory: 16Gi
+        objects: 200
+        pods: 100
+        storage: 100Gi
+    small:
+      controlPlane:
+        cpu: 500m
+        ephemeralStorage: 2Gi
+        memory: 1Gi
+        storage: 5Gi
+      workloads:
+        claims: 10
+        cpu: '2'
+        ephemeralStorage: 10Gi
+        memory: 4Gi
+        objects: 50
+        pods: 30
+        storage: 20Gi
+  snapshots:
+    everyHours: 24
+    keep: 7
+  storage:
+    controlPlaneClass: gp3-retain
+    volumeSnapshotClass: ebs-vsc-delete
+schema: workspaces/v1

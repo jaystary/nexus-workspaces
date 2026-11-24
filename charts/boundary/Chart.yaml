@@ -1,0 +1,7 @@
+# Feature: WS1c
+apiVersion: v2
+name: boundary
+description: Per-Stream host boundary (namespace, ResourceQuotas, LimitRange, host-side CoreDNS, NetworkPolicies) for the workspace layer.
+type: application
+version: 0.1.0
+appVersion: "1.0.0"

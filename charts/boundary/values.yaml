@@ -1,0 +1,7 @@
+# Feature: WS1c
+# Both `installation` and `stream` MUST be supplied via `-f` (charts fail closed if empty).
+# Empty defaults ensure Helm deep-merge never leaks placeholder selectors, identity targets,
+# or ring images into caller-supplied declarations. CI lint/template uses `ci/*-values.yaml`.
+schema: workspaces/v1
+installation: {}
+stream: {}

@@ -20,7 +20,7 @@ hostProject:
     - ClusterRoleBinding
     - ClusterSPIFFEID
   allowedNamespaceKinds:
-    - CalicoNetworkPolicy
+    - CiliumNetworkPolicy
     - TLSRoute
     - AppProject
     - Application
