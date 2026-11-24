@@ -1,0 +1,1842 @@
+#!/usr/bin/env python3
+# Feature: WS1c
+"""Offline Helm render tests for charts/boundary and charts/vcluster-values (W1, W3, W7, W18, W20, W21, W23, W24, W32, W37)."""
+
+from __future__ import annotations
+
+import copy
+import importlib.util
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+from typing import Any
+import unittest
+from urllib.parse import urlparse
+
+import jsonschema
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+BOUNDARY_CHART = REPO_ROOT / "charts" / "boundary"
+VCLUSTER_VALUES_CHART = REPO_ROOT / "charts" / "vcluster-values"
+FIXTURES_DIR = REPO_ROOT / "fixtures"
+SCHEMAS_DIR = REPO_ROOT / "schemas"
+SUPPLY_CHAIN_TEST_PATH = REPO_ROOT / "charts" / "tests" / "test_supply_chain.py"
+CHECK_RULES_PATH = REPO_ROOT / "tools" / "check-rules" / "check_rules.py"
+
+W21_FORBIDDEN_TOKENS: frozenset[str] = frozenset(
+    {"budget", "price", "cost", "currency", "usd", "eur", "billing", "rate"}
+)
+CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|[^A-Za-z0-9]+")
+SHA256_IMAGE_RE = re.compile(r"@sha256:[0-9a-f]{64}$")
+COREDNS_FORWARD_RE = re.compile(r"(?m)^\s*(?:forward|proxy)\b|/etc/resolv\.conf")
+
+# Policies explicitly permitted to omit port filters (intra-Stream workload and webhook callbacks).
+PORT_OPEN_INTRA_STREAM_POLICIES: frozenset[str] = frozenset(
+    {
+        "allow-workload-intra-stream",
+        "allow-control-plane-to-workloads",
+        "allow-workload-from-control-plane",
+    }
+)
+
+
+def _is_w21_forbidden_key(key: str) -> bool:
+    if key.lower() == "modeltokensperday":
+        return True
+    tokens = {tok.lower() for tok in CAMEL_SPLIT_RE.split(key) if tok}
+    return bool(tokens & W21_FORBIDDEN_TOKENS)
+
+
+def _load_module(name: str, path: Path) -> Any:
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load {path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+SUPPLY_CHAIN = _load_module("nexus_test_supply_chain", SUPPLY_CHAIN_TEST_PATH)
+CHECK_RULES = _load_module("nexus_check_rules_ws1c", CHECK_RULES_PATH)
+
+
+def _helm_template(
+    chart_dir: Path,
+    release_name: str,
+    value_files: list[Path] | None = None,
+) -> str:
+    cmd = ["helm", "template", release_name, str(chart_dir)]
+    for vf in value_files or []:
+        cmd.extend(["-f", str(vf)])
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise AssertionError(
+            f"helm template failed (rc={proc.returncode}) for {' '.join(cmd)}:\n{proc.stderr}"
+        )
+    return proc.stdout
+
+
+def render_boundary(
+    value_files: list[Path],
+    release_name: str = "pre-ci-check",
+) -> tuple[str, list[dict[str, Any]]]:
+    raw = _helm_template(BOUNDARY_CHART, release_name, value_files)
+    docs = [d for d in yaml.safe_load_all(raw) if d is not None]
+    return raw, docs
+
+
+def render_vcluster_values(
+    value_files: list[Path],
+    release_name: str = "pre-ci-check",
+) -> tuple[str, dict[str, Any]]:
+    raw = _helm_template(VCLUSTER_VALUES_CHART, release_name, value_files)
+    parsed = yaml.safe_load(raw)
+    if not isinstance(parsed, dict):
+        raise AssertionError(f"rendered vcluster-values must be a YAML mapping, got {type(parsed)}")
+    return raw, parsed
+
+
+def _parse_byte_quantity(qty: str) -> int:
+    multipliers = {
+        "Ki": 1024,
+        "Mi": 1024**2,
+        "Gi": 1024**3,
+        "Ti": 1024**4,
+        "Pi": 1024**5,
+        "Ei": 1024**6,
+        "k": 1000,
+        "M": 1000**2,
+        "G": 1000**3,
+        "T": 1000**4,
+        "P": 1000**5,
+        "E": 1000**6,
+        "": 1,
+    }
+    match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)([A-Za-z]*)", qty.strip())
+    if not match or match.group(2) not in multipliers:
+        raise ValueError(f"invalid byte quantity {qty!r}")
+    return round(float(match.group(1)) * multipliers[match.group(2)])
+
+
+def _collect_forbidden_keys(node: Any, predicate: Any, trail: str = "") -> list[str]:
+    hits: list[str] = []
+    if isinstance(node, dict):
+        for k, v in node.items():
+            key_str = str(k)
+            path = f"{trail}.{key_str}" if trail else key_str
+            if predicate(key_str):
+                hits.append(path)
+            hits.extend(_collect_forbidden_keys(v, predicate, path))
+    elif isinstance(node, list):
+        for idx, item in enumerate(node):
+            hits.extend(_collect_forbidden_keys(item, predicate, f"{trail}[{idx}]"))
+    return hits
+
+
+def _split_service(ref: str) -> tuple[str, str]:
+    ns, svc = ref.split("/", 1)
+    return ns, svc
+
+
+def _cp_pod_selector(release: str) -> dict[str, Any]:
+    return {
+        "matchLabels": {"app": "vcluster", "release": release},
+        "matchExpressions": [{"key": "vcluster.loft.sh/managed-by", "operator": "DoesNotExist"}],
+    }
+
+
+def _coredns_pod_selector(release: str) -> dict[str, Any]:
+    return {
+        "matchLabels": {"app.kubernetes.io/name": "coredns", "app.kubernetes.io/instance": release},
+        "matchExpressions": [{"key": "vcluster.loft.sh/managed-by", "operator": "DoesNotExist"}],
+    }
+
+
+def _snapshot_pod_selector(release: str) -> dict[str, Any]:
+    return {
+        "matchLabels": {
+            "app.kubernetes.io/name": "control-plane-snapshot",
+            "app.kubernetes.io/instance": release,
+        },
+        "matchExpressions": [{"key": "vcluster.loft.sh/managed-by", "operator": "DoesNotExist"}],
+    }
+
+
+def _workload_pod_selector(release: str) -> dict[str, Any]:
+    return {"matchLabels": {"vcluster.loft.sh/managed-by": release}}
+
+
+def _expected_network_policy_specs(
+    inst: dict[str, Any],
+    stream: dict[str, Any],
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Builds exact expected NetworkPolicy and CiliumNetworkPolicy specs from declarations."""
+    name = stream["name"]
+    release = f"vc-{name}"
+    prefix = inst["labelPrefix"]
+    is_admin = stream["access"] == "admin"
+    gw_ns, _ = _split_service(inst["core"]["gateway"]["service"])
+    tel_ns, _ = _split_service(inst["core"]["telemetry"]["service"])
+    kernel_ns, _ = _split_service(inst["core"]["kernel"]["service"])
+    identity_host = urlparse(inst["identity"]["issuer"]).hostname
+    assert identity_host is not None
+
+    wl_sel = _workload_pod_selector(release)
+    cp_sel = _cp_pod_selector(release)
+    cd_sel = _coredns_pod_selector(release)
+    snap_sel = _snapshot_pod_selector(release)
+
+    std_specs: dict[str, dict[str, Any]] = {
+        "default-deny-all": {
+            "podSelector": {},
+            "policyTypes": ["Ingress", "Egress"],
+        },
+        "allow-workload-intra-stream": {
+            "podSelector": wl_sel,
+            "policyTypes": ["Ingress", "Egress"],
+            "ingress": [{"from": [{"podSelector": wl_sel}]}],
+            "egress": [{"to": [{"podSelector": wl_sel}]}],
+        },
+        "allow-workload-to-control-plane": {
+            "podSelector": wl_sel,
+            "policyTypes": ["Egress"],
+            "egress": [
+                {
+                    "to": [{"podSelector": cp_sel}],
+                    "ports": [{"protocol": "TCP", "port": 8443}],
+                }
+            ],
+        },
+        "allow-control-plane-to-workloads": {
+            "podSelector": cp_sel,
+            "policyTypes": ["Egress"],
+            "egress": [{"to": [{"podSelector": wl_sel}]}],
+        },
+        "allow-workload-from-control-plane": {
+            "podSelector": wl_sel,
+            "policyTypes": ["Ingress"],
+            "ingress": [{"from": [{"podSelector": cp_sel}]}],
+        },
+        "allow-workload-to-coredns": {
+            "podSelector": wl_sel,
+            "policyTypes": ["Egress"],
+            "egress": [
+                {
+                    "to": [{"podSelector": cd_sel}],
+                    "ports": [{"protocol": "UDP", "port": 1053}, {"protocol": "TCP", "port": 1053}],
+                }
+            ],
+        },
+        "allow-coredns-ingress": {
+            "podSelector": cd_sel,
+            "policyTypes": ["Ingress"],
+            "ingress": [
+                {
+                    "from": [{"podSelector": wl_sel}],
+                    "ports": [{"protocol": "UDP", "port": 1053}, {"protocol": "TCP", "port": 1053}],
+                }
+            ],
+        },
+        "allow-coredns-egress": {
+            "podSelector": cd_sel,
+            "policyTypes": ["Egress"],
+            "egress": [
+                {
+                    "to": [{"podSelector": cp_sel}],
+                    "ports": [{"protocol": "TCP", "port": 8443}],
+                },
+                {
+                    "to": [
+                        {
+                            "namespaceSelector": {
+                                "matchLabels": {"kubernetes.io/metadata.name": inst["host"]["dns"]["namespace"]}
+                            },
+                            "podSelector": {"matchLabels": inst["host"]["dns"]["podSelector"]},
+                        }
+                    ],
+                    "ports": [
+                        {"protocol": "UDP", "port": inst["host"]["dns"]["port"]},
+                        {"protocol": "TCP", "port": inst["host"]["dns"]["port"]},
+                    ],
+                },
+            ],
+        },
+    }
+
+    core_egress: list[dict[str, Any]] = [
+        {
+            "to": [
+                {
+                    "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": gw_ns}},
+                    "podSelector": {"matchLabels": inst["core"]["gateway"]["podSelector"]},
+                }
+            ],
+            "ports": [{"protocol": "TCP", "port": inst["core"]["gateway"]["port"]}],
+        },
+        {
+            "to": [
+                {
+                    "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": tel_ns}},
+                    "podSelector": {"matchLabels": inst["core"]["telemetry"]["podSelector"]},
+                }
+            ],
+            "ports": [{"protocol": "TCP", "port": inst["core"]["telemetry"]["port"]}],
+        },
+    ]
+    if stream["usesKernel"]:
+        core_egress.append(
+            {
+                "to": [
+                    {
+                        "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": kernel_ns}},
+                        "podSelector": {"matchLabels": inst["core"]["kernel"]["podSelector"]},
+                    }
+                ],
+                "ports": [{"protocol": "TCP", "port": inst["core"]["kernel"]["port"]}],
+            }
+        )
+    std_specs["allow-workload-to-core"] = {
+        "podSelector": wl_sel,
+        "policyTypes": ["Egress"],
+        "egress": core_egress,
+    }
+
+    for offer in stream.get("offers", []):
+        std_specs[f"allow-offer-{offer['service']}"] = {
+            "podSelector": {
+                "matchLabels": {
+                    "vcluster.loft.sh/managed-by": release,
+                    "vcluster.loft.sh/namespace": offer["namespace"],
+                }
+            },
+            "policyTypes": ["Ingress"],
+            "ingress": [
+                {
+                    "from": [
+                        {
+                            "namespaceSelector": {
+                                "matchExpressions": [{"key": f"{prefix}/stream", "operator": "Exists"}]
+                            },
+                            "podSelector": {
+                                "matchExpressions": [
+                                    {"key": "vcluster.loft.sh/managed-by", "operator": "Exists"}
+                                ]
+                            },
+                        }
+                    ],
+                    "ports": [{"protocol": "TCP", "port": offer["port"]}],
+                }
+            ],
+        }
+
+    reaches = stream.get("reaches", [])
+    if reaches:
+        std_specs["allow-workload-reaches"] = {
+            "podSelector": wl_sel,
+            "policyTypes": ["Egress"],
+            "egress": [
+                {
+                    "to": [
+                        {
+                            "namespaceSelector": {
+                                "matchLabels": {"kubernetes.io/metadata.name": f"stream-{r['stream']}"}
+                            },
+                            "podSelector": {"matchLabels": {"vcluster.loft.sh/managed-by": f"vc-{r['stream']}"}},
+                        }
+                    ],
+                    "ports": [{"protocol": "TCP", "port": r["port"]}],
+                }
+                for r in reaches
+            ],
+        }
+
+    if "service" in inst["identity"]:
+        id_ns, _ = _split_service(inst["identity"]["service"])
+        id_to: list[dict[str, Any]] = [
+            {
+                "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": id_ns}},
+                "podSelector": {"matchLabels": inst["identity"]["podSelector"]},
+            }
+        ]
+    else:
+        id_to = [{"ipBlock": {"cidr": c}} for c in inst["identity"]["egressCidrs"]]
+    std_specs["allow-control-plane-to-identity"] = {
+        "podSelector": cp_sel,
+        "policyTypes": ["Egress"],
+        "egress": [{"to": id_to, "ports": [{"protocol": "TCP", "port": inst["identity"]["port"]}]}],
+    }
+
+    cp_ingress_from: list[dict[str, Any]] = [
+        {"podSelector": wl_sel},
+        {"podSelector": cd_sel},
+    ]
+    if is_admin:
+        cp_ingress_from.append({"podSelector": snap_sel})
+        std_specs["allow-snapshot-to-control-plane"] = {
+            "podSelector": snap_sel,
+            "policyTypes": ["Egress"],
+            "egress": [{"to": [{"podSelector": cp_sel}], "ports": [{"protocol": "TCP", "port": 8443}]}],
+        }
+    cp_ingress_from.extend(
+        [
+            {
+                "namespaceSelector": {
+                    "matchLabels": {"kubernetes.io/metadata.name": inst["delivery"]["namespace"]}
+                },
+                "podSelector": {"matchLabels": inst["delivery"]["podSelector"]},
+            },
+            {
+                "namespaceSelector": {
+                    "matchLabels": {"kubernetes.io/metadata.name": inst["controller"]["namespace"]}
+                },
+                "podSelector": {"matchLabels": inst["controller"]["podSelector"]},
+            },
+            {
+                "namespaceSelector": {
+                    "matchLabels": {"kubernetes.io/metadata.name": inst["entry"]["dataPlaneNamespace"]}
+                },
+                "podSelector": {"matchLabels": inst["entry"]["podSelector"]},
+            },
+        ]
+    )
+    std_specs["allow-control-plane-ingress"] = {
+        "podSelector": cp_sel,
+        "policyTypes": ["Ingress"],
+        "ingress": [{"from": cp_ingress_from, "ports": [{"protocol": "TCP", "port": 8443}]}],
+    }
+
+    # CiliumNetworkPolicy (required in both cniEntity and cidrs modes for hostname-scoped DNS).
+    cilium_dns_match = {"k8s:io.kubernetes.pod.namespace": inst["host"]["dns"]["namespace"]}
+    for k, v in sorted(inst["host"]["dns"]["podSelector"].items()):
+        cilium_dns_match[f"k8s:{k}"] = v
+    cilium_egress: list[dict[str, Any]] = [
+        {
+            "toEndpoints": [{"matchLabels": cilium_dns_match}],
+            "toPorts": [
+                {
+                    "ports": [
+                        {"port": str(inst["host"]["dns"]["port"]), "protocol": "UDP"},
+                        {"port": str(inst["host"]["dns"]["port"]), "protocol": "TCP"},
+                    ],
+                    "rules": {"dns": [{"matchName": identity_host}]},
+                }
+            ],
+        }
+    ]
+    cilium_specs: dict[str, dict[str, Any]] = {}
+    if inst["host"]["apiServerEgress"] == "cniEntity":
+        cilium_egress.append({"toEntities": ["kube-apiserver"]})
+        if is_admin:
+            cilium_specs["allow-snapshot-to-host-apiserver"] = {
+                "endpointSelector": snap_sel,
+                "egress": [{"toEntities": ["kube-apiserver"]}],
+            }
+    else:
+        api_to = [{"ipBlock": {"cidr": c}} for c in inst["host"]["apiServerCidrs"]]
+        api_ports = [{"protocol": "TCP", "port": inst["host"]["apiServerPort"]}]
+        std_specs["allow-control-plane-to-host-apiserver"] = {
+            "podSelector": cp_sel,
+            "policyTypes": ["Egress"],
+            "egress": [{"to": api_to, "ports": api_ports}],
+        }
+        if is_admin:
+            std_specs["allow-snapshot-to-host-apiserver"] = {
+                "podSelector": snap_sel,
+                "policyTypes": ["Egress"],
+                "egress": [{"to": api_to, "ports": api_ports}],
+            }
+    cilium_specs["allow-control-plane-cni-egress"] = {
+        "endpointSelector": cp_sel,
+        "egress": cilium_egress,
+    }
+
+    return std_specs, cilium_specs
+
+
+def _audit_generic_networkpolicy_invariants(
+    nps: dict[str, dict[str, Any]],
+    inst: dict[str, Any],
+) -> list[str]:
+    """Generic absence invariants: no wide peers, no 0.0.0.0/0 or ::/0, explicit ports, no host DNS outside CoreDNS."""
+    violations: list[str] = []
+    host_dns_ns = inst["host"]["dns"]["namespace"]
+    host_dns_port = inst["host"]["dns"]["port"]
+
+    for np_name, np_obj in sorted(nps.items()):
+        spec = np_obj.get("spec", {}) or {}
+        if np_name == "default-deny-all":
+            continue
+        for direction, peer_key in (("ingress", "from"), ("egress", "to")):
+            rules = spec.get(direction, [])
+            if not isinstance(rules, list):
+                continue
+            for idx, rule in enumerate(rules):
+                peers = rule.get(peer_key, [])
+                if not peers:
+                    violations.append(f"NP_WIDE_EMPTY_PEERS {np_name}.{direction}[{idx}]")
+                for p_idx, peer in enumerate(peers):
+                    if not isinstance(peer, dict) or not peer:
+                        violations.append(f"NP_WIDE_EMPTY_PEER {np_name}.{direction}[{idx}].{peer_key}[{p_idx}]")
+                        continue
+                    if "namespaceSelector" in peer and not peer["namespaceSelector"]:
+                        violations.append(f"NP_WIDE_NS_SELECTOR {np_name}.{direction}[{idx}].{peer_key}[{p_idx}]")
+                    if "podSelector" in peer and not peer["podSelector"]:
+                        violations.append(f"NP_WIDE_POD_SELECTOR {np_name}.{direction}[{idx}].{peer_key}[{p_idx}]")
+                    ipb = peer.get("ipBlock")
+                    if isinstance(ipb, dict):
+                        cidr = str(ipb.get("cidr", ""))
+                        if cidr in ("0.0.0.0/0", "::/0"):
+                            violations.append(f"NP_WIDE_CIDR {np_name}.{direction}[{idx}]: {cidr}")
+                    if direction == "egress" and np_name != "allow-coredns-egress":
+                        t_ns = peer.get("namespaceSelector", {}).get("matchLabels", {}).get(
+                            "kubernetes.io/metadata.name"
+                        )
+                        if t_ns == host_dns_ns:
+                            violations.append(
+                                f"U8_STD_NP_HOST_DNS {np_name}: standard NetworkPolicy must not target host.dns namespace"
+                            )
+                ports = rule.get("ports")
+                if np_name not in PORT_OPEN_INTRA_STREAM_POLICIES:
+                    if not isinstance(ports, list) or not ports:
+                        violations.append(f"NP_MISSING_EXPLICIT_PORTS {np_name}.{direction}[{idx}]")
+                    else:
+                        for p in ports:
+                            if not isinstance(p, dict) or not isinstance(p.get("port"), int):
+                                violations.append(f"NP_PORTLESS_RULE {np_name}.{direction}[{idx}]: {p!r}")
+                            elif (
+                                direction == "egress"
+                                and np_name != "allow-coredns-egress"
+                                and p.get("protocol") == "UDP"
+                                and p.get("port") == host_dns_port
+                            ):
+                                violations.append(
+                                    f"U8_STD_NP_HOST_DNS_UDP {np_name}: unexpected UDP egress on host.dns.port"
+                                )
+    return violations
+
+
+def audit_boundary_manifests(
+    docs: list[dict[str, Any]],
+    inst: dict[str, Any],
+    stream: dict[str, Any],
+    compliance: dict[str, Any],
+) -> list[str]:
+    """Audits rendered charts/boundary manifests against W1, W3, W4, W8, W20, W21, W23, W32, W37, and SPEC.md §§4.4-5.3."""
+    violations: list[str] = []
+    name = stream["name"]
+    ns = f"stream-{name}"
+    release = f"vc-{name}"
+    prefix = inst["labelPrefix"]
+    lifecycle = stream["lifecycle"]
+    expected_replicas = 1 if lifecycle in ("active", "draining") else 0
+    size = inst["sizes"][stream["size"]]
+    ring = inst["rings"][str(stream["ring"])]
+    forbidden_patterns = [str(p) for p in compliance.get("forbiddenImagePatterns", [])]
+
+    seen_ids: set[tuple[str, str, str | None]] = set()
+    by_kind_name: dict[tuple[str, str], dict[str, Any]] = {}
+
+    for doc in docs:
+        kind = str(doc.get("kind", ""))
+        meta = doc.get("metadata", {}) or {}
+        obj_name = str(meta.get("name", ""))
+        obj_ns = meta.get("namespace")
+
+        if kind == "CustomResourceDefinition":
+            violations.append(f"W8_CRD_DEFINED: boundary chart must not define CRD {obj_name}")
+        if "factory" in kind.lower():
+            violations.append(f"W3_FACTORY_OBJECT: boundary chart must not render {kind}/{obj_name}")
+
+        for sec in ("labels", "annotations"):
+            mapping = meta.get(sec) or {}
+            for k in mapping:
+                if "factory" in str(k).lower():
+                    violations.append(f"W3_FACTORY_METADATA {kind}/{obj_name}: forbidden key {k!r}")
+
+        for hit in _collect_forbidden_keys(doc, _is_w21_forbidden_key):
+            violations.append(f"W21_FORBIDDEN_KEY {kind}/{obj_name}: {hit}")
+
+        key = (kind, obj_name, obj_ns)
+        if key in seen_ids:
+            violations.append(f"W1_DUPLICATE_OBJECT: {kind}/{obj_name} in {obj_ns}")
+        seen_ids.add(key)
+        by_kind_name[(kind, obj_name)] = doc
+
+        sync_opts = (meta.get("annotations") or {}).get("argocd.argoproj.io/sync-options", "")
+        api_version = str(doc.get("apiVersion", ""))
+        api_group = api_version.split("/", 1)[0] if "/" in api_version else ""
+        gk = (api_group, kind)
+        cluster_scoped_gks = {
+            ("", "Namespace"),
+            ("spire.spiffe.io", "ClusterSPIFFEID"),
+            ("karpenter.sh", "NodePool"),
+            ("flowcontrol.apiserver.k8s.io", "FlowSchema"),
+        }
+        delivery_scoped_gks = {
+            ("argoproj.io", "AppProject"),
+            ("argoproj.io", "Application"),
+        }
+        if gk == ("", "Namespace"):
+            if obj_name != ns:
+                violations.append(f"W1_NAMESPACE_NAME: expected {ns!r}, found {obj_name!r}")
+            if obj_ns is not None:
+                violations.append(f"W1_OBJECT_NAMESPACE {kind}/{obj_name}: expected None, found {obj_ns!r}")
+            if "Prune=false" not in sync_opts or "Delete=false" not in sync_opts:
+                violations.append(f"W37_NAMESPACE_PRUNE_PROTECT: missing Prune=false,Delete=false on {obj_name}")
+        else:
+            if gk in cluster_scoped_gks:
+                if obj_ns is not None:
+                    violations.append(f"W1_OBJECT_NAMESPACE {kind}/{obj_name}: expected None, found {obj_ns!r}")
+            elif gk in delivery_scoped_gks:
+                expected_del_ns = inst["delivery"]["namespace"]
+                if obj_ns != expected_del_ns:
+                    violations.append(
+                        f"W1_OBJECT_NAMESPACE {kind}/{obj_name}: expected {expected_del_ns!r}, found {obj_ns!r}"
+                    )
+            elif obj_ns != ns:
+                violations.append(f"W1_OBJECT_NAMESPACE {kind}/{obj_name}: expected {ns!r}, found {obj_ns!r}")
+            if "Prune=false" in str(sync_opts) or "Delete=false" in str(sync_opts):
+                violations.append(
+                    f"W37_EXTRA_PRUNE_PROTECT {kind}/{obj_name}: only Namespace may carry Prune/Delete=false"
+                )
+
+    # 0. Exact object-set verification (W4, M2: proves absence of unexpected objects).
+    expected_std_nps, expected_cilium_nps = _expected_network_policy_specs(inst, stream)
+    svc_name = f"kube-dns-x-kube-system-x-{release}"
+    expected_objects: set[tuple[str, str]] = {
+        ("Namespace", ns),
+        ("ResourceQuota", "control-plane-quota"),
+        ("ResourceQuota", "workload-quota"),
+        ("ResourceQuota", "storage-objects-quota"),
+        ("LimitRange", "workload-defaults"),
+        ("ConfigMap", "coredns"),
+        ("ConfigMap", f"{release}-oidc-auth"),
+        ("Deployment", "coredns"),
+        ("Service", svc_name),
+    }
+    if lifecycle != "detached":
+        expected_objects.add(("ClusterSPIFFEID", f"workspace-stream-{name}"))
+        expected_objects.add(("AppProject", ns))
+        expected_objects.add(("ConfigMap", f"workspace-gateway-{name}"))
+        expected_objects.add(("FlowSchema", f"workspace-syncer-{name}"))
+        if stream["pool"] == "own":
+            expected_objects.add(("NodePool", f"workspace-own-{name}"))
+    if lifecycle in ("active", "draining") and stream.get("delivery"):
+        expected_objects.add(("Application", f"stream-{name}-root"))
+    expected_objects.update(("NetworkPolicy", n) for n in expected_std_nps)
+    expected_objects.update(("CiliumNetworkPolicy", n) for n in expected_cilium_nps)
+    if stream["access"] == "admin" and lifecycle != "detached":
+        expected_objects.update(
+            {
+                ("ServiceAccount", f"{release}-snapshot"),
+                ("Role", f"{release}-snapshot"),
+                ("RoleBinding", f"{release}-snapshot"),
+                ("CronJob", f"{release}-snapshot"),
+                ("ServiceAccount", f"{release}-presync-snapshot"),
+                ("Role", f"{release}-presync-snapshot"),
+                ("RoleBinding", f"{release}-presync-snapshot"),
+                ("Job", f"{release}-presync-snapshot"),
+            }
+        )
+
+    actual_objects = set(by_kind_name.keys())
+    for extra in sorted(actual_objects - expected_objects):
+        violations.append(f"W4_UNEXPECTED_OBJECT: {extra[0]}/{extra[1]}")
+    for missing in sorted(expected_objects - actual_objects):
+        violations.append(f"W4_MISSING_OBJECT: {missing[0]}/{missing[1]}")
+
+    # 1. Namespace checks.
+    ns_obj = by_kind_name.get(("Namespace", ns))
+    if ns_obj is not None:
+        ns_labels = ns_obj.get("metadata", {}).get("labels", {})
+        expected_ns_labels = {
+            f"{prefix}/stream": name,
+            f"{prefix}/lifecycle": lifecycle,
+            f"{prefix}/pool": stream["pool"],
+            f"{prefix}/runtime": stream["runtime"],
+            f"{prefix}/uses-kernel": str(stream["usesKernel"]).lower(),
+            "pod-security.kubernetes.io/enforce": "restricted",
+            "pod-security.kubernetes.io/audit": "restricted",
+            "pod-security.kubernetes.io/warn": "restricted",
+        }
+        for lk, lv in expected_ns_labels.items():
+            if ns_labels.get(lk) != lv:
+                violations.append(f"W1_NAMESPACE_LABEL {lk}: expected {lv!r}, found {ns_labels.get(lk)!r}")
+
+    # 2. W23: Three ResourceQuotas + LimitRange (ephemeral-storage isolated via LimitRange Pod max).
+    cp_rq = by_kind_name.get(("ResourceQuota", "control-plane-quota"))
+    wl_rq = by_kind_name.get(("ResourceQuota", "workload-quota"))
+    st_rq = by_kind_name.get(("ResourceQuota", "storage-objects-quota"))
+    if cp_rq is not None:
+        exprs = cp_rq.get("spec", {}).get("scopeSelector", {}).get("matchExpressions", [])
+        if exprs != [{"scopeName": "PriorityClass", "operator": "In", "values": ["workspace-control-plane"]}]:
+            violations.append(f"W23_CP_QUOTA_SCOPE: unexpected scopeSelector {exprs!r}")
+        hard = cp_rq.get("spec", {}).get("hard", {})
+        expected_cp_hard = {
+            "requests.cpu": str(size["controlPlane"]["cpu"]),
+            "limits.cpu": str(size["controlPlane"]["cpu"]),
+            "requests.memory": str(size["controlPlane"]["memory"]),
+            "limits.memory": str(size["controlPlane"]["memory"]),
+            "pods": "4",
+        }
+        if hard != expected_cp_hard:
+            violations.append(f"W23_CP_QUOTA_HARD: expected {expected_cp_hard!r}, found {hard!r}")
+
+    if wl_rq is not None:
+        exprs = wl_rq.get("spec", {}).get("scopeSelector", {}).get("matchExpressions", [])
+        if exprs != [{"scopeName": "PriorityClass", "operator": "NotIn", "values": ["workspace-control-plane"]}]:
+            violations.append(f"W23_WL_QUOTA_SCOPE: unexpected scopeSelector {exprs!r}")
+        hard = wl_rq.get("spec", {}).get("hard", {})
+        expected_wl_hard = {
+            "requests.cpu": str(size["workloads"]["cpu"]),
+            "limits.cpu": str(size["workloads"]["cpu"]),
+            "requests.memory": str(size["workloads"]["memory"]),
+            "limits.memory": str(size["workloads"]["memory"]),
+            "pods": str(size["workloads"]["pods"]),
+        }
+        if hard != expected_wl_hard:
+            violations.append(f"W23_WL_QUOTA_HARD: expected {expected_wl_hard!r}, found {hard!r}")
+
+    if st_rq is not None:
+        if "scopeSelector" in st_rq.get("spec", {}) or "scopes" in st_rq.get("spec", {}):
+            violations.append("W23_STORAGE_QUOTA_SCOPED: storage-objects-quota must be unscoped")
+        hard = st_rq.get("spec", {}).get("hard", {})
+        if any("ephemeral-storage" in str(k) for k in hard):
+            violations.append(
+                "W23_SHARED_EPHEMERAL_QUOTA: unscoped quota must not include ephemeral-storage (would starve control-plane restarts)"
+            )
+        exp_storage_bytes = _parse_byte_quantity(size["controlPlane"]["storage"]) + _parse_byte_quantity(
+            size["workloads"]["storage"]
+        )
+        if _parse_byte_quantity(str(hard.get("requests.storage", "0"))) != exp_storage_bytes:
+            violations.append(f"W23_STORAGE_QUOTA_SUM: requests.storage {hard.get('requests.storage')!r}")
+        if str(hard.get("persistentvolumeclaims")) != str(int(size["workloads"]["claims"]) + 1):
+            violations.append(
+                f"W23_PVC_QUOTA: expected {int(size['workloads']['claims']) + 1}, found {hard.get('persistentvolumeclaims')!r}"
+            )
+        for obj_key in ("services", "secrets", "configmaps"):
+            if str(hard.get(obj_key)) != str(size["workloads"]["objects"]):
+                violations.append(f"W23_OBJECTS_QUOTA {obj_key}: found {hard.get(obj_key)!r}")
+        if str(hard.get("services.loadbalancers")) != "0":
+            violations.append(f"W23_LB_BAN: services.loadbalancers={hard.get('services.loadbalancers')!r}")
+        if str(hard.get("services.nodeports")) != "0":
+            violations.append(f"W23_NODEPORT_BAN: services.nodeports={hard.get('services.nodeports')!r}")
+
+    lr = by_kind_name.get(("LimitRange", "workload-defaults"))
+    if lr is not None:
+        limits_by_type = {item.get("type"): item for item in lr.get("spec", {}).get("limits", []) if isinstance(item, dict)}
+        c_lim = limits_by_type.get("Container")
+        if not c_lim:
+            violations.append("W23_LIMITRANGE_CONTAINER_MISSING")
+        else:
+            for field in ("defaultRequest", "default"):
+                block = c_lim.get(field, {})
+                for res_key in ("cpu", "memory", "ephemeral-storage"):
+                    if res_key not in block:
+                        violations.append(f"W23_LIMITRANGE_KEY: missing Container.{field}.{res_key}")
+        p_lim = limits_by_type.get("Pod")
+        if not p_lim or "ephemeral-storage" not in (p_lim.get("max") or {}):
+            violations.append("W23_LIMITRANGE_POD_EPHEMERAL_MAX: missing Pod.max.ephemeral-storage")
+
+    # 3. Host-side CoreDNS checks (U9, U10, U19, W32).
+    cm = by_kind_name.get(("ConfigMap", "coredns"))
+    dep = by_kind_name.get(("Deployment", "coredns"))
+    svc = by_kind_name.get(("Service", svc_name))
+    if len(svc_name) > 63:
+        violations.append(f"U9_DNS_SVC_LEN: {svc_name} exceeds 63 chars")
+    if cm is not None:
+        corefile = (cm.get("data") or {}).get("Corefile", "")
+        if ".:1053" not in corefile:
+            violations.append("U9_COREDNS_PORT: Corefile must listen on .:1053")
+        if "kubernetes cluster.local" not in corefile:
+            violations.append("U9_COREDNS_ZONE: Corefile must serve cluster.local")
+        if "/var/run/coredns/kubeconfig/config" not in corefile:
+            violations.append("U9_COREDNS_KUBECONFIG: Corefile must reference mounted kubeconfig")
+        if COREDNS_FORWARD_RE.search(corefile):
+            violations.append("U9_COREDNS_FORWARDER: Corefile must not define forward/proxy or /etc/resolv.conf")
+
+    if dep is not None:
+        dspec = dep.get("spec", {})
+        if dspec.get("replicas") != expected_replicas:
+            violations.append(
+                f"U2_COREDNS_REPLICAS: expected {expected_replicas} for lifecycle={lifecycle}, found {dspec.get('replicas')!r}"
+            )
+        if dspec.get("strategy", {}).get("type") != "Recreate":
+            violations.append("U9_COREDNS_STRATEGY: strategy.type must be Recreate")
+        tmpl = dspec.get("template", {})
+        pod_labels = tmpl.get("metadata", {}).get("labels", {})
+        if "vcluster.loft.sh/managed-by" in pod_labels or "vcluster.loft.sh/namespace" in pod_labels:
+            violations.append("U3_COREDNS_MARKER_LABEL: CoreDNS pod must not carry vcluster syncer labels")
+        if pod_labels.get(f"{prefix}/task") != "betrieb":
+            violations.append("W12_COREDNS_TASK_LABEL: CoreDNS pod must carry local task label betrieb")
+        pspec = tmpl.get("spec", {})
+        if pspec.get("automountServiceAccountToken") is not False:
+            violations.append("U8_COREDNS_HOST_SA_TOKEN: CoreDNS must set automountServiceAccountToken: false")
+        if pspec.get("priorityClassName") != "workspace-control-plane":
+            violations.append("W23_COREDNS_PRIORITY: CoreDNS must use workspace-control-plane PriorityClass")
+        if pspec.get("nodeSelector") != inst["pools"]["controlPlane"]["nodeSelector"]:
+            violations.append("U10_COREDNS_NODE_SELECTOR: CoreDNS must run on pools.controlPlane.nodeSelector")
+        containers = pspec.get("containers", [])
+        if len(containers) != 1:
+            violations.append(f"U9_COREDNS_CONTAINERS: expected 1 container, found {len(containers)}")
+        else:
+            c = containers[0]
+            img = str(c.get("image", ""))
+            if img != ring["images"]["coredns"]:
+                violations.append(f"W32_COREDNS_IMAGE: expected {ring['images']['coredns']!r}, found {img!r}")
+            if not SHA256_IMAGE_RE.search(img):
+                violations.append(f"W32_COREDNS_UNPINNED: image {img!r} must pin @sha256")
+            if SUPPLY_CHAIN._image_matches_forbidden(img, forbidden_patterns):
+                violations.append(f"W32_COREDNS_FORBIDDEN_IMAGE: {img!r}")
+            sc = c.get("securityContext", {})
+            if sc.get("runAsNonRoot") is not True or sc.get("runAsUser") != 65532:
+                violations.append(f"U7_COREDNS_NONROOT: unexpected runAsNonRoot/runAsUser {sc!r}")
+            if sc.get("readOnlyRootFilesystem") is not True or sc.get("allowPrivilegeEscalation") is not False:
+                violations.append(f"U7_COREDNS_RO_FS: unexpected securityContext {sc!r}")
+            if sc.get("capabilities", {}).get("drop") != ["ALL"]:
+                violations.append(f"U7_COREDNS_CAPS: must drop ALL, found {sc.get('capabilities')!r}")
+            if sc.get("seccompProfile", {}).get("type") != "RuntimeDefault":
+                violations.append("U7_COREDNS_SECCOMP: must set RuntimeDefault")
+            mounts = {m.get("name"): m for m in c.get("volumeMounts", [])}
+            kc_mount = mounts.get("kubeconfig")
+            if not kc_mount or kc_mount.get("readOnly") is not True:
+                violations.append("U6_COREDNS_KUBECONFIG_MOUNT: kubeconfig mount must be readOnly")
+        vols = {v.get("name"): v for v in pspec.get("volumes", [])}
+        kc_vol = vols.get("kubeconfig", {}).get("secret", {})
+        if kc_vol.get("secretName") != f"{release}-coredns":
+            violations.append(f"U6_COREDNS_SECRET_NAME: expected {release}-coredns, found {kc_vol.get('secretName')!r}")
+
+    if svc is not None:
+        if svc.get("spec", {}).get("type") != "ClusterIP":
+            violations.append("U9_COREDNS_SVC_TYPE: Service must be ClusterIP")
+        ports = {(p.get("protocol"), p.get("port"), p.get("targetPort")) for p in svc.get("spec", {}).get("ports", [])}
+        if ports != {("UDP", 53, 1053), ("TCP", 53, 1053)}:
+            violations.append(f"U9_COREDNS_SVC_PORTS: expected UDP/TCP 53->1053, found {ports!r}")
+
+    # 4. W20: No kernel deployment in workspace render; zero kernel namespace leakage when usesKernel=false.
+    kernel_ns, kernel_svc = _split_service(inst["core"]["kernel"]["service"])
+    for doc in docs:
+        if doc.get("kind") in ("Deployment", "StatefulSet", "DaemonSet", "Pod", "Job", "CronJob"):
+            text_blob = yaml.safe_dump(doc)
+            if kernel_svc in text_blob or inst["core"]["kernel"]["service"] in text_blob:
+                violations.append(
+                    f"W20_KERNEL_WORKLOAD: workspace rendered kernel workload in {doc['kind']}/{doc['metadata']['name']}"
+                )
+
+    # 5. Exact NetworkPolicy and CiliumNetworkPolicy spec verification + generic absence invariants (M2, H3, W20, U8).
+    nps = {d["metadata"]["name"]: d for d in docs if d.get("kind") == "NetworkPolicy"}
+    ciliums = {d["metadata"]["name"]: d for d in docs if d.get("kind") == "CiliumNetworkPolicy"}
+
+    violations.extend(_audit_generic_networkpolicy_invariants(nps, inst))
+
+    for np_name, exp_spec in sorted(expected_std_nps.items()):
+        actual_obj = nps.get(np_name)
+        if actual_obj is None:
+            continue
+        actual_spec = actual_obj.get("spec")
+        if actual_spec != exp_spec:
+            code = "W20_LEAKED_KERNEL_EGRESS" if (np_name == "allow-workload-to-core" and not stream["usesKernel"]) else "NP_SPEC_MISMATCH"
+            violations.append(f"{code} {np_name}: rendered spec differs from expected")
+
+    for c_name, exp_spec in sorted(expected_cilium_nps.items()):
+        actual_obj = ciliums.get(c_name)
+        if actual_obj is None:
+            continue
+        if actual_obj.get("apiVersion") != "cilium.io/v2":
+            violations.append(f"U8_CILIUM_API_VERSION {c_name}: expected cilium.io/v2, found {actual_obj.get('apiVersion')!r}")
+        if actual_obj.get("spec") != exp_spec:
+            violations.append(f"U8_CILIUM_SPEC_MISMATCH {c_name}: rendered spec differs from expected")
+
+    if not stream["usesKernel"]:
+        for np_name, np_obj in nps.items():
+            for r in np_obj.get("spec", {}).get("egress", []):
+                for t in r.get("to", []):
+                    t_ns = t.get("namespaceSelector", {}).get("matchLabels", {}).get("kubernetes.io/metadata.name")
+                    if t_ns == kernel_ns:
+                        violations.append(f"W20_KERNEL_NS_IN_NP {np_name}: kernel namespace leaked when usesKernel=false")
+
+    return sorted(violations)
+
+
+def audit_rendered_vcluster_values(
+    vals: dict[str, Any],
+    inst: dict[str, Any],
+    stream: dict[str, Any],
+    compliance: dict[str, Any],
+    approved_images: dict[str, list[tuple[str, str]]] | None = None,
+    allowed_short_mirror_repos: dict[str, str] | None = None,
+) -> list[str]:
+    """Audits rendered charts/vcluster-values against W1, W3, W6, W8, W20, W21, W24, W32, U2, U6, U10."""
+    violations: list[str] = []
+    name = stream["name"]
+    ns = f"stream-{name}"
+    release = f"vc-{name}"
+    prefix = inst["labelPrefix"]
+    lifecycle = stream["lifecycle"]
+    expected_replicas = 1 if lifecycle in ("active", "draining") else 0
+    size = inst["sizes"][stream["size"]]
+    ring = inst["rings"][str(stream["ring"])]
+
+    # 1. Delegate to WS1a W32 audit.
+    w32_violations = SUPPLY_CHAIN.audit_vcluster_values(vals, compliance, approved_images=approved_images)
+    if allowed_short_mirror_repos:
+        # Narrowly permit only exact known synthetic mirror repos (e.g. suedlicht's `library/vcluster-oss`),
+        # while still enforcing every forbidden commercial pattern, digest pin, and pro-key rule.
+        filtered: list[str] = []
+        for v in w32_violations:
+            if (
+                v.startswith("W32_VCLUSTER_IMAGE_REPO ")
+                and vals.get("controlPlane", {}).get("statefulSet", {}).get("image", {}).get("repository")
+                == allowed_short_mirror_repos.get("vcluster")
+            ):
+                continue
+            if (
+                v.startswith("W32_K8S_IMAGE_REPO ")
+                and vals.get("controlPlane", {}).get("distro", {}).get("k8s", {}).get("image", {}).get("repository")
+                == allowed_short_mirror_repos.get("kubernetes")
+            ):
+                continue
+            filtered.append(v)
+        w32_violations = filtered
+    violations.extend(w32_violations)
+
+    # 2. W21: no budgets or prices.
+    for hit in _collect_forbidden_keys(vals, _is_w21_forbidden_key):
+        violations.append(f"W21_FORBIDDEN_KEY: {hit}")
+
+    # 3. W3: no factory keys.
+    for hit in _collect_forbidden_keys(vals, lambda k: "factory" in k.lower()):
+        violations.append(f"W3_FACTORY_KEY: {hit}")
+
+    # 4. W24 & W6: policies disabled, networkPolicies not synced.
+    if vals.get("sync", {}).get("toHost", {}).get("networkPolicies", {}).get("enabled") is not False:
+        violations.append("W24_NETPOL_SYNC_ENABLED")
+    policies = vals.get("policies", {})
+    if (
+        policies.get("podSecurityStandard") != ""
+        or policies.get("resourceQuota", {}).get("enabled") is not False
+        or policies.get("limitRange", {}).get("enabled") is not False
+        or policies.get("networkPolicy", {}).get("enabled") is not False
+    ):
+        violations.append(f"W6_POLICIES_NOT_DISABLED: {policies!r}")
+
+    # 5. Control plane: replicas, SQLite on Retain PVC, placement, labels, unique SA issuer.
+    cp = vals.get("controlPlane", {})
+    if cp.get("backingStore", {}).get("database", {}).get("embedded", {}).get("enabled") is not True:
+        violations.append("VC_SQLITE_NOT_ENABLED")
+    sts = cp.get("statefulSet", {})
+    if sts.get("highAvailability", {}).get("replicas") != expected_replicas:
+        violations.append(
+            f"U2_CP_REPLICAS: expected {expected_replicas} for lifecycle={lifecycle}, found {sts.get('highAvailability', {}).get('replicas')!r}"
+        )
+    pvc = sts.get("persistence", {}).get("volumeClaim", {})
+    if (
+        pvc.get("enabled") is not True
+        or pvc.get("retentionPolicy") != "Retain"
+        or pvc.get("storageClass") != inst["storage"]["controlPlaneClass"]
+        or str(pvc.get("size")) != str(size["controlPlane"]["storage"])
+    ):
+        violations.append(f"W37_CP_PVC: unexpected persistence {pvc!r}")
+    sched = sts.get("scheduling", {})
+    if sched.get("priorityClassName") != "workspace-control-plane":
+        violations.append("W23_CP_PRIORITY_CLASS")
+    if sched.get("nodeSelector") != inst["pools"]["controlPlane"]["nodeSelector"]:
+        violations.append("U10_CP_NODE_SELECTOR")
+    pod_labels = sts.get("pods", {}).get("labels", {})
+    if pod_labels.get(f"{prefix}/stream") != name or pod_labels.get(f"{prefix}/task") != "betrieb":
+        violations.append(f"W12_CP_POD_LABELS: {pod_labels!r}")
+    if "vcluster.loft.sh/managed-by" in pod_labels:
+        violations.append("U3_CP_MARKER_LABEL")
+
+    expected_issuer_arg = f"--service-account-issuer=https://sa.{name}.{inst['entry']['domain']}"
+    extra_args = cp.get("distro", {}).get("k8s", {}).get("apiServer", {}).get("extraArgs", [])
+    if expected_issuer_arg not in extra_args:
+        violations.append(f"U5_SA_ISSUER_MISSING: expected {expected_issuer_arg!r} in {extra_args!r}")
+
+    # 6. Exported kubeconfigs (U6, W8).
+    ekc = vals.get("exportKubeConfig", {})
+    if "secret" in ekc:
+        violations.append("U6_EXPORT_SECRET_CONFLICT: exportKubeConfig.secret must not be set with additionalSecrets")
+    add_secrets = {s.get("name"): s for s in ekc.get("additionalSecrets", []) if isinstance(s, dict)}
+    expected_server = f"https://{release}.{ns}.svc:443"
+    acc = add_secrets.get(f"{release}-access")
+    cd = add_secrets.get(f"{release}-coredns")
+    if not acc or acc.get("server") != expected_server or acc.get("namespace") != ns:
+        violations.append(f"U6_ACCESS_SECRET: {acc!r}")
+    if (
+        not cd
+        or cd.get("server") != expected_server
+        or cd.get("namespace") != ns
+        or cd.get("serviceAccount") != {"name": "coredns", "namespace": "kube-system", "clusterRole": "view"}
+    ):
+        violations.append(f"U6_COREDNS_SECRET: {cd!r}")
+
+    # 7. Sync + placement/runtime/priority (U10).
+    to_host = vals.get("sync", {}).get("toHost", {})
+    from_host = vals.get("sync", {}).get("fromHost", {})
+    pods = to_host.get("pods", {})
+    if pods.get("enabled") is not True or pods.get("priorityClassName") != "workspace-workload":
+        violations.append(f"U10_WORKLOAD_PRIORITY: {pods!r}")
+    expected_rc = inst["runtimes"]["sandboxed"] if stream["runtime"] == "sandboxed" else ""
+    if pods.get("runtimeClassName") != expected_rc:
+        violations.append(f"U10_RUNTIME_CLASS: expected {expected_rc!r}, found {pods.get('runtimeClassName')!r}")
+    expected_tols = [f"{prefix}/pool={name}:NoSchedule"] if stream["pool"] == "own" else []
+    if pods.get("enforceTolerations") != expected_tols:
+        violations.append(f"U10_TOLERATIONS: expected {expected_tols!r}, found {pods.get('enforceTolerations')!r}")
+    expected_node_sel = (
+        {f"{prefix}/pool": name} if stream["pool"] == "own" else inst["pools"]["shared"]["nodeSelector"]
+    )
+    if from_host.get("nodes", {}).get("enabled") is not False:
+        violations.append("VC_NODE_SYNC_ENABLED")
+    if from_host.get("nodes", {}).get("selector", {}).get("labels") != expected_node_sel:
+        violations.append(
+            f"U10_WORKLOAD_NODE_SELECTOR: expected {expected_node_sel!r}, found {from_host.get('nodes', {}).get('selector', {}).get('labels')!r}"
+        )
+    if from_host.get("runtimeClasses", {}).get("enabled") is not True:
+        violations.append("U10_RUNTIMECLASSES_DISABLED")
+    for res_key in ("services", "persistentVolumeClaims"):
+        if to_host.get(res_key, {}).get("enabled") is not True:
+            violations.append(f"VC_SYNC_DISABLED_{res_key}")
+    for mount_key in ("configMaps", "secrets"):
+        if to_host.get(mount_key, {}).get("enabled") is not True or to_host.get(mount_key, {}).get("all") is not False:
+            violations.append(f"VC_MOUNT_ONLY_{mount_key}")
+    has_rw_pin = "rewriteHosts" in ring["images"]
+    rw_enabled = pods.get("rewriteHosts", {}).get("enabled")
+    if has_rw_pin and rw_enabled is not True:
+        violations.append("VC_REWRITEHOSTS_EXPECTED_ENABLED")
+    if not has_rw_pin and rw_enabled is not False:
+        violations.append("VC_REWRITEHOSTS_EXPECTED_DISABLED")
+
+    # 8. Service replication (W20, U9).
+    rep = vals.get("networking", {}).get("replicateServices", {})
+    fh = rep.get("fromHost", [])
+    th = rep.get("toHost", [])
+    expected_fh = [
+        {"from": inst["core"]["gateway"]["service"], "to": "workspace/gateway"},
+        {"from": inst["core"]["telemetry"]["service"], "to": "workspace/telemetry"},
+    ]
+    if stream["usesKernel"]:
+        expected_fh.append({"from": inst["core"]["kernel"]["service"], "to": "workspace/kernel"})
+    expected_fh.append({"from": f"{ns}/kube-dns-x-kube-system-x-{release}", "to": "kube-system/kube-dns"})
+    for reach in stream.get("reaches", []):
+        expected_fh.append(
+            {
+                "from": f"stream-{reach['stream']}/offer-{reach['service']}",
+                "to": f"workspace/{reach['stream']}-{reach['service']}",
+            }
+        )
+    if fh != expected_fh:
+        violations.append(f"W20_U9_REPLICATE_FROM_HOST: expected {expected_fh!r}, found {fh!r}")
+    if not stream["usesKernel"] and any(
+        item.get("to") == "workspace/kernel" or item.get("from") == inst["core"]["kernel"]["service"]
+        for item in fh
+    ):
+        violations.append("W20_KERNEL_REPLICATED_WHEN_FALSE")
+    expected_th = [
+        {"from": f"{offer['namespace']}/{offer['service']}", "to": f"offer-{offer['service']}"}
+        for offer in stream.get("offers", [])
+    ]
+    if th != expected_th:
+        violations.append(f"U9_REPLICATE_TO_HOST: expected {expected_th!r}, found {th!r}")
+
+    # 9. RBAC clusterRole omitted on detached, volume snapshot rules disabled (W29, W36).
+    rbac = vals.get("rbac", {})
+    if rbac.get("enableVolumeSnapshotRules", {}).get("enabled") is not False:
+        violations.append("W29_VOLUME_SNAPSHOT_RULES_ENABLED")
+    expected_cr_enabled: Any = False if lifecycle == "detached" else "auto"
+    if rbac.get("clusterRole", {}).get("enabled") != expected_cr_enabled:
+        violations.append(
+            f"W36_CLUSTERROLE_LIFECYCLE: expected {expected_cr_enabled!r}, found {rbac.get('clusterRole', {}).get('enabled')!r}"
+        )
+
+    return sorted(violations)
+
+
+def _overlay_approved_pins(inst: dict[str, Any], pins: dict[str, Any], mirror_host: str) -> dict[str, Any]:
+    """Overlays the WS1a approved image pins under an installation's mirror host."""
+    cloned = copy.deepcopy(inst)
+    imgs = pins["defaultRing"]["images"]
+    for ring in cloned["rings"].values():
+        ring["images"] = {
+            "vcluster": f"{mirror_host}/mirror/{imgs['vcluster']['repository']}:{imgs['vcluster']['tag']}@{imgs['vcluster']['digest']}",
+            "kubernetes": f"{mirror_host}/mirror/{imgs['kubernetes']['repository']}:{imgs['kubernetes']['tag']}@{imgs['kubernetes']['digest']}",
+            "coredns": f"{mirror_host}/mirror/{imgs['coredns']['repository']}:{imgs['coredns']['tag']}@{imgs['coredns']['digest']}",
+            "rewriteHosts": f"{mirror_host}/mirror/{imgs['rewriteHosts']['repository']}:{imgs['rewriteHosts']['tag']}@{imgs['rewriteHosts']['digest']}",
+        }
+    return cloned
+
+
+def _substitute_tokens(obj: Any, replacements: list[tuple[str, str]]) -> Any:
+    if isinstance(obj, str):
+        out = obj
+        for old, new in replacements:
+            out = out.replace(old, new)
+        return out
+    if isinstance(obj, list):
+        return [_substitute_tokens(item, replacements) for item in obj]
+    if isinstance(obj, dict):
+        return {
+            _substitute_tokens(k, replacements): _substitute_tokens(v, replacements)
+            for k, v in obj.items()
+        }
+    return obj
+
+
+class BoundaryAndVClusterValuesTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.pins = SUPPLY_CHAIN.load_ring_defaults()
+        cls.compliance = cls.pins["ossCompliance"]
+        cls.approved_images = SUPPLY_CHAIN.build_approved_images(cls.pins)
+        cls.inst_schema = json.loads((SCHEMAS_DIR / "installation.schema.json").read_text(encoding="utf-8"))
+        cls.stream_schema = json.loads((SCHEMAS_DIR / "stream.schema.json").read_text(encoding="utf-8"))
+
+    def _render_from_dicts(
+        self,
+        inst_doc: dict[str, Any],
+        stream_doc: dict[str, Any],
+    ) -> tuple[str, list[dict[str, Any]], str, dict[str, Any]]:
+        rel = f"vc-{stream_doc['stream']['name']}"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            inst_p = tmp_dir / "installation.yaml"
+            stream_p = tmp_dir / "stream.yaml"
+            inst_p.write_text(yaml.safe_dump(inst_doc, sort_keys=False), encoding="utf-8")
+            stream_p.write_text(yaml.safe_dump(stream_doc, sort_keys=False), encoding="utf-8")
+            b_raw, b_docs = render_boundary([inst_p, stream_p], release_name=rel)
+            v_raw, v_vals = render_vcluster_values([inst_p, stream_p], release_name=rel)
+            return b_raw, b_docs, v_raw, v_vals
+
+    def test_ci_values_validate_against_schemas_and_render_cleanly(self) -> None:
+        inst_validator = jsonschema.Draft202012Validator(self.inst_schema)
+        stream_validator = jsonschema.Draft202012Validator(self.stream_schema)
+
+        for chart_dir in (BOUNDARY_CHART, VCLUSTER_VALUES_CHART):
+            ci_path = chart_dir / "ci" / "default-values.yaml"
+            with self.subTest(chart=chart_dir.name):
+                combined = yaml.safe_load(ci_path.read_text(encoding="utf-8"))
+                inst_doc = {"schema": combined["schema"], "installation": combined["installation"]}
+                stream_doc = {"schema": combined["schema"], "stream": combined["stream"]}
+                self.assertEqual(list(inst_validator.iter_errors(inst_doc)), [])
+                self.assertEqual(list(stream_validator.iter_errors(stream_doc)), [])
+
+        b_ci = BOUNDARY_CHART / "ci" / "default-values.yaml"
+        v_ci = VCLUSTER_VALUES_CHART / "ci" / "default-values.yaml"
+        ci_data = yaml.safe_load(b_ci.read_text(encoding="utf-8"))
+        _, b_docs = render_boundary([b_ci], release_name="pre-ci-check")
+        self.assertEqual(
+            audit_boundary_manifests(b_docs, ci_data["installation"], ci_data["stream"], self.compliance),
+            [],
+        )
+        _, v_vals = render_vcluster_values([v_ci], release_name="pre-ci-check")
+        self.assertEqual(
+            audit_rendered_vcluster_values(
+                v_vals,
+                ci_data["installation"],
+                ci_data["stream"],
+                self.compliance,
+                approved_images=self.approved_images,
+            ),
+            [],
+        )
+
+    def test_all_fixtures_across_lifecycles_modes_and_uses_kernel(self) -> None:
+        suedlicht_short_repos = {
+            "vcluster": "library/vcluster-oss",
+            "kubernetes": "library/kubernetes",
+        }
+        fixture_sets: list[tuple[str, Path, Path, dict[str, str] | None]] = [
+            ("nordwerk", FIXTURES_DIR / "nordwerk" / "installation.yaml", FIXTURES_DIR / "nordwerk" / "streams", None),
+            (
+                "nordwerk-zentrale-swap",
+                FIXTURES_DIR / "nordwerk" / "zentrale-swap" / "installation.yaml",
+                FIXTURES_DIR / "nordwerk" / "streams",
+                None,
+            ),
+            (
+                "suedlicht",
+                FIXTURES_DIR / "suedlicht" / "installation.yaml",
+                FIXTURES_DIR / "suedlicht" / "streams",
+                suedlicht_short_repos,
+            ),
+        ]
+        seen_lifecycles: set[str] = set()
+        seen_uses_kernel: set[bool] = set()
+        seen_pools: set[str] = set()
+        seen_runtimes: set[str] = set()
+        seen_access: set[str] = set()
+        seen_apiserver_modes: set[str] = set()
+
+        for label, inst_path, streams_dir, short_repos in fixture_sets:
+            inst = yaml.safe_load(inst_path.read_text(encoding="utf-8"))["installation"]
+            seen_apiserver_modes.add(inst["host"]["apiServerEgress"])
+            for stream_path in sorted(streams_dir.glob("*.yaml")):
+                stream = yaml.safe_load(stream_path.read_text(encoding="utf-8"))["stream"]
+                rel = f"vc-{stream['name']}"
+                seen_lifecycles.add(stream["lifecycle"])
+                seen_uses_kernel.add(stream["usesKernel"])
+                seen_pools.add(stream["pool"])
+                seen_runtimes.add(stream["runtime"])
+                seen_access.add(stream["access"])
+                with self.subTest(fixture=label, stream=stream["name"]):
+                    b_raw, b_docs = render_boundary([inst_path, stream_path], release_name=rel)
+                    self.assertNotIn("workspace.example.org", b_raw, "placeholder leaked into boundary")
+                    b_violations = audit_boundary_manifests(b_docs, inst, stream, self.compliance)
+                    self.assertEqual(b_violations, [], f"boundary violations: {b_violations}")
+
+                    v_raw, v_vals = render_vcluster_values([inst_path, stream_path], release_name=rel)
+                    self.assertNotIn("workspace.example.org", v_raw, "placeholder leaked into vcluster-values")
+                    v_violations = audit_rendered_vcluster_values(
+                        v_vals,
+                        inst,
+                        stream,
+                        self.compliance,
+                        allowed_short_mirror_repos=short_repos,
+                    )
+                    self.assertEqual(v_violations, [], f"vcluster-values violations: {v_violations}")
+
+        self.assertEqual(seen_lifecycles, {"active", "draining", "sleeping", "detached"})
+        self.assertEqual(seen_uses_kernel, {True, False})
+        self.assertEqual(seen_pools, {"shared", "own"})
+        self.assertEqual(seen_runtimes, {"default", "sandboxed"})
+        self.assertEqual(seen_access, {"gitops", "admin"})
+        self.assertEqual(seen_apiserver_modes, {"cniEntity", "cidrs"})
+
+    def test_real_ws1a_pins_pass_strict_w32_approved_image_audit_for_both_fixtures(self) -> None:
+        for fixture_name, mirror_host, stream_file in (
+            ("nordwerk", "registry.nordwerk.example.org", "lagerplanung.yaml"),
+            ("suedlicht", "mirror.suedlicht.example.net", "harbor-ops.yaml"),
+        ):
+            with self.subTest(fixture=fixture_name):
+                inst_doc = yaml.safe_load(
+                    (FIXTURES_DIR / fixture_name / "installation.yaml").read_text(encoding="utf-8")
+                )
+                stream_doc = yaml.safe_load(
+                    (FIXTURES_DIR / fixture_name / "streams" / stream_file).read_text(encoding="utf-8")
+                )
+                inst_doc["installation"] = _overlay_approved_pins(
+                    inst_doc["installation"], self.pins, mirror_host
+                )
+                _, b_docs, _, v_vals = self._render_from_dicts(inst_doc, stream_doc)
+                self.assertEqual(
+                    audit_boundary_manifests(
+                        b_docs, inst_doc["installation"], stream_doc["stream"], self.compliance
+                    ),
+                    [],
+                )
+                self.assertEqual(
+                    audit_rendered_vcluster_values(
+                        v_vals,
+                        inst_doc["installation"],
+                        stream_doc["stream"],
+                        self.compliance,
+                        approved_images=self.approved_images,
+                    ),
+                    [],
+                )
+
+    def test_w3_factory_name_never_renders_any_object_or_changes_output(self) -> None:
+        for fixture_name, stream_file in (
+            ("nordwerk", "lagerplanung.yaml"),
+            ("suedlicht", "beacon-lab.yaml"),
+        ):
+            with self.subTest(fixture=fixture_name):
+                inst_a = yaml.safe_load(
+                    (FIXTURES_DIR / fixture_name / "installation.yaml").read_text(encoding="utf-8")
+                )
+                inst_b = copy.deepcopy(inst_a)
+                inst_b["installation"]["factory"] = "distinct-factory-sentinel"
+                stream_doc = yaml.safe_load(
+                    (FIXTURES_DIR / fixture_name / "streams" / stream_file).read_text(encoding="utf-8")
+                )
+                b_raw_a, _, v_raw_a, _ = self._render_from_dicts(inst_a, stream_doc)
+                b_raw_b, _, v_raw_b, _ = self._render_from_dicts(inst_b, stream_doc)
+                self.assertEqual(b_raw_a, b_raw_b, "charts/boundary must not depend on installation.factory (W3)")
+                self.assertEqual(v_raw_a, v_raw_b, "charts/vcluster-values must not depend on installation.factory (W3)")
+                self.assertNotIn("distinct-factory-sentinel", b_raw_b)
+                self.assertNotIn("distinct-factory-sentinel", v_raw_b)
+
+    def test_w7_disjoint_vocabulary_zero_cross_leakage_and_input_only_diffs(self) -> None:
+        # 1. Static check_rules W7 universality across both charts.
+        w7_findings = [
+            f
+            for f in CHECK_RULES.check_w7_universality(REPO_ROOT)
+            if f.path.startswith(("charts/boundary/", "charts/vcluster-values/"))
+        ]
+        self.assertEqual(w7_findings, [], f"W7 violations in charts: {[f.format() for f in w7_findings]}")
+
+        # 2. Zero cross-fixture literal leakage across ALL nordwerk vs suedlicht renders.
+        nordwerk_literals = [
+            "nordwerk",
+            "lagerplanung",
+            "abrechnung",
+            "versand",
+            "werkstatt",
+            "pruefstand",
+            "id-sys",
+            "idp-http",
+            "idp-core",
+            "argocd-sys",
+            "ws-ctrl",
+            "kern-sys",
+            "kernel-api",
+            "kernel-node",
+            "edge-gw",
+            "model-gateway",
+            "edge-gateway",
+            "obs-sys",
+            "otel-collector",
+            "edge-entry",
+            "stream-api-gw",
+            "gp3-retain",
+            "nw.example.org",
+            "ws.nordwerk.example.org",
+            "lager-api",
+            "fracht",
+            "status-feed",
+            "kata",
+            "shared-workloads",
+        ]
+        suedlicht_literals = [
+            "suedlicht",
+            "anchor-old",
+            "beacon-lab",
+            "compass-dr",
+            "harbor-ops",
+            "lantern-dev",
+            "deploy-ctrl",
+            "delivery-agent",
+            "reconcile-ns",
+            "layer-reconciler",
+            "core-engine",
+            "engine-svc",
+            "engine-core",
+            "egress-hub",
+            "proxy-router",
+            "tele-sys",
+            "trace-ingest",
+            "ingress-mesh",
+            "tenant-gw",
+            "dns-system",
+            "node-dns",
+            "ssd-preserve",
+            "sl.example.net",
+            "mesh.suedlicht.example.net",
+            "berth-api",
+            "dock",
+            "gvisor",
+            "cp-nodes",
+            "general-nodes",
+            "198.51.100.0/24",
+            "192.0.2.10/32",
+        ]
+
+        nw_inst = FIXTURES_DIR / "nordwerk" / "installation.yaml"
+        sl_inst = FIXTURES_DIR / "suedlicht" / "installation.yaml"
+        for sp in sorted((FIXTURES_DIR / "nordwerk" / "streams").glob("*.yaml")):
+            rel = f"vc-{sp.stem}"
+            combined = render_boundary([nw_inst, sp], rel)[0] + "\n" + render_vcluster_values([nw_inst, sp], rel)[0]
+            for tok in suedlicht_literals:
+                self.assertNotIn(tok, combined, f"suedlicht literal {tok!r} leaked into nordwerk/{sp.stem}")
+
+        for sp in sorted((FIXTURES_DIR / "suedlicht" / "streams").glob("*.yaml")):
+            rel = f"vc-{sp.stem}"
+            combined = render_boundary([sl_inst, sp], rel)[0] + "\n" + render_vcluster_values([sl_inst, sp], rel)[0]
+            for tok in nordwerk_literals:
+                self.assertNotIn(tok, combined, f"nordwerk literal {tok!r} leaked into suedlicht/{sp.stem}")
+
+        # 3. Structural proof: two completely disjoint vocabularies with identical topology differ ONLY
+        # where inputs differ (every string and port token is distinct, including distinct input ports so
+        # no port-number collision exists with K8s/vCluster constants).
+        inst_alpha = yaml.safe_load(nw_inst.read_text(encoding="utf-8"))
+        stream_alpha = yaml.safe_load(
+            (FIXTURES_DIR / "nordwerk" / "streams" / "lagerplanung.yaml").read_text(encoding="utf-8")
+        )
+        # Set distinct port values on alpha so every input port maps 1-to-1 to beta without colliding with 8443/1053/53.
+        inst_alpha["installation"]["host"]["dns"]["port"] = 5301
+        inst_alpha["installation"]["core"]["gateway"]["port"] = 18001
+        inst_alpha["installation"]["core"]["telemetry"]["port"] = 18002
+        inst_alpha["installation"]["core"]["kernel"]["port"] = 18003
+        inst_alpha["installation"]["identity"]["port"] = 18004
+        stream_alpha["stream"]["offers"][0]["port"] = 18005
+        stream_alpha["stream"]["reaches"][0]["port"] = 18006
+
+        string_replacements = sorted(
+            [
+                ("ws.nordwerk.example.org", "tenancy.meridian.example.invalid"),
+                ("streams.nordwerk.example.org", "api.meridian.example.invalid"),
+                ("registry.nordwerk.example.org", "oci.meridian.example.invalid"),
+                ("id.nordwerk.example.org", "sso.meridian.example.invalid"),
+                ("nw.example.org", "node.meridian.example.invalid"),
+                ("nordwerk-eu", "meridian-west"),
+                ("nordwerk", "meridian"),
+                ("lagerplanung", "foundry-core"),
+                ("lager-api", "forge-rpc"),
+                ("lager", "forge-ns"),
+                ("versand", "dispatch-hub"),
+                ("status-feed", "event-bus"),
+                ("id-sys", "auth-ns"),
+                ("idp-http", "sso-svc"),
+                ("idp-core", "sso-pod"),
+                ("argocd-sys", "gitops-ns"),
+                ("argocd-application-controller", "gitops-sync-pod"),
+                ("ws-ctrl", "operator-ns"),
+                ("workspace-controller", "tenant-operator"),
+                ("kern-sys", "engine-ns"),
+                ("kernel-api", "engine-rpc"),
+                ("kernel-node", "engine-pod"),
+                ("edge-gw", "egress-ns"),
+                ("model-gateway", "egress-svc"),
+                ("edge-gateway", "egress-pod"),
+                ("obs-sys", "metrics-ns"),
+                ("otel-collector", "span-sink"),
+                ("edge-entry", "ingress-ns"),
+                ("stream-api-gw", "ingress-gw"),
+                ("gp3-retain", "nvme-keep"),
+                ("shared-workloads", "common-tier"),
+                ("kube-system", "host-dns-ns"),
+                ("k8s-app", "dns-role"),
+                ("kube-dns", "host-resolver"),
+            ],
+            key=lambda pair: -len(pair[0]),
+        )
+        port_replacements = {
+            5301: 6301,
+            18001: 28001,
+            18002: 28002,
+            18003: 28003,
+            18004: 28004,
+            18005: 28005,
+            18006: 28006,
+        }
+
+        inst_beta = _substitute_tokens(copy.deepcopy(inst_alpha), string_replacements)
+        stream_beta = _substitute_tokens(copy.deepcopy(stream_alpha), string_replacements)
+        inst_beta["installation"]["pools"]["controlPlane"]["nodeSelector"] = {
+            "node.meridian.example.invalid/pool": "cp-tier"
+        }
+        inst_beta["installation"]["host"]["dns"]["port"] = 6301
+        inst_beta["installation"]["core"]["gateway"]["port"] = 28001
+        inst_beta["installation"]["core"]["telemetry"]["port"] = 28002
+        inst_beta["installation"]["core"]["kernel"]["port"] = 28003
+        inst_beta["installation"]["identity"]["port"] = 28004
+        stream_beta["stream"]["offers"][0]["port"] = 28005
+        stream_beta["stream"]["reaches"][0]["port"] = 28006
+
+        _, b_docs_alpha, _, v_vals_alpha = self._render_from_dicts(inst_alpha, stream_alpha)
+        _, b_docs_beta, _, v_vals_beta = self._render_from_dicts(inst_beta, stream_beta)
+
+        # Protect Kubernetes/vCluster protocol constants (`kube-dns-x-kube-system-x-`, `kube-system/kube-dns`,
+        # CoreDNS SA `namespace: kube-system`), then substitute ONLY input-derived tokens.
+        protected = [
+            ("kube-dns-x-kube-system-x-", "__CONST_KUBE_DNS_PREFIX__"),
+            ("kube-system/kube-dns", "__CONST_KUBE_DNS_VIRTUAL__"),
+            ("  namespace: kube-system", "__CONST_KUBE_SYS_NS__"),
+        ]
+
+        def _normalize_alpha_to_beta(obj: Any) -> Any:
+            s = yaml.safe_dump(obj, sort_keys=True)
+            for k, tok in protected:
+                s = s.replace(k, tok)
+            for old, new in string_replacements:
+                s = s.replace(old, new)
+            s = s.replace(
+                "node.meridian.example.invalid/pool: control-plane",
+                "node.meridian.example.invalid/pool: cp-tier",
+            )
+            for old_p, new_p in port_replacements.items():
+                s = s.replace(f"'{old_p}'", f"'{new_p}'")
+                s = re.sub(rf"\b{old_p}\b", str(new_p), s)
+            for k, tok in protected:
+                s = s.replace(tok, k)
+            return yaml.safe_load(s)
+
+        self.assertEqual(
+            _normalize_alpha_to_beta(b_docs_alpha),
+            b_docs_beta,
+            "charts/boundary differed outside input-derived fields (W7)",
+        )
+        self.assertEqual(
+            _normalize_alpha_to_beta(v_vals_alpha),
+            v_vals_beta,
+            "charts/vcluster-values differed outside input-derived fields (W7)",
+        )
+
+    def test_w18_zentrale_swap_changes_only_zentrale_targets(self) -> None:
+        base_inst = FIXTURES_DIR / "nordwerk" / "installation.yaml"
+        swap_inst = FIXTURES_DIR / "nordwerk" / "zentrale-swap" / "installation.yaml"
+        stream_p = FIXTURES_DIR / "nordwerk" / "streams" / "lagerplanung.yaml"
+        _, b_base = render_boundary([base_inst, stream_p], "vc-lagerplanung")
+        _, b_swap = render_boundary([swap_inst, stream_p], "vc-lagerplanung")
+
+        base_id = next(d for d in b_base if d["metadata"]["name"] == "allow-control-plane-to-identity")
+        swap_id = next(d for d in b_swap if d["metadata"]["name"] == "allow-control-plane-to-identity")
+        self.assertIn("namespaceSelector", base_id["spec"]["egress"][0]["to"][0])
+        self.assertIn("ipBlock", swap_id["spec"]["egress"][0]["to"][0])
+
+        base_cni = next(d for d in b_base if d["kind"] == "CiliumNetworkPolicy")
+        swap_cni = next(d for d in b_swap if d["kind"] == "CiliumNetworkPolicy")
+        self.assertIn("id.nordwerk.example.org", yaml.safe_dump(base_cni))
+        self.assertIn("sso.alt-id.nordwerk.example.org", yaml.safe_dump(swap_cni))
+
+        # Core quotas and namespace remain identical across Zentrale swap.
+        base_ns = next(d for d in b_base if d["kind"] == "Namespace")
+        swap_ns = next(d for d in b_swap if d["kind"] == "Namespace")
+        self.assertEqual(base_ns, swap_ns)
+
+    def test_storage_quantity_summation_edge_cases(self) -> None:
+        inst_doc = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "installation.yaml").read_text(encoding="utf-8"))
+        stream_doc = yaml.safe_load(
+            (FIXTURES_DIR / "nordwerk" / "streams" / "lagerplanung.yaml").read_text(encoding="utf-8")
+        )
+        inst_doc["installation"]["sizes"]["small"]["controlPlane"]["storage"] = "500Mi"
+        inst_doc["installation"]["sizes"]["small"]["workloads"]["storage"] = "2Gi"
+        _, b_docs, _, _ = self._render_from_dicts(inst_doc, stream_doc)
+        st_rq = next(d for d in b_docs if d["metadata"]["name"] == "storage-objects-quota")
+        self.assertEqual(st_rq["spec"]["hard"]["requests.storage"], "2548Mi")
+
+        inst_doc["installation"]["sizes"]["small"]["controlPlane"]["storage"] = "1.5Gi"
+        inst_doc["installation"]["sizes"]["small"]["workloads"]["storage"] = "2.5Gi"
+        _, b_docs2, _, _ = self._render_from_dicts(inst_doc, stream_doc)
+        st_rq2 = next(d for d in b_docs2 if d["metadata"]["name"] == "storage-objects-quota")
+        self.assertEqual(st_rq2["spec"]["hard"]["requests.storage"], "4Gi")
+
+    def test_invalid_inputs_fail_closed_in_helm_template(self) -> None:
+        base_inst = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "installation.yaml").read_text(encoding="utf-8"))
+        base_stream = yaml.safe_load(
+            (FIXTURES_DIR / "nordwerk" / "streams" / "lagerplanung.yaml").read_text(encoding="utf-8")
+        )
+
+        # H1: Empty values (bare `helm template` with NO -f flags) must fail closed on BOTH charts.
+        for chart_dir in (BOUNDARY_CHART, VCLUSTER_VALUES_CHART):
+            with self.subTest(case=f"empty_values_{chart_dir.name}"):
+                p = subprocess.run(
+                    ["helm", "template", "vc-empty", str(chart_dir)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(p.returncode, 0)
+                self.assertIn("installation values are required", p.stderr)
+
+        # Partial input (installation without stream) must fail closed with exact error.
+        for chart_dir in (BOUNDARY_CHART, VCLUSTER_VALUES_CHART):
+            with self.subTest(case=f"missing_stream_{chart_dir.name}"):
+                p = subprocess.run(
+                    [
+                        "helm",
+                        "template",
+                        "vc-bad",
+                        str(chart_dir),
+                        "-f",
+                        str(FIXTURES_DIR / "nordwerk" / "installation.yaml"),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(p.returncode, 0)
+                self.assertIn("stream values are required", p.stderr)
+
+        cases: list[tuple[str, Path, tuple[dict[str, Any], dict[str, Any]], str]] = []
+
+        s_bad_size = copy.deepcopy(base_stream)
+        s_bad_size["stream"]["size"] = "nonexistent"
+        cases.append(("unknown_size", BOUNDARY_CHART, (base_inst, s_bad_size), "not found in installation.sizes"))
+
+        s_bad_ring = copy.deepcopy(base_stream)
+        s_bad_ring["stream"]["ring"] = 99
+        cases.append(("unknown_ring", VCLUSTER_VALUES_CHART, (base_inst, s_bad_ring), "not found in installation.rings"))
+
+        s_bad_lc = copy.deepcopy(base_stream)
+        s_bad_lc["stream"]["lifecycle"] = "paused"
+        cases.append(("invalid_lifecycle", BOUNDARY_CHART, (base_inst, s_bad_lc), "invalid stream.lifecycle"))
+
+        i_both_id = copy.deepcopy(base_inst)
+        i_both_id["installation"]["identity"]["egressCidrs"] = ["198.51.100.1/32"]
+        cases.append(
+            (
+                "identity_both",
+                BOUNDARY_CHART,
+                (i_both_id, base_stream),
+                "either service+podSelector or egressCidrs, not both",
+            )
+        )
+
+        i_empty_cidrs = copy.deepcopy(base_inst)
+        i_empty_cidrs["installation"]["host"]["apiServerEgress"] = "cidrs"
+        i_empty_cidrs["installation"]["host"]["apiServerCidrs"] = []
+        i_empty_cidrs["installation"]["host"]["apiServerPort"] = 6443
+        cases.append(
+            (
+                "cidrs_empty",
+                BOUNDARY_CHART,
+                (i_empty_cidrs, base_stream),
+                "apiServerCidrs must be non-empty",
+            )
+        )
+
+        i_missing_port = copy.deepcopy(base_inst)
+        i_missing_port["installation"]["host"]["apiServerEgress"] = "cidrs"
+        i_missing_port["installation"]["host"]["apiServerCidrs"] = ["192.0.2.10/32"]
+        cases.append(
+            (
+                "cidrs_missing_port",
+                BOUNDARY_CHART,
+                (i_missing_port, base_stream),
+                "apiServerPort is required when host.apiServerEgress is cidrs",
+            )
+        )
+
+        i_extra_port = copy.deepcopy(base_inst)
+        i_extra_port["installation"]["host"]["apiServerPort"] = 6443
+        cases.append(
+            (
+                "cnientity_with_port",
+                BOUNDARY_CHART,
+                (i_extra_port, base_stream),
+                "apiServerPort must be omitted when host.apiServerEgress is cniEntity",
+            )
+        )
+
+        i_bad_cni = copy.deepcopy(base_inst)
+        i_bad_cni["installation"]["host"]["cniPolicyKind"] = "CalicoNetworkPolicy"
+        cases.append(
+            (
+                "unsupported_cni_kind",
+                BOUNDARY_CHART,
+                (i_bad_cni, base_stream),
+                "v1 supports CiliumNetworkPolicy only",
+            )
+        )
+
+        i_unpinned_vc = copy.deepcopy(base_inst)
+        i_unpinned_vc["installation"]["rings"]["1"]["images"][
+            "vcluster"
+        ] = "registry.nordwerk.example.org/mirror/loft-sh/vcluster-oss:0.37.7"
+        cases.append(
+            (
+                "unpinned_vcluster_image",
+                VCLUSTER_VALUES_CHART,
+                (i_unpinned_vc, base_stream),
+                "immutable @sha256",
+            )
+        )
+
+        i_unpinned_cd = copy.deepcopy(base_inst)
+        i_unpinned_cd["installation"]["rings"]["1"]["images"][
+            "coredns"
+        ] = "registry.nordwerk.example.org/mirror/coredns/coredns:1.12.1"
+        cases.append(
+            (
+                "unpinned_coredns_image",
+                BOUNDARY_CHART,
+                (i_unpinned_cd, base_stream),
+                "coredns image ref",
+            )
+        )
+
+        for case_name, chart_dir, (i_doc, s_doc), expected_err in cases:
+            with self.subTest(case=case_name):
+                with tempfile.TemporaryDirectory() as tmp:
+                    ip = Path(tmp) / "inst.yaml"
+                    sp = Path(tmp) / "stream.yaml"
+                    ip.write_text(yaml.safe_dump(i_doc, sort_keys=False), encoding="utf-8")
+                    sp.write_text(yaml.safe_dump(s_doc, sort_keys=False), encoding="utf-8")
+                    p = subprocess.run(
+                        ["helm", "template", "vc-bad", str(chart_dir), "-f", str(ip), "-f", str(sp)],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(p.returncode, 0, f"expected helm template failure for {case_name}")
+                    self.assertIn(expected_err, p.stderr, f"unexpected stderr for {case_name}: {p.stderr}")
+
+    def test_planted_faults_are_rejected(self) -> None:
+        nw_inst_p = FIXTURES_DIR / "nordwerk" / "installation.yaml"
+        nw_inst = yaml.safe_load(nw_inst_p.read_text(encoding="utf-8"))["installation"]
+        sl_inst_p = FIXTURES_DIR / "suedlicht" / "installation.yaml"
+        sl_inst = yaml.safe_load(sl_inst_p.read_text(encoding="utf-8"))["installation"]
+
+        lp_p = FIXTURES_DIR / "nordwerk" / "streams" / "lagerplanung.yaml"
+        lp_stream = yaml.safe_load(lp_p.read_text(encoding="utf-8"))["stream"]
+        ws_p = FIXTURES_DIR / "nordwerk" / "streams" / "werkstatt.yaml"
+        ws_stream = yaml.safe_load(ws_p.read_text(encoding="utf-8"))["stream"]
+        bl_p = FIXTURES_DIR / "suedlicht" / "streams" / "beacon-lab.yaml"
+        bl_stream = yaml.safe_load(bl_p.read_text(encoding="utf-8"))["stream"]
+
+        _, lp_b_docs = render_boundary([nw_inst_p, lp_p], "vc-lagerplanung")
+        _, lp_v_vals = render_vcluster_values([nw_inst_p, lp_p], "vc-lagerplanung")
+        _, ws_b_docs = render_boundary([nw_inst_p, ws_p], "vc-werkstatt")
+        _, ws_v_vals = render_vcluster_values([nw_inst_p, ws_p], "vc-werkstatt")
+        _, bl_b_docs = render_boundary([sl_inst_p, bl_p], "vc-beacon-lab")
+
+        self.assertEqual(audit_boundary_manifests(lp_b_docs, nw_inst, lp_stream, self.compliance), [])
+        self.assertEqual(audit_rendered_vcluster_values(lp_v_vals, nw_inst, lp_stream, self.compliance), [])
+        self.assertEqual(audit_boundary_manifests(ws_b_docs, nw_inst, ws_stream, self.compliance), [])
+        self.assertEqual(audit_rendered_vcluster_values(ws_v_vals, nw_inst, ws_stream, self.compliance), [])
+        self.assertEqual(audit_boundary_manifests(bl_b_docs, sl_inst, bl_stream, self.compliance), [])
+
+        with self.subTest(fault="enable sync.toHost.networkPolicies (W24)"):
+            mutated = copy.deepcopy(lp_v_vals)
+            mutated["sync"]["toHost"]["networkPolicies"]["enabled"] = True
+            v = audit_rendered_vcluster_values(mutated, nw_inst, lp_stream, self.compliance)
+            self.assertTrue(any("W24_" in m or "W32_REQUIRED_VALUE" in m for m in v), v)
+
+        with self.subTest(fault="omit Prune=false on Namespace (W37)"):
+            mutated = copy.deepcopy(lp_b_docs)
+            ns_obj = next(d for d in mutated if d["kind"] == "Namespace")
+            ns_obj["metadata"]["annotations"]["argocd.argoproj.io/sync-options"] = "Delete=false"
+            v = audit_boundary_manifests(mutated, nw_inst, lp_stream, self.compliance)
+            self.assertTrue(any("W37_NAMESPACE_PRUNE_PROTECT" in m for m in v), v)
+
+        with self.subTest(fault="render a Factory object (W3)"):
+            mutated = copy.deepcopy(lp_b_docs)
+            mutated.append(
+                {
+                    "apiVersion": "v1",
+                    "kind": "Factory",
+                    "metadata": {"name": "nordwerk", "namespace": "stream-lagerplanung"},
+                }
+            )
+            v = audit_boundary_manifests(mutated, nw_inst, lp_stream, self.compliance)
+            self.assertTrue(any("W3_FACTORY_OBJECT" in m for m in v), v)
+
+        with self.subTest(fault="expose kernel in NetworkPolicy when usesKernel=false (W20)"):
+            mutated = copy.deepcopy(ws_b_docs)
+            wl_core = next(d for d in mutated if d["metadata"]["name"] == "allow-workload-to-core")
+            wl_core["spec"]["egress"].append(
+                {
+                    "to": [
+                        {
+                            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kern-sys"}},
+                            "podSelector": {"matchLabels": {"app.kubernetes.io/name": "kernel-node"}},
+                        }
+                    ],
+                    "ports": [{"protocol": "TCP", "port": 8443}],
+                }
+            )
+            v = audit_boundary_manifests(mutated, nw_inst, ws_stream, self.compliance)
+            self.assertTrue(any("W20_LEAKED_KERNEL_EGRESS" in m for m in v), v)
+
+        with self.subTest(fault="expose workspace/kernel in replicateServices when usesKernel=false (W20)"):
+            mutated = copy.deepcopy(ws_v_vals)
+            mutated["networking"]["replicateServices"]["fromHost"].append(
+                {"from": "kern-sys/kernel-api", "to": "workspace/kernel"}
+            )
+            v = audit_rendered_vcluster_values(mutated, nw_inst, ws_stream, self.compliance)
+            self.assertTrue(any("W20_" in m for m in v), v)
+
+        with self.subTest(fault="enable controlPlane.coredns.embedded (W32 pro feature)"):
+            mutated = copy.deepcopy(lp_v_vals)
+            mutated["controlPlane"]["coredns"]["embedded"] = True
+            v = audit_rendered_vcluster_values(mutated, nw_inst, lp_stream, self.compliance)
+            self.assertTrue(any("W32_PRO_KEY controlPlane.coredns.embedded" in m for m in v), v)
+
+        with self.subTest(fault="enable controlPlane.coredns.enabled (W32/U9)"):
+            mutated = copy.deepcopy(lp_v_vals)
+            mutated["controlPlane"]["coredns"]["enabled"] = True
+            v = audit_rendered_vcluster_values(mutated, nw_inst, lp_stream, self.compliance)
+            self.assertTrue(any("W32_REQUIRED_VALUE controlPlane.coredns.enabled" in m for m in v), v)
+
+        with self.subTest(fault="open host.dns in standard NetworkPolicy for control plane (U8)"):
+            mutated = copy.deepcopy(lp_b_docs)
+            cp_id = next(d for d in mutated if d["metadata"]["name"] == "allow-control-plane-to-identity")
+            cp_id["spec"]["egress"].append(
+                {
+                    "to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}}}],
+                    "ports": [{"protocol": "UDP", "port": 53}],
+                }
+            )
+            v = audit_boundary_manifests(mutated, nw_inst, lp_stream, self.compliance)
+            self.assertTrue(any("U8_STD_NP_HOST_DNS" in m for m in v), v)
+
+        with self.subTest(fault="inject wide egress peer to: [{}] or 0.0.0.0/0 (M2)"):
+            mutated = copy.deepcopy(lp_b_docs)
+            wl_core = next(d for d in mutated if d["metadata"]["name"] == "allow-workload-to-core")
+            wl_core["spec"]["egress"].append({"to": [{}], "ports": [{"protocol": "TCP", "port": 443}]})
+            v = audit_boundary_manifests(mutated, nw_inst, lp_stream, self.compliance)
+            self.assertTrue(any("NP_WIDE_EMPTY_PEER" in m for m in v), v)
+
+            mutated2 = copy.deepcopy(lp_b_docs)
+            cp_id = next(d for d in mutated2 if d["metadata"]["name"] == "allow-control-plane-to-identity")
+            cp_id["spec"]["egress"].append({"to": [{"ipBlock": {"cidr": "0.0.0.0/0"}}], "ports": [{"protocol": "TCP", "port": 443}]})
+            v2 = audit_boundary_manifests(mutated2, nw_inst, lp_stream, self.compliance)
+            self.assertTrue(any("NP_WIDE_CIDR" in m for m in v2), v2)
+
+        with self.subTest(fault="inject wildcard namespaceSelector: {} into control-plane ingress (M2)"):
+            mutated = copy.deepcopy(lp_b_docs)
+            cp_in = next(d for d in mutated if d["metadata"]["name"] == "allow-control-plane-ingress")
+            cp_in["spec"]["ingress"][0]["from"].append({"namespaceSelector": {}})
+            v = audit_boundary_manifests(mutated, nw_inst, lp_stream, self.compliance)
+            self.assertTrue(any("NP_WIDE_NS_SELECTOR" in m for m in v), v)
+
+        with self.subTest(fault="port-less TCP rule on cidrs apiServer NetworkPolicy (H3)"):
+            mutated = copy.deepcopy(bl_b_docs)
+            cp_api = next(d for d in mutated if d["metadata"]["name"] == "allow-control-plane-to-host-apiserver")
+            cp_api["spec"]["egress"][0]["ports"] = [{"protocol": "TCP"}]
+            v = audit_boundary_manifests(mutated, sl_inst, bl_stream, self.compliance)
+            self.assertTrue(any("NP_PORTLESS_RULE" in m for m in v), v)
+
+        with self.subTest(fault="put shared ephemeral-storage on unscoped ResourceQuota (H2/W23)"):
+            mutated = copy.deepcopy(lp_b_docs)
+            st_rq = next(d for d in mutated if d["metadata"]["name"] == "storage-objects-quota")
+            st_rq["spec"]["hard"]["requests.ephemeral-storage"] = "12Gi"
+            v = audit_boundary_manifests(mutated, nw_inst, lp_stream, self.compliance)
+            self.assertTrue(any("W23_SHARED_EPHEMERAL_QUOTA" in m for m in v), v)
+
+        with self.subTest(fault="drop Pod max ephemeral-storage from LimitRange (H2/W23)"):
+            mutated = copy.deepcopy(lp_b_docs)
+            lr = next(d for d in mutated if d["kind"] == "LimitRange")
+            lr["spec"]["limits"] = [item for item in lr["spec"]["limits"] if item["type"] != "Pod"]
+            v = audit_boundary_manifests(mutated, nw_inst, lp_stream, self.compliance)
+            self.assertTrue(any("W23_LIMITRANGE_POD_EPHEMERAL_MAX" in m for m in v), v)
+
+        with self.subTest(fault="add forwarder to CoreDNS Corefile (U9)"):
+            mutated = copy.deepcopy(lp_b_docs)
+            cm = next(d for d in mutated if d["kind"] == "ConfigMap" and d["metadata"]["name"] == "coredns")
+            cm["data"]["Corefile"] += "\nforward . /etc/resolv.conf\n"
+            v = audit_boundary_manifests(mutated, nw_inst, lp_stream, self.compliance)
+            self.assertTrue(any("U9_COREDNS_FORWARDER" in m for m in v), v)
+
+        with self.subTest(fault="allow LoadBalancer in unscoped quota (W23)"):
+            mutated = copy.deepcopy(lp_b_docs)
+            st_rq = next(d for d in mutated if d["metadata"]["name"] == "storage-objects-quota")
+            st_rq["spec"]["hard"]["services.loadbalancers"] = "1"
+            v = audit_boundary_manifests(mutated, nw_inst, lp_stream, self.compliance)
+            self.assertTrue(any("W23_LB_BAN" in m for m in v), v)
+
+        with self.subTest(fault="plant budget/price key in manifest (W21)"):
+            mutated = copy.deepcopy(lp_b_docs)
+            ns_obj = next(d for d in mutated if d["kind"] == "Namespace")
+            ns_obj["metadata"]["annotations"]["taskBudgetUsd"] = "100"
+            v = audit_boundary_manifests(mutated, nw_inst, lp_stream, self.compliance)
+            self.assertTrue(any("W21_FORBIDDEN_KEY" in m for m in v), v)
+
+        with self.subTest(fault="remove DoesNotExist marker guard from control-plane NP"):
+            mutated = copy.deepcopy(lp_b_docs)
+            cp_id = next(d for d in mutated if d["metadata"]["name"] == "allow-control-plane-to-identity")
+            del cp_id["spec"]["podSelector"]["matchExpressions"]
+            v = audit_boundary_manifests(mutated, nw_inst, lp_stream, self.compliance)
+            self.assertTrue(any("NP_SPEC_MISMATCH allow-control-plane-to-identity" in m for m in v), v)
+
+        with self.subTest(fault="keep replicas=1 on sleeping Stream (U2)"):
+            mutated_b = copy.deepcopy(ws_b_docs)
+            dep = next(d for d in mutated_b if d["kind"] == "Deployment")
+            dep["spec"]["replicas"] = 1
+            v_b = audit_boundary_manifests(mutated_b, nw_inst, ws_stream, self.compliance)
+            self.assertTrue(any("U2_COREDNS_REPLICAS" in m for m in v_b), v_b)
+
+            mutated_v = copy.deepcopy(ws_v_vals)
+            mutated_v["controlPlane"]["statefulSet"]["highAvailability"]["replicas"] = 1
+            v_v = audit_rendered_vcluster_values(mutated_v, nw_inst, ws_stream, self.compliance)
+            self.assertTrue(any("U2_CP_REPLICAS" in m for m in v_v), v_v)
+
+
+if __name__ == "__main__":
+    unittest.main()

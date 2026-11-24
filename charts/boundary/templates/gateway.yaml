@@ -1,0 +1,87 @@
+{{- /* Feature: WS3b */ -}}
+{{- /* SPEC.md sections 4.4 (item 6), 4.6, 6, W3, W9, W10, W11, and D5: per-Stream declarative gateway policy. */ -}}
+{{- /* shortcut: declarative ConfigMap contract placed in stream-<name> until WS2c selects the gateway CRD and charts/installation adds the gateway namespace to host-appproject.yaml destinations (moving out of stream-<name> also removes syncer namespace-Role ConfigMap write reachability and decouples installationModelTokensPerDay into a single gateway-level object; binding-adapter route denial remains a gateway built-in fail-closed default). */ -}}
+{{- include "boundary.requireInputs" . -}}
+{{- $inst := .Values.installation -}}
+{{- $stream := .Values.stream -}}
+{{- $name := required "stream.name is required" $stream.name -}}
+{{- $ns := include "boundary.namespace" . -}}
+{{- $lifecycle := include "boundary.lifecycle" . -}}
+{{- $spiffeId := include "boundary.spiffeId" . -}}
+{{- $dataClasses := $inst.dataClasses | default list -}}
+{{- if eq (len $dataClasses) 0 -}}
+{{- fail "installation.dataClasses must be non-empty" -}}
+{{- end -}}
+{{- $clearance := required "installation.hostedModelClearance is required" $inst.hostedModelClearance -}}
+{{- $dataClass := required "stream.dataClass is required" $stream.dataClass -}}
+{{- $streamIdx := -1 -}}
+{{- $clearanceIdx := -1 -}}
+{{- range $idx, $cls := $dataClasses -}}
+  {{- if eq (toString $cls) (toString $dataClass) -}}
+    {{- $streamIdx = $idx -}}
+  {{- end -}}
+  {{- if eq (toString $cls) (toString $clearance) -}}
+    {{- $clearanceIdx = $idx -}}
+  {{- end -}}
+{{- end -}}
+{{- if lt $streamIdx 0 -}}
+{{- fail (printf "stream.dataClass %q not found in installation.dataClasses" $dataClass) -}}
+{{- end -}}
+{{- if lt $clearanceIdx 0 -}}
+{{- fail (printf "installation.hostedModelClearance %q not found in installation.dataClasses" $clearance) -}}
+{{- end -}}
+{{- if or (not (hasKey $stream "modelTokensPerDay")) (kindIs "invalid" (index $stream "modelTokensPerDay")) -}}
+{{- fail "stream.modelTokensPerDay is required" -}}
+{{- end -}}
+{{- $rawStreamTokens := index $stream "modelTokensPerDay" -}}
+{{- if not (or (kindIs "int" $rawStreamTokens) (kindIs "int64" $rawStreamTokens) (kindIs "float64" $rawStreamTokens)) -}}
+{{- fail (printf "stream.modelTokensPerDay must be an integer, got %T" $rawStreamTokens) -}}
+{{- end -}}
+{{- $streamTokens := int64 $rawStreamTokens -}}
+{{- if ne (float64 $streamTokens) (float64 $rawStreamTokens) -}}
+{{- fail (printf "stream.modelTokensPerDay must be a whole integer, got %v" $rawStreamTokens) -}}
+{{- end -}}
+{{- if lt $streamTokens 0 -}}
+{{- fail (printf "stream.modelTokensPerDay must be >= 0, got %d" $streamTokens) -}}
+{{- end -}}
+{{- if or (not (hasKey $inst "modelTokensPerDay")) (kindIs "invalid" (index $inst "modelTokensPerDay")) -}}
+{{- fail "installation.modelTokensPerDay is required" -}}
+{{- end -}}
+{{- $rawInstTokens := index $inst "modelTokensPerDay" -}}
+{{- if not (or (kindIs "int" $rawInstTokens) (kindIs "int64" $rawInstTokens) (kindIs "float64" $rawInstTokens)) -}}
+{{- fail (printf "installation.modelTokensPerDay must be an integer, got %T" $rawInstTokens) -}}
+{{- end -}}
+{{- $instTokens := int64 $rawInstTokens -}}
+{{- if ne (float64 $instTokens) (float64 $rawInstTokens) -}}
+{{- fail (printf "installation.modelTokensPerDay must be a whole integer, got %v" $rawInstTokens) -}}
+{{- end -}}
+{{- if lt $instTokens 0 -}}
+{{- fail (printf "installation.modelTokensPerDay must be >= 0, got %d" $instTokens) -}}
+{{- end -}}
+{{- if or (not (hasKey $stream "usesKernel")) (not (kindIs "bool" (index $stream "usesKernel"))) -}}
+{{- fail "stream.usesKernel must be a boolean" -}}
+{{- end -}}
+{{- $usesKernel := index $stream "usesKernel" -}}
+{{- $hostedModelsAllowed := le $streamIdx $clearanceIdx -}}
+{{- if ne $lifecycle "detached" }}
+# shortcut: replace ConfigMap contract with selected gateway CRD once WS2c selects the product on dev host.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ printf "workspace-gateway-%s" $name | quote }}
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: gateway-settings
+data:
+  policy.yaml: |
+    stream: {{ $name | quote }}
+    dataClass: {{ $dataClass | quote }}
+    hostedModelClearance: {{ $clearance | quote }}
+    hostedModelsAllowed: {{ $hostedModelsAllowed }}
+    modelTokensPerDay: {{ printf "%d" $streamTokens }}
+    installationModelTokensPerDay: {{ printf "%d" $instTokens }}
+    spiffeId: {{ $spiffeId | quote }}
+    bindingAdapterRoutesDenied: true
+    stepGrantRequired: {{ $usesKernel }}
+{{- end }}
