@@ -572,8 +572,8 @@ checks:
     vorschlag: true
     unverified: true
 
-  - id: gateway-api-experimental-crds
-    title: Gateway API Experimental-channel CRDs installed with TLSRoute
+  - id: gateway-api-crds
+    title: Gateway API v1 CRDs installed with TLSRoute v1
     category: entry-gateway-api
     specRefs:
       - SPEC.md §4.2
@@ -590,13 +590,14 @@ checks:
       verb: get
       readOnly: true
       target: Gateway API CRDs (Gateway, GatewayClass, TLSRoute)
-      command: kubectl get crd gateways.gateway.networking.k8s.io gatewayclasses.gateway.networking.k8s.io tlsroutes.gateway.networking.k8s.io -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.metadata.annotations.gateway\.networking\.k8s\.io/bundle-version}{"\t"}{.metadata.annotations.gateway\.networking\.k8s\.io/channel}{"\n"}{end}'
+      command: kubectl get crd gateways.gateway.networking.k8s.io gatewayclasses.gateway.networking.k8s.io tlsroutes.gateway.networking.k8s.io -o json
       parameters: []
     expectedInvariant: >-
-      Gateway API Experimental-channel CRDs (pinned by release version and SHA-256
-      digest at least 7 days old) are Established, including TLSRoute
-      (gateway.networking.k8s.io/v1alpha2 or v1alpha3) required for vCluster
-      controlPlane.tlsRoute (U22 unverified).
+      Digest-pinned Gateway API >= 1.5 CRDs (Standard or Experimental channel,
+      at least 7 days old) are Established=True for Gateway, GatewayClass, and
+      TLSRoute, and all three serve gateway.networking.k8s.io/v1 (TLSRoute
+      graduated to Standard in Gateway API 1.5; vCluster 0.37+ renders
+      controlPlane.tlsRoute as v1; U22 unverified).
     failureMode:
       severity: blocker
       blocks:
@@ -604,10 +605,14 @@ checks:
         - early-probe
         - stream-provisioning
       symptom: >-
-        Standard-channel Gateway API lacks TLSRoute, causing every Stream
-        Application sync to fail when rendering controlPlane.tlsRoute.
+        Missing Gateway API CRDs, non-Established CRDs, or a pre-1.5 TLSRoute
+        CRD serving only v1alpha2/v1alpha3 without v1 causes every Stream
+        Application sync to fail when vCluster renders
+        gateway.networking.k8s.io/v1 TLSRoute.
       remediation: >-
-        Install digest-pinned Gateway API Experimental-channel CRDs in factory-iac.
+        Install or upgrade digest-pinned Gateway API >= 1.5 CRDs (Standard or
+        Experimental channel) in factory-iac so Gateway, GatewayClass, and
+        TLSRoute are Established=True and serve gateway.networking.k8s.io/v1.
     remediationOwner: factory-iac
     vorschlag: true
     unverified: true
