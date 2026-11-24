@@ -11,7 +11,7 @@ stream:
   modelTokensPerDay: 500000
   delivery:
     repo: https://git.nordwerk.example.org/nordwerk/werkstatt.git
-    path: .
+    path: "."
     revision: main
   offers: []
   reaches: []
