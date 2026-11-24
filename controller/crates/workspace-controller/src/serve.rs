@@ -1,12 +1,13 @@
 //! In-cluster controller runtime (`workspace-controller serve`).
 //!
-//! Feature: WS4a, WS5, WS7, WS8c
+//! Feature: WS4a, WS5, WS6, WS7, WS8a, WS8b, WS8c
 //!
 //! Coordinates structured JSON stderr logging, direct OpenTelemetry spans (with Mode C graceful
-//! degradation), `/healthz` and `/readyz` HTTP probes, namespace-scoped `Lease` leader election,
-//! leader-gated background reconcilers (delivery access, virtual `workspace-members` RBAC,
-//! lifecycle pod cleanup / detached prune status, and hourly host-usage metering), and bounded
-//! `SIGTERM`/`SIGINT` graceful drain.
+//! degradation), `/healthz` and `/readyz` HTTP probes, optional HMAC-authenticated Git webhook /
+//! PR Gate HTTP server, namespace-scoped `Lease` leader election, leader-gated background
+//! reconcilers (delivery access, identity JWKS/OIDC client binding, virtual `workspace-members`
+//! RBAC, lifecycle pod cleanup / detached prune status, `K5` kernel quiesce/resume, and `K3`
+//! hourly host-usage metering), and bounded `SIGTERM`/`SIGINT` graceful drain.
 
 use core::future::Future;
 use std::env;
@@ -22,11 +23,15 @@ use workspace_model::error::{ErrorClass, ModelError};
 
 use crate::delivery::{DeliveryConfig, DeliveryError, spawn_kube_delivery_reconciler};
 use crate::error::ControllerError;
+use crate::gate::{
+    GitGateRuntimeConfig, PipelineError, start_git_gate_webhook_server, stop_webhook_server,
+};
 use crate::leader::{KubeLeaseStore, LeaseElector, LeaseStepOutcome, LeaseStore};
 use crate::lifecycle::{LifecycleConfig, LifecycleError, spawn_kube_lifecycle_reconciler};
 use crate::logging::{active_span_id, active_trace_id};
 use crate::metering::{MeteringConfig, MeteringError, spawn_kube_metering_reconciler};
 use crate::probes::{ProbeServer, ProbeState};
+use crate::quiesce::{QuiesceConfig, QuiesceError, spawn_kube_quiesce_reconciler};
 use crate::rbac::{RbacError, VirtualRbacConfig, spawn_kube_virtual_rbac_reconciler};
 use crate::telemetry::TelemetryGuard;
 
@@ -35,6 +40,17 @@ pub type LeaderTaskSpawner = Box<dyn Fn(watch::Receiver<bool>) -> JoinHandle<()>
 
 /// Backoff interval after a non-retryable RBAC/configuration rejection (`401`/`403`/`422`).
 const REJECTED_BACKOFF: Duration = Duration::from_secs(10);
+
+/// Bounded wait for a leader-scoped background task to acknowledge cancellation before aborting on
+/// leadership step-down (*(Vorschlag)*; kept short so Lease-expiry overlap stays tightly bounded;
+/// `SIGTERM`/`SIGINT` shutdown uses `task_budget` capped at 3 s).
+const WORKER_STEPDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Spawns leader-scoped background reconciliation work that stops on `cancel_rx == true`
+/// (within `WORKER_STEPDOWN_TIMEOUT` on step-down or `task_budget` on shutdown).
+pub trait LeaderWorker: Send + Sync {
+    fn spawn_leader_loop(&self, cancel_rx: watch::Receiver<bool>) -> JoinHandle<()>;
+}
 
 /// Pre-registered OS termination signal handle (`SIGTERM` / `SIGINT`).
 ///
@@ -178,6 +194,27 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
                 }
             })?;
 
+    let quiesce_config =
+        QuiesceConfig::from_controller_config_and_env(&config, |key| env::var(key).ok()).map_err(
+            |err| {
+                tracing::error!(
+                    event = "quiesce_config_invalid",
+                    error_code = err.code(),
+                    error_class = err.class().as_str(),
+                    detail = %err,
+                );
+                match err {
+                    QuiesceError::InvalidConfig { field, reason } => {
+                        ControllerError::Model(ModelError::ConfigInvalid { field, reason })
+                    }
+                    _ => ControllerError::Model(ModelError::ConfigInvalid {
+                        field: "quiesce",
+                        reason: "invalid kernel quiesce reconciler configuration",
+                    }),
+                }
+            },
+        )?;
+
     let metering_config =
         MeteringConfig::from_controller_config_and_env(&config, |key| env::var(key).ok()).map_err(
             |err| {
@@ -200,6 +237,25 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
             },
         )?;
 
+    let git_gate_config =
+        GitGateRuntimeConfig::from_controller_config_and_env(&config, |key| env::var(key).ok())
+            .map_err(|err| {
+                tracing::error!(
+                    event = "git_gate_config_invalid",
+                    error_code = err.code(),
+                    error_class = err.class().as_str(),
+                    detail = %err,
+                );
+                match err {
+                    PipelineError::InvalidConfig { field, reason } => {
+                        ControllerError::Model(ModelError::ConfigInvalid { field, reason })
+                    }
+                    _ => ControllerError::Model(ModelError::ConfigInvalid {
+                        field: "gitGate",
+                        reason: "invalid Git webhook / PR Gate configuration",
+                    }),
+                }
+            })?;
     let client = tokio::select! {
         biased;
         () = &mut shutdown_fut => {
@@ -216,9 +272,14 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
         })?,
     };
 
+    let kube_prune_context = lifecycle_config
+        .as_ref()
+        .map(|cfg| (client.clone(), cfg.clone()));
+
     let leader_spawner: Option<LeaderTaskSpawner> = if delivery_config.is_some()
         || rbac_config.is_some()
         || lifecycle_config.is_some()
+        || quiesce_config.is_some()
         || metering_config.is_some()
     {
         let client_for_reconcilers = client.clone();
@@ -227,8 +288,8 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
             let delivery_cfg = delivery_config.clone();
             let rbac_cfg = rbac_config.clone();
             let lifecycle_cfg = lifecycle_config.clone();
+            let quiesce_cfg = quiesce_config.clone();
             let metering_cfg = metering_config.clone();
-
             tokio::spawn(async move {
                 struct AbortHandleOnDrop(JoinHandle<()>);
                 impl Drop for AbortHandleOnDrop {
@@ -289,6 +350,27 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
                     });
                 }
 
+                if let Some(cfg) = quiesce_cfg {
+                    match spawn_kube_quiesce_reconciler(client_cloned.clone(), cfg, stop_rx.clone())
+                    {
+                        Ok(handle) => {
+                            children.spawn(async move {
+                                let mut guard = AbortHandleOnDrop(handle);
+                                (&mut guard.0).await
+                            });
+                        }
+                        Err(err) => {
+                            tracing::error!(
+                                event = "quiesce_reconciler_spawn_failed",
+                                task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                                error_code = err.code(),
+                                error_class = err.class().as_str(),
+                                detail = %err,
+                            );
+                        }
+                    }
+                }
+
                 if let Some(cfg) = metering_cfg {
                     match spawn_kube_metering_reconciler(client_cloned, cfg, stop_rx.clone()) {
                         Ok(handle) => {
@@ -338,9 +420,46 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
     } else {
         None
     };
+    let webhook_handle = match git_gate_config {
+        Some(cfg) => {
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let server = start_git_gate_webhook_server(cfg, kube_prune_context, stop_rx)
+                .await
+                .map_err(|err| {
+                    tracing::error!(
+                        event = "webhook_server_init_failed",
+                        error_code = err.code(),
+                        error_class = err.class().as_str(),
+                        detail = %err,
+                    );
+                    ControllerError::RuntimeInitFailed
+                })?;
+            Some((stop_tx, server))
+        }
+        None => None,
+    };
+
+    let webhook_stop_on_signal = webhook_handle.as_ref().map(|(tx, _)| tx.clone());
+    let combined_shutdown = async move {
+        shutdown_fut.await;
+        if let Some(tx) = webhook_stop_on_signal {
+            let _ = tx.send(true);
+        }
+    };
 
     let store = KubeLeaseStore::new(client, config.namespace.as_str());
-    run_serve_with_store_and_leader_task(config, store, shutdown_fut, None, leader_spawner).await
+    // shortcut: wire `identity::build_in_cluster_identity_worker` into `leader_spawner` once
+    // unified identity installation runtime config fields land in `ControllerConfig`.
+    let serve_result = run_serve_with_store_and_leader_task(
+        config,
+        store,
+        combined_shutdown,
+        None,
+        leader_spawner,
+    )
+    .await;
+    stop_webhook_server(webhook_handle, Duration::from_secs(2)).await;
+    serve_result
 }
 
 fn classify_kube_init_error(err: &kube::Error) -> &'static str {
@@ -371,8 +490,37 @@ where
     run_serve_with_store_and_leader_task(config, store, shutdown_signal, bound_addr_tx, None).await
 }
 
+/// Runs the controller runtime with an optional leader-gated background [`LeaderWorker`] (e.g.,
+/// [`crate::identity::IdentityLeaderWorker`]) that starts upon acquiring the Lease and is cancelled
+/// within the bounded step-down / shutdown drain budget before Lease release.
+pub async fn run_serve_with_worker<S, F, W>(
+    config: ControllerConfig,
+    store: S,
+    shutdown_signal: F,
+    bound_addr_tx: Option<oneshot::Sender<SocketAddr>>,
+    leader_worker: Option<W>,
+) -> Result<(), ControllerError>
+where
+    S: LeaseStore,
+    F: Future<Output = ()>,
+    W: LeaderWorker + 'static,
+{
+    let leader_spawner = leader_worker.map(|worker| -> LeaderTaskSpawner {
+        Box::new(move |stop_rx| worker.spawn_leader_loop(stop_rx))
+    });
+    run_serve_with_store_and_leader_task(
+        config,
+        store,
+        shutdown_signal,
+        bound_addr_tx,
+        leader_spawner,
+    )
+    .await
+}
+
 /// Runs the controller runtime over an injected [`LeaseStore`], shutdown trigger, and optional
-/// leader-scoped background task spawner (such as the delivery access reconciler).
+/// leader-scoped background task spawner (such as the delivery, identity, RBAC, lifecycle, quiesce,
+/// and metering reconcilers).
 pub async fn run_serve_with_store_and_leader_task<S, F>(
     config: ControllerConfig,
     store: S,
@@ -490,7 +638,7 @@ where
                     is_leader = false;
                     may_still_hold_lease = false;
                     last_renewed_at = None;
-                    stop_leader_task(&mut active_leader_task, Duration::from_secs(2)).await;
+                    stop_leader_task(&mut active_leader_task, WORKER_STEPDOWN_TIMEOUT).await;
                     tracing::warn!(
                         event = "leader_lost",
                         namespace = %config.namespace,
@@ -514,7 +662,7 @@ where
                 if is_leader {
                     is_leader = false;
                     last_renewed_at = None;
-                    stop_leader_task(&mut active_leader_task, Duration::from_secs(2)).await;
+                    stop_leader_task(&mut active_leader_task, WORKER_STEPDOWN_TIMEOUT).await;
                 }
                 probe_state.set_ready(true, false);
                 tracing::warn!(
@@ -530,7 +678,7 @@ where
                 if is_leader && (deadline_exceeded || err.class() == ErrorClass::Invalid) {
                     is_leader = false;
                     last_renewed_at = None;
-                    stop_leader_task(&mut active_leader_task, Duration::from_secs(2)).await;
+                    stop_leader_task(&mut active_leader_task, WORKER_STEPDOWN_TIMEOUT).await;
                     tracing::warn!(
                         event = "leader_stepped_down",
                         reason = "renew_deadline_or_rejection",

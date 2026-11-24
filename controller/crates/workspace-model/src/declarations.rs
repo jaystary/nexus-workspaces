@@ -15,9 +15,9 @@ use crate::WORKSPACE_SCHEMA_VERSION;
 use crate::domain::{AccessMode, Lifecycle, PoolKind, RuntimeKind};
 use crate::quantities::{
     CpuMillicores, ExactBytes, K8sVersion, MAX_SAFE_MODEL_TOKENS, UrlSchemeKind, is_cidr,
-    is_cni_policy_kind, is_dns_label, is_dns_subdomain, is_entry_domain, is_factory_name,
-    is_git_revision, is_group_claim, is_group_scheme, is_identity_client_id, is_k8s_label_key,
-    is_k8s_label_value, is_kernel_audience, is_namespaced_dns_label, is_namespaced_service_name,
+    is_dns_label, is_dns_subdomain, is_entry_domain, is_factory_name, is_git_revision,
+    is_group_claim, is_group_scheme, is_identity_client_id, is_k8s_label_key, is_k8s_label_value,
+    is_kernel_audience, is_namespaced_dns_label, is_namespaced_service_name,
     is_namespaced_subdomain, is_oci_chart_ref, is_offer_service_name, is_pinned_image_ref,
     is_provider_name, is_qualified_dns_name, is_relative_repo_path, is_spiffe_id,
     is_status_context, is_stream_name, is_trust_domain, is_url_path, is_usage_kind_name,
@@ -273,6 +273,7 @@ pub struct HostSpec {
     pub api_server_egress: ApiServerEgressMode,
     pub cni_policy_kind: String,
     pub api_server_cidrs: Vec<String>,
+    pub api_server_port: Option<u16>,
     pub dns: HostDnsSpec,
 }
 
@@ -1910,7 +1911,13 @@ fn validate_host(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<HostSpec> {
     ctx.check_closed_keys(
         obj,
         p,
-        &["apiServerEgress", "cniPolicyKind", "apiServerCidrs", "dns"],
+        &[
+            "apiServerEgress",
+            "cniPolicyKind",
+            "apiServerCidrs",
+            "apiServerPort",
+            "dns",
+        ],
     );
     let mode = ctx
         .require_string(obj, p, "apiServerEgress")
@@ -1927,14 +1934,7 @@ fn validate_host(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<HostSpec> {
                 None
             }
         });
-    let cni_policy_kind = ctx.require_formatted_string(
-        obj,
-        p,
-        "cniPolicyKind",
-        is_cni_policy_kind,
-        "schema",
-        "must be a PascalCase Kubernetes Kind (2..=63 chars, required in both egress modes)",
-    );
+    let cni_policy_kind = ctx.require_const_string(obj, p, "cniPolicyKind", "CiliumNetworkPolicy");
     let cidrs_opt = obj.get("apiServerCidrs").and_then(|v| {
         ctx.validate_unique_string_array(
             v,
@@ -1946,6 +1946,11 @@ fn validate_host(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<HostSpec> {
         )
     });
     let cidrs_present = obj.contains_key("apiServerCidrs");
+    let port_present = obj.contains_key("apiServerPort");
+    let port_opt = obj.get("apiServerPort").and_then(|v| {
+        let n = ctx.as_u64_range(v, "/installation/host/apiServerPort", 1, 65535)?;
+        u16::try_from(n).ok()
+    });
     let dns = ctx.require_field(obj, p, "dns").and_then(|v| {
         let dns_p = "/installation/host/dns";
         let dns_obj = ctx.require_object(v, dns_p)?;
@@ -1968,45 +1973,72 @@ fn validate_host(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<HostSpec> {
     });
 
     let mode = mode?;
-    let api_server_cidrs = match mode {
+    let (api_server_cidrs, api_server_port) = match mode {
         ApiServerEgressMode::Cidrs => {
-            if !cidrs_present {
+            let cidrs = if !cidrs_present {
                 ctx.err_key(
                     p,
                     "schema-missing-field",
                     "schema",
                     "`/installation/host/apiServerCidrs` is required when `apiServerEgress` is `cidrs`",
                 );
-                return None;
-            }
-            let list = cidrs_opt?;
-            if list.is_empty() {
-                ctx.err_val(
-                    "/installation/host/apiServerCidrs",
-                    "schema-empty-collection",
+                None
+            } else {
+                cidrs_opt.and_then(|list| {
+                    if list.is_empty() {
+                        ctx.err_val(
+                            "/installation/host/apiServerCidrs",
+                            "schema-empty-collection",
+                            "schema",
+                            "`/installation/host/apiServerCidrs` must be non-empty when `apiServerEgress` is `cidrs`",
+                        );
+                        None
+                    } else {
+                        Some(list)
+                    }
+                })
+            };
+            let port = if !port_present {
+                ctx.err_key(
+                    p,
+                    "schema-missing-field",
                     "schema",
-                    "`/installation/host/apiServerCidrs` must be non-empty when `apiServerEgress` is `cidrs`",
+                    "`/installation/host/apiServerPort` is required when `apiServerEgress` is `cidrs`",
+                );
+                None
+            } else {
+                port_opt
+            };
+            (cidrs?, Some(port?))
+        }
+        ApiServerEgressMode::CniEntity => {
+            let cidrs = if cidrs_present {
+                cidrs_opt.and_then(|list| {
+                    if !list.is_empty() {
+                        ctx.err_val(
+                            "/installation/host/apiServerCidrs",
+                            "schema-host-egress-invalid",
+                            "schema",
+                            "`/installation/host/apiServerCidrs` must be omitted or empty when `apiServerEgress` is `cniEntity`",
+                        );
+                        None
+                    } else {
+                        Some(list)
+                    }
+                })
+            } else {
+                Some(Vec::new())
+            };
+            if port_present {
+                ctx.err_val(
+                    "/installation/host/apiServerPort",
+                    "schema-host-egress-invalid",
+                    "schema",
+                    "`/installation/host/apiServerPort` must be omitted when `apiServerEgress` is `cniEntity`",
                 );
                 return None;
             }
-            list
-        }
-        ApiServerEgressMode::CniEntity => {
-            if cidrs_present {
-                let list = cidrs_opt?;
-                if !list.is_empty() {
-                    ctx.err_val(
-                        "/installation/host/apiServerCidrs",
-                        "schema-host-egress-invalid",
-                        "schema",
-                        "`/installation/host/apiServerCidrs` must be omitted or empty when `apiServerEgress` is `cniEntity`",
-                    );
-                    return None;
-                }
-                list
-            } else {
-                Vec::new()
-            }
+            (cidrs?, None)
         }
     };
 
@@ -2014,6 +2046,7 @@ fn validate_host(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<HostSpec> {
         api_server_egress: mode,
         cni_policy_kind: cni_policy_kind?,
         api_server_cidrs,
+        api_server_port,
         dns: dns?,
     })
 }
