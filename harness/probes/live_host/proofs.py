@@ -356,56 +356,58 @@ def expected_usage(port: int, namespace: str, hour_end: int) -> tuple[int, int, 
     return sum(c for c, _ in pods.values()), sum(m for _, m in pods.values()), pods
 
 
-def prove_ws8c(stack: Stack, *, settle_secs: int, poll_secs: int) -> list[CheckRecord]:
+def prove_ws8c(stack: Stack, checks: list[CheckRecord], *, settle_secs: int, poll_secs: int) -> None:
     """#21: the CPU and memory series of the Task-labelled pod in the base's Prometheus, and the
-    controller's usage record at the kernel for one finished UTC hour, equal to those series."""
+    controller's usage records at the kernel for every finished UTC hour of the Stream, equal to those
+    series. The kernel gives the probe the balance of the Task, not the records: their keys are computed."""
     kernel, pki, h = stack.kernel, stack.pki, stack.host
     assert kernel is not None
-    checks: list[CheckRecord] = []
     first_hour = int(stack.stream_created) // 3600 * 3600
     # The hour the Task pod runs in for two scrape intervals at least *(Vorschlag: 180 s)*.
     last_hour = int(stack.task_started + 180) // 3600 * 3600
     hour_end = last_hour + 3600
-    hour_name = datetime.fromtimestamp(last_hour, timezone.utc).strftime("%Y-%m-%dT%HZ")
+    ends = list(range(first_hour + 3600, hour_end + 1, 3600))
+    keys = [f"host-usage.{h.factory}.{h.stream}.{datetime.fromtimestamp(end - 3600, timezone.utc):%Y-%m-%dT%H}Z" for end in ends]
     task = f"betrieb/{h.stream}"
     operator = lambda: pki.sign_oidc_jwt(sub=OPERATOR_SUBJECT, roles=["operator"])  # noqa: E731
     deadline = hour_end + settle_secs + 2 * poll_secs + 120
-    print(f"[live-host] #21 waits for the end of hour {hour_name} and the controller's pass (until {datetime.fromtimestamp(deadline, timezone.utc):%H:%M:%S}Z)", flush=True)
+    print(f"[live-host] #21 waits for the end of {keys[-1]} and the controller's pass (until {datetime.fromtimestamp(deadline, timezone.utc):%H:%M:%S}Z)", flush=True)
     time.sleep(max(0.0, hour_end + settle_secs - time.time()))
 
     prom = Forward(str(h.prometheus["namespace"]), f"svc/{h.prometheus['service']}", int(h.prometheus["port"]))
+    seen: dict[str, Any] = {}
     try:
-        hours = list(range(first_hour + 3600, hour_end + 1, 3600))
-        sums = [expected_usage(prom.port, h.stream_namespace, end) for end in hours]
-        cpu_total, mem_total = sum(s[0] for s in sums), sum(s[1] for s in sums)
-        task_pods = [p for p in sums[-1][2] if p.startswith("task-x-default")]
+        def booked() -> bool:
+            # Prometheus is read again with every reading of the balance, so the sums the balance is held
+            # against are those after the controller's pass, whatever the two clocks say.
+            sums = [expected_usage(prom.port, h.stream_namespace, end) for end in ends]
+            bud = kernel.request("POST", "/v1/budgets", body={"factory": h.factory, "stream": h.stream, "task": task}, bearer_token=operator())
+            bal = ((bud.body_json or {}).get("balance") or {}) if bud.status == 200 else {}
+            seen.update(sums=sums, cpu=sum(s[0] for s in sums), mem=sum(s[1] for s in sums), balance=bal, status=bud.status)
+            return bool(bal) and int(bal.get("host_cpu", -1)) == seen["cpu"] and int(bal.get("host_mem", -1)) == seen["mem"]
+
+        balanced = _wait(booked, max(1.0, deadline - time.time()), every=10.0)
+        last = seen["sums"][-1][2]
+        task_pods = [p for p in last if p.startswith("task-x-default")]
         labels = _prom(prom.port, f'max_over_time(kube_pod_labels{{namespace="{h.stream_namespace}",pod!=""}}[1h])', hour_end)
         task_label = "label_" + "".join(c if c.isalnum() else "_" for c in f"{h.label_prefix}/task")
-        labelled = sorted(i["metric"]["pod"] for i in labels if i["metric"].get(task_label) == "betrieb")
-        task_cpu_mem = [sums[-1][2][p] for p in task_pods]
+        labelled = sorted({i["metric"]["pod"] for i in labels if i["metric"].get(task_label) == "betrieb"})
+        task_cpu_mem = [last[p] for p in task_pods]
         checks.append(
             CheckRecord(
                 "ws8c_task_pod_cpu_and_memory_series_in_base_prometheus",
                 bool(task_pods) and all(c > 0 and m > 0 for c, m in task_cpu_mem) and set(task_pods) <= set(labelled),
-                f"hour={hour_name} task_pods={task_pods} mcpu-s,MiB-s={task_cpu_mem} labelled={labelled} pods_in_stream={len(sums[-1][2])}",
+                f"hour={keys[-1]} task_pods={task_pods} mcpu-s,MiB-s={task_cpu_mem} labelled={labelled} pods_in_stream={len(last)}",
             )
         )
-
-        def booked() -> dict[str, Any] | None:
-            bud = kernel.request("POST", "/v1/budgets", body={"factory": h.factory, "stream": h.stream, "task": task}, bearer_token=operator())
-            bal = (bud.body_json or {}).get("balance") or {} if bud.status == 200 else {}
-            return bal if int(bal.get("host_cpu", -1)) == cpu_total and int(bal.get("host_mem", -1)) == mem_total else None
-
-        balance = _wait(booked, max(1.0, deadline - time.time()), every=10.0)
-        last = kernel.request("POST", "/v1/budgets", body={"factory": h.factory, "stream": h.stream, "task": task}, bearer_token=operator())
+        per_hour = {k: (s[0], s[1]) for k, s in zip(keys, seen["sums"])}
         checks.append(
             CheckRecord(
                 "ws8c_usage_record_of_finished_hour_appended_at_kernel",
-                balance is not None,
-                f"task={task} key=host-usage.{h.factory}.{h.stream}.{hour_name} hours={len(hours)} "
-                f"expected host_cpu={cpu_total} host_mem={mem_total} budgets={last.status} {last.body_text[:200]}",
+                bool(balanced),
+                f"task={task} hours (key: mcpu-s, MiB-s)={per_hour} expected host_cpu={seen['cpu']} host_mem={seen['mem']} "
+                f"budgets={seen['status']} balance={json.dumps(seen['balance'])[:160]}",
             )
         )
     finally:
         prom.close()
-    return checks

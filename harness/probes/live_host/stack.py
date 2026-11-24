@@ -773,7 +773,10 @@ class Stack:
             f"{h.label_prefix}/pool": "shared",
             "app.kubernetes.io/part-of": h.namespace,
         }
+        # Before the namespace exists: its pods can be in Prometheus from the hour it is created in.
+        self.stream_created = time.time()
         kubectl("create", "namespace", sns)
+        self.made.append(("namespace", sns))
         kubectl("label", "namespace", sns, *(f"{k}={v}" for k, v in labels.items()))
         ring = load_ring_defaults()
         stream_doc = build_synthetic_stream_doc(stream_name=h.stream, lifecycle="active", uses_kernel=True)
@@ -791,7 +794,6 @@ class Stack:
         # The vCluster syncs no pod before the host Service of its DNS (charts/boundary) has an address.
         if not _apply_boundary_coredns_service_for_sandbox(self.vc, boundary, namespace=sns, release_name=f"vc-{h.stream}"):
             raise RuntimeError("charts/boundary rendered no DNS Service for the Stream")
-        self.stream_created = time.time()
         self._say(f"vCluster Stream {h.stream} ready in {sns}")
         # A workload of the Stream that uses CPU, labelled with the Stream's standing Task.
         pod = {
