@@ -6,10 +6,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 import unittest
 from typing import Any
 
@@ -118,6 +120,80 @@ def audit_addon(docs: list[dict[str, Any]], namespace: str) -> list[str]:
         if name is None or (name, sa, namespace) not in bound:
             v.append(f"RBAC: ClusterRole *-{suffix} missing or not bound to {namespace}/{sa}")
     return v
+
+
+# A stand-in for kubectl and helm: answers `get` calls from a JSON table keyed by the resource argument and records
+# every call, so the teardown's guards run as written without a cluster.
+FAKE_CLI = """#!/usr/bin/env python3
+import json, os, sys
+table = json.loads(open(os.environ["FAKE_TABLE"]).read())
+with open(os.environ["FAKE_LOG"], "a") as log:
+    log.write(os.path.basename(sys.argv[0]) + " " + " ".join(sys.argv[1:]) + "\\n")
+args = sys.argv[1:]
+if os.path.basename(sys.argv[0]) == "kubectl" and args[:1] == ["get"]:
+    key = " ".join(a for a in args[1:3] if not a.startswith("-"))
+    if "-l" in args:
+        key = args[1] + " -l " + args[args.index("-l") + 1]
+    if key not in table:
+        key = args[1]
+    if key not in table:
+        sys.exit(1)
+    sys.stdout.write(table[key])
+"""
+
+
+def _run_down(table: dict[str, str]) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+    with tempfile.TemporaryDirectory() as tmp:
+        bin_dir = Path(tmp)
+        for name in ("kubectl", "helm"):
+            (bin_dir / name).write_text(FAKE_CLI, encoding="utf-8")
+            (bin_dir / name).chmod(0o755)
+        (bin_dir / "table.json").write_text(json.dumps(table), encoding="utf-8")
+        log = bin_dir / "calls.log"
+        log.write_text("", encoding="utf-8")
+        env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "FAKE_TABLE": str(bin_dir / "table.json"), "FAKE_LOG": str(log)}
+        proc = subprocess.run(["bash", str(CHART_DIR / "scripts" / "down.sh")], env=env, capture_output=True, text=True)
+        return proc, log.read_text(encoding="utf-8").splitlines()
+
+
+CRDS = {f"crd volumesnapshot{s}.snapshot.storage.k8s.io": "" for s in ("s", "contents", "classes")}
+
+
+class ThrowawaySnapshotsDownTest(unittest.TestCase):
+    """The teardown removes only what up.sh made and stops on anything that would lose another user's data."""
+
+    def test_clean_host_removes_release_namespace_and_marked_crds(self) -> None:
+        proc, calls = _run_down({
+            **CRDS,
+            "storageclasses": "csi-hostpath-retain\n", "pvc": "", "pv": "", "volumesnapshots": "", "volumesnapshotcontents": "",
+            "volumesnapshotclasses": "csi-hostpath-snapclass=throwaway-snapshots\n",
+            "crd": "".join(f"{k.split()[1]}\n" for k in CRDS),
+            "crd -l app.kubernetes.io/managed-by=throwaway-snapshots": "volumesnapshots.snapshot.storage.k8s.io\n",
+        })
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("helm uninstall throwaway-snapshots --namespace snapshot-sys --ignore-not-found --wait", calls)
+        self.assertIn("kubectl delete namespace snapshot-sys --ignore-not-found --wait=true", calls)
+        self.assertEqual([c for c in calls if c.startswith("kubectl delete crd")],
+                         ["kubectl delete crd volumesnapshots.snapshot.storage.k8s.io --ignore-not-found --wait=true"])
+
+    def test_refuses_and_lists_pending_claims_and_foreign_snapshot_objects(self) -> None:
+        base = {
+            **CRDS,
+            "storageclasses": "csi-hostpath-retain\n", "pvc": "", "pv": "", "volumesnapshots": "", "volumesnapshotcontents": "",
+            "volumesnapshotclasses": "csi-hostpath-snapclass=throwaway-snapshots\n", "crd": "",
+        }
+        for label, change, listed in (
+            ("pending claim", {"pvc": "stream-x/data-vc-x-0:Pending\n"}, "stream-x/data-vc-x-0:Pending"),
+            ("bound volume", {"pv": "pvc-1:Bound\n"}, "pvc-1:Bound"),
+            ("foreign snapshot", {"volumesnapshots": "team-a/backup\n"}, "team-a/backup"),
+            ("foreign content", {"volumesnapshotcontents": "snapcontent-1\n"}, "snapcontent-1"),
+            ("foreign class", {"volumesnapshotclasses": "csi-hostpath-snapclass=throwaway-snapshots\nebs=\n"}, "ebs="),
+        ):
+            with self.subTest(blocker=label):
+                proc, calls = _run_down({**base, **change})
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn(listed, proc.stderr)
+                self.assertFalse([c for c in calls if " delete " in f" {c} " or " uninstall " in c or " patch " in c], calls)
 
 
 @unittest.skipUnless(shutil.which("helm"), "helm CLI is required")

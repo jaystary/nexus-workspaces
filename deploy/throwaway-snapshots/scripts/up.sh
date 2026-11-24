@@ -29,7 +29,13 @@ fi
 
 printf '==> [2/4] Applying pinned VolumeSnapshot CRDs (server-side)\n'
 for crd in "${CHART_DIR}/crds/"*.yaml; do
+  existed=0
+  kubectl get -f "$crd" >/dev/null 2>&1 && existed=1
   kubectl apply --server-side --field-manager=throwaway-snapshots -f "$crd"
+  # Only a CRD this script created is marked, so down.sh never removes one another user installed.
+  if [ "$existed" = 0 ]; then
+    kubectl label -f "$crd" app.kubernetes.io/managed-by=throwaway-snapshots --overwrite >/dev/null
+  fi
 done
 kubectl wait --for=condition=Established --timeout="$WAIT_TIMEOUT" \
   crd/volumesnapshotclasses.snapshot.storage.k8s.io \
