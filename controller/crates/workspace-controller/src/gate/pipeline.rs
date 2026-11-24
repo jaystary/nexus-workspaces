@@ -62,8 +62,8 @@ use crate::gate::client::{
 };
 use crate::gate::mtls::MtlsError;
 use crate::git::adapter::{
-    CommitStatusState, CommitStatusWrite, DeclarationTreeSnapshot, FileTokenProvider, GitAdapter,
-    GitError, GitSha, StatusContext, TreeEntryContent, TreeEntryKind, TreeFileEntry,
+    CommitStatusState, CommitStatusWrite, DeclarationTreeSnapshot, GitAdapter, GitError, GitSha,
+    GitTokenFileProvider, StatusContext, TreeEntryContent, TreeEntryKind, TreeFileEntry,
 };
 use crate::git::forgejo::{
     DEFAULT_GIT_HTTP_TIMEOUT, ForgejoConfig, ForgejoGitAdapter, OidcClientAssertionTokenProvider,
@@ -1893,7 +1893,7 @@ fn span_ids(span: &impl Span) -> (String, String) {
     }
 }
 
-/// Configured non-static OIDC authentication mode for outbound Git API requests (`U24`).
+/// Configured authentication mode for outbound Git API requests (`SPEC.md` §7.2, `U24`).
 #[derive(Clone)]
 pub enum GitTokenSourceConfig {
     /// RFC 7523 client-assertion exchange (production default per `SPEC.md` §§7.1, 7.2, `U24`).
@@ -1904,8 +1904,10 @@ pub enum GitTokenSourceConfig {
         sa_token_file: PathBuf,
         ca_bundle_path: Option<PathBuf>,
     },
-    /// Short-lived projected JWT file (strictly rejects static non-JWT PATs and `exp - iat > 900s`).
-    ProjectedJwtFile(PathBuf),
+    /// Mounted Git API token file (`WORKSPACE_CONTROLLER_GIT_TOKEN_FILE`): accepts either a
+    /// short-lived projected JWT (`exp - iat <= 900s`) or a read-only mounted Kubernetes Secret
+    /// technical account token (`controller.gitTokenSecret`, `U24` Option B for stock Forgejo).
+    TokenFile(PathBuf),
 }
 
 /// Optional kernel Gate (`POST /v1/gate`) transport and mandatory Cell `KeyList` settings.
@@ -2079,43 +2081,63 @@ impl GitGateRuntimeConfig {
             reason: "invalid HTTPS Git API URL, declarationRepo, or CA bundle",
         })?;
 
-        // U24: prefer RFC 7523 OIDC client-assertion exchange (zero static PAT); fall back to
-        // strictly-validated short-lived projected JWT file if configured.
-        let token_source = if let Some(token_endpoint) =
-            non_empty("WORKSPACE_CONTROLLER_OIDC_TOKEN_ENDPOINT")
-        {
-            let client_id = non_empty("WORKSPACE_CONTROLLER_IDENTITY_CLIENT_ID").ok_or(
-                PipelineError::InvalidConfig {
-                    field: "identityClientId",
-                    reason: "must be set when WORKSPACE_CONTROLLER_OIDC_TOKEN_ENDPOINT is configured",
-                },
-            )?;
-            let sa_token_file = PathBuf::from(
-                non_empty("WORKSPACE_CONTROLLER_SA_TOKEN_FILE").ok_or(
-                    PipelineError::InvalidConfig {
-                        field: "saTokenFile",
-                        reason: "projected ServiceAccount JWT file is required for RFC 7523 client assertion",
-                    },
-                )?,
-            );
-            let scope = non_empty("WORKSPACE_CONTROLLER_OIDC_SCOPE");
-            let oidc_ca = non_empty("WORKSPACE_CONTROLLER_OIDC_CA_BUNDLE_FILE")
-                .map(PathBuf::from)
-                .or(git_ca_bundle);
-            GitTokenSourceConfig::OidcClientAssertion {
-                token_endpoint,
-                client_id,
-                scope,
-                sa_token_file,
-                ca_bundle_path: oidc_ca,
+        // U24: prefer RFC 7523 OIDC client-assertion exchange (`WORKSPACE_CONTROLLER_OIDC_TOKEN_ENDPOINT`)
+        // or a mounted Git token file (`WORKSPACE_CONTROLLER_GIT_TOKEN_FILE`, e.g. `controller.gitTokenSecret`
+        // for stock Forgejo under U24 Option B, or a short-lived projected JWT). Fail closed if both
+        // are configured simultaneously so outbound Git authentication is never ambiguous.
+        let oidc_endpoint = non_empty("WORKSPACE_CONTROLLER_OIDC_TOKEN_ENDPOINT");
+        let git_token_file = non_empty("WORKSPACE_CONTROLLER_GIT_TOKEN_FILE");
+        let token_source = match (oidc_endpoint, git_token_file) {
+            (Some(_), Some(_)) => {
+                return Err(PipelineError::InvalidConfig {
+                    field: "gitTokenFile",
+                    reason: "cannot configure both WORKSPACE_CONTROLLER_OIDC_TOKEN_ENDPOINT and WORKSPACE_CONTROLLER_GIT_TOKEN_FILE simultaneously",
+                });
             }
-        } else if let Some(jwt_file) = non_empty("WORKSPACE_CONTROLLER_GIT_TOKEN_FILE") {
-            GitTokenSourceConfig::ProjectedJwtFile(PathBuf::from(jwt_file))
-        } else {
-            return Err(PipelineError::InvalidConfig {
-                field: "oidcTokenEndpoint",
-                reason: "must configure RFC 7523 WORKSPACE_CONTROLLER_OIDC_TOKEN_ENDPOINT or short-lived JWT WORKSPACE_CONTROLLER_GIT_TOKEN_FILE (zero static PAT, U24)",
-            });
+            (Some(token_endpoint), None) => {
+                let client_id = non_empty("WORKSPACE_CONTROLLER_IDENTITY_CLIENT_ID").ok_or(
+                    PipelineError::InvalidConfig {
+                        field: "identityClientId",
+                        reason: "must be set when WORKSPACE_CONTROLLER_OIDC_TOKEN_ENDPOINT is configured",
+                    },
+                )?;
+                let sa_token_file = PathBuf::from(
+                    non_empty("WORKSPACE_CONTROLLER_SA_TOKEN_FILE").ok_or(
+                        PipelineError::InvalidConfig {
+                            field: "saTokenFile",
+                            reason: "projected ServiceAccount JWT file is required for RFC 7523 client assertion",
+                        },
+                    )?,
+                );
+                let scope = non_empty("WORKSPACE_CONTROLLER_OIDC_SCOPE");
+                let oidc_ca = non_empty("WORKSPACE_CONTROLLER_OIDC_CA_BUNDLE_FILE")
+                    .map(PathBuf::from)
+                    .or(git_ca_bundle);
+                GitTokenSourceConfig::OidcClientAssertion {
+                    token_endpoint,
+                    client_id,
+                    scope,
+                    sa_token_file,
+                    ca_bundle_path: oidc_ca,
+                }
+            }
+            (None, Some(token_file)) => {
+                if non_empty("WORKSPACE_CONTROLLER_OIDC_CA_BUNDLE_FILE").is_some()
+                    || non_empty("WORKSPACE_CONTROLLER_OIDC_SCOPE").is_some()
+                {
+                    return Err(PipelineError::InvalidConfig {
+                        field: "gitTokenFile",
+                        reason: "WORKSPACE_CONTROLLER_OIDC_CA_BUNDLE_FILE and WORKSPACE_CONTROLLER_OIDC_SCOPE cannot be set when WORKSPACE_CONTROLLER_GIT_TOKEN_FILE is configured",
+                    });
+                }
+                GitTokenSourceConfig::TokenFile(PathBuf::from(token_file))
+            }
+            (None, None) => {
+                return Err(PipelineError::InvalidConfig {
+                    field: "oidcTokenEndpoint",
+                    reason: "must configure RFC 7523 WORKSPACE_CONTROLLER_OIDC_TOKEN_ENDPOINT or mounted WORKSPACE_CONTROLLER_GIT_TOKEN_FILE",
+                });
+            }
         };
 
         let raw_kernel_url = non_empty("WORKSPACE_CONTROLLER_KERNEL_API_URL");
@@ -2270,9 +2292,9 @@ pub async fn start_git_gate_webhook_server(
             )
             .await
         }
-        GitTokenSourceConfig::ProjectedJwtFile(token_file) => {
+        GitTokenSourceConfig::TokenFile(token_file) => {
             let git_adapter =
-                ForgejoGitAdapter::new(config.forgejo, FileTokenProvider::new(token_file));
+                ForgejoGitAdapter::new(config.forgejo, GitTokenFileProvider::new(token_file));
             start_with_hook(
                 config.webhook,
                 config.secret_source,

@@ -1750,6 +1750,197 @@ class InstallationControllerChartTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     render_mutated(mutated)
 
+    def test_git_token_secret_default_omitted_preserves_oidc_and_zero_diff(self) -> None:
+        for label, inst, docs, fixture_path in (
+            ("standalone", self.standalone_doc["installation"], self.standalone_docs, self.standalone_path),
+            ("nordwerk", self.nordwerk_doc["installation"], self.nordwerk_docs, self.nordwerk_path),
+        ):
+            with self.subTest(fixture=label):
+                dep = one_by_kind(docs, "Deployment")
+                pod_spec = dep["spec"]["template"]["spec"]
+                c = pod_spec["containers"][0]
+                envs = env_map(c)
+                expected_ep = f"{inst['identity']['issuer'].rstrip('/')}/protocol/openid-connect/token"
+                self.assertEqual(envs["WORKSPACE_CONTROLLER_OIDC_TOKEN_ENDPOINT"]["value"], expected_ep)
+                self.assertNotIn("WORKSPACE_CONTROLLER_GIT_TOKEN_FILE", envs)
+                self.assertNotIn("git-token", {v["name"] for v in pod_spec["volumes"]})
+                self.assertNotIn("git-token", {m["name"] for m in c["volumeMounts"]})
+
+                # Explicit empty controller.gitTokenSecret.name produces byte-identical manifests to omitted default
+                explicit_empty = render_chart(
+                    fixture_path,
+                    release_name="sa-ctrl" if label == "standalone" else "nw-ctrl",
+                    extra_args=["--set", "controller.gitTokenSecret.name="],
+                )
+                self.assertEqual(explicit_empty, docs)
+
+    def test_git_token_secret_mounts_readonly_0440_omits_oidc_endpoint_in_standalone_and_kernel(self) -> None:
+        cases = (
+            ("standalone-default-key", self.standalone_path, self.standalone_doc["installation"], "forgejo-ctrl-token", None, "token"),
+            ("standalone-custom-key", self.standalone_path, self.standalone_doc["installation"], "forgejo.api-token", "api.token_1", "api.token_1"),
+            ("kernel-default-key", self.nordwerk_path, self.nordwerk_doc["installation"], "forgejo-ctrl-token", None, "token"),
+            ("kernel-custom-key", self.nordwerk_path, self.nordwerk_doc["installation"], "forgejo-ctrl-token", "forgejo-pat", "forgejo-pat"),
+        )
+        for label, fixture_path, inst, secret_name, key_override, expected_key in cases:
+            with self.subTest(case=label):
+                extra = [
+                    "--set",
+                    f"controller.gitTokenSecret.name={secret_name}",
+                    "--set",
+                    "controller.caBundles.identityConfigMap=idp-ca",
+                ]
+                if key_override is not None:
+                    extra.extend(["--set", f"controller.gitTokenSecret.key={key_override}"])
+                docs = render_chart(fixture_path, release_name="git-tok-test", extra_args=extra)
+                dep = one_by_kind(docs, "Deployment")
+                pod_spec = dep["spec"]["template"]["spec"]
+                c = pod_spec["containers"][0]
+                envs = env_map(c)
+
+                # Every rendered env var name exists in Rust controller source
+                self.assertEqual(sorted(set(envs.keys()) - self.rust_env_vars), [])
+
+                # Git uses mounted token file; OIDC token endpoint (and OIDC CA var) omitted
+                self.assertEqual(envs["WORKSPACE_CONTROLLER_GIT_TOKEN_FILE"]["value"], "/var/run/nexus/git-token/token")
+                self.assertNotIn("WORKSPACE_CONTROLLER_OIDC_TOKEN_ENDPOINT", envs)
+                self.assertNotIn("WORKSPACE_CONTROLLER_OIDC_CA_BUNDLE_FILE", envs)
+
+                # Identity subsystem vars & projected SA token remain intact for Keycloak RFC 7523
+                self.assertEqual(envs["WORKSPACE_CONTROLLER_IDENTITY_ISSUER"]["value"], inst["identity"]["issuer"])
+                self.assertEqual(envs["WORKSPACE_CONTROLLER_IDENTITY_ADMIN_URL"]["value"], inst["identity"]["adminUrl"])
+                self.assertEqual(envs["WORKSPACE_CONTROLLER_IDENTITY_CLIENT_ID"]["value"], inst["controller"]["identityClientId"])
+                self.assertEqual(envs["WORKSPACE_CONTROLLER_SA_TOKEN_FILE"]["value"], "/var/run/secrets/tokens/controller-jwt")
+                self.assertEqual(envs["WORKSPACE_CONTROLLER_IDENTITY_CA_BUNDLE_FILE"]["value"], "/var/run/nexus/ca/identity/ca.crt")
+
+                # Secret volume mounted read-only with mode 0440 (decimal 288, matching fsGroup 65532) and projected path `token`
+                vols = {v["name"]: v for v in pod_spec["volumes"]}
+                mounts = {m["name"]: m for m in c["volumeMounts"]}
+                self.assertEqual(
+                    vols["git-token"],
+                    {
+                        "name": "git-token",
+                        "secret": {
+                            "secretName": secret_name,
+                            "defaultMode": 288,
+                            "items": [{"key": expected_key, "path": "token"}],
+                        },
+                    },
+                )
+                self.assertEqual(
+                    mounts["git-token"],
+                    {"name": "git-token", "mountPath": "/var/run/nexus/git-token", "readOnly": True},
+                )
+
+                # Standalone vs kernel invariants preserved 100%
+                if "core" in inst:
+                    self.assertEqual(len(pod_spec["containers"]), 2)
+                    helper_mounts = {m["name"] for m in pod_spec["containers"][1]["volumeMounts"]}
+                    self.assertNotIn("git-token", helper_mounts, "spiffe-helper sidecar must never mount git-token")
+                    self.assertEqual(len(by_kind(docs, "ClusterSPIFFEID")), 1)
+                else:
+                    self.assertEqual(len(pod_spec["containers"]), 1)
+                    self.assertEqual(by_kind(docs, "ClusterSPIFFEID"), [])
+                    for name in envs:
+                        self.assertFalse(name.startswith("WORKSPACE_CONTROLLER_KERNEL_"))
+                        self.assertFalse(name.startswith("WORKSPACE_CONTROLLER_SPIFFE_"))
+
+                # Zero extra Kubernetes RBAC Secret permissions added on controller ServiceAccount
+                local_role = {r["metadata"]["name"]: r for r in by_kind(docs, "Role")}["workspace-controller-local"]
+                secret_rules = [r for r in local_role["rules"] if "secrets" in r["resources"]]
+                self.assertEqual(len(secret_rules), 1)
+                self.assertEqual(secret_rules[0]["resourceNames"], [inst["controller"]["webhookSecretName"]])
+
+        # Combined with inline installation.identity.certificateAuthority + loginRedirectUris (PR #91):
+        # preserves rendered identity CA ConfigMap, checksum annotation, identity CA env, and login redirect URIs
+        # while omitting WORKSPACE_CONTROLLER_OIDC_TOKEN_ENDPOINT and WORKSPACE_CONTROLLER_OIDC_CA_BUNDLE_FILE.
+        with self.subTest(case="private-ca-inline-with-git-token-secret"):
+            ca_path = FIXTURES_DIR / "private-ca" / "installation.yaml"
+            ca_doc = yaml.safe_load(ca_path.read_text(encoding="utf-8"))
+            ca_docs = render_chart(
+                ca_path,
+                release_name="private-ca-git-tok",
+                extra_args=["--set", "controller.gitTokenSecret.name=forgejo-ctrl-token"],
+            )
+            ca_cm = one_by_kind(ca_docs, "ConfigMap")
+            self.assertEqual(ca_cm["metadata"]["name"], "workspace-controller-identity-ca")
+            dep = one_by_kind(ca_docs, "Deployment")
+            self.assertIn("checksum/identity-ca", dep["spec"]["template"]["metadata"]["annotations"])
+            c = dep["spec"]["template"]["spec"]["containers"][0]
+            envs = env_map(c)
+            self.assertEqual(envs["WORKSPACE_CONTROLLER_GIT_TOKEN_FILE"]["value"], "/var/run/nexus/git-token/token")
+            self.assertEqual(
+                envs["WORKSPACE_CONTROLLER_IDENTITY_CA_BUNDLE_FILE"]["value"], "/var/run/nexus/ca/identity/ca.crt"
+            )
+            self.assertEqual(
+                json.loads(envs["WORKSPACE_CONTROLLER_IDENTITY_LOGIN_REDIRECT_URIS_JSON"]["value"]),
+                ca_doc["installation"]["identity"]["loginRedirectUris"],
+            )
+            self.assertNotIn("WORKSPACE_CONTROLLER_OIDC_TOKEN_ENDPOINT", envs)
+            self.assertNotIn("WORKSPACE_CONTROLLER_OIDC_CA_BUNDLE_FILE", envs)
+
+    def test_git_token_secret_fail_closed_on_invalid_name_key_extra_fields_or_dual_oidc_endpoint(self) -> None:
+        bad_set_cases = (
+            ("invalid-secret-name-uppercase", ["controller.gitTokenSecret.name=BadSecret"]),
+            ("invalid-secret-name-leading-dash", ["controller.gitTokenSecret.name=-bad-secret"]),
+            ("invalid-secret-name-slash", ["controller.gitTokenSecret.name=ns/secret"]),
+            ("invalid-secret-name-traversal", ["controller.gitTokenSecret.name=../secret"]),
+            ("empty-key", ["controller.gitTokenSecret.name=forgejo-tok", "controller.gitTokenSecret.key="]),
+            ("empty-key-with-empty-name", ["controller.gitTokenSecret.key="]),
+            ("key-path-traversal", ["controller.gitTokenSecret.name=forgejo-tok", "controller.gitTokenSecret.key=../etc/passwd"]),
+            ("key-path-traversal-with-empty-name", ["controller.gitTokenSecret.key=../etc/passwd"]),
+            ("key-double-dot", ["controller.gitTokenSecret.name=forgejo-tok", "controller.gitTokenSecret.key=a..b"]),
+            ("key-single-dot", ["controller.gitTokenSecret.name=forgejo-tok", "controller.gitTokenSecret.key=."]),
+            ("key-slash", ["controller.gitTokenSecret.name=forgejo-tok", "controller.gitTokenSecret.key=dir/token"]),
+            ("key-space", ["controller.gitTokenSecret.name=forgejo-tok", "controller.gitTokenSecret.key=bad key"]),
+            ("unexpected-key-secretName", ["controller.gitTokenSecret.secretName=forgejo-tok"]),
+            ("unexpected-key-inline-token", ["controller.gitTokenSecret.token=leaked"]),
+            (
+                "dual-git-token-secret-and-oidc-endpoint",
+                [
+                    "controller.gitTokenSecret.name=forgejo-tok",
+                    "controller.oidcTokenEndpoint=https://id.example.org/oauth2/token",
+                ],
+            ),
+        )
+        for label, set_args in bad_set_cases:
+            for mode, fixture_path in (("standalone", self.standalone_path), ("kernel", self.nordwerk_path)):
+                with self.subTest(fault=label, mode=mode):
+                    extra: list[str] = []
+                    for arg in set_args:
+                        extra.extend(["--set", arg])
+                    with self.assertRaises(RuntimeError, msg=f"expected fail-closed render for {label} ({mode})"):
+                        render_chart(fixture_path, release_name="bad-git-tok", extra_args=extra)
+
+        # Colliding controller.gitTokenSecret.name with installation.controller.webhookSecretName MUST fail closed
+        for mode, fixture_path, doc in (
+            ("standalone", self.standalone_path, self.standalone_doc),
+            ("kernel", self.nordwerk_path, self.nordwerk_doc),
+        ):
+            webhook_secret = doc["installation"]["controller"]["webhookSecretName"]
+            with self.subTest(fault="collides-with-webhook-secret", mode=mode):
+                with self.assertRaises(RuntimeError, msg=f"expected fail-closed on webhookSecretName collision ({mode})"):
+                    render_chart(
+                        fixture_path,
+                        release_name="bad-git-tok-collide",
+                        extra_args=["--set", f"controller.gitTokenSecret.name={webhook_secret}"],
+                    )
+
+        # Structured non-string / null / non-map YAML fault cases
+        yaml_faults: tuple[tuple[str, Any], ...] = (
+            ("gitTokenSecret-string", "forgejo-tok"),
+            ("name-int", {"name": 123, "key": "token"}),
+            ("name-bool", {"name": True, "key": "token"}),
+            ("key-null", {"name": "forgejo-tok", "key": None}),
+            ("key-int", {"name": "forgejo-tok", "key": 42}),
+            ("key-int-with-empty-name", {"name": "", "key": 42}),
+        )
+        for label, gts_val in yaml_faults:
+            with self.subTest(yaml_fault=label):
+                mutated = copy.deepcopy(self.standalone_doc)
+                mutated["controller"] = {"gitTokenSecret": gts_val}
+                with self.assertRaises(RuntimeError, msg=f"expected fail-closed render for {label}"):
+                    render_mutated(mutated)
+
 
 if __name__ == "__main__":
     unittest.main()

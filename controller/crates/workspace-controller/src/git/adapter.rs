@@ -128,7 +128,7 @@ impl fmt::Display for GitError {
                 write!(f, "invalid Git statusContext: {reason}")
             }
             Self::TokenUnavailable { reason } => {
-                write!(f, "Git OIDC authentication token unavailable: {reason}")
+                write!(f, "Git authentication token unavailable: {reason}")
             }
             Self::HttpTransport { operation, detail } => {
                 write!(
@@ -487,11 +487,13 @@ pub struct PullRequestSnapshot {
     pub head_tree: DeclarationTreeSnapshot,
 }
 
-/// Short-lived non-static OIDC/identity-service bearer token source (`SPEC.md` §7.2, `U24`).
+/// Outbound Git API bearer token source (`SPEC.md` §7.2, `U24`).
 ///
-/// Static personal access tokens are forbidden by `schemas/contracts/git.schema.json`
-/// (`staticTokenAllowed: false`). Implementations must obtain short-lived tokens from projected
-/// workload credentials or the Zentrale identity service and wrap them in [`Redacted`].
+/// The target contract (`schemas/contracts/git.schema.json`, `staticTokenAllowed: false`) uses
+/// short-lived OIDC/identity-service tokens (`OidcClientAssertionTokenProvider` /
+/// [`FileTokenProvider`]); see [`GitTokenFileProvider`] for the temporary `U24` Option B
+/// `shortcut:` supporting mounted Kubernetes Secret technical tokens on stock Forgejo until `#92`
+/// lands. All implementations must wrap returned tokens in [`Redacted`].
 pub trait TokenProvider: Send + Sync {
     /// Returns a fresh short-lived bearer token for authenticating a Git API request.
     fn fetch_bearer_token(&self)
@@ -509,6 +511,53 @@ pub struct FileTokenProvider {
     path: PathBuf,
 }
 
+fn read_bounded_utf8_token_file(path: &std::path::Path) -> Result<String, GitError> {
+    // Pre-check metadata before opening so a FIFO/named pipe fails closed immediately instead of
+    // blocking indefinitely on `File::open` (`std::fs::metadata` follows kubelet Secret symlinks).
+    let pre_meta = std::fs::metadata(path).map_err(|_| GitError::TokenUnavailable {
+        reason: "failed to inspect mounted Git/OIDC token file",
+    })?;
+    if !pre_meta.file_type().is_file() {
+        return Err(GitError::TokenUnavailable {
+            reason: "mounted Git/OIDC token path must be a regular file",
+        });
+    }
+    if pre_meta.len() > MAX_TOKEN_FILE_BYTES {
+        return Err(GitError::TokenUnavailable {
+            reason: "mounted Git/OIDC token file exceeds 64 KiB size bound",
+        });
+    }
+    let file = File::open(path).map_err(|_| GitError::TokenUnavailable {
+        reason: "failed to open mounted Git/OIDC token file",
+    })?;
+    let meta = file.metadata().map_err(|_| GitError::TokenUnavailable {
+        reason: "failed to inspect mounted Git/OIDC token file",
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(GitError::TokenUnavailable {
+            reason: "mounted Git/OIDC token path must be a regular file",
+        });
+    }
+    if meta.len() > MAX_TOKEN_FILE_BYTES {
+        return Err(GitError::TokenUnavailable {
+            reason: "mounted Git/OIDC token file exceeds 64 KiB size bound",
+        });
+    }
+    let mut raw = String::new();
+    let limit = MAX_TOKEN_FILE_BYTES.saturating_add(1);
+    file.take(limit)
+        .read_to_string(&mut raw)
+        .map_err(|_| GitError::TokenUnavailable {
+            reason: "failed to read UTF-8 mounted Git/OIDC token",
+        })?;
+    if raw.len() as u64 > MAX_TOKEN_FILE_BYTES {
+        return Err(GitError::TokenUnavailable {
+            reason: "mounted Git/OIDC token file exceeds 64 KiB size bound",
+        });
+    }
+    Ok(raw)
+}
+
 impl FileTokenProvider {
     /// Creates a [`FileTokenProvider`] targeting `path`.
     #[must_use]
@@ -519,38 +568,74 @@ impl FileTokenProvider {
     /// Reads and validates the projected short-lived JWT file synchronously with strict size
     /// and lifetime bounds (`U24`).
     pub fn read_token_sync(&self) -> Result<Redacted<String>, GitError> {
-        let file = File::open(&self.path).map_err(|_| GitError::TokenUnavailable {
-            reason: "failed to open projected OIDC token file",
-        })?;
-        let meta = file.metadata().map_err(|_| GitError::TokenUnavailable {
-            reason: "failed to inspect projected OIDC token file",
-        })?;
-        if !meta.file_type().is_file() {
-            return Err(GitError::TokenUnavailable {
-                reason: "projected OIDC token path must be a regular file",
-            });
-        }
-        if meta.len() > MAX_TOKEN_FILE_BYTES {
-            return Err(GitError::TokenUnavailable {
-                reason: "projected OIDC token file exceeds 64 KiB size bound",
-            });
-        }
-        let mut raw = String::new();
-        let limit = MAX_TOKEN_FILE_BYTES.saturating_add(1);
-        file.take(limit)
-            .read_to_string(&mut raw)
-            .map_err(|_| GitError::TokenUnavailable {
-                reason: "failed to read UTF-8 projected OIDC token",
-            })?;
-        if raw.len() as u64 > MAX_TOKEN_FILE_BYTES {
-            return Err(GitError::TokenUnavailable {
-                reason: "projected OIDC token file exceeds 64 KiB size bound",
-            });
-        }
+        let raw = read_bounded_utf8_token_file(&self.path)?;
         let trimmed = raw.trim();
         validate_short_lived_jwt(trimmed)?;
         Ok(Redacted::new(trimmed.to_owned()))
     }
+}
+
+/// [`TokenProvider`] reading a mounted Git API token file (`WORKSPACE_CONTROLLER_GIT_TOKEN_FILE`)
+/// on every call (`SPEC.md` §7.2, `U24`).
+///
+/// Re-reads the mounted file on every request (following Kubernetes Secret volume atomic symlinks)
+/// so Secret rotation or pod restart takes effect without caching credentials on disk. Accepts
+/// either a short-lived projected JWT (`exp - iat <= 900s`) or a single-line printable technical
+/// account token mounted from a Kubernetes Secret (`controller.gitTokenSecret`).
+///
+/// shortcut: accepts mounted opaque technical Git API tokens in
+/// `WORKSPACE_CONTROLLER_GIT_TOKEN_FILE` for stock Forgejo under U24 Option B, replace with
+/// RFC 7523 OIDC Bearer JWT exchange once #92 lands.
+#[derive(Debug, Clone)]
+pub struct GitTokenFileProvider {
+    path: PathBuf,
+}
+
+impl GitTokenFileProvider {
+    /// Creates a [`GitTokenFileProvider`] targeting `path`.
+    #[must_use]
+    pub const fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    /// Reads and validates the mounted Git token file synchronously with strict regular-file,
+    /// size, and single-line printable-ASCII bounds.
+    pub fn read_token_sync(&self) -> Result<Redacted<String>, GitError> {
+        let raw = read_bounded_utf8_token_file(&self.path)?;
+        let trimmed = raw.trim_end_matches(['\r', '\n']);
+        validate_mounted_git_token(trimmed)?;
+        Ok(Redacted::new(trimmed.to_owned()))
+    }
+}
+
+impl TokenProvider for GitTokenFileProvider {
+    async fn fetch_bearer_token(&self) -> Result<Redacted<String>, GitError> {
+        let provider = self.clone();
+        tokio::task::spawn_blocking(move || provider.read_token_sync())
+            .await
+            .map_err(|_| GitError::TokenUnavailable {
+                reason: "blocking Git token file reader task failed",
+            })?
+    }
+}
+
+/// Validates a token read from a mounted `WORKSPACE_CONTROLLER_GIT_TOKEN_FILE` (`SPEC.md` §7.2,
+/// `U24`).
+///
+/// Rejects empty tokens and any byte outside visible ASCII (`0x21..=0x7E`), preventing whitespace,
+/// control characters, embedded newlines, accidental `"Bearer ..."` prefixes, or HTTP header
+/// injection. When the token has the 3-segment dot-separated JWT shape, enforces
+/// [`validate_short_lived_jwt`] (`exp - iat <= 900s`) so long-lived JWTs remain rejected.
+pub fn validate_mounted_git_token(token: &str) -> Result<(), GitError> {
+    if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(GitError::TokenUnavailable {
+            reason: "mounted Git token must be non-empty single-line printable ASCII without whitespace or control characters",
+        });
+    }
+    if token.split('.').count() == 3 {
+        validate_short_lived_jwt(token)?;
+    }
+    Ok(())
 }
 
 /// Validates that `token` is a 3-segment base64url JWT with `exp > iat` and `exp - iat <= 900s`
@@ -980,5 +1065,103 @@ mod tests {
         assert_eq!(repo, "declarations");
         assert!(parse_repo_owner_and_name("https://git.example.org/only-one").is_err());
         assert!(parse_repo_owner_and_name("https://git.example.org/a/b/c.git").is_err());
+    }
+
+    #[test]
+    fn git_token_file_provider_accepts_forgejo_hex_and_short_lived_jwt_and_rejects_malformed() {
+        use std::fs;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "nw-git-token-file-test-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Opaque 40-char Forgejo technical account token with and without trailing newline/CRLF.
+        let tok_hex = "0123456789abcdef0123456789abcdef01234567";
+        let tok_path = dir.join("token");
+        fs::write(&tok_path, format!("{tok_hex}\n")).unwrap();
+        let provider = GitTokenFileProvider::new(tok_path.clone());
+        let loaded = provider.read_token_sync().unwrap();
+        assert_eq!(loaded.expose(), tok_hex);
+        assert!(!format!("{loaded:?}").contains(tok_hex));
+        assert!(!format!("{loaded}").contains(tok_hex));
+
+        fs::write(&tok_path, format!("{tok_hex}\r\n")).unwrap();
+        assert_eq!(provider.read_token_sync().unwrap().expose(), tok_hex);
+
+        // 2. Rotating the file on disk (and following a kubelet-style symlink) is picked up live.
+        let rotated_hex = "fedcba9876543210fedcba9876543210fedcba98";
+        let target_v1 = dir.join("v1");
+        let target_v2 = dir.join("v2");
+        fs::write(&target_v1, tok_hex).unwrap();
+        fs::write(&target_v2, rotated_hex).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link_path = dir.join("projected-token");
+            symlink(&target_v1, &link_path).unwrap();
+            let sym_provider = GitTokenFileProvider::new(link_path.clone());
+            assert_eq!(sym_provider.read_token_sync().unwrap().expose(), tok_hex);
+            fs::remove_file(&link_path).unwrap();
+            symlink(&target_v2, &link_path).unwrap();
+            assert_eq!(
+                sym_provider.read_token_sync().unwrap().expose(),
+                rotated_hex
+            );
+        }
+
+        // 3. Valid short-lived JWT accepted; long-lived (>900s) JWT rejected even in GitTokenFileProvider.
+        // {"alg":"RS256"} -> eyJhbGciOiJSUzI1NiJ9
+        // {"iat":1000,"exp":1600} -> eyJpYXQiOjEwMDAsImV4cCI6MTYwMH0
+        // {"iat":1000,"exp":87400} -> eyJpYXQiOjEwMDAsImV4cCI6ODc0MDB9
+        let short_jwt = "eyJhbGciOiJSUzI1NiJ9.eyJpYXQiOjEwMDAsImV4cCI6MTYwMH0.c2ln";
+        let long_jwt = "eyJhbGciOiJSUzI1NiJ9.eyJpYXQiOjEwMDAsImV4cCI6ODc0MDB9.c2ln";
+        fs::write(&tok_path, format!("{short_jwt}\n")).unwrap();
+        assert_eq!(provider.read_token_sync().unwrap().expose(), short_jwt);
+        fs::write(&tok_path, format!("{long_jwt}\n")).unwrap();
+        assert!(provider.read_token_sync().is_err());
+
+        // 4. Reject empty, Bearer-prefixed, multi-line, whitespace, control, non-ASCII, oversized, directory, missing.
+        for bad in [
+            "",
+            "\n",
+            "   \n",
+            "Bearer 0123456789abcdef0123456789abcdef01234567",
+            " 0123456789abcdef0123456789abcdef01234567",
+            "0123456789abcdef0123456789abcdef01234567 ",
+            "tok1\ntok2\n",
+            "tok\twith-tab",
+            "tok\0nul",
+            "tök-non-ascii",
+            "a.b.c",
+        ] {
+            fs::write(&tok_path, bad).unwrap();
+            assert!(
+                provider.read_token_sync().is_err(),
+                "expected invalid token rejection for {bad:?}"
+            );
+        }
+
+        let oversized = "a".repeat((MAX_TOKEN_FILE_BYTES as usize) + 1);
+        fs::write(&tok_path, oversized).unwrap();
+        assert!(provider.read_token_sync().is_err());
+        assert!(
+            GitTokenFileProvider::new(dir.clone())
+                .read_token_sync()
+                .is_err()
+        );
+        assert!(
+            GitTokenFileProvider::new(dir.join("nonexistent"))
+                .read_token_sync()
+                .is_err()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -133,9 +133,75 @@ ConfigMap mount, full WS8a/WS8b/WS8c SPIFFE mTLS and OTLP configuration) modes (
 {{- $gitApiUrl := required "installation.git.apiUrl is required" $inst.git.apiUrl -}}
 {{- $gitDeclRepo := required "installation.git.declarationRepo is required" $inst.git.declarationRepo -}}
 {{- $gitStatusContext := required "installation.git.statusContext is required" $inst.git.statusContext -}}
-{{- $oidcTokenEndpoint := $ctrlVals.oidcTokenEndpoint | default "" -}}
-{{- if empty $oidcTokenEndpoint -}}
-  {{- $oidcTokenEndpoint = printf "%s/protocol/openid-connect/token" (trimSuffix "/" $identityIssuer) -}}
+{{- $oidcTokenEndpointRaw := "" -}}
+{{- if hasKey $ctrlVals "oidcTokenEndpoint" -}}
+  {{- $rawOidc := index $ctrlVals "oidcTokenEndpoint" -}}
+  {{- if not (kindIs "invalid" $rawOidc) -}}
+    {{- if not (kindIs "string" $rawOidc) -}}
+      {{- fail (printf "controller.oidcTokenEndpoint must be a string, got %v (%T)" $rawOidc $rawOidc) -}}
+    {{- end -}}
+    {{- $oidcTokenEndpointRaw = $rawOidc -}}
+  {{- end -}}
+{{- end -}}
+{{- /*
+shortcut: optional controller.gitTokenSecret mounts a scoped technical Git API token Secret to
+WORKSPACE_CONTROLLER_GIT_TOKEN_FILE for stock Forgejo under U24 Option B; replace with RFC 7523
+OIDC Bearer JWT exchange once #92 lands.
+*/ -}}
+{{- $gitTokenSecretCfg := dict -}}
+{{- if hasKey $ctrlVals "gitTokenSecret" -}}
+  {{- $rawGts := index $ctrlVals "gitTokenSecret" -}}
+  {{- if not (kindIs "invalid" $rawGts) -}}
+    {{- if not (kindIs "map" $rawGts) -}}
+      {{- fail (printf "controller.gitTokenSecret must be a map, got %T" $rawGts) -}}
+    {{- end -}}
+    {{- $gitTokenSecretCfg = $rawGts -}}
+  {{- end -}}
+{{- end -}}
+{{- range $gtsK, $_ := $gitTokenSecretCfg -}}
+  {{- if and (ne $gtsK "name") (ne $gtsK "key") -}}
+    {{- fail (printf "unexpected key %q in controller.gitTokenSecret (only name and key are allowed)" $gtsK) -}}
+  {{- end -}}
+{{- end -}}
+{{- $gitTokenSecretName := "" -}}
+{{- if hasKey $gitTokenSecretCfg "name" -}}
+  {{- $rawGtsName := index $gitTokenSecretCfg "name" -}}
+  {{- if not (kindIs "invalid" $rawGtsName) -}}
+    {{- if not (kindIs "string" $rawGtsName) -}}
+      {{- fail (printf "controller.gitTokenSecret.name must be a string, got %v (%T)" $rawGtsName $rawGtsName) -}}
+    {{- end -}}
+    {{- $gitTokenSecretName = $rawGtsName -}}
+  {{- end -}}
+{{- end -}}
+{{- $gitTokenSecretKey := "token" -}}
+{{- if hasKey $gitTokenSecretCfg "key" -}}
+  {{- $rawGtsKey := index $gitTokenSecretCfg "key" -}}
+  {{- if not (kindIs "string" $rawGtsKey) -}}
+    {{- fail (printf "controller.gitTokenSecret.key must be a non-empty string, got %v (%T)" $rawGtsKey $rawGtsKey) -}}
+  {{- end -}}
+  {{- $gitTokenSecretKey = $rawGtsKey -}}
+  {{- if or (empty $gitTokenSecretKey) (gt (len $gitTokenSecretKey) 253) (not (regexMatch "^[A-Za-z0-9._-]+$" $gitTokenSecretKey)) (contains ".." $gitTokenSecretKey) (eq $gitTokenSecretKey ".") -}}
+    {{- fail (printf "controller.gitTokenSecret.key must be a valid Kubernetes Secret key matching ^[A-Za-z0-9._-]+$ without '/' or '..', got %q" $gitTokenSecretKey) -}}
+  {{- end -}}
+{{- end -}}
+{{- if not (empty $gitTokenSecretName) -}}
+  {{- include "installation.validateDnsSubdomain" (dict "name" "controller.gitTokenSecret.name" "value" $gitTokenSecretName) -}}
+  {{- if eq $gitTokenSecretName $webhookSecret -}}
+    {{- fail (printf "controller.gitTokenSecret.name (%q) must be distinct from installation.controller.webhookSecretName (prevents RBAC Secret exposure and cross-domain key reuse)" $gitTokenSecretName) -}}
+  {{- end -}}
+  {{- if not (hasKey $gitTokenSecretCfg "key") -}}
+    {{- fail "controller.gitTokenSecret.key must be a non-empty string (cannot be null or omitted when controller.gitTokenSecret.name is set)" -}}
+  {{- end -}}
+  {{- if not (empty $oidcTokenEndpointRaw) -}}
+    {{- fail "controller.gitTokenSecret.name and controller.oidcTokenEndpoint cannot both be set (ambiguous Git API authentication mode)" -}}
+  {{- end -}}
+{{- end -}}
+{{- $oidcTokenEndpoint := "" -}}
+{{- if empty $gitTokenSecretName -}}
+  {{- $oidcTokenEndpoint = $oidcTokenEndpointRaw -}}
+  {{- if empty $oidcTokenEndpoint -}}
+    {{- $oidcTokenEndpoint = printf "%s/protocol/openid-connect/token" (trimSuffix "/" $identityIssuer) -}}
+  {{- end -}}
 {{- end -}}
 {{- $caBundles := $ctrlVals.caBundles | default dict -}}
 {{- $gitCaCm := $caBundles.gitConfigMap | default "" -}}
@@ -388,8 +454,13 @@ spec:
             - name: WORKSPACE_CONTROLLER_IDENTITY_LOGIN_REDIRECT_URIS_JSON
               value: {{ $loginRedirectUris | toJson | quote }}
             {{- end }}
+            {{- if empty $gitTokenSecretName }}
             - name: WORKSPACE_CONTROLLER_OIDC_TOKEN_ENDPOINT
               value: {{ $oidcTokenEndpoint | quote }}
+            {{- else }}
+            - name: WORKSPACE_CONTROLLER_GIT_TOKEN_FILE
+              value: /var/run/nexus/git-token/token
+            {{- end }}
             - name: WORKSPACE_CONTROLLER_SA_TOKEN_FILE
               value: /var/run/secrets/tokens/controller-jwt
             - name: WORKSPACE_CONTROLLER_WEBHOOK_LISTEN_ADDR
@@ -411,8 +482,10 @@ spec:
             {{- if not (empty $effectiveIdCaCm) }}
             - name: WORKSPACE_CONTROLLER_IDENTITY_CA_BUNDLE_FILE
               value: /var/run/nexus/ca/identity/ca.crt
+            {{- if empty $gitTokenSecretName }}
             - name: WORKSPACE_CONTROLLER_OIDC_CA_BUNDLE_FILE
               value: /var/run/nexus/ca/identity/ca.crt
+            {{- end }}
             {{- end }}
             {{- if $hasCore }}
             - name: WORKSPACE_CONTROLLER_GATEWAY_NAMESPACE
@@ -471,6 +544,11 @@ spec:
             - name: oidc-sa-token
               mountPath: /var/run/secrets/tokens
               readOnly: true
+            {{- if not (empty $gitTokenSecretName) }}
+            - name: git-token
+              mountPath: /var/run/nexus/git-token
+              readOnly: true
+            {{- end }}
             {{- if not (empty $gitCaCm) }}
             - name: git-ca-bundle
               mountPath: /var/run/nexus/ca/git
@@ -540,6 +618,16 @@ spec:
                   audience: {{ $identityIssuer | quote }}
                   expirationSeconds: {{ $saExp }}
                   path: controller-jwt
+        {{- if not (empty $gitTokenSecretName) }}
+        - name: git-token
+          secret:
+            secretName: {{ $gitTokenSecretName | quote }}
+            # 0440 (owner root + fsGroup 65532 read-only, zero world read; matches Pod securityContext)
+            defaultMode: 288
+            items:
+              - key: {{ $gitTokenSecretKey | quote }}
+                path: token
+        {{- end }}
         {{- if not (empty $gitCaCm) }}
         - name: git-ca-bundle
           configMap:
