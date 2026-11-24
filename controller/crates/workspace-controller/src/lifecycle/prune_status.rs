@@ -1,0 +1,663 @@
+//! Read-only detached prune-status reporter (`SPEC.md` §§4.6, 5.6; `W36`).
+//!
+//! Feature: WS7
+//!
+//! Before a `detached` Stream's deletion pull request can pass Gate (`WS8a`/`WS8b`), every
+//! cluster-scoped, cross-namespace, and external object belonging to the Stream (`NodePool`,
+//! `FlowSchema`, `ClusterSPIFFEID`, syncer `ClusterRole`/`ClusterRoleBinding`, `TLSRoute`,
+//! gateway settings, delivery root `Application`, delivery `AppProject`, and identity-service
+//! issuer registration) must already be absent.
+//!
+//! This module performs strictly read-only inspection and fails closed: `ready_for_deletion` is
+//! `true` ONLY when `lifecycle == Lifecycle::Detached`, `remaining_objects` is empty, AND
+//! `unverified_checks` is empty (any unconfigured category — such as gateway settings before part
+//! 3 or identity issuer registration before `WS6` — is explicitly recorded in `unverified_checks`
+//! and forces `ready_for_deletion: false`).
+
+use core::future::Future;
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use k8s_openapi::api::flowcontrol::v1::FlowSchema;
+use k8s_openapi::api::rbac::v1::{ClusterRole, ClusterRoleBinding};
+use kube::Api;
+use kube::api::{ApiResource, DynamicObject, GroupVersionKind, ListParams};
+use opentelemetry::trace::{Span, SpanKind, Tracer};
+use opentelemetry::{KeyValue, global};
+use serde::{Deserialize, Serialize};
+use workspace_model::LOCAL_OPERATIONAL_TASK_LABEL;
+use workspace_model::domain::{Lifecycle, StreamName};
+
+use crate::lifecycle::cleanup::{
+    LifecycleConfig, LifecycleError, LifecycleStreamDiscovery, LifecycleStreamSnapshot,
+    classify_lifecycle_kube_error, span_ids,
+};
+
+/// Unverified check marker emitted when declarative gateway settings API is not yet wired (Part 3).
+pub const UNVERIFIED_CHECK_GATEWAY_SETTINGS: &str = "gateway-settings";
+
+/// Unverified check marker emitted when identity-service issuer check is not yet wired (`WS6`).
+pub const UNVERIFIED_CHECK_IDENTITY_REGISTRATION: &str = "identity-issuer-registration";
+
+/// Deterministic identifier for a remaining cluster-scoped, cross-namespace, or external object
+/// blocking deletion of a `detached` Stream (`SPEC.md` §4.6, `W36`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ObjectRef {
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    pub name: String,
+}
+
+impl ObjectRef {
+    /// Creates a cluster-scoped [`ObjectRef`].
+    #[must_use]
+    pub fn cluster(kind: impl Into<String>, name: impl Into<String>) -> Self {
+        Self {
+            kind: kind.into(),
+            namespace: None,
+            name: name.into(),
+        }
+    }
+
+    /// Creates a namespaced [`ObjectRef`].
+    #[must_use]
+    pub fn namespaced(
+        kind: impl Into<String>,
+        namespace: impl Into<String>,
+        name: impl Into<String>,
+    ) -> Self {
+        Self {
+            kind: kind.into(),
+            namespace: Some(namespace.into()),
+            name: name.into(),
+        }
+    }
+}
+
+/// Raw result returned by a [`DetachedPruneInspector`] combining detected remaining objects with
+/// any mandatory §4.6 check categories that could not be inspected (forcing fail-closed readiness).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DetachedPruneInspection {
+    pub remaining_objects: Vec<ObjectRef>,
+    pub unverified_checks: Vec<String>,
+}
+
+/// Deterministic read-only prune readiness report for a Stream (`SPEC.md` §4.6, `W36`).
+///
+/// Consumed by structured operational logs and later Gate verification (`WS8a`/`WS8b`).
+/// `ready_for_deletion` is `true` ONLY when `lifecycle == Lifecycle::Detached`,
+/// `remaining_objects.is_empty()`, AND `unverified_checks.is_empty()`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetachedPruneReport {
+    pub stream: StreamName,
+    pub lifecycle: Lifecycle,
+    pub ready_for_deletion: bool,
+    pub remaining_objects: Vec<ObjectRef>,
+    pub unverified_checks: Vec<String>,
+}
+
+/// Optional custom-resource descriptor for declarative gateway settings inspected during detached
+/// prune verification (`SPEC.md` §§4.4 item 6, 4.6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatewayResourceDescriptor {
+    pub group: String,
+    pub version: String,
+    pub kind: String,
+    pub plural: String,
+    pub namespace: Option<String>,
+}
+
+/// Read-only callback verifying whether a Stream's external identity-service issuer registration
+/// (`SPEC.md` §§4.6, 5.7, `WS6`) is still present.
+///
+/// Returns `Ok(Some(object_ref))` if the external registration still exists, `Ok(None)` if absent,
+/// or `Err` if the identity service could not answer (failing closed).
+pub type IdentityPruneCheckFn = Arc<
+    dyn Fn(
+            StreamName,
+        ) -> std::pin::Pin<
+            Box<dyn Future<Output = Result<Option<ObjectRef>, LifecycleError>> + Send>,
+        > + Send
+        + Sync,
+>;
+
+/// Strictly read-only inspection boundary for remaining cluster-scoped, cross-namespace, and
+/// external objects of a `detached` Stream (`SPEC.md` §§4.6, 5.6).
+pub trait DetachedPruneInspector: Send + Sync {
+    /// Inspects every §4.6 cluster-scoped, cross-namespace, and external object category belonging
+    /// to `stream`. Implementations must never mutate or delete any object and must report any
+    /// unconfigured/skipped category in [`DetachedPruneInspection::unverified_checks`].
+    fn inspect_stream(
+        &self,
+        stream: &StreamName,
+    ) -> impl Future<Output = Result<DetachedPruneInspection, LifecycleError>> + Send;
+}
+
+/// Production read-only [`DetachedPruneInspector`] backed by `kube::Client` (`SPEC.md` §5.6 items
+/// 2 & 3 read-only permissions — zero `get`/`list` calls on `delivery.namespace` Secrets).
+///
+/// Queries each category by BOTH label selector (`<labelPrefix>/stream=<name>` / Helm release
+/// labels) AND deterministic object names so unlabelled leftover objects are never silently missed.
+/// Fails closed via `unverified_checks` whenever gateway settings (Part 3) or external identity
+/// registration (`WS6`) checks are not attached.
+#[derive(Clone)]
+pub struct KubeDetachedPruneInspector {
+    client: kube::Client,
+    config: LifecycleConfig,
+    gateway_resource: Option<GatewayResourceDescriptor>,
+    identity_checker: Option<IdentityPruneCheckFn>,
+}
+
+impl KubeDetachedPruneInspector {
+    /// Creates a read-only detached-prune inspector for `config`.
+    #[must_use]
+    pub fn new(client: kube::Client, config: LifecycleConfig) -> Self {
+        Self {
+            client,
+            config,
+            gateway_resource: None,
+            identity_checker: None,
+        }
+    }
+
+    /// Configures the declarative gateway-settings resource descriptor (`SPEC.md` §4.4 item 6).
+    #[must_use]
+    pub fn with_gateway_resource(mut self, descriptor: GatewayResourceDescriptor) -> Self {
+        self.gateway_resource = Some(descriptor);
+        self
+    }
+
+    /// Attaches the read-only identity-service issuer registration check (`SPEC.md` §4.6, `WS6`).
+    #[must_use]
+    pub fn with_identity_checker(mut self, checker: IdentityPruneCheckFn) -> Self {
+        self.identity_checker = Some(checker);
+        self
+    }
+
+    async fn list_dynamic_cluster(
+        &self,
+        gvk: &GroupVersionKind,
+        plural: &str,
+        label_selector: &str,
+        candidate_names: &[&str],
+        operation: &'static str,
+    ) -> Result<Vec<ObjectRef>, LifecycleError> {
+        let mut ar = ApiResource::from_gvk(gvk);
+        ar.plural = plural.to_owned();
+        let api: Api<DynamicObject> = Api::all_with(self.client.clone(), &ar);
+        let mut found = BTreeSet::new();
+
+        match api
+            .list(&ListParams::default().labels(label_selector))
+            .await
+        {
+            Ok(list) => {
+                for obj in list.items {
+                    if let Some(name) = obj.metadata.name {
+                        found.insert(ObjectRef::cluster(&gvk.kind, name));
+                    }
+                }
+            }
+            Err(kube::Error::Api(status))
+                if status.is_not_found() && self.config.allow_missing_crds() =>
+            {
+                return Ok(Vec::new());
+            }
+            Err(err) => return Err(classify_lifecycle_kube_error(operation, &err)),
+        }
+
+        for &name in candidate_names {
+            match api.get_opt(name).await {
+                Ok(Some(obj)) => {
+                    let obj_name = obj.metadata.name.unwrap_or_else(|| name.to_owned());
+                    found.insert(ObjectRef::cluster(&gvk.kind, obj_name));
+                }
+                Ok(None) => {}
+                Err(kube::Error::Api(status))
+                    if status.is_not_found() && self.config.allow_missing_crds() => {}
+                Err(err) => return Err(classify_lifecycle_kube_error(operation, &err)),
+            }
+        }
+
+        Ok(found.into_iter().collect())
+    }
+
+    async fn list_dynamic_namespaced(
+        &self,
+        gvk: &GroupVersionKind,
+        plural: &str,
+        namespace: &str,
+        label_selectors: &[&str],
+        candidate_names: &[&str],
+        operation: &'static str,
+    ) -> Result<Vec<ObjectRef>, LifecycleError> {
+        let mut ar = ApiResource::from_gvk(gvk);
+        ar.plural = plural.to_owned();
+        let api: Api<DynamicObject> = Api::namespaced_with(self.client.clone(), namespace, &ar);
+        let mut found = BTreeSet::new();
+
+        for &selector in label_selectors {
+            match api.list(&ListParams::default().labels(selector)).await {
+                Ok(list) => {
+                    for obj in list.items {
+                        if let Some(name) = obj.metadata.name {
+                            found.insert(ObjectRef::namespaced(&gvk.kind, namespace, name));
+                        }
+                    }
+                }
+                Err(kube::Error::Api(status))
+                    if status.is_not_found() && self.config.allow_missing_crds() =>
+                {
+                    return Ok(Vec::new());
+                }
+                Err(err) => return Err(classify_lifecycle_kube_error(operation, &err)),
+            }
+        }
+
+        for &name in candidate_names {
+            match api.get_opt(name).await {
+                Ok(Some(obj)) => {
+                    let obj_name = obj.metadata.name.unwrap_or_else(|| name.to_owned());
+                    found.insert(ObjectRef::namespaced(&gvk.kind, namespace, obj_name));
+                }
+                Ok(None) => {}
+                Err(kube::Error::Api(status))
+                    if status.is_not_found() && self.config.allow_missing_crds() => {}
+                Err(err) => return Err(classify_lifecycle_kube_error(operation, &err)),
+            }
+        }
+
+        Ok(found.into_iter().collect())
+    }
+}
+
+impl DetachedPruneInspector for KubeDetachedPruneInspector {
+    async fn inspect_stream(
+        &self,
+        stream: &StreamName,
+    ) -> Result<DetachedPruneInspection, LifecycleError> {
+        let stream_selector = format!("{}={}", self.config.stream_label_key(), stream.as_str());
+        let release = stream.vcluster_release();
+        let release_selector = format!("release={release}");
+        let instance_selector = format!("app.kubernetes.io/instance={release}");
+        let stream_ns = stream.namespace();
+        let syncer_cr_name = format!("{release}-{stream_ns}");
+        let root_app_name = format!("{stream_ns}-root");
+
+        let mut remaining = BTreeSet::new();
+        let mut unverified = BTreeSet::new();
+
+        // 1. FlowSchema (cluster-scoped; label + deterministic names).
+        let flow_schemas: Api<FlowSchema> = Api::all(self.client.clone());
+        let fs_list = flow_schemas
+            .list(&ListParams::default().labels(&stream_selector))
+            .await
+            .map_err(|err| classify_lifecycle_kube_error("list_flowschemas", &err))?;
+        for item in fs_list.items {
+            if let Some(name) = item.metadata.name {
+                remaining.insert(ObjectRef::cluster("FlowSchema", name));
+            }
+        }
+        for name in [stream_ns.as_str(), release.as_str()] {
+            if flow_schemas
+                .get_opt(name)
+                .await
+                .map_err(|err| classify_lifecycle_kube_error("get_flowschema", &err))?
+                .is_some()
+            {
+                remaining.insert(ObjectRef::cluster("FlowSchema", name));
+            }
+        }
+
+        // 2. Syncer ClusterRole & ClusterRoleBinding (cluster-scoped; labels + deterministic names).
+        let cluster_roles: Api<ClusterRole> = Api::all(self.client.clone());
+        for selector in [&stream_selector, &release_selector, &instance_selector] {
+            let list = cluster_roles
+                .list(&ListParams::default().labels(selector))
+                .await
+                .map_err(|err| classify_lifecycle_kube_error("list_cluster_roles", &err))?;
+            for item in list.items {
+                if let Some(name) = item.metadata.name {
+                    remaining.insert(ObjectRef::cluster("ClusterRole", name));
+                }
+            }
+        }
+        for name in [
+            release.as_str(),
+            syncer_cr_name.as_str(),
+            stream_ns.as_str(),
+        ] {
+            if cluster_roles
+                .get_opt(name)
+                .await
+                .map_err(|err| classify_lifecycle_kube_error("get_cluster_role", &err))?
+                .is_some()
+            {
+                remaining.insert(ObjectRef::cluster("ClusterRole", name));
+            }
+        }
+
+        let cluster_role_bindings: Api<ClusterRoleBinding> = Api::all(self.client.clone());
+        for selector in [&stream_selector, &release_selector, &instance_selector] {
+            let list = cluster_role_bindings
+                .list(&ListParams::default().labels(selector))
+                .await
+                .map_err(|err| classify_lifecycle_kube_error("list_cluster_role_bindings", &err))?;
+            for item in list.items {
+                if let Some(name) = item.metadata.name {
+                    remaining.insert(ObjectRef::cluster("ClusterRoleBinding", name));
+                }
+            }
+        }
+        for name in [
+            release.as_str(),
+            syncer_cr_name.as_str(),
+            stream_ns.as_str(),
+        ] {
+            if cluster_role_bindings
+                .get_opt(name)
+                .await
+                .map_err(|err| classify_lifecycle_kube_error("get_cluster_role_binding", &err))?
+                .is_some()
+            {
+                remaining.insert(ObjectRef::cluster("ClusterRoleBinding", name));
+            }
+        }
+
+        // 3. Karpenter NodePool (cluster-scoped; label + deterministic name).
+        let nodepool_gvk = GroupVersionKind::gvk("karpenter.sh", "v1", "NodePool");
+        for obj in self
+            .list_dynamic_cluster(
+                &nodepool_gvk,
+                "nodepools",
+                &stream_selector,
+                &[stream_ns.as_str(), stream.as_str()],
+                "list_nodepools",
+            )
+            .await?
+        {
+            remaining.insert(obj);
+        }
+
+        // 4. SPIRE ClusterSPIFFEID (cluster-scoped; label + deterministic name).
+        let spiffe_gvk = GroupVersionKind::gvk("spire.spiffe.io", "v1alpha1", "ClusterSPIFFEID");
+        for obj in self
+            .list_dynamic_cluster(
+                &spiffe_gvk,
+                "clusterspiffeids",
+                &stream_selector,
+                &[stream_ns.as_str(), stream.as_str()],
+                "list_clusterspiffeids",
+            )
+            .await?
+        {
+            remaining.insert(obj);
+        }
+
+        // 5. Gateway API TLSRoute (in `stream-<name>`, attached cross-namespace to `entry.gateway`).
+        //    `gateway.networking.k8s.io/v1alpha2` is *(unverified)* until U22 validates the host's
+        //    installed Gateway API CRD version.
+        let tlsroute_gvk =
+            GroupVersionKind::gvk("gateway.networking.k8s.io", "v1alpha2", "TLSRoute");
+        for obj in self
+            .list_dynamic_namespaced(
+                &tlsroute_gvk,
+                "tlsroutes",
+                &stream_ns,
+                &[&stream_selector, &release_selector, &instance_selector],
+                &[release.as_str(), stream_ns.as_str()],
+                "list_tlsroutes",
+            )
+            .await?
+        {
+            remaining.insert(obj);
+        }
+
+        // 6. Gateway settings object (`SPEC.md` §4.4 item 6): fail closed via `unverified_checks`
+        //    until Part 3 (`WS2c`/`WS3b`) supplies the chosen gateway API descriptor.
+        if let Some(ref gw) = self.gateway_resource {
+            let gw_gvk = GroupVersionKind::gvk(&gw.group, &gw.version, &gw.kind);
+            let objs = match gw.namespace.as_deref() {
+                Some(ns) => {
+                    self.list_dynamic_namespaced(
+                        &gw_gvk,
+                        &gw.plural,
+                        ns,
+                        &[&stream_selector],
+                        &[stream_ns.as_str(), stream.as_str()],
+                        "list_gateway_settings",
+                    )
+                    .await?
+                }
+                None => {
+                    self.list_dynamic_cluster(
+                        &gw_gvk,
+                        &gw.plural,
+                        &stream_selector,
+                        &[stream_ns.as_str(), stream.as_str()],
+                        "list_gateway_settings",
+                    )
+                    .await?
+                }
+            };
+            for obj in objs {
+                remaining.insert(obj);
+            }
+        } else {
+            unverified.insert(UNVERIFIED_CHECK_GATEWAY_SETTINGS.to_owned());
+        }
+
+        // 7. Delivery Application & AppProject in `delivery.namespace` (`SPEC.md` §5.6 item 3).
+        //    Note: `delivery.namespace` cluster Secrets (`workspace-cluster-<name>`) are NOT read
+        //    here because §5.6 item (3) intentionally omits `get`/`list` on Secrets in
+        //    `delivery.namespace`; their absence is verified by the deletion runbook (§4.6).
+        let delivery_ns = self.config.delivery_namespace().as_str();
+        let app_gvk = GroupVersionKind::gvk("argoproj.io", "v1alpha1", "Application");
+        for obj in self
+            .list_dynamic_namespaced(
+                &app_gvk,
+                "applications",
+                delivery_ns,
+                &[&stream_selector],
+                &[root_app_name.as_str(), stream_ns.as_str()],
+                "list_delivery_applications",
+            )
+            .await?
+        {
+            remaining.insert(obj);
+        }
+
+        let proj_gvk = GroupVersionKind::gvk("argoproj.io", "v1alpha1", "AppProject");
+        for obj in self
+            .list_dynamic_namespaced(
+                &proj_gvk,
+                "appprojects",
+                delivery_ns,
+                &[&stream_selector],
+                &[stream_ns.as_str(), stream.as_str()],
+                "list_delivery_appprojects",
+            )
+            .await?
+        {
+            remaining.insert(obj);
+        }
+
+        // 8. External identity-service issuer registration (`SPEC.md` §4.6, `WS6`): fail closed
+        //    via `unverified_checks` until WS6 wires the live identity-service check.
+        if let Some(ref checker) = self.identity_checker {
+            if let Some(obj) = checker(stream.clone()).await? {
+                remaining.insert(obj);
+            }
+        } else {
+            unverified.insert(UNVERIFIED_CHECK_IDENTITY_REGISTRATION.to_owned());
+        }
+
+        Ok(DetachedPruneInspection {
+            remaining_objects: remaining.into_iter().collect(),
+            unverified_checks: unverified.into_iter().collect(),
+        })
+    }
+}
+
+/// Read-only reporter producing deterministic [`DetachedPruneReport`] values for `detached`
+/// Streams (`SPEC.md` §4.6, `W36`).
+pub struct DetachedPruneReporter<D, I> {
+    discovery: D,
+    inspector: I,
+}
+
+impl<D, I> DetachedPruneReporter<D, I>
+where
+    D: LifecycleStreamDiscovery,
+    I: DetachedPruneInspector,
+{
+    /// Constructs a new read-only [`DetachedPruneReporter`].
+    #[must_use]
+    pub const fn new(discovery: D, inspector: I) -> Self {
+        Self {
+            discovery,
+            inspector,
+        }
+    }
+
+    /// Inspects a single Stream by name. Returns `Ok(None)` if the Stream namespace is absent.
+    pub async fn report_stream(
+        &self,
+        stream: &StreamName,
+    ) -> Result<Option<DetachedPruneReport>, LifecycleError> {
+        let Some(snapshot) = self.discovery.get_stream(stream).await? else {
+            return Ok(None);
+        };
+        self.report_snapshot(&snapshot).await.map(Some)
+    }
+
+    /// Inspects a discovered [`LifecycleStreamSnapshot`], emitting an OpenTelemetry span and
+    /// structured JSON log.
+    ///
+    /// Fails closed:
+    /// - Any Stream not in [`Lifecycle::Detached`] always yields `ready_for_deletion: false`.
+    /// - Any remaining object OR any entry in `unverified_checks` forces `ready_for_deletion: false`.
+    /// - Any API error from [`DetachedPruneInspector::inspect_stream`] returns `Err` rather than
+    ///   reporting readiness.
+    /// - Both `remaining_objects` and `unverified_checks` are deduplicated and deterministically
+    ///   sorted.
+    pub async fn report_snapshot(
+        &self,
+        snapshot: &LifecycleStreamSnapshot,
+    ) -> Result<DetachedPruneReport, LifecycleError> {
+        let tracer = global::tracer("workspace-controller");
+        let mut span = tracer
+            .span_builder("lifecycle.detached_prune_status")
+            .with_kind(SpanKind::Internal)
+            .with_attributes(vec![
+                KeyValue::new("workspace.task_id", LOCAL_OPERATIONAL_TASK_LABEL),
+                KeyValue::new("workspace.stream", snapshot.name.as_str().to_owned()),
+                KeyValue::new(
+                    "workspace.lifecycle",
+                    snapshot.lifecycle.as_str().to_owned(),
+                ),
+            ])
+            .start(&tracer);
+        let (trace_id, span_id) = span_ids(&span);
+
+        let inspection = match self.inspector.inspect_stream(&snapshot.name).await {
+            Ok(res) => res,
+            Err(err) => {
+                span.set_attribute(KeyValue::new("workspace.error_code", err.code()));
+                tracing::error!(
+                    event = "detached_prune_status_failed",
+                    task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                    stream = %snapshot.name,
+                    lifecycle = snapshot.lifecycle.as_str(),
+                    error_code = err.code(),
+                    error_class = err.class().as_str(),
+                    detail = %err,
+                    trace_id = %trace_id,
+                    span_id = %span_id,
+                );
+                span.end();
+                return Err(err);
+            }
+        };
+
+        let remaining_objects: Vec<ObjectRef> = inspection
+            .remaining_objects
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let unverified_checks: Vec<String> = inspection
+            .unverified_checks
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let ready_for_deletion = snapshot.lifecycle == Lifecycle::Detached
+            && remaining_objects.is_empty()
+            && unverified_checks.is_empty();
+
+        span.set_attribute(KeyValue::new(
+            "workspace.prune.ready_for_deletion",
+            ready_for_deletion,
+        ));
+        span.set_attribute(KeyValue::new(
+            "workspace.prune.remaining_count",
+            i64::try_from(remaining_objects.len()).unwrap_or(i64::MAX),
+        ));
+        span.set_attribute(KeyValue::new(
+            "workspace.prune.unverified_count",
+            i64::try_from(unverified_checks.len()).unwrap_or(i64::MAX),
+        ));
+
+        let remaining_json =
+            serde_json::to_string(&remaining_objects).unwrap_or_else(|_| "[]".to_owned());
+        let unverified_json =
+            serde_json::to_string(&unverified_checks).unwrap_or_else(|_| "[]".to_owned());
+        tracing::info!(
+            event = "detached_prune_status",
+            task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+            stream = %snapshot.name,
+            lifecycle = snapshot.lifecycle.as_str(),
+            ready_for_deletion = ready_for_deletion,
+            remaining_count = remaining_objects.len(),
+            remaining_objects = %remaining_json,
+            unverified_count = unverified_checks.len(),
+            unverified_checks = %unverified_json,
+            trace_id = %trace_id,
+            span_id = %span_id,
+        );
+        span.end();
+
+        Ok(DetachedPruneReport {
+            stream: snapshot.name.clone(),
+            lifecycle: snapshot.lifecycle,
+            ready_for_deletion,
+            remaining_objects,
+            unverified_checks,
+        })
+    }
+
+    /// Inspects all discovered Streams currently in [`Lifecycle::Detached`].
+    pub async fn report_all_detached(
+        &self,
+    ) -> Result<(Vec<DetachedPruneReport>, Vec<(StreamName, LifecycleError)>), LifecycleError> {
+        let streams = self.discovery.list_streams().await?;
+        let mut reports = Vec::new();
+        let mut errors = Vec::new();
+
+        for snapshot in &streams {
+            if snapshot.lifecycle != Lifecycle::Detached {
+                continue;
+            }
+            match self.report_snapshot(snapshot).await {
+                Ok(report) => reports.push(report),
+                Err(err) => errors.push((snapshot.name.clone(), err)),
+            }
+        }
+
+        Ok((reports, errors))
+    }
+}
