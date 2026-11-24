@@ -15,6 +15,12 @@ use crate::{
 /// Maximum safe integer allowed by the Draft 2020-12 schemas for `modelTokensPerDay` (`2^53 - 1`).
 pub const MAX_SAFE_MODEL_TOKENS: u64 = 9_007_199_254_740_991;
 
+/// Maximum byte length of `installation.identity.certificateAuthority` (`installation.schema.json`).
+pub const MAX_CA_BUNDLE_BYTES: usize = 65_536;
+
+/// Maximum number of entries in `installation.identity.loginRedirectUris` (`installation.schema.json`).
+pub const MAX_LOGIN_REDIRECT_URIS: usize = 16;
+
 /// Exact positive CPU quantity in integer millicores (`SPEC.md` §4.2, `installation.schema.json`).
 ///
 /// `shortcut: CPU and byte quantities are bounded to u128 rather than arbitrary-precision
@@ -607,7 +613,7 @@ fn is_valid_host_optional_port(authority: &str) -> bool {
         Some((h, p)) => (h, Some(p)),
         None => (authority, None),
     };
-    if host.is_empty() || !host.split('.').all(is_dns_label) {
+    if host.is_empty() || host.len() > 253 || !host.split('.').all(is_dns_label) {
         return false;
     }
     if let Some(port_str) = port_opt {
@@ -719,6 +725,504 @@ fn is_dot_or_encoded_dot_segment(seg: &str) -> bool {
     let lower = seg.to_ascii_lowercase();
     let decoded = lower.replace("%2e", ".");
     decoded == "." || decoded == ".."
+}
+
+/// Validates an OAuth 2.0 redirect URI for per-Stream public PKCE login clients
+/// (`installation.identity.loginRedirectUris`, `SPEC.md` §§4.2, 5.7).
+///
+/// Permits only `https://<valid-host>[:port][/path]` or loopback `http://` (`localhost`,
+/// `127.0.0.1`, or `[::1]`) with optional port and clean path; strictly forbids wildcards (`*`),
+/// userinfo (`@`), query parameters (`?`), fragments (`#`), path traversal (`.`/`..`), and
+/// non-loopback `http://`.
+#[must_use]
+pub fn is_login_redirect_uri(raw: &str) -> bool {
+    if raw.len() < 9 || raw.len() > 2048 {
+        return false;
+    }
+    if raw.bytes().any(|b| {
+        b.is_ascii_control()
+            || b.is_ascii_whitespace()
+            || matches!(b, b'*' | b'?' | b'#' | b'@' | b'\\' | b'%')
+    }) {
+        return false;
+    }
+
+    let (authority, path_opt) = if let Some(rest) = raw.strip_prefix("https://") {
+        let (auth, path) = split_authority_and_path(rest);
+        if !is_valid_host_optional_port(auth) {
+            return false;
+        }
+        (auth, path)
+    } else if let Some(rest) = raw.strip_prefix("http://") {
+        let (auth, path) = split_authority_and_path(rest);
+        if !is_loopback_authority(auth) {
+            return false;
+        }
+        (auth, path)
+    } else {
+        return false;
+    };
+
+    if authority.is_empty() {
+        return false;
+    }
+
+    if let Some(path) = path_opt {
+        if path.starts_with('/') {
+            return false;
+        }
+        let trimmed_trailing = path.strip_suffix('/').unwrap_or(path);
+        if !trimmed_trailing.is_empty() {
+            for seg in trimmed_trailing.split('/') {
+                if seg.is_empty()
+                    || seg == "."
+                    || seg == ".."
+                    || !seg.bytes().all(|b| {
+                        b.is_ascii_alphanumeric()
+                            || matches!(b, b'.' | b'_' | b'~' | b':' | b'+' | b'-')
+                    })
+                {
+                    return false;
+                }
+            }
+        }
+    }
+
+    true
+}
+
+fn split_authority_and_path(rest: &str) -> (&str, Option<&str>) {
+    match rest.split_once('/') {
+        Some((auth, path)) => (auth, Some(path)),
+        None => (rest, None),
+    }
+}
+
+fn is_valid_port_str(port_str: &str) -> bool {
+    is_positive_canonical_uint(port_str) && port_str.parse::<u16>().is_ok_and(|p| p > 0)
+}
+
+fn is_loopback_authority(authority: &str) -> bool {
+    if let Some(after_v6) = authority.strip_prefix("[::1]") {
+        if after_v6.is_empty() {
+            return true;
+        }
+        return after_v6.strip_prefix(':').is_some_and(is_valid_port_str);
+    }
+    let (host, port_opt) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if host != "localhost" && host != "127.0.0.1" {
+        return false;
+    }
+    port_opt.is_none_or(is_valid_port_str)
+}
+
+/// Strictly parses and validates an inline PEM-encoded X.509 CA certificate bundle
+/// (`installation.identity.certificateAuthority`, `SPEC.md` §§4.2, 5.7).
+///
+/// Enforces fail-closed:
+/// - non-empty after trim and at most [`MAX_CA_BUNDLE_BYTES`] (65,536 bytes),
+/// - zero private-key markers (case-insensitive) and zero non-`CERTIFICATE` PEM headers,
+/// - zero non-whitespace content outside `-----BEGIN CERTIFICATE-----` / `-----END CERTIFICATE-----` blocks,
+/// - canonical RFC 4648 base64 inside every block,
+/// - at least one structurally valid RFC 5280 ASN.1 DER X.509 `Certificate`.
+pub fn parse_pem_ca_bundle(raw: &str) -> Result<Vec<Vec<u8>>, &'static str> {
+    parse_pem_ca_bundle_with_limit(raw, MAX_CA_BUNDLE_BYTES)
+}
+
+/// Strictly parses and validates a PEM-encoded X.509 CA certificate bundle up to `max_bytes`.
+pub fn parse_pem_ca_bundle_with_limit(
+    raw: &str,
+    max_bytes: usize,
+) -> Result<Vec<Vec<u8>>, &'static str> {
+    if raw.is_empty() || raw.trim().is_empty() {
+        return Err("CA certificate bundle must not be empty");
+    }
+    if raw.len() > max_bytes {
+        return Err("CA certificate bundle exceeds maximum allowed byte size");
+    }
+    if contains_private_key_marker(raw) {
+        return Err("CA certificate bundle must not contain private key material");
+    }
+
+    const BEGIN_CERT: &str = "-----BEGIN CERTIFICATE-----";
+    const END_CERT: &str = "-----END CERTIFICATE-----";
+
+    let mut certs = Vec::new();
+    let mut in_block = false;
+    let mut b64_buf = Vec::new();
+
+    for raw_line in raw.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if !in_block {
+            if line.trim().is_empty() {
+                continue;
+            }
+            if line == BEGIN_CERT {
+                in_block = true;
+                b64_buf.clear();
+                continue;
+            }
+            if line.starts_with("-----BEGIN ") || line.starts_with("-----END ") {
+                return Err("CA certificate bundle may contain only CERTIFICATE PEM blocks");
+            }
+            return Err("unexpected non-PEM content outside CERTIFICATE blocks");
+        }
+
+        if line == END_CERT {
+            let der = decode_strict_base64(&b64_buf)?;
+            validate_x509_der_certificate(&der)?;
+            certs.push(der);
+            in_block = false;
+            b64_buf.clear();
+            continue;
+        }
+
+        if line.is_empty()
+            || !line
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+        {
+            return Err("invalid base64 line inside PEM CERTIFICATE block");
+        }
+        b64_buf.extend_from_slice(line.as_bytes());
+    }
+
+    if in_block {
+        return Err("unterminated PEM CERTIFICATE block");
+    }
+    if certs.is_empty() {
+        return Err("CA certificate bundle contains zero CERTIFICATE blocks");
+    }
+    Ok(certs)
+}
+
+/// Returns `true` when `raw` is a strictly valid PEM-encoded X.509 CA certificate bundle.
+#[must_use]
+pub fn is_valid_pem_ca_bundle(raw: &str) -> bool {
+    parse_pem_ca_bundle(raw).is_ok()
+}
+
+fn contains_private_key_marker(raw: &str) -> bool {
+    let upper = raw.to_ascii_uppercase();
+    let mut rest = upper.as_str();
+    while let Some(idx) = rest.find("PRIVATE") {
+        let after = &rest[idx + "PRIVATE".len()..];
+        let trimmed = after.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '_');
+        if trimmed.len() < after.len() && trimmed.starts_with("KEY") {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+fn decode_strict_base64(clean: &[u8]) -> Result<Vec<u8>, &'static str> {
+    if clean.is_empty() || !clean.len().is_multiple_of(4) {
+        return Err("invalid base64 length inside PEM certificate");
+    }
+    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+    for (idx, chunk) in clean.as_chunks::<4>().0.iter().enumerate() {
+        let is_last = (idx + 1) * 4 == clean.len();
+        let a = b64_std_val(chunk[0])?;
+        let b = b64_std_val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+
+        if chunk[2] == b'=' {
+            if !is_last || chunk[3] != b'=' || (b & 0x0F) != 0 {
+                return Err("invalid base64 padding inside PEM certificate");
+            }
+            break;
+        }
+        let c = b64_std_val(chunk[2])?;
+        out.push((b << 4) | (c >> 2));
+
+        if chunk[3] == b'=' {
+            if !is_last || (c & 0x03) != 0 {
+                return Err("invalid base64 padding inside PEM certificate");
+            }
+            break;
+        }
+        let d = b64_std_val(chunk[3])?;
+        out.push((c << 6) | d);
+    }
+    if out.is_empty() {
+        return Err("empty PEM certificate block");
+    }
+    Ok(out)
+}
+
+fn b64_std_val(byte: u8) -> Result<u8, &'static str> {
+    match byte {
+        b'A'..=b'Z' => Ok(byte - b'A'),
+        b'a'..=b'z' => Ok(byte - b'a' + 26),
+        b'0'..=b'9' => Ok(byte - b'0' + 52),
+        b'+' => Ok(62),
+        b'/' => Ok(63),
+        _ => Err("invalid base64 character inside PEM certificate"),
+    }
+}
+
+/// Reads one strict ASN.1 DER tag-length-value element, rejecting high-tag-number bytes,
+/// indefinite lengths, or non-minimal lengths.
+fn read_der_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8]), &'static str> {
+    let (&tag, after_tag) = input
+        .split_first()
+        .ok_or("truncated ASN.1 DER structure in X.509 certificate")?;
+    if (tag & 0x1F) == 0x1F {
+        return Err("unsupported high-tag-number ASN.1 DER tag in X.509 certificate");
+    }
+    let (&first_len, after_first_len) = after_tag
+        .split_first()
+        .ok_or("truncated ASN.1 DER length in X.509 certificate")?;
+
+    let (len, body_and_rest) = if first_len < 0x80 {
+        (usize::from(first_len), after_first_len)
+    } else if first_len == 0x80 {
+        return Err("indefinite ASN.1 length is forbidden in DER X.509 certificate");
+    } else {
+        let num_octets = usize::from(first_len & 0x7F);
+        if num_octets == 0 || num_octets > 4 || after_first_len.len() < num_octets {
+            return Err("invalid ASN.1 DER long-form length in X.509 certificate");
+        }
+        let (len_bytes, rest) = after_first_len.split_at(num_octets);
+        if len_bytes.first() == Some(&0) {
+            return Err("non-minimal ASN.1 DER length (leading zero) in X.509 certificate");
+        }
+        let mut val = 0usize;
+        for &b in len_bytes {
+            val = (val << 8) | usize::from(b);
+        }
+        if val < 0x80 {
+            return Err("non-minimal ASN.1 DER length in X.509 certificate");
+        }
+        (val, rest)
+    };
+
+    if body_and_rest.len() < len {
+        return Err("ASN.1 DER value truncated in X.509 certificate");
+    }
+    let (value, trailing) = body_and_rest.split_at(len);
+    Ok((tag, value, trailing))
+}
+
+fn validate_der_algorithm_identifier(alg_bytes: &[u8]) -> Result<(), &'static str> {
+    let (oid_tag, oid_val, rest) = read_der_tlv(alg_bytes)?;
+    if oid_tag != 0x06 || oid_val.is_empty() {
+        return Err("X.509 AlgorithmIdentifier must start with an OID");
+    }
+    if !rest.is_empty() {
+        let (_, _, trailing) = read_der_tlv(rest)?;
+        if !trailing.is_empty() {
+            return Err("X.509 AlgorithmIdentifier may carry at most one parameter TLV");
+        }
+    }
+    Ok(())
+}
+
+fn validate_der_bit_string(
+    bit_string_val: &[u8],
+    err_msg: &'static str,
+) -> Result<(), &'static str> {
+    let (&unused, payload) = bit_string_val.split_first().ok_or(err_msg)?;
+    if unused > 7 || payload.is_empty() {
+        return Err(err_msg);
+    }
+    if unused > 0 {
+        let mask = (1u8 << unused) - 1;
+        if payload.last().is_none_or(|&last| (last & mask) != 0) {
+            return Err(err_msg);
+        }
+    }
+    Ok(())
+}
+
+fn validate_der_minimal_integer(int_val: &[u8]) -> Result<(), &'static str> {
+    if int_val.is_empty() {
+        return Err("X.509 DER INTEGER must be non-empty");
+    }
+    if int_val.len() >= 2 {
+        let first = int_val[0];
+        let second = int_val[1];
+        if (first == 0x00 && (second & 0x80) == 0) || (first == 0xFF && (second & 0x80) != 0) {
+            return Err("X.509 DER INTEGER is not minimally encoded");
+        }
+    }
+    Ok(())
+}
+
+fn validate_x509_der_time(tag: u8, val: &[u8]) -> Result<(), &'static str> {
+    let expected_len = match tag {
+        0x17 => 13, // UTCTime: YYMMDDHHMMSSZ
+        0x18 => 15, // GeneralizedTime: YYYYMMDDHHMMSSZ
+        _ => return Err("X.509 tbsCertificate validity must contain two DER Time values"),
+    };
+    if val.len() != expected_len
+        || val.last() != Some(&b'Z')
+        || !val[..expected_len - 1].iter().all(u8::is_ascii_digit)
+    {
+        return Err("X.509 tbsCertificate validity carries malformed DER Time syntax");
+    }
+    let (month_off, day_off, hour_off, min_off, sec_off) = if tag == 0x17 {
+        (2, 4, 6, 8, 10)
+    } else {
+        (4, 6, 8, 10, 12)
+    };
+    let two_digits = |off: usize| -> u8 { (val[off] - b'0') * 10 + (val[off + 1] - b'0') };
+    let month = two_digits(month_off);
+    let day = two_digits(day_off);
+    let hour = two_digits(hour_off);
+    let minute = two_digits(min_off);
+    let second = two_digits(sec_off);
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return Err("X.509 tbsCertificate validity carries out-of-range DER Time fields");
+    }
+    Ok(())
+}
+
+/// Validates RFC 5280 ASN.1 DER `Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue }`.
+fn validate_x509_der_certificate(der: &[u8]) -> Result<(), &'static str> {
+    let (cert_tag, cert_body, trailing) = read_der_tlv(der)?;
+    if cert_tag != 0x30 || !trailing.is_empty() {
+        return Err("X.509 certificate DER must be a single SEQUENCE with no trailing bytes");
+    }
+
+    // 1. tbsCertificate SEQUENCE
+    let (tbs_tag, mut tbs, rest) = read_der_tlv(cert_body)?;
+    if tbs_tag != 0x30 || tbs.is_empty() {
+        return Err("X.509 certificate missing tbsCertificate SEQUENCE");
+    }
+
+    // Optional [0] EXPLICIT Version (v1=0, v2=1, v3=2)
+    if tbs.first() == Some(&0xA0) {
+        let (_, ver_wrapper, next) = read_der_tlv(tbs)?;
+        let (ver_tag, ver_val, ver_trailing) = read_der_tlv(ver_wrapper)?;
+        if ver_tag != 0x02
+            || ver_val.len() != 1
+            || ver_val.first().is_none_or(|&v| v > 2)
+            || !ver_trailing.is_empty()
+        {
+            return Err("invalid X.509 tbsCertificate version");
+        }
+        tbs = next;
+    }
+
+    // serialNumber INTEGER
+    let (serial_tag, serial_val, tbs) = read_der_tlv(tbs)?;
+    if serial_tag != 0x02 {
+        return Err("X.509 tbsCertificate missing serialNumber INTEGER");
+    }
+    validate_der_minimal_integer(serial_val)?;
+
+    // signature AlgorithmIdentifier SEQUENCE
+    let (tbs_sig_tag, tbs_sig_val, tbs) = read_der_tlv(tbs)?;
+    if tbs_sig_tag != 0x30 {
+        return Err("X.509 tbsCertificate missing signature AlgorithmIdentifier");
+    }
+    validate_der_algorithm_identifier(tbs_sig_val)?;
+
+    // issuer Name SEQUENCE
+    let (issuer_tag, _, tbs) = read_der_tlv(tbs)?;
+    if issuer_tag != 0x30 {
+        return Err("X.509 tbsCertificate missing issuer Name SEQUENCE");
+    }
+
+    // validity Validity SEQUENCE { notBefore Time, notAfter Time }
+    let (val_tag, val_body, tbs) = read_der_tlv(tbs)?;
+    if val_tag != 0x30 {
+        return Err("X.509 tbsCertificate missing validity SEQUENCE");
+    }
+    let (nb_tag, nb_val, val_rest) = read_der_tlv(val_body)?;
+    let (na_tag, na_val, val_trailing) = read_der_tlv(val_rest)?;
+    if !val_trailing.is_empty() {
+        return Err("X.509 tbsCertificate validity must contain two DER Time values");
+    }
+    validate_x509_der_time(nb_tag, nb_val)?;
+    validate_x509_der_time(na_tag, na_val)?;
+
+    // subject Name SEQUENCE
+    let (subj_tag, _, tbs) = read_der_tlv(tbs)?;
+    if subj_tag != 0x30 {
+        return Err("X.509 tbsCertificate missing subject Name SEQUENCE");
+    }
+
+    // subjectPublicKeyInfo SEQUENCE { algorithm AlgorithmIdentifier, subjectPublicKey BIT STRING }
+    let (spki_tag, spki_body, mut tbs_rest) = read_der_tlv(tbs)?;
+    if spki_tag != 0x30 {
+        return Err("X.509 tbsCertificate missing subjectPublicKeyInfo SEQUENCE");
+    }
+    let (pk_alg_tag, pk_alg_val, spki_rest) = read_der_tlv(spki_body)?;
+    if pk_alg_tag != 0x30 {
+        return Err("X.509 subjectPublicKeyInfo missing algorithm SEQUENCE");
+    }
+    validate_der_algorithm_identifier(pk_alg_val)?;
+    let (pk_bits_tag, pk_bits_val, spki_trailing) = read_der_tlv(spki_rest)?;
+    if pk_bits_tag != 0x03 || !spki_trailing.is_empty() {
+        return Err("X.509 subjectPublicKeyInfo missing valid subjectPublicKey BIT STRING");
+    }
+    validate_der_bit_string(
+        pk_bits_val,
+        "X.509 subjectPublicKeyInfo missing valid subjectPublicKey BIT STRING",
+    )?;
+
+    // Strictly validate optional trailing tbsCertificate fields in RFC 5280 tag order:
+    // [1] IMPLICIT issuerUniqueID (0x81), [2] IMPLICIT subjectUniqueID (0x82), [3] EXPLICIT extensions (0xA3).
+    let mut last_opt_order = 0u8;
+    while !tbs_rest.is_empty() {
+        let (opt_tag, opt_val, next) = read_der_tlv(tbs_rest)?;
+        let order = match opt_tag {
+            0x81 => {
+                validate_der_bit_string(opt_val, "invalid X.509 issuerUniqueID BIT STRING")?;
+                1
+            }
+            0x82 => {
+                validate_der_bit_string(opt_val, "invalid X.509 subjectUniqueID BIT STRING")?;
+                2
+            }
+            0xA3 => {
+                let (ext_seq_tag, _, ext_trailing) = read_der_tlv(opt_val)?;
+                if ext_seq_tag != 0x30 || !ext_trailing.is_empty() {
+                    return Err("X.509 tbsCertificate extensions must wrap a single SEQUENCE");
+                }
+                3
+            }
+            _ => return Err("unexpected trailing field tag in X.509 tbsCertificate"),
+        };
+        if order <= last_opt_order {
+            return Err("out-of-order or duplicate optional field in X.509 tbsCertificate");
+        }
+        last_opt_order = order;
+        tbs_rest = next;
+    }
+
+    // 2. signatureAlgorithm SEQUENCE (RFC 5280 §4.1.1.2: MUST match tbsCertificate.signature)
+    let (sig_alg_tag, sig_alg_val, rest) = read_der_tlv(rest)?;
+    if sig_alg_tag != 0x30 {
+        return Err("X.509 certificate missing signatureAlgorithm SEQUENCE");
+    }
+    validate_der_algorithm_identifier(sig_alg_val)?;
+    if sig_alg_val != tbs_sig_val {
+        return Err("X.509 certificate signatureAlgorithm does not match tbsCertificate.signature");
+    }
+
+    // 3. signatureValue BIT STRING
+    let (sig_val_tag, sig_val, rest) = read_der_tlv(rest)?;
+    if sig_val_tag != 0x03 || !rest.is_empty() {
+        return Err("X.509 certificate missing valid signatureValue BIT STRING");
+    }
+    validate_der_bit_string(
+        sig_val,
+        "X.509 certificate missing valid signatureValue BIT STRING",
+    )?;
+
+    Ok(())
 }
 
 /// Validates `identity.tokenProxyPath` (`^/(?:[A-Za-z0-9._~-]+(?:/[A-Za-z0-9._~-]+)*)$`, 2..=512).
@@ -1352,5 +1856,113 @@ mod tests {
         assert!(!is_stream_name("stream.a"));
         assert!(!is_stream_name("a.b"));
         assert!(!is_stream_name("stream/a"));
+    }
+
+    #[test]
+    fn pem_ca_bundle_validates_x509_der_and_rejects_private_keys_and_malformed_inputs() {
+        const VALID_CA_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBnjCCAUSgAwIBAgIUExel+ntbpzNpVhh9sgrZTpmszqIwCgYIKoZIzj0EAwIw
+LTEZMBcGA1UEAwwQVGVzdCBJbnRlcm5hbCBDQTEQMA4GA1UECgwHRXhhbXBsZTAe
+Fw0yNjExMjQyMTExNDdaFw0zNjExMjEyMTExNDdaMC0xGTAXBgNVBAMMEFRlc3Qg
+SW50ZXJuYWwgQ0ExEDAOBgNVBAoMB0V4YW1wbGUwWTATBgcqhkjOPQIBBggqhkjO
+PQMBBwNCAASmuPJvKoXmpoEVANXMJwtxvAkzrcjVRDa2fBIS3uU+TxHmQXYJxf+r
+qVfa7tJV2tBoIzQTPbsOCjG7bx27hkcSo0IwQDAPBgNVHRMBAf8EBTADAQH/MA4G
+A1UdDwEB/wQEAwIBBjAdBgNVHQ4EFgQUO/Oq4X5vv5qM9yHR8wnZrrpiqRkwCgYI
+KoZIzj0EAwIDSAAwRQIhAIS+vYcZoZkfUzeO+Y6hOW/Bq8TTjqMGQXEj5TGtyfPX
+AiBxrNxUCO3Glx6iPwD/3li9HoZ+R75Y24Ijm/G+HCBhoQ==
+-----END CERTIFICATE-----
+";
+        let single = parse_pem_ca_bundle(VALID_CA_PEM).unwrap();
+        assert_eq!(single.len(), 1);
+        assert!(is_valid_pem_ca_bundle(VALID_CA_PEM));
+
+        // Chained bundle (2 certs) with CRLF line endings accepted.
+        let chained = format!("{VALID_CA_PEM}\n{VALID_CA_PEM}").replace('\n', "\r\n");
+        let parsed_chain = parse_pem_ca_bundle(&chained).unwrap();
+        assert_eq!(parsed_chain.len(), 2);
+
+        // Private keys (all casings / algorithms) refused fail-closed.
+        let pkcs8_hdr = concat!("-----BEGIN ", "PRIVATE KEY-----");
+        let pkcs8_ftr = concat!("-----END ", "PRIVATE KEY-----");
+        let rsa_hdr = concat!("-----BEGIN RSA ", "PRIVATE KEY-----");
+        let rsa_ftr = concat!("-----END RSA ", "PRIVATE KEY-----");
+        let lower_hdr = concat!("-----begin ec ", "private key-----");
+        let lower_ftr = concat!("-----end ec ", "private key-----");
+        for bad in [
+            format!("{pkcs8_hdr}\nMIIBVQ==\n{pkcs8_ftr}\n"),
+            format!("{VALID_CA_PEM}\n{rsa_hdr}\nMIIBVQ==\n{rsa_ftr}\n"),
+            format!("{lower_hdr}\nMIIBVQ==\n{lower_ftr}\n"),
+            // Non-CERTIFICATE label
+            "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE\n-----END PUBLIC KEY-----\n".to_owned(),
+            // Empty / whitespace
+            String::new(),
+            "   \n\t\n".to_owned(),
+            // Non-PEM text / trailing junk
+            "not a certificate".to_owned(),
+            format!("{VALID_CA_PEM}\ntrailing-junk\n"),
+            format!("leading-junk\n{VALID_CA_PEM}"),
+            // Unterminated block
+            "-----BEGIN CERTIFICATE-----\nMIIBnjCCAUSg\n".to_owned(),
+            // Invalid base64
+            "-----BEGIN CERTIFICATE-----\n***invalid***\n-----END CERTIFICATE-----\n".to_owned(),
+            // Valid base64 but fake non-X.509 DER (SEQUENCE { BOOLEAN TRUE })
+            "-----BEGIN CERTIFICATE-----\nMAMBAf8=\n-----END CERTIFICATE-----\n".to_owned(),
+            // Oversized (> 65,536 bytes)
+            VALID_CA_PEM.repeat(120),
+        ] {
+            assert!(
+                parse_pem_ca_bundle(&bad).is_err(),
+                "expected CA bundle rejection for: {}",
+                &bad[..bad.len().min(80)]
+            );
+        }
+    }
+
+    #[test]
+    fn login_redirect_uri_allows_https_and_loopback_http_only() {
+        for good in [
+            "http://localhost:8000",
+            "http://localhost:18000",
+            "http://localhost",
+            "http://localhost:8000/callback",
+            "http://127.0.0.1:8000",
+            "http://127.0.0.1:18000/oidc/cb",
+            "http://[::1]:8000",
+            "http://[::1]/callback",
+            "https://connect.example.org/callback",
+            "https://connect.example.org:8443/auth/oidc/callback",
+        ] {
+            assert!(
+                is_login_redirect_uri(good),
+                "expected valid redirect URI: {good}"
+            );
+        }
+
+        for bad in [
+            "",
+            "http://localhost:*",
+            "https://connect.example.org/*",
+            "*",
+            "http://connect.example.org/callback",
+            "http://192.168.1.10:8000/callback",
+            "http://127.0.0.2:8000",
+            "http://localhost.evil.example:8000",
+            "https://user:pass@connect.example.org/callback",
+            "https://connect.example.org/callback?next=/",
+            "https://connect.example.org/callback#frag",
+            "https://connect.example.org/a/../b",
+            "https://connect.example.org:0/callback",
+            "https://connect.example.org:65536/callback",
+            "http://localhost:0",
+            "http://[::1]:65536",
+            "https://connect.example.org/callback\n",
+            "ftp://connect.example.org/callback",
+        ] {
+            assert!(
+                !is_login_redirect_uri(bad),
+                "expected invalid redirect URI: {bad}"
+            );
+        }
     }
 }

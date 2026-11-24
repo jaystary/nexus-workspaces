@@ -1,0 +1,18 @@
+schema: workspaces/v1
+stream:
+  name: quarz
+  lifecycle: active
+  size: small
+  pool: shared
+  runtime: default
+  access: gitops
+  usesKernel: false
+  dataClass: normal
+  modelTokensPerDay: 500000
+  delivery:
+    repo: https://git.kiesel.example.org/kiesel/quarz.git
+    path: deploy
+    revision: main
+  offers: []
+  reaches: []
+  ring: 0

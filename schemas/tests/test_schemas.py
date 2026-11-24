@@ -412,6 +412,31 @@ INVALID_FIXTURE_EXPECTATIONS: dict[str, tuple[str, set[str], tuple[Any, ...]]] =
         {"not"},
         ("installation", "identity", "workloadSubject"),
     ),
+    "installation/identity-ca-private-key.yaml": (
+        "installation.schema.json",
+        {"pattern"},
+        ("installation", "identity", "certificateAuthority"),
+    ),
+    "installation/identity-ca-malformed-pem.yaml": (
+        "installation.schema.json",
+        {"pattern"},
+        ("installation", "identity", "certificateAuthority"),
+    ),
+    "installation/identity-login-redirect-wildcard.yaml": (
+        "installation.schema.json",
+        {"pattern"},
+        ("installation", "identity", "loginRedirectUris", 0),
+    ),
+    "installation/identity-login-redirect-http-nonloopback.yaml": (
+        "installation.schema.json",
+        {"pattern"},
+        ("installation", "identity", "loginRedirectUris", 0),
+    ),
+    "installation/identity-login-redirect-duplicate.yaml": (
+        "installation.schema.json",
+        {"uniqueItems"},
+        ("installation", "identity", "loginRedirectUris"),
+    ),
     "installation/host-cidrs-mode-empty-cidrs.yaml": (
         "installation.schema.json",
         {"minItems"},
@@ -1606,6 +1631,86 @@ class SchemaSuiteTest(unittest.TestCase):
         partial_errors = list(self.validators["installation.schema.json"].iter_errors(partial_core))
         self.assertTrue(partial_errors)
         self.assertEqual({e.validator for e in partial_errors}, {"required"})
+
+    def test_private_ca_and_login_redirect_uris_fixture_and_boundaries(self) -> None:
+        private_ca_dir = FIXTURES_DIR / "private-ca"
+        inst_doc = load_yaml(private_ca_dir / "installation.yaml")
+        self.assertEqual(
+            list(self.validators["installation.schema.json"].iter_errors(inst_doc)),
+            [],
+        )
+        self.assertIn("certificateAuthority", inst_doc["installation"]["identity"])
+        self.assertIn("loginRedirectUris", inst_doc["installation"]["identity"])
+        self.assertEqual(
+            list(self.validators["tombstones.schema.json"].iter_errors(load_yaml(private_ca_dir / "tombstones.yaml"))),
+            [],
+        )
+        for sp in sorted((private_ca_dir / "streams").glob("*.yaml")):
+            self.assertEqual(
+                list(self.validators["stream.schema.json"].iter_errors(load_yaml(sp))),
+                [],
+            )
+
+        # Reject private-key PEM, empty PEM, oversized CA (>65536 bytes), trailing junk,
+        # non-CERTIFICATE label, bare CR between certs, concatenated END+BEGIN, padded headers.
+        pk_header = "-----BEGIN " + "PRIVATE KEY-----"
+        pk_footer = "-----END " + "PRIVATE KEY-----"
+        valid_ca = inst_doc["installation"]["identity"]["certificateAuthority"].strip()
+        for label, bad_ca in (
+            ("private-key", f"{pk_header}\nMIIBVQ==\n{pk_footer}\n"),
+            ("empty-string", ""),
+            ("whitespace-only", "   \n"),
+            ("oversized", inst_doc["installation"]["identity"]["certificateAuthority"] * 120),
+            ("trailing-junk", inst_doc["installation"]["identity"]["certificateAuthority"] + "\nextra\n"),
+            ("public-key-label", "-----BEGIN PUBLIC KEY-----\nMFkwEw==\n-----END PUBLIC KEY-----\n"),
+            ("bare-cr-between-certs", f"{valid_ca}\r{valid_ca}\n"),
+            ("concatenated-end-begin", f"{valid_ca}{valid_ca}\n"),
+            ("space-separated-end-begin", f"{valid_ca} {valid_ca}\n"),
+            ("padded-begin-header", f"  {valid_ca}\n"),
+            ("padded-end-footer", f"{valid_ca}  \n"),
+        ):
+            with self.subTest(bad_ca=label):
+                mutated = copy.deepcopy(inst_doc)
+                mutated["installation"]["identity"]["certificateAuthority"] = bad_ca
+                errs = list(self.validators["installation.schema.json"].iter_errors(mutated))
+                self.assertTrue(errs, f"expected rejection for {label}")
+
+        # Valid loginRedirectUris forms (https, localhost, 127.0.0.1, [::1]) accepted.
+        valid_uris = copy.deepcopy(inst_doc)
+        valid_uris["installation"]["identity"]["loginRedirectUris"] = [
+            "http://localhost:8000",
+            "http://127.0.0.1:18000/cb",
+            "http://[::1]:8000/callback",
+            "https://connect.kiesel.example.org:8443/oauth2/callback",
+            "https://connect.kiesel.example.org/",
+            "https://connect.kiesel.example.org/oidc/.well-known/cb/",
+        ]
+        self.assertEqual(
+            list(self.validators["installation.schema.json"].iter_errors(valid_uris)),
+            [],
+        )
+
+        # Reject empty, >16, query, fragment, userinfo, non-loopback http, wildcard, traversal, empty segments.
+        for label, bad_uris in (
+            ("empty-list", []),
+            ("over-16", [f"http://localhost:{8000 + i}" for i in range(17)]),
+            ("query-param", ["https://connect.kiesel.example.org/cb?a=1"]),
+            ("fragment", ["https://connect.kiesel.example.org/cb#frag"]),
+            ("userinfo", ["https://user:pass@connect.kiesel.example.org/cb"]),
+            ("non-loopback-http-subdomain", ["http://localhost.evil.example:8000"]),
+            ("wildcard-path", ["https://connect.kiesel.example.org/*"]),
+            ("path-traversal-mid", ["https://connect.kiesel.example.org/a/../b"]),
+            ("path-traversal-dotdot", ["https://connect.kiesel.example.org/.."]),
+            ("path-traversal-dot", ["http://localhost:8000/."]),
+            ("path-traversal-trailing-dotdot", ["http://127.0.0.1:18000/cb/.."]),
+            ("double-slash-root", ["https://connect.kiesel.example.org//"]),
+            ("double-slash-mid", ["https://connect.kiesel.example.org/a//b"]),
+        ):
+            with self.subTest(bad_redirect=label):
+                mutated = copy.deepcopy(inst_doc)
+                mutated["installation"]["identity"]["loginRedirectUris"] = bad_uris
+                errs = list(self.validators["installation.schema.json"].iter_errors(mutated))
+                self.assertTrue(errs, f"expected rejection for {label}")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,14 @@
+schema: workspaces/v1
+stream:
+  name: feldspat
+  lifecycle: active
+  size: small
+  pool: shared
+  runtime: default
+  access: admin
+  usesKernel: false
+  dataClass: normal
+  modelTokensPerDay: 500000
+  offers: []
+  reaches: []
+  ring: 0

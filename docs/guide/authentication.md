@@ -28,7 +28,7 @@ Membership is one group per Stream, named by `identity.groupScheme`. With `/{fac
 - `/nordwerk/alpha/admin` if the Stream has `access: admin`. Members are cluster administrators of the virtual cluster.
 - `/nordwerk/alpha/gitops` if the Stream has `access: gitops`. Members get the read-only rules of Kubernetes' `view` role, which leave out Secrets; changes go through Git.
 
-How the identity service puts `stream-<stream>` into `aud` for a person (which client, which mapper) is set up in the identity service; this repository does not configure it. A kubeconfig that fetches such a token could look like this. It uses the `kubectl oidc-login` plugin and is **an example, not tested here**:
+For each awake Stream, the controller creates and reconciles a public PKCE (`S256`) login client `stream-<stream>-login` with redirect URIs from `installation.identity.loginRedirectUris` (default `http://localhost:8000` and `http://localhost:18000`), `fullScopeAllowed: false`, a 900 s token lifespan, and three protocol mappers emitting `aud: stream-<stream>`, full group paths in `identity.groupClaim`, and `human: true`. A kubeconfig using the `kubectl oidc-login` plugin looks like this:
 
 ```yaml
 users:
@@ -41,7 +41,7 @@ users:
           - oidc-login
           - get-token
           - --oidc-issuer-url=https://id.nordwerk.example.org/realms/nordwerk
-          - --oidc-client-id=<a client whose tokens carry aud stream-alpha>
+          - --oidc-client-id=stream-alpha-login
 ```
 
 **With the kernel**, a person needs a second token from the same identity service, with `aud` set to `core.kernelAudience`, for the kernel's API. The boundary chart refuses to render a Stream whose audience equals the kernel's.
@@ -117,6 +117,8 @@ In `installation.yaml`:
 | `identity.groupClaim`, `identity.groupScheme` | the claim with a person's groups, and how a Stream's group is named |
 | `identity.tokenProxyPath` | the path on `core.gateway` that leads workloads to the token endpoint |
 | `identity.workloadSubject` | the one service account per Stream that may exchange |
+| `identity.certificateAuthority` | optional inline PEM X.509 CA bundle trusted by Stream virtual API servers and `workspace-controller` for private-CA issuers |
+| `identity.loginRedirectUris` | optional OAuth 2.0 redirect URIs (`https://` or loopback `http://`) for each Stream's `stream-<stream>-login` PKCE client |
 | `controller.identityClientId` | the controller's own client at the identity service |
 | `core.kernelAudience`, `core.trustDomain` | the kernel's token audience and the SPIFFE trust domain |
 
@@ -124,7 +126,7 @@ In a Stream's declaration, `access` (`admin` or `gitops`) chooses the role, and 
 
 The controller then works on its own:
 
-- **Registration.** For each awake Stream it reads the public keys at `/openid/v1/jwks` and registers them at the identity service, with a client `stream-<stream>` bound to the Stream's issuer. It never reads a private key.
+- **Registration.** For each awake Stream it reads the public keys at `/openid/v1/jwks` and registers them at the identity service, with a confidential workload client `stream-<stream>` bound to the Stream's issuer and a public PKCE login client `stream-<stream>-login` scoped to `aud: stream-<stream>`. It never reads a private key. On Keycloak 26.8+, set the realm attribute `allowedProtocolMapperTypesForClientAdministrators` to `oidc-audience-mapper,oidc-group-membership-mapper,oidc-hardcoded-claim-mapper` so the controller reconciles `stream-<stream>-login`'s protocol mappers with least-privilege `manage-clients` + `manage-identity-providers` (no `manage-realm` role).
 - **Re-reading.** It re-reads within about 10 s when a Stream wakes or detaches, its access Secret changes, or its control plane restarts. A sleeping Stream keeps its registration; detaching removes it.
 - **Its own identity.** The controller uses its own service-account token as a client assertion, so it holds no password for the identity service.
 
@@ -150,7 +152,7 @@ The Stream declaration has no field for a second key yet. The host proof applies
 | The controller's own identity (Git token without admin rights, admin token with them) | live, `make probe-identity-host` |
 | The identity adapter's calls against a real Keycloak | live, `make verify-identity-live` |
 | A workload's exchange through `core.gateway` | open: the gateway route is still being chosen |
-| People logging in to a Stream's API | rendered by the boundary chart and tested offline; its live proof is still open |
+| People logging in to a Stream's API | live, PKCE S256 login on Keycloak 26.8.2 (`stream-<stream>-login`) + vCluster `AuthenticationConfiguration` (`issuer.certificateAuthority`) verified on the throwaway host |
 | A Stream's group bound to its role inside | written by the controller and tested offline |
 | The kernel's second token for people | the boundary chart checks that the two audiences differ; not proven live here |
 | The SPIFFE identity per Stream | rendered by the boundary chart and tested offline; not proven live |

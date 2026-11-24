@@ -403,9 +403,18 @@ fn parse_root_store_pem(
     pem_bytes: &[u8],
     label: &'static str,
 ) -> Result<(RootCertStore, usize), MtlsError> {
-    let certs = parse_cert_chain_pem(pem_bytes, label)?;
+    let pem_str =
+        core::str::from_utf8(pem_bytes).map_err(|_| MtlsError::PemParseFailed { label })?;
+    let max_bytes = usize::try_from(MAX_TLS_PEM_FILE_BYTES).unwrap_or(1_048_576);
+    let der_certs = workspace_model::quantities::parse_pem_ca_bundle_with_limit(pem_str, max_bytes)
+        .map_err(|_| MtlsError::PemParseFailed { label })?;
     let mut roots = RootCertStore::empty();
-    let (added, _ignored) = roots.add_parsable_certificates(certs);
+    for der in der_certs {
+        roots
+            .add(CertificateDer::from(der))
+            .map_err(|_| MtlsError::PemParseFailed { label })?;
+    }
+    let added = roots.len();
     if added == 0 {
         return Err(MtlsError::TrustBundleEmpty);
     }

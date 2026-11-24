@@ -23,6 +23,25 @@
 {{- fail (printf "installation.identity.issuer must use https://, got %q" $issuer) -}}
 {{- end -}}
 {{- $groupClaim := required "installation.identity.groupClaim is required" $inst.identity.groupClaim -}}
+{{- $hasCa := false -}}
+{{- $caClean := "" -}}
+{{- if hasKey $inst.identity "certificateAuthority" -}}
+{{- $rawCa := index $inst.identity "certificateAuthority" -}}
+{{- if or (not (kindIs "string" $rawCa)) (empty (trim $rawCa)) -}}
+{{- fail "installation.identity.certificateAuthority must be a non-empty PEM X.509 certificate string when present" -}}
+{{- end -}}
+{{- if gt (len $rawCa) 65536 -}}
+{{- fail (printf "installation.identity.certificateAuthority exceeds 65536 bytes (%d)" (len $rawCa)) -}}
+{{- end -}}
+{{- if regexMatch "PRIVATE[[:space:]_]+KEY" (upper $rawCa) -}}
+{{- fail "installation.identity.certificateAuthority must not contain private key material" -}}
+{{- end -}}
+{{- if not (regexMatch "^(?:[ \\t]*\\r?\\n)*-----BEGIN CERTIFICATE-----\\r?\\n(?:[A-Za-z0-9+/=]+\\r?\\n)+-----END CERTIFICATE-----(?:\\r?\\n(?:[ \\t]*\\r?\\n)*-----BEGIN CERTIFICATE-----\\r?\\n(?:[A-Za-z0-9+/=]+\\r?\\n)+-----END CERTIFICATE-----)*(?:\\r?\\n[ \\t]*)*$" $rawCa) -}}
+{{- fail "installation.identity.certificateAuthority must contain one or more valid PEM CERTIFICATE blocks and no other PEM blocks or trailing text" -}}
+{{- end -}}
+{{- $hasCa = true -}}
+{{- $caClean = trim ($rawCa | replace "\r\n" "\n") -}}
+{{- end -}}
 {{- $hasCore := eq (include "boundary.hasCore" .) "true" -}}
 {{- $audience := $ns -}}
 {{- if $hasCore -}}
@@ -48,6 +67,10 @@ data:
           url: {{ $issuer | quote }}
           audiences:
             - {{ $audience | quote }}
+          {{- if $hasCa }}
+          certificateAuthority: |
+            {{- $caClean | nindent 12 }}
+          {{- end }}
         claimValidationRules:
           - expression: "has(claims.exp) && has(claims.iat) && int(claims.exp) >= int(claims.iat) && int(claims.exp) - int(claims.iat) <= 900"
             message: "OIDC token must carry exp and iat within the 15-minute maximum lifetime"

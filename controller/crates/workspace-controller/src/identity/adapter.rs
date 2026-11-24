@@ -18,6 +18,10 @@ pub const STREAM_PLACEHOLDER: &str = "{stream}";
 /// Default universal template mapping a Stream to its identity client identifier (`W7`, *(Vorschlag)*).
 pub const DEFAULT_STREAM_CLIENT_ID_TEMPLATE: &str = "stream-{stream}";
 
+/// Suffix appended to a Stream's workload client identifier to derive its public PKCE human login
+/// client identifier (`stream-<name>-login`, `SPEC.md` §§5.7, 7.1, `D19`, `W15`).
+pub const LOGIN_CLIENT_SUFFIX: &str = "-login";
+
 /// Validated template mapping a [`StreamName`] to a Stream-exclusive client identifier (`W7`, `W16`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamClientIdTemplate(String);
@@ -59,20 +63,29 @@ impl StreamClientIdTemplate {
                 reason: "static characters must be ASCII alphanumeric or one of '.', '_', '-', ':'",
             });
         }
-        // Verify even a 35-char Stream name stays within the 128-char contract limit.
-        if stripped.len() + workspace_model::MAX_STREAM_NAME_LEN > MAX_CLIENT_ID_LEN {
+        // Verify even a 35-char Stream name stays within the 128-char contract limit for both the
+        // workload client (`stream-<name>`) and its paired login client (`stream-<name>-login`).
+        if stripped.len() + workspace_model::MAX_STREAM_NAME_LEN + LOGIN_CLIENT_SUFFIX.len()
+            > MAX_CLIENT_ID_LEN
+        {
             return Err(IdentityError::InvalidConfig {
                 field: "clientIdTemplate",
-                reason: "rendered client id may exceed 128 characters for a 35-character Stream name",
+                reason: "rendered client id (or paired -login client id) may exceed 128 characters for a 35-character Stream name",
             });
         }
         Ok(Self(raw.to_owned()))
     }
 
-    /// Renders the client identifier for `stream`.
+    /// Renders the workload client identifier for `stream`.
     #[must_use]
     pub fn render(&self, stream: &StreamName) -> String {
         self.0.replacen(STREAM_PLACEHOLDER, stream.as_str(), 1)
+    }
+
+    /// Renders the paired public PKCE human login client identifier (`<workload>-login`) for `stream`.
+    #[must_use]
+    pub fn render_login(&self, stream: &StreamName) -> String {
+        format!("{}{LOGIN_CLIENT_SUFFIX}", self.render(stream))
     }
 
     /// Borrows the raw template string.

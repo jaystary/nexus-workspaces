@@ -50,9 +50,13 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tracing_subscriber::fmt::MakeWriter;
 use workspace_controller::identity::keycloak::{ADMIN_API_SCOPE, STREAM_WORKLOAD_SUBJECT};
 use workspace_controller::identity::{
-    IdentityAdapter, IdentityError, IdentityLeaderWorker, IdentityReconciler,
-    IdentityReconcilerConfig, IdentityTrigger, KeycloakAdapterConfig, KeycloakIdentityAdapter,
-    PublicJwks, RFC7523_JWT_BEARER_ASSERTION_TYPE, ReconcileAction, StreamClientIdTemplate,
+    ATTR_ACCESS_TOKEN_LIFESPAN, ATTR_PKCE_CODE_CHALLENGE_METHOD, ATTR_WORKSPACE_CLIENT_ROLE,
+    CLIENT_ROLE_HUMAN_LOGIN, DEFAULT_GROUP_CLAIM, DEFAULT_LOGIN_REDIRECT_URIS, IdentityAdapter,
+    IdentityError, IdentityLeaderWorker, IdentityReconciler, IdentityReconcilerConfig,
+    IdentityTrigger, KeycloakAdapterConfig, KeycloakIdentityAdapter,
+    LOGIN_ACCESS_TOKEN_LIFESPAN_SECS, LOGIN_DEFAULT_CLIENT_SCOPE, LOGIN_PKCE_METHOD,
+    MAPPER_STREAM_AUDIENCE, MAPPER_STREAM_GROUPS, MAPPER_STREAM_HUMAN, PublicJwks,
+    RFC7523_JWT_BEARER_ASSERTION_TYPE, ReconcileAction, StreamClientIdTemplate,
     StreamIdentitySource, StreamIdentityTarget, StreamSaIssuer, UpsertOutcome,
     VirtualClusterTlsPolicy, VirtualJwksFetcher, fetch_jwks_from_kubeconfig_yaml, seed_access,
     send_access_changes,
@@ -641,6 +645,11 @@ struct MockKeycloakMetrics {
     admin_creates: usize,
     admin_updates: usize,
     admin_deletes: usize,
+    mapper_creates: usize,
+    mapper_updates: usize,
+    mapper_deletes: usize,
+    scope_adds: usize,
+    scope_deletes: usize,
     idp_lookups: usize,
     idp_creates: usize,
     idp_updates: usize,
@@ -661,9 +670,13 @@ struct MockKeycloakState {
     global_issuer_fault: bool,
     /// Force next Admin API call to return `401 Unauthorized` once (tests auto-refresh).
     force_next_admin_401: bool,
+    /// When `true`, omits `protocolMappers` from `GET /clients?clientId=...` list responses so
+    /// tests verify the adapter falls back to `GET /clients/{id}/protocol-mappers/models`.
+    omit_mappers_in_client_list: bool,
     valid_admin_tokens: Vec<String>,
     next_token_seq: u64,
     next_client_uuid_seq: u64,
+    next_mapper_uuid_seq: u64,
     clients: BTreeMap<String, Map<String, Value>>,
     idps: BTreeMap<String, Map<String, Value>>,
     used_jtis: BTreeSet<String>,
@@ -701,9 +714,11 @@ impl MockKeycloakServer {
             expected_controller_issuer: expected_controller_issuer.into(),
             global_issuer_fault,
             force_next_admin_401: false,
+            omit_mappers_in_client_list: false,
             valid_admin_tokens: Vec::new(),
             next_token_seq: 1,
             next_client_uuid_seq: 1,
+            next_mapper_uuid_seq: 1,
             clients: BTreeMap::new(),
             idps: BTreeMap::new(),
             used_jtis: BTreeSet::new(),
@@ -783,6 +798,20 @@ impl MockKeycloakServer {
             .values()
             .find(|c| c.get("clientId").and_then(Value::as_str) == Some(client_id))
             .cloned()
+    }
+
+    fn mutate_client_by_client_id(
+        &self,
+        client_id: &str,
+        mutator: impl FnOnce(&mut Map<String, Value>),
+    ) {
+        let mut st = self.state.lock().unwrap();
+        let client = st
+            .clients
+            .values_mut()
+            .find(|c| c.get("clientId").and_then(Value::as_str) == Some(client_id))
+            .expect("expected client in mock state");
+        mutator(client);
     }
 
     async fn present_workload_assertion(&self, client_id: &str, jwt: &str) -> (u16, String) {
@@ -926,6 +955,7 @@ fn route_mock_keycloak(
     let token_path = format!("/realms/{}/protocol/openid-connect/token", st.realm);
     let admin_prefix = format!("/admin/realms/{}/", st.realm);
     let clients_prefix = format!("/admin/realms/{}/clients", st.realm);
+    let client_scopes_path = format!("/admin/realms/{}/client-scopes", st.realm);
     let idps_prefix = format!("/admin/realms/{}/identity-provider/instances", st.realm);
     let expected_aud = st.realm_issuer_url.clone();
 
@@ -1139,10 +1169,24 @@ fn route_mock_keycloak(
         return route_mock_idps(&mut st, method, path, &idps_prefix, body);
     }
 
+    if method == "GET" && path == client_scopes_path {
+        return (
+            "200 OK",
+            Value::Array(
+                MOCK_REALM_SCOPES
+                    .iter()
+                    .map(|(id, name)| json!({"id": id, "name": name, "protocol": "openid-connect"}))
+                    .collect(),
+            )
+            .to_string(),
+        );
+    }
+
     if method == "GET" && path == clients_prefix {
         st.metrics.admin_lookups += 1;
         let qp = parse_form_urlencoded(query);
         let filter_id = qp.get("clientId").map(String::as_str);
+        let omit_mappers = st.omit_mappers_in_client_list;
         let items: Vec<Value> = st
             .clients
             .values()
@@ -1158,6 +1202,11 @@ fn route_mock_keycloak(
                         "secret".to_owned(),
                         Value::String("kc-server-generated-unused".to_owned()),
                     );
+                }
+                if omit_mappers {
+                    obj.remove("protocolMappers");
+                    obj.remove("defaultClientScopes");
+                    obj.remove("optionalClientScopes");
                 }
                 Value::Object(obj)
             })
@@ -1195,6 +1244,23 @@ fn route_mock_keycloak(
                 json!({"error": "client_exists"}).to_string(),
             );
         }
+        // Emulate Keycloak 26: if defaultClientScopes/optionalClientScopes are omitted on POST,
+        // Keycloak attaches realm-default scopes automatically (including custom realm scopes).
+        obj.entry("defaultClientScopes".to_owned())
+            .or_insert_with(|| json!(["basic", "roles", "realm-kernel-scope"]));
+        obj.entry("optionalClientScopes".to_owned())
+            .or_insert_with(|| json!(["offline_access"]));
+        if let Some(Value::Array(mappers)) = obj.get_mut("protocolMappers") {
+            for mapper in mappers.iter_mut() {
+                if let Value::Object(m_obj) = mapper
+                    && !m_obj.contains_key("id")
+                {
+                    let mid = format!("kc-mapper-{}", st.next_mapper_uuid_seq);
+                    st.next_mapper_uuid_seq += 1;
+                    m_obj.insert("id".to_owned(), Value::String(mid));
+                }
+            }
+        }
         let uuid = format!("kc-client-uuid-{}", st.next_client_uuid_seq);
         st.next_client_uuid_seq += 1;
         obj.insert("id".to_owned(), Value::String(uuid.clone()));
@@ -1203,8 +1269,12 @@ fn route_mock_keycloak(
         return ("201 Created", String::new());
     }
 
-    if let Some(raw_id) = path.strip_prefix(&format!("{clients_prefix}/")) {
-        let id = url_decode(raw_id);
+    if let Some(rest) = path.strip_prefix(&format!("{clients_prefix}/")) {
+        if let Some((raw_id, sub_path)) = rest.split_once('/') {
+            let id = url_decode(raw_id);
+            return route_mock_client_subresource(&mut st, method, &id, sub_path, body);
+        }
+        let id = url_decode(rest);
         if method == "PUT" {
             let Ok(Value::Object(mut obj)) = serde_json::from_slice::<Value>(body) else {
                 return (
@@ -1215,8 +1285,21 @@ fn route_mock_keycloak(
             if obj.contains_key("secret") {
                 st.metrics.saw_secret_field_in_client_write = true;
             }
-            if !st.clients.contains_key(&id) {
+            let Some(existing) = st.clients.get(&id).cloned() else {
                 return ("404 Not Found", json!({"error": "not_found"}).to_string());
+            };
+            // Match real Keycloak 26.8.2 (`RepresentationToModel.updateClient`): `PUT /clients/{id}`
+            // ignores `protocolMappers`, `defaultClientScopes`, and `optionalClientScopes`; each is
+            // mutated exclusively via its dedicated sub-resource.
+            for sub_key in [
+                "protocolMappers",
+                "defaultClientScopes",
+                "optionalClientScopes",
+            ] {
+                obj.remove(sub_key);
+                if let Some(existing_val) = existing.get(sub_key).cloned() {
+                    obj.insert(sub_key.to_owned(), existing_val);
+                }
             }
             obj.insert("id".to_owned(), Value::String(id.clone()));
             st.clients.insert(id, obj);
@@ -1239,6 +1322,193 @@ fn route_mock_keycloak(
         "404 Not Found",
         json!({"error": "route_not_found"}).to_string(),
     )
+}
+
+const MOCK_REALM_SCOPES: [(&str, &str); 5] = [
+    ("kc-scope-basic", "basic"),
+    ("kc-scope-roles", "roles"),
+    ("kc-scope-kernel", "realm-kernel-scope"),
+    ("kc-scope-admin", "kc-admin-api"),
+    ("kc-scope-offline", "offline_access"),
+];
+
+fn scope_id_for_name(name: &str) -> String {
+    MOCK_REALM_SCOPES
+        .iter()
+        .find(|(_, n)| *n == name)
+        .map_or_else(|| format!("kc-scope-{name}"), |(id, _)| (*id).to_owned())
+}
+
+fn scope_name_for_id(scope_id: &str) -> Option<&'static str> {
+    MOCK_REALM_SCOPES
+        .iter()
+        .find(|(id, _)| *id == scope_id)
+        .map(|(_, name)| *name)
+}
+
+/// `/clients/{id}/protocol-mappers/models` and `/clients/{id}/{default,optional}-client-scopes`
+/// sub-resource routes matching Keycloak 26.8.2.
+fn route_mock_client_subresource(
+    st: &mut MockKeycloakState,
+    method: &str,
+    client_id: &str,
+    sub_path: &str,
+    body: &[u8],
+) -> (&'static str, String) {
+    let not_found = || ("404 Not Found", json!({"error": "not_found"}).to_string());
+    if !st.clients.contains_key(client_id) {
+        return not_found();
+    }
+    for (prefix, field) in [
+        ("default-client-scopes", "defaultClientScopes"),
+        ("optional-client-scopes", "optionalClientScopes"),
+    ] {
+        if sub_path == prefix && method == "GET" {
+            let names: Vec<String> = st
+                .clients
+                .get(client_id)
+                .and_then(|c| c.get(field))
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let items: Vec<Value> = names
+                .into_iter()
+                .map(|n| json!({"id": scope_id_for_name(&n), "name": n}))
+                .collect();
+            return ("200 OK", Value::Array(items).to_string());
+        }
+        if let Some(raw_scope_id) = sub_path.strip_prefix(&format!("{prefix}/")) {
+            let scope_id = url_decode(raw_scope_id);
+            let Some(scope_name) = scope_name_for_id(&scope_id) else {
+                return not_found();
+            };
+            let client = st.clients.get_mut(client_id).unwrap();
+            let arr = client
+                .entry(field.to_owned())
+                .or_insert_with(|| Value::Array(Vec::new()));
+            let Some(vec) = arr.as_array_mut() else {
+                return not_found();
+            };
+            match method {
+                "PUT" => {
+                    if !vec.iter().any(|v| v.as_str() == Some(scope_name)) {
+                        vec.push(Value::String(scope_name.to_owned()));
+                    }
+                    st.metrics.scope_adds += 1;
+                    return ("204 No Content", String::new());
+                }
+                "DELETE" => {
+                    vec.retain(|v| v.as_str() != Some(scope_name));
+                    st.metrics.scope_deletes += 1;
+                    return ("204 No Content", String::new());
+                }
+                _ => return not_found(),
+            }
+        }
+    }
+    if sub_path == "protocol-mappers/models" {
+        match method {
+            "GET" => {
+                let mappers = st
+                    .clients
+                    .get(client_id)
+                    .and_then(|c| c.get("protocolMappers"))
+                    .cloned()
+                    .unwrap_or_else(|| Value::Array(Vec::new()));
+                return ("200 OK", mappers.to_string());
+            }
+            "POST" => {
+                let Ok(Value::Object(mut obj)) = serde_json::from_slice::<Value>(body) else {
+                    return (
+                        "400 Bad Request",
+                        json!({"error": "invalid_json"}).to_string(),
+                    );
+                };
+                let Some(name) = obj.get("name").and_then(Value::as_str).map(str::to_owned) else {
+                    return (
+                        "400 Bad Request",
+                        json!({"error": "missing_mapper_name"}).to_string(),
+                    );
+                };
+                let existing_names_dup = st
+                    .clients
+                    .get(client_id)
+                    .and_then(|c| c.get("protocolMappers"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.iter()
+                            .any(|m| m.get("name").and_then(Value::as_str) == Some(name.as_str()))
+                    });
+                if existing_names_dup {
+                    return (
+                        "409 Conflict",
+                        json!({"errorMessage": "Protocol mapper exists with same name"})
+                            .to_string(),
+                    );
+                }
+                let mid = format!("kc-mapper-{}", st.next_mapper_uuid_seq);
+                st.next_mapper_uuid_seq += 1;
+                obj.insert("id".to_owned(), Value::String(mid));
+                let client = st.clients.get_mut(client_id).unwrap();
+                let entry = client
+                    .entry("protocolMappers".to_owned())
+                    .or_insert_with(|| Value::Array(Vec::new()));
+                if let Value::Array(arr) = entry {
+                    arr.push(Value::Object(obj));
+                }
+                st.metrics.mapper_creates += 1;
+                return ("201 Created", String::new());
+            }
+            _ => return not_found(),
+        }
+    }
+    if let Some(raw_mapper_id) = sub_path.strip_prefix("protocol-mappers/models/") {
+        let mapper_id = url_decode(raw_mapper_id);
+        match method {
+            "PUT" => {
+                let Ok(Value::Object(mut obj)) = serde_json::from_slice::<Value>(body) else {
+                    return (
+                        "400 Bad Request",
+                        json!({"error": "invalid_json"}).to_string(),
+                    );
+                };
+                obj.insert("id".to_owned(), Value::String(mapper_id.clone()));
+                let client = st.clients.get_mut(client_id).unwrap();
+                let Some(Value::Array(arr)) = client.get_mut("protocolMappers") else {
+                    return not_found();
+                };
+                let Some(slot) = arr
+                    .iter_mut()
+                    .find(|m| m.get("id").and_then(Value::as_str) == Some(mapper_id.as_str()))
+                else {
+                    return not_found();
+                };
+                *slot = Value::Object(obj);
+                st.metrics.mapper_updates += 1;
+                return ("204 No Content", String::new());
+            }
+            "DELETE" => {
+                let client = st.clients.get_mut(client_id).unwrap();
+                let Some(Value::Array(arr)) = client.get_mut("protocolMappers") else {
+                    return not_found();
+                };
+                let before = arr.len();
+                arr.retain(|m| m.get("id").and_then(Value::as_str) != Some(mapper_id.as_str()));
+                if arr.len() == before {
+                    return not_found();
+                }
+                st.metrics.mapper_deletes += 1;
+                return ("204 No Content", String::new());
+            }
+            _ => return not_found(),
+        }
+    }
+    not_found()
 }
 
 /// `identity-provider/instances` routes; Keycloak refuses a second client-assertion provider
@@ -2009,7 +2279,7 @@ async fn rfc7523_auth_own_stream_accepted_and_cross_stream_refused() {
 
     let m = server.metrics();
     assert_eq!(m.token_exchanges, 1);
-    assert_eq!(m.admin_creates, 2);
+    assert_eq!(m.admin_creates, 4);
     assert_eq!(m.idp_creates, 2);
     assert_eq!(m.admin_updates, 0);
     assert!(!m.saw_client_secret_param);
@@ -2129,10 +2399,23 @@ async fn aborted_two_object_writes_resume_on_the_next_pass() {
     };
     let drop_client = || server.state.lock().unwrap().clients.clear();
 
-    // Registration aborted after the identity provider: the next pass creates the client.
+    // Registration aborted after the identity provider: the next pass creates both clients.
     assert_eq!(reconcile(Lifecycle::Active).await, ReconcileAction::Created);
     drop_client();
     assert_eq!(reconcile(Lifecycle::Active).await, ReconcileAction::Created);
+    // Registration aborted after workload client (login client missing): next pass creates login client.
+    server
+        .state
+        .lock()
+        .unwrap()
+        .clients
+        .retain(|_, c| c.get("clientId").and_then(Value::as_str) != Some("stream-resume-login"));
+    assert_eq!(reconcile(Lifecycle::Active).await, ReconcileAction::Created);
+    assert!(
+        server
+            .get_client_by_client_id("stream-resume-login")
+            .is_some()
+    );
     let jwt = make_workload_sa_jwt(&key, &stream, entry_domain, &server.realm_issuer());
     assert_eq!(
         server
@@ -2225,8 +2508,12 @@ async fn key_rotation_updates_jwks_and_unchanged_resync_is_idempotent_noop() {
         ReconcileAction::Unchanged
     );
     let m = server.metrics();
-    assert_eq!((m.admin_creates, m.idp_creates), (1, 1));
+    assert_eq!((m.admin_creates, m.idp_creates), (2, 1));
     assert_eq!((m.admin_updates, m.idp_updates), (0, 0));
+    assert_eq!(
+        (m.mapper_creates, m.mapper_updates, m.mapper_deletes),
+        (0, 0, 0)
+    );
 
     // 3. Dual-key overlap rotation ([v2, v1]) -> Updated, both v1 and v2 accepted!
     fetcher.set_keys("gamma", &[&key_v2, &key_v1]);
@@ -2281,7 +2568,11 @@ async fn key_rotation_updates_jwks_and_unchanged_resync_is_idempotent_noop() {
     // 6. Drift of a grant flag on the client or of the clock skew on the provider is written back.
     {
         let mut st = server.state.lock().unwrap();
-        let client = st.clients.values_mut().next().unwrap();
+        let client = st
+            .clients
+            .values_mut()
+            .find(|c| c.get("clientId").and_then(Value::as_str) == Some("stream-gamma"))
+            .unwrap();
         client.insert("implicitFlowEnabled".to_owned(), Value::Bool(true));
         let idp = st.idps.get_mut("stream-gamma").unwrap();
         idp["config"]["allowedClockSkew"] = Value::String("86400".to_owned());
@@ -2418,8 +2709,14 @@ async fn lifecycle_sleeping_preserves_detached_deletes_and_moved_stream_register
             .await
             .unwrap()
     );
+    assert!(
+        server
+            .get_client_by_client_id("stream-delta-login")
+            .is_some()
+    );
 
-    // detached -> removes registration cleanly; subsequent assertions fail!
+    // detached -> removes registration cleanly (both workload and login clients + IdP);
+    // subsequent assertions fail!
     assert_eq!(
         reconciler
             .reconcile_stream(&StreamIdentityTarget::new(
@@ -2438,8 +2735,14 @@ async fn lifecycle_sleeping_preserves_detached_deletes_and_moved_stream_register
             .await
             .unwrap()
     );
+    assert!(server.get_client_by_client_id("stream-delta").is_none());
+    assert!(
+        server
+            .get_client_by_client_id("stream-delta-login")
+            .is_none()
+    );
     let m = server.metrics();
-    assert_eq!((m.admin_deletes, m.idp_deletes), (1, 1));
+    assert_eq!((m.admin_deletes, m.idp_deletes), (2, 1));
     assert_eq!(
         server
             .present_workload_assertion("stream-delta", &jwt_delta)
@@ -2958,7 +3261,7 @@ async fn bounded_retry_backoff_recovers_waking_stream_and_does_not_retry_invalid
 
     // `waking` recovers automatically in < 2 s (far sooner than the 1-hour periodic resync!).
     let recovered = wait_until(Duration::from_secs(3), || {
-        server.metrics().admin_creates >= 1
+        server.metrics().admin_creates >= 2
     })
     .await;
     assert!(
@@ -3145,7 +3448,7 @@ async fn leader_gated_serve_starts_rotates_stops_on_leader_loss_and_shuts_down_c
     // Acquire leadership -> registers immediately!
     lease_store.set_holder(None);
     let registered = wait_until(Duration::from_secs(4), || {
-        server.metrics().admin_creates >= 1
+        server.metrics().admin_creates >= 2
     })
     .await;
     assert!(
@@ -3363,6 +3666,496 @@ async fn wait_until<F: Fn() -> bool>(timeout: Duration, pred: F) -> bool {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     pred()
+}
+
+// ============================================================================
+// Proof 10: Per-Stream Public PKCE Human Login Client (`stream-<name>-login`, W15, D19)
+// ============================================================================
+
+#[tokio::test]
+async fn human_login_client_reconciles_pkce_mappers_repairs_drift_and_enforces_d19_and_ownership() {
+    let ctrl_key = TestRsaKeypair::from_prime_offsets("host-ctrl-login", KEY_PAIR_CONTROLLER);
+    let key_omega = TestRsaKeypair::from_prime_offsets("omega-k1", KEY_PAIR_STREAM_A_V1);
+    let key_other = TestRsaKeypair::from_prime_offsets("other-k1", KEY_PAIR_STREAM_B_V1);
+    let host_issuer = "https://kubernetes.default.svc.cluster.local";
+    let entry_domain = "streams.login-inst.example.org";
+
+    let server = MockKeycloakServer::start(
+        "login-realm",
+        "workspace-controller-login",
+        &ctrl_key,
+        host_issuer,
+        false,
+    )
+    .await;
+    let ctrl_jwt =
+        make_controller_sa_jwt(&ctrl_key, host_issuer, &server.realm_issuer(), "login-001");
+    let sa_path = write_temp_sa_token("ws6-login", &ctrl_jwt);
+
+    let custom_redirects = vec![
+        "http://localhost:8000".to_owned(),
+        "http://localhost:18000".to_owned(),
+        "https://connect.login-inst.example.org/oidc/callback".to_owned(),
+    ];
+    let mut cfg = server.adapter_config(sa_path.clone(), StreamClientIdTemplate::default());
+    cfg.group_claim = "custom_groups".to_owned();
+    cfg.login_redirect_uris = custom_redirects.clone();
+
+    let adapter = KeycloakIdentityAdapter::new(cfg).unwrap();
+    let fetcher = MapJwksFetcher::default();
+    fetcher.set_keys("omega", &[&key_omega]);
+    fetcher.set_keys("omega-login", &[&key_other]);
+    fetcher.set_keys("unmanaged", &[&key_other]);
+
+    let reconciler = IdentityReconciler::new(
+        IdentityReconcilerConfig::new(entry_domain).unwrap(),
+        fetcher.clone(),
+        adapter,
+    );
+
+    let omega = StreamName::parse("omega").unwrap();
+    let omega_target = StreamIdentityTarget::new(omega.clone(), Lifecycle::Active);
+    let omega_issuer = StreamSaIssuer::for_stream(&omega, entry_domain).unwrap();
+
+    // 1. Initial reconciliation creates BOTH `stream-omega` (confidential federated-jwt) and
+    //    `stream-omega-login` (public PKCE S256 human login client with all 3 D19/W15 mappers).
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&omega_target)
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Created
+    );
+    let workload = server.get_client_by_client_id("stream-omega").unwrap();
+    assert_eq!(workload["publicClient"], Value::Bool(false));
+    assert_eq!(workload["standardFlowEnabled"], Value::Bool(false));
+    assert_eq!(workload["clientAuthenticatorType"], "federated-jwt");
+    assert!(workload["attributes"][ATTR_WORKSPACE_CLIENT_ROLE].is_null());
+
+    let login = server
+        .get_client_by_client_id("stream-omega-login")
+        .expect("human login client must be created alongside workload client");
+    assert_eq!(login["protocol"], "openid-connect");
+    assert_eq!(login["enabled"], Value::Bool(true));
+    assert_eq!(login["publicClient"], Value::Bool(true));
+    assert_eq!(login["standardFlowEnabled"], Value::Bool(true));
+    assert_eq!(login["implicitFlowEnabled"], Value::Bool(false));
+    assert_eq!(login["directAccessGrantsEnabled"], Value::Bool(false));
+    assert_eq!(login["serviceAccountsEnabled"], Value::Bool(false));
+    assert_eq!(login["bearerOnly"], Value::Bool(false));
+    assert_eq!(login["consentRequired"], Value::Bool(false));
+    assert_eq!(login["fullScopeAllowed"], Value::Bool(false));
+    assert_eq!(login["webOrigins"], json!([]));
+    assert_eq!(login["redirectUris"], json!(custom_redirects));
+    assert_eq!(
+        login["defaultClientScopes"],
+        json!([LOGIN_DEFAULT_CLIENT_SCOPE])
+    );
+    assert_eq!(login["optionalClientScopes"], json!([]));
+    assert_eq!(
+        login["attributes"]["oauth2.device.authorization.grant.enabled"],
+        "false"
+    );
+    assert_eq!(login["attributes"]["oidc.ciba.grant.enabled"], "false");
+    assert_eq!(
+        login["attributes"]["standard.token.exchange.enabled"],
+        "false"
+    );
+    assert_eq!(
+        login["attributes"][ATTR_PKCE_CODE_CHALLENGE_METHOD],
+        LOGIN_PKCE_METHOD
+    );
+    assert_eq!(
+        login["attributes"][ATTR_ACCESS_TOKEN_LIFESPAN],
+        LOGIN_ACCESS_TOKEN_LIFESPAN_SECS
+    );
+    assert_eq!(
+        login["attributes"][ATTR_WORKSPACE_CLIENT_ROLE],
+        CLIENT_ROLE_HUMAN_LOGIN
+    );
+    assert_eq!(
+        login["attributes"]["workspace.managed-by"],
+        "workspace-controller"
+    );
+    assert_eq!(login["attributes"]["workspace.stream"], "omega");
+    assert_eq!(
+        login["attributes"]["workspace.issuer"],
+        omega_issuer.as_str()
+    );
+
+    let find_mapper = |client: &Map<String, Value>, name: &str| -> Map<String, Value> {
+        client["protocolMappers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|m| {
+                let obj = m.as_object()?;
+                (obj.get("name").and_then(Value::as_str) == Some(name)).then(|| obj.clone())
+            })
+            .expect("expected protocol mapper")
+    };
+    assert_eq!(login["protocolMappers"].as_array().unwrap().len(), 3);
+    let m_aud = find_mapper(&login, MAPPER_STREAM_AUDIENCE);
+    assert_eq!(m_aud["protocol"], "openid-connect");
+    assert_eq!(m_aud["protocolMapper"], "oidc-audience-mapper");
+    assert_eq!(m_aud["config"]["included.custom.audience"], "stream-omega");
+    assert_eq!(m_aud["config"]["id.token.claim"], "true");
+    assert_eq!(m_aud["config"]["access.token.claim"], "true");
+    assert_eq!(m_aud["config"]["lightweight.claim"], "false");
+    assert!(m_aud["config"]["included.client.audience"].is_null());
+
+    let m_groups = find_mapper(&login, MAPPER_STREAM_GROUPS);
+    assert_eq!(m_groups["protocolMapper"], "oidc-group-membership-mapper");
+    assert_eq!(m_groups["config"]["claim.name"], "custom_groups");
+    assert_eq!(m_groups["config"]["full.path"], "true");
+    assert_eq!(m_groups["config"]["id.token.claim"], "true");
+    assert_eq!(m_groups["config"]["access.token.claim"], "true");
+    assert_eq!(m_groups["config"]["userinfo.token.claim"], "true");
+
+    let m_human = find_mapper(&login, MAPPER_STREAM_HUMAN);
+    assert_eq!(m_human["protocolMapper"], "oidc-hardcoded-claim-mapper");
+    assert_eq!(m_human["config"]["claim.name"], "human");
+    assert_eq!(m_human["config"]["claim.value"], "true");
+    assert_eq!(m_human["config"]["jsonType.label"], "boolean");
+    assert_eq!(m_human["config"]["id.token.claim"], "true");
+    assert_eq!(m_human["config"]["access.token.claim"], "true");
+    assert_eq!(m_human["config"]["userinfo.token.claim"], "true");
+
+    // Login client cannot authenticate as a workload via federated-jwt client assertion.
+    let omega_jwt = make_workload_sa_jwt(&key_omega, &omega, entry_domain, &server.realm_issuer());
+    assert_eq!(
+        server
+            .present_workload_assertion("stream-omega-login", &omega_jwt)
+            .await
+            .0,
+        400
+    );
+
+    // 2. Idempotence: reversed redirectUris order + benign extra mapper config keys +
+    //    `omit_mappers_in_client_list = true` (forcing sub-resource GET) -> Unchanged, zero writes!
+    server.mutate_client_by_client_id("stream-omega-login", |c| {
+        c.insert(
+            "redirectUris".to_owned(),
+            json!([
+                "https://connect.login-inst.example.org/oidc/callback",
+                "http://localhost:18000",
+                "http://localhost:8000",
+            ]),
+        );
+        if let Some(Value::Array(mappers)) = c.get_mut("protocolMappers") {
+            for m in mappers.iter_mut() {
+                m["config"]["introspection.token.claim"] = Value::String("true".to_owned());
+            }
+        }
+    });
+    server.state.lock().unwrap().omit_mappers_in_client_list = true;
+    let before = server.metrics();
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&omega_target)
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Unchanged
+    );
+    let after = server.metrics();
+    assert_eq!(
+        (
+            after.admin_updates,
+            after.mapper_creates,
+            after.mapper_updates,
+            after.mapper_deletes
+        ),
+        (
+            before.admin_updates,
+            before.mapper_creates,
+            before.mapper_updates,
+            before.mapper_deletes
+        )
+    );
+    server.state.lock().unwrap().omit_mappers_in_client_list = false;
+
+    // 3. Drift repair on client-level security fields (PKCE, fullScopeAllowed, webOrigins,
+    //    access.token.lifespan, redirectUris, forbidden OAuth grants, adminUrl, and D19 client
+    //    scopes) restores every setting strictly.
+    server.mutate_client_by_client_id("stream-omega-login", |c| {
+        c.insert("fullScopeAllowed".to_owned(), Value::Bool(true));
+        c.insert("webOrigins".to_owned(), json!(["*"]));
+        c.insert(
+            "adminUrl".to_owned(),
+            Value::String("https://evil.example.org/admin".to_owned()),
+        );
+        c.insert(
+            "redirectUris".to_owned(),
+            json!(["https://evil.example.org/cb"]),
+        );
+        c.insert(
+            "defaultClientScopes".to_owned(),
+            json!(["roles", "realm-kernel-scope"]),
+        );
+        c.insert("optionalClientScopes".to_owned(), json!(["kc-admin-api"]));
+        c["attributes"][ATTR_PKCE_CODE_CHALLENGE_METHOD] = Value::String("plain".to_owned());
+        c["attributes"][ATTR_ACCESS_TOKEN_LIFESPAN] = Value::String("86400".to_owned());
+        c["attributes"]["oauth2.device.authorization.grant.enabled"] =
+            Value::String("true".to_owned());
+        c["attributes"]["oidc.ciba.grant.enabled"] = Value::String("true".to_owned());
+        c["attributes"]["standard.token.exchange.enabled"] = Value::String("true".to_owned());
+    });
+    let m_before_scope_repair = server.metrics();
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&omega_target)
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Updated
+    );
+    let m_after_scope_repair = server.metrics();
+    assert!(m_after_scope_repair.scope_adds > m_before_scope_repair.scope_adds);
+    assert!(m_after_scope_repair.scope_deletes >= m_before_scope_repair.scope_deletes + 3);
+    let repaired = server
+        .get_client_by_client_id("stream-omega-login")
+        .unwrap();
+    assert_eq!(repaired["fullScopeAllowed"], Value::Bool(false));
+    assert_eq!(repaired["webOrigins"], json!([]));
+    assert_eq!(repaired["adminUrl"], "");
+    assert_eq!(repaired["redirectUris"], json!(custom_redirects));
+    assert_eq!(
+        repaired["defaultClientScopes"],
+        json!([LOGIN_DEFAULT_CLIENT_SCOPE])
+    );
+    assert_eq!(repaired["optionalClientScopes"], json!([]));
+    assert_eq!(
+        repaired["attributes"][ATTR_PKCE_CODE_CHALLENGE_METHOD],
+        LOGIN_PKCE_METHOD
+    );
+    assert_eq!(
+        repaired["attributes"][ATTR_ACCESS_TOKEN_LIFESPAN],
+        LOGIN_ACCESS_TOKEN_LIFESPAN_SECS
+    );
+    assert_eq!(
+        repaired["attributes"]["oauth2.device.authorization.grant.enabled"],
+        "false"
+    );
+    assert_eq!(repaired["attributes"]["oidc.ciba.grant.enabled"], "false");
+    assert_eq!(
+        repaired["attributes"]["standard.token.exchange.enabled"],
+        "false"
+    );
+
+    // 4. Drift repair on protocol mappers (via `/clients/{id}/protocol-mappers/models`, proving
+    //    repair works even though `PUT /clients/{id}` ignores `protocolMappers`):
+    //    - tamper `stream-audience` to a kernel audience + disable `id.token.claim` + inject
+    //      `included.client.audience`
+    //    - delete `stream-groups`
+    //    - corrupt `stream-human` `protocolMapper` type
+    //    - inject a rogue D19-violating `extra-kernel-aud` mapper
+    server.mutate_client_by_client_id("stream-omega-login", |c| {
+        let mappers = c["protocolMappers"].as_array_mut().unwrap();
+        mappers.retain(|m| m["name"] != MAPPER_STREAM_GROUPS);
+        for m in mappers.iter_mut() {
+            if m["name"] == MAPPER_STREAM_AUDIENCE {
+                m["config"]["included.custom.audience"] = Value::String("kernel-api".to_owned());
+                m["config"]["id.token.claim"] = Value::String("false".to_owned());
+                m["config"]["included.client.audience"] = Value::String("stream-other".to_owned());
+            }
+            if m["name"] == MAPPER_STREAM_HUMAN {
+                m["protocolMapper"] = Value::String("oidc-usersessionmodel-note-mapper".to_owned());
+            }
+        }
+        mappers.push(json!({
+            "id": "kc-mapper-rogue",
+            "name": "extra-kernel-aud",
+            "protocol": "openid-connect",
+            "protocolMapper": "oidc-audience-mapper",
+            "consentRequired": false,
+            "config": {
+                "included.custom.audience": "kernel-api",
+                "id.token.claim": "true",
+                "access.token.claim": "true",
+            }
+        }));
+    });
+    let m_before_repair = server.metrics();
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&omega_target)
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Updated
+    );
+    let m_after_repair = server.metrics();
+    assert!(m_after_repair.mapper_updates > m_before_repair.mapper_updates);
+    assert!(m_after_repair.mapper_creates >= m_before_repair.mapper_creates + 2);
+    assert!(m_after_repair.mapper_deletes >= m_before_repair.mapper_deletes + 2);
+
+    let repaired = server
+        .get_client_by_client_id("stream-omega-login")
+        .unwrap();
+    assert_eq!(repaired["protocolMappers"].as_array().unwrap().len(), 3);
+    let m_aud = find_mapper(&repaired, MAPPER_STREAM_AUDIENCE);
+    assert_eq!(m_aud["config"]["included.custom.audience"], "stream-omega");
+    assert_eq!(m_aud["config"]["id.token.claim"], "true");
+    assert!(m_aud["config"]["included.client.audience"].is_null());
+    let m_groups = find_mapper(&repaired, MAPPER_STREAM_GROUPS);
+    assert_eq!(m_groups["config"]["claim.name"], "custom_groups");
+    let m_human = find_mapper(&repaired, MAPPER_STREAM_HUMAN);
+    assert_eq!(m_human["protocolMapper"], "oidc-hardcoded-claim-mapper");
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&omega_target)
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Unchanged
+    );
+
+    // 5. Ownership conflict: unmanaged pre-existing `stream-unmanaged-login` fails closed on both
+    //    upsert and delete with ZERO writes and ZERO leaked IdP/workload client!
+    let mut manual_login = Map::new();
+    manual_login.insert(
+        "id".to_owned(),
+        Value::String("manual-login-uuid".to_owned()),
+    );
+    manual_login.insert(
+        "clientId".to_owned(),
+        Value::String("stream-unmanaged-login".to_owned()),
+    );
+    manual_login.insert("publicClient".to_owned(), Value::Bool(true));
+    server.insert_preexisting_client("manual-login-uuid", manual_login);
+    let unmanaged = StreamName::parse("unmanaged").unwrap();
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&StreamIdentityTarget::new(
+                unmanaged.clone(),
+                Lifecycle::Active
+            ))
+            .await
+            .unwrap_err()
+            .code(),
+        "identity-ownership-conflict"
+    );
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&StreamIdentityTarget::new(
+                unmanaged.clone(),
+                Lifecycle::Detached
+            ))
+            .await
+            .unwrap_err()
+            .code(),
+        "identity-ownership-conflict"
+    );
+    assert!(server.get_client_by_client_id("stream-unmanaged").is_none());
+    assert!(
+        server
+            .get_client_by_client_id("stream-unmanaged-login")
+            .is_some()
+    );
+
+    // 6. Stream-name collision protection: a Stream named `omega-login` whose workload client ID
+    //    would collide with `omega`'s `stream-omega-login` fails closed with OwnershipConflict!
+    let colliding = StreamName::parse("omega-login").unwrap();
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&StreamIdentityTarget::new(
+                colliding.clone(),
+                Lifecycle::Active
+            ))
+            .await
+            .unwrap_err()
+            .code(),
+        "identity-ownership-conflict"
+    );
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&StreamIdentityTarget::new(colliding, Lifecycle::Detached))
+            .await
+            .unwrap_err()
+            .code(),
+        "identity-ownership-conflict"
+    );
+    // `stream-omega-login` remains intact and owned by `omega`.
+    assert_eq!(
+        server
+            .get_client_by_client_id("stream-omega-login")
+            .unwrap()["attributes"]["workspace.stream"],
+        "omega"
+    );
+
+    // 7. Partial-delete probe: if workload client and IdP were already removed leaving only
+    //    `stream-omega-login`, `has_stream_client_jwks` still reports `true` and detaching deletes
+    //    the lingering login client cleanly!
+    {
+        let mut st = server.state.lock().unwrap();
+        st.idps.remove("stream-omega");
+        st.clients
+            .retain(|_, c| c.get("clientId").and_then(Value::as_str) != Some("stream-omega"));
+    }
+    assert!(
+        reconciler
+            .adapter()
+            .has_stream_client_jwks(&omega, &omega_issuer)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&StreamIdentityTarget::new(
+                omega.clone(),
+                Lifecycle::Detached
+            ))
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Deleted
+    );
+    assert!(
+        !reconciler
+            .adapter()
+            .has_stream_client_jwks(&omega, &omega_issuer)
+            .await
+            .unwrap()
+    );
+    assert!(
+        server
+            .get_client_by_client_id("stream-omega-login")
+            .is_none()
+    );
+
+    // 8. Default configuration uses `groups` claim and loopback redirect URIs.
+    let default_adapter = KeycloakIdentityAdapter::new(
+        server.adapter_config(sa_path.clone(), StreamClientIdTemplate::default()),
+    )
+    .unwrap();
+    let default_rec = IdentityReconciler::new(
+        IdentityReconcilerConfig::new(entry_domain).unwrap(),
+        fetcher,
+        default_adapter,
+    );
+    assert_eq!(
+        default_rec
+            .reconcile_stream(&omega_target)
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Created
+    );
+    let default_login = server
+        .get_client_by_client_id("stream-omega-login")
+        .unwrap();
+    assert_eq!(
+        default_login["redirectUris"],
+        json!(DEFAULT_LOGIN_REDIRECT_URIS)
+    );
+    assert_eq!(
+        find_mapper(&default_login, MAPPER_STREAM_GROUPS)["config"]["claim.name"],
+        DEFAULT_GROUP_CLAIM
+    );
+
+    let _ = fs::remove_dir_all(sa_path.parent().unwrap());
 }
 
 // ============================================================================
@@ -3597,7 +4390,14 @@ async fn keycloak_live_registers_rotates_removes_and_refuses_foreign_assertions(
             "/admin/realms",
             Some(&admin),
             "application/json",
-            serde_json::to_vec(&json!({"realm": realm, "enabled": true})).unwrap(),
+            serde_json::to_vec(&json!({
+                "realm": realm,
+                "enabled": true,
+                "attributes": {
+                    "allowedProtocolMapperTypesForClientAdministrators": "oidc-audience-mapper,oidc-group-membership-mapper,oidc-hardcoded-claim-mapper",
+                },
+            }))
+            .unwrap(),
         )
         .await;
     assert_eq!(status, 201);
@@ -3764,10 +4564,111 @@ async fn keycloak_live_registers_rotates_removes_and_refuses_foreign_assertions(
         reconcile(&beta, Lifecycle::Active).await,
         ReconcileAction::Created
     );
-    // Idempotent against the product's own representation (generated `secret`, extra fields).
+    // Idempotent against the product's own representation (generated `secret`, extra fields,
+    // server-assigned protocolMapper UUIDs and Set-ordered redirectUris).
     assert_eq!(
         reconcile(&alpha, Lifecycle::Active).await,
         ReconcileAction::Unchanged
+    );
+
+    // Verify per-Stream public PKCE human login client (`stream-alpha-login`) and live Keycloak
+    // `/clients/{id}/protocol-mappers/models` drift repair.
+    let admin = kc.master_token().await;
+    let (_, login_clients) = kc
+        .admin(
+            http::Method::GET,
+            "/clients?clientId=stream-alpha-login",
+            &admin,
+            None,
+        )
+        .await;
+    let login_client = &login_clients[0];
+    let login_uuid = login_client["id"].as_str().unwrap().to_owned();
+    assert_eq!(login_client["publicClient"], Value::Bool(true));
+    assert_eq!(login_client["standardFlowEnabled"], Value::Bool(true));
+    assert_eq!(login_client["fullScopeAllowed"], Value::Bool(false));
+    assert_eq!(
+        login_client["attributes"][ATTR_PKCE_CODE_CHALLENGE_METHOD],
+        LOGIN_PKCE_METHOD
+    );
+    assert_eq!(
+        login_client["attributes"][ATTR_ACCESS_TOKEN_LIFESPAN],
+        LOGIN_ACCESS_TOKEN_LIFESPAN_SECS
+    );
+    let (_, live_mappers) = kc
+        .admin(
+            http::Method::GET,
+            &format!("/clients/{login_uuid}/protocol-mappers/models"),
+            &admin,
+            None,
+        )
+        .await;
+    assert_eq!(live_mappers.as_array().unwrap().len(), 3);
+
+    // Tamper `stream-audience` and inject a rogue audience mapper directly in Keycloak, then verify
+    // reconciler repairs both via the sub-resource and returns to idempotent `Unchanged`.
+    let aud_mapper = live_mappers
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == MAPPER_STREAM_AUDIENCE)
+        .unwrap()
+        .clone();
+    let aud_mapper_id = aud_mapper["id"].as_str().unwrap().to_owned();
+    let mut tampered_aud = aud_mapper;
+    tampered_aud["config"]["included.custom.audience"] = Value::String("wrong-aud".to_owned());
+    let (status, body) = kc
+        .admin(
+            http::Method::PUT,
+            &format!("/clients/{login_uuid}/protocol-mappers/models/{aud_mapper_id}"),
+            &admin,
+            Some(tampered_aud),
+        )
+        .await;
+    assert_eq!(status, 204, "tampering live mapper failed: {body}");
+    let (status, body) = kc
+        .admin(
+            http::Method::POST,
+            &format!("/clients/{login_uuid}/protocol-mappers/models"),
+            &admin,
+            Some(json!({
+                "name": "rogue-kernel-aud",
+                "protocol": "openid-connect",
+                "protocolMapper": "oidc-audience-mapper",
+                "consentRequired": false,
+                "config": {
+                    "included.custom.audience": "kernel-api",
+                    "id.token.claim": "true",
+                    "access.token.claim": "true",
+                }
+            })),
+        )
+        .await;
+    assert_eq!(status, 201, "adding rogue live mapper failed: {body}");
+    assert_eq!(
+        reconcile(&alpha, Lifecycle::Active).await,
+        ReconcileAction::Updated
+    );
+    assert_eq!(
+        reconcile(&alpha, Lifecycle::Active).await,
+        ReconcileAction::Unchanged
+    );
+    let (_, repaired_mappers) = kc
+        .admin(
+            http::Method::GET,
+            &format!("/clients/{login_uuid}/protocol-mappers/models"),
+            &admin,
+            None,
+        )
+        .await;
+    let repaired_arr = repaired_mappers.as_array().unwrap();
+    assert_eq!(repaired_arr.len(), 3);
+    assert!(
+        repaired_arr
+            .iter()
+            .any(|m| m["name"] == MAPPER_STREAM_AUDIENCE
+                && m["config"]["included.custom.audience"] == "stream-alpha"
+                && m["config"]["id.token.claim"] == "true")
     );
 
     let mint = |key: &TestRsaKeypair, stream: &StreamName| {
@@ -3967,6 +4868,18 @@ async fn keycloak_live_registers_rotates_removes_and_refuses_foreign_assertions(
         )
         .await;
     assert_eq!(status, 404);
+    let (_, remaining_login) = kc
+        .admin(
+            http::Method::GET,
+            "/clients?clientId=stream-alpha-login",
+            &admin,
+            None,
+        )
+        .await;
+    assert!(
+        remaining_login.as_array().unwrap().is_empty(),
+        "detached Stream must also delete stream-alpha-login"
+    );
     assert_eq!(
         kc.present_assertion("stream-alpha", &mint(&key_a2, &alpha))
             .await
