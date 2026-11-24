@@ -30,7 +30,7 @@ use crate::identity::{IdentityError, IdentityRuntimeConfig, spawn_kube_identity_
 use crate::leader::{KubeLeaseStore, LeaseElector, LeaseStepOutcome, LeaseStore};
 use crate::lifecycle::{LifecycleConfig, LifecycleError, spawn_kube_lifecycle_reconciler};
 use crate::logging::{active_span_id, active_trace_id};
-use crate::metering::{MeteringConfig, MeteringError, spawn_kube_metering_reconciler};
+use crate::metering::{MeteringConfig, MeteringError, spawn_kube_metering_reconciler_with_probes};
 use crate::probes::{ProbeServer, ProbeState};
 use crate::quiesce::{QuiesceConfig, QuiesceError, spawn_kube_quiesce_reconciler};
 use crate::rbac::{RbacError, VirtualRbacConfig, spawn_kube_virtual_rbac_reconciler};
@@ -456,6 +456,18 @@ pub fn build_in_cluster_leader_spawner(
     client: kube::Client,
     subsystems: &ServeSubsystemsConfig,
 ) -> (Option<LeaderTaskSpawner>, Vec<&'static str>) {
+    build_in_cluster_leader_spawner_with_probes(client, subsystems, None)
+}
+
+/// Builds the production leader-scoped reconciler spawner with optional shared [`ProbeState`] so
+/// persistent `WS8c` metering `401` credential configuration errors degrade `/readyz` and update
+/// `/metrics` immediately.
+#[must_use]
+pub fn build_in_cluster_leader_spawner_with_probes(
+    client: kube::Client,
+    subsystems: &ServeSubsystemsConfig,
+    probe_state: Option<ProbeState>,
+) -> (Option<LeaderTaskSpawner>, Vec<&'static str>) {
     let mut spawners: Vec<LeaderTaskSpawner> = Vec::new();
     let mut wired_loops: Vec<&'static str> = Vec::new();
 
@@ -548,10 +560,16 @@ pub fn build_in_cluster_leader_spawner(
     if let Some(metering_cfg) = subsystems.metering.clone() {
         wired_loops.push("metering");
         let client_for_metering = client;
+        let probes_for_metering = probe_state;
         spawners.push(Box::new(move |stop_rx| {
             let client_cloned = client_for_metering.clone();
             let cfg = metering_cfg.clone();
-            match spawn_kube_metering_reconciler(client_cloned, cfg, stop_rx) {
+            match spawn_kube_metering_reconciler_with_probes(
+                client_cloned,
+                cfg,
+                probes_for_metering.clone(),
+                stop_rx,
+            ) {
                 Ok(handle) => handle,
                 Err(err) => {
                     tracing::error!(
@@ -614,12 +632,17 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
         })?,
     };
 
+    let probe_state = ProbeState::new();
     let kube_prune_context = subsystems
         .lifecycle
         .as_ref()
         .map(|cfg| (client.clone(), cfg.clone()));
     let quiesce_context_for_gate = subsystems.quiesce.clone();
-    let (leader_spawner, _) = build_in_cluster_leader_spawner(client.clone(), &subsystems);
+    let (leader_spawner, _) = build_in_cluster_leader_spawner_with_probes(
+        client.clone(),
+        &subsystems,
+        Some(probe_state.clone()),
+    );
     let webhook_handle = match subsystems.git_gate {
         Some(cfg) => {
             let (stop_tx, stop_rx) = watch::channel(false);
@@ -653,12 +676,13 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
     };
 
     let store = KubeLeaseStore::new(client, config.namespace.as_str());
-    let serve_result = run_serve_with_store_and_leader_task(
+    let serve_result = run_serve_with_store_leader_and_probes(
         config,
         store,
         combined_shutdown,
         None,
         leader_spawner,
+        probe_state,
     )
     .await;
     stop_webhook_server(webhook_handle, Duration::from_secs(2)).await;
@@ -735,8 +759,32 @@ where
     S: LeaseStore,
     F: Future<Output = ()>,
 {
+    run_serve_with_store_leader_and_probes(
+        config,
+        store,
+        shutdown_signal,
+        bound_addr_tx,
+        leader_spawner,
+        ProbeState::new(),
+    )
+    .await
+}
+
+/// Runs the controller runtime over an injected [`LeaseStore`], shutdown trigger, optional
+/// leader-scoped background task spawner, and shared [`ProbeState`].
+pub async fn run_serve_with_store_leader_and_probes<S, F>(
+    config: ControllerConfig,
+    store: S,
+    shutdown_signal: F,
+    bound_addr_tx: Option<oneshot::Sender<SocketAddr>>,
+    leader_spawner: Option<LeaderTaskSpawner>,
+    probe_state: ProbeState,
+) -> Result<(), ControllerError>
+where
+    S: LeaseStore,
+    F: Future<Output = ()>,
+{
     let telemetry = TelemetryGuard::init(&config);
-    let probe_state = ProbeState::new();
     let (probe_stop_tx, probe_stop_rx) = watch::channel(false);
 
     let probe_server =
@@ -842,6 +890,9 @@ where
                     may_still_hold_lease = false;
                     last_renewed_at = None;
                     stop_leader_task(&mut active_leader_task, WORKER_STEPDOWN_TIMEOUT).await;
+                    // Clear leader-scoped metering auth readiness degradation when stepping down
+                    // to standby so RollingUpdate Deployments never deadlock on a standby replica.
+                    probe_state.clear_metering_auth_config_error();
                     tracing::warn!(
                         event = "leader_lost",
                         namespace = %config.namespace,
@@ -866,6 +917,7 @@ where
                     is_leader = false;
                     last_renewed_at = None;
                     stop_leader_task(&mut active_leader_task, WORKER_STEPDOWN_TIMEOUT).await;
+                    probe_state.clear_metering_auth_config_error();
                 }
                 probe_state.set_ready(true, false);
                 tracing::warn!(
@@ -882,6 +934,7 @@ where
                     is_leader = false;
                     last_renewed_at = None;
                     stop_leader_task(&mut active_leader_task, WORKER_STEPDOWN_TIMEOUT).await;
+                    probe_state.clear_metering_auth_config_error();
                     tracing::warn!(
                         event = "leader_stepped_down",
                         reason = "renew_deadline_or_rejection",

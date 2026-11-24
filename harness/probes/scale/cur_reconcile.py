@@ -425,7 +425,7 @@ def parse_k3_records(
         str(spec["name"]): role for role, spec in usage_kinds_cfg.items()
     }
 
-    seen_by_key: dict[str, tuple[str, str, str, str, str, int]] = {}
+    seen_by_key: dict[tuple[str, str, str, str], tuple[str, str, int]] = {}
     out: list[K3UsageRecord] = []
 
     for idx, rec in enumerate(raw_records):
@@ -486,10 +486,11 @@ def parse_k3_records(
                 f"k3[{idx}]: undeclared usage_kind {usage_kind!r} (allowed: {sorted(kind_name_to_role)})"
             )
 
-        # M5: idempotency_key must either be batch form `host-usage/<stream>/<hour>` or
-        # per-kind form `host-usage/<stream>/<hour>/<exact usage_kind>`.
-        expected_batch_key = f"host-usage/{stream}/{hour_key}"
-        expected_kind_key = f"{expected_batch_key}/{usage_kind}"
+        # M5: idempotency_key must be single-segment (no `/`, matching `nexus_v2` `kernel-core`
+        # segment rules): either batch form `host-usage.<factory>.<stream>.<hour>` or per-kind
+        # flattened form `host-usage.<factory>.<stream>.<hour>.<exact usage_kind>`.
+        expected_batch_key = f"host-usage.{factory}.{stream}.{hour_key}"
+        expected_kind_key = f"{expected_batch_key}.{usage_kind}"
         if idem_key not in {expected_batch_key, expected_kind_key}:
             raise K3ContractError(
                 f"k3[{idx}]: idempotency_key {idem_key!r} must equal {expected_batch_key!r} "
@@ -501,14 +502,15 @@ def parse_k3_records(
                 f"k3[{idx}]: quantity must be a non-negative integer, found {qty!r} ({type(qty).__name__})"
             )
 
-        payload_sig = (factory, stream, task, hour_key, usage_kind, qty)
-        if idem_key in seen_by_key:
-            if seen_by_key[idem_key] != payload_sig:
+        dedup_key = (factory, stream, hour_key, usage_kind)
+        payload_sig = (idem_key, task, qty)
+        if dedup_key in seen_by_key:
+            if seen_by_key[dedup_key] != payload_sig:
                 raise K3ContractError(
                     f"K3_IDEMPOTENCY_CONFLICT k3[{idx}]: key {idem_key!r} replayed with different payload"
                 )
             continue
-        seen_by_key[idem_key] = payload_sig
+        seen_by_key[dedup_key] = payload_sig
 
         out.append(
             K3UsageRecord(

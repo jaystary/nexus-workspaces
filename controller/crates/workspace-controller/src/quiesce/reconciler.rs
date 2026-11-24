@@ -38,10 +38,10 @@ use workspace_model::config::ControllerConfig;
 use workspace_model::domain::{DnsLabel, Lifecycle, StreamName};
 use workspace_model::quantities::{is_dns_subdomain, is_factory_name};
 
+use crate::kernel_transport::KernelTransportConfig;
 use crate::quiesce::client::{
-    DEFAULT_KERNEL_TIMEOUT_SECS, HttpKernelQuiesceClient, KernelQuiesceClient,
-    MAX_KERNEL_TIMEOUT_SECS, MIN_KERNEL_TIMEOUT_MS, QuiesceAck, QuiesceError, StreamOpenStatus,
-    sanitize_diagnostic_ident,
+    DEFAULT_KERNEL_TIMEOUT_SECS, KernelQuiesceClient, MAX_KERNEL_TIMEOUT_SECS,
+    MIN_KERNEL_TIMEOUT_MS, QuiesceAck, QuiesceError, StreamOpenStatus, map_config_transport_err,
 };
 
 /// Default periodic quiesce resync interval in seconds *(Vorschlag)*.
@@ -79,15 +79,15 @@ pub struct QuiesceConfig {
     installation_name: DnsLabel,
     factory_name: DnsLabel,
     label_prefix: String,
-    kernel_base_url: String,
-    request_timeout: Duration,
+    kernel_transport: KernelTransportConfig,
     resync_interval: Duration,
     initial_backoff: Duration,
     max_backoff: Duration,
 }
 
 impl QuiesceConfig {
-    /// Constructs and validates a [`QuiesceConfig`].
+    /// Constructs and validates a [`QuiesceConfig`] backed by an exclusive [`KernelTransportConfig`]
+    /// (`SpiffeMtls` primary, opt-in `BearerHttp` pre-`N51a`).
     #[allow(
         clippy::too_many_arguments,
         reason = "explicit universal W7 installation and timing parameters without hidden defaults"
@@ -96,8 +96,7 @@ impl QuiesceConfig {
         installation_name: DnsLabel,
         factory_name: DnsLabel,
         label_prefix: impl Into<String>,
-        kernel_base_url: impl Into<String>,
-        request_timeout: Duration,
+        kernel_transport: KernelTransportConfig,
         resync_interval: Duration,
         initial_backoff: Duration,
         max_backoff: Duration,
@@ -117,19 +116,14 @@ impl QuiesceConfig {
             });
         }
 
-        if request_timeout < Duration::from_millis(MIN_KERNEL_TIMEOUT_MS)
-            || request_timeout > Duration::from_secs(MAX_KERNEL_TIMEOUT_SECS)
+        if kernel_transport.timeout < Duration::from_millis(MIN_KERNEL_TIMEOUT_MS)
+            || kernel_transport.timeout > Duration::from_secs(MAX_KERNEL_TIMEOUT_SECS)
         {
             return Err(QuiesceError::InvalidConfig {
                 field: "kernelTimeout",
                 reason: "must be between 50ms and 60s",
             });
         }
-
-        let kernel_base_url_raw = kernel_base_url.into();
-        // Validate base URL using the exact HTTP client parser so config fails closed at startup.
-        let validated_client = HttpKernelQuiesceClient::new(&kernel_base_url_raw, request_timeout)?;
-        let kernel_base_url = validated_client.base_url().to_owned();
 
         if resync_interval < Duration::from_millis(MIN_QUIESCE_RESYNC_MS)
             || resync_interval > Duration::from_secs(MAX_QUIESCE_RESYNC_SECS)
@@ -162,8 +156,7 @@ impl QuiesceConfig {
             installation_name,
             factory_name,
             label_prefix,
-            kernel_base_url,
-            request_timeout,
+            kernel_transport,
             resync_interval,
             initial_backoff,
             max_backoff,
@@ -322,12 +315,18 @@ impl QuiesceConfig {
             });
         }
 
+        let kernel_transport = KernelTransportConfig::from_env_exclusive(
+            &kernel_base_url,
+            Duration::from_secs(timeout_secs),
+            &env_lookup,
+        )
+        .map_err(map_config_transport_err)?;
+
         let cfg = Self::new(
             installation_name,
             factory_name,
             label_prefix,
-            kernel_base_url,
-            Duration::from_secs(timeout_secs),
+            kernel_transport,
             Duration::from_secs(resync_secs),
             Duration::from_secs(backoff_secs),
             Duration::from_secs(max_backoff_secs),
@@ -353,16 +352,22 @@ impl QuiesceConfig {
         &self.label_prefix
     }
 
+    /// Shared kernel Client API transport configuration (`SpiffeMtls` XOR `BearerHttp`).
+    #[must_use]
+    pub const fn kernel_transport(&self) -> &KernelTransportConfig {
+        &self.kernel_transport
+    }
+
     /// Normalized kernel Client API base URL.
     #[must_use]
     pub fn kernel_base_url(&self) -> &str {
-        &self.kernel_base_url
+        &self.kernel_transport.base_url
     }
 
     /// Per-call kernel request timeout.
     #[must_use]
     pub const fn request_timeout(&self) -> Duration {
-        self.request_timeout
+        self.kernel_transport.timeout
     }
 
     /// Periodic resync interval when all Streams are converged.
@@ -843,9 +848,9 @@ where
                     lifecycle = lifecycle.as_str(),
                     action = "observe_quiesced",
                     quiesced = status.quiesced,
-                    runs = status.runs,
-                    holds = status.holds,
-                    timers = status.timers,
+                    runs = status.runs_count(),
+                    holds = status.holds_count(),
+                    timers = status.timers_count(),
                     seq = status.seq,
                 );
                 return Ok(QuiesceStreamOutcome::QuiesceHeld {
@@ -858,10 +863,10 @@ where
         }
 
         let ack = self.client.stream_quiesce(factory, stream.as_str()).await?;
-        verify_ack("stream_quiesce", factory, stream.as_str(), true, &ack)?;
+        ack.validate("stream_quiesce")?;
         self.set_confirmed(stream, ConfirmedKernelState::Quiesced);
 
-        span.set_attribute(KeyValue::new("workspace.quiesced", ack.quiesced));
+        span.set_attribute(KeyValue::new("workspace.quiesced", true));
         tracing::info!(
             event = "quiesce_stream_quiesced",
             task_id = LOCAL_OPERATIONAL_TASK_LABEL,
@@ -869,8 +874,9 @@ where
             stream = stream.as_str(),
             lifecycle = lifecycle.as_str(),
             action = "stream_quiesce",
-            quiesced = ack.quiesced,
-            seq = ack.seq,
+            quiesced = true,
+            chain = %ack.chain,
+            chain_seq = ack.chain_seq,
         );
 
         Ok(QuiesceStreamOutcome::Quiesced {
@@ -901,9 +907,9 @@ where
                     lifecycle = lifecycle.as_str(),
                     action = "observe_resumed",
                     quiesced = status.quiesced,
-                    runs = status.runs,
-                    holds = status.holds,
-                    timers = status.timers,
+                    runs = status.runs_count(),
+                    holds = status.holds_count(),
+                    timers = status.timers_count(),
                     seq = status.seq,
                 );
                 return Ok(QuiesceStreamOutcome::ResumeHeld {
@@ -916,10 +922,10 @@ where
         }
 
         let ack = self.client.stream_resume(factory, stream.as_str()).await?;
-        verify_ack("stream_resume", factory, stream.as_str(), false, &ack)?;
+        ack.validate("stream_resume")?;
         self.set_confirmed(stream, ConfirmedKernelState::Resumed);
 
-        span.set_attribute(KeyValue::new("workspace.quiesced", ack.quiesced));
+        span.set_attribute(KeyValue::new("workspace.quiesced", false));
         tracing::info!(
             event = "quiesce_stream_resumed",
             task_id = LOCAL_OPERATIONAL_TASK_LABEL,
@@ -927,8 +933,9 @@ where
             stream = stream.as_str(),
             lifecycle = lifecycle.as_str(),
             action = "stream_resume",
-            quiesced = ack.quiesced,
-            seq = ack.seq,
+            quiesced = false,
+            chain = %ack.chain,
+            chain_seq = ack.chain_seq,
         );
 
         Ok(QuiesceStreamOutcome::Resumed {
@@ -958,9 +965,9 @@ where
                 lifecycle = lifecycle.as_str(),
                 action = "observe_quiesced",
                 quiesced = status.quiesced,
-                runs = status.runs,
-                holds = status.holds,
-                timers = status.timers,
+                runs = status.runs_count(),
+                holds = status.holds_count(),
+                timers = status.timers_count(),
                 seq = status.seq,
             );
             return Ok(QuiesceStreamOutcome::QuiesceHeld {
@@ -975,10 +982,10 @@ where
         self.clear_confirmed(stream);
         span.set_attribute(KeyValue::new("workspace.action", "reassert_quiesce"));
         let ack = self.client.stream_quiesce(factory, stream.as_str()).await?;
-        verify_ack("stream_quiesce", factory, stream.as_str(), true, &ack)?;
+        ack.validate("stream_quiesce")?;
         self.set_confirmed(stream, ConfirmedKernelState::Quiesced);
 
-        span.set_attribute(KeyValue::new("workspace.quiesced", ack.quiesced));
+        span.set_attribute(KeyValue::new("workspace.quiesced", true));
         tracing::warn!(
             event = "quiesce_stream_reasserted",
             task_id = LOCAL_OPERATIONAL_TASK_LABEL,
@@ -986,11 +993,12 @@ where
             stream = stream.as_str(),
             lifecycle = lifecycle.as_str(),
             action = "reassert_quiesce",
-            quiesced = ack.quiesced,
-            runs = status.runs,
-            holds = status.holds,
-            timers = status.timers,
-            seq = ack.seq,
+            quiesced = true,
+            runs = status.runs_count(),
+            holds = status.holds_count(),
+            timers = status.timers_count(),
+            chain = %ack.chain,
+            chain_seq = ack.chain_seq,
         );
 
         Ok(QuiesceStreamOutcome::Quiesced {
@@ -1007,28 +1015,19 @@ where
         span: &mut Sp,
     ) -> Result<StreamOpenStatus, QuiesceError> {
         let status = self.client.stream_open(factory, stream.as_str()).await?;
-        if status.factory != factory || status.stream != stream.as_str() {
-            return Err(QuiesceError::IdentityMismatch {
-                operation: "stream_open",
-                expected_factory: factory.to_owned(),
-                expected_stream: stream.as_str().to_owned(),
-                actual_factory: sanitize_diagnostic_ident(&status.factory),
-                actual_stream: sanitize_diagnostic_ident(&status.stream),
-            });
-        }
 
         span.set_attribute(KeyValue::new("workspace.quiesced", status.quiesced));
         span.set_attribute(KeyValue::new(
             "workspace.runs",
-            i64::try_from(status.runs).unwrap_or(i64::MAX),
+            i64::try_from(status.runs_count()).unwrap_or(i64::MAX),
         ));
         span.set_attribute(KeyValue::new(
             "workspace.holds",
-            i64::try_from(status.holds).unwrap_or(i64::MAX),
+            i64::try_from(status.holds_count()).unwrap_or(i64::MAX),
         ));
         span.set_attribute(KeyValue::new(
             "workspace.timers",
-            i64::try_from(status.timers).unwrap_or(i64::MAX),
+            i64::try_from(status.timers_count()).unwrap_or(i64::MAX),
         ));
         Ok(status)
     }
@@ -1159,32 +1158,6 @@ where
     }
 }
 
-fn verify_ack(
-    operation: &'static str,
-    expected_factory: &str,
-    expected_stream: &str,
-    expected_quiesced: bool,
-    ack: &QuiesceAck,
-) -> Result<(), QuiesceError> {
-    if ack.factory != expected_factory || ack.stream != expected_stream {
-        return Err(QuiesceError::IdentityMismatch {
-            operation,
-            expected_factory: expected_factory.to_owned(),
-            expected_stream: expected_stream.to_owned(),
-            actual_factory: sanitize_diagnostic_ident(&ack.factory),
-            actual_stream: sanitize_diagnostic_ident(&ack.stream),
-        });
-    }
-    if ack.quiesced != expected_quiesced {
-        return Err(QuiesceError::UnexpectedQuiesceState {
-            operation,
-            expected_quiesced,
-            actual_quiesced: ack.quiesced,
-        });
-    }
-    Ok(())
-}
-
 const fn action_for_lifecycle(lifecycle: Lifecycle) -> &'static str {
     match lifecycle {
         Lifecycle::Draining => "stream_quiesce",
@@ -1196,16 +1169,32 @@ const fn action_for_lifecycle(lifecycle: Lifecycle) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gate::mtls::SpiffeMtlsConfig;
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
     use std::collections::BTreeMap;
+    use std::path::PathBuf;
 
     fn make_config() -> QuiesceConfig {
+        let spiffe = SpiffeMtlsConfig::new(
+            PathBuf::from("svid.pem"),
+            PathBuf::from("svid.key"),
+            PathBuf::from("bundle.pem"),
+            "spiffe://trust.example.org/workspace-controller",
+            "spiffe://trust.example.org/core/kernel",
+        )
+        .unwrap();
+        let transport = KernelTransportConfig::from_exclusive_auth(
+            "https://127.0.0.1:18443",
+            Duration::from_secs(2),
+            Some(spiffe),
+            None,
+        )
+        .unwrap();
         QuiesceConfig::new(
             DnsLabel::parse("kestrel-inst", "installationName").unwrap(),
             DnsLabel::parse("kestrel-fac", "factory").unwrap(),
             "ws.kestrel.example",
-            "http://127.0.0.1:18443",
-            Duration::from_secs(2),
+            transport,
             Duration::from_secs(30),
             Duration::from_millis(50),
             Duration::from_secs(5),
@@ -1332,7 +1321,11 @@ mod tests {
             "quiesce-config-invalid"
         );
 
-        // Complete config succeeds.
+        // Complete SPIFFE mTLS config succeeds.
+        partial.insert(
+            "WORKSPACE_CONTROLLER_KERNEL_URL".to_owned(),
+            "https://127.0.0.1:18443".to_owned(),
+        );
         partial.insert(
             "WORKSPACE_CONTROLLER_FACTORY_NAME".to_owned(),
             "kestrel-fac".to_owned(),
@@ -1341,11 +1334,43 @@ mod tests {
             "WORKSPACE_CONTROLLER_LABEL_PREFIX".to_owned(),
             "ws.kestrel.example".to_owned(),
         );
+        partial.insert(
+            "WORKSPACE_CONTROLLER_SPIFFE_SVID_CERT_FILE".to_owned(),
+            "svid.pem".to_owned(),
+        );
+        partial.insert(
+            "WORKSPACE_CONTROLLER_SPIFFE_SVID_KEY_FILE".to_owned(),
+            "svid.key".to_owned(),
+        );
+        partial.insert(
+            "WORKSPACE_CONTROLLER_SPIFFE_TRUST_BUNDLE_FILE".to_owned(),
+            "bundle.pem".to_owned(),
+        );
+        partial.insert(
+            "WORKSPACE_CONTROLLER_SPIFFE_CONTROLLER_ID".to_owned(),
+            "spiffe://trust.example.org/workspace-controller".to_owned(),
+        );
+        partial.insert(
+            "WORKSPACE_CONTROLLER_SPIFFE_KERNEL_ID".to_owned(),
+            "spiffe://trust.example.org/core/kernel".to_owned(),
+        );
         let loaded =
             QuiesceConfig::from_controller_config_and_env(&ctrl, |k| partial.get(k).cloned())
                 .unwrap()
                 .unwrap();
         assert_eq!(loaded.factory_name().as_str(), "kestrel-fac");
-        assert_eq!(loaded.kernel_base_url(), "http://127.0.0.1:18443");
+        assert_eq!(loaded.kernel_base_url(), "https://127.0.0.1:18443");
+
+        // Mixing SPIFFE mTLS and Bearer token fails closed (K2 XOR).
+        partial.insert(
+            "WORKSPACE_CONTROLLER_KERNEL_BEARER_TOKEN_FILE".to_owned(),
+            "token.jwt".to_owned(),
+        );
+        assert_eq!(
+            QuiesceConfig::from_controller_config_and_env(&ctrl, |k| partial.get(k).cloned())
+                .unwrap_err()
+                .code(),
+            "quiesce-config-invalid"
+        );
     }
 }

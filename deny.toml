@@ -32,6 +32,8 @@ ignore = true
 
 # No wildcard versions; allow internal unpublished workspace path dependencies; no model or LLM
 # client crates anywhere in the controller dependency tree (SPEC.md section 11 / AGENTS.md rule 4).
+# `ring` is banned per the 2026-11-24 owner TLS decision (last release 2025-03-11; fails the
+# maintenance gate); `rustls` and `kube` use `aws-lc-rs` exclusively.
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
@@ -52,6 +54,7 @@ deny = [
     { crate = "openai" },
     { crate = "reqwest-eventsource" },
     { crate = "rig-core" },
+    { crate = "ring" },
     { crate = "vertexai" },
 ]
 

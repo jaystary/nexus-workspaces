@@ -4,7 +4,7 @@
 //! HTTP/1.1 transport (`SPEC.md` §§4.2, 8.3 `K2`, 10.2 `W41`).
 //!
 //! Security properties:
-//! - Uses `rustls` + `ring` exclusively for all TLS, X.509 chain verification, and signature
+//! - Uses `rustls` + `aws-lc-rs` exclusively for all TLS, X.509 chain verification, and signature
 //!   verification (zero hand-rolled cryptography, zero `unsafe`).
 //! - Verifies the controller's client X.509-SVID (`svid.pem` + `svid.key`) carries the exact
 //!   configured `core.controllerSpiffeId` SPIFFE URI SAN and matches its private key.
@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use ring::digest;
+use aws_lc_rs::digest;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::verify_server_cert_signed_by_trust_anchor;
 use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
@@ -277,6 +277,12 @@ impl ReloadingSpiffeClientConfig {
 
         Ok(client_config)
     }
+
+    /// Returns the pinned controller SPIFFE ID URI expected on the client X.509-SVID (`K2`).
+    #[must_use]
+    pub fn expected_client_spiffe_id(&self) -> &str {
+        &self.config.expected_client_spiffe_id
+    }
 }
 
 fn compute_triple_fingerprint(a: &[u8], b: &[u8], c: &[u8]) -> [u8; 32] {
@@ -336,7 +342,7 @@ fn build_spiffe_client_config(
         .map_err(|_| MtlsError::PemParseFailed { label: "svid.key" })?;
 
     let (roots, bundle_count) = parse_root_store_pem(bundle_pem, "bundle.pem")?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
 
     let verifier = Arc::new(SpiffeServerCertVerifier {
         roots: Arc::new(roots),
@@ -358,14 +364,18 @@ fn build_spiffe_client_config(
     Ok((client_config, bundle_count))
 }
 
-/// Builds a standard WebPKI HTTPS [`ClientConfig`] using `rustls` + `ring` and a PEM CA trust
-/// bundle (used for HTTPS calls to `git.apiUrl` and OIDC token endpoints).
+/// Builds a WebPKI HTTPS [`ClientConfig`] using `rustls` + `aws-lc-rs` and a PEM CA trust bundle
+/// with safe default protocol versions (TLS 1.3 and TLS 1.2) for external Forgejo and OIDC
+/// identity endpoints (`git.apiUrl`, Keycloak).
+///
+/// Kernel SPIFFE mTLS connections use [`build_spiffe_client_config`] instead and remain strictly
+/// restricted to TLS 1.3 only.
 pub fn build_https_client_config_from_ca_bundle(
     ca_bundle_path: &Path,
 ) -> Result<Arc<ClientConfig>, MtlsError> {
     let bundle_pem = read_bounded_pem_file(ca_bundle_path, "ca-bundle.pem")?;
     let (roots, _) = parse_root_store_pem(&bundle_pem, "ca-bundle.pem")?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|_| MtlsError::ClientConfigBuildFailed)?
@@ -403,7 +413,7 @@ fn parse_root_store_pem(
 }
 
 /// Custom [`ServerCertVerifier`] verifying X.509 server certificates against the SPIFFE trust
-/// bundle via `rustls` + `ring` AND enforcing exact SPIFFE URI SAN identity matching (`K2`).
+/// bundle via `rustls` + `aws-lc-rs` AND enforcing exact SPIFFE URI SAN identity matching (`K2`).
 struct SpiffeServerCertVerifier {
     roots: Arc<RootCertStore>,
     expected_spiffe_id: String,
@@ -896,6 +906,8 @@ impl AsyncTlsServerStream {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Http1Response {
     pub status_code: u16,
+    /// Optional W3C `traceparent` header echoed by the peer (e.g. `kernel-node`).
+    pub traceparent: Option<String>,
     pub body: Vec<u8>,
 }
 
@@ -943,7 +955,7 @@ impl ByteStream {
     }
 }
 
-/// Executes one bounded HTTP/1.1 request over TLS (`rustls` + `ring`) within `timeout`.
+/// Executes one bounded HTTP/1.1 request over TLS (`rustls` + `aws-lc-rs`) within `timeout`.
 pub async fn http1_roundtrip_tls(
     connect_addr: &str,
     tls_config: Arc<ClientConfig>,
@@ -1045,6 +1057,7 @@ async fn execute_http1_exchange(
 
     let mut content_length: Option<usize> = None;
     let mut is_chunked = false;
+    let mut traceparent: Option<String> = None;
     for line in lines {
         if line.starts_with([' ', '\t']) {
             return Err(Http1Error::MalformedResponse(
@@ -1087,6 +1100,12 @@ async fn execute_http1_exchange(
                     "unsupported Transfer-Encoding",
                 ));
             }
+        } else if key.eq_ignore_ascii_case("traceparent")
+            && !val.is_empty()
+            && val.len() <= 128
+            && !val.bytes().any(|b| b.is_ascii_control())
+        {
+            traceparent = Some(val.to_owned());
         }
     }
 
@@ -1132,7 +1151,11 @@ async fn execute_http1_exchange(
         ));
     };
 
-    Ok(Http1Response { status_code, body })
+    Ok(Http1Response {
+        status_code,
+        traceparent,
+        body,
+    })
 }
 
 async fn read_chunked_response_body(

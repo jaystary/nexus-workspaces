@@ -11,14 +11,16 @@ use core::fmt;
 use std::collections::BTreeMap;
 
 use workspace_model::domain::StreamName;
+use workspace_model::quantities::is_factory_name;
 
 use crate::metering::MeteringError;
 use crate::metering::StreamMeteringTarget;
 use crate::metering::client::UsageAppendRequest;
 use crate::metering::metrics::StreamHostMetrics;
 
-/// Deterministic prefix for hourly host-usage idempotency keys (`SPEC.md` §§8.3, 9).
-pub const HOST_USAGE_KEY_PREFIX: &str = "host-usage/";
+/// Deterministic prefix for single-segment hourly host-usage idempotency keys (`SPEC.md` §§8.3, 9;
+/// `nexus_v2#138` requires a single path segment without `/`, `{`, `}`, `@`, `%`).
+pub const HOST_USAGE_KEY_PREFIX: &str = "host-usage.";
 
 /// Exact number of seconds in one UTC calendar hour.
 pub const SECONDS_PER_HOUR: i64 = 3_600;
@@ -137,12 +139,12 @@ impl UtcHourBucket {
         )
     }
 
-    /// Computes the deterministic K3 idempotency key `host-usage/<stream>/<YYYY-MM-DDTHH>Z`
-    /// (`SPEC.md` §§8.3, 9).
+    /// Computes the deterministic single-segment K3 idempotency key
+    /// `host-usage.<factory>.<stream>.<YYYY-MM-DDTHH>Z` (`SPEC.md` §§8.3, 9; `nexus_v2#138`).
     #[must_use]
-    pub fn idempotency_key(self, stream: &StreamName) -> String {
+    pub fn idempotency_key(self, factory: &str, stream: &StreamName) -> String {
         format!(
-            "{}{}/{}",
+            "{}{factory}.{}.{}",
             HOST_USAGE_KEY_PREFIX,
             stream.as_str(),
             self.format_utc_hour()
@@ -274,22 +276,40 @@ impl fmt::Display for UtcHourBucket {
     }
 }
 
-/// Parses and validates a deterministic host-usage idempotency key
-/// (`host-usage/<stream>/<YYYY-MM-DDTHH>Z`).
-pub fn parse_idempotency_key(key: &str) -> Result<(StreamName, UtcHourBucket), MeteringError> {
+/// Parses and validates a deterministic single-segment host-usage idempotency key
+/// (`host-usage.<factory>.<stream>.<YYYY-MM-DDTHH>Z`, free of `/`, `{`, `}`, `@`, `%` per
+/// `nexus_v2#138` segment rules).
+pub fn parse_idempotency_key(
+    key: &str,
+) -> Result<(String, StreamName, UtcHourBucket), MeteringError> {
+    if key.contains(['/', '{', '}', '@', '%']) {
+        return Err(MeteringError::InvalidIdempotencyKey {
+            reason: "must be a single kernel segment free of '/', '{', '}', '@', and '%'",
+        });
+    }
     let Some(rest) = key.strip_prefix(HOST_USAGE_KEY_PREFIX) else {
         return Err(MeteringError::InvalidIdempotencyKey {
-            reason: "must start with `host-usage/`",
+            reason: "must start with `host-usage.`",
         });
     };
-    let Some((raw_stream, raw_hour)) = rest.split_once('/') else {
+    let Some((raw_factory, after_factory)) = rest.split_once('.') else {
         return Err(MeteringError::InvalidIdempotencyKey {
-            reason: "must have format `host-usage/<stream>/<YYYY-MM-DDTHH>Z`",
+            reason: "must have format `host-usage.<factory>.<stream>.<YYYY-MM-DDTHH>Z`",
         });
     };
-    if raw_hour.contains('/') {
+    let Some((raw_stream, raw_hour)) = after_factory.split_once('.') else {
         return Err(MeteringError::InvalidIdempotencyKey {
-            reason: "must not contain extra path segments after `<YYYY-MM-DDTHH>Z`",
+            reason: "must have format `host-usage.<factory>.<stream>.<YYYY-MM-DDTHH>Z`",
+        });
+    };
+    if raw_hour.contains('.') {
+        return Err(MeteringError::InvalidIdempotencyKey {
+            reason: "must not contain extra segments after `<YYYY-MM-DDTHH>Z`",
+        });
+    }
+    if !is_factory_name(raw_factory) {
+        return Err(MeteringError::InvalidIdempotencyKey {
+            reason: "factory segment is not a valid Factory DNS label",
         });
     }
     let stream =
@@ -301,12 +321,12 @@ pub fn parse_idempotency_key(key: &str) -> Result<(StreamName, UtcHourBucket), M
             reason: "hour segment must have canonical UTC format `<YYYY-MM-DDTHH>Z`",
         }
     })?;
-    if key != bucket.idempotency_key(&stream) {
+    if key != bucket.idempotency_key(raw_factory, &stream) {
         return Err(MeteringError::InvalidIdempotencyKey {
             reason: "idempotency key is not in canonical form",
         });
     }
-    Ok((stream, bucket))
+    Ok((raw_factory.to_owned(), stream, bucket))
 }
 
 /// Deterministic composite key ordering buffered buckets chronologically by `(bucket, stream)`.
@@ -323,10 +343,10 @@ impl PendingBucketKey {
         Self { bucket, stream }
     }
 
-    /// Returns the deterministic K3 idempotency key for this bucket and Stream.
+    /// Returns the deterministic K3 idempotency key for this Factory, bucket, and Stream.
     #[must_use]
-    pub fn idempotency_key(&self) -> String {
-        self.bucket.idempotency_key(&self.stream)
+    pub fn idempotency_key(&self, factory: &str) -> String {
+        self.bucket.idempotency_key(factory, &self.stream)
     }
 }
 
@@ -448,10 +468,11 @@ impl PendingBucketBuffer {
     /// of evicting fresher measurements.
     pub fn upsert(
         &mut self,
+        factory: &str,
         key: PendingBucketKey,
         payload: PendingPayload,
     ) -> BufferInsertOutcome {
-        let idempotency_key = key.idempotency_key();
+        let idempotency_key = key.idempotency_key(factory);
 
         if let Some(existing) = self.entries.get_mut(&key) {
             if payload.stage() > existing.payload.stage() {
@@ -652,7 +673,10 @@ mod tests {
         let b = UtcHourBucket::new(2026, 11, 23, 14).unwrap();
         let stream = StreamName::parse("kern").unwrap();
         assert_eq!(b.format_utc_hour(), "2026-11-23T14Z");
-        assert_eq!(b.idempotency_key(&stream), "host-usage/kern/2026-11-23T14Z");
+        assert_eq!(
+            b.idempotency_key("fac-a", &stream),
+            "host-usage.fac-a.kern.2026-11-23T14Z"
+        );
         assert_eq!(UtcHourBucket::parse_utc_hour("2026-11-23T14Z").unwrap(), b);
 
         // Leap year 2024 Feb 29 allowed; non-leap 2026 Feb 29 and 2100 Feb 29 rejected.
@@ -723,6 +747,7 @@ mod tests {
         let s = StreamName::parse("alpha").unwrap();
 
         let o1 = buf.upsert(
+            "fac-a",
             PendingBucketKey::new(b2, s.clone()),
             PendingPayload::AwaitingMetrics {
                 target: sample_target("alpha"),
@@ -732,6 +757,7 @@ mod tests {
         assert!(o1.evicted.is_none());
 
         let o2 = buf.upsert(
+            "fac-a",
             PendingBucketKey::new(b3, s.clone()),
             PendingPayload::AwaitingMetrics {
                 target: sample_target("alpha"),
@@ -742,6 +768,7 @@ mod tests {
 
         // Inserting an older bucket into a full buffer drops the incoming older bucket.
         let o_old = buf.upsert(
+            "fac-a",
             PendingBucketKey::new(b1, s.clone()),
             PendingPayload::AwaitingMetrics {
                 target: sample_target("alpha"),
@@ -755,6 +782,7 @@ mod tests {
         // Inserting a newer bucket evicts the oldest buffered entry (b2).
         let b4 = UtcHourBucket::new(2026, 11, 23, 15).unwrap();
         let o_new = buf.upsert(
+            "fac-a",
             PendingBucketKey::new(b4, s.clone()),
             PendingPayload::AwaitingMetrics {
                 target: sample_target("alpha"),
@@ -768,16 +796,23 @@ mod tests {
     }
 
     #[test]
-    fn parse_idempotency_key_rejects_random_uuids_and_extra_segments() {
-        let (stream, bucket) = parse_idempotency_key("host-usage/kern/2026-11-23T14Z").unwrap();
+    fn parse_idempotency_key_rejects_random_uuids_slashes_and_extra_segments() {
+        let (factory, stream, bucket) =
+            parse_idempotency_key("host-usage.fac-a.kern.2026-11-23T14Z").unwrap();
+        assert_eq!(factory, "fac-a");
         assert_eq!(stream.as_str(), "kern");
         assert_eq!(bucket.format_utc_hour(), "2026-11-23T14Z");
 
+        // Legacy slash-separated keys are rejected because nexus_v2 requires a single segment.
+        assert!(parse_idempotency_key("host-usage/fac-a/kern/2026-11-23T14Z").is_err());
+        assert!(parse_idempotency_key("host-usage.kern.2026-11-23T14Z").is_err());
         assert!(
-            parse_idempotency_key("host-usage/kern/550e8400-e29b-41d4-a716-446655440000").is_err()
+            parse_idempotency_key("host-usage.fac-a.kern.550e8400-e29b-41d4-a716-446655440000")
+                .is_err()
         );
-        assert!(parse_idempotency_key("host-usage/kern/2026-11-23T14Z/extra").is_err());
-        assert!(parse_idempotency_key("other/kern/2026-11-23T14Z").is_err());
-        assert!(parse_idempotency_key("host-usage/INVALID/2026-11-23T14Z").is_err());
+        assert!(parse_idempotency_key("host-usage.fac-a.kern.2026-11-23T14Z.extra").is_err());
+        assert!(parse_idempotency_key("other.fac-a.kern.2026-11-23T14Z").is_err());
+        assert!(parse_idempotency_key("host-usage.INVALID.kern.2026-11-23T14Z").is_err());
+        assert!(parse_idempotency_key("host-usage.fac-a.INVALID.2026-11-23T14Z").is_err());
     }
 }

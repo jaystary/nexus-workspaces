@@ -21,6 +21,7 @@ pub mod error;
 pub mod gate;
 pub mod git;
 pub mod identity;
+pub mod kernel_transport;
 pub mod leader;
 pub mod lifecycle;
 pub mod logging;

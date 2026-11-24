@@ -5,9 +5,9 @@
 //!
 //! Connects Stream lifecycle transitions (`active <-> draining -> sleeping|detached`) to:
 //! - `K4` read-only PR activity gating ([`activity::evaluate_pr_quiesce_gate`]): verifies
-//!   `quiesced == true && runs == 0 && holds == 0 && timers == 0` via `stream-open` before any
-//!   `usesKernel: true` Stream sleeps or detaches (`B-05`, `W34`), failing closed on any open
-//!   work, unconfirmed quiesce, identity mismatch, or kernel outage.
+//!   `quiesced == true && runs.is_empty() && holds.is_empty() && timers.is_empty()` via
+//!   `stream-open` before any `usesKernel: true` Stream sleeps or detaches (`B-05`, `W34`), failing
+//!   closed on any open work, unconfirmed quiesce, malformed response, or kernel outage.
 //! - `K5` merge/lifecycle quiesce & resume reconciliation ([`reconciler::QuiesceReconciler`]):
 //!   repeatedly calls idempotent `stream-quiesce` on `draining` and `stream-resume` on `active`
 //!   with bounded exponential backoff until confirmed, holds quiesce while `sleeping`/`detached`,
@@ -23,18 +23,19 @@ use tokio::task::JoinHandle;
 use workspace_model::LOCAL_OPERATIONAL_TASK_LABEL;
 
 pub use activity::{
-    FINDING_DELETE_NOT_DETACHED, FINDING_FACTORY_CHANGE_FORBIDDEN, FINDING_IDENTITY_MISMATCH,
-    FINDING_INVALID_INPUT, FINDING_LIFECYCLE_TRANSITION_FORBIDDEN, FINDING_NOT_QUIESCED,
-    FINDING_OPEN_HOLDS, FINDING_OPEN_RUNS, FINDING_OPEN_TIMERS, FINDING_UNREACHABLE,
+    FINDING_DELETE_NOT_DETACHED, FINDING_FACTORY_CHANGE_FORBIDDEN, FINDING_INVALID_INPUT,
+    FINDING_LIFECYCLE_TRANSITION_FORBIDDEN, FINDING_NOT_QUIESCED, FINDING_OPEN_HOLDS,
+    FINDING_OPEN_RUNS, FINDING_OPEN_TIMERS, FINDING_UNREACHABLE,
     FINDING_USES_KERNEL_DISABLE_REQUIRES_STOPPED, FINDING_USES_KERNEL_ENABLE_DURING_DRAIN_EXIT,
     QuiesceGateReport, StreamOpenCheckRecord, evaluate_declaration_sets_quiesce_gate,
     evaluate_pr_quiesce_gate,
 };
 pub use client::{
     DEFAULT_KERNEL_TIMEOUT_SECS, HttpKernelQuiesceClient, KernelQuiesceClient,
-    MAX_KERNEL_HEADER_BYTES, MAX_KERNEL_RESPONSE_BYTES, MAX_KERNEL_TIMEOUT_SECS,
-    MIN_KERNEL_TIMEOUT_MS, QuiesceAck, QuiesceError, ROUTE_STREAM_OPEN, ROUTE_STREAM_QUIESCE,
-    ROUTE_STREAM_RESUME, StreamIdentityRequest, StreamOpenStatus, validate_factory_and_stream,
+    MAX_KERNEL_RESPONSE_BYTES, MAX_KERNEL_TIMEOUT_SECS, MIN_KERNEL_TIMEOUT_MS, OpenHoldRef,
+    OpenTimerRef, QuiesceAck, QuiesceError, ROUTE_NAME_STREAM_OPEN, ROUTE_NAME_STREAM_QUIESCE,
+    ROUTE_NAME_STREAM_RESUME, ROUTE_STREAM_OPEN, ROUTE_STREAM_QUIESCE, ROUTE_STREAM_RESUME,
+    StreamIdentityRequest, StreamOpenStatus, StreamQuiesceRequest, validate_factory_and_stream,
     validate_factory_name,
 };
 pub use reconciler::{
@@ -54,8 +55,7 @@ pub fn spawn_kube_quiesce_reconciler(
     config: QuiesceConfig,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Result<JoinHandle<()>, QuiesceError> {
-    let kernel_client =
-        HttpKernelQuiesceClient::new(config.kernel_base_url(), config.request_timeout())?;
+    let kernel_client = HttpKernelQuiesceClient::from_transport_config(config.kernel_transport())?;
     let source = KubeQuiesceStreamSource::new(client, config.clone());
 
     tracing::info!(

@@ -57,10 +57,10 @@ use workspace_model::validate::{
 
 use crate::check::{CheckReport, CheckStatus, MAX_DECLARATION_FILE_BYTES};
 use crate::gate::client::{
-    CodeGateRequest, CodeGateResponse, DEFAULT_KERNEL_GATE_TIMEOUT, KernelGateClient,
-    KernelGateError, MtlsHttpKernelGateClient,
+    CellKeyList, CodeChangeBody, CodeGateRequest, CodeGateResponse, DEFAULT_KERNEL_GATE_TIMEOUT,
+    KernelGateClient, KernelGateError, MtlsHttpKernelGateClient,
 };
-use crate::gate::mtls::{MtlsError, ReloadingSpiffeClientConfig, SpiffeMtlsConfig};
+use crate::gate::mtls::MtlsError;
 use crate::git::adapter::{
     CommitStatusState, CommitStatusWrite, DeclarationTreeSnapshot, FileTokenProvider, GitAdapter,
     GitError, GitSha, StatusContext, TreeEntryContent, TreeEntryKind, TreeFileEntry,
@@ -73,6 +73,7 @@ use crate::git::webhook::{
     StaticWebhookSecretSource, WebhookDispatchOutcome, WebhookHandler, WebhookSecretSet,
     WebhookSecretSource, WebhookServer, WebhookServerConfig, WebhookTrigger,
 };
+use crate::kernel_transport::{KernelTransportConfig, KernelTransportError, MAX_CANONICAL_INT};
 use crate::lifecycle::{
     DetachedPruneInspector, DetachedPruneReporter, KubeDetachedPruneInspector,
     KubeLifecycleStreamDiscovery, LifecycleConfig, LifecycleStreamDiscovery,
@@ -264,9 +265,9 @@ where
         Ok(Self { factory, client })
     }
 
-    /// Queries K4 `stream-open` for every Stream in `streams`, returning `Ok(true)` iff every
-    /// response echoes the exact `(factory, stream)` identity AND confirms `quiesced == true`,
-    /// `runs == 0`, `holds == 0`, and `timers == 0`.
+    /// Queries K4 `POST /v1/stream-open` for every Stream in `streams`, returning `Ok(true)` iff
+    /// every response validates cleanly and confirms `quiesced == true` with empty `runs`,
+    /// `holds`, and `timers` lists (`nexus_v2#139` `N51c`).
     ///
     /// Makes zero kernel calls when `streams` is empty (e.g., `usesKernel: false` Streams).
     pub async fn verify_streams_quiesced(&self, streams: &[StreamName]) -> Result<bool, String> {
@@ -277,10 +278,7 @@ where
                 .await
             {
                 Ok(status) => {
-                    if status.factory != self.factory || status.stream != stream.as_str() {
-                        return Ok(false);
-                    }
-                    if !status.is_drained_and_quiesced() {
+                    if status.validate().is_err() || !status.is_drained_and_quiesced() {
                         return Ok(false);
                     }
                 }
@@ -774,8 +772,11 @@ where
         };
 
         // 5. Run deterministic WS4b declaration validation over authoritative base & head trees.
-        let (check_report, transition_reqs) =
-            validate_declaration_trees(&base_tree, &head_tree, &self.validation_options);
+        let (check_report, transition_reqs, gate_ctx) = validate_declaration_trees_with_context(
+            &base_tree,
+            &head_tree,
+            &self.validation_options,
+        );
         let check_passed = check_report.is_ok();
 
         // Standalone branch: zero kernel calls; fails closed if declarations require a kernel,
@@ -1111,31 +1112,51 @@ where
                     None,
                     None,
                 )
-            } else {
-                let request = CodeGateRequest::new(
-                    meta.repository.clone(),
+            } else if let Some(ctx) = gate_ctx {
+                let eval_time_ms =
+                    u64::try_from(k8s_openapi::jiff::Timestamp::now().as_millisecond())
+                        .unwrap_or(0)
+                        .min(MAX_CANONICAL_INT);
+                match CodeChangeBody::from_declaration_repo(
+                    &meta.repository,
                     meta.pr_number,
                     meta.base_sha.as_str(),
                     meta.head_sha.as_str(),
-                    check_passed,
-                    detached_prune_ready,
-                    quiesce_ready,
-                );
-                match kernel.evaluate_code_gate(&request).await {
-                    Ok(resp) => {
-                        let is_open = check_passed && pre_gate_ok && resp.open;
-                        if is_open {
-                            let desc = format!(
-                                "Gate open (decision {}, risk class {})",
-                                resp.decision_id, resp.risk_class
-                            );
-                            (true, CommitStatusState::Success, desc, Some(resp), None)
-                        } else {
-                            let desc = format!(
-                                "Gate closed: {} (decision {}, risk class {})",
-                                resp.reason_code, resp.decision_id, resp.risk_class
-                            );
-                            (false, CommitStatusState::Failure, desc, Some(resp), None)
+                ) {
+                    Ok(body) => {
+                        let request = CodeGateRequest::new(
+                            ctx.factory,
+                            ctx.stream,
+                            ctx.task,
+                            ctx.objects,
+                            body,
+                            eval_time_ms,
+                        );
+                        match kernel.evaluate_code_gate(&request).await {
+                            Ok(resp) => {
+                                let is_open = check_passed && pre_gate_ok && resp.open;
+                                if is_open {
+                                    let desc = format!(
+                                        "Gate open (decision {}, risk class {})",
+                                        resp.decision_id(),
+                                        resp.risk_class()
+                                    );
+                                    (true, CommitStatusState::Success, desc, Some(resp), None)
+                                } else {
+                                    let desc = format!(
+                                        "Gate closed: {} (decision {}, risk class {})",
+                                        resp.reason_code(),
+                                        resp.decision_id(),
+                                        resp.risk_class()
+                                    );
+                                    (false, CommitStatusState::Failure, desc, Some(resp), None)
+                                }
+                            }
+                            Err(err) => {
+                                let code = err.code();
+                                let desc = format!("Gate unavailable (fail closed): {code}");
+                                (false, CommitStatusState::Error, desc, None, Some(code))
+                            }
                         }
                     }
                     Err(err) => {
@@ -1144,6 +1165,14 @@ where
                         (false, CommitStatusState::Error, desc, None, Some(code))
                     }
                 }
+            } else {
+                (
+                    false,
+                    CommitStatusState::Error,
+                    "Gate unavailable (fail closed): missing installation metadata".to_owned(),
+                    None,
+                    Some("gate-missing-installation-context"),
+                )
             };
 
         // 9. Before publishing `success`, re-verify PR `base_sha` and `head_sha` have not moved
@@ -1194,16 +1223,13 @@ where
             });
         }
 
-        let decision_id_str = decision
-            .as_ref()
-            .map(|d| d.decision_id.as_str())
-            .unwrap_or("");
+        let decision_id_str = decision.as_ref().map(|d| d.decision_id()).unwrap_or("");
         let reason_code_str = if !gate_open && gate_status == CommitStatusState::Pending {
             "pr_changed_during_evaluation"
         } else {
             decision
                 .as_ref()
-                .map(|d| d.reason_code.as_str())
+                .map(|d| d.reason_code())
                 .or(kernel_error_code)
                 .unwrap_or(if check_passed {
                     "pre_gate_blocked"
@@ -1306,6 +1332,16 @@ where
     }
 }
 
+/// Deterministic `POST /v1/gate` context extracted from authoritative `base` and `head`
+/// declaration trees (`factory`, `stream`, `task`, and changed declaration `objects`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GateChangeContext {
+    factory: String,
+    stream: String,
+    task: String,
+    objects: Vec<String>,
+}
+
 /// Validates authoritative `base` and `head` [`DeclarationTreeSnapshot`] trees using the exact
 /// `WS4b` strict-YAML, schema, and cross-file validation rules (`workspace_model::validate`),
 /// returning both the deterministic [`CheckReport`] and any live pre-gate transition requirements.
@@ -1315,6 +1351,19 @@ pub fn validate_declaration_trees(
     head: &DeclarationTreeSnapshot,
     opts: &ValidationOptions,
 ) -> (CheckReport, PreGateTransitionRequirements) {
+    let (report, reqs, _) = validate_declaration_trees_with_context(base, head, opts);
+    (report, reqs)
+}
+
+fn validate_declaration_trees_with_context(
+    base: &DeclarationTreeSnapshot,
+    head: &DeclarationTreeSnapshot,
+    opts: &ValidationOptions,
+) -> (
+    CheckReport,
+    PreGateTransitionRequirements,
+    Option<GateChangeContext>,
+) {
     let mut findings = Vec::new();
     let (base_set, base_files_checked) = load_snapshot_tree(base, TreeSide::Base, &mut findings);
     let (head_set, head_files_checked) = load_snapshot_tree(head, TreeSide::Head, &mut findings);
@@ -1324,6 +1373,7 @@ pub fn validate_declaration_trees(
     sort_findings(&mut findings);
 
     let transition_reqs = compute_transition_requirements(&base_set, &head_set);
+    let gate_ctx = compute_gate_change_context(base, head, &base_set, &head_set);
     let status = if findings.is_empty() {
         CheckStatus::Ok
     } else {
@@ -1336,7 +1386,89 @@ pub fn validate_declaration_trees(
         head_files_checked,
         findings,
     };
-    (report, transition_reqs)
+    (report, transition_reqs, gate_ctx)
+}
+
+fn compute_gate_change_context(
+    base_tree: &DeclarationTreeSnapshot,
+    head_tree: &DeclarationTreeSnapshot,
+    base_set: &DeclarationSet,
+    head_set: &DeclarationSet,
+) -> Option<GateChangeContext> {
+    let inst = head_set
+        .installation
+        .as_ref()
+        .or(base_set.installation.as_ref())?;
+    let factory = inst.doc.installation.factory.clone();
+    let installation_name = inst.doc.installation.name.clone();
+    let objects = compute_changed_declaration_paths(base_tree, head_tree);
+
+    let single_stream = if objects.len() == 1 {
+        objects[0]
+            .strip_prefix("streams/")
+            .and_then(|rest| rest.strip_suffix(".yaml"))
+            .and_then(|stem| StreamName::parse(stem).ok())
+    } else {
+        None
+    };
+
+    let (stream, task) = match single_stream {
+        Some(s) => {
+            let standing = s.standing_task();
+            (s.as_str().to_owned(), standing)
+        }
+        None => (installation_name, LOCAL_OPERATIONAL_TASK_LABEL.to_owned()),
+    };
+
+    Some(GateChangeContext {
+        factory,
+        stream,
+        task,
+        objects,
+    })
+}
+
+fn snapshot_file_map(
+    tree: &DeclarationTreeSnapshot,
+) -> BTreeMap<String, (&TreeEntryKind, &TreeEntryContent)> {
+    let mut map = BTreeMap::new();
+    for entry in &tree.root_entries {
+        if entry.name == "streams" && entry.kind == TreeEntryKind::Directory {
+            continue;
+        }
+        map.insert(entry.name.clone(), (&entry.kind, &entry.content));
+    }
+    for entry in &tree.streams_entries {
+        map.insert(
+            format!("streams/{}", entry.name),
+            (&entry.kind, &entry.content),
+        );
+    }
+    map
+}
+
+fn compute_changed_declaration_paths(
+    base_tree: &DeclarationTreeSnapshot,
+    head_tree: &DeclarationTreeSnapshot,
+) -> Vec<String> {
+    let base_map = snapshot_file_map(base_tree);
+    let head_map = snapshot_file_map(head_tree);
+
+    let mut all_paths = BTreeSet::new();
+    for k in base_map.keys() {
+        all_paths.insert(k.clone());
+    }
+    for k in head_map.keys() {
+        all_paths.insert(k.clone());
+    }
+
+    let mut changed = Vec::new();
+    for path in all_paths {
+        if base_map.get(&path) != head_map.get(&path) {
+            changed.push(path);
+        }
+    }
+    changed
 }
 
 fn load_snapshot_tree(
@@ -1746,14 +1878,19 @@ pub enum GitTokenSourceConfig {
     ProjectedJwtFile(PathBuf),
 }
 
-/// Optional kernel Gate (`POST /v1/gate`) SPIFFE mTLS endpoint settings.
+/// Optional kernel Gate (`POST /v1/gate`) transport and mandatory Cell `KeyList` settings.
+///
+/// Uses the shared [`KernelTransportConfig`] (`SpiffeMtls` primary over TLS 1.3; explicit opt-in
+/// loopback `BearerHttp` pre-`N51a`, strictly enforcing client-cert XOR Bearer exclusivity `K2`).
+/// Whenever kernel Gate is enabled, `kernel_key_list_file` is mandatory so every `200` receipt
+/// has its Ed25519 signature strictly verified and its `key` bound to the canonical request key.
 ///
 /// Omitted (`None`) in standalone installations where `installation.core` is absent and all
 /// Streams declare `usesKernel: false`.
 #[derive(Clone)]
 pub struct KernelGateEndpointConfig {
-    pub kernel_base_url: String,
-    pub spiffe_mtls: SpiffeMtlsConfig,
+    pub kernel_transport: KernelTransportConfig,
+    pub kernel_key_list_file: PathBuf,
 }
 
 /// Optional runtime configuration for wiring the `WS8a` Git webhook listener and PR Gate pipeline
@@ -1766,7 +1903,7 @@ pub struct GitGateRuntimeConfig {
     pub token_source: GitTokenSourceConfig,
     /// `None` runs the Git webhook pipeline in standalone mode (`WS4b` + `WS7` checks posting
     /// `<statusContext>/check`, zero kernel calls); `Some` enables full kernel `POST /v1/gate`
-    /// over SPIFFE mTLS.
+    /// over the shared kernel transport (`SpiffeMtls` primary).
     pub kernel_gate: Option<KernelGateEndpointConfig>,
     pub validation_options: ValidationOptions,
 }
@@ -1936,61 +2073,67 @@ impl GitGateRuntimeConfig {
         };
 
         let raw_kernel_url = non_empty("WORKSPACE_CONTROLLER_KERNEL_API_URL");
+        let raw_auth_mode = non_empty("WORKSPACE_CONTROLLER_KERNEL_AUTH_MODE");
         let raw_svid_cert = non_empty("WORKSPACE_CONTROLLER_SPIFFE_SVID_CERT_FILE");
         let raw_svid_key = non_empty("WORKSPACE_CONTROLLER_SPIFFE_SVID_KEY_FILE");
         let raw_trust_bundle = non_empty("WORKSPACE_CONTROLLER_SPIFFE_TRUST_BUNDLE_FILE");
         let raw_controller_spiffe = non_empty("WORKSPACE_CONTROLLER_SPIFFE_CONTROLLER_ID");
         let raw_kernel_spiffe = non_empty("WORKSPACE_CONTROLLER_SPIFFE_KERNEL_ID");
+        let raw_bearer_file = non_empty("WORKSPACE_CONTROLLER_KERNEL_BEARER_TOKEN_FILE");
+        let raw_ca_bundle = non_empty("WORKSPACE_CONTROLLER_KERNEL_CA_BUNDLE_FILE");
+        let raw_caller_subject = non_empty("WORKSPACE_CONTROLLER_KERNEL_CALLER_SUBJECT");
+        let raw_key_list_file = non_empty("WORKSPACE_CONTROLLER_KERNEL_KEY_LIST_FILE");
 
         let any_kernel_field = raw_kernel_url.is_some()
+            || raw_auth_mode.is_some()
             || raw_svid_cert.is_some()
             || raw_svid_key.is_some()
             || raw_trust_bundle.is_some()
             || raw_controller_spiffe.is_some()
-            || raw_kernel_spiffe.is_some();
+            || raw_kernel_spiffe.is_some()
+            || raw_bearer_file.is_some()
+            || raw_ca_bundle.is_some()
+            || raw_caller_subject.is_some()
+            || raw_key_list_file.is_some();
 
         let kernel_gate = if any_kernel_field {
             let kernel_base_url = raw_kernel_url.ok_or(PipelineError::InvalidConfig {
                 field: "kernelApiUrl",
-                reason: "must be configured as https:// URL when kernel Gate SPIFFE settings are present",
+                reason: "must be configured when kernel Gate settings are present",
             })?;
-            let svid_cert = PathBuf::from(raw_svid_cert.ok_or(PipelineError::InvalidConfig {
-                field: "spiffeSvidCertFile",
-                reason: "must be configured when kernel Gate is enabled",
-            })?);
-            let svid_key = PathBuf::from(raw_svid_key.ok_or(PipelineError::InvalidConfig {
-                field: "spiffeSvidKeyFile",
-                reason: "must be configured when kernel Gate is enabled",
-            })?);
-            let trust_bundle =
-                PathBuf::from(raw_trust_bundle.ok_or(PipelineError::InvalidConfig {
-                    field: "spiffeTrustBundleFile",
-                    reason: "must be configured when kernel Gate is enabled",
-                })?);
-            let controller_spiffe_id =
-                raw_controller_spiffe.ok_or(PipelineError::InvalidConfig {
-                    field: "controllerSpiffeId",
-                    reason: "must be configured via core.controllerSpiffeId (W7)",
-                })?;
-            let kernel_spiffe_id = raw_kernel_spiffe.ok_or(PipelineError::InvalidConfig {
-                field: "kernelSpiffeId",
-                reason: "must be configured via core.kernelSpiffeId (W7)",
-            })?;
-
-            let spiffe_mtls = SpiffeMtlsConfig::new(
-                svid_cert,
-                svid_key,
-                trust_bundle,
-                controller_spiffe_id,
-                kernel_spiffe_id,
+            let kernel_key_list_file = PathBuf::from(raw_key_list_file.ok_or(
+                PipelineError::InvalidConfig {
+                    field: "kernelKeyListFile",
+                    reason: "WORKSPACE_CONTROLLER_KERNEL_KEY_LIST_FILE is mandatory whenever kernel Gate is enabled",
+                },
+            )?);
+            let kernel_transport = KernelTransportConfig::from_env_exclusive(
+                &kernel_base_url,
+                DEFAULT_KERNEL_GATE_TIMEOUT,
+                &env_lookup,
             )
-            .map_err(|_| PipelineError::InvalidConfig {
-                field: "spiffeIds",
-                reason: "controllerSpiffeId and kernelSpiffeId must be valid spiffe:// URIs",
+            .map_err(|err| match err {
+                KernelTransportError::AuthModeConflict => PipelineError::InvalidConfig {
+                    field: "kernelAuth",
+                    reason: "cannot combine SPIFFE mTLS with Bearer token or CA bundle settings (K2 XOR)",
+                },
+                KernelTransportError::InvalidConfig { field, reason } => {
+                    PipelineError::InvalidConfig { field, reason }
+                }
+                _ => PipelineError::InvalidConfig {
+                    field: "kernelApiUrl",
+                    reason: "invalid kernel Gate transport configuration",
+                },
             })?;
+            if kernel_transport.caller_subject().is_none() {
+                return Err(PipelineError::InvalidConfig {
+                    field: "callerSubject",
+                    reason: "WORKSPACE_CONTROLLER_KERNEL_CALLER_SUBJECT is required in bearer-loopback mode to bind Gate receipts",
+                });
+            }
             Some(KernelGateEndpointConfig {
-                kernel_base_url,
-                spiffe_mtls,
+                kernel_transport,
+                kernel_key_list_file,
             })
         } else {
             None
@@ -2022,8 +2165,9 @@ impl GitGateRuntimeConfig {
 
 /// Spawns the production `WS8a` Git webhook server wired to [`ForgejoGitAdapter`], optional
 /// [`MtlsHttpKernelGateClient`] (lazy-loading + hot-reloading SPIFFE X.509 mTLS from CSI disk
-/// mounts, omitted in standalone mode), and composite [`LivePreGateHook`] uniting `WS7` detached
-/// prune verification and `WS8b` K4 `stream-open` quiesce verification.
+/// mounts or explicit loopback `BearerHttp` via [`KernelTransportConfig`] with mandatory Cell
+/// `KeyList` verification; omitted in standalone mode), and composite [`LivePreGateHook`] uniting
+/// `WS7` detached prune verification and `WS8b` K4 `stream-open` quiesce verification.
 pub async fn start_git_gate_webhook_server(
     config: GitGateRuntimeConfig,
     kube_prune_context: Option<(kube::Client, LifecycleConfig)>,
@@ -2032,20 +2176,23 @@ pub async fn start_git_gate_webhook_server(
 ) -> Result<WebhookServer, PipelineError> {
     let kernel_client = match config.kernel_gate {
         Some(kernel_cfg) => {
-            // Lazy reload avoids startup crash-loops if the SPIRE CSI mount finishes shortly after
-            // container start, while still failing closed on every request until valid SVID + trust
-            // bundle exist.
-            let mtls = Arc::new(ReloadingSpiffeClientConfig::new_lazy(
-                kernel_cfg.spiffe_mtls,
-            ));
-            let client = MtlsHttpKernelGateClient::new(
-                &kernel_cfg.kernel_base_url,
-                mtls,
-                DEFAULT_KERNEL_GATE_TIMEOUT,
+            let key_list =
+                CellKeyList::from_file(&kernel_cfg.kernel_key_list_file).map_err(|_| {
+                    PipelineError::InvalidConfig {
+                        field: "kernelKeyListFile",
+                        reason: "failed to load or validate mandatory Cell KeyList JSON file",
+                    }
+                })?;
+            // Lazy SVID reload inside HttpKernelTransport avoids startup crash-loops if the SPIRE
+            // CSI mount finishes shortly after container start, while failing closed on every call
+            // until valid SVID + trust bundle exist.
+            let client = MtlsHttpKernelGateClient::from_transport_config(
+                &kernel_cfg.kernel_transport,
+                Arc::new(key_list),
             )
             .map_err(|_| PipelineError::InvalidConfig {
                 field: "kernelApiUrl",
-                reason: "must be a valid https:// URL without credentials",
+                reason: "invalid kernel Gate transport configuration",
             })?;
             Some(client)
         }
@@ -2133,12 +2280,11 @@ where
     });
     let quiesce_verifier = match quiesce_context {
         Some(q_cfg) => {
-            let q_client =
-                HttpKernelQuiesceClient::new(q_cfg.kernel_base_url(), q_cfg.request_timeout())
-                    .map_err(|_| PipelineError::InvalidConfig {
-                        field: "quiesceKernelUrl",
-                        reason: "invalid kernel base URL for K4 stream-open pre-gate verifier",
-                    })?;
+            let q_client = HttpKernelQuiesceClient::from_transport_config(q_cfg.kernel_transport())
+                .map_err(|_| PipelineError::InvalidConfig {
+                    field: "quiesceKernelUrl",
+                    reason: "invalid kernel transport config for K4 stream-open pre-gate verifier",
+                })?;
             let verifier = QuiescePreGateVerifier::new(q_cfg.factory_name().as_str(), q_client)
                 .map_err(|_| PipelineError::InvalidConfig {
                     field: "factory",

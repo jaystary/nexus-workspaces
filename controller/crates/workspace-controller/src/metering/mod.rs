@@ -3,13 +3,14 @@
 //!
 //! Feature: WS8c
 //!
-//! Built against the pinned `nexus_v2` PR `#143` baseline (`K3` / `N51b` `#138`, `K7` `#126`).
+//! Built against the pinned `nexus_v2` commit in `fixtures/kernel-contract/kernel-pin.json`
+//! and the decided `#138` (`POST /v1/usage-append`) and `#137` (SPIFFE mTLS) wire contracts.
 //! Measures every non-deleted Stream (`usesKernel: true` and `false`, across `active`, `draining`,
-//! `sleeping`, and `detached` states), excludes verified active application-Task workload pods only
-//! for `usesKernel: true` Streams after consulting K3 `stream-tasks`, aggregates strictly integer
-//! quantities mapped purely from `installation.core.usageKinds` (`W7`) with zero prices (`W21`),
-//! and replays buffered UTC-hour buckets under deterministic key `host-usage/<stream>/<YYYY-MM-DDTHH>Z`
-//! across transient outages (`§10.2`).
+//! `sleeping`, and `detached` states), books host pod/PVC/node usage kinds under standing Task
+//! `betrieb/<stream>` (with optional application-Task exclusion hook when enabled), aggregates
+//! strictly integer quantities mapped purely from `installation.core.usageKinds` (`W7`) with zero
+//! prices (`W21`), and replays buffered UTC-hour buckets under deterministic key
+//! `host-usage.<factory>.<stream>.<YYYY-MM-DDTHH>Z` across transient outages (`§10.2`).
 
 pub mod buffer;
 pub mod client;
@@ -36,6 +37,7 @@ use workspace_model::error::ErrorClass;
 use workspace_model::quantities::{is_factory_name, is_usage_kind_name, is_usage_kind_unit};
 
 use crate::delivery::adapter::validate_dns_subdomain;
+use crate::kernel_transport::KernelTransportConfig;
 
 pub use buffer::{
     BufferInsertOutcome, DEFAULT_MAX_PENDING_BUCKETS, HOST_USAGE_KEY_PREFIX, MAX_BUCKET_YEAR,
@@ -45,8 +47,9 @@ pub use buffer::{
 };
 pub use client::{
     DEFAULT_METERING_HTTP_TIMEOUT_SECS, HttpKernelMeteringClient, KernelMeteringClient,
-    MAX_HTTP_RESPONSE_BYTES, MAX_METERING_HTTP_TIMEOUT_SECS, UsageAppendOutcome,
-    UsageAppendRequest, UsageEntry,
+    MAX_HTTP_RESPONSE_BYTES, MAX_KERNEL_METERING_RESPONSE_BYTES, MAX_METERING_HTTP_TIMEOUT_SECS,
+    ROUTE_NAME_USAGE_APPEND, UsageAppendOutcome, UsageAppendReceipt, UsageAppendRequest,
+    UsageEntry,
 };
 pub use metrics::{
     AggregatedUsage, HostClusterMetricsReader, KubeHostClusterMetricsReader, MetricsSource,
@@ -121,6 +124,15 @@ pub enum MeteringError {
         operation: &'static str,
         status_code: Option<u16>,
     },
+    /// Persistent HTTP 401/403 credential or authorization configuration refusal (any `401` code
+    /// other than transient `*-expired`/`*-early` rotation codes, or any `403` refusal such as
+    /// `usage-denied` / `stream-denied`). Keeps the completed UTC hour buffered while surfacing
+    /// an operator-visible metric and degrading `/readyz` until credentials/rights recover.
+    AuthConfigError {
+        operation: &'static str,
+        status_code: u16,
+        refused: String,
+    },
     KernelRejected {
         operation: &'static str,
         status_code: u16,
@@ -160,6 +172,7 @@ impl MeteringError {
             Self::MetricsUnavailable { .. } => "metering-metrics-unavailable",
             Self::MetricsInvalidResponse { .. } => "metering-metrics-invalid-response",
             Self::KernelUnavailable { .. } => "metering-kernel-unavailable",
+            Self::AuthConfigError { .. } => "metering-auth-config-error",
             Self::KernelRejected { .. } => "metering-kernel-rejected",
             Self::KernelInvalidResponse { .. } => "metering-kernel-invalid-response",
             Self::IdempotencyConflict { .. } => "metering-idempotency-conflict",
@@ -184,6 +197,7 @@ impl MeteringError {
             | Self::MissingStreamTasksVerification { .. }
             | Self::QuantityOverflow { .. }
             | Self::MetricsInvalidResponse { .. }
+            | Self::AuthConfigError { .. }
             | Self::KernelRejected { .. }
             | Self::KernelInvalidResponse { .. }
             | Self::IdempotencyConflict { .. }
@@ -242,6 +256,14 @@ impl fmt::Display for MeteringError {
                 operation,
                 status_code: None,
             } => write!(f, "kernel `{operation}` unavailable"),
+            Self::AuthConfigError {
+                operation,
+                status_code,
+                refused,
+            } => write!(
+                f,
+                "kernel `{operation}` authentication configuration error ({status_code} {refused})"
+            ),
             Self::KernelRejected {
                 operation,
                 status_code,
@@ -293,14 +315,13 @@ pub struct MeteringConfig {
     installation_name: DnsLabel,
     factory_name: DnsLabel,
     label_prefix: String,
-    kernel_url: String,
+    kernel_transport: KernelTransportConfig,
     metrics_query_url: String,
     usage_kinds: UsageKindsSpec,
     poll_interval: Duration,
     settle_delay: Duration,
     backfill_window_hours: u32,
     max_pending_buckets: usize,
-    http_timeout: Duration,
 }
 
 #[derive(Debug, Deserialize)]
@@ -321,13 +342,11 @@ struct RawUsageKindsJson {
 
 impl MeteringConfig {
     /// Constructs and validates a [`MeteringConfig`] enforcing `W7` universality, distinct
-    /// declared `usageKinds` names (`SPEC.md` §9), fail-fast endpoint transport checks, and
-    /// bounded intervals/buffers.
+    /// declared `usageKinds` names (`SPEC.md` §9), exclusive SPIFFE mTLS XOR Bearer kernel
+    /// transport validation (`K2`), and bounded intervals/buffers.
     ///
     /// Defaults `settle_delay` to [`DEFAULT_METERING_SETTLE_DELAY_SECS`] (120s *(Vorschlag)*);
     /// call [`Self::with_settle_delay`] to override.
-    ///
-    /// shortcut: allow https:// in MeteringConfig once nexus_v2 K7 SPIFFE mTLS / rustls connector replaces plaintext http1 adapter
     #[allow(
         clippy::too_many_arguments,
         reason = "explicit validated installation fields mirroring SPEC.md §4.2 without hidden defaults"
@@ -336,13 +355,12 @@ impl MeteringConfig {
         installation_name: DnsLabel,
         factory_name: DnsLabel,
         label_prefix: impl Into<String>,
-        kernel_url: impl Into<String>,
+        kernel_transport: KernelTransportConfig,
         metrics_query_url: impl Into<String>,
         usage_kinds: UsageKindsSpec,
         poll_interval: Duration,
         backfill_window_hours: u32,
         max_pending_buckets: usize,
-        http_timeout: Duration,
     ) -> Result<Self, MeteringError> {
         if factory_name.as_str().len() > MAX_FACTORY_NAME_LEN
             || !is_factory_name(factory_name.as_str())
@@ -359,11 +377,7 @@ impl MeteringConfig {
             reason,
         })?;
 
-        // Fail fast on unsupported schemes (such as `https://` before K7/rustls) or malformed URLs
-        // at config construction time so `serve.rs` surfaces startup errors instead of silently
-        // running without metering (`M1`).
-        let kernel_url = kernel_url.into();
-        let _ = client::http1::ParsedHttpEndpoint::parse_base_url(&kernel_url, "kernelUrl")?;
+        client::validate_http_timeout(kernel_transport.timeout)?;
 
         let metrics_query_url = metrics_query_url.into();
         let _ =
@@ -395,20 +409,17 @@ impl MeteringConfig {
             });
         }
 
-        client::validate_http_timeout(http_timeout)?;
-
         Ok(Self {
             installation_name,
             factory_name,
             label_prefix,
-            kernel_url,
+            kernel_transport,
             metrics_query_url,
             usage_kinds,
             poll_interval,
             settle_delay: Duration::from_secs(DEFAULT_METERING_SETTLE_DELAY_SECS),
             backfill_window_hours,
             max_pending_buckets,
-            http_timeout,
         })
     }
 
@@ -603,17 +614,23 @@ impl MeteringConfig {
             None => DEFAULT_METERING_HTTP_TIMEOUT_SECS,
         };
 
+        let kernel_transport = KernelTransportConfig::from_env_exclusive(
+            &kernel_url,
+            Duration::from_secs(timeout_secs),
+            &env_lookup,
+        )
+        .map_err(client::map_config_transport_err)?;
+
         let cfg = Self::new(
             installation_name,
             factory_name,
             label_prefix,
-            kernel_url,
+            kernel_transport,
             metrics_query_url,
             usage_kinds,
             Duration::from_secs(poll_secs),
             backfill_hours,
             max_pending,
-            Duration::from_secs(timeout_secs),
         )?
         .with_settle_delay(Duration::from_secs(settle_secs))?;
         Ok(Some(cfg))
@@ -635,8 +652,13 @@ impl MeteringConfig {
     }
 
     #[must_use]
+    pub const fn kernel_transport(&self) -> &KernelTransportConfig {
+        &self.kernel_transport
+    }
+
+    #[must_use]
     pub fn kernel_url(&self) -> &str {
-        &self.kernel_url
+        &self.kernel_transport.base_url
     }
 
     #[must_use]
@@ -671,7 +693,7 @@ impl MeteringConfig {
 
     #[must_use]
     pub const fn http_timeout(&self) -> Duration {
-        self.http_timeout
+        self.kernel_transport.timeout
     }
 
     #[must_use]
@@ -978,11 +1000,26 @@ pub fn spawn_kube_metering_reconciler(
     config: MeteringConfig,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Result<JoinHandle<()>, MeteringError> {
+    spawn_kube_metering_reconciler_with_probes(client, config, None, shutdown_rx)
+}
+
+/// Spawns the leader-scoped hourly host-usage metering reconciler loop wired to the controller's
+/// shared [`crate::probes::ProbeState`] so persistent HTTP `401` credential/configuration errors
+/// degrade `/readyz` and increment `/metrics` immediately while keeping buckets buffered.
+pub fn spawn_kube_metering_reconciler_with_probes(
+    client: kube::Client,
+    config: MeteringConfig,
+    probe_state: Option<crate::probes::ProbeState>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Result<JoinHandle<()>, MeteringError> {
     let discovery = KubeMeteringStreamDiscovery::new(client.clone(), config.clone());
     let cluster_reader = KubeHostClusterMetricsReader::new(client);
     let metrics = PrometheusKubeMetricsSource::from_config(&config, cluster_reader)?;
-    let kernel = HttpKernelMeteringClient::new(config.kernel_url(), config.http_timeout())?;
-    let reconciler = MeteringReconciler::new(config, discovery, metrics, kernel, SystemClock)?;
+    let kernel = HttpKernelMeteringClient::from_transport_config(config.kernel_transport())?;
+    let mut reconciler = MeteringReconciler::new(config, discovery, metrics, kernel, SystemClock)?;
+    if let Some(probes) = probe_state {
+        reconciler = reconciler.with_probe_state(probes);
+    }
     Ok(tokio::spawn(reconciler.run(shutdown_rx)))
 }
 
@@ -996,8 +1033,53 @@ mod tests {
         r#"{"cpu":{"name":"cpu_m_s","unit":"mcpu-s"},"memory":{"name":"mem_m_s","unit":"mib-s"},"storage":{"name":"vol_g_h","unit":"gib-h"},"ownNode":{"name":"node_s","unit":"node-s"}}"#.to_owned()
     }
 
+    fn sample_spiffe_env() -> BTreeMap<String, String> {
+        let mut env = BTreeMap::new();
+        env.insert(
+            "WORKSPACE_CONTROLLER_FACTORY_NAME".to_owned(),
+            "fac-a".to_owned(),
+        );
+        env.insert(
+            "WORKSPACE_CONTROLLER_LABEL_PREFIX".to_owned(),
+            "ws.example.org".to_owned(),
+        );
+        env.insert(
+            "WORKSPACE_CONTROLLER_KERNEL_URL".to_owned(),
+            "https://kernel.internal:8443".to_owned(),
+        );
+        env.insert(
+            "WORKSPACE_CONTROLLER_SPIFFE_SVID_CERT_FILE".to_owned(),
+            "svid.pem".to_owned(),
+        );
+        env.insert(
+            "WORKSPACE_CONTROLLER_SPIFFE_SVID_KEY_FILE".to_owned(),
+            "svid.key".to_owned(),
+        );
+        env.insert(
+            "WORKSPACE_CONTROLLER_SPIFFE_TRUST_BUNDLE_FILE".to_owned(),
+            "bundle.pem".to_owned(),
+        );
+        env.insert(
+            "WORKSPACE_CONTROLLER_SPIFFE_CONTROLLER_ID".to_owned(),
+            "spiffe://trust.example.org/workspace-controller".to_owned(),
+        );
+        env.insert(
+            "WORKSPACE_CONTROLLER_SPIFFE_KERNEL_ID".to_owned(),
+            "spiffe://trust.example.org/core/kernel".to_owned(),
+        );
+        env.insert(
+            "WORKSPACE_CONTROLLER_METRICS_QUERY_URL".to_owned(),
+            "http://127.0.0.1:9090/api/v1/query".to_owned(),
+        );
+        env.insert(
+            "WORKSPACE_CONTROLLER_USAGE_KINDS_JSON".to_owned(),
+            sample_usage_kinds_json(),
+        );
+        env
+    }
+
     #[test]
-    fn metering_config_env_loader_is_opt_in_and_fails_fast_on_https_partial_or_duplicate_kinds() {
+    fn metering_config_env_loader_supports_spiffe_mtls_and_fails_fast_on_conflict_or_bad_kinds() {
         let ctrl = ControllerConfig::from_yaml_and_env(
             Some("namespace: ctrl-ns\nholderIdentity: ctrl-0\ninstallationName: inst-a\n"),
             |_| None,
@@ -1011,32 +1093,13 @@ mod tests {
                 .is_none()
         );
 
-        // Complete valid config loads cleanly.
-        let mut env = BTreeMap::new();
-        env.insert(
-            "WORKSPACE_CONTROLLER_FACTORY_NAME".to_owned(),
-            "fac-a".to_owned(),
-        );
-        env.insert(
-            "WORKSPACE_CONTROLLER_LABEL_PREFIX".to_owned(),
-            "ws.example.org".to_owned(),
-        );
-        env.insert(
-            "WORKSPACE_CONTROLLER_KERNEL_URL".to_owned(),
-            "http://127.0.0.1:8443".to_owned(),
-        );
-        env.insert(
-            "WORKSPACE_CONTROLLER_METRICS_QUERY_URL".to_owned(),
-            "http://127.0.0.1:9090/api/v1/query".to_owned(),
-        );
-        env.insert(
-            "WORKSPACE_CONTROLLER_USAGE_KINDS_JSON".to_owned(),
-            sample_usage_kinds_json(),
-        );
+        // Complete valid SPIFFE mTLS config loads cleanly (`https://` now supported via K2).
+        let env = sample_spiffe_env();
         let cfg = MeteringConfig::from_controller_config_and_env(&ctrl, |k| env.get(k).cloned())
             .unwrap()
             .unwrap();
         assert_eq!(cfg.factory_name().as_str(), "fac-a");
+        assert_eq!(cfg.kernel_url(), "https://kernel.internal:8443");
         assert_eq!(cfg.usage_kinds().cpu.name, "cpu_m_s");
         assert_eq!(cfg.backfill_window_hours(), DEFAULT_BACKFILL_WINDOW_HOURS);
         assert_eq!(
@@ -1044,16 +1107,27 @@ mod tests {
             Duration::from_secs(DEFAULT_METERING_SETTLE_DELAY_SECS)
         );
 
-        // Fail fast on https:// before leader spawn (`M1`).
-        let mut https_env = env.clone();
-        https_env.insert(
-            "WORKSPACE_CONTROLLER_KERNEL_URL".to_owned(),
-            "https://kernel.internal:8443".to_owned(),
+        // Mixing SPIFFE mTLS and Bearer token fails closed (`K2` XOR).
+        let mut mixed_env = env.clone();
+        mixed_env.insert(
+            "WORKSPACE_CONTROLLER_KERNEL_BEARER_TOKEN_FILE".to_owned(),
+            "token.jwt".to_owned(),
+        );
+        assert!(
+            MeteringConfig::from_controller_config_and_env(&ctrl, |k| mixed_env.get(k).cloned())
+                .is_err()
+        );
+
+        // Fail fast on https:// Prometheus endpoint before leader spawn (`M1`).
+        let mut https_prom = env.clone();
+        https_prom.insert(
+            "WORKSPACE_CONTROLLER_METRICS_QUERY_URL".to_owned(),
+            "https://prom.internal:9090/api/v1/query".to_owned(),
         );
         assert!(matches!(
-            MeteringConfig::from_controller_config_and_env(&ctrl, |k| https_env.get(k).cloned()),
+            MeteringConfig::from_controller_config_and_env(&ctrl, |k| https_prom.get(k).cloned()),
             Err(MeteringError::UnsupportedTransport {
-                field: "kernelUrl",
+                field: "metricsQuery",
                 scheme: "https",
                 ..
             })
@@ -1086,27 +1160,7 @@ mod tests {
             |_| None,
         )
         .unwrap();
-        let mut env = BTreeMap::new();
-        env.insert(
-            "WORKSPACE_CONTROLLER_FACTORY_NAME".to_owned(),
-            "fac-a".to_owned(),
-        );
-        env.insert(
-            "WORKSPACE_CONTROLLER_LABEL_PREFIX".to_owned(),
-            "ws.example.org".to_owned(),
-        );
-        env.insert(
-            "WORKSPACE_CONTROLLER_KERNEL_URL".to_owned(),
-            "http://127.0.0.1:8443".to_owned(),
-        );
-        env.insert(
-            "WORKSPACE_CONTROLLER_METRICS_QUERY_URL".to_owned(),
-            "http://127.0.0.1:9090/api/v1/query".to_owned(),
-        );
-        env.insert(
-            "WORKSPACE_CONTROLLER_USAGE_KINDS_JSON".to_owned(),
-            sample_usage_kinds_json(),
-        );
+        let env = sample_spiffe_env();
         let cfg = MeteringConfig::from_controller_config_and_env(&ctrl, |k| env.get(k).cloned())
             .unwrap()
             .unwrap();

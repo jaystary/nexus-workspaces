@@ -21,7 +21,7 @@ pub struct K4GateDecision {
 }
 
 /// Pure `K4` PR quiesce gate classifier over `(base_lc, head_lc, base_uses_kernel,
-/// head_uses_kernel, deleted, kernel_reachable, identity_matches, drained_and_quiesced)`.
+/// head_uses_kernel, deleted, kernel_reachable, response_valid, drained_and_quiesced)`.
 ///
 /// Verified symbolically by Kani and bisimulated exhaustively cell-by-cell against production
 /// `evaluate_pr_quiesce_gate` in `tests/safety_invariants.rs`.
@@ -37,7 +37,7 @@ pub const fn classify_k4_pr_gate(
     head_uses_kernel: bool,
     deleted: bool,
     kernel_reachable: bool,
-    identity_matches: bool,
+    response_valid: bool,
     drained_and_quiesced: bool,
 ) -> K4GateDecision {
     if deleted {
@@ -60,7 +60,7 @@ pub const fn classify_k4_pr_gate(
 
     let requires_stream_open = is_drain_exit && base_uses_kernel;
     let open_ok =
-        !requires_stream_open || (kernel_reachable && identity_matches && drained_and_quiesced);
+        !requires_stream_open || (kernel_reachable && response_valid && drained_and_quiesced);
 
     let admitted = !disable_during_active_or_drain
         && !enable_during_drain_exit
@@ -206,7 +206,9 @@ mod proofs {
         classify_pod_task, is_leap_year, node_active_seconds_in_bucket,
         pvc_active_seconds_in_bucket,
     };
-    use crate::quiesce::{StreamOpenStatus, compute_exponential_backoff};
+    use crate::quiesce::{
+        OpenHoldRef, OpenTimerRef, StreamOpenStatus, compute_exponential_backoff,
+    };
     use crate::rbac::{
         CLUSTER_ROLE_BINDING_KIND, CLUSTER_ROLE_KIND, RBAC_API_GROUP, VirtualRbacGuard,
         WORKSPACE_MEMBERS_OBJECT_NAME, validate_virtual_scope, workspace_members_role_ref,
@@ -404,27 +406,48 @@ mod proofs {
     // WS8b: Fail-Closed K4 Quiesce Gate & Backoff Proofs
     // =======================================================================
 
-    /// Proves directly on production `StreamOpenStatus::is_drained_and_quiesced` (full `u64`
-    /// width), production `compute_exponential_backoff`, and the shared `classify_k4_pr_gate`
-    /// (bisimulated exhaustively against production `evaluate_pr_quiesce_gate` in
-    /// `tests/safety_invariants.rs`) that:
-    /// - `is_drained_and_quiesced() <=> quiesced && runs == 0 && holds == 0 && timers == 0`.
+    /// Proves directly on production `StreamOpenStatus::is_drained_and_quiesced`,
+    /// `StreamOpenStatus::validate`, production `compute_exponential_backoff`, and the shared
+    /// `classify_k4_pr_gate` (bisimulated exhaustively against production
+    /// `evaluate_pr_quiesce_gate` in `tests/safety_invariants.rs`) that:
+    /// - `is_drained_and_quiesced() <=> quiesced && runs.is_empty() && holds.is_empty() && timers.is_empty()`.
+    /// - `validate()` rejects any `seq > 2^53 - 1`.
     /// - For `usesKernel == true`, `draining -> sleeping` / `draining -> detached` is admitted
-    ///   IFF `kernel_reachable && identity_matches && quiesced && runs == 0 && holds == 0 && timers == 0`.
+    ///   IFF `kernel_reachable && response_valid && quiesced && runs == 0 && holds == 0 && timers == 0`.
     /// - For `usesKernel == false`, zero `stream-open` call is required.
     /// - Backoff stays bounded within `[initial, max]` and is monotonic without overflow.
     #[kani::proof]
     #[kani::unwind(16)]
     fn verify_ws8b_fail_closed_k4_quiesce_gate_and_backoff() {
         let quiesced: bool = kani::any();
-        let runs: u64 = kani::any();
-        let holds: u64 = kani::any();
-        let timers: u64 = kani::any();
+        let has_runs: bool = kani::any();
+        let has_holds: bool = kani::any();
+        let has_timers: bool = kani::any();
         let seq: u64 = kani::any();
 
+        let runs = if has_runs {
+            vec![String::from("r1")]
+        } else {
+            Vec::new()
+        };
+        let holds = if has_holds {
+            vec![OpenHoldRef {
+                hold: String::from("h1"),
+                run: String::from("r1"),
+            }]
+        } else {
+            Vec::new()
+        };
+        let timers = if has_timers {
+            vec![OpenTimerRef {
+                run: String::from("r1"),
+                due: 1,
+            }]
+        } else {
+            Vec::new()
+        };
+
         let status = StreamOpenStatus {
-            factory: String::new(),
-            stream: String::new(),
             quiesced,
             runs,
             holds,
@@ -432,7 +455,9 @@ mod proofs {
             seq,
         };
         let drained_and_quiesced = status.is_drained_and_quiesced();
-        assert!(drained_and_quiesced == (quiesced && runs == 0 && holds == 0 && timers == 0));
+        assert!(drained_and_quiesced == (quiesced && !has_runs && !has_holds && !has_timers));
+        let response_valid = status.validate().is_ok();
+        assert!(response_valid == (seq <= ((1_u64 << 53) - 1)));
 
         let base_lc = any_lifecycle();
         let head_lc = any_lifecycle();
@@ -440,7 +465,6 @@ mod proofs {
         let head_uses_kernel: bool = kani::any();
         let deleted: bool = kani::any();
         let kernel_reachable: bool = kani::any();
-        let identity_matches: bool = kani::any();
 
         let decision = classify_k4_pr_gate(
             base_lc,
@@ -449,13 +473,13 @@ mod proofs {
             head_uses_kernel,
             deleted,
             kernel_reachable,
-            identity_matches,
+            response_valid,
             drained_and_quiesced,
         );
 
         // When `usesKernel == true` at both base and head, `draining -> sleeping` / `detached`
-        // requires `stream-open` and admits IFF kernel is reachable, identity matches, and
-        // `quiesced && runs == 0 && holds == 0 && timers == 0`.
+        // requires `stream-open` and admits IFF kernel is reachable, wire status is valid, and
+        // `quiesced && runs.is_empty() && holds.is_empty() && timers.is_empty()`.
         if !deleted
             && base_uses_kernel
             && head_uses_kernel
@@ -466,13 +490,15 @@ mod proofs {
             assert!(
                 decision.admitted
                     == (kernel_reachable
-                        && identity_matches
+                        && response_valid
                         && quiesced
-                        && runs == 0
-                        && holds == 0
-                        && timers == 0)
+                        && !has_runs
+                        && !has_holds
+                        && !has_timers)
             );
         }
+
+        core::mem::forget(status);
 
         // When `usesKernel == false` at both base and head, ZERO kernel call is ever required.
         if !base_uses_kernel && !head_uses_kernel {

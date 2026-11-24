@@ -32,9 +32,11 @@ use workspace_controller::git::{
     WebhookSecretSet, WebhookServer, WebhookServerConfig, compute_webhook_hmac_header,
 };
 use workspace_controller::leader::{LeaseStore, LeaseStoreError};
+use workspace_controller::probes::ProbeState;
 use workspace_controller::serve::{
     LeaderTaskSpawner, LeaderWorker, ServeSubsystemsConfig, build_in_cluster_leader_spawner,
     compose_leader_spawners, leader_spawner_from_worker, run_serve_with_store_and_leader_task,
+    run_serve_with_store_leader_and_probes,
 };
 use workspace_model::config::ControllerConfig;
 
@@ -478,6 +480,11 @@ fn subsystems_config_supports_standalone_zero_kernel_and_full_six_loops_and_fail
     // 3b. Mismatched kernel mode between Git Gate and WS8b/WS8c fails closed at startup (N1).
     let mut quiesce_without_gate_kernel = standalone_env.clone();
     quiesce_without_gate_kernel.insert("WORKSPACE_CONTROLLER_KERNEL_URL", "http://127.0.0.1:8443");
+    quiesce_without_gate_kernel.insert("WORKSPACE_CONTROLLER_KERNEL_AUTH_MODE", "bearer-loopback");
+    quiesce_without_gate_kernel.insert(
+        "WORKSPACE_CONTROLLER_KERNEL_BEARER_TOKEN_FILE",
+        "/var/run/secrets/kernel-edge.jwt",
+    );
     assert!(
         ServeSubsystemsConfig::from_controller_config_and_env(&ctrl, |k| {
             quiesce_without_gate_kernel.get(k).map(|v| (*v).to_owned())
@@ -511,6 +518,10 @@ fn subsystems_config_supports_standalone_zero_kernel_and_full_six_loops_and_fail
         "WORKSPACE_CONTROLLER_SPIFFE_KERNEL_ID",
         "spiffe://trust.meridian.example.invalid/core/kernel",
     );
+    gate_kernel_without_quiesce.insert(
+        "WORKSPACE_CONTROLLER_KERNEL_KEY_LIST_FILE",
+        "/var/run/kernel/key-list.json",
+    );
     assert!(
         ServeSubsystemsConfig::from_controller_config_and_env(&ctrl, |k| {
             gate_kernel_without_quiesce.get(k).map(|v| (*v).to_owned())
@@ -519,7 +530,8 @@ fn subsystems_config_supports_standalone_zero_kernel_and_full_six_loops_and_fail
         "kernel Gate without WS8b quiesce must fail closed at startup"
     );
 
-    // 4. Full 6-loop configuration enables WS5 + WS6 + WS7 RBAC/lifecycle + WS8a kernel Gate + WS8b + WS8c.
+    // 4. Full 6-loop configuration enables WS5 + WS6 + WS7 RBAC/lifecycle + WS8a kernel Gate + WS8b + WS8c
+    //    all unified over SPIFFE mTLS (`K2` primary production mode) with mandatory Cell KeyList.
     let mut full_env = standalone_env;
     full_env.insert(
         "WORKSPACE_CONTROLLER_KERNEL_API_URL",
@@ -545,7 +557,14 @@ fn subsystems_config_supports_standalone_zero_kernel_and_full_six_loops_and_fail
         "WORKSPACE_CONTROLLER_SPIFFE_KERNEL_ID",
         "spiffe://trust.meridian.example.invalid/core/kernel",
     );
-    full_env.insert("WORKSPACE_CONTROLLER_KERNEL_URL", "http://127.0.0.1:8443");
+    full_env.insert(
+        "WORKSPACE_CONTROLLER_KERNEL_KEY_LIST_FILE",
+        "/var/run/kernel/key-list.json",
+    );
+    full_env.insert(
+        "WORKSPACE_CONTROLLER_KERNEL_URL",
+        "https://kernel.core-ns.svc:8443",
+    );
     full_env.insert(
         "WORKSPACE_CONTROLLER_METRICS_QUERY_URL",
         "http://127.0.0.1:9090/api/v1/query",
@@ -571,6 +590,32 @@ fn subsystems_config_supports_standalone_zero_kernel_and_full_six_loops_and_fail
             "quiesce",
             "metering",
         ]
+    );
+
+    // 4a. Missing mandatory WORKSPACE_CONTROLLER_KERNEL_KEY_LIST_FILE when kernel Gate is enabled
+    //     MUST fail closed (Point 1 BLOCKING).
+    let mut missing_key_list = full_env.clone();
+    missing_key_list.remove("WORKSPACE_CONTROLLER_KERNEL_KEY_LIST_FILE");
+    assert!(
+        ServeSubsystemsConfig::from_controller_config_and_env(&ctrl, |k| {
+            missing_key_list.get(k).map(|v| (*v).to_owned())
+        })
+        .is_err(),
+        "kernel Gate without WORKSPACE_CONTROLLER_KERNEL_KEY_LIST_FILE must fail closed"
+    );
+
+    // 4b. Mixing SPIFFE mTLS with Bearer token fails closed across WS8a/WS8b/WS8c (`K2` XOR).
+    let mut mixed_auth = full_env;
+    mixed_auth.insert(
+        "WORKSPACE_CONTROLLER_KERNEL_BEARER_TOKEN_FILE",
+        "/var/run/secrets/kernel-edge.jwt",
+    );
+    assert!(
+        ServeSubsystemsConfig::from_controller_config_and_env(&ctrl, |k| {
+            mixed_auth.get(k).map(|v| (*v).to_owned())
+        })
+        .is_err(),
+        "mixing SPIFFE mTLS with Bearer token must fail closed (K2 XOR)"
     );
 }
 
@@ -766,8 +811,10 @@ async fn full_six_loop_serve_boots_steps_down_reacquires_and_drains_cleanly() {
     let (bound_tx, bound_rx) = oneshot::channel();
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let store_clone = store.clone();
+    let probe_state = ProbeState::new();
+    let probe_for_serve = probe_state.clone();
     let serve_task = tokio::spawn(async move {
-        run_serve_with_store_and_leader_task(
+        run_serve_with_store_leader_and_probes(
             config,
             store_clone,
             async move {
@@ -775,6 +822,7 @@ async fn full_six_loop_serve_boots_steps_down_reacquires_and_drains_cleanly() {
             },
             Some(bound_tx),
             leader_spawner,
+            probe_for_serve,
         )
         .await
     });
@@ -793,7 +841,18 @@ async fn full_six_loop_serve_boots_steps_down_reacquires_and_drains_cleanly() {
     assert_eq!(rz1_status, 200);
     assert!(rz1_body.contains("\"leader\":true"), "body={rz1_body}");
 
-    // 2. Leadership preemption steps down cleanly: all 6 loops stop with 0 dangling tasks.
+    // 1b. Simulate a persistent metering `401` config error while leading: `/readyz` degrades to 503.
+    probe_state.record_metering_auth_config_error();
+    let (rz_deg_status, rz_deg_body) = http_get_status_and_body(probe_addr, "/readyz").await;
+    assert_eq!(rz_deg_status, 503);
+    assert!(
+        rz_deg_body.contains("metering-auth-config-error"),
+        "body={rz_deg_body}"
+    );
+
+    // 2. Leadership preemption steps down cleanly: all 6 loops stop with 0 dangling tasks, AND
+    //    standby `/readyz` clears the leader-scoped metering auth degradation so RollingUpdate
+    //    never deadlocks while `/metrics` preserves the cumulative error counter.
     store.hijack_holder("other-replica-1");
     assert!(
         wait_until(Duration::from_secs(4), || {
@@ -807,6 +866,10 @@ async fn full_six_loop_serve_boots_steps_down_reacquires_and_drains_cleanly() {
     let (rz2_status, rz2_body) = http_get_status_and_body(probe_addr, "/readyz").await;
     assert_eq!(rz2_status, 200);
     assert!(rz2_body.contains("\"leader\":false"), "body={rz2_body}");
+    let (m2_status, m2_body) = http_get_status_and_body(probe_addr, "/metrics").await;
+    assert_eq!(m2_status, 200);
+    assert!(m2_body.contains("workspace_metering_auth_config_error_total 1\n"));
+    assert!(m2_body.contains("workspace_metering_auth_config_healthy 1\n"));
 
     // 3. Once the competing Lease holder releases, all 6 leader loops restart cleanly.
     store.release_holder();
@@ -915,21 +978,30 @@ async fn production_in_cluster_leader_spawner_wires_exact_standalone_and_six_loo
         .expect("standalone production leader spawner must drain promptly")
         .unwrap();
 
-    // 2. Full 6-loop production wiring: WS5 + WS6 + WS7 RBAC + WS7 lifecycle + WS8b + WS8c.
-    let kernel_url = format!("http://{closed_addr}");
+    // 2. Full 6-loop production wiring: WS5 + WS6 + WS7 RBAC + WS7 lifecycle + WS8b + WS8c
+    //    using unified SPIFFE mTLS kernel transport (`K2`).
+    let kernel_url = format!("https://{closed_addr}");
     let metrics_url = format!("http://{closed_addr}/api/v1/query");
     let full_subsystems = ServeSubsystemsConfig::from_controller_config_and_env(&ctrl, |k| {
-        if k == "WORKSPACE_CONTROLLER_KERNEL_URL" {
-            Some(kernel_url.clone())
-        } else if k == "WORKSPACE_CONTROLLER_METRICS_QUERY_URL" {
-            Some(metrics_url.clone())
-        } else if k == "WORKSPACE_CONTROLLER_USAGE_KINDS_JSON" {
-            Some(
+        match k {
+            "WORKSPACE_CONTROLLER_KERNEL_URL" => Some(kernel_url.clone()),
+            "WORKSPACE_CONTROLLER_SPIFFE_SVID_CERT_FILE" => Some("/var/run/spire/svid.pem".to_owned()),
+            "WORKSPACE_CONTROLLER_SPIFFE_SVID_KEY_FILE" => Some("/var/run/spire/key.pem".to_owned()),
+            "WORKSPACE_CONTROLLER_SPIFFE_TRUST_BUNDLE_FILE" => {
+                Some("/var/run/spire/bundle.pem".to_owned())
+            }
+            "WORKSPACE_CONTROLLER_SPIFFE_CONTROLLER_ID" => {
+                Some("spiffe://trust.meridian.example.invalid/core/workspace-controller".to_owned())
+            }
+            "WORKSPACE_CONTROLLER_SPIFFE_KERNEL_ID" => {
+                Some("spiffe://trust.meridian.example.invalid/core/kernel".to_owned())
+            }
+            "WORKSPACE_CONTROLLER_METRICS_QUERY_URL" => Some(metrics_url.clone()),
+            "WORKSPACE_CONTROLLER_USAGE_KINDS_JSON" => Some(
                 r#"{"cpu":{"name":"host_cpu_mcpu_h","unit":"mcpu-hour"},"memory":{"name":"host_mem_mib_h","unit":"mib-hour"},"storage":{"name":"host_vol_gib_h","unit":"gib-hour"},"ownNode":{"name":"host_node_h","unit":"node-hour"}}"#
                     .to_owned(),
-            )
-        } else {
-            standalone_env.get(k).map(|v| (*v).to_owned())
+            ),
+            _ => standalone_env.get(k).map(|v| (*v).to_owned()),
         }
     })
     .unwrap();

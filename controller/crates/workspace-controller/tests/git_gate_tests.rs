@@ -5,7 +5,7 @@
 //! kernel Gate client (`POST /v1/gate`, `kind: "code"`), and fail-closed commit-status pipeline.
 //!
 //! Spins up real local loopback servers with zero external binaries or network access:
-//! - Real `rustls` + `ring` TLS 1.3 mTLS mock kernel server (verifying client SPIFFE X.509-SVID
+//! - Real `rustls` + `aws-lc-rs` TLS 1.3 mTLS mock kernel server (verifying client SPIFFE X.509-SVID
 //!   against dynamically generated Ed25519 SPIFFE CA, zero Keycloak/identity-service dependency ->
 //!   `K2`).
 //! - Real local loopback mock Forgejo HTTP server (authoritative PR metadata, non-recursive Git
@@ -21,7 +21,7 @@
     reason = "integration test helpers, fixtures, and assertions"
 )]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, Write};
 use std::net::SocketAddr;
@@ -31,9 +31,9 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use ring::digest;
-use ring::rand::SystemRandom;
-use ring::signature::{Ed25519KeyPair, KeyPair};
+use aws_lc_rs::digest;
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::WebPkiClientVerifier;
@@ -45,10 +45,10 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing_subscriber::fmt::MakeWriter;
 use workspace_controller::gate::{
-    AsyncTlsServerStream, CodeGateRequest, CodeGateResponse, FailClosedPreGateHook,
-    KernelGateClient, KernelGateError, LivePreGateHook, MtlsError, MtlsHttpKernelGateClient,
-    PrGatePipeline, QuiescePreGateVerifier, ReloadingSpiffeClientConfig, SpiffeMtlsConfig,
-    verify_exact_spiffe_uri_san,
+    AsyncTlsServerStream, CellKeyEntry, CellKeyKind, CellKeyList, CodeChangeBody, CodeGateRequest,
+    CodeGateResponse, FailClosedPreGateHook, GateRuleResult, KernelGateClient, KernelGateError,
+    LivePreGateHook, MtlsError, MtlsHttpKernelGateClient, PrGatePipeline, QuiescePreGateVerifier,
+    ReloadingSpiffeClientConfig, SpiffeMtlsConfig, verify_exact_spiffe_uri_san,
 };
 use workspace_controller::git::{
     CommitStatusState, FileTokenProvider, FileWebhookSecretSource, ForgejoConfig,
@@ -56,13 +56,14 @@ use workspace_controller::git::{
     StatusContext, TokenProvider, WebhookSecretSet, WebhookServer, WebhookServerConfig,
     compute_webhook_hmac_header, validate_short_lived_jwt, verify_webhook_hmac,
 };
+use workspace_controller::kernel_transport::encode_lowercase_hex;
 use workspace_controller::lifecycle::{
     DetachedPruneInspection, DetachedPruneInspector, DetachedPruneReporter, LifecycleError,
     LifecycleStreamDiscovery, LifecycleStreamSnapshot, ObjectRef,
 };
 use workspace_controller::logging::build_json_subscriber;
 use workspace_controller::quiesce::{
-    KernelQuiesceClient, QuiesceAck, QuiesceError, StreamOpenStatus,
+    KernelQuiesceClient, OpenHoldRef, OpenTimerRef, QuiesceAck, QuiesceError, StreamOpenStatus,
 };
 use workspace_model::config::LogLevel;
 use workspace_model::domain::{Lifecycle, StreamName};
@@ -413,7 +414,7 @@ impl TestSpiffePki {
     }
 
     fn build_server_config(&self) -> Arc<ServerConfig> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let ca_certs: Vec<CertificateDer<'static>> =
             CertificateDer::pem_slice_iter(self.ca_cert_pem.as_bytes())
                 .map(Result::unwrap)
@@ -467,6 +468,7 @@ struct MockKernelServer {
     addr: SocketAddr,
     behavior: Arc<RwLock<MockKernelBehavior>>,
     server_config: Arc<RwLock<Arc<ServerConfig>>>,
+    key_list: Arc<CellKeyList>,
     recorded_requests: Arc<Mutex<Vec<CodeGateRequest>>>,
     seen_auth_headers: Arc<Mutex<Vec<bool>>>,
     stop_tx: watch::Sender<bool>,
@@ -481,6 +483,28 @@ impl MockKernelServer {
     ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let rng = SystemRandom::new();
+        let pkcs8 = Arc::new(
+            Ed25519KeyPair::generate_pkcs8(&rng)
+                .unwrap()
+                .as_ref()
+                .to_vec(),
+        );
+        let kp_init = Ed25519KeyPair::from_pkcs8(&pkcs8).unwrap();
+        let pub_arr: [u8; 32] = kp_init.public_key().as_ref().try_into().unwrap();
+        let key_list = Arc::new(
+            CellKeyList::from_entries(vec![
+                CellKeyEntry::new(
+                    "mock-gate-1",
+                    pub_arr,
+                    BTreeSet::from([CellKeyKind::Gate]),
+                    0,
+                    None,
+                )
+                .unwrap(),
+            ])
+            .unwrap(),
+        );
         let behavior = Arc::new(RwLock::new(initial_behavior));
         let tls_cfg = Arc::new(RwLock::new(server_config));
         let expected_id = Arc::new(RwLock::new(expected_client_spiffe_id.to_owned()));
@@ -493,6 +517,7 @@ impl MockKernelServer {
         let id_clone = Arc::clone(&expected_id);
         let rec_clone = Arc::clone(&recorded);
         let auth_clone = Arc::clone(&auth_seen);
+        let pkcs8_clone = Arc::clone(&pkcs8);
 
         let task = tokio::spawn(async move {
             loop {
@@ -510,6 +535,7 @@ impl MockKernelServer {
                         let exp_id = id_clone.read().unwrap().clone();
                         let rec = Arc::clone(&rec_clone);
                         let auth = Arc::clone(&auth_clone);
+                        let key_bytes = Arc::clone(&pkcs8_clone);
                         tokio::spawn(async move {
                             let Ok(mut tls) = AsyncTlsServerStream::accept(tcp, scfg).await else {
                                 return;
@@ -535,8 +561,9 @@ impl MockKernelServer {
                                 .any(|l| l.to_ascii_lowercase().starts_with("authorization:"));
                             auth.lock().unwrap().push(has_auth_header);
 
-                            if let Ok(req) = serde_json::from_slice::<CodeGateRequest>(&body) {
-                                rec.lock().unwrap().push(req);
+                            let parsed_req = serde_json::from_slice::<CodeGateRequest>(&body).ok();
+                            if let Some(ref req) = parsed_req {
+                                rec.lock().unwrap().push(req.clone());
                             }
 
                             if let MockKernelBehavior::Hang(delay) = beh {
@@ -545,19 +572,44 @@ impl MockKernelServer {
                                 return;
                             }
 
+                            let sign_receipt = |seed: &str, open: bool, risk_class: u8, results: Vec<GateRuleResult>, seq: u64| {
+                                let key = parsed_req
+                                    .as_ref()
+                                    .and_then(|r| r.canonical_request_key(&exp_id).ok())
+                                    .unwrap_or_else(|| format!("sha256:{}", "a".repeat(64)));
+                                let d = digest::digest(&digest::SHA256, format!("{seed}:{key}:{seq}").as_bytes());
+                                let kp = Ed25519KeyPair::from_pkcs8(&key_bytes).unwrap();
+                                let sig = kp.sign(d.as_ref());
+                                serde_json::to_string(&CodeGateResponse {
+                                    open,
+                                    class: risk_class,
+                                    results,
+                                    chain: "evidenz/mock".to_owned(),
+                                    chain_seq: seq,
+                                    key,
+                                    digest: format!("sha256:{}", encode_lowercase_hex(d.as_ref())),
+                                    sig: encode_lowercase_hex(sig.as_ref()),
+                                })
+                                .unwrap()
+                            };
+
                             let (status, resp_body) = match beh {
                                 MockKernelBehavior::Open {
                                     decision_id,
                                     risk_class,
                                 } => (
                                     "200 OK",
-                                    serde_json::to_string(&CodeGateResponse {
-                                        open: true,
-                                        decision_id,
-                                        reason_code: "gate_open".to_owned(),
+                                    sign_receipt(
+                                        &decision_id,
+                                        true,
                                         risk_class,
-                                    })
-                                    .unwrap(),
+                                        vec![GateRuleResult {
+                                            rule: "code".to_owned(),
+                                            outcome: "erfuellt".to_owned(),
+                                            message: String::new(),
+                                        }],
+                                        1,
+                                    ),
                                 ),
                                 MockKernelBehavior::Closed {
                                     decision_id,
@@ -565,17 +617,22 @@ impl MockKernelServer {
                                     risk_class,
                                 } => (
                                     "200 OK",
-                                    serde_json::to_string(&CodeGateResponse {
-                                        open: false,
-                                        decision_id,
-                                        reason_code,
+                                    sign_receipt(
+                                        &decision_id,
+                                        false,
                                         risk_class,
-                                    })
-                                    .unwrap(),
+                                        vec![GateRuleResult {
+                                            rule: "code".to_owned(),
+                                            outcome: "verletzt".to_owned(),
+                                            message: reason_code,
+                                        }],
+                                        2,
+                                    ),
                                 ),
                                 MockKernelBehavior::HttpStatus(503) => (
                                     "503 Service Unavailable",
-                                    "{\"error\":\"kernel unavailable\"}".to_owned(),
+                                    "{\"code\":\"signer-unavailable\",\"class\":\"unavailable\"}"
+                                        .to_owned(),
                                 ),
                                 MockKernelBehavior::HttpStatus(code) => (
                                     if code == 500 {
@@ -583,7 +640,11 @@ impl MockKernelServer {
                                     } else {
                                         "403 Forbidden"
                                     },
-                                    "{\"error\":\"rejected\"}".to_owned(),
+                                    if code == 500 {
+                                        "{\"error\":\"internal\"}".to_owned()
+                                    } else {
+                                        "{\"refused\":\"gate-denied\"}".to_owned()
+                                    },
                                 ),
                                 MockKernelBehavior::MalformedJson => {
                                     ("200 OK", "{\"open\": \"not-a-bool\"}".to_owned())
@@ -606,11 +667,16 @@ impl MockKernelServer {
             addr,
             behavior,
             server_config: tls_cfg,
+            key_list,
             recorded_requests: recorded,
             seen_auth_headers: auth_seen,
             stop_tx,
             task,
         }
+    }
+
+    fn key_list(&self) -> Arc<CellKeyList> {
+        Arc::clone(&self.key_list)
     }
 
     fn base_url(&self) -> String {
@@ -1375,9 +1441,13 @@ async fn end_to_end_hmac_overlap_forged_payload_valid_invalid_closed_and_503_fai
     let mtls_cfg =
         SpiffeMtlsConfig::new(svid_cert, svid_key, bundle, ctrl_spiffe, kern_spiffe).unwrap();
     let reloading_mtls = Arc::new(ReloadingSpiffeClientConfig::new(mtls_cfg).unwrap());
-    let kernel_client =
-        MtlsHttpKernelGateClient::new(&kernel.base_url(), reloading_mtls, Duration::from_secs(5))
-            .unwrap();
+    let kernel_client = MtlsHttpKernelGateClient::new(
+        &kernel.base_url(),
+        reloading_mtls,
+        kernel.key_list(),
+        Duration::from_secs(5),
+    )
+    .unwrap();
 
     let pipeline = Arc::new(PrGatePipeline::new(git_adapter, kernel_client));
     let (wh_stop_tx, wh_stop_rx) = watch::channel(false);
@@ -1452,7 +1522,21 @@ async fn end_to_end_hmac_overlap_forged_payload_valid_invalid_closed_and_503_fai
     assert!(!kernel.saw_any_authorization_header());
     assert_eq!(kernel.requests().len(), 1);
     assert_eq!(kernel.requests()[0].kind, "code");
-    assert_eq!(kernel.requests()[0].head_sha, head_valid_resize);
+    assert_eq!(kernel.requests()[0].factory, "nordwerk");
+    assert_eq!(kernel.requests()[0].stream, "lagerplanung");
+    assert_eq!(kernel.requests()[0].task, "betrieb/lagerplanung");
+    assert_eq!(
+        kernel.requests()[0].objects,
+        vec!["streams/lagerplanung.yaml".to_owned()]
+    );
+    assert_eq!(
+        kernel.requests()[0].body.repository,
+        "nordwerk/declarations"
+    );
+    assert_eq!(kernel.requests()[0].body.pull_request, 12);
+    assert_eq!(kernel.requests()[0].body.base_sha, base_sha);
+    assert_eq!(kernel.requests()[0].body.head_sha, head_valid_resize);
+    assert!(kernel.requests()[0].evidence.is_empty());
     // M5: 7 declaration files in base + 7 in head, 6 identical by blob SHA -> only 8 raw fetches!
     assert_eq!(
         git_srv.raw_fetch_count(),
@@ -1659,7 +1743,13 @@ async fn b1_stale_green_cleared_on_tree_500_and_h1_h2_race_and_outdated_branch_f
     );
     let pipeline = Arc::new(PrGatePipeline::new(
         ForgejoGitAdapter::new(forgejo_cfg, FileTokenProvider::new(token_file)),
-        MtlsHttpKernelGateClient::new(&kernel.base_url(), mtls, Duration::from_secs(5)).unwrap(),
+        MtlsHttpKernelGateClient::new(
+            &kernel.base_url(),
+            mtls,
+            kernel.key_list(),
+            Duration::from_secs(5),
+        )
+        .unwrap(),
     ));
 
     let (wh_stop_tx, wh_stop_rx) = watch::channel(false);
@@ -1796,7 +1886,13 @@ async fn m4_m8_adapter_tree_parity_rejects_symlinks_submodules_yml_dotfiles_subd
     );
     let pipeline = PrGatePipeline::new(
         ForgejoGitAdapter::new(forgejo_cfg, FileTokenProvider::new(token_file)),
-        MtlsHttpKernelGateClient::new(&kernel.base_url(), mtls, Duration::from_secs(5)).unwrap(),
+        MtlsHttpKernelGateClient::new(
+            &kernel.base_url(),
+            mtls,
+            kernel.key_list(),
+            Duration::from_secs(5),
+        )
+        .unwrap(),
     );
 
     let dummy_sha = "f".repeat(40);
@@ -2028,24 +2124,30 @@ async fn spiffe_mtls_hot_reload_timeout_and_untrusted_cert_or_unreachable_kernel
     let client = MtlsHttpKernelGateClient::new(
         &kernel.base_url(),
         Arc::clone(&reloading),
+        kernel.key_list(),
         Duration::from_millis(400),
     )
     .unwrap();
 
     let req = CodeGateRequest::new(
-        "https://git.nordwerk.example.org/nordwerk/declarations.git",
-        101,
-        "1".repeat(40),
-        "2".repeat(40),
-        true,
-        true,
-        true,
+        "nordwerk",
+        "lagerplanung",
+        "betrieb/lagerplanung",
+        vec!["streams/lagerplanung.yaml".to_owned()],
+        CodeChangeBody {
+            repository: "nordwerk/declarations".to_owned(),
+            pull_request: 101,
+            base_sha: "1".repeat(40),
+            head_sha: "2".repeat(40),
+        },
+        1_795_496_810_479,
     );
 
     // 1. Call 1 succeeds with Gen-1 SPIFFE credentials without touching any identity service (K2).
+    let expected_req_key = req.canonical_request_key(ctrl_spiffe).unwrap();
     let resp1 = client.evaluate_code_gate(&req).await.unwrap();
     assert!(resp1.open);
-    assert_eq!(resp1.decision_id, "dec-gen1");
+    assert_eq!(resp1.decision_id(), expected_req_key);
     assert_eq!(reloading.reload_count(), 1);
 
     // 2. Kernel hang exceeds client timeout -> typed Timeout error (fail closed!).
@@ -2067,7 +2169,7 @@ async fn spiffe_mtls_hot_reload_timeout_and_untrusted_cert_or_unreachable_kernel
     let _ = pki_v2.write_client_files(tmp.path());
     let resp2 = client.evaluate_code_gate(&req).await.unwrap();
     assert!(resp2.open);
-    assert_eq!(resp2.decision_id, "dec-gen2");
+    assert_eq!(resp2.decision_id(), expected_req_key);
     assert_eq!(reloading.reload_count(), 2);
 
     // 5. Valid CA cert with WRONG server SPIFFE ID (Stream impersonating kernel) rejected!
@@ -2178,7 +2280,13 @@ async fn pre_gate_hooks_fail_closed_for_unpruned_deletion_and_unquiesced_drain()
 
     let pipeline = PrGatePipeline::with_hook_and_options(
         ForgejoGitAdapter::new(forgejo_cfg, FileTokenProvider::new(token_file)),
-        MtlsHttpKernelGateClient::new(&kernel.base_url(), mtls, Duration::from_secs(5)).unwrap(),
+        MtlsHttpKernelGateClient::new(
+            &kernel.base_url(),
+            mtls,
+            kernel.key_list(),
+            Duration::from_secs(5),
+        )
+        .unwrap(),
         hook,
         Default::default(),
     );
@@ -2269,7 +2377,13 @@ async fn disjoint_vocabulary_w7_and_zero_secret_leakage_in_structured_logs() {
 
     let pipeline = Arc::new(PrGatePipeline::with_hook_and_options(
         ForgejoGitAdapter::new(forgejo_cfg, FileTokenProvider::new(token_file)),
-        MtlsHttpKernelGateClient::new(&kernel.base_url(), mtls, Duration::from_secs(5)).unwrap(),
+        MtlsHttpKernelGateClient::new(
+            &kernel.base_url(),
+            mtls,
+            kernel.key_list(),
+            Duration::from_secs(5),
+        )
+        .unwrap(),
         FailClosedPreGateHook,
         Default::default(),
     ));
@@ -2312,7 +2426,7 @@ async fn disjoint_vocabulary_w7_and_zero_secret_leakage_in_structured_logs() {
     assert!(logs_text.contains("\"task_id\":\"betrieb\""));
     assert!(logs_text.contains("\"pr_number\":7"));
     assert!(logs_text.contains(head_sha));
-    assert!(logs_text.contains("dec-sl-77"));
+    assert!(logs_text.contains("\"decision_id\":\"sha256:"));
 
     assert!(
         !logs_text.contains(&planted_oidc),
@@ -2447,11 +2561,24 @@ impl KernelGateClient for PlantedFailOpenKernelClient {
     ) -> Result<CodeGateResponse, KernelGateError> {
         match self.inner.evaluate_code_gate(request).await {
             Ok(resp) => Ok(resp),
-            Err(KernelGateError::HttpStatus { status_code: 503 }) => Ok(CodeGateResponse {
+            Err(
+                KernelGateError::KernelFailure {
+                    status_code: 503, ..
+                }
+                | KernelGateError::HttpStatus { status_code: 503 },
+            ) => Ok(CodeGateResponse {
                 open: true,
-                decision_id: "planted-fail-open".to_owned(),
-                reason_code: "planted_bug".to_owned(),
-                risk_class: 2,
+                class: 2,
+                results: vec![GateRuleResult {
+                    rule: "planted_bug".to_owned(),
+                    outcome: "erfuellt".to_owned(),
+                    message: String::new(),
+                }],
+                chain: "evidenz/mock".to_owned(),
+                chain_seq: 1,
+                key: "planted-fail-open".to_owned(),
+                digest: format!("sha256:{}", "b".repeat(64)),
+                sig: "c".repeat(128),
             }),
             Err(err) => Err(err),
         }
@@ -2545,12 +2672,24 @@ async fn exhaustive_kernel_error_fail_closed_and_planted_faults_caught() {
             detail: "connection refused",
         },
         KernelGateError::Timeout,
+        KernelGateError::Refused {
+            status_code: 403,
+            refused: "gate-denied".to_owned(),
+        },
+        KernelGateError::KernelFailure {
+            status_code: 503,
+            code: "signer-unavailable".to_owned(),
+            class: "unavailable".to_owned(),
+        },
         KernelGateError::HttpStatus { status_code: 503 },
         KernelGateError::HttpStatus { status_code: 500 },
         KernelGateError::HttpStatus { status_code: 403 },
         KernelGateError::ResponseTooLarge { limit_bytes: 1024 },
         KernelGateError::MalformedResponse {
             reason: "truncated JSON",
+        },
+        KernelGateError::SignatureInvalid {
+            reason: "bad Ed25519 signature",
         },
     ];
     for err in all_kernel_errors {
@@ -2576,6 +2715,7 @@ async fn exhaustive_kernel_error_fail_closed_and_planted_faults_caught() {
     let real_client = MtlsHttpKernelGateClient::new(
         &kernel.base_url(),
         Arc::clone(&mtls),
+        kernel.key_list(),
         Duration::from_secs(5),
     )
     .unwrap();
@@ -2589,10 +2729,7 @@ async fn exhaustive_kernel_error_fail_closed_and_planted_faults_caught() {
     let real_outcome = real_pipeline.evaluate_pull_request(55).await.unwrap();
     assert!(!real_outcome.gate_open);
     assert_eq!(real_outcome.gate_status, CommitStatusState::Error);
-    assert_eq!(
-        real_outcome.kernel_error_code,
-        Some("kernel-gate-http-status")
-    );
+    assert_eq!(real_outcome.kernel_error_code, Some("kernel-gate-failure"));
 
     let planted_pipeline = PrGatePipeline::new(
         ForgejoGitAdapter::new(forgejo_cfg, FileTokenProvider::new(token_file)),
@@ -2605,6 +2742,133 @@ async fn exhaustive_kernel_error_fail_closed_and_planted_faults_caught() {
     );
 
     git_srv.reset_raw_fetch_count();
+    kernel.shutdown().await;
+    git_srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn pipeline_routes_single_stream_installation_and_multi_stream_prs() {
+    let tmp = TempDirGuard::new("ws8a-routing-matrix");
+    let ctrl_spiffe = "spiffe://trust.nordwerk.example.org/core/workspace-controller";
+    let kern_spiffe = "spiffe://trust.nordwerk.example.org/core/kernel";
+
+    let pki = TestSpiffePki::generate("spiffe-ca-matrix", kern_spiffe, ctrl_spiffe);
+    let (svid_cert, svid_key, bundle) = pki.write_client_files(tmp.path());
+
+    let jwt = make_short_lived_test_jwt("nordwerk-ws-controller", 600, "matrix");
+    let token_file = tmp.path().join("oidc.token");
+    fs::write(&token_file, &jwt).unwrap();
+
+    let kernel = MockKernelServer::start(
+        pki.build_server_config(),
+        ctrl_spiffe,
+        MockKernelBehavior::Open {
+            decision_id: "dec-matrix".to_owned(),
+            risk_class: 3,
+        },
+    )
+    .await;
+    let git_srv = MockForgejoServer::start(&jwt).await;
+
+    let base_sha = "1111111111111111111111111111111111111111";
+    let head_single = "2222222222222222222222222222222222222222";
+    let head_inst = "3333333333333333333333333333333333333333";
+    let head_multi = "4444444444444444444444444444444444444444";
+
+    let base_files = load_fixture_commit_files("nordwerk");
+
+    let mut single_files = base_files.clone();
+    let lp = single_files
+        .get("streams/lagerplanung.yaml")
+        .unwrap()
+        .replacen("size: small", "size: medium", 1);
+    single_files.insert("streams/lagerplanung.yaml".to_owned(), lp.clone());
+
+    let mut inst_files = base_files.clone();
+    let inst = inst_files.get("installation.yaml").unwrap().replacen(
+        "modelTokensPerDay: 20000000",
+        "modelTokensPerDay: 25000000",
+        1,
+    );
+    inst_files.insert("installation.yaml".to_owned(), inst);
+
+    let mut multi_files = base_files.clone();
+    multi_files.insert("streams/lagerplanung.yaml".to_owned(), lp);
+    let orig_ws = multi_files.get("streams/werkstatt.yaml").unwrap().clone();
+    let ws = orig_ws.replacen("modelTokensPerDay: 500000", "modelTokensPerDay: 600000", 1);
+    assert_ne!(ws, orig_ws);
+    multi_files.insert("streams/werkstatt.yaml".to_owned(), ws);
+
+    git_srv.insert_commit_tree(base_sha, base_files);
+    git_srv.insert_commit_tree(head_single, single_files);
+    git_srv.insert_commit_tree(head_inst, inst_files);
+    git_srv.insert_commit_tree(head_multi, multi_files);
+
+    git_srv.insert_pr(71, "main", base_sha, head_single);
+    git_srv.insert_pr(72, "main", base_sha, head_inst);
+    git_srv.insert_pr(73, "main", base_sha, head_multi);
+
+    let forgejo_cfg = ForgejoConfig::new_with_options(
+        &git_srv.api_url(),
+        &git_srv.declaration_repo_url("nordwerk", "declarations"),
+        StatusContext::parse("workspace").unwrap(),
+        None,
+        true,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let mtls = Arc::new(
+        ReloadingSpiffeClientConfig::new(
+            SpiffeMtlsConfig::new(svid_cert, svid_key, bundle, ctrl_spiffe, kern_spiffe).unwrap(),
+        )
+        .unwrap(),
+    );
+    let pipeline = PrGatePipeline::new(
+        ForgejoGitAdapter::new(forgejo_cfg, FileTokenProvider::new(token_file)),
+        MtlsHttpKernelGateClient::new(
+            &kernel.base_url(),
+            mtls,
+            kernel.key_list(),
+            Duration::from_secs(5),
+        )
+        .unwrap(),
+    );
+
+    assert!(pipeline.evaluate_pull_request(71).await.unwrap().gate_open);
+    assert!(pipeline.evaluate_pull_request(72).await.unwrap().gate_open);
+    assert!(pipeline.evaluate_pull_request(73).await.unwrap().gate_open);
+
+    let reqs = kernel.requests();
+    assert_eq!(reqs.len(), 3);
+
+    // 1. Single-Stream PR -> stream = <stream>, task = betrieb/<stream>
+    assert_eq!(reqs[0].factory, "nordwerk");
+    assert_eq!(reqs[0].stream, "lagerplanung");
+    assert_eq!(reqs[0].task, "betrieb/lagerplanung");
+    assert_eq!(
+        reqs[0].objects,
+        vec!["streams/lagerplanung.yaml".to_owned()]
+    );
+    assert_eq!(reqs[0].body.repository, "nordwerk/declarations");
+
+    // 2. Installation-wide PR (`installation.yaml`) -> stream = installation.name, task = betrieb
+    assert_eq!(reqs[1].factory, "nordwerk");
+    assert_eq!(reqs[1].stream, "nordwerk-eu");
+    assert_eq!(reqs[1].task, "betrieb");
+    assert_eq!(reqs[1].objects, vec!["installation.yaml".to_owned()]);
+
+    // 3. Multi-Stream PR -> stream = installation.name, task = betrieb, sorted objects
+    assert_eq!(reqs[2].factory, "nordwerk");
+    assert_eq!(reqs[2].stream, "nordwerk-eu");
+    assert_eq!(reqs[2].task, "betrieb");
+    assert_eq!(
+        reqs[2].objects,
+        vec![
+            "streams/lagerplanung.yaml".to_owned(),
+            "streams/werkstatt.yaml".to_owned(),
+        ]
+    );
+
     kernel.shutdown().await;
     git_srv.shutdown().await;
 }
@@ -2791,12 +3055,10 @@ async fn live_pre_gate_hook_enforces_ws8b_k4_stream_open_ws7_prune_and_bypasses_
     );
 
     let mock_quiesce = MockQuiesceClient::new(Ok(StreamOpenStatus {
-        factory: "nordwerk".to_owned(),
-        stream: "lagerplanung".to_owned(),
         quiesced: true,
-        runs: 2,
-        holds: 0,
-        timers: 0,
+        runs: vec!["run/acme/lagerplanung/r1".to_owned()],
+        holds: Vec::new(),
+        timers: Vec::new(),
         seq: 11,
     }));
     let verifier = QuiescePreGateVerifier::new("nordwerk", mock_quiesce.clone()).unwrap();
@@ -2804,56 +3066,61 @@ async fn live_pre_gate_hook_enforces_ws8b_k4_stream_open_ws7_prune_and_bypasses_
 
     let pipeline = PrGatePipeline::with_hook_and_options(
         ForgejoGitAdapter::new(forgejo_cfg, FileTokenProvider::new(token_file)),
-        MtlsHttpKernelGateClient::new(&kernel.base_url(), mtls, Duration::from_secs(5)).unwrap(),
+        MtlsHttpKernelGateClient::new(
+            &kernel.base_url(),
+            mtls,
+            kernel.key_list(),
+            Duration::from_secs(5),
+        )
+        .unwrap(),
         hook,
         Default::default(),
     );
 
-    // 1. Open runs / holds / timers / not-quiesced / identity mismatch / kernel error ALL refuse.
+    // 1. Open runs / holds / timers / not-quiesced / malformed run id / kernel error ALL refuse.
     let blocking_cases: Vec<Result<StreamOpenStatus, QuiesceError>> = vec![
         Ok(StreamOpenStatus {
-            factory: "nordwerk".to_owned(),
-            stream: "lagerplanung".to_owned(),
             quiesced: true,
-            runs: 2,
-            holds: 0,
-            timers: 0,
+            runs: vec![
+                "run/nordwerk/lagerplanung/r1".to_owned(),
+                "run/nordwerk/lagerplanung/r2".to_owned(),
+            ],
+            holds: Vec::new(),
+            timers: Vec::new(),
             seq: 11,
         }),
         Ok(StreamOpenStatus {
-            factory: "nordwerk".to_owned(),
-            stream: "lagerplanung".to_owned(),
             quiesced: true,
-            runs: 0,
-            holds: 1,
-            timers: 0,
+            runs: Vec::new(),
+            holds: vec![OpenHoldRef {
+                hold: "hold-1".to_owned(),
+                run: "run/nordwerk/lagerplanung/r1".to_owned(),
+            }],
+            timers: Vec::new(),
             seq: 12,
         }),
         Ok(StreamOpenStatus {
-            factory: "nordwerk".to_owned(),
-            stream: "lagerplanung".to_owned(),
             quiesced: true,
-            runs: 0,
-            holds: 0,
-            timers: 3,
+            runs: Vec::new(),
+            holds: Vec::new(),
+            timers: vec![OpenTimerRef {
+                run: "run/nordwerk/lagerplanung/r1".to_owned(),
+                due: 1_795_496_820_000,
+            }],
             seq: 13,
         }),
         Ok(StreamOpenStatus {
-            factory: "nordwerk".to_owned(),
-            stream: "lagerplanung".to_owned(),
             quiesced: false,
-            runs: 0,
-            holds: 0,
-            timers: 0,
+            runs: Vec::new(),
+            holds: Vec::new(),
+            timers: Vec::new(),
             seq: 14,
         }),
         Ok(StreamOpenStatus {
-            factory: "other-factory".to_owned(),
-            stream: "lagerplanung".to_owned(),
             quiesced: true,
-            runs: 0,
-            holds: 0,
-            timers: 0,
+            runs: vec![String::new()],
+            holds: Vec::new(),
+            timers: Vec::new(),
             seq: 15,
         }),
         Err(QuiesceError::KernelUnavailable {
@@ -2871,14 +3138,12 @@ async fn live_pre_gate_hook_enforces_ws8b_k4_stream_open_ws7_prune_and_bypasses_
         assert!(kernel.requests().is_empty());
     }
 
-    // 2. Once `stream-open` reports quiesced=true and 0 runs/holds/timers, Gate opens!
+    // 2. Once `stream-open` reports quiesced=true and empty runs/holds/timers, Gate opens!
     mock_quiesce.set_response(Ok(StreamOpenStatus {
-        factory: "nordwerk".to_owned(),
-        stream: "lagerplanung".to_owned(),
         quiesced: true,
-        runs: 0,
-        holds: 0,
-        timers: 0,
+        runs: Vec::new(),
+        holds: Vec::new(),
+        timers: Vec::new(),
         seq: 16,
     }));
     let admitted = pipeline.evaluate_pull_request(30).await.unwrap();

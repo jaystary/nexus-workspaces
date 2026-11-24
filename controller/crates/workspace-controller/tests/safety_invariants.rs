@@ -21,6 +21,9 @@ use k8s_openapi::api::rbac::v1::{ClusterRole, ClusterRoleBinding, PolicyRule, Ro
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference, Time};
 use k8s_openapi::jiff::Timestamp;
+use workspace_controller::kernel_transport::{
+    BearerTokenSource, KernelTransportConfig, MAX_CANONICAL_INT,
+};
 use workspace_controller::lifecycle::{
     DeletePodOutcome, HostCleanupStore, LifecycleConfig, LifecycleError, LifecycleStreamDiscovery,
     LifecycleStreamSnapshot, MAX_POD_GRACE_PERIOD_SECS, MIN_POD_GRACE_PERIOD_SECS,
@@ -32,18 +35,18 @@ use workspace_controller::metering::{
     Clock, KernelMeteringClient, MeteringConfig, MeteringError, MeteringReconciler,
     MeteringStreamDiscovery, MetricsSource, PendingBucketBuffer, PendingBucketKey, PendingPayload,
     PodMetricSample, PodOwnership, StreamHostMetrics, StreamMeteringTarget, UsageAppendOutcome,
-    UsageAppendRequest, UsageEntry, UtcHourBucket, aggregate_stream_usage, parse_k8s_storage_bytes,
-    parse_prom_cpu_seconds_to_millicore_seconds, parse_prom_memory_byte_seconds_to_mib_seconds,
-    pvc_storage_gib_hours_in_bucket,
+    UsageAppendReceipt, UsageAppendRequest, UsageEntry, UtcHourBucket, aggregate_stream_usage,
+    parse_k8s_storage_bytes, parse_prom_cpu_seconds_to_millicore_seconds,
+    parse_prom_memory_byte_seconds_to_mib_seconds, pvc_storage_gib_hours_in_bucket,
 };
 use workspace_controller::quiesce::{
-    FINDING_DELETE_NOT_DETACHED, FINDING_IDENTITY_MISMATCH, FINDING_LIFECYCLE_TRANSITION_FORBIDDEN,
-    FINDING_NOT_QUIESCED, FINDING_OPEN_HOLDS, FINDING_OPEN_RUNS, FINDING_OPEN_TIMERS,
-    FINDING_UNREACHABLE, FINDING_USES_KERNEL_DISABLE_REQUIRES_STOPPED,
-    FINDING_USES_KERNEL_ENABLE_DURING_DRAIN_EXIT, KernelQuiesceClient, QuiesceAck, QuiesceConfig,
-    QuiesceError, QuiesceReconciler, QuiesceStreamOutcome, QuiesceStreamSnapshot,
-    QuiesceStreamSource, ROUTE_STREAM_OPEN, ROUTE_STREAM_QUIESCE, ROUTE_STREAM_RESUME,
-    StreamOpenStatus, compute_exponential_backoff, evaluate_pr_quiesce_gate,
+    FINDING_DELETE_NOT_DETACHED, FINDING_LIFECYCLE_TRANSITION_FORBIDDEN, FINDING_NOT_QUIESCED,
+    FINDING_OPEN_HOLDS, FINDING_OPEN_RUNS, FINDING_OPEN_TIMERS, FINDING_UNREACHABLE,
+    FINDING_USES_KERNEL_DISABLE_REQUIRES_STOPPED, FINDING_USES_KERNEL_ENABLE_DURING_DRAIN_EXIT,
+    KernelQuiesceClient, OpenHoldRef, OpenTimerRef, QuiesceAck, QuiesceConfig, QuiesceError,
+    QuiesceReconciler, QuiesceStreamOutcome, QuiesceStreamSnapshot, QuiesceStreamSource,
+    ROUTE_STREAM_OPEN, ROUTE_STREAM_QUIESCE, ROUTE_STREAM_RESUME, StreamOpenStatus,
+    compute_exponential_backoff, evaluate_pr_quiesce_gate,
 };
 use workspace_controller::rbac::{
     CLUSTER_ROLE_BINDING_KIND, CLUSTER_ROLE_KIND, RBAC_API_GROUP, RbacError,
@@ -53,6 +56,7 @@ use workspace_controller::rbac::{
 };
 use workspace_model::declarations::{StreamSpec, UsageKindSpec, UsageKindsSpec};
 use workspace_model::domain::{AccessMode, DnsLabel, Lifecycle, PoolKind, RuntimeKind, StreamName};
+use workspace_model::error::Redacted;
 
 #[allow(
     unexpected_cfgs,
@@ -817,21 +821,43 @@ impl KernelQuiesceClient for RecordingQuiesceClient {
     ) -> Result<QuiesceAck, QuiesceError> {
         *self.quiesce_calls.lock().unwrap() += 1;
         Ok(QuiesceAck {
-            factory: factory.to_owned(),
-            stream: stream.to_owned(),
-            quiesced: true,
-            seq: 1,
+            chain: format!("stream/{factory}/{stream}"),
+            chain_seq: 1,
         })
     }
 
     async fn stream_resume(&self, factory: &str, stream: &str) -> Result<QuiesceAck, QuiesceError> {
         *self.resume_calls.lock().unwrap() += 1;
         Ok(QuiesceAck {
-            factory: factory.to_owned(),
-            stream: stream.to_owned(),
-            quiesced: false,
-            seq: 2,
+            chain: format!("stream/{factory}/{stream}"),
+            chain_seq: 2,
         })
+    }
+}
+
+fn make_open_status(
+    quiesced: bool,
+    runs: usize,
+    holds: usize,
+    timers: usize,
+    seq: u64,
+) -> StreamOpenStatus {
+    StreamOpenStatus {
+        quiesced,
+        runs: (0..runs).map(|i| format!("run-{i}")).collect(),
+        holds: (0..holds)
+            .map(|i| OpenHoldRef {
+                hold: format!("hold-{i}"),
+                run: format!("run-{i}"),
+            })
+            .collect(),
+        timers: (0..timers)
+            .map(|i| OpenTimerRef {
+                run: format!("run-{i}"),
+                due: 1_764_000_000_000 + u64::try_from(i).unwrap(),
+            })
+            .collect(),
+        seq,
     }
 }
 
@@ -883,7 +909,8 @@ async fn ws8b_exhaustive_k4_quiesce_gate_and_non_kernel_zero_calls() {
     }
 
     // 2. For `usesKernel: true`, `draining -> sleeping` and `draining -> detached` admit IFF
-    //    `quiesced == true && runs == 0 && holds == 0 && timers == 0` with matching identity.
+    //    `quiesced == true && runs.is_empty() && holds.is_empty() && timers.is_empty()` with a
+    //    valid `#139` wire status (`seq <= 2^53 - 1` and valid identifiers).
     for target_lc in [Lifecycle::Sleeping, Lifecycle::Detached] {
         let base = BTreeMap::from([(
             stream.to_owned(),
@@ -892,18 +919,10 @@ async fn ws8b_exhaustive_k4_quiesce_gate_and_non_kernel_zero_calls() {
         let head = BTreeMap::from([(stream.to_owned(), make_stream_spec(stream, target_lc, true))]);
 
         for quiesced in [false, true] {
-            for runs in [0_u64, 1, 5, u64::MAX] {
-                for holds in [0_u64, 1, 3] {
-                    for timers in [0_u64, 1, 2] {
-                        let status = StreamOpenStatus {
-                            factory: factory.to_owned(),
-                            stream: stream.to_owned(),
-                            quiesced,
-                            runs,
-                            holds,
-                            timers,
-                            seq: 42,
-                        };
+            for runs in [0_usize, 1, 3] {
+                for holds in [0_usize, 1, 2] {
+                    for timers in [0_usize, 1, 2] {
+                        let status = make_open_status(quiesced, runs, holds, timers, 42);
                         let client = RecordingQuiesceClient::with_open(Ok(status));
                         let report = evaluate_pr_quiesce_gate(factory, &base, &head, &client).await;
 
@@ -945,29 +964,21 @@ async fn ws8b_exhaustive_k4_quiesce_gate_and_non_kernel_zero_calls() {
             }
         }
 
-        // Identity mismatch and every kernel error MUST fail closed.
-        let wrong_id = StreamOpenStatus {
-            factory: "other-fac".to_owned(),
-            stream: stream.to_owned(),
-            quiesced: true,
-            runs: 0,
-            holds: 0,
-            timers: 0,
-            seq: 1,
-        };
-        let mismatched_report = evaluate_pr_quiesce_gate(
+        // Malformed wire status (`seq > MAX_CANONICAL_INT`) and every kernel error MUST fail closed.
+        let invalid_seq = make_open_status(true, 0, 0, 0, MAX_CANONICAL_INT + 1);
+        let invalid_report = evaluate_pr_quiesce_gate(
             factory,
             &base,
             &head,
-            &RecordingQuiesceClient::with_open(Ok(wrong_id)),
+            &RecordingQuiesceClient::with_open(Ok(invalid_seq)),
         )
         .await;
-        assert!(!mismatched_report.is_ok());
+        assert!(!invalid_report.is_ok());
         assert!(
-            mismatched_report
+            invalid_report
                 .findings
                 .iter()
-                .any(|f| f.code == FINDING_IDENTITY_MISMATCH)
+                .any(|f| f.code == FINDING_UNREACHABLE)
         );
 
         for err in [
@@ -1003,15 +1014,7 @@ async fn ws8b_exhaustive_k4_quiesce_gate_and_non_kernel_zero_calls() {
     }
 
     // 3. Defense-in-depth W34 bypasses are always rejected.
-    let ok_client = RecordingQuiesceClient::with_open(Ok(StreamOpenStatus {
-        factory: factory.to_owned(),
-        stream: stream.to_owned(),
-        quiesced: true,
-        runs: 0,
-        holds: 0,
-        timers: 0,
-        seq: 1,
-    }));
+    let ok_client = RecordingQuiesceClient::with_open(Ok(make_open_status(true, 0, 0, 0, 1)));
 
     // Direct `active -> sleeping` with `usesKernel: true`.
     let active_to_sleep = evaluate_pr_quiesce_gate(
@@ -1091,47 +1094,13 @@ async fn ws8b_exhaustive_k4_quiesce_gate_and_non_kernel_zero_calls() {
                     )]);
 
                     let scenarios: [(bool, bool, bool, Result<StreamOpenStatus, QuiesceError>); 4] = [
-                        (
-                            true,
-                            true,
-                            true,
-                            Ok(StreamOpenStatus {
-                                factory: factory.to_owned(),
-                                stream: stream.to_owned(),
-                                quiesced: true,
-                                runs: 0,
-                                holds: 0,
-                                timers: 0,
-                                seq: 1,
-                            }),
-                        ),
-                        (
-                            true,
-                            true,
-                            false,
-                            Ok(StreamOpenStatus {
-                                factory: factory.to_owned(),
-                                stream: stream.to_owned(),
-                                quiesced: true,
-                                runs: 1,
-                                holds: 0,
-                                timers: 0,
-                                seq: 1,
-                            }),
-                        ),
+                        (true, true, true, Ok(make_open_status(true, 0, 0, 0, 1))),
+                        (true, true, false, Ok(make_open_status(true, 1, 0, 0, 1))),
                         (
                             true,
                             false,
                             true,
-                            Ok(StreamOpenStatus {
-                                factory: "other-fac".to_owned(),
-                                stream: stream.to_owned(),
-                                quiesced: true,
-                                runs: 0,
-                                holds: 0,
-                                timers: 0,
-                                seq: 1,
-                            }),
+                            Ok(make_open_status(true, 0, 0, 0, MAX_CANONICAL_INT + 1)),
                         ),
                         (
                             false,
@@ -1144,18 +1113,18 @@ async fn ws8b_exhaustive_k4_quiesce_gate_and_non_kernel_zero_calls() {
                         ),
                     ];
 
-                    for (reachable, id_ok, drained, resp) in scenarios {
+                    for (reachable, valid_resp, drained, resp) in scenarios {
                         let client = RecordingQuiesceClient::with_open(resp);
                         let report = evaluate_pr_quiesce_gate(factory, &base, &head, &client).await;
                         let model = kani_model::classify_k4_pr_gate(
-                            base_lc, head_lc, base_k, head_k, false, reachable, id_ok, drained,
+                            base_lc, head_lc, base_k, head_k, false, reachable, valid_resp, drained,
                         );
                         let (open_calls, quiesce_calls, resume_calls) = client.counts();
 
                         assert_eq!(
                             report.is_ok(),
                             model.admitted,
-                            "K4 gate diverged from Kani model on ({base_lc}, k={base_k}) -> ({head_lc}, k={head_k}), reachable={reachable}, id_ok={id_ok}, drained={drained}: {report:?}"
+                            "K4 gate diverged from Kani model on ({base_lc}, k={base_k}) -> ({head_lc}, k={head_k}), reachable={reachable}, valid_resp={valid_resp}, drained={drained}: {report:?}"
                         );
                         assert_eq!(
                             open_calls > 0,
@@ -1226,12 +1195,18 @@ impl QuiesceStreamSource for DummyQuiesceSource {
 
 #[tokio::test]
 async fn ws8b_quiesce_reconciler_and_module_emits_zero_stop_actions() {
+    let transport = KernelTransportConfig::bearer_http(
+        "http://127.0.0.1:18443",
+        BearerTokenSource::Static(Redacted::new("test-loopback-token".to_owned())),
+        None,
+        Duration::from_secs(2),
+    )
+    .unwrap();
     let cfg = QuiesceConfig::new(
         DnsLabel::parse("inst-q", "installationName").unwrap(),
         DnsLabel::parse("fac-q", "factory").unwrap(),
         "ws.q.example",
-        "http://127.0.0.1:18443",
-        Duration::from_secs(2),
+        transport,
         Duration::from_secs(30),
         Duration::from_millis(50),
         Duration::from_secs(5),
@@ -1241,15 +1216,7 @@ async fn ws8b_quiesce_reconciler_and_module_emits_zero_stop_actions() {
 
     // Non-kernel Streams NEVER trigger any kernel call across all 4 lifecycles.
     for lifecycle in ALL_LIFECYCLES {
-        let client = RecordingQuiesceClient::with_open(Ok(StreamOpenStatus {
-            factory: "fac-q".to_owned(),
-            stream: "alpha".to_owned(),
-            quiesced: false,
-            runs: 0,
-            holds: 0,
-            timers: 0,
-            seq: 1,
-        }));
+        let client = RecordingQuiesceClient::with_open(Ok(make_open_status(false, 0, 0, 0, 1)));
         let reconciler = QuiesceReconciler::new(cfg.clone(), DummyQuiesceSource, client.clone());
         let snap = QuiesceStreamSnapshot {
             name: stream.clone(),
@@ -1265,15 +1232,13 @@ async fn ws8b_quiesce_reconciler_and_module_emits_zero_stop_actions() {
     // Kernel Streams across all 4 lifecycles ONLY call stream_open / stream_quiesce / stream_resume.
     for lifecycle in ALL_LIFECYCLES {
         for observed_quiesced in [false, true] {
-            let client = RecordingQuiesceClient::with_open(Ok(StreamOpenStatus {
-                factory: "fac-q".to_owned(),
-                stream: "alpha".to_owned(),
-                quiesced: observed_quiesced,
-                runs: 0,
-                holds: 0,
-                timers: 0,
-                seq: 7,
-            }));
+            let client = RecordingQuiesceClient::with_open(Ok(make_open_status(
+                observed_quiesced,
+                0,
+                0,
+                0,
+                7,
+            )));
             let reconciler =
                 QuiesceReconciler::new(cfg.clone(), DummyQuiesceSource, client.clone());
             let snap = QuiesceStreamSnapshot {
@@ -1541,17 +1506,10 @@ fn collect_all_json_keys<'a>(val: &'a serde_json::Value, out: &mut BTreeSet<&'a 
 
 #[test]
 fn ws8c_serialized_metering_payloads_never_contain_price_or_currency_keys_w21() {
-    let allowed_root_keys: BTreeSet<&str> = [
-        "factory",
-        "stream",
-        "task",
-        "idempotency_key",
-        "hour_utc",
-        "entries",
-    ]
-    .into_iter()
-    .collect();
-    let allowed_entry_keys: BTreeSet<&str> = ["kind", "quantity"].into_iter().collect();
+    let allowed_root_keys: BTreeSet<&str> =
+        ["factory", "stream", "task", "key", "from", "to", "used"]
+            .into_iter()
+            .collect();
     let forbidden_w21_tokens = [
         "price", "cost", "rate", "currency", "usd", "eur", "gbp", "amount", "tariff", "invoice",
         "charge", "money", "fee", "billing", "subtotal",
@@ -1585,7 +1543,7 @@ fn ws8c_serialized_metering_payloads_never_contain_price_or_currency_keys_w21() 
                 },
                 UsageEntry {
                     kind: k_node.to_owned(),
-                    quantity: u64::MAX,
+                    quantity: MAX_CANONICAL_INT,
                 },
             ],
         )
@@ -1596,13 +1554,12 @@ fn ws8c_serialized_metering_payloads_never_contain_price_or_currency_keys_w21() 
         let root_keys: BTreeSet<&str> = obj.keys().map(String::as_str).collect();
         assert_eq!(root_keys, allowed_root_keys);
 
-        let entries = obj.get("entries").unwrap().as_array().unwrap();
-        assert_eq!(entries.len(), 4);
-        for item in entries {
-            let entry_obj = item.as_object().unwrap();
-            let entry_keys: BTreeSet<&str> = entry_obj.keys().map(String::as_str).collect();
-            assert_eq!(entry_keys, allowed_entry_keys);
-            let qty = entry_obj.get("quantity").unwrap();
+        let used = obj.get("used").unwrap().as_object().unwrap();
+        assert_eq!(used.len(), 4);
+        let expected_kinds: BTreeSet<&str> = [k_cpu, k_mem, k_vol, k_node].into_iter().collect();
+        let actual_kinds: BTreeSet<&str> = used.keys().map(String::as_str).collect();
+        assert_eq!(actual_kinds, expected_kinds);
+        for qty in used.values() {
             assert!(qty.is_u64() && qty.as_u64().unwrap() > 0);
         }
 
@@ -1620,9 +1577,11 @@ fn ws8c_serialized_metering_payloads_never_contain_price_or_currency_keys_w21() 
     }
 
     // Deserialization rejects any attempt to smuggle price/currency fields (`deny_unknown_fields`).
+    let from_ms = u64::try_from(bucket.start_unix_secs()).unwrap() * 1_000;
+    let to_ms = u64::try_from(bucket.end_unix_secs()).unwrap() * 1_000;
     for forbidden_field in ["price", "cost", "currency", "rate", "usd"] {
         let smuggled_req = format!(
-            r#"{{"factory":"f","stream":"alpha","task":"betrieb/alpha","idempotency_key":"host-usage/alpha/2026-11-24T14Z","hour_utc":"2026-11-24T14Z","entries":[{{"kind":"cpu","quantity":10}}],"{forbidden_field}":1}}"#
+            r#"{{"factory":"f","stream":"alpha","task":"betrieb/alpha","key":"host-usage.f.alpha.2026-11-24T14Z","from":{from_ms},"to":{to_ms},"used":{{"cpu":10}},"{forbidden_field}":1}}"#
         );
         assert!(serde_json::from_str::<UsageAppendRequest>(&smuggled_req).is_err());
 
@@ -1677,15 +1636,6 @@ struct RecordingMeteringKernel {
 }
 
 impl KernelMeteringClient for RecordingMeteringKernel {
-    async fn stream_tasks(
-        &self,
-        _factory: &str,
-        _stream: &StreamName,
-        _bucket: UtcHourBucket,
-    ) -> Result<BTreeSet<String>, MeteringError> {
-        Ok(BTreeSet::new())
-    }
-
     async fn usage_append(
         &self,
         request: &UsageAppendRequest,
@@ -1693,8 +1643,12 @@ impl KernelMeteringClient for RecordingMeteringKernel {
         self.booked_keys
             .lock()
             .unwrap()
-            .push(request.idempotency_key.clone());
-        Ok(UsageAppendOutcome::Accepted)
+            .push(request.idempotency_key().to_owned());
+        Ok(UsageAppendOutcome::Recorded(UsageAppendReceipt {
+            chain: format!("betrieb/{}", request.stream.as_str()),
+            chain_seq: 1,
+            key: request.key.clone(),
+        }))
     }
 }
 
@@ -1739,6 +1693,7 @@ async fn ws8c_bounded_backfill_never_drops_unacknowledged_buckets_within_capacit
 
         for (hour_id, key) in &pairs {
             let out = buf.upsert(
+                "fac-buf",
                 key.clone(),
                 PendingPayload::AwaitingMetrics {
                     target: target.clone(),
@@ -1765,7 +1720,7 @@ async fn ws8c_bounded_backfill_never_drops_unacknowledged_buckets_within_capacit
             let entry = buf
                 .get(key)
                 .expect("every unacknowledged bucket must remain buffered");
-            assert_eq!(entry.idempotency_key, key.idempotency_key());
+            assert_eq!(entry.idempotency_key, key.idempotency_key("fac-buf"));
             assert_eq!(entry.attempts, 1);
             assert_eq!(model.attempts_of(*hour_id), Some(1));
             assert_eq!(model.stage_of(*hour_id), Some(0));
@@ -1794,13 +1749,18 @@ async fn ws8c_bounded_backfill_never_drops_unacknowledged_buckets_within_capacit
         );
         assert_eq!(model.stage_of(*sample_id), Some(2));
 
-        let adv = buf.upsert(sample_key.clone(), PendingPayload::Ready(ready_req.clone()));
+        let adv = buf.upsert(
+            "fac-buf",
+            sample_key.clone(),
+            PendingPayload::Ready(ready_req.clone()),
+        );
         let (m_adv_ins, m_adv_evict) = model.upsert(*sample_id, 2);
         assert_eq!(adv.inserted_new, m_adv_ins);
         assert_eq!(adv.evicted.is_some(), m_adv_evict.is_some());
         assert!(!adv.inserted_new && adv.evicted.is_none());
 
         let downgrade_attempt = buf.upsert(
+            "fac-buf",
             sample_key.clone(),
             PendingPayload::AwaitingMetrics {
                 target: target.clone(),
@@ -1821,6 +1781,7 @@ async fn ws8c_bounded_backfill_never_drops_unacknowledged_buckets_within_capacit
         let older_bucket = UtcHourBucket::new(2026, 11, 24, 0).unwrap();
         let older_key = PendingBucketKey::new(older_bucket, stream.clone());
         let older_out = buf.upsert(
+            "fac-buf",
             older_key.clone(),
             PendingPayload::AwaitingMetrics {
                 target: target.clone(),
@@ -1850,6 +1811,7 @@ async fn ws8c_bounded_backfill_never_drops_unacknowledged_buckets_within_capacit
             UtcHourBucket::new(2026, 11, 24, u8::try_from(cap + 1).unwrap()).unwrap();
         let extra_key = PendingBucketKey::new(extra_bucket, stream.clone());
         let overflow = buf.upsert(
+            "fac-buf",
             extra_key,
             PendingPayload::AwaitingMetrics {
                 target: target.clone(),
@@ -1885,11 +1847,18 @@ async fn ws8c_bounded_backfill_never_drops_unacknowledged_buckets_within_capacit
             }
         })
         .collect();
+    let metering_transport = KernelTransportConfig::bearer_http(
+        "http://127.0.0.1:18443",
+        BearerTokenSource::Static(Redacted::new("test-loopback-token".to_owned())),
+        None,
+        Duration::from_secs(5),
+    )
+    .unwrap();
     let cfg = MeteringConfig::new(
         DnsLabel::parse("inst-bf", "installationName").unwrap(),
         DnsLabel::parse("fac-bf", "factory").unwrap(),
         "ws.bf.example",
-        "http://127.0.0.1:18443",
+        metering_transport,
         "http://127.0.0.1:19090/api/v1/query",
         UsageKindsSpec {
             cpu: UsageKindSpec {
@@ -1912,7 +1881,6 @@ async fn ws8c_bounded_backfill_never_drops_unacknowledged_buckets_within_capacit
         Duration::from_secs(60),
         24,
         16, // < 12 * 24 = 288, yet >= 12 streams per hour!
-        Duration::from_secs(5),
     )
     .unwrap()
     .with_settle_delay(Duration::from_secs(0))
