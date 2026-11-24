@@ -1,0 +1,382 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.workspace.example.org/v1/harness-report.schema.json",
+  "title": "Workspace Cloud Development Harness Evidence and Timing Report",
+  "description": "Strict Draft 2020-12 schema for WS2a/WS2b harness execution reports (SPEC.md §13).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "runId",
+    "prNumber",
+    "installationName",
+    "executionMode",
+    "dryRun",
+    "startedAt",
+    "finishedAt",
+    "totalElapsedMs",
+    "overallStatus",
+    "preflight",
+    "classification",
+    "matrix",
+    "requirements",
+    "facts",
+    "teardown"
+  ],
+  "properties": {
+    "schema": {
+      "type": "string",
+      "const": "workspaces/harness-report/v1"
+    },
+    "runId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "prNumber": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "installationName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 63
+    },
+    "executionMode": {
+      "type": "string",
+      "enum": [
+        "isolated_dev_host",
+        "exclusive_dev_host",
+        "throwaway_host"
+      ]
+    },
+    "dryRun": {
+      "type": "boolean"
+    },
+    "startedAt": {
+      "type": "string",
+      "minLength": 20
+    },
+    "finishedAt": {
+      "type": "string",
+      "minLength": 20
+    },
+    "totalElapsedMs": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "overallStatus": {
+      "type": "string",
+      "enum": [
+        "PASS",
+        "FAIL"
+      ]
+    },
+    "preflight": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "profile",
+        "mode",
+        "elapsedMs",
+        "summary",
+        "detail"
+      ],
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": [
+            "PASS",
+            "FAIL"
+          ]
+        },
+        "profile": {
+          "type": "string",
+          "minLength": 1
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "dry-run",
+            "live"
+          ]
+        },
+        "elapsedMs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "summary": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "total",
+            "applicable",
+            "passed",
+            "failed",
+            "skipped"
+          ],
+          "properties": {
+            "total": { "type": "integer", "minimum": 0 },
+            "applicable": { "type": "integer", "minimum": 0 },
+            "passed": { "type": "integer", "minimum": 0 },
+            "failed": { "type": "integer", "minimum": 0 },
+            "skipped": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "detail": {
+          "type": "string"
+        }
+      }
+    },
+    "classification": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mode",
+        "requiresLease",
+        "requiresThrowaway",
+        "preflightProfile",
+        "changedPaths",
+        "reasons"
+      ],
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "isolated_dev_host",
+            "exclusive_dev_host",
+            "throwaway_host"
+          ]
+        },
+        "requiresLease": { "type": "boolean" },
+        "requiresThrowaway": { "type": "boolean" },
+        "preflightProfile": { "type": "string", "minLength": 1 },
+        "changedPaths": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "reasons": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "lease": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": [
+        "acquired",
+        "leaseName",
+        "namespace",
+        "holderIdentity",
+        "tookOverExpired",
+        "previousHolder",
+        "leaseTransitions",
+        "drainedWaitMs",
+        "elapsedMs",
+        "resourceVersion"
+      ],
+      "properties": {
+        "acquired": { "type": "boolean" },
+        "leaseName": { "type": "string", "minLength": 1 },
+        "namespace": { "type": "string", "minLength": 1 },
+        "holderIdentity": { "type": "string", "minLength": 1 },
+        "tookOverExpired": { "type": "boolean" },
+        "previousHolder": { "type": ["string", "null"] },
+        "leaseTransitions": { "type": "integer", "minimum": 0 },
+        "drainedWaitMs": { "type": "integer", "minimum": 0 },
+        "elapsedMs": { "type": "integer", "minimum": 0 },
+        "resourceVersion": { "type": ["string", "null"] }
+      }
+    },
+    "throwawayDispatch": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": [
+        "mode",
+        "prNumber",
+        "clusterName",
+        "provisioningSource",
+        "preflightProfile",
+        "requiresOwnerApproval",
+        "teardownRequired",
+        "executed",
+        "reasons",
+        "changedPaths"
+      ],
+      "properties": {
+        "mode": { "type": "string", "const": "throwaway_host" },
+        "prNumber": { "type": "integer", "minimum": 1 },
+        "clusterName": { "type": "string", "minLength": 1 },
+        "provisioningSource": { "type": "string", "minLength": 1 },
+        "preflightProfile": { "type": "string", "minLength": 1 },
+        "requiresOwnerApproval": { "type": "boolean" },
+        "teardownRequired": { "type": "boolean" },
+        "executed": { "type": "boolean" },
+        "reasons": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "changedPaths": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "matrix": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "streamCount",
+        "selectedSize",
+        "clearanceDataClass",
+        "elevatedDataClass",
+        "streams",
+        "offersReachesPairs",
+        "adminSnapshotStream",
+        "w9NonKernelStreams"
+      ],
+      "properties": {
+        "streamCount": { "type": "integer", "minimum": 0 },
+        "selectedSize": { "type": "string" },
+        "clearanceDataClass": { "type": "string" },
+        "elevatedDataClass": { "type": "string" },
+        "streams": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "slug",
+              "namespace",
+              "access",
+              "pool",
+              "runtime",
+              "dataClass",
+              "usesKernel",
+              "size",
+              "ring"
+            ],
+            "properties": {
+              "name": { "type": "string", "minLength": 1, "maxLength": 35 },
+              "slug": { "type": "string", "minLength": 1 },
+              "namespace": { "type": "string", "minLength": 1, "maxLength": 63 },
+              "access": { "type": "string", "enum": ["gitops", "admin"] },
+              "pool": { "type": "string", "enum": ["shared", "own"] },
+              "runtime": { "type": "string", "enum": ["default", "sandboxed"] },
+              "dataClass": { "type": "string", "minLength": 1 },
+              "usesKernel": { "type": "boolean" },
+              "size": { "type": "string", "minLength": 1 },
+              "ring": { "type": "integer", "minimum": 0 }
+            }
+          }
+        },
+        "offersReachesPairs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "reachingStream",
+              "offeringStream",
+              "service",
+              "port",
+              "dataClass"
+            ],
+            "properties": {
+              "reachingStream": { "type": "string", "minLength": 1 },
+              "offeringStream": { "type": "string", "minLength": 1 },
+              "service": { "type": "string", "minLength": 1 },
+              "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+              "dataClass": { "type": "string", "minLength": 1 }
+            }
+          }
+        },
+        "adminSnapshotStream": { "type": ["string", "null"] },
+        "w9NonKernelStreams": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "requirements": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/requirementEntry" }
+    },
+    "facts": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/factEntry" }
+    },
+    "teardown": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "executed",
+        "ok",
+        "elapsedMs",
+        "stagesCompleted",
+        "leakedCount",
+        "leakedObjects",
+        "scanErrors"
+      ],
+      "properties": {
+        "executed": { "type": "boolean" },
+        "ok": { "type": "boolean" },
+        "elapsedMs": { "type": "integer", "minimum": 0 },
+        "stagesCompleted": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "leakedCount": { "type": "integer", "minimum": 0 },
+        "leakedObjects": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "name", "namespace", "scope", "ref", "reason"],
+            "properties": {
+              "kind": { "type": "string", "minLength": 1 },
+              "name": { "type": "string", "minLength": 1 },
+              "namespace": { "type": ["string", "null"] },
+              "scope": { "type": "string", "enum": ["cluster", "namespaced"] },
+              "ref": { "type": "string", "minLength": 1 },
+              "reason": { "type": "string", "minLength": 1 }
+            }
+          }
+        },
+        "scanErrors": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "requirementEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "status", "elapsedMs", "streamNames", "detail"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^W[1-9][0-9]*$" },
+        "status": { "type": "string", "enum": ["PASS", "FAIL", "SKIPPED", "NOT_RUN"] },
+        "elapsedMs": { "type": "integer", "minimum": 0 },
+        "streamNames": { "type": "array", "items": { "type": "string" } },
+        "detail": { "type": "string" }
+      }
+    },
+    "factEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "status", "elapsedMs", "streamNames", "detail"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^U[1-9][0-9]*$" },
+        "status": { "type": "string", "enum": ["PASS", "FAIL", "SKIPPED", "NOT_RUN"] },
+        "elapsedMs": { "type": "integer", "minimum": 0 },
+        "streamNames": { "type": "array", "items": { "type": "string" } },
+        "detail": { "type": "string" }
+      }
+    }
+  }
+}
