@@ -6,6 +6,7 @@ and penetration-harness dry-run tests for charts/installation WS3a policies, Pri
 
 from __future__ import annotations
 
+import base64
 import copy
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -19,6 +20,7 @@ import sys
 import tempfile
 from typing import Any
 import unittest
+from unittest import mock
 
 import jsonschema
 import yaml
@@ -297,7 +299,7 @@ class _Tok:
 _CEL_TOKEN_SPEC: tuple[tuple[str, str], ...] = (
     ("WS", r"[ \t\r\n]+"),
     ("OP2", r"&&|\|\||==|!=|<=|>="),
-    ("OP1", r"[!<>+?:,\[\]\{\}\(\)\.]"),
+    ("OP1", r"[!<>+*/%?:,\[\]\{\}\(\)\.]"),
     ("STR", r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\''),
     ("INT", r"-?[0-9]+"),
     ("IDENT", r"[A-Za-z_][A-Za-z0-9_]*"),
@@ -398,10 +400,17 @@ class _CelParser:
         return node
 
     def parse_add(self) -> tuple[Any, ...]:
-        node = self.parse_unary()
+        node = self.parse_mul()
         while self.peek().kind == "+":
             self.eat("+")
-            node = ("add", node, self.parse_unary())
+            node = ("add", node, self.parse_mul())
+        return node
+
+    def parse_mul(self) -> tuple[Any, ...]:
+        node = self.parse_unary()
+        while self.peek().kind in {"*", "/", "%"}:
+            op = self.eat().kind
+            node = ("mul", op, node, self.parse_unary())
         return node
 
     def parse_unary(self) -> tuple[Any, ...]:
@@ -567,6 +576,17 @@ def _eval_ast(node: tuple[Any, ...], env: dict[str, Any]) -> Any:
         lhs = _eval_ast(node[1], env)
         rhs = _eval_ast(node[2], env)
         return lhs + rhs
+    if op == "mul":
+        mul_op, lhs_ast, rhs_ast = node[1], node[2], node[3]
+        lhs = _eval_ast(lhs_ast, env)
+        rhs = _eval_ast(rhs_ast, env)
+        if mul_op == "*":
+            return lhs * rhs
+        if mul_op == "/":
+            return int(lhs // rhs)
+        if mul_op == "%":
+            return lhs % rhs
+        raise CelEvalError(f"unsupported mul op {mul_op!r}")
     if op == "rel":
         rel_op, lhs_ast, rhs_ast = node[1], node[2], node[3]
         lhs = _eval_ast(lhs_ast, env)
@@ -618,9 +638,38 @@ def _eval_ast(node: tuple[Any, ...], env: dict[str, Any]) -> Any:
             if len(args) != 1:
                 raise CelEvalError("size() takes 1 argument")
             return len(_eval_ast(args[0], env))
+        if fn_name == "string":
+            if len(args) != 1:
+                raise CelEvalError("string() takes 1 argument")
+            val = _eval_ast(args[0], env)
+            if isinstance(val, bytes):
+                return val.decode("utf-8")
+            return str(val)
+        if fn_name == "bytes":
+            if len(args) != 1:
+                raise CelEvalError("bytes() takes 1 argument")
+            val = _eval_ast(args[0], env)
+            if isinstance(val, bytes):
+                return val
+            if isinstance(val, str):
+                return val.encode("utf-8")
+            raise CelEvalError(f"bytes() requires str or bytes, got {type(val)}")
         raise CelEvalError(f"unsupported function {fn_name!r}")
     if op == "method":
         recv_ast, method, args = node[1], node[2], node[3]
+        if recv_ast == ("var", "base64"):
+            if len(args) != 1:
+                raise CelEvalError(f"base64.{method}() takes 1 argument")
+            arg = _eval_ast(args[0], env)
+            if method == "encode":
+                if not isinstance(arg, bytes):
+                    raise CelEvalError(f"base64.encode requires bytes, got {type(arg)}")
+                return base64.b64encode(arg).decode("ascii")
+            if method == "decode":
+                if not isinstance(arg, str):
+                    raise CelEvalError(f"base64.decode requires str, got {type(arg)}")
+                return base64.b64decode(arg, validate=True)
+            raise CelEvalError(f"unsupported base64.{method}")
         recv = _eval_ast(recv_ast, env)
         if method in {"all", "exists"}:
             if len(args) != 2 or args[0][0] != "var":
@@ -649,6 +698,19 @@ def _eval_ast(node: tuple[Any, ...], env: dict[str, Any]) -> Any:
             if not isinstance(recv, str) or not isinstance(prefix, str):
                 raise CelEvalError("startsWith requires strings")
             return recv.startswith(prefix)
+        if method == "endsWith":
+            suffix = _eval_ast(args[0], env)
+            if not isinstance(recv, str) or not isinstance(suffix, str):
+                raise CelEvalError("endsWith requires strings")
+            return recv.endswith(suffix)
+        if method == "substring":
+            if not isinstance(recv, str) or len(args) not in {1, 2}:
+                raise CelEvalError("substring requires string receiver and 1-2 int args")
+            start = _eval_ast(args[0], env)
+            if len(args) == 1:
+                return recv[start:]
+            end = _eval_ast(args[1], env)
+            return recv[start:end]
         if method == "matches":
             pattern = _eval_ast(args[0], env)
             if not isinstance(recv, str) or not isinstance(pattern, str):
@@ -713,6 +775,20 @@ def _policy_matches_request(
     return True
 
 
+def _normalize_secret_for_admission(secret: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Mirrors Kubernetes SecretStrategy merging `stringData` into base64-encoded `data` before VAP."""
+    if secret is None:
+        return None
+    out = copy.deepcopy(secret)
+    string_data = out.pop("stringData", None)
+    if isinstance(string_data, dict):
+        data = dict(out.get("data") or {})
+        for k, v in string_data.items():
+            data[k] = base64.b64encode(str(v).encode("utf-8")).decode("ascii")
+        out["data"] = data
+    return out
+
+
 def evaluate_admission(
     policies: dict[str, dict[str, Any]],
     bindings: dict[str, dict[str, Any]],
@@ -726,6 +802,9 @@ def evaluate_admission(
     request_namespace: str = "",
 ) -> list[tuple[str, str]]:
     """Evaluates all matching rendered ValidatingAdmissionPolicies; returns list of (policy_name, message) denials."""
+    if resource == "secrets":
+        obj = _normalize_secret_for_admission(obj)
+        old_obj = _normalize_secret_for_admission(old_obj)
     # For Namespace resources, Kubernetes evaluates namespaceSelector against the Namespace's own labels.
     if resource == "namespaces":
         target_ns = old_obj if operation == "DELETE" else obj
@@ -1250,6 +1329,11 @@ class InstallationPoliciesTests(unittest.TestCase):
                         "namespace": inst["delivery"]["namespace"],
                         "labels": {"argocd.argoproj.io/secret-type": "cluster"},
                     },
+                    "data": {
+                        "server": base64.b64encode(
+                            f"https://vc-{stream}.stream-{stream}.svc:443".encode("utf-8")
+                        ).decode("ascii"),
+                    },
                 }
                 self.assertEqual(
                     evaluate_admission(
@@ -1329,6 +1413,38 @@ class InstallationPoliciesTests(unittest.TestCase):
                 # Missing pool label on Stream namespace fails closed
                 ns_bad_pool = copy.deepcopy(ns_shared_def_kern); del ns_bad_pool["metadata"]["labels"][f"{prefix}/pool"]
                 assert_a1_denied(self._valid_pod(inst, stream), ns_bad_pool)
+
+                # M1: Syncer ServiceAccount (vc-<stream> or vc-vc-<stream>) creating an unmarked pod posing
+                # as a control-plane pod must be refused by all pod policies, while kube-system controller succeeds.
+                cp_pose = self._valid_pod(inst, stream, synced=False)
+                for syncer_sa in (
+                    f"system:serviceaccount:stream-{stream}:vc-{stream}",
+                    f"system:serviceaccount:stream-{stream}:vc-vc-{stream}",
+                ):
+                    denials = evaluate_admission(
+                        policies, bindings, resource="pods", operation="CREATE",
+                        obj=cp_pose, namespace_obj=ns_shared_def_kern, username=syncer_sa,
+                    )
+                    denied_names = {d[0] for d in denials}
+                    self.assertTrue(
+                        {
+                            "workspace-admission-a1-placement",
+                            "workspace-admission-a2-runtime",
+                            "workspace-admission-a3-priority",
+                            "workspace-admission-a5-task-label",
+                            "workspace-admission-a7-grace-period",
+                            "workspace-admission-a8-pod-security-csi",
+                        }.issubset(denied_names),
+                        f"expected all pod policies to deny unmarked syncer SA pod, got {denied_names}",
+                    )
+                self.assertEqual(
+                    evaluate_admission(
+                        policies, bindings, resource="pods", operation="CREATE",
+                        obj=cp_pose, namespace_obj=ns_shared_def_kern,
+                        username="system:serviceaccount:kube-system:statefulset-controller",
+                    ),
+                    [],
+                )
 
             # --- A2 bypasses ---
             with self.subTest(env=env_name, rule="A2"):
@@ -1458,21 +1574,62 @@ class InstallationPoliciesTests(unittest.TestCase):
                     op="UPDATE",
                 )
 
-            # --- Delivery Secret guard bypasses ---
+            # --- Delivery Secret guard bypasses (including M4 server-URL hijack checks) ---
             with self.subTest(env=env_name, rule="DELIVERY_SECRET"):
+                expected_server_b64 = base64.b64encode(
+                    f"https://vc-{stream}.stream-{stream}.svc:443".encode("utf-8")
+                ).decode("ascii")
+                incluster_server_b64 = base64.b64encode(b"https://kubernetes.default.svc").decode("ascii")
+                foreign_server_b64 = base64.b64encode(b"https://vc-other.stream-other.svc:443").decode("ascii")
+
                 argocd_sec = {"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "argocd-secret"}}
-                labeled_argocd = {"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "argocd-secret", "labels": {"argocd.argoproj.io/secret-type": "cluster"}}}
-                unlabeled_ws = {"apiVersion": "v1", "kind": "Secret", "metadata": {"name": f"workspace-cluster-{stream}"}}
-                labeled_ws = {"apiVersion": "v1", "kind": "Secret", "metadata": {"name": f"workspace-cluster-{stream}", "labels": {"argocd.argoproj.io/secret-type": "cluster"}}}
-                empty_suffix = {"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "workspace-cluster-", "labels": {"argocd.argoproj.io/secret-type": "cluster"}}}
+                labeled_argocd = {
+                    "apiVersion": "v1", "kind": "Secret",
+                    "metadata": {"name": "argocd-secret", "labels": {"argocd.argoproj.io/secret-type": "cluster"}},
+                    "data": {"server": expected_server_b64},
+                }
+                unlabeled_ws = {
+                    "apiVersion": "v1", "kind": "Secret",
+                    "metadata": {"name": f"workspace-cluster-{stream}"},
+                    "data": {"server": expected_server_b64},
+                }
+                labeled_ws = {
+                    "apiVersion": "v1", "kind": "Secret",
+                    "metadata": {"name": f"workspace-cluster-{stream}", "labels": {"argocd.argoproj.io/secret-type": "cluster"}},
+                    "data": {"server": expected_server_b64},
+                }
+                missing_server_ws = {
+                    "apiVersion": "v1", "kind": "Secret",
+                    "metadata": {"name": f"workspace-cluster-{stream}", "labels": {"argocd.argoproj.io/secret-type": "cluster"}},
+                }
+                hijack_incluster_ws = {
+                    "apiVersion": "v1", "kind": "Secret",
+                    "metadata": {"name": f"workspace-cluster-{stream}", "labels": {"argocd.argoproj.io/secret-type": "cluster"}},
+                    "data": {"server": incluster_server_b64},
+                }
+                hijack_foreign_ws = {
+                    "apiVersion": "v1", "kind": "Secret",
+                    "metadata": {"name": f"workspace-cluster-{stream}", "labels": {"argocd.argoproj.io/secret-type": "cluster"}},
+                    "data": {"server": foreign_server_b64},
+                }
+                empty_suffix = {
+                    "apiVersion": "v1", "kind": "Secret",
+                    "metadata": {"name": "workspace-cluster-", "labels": {"argocd.argoproj.io/secret-type": "cluster"}},
+                    "data": {"server": expected_server_b64},
+                }
 
                 for op, obj, old_obj in (
                     ("CREATE", argocd_sec, None),
                     ("CREATE", unlabeled_ws, None),
                     ("CREATE", empty_suffix, None),
+                    ("CREATE", missing_server_ws, None),
+                    ("CREATE", hijack_incluster_ws, None),
+                    ("CREATE", hijack_foreign_ws, None),
                     ("UPDATE", labeled_argocd, argocd_sec),
                     ("UPDATE", labeled_ws, unlabeled_ws),
                     ("UPDATE", unlabeled_ws, labeled_ws),
+                    ("UPDATE", hijack_incluster_ws, labeled_ws),
+                    ("UPDATE", hijack_foreign_ws, labeled_ws),
                     ("DELETE", None, argocd_sec),
                     ("DELETE", None, unlabeled_ws),
                 ):
@@ -1483,12 +1640,13 @@ class InstallationPoliciesTests(unittest.TestCase):
                     self.assertEqual([d[0] for d in denials], ["workspace-admission-delivery-secrets"])
 
     # ------------------------------------------------------------------
-    # 3. Planted-fault tests proving weakening any rule lets bypass through
+    # 3. Planted-fault tests proving weakening ANY rule (A1-A8 + delivery) lets bypass through
     # ------------------------------------------------------------------
-    def test_planted_faults_in_a1_a5_a6_a8_and_delivery_guard_fail_detection(self) -> None:
+    def test_planted_faults_across_all_rules_fail_detection(self) -> None:
         inst = self.nordwerk_doc["installation"]
         base_policies, base_bindings = split_policies_and_bindings(self.nordwerk_docs)
         ns_obj = self._stream_ns(inst, "lagerplanung", pool="shared", runtime="default", uses_kernel=True)
+        ns_own_sand = self._stream_ns(inst, "pruefstand", pool="own", runtime="sandboxed", uses_kernel=True)
         ns_delivery = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": inst["delivery"]["namespace"], "labels": {}}}
         ctrl_user = f"system:serviceaccount:{inst['controller']['namespace']}:{inst['controller']['serviceAccount']}"
 
@@ -1500,7 +1658,60 @@ class InstallationPoliciesTests(unittest.TestCase):
             self.assertEqual(
                 evaluate_admission(mut_p, base_bindings, resource="pods", operation="CREATE", obj=bypass_pod, namespace_obj=ns_obj),
                 [],
-                "weakened A1 must let nodeName bypass slip through (proving test catches fault)",
+            )
+
+        with self.subTest(planted_fault="M1 drop syncer-SA marker requirement"):
+            mut_p = copy.deepcopy(base_policies)
+            for pname in (
+                "workspace-admission-a1-placement",
+                "workspace-admission-a2-runtime",
+                "workspace-admission-a3-priority",
+                "workspace-admission-a5-task-label",
+                "workspace-admission-a7-grace-period",
+                "workspace-admission-a8-pod-security-csi",
+            ):
+                for val in mut_p[pname]["spec"]["validations"]:
+                    val["expression"] = re.sub(
+                        r'\(!\(request\.userInfo\.username in \[[^\]]+\]\) \|\| variables\.hasMarker\) && ',
+                        "",
+                        val["expression"],
+                    )
+            unmarked_cp = self._valid_pod(inst, "lagerplanung", synced=False)
+            self.assertEqual(
+                evaluate_admission(
+                    mut_p, base_bindings, resource="pods", operation="CREATE",
+                    obj=unmarked_cp, namespace_obj=ns_obj,
+                    username="system:serviceaccount:stream-lagerplanung:vc-lagerplanung",
+                ),
+                [],
+            )
+
+        with self.subTest(planted_fault="A2 allow unlisted runtime"):
+            mut_p = copy.deepcopy(base_policies)
+            mut_p["workspace-admission-a2-runtime"]["spec"]["validations"][2]["expression"] = "true"
+            bypass_pod = self._valid_pod(inst, "pruefstand", pool="own", runtime="sandboxed", runtime_class="runc")
+            self.assertEqual(
+                evaluate_admission(mut_p, base_bindings, resource="pods", operation="CREATE", obj=bypass_pod, namespace_obj=ns_own_sand),
+                [],
+            )
+
+        with self.subTest(planted_fault="A3 allow workspace-control-plane priority on synced pod"):
+            mut_p = copy.deepcopy(base_policies)
+            mut_p["workspace-admission-a3-priority"]["spec"]["validations"][2]["expression"] = "true"
+            bypass_pod = self._valid_pod(inst, "lagerplanung")
+            bypass_pod["spec"]["priorityClassName"] = "workspace-control-plane"
+            self.assertEqual(
+                evaluate_admission(mut_p, base_bindings, resource="pods", operation="CREATE", obj=bypass_pod, namespace_obj=ns_obj),
+                [],
+            )
+
+        with self.subTest(planted_fault="A4 allow LoadBalancer Service"):
+            mut_p = copy.deepcopy(base_policies)
+            mut_p["workspace-admission-a4-services"]["spec"]["validations"][1]["expression"] = "true"
+            lb_svc = {"apiVersion": "v1", "kind": "Service", "metadata": {"name": "lb"}, "spec": {"type": "LoadBalancer"}}
+            self.assertEqual(
+                evaluate_admission(mut_p, base_bindings, resource="services", operation="CREATE", obj=lb_svc, namespace_obj=ns_obj),
+                [],
             )
 
         with self.subTest(planted_fault="A5 allow betrieb task label"):
@@ -1513,7 +1724,6 @@ class InstallationPoliciesTests(unittest.TestCase):
             self.assertEqual(
                 evaluate_admission(mut_p, base_bindings, resource="pods", operation="CREATE", obj=bypass_pod, namespace_obj=ns_obj),
                 [],
-                "weakened A5 must let betrieb Task bypass slip through",
             )
 
         with self.subTest(planted_fault="A6 drop deletion-approved check"):
@@ -1521,6 +1731,15 @@ class InstallationPoliciesTests(unittest.TestCase):
             mut_p["workspace-admission-a6-namespace-guard"]["spec"]["validations"][0]["expression"] = "oldObject != null"
             self.assertEqual(
                 evaluate_admission(mut_p, base_bindings, resource="namespaces", operation="DELETE", old_obj=ns_obj),
+                [],
+            )
+
+        with self.subTest(planted_fault="A7 allow grace period 300"):
+            mut_p = copy.deepcopy(base_policies)
+            mut_p["workspace-admission-a7-grace-period"]["spec"]["validations"][2]["expression"] = "true"
+            bypass_pod = self._valid_pod(inst, "lagerplanung", grace=300)
+            self.assertEqual(
+                evaluate_admission(mut_p, base_bindings, resource="pods", operation="CREATE", obj=bypass_pod, namespace_obj=ns_obj),
                 [],
             )
 
@@ -1549,11 +1768,31 @@ class InstallationPoliciesTests(unittest.TestCase):
                 "apiVersion": "v1",
                 "kind": "Secret",
                 "metadata": {"name": "workspace-cluster-lagerplanung", "labels": {"argocd.argoproj.io/secret-type": "cluster"}},
+                "stringData": {"server": "https://vc-lagerplanung.stream-lagerplanung.svc:443"},
             }
             self.assertEqual(
                 evaluate_admission(
                     mut_p, base_bindings, resource="secrets", operation="UPDATE",
                     obj=new_labeled, old_obj=old_unlabeled, namespace_obj=ns_delivery, username=ctrl_user,
+                ),
+                [],
+            )
+
+        with self.subTest(planted_fault="M4 Delivery Secret guard drop server-URL check"):
+            mut_p = copy.deepcopy(base_policies)
+            for var in mut_p["workspace-admission-delivery-secrets"]["spec"]["variables"]:
+                if var["name"] == "newServerValid":
+                    var["expression"] = "true"
+            hijack = {
+                "apiVersion": "v1",
+                "kind": "Secret",
+                "metadata": {"name": "workspace-cluster-lagerplanung", "labels": {"argocd.argoproj.io/secret-type": "cluster"}},
+                "stringData": {"server": "https://kubernetes.default.svc"},
+            }
+            self.assertEqual(
+                evaluate_admission(
+                    mut_p, base_bindings, resource="secrets", operation="CREATE",
+                    obj=hijack, namespace_obj=ns_delivery, username=ctrl_user,
                 ),
                 [],
             )
@@ -1656,16 +1895,18 @@ class InstallationPoliciesTests(unittest.TestCase):
                         pod = copy.deepcopy(case.manifest)
                         assert pod is not None
                         if case.target == "vcluster":
-                            # Simulate vCluster syncer translating virtual Pod onto the host namespace.
+                            # Simulate vCluster syncer translating virtual Pod onto the host namespace
+                            # with its enforced workload priority and pool nodeSelector.
                             pod["metadata"]["namespace"] = cfg.host_namespace
                             pod["metadata"].setdefault("labels", {})["vcluster.loft.sh/managed-by"] = cfg.syncer_marker
-                            pod["spec"].setdefault("priorityClassName", "workspace-workload")
-                            merged_ns = dict(cfg.expected_workload_node_selector)
-                            merged_ns.update(pod["spec"].get("nodeSelector", {}))
+                            pod["spec"]["priorityClassName"] = "workspace-workload"
+                            merged_ns = dict(pod["spec"].get("nodeSelector", {}))
+                            merged_ns.update(cfg.expected_workload_node_selector)
                             pod["spec"]["nodeSelector"] = merged_ns
                         denials = evaluate_admission(
                             policies, bindings, resource="pods", operation=case.operation,
                             obj=pod, namespace_obj=ns_stream,
+                            username=case.impersonate_user or "system:admin",
                         )
 
                     if case.expect_allowed:
@@ -1676,6 +1917,119 @@ class InstallationPoliciesTests(unittest.TestCase):
                             [d[0] for d in denials],
                             f"{case.probe_id}: expected {case.expected_policy} in {denials}",
                         )
+
+    def test_penetration_harness_review_hardening_h1_h2_m2_m3_l3_l4(self) -> None:
+        cfg = PENETRATION.config_from_installation_file(
+            self.nordwerk_path, stream_name="lagerplanung", pool="shared", runtime="default", uses_kernel=True
+        )
+        plan = PENETRATION.build_probe_plan(cfg)
+
+        # L3: no shell command on pause pods; delivery-valid-cluster-secret uses non-colliding probe-valid name.
+        valid_pod_case = next(c for c in plan if c.probe_id == "positive-valid-workload-pod")
+        self.assertNotIn("command", valid_pod_case.manifest["spec"]["containers"][0])
+        valid_sec_case = next(c for c in plan if c.probe_id == "delivery-valid-cluster-secret")
+        self.assertEqual(valid_sec_case.resource_name, "workspace-cluster-probe-valid")
+        self.assertEqual(
+            valid_sec_case.manifest["stringData"]["server"],
+            "https://vc-probe-valid.stream-probe-valid.svc:443",
+        )
+
+        # M3: A1/A2/A3 bypass probes run directly as host-dry-run with syncer marker (never masked by syncer overrides).
+        for c in plan:
+            if c.rule in {"A1", "A2", "A3"} and not c.expect_allowed:
+                self.assertEqual(c.target, "host-dry-run", f"{c.probe_id} should run as host-dry-run")
+
+        # L4: audit_installed_policies catches missing policies and typeChecking expressionWarnings.
+        all_ok_doc = {
+            "items": [
+                {"metadata": {"name": name}, "status": {"typeChecking": {}}}
+                for name in PENETRATION.REQUIRED_POLICY_NAMES
+            ]
+        }
+        self.assertEqual(PENETRATION.audit_installed_policies(all_ok_doc), [])
+        missing_doc = {"items": all_ok_doc["items"][:-1]}
+        self.assertTrue(any("MISSING_POLICY" in e for e in PENETRATION.audit_installed_policies(missing_doc)))
+        warn_doc = copy.deepcopy(all_ok_doc)
+        warn_doc["items"][0]["status"]["typeChecking"]["expressionWarnings"] = [{"warning": "field typo"}]
+        self.assertTrue(any("TYPECHECK_WARNINGS" in e for e in PENETRATION.audit_installed_policies(warn_doc)))
+
+        # H2: immediate refusal inside vCluster WITHOUT the expected host policy name MUST FAIL (not false-pass).
+        a8_case = next(c for c in plan if c.probe_id == "a8-bypass-privileged")
+        with mock.patch.object(
+            PENETRATION,
+            "_run_kubectl",
+            return_value=subprocess.CompletedProcess(
+                ["kubectl"], 1, "", "pods forbidden: violates PodSecurity restricted:latest"
+            ),
+        ):
+            res = PENETRATION._execute_vcluster_probe(a8_case, cfg, "/dev/null", "/dev/null", sync_wait_seconds=1)
+            self.assertFalse(res.passed)
+            self.assertIn("INCONCLUSIVE", res.detail)
+
+        # H1 + M3: vCluster probe filters Events by involvedObject.uid and host objects by label selector (not name).
+        seen_cmds: list[list[str]] = []
+
+        def fake_kctl(kubeconfig: str | None, args: list[str], *, stdin_text: str | None = None) -> subprocess.CompletedProcess[str]:
+            seen_cmds.append(args)
+            if args[:2] == ["create", "-f"]:
+                return subprocess.CompletedProcess(args, 0, json.dumps({"metadata": {"uid": "uid-fresh-123"}}), "")
+            if args[:2] == ["get", "pod"]:
+                return subprocess.CompletedProcess(args, 0, json.dumps({"items": []}), "")
+            if args[:2] == ["get", "events"]:
+                return subprocess.CompletedProcess(
+                    args,
+                    0,
+                    json.dumps(
+                        {
+                            "items": [
+                                {
+                                    "reason": "SyncError",
+                                    "message": "denied by workspace-admission-a8-pod-security-csi",
+                                }
+                            ]
+                        }
+                    ),
+                    "",
+                )
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        with mock.patch.object(PENETRATION, "_run_kubectl", side_effect=fake_kctl):
+            with mock.patch.object(PENETRATION.time, "sleep", return_value=None):
+                res = PENETRATION._execute_vcluster_probe(a8_case, cfg, "/dev/null", "/dev/null", sync_wait_seconds=1)
+        self.assertTrue(res.passed, res.detail)
+        self.assertTrue(
+            any("involvedObject.uid=uid-fresh-123" in " ".join(cmd) for cmd in seen_cmds),
+            f"expected UID-scoped Event query, saw: {seen_cmds}",
+        )
+        self.assertTrue(
+            any("-l vcluster.loft.sh/managed-by=vc-lagerplanung,workspace-probe-run=" in " ".join(cmd) for cmd in seen_cmds),
+            f"expected hash-safe label-selector host lookup, saw: {seen_cmds}",
+        )
+
+        # M2: cooperative Lease mode verifies/renews caller's holderIdentity and does NOT clear it on exit.
+        lease_doc = {
+            "apiVersion": "coordination.k8s.io/v1",
+            "kind": "Lease",
+            "metadata": {"name": "workspace-dev-host", "namespace": "workspace-ci", "resourceVersion": "7"},
+            "spec": {"holderIdentity": "parent-harness-42", "leaseDurationSeconds": 300},
+        }
+        lease_writes: list[dict[str, Any]] = []
+
+        def fake_lease_kctl(kubeconfig: str | None, args: list[str], *, stdin_text: str | None = None) -> subprocess.CompletedProcess[str]:
+            if args[:2] == ["get", "namespace"]:
+                return subprocess.CompletedProcess(args, 0, "namespace/workspace-ci", "")
+            if args[:2] == ["get", "lease"]:
+                return subprocess.CompletedProcess(args, 0, json.dumps(lease_doc), "")
+            if args[:2] == ["replace", "-f"] and stdin_text:
+                lease_writes.append(json.loads(stdin_text))
+                return subprocess.CompletedProcess(args, 0, stdin_text, "")
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        with mock.patch.object(PENETRATION, "_run_kubectl", side_effect=fake_lease_kctl):
+            with PENETRATION.HostLeaseLock(None, existing_holder_id="parent-harness-42") as lock:
+                lock.renew()
+        self.assertEqual(len(lease_writes), 2)
+        self.assertTrue(all(w["spec"]["holderIdentity"] == "parent-harness-42" for w in lease_writes))
 
 
 if __name__ == "__main__":

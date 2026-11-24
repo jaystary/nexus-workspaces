@@ -128,6 +128,12 @@ PriorityClasses, syncer APF, and CEL ValidatingAdmissionPolicies.
 {{- end -}}
 {{- end -}}
 
+{{- /*
+shortcut: Helm deep-merges default placeholder maps from values.yaml into -f overlays,
+so nodeSelector keys prefixed with workspace.example.invalid/ are stripped whenever the
+installation overrides labelPrefix or supplies additional keys; replace when Helm CI
+defaults move to a dedicated ci/values file or explicit null-clearing is adopted.
+*/ -}}
 {{- define "installation.nodeSelectorCelCondition" -}}
 {{- $fieldName := .name -}}
 {{- $selector := .selector -}}

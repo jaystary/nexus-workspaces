@@ -5,11 +5,12 @@ Cluster-wide CEL ValidatingAdmissionPolicies and ValidatingAdmissionPolicyBindin
   - A2 RuntimeClass enforcement by Stream runtime & pool (SPEC.md §§5.4, 5.5; W5, W22)
   - A3 PriorityClass separation (SPEC.md §5.5; W5, W22, W23)
   - A4 Service restrictions: no externalIPs/ExternalName/LoadBalancer/NodePort (SPEC.md §5.5; W5, W25)
-  - A5 Task label enforcement for usesKernel Streams & betrieb reservation (SPEC.md §5.5, D14; W5, W12)
-  - A6 Stream namespace deletion guard (SPEC.md §§4.6, 5.5; W37)
+  - A5 Task label enforcement for usesKernel Streams & betrieb reservation; Task-id regex ^[a-z0-9]([a-z0-9._-]{0,61}[a-z0-9])?$ (Vorschlag) (SPEC.md §5.5, D14; W5, W12)
+  - A6 Stream namespace deletion guard requiring deletion-approved="true" (Vorschlag) (SPEC.md §§4.6, 5.5; W37)
   - A7 Synced pod terminationGracePeriodSeconds cap <= 30 Vorschlag (SPEC.md §5.5; W5, W30)
   - A8 Synced workload full Kubernetes restricted PSS + csi.spiffe.io read-only CSI allow-list (SPEC.md §§5.3, 5.5, 5.7; W5, W17, U23)
-  - Delivery namespace Secret guard scoping controller.serviceAccount to workspace-cluster-<stream> cluster Secrets (SPEC.md §§5.5, 5.6; W6, W31)
+  - Delivery namespace Secret guard scoping controller.serviceAccount to workspace-cluster-<stream> (Vorschlag, ^[a-z]([a-z0-9-]{0,33}[a-z0-9])?$) cluster Secrets with matching data.server URL (SPEC.md §§5.5, 5.6, 7.3; W6, W31)
+  - Syncer ServiceAccount enforcement (vc-<stream> / vc-vc-<stream>, unverified): syncer SA must always carry vcluster.loft.sh/managed-by: vc-<stream> (SPEC.md §§5.4, 5.5; W22)
 */ -}}
 {{- $prefix := include "installation.validatedLabelPrefix" . -}}
 {{- $deliveryNs := required "installation.delivery.namespace is required" .Values.installation.delivery.namespace -}}
@@ -79,8 +80,8 @@ spec:
     - expression: "variables.streamName != \"\" && namespaceObject.metadata.name == \"stream-\" + variables.streamName && variables.pool in [\"shared\", \"own\"]"
       message: "A1 placement: Stream namespace must declare valid stream name and pool label (shared or own)."
       reason: Forbidden
-    - expression: "(!variables.hasMarker || object.metadata.labels[\"vcluster.loft.sh/managed-by\"] == \"vc-\" + variables.streamName) && (request.operation != \"UPDATE\" || (oldObject != null && ((has(oldObject.metadata.labels) && \"vcluster.loft.sh/managed-by\" in oldObject.metadata.labels) == variables.hasMarker) && (!variables.hasMarker || object.metadata.labels[\"vcluster.loft.sh/managed-by\"] == oldObject.metadata.labels[\"vcluster.loft.sh/managed-by\"])))"
-      message: "A1 placement: synced pod marker label vcluster.loft.sh/managed-by must match vc-<stream> and stay immutable on update."
+    - expression: "(!(request.userInfo.username in [\"system:serviceaccount:\" + namespaceObject.metadata.name + \":vc-\" + variables.streamName, \"system:serviceaccount:\" + namespaceObject.metadata.name + \":vc-vc-\" + variables.streamName]) || variables.hasMarker) && (!variables.hasMarker || object.metadata.labels[\"vcluster.loft.sh/managed-by\"] == \"vc-\" + variables.streamName) && (request.operation != \"UPDATE\" || (oldObject != null && ((has(oldObject.metadata.labels) && \"vcluster.loft.sh/managed-by\" in oldObject.metadata.labels) == variables.hasMarker) && (!variables.hasMarker || object.metadata.labels[\"vcluster.loft.sh/managed-by\"] == oldObject.metadata.labels[\"vcluster.loft.sh/managed-by\"])))"
+      message: "A1 placement: synced pod marker label vcluster.loft.sh/managed-by must be present for syncer requests, match vc-<stream>, and stay immutable on update."
       reason: Forbidden
     - expression: "(!has(object.spec.nodeName) || object.spec.nodeName == \"\") || (request.operation == \"UPDATE\" && oldObject != null && has(oldObject.spec.nodeName) && oldObject.spec.nodeName != \"\" && object.spec.nodeName == oldObject.spec.nodeName)"
       message: "A1 placement: pods in Stream namespaces must not set or mutate spec.nodeName."
@@ -143,8 +144,8 @@ spec:
     - expression: "variables.streamName != \"\" && namespaceObject.metadata.name == \"stream-\" + variables.streamName && variables.pool in [\"shared\", \"own\"] && variables.runtime in [\"default\", \"sandboxed\"]"
       message: "A2 runtime: Stream namespace must declare valid stream name, pool, and runtime labels."
       reason: Forbidden
-    - expression: "(!variables.hasMarker || object.metadata.labels[\"vcluster.loft.sh/managed-by\"] == \"vc-\" + variables.streamName) && (request.operation != \"UPDATE\" || (oldObject != null && ((has(oldObject.metadata.labels) && \"vcluster.loft.sh/managed-by\" in oldObject.metadata.labels) == variables.hasMarker) && (!variables.hasMarker || object.metadata.labels[\"vcluster.loft.sh/managed-by\"] == oldObject.metadata.labels[\"vcluster.loft.sh/managed-by\"])))"
-      message: "A2 runtime: synced pod marker label vcluster.loft.sh/managed-by must match vc-<stream> and stay immutable on update."
+    - expression: "(!(request.userInfo.username in [\"system:serviceaccount:\" + namespaceObject.metadata.name + \":vc-\" + variables.streamName, \"system:serviceaccount:\" + namespaceObject.metadata.name + \":vc-vc-\" + variables.streamName]) || variables.hasMarker) && (!variables.hasMarker || object.metadata.labels[\"vcluster.loft.sh/managed-by\"] == \"vc-\" + variables.streamName) && (request.operation != \"UPDATE\" || (oldObject != null && ((has(oldObject.metadata.labels) && \"vcluster.loft.sh/managed-by\" in oldObject.metadata.labels) == variables.hasMarker) && (!variables.hasMarker || object.metadata.labels[\"vcluster.loft.sh/managed-by\"] == oldObject.metadata.labels[\"vcluster.loft.sh/managed-by\"])))"
+      message: "A2 runtime: synced pod marker label vcluster.loft.sh/managed-by must be present for syncer requests, match vc-<stream>, and stay immutable on update."
       reason: Forbidden
     - expression: {{ printf "variables.hasMarker ? (variables.runtime == \"sandboxed\" ? variables.rc == %s : (variables.pool == \"own\" ? (variables.rc == \"\" || (variables.rc in %s && variables.rc != %s)) : (variables.rc == \"\" || variables.rc in %s))) : (variables.rc == \"\" || (variables.rc in %s && variables.rc != %s))" ($sandboxedRuntime | toJson) $allowedRuntimesCel ($sandboxedRuntime | toJson) $allowedRuntimesCel $allowedRuntimesCel ($sandboxedRuntime | toJson) | quote }}
       message: "A2 runtime: pod runtimeClassName violates Stream runtime and pool policy."
@@ -200,8 +201,8 @@ spec:
     - expression: "variables.streamName != \"\" && namespaceObject.metadata.name == \"stream-\" + variables.streamName"
       message: "A3 priority: Stream namespace must declare a valid stream label matching stream-<name>."
       reason: Forbidden
-    - expression: "(!variables.hasMarker || object.metadata.labels[\"vcluster.loft.sh/managed-by\"] == \"vc-\" + variables.streamName) && (request.operation != \"UPDATE\" || (oldObject != null && ((has(oldObject.metadata.labels) && \"vcluster.loft.sh/managed-by\" in oldObject.metadata.labels) == variables.hasMarker) && (!variables.hasMarker || object.metadata.labels[\"vcluster.loft.sh/managed-by\"] == oldObject.metadata.labels[\"vcluster.loft.sh/managed-by\"])))"
-      message: "A3 priority: synced pod marker label vcluster.loft.sh/managed-by must match vc-<stream> and stay immutable on update."
+    - expression: "(!(request.userInfo.username in [\"system:serviceaccount:\" + namespaceObject.metadata.name + \":vc-\" + variables.streamName, \"system:serviceaccount:\" + namespaceObject.metadata.name + \":vc-vc-\" + variables.streamName]) || variables.hasMarker) && (!variables.hasMarker || object.metadata.labels[\"vcluster.loft.sh/managed-by\"] == \"vc-\" + variables.streamName) && (request.operation != \"UPDATE\" || (oldObject != null && ((has(oldObject.metadata.labels) && \"vcluster.loft.sh/managed-by\" in oldObject.metadata.labels) == variables.hasMarker) && (!variables.hasMarker || object.metadata.labels[\"vcluster.loft.sh/managed-by\"] == oldObject.metadata.labels[\"vcluster.loft.sh/managed-by\"])))"
+      message: "A3 priority: synced pod marker label vcluster.loft.sh/managed-by must be present for syncer requests, match vc-<stream>, and stay immutable on update."
       reason: Forbidden
     - expression: {{ printf "variables.hasMarker ? variables.pc == %s : variables.pc == %s" ($wlPc | toJson) ($cpPc | toJson) | quote }}
       message: "A3 priority: synced pods must use workspace-workload and only layer-owned pods may use workspace-control-plane."
@@ -306,8 +307,8 @@ spec:
     - expression: "variables.streamName != \"\" && namespaceObject.metadata.name == \"stream-\" + variables.streamName && variables.usesKernel in [\"true\", \"false\"]"
       message: "A5 task label: Stream namespace must declare valid stream name and uses-kernel label (true or false)."
       reason: Forbidden
-    - expression: "(!variables.hasMarker || object.metadata.labels[\"vcluster.loft.sh/managed-by\"] == \"vc-\" + variables.streamName) && (request.operation != \"UPDATE\" || (oldObject != null && ((has(oldObject.metadata.labels) && \"vcluster.loft.sh/managed-by\" in oldObject.metadata.labels) == variables.hasMarker) && (!variables.hasMarker || object.metadata.labels[\"vcluster.loft.sh/managed-by\"] == oldObject.metadata.labels[\"vcluster.loft.sh/managed-by\"])))"
-      message: "A5 task label: synced pod marker label vcluster.loft.sh/managed-by must match vc-<stream> and stay immutable on update."
+    - expression: "(!(request.userInfo.username in [\"system:serviceaccount:\" + namespaceObject.metadata.name + \":vc-\" + variables.streamName, \"system:serviceaccount:\" + namespaceObject.metadata.name + \":vc-vc-\" + variables.streamName]) || variables.hasMarker) && (!variables.hasMarker || object.metadata.labels[\"vcluster.loft.sh/managed-by\"] == \"vc-\" + variables.streamName) && (request.operation != \"UPDATE\" || (oldObject != null && ((has(oldObject.metadata.labels) && \"vcluster.loft.sh/managed-by\" in oldObject.metadata.labels) == variables.hasMarker) && (!variables.hasMarker || object.metadata.labels[\"vcluster.loft.sh/managed-by\"] == oldObject.metadata.labels[\"vcluster.loft.sh/managed-by\"])))"
+      message: "A5 task label: synced pod marker label vcluster.loft.sh/managed-by must be present for syncer requests, match vc-<stream>, and stay immutable on update."
       reason: Forbidden
     - expression: "variables.hasMarker ? (variables.usesKernel == \"false\" || (variables.hasTask && variables.task != \"betrieb\" && variables.task.matches(\"^[a-z0-9]([a-z0-9._-]{0,61}[a-z0-9])?$\"))) : (variables.hasTask && variables.task == \"betrieb\")"
       message: "A5 task label: synced pods in usesKernel Streams require a valid non-betrieb Task label; layer-owned pods require betrieb."
@@ -403,8 +404,8 @@ spec:
     - expression: "variables.streamName != \"\" && namespaceObject.metadata.name == \"stream-\" + variables.streamName"
       message: "A7 grace period: Stream namespace must declare a valid stream label matching stream-<name>."
       reason: Forbidden
-    - expression: "(!variables.hasMarker || object.metadata.labels[\"vcluster.loft.sh/managed-by\"] == \"vc-\" + variables.streamName) && (request.operation != \"UPDATE\" || (oldObject != null && ((has(oldObject.metadata.labels) && \"vcluster.loft.sh/managed-by\" in oldObject.metadata.labels) == variables.hasMarker) && (!variables.hasMarker || object.metadata.labels[\"vcluster.loft.sh/managed-by\"] == oldObject.metadata.labels[\"vcluster.loft.sh/managed-by\"])))"
-      message: "A7 grace period: synced pod marker label vcluster.loft.sh/managed-by must match vc-<stream> and stay immutable on update."
+    - expression: "(!(request.userInfo.username in [\"system:serviceaccount:\" + namespaceObject.metadata.name + \":vc-\" + variables.streamName, \"system:serviceaccount:\" + namespaceObject.metadata.name + \":vc-vc-\" + variables.streamName]) || variables.hasMarker) && (!variables.hasMarker || object.metadata.labels[\"vcluster.loft.sh/managed-by\"] == \"vc-\" + variables.streamName) && (request.operation != \"UPDATE\" || (oldObject != null && ((has(oldObject.metadata.labels) && \"vcluster.loft.sh/managed-by\" in oldObject.metadata.labels) == variables.hasMarker) && (!variables.hasMarker || object.metadata.labels[\"vcluster.loft.sh/managed-by\"] == oldObject.metadata.labels[\"vcluster.loft.sh/managed-by\"])))"
+      message: "A7 grace period: synced pod marker label vcluster.loft.sh/managed-by must be present for syncer requests, match vc-<stream>, and stay immutable on update."
       reason: Forbidden
     - expression: "!variables.hasMarker || (has(object.spec.terminationGracePeriodSeconds) && object.spec.terminationGracePeriodSeconds >= 0 && object.spec.terminationGracePeriodSeconds <= 30)"
       message: "A7 grace period: synced pods must set spec.terminationGracePeriodSeconds between 0 and 30 seconds."
@@ -463,8 +464,8 @@ spec:
     - name: podSeccompValid
       expression: "has(object.spec.securityContext) && has(object.spec.securityContext.seccompProfile) && has(object.spec.securityContext.seccompProfile.type) && object.spec.securityContext.seccompProfile.type in [\"RuntimeDefault\", \"Localhost\"]"
   validations:
-    - expression: "variables.streamName != \"\" && namespaceObject.metadata.name == \"stream-\" + variables.streamName && (!variables.hasMarker || object.metadata.labels[\"vcluster.loft.sh/managed-by\"] == \"vc-\" + variables.streamName) && (request.operation != \"UPDATE\" || (oldObject != null && ((has(oldObject.metadata.labels) && \"vcluster.loft.sh/managed-by\" in oldObject.metadata.labels) == variables.hasMarker) && (!variables.hasMarker || object.metadata.labels[\"vcluster.loft.sh/managed-by\"] == oldObject.metadata.labels[\"vcluster.loft.sh/managed-by\"])))"
-      message: "A8 pod security: Stream namespace and synced pod marker label must be valid and immutable."
+    - expression: "variables.streamName != \"\" && namespaceObject.metadata.name == \"stream-\" + variables.streamName && (!(request.userInfo.username in [\"system:serviceaccount:\" + namespaceObject.metadata.name + \":vc-\" + variables.streamName, \"system:serviceaccount:\" + namespaceObject.metadata.name + \":vc-vc-\" + variables.streamName]) || variables.hasMarker) && (!variables.hasMarker || object.metadata.labels[\"vcluster.loft.sh/managed-by\"] == \"vc-\" + variables.streamName) && (request.operation != \"UPDATE\" || (oldObject != null && ((has(oldObject.metadata.labels) && \"vcluster.loft.sh/managed-by\" in oldObject.metadata.labels) == variables.hasMarker) && (!variables.hasMarker || object.metadata.labels[\"vcluster.loft.sh/managed-by\"] == oldObject.metadata.labels[\"vcluster.loft.sh/managed-by\"])))"
+      message: "A8 pod security: Stream namespace and synced pod marker label must be valid, present for syncer requests, and immutable."
       reason: Forbidden
     - expression: "!variables.hasMarker || ((!has(object.spec.hostNetwork) || !object.spec.hostNetwork) && (!has(object.spec.hostPID) || !object.spec.hostPID) && (!has(object.spec.hostIPC) || !object.spec.hostIPC))"
       message: "A8 pod security: synced pods must not enable hostNetwork, hostPID, or hostIPC."
@@ -533,14 +534,28 @@ spec:
   matchConditions:
     - name: is-workspace-controller
       expression: {{ printf "request.namespace == %s && request.userInfo.username == %s" ($deliveryNs | toJson) ($controllerUsername | toJson) | quote }}
+{{- /*
+shortcut: Kubernetes ValidatingAdmissionPolicy CEL does not enable cel-go ext.Encoders
+(base64.encode/decode), and Secret.data values arrive as base64 strings (with stringData
+already merged into data before VAP runs). Verify the exact base64 prefix of "https://vc-"
+followed by [a-z] ("aHR0cHM6Ly92Yy1"), exact encoded length for "https://vc-<n>.stream-<n>.svc:443",
+and exact mod-3 aligned ".svc:443" suffix; replace with full string equality once Kubernetes CEL
+exposes base64 decoding.
+*/}}
   variables:
+    - name: newNameValid
+      expression: "object != null && object.metadata.name.matches(\"^workspace-cluster-[a-z]([a-z0-9-]{0,33}[a-z0-9])?$\")"
+    - name: newStreamLen
+      expression: "variables.newNameValid ? size(object.metadata.name.substring(18)) : 0"
+    - name: newServerValid
+      expression: "variables.newNameValid && has(object.data) && \"server\" in object.data && object.data[\"server\"].startsWith(\"aHR0cHM6Ly92Yy1\") && size(object.data[\"server\"]) == ((27 + 2 * variables.newStreamLen + 2) / 3) * 4 && ((variables.newStreamLen % 3 == 0 && object.data[\"server\"].endsWith(\"dmM6NDQz\")) || (variables.newStreamLen % 3 == 1 && object.data[\"server\"].endsWith(\"LnN2Yzo0NDM=\")) || (variables.newStreamLen % 3 == 2 && object.data[\"server\"].endsWith(\"c3ZjOjQ0Mw==\")))"
     - name: newValid
-      expression: "object != null && object.metadata.name.matches(\"^workspace-cluster-[a-z]([a-z0-9-]{0,33}[a-z0-9])?$\") && has(object.metadata.labels) && \"argocd.argoproj.io/secret-type\" in object.metadata.labels && object.metadata.labels[\"argocd.argoproj.io/secret-type\"] == \"cluster\""
+      expression: "variables.newNameValid && has(object.metadata.labels) && \"argocd.argoproj.io/secret-type\" in object.metadata.labels && object.metadata.labels[\"argocd.argoproj.io/secret-type\"] == \"cluster\" && variables.newServerValid"
     - name: oldValid
       expression: "oldObject != null && oldObject.metadata.name.matches(\"^workspace-cluster-[a-z]([a-z0-9-]{0,33}[a-z0-9])?$\") && has(oldObject.metadata.labels) && \"argocd.argoproj.io/secret-type\" in oldObject.metadata.labels && oldObject.metadata.labels[\"argocd.argoproj.io/secret-type\"] == \"cluster\""
   validations:
     - expression: "(request.operation == \"CREATE\" && variables.newValid) || (request.operation == \"UPDATE\" && variables.oldValid && variables.newValid) || (request.operation == \"DELETE\" && variables.oldValid)"
-      message: "Delivery Secret guard: workspace controller may only create, update, or delete workspace-cluster-<stream> Secrets labelled argocd.argoproj.io/secret-type=cluster."
+      message: "Delivery Secret guard: workspace controller may only create, update, or delete workspace-cluster-<stream> cluster Secrets targeting https://vc-<stream>.stream-<stream>.svc:443."
       reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1

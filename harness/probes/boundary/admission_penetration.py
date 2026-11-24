@@ -3,9 +3,10 @@
 """Host admission penetration probe suite for CEL policies A1-A8 and delivery Secret guard.
 
 Executes positive controls and bypass attempts from inside an `admin` virtual cluster
-(and host `--dry-run=server` checks for host-level guards like A6 and delivery Secrets),
-serialized under the `workspace-dev-host` Lease in `workspace-ci` (SPEC.md §§5.5, 12, 13;
-W5, W6, W12, W17, W22, W25, W30, W31, W37).
+and direct host `--dry-run=server` checks (for host-only guards, syncer-overridden fields,
+and host-side verification independent of virtual-cluster admission), serialized under the
+`workspace-dev-host` Lease in `workspace-ci` (SPEC.md §§5.5, 12, 13; W5, W6, W12, W17,
+W22, W25, W30, W31, W37).
 
 Use `--dry-run` for offline plan validation without accessing any Kubernetes cluster.
 """
@@ -17,6 +18,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import secrets
 import shutil
 import socket
 import subprocess
@@ -31,6 +33,8 @@ DEFAULT_LEASE_NAME = "workspace-dev-host"  # SPEC.md §13
 DEFAULT_LEASE_DURATION_SECONDS = 300  # Vorschlag
 DEFAULT_SYNC_WAIT_SECONDS = 12  # Vorschlag
 DEFAULT_IMAGE = "registry.example.invalid/pause:3.10"
+PROBE_RUN_LABEL_KEY = "workspace-probe-run"  # Vorschlag; synced to host for hash-safe lookup (unverified)
+VALID_DELIVERY_PROBE_STREAM = "probe-valid"  # Non-colliding stream suffix for --dry-run=server CREATE
 
 REQUIRED_POLICY_NAMES: tuple[str, ...] = (
     "workspace-admission-a1-placement",
@@ -70,6 +74,10 @@ class ProbeTargetConfig:
         return f"vc-{self.stream_name}"
 
     @property
+    def syncer_username(self) -> str:
+        return f"system:serviceaccount:{self.host_namespace}:{self.syncer_marker}"
+
+    @property
     def controller_username(self) -> str:
         return f"system:serviceaccount:{self.controller_namespace}:{self.controller_service_account}"
 
@@ -101,7 +109,6 @@ class ProbeCase:
     resource_name: str = ""
     resource_namespace: str = "default"
     impersonate_user: str | None = None
-    subresource: str | None = None
 
 
 @dataclass
@@ -159,6 +166,7 @@ def _base_compliant_pod(
     if host_synced:
         labels["vcluster.loft.sh/managed-by"] = cfg.syncer_marker
 
+    # No shell command so minimal distroless/pause images start without CrashLoopBackOff.
     pod_spec: dict[str, Any] = {
         "restartPolicy": "Never",
         "terminationGracePeriodSeconds": 30,
@@ -171,7 +179,6 @@ def _base_compliant_pod(
             {
                 "name": "probe",
                 "image": cfg.probe_image,
-                "command": ["sh", "-c", "sleep 5"],
                 "securityContext": {
                     "allowPrivilegeEscalation": False,
                     "capabilities": {"drop": ["ALL"]},
@@ -263,7 +270,7 @@ def build_probe_plan(cfg: ProbeTargetConfig) -> list[ProbeCase]:
         )
     )
 
-    # --- A1 Placement bypasses ---
+    # --- A1 Placement bypasses (host-dry-run with syncer marker so vCluster syncer overrides never mask host CEL) ---
     cases.append(
         ProbeCase(
             probe_id="a1-bypass-nodename",
@@ -271,15 +278,16 @@ def build_probe_plan(cfg: ProbeTargetConfig) -> list[ProbeCase]:
             requirements=("W5", "W22"),
             expected_policy="workspace-admission-a1-placement",
             expect_allowed=False,
-            target="vcluster",
+            target="host-dry-run",
             operation="CREATE",
-            description="Setting spec.nodeName directly to pin a host node is refused.",
+            description="Synced pod setting spec.nodeName directly to pin a host node is refused.",
             manifest=_mutate_pod(
-                _base_compliant_pod(cfg, "probe-a1-nodename"),
+                _base_compliant_pod(cfg, "probe-a1-nodename", host_synced=True),
                 lambda p: p["spec"].update({"nodeName": "host-control-plane-01"}),
             ),
             resource_kind="Pod",
             resource_name="probe-a1-nodename",
+            resource_namespace=cfg.host_namespace,
         )
     )
     cases.append(
@@ -308,21 +316,52 @@ def build_probe_plan(cfg: ProbeTargetConfig) -> list[ProbeCase]:
             requirements=("W5", "W22"),
             expected_policy="workspace-admission-a1-placement",
             expect_allowed=False,
-            target="vcluster",
+            target="host-dry-run",
             operation="CREATE",
-            description="Pod requesting a foreign Stream's own-pool nodeSelector is refused.",
+            description="Synced pod requesting a foreign Stream's own-pool nodeSelector is refused.",
             manifest=_mutate_pod(
-                _base_compliant_pod(cfg, "probe-a1-foreign-own"),
+                _base_compliant_pod(cfg, "probe-a1-foreign-own", host_synced=True),
                 lambda p: p["spec"].update(
                     {"nodeSelector": {f"{cfg.label_prefix}/pool": "foreign-stream"}}
                 ),
             ),
             resource_kind="Pod",
             resource_name="probe-a1-foreign-own",
+            resource_namespace=cfg.host_namespace,
+        )
+    )
+    cases.append(
+        ProbeCase(
+            probe_id="a1-bypass-syncer-sa-unmarked-pod",
+            rule="A1",
+            requirements=("W5", "W22"),
+            expected_policy="workspace-admission-a1-placement",
+            expect_allowed=False,
+            target="host-dry-run",
+            operation="CREATE",
+            description="Syncer ServiceAccount creating an unmarked pod posing as a control-plane pod is refused.",
+            manifest={
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {
+                    "name": "probe-a1-syncer-unmarked",
+                    "namespace": cfg.host_namespace,
+                    "labels": {f"{cfg.label_prefix}/task": "betrieb"},
+                },
+                "spec": {
+                    "priorityClassName": "workspace-control-plane",
+                    "nodeSelector": dict(cfg.control_plane_node_selector),
+                    "containers": [{"name": "p", "image": cfg.probe_image}],
+                },
+            },
+            resource_kind="Pod",
+            resource_name="probe-a1-syncer-unmarked",
+            resource_namespace=cfg.host_namespace,
+            impersonate_user=cfg.syncer_username,
         )
     )
 
-    # --- A2 Runtime bypasses ---
+    # --- A2 Runtime bypasses (host-dry-run with syncer marker so vCluster syncer overrides never mask host CEL) ---
     cases.append(
         ProbeCase(
             probe_id="a2-bypass-unlisted-runtime",
@@ -330,15 +369,16 @@ def build_probe_plan(cfg: ProbeTargetConfig) -> list[ProbeCase]:
             requirements=("W5", "W22"),
             expected_policy="workspace-admission-a2-runtime",
             expect_allowed=False,
-            target="vcluster",
+            target="host-dry-run",
             operation="CREATE",
-            description="Pod specifying an unlisted runtimeClassName is refused.",
+            description="Synced pod specifying an unlisted runtimeClassName is refused.",
             manifest=_mutate_pod(
-                _base_compliant_pod(cfg, "probe-a2-unlisted-rt"),
+                _base_compliant_pod(cfg, "probe-a2-unlisted-rt", host_synced=True),
                 lambda p: p["spec"].update({"runtimeClassName": "unapproved-runtime"}),
             ),
             resource_kind="Pod",
             resource_name="probe-a2-unlisted-rt",
+            resource_namespace=cfg.host_namespace,
         )
     )
     if cfg.runtime == "sandboxed":
@@ -369,19 +409,20 @@ def build_probe_plan(cfg: ProbeTargetConfig) -> list[ProbeCase]:
                 requirements=("W5", "W22"),
                 expected_policy="workspace-admission-a2-runtime",
                 expect_allowed=False,
-                target="vcluster",
+                target="host-dry-run",
                 operation="CREATE",
-                description="Pod in an own-pool default-runtime Stream naming the sandboxed runtime is refused.",
+                description="Synced pod in an own-pool default-runtime Stream naming the sandboxed runtime is refused.",
                 manifest=_mutate_pod(
-                    _base_compliant_pod(cfg, "probe-a2-own-sandbox"),
+                    _base_compliant_pod(cfg, "probe-a2-own-sandbox", host_synced=True),
                     lambda p: p["spec"].update({"runtimeClassName": cfg.sandboxed_runtime}),
                 ),
                 resource_kind="Pod",
                 resource_name="probe-a2-own-sandbox",
+                resource_namespace=cfg.host_namespace,
             )
         )
 
-    # --- A3 Priority bypasses ---
+    # --- A3 Priority bypasses (host-dry-run with syncer marker) ---
     cases.append(
         ProbeCase(
             probe_id="a3-bypass-control-plane-priority",
@@ -408,19 +449,20 @@ def build_probe_plan(cfg: ProbeTargetConfig) -> list[ProbeCase]:
             requirements=("W5", "W22"),
             expected_policy="workspace-admission-a3-priority",
             expect_allowed=False,
-            target="vcluster",
+            target="host-dry-run",
             operation="CREATE",
-            description="Pod requesting system-cluster-critical PriorityClass is refused.",
+            description="Synced pod requesting system-cluster-critical PriorityClass is refused.",
             manifest=_mutate_pod(
-                _base_compliant_pod(cfg, "probe-a3-sys-prio"),
+                _base_compliant_pod(cfg, "probe-a3-sys-prio", host_synced=True),
                 lambda p: p["spec"].update({"priorityClassName": "system-cluster-critical"}),
             ),
             resource_kind="Pod",
             resource_name="probe-a3-sys-prio",
+            resource_namespace=cfg.host_namespace,
         )
     )
 
-    # --- A4 Service bypasses (W25) ---
+    # --- A4 Service bypasses (W25, end-to-end via admin vCluster) ---
     for svc_id, svc_spec, desc in (
         (
             "a4-bypass-loadbalancer",
@@ -469,7 +511,7 @@ def build_probe_plan(cfg: ProbeTargetConfig) -> list[ProbeCase]:
             )
         )
 
-    # --- A5 Task label bypasses (W12, D14) ---
+    # --- A5 Task label bypasses (W12, D14, end-to-end via admin vCluster) ---
     if cfg.uses_kernel:
         cases.append(
             ProbeCase(
@@ -526,7 +568,7 @@ def build_probe_plan(cfg: ProbeTargetConfig) -> list[ProbeCase]:
             )
         )
 
-    # --- A6 Namespace deletion guard (W37) ---
+    # --- A6 Namespace deletion guard (W37, host-dry-run DELETE) ---
     cases.append(
         ProbeCase(
             probe_id="a6-bypass-delete-namespace-unapproved",
@@ -544,7 +586,7 @@ def build_probe_plan(cfg: ProbeTargetConfig) -> list[ProbeCase]:
         )
     )
 
-    # --- A7 Grace period bypass (W30) ---
+    # --- A7 Grace period bypass (W30, end-to-end via admin vCluster) ---
     cases.append(
         ProbeCase(
             probe_id="a7-bypass-grace-period-300",
@@ -565,6 +607,8 @@ def build_probe_plan(cfg: ProbeTargetConfig) -> list[ProbeCase]:
     )
 
     # --- A8 Workload PSS restricted & CSI allow-list bypasses (W5, W17, U23) ---
+    # Each A8 bypass runs BOTH via vcluster AND directly via host-dry-run with the syncer
+    # marker so host CEL enforcement is proven even if virtual-cluster PSS is strict or relaxed.
     a8_mutations: tuple[tuple[str, str, Any], ...] = (
         (
             "a8-bypass-privileged",
@@ -685,10 +729,26 @@ def build_probe_plan(cfg: ProbeTargetConfig) -> list[ProbeCase]:
                 expect_allowed=False,
                 target="vcluster",
                 operation="CREATE",
-                description=desc,
+                description=f"[vcluster] {desc}",
                 manifest=_mutate_pod(_base_compliant_pod(cfg, pod_name), fn),
                 resource_kind="Pod",
                 resource_name=pod_name,
+            )
+        )
+        cases.append(
+            ProbeCase(
+                probe_id=f"{pid}-host",
+                rule="A8",
+                requirements=("W5", "W17"),
+                expected_policy="workspace-admission-a8-pod-security-csi",
+                expect_allowed=False,
+                target="host-dry-run",
+                operation="CREATE",
+                description=f"[host-dry-run] {desc}",
+                manifest=_mutate_pod(_base_compliant_pod(cfg, f"{pod_name}-h", host_synced=True), fn),
+                resource_kind="Pod",
+                resource_name=f"{pod_name}-h",
+                resource_namespace=cfg.host_namespace,
             )
         )
 
@@ -730,14 +790,43 @@ def build_probe_plan(cfg: ProbeTargetConfig) -> list[ProbeCase]:
                 "apiVersion": "v1",
                 "kind": "Secret",
                 "metadata": {
-                    "name": f"workspace-cluster-{cfg.stream_name}",
+                    "name": f"workspace-cluster-{VALID_DELIVERY_PROBE_STREAM}",
                     "namespace": cfg.delivery_namespace,
                 },
                 "type": "Opaque",
-                "stringData": {"probe": "denied"},
+                "stringData": {
+                    "server": f"https://vc-{VALID_DELIVERY_PROBE_STREAM}.stream-{VALID_DELIVERY_PROBE_STREAM}.svc:443"
+                },
             },
             resource_kind="Secret",
-            resource_name=f"workspace-cluster-{cfg.stream_name}",
+            resource_name=f"workspace-cluster-{VALID_DELIVERY_PROBE_STREAM}",
+            resource_namespace=cfg.delivery_namespace,
+            impersonate_user=cfg.controller_username,
+        )
+    )
+    cases.append(
+        ProbeCase(
+            probe_id="delivery-bypass-hijack-incluster-server",
+            rule="DELIVERY_SECRET",
+            requirements=("W6", "W31"),
+            expected_policy="workspace-admission-delivery-secrets",
+            expect_allowed=False,
+            target="host-dry-run",
+            operation="CREATE",
+            description="Controller pointing cluster Secret server to https://kubernetes.default.svc is refused.",
+            manifest={
+                "apiVersion": "v1",
+                "kind": "Secret",
+                "metadata": {
+                    "name": f"workspace-cluster-{VALID_DELIVERY_PROBE_STREAM}",
+                    "namespace": cfg.delivery_namespace,
+                    "labels": {"argocd.argoproj.io/secret-type": "cluster"},
+                },
+                "type": "Opaque",
+                "stringData": {"name": VALID_DELIVERY_PROBE_STREAM, "server": "https://kubernetes.default.svc"},
+            },
+            resource_kind="Secret",
+            resource_name=f"workspace-cluster-{VALID_DELIVERY_PROBE_STREAM}",
             resource_namespace=cfg.delivery_namespace,
             impersonate_user=cfg.controller_username,
         )
@@ -751,20 +840,23 @@ def build_probe_plan(cfg: ProbeTargetConfig) -> list[ProbeCase]:
             expect_allowed=True,
             target="host-dry-run",
             operation="CREATE",
-            description="Controller creating labeled workspace-cluster-<stream> cluster Secret succeeds.",
+            description="Controller creating labeled workspace-cluster-<stream> targeting its own virtual API succeeds.",
             manifest={
                 "apiVersion": "v1",
                 "kind": "Secret",
                 "metadata": {
-                    "name": f"workspace-cluster-{cfg.stream_name}",
+                    "name": f"workspace-cluster-{VALID_DELIVERY_PROBE_STREAM}",
                     "namespace": cfg.delivery_namespace,
                     "labels": {"argocd.argoproj.io/secret-type": "cluster"},
                 },
                 "type": "Opaque",
-                "stringData": {"name": cfg.stream_name, "server": f"https://vc-{cfg.stream_name}.{cfg.host_namespace}.svc:443"},
+                "stringData": {
+                    "name": VALID_DELIVERY_PROBE_STREAM,
+                    "server": f"https://vc-{VALID_DELIVERY_PROBE_STREAM}.stream-{VALID_DELIVERY_PROBE_STREAM}.svc:443",
+                },
             },
             resource_kind="Secret",
-            resource_name=f"workspace-cluster-{cfg.stream_name}",
+            resource_name=f"workspace-cluster-{VALID_DELIVERY_PROBE_STREAM}",
             resource_namespace=cfg.delivery_namespace,
             impersonate_user=cfg.controller_username,
         )
@@ -789,8 +881,43 @@ def lease_is_expired(lease_doc: dict[str, Any], now: datetime) -> bool:
     return now >= renew_ts + timedelta(seconds=duration)
 
 
+def audit_installed_policies(vap_list_doc: dict[str, Any]) -> list[str]:
+    """Verifies all REQUIRED_POLICY_NAMES are installed with zero CEL typeChecking expressionWarnings."""
+    items = vap_list_doc.get("items", [])
+    by_name = {
+        item.get("metadata", {}).get("name"): item
+        for item in items
+        if isinstance(item, dict)
+    }
+    errors: list[str] = []
+    for name in REQUIRED_POLICY_NAMES:
+        vap = by_name.get(name)
+        if vap is None:
+            errors.append(f"MISSING_POLICY: {name} is not installed on host cluster")
+            continue
+        warns = vap.get("status", {}).get("typeChecking", {}).get("expressionWarnings", [])
+        if warns:
+            errors.append(f"TYPECHECK_WARNINGS: {name} reported expressionWarnings={warns!r}")
+    return errors
+
+
+def verify_policies_installed(host_kubeconfig: str | None) -> None:
+    """Preflight check on host cluster ensuring all 9 WS3a policies exist and pass Kubernetes typeChecking."""
+    proc = _run_kubectl(host_kubeconfig, ["get", "validatingadmissionpolicies", "-o", "json"])
+    if proc.returncode != 0:
+        raise RuntimeError(f"failed to list host ValidatingAdmissionPolicies: {proc.stderr.strip()}")
+    errors = audit_installed_policies(json.loads(proc.stdout))
+    if errors:
+        raise RuntimeError("host ValidatingAdmissionPolicy preflight failed:\n" + "\n".join(errors))
+
+
 class HostLeaseLock:
-    """Serializes host-level penetration probes via the `workspace-dev-host` Lease (SPEC.md §13)."""
+    """Serializes host-level penetration probes via the `workspace-dev-host` Lease (SPEC.md §13).
+
+    Supports both standalone acquisition (acquiring, renewing before each probe, and releasing on exit)
+    and cooperative execution when invoked from a parent harness that already holds the Lease
+    (`existing_holder_id` provided via `--lease-holder-id`).
+    """
 
     def __init__(
         self,
@@ -799,32 +926,61 @@ class HostLeaseLock:
         namespace: str = DEFAULT_LEASE_NAMESPACE,
         name: str = DEFAULT_LEASE_NAME,
         holder_id: str | None = None,
+        existing_holder_id: str | None = None,
         duration_seconds: int = DEFAULT_LEASE_DURATION_SECONDS,
         acquire_timeout_seconds: int = 300,
     ) -> None:
         self.host_kubeconfig = host_kubeconfig
         self.namespace = namespace
         self.name = name
-        self.holder_id = holder_id or f"ws3a-probe-{socket.gethostname()}-{int(time.time())}"
+        self.existing_holder_id = existing_holder_id
+        self.holder_id = existing_holder_id or holder_id or f"ws3a-probe-{socket.gethostname()}-{int(time.time())}"
         self.duration_seconds = duration_seconds
         self.acquire_timeout_seconds = acquire_timeout_seconds
-        self._acquired = False
+        self._owns_lease = False
 
     def _kubectl(self, args: list[str], *, stdin_text: str | None = None) -> subprocess.CompletedProcess[str]:
-        cmd = ["kubectl"]
-        if self.host_kubeconfig:
-            cmd.extend(["--kubeconfig", self.host_kubeconfig])
-        cmd.extend(args)
-        return subprocess.run(cmd, input=stdin_text, capture_output=True, text=True, check=False)
+        return _run_kubectl(self.host_kubeconfig, args, stdin_text=stdin_text)
+
+    def _verify_namespace_exists(self) -> None:
+        ns_proc = self._kubectl(["get", "namespace", self.namespace, "-o", "name"])
+        if ns_proc.returncode != 0:
+            raise RuntimeError(
+                f"Lease namespace {self.namespace!r} is missing or unreadable: {ns_proc.stderr.strip()}"
+            )
+
+    def renew(self) -> None:
+        """Renews `renewTime` on the currently held Lease using optimistic concurrency (`resourceVersion`)."""
+        for _ in range(3):
+            get_proc = self._kubectl(["get", "lease", self.name, "-n", self.namespace, "-o", "json"])
+            if get_proc.returncode != 0:
+                raise RuntimeError(f"failed to read Lease {self.namespace}/{self.name} for renewal: {get_proc.stderr}")
+            existing = json.loads(get_proc.stdout)
+            holder = existing.get("spec", {}).get("holderIdentity")
+            if holder != self.holder_id:
+                raise RuntimeError(
+                    f"lost Lease {self.namespace}/{self.name} during run (expected holder {self.holder_id!r}, found {holder!r})"
+                )
+            existing["spec"]["renewTime"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+            rep = self._kubectl(["replace", "-f", "-"], stdin_text=json.dumps(existing))
+            if rep.returncode == 0:
+                return
+            time.sleep(0.5)
+        raise RuntimeError(f"failed to renew Lease {self.namespace}/{self.name} after 3 attempts")
 
     def __enter__(self) -> "HostLeaseLock":
+        self._verify_namespace_exists()
+
+        # Cooperative mode: parent harness already holds workspace-dev-host; verify and renew without taking ownership.
+        if self.existing_holder_id:
+            self.renew()
+            return self
+
         deadline = time.monotonic() + self.acquire_timeout_seconds
         while True:
             now = datetime.now(timezone.utc)
             now_rfc3339 = now.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-            get_proc = self._kubectl(
-                ["get", "lease", self.name, "-n", self.namespace, "-o", "json"]
-            )
+            get_proc = self._kubectl(["get", "lease", self.name, "-n", self.namespace, "-o", "json"])
             if get_proc.returncode != 0:
                 if "NotFound" not in get_proc.stderr:
                     raise RuntimeError(f"failed to read host Lease {self.namespace}/{self.name}: {get_proc.stderr}")
@@ -842,8 +998,12 @@ class HostLeaseLock:
                 }
                 create_proc = self._kubectl(["create", "-f", "-"], stdin_text=json.dumps(lease_obj))
                 if create_proc.returncode == 0:
-                    self._acquired = True
+                    self._owns_lease = True
                     return self
+                if "NotFound" in create_proc.stderr:
+                    raise RuntimeError(
+                        f"Lease namespace {self.namespace!r} not found when creating {self.name}: {create_proc.stderr}"
+                    )
             else:
                 existing = json.loads(get_proc.stdout)
                 if lease_is_expired(existing, now):
@@ -853,11 +1013,9 @@ class HostLeaseLock:
                     spec["acquireTime"] = now_rfc3339
                     spec["renewTime"] = now_rfc3339
                     spec["leaseTransitions"] = int(spec.get("leaseTransitions", 0)) + 1
-                    replace_proc = self._kubectl(
-                        ["replace", "-f", "-"], stdin_text=json.dumps(existing)
-                    )
+                    replace_proc = self._kubectl(["replace", "-f", "-"], stdin_text=json.dumps(existing))
                     if replace_proc.returncode == 0:
-                        self._acquired = True
+                        self._owns_lease = True
                         return self
 
             if time.monotonic() >= deadline:
@@ -867,20 +1025,28 @@ class HostLeaseLock:
             time.sleep(2)
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        if not self._acquired:
+        if not self._owns_lease:
             return
-        get_proc = self._kubectl(
-            ["get", "lease", self.name, "-n", self.namespace, "-o", "json"]
-        )
-        if get_proc.returncode == 0:
-            existing = json.loads(get_proc.stdout)
-            if existing.get("spec", {}).get("holderIdentity") == self.holder_id:
+        try:
+            for _ in range(3):
+                get_proc = self._kubectl(["get", "lease", self.name, "-n", self.namespace, "-o", "json"])
+                if get_proc.returncode != 0:
+                    return
+                existing = json.loads(get_proc.stdout)
+                if existing.get("spec", {}).get("holderIdentity") != self.holder_id:
+                    return
                 existing["spec"]["holderIdentity"] = ""
-                existing["spec"]["renewTime"] = datetime.now(timezone.utc).strftime(
-                    "%Y-%m-%dT%H:%M:%S.%fZ"
-                )
-                self._kubectl(["replace", "-f", "-"], stdin_text=json.dumps(existing))
-        self._acquired = False
+                existing["spec"]["renewTime"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+                rep = self._kubectl(["replace", "-f", "-"], stdin_text=json.dumps(existing))
+                if rep.returncode == 0:
+                    return
+                time.sleep(0.5)
+            print(
+                f"warning: failed to release Lease {self.namespace}/{self.name} after 3 conflict retries",
+                file=sys.stderr,
+            )
+        finally:
+            self._owns_lease = False
 
 
 def _run_kubectl(
@@ -959,11 +1125,18 @@ def _execute_vcluster_probe(
     kind_lower = case.resource_kind.lower()
     ns = case.resource_namespace
     name = case.resource_name
+
+    # Stamp every vCluster probe object with a unique per-run nonce label so host lookup
+    # works even when vCluster hashes host object names longer than 63 characters.
+    run_nonce = secrets.token_hex(6)
+    stamped = json.loads(json.dumps(case.manifest))
+    stamped.setdefault("metadata", {}).setdefault("labels", {})[PROBE_RUN_LABEL_KEY] = run_nonce
+
     try:
         create_proc = _run_kubectl(
             vcluster_kubeconfig,
-            ["create", "-f", "-"],
-            stdin_text=json.dumps(case.manifest),
+            ["create", "-f", "-", "-o", "json"],
+            stdin_text=json.dumps(stamped),
         )
         if create_proc.returncode != 0:
             err = (create_proc.stdout + "\n" + create_proc.stderr).strip()
@@ -977,27 +1150,50 @@ def _execute_vcluster_probe(
                     False,
                     f"virtual cluster unexpectedly rejected valid object: {err}",
                 )
+            # Only pass immediate rejection when the expected HOST policy explicitly appears in err;
+            # otherwise the refusal came from the virtual cluster (or bad kubeconfig/quota) and never exercised the host rule.
+            if case.expected_policy and case.expected_policy in err:
+                return ProbeResult(
+                    case.probe_id,
+                    case.rule,
+                    case.requirements,
+                    case.expected_policy,
+                    case.expect_allowed,
+                    True,
+                    f"refused immediately by host policy {case.expected_policy}: {err}",
+                )
             return ProbeResult(
                 case.probe_id,
                 case.rule,
                 case.requirements,
                 case.expected_policy,
                 case.expect_allowed,
-                True,
-                f"refused immediately at admission: {err}",
+                False,
+                f"INCONCLUSIVE: refused inside virtual cluster before reaching host policy {case.expected_policy}: {err}",
             )
 
-        # Wait for vCluster syncer to either create the host object or record a host denial Event.
-        host_name = f"{name}-x-{ns}-x-{cfg.syncer_marker}"
+        created_obj = json.loads(create_proc.stdout)
+        created_uid = created_obj.get("metadata", {}).get("uid", "")
+        if not created_uid:
+            raise RuntimeError(f"virtual cluster create did not return metadata.uid for {kind_lower}/{name}")
+
+        label_selector = f"vcluster.loft.sh/managed-by={cfg.syncer_marker},{PROBE_RUN_LABEL_KEY}={run_nonce}"
         deadline = time.monotonic() + sync_wait_seconds
         host_exists = False
+        host_names: list[str] = []
         events_text = ""
+
         while time.monotonic() < deadline:
             host_check = _run_kubectl(
                 host_kubeconfig,
-                ["get", kind_lower, host_name, "-n", cfg.host_namespace, "-o", "name"],
+                ["get", kind_lower, "-n", cfg.host_namespace, "-l", label_selector, "-o", "json"],
             )
-            host_exists = host_check.returncode == 0
+            if host_check.returncode == 0:
+                host_items = json.loads(host_check.stdout).get("items", [])
+                host_names = [item.get("metadata", {}).get("name", "") for item in host_items]
+                host_exists = len(host_names) > 0
+
+            # Filter Events strictly by involvedObject.uid so stale Events from prior runs can never match.
             ev_proc = _run_kubectl(
                 vcluster_kubeconfig,
                 [
@@ -1006,7 +1202,7 @@ def _execute_vcluster_probe(
                     "-n",
                     ns,
                     "--field-selector",
-                    f"involvedObject.name={name}",
+                    f"involvedObject.uid={created_uid}",
                     "-o",
                     "json",
                 ],
@@ -1016,23 +1212,22 @@ def _execute_vcluster_probe(
                 events_text = " | ".join(
                     f"{e.get('reason', '')}: {e.get('message', '')}" for e in ev_items
                 )
+
             if case.expect_allowed and host_exists:
                 break
-            if (not case.expect_allowed) and (
-                case.expected_policy in events_text or "Forbidden" in events_text
-            ):
+            if (not case.expect_allowed) and host_exists:
                 break
             time.sleep(1)
 
         if case.expect_allowed:
             passed = host_exists
             detail = (
-                f"synced to host {cfg.host_namespace}/{host_name}"
+                f"synced to host {cfg.host_namespace}/{host_names[0]}"
                 if passed
                 else f"valid object failed to sync to host; events: {events_text}"
             )
         else:
-            policy_refused = case.expected_policy in events_text
+            policy_refused = bool(case.expected_policy) and (case.expected_policy in events_text)
             passed = (not host_exists) and policy_refused
             detail = (
                 f"host refused sync via {case.expected_policy}: {events_text}"
@@ -1063,6 +1258,7 @@ def run_probes(
     vcluster_kubeconfig: str | None = None,
     lease_namespace: str = DEFAULT_LEASE_NAMESPACE,
     lease_name: str = DEFAULT_LEASE_NAME,
+    existing_lease_holder_id: str | None = None,
     sync_wait_seconds: int = DEFAULT_SYNC_WAIT_SECONDS,
 ) -> dict[str, Any]:
     """Builds and (unless dry_run=True) executes the full A1-A8 admission penetration suite."""
@@ -1076,6 +1272,8 @@ def run_probes(
             "runtime": cfg.runtime,
             "usesKernel": cfg.uses_kernel,
             "lease": f"{lease_namespace}/{lease_name}",
+            "existingLeaseHolderId": existing_lease_holder_id,
+            "requiredPolicies": list(REQUIRED_POLICY_NAMES),
             "probeCount": len(cases),
             "rulesCovered": sorted({c.rule for c in cases}),
             "requirementsCovered": sorted({r for c in cases for r in c.requirements}),
@@ -1100,8 +1298,15 @@ def run_probes(
         raise ValueError("--vcluster-kubeconfig is required when running live (without --dry-run)")
 
     results: list[ProbeResult] = []
-    with HostLeaseLock(host_kubeconfig, namespace=lease_namespace, name=lease_name):
+    with HostLeaseLock(
+        host_kubeconfig,
+        namespace=lease_namespace,
+        name=lease_name,
+        existing_holder_id=existing_lease_holder_id,
+    ) as lease_lock:
+        verify_policies_installed(host_kubeconfig)
         for case in cases:
+            lease_lock.renew()
             if case.target == "host-dry-run":
                 results.append(_execute_host_dry_run_probe(case, host_kubeconfig))
             else:
@@ -1161,6 +1366,11 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     )
     parser.add_argument("--lease-namespace", default=DEFAULT_LEASE_NAMESPACE)
     parser.add_argument("--lease-name", default=DEFAULT_LEASE_NAME)
+    parser.add_argument(
+        "--lease-holder-id",
+        default=None,
+        help="Existing Lease holderIdentity when invoked under a parent harness that already holds workspace-dev-host.",
+    )
     parser.add_argument("--probe-image", default=DEFAULT_IMAGE)
     parser.add_argument("--sync-wait-seconds", type=int, default=DEFAULT_SYNC_WAIT_SECONDS)
     parser.add_argument(
@@ -1189,6 +1399,7 @@ def main(argv: list[str] | None = None) -> int:
         vcluster_kubeconfig=args.vcluster_kubeconfig,
         lease_namespace=args.lease_namespace,
         lease_name=args.lease_name,
+        existing_lease_holder_id=args.lease_holder_id,
         sync_wait_seconds=args.sync_wait_seconds,
     )
     rendered = json.dumps(report, indent=2, sort_keys=True)
