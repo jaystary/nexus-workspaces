@@ -178,6 +178,29 @@ impl StreamOpenStatus {
     }
 }
 
+/// Operation discriminant for [`QuiesceAck::validate`], avoiding stringly-typed dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuiesceAckOperation {
+    StreamQuiesce,
+    StreamResume,
+}
+
+impl QuiesceAckOperation {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::StreamQuiesce => "stream_quiesce",
+            Self::StreamResume => "stream_resume",
+        }
+    }
+
+    pub const fn min_seq(self) -> u64 {
+        match self {
+            Self::StreamQuiesce => 1,
+            Self::StreamResume => 0,
+        }
+    }
+}
+
 /// Wire response returned by idempotent `K5` `POST /v1/stream-quiesce` and
 /// `POST /v1/stream-resume` (`nexus_v2#139` `N51c`): `200 {chain, chain_seq}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -188,12 +211,18 @@ pub struct QuiesceAck {
 
 impl QuiesceAck {
     /// Validates mandatory journal receipt fields on `stream-quiesce` / `stream-resume`.
-    pub fn validate(&self, operation: &'static str) -> Result<(), QuiesceError> {
+    ///
+    /// Note: `POST /v1/stream-quiesce` always appends at least sequence `1` on an empty Stream
+    /// chain, whereas idempotent `POST /v1/stream-resume` on an un-quiesced Stream chain appends
+    /// nothing and validly returns `chain_seq == 0` (`openapi.json` `Count` minimum `0`).
+    pub fn validate(&self, op: QuiesceAckOperation) -> Result<(), QuiesceError> {
         if !is_valid_wire_ident(&self.chain)
-            || self.chain_seq == 0
+            || self.chain_seq < op.min_seq()
             || self.chain_seq > MAX_CANONICAL_INT
         {
-            return Err(QuiesceError::MalformedResponse { operation });
+            return Err(QuiesceError::MalformedResponse {
+                operation: op.as_str(),
+            });
         }
         Ok(())
     }
@@ -515,7 +544,7 @@ impl KernelQuiesceClient for HttpKernelQuiesceClient {
         let ack: QuiesceAck = self
             .post_v1_json("stream_quiesce", ROUTE_NAME_STREAM_QUIESCE, &payload)
             .await?;
-        ack.validate("stream_quiesce")?;
+        ack.validate(QuiesceAckOperation::StreamQuiesce)?;
         Ok(ack)
     }
 
@@ -529,7 +558,7 @@ impl KernelQuiesceClient for HttpKernelQuiesceClient {
         let ack: QuiesceAck = self
             .post_v1_json("stream_resume", ROUTE_NAME_STREAM_RESUME, &payload)
             .await?;
-        ack.validate("stream_resume")?;
+        ack.validate(QuiesceAckOperation::StreamResume)?;
         Ok(ack)
     }
 }
@@ -784,13 +813,13 @@ mod tests {
             chain: "stream/acme/harbor".to_owned(),
             chain_seq: 1,
         };
-        assert!(ack.validate("stream_quiesce").is_ok());
+        assert!(ack.validate(QuiesceAckOperation::StreamQuiesce).is_ok());
         assert!(
             QuiesceAck {
                 chain: String::new(),
                 chain_seq: 1
             }
-            .validate("stream_quiesce")
+            .validate(QuiesceAckOperation::StreamQuiesce)
             .is_err()
         );
         assert!(
@@ -798,8 +827,17 @@ mod tests {
                 chain: "stream/acme/harbor".to_owned(),
                 chain_seq: 0
             }
-            .validate("stream_quiesce")
+            .validate(QuiesceAckOperation::StreamQuiesce)
             .is_err()
+        );
+        // Idempotent stream-resume on an un-quiesced Stream returns chain_seq: 0 (openapi Count).
+        assert!(
+            QuiesceAck {
+                chain: "stream/acme/harbor".to_owned(),
+                chain_seq: 0
+            }
+            .validate(QuiesceAckOperation::StreamResume)
+            .is_ok()
         );
     }
 

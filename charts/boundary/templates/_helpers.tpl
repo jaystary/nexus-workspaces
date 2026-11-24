@@ -26,6 +26,8 @@ true
 {{- if empty .Values.stream -}}
 {{- fail "stream values are required" -}}
 {{- end -}}
+{{- $instName := required "installation.name is required" .Values.installation.name -}}
+{{- include "boundary.validateDnsLabel" (dict "name" "installation.name" "value" $instName) -}}
 {{- if and .Values.stream.usesKernel (ne (include "boundary.hasCore" .) "true") -}}
 {{- fail (printf "stream %q declares usesKernel: true but installation.core is absent" (.Values.stream.name | default "")) -}}
 {{- end -}}

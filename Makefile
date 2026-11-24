@@ -1,5 +1,5 @@
-# Feature: WS0b, WS-INST-1, WS-INST-3. Offline verification entry points for local work and CI.
-.PHONY: pre-ci check-rules check-tests check-helm check-rust deny deny-install helm-install verify-kernel-live verify-identity-live e2e-sandbox kani-proofs controller-image throwaway-base-up throwaway-base-down
+# Feature: WS0b, WS-INST-1, WS-INST-3, WS-INST-4. Offline verification entry points for local work and CI.
+.PHONY: pre-ci check-rules check-tests check-helm check-rust deny deny-install helm-install verify-kernel-live verify-identity-live e2e-sandbox kani-proofs controller-image throwaway-base-up throwaway-base-down throwaway-core-up throwaway-core-down
 
 export DENY_VERSION = 0.20.2
 DENY_SHA256_X86_64 = 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
@@ -328,3 +328,23 @@ throwaway-base-up:
 
 throwaway-base-down:
 	bash deploy/throwaway-host/scripts/down.sh
+
+# Feature: WS-INST-4. Declarative throwaway-host core (nexus_v2 kernel/deploy + key-stand-in) and
+# workspace-controller (charts/installation) bring-up and teardown (strictly outside offline pre-ci).
+THROWAWAY_CORE_RELEASE ?= nexus-core
+THROWAWAY_CORE_NS ?= ws-core
+THROWAWAY_CTRL_NS ?= ws-ctrl
+KERNEL_CHART_DIR ?=
+CONTROLLER_IMAGE_DIGEST ?=
+KEY_STAND_IN_DIGEST ?=
+export THROWAWAY_CORE_RELEASE
+export THROWAWAY_CORE_NS
+export THROWAWAY_CTRL_NS
+export KERNEL_CHART_DIR
+export CONTROLLER_IMAGE_DIGEST
+export KEY_STAND_IN_DIGEST
+throwaway-core-up:
+	bash deploy/throwaway-host/scripts/core-up.sh
+
+throwaway-core-down:
+	bash deploy/throwaway-host/scripts/core-down.sh

@@ -1,0 +1,65 @@
+# Feature: WS-INST-4
+# Helm values overlay for `charts/installation` deploying 2x `workspace-controller` replicas in
+# kernel-integrated mode on the single-node throwaway host (`ws-ctrl`).
+# Supply `--set controller.image.digest=sha256:<built-digest>` at deploy time (`core-up.sh`).
+controller:
+  replicas: 2
+  image:
+    repository: localhost:30500/nexus/workspace-controller
+    tag: "0.1.0"
+    # Supplied at apply time from the built/pushed controller OCI manifest digest.
+    digest: ""
+    pullPolicy: IfNotPresent
+  logLevel: info
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+      ephemeral-storage: 32Mi
+    limits:
+      cpu: 300m
+      memory: 256Mi
+      ephemeral-storage: 128Mi
+  caBundles:
+    gitConfigMap: git-ca
+    identityConfigMap: identity-ca
+  spire:
+    mode: spiffe-helper
+    csiDriver: csi.spiffe.io
+    socketDir: /var/run/spire/sockets
+    socketFile: spire-agent.sock
+    mountPath: /var/run/spire/svid
+    svidCertFile: /var/run/spire/svid/svid.pem
+    svidKeyFile: /var/run/spire/svid/svid.key
+    trustBundleFile: /var/run/spire/svid/bundle.pem
+    helperImage:
+      repository: ghcr.io/spiffe/spiffe-helper
+      tag: "0.12.3"
+      digest: sha256:58f28329f6be32ab5a80248931845157d858f0aebdf7e462217a43f019e3452f
+      pullPolicy: IfNotPresent
+  kernelKeyList:
+    configMapName: nexus-cell-key-list
+    key: key-list.json
+    mountPath: /var/run/nexus/kernel-keys
+  networkPolicy:
+    webhookIngressFrom:
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: git-sys
+        podSelector:
+          matchLabels:
+            app.kubernetes.io/name: forgejo
+    gitEgress:
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: git-sys
+        podSelector:
+          matchLabels:
+            app.kubernetes.io/name: forgejo
+    metricsQueryEgress:
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: obs-sys
+        podSelector:
+          matchLabels:
+            app.kubernetes.io/name: prometheus

@@ -15,6 +15,7 @@ metadata:
     argocd.argoproj.io/sync-options: Prune=false,Delete=false
   labels:
     {{- include "boundary.commonLabels" . | nindent 4 }}
+    {{ $prefix }}/installation: {{ required "installation.name is required" .Values.installation.name | quote }}
     {{ $prefix }}/lifecycle: {{ .Values.stream.lifecycle | quote }}
     {{ $prefix }}/pool: {{ .Values.stream.pool | quote }}
     {{ $prefix }}/runtime: {{ .Values.stream.runtime | quote }}

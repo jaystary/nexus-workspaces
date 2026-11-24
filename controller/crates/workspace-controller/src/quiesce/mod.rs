@@ -33,10 +33,10 @@ pub use activity::{
 pub use client::{
     DEFAULT_KERNEL_TIMEOUT_SECS, HttpKernelQuiesceClient, KernelQuiesceClient,
     MAX_KERNEL_RESPONSE_BYTES, MAX_KERNEL_TIMEOUT_SECS, MIN_KERNEL_TIMEOUT_MS, OpenHoldRef,
-    OpenTimerRef, QuiesceAck, QuiesceError, ROUTE_NAME_STREAM_OPEN, ROUTE_NAME_STREAM_QUIESCE,
-    ROUTE_NAME_STREAM_RESUME, ROUTE_STREAM_OPEN, ROUTE_STREAM_QUIESCE, ROUTE_STREAM_RESUME,
-    StreamIdentityRequest, StreamOpenStatus, StreamQuiesceRequest, validate_factory_and_stream,
-    validate_factory_name,
+    OpenTimerRef, QuiesceAck, QuiesceAckOperation, QuiesceError, ROUTE_NAME_STREAM_OPEN,
+    ROUTE_NAME_STREAM_QUIESCE, ROUTE_NAME_STREAM_RESUME, ROUTE_STREAM_OPEN, ROUTE_STREAM_QUIESCE,
+    ROUTE_STREAM_RESUME, StreamIdentityRequest, StreamOpenStatus, StreamQuiesceRequest,
+    validate_factory_and_stream, validate_factory_name,
 };
 pub use reconciler::{
     DEFAULT_QUIESCE_BACKOFF_SECS, DEFAULT_QUIESCE_MAX_BACKOFF_SECS, DEFAULT_QUIESCE_RESYNC_SECS,

@@ -41,7 +41,8 @@ use workspace_model::quantities::{is_dns_subdomain, is_factory_name};
 use crate::kernel_transport::KernelTransportConfig;
 use crate::quiesce::client::{
     DEFAULT_KERNEL_TIMEOUT_SECS, KernelQuiesceClient, MAX_KERNEL_TIMEOUT_SECS,
-    MIN_KERNEL_TIMEOUT_MS, QuiesceAck, QuiesceError, StreamOpenStatus, map_config_transport_err,
+    MIN_KERNEL_TIMEOUT_MS, QuiesceAck, QuiesceAckOperation, QuiesceError, StreamOpenStatus,
+    map_config_transport_err,
 };
 
 /// Default periodic quiesce resync interval in seconds *(Vorschlag)*.
@@ -868,7 +869,7 @@ where
         }
 
         let ack = self.client.stream_quiesce(factory, stream.as_str()).await?;
-        ack.validate("stream_quiesce")?;
+        ack.validate(QuiesceAckOperation::StreamQuiesce)?;
         self.set_confirmed(stream, ConfirmedKernelState::Quiesced);
 
         span.set_attribute(KeyValue::new("workspace.quiesced", true));
@@ -900,7 +901,9 @@ where
     ) -> Result<QuiesceStreamOutcome, QuiesceError> {
         // Once confirmed resumed in this process, resync passes observe read-only `stream_open`
         // to avoid redundant journal writes while self-healing if quiesce ever reappears.
-        if self.get_confirmed(stream) == Some(ConfirmedKernelState::Resumed) {
+        let prev = self.get_confirmed(stream);
+        let mut was_quiesced = prev == Some(ConfirmedKernelState::Quiesced);
+        if prev == Some(ConfirmedKernelState::Resumed) {
             let status = self.observe_stream_open(factory, stream, span).await?;
             if !status.quiesced {
                 span.set_attribute(KeyValue::new("workspace.action", "observe_resumed"));
@@ -923,11 +926,19 @@ where
                     status,
                 });
             }
+            was_quiesced = true;
             self.clear_confirmed(stream);
         }
 
         let ack = self.client.stream_resume(factory, stream.as_str()).await?;
-        ack.validate("stream_resume")?;
+        ack.validate(QuiesceAckOperation::StreamResume)?;
+        // Lifting a known-quiesced Stream must append a journal entry (`chain_seq >= 1`); only a
+        // cold un-quiesced Stream with an empty journal chain validly returns `chain_seq == 0`.
+        if was_quiesced && ack.chain_seq == 0 {
+            return Err(QuiesceError::MalformedResponse {
+                operation: QuiesceAckOperation::StreamResume.as_str(),
+            });
+        }
         self.set_confirmed(stream, ConfirmedKernelState::Resumed);
 
         span.set_attribute(KeyValue::new("workspace.quiesced", false));
@@ -987,7 +998,7 @@ where
         self.clear_confirmed(stream);
         span.set_attribute(KeyValue::new("workspace.action", "reassert_quiesce"));
         let ack = self.client.stream_quiesce(factory, stream.as_str()).await?;
-        ack.validate("stream_quiesce")?;
+        ack.validate(QuiesceAckOperation::StreamQuiesce)?;
         self.set_confirmed(stream, ConfirmedKernelState::Quiesced);
 
         span.set_attribute(KeyValue::new("workspace.quiesced", true));
