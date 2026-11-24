@@ -1,5 +1,5 @@
 # Feature: WS0b, WS-INST-1, WS-INST-3, WS-INST-4. Offline verification entry points for local work and CI.
-.PHONY: pre-ci check-rules check-tests check-helm check-rust deny deny-install helm-install verify-kernel-live verify-identity-live e2e-sandbox kani-proofs controller-image throwaway-base-up throwaway-base-down throwaway-core-up throwaway-core-down throwaway-snapshots-up throwaway-snapshots-down
+.PHONY: pre-ci check-rules check-tests check-helm check-rust deny deny-install helm-install verify-kernel-live verify-identity-live probe-identity-host e2e-sandbox kani-proofs controller-image throwaway-base-up throwaway-base-down throwaway-core-up throwaway-core-down throwaway-snapshots-up throwaway-snapshots-down
 
 export DENY_VERSION = 0.20.2
 DENY_SHA256_X86_64 = 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
@@ -293,6 +293,14 @@ kani-proofs:
 			timeout "$(KANI_TIMEOUT)" cargo kani --manifest-path controller/Cargo.toml -p "$$pkg" --harness "$$harness"; \
 		done; \
 	done
+
+# Feature: WS6. Host proof of the identity adapter (issue #17, U5) against the cluster-admin host in
+# KUBECONFIG, described by IDENTITY_HOST_FILE: own Keycloak, two vCluster Streams and the controller,
+# torn down at the end (outside pre-ci; harness/probes/identity_host/).
+IDENTITY_HOST_FILE ?= harness/probes/identity_host/host.example.yaml
+IDENTITY_HOST_EVIDENCE ?=
+probe-identity-host:
+	python3 -m harness.probes.identity_host.probe run --host-file "$(IDENTITY_HOST_FILE)" $(if $(IDENTITY_HOST_EVIDENCE),--evidence "$(IDENTITY_HOST_EVIDENCE)")
 
 # Feature: WS-INST-1. Builds the reproducible non-root distroless `workspace-controller` OCI archive
 # using Docker BuildKit with SOURCE_DATE_EPOCH and rewrite-timestamp=true. Kept strictly outside

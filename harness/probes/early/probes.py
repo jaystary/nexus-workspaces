@@ -2128,6 +2128,7 @@ def _build_chart_render_values(
     lifecycle: str,
     ring_defaults: Mapping[str, Any],
     enable_rewrite_hosts: bool,
+    entry_domain: str | None = None,
 ) -> dict[str, Any]:
     """Builds universal chart-rendering values from charts/vcluster-values/ci/default-values.yaml + WS1a pins."""
     base = yaml.safe_load(CHART_CI_VALUES_PATH.read_text(encoding="utf-8"))
@@ -2143,6 +2144,8 @@ def _build_chart_render_values(
     base["installation"]["sizes"]["small"]["controlPlane"]["storage"] = DEFAULT_SANDBOX_PVC_SIZE
     base["stream"]["name"] = stream_name
     base["stream"]["lifecycle"] = lifecycle
+    if entry_domain:
+        base["installation"]["entry"]["domain"] = entry_domain
     return base
 
 
@@ -2154,6 +2157,7 @@ def render_sandbox_vcluster_values(
     ring_defaults: Mapping[str, Any] | None = None,
     enable_rewrite_hosts: bool = False,
     runner: CommandRunner = default_command_runner,
+    entry_domain: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Renders the real charts/vcluster-values Helm chart and adapts it minimally for namespace-sandbox (H3).
 
@@ -2166,6 +2170,7 @@ def render_sandbox_vcluster_values(
         lifecycle=lifecycle,
         ring_defaults=defaults,
         enable_rewrite_hosts=enable_rewrite_hosts,
+        entry_domain=entry_domain,
     )
     with tempfile.TemporaryDirectory(prefix="ws2b-helm-vc-") as tmpdir:
         vf = Path(tmpdir) / "values.yaml"

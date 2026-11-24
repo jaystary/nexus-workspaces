@@ -1,0 +1,26 @@
+# Feature: WS6. Host description for `make probe-identity-host` (issue #17 host proof, U5).
+# The cluster comes from KUBECONFIG (cluster-admin) and runs the base composition
+# (`make throwaway-base-up`). Every namespace the probe creates is named from `prefix` and
+# `streams`; a Stream's host namespace is `stream-<name>` (SPEC.md section 4.4).
+schema: identity-host-probe/v1
+prefix: id
+streams: [id-a, id-b]
+labelPrefix: id.probe.example.invalid
+entryDomain: streams.id.example.invalid
+# The probe's own realm in the base's Keycloak, removed by `down`.
+realm: id-probe
+# Namespace of the base's Keycloak, its `keycloak-credentials` Secret and `identity-ca` ConfigMap.
+# Keycloak's `kubernetes` provider needs its pod to mount its own service-account token.
+identityNamespace: id-sys
+# `build` builds controller/Containerfile and serves the image from a registry in the probe's
+# namespace on a NodePort, pulled by the node as localhost:<port>; otherwise a digest-pinned ref.
+controllerImage: build
+# `kubernetes`: Keycloak's kubernetes provider reads the host issuer's key set; `oidc-static`: an
+# oidc provider holding the host's key set as read at set-up.
+controllerIdp: kubernetes
+# Full identity resync of the probe's controller: the installation default, so every re-read the
+# probe waits for comes from the access-change trigger.
+resyncSeconds: 3600
+reuse:
+  repeatAfterSeconds: 60
+  refreshWaitSeconds: 900
