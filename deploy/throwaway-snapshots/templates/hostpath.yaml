@@ -156,6 +156,12 @@ spec:
                 fieldRef:
                   apiVersion: v1
                   fieldPath: spec.nodeName
+            # The driver snapshots a filesystem volume with GNU tar; a running control plane changes its SQLite WAL
+            # meanwhile, which tar 1.35 reports as exit 1 and the driver as a failed snapshot (seen on the throwaway
+            # host). Only the staged archive inside such a snapshot has to be consistent (runbook section 10).
+            # shortcut: also lets a snapshot skip an unreadable file; throwaway-host add-on only, never a product path.
+            - name: TAR_OPTIONS
+              value: "--warning=no-file-changed --ignore-failed-read"
           # The plugin mounts volumes into kubelet's pod directories (upstream runs it privileged).
           securityContext:
             privileged: true

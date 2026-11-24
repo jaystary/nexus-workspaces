@@ -77,6 +77,9 @@ def audit_addon(docs: list[dict[str, Any]], namespace: str) -> list[str]:
         for c in containers:
             sc = c.get("securityContext") or {}
             if c["name"] == "hostpath":
+                env = {e["name"]: e.get("value", "") for e in c.get("env") or []}
+                if set(env.get("TAR_OPTIONS", "").split()) != {"--warning=no-file-changed", "--ignore-failed-read"}:
+                    v.append("PLUGIN: hostpath must tolerate files changing while tar reads a live volume (TAR_OPTIONS)")
                 continue  # The node plugin mounts into kubelet's directories and is the one privileged container.
             if (
                 sc.get("privileged")
@@ -237,6 +240,9 @@ class ThrowawaySnapshotsAddonTest(unittest.TestCase):
             "missing snapshotter": lambda ds: next(d for d in ds if d["kind"] == "StatefulSet")["spec"]["template"][
                 "spec"
             ]["containers"].pop(),
+            "live-volume snapshot fails on a changing WAL": lambda ds: next(d for d in ds if d["kind"] == "StatefulSet")["spec"][
+                "template"
+            ]["spec"]["containers"][0]["env"].pop(),
             "privileged sidecar": lambda ds: next(d for d in ds if d["kind"] == "StatefulSet")["spec"]["template"]["spec"][
                 "containers"
             ][2].__setitem__("securityContext", {"privileged": True}),
