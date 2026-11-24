@@ -2139,6 +2139,25 @@ async fn key_rotation_updates_jwks_and_unchanged_resync_is_idempotent_noop() {
     );
     assert!(!server.metrics().saw_secret_field_in_client_write);
 
+    // 6. Drift of a grant flag on the client or of the clock skew on the provider is written back.
+    {
+        let mut st = server.state.lock().unwrap();
+        let client = st.clients.values_mut().next().unwrap();
+        client.insert("implicitFlowEnabled".to_owned(), Value::Bool(true));
+        let idp = st.idps.get_mut("stream-gamma").unwrap();
+        idp["config"]["allowedClockSkew"] = Value::String("86400".to_owned());
+    }
+    assert_eq!(
+        reconciler.reconcile_stream(&target).await.unwrap().action,
+        ReconcileAction::Updated
+    );
+    let client = server.get_client_by_client_id("stream-gamma").unwrap();
+    assert_eq!(client["implicitFlowEnabled"], Value::Bool(false));
+    assert_eq!(
+        server.state.lock().unwrap().idps["stream-gamma"]["config"]["allowedClockSkew"],
+        "0"
+    );
+
     let _ = fs::remove_dir_all(sa_path.parent().unwrap());
 }
 

@@ -794,7 +794,7 @@ struct TokenResponse {
 }
 
 /// Top-level fields and `attributes` of a client representation.
-type ClientFields = ([(&'static str, Value); 8], [(&'static str, String); 5]);
+type ClientFields = ([(&'static str, Value); 11], [(&'static str, String); 5]);
 
 /// Desired top-level fields and `attributes` of a Stream's `federated-jwt` client.
 fn desired_client_fields(
@@ -806,9 +806,12 @@ fn desired_client_fields(
         [
             ("clientId", Value::String(alias.to_owned())),
             ("enabled", Value::Bool(true)),
+            ("protocol", Value::String("openid-connect".to_owned())),
             ("publicClient", Value::Bool(false)),
+            ("bearerOnly", Value::Bool(false)),
             ("serviceAccountsEnabled", Value::Bool(true)),
             ("standardFlowEnabled", Value::Bool(false)),
+            ("implicitFlowEnabled", Value::Bool(false)),
             ("directAccessGrantsEnabled", Value::Bool(false)),
             // Keycloak 26.8.2 warns on every token request of a client with full scope.
             ("fullScopeAllowed", Value::Bool(false)),
@@ -831,11 +834,13 @@ fn desired_client_fields(
 }
 
 /// Desired `config` of a Stream's identity provider, without its key set.
-fn desired_idp_config(stream: &StreamName, issuer: &StreamSaIssuer) -> [(&'static str, String); 8] {
+fn desired_idp_config(stream: &StreamName, issuer: &StreamSaIssuer) -> [(&'static str, String); 9] {
     [
         ("issuer", issuer.as_str().to_owned()),
         ("useJwksUrl", "false".to_owned()),
         ("validateSignature", "true".to_owned()),
+        // Pinned so a drifted skew cannot stretch the assertion's activity window.
+        ("allowedClockSkew", "0".to_owned()),
         ("supportsClientAssertions", "true".to_owned()),
         // shortcut: a replayed assertion is refused, so a workload presents each projected token
         // once; revisit with the host proof if kubelet's refresh (80 % of 600 s) outlives the
