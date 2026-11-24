@@ -373,17 +373,11 @@ def _expected_network_policy_specs(
         "egress": [{"to": id_to, "ports": [{"protocol": "TCP", "port": inst["identity"]["port"]}]}],
     }
 
+    # Snapshot jobs reach their control plane only through the host API server (pods/exec), never directly.
     cp_ingress_from: list[dict[str, Any]] = [
         {"podSelector": wl_sel},
         {"podSelector": cd_sel},
     ]
-    if is_admin:
-        cp_ingress_from.append({"podSelector": snap_sel})
-        std_specs["allow-snapshot-to-control-plane"] = {
-            "podSelector": snap_sel,
-            "policyTypes": ["Egress"],
-            "egress": [{"to": [{"podSelector": cp_sel}], "ports": [{"protocol": "TCP", "port": 8443}]}],
-        }
     cp_ingress_from.extend(
         [
             {
