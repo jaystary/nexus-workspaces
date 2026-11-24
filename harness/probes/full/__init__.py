@@ -1,7 +1,7 @@
 # Feature: WS10a
 """Full throwaway-host probe, W41 Zentrale outage drill, and zero-leak teardown audit package."""
 
-from harness.probes.full.cli import build_arg_parser, main
+from harness.probes.full.cli import _write_sanitized_json, build_arg_parser, main
 from harness.probes.full.outage_drill import (
     DRIFT_WATCHED_KINDS,
     DrillStep,
@@ -16,6 +16,7 @@ from harness.probes.full.outage_drill import (
     WorkloadHealthObservation,
     ZENTRALE_SERVICE_ROLES,
     ZentraleServiceTarget,
+    load_zentrale_targets_file,
     resolve_zentrale_targets,
     run_zentrale_outage_drill,
 )
@@ -38,6 +39,7 @@ from harness.probes.full.probes import (
     SnapshotRecord,
     U16_SENTINEL_OBJECTS,
     VCLUSTER_RING_DEFAULTS_PATH,
+    W39SnapshotScheduleObservation,
     load_ring_compatibility_matrix,
     parse_k8s_minor,
     parse_k8s_semver,
@@ -60,8 +62,10 @@ from harness.probes.full.teardown_audit import (
     DEFAULT_CLUSTER_TAG_KEY,
     MockCloudTeardownBackend,
     REDACTED_ACCOUNT_PLACEHOLDER,
+    SYSTEM_MARKER_NAMESPACES,
     SubprocessOutput,
     audit_throwaway_teardown,
+    default_mock_retained_ids,
     detect_unredacted_aws_account_ids,
     is_throwaway_cluster_name,
     redact_aws_account_ids,
@@ -103,20 +107,25 @@ __all__ = [
     "REDACTED_ACCOUNT_PLACEHOLDER",
     "RestoredClusterState",
     "RingUpgradeObservation",
+    "SYSTEM_MARKER_NAMESPACES",
     "SandboxedPodObservation",
     "SnapshotRecord",
     "SpiffeKernelObservation",
     "SubprocessOutput",
     "U16_SENTINEL_OBJECTS",
     "VCLUSTER_RING_DEFAULTS_PATH",
+    "W39SnapshotScheduleObservation",
     "WorkloadHealthObservation",
     "ZENTRALE_SERVICE_ROLES",
     "ZentraleServiceTarget",
+    "_write_sanitized_json",
     "audit_throwaway_teardown",
     "build_arg_parser",
+    "default_mock_retained_ids",
     "detect_unredacted_aws_account_ids",
     "is_throwaway_cluster_name",
     "load_ring_compatibility_matrix",
+    "load_zentrale_targets_file",
     "main",
     "parse_k8s_minor",
     "parse_k8s_semver",

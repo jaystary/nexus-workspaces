@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
@@ -31,7 +32,9 @@ from harness.probes.full.teardown_audit import (
     DEFAULT_CLUSTER_TAG_KEY,
     MockCloudTeardownBackend,
     audit_throwaway_teardown,
+    default_mock_retained_ids,
     detect_unredacted_aws_account_ids,
+    redact_aws_account_ids,
     validate_throwaway_cluster_name,
 )
 from harness.runner.classifier import (
@@ -59,7 +62,8 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 VCLUSTER_RING_DEFAULTS_PATH = REPO_ROOT / "charts" / "pins" / "vcluster-ring-defaults.yaml"
 ARGOCD_CASCADING_FINALIZER = "resources-finalizer.argocd.argoproj.io"
 
-# Every H requirement in SPEC.md §12 covering W4-W41 (W42 belongs to WS10b).
+# Every H requirement in SPEC.md §12 covering W4-W41 (W42 and W13 billing readback belong to WS10b;
+# W13 here checks host-side namespace/nodepool/volume attribution tags).
 FULL_PROBE_H_REQUIREMENTS: tuple[str, ...] = (
     "W4",
     "W5",
@@ -92,17 +96,36 @@ FULL_PROBE_H_REQUIREMENTS: tuple[str, ...] = (
 # All remaining unverified facts proven in WS10a (SPEC.md §14.1, Issue #23).
 FULL_PROBE_FACT_IDS: tuple[str, ...] = ("U12", "U15", "U16", "U17", "U18")
 
-# Requirements evaluated directly by matrix/dedicated probes/outage/teardown orchestrator.
+# Requirements evaluated directly by dedicated probes, outage drill, or teardown orchestrator.
 _SPECIALIZED_H_REQUIREMENTS: frozenset[str] = frozenset({"W36", "W37", "W39", "W41"})
 
 _SEMVER_RE = re.compile(r"^v?([0-9]+)\.([0-9]+)\.([0-9]+)$")
 _MINOR_RE = re.compile(r"^v?([0-9]+)\.([0-9]+)$")
+
+# Host Kubernetes window matching WS0c preflight (Vorschlag, SPEC.md §14.2).
+_MIN_HOST_K8S_MINOR = (1, 33)
+_MAX_HOST_K8S_MINOR = (1, 37)
 
 U16_SENTINEL_OBJECTS: tuple[str, ...] = (
     "configmap/default/u16-sentinel-config",
     "service/default/u16-sentinel-svc",
     "secret/default/u16-sentinel-marker",
 )
+
+
+def _utc_iso(dt: datetime | None = None) -> str:
+    now = dt if dt is not None else datetime.now(timezone.utc)
+    return now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _parse_iso_utc(raw: str) -> datetime:
+    cleaned = raw.strip()
+    if cleaned.endswith("Z"):
+        cleaned = cleaned[:-1] + "+00:00"
+    parsed = datetime.fromisoformat(cleaned)
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
 
 
 def parse_k8s_semver(raw: str) -> tuple[int, int, int]:
@@ -134,12 +157,27 @@ def load_ring_compatibility_matrix(
     return dict(data["kubernetesCompatibilityMatrix"])
 
 
+def _load_forbidden_image_patterns(pins_path: Path = VCLUSTER_RING_DEFAULTS_PATH) -> tuple[str, ...]:
+    with pins_path.open("r", encoding="utf-8") as handle:
+        data = yaml.safe_load(handle)
+    if not isinstance(data, dict):
+        return ()
+    oss = data.get("ossCompliance")
+    if not isinstance(oss, dict):
+        return ()
+    patterns = oss.get("forbiddenImagePatterns")
+    if not isinstance(patterns, list):
+        return ()
+    return tuple(str(p) for p in patterns if isinstance(p, str))
+
+
 def select_admitted_upgrade_pair(
     compat_matrix: Mapping[str, Any],
     host_minor: str,
     *,
     from_minor: str | None = None,
     to_minor: str | None = None,
+    require_in_version_map: bool = True,
 ) -> tuple[str, str, str, str]:
     """Selects (from_minor, from_version, to_minor, to_version) admitted on host_minor."""
     host_map = compat_matrix.get("hostToVirtual")
@@ -160,7 +198,7 @@ def select_admitted_upgrade_pair(
         img_info = v_images.get(str(minor_key))
         if not isinstance(img_info, Mapping):
             continue
-        if from_minor is None and to_minor is None and not bool(img_info.get("inK8sVersionMap", False)):
+        if require_in_version_map and not bool(img_info.get("inK8sVersionMap", False)):
             continue
         version_str = str(img_info.get("version", "")).strip()
         if not version_str:
@@ -174,9 +212,15 @@ def select_admitted_upgrade_pair(
         norm_from = f"{parse_k8s_minor(from_minor)[0]}.{parse_k8s_minor(from_minor)[1]}"
         norm_to = f"{parse_k8s_minor(to_minor)[0]}.{parse_k8s_minor(to_minor)[1]}"
         if norm_from not in by_minor:
-            raise ValueError(f"source virtual minor {norm_from!r} is not admitted on host {norm_host!r}")
+            raise ValueError(
+                f"source virtual minor {norm_from!r} is not admitted (inK8sVersionMap={require_in_version_map}) "
+                f"on host {norm_host!r}"
+            )
         if norm_to not in by_minor:
-            raise ValueError(f"target virtual minor {norm_to!r} is not admitted on host {norm_host!r}")
+            raise ValueError(
+                f"target virtual minor {norm_to!r} is not admitted (inK8sVersionMap={require_in_version_map}) "
+                f"on host {norm_host!r}"
+            )
         return (norm_from, by_minor[norm_from], norm_to, by_minor[norm_to])
 
     if len(admitted_entries) < 2:
@@ -201,6 +245,7 @@ class FactProbeResult:
     evidence: Mapping[str, Any] = ()  # type: ignore[assignment]
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "detail", redact_aws_account_ids(self.detail))
         object.__setattr__(self, "evidence", dict(self.evidence) if self.evidence else {})
 
     def to_dict(self) -> dict[str, Any]:
@@ -229,6 +274,7 @@ class ControlPlanePodState:
     ready: bool
     pod_uid: str
     restart_count: int
+    created_at: str | None = None
     manual_restart_occurred: bool = False
 
 
@@ -244,6 +290,8 @@ class OidcLoginAttempt:
 
 @dataclass(frozen=True)
 class SandboxedPodObservation:
+    """Observed sandboxed runtime pod placement and isolation evidence (universal for Kata/gVisor)."""
+
     stream_name: str
     pool: str
     pod_name: str
@@ -253,7 +301,7 @@ class SandboxedPodObservation:
     virtualization_capable: bool
     host_kernel_version: str
     pod_kernel_version: str
-    hypervisor_isolated: bool
+    sandbox_isolated: bool
     detail: str = ""
 
 
@@ -262,7 +310,7 @@ class SnapshotRecord:
     snapshot_name: str
     snapshot_class: str
     source_zone: str
-    source_host: str
+    source_cluster: str
     cp_replicas_at_snapshot: int
     ready_to_use: bool
     sentinel_checksum: str
@@ -273,12 +321,32 @@ class SnapshotRecord:
 class RestoredClusterState:
     stream_name: str
     target_zone: str
-    target_host: str
+    target_cluster: str
     ready: bool
     present_sentinels: tuple[str, ...]
     restored_checksum: str
     sqlite_integrity_ok: bool
     detail: str = ""
+
+
+@dataclass(frozen=True)
+class W39SnapshotScheduleObservation:
+    """Verification of W39 scheduled snapshot recency, sleeping skip, and PreSync hook."""
+
+    stream_name: str
+    latest_snapshot_age_hours: float
+    every_hours_limit: int
+    sleeping_skips_redundant_snapshots: bool
+    presync_hook_took_fresh_snapshot: bool
+    detail: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return (
+            0.0 <= self.latest_snapshot_age_hours <= float(self.every_hours_limit)
+            and self.sleeping_skips_redundant_snapshots
+            and self.presync_hook_took_fresh_snapshot
+        )
 
 
 @dataclass(frozen=True)
@@ -356,6 +424,8 @@ class ProbeBackend(Protocol):
 
     def scale_identity(self, target: ZentraleServiceTarget, replicas: int) -> int: ...
 
+    def stop_virtual_control_plane(self, stream: MatrixStreamFixture) -> bool: ...
+
     def start_virtual_control_plane(self, stream: MatrixStreamFixture) -> ControlPlanePodState: ...
 
     def get_virtual_control_plane_state(self, stream: MatrixStreamFixture) -> ControlPlanePodState: ...
@@ -375,9 +445,11 @@ class ProbeBackend(Protocol):
         self, stream: MatrixStreamFixture, installation_doc: Mapping[str, Any]
     ) -> SandboxedPodObservation: ...
 
-    def measure_idle_own_pool_nodes(self, stream: MatrixStreamFixture) -> int: ...
+    def measure_idle_own_pool_nodes(
+        self, stream: MatrixStreamFixture, *, wait_timeout_seconds: float = 300.0
+    ) -> int: ...
 
-    # U16 primitives
+    # U16 / W39 primitives
     def seed_and_snapshot_stopped_admin_stream(
         self,
         stream: MatrixStreamFixture,
@@ -391,6 +463,10 @@ class ProbeBackend(Protocol):
         snapshot: SnapshotRecord,
         installation_doc: Mapping[str, Any],
     ) -> RestoredClusterState: ...
+
+    def verify_w39_schedule_and_presync(
+        self, stream: MatrixStreamFixture, installation_doc: Mapping[str, Any]
+    ) -> W39SnapshotScheduleObservation: ...
 
     # U17 primitives
     def get_argo_application_meta(
@@ -420,7 +496,7 @@ class ProbeBackend(Protocol):
         host_minor: str,
     ) -> RingUpgradeObservation: ...
 
-    # Teardown matrix Streams before cloud audit
+    # Teardown matrix Streams before audit
     def teardown_matrix(
         self, plan: MatrixPlan, installation_doc: Mapping[str, Any]
     ) -> TeardownAuditResult: ...
@@ -454,45 +530,60 @@ def probe_u12_oidc_recovery_without_cp_restart(
     backend: ProbeBackend,
     *,
     stream_name: str | None = None,
+    identity_target: ZentraleServiceTarget | None = None,
 ) -> FactProbeResult:
-    """U12: start virtual CP with identity at 0, restore identity, verify OIDC login without CP restart."""
+    """U12: stop CP, scale identity to 0, cold-start CP, restore identity, verify OIDC without CP restart."""
     start_ns = time.monotonic_ns()
     target_stream = _find_stream(plan, stream_name=stream_name, description="U12 Stream")
     inst = installation_doc["installation"]
     expected_issuer = str(inst["identity"]["issuer"])
     expected_audience = f"stream-{target_stream.name}"
-    identity_target = next(
+    resolved_id_target = identity_target or next(
         t for t in resolve_zentrale_targets(installation_doc) if t.service_role == "identity"
     )
-
-    spec_rep, ready_rep = backend.get_identity_replicas(identity_target)
-    if spec_rep <= 0 or ready_rep <= 0:
-        elapsed_ms = int((time.monotonic_ns() - start_ns) // 1_000_000)
-        return FactProbeResult(
-            fact_id="U12",
-            ok=False,
-            elapsed_ms=elapsed_ms,
-            stream_names=(target_stream.name,),
-            detail=f"identity service {identity_target.ref} not ready pre-probe (spec={spec_rep}, ready={ready_rep})",
-        )
 
     errors: list[str] = []
     evidence: dict[str, Any] = {
         "stream": target_stream.name,
-        "identityTarget": identity_target.ref,
+        "identityTarget": resolved_id_target.ref,
         "expectedAudience": expected_audience,
         "expectedIssuer": expected_issuer,
     }
     scaled_down = False
     identity_restored = False
+    spec_rep = 0
 
     try:
-        ready_after_down = backend.scale_identity(identity_target, 0)
-        scaled_down = True
-        if ready_after_down != 0:
-            errors.append(
-                f"identity service {identity_target.ref} still had ready={ready_after_down} after scale-to-0"
+        spec_rep, ready_rep = backend.get_identity_replicas(resolved_id_target)
+        if spec_rep <= 0 or ready_rep <= 0:
+            elapsed_ms = int((time.monotonic_ns() - start_ns) // 1_000_000)
+            return FactProbeResult(
+                fact_id="U12",
+                ok=False,
+                elapsed_ms=elapsed_ms,
+                stream_names=(target_stream.name,),
+                detail=(
+                    f"identity service {resolved_id_target.ref} not ready pre-probe "
+                    f"(spec={spec_rep}, ready={ready_rep})"
+                ),
             )
+
+        # H6: Stop virtual control plane BEFORE taking identity down so startup genuinely occurs during outage.
+        stopped = backend.stop_virtual_control_plane(target_stream)
+        if not stopped:
+            errors.append(
+                f"failed stopping virtual control plane {target_stream.release_name!r} before identity outage"
+            )
+
+        if not errors:
+            scaled_down = True
+            ready_after_down = backend.scale_identity(resolved_id_target, 0)
+            identity_down_at = utc_now()
+            evidence["identityDownAt"] = _utc_iso(identity_down_at)
+            if ready_after_down != 0:
+                errors.append(
+                    f"identity service {resolved_id_target.ref} still had ready={ready_after_down} after scale-to-0"
+                )
 
         if not errors:
             cp_before = backend.start_virtual_control_plane(target_stream)
@@ -501,11 +592,24 @@ def probe_u12_oidc_recovery_without_cp_restart(
                 "ready": cp_before.ready,
                 "podUid": cp_before.pod_uid,
                 "restartCount": cp_before.restart_count,
+                "createdAt": cp_before.created_at,
             }
             if not cp_before.ready:
                 errors.append(
                     f"virtual control plane {cp_before.pod_name!r} failed to reach Ready while identity was at 0"
                 )
+            if not cp_before.created_at:
+                errors.append("virtual control plane pod missing creationTimestamp for U12 cold-start proof")
+            else:
+                try:
+                    created_dt = _parse_iso_utc(cp_before.created_at)
+                    if created_dt < identity_down_at:
+                        errors.append(
+                            f"virtual control plane pod predates identity outage "
+                            f"(createdAt={cp_before.created_at} < identityDownAt={evidence['identityDownAt']})"
+                        )
+                except ValueError as exc:
+                    errors.append(f"unparseable CP pod creationTimestamp: {exc}")
 
             # Confirm OIDC is rejected while identity is still scaled to 0 (proves auth is not bypassed).
             if not errors:
@@ -522,11 +626,12 @@ def probe_u12_oidc_recovery_without_cp_restart(
                     )
 
             # Restore identity service without touching the virtual control plane.
-            ready_after_up = backend.scale_identity(identity_target, spec_rep)
+            ready_after_up = backend.scale_identity(resolved_id_target, spec_rep)
             identity_restored = ready_after_up >= spec_rep
             if not identity_restored:
                 errors.append(
-                    f"identity service {identity_target.ref} failed to restore to {spec_rep} (ready={ready_after_up})"
+                    f"identity service {resolved_id_target.ref} failed to restore to {spec_rep} "
+                    f"(ready={ready_after_up})"
                 )
 
             if not errors:
@@ -539,7 +644,7 @@ def probe_u12_oidc_recovery_without_cp_restart(
                     "audience": after_login.audience,
                     "issuer": after_login.issuer,
                     "statusCode": after_login.status_code,
-                    "detail": after_login.detail,
+                    "detail": redact_aws_account_ids(after_login.detail),
                 }
                 evidence["cpPodAfter"] = {
                     "podName": cp_after.pod_name,
@@ -551,7 +656,7 @@ def probe_u12_oidc_recovery_without_cp_restart(
                 if not after_login.accepted:
                     errors.append(
                         f"OIDC login failed after identity restoration without manual CP restart: "
-                        f"status={after_login.status_code} ({after_login.detail})"
+                        f"status={after_login.status_code} ({redact_aws_account_ids(after_login.detail)})"
                     )
                 if after_login.audience != expected_audience:
                     errors.append(
@@ -574,22 +679,26 @@ def probe_u12_oidc_recovery_without_cp_restart(
                 if cp_after.manual_restart_occurred:
                     errors.append("U12 failed: control plane required manual restart for OIDC recovery")
     except Exception as exc:  # noqa: BLE001
-        errors.append(f"U12 probe raised exception: {exc}")
+        errors.append(f"U12 probe raised exception: {redact_aws_account_ids(str(exc))}")
     finally:
-        if scaled_down and not identity_restored:
+        if scaled_down and not identity_restored and spec_rep > 0:
             try:
-                restored_ready = backend.scale_identity(identity_target, spec_rep)
+                restored_ready = backend.scale_identity(resolved_id_target, spec_rep)
                 if restored_ready < spec_rep:
                     errors.append(
-                        f"finally restore of identity {identity_target.ref} reached ready={restored_ready} < {spec_rep}"
+                        f"finally restore of identity {resolved_id_target.ref} reached "
+                        f"ready={restored_ready} < {spec_rep}"
                     )
             except Exception as exc:  # noqa: BLE001
-                errors.append(f"finally restore of identity {identity_target.ref} failed: {exc}")
+                errors.append(
+                    f"finally restore of identity {resolved_id_target.ref} failed: "
+                    f"{redact_aws_account_ids(str(exc))}"
+                )
 
     elapsed_ms = int((time.monotonic_ns() - start_ns) // 1_000_000)
     ok = len(errors) == 0
     detail = (
-        f"U12 passed: virtual control plane for {target_stream.name!r} started Ready with identity=0 "
+        f"U12 passed: virtual control plane for {target_stream.name!r} cold-started Ready with identity=0 "
         f"and accepted OIDC aud={expected_audience!r} after identity restore without CP restart"
         if ok
         else f"U12 failed: {'; '.join(errors)}"
@@ -609,7 +718,7 @@ def probe_u15_sandboxed_kata_microvm(
     installation_doc: Mapping[str, Any],
     backend: ProbeBackend,
 ) -> FactProbeResult:
-    """U15: verify runtime=sandboxed runs micro-VM pods in both shared and own pools + idle scale-to-zero."""
+    """U15: verify runtime=sandboxed runs isolated sandbox pods in both shared and own pools + scale-to-zero."""
     start_ns = time.monotonic_ns()
     inst = installation_doc["installation"]
     expected_runtime = str(inst["runtimes"]["sandboxed"])
@@ -635,58 +744,61 @@ def probe_u15_sandboxed_kata_microvm(
         "pools": {},
     }
 
-    if not backend.runtime_class_exists(expected_runtime):
-        errors.append(f"host RuntimeClass {expected_runtime!r} is not installed")
+    try:
+        if not backend.runtime_class_exists(expected_runtime):
+            errors.append(f"host RuntimeClass {expected_runtime!r} is not installed")
 
-    for stream in (shared_stream, own_stream):
-        pool_kind = str(stream.declaration["stream"]["pool"])
-        obs = backend.run_sandboxed_workload_probe(stream, installation_doc)
-        evidence["pools"][pool_kind] = {
-            "streamName": obs.stream_name,
-            "podName": obs.pod_name,
-            "runtimeClassName": obs.runtime_class_name,
-            "nodeName": obs.node_name,
-            "nodeClass": obs.node_class,
-            "virtualizationCapable": obs.virtualization_capable,
-            "hostKernelVersion": obs.host_kernel_version,
-            "podKernelVersion": obs.pod_kernel_version,
-            "hypervisorIsolated": obs.hypervisor_isolated,
-        }
-        if obs.runtime_class_name != expected_runtime:
-            errors.append(
-                f"U15 {pool_kind} Stream {stream.name!r} pod scheduled with runtimeClassName="
-                f"{obs.runtime_class_name!r}, expected {expected_runtime!r}"
-            )
-        if not obs.virtualization_capable:
-            errors.append(
-                f"U15 {pool_kind} Stream {stream.name!r} pod scheduled on non-virtualization-capable "
-                f"node {obs.node_name!r}"
-            )
-        if not obs.hypervisor_isolated or obs.pod_kernel_version == obs.host_kernel_version:
-            errors.append(
-                f"U15 {pool_kind} Stream {stream.name!r} pod lacks micro-VM hypervisor/kernel separation "
-                f"(isolated={obs.hypervisor_isolated}, hostKernel={obs.host_kernel_version!r}, "
-                f"podKernel={obs.pod_kernel_version!r})"
-            )
-        if pool_kind == "own":
-            if obs.node_class != expected_own_node_class:
+        for stream in (shared_stream, own_stream):
+            pool_kind = str(stream.declaration["stream"]["pool"])
+            obs = backend.run_sandboxed_workload_probe(stream, installation_doc)
+            evidence["pools"][pool_kind] = {
+                "streamName": obs.stream_name,
+                "podName": obs.pod_name,
+                "runtimeClassName": obs.runtime_class_name,
+                "nodeName": obs.node_name,
+                "nodeClass": obs.node_class,
+                "virtualizationCapable": obs.virtualization_capable,
+                "hostKernelVersion": obs.host_kernel_version,
+                "podKernelVersion": obs.pod_kernel_version,
+                "sandboxIsolated": obs.sandbox_isolated,
+            }
+            if obs.runtime_class_name != expected_runtime:
                 errors.append(
-                    f"U15 own Stream {stream.name!r} used nodeClass {obs.node_class!r}, "
-                    f"expected sandboxedNodeClass {expected_own_node_class!r}"
+                    f"U15 {pool_kind} Stream {stream.name!r} pod scheduled with runtimeClassName="
+                    f"{obs.runtime_class_name!r}, expected {expected_runtime!r}"
                 )
-            idle_nodes = backend.measure_idle_own_pool_nodes(stream)
-            evidence["pools"][pool_kind]["idleOwnNodes"] = idle_nodes
-            if idle_nodes != 0:
+            if not obs.virtualization_capable:
                 errors.append(
-                    f"U15 own sandboxed Stream {stream.name!r} failed scale-to-zero when idle "
-                    f"(remaining own nodes={idle_nodes})"
+                    f"U15 {pool_kind} Stream {stream.name!r} pod scheduled on non-virtualization-capable "
+                    f"node {obs.node_name!r}"
                 )
+            if not obs.sandbox_isolated or obs.pod_kernel_version == obs.host_kernel_version:
+                errors.append(
+                    f"U15 {pool_kind} Stream {stream.name!r} pod lacks sandboxed kernel/runtime separation "
+                    f"(isolated={obs.sandbox_isolated}, hostKernel={obs.host_kernel_version!r}, "
+                    f"podKernel={obs.pod_kernel_version!r})"
+                )
+            if pool_kind == "own":
+                if obs.node_class != expected_own_node_class:
+                    errors.append(
+                        f"U15 own Stream {stream.name!r} used nodeClass {obs.node_class!r}, "
+                        f"expected sandboxedNodeClass {expected_own_node_class!r}"
+                    )
+                idle_nodes = backend.measure_idle_own_pool_nodes(stream, wait_timeout_seconds=300.0)
+                evidence["pools"][pool_kind]["idleOwnNodes"] = idle_nodes
+                if idle_nodes != 0:
+                    errors.append(
+                        f"U15 own sandboxed Stream {stream.name!r} failed scale-to-zero when idle "
+                        f"(remaining own nodes={idle_nodes})"
+                    )
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"U15 probe raised exception: {redact_aws_account_ids(str(exc))}")
 
     elapsed_ms = int((time.monotonic_ns() - start_ns) // 1_000_000)
     ok = len(errors) == 0
     stream_names = (shared_stream.name, own_stream.name)
     detail = (
-        f"U15 passed: runtimeClassName={expected_runtime!r} verified with hypervisor/kernel separation "
+        f"U15 passed: runtimeClassName={expected_runtime!r} verified with sandboxed kernel separation "
         f"on virtualization-capable nodes across shared ({shared_stream.name}) and own "
         f"({own_stream.name}, nodeClass={expected_own_node_class!r}, idleNodes=0)"
         if ok
@@ -707,7 +819,7 @@ def probe_u16_snapshot_restore_cross_zone(
     installation_doc: Mapping[str, Any],
     backend: ProbeBackend,
 ) -> FactProbeResult:
-    """U16: verify stopped control-plane snapshot restores on a second host/AZ with checksum parity."""
+    """U16: verify stopped control-plane snapshot restores on a second AZ/host cluster with checksum parity."""
     start_ns = time.monotonic_ns()
     inst = installation_doc["installation"]
     expected_vsc = str(inst["storage"]["volumeSnapshotClass"])
@@ -718,66 +830,76 @@ def probe_u16_snapshot_restore_cross_zone(
     )
 
     errors: list[str] = []
-    snap = backend.seed_and_snapshot_stopped_admin_stream(
-        admin_stream, installation_doc, U16_SENTINEL_OBJECTS
-    )
-    if snap.cp_replicas_at_snapshot != 0:
-        errors.append(
-            f"stopped control-plane snapshot taken with cp_replicas={snap.cp_replicas_at_snapshot} (expected 0)"
-        )
-    if snap.snapshot_class != expected_vsc:
-        errors.append(
-            f"snapshot used VolumeSnapshotClass {snap.snapshot_class!r}, expected {expected_vsc!r}"
-        )
-    if not snap.ready_to_use:
-        errors.append(f"snapshot {snap.snapshot_name!r} did not become readyToUse")
-    if not snap.sqlite_integrity_ok:
-        errors.append(f"snapshot {snap.snapshot_name!r} failed pre-restore SQLite integrity check")
-    if not snap.sentinel_checksum:
-        errors.append("source snapshot sentinel checksum was empty")
+    evidence: dict[str, Any] = {"stream": admin_stream.name}
 
-    restored = backend.restore_snapshot_cross_zone(admin_stream, snap, installation_doc)
-    if not restored.ready:
-        errors.append(
-            f"restored virtual control plane for {admin_stream.name!r} did not reach Ready "
-            f"in zone={restored.target_zone!r} host={restored.target_host!r}"
+    try:
+        snap = backend.seed_and_snapshot_stopped_admin_stream(
+            admin_stream, installation_doc, U16_SENTINEL_OBJECTS
         )
-    if restored.target_zone == snap.source_zone and restored.target_host == snap.source_host:
-        errors.append(
-            f"U16 restore did not move to a second host or availability zone "
-            f"(source={snap.source_host}/{snap.source_zone}, target={restored.target_host}/{restored.target_zone})"
+        if snap.cp_replicas_at_snapshot != 0:
+            errors.append(
+                f"stopped control-plane snapshot taken with cp_replicas={snap.cp_replicas_at_snapshot} (expected 0)"
+            )
+        if snap.snapshot_class != expected_vsc:
+            errors.append(
+                f"snapshot used VolumeSnapshotClass {snap.snapshot_class!r}, expected {expected_vsc!r}"
+            )
+        if not snap.ready_to_use:
+            errors.append(f"snapshot {snap.snapshot_name!r} did not become readyToUse")
+        if not snap.sqlite_integrity_ok:
+            errors.append(f"snapshot {snap.snapshot_name!r} failed pre-restore SQLite integrity check")
+        if not snap.sentinel_checksum:
+            errors.append("source snapshot sentinel checksum was empty")
+
+        restored = backend.restore_snapshot_cross_zone(admin_stream, snap, installation_doc)
+        if not restored.ready:
+            errors.append(
+                f"restored virtual control plane for {admin_stream.name!r} did not reach Ready "
+                f"in zone={restored.target_zone!r} cluster={restored.target_cluster!r}"
+            )
+        # SPEC.md §10.1 / §14.1: restore must cross availability zones OR move to a second host cluster (L2).
+        if restored.target_zone == snap.source_zone and restored.target_cluster == snap.source_cluster:
+            errors.append(
+                f"U16 restore did not move to a second availability zone or host cluster "
+                f"(source={snap.source_cluster}/{snap.source_zone}, "
+                f"target={restored.target_cluster}/{restored.target_zone})"
+            )
+        missing_sentinels = sorted(set(U16_SENTINEL_OBJECTS) - set(restored.present_sentinels))
+        if missing_sentinels:
+            errors.append(
+                f"restored virtual cluster missing sentinel object(s): {missing_sentinels}"
+            )
+        if restored.restored_checksum != snap.sentinel_checksum:
+            errors.append(
+                f"restored virtual API checksum mismatch: expected {snap.sentinel_checksum!r}, "
+                f"got {restored.restored_checksum!r}"
+            )
+        if not restored.sqlite_integrity_ok:
+            errors.append("restored virtual cluster failed SQLite integrity check")
+
+        evidence.update(
+            {
+                "snapshotName": snap.snapshot_name,
+                "volumeSnapshotClass": snap.snapshot_class,
+                "sourceZone": snap.source_zone,
+                "sourceCluster": snap.source_cluster,
+                "targetZone": restored.target_zone,
+                "targetCluster": restored.target_cluster,
+                "sentinelChecksum": snap.sentinel_checksum,
+                "restoredChecksum": restored.restored_checksum,
+                "missingSentinels": missing_sentinels,
+                "sqliteIntegrityOk": restored.sqlite_integrity_ok,
+            }
         )
-    missing_sentinels = sorted(set(U16_SENTINEL_OBJECTS) - set(restored.present_sentinels))
-    if missing_sentinels:
-        errors.append(
-            f"restored virtual cluster missing sentinel object(s): {missing_sentinels}"
-        )
-    if restored.restored_checksum != snap.sentinel_checksum:
-        errors.append(
-            f"restored virtual API checksum mismatch: expected {snap.sentinel_checksum!r}, "
-            f"got {restored.restored_checksum!r}"
-        )
-    if not restored.sqlite_integrity_ok:
-        errors.append("restored virtual cluster failed SQLite integrity check")
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"U16 probe raised exception: {redact_aws_account_ids(str(exc))}")
 
     elapsed_ms = int((time.monotonic_ns() - start_ns) // 1_000_000)
     ok = len(errors) == 0
-    evidence = {
-        "stream": admin_stream.name,
-        "snapshotName": snap.snapshot_name,
-        "volumeSnapshotClass": snap.snapshot_class,
-        "sourceZone": snap.source_zone,
-        "sourceHost": snap.source_host,
-        "targetZone": restored.target_zone,
-        "targetHost": restored.target_host,
-        "sentinelChecksum": snap.sentinel_checksum,
-        "restoredChecksum": restored.restored_checksum,
-        "missingSentinels": missing_sentinels,
-        "sqliteIntegrityOk": restored.sqlite_integrity_ok,
-    }
     detail = (
-        f"U16 passed: stopped snapshot {snap.snapshot_name!r} of {admin_stream.name!r} restored from "
-        f"{snap.source_host}/{snap.source_zone} to {restored.target_host}/{restored.target_zone} "
+        f"U16 passed: stopped snapshot {evidence.get('snapshotName')!r} of {admin_stream.name!r} restored from "
+        f"{evidence.get('sourceCluster')}/{evidence.get('sourceZone')} to "
+        f"{evidence.get('targetCluster')}/{evidence.get('targetZone')} "
         f"with all {len(U16_SENTINEL_OBJECTS)} sentinels intact and checksum parity"
         if ok
         else f"U16 failed: {'; '.join(errors)}"
@@ -799,90 +921,120 @@ def probe_u17_application_removal_preserves_resources(
     *,
     stream_name: str | None = None,
 ) -> FactProbeResult:
-    """U17/W37: removing generated Argo CD Application deletes zero host or virtual objects."""
+    """U17/W37: removing generated Argo CD Application deletes zero host or virtual objects.
+
+    Aborts BEFORE calling delete_argo_application whenever safety preconditions fail (H5) so a
+    misconfigured cascading finalizer is never triggered destructively.
+    """
     start_ns = time.monotonic_ns()
     target_stream = _find_stream(plan, stream_name=stream_name, description="U17 Stream")
     expected_del_ns = str(installation_doc["installation"]["delivery"]["namespace"])
     errors: list[str] = []
-    evidence: dict[str, Any] = {"stream": target_stream.name, "deliveryNamespace": expected_del_ns}
-
-    app_meta = backend.get_argo_application_meta(target_stream, installation_doc)
-    evidence["application"] = {
-        "name": app_meta.name,
-        "namespace": app_meta.namespace,
-        "preserveResourcesOnDeletion": app_meta.preserve_resources_on_deletion,
-        "finalizers": list(app_meta.finalizers),
+    evidence: dict[str, Any] = {
+        "stream": target_stream.name,
+        "deliveryNamespace": expected_del_ns,
+        "deleteAttempted": False,
     }
-    if not app_meta.preserve_resources_on_deletion:
-        errors.append(
-            f"Application {app_meta.namespace}/{app_meta.name} does not set PreserveResourcesOnDeletion=true"
-        )
-    if ARGOCD_CASCADING_FINALIZER in app_meta.finalizers:
-        errors.append(
-            f"Application {app_meta.namespace}/{app_meta.name} carries forbidden cascading finalizer "
-            f"{ARGOCD_CASCADING_FINALIZER!r}"
-        )
 
-    before = backend.snapshot_preserved_resources(target_stream)
-    if not before.namespace_uid:
-        errors.append(f"pre-removal Namespace {target_stream.namespace!r} missing")
-    if not before.statefulset_uid:
-        errors.append(f"pre-removal StatefulSet {target_stream.release_name!r} missing")
-    if not before.pvc_uids:
-        errors.append(f"pre-removal PVC inventory for {target_stream.namespace!r} was empty")
-    if not before.service_uids:
-        errors.append(f"pre-removal Service inventory for {target_stream.namespace!r} was empty")
-    if not before.virtual_configmap_exists or not before.virtual_configmap_checksum:
-        errors.append("pre-removal virtual ConfigMap sentinel missing")
-
-    deleted_app = False
     try:
-        deleted_app = backend.delete_argo_application(target_stream, installation_doc)
-        if not deleted_app:
-            errors.append(f"failed deleting Argo CD Application {app_meta.namespace}/{app_meta.name}")
-        after = backend.snapshot_preserved_resources(target_stream)
-
-        deleted_objects: list[str] = []
-        if after.namespace_uid != before.namespace_uid:
-            deleted_objects.append(f"Namespace/{target_stream.namespace}")
-        if after.statefulset_uid != before.statefulset_uid:
-            deleted_objects.append(f"StatefulSet/{target_stream.namespace}/{target_stream.release_name}")
-        for pvc_name, uid in sorted(before.pvc_uids.items()):
-            if after.pvc_uids.get(pvc_name) != uid:
-                deleted_objects.append(f"PersistentVolumeClaim/{target_stream.namespace}/{pvc_name}")
-        for svc_name, uid in sorted(before.service_uids.items()):
-            if after.service_uids.get(svc_name) != uid:
-                deleted_objects.append(f"Service/{target_stream.namespace}/{svc_name}")
-        if not after.virtual_configmap_exists or after.virtual_configmap_checksum != before.virtual_configmap_checksum:
-            deleted_objects.append(f"VirtualConfigMap/{target_stream.name}/u17-sentinel")
-
-        evidence["deletedObjects"] = deleted_objects
-        evidence["preservedCounts"] = {
-            "pvcs": len(after.pvc_uids),
-            "services": len(after.service_uids),
-            "virtualConfigMapIntact": (
-                after.virtual_configmap_exists
-                and after.virtual_configmap_checksum == before.virtual_configmap_checksum
-            ),
+        app_meta = backend.get_argo_application_meta(target_stream, installation_doc)
+        evidence["application"] = {
+            "name": app_meta.name,
+            "namespace": app_meta.namespace,
+            "preserveResourcesOnDeletion": app_meta.preserve_resources_on_deletion,
+            "finalizers": list(app_meta.finalizers),
         }
-        if deleted_objects:
+        if not app_meta.preserve_resources_on_deletion:
             errors.append(
-                f"removing Argo CD Application deleted or altered {len(deleted_objects)} object(s): "
-                f"{deleted_objects}"
+                f"Application {app_meta.namespace}/{app_meta.name} does not set PreserveResourcesOnDeletion=true"
             )
-    finally:
-        if deleted_app:
-            try:
-                backend.restore_argo_application(target_stream, installation_doc)
-            except Exception as exc:  # noqa: BLE001
-                errors.append(f"post-U17 Application restoration failed: {exc}")
+        if ARGOCD_CASCADING_FINALIZER in app_meta.finalizers:
+            errors.append(
+                f"Application {app_meta.namespace}/{app_meta.name} carries forbidden cascading finalizer "
+                f"{ARGOCD_CASCADING_FINALIZER!r}"
+            )
+
+        before = backend.snapshot_preserved_resources(target_stream)
+        if not before.namespace_uid:
+            errors.append(f"pre-removal Namespace {target_stream.namespace!r} missing")
+        if not before.statefulset_uid:
+            errors.append(f"pre-removal StatefulSet {target_stream.release_name!r} missing")
+        if not before.pvc_uids:
+            errors.append(f"pre-removal PVC inventory for {target_stream.namespace!r} was empty")
+        if not before.service_uids:
+            errors.append(f"pre-removal Service inventory for {target_stream.namespace!r} was empty")
+        if not before.virtual_configmap_exists or not before.virtual_configmap_checksum:
+            errors.append("pre-removal virtual ConfigMap sentinel missing")
+
+        # H5: NEVER call delete_argo_application if preconditions failed!
+        if errors:
+            elapsed_ms = int((time.monotonic_ns() - start_ns) // 1_000_000)
+            return FactProbeResult(
+                fact_id="U17",
+                ok=False,
+                elapsed_ms=elapsed_ms,
+                stream_names=(target_stream.name,),
+                detail=f"U17 failed preconditions (aborted before delete): {'; '.join(errors)}",
+                evidence=evidence,
+            )
+
+        deleted_app = False
+        try:
+            evidence["deleteAttempted"] = True
+            deleted_app = backend.delete_argo_application(target_stream, installation_doc)
+            if not deleted_app:
+                errors.append(f"failed deleting Argo CD Application {app_meta.namespace}/{app_meta.name}")
+            after = backend.snapshot_preserved_resources(target_stream)
+
+            deleted_objects: list[str] = []
+            if after.namespace_uid != before.namespace_uid:
+                deleted_objects.append(f"Namespace/{target_stream.namespace}")
+            if after.statefulset_uid != before.statefulset_uid:
+                deleted_objects.append(f"StatefulSet/{target_stream.namespace}/{target_stream.release_name}")
+            for pvc_name, uid in sorted(before.pvc_uids.items()):
+                if after.pvc_uids.get(pvc_name) != uid:
+                    deleted_objects.append(f"PersistentVolumeClaim/{target_stream.namespace}/{pvc_name}")
+            for svc_name, uid in sorted(before.service_uids.items()):
+                if after.service_uids.get(svc_name) != uid:
+                    deleted_objects.append(f"Service/{target_stream.namespace}/{svc_name}")
+            if (
+                not after.virtual_configmap_exists
+                or after.virtual_configmap_checksum != before.virtual_configmap_checksum
+            ):
+                deleted_objects.append(f"VirtualConfigMap/{target_stream.name}/u17-sentinel")
+
+            evidence["deletedObjects"] = deleted_objects
+            evidence["preservedCounts"] = {
+                "pvcs": len(after.pvc_uids),
+                "services": len(after.service_uids),
+                "virtualConfigMapIntact": (
+                    after.virtual_configmap_exists
+                    and after.virtual_configmap_checksum == before.virtual_configmap_checksum
+                ),
+            }
+            if deleted_objects:
+                errors.append(
+                    f"removing Argo CD Application deleted or altered {len(deleted_objects)} object(s): "
+                    f"{deleted_objects}"
+                )
+        finally:
+            if deleted_app:
+                try:
+                    backend.restore_argo_application(target_stream, installation_doc)
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(
+                        f"post-U17 Application restoration failed: {redact_aws_account_ids(str(exc))}"
+                    )
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"U17 probe raised exception: {redact_aws_account_ids(str(exc))}")
 
     elapsed_ms = int((time.monotonic_ns() - start_ns) // 1_000_000)
     ok = len(errors) == 0
     detail = (
-        f"U17 passed: deleting Application {app_meta.namespace}/{app_meta.name} "
-        f"(PreserveResourcesOnDeletion=true, 0 cascading finalizer) preserved Namespace, StatefulSet, "
-        f"{len(before.pvc_uids)} PVC(s), {len(before.service_uids)} Service(s), and virtual ConfigMap sentinel"
+        f"U17 passed: deleting Application {evidence['application']['namespace']}/"
+        f"{evidence['application']['name']} (PreserveResourcesOnDeletion=true, 0 cascading finalizer) "
+        f"preserved Namespace, StatefulSet, {evidence['preservedCounts']['pvcs']} PVC(s), "
+        f"{evidence['preservedCounts']['services']} Service(s), and virtual ConfigMap sentinel"
         if ok
         else f"U17 failed: {'; '.join(errors)}"
     )
@@ -906,7 +1058,7 @@ def probe_u18_ring_upgrade_minor_versions(
     to_minor: str | None = None,
     stream_name: str | None = None,
 ) -> FactProbeResult:
-    """U18: verify ring upgrade across two admitted virtual K8s minor versions with zero data loss."""
+    """U18: verify ring upgrade across two admitted adjacent virtual K8s minor versions with zero data loss."""
     start_ns = time.monotonic_ns()
     target_stream = _find_stream(plan, stream_name=stream_name, description="U18 Stream")
     errors: list[str] = []
@@ -916,7 +1068,11 @@ def probe_u18_ring_upgrade_minor_versions(
         compat = load_ring_compatibility_matrix(pins_path)
         host_minor = backend.get_host_kubernetes_minor()
         src_minor, src_ver, dst_minor, dst_ver = select_admitted_upgrade_pair(
-            compat, host_minor, from_minor=from_minor, to_minor=to_minor
+            compat,
+            host_minor,
+            from_minor=from_minor,
+            to_minor=to_minor,
+            require_in_version_map=True,
         )
         evidence.update(
             {
@@ -928,7 +1084,7 @@ def probe_u18_ring_upgrade_minor_versions(
             }
         )
 
-        # W40 / U18 downgrade refusal check.
+        # W40 / U18 downgrade refusal and single-minor-step upgrade policy check (L1).
         downgrade_allowed = bool((compat.get("upgradePolicy") or {}).get("downgradeAllowed", False))
         src_semver = parse_k8s_semver(src_ver)
         dst_semver = parse_k8s_semver(dst_ver)
@@ -938,6 +1094,10 @@ def probe_u18_ring_upgrade_minor_versions(
             errors.append(
                 f"U18/W40 downgrade refused: target virtual Kubernetes version {dst_ver!r} "
                 f"is not strictly higher than source {src_ver!r}"
+            )
+        elif dst_semver[0] != src_semver[0] or dst_semver[1] - src_semver[1] != 1:
+            errors.append(
+                f"U18 requires adjacent minor-version upgrade (e.g. 1.35 -> 1.36), got {src_ver!r} -> {dst_ver!r}"
             )
 
         if not errors:
@@ -970,7 +1130,7 @@ def probe_u18_ring_upgrade_minor_versions(
                     f"pre={obs.pre_checksum!r}, post={obs.post_checksum!r}"
                 )
     except Exception as exc:  # noqa: BLE001
-        errors.append(f"U18 ring upgrade check failed: {exc}")
+        errors.append(f"U18 ring upgrade check failed: {redact_aws_account_ids(str(exc))}")
 
     elapsed_ms = int((time.monotonic_ns() - start_ns) // 1_000_000)
     ok = len(errors) == 0
@@ -991,6 +1151,29 @@ def probe_u18_ring_upgrade_minor_versions(
     )
 
 
+def _verify_w7_matrix_universality(
+    plan: MatrixPlan, installation_doc: Mapping[str, Any]
+) -> tuple[bool, str]:
+    """Verifies matrix outputs derive dynamically from installation_doc inputs (W7, M3)."""
+    inst = installation_doc["installation"]
+    expected_name = str(inst["name"])
+    expected_prefix = str(inst["labelPrefix"])
+    expected_clearance = str(inst["hostedModelClearance"])
+    if plan.installation_name != expected_name:
+        return (False, f"matrix installation_name {plan.installation_name!r} != {expected_name!r}")
+    if plan.label_prefix != expected_prefix:
+        return (False, f"matrix label_prefix {plan.label_prefix!r} != {expected_prefix!r}")
+    if plan.clearance_data_class != expected_clearance:
+        return (False, f"matrix clearance_data_class {plan.clearance_data_class!r} != {expected_clearance!r}")
+    if plan.selected_size not in inst["sizes"]:
+        return (False, f"matrix selected_size {plan.selected_size!r} not declared in installation.sizes")
+    return (
+        True,
+        f"matrix dynamically derived name={expected_name!r}, labelPrefix={expected_prefix!r}, "
+        f"clearance={expected_clearance!r}, size={plan.selected_size!r}",
+    )
+
+
 def run_full_throwaway_probe(
     *,
     installation_doc: Mapping[str, Any],
@@ -1000,7 +1183,10 @@ def run_full_throwaway_probe(
     confirm_throwaway_host: bool = False,
     cluster_tag_key: str = DEFAULT_CLUSTER_TAG_KEY,
     tombstones: Iterable[str] = (),
-    changed_paths: Sequence[str] = ("harness/probes/full/probes.py",),
+    changed_paths: Sequence[str] = (),
+    zentrale_targets: Sequence[ZentraleServiceTarget] | None = None,
+    allowed_retained_ids: Iterable[str] | None = None,
+    include_cloud_teardown_audit: bool | None = None,
     probe_backend: ProbeBackend | None = None,
     outage_backend: OutageDrillBackend | None = None,
     cloud_teardown_backend: CloudTeardownBackend | None = None,
@@ -1015,6 +1201,11 @@ def run_full_throwaway_probe(
         raise PermissionError(
             "refusing --live execution without explicit --confirm-throwaway-host acknowledgement "
             "(AGENTS.md cloud-resource gate)"
+        )
+    if not dry_run and zentrale_targets is None:
+        raise PermissionError(
+            "refusing --live execution without explicitly declared Zentrale outage targets "
+            "(pass --zentrale-targets-json covering identity, git, delivery, registry)"
         )
 
     started_at = utc_now()
@@ -1068,7 +1259,7 @@ def run_full_throwaway_probe(
         changed_paths=classification.changed_paths,
     )
 
-    # Step 1: WS0c preflight validation (catalog check + live host check when not dry_run).
+    # Step 1: WS0c preflight validation (catalog dry-run + live host cluster checks when not dry_run).
     preflight_summary = run_ws0c_preflight(
         profile="throwaway-probe-host",
         dry_run=True,
@@ -1091,12 +1282,14 @@ def run_full_throwaway_probe(
             passed=preflight_summary.passed if live_ok else 0,
             failed=0 if live_ok else 1,
             skipped=preflight_summary.skipped,
-            detail=f"{preflight_summary.detail}; live={live_detail}",
+            detail=redact_aws_account_ids(f"{preflight_summary.detail}; live={live_detail}"),
         )
 
     if preflight_summary.status != "PASS":
+        # M4: mark all requirements and facts NOT_RUN (overallStatus=FAIL driven by preflight).
         finished_at = utc_now()
         total_ms = int((time.monotonic_ns() - run_start_ns) // 1_000_000)
+        abort_detail = "aborted before rollout because throwaway preflight failed (fail-closed)"
         report = build_harness_report(
             run_id=run_id,
             pr_number=pr_number,
@@ -1108,21 +1301,13 @@ def run_full_throwaway_probe(
             preflight=preflight_summary,
             classification=classification,
             throwaway_dispatch=throwaway_plan,
-            requirements=(
-                EvidenceEntry(
-                    id="W36",
-                    status="NOT_RUN",
-                    elapsed_ms=0,
-                    detail="aborted before matrix rollout because throwaway preflight failed (fail-closed)",
-                ),
+            requirements=tuple(
+                EvidenceEntry(id=req_id, status="NOT_RUN", elapsed_ms=0, detail=abort_detail)
+                for req_id in FULL_PROBE_H_REQUIREMENTS
             ),
-            facts=(
-                EvidenceEntry(
-                    id="U18",
-                    status="FAIL",
-                    elapsed_ms=preflight_summary.elapsed_ms,
-                    detail=f"preflight failed: {preflight_summary.detail}",
-                ),
+            facts=tuple(
+                EvidenceEntry(id=fid, status="NOT_RUN", elapsed_ms=0, detail=abort_detail)
+                for fid in FULL_PROBE_FACT_IDS
             ),
         )
         return FullProbeRunResult(
@@ -1133,122 +1318,234 @@ def run_full_throwaway_probe(
             cloud_teardown_audit=None,
         )
 
-    # Step 2: Generate 6-Stream fixture matrix and roll out.
+    # Step 2: Generate 6-Stream fixture matrix.
     mat_ns = time.monotonic_ns()
     plan = generate_matrix(installation_doc, pr_number, tombstones=tombstones)
     stream_names = tuple(s.name for s in plan.streams)
-    rollout_ok, rollout_detail = active_probe_backend.rollout_matrix(plan, installation_doc)
-    mat_elapsed_ms = int((time.monotonic_ns() - mat_ns) // 1_000_000)
+    w7_ok, w7_detail = _verify_w7_matrix_universality(plan, installation_doc)
 
-    requirements: list[EvidenceEntry] = [
-        EvidenceEntry(
-            id="W1",
-            status="PASS" if rollout_ok else "FAIL",
-            elapsed_ms=mat_elapsed_ms,
-            stream_names=stream_names,
-            detail=rollout_detail,
-        ),
-        EvidenceEntry(
-            id="W7",
-            status="PASS",
-            elapsed_ms=mat_elapsed_ms,
-            stream_names=stream_names,
-            detail=f"6-Stream matrix derived universally from installation {inst_name!r}",
-        ),
-    ]
-
-    # Step 3: Execute dedicated fact probes U12, U15, U16, U17, U18.
-    u12_res = probe_u12_oidc_recovery_without_cp_restart(plan, installation_doc, active_probe_backend)
-    u15_res = probe_u15_sandboxed_kata_microvm(plan, installation_doc, active_probe_backend)
-    u16_res = probe_u16_snapshot_restore_cross_zone(plan, installation_doc, active_probe_backend)
-    u17_res = probe_u17_application_removal_preserves_resources(
-        plan, installation_doc, active_probe_backend
+    # Resolve Zentrale targets for U12 and W41.
+    resolved_targets = (
+        tuple(zentrale_targets)
+        if zentrale_targets is not None
+        else resolve_zentrale_targets(installation_doc)
     )
-    u18_res = probe_u18_ring_upgrade_minor_versions(
-        plan, installation_doc, active_probe_backend, pins_path=pins_path
-    )
-    fact_results: dict[str, FactProbeResult] = {
-        "U12": u12_res,
-        "U15": u15_res,
-        "U16": u16_res,
-        "U17": u17_res,
-        "U18": u18_res,
-    }
+    u12_id_target = next(t for t in resolved_targets if t.service_role == "identity")
 
-    # Step 4: Verify all remaining H requirements W4-W41.
-    for req_id in FULL_PROBE_H_REQUIREMENTS:
-        if req_id in _SPECIALIZED_H_REQUIREMENTS:
-            continue
-        entry = active_probe_backend.verify_requirement(req_id, plan, installation_doc)
-        if not rollout_ok and entry.status == "PASS":
-            entry = EvidenceEntry(
-                id=req_id,
-                status="FAIL",
-                elapsed_ms=entry.elapsed_ms,
-                stream_names=entry.stream_names,
-                detail=f"matrix rollout failed before {req_id} verification: {rollout_detail}",
+    # Default retained IDs: in dry-run match MockCloudTeardownBackend defaults; in live require explicit IDs (H4).
+    effective_retained_ids = (
+        tuple(allowed_retained_ids)
+        if allowed_retained_ids is not None
+        else (default_mock_retained_ids(validated_cluster) if dry_run else ())
+    )
+    # H2: In live mode while the throwaway cluster is still alive, audit k8s inventory pre-destroy;
+    # cloud post-destroy audit runs via --audit-teardown-only after IaC destroy (unless explicitly requested).
+    run_cloud_audit = include_cloud_teardown_audit if include_cloud_teardown_audit is not None else dry_run
+
+    requirements: list[EvidenceEntry] = []
+    fact_results: dict[str, FactProbeResult] = {}
+    outage_transcript: OutageDrillTranscript | None = None
+    matrix_teardown: TeardownAuditResult | None = None
+    cloud_audit: CloudTeardownAuditResult | None = None
+    teardown_errors: list[str] = []
+
+    # B2: Wrap rollout, fact probes, requirement checks, and W41 drill inside try/finally so
+    # matrix teardown, audit, and schema-valid report emission ALWAYS execute.
+    try:
+        try:
+            rollout_ok, rollout_detail = active_probe_backend.rollout_matrix(plan, installation_doc)
+        except Exception as exc:  # noqa: BLE001
+            rollout_ok = False
+            rollout_detail = f"matrix rollout raised exception: {redact_aws_account_ids(str(exc))}"
+        mat_elapsed_ms = int((time.monotonic_ns() - mat_ns) // 1_000_000)
+
+        requirements.append(
+            EvidenceEntry(
+                id="W1",
+                status="PASS" if rollout_ok else "FAIL",
+                elapsed_ms=mat_elapsed_ms,
+                stream_names=stream_names,
+                detail=redact_aws_account_ids(rollout_detail),
             )
-        requirements.append(entry)
-
-    # Link W37 directly to U17 and W39 directly to U16.
-    requirements.append(
-        EvidenceEntry(
-            id="W37",
-            status="PASS" if u17_res.ok else "FAIL",
-            elapsed_ms=u17_res.elapsed_ms,
-            stream_names=u17_res.stream_names,
-            detail=u17_res.detail,
         )
-    )
-    requirements.append(
-        EvidenceEntry(
-            id="W39",
-            status="PASS" if u16_res.ok else "FAIL",
-            elapsed_ms=u16_res.elapsed_ms,
-            stream_names=u16_res.stream_names,
-            detail=u16_res.detail,
+        requirements.append(
+            EvidenceEntry(
+                id="W7",
+                status="PASS" if w7_ok else "FAIL",
+                elapsed_ms=mat_elapsed_ms,
+                stream_names=stream_names,
+                detail=w7_detail,
+            )
         )
-    )
 
-    # Step 5: Execute W41 full 4-service Zentrale outage drill.
-    outage_transcript = run_zentrale_outage_drill(plan, installation_doc, active_outage_backend)
-    requirements.append(outage_transcript.to_evidence_entry(stream_names=stream_names))
+        # Step 3: Dedicated fact probes U12, U15, U16, U17, U18 (each exception-safe).
+        u12_res = probe_u12_oidc_recovery_without_cp_restart(
+            plan, installation_doc, active_probe_backend, identity_target=u12_id_target
+        )
+        u15_res = probe_u15_sandboxed_kata_microvm(plan, installation_doc, active_probe_backend)
+        u16_res = probe_u16_snapshot_restore_cross_zone(plan, installation_doc, active_probe_backend)
+        u17_res = probe_u17_application_removal_preserves_resources(
+            plan, installation_doc, active_probe_backend
+        )
+        u18_res = probe_u18_ring_upgrade_minor_versions(
+            plan, installation_doc, active_probe_backend, pins_path=pins_path
+        )
+        fact_results = {
+            "U12": u12_res,
+            "U15": u15_res,
+            "U16": u16_res,
+            "U17": u17_res,
+            "U18": u18_res,
+        }
 
-    # Step 6: Teardown matrix Streams and run zero-leak cloud + host-Kubernetes teardown audit.
-    matrix_teardown = active_probe_backend.teardown_matrix(plan, installation_doc)
-    cloud_audit = audit_throwaway_teardown(
-        active_cloud_backend,
-        cluster_name=validated_cluster,
-        cluster_tag_key=cluster_tag_key,
-        pr_number=pr_number,
-        include_k8s_inventory=True,
-    )
-    combined_teardown = cloud_audit.to_runner_teardown_result(
-        pr_number=pr_number,
-        streams=stream_names,
-        extra_stages=matrix_teardown.stages_completed,
-        extra_leaks=matrix_teardown.leaked_objects,
-        extra_errors=matrix_teardown.scan_errors,
-    )
+        # Step 4: Verify all remaining H requirements W4-W41.
+        for req_id in FULL_PROBE_H_REQUIREMENTS:
+            if req_id in _SPECIALIZED_H_REQUIREMENTS:
+                continue
+            try:
+                entry = active_probe_backend.verify_requirement(req_id, plan, installation_doc)
+            except Exception as exc:  # noqa: BLE001
+                entry = EvidenceEntry(
+                    id=req_id,
+                    status="FAIL",
+                    elapsed_ms=0,
+                    stream_names=stream_names,
+                    detail=redact_aws_account_ids(f"{req_id} check raised exception: {exc}"),
+                )
+            if not rollout_ok and entry.status == "PASS":
+                entry = EvidenceEntry(
+                    id=req_id,
+                    status="FAIL",
+                    elapsed_ms=entry.elapsed_ms,
+                    stream_names=entry.stream_names,
+                    detail=redact_aws_account_ids(
+                        f"matrix rollout failed before {req_id} verification: {rollout_detail}"
+                    ),
+                )
+            requirements.append(entry)
+
+        # W37 backed by U17; W39 backed by BOTH U16 restore AND schedule/PreSync check (M5).
+        requirements.append(
+            EvidenceEntry(
+                id="W37",
+                status="PASS" if u17_res.ok else "FAIL",
+                elapsed_ms=u17_res.elapsed_ms,
+                stream_names=u17_res.stream_names,
+                detail=u17_res.detail,
+            )
+        )
+        w39_ns = time.monotonic_ns()
+        admin_stream = _find_stream(
+            plan,
+            predicate=lambda f: f.declaration["stream"]["access"] == "admin",
+            description="access=admin Stream",
+        )
+        try:
+            w39_sched = active_probe_backend.verify_w39_schedule_and_presync(
+                admin_stream, installation_doc
+            )
+            w39_ok = u16_res.ok and w39_sched.ok
+            w39_detail = (
+                f"W39 passed: {w39_sched.detail}; {u16_res.detail}"
+                if w39_ok
+                else f"W39 failed: scheduleOk={w39_sched.ok} ({w39_sched.detail}); restoreOk={u16_res.ok} ({u16_res.detail})"
+            )
+        except Exception as exc:  # noqa: BLE001
+            w39_ok = False
+            w39_detail = redact_aws_account_ids(f"W39 schedule/PreSync check raised exception: {exc}")
+        requirements.append(
+            EvidenceEntry(
+                id="W39",
+                status="PASS" if w39_ok else "FAIL",
+                elapsed_ms=u16_res.elapsed_ms + int((time.monotonic_ns() - w39_ns) // 1_000_000),
+                stream_names=(admin_stream.name,),
+                detail=redact_aws_account_ids(w39_detail),
+            )
+        )
+
+        # Step 5: Execute W41 full 4-service Zentrale outage drill.
+        outage_transcript = run_zentrale_outage_drill(
+            plan,
+            installation_doc,
+            active_outage_backend,
+            targets=resolved_targets,
+        )
+        requirements.append(outage_transcript.to_evidence_entry(stream_names=stream_names))
+    finally:
+        # Step 6 (guaranteed): Teardown matrix Streams and run zero-leak teardown audit (B2).
+        try:
+            matrix_teardown = active_probe_backend.teardown_matrix(plan, installation_doc)
+        except Exception as exc:  # noqa: BLE001
+            teardown_errors.append(
+                f"matrix teardown raised exception: {redact_aws_account_ids(str(exc))}"
+            )
+        try:
+            cloud_audit = audit_throwaway_teardown(
+                active_cloud_backend,
+                cluster_name=validated_cluster,
+                cluster_tag_key=cluster_tag_key,
+                pr_number=pr_number,
+                allowed_retained_ids=effective_retained_ids,
+                include_cloud_inventory=run_cloud_audit,
+                include_k8s_inventory=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            teardown_errors.append(
+                f"teardown audit raised exception: {redact_aws_account_ids(str(exc))}"
+            )
+
+    if cloud_audit is not None:
+        combined_teardown = cloud_audit.to_runner_teardown_result(
+            pr_number=pr_number,
+            streams=stream_names,
+            extra_stages=matrix_teardown.stages_completed if matrix_teardown else (),
+            extra_leaks=matrix_teardown.leaked_objects if matrix_teardown else (),
+            extra_errors=(
+                *(matrix_teardown.scan_errors if matrix_teardown else ()),
+                *teardown_errors,
+            ),
+        )
+    else:
+        combined_teardown = TeardownAuditResult(
+            ok=False,
+            pr_number=pr_number,
+            streams=stream_names,
+            stages_completed=matrix_teardown.stages_completed if matrix_teardown else (),
+            leaked_objects=matrix_teardown.leaked_objects if matrix_teardown else (),
+            scan_errors=tuple(
+                *(matrix_teardown.scan_errors if matrix_teardown else ()), *teardown_errors
+            ),
+            elapsed_ms=matrix_teardown.elapsed_ms if matrix_teardown else 0,
+        )
+
     requirements.append(
         EvidenceEntry(
             id="W36",
             status="PASS" if combined_teardown.ok else "FAIL",
-            elapsed_ms=matrix_teardown.elapsed_ms + cloud_audit.elapsed_ms,
+            elapsed_ms=(matrix_teardown.elapsed_ms if matrix_teardown else 0)
+            + (cloud_audit.elapsed_ms if cloud_audit else 0),
             stream_names=stream_names,
-            detail=(
-                "matrix detached/deleted cleanly and zero-leak cloud teardown audit passed "
-                f"(0 leaked resources, {len(cloud_audit.retained_resources)} policy-retained state/KMS)"
-                if combined_teardown.ok
-                else f"teardown audit failed: leaks={len(combined_teardown.leaked_objects)}, "
-                f"errors={len(combined_teardown.scan_errors)}"
+            detail=redact_aws_account_ids(
+                (
+                    "matrix detached/deleted cleanly and zero-leak teardown audit passed "
+                    f"(0 leaked resources, {len(cloud_audit.retained_resources) if cloud_audit else 0} "
+                    "policy-retained state/KMS)"
+                    if combined_teardown.ok
+                    else f"teardown audit failed: leaks={len(combined_teardown.leaked_objects)}, "
+                    f"errors={len(combined_teardown.scan_errors)}"
+                )
             ),
         )
     )
 
     finished_at = utc_now()
     total_ms = int((time.monotonic_ns() - run_start_ns) // 1_000_000)
-    fact_entries = tuple(fact_results[fid].to_evidence_entry() for fid in FULL_PROBE_FACT_IDS)
+    fact_entries = tuple(
+        fact_results[fid].to_evidence_entry()
+        if fid in fact_results
+        else EvidenceEntry(id=fid, status="NOT_RUN", elapsed_ms=0, detail="fact probe did not execute")
+        for fid in FULL_PROBE_FACT_IDS
+    )
 
     report = build_harness_report(
         run_id=run_id,
@@ -1267,7 +1564,6 @@ def run_full_throwaway_probe(
         teardown=combined_teardown,
     )
 
-    # Final schema + AWS account-ID fail-closed validation.
     schema_errors = validate_report(report)
     if schema_errors:
         raise ValueError(f"full probe report failed schema validation: {'; '.join(schema_errors)}")
@@ -1299,6 +1595,8 @@ class MockProbeBackend:
         fail_requirements: Iterable[str] = (),
         # U12 fault knobs
         u12_cp_ready_during_outage: bool = True,
+        u12_cp_predates_outage: bool = False,
+        u12_accept_login_while_identity_down: bool = False,
         u12_requires_manual_restart: bool = False,
         u12_force_cp_restart: bool = False,
         u12_wrong_audience: str | None = None,
@@ -1309,11 +1607,15 @@ class MockProbeBackend:
         u15_same_kernel_as_host: bool = False,
         u15_override_own_node_class: str | None = None,
         u15_idle_own_nodes: int = 0,
-        # U16 fault knobs
+        # U16 / W39 fault knobs
+        u16_cp_replicas_at_snapshot: int = 0,
+        u16_override_vsc: str | None = None,
         u16_missing_sentinels: Sequence[str] = (),
         u16_corrupt_checksum: bool = False,
-        u16_same_zone_and_host: bool = False,
+        u16_same_zone_and_cluster: bool = False,
         u16_sqlite_corrupt: bool = False,
+        w39_stale_snapshot_hours: float | None = None,
+        w39_presync_ok: bool = True,
         # U17 fault knobs
         u17_preserve_resources: bool = True,
         u17_has_cascading_finalizer: bool = False,
@@ -1322,7 +1624,7 @@ class MockProbeBackend:
         u17_delete_virtual_cm_on_app_removal: bool = False,
         # U18 fault knobs
         u18_host_minor: str = "1.36",
-        u18_lower_post_version: str | None = None,
+        u18_override_post_version: str | None = None,
         u18_post_ready: bool = True,
         u18_sqlite_integrity_ok: bool = True,
         u18_corrupt_post_checksum: bool = False,
@@ -1333,6 +1635,8 @@ class MockProbeBackend:
         self.fail_requirements = frozenset(fail_requirements)
 
         self.u12_cp_ready_during_outage = u12_cp_ready_during_outage
+        self.u12_cp_predates_outage = u12_cp_predates_outage
+        self.u12_accept_login_while_identity_down = u12_accept_login_while_identity_down
         self.u12_requires_manual_restart = u12_requires_manual_restart
         self.u12_force_cp_restart = u12_force_cp_restart
         self.u12_wrong_audience = u12_wrong_audience
@@ -1340,6 +1644,7 @@ class MockProbeBackend:
         self._cp_started_while_identity_down = False
         self._cp_uid_seq = 100
         self._cp_restarts = 0
+        self._cp_created_at: str | None = None
 
         self.u15_runtime_class_exists = u15_runtime_class_exists
         self.u15_override_runtime_by_pool = dict(u15_override_runtime_by_pool or {})
@@ -1348,10 +1653,14 @@ class MockProbeBackend:
         self.u15_override_own_node_class = u15_override_own_node_class
         self.u15_idle_own_nodes = u15_idle_own_nodes
 
+        self.u16_cp_replicas_at_snapshot = u16_cp_replicas_at_snapshot
+        self.u16_override_vsc = u16_override_vsc
         self.u16_missing_sentinels = tuple(u16_missing_sentinels)
         self.u16_corrupt_checksum = u16_corrupt_checksum
-        self.u16_same_zone_and_host = u16_same_zone_and_host
+        self.u16_same_zone_and_cluster = u16_same_zone_and_cluster
         self.u16_sqlite_corrupt = u16_sqlite_corrupt
+        self.w39_stale_snapshot_hours = w39_stale_snapshot_hours
+        self.w39_presync_ok = w39_presync_ok
 
         self.u17_preserve_resources = u17_preserve_resources
         self.u17_has_cascading_finalizer = u17_has_cascading_finalizer
@@ -1359,9 +1668,10 @@ class MockProbeBackend:
         self.u17_delete_namespace_on_app_removal = u17_delete_namespace_on_app_removal
         self.u17_delete_virtual_cm_on_app_removal = u17_delete_virtual_cm_on_app_removal
         self._u17_app_deleted = False
+        self.u17_delete_called = False
 
         self.u18_host_minor = u18_host_minor
-        self.u18_lower_post_version = u18_lower_post_version
+        self.u18_override_post_version = u18_override_post_version
         self.u18_post_ready = u18_post_ready
         self.u18_sqlite_integrity_ok = u18_sqlite_integrity_ok
         self.u18_corrupt_post_checksum = u18_corrupt_post_checksum
@@ -1373,15 +1683,16 @@ class MockProbeBackend:
         self, installation_doc: Mapping[str, Any], cluster_name: str
     ) -> tuple[bool, str]:
         if self.live_preflight_ok:
-            return (True, f"mock live throwaway preflight passed for {cluster_name!r}")
-        return (False, f"mock live throwaway preflight failed for {cluster_name!r}")
+            return (True, f"mock live throwaway preflight simulation passed for {cluster_name!r}")
+        return (False, f"mock live throwaway preflight simulation failed for {cluster_name!r}")
 
     def rollout_matrix(self, plan: MatrixPlan, installation_doc: Mapping[str, Any]) -> tuple[bool, str]:
         if not self.rollout_ok:
             return (False, "planted rollout failure across 6-Stream matrix")
         return (
             True,
-            f"rolled out all {len(plan.streams)} matrix Streams for installation {plan.installation_name!r}",
+            f"offline mock rollout simulation for {len(plan.streams)} OSS vCluster matrix Streams "
+            f"(installation={plan.installation_name!r}; unverified)",
         )
 
     def verify_requirement(
@@ -1407,12 +1718,16 @@ class MockProbeBackend:
                 stream_names=stream_names,
                 detail=f"planted failure for requirement {req_id}",
             )
+        extra = " (host attribution tags only; billing readback is WS10b)" if req_id == "W13" else ""
         return EvidenceEntry(
             id=req_id,
             status="PASS",
             elapsed_ms=1,
             stream_names=stream_names,
-            detail=f"offline dry-run verified {req_id} against 6-Stream matrix",
+            detail=(
+                f"offline dry-run mock simulation for {req_id}{extra} "
+                "(unverified; live throwaway-host run required)"
+            ),
         )
 
     # U12 methods
@@ -1423,15 +1738,23 @@ class MockProbeBackend:
         self._identity_replicas = replicas
         return self._identity_replicas
 
+    def stop_virtual_control_plane(self, stream: MatrixStreamFixture) -> bool:
+        return True
+
     def start_virtual_control_plane(self, stream: MatrixStreamFixture) -> ControlPlanePodState:
         self._cp_started_while_identity_down = self._identity_replicas == 0
         self._cp_uid_seq += 1
         self._cp_restarts = 0
+        if self.u12_cp_predates_outage:
+            self._cp_created_at = "2020-01-01T00:00:00.000000Z"
+        else:
+            self._cp_created_at = _utc_iso()
         return ControlPlanePodState(
             pod_name=f"{stream.release_name}-0",
             ready=self.u12_cp_ready_during_outage,
             pod_uid=f"uid-cp-{stream.name}-{self._cp_uid_seq}",
             restart_count=self._cp_restarts,
+            created_at=self._cp_created_at,
             manual_restart_occurred=False,
         )
 
@@ -1443,6 +1766,7 @@ class MockProbeBackend:
             ready=True,
             pod_uid=f"uid-cp-{stream.name}-{uid_seq}",
             restart_count=restarts,
+            created_at=self._cp_created_at,
             manual_restart_occurred=self.u12_force_cp_restart,
         )
 
@@ -1456,6 +1780,15 @@ class MockProbeBackend:
         issuer = str(installation_doc["installation"]["identity"]["issuer"])
         effective_aud = self.u12_wrong_audience if self.u12_wrong_audience is not None else audience
         if self._identity_replicas == 0:
+            if self.u12_accept_login_while_identity_down:
+                return OidcLoginAttempt(
+                    accepted=True,
+                    audience=effective_aud,
+                    issuer=issuer,
+                    subject="probe-human",
+                    status_code=200,
+                    detail="planted fault: auth bypassed while identity=0",
+                )
             return OidcLoginAttempt(
                 accepted=False,
                 audience=effective_aud,
@@ -1479,7 +1812,7 @@ class MockProbeBackend:
             issuer=issuer,
             subject="probe-human",
             status_code=200,
-            detail="OIDC discovery refreshed automatically without CP restart",
+            detail="offline mock simulation: OIDC discovery refreshed without CP restart",
         )
 
     # U15 methods
@@ -1499,7 +1832,7 @@ class MockProbeBackend:
             else (str(inst["pools"]["own"]["sandboxedNodeClass"]) if pool == "own" else "shared-metal")
         )
         host_kernel = "6.12.10-host-metal"
-        pod_kernel = host_kernel if self.u15_same_kernel_as_host else "6.12.10-microvm-guest"
+        pod_kernel = host_kernel if self.u15_same_kernel_as_host else f"6.12.10-sandbox-{expected_runtime}"
         return SandboxedPodObservation(
             stream_name=stream.name,
             pool=pool,
@@ -1510,20 +1843,22 @@ class MockProbeBackend:
             virtualization_capable=self.u15_virtualization_capable,
             host_kernel_version=host_kernel,
             pod_kernel_version=pod_kernel,
-            hypervisor_isolated=not self.u15_same_kernel_as_host,
+            sandbox_isolated=not self.u15_same_kernel_as_host,
         )
 
-    def measure_idle_own_pool_nodes(self, stream: MatrixStreamFixture) -> int:
+    def measure_idle_own_pool_nodes(
+        self, stream: MatrixStreamFixture, *, wait_timeout_seconds: float = 300.0
+    ) -> int:
         return self.u15_idle_own_nodes
 
-    # U16 methods
+    # U16 / W39 methods
     def seed_and_snapshot_stopped_admin_stream(
         self,
         stream: MatrixStreamFixture,
         installation_doc: Mapping[str, Any],
         sentinels: Sequence[str],
     ) -> SnapshotRecord:
-        vsc = str(installation_doc["installation"]["storage"]["volumeSnapshotClass"])
+        vsc = self.u16_override_vsc or str(installation_doc["installation"]["storage"]["volumeSnapshotClass"])
         digest = hashlib.sha256(
             ("|".join(sorted(sentinels)) + f"|{stream.name}").encode("utf-8")
         ).hexdigest()
@@ -1531,8 +1866,8 @@ class MockProbeBackend:
             snapshot_name=f"snap-{stream.name}-u16",
             snapshot_class=vsc,
             source_zone="az-a",
-            source_host="host-zone-a",
-            cp_replicas_at_snapshot=0,
+            source_cluster="host-cluster-a",
+            cp_replicas_at_snapshot=self.u16_cp_replicas_at_snapshot,
             ready_to_use=True,
             sentinel_checksum=digest,
             sqlite_integrity_ok=not self.u16_sqlite_corrupt,
@@ -1546,19 +1881,38 @@ class MockProbeBackend:
     ) -> RestoredClusterState:
         missing = set(self.u16_missing_sentinels)
         present = tuple(s for s in U16_SENTINEL_OBJECTS if s not in missing)
-        checksum = (
-            "0" * 64 if self.u16_corrupt_checksum else snapshot.sentinel_checksum
-        )
-        target_zone = snapshot.source_zone if self.u16_same_zone_and_host else "az-b"
-        target_host = snapshot.source_host if self.u16_same_zone_and_host else "host-zone-b"
+        checksum = "0" * 64 if self.u16_corrupt_checksum else snapshot.sentinel_checksum
+        target_zone = snapshot.source_zone if self.u16_same_zone_and_cluster else "az-b"
+        target_cluster = snapshot.source_cluster if self.u16_same_zone_and_cluster else "host-cluster-b"
         return RestoredClusterState(
             stream_name=stream.name,
             target_zone=target_zone,
-            target_host=target_host,
+            target_cluster=target_cluster,
             ready=True,
             present_sentinels=present,
             restored_checksum=checksum,
             sqlite_integrity_ok=not self.u16_sqlite_corrupt,
+        )
+
+    def verify_w39_schedule_and_presync(
+        self, stream: MatrixStreamFixture, installation_doc: Mapping[str, Any]
+    ) -> W39SnapshotScheduleObservation:
+        every_hours = int(installation_doc["installation"]["snapshots"]["everyHours"])
+        age = (
+            self.w39_stale_snapshot_hours
+            if self.w39_stale_snapshot_hours is not None
+            else 0.1
+        )
+        return W39SnapshotScheduleObservation(
+            stream_name=stream.name,
+            latest_snapshot_age_hours=age,
+            every_hours_limit=every_hours,
+            sleeping_skips_redundant_snapshots=True,
+            presync_hook_took_fresh_snapshot=self.w39_presync_ok,
+            detail=(
+                f"offline mock W39 check: latestAge={age}h <= {every_hours}h, "
+                f"presyncFresh={self.w39_presync_ok} (unverified)"
+            ),
         )
 
     # U17 methods
@@ -1607,6 +1961,7 @@ class MockProbeBackend:
     def delete_argo_application(
         self, stream: MatrixStreamFixture, installation_doc: Mapping[str, Any]
     ) -> bool:
+        self.u17_delete_called = True
         self._u17_app_deleted = True
         return True
 
@@ -1628,7 +1983,11 @@ class MockProbeBackend:
     ) -> RingUpgradeObservation:
         pre_sum = hashlib.sha256(f"u18-sentinel-{stream.name}".encode("utf-8")).hexdigest()
         post_sum = "f" * 64 if self.u18_corrupt_post_checksum else pre_sum
-        post_ver = self.u18_lower_post_version if self.u18_lower_post_version is not None else to_version
+        post_ver = (
+            self.u18_override_post_version
+            if self.u18_override_post_version is not None
+            else to_version
+        )
         return RingUpgradeObservation(
             stream_name=stream.name,
             host_minor=host_minor,
@@ -1658,7 +2017,7 @@ class MockProbeBackend:
 
 
 class LiveProbeBackend:
-    """Live throwaway-host kubectl/HTTP ProbeBackend (only invoked with --live --confirm-throwaway-host)."""
+    """Fail-closed live throwaway-host kubectl ProbeBackend (never fabricates PASS on unimplemented checks)."""
 
     def __init__(
         self,
@@ -1691,9 +2050,8 @@ class LiveProbeBackend:
     def _kubectl_json(self, args: Sequence[str]) -> dict[str, Any]:
         proc = self._executor(self._kubectl_cmd([*args, "-o", "json"]))
         if proc.returncode != 0:
-            raise RuntimeError(
-                f"kubectl {' '.join(args)} failed: {proc.stderr.strip() or proc.stdout.strip()}"
-            )
+            err = redact_aws_account_ids(proc.stderr.strip() or proc.stdout.strip())
+            raise RuntimeError(f"kubectl {' '.join(args)} failed: {err}")
         payload = json.loads(proc.stdout or "{}")
         if not isinstance(payload, dict):
             raise RuntimeError("kubectl returned non-object JSON")
@@ -1714,50 +2072,79 @@ class LiveProbeBackend:
     def run_live_preflight(
         self, installation_doc: Mapping[str, Any], cluster_name: str
     ) -> tuple[bool, str]:
+        """Runs core read-only WS0c host checks (version window, VAP GA, APF GA, PSA labels) live."""
+        failures: list[str] = []
         try:
-            version_proc = self._executor(self._kubectl_cmd(["get", "--raw", "/version"]))
-            if version_proc.returncode != 0:
-                return (False, f"unable to read /version: {version_proc.stderr.strip()}")
-            ver_obj = json.loads(version_proc.stdout)
-            vap_proc = self._executor(
-                self._kubectl_cmd(["get", "--raw", "/apis/admissionregistration.k8s.io/v1"])
-            )
-            if vap_proc.returncode != 0:
-                return (False, "admissionregistration.k8s.io/v1 not available on throwaway host")
+            ver_proc = self._executor(self._kubectl_cmd(["get", "--raw", "/version"]))
+            if ver_proc.returncode != 0:
+                return (
+                    False,
+                    redact_aws_account_ids(f"unable to read /version: {ver_proc.stderr.strip()}"),
+                )
+            ver_obj = json.loads(ver_proc.stdout)
+            maj_m = re.match(r"^[0-9]+", str(ver_obj.get("major", "")))
+            min_m = re.match(r"^[0-9]+", str(ver_obj.get("minor", "")))
+            if not maj_m or not min_m:
+                failures.append("unparseable server /version")
+            else:
+                ver_tuple = (int(maj_m.group(0)), int(min_m.group(0)))
+                if not (_MIN_HOST_K8S_MINOR <= ver_tuple <= _MAX_HOST_K8S_MINOR):
+                    failures.append(
+                        f"host k8s {ver_tuple[0]}.{ver_tuple[1]} outside supported window "
+                        f"{_MIN_HOST_K8S_MINOR[0]}.{_MIN_HOST_K8S_MINOR[1]}-"
+                        f"{_MAX_HOST_K8S_MINOR[0]}.{_MAX_HOST_K8S_MINOR[1]}"
+                    )
+
+            for api_path, label in (
+                ("/apis/admissionregistration.k8s.io/v1", "ValidatingAdmissionPolicy v1"),
+                ("/apis/flowcontrol.apiserver.k8s.io/v1", "APF v1"),
+            ):
+                p = self._executor(self._kubectl_cmd(["get", "--raw", api_path]))
+                if p.returncode != 0:
+                    failures.append(f"{label} unavailable ({api_path})")
+
+            if failures:
+                return (False, "; ".join(failures))
             return (
                 True,
-                f"cluster={cluster_name} server={ver_obj.get('gitVersion', 'unknown')} VAP=v1",
+                f"cluster={cluster_name} server={ver_obj.get('gitVersion', 'unknown')} VAP=v1 APF=v1",
             )
         except Exception as exc:  # noqa: BLE001
-            return (False, f"live preflight failed: {exc}")
+            return (False, redact_aws_account_ids(f"live preflight failed: {exc}"))
 
     def rollout_matrix(self, plan: MatrixPlan, installation_doc: Mapping[str, Any]) -> tuple[bool, str]:
-        missing: list[str] = []
+        """Verifies all 6 matrix Streams have a namespace and OSS vCluster StatefulSet (W1/W32)."""
+        forbidden_patterns = _load_forbidden_image_patterns()
+        problems: list[str] = []
         for fixture in plan.streams:
-            proc = self._executor(self._kubectl_cmd(["get", "namespace", fixture.namespace]))
-            if proc.returncode != 0:
-                missing.append(fixture.namespace)
-        if missing:
-            return (False, f"matrix Stream namespace(s) not present on throwaway host: {missing}")
-        return (True, f"verified {len(plan.streams)} rolled-out matrix Stream namespaces")
+            try:
+                sts = self._kubectl_json(
+                    ["get", "statefulset", fixture.release_name, "-n", fixture.namespace]
+                )
+            except Exception as exc:  # noqa: BLE001
+                problems.append(f"{fixture.namespace}/{fixture.release_name}: {exc}")
+                continue
+            containers = (
+                (((sts.get("spec") or {}).get("template") or {}).get("spec") or {}).get("containers")
+                or []
+            )
+            images = [str(c.get("image", "")) for c in containers if isinstance(c, Mapping)]
+            for img in images:
+                if any(pat in img for pat in forbidden_patterns):
+                    problems.append(f"{fixture.name} uses forbidden non-OSS image {img!r}")
+            ready = int((sts.get("status") or {}).get("readyReplicas", 0))
+            if ready < 1:
+                problems.append(f"{fixture.namespace}/{fixture.release_name} readyReplicas={ready} < 1")
+        if problems:
+            return (False, redact_aws_account_ids("; ".join(problems)))
+        return (True, f"verified {len(plan.streams)} ready OSS vCluster matrix Streams")
 
     def verify_requirement(
         self, req_id: str, plan: MatrixPlan, installation_doc: Mapping[str, Any]
     ) -> EvidenceEntry:
         start_ns = time.monotonic_ns()
         stream_names = tuple(s.name for s in plan.streams)
-        # Fail-closed: live requirement probes require the approved throwaway-host deployment
-        # (including real kernel-node N52a-N52c and gateway/SPIFFE integration) before marking PASS.
-        ok, detail = self.rollout_matrix(plan, installation_doc)
         elapsed_ms = int((time.monotonic_ns() - start_ns) // 1_000_000)
-        if not ok:
-            return EvidenceEntry(
-                id=req_id,
-                status="FAIL",
-                elapsed_ms=elapsed_ms,
-                stream_names=stream_names,
-                detail=f"live throwaway verification failed for {req_id}: {detail}",
-            )
         return EvidenceEntry(
             id=req_id,
             status="FAIL",
@@ -1776,7 +2163,13 @@ class LiveProbeBackend:
             int((obj.get("status") or {}).get("readyReplicas", 0)),
         )
 
-    def scale_identity(self, target: ZentraleServiceTarget, replicas: int) -> int:
+    def scale_identity(
+        self,
+        target: ZentraleServiceTarget,
+        replicas: int,
+        *,
+        timeout_seconds: float = 120.0,
+    ) -> int:
         proc = self._executor(
             self._kubectl_cmd(
                 [
@@ -1789,19 +2182,73 @@ class LiveProbeBackend:
             )
         )
         if proc.returncode != 0:
-            raise RuntimeError(f"failed scaling identity {target.ref}: {proc.stderr.strip()}")
-        _, ready = self.get_identity_replicas(target)
-        return ready
+            raise RuntimeError(
+                redact_aws_account_ids(f"failed scaling identity {target.ref}: {proc.stderr.strip()}")
+            )
+        deadline = time.monotonic() + max(0.0, timeout_seconds)
+        while True:
+            _, ready = self.get_identity_replicas(target)
+            if replicas == 0 and ready == 0:
+                return 0
+            if replicas > 0 and ready >= replicas:
+                return ready
+            if time.monotonic() >= deadline:
+                return ready
+            time.sleep(2.0)
 
-    def start_virtual_control_plane(self, stream: MatrixStreamFixture) -> ControlPlanePodState:
+    def stop_virtual_control_plane(
+        self, stream: MatrixStreamFixture, *, timeout_seconds: float = 120.0
+    ) -> bool:
+        proc = self._executor(
+            self._kubectl_cmd(
+                ["scale", f"statefulset/{stream.release_name}", "-n", stream.namespace, "--replicas=0"]
+            )
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                redact_aws_account_ids(f"failed stopping virtual CP {stream.release_name}: {proc.stderr.strip()}")
+            )
+        deadline = time.monotonic() + max(0.0, timeout_seconds)
+        while True:
+            pod_proc = self._executor(
+                self._kubectl_cmd(["get", "pod", f"{stream.release_name}-0", "-n", stream.namespace])
+            )
+            if pod_proc.returncode != 0:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(2.0)
+
+    def start_virtual_control_plane(
+        self, stream: MatrixStreamFixture, *, timeout_seconds: float = 180.0
+    ) -> ControlPlanePodState:
         proc = self._executor(
             self._kubectl_cmd(
                 ["scale", f"statefulset/{stream.release_name}", "-n", stream.namespace, "--replicas=1"]
             )
         )
         if proc.returncode != 0:
-            raise RuntimeError(f"failed starting virtual CP {stream.release_name}: {proc.stderr.strip()}")
-        return self.get_virtual_control_plane_state(stream)
+            raise RuntimeError(
+                redact_aws_account_ids(f"failed starting virtual CP {stream.release_name}: {proc.stderr.strip()}")
+            )
+        deadline = time.monotonic() + max(0.0, timeout_seconds)
+        last_state: ControlPlanePodState | None = None
+        while True:
+            try:
+                last_state = self.get_virtual_control_plane_state(stream)
+                if last_state.ready:
+                    return last_state
+            except Exception:  # noqa: BLE001
+                pass
+            if time.monotonic() >= deadline:
+                return last_state or ControlPlanePodState(
+                    pod_name=f"{stream.release_name}-0",
+                    ready=False,
+                    pod_uid="",
+                    restart_count=0,
+                    created_at=None,
+                )
+            time.sleep(2.0)
 
     def get_virtual_control_plane_state(self, stream: MatrixStreamFixture) -> ControlPlanePodState:
         pod_name = f"{stream.release_name}-0"
@@ -1815,6 +2262,7 @@ class LiveProbeBackend:
             ready=ready,
             pod_uid=str(meta.get("uid", "")),
             restart_count=restarts,
+            created_at=str(meta.get("creationTimestamp") or "") or None,
             manual_restart_occurred=False,
         )
 
@@ -1825,14 +2273,8 @@ class LiveProbeBackend:
         *,
         audience: str,
     ) -> OidcLoginAttempt:
-        issuer = str(installation_doc["installation"]["identity"]["issuer"])
-        return OidcLoginAttempt(
-            accepted=False,
-            audience=audience,
-            issuer=issuer,
-            subject="live-probe",
-            status_code=501,
-            detail="live OIDC token exchange requires throwaway-host identity client credentials",
+        raise NotImplementedError(
+            "live U12 OIDC token exchange requires throwaway-host identity client credentials (fail-closed)"
         )
 
     def runtime_class_exists(self, runtime_class_name: str) -> bool:
@@ -1842,6 +2284,8 @@ class LiveProbeBackend:
     def run_sandboxed_workload_probe(
         self, stream: MatrixStreamFixture, installation_doc: Mapping[str, Any]
     ) -> SandboxedPodObservation:
+        # Heuristics `karpenter.k8s.aws/ec2nodeclass` and `.metal` instance suffix are (unverified)
+        # until confirmed on a throwaway AWS host (U15).
         listing = self._kubectl_json(
             [
                 "get",
@@ -1864,7 +2308,7 @@ class LiveProbeBackend:
                 virtualization_capable=False,
                 host_kernel_version="",
                 pod_kernel_version="",
-                hypervisor_isolated=False,
+                sandbox_isolated=False,
             )
         pod = items[0]
         spec = pod.get("spec") or {}
@@ -1877,8 +2321,10 @@ class LiveProbeBackend:
             node_labels = (node_obj.get("metadata") or {}).get("labels") or {}
             node_info = (node_obj.get("status") or {}).get("nodeInfo") or {}
             host_kernel = str(node_info.get("kernelVersion", ""))
-            node_class = node_labels.get("karpenter.k8s.aws/ec2nodeclass")
-            virt_capable = str(node_labels.get("node.kubernetes.io/instance-type", "")).endswith(".metal")
+            node_class = node_labels.get("karpenter.k8s.aws/ec2nodeclass")  # (unverified)
+            virt_capable = str(node_labels.get("node.kubernetes.io/instance-type", "")).endswith(
+                ".metal"
+            )  # (unverified)
         return SandboxedPodObservation(
             stream_name=stream.name,
             pool=str(stream.declaration["stream"]["pool"]),
@@ -1889,15 +2335,22 @@ class LiveProbeBackend:
             virtualization_capable=virt_capable,
             host_kernel_version=host_kernel,
             pod_kernel_version=host_kernel,
-            hypervisor_isolated=False,
-            detail="fail-closed until guest kernel separation is measured inside running micro-VM pod",
+            sandbox_isolated=False,
+            detail="fail-closed until guest kernel separation is measured inside running sandboxed pod",
         )
 
-    def measure_idle_own_pool_nodes(self, stream: MatrixStreamFixture) -> int:
-        listing = self._kubectl_json(
-            ["get", "nodes", "-l", f"karpenter.sh/nodepool=stream-{stream.name}"]
-        )
-        return len(listing.get("items") or [])
+    def measure_idle_own_pool_nodes(
+        self, stream: MatrixStreamFixture, *, wait_timeout_seconds: float = 300.0
+    ) -> int:
+        deadline = time.monotonic() + max(0.0, wait_timeout_seconds)
+        while True:
+            listing = self._kubectl_json(
+                ["get", "nodes", "-l", f"karpenter.sh/nodepool=stream-{stream.name}"]
+            )
+            count = len(listing.get("items") or [])
+            if count == 0 or time.monotonic() >= deadline:
+                return count
+            time.sleep(5.0)
 
     def seed_and_snapshot_stopped_admin_stream(
         self,
@@ -1914,6 +2367,11 @@ class LiveProbeBackend:
         installation_doc: Mapping[str, Any],
     ) -> RestoredClusterState:
         raise NotImplementedError("live U16 cross-zone restore runs on an approved throwaway host")
+
+    def verify_w39_schedule_and_presync(
+        self, stream: MatrixStreamFixture, installation_doc: Mapping[str, Any]
+    ) -> W39SnapshotScheduleObservation:
+        raise NotImplementedError("live W39 schedule and PreSync hook check runs on an approved throwaway host")
 
     def get_argo_application_meta(
         self, stream: MatrixStreamFixture, installation_doc: Mapping[str, Any]
@@ -1968,12 +2426,14 @@ class LiveProbeBackend:
     def restore_argo_application(
         self, stream: MatrixStreamFixture, installation_doc: Mapping[str, Any]
     ) -> None:
-        return None
+        raise NotImplementedError(
+            "live post-U17 Argo CD Application restoration requires ApplicationSet reconciliation check"
+        )
 
     def get_host_kubernetes_minor(self) -> str:
         proc = self._executor(self._kubectl_cmd(["get", "--raw", "/version"]))
         if proc.returncode != 0:
-            raise RuntimeError(f"failed reading host /version: {proc.stderr.strip()}")
+            raise RuntimeError(redact_aws_account_ids(f"failed reading host /version: {proc.stderr.strip()}"))
         ver = json.loads(proc.stdout)
         major = re.match(r"^[0-9]+", str(ver.get("major", "")))
         minor = re.match(r"^[0-9]+", str(ver.get("minor", "")))
@@ -2016,6 +2476,7 @@ __all__ = [
     "SnapshotRecord",
     "U16_SENTINEL_OBJECTS",
     "VCLUSTER_RING_DEFAULTS_PATH",
+    "W39SnapshotScheduleObservation",
     "load_ring_compatibility_matrix",
     "parse_k8s_minor",
     "parse_k8s_semver",

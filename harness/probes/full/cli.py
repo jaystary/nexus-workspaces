@@ -22,6 +22,8 @@ from harness.matrix.generator import (  # noqa: E402
 from harness.probes.full.outage_drill import (  # noqa: E402
     LiveOutageDrillBackend,
     OutageDrillBackend,
+    ZentraleServiceTarget,
+    load_zentrale_targets_file,
 )
 from harness.probes.full.probes import (  # noqa: E402
     LiveProbeBackend,
@@ -33,8 +35,12 @@ from harness.probes.full.teardown_audit import (  # noqa: E402
     AwsCliCloudTeardownBackend,
     CloudTeardownBackend,
     DEFAULT_CLUSTER_TAG_KEY,
+    MockCloudTeardownBackend,
+    audit_throwaway_teardown,
+    default_mock_retained_ids,
     detect_unredacted_aws_account_ids,
     is_throwaway_cluster_name,
+    redact_aws_account_ids,
     validate_throwaway_cluster_name,
 )
 from harness.runner.report import serialize_report, validate_report  # noqa: E402
@@ -58,7 +64,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "Run against an owner-approved throwaway host cluster "
-            "(requires --confirm-throwaway-host and throwaway-tagged --cluster-name)."
+            "(requires --confirm-throwaway-host, throwaway-tagged --cluster-name, and --zentrale-targets-json)."
         ),
     )
     parser.add_argument(
@@ -67,16 +73,40 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Explicit owner-approval acknowledgement required for --live execution (AGENTS.md cloud gate).",
     )
     parser.add_argument(
+        "--audit-teardown-only",
+        action="store_true",
+        help=(
+            "Run ONLY the post-IaC-destroy cloud zero-leak teardown audit "
+            "(EC2, EBS, ENI, LB, NAT, Secrets, plus declared retained state/KMS identities)."
+        ),
+    )
+    parser.add_argument(
         "--installation",
         type=Path,
-        required=True,
-        help="Path to installation.yaml.",
+        required=False,
+        default=None,
+        help="Path to installation.yaml (required unless --audit-teardown-only is set).",
     )
     parser.add_argument(
         "--tombstones",
         type=Path,
         default=None,
         help="Optional path to tombstones.yaml.",
+    )
+    parser.add_argument(
+        "--zentrale-targets-json",
+        type=Path,
+        default=None,
+        help="JSON file declaring the four Zentrale workload targets for W41 (required for --live).",
+    )
+    parser.add_argument(
+        "--retained-resource-id",
+        action="append",
+        default=None,
+        help=(
+            "Exact resource ID, name, or ARN of a policy-retained IaC state bucket, lock table, "
+            "or KMS key permitted to remain after throwaway-host teardown (repeatable)."
+        ),
     )
     parser.add_argument(
         "--pr",
@@ -96,6 +126,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--cluster-tag-key",
         default=DEFAULT_CLUSTER_TAG_KEY,
         help=f"Cluster scoping tag key (default: {DEFAULT_CLUSTER_TAG_KEY}).",
+    )
+    parser.add_argument(
+        "--vpc-id",
+        default=None,
+        help="Optional VPC ID to broaden --live AWS teardown scanning for controller-created resources.",
     )
     parser.add_argument(
         "--kube-context",
@@ -134,7 +169,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--json",
         action="store_true",
-        help="Print the validated harness report JSON to stdout.",
+        help="Print the validated JSON output to stdout.",
     )
     return parser
 
@@ -153,6 +188,7 @@ def main(
     probe_backend: ProbeBackend | None = None,
     outage_backend: OutageDrillBackend | None = None,
     cloud_teardown_backend: CloudTeardownBackend | None = None,
+    zentrale_targets: Sequence[ZentraleServiceTarget] | None = None,
 ) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
@@ -160,7 +196,7 @@ def main(
     try:
         validate_pr_number(args.pr)
     except ValueError as exc:
-        print(f"full-probe error: {exc}", file=sys.stderr)
+        print(f"full-probe error: {redact_aws_account_ids(str(exc))}", file=sys.stderr)
         return 2
 
     if args.live:
@@ -182,18 +218,92 @@ def main(
     cluster_name = args.cluster_name or f"ws-throwaway-pr{args.pr}"
     if not is_throwaway_cluster_name(cluster_name):
         print(
-            f"full-probe error: refusing target cluster {cluster_name!r}; cluster name must be a "
-            "valid DNS label containing a 'throwaway' marker token and no production/standing token",
+            f"full-probe error: refusing target cluster {redact_aws_account_ids(cluster_name)!r}; "
+            "cluster name must be a valid DNS label containing a 'throwaway' marker token and no "
+            "production/standing token",
             file=sys.stderr,
         )
         return 2
     cluster_name = validate_throwaway_cluster_name(cluster_name)
 
+    # Standalone post-IaC-destroy cloud zero-leak audit mode (H2).
+    if args.audit_teardown_only:
+        retained_ids = (
+            tuple(args.retained_resource_id)
+            if args.retained_resource_id is not None
+            else (default_mock_retained_ids(cluster_name) if args.dry_run else ())
+        )
+        td_backend: CloudTeardownBackend = (
+            cloud_teardown_backend
+            if cloud_teardown_backend is not None
+            else (
+                MockCloudTeardownBackend(cluster_name=cluster_name, cluster_tag_key=args.cluster_tag_key)
+                if args.dry_run
+                else AwsCliCloudTeardownBackend(
+                    region=args.aws_region,
+                    vpc_id=args.vpc_id,
+                    kube_context=args.kube_context,
+                )
+            )
+        )
+        audit = audit_throwaway_teardown(
+            td_backend,
+            cluster_name=cluster_name,
+            cluster_tag_key=args.cluster_tag_key,
+            pr_number=args.pr,
+            allowed_retained_ids=retained_ids,
+            include_cloud_inventory=True,
+            include_k8s_inventory=False,
+        )
+        audit_text = json.dumps(audit.to_dict(), indent=2) + "\n"
+        out_path = args.teardown_audit_json or args.output_json
+        if out_path is not None:
+            try:
+                _write_sanitized_json(out_path, audit_text, "teardown audit JSON")
+            except ValueError as exc:
+                print(f"full-probe error: {redact_aws_account_ids(str(exc))}", file=sys.stderr)
+                return 1
+        if args.json:
+            print(audit_text, end="")
+        else:
+            status = "PASS" if audit.ok else "FAIL"
+            print(
+                f"teardown-audit: [{status}] cluster={cluster_name} "
+                f"leaks={audit.leaked_count} retained={len(audit.retained_resources)} "
+                f"sanitizationErrors={len(audit.sanitization_violations)} scanErrors={len(audit.scan_errors)}"
+            )
+        return 0 if audit.ok else 1
+
+    if args.installation is None:
+        print("full-probe error: --installation is required", file=sys.stderr)
+        return 2
+
     try:
         inst_doc = load_installation(args.installation)
         tombstones = load_tombstones(args.tombstones) if args.tombstones else ()
     except Exception as exc:  # noqa: BLE001
-        print(f"full-probe error: failed loading declaration inputs: {exc}", file=sys.stderr)
+        print(
+            f"full-probe error: failed loading declaration inputs: {redact_aws_account_ids(str(exc))}",
+            file=sys.stderr,
+        )
+        return 2
+
+    resolved_targets = zentrale_targets
+    if args.zentrale_targets_json is not None:
+        try:
+            resolved_targets = load_zentrale_targets_file(args.zentrale_targets_json)
+        except Exception as exc:  # noqa: BLE001
+            print(
+                f"full-probe error: invalid --zentrale-targets-json: {redact_aws_account_ids(str(exc))}",
+                file=sys.stderr,
+            )
+            return 2
+    elif args.live and resolved_targets is None:
+        print(
+            "full-probe error: --live requires --zentrale-targets-json declaring the four Zentrale "
+            "outage workload targets (identity, git, delivery, registry)",
+            file=sys.stderr,
+        )
         return 2
 
     effective_probe_backend = probe_backend
@@ -208,6 +318,7 @@ def main(
         if effective_cloud_backend is None:
             effective_cloud_backend = AwsCliCloudTeardownBackend(
                 region=args.aws_region,
+                vpc_id=args.vpc_id,
                 kube_context=args.kube_context,
             )
 
@@ -220,23 +331,25 @@ def main(
             confirm_throwaway_host=bool(args.confirm_throwaway_host),
             cluster_tag_key=args.cluster_tag_key,
             tombstones=tombstones,
+            zentrale_targets=resolved_targets,
+            allowed_retained_ids=args.retained_resource_id,
             probe_backend=effective_probe_backend,
             outage_backend=effective_outage_backend,
             cloud_teardown_backend=effective_cloud_backend,
             pins_path=args.pins,
         )
     except PermissionError as exc:
-        print(f"full-probe refused (fail-closed): {exc}", file=sys.stderr)
+        print(f"full-probe refused (fail-closed): {redact_aws_account_ids(str(exc))}", file=sys.stderr)
         return 2
     except Exception as exc:  # noqa: BLE001
-        print(f"full-probe error: {exc}", file=sys.stderr)
+        print(f"full-probe error: {redact_aws_account_ids(str(exc))}", file=sys.stderr)
         return 1
 
     schema_errors = validate_report(result.report)
     if schema_errors:
         print(
             f"full-probe error: emitted report failed report.schema.json validation: "
-            f"{'; '.join(schema_errors)}",
+            f"{redact_aws_account_ids('; '.join(schema_errors))}",
             file=sys.stderr,
         )
         return 1
@@ -246,7 +359,7 @@ def main(
         try:
             _write_sanitized_json(args.output_json, serialized_report, "report JSON")
         except ValueError as exc:
-            print(f"full-probe error: {exc}", file=sys.stderr)
+            print(f"full-probe error: {redact_aws_account_ids(str(exc))}", file=sys.stderr)
             return 1
 
     if args.transcript_json is not None and result.outage_transcript is not None:
@@ -254,7 +367,7 @@ def main(
         try:
             _write_sanitized_json(args.transcript_json, transcript_text, "outage transcript JSON")
         except ValueError as exc:
-            print(f"full-probe error: {exc}", file=sys.stderr)
+            print(f"full-probe error: {redact_aws_account_ids(str(exc))}", file=sys.stderr)
             return 1
 
     if args.teardown_audit_json is not None and result.cloud_teardown_audit is not None:
@@ -262,7 +375,7 @@ def main(
         try:
             _write_sanitized_json(args.teardown_audit_json, audit_text, "teardown audit JSON")
         except ValueError as exc:
-            print(f"full-probe error: {exc}", file=sys.stderr)
+            print(f"full-probe error: {redact_aws_account_ids(str(exc))}", file=sys.stderr)
             return 1
 
     if args.json:

@@ -35,10 +35,20 @@ AUDITED_CLOUD_KINDS: tuple[str, ...] = (
     "secret",
 )
 
-# Host Kubernetes resources that MUST be absent if the API server is still reachable pre-destroy.
+# Host Kubernetes resources audited prior to IaC host destruction.
 AUDITED_K8S_KINDS: tuple[str, ...] = (
     "PersistentVolumeClaim",
     "Namespace",
+)
+
+# System namespaces excluded from Stream leak detection even if carrying the cluster marker label.
+SYSTEM_MARKER_NAMESPACES: frozenset[str] = frozenset(
+    {
+        "kube-system",
+        "kube-public",
+        "kube-node-lease",
+        "default",
+    }
 )
 
 # Terminal cloud states that indicate an object is already destroyed and not leaked.
@@ -54,12 +64,17 @@ _THROWAWAY_TOKEN_RE = re.compile(r"(?:^|-)throwaway(?:$|-)")
 _FORBIDDEN_CLUSTER_TOKENS_RE = re.compile(r"(?:^|-)(?:prod|production|standing|dev-host)(?:$|-)")
 
 # AWS account ID detectors (fail-closed sanitizer patterns).
+# Masks canonical UUIDs, 40-64 hex digests/SHAs, and ISO timestamps before checking exact 12-digit runs
+# so real KMS key UUIDs and SHA-256 digests never false-positive while account IDs adjacent to hex letters
+# (e.g. prefix/suffix tokens) are still caught and redacted.
 _AWS_ARN_ACCOUNT_RE = re.compile(r"(arn:aws[a-z-]*:[a-z0-9-]+:[a-z0-9-]*:)(\d{12})(:)")
 _AWS_ECR_ACCOUNT_RE = re.compile(r"\b(\d{12})(\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com)\b")
-_UUID_RE = re.compile(
-    r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+_PRESERVE_TOKEN_RE = re.compile(
+    r"sha256:[0-9a-fA-F]{64}"
+    r"|\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+    r"|\b[0-9a-fA-F]{40,64}\b"
 )
-_STANDALONE_12DIGIT_RE = re.compile(r"(?<![0-9a-fA-F])(\d{12})(?![0-9a-fA-F])")
+_EXACT_12DIGIT_RE = re.compile(r"(?<!\d)(\d{12})(?!\d)")
 
 REDACTED_ACCOUNT_PLACEHOLDER = "<REDACTED_ACCOUNT>"
 
@@ -118,9 +133,8 @@ def detect_unredacted_aws_account_ids(text: str) -> list[str]:
         findings.append("unredacted 12-digit AWS account ID detected in ARN")
     if _AWS_ECR_ACCOUNT_RE.search(text):
         findings.append("unredacted 12-digit AWS account ID detected in ECR registry hostname")
-    # Mask canonical 8-4-4-4-12 UUIDs (e.g. KMS key IDs) so all-digit UUID tails do not false-positive.
-    without_uuids = _UUID_RE.sub("<UUID>", text)
-    if _STANDALONE_12DIGIT_RE.search(without_uuids):
+    masked = _PRESERVE_TOKEN_RE.sub("<PRESERVED_TOKEN>", text)
+    if _EXACT_12DIGIT_RE.search(masked):
         findings.append("unredacted 12-digit AWS account number token detected")
     return findings
 
@@ -129,18 +143,18 @@ def redact_aws_account_ids(text: str) -> str:
     """Replaces all 12-digit AWS account identifiers with a neutral redaction placeholder."""
     redacted = _AWS_ARN_ACCOUNT_RE.sub(rf"\1{REDACTED_ACCOUNT_PLACEHOLDER}\3", text)
     redacted = _AWS_ECR_ACCOUNT_RE.sub(rf"{REDACTED_ACCOUNT_PLACEHOLDER}\2", redacted)
-    # Preserve canonical 8-4-4-4-12 UUIDs (such as KMS key IDs) while redacting standalone 12-digit tokens.
-    preserved_uuids: list[str] = []
 
-    def _stash_uuid(match: re.Match[str]) -> str:
-        idx = len(preserved_uuids)
-        preserved_uuids.append(match.group(0))
-        return f"__WS10A_UUID_{idx}__"
+    preserved: list[str] = []
 
-    stashed = _UUID_RE.sub(_stash_uuid, redacted)
-    stashed = _STANDALONE_12DIGIT_RE.sub(REDACTED_ACCOUNT_PLACEHOLDER, stashed)
-    for idx, original_uuid in enumerate(preserved_uuids):
-        stashed = stashed.replace(f"__WS10A_UUID_{idx}__", original_uuid)
+    def _stash(match: re.Match[str]) -> str:
+        idx = len(preserved)
+        preserved.append(match.group(0))
+        return f"__WS10A_PRESERVE_{idx}__"
+
+    stashed = _PRESERVE_TOKEN_RE.sub(_stash, redacted)
+    stashed = _EXACT_12DIGIT_RE.sub(REDACTED_ACCOUNT_PLACEHOLDER, stashed)
+    for idx, original in enumerate(preserved):
+        stashed = stashed.replace(f"__WS10A_PRESERVE_{idx}__", original)
     return stashed
 
 
@@ -352,13 +366,19 @@ def _matches_cluster_tag(
     cluster_tag_key: str,
     cluster_name: str,
 ) -> bool:
-    """Checks whether a cloud/k8s resource belongs to the targeted throwaway cluster."""
+    """Checks whether a cloud/k8s resource belongs to the targeted throwaway cluster.
+
+    Tag keys for EKS/CSI/LB controllers (`kubernetes.io/cluster/<name>`, `eks:cluster-name`,
+    `elbv2.k8s.aws/cluster`) are (unverified) until confirmed on a throwaway AWS host.
+    """
     tags = resource.tags
     if tags.get(cluster_tag_key) == cluster_name:
         return True
     if f"kubernetes.io/cluster/{cluster_name}" in tags:
         return True
     if tags.get("eks:cluster-name") == cluster_name:
+        return True
+    if tags.get("elbv2.k8s.aws/cluster") == cluster_name:
         return True
     if tags.get("Cluster") == cluster_name:
         return True
@@ -372,21 +392,44 @@ def _is_terminal_non_leak(resource: CloudResource) -> bool:
     return resource.state.strip().lower() in terminal_states
 
 
+def _matches_allowed_retained_identity(
+    resource: CloudResource, allowed_ids: frozenset[str]
+) -> bool:
+    """Matches a policy-retained resource strictly by exact declared identifier (not type alone)."""
+    if not allowed_ids:
+        return False
+    safe = resource.sanitized()
+    candidates = {safe.resource_id, safe.name}
+    if safe.arn:
+        candidates.add(safe.arn)
+    return any(c and c in allowed_ids for c in candidates)
+
+
 def audit_throwaway_teardown(
     backend: CloudTeardownBackend,
     *,
     cluster_name: str,
     cluster_tag_key: str = DEFAULT_CLUSTER_TAG_KEY,
     pr_number: int | None = None,
+    allowed_retained_ids: Iterable[str] = (),
+    include_cloud_inventory: bool = True,
     include_k8s_inventory: bool = True,
 ) -> CloudTeardownAuditResult:
-    """Audits throwaway host teardown fail-closed: 0 leaked resources and 0 raw AWS account IDs."""
+    """Audits throwaway host teardown fail-closed: 0 leaked resources and 0 raw AWS account IDs.
+
+    Permits ONLY retained IaC state bucket/lock table and KMS keys whose exact identifier is listed
+    in ``allowed_retained_ids``; any undeclared S3 bucket, DynamoDB table, or KMS key fails as a leak.
+    """
     validated_cluster = validate_throwaway_cluster_name(cluster_name)
     if not cluster_tag_key or not cluster_tag_key.strip():
         raise ValueError("cluster_tag_key must be non-empty")
     tag_key = cluster_tag_key.strip()
     if pr_number is not None:
         validate_pr_number(pr_number)
+    if not include_cloud_inventory and not include_k8s_inventory:
+        raise ValueError("at least one of include_cloud_inventory or include_k8s_inventory must be True")
+
+    allowed_ids = frozenset(redact_aws_account_ids(str(x).strip()) for x in allowed_retained_ids if str(x).strip())
 
     start_ns = time.monotonic_ns()
     audited_at = _utc_iso(datetime.now(timezone.utc))
@@ -397,57 +440,59 @@ def audit_throwaway_teardown(
     scan_errors: list[str] = []
     stages: list[str] = []
 
-    scanners: tuple[tuple[str, Callable[[str, str], list[CloudResource]]], ...] = (
-        ("ec2_instance", backend.list_ec2_instances),
-        ("ebs_volume", backend.list_ebs_volumes),
-        ("eni", backend.list_enis),
-        ("load_balancer", backend.list_load_balancers),
-        ("nat_gateway", backend.list_nat_gateways),
-        ("secret", backend.list_secrets),
-    )
+    if include_cloud_inventory:
+        scanners: tuple[tuple[str, Callable[[str, str], list[CloudResource]]], ...] = (
+            ("ec2_instance", backend.list_ec2_instances),
+            ("ebs_volume", backend.list_ebs_volumes),
+            ("eni", backend.list_enis),
+            ("load_balancer", backend.list_load_balancers),
+            ("nat_gateway", backend.list_nat_gateways),
+            ("secret", backend.list_secrets),
+        )
 
-    for expected_kind, scanner in scanners:
-        try:
-            items = scanner(tag_key, validated_cluster)
-        except Exception as exc:  # noqa: BLE001
-            scan_errors.append(
-                f"cloud scan failed for {expected_kind}: {redact_aws_account_ids(str(exc))}"
-            )
-            continue
-
-        for item in items:
-            if not _matches_cluster_tag(item, tag_key, validated_cluster):
-                continue
-            sanitization_violations.extend(item.detect_account_id_violations())
-            if _is_terminal_non_leak(item):
-                continue
-            # Even if a backend mislabels an audited cloud resource as retained, fail closed.
-            if item.kind in ALLOWED_RETAINED_KINDS:
+        for expected_kind, scanner in scanners:
+            try:
+                items = scanner(tag_key, validated_cluster)
+            except Exception as exc:  # noqa: BLE001
                 scan_errors.append(
-                    f"unexpected retained resource {item.kind}/{redact_aws_account_ids(item.resource_id)} "
-                    f"returned by {expected_kind} scanner"
+                    f"cloud scan failed for {expected_kind}: {redact_aws_account_ids(str(exc))}"
                 )
                 continue
-            leaked.append(item.sanitized())
-    stages.append("audit_cloud_ec2_ebs_eni_lb_nat_secrets")
 
-    # Retained-by-policy audit: strictly permit ONLY IaC state bucket/lock table and KMS keys.
-    try:
-        retained_items = backend.list_retained_policy_resources(tag_key, validated_cluster)
-    except Exception as exc:  # noqa: BLE001
-        scan_errors.append(
-            f"retained-policy inventory scan failed: {redact_aws_account_ids(str(exc))}"
-        )
-    else:
-        for item in retained_items:
-            if not _matches_cluster_tag(item, tag_key, validated_cluster):
-                continue
-            sanitization_violations.extend(item.detect_account_id_violations())
-            if item.kind in ALLOWED_RETAINED_KINDS:
-                retained.append(item.sanitized())
-            else:
+            for item in items:
+                if not _matches_cluster_tag(item, tag_key, validated_cluster):
+                    continue
+                sanitization_violations.extend(item.detect_account_id_violations())
+                if _is_terminal_non_leak(item):
+                    continue
+                if item.kind in ALLOWED_RETAINED_KINDS:
+                    scan_errors.append(
+                        f"unexpected retained resource {item.kind}/{redact_aws_account_ids(item.resource_id)} "
+                        f"returned by {expected_kind} scanner"
+                    )
+                    continue
                 leaked.append(item.sanitized())
-    stages.append("audit_retained_policy_exceptions")
+        stages.append("audit_cloud_ec2_ebs_eni_lb_nat_secrets")
+
+        # Retained-by-policy audit: strictly permit ONLY declared state/KMS identities.
+        try:
+            retained_items = backend.list_retained_policy_resources(tag_key, validated_cluster)
+        except Exception as exc:  # noqa: BLE001
+            scan_errors.append(
+                f"retained-policy inventory scan failed: {redact_aws_account_ids(str(exc))}"
+            )
+        else:
+            for item in retained_items:
+                if not _matches_cluster_tag(item, tag_key, validated_cluster):
+                    continue
+                sanitization_violations.extend(item.detect_account_id_violations())
+                if item.kind in ALLOWED_RETAINED_KINDS and _matches_allowed_retained_identity(
+                    item, allowed_ids
+                ):
+                    retained.append(item.sanitized())
+                else:
+                    leaked.append(item.sanitized())
+        stages.append("audit_retained_policy_exceptions")
 
     if include_k8s_inventory:
         k8s_scanners: tuple[tuple[str, Callable[[str, str], list[CloudResource]]], ...] = (
@@ -464,6 +509,11 @@ def audit_throwaway_teardown(
                 )
                 continue
             for item in k8s_items:
+                # Exclude system namespaces (e.g. kube-system carrying the cluster marker label).
+                if item.kind == "Namespace" and item.name in SYSTEM_MARKER_NAMESPACES:
+                    continue
+                if item.kind == "PersistentVolumeClaim" and (item.namespace or "") in SYSTEM_MARKER_NAMESPACES:
+                    continue
                 is_tagged = _matches_cluster_tag(item, tag_key, validated_cluster)
                 ns_target = item.name if item.kind == "Namespace" else (item.namespace or "")
                 is_stream_ns = ns_target.startswith(pr_ns_prefix)
@@ -517,6 +567,12 @@ def audit_throwaway_teardown(
     return provisional
 
 
+def default_mock_retained_ids(cluster_name: str) -> tuple[str, ...]:
+    """Returns the deterministic retained IaC state bucket and KMS key IDs used by MockCloudTeardownBackend."""
+    validated = validate_throwaway_cluster_name(cluster_name)
+    return (f"s3://state-{validated}", f"key-{validated}")
+
+
 class MockCloudTeardownBackend:
     """Deterministic offline teardown audit backend supporting clean and planted-fault scenarios."""
 
@@ -556,9 +612,7 @@ class MockCloudTeardownBackend:
             )
 
     def plant_cloud_resource(self, resource: CloudResource) -> None:
-        if resource.kind in AUDITED_CLOUD_KINDS:
-            self._resources[resource.kind].append(resource)
-        elif resource.kind in AUDITED_K8S_KINDS:
+        if resource.kind in AUDITED_CLOUD_KINDS or resource.kind in AUDITED_K8S_KINDS:
             self._resources[resource.kind].append(resource)
         else:
             self._resources["retained"].append(resource)
@@ -605,16 +659,18 @@ class MockCloudTeardownBackend:
 
 
 class AwsCliCloudTeardownBackend:
-    """Read-only live AWS CLI + kubectl backend with fail-closed ingress account-ID redaction."""
+    """Read-only live AWS CLI + kubectl backend scanning multiple cluster tag keys, VPC ID, and Classic+v2 ELBs."""
 
     def __init__(
         self,
         *,
         region: str | None = None,
+        vpc_id: str | None = None,
         kube_context: str | None = None,
         executor: CommandExecutor = _default_executor,
     ) -> None:
         self._region = region
+        self._vpc_id = vpc_id
         self._kube_context = kube_context
         self._executor = executor
 
@@ -666,136 +722,183 @@ class AwsCliCloudTeardownBackend:
                 out[redact_aws_account_ids(key)] = redact_aws_account_ids(val)
         return out
 
+    def _ec2_filter_queries(self, cluster_tag_key: str, cluster_name: str) -> list[list[str]]:
+        """Returns distinct EC2 filter sets covering custom, EKS, and CSI/CNI tag keys (unverified) plus optional VPC."""
+        queries: list[list[str]] = [
+            [f"Name=tag:{cluster_tag_key},Values={cluster_name}"],
+            [f"Name=tag-key,Values=kubernetes.io/cluster/{cluster_name}"],
+            [f"Name=tag:eks:cluster-name,Values={cluster_name}"],
+        ]
+        if self._vpc_id:
+            queries.append([f"Name=vpc-id,Values={self._vpc_id}"])
+        return queries
+
     def list_ec2_instances(self, cluster_tag_key: str, cluster_name: str) -> list[CloudResource]:
-        data = self._aws_json(
-            [
-                "ec2",
-                "describe-instances",
-                "--filters",
-                f"Name=tag:{cluster_tag_key},Values={cluster_name}",
-            ]
-        )
-        found: list[CloudResource] = []
-        for reservation in data.get("Reservations", []):
-            for inst in reservation.get("Instances", []):
-                tags = self._aws_tags(inst.get("Tags"))
-                state = str((inst.get("State") or {}).get("Name") or "")
-                found.append(
-                    CloudResource(
+        seen: dict[str, CloudResource] = {}
+        for flt in self._ec2_filter_queries(cluster_tag_key, cluster_name):
+            data = self._aws_json(["ec2", "describe-instances", "--filters", *flt])
+            for reservation in data.get("Reservations", []):
+                for inst in reservation.get("Instances", []):
+                    iid = str(inst.get("InstanceId", ""))
+                    if not iid or iid in seen:
+                        continue
+                    tags = self._aws_tags(inst.get("Tags"))
+                    if self._vpc_id and not _matches_cluster_tag(
+                        CloudResource(kind="ec2_instance", resource_id=iid, tags=tags),
+                        cluster_tag_key,
+                        cluster_name,
+                    ):
+                        tags[cluster_tag_key] = cluster_name
+                    state = str((inst.get("State") or {}).get("Name") or "")
+                    seen[iid] = CloudResource(
                         kind="ec2_instance",
-                        resource_id=str(inst.get("InstanceId", "")),
-                        name=tags.get("Name", str(inst.get("InstanceId", ""))),
+                        resource_id=iid,
+                        name=tags.get("Name", iid),
                         region=self._region,
                         state=state,
+                        tags=tags,
+                    ).sanitized()
+        return list(seen.values())
+
+    def list_ebs_volumes(self, cluster_tag_key: str, cluster_name: str) -> list[CloudResource]:
+        seen: dict[str, CloudResource] = {}
+        queries = [
+            [f"Name=tag:{cluster_tag_key},Values={cluster_name}"],
+            [f"Name=tag-key,Values=kubernetes.io/cluster/{cluster_name}"],
+            [f"Name=tag:eks:cluster-name,Values={cluster_name}"],
+        ]
+        for flt in queries:
+            data = self._aws_json(["ec2", "describe-volumes", "--filters", *flt])
+            for vol in data.get("Volumes", []):
+                vid = str(vol.get("VolumeId", ""))
+                if not vid or vid in seen:
+                    continue
+                tags = self._aws_tags(vol.get("Tags"))
+                seen[vid] = CloudResource(
+                    kind="ebs_volume",
+                    resource_id=vid,
+                    name=tags.get("Name", vid),
+                    region=self._region,
+                    state=str(vol.get("State", "")),
+                    tags=tags,
+                ).sanitized()
+        return list(seen.values())
+
+    def list_enis(self, cluster_tag_key: str, cluster_name: str) -> list[CloudResource]:
+        seen: dict[str, CloudResource] = {}
+        for flt in self._ec2_filter_queries(cluster_tag_key, cluster_name):
+            data = self._aws_json(["ec2", "describe-network-interfaces", "--filters", *flt])
+            for eni in data.get("NetworkInterfaces", []):
+                eid = str(eni.get("NetworkInterfaceId", ""))
+                if not eid or eid in seen:
+                    continue
+                tags = self._aws_tags(eni.get("TagSet"))
+                if self._vpc_id and not _matches_cluster_tag(
+                    CloudResource(kind="eni", resource_id=eid, tags=tags),
+                    cluster_tag_key,
+                    cluster_name,
+                ):
+                    tags[cluster_tag_key] = cluster_name
+                seen[eid] = CloudResource(
+                    kind="eni",
+                    resource_id=eid,
+                    name=str(eni.get("Description") or eid),
+                    region=self._region,
+                    state=str(eni.get("Status", "")),
+                    tags=tags,
+                ).sanitized()
+        return list(seen.values())
+
+    def list_load_balancers(self, cluster_tag_key: str, cluster_name: str) -> list[CloudResource]:
+        found: list[CloudResource] = []
+        # 1. ELBv2 (ALB / NLB)
+        v2_data = self._aws_json(["elbv2", "describe-load-balancers"])
+        v2_lbs = v2_data.get("LoadBalancers", [])
+        if v2_lbs:
+            arns = [str(lb.get("LoadBalancerArn", "")) for lb in v2_lbs if lb.get("LoadBalancerArn")]
+            tags_by_arn: dict[str, dict[str, str]] = {}
+            for offset in range(0, len(arns), 20):
+                batch = arns[offset : offset + 20]
+                tag_resp = self._aws_json(["elbv2", "describe-tags", "--resource-arns", *batch])
+                for desc in tag_resp.get("TagDescriptions", []):
+                    tags_by_arn[str(desc.get("ResourceArn", ""))] = self._aws_tags(desc.get("Tags"))
+            for lb in v2_lbs:
+                raw_arn = str(lb.get("LoadBalancerArn", ""))
+                tags = tags_by_arn.get(raw_arn, {})
+                probe_res = CloudResource(kind="load_balancer", resource_id=raw_arn, tags=tags)
+                in_vpc = bool(self._vpc_id and str(lb.get("VpcId", "")) == self._vpc_id)
+                if not (_matches_cluster_tag(probe_res, cluster_tag_key, cluster_name) or in_vpc):
+                    continue
+                if in_vpc and not _matches_cluster_tag(probe_res, cluster_tag_key, cluster_name):
+                    tags[cluster_tag_key] = cluster_name
+                found.append(
+                    CloudResource(
+                        kind="load_balancer",
+                        resource_id=str(lb.get("LoadBalancerName", "")),
+                        name=str(lb.get("LoadBalancerName", "")),
+                        region=self._region,
+                        state=str((lb.get("State") or {}).get("Code") or ""),
+                        arn=redact_aws_account_ids(raw_arn),
+                        tags=tags,
+                    ).sanitized()
+                )
+
+        # 2. Classic ELB
+        v1_data = self._aws_json(["elb", "describe-load-balancers"])
+        v1_lbs = v1_data.get("LoadBalancerDescriptions", [])
+        if v1_lbs:
+            names = [str(lb.get("LoadBalancerName", "")) for lb in v1_lbs if lb.get("LoadBalancerName")]
+            tags_by_name: dict[str, dict[str, str]] = {}
+            for offset in range(0, len(names), 20):
+                batch = names[offset : offset + 20]
+                tag_resp = self._aws_json(["elb", "describe-tags", "--load-balancer-names", *batch])
+                for desc in tag_resp.get("TagDescriptions", []):
+                    tags_by_name[str(desc.get("LoadBalancerName", ""))] = self._aws_tags(desc.get("Tags"))
+            for lb in v1_lbs:
+                lb_name = str(lb.get("LoadBalancerName", ""))
+                tags = tags_by_name.get(lb_name, {})
+                probe_res = CloudResource(kind="load_balancer", resource_id=lb_name, tags=tags)
+                in_vpc = bool(self._vpc_id and str(lb.get("VPCId", "")) == self._vpc_id)
+                if not (_matches_cluster_tag(probe_res, cluster_tag_key, cluster_name) or in_vpc):
+                    continue
+                if in_vpc and not _matches_cluster_tag(probe_res, cluster_tag_key, cluster_name):
+                    tags[cluster_tag_key] = cluster_name
+                found.append(
+                    CloudResource(
+                        kind="load_balancer",
+                        resource_id=lb_name,
+                        name=lb_name,
+                        region=self._region,
+                        state="active",
                         tags=tags,
                     ).sanitized()
                 )
         return found
 
-    def list_ebs_volumes(self, cluster_tag_key: str, cluster_name: str) -> list[CloudResource]:
-        data = self._aws_json(
-            [
-                "ec2",
-                "describe-volumes",
-                "--filters",
-                f"Name=tag:{cluster_tag_key},Values={cluster_name}",
-            ]
-        )
-        found: list[CloudResource] = []
-        for vol in data.get("Volumes", []):
-            tags = self._aws_tags(vol.get("Tags"))
-            found.append(
-                CloudResource(
-                    kind="ebs_volume",
-                    resource_id=str(vol.get("VolumeId", "")),
-                    name=tags.get("Name", str(vol.get("VolumeId", ""))),
-                    region=self._region,
-                    state=str(vol.get("State", "")),
-                    tags=tags,
-                ).sanitized()
-            )
-        return found
-
-    def list_enis(self, cluster_tag_key: str, cluster_name: str) -> list[CloudResource]:
-        data = self._aws_json(
-            [
-                "ec2",
-                "describe-network-interfaces",
-                "--filters",
-                f"Name=tag:{cluster_tag_key},Values={cluster_name}",
-            ]
-        )
-        found: list[CloudResource] = []
-        for eni in data.get("NetworkInterfaces", []):
-            tags = self._aws_tags(eni.get("TagSet"))
-            found.append(
-                CloudResource(
-                    kind="eni",
-                    resource_id=str(eni.get("NetworkInterfaceId", "")),
-                    name=str(eni.get("Description") or eni.get("NetworkInterfaceId", "")),
-                    region=self._region,
-                    state=str(eni.get("Status", "")),
-                    tags=tags,
-                ).sanitized()
-            )
-        return found
-
-    def list_load_balancers(self, cluster_tag_key: str, cluster_name: str) -> list[CloudResource]:
-        data = self._aws_json(["elbv2", "describe-load-balancers"])
-        lbs = data.get("LoadBalancers", [])
-        if not lbs:
-            return []
-        arns = [str(lb.get("LoadBalancerArn", "")) for lb in lbs if lb.get("LoadBalancerArn")]
-        tags_by_arn: dict[str, dict[str, str]] = {}
-        # AWS elbv2 describe-tags allows at most 20 ARNs per call.
-        for offset in range(0, len(arns), 20):
-            batch = arns[offset : offset + 20]
-            tag_resp = self._aws_json(["elbv2", "describe-tags", "--resource-arns", *batch])
-            for desc in tag_resp.get("TagDescriptions", []):
-                arn = str(desc.get("ResourceArn", ""))
-                tags_by_arn[arn] = self._aws_tags(desc.get("Tags"))
-        found: list[CloudResource] = []
-        for lb in lbs:
-            raw_arn = str(lb.get("LoadBalancerArn", ""))
-            tags = tags_by_arn.get(raw_arn, {})
-            if tags.get(cluster_tag_key) != cluster_name and f"kubernetes.io/cluster/{cluster_name}" not in tags:
-                continue
-            found.append(
-                CloudResource(
-                    kind="load_balancer",
-                    resource_id=str(lb.get("LoadBalancerName", "")),
-                    name=str(lb.get("LoadBalancerName", "")),
-                    region=self._region,
-                    state=str((lb.get("State") or {}).get("Code") or ""),
-                    arn=redact_aws_account_ids(raw_arn),
-                    tags=tags,
-                ).sanitized()
-            )
-        return found
-
     def list_nat_gateways(self, cluster_tag_key: str, cluster_name: str) -> list[CloudResource]:
-        data = self._aws_json(
-            [
-                "ec2",
-                "describe-nat-gateways",
-                "--filter",
-                f"Name=tag:{cluster_tag_key},Values={cluster_name}",
-            ]
-        )
-        found: list[CloudResource] = []
-        for nat in data.get("NatGateways", []):
-            tags = self._aws_tags(nat.get("Tags"))
-            found.append(
-                CloudResource(
+        seen: dict[str, CloudResource] = {}
+        for flt in self._ec2_filter_queries(cluster_tag_key, cluster_name):
+            data = self._aws_json(["ec2", "describe-nat-gateways", "--filter", *flt])
+            for nat in data.get("NatGateways", []):
+                nid = str(nat.get("NatGatewayId", ""))
+                if not nid or nid in seen:
+                    continue
+                tags = self._aws_tags(nat.get("Tags"))
+                if self._vpc_id and not _matches_cluster_tag(
+                    CloudResource(kind="nat_gateway", resource_id=nid, tags=tags),
+                    cluster_tag_key,
+                    cluster_name,
+                ):
+                    tags[cluster_tag_key] = cluster_name
+                seen[nid] = CloudResource(
                     kind="nat_gateway",
-                    resource_id=str(nat.get("NatGatewayId", "")),
-                    name=tags.get("Name", str(nat.get("NatGatewayId", ""))),
+                    resource_id=nid,
+                    name=tags.get("Name", nid),
                     region=self._region,
                     state=str(nat.get("State", "")),
                     tags=tags,
                 ).sanitized()
-            )
-        return found
+        return list(seen.values())
 
     def list_secrets(self, cluster_tag_key: str, cluster_name: str) -> list[CloudResource]:
         # Strictly list metadata only; NEVER call get-secret-value.
@@ -912,8 +1015,10 @@ __all__ = [
     "DEFAULT_CLUSTER_TAG_KEY",
     "MockCloudTeardownBackend",
     "REDACTED_ACCOUNT_PLACEHOLDER",
+    "SYSTEM_MARKER_NAMESPACES",
     "SubprocessOutput",
     "audit_throwaway_teardown",
+    "default_mock_retained_ids",
     "detect_unredacted_aws_account_ids",
     "is_throwaway_cluster_name",
     "redact_aws_account_ids",
