@@ -1,15 +1,34 @@
 {{- /*
-Feature: WS1d
+Feature: WS1d, WS3b
 Host-level Argo CD AppProject bounding the workspace ApplicationSet's allowed
 sources, destinations, and Kubernetes resource kinds (SPEC.md §§4.4, 7.3; W19).
 Note: Argo CD namespaceResourceWhitelist applies across all allowed destinations;
 protecting Argo CD's own Secrets in delivery.namespace relies additionally on
 the delivery.namespace Secret-guard ValidatingAdmissionPolicy rendered in WS3a
 (SPEC.md §5.5). delivery.namespace must be Argo CD's control-plane namespace.
+When installation.core is present, the gateway namespace extracted from
+installation.core.gateway.service is also admitted (deduplicated against
+delivery.namespace) for per-Stream gateway policy objects rendered in part 3;
+standalone installations omit all core namespaces.
 */ -}}
 {{- $deliveryNs := required "installation.delivery.namespace is required" .Values.installation.delivery.namespace -}}
+{{- $ctrlNs := required "installation.controller.namespace is required" .Values.installation.controller.namespace -}}
 {{- $cniKind := required "installation.host.cniPolicyKind is required" .Values.installation.host.cniPolicyKind -}}
 {{- $cniGroup := include "installation.cniPolicyGroup" . -}}
+{{- $hasCore := eq (include "installation.hasCore" .) "true" -}}
+{{- $gatewayNs := "" -}}
+{{- if $hasCore -}}
+  {{- $gatewayNs = include "installation.serviceNamespace" (dict "name" "installation.core.gateway.service" "value" .Values.installation.core.gateway.service) -}}
+  {{- if hasPrefix "stream-" $gatewayNs -}}
+    {{- fail (printf "installation.core.gateway.service namespace %q must not use reserved stream-* prefix" $gatewayNs) -}}
+  {{- end -}}
+  {{- if has $gatewayNs (list "kube-system" "kube-public" "kube-node-lease" "default") -}}
+    {{- fail (printf "installation.core.gateway.service namespace %q must not target reserved Kubernetes system namespace" $gatewayNs) -}}
+  {{- end -}}
+  {{- if eq $gatewayNs $ctrlNs -}}
+    {{- fail (printf "installation.core.gateway.service namespace %q must be distinct from installation.controller.namespace" $gatewayNs) -}}
+  {{- end -}}
+{{- end -}}
 apiVersion: argoproj.io/v1alpha1
 kind: AppProject
 metadata:
@@ -28,6 +47,10 @@ spec:
       namespace: "stream-*"
     - server: https://kubernetes.default.svc
       namespace: {{ $deliveryNs | quote }}
+    {{- if and $hasCore (ne $gatewayNs $deliveryNs) }}
+    - server: https://kubernetes.default.svc
+      namespace: {{ $gatewayNs | quote }}
+    {{- end }}
   clusterResourceWhitelist:
     - group: ""
       kind: Namespace

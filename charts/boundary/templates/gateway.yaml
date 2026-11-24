@@ -1,6 +1,6 @@
 {{- /* Feature: WS3b */ -}}
 {{- /* SPEC.md sections 4.4 (item 6), 4.6, 6, W3, W9, W10, W11, and D5: per-Stream declarative gateway policy. */ -}}
-{{- /* shortcut: declarative ConfigMap contract placed in stream-<name> until WS2c selects the gateway CRD and charts/installation adds the gateway namespace to host-appproject.yaml destinations (moving out of stream-<name> also removes syncer namespace-Role ConfigMap write reachability and decouples installationModelTokensPerDay into a single gateway-level object; binding-adapter route denial remains a gateway built-in fail-closed default). */ -}}
+{{- /* shortcut: declarative ConfigMap placeholder kept in stream-<name> pending owner gateway product and companion sign-off in #11 (WS2c, docs/gateway-selection.md); charts/installation/templates/host-appproject.yaml already admits installation.core.gateway.service's namespace so migrating to the selected gateway CRD moves policy objects out of stream-<name>, removes syncer namespace-Role ConfigMap write reachability, and decouples installationModelTokensPerDay into a single gateway-level object (binding-adapter route denial remains a gateway built-in fail-closed default). */ -}}
 {{- include "boundary.requireInputs" . -}}
 {{- $inst := .Values.installation -}}
 {{- $stream := .Values.stream -}}
@@ -65,7 +65,7 @@
 {{- $hostedModelsAllowed := le $streamIdx $clearanceIdx -}}
 {{- if and $hasCore (ne $lifecycle "detached") }}
 {{- $spiffeId := include "boundary.spiffeId" . -}}
-# shortcut: replace ConfigMap contract with selected gateway CRD once WS2c selects the product on dev host.
+# shortcut: replace ConfigMap placeholder with selected gateway CRD in installation.core.gateway.service's namespace once owner approves product and companion choices in #11 (WS2c, docs/gateway-selection.md).
 apiVersion: v1
 kind: ConfigMap
 metadata:
