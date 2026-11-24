@@ -9,10 +9,11 @@ import copy
 import io
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import types
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 import unittest
 
 import yaml
@@ -513,7 +514,12 @@ class TestEarlyProbeCatalogAndPositiveSuite(unittest.TestCase):
             namespace="agent1",
             ring_defaults=ring,
         )
-        self.assertEqual(audit_pod_restricted_pss(dns_pod), [])
+        self.assertEqual(
+            audit_pod_restricted_pss(dns_pod, allowed_capabilities=frozenset({"NET_BIND_SERVICE"})),
+            [],
+        )
+        # Default zero-added-cap audit still rejects NET_BIND_SERVICE on non-CoreDNS pods.
+        self.assertTrue(any("NET_BIND_SERVICE" in v for v in audit_pod_restricted_pss(dns_pod)))
         self.assertEqual(dns_svc["metadata"]["name"], "kube-dns-x-kube-system-x-vc-chart-test")
 
 
@@ -1064,6 +1070,10 @@ class TestCLISafetyPreflightLeaseAndExecutors(unittest.TestCase):
                     }),
                     "",
                 )
+            if "get clusterrolebindings.rbac.authorization.k8s.io" in cmd:
+                return CommandResult(0, json.dumps({"items": []}), "")
+            if "get rolebindings.rbac.authorization.k8s.io" in cmd:
+                return CommandResult(0, json.dumps({"items": []}), "")
             if "auth can-i get" in cmd:
                 self.assertIn("system:serviceaccount:stream-alpha:vc-vc-alpha", cmd)
                 return CommandResult(0, "no\n", "")
@@ -2137,6 +2147,311 @@ class TestDevHostLiveCollectors(unittest.TestCase):
         self.assertFalse(
             any(arg.startswith("--authentication-config=") for arg in adapted["controlPlane"]["distro"]["k8s"]["apiServer"]["extraArgs"])
         )
+
+    def test_live_throwaway_host_regressions_coredns_u7_u8_u20_u23(self) -> None:
+        from harness.probes.early.probes import _std_netpol_allows_cp_dns
+
+        inst_doc = self._inst_doc()
+        # 1. U7: NET_BIND_SERVICE allowed ONLY on layer-owned CoreDNS; NET_RAW rejected on CoreDNS;
+        #    NET_BIND_SERVICE STILL rejected on control-plane pod and rewriteHosts initContainer.
+        obs = _all_passing_observations()
+        u7: U7Observation = obs["U7"]
+        dns_net_bind = copy.deepcopy(u7.coredns_pod)
+        dns_net_bind["spec"]["containers"][0]["securityContext"]["capabilities"]["add"] = ["NET_BIND_SERVICE"]
+        self.assertEqual(evaluate_u7(U7Observation(**{**u7.__dict__, "coredns_pod": dns_net_bind})).status, "PASS")
+
+        dns_net_raw = copy.deepcopy(u7.coredns_pod)
+        dns_net_raw["spec"]["containers"][0]["securityContext"]["capabilities"]["add"] = ["NET_BIND_SERVICE", "NET_RAW"]
+        self.assertEqual(
+            evaluate_u7(U7Observation(**{**u7.__dict__, "coredns_pod": dns_net_raw})).failure_code,
+            "U7_COREDNS_PSS_VIOLATION",
+        )
+
+        cp_net_bind = copy.deepcopy(u7.control_plane_pod)
+        cp_net_bind["spec"]["containers"][0]["securityContext"]["capabilities"]["add"] = ["NET_BIND_SERVICE"]
+        self.assertEqual(
+            evaluate_u7(U7Observation(**{**u7.__dict__, "control_plane_pod": cp_net_bind})).failure_code,
+            "U7_CONTROL_PLANE_PSS_VIOLATION",
+        )
+
+        # 2. U8: allow-control-plane-to-workloads (same-namespace podSelector, omitted ports for webhook callbacks)
+        #    MUST NOT trigger false-positive U8_CP_DNS_FILTER_BYPASSED, while egress to kube-system or ipBlock MUST.
+        cp_labels = {"app": "vcluster", "release": "vc-alpha"}
+        np_same_ns_workloads = {
+            "metadata": {"name": "allow-control-plane-to-workloads"},
+            "spec": {
+                "podSelector": {"matchLabels": cp_labels},
+                "egress": [{"to": [{"podSelector": {"matchLabels": {"vcluster.loft.sh/managed-by": "vc-alpha"}}}]}],
+            },
+        }
+        self.assertFalse(_std_netpol_allows_cp_dns([np_same_ns_workloads], cp_labels=cp_labels, host_dns_port=53))
+
+        np_kube_sys_dns = {
+            "metadata": {"name": "bad-cp-dns"},
+            "spec": {
+                "podSelector": {"matchLabels": cp_labels},
+                "egress": [
+                    {
+                        "to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}}}],
+                        "ports": [{"protocol": "UDP", "port": 53}],
+                    }
+                ],
+            },
+        }
+        self.assertTrue(_std_netpol_allows_cp_dns([np_same_ns_workloads, np_kube_sys_dns], cp_labels=cp_labels, host_dns_port=53))
+
+        np_unrestricted_ip = {
+            "metadata": {"name": "bad-cp-ip"},
+            "spec": {
+                "podSelector": {"matchLabels": cp_labels},
+                "egress": [{"to": [{"ipBlock": {"cidr": "0.0.0.0/0"}}]}],
+            },
+        }
+        self.assertTrue(_std_netpol_allows_cp_dns([np_unrestricted_ip], cp_labels=cp_labels, host_dns_port=53))
+
+        # 3. U20: vCluster 0.37.7 names the syncer ClusterRole `vc-<release>-v-<namespace>`, AND
+        # probe_u20_live audits ALL ClusterRoleBindings & cross-namespace RoleBindings unconditionally.
+        def _make_u20_runner(
+            *, extra_cluster_admin_crb: bool = False, extra_cross_ns_rb: bool = False
+        ) -> Callable[[Sequence[str], int], CommandResult]:
+            def _runner(argv: Sequence[str], timeout: int = 30) -> CommandResult:
+                cmd = " ".join(argv)
+                if "get pod vc-alpha-0 -n stream-alpha" in cmd:
+                    return CommandResult(0, json.dumps({"spec": {"serviceAccountName": "vc-alpha"}}), "")
+                if "get clusterrole vc-vc-alpha-v-stream-alpha" in cmd:
+                    return CommandResult(
+                        0,
+                        json.dumps({
+                            "metadata": {"name": "vc-vc-alpha-v-stream-alpha"},
+                            "rules": [
+                                {"apiGroups": ["node.k8s.io"], "resources": ["runtimeclasses"], "verbs": ["get", "list", "watch"]},
+                                {"apiGroups": [""], "resources": ["services", "endpoints"], "verbs": ["get", "list", "watch"]},
+                            ],
+                        }),
+                        "",
+                    )
+                if "get clusterrole cluster-admin" in cmd:
+                    return CommandResult(
+                        0,
+                        json.dumps({
+                            "metadata": {"name": "cluster-admin"},
+                            "rules": [{"apiGroups": ["*"], "resources": ["*"], "verbs": ["*"]}],
+                        }),
+                        "",
+                    )
+                if "get clusterrolebindings.rbac.authorization.k8s.io" in cmd:
+                    items = []
+                    if extra_cluster_admin_crb:
+                        items.append({
+                            "metadata": {"name": "rogue-syncer-admin"},
+                            "subjects": [{"kind": "ServiceAccount", "name": "vc-alpha", "namespace": "stream-alpha"}],
+                            "roleRef": {"kind": "ClusterRole", "name": "cluster-admin"},
+                        })
+                    return CommandResult(0, json.dumps({"items": items}), "")
+                if "get rolebindings.rbac.authorization.k8s.io" in cmd:
+                    items = []
+                    if extra_cross_ns_rb:
+                        items.append({
+                            "metadata": {"name": "rogue-foreign-rb", "namespace": "kube-system"},
+                            "subjects": [{"kind": "ServiceAccount", "name": "vc-alpha", "namespace": "stream-alpha"}],
+                            "roleRef": {"kind": "Role", "name": "secret-reader"},
+                        })
+                    return CommandResult(0, json.dumps({"items": items}), "")
+                if "auth can-i get" in cmd:
+                    return CommandResult(1, "no\n", "")
+                if "get pvc -n stream-alpha" in cmd:
+                    return CommandResult(
+                        0,
+                        json.dumps({
+                            "items": [{
+                                "metadata": {"name": "probe-pvc-x-default-x-vc-alpha", "labels": {"vcluster.loft.sh/managed-by": "vc-alpha"}},
+                                "spec": {"storageClassName": "gp3-retain"},
+                                "status": {"phase": "Bound"},
+                            }]
+                        }),
+                        "",
+                    )
+                return CommandResult(1, "", "not found")
+
+            return _runner
+
+        ex_u20 = DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=_make_u20_runner())
+        res_u20 = ex_u20.probe_u20_live()
+        self.assertEqual(res_u20.status, "PASS", msg=res_u20.detail)
+
+        res_u20_crb = DevHostExecutor(
+            installation_doc=inst_doc, stream_name="alpha", runner=_make_u20_runner(extra_cluster_admin_crb=True)
+        ).probe_u20_live()
+        self.assertEqual(res_u20_crb.status, "FAIL", msg=res_u20_crb.detail)
+
+        res_u20_rb = DevHostExecutor(
+            installation_doc=inst_doc, stream_name="alpha", runner=_make_u20_runner(extra_cross_ns_rb=True)
+        ).probe_u20_live()
+        self.assertEqual(res_u20_rb.status, "FAIL", msg=res_u20_rb.detail)
+
+        # 3b. _find_coredns_pod rejects tenant-synced pods spoofing app.kubernetes.io/name=coredns.
+        def _spoofed_coredns_runner(argv: Sequence[str], timeout: int = 30) -> CommandResult:
+            cmd = " ".join(argv)
+            if "get pods -n stream-alpha -l app.kubernetes.io/name=coredns" in cmd:
+                self.assertIn("!vcluster.loft.sh/managed-by", cmd)
+                return CommandResult(
+                    0,
+                    json.dumps({
+                        "items": [
+                            {
+                                "metadata": {
+                                    "name": "evil-synced-x-default-x-vc-alpha",
+                                    "labels": {
+                                        "app.kubernetes.io/name": "coredns",
+                                        "app.kubernetes.io/instance": "vc-alpha",
+                                        "vcluster.loft.sh/managed-by": "vc-alpha",
+                                    },
+                                },
+                                "status": {"phase": "Running"},
+                            },
+                            {
+                                "metadata": {
+                                    "name": "coredns-real-1",
+                                    "labels": {
+                                        "app.kubernetes.io/name": "coredns",
+                                        "app.kubernetes.io/instance": "vc-alpha",
+                                    },
+                                },
+                                "status": {"phase": "Running"},
+                            },
+                        ]
+                    }),
+                    "",
+                )
+            return CommandResult(1, "", "not found")
+
+        found_dns = DevHostExecutor(
+            installation_doc=inst_doc, stream_name="alpha", runner=_spoofed_coredns_runner
+        )._find_coredns_pod()
+        self.assertIsNotNone(found_dns)
+        assert found_dns is not None
+        self.assertEqual(found_dns["metadata"]["name"], "coredns-real-1")
+
+        # 3c. _std_netpol_allows_cp_dns fails closed on matchExpressions and custom namespace labels.
+        np_expr_dns = {
+            "metadata": {"name": "bad-cp-expr-dns"},
+            "spec": {
+                "podSelector": {"matchLabels": cp_labels},
+                "egress": [
+                    {
+                        "to": [{
+                            "namespaceSelector": {
+                                "matchExpressions": [
+                                    {"key": "kubernetes.io/metadata.name", "operator": "In", "values": ["kube-system"]}
+                                ]
+                            }
+                        }],
+                        "ports": [{"protocol": "UDP", "port": 53}],
+                    }
+                ],
+            },
+        }
+        np_custom_ns_label = {
+            "metadata": {"name": "bad-cp-custom-ns-dns"},
+            "spec": {
+                "podSelector": {"matchLabels": cp_labels},
+                "egress": [
+                    {
+                        "to": [{"namespaceSelector": {"matchLabels": {"tier": "system"}}}],
+                        "ports": [{"protocol": "UDP", "port": 53}],
+                    }
+                ],
+            },
+        }
+        self.assertTrue(_std_netpol_allows_cp_dns([np_expr_dns], cp_labels=cp_labels, host_dns_port=53))
+        self.assertTrue(
+            _std_netpol_allows_cp_dns(
+                [np_custom_ns_label],
+                cp_labels=cp_labels,
+                host_dns_port=53,
+                host_dns_ns_labels={"kubernetes.io/metadata.name": "kube-system", "tier": "system"},
+            )
+        )
+
+        # 4. U23: host-side X.509 SAN URI decode via standard openssl x509 CLI (no private CPython API).
+        with tempfile.TemporaryDirectory(prefix="test-u23-svid-") as cert_dir:
+            cert_path = Path(cert_dir) / "svid.pem"
+            key_path = Path(cert_dir) / "svid.key"
+            gen = subprocess.run(
+                [
+                    "openssl",
+                    "req",
+                    "-x509",
+                    "-newkey",
+                    "ec",
+                    "-pkeyopt",
+                    "ec_paramgen_curve:prime256v1",
+                    "-nodes",
+                    "-keyout",
+                    str(key_path),
+                    "-out",
+                    str(cert_path),
+                    "-days",
+                    "1",
+                    "-subj",
+                    "/CN=spiffe-probe-test",
+                    "-addext",
+                    "subjectAltName=URI:spiffe://trust.nordwerk.example.org/stream/alpha",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            _ = gen
+            real_svid_pem = cert_path.read_text(encoding="utf-8")
+
+        def u23_pem_runner(argv: Sequence[str], timeout: int = 30) -> CommandResult:
+            cmd = " ".join(argv)
+            if "get clusterspiffeids.spire.spiffe.io" in cmd:
+                return CommandResult(
+                    0,
+                    json.dumps({
+                        "items": [{
+                            "metadata": {"name": "workspace-stream-alpha"},
+                            "spec": {
+                                "spiffeIDTemplate": "spiffe://trust.nordwerk.example.org/stream/alpha",
+                                "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "stream-alpha"}},
+                                "podSelector": {"matchLabels": {"vcluster.loft.sh/managed-by": "vc-alpha"}},
+                            },
+                        }]
+                    }),
+                    "",
+                )
+            if "get namespace stream-alpha" in cmd:
+                return CommandResult(0, json.dumps({"metadata": {"name": "stream-alpha", "labels": {"kubernetes.io/metadata.name": "stream-alpha"}}}), "")
+            if "get pods -n stream-alpha -l vcluster.loft.sh/managed-by=vc-alpha" in cmd:
+                return CommandResult(
+                    0,
+                    json.dumps({
+                        "items": [{
+                            "metadata": {"name": "wl-0", "labels": {"vcluster.loft.sh/managed-by": "vc-alpha"}},
+                            "spec": {"volumes": [{"name": "spiffe", "csi": {"driver": "csi.spiffe.io", "readOnly": True}}]},
+                        }]
+                    }),
+                    "",
+                )
+            if "exec wl-0 -n stream-alpha" in cmd:
+                if "svid.uri" in cmd:
+                    return CommandResult(0, "", "")
+                if "cat /var/run/spiffe/svid.pem" in cmd:
+                    return CommandResult(0, real_svid_pem, "")
+            if "get pod vc-alpha-0" in cmd:
+                return CommandResult(0, json.dumps({"metadata": {"name": "vc-alpha-0", "labels": {"app": "vcluster"}}, "spec": {}}), "")
+            if "get pods -n stream-alpha -l app.kubernetes.io/name=coredns" in cmd:
+                return CommandResult(0, json.dumps({"items": [{"metadata": {"name": "coredns-0", "labels": {"app.kubernetes.io/name": "coredns"}}, "spec": {}}]}), "")
+            if "get pods -n stream-alpha -l app.kubernetes.io/name=control-plane-snapshot" in cmd:
+                return CommandResult(0, json.dumps({"items": []}), "")
+            if "create --dry-run=server" in cmd:
+                return CommandResult(1, "", 'pods "x" is forbidden: ValidatingAdmissionPolicy \'workspace-admission-a8-pod-security-csi\' denied request')
+            return CommandResult(1, "", "not found")
+
+        res_u23 = DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=u23_pem_runner).probe_u23_live()
+        self.assertEqual(res_u23.status, "PASS", msg=res_u23.detail)
 
 
 if __name__ == "__main__":

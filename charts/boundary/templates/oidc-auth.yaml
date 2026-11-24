@@ -49,11 +49,11 @@ data:
           audiences:
             - {{ $audience | quote }}
         claimValidationRules:
-          - expression: "'exp' in claims && 'iat' in claims && claims.exp - claims.iat <= 900"
+          - expression: "has(claims.exp) && has(claims.iat) && int(claims.exp) >= int(claims.iat) && int(claims.exp) - int(claims.iat) <= 900"
             message: "OIDC token must carry exp and iat within the 15-minute maximum lifetime"
-          - expression: "'sub' in claims && size(string(claims.sub)) > 0"
+          - expression: "has(claims.sub) && type(claims.sub) == string && claims.sub.trim().size() > 0"
             message: "OIDC token must carry a non-empty sub claim"
-          - expression: "!('human' in claims) || claims.human == true"
+          - expression: "!has(claims.human) || claims.human == true"
             message: "Non-human tokens are not permitted on a Stream virtual API server"
         claimMappings:
           username:

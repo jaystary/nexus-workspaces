@@ -665,6 +665,119 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
         self.assertIn("deploy/throwaway-host/scripts/core-up.sh", mk)
         self.assertIn("deploy/throwaway-host/scripts/core-down.sh", mk)
 
+    def test_oci_push_handles_multi_arch_oci_image_index(self) -> None:
+        mod = _load_oci_push_module()
+
+        def _build_platform_manifest(arch: str, payload_bytes: bytes) -> tuple[str, bytes, list[tuple[str, bytes]]]:
+            layer_dig = "sha256:" + hashlib.sha256(payload_bytes).hexdigest()
+            cfg_bytes = json.dumps(
+                {"architecture": arch, "os": "linux", "rootfs": {"type": "layers", "diff_ids": [layer_dig]}},
+                separators=(",", ":"),
+                sort_keys=True,
+            ).encode("utf-8")
+            cfg_dig = "sha256:" + hashlib.sha256(cfg_bytes).hexdigest()
+            man = {
+                "schemaVersion": 2,
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": cfg_dig, "size": len(cfg_bytes)},
+                "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": layer_dig, "size": len(payload_bytes)}],
+            }
+            man_bytes = json.dumps(man, separators=(",", ":"), sort_keys=True).encode("utf-8")
+            man_dig = "sha256:" + hashlib.sha256(man_bytes).hexdigest()
+            return man_dig, man_bytes, [(cfg_dig, cfg_bytes), (layer_dig, payload_bytes), (man_dig, man_bytes)]
+
+        amd_dig, amd_bytes, amd_blobs = _build_platform_manifest("amd64", b"amd64-kernel-layer")
+        arm_dig, arm_bytes, arm_blobs = _build_platform_manifest("arm64", b"arm64-kernel-layer")
+        img_index = {
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "manifests": [
+                {
+                    "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                    "digest": amd_dig,
+                    "size": len(amd_bytes),
+                    "platform": {"architecture": "amd64", "os": "linux"},
+                },
+                {
+                    "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                    "digest": arm_dig,
+                    "size": len(arm_bytes),
+                    "platform": {"architecture": "arm64", "os": "linux"},
+                },
+            ],
+        }
+        img_idx_bytes = json.dumps(img_index, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        img_idx_dig = "sha256:" + hashlib.sha256(img_idx_bytes).hexdigest()
+        top_idx_bytes = json.dumps(
+            {
+                "schemaVersion": 2,
+                "manifests": [
+                    {
+                        "mediaType": "application/vnd.oci.image.index.v1+json",
+                        "digest": img_idx_dig,
+                        "size": len(img_idx_bytes),
+                    }
+                ],
+            },
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+
+        class _MultiArchFakeRegistry:
+            def __init__(self) -> None:
+                self.blobs: dict[tuple[str, str], bytes] = {}
+                self.manifests: dict[tuple[str, str], tuple[str, bytes]] = {}
+
+            def push_blob(self, repo: str, digest: str, data: bytes) -> None:
+                self.blobs[(repo, digest)] = data
+
+            def push_manifest(self, repo: str, ref: str, media_type: str, data: bytes) -> str:
+                self.manifests[(repo, ref)] = (media_type, data)
+                return "sha256:" + hashlib.sha256(data).hexdigest()
+
+        with tempfile.TemporaryDirectory() as td:
+            tar_path = Path(td) / "kernel-multiarch.tar"
+            with tarfile.open(tar_path, "w") as tf:
+                entries: list[tuple[str, bytes]] = [
+                    ("index.json", top_idx_bytes),
+                    (f"blobs/sha256/{img_idx_dig.split(':', 1)[1]}", img_idx_bytes),
+                ]
+                for dig, raw in (*amd_blobs, *arm_blobs):
+                    entries.append((f"blobs/sha256/{dig.split(':', 1)[1]}", raw))
+                for name, raw in entries:
+                    ti = tarfile.TarInfo(name)
+                    ti.size = len(raw)
+                    tf.addfile(ti, io.BytesIO(raw))
+
+            fake_rc = _MultiArchFakeRegistry()
+            mod.cmd_push_archive(
+                fake_rc,
+                argparse.Namespace(
+                    archive=tar_path,
+                    repo="nexus/kernel-node",
+                    tag="c81cb026",
+                    expected_digest=img_idx_dig,
+                ),
+            )
+            self.assertIn(("nexus/kernel-node", amd_dig), fake_rc.manifests)
+            self.assertIn(("nexus/kernel-node", arm_dig), fake_rc.manifests)
+            self.assertIn(("nexus/kernel-node", "c81cb026"), fake_rc.manifests)
+            top_mt, top_raw = fake_rc.manifests[("nexus/kernel-node", "c81cb026")]
+            self.assertEqual(top_mt, "application/vnd.oci.image.index.v1+json")
+            self.assertEqual("sha256:" + hashlib.sha256(top_raw).hexdigest(), img_idx_dig)
+
+            # Wrong expected_digest fails closed.
+            with self.assertRaisesRegex(RuntimeError, "does not match expected"):
+                mod.cmd_push_archive(
+                    _MultiArchFakeRegistry(),
+                    argparse.Namespace(
+                        archive=tar_path,
+                        repo="nexus/kernel-node",
+                        tag="c81cb026",
+                        expected_digest="sha256:" + "0" * 64,
+                    ),
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

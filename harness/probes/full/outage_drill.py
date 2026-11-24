@@ -22,9 +22,46 @@ from harness.matrix.generator import MatrixPlan
 from harness.probes.full.teardown_audit import redact_aws_account_ids
 from harness.runner.report import EvidenceEntry
 
-# Only infer 4xx/5xx HTTP error codes from non-zero kubectl proxy stderr (NEVER 2xx from pod IPs like 10.244.x.x).
-_HTTP_ERROR_STATUS_RE = re.compile(r"\b([45][0-9]{2})\b")
+# Only infer 4xx/5xx HTTP error codes from explicit HTTP status phrasing in non-zero kubectl proxy stderr
+# (NEVER match pod IPs, ports, or arbitrary 3-digit numbers in stderr).
+_HTTP_ERROR_STATUS_RE = re.compile(
+    r"(?:"
+    r"(?:^|[:(\s])([45][0-9]{2})\s+(?:bad\s+request|unauthorized|forbidden|not\s*found|method\s+not\s+allowed|"
+    r"conflict|unprocessable|too\s+many|internal\s+server|bad\s+gateway|service\s+unavailable|gateway\s+timeout|"
+    r"page\s+not\s+found)"
+    r"|(?:http(?:/[0-9.]+)?|status(?:[_\s-]?code)?|code)\s*[=:\s]\s*([45][0-9]{2})\b"
+    r")",
+    re.IGNORECASE,
+)
+_PROXY_NS_RE = re.compile(r"^/api/v1/namespaces/([^/]+)/pods/[^/]+/proxy(?:/|$)")
 CONTROLLER_WEBHOOK_PATH = "/webhooks/git"
+
+
+def _extract_http_error_status(err: str) -> int:
+    m = _HTTP_ERROR_STATUS_RE.search(err)
+    if not m:
+        return 0
+    return int(m.group(1) or m.group(2))
+
+
+def _is_host_proxy_rbac_denial(err_lower: str) -> bool:
+    if any(
+        marker in err_lower
+        for marker in (
+            'cannot create resource "pods/proxy"',
+            'cannot get resource "pods/proxy"',
+            'cannot create resource "services/proxy"',
+            'cannot get resource "services/proxy"',
+            "pods/proxy",
+            "services/proxy",
+        )
+    ):
+        return True
+    return "is forbidden:" in err_lower and (
+        "in api group" in err_lower
+        or "cannot create resource" in err_lower
+        or "cannot get resource" in err_lower
+    )
 _CRD_MISSING_MARKERS: tuple[str, ...] = (
     "the server doesn't have a resource type",
     "no matches for kind",
@@ -1347,25 +1384,56 @@ class LiveOutageDrillBackend:
                         return ("http", int(p_entry["containerPort"]), "/")
         return ("http", 8080, "/")
 
+    def _host_session_authenticated(self) -> bool:
+        """Verifies the host kubectl session is authenticated as a non-anonymous user."""
+        chk = self._executor(self._kubectl_cmd(["auth", "whoami", "-o", "json"]))
+        if chk.returncode != 0:
+            return False
+        try:
+            doc = json.loads(chk.stdout or "{}")
+        except json.JSONDecodeError:
+            return False
+        if not isinstance(doc, Mapping):
+            return False
+        user_info = (doc.get("status") or {}).get("userInfo") if isinstance(doc.get("status"), Mapping) else None
+        if not isinstance(user_info, Mapping):
+            return False
+        username = str(user_info.get("username") or "").strip()
+        groups = [str(g) for g in (user_info.get("groups") or []) if isinstance(g, str)]
+        if not username or username == "system:anonymous" or "system:unauthenticated" in groups:
+            return False
+        return True
+
+    def _host_can_create_pod_proxy(self, raw_path: str) -> bool:
+        """Checks host RBAC for `create pods/proxy` so host RBAC 403 is never mistaken for pod rejection."""
+        m = _PROXY_NS_RE.match(raw_path)
+        if not m:
+            return self._host_session_authenticated()
+        ns = m.group(1)
+        chk = self._executor(self._kubectl_cmd(["auth", "can-i", "create", "pods/proxy", "-n", ns]))
+        return chk.returncode == 0 and chk.stdout.strip().lower() == "yes"
+
     def _kubectl_raw_proxy(self, raw_path: str) -> tuple[int, str, str]:
         """Executes `kubectl get --raw <path>` and returns (http_status, stdout, stderr).
 
-        When returncode != 0, NEVER infers a 2xx code from stderr (avoids false PASS on pod IPs
-        like 10.244.x.x); returns explicit 4xx/5xx error status or 0 on transport failure.
+        When returncode != 0, NEVER infers a 2xx code from stderr or masks host auth errors
+        as proxied pod 401; returns explicit 4xx/5xx error status or 0 on transport/auth failure.
         """
         proc = self._executor(self._kubectl_cmd(["get", "--raw", raw_path]))
         stdout = proc.stdout or ""
         stderr = redact_aws_account_ids(proc.stderr or "")
         if proc.returncode == 0:
             return (200, stdout, stderr)
-        match = _HTTP_ERROR_STATUS_RE.search(stderr)
-        code = int(match.group(1)) if match else 0
+        if _is_host_proxy_rbac_denial(stderr.lower()):
+            return (0, stdout, f"host API proxy RBAC denied: {stderr}")
+        code = _extract_http_error_status(stderr)
         return (code, stdout, stderr)
 
     def _kubectl_raw_post(self, raw_path: str, payload: bytes) -> tuple[int, str, str]:
         """Sends a real HTTP POST through the Kubernetes API proxy via `kubectl create --raw`."""
         fd, tmp_path = tempfile.mkstemp(prefix="nw-post-", suffix=".json")
         try:
+            os.fchmod(fd, 0o600)
             with os.fdopen(fd, "wb") as handle:
                 handle.write(payload)
             proc = self._executor(self._kubectl_cmd(["create", "--raw", raw_path, "-f", tmp_path]))
@@ -1378,8 +1446,26 @@ class LiveOutageDrillBackend:
         stderr = redact_aws_account_ids(proc.stderr or "")
         if proc.returncode == 0:
             return (200, stdout, stderr)
-        match = _HTTP_ERROR_STATUS_RE.search(stderr)
-        code = int(match.group(1)) if match else 0
+        err_lower = stderr.lower()
+        if _is_host_proxy_rbac_denial(err_lower):
+            return (0, stdout, f"host API proxy RBAC denied: {stderr}")
+        code = _extract_http_error_status(stderr)
+        if code == 401 or (
+            code == 0 and ("you must be logged in to the server" in err_lower or "unauthorized" in err_lower)
+        ):
+            # kubectl translates HTTP 401 returned by a proxied pod endpoint into
+            # "You must be logged in to the server" / "Unauthorized". Verify via
+            # authenticated `kubectl auth whoami` that the host session is valid
+            # before attributing 401 to the proxied pod.
+            if self._host_session_authenticated():
+                code = 401
+            else:
+                return (0, stdout, f"host API session unauthenticated: {stderr}")
+        elif code == 403 or (code == 0 and "forbidden" in err_lower):
+            if self._host_can_create_pod_proxy(raw_path):
+                code = 403
+            else:
+                return (0, stdout, f"host API lacks create pods/proxy RBAC: {stderr}")
         return (code, stdout, stderr)
 
     def get_workload_replicas(self, target: ZentraleServiceTarget) -> tuple[int, int]:

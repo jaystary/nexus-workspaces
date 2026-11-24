@@ -802,6 +802,12 @@ def audit_boundary_manifests(
                 violations.append(f"U7_COREDNS_RO_FS: unexpected securityContext {sc!r}")
             if sc.get("capabilities", {}).get("drop") != ["ALL"]:
                 violations.append(f"U7_COREDNS_CAPS: must drop ALL, found {sc.get('capabilities')!r}")
+            added_caps = sc.get("capabilities", {}).get("add") or []
+            if added_caps != ["NET_BIND_SERVICE"]:
+                violations.append(
+                    f"U7_COREDNS_CAPS_ADD: host-side CoreDNS must add only ['NET_BIND_SERVICE'] "
+                    f"(required for coredns:1.15.0 file caps under restricted PSS), found {added_caps!r}"
+                )
             if sc.get("seccompProfile", {}).get("type") != "RuntimeDefault":
                 violations.append("U7_COREDNS_SECCOMP: must set RuntimeDefault")
             mounts = {m.get("name"): m for m in c.get("volumeMounts", [])}
@@ -816,6 +822,15 @@ def audit_boundary_manifests(
     if svc is not None:
         if svc.get("spec", {}).get("type") != "ClusterIP":
             violations.append("U9_COREDNS_SVC_TYPE: Service must be ClusterIP")
+        expected_svc_sel = {
+            "app.kubernetes.io/name": "coredns",
+            "app.kubernetes.io/instance": release,
+            f"{prefix}/component": "coredns",
+        }
+        if svc.get("spec", {}).get("selector") != expected_svc_sel:
+            violations.append(
+                f"U9_COREDNS_SVC_SELECTOR: expected {expected_svc_sel!r}, found {svc.get('spec', {}).get('selector')!r}"
+            )
         ports = {(p.get("protocol"), p.get("port"), p.get("targetPort")) for p in svc.get("spec", {}).get("ports", [])}
         if ports != {("UDP", 53, 1053), ("TCP", 53, 1053)}:
             violations.append(f"U9_COREDNS_SVC_PORTS: expected UDP/TCP 53->1053, found {ports!r}")
@@ -957,6 +972,14 @@ def audit_rendered_vcluster_values(
         violations.append(f"W12_CP_POD_LABELS: {pod_labels!r}")
     if "vcluster.loft.sh/managed-by" in pod_labels:
         violations.append("U3_CP_MARKER_LABEL")
+    cp_csc = sts.get("security", {}).get("containerSecurityContext", {})
+    if (
+        cp_csc.get("allowPrivilegeEscalation") is not False
+        or cp_csc.get("runAsNonRoot") is not True
+        or cp_csc.get("capabilities", {}).get("drop") != ["ALL"]
+        or (cp_csc.get("capabilities", {}).get("add") or [])
+    ):
+        violations.append(f"U7_CP_CONTAINER_SECURITY: control-plane container must drop ALL and add no capabilities, found {cp_csc!r}")
 
     sa_issuer = f"https://sa.{name}.{inst['entry']['domain']}"
     expected_issuer_arg = f"--service-account-issuer={sa_issuer}"
@@ -1894,6 +1917,32 @@ class BoundaryAndVClusterValuesTests(unittest.TestCase):
             mutated_v["controlPlane"]["statefulSet"]["highAvailability"]["replicas"] = 1
             v_v = audit_rendered_vcluster_values(mutated_v, nw_inst, ws_stream, self.compliance)
             self.assertTrue(any("U2_CP_REPLICAS" in m for m in v_v), v_v)
+
+        with self.subTest(fault="add extra capability NET_ADMIN on host-side CoreDNS (U7)"):
+            mutated_b = copy.deepcopy(lp_b_docs)
+            dep = next(d for d in mutated_b if d["kind"] == "Deployment")
+            dep["spec"]["template"]["spec"]["containers"][0]["securityContext"]["capabilities"]["add"] = [
+                "NET_BIND_SERVICE",
+                "NET_ADMIN",
+            ]
+            v_b = audit_boundary_manifests(mutated_b, nw_inst, lp_stream, self.compliance)
+            self.assertTrue(any("U7_COREDNS_CAPS_ADD" in m for m in v_b), v_b)
+
+        with self.subTest(fault="drop reserved component label from CoreDNS Service selector (U9)"):
+            mutated_b = copy.deepcopy(lp_b_docs)
+            svc = next(d for d in mutated_b if d["kind"] == "Service")
+            svc["spec"]["selector"].pop(f"{nw_inst['labelPrefix']}/component", None)
+            v_b = audit_boundary_manifests(mutated_b, nw_inst, lp_stream, self.compliance)
+            self.assertTrue(any("U9_COREDNS_SVC_SELECTOR" in m for m in v_b), v_b)
+
+        with self.subTest(fault="grant NET_BIND_SERVICE to non-CoreDNS control-plane container (U7)"):
+            mutated_v = copy.deepcopy(lp_v_vals)
+            mutated_v["controlPlane"]["statefulSet"]["security"]["containerSecurityContext"]["capabilities"] = {
+                "drop": ["ALL"],
+                "add": ["NET_BIND_SERVICE"],
+            }
+            v_v = audit_rendered_vcluster_values(mutated_v, nw_inst, lp_stream, self.compliance)
+            self.assertTrue(any("U7_" in m or "W32_" in m for m in v_v), v_v)
 
     def test_standalone_fixture_without_core_renders_cleanly_and_fails_closed_when_uses_kernel_true(self) -> None:
         sa_inst_path = FIXTURES_DIR / "standalone" / "installation.yaml"

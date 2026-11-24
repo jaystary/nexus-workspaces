@@ -8,12 +8,15 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import re
 import socket
+import sqlite3
 import subprocess
+import tarfile
 import tempfile
 import time
 from typing import Any, Callable, Iterable, Iterator, Mapping, Protocol, Sequence
@@ -278,7 +281,92 @@ _SYNCER_ALLOWED_CLUSTER_RESOURCES: frozenset[str] = frozenset(
 )
 _SYNCER_ROLE_FORBIDDEN_VERBS: frozenset[str] = frozenset({"*", "bind", "escalate", "impersonate"})
 _SYNCER_ROLE_FORBIDDEN_RESOURCES: frozenset[str] = frozenset({"*"})
-_HTTP_ERROR_STATUS_RE = re.compile(r"\b([45][0-9]{2})\b")
+_HTTP_ERROR_STATUS_RE = re.compile(
+    r"(?:"
+    r"(?:^|[:(\s])([45][0-9]{2})\s+(?:bad\s+request|unauthorized|forbidden|not\s*found|method\s+not\s+allowed|"
+    r"conflict|unprocessable|too\s+many|internal\s+server|bad\s+gateway|service\s+unavailable|gateway\s+timeout|"
+    r"page\s+not\s+found)"
+    r"|(?:http(?:/[0-9.]+)?|status(?:[_\s-]?code)?|code)\s*[=:\s]\s*([45][0-9]{2})\b"
+    r")",
+    re.IGNORECASE,
+)
+_PROXY_NS_RE = re.compile(r"^/api/v1/namespaces/([^/]+)/pods/[^/]+/proxy(?:/|$)")
+_MAX_SQLITE_FALLBACK_BYTES = 128 * 1024 * 1024
+_SQLITE_HEADER_MAGIC = b"SQLite format 3\x00"
+
+
+def _extract_http_error_status(err: str) -> int:
+    m = _HTTP_ERROR_STATUS_RE.search(err)
+    if not m:
+        return 0
+    return int(m.group(1) or m.group(2))
+
+
+def _is_host_proxy_rbac_denial(err_lower: str) -> bool:
+    if any(
+        marker in err_lower
+        for marker in (
+            'cannot create resource "pods/proxy"',
+            'cannot get resource "pods/proxy"',
+            'cannot create resource "services/proxy"',
+            'cannot get resource "services/proxy"',
+            "pods/proxy",
+            "services/proxy",
+        )
+    ):
+        return True
+    return "is forbidden:" in err_lower and (
+        "in api group" in err_lower
+        or "cannot create resource" in err_lower
+        or "cannot get resource" in err_lower
+    )
+
+
+def _args_have_exact_sa_issuer(args: Any, expected_issuer: str) -> bool:
+    if not isinstance(args, list):
+        return False
+    expected_flag = f"--service-account-issuer={expected_issuer}"
+    found = False
+    i = 0
+    while i < len(args):
+        item = args[i]
+        if not isinstance(item, str):
+            i += 1
+            continue
+        if item == expected_flag:
+            found = True
+        elif item.startswith("--service-account-issuer="):
+            return False
+        elif item == "--service-account-issuer":
+            if i + 1 < len(args) and args[i + 1] == expected_issuer:
+                found = True
+                i += 1
+            else:
+                return False
+        i += 1
+    return found
+
+
+def _vcluster_yaml_has_exact_sa_issuer(raw_yaml: str, expected_issuer: str) -> bool:
+    try:
+        doc = yaml.safe_load(raw_yaml)
+    except yaml.YAMLError:
+        return False
+    if not isinstance(doc, Mapping):
+        return False
+    cp = doc.get("controlPlane")
+    if not isinstance(cp, Mapping):
+        return False
+    distro = cp.get("distro")
+    if not isinstance(distro, Mapping):
+        return False
+    k8s = distro.get("k8s")
+    if not isinstance(k8s, Mapping):
+        return False
+    api_srv = k8s.get("apiServer")
+    if not isinstance(api_srv, Mapping):
+        return False
+    return _args_have_exact_sa_issuer(api_srv.get("extraArgs"), expected_issuer)
 _CRD_MISSING_MARKERS: tuple[str, ...] = (
     "the server doesn't have a resource type",
     "no matches for kind",
@@ -622,6 +710,7 @@ def probe_u12_oidc_recovery_without_cp_restart(
     *,
     stream_name: str | None = None,
     identity_target: ZentraleServiceTarget | None = None,
+    oidc_recovery_timeout_seconds: float | None = None,
 ) -> FactProbeResult:
     """U12: stop CP, scale identity to 0, cold-start CP, restore identity, verify OIDC without CP restart."""
     start_ns = time.monotonic_ns()
@@ -699,7 +788,10 @@ def probe_u12_oidc_recovery_without_cp_restart(
             else:
                 try:
                     created_dt = _parse_iso_utc(cp_before.created_at)
-                    if created_dt < identity_down_at:
+                    # Kubernetes metadata.creationTimestamp has 1-second resolution (microsecond=0);
+                    # compare against identity_down_at truncated to whole seconds so a cold-start
+                    # created within the same second after scale-to-0 does not false-fail.
+                    if created_dt < identity_down_at.replace(microsecond=0):
                         errors.append(
                             f"virtual control plane pod predates identity outage "
                             f"(createdAt={cp_before.created_at} < identityDownAt={evidence['identityDownAt']})"
@@ -731,15 +823,34 @@ def probe_u12_oidc_recovery_without_cp_restart(
                 )
 
             if not errors:
-                after_login = backend.attempt_oidc_login(
-                    target_stream, installation_doc, audience=expected_audience
-                )
+                # Kubernetes kube-apiserver refreshes an initially-unreachable OIDC issuer
+                # asynchronously on its background retry timer (~10s); allow bounded polling
+                # when running against a live backend (0s in instant mock tests).
+                poll_interval = float(getattr(backend, "_poll_interval_seconds", 0.0) or 0.0)
+                if oidc_recovery_timeout_seconds is None:
+                    recovery_window = 60.0 if (isinstance(backend, LiveProbeBackend) and poll_interval > 0.0) else 0.0
+                else:
+                    recovery_window = max(0.0, float(oidc_recovery_timeout_seconds))
+                recovery_deadline = time.monotonic() + recovery_window
+                recovery_attempts = 0
+                while True:
+                    recovery_attempts += 1
+                    after_login = backend.attempt_oidc_login(
+                        target_stream, installation_doc, audience=expected_audience
+                    )
+                    if after_login.accepted or time.monotonic() >= recovery_deadline or recovery_window <= 0.0:
+                        break
+                    # Stop immediately if the caller has no OIDC credentials or invalid identity config.
+                    if "no oidc test token" in after_login.detail.lower() or "non-oidc" in after_login.detail.lower():
+                        break
+                    time.sleep(min(3.0, max(0.5, poll_interval)))
                 cp_after = backend.get_virtual_control_plane_state(target_stream)
                 evidence["loginAfterIdentityRestore"] = {
                     "accepted": after_login.accepted,
                     "audience": after_login.audience,
                     "issuer": after_login.issuer,
                     "statusCode": after_login.status_code,
+                    "attempts": recovery_attempts,
                     "detail": redact_aws_account_ids(after_login.detail),
                 }
                 evidence["cpPodAfter"] = {
@@ -2321,6 +2432,58 @@ class LiveProbeBackend:
             raise RuntimeError(f"kubectl --raw {raw_path} returned non-object JSON")
         return payload
 
+    def _host_session_authenticated(
+        self,
+        *,
+        kubeconfig: str | None = None,
+        context: str | None = None,
+    ) -> bool:
+        """Verifies the host kubectl session is authenticated as a non-anonymous user."""
+        chk = self._executor(
+            self._kubectl_cmd(
+                ["auth", "whoami", "-o", "json"],
+                kubeconfig=kubeconfig,
+                context=context,
+            )
+        )
+        if chk.returncode != 0:
+            return False
+        try:
+            doc = json.loads(chk.stdout or "{}")
+        except json.JSONDecodeError:
+            return False
+        if not isinstance(doc, Mapping):
+            return False
+        user_info = (doc.get("status") or {}).get("userInfo") if isinstance(doc.get("status"), Mapping) else None
+        if not isinstance(user_info, Mapping):
+            return False
+        username = str(user_info.get("username") or "").strip()
+        groups = [str(g) for g in (user_info.get("groups") or []) if isinstance(g, str)]
+        if not username or username == "system:anonymous" or "system:unauthenticated" in groups:
+            return False
+        return True
+
+    def _host_can_create_pod_proxy(
+        self,
+        raw_path: str,
+        *,
+        kubeconfig: str | None = None,
+        context: str | None = None,
+    ) -> bool:
+        """Checks host RBAC for `create pods/proxy` so host RBAC 403 is never mistaken for pod rejection."""
+        m = _PROXY_NS_RE.match(raw_path)
+        if not m:
+            return self._host_session_authenticated(kubeconfig=kubeconfig, context=context)
+        ns = m.group(1)
+        chk = self._executor(
+            self._kubectl_cmd(
+                ["auth", "can-i", "create", "pods/proxy", "-n", ns],
+                kubeconfig=kubeconfig,
+                context=context,
+            )
+        )
+        return chk.returncode == 0 and chk.stdout.strip().lower() == "yes"
+
     def _kubectl_raw_post(
         self,
         raw_path: str,
@@ -2350,20 +2513,34 @@ class LiveProbeBackend:
             if proc.returncode == 0:
                 return (200, proc.stdout, "")
             err = redact_aws_account_ids(proc.stderr.strip() or proc.stdout.strip())
-            status_code = 0
-            m = _HTTP_ERROR_STATUS_RE.search(err)
-            if m:
-                status_code = int(m.group(1))
-            elif "unauthorized" in err.lower():
-                status_code = 401
-            elif "forbidden" in err.lower():
-                status_code = 403
-            elif "notfound" in err.lower() or "not found" in err.lower():
-                status_code = 404
-            elif "method not allowed" in err.lower():
-                status_code = 405
-            elif "serviceunavailable" in err.lower() or "service unavailable" in err.lower():
-                status_code = 503
+            err_lower = err.lower()
+            if _is_host_proxy_rbac_denial(err_lower):
+                return (0, proc.stdout, f"host API proxy RBAC denied: {err}")
+            status_code = _extract_http_error_status(err)
+            if status_code == 401 or (
+                status_code == 0
+                and ("you must be logged in to the server" in err_lower or "unauthorized" in err_lower)
+            ):
+                # kubectl translates HTTP 401 from a proxied pod endpoint into
+                # "You must be logged in to the server" / "Unauthorized". Verify via
+                # authenticated `kubectl auth whoami` that the host session is valid
+                # before attributing 401 to the proxied pod.
+                if self._host_session_authenticated(kubeconfig=kubeconfig, context=context):
+                    status_code = 401
+                else:
+                    return (0, proc.stdout, f"host API session unauthenticated: {err}")
+            elif status_code == 403 or (status_code == 0 and "forbidden" in err_lower):
+                if self._host_can_create_pod_proxy(raw_path, kubeconfig=kubeconfig, context=context):
+                    status_code = 403
+                else:
+                    return (0, proc.stdout, f"host API lacks create pods/proxy RBAC: {err}")
+            elif status_code == 0:
+                if "notfound" in err_lower or "not found" in err_lower:
+                    status_code = 404
+                elif "method not allowed" in err_lower:
+                    status_code = 405
+                elif "serviceunavailable" in err_lower or "service unavailable" in err_lower:
+                    status_code = 503
             return (status_code, proc.stdout, err)
         finally:
             try:
@@ -2590,9 +2767,23 @@ class LiveProbeBackend:
                     out.append(entry)
         return out
 
+    @staticmethod
+    def _is_layer_coredns_pod(pod: Mapping[str, Any]) -> bool:
+        """Returns True ONLY for layer-owned host-side CoreDNS pods (never synced tenant pods)."""
+        labels = (pod.get("metadata") or {}).get("labels") or {}
+        if not isinstance(labels, Mapping):
+            return False
+        if labels.get("vcluster.loft.sh/managed-by"):
+            return False
+        return str(labels.get("app.kubernetes.io/name", "")) == "coredns"
+
     @classmethod
     def _audit_pod_restricted_pss(
-        cls, pod: Mapping[str, Any], *, namespace_label: str = ""
+        cls,
+        pod: Mapping[str, Any],
+        *,
+        namespace_label: str = "",
+        allowed_capabilities: frozenset[str] = frozenset(),
     ) -> list[str]:
         """Audits full Kubernetes `restricted` PSS + VAP A8 fields on a Pod (B7)."""
         p_name = str((pod.get("metadata") or {}).get("name", "<unnamed>"))
@@ -2623,6 +2814,7 @@ class LiveProbeBackend:
             violations.append(f"{prefix}: pod declares 0 containers")
             return violations
 
+        allowed_upper = {cap.upper() for cap in allowed_capabilities}
         for c in containers:
             c_name = str(c.get("name", "<unnamed>"))
             c_sc = c.get("securityContext") or {}
@@ -2646,8 +2838,11 @@ class LiveProbeBackend:
             added = [str(cap) for cap in (caps.get("add") or [])]
             if "ALL" not in dropped:
                 violations.append(f"{prefix}/{c_name}: capabilities.drop={dropped!r} missing 'ALL'")
-            if added:
-                violations.append(f"{prefix}/{c_name}: capabilities.add={added!r} must be empty")
+            disallowed_added = [cap for cap in added if cap.upper() not in allowed_upper]
+            if disallowed_added:
+                violations.append(
+                    f"{prefix}/{c_name}: capabilities.add={added!r} contains disallowed capabilities {disallowed_added!r}"
+                )
             c_seccomp = (c_sc.get("seccompProfile") or {}).get("type")
             eff_seccomp = c_seccomp if c_seccomp is not None else pod_seccomp
             if eff_seccomp not in {"RuntimeDefault", "Localhost"}:
@@ -2790,7 +2985,14 @@ class LiveProbeBackend:
         pods = self._kubectl_json(["get", "pods", "-n", namespace]).get("items") or []
         pss_violations: list[str] = []
         for pod in pods:
-            pss_violations.extend(self._audit_pod_restricted_pss(pod, namespace_label=namespace))
+            allowed_caps = (
+                frozenset({"NET_BIND_SERVICE"}) if self._is_layer_coredns_pod(pod) else frozenset()
+            )
+            pss_violations.extend(
+                self._audit_pod_restricted_pss(
+                    pod, namespace_label=namespace, allowed_capabilities=allowed_caps
+                )
+            )
         return {
             "namespace": namespace,
             "resourceQuotas": [str((q.get("metadata") or {}).get("name", "")) for q in quotas],
@@ -2963,7 +3165,16 @@ class LiveProbeBackend:
                 if lifecycle in {"active", "draining"} and not pods:
                     errors.append(f"{ns}: expected >= 1 running pod in active Stream namespace (got 0)")
                 for pod in pods:
-                    errors.extend(self._audit_pod_restricted_pss(pod, namespace_label=ns))
+                    allowed_caps = (
+                        frozenset({"NET_BIND_SERVICE"})
+                        if self._is_layer_coredns_pod(pod)
+                        else frozenset()
+                    )
+                    errors.extend(
+                        self._audit_pod_restricted_pss(
+                            pod, namespace_label=ns, allowed_capabilities=allowed_caps
+                        )
+                    )
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"{ns} pods: {exc}")
 
@@ -3166,14 +3377,14 @@ class LiveProbeBackend:
                     meta = pod.get("metadata") or {}
                     p_name = str(meta.get("name", ""))
                     labels = meta.get("labels") or {}
-                    is_synced = labels.get("vcluster.loft.sh/managed-by") == fixture.release_name
-                    if not is_synced and (
-                        labels.get("app") == "vcluster" or labels.get("app.kubernetes.io/name") == "coredns"
-                    ):
-                        layer_count += 1
-                        if labels.get(task_key) != "betrieb":
-                            errors.append(f"{fixture.namespace}/{p_name}: expected {task_key}='betrieb'")
-                    elif is_synced:
+                    has_marker = "vcluster.loft.sh/managed-by" in labels
+                    if has_marker:
+                        marker_val = str(labels.get("vcluster.loft.sh/managed-by") or "")
+                        if marker_val != fixture.release_name:
+                            errors.append(
+                                f"{fixture.namespace}/{p_name}: mismatched vcluster.loft.sh/managed-by={marker_val!r} "
+                                f"(expected {fixture.release_name!r})"
+                            )
                         synced_count += 1
                         if uses_kernel:
                             val = str(labels.get(task_key, "")).strip()
@@ -3181,6 +3392,10 @@ class LiveProbeBackend:
                                 errors.append(
                                     f"{fixture.namespace}/{p_name}: usesKernel=true synced pod has invalid {task_key}={val!r}"
                                 )
+                    elif labels.get("app") == "vcluster" or labels.get("app.kubernetes.io/name") == "coredns":
+                        layer_count += 1
+                        if labels.get(task_key) != "betrieb":
+                            errors.append(f"{fixture.namespace}/{p_name}: expected {task_key}='betrieb'")
                 if lifecycle in {"active", "draining"}:
                     if layer_count < 1:
                         errors.append(f"{fixture.namespace}: expected >= 1 layer pod (vcluster/coredns) for W12 (got 0)")
@@ -3364,18 +3579,55 @@ class LiveProbeBackend:
             expected_issuer = f"https://sa.{fixture.name}.{domain}"
             try:
                 sts = self._kubectl_json(["get", "statefulset", fixture.release_name, "-n", fixture.namespace])
-                raw_sts = json.dumps(sts)
                 expected_flag = f"--service-account-issuer={expected_issuer}"
-                if expected_flag not in raw_sts:
-                    # Also accept vCluster ConfigMap config containing the issuer flag
-                    cm_ok = False
+                pod_spec = ((sts.get("spec") or {}).get("template") or {}).get("spec") or {}
+                sts_containers = list(pod_spec.get("containers") or []) + list(pod_spec.get("initContainers") or [])
+                cfg_ok = any(
+                    isinstance(c, Mapping)
+                    and (
+                        _args_have_exact_sa_issuer(c.get("args"), expected_issuer)
+                        or _args_have_exact_sa_issuer(c.get("command"), expected_issuer)
+                    )
+                    for c in sts_containers
+                )
+                if not cfg_ok:
+                    # Check layer-owned ConfigMaps (excluding tenant-synced ConfigMaps carrying managed-by)
+                    # and Secret/vc-config-<release> (vCluster 0.37.7 config storage) via structured YAML parse.
                     try:
                         cms = self._kubectl_json(["get", "configmap", "-n", fixture.namespace]).get("items") or []
-                        cm_ok = any(expected_flag in json.dumps(cm) for cm in cms)
+                        for cm in cms:
+                            if not isinstance(cm, Mapping):
+                                continue
+                            cm_labels = (cm.get("metadata") or {}).get("labels") or {}
+                            if isinstance(cm_labels, Mapping) and "vcluster.loft.sh/managed-by" in cm_labels:
+                                continue
+                            cm_data = cm.get("data") or {}
+                            if isinstance(cm_data, Mapping) and any(
+                                isinstance(v, str) and _vcluster_yaml_has_exact_sa_issuer(v, expected_issuer)
+                                for v in cm_data.values()
+                            ):
+                                cfg_ok = True
+                                break
                     except Exception:  # noqa: BLE001
-                        cm_ok = False
-                    if not cm_ok:
-                        errors.append(f"{fixture.namespace}: missing {expected_flag} on control plane")
+                        cfg_ok = False
+                if not cfg_ok:
+                    try:
+                        vc_sec = self._kubectl_json(
+                            ["get", "secret", f"vc-config-{fixture.release_name}", "-n", fixture.namespace]
+                        )
+                        sec_labels = (vc_sec.get("metadata") or {}).get("labels") or {}
+                        if not (isinstance(sec_labels, Mapping) and "vcluster.loft.sh/managed-by" in sec_labels):
+                            sec_data = vc_sec.get("data") or {}
+                            for b64_val in sec_data.values():
+                                if isinstance(b64_val, str):
+                                    decoded = base64.b64decode(b64_val, validate=True).decode("utf-8")
+                                    if _vcluster_yaml_has_exact_sa_issuer(decoded, expected_issuer):
+                                        cfg_ok = True
+                                        break
+                    except Exception:  # noqa: BLE001
+                        cfg_ok = False
+                if not cfg_ok:
+                    errors.append(f"{fixture.namespace}: missing exact {expected_flag} on control plane")
                 if expected_issuer in seen_issuers:
                     errors.append(f"duplicate SA issuer {expected_issuer!r}")
                 seen_issuers.add(expected_issuer)
@@ -3734,6 +3986,16 @@ class LiveProbeBackend:
             if isinstance(core, Mapping) and isinstance(core.get("kernel"), Mapping)
             else None
         )
+        kernel_pod_labels: dict[str, str] = (
+            {
+                str(k): str(v)
+                for k, v in (core["kernel"].get("podSelector") or {}).items()
+            }
+            if isinstance(core, Mapping)
+            and isinstance(core.get("kernel"), Mapping)
+            and isinstance(core["kernel"].get("podSelector"), Mapping)
+            else {}
+        )
         identity_host = urlparse(str(inst["identity"]["issuer"])).hostname or ""
         stream_names = tuple(s.name for s in plan.streams)
         errors: list[str] = []
@@ -3786,25 +4048,61 @@ class LiveProbeBackend:
                                 errors.append(f"{ns}/{np_name}: workload egress rule has unrestricted empty peer {{}}")
                                 continue
                             ip_block = peer.get("ipBlock")
-                            if isinstance(ip_block, Mapping) and str(ip_block.get("cidr", "")) in {"0.0.0.0/0", "::/0"}:
-                                errors.append(f"{ns}/{np_name}: workload egress opens wildcard CIDR {ip_block['cidr']}")
+                            if ip_block is not None:
+                                cidr_str = str(ip_block.get("cidr", "")) if isinstance(ip_block, Mapping) else repr(ip_block)
+                                errors.append(
+                                    f"{ns}/{np_name}: workload egress illegally specifies ipBlock {cidr_str!r} "
+                                    "(workloads must egress external targets solely via core.gateway)"
+                                )
                             ns_sel = peer.get("namespaceSelector")
                             pod_sel = peer.get("podSelector")
                             if ns_sel is not None and self._is_empty_selector(ns_sel):
                                 errors.append(f"{ns}/{np_name}: workload egress uses unrestricted empty namespaceSelector {{}}")
                             if pod_sel is not None and ns_sel is None and self._is_empty_selector(pod_sel):
                                 errors.append(f"{ns}/{np_name}: workload egress uses unrestricted empty podSelector {{}}")
-                            peer_ns = (
-                                (ns_sel.get("matchLabels") or {}).get("kubernetes.io/metadata.name")
-                                if isinstance(ns_sel, Mapping)
-                                else None
-                            )
+                            peer_ns: str | None = None
+                            if ns_sel is not None:
+                                if not isinstance(ns_sel, Mapping):
+                                    errors.append(f"{ns}/{np_name}: workload egress has invalid namespaceSelector")
+                                elif ns_sel.get("matchExpressions"):
+                                    errors.append(
+                                        f"{ns}/{np_name}: workload egress uses non-exact namespaceSelector.matchExpressions"
+                                    )
+                                else:
+                                    ns_ml = ns_sel.get("matchLabels") or {}
+                                    raw_peer_ns = (
+                                        str(ns_ml.get("kubernetes.io/metadata.name") or "").strip()
+                                        if isinstance(ns_ml, Mapping)
+                                        else ""
+                                    )
+                                    if not raw_peer_ns:
+                                        errors.append(
+                                            f"{ns}/{np_name}: workload egress namespaceSelector lacks exact kubernetes.io/metadata.name"
+                                        )
+                                    else:
+                                        peer_ns = raw_peer_ns
                             if peer_ns == dns_ns:
                                 errors.append(f"{ns}/{np_name}: workload egress illegally opens host DNS namespace {dns_ns!r}")
                             if kernel_ns and (not uses_kernel) and peer_ns == kernel_ns:
-                                errors.append(
-                                    f"{ns}/{np_name}: usesKernel=false Stream opens egress to core.kernel namespace {kernel_ns!r}"
-                                )
+                                # When core.gateway and core.kernel share a namespace (e.g. ws-core),
+                                # allow egress ONLY if podSelector is non-empty and provably disjoint
+                                # from core.kernel.podSelector.
+                                opens_kernel_pods = True
+                                if (
+                                    isinstance(pod_sel, Mapping)
+                                    and not self._is_empty_selector(pod_sel)
+                                    and kernel_pod_labels
+                                ):
+                                    ml = pod_sel.get("matchLabels") or {}
+                                    if isinstance(ml, Mapping) and any(
+                                        k in kernel_pod_labels and str(v) != kernel_pod_labels[k]
+                                        for k, v in ml.items()
+                                    ):
+                                        opens_kernel_pods = False
+                                if opens_kernel_pods:
+                                    errors.append(
+                                        f"{ns}/{np_name}: usesKernel=false Stream opens egress to core.kernel pods in namespace {kernel_ns!r}"
+                                    )
                     if np_name == "allow-workload-to-control-plane":
                         ports = [
                             p.get("port")
@@ -4681,14 +4979,25 @@ class LiveProbeBackend:
             )
 
         claims = self._decode_jwt_payload(token)
-        tok_iss = str(claims.get("iss") or issuer)
+        tok_iss = str(claims.get("iss") or "").strip()
         raw_aud = claims.get("aud")
         if isinstance(raw_aud, list):
-            tok_aud = audience if audience in raw_aud else str(raw_aud[0] if raw_aud else "")
+            tok_aud = audience if audience in raw_aud else str(raw_aud[0] if raw_aud else "").strip()
         else:
-            tok_aud = str(raw_aud or audience)
-        raw_sub = str(claims.get("sub") or "").strip()
-        tok_sub = raw_sub or "probe-human"
+            tok_aud = str(raw_aud or "").strip()
+        tok_sub = str(claims.get("sub") or "").strip()
+        if not tok_iss or not tok_aud or not tok_sub:
+            return OidcLoginAttempt(
+                accepted=False,
+                audience=tok_aud,
+                issuer=tok_iss,
+                subject=tok_sub,
+                status_code=401,
+                detail=(
+                    f"acquired OIDC token missing required JWT claims "
+                    f"(iss={tok_iss!r}, aud={tok_aud!r}, sub={tok_sub!r})"
+                ),
+            )
 
         # Validate token against the Stream's virtual API server via SelfSubjectReview using a
         # client-cert-stripped 0600 kubeconfig (never passing --token in process argv, B3).
@@ -4735,7 +5044,7 @@ class LiveProbeBackend:
             and username.startswith("oidc:")
             and not username.startswith("system:")
             and username != "kubernetes-admin"
-            and (not raw_sub or username == f"oidc:{raw_sub}")
+            and username == f"oidc:{tok_sub}"
         )
         if not is_oidc_identity:
             return OidcLoginAttempt(
@@ -4746,7 +5055,7 @@ class LiveProbeBackend:
                 status_code=401,
                 detail=(
                     f"virtual API auth whoami returned non-OIDC or mismatched identity {username!r} "
-                    f"(expected prefix 'oidc:'{f' matching sub {raw_sub!r}' if raw_sub else ''})"
+                    f"(expected prefix 'oidc:' matching sub {tok_sub!r})"
                 ),
             )
         return OidcLoginAttempt(
@@ -4923,7 +5232,13 @@ class LiveProbeBackend:
         kubeconfig: str | None = None,
         context: str | None = None,
     ) -> bool:
-        """Executes real SQLite `PRAGMA integrity_check;` inside the virtual control plane pod."""
+        """Executes real SQLite `PRAGMA integrity_check;` on the virtual control plane's `/data/state.db`.
+
+        Uses in-pod `sqlite3` when available, falling back cleanly to streaming `/data/state.db*`
+        (including `-wal`/`-shm` when present) via BusyBox `tar | base64` into a 0700 temp directory
+        and running Python stdlib `sqlite3` when the container image omits the `sqlite3` CLI (as in
+        `ghcr.io/loft-sh/vcluster-oss:0.37.7`).
+        """
         proc = self._executor(
             self._kubectl_cmd(
                 [
@@ -4933,14 +5248,116 @@ class LiveProbeBackend:
                     stream.namespace,
                     "--",
                     "sqlite3",
+                    "-readonly",
                     "/data/state.db",
-                    "PRAGMA integrity_check;",
+                    "SELECT count(*) FROM sqlite_master; PRAGMA integrity_check;",
                 ],
                 kubeconfig=kubeconfig,
                 context=context,
             )
         )
-        return proc.returncode == 0 and proc.stdout.strip().lower() == "ok"
+        if proc.returncode == 0:
+            lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+            if len(lines) >= 2 and lines[0].isdigit() and int(lines[0]) > 0:
+                return [ln.lower() for ln in lines[1:]] == ["ok"]
+            return False
+        combined_err = (proc.stderr + "\n" + proc.stdout).lower()
+        if not any(
+            marker in combined_err
+            for marker in ("executable file not found", "not found", "no such file or directory")
+        ):
+            return False
+
+        # Fallback for minimal vCluster images without the sqlite3 CLI binary:
+        # stream /data/state.db* with strict base64/tar validation, header & size checks,
+        # non-empty sqlite_master verification, and PRAGMA integrity_check.
+        allowed_names = {"state.db", "state.db-wal", "state.db-shm"}
+        for attempt in range(2):
+            tar_proc = self._executor(
+                self._kubectl_cmd(
+                    [
+                        "exec",
+                        f"{stream.release_name}-0",
+                        "-n",
+                        stream.namespace,
+                        "--",
+                        "sh",
+                        "-c",
+                        "cd /data && files=''; for f in state.db state.db-wal state.db-shm; do [ -f \"$f\" ] && files=\"$files $f\"; done; [ -n \"$files\" ] && tar cf - $files | base64",
+                    ],
+                    kubeconfig=kubeconfig,
+                    context=context,
+                )
+            )
+            if tar_proc.returncode != 0 or not tar_proc.stdout.strip():
+                return False
+            try:
+                compact_b64 = "".join(tar_proc.stdout.split()).encode("ascii")
+                raw_tar = base64.b64decode(compact_b64, validate=True)
+            except Exception:  # noqa: BLE001
+                return False
+            with tempfile.TemporaryDirectory(prefix="ws-sqlite-check-") as tmpdir:
+                tmp_path = Path(tmpdir)
+                try:
+                    tmp_path.chmod(0o700)
+                except OSError:
+                    pass
+                seen_names: set[str] = set()
+                total_bytes = 0
+                try:
+                    with tarfile.open(fileobj=io.BytesIO(raw_tar), mode="r:") as tf:
+                        for member in tf.getmembers():
+                            clean_name = Path(member.name).name
+                            if (
+                                not member.isfile()
+                                or member.name != clean_name
+                                or clean_name not in allowed_names
+                                or clean_name in seen_names
+                                or member.size < 0
+                                or member.size > _MAX_SQLITE_FALLBACK_BYTES
+                            ):
+                                return False
+                            seen_names.add(clean_name)
+                            extracted = tf.extractfile(member)
+                            if extracted is None:
+                                return False
+                            blob = extracted.read(_MAX_SQLITE_FALLBACK_BYTES + 1)
+                            if len(blob) != member.size or len(blob) > _MAX_SQLITE_FALLBACK_BYTES:
+                                return False
+                            total_bytes += len(blob)
+                            if total_bytes > _MAX_SQLITE_FALLBACK_BYTES:
+                                return False
+                            out_file = tmp_path / clean_name
+                            out_file.write_bytes(blob)
+                            out_file.chmod(0o600)
+                except Exception:  # noqa: BLE001
+                    return False
+                db_file = tmp_path / "state.db"
+                if not db_file.is_file() or db_file.stat().st_size < 100:
+                    return False
+                with db_file.open("rb") as fh:
+                    if fh.read(len(_SQLITE_HEADER_MAGIC)) != _SQLITE_HEADER_MAGIC:
+                        return False
+                has_wal = (tmp_path / "state.db-wal").is_file()
+                conn: sqlite3.Connection | None = None
+                try:
+                    conn = sqlite3.connect(str(db_file))
+                    tbl_row = conn.execute("SELECT count(*) FROM sqlite_master;").fetchone()
+                    if not tbl_row or int(tbl_row[0]) <= 0:
+                        return False
+                    rows = conn.execute("PRAGMA integrity_check;").fetchall()
+                    if rows == [("ok",)]:
+                        return True
+                    if not has_wal or attempt == 1:
+                        return False
+                except sqlite3.Error:
+                    if not has_wal or attempt == 1:
+                        return False
+                finally:
+                    if conn is not None:
+                        conn.close()
+            time.sleep(0.1)
+        return False
 
     def _seed_virtual_configmap_if_missing(
         self,

@@ -1098,6 +1098,9 @@ class TestZeroNotImplementedAndLiveBackends(unittest.TestCase):
             while len(args) >= 2 and args[0] in {"--kubeconfig", "--context"}:
                 args = args[2:]
 
+            if args[:2] == ["auth", "whoami"]:
+                return _cp(argv, 0, {"status": {"userInfo": {"username": "system:admin", "groups": ["system:masters"]}}})
+
             if args[:2] == ["auth", "can-i"]:
                 if fail_break_glass:
                     return _cp(argv, 1, "no", "forbidden")
@@ -1506,6 +1509,12 @@ class TestZeroNotImplementedAndLiveBackends(unittest.TestCase):
                     return _cp(argv, 0, "ok")
                 return _cp(argv, 1, "", f"404 unknown raw path {raw}")
 
+            if args[:2] == ["auth", "whoami"] and not is_vc:
+                return _cp(argv, 0, {"status": {"userInfo": {"username": "system:admin", "groups": ["system:masters"]}}})
+
+            if args[:2] == ["auth", "can-i"] and not is_vc:
+                return _cp(argv, 0, "yes\n")
+
             if args[:2] == ["auth", "whoami"] and is_vc:
                 state["whoami_calls"].append(list(argv))
                 if kubeconfig_used and Path(kubeconfig_used).exists():
@@ -1565,7 +1574,7 @@ class TestZeroNotImplementedAndLiveBackends(unittest.TestCase):
                 if "uname" in args:
                     return _cp(argv, 0, "6.12.10-host" if plant_fault == "u15_same_kernel" else "6.12.10-kata-guest")
                 if "sqlite3" in args:
-                    return _cp(argv, 0, "corrupt\n" if plant_fault == "sqlite_corrupt" else "ok\n")
+                    return _cp(argv, 0, "1\ncorrupt\n" if plant_fault == "sqlite_corrupt" else "1\nok\n")
                 return _cp(argv, 0, "")
 
             if args[0] == "get":
@@ -2590,6 +2599,282 @@ class TestZeroNotImplementedAndLiveBackends(unittest.TestCase):
         td_res = td_live.teardown_matrix(self.plan_nw, self.nordwerk)
         self.assertTrue(td_res.ok, msg=f"LiveProbeBackend.teardown_matrix failed: {td_res.scan_errors}")
         self.assertTrue(any("label" in c and "namespace" in c for c in td_calls))
+
+    def test_live_throwaway_host_regressions_coredns_sqlite_w16_w26_w35_u12(self) -> None:
+        import base64
+        from datetime import datetime, timezone
+        import io
+        import sqlite3
+        import tarfile
+        from harness.probes.full.probes import ControlPlanePodState
+
+        # 1. Layer-owned CoreDNS allows NET_BIND_SERVICE ONLY; synced tenant pod spoofing app.kubernetes.io/name=coredns is rejected.
+        coredns_pod = {
+            "metadata": {"name": "coredns-0", "labels": {"app.kubernetes.io/name": "coredns"}},
+            "spec": {
+                "securityContext": {"runAsNonRoot": True, "runAsUser": 65532, "seccompProfile": {"type": "RuntimeDefault"}},
+                "containers": [{
+                    "name": "coredns",
+                    "securityContext": {
+                        "allowPrivilegeEscalation": False,
+                        "runAsNonRoot": True,
+                        "runAsUser": 65532,
+                        "capabilities": {"drop": ["ALL"], "add": ["NET_BIND_SERVICE"]},
+                        "seccompProfile": {"type": "RuntimeDefault"},
+                    },
+                }],
+            },
+        }
+        self.assertTrue(LiveProbeBackend._is_layer_coredns_pod(coredns_pod))
+        self.assertEqual(
+            LiveProbeBackend._audit_pod_restricted_pss(coredns_pod, allowed_capabilities=frozenset({"NET_BIND_SERVICE"})),
+            [],
+        )
+        spoofed_synced = copy.deepcopy(coredns_pod)
+        spoofed_synced["metadata"]["labels"]["vcluster.loft.sh/managed-by"] = "vc-alpha"
+        self.assertFalse(LiveProbeBackend._is_layer_coredns_pod(spoofed_synced))
+        self.assertTrue(LiveProbeBackend._audit_pod_restricted_pss(spoofed_synced))
+
+        # 2. _check_sqlite_integrity falls back to tar|base64 + stdlib sqlite3 when sqlite3 binary is absent,
+        #    and strictly rejects 0-byte DBs, empty-schema DBs, non-SQLite headers, invalid base64, and duplicate tar members.
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "state.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.execute("CREATE TABLE kine (id INTEGER PRIMARY KEY, val TEXT)")
+            conn.execute("INSERT INTO kine VALUES (1, 'ok')")
+            conn.commit()
+            conn.close()
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w") as tf:
+                tf.add(db_path, arcname="state.db")
+            good_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+            bad_buf = io.BytesIO()
+            with tarfile.open(fileobj=bad_buf, mode="w") as tf:
+                ti = tarfile.TarInfo("state.db")
+                corrupt = b"not-a-valid-sqlite-database"
+                ti.size = len(corrupt)
+                tf.addfile(ti, io.BytesIO(corrupt))
+            bad_b64 = base64.b64encode(bad_buf.getvalue()).decode("ascii")
+
+            zero_buf = io.BytesIO()
+            with tarfile.open(fileobj=zero_buf, mode="w") as tf:
+                ti = tarfile.TarInfo("state.db")
+                ti.size = 0
+                tf.addfile(ti, io.BytesIO(b""))
+            zero_b64 = base64.b64encode(zero_buf.getvalue()).decode("ascii")
+
+            dup_buf = io.BytesIO()
+            with tarfile.open(fileobj=dup_buf, mode="w") as tf:
+                tf.add(db_path, arcname="state.db")
+                tf.add(db_path, arcname="state.db")
+            dup_b64 = base64.b64encode(dup_buf.getvalue()).decode("ascii")
+
+        def _make_sqlite_exec(payload_b64: str) -> Callable[[Sequence[str]], subprocess.CompletedProcess[str]]:
+            def _exec(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+                if "sqlite3" in argv:
+                    return _cp(argv, 126, "", 'exec: "sqlite3": executable file not found in $PATH')
+                return _cp(argv, 0, payload_b64, "")
+            return _exec
+
+        fixture = self.plan_nw.streams[0]
+        self.assertTrue(LiveProbeBackend(executor=_make_sqlite_exec(good_b64))._check_sqlite_integrity(fixture))
+        self.assertFalse(LiveProbeBackend(executor=_make_sqlite_exec(bad_b64))._check_sqlite_integrity(fixture))
+        self.assertFalse(LiveProbeBackend(executor=_make_sqlite_exec(zero_b64))._check_sqlite_integrity(fixture))
+        self.assertFalse(LiveProbeBackend(executor=_make_sqlite_exec(dup_b64))._check_sqlite_integrity(fixture))
+        self.assertFalse(LiveProbeBackend(executor=_make_sqlite_exec("!!!not-valid-base64!!!"))._check_sqlite_integrity(fixture))
+        # In-pod sqlite3 returning 0 tables + ok (0-byte file) must FAIL.
+        self.assertFalse(
+            LiveProbeBackend(executor=lambda argv: _cp(argv, 0, "0\nok\n"))._check_sqlite_integrity(fixture)
+        )
+
+        # 3. _kubectl_raw_post verifies authenticated host `kubectl auth whoami` (rejecting expired/anonymous sessions
+        #    even if /readyz returns 200), rejects host RBAC pods/proxy 403s, and ignores non-HTTP 3-digit numbers.
+        def _proxy_401_exec(
+            whoami_mode: str,
+            *,
+            raw_err: str = "error: You must be logged in to the server (the server has asked for the client to provide credentials)",
+            can_i_proxy: bool = True,
+        ) -> Callable[[Sequence[str]], subprocess.CompletedProcess[str]]:
+            def _exec(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+                if "whoami" in argv:
+                    if whoami_mode == "admin":
+                        return _cp(argv, 0, {"status": {"userInfo": {"username": "system:admin", "groups": ["system:masters"]}}})
+                    if whoami_mode == "anonymous":
+                        return _cp(argv, 0, {"status": {"userInfo": {"username": "system:anonymous", "groups": ["system:unauthenticated"]}}})
+                    return _cp(argv, 1, "", "error: You must be logged in to the server")
+                if "can-i" in argv:
+                    return _cp(argv, 0 if can_i_proxy else 1, "yes\n" if can_i_proxy else "no\n")
+                if "/readyz" in argv:
+                    return _cp(argv, 0, "ok")
+                return _cp(argv, 1, "", raw_err)
+            return _exec
+
+        proxy_path = "/api/v1/namespaces/ws-ctrl/pods/ctrl-0:8080/proxy/webhooks/git"
+        self.assertEqual(LiveProbeBackend(executor=_proxy_401_exec("admin"))._kubectl_raw_post(proxy_path, {})[0], 401)
+        self.assertEqual(LiveProbeBackend(executor=_proxy_401_exec("expired"))._kubectl_raw_post(proxy_path, {})[0], 0)
+        self.assertEqual(LiveProbeBackend(executor=_proxy_401_exec("anonymous"))._kubectl_raw_post(proxy_path, {})[0], 0)
+        # Even explicit "Unauthorized" must fail closed when host session is unauthenticated.
+        self.assertEqual(
+            LiveProbeBackend(executor=_proxy_401_exec("expired", raw_err="Error from server (Unauthorized): 401 Unauthorized"))._kubectl_raw_post(proxy_path, {})[0],
+            0,
+        )
+        # Host RBAC pods/proxy denial must NEVER masquerade as pod 403.
+        self.assertEqual(
+            LiveProbeBackend(
+                executor=_proxy_401_exec(
+                    "admin",
+                    raw_err='Error from server (Forbidden): pods "ctrl-0" is forbidden: User "ci" cannot create resource "pods/proxy" in API group "" in the namespace "ws-ctrl"',
+                )
+            )._kubectl_raw_post(proxy_path, {})[0],
+            0,
+        )
+        self.assertEqual(
+            LiveProbeBackend(executor=_proxy_401_exec("admin", raw_err="403 Forbidden", can_i_proxy=False))._kubectl_raw_post(proxy_path, {})[0],
+            0,
+        )
+        # Non-HTTP 3-digit numbers (ports/pod suffixes) must NOT match _HTTP_ERROR_STATUS_RE.
+        self.assertEqual(
+            LiveProbeBackend(executor=_proxy_401_exec("admin", raw_err="dial tcp 10.244.0.15:503: connection refused"))._kubectl_raw_post(proxy_path, {})[0],
+            0,
+        )
+
+        self.assertEqual(LiveOutageDrillBackend(executor=_proxy_401_exec("admin"))._kubectl_raw_post(proxy_path, b"{}")[0], 401)
+        self.assertEqual(LiveOutageDrillBackend(executor=_proxy_401_exec("expired"))._kubectl_raw_post(proxy_path, b"{}")[0], 0)
+        self.assertEqual(LiveOutageDrillBackend(executor=_proxy_401_exec("anonymous"))._kubectl_raw_post(proxy_path, b"{}")[0], 0)
+        # _kubectl_raw_proxy (GET) must NOT rewrite "You must be logged in to the server" to 401.
+        self.assertEqual(LiveOutageDrillBackend(executor=_proxy_401_exec("admin"))._kubectl_raw_proxy(proxy_path)[0], 0)
+
+        # 4. W16 accepts exact --service-account-issuer inside Secret/vc-config-<release> (vCluster 0.37.7)
+        #    and rejects hostile suffixes, commented-out YAML lines, and tenant-synced ConfigMaps.
+        domain = self.nordwerk["installation"]["entry"]["domain"]
+
+        def _make_w16_exec(cfg_builder: Callable[[str], str], *, synced_cm_only: bool = False) -> Callable[[Sequence[str]], subprocess.CompletedProcess[str]]:
+            def _exec(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+                args = list(argv)[1:]
+                if args[:2] == ["get", "statefulset"]:
+                    return _cp(argv, 0, {"metadata": {"name": args[2]}, "spec": {"template": {"spec": {"containers": [{"name": "syncer"}]}}}})
+                if args[:2] == ["get", "configmap"]:
+                    if synced_cm_only:
+                        ns = args[args.index("-n") + 1]
+                        sname = ns.removeprefix("stream-")
+                        return _cp(
+                            argv,
+                            0,
+                            {
+                                "items": [{
+                                    "metadata": {"name": "evil-cm", "labels": {"vcluster.loft.sh/managed-by": f"vc-{sname}"}},
+                                    "data": {"config.yaml": cfg_builder(sname)},
+                                }]
+                            },
+                        )
+                    return _cp(argv, 0, {"items": []})
+                if args[:2] == ["get", "secret"] and args[2].startswith("vc-config-"):
+                    if synced_cm_only:
+                        return _cp(argv, 1, "", "not found")
+                    sname = args[2].removeprefix("vc-config-vc-")
+                    cfg = cfg_builder(sname)
+                    return _cp(argv, 0, {"data": {"config.yaml": base64.b64encode(cfg.encode()).decode()}})
+                if args[:2] == ["get", "secret"]:
+                    return _cp(argv, 0, {"metadata": {"name": args[2]}, "data": {"config": "e30="}})
+                return _cp(argv, 1, "", "not found")
+            return _exec
+
+        valid_cfg = lambda s: f"controlPlane:\n  distro:\n    k8s:\n      apiServer:\n        extraArgs:\n          - --service-account-issuer=https://sa.{s}.{domain}\n"
+        evil_suffix_cfg = lambda s: f"controlPlane:\n  distro:\n    k8s:\n      apiServer:\n        extraArgs:\n          - --service-account-issuer=https://sa.{s}.{domain}.evil.invalid\n"
+        commented_cfg = lambda s: f"controlPlane:\n  distro:\n    k8s:\n      apiServer:\n        extraArgs:\n          # - --service-account-issuer=https://sa.{s}.{domain}\n          - --tls-min-version=VersionTLS13\n"
+
+        self.assertEqual(LiveProbeBackend(executor=_make_w16_exec(valid_cfg)).verify_requirement("W16", self.plan_nw, self.nordwerk).status, "PASS")
+        self.assertEqual(LiveProbeBackend(executor=_make_w16_exec(evil_suffix_cfg)).verify_requirement("W16", self.plan_nw, self.nordwerk).status, "FAIL")
+        self.assertEqual(LiveProbeBackend(executor=_make_w16_exec(commented_cfg)).verify_requirement("W16", self.plan_nw, self.nordwerk).status, "FAIL")
+        self.assertEqual(LiveProbeBackend(executor=_make_w16_exec(valid_cfg, synced_cm_only=True)).verify_requirement("W16", self.plan_nw, self.nordwerk).status, "FAIL")
+
+        # 5. W26 allows usesKernel=false egress to shared core namespace ONLY when podSelector is disjoint from core.kernel.podSelector,
+        #    and fails closed on any workload ipBlock, namespaceSelector.matchExpressions, or custom namespace labels.
+        shared_ns_inst = copy.deepcopy(self.nordwerk)
+        shared_ns_inst["installation"]["core"]["kernel"]["service"] = "ws-core/nexus-core-node"
+        shared_ns_inst["installation"]["core"]["kernel"]["podSelector"] = {"app.kubernetes.io/name": "nexus-kernel"}
+        shared_ns_inst["installation"]["core"]["gateway"]["service"] = "ws-core/model-gateway"
+        shared_ns_inst["installation"]["core"]["gateway"]["podSelector"] = {"app.kubernetes.io/name": "model-gateway"}
+        stand_only_plan = copy.deepcopy(self.plan_nw)
+        non_kern = next(s for s in self.plan_nw.streams if not s.declaration["stream"]["usesKernel"])
+        stand_only_plan = MatrixPlan(**{**stand_only_plan.__dict__, "streams": (non_kern,)})
+
+        def _w26_exec_peer(peer: dict[str, Any]) -> Callable[[Sequence[str]], subprocess.CompletedProcess[str]]:
+            nps = [
+                {"metadata": {"name": "default-deny-all"}, "spec": {"podSelector": {}, "policyTypes": ["Ingress", "Egress"]}},
+                {"metadata": {"name": "allow-workload-to-control-plane"}, "spec": {"podSelector": {"matchLabels": {"vcluster.loft.sh/managed-by": non_kern.release_name}}, "egress": [{"to": [{"podSelector": {"matchLabels": {"app": "vcluster"}}}], "ports": [{"port": 8443}]}]}},
+                {"metadata": {"name": "allow-workload-to-coredns"}, "spec": {"podSelector": {"matchLabels": {"vcluster.loft.sh/managed-by": non_kern.release_name}}, "egress": [{"to": [{"podSelector": {"matchLabels": {"app.kubernetes.io/name": "coredns"}}}], "ports": [{"port": 1053}]}]}},
+                {"metadata": {"name": "allow-workload-to-core"}, "spec": {"podSelector": {"matchLabels": {"vcluster.loft.sh/managed-by": non_kern.release_name}}, "egress": [{"to": [peer], "ports": [{"port": 8443}]}]}},
+            ]
+            def _exec(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+                if "crd" in argv:
+                    return _cp(argv, 1, "", "not found")
+                if "networkpolicy" in argv:
+                    return _cp(argv, 0, {"items": nps})
+                return _cp(argv, 0, {"items": []})
+            return _exec
+
+        w26_disjoint = LiveProbeBackend(
+            executor=_w26_exec_peer({
+                "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "ws-core"}},
+                "podSelector": {"matchLabels": {"app.kubernetes.io/name": "model-gateway"}},
+            })
+        ).verify_requirement("W26", stand_only_plan, shared_ns_inst)
+        self.assertEqual(w26_disjoint.status, "SKIPPED", msg=w26_disjoint.detail)  # SKIPPED needs_eks_class_host after std NetPols pass
+        for bad_peer in (
+            {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "ws-core"}}, "podSelector": {"matchLabels": {"app.kubernetes.io/name": "nexus-kernel"}}},
+            {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "ws-core"}}},
+            {"namespaceSelector": {"matchExpressions": [{"key": "kubernetes.io/metadata.name", "operator": "In", "values": ["kube-system"]}]}},
+            {"namespaceSelector": {"matchLabels": {"tier": "core"}}},
+            {"ipBlock": {"cidr": "169.254.169.254/32"}},
+            {"ipBlock": {"cidr": "0.0.0.0/1"}},
+        ):
+            w26_bad = LiveProbeBackend(executor=_w26_exec_peer(bad_peer)).verify_requirement("W26", stand_only_plan, shared_ns_inst)
+            self.assertEqual(w26_bad.status, "FAIL", msg=f"expected FAIL for peer {bad_peer!r}, got {w26_bad}")
+
+        # 6. U12 same-second Kubernetes 1-second creationTimestamp truncation passes while older pod fails;
+        #    and attempt_oidc_login rejects tokens missing iss/aud/sub without silently defaulting them.
+        fixed_down = datetime(2026, 11, 24, 19, 4, 46, 62850, tzinfo=timezone.utc)
+        same_sec_be = MockProbeBackend()
+        same_sec_be.start_virtual_control_plane = lambda s: ControlPlanePodState(  # type: ignore[method-assign]
+            pod_name=f"{s.release_name}-0",
+            ready=True,
+            pod_uid="uid-same-sec",
+            restart_count=0,
+            created_at="2026-11-24T19:04:46Z",
+        )
+        same_sec_be.get_virtual_control_plane_state = same_sec_be.start_virtual_control_plane  # type: ignore[method-assign]
+        with mock.patch("harness.probes.full.probes.utc_now", return_value=fixed_down):
+            u12_same = probe_u12_oidc_recovery_without_cp_restart(self.plan_nw, self.nordwerk, same_sec_be)
+        self.assertTrue(u12_same.ok, msg=u12_same.detail)
+
+        older_be = MockProbeBackend()
+        older_be.start_virtual_control_plane = lambda s: ControlPlanePodState(  # type: ignore[method-assign]
+            pod_name=f"{s.release_name}-0",
+            ready=True,
+            pod_uid="uid-older",
+            restart_count=0,
+            created_at="2026-11-24T19:04:45Z",
+        )
+        older_be.get_virtual_control_plane_state = older_be.start_virtual_control_plane  # type: ignore[method-assign]
+        with mock.patch("harness.probes.full.probes.utc_now", return_value=fixed_down):
+            u12_older = probe_u12_oidc_recovery_without_cp_restart(self.plan_nw, self.nordwerk, older_be)
+        self.assertFalse(u12_older.ok)
+        self.assertIn("predates identity outage", u12_older.detail)
+
+        # Missing iss/aud claims must be rejected fail-closed (no silent fallback to expected issuer/audience).
+        hdr = base64.urlsafe_b64encode(b'{"alg":"RS256"}').rstrip(b"=").decode("ascii")
+        body_missing = base64.urlsafe_b64encode(b'{"sub":"alice"}').rstrip(b"=").decode("ascii")
+        bad_jwt = f"{hdr}.{body_missing}.sig"
+        bad_oidc_be = self._build_live_probe_backend(oidc_token_provider=lambda _iss, _aud: bad_jwt)
+        attempt_missing = bad_oidc_be.attempt_oidc_login(
+            self.plan_nw.streams[0],
+            self.nordwerk,
+            audience=self.plan_nw.streams[0].namespace,
+        )
+        self.assertFalse(attempt_missing.accepted)
+        self.assertIn("missing required JWT claims", attempt_missing.detail)
 
 
 if __name__ == "__main__":
