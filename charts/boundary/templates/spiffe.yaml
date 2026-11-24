@@ -1,0 +1,24 @@
+{{- /* Feature: WS3b */ -}}
+{{- /* SPEC.md sections 4.4 (item 4), 4.6, 5.7, W17, and U23: per-Stream ClusterSPIFFEID scoped strictly to synced workload pods. */ -}}
+{{- include "boundary.requireInputs" . -}}
+{{- $name := required "stream.name is required" .Values.stream.name -}}
+{{- $ns := include "boundary.namespace" . -}}
+{{- $release := include "boundary.releaseName" . -}}
+{{- $lifecycle := include "boundary.lifecycle" . -}}
+{{- $spiffeId := include "boundary.spiffeId" . -}}
+{{- if ne $lifecycle "detached" }}
+apiVersion: spire.spiffe.io/v1alpha1
+kind: ClusterSPIFFEID
+metadata:
+  name: {{ printf "workspace-stream-%s" $name | quote }}
+  labels:
+    {{- include "boundary.commonLabels" . | nindent 4 }}
+spec:
+  spiffeIDTemplate: {{ $spiffeId | quote }}
+  namespaceSelector:
+    matchLabels:
+      kubernetes.io/metadata.name: {{ $ns | quote }}
+  podSelector:
+    matchLabels:
+      vcluster.loft.sh/managed-by: {{ $release | quote }}
+{{- end }}

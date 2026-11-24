@@ -1,6 +1,6 @@
 //! Strict-YAML subset parser built on `saphyr-parser` (`SPEC.md` D20; `REPORT.md` O37).
 //!
-//! Feature: WS4a
+//! Feature: WS4a, WS4b
 //!
 //! Refuses YAML constructs that carry ambiguity across YAML 1.1 / 1.2 parsers or allow implicit
 //! aliasing: `%YAML` directives, anchors, aliases, explicit tags, merge keys (`<<`), duplicate
@@ -11,6 +11,8 @@
 //! Error messages intentionally omit raw scalar values so secret fields in strict-YAML configs
 //! can never echo into structured logs if a value fails scalar validation.
 
+use std::collections::BTreeMap;
+
 use saphyr_parser::{Event, Parser, ScalarStyle, Span};
 use serde_json::{Map, Number, Value};
 
@@ -19,9 +21,80 @@ use crate::error::{ModelError, StrictYamlErrorKind};
 /// Maximum container nesting depth permitted in a declaration document.
 pub const MAX_YAML_NESTING_DEPTH: usize = 64;
 
+/// 1-based `(line, column)` source coordinates indexed by RFC 6901 JSON pointer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SpanMap {
+    values: BTreeMap<String, (usize, usize)>,
+    keys: BTreeMap<String, (usize, usize)>,
+}
+
+impl SpanMap {
+    /// Returns the source `(line, column)` for a value at `pointer`, walking up parent pointers
+    /// and falling back to `(1, 1)` if absent.
+    #[must_use]
+    pub fn value_span(&self, pointer: &str) -> (usize, usize) {
+        if let Some(&coords) = self.values.get(pointer) {
+            return coords;
+        }
+        if let Some(&coords) = self.keys.get(pointer) {
+            return coords;
+        }
+        self.parent_fallback(pointer)
+    }
+
+    /// Returns the source `(line, column)` for a mapping key at `pointer`, falling back to the
+    /// value span, parent pointers, and finally `(1, 1)`.
+    #[must_use]
+    pub fn key_span(&self, pointer: &str) -> (usize, usize) {
+        if let Some(&coords) = self.keys.get(pointer) {
+            return coords;
+        }
+        if let Some(&coords) = self.values.get(pointer) {
+            return coords;
+        }
+        self.parent_fallback(pointer)
+    }
+
+    fn parent_fallback(&self, mut pointer: &str) -> (usize, usize) {
+        while let Some((parent, _)) = pointer.rsplit_once('/') {
+            if let Some(&coords) = self.keys.get(parent).or_else(|| self.values.get(parent)) {
+                return coords;
+            }
+            pointer = parent;
+        }
+        self.values.get("").copied().unwrap_or((1, 1))
+    }
+}
+
+/// Appends an RFC 6901 JSON pointer segment to `parent`.
+#[must_use]
+pub fn join_pointer(parent: &str, segment: &str) -> String {
+    let mut out = String::with_capacity(parent.len() + 1 + segment.len());
+    out.push_str(parent);
+    out.push('/');
+    for ch in segment.chars() {
+        match ch {
+            '~' => out.push_str("~0"),
+            '/' => out.push_str("~1"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Appends an array index segment to an RFC 6901 JSON pointer.
+#[must_use]
+pub fn join_index(parent: &str, index: usize) -> String {
+    format!("{parent}/{index}")
+}
+
 enum Frame {
-    Sequence(Vec<Value>),
+    Sequence {
+        path: String,
+        items: Vec<Value>,
+    },
     Mapping {
+        path: String,
         entries: Map<String, Value>,
         pending_key: Option<String>,
     },
@@ -29,11 +102,18 @@ enum Frame {
 
 /// Parses a single strict-YAML document into a [`serde_json::Value`].
 pub fn parse_strict_yaml(input: &str) -> Result<Value, ModelError> {
+    parse_strict_yaml_with_spans(input).map(|(value, _)| value)
+}
+
+/// Parses a single strict-YAML document into a [`serde_json::Value`] together with a [`SpanMap`]
+/// recording 1-based `(line, column)` coordinates for every key and value path.
+pub fn parse_strict_yaml_with_spans(input: &str) -> Result<(Value, SpanMap), ModelError> {
     reject_yaml_directives(input)?;
 
     let mut parser = Parser::new_from_str(input);
     let mut stack: Vec<Frame> = Vec::new();
     let mut root: Option<Value> = None;
+    let mut spans = SpanMap::default();
     let mut doc_count: usize = 0;
     let mut in_document = false;
 
@@ -96,7 +176,20 @@ pub fn parse_strict_yaml(input: &str) -> Result<Value, ModelError> {
             Event::SequenceStart(anchor_id, tag) => {
                 reject_anchor_and_tag(anchor_id, tag.is_some(), line, column)?;
                 ensure_not_mapping_key(&stack, line, column)?;
-                push_frame(&mut stack, Frame::Sequence(Vec::new()), line, column)?;
+                let child_path = next_value_path(&stack);
+                spans
+                    .values
+                    .entry(child_path.clone())
+                    .or_insert((line, column));
+                push_frame(
+                    &mut stack,
+                    Frame::Sequence {
+                        path: child_path,
+                        items: Vec::new(),
+                    },
+                    line,
+                    column,
+                )?;
             }
             Event::SequenceEnd => {
                 let frame = stack.pop().ok_or_else(|| {
@@ -108,7 +201,7 @@ pub fn parse_strict_yaml(input: &str) -> Result<Value, ModelError> {
                     )
                 })?;
                 let items = match frame {
-                    Frame::Sequence(items) => items,
+                    Frame::Sequence { items, .. } => items,
                     Frame::Mapping { .. } => {
                         return Err(yaml_err(
                             StrictYamlErrorKind::Syntax,
@@ -123,9 +216,15 @@ pub fn parse_strict_yaml(input: &str) -> Result<Value, ModelError> {
             Event::MappingStart(anchor_id, tag) => {
                 reject_anchor_and_tag(anchor_id, tag.is_some(), line, column)?;
                 ensure_not_mapping_key(&stack, line, column)?;
+                let child_path = next_value_path(&stack);
+                spans
+                    .values
+                    .entry(child_path.clone())
+                    .or_insert((line, column));
                 push_frame(
                     &mut stack,
                     Frame::Mapping {
+                        path: child_path,
                         entries: Map::new(),
                         pending_key: None,
                     },
@@ -146,6 +245,7 @@ pub fn parse_strict_yaml(input: &str) -> Result<Value, ModelError> {
                     Frame::Mapping {
                         entries,
                         pending_key: None,
+                        ..
                     } => entries,
                     Frame::Mapping {
                         pending_key: Some(_),
@@ -158,7 +258,7 @@ pub fn parse_strict_yaml(input: &str) -> Result<Value, ModelError> {
                             "mapping ended with a key missing its value",
                         ));
                     }
-                    Frame::Sequence(_) => {
+                    Frame::Sequence { .. } => {
                         return Err(yaml_err(
                             StrictYamlErrorKind::Syntax,
                             line,
@@ -181,8 +281,11 @@ pub fn parse_strict_yaml(input: &str) -> Result<Value, ModelError> {
                 }
                 if is_expecting_mapping_key(&stack) {
                     let key = parse_mapping_key(&raw, style, line, column)?;
-                    set_pending_key(&mut stack, key, line, column)?;
+                    let key_path = set_pending_key(&mut stack, key, line, column)?;
+                    spans.keys.insert(key_path, (line, column));
                 } else {
+                    let val_path = next_value_path(&stack);
+                    spans.values.insert(val_path, (line, column));
                     let value = parse_scalar_value(&raw, style, line, column)?;
                     attach_value(&mut stack, &mut root, value, line, column)?;
                 }
@@ -199,14 +302,32 @@ pub fn parse_strict_yaml(input: &str) -> Result<Value, ModelError> {
         ));
     }
 
-    root.ok_or_else(|| {
+    let value = root.ok_or_else(|| {
         yaml_err(
             StrictYamlErrorKind::EmptyDocument,
             1,
             1,
             "YAML input contains no document",
         )
-    })
+    })?;
+    Ok((value, spans))
+}
+
+fn next_value_path(stack: &[Frame]) -> String {
+    match stack.last() {
+        None => String::new(),
+        Some(Frame::Sequence { path, items }) => join_index(path, items.len()),
+        Some(Frame::Mapping {
+            path,
+            pending_key: Some(key),
+            ..
+        }) => join_pointer(path, key),
+        Some(Frame::Mapping {
+            path,
+            pending_key: None,
+            ..
+        }) => path.clone(),
+    }
 }
 
 /// Rejects leading `%YAML` or `%TAG` directives so documents cannot request YAML 1.1 semantics
@@ -323,9 +444,10 @@ fn set_pending_key(
     key: String,
     line: usize,
     column: usize,
-) -> Result<(), ModelError> {
+) -> Result<String, ModelError> {
     match stack.last_mut() {
         Some(Frame::Mapping {
+            path,
             entries,
             pending_key,
         }) => {
@@ -338,8 +460,9 @@ fn set_pending_key(
                     format!("duplicate mapping key `{safe_key}`"),
                 ));
             }
+            let key_path = join_pointer(path, &key);
             *pending_key = Some(key);
-            Ok(())
+            Ok(key_path)
         }
         _ => Err(yaml_err(
             StrictYamlErrorKind::Syntax,
@@ -370,13 +493,14 @@ fn attach_value(
             *root = Some(value);
             Ok(())
         }
-        Some(Frame::Sequence(items)) => {
+        Some(Frame::Sequence { items, .. }) => {
             items.push(value);
             Ok(())
         }
         Some(Frame::Mapping {
             entries,
             pending_key,
+            ..
         }) => {
             let key = pending_key.take().ok_or_else(|| {
                 yaml_err(
@@ -962,5 +1086,19 @@ stream:
         let deep = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
         let err = parse_strict_yaml(&deep).unwrap_err();
         assert_eq!(err.code(), "yaml-nesting-limit-exceeded");
+    }
+
+    #[test]
+    fn span_map_tracks_exact_key_and_value_coordinates() {
+        let yaml = "schema: workspaces/v1\nstream:\n  name: alpha\n  offers:\n    - service: api\n      port: 8080\n";
+        let (_, spans) = parse_strict_yaml_with_spans(yaml).unwrap();
+        assert_eq!(spans.key_span("/schema"), (1, 1));
+        assert_eq!(spans.value_span("/schema"), (1, 9));
+        assert_eq!(spans.key_span("/stream/name"), (3, 3));
+        assert_eq!(spans.value_span("/stream/name"), (3, 9));
+        assert_eq!(spans.value_span("/stream/offers/0/service"), (5, 16));
+        assert_eq!(spans.value_span("/stream/offers/0/port"), (6, 13));
+        // Missing field falls back to parent mapping.
+        assert_eq!(spans.value_span("/stream/missing"), (2, 1));
     }
 }

@@ -639,6 +639,8 @@ async fn serve_degrades_gracefully_when_otel_collector_is_unreachable() {
 
 #[test]
 fn check_subcommand_runs_offline_refuses_symlinks_skips_hidden_dirs_and_sanitizes_text() {
+    let repo_root = workspace_root().parent().unwrap().to_path_buf();
+    let fixture_root = repo_root.join("fixtures/nordwerk");
     let tmp = make_temp_dir("ws4a-check-test");
     let base_dir = tmp.join("base");
     let head_dir = tmp.join("head");
@@ -652,33 +654,45 @@ fn check_subcommand_runs_offline_refuses_symlinks_skips_hidden_dirs_and_sanitize
     )
     .unwrap();
 
-    fs::write(
+    fs::copy(
+        fixture_root.join("installation.yaml"),
         base_dir.join("installation.yaml"),
-        "schema: workspaces/v1\ninstallation:\n  name: example-a\n",
     )
     .unwrap();
-    fs::write(
+    fs::copy(
+        fixture_root.join("tombstones.yaml"),
+        base_dir.join("tombstones.yaml"),
+    )
+    .unwrap();
+    fs::copy(
+        fixture_root.join("installation.yaml"),
         head_dir.join("installation.yaml"),
-        "schema: workspaces/v1\ninstallation:\n  name: example-a\n",
     )
     .unwrap();
-    fs::write(
-        head_dir.join("streams/alpha.yaml"),
-        "schema: workspaces/v1\nstream:\n  name: alpha\n  lifecycle: active\n",
+    fs::copy(
+        fixture_root.join("tombstones.yaml"),
+        head_dir.join("tombstones.yaml"),
     )
     .unwrap();
+    let valid_stream = fs::read_to_string(fixture_root.join("streams/werkstatt.yaml"))
+        .unwrap()
+        .replace("name: werkstatt", "name: alpha")
+        .replace("lifecycle: sleeping", "lifecycle: active");
+    fs::write(head_dir.join("streams/alpha.yaml"), &valid_stream).unwrap();
 
     // Library API check
     let args = CheckArgs {
         base: base_dir.clone(),
         head: head_dir.clone(),
         format: OutputFormat::Json,
+        u18_matrix: None,
+        host_k8s_minor: None,
     };
     let report = run_check(&args).unwrap();
-    assert!(report.is_ok());
+    assert!(report.is_ok(), "unexpected findings: {:?}", report.findings);
     assert_eq!(report.status, CheckStatus::Ok);
-    assert_eq!(report.base_files_checked, 1);
-    assert_eq!(report.head_files_checked, 2);
+    assert_eq!(report.base_files_checked, 2);
+    assert_eq!(report.head_files_checked, 3);
 
     let mut rendered = Vec::new();
     write_report(&report, OutputFormat::Json, &mut rendered).unwrap();
@@ -776,13 +790,9 @@ fn check_subcommand_runs_offline_refuses_symlinks_skips_hidden_dirs_and_sanitize
     // Plant a symlink in head -> must be refused explicitly (never silently skipped).
     #[cfg(unix)]
     {
-        fs::write(
-            head_dir.join("streams/alpha.yaml"),
-            "schema: workspaces/v1\nstream:\n  name: alpha\n",
-        )
-        .unwrap();
+        fs::write(head_dir.join("streams/alpha.yaml"), &valid_stream).unwrap();
         let target = tmp.join("outside.yaml");
-        fs::write(&target, "schema: workspaces/v1\n").unwrap();
+        fs::write(&target, &valid_stream).unwrap();
         std::os::unix::fs::symlink(&target, head_dir.join("streams/link.yaml")).unwrap();
 
         let sym_report = run_check(&args).unwrap();
