@@ -30,11 +30,14 @@ app.kubernetes.io/part-of: workspace-layer
 {{- end -}}
 {{- end -}}
 
+{{- /*
+Version 1 supports CiliumNetworkPolicy only under D8/W32 (SPEC.md §§4.2, 5.2).
+*/ -}}
 {{- define "installation.cniPolicyGroup" -}}
 {{- $kind := required "installation.host.cniPolicyKind is required" .Values.installation.host.cniPolicyKind -}}
 {{- if eq $kind "CiliumNetworkPolicy" -}}cilium.io
 {{- else -}}
-  {{- fail (printf "unsupported installation.host.cniPolicyKind %q" $kind) -}}
+  {{- fail (printf "unsupported installation.host.cniPolicyKind %q (v1 supports CiliumNetworkPolicy only under D8/W32)" $kind) -}}
 {{- end -}}
 {{- end -}}
 
