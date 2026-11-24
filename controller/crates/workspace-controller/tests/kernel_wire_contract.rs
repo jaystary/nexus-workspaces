@@ -90,7 +90,7 @@ impl Drop for ChildGuard {
 }
 
 // ---------------------------------------------------------------------------
-// Test 1: Pinned `nexus_v2` `0a816560` `openapi.json` + all 5 controller calls
+// Test 1: Pinned `nexus_v2` `c81cb026` `openapi.json` + all 5 controller calls
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -99,14 +99,14 @@ fn kernel_pin_and_gate_openapi_subset_match_serialized_dtos() {
     let pin: Value = serde_json::from_str(&pin_raw).unwrap();
     assert_eq!(
         pin["commit"].as_str(),
-        Some("0a81656037f005cb639a81e5033a788672606e8c")
+        Some("c81cb026a00dab04b4cbd6f6e680b2eb20671a3b")
     );
-    assert_eq!(pin["short_commit"].as_str(), Some("0a816560"));
-    assert_eq!(pin["pr"].as_u64(), Some(180));
+    assert_eq!(pin["short_commit"].as_str(), Some("c81cb026"));
+    assert_eq!(pin["pr"].as_u64(), Some(182));
     assert_eq!(pin["openapi"]["routes_count"].as_u64(), Some(41));
     assert_eq!(
         pin["openapi"]["sha256"].as_str(),
-        Some("d9e7023b6b1cf1c438c59f5e21c2bce76cb9bab0a47bac80f6239475af2b2727")
+        Some("0007787859cbeb63278758ecc0b1253aa0bf175792e8b20b47f1d7d5aaef299d")
     );
     for bin_key in [
         "kernel_node_sha256",
@@ -125,19 +125,51 @@ fn kernel_pin_and_gate_openapi_subset_match_serialized_dtos() {
     let img_digest = pin["binaries"]["image_manifest_digest"]
         .as_str()
         .expect("OCI image manifest digest must be pinned in kernel-pin.json");
-    let img_hex = img_digest
-        .strip_prefix("sha256:")
-        .expect("image_manifest_digest must start with sha256:");
+    let assert_sha256_ref = |label: &str, digest_str: &str| {
+        let hex = digest_str
+            .strip_prefix("sha256:")
+            .unwrap_or_else(|| panic!("{label} must start with sha256:"));
+        assert_eq!(hex.len(), 64, "{label} must have 64 lowercase hex chars");
+        assert!(
+            hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "{label} must be lowercase hex"
+        );
+    };
+    assert_sha256_ref("image_manifest_digest", img_digest);
     assert_eq!(
-        img_hex.len(),
-        64,
-        "image_manifest_digest must have 64 lowercase hex chars"
+        img_digest,
+        "sha256:95a525e1866cda8dce2cfe73812c51d5ee834eec871facb0846dcea432adb057"
     );
-    assert!(
-        img_hex
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
-        "image_manifest_digest must be lowercase hex"
+    for (plat, expected_digest) in [
+        (
+            "linux/amd64",
+            "sha256:b27b83b76327f31ab16ddcabc49ae5e49de2521c3826ed364e4c1d492f467180",
+        ),
+        (
+            "linux/arm64",
+            "sha256:ba9ce9ec3d3c14bf9d803d41d8677de9a37552c386533eedeae01c216cc2898e",
+        ),
+    ] {
+        let plat_digest = pin["binaries"]["image_platform_digests"][plat]
+            .as_str()
+            .unwrap_or_else(|| panic!("missing image_platform_digests[{plat}] in kernel-pin.json"));
+        assert_sha256_ref(plat, plat_digest);
+        assert_eq!(plat_digest, expected_digest);
+    }
+    assert_eq!(
+        pin["decided_layer_wires"]["n55d_read_rights"]["refusal"].as_str(),
+        Some("read-denied")
+    );
+    assert_eq!(
+        pin["decided_layer_wires"]["n55d_read_rights"]["status_code"].as_u64(),
+        Some(403)
+    );
+    assert_eq!(
+        pin["decided_layer_wires"]["n55d_read_rights"]["controller_read_rows"]
+            .as_array()
+            .map(Vec::len),
+        Some(0),
+        "controller must hold zero read rows under N55d"
     );
     assert!(pin["decided_layer_wires"]["k3_usage_append"]["stream_tasks_endpoint"].is_null());
     assert_eq!(
@@ -1274,9 +1306,9 @@ fn kernel_transport_spiffe_only_and_retired_bearer_env_guards() {
 
 // ---------------------------------------------------------------------------
 // Test 5 (`#[ignore]`): LIVE end-to-end verification against REAL compiled
-// pinned `nexus_v2` (`0a816560`) `kernel-node` + `key-stand-in` over REAL
+// pinned `nexus_v2` (`c81cb026`) `kernel-node` + `key-stand-in` over REAL
 // TLS 1.3 SPIFFE X.509-SVID mTLS covering ALL 5 controller endpoints (`#137`,
-// `#138`, `#139`, `#140`)!
+// `#138`, `#139`, `#140`) plus N55d `403 read-denied` least-privilege checks!
 // ---------------------------------------------------------------------------
 
 fn canonical_sha256_ref(val: &Value) -> String {
@@ -1421,12 +1453,17 @@ fn mock_forge_pages_lists_like_forgejo() {
         ("null".to_owned(), Some(1))
     );
 
-    let status = json!({ "statuses": [{ "context": "a" }, { "context": "ci" }] });
+    let status = json!({
+        "statuses": [
+            { "id": 1, "context": "a", "status": "success" },
+            { "id": 2, "context": "ci", "status": "success" }
+        ]
+    });
     let (body, total) = forge_page("/commits/x/status", &status, "page=2&limit=1");
     assert_eq!(
         (serde_json::from_str::<Value>(&body).unwrap(), total),
         (
-            json!({ "total_count": 1, "statuses": [{ "context": "ci" }] }),
+            json!({ "total_count": 1, "statuses": [{ "id": 2, "context": "ci", "status": "success" }] }),
             Some(2)
         )
     );
@@ -1473,7 +1510,7 @@ fn mock_forge_pages_lists_like_forgejo() {
 }
 
 /// Minimal in-process HTTPS Forgejo mock serving `#140` endpoints for `Acme-Org/Declarations`
-/// over TLS 1.3 (`DNS: forge.test`) so live `kernel-node` (`0a816560`) reads PR facts directly from
+/// over TLS 1.3 (`DNS: forge.test`) so live `kernel-node` (`c81cb026`) reads PR facts directly from
 /// the forge without any caller-supplied evidence blocks! Routes are paths; lists are paged by
 /// [`forge_page`].
 async fn spawn_mock_https_forge(
@@ -1531,7 +1568,7 @@ async fn spawn_mock_https_forge(
 }
 
 #[tokio::test]
-#[ignore = "requires live compiled nexus_v2@0a816560 binaries via KERNEL_HANDOVER_DIR or NEXUS_LIVE_KERNEL_NODE_BIN and NEXUS_LIVE_KEY_STAND_IN_BIN"]
+#[ignore = "requires live compiled nexus_v2@c81cb026 binaries via KERNEL_HANDOVER_DIR or NEXUS_LIVE_KERNEL_NODE_BIN and NEXUS_LIVE_KEY_STAND_IN_BIN"]
 async fn live_kernel_node_gate_end_to_end() {
     let pin_raw = fs::read_to_string(kernel_contract_dir().join("kernel-pin.json")).unwrap();
     let pin: Value = serde_json::from_str(&pin_raw).unwrap();
@@ -1699,7 +1736,7 @@ async fn live_kernel_node_gate_end_to_end() {
     );
     forge_routes.insert(
         format!("/api/v1/repos/{repo_slug}/commits/{head_open}/status"),
-        json!({ "statuses": [{ "context": "ci", "status": "success" }] }),
+        json!({ "statuses": [{ "id": 1, "context": "ci", "status": "success" }] }),
     );
     // PR #43: 0 approvals -> CLOSES with `verletzt`!
     forge_routes.insert(
@@ -1727,7 +1764,68 @@ async fn live_kernel_node_gate_end_to_end() {
     );
     forge_routes.insert(
         format!("/api/v1/repos/{repo_slug}/commits/{head_closed}/status"),
-        json!({ "statuses": [{ "context": "ci", "status": "success" }] }),
+        json!({ "statuses": [{ "id": 2, "context": "ci", "status": "success" }] }),
+    );
+    // PR #44 (`N55e` multi-page Forgejo proof): 52 files (`streams/payments.yaml` on page 2) +
+    // 52 reviews (the sole `APPROVED` review is item #52 on page 2) + 51 commits -> live
+    // `kernel-node` MUST read page 1 and page 2 via `limit=50&page=n` to open the Gate!
+    let base_paged = "6".repeat(40);
+    let head_paged = "7".repeat(40);
+    forge_routes.insert(
+        format!("/api/v1/repos/{repo_slug}/pulls/44"),
+        json!({
+            "user": { "login": "p-author" },
+            "base": { "sha": base_paged },
+            "head": { "sha": head_paged },
+        }),
+    );
+    let mut paged_reviews: Vec<Value> = (1_u64..=51)
+        .map(|i| {
+            json!({
+                "id": 200 + i,
+                "user": { "login": format!("commenter-{i}") },
+                "state": "COMMENT",
+                "commit_id": head_paged,
+                "dismissed": false,
+                "stale": false
+            })
+        })
+        .collect();
+    paged_reviews.push(json!({
+        "id": 252,
+        "user": { "login": "p-reviewer" },
+        "state": "APPROVED",
+        "commit_id": head_paged,
+        "dismissed": false,
+        "stale": false
+    }));
+    forge_routes.insert(
+        format!("/api/v1/repos/{repo_slug}/pulls/44/reviews"),
+        Value::Array(paged_reviews),
+    );
+    let paged_commits: Vec<Value> = (1_u64..=51)
+        .map(|i| {
+            json!({
+                "sha": format!("{i:040x}"),
+                "commit": { "verification": { "verified": true } }
+            })
+        })
+        .collect();
+    forge_routes.insert(
+        format!("/api/v1/repos/{repo_slug}/pulls/44/commits"),
+        Value::Array(paged_commits),
+    );
+    let mut paged_files: Vec<Value> = (1_u64..=51)
+        .map(|i| json!({ "filename": format!("docs/extra-{i:02}.md") }))
+        .collect();
+    paged_files.push(json!({ "filename": "streams/payments.yaml" }));
+    forge_routes.insert(
+        format!("/api/v1/repos/{repo_slug}/pulls/44/files"),
+        Value::Array(paged_files),
+    );
+    forge_routes.insert(
+        format!("/api/v1/repos/{repo_slug}/commits/{head_paged}/status"),
+        json!({ "statuses": [{ "id": 3, "context": "ci", "status": "success" }] }),
     );
     let (forge_addr, forge_stop_tx, forge_handle) =
         spawn_mock_https_forge(forge_server_cfg, Arc::new(forge_routes)).await;
@@ -1752,8 +1850,9 @@ async fn live_kernel_node_gate_end_to_end() {
         .unwrap()
         .to_owned();
 
-    // 3. Configure real `kernel-node` (`0a816560`) with `workloads` (SPIFFE TLS 1.3 mTLS), `forge`
-    //    (`#140`), `usage_kinds` (`#138`), `chains.stream` (`#139`), and all 5 controller rights.
+    // 3. Configure real `kernel-node` (`c81cb026`) with `workloads` (SPIFFE TLS 1.3 mTLS), `forge`
+    //    (`#140`), `usage_kinds` (`#138`), `chains.stream` (`#139`), top-level `spiffe_id` (`#170`),
+    //    and strictly ONLY the 5 controller rights (ZERO read rows under `#173` N55d).
     let rng = SystemRandom::new();
     let oidc_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
     let oidc_kp = Ed25519KeyPair::from_pkcs8(oidc_pkcs8.as_ref()).unwrap();
@@ -1884,6 +1983,7 @@ async fn live_kernel_node_gate_end_to_end() {
             "certificate": kernel_cert_path.to_str().unwrap(),
             "key": kernel_key_path.to_str().unwrap()
         },
+        "spiffe_id": kernel_spiffe_id,
         "gate": {
             "digest": canonical_sha256_ref(&gate_rules),
             "rules": gate_rules
@@ -2103,6 +2203,34 @@ async fn live_kernel_node_gate_end_to_end() {
         resp_closed.open, resp_closed.class, resp_closed.chain_seq
     );
 
+    // Case D2 (`N55e`): PR #44 spans 2 Forgejo pages (52 reviews with approval on page 2,
+    // 51 commits, 52 files with `streams/payments.yaml` on page 2) -> live `kernel-node` pages
+    // across `limit=50&page=1..2` and OPENS!
+    let req_paged = CodeGateRequest::new(
+        "acme",
+        "payments",
+        "betrieb/payments",
+        vec!["streams/payments.yaml".to_owned()],
+        CodeChangeBody {
+            repository: repo_slug.to_owned(),
+            pull_request: 44,
+            base_sha: base_paged,
+            head_sha: head_paged,
+        },
+        now_ms + 4,
+    );
+    let resp_paged = gate_client.evaluate_code_gate(&req_paged).await.unwrap();
+    assert!(
+        resp_paged.open,
+        "multi-page PR #44 must open once page 2 approval is read"
+    );
+    assert_eq!(resp_paged.class, 2);
+    assert_eq!(resp_paged.chain_seq, 5);
+    println!(
+        "LIVE_MTLS_GATE_PAGED open={} class={} seq={} pages=2",
+        resp_paged.open, resp_paged.class, resp_paged.chain_seq
+    );
+
     // Case E: Unauthorized SPIFFE workload SVID -> `403 gate-denied` over real SPIFFE mTLS!
     let unauth_gate_client =
         HttpKernelGateClient::from_transport(unauth_transport.clone(), Arc::clone(&cell_key_list))
@@ -2246,7 +2374,7 @@ async fn live_kernel_node_gate_end_to_end() {
         mismatched_resp.status
     );
 
-    // Proof that legacy slash-separated keys are refused by live `kernel-node` (`0a816560`, `400 node-request-invalid`).
+    // Proof that legacy slash-separated keys are refused by live `kernel-node` (`c81cb026`, `400 node-request-invalid`).
     let slash_key_body = serde_json::to_vec(&json!({
         "factory": "acme",
         "stream": "payments",
@@ -2287,7 +2415,7 @@ async fn live_kernel_node_gate_end_to_end() {
     // =========================================================================
     // 6. CALLS 3, 4, 5 (`stream-open`, `stream-quiesce`, `stream-resume`, `#139`)
     // =========================================================================
-    let quiesce_client = HttpKernelQuiesceClient::from_transport(ctrl_transport).unwrap();
+    let quiesce_client = HttpKernelQuiesceClient::from_transport(ctrl_transport.clone()).unwrap();
     let open0 = quiesce_client
         .stream_open("acme", "payments")
         .await
@@ -2334,7 +2462,7 @@ async fn live_kernel_node_gate_end_to_end() {
 
     // Unauthorized SPIFFE workload SVID calling `stream-open`, `stream-quiesce`, and
     // `stream-resume` -> exact `403` refusal codes!
-    let unauth_quiesce = HttpKernelQuiesceClient::from_transport(unauth_transport).unwrap();
+    let unauth_quiesce = HttpKernelQuiesceClient::from_transport(unauth_transport.clone()).unwrap();
     assert!(matches!(
         unauth_quiesce.stream_open("acme", "payments").await,
         Err(QuiesceError::KernelRejected {
@@ -2362,6 +2490,98 @@ async fn live_kernel_node_gate_end_to_end() {
     println!(
         "LIVE_MTLS_STREAM_DENIED open=stream-open-denied quiesce=stream-quiesce-denied resume=stream-resume-denied"
     );
+
+    // =========================================================================
+    // 7. N55d (`#173`): BOTH controller (zero read rows) AND unauthorized caller
+    //    MUST get `403 read-denied` on `project`, `fold`, `records`, and `mode`,
+    //    including identical `403 read-denied` for nonexistent chains!
+    // =========================================================================
+    let nonexistent_chain = "ausfuehrung/acme/payments/cap/nonexistent-read-probe";
+    for (caller_label, transport) in [
+        ("controller", &ctrl_transport),
+        ("unauth", &unauth_transport),
+    ] {
+        for (route, body_val) in [
+            ("project", json!({ "chain": resp0.chain })),
+            ("project", json!({ "chain": nonexistent_chain })),
+            ("fold", json!({ "chain": resp0.chain })),
+            ("fold", json!({ "chain": nonexistent_chain })),
+            ("records", json!({ "chain": resp0.chain })),
+            ("records", json!({ "chain": nonexistent_chain })),
+            ("mode", json!({ "factory": "acme" })),
+        ] {
+            let body = serde_json::to_vec(&body_val).unwrap();
+            let resp = transport
+                .post_v1(KernelWireRequest::new(route, body).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status,
+                403,
+                "{caller_label} calling /v1/{route} ({body_val}) must receive 403 read-denied, got {} {}",
+                resp.status,
+                String::from_utf8_lossy(&resp.body)
+            );
+            assert_eq!(
+                parse_kernel_error_envelope(resp.status, &resp.body),
+                KernelErrorEnvelope::Refused {
+                    refused: "read-denied".to_owned(),
+                },
+                "{caller_label} calling /v1/{route} ({body_val}) must return read-denied refusal"
+            );
+        }
+        println!(
+            "LIVE_MTLS_READ_DENIED caller={caller_label} routes=project,fold,records,mode existing_and_nonexistent=403_read-denied"
+        );
+    }
+
+    // =========================================================================
+    // 8. N55a (`#170`): Live `kernel-node` refuses startup with
+    //    `node-certificate-trust-domain` when its server SVID is outside
+    //    `workloads.trust_domain`!
+    // =========================================================================
+    {
+        let wrong_td_dir = tmp.path().join("wrong-td");
+        fs::create_dir_all(&wrong_td_dir).unwrap();
+        let wrong_spiffe_id = "spiffe://wrong-td.example.invalid/core/kernel";
+        let wrong_pki =
+            EphemeralSpiffePki::generate("wrong-td-ca", wrong_spiffe_id, controller_sub);
+        let (wrong_cert, wrong_key, wrong_bundle) = wrong_pki.write_server_files(&wrong_td_dir);
+        let mut wrong_input = node_input.clone();
+        wrong_input["spiffe_id"] = json!(wrong_spiffe_id);
+        wrong_input["workloads"] = json!({
+            "trust_domain": trust_domain,
+            "bundle": wrong_bundle.to_str().unwrap(),
+            "certificate": wrong_cert.to_str().unwrap(),
+            "key": wrong_key.to_str().unwrap()
+        });
+        let wrong_input_path = wrong_td_dir.join("node-input.json");
+        fs::write(
+            &wrong_input_path,
+            serde_json::to_vec_pretty(&wrong_input).unwrap(),
+        )
+        .unwrap();
+        let unused_port = {
+            let probe = StdTcpListener::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap().port()
+        };
+        let out = Command::new(&kernel_node_bin)
+            .env("NEXUS_NODE_LISTEN", format!("127.0.0.1:{unused_port}"))
+            .env("NEXUS_NODE_INPUT", &wrong_input_path)
+            .env_remove("NEXUS_NODE_DATABASE")
+            .output()
+            .expect("spawn kernel-node for node-certificate-trust-domain check");
+        assert!(
+            !out.status.success(),
+            "kernel-node must exit non-zero when server SVID is outside workloads.trust_domain"
+        );
+        let err_str = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err_str.contains("node-certificate-trust-domain"),
+            "expected node-certificate-trust-domain refusal on stderr, got: {err_str}"
+        );
+        println!("LIVE_NODE_CERT_TRUST_DOMAIN_REFUSED code=node-certificate-trust-domain");
+    }
 
     let _ = forge_stop_tx.send(true);
     let _ = forge_handle.await;

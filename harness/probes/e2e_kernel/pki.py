@@ -255,7 +255,13 @@ class EphemeralE2ePki:
 
         def _issue_svid(serial: int, slug: str, spiffe_id: str, *, is_server: bool) -> tuple[Path, Path]:
             leaf_key = Ed25519PrivateKey.generate()
-            eku = ExtendedKeyUsageOID.SERVER_AUTH if is_server else ExtendedKeyUsageOID.CLIENT_AUTH
+            # Real SPIRE X.509-SVIDs carry both serverAuth and clientAuth; kernel-node verifies
+            # `workloads.certificate` as server and `svid/svid.pem` as client (N55a).
+            ekus = (
+                [ExtendedKeyUsageOID.SERVER_AUTH, ExtendedKeyUsageOID.CLIENT_AUTH]
+                if is_server
+                else [ExtendedKeyUsageOID.CLIENT_AUTH]
+            )
             cert = (
                 x509.CertificateBuilder()
                 .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, slug)]))
@@ -279,7 +285,7 @@ class EphemeralE2ePki:
                     ),
                     critical=True,
                 )
-                .add_extension(x509.ExtendedKeyUsage([eku]), critical=False)
+                .add_extension(x509.ExtendedKeyUsage(ekus), critical=False)
                 .add_extension(
                     x509.SubjectAlternativeName([x509.UniformResourceIdentifier(spiffe_id)]),
                     critical=False,
