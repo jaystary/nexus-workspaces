@@ -613,8 +613,10 @@ where
             }
         }
 
-        // Stage 2: for `usesKernel: true` Streams, query K3 `stream-tasks` scoped to
-        // `(factory, stream, bucket)` to verify active application Task IDs (`W12`, `W14`).
+        // Stage 2: for `usesKernel: true` Streams, consult optional task-lookup filtering.
+        // `HttpKernelMeteringClient` returns `Ok(None)` with zero network calls because
+        // `nexus_v2#138` provides no `/v1/stream-tasks` endpoint; when `None`, all host pod,
+        // PVC, and `pool: own` node usage kinds are booked under `betrieb/<stream>`.
         if let PendingPayload::AwaitingStreamTasks { target, metrics } = stage {
             if circuit.kernel_unavailable {
                 // Persist the newly captured metrics snapshot into the buffer without hammering
@@ -635,19 +637,19 @@ where
             }
             match self
                 .kernel
-                .stream_tasks(
+                .optional_stream_tasks(
                     self.config.factory_name().as_str(),
                     &target.stream,
                     key.bucket,
                 )
                 .await
             {
-                Ok(valid_tasks) => {
+                Ok(maybe_valid_tasks) => {
                     match self.build_ready_request(
                         &target,
                         key.bucket,
                         &metrics,
-                        Some(&valid_tasks),
+                        maybe_valid_tasks.as_ref(),
                     ) {
                         Ok(Some(req)) => {
                             stage = PendingPayload::Ready(req);
@@ -735,18 +737,11 @@ where
                 };
             }
 
-            let entry_count = request.entries.len();
+            let entry_count = request.entries_len();
             match self.kernel.usage_append(&request).await {
-                Ok(append_outcome) => {
+                Ok(UsageAppendOutcome::Recorded(receipt)) => {
                     self.pending.remove(key);
-                    let outcome = match append_outcome {
-                        UsageAppendOutcome::Accepted => {
-                            StreamMeteringOutcome::Accepted { entry_count }
-                        }
-                        UsageAppendOutcome::DuplicateIdempotent => {
-                            StreamMeteringOutcome::DuplicateIdempotent { entry_count }
-                        }
-                    };
+                    let outcome = StreamMeteringOutcome::Accepted { entry_count };
                     span.set_attribute(KeyValue::new("workspace.outcome", outcome.as_str()));
                     span.end();
                     tracing::info!(
@@ -757,6 +752,9 @@ where
                         hour_utc = %hour_utc,
                         idempotency_key = %idempotency_key,
                         entry_count,
+                        chain = %receipt.chain,
+                        chain_seq = receipt.chain_seq,
+                        record_key = %receipt.key,
                         outcome = outcome.as_str(),
                         trace_id = %trace_id,
                         span_id = %span_id,

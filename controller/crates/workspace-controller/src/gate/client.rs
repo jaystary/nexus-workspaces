@@ -1,30 +1,50 @@
 //! Feature: WS8a
 //!
-//! Pull-request `Gate` (`kind: "code"`) kernel client boundary and real SPIFFE X.509 mTLS
-//! HTTP/JSON client (`SPEC.md` §§8.1–8.3, `K2`, `K6`, `K7`, `W35`).
+//! Pull-request `Gate` (`kind: "code"`) kernel client aligned to live `nexus_v2` `POST /v1/gate`
+//! (`openapi.json` pinned in `fixtures/kernel-contract/kernel-pin.json`), backed by the shared
+//! [`HttpKernelTransport`] (`SpiffeMtls` primary, opt-in `BearerHttp` pre-`N51a`) and Cell
+//! `KeyList` Ed25519 receipt verification (`SPEC.md` §§8.1–8.3; `K2`, `K6`, `K7`, `W35`).
 //!
-//! Built against the pinned `nexus_v2` PR `#143` baseline (`SPEC.md` §8.3):
-//! shortcut: swap HTTP client wire calls onto nexus_v2 K7 client crate once nexus_v2 #126/#137/#140 merge after PR #143
+//! Request `body` identifies ONLY the change (`repository`, `pull_request`, `base_sha`, `head_sha`)
+//! so `nexus_v2#140` (`N51d`) can read approvals, signatures, changed paths, and check statuses
+//! directly from Git without taking claims from the request.
+//!
+//! shortcut: drop optional interim `evidence` signed fact-block helpers once `nexus_v2#140`
+//! (`N51d`) merges the Git `Facts` port, and swap underlying transport framing to `nexus-client`
+//! once `WS-INT-4` lands.
 
 use core::fmt;
 use core::future::Future;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rustls::pki_types::ServerName;
+use k8s_openapi::jiff::Timestamp;
+use ring::digest;
+use ring::signature::{ED25519, Ed25519KeyPair, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 use workspace_model::error::ErrorClass;
 
-use crate::gate::mtls::{
-    Http1Error, MtlsError, ReloadingSpiffeClientConfig, build_http1_request, http1_roundtrip_tls,
+use crate::gate::mtls::{MtlsError, ReloadingSpiffeClientConfig};
+use crate::kernel_transport::{
+    BearerTokenSource, HttpKernelTransport, KernelErrorEnvelope, KernelTransport,
+    KernelTransportError, KernelWireRequest, MAX_CANONICAL_INT, MAX_KERNEL_RESPONSE_BYTES,
+    canonical_json_bytes, decode_lowercase_hex, encode_lowercase_hex, parse_kernel_error_envelope,
 };
-use crate::git::adapter::ParsedHttpUrl;
 
 /// Fixed change kind for declaration repository pull requests (`SPEC.md` §8.1).
 pub const GATE_KIND_CODE: &str = "code";
 
-/// Kernel Client API route for Gate evaluation (`SPEC.md` §§8.1, 8.3).
+/// Kernel Client API route segment for Gate evaluation (`POST /v1/gate`).
+pub const GATE_ROUTE_NAME: &str = "gate";
+
+/// Kernel Client API route path for Gate evaluation (`SPEC.md` §§8.1, 8.3).
 pub const GATE_ENDPOINT_PATH: &str = "/v1/gate";
+
+/// Domain separation prefix hashed before canonical JSON for `Kind::FactBlock` signatures
+/// (exact match to `nexus_v2` `kernel-shell::gate::block_digest`).
+pub const FACT_BLOCK_DOMAIN: &[u8] = b"nexus/fact-block/1\n";
 
 /// Default kernel Gate HTTP request timeout.
 pub const DEFAULT_KERNEL_GATE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -32,78 +52,710 @@ pub const DEFAULT_KERNEL_GATE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum permitted response body size from `POST /v1/gate` (256 KiB).
 pub const MAX_KERNEL_GATE_RESPONSE_BYTES: usize = 256 * 1024;
 
-/// Request payload submitted to kernel `POST /v1/gate` with `kind: "code"` (`SPEC.md` §§8.1–8.3).
+/// Maximum permitted number of keys in a Cell `KeyList` (matches `nexus_v2` `kernel-keys`).
+const MAX_CELL_KEYS: usize = 64;
+
+/// Maximum permitted length of a `chain`, `key`, `rule`, or `outcome` identifier on the wire.
+const MAX_WIRE_IDENT_LEN: usize = 256;
+
+/// Change identification payload carried inside `POST /v1/gate` `body` (`nexus_v2#140`).
+///
+/// Carries ONLY change-identification metadata — zero self-asserted approvals, check outcomes,
+/// or risk classes:
+/// - `repository`: exact `<owner>/<name>` slug (no URL scheme or `.git` suffix)
+/// - `pull_request`: integer `>= 1`
+/// - `base_sha`, `head_sha`: 40- or 64-character lowercase hex Git commit SHAs
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CodeGateRequest {
-    pub kind: String,
+#[serde(deny_unknown_fields)]
+pub struct CodeChangeBody {
     pub repository: String,
     pub pull_request: u64,
     pub base_sha: String,
     pub head_sha: String,
-    pub check_passed: bool,
-    pub detached_prune_ready: bool,
-    pub quiesce_ready: bool,
 }
 
-impl CodeGateRequest {
-    /// Builds a `kind: "code"` Gate request payload.
-    #[must_use]
-    pub fn new(
-        repository: impl Into<String>,
+impl CodeChangeBody {
+    /// Normalizes either an `<owner>/<name>` slug or a canonical `https://.../<owner>/<name>[.git]`
+    /// declaration repository URL into the exact `<owner>/<name>` format required by `nexus_v2#140`.
+    pub fn from_declaration_repo(
+        declaration_repo: &str,
         pull_request: u64,
         base_sha: impl Into<String>,
         head_sha: impl Into<String>,
-        check_passed: bool,
-        detached_prune_ready: bool,
-        quiesce_ready: bool,
-    ) -> Self {
-        Self {
-            kind: GATE_KIND_CODE.to_owned(),
-            repository: repository.into(),
+    ) -> Result<Self, KernelGateError> {
+        let repository = normalize_repository_slug(declaration_repo)?;
+        let body = Self {
+            repository,
             pull_request,
             base_sha: base_sha.into(),
             head_sha: head_sha.into(),
-            check_passed,
-            detached_prune_ready,
-            quiesce_ready,
+        };
+        body.validate()?;
+        Ok(body)
+    }
+
+    /// Validates exact `nexus_v2#140` change-identification invariants.
+    pub fn validate(&self) -> Result<(), KernelGateError> {
+        if !is_valid_repository_slug(&self.repository) {
+            return Err(KernelGateError::InvalidConfig {
+                field: "body.repository",
+                reason: "must have exact `<owner>/<name>` slug form without scheme or `.git` suffix",
+            });
+        }
+        if self.pull_request == 0 || self.pull_request > MAX_CANONICAL_INT {
+            return Err(KernelGateError::InvalidConfig {
+                field: "body.pull_request",
+                reason: "pull_request must be in 1..=2^53-1",
+            });
+        }
+        if !is_valid_commit_sha_hex(&self.base_sha) {
+            return Err(KernelGateError::InvalidConfig {
+                field: "body.base_sha",
+                reason: "base_sha must be 40 or 64 lowercase hexadecimal characters",
+            });
+        }
+        if !is_valid_commit_sha_hex(&self.head_sha) {
+            return Err(KernelGateError::InvalidConfig {
+                field: "body.head_sha",
+                reason: "head_sha must be 40 or 64 lowercase hexadecimal characters",
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Normalizes either an `<owner>/<name>` slug or a declaration repository URL into `<owner>/<name>`.
+pub fn normalize_repository_slug(raw: &str) -> Result<String, KernelGateError> {
+    if is_valid_repository_slug(raw) {
+        return Ok(raw.to_owned());
+    }
+    let (owner, name) = crate::git::adapter::parse_repo_owner_and_name(raw).map_err(|_| {
+        KernelGateError::InvalidConfig {
+            field: "body.repository",
+            reason: "must be `<owner>/<name>` or a valid `<owner>/<name>[.git]` repository URL",
+        }
+    })?;
+    let slug = format!("{owner}/{name}");
+    if !is_valid_repository_slug(&slug) {
+        return Err(KernelGateError::InvalidConfig {
+            field: "body.repository",
+            reason: "normalized repository slug is invalid",
+        });
+    }
+    Ok(slug)
+}
+
+/// Cryptographically signed interim `Kind::FactBlock` entry carried inside `POST /v1/gate`
+/// `evidence.<name>` prior to `nexus_v2#140` (`N51d`).
+///
+/// `sig` is the 128-character lowercase hex Ed25519 signature over
+/// `SHA256(b"nexus/fact-block/1\n" || canonical({"block": name, "factory": factory, "facts": facts, "key": key}))`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedFactBlock {
+    pub key: String,
+    pub facts: serde_json::Map<String, serde_json::Value>,
+    pub sig: String,
+}
+
+/// Request payload submitted to live `nexus_v2` `POST /v1/gate` with `kind: "code"`
+/// (`openapi.json` `Gate` = `Change` + `kind`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodeGateRequest {
+    pub kind: String,
+    pub factory: String,
+    pub stream: String,
+    pub task: String,
+    pub objects: Vec<String>,
+    pub body: CodeChangeBody,
+    pub time: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub evidence: BTreeMap<String, SignedFactBlock>,
+}
+
+impl CodeGateRequest {
+    /// Builds a `kind: "code"` Gate request payload whose `body` identifies ONLY the change
+    /// (`#140`), with empty `evidence` (omitted on the wire unless a signed fact block is attached).
+    #[must_use]
+    pub fn new(
+        factory: impl Into<String>,
+        stream: impl Into<String>,
+        task: impl Into<String>,
+        objects: Vec<String>,
+        body: CodeChangeBody,
+        time: u64,
+    ) -> Self {
+        Self {
+            kind: GATE_KIND_CODE.to_owned(),
+            factory: factory.into(),
+            stream: stream.into(),
+            task: task.into(),
+            objects,
+            body,
+            time,
+            evidence: BTreeMap::new(),
+        }
+    }
+
+    /// Attaches an interim Ed25519-signed fact block under `evidence.<block_name>` (pre-`#140`).
+    ///
+    /// shortcut: retire interim controller-signed evidence blocks once `nexus_v2#140` (`N51d`)
+    /// reads Git facts directly from `git.apiUrl`.
+    pub fn with_fact_block(
+        mut self,
+        block_name: impl Into<String>,
+        block: SignedFactBlock,
+    ) -> Result<Self, KernelGateError> {
+        let name = block_name.into();
+        validate_fact_block_entry(&name, &block)?;
+        self.evidence.insert(name, block);
+        Ok(self)
+    }
+
+    /// Signs `facts` with `signer` using `nexus/fact-block/1\n` domain separation and attaches the
+    /// resulting [`SignedFactBlock`] under `evidence.<block_name>` (pre-`#140`).
+    pub fn with_signed_fact_block(
+        self,
+        block_name: &str,
+        key_id: &str,
+        facts: serde_json::Map<String, serde_json::Value>,
+        signer: &Ed25519KeyPair,
+    ) -> Result<Self, KernelGateError> {
+        let block = sign_fact_block(block_name, &self.factory, key_id, facts, signer)?;
+        self.with_fact_block(block_name, block)
+    }
+
+    /// Validates all live `nexus_v2` `POST /v1/gate` wire constraints before sending.
+    pub fn validate(&self) -> Result<(), KernelGateError> {
+        if self.kind != GATE_KIND_CODE {
+            return Err(KernelGateError::InvalidConfig {
+                field: "kind",
+                reason: "PR Gate requests must use kind `code`",
+            });
+        }
+        if !is_valid_segment(&self.factory) {
+            return Err(KernelGateError::InvalidConfig {
+                field: "factory",
+                reason: "must be a non-empty single path segment without `/`, `.`, or `..`",
+            });
+        }
+        if !is_valid_segment(&self.stream) {
+            return Err(KernelGateError::InvalidConfig {
+                field: "stream",
+                reason: "must be a non-empty single path segment without `/`, `.`, or `..`",
+            });
+        }
+        if self.task.is_empty()
+            || self.task.len() > MAX_WIRE_IDENT_LEN
+            || self.task.bytes().any(|b| b.is_ascii_control())
+        {
+            return Err(KernelGateError::InvalidConfig {
+                field: "task",
+                reason: "must be non-empty without ASCII control characters",
+            });
+        }
+        if self.time > MAX_CANONICAL_INT {
+            return Err(KernelGateError::InvalidConfig {
+                field: "time",
+                reason: "millisecond timestamp exceeds RFC 8785 safe integer bound (2^53 - 1)",
+            });
+        }
+        self.body.validate()?;
+        for obj in &self.objects {
+            if obj.is_empty() || obj.bytes().any(|b| b.is_ascii_control()) {
+                return Err(KernelGateError::InvalidConfig {
+                    field: "objects",
+                    reason: "object path must be non-empty without control characters",
+                });
+            }
+        }
+        for (block_name, block) in &self.evidence {
+            validate_fact_block_entry(block_name, block)?;
+        }
+        Ok(())
+    }
+}
+
+/// Computes the exact 32-byte `block_digest` signed by Ed25519 for a `nexus_v2` `Kind::FactBlock`
+/// (`kernel-shell/src/gate.rs:86-94`):
+/// `SHA256(b"nexus/fact-block/1\n" || canonical({"block": block, "factory": factory, "facts": facts, "key": key}))`.
+pub fn compute_fact_block_digest(
+    block: &str,
+    factory: &str,
+    key: &str,
+    facts: &serde_json::Map<String, serde_json::Value>,
+) -> Result<[u8; 32], KernelGateError> {
+    if block.is_empty() || block.contains('.') || block.bytes().any(|b| b.is_ascii_control()) {
+        return Err(KernelGateError::InvalidConfig {
+            field: "evidence.block",
+            reason: "fact block name must be a non-empty single segment without `.`",
+        });
+    }
+    if !is_valid_segment(factory) {
+        return Err(KernelGateError::InvalidConfig {
+            field: "factory",
+            reason: "must be a non-empty single segment",
+        });
+    }
+    if key.is_empty() || key.bytes().any(|b| b.is_ascii_control()) {
+        return Err(KernelGateError::InvalidConfig {
+            field: "evidence.key",
+            reason: "fact block key id must be non-empty",
+        });
+    }
+
+    let mut signed_obj = serde_json::Map::with_capacity(4);
+    signed_obj.insert(
+        "block".to_owned(),
+        serde_json::Value::String(block.to_owned()),
+    );
+    signed_obj.insert(
+        "factory".to_owned(),
+        serde_json::Value::String(factory.to_owned()),
+    );
+    signed_obj.insert("facts".to_owned(), serde_json::Value::Object(facts.clone()));
+    signed_obj.insert("key".to_owned(), serde_json::Value::String(key.to_owned()));
+
+    let canonical = canonical_json_bytes(&serde_json::Value::Object(signed_obj)).map_err(|_| {
+        KernelGateError::InvalidConfig {
+            field: "evidence.facts",
+            reason: "facts contain non-canonical JSON values (floats or out-of-range integers)",
+        }
+    })?;
+
+    let mut ctx = digest::Context::new(&digest::SHA256);
+    ctx.update(FACT_BLOCK_DOMAIN);
+    ctx.update(&canonical);
+    let finished = ctx.finish();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(finished.as_ref());
+    Ok(out)
+}
+
+/// Signs a `Kind::FactBlock` over its raw 32-byte `block_digest` using Ed25519 and encodes `sig`
+/// as 128 lowercase hexadecimal characters (matching `nexus_v2` `kernel-keys`).
+pub fn sign_fact_block(
+    block: &str,
+    factory: &str,
+    key_id: &str,
+    facts: serde_json::Map<String, serde_json::Value>,
+    signer: &Ed25519KeyPair,
+) -> Result<SignedFactBlock, KernelGateError> {
+    let digest_bytes = compute_fact_block_digest(block, factory, key_id, &facts)?;
+    let sig = signer.sign(&digest_bytes);
+    Ok(SignedFactBlock {
+        key: key_id.to_owned(),
+        facts,
+        sig: encode_lowercase_hex(sig.as_ref()),
+    })
+}
+
+/// Verifies a [`SignedFactBlock`] signature against a 32-byte Ed25519 public key.
+pub fn verify_fact_block_signature(
+    block: &str,
+    factory: &str,
+    fact_block: &SignedFactBlock,
+    public_key: &[u8; 32],
+) -> Result<(), KernelGateError> {
+    validate_fact_block_entry(block, fact_block)?;
+    let digest_bytes =
+        compute_fact_block_digest(block, factory, &fact_block.key, &fact_block.facts)?;
+    let sig_bytes = decode_lowercase_hex(&fact_block.sig)
+        .filter(|b| b.len() == 64)
+        .ok_or(KernelGateError::SignatureInvalid {
+            reason: "fact block signature must be 128 lowercase hex characters",
+        })?;
+    UnparsedPublicKey::new(&ED25519, public_key)
+        .verify(&digest_bytes, &sig_bytes)
+        .map_err(|_| KernelGateError::SignatureInvalid {
+            reason: "Ed25519 fact block signature verification failed",
+        })
+}
+
+/// Single CEL rule outcome returned in live `nexus_v2` `POST /v1/gate` `results[]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GateRuleResult {
+    pub rule: String,
+    pub outcome: String,
+    #[serde(default)]
+    pub message: String,
+}
+
+/// Live `nexus_v2` `POST /v1/gate` `200` judgement response (`openapi.json` `Judged`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeGateResponse {
+    pub open: bool,
+    pub class: u8,
+    pub results: Vec<GateRuleResult>,
+    pub chain: String,
+    pub chain_seq: u64,
+    pub key: String,
+    pub digest: String,
+    pub sig: String,
+}
+
+impl CodeGateResponse {
+    /// Validates every mandatory `Judged` field so malformed, truncated, or out-of-range JSON
+    /// fails closed (`class` allows `0..=3` per `openapi.json` and `kernel-core/src/gate.rs`).
+    pub fn validate(&self) -> Result<(), KernelGateError> {
+        if self.class > 3 {
+            return Err(KernelGateError::MalformedResponse {
+                reason: "response `class` must be within 0..=3",
+            });
+        }
+        if self.chain.trim().is_empty()
+            || self.chain.len() > MAX_WIRE_IDENT_LEN
+            || self.chain.bytes().any(|b| b.is_ascii_control())
+        {
+            return Err(KernelGateError::MalformedResponse {
+                reason: "response `chain` is empty or invalid",
+            });
+        }
+        if self.chain_seq == 0 || self.chain_seq > MAX_CANONICAL_INT {
+            return Err(KernelGateError::MalformedResponse {
+                reason: "response `chain_seq` must be in 1..=2^53-1",
+            });
+        }
+        if self.key.trim().is_empty()
+            || self.key.len() > MAX_WIRE_IDENT_LEN
+            || self.key.bytes().any(|b| b.is_ascii_control())
+        {
+            return Err(KernelGateError::MalformedResponse {
+                reason: "response `key` is empty or invalid",
+            });
+        }
+        let _ = self.digest_bytes()?;
+        let _ = self.sig_bytes()?;
+        for item in &self.results {
+            if item.rule.trim().is_empty()
+                || item.rule.len() > MAX_WIRE_IDENT_LEN
+                || item.rule.bytes().any(|b| b.is_ascii_control())
+            {
+                return Err(KernelGateError::MalformedResponse {
+                    reason: "response `results[].rule` is empty or invalid",
+                });
+            }
+            if item.outcome.trim().is_empty()
+                || item.outcome.len() > MAX_WIRE_IDENT_LEN
+                || item.outcome.bytes().any(|b| b.is_ascii_control())
+            {
+                return Err(KernelGateError::MalformedResponse {
+                    reason: "response `results[].outcome` is empty or invalid",
+                });
+            }
+            if item.message.bytes().any(|b| b.is_ascii_control()) {
+                return Err(KernelGateError::MalformedResponse {
+                    reason: "response `results[].message` contains control characters",
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Decodes the raw 32-byte record digest from `sha256:<64-lowercase-hex>`.
+    pub fn digest_bytes(&self) -> Result<[u8; 32], KernelGateError> {
+        let Some(hex_part) = self.digest.strip_prefix("sha256:") else {
+            return Err(KernelGateError::MalformedResponse {
+                reason: "response `digest` must start with `sha256:`",
+            });
+        };
+        let bytes = decode_lowercase_hex(hex_part).ok_or(KernelGateError::MalformedResponse {
+            reason: "response `digest` must be 64 lowercase hex characters",
+        })?;
+        <[u8; 32]>::try_from(bytes).map_err(|_| KernelGateError::MalformedResponse {
+            reason: "response `digest` must decode to exactly 32 bytes",
+        })
+    }
+
+    /// Decodes the raw 64-byte Ed25519 signature from `sig` (128 lowercase hex characters).
+    pub fn sig_bytes(&self) -> Result<[u8; 64], KernelGateError> {
+        let bytes = decode_lowercase_hex(&self.sig).ok_or(KernelGateError::MalformedResponse {
+            reason: "response `sig` must be 128 lowercase hex characters",
+        })?;
+        <[u8; 64]>::try_from(bytes).map_err(|_| KernelGateError::MalformedResponse {
+            reason: "response `sig` must decode to exactly 64 bytes",
+        })
+    }
+
+    /// Verifies `sig` over the raw 32 bytes of `digest` against a Cell [`CellKeyList`] key
+    /// authorized for [`CellKeyKind::Gate`] at `at_ms` (Unix epoch milliseconds).
+    pub fn verify_signature(
+        &self,
+        key_list: &CellKeyList,
+        at_ms: u64,
+    ) -> Result<String, KernelGateError> {
+        let digest_raw = self.digest_bytes()?;
+        let sig_raw = self.sig_bytes()?;
+        key_list
+            .verify(CellKeyKind::Gate, None, &digest_raw, &sig_raw, at_ms)
+            .map(str::to_owned)
+            .map_err(|reason| KernelGateError::SignatureInvalid { reason })
+    }
+
+    /// Stable receipt identifier (`key` on the evidence chain, e.g. `sha256:...`).
+    #[must_use]
+    pub fn decision_id(&self) -> &str {
+        &self.key
+    }
+
+    /// Computed Risk Class (`0..=3`, `D21`).
+    #[must_use]
+    pub const fn risk_class(&self) -> u8 {
+        self.class
+    }
+
+    /// Concise deterministic summary reason derived from `results[]` for commit statuses and logs.
+    #[must_use]
+    pub fn reason_code(&self) -> &str {
+        if let Some(violated) = self.results.iter().find(|r| r.outcome == "verletzt") {
+            if !violated.message.trim().is_empty() {
+                return violated.message.as_str();
+            }
+            return violated.rule.as_str();
+        }
+        if self.open { "open" } else { "gate_closed" }
+    }
+}
+
+/// Authorized key usage kinds matching `nexus_v2` `kernel-keys::Kind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CellKeyKind {
+    Gate,
+    FactBlock,
+    Checkpoint,
+    Report,
+    Statement,
+}
+
+impl CellKeyKind {
+    /// Parses the canonical lowercase kind name from `nexus_v2` `KeyList`.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "gate" => Some(Self::Gate),
+            "fact-block" => Some(Self::FactBlock),
+            "checkpoint" => Some(Self::Checkpoint),
+            "report" => Some(Self::Report),
+            "statement" => Some(Self::Statement),
+            _ => None,
         }
     }
 }
 
-/// Decision response returned by kernel `POST /v1/gate` (`SPEC.md` §§8.1–8.3).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CodeGateResponse {
-    pub open: bool,
-    pub decision_id: String,
-    pub reason_code: String,
-    pub risk_class: u8,
+/// One validated Ed25519 public key entry from a `nexus_v2` Cell `KeyList`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CellKeyEntry {
+    pub id: String,
+    pub public: [u8; 32],
+    pub kinds: BTreeSet<CellKeyKind>,
+    /// Inclusive validity start in Unix epoch milliseconds.
+    pub from_ms: i64,
+    /// Optional exclusive validity end in Unix epoch milliseconds.
+    pub until_ms: Option<i64>,
 }
 
-impl CodeGateResponse {
-    /// Validates mandatory response fields so malformed or empty JSON fails closed.
-    pub fn validate(&self) -> Result<(), KernelGateError> {
-        if self.decision_id.trim().is_empty()
-            || self.decision_id.len() > 128
-            || self.decision_id.bytes().any(|b| b.is_ascii_control())
-        {
-            return Err(KernelGateError::MalformedResponse {
-                reason: "response `decision_id` is empty or invalid",
+impl CellKeyEntry {
+    /// Returns `true` iff this key is authorized for `kind`.
+    #[must_use]
+    pub fn signs(&self, kind: CellKeyKind) -> bool {
+        self.kinds.contains(&kind)
+    }
+
+    /// Returns `true` iff this key is valid at `at_ms` (`from <= at < until`).
+    #[must_use]
+    pub fn counts_at(&self, at_ms: u64) -> bool {
+        i64::try_from(at_ms)
+            .is_ok_and(|at| self.from_ms <= at && self.until_ms.is_none_or(|until| at < until))
+    }
+
+    /// Verifies an Ed25519 signature over `message` under this public key.
+    #[must_use]
+    pub fn verifies(&self, message: &[u8], sig: &[u8]) -> bool {
+        sig.len() == 64
+            && UnparsedPublicKey::new(&ED25519, &self.public)
+                .verify(message, sig)
+                .is_ok()
+    }
+}
+
+/// Validated Cell Ed25519 key list matching `nexus_v2` `kernel-keys::KeyList` (`N19a`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CellKeyList {
+    keys: Vec<CellKeyEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCellKeyList {
+    keys: Vec<RawCellKeyEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCellKeyEntry {
+    id: String,
+    scheme: String,
+    public: String,
+    kinds: Vec<String>,
+    from: String,
+    #[serde(default)]
+    until: Option<String>,
+}
+
+impl CellKeyList {
+    /// Parses and validates a `nexus_v2` Cell `KeyList` JSON document (`{"keys":[...]}`).
+    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, KernelGateError> {
+        let raw: RawCellKeyList =
+            serde_json::from_slice(bytes).map_err(|_| KernelGateError::InvalidConfig {
+                field: "cellKeyList",
+                reason: "must be valid nexus_v2 KeyList JSON",
+            })?;
+        if raw.keys.is_empty() || raw.keys.len() > MAX_CELL_KEYS {
+            return Err(KernelGateError::InvalidConfig {
+                field: "cellKeyList",
+                reason: "KeyList must contain between 1 and 64 keys",
             });
         }
-        if self.reason_code.trim().is_empty()
-            || self.reason_code.len() > 128
-            || self.reason_code.bytes().any(|b| b.is_ascii_control())
-        {
-            return Err(KernelGateError::MalformedResponse {
-                reason: "response `reason_code` is empty or invalid",
+
+        let mut seen_ids = BTreeSet::new();
+        let mut keys = Vec::with_capacity(raw.keys.len());
+        for entry in raw.keys {
+            if entry.id.trim().is_empty()
+                || entry.id.bytes().any(|b| b.is_ascii_control())
+                || !seen_ids.insert(entry.id.clone())
+            {
+                return Err(KernelGateError::InvalidConfig {
+                    field: "cellKeyList.id",
+                    reason: "key id must be non-empty and unique",
+                });
+            }
+            if entry.scheme != "ed25519" {
+                return Err(KernelGateError::InvalidConfig {
+                    field: "cellKeyList.scheme",
+                    reason: "only `ed25519` keys are permitted",
+                });
+            }
+            let pub_vec =
+                decode_lowercase_hex(&entry.public).ok_or(KernelGateError::InvalidConfig {
+                    field: "cellKeyList.public",
+                    reason: "public key must be 64 lowercase hex characters",
+                })?;
+            let public =
+                <[u8; 32]>::try_from(pub_vec).map_err(|_| KernelGateError::InvalidConfig {
+                    field: "cellKeyList.public",
+                    reason: "public key must be exactly 32 bytes",
+                })?;
+            if public.iter().all(|&b| b == 0) {
+                return Err(KernelGateError::InvalidConfig {
+                    field: "cellKeyList.public",
+                    reason: "all-zero weak Ed25519 public key is forbidden",
+                });
+            }
+            if entry.kinds.is_empty() {
+                return Err(KernelGateError::InvalidConfig {
+                    field: "cellKeyList.kinds",
+                    reason: "each key must declare at least one kind",
+                });
+            }
+            let mut kinds = BTreeSet::new();
+            for raw_kind in &entry.kinds {
+                let kind =
+                    CellKeyKind::from_name(raw_kind).ok_or(KernelGateError::InvalidConfig {
+                        field: "cellKeyList.kinds",
+                        reason: "unknown key kind",
+                    })?;
+                if !kinds.insert(kind) {
+                    return Err(KernelGateError::InvalidConfig {
+                        field: "cellKeyList.kinds",
+                        reason: "duplicate key kind",
+                    });
+                }
+            }
+            let from_ms = parse_utc_rfc3339_ms(&entry.from, "cellKeyList.from")?;
+            let until_ms = match entry.until.as_deref() {
+                Some(raw_until) => {
+                    let ms = parse_utc_rfc3339_ms(raw_until, "cellKeyList.until")?;
+                    if ms <= from_ms {
+                        return Err(KernelGateError::InvalidConfig {
+                            field: "cellKeyList.until",
+                            reason: "`until` must be strictly later than `from`",
+                        });
+                    }
+                    Some(ms)
+                }
+                None => None,
+            };
+            keys.push(CellKeyEntry {
+                id: entry.id,
+                public,
+                kinds,
+                from_ms,
+                until_ms,
             });
         }
-        if !(1..=3).contains(&self.risk_class) {
-            return Err(KernelGateError::MalformedResponse {
-                reason: "response `risk_class` must be 1, 2, or 3",
+        Ok(Self { keys })
+    }
+
+    /// Builds a single-key [`CellKeyList`] valid across `[0, +inf)` (convenient for tests).
+    pub fn from_entries(keys: Vec<CellKeyEntry>) -> Result<Self, KernelGateError> {
+        if keys.is_empty() || keys.len() > MAX_CELL_KEYS {
+            return Err(KernelGateError::InvalidConfig {
+                field: "cellKeyList",
+                reason: "KeyList must contain between 1 and 64 keys",
             });
         }
-        Ok(())
+        Ok(Self { keys })
+    }
+
+    /// Verifies `sig` over `message` under a key permitted for `kind` at `at_ms`.
+    ///
+    /// When `key_id` is `Some(id)`, verifies strictly under that named key; when `None`, searches
+    /// all keys permitted for `kind` and valid at `at_ms` (matching `kernel-keys::KeyList::verify`).
+    pub fn verify(
+        &self,
+        kind: CellKeyKind,
+        key_id: Option<&str>,
+        message: &[u8],
+        sig: &[u8],
+        at_ms: u64,
+    ) -> Result<&str, &'static str> {
+        if let Some(id) = key_id {
+            let key = self.keys.iter().find(|k| k.id == id).ok_or("key-unknown")?;
+            if !key.signs(kind) {
+                return Err("key-kind");
+            }
+            if !key.counts_at(at_ms) {
+                return Err("key-time");
+            }
+            if !key.verifies(message, sig) {
+                return Err("signature-invalid");
+            }
+            return Ok(key.id.as_str());
+        }
+
+        let mut saw_kind = false;
+        let mut saw_time = false;
+        for key in &self.keys {
+            if !key.signs(kind) {
+                continue;
+            }
+            saw_kind = true;
+            if !key.counts_at(at_ms) {
+                continue;
+            }
+            saw_time = true;
+            if key.verifies(message, sig) {
+                return Ok(key.id.as_str());
+            }
+        }
+        if !saw_kind {
+            Err("key-kind")
+        } else if !saw_time {
+            Err("key-time")
+        } else {
+            Err("signature-invalid")
+        }
     }
 }
 
@@ -116,11 +768,24 @@ pub enum KernelGateError {
         field: &'static str,
         reason: &'static str,
     },
+    AuthModeConflict,
     Mtls(MtlsError),
     Transport {
         detail: &'static str,
     },
     Timeout,
+    /// `401` / `403` structured refusal returned by `kernel-node` (`{"refused":"..."}`).
+    Refused {
+        status_code: u16,
+        refused: String,
+    },
+    /// `400` / `408` / `413` / `503` structured error returned by `kernel-node` (`{"code","class"}`).
+    KernelFailure {
+        status_code: u16,
+        code: String,
+        class: String,
+    },
+    /// Non-200 response whose body did not match `Refusal` or `Failure`.
     HttpStatus {
         status_code: u16,
     },
@@ -128,6 +793,10 @@ pub enum KernelGateError {
         limit_bytes: usize,
     },
     MalformedResponse {
+        reason: &'static str,
+    },
+    /// Receipt Ed25519 signature failed verification against the configured Cell `KeyList`.
+    SignatureInvalid {
         reason: &'static str,
     },
 }
@@ -138,23 +807,39 @@ impl KernelGateError {
     pub const fn code(&self) -> &'static str {
         match self {
             Self::InvalidConfig { .. } => "kernel-gate-invalid-config",
+            Self::AuthModeConflict => "kernel-gate-auth-conflict",
             Self::Mtls(err) => err.code(),
             Self::Transport { .. } => "kernel-gate-transport",
             Self::Timeout => "kernel-gate-timeout",
+            Self::Refused { .. } => "kernel-gate-refused",
+            Self::KernelFailure { .. } => "kernel-gate-failure",
             Self::HttpStatus { .. } => "kernel-gate-http-status",
             Self::ResponseTooLarge { .. } => "kernel-gate-response-too-large",
             Self::MalformedResponse { .. } => "kernel-gate-malformed-response",
+            Self::SignatureInvalid { .. } => "kernel-gate-signature-invalid",
         }
     }
 
     /// Error class separating static config/4xx rejections from retryable kernel outages.
     #[must_use]
-    pub const fn class(&self) -> ErrorClass {
+    pub fn class(&self) -> ErrorClass {
         match self {
-            Self::InvalidConfig { .. } => ErrorClass::Invalid,
+            Self::InvalidConfig { .. }
+            | Self::AuthModeConflict
+            | Self::Refused { .. }
+            | Self::SignatureInvalid { .. } => ErrorClass::Invalid,
+            Self::KernelFailure {
+                status_code, class, ..
+            } => {
+                if class == "invalid" || matches!(status_code, 400 | 413 | 422) {
+                    ErrorClass::Invalid
+                } else {
+                    ErrorClass::Unavailable
+                }
+            }
             Self::Mtls(err) => err.class(),
             Self::HttpStatus {
-                status_code: 400 | 401 | 403 | 422,
+                status_code: 400 | 401 | 403 | 413 | 422,
             } => ErrorClass::Invalid,
             Self::Transport { .. }
             | Self::Timeout
@@ -171,17 +856,70 @@ impl From<MtlsError> for KernelGateError {
     }
 }
 
+impl From<KernelTransportError> for KernelGateError {
+    fn from(err: KernelTransportError) -> Self {
+        match err {
+            KernelTransportError::InvalidConfig { field, reason } => {
+                Self::InvalidConfig { field, reason }
+            }
+            KernelTransportError::AuthModeConflict => Self::AuthModeConflict,
+            KernelTransportError::RequestTooLarge { .. } => Self::InvalidConfig {
+                field: "requestBody",
+                reason: "POST /v1/gate request body exceeds 1 MiB kernel BODY_MAX",
+            },
+            KernelTransportError::Mtls(e) => Self::Mtls(e),
+            KernelTransportError::BearerTokenUnavailable { reason } => {
+                Self::Transport { detail: reason }
+            }
+            KernelTransportError::ConnectFailed => Self::Transport {
+                detail: "connection to kernel API failed",
+            },
+            KernelTransportError::TlsHandshakeFailed => Self::Transport {
+                detail: "TLS / SPIFFE mTLS handshake rejected",
+            },
+            KernelTransportError::Timeout => Self::Timeout,
+            KernelTransportError::Io => Self::Transport {
+                detail: "kernel transport I/O error",
+            },
+            KernelTransportError::ResponseTooLarge { limit_bytes } => {
+                Self::ResponseTooLarge { limit_bytes }
+            }
+            KernelTransportError::MalformedResponse { reason } => {
+                Self::MalformedResponse { reason }
+            }
+        }
+    }
+}
+
 impl fmt::Display for KernelGateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidConfig { field, reason } => {
                 write!(f, "invalid kernel Gate client config `{field}`: {reason}")
             }
+            Self::AuthModeConflict => {
+                f.write_str("kernel Gate transport cannot combine SPIFFE mTLS and Bearer token")
+            }
             Self::Mtls(err) => err.fmt(f),
             Self::Transport { detail } => {
-                write!(f, "kernel Gate SPIFFE mTLS transport failed: {detail}")
+                write!(f, "kernel Gate transport failed: {detail}")
             }
             Self::Timeout => f.write_str("kernel Gate request timed out"),
+            Self::Refused {
+                status_code,
+                refused,
+            } => write!(
+                f,
+                "kernel Gate refused call (HTTP {status_code}: `{refused}`)"
+            ),
+            Self::KernelFailure {
+                status_code,
+                code,
+                class,
+            } => write!(
+                f,
+                "kernel Gate returned HTTP {status_code} ({class}: `{code}`)"
+            ),
             Self::HttpStatus { status_code } => {
                 write!(f, "kernel Gate endpoint returned HTTP {status_code}")
             }
@@ -194,6 +932,9 @@ impl fmt::Display for KernelGateError {
             Self::MalformedResponse { reason } => {
                 write!(f, "malformed kernel Gate response: {reason}")
             }
+            Self::SignatureInvalid { reason } => {
+                write!(f, "kernel Gate receipt signature invalid: {reason}")
+            }
         }
     }
 }
@@ -202,118 +943,132 @@ impl core::error::Error for KernelGateError {}
 
 /// Read-only kernel pull-request Gate client boundary (`SPEC.md` §§8.1–8.3, `K2`, `K6`, `K7`).
 pub trait KernelGateClient: Send + Sync {
-    /// Submits a `Gate` (`kind: "code"`) evaluation request over SPIFFE X.509 mTLS.
+    /// Submits a `Gate` (`kind: "code"`) evaluation request to `POST /v1/gate`.
     fn evaluate_code_gate(
         &self,
         request: &CodeGateRequest,
     ) -> impl Future<Output = Result<CodeGateResponse, KernelGateError>> + Send;
 }
 
-/// Real file-reloading SPIFFE X.509 mTLS HTTP/JSON [`KernelGateClient`] calling `POST /v1/gate`
-/// (`SPEC.md` §§8.1–8.3, `K2`, `W41`).
-///
-/// Always enforces `https://` and mutual SPIFFE X.509-SVID authentication with zero OIDC/Keycloak
-/// dependency (`K2`: mTLS SVID only, never mixed with an OIDC Authorization header).
-///
-/// shortcut: swap HTTP client wire calls onto nexus_v2 K7 client crate once nexus_v2 #126/#137/#140 merge after PR #143
+/// Real [`KernelGateClient`] calling live `nexus_v2` `POST /v1/gate` over the shared
+/// [`HttpKernelTransport`] (`SpiffeMtls` primary; opt-in `BearerHttp` pre-`N51a`), with optional
+/// Ed25519 receipt signature verification against a Cell [`CellKeyList`].
 #[derive(Clone)]
-pub struct MtlsHttpKernelGateClient {
-    base_url: ParsedHttpUrl,
-    server_name: ServerName<'static>,
-    mtls: Arc<ReloadingSpiffeClientConfig>,
-    timeout: Duration,
+pub struct HttpKernelGateClient {
+    transport: HttpKernelTransport,
+    key_list: Option<Arc<CellKeyList>>,
 }
 
-impl MtlsHttpKernelGateClient {
-    /// Constructs a validated SPIFFE mTLS [`MtlsHttpKernelGateClient`].
+/// Backward-compatible alias preserving the `WS8a` SPIFFE mTLS client name.
+pub type MtlsHttpKernelGateClient = HttpKernelGateClient;
+
+impl HttpKernelGateClient {
+    /// Constructs a primary production SPIFFE X.509-SVID mTLS [`HttpKernelGateClient`].
     ///
     /// Strictly requires `https://` for `kernel_base_url` (plain `http://` is never permitted,
-    /// even on loopback, because `K2` requires SPIFFE X.509 mTLS).
+    /// even on loopback, in `SpiffeMtls` mode).
     pub fn new(
         kernel_base_url: &str,
         mtls: Arc<ReloadingSpiffeClientConfig>,
         timeout: Duration,
     ) -> Result<Self, KernelGateError> {
-        if timeout.is_zero() {
-            return Err(KernelGateError::InvalidConfig {
-                field: "kernelGateTimeout",
-                reason: "must be greater than zero",
-            });
-        }
-        let base_url =
-            ParsedHttpUrl::parse(kernel_base_url, "kernelBaseUrl", false).map_err(|_| {
-                KernelGateError::InvalidConfig {
-                    field: "kernelBaseUrl",
-                    reason: "must be a valid https:// URL without embedded credentials",
-                }
-            })?;
-        let server_name = ServerName::try_from(base_url.host.clone()).map_err(|_| {
-            KernelGateError::InvalidConfig {
-                field: "kernelBaseUrl",
-                reason: "host is not a valid TLS ServerName",
-            }
-        })?;
+        Self::new_spiffe_mtls(kernel_base_url, mtls, timeout)
+    }
+
+    /// Constructs a primary production SPIFFE X.509-SVID mTLS [`HttpKernelGateClient`].
+    pub fn new_spiffe_mtls(
+        kernel_base_url: &str,
+        mtls: Arc<ReloadingSpiffeClientConfig>,
+        timeout: Duration,
+    ) -> Result<Self, KernelGateError> {
+        let transport = HttpKernelTransport::spiffe_mtls(kernel_base_url, mtls, timeout)?
+            .with_max_response_bytes(MAX_KERNEL_GATE_RESPONSE_BYTES)?;
         Ok(Self {
-            base_url,
-            server_name,
-            mtls,
-            timeout,
+            transport,
+            key_list: None,
         })
     }
 
-    /// Borrows the underlying file-reloading SPIFFE mTLS provider.
+    /// Constructs an explicit opt-in pre-`N51a` / live-verification [`HttpKernelGateClient`]
+    /// sending `Authorization: Bearer <jwt>` with zero TLS client certificate.
+    pub fn new_bearer_http(
+        kernel_base_url: &str,
+        token_source: BearerTokenSource,
+        ca_bundle_path: Option<&Path>,
+        timeout: Duration,
+    ) -> Result<Self, KernelGateError> {
+        let transport = HttpKernelTransport::bearer_http(
+            kernel_base_url,
+            token_source,
+            ca_bundle_path,
+            timeout,
+        )?
+        .with_max_response_bytes(MAX_KERNEL_GATE_RESPONSE_BYTES)?;
+        Ok(Self {
+            transport,
+            key_list: None,
+        })
+    }
+
+    /// Wraps an already-constructed shared [`HttpKernelTransport`].
+    pub fn from_transport(transport: HttpKernelTransport) -> Result<Self, KernelGateError> {
+        let bounded = transport.with_max_response_bytes(
+            MAX_KERNEL_GATE_RESPONSE_BYTES.min(MAX_KERNEL_RESPONSE_BYTES),
+        )?;
+        Ok(Self {
+            transport: bounded,
+            key_list: None,
+        })
+    }
+
+    /// Attaches a Cell [`CellKeyList`] so every `200` Gate response has its Ed25519 `sig`
+    /// verified strictly over the raw 32 bytes of `digest` at `request.time`.
     #[must_use]
-    pub fn mtls(&self) -> &ReloadingSpiffeClientConfig {
-        self.mtls.as_ref()
+    pub fn with_key_list(mut self, key_list: Arc<CellKeyList>) -> Self {
+        self.key_list = Some(key_list);
+        self
+    }
+
+    /// Borrows the underlying file-reloading SPIFFE mTLS provider when operating in `SpiffeMtls`
+    /// mode.
+    #[must_use]
+    pub fn mtls(&self) -> Option<&ReloadingSpiffeClientConfig> {
+        self.transport.spiffe_mtls_loader()
     }
 }
 
-impl KernelGateClient for MtlsHttpKernelGateClient {
+impl KernelGateClient for HttpKernelGateClient {
     async fn evaluate_code_gate(
         &self,
         request: &CodeGateRequest,
     ) -> Result<CodeGateResponse, KernelGateError> {
-        // shortcut: swap HTTP client wire calls onto nexus_v2 K7 client crate once nexus_v2 #126/#137/#140 merge after PR #143
-        if request.kind != GATE_KIND_CODE {
-            return Err(KernelGateError::InvalidConfig {
-                field: "kind",
-                reason: "PR Gate requests must use kind `code`",
-            });
-        }
+        request.validate()?;
 
-        let tls_config = self.mtls.client_config()?;
         let body = serde_json::to_vec(request).map_err(|_| KernelGateError::MalformedResponse {
             reason: "failed to serialize CodeGateRequest JSON",
         })?;
+        let wire_req = KernelWireRequest::new(GATE_ROUTE_NAME, body)?;
+        let response = self.transport.post_v1(wire_req).await?;
 
-        let path = format!("{}{GATE_ENDPOINT_PATH}", self.base_url.base_path);
-        let host_header = self.base_url.host_header();
-        // K2: authenticate strictly by SPIFFE X.509-SVID over mTLS — NEVER attach an OIDC
-        // Authorization header on the dual-auth kernel Client API listener.
-        let headers = [
-            ("Content-Type", "application/json"),
-            ("Accept", "application/json"),
-            ("User-Agent", "workspace-controller/ws8a"),
-        ];
-        let raw_request = build_http1_request("POST", &path, &host_header, &headers, Some(&body))
-            .map_err(map_kernel_http_err)?;
-        let connect_addr = self.base_url.connect_addr();
-
-        let response = http1_roundtrip_tls(
-            &connect_addr,
-            tls_config,
-            self.server_name.clone(),
-            &raw_request,
-            self.timeout,
-            MAX_KERNEL_GATE_RESPONSE_BYTES,
-        )
-        .await
-        .map_err(map_kernel_http_err)?;
-
-        if response.status_code != 200 {
-            return Err(KernelGateError::HttpStatus {
-                status_code: response.status_code,
-            });
+        if response.status != 200 {
+            return Err(
+                match parse_kernel_error_envelope(response.status, &response.body) {
+                    KernelErrorEnvelope::Refused { refused } => KernelGateError::Refused {
+                        status_code: response.status,
+                        refused,
+                    },
+                    KernelErrorEnvelope::Failure { code, class } => {
+                        KernelGateError::KernelFailure {
+                            status_code: response.status,
+                            code,
+                            class,
+                        }
+                    }
+                    KernelErrorEnvelope::Opaque { status, .. } => KernelGateError::HttpStatus {
+                        status_code: status,
+                    },
+                },
+            );
         }
 
         let parsed: CodeGateResponse = serde_json::from_slice(&response.body).map_err(|_| {
@@ -322,56 +1077,183 @@ impl KernelGateClient for MtlsHttpKernelGateClient {
             }
         })?;
         parsed.validate()?;
+
+        if let Some(ref key_list) = self.key_list {
+            let _ = parsed.verify_signature(key_list, request.time)?;
+        }
+
         Ok(parsed)
     }
 }
 
-fn map_kernel_http_err(err: Http1Error) -> KernelGateError {
-    match err {
-        Http1Error::ConnectFailed => KernelGateError::Transport {
-            detail: "connection to kernel API failed",
-        },
-        Http1Error::TlsHandshakeFailed => KernelGateError::Transport {
-            detail: "SPIFFE mTLS handshake rejected",
-        },
-        Http1Error::Timeout => KernelGateError::Timeout,
-        Http1Error::Io => KernelGateError::Transport {
-            detail: "TLS I/O error",
-        },
-        Http1Error::ResponseTooLarge { limit_bytes } => {
-            KernelGateError::ResponseTooLarge { limit_bytes }
-        }
-        Http1Error::MalformedResponse(reason) => KernelGateError::MalformedResponse { reason },
+fn is_valid_segment(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= MAX_WIRE_IDENT_LEN
+        && raw != "."
+        && raw != ".."
+        && !raw.contains('/')
+        && !raw.bytes().any(|b| b.is_ascii_control())
+}
+
+fn is_valid_repository_slug(raw: &str) -> bool {
+    let Some((owner, name)) = raw.split_once('/') else {
+        return false;
+    };
+    if name.contains('/') || name.ends_with(".git") {
+        return false;
     }
+    let is_safe = |seg: &str| {
+        !seg.is_empty()
+            && seg.len() <= 128
+            && seg != "."
+            && seg != ".."
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    is_safe(owner) && is_safe(name)
+}
+
+fn is_valid_commit_sha_hex(raw: &str) -> bool {
+    (raw.len() == 40 || raw.len() == 64)
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn validate_fact_block_entry(
+    block_name: &str,
+    block: &SignedFactBlock,
+) -> Result<(), KernelGateError> {
+    if block_name.is_empty()
+        || block_name.contains('.')
+        || block_name.bytes().any(|b| b.is_ascii_control())
+    {
+        return Err(KernelGateError::InvalidConfig {
+            field: "evidence",
+            reason: "fact block name must be a non-empty single segment without `.`",
+        });
+    }
+    if block.key.is_empty() || block.key.bytes().any(|b| b.is_ascii_control()) {
+        return Err(KernelGateError::InvalidConfig {
+            field: "evidence.key",
+            reason: "fact block key id must be non-empty without control characters",
+        });
+    }
+    if decode_lowercase_hex(&block.sig).is_none_or(|b| b.len() != 64) {
+        return Err(KernelGateError::InvalidConfig {
+            field: "evidence.sig",
+            reason: "fact block signature must be 128 lowercase hex characters",
+        });
+    }
+    let _ =
+        canonical_json_bytes(&serde_json::Value::Object(block.facts.clone())).map_err(|_| {
+            KernelGateError::InvalidConfig {
+                field: "evidence.facts",
+                reason: "fact block facts must be valid canonical JSON without floats",
+            }
+        })?;
+    Ok(())
+}
+
+fn parse_utc_rfc3339_ms(raw: &str, field: &'static str) -> Result<i64, KernelGateError> {
+    if !raw.ends_with('Z') {
+        return Err(KernelGateError::InvalidConfig {
+            field,
+            reason: "KeyList timestamp must end with UTC `Z`",
+        });
+    }
+    let ts: Timestamp = raw.parse().map_err(|_| KernelGateError::InvalidConfig {
+        field,
+        reason: "invalid RFC 3339 UTC timestamp in KeyList",
+    })?;
+    Ok(ts.as_millisecond())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::gate::mtls::SpiffeMtlsConfig;
+    use ring::rand::SystemRandom;
+    use ring::signature::KeyPair;
     use std::path::PathBuf;
 
-    #[test]
-    fn code_gate_response_validation_rejects_empty_or_out_of_range_fields() {
-        let valid = CodeGateResponse {
+    fn sample_response(class: u8) -> CodeGateResponse {
+        CodeGateResponse {
             open: true,
-            decision_id: "dec-001".to_owned(),
-            reason_code: "approved".to_owned(),
-            risk_class: 2,
-        };
-        assert!(valid.validate().is_ok());
+            class,
+            results: vec![GateRuleResult {
+                rule: "ws-check".to_owned(),
+                outcome: "erfuellt".to_owned(),
+                message: String::new(),
+            }],
+            chain: "evidenz/acme".to_owned(),
+            chain_seq: 1,
+            key: format!("sha256:{}", "a".repeat(64)),
+            digest: format!("sha256:{}", "b".repeat(64)),
+            sig: "c".repeat(128),
+        }
+    }
 
-        let empty_id = CodeGateResponse {
-            decision_id: "   ".to_owned(),
-            ..valid.clone()
-        };
-        assert!(empty_id.validate().is_err());
+    #[test]
+    fn code_gate_response_validation_accepts_class_0_to_3_and_rejects_malformed() {
+        for cls in 0..=3 {
+            let valid = sample_response(cls);
+            assert!(valid.validate().is_ok(), "class {cls} must be accepted");
+            assert_eq!(valid.risk_class(), cls);
+            assert_eq!(valid.reason_code(), "open");
+        }
 
-        let bad_risk = CodeGateResponse {
-            risk_class: 4,
-            ..valid
-        };
-        assert!(bad_risk.validate().is_err());
+        assert!(sample_response(4).validate().is_err());
+
+        let mut bad_digest = sample_response(2);
+        bad_digest.digest = "sha256:NOT-HEX".to_owned();
+        assert!(bad_digest.validate().is_err());
+
+        let mut bad_sig = sample_response(2);
+        bad_sig.sig = "C".repeat(128); // uppercase rejected
+        assert!(bad_sig.validate().is_err());
+
+        let mut zero_seq = sample_response(2);
+        zero_seq.chain_seq = 0;
+        assert!(zero_seq.validate().is_err());
+    }
+
+    #[test]
+    fn fact_block_digest_sign_and_receipt_key_list_verify_roundtrip() {
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let pub_hex = encode_lowercase_hex(kp.public_key().as_ref());
+
+        let mut facts = serde_json::Map::new();
+        facts.insert("ok".to_owned(), serde_json::Value::Bool(true));
+        let signed = sign_fact_block("check", "acme", "ws-check-1", facts, &kp).unwrap();
+        let pub_arr: [u8; 32] = kp.public_key().as_ref().try_into().unwrap();
+        assert!(verify_fact_block_signature("check", "acme", &signed, &pub_arr).is_ok());
+
+        // Sign a Gate receipt digest and verify through CellKeyList.
+        let mut resp = sample_response(0);
+        let d_raw = resp.digest_bytes().unwrap();
+        resp.sig = encode_lowercase_hex(kp.sign(&d_raw).as_ref());
+
+        let key_list_json = serde_json::json!({
+            "keys": [{
+                "id": "node-1",
+                "scheme": "ed25519",
+                "public": pub_hex,
+                "kinds": ["gate"],
+                "from": "2020-01-01T00:00:00Z",
+                "until": "2030-01-01T00:00:00Z"
+            }]
+        });
+        let key_list =
+            CellKeyList::from_json_bytes(&serde_json::to_vec(&key_list_json).unwrap()).unwrap();
+        let verified_id = resp.verify_signature(&key_list, 1_760_000_000_000).unwrap();
+        assert_eq!(verified_id, "node-1");
+
+        // Outside key validity window fails closed.
+        assert!(resp.verify_signature(&key_list, 1_000).is_err());
     }
 
     #[test]

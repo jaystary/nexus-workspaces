@@ -1,10 +1,13 @@
+//! Feature: WS8b
+//!
 //! Offline `C` tests and planted-fault proofs for `WS8b`: kernel `K4` read-only PR activity gate
 //! (`stream-open`) and `K5` merge/lifecycle quiesce & resume reconciler (`stream-quiesce`,
 //! `stream-resume`) (`SPEC.md` §§4.6, 8.1–8.3, 10.4, 12 `W34`, 14 Part 8).
 //!
-//! Spins up a real local loopback stateful HTTP mock `kernel-node` implementing `N51c`
-//! (`POST /v1/stream-quiesce`, `POST /v1/stream-resume`, `POST /v1/stream-open`, plus mock
-//! `POST /v1/begin` enforcing quiesce refusal) against the `nexus_v2` PR `#143` baseline contract.
+//! Spins up a real local loopback stateful HTTP mock `kernel-node` implementing the decided
+//! `nexus_v2#139` (`N51c`) wire (`POST /v1/stream-quiesce`, `POST /v1/stream-resume`,
+//! `POST /v1/stream-open`, plus mock `POST /v1/begin` enforcing quiesce refusal) via the shared
+//! [`workspace_controller::kernel_transport::HttpKernelTransport`].
 
 #![allow(
     clippy::unwrap_used,
@@ -25,17 +28,18 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing_subscriber::fmt::MakeWriter;
+use workspace_controller::kernel_transport::{BearerTokenSource, KernelTransportConfig};
 use workspace_controller::logging::build_json_subscriber;
 use workspace_controller::quiesce::{
-    FINDING_DELETE_NOT_DETACHED, FINDING_FACTORY_CHANGE_FORBIDDEN, FINDING_IDENTITY_MISMATCH,
+    FINDING_DELETE_NOT_DETACHED, FINDING_FACTORY_CHANGE_FORBIDDEN,
     FINDING_LIFECYCLE_TRANSITION_FORBIDDEN, FINDING_NOT_QUIESCED, FINDING_OPEN_HOLDS,
     FINDING_OPEN_RUNS, FINDING_OPEN_TIMERS, FINDING_UNREACHABLE,
     FINDING_USES_KERNEL_DISABLE_REQUIRES_STOPPED, FINDING_USES_KERNEL_ENABLE_DURING_DRAIN_EXIT,
-    HttpKernelQuiesceClient, KernelQuiesceClient, QuiesceAck, QuiesceConfig, QuiesceError,
-    QuiesceGateReport, QuiesceReconciler, QuiesceStreamOutcome, QuiesceStreamSnapshot,
-    QuiesceStreamSource, ROUTE_STREAM_OPEN, ROUTE_STREAM_QUIESCE, ROUTE_STREAM_RESUME,
-    StreamIdentityRequest, StreamOpenStatus, evaluate_declaration_sets_quiesce_gate,
-    evaluate_pr_quiesce_gate,
+    HttpKernelQuiesceClient, KernelQuiesceClient, OpenHoldRef, OpenTimerRef, QuiesceAck,
+    QuiesceConfig, QuiesceError, QuiesceGateReport, QuiesceReconciler, QuiesceStreamOutcome,
+    QuiesceStreamSnapshot, QuiesceStreamSource, ROUTE_STREAM_OPEN, ROUTE_STREAM_QUIESCE,
+    ROUTE_STREAM_RESUME, StreamIdentityRequest, StreamOpenStatus, StreamQuiesceRequest,
+    evaluate_declaration_sets_quiesce_gate, evaluate_pr_quiesce_gate,
 };
 use workspace_model::config::LogLevel;
 use workspace_model::declarations::{
@@ -43,6 +47,7 @@ use workspace_model::declarations::{
     validate_stream_value,
 };
 use workspace_model::domain::{AccessMode, DnsLabel, Lifecycle, PoolKind, RuntimeKind, StreamName};
+use workspace_model::error::Redacted;
 use workspace_model::strict_yaml::parse_strict_yaml_with_spans;
 use workspace_model::validate::{DeclarationSet, LoadedDoc, StreamEntry};
 
@@ -70,15 +75,14 @@ enum FaultMode {
     Delay(Duration),
     /// Return HTTP 200 with malformed JSON.
     MalformedJson,
-    /// Return HTTP 200 with mismatched echoed `(factory, stream)`.
-    MismatchedIdentity {
-        factory: String,
-        stream: String,
-    },
+    /// Return HTTP 403 `{"refused":"<reason>"}` (`#139` denial).
+    Forbidden(String),
     /// Return HTTP 200 with `Transfer-Encoding: chunked` framing.
     ChunkedResponse,
-    /// Return contradicted `quiesced` flag on quiesce/resume ack.
-    InvertedAckState,
+    /// Return HTTP 200 with invalid `chain_seq == 0` on quiesce/resume ack.
+    ZeroChainSeqAck,
+    /// Return HTTP 200 with an invalid empty run chain entry in `stream-open`.
+    EmptyRunChain,
 }
 
 #[derive(Debug, Default)]
@@ -151,7 +155,13 @@ impl MockKernelServer {
     }
 
     fn client(&self, timeout: Duration) -> HttpKernelQuiesceClient {
-        HttpKernelQuiesceClient::new(self.base_url(), timeout).unwrap()
+        HttpKernelQuiesceClient::new_bearer_http(
+            self.base_url(),
+            BearerTokenSource::Static(Redacted::new("test-quiesce-bearer-jwt".to_owned())),
+            None,
+            timeout,
+        )
+        .unwrap()
     }
 
     fn set_fault(&self, fault: FaultMode) {
@@ -368,18 +378,22 @@ async fn handle_mock_kernel_connection(mut socket: TcpStream, state: Arc<Mutex<M
         return;
     }
 
-    let chunked = matches!(active_fault, Some(FaultMode::ChunkedResponse));
-
-    let Ok(req) = serde_json::from_slice::<StreamIdentityRequest>(&body) else {
-        write_http_response(
-            &mut socket,
-            "400 Bad Request",
-            b"{\"error\":\"bad-json\"}",
-            false,
-        )
-        .await;
+    if let Some(FaultMode::Forbidden(refused)) = active_fault {
+        {
+            let mut g = state.lock().unwrap();
+            match path {
+                ROUTE_STREAM_OPEN => g.calls_stream_open += 1,
+                ROUTE_STREAM_QUIESCE => g.calls_stream_quiesce += 1,
+                ROUTE_STREAM_RESUME => g.calls_stream_resume += 1,
+                _ => g.unexpected_routes.push(format!("{method} {path}")),
+            }
+        }
+        let payload = format!("{{\"refused\":\"{refused}\"}}");
+        write_http_response(&mut socket, "403 Forbidden", payload.as_bytes(), false).await;
         return;
-    };
+    }
+
+    let chunked = matches!(active_fault, Some(FaultMode::ChunkedResponse));
 
     if method != "POST" {
         state
@@ -390,108 +404,177 @@ async fn handle_mock_kernel_connection(mut socket: TcpStream, state: Arc<Mutex<M
         write_http_response(
             &mut socket,
             "405 Method Not Allowed",
-            b"{\"error\":\"method-not-allowed\"}",
+            b"{\"code\":\"method-not-allowed\",\"class\":\"invalid\"}",
             false,
         )
         .await;
         return;
     }
 
-    let (status_line, resp_body) = {
-        let mut g = state.lock().unwrap();
-        let key = (req.factory.clone(), req.stream.clone());
-        match path {
-            ROUTE_STREAM_OPEN => {
-                g.calls_stream_open += 1;
-                let st = g.streams.get(&key).cloned().unwrap_or_default();
-                let (out_factory, out_stream) = match &active_fault {
-                    Some(FaultMode::MismatchedIdentity { factory, stream }) => {
-                        (factory.clone(), stream.clone())
-                    }
-                    _ => (req.factory, req.stream),
-                };
-                let resp = StreamOpenStatus {
-                    factory: out_factory,
-                    stream: out_stream,
-                    quiesced: st.quiesced,
+    let (status_line, resp_body) = match path {
+        ROUTE_STREAM_OPEN => {
+            let Ok(req) = serde_json::from_slice::<StreamIdentityRequest>(&body) else {
+                write_http_response(
+                    &mut socket,
+                    "400 Bad Request",
+                    b"{\"code\":\"node-request-invalid\",\"class\":\"invalid\"}",
+                    false,
+                )
+                .await;
+                return;
+            };
+            let mut g = state.lock().unwrap();
+            g.calls_stream_open += 1;
+            let key = (req.factory.clone(), req.stream.clone());
+            let st = g.streams.get(&key).cloned().unwrap_or_default();
+            let runs: Vec<String> = if matches!(active_fault, Some(FaultMode::EmptyRunChain)) {
+                vec![String::new()]
+            } else {
+                (0..st.runs)
+                    .map(|idx| format!("ausfuehrung/{}/{}/cap/r-{idx}", req.factory, req.stream))
+                    .collect()
+            };
+            let holds: Vec<OpenHoldRef> = (0..st.holds)
+                .map(|idx| OpenHoldRef {
+                    hold: format!("hold-{idx}"),
+                    run: format!("ausfuehrung/{}/{}/cap/r-{idx}", req.factory, req.stream),
+                })
+                .collect();
+            let timers: Vec<OpenTimerRef> = (0..st.timers)
+                .map(|idx| OpenTimerRef {
+                    run: format!("ausfuehrung/{}/{}/cap/r-{idx}", req.factory, req.stream),
+                    due: 1_795_500_000_000 + idx,
+                })
+                .collect();
+            let resp = StreamOpenStatus {
+                quiesced: st.quiesced,
+                runs,
+                holds,
+                timers,
+                seq: st.seq,
+            };
+            ("200 OK", serde_json::to_vec(&resp).unwrap())
+        }
+        ROUTE_STREAM_QUIESCE => {
+            let Ok(req) = serde_json::from_slice::<StreamQuiesceRequest>(&body) else {
+                write_http_response(
+                    &mut socket,
+                    "400 Bad Request",
+                    b"{\"code\":\"node-request-invalid\",\"class\":\"invalid\"}",
+                    false,
+                )
+                .await;
+                return;
+            };
+            if req.task != format!("betrieb/{}", req.stream) {
+                write_http_response(
+                    &mut socket,
+                    "400 Bad Request",
+                    b"{\"code\":\"node-request-invalid\",\"class\":\"invalid\"}",
+                    false,
+                )
+                .await;
+                return;
+            }
+            let mut g = state.lock().unwrap();
+            g.calls_stream_quiesce += 1;
+            let key = (req.factory.clone(), req.stream.clone());
+            let st = g.streams.entry(key).or_default();
+            if !st.quiesced {
+                st.quiesced = true;
+                st.seq += 1;
+            }
+            let chain_seq = match &active_fault {
+                Some(FaultMode::ZeroChainSeqAck) => 0,
+                _ => st.seq.max(1),
+            };
+            let ack = QuiesceAck {
+                chain: format!("ruhe/{}/{}", req.factory, req.stream),
+                chain_seq,
+            };
+            ("200 OK", serde_json::to_vec(&ack).unwrap())
+        }
+        ROUTE_STREAM_RESUME => {
+            let Ok(req) = serde_json::from_slice::<StreamQuiesceRequest>(&body) else {
+                write_http_response(
+                    &mut socket,
+                    "400 Bad Request",
+                    b"{\"code\":\"node-request-invalid\",\"class\":\"invalid\"}",
+                    false,
+                )
+                .await;
+                return;
+            };
+            if req.task != format!("betrieb/{}", req.stream) {
+                write_http_response(
+                    &mut socket,
+                    "400 Bad Request",
+                    b"{\"code\":\"node-request-invalid\",\"class\":\"invalid\"}",
+                    false,
+                )
+                .await;
+                return;
+            }
+            let mut g = state.lock().unwrap();
+            g.calls_stream_resume += 1;
+            let key = (req.factory.clone(), req.stream.clone());
+            let st = g.streams.entry(key).or_default();
+            if st.quiesced {
+                st.quiesced = false;
+                st.seq += 1;
+            }
+            let chain_seq = match &active_fault {
+                Some(FaultMode::ZeroChainSeqAck) => 0,
+                _ => st.seq.max(1),
+            };
+            let ack = QuiesceAck {
+                chain: format!("ruhe/{}/{}", req.factory, req.stream),
+                chain_seq,
+            };
+            ("200 OK", serde_json::to_vec(&ack).unwrap())
+        }
+        "/v1/begin" => {
+            let Ok(req) = serde_json::from_slice::<StreamIdentityRequest>(&body) else {
+                write_http_response(
+                    &mut socket,
+                    "400 Bad Request",
+                    b"{\"code\":\"node-request-invalid\",\"class\":\"invalid\"}",
+                    false,
+                )
+                .await;
+                return;
+            };
+            let mut g = state.lock().unwrap();
+            g.calls_begin += 1;
+            let key = (req.factory.clone(), req.stream.clone());
+            let st = g.streams.entry(key).or_default();
+            if st.quiesced {
+                let resp = BeginResponse {
+                    admitted: false,
+                    factory: req.factory,
+                    stream: req.stream,
                     runs: st.runs,
-                    holds: st.holds,
-                    timers: st.timers,
-                    seq: st.seq,
+                };
+                ("409 Conflict", serde_json::to_vec(&resp).unwrap())
+            } else {
+                st.runs += 1;
+                st.seq += 1;
+                let resp = BeginResponse {
+                    admitted: true,
+                    factory: req.factory,
+                    stream: req.stream,
+                    runs: st.runs,
                 };
                 ("200 OK", serde_json::to_vec(&resp).unwrap())
             }
-            ROUTE_STREAM_QUIESCE => {
-                g.calls_stream_quiesce += 1;
-                let st = g.streams.entry(key).or_default();
-                if !st.quiesced {
-                    st.quiesced = true;
-                    st.seq += 1;
-                }
-                let quiesced = match &active_fault {
-                    Some(FaultMode::InvertedAckState) => false,
-                    _ => st.quiesced,
-                };
-                let (out_factory, out_stream) = match &active_fault {
-                    Some(FaultMode::MismatchedIdentity { factory, stream }) => {
-                        (factory.clone(), stream.clone())
-                    }
-                    _ => (req.factory, req.stream),
-                };
-                let ack = QuiesceAck {
-                    factory: out_factory,
-                    stream: out_stream,
-                    quiesced,
-                    seq: st.seq,
-                };
-                ("200 OK", serde_json::to_vec(&ack).unwrap())
-            }
-            ROUTE_STREAM_RESUME => {
-                g.calls_stream_resume += 1;
-                let st = g.streams.entry(key).or_default();
-                if st.quiesced {
-                    st.quiesced = false;
-                    st.seq += 1;
-                }
-                let quiesced = match &active_fault {
-                    Some(FaultMode::InvertedAckState) => true,
-                    _ => st.quiesced,
-                };
-                let ack = QuiesceAck {
-                    factory: req.factory,
-                    stream: req.stream,
-                    quiesced,
-                    seq: st.seq,
-                };
-                ("200 OK", serde_json::to_vec(&ack).unwrap())
-            }
-            "/v1/begin" => {
-                g.calls_begin += 1;
-                let st = g.streams.entry(key).or_default();
-                if st.quiesced {
-                    let resp = BeginResponse {
-                        admitted: false,
-                        factory: req.factory,
-                        stream: req.stream,
-                        runs: st.runs,
-                    };
-                    ("409 Conflict", serde_json::to_vec(&resp).unwrap())
-                } else {
-                    st.runs += 1;
-                    st.seq += 1;
-                    let resp = BeginResponse {
-                        admitted: true,
-                        factory: req.factory,
-                        stream: req.stream,
-                        runs: st.runs,
-                    };
-                    ("200 OK", serde_json::to_vec(&resp).unwrap())
-                }
-            }
-            _ => {
-                g.unexpected_routes.push(format!("{method} {path}"));
-                ("404 Not Found", b"{\"error\":\"not-found\"}".to_vec())
-            }
+        }
+        _ => {
+            state
+                .lock()
+                .unwrap()
+                .unexpected_routes
+                .push(format!("{method} {path}"));
+            ("404 Not Found", b"{\"error\":\"not-found\"}".to_vec())
         }
     };
 
@@ -599,12 +682,18 @@ fn make_quiesce_config(
     label_prefix: &str,
     kernel_url: &str,
 ) -> QuiesceConfig {
+    let transport = KernelTransportConfig::bearer_http(
+        kernel_url,
+        BearerTokenSource::Static(Redacted::new("test-quiesce-bearer-jwt".to_owned())),
+        None,
+        Duration::from_secs(2),
+    )
+    .unwrap();
     QuiesceConfig::new(
         DnsLabel::parse(installation, "installationName").unwrap(),
         DnsLabel::parse(factory, "factory").unwrap(),
         label_prefix,
-        kernel_url,
-        Duration::from_secs(2),
+        transport,
         Duration::from_millis(50),
         Duration::from_millis(10),
         Duration::from_millis(80),
@@ -717,7 +806,7 @@ async fn draining_quiesces_refuses_begin_and_active_resumes_from_all_states() {
     assert!(!pass.needs_retry);
     assert!(matches!(
         pass.outcomes.as_slice(),
-        [QuiesceStreamOutcome::Resumed { ack, .. }] if !ack.quiesced
+        [QuiesceStreamOutcome::Resumed { ack, .. }] if ack.chain_seq >= 1 && !ack.chain.is_empty()
     ));
     let (status, begin_ok) = kernel.call_begin("alder-fac", "harbor").await;
     assert_eq!(status, 200);
@@ -730,7 +819,7 @@ async fn draining_quiesces_refuses_begin_and_active_resumes_from_all_states() {
     assert!(!pass.needs_retry);
     assert!(matches!(
         pass.outcomes.as_slice(),
-        [QuiesceStreamOutcome::Quiesced { ack, .. }] if ack.quiesced
+        [QuiesceStreamOutcome::Quiesced { ack, .. }] if ack.chain_seq >= 1 && !ack.chain.is_empty()
     ));
     assert!(kernel.stream_state("alder-fac", "harbor").quiesced);
 
@@ -784,7 +873,7 @@ async fn draining_quiesces_refuses_begin_and_active_resumes_from_all_states() {
     assert!(!pass.needs_retry);
     assert!(matches!(
         pass.outcomes.as_slice(),
-        [QuiesceStreamOutcome::Quiesced { lifecycle: Lifecycle::Detached, ack, .. }] if ack.quiesced
+        [QuiesceStreamOutcome::Quiesced { lifecycle: Lifecycle::Detached, ack, .. }] if ack.chain_seq >= 1
     ));
     let (status, begin_refused_detach) = kernel.call_begin("alder-fac", "harbor").await;
     assert_eq!(status, 409);
@@ -880,25 +969,19 @@ async fn pr_gate_refuses_every_blocking_condition_and_passes_once_drained_and_qu
         assert_eq!(rep.findings.len(), 1);
         assert_eq!(rep.findings[0].code, FINDING_UNREACHABLE);
 
-        // 2i. Echoed `(factory, stream)` mismatch fails closed with `kernel-stream-open-identity-mismatch`.
+        // 2i. `403 stream-open-denied` and invalid empty run chain both fail closed (`FINDING_UNREACHABLE`).
         kernel.set_stream_state("alder-fac", "harbor", true, 0, 0, 0);
-        kernel.set_fault(FaultMode::MismatchedIdentity {
-            factory: "other-fac".to_owned(),
-            stream: "harbor".to_owned(),
-        });
+        kernel.set_fault(FaultMode::Forbidden("stream-open-denied".to_owned()));
         let rep = evaluate_pr_quiesce_gate("alder-fac", &base, &head, &client).await;
         assert!(!rep.is_ok());
         assert_eq!(rep.findings.len(), 1);
-        assert_eq!(rep.findings[0].code, FINDING_IDENTITY_MISMATCH);
+        assert_eq!(rep.findings[0].code, FINDING_UNREACHABLE);
 
-        kernel.set_fault(FaultMode::MismatchedIdentity {
-            factory: "alder-fac".to_owned(),
-            stream: "wrong-stream".to_owned(),
-        });
+        kernel.set_fault(FaultMode::EmptyRunChain);
         let rep = evaluate_pr_quiesce_gate("alder-fac", &base, &head, &client).await;
         assert!(!rep.is_ok());
         assert_eq!(rep.findings.len(), 1);
-        assert_eq!(rep.findings[0].code, FINDING_IDENTITY_MISMATCH);
+        assert_eq!(rep.findings[0].code, FINDING_UNREACHABLE);
 
         // 3. Once `quiesced == true && runs == 0 && holds == 0 && timers == 0`, gate PASSES!
         //    Also prove `Transfer-Encoding: chunked` wire framing decodes cleanly.
@@ -919,9 +1002,13 @@ async fn pr_gate_refuses_every_blocking_condition_and_passes_once_drained_and_qu
     let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let closed_addr = closed_listener.local_addr().unwrap();
     drop(closed_listener);
-    let dead_client =
-        HttpKernelQuiesceClient::new(format!("http://{closed_addr}"), Duration::from_millis(250))
-            .unwrap();
+    let dead_client = HttpKernelQuiesceClient::new_bearer_http(
+        format!("http://{closed_addr}"),
+        BearerTokenSource::Static(Redacted::new("test-quiesce-bearer-jwt".to_owned())),
+        None,
+        Duration::from_millis(250),
+    )
+    .unwrap();
     let head_sleep = stream_map(&[("harbor", Lifecycle::Sleeping, true)]);
     let rep = evaluate_pr_quiesce_gate("alder-fac", &base, &head_sleep, &dead_client).await;
     assert!(!rep.is_ok());
@@ -1278,7 +1365,7 @@ async fn planted_fault_omitting_quiesced_check<C: KernelQuiesceClient>(
     match client.stream_open(factory, stream).await {
         Ok(status) => {
             // PLANTED FAULT: ignores `status.quiesced`!
-            if status.runs > 0 {
+            if status.runs_count() > 0 {
                 findings.push(ValidationFinding::new(
                     FINDING_OPEN_RUNS,
                     TreeSide::Head,
@@ -1289,7 +1376,7 @@ async fn planted_fault_omitting_quiesced_check<C: KernelQuiesceClient>(
                     "open runs",
                 ));
             }
-            if status.holds > 0 {
+            if status.holds_count() > 0 {
                 findings.push(ValidationFinding::new(
                     FINDING_OPEN_HOLDS,
                     TreeSide::Head,
@@ -1300,7 +1387,7 @@ async fn planted_fault_omitting_quiesced_check<C: KernelQuiesceClient>(
                     "open holds",
                 ));
             }
-            if status.timers > 0 {
+            if status.timers_count() > 0 {
                 findings.push(ValidationFinding::new(
                     FINDING_OPEN_TIMERS,
                     TreeSide::Head,
@@ -1512,27 +1599,25 @@ async fn defense_in_depth_refuses_uses_kernel_bypass_direct_sleep_and_active_del
 }
 
 // ===========================================================================
-// Direct Trait Mock Identity Mismatch + Inverted Ack State + Structured Logs
+// Malformed Ack & 403 Refusal Rejection + Structured Logs
 // + WS4b DeclarationSet Integration
 // ===========================================================================
 
-struct SpoofingKernelClient;
+struct MalformedStatusKernelClient;
 
-impl KernelQuiesceClient for SpoofingKernelClient {
+impl KernelQuiesceClient for MalformedStatusKernelClient {
     async fn stream_open(
         &self,
         _factory: &str,
         _stream: &str,
     ) -> Result<StreamOpenStatus, QuiesceError> {
-        // Deliberately returns Ok(...) with mismatched factory/stream to prove activity.rs
-        // defense-in-depth validates echoed identity even on non-HTTP client implementations.
+        // Deliberately returns an invalid empty run chain to prove activity.rs validates
+        // StreamOpenStatus even on non-HTTP implementations.
         Ok(StreamOpenStatus {
-            factory: "spoofed-fac".to_owned(),
-            stream: "spoofed-stream".to_owned(),
             quiesced: true,
-            runs: 0,
-            holds: 0,
-            timers: 0,
+            runs: vec![String::new()],
+            holds: Vec::new(),
+            timers: Vec::new(),
             seq: 99,
         })
     }
@@ -1543,43 +1628,40 @@ impl KernelQuiesceClient for SpoofingKernelClient {
         stream: &str,
     ) -> Result<QuiesceAck, QuiesceError> {
         Ok(QuiesceAck {
-            factory: factory.to_owned(),
-            stream: stream.to_owned(),
-            quiesced: true,
-            seq: 1,
+            chain: format!("ruhe/{factory}/{stream}"),
+            chain_seq: 1,
         })
     }
 
     async fn stream_resume(&self, factory: &str, stream: &str) -> Result<QuiesceAck, QuiesceError> {
         Ok(QuiesceAck {
-            factory: factory.to_owned(),
-            stream: stream.to_owned(),
-            quiesced: false,
-            seq: 2,
+            chain: format!("ruhe/{factory}/{stream}"),
+            chain_seq: 2,
         })
     }
 }
 
 #[tokio::test]
-async fn activity_gate_catches_spoofed_identity_and_http_client_rejects_inverted_ack() {
+async fn activity_gate_catches_malformed_status_and_http_client_rejects_bad_ack_and_403() {
     let base = stream_map(&[("harbor", Lifecycle::Draining, true)]);
     let head = stream_map(&[("harbor", Lifecycle::Sleeping, true)]);
-    let rep = evaluate_pr_quiesce_gate("alder-fac", &base, &head, &SpoofingKernelClient).await;
+    let rep =
+        evaluate_pr_quiesce_gate("alder-fac", &base, &head, &MalformedStatusKernelClient).await;
     assert!(!rep.is_ok());
     assert_eq!(rep.findings.len(), 1);
-    assert_eq!(rep.findings[0].code, FINDING_IDENTITY_MISMATCH);
+    assert_eq!(rep.findings[0].code, FINDING_UNREACHABLE);
 
-    // HTTP client rejects inverted `quiesced` flag on `stream-quiesce` and `stream-resume`.
+    // HTTP client rejects zero `chain_seq` and `403 stream-quiesce-denied` / `stream-resume-denied`.
     let kernel = MockKernelServer::start().await;
     let client = kernel.client(Duration::from_secs(2));
-    kernel.set_fault(FaultMode::InvertedAckState);
+    kernel.set_fault(FaultMode::ZeroChainSeqAck);
     assert_eq!(
         client
             .stream_quiesce("alder-fac", "harbor")
             .await
             .unwrap_err()
             .code(),
-        "quiesce-kernel-unexpected-state"
+        "quiesce-kernel-malformed-response"
     );
     assert_eq!(
         client
@@ -1587,7 +1669,26 @@ async fn activity_gate_catches_spoofed_identity_and_http_client_rejects_inverted
             .await
             .unwrap_err()
             .code(),
-        "quiesce-kernel-unexpected-state"
+        "quiesce-kernel-malformed-response"
+    );
+
+    kernel.set_fault(FaultMode::Forbidden("stream-quiesce-denied".to_owned()));
+    assert_eq!(
+        client
+            .stream_quiesce("alder-fac", "harbor")
+            .await
+            .unwrap_err()
+            .code(),
+        "quiesce-kernel-rejected"
+    );
+    kernel.set_fault(FaultMode::Forbidden("stream-resume-denied".to_owned()));
+    assert_eq!(
+        client
+            .stream_resume("alder-fac", "harbor")
+            .await
+            .unwrap_err()
+            .code(),
+        "quiesce-kernel-rejected"
     );
     kernel.shutdown().await;
 }
@@ -1908,12 +2009,18 @@ async fn dropped_trigger_sender_does_not_busy_loop() {
     let source = FakeStreamSource::default();
     source.set("harbor", Lifecycle::Draining, true);
 
+    let transport = KernelTransportConfig::bearer_http(
+        kernel.base_url(),
+        BearerTokenSource::Static(Redacted::new("test-quiesce-bearer-jwt".to_owned())),
+        None,
+        Duration::from_secs(2),
+    )
+    .unwrap();
     let cfg = QuiesceConfig::new(
         DnsLabel::parse("alder-inst", "installationName").unwrap(),
         DnsLabel::parse("alder-fac", "factory").unwrap(),
         "ws.alder.example",
-        kernel.base_url(),
-        Duration::from_secs(2),
+        transport,
         Duration::from_millis(120),
         Duration::from_millis(10),
         Duration::from_millis(80),

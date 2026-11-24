@@ -25,9 +25,7 @@ use workspace_model::declarations::{StreamSpec, TreeSide, ValidationFinding};
 use workspace_model::domain::{Lifecycle, StreamName};
 use workspace_model::validate::{DeclarationSet, sort_findings};
 
-use crate::quiesce::client::{
-    KernelQuiesceClient, QuiesceError, StreamOpenStatus, validate_factory_name,
-};
+use crate::quiesce::client::{KernelQuiesceClient, StreamOpenStatus, validate_factory_name};
 
 /// Finding code when `stream-open` reports `quiesced == false` (`B-05`, `W34`).
 pub const FINDING_NOT_QUIESCED: &str = "kernel-stream-not-quiesced";
@@ -501,46 +499,16 @@ async fn evaluate_single_stream_open<C: KernelQuiesceClient>(
         ])
         .start(&tracer);
 
-    let result = client.stream_open(factory, stream).await;
+    let result = client
+        .stream_open(factory, stream)
+        .await
+        .and_then(|status| status.validate().map(|()| status));
 
     match result {
         Ok(status) => {
-            if status.factory != factory || status.stream != stream {
-                span.set_attribute(KeyValue::new("workspace.quiesced", false));
-                findings.push(ValidationFinding::new(
-                    FINDING_IDENTITY_MISMATCH,
-                    TreeSide::Head,
-                    rel_path,
-                    1,
-                    1,
-                    "W34",
-                    format!(
-                        "kernel `stream-open` echoed mismatched identity for Stream `{stream}` (expected `{factory}/{stream}`)"
-                    ),
-                ));
-                tracing::warn!(
-                    event = "pr_quiesce_gate_identity_mismatch",
-                    task_id = LOCAL_OPERATIONAL_TASK_LABEL,
-                    factory = factory,
-                    stream = stream,
-                    lifecycle = target_lifecycle.as_str(),
-                    action = "stream_open",
-                    quiesced = false,
-                    runs = 0_u64,
-                    holds = 0_u64,
-                    timers = 0_u64,
-                    finding_code = FINDING_IDENTITY_MISMATCH,
-                );
-                span.end();
-                return StreamOpenCheckRecord {
-                    factory: factory.to_owned(),
-                    stream: stream.to_owned(),
-                    target_lifecycle,
-                    passed: false,
-                    observed: None,
-                };
-            }
-
+            let runs_count = status.runs_count();
+            let holds_count = status.holds_count();
+            let timers_count = status.timers_count();
             let before_len = findings.len();
             if !status.quiesced {
                 findings.push(ValidationFinding::new(
@@ -555,7 +523,7 @@ async fn evaluate_single_stream_open<C: KernelQuiesceClient>(
                     ),
                 ));
             }
-            if status.runs > 0 {
+            if runs_count > 0 {
                 findings.push(ValidationFinding::new(
                     FINDING_OPEN_RUNS,
                     TreeSide::Head,
@@ -564,12 +532,11 @@ async fn evaluate_single_stream_open<C: KernelQuiesceClient>(
                     1,
                     "W34",
                     format!(
-                        "kernel Stream `{stream}` still has {} open run(s); cannot transition to `{target_lifecycle}` (`SPEC.md` §4.6, K4)",
-                        status.runs
+                        "kernel Stream `{stream}` still has {runs_count} open run(s); cannot transition to `{target_lifecycle}` (`SPEC.md` §4.6, K4)"
                     ),
                 ));
             }
-            if status.holds > 0 {
+            if holds_count > 0 {
                 findings.push(ValidationFinding::new(
                     FINDING_OPEN_HOLDS,
                     TreeSide::Head,
@@ -578,12 +545,11 @@ async fn evaluate_single_stream_open<C: KernelQuiesceClient>(
                     1,
                     "W34",
                     format!(
-                        "kernel Stream `{stream}` still has {} open Hold(s); answer all Holds before transitioning to `{target_lifecycle}` (`SPEC.md` §4.6, K4)",
-                        status.holds
+                        "kernel Stream `{stream}` still has {holds_count} open Hold(s); answer all Holds before transitioning to `{target_lifecycle}` (`SPEC.md` §4.6, K4)"
                     ),
                 ));
             }
-            if status.timers > 0 {
+            if timers_count > 0 {
                 findings.push(ValidationFinding::new(
                     FINDING_OPEN_TIMERS,
                     TreeSide::Head,
@@ -592,8 +558,7 @@ async fn evaluate_single_stream_open<C: KernelQuiesceClient>(
                     1,
                     "W34",
                     format!(
-                        "kernel Stream `{stream}` still has {} open Timer(s); cannot transition to `{target_lifecycle}` (`SPEC.md` §4.6, K4)",
-                        status.timers
+                        "kernel Stream `{stream}` still has {timers_count} open Timer(s); cannot transition to `{target_lifecycle}` (`SPEC.md` §4.6, K4)"
                     ),
                 ));
             }
@@ -602,15 +567,15 @@ async fn evaluate_single_stream_open<C: KernelQuiesceClient>(
             span.set_attribute(KeyValue::new("workspace.quiesced", status.quiesced));
             span.set_attribute(KeyValue::new(
                 "workspace.runs",
-                i64::try_from(status.runs).unwrap_or(i64::MAX),
+                i64::try_from(runs_count).unwrap_or(i64::MAX),
             ));
             span.set_attribute(KeyValue::new(
                 "workspace.holds",
-                i64::try_from(status.holds).unwrap_or(i64::MAX),
+                i64::try_from(holds_count).unwrap_or(i64::MAX),
             ));
             span.set_attribute(KeyValue::new(
                 "workspace.timers",
-                i64::try_from(status.timers).unwrap_or(i64::MAX),
+                i64::try_from(timers_count).unwrap_or(i64::MAX),
             ));
             span.set_attribute(KeyValue::new("workspace.gate_passed", stream_passed));
 
@@ -623,9 +588,9 @@ async fn evaluate_single_stream_open<C: KernelQuiesceClient>(
                     lifecycle = target_lifecycle.as_str(),
                     action = "stream_open",
                     quiesced = status.quiesced,
-                    runs = status.runs,
-                    holds = status.holds,
-                    timers = status.timers,
+                    runs = runs_count,
+                    holds = holds_count,
+                    timers = timers_count,
                     seq = status.seq,
                 );
             } else {
@@ -637,9 +602,9 @@ async fn evaluate_single_stream_open<C: KernelQuiesceClient>(
                     lifecycle = target_lifecycle.as_str(),
                     action = "stream_open",
                     quiesced = status.quiesced,
-                    runs = status.runs,
-                    holds = status.holds,
-                    timers = status.timers,
+                    runs = runs_count,
+                    holds = holds_count,
+                    timers = timers_count,
                     seq = status.seq,
                 );
             }
@@ -651,41 +616,6 @@ async fn evaluate_single_stream_open<C: KernelQuiesceClient>(
                 target_lifecycle,
                 passed: stream_passed,
                 observed: Some(status),
-            }
-        }
-        Err(QuiesceError::IdentityMismatch { .. }) => {
-            span.set_attribute(KeyValue::new("workspace.quiesced", false));
-            findings.push(ValidationFinding::new(
-                FINDING_IDENTITY_MISMATCH,
-                TreeSide::Head,
-                rel_path,
-                1,
-                1,
-                "W34",
-                format!(
-                    "kernel `stream-open` echoed mismatched identity for Stream `{stream}` (expected `{factory}/{stream}`)"
-                ),
-            ));
-            tracing::warn!(
-                event = "pr_quiesce_gate_identity_mismatch",
-                task_id = LOCAL_OPERATIONAL_TASK_LABEL,
-                factory = factory,
-                stream = stream,
-                lifecycle = target_lifecycle.as_str(),
-                action = "stream_open",
-                quiesced = false,
-                runs = 0_u64,
-                holds = 0_u64,
-                timers = 0_u64,
-                finding_code = FINDING_IDENTITY_MISMATCH,
-            );
-            span.end();
-            StreamOpenCheckRecord {
-                factory: factory.to_owned(),
-                stream: stream.to_owned(),
-                target_lifecycle,
-                passed: false,
-                observed: None,
             }
         }
         Err(err) => {

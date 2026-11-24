@@ -1,0 +1,328 @@
+{
+  "components": {
+    "requestBodies": {
+      "Gate": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/Change"
+                },
+                {
+                  "properties": {
+                    "kind": {
+                      "enum": [
+                        "code",
+                        "pointer",
+                        "authority",
+                        "pin",
+                        "action",
+                        "edge"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ],
+                  "type": "object"
+                }
+              ]
+            }
+          }
+        },
+        "required": true
+      }
+    },
+    "responses": {
+      "Invalid": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Failure"
+            }
+          }
+        },
+        "description": "The request is not of the form of the call, or breaks a rule of the journal."
+      },
+      "Judged": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Judged"
+            }
+          }
+        },
+        "description": "The judgement of the Gate and its signed record, whether it opened or closed."
+      },
+      "Refused": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Refusal"
+            }
+          }
+        },
+        "description": "A refusal: a decision, not an error."
+      },
+      "TooLarge": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Failure"
+            }
+          }
+        },
+        "description": "The body is larger than 1 MiB."
+      },
+      "Unavailable": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Failure"
+            }
+          }
+        },
+        "description": "A port is unavailable; nothing irreversible happened (Invariant 4)."
+      },
+      "Unverified": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Refusal"
+            }
+          }
+        },
+        "description": "No verified edge token: missing, invalid, of an unknown key, of another issuer or audience, expired or early."
+      }
+    },
+    "schemas": {
+      "Change": {
+        "properties": {
+          "body": {
+            "type": "object"
+          },
+          "evidence": {
+            "$ref": "#/components/schemas/Evidence"
+          },
+          "factory": {
+            "$ref": "#/components/schemas/Text"
+          },
+          "objects": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "stream": {
+            "$ref": "#/components/schemas/Text"
+          },
+          "task": {
+            "$ref": "#/components/schemas/Text"
+          },
+          "time": {
+            "$ref": "#/components/schemas/Count"
+          }
+        },
+        "required": [
+          "factory",
+          "stream",
+          "task",
+          "objects",
+          "body",
+          "time"
+        ],
+        "type": "object"
+      },
+      "Count": {
+        "maximum": 9007199254740991,
+        "minimum": 0,
+        "type": "integer"
+      },
+      "Evidence": {
+        "additionalProperties": {
+          "properties": {
+            "facts": {
+              "type": "object"
+            },
+            "key": {
+              "type": "string"
+            },
+            "sig": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "key",
+            "facts",
+            "sig"
+          ],
+          "type": "object"
+        },
+        "description": "The fact blocks of section 3.5 by name; a name is one segment, without a dot.",
+        "propertyNames": {
+          "pattern": "^[^.]+$"
+        },
+        "type": "object"
+      },
+      "Failure": {
+        "additionalProperties": false,
+        "properties": {
+          "class": {
+            "enum": [
+              "invalid",
+              "unavailable"
+            ],
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "class"
+        ],
+        "type": "object"
+      },
+      "Judged": {
+        "properties": {
+          "chain": {
+            "type": "string"
+          },
+          "chain_seq": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "class": {
+            "maximum": 3,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "digest": {
+            "$ref": "#/components/schemas/Reference"
+          },
+          "key": {
+            "type": "string"
+          },
+          "open": {
+            "type": "boolean"
+          },
+          "results": {
+            "items": {
+              "properties": {
+                "message": {
+                  "type": "string"
+                },
+                "outcome": {
+                  "type": "string"
+                },
+                "rule": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "rule",
+                "outcome"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "sig": {
+            "pattern": "^[0-9a-f]*$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "open",
+          "class",
+          "results",
+          "chain",
+          "chain_seq",
+          "key",
+          "digest",
+          "sig"
+        ],
+        "type": "object"
+      },
+      "Reference": {
+        "pattern": "^sha256:[0-9a-f]{64}$",
+        "type": "string"
+      },
+      "Refusal": {
+        "properties": {
+          "findings": {
+            "items": {
+              "properties": {
+                "at": {
+                  "type": "string"
+                },
+                "code": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "code",
+                "at"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "refused": {
+            "description": "The stable code of the refusal.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "refused"
+        ],
+        "type": "object"
+      },
+      "Text": {
+        "minLength": 1,
+        "type": "string"
+      }
+    }
+  },
+  "info": {
+    "description": "Every call is `POST /v1/<call>` with a JSON object and answers canonical JSON (RFC 8785). A result answers 200, a call without a verified edge token 401, a refusal 403 with `refused` and its code, an invalid request 400, a body above 1 MiB 413, a body too slow 408 and an unavailable port 503, each error with `code` and `class` only. The caller is the subject of the edge token, never a member of the body (N13c). A run step (`decide`, `act`, `read` and the others of section 3.3) is no route: the node refuses it with `call-run-step`. The routes of this document are checked against the routes of the node by `kernel-node/tests/openapi.rs`: a route without an entry and an entry without a route fail the build.",
+    "summary": "The Client API and the control calls of REPORT.md section 3.3 over HTTP/1.",
+    "title": "Nexus kernel node: the Client API",
+    "version": "1",
+    "x-feature": "N13g"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/v1/gate": {
+      "post": {
+        "operationId": "gate",
+        "requestBody": {
+          "$ref": "#/components/requestBodies/Gate"
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Judged"
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unverified"
+          },
+          "403": {
+            "$ref": "#/components/responses/Refused"
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "summary": "Gate for the kinds `code`, `pointer`, `authority` and `pin` (N13b): one signed `aenderung.entschieden`, whether the Gate opened or closed. `action` and `edge` are run steps, refused with `call-run-step`."
+      }
+    }
+  }
+}

@@ -119,6 +119,10 @@ pub enum PodTaskDisposition {
     /// unavailable in both live Kubernetes Pods and historical `kube_pod_labels` -> booked
     /// fail-closed under `betrieb/<stream>` with an explicit operational warning.
     IncludedUnknownPodMetadata,
+    /// Synced workload pod in a `usesKernel: true` Stream when optional task-lookup filtering is
+    /// not attached (default per `nexus_v2#138`, which provides no `/v1/stream-tasks` call) ->
+    /// booked under `betrieb/<stream>` in host usage kinds.
+    IncludedHostUsageDefault,
 }
 
 impl PodTaskDisposition {
@@ -197,6 +201,13 @@ pub fn classify_pod_task(
         PodOwnership::SyncedWorkload => {}
     }
 
+    // shortcut: no kernel `/v1/stream-tasks` endpoint exists in `nexus_v2#138`; when optional
+    // task-lookup filtering is absent, book every host pod under `betrieb/<stream>` until the
+    // owner decides on host-vs-run usage kind separation (2026-11-24 kernel coordinator note).
+    let Some(known_tasks) = valid_stream_tasks else {
+        return PodTaskDisposition::IncludedHostUsageDefault;
+    };
+
     let Some(raw_label) = pod.task_label.as_deref() else {
         return PodTaskDisposition::IncludedMissingTaskLabel;
     };
@@ -211,7 +222,7 @@ pub fn classify_pod_task(
         };
     }
 
-    if valid_stream_tasks.is_some_and(|known| known.contains(raw_label)) {
+    if known_tasks.contains(raw_label) {
         PodTaskDisposition::ExcludedVerifiedApplicationTask {
             task_id: raw_label.to_owned(),
         }
@@ -239,19 +250,17 @@ pub struct AggregatedUsage {
 /// Aggregates a Stream's hourly [`StreamHostMetrics`] into strictly checked integer [`UsageEntry`]
 /// items keyed solely from `usage_kinds` (`W7`, `W12`, `W14`, `W21`).
 ///
-/// Fails closed if `target.uses_kernel == true` and `valid_stream_tasks` is `None`.
+/// When `valid_stream_tasks` is `None` (the default because `nexus_v2#138` provides no
+/// `/v1/stream-tasks` call), all host pod, PVC, and `pool: own` node usage kinds are booked under
+/// `betrieb/<stream>`. When `Some(known)` is supplied by an optional task-lookup provider,
+/// verified application-Task synced pods are excluded and unverified/spoofed labels are booked
+/// fail-closed with a warning.
 pub fn aggregate_stream_usage(
     target: &StreamMeteringTarget,
     metrics: &StreamHostMetrics,
     usage_kinds: &UsageKindsSpec,
     valid_stream_tasks: Option<&BTreeSet<String>>,
 ) -> Result<AggregatedUsage, MeteringError> {
-    if target.uses_kernel && valid_stream_tasks.is_none() {
-        return Err(MeteringError::MissingStreamTasksVerification {
-            stream: target.stream.clone(),
-        });
-    }
-
     let mut cpu_total: u128 = 0;
     let mut mem_total: u128 = 0;
     let mut storage_total: u128 = 0;
@@ -326,7 +335,8 @@ pub fn aggregate_stream_usage(
             PodTaskDisposition::IncludedLayerOwned {
                 unexpected_task_label: None,
             }
-            | PodTaskDisposition::IncludedNonKernelStream => {}
+            | PodTaskDisposition::IncludedNonKernelStream
+            | PodTaskDisposition::IncludedHostUsageDefault => {}
         }
 
         if disposition.counts_in_standing_task() {
@@ -1304,7 +1314,8 @@ mod tests {
     }
 
     #[test]
-    fn aggregate_stream_usage_fails_closed_on_missing_tasks_and_detects_u64_overflow() {
+    fn aggregate_stream_usage_defaults_to_all_host_pods_without_stream_tasks_and_detects_overflow()
+    {
         let stream = StreamName::parse("alpha").unwrap();
         let target = StreamMeteringTarget {
             namespace: stream.namespace(),
@@ -1314,7 +1325,34 @@ mod tests {
             uses_kernel: true,
         };
         let kinds = test_usage_kinds();
-        let metrics = StreamHostMetrics {
+        let normal_metrics = StreamHostMetrics {
+            pods: vec![
+                PodMetricSample {
+                    pod_name: "cp-0".to_owned(),
+                    task_label: Some("betrieb".to_owned()),
+                    ownership: PodOwnership::LayerOwned,
+                    cpu_millicore_seconds: 100,
+                    memory_mib_seconds: 200,
+                },
+                PodMetricSample {
+                    pod_name: "app-0".to_owned(),
+                    task_label: Some("c-cap".to_owned()),
+                    ownership: PodOwnership::SyncedWorkload,
+                    cpu_millicore_seconds: 300,
+                    memory_mib_seconds: 400,
+                },
+            ],
+            pvcs: Vec::new(),
+            own_pool_nodes: Vec::new(),
+        };
+        // Without optional task-lookup filtering (`None`), all host pods book under betrieb/<stream>.
+        let agg = aggregate_stream_usage(&target, &normal_metrics, &kinds, None).unwrap();
+        assert_eq!(agg.cpu_quantity, 400);
+        assert_eq!(agg.memory_quantity, 600);
+        assert_eq!(agg.included_pod_count, 2);
+        assert_eq!(agg.excluded_app_task_pod_count, 0);
+
+        let overflow_metrics = StreamHostMetrics {
             pods: vec![
                 PodMetricSample {
                     pod_name: "p1".to_owned(),
@@ -1338,14 +1376,9 @@ mod tests {
             }],
         };
 
-        assert!(matches!(
-            aggregate_stream_usage(&target, &metrics, &kinds, None),
-            Err(MeteringError::MissingStreamTasksVerification { .. })
-        ));
-
         let empty_tasks = BTreeSet::new();
         assert!(matches!(
-            aggregate_stream_usage(&target, &metrics, &kinds, Some(&empty_tasks)),
+            aggregate_stream_usage(&target, &overflow_metrics, &kinds, Some(&empty_tasks)),
             Err(MeteringError::QuantityOverflow { category: "cpu" })
         ));
     }

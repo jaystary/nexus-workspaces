@@ -1,0 +1,195 @@
+{
+  "schema": "nexus-workspaces/gate-live-vectors/v1",
+  "note": "Sanitized real wire vectors captured against compiled nexus_v2 kernel-node + key-stand-in. Zero private keys or bearer tokens are stored; all Ed25519 keys were ephemeral and destroyed on exit.",
+  "keys_list": {
+    "keys": [
+      {
+        "id": "node-1",
+        "scheme": "ed25519",
+        "public": "67a0598b774c04c38c5f618739dd06ae1fa458a2eac77b6fcc9d87beb65138da",
+        "kinds": ["gate", "checkpoint", "report"],
+        "from": "1970-01-01T00:00:00Z"
+      },
+      {
+        "id": "workspace-check-1",
+        "scheme": "ed25519",
+        "public": "db4dfb85b95d44e6df14abd77df6efe1f4d582aec9207cf9bc0010ca8b477770",
+        "kinds": ["fact-block"],
+        "from": "1970-01-01T00:00:00Z"
+      }
+    ]
+  },
+  "fact_block_vector": {
+    "block": "check",
+    "factory": "nordwerk",
+    "key": "workspace-check-1",
+    "facts": {
+      "ok": true
+    },
+    "canonical_signed_object": "{\"block\":\"check\",\"factory\":\"nordwerk\",\"facts\":{\"ok\":true},\"key\":\"workspace-check-1\"}",
+    "block_digest_hex": "3488600d0d1c71896f8dc49028cb54f38a4019ea9bc792ecd3e91f4cc3418376",
+    "sig": "113d9dd2cca7229ee3a687e5c1e55844246c6aaee293e59a4df51e75f21259ea82163e865e859bd05a24f5d9b7362edcdf09918f624a7d5fad878fe2fdf31302",
+    "public_key_hex": "db4dfb85b95d44e6df14abd77df6efe1f4d582aec9207cf9bc0010ca8b477770"
+  },
+  "gate_200_vectors": [
+    {
+      "name": "gate_code_stream_class2_open",
+      "request_time_ms": 1795496810479,
+      "objects": ["streams/e2e.yaml"],
+      "expected_open": true,
+      "expected_class": 2,
+      "expected_signer_key_id": "node-1",
+      "response": {
+        "chain": "evidenz/nordwerk",
+        "chain_seq": 1,
+        "class": 2,
+        "digest": "sha256:c7b684db8e417cce84288430053b1755010b40f146815c6991d6335fd622f433",
+        "key": "sha256:bc399ea6ae92d53d88cebfbcad0455a3f3f3a28eda2e6a027fd85a747371744b",
+        "open": true,
+        "results": [
+          {
+            "message": "",
+            "outcome": "erfuellt",
+            "rule": "workspace-check"
+          }
+        ],
+        "sig": "f7363fbda59676fd40db5523b3b5279813b44c46834d77d98b28bb99adca24743cee12169e6c9f457e346a2d89c126caa4bce125606b86bdcb1dd8b3e1475b07"
+      }
+    },
+    {
+      "name": "gate_code_installation_class3_open",
+      "request_time_ms": 1795496810480,
+      "objects": ["installation.yaml"],
+      "expected_open": true,
+      "expected_class": 3,
+      "expected_signer_key_id": "node-1",
+      "response": {
+        "chain": "evidenz/nordwerk",
+        "chain_seq": 2,
+        "class": 3,
+        "digest": "sha256:9a6e3176f4c57dea567e9c57a0dabfe7e77e0ace7930be593a0b482aea93d3f8",
+        "key": "sha256:5a54228102546c52d0d9aeea366e5e37f85fe3e3532de6d71dbf90a2b5b0710c",
+        "open": true,
+        "results": [
+          {
+            "message": "",
+            "outcome": "erfuellt",
+            "rule": "workspace-check"
+          }
+        ],
+        "sig": "4800e73ba84cb8e968286e76f78865f7494181e541bb05e614b05332cf0b109518016e5224894f42349f3866da03609315d28c8e7c395ffd40e7fc64da8ac000"
+      }
+    },
+    {
+      "name": "gate_code_tombstones_class3_open",
+      "request_time_ms": 1795496810482,
+      "objects": ["tombstones.yaml"],
+      "expected_open": true,
+      "expected_class": 3,
+      "expected_signer_key_id": "node-1",
+      "response": {
+        "chain": "evidenz/nordwerk",
+        "chain_seq": 4,
+        "class": 3,
+        "digest": "sha256:2f16dde63ba8fc99282fa10e730e3c99ff2c2a819730f7d74d3ea753ca87802c",
+        "key": "sha256:edd1c487cfb58d8303894a215671b62871c8b5406b9242770e51b6569bcd58d7",
+        "open": true,
+        "results": [
+          {
+            "message": "",
+            "outcome": "erfuellt",
+            "rule": "workspace-check"
+          }
+        ],
+        "sig": "48c8f0b75dda3441af40fc9d7c22fa33da5e6722066154746bbb271395dfe6e8e81e3f4a480a22f3aca222ccb7b614c58d3a3cf9c71fa2064fad873425a77e0a"
+      }
+    },
+    {
+      "name": "gate_code_missing_fact_block_closed",
+      "request_time_ms": 1795496810483,
+      "objects": ["streams/e2e.yaml"],
+      "expected_open": false,
+      "expected_class": 2,
+      "expected_signer_key_id": "node-1",
+      "response": {
+        "chain": "evidenz/nordwerk",
+        "chain_seq": 5,
+        "class": 2,
+        "digest": "sha256:638ebcafb3bdc343a7b24b56f51889b079b1652cb2a2191aafa945c34192f7d4",
+        "key": "sha256:97420fdc1ddd0503d0efbd92f682a9ba0dad42b5ccb20d9af79628c9bbcd3630",
+        "open": false,
+        "results": [
+          {
+            "message": "rule: cel-unbound",
+            "outcome": "verletzt",
+            "rule": "workspace-check"
+          }
+        ],
+        "sig": "718d83217a4105d4e7887fc34e6c48effa56e3d765efac02b750f98b0ebba2d869e6e830e61f04fc1b2ae6f693768f76d5bb8b65e874a7566c1baa772f306a01"
+      }
+    },
+    {
+      "name": "gate_code_failed_fact_block_closed",
+      "request_time_ms": 1795496810484,
+      "objects": ["streams/e2e.yaml"],
+      "expected_open": false,
+      "expected_class": 2,
+      "expected_signer_key_id": "node-1",
+      "response": {
+        "chain": "evidenz/nordwerk",
+        "chain_seq": 6,
+        "class": 2,
+        "digest": "sha256:25233d5f23098d0cc23a80c686b90be1472f4246296c3f78ccc32f7f93a00192",
+        "key": "sha256:e28d83084084a182f645d9ba7b5e622b3c39acb893b6c936310f1534e145140c",
+        "open": false,
+        "results": [
+          {
+            "message": "workspace declaration check failed",
+            "outcome": "verletzt",
+            "rule": "workspace-check"
+          }
+        ],
+        "sig": "b51c6513a18b71eab15103b7ffd804d79c6cbfec79c34b47b7aa7bfe2b8d07ca4bfb33b77f3893425850bd9caa6fa0e4890511401cb525d9f83fc57e8635000a"
+      }
+    }
+  ],
+  "error_envelopes": [
+    {
+      "name": "gate_denied_subject",
+      "status": 403,
+      "body": { "refused": "gate-denied" },
+      "expected_envelope": "refused",
+      "expected_code": "gate-denied"
+    },
+    {
+      "name": "token_missing",
+      "status": 401,
+      "body": { "refused": "token-missing" },
+      "expected_envelope": "refused",
+      "expected_code": "token-missing"
+    },
+    {
+      "name": "token_audience_mismatch",
+      "status": 401,
+      "body": { "refused": "token-audience" },
+      "expected_envelope": "refused",
+      "expected_code": "token-audience"
+    },
+    {
+      "name": "request_invalid",
+      "status": 400,
+      "body": { "code": "node-request-invalid", "class": "invalid" },
+      "expected_envelope": "failure",
+      "expected_code": "node-request-invalid",
+      "expected_class": "invalid"
+    },
+    {
+      "name": "signer_unavailable",
+      "status": 503,
+      "body": { "code": "signer-unavailable", "class": "unavailable" },
+      "expected_envelope": "failure",
+      "expected_code": "signer-unavailable",
+      "expected_class": "unavailable"
+    }
+  ]
+}

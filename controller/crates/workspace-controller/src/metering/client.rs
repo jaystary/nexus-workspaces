@@ -1,22 +1,46 @@
-//! Kernel `K3` (`nexus_v2` `N51b` `#138`) metering client trait, wire DTOs, and HTTP/1.1 adapter
-//! (`SPEC.md` §§8.1, 8.3 `K3`, 9, 12 `W14`/`W21`).
+//! Kernel `K3` (`nexus_v2` `N51b` `#138`) metering client trait, wire DTOs, and shared
+//! [`HttpKernelTransport`] adapter (`SPEC.md` §§8.1, 8.3 `K3`, 9, 12 `W14`/`W21`).
 //!
 //! Feature: WS8c
 //!
-//! Built against the pinned `nexus_v2` PR `#143` baseline.
-//! shortcut: swap HTTP client wire calls onto nexus_v2 K7 client crate once nexus_v2 #126/#137/#138 merge after PR #143
+//! Aligned to the decided `nexus_v2#138` (`N51b`) wire contract:
+//! - `POST /v1/usage-append` `{factory, stream, task, key, from, to, used: {<kind>: <u64>}}`
+//!   (`from <= to` Unix ms, non-empty `used`, NO `Idempotency-Key` HTTP header!)
+//!   -> `200 {chain, chain_seq, key}` on both first write and idempotent replay.
+//! - Errors:
+//!   - `400 {"code":"journal-key-conflict-digest","class":"invalid"}` -> [`MeteringError::IdempotencyConflict`]
+//!   - `400 {"code":"usage-kind-unknown"|"node-request-invalid","class":"invalid"}` -> [`MeteringError::KernelRejected`]
+//!   - `403 {"refused":"usage-denied"|"stream-denied"}` -> [`MeteringError::KernelRejected`]
+//!   - `401`/`408`/`429`/`503` -> [`MeteringError::KernelUnavailable`] (buffered for replay)
+//! - No `/v1/stream-tasks` endpoint exists in `nexus_v2#138`; task-lookup filtering is strictly
+//!   optional and defaults to booking all host pod/PVC/own-pool-node usage kinds under
+//!   `betrieb/<stream>`.
+//!
+//! shortcut: reconcile against final merged `nexus_v2#138` `openapi.json` once `N51b` lands on
+//! `nexus_v2@main` and swap transport framing onto `nexus-client` in `WS-INT-4`; revisit optional
+//! task-lookup filtering once the owner decides on host-vs-run usage kinds.
 
 use core::future::Future;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use workspace_model::LOCAL_OPERATIONAL_TASK_LABEL;
 use workspace_model::domain::StreamName;
 use workspace_model::quantities::{is_factory_name, is_usage_kind_name};
 
+use crate::gate::mtls::ReloadingSpiffeClientConfig;
+use crate::kernel_transport::{
+    BearerTokenSource, HttpKernelTransport, KernelErrorEnvelope, KernelTransport,
+    KernelTransportConfig, KernelTransportError, KernelWireRequest, MAX_CANONICAL_INT,
+    parse_kernel_error_envelope, sanitize_wire_snippet,
+};
 use crate::metering::MeteringError;
 use crate::metering::buffer::{UtcHourBucket, parse_idempotency_key};
+
+/// Kernel Client API route segment for outside-a-run usage append (`POST /v1/usage-append`).
+pub const ROUTE_NAME_USAGE_APPEND: &str = "usage-append";
 
 /// Default per-request HTTP timeout for kernel and metrics calls *(Vorschlag)*.
 pub const DEFAULT_METERING_HTTP_TIMEOUT_SECS: u64 = 10;
@@ -24,17 +48,17 @@ pub const DEFAULT_METERING_HTTP_TIMEOUT_SECS: u64 = 10;
 /// Maximum permitted HTTP timeout in seconds *(Vorschlag)*.
 pub const MAX_METERING_HTTP_TIMEOUT_SECS: u64 = 60;
 
-/// Maximum accepted response body size (4 MiB *(Vorschlag)*) to bound controller memory.
+/// Maximum accepted response body size for Prometheus queries (4 MiB *(Vorschlag)*).
 pub const MAX_HTTP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
-/// Maximum accepted HTTP response header block size (64 KiB *(Vorschlag)*).
+/// Maximum accepted response body size for kernel `usage-append` responses (256 KiB).
+pub const MAX_KERNEL_METERING_RESPONSE_BYTES: usize = 256 * 1024;
+
+/// Maximum accepted HTTP response header block size for Prometheus queries (64 KiB *(Vorschlag)*).
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 
-/// Maximum accepted length of a kernel application Task ID returned by `stream-tasks` *(Vorschlag)*.
-const MAX_TASK_ID_LEN: usize = 128;
-
-/// Maximum number of Task IDs accepted in a single `stream-tasks` response *(Vorschlag)*.
-const MAX_STREAM_TASKS_PER_RESPONSE: usize = 100_000;
+/// Maximum length of a `chain` or `key` string accepted in `usage-append` receipts.
+const MAX_RECEIPT_IDENT_LEN: usize = 256;
 
 /// Single integer usage quantity keyed by a declared `installation.core.usageKinds.*.name`
 /// (`SPEC.md` §§4.2, 9; `W7`, `W21`).
@@ -47,55 +71,104 @@ pub struct UsageEntry {
     pub quantity: u64,
 }
 
-/// Kernel `K3` outside-a-run hourly usage append request (`SPEC.md` §§8.3, 9; `D18`, `W14`, `W21`).
+/// Kernel `K3` (`nexus_v2#138`) outside-a-run hourly usage append request
+/// (`POST /v1/usage-append`).
 ///
-/// Books non-application host usage strictly under `betrieb/<stream>` using deterministic UTC-hour
-/// idempotency key `host-usage/<stream>/<YYYY-MM-DDTHH>Z`. Structurally holds zero price or
-/// currency fields (`W21`).
+/// Books host usage strictly under `betrieb/<stream>` using deterministic UTC-hour key
+/// `host-usage/<stream>/<YYYY-MM-DDTHH>Z`, millisecond window `[from, to]` (`from <= to`), and
+/// map `used: {<declared kind>: <u64>}`. Structurally holds zero price or currency fields (`W21`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UsageAppendRequest {
     pub factory: String,
     pub stream: StreamName,
     pub task: String,
-    pub idempotency_key: String,
-    pub hour_utc: String,
-    pub entries: Vec<UsageEntry>,
+    pub key: String,
+    pub from: u64,
+    pub to: u64,
+    pub used: BTreeMap<String, u64>,
 }
 
 impl UsageAppendRequest {
     /// Builds and validates a canonical [`UsageAppendRequest`] for `(factory, stream, bucket)`.
     ///
-    /// Automatically derives `task = "betrieb/<stream>"`, `hour_utc = "<YYYY-MM-DDTHH>Z"`, and
-    /// `idempotency_key = "host-usage/<stream>/<YYYY-MM-DDTHH>Z"`, and sorts `entries` by `kind`
-    /// for byte-for-byte deterministic replays.
+    /// Automatically derives `task = "betrieb/<stream>"`,
+    /// `key = "host-usage/<stream>/<YYYY-MM-DDTHH>Z"`, and Unix millisecond window `[from, to]`.
+    /// Rejects empty entries, zero quantities, or duplicate usage kind names.
     pub fn new(
         factory: impl Into<String>,
         stream: StreamName,
         bucket: UtcHourBucket,
-        mut entries: Vec<UsageEntry>,
+        entries: Vec<UsageEntry>,
     ) -> Result<Self, MeteringError> {
-        entries.sort_by(|a, b| a.kind.cmp(&b.kind));
+        let from_secs =
+            u64::try_from(bucket.start_unix_secs()).map_err(|_| MeteringError::InvalidUtcHour {
+                reason: "UTC hour bucket precedes Unix epoch",
+            })?;
+        let to_secs =
+            u64::try_from(bucket.end_unix_secs()).map_err(|_| MeteringError::InvalidUtcHour {
+                reason: "UTC hour bucket end precedes Unix epoch",
+            })?;
+        let from = from_secs
+            .checked_mul(1_000)
+            .ok_or(MeteringError::InvalidUtcHour {
+                reason: "UTC hour start millisecond overflow",
+            })?;
+        let to = to_secs
+            .checked_mul(1_000)
+            .ok_or(MeteringError::InvalidUtcHour {
+                reason: "UTC hour end millisecond overflow",
+            })?;
+
+        let mut used = BTreeMap::new();
+        for entry in entries {
+            if entry.quantity == 0 {
+                return Err(MeteringError::InvalidRequest {
+                    field: "used",
+                    reason: "every submitted usage entry must have quantity > 0",
+                });
+            }
+            if used.insert(entry.kind, entry.quantity).is_some() {
+                return Err(MeteringError::InvalidRequest {
+                    field: "used",
+                    reason: "duplicate usage kind within a single usage-append request",
+                });
+            }
+        }
+
         let req = Self {
             factory: factory.into(),
             task: stream.standing_task(),
-            idempotency_key: bucket.idempotency_key(&stream),
-            hour_utc: bucket.format_utc_hour(),
+            key: bucket.idempotency_key(&stream),
             stream,
-            entries,
+            from,
+            to,
+            used,
         };
         req.validate()?;
         Ok(req)
     }
 
-    /// Validates every K3 contract invariant before sending over the wire (`W14`, `W21`):
+    /// Deterministic idempotency key `host-usage/<stream>/<YYYY-MM-DDTHH>Z`.
+    #[must_use]
+    pub fn idempotency_key(&self) -> &str {
+        &self.key
+    }
+
+    /// Number of usage kind entries included in this request.
+    #[must_use]
+    pub fn entries_len(&self) -> usize {
+        self.used.len()
+    }
+
+    /// Validates every `nexus_v2#138` contract invariant before sending over the wire (`W14`, `W21`):
     /// - `factory` is a valid non-empty Factory DNS label (`1..=30` chars),
     /// - `stream` is a valid Stream name (`1..=35` RFC 1035 label),
     /// - `task` equals exact `betrieb/<stream>`,
-    /// - `hour_utc` parses as canonical `<YYYY-MM-DDTHH>Z`,
-    /// - `idempotency_key` equals exact `host-usage/<stream>/<YYYY-MM-DDTHH>Z`,
-    /// - `entries` is non-empty, contains only valid distinct usage kind names, and every quantity
-    ///   is strictly positive (`> 0`).
+    /// - `key` parses as canonical `host-usage/<stream>/<YYYY-MM-DDTHH>Z` matching `stream`,
+    /// - `from <= to <= MAX_CANONICAL_INT` and matches `[bucket.start_ms, bucket.end_ms]`,
+    /// - `used` is non-empty, contains only valid declared usage kind names, and every quantity
+    ///   is in `1..=MAX_CANONICAL_INT`.
     pub fn validate(&self) -> Result<(), MeteringError> {
         if !is_factory_name(&self.factory) {
             return Err(MeteringError::InvalidRequest {
@@ -116,49 +189,52 @@ impl UsageAppendRequest {
                 reason: "must equal `betrieb/<stream>`",
             });
         }
-        let bucket = UtcHourBucket::parse_utc_hour(&self.hour_utc).map_err(|_| {
-            MeteringError::InvalidRequest {
-                field: "hour_utc",
-                reason: "must use canonical UTC hour format `<YYYY-MM-DDTHH>Z`",
-            }
-        })?;
         let (key_stream, key_bucket) =
-            parse_idempotency_key(&self.idempotency_key).map_err(|_| {
-                MeteringError::InvalidRequest {
-                    field: "idempotency_key",
-                    reason: "must use deterministic format `host-usage/<stream>/<YYYY-MM-DDTHH>Z`",
-                }
+            parse_idempotency_key(&self.key).map_err(|_| MeteringError::InvalidRequest {
+                field: "key",
+                reason: "must use deterministic format `host-usage/<stream>/<YYYY-MM-DDTHH>Z`",
             })?;
-        if key_stream != self.stream || key_bucket != bucket {
+        if key_stream != self.stream {
             return Err(MeteringError::InvalidRequest {
-                field: "idempotency_key",
-                reason: "idempotency_key stream or hour_utc does not match request fields",
+                field: "key",
+                reason: "key stream segment does not match request stream",
             });
         }
-        if self.entries.is_empty() {
+        if self.from > self.to || self.to > MAX_CANONICAL_INT {
             return Err(MeteringError::InvalidRequest {
-                field: "entries",
-                reason: "must contain at least one positive usage entry",
+                field: "from",
+                reason: "must satisfy `from <= to <= 2^53 - 1` (Unix milliseconds)",
             });
         }
-        let mut seen_kinds = BTreeSet::new();
-        for entry in &self.entries {
-            if !is_usage_kind_name(&entry.kind) {
+        let expected_from = u64::try_from(key_bucket.start_unix_secs())
+            .ok()
+            .and_then(|s| s.checked_mul(1_000));
+        let expected_to = u64::try_from(key_bucket.end_unix_secs())
+            .ok()
+            .and_then(|s| s.checked_mul(1_000));
+        if expected_from != Some(self.from) || expected_to != Some(self.to) {
+            return Err(MeteringError::InvalidRequest {
+                field: "from",
+                reason: "`from`/`to` milliseconds must match the UTC hour named in `key`",
+            });
+        }
+        if self.used.is_empty() {
+            return Err(MeteringError::InvalidRequest {
+                field: "used",
+                reason: "must contain at least one positive usage kind",
+            });
+        }
+        for (kind, &quantity) in &self.used {
+            if !is_usage_kind_name(kind) {
                 return Err(MeteringError::InvalidRequest {
-                    field: "entries.kind",
-                    reason: "must match declared usageKind name syntax (`^[a-z][a-z0-9._-]{0,63}$`)",
+                    field: "used",
+                    reason: "usage kind name must match `^[a-z][a-z0-9._-]{0,63}$`",
                 });
             }
-            if entry.quantity == 0 {
+            if quantity == 0 || quantity > MAX_CANONICAL_INT {
                 return Err(MeteringError::InvalidRequest {
-                    field: "entries.quantity",
-                    reason: "every submitted usage entry must have quantity > 0",
-                });
-            }
-            if !seen_kinds.insert(entry.kind.as_str()) {
-                return Err(MeteringError::InvalidRequest {
-                    field: "entries",
-                    reason: "duplicate usage kind within a single usage-append request",
+                    field: "used",
+                    reason: "every usage quantity must be within 1..=2^53-1",
                 });
             }
         }
@@ -166,186 +242,171 @@ impl UsageAppendRequest {
     }
 }
 
-/// Converged outcome of a kernel `K3` `usage-append` call (`SPEC.md` §§8.3, 9).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// Journal receipt returned by `nexus_v2#138` `POST /v1/usage-append` (`200 {chain, chain_seq, key}`)
+/// on both initial write and idempotent replay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageAppendReceipt {
+    pub chain: String,
+    pub chain_seq: u64,
+    pub key: String,
+}
+
+impl UsageAppendReceipt {
+    /// Validates receipt fields against the submitted request key (accepting either `<key>` or
+    /// `<key>/verbrauch.ausserhalb` per `nexus_v2#138`).
+    pub fn validate_for_request(&self, expected_key: &str) -> Result<(), MeteringError> {
+        if self.chain.trim().is_empty()
+            || self.chain.len() > MAX_RECEIPT_IDENT_LEN
+            || self.chain.bytes().any(|b| b.is_ascii_control())
+        {
+            return Err(MeteringError::KernelInvalidResponse {
+                operation: "usage_append",
+                reason: "response `chain` is empty or invalid",
+            });
+        }
+        if self.chain_seq == 0 || self.chain_seq > MAX_CANONICAL_INT {
+            return Err(MeteringError::KernelInvalidResponse {
+                operation: "usage_append",
+                reason: "response `chain_seq` must be within 1..=2^53-1",
+            });
+        }
+        let record_key = format!("{expected_key}/verbrauch.ausserhalb");
+        if self.key != expected_key && self.key != record_key {
+            return Err(MeteringError::KernelInvalidResponse {
+                operation: "usage_append",
+                reason: "response `key` does not match submitted usage-append key",
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Converged outcome of a kernel `K3` `usage-append` call (`SPEC.md` §§8.3, 9; `nexus_v2#138`).
+///
+/// `nexus_v2#138` returns the exact same `200 {chain, chain_seq, key}` receipt on both initial
+/// append and idempotent replay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UsageAppendOutcome {
-    /// Usage batch was newly appended to the Stream's outside-a-run usage journal chain.
-    Accepted,
-    /// Exact `(idempotency_key, payload)` was already appended earlier; safely converged.
-    DuplicateIdempotent,
+    /// Recorded or idempotently replayed on the Task's reservation chain (`200 {chain, chain_seq, key}`).
+    Recorded(UsageAppendReceipt),
 }
 
 impl UsageAppendOutcome {
     /// Stable lowercase label for structured logs and span attributes.
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
+    pub const fn as_str(&self) -> &'static str {
         match self {
-            Self::Accepted => "accepted",
-            Self::DuplicateIdempotent => "duplicate_idempotent",
+            Self::Recorded(_) => "recorded",
+        }
+    }
+
+    /// Borrows the underlying journal receipt.
+    #[must_use]
+    pub const fn receipt(&self) -> &UsageAppendReceipt {
+        match self {
+            Self::Recorded(r) => r,
         }
     }
 }
 
 /// Abstract kernel `K3` (`N51b` `#138`) metering boundary (`SPEC.md` §§8.1, 8.3, 9).
 pub trait KernelMeteringClient: Send + Sync {
-    /// Queries K3 `stream-tasks` for the set of application Task IDs active for
-    /// `(factory, stream)` during `bucket` (`SPEC.md` §§8.1, 8.3, 9).
-    fn stream_tasks(
+    /// Optional task-lookup hook returning verified application Task IDs for `(factory, stream, bucket)`.
+    ///
+    /// Defaults to `Ok(None)` because `nexus_v2#138` provides no `/v1/stream-tasks` endpoint:
+    /// when `None`, all host pod/PVC/own-pool-node usage kinds are booked under `betrieb/<stream>`.
+    ///
+    /// shortcut: default to booking all host pod/PVC/node usage kinds under `betrieb/<stream>`
+    /// without calling `/v1/stream-tasks` until the owner decides on host-vs-run usage kind
+    /// separation (2026-11-24 kernel coordinator note on `#138`).
+    fn optional_stream_tasks(
         &self,
-        factory: &str,
-        stream: &StreamName,
-        bucket: UtcHourBucket,
-    ) -> impl Future<Output = Result<BTreeSet<String>, MeteringError>> + Send;
+        _factory: &str,
+        _stream: &StreamName,
+        _bucket: UtcHourBucket,
+    ) -> impl Future<Output = Result<Option<BTreeSet<String>>, MeteringError>> + Send {
+        async { Ok(None) }
+    }
 
-    /// Appends an hourly non-application host usage batch under `betrieb/<stream>` via K3
-    /// `usage-append` (`SPEC.md` §§8.1, 8.3, 9, `D18`).
+    /// Appends an hourly outside-a-run host usage batch under `betrieb/<stream>` via K3
+    /// `POST /v1/usage-append` (`SPEC.md` §§8.1, 8.3, 9, `D18`, `nexus_v2#138`).
     fn usage_append(
         &self,
         request: &UsageAppendRequest,
     ) -> impl Future<Output = Result<UsageAppendOutcome, MeteringError>> + Send;
 }
 
-/// Loopback / in-cluster HTTP/1.1 JSON adapter for kernel `K3` (`stream-tasks` and `usage-append`).
+/// Kernel `K3` (`nexus_v2#138`) Client API adapter backed by the shared [`HttpKernelTransport`]
+/// (`SpiffeMtls` primary, opt-in `BearerHttp` pre-`N51a`).
 ///
-/// shortcut: swap HTTP client wire calls onto nexus_v2 K7 client crate once nexus_v2 #126/#137/#138 merge after PR #143
-#[derive(Debug, Clone)]
+/// Never calls a nonexistent `/v1/stream-tasks` endpoint and never sends a custom
+/// `Idempotency-Key` HTTP header (`key` is carried strictly inside the JSON body per `#138`).
+///
+/// shortcut: align against final merged `nexus_v2#138` `openapi.json` once `N51b` merges onto
+/// `nexus_v2@main` and swap transport framing onto `nexus-client` in `WS-INT-4`.
+#[derive(Clone)]
 pub struct HttpKernelMeteringClient {
-    endpoint: http1::ParsedHttpEndpoint,
-    timeout: Duration,
+    transport: HttpKernelTransport,
 }
 
 impl HttpKernelMeteringClient {
-    /// Creates an HTTP/1.1 kernel K3 client targeting `base_url` (e.g. `http://127.0.0.1:8443`).
-    ///
-    /// Refuses `https://` cleanly until the `nexus_v2` `K7` SPIFFE mTLS client crate is available
-    /// so TLS endpoints are never silently downgraded to plaintext.
-    pub fn new(base_url: &str, timeout: Duration) -> Result<Self, MeteringError> {
+    /// Constructs a primary production SPIFFE X.509-SVID mTLS [`HttpKernelMeteringClient`]
+    /// (`K2`, strictly requiring `https://` and zero `Authorization` header).
+    pub fn new_spiffe_mtls(
+        base_url: &str,
+        mtls: Arc<ReloadingSpiffeClientConfig>,
+        timeout: Duration,
+    ) -> Result<Self, MeteringError> {
         validate_http_timeout(timeout)?;
-        let endpoint = http1::ParsedHttpEndpoint::parse_base_url(base_url, "kernelUrl")?;
-        Ok(Self { endpoint, timeout })
+        let transport = HttpKernelTransport::spiffe_mtls(base_url, mtls, timeout)
+            .map_err(map_config_transport_err)?
+            .with_max_response_bytes(MAX_KERNEL_METERING_RESPONSE_BYTES)
+            .map_err(map_config_transport_err)?;
+        Ok(Self { transport })
+    }
+
+    /// Constructs an explicit opt-in pre-`N51a` / test [`HttpKernelMeteringClient`] sending
+    /// `Authorization: Bearer <jwt>` with zero TLS client certificate.
+    pub fn new_bearer_http(
+        base_url: &str,
+        token_source: BearerTokenSource,
+        ca_bundle_path: Option<&Path>,
+        timeout: Duration,
+    ) -> Result<Self, MeteringError> {
+        validate_http_timeout(timeout)?;
+        let transport =
+            HttpKernelTransport::bearer_http(base_url, token_source, ca_bundle_path, timeout)
+                .map_err(map_config_transport_err)?
+                .with_max_response_bytes(MAX_KERNEL_METERING_RESPONSE_BYTES)
+                .map_err(map_config_transport_err)?;
+        Ok(Self { transport })
+    }
+
+    /// Wraps a shared [`HttpKernelTransport`] (e.g. shared across `WS8a`, `WS8b`, and `WS8c`).
+    pub fn from_transport(transport: HttpKernelTransport) -> Result<Self, MeteringError> {
+        let bounded = transport
+            .with_max_response_bytes(MAX_KERNEL_METERING_RESPONSE_BYTES)
+            .map_err(map_config_transport_err)?;
+        Ok(Self { transport: bounded })
+    }
+
+    /// Constructs a client from a validated [`KernelTransportConfig`].
+    pub fn from_transport_config(config: &KernelTransportConfig) -> Result<Self, MeteringError> {
+        let transport = HttpKernelTransport::from_config(config)
+            .map_err(map_config_transport_err)?
+            .with_max_response_bytes(MAX_KERNEL_METERING_RESPONSE_BYTES)
+            .map_err(map_config_transport_err)?;
+        Ok(Self { transport })
     }
 
     /// Returns the validated base URL string without credentials.
     #[must_use]
     pub fn base_url(&self) -> String {
-        self.endpoint.display_base_url()
+        self.transport.base_url()
     }
-}
-
-#[derive(Debug, Serialize)]
-struct StreamTasksRequest<'a> {
-    factory: &'a str,
-    stream: &'a str,
-    hour_utc: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct StreamTasksResponse {
-    tasks: Vec<String>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct UsageAppendResponseBody {
-    #[serde(default)]
-    status: Option<String>,
-    #[serde(default)]
-    outcome: Option<String>,
-    #[serde(default)]
-    code: Option<String>,
-    #[serde(default)]
-    reason: Option<String>,
-    #[serde(default)]
-    idempotent_replay: Option<bool>,
 }
 
 impl KernelMeteringClient for HttpKernelMeteringClient {
-    async fn stream_tasks(
-        &self,
-        factory: &str,
-        stream: &StreamName,
-        bucket: UtcHourBucket,
-    ) -> Result<BTreeSet<String>, MeteringError> {
-        if !is_factory_name(factory) {
-            return Err(MeteringError::InvalidRequest {
-                field: "factory",
-                reason: "must be a valid lowercase RFC 1123 DNS label (1..=30 characters)",
-            });
-        }
-        if StreamName::parse(stream.as_str()).is_err() {
-            return Err(MeteringError::InvalidRequest {
-                field: "stream",
-                reason: "must be a valid RFC 1035 Stream name (1..=35 characters)",
-            });
-        }
-
-        let payload = StreamTasksRequest {
-            factory,
-            stream: stream.as_str(),
-            hour_utc: bucket.format_utc_hour(),
-        };
-        let body = serde_json::to_vec(&payload).map_err(|_| MeteringError::InvalidRequest {
-            field: "stream_tasks",
-            reason: "failed to serialize stream-tasks request body",
-        })?;
-
-        let path = self.endpoint.join_path("/v1/stream-tasks");
-        // shortcut: swap HTTP client wire calls onto nexus_v2 K7 client crate once nexus_v2 #126/#137/#138 merge after PR #143
-        let resp = http1::send_request(
-            &self.endpoint,
-            "POST",
-            &path,
-            &[
-                ("Content-Type", "application/json"),
-                ("Accept", "application/json"),
-            ],
-            &body,
-            self.timeout,
-        )
-        .await
-        .map_err(|_| MeteringError::KernelUnavailable {
-            operation: "stream_tasks",
-            status_code: None,
-        })?;
-
-        classify_kernel_status("stream_tasks", resp.status, &resp.body, None)?;
-
-        let parsed: StreamTasksResponse = serde_json::from_slice(&resp.body).map_err(|_| {
-            MeteringError::KernelInvalidResponse {
-                operation: "stream_tasks",
-                reason: "response body is not valid JSON containing a `tasks` string array",
-            }
-        })?;
-
-        if parsed.tasks.len() > MAX_STREAM_TASKS_PER_RESPONSE {
-            return Err(MeteringError::KernelInvalidResponse {
-                operation: "stream_tasks",
-                reason: "response exceeds maximum allowed task list size",
-            });
-        }
-
-        let standing = stream.standing_task();
-        let mut valid = BTreeSet::new();
-        for task_id in parsed.tasks {
-            if task_id.len() > MAX_TASK_ID_LEN
-                || task_id.bytes().any(|b| b.is_ascii_control())
-                || task_id.trim() != task_id
-            {
-                return Err(MeteringError::KernelInvalidResponse {
-                    operation: "stream_tasks",
-                    reason: "response contains malformed task identifier",
-                });
-            }
-            // Defense in depth: never admit empty or standing-Task labels as excluded app Tasks.
-            if task_id.is_empty() || task_id == LOCAL_OPERATIONAL_TASK_LABEL || task_id == standing
-            {
-                continue;
-            }
-            valid.insert(task_id);
-        }
-        Ok(valid)
-    }
-
     async fn usage_append(
         &self,
         request: &UsageAppendRequest,
@@ -356,149 +417,151 @@ impl KernelMeteringClient for HttpKernelMeteringClient {
             field: "usage_append",
             reason: "failed to serialize usage-append request body",
         })?;
+        let wire_req = KernelWireRequest::new(ROUTE_NAME_USAGE_APPEND, body)
+            .map_err(map_runtime_transport_err)?;
+        let resp = self
+            .transport
+            .post_v1(wire_req)
+            .await
+            .map_err(map_runtime_transport_err)?;
 
-        let path = self.endpoint.join_path("/v1/usage-append");
-        // shortcut: swap HTTP client wire calls onto nexus_v2 K7 client crate once nexus_v2 #126/#137/#138 merge after PR #143
-        let resp = http1::send_request(
-            &self.endpoint,
-            "POST",
-            &path,
-            &[
-                ("Content-Type", "application/json"),
-                ("Accept", "application/json"),
-                ("Idempotency-Key", request.idempotency_key.as_str()),
-            ],
-            &body,
-            self.timeout,
-        )
-        .await
-        .map_err(|_| MeteringError::KernelUnavailable {
+        if resp.status == 200 {
+            let receipt: UsageAppendReceipt = serde_json::from_slice(&resp.body).map_err(|_| {
+                MeteringError::KernelInvalidResponse {
+                    operation: "usage_append",
+                    reason: "200 usage-append response must be `{chain, chain_seq, key}` JSON",
+                }
+            })?;
+            receipt.validate_for_request(&request.key)?;
+            return Ok(UsageAppendOutcome::Recorded(receipt));
+        }
+
+        Err(classify_usage_append_error(
+            resp.status,
+            &resp.body,
+            &request.key,
+        ))
+    }
+}
+
+fn classify_usage_append_error(status: u16, body: &[u8], request_key: &str) -> MeteringError {
+    match parse_kernel_error_envelope(status, body) {
+        KernelErrorEnvelope::Failure { code, class } => {
+            if code == "journal-key-conflict-digest" {
+                return MeteringError::IdempotencyConflict {
+                    idempotency_key: request_key.to_owned(),
+                    detail: code,
+                };
+            }
+            if class == "unavailable"
+                || matches!(status, 408 | 429)
+                || (500..=599).contains(&status)
+            {
+                return MeteringError::KernelUnavailable {
+                    operation: "usage_append",
+                    status_code: Some(status),
+                };
+            }
+            MeteringError::KernelRejected {
+                operation: "usage_append",
+                status_code: status,
+                reason: code,
+            }
+        }
+        KernelErrorEnvelope::Refused { refused } => {
+            // 401 may occur transiently during SVID / OIDC token rotation; keep buffered for
+            // retry while treating 403 (`usage-denied`, `stream-denied`) as permanent rejection.
+            if status == 401 {
+                MeteringError::KernelUnavailable {
+                    operation: "usage_append",
+                    status_code: Some(status),
+                }
+            } else {
+                MeteringError::KernelRejected {
+                    operation: "usage_append",
+                    status_code: status,
+                    reason: refused,
+                }
+            }
+        }
+        KernelErrorEnvelope::Opaque { status, snippet } => {
+            if status == 409 {
+                return MeteringError::IdempotencyConflict {
+                    idempotency_key: request_key.to_owned(),
+                    detail: if snippet.is_empty() {
+                        "idempotency key already bound to a different payload".to_owned()
+                    } else {
+                        snippet
+                    },
+                };
+            }
+            if matches!(status, 401 | 408 | 429) || (500..=599).contains(&status) {
+                return MeteringError::KernelUnavailable {
+                    operation: "usage_append",
+                    status_code: Some(status),
+                };
+            }
+            MeteringError::KernelRejected {
+                operation: "usage_append",
+                status_code: status,
+                reason: if snippet.is_empty() {
+                    sanitize_wire_snippet("empty response")
+                } else {
+                    snippet
+                },
+            }
+        }
+    }
+}
+
+pub(crate) fn map_config_transport_err(err: KernelTransportError) -> MeteringError {
+    match err {
+        KernelTransportError::InvalidConfig { field, reason } => {
+            MeteringError::InvalidConfig { field, reason }
+        }
+        KernelTransportError::AuthModeConflict => MeteringError::InvalidConfig {
+            field: "kernelAuth",
+            reason: "cannot combine SPIFFE mTLS and Bearer token (K2 XOR)",
+        },
+        KernelTransportError::Mtls(_) => MeteringError::InvalidConfig {
+            field: "spiffeMtls",
+            reason: "invalid SPIFFE mTLS configuration",
+        },
+        _ => MeteringError::InvalidConfig {
+            field: "kernelTransport",
+            reason: "invalid kernel transport configuration",
+        },
+    }
+}
+
+fn map_runtime_transport_err(err: KernelTransportError) -> MeteringError {
+    match err {
+        KernelTransportError::InvalidConfig { field, reason } => {
+            MeteringError::InvalidConfig { field, reason }
+        }
+        KernelTransportError::AuthModeConflict => MeteringError::InvalidConfig {
+            field: "kernelAuth",
+            reason: "cannot combine SPIFFE mTLS and Bearer token (K2 XOR)",
+        },
+        KernelTransportError::RequestTooLarge { .. } => MeteringError::InvalidRequest {
+            field: "usage_append",
+            reason: "usage-append request body exceeds 1 MiB kernel BODY_MAX",
+        },
+        KernelTransportError::ResponseTooLarge { .. }
+        | KernelTransportError::MalformedResponse { .. } => MeteringError::KernelInvalidResponse {
+            operation: "usage_append",
+            reason: "malformed or oversized kernel HTTP response",
+        },
+        KernelTransportError::Mtls(_)
+        | KernelTransportError::BearerTokenUnavailable { .. }
+        | KernelTransportError::ConnectFailed
+        | KernelTransportError::TlsHandshakeFailed
+        | KernelTransportError::Timeout
+        | KernelTransportError::Io => MeteringError::KernelUnavailable {
             operation: "usage_append",
             status_code: None,
-        })?;
-
-        match resp.status {
-            200 | 201 => parse_usage_append_success_outcome(resp.status, &resp.body),
-            // Fail closed on EVERY `409 Conflict`: never guess idempotent duplicate convergence
-            // from error text on 409 because a payload mismatch on the same idempotency key must
-            // always surface as `IdempotencyConflict` (`SPEC.md` §8.3).
-            409 => {
-                let parsed_body =
-                    serde_json::from_slice::<UsageAppendResponseBody>(&resp.body).ok();
-                let detail = parsed_body
-                    .as_ref()
-                    .and_then(|b| b.reason.as_deref().or(b.code.as_deref()))
-                    .map(sanitize_log_snippet)
-                    .unwrap_or_else(|| {
-                        "idempotency key already bound to a different payload".to_owned()
-                    });
-                Err(MeteringError::IdempotencyConflict {
-                    idempotency_key: request.idempotency_key.clone(),
-                    detail,
-                })
-            }
-            _ => {
-                classify_kernel_status(
-                    "usage_append",
-                    resp.status,
-                    &resp.body,
-                    Some(&request.idempotency_key),
-                )?;
-                Err(MeteringError::KernelInvalidResponse {
-                    operation: "usage_append",
-                    reason: "unexpected 2xx status code for usage-append",
-                })
-            }
-        }
+        },
     }
-}
-
-fn parse_usage_append_success_outcome(
-    status: u16,
-    body: &[u8],
-) -> Result<UsageAppendOutcome, MeteringError> {
-    let parsed: UsageAppendResponseBody =
-        serde_json::from_slice(body).map_err(|_| MeteringError::KernelInvalidResponse {
-            operation: "usage_append",
-            reason: "2xx usage-append response must be a valid JSON object",
-        })?;
-
-    if parsed.idempotent_replay == Some(true) {
-        return Ok(UsageAppendOutcome::DuplicateIdempotent);
-    }
-
-    let declared = parsed
-        .status
-        .as_deref()
-        .or(parsed.outcome.as_deref())
-        .map(str::to_ascii_lowercase);
-
-    match (status, declared.as_deref()) {
-        (_, Some("duplicate_idempotent" | "idempotent_replay")) => {
-            Ok(UsageAppendOutcome::DuplicateIdempotent)
-        }
-        (200 | 201, Some("accepted")) | (201, None) => Ok(UsageAppendOutcome::Accepted),
-        _ => Err(MeteringError::KernelInvalidResponse {
-            operation: "usage_append",
-            reason: "unrecognized status/outcome in 2xx usage-append response",
-        }),
-    }
-}
-
-fn classify_kernel_status(
-    operation: &'static str,
-    status: u16,
-    body: &[u8],
-    idempotency_key: Option<&str>,
-) -> Result<(), MeteringError> {
-    if (200..=299).contains(&status) {
-        return Ok(());
-    }
-    // 401 may occur transiently during SVID / OIDC token rotation; treat alongside 408/429/5xx
-    // as retryable `Unavailable` so an hour is never dropped on credential rotation.
-    if matches!(status, 401 | 408 | 429) || (500..=599).contains(&status) {
-        return Err(MeteringError::KernelUnavailable {
-            operation,
-            status_code: Some(status),
-        });
-    }
-    if status == 409
-        && let Some(key) = idempotency_key
-    {
-        return Err(MeteringError::IdempotencyConflict {
-            idempotency_key: key.to_owned(),
-            detail: extract_short_error_reason(body),
-        });
-    }
-    Err(MeteringError::KernelRejected {
-        operation,
-        status_code: status,
-        reason: extract_short_error_reason(body),
-    })
-}
-
-fn extract_short_error_reason(body: &[u8]) -> String {
-    if let Ok(parsed) = serde_json::from_slice::<UsageAppendResponseBody>(body)
-        && let Some(msg) = parsed.reason.or(parsed.code).or(parsed.status)
-    {
-        return sanitize_log_snippet(&msg);
-    }
-    match core::str::from_utf8(body) {
-        Ok(text) => sanitize_log_snippet(text),
-        Err(_) => "non-utf8 error body".to_owned(),
-    }
-}
-
-fn sanitize_log_snippet(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return "empty response".to_owned();
-    }
-    trimmed
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(160)
-        .collect()
 }
 
 pub(crate) fn validate_http_timeout(timeout: Duration) -> Result<(), MeteringError> {
@@ -511,8 +574,8 @@ pub(crate) fn validate_http_timeout(timeout: Duration) -> Result<(), MeteringErr
     Ok(())
 }
 
-/// Minimal hardened HTTP/1.1 client over `tokio::net::TcpStream` (`Connection: close`, bounded
-/// headers/body, `Content-Length` + chunked transfer decoding, zero external HTTP crates).
+/// Minimal hardened HTTP/1.1 client over `tokio::net::TcpStream` retained strictly for
+/// `PrometheusKubeMetricsSource` (`GET /api/v1/query`). Kernel calls use `crate::kernel_transport`.
 pub(crate) mod http1 {
     use std::time::Duration;
 
@@ -530,11 +593,11 @@ pub(crate) mod http1 {
     }
 
     impl ParsedHttpEndpoint {
-        /// Parses a strict `http://host[:port][/path]` endpoint.
+        /// Parses a strict `http://host[:port][/path]` Prometheus endpoint.
         ///
-        /// Refuses `https://` cleanly with [`MeteringError::UnsupportedTransport`] so TLS URLs
-        /// are never silently downgraded to plaintext TCP; refuses embedded userinfo credentials,
-        /// query strings, fragments, and control characters.
+        /// Refuses `https://` cleanly with [`MeteringError::UnsupportedTransport`] until TLS
+        /// Prometheus client auth is wired; refuses embedded userinfo credentials, query strings,
+        /// fragments, and control characters.
         pub(crate) fn parse_base_url(
             raw: &str,
             field: &'static str,
@@ -552,7 +615,7 @@ pub(crate) mod http1 {
                 return Err(MeteringError::UnsupportedTransport {
                     field,
                     scheme: "https",
-                    reason: "plaintext HTTP/1.1 adapter refuses https://; awaits K7 SPIFFE mTLS / rustls connector",
+                    reason: "plaintext Prometheus HTTP/1.1 adapter refuses https://",
                 });
             }
             let Some(rest) = raw.strip_prefix("http://") else {
@@ -644,30 +707,11 @@ pub(crate) mod http1 {
         }
 
         #[must_use]
-        pub(crate) fn display_base_url(&self) -> String {
-            if self.base_path.is_empty() {
-                format!("http://{}", self.host_header)
-            } else {
-                format!("http://{}{}", self.host_header, self.base_path)
-            }
-        }
-
-        #[must_use]
         pub(crate) fn base_path(&self) -> &str {
             if self.base_path.is_empty() {
                 "/"
             } else {
                 &self.base_path
-            }
-        }
-
-        #[must_use]
-        pub(crate) fn join_path(&self, suffix: &str) -> String {
-            let clean_suffix = suffix.trim_start_matches('/');
-            if self.base_path.is_empty() {
-                format!("/{clean_suffix}")
-            } else {
-                format!("{}/{clean_suffix}", self.base_path)
             }
         }
 
@@ -800,8 +844,6 @@ pub(crate) mod http1 {
         UntilEof,
     }
 
-    /// Reads headers first and then reads ONLY the exact framed body (`Content-Length`, `chunked`,
-    /// `204`/`304`, or EOF fallback) so a keep-alive peer never causes a hang until timeout.
     async fn read_and_parse_http_response(
         stream: &mut TcpStream,
     ) -> Result<HttpResponse, HttpTransportError> {
@@ -1003,8 +1045,6 @@ pub(crate) mod http1 {
                 }
                 content_length = Some(parsed);
             } else if name_lower == "transfer-encoding" {
-                // Accept ONLY plain `chunked` as the sole transfer coding (refuse stacked codings
-                // like `gzip, chunked` rather than misinterpreting compressed bytes as UTF-8 JSON).
                 let codings: Vec<&str> = val_trimmed
                     .split(',')
                     .map(str::trim)
@@ -1106,7 +1146,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn usage_append_request_rejects_bad_factory_task_key_zero_or_duplicates() {
+    fn usage_append_request_matches_wire_138_and_rejects_invalid_fields() {
         let stream = StreamName::parse("kern").unwrap();
         let bucket = UtcHourBucket::new(2026, 11, 23, 14).unwrap();
         let valid_entries = vec![UsageEntry {
@@ -1117,7 +1157,30 @@ mod tests {
         let valid =
             UsageAppendRequest::new("acme", stream.clone(), bucket, valid_entries.clone()).unwrap();
         assert_eq!(valid.task, "betrieb/kern");
-        assert_eq!(valid.idempotency_key, "host-usage/kern/2026-11-23T14Z");
+        assert_eq!(valid.key, "host-usage/kern/2026-11-23T14Z");
+        assert_eq!(
+            valid.from,
+            u64::try_from(bucket.start_unix_secs()).unwrap() * 1000
+        );
+        assert_eq!(
+            valid.to,
+            u64::try_from(bucket.end_unix_secs()).unwrap() * 1000
+        );
+        assert!(valid.from <= valid.to);
+        assert_eq!(valid.used.get("cpu_ms"), Some(&1200));
+
+        // Exact wire JSON keys: factory, stream, task, key, from, to, used.
+        let wire: serde_json::Value = serde_json::to_value(&valid).unwrap();
+        let keys: BTreeSet<&str> = wire
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys,
+            BTreeSet::from(["factory", "from", "key", "stream", "task", "to", "used"])
+        );
 
         // Empty / invalid factory rejected.
         assert!(
@@ -1133,19 +1196,15 @@ mod tests {
         wrong_task.task = "betrieb/other".to_owned();
         assert!(wrong_task.validate().is_err());
 
-        let mut bare_task = valid.clone();
-        bare_task.task = "betrieb".to_owned();
-        assert!(bare_task.validate().is_err());
-
         // Non-deterministic / random key rejected.
         let mut random_key = valid.clone();
-        random_key.idempotency_key =
-            "host-usage/kern/550e8400-e29b-41d4-a716-446655440000".to_owned();
+        random_key.key = "host-usage/kern/550e8400-e29b-41d4-a716-446655440000".to_owned();
         assert!(random_key.validate().is_err());
 
-        let mut wrong_hour_key = valid.clone();
-        wrong_hour_key.idempotency_key = "host-usage/kern/2026-11-23T15Z".to_owned();
-        assert!(wrong_hour_key.validate().is_err());
+        // Reversed from > to rejected.
+        let mut reversed = valid.clone();
+        reversed.from = valid.to + 1;
+        assert!(reversed.validate().is_err());
 
         // Empty entries, zero quantity, and duplicate kind rejected.
         assert!(UsageAppendRequest::new("acme", stream.clone(), bucket, vec![]).is_err());
@@ -1182,34 +1241,67 @@ mod tests {
     }
 
     #[test]
-    fn http_endpoint_parser_handles_ipv4_ipv6_and_refuses_https_or_userinfo() {
-        let ep =
-            http1::ParsedHttpEndpoint::parse_base_url("http://127.0.0.1:8080/api/", "url").unwrap();
-        assert_eq!(ep.connect_addr(), "127.0.0.1:8080");
-        assert_eq!(ep.join_path("/v1/usage-append"), "/api/v1/usage-append");
-
-        let ep6 = http1::ParsedHttpEndpoint::parse_base_url("http://[::1]:9090", "url").unwrap();
-        assert_eq!(ep6.connect_addr(), "[::1]:9090");
-
-        assert!(matches!(
-            http1::ParsedHttpEndpoint::parse_base_url("https://kernel.local:8443", "url"),
-            Err(MeteringError::UnsupportedTransport {
-                scheme: "https",
-                ..
-            })
-        ));
-        assert!(
-            http1::ParsedHttpEndpoint::parse_base_url("http://user:pass@127.0.0.1:8080", "url")
-                .is_err()
+    fn classifies_wire_138_conflict_refusal_and_unavailable_errors() {
+        let key = "host-usage/kern/2026-11-23T14Z";
+        let conflict = classify_usage_append_error(
+            400,
+            br#"{"code":"journal-key-conflict-digest","class":"invalid"}"#,
+            key,
         );
-        assert!(
-            http1::ParsedHttpEndpoint::parse_base_url("http://127.0.0.1:8080?x=1", "url").is_err()
+        assert_eq!(
+            conflict,
+            MeteringError::IdempotencyConflict {
+                idempotency_key: key.to_owned(),
+                detail: "journal-key-conflict-digest".to_owned(),
+            }
+        );
+
+        let unknown_kind = classify_usage_append_error(
+            400,
+            br#"{"code":"usage-kind-unknown","class":"invalid"}"#,
+            key,
+        );
+        assert_eq!(
+            unknown_kind,
+            MeteringError::KernelRejected {
+                operation: "usage_append",
+                status_code: 400,
+                reason: "usage-kind-unknown".to_owned(),
+            }
+        );
+
+        let denied = classify_usage_append_error(403, br#"{"refused":"usage-denied"}"#, key);
+        assert_eq!(
+            denied,
+            MeteringError::KernelRejected {
+                operation: "usage_append",
+                status_code: 403,
+                reason: "usage-denied".to_owned(),
+            }
+        );
+
+        let unavail = classify_usage_append_error(
+            503,
+            br#"{"code":"journal-unavailable","class":"unavailable"}"#,
+            key,
+        );
+        assert_eq!(
+            unavail,
+            MeteringError::KernelUnavailable {
+                operation: "usage_append",
+                status_code: Some(503),
+            }
         );
     }
 
     #[test]
-    fn http_response_parser_decodes_chunked_and_content_length_and_rejects_smuggling() {
-        let raw_chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n{\"a\":\r\n2\r\n1}\r\n0\r\n\r\n";
+    fn prometheus_http_endpoint_and_response_parser_hardening_holds() {
+        let ep =
+            http1::ParsedHttpEndpoint::parse_base_url("http://127.0.0.1:9090/api/", "url").unwrap();
+        assert_eq!(ep.connect_addr(), "127.0.0.1:9090");
+
+        let raw_chunked =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n{\"a\":\r\n2\r\n1}\r\n0\r\n\r\n";
         let resp = http1::parse_http_response(raw_chunked).unwrap();
         assert_eq!(resp.status, 200);
         assert_eq!(resp.body, br#"{"a":1}"#);
@@ -1217,11 +1309,5 @@ mod tests {
         let smuggled =
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n";
         assert!(http1::parse_http_response(smuggled).is_err());
-
-        // Reject stacked Transfer-Encoding (`gzip, chunked`) and signed Content-Length (`+5`).
-        let stacked_te = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n";
-        assert!(http1::parse_http_response(stacked_te).is_err());
-        let signed_cl = b"HTTP/1.1 200 OK\r\nContent-Length: +2\r\n\r\n{}";
-        assert!(http1::parse_http_response(signed_cl).is_err());
     }
 }

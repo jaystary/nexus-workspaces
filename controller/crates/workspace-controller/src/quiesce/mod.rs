@@ -32,9 +32,10 @@ pub use activity::{
 };
 pub use client::{
     DEFAULT_KERNEL_TIMEOUT_SECS, HttpKernelQuiesceClient, KernelQuiesceClient,
-    MAX_KERNEL_HEADER_BYTES, MAX_KERNEL_RESPONSE_BYTES, MAX_KERNEL_TIMEOUT_SECS,
-    MIN_KERNEL_TIMEOUT_MS, QuiesceAck, QuiesceError, ROUTE_STREAM_OPEN, ROUTE_STREAM_QUIESCE,
-    ROUTE_STREAM_RESUME, StreamIdentityRequest, StreamOpenStatus, validate_factory_and_stream,
+    MAX_KERNEL_RESPONSE_BYTES, MAX_KERNEL_TIMEOUT_SECS, MIN_KERNEL_TIMEOUT_MS, OpenHoldRef,
+    OpenTimerRef, QuiesceAck, QuiesceError, ROUTE_NAME_STREAM_OPEN, ROUTE_NAME_STREAM_QUIESCE,
+    ROUTE_NAME_STREAM_RESUME, ROUTE_STREAM_OPEN, ROUTE_STREAM_QUIESCE, ROUTE_STREAM_RESUME,
+    StreamIdentityRequest, StreamOpenStatus, StreamQuiesceRequest, validate_factory_and_stream,
     validate_factory_name,
 };
 pub use reconciler::{
@@ -54,8 +55,7 @@ pub fn spawn_kube_quiesce_reconciler(
     config: QuiesceConfig,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Result<JoinHandle<()>, QuiesceError> {
-    let kernel_client =
-        HttpKernelQuiesceClient::new(config.kernel_base_url(), config.request_timeout())?;
+    let kernel_client = HttpKernelQuiesceClient::from_transport_config(config.kernel_transport())?;
     let source = KubeQuiesceStreamSource::new(client, config.clone());
 
     tracing::info!(

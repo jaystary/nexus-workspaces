@@ -896,6 +896,8 @@ impl AsyncTlsServerStream {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Http1Response {
     pub status_code: u16,
+    /// Optional W3C `traceparent` header echoed by the peer (e.g. `kernel-node`).
+    pub traceparent: Option<String>,
     pub body: Vec<u8>,
 }
 
@@ -1045,6 +1047,7 @@ async fn execute_http1_exchange(
 
     let mut content_length: Option<usize> = None;
     let mut is_chunked = false;
+    let mut traceparent: Option<String> = None;
     for line in lines {
         if line.starts_with([' ', '\t']) {
             return Err(Http1Error::MalformedResponse(
@@ -1087,6 +1090,12 @@ async fn execute_http1_exchange(
                     "unsupported Transfer-Encoding",
                 ));
             }
+        } else if key.eq_ignore_ascii_case("traceparent")
+            && !val.is_empty()
+            && val.len() <= 128
+            && !val.bytes().any(|b| b.is_ascii_control())
+        {
+            traceparent = Some(val.to_owned());
         }
     }
 
@@ -1132,7 +1141,11 @@ async fn execute_http1_exchange(
         ));
     };
 
-    Ok(Http1Response { status_code, body })
+    Ok(Http1Response {
+        status_code,
+        traceparent,
+        body,
+    })
 }
 
 async fn read_chunked_response_body(

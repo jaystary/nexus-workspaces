@@ -45,9 +45,10 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing_subscriber::fmt::MakeWriter;
 use workspace_controller::gate::{
-    AsyncTlsServerStream, CodeGateRequest, CodeGateResponse, DetachedPruneReporterHook,
-    FailClosedPreGateHook, KernelGateClient, KernelGateError, MtlsError, MtlsHttpKernelGateClient,
-    PrGatePipeline, ReloadingSpiffeClientConfig, SpiffeMtlsConfig, verify_exact_spiffe_uri_san,
+    AsyncTlsServerStream, CodeChangeBody, CodeGateRequest, CodeGateResponse,
+    DetachedPruneReporterHook, FailClosedPreGateHook, GateRuleResult, KernelGateClient,
+    KernelGateError, MtlsError, MtlsHttpKernelGateClient, PrGatePipeline,
+    ReloadingSpiffeClientConfig, SpiffeMtlsConfig, verify_exact_spiffe_uri_san,
 };
 use workspace_controller::git::{
     CommitStatusState, FileTokenProvider, FileWebhookSecretSource, ForgejoConfig,
@@ -549,9 +550,17 @@ impl MockKernelServer {
                                     "200 OK",
                                     serde_json::to_string(&CodeGateResponse {
                                         open: true,
-                                        decision_id,
-                                        reason_code: "gate_open".to_owned(),
-                                        risk_class,
+                                        class: risk_class,
+                                        results: vec![GateRuleResult {
+                                            rule: "code".to_owned(),
+                                            outcome: "erfuellt".to_owned(),
+                                            message: String::new(),
+                                        }],
+                                        chain: "evidenz/mock".to_owned(),
+                                        chain_seq: 1,
+                                        key: decision_id,
+                                        digest: format!("sha256:{}", "b".repeat(64)),
+                                        sig: "c".repeat(128),
                                     })
                                     .unwrap(),
                                 ),
@@ -563,15 +572,24 @@ impl MockKernelServer {
                                     "200 OK",
                                     serde_json::to_string(&CodeGateResponse {
                                         open: false,
-                                        decision_id,
-                                        reason_code,
-                                        risk_class,
+                                        class: risk_class,
+                                        results: vec![GateRuleResult {
+                                            rule: "code".to_owned(),
+                                            outcome: "verletzt".to_owned(),
+                                            message: reason_code,
+                                        }],
+                                        chain: "evidenz/mock".to_owned(),
+                                        chain_seq: 2,
+                                        key: decision_id,
+                                        digest: format!("sha256:{}", "d".repeat(64)),
+                                        sig: "e".repeat(128),
                                     })
                                     .unwrap(),
                                 ),
                                 MockKernelBehavior::HttpStatus(503) => (
                                     "503 Service Unavailable",
-                                    "{\"error\":\"kernel unavailable\"}".to_owned(),
+                                    "{\"code\":\"signer-unavailable\",\"class\":\"unavailable\"}"
+                                        .to_owned(),
                                 ),
                                 MockKernelBehavior::HttpStatus(code) => (
                                     if code == 500 {
@@ -579,7 +597,11 @@ impl MockKernelServer {
                                     } else {
                                         "403 Forbidden"
                                     },
-                                    "{\"error\":\"rejected\"}".to_owned(),
+                                    if code == 500 {
+                                        "{\"error\":\"internal\"}".to_owned()
+                                    } else {
+                                        "{\"refused\":\"gate-denied\"}".to_owned()
+                                    },
                                 ),
                                 MockKernelBehavior::MalformedJson => {
                                     ("200 OK", "{\"open\": \"not-a-bool\"}".to_owned())
@@ -1448,7 +1470,21 @@ async fn end_to_end_hmac_overlap_forged_payload_valid_invalid_closed_and_503_fai
     assert!(!kernel.saw_any_authorization_header());
     assert_eq!(kernel.requests().len(), 1);
     assert_eq!(kernel.requests()[0].kind, "code");
-    assert_eq!(kernel.requests()[0].head_sha, head_valid_resize);
+    assert_eq!(kernel.requests()[0].factory, "nordwerk");
+    assert_eq!(kernel.requests()[0].stream, "lagerplanung");
+    assert_eq!(kernel.requests()[0].task, "betrieb/lagerplanung");
+    assert_eq!(
+        kernel.requests()[0].objects,
+        vec!["streams/lagerplanung.yaml".to_owned()]
+    );
+    assert_eq!(
+        kernel.requests()[0].body.repository,
+        "nordwerk/declarations"
+    );
+    assert_eq!(kernel.requests()[0].body.pull_request, 12);
+    assert_eq!(kernel.requests()[0].body.base_sha, base_sha);
+    assert_eq!(kernel.requests()[0].body.head_sha, head_valid_resize);
+    assert!(kernel.requests()[0].evidence.is_empty());
     // M5: 7 declaration files in base + 7 in head, 6 identical by blob SHA -> only 8 raw fetches!
     assert_eq!(
         git_srv.raw_fetch_count(),
@@ -2029,19 +2065,23 @@ async fn spiffe_mtls_hot_reload_timeout_and_untrusted_cert_or_unreachable_kernel
     .unwrap();
 
     let req = CodeGateRequest::new(
-        "https://git.nordwerk.example.org/nordwerk/declarations.git",
-        101,
-        "1".repeat(40),
-        "2".repeat(40),
-        true,
-        true,
-        true,
+        "nordwerk",
+        "lagerplanung",
+        "betrieb/lagerplanung",
+        vec!["streams/lagerplanung.yaml".to_owned()],
+        CodeChangeBody {
+            repository: "nordwerk/declarations".to_owned(),
+            pull_request: 101,
+            base_sha: "1".repeat(40),
+            head_sha: "2".repeat(40),
+        },
+        1_795_496_810_479,
     );
 
     // 1. Call 1 succeeds with Gen-1 SPIFFE credentials without touching any identity service (K2).
     let resp1 = client.evaluate_code_gate(&req).await.unwrap();
     assert!(resp1.open);
-    assert_eq!(resp1.decision_id, "dec-gen1");
+    assert_eq!(resp1.decision_id(), "dec-gen1");
     assert_eq!(reloading.reload_count(), 1);
 
     // 2. Kernel hang exceeds client timeout -> typed Timeout error (fail closed!).
@@ -2063,7 +2103,7 @@ async fn spiffe_mtls_hot_reload_timeout_and_untrusted_cert_or_unreachable_kernel
     let _ = pki_v2.write_client_files(tmp.path());
     let resp2 = client.evaluate_code_gate(&req).await.unwrap();
     assert!(resp2.open);
-    assert_eq!(resp2.decision_id, "dec-gen2");
+    assert_eq!(resp2.decision_id(), "dec-gen2");
     assert_eq!(reloading.reload_count(), 2);
 
     // 5. Valid CA cert with WRONG server SPIFFE ID (Stream impersonating kernel) rejected!
@@ -2443,11 +2483,24 @@ impl KernelGateClient for PlantedFailOpenKernelClient {
     ) -> Result<CodeGateResponse, KernelGateError> {
         match self.inner.evaluate_code_gate(request).await {
             Ok(resp) => Ok(resp),
-            Err(KernelGateError::HttpStatus { status_code: 503 }) => Ok(CodeGateResponse {
+            Err(
+                KernelGateError::KernelFailure {
+                    status_code: 503, ..
+                }
+                | KernelGateError::HttpStatus { status_code: 503 },
+            ) => Ok(CodeGateResponse {
                 open: true,
-                decision_id: "planted-fail-open".to_owned(),
-                reason_code: "planted_bug".to_owned(),
-                risk_class: 2,
+                class: 2,
+                results: vec![GateRuleResult {
+                    rule: "planted_bug".to_owned(),
+                    outcome: "erfuellt".to_owned(),
+                    message: String::new(),
+                }],
+                chain: "evidenz/mock".to_owned(),
+                chain_seq: 1,
+                key: "planted-fail-open".to_owned(),
+                digest: format!("sha256:{}", "b".repeat(64)),
+                sig: "c".repeat(128),
             }),
             Err(err) => Err(err),
         }
@@ -2541,12 +2594,24 @@ async fn exhaustive_kernel_error_fail_closed_and_planted_faults_caught() {
             detail: "connection refused",
         },
         KernelGateError::Timeout,
+        KernelGateError::Refused {
+            status_code: 403,
+            refused: "gate-denied".to_owned(),
+        },
+        KernelGateError::KernelFailure {
+            status_code: 503,
+            code: "signer-unavailable".to_owned(),
+            class: "unavailable".to_owned(),
+        },
         KernelGateError::HttpStatus { status_code: 503 },
         KernelGateError::HttpStatus { status_code: 500 },
         KernelGateError::HttpStatus { status_code: 403 },
         KernelGateError::ResponseTooLarge { limit_bytes: 1024 },
         KernelGateError::MalformedResponse {
             reason: "truncated JSON",
+        },
+        KernelGateError::SignatureInvalid {
+            reason: "bad Ed25519 signature",
         },
     ];
     for err in all_kernel_errors {
@@ -2585,10 +2650,7 @@ async fn exhaustive_kernel_error_fail_closed_and_planted_faults_caught() {
     let real_outcome = real_pipeline.evaluate_pull_request(55).await.unwrap();
     assert!(!real_outcome.gate_open);
     assert_eq!(real_outcome.gate_status, CommitStatusState::Error);
-    assert_eq!(
-        real_outcome.kernel_error_code,
-        Some("kernel-gate-http-status")
-    );
+    assert_eq!(real_outcome.kernel_error_code, Some("kernel-gate-failure"));
 
     let planted_pipeline = PrGatePipeline::new(
         ForgejoGitAdapter::new(forgejo_cfg, FileTokenProvider::new(token_file)),
