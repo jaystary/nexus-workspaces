@@ -132,7 +132,6 @@ BASE_NAMESPACE_WHITELIST: frozenset[tuple[str, str]] = frozenset(
 
 CNI_KIND_TO_GROUP: dict[str, str] = {
     "CiliumNetworkPolicy": "cilium.io",
-    "CalicoNetworkPolicy": "crd.projectcalico.org",
 }
 
 OBJECT_META_SCHEMA: dict[str, Any] = {
@@ -987,8 +986,8 @@ class InstallationArgoCDChartTests(unittest.TestCase):
         for forbidden_in_sl in (
             "nordwerk",
             "argocd-sys",
-            "CiliumNetworkPolicy",
-            "cilium.io",
+            "CalicoNetworkPolicy",
+            "crd.projectcalico.org",
             "registry.nordwerk.example.org",
             "git.nordwerk.example.org",
             "example.invalid",
