@@ -1,13 +1,13 @@
 //! In-cluster controller runtime (`workspace-controller serve`).
 //!
-//! Feature: WS4a, WS5, WS6, WS7, WS8a, WS8b
+//! Feature: WS4a, WS5, WS6, WS7, WS8a, WS8b, WS8c
 //!
 //! Coordinates structured JSON stderr logging, direct OpenTelemetry spans (with Mode C graceful
 //! degradation), `/healthz` and `/readyz` HTTP probes, optional HMAC-authenticated Git webhook /
 //! PR Gate HTTP server, namespace-scoped `Lease` leader election, leader-gated background
 //! reconcilers (delivery access, identity JWKS/OIDC client binding, virtual `workspace-members`
-//! RBAC, lifecycle pod cleanup / detached prune status, and `K5` kernel quiesce/resume), and
-//! bounded `SIGTERM`/`SIGINT` graceful drain.
+//! RBAC, lifecycle pod cleanup / detached prune status, `K5` kernel quiesce/resume, and `K3`
+//! hourly host-usage metering), and bounded `SIGTERM`/`SIGINT` graceful drain.
 
 use core::future::Future;
 use std::env;
@@ -29,6 +29,7 @@ use crate::gate::{
 use crate::leader::{KubeLeaseStore, LeaseElector, LeaseStepOutcome, LeaseStore};
 use crate::lifecycle::{LifecycleConfig, LifecycleError, spawn_kube_lifecycle_reconciler};
 use crate::logging::{active_span_id, active_trace_id};
+use crate::metering::{MeteringConfig, MeteringError, spawn_kube_metering_reconciler};
 use crate::probes::{ProbeServer, ProbeState};
 use crate::quiesce::{QuiesceConfig, QuiesceError, spawn_kube_quiesce_reconciler};
 use crate::rbac::{RbacError, VirtualRbacConfig, spawn_kube_virtual_rbac_reconciler};
@@ -214,6 +215,28 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
             },
         )?;
 
+    let metering_config =
+        MeteringConfig::from_controller_config_and_env(&config, |key| env::var(key).ok()).map_err(
+            |err| {
+                tracing::error!(
+                    event = "metering_config_invalid",
+                    error_code = err.code(),
+                    error_class = err.class().as_str(),
+                    detail = %err,
+                );
+                match err {
+                    MeteringError::InvalidConfig { field, reason }
+                    | MeteringError::UnsupportedTransport { field, reason, .. } => {
+                        ControllerError::Model(ModelError::ConfigInvalid { field, reason })
+                    }
+                    _ => ControllerError::Model(ModelError::ConfigInvalid {
+                        field: "metering",
+                        reason: "invalid hourly metering reconciler configuration",
+                    }),
+                }
+            },
+        )?;
+
     let git_gate_config =
         GitGateRuntimeConfig::from_controller_config_and_env(&config, |key| env::var(key).ok())
             .map_err(|err| {
@@ -233,7 +256,6 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
                     }),
                 }
             })?;
-
     let client = tokio::select! {
         biased;
         () = &mut shutdown_fut => {
@@ -258,6 +280,7 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
         || rbac_config.is_some()
         || lifecycle_config.is_some()
         || quiesce_config.is_some()
+        || metering_config.is_some()
     {
         let client_for_reconcilers = client.clone();
         let spawner: LeaderTaskSpawner = Box::new(move |stop_rx| {
@@ -266,7 +289,7 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
             let rbac_cfg = rbac_config.clone();
             let lifecycle_cfg = lifecycle_config.clone();
             let quiesce_cfg = quiesce_config.clone();
-
+            let metering_cfg = metering_config.clone();
             tokio::spawn(async move {
                 struct AbortHandleOnDrop(JoinHandle<()>);
                 impl Drop for AbortHandleOnDrop {
@@ -328,7 +351,8 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
                 }
 
                 if let Some(cfg) = quiesce_cfg {
-                    match spawn_kube_quiesce_reconciler(client_cloned, cfg, stop_rx.clone()) {
+                    match spawn_kube_quiesce_reconciler(client_cloned.clone(), cfg, stop_rx.clone())
+                    {
                         Ok(handle) => {
                             children.spawn(async move {
                                 let mut guard = AbortHandleOnDrop(handle);
@@ -338,6 +362,26 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
                         Err(err) => {
                             tracing::error!(
                                 event = "quiesce_reconciler_spawn_failed",
+                                task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                                error_code = err.code(),
+                                error_class = err.class().as_str(),
+                                detail = %err,
+                            );
+                        }
+                    }
+                }
+
+                if let Some(cfg) = metering_cfg {
+                    match spawn_kube_metering_reconciler(client_cloned, cfg, stop_rx.clone()) {
+                        Ok(handle) => {
+                            children.spawn(async move {
+                                let mut guard = AbortHandleOnDrop(handle);
+                                (&mut guard.0).await
+                            });
+                        }
+                        Err(err) => {
+                            tracing::error!(
+                                event = "metering_reconciler_spawn_failed",
                                 task_id = LOCAL_OPERATIONAL_TASK_LABEL,
                                 error_code = err.code(),
                                 error_class = err.class().as_str(),
@@ -376,7 +420,6 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
     } else {
         None
     };
-
     let webhook_handle = match git_gate_config {
         Some(cfg) => {
             let (stop_tx, stop_rx) = watch::channel(false);
@@ -476,8 +519,8 @@ where
 }
 
 /// Runs the controller runtime over an injected [`LeaseStore`], shutdown trigger, and optional
-/// leader-scoped background task spawner (such as the delivery, RBAC, lifecycle, and identity
-/// reconcilers).
+/// leader-scoped background task spawner (such as the delivery, identity, RBAC, lifecycle, quiesce,
+/// and metering reconcilers).
 pub async fn run_serve_with_store_and_leader_task<S, F>(
     config: ControllerConfig,
     store: S,
