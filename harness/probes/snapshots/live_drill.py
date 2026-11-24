@@ -373,6 +373,7 @@ def run_namespace_drill(namespace: str, timeout: int = 600) -> dict[str, Any]:
                 namespace=namespace,
                 stream=stream,
                 release=release,
+                installation=str(inst_doc["installation"]["name"]),
                 label_prefix=str(inst_doc["installation"]["labelPrefix"]),
                 cp_node_selector={},
                 vcluster_image=vc_image,
@@ -393,6 +394,7 @@ def run_namespace_drill(namespace: str, timeout: int = 600) -> dict[str, Any]:
                 namespace=namespace,
                 stream=stream,
                 release=release,
+                installation=str(inst_doc["installation"]["name"]),
                 label_prefix=str(inst_doc["installation"]["labelPrefix"]),
                 cp_node_selector={},
                 vcluster_image=vc_image,
@@ -716,7 +718,8 @@ def run_host_drill(args: Any) -> dict[str, Any]:
             )
             ring = host.docs(k8s_minor="1.36", lifecycle="sleeping", snapshot_class=host.vsc)[0]["installation"]["rings"]["0"]["images"]
             restore = build_restore_pod_manifest(
-                namespace=host.ns, stream=host.stream, release=host.release, label_prefix="ws.ws9drill.example",
+                namespace=host.ns, stream=host.stream, release=host.release, installation="ws9-drill",
+                label_prefix="ws.ws9drill.example",
                 cp_node_selector={"kubernetes.io/os": "linux"}, vcluster_image=ring["vcluster"], k8s_image=ring["kubernetes"],
             )
             steps["pvc_destroyed_restored_from"] = presync[-1]["metadata"]["name"]

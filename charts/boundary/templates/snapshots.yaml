@@ -88,6 +88,7 @@ import hashlib
 import json
 import os
 import secrets
+import shlex
 import signal
 import socket
 import ssl
@@ -100,6 +101,7 @@ import urllib.request
 
 NS = os.environ["STREAM_NAMESPACE"]
 STREAM = os.environ["STREAM_NAME"]
+INSTALLATION = os.environ["INSTALLATION_NAME"]
 LIFECYCLE = os.environ["STREAM_LIFECYCLE"]
 RELEASE = os.environ["RELEASE_NAME"]
 PVC_NAME = os.environ["PVC_NAME"]
@@ -126,6 +128,9 @@ CA_PATH = os.environ.get("K8S_CA_PATH", "/var/run/secrets/kubernetes.io/servicea
 TOKEN_PATH = os.environ.get("K8S_TOKEN_PATH", "/var/run/secrets/kubernetes.io/serviceaccount/token")
 STAGING_DIR = "/data/snapshot-staging"
 STAGING_PATH = f"{STAGING_DIR}/state-snapshot.tar.gz"
+# The staged archive names its origin; a restore refuses another Stream's archive unless it is named as a move.
+SOURCE_PATH = f"{STAGING_DIR}/source"
+SOURCE = f"{INSTALLATION}/{STREAM}"
 HOLDER = f"{MODE}/{os.environ.get('HOSTNAME', 'runner')}/{secrets.token_hex(3)}"
 LEASE_PATH = f"/apis/coordination.k8s.io/v1/namespaces/{NS}/leases"
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -359,6 +364,8 @@ def stage_online_vcluster_snapshot():
         f"VCLUSTER_NAME={RELEASE} VCLUSTER_STORAGE_OPTIONS={opts_b64} timeout {STAGE_TIMEOUT} /vcluster snapshot; "
         f"test -s {tmp_path}; "
         f"gzip -t {tmp_path}; "
+        f"printf '%s\\n' {shlex.quote(SOURCE)} > {SOURCE_PATH}.tmp; "
+        f"mv -f {SOURCE_PATH}.tmp {SOURCE_PATH}; "
         f"mv -f {tmp_path} {STAGING_PATH}; "
         "sync"
     )
@@ -480,6 +487,7 @@ def create_and_wait_snapshot(snap_mode, sts_generation, pvc_uid):
                 "app.kubernetes.io/name": "control-plane-snapshot",
                 "app.kubernetes.io/instance": RELEASE,
                 f"{PREFIX}/stream": STREAM,
+                f"{PREFIX}/installation": INSTALLATION,
             },
             "annotations": annotations,
         },
@@ -822,6 +830,8 @@ spec:
                   value: scheduled
                 - name: STREAM_NAME
                   value: {{ $stream.name | quote }}
+                - name: INSTALLATION_NAME
+                  value: {{ required "installation.name is required" $inst.name | quote }}
                 - name: STREAM_NAMESPACE
                   value: {{ $ns | quote }}
                 - name: STREAM_LIFECYCLE
@@ -1036,6 +1046,8 @@ spec:
               value: presync
             - name: STREAM_NAME
               value: {{ $stream.name | quote }}
+            - name: INSTALLATION_NAME
+              value: {{ required "installation.name is required" $inst.name | quote }}
             - name: STREAM_NAMESPACE
               value: {{ $ns | quote }}
             - name: STREAM_LIFECYCLE

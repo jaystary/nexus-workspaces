@@ -284,6 +284,7 @@ def _audit_snapshot_pod_template(
         "TARGET_KUBERNETES_IMAGE": ring["images"]["kubernetes"],
         "TARGET_KUBERNETES_VERSION": ring["kubernetesVersion"],
         "LOCK_NAME": f"{release}-snapshot-lock",
+        "INSTALLATION_NAME": inst["name"],
     }
     for ek, ev in expected_env.items():
         if env_map.get(ek) != ev:
@@ -1173,22 +1174,39 @@ class AdminSnapshotTests(unittest.TestCase):
                 self.assertEqual(len(st_due.created_snapshots), 1)
 
     def test_restore_pod_builder_satisfies_restricted_pss_and_cross_zone_affinity(self) -> None:
-        pod = DRILL.build_restore_pod_manifest(
+        common = dict(
             namespace="stream-sample",
             stream="sample",
             release="vc-sample",
+            installation="sample-inst",
             label_prefix="tenancy.example.invalid",
             cp_node_selector={"pool.example.invalid/tier": "cp"},
             vcluster_image="reg.example.invalid/mirror/loft-sh/vcluster-oss:0.37.7@sha256:" + "a" * 64,
             k8s_image="reg.example.invalid/mirror/loft-sh/kubernetes:v1.36.6@sha256:" + "b" * 64,
-            target_zone="eu-central-1b",
-            new_vcluster=True,
         )
+        pod = DRILL.build_restore_pod_manifest(**common, target_zone="eu-central-1b")
         self.assertEqual(pod["spec"]["priorityClassName"], "workspace-control-plane")
         self.assertEqual(pod["spec"]["nodeSelector"]["topology.kubernetes.io/zone"], "eu-central-1b")
         self.assertNotIn("vcluster.loft.sh/managed-by", pod["metadata"]["labels"])
-        self.assertEqual(pod["spec"]["containers"][0]["command"], ["/vcluster", "restore", "--new-vcluster"])
         self.assertEqual(pod["spec"]["containers"][0]["securityContext"]["capabilities"]["drop"], ["ALL"])
+        moved = DRILL.build_restore_pod_manifest(**common, move_from="other-inst/sample")
+        for manifest, source, cmd_end in ((pod, "sample-inst/sample", "exec /vcluster restore"), (moved, "other-inst/sample", "exec /vcluster restore --new-vcluster")):
+            c = manifest["spec"]["containers"][0]
+            env = {e["name"]: e["value"] for e in c["env"]}
+            self.assertEqual(env["EXPECTED_SOURCE"], source)
+            self.assertTrue(c["command"][2].endswith(cmd_end), c["command"])
+
+        # The guard runs as written: a matching archive proceeds to restore, a foreign one is refused (planted fault).
+        with tempfile.TemporaryDirectory() as tmp:
+            script = pod["spec"]["containers"][0]["command"][2].replace("/data/snapshot-staging/source", f"{tmp}/source")
+            script = script.replace("exec /vcluster restore", "echo restoring")
+            for found, want_rc in (("sample-inst/sample", 0), ("other-inst/sample", 3), (None, 3)):
+                if found is None:
+                    Path(tmp, "source").unlink(missing_ok=True)
+                else:
+                    Path(tmp, "source").write_text(found + "\n", encoding="utf-8")
+                proc = subprocess.run(["sh", "-c", script], env={"EXPECTED_SOURCE": "sample-inst/sample"}, capture_output=True, text=True)
+                self.assertEqual(proc.returncode, want_rc, (found, proc.stderr))
 
 
 if __name__ == "__main__":

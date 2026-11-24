@@ -560,6 +560,7 @@ def _assert_valid_vcluster_exec_call(call: dict[str, Any], release: str) -> None
         "gzip -t",
         "mv -f",
         "/data/snapshot-staging/state-snapshot.tar.gz",
+        "/data/snapshot-staging/source",
         "sync",
     ):
         if required_tok not in shell_body:
@@ -747,6 +748,13 @@ def run_dry_run_drill(fixture_dir: Path | None = None) -> dict[str, Any]:
                 f"created={st3.created_snapshots} deleted={st3.deleted_snapshots} lease_ops={st3.lease_ops} stderr={p3.stderr}"
             )
         _assert_valid_vcluster_exec_call(st3.exec_calls[0], active_release)
+        prefix = presync_env["LABEL_PREFIX"]
+        labels = st3.snapshots[st3.created_snapshots[0]]["metadata"]["labels"]
+        want = {f"{prefix}/stream": presync_env["STREAM_NAME"], f"{prefix}/installation": presync_env["INSTALLATION_NAME"]}
+        if {k: labels.get(k) for k in want} != want:
+            raise AssertionError(f"snapshot is not bound to its Stream and installation: {labels}")
+        if f"{presync_env['INSTALLATION_NAME']}/{presync_env['STREAM_NAME']}" not in st3.exec_calls[0]["command"][2]:
+            raise AssertionError("staged archive does not name its Stream and installation")
         results["runner_scenarios"]["presync_upgrade_online_snapshot_and_prune"] = "pass"
 
         # Scenario 4 (Planted Fault): PreSync exec fails -> non-zero exit blocks Argo CD sync, 0 snapshots created.
@@ -887,26 +895,42 @@ def verify_live_rbac(namespace: str, release: str) -> dict[str, Any]:
     return results
 
 
+# The restore Pod refuses a staged archive of another Stream or installation (SPEC.md section 10.1).
+RESTORE_SCRIPT = (
+    "set -eu; "
+    'found="$(cat /data/snapshot-staging/source 2>/dev/null || true)"; '
+    'if [ "$found" != "$EXPECTED_SOURCE" ]; then '
+    "echo \"refusing restore: the staged archive belongs to '${found:-unknown}', not '$EXPECTED_SOURCE'\" >&2; exit 3; fi; "
+    "exec /vcluster restore"
+)
+
+
 def build_restore_pod_manifest(
     *,
     namespace: str,
     stream: str,
     release: str,
+    installation: str,
     label_prefix: str,
     cp_node_selector: dict[str, str],
     vcluster_image: str,
     k8s_image: str,
     target_zone: str | None = None,
-    new_vcluster: bool = False,
+    move_from: str | None = None,
 ) -> dict[str, Any]:
-    """Builds the restricted-PSS one-shot /vcluster restore Pod manifest matching docs/runbooks/restore-admin-stream.md."""
+    """Builds the restricted-PSS one-shot /vcluster restore Pod manifest matching docs/runbooks/restore-admin-stream.md.
+
+    move_from names the `<installation>/<stream>` whose archive a cross-installation move replays; only then does the
+    Pod accept a foreign archive, and it replays it with --new-vcluster.
+    """
     opts_b64 = base64.b64encode(
         json.dumps({"type": "container", "container": {"path": "/data/snapshot-staging/state-snapshot.tar.gz"}}).encode("utf-8")
     ).decode("ascii")
     selector = dict(cp_node_selector)
     if target_zone:
         selector["topology.kubernetes.io/zone"] = target_zone
-    cmd = ["/vcluster", "restore", "--new-vcluster"] if new_vcluster else ["/vcluster", "restore"]
+    script = RESTORE_SCRIPT + (" --new-vcluster" if move_from else "")
+    expected_source = move_from or f"{installation}/{stream}"
     return {
         "apiVersion": "v1",
         "kind": "Pod",
@@ -958,10 +982,11 @@ def build_restore_pod_manifest(
                 {
                     "name": "restore",
                     "image": vcluster_image,
-                    "command": cmd,
+                    "command": ["sh", "-c", script],
                     "env": [
                         {"name": "VCLUSTER_NAME", "value": release},
                         {"name": "VCLUSTER_STORAGE_OPTIONS", "value": opts_b64},
+                        {"name": "EXPECTED_SOURCE", "value": expected_source},
                     ],
                     "securityContext": {
                         "allowPrivilegeEscalation": False,
