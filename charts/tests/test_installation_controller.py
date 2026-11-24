@@ -274,6 +274,7 @@ class InstallationControllerChartTests(unittest.TestCase):
         self.assertEqual(envs["WORKSPACE_CONTROLLER_DELIVERY_NAMESPACE"]["value"], inst["delivery"]["namespace"])
         self.assertEqual(envs["WORKSPACE_CONTROLLER_LIFECYCLE_ENABLED"]["value"], "true")
         self.assertEqual(envs["WORKSPACE_CONTROLLER_GROUP_SCHEME"]["value"], inst["identity"]["groupScheme"])
+        self.assertEqual(envs["WORKSPACE_CONTROLLER_IDENTITY_GROUP_CLAIM"]["value"], inst["identity"]["groupClaim"])
         self.assertEqual(envs["WORKSPACE_CONTROLLER_IDENTITY_ADMIN_URL"]["value"], inst["identity"]["adminUrl"])
         self.assertEqual(envs["WORKSPACE_CONTROLLER_IDENTITY_ISSUER"]["value"], inst["identity"]["issuer"])
         self.assertEqual(
@@ -1320,6 +1321,126 @@ class InstallationControllerChartTests(unittest.TestCase):
             bad_doc = copy.deepcopy(self.nordwerk_doc)
             bad_doc["installation"]["core"]["usageKinds"]["cpu"]["name"] = False
             _render_expect_fail(bad_doc, "must be a string", "bool_false_name")
+
+    def test_inline_identity_ca_renders_configmap_checksum_and_wires_controller_and_login_redirects(self) -> None:
+        ca_path = FIXTURES_DIR / "private-ca" / "installation.yaml"
+        ca_doc = yaml.safe_load(ca_path.read_text(encoding="utf-8"))
+        expected_ca = ca_doc["installation"]["identity"]["certificateAuthority"].strip()
+
+        # 1. Standalone installation with inline identity.certificateAuthority + loginRedirectUris.
+        docs = render_chart(ca_path, release_name="private-ca-ctrl")
+        ca_cm = one_by_kind(docs, "ConfigMap")
+        self.assertEqual(ca_cm["metadata"]["name"], "workspace-controller-identity-ca")
+        self.assertEqual(ca_cm["metadata"]["namespace"], ca_doc["installation"]["controller"]["namespace"])
+        self.assertEqual(ca_cm["data"]["ca.crt"].strip(), expected_ca)
+
+        dep = one_by_kind(docs, "Deployment")
+        annotations = dep["spec"]["template"]["metadata"].get("annotations", {})
+        self.assertIn("checksum/identity-ca", annotations)
+        self.assertRegex(annotations["checksum/identity-ca"], r"^[0-9a-f]{64}$")
+
+        c = dep["spec"]["template"]["spec"]["containers"][0]
+        envs = env_map(c)
+        self.assertEqual(envs["WORKSPACE_CONTROLLER_IDENTITY_GROUP_CLAIM"]["value"], "roles_groups")
+        self.assertEqual(
+            envs["WORKSPACE_CONTROLLER_IDENTITY_CA_BUNDLE_FILE"]["value"],
+            "/var/run/nexus/ca/identity/ca.crt",
+        )
+        self.assertEqual(
+            envs["WORKSPACE_CONTROLLER_OIDC_CA_BUNDLE_FILE"]["value"],
+            "/var/run/nexus/ca/identity/ca.crt",
+        )
+        self.assertEqual(
+            json.loads(envs["WORKSPACE_CONTROLLER_IDENTITY_LOGIN_REDIRECT_URIS_JSON"]["value"]),
+            ca_doc["installation"]["identity"]["loginRedirectUris"],
+        )
+        mounts = {m["name"]: m for m in c["volumeMounts"]}
+        self.assertEqual(
+            mounts["identity-ca-bundle"],
+            {"name": "identity-ca-bundle", "mountPath": "/var/run/nexus/ca/identity", "readOnly": True},
+        )
+        vols = {v["name"]: v for v in dep["spec"]["template"]["spec"]["volumes"]}
+        self.assertEqual(
+            vols["identity-ca-bundle"],
+            {"name": "identity-ca-bundle", "configMap": {"name": "workspace-controller-identity-ca"}},
+        )
+
+        # Changing the CA changes the rollout checksum annotation.
+        rotated_doc = copy.deepcopy(ca_doc)
+        rotated_doc["installation"]["identity"]["certificateAuthority"] = (
+            expected_ca + "\n" + expected_ca + "\n"
+        )
+        rotated_docs = render_mutated(rotated_doc)
+        rotated_dep = one_by_kind(rotated_docs, "Deployment")
+        self.assertNotEqual(
+            rotated_dep["spec"]["template"]["metadata"]["annotations"]["checksum/identity-ca"],
+            annotations["checksum/identity-ca"],
+        )
+
+        # 2. Explicit controller.caBundles.identityConfigMap takes precedence (no duplicate ConfigMap).
+        override_docs = render_chart(
+            ca_path,
+            release_name="private-ca-override",
+            extra_args=["--set", "controller.caBundles.identityConfigMap=custom-idp-ca"],
+        )
+        self.assertEqual(by_kind(override_docs, "ConfigMap"), [])
+        override_dep = one_by_kind(override_docs, "Deployment")
+        self.assertNotIn("checksum/identity-ca", override_dep["spec"]["template"]["metadata"].get("annotations", {}))
+        override_vols = {v["name"]: v for v in override_dep["spec"]["template"]["spec"]["volumes"]}
+        self.assertEqual(
+            override_vols["identity-ca-bundle"],
+            {"name": "identity-ca-bundle", "configMap": {"name": "custom-idp-ca"}},
+        )
+
+        # 3. Kernel-integrated installation with inline CA renders BOTH spiffe-helper and identity-ca ConfigMaps.
+        nw_with_ca = copy.deepcopy(self.nordwerk_doc)
+        nw_with_ca["installation"]["identity"]["certificateAuthority"] = ca_doc["installation"]["identity"][
+            "certificateAuthority"
+        ]
+        nw_ca_docs = render_mutated(nw_with_ca)
+        cm_names = sorted(cm["metadata"]["name"] for cm in by_kind(nw_ca_docs, "ConfigMap"))
+        self.assertEqual(cm_names, ["workspace-controller-identity-ca", "workspace-controller-spiffe-helper"])
+
+        # 4. Fail-closed on private key / malformed CA PEM (even when identityConfigMap is also set!).
+        pk_hdr = "-----BEGIN " + "PRIVATE KEY-----"
+        pk_ftr = "-----END " + "PRIVATE KEY-----"
+        for label, bad_ca in (
+            ("private-key", f"{pk_hdr}\nMIIBVQ==\n{pk_ftr}\n"),
+            ("malformed-pem", "not-a-cert"),
+            ("empty-string", ""),
+            ("explicit-null", None),
+            ("bare-cr-between-certs", f"{expected_ca}\r{expected_ca}\n"),
+            ("concatenated-end-begin", f"{expected_ca}{expected_ca}\n"),
+            ("padded-begin-header", f"  {expected_ca}\n"),
+        ):
+            with self.subTest(bad_ca=label):
+                mutated = copy.deepcopy(ca_doc)
+                mutated["installation"]["identity"]["certificateAuthority"] = bad_ca
+                with self.assertRaises(RuntimeError):
+                    render_mutated(mutated)
+                with self.assertRaises(RuntimeError):
+                    render_mutated(
+                        mutated,
+                        extra_args=["--set", "controller.caBundles.identityConfigMap=custom-idp-ca"],
+                    )
+
+        # 5. Fail-closed on invalid loginRedirectUris.
+        overlong_host = ".".join(["a" * 50] * 5) + ".example.org"
+        for label, bad_uris in (
+            ("empty-list", []),
+            ("wildcard", ["http://localhost:*"]),
+            ("non-loopback-http", ["http://connect.kiesel.example.org/cb"]),
+            ("duplicate", ["http://localhost:8000", "http://localhost:8000"]),
+            ("path-traversal", ["https://connect.kiesel.example.org/a/../b"]),
+            ("double-slash", ["https://connect.kiesel.example.org/a//b"]),
+            ("overlong-host", [f"https://{overlong_host}/cb"]),
+            ("over-16", [f"http://localhost:{8000 + i}" for i in range(17)]),
+        ):
+            with self.subTest(bad_redirect=label):
+                mutated = copy.deepcopy(ca_doc)
+                mutated["installation"]["identity"]["loginRedirectUris"] = bad_uris
+                with self.assertRaises(RuntimeError):
+                    render_mutated(mutated)
 
 
 if __name__ == "__main__":

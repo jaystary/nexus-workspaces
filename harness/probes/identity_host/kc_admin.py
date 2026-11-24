@@ -72,12 +72,37 @@ def client_uuid(tok, realm, client_id):
     return value[0]["id"] if value else None
 
 
+ALLOWED_CLIENT_ADMIN_MAPPERS = (
+    "oidc-audience-mapper,oidc-group-membership-mapper,oidc-hardcoded-claim-mapper"
+)
+
+
 def setup(cfg):
     """Creates the realm, the controller's host provider and client as SPEC.md section 7.1 states."""
     tok = admin_token()
     realm = cfg["realm"]
-    status, value = call("POST", "/admin/realms", tok, {"realm": realm, "enabled": True})
+    status, value = call(
+        "POST",
+        "/admin/realms",
+        tok,
+        {
+            "realm": realm,
+            "enabled": True,
+            "attributes": {
+                "allowedProtocolMapperTypesForClientAdministrators": ALLOWED_CLIENT_ADMIN_MAPPERS,
+            },
+        },
+    )
     need(status, (201, 409), "create realm", value)
+    if status == 409:
+        st_get, existing_realm = call("GET", f"/admin/realms/{realm}", tok)
+        need(st_get, (200,), "read existing realm", existing_realm)
+        attrs = dict(existing_realm.get("attributes") or {})
+        if attrs.get("allowedProtocolMapperTypesForClientAdministrators") != ALLOWED_CLIENT_ADMIN_MAPPERS:
+            attrs["allowedProtocolMapperTypesForClientAdministrators"] = ALLOWED_CLIENT_ADMIN_MAPPERS
+            existing_realm["attributes"] = attrs
+            st_put, put_val = call("PUT", f"/admin/realms/{realm}", tok, existing_realm)
+            need(st_put, (204,), "update realm allowed protocol mappers", put_val)
     base = f"/admin/realms/{realm}"
     status, scopes = call("GET", f"{base}/client-scopes", tok)
     need(status, (200,), "list client scopes", scopes)
@@ -136,7 +161,7 @@ def state(cfg):
     base = f"/admin/realms/{cfg['realm']}"
     out = {}
     for alias in cfg["aliases"]:
-        entry = {"idp": None, "client": None}
+        entry = {"idp": None, "client": None, "loginClient": None}
         status, idp = call("GET", f"{base}/identity-provider/instances/{alias}", tok)
         if status == 200:
             conf = idp.get("config") or {}
@@ -156,6 +181,22 @@ def state(cfg):
                 "authenticator": client.get("clientAuthenticatorType"),
                 "issuerAlias": attrs.get("jwt.credential.issuer"),
                 "subject": attrs.get("jwt.credential.sub"),
+            }
+        login_alias = f"{alias}-login"
+        login_uuid = client_uuid(tok, cfg["realm"], login_alias)
+        if login_uuid:
+            status, login_client = call("GET", f"{base}/clients/{login_uuid}", tok)
+            need(status, (200,), f"read login client {login_alias}", login_client)
+            st_m, mappers = call("GET", f"{base}/clients/{login_uuid}/protocol-mappers/models", tok)
+            need(st_m, (200,), f"read login client mappers {login_alias}", mappers)
+            lattrs = login_client.get("attributes") or {}
+            entry["loginClient"] = {
+                "publicClient": login_client.get("publicClient"),
+                "standardFlowEnabled": login_client.get("standardFlowEnabled"),
+                "fullScopeAllowed": login_client.get("fullScopeAllowed"),
+                "pkceMethod": lattrs.get("pkce.code.challenge.method"),
+                "accessTokenLifespan": lattrs.get("access.token.lifespan"),
+                "mappers": sorted(m.get("name", "") for m in (mappers or [])),
             }
         out[alias] = entry
     return {"ok": True, "streams": out}

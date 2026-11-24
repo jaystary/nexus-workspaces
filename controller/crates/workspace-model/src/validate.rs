@@ -220,6 +220,47 @@ fn check_names_and_tombstones(head: &DeclarationSet, findings: &mut Vec<Validati
             );
         }
     }
+
+    // W15 / D19: prevent OIDC client-ID collisions between `<stream>`'s public PKCE login client
+    // (`stream-<stream>-login`) and another Stream named `<stream>-login` (active or tombstoned),
+    // as well as collisions with `installation.controller.identityClientId`.
+    let controller_client_id = head
+        .installation
+        .as_ref()
+        .map(|inst| inst.doc.installation.controller.identity_client_id.as_str());
+    for entry in &head.streams {
+        let name = entry.loaded.doc.stream.name.as_str();
+        if let Some(base_name) = name.strip_suffix("-login")
+            && (seen_names.contains(base_name) || head_tombstones.contains(base_name))
+        {
+            push_head(
+                findings,
+                &entry.loaded,
+                "/stream/name",
+                "stream-login-client-id-collision",
+                "W15",
+                format!(
+                    "Stream name `{name}` collides with the public login client ID `stream-{base_name}-login` of Stream `{base_name}` (`SPEC.md` §5.7)"
+                ),
+            );
+        }
+        if let Some(ctrl_id) = controller_client_id {
+            let workload_id = format!("stream-{name}");
+            let login_id = format!("stream-{name}-login");
+            if ctrl_id == workload_id || ctrl_id == login_id {
+                push_head(
+                    findings,
+                    &entry.loaded,
+                    "/stream/name",
+                    "controller-client-id-collision",
+                    "W15",
+                    format!(
+                        "Stream `{name}` client ID (`{ctrl_id}`) collides with `installation.controller.identityClientId` (`SPEC.md` §5.7)"
+                    ),
+                );
+            }
+        }
+    }
 }
 
 fn check_tombstone_append_only(

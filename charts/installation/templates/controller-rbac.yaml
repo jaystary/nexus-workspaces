@@ -5,7 +5,7 @@ Least-privilege Kubernetes identity and RBAC for `workspace-controller` (SPEC.md
   - Namespace Role + RoleBinding in `installation.controller.namespace`:
       * WS4a: `coordination.k8s.io/leases` leader election (`create` cannot use resourceNames in Kubernetes RBAC)
       * WS8a: read-only `secrets` restricted by `resourceNames` to `installation.controller.webhookSecretName`
-      * WS-INST-1: read-only `configmaps` in `controller.namespace` (Cell key-list / optional CA bundles)
+      * WS-INST-1: read-only `configmaps` in `controller.namespace` (installation key-list / optional CA bundles)
   - Namespace Role + RoleBinding in `installation.delivery.namespace`:
       * WS7: read-only `argoproj.io` `applications` and `appprojects` for detached-prune checks
       * WS5: write-only (`create`, `patch`, `delete`; strictly NO `get`/`list`/`watch`) on `secrets`,
@@ -68,7 +68,7 @@ rules:
     verbs:
       - get
       - watch
-  # Feature: WS-INST-1 — read-only ConfigMaps in controller.namespace (Cell key-list and optional CA bundles).
+  # Feature: WS-INST-1 — read-only ConfigMaps in controller.namespace (installation key-list and optional CA bundles).
   - apiGroups:
       - ""
     resources:

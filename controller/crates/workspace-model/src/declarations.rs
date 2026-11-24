@@ -14,14 +14,15 @@ use serde_json::{Map, Value};
 use crate::WORKSPACE_SCHEMA_VERSION;
 use crate::domain::{AccessMode, Lifecycle, PoolKind, RuntimeKind};
 use crate::quantities::{
-    CpuMillicores, ExactBytes, K8sVersion, MAX_SAFE_MODEL_TOKENS, UrlSchemeKind, is_cidr,
-    is_dns_label, is_dns_subdomain, is_entry_domain, is_factory_name, is_git_revision,
-    is_group_claim, is_group_scheme, is_identity_client_id, is_k8s_label_key, is_k8s_label_value,
-    is_kernel_audience, is_namespaced_dns_label, is_namespaced_service_name,
-    is_namespaced_subdomain, is_oci_chart_ref, is_offer_service_name, is_pinned_image_ref,
-    is_provider_name, is_qualified_dns_name, is_relative_repo_path, is_rfc1035_service_name,
-    is_spiffe_id, is_status_context, is_stream_name, is_trust_domain, is_url_path,
-    is_usage_kind_name, is_valid_url, is_workload_subject, parse_ring_key,
+    CpuMillicores, ExactBytes, K8sVersion, MAX_LOGIN_REDIRECT_URIS, MAX_SAFE_MODEL_TOKENS,
+    UrlSchemeKind, is_cidr, is_dns_label, is_dns_subdomain, is_entry_domain, is_factory_name,
+    is_git_revision, is_group_claim, is_group_scheme, is_identity_client_id, is_k8s_label_key,
+    is_k8s_label_value, is_kernel_audience, is_login_redirect_uri, is_namespaced_dns_label,
+    is_namespaced_service_name, is_namespaced_subdomain, is_oci_chart_ref, is_offer_service_name,
+    is_pinned_image_ref, is_provider_name, is_qualified_dns_name, is_relative_repo_path,
+    is_rfc1035_service_name, is_spiffe_id, is_status_context, is_stream_name, is_trust_domain,
+    is_url_path, is_usage_kind_name, is_valid_url, is_workload_subject, parse_pem_ca_bundle,
+    parse_ring_key,
 };
 use crate::strict_yaml::{SpanMap, join_index, join_pointer};
 
@@ -184,6 +185,11 @@ pub struct IdentitySpec {
     pub group_scheme: String,
     /// The one virtual service account whose token a Stream's client accepts (`None`: default).
     pub workload_subject: Option<String>,
+    /// Optional inline PEM-encoded X.509 CA certificate bundle for private-CA issuers.
+    pub certificate_authority: Option<String>,
+    /// Optional OAuth 2.0 redirect URIs for per-Stream public PKCE login clients (`None`: default
+    /// loopback URIs `http://localhost:8000` and `http://localhost:18000`).
+    pub login_redirect_uris: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1490,6 +1496,8 @@ fn validate_identity(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<Identity
             "groupClaim",
             "groupScheme",
             "workloadSubject",
+            "certificateAuthority",
+            "loginRedirectUris",
         ],
     );
     let issuer = ctx.require_formatted_string(
@@ -1546,6 +1554,55 @@ fn validate_identity(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<Identity
         .map(Some)
     } else {
         Some(None)
+    };
+
+    let certificate_authority = match obj.get("certificateAuthority") {
+        Some(v) => {
+            let ptr = join_pointer(p, "certificateAuthority");
+            match ctx.as_string(v, &ptr) {
+                Some(s) => match parse_pem_ca_bundle(&s) {
+                    Ok(_) => Some(Some(s)),
+                    Err(reason) => {
+                        ctx.err_val(
+                            &ptr,
+                            "schema-invalid-format",
+                            "W15",
+                            format!("`{ptr}` {reason}"),
+                        );
+                        None
+                    }
+                },
+                None => None,
+            }
+        }
+        None => Some(None),
+    };
+
+    let login_redirect_uris = match obj.get("loginRedirectUris") {
+        Some(v) => {
+            let ptr = join_pointer(p, "loginRedirectUris");
+            match ctx.validate_unique_string_array(
+                v,
+                &ptr,
+                1,
+                is_login_redirect_uri,
+                "W15",
+                "must be an https:// or loopback http:// redirect URI with no wildcards, userinfo, query, fragment, or path traversal",
+            ) {
+                Some(uris) if uris.len() > MAX_LOGIN_REDIRECT_URIS => {
+                    ctx.err_val(
+                        &ptr,
+                        "schema-out-of-range",
+                        "W15",
+                        format!("`{ptr}` may contain at most {MAX_LOGIN_REDIRECT_URIS} redirect URIs"),
+                    );
+                    None
+                }
+                Some(uris) => Some(Some(uris)),
+                None => None,
+            }
+        }
+        None => Some(None),
     };
 
     let has_service = obj.contains_key("service");
@@ -1606,6 +1663,8 @@ fn validate_identity(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<Identity
         group_claim: group_claim?,
         group_scheme: group_scheme?,
         workload_subject: workload_subject?,
+        certificate_authority: certificate_authority?,
+        login_redirect_uris: login_redirect_uris?,
     })
 }
 

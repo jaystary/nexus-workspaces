@@ -114,6 +114,7 @@ AUTHENTICATION_CONFIG_SCHEMA: dict[str, Any] = {
                                 "maxItems": 1,
                                 "items": {"type": "string", "minLength": 1},
                             },
+                            "certificateAuthority": {"type": "string", "minLength": 1},
                             "audienceMatchPolicy": {"type": "string"},
                         },
                     },
@@ -678,6 +679,18 @@ def audit_complete_boundary_objects(
                     violations.append(f"D19_OIDC_AUDIENCE: expected {[ns]!r}, found {audiences!r}")
                 if has_core and core["kernelAudience"] in audiences:
                     violations.append("D19_KERNEL_AUDIENCE_REUSED: OIDC config must never accept core.kernelAudience")
+                expected_ca = inst["identity"].get("certificateAuthority")
+                if expected_ca is None:
+                    if "certificateAuthority" in issuer:
+                        violations.append(
+                            "OIDC_CA_UNEXPECTED: issuer.certificateAuthority must be omitted when installation.identity.certificateAuthority is unset"
+                        )
+                else:
+                    actual_ca = issuer.get("certificateAuthority")
+                    if not isinstance(actual_ca, str) or actual_ca.strip() != expected_ca.strip():
+                        violations.append(
+                            f"OIDC_CA_MISMATCH: issuer.certificateAuthority did not match installation.identity.certificateAuthority"
+                        )
                 cm_map = jwt_cfg.get("claimMappings", {})
                 if cm_map.get("username") != {"claim": "sub", "prefix": "oidc:"}:
                     violations.append(f"OIDC_USERNAME_MAPPING: unexpected {cm_map.get('username')!r}")
@@ -2543,6 +2556,69 @@ class BoundaryCompleteTests(unittest.TestCase):
                     self.assertNotEqual(proc.returncode, 0, f"crafted stream.name {bad_name!r} must fail Helm render")
             finally:
                 bad_path.unlink(missing_ok=True)
+
+
+    def test_private_ca_renders_certificate_authority_and_rejects_private_key_or_malformed_pem(self) -> None:
+        ca_dir = FIXTURES_DIR / "private-ca"
+        ca_inst = yaml.safe_load((ca_dir / "installation.yaml").read_text(encoding="utf-8"))
+        quarz_stream = yaml.safe_load((ca_dir / "streams" / "quarz.yaml").read_text(encoding="utf-8"))
+
+        _, rendered = BOUNDARY.render_boundary([
+            ca_dir / "installation.yaml",
+            ca_dir / "streams" / "quarz.yaml",
+        ])
+        violations = audit_complete_boundary_objects(
+            rendered,
+            ca_inst["installation"],
+            quarz_stream["stream"],
+            appproject_validator=self.appproject_validator,
+            app_validator=self.app_validator,
+        )
+        self.assertEqual(violations, [], f"private-ca boundary audit failed: {violations}")
+        oidc_cm = next(d for d in rendered if d["kind"] == "ConfigMap" and d["metadata"]["name"] == "vc-quarz-oidc-auth")
+        auth_cfg = yaml.safe_load(oidc_cm["data"][OIDC_CONFIG_FILE])
+        self.assertEqual(
+            auth_cfg["jwt"][0]["issuer"]["certificateAuthority"].strip(),
+            ca_inst["installation"]["identity"]["certificateAuthority"].strip(),
+        )
+
+        # When omitted (nordwerk), certificateAuthority MUST NOT be emitted.
+        _, nw_rendered = BOUNDARY.render_boundary([
+            FIXTURES_DIR / "nordwerk" / "installation.yaml",
+            FIXTURES_DIR / "nordwerk" / "streams" / "lagerplanung.yaml",
+        ])
+        nw_cm = next(d for d in nw_rendered if d["kind"] == "ConfigMap" and d["metadata"]["name"] == "vc-lagerplanung-oidc-auth")
+        nw_auth = yaml.safe_load(nw_cm["data"][OIDC_CONFIG_FILE])
+        self.assertNotIn("certificateAuthority", nw_auth["jwt"][0]["issuer"])
+
+        # Private key, malformed PEM, empty/null, non-CERTIFICATE block, bare CR, concatenated certs,
+        # padded headers, and oversized CA all fail closed.
+        pk_hdr = "-----BEGIN " + "PRIVATE KEY-----"
+        pk_ftr = "-----END " + "PRIVATE KEY-----"
+        valid_ca = ca_inst["installation"]["identity"]["certificateAuthority"].strip()
+        for label, bad_ca in (
+            ("private-key", f"{pk_hdr}\nMIIBVQ==\n{pk_ftr}\n"),
+            ("lowercase-private-key", "-----begin " + "private key-----\nMIIBVQ==\n-----end " + "private key-----\n"),
+            ("malformed-pem", "not-a-pem"),
+            ("empty-string", ""),
+            ("explicit-null", None),
+            ("public-key-block", "-----BEGIN PUBLIC KEY-----\nMFkwEw==\n-----END PUBLIC KEY-----\n"),
+            ("bare-cr-between-certs", f"{valid_ca}\r{valid_ca}\n"),
+            ("concatenated-end-begin", f"{valid_ca}{valid_ca}\n"),
+            ("padded-begin-header", f"  {valid_ca}\n"),
+            ("oversized", ca_inst["installation"]["identity"]["certificateAuthority"] * 120),
+        ):
+            with self.subTest(bad_ca=label):
+                mutated = copy.deepcopy(ca_inst)
+                mutated["installation"]["identity"]["certificateAuthority"] = bad_ca
+                with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False, encoding="utf-8") as fh:
+                    yaml.safe_dump(mutated, fh, sort_keys=False)
+                    tmp_inst = Path(fh.name)
+                try:
+                    with self.assertRaises(AssertionError, msg=f"expected boundary render failure for {label}"):
+                        BOUNDARY.render_boundary([tmp_inst, ca_dir / "streams" / "quarz.yaml"])
+                finally:
+                    tmp_inst.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

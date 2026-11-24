@@ -139,6 +139,23 @@
                 "pattern": "^system:serviceaccount:kube-system:"
               },
               "pattern": "^system:serviceaccount:[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?:[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?)*$"
+            },
+            "certificateAuthority": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 65536,
+              "description": "Optional inline PEM-encoded X.509 CA certificate bundle (one or more CERTIFICATE blocks, never private keys) trusted by Stream virtual API servers and workspace-controller for private-CA issuers.",
+              "pattern": "^(?:[ \\t]*\\r?\\n)*-----BEGIN CERTIFICATE-----\\r?\\n(?:[A-Za-z0-9+/=]+\\r?\\n)+-----END CERTIFICATE-----(?:\\r?\\n(?:[ \\t]*\\r?\\n)*-----BEGIN CERTIFICATE-----\\r?\\n(?:[A-Za-z0-9+/=]+\\r?\\n)+-----END CERTIFICATE-----)*(?:\\r?\\n[ \\t]*)*$"
+            },
+            "loginRedirectUris": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 16,
+              "uniqueItems": true,
+              "description": "Optional OAuth 2.0 redirect URIs for the controller-managed per-Stream public PKCE login client (stream-<name>-login). Each entry must be an https:// URL or a loopback http:// URL (localhost, 127.0.0.1, or [::1]) without wildcards, userinfo, query parameters, or fragments; defaults to [\"http://localhost:8000\", \"http://localhost:18000\"] when omitted.",
+              "items": {
+                "$ref": "#/$defs/loginRedirectUri"
+              }
             }
           },
           "oneOf": [
@@ -801,6 +818,12 @@
       "minLength": 7,
       "maxLength": 2048,
       "pattern": "^(?:https|oci)://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*(?::(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(?:/[A-Za-z0-9._~:@!$&'()*+,;=%/-]*)?$"
+    },
+    "loginRedirectUri": {
+      "type": "string",
+      "minLength": 9,
+      "maxLength": 2048,
+      "pattern": "^(?:https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*|http://(?:localhost|127\\.0\\.0\\.1|\\[::1\\]))(?::(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(?:/(?:(?:[A-Za-z0-9_~:+-][A-Za-z0-9._~:+-]*|\\.[A-Za-z0-9_~:+-][A-Za-z0-9._~:+-]*|\\.\\.[A-Za-z0-9._~:+-]+)(?:/(?:[A-Za-z0-9_~:+-][A-Za-z0-9._~:+-]*|\\.[A-Za-z0-9_~:+-][A-Za-z0-9._~:+-]*|\\.\\.[A-Za-z0-9._~:+-]+))*/?)?)?$"
     },
     "urlPath": {
       "type": "string",

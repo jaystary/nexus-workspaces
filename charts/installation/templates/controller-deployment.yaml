@@ -1,11 +1,12 @@
 {{- /*
 Feature: WS-INST-1
-Hardened `restricted`-profile Deployment, conditional spiffe-helper ConfigMap, and
+Hardened `restricted`-profile Deployment, conditional spiffe-helper and identity-CA ConfigMaps, and
 PodDisruptionBudget for `workspace-controller` supporting both Standalone (`installation.core`
-absent: zero kernel/SPIFFE/metering/OTLP env vars, zero sidecar, zero SPIRE CSI or Cell key-list
-mounts) and Kernel-Integrated (`installation.core` present: SPIRE X.509-SVID delivery via
-`csi.spiffe.io` + `spiffe-helper` sidecar or `spiffe.csi.cert-manager.io`, Cell key-list ConfigMap
-mount, full WS8a/WS8b/WS8c SPIFFE mTLS and OTLP configuration) modes (SPEC.md §§4.2, 5.6, 5.7, 10.2).
+absent: zero kernel/SPIFFE/metering/OTLP env vars, zero sidecar, zero SPIRE CSI or installation
+key-list mounts) and Kernel-Integrated (`installation.core` present: SPIRE X.509-SVID delivery via
+`csi.spiffe.io` + `spiffe-helper` sidecar or `spiffe.csi.cert-manager.io`, installation key-list
+ConfigMap mount, full WS8a/WS8b/WS8c SPIFFE mTLS and OTLP configuration) modes (SPEC.md §§4.2, 5.6,
+5.7, 10.2).
 */ -}}
 {{- $inst := .Values.installation -}}
 {{- $ctrlVals := .Values.controller | default dict -}}
@@ -72,7 +73,61 @@ mount, full WS8a/WS8b/WS8c SPIFFE mTLS and OTLP configuration) modes (SPEC.md §
 {{- end -}}
 {{- $identityIssuer := required "installation.identity.issuer is required" $inst.identity.issuer -}}
 {{- $identityAdminUrl := required "installation.identity.adminUrl is required" $inst.identity.adminUrl -}}
+{{- $groupClaim := required "installation.identity.groupClaim is required" $inst.identity.groupClaim -}}
+{{- if or (not (kindIs "string" $groupClaim)) (not (regexMatch "^[A-Za-z0-9_.:-]{1,128}$" $groupClaim)) -}}
+  {{- fail (printf "installation.identity.groupClaim must match ^[A-Za-z0-9_.:-]{1,128}$, got %q" $groupClaim) -}}
+{{- end -}}
 {{- $groupScheme := required "installation.identity.groupScheme is required" $inst.identity.groupScheme -}}
+{{- $hasInlineIdCa := false -}}
+{{- $inlineIdCaClean := "" -}}
+{{- if hasKey $inst.identity "certificateAuthority" -}}
+  {{- $rawIdCa := index $inst.identity "certificateAuthority" -}}
+  {{- if or (not (kindIs "string" $rawIdCa)) (empty (trim $rawIdCa)) -}}
+    {{- fail "installation.identity.certificateAuthority must be a non-empty PEM X.509 certificate string when present" -}}
+  {{- end -}}
+  {{- if gt (len $rawIdCa) 65536 -}}
+    {{- fail (printf "installation.identity.certificateAuthority exceeds 65536 bytes (%d)" (len $rawIdCa)) -}}
+  {{- end -}}
+  {{- if regexMatch "PRIVATE[[:space:]_]+KEY" (upper $rawIdCa) -}}
+    {{- fail "installation.identity.certificateAuthority must not contain private key material" -}}
+  {{- end -}}
+  {{- if not (regexMatch "^(?:[ \\t]*\\r?\\n)*-----BEGIN CERTIFICATE-----\\r?\\n(?:[A-Za-z0-9+/=]+\\r?\\n)+-----END CERTIFICATE-----(?:\\r?\\n(?:[ \\t]*\\r?\\n)*-----BEGIN CERTIFICATE-----\\r?\\n(?:[A-Za-z0-9+/=]+\\r?\\n)+-----END CERTIFICATE-----)*(?:\\r?\\n[ \\t]*)*$" $rawIdCa) -}}
+    {{- fail "installation.identity.certificateAuthority must contain one or more valid PEM CERTIFICATE blocks and no other PEM blocks or trailing text" -}}
+  {{- end -}}
+  {{- $hasInlineIdCa = true -}}
+  {{- $inlineIdCaClean = trim ($rawIdCa | replace "\r\n" "\n") -}}
+{{- end -}}
+{{- $hasLoginRedirectUris := false -}}
+{{- $loginRedirectUris := list -}}
+{{- if hasKey $inst.identity "loginRedirectUris" -}}
+  {{- $rawUris := index $inst.identity "loginRedirectUris" -}}
+  {{- if or (not (kindIs "slice" $rawUris)) (lt (len $rawUris) 1) (gt (len $rawUris) 16) -}}
+    {{- fail "installation.identity.loginRedirectUris must be a list of 1..=16 redirect URIs when present" -}}
+  {{- end -}}
+  {{- $seenUris := dict -}}
+  {{- range $idx, $uri := $rawUris -}}
+    {{- if or (not (kindIs "string" $uri)) (lt (len $uri) 9) (gt (len $uri) 2048) -}}
+      {{- fail (printf "installation.identity.loginRedirectUris[%d] must be a valid redirect URI string" $idx) -}}
+    {{- end -}}
+    {{- if not (regexMatch "^(?:https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*|http://(?:localhost|127\\.0\\.0\\.1|\\[::1\\]))(?::(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(?:/(?:(?:[A-Za-z0-9_~:+-][A-Za-z0-9._~:+-]*|\\.[A-Za-z0-9_~:+-][A-Za-z0-9._~:+-]*|\\.\\.[A-Za-z0-9._~:+-]+)(?:/(?:[A-Za-z0-9_~:+-][A-Za-z0-9._~:+-]*|\\.[A-Za-z0-9_~:+-][A-Za-z0-9._~:+-]*|\\.\\.[A-Za-z0-9._~:+-]+))*/?)?)?$" $uri) -}}
+      {{- fail (printf "installation.identity.loginRedirectUris[%d] must be an https:// or loopback http:// redirect URI with no wildcards, userinfo, query, fragment, empty segments, or path traversal; got %q" $idx $uri) -}}
+    {{- end -}}
+    {{- $parsedUri := urlParse $uri -}}
+    {{- $uriHostPort := get $parsedUri "host" | default "" -}}
+    {{- if hasPrefix "https://" $uri -}}
+      {{- $uriHost := index (splitList ":" $uriHostPort) 0 -}}
+      {{- if gt (len $uriHost) 253 -}}
+        {{- fail (printf "installation.identity.loginRedirectUris[%d] host exceeds 253 characters: %q" $idx $uri) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- if hasKey $seenUris $uri -}}
+      {{- fail (printf "installation.identity.loginRedirectUris contains duplicate entry %q" $uri) -}}
+    {{- end -}}
+    {{- $_ := set $seenUris $uri true -}}
+    {{- $loginRedirectUris = append $loginRedirectUris $uri -}}
+  {{- end -}}
+  {{- $hasLoginRedirectUris = true -}}
+{{- end -}}
 {{- $entryDomain := required "installation.entry.domain is required" $inst.entry.domain -}}
 {{- $identityClientId := required "installation.controller.identityClientId is required" $inst.controller.identityClientId -}}
 {{- $gitApiUrl := required "installation.git.apiUrl is required" $inst.git.apiUrl -}}
@@ -91,6 +146,8 @@ mount, full WS8a/WS8b/WS8c SPIFFE mTLS and OTLP configuration) modes (SPEC.md §
 {{- if not (empty $idCaCm) -}}
   {{- include "installation.validateDnsSubdomain" (dict "name" "controller.caBundles.identityConfigMap" "value" $idCaCm) -}}
 {{- end -}}
+{{- $renderInlineIdCaCm := and $hasInlineIdCa (empty $idCaCm) -}}
+{{- $effectiveIdCaCm := ternary "workspace-controller-identity-ca" $idCaCm $renderInlineIdCaCm -}}
 {{- $metricsCaCm := $caBundles.metricsConfigMap | default "" -}}
 {{- if not (empty $metricsCaCm) -}}
   {{- if not $hasCore -}}
@@ -196,6 +253,20 @@ data:
     include_federated_domains = false
     daemon_mode = true
 {{- end }}
+{{- if $renderInlineIdCaCm }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: workspace-controller-identity-ca
+  namespace: {{ $ctrlNs | quote }}
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+    app.kubernetes.io/component: workspace-controller
+data:
+  ca.crt: |
+    {{- $inlineIdCaClean | nindent 4 }}
+{{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -217,6 +288,10 @@ spec:
       {{- include "installation.effectiveControllerSelectorYaml" . | nindent 6 }}
   template:
     metadata:
+      {{- if $renderInlineIdCaCm }}
+      annotations:
+        checksum/identity-ca: {{ sha256sum $inlineIdCaClean | quote }}
+      {{- end }}
       labels:
         {{- include "installation.controllerPodLabelsYaml" . | nindent 8 }}
     spec:
@@ -293,6 +368,8 @@ spec:
               value: "true"
             - name: WORKSPACE_CONTROLLER_GROUP_SCHEME
               value: {{ $groupScheme | quote }}
+            - name: WORKSPACE_CONTROLLER_IDENTITY_GROUP_CLAIM
+              value: {{ $groupClaim | quote }}
             - name: WORKSPACE_CONTROLLER_IDENTITY_ADMIN_URL
               value: {{ $identityAdminUrl | quote }}
             - name: WORKSPACE_CONTROLLER_IDENTITY_ISSUER
@@ -306,6 +383,10 @@ spec:
             {{- with $inst.identity.workloadSubject }}
             - name: WORKSPACE_CONTROLLER_IDENTITY_WORKLOAD_SUBJECT
               value: {{ . | quote }}
+            {{- end }}
+            {{- if $hasLoginRedirectUris }}
+            - name: WORKSPACE_CONTROLLER_IDENTITY_LOGIN_REDIRECT_URIS_JSON
+              value: {{ $loginRedirectUris | toJson | quote }}
             {{- end }}
             - name: WORKSPACE_CONTROLLER_OIDC_TOKEN_ENDPOINT
               value: {{ $oidcTokenEndpoint | quote }}
@@ -327,7 +408,7 @@ spec:
             - name: WORKSPACE_CONTROLLER_GIT_CA_BUNDLE_FILE
               value: /var/run/nexus/ca/git/ca.crt
             {{- end }}
-            {{- if not (empty $idCaCm) }}
+            {{- if not (empty $effectiveIdCaCm) }}
             - name: WORKSPACE_CONTROLLER_IDENTITY_CA_BUNDLE_FILE
               value: /var/run/nexus/ca/identity/ca.crt
             - name: WORKSPACE_CONTROLLER_OIDC_CA_BUNDLE_FILE
@@ -395,7 +476,7 @@ spec:
               mountPath: /var/run/nexus/ca/git
               readOnly: true
             {{- end }}
-            {{- if not (empty $idCaCm) }}
+            {{- if not (empty $effectiveIdCaCm) }}
             - name: identity-ca-bundle
               mountPath: /var/run/nexus/ca/identity
               readOnly: true
@@ -464,10 +545,10 @@ spec:
           configMap:
             name: {{ $gitCaCm | quote }}
         {{- end }}
-        {{- if not (empty $idCaCm) }}
+        {{- if not (empty $effectiveIdCaCm) }}
         - name: identity-ca-bundle
           configMap:
-            name: {{ $idCaCm | quote }}
+            name: {{ $effectiveIdCaCm | quote }}
         {{- end }}
         {{- if and $hasCore (not (empty $metricsCaCm)) }}
         - name: metrics-ca-bundle

@@ -9,6 +9,7 @@
 //! `federated-jwt` client bound exclusively to that provider (Keycloak 26.8.2, `U5`).
 
 use core::fmt;
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Read as _;
 use std::path::PathBuf;
@@ -17,8 +18,12 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
+use workspace_model::declarations::InstallationSpec;
 use workspace_model::domain::StreamName;
 use workspace_model::error::Redacted;
+use workspace_model::quantities::{
+    MAX_LOGIN_REDIRECT_URIS, is_group_claim, is_login_redirect_uri, parse_pem_ca_bundle_with_limit,
+};
 
 use crate::identity::adapter::{
     DeleteOutcome, IdentityAdapter, MAX_CLIENT_ID_LEN, StreamClientIdTemplate, UpsertOutcome,
@@ -44,6 +49,9 @@ const MAX_ADMIN_RESPONSE_BYTES: usize = 1_048_576;
 
 /// Hard upper bound on the controller projected ServiceAccount JWT file (`64 KiB`, *(Vorschlag)*).
 const MAX_PROJECTED_TOKEN_BYTES: u64 = 65_536;
+
+/// Hard upper bound on custom CA certificate PEM bundles accepted by the adapter (`1 MiB`, *(Vorschlag)*).
+const MAX_CA_CERT_PEM_BYTES: usize = 1_048_576;
 
 /// Upper bound on cached admin bearer token TTL even if a server advertises a longer lifetime
 /// (`3600 s`, *(Vorschlag)*).
@@ -98,6 +106,60 @@ pub const ATTR_WORKSPACE_MANAGED_BY: &str = "workspace.managed-by";
 /// Expected value of [`ATTR_WORKSPACE_MANAGED_BY`].
 pub const WORKSPACE_CONTROLLER_OWNER: &str = "workspace-controller";
 
+/// Ownership attribute distinguishing per-Stream human PKCE login clients from workload clients.
+pub const ATTR_WORKSPACE_CLIENT_ROLE: &str = "workspace.client-role";
+
+/// Value of [`ATTR_WORKSPACE_CLIENT_ROLE`] on a Stream's public PKCE human login client
+/// (`stream-<name>-login`, `SPEC.md` §§5.7, 7.1, `D19`, `W15`).
+pub const CLIENT_ROLE_HUMAN_LOGIN: &str = "human-login";
+
+/// Keycloak client attribute enforcing PKCE code challenge method (`S256`).
+pub const ATTR_PKCE_CODE_CHALLENGE_METHOD: &str = "pkce.code.challenge.method";
+
+/// Required PKCE code challenge method (`S256`, RFC 7636).
+pub const LOGIN_PKCE_METHOD: &str = "S256";
+
+/// Keycloak client attribute bounding access and ID token lifetime in seconds (`SPEC.md` §7.1).
+pub const ATTR_ACCESS_TOKEN_LIFESPAN: &str = "access.token.lifespan";
+
+/// Maximum human workspace token lifetime in seconds (`900 s` = 15 minutes, `SPEC.md` §7.1).
+pub const LOGIN_ACCESS_TOKEN_LIFESPAN_SECS: &str = "900";
+
+/// Default OIDC group claim name (`installation.identity.groupClaim`).
+pub const DEFAULT_GROUP_CLAIM: &str = "groups";
+
+/// Default loopback OAuth 2.0 redirect URIs for `kubectl oidc-login` PKCE login clients
+/// (`SPEC.md` §§4.2, 5.7, *(Vorschlag)*).
+pub const DEFAULT_LOGIN_REDIRECT_URIS: [&str; 2] =
+    ["http://localhost:8000", "http://localhost:18000"];
+
+/// Protocol mapper name emitting `aud: stream-<name>` on ID and access tokens (`D19`, `W15`).
+pub const MAPPER_STREAM_AUDIENCE: &str = "stream-audience";
+
+/// Protocol mapper name emitting full group paths under `installation.identity.groupClaim`.
+pub const MAPPER_STREAM_GROUPS: &str = "stream-groups";
+
+/// Protocol mapper name emitting boolean `human: true` on human login tokens.
+pub const MAPPER_STREAM_HUMAN: &str = "stream-human";
+
+/// Sole Keycloak default client scope permitted on `stream-<name>-login` (`basic` emits the
+/// standard `sub` claim in Keycloak 25+/26 while blocking realm-default `roles`, `web-origins`,
+/// `kc-admin-api`, or custom kernel audience scopes from leaking under D19).
+pub const LOGIN_DEFAULT_CLIENT_SCOPE: &str = "basic";
+
+/// Keycloak client attributes enabling alternative OAuth 2.0 grant flows (RFC 8628 Device Grant,
+/// CIBA, RFC 8693 Standard Token Exchange) that must remain disabled on controller-managed clients
+/// so PKCE `S256` and `redirectUris` cannot be bypassed.
+const FORBIDDEN_GRANT_ATTRS: [&str; 3] = [
+    "oauth2.device.authorization.grant.enabled",
+    "oidc.ciba.grant.enabled",
+    "standard.token.exchange.enabled",
+];
+
+/// Top-level client URL fields that must remain empty/absent on controller-managed clients so
+/// drifted backchannel/admin URLs cannot redirect callbacks.
+const EMPTY_CLIENT_URL_FIELDS: [&str; 3] = ["rootUrl", "baseUrl", "adminUrl"];
+
 /// Configuration for [`KeycloakIdentityAdapter`] (`SPEC.md` §§4.2, 7.1, `W7`).
 #[derive(Clone)]
 pub struct KeycloakAdapterConfig {
@@ -117,6 +179,12 @@ pub struct KeycloakAdapterConfig {
     /// The one virtual service-account subject each Stream's client accepts
     /// (`installation.identity.workloadSubject`).
     pub workload_subject: String,
+    /// OIDC claim name carrying group paths (`installation.identity.groupClaim`), mapped onto each
+    /// Stream's public PKCE login client (`stream-<name>-login`).
+    pub group_claim: String,
+    /// OAuth 2.0 redirect URIs configured on each Stream's public PKCE login client
+    /// (`installation.identity.loginRedirectUris`, defaulting to [`DEFAULT_LOGIN_REDIRECT_URIS`]).
+    pub login_redirect_uris: Vec<String>,
     /// Optional custom PEM CA bundle for verifying TLS certificates on `admin_url` and
     /// `token_endpoint` (`None` uses the OS platform trust store; TLS verification is never
     /// disabled).
@@ -143,6 +211,11 @@ impl KeycloakAdapterConfig {
             sa_token_path: PathBuf::from(DEFAULT_SA_TOKEN_PATH),
             client_id_template: StreamClientIdTemplate::default(),
             workload_subject: STREAM_WORKLOAD_SUBJECT.to_owned(),
+            group_claim: DEFAULT_GROUP_CLAIM.to_owned(),
+            login_redirect_uris: DEFAULT_LOGIN_REDIRECT_URIS
+                .iter()
+                .map(|uri| (*uri).to_owned())
+                .collect(),
             ca_cert_pem: None,
             request_timeout: DEFAULT_KEYCLOAK_REQUEST_TIMEOUT,
             token_refresh_margin: DEFAULT_TOKEN_REFRESH_MARGIN,
@@ -164,11 +237,37 @@ impl KeycloakAdapterConfig {
         Self::new(admin_url, token_endpoint, controller_client_id)
     }
 
+    /// Constructs a production HTTPS-only configuration from a validated [`InstallationSpec`],
+    /// wiring `groupClaim`, optional `workloadSubject`, optional `loginRedirectUris`, and optional
+    /// inline `certificateAuthority` PEM directly (`SPEC.md` §§4.2, 5.7).
+    #[must_use]
+    pub fn from_installation_spec(spec: &InstallationSpec) -> Self {
+        let mut cfg = Self::from_installation(
+            spec.identity.admin_url.clone(),
+            &spec.identity.issuer,
+            spec.controller.identity_client_id.clone(),
+        );
+        cfg.group_claim.clone_from(&spec.identity.group_claim);
+        if let Some(ref subject) = spec.identity.workload_subject {
+            cfg.workload_subject.clone_from(subject);
+        }
+        if let Some(ref uris) = spec.identity.login_redirect_uris {
+            cfg.login_redirect_uris.clone_from(uris);
+        }
+        if let Some(ref ca_pem) = spec.identity.certificate_authority {
+            cfg.ca_cert_pem = Some(ca_pem.as_bytes().to_vec());
+        }
+        cfg
+    }
+
     /// Synchronously validates every configuration field (client ID, timeouts, SA token path,
-    /// HTTPS endpoints, and optional PEM CA bundle) without requiring an active Tokio runtime.
+    /// group claim, login redirect URIs, HTTPS endpoints, and optional PEM CA bundle) without
+    /// requiring an active Tokio runtime.
     pub fn validate(&self) -> Result<(), IdentityError> {
         validate_client_id(&self.controller_client_id, "controllerClientId")?;
         validate_workload_subject(&self.workload_subject)?;
+        validate_group_claim(&self.group_claim)?;
+        validate_login_redirect_uris(&self.login_redirect_uris)?;
         if self.request_timeout.is_zero() {
             return Err(IdentityError::InvalidConfig {
                 field: "requestTimeout",
@@ -218,6 +317,8 @@ impl fmt::Debug for KeycloakAdapterConfig {
             .field("sa_token_path", &self.sa_token_path)
             .field("client_id_template", &self.client_id_template)
             .field("workload_subject", &self.workload_subject)
+            .field("group_claim", &self.group_claim)
+            .field("login_redirect_uris", &self.login_redirect_uris)
             .field("has_custom_ca", &self.ca_cert_pem.is_some())
             .field("request_timeout", &self.request_timeout)
             .finish()
@@ -255,6 +356,8 @@ pub struct KeycloakIdentityAdapter {
     sa_token_path: PathBuf,
     client_id_template: StreamClientIdTemplate,
     workload_subject: String,
+    group_claim: String,
+    login_redirect_uris: Vec<String>,
     request_timeout: Duration,
     token_refresh_margin: Duration,
     token_cache: Mutex<Option<CachedAdminToken>>,
@@ -279,6 +382,8 @@ impl KeycloakIdentityAdapter {
     pub fn new(config: KeycloakAdapterConfig) -> Result<Self, IdentityError> {
         validate_client_id(&config.controller_client_id, "controllerClientId")?;
         validate_workload_subject(&config.workload_subject)?;
+        validate_group_claim(&config.group_claim)?;
+        validate_login_redirect_uris(&config.login_redirect_uris)?;
 
         if config.request_timeout.is_zero() {
             return Err(IdentityError::InvalidConfig {
@@ -334,16 +439,25 @@ impl KeycloakIdentityAdapter {
             sa_token_path: config.sa_token_path,
             client_id_template: config.client_id_template,
             workload_subject: config.workload_subject,
+            group_claim: config.group_claim,
+            login_redirect_uris: config.login_redirect_uris,
             request_timeout: config.request_timeout,
             token_refresh_margin: config.token_refresh_margin,
             token_cache: Mutex::new(None),
         })
     }
 
-    /// Renders the Keycloak `clientId` bound exclusively to `stream`.
+    /// Renders the Keycloak workload `clientId` bound exclusively to `stream`.
     #[must_use]
     pub fn stream_client_id(&self, stream: &StreamName) -> String {
         self.client_id_template.render(stream)
+    }
+
+    /// Renders the Keycloak public PKCE human login `clientId` (`stream-<name>-login`) bound
+    /// exclusively to `stream`.
+    #[must_use]
+    pub fn stream_login_client_id(&self, stream: &StreamName) -> String {
+        self.client_id_template.render_login(stream)
     }
 
     /// Clears the in-memory short-lived admin bearer token cache.
@@ -652,30 +766,291 @@ impl KeycloakIdentityAdapter {
         }
     }
 
-    /// Reads the Stream's identity provider and client, refusing either one when it is not owned
-    /// by workspace-controller for this exact `(stream, issuer)` pair (prevents hijacking
-    /// unmanaged objects and isolates installations sharing a realm during §10.4 Stream moves).
+    async fn list_client_protocol_mappers(
+        &self,
+        client_uuid: &str,
+    ) -> Result<Vec<Map<String, Value>>, IdentityError> {
+        let path = format!(
+            "{}/clients/{}/protocol-mappers/models",
+            self.admin_base_path,
+            percent_encode_component(client_uuid),
+        );
+        let (status, body) = self
+            .send_admin_request(
+                http::Method::GET,
+                &path,
+                None,
+                "list_login_protocol_mappers",
+            )
+            .await?;
+        if status != http::StatusCode::OK {
+            return Err(classify_admin_status("list_login_protocol_mappers", status));
+        }
+        let list: Vec<Value> =
+            serde_json::from_slice(&body).map_err(|_| IdentityError::AdminApiFailed {
+                operation: "list_login_protocol_mappers",
+                status_code: Some(status.as_u16()),
+                retryable: false,
+            })?;
+        let mut out = Vec::with_capacity(list.len());
+        for item in list {
+            let Value::Object(obj) = item else {
+                return Err(IdentityError::AdminApiFailed {
+                    operation: "list_login_protocol_mappers",
+                    status_code: Some(status.as_u16()),
+                    retryable: false,
+                });
+            };
+            out.push(obj);
+        }
+        Ok(out)
+    }
+
+    /// Reconciles `stream-<name>-login` protocol mappers via the dedicated Keycloak
+    /// `/clients/{id}/protocol-mappers/models` sub-resource (`PUT /clients/{id}` ignores
+    /// `protocolMappers` in Keycloak 26.8.2). Deletes any extra, duplicate, or wrong-type mapper
+    /// so D19 (`aud: stream-<name>` only) is enforced strictly.
+    async fn reconcile_login_protocol_mappers(
+        &self,
+        client_uuid: &str,
+        desired: &[DesiredProtocolMapper],
+    ) -> Result<(), IdentityError> {
+        let models_path = format!(
+            "{}/clients/{}/protocol-mappers/models",
+            self.admin_base_path,
+            percent_encode_component(client_uuid),
+        );
+        let existing = self.list_client_protocol_mappers(client_uuid).await?;
+        let mut kept_desired: BTreeSet<&'static str> = BTreeSet::new();
+
+        for mapper in existing {
+            let mapper_id = extract_safe_client_uuid(&mapper, "reconcile_login_protocol_mapper")?;
+            let mapper_path = format!("{models_path}/{}", percent_encode_component(&mapper_id));
+            let name = mapper.get("name").and_then(Value::as_str);
+            let target = name.and_then(|n| desired.iter().find(|d| d.name == n));
+
+            let Some(desired_mapper) = target else {
+                self.delete_admin_object(&mapper_path, "delete_login_protocol_mapper")
+                    .await?;
+                continue;
+            };
+
+            if !kept_desired.insert(desired_mapper.name) {
+                // Duplicate mapper with the same name: remove the extra copy.
+                self.delete_admin_object(&mapper_path, "delete_login_protocol_mapper")
+                    .await?;
+                continue;
+            }
+
+            let same_type = mapper.get("protocol").and_then(Value::as_str)
+                == Some(desired_mapper.protocol)
+                && mapper.get("protocolMapper").and_then(Value::as_str)
+                    == Some(desired_mapper.protocol_mapper);
+
+            if !same_type {
+                // Replacing protocol/protocolMapper type cleanly via DELETE + re-CREATE below.
+                self.delete_admin_object(&mapper_path, "delete_login_protocol_mapper")
+                    .await?;
+                kept_desired.remove(desired_mapper.name);
+            } else if !single_protocol_mapper_matches(&mapper, desired_mapper) {
+                let mut payload = desired_mapper.to_json_map();
+                payload.insert("id".to_owned(), Value::String(mapper_id));
+                self.write_admin_object(
+                    http::Method::PUT,
+                    &mapper_path,
+                    payload,
+                    "update_login_protocol_mapper",
+                )
+                .await?;
+            }
+        }
+
+        for desired_mapper in desired {
+            if !kept_desired.contains(desired_mapper.name) {
+                self.write_admin_object(
+                    http::Method::POST,
+                    &models_path,
+                    desired_mapper.to_json_map(),
+                    "create_login_protocol_mapper",
+                )
+                .await?;
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn list_admin_objects(
+        &self,
+        path: &str,
+        operation: &'static str,
+    ) -> Result<Vec<Map<String, Value>>, IdentityError> {
+        let (status, body) = self
+            .send_admin_request(http::Method::GET, path, None, operation)
+            .await?;
+        if status != http::StatusCode::OK {
+            return Err(classify_admin_status(operation, status));
+        }
+        let list: Vec<Value> =
+            serde_json::from_slice(&body).map_err(|_| IdentityError::AdminApiFailed {
+                operation,
+                status_code: Some(status.as_u16()),
+                retryable: false,
+            })?;
+        let mut out = Vec::with_capacity(list.len());
+        for item in list {
+            let Value::Object(obj) = item else {
+                return Err(IdentityError::AdminApiFailed {
+                    operation,
+                    status_code: Some(status.as_u16()),
+                    retryable: false,
+                });
+            };
+            out.push(obj);
+        }
+        Ok(out)
+    }
+
+    async fn put_empty_admin_object(
+        &self,
+        path: &str,
+        operation: &'static str,
+    ) -> Result<(), IdentityError> {
+        let (status, _) = self
+            .send_admin_request(http::Method::PUT, path, None, operation)
+            .await?;
+        if matches!(
+            status,
+            http::StatusCode::NO_CONTENT | http::StatusCode::OK | http::StatusCode::CREATED
+        ) {
+            Ok(())
+        } else {
+            Err(classify_admin_status(operation, status))
+        }
+    }
+
+    /// Reconciles `stream-<name>-login` default and optional client scopes via Keycloak's
+    /// `/clients/{id}/{default,optional}-client-scopes` sub-resources (`PUT /clients/{id}` ignores
+    /// scope arrays in Keycloak 26.8.2). Enforces `defaultClientScopes == ["basic"]` and
+    /// `optionalClientScopes == []` so no realm-default or manually attached scope (such as
+    /// `kc-admin-api`, `roles`, or a custom kernel audience scope) can violate D19.
+    ///
+    /// Returns `Ok(true)` if any scope binding was added or removed, or `Ok(false)` when already exact.
+    async fn reconcile_login_client_scopes(
+        &self,
+        client_uuid: &str,
+    ) -> Result<bool, IdentityError> {
+        let encoded_uuid = percent_encode_component(client_uuid);
+        let default_base = format!(
+            "{}/clients/{encoded_uuid}/default-client-scopes",
+            self.admin_base_path
+        );
+        let optional_base = format!(
+            "{}/clients/{encoded_uuid}/optional-client-scopes",
+            self.admin_base_path
+        );
+
+        let default_scopes = self
+            .list_admin_objects(&default_base, "list_login_default_client_scopes")
+            .await?;
+        let optional_scopes = self
+            .list_admin_objects(&optional_base, "list_login_optional_client_scopes")
+            .await?;
+
+        let mut changed = false;
+        let mut has_basic = false;
+
+        for scope in default_scopes {
+            let scope_id = extract_safe_client_uuid(&scope, "reconcile_login_client_scope")?;
+            let scope_name = scope.get("name").and_then(Value::as_str);
+            if scope_name == Some(LOGIN_DEFAULT_CLIENT_SCOPE) && !has_basic {
+                has_basic = true;
+            } else {
+                let path = format!("{default_base}/{}", percent_encode_component(&scope_id));
+                self.delete_admin_object(&path, "delete_login_default_client_scope")
+                    .await?;
+                changed = true;
+            }
+        }
+
+        if !has_basic {
+            let realm_scopes = self
+                .list_admin_objects(
+                    &format!("{}/client-scopes", self.admin_base_path),
+                    "list_realm_client_scopes",
+                )
+                .await?;
+            let basic_scope = realm_scopes.iter().find(|s| {
+                s.get("name").and_then(Value::as_str) == Some(LOGIN_DEFAULT_CLIENT_SCOPE)
+            });
+            if let Some(basic_obj) = basic_scope {
+                let basic_id =
+                    extract_safe_client_uuid(basic_obj, "add_login_default_client_scope")?;
+                let path = format!("{default_base}/{}", percent_encode_component(&basic_id));
+                self.put_empty_admin_object(&path, "add_login_default_client_scope")
+                    .await?;
+                changed = true;
+            } else {
+                return Err(IdentityError::AdminApiFailed {
+                    operation: "add_login_default_client_scope",
+                    status_code: Some(404),
+                    retryable: false,
+                });
+            }
+        }
+
+        for scope in optional_scopes {
+            let scope_id = extract_safe_client_uuid(&scope, "reconcile_login_client_scope")?;
+            let path = format!("{optional_base}/{}", percent_encode_component(&scope_id));
+            self.delete_admin_object(&path, "delete_login_optional_client_scope")
+                .await?;
+            changed = true;
+        }
+
+        Ok(changed)
+    }
+
+    /// Reads the Stream's identity provider, workload client, and human PKCE login client,
+    /// refusing ANY of them when it is not owned by workspace-controller for this exact
+    /// `(stream, issuer)` pair and expected client role (prevents hijacking unmanaged objects,
+    /// prevents `stream-<name>` vs `stream-<other>-login` collisions, and isolates installations
+    /// sharing a realm during §10.4 Stream moves).
     async fn find_owned_registration(
         &self,
-        name: &str,
+        workload_name: &str,
+        login_name: &str,
         stream: &StreamName,
         issuer: &StreamSaIssuer,
-    ) -> Result<(Option<Map<String, Value>>, Option<Map<String, Value>>), IdentityError> {
-        if name == self.controller_client_id {
+    ) -> Result<OwnedStreamRegistration, IdentityError> {
+        if workload_name == self.controller_client_id || login_name == self.controller_client_id {
             return Err(IdentityError::OwnershipConflict {
                 stream: stream.as_str().to_owned(),
             });
         }
-        let idp = self.find_idp(name).await?;
-        let client = self.find_client_by_id(name).await?;
+        let idp = self.find_idp(workload_name).await?;
+        let workload_client = self.find_client_by_id(workload_name).await?;
+        let login_client = self.find_client_by_id(login_name).await?;
         if let Some(ref obj) = idp {
             verify_idp_ownership(obj, stream, issuer)?;
         }
-        if let Some(ref obj) = client {
-            verify_client_ownership(obj, stream, issuer)?;
+        if let Some(ref obj) = workload_client {
+            verify_workload_client_ownership(obj, stream, issuer)?;
         }
-        Ok((idp, client))
+        if let Some(ref obj) = login_client {
+            verify_login_client_ownership(obj, stream, issuer)?;
+        }
+        Ok(OwnedStreamRegistration {
+            idp,
+            workload_client,
+            login_client,
+        })
     }
+}
+
+struct OwnedStreamRegistration {
+    idp: Option<Map<String, Value>>,
+    workload_client: Option<Map<String, Value>>,
+    login_client: Option<Map<String, Value>>,
 }
 
 impl IdentityAdapter for KeycloakIdentityAdapter {
@@ -685,34 +1060,39 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
         issuer: &StreamSaIssuer,
         jwks: &PublicJwks,
     ) -> Result<UpsertOutcome, IdentityError> {
-        // One name per Stream: the client id is also the alias of its identity provider.
-        let name = self.stream_client_id(stream);
+        // One base name per Stream: the workload client id is also the alias of its identity
+        // provider, and `<workload>-login` is its paired public PKCE human login client.
+        let workload_name = self.stream_client_id(stream);
+        let login_name = self.stream_login_client_id(stream);
         // Defense in depth: re-serialize canonical validated public JWKS.
         let canonical_jwks = jwks.to_canonical_json()?;
-        let (idp, client) = self.find_owned_registration(&name, stream, issuer).await?;
+        let reg = self
+            .find_owned_registration(&workload_name, &login_name, stream, issuer)
+            .await?;
 
         // shortcut: the Keycloak Admin REST API exposes no optimistic-concurrency ETag, and an
-        // upsert of up to five requests outlasts `serve.rs` `WORKER_STEPDOWN_TIMEOUT` (2 s), so a
-        // step-down can abort it between writes. Each write is idempotent and the next pass
-        // re-reads both objects, so an aborted upsert or delete is resumed and two leaders
-        // writing at once converge to the same objects; replace with ETags if Keycloak offers them.
-        let idp_outcome = match idp {
+        // upsert across IdP + workload client + login client/mappers can outlast `serve.rs`
+        // `WORKER_STEPDOWN_TIMEOUT` (2 s), so a step-down can abort it between writes. Each write
+        // is idempotent and the next pass re-reads all objects, so an aborted upsert or delete is
+        // resumed and two leaders writing at once converge to the same state; replace with ETags
+        // if Keycloak offers them.
+        let idp_outcome = match reg.idp {
             None => {
                 let mut obj = Map::new();
-                apply_managed_idp_fields(&mut obj, &name, stream, issuer, &canonical_jwks);
+                apply_managed_idp_fields(&mut obj, &workload_name, stream, issuer, &canonical_jwks);
                 let path = format!("{}/identity-provider/instances", self.admin_base_path);
                 self.write_admin_object(http::Method::POST, &path, obj, "create_idp")
                     .await?;
                 UpsertOutcome::Created
             }
-            Some(obj) if idp_matches_desired(&obj, &name, stream, issuer, jwks) => {
+            Some(obj) if idp_matches_desired(&obj, &workload_name, stream, issuer, jwks) => {
                 UpsertOutcome::Unchanged
             }
             Some(mut obj) => {
-                apply_managed_idp_fields(&mut obj, &name, stream, issuer, &canonical_jwks);
+                apply_managed_idp_fields(&mut obj, &workload_name, stream, issuer, &canonical_jwks);
                 self.write_admin_object(
                     http::Method::PUT,
-                    &self.idp_path(&name),
+                    &self.idp_path(&workload_name),
                     obj,
                     "update_idp",
                 )
@@ -721,12 +1101,12 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
             }
         };
 
-        let client_outcome = match client {
+        let workload_outcome = match reg.workload_client {
             None => {
                 let mut obj = Map::new();
                 apply_managed_client_fields(
                     &mut obj,
-                    &name,
+                    &workload_name,
                     &self.workload_subject,
                     stream,
                     issuer,
@@ -737,7 +1117,13 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
                 UpsertOutcome::Created
             }
             Some(obj)
-                if client_matches_desired(&obj, &name, &self.workload_subject, stream, issuer) =>
+                if client_matches_desired(
+                    &obj,
+                    &workload_name,
+                    &self.workload_subject,
+                    stream,
+                    issuer,
+                ) =>
             {
                 UpsertOutcome::Unchanged
             }
@@ -745,7 +1131,7 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
                 let internal_id = extract_safe_client_uuid(&obj, "update_client")?;
                 apply_managed_client_fields(
                     &mut obj,
-                    &name,
+                    &workload_name,
                     &self.workload_subject,
                     stream,
                     issuer,
@@ -761,9 +1147,113 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
             }
         };
 
-        Ok(match (idp_outcome, client_outcome) {
-            (UpsertOutcome::Created, _) | (_, UpsertOutcome::Created) => UpsertOutcome::Created,
-            (UpsertOutcome::Updated, _) | (_, UpsertOutcome::Updated) => UpsertOutcome::Updated,
+        let desired_mappers = desired_login_protocol_mappers(stream, &self.group_claim);
+        let login_outcome = match reg.login_client {
+            None => {
+                let mut obj = Map::new();
+                apply_managed_login_client_fields(
+                    &mut obj,
+                    &login_name,
+                    &self.login_redirect_uris,
+                    stream,
+                    issuer,
+                );
+                obj.insert(
+                    "defaultClientScopes".to_owned(),
+                    Value::Array(vec![Value::String(LOGIN_DEFAULT_CLIENT_SCOPE.to_owned())]),
+                );
+                obj.insert("optionalClientScopes".to_owned(), Value::Array(Vec::new()));
+                obj.insert(
+                    "protocolMappers".to_owned(),
+                    Value::Array(
+                        desired_mappers
+                            .iter()
+                            .map(|m| Value::Object(m.to_json_map()))
+                            .collect(),
+                    ),
+                );
+                let path = format!("{}/clients", self.admin_base_path);
+                self.write_admin_object(http::Method::POST, &path, obj, "create_login_client")
+                    .await?;
+                UpsertOutcome::Created
+            }
+            Some(mut obj) => {
+                let fields_match = login_client_matches_desired(
+                    &obj,
+                    &login_name,
+                    &self.login_redirect_uris,
+                    stream,
+                    issuer,
+                );
+                let scopes_match_from_list = login_client_scopes_match_desired(&obj);
+                let mappers_match =
+                    if let Some(arr) = obj.get("protocolMappers").and_then(Value::as_array) {
+                        protocol_mappers_match_desired(arr, &desired_mappers)
+                    } else {
+                        let internal_id =
+                            extract_safe_client_uuid(&obj, "list_login_protocol_mappers")?;
+                        let fetched = self.list_client_protocol_mappers(&internal_id).await?;
+                        let fetched_values: Vec<Value> =
+                            fetched.into_iter().map(Value::Object).collect();
+                        protocol_mappers_match_desired(&fetched_values, &desired_mappers)
+                    };
+
+                if fields_match && mappers_match && scopes_match_from_list == Some(true) {
+                    UpsertOutcome::Unchanged
+                } else {
+                    let internal_id = extract_safe_client_uuid(&obj, "update_login_client")?;
+                    let mut mutated = false;
+                    if !fields_match {
+                        apply_managed_login_client_fields(
+                            &mut obj,
+                            &login_name,
+                            &self.login_redirect_uris,
+                            stream,
+                            issuer,
+                        );
+                        obj.remove("protocolMappers");
+                        obj.remove("defaultClientScopes");
+                        obj.remove("optionalClientScopes");
+                        let path = format!(
+                            "{}/clients/{}",
+                            self.admin_base_path,
+                            percent_encode_component(&internal_id),
+                        );
+                        self.write_admin_object(
+                            http::Method::PUT,
+                            &path,
+                            obj,
+                            "update_login_client",
+                        )
+                        .await?;
+                        mutated = true;
+                    }
+                    if !mappers_match {
+                        self.reconcile_login_protocol_mappers(&internal_id, &desired_mappers)
+                            .await?;
+                        mutated = true;
+                    }
+                    if scopes_match_from_list != Some(true)
+                        && self.reconcile_login_client_scopes(&internal_id).await?
+                    {
+                        mutated = true;
+                    }
+                    if mutated {
+                        UpsertOutcome::Updated
+                    } else {
+                        UpsertOutcome::Unchanged
+                    }
+                }
+            }
+        };
+
+        Ok(match (idp_outcome, workload_outcome, login_outcome) {
+            (UpsertOutcome::Created, _, _)
+            | (_, UpsertOutcome::Created, _)
+            | (_, _, UpsertOutcome::Created) => UpsertOutcome::Created,
+            (UpsertOutcome::Updated, _, _)
+            | (_, UpsertOutcome::Updated, _)
+            | (_, _, UpsertOutcome::Updated) => UpsertOutcome::Updated,
             _ => UpsertOutcome::Unchanged,
         })
     }
@@ -773,13 +1263,16 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
         stream: &StreamName,
         issuer: &StreamSaIssuer,
     ) -> Result<DeleteOutcome, IdentityError> {
-        let name = self.stream_client_id(stream);
-        let (idp, client) = self.find_owned_registration(&name, stream, issuer).await?;
-        if idp.is_none() && client.is_none() {
+        let workload_name = self.stream_client_id(stream);
+        let login_name = self.stream_login_client_id(stream);
+        let reg = self
+            .find_owned_registration(&workload_name, &login_name, stream, issuer)
+            .await?;
+        if reg.idp.is_none() && reg.workload_client.is_none() && reg.login_client.is_none() {
             return Ok(DeleteOutcome::NotFound);
         }
-        // The client first: without it no assertion of the Stream is accepted.
-        if let Some(obj) = client {
+        // Clients first: without them neither workload assertions nor human logins are accepted.
+        if let Some(obj) = reg.workload_client {
             let internal_id = extract_safe_client_uuid(&obj, "delete_client")?;
             let path = format!(
                 "{}/clients/{}",
@@ -788,8 +1281,18 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
             );
             self.delete_admin_object(&path, "delete_client").await?;
         }
-        if idp.is_some() {
-            self.delete_admin_object(&self.idp_path(&name), "delete_idp")
+        if let Some(obj) = reg.login_client {
+            let internal_id = extract_safe_client_uuid(&obj, "delete_login_client")?;
+            let path = format!(
+                "{}/clients/{}",
+                self.admin_base_path,
+                percent_encode_component(&internal_id),
+            );
+            self.delete_admin_object(&path, "delete_login_client")
+                .await?;
+        }
+        if reg.idp.is_some() {
+            self.delete_admin_object(&self.idp_path(&workload_name), "delete_idp")
                 .await?;
         }
         Ok(DeleteOutcome::Deleted)
@@ -800,16 +1303,21 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
         stream: &StreamName,
         issuer: &StreamSaIssuer,
     ) -> Result<bool, IdentityError> {
-        let name = self.stream_client_id(stream);
+        let workload_name = self.stream_client_id(stream);
+        let login_name = self.stream_login_client_id(stream);
         let idp_owned = self
-            .find_idp(&name)
+            .find_idp(&workload_name)
             .await?
             .is_some_and(|obj| verify_idp_ownership(&obj, stream, issuer).is_ok());
-        let client_owned = self
-            .find_client_by_id(&name)
+        let workload_owned = self
+            .find_client_by_id(&workload_name)
             .await?
-            .is_some_and(|obj| verify_client_ownership(&obj, stream, issuer).is_ok());
-        Ok(idp_owned || client_owned)
+            .is_some_and(|obj| verify_workload_client_ownership(&obj, stream, issuer).is_ok());
+        let login_owned = self
+            .find_client_by_id(&login_name)
+            .await?
+            .is_some_and(|obj| verify_login_client_ownership(&obj, stream, issuer).is_ok());
+        Ok(idp_owned || workload_owned || login_owned)
     }
 }
 
@@ -887,6 +1395,170 @@ fn desired_idp_config(stream: &StreamName, issuer: &StreamSaIssuer) -> [(&'stati
     ]
 }
 
+/// Top-level fields and `attributes` of a human PKCE login client representation.
+type LoginClientFields = ([(&'static str, Value); 11], [(&'static str, String); 6]);
+
+/// Desired top-level fields and `attributes` of a Stream's public PKCE human login client
+/// (`stream-<name>-login`, `SPEC.md` §§5.7, 7.1, `D19`, `W15`).
+fn desired_login_client_fields(
+    login_client_id: &str,
+    stream: &StreamName,
+    issuer: &StreamSaIssuer,
+) -> LoginClientFields {
+    (
+        [
+            ("clientId", Value::String(login_client_id.to_owned())),
+            ("protocol", Value::String("openid-connect".to_owned())),
+            ("enabled", Value::Bool(true)),
+            ("publicClient", Value::Bool(true)),
+            ("standardFlowEnabled", Value::Bool(true)),
+            ("implicitFlowEnabled", Value::Bool(false)),
+            ("directAccessGrantsEnabled", Value::Bool(false)),
+            ("serviceAccountsEnabled", Value::Bool(false)),
+            ("bearerOnly", Value::Bool(false)),
+            ("consentRequired", Value::Bool(false)),
+            ("fullScopeAllowed", Value::Bool(false)),
+        ],
+        [
+            (
+                ATTR_PKCE_CODE_CHALLENGE_METHOD,
+                LOGIN_PKCE_METHOD.to_owned(),
+            ),
+            (
+                ATTR_ACCESS_TOKEN_LIFESPAN,
+                LOGIN_ACCESS_TOKEN_LIFESPAN_SECS.to_owned(),
+            ),
+            (
+                ATTR_WORKSPACE_MANAGED_BY,
+                WORKSPACE_CONTROLLER_OWNER.to_owned(),
+            ),
+            (ATTR_WORKSPACE_STREAM, stream.as_str().to_owned()),
+            (ATTR_WORKSPACE_ISSUER, issuer.as_str().to_owned()),
+            (
+                ATTR_WORKSPACE_CLIENT_ROLE,
+                CLIENT_ROLE_HUMAN_LOGIN.to_owned(),
+            ),
+        ],
+    )
+}
+
+struct DesiredProtocolMapper {
+    name: &'static str,
+    protocol: &'static str,
+    protocol_mapper: &'static str,
+    config: Vec<(&'static str, String)>,
+}
+
+impl DesiredProtocolMapper {
+    fn to_json_map(&self) -> Map<String, Value> {
+        let mut cfg = Map::new();
+        for (k, v) in &self.config {
+            cfg.insert((*k).to_owned(), Value::String(v.clone()));
+        }
+        let mut obj = Map::new();
+        obj.insert("name".to_owned(), Value::String(self.name.to_owned()));
+        obj.insert(
+            "protocol".to_owned(),
+            Value::String(self.protocol.to_owned()),
+        );
+        obj.insert(
+            "protocolMapper".to_owned(),
+            Value::String(self.protocol_mapper.to_owned()),
+        );
+        obj.insert("consentRequired".to_owned(), Value::Bool(false));
+        obj.insert("config".to_owned(), Value::Object(cfg));
+        obj
+    }
+}
+
+/// Desired three protocol mappers for `stream-<name>-login` (`D19`, `W15`, `SPEC.md` §§5.7, 7.1):
+/// 1. `stream-audience`: maps `aud: stream-<name>` onto BOTH ID token (consumed by `kubelogin` /
+///    Kubernetes API server) and access token; NEVER another Stream or `core.kernelAudience`.
+/// 2. `stream-groups`: maps full group paths into `installation.identity.groupClaim`.
+/// 3. `stream-human`: emits boolean `human: true` matching `oidc-auth.yaml` CEL rules.
+fn desired_login_protocol_mappers(
+    stream: &StreamName,
+    group_claim: &str,
+) -> [DesiredProtocolMapper; 3] {
+    [
+        DesiredProtocolMapper {
+            name: MAPPER_STREAM_AUDIENCE,
+            protocol: "openid-connect",
+            protocol_mapper: "oidc-audience-mapper",
+            config: vec![
+                ("included.custom.audience", stream.namespace()),
+                ("id.token.claim", "true".to_owned()),
+                ("access.token.claim", "true".to_owned()),
+                ("lightweight.claim", "false".to_owned()),
+            ],
+        },
+        DesiredProtocolMapper {
+            name: MAPPER_STREAM_GROUPS,
+            protocol: "openid-connect",
+            protocol_mapper: "oidc-group-membership-mapper",
+            config: vec![
+                ("claim.name", group_claim.to_owned()),
+                ("full.path", "true".to_owned()),
+                ("id.token.claim", "true".to_owned()),
+                ("access.token.claim", "true".to_owned()),
+                ("userinfo.token.claim", "true".to_owned()),
+            ],
+        },
+        DesiredProtocolMapper {
+            name: MAPPER_STREAM_HUMAN,
+            protocol: "openid-connect",
+            protocol_mapper: "oidc-hardcoded-claim-mapper",
+            config: vec![
+                ("claim.name", "human".to_owned()),
+                ("claim.value", "true".to_owned()),
+                ("jsonType.label", "boolean".to_owned()),
+                ("id.token.claim", "true".to_owned()),
+                ("access.token.claim", "true".to_owned()),
+                ("userinfo.token.claim", "true".to_owned()),
+            ],
+        },
+    ]
+}
+
+fn apply_managed_login_client_fields(
+    obj: &mut Map<String, Value>,
+    login_client_id: &str,
+    redirect_uris: &[String],
+    stream: &StreamName,
+    issuer: &StreamSaIssuer,
+) {
+    // Public PKCE client never carries a client secret.
+    obj.remove("secret");
+    let (fields, attributes) = desired_login_client_fields(login_client_id, stream, issuer);
+    for (key, value) in fields {
+        obj.insert(key.to_owned(), value);
+    }
+    obj.insert(
+        "redirectUris".to_owned(),
+        Value::Array(
+            redirect_uris
+                .iter()
+                .map(|uri| Value::String(uri.clone()))
+                .collect(),
+        ),
+    );
+    obj.insert("webOrigins".to_owned(), Value::Array(Vec::new()));
+    for url_key in EMPTY_CLIENT_URL_FIELDS {
+        obj.insert(url_key.to_owned(), Value::String(String::new()));
+    }
+    let mut attrs = match obj.remove("attributes") {
+        Some(Value::Object(existing)) => existing,
+        _ => Map::new(),
+    };
+    for (key, value) in attributes {
+        attrs.insert(key.to_owned(), Value::String(value));
+    }
+    for grant_attr in FORBIDDEN_GRANT_ATTRS {
+        attrs.insert(grant_attr.to_owned(), Value::String("false".to_owned()));
+    }
+    obj.insert("attributes".to_owned(), Value::Object(attrs));
+}
+
 fn apply_managed_client_fields(
     obj: &mut Map<String, Value>,
     alias: &str,
@@ -901,12 +1573,18 @@ fn apply_managed_client_fields(
     for (key, value) in fields {
         obj.insert(key.to_owned(), value);
     }
+    for url_key in EMPTY_CLIENT_URL_FIELDS {
+        obj.insert(url_key.to_owned(), Value::String(String::new()));
+    }
     let mut attrs = match obj.remove("attributes") {
         Some(Value::Object(existing)) => existing,
         _ => Map::new(),
     };
     for (key, value) in attributes {
         attrs.insert(key.to_owned(), Value::String(value));
+    }
+    for grant_attr in FORBIDDEN_GRANT_ATTRS {
+        attrs.insert(grant_attr.to_owned(), Value::String("false".to_owned()));
     }
     obj.insert("attributes".to_owned(), Value::Object(attrs));
 }
@@ -964,13 +1642,42 @@ fn verify_markers(
     Ok(())
 }
 
-fn verify_client_ownership(
+fn verify_workload_client_ownership(
     obj: &Map<String, Value>,
     stream: &StreamName,
     issuer: &StreamSaIssuer,
 ) -> Result<(), IdentityError> {
     let attrs = obj.get("attributes").and_then(Value::as_object);
-    verify_markers(attrs, ATTR_WORKSPACE_ISSUER, stream, issuer)
+    verify_markers(attrs, ATTR_WORKSPACE_ISSUER, stream, issuer)?;
+    if attrs
+        .and_then(|a| a.get(ATTR_WORKSPACE_CLIENT_ROLE))
+        .and_then(Value::as_str)
+        == Some(CLIENT_ROLE_HUMAN_LOGIN)
+    {
+        return Err(IdentityError::OwnershipConflict {
+            stream: stream.as_str().to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn verify_login_client_ownership(
+    obj: &Map<String, Value>,
+    stream: &StreamName,
+    issuer: &StreamSaIssuer,
+) -> Result<(), IdentityError> {
+    let attrs = obj.get("attributes").and_then(Value::as_object);
+    verify_markers(attrs, ATTR_WORKSPACE_ISSUER, stream, issuer)?;
+    if attrs
+        .and_then(|a| a.get(ATTR_WORKSPACE_CLIENT_ROLE))
+        .and_then(Value::as_str)
+        != Some(CLIENT_ROLE_HUMAN_LOGIN)
+    {
+        return Err(IdentityError::OwnershipConflict {
+            stream: stream.as_str().to_owned(),
+        });
+    }
+    Ok(())
 }
 
 fn verify_idp_ownership(
@@ -980,6 +1687,147 @@ fn verify_idp_ownership(
 ) -> Result<(), IdentityError> {
     let config = obj.get("config").and_then(Value::as_object);
     verify_markers(config, "issuer", stream, issuer)
+}
+
+fn forbidden_grants_disabled(attrs: Option<&Map<String, Value>>) -> bool {
+    FORBIDDEN_GRANT_ATTRS
+        .iter()
+        .all(|key| match attrs.and_then(|a| a.get(*key)) {
+            None | Some(Value::Null) => true,
+            Some(Value::String(v)) => v == "false",
+            Some(_) => false,
+        })
+}
+
+fn client_urls_empty(obj: &Map<String, Value>) -> bool {
+    EMPTY_CLIENT_URL_FIELDS
+        .iter()
+        .all(|key| match obj.get(*key) {
+            None | Some(Value::Null) => true,
+            Some(Value::String(v)) => v.is_empty(),
+            Some(_) => false,
+        })
+}
+
+/// Checks `defaultClientScopes` and `optionalClientScopes` when present on a client listing
+/// response; returns `None` if either array is omitted so the caller checks via sub-resources.
+fn login_client_scopes_match_desired(obj: &Map<String, Value>) -> Option<bool> {
+    let default_arr = obj.get("defaultClientScopes")?.as_array()?;
+    let optional_arr = obj.get("optionalClientScopes")?.as_array()?;
+    let default_ok = default_arr.len() == 1
+        && default_arr.first().and_then(Value::as_str) == Some(LOGIN_DEFAULT_CLIENT_SCOPE);
+    let optional_ok = optional_arr.is_empty();
+    Some(default_ok && optional_ok)
+}
+
+fn login_client_matches_desired(
+    obj: &Map<String, Value>,
+    login_client_id: &str,
+    desired_redirect_uris: &[String],
+    stream: &StreamName,
+    issuer: &StreamSaIssuer,
+) -> bool {
+    let (fields, attributes) = desired_login_client_fields(login_client_id, stream, issuer);
+    let attrs = obj.get("attributes").and_then(Value::as_object);
+    if !fields
+        .iter()
+        .all(|(key, value)| obj.get(*key) == Some(value))
+    {
+        return false;
+    }
+    if !attributes.iter().all(|(key, value)| {
+        attrs.and_then(|a| a.get(*key)).and_then(Value::as_str) == Some(value.as_str())
+    }) {
+        return false;
+    }
+    if !forbidden_grants_disabled(attrs) || !client_urls_empty(obj) {
+        return false;
+    }
+
+    // Keycloak persists redirectUris in a Set and may return them in arbitrary order.
+    let Some(actual_redirects) = obj.get("redirectUris").and_then(Value::as_array) else {
+        return false;
+    };
+    if actual_redirects.len() != desired_redirect_uris.len() {
+        return false;
+    }
+    let mut actual_set = BTreeSet::new();
+    for item in actual_redirects {
+        let Some(s) = item.as_str() else {
+            return false;
+        };
+        if !actual_set.insert(s) {
+            return false;
+        }
+    }
+    let desired_set: BTreeSet<&str> = desired_redirect_uris.iter().map(String::as_str).collect();
+    if actual_set != desired_set {
+        return false;
+    }
+
+    // webOrigins must remain empty (Keycloak returns [] or omits when empty).
+    match obj.get("webOrigins") {
+        None | Some(Value::Null) => true,
+        Some(Value::Array(arr)) => arr.is_empty(),
+        Some(_) => false,
+    }
+}
+
+fn single_protocol_mapper_matches(
+    actual: &Map<String, Value>,
+    desired: &DesiredProtocolMapper,
+) -> bool {
+    if actual.get("name").and_then(Value::as_str) != Some(desired.name)
+        || actual.get("protocol").and_then(Value::as_str) != Some(desired.protocol)
+        || actual.get("protocolMapper").and_then(Value::as_str) != Some(desired.protocol_mapper)
+    {
+        return false;
+    }
+    let Some(cfg) = actual.get("config").and_then(Value::as_object) else {
+        return false;
+    };
+    if !desired
+        .config
+        .iter()
+        .all(|(k, v)| cfg.get(*k).and_then(Value::as_str) == Some(v.as_str()))
+    {
+        return false;
+    }
+    // D19 guard: never allow an injected `included.client.audience` alongside custom audience
+    // (reject both non-empty strings and unexpected non-string JSON types).
+    if desired.name == MAPPER_STREAM_AUDIENCE {
+        match cfg.get("included.client.audience") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(v)) if v.is_empty() => {}
+            Some(_) => return false,
+        }
+    }
+    true
+}
+
+fn protocol_mappers_match_desired(
+    actual_list: &[Value],
+    desired: &[DesiredProtocolMapper],
+) -> bool {
+    if actual_list.len() != desired.len() {
+        return false;
+    }
+    let mut matched = BTreeSet::new();
+    for item in actual_list {
+        let Some(obj) = item.as_object() else {
+            return false;
+        };
+        let Some(name) = obj.get("name").and_then(Value::as_str) else {
+            return false;
+        };
+        let Some(expected) = desired.iter().find(|d| d.name == name) else {
+            return false;
+        };
+        if !matched.insert(expected.name) || !single_protocol_mapper_matches(obj, expected) {
+            return false;
+        }
+    }
+    matched.len() == desired.len()
 }
 
 fn client_matches_desired(
@@ -997,6 +1845,8 @@ fn client_matches_desired(
         && attributes.iter().all(|(key, value)| {
             attrs.and_then(|a| a.get(*key)).and_then(Value::as_str) == Some(value.as_str())
         })
+        && forbidden_grants_disabled(attrs)
+        && client_urls_empty(obj)
 }
 
 fn idp_matches_desired(
@@ -1164,6 +2014,42 @@ fn validate_workload_subject(value: &str) -> Result<(), IdentityError> {
     }
 }
 
+fn validate_group_claim(value: &str) -> Result<(), IdentityError> {
+    if is_group_claim(value) {
+        Ok(())
+    } else {
+        Err(IdentityError::InvalidConfig {
+            field: "groupClaim",
+            reason: "must match allowed group claim identifier syntax (1..=128)",
+        })
+    }
+}
+
+fn validate_login_redirect_uris(uris: &[String]) -> Result<(), IdentityError> {
+    if uris.is_empty() || uris.len() > MAX_LOGIN_REDIRECT_URIS {
+        return Err(IdentityError::InvalidConfig {
+            field: "loginRedirectUris",
+            reason: "must contain 1..=16 redirect URIs",
+        });
+    }
+    let mut seen = BTreeSet::new();
+    for uri in uris {
+        if !is_login_redirect_uri(uri) {
+            return Err(IdentityError::InvalidConfig {
+                field: "loginRedirectUris",
+                reason: "every redirect URI must be https:// or loopback http:// with no wildcards, userinfo, query, fragment, or path traversal",
+            });
+        }
+        if !seen.insert(uri.as_str()) {
+            return Err(IdentityError::InvalidConfig {
+                field: "loginRedirectUris",
+                reason: "redirect URIs must not contain duplicates",
+            });
+        }
+    }
+    Ok(())
+}
+
 fn parse_verified_endpoint(
     raw: &str,
     field: &'static str,
@@ -1303,110 +2189,38 @@ fn percent_encode_component(input: &str) -> String {
     out
 }
 
-/// Extracts DER-encoded X.509 certificates from a PEM bundle.
-///
-/// Kept local because `kube::config::certs` is `pub(crate)` in `kube-client 5.1.0` and we avoid
-/// adding a new PEM crate solely for optional custom CA bundles.
+/// Extracts and validates DER-encoded X.509 certificates from a PEM CA bundle (zero private keys,
+/// strict RFC 7468 PEM + RFC 5280 ASN.1 DER validation shared with `workspace-model`).
 fn parse_pem_certificates(pem_bytes: &[u8]) -> Result<Vec<Vec<u8>>, IdentityError> {
     let pem_text = core::str::from_utf8(pem_bytes).map_err(|_| IdentityError::InvalidConfig {
         field: "caCertPem",
         reason: "CA certificate bundle must be valid UTF-8 PEM",
     })?;
-
-    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
-    const END: &str = "-----END CERTIFICATE-----";
-
-    let mut certs = Vec::new();
-    let mut rest = pem_text;
-    while let Some(start_idx) = rest.find(BEGIN) {
-        let after_begin = &rest[start_idx + BEGIN.len()..];
-        let Some(end_idx) = after_begin.find(END) else {
-            return Err(IdentityError::InvalidConfig {
-                field: "caCertPem",
-                reason: "unterminated PEM certificate block",
-            });
-        };
-        let b64_block = &after_begin[..end_idx];
-        let der = decode_standard_base64_ignoring_ws(b64_block)?;
-        if der.is_empty() {
-            return Err(IdentityError::InvalidConfig {
-                field: "caCertPem",
-                reason: "empty PEM certificate block",
-            });
-        }
-        certs.push(der);
-        rest = &after_begin[end_idx + END.len()..];
-    }
-
-    if certs.is_empty() {
-        return Err(IdentityError::InvalidConfig {
+    parse_pem_ca_bundle_with_limit(pem_text, MAX_CA_CERT_PEM_BYTES).map_err(|reason| {
+        IdentityError::InvalidConfig {
             field: "caCertPem",
-            reason: "CA PEM bundle contains zero CERTIFICATE blocks",
-        });
-    }
-    Ok(certs)
-}
-
-fn decode_standard_base64_ignoring_ws(input: &str) -> Result<Vec<u8>, IdentityError> {
-    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if clean.is_empty() || !clean.len().is_multiple_of(4) {
-        return Err(IdentityError::InvalidConfig {
-            field: "caCertPem",
-            reason: "invalid base64 length inside PEM certificate",
-        });
-    }
-
-    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
-    for (idx, chunk) in clean.as_chunks::<4>().0.iter().enumerate() {
-        let is_last = (idx + 1) * 4 == clean.len();
-        let a = b64_val(chunk[0])?;
-        let b = b64_val(chunk[1])?;
-        out.push((a << 2) | (b >> 4));
-
-        if chunk[2] == b'=' {
-            if !is_last || chunk[3] != b'=' {
-                return Err(IdentityError::InvalidConfig {
-                    field: "caCertPem",
-                    reason: "invalid base64 padding inside PEM certificate",
-                });
-            }
-            break;
+            reason,
         }
-        let c = b64_val(chunk[2])?;
-        out.push((b << 4) | (c >> 2));
-
-        if chunk[3] == b'=' {
-            if !is_last {
-                return Err(IdentityError::InvalidConfig {
-                    field: "caCertPem",
-                    reason: "invalid base64 padding inside PEM certificate",
-                });
-            }
-            break;
-        }
-        let d = b64_val(chunk[3])?;
-        out.push((c << 6) | d);
-    }
-    Ok(out)
-}
-
-fn b64_val(byte: u8) -> Result<u8, IdentityError> {
-    match byte {
-        b'A'..=b'Z' => Ok(byte - b'A'),
-        b'a'..=b'z' => Ok(byte - b'a' + 26),
-        b'0'..=b'9' => Ok(byte - b'0' + 52),
-        b'+' => Ok(62),
-        b'/' => Ok(63),
-        _ => Err(IdentityError::InvalidConfig {
-            field: "caCertPem",
-            reason: "invalid base64 character inside PEM certificate",
-        }),
-    }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TEST_CA_PEM: &[u8] = b"\
+-----BEGIN CERTIFICATE-----
+MIIBnjCCAUSgAwIBAgIUExel+ntbpzNpVhh9sgrZTpmszqIwCgYIKoZIzj0EAwIw
+LTEZMBcGA1UEAwwQVGVzdCBJbnRlcm5hbCBDQTEQMA4GA1UECgwHRXhhbXBsZTAe
+Fw0yNjExMjQyMTExNDdaFw0zNjExMjEyMTExNDdaMC0xGTAXBgNVBAMMEFRlc3Qg
+SW50ZXJuYWwgQ0ExEDAOBgNVBAoMB0V4YW1wbGUwWTATBgcqhkjOPQIBBggqhkjO
+PQMBBwNCAASmuPJvKoXmpoEVANXMJwtxvAkzrcjVRDa2fBIS3uU+TxHmQXYJxf+r
+qVfa7tJV2tBoIzQTPbsOCjG7bx27hkcSo0IwQDAPBgNVHRMBAf8EBTADAQH/MA4G
+A1UdDwEB/wQEAwIBBjAdBgNVHQ4EFgQUO/Oq4X5vv5qM9yHR8wnZrrpiqRkwCgYI
+KoZIzj0EAwIDSAAwRQIhAIS+vYcZoZkfUzeO+Y6hOW/Bq8TTjqMGQXEj5TGtyfPX
+AiBxrNxUCO3Glx6iPwD/3li9HoZ+R75Y24Ijm/G+HCBhoQ==
+-----END CERTIFICATE-----
+";
 
     #[test]
     fn workload_subject_is_configurable_but_never_in_kube_system() {
@@ -1416,11 +2230,66 @@ mod tests {
             "workspace-controller",
         );
         assert_eq!(cfg.workload_subject, STREAM_WORKLOAD_SUBJECT);
+        assert_eq!(cfg.group_claim, DEFAULT_GROUP_CLAIM);
+        assert_eq!(
+            cfg.login_redirect_uris,
+            vec![
+                "http://localhost:8000".to_owned(),
+                "http://localhost:18000".to_owned(),
+            ]
+        );
         cfg.workload_subject = "system:serviceaccount:lager:lager-api".to_owned();
         assert!(cfg.validate().is_ok());
         cfg.workload_subject = "system:serviceaccount:kube-system:coredns".to_owned();
         assert!(cfg.validate().is_err());
         assert!(KeycloakIdentityAdapter::new(cfg).is_err());
+    }
+
+    #[test]
+    fn validates_group_claim_and_login_redirect_uris_fail_closed() {
+        let base = || {
+            KeycloakAdapterConfig::from_installation(
+                "https://id.example.org/admin/realms/demo",
+                "https://id.example.org/realms/demo",
+                "workspace-controller",
+            )
+        };
+
+        let mut ok_cfg = base();
+        ok_cfg.group_claim = "entitlements".to_owned();
+        ok_cfg.login_redirect_uris = vec![
+            "http://localhost:8000".to_owned(),
+            "http://127.0.0.1:18000/cb".to_owned(),
+            "http://[::1]:8000".to_owned(),
+            "https://connect.example.org/callback".to_owned(),
+        ];
+        assert!(ok_cfg.validate().is_ok());
+
+        // Bad group claim
+        let mut bad_claim = base();
+        bad_claim.group_claim = "groups with spaces".to_owned();
+        assert!(bad_claim.validate().is_err());
+
+        // Bad redirect URIs: empty, wildcard, non-loopback http, duplicate, >16, query, fragment, userinfo
+        for bad_uris in [
+            vec![],
+            vec!["http://localhost:*".to_owned()],
+            vec!["http://connect.example.org/cb".to_owned()],
+            vec![
+                "http://localhost:8000".to_owned(),
+                "http://localhost:8000".to_owned(),
+            ],
+            vec!["https://connect.example.org/cb?next=/".to_owned()],
+            vec!["https://connect.example.org/cb#frag".to_owned()],
+            vec!["https://user:pass@connect.example.org/cb".to_owned()],
+            (1..=17)
+                .map(|i| format!("http://localhost:{}", 8000 + i))
+                .collect(),
+        ] {
+            let mut cfg = base();
+            cfg.login_redirect_uris = bad_uris;
+            assert!(cfg.validate().is_err());
+        }
     }
 
     #[test]
@@ -1483,17 +2352,36 @@ mod tests {
 
     #[test]
     fn parses_pem_certificate_bundle_and_rejects_malformed_pem() {
-        // Synthetic DER bytes [0x30, 0x03, 0x01, 0x01, 0xff] base64 = "MAMBAf8="
-        let pem = b"-----BEGIN CERTIFICATE-----\nMAMBAf8=\n-----END CERTIFICATE-----\n";
-        let ders = parse_pem_certificates(pem).unwrap();
-        assert_eq!(ders, vec![vec![0x30, 0x03, 0x01, 0x01, 0xff]]);
+        let ders = parse_pem_certificates(TEST_CA_PEM).unwrap();
+        assert_eq!(ders.len(), 1);
+        assert_eq!(ders[0][0], 0x30);
 
+        // Synthetic non-X.509 DER (`MAMBAf8=`) is rejected fail-closed.
+        assert_eq!(
+            parse_pem_certificates(
+                b"-----BEGIN CERTIFICATE-----\nMAMBAf8=\n-----END CERTIFICATE-----\n"
+            )
+            .unwrap_err()
+            .code(),
+            "identity-config-invalid"
+        );
         assert_eq!(
             parse_pem_certificates(b"not a pem").unwrap_err().code(),
             "identity-config-invalid"
         );
         assert_eq!(
             parse_pem_certificates(b"-----BEGIN CERTIFICATE-----\nMAMBAf8=")
+                .unwrap_err()
+                .code(),
+            "identity-config-invalid"
+        );
+        let pk_pem = format!(
+            "{}\nMIIBVQ==\n{}\n",
+            concat!("-----BEGIN ", "PRIVATE KEY-----"),
+            concat!("-----END ", "PRIVATE KEY-----"),
+        );
+        assert_eq!(
+            parse_pem_certificates(pk_pem.as_bytes())
                 .unwrap_err()
                 .code(),
             "identity-config-invalid"

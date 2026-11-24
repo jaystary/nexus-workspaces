@@ -1,0 +1,7 @@
+# Feature: WS1b
+# Disjoint installation, Factory, Stream, and tombstone names for fixtures/private-ca (W7).
+kiesel
+kiesel-local
+quarz
+feldspat
+glimmer

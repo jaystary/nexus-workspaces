@@ -5,7 +5,7 @@
 //! Covers:
 //! - Positive fixtures across both disjoint invented vocabularies (`nordwerk` and `suedlicht`, `W7`),
 //!   Zentrale swap (`W18`), initial bootstrap PRs, and valid lifecycle/ring/access transitions.
-//! - 100% parity against all 74 invalid declaration counter-examples in
+//! - 100% parity against all 81 invalid declaration counter-examples in
 //!   `fixtures/invalid/{installation,stream,tombstones}/`.
 //! - Live parity with `charts/pins/vcluster-ring-defaults.yaml` (`U18`).
 //! - Strict-YAML refusals (`name: no`, duplicate key, anchor, alias, merge key, multi-doc, directive)
@@ -390,7 +390,7 @@ fn u18_matrix_matches_charts_pins_vcluster_ring_defaults_and_enforces_host_minor
 
 fn expected_schema_code_for_invalid_fixture(category: &str, fname: &str) -> &'static str {
     match (category, fname) {
-        // installation (37)
+        // installation (44)
         ("installation", "extra-top-level-property.yaml")
         | ("installation", "extra-installation-property.yaml")
         | ("installation", "task-budget-field.yaml")
@@ -405,6 +405,10 @@ fn expected_schema_code_for_invalid_fixture(category: &str, fname: &str) -> &'st
         | ("installation", "identity-missing-group-scheme-placeholder.yaml")
         | ("installation", "identity-workload-subject-kube-system.yaml")
         | ("installation", "gateway-identity-token-path-traversal.yaml")
+        | ("installation", "identity-ca-private-key.yaml")
+        | ("installation", "identity-ca-malformed-pem.yaml")
+        | ("installation", "identity-login-redirect-wildcard.yaml")
+        | ("installation", "identity-login-redirect-http-nonloopback.yaml")
         | ("installation", "bad-image-digest.yaml")
         | ("installation", "bad-chart-ref-no-digest.yaml")
         | ("installation", "bad-chart-ref-no-version.yaml")
@@ -415,6 +419,7 @@ fn expected_schema_code_for_invalid_fixture(category: &str, fname: &str) -> &'st
         | ("installation", "declassification-stream-36-chars.yaml")
         | ("installation", "entry-domain-over-214-chars.yaml")
         | ("installation", "gateway-bad-hosted-backend.yaml") => "schema-invalid-format",
+        ("installation", "identity-login-redirect-duplicate.yaml") => "schema-duplicate-item",
         ("installation", "identity-both-incluster-and-cidrs.yaml")
         | ("installation", "identity-neither-incluster-nor-cidrs.yaml")
         | ("installation", "identity-service-without-podselector.yaml") => {
@@ -476,10 +481,10 @@ fn expected_schema_code_for_invalid_fixture(category: &str, fname: &str) -> &'st
 }
 
 #[test]
-fn exact_schema_parity_rejects_all_74_invalid_declaration_fixtures() {
+fn exact_schema_parity_rejects_all_81_invalid_declaration_fixtures() {
     let invalid_root = fixtures_dir().join("invalid");
     let categories = [
-        ("installation", 39usize),
+        ("installation", 44usize),
         ("stream", 31usize),
         ("tombstones", 6usize),
     ];
@@ -588,7 +593,7 @@ fn exact_schema_parity_rejects_all_74_invalid_declaration_fixtures() {
             assert_eq!(report.status, CheckStatus::Failed);
         }
     }
-    assert_eq!(total_checked, 76);
+    assert_eq!(total_checked, 81);
 
     // 3. Positive schema boundary corpus (exact max lengths and boundary values must pass).
     let pr_boundary = PrFixture::from_vocab("nordwerk");
@@ -1495,4 +1500,157 @@ fn throwaway_host_installation_and_stream_declarations_pass_full_check_including
         report.findings
     );
     let _ = fs::remove_dir_all(&head);
+}
+
+#[test]
+fn private_ca_and_login_redirect_uris_pass_valid_fixture_and_fail_closed_on_malformed_inputs() {
+    // 1. Complete private-CA fixture (standalone installation with inline certificateAuthority and
+    //    custom loginRedirectUris) passes full `workspace-controller check`.
+    let dir = fixtures_dir().join("private-ca");
+    let report = run_check(&CheckArgs {
+        base: dir.clone(),
+        head: dir,
+        format: OutputFormat::Json,
+        u18_matrix: None,
+        host_k8s_minor: None,
+    })
+    .unwrap();
+    assert!(
+        report.is_ok(),
+        "valid private-ca fixture failed check: {:?}",
+        report.findings
+    );
+    assert_eq!(report.base_files_checked, 4);
+    assert_eq!(report.head_files_checked, 4);
+
+    // 2. Non-X.509 DER inside CERTIFICATE PEM headers (`MAMBAf8=`) fails closed.
+    let pr_fake_der = PrFixture::from_vocab("private-ca");
+    let raw_inst = fs::read_to_string(pr_fake_der.head.join("installation.yaml")).unwrap();
+    let pem_start = raw_inst
+        .find("    certificateAuthority: |\n")
+        .expect("private-ca fixture must contain certificateAuthority");
+    let login_start = raw_inst
+        .find("    loginRedirectUris:\n")
+        .expect("private-ca fixture must contain loginRedirectUris");
+    let before_ca = &raw_inst[..pem_start];
+    let after_ca = &raw_inst[login_start..];
+    let fake_der_yaml = format!(
+        "{before_ca}    certificateAuthority: |\n      -----BEGIN CERTIFICATE-----\n      MAMBAf8=\n      -----END CERTIFICATE-----\n{after_ca}"
+    );
+    fs::write(pr_fake_der.head.join("installation.yaml"), &fake_der_yaml).unwrap();
+    assert_refused(&pr_fake_der.run(), "schema-invalid-format", "W15");
+
+    // 3. Raw uppercase PEM private-key header (constructed dynamically to satisfy static hygiene)
+    //    fails closed.
+    let pr_priv_key = PrFixture::from_vocab("private-ca");
+    let priv_begin = concat!("-----BEGIN ", "PRIVATE KEY-----");
+    let priv_end = concat!("-----END ", "PRIVATE KEY-----");
+    let priv_yaml = format!(
+        "{before_ca}    certificateAuthority: |\n      {priv_begin}\n      MAMBAf8=\n      {priv_end}\n{after_ca}"
+    );
+    fs::write(pr_priv_key.head.join("installation.yaml"), &priv_yaml).unwrap();
+    assert_refused(&pr_priv_key.run(), "schema-invalid-format", "W15");
+
+    // 4. Trailing junk text outside PEM blocks fails closed.
+    let pr_junk = PrFixture::from_vocab("private-ca");
+    let junk_yaml = raw_inst.replacen(
+        "-----END CERTIFICATE-----\n",
+        "-----END CERTIFICATE-----\n      trailing-junk\n",
+        1,
+    );
+    fs::write(pr_junk.head.join("installation.yaml"), &junk_yaml).unwrap();
+    assert_refused(&pr_junk.run(), "schema-invalid-format", "W15");
+
+    // 5. Oversized CA bundle (> 65,536 decoded PEM bytes) fails closed.
+    let pr_oversize = PrFixture::from_vocab("private-ca");
+    let single_cert = &raw_inst[pem_start + "    certificateAuthority: |\n".len()..login_start];
+    let mut big_bundle = String::from("    certificateAuthority: |\n");
+    while big_bundle.len() < 85_000 {
+        big_bundle.push_str(single_cert);
+    }
+    let oversize_yaml = format!("{before_ca}{big_bundle}{after_ca}");
+    fs::write(pr_oversize.head.join("installation.yaml"), &oversize_yaml).unwrap();
+    assert_refused(&pr_oversize.run(), "schema-invalid-format", "W15");
+
+    // 6. More than 16 loginRedirectUris fails closed (`schema-out-of-range`).
+    let pr_too_many = PrFixture::from_vocab("private-ca");
+    let mut uris_block = String::from("    loginRedirectUris:\n");
+    for port in 8000..8017 {
+        uris_block.push_str(&format!("      - http://localhost:{port}\n"));
+    }
+    let rest_after_uris = raw_inst
+        .find("  git:\n")
+        .expect("private-ca fixture must contain git section");
+    let too_many_yaml = format!(
+        "{}{uris_block}{}",
+        &raw_inst[..login_start],
+        &raw_inst[rest_after_uris..]
+    );
+    fs::write(pr_too_many.head.join("installation.yaml"), &too_many_yaml).unwrap();
+    assert_refused(&pr_too_many.run(), "schema-out-of-range", "W15");
+
+    // 7. Path-traversal, double-slash, and >253-byte hostname redirect URIs fail closed.
+    for bad_uri in [
+        "https://connect.kiesel.example.org/oidc/../escape",
+        "https://connect.kiesel.example.org//",
+        "https://connect.kiesel.example.org/oidc//callback",
+        &format!(
+            "https://{}.{}.{}.{}.{}.example.org/callback",
+            "a".repeat(50),
+            "b".repeat(50),
+            "c".repeat(50),
+            "d".repeat(50),
+            "e".repeat(50),
+        ),
+    ] {
+        let pr_bad_uri = PrFixture::from_vocab("private-ca");
+        pr_bad_uri.replace_in_head(
+            "installation.yaml",
+            "https://connect.kiesel.example.org/callback",
+            bad_uri,
+        );
+        assert_refused(&pr_bad_uri.run(), "schema-invalid-format", "W15");
+    }
+
+    // 8. M5: Offline `check` rejects Stream `<name>-login` colliding with active or tombstoned `<name>`,
+    //    and rejects `controller.identityClientId` colliding with `stream-<name>` or `stream-<name>-login`.
+    let pr_login_collision = PrFixture::from_vocab("private-ca");
+    let quarz_yaml =
+        fs::read_to_string(pr_login_collision.head.join("streams/quarz.yaml")).unwrap();
+    fs::write(
+        pr_login_collision.head.join("streams/quarz-login.yaml"),
+        quarz_yaml.replace("name: quarz", "name: quarz-login"),
+    )
+    .unwrap();
+    assert_refused(
+        &pr_login_collision.run(),
+        "stream-login-client-id-collision",
+        "W15",
+    );
+
+    let pr_tomb_collision = PrFixture::from_vocab("private-ca");
+    fs::write(
+        pr_tomb_collision.head.join("streams/glimmer-login.yaml"),
+        quarz_yaml.replace("name: quarz", "name: glimmer-login"),
+    )
+    .unwrap();
+    assert_refused(
+        &pr_tomb_collision.run(),
+        "stream-login-client-id-collision",
+        "W15",
+    );
+
+    for colliding_ctrl_id in ["stream-quarz", "stream-quarz-login"] {
+        let pr_ctrl_collision = PrFixture::from_vocab("private-ca");
+        pr_ctrl_collision.replace_in_head(
+            "installation.yaml",
+            "identityClientId: kiesel-ws-controller",
+            &format!("identityClientId: {colliding_ctrl_id}"),
+        );
+        assert_refused(
+            &pr_ctrl_collision.run(),
+            "controller-client-id-collision",
+            "W15",
+        );
+    }
 }

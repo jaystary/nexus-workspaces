@@ -19,7 +19,9 @@ use core::fmt;
 use workspace_model::domain::{StreamName, validate_dns_label};
 use workspace_model::error::ErrorClass;
 
-pub use adapter::{DeleteOutcome, IdentityAdapter, StreamClientIdTemplate, UpsertOutcome};
+pub use adapter::{
+    DeleteOutcome, IdentityAdapter, LOGIN_CLIENT_SUFFIX, StreamClientIdTemplate, UpsertOutcome,
+};
 pub use jwks::{
     FORBIDDEN_PRIVATE_JWK_FIELDS, JwkKeyMaterial, KubeVirtualJwksFetcher, MAX_JWKS_BODY_BYTES,
     MAX_JWKS_KEYS, MAX_RSA_MODULUS_BITS, MIN_RSA_MODULUS_BITS, OPENID_JWKS_PATH, PublicJwk,
@@ -27,7 +29,11 @@ pub use jwks::{
     fetch_jwks_from_kubeconfig_yaml,
 };
 pub use keycloak::{
+    ATTR_ACCESS_TOKEN_LIFESPAN, ATTR_PKCE_CODE_CHALLENGE_METHOD, ATTR_WORKSPACE_CLIENT_ROLE,
+    CLIENT_ROLE_HUMAN_LOGIN, DEFAULT_GROUP_CLAIM, DEFAULT_LOGIN_REDIRECT_URIS,
     DEFAULT_SA_TOKEN_PATH, KeycloakAdapterConfig, KeycloakIdentityAdapter,
+    LOGIN_ACCESS_TOKEN_LIFESPAN_SECS, LOGIN_DEFAULT_CLIENT_SCOPE, LOGIN_PKCE_METHOD,
+    MAPPER_STREAM_AUDIENCE, MAPPER_STREAM_GROUPS, MAPPER_STREAM_HUMAN,
     RFC7523_JWT_BEARER_ASSERTION_TYPE,
 };
 pub use reconciler::{

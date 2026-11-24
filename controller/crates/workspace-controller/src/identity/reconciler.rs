@@ -17,7 +17,8 @@
 use core::fmt;
 use core::future::Future;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::File;
+use std::io::Read as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -1260,26 +1261,71 @@ impl IdentityRuntimeConfig {
             keycloak.workload_subject = subject;
         }
 
+        if let Some(group_claim) = non_empty("WORKSPACE_CONTROLLER_IDENTITY_GROUP_CLAIM") {
+            keycloak.group_claim = group_claim;
+        }
+
+        if let Some(raw_redirect_uris) =
+            non_empty("WORKSPACE_CONTROLLER_IDENTITY_LOGIN_REDIRECT_URIS_JSON")
+        {
+            let parsed: Vec<String> = serde_json::from_str(&raw_redirect_uris).map_err(|_| {
+                IdentityError::InvalidConfig {
+                    field: "loginRedirectUris",
+                    reason: "WORKSPACE_CONTROLLER_IDENTITY_LOGIN_REDIRECT_URIS_JSON must be a JSON array of redirect URI strings",
+                }
+            })?;
+            keycloak.login_redirect_uris = parsed;
+        }
+
         if let Some(tpl_raw) = non_empty("WORKSPACE_CONTROLLER_IDENTITY_CLIENT_ID_TEMPLATE") {
             keycloak.client_id_template = StreamClientIdTemplate::parse(&tpl_raw)?;
         }
 
         if let Some(ca_path) = non_empty("WORKSPACE_CONTROLLER_IDENTITY_CA_BUNDLE_FILE") {
-            let meta = fs::metadata(&ca_path).map_err(|_| IdentityError::InvalidConfig {
+            let file = File::open(&ca_path).map_err(|_| IdentityError::InvalidConfig {
                 field: "caCertPem",
                 reason: "identity CA bundle file could not be read",
             })?;
-            if meta.len() == 0 || meta.len() > MAX_IDENTITY_CA_PEM_BYTES {
+            let meta = file.metadata().map_err(|_| IdentityError::InvalidConfig {
+                field: "caCertPem",
+                reason: "identity CA bundle file could not be read",
+            })?;
+            if !meta.file_type().is_file() {
+                return Err(IdentityError::InvalidConfig {
+                    field: "caCertPem",
+                    reason: "identity CA bundle path must be a regular file",
+                });
+            }
+            if meta.len() > MAX_IDENTITY_CA_PEM_BYTES {
                 return Err(IdentityError::InvalidConfig {
                     field: "caCertPem",
                     reason: "identity CA bundle file must be non-empty and <= 1 MiB",
                 });
             }
-            let bytes = fs::read(&ca_path).map_err(|_| IdentityError::InvalidConfig {
-                field: "caCertPem",
-                reason: "identity CA bundle file could not be read",
-            })?;
+            let mut bytes = Vec::new();
+            file.take(MAX_IDENTITY_CA_PEM_BYTES.saturating_add(1))
+                .read_to_end(&mut bytes)
+                .map_err(|_| IdentityError::InvalidConfig {
+                    field: "caCertPem",
+                    reason: "identity CA bundle file could not be read",
+                })?;
+            if bytes.is_empty() || bytes.len() as u64 > MAX_IDENTITY_CA_PEM_BYTES {
+                return Err(IdentityError::InvalidConfig {
+                    field: "caCertPem",
+                    reason: "identity CA bundle file must be non-empty and <= 1 MiB",
+                });
+            }
             keycloak.ca_cert_pem = Some(bytes);
+        } else if let Some(raw_inline_pem) = env_lookup("WORKSPACE_CONTROLLER_IDENTITY_CA_PEM")
+            && !raw_inline_pem.trim().is_empty()
+        {
+            if raw_inline_pem.len() > workspace_model::quantities::MAX_CA_BUNDLE_BYTES {
+                return Err(IdentityError::InvalidConfig {
+                    field: "caCertPem",
+                    reason: "inline identity CA PEM exceeds 65536 bytes",
+                });
+            }
+            keycloak.ca_cert_pem = Some(raw_inline_pem.into_bytes());
         }
 
         let mut reconciler = IdentityReconcilerConfig::new(entry_domain)?;

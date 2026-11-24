@@ -1448,4 +1448,212 @@ json.dump({"namespace": ns, "env": env}, sys.stdout)
     assert!(sl_sub.git_gate.as_ref().unwrap().kernel_gate.is_some());
     assert!(sl_sub.quiesce.is_some());
     assert!(sl_sub.metering.is_some());
+
+    // 4. Private-CA standalone fixture: inline `installation.identity.certificateAuthority` +
+    //    custom `groupClaim` + custom `loginRedirectUris` render dedicated ConfigMap and wire both
+    //    identity & OIDC CA bundles cleanly into `ServeSubsystemsConfig`.
+    let (_pc_ns, mut pc_env) = render_env("fixtures/private-ca/installation.yaml", &[]);
+    assert_eq!(
+        pc_env
+            .get("WORKSPACE_CONTROLLER_IDENTITY_CA_BUNDLE_FILE")
+            .map(String::as_str),
+        Some("/var/run/nexus/ca/identity/ca.crt")
+    );
+    assert_eq!(
+        pc_env
+            .get("WORKSPACE_CONTROLLER_OIDC_CA_BUNDLE_FILE")
+            .map(String::as_str),
+        Some("/var/run/nexus/ca/identity/ca.crt")
+    );
+    assert_eq!(
+        pc_env
+            .get("WORKSPACE_CONTROLLER_IDENTITY_GROUP_CLAIM")
+            .map(String::as_str),
+        Some("roles_groups")
+    );
+    assert_eq!(
+        pc_env
+            .get("WORKSPACE_CONTROLLER_IDENTITY_LOGIN_REDIRECT_URIS_JSON")
+            .map(String::as_str),
+        Some(
+            r#"["http://localhost:8000","http://localhost:18000","https://connect.kiesel.example.org/callback"]"#
+        )
+    );
+
+    // Extract the private-CA PEM from the fixture installation.yaml so we exercise the exact
+    // same certificate bytes both via mounted file and via `WORKSPACE_CONTROLLER_IDENTITY_CA_PEM`.
+    let raw_pc_yaml =
+        fs::read_to_string(repo_root.join("fixtures/private-ca/installation.yaml")).unwrap();
+    let (pc_val, pc_spans) =
+        workspace_model::strict_yaml::parse_strict_yaml_with_spans(&raw_pc_yaml).unwrap();
+    let (pc_doc, pc_findings) = workspace_model::declarations::validate_installation_value(
+        &pc_val,
+        &pc_spans,
+        "installation.yaml",
+        workspace_model::declarations::TreeSide::Head,
+    );
+    assert!(pc_findings.is_empty(), "findings: {pc_findings:?}");
+    let pc_inst = pc_doc.unwrap().installation;
+    let from_spec_kc =
+        workspace_controller::identity::KeycloakAdapterConfig::from_installation_spec(&pc_inst);
+    from_spec_kc.validate().unwrap();
+    assert_eq!(from_spec_kc.group_claim, "roles_groups");
+    assert_eq!(
+        from_spec_kc.login_redirect_uris,
+        vec![
+            "http://localhost:8000".to_owned(),
+            "http://localhost:18000".to_owned(),
+            "https://connect.kiesel.example.org/callback".to_owned(),
+        ]
+    );
+    let pc_ca_pem = pc_inst
+        .identity
+        .certificate_authority
+        .expect("private-ca fixture must carry certificateAuthority");
+    assert_eq!(
+        from_spec_kc.ca_cert_pem.as_deref(),
+        Some(pc_ca_pem.as_bytes())
+    );
+
+    let ca_tmp_dir =
+        std::env::temp_dir().join(format!("nw-serve-private-ca-{}", std::process::id()));
+    fs::create_dir_all(&ca_tmp_dir).unwrap();
+    let ca_file_path = ca_tmp_dir.join("ca.crt");
+    fs::write(&ca_file_path, pc_ca_pem.as_bytes()).unwrap();
+
+    // 4a. File-mounted CA bundle (production Helm deployment path).
+    pc_env.insert(
+        "WORKSPACE_CONTROLLER_IDENTITY_CA_BUNDLE_FILE".to_owned(),
+        ca_file_path.display().to_string(),
+    );
+    let pc_ctrl = ControllerConfig::from_yaml_and_env(None, |k| pc_env.get(k).cloned()).unwrap();
+    let pc_sub =
+        ServeSubsystemsConfig::from_controller_config_and_env(&pc_ctrl, |k| pc_env.get(k).cloned())
+            .unwrap();
+    assert!(pc_sub.is_standalone());
+    let pc_kc = pc_sub.identity.as_ref().unwrap().keycloak();
+    assert_eq!(pc_kc.group_claim, "roles_groups");
+    assert_eq!(
+        pc_kc.login_redirect_uris,
+        vec![
+            "http://localhost:8000".to_owned(),
+            "http://localhost:18000".to_owned(),
+            "https://connect.kiesel.example.org/callback".to_owned(),
+        ]
+    );
+    assert_eq!(pc_kc.ca_cert_pem.as_deref(), Some(pc_ca_pem.as_bytes()));
+    match &pc_sub.git_gate.as_ref().unwrap().token_source {
+        GitTokenSourceConfig::OidcClientAssertion { ca_bundle_path, .. } => {
+            assert_eq!(
+                ca_bundle_path.as_deref(),
+                Some(Path::new("/var/run/nexus/ca/identity/ca.crt"))
+            );
+        }
+        _ => panic!("expected OidcClientAssertion token source"),
+    }
+
+    // 4b. Precedence: explicit WORKSPACE_CONTROLLER_IDENTITY_CA_BUNDLE_FILE takes precedence over
+    //     WORKSPACE_CONTROLLER_IDENTITY_CA_PEM (even when inline PEM is set to invalid text).
+    let mut prec_env = pc_env.clone();
+    prec_env.insert(
+        "WORKSPACE_CONTROLLER_IDENTITY_CA_PEM".to_owned(),
+        "not-used-when-file-is-set".to_owned(),
+    );
+    let prec_sub = ServeSubsystemsConfig::from_controller_config_and_env(&pc_ctrl, |k| {
+        prec_env.get(k).cloned()
+    })
+    .unwrap();
+    assert_eq!(
+        prec_sub
+            .identity
+            .as_ref()
+            .unwrap()
+            .keycloak()
+            .ca_cert_pem
+            .as_deref(),
+        Some(pc_ca_pem.as_bytes())
+    );
+
+    // 4c. Inline fallback: when CA_BUNDLE_FILE is unset, WORKSPACE_CONTROLLER_IDENTITY_CA_PEM is
+    //     validated and loaded directly.
+    let mut inline_env = pc_env.clone();
+    inline_env.remove("WORKSPACE_CONTROLLER_IDENTITY_CA_BUNDLE_FILE");
+    inline_env.insert(
+        "WORKSPACE_CONTROLLER_IDENTITY_CA_PEM".to_owned(),
+        pc_ca_pem.clone(),
+    );
+    let inline_sub = ServeSubsystemsConfig::from_controller_config_and_env(&pc_ctrl, |k| {
+        inline_env.get(k).cloned()
+    })
+    .unwrap();
+    assert_eq!(
+        inline_sub
+            .identity
+            .as_ref()
+            .unwrap()
+            .keycloak()
+            .ca_cert_pem
+            .as_deref(),
+        Some(pc_ca_pem.as_bytes())
+    );
+
+    // 4d. Fail-closed on malformed inline CA, invalid redirect URI JSON, or M4 corrupt secondary
+    //     CA / smuggled private key in `build_https_client_config_from_ca_bundle`.
+    let mut bad_inline = inline_env.clone();
+    bad_inline.insert(
+        "WORKSPACE_CONTROLLER_IDENTITY_CA_PEM".to_owned(),
+        "-----BEGIN CERTIFICATE-----\nMAMBAf8=\n-----END CERTIFICATE-----\n".to_owned(),
+    );
+    assert!(
+        ServeSubsystemsConfig::from_controller_config_and_env(&pc_ctrl, |k| {
+            bad_inline.get(k).cloned()
+        })
+        .is_err()
+    );
+    let mut bad_redirects = inline_env;
+    bad_redirects.insert(
+        "WORKSPACE_CONTROLLER_IDENTITY_LOGIN_REDIRECT_URIS_JSON".to_owned(),
+        r#"["https://connect.kiesel.example.org/*"]"#.to_owned(),
+    );
+    assert!(
+        ServeSubsystemsConfig::from_controller_config_and_env(&pc_ctrl, |k| {
+            bad_redirects.get(k).cloned()
+        })
+        .is_err()
+    );
+
+    // M4: OIDC/Git HTTPS CA bundle loader fails closed when cert #2 is corrupt DER or when a
+    // private-key block is smuggled alongside a valid CA certificate.
+    let corrupt_second_ca = ca_tmp_dir.join("corrupt-second.crt");
+    fs::write(
+        &corrupt_second_ca,
+        format!("{pc_ca_pem}\n-----BEGIN CERTIFICATE-----\nMAMBAf8=\n-----END CERTIFICATE-----\n"),
+    )
+    .unwrap();
+    assert!(
+        workspace_controller::gate::build_https_client_config_from_ca_bundle(&corrupt_second_ca)
+            .is_err(),
+        "CA bundle with corrupt secondary certificate must fail closed"
+    );
+
+    let smuggled_priv_ca = ca_tmp_dir.join("smuggled-priv.crt");
+    let priv_hdr = concat!("-----BEGIN ", "PRIVATE KEY-----");
+    let priv_ftr = concat!("-----END ", "PRIVATE KEY-----");
+    fs::write(
+        &smuggled_priv_ca,
+        format!("{pc_ca_pem}\n{priv_hdr}\nMAMBAf8=\n{priv_ftr}\n"),
+    )
+    .unwrap();
+    assert!(
+        workspace_controller::gate::build_https_client_config_from_ca_bundle(&smuggled_priv_ca)
+            .is_err(),
+        "CA bundle containing smuggled private key block must fail closed"
+    );
+
+    assert!(
+        workspace_controller::gate::build_https_client_config_from_ca_bundle(&ca_file_path).is_ok(),
+        "valid private-CA bundle must load cleanly"
+    );
+
+    let _ = fs::remove_dir_all(&ca_tmp_dir);
 }
