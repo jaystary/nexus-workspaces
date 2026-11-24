@@ -52,9 +52,10 @@ use workspace_controller::gate::{
 };
 use workspace_controller::git::{
     CommitStatusState, FileTokenProvider, FileWebhookSecretSource, ForgejoConfig,
-    ForgejoGitAdapter, GitSha, OidcClientAssertionTokenProvider, StaticWebhookSecretSource,
-    StatusContext, TokenProvider, WebhookSecretSet, WebhookServer, WebhookServerConfig,
-    compute_webhook_hmac_header, validate_short_lived_jwt, verify_webhook_hmac,
+    ForgejoGitAdapter, GitSha, GitTokenFileProvider, OidcClientAssertionTokenProvider,
+    StaticWebhookSecretSource, StatusContext, TokenProvider, WebhookSecretSet, WebhookServer,
+    WebhookServerConfig, compute_webhook_hmac_header, validate_short_lived_jwt,
+    verify_webhook_hmac,
 };
 use workspace_controller::kernel_transport::encode_lowercase_hex;
 use workspace_controller::lifecycle::{
@@ -3402,6 +3403,164 @@ async fn standalone_pr_pipeline_runs_ws4b_without_kernel_and_fails_closed_on_use
             field: "kernelApiUrl",
             ..
         })
+    ));
+
+    git_srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn git_token_file_provider_authenticates_opaque_forgejo_token_and_rejects_dual_oidc_config() {
+    let tmp = TempDirGuard::new("ws8a-git-token-secret");
+    let token_path = tmp.path().join("token");
+    let token_v1 = "0123456789abcdef0123456789abcdef01234567";
+    let token_v2 = "fedcba9876543210fedcba9876543210fedcba98";
+    fs::write(&token_path, format!("{token_v1}\n")).unwrap();
+
+    // 1. GitGateRuntimeConfig fails closed when both WORKSPACE_CONTROLLER_OIDC_TOKEN_ENDPOINT and
+    //    WORKSPACE_CONTROLLER_GIT_TOKEN_FILE are configured simultaneously, and resolves TokenFile
+    //    cleanly when only WORKSPACE_CONTROLLER_GIT_TOKEN_FILE is configured.
+    let ctrl_cfg =
+        workspace_model::config::ControllerConfig::from_yaml_and_env(None, |k| match k {
+            "WORKSPACE_CONTROLLER_NAMESPACE" => Some("ws-ctrl".to_owned()),
+            "WORKSPACE_CONTROLLER_HOLDER_IDENTITY" => Some("ctrl-0".to_owned()),
+            "WORKSPACE_CONTROLLER_WEBHOOK_HMAC_SECRET" => Some("unit-hmac-secret".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+
+    let dual_err = workspace_controller::gate::GitGateRuntimeConfig::from_controller_config_and_env(
+        &ctrl_cfg,
+        |k| match k {
+            "WORKSPACE_CONTROLLER_WEBHOOK_LISTEN_ADDR" => Some("127.0.0.1:0".to_owned()),
+            "WORKSPACE_CONTROLLER_GIT_API_URL" => Some("https://git.example.org/api/v1".to_owned()),
+            "WORKSPACE_CONTROLLER_GIT_DECLARATION_REPO" => {
+                Some("https://git.example.org/org/decl.git".to_owned())
+            }
+            "WORKSPACE_CONTROLLER_GIT_STATUS_CONTEXT" => Some("workspace".to_owned()),
+            "WORKSPACE_CONTROLLER_OIDC_TOKEN_ENDPOINT" => {
+                Some("https://id.example.org/realms/r/protocol/openid-connect/token".to_owned())
+            }
+            "WORKSPACE_CONTROLLER_IDENTITY_CLIENT_ID" => Some("ctrl-client".to_owned()),
+            "WORKSPACE_CONTROLLER_SA_TOKEN_FILE" => Some("/var/run/sa/jwt".to_owned()),
+            "WORKSPACE_CONTROLLER_GIT_TOKEN_FILE" => Some(token_path.display().to_string()),
+            _ => None,
+        },
+    );
+    assert!(matches!(
+        dual_err,
+        Err(workspace_controller::gate::PipelineError::InvalidConfig {
+            field: "gitTokenFile",
+            ..
+        })
+    ));
+
+    // Stray OIDC Git auth vars alongside WORKSPACE_CONTROLLER_GIT_TOKEN_FILE must also fail closed.
+    for (stray_key, stray_val) in [
+        (
+            "WORKSPACE_CONTROLLER_OIDC_CA_BUNDLE_FILE",
+            "/var/run/nexus/ca/identity/ca.crt",
+        ),
+        ("WORKSPACE_CONTROLLER_OIDC_SCOPE", "git-api"),
+    ] {
+        let stray_err =
+            workspace_controller::gate::GitGateRuntimeConfig::from_controller_config_and_env(
+                &ctrl_cfg,
+                |k| {
+                    if k == stray_key {
+                        return Some(stray_val.to_owned());
+                    }
+                    match k {
+                        "WORKSPACE_CONTROLLER_WEBHOOK_LISTEN_ADDR" => {
+                            Some("127.0.0.1:0".to_owned())
+                        }
+                        "WORKSPACE_CONTROLLER_GIT_API_URL" => {
+                            Some("https://git.example.org/api/v1".to_owned())
+                        }
+                        "WORKSPACE_CONTROLLER_GIT_DECLARATION_REPO" => {
+                            Some("https://git.example.org/org/decl.git".to_owned())
+                        }
+                        "WORKSPACE_CONTROLLER_GIT_STATUS_CONTEXT" => Some("workspace".to_owned()),
+                        "WORKSPACE_CONTROLLER_GIT_TOKEN_FILE" => {
+                            Some(token_path.display().to_string())
+                        }
+                        _ => None,
+                    }
+                },
+            );
+        assert!(
+            matches!(
+                stray_err,
+                Err(workspace_controller::gate::PipelineError::InvalidConfig {
+                    field: "gitTokenFile",
+                    ..
+                })
+            ),
+            "stray {stray_key} alongside WORKSPACE_CONTROLLER_GIT_TOKEN_FILE must fail closed"
+        );
+    }
+
+    let token_file_cfg =
+        workspace_controller::gate::GitGateRuntimeConfig::from_controller_config_and_env(
+            &ctrl_cfg,
+            |k| match k {
+                "WORKSPACE_CONTROLLER_WEBHOOK_LISTEN_ADDR" => Some("127.0.0.1:0".to_owned()),
+                "WORKSPACE_CONTROLLER_GIT_API_URL" => {
+                    Some("https://git.example.org/api/v1".to_owned())
+                }
+                "WORKSPACE_CONTROLLER_GIT_DECLARATION_REPO" => {
+                    Some("https://git.example.org/org/decl.git".to_owned())
+                }
+                "WORKSPACE_CONTROLLER_GIT_STATUS_CONTEXT" => Some("workspace".to_owned()),
+                "WORKSPACE_CONTROLLER_GIT_TOKEN_FILE" => Some(token_path.display().to_string()),
+                _ => None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    match token_file_cfg.token_source {
+        workspace_controller::gate::GitTokenSourceConfig::TokenFile(p) => {
+            assert_eq!(p, token_path);
+        }
+        _ => panic!("expected GitTokenSourceConfig::TokenFile"),
+    }
+
+    // 2. End-to-end ForgejoGitAdapter with GitTokenFileProvider sends `Authorization: Bearer <hex>`
+    //    and picks up rotated token immediately on the next call.
+    let git_srv = MockForgejoServer::start(token_v1).await;
+    let base_sha = "1111111111111111111111111111111111111111";
+    let head_sha = "2222222222222222222222222222222222222222";
+    git_srv.insert_pr(7, "main", base_sha, head_sha);
+
+    let forgejo_cfg = ForgejoConfig::new_with_options(
+        &git_srv.api_url(),
+        &git_srv.declaration_repo_url("org-alpha", "declarations"),
+        StatusContext::parse("workspace").unwrap(),
+        None,
+        true,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let adapter =
+        ForgejoGitAdapter::new(forgejo_cfg, GitTokenFileProvider::new(token_path.clone()));
+    let meta = workspace_controller::git::GitAdapter::fetch_pull_request_metadata(&adapter, 7)
+        .await
+        .unwrap();
+    assert_eq!(meta.pr_number, 7);
+    assert_eq!(meta.head_sha.as_str(), head_sha);
+
+    // Rotate the file on disk to a different token: the adapter re-reads it and MockForgejoServer
+    // (still expecting token_v1) rejects with HTTP 401, proving live rotation without caching.
+    fs::write(&token_path, format!("{token_v2}\n")).unwrap();
+    let rotated_err =
+        workspace_controller::git::GitAdapter::fetch_pull_request_metadata(&adapter, 7)
+            .await
+            .unwrap_err();
+    assert!(matches!(
+        rotated_err,
+        workspace_controller::git::GitError::HttpStatus {
+            status_code: 401,
+            ..
+        }
     ));
 
     git_srv.shutdown().await;

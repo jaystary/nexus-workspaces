@@ -134,6 +134,12 @@ controller:
   logLevel: info
   # Optional explicit OIDC token endpoint override; defaults to `<installation.identity.issuer>/protocol/openid-connect/token`.
   oidcTokenEndpoint: ""
+  # Optional Secret in `installation.controller.namespace` holding a scoped technical Git API token
+  # (U24 Option B for stock Forgejo until OIDC-proxy or native external-OIDC support lands in #92).
+  # Mutually exclusive with `controller.oidcTokenEndpoint`.
+  gitTokenSecret:
+    name: ""
+    key: token
   # Projected ServiceAccount token lifetime in seconds for RFC 7523 client assertions (600..=900s; SPEC.md §5.6).
   saTokenExpirationSeconds: 600
   # Full identity resync: how often every Stream's key set is re-read without a change (1..=86400s; SPEC.md §7.1).

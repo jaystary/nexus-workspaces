@@ -1656,4 +1656,120 @@ json.dump({"namespace": ns, "env": env}, sys.stdout)
     );
 
     let _ = fs::remove_dir_all(&ca_tmp_dir);
+
+    // 5. Optional `controller.gitTokenSecret` (U24 Option B for stock Forgejo) in BOTH standalone
+    //    (including private-CA inline `installation.identity.certificateAuthority`) and
+    //    kernel-integrated modes: omits WORKSPACE_CONTROLLER_OIDC_TOKEN_ENDPOINT and
+    //    WORKSPACE_CONTROLLER_OIDC_CA_BUNDLE_FILE, sets WORKSPACE_CONTROLLER_GIT_TOKEN_FILE, parses
+    //    cleanly into GitTokenSourceConfig::TokenFile, and preserves WS6 Keycloak identity token
+    //    endpoint derivation from IDENTITY_ISSUER (plus inline CA trust & login redirect URIs).
+    for (fixture_rel, expect_standalone) in [
+        ("fixtures/standalone/installation.yaml", true),
+        ("fixtures/nordwerk/installation.yaml", false),
+    ] {
+        let (_ns, env) = render_env(
+            fixture_rel,
+            &["controller.gitTokenSecret.name=forgejo-controller-token"],
+        );
+        assert!(
+            !env.contains_key("WORKSPACE_CONTROLLER_OIDC_TOKEN_ENDPOINT"),
+            "{fixture_rel}: WORKSPACE_CONTROLLER_OIDC_TOKEN_ENDPOINT must be omitted when controller.gitTokenSecret.name is set"
+        );
+        assert!(
+            !env.contains_key("WORKSPACE_CONTROLLER_OIDC_CA_BUNDLE_FILE"),
+            "{fixture_rel}: WORKSPACE_CONTROLLER_OIDC_CA_BUNDLE_FILE must be omitted when controller.gitTokenSecret.name is set"
+        );
+        assert_eq!(
+            env.get("WORKSPACE_CONTROLLER_GIT_TOKEN_FILE")
+                .map(String::as_str),
+            Some("/var/run/nexus/git-token/token")
+        );
+        let ctrl = ControllerConfig::from_yaml_and_env(None, |k| env.get(k).cloned()).unwrap();
+        let sub =
+            ServeSubsystemsConfig::from_controller_config_and_env(&ctrl, |k| env.get(k).cloned())
+                .unwrap();
+        assert_eq!(sub.is_standalone(), expect_standalone);
+        let expected_kc_ep = format!(
+            "{}/protocol/openid-connect/token",
+            env["WORKSPACE_CONTROLLER_IDENTITY_ISSUER"].trim_end_matches('/')
+        );
+        assert_eq!(
+            sub.identity
+                .as_ref()
+                .expect("WS6 identity reconciler must remain wired when gitTokenSecret is set")
+                .keycloak()
+                .token_endpoint,
+            expected_kc_ep
+        );
+        match &sub.git_gate.as_ref().unwrap().token_source {
+            GitTokenSourceConfig::TokenFile(path) => {
+                assert_eq!(path, Path::new("/var/run/nexus/git-token/token"));
+            }
+            _ => panic!("{fixture_rel}: expected GitTokenSourceConfig::TokenFile"),
+        }
+    }
+
+    // 5b. Private-CA standalone fixture combined with `controller.gitTokenSecret.name` (PR #91 + U24 Option B):
+    let (_pc_gt_ns, mut pc_gt_env) = render_env(
+        "fixtures/private-ca/installation.yaml",
+        &["controller.gitTokenSecret.name=forgejo-controller-token"],
+    );
+    assert!(!pc_gt_env.contains_key("WORKSPACE_CONTROLLER_OIDC_TOKEN_ENDPOINT"));
+    assert!(!pc_gt_env.contains_key("WORKSPACE_CONTROLLER_OIDC_CA_BUNDLE_FILE"));
+    assert_eq!(
+        pc_gt_env
+            .get("WORKSPACE_CONTROLLER_IDENTITY_CA_BUNDLE_FILE")
+            .map(String::as_str),
+        Some("/var/run/nexus/ca/identity/ca.crt")
+    );
+    assert_eq!(
+        pc_gt_env
+            .get("WORKSPACE_CONTROLLER_GIT_TOKEN_FILE")
+            .map(String::as_str),
+        Some("/var/run/nexus/git-token/token")
+    );
+    let pc_gt_tmp_dir =
+        std::env::temp_dir().join(format!("ws-private-ca-git-tok-test-{}", std::process::id()));
+    fs::create_dir_all(&pc_gt_tmp_dir).unwrap();
+    let pc_gt_ca_path = pc_gt_tmp_dir.join("ca.crt");
+    fs::write(&pc_gt_ca_path, &pc_ca_pem).unwrap();
+    pc_gt_env.insert(
+        "WORKSPACE_CONTROLLER_IDENTITY_CA_BUNDLE_FILE".to_owned(),
+        pc_gt_ca_path.display().to_string(),
+    );
+    let pc_gt_ctrl =
+        ControllerConfig::from_yaml_and_env(None, |k| pc_gt_env.get(k).cloned()).unwrap();
+    let pc_gt_sub = ServeSubsystemsConfig::from_controller_config_and_env(&pc_gt_ctrl, |k| {
+        pc_gt_env.get(k).cloned()
+    })
+    .unwrap();
+    assert!(pc_gt_sub.is_standalone());
+    assert!(
+        pc_gt_sub
+            .identity
+            .as_ref()
+            .unwrap()
+            .keycloak()
+            .ca_cert_pem
+            .is_some()
+    );
+    assert_eq!(
+        pc_gt_sub
+            .identity
+            .as_ref()
+            .unwrap()
+            .keycloak()
+            .token_endpoint,
+        format!(
+            "{}/protocol/openid-connect/token",
+            pc_gt_env["WORKSPACE_CONTROLLER_IDENTITY_ISSUER"].trim_end_matches('/')
+        )
+    );
+    match &pc_gt_sub.git_gate.as_ref().unwrap().token_source {
+        GitTokenSourceConfig::TokenFile(path) => {
+            assert_eq!(path, Path::new("/var/run/nexus/git-token/token"));
+        }
+        _ => panic!("private-ca: expected GitTokenSourceConfig::TokenFile"),
+    }
+    let _ = fs::remove_dir_all(&pc_gt_tmp_dir);
 }
