@@ -15,8 +15,28 @@ from typing import Any, Mapping, Sequence
 from urllib.parse import parse_qs, unquote, urlsplit
 
 
+FORGEJO_MAX_RESPONSE_ITEMS = 50  # Forgejo `[api] MAX_RESPONSE_ITEMS` default
+FORGEJO_DEFAULT_PAGING_NUM = 30  # Forgejo `[api] DEFAULT_PAGING_NUM` default, used when `limit` is absent
+
+
 def _sha1_hex(text: str) -> str:
     return hashlib.sha1(text.encode("utf-8")).hexdigest()  # noqa: S324 - Git blob object id format
+
+
+def _int_arg(qs: Mapping[str, Sequence[str]], name: str) -> int:
+    try:
+        return int((qs.get(name) or ["0"])[0])
+    except ValueError:
+        return 0
+
+
+def forgejo_page(items: Sequence[Any], qs: Mapping[str, Sequence[str]], *, max_items: int) -> list[Any]:
+    """One page of `items` as Forgejo 17 cuts it: `page` from 1, `limit` capped at `max_items`."""
+    page = max(_int_arg(qs, "page"), 1)
+    limit = _int_arg(qs, "limit")
+    size = min(limit if limit > 0 else FORGEJO_DEFAULT_PAGING_NUM, max_items)
+    start = (page - 1) * size
+    return list(items[start : start + size])
 
 
 @dataclass
@@ -54,10 +74,12 @@ class MockForgejoServer:
         repo_slug: str,
         cert_path: Path | None = None,
         key_path: Path | None = None,
+        max_page_size: int = FORGEJO_MAX_RESPONSE_ITEMS,
     ) -> None:
         if "/" not in repo_slug:
             raise ValueError(f"repo_slug must be owner/name, got {repo_slug!r}")
         self.repo_slug = repo_slug
+        self.max_page_size = max_page_size
         self.owner, self.repo = repo_slug.split("/", 1)
         self._cert_path = cert_path
         self._key_path = key_path
@@ -185,12 +207,17 @@ class MockForgejoServer:
                 return entries
             return None
 
+    def _paged_list(self, items: Sequence[Any], qs: Mapping[str, Sequence[str]], *, empty: bytes = b"[]") -> tuple[int, str, bytes, dict[str, str]]:
+        page = forgejo_page(items, qs, max_items=self.max_page_size)
+        body = json.dumps(page).encode("utf-8") if page else empty
+        return 200, "application/json", body, {"X-Total-Count": str(len(items))}
+
     def _handle_request(
         self,
         method: str,
         raw_target: str,
         body: bytes,
-    ) -> tuple[int, str, bytes]:
+    ) -> tuple[int, str, bytes, dict[str, str]]:
         parsed = urlsplit(raw_target)
         path = parsed.path
         qs = parse_qs(parsed.query)
@@ -199,7 +226,7 @@ class MockForgejoServer:
 
         repo_prefix = f"/api/v1/repos/{self.repo_slug}"
         if not path.startswith(repo_prefix):
-            return 404, "application/json", json.dumps({"error": "not-found"}).encode("utf-8")
+            return 404, "application/json", json.dumps({"error": "not-found"}).encode("utf-8"), {}
         sub = path[len(repo_prefix) :]
 
         if method == "GET" and sub.startswith("/pulls/"):
@@ -208,11 +235,11 @@ class MockForgejoServer:
             try:
                 pr_num = int(parts[0])
             except ValueError:
-                return 404, "application/json", b"{}"
+                return 404, "application/json", b"{}", {}
             with self._lock:
                 pr = self._prs.get(pr_num)
             if pr is None:
-                return 404, "application/json", json.dumps({"error": "pr-not-found"}).encode("utf-8")
+                return 404, "application/json", json.dumps({"error": "pr-not-found"}).encode("utf-8"), {}
             if len(parts) == 1:
                 payload: dict[str, Any] = {
                     "number": pr.number,
@@ -222,35 +249,34 @@ class MockForgejoServer:
                 }
                 if pr.merge_base is not None:
                     payload["merge_base"] = pr.merge_base
-                return 200, "application/json", json.dumps(payload).encode("utf-8")
+                return 200, "application/json", json.dumps(payload).encode("utf-8"), {}
             if len(parts) == 2 and parts[1] == "reviews":
-                return 200, "application/json", json.dumps(pr.reviews).encode("utf-8")
+                return self._paged_list(pr.reviews, qs)
             if len(parts) == 2 and parts[1] == "commits":
-                return 200, "application/json", json.dumps(pr.commits).encode("utf-8")
+                return self._paged_list(pr.commits, qs)
             if len(parts) == 2 and parts[1] == "files":
-                return 200, "application/json", json.dumps(pr.files).encode("utf-8")
+                # Forgejo 17 answers an empty page of changed files with `null`, not `[]`.
+                return self._paged_list(pr.files, qs, empty=b"null")
 
         if method == "GET" and sub == "/pulls":
             state = (qs.get("state") or ["open"])[0]
-            page = int((qs.get("page") or ["1"])[0])
-            if state != "open" or page > 1:
-                return 200, "application/json", b"[]"
             with self._lock:
                 items = [
                     {"number": p.number, "base": {"ref": p.base_ref, "sha": p.base_sha}}
                     for p in self._prs.values()
                 ]
-            return 200, "application/json", json.dumps(items).encode("utf-8")
+            return self._paged_list(items if state == "open" else [], qs)
 
         if method == "GET" and sub.startswith("/git/trees/"):
             tree_ref = sub[len("/git/trees/") :]
             entries = self._build_tree_entries(tree_ref)
             if entries is None:
-                return 404, "application/json", json.dumps({"error": "tree-not-found"}).encode("utf-8")
+                return 404, "application/json", json.dumps({"error": "tree-not-found"}).encode("utf-8"), {}
             return (
                 200,
                 "application/json",
                 json.dumps({"sha": tree_ref, "tree": entries, "truncated": False}).encode("utf-8"),
+                {},
             )
 
         if method == "GET" and sub.startswith("/raw/"):
@@ -260,8 +286,8 @@ class MockForgejoServer:
                 files = self._trees.get(ref_sha, {})
                 content = files.get(rel_path)
             if content is None:
-                return 404, "text/plain", b"not found"
-            return 200, "text/plain; charset=utf-8", content.encode("utf-8")
+                return 404, "text/plain", b"not found", {}
+            return 200, "text/plain; charset=utf-8", content.encode("utf-8"), {}
 
         if method == "GET" and sub.startswith("/commits/") and sub.endswith("/status"):
             commit_sha = sub[len("/commits/") : -len("/status")]
@@ -275,18 +301,19 @@ class MockForgejoServer:
                     if rec.sha == commit_sha:
                         by_context[rec.context] = rec.state
             statuses = [{"context": ctx, "status": st} for ctx, st in sorted(by_context.items())]
-            return (
-                200,
-                "application/json",
-                json.dumps({"state": "success", "statuses": statuses}).encode("utf-8"),
-            )
+            page = forgejo_page(statuses, qs, max_items=self.max_page_size)
+            # Forgejo 17 pages the combined status too: `total_count` counts this page only, the
+            # total is in `X-Total-Count`, and an empty page has no total and `statuses: null`.
+            combined = {"state": "success" if page else "", "total_count": len(page), "statuses": page or None}
+            headers = {"X-Total-Count": str(len(statuses))} if page else {}
+            return 200, "application/json", json.dumps(combined).encode("utf-8"), headers
 
         if method == "POST" and sub.startswith("/statuses/"):
             commit_sha = sub[len("/statuses/") :]
             try:
                 doc = json.loads(body.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError):
-                return 400, "application/json", b"{}"
+                return 400, "application/json", b"{}", {}
             rec = RecordedCommitStatus(
                 sha=commit_sha,
                 context=str(doc.get("context", "")),
@@ -296,9 +323,9 @@ class MockForgejoServer:
             with self._lock:
                 self._statuses.append(rec)
                 idx = len(self._statuses)
-            return 201, "application/json", json.dumps({"id": idx, "status": rec.state}).encode("utf-8")
+            return 201, "application/json", json.dumps({"id": idx, "status": rec.state}).encode("utf-8"), {}
 
-        return 404, "application/json", json.dumps({"error": f"unhandled {method} {sub}"}).encode("utf-8")
+        return 404, "application/json", json.dumps({"error": f"unhandled {method} {sub}"}).encode("utf-8"), {}
 
     def start(self) -> None:
         parent = self
@@ -312,9 +339,11 @@ class MockForgejoServer:
             def _dispatch(self, method: str) -> None:
                 length = int(self.headers.get("Content-Length", "0"))
                 body = self.rfile.read(length) if length > 0 else b""
-                status, ctype, resp = parent._handle_request(method, self.path, body)
+                status, ctype, resp, extra_headers = parent._handle_request(method, self.path, body)
                 self.send_response(status)
                 self.send_header("Content-Type", ctype)
+                for name, value in extra_headers.items():
+                    self.send_header(name, value)
                 self.send_header("Content-Length", str(len(resp)))
                 self.send_header("Connection", "close")
                 self.end_headers()

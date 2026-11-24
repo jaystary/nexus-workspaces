@@ -699,7 +699,7 @@ INVALID_FIXTURE_EXPECTATIONS: dict[str, tuple[str, set[str], tuple[Any, ...]]] =
         {"const"},
         ("schema",),
     ),
-    # contracts (21)
+    # contracts (22)
     "contracts/identity-static-secret-allowed.yaml": (
         "contracts/identity.schema.json",
         {"const"},
@@ -749,6 +749,11 @@ INVALID_FIXTURE_EXPECTATIONS: dict[str, tuple[str, set[str], tuple[Any, ...]]] =
         "contracts/git.schema.json",
         {"const"},
         ("webhook", "dualSecretOverlapSupported"),
+    ),
+    "contracts/git-webhook-missing-review.yaml": (
+        "contracts/git.schema.json",
+        {"minItems", "contains"},
+        ("webhook", "events"),
     ),
     "contracts/git-webhook-not-trigger-only.yaml": (
         "contracts/git.schema.json",

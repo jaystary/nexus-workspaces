@@ -14,6 +14,7 @@ webhook:
   - push
   - pull_request
   - pull_request_base_update
+  - pull_request_review
   signatureAlgorithm: hmac-sha256
   signatureHeader: X-Forgejo-Signature
   secretRotationDays: 91

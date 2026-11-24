@@ -1316,12 +1316,169 @@ fn sign_ed25519_jwt(
     format!("{signing_input}.{s_b64}")
 }
 
+/// Pages one mock forge answer the way Forgejo 17 does: `page` from 1, `limit` (default 30) capped
+/// at 50, the total in `X-Total-Count`. A combined status pages its `statuses`, counts only this
+/// page in `total_count` and has no total and `statuses: null` on an empty page; an empty page of
+/// changed files is `null`.
+fn forge_page(path: &str, value: &Value, query: &str) -> (String, Option<usize>) {
+    let arg = |name: &str| {
+        query.split('&').find_map(|kv| {
+            kv.strip_prefix(name)?
+                .strip_prefix('=')?
+                .parse::<usize>()
+                .ok()
+        })
+    };
+    let page = arg("page").unwrap_or(1).max(1);
+    let size = arg("limit").filter(|&l| l > 0).unwrap_or(30).min(50);
+    let cut = |items: &[Value]| -> Vec<Value> {
+        items
+            .iter()
+            .skip((page - 1).saturating_mul(size))
+            .take(size)
+            .cloned()
+            .collect()
+    };
+    match value {
+        Value::Array(items) => {
+            let got = cut(items);
+            let body = if got.is_empty() && path.ends_with("/files") {
+                Value::Null
+            } else {
+                Value::Array(got)
+            };
+            (body.to_string(), Some(items.len()))
+        }
+        Value::Object(obj) if obj.get("statuses").is_some_and(Value::is_array) => {
+            let all = obj["statuses"].as_array().cloned().unwrap_or_default();
+            let got = cut(&all);
+            let total = (!got.is_empty()).then_some(all.len());
+            let mut combined = obj.clone();
+            combined.insert("total_count".to_owned(), json!(got.len()));
+            if got.is_empty() {
+                combined.insert("state".to_owned(), json!(""));
+            }
+            combined.insert(
+                "statuses".to_owned(),
+                if got.is_empty() {
+                    Value::Null
+                } else {
+                    Value::Array(got)
+                },
+            );
+            (Value::Object(combined).to_string(), total)
+        }
+        other => (other.to_string(), None),
+    }
+}
+
+/// The mock forge's whole HTTP/1.1 answer to request target `target` (`path?query`).
+fn forge_response(routes: &BTreeMap<String, Value>, target: &str) -> String {
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let (status, body, total) = match routes.get(path) {
+        Some(value) => {
+            let (body, total) = forge_page(path, value, query);
+            ("200 OK", body, total)
+        }
+        None => (
+            "404 Not Found",
+            r#"{"message":"not found"}"#.to_owned(),
+            None,
+        ),
+    };
+    let total_header = total
+        .map(|n| format!("X-Total-Count: {n}\r\n"))
+        .unwrap_or_default();
+    format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{total_header}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+#[test]
+fn mock_forge_pages_lists_like_forgejo() {
+    let reviews = json!([{ "id": 1 }, { "id": 2 }, { "id": 3 }]);
+    let read = |q: &str| {
+        let (body, total) = forge_page("/pulls/42/reviews", &reviews, q);
+        (serde_json::from_str::<Value>(&body).unwrap(), total)
+    };
+    // A paging reader (`page`, `limit`, at most 20 pages) ends on the stated total, not on a short page.
+    let mut ids = Vec::new();
+    for page in 1..=20 {
+        let (doc, total) = read(&format!("page={page}&limit=2"));
+        ids.extend(doc.as_array().unwrap().iter().map(|r| r["id"].clone()));
+        if ids.len() >= total.unwrap() {
+            break;
+        }
+    }
+    assert_eq!(ids, vec![json!(1), json!(2), json!(3)]);
+    assert_eq!(read("page=3&limit=2"), (json!([]), Some(3)));
+    assert_eq!(read("limit=50"), (reviews.clone(), Some(3)));
+
+    let files = json!([{ "filename": "streams/payments.yaml" }]);
+    assert_eq!(
+        forge_page("/pulls/42/files", &files, "page=2&limit=50"),
+        ("null".to_owned(), Some(1))
+    );
+
+    let status = json!({ "statuses": [{ "context": "a" }, { "context": "ci" }] });
+    let (body, total) = forge_page("/commits/x/status", &status, "page=2&limit=1");
+    assert_eq!(
+        (serde_json::from_str::<Value>(&body).unwrap(), total),
+        (
+            json!({ "total_count": 1, "statuses": [{ "context": "ci" }] }),
+            Some(2)
+        )
+    );
+    let (body, total) = forge_page("/commits/x/status", &status, "page=3&limit=1");
+    assert_eq!(
+        (serde_json::from_str::<Value>(&body).unwrap(), total),
+        (
+            json!({ "state": "", "total_count": 0, "statuses": null }),
+            None
+        )
+    );
+
+    // `limit` is capped at 50, and a missing `limit` means 30.
+    let many = Value::Array((0..60).map(|i| json!({ "id": i })).collect());
+    let count = |q: &str| {
+        let (body, _) = forge_page("/pulls/42/commits", &many, q);
+        serde_json::from_str::<Value>(&body)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    assert_eq!(
+        (
+            count("limit=100"),
+            count(""),
+            count("page=2"),
+            count("page=3")
+        ),
+        (50, 30, 30, 0)
+    );
+
+    // The HTTP answer carries the total header on a list, and none on an empty combined status page.
+    let routes = BTreeMap::from([
+        ("/pulls/42/reviews".to_owned(), reviews),
+        ("/commits/x/status".to_owned(), status),
+    ]);
+    let listed = forge_response(&routes, "/pulls/42/reviews?page=1&limit=2");
+    assert!(listed.starts_with("HTTP/1.1 200 OK\r\n"), "{listed}");
+    assert!(listed.contains("\r\nX-Total-Count: 3\r\n"), "{listed}");
+    let empty = forge_response(&routes, "/commits/x/status?page=9&limit=1");
+    assert!(!empty.contains("X-Total-Count"), "{empty}");
+    assert!(forge_response(&routes, "/pulls/43").starts_with("HTTP/1.1 404 Not Found\r\n"));
+}
+
 /// Minimal in-process HTTPS Forgejo mock serving `#140` endpoints for `Acme-Org/Declarations`
 /// over TLS 1.3 (`DNS: forge.test`) so live `kernel-node` (`0a816560`) reads PR facts directly from
-/// the forge without any caller-supplied evidence blocks!
+/// the forge without any caller-supplied evidence blocks! Routes are paths; lists are paged by
+/// [`forge_page`].
 async fn spawn_mock_https_forge(
     server_cfg: Arc<ServerConfig>,
-    routes: Arc<BTreeMap<String, String>>,
+    routes: Arc<BTreeMap<String, Value>>,
 ) -> (SocketAddr, watch::Sender<bool>, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1356,19 +1513,12 @@ async fn spawn_mock_https_forge(
                             }
                         };
                         let header_str = String::from_utf8_lossy(&buf[..header_end]);
-                        let path = header_str
+                        let target = header_str
                             .lines()
                             .next()
                             .and_then(|line| line.split_whitespace().nth(1))
                             .unwrap_or("");
-                        let (status, body) = match routes_cloned.get(path) {
-                            Some(json_body) => ("200 OK", json_body.as_str()),
-                            None => ("404 Not Found", r#"{"message":"not found"}"#),
-                        };
-                        let resp = format!(
-                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                            body.len()
-                        );
+                        let resp = forge_response(&routes_cloned, target);
                         let _ = tls.write_all_plaintext(resp.as_bytes()).await;
                         tls.shutdown().await;
                     });
@@ -1523,11 +1673,10 @@ async fn live_kernel_node_gate_end_to_end() {
             "user": { "login": "p-author" },
             "base": { "sha": base_open },
             "head": { "sha": head_open },
-        })
-        .to_string(),
+        }),
     );
     forge_routes.insert(
-        format!("/api/v1/repos/{repo_slug}/pulls/42/reviews?limit=50"),
+        format!("/api/v1/repos/{repo_slug}/pulls/42/reviews"),
         json!([{
             "id": 101,
             "user": { "login": "p-reviewer" },
@@ -1535,26 +1684,22 @@ async fn live_kernel_node_gate_end_to_end() {
             "commit_id": head_open,
             "dismissed": false,
             "stale": false
-        }])
-        .to_string(),
+        }]),
     );
     forge_routes.insert(
-        format!(
-            "/api/v1/repos/{repo_slug}/pulls/42/commits?limit=50&verification=true&files=false"
-        ),
+        format!("/api/v1/repos/{repo_slug}/pulls/42/commits"),
         json!([{
             "sha": head_open,
             "commit": { "verification": { "verified": true } }
-        }])
-        .to_string(),
+        }]),
     );
     forge_routes.insert(
-        format!("/api/v1/repos/{repo_slug}/pulls/42/files?limit=50"),
-        json!([{ "filename": "streams/payments.yaml" }]).to_string(),
+        format!("/api/v1/repos/{repo_slug}/pulls/42/files"),
+        json!([{ "filename": "streams/payments.yaml" }]),
     );
     forge_routes.insert(
-        format!("/api/v1/repos/{repo_slug}/commits/{head_open}/status?limit=50"),
-        json!({ "statuses": [{ "context": "ci", "status": "success" }] }).to_string(),
+        format!("/api/v1/repos/{repo_slug}/commits/{head_open}/status"),
+        json!({ "statuses": [{ "context": "ci", "status": "success" }] }),
     );
     // PR #43: 0 approvals -> CLOSES with `verletzt`!
     forge_routes.insert(
@@ -1563,30 +1708,26 @@ async fn live_kernel_node_gate_end_to_end() {
             "user": { "login": "p-author" },
             "base": { "sha": base_closed },
             "head": { "sha": head_closed },
-        })
-        .to_string(),
+        }),
     );
     forge_routes.insert(
-        format!("/api/v1/repos/{repo_slug}/pulls/43/reviews?limit=50"),
-        json!([]).to_string(),
+        format!("/api/v1/repos/{repo_slug}/pulls/43/reviews"),
+        json!([]),
     );
     forge_routes.insert(
-        format!(
-            "/api/v1/repos/{repo_slug}/pulls/43/commits?limit=50&verification=true&files=false"
-        ),
+        format!("/api/v1/repos/{repo_slug}/pulls/43/commits"),
         json!([{
             "sha": head_closed,
             "commit": { "verification": { "verified": true } }
-        }])
-        .to_string(),
+        }]),
     );
     forge_routes.insert(
-        format!("/api/v1/repos/{repo_slug}/pulls/43/files?limit=50"),
-        json!([{ "filename": "streams/payments.yaml" }]).to_string(),
+        format!("/api/v1/repos/{repo_slug}/pulls/43/files"),
+        json!([{ "filename": "streams/payments.yaml" }]),
     );
     forge_routes.insert(
-        format!("/api/v1/repos/{repo_slug}/commits/{head_closed}/status?limit=50"),
-        json!({ "statuses": [{ "context": "ci", "status": "success" }] }).to_string(),
+        format!("/api/v1/repos/{repo_slug}/commits/{head_closed}/status"),
+        json!({ "statuses": [{ "context": "ci", "status": "success" }] }),
     );
     let (forge_addr, forge_stop_tx, forge_handle) =
         spawn_mock_https_forge(forge_server_cfg, Arc::new(forge_routes)).await;

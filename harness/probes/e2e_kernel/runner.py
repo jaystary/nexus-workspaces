@@ -1,5 +1,5 @@
 # Feature: WS10a, WS8a, WS8b, WS8c
-"""Dual-plane live E2E orchestrator: Track 1 (Standalone) + Track 2 (Kernel-Integrated 9 phases)."""
+"""Dual-plane live E2E orchestrator: Track 1 (Standalone) + Track 2 (Kernel-Integrated 9 phases + real-Forgejo step)."""
 
 from __future__ import annotations
 
@@ -9,13 +9,14 @@ import http.client
 import json
 import os
 from pathlib import Path
+import secrets
 import signal
 import socket
 import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 import uuid
 
 import yaml
@@ -35,6 +36,7 @@ from harness.probes.e2e_kernel.kernel_client import (
     capability_version_digest,
     subject_answer_digest,
 )
+from harness.probes.e2e_kernel.forgejo import FORGE_ADMIN_USER, RealForgejo, container_runtime_missing, forgejo_image_ref
 from harness.probes.e2e_kernel.mocks import (
     MockForgejoServer,
     MockPodUsageSample,
@@ -96,6 +98,7 @@ KERNEL_PHASES: tuple[tuple[str, str], ...] = (
     ("Phase-6", "Synced pod + live WS8b K4 stream-open/quiesce/resume + sleep/cleanup/wake (U2)"),
     ("Phase-7", "Live WS8c metering -> real POST /v1/usage-append + operator POST /v1/budgets + controller-restart backfill replay + signerless replay + outage fail-closed"),
     ("Phase-8", "Zero-leak kernel-integrated teardown diff"),
+    ("Phase-F", "WS8a against a real Forgejo container: required gate status, controller Gate kind code, status written back, merge blocked or allowed"),
 )
 
 
@@ -633,6 +636,12 @@ class DualPlaneE2eRunner:
             except Exception as exc:  # noqa: BLE001
                 node_input_detail = f"node_input error: {exc}"
 
+            try:
+                forgejo_detail = forgejo_image_ref()
+                forgejo_ok = True
+            except ValueError as exc:
+                forgejo_ok, forgejo_detail = False, str(exc)
+
             kn_phase_checks: dict[str, tuple[CheckRecord, ...]] = {
                 "Phase-0": (
                     CheckRecord(
@@ -653,6 +662,7 @@ class DualPlaneE2eRunner:
                 "Phase-6": (CheckRecord("dry_run_k4_quiesce_contract_valid", node_input_ok, "stream-open/quiesce/resume present"),),
                 "Phase-7": (CheckRecord("dry_run_k3_least_privilege_metering_valid", node_input_ok, "controller usage-append only; operator budgets"),),
                 "Phase-8": (CheckRecord("dry_run_teardown_namespace_valid", bool(ns), f"ns={ns}"),),
+                "Phase-F": (CheckRecord("dry_run_forgejo_image_pinned_by_digest", forgejo_ok, forgejo_detail),),
             }
             kn_phases = tuple(
                 PhaseResult(
@@ -1281,6 +1291,202 @@ class DualPlaneE2eRunner:
     # =========================================================================
     # Track 2 — Kernel-Integrated Workspace Live End-to-End (Phases 0-8)
     # =========================================================================
+
+    def _run_real_forgejo_phase(
+        self,
+        *,
+        tmp: Path,
+        suffix: str,
+        pki: EphemeralE2ePki,
+        ctrl_env: Mapping[str, str],
+        kubeconfig: Path,
+        controller_bin: Path,
+        kernel_node_bin: Path,
+        key_stand_in_bin: Path,
+        base_decl: Mapping[str, str],
+        kn_stream: str,
+        changed: Mapping[str, str],
+    ) -> PhaseResult:
+        """WS8a against a real Forgejo: the required `workspace/gate` status written by the controller blocks
+        the merge until a peer approval re-runs the Gate, then the merge goes through."""
+        t0 = time.monotonic_ns()
+        cfg = self.config
+        title = KERNEL_PHASES[9][1]
+        missing = container_runtime_missing()
+        if missing and cfg.require_container_runtime:
+            return PhaseResult(
+                phase_id="Phase-F",
+                title=title,
+                status="FAIL",
+                elapsed_ms=0,
+                checks=(CheckRecord("container_runtime_available", False, f"{missing} (runtime required)"),),
+            )
+        if missing:
+            self._log(f"Phase-F skipped: {missing}")
+            return PhaseResult(phase_id="Phase-F", title=title, status="SKIPPED", elapsed_ms=0, detail=missing)
+
+        checks: list[CheckRecord] = []
+        work = tmp / "forgejo"
+        work.mkdir()
+        forge = RealForgejo(
+            work_dir=work,
+            name=f"ws-e2e-forgejo-{suffix}",
+            image=forgejo_image_ref(),
+            cert_path=pki.forge_cert_path,
+            key_path=pki.forge_key_path,
+            ca_path=pki.ca_cert_path,
+        )
+        kernel: NativeKernelStack | None = None
+        ctrl: subprocess.Popen[bytes] | None = None
+        ctrl_stderr: Any = None
+        author, reviewer, controller_user, ci_user = "e2e-author", "e2e-peer-reviewer", "e2e-controller", "e2e-ci"
+        try:
+            version = forge.start()
+            forge.seed(repo_slug=cfg.repo_slug, writers=(author, reviewer, controller_user, ci_user))
+            forge.register_signing_key(author)
+            forge.push(branch="main", files=base_decl, user=author)
+            protect_status, _ = forge.api(
+                "POST",
+                f"/repos/{cfg.repo_slug}/branch_protections",
+                {"rule_name": "main", "enable_status_check": True, "status_check_contexts": ["workspace/gate"]},
+                user=FORGE_ADMIN_USER,
+            )
+            checks.append(CheckRecord("forgejo_started_branch_protection_requires_gate", protect_status == 201, f"version={version} image={forge.image} protection={protect_status}"))
+
+            kernel_dir = work / "kernel"
+            kernel_dir.mkdir()
+            kernel = NativeKernelStack(
+                work_dir=kernel_dir,
+                kernel_node_bin=kernel_node_bin,
+                key_stand_in_bin=key_stand_in_bin,
+                pki=pki,
+                factory=cfg.factory_name,
+                forge_repo_slug=cfg.repo_slug,
+                forge_endpoint=forge.endpoint_addr,
+            )
+            kernel.start()
+            token_path = work / "controller.token"
+            # U24: no static PAT; a Forgejo-issued 900 s OAuth2 JWT, re-read by the controller on every call.
+            # shortcut: one token for the whole step, refresh it once the step can outlast 900 s.
+            token_path.write_text(forge.oauth_access_token(controller_user), encoding="utf-8")
+            token_path.chmod(0o600)
+            probe_port, webhook_port = _find_free_port(), _find_free_port()
+            hmac_secret = secrets.token_hex(16)
+            env = dict(ctrl_env)
+            env.update(
+                {
+                    "KUBECONFIG": str(kubeconfig),
+                    "WORKSPACE_CONTROLLER_LEASE_NAME": f"ws-e2e-kn-fj-{suffix}",
+                    "WORKSPACE_CONTROLLER_HOLDER_IDENTITY": f"kn-ctrl-fj-{suffix}",
+                    "WORKSPACE_CONTROLLER_PROBE_ADDR": f"127.0.0.1:{probe_port}",
+                    "WORKSPACE_CONTROLLER_WEBHOOK_LISTEN_ADDR": f"127.0.0.1:{webhook_port}",
+                    "WORKSPACE_CONTROLLER_WEBHOOK_HMAC_SECRET": hmac_secret,
+                    "WORKSPACE_CONTROLLER_GIT_API_URL": forge.api_url,
+                    "WORKSPACE_CONTROLLER_GIT_DECLARATION_REPO": f"https://{forge.endpoint_addr}/{cfg.repo_slug}.git",
+                    "WORKSPACE_CONTROLLER_GIT_TOKEN_FILE": str(token_path),
+                    "WORKSPACE_CONTROLLER_KERNEL_API_URL": kernel.base_url,
+                    "WORKSPACE_CONTROLLER_KERNEL_URL": kernel.base_url,
+                    "WORKSPACE_CONTROLLER_KERNEL_KEY_LIST_FILE": str(kernel.key_list_path),
+                    # This step proves the forge path only; metering and lifecycle were proven in Phases 6 and 7.
+                    "WORKSPACE_CONTROLLER_METERING_ENABLED": "false",
+                    "WORKSPACE_CONTROLLER_LIFECYCLE_ENABLED": "false",
+                }
+            )
+            ctrl_stderr = (work / "controller.stderr").open("wb")
+            ctrl = subprocess.Popen([str(controller_bin), "serve"], env=env, stdout=subprocess.DEVNULL, stderr=ctrl_stderr)
+            ready, ready_status, _ = _wait_http_200(probe_port, "/readyz", 30.0)
+            hook_status, _ = forge.api(
+                "POST",
+                f"/repos/{cfg.repo_slug}/hooks",
+                {
+                    "type": "forgejo",
+                    "active": True,
+                    "events": ["pull_request", "pull_request_review", "push"],
+                    "config": {"url": f"http://127.0.0.1:{webhook_port}/webhooks/git", "content_type": "json", "secret": hmac_secret},
+                },
+                user=FORGE_ADMIN_USER,
+            )
+            checks.append(CheckRecord("controller_ready_and_forgejo_webhook_registered", ready and hook_status == 201, f"readyz={ready_status} hook={hook_status}"))
+
+            head = forge.push(branch="resize", files=changed, user=author, base="main")
+            ci_status, _ = forge.api("POST", f"/repos/{cfg.repo_slug}/statuses/{head}", {"state": "success", "context": "ci"}, user=ci_user)
+            number = forge.open_pr("resize", user=author)
+
+            refused = forge.wait_for_status(head, "workspace/gate", ("failure", "error"), timeout_seconds=60.0)
+            checked = forge.wait_for_status(head, "workspace/check", ("success",), timeout_seconds=5.0)
+            checks.append(
+                CheckRecord(
+                    "ws8a_real_forgejo_gate_refuses_without_approval",
+                    ci_status == 201
+                    and checked is not None
+                    and (checked.get("creator") or {}).get("login") == controller_user
+                    and refused is not None
+                    and refused.get("status") == "failure"
+                    and "at least one peer approval is required" in str(refused.get("description"))
+                    and (refused.get("creator") or {}).get("login") == controller_user,
+                    f"pr={number} ci={ci_status} check={(checked or {}).get('status')} gate={(refused or {}).get('status')}: {str((refused or {}).get('description'))[:160]}",
+                )
+            )
+            blocked_status, blocked_msg = forge.merge(number, user=author)
+            checks.append(
+                CheckRecord(
+                    "ws8a_real_forgejo_merge_blocked_by_required_gate",
+                    blocked_status == 405 and "status check" in blocked_msg,
+                    f"merge={blocked_status} {blocked_msg[:120]}",
+                )
+            )
+
+            review_status, _ = forge.api("POST", f"/repos/{cfg.repo_slug}/pulls/{number}/reviews", {"event": "APPROVED", "body": "e2e"}, user=reviewer)
+            opened = forge.wait_for_status(head, "workspace/gate", ("success",), timeout_seconds=60.0)
+            checks.append(
+                CheckRecord(
+                    "ws8a_real_forgejo_approval_webhook_reruns_gate_open",
+                    review_status == 200
+                    and opened is not None
+                    and "risk class 2" in str(opened.get("description"))
+                    and (opened.get("creator") or {}).get("login") == controller_user,
+                    f"review={review_status} gate={(opened or {}).get('status')}: {str((opened or {}).get('description'))[:160]}",
+                )
+            )
+            merged_status, merged_msg = forge.merge(number, user=author)
+            _, pr_doc = forge.api("GET", f"/repos/{cfg.repo_slug}/pulls/{number}")
+            changed_path = f"streams/{kn_stream}.yaml"
+            raw_status, raw_main = forge.api("GET", f"/repos/{cfg.repo_slug}/raw/{changed_path}?ref=main")
+            checks.append(
+                CheckRecord(
+                    "ws8a_real_forgejo_merge_allowed_after_gate_success",
+                    merged_status == 200 and (pr_doc or {}).get("merged") is True and raw_status == 200 and str(raw_main) == changed[changed_path],
+                    f"merge={merged_status} {merged_msg[:80]} merged={(pr_doc or {}).get('merged')} main_has_change={str(raw_main) == changed[changed_path]}",
+                )
+            )
+        except Exception as exc:  # noqa: BLE001
+            checks.append(CheckRecord("ws8a_real_forgejo_step_ran", False, f"{type(exc).__name__}: {exc} | {forge.logs()[-300:]}"))
+        finally:
+            # Each stop runs even when the one before raises or a signal interrupts it; the container goes last.
+            ctrl_rc: int | None = None
+            try:
+                ctrl_rc = _stop_process(ctrl)
+            finally:
+                try:
+                    if ctrl_stderr is not None:
+                        ctrl_stderr.close()
+                    if kernel is not None:
+                        kernel.stop_all()
+                finally:
+                    removed = forge.remove()
+                    checks.append(CheckRecord("forgejo_container_removed", removed, f"container={forge.name} controller_rc={ctrl_rc}"))
+        passed = all(c.passed for c in checks)
+        log = work / "controller.stderr"
+        # The temporary directory goes with the run, so a failure keeps the controller's warnings here.
+        warnings = [ln for ln in log.read_text(errors="replace").splitlines() if '"WARN"' in ln or '"ERROR"' in ln] if log.exists() else []
+        return PhaseResult(
+            phase_id="Phase-F",
+            title=title,
+            status="PASS" if passed else "FAIL",
+            elapsed_ms=int((time.monotonic_ns() - t0) // 1_000_000),
+            checks=tuple(checks),
+            detail="" if passed else " | ".join(warnings[-4:])[-1200:],
+        )
 
     def _run_kernel_track(self) -> TrackReport:
         t_track = time.monotonic_ns()
@@ -2616,6 +2822,96 @@ class DualPlaneE2eRunner:
                     )
                 )
 
+                # WS8b Hold case: a Stream with an open Hold is quiesced and resumed; the Hold survives and is answerable.
+                def _stream_open() -> dict[str, Any]:
+                    so = kernel.request(
+                        "POST",
+                        "/v1/stream-open",
+                        body={"factory": cfg.factory_name, "stream": kn_stream},
+                        client_cert=pki.controller_cert_path,
+                        client_key=pki.controller_key_path,
+                    )
+                    return (so.body_json or {}) if so.status == 200 else {}
+
+                def _open_hold(chain: str) -> dict[str, Any] | None:
+                    hr = kernel.request("POST", "/v1/holds", body={"factory": cfg.factory_name}, bearer_token=reviewer_jwt)
+                    return next((h for h in (hr.body_json or {}).get("holds") or [] if h.get("run") == chain), None) if hr.status == 200 else None
+
+                def _wait(pred: Callable[[], Any], seconds: float) -> Any:
+                    end = time.monotonic() + seconds
+                    while time.monotonic() < end:
+                        got = pred()
+                        if got:
+                            return got
+                        time.sleep(0.5)
+                    return None
+
+                hold_begin = kernel.request(
+                    "POST",
+                    "/v1/begin",
+                    body={
+                        "factory": cfg.factory_name,
+                        "stream": kn_stream,
+                        "run": "r-hold-1",
+                        "capability_version": cap_ver,
+                        "input": {"case": "phase6-hold"},
+                    },
+                    bearer_token=starter_jwt,
+                )
+                hold_chain = str((hold_begin.body_json or {}).get("chain", ""))
+                held = _wait(lambda: hold_chain and _open_hold(hold_chain), 10.0)
+                held_id = str((held or {}).get("hold", ""))
+                hq_label = vc.vkubectl("label", "namespace", f"stream-{kn_stream}", f"{cfg.label_prefix}/lifecycle=draining", "--overwrite")
+                quiesced_doc = _wait(
+                    lambda: (d := _stream_open()).get("quiesced") is True and held_id in {h.get("hold") for h in d.get("holds") or []} and d,
+                    25.0,
+                )
+                p6_checks.append(
+                    CheckRecord(
+                        "ws8b_open_hold_reported_while_quiesced",
+                        hold_begin.status == 200 and bool(held_id) and hq_label.returncode == 0 and quiesced_doc is not None,
+                        f"begin={hold_begin.status} hold={held_id} label_rc={hq_label.returncode} open={quiesced_doc}",
+                    )
+                )
+                hr_label = vc.vkubectl("label", "namespace", f"stream-{kn_stream}", f"{cfg.label_prefix}/lifecycle=active", "--overwrite")
+                hold_resumed = _wait(lambda: _stream_open().get("quiesced") is False, 25.0)
+                held_after = _open_hold(hold_chain) if hold_chain else None
+                p6_checks.append(
+                    CheckRecord(
+                        "ws8b_open_hold_survives_resume",
+                        hr_label.returncode == 0 and bool(hold_resumed) and held_after is not None and str(held_after.get("hold")) == held_id,
+                        f"label_rc={hr_label.returncode} resumed={bool(hold_resumed)} hold_after={held_after} "
+                        f"revision_unchanged={(held_after or {}).get('revision') == (held or {}).get('revision')}",
+                    )
+                )
+                hold_answer_status = 0
+                if held_after is not None:
+                    hold_answer_status = kernel.request(
+                        "POST",
+                        "/v1/answer",
+                        body={
+                            "hold": held_id,
+                            "key": f"{held_id}/{REVIEWER_SUBJECT}",
+                            "digest": subject_answer_digest(REVIEWER_SUBJECT),
+                            "revision": str(held_after["revision"]),
+                            "choice": "verweigert",
+                        },
+                        bearer_token=reviewer_jwt,
+                    ).status
+                hold_run_ended = _wait(
+                    lambda: (d := _stream_open())
+                    and hold_chain not in (d.get("runs") or [])
+                    and held_id not in {h.get("hold") for h in d.get("holds") or []},
+                    15.0,
+                )
+                p6_checks.append(
+                    CheckRecord(
+                        "ws8b_hold_answered_after_resume_and_run_ends",
+                        hold_answer_status == 200 and bool(hold_run_ended),
+                        f"answer={hold_answer_status} run_ended={bool(hold_run_ended)}",
+                    )
+                )
+
                 p6_part1_ms = int((time.monotonic_ns() - t0) // 1_000_000)
 
                 # ------------------------------------------------------------------
@@ -2821,6 +3117,24 @@ class DualPlaneE2eRunner:
                         checks=tuple(p7_checks),
                     )
                 )
+
+                # Phase F: WS8a against a real Forgejo container (skipped without a container runtime).
+                assert vc.local_kubeconfig_path is not None
+                phases.append(
+                    self._run_real_forgejo_phase(
+                        tmp=tmp,
+                        suffix=suffix,
+                        pki=pki,
+                        ctrl_env=ctrl_env,
+                        kubeconfig=vc.local_kubeconfig_path,
+                        controller_bin=controller_bin,
+                        kernel_node_bin=kernel_node_bin,
+                        key_stand_in_bin=key_stand_in_bin,
+                        base_decl=base_decl,
+                        kn_stream=kn_stream,
+                        changed=head_c2,
+                    )
+                )
             except Exception as exc:  # noqa: BLE001
                 phases.append(
                     PhaseResult(
@@ -2874,11 +3188,13 @@ class DualPlaneE2eRunner:
                     )
                 )
 
-        ok_all = all(p.status == "PASS" for p in phases) and (teardown_diff is not None and teardown_diff.ok)
+        ok_all = all(p.status in ("PASS", "SKIPPED") for p in phases) and (teardown_diff is not None and teardown_diff.ok)
+        skipped = any(p.status == "SKIPPED" for p in phases)
         return TrackReport(
             track_id="kernel-integrated",
             title="Kernel-Integrated Workspace (native nexus_v2 SPIFFE mTLS)",
-            status="PASS" if ok_all else "FAIL",
+            # A skipped phase is its own result, never a pass.
+            status=("SKIPPED" if skipped else "PASS") if ok_all else "FAIL",
             elapsed_ms=int((time.monotonic_ns() - t_track) // 1_000_000),
             phases=tuple(phases),
             teardown=teardown_diff,

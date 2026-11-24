@@ -76,14 +76,15 @@
       "properties": {
         "events": {
           "type": "array",
-          "minItems": 3,
+          "minItems": 4,
           "uniqueItems": true,
           "items": {
             "type": "string",
             "enum": [
               "push",
               "pull_request",
-              "pull_request_base_update"
+              "pull_request_base_update",
+              "pull_request_review"
             ]
           },
           "allOf": [
@@ -100,6 +101,11 @@
             {
               "contains": {
                 "const": "pull_request_base_update"
+              }
+            },
+            {
+              "contains": {
+                "const": "pull_request_review"
               }
             }
           ]
@@ -332,7 +338,8 @@
           "enum": [
             "push",
             "pull_request",
-            "pull_request_base_update"
+            "pull_request_base_update",
+            "pull_request_review"
           ]
         },
         "deliveryId": {

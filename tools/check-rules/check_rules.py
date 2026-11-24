@@ -264,6 +264,8 @@ HELM_BLOCK_CLOSE_RE = re.compile(r"\*/\s*-?\}\}")
 HELM_BLOCK_FEATURE_RE = re.compile(r"^\s*Feature:\s*(.+?)\s*$")
 FEATURE_DESC_SPLIT_RE = re.compile(r"(?:\.\s+|\s+[-—]\s+|\s*\()")
 STATUS_EXCEPTION_RE = re.compile(r"^exception:[A-Za-z0-9._-]+$")
+# The whole content of a linked worktree's root `.git` file: one pointer line to the main repository.
+GIT_WORKTREE_POINTER_RE = re.compile(r"gitdir: [^\r\n]+\r?\n?")
 DRAFT_2020_12_URI = "https://json-schema.org/draft/2020-12/schema"
 
 SKIP_DIRS: frozenset[str] = frozenset(
@@ -3885,6 +3887,8 @@ def check_hygiene(root: Path) -> list[Finding]:
     for path in iter_files(root):
         text = read_text_if_utf8(path)
         if text is None:
+            continue
+        if path == root / ".git" and GIT_WORKTREE_POINTER_RE.fullmatch(text):
             continue
         p_rel = relpath(root, path)
         for line_no, line in enumerate(text.splitlines(), start=1):

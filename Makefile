@@ -117,11 +117,14 @@ E2E_NAMESPACE ?=
 E2E_REPORT_OUT ?=
 E2E_DRY_RUN ?=
 E2E_REQUIRE_PREFIX ?=
+# The full suite needs a container runtime for Phase F; set 0 for a visible skip instead.
+E2E_REQUIRE_CONTAINER_RUNTIME ?= 1
 export E2E_MODE
 export E2E_NAMESPACE
 export E2E_REPORT_OUT
 export E2E_DRY_RUN
 export E2E_REQUIRE_PREFIX
+export E2E_REQUIRE_CONTAINER_RUNTIME
 e2e-sandbox:
 	@set -eu; \
 	ns="$${E2E_NAMESPACE:-}"; \
@@ -163,6 +166,9 @@ e2e-sandbox:
 	fi; \
 	if [ "$${E2E_REQUIRE_PREFIX:-}" = "1" ] || [ "$${E2E_REQUIRE_PREFIX:-}" = "true" ]; then \
 		set -- "$$@" --require-e2e-namespace-prefix; \
+	fi; \
+	if [ "$${E2E_REQUIRE_CONTAINER_RUNTIME:-}" = "1" ] || [ "$${E2E_REQUIRE_CONTAINER_RUNTIME:-}" = "true" ]; then \
+		set -- "$$@" --require-container-runtime; \
 	fi; \
 	if [ "$${E2E_DRY_RUN:-}" = "1" ] || [ "$${E2E_DRY_RUN:-}" = "true" ]; then \
 		set -- "$$@" --dry-run; \
