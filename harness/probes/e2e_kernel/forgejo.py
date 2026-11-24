@@ -107,10 +107,11 @@ class RealForgejo:
         shutil.copyfile(self._key_path, tls_dir / "key.pem")
         for f in tls_dir.iterdir():
             f.chmod(0o644)
+        _run(["docker", "pull", "-q", self.image], timeout=600)
+        # Picked after the pull, which can take minutes, to keep the window for a port clash short.
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             self.port = int(s.getsockname()[1])
-        _run(["docker", "pull", "-q", self.image], timeout=600)
         settings = {
             "security__INSTALL_LOCK": "true",
             "database__DB_TYPE": "sqlite3",
@@ -148,9 +149,16 @@ class RealForgejo:
 
     def remove(self) -> bool:
         """Removes the container with its volumes and stops the GPG agent; True when the container is gone."""
-        subprocess.run(["docker", "rm", "-fv", self.name], capture_output=True, timeout=120, check=False)
+        # Neither step may keep the other from running; `docker ps` below reports the outcome.
+        try:
+            subprocess.run(["docker", "rm", "-fv", self.name], capture_output=True, timeout=120, check=False)
+        except subprocess.TimeoutExpired:
+            pass
         if self._gnupg_home.exists():
-            subprocess.run(["gpgconf", "--kill", "all"], env=self._gpg_env(), capture_output=True, timeout=30, check=False)
+            try:
+                subprocess.run(["gpgconf", "--kill", "all"], env=self._gpg_env(), capture_output=True, timeout=30, check=False)
+            except subprocess.TimeoutExpired:
+                pass
         res = subprocess.run(
             ["docker", "ps", "-aq", "--filter", f"name=^{self.name}$"], capture_output=True, text=True, timeout=30, check=False
         )

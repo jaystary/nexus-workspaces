@@ -9,6 +9,7 @@ import hashlib
 import http.client
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 from typing import Any
 import unittest
@@ -423,6 +424,26 @@ class TestE2eKernelOffline(unittest.TestCase):
             DualPlaneE2eReport.build(mode="dual", dry_run=False, namespace="e2e-x", elapsed_ms=0, tracks=[failed, skipped]).status,
             "FAIL",
         )
+
+    def test_forgejo_container_removed_on_interrupt_and_on_failing_teardown(self) -> None:
+        runner = DualPlaneE2eRunner(E2eConfig(namespace="e2e-dry", dry_run=True, require_container_runtime=True))
+        for start_error, stop_error, raised in (
+            (KeyboardInterrupt(), None, KeyboardInterrupt),
+            (RuntimeError("start failed"), subprocess.TimeoutExpired("kernel-node", 8), subprocess.TimeoutExpired),
+        ):
+            with self.subTest(raised=raised.__name__), tempfile.TemporaryDirectory() as tmp, mock.patch(
+                "harness.probes.e2e_kernel.runner.container_runtime_missing", return_value=""
+            ), mock.patch("harness.probes.e2e_kernel.runner.RealForgejo") as forge_cls, mock.patch(
+                "harness.probes.e2e_kernel.runner._stop_process", side_effect=stop_error
+            ):
+                forge_cls.return_value.start.side_effect = start_error
+                with self.assertRaises(raised):
+                    runner._run_real_forgejo_phase(
+                        tmp=Path(tmp), suffix="t", pki=mock.MagicMock(), ctrl_env={}, kubeconfig=Path(tmp),
+                        controller_bin=Path(tmp), kernel_node_bin=Path(tmp), key_stand_in_bin=Path(tmp),
+                        base_decl={}, kn_stream="kn", changed={},
+                    )
+                forge_cls.return_value.remove.assert_called_once()
 
     def test_mock_forgejo_pages_lists_like_forgejo(self) -> None:
         # Reference: Forgejo 17.0.1 run with `MAX_RESPONSE_ITEMS=2`, so pages are cut below `limit`.

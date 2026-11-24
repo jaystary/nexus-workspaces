@@ -1461,13 +1461,19 @@ class DualPlaneE2eRunner:
         except Exception as exc:  # noqa: BLE001
             checks.append(CheckRecord("ws8a_real_forgejo_step_ran", False, f"{type(exc).__name__}: {exc} | {forge.logs()[-300:]}"))
         finally:
-            ctrl_rc = _stop_process(ctrl)
-            if ctrl_stderr is not None:
-                ctrl_stderr.close()
-            if kernel is not None:
-                kernel.stop_all()
-            removed = forge.remove()
-            checks.append(CheckRecord("forgejo_container_removed", removed, f"container={forge.name} controller_rc={ctrl_rc}"))
+            # Each stop runs even when the one before raises or a signal interrupts it; the container goes last.
+            ctrl_rc: int | None = None
+            try:
+                ctrl_rc = _stop_process(ctrl)
+            finally:
+                try:
+                    if ctrl_stderr is not None:
+                        ctrl_stderr.close()
+                    if kernel is not None:
+                        kernel.stop_all()
+                finally:
+                    removed = forge.remove()
+                    checks.append(CheckRecord("forgejo_container_removed", removed, f"container={forge.name} controller_rc={ctrl_rc}"))
         passed = all(c.passed for c in checks)
         log = work / "controller.stderr"
         # The temporary directory goes with the run, so a failure keeps the controller's warnings here.
