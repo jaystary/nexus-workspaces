@@ -1,7 +1,9 @@
 {{- /* Feature: WS9 */ -}}
 {{- /* Upstream kubernetes-csi/csi-driver-host-path v1.19.0 deploy/kubernetes-1.35/hostpath (plugin, CSIDriver, */ -}}
 {{- /* sidecar RBAC), without csi-resizer, livenessprobe and snapshot-metadata, and without leader election: */ -}}
-{{- /* one replica on one node, so the sidecars need no Lease Roles. */ -}}
+{{- /* one replica on one node, so the sidecars need no Lease Roles. Only the plugin runs privileged (it mounts into */ -}}
+{{- /* kubelet's directories); upstream marks the sidecars privileged only for SELinux hosts, and here they talk to */ -}}
+{{- /* the plugin socket and the API server only, as the base's own registrar does (throwaway-host spire.yaml). */ -}}
 {{- $ns := .Values.namespace -}}
 {{- $sa := "csi-hostpathplugin" -}}
 apiVersion: storage.k8s.io/v1
@@ -185,7 +187,7 @@ spec:
                   apiVersion: v1
                   fieldPath: spec.nodeName
           securityContext:
-            privileged: true
+            {{- include "snapshots.sidecarSecurity" . | nindent 12 }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           volumeMounts:
@@ -199,7 +201,7 @@ spec:
             - "--v=2"
             - "--csi-address=/csi/csi.sock"
           securityContext:
-            privileged: true
+            {{- include "snapshots.sidecarSecurity" . | nindent 12 }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           volumeMounts:
@@ -212,7 +214,7 @@ spec:
             - "--csi-address=/csi/csi.sock"
             - "--feature-gates=Topology=true"
           securityContext:
-            privileged: true
+            {{- include "snapshots.sidecarSecurity" . | nindent 12 }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           volumeMounts:
@@ -224,7 +226,7 @@ spec:
             - "--v=2"
             - "--csi-address=/csi/csi.sock"
           securityContext:
-            privileged: true
+            {{- include "snapshots.sidecarSecurity" . | nindent 12 }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           volumeMounts:

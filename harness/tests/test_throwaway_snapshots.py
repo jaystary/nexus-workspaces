@@ -67,15 +67,38 @@ def audit_addon(docs: list[dict[str, Any]], namespace: str) -> list[str]:
     if len(sts) != 1 or sts[0]["spec"].get("replicas") != 1:
         v.append("PLUGIN: csi-hostpathplugin must be one StatefulSet with one replica")
     else:
-        names = [c["name"] for c in sts[0]["spec"]["template"]["spec"]["containers"]]
+        containers = sts[0]["spec"]["template"]["spec"]["containers"]
+        names = [c["name"] for c in containers]
         for need in ("hostpath", "node-driver-registrar", "csi-attacher", "csi-provisioner", "csi-snapshotter"):
             if need not in names:
                 v.append(f"PLUGIN: container {need} missing")
+        for c in containers:
+            sc = c.get("securityContext") or {}
+            if c["name"] == "hostpath":
+                continue  # The node plugin mounts into kubelet's directories and is the one privileged container.
+            if (
+                sc.get("privileged")
+                or sc.get("allowPrivilegeEscalation") is not False
+                or sc.get("readOnlyRootFilesystem") is not True
+                or (sc.get("capabilities") or {}).get("drop") != ["ALL"]
+            ):
+                v.append(f"PRIVILEGE: sidecar {c['name']} must run unprivileged, read-only, with all capabilities dropped")
     ctl = [d for d in by_kind.get("Deployment", []) if d["metadata"]["name"] == "snapshot-controller"]
     if len(ctl) != 1 or ctl[0]["spec"].get("replicas") != 1:
         v.append("CONTROLLER: snapshot-controller must be one Deployment with one replica")
 
     roles = {d["metadata"]["name"]: d for d in by_kind.get("ClusterRole", [])}
+    # Verbs each component uses (upstream v8.7.0 / v6.4.0 sources): the snapshot-controller never creates or deletes
+    # a VolumeSnapshot without group snapshots; the provisioner updates one only for its finalizer.
+    for suffix, resource, allowed in (
+        ("snapshot-controller", "volumesnapshots", {"get", "list", "watch", "update", "patch"}),
+        ("external-provisioner", "volumesnapshots", {"get", "list", "watch", "update"}),
+    ):
+        for name, role in roles.items():
+            if name.endswith(f"-{suffix}"):
+                for rule in role.get("rules", []):
+                    if resource in rule.get("resources", []) and set(rule.get("verbs", [])) - allowed:
+                        v.append(f"RBAC: {name} grants unused {sorted(set(rule['verbs']) - allowed)} on {resource}")
     for role in roles.values():
         for rule in role.get("rules", []):
             if "secrets" in rule.get("resources", []) or "*" in rule.get("verbs", []) or "*" in rule.get("resources", []):
@@ -138,6 +161,12 @@ class ThrowawaySnapshotsAddonTest(unittest.TestCase):
             "missing snapshotter": lambda ds: next(d for d in ds if d["kind"] == "StatefulSet")["spec"]["template"][
                 "spec"
             ]["containers"].pop(),
+            "privileged sidecar": lambda ds: next(d for d in ds if d["kind"] == "StatefulSet")["spec"]["template"]["spec"][
+                "containers"
+            ][2].__setitem__("securityContext", {"privileged": True}),
+            "controller deletes VolumeSnapshots": lambda ds: next(
+                d for d in ds if d["kind"] == "ClusterRole" and d["metadata"]["name"].endswith("-snapshot-controller")
+            )["rules"].append({"apiGroups": ["snapshot.storage.k8s.io"], "resources": ["volumesnapshots"], "verbs": ["delete"]}),
         }
         for label, fn in faults.items():
             with self.subTest(fault=label):

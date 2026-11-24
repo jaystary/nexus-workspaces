@@ -13,3 +13,11 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | 
 {{- end -}}
 {{- $ref -}}
 {{- end -}}
+
+{{- /* Sidecars that only talk to the plugin socket and the API server: unprivileged, nothing written to the image. */ -}}
+{{- define "snapshots.sidecarSecurity" -}}
+allowPrivilegeEscalation: false
+readOnlyRootFilesystem: true
+capabilities:
+  drop: ["ALL"]
+{{- end -}}
