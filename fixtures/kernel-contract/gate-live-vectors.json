@@ -1,6 +1,6 @@
 {
   "schema": "nexus-workspaces/gate-live-vectors/v1",
-  "note": "Sanitized real POST /v1/gate Ed25519 receipt and error-envelope wire vectors captured against compiled nexus_v2 kernel-node + key-stand-in (matching b1981243 receipt verification; pre-#140 caller-signed fact-block helpers retired). Zero private keys or bearer tokens are stored; all Ed25519 keys were ephemeral and destroyed on exit.",
+  "note": "Sanitized real POST /v1/gate Ed25519 receipt and error-envelope wire vectors captured against compiled nexus_v2 kernel-node + key-stand-in (matching 0a816560 receipt verification; pre-#140 caller-signed fact-block helpers retired). Zero private keys or bearer tokens are stored; all Ed25519 keys were ephemeral and destroyed on exit.",
   "keys_list": {
     "keys": [
       {
