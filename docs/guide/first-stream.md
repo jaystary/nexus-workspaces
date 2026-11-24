@@ -110,7 +110,7 @@ PF_PID=$!
 kubectl --kubeconfig vc-sandbox.kubeconfig get namespaces
 ```
 
-This administrator kubeconfig is for the test host only; people log in through the identity service (see `authentication.md`, which arrives with its own pull request). Now create a pod inside the virtual cluster:
+This administrator kubeconfig is for the test host only; people log in through the identity service (see [`authentication.md`](authentication.md)). Now create a pod inside the virtual cluster:
 
 ```sh
 kubectl --kubeconfig vc-sandbox.kubeconfig apply -f - <<'EOF'

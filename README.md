@@ -61,7 +61,7 @@ On a single-node test cluster you provide, `make throwaway-base-up` puts the sha
 | bring up a first Stream on a test host | [`first-stream.md`](docs/guide/first-stream.md) |
 | write or change a Stream's declaration | [`declare-a-stream.md`](docs/guide/declare-a-stream.md) |
 | describe an installation in `installation.yaml` | [`installation.md`](docs/guide/installation.md) |
-| log in to a Stream; how workloads authenticate | `docs/guide/authentication.md` (arrives with its own pull request) |
+| log in to a Stream; how workloads authenticate | [`authentication.md`](docs/guide/authentication.md) |
 | connect Streams to the kernel | [`with-the-kernel.md`](docs/guide/with-the-kernel.md) |
 | sleep, wake, snapshot, restore, upgrade, rotate keys, debug | [`operations.md`](docs/guide/operations.md) |
 | check that a host cluster is ready | [`docs/host-prerequisites.md`](docs/host-prerequisites.md) |
