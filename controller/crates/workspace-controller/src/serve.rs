@@ -1,26 +1,33 @@
 //! In-cluster controller runtime (`workspace-controller serve`).
 //!
-//! Feature: WS4a
+//! Feature: WS4a, WS5
 //!
 //! Coordinates structured JSON stderr logging, direct OpenTelemetry spans (with Mode C graceful
 //! degradation), `/healthz` and `/readyz` HTTP probes, namespace-scoped `Lease` leader election,
-//! and bounded `SIGTERM`/`SIGINT` graceful drain.
+//! leader-gated background reconcilers (delivery access), and bounded `SIGTERM`/`SIGINT` graceful
+//! drain.
 
 use core::future::Future;
+use std::env;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use k8s_openapi::jiff::Timestamp;
 use tokio::sync::{oneshot, watch};
+use tokio::task::JoinHandle;
 use workspace_model::LOCAL_OPERATIONAL_TASK_LABEL;
 use workspace_model::config::ControllerConfig;
-use workspace_model::error::ErrorClass;
+use workspace_model::error::{ErrorClass, ModelError};
 
+use crate::delivery::{DeliveryConfig, DeliveryError, spawn_kube_delivery_reconciler};
 use crate::error::ControllerError;
 use crate::leader::{KubeLeaseStore, LeaseElector, LeaseStepOutcome, LeaseStore};
 use crate::logging::{active_span_id, active_trace_id};
 use crate::probes::{ProbeServer, ProbeState};
 use crate::telemetry::TelemetryGuard;
+
+/// Factory spawning a leader-scoped background task cancelled when `stop_rx` signals `true`.
+pub type LeaderTaskSpawner = Box<dyn Fn(watch::Receiver<bool>) -> JoinHandle<()> + Send + Sync>;
 
 /// Backoff interval after a non-retryable RBAC/configuration rejection (`401`/`403`/`422`).
 const REJECTED_BACKOFF: Duration = Duration::from_secs(10);
@@ -100,6 +107,27 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
     let shutdown_fut = signal.wait();
     tokio::pin!(shutdown_fut);
 
+    let delivery_config =
+        DeliveryConfig::from_controller_config_and_env(&config, |key| env::var(key).ok()).map_err(
+            |err| {
+                tracing::error!(
+                    event = "delivery_config_invalid",
+                    error_code = err.code(),
+                    error_class = err.class().as_str(),
+                    detail = %err,
+                );
+                match err {
+                    DeliveryError::InvalidConfig { field, reason } => {
+                        ControllerError::Model(ModelError::ConfigInvalid { field, reason })
+                    }
+                    _ => ControllerError::Model(ModelError::ConfigInvalid {
+                        field: "delivery",
+                        reason: "invalid delivery reconciler configuration",
+                    }),
+                }
+            },
+        )?;
+
     let client = tokio::select! {
         biased;
         () = &mut shutdown_fut => {
@@ -116,8 +144,32 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
         })?,
     };
 
+    let leader_spawner: Option<LeaderTaskSpawner> = delivery_config.map(|delivery_cfg| {
+        let client_for_delivery = client.clone();
+        let spawner: LeaderTaskSpawner = Box::new(move |stop_rx| {
+            match spawn_kube_delivery_reconciler(
+                client_for_delivery.clone(),
+                delivery_cfg.clone(),
+                stop_rx,
+            ) {
+                Ok(handle) => handle,
+                Err(err) => {
+                    tracing::error!(
+                        event = "delivery_reconciler_spawn_failed",
+                        task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                        error_code = err.code(),
+                        error_class = err.class().as_str(),
+                        detail = %err,
+                    );
+                    tokio::spawn(async {})
+                }
+            }
+        });
+        spawner
+    });
+
     let store = KubeLeaseStore::new(client, config.namespace.as_str());
-    run_serve_with_store(config, store, shutdown_fut, None).await
+    run_serve_with_store_and_leader_task(config, store, shutdown_fut, None, leader_spawner).await
 }
 
 fn classify_kube_init_error(err: &kube::Error) -> &'static str {
@@ -140,6 +192,22 @@ pub async fn run_serve_with_store<S, F>(
     store: S,
     shutdown_signal: F,
     bound_addr_tx: Option<oneshot::Sender<SocketAddr>>,
+) -> Result<(), ControllerError>
+where
+    S: LeaseStore,
+    F: Future<Output = ()>,
+{
+    run_serve_with_store_and_leader_task(config, store, shutdown_signal, bound_addr_tx, None).await
+}
+
+/// Runs the controller runtime over an injected [`LeaseStore`], shutdown trigger, and optional
+/// leader-scoped background task spawner (such as the delivery access reconciler).
+pub async fn run_serve_with_store_and_leader_task<S, F>(
+    config: ControllerConfig,
+    store: S,
+    shutdown_signal: F,
+    bound_addr_tx: Option<oneshot::Sender<SocketAddr>>,
+    leader_spawner: Option<LeaderTaskSpawner>,
 ) -> Result<(), ControllerError>
 where
     S: LeaseStore,
@@ -176,6 +244,7 @@ where
     let mut is_leader = false;
     let mut may_still_hold_lease = false;
     let mut last_renewed_at: Option<Instant> = None;
+    let mut active_leader_task: Option<(watch::Sender<bool>, JoinHandle<()>)> = None;
 
     tracing::info!(
         event = "controller_started",
@@ -213,6 +282,7 @@ where
                 may_still_hold_lease = true;
                 last_renewed_at = Some(now_mono);
                 probe_state.set_ready(true, true);
+                ensure_leader_task_started(&mut active_leader_task, leader_spawner.as_ref());
                 telemetry.in_operation_span(
                     "leader_election.acquired",
                     Some(LOCAL_OPERATIONAL_TASK_LABEL),
@@ -236,6 +306,7 @@ where
                 may_still_hold_lease = true;
                 last_renewed_at = Some(now_mono);
                 probe_state.set_ready(true, true);
+                ensure_leader_task_started(&mut active_leader_task, leader_spawner.as_ref());
                 tracing::debug!(
                     event = "leader_renewed",
                     namespace = %config.namespace,
@@ -248,6 +319,7 @@ where
                     is_leader = false;
                     may_still_hold_lease = false;
                     last_renewed_at = None;
+                    stop_leader_task(&mut active_leader_task, Duration::from_secs(2)).await;
                     tracing::warn!(
                         event = "leader_lost",
                         namespace = %config.namespace,
@@ -271,6 +343,7 @@ where
                 if is_leader {
                     is_leader = false;
                     last_renewed_at = None;
+                    stop_leader_task(&mut active_leader_task, Duration::from_secs(2)).await;
                 }
                 probe_state.set_ready(true, false);
                 tracing::warn!(
@@ -286,6 +359,7 @@ where
                 if is_leader && (deadline_exceeded || err.class() == ErrorClass::Invalid) {
                     is_leader = false;
                     last_renewed_at = None;
+                    stop_leader_task(&mut active_leader_task, Duration::from_secs(2)).await;
                     tracing::warn!(
                         event = "leader_stepped_down",
                         reason = "renew_deadline_or_rejection",
@@ -329,15 +403,20 @@ where
     probe_state.set_ready(false, false);
 
     let grace_budget = Duration::from_secs(config.shutdown_grace_secs);
-    // Split the grace budget cleanly so lease release, probe drain, and OTel flush each get
-    // bounded time without starving one another even when `shutdown_grace_secs` is small.
+    // Split the grace budget cleanly across leader-task drain, lease release, probe drain, and
+    // OTel flush so no phase starves another even when `shutdown_grace_secs` is small.
+    let task_budget = (grace_budget / 4).clamp(Duration::from_millis(200), Duration::from_secs(3));
     let release_budget =
-        (grace_budget / 3).clamp(Duration::from_millis(250), Duration::from_secs(3));
-    let probe_budget = (grace_budget / 3).clamp(Duration::from_millis(250), Duration::from_secs(2));
+        (grace_budget / 4).clamp(Duration::from_millis(200), Duration::from_secs(3));
+    let probe_budget = (grace_budget / 4).clamp(Duration::from_millis(200), Duration::from_secs(2));
     let telemetry_budget =
-        (grace_budget / 3).clamp(Duration::from_millis(250), Duration::from_secs(2));
+        (grace_budget / 4).clamp(Duration::from_millis(200), Duration::from_secs(2));
 
     let drain_result = tokio::time::timeout(grace_budget, async {
+        // Drain leader-scoped reconcilers BEFORE releasing the Lease so the next leader cannot
+        // overlap with an in-flight write.
+        stop_leader_task(&mut active_leader_task, task_budget).await;
+
         if may_still_hold_lease {
             let release_result =
                 tokio::time::timeout(release_budget, elector.release(&store, Timestamp::now()))
@@ -380,6 +459,7 @@ where
     .await;
 
     if drain_result.is_err() {
+        stop_leader_task(&mut active_leader_task, Duration::from_millis(100)).await;
         tracing::warn!(
             event = "shutdown_grace_exceeded",
             error_code = "shutdown-grace-timeout",
@@ -389,4 +469,40 @@ where
     probe_state.set_alive(false);
     tracing::info!(event = "shutdown_complete");
     Ok(())
+}
+
+fn ensure_leader_task_started(
+    active: &mut Option<(watch::Sender<bool>, JoinHandle<()>)>,
+    spawner: Option<&LeaderTaskSpawner>,
+) {
+    if let Some((_, handle)) = active.as_ref() {
+        if !handle.is_finished() {
+            return;
+        }
+        // Reap unexpectedly terminated task so leadership renewal self-heals via respawn.
+        let _ = active.take();
+        tracing::warn!(
+            event = "leader_task_exited_unexpectedly",
+            task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+        );
+    }
+    if let Some(spawn_fn) = spawner {
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let handle = spawn_fn(stop_rx);
+        *active = Some((stop_tx, handle));
+    }
+}
+
+async fn stop_leader_task(
+    active: &mut Option<(watch::Sender<bool>, JoinHandle<()>)>,
+    budget: Duration,
+) {
+    let Some((stop_tx, mut handle)) = active.take() else {
+        return;
+    };
+    let _ = stop_tx.send(true);
+    if tokio::time::timeout(budget, &mut handle).await.is_err() {
+        handle.abort();
+        let _ = handle.await;
+    }
 }
