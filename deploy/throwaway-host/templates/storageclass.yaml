@@ -1,0 +1,13 @@
+{{- /* Feature: WS-INST-3 */ -}}
+{{- /* StorageClass local-path-retain satisfying installation.storage.controlPlaneClass (reclaimPolicy: Retain). */ -}}
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: {{ .Values.storage.retainClassName | quote }}
+  labels:
+    {{- include "throwaway.labels" . | nindent 4 }}
+    app.kubernetes.io/component: storage
+provisioner: {{ .Values.storage.provisioner | quote }}
+reclaimPolicy: Retain
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: false

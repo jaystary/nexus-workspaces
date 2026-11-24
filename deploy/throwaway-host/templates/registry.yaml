@@ -1,0 +1,122 @@
+{{- /* Feature: WS-INST-3 */ -}}
+{{- /* In-cluster OCI Distribution v2 registry (TLS-enabled, PVC-backed, first component up). */ -}}
+{{- $ns := .Values.namespaces.registry -}}
+{{- $img := include "throwaway.pinnedImage" (dict "name" "registry" "ref" .Values.images.registry) -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: oci-registry
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwaway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: oci-registry
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: oci-registry
+  ports:
+    - name: https
+      port: 5000
+      targetPort: 5000
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: oci-registry
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwaway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: oci-registry
+spec:
+  serviceName: oci-registry
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: oci-registry
+  template:
+    metadata:
+      labels:
+        {{- include "throwaway.labels" . | nindent 8 }}
+        app.kubernetes.io/name: oci-registry
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: registry
+          image: {{ $img | quote }}
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: https
+              containerPort: 5000
+              protocol: TCP
+          env:
+            - name: REGISTRY_HTTP_ADDR
+              value: "0.0.0.0:5000"
+            - name: REGISTRY_HTTP_TLS_CERTIFICATE
+              value: "/etc/registry-tls/tls.crt"
+            - name: REGISTRY_HTTP_TLS_KEY
+              value: "/etc/registry-tls/tls.key"
+            - name: REGISTRY_STORAGE_FILESYSTEM_ROOTDIRECTORY
+              value: "/var/lib/registry"
+            - name: REGISTRY_STORAGE_DELETE_ENABLED
+              value: "true"
+            - name: REGISTRY_HTTP_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: oci-registry-secret
+                  key: http-secret
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          readinessProbe:
+            httpGet:
+              path: /v2/
+              port: 5000
+              scheme: HTTPS
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /v2/
+              port: 5000
+              scheme: HTTPS
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            {{- toYaml .Values.registry.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/registry
+            - name: tls
+              mountPath: /etc/registry-tls
+              readOnly: true
+      volumes:
+        - name: tls
+          secret:
+            secretName: oci-registry-tls
+            defaultMode: 0440
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        storageClassName: {{ .Values.storage.retainClassName | quote }}
+        resources:
+          requests:
+            storage: {{ .Values.registry.storageSize | quote }}

@@ -1,0 +1,93 @@
+{
+  "feature": "WS-INST-3",
+  "crds": {
+    "spire-clusterspiffeids.yaml": {
+      "repository": "https://github.com/spiffe/spire-controller-manager",
+      "tag": "v0.8.1",
+      "releaseDate": "2026-10-31",
+      "license": "Apache-2.0",
+      "sourceUrl": "https://raw.githubusercontent.com/spiffe/spire-controller-manager/v0.8.1/config/crd/bases/spire.spiffe.io_clusterspiffeids.yaml",
+      "sha256": "sha256:f35a66a3b1dedb2793c465f03502df05035d4fb243a7d1313c5cf7dfbe3af2fd"
+    },
+    "spire-clusterstaticentries.yaml": {
+      "repository": "https://github.com/spiffe/spire-controller-manager",
+      "tag": "v0.8.1",
+      "releaseDate": "2026-10-31",
+      "license": "Apache-2.0",
+      "sourceUrl": "https://raw.githubusercontent.com/spiffe/spire-controller-manager/v0.8.1/config/crd/bases/spire.spiffe.io_clusterstaticentries.yaml",
+      "sha256": "sha256:d563d9e9442cdccf3cda23ff970e56431a32fe152a0f0783cd550b76fe05d2c2"
+    },
+    "spire-clusterfederatedtrustdomains.yaml": {
+      "repository": "https://github.com/spiffe/spire-controller-manager",
+      "tag": "v0.8.1",
+      "releaseDate": "2026-10-31",
+      "license": "Apache-2.0",
+      "sourceUrl": "https://raw.githubusercontent.com/spiffe/spire-controller-manager/v0.8.1/config/crd/bases/spire.spiffe.io_clusterfederatedtrustdomains.yaml",
+      "sha256": "sha256:27c8192cf0c23e138eb1105653fdcd59c85c2cc36e14bc7c9b51bc0b3763f9c6"
+    },
+    "spire-controllermanagerconfigs.yaml": {
+      "repository": "https://github.com/spiffe/spire-controller-manager",
+      "tag": "v0.8.1",
+      "releaseDate": "2026-10-31",
+      "license": "Apache-2.0",
+      "sourceUrl": "https://raw.githubusercontent.com/spiffe/spire-controller-manager/v0.8.1/config/crd/bases/spire.spiffe.io_controllermanagerconfigs.yaml",
+      "sha256": "sha256:4b825320e8d11fda04570bcbd4309e1c482b47fbc7236d114867654f14c339d8"
+    },
+    "argocd-application-crd.yaml": {
+      "repository": "https://github.com/argoproj/argo-cd",
+      "tag": "v3.6.1",
+      "releaseDate": "2026-11-04",
+      "license": "Apache-2.0",
+      "sourceUrl": "https://raw.githubusercontent.com/argoproj/argo-cd/94037c4d4e1af4bd0651d37a179fbd9e347e668c/manifests/crds/application-crd.yaml",
+      "sha256": "sha256:9fd0da3e7097ad6d1af614fabd5c960bc7ddb00d768c3ef485a2fda6e9460df8"
+    },
+    "argocd-applicationset-crd.yaml": {
+      "repository": "https://github.com/argoproj/argo-cd",
+      "tag": "v3.6.1",
+      "releaseDate": "2026-11-04",
+      "license": "Apache-2.0",
+      "sourceUrl": "https://raw.githubusercontent.com/argoproj/argo-cd/94037c4d4e1af4bd0651d37a179fbd9e347e668c/manifests/crds/applicationset-crd.yaml",
+      "sha256": "sha256:980128848a8d2152b946aec6a11cdd1174b38b04587f4fba94537c040fd84202"
+    },
+    "argocd-appproject-crd.yaml": {
+      "repository": "https://github.com/argoproj/argo-cd",
+      "tag": "v3.6.1",
+      "releaseDate": "2026-11-04",
+      "license": "Apache-2.0",
+      "sourceUrl": "https://raw.githubusercontent.com/argoproj/argo-cd/94037c4d4e1af4bd0651d37a179fbd9e347e668c/manifests/crds/appproject-crd.yaml",
+      "sha256": "sha256:084150a2feccd188a1dee09cd8a3a259dfacecdfb7e10037df78900f60816482"
+    },
+    "gateway-api-gatewayclasses.yaml": {
+      "repository": "https://github.com/kubernetes-sigs/gateway-api",
+      "tag": "v1.7.0",
+      "releaseDate": "2026-10-29",
+      "license": "Apache-2.0",
+      "sourceUrl": "https://raw.githubusercontent.com/kubernetes-sigs/gateway-api/v1.7.0/config/crd/experimental/gateway.networking.k8s.io_gatewayclasses.yaml",
+      "sha256": "sha256:737e87672b5da7836c4f04192d2694bfbc1e25cafe032184bf3eeb7a8a11a9cb"
+    },
+    "gateway-api-gateways.yaml": {
+      "repository": "https://github.com/kubernetes-sigs/gateway-api",
+      "tag": "v1.7.0",
+      "releaseDate": "2026-10-29",
+      "license": "Apache-2.0",
+      "sourceUrl": "https://raw.githubusercontent.com/kubernetes-sigs/gateway-api/v1.7.0/config/crd/experimental/gateway.networking.k8s.io_gateways.yaml",
+      "sha256": "sha256:51dce7345369a3d107a6d3fa5294b35a1a1c289bec2570b2012331e5533c1b55"
+    },
+    "gateway-api-tlsroutes.yaml": {
+      "repository": "https://github.com/kubernetes-sigs/gateway-api",
+      "tag": "v1.7.0",
+      "releaseDate": "2026-10-29",
+      "license": "Apache-2.0",
+      "sourceUrl": "https://raw.githubusercontent.com/kubernetes-sigs/gateway-api/v1.7.0/config/crd/experimental/gateway.networking.k8s.io_tlsroutes.yaml",
+      "sha256": "sha256:fe876251d44b5272172f84cb8870fee788c37e3038a23e8e7e7b0fbf972a82ea"
+    },
+    "prometheus-operator-prometheusrules.yaml": {
+      "repository": "https://github.com/prometheus-operator/prometheus-operator",
+      "tag": "v0.95.2",
+      "releaseDate": "2026-11-12",
+      "license": "Apache-2.0",
+      "sourceUrl": "https://raw.githubusercontent.com/prometheus-operator/prometheus-operator/v0.95.2/example/prometheus-operator-crd/monitoring.coreos.com_prometheusrules.yaml",
+      "sha256": "sha256:76c6ed5e3e4fb1fd500506e21d33c6753e912e4380aef8f29960702d59ec81eb"
+    }
+  }
+}

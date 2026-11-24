@@ -1,0 +1,179 @@
+# Feature: WS-INST-3
+# Universal, digest-pinned defaults for a single-node throwaway host (10 vCPU / 24 GiB RAM / 100 GiB disk).
+# Zero hardcoded installation/Factory/Stream names, host IPs, or secrets (all TLS certs and DB/admin
+# credentials are generated ephemerally at apply time by deploy/throwaway-host/scripts/up.sh).
+
+clusterName: throwaway-base
+trustDomain: throwaway.example.invalid
+
+storage:
+  retainClassName: local-path-retain
+  provisioner: rancher.io/local-path
+
+namespaces:
+  registry: registry-sys
+  db: db-sys
+  spire: spire-sys
+  git: git-sys
+  identity: id-sys
+  delivery: argocd-sys
+  observability: obs-sys
+
+# Every image MUST include an immutable @sha256:<64-hex> digest recorded in deps.txt.
+images:
+  registry: "docker.io/library/registry:3.1.2@sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c"
+  postgres: "docker.io/library/postgres:17.11-alpine3.24@sha256:e5d2edd28b1f8d40a0a6c0c9cdc545b19b56a0d5d88f94bc11a97d970d4700d0"
+  spireServer: "ghcr.io/spiffe/spire-server:1.16.0@sha256:ff546f4c62dafc479a0cd79eae9a7b6df2975754d75efd31706098e0d7548837"
+  spireAgent: "ghcr.io/spiffe/spire-agent:1.16.0@sha256:ab3a8ce70435374cc5d84c81eabf0278dc046ddbc0a736d59694ba9e5975b1b6"
+  spiffeCsiDriver: "ghcr.io/spiffe/spiffe-csi-driver:0.3.0@sha256:53bfb07bdde667f7f20f0d46cadca17043064c48d7603902fd090f03f38a40a1"
+  spireControllerManager: "ghcr.io/spiffe/spire-controller-manager:0.8.1@sha256:4d2e7d0f46535190a0fb6b276db44b8b3fd9376b9f42e58c643ba407a3e5e15e"
+  csiNodeDriverRegistrar: "registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.18.0@sha256:b7fefd08651f00ac4df1a196ed4c621c2451fbb899297fe9fad9e36c667af0c0"
+  forgejo: "codeberg.org/forgejo/forgejo:17.0.1-rootless@sha256:5ef02fbcf22beef56b8c844952ffad58cfe177b6f98e46e6abb5df90b88dc8d3"
+  keycloak: "quay.io/keycloak/keycloak:26.8.2@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3"
+  argocd: "quay.io/argoproj/argocd:v3.6.1@sha256:296e3d74f449b2ce45265613fcb68c18ed7366488360c8ea32f5f2a93d2e5c54"
+  valkey: "docker.io/valkey/valkey:8.1.11-alpine@sha256:2602ace2be6569bc2bbb06f873776516ab9089821525be34f4305c67eb9db02a"
+  prometheus: "docker.io/prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06"
+  kubeStateMetrics: "registry.k8s.io/kube-state-metrics/kube-state-metrics:v2.20.0@sha256:42cfe3723a5f058171c627537fb57a3ea0f26e4380fa18555a95cb1a1b4cfc5b"
+
+registry:
+  storageSize: 5Gi
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 250m
+      memory: 256Mi
+
+postgres:
+  storageSize: 5Gi
+  maxConnections: 150
+  sharedBuffers: 128MB
+  resources:
+    requests:
+      cpu: 150m
+      memory: 256Mi
+    limits:
+      cpu: 1000m
+      memory: 768Mi
+
+spire:
+  storageSize: 1Gi
+  bundleConfigMap: spire-bundle
+  kubeletRootDir: /var/lib/kubelet
+  agentSocketHostPath: /run/spire/agent-sockets
+  serverResources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      cpu: 300m
+      memory: 320Mi
+  controllerManagerResources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 200m
+      memory: 192Mi
+  agentResources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 250m
+      memory: 256Mi
+  csiResources:
+    requests:
+      cpu: 20m
+      memory: 32Mi
+    limits:
+      cpu: 100m
+      memory: 96Mi
+  registrarResources:
+    requests:
+      cpu: 10m
+      memory: 16Mi
+    limits:
+      cpu: 100m
+      memory: 64Mi
+
+forgejo:
+  storageSize: 2Gi
+  webhookAllowedHosts: "*.svc,*.svc.cluster.local,private"
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 768Mi
+
+keycloak:
+  javaOpts: "-Xms256m -Xmx768m -XX:MaxMetaspaceSize=256m"
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: 1000m
+      memory: 1024Mi
+
+argocd:
+  valkeyResources:
+    requests:
+      cpu: 25m
+      memory: 64Mi
+    limits:
+      cpu: 200m
+      memory: 192Mi
+  repoServerResources:
+    requests:
+      cpu: 75m
+      memory: 128Mi
+    limits:
+      cpu: 350m
+      memory: 384Mi
+  controllerResources:
+    requests:
+      cpu: 100m
+      memory: 192Mi
+    limits:
+      cpu: 450m
+      memory: 512Mi
+  applicationsetResources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 200m
+      memory: 256Mi
+  serverResources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 200m
+      memory: 256Mi
+
+prometheus:
+  storageSize: 2Gi
+  retentionTime: 6h
+  retentionSize: 512MB
+  scrapeInterval: 30s
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 640Mi
+
+kubeStateMetrics:
+  resources:
+    requests:
+      cpu: 20m
+      memory: 32Mi
+    limits:
+      cpu: 150m
+      memory: 128Mi

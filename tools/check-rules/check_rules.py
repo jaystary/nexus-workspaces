@@ -34,7 +34,7 @@ REQUIRED_CLIPPY_DENY: tuple[str, ...] = (
 )
 
 VALID_DEP_KINDS: frozenset[str] = frozenset(
-    {"toolchain", "tool", "host-pkg", "action", "crate", "chart", "image"}
+    {"toolchain", "tool", "host-pkg", "host-service", "action", "crate", "chart", "image"}
 )
 
 # Rejects copyleft, source-available (SSPL, BUSL, non-SPDX BSL-1.1, Elastic), and proprietary
@@ -43,13 +43,17 @@ FORBIDDEN_LICENSE_RE = re.compile(
     r"(?<![A-Za-z0-9])(?:A?GPL|LGPL|SSPL|BSL-1\.1|BUSL|ELASTIC|MPL|CDDL|EPL|PROPRIETARY|COMMERCIAL|SOURCE-AVAILABLE)(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
-# Build-host OS utilities (`host-pkg` + `exception:build-host`) are never bundled into product artifacts,
-# so OS GNU/GPL build tools are permitted while still forbidding proprietary and source-available licences.
+# Build-host OS utilities (`host-pkg` + `exception:build-host`) and isolated external host services
+# deployed strictly outside product artifacts (`host-service` + `exception:host-service`, e.g. Forgejo
+# under throwaway-host base composition) are never linked or bundled into product artifacts, so
+# OSI-approved copyleft licences are permitted while still forbidding proprietary, commercial,
+# licence-gated, and source-available licences.
 FORBIDDEN_HOST_PKG_LICENSE_RE = re.compile(
     r"(?<![A-Za-z0-9])(?:SSPL|BSL-1\.1|BUSL|ELASTIC|PROPRIETARY|COMMERCIAL|SOURCE-AVAILABLE)(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
 HOST_PKG_REQUIRED_STATUS = "exception:build-host"
+HOST_SERVICE_REQUIRED_STATUS = "exception:host-service"
 
 # Legacy platform names prohibited outside fixtures/tests in addition to every fixtures/*/names.txt entry.
 W7_LEGACY_FORBIDDEN_NAMES: tuple[str, ...] = (
@@ -874,6 +878,42 @@ def parse_deps_ledger(
                         "DEP_NOT_PINNED",
                         loc,
                         f"host-pkg `{name}` pin `{pin}` must be an exact Debian package version",
+                    )
+                )
+            if host_pkg_license_is_forbidden(license_str):
+                findings.append(
+                    Finding(
+                        "DEPS_FORBIDDEN_LICENSE",
+                        loc,
+                        f"forbidden licence `{license_str}` for `{name}`",
+                    )
+                )
+        elif kind == "host-service":
+            if status != HOST_SERVICE_REQUIRED_STATUS:
+                findings.append(
+                    Finding(
+                        "DEPS_STATUS",
+                        loc,
+                        f"host-service `{name}` status `{status}` must be `{HOST_SERVICE_REQUIRED_STATUS}`",
+                    )
+                )
+            if stars < 1000:
+                findings.append(
+                    Finding(
+                        "DEPS_LOW_STARS",
+                        loc,
+                        f"host-service `{name}` has {stars} stars (< 1000)",
+                    )
+                )
+            if (
+                not re.fullmatch(r"[^@\s]+@sha256:[0-9a-f]{64}", pin)
+                or pin.endswith("@sha256:" + ("0" * 64))
+            ):
+                findings.append(
+                    Finding(
+                        "DEP_NOT_PINNED",
+                        loc,
+                        f"host-service `{name}` pin `{pin}` must be `<tag>@sha256:<non-zero-64-hex>`",
                     )
                 )
             if host_pkg_license_is_forbidden(license_str):

@@ -1,5 +1,5 @@
-# Feature: WS0b, WS-INST-1. Offline verification entry points for local work and CI.
-.PHONY: pre-ci check-rules check-tests check-helm check-rust deny deny-install helm-install verify-kernel-live e2e-sandbox kani-proofs controller-image
+# Feature: WS0b, WS-INST-1, WS-INST-3. Offline verification entry points for local work and CI.
+.PHONY: pre-ci check-rules check-tests check-helm check-rust deny deny-install helm-install verify-kernel-live e2e-sandbox kani-proofs controller-image throwaway-base-up throwaway-base-down
 
 export DENY_VERSION = 0.20.2
 DENY_SHA256_X86_64 = 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
@@ -255,3 +255,19 @@ controller-image:
 		-f controller/Containerfile \
 		controller; \
 	printf 'built %s (SOURCE_DATE_EPOCH=%s)\n' "$(CONTROLLER_IMAGE_OUT)" "$$epoch"
+
+# Feature: WS-INST-3. Declarative single-node throwaway-host base composition bring-up and teardown
+# (strictly outside offline `make pre-ci`; targets the cluster configured by KUBECONFIG).
+THROWAWAY_RELEASE_NAME ?= throwaway-base
+THROWAWAY_VALUES_FILE ?=
+THROWAWAY_WAIT_TIMEOUT ?= 300s
+THROWAWAY_DELETE_CRDS ?= 0
+export THROWAWAY_RELEASE_NAME
+export THROWAWAY_VALUES_FILE
+export THROWAWAY_WAIT_TIMEOUT
+export THROWAWAY_DELETE_CRDS
+throwaway-base-up:
+	bash deploy/throwaway-host/scripts/up.sh
+
+throwaway-base-down:
+	bash deploy/throwaway-host/scripts/down.sh

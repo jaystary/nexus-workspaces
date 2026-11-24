@@ -1,0 +1,721 @@
+{{- /* Feature: WS-INST-3 */ -}}
+{{- /* SPIRE stack: SPIRE Server + Controller Manager (ClusterSPIFFEID), SPIRE Agent, and csi.spiffe.io CSI driver. */ -}}
+{{- $ns := .Values.namespaces.spire -}}
+{{- $td := required "trustDomain is required" .Values.trustDomain -}}
+{{- $cluster := required "clusterName is required" .Values.clusterName -}}
+{{- $bundleCm := .Values.spire.bundleConfigMap -}}
+{{- $serverImg := include "throwaway.pinnedImage" (dict "name" "spireServer" "ref" .Values.images.spireServer) -}}
+{{- $agentImg := include "throwaway.pinnedImage" (dict "name" "spireAgent" "ref" .Values.images.spireAgent) -}}
+{{- $cmImg := include "throwaway.pinnedImage" (dict "name" "spireControllerManager" "ref" .Values.images.spireControllerManager) -}}
+{{- $csiImg := include "throwaway.pinnedImage" (dict "name" "spiffeCsiDriver" "ref" .Values.images.spiffeCsiDriver) -}}
+{{- $regImg := include "throwaway.pinnedImage" (dict "name" "csiNodeDriverRegistrar" "ref" .Values.images.csiNodeDriverRegistrar) -}}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: spire-server
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwaway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: spire-server
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: throwaway-spire-server
+  labels:
+    {{- include "throwaway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: spire-server
+rules:
+  # k8s_psat node attestation
+  - apiGroups: ["authentication.k8s.io"]
+    resources: ["tokenreviews"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["nodes", "pods", "namespaces", "endpoints"]
+    verbs: ["get", "list", "watch"]
+  # SPIRE Controller Manager CRD reconciliation & name-scoped validating webhook cert injection
+  - apiGroups: ["admissionregistration.k8s.io"]
+    resources: ["validatingwebhookconfigurations"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["admissionregistration.k8s.io"]
+    resources: ["validatingwebhookconfigurations"]
+    resourceNames: ["spire-controller-manager-webhook"]
+    verbs: ["patch", "update"]
+  - apiGroups: ["spire.spiffe.io"]
+    resources:
+      - clusterspiffeids
+      - clusterstaticentries
+      - clusterfederatedtrustdomains
+    verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+  - apiGroups: ["spire.spiffe.io"]
+    resources:
+      - clusterspiffeids/finalizers
+      - clusterstaticentries/finalizers
+      - clusterfederatedtrustdomains/finalizers
+    verbs: ["update"]
+  - apiGroups: ["spire.spiffe.io"]
+    resources:
+      - clusterspiffeids/status
+      - clusterstaticentries/status
+      - clusterfederatedtrustdomains/status
+    verbs: ["get", "patch", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: throwaway-spire-server
+  labels:
+    {{- include "throwaway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: spire-server
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: throwaway-spire-server
+subjects:
+  - kind: ServiceAccount
+    name: spire-server
+    namespace: {{ $ns | quote }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: spire-server-bundle
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwaway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: spire-server
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: [{{ $bundleCm | quote }}]
+    verbs: ["get", "patch", "update"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: spire-server-bundle
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwaway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: spire-server
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: spire-server-bundle
+subjects:
+  - kind: ServiceAccount
+    name: spire-server
+    namespace: {{ $ns | quote }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: spire-server
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwaway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: spire-server
+data:
+  server.conf: |
+    server {
+      bind_address = "0.0.0.0"
+      bind_port = "8081"
+      socket_path = "/run/spire/sockets/api.sock"
+      trust_domain = {{ $td | quote }}
+      data_dir = "/run/spire/data"
+      log_level = "INFO"
+      ca_ttl = "24h"
+      default_x509_svid_ttl = "1h"
+      ca_subject = {
+        country = ["DE"],
+        organization = ["Throwaway Base"],
+        common_name = {{ $td | quote }},
+      }
+    }
+
+    plugins {
+      DataStore "sql" {
+        plugin_data {
+          database_type = "sqlite3"
+          connection_string = "/run/spire/data/datastore.sqlite3"
+        }
+      }
+
+      NodeAttestor "k8s_psat" {
+        plugin_data {
+          clusters = {
+            {{ $cluster | quote }} = {
+              service_account_allow_list = [{{ printf "%s:spire-agent" $ns | quote }}]
+            }
+          }
+        }
+      }
+
+      KeyManager "disk" {
+        plugin_data {
+          keys_path = "/run/spire/data/keys.json"
+        }
+      }
+
+      BundlePublisher "k8s_configmap" {
+        plugin_data {
+          clusters = {
+            {{ $cluster | quote }} = {
+              namespace = {{ $ns | quote }}
+              configmap_name = {{ $bundleCm | quote }}
+              configmap_key = "bundle.crt"
+              format = "pem"
+            }
+          }
+        }
+      }
+    }
+
+    health_checks {
+      listener_enabled = true
+      bind_address = "0.0.0.0"
+      bind_port = "8080"
+      live_path = "/live"
+      ready_path = "/ready"
+    }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: spire-controller-manager
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwaway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: spire-controller-manager
+data:
+  controller-manager-config.yaml: |
+    apiVersion: spire.spiffe.io/v1alpha1
+    kind: ControllerManagerConfig
+    metadata:
+      name: spire-controller-manager-config
+    metrics:
+      bindAddress: 127.0.0.1:8082
+    health:
+      healthProbeBindAddress: 0.0.0.0:8083
+    leaderElection:
+      leaderElect: false
+    clusterName: {{ $cluster | quote }}
+    trustDomain: {{ $td | quote }}
+    spireServerSocketPath: /run/spire/sockets/api.sock
+    validatingWebhookConfigurationName: spire-controller-manager-webhook
+    watchClassless: true
+    ignoreNamespaces:
+      - kube-system
+      - kube-public
+      - {{ $ns | quote }}
+    reconcile:
+      clusterSPIFFEIDs: true
+      clusterStaticEntries: true
+      clusterFederatedTrustDomains: false
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: spire-controller-manager-webhook
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwaway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: spire-controller-manager
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: spire-server
+  ports:
+    - name: webhook
+      port: 443
+      targetPort: 9443
+      protocol: TCP
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: spire-controller-manager-webhook
+  labels:
+    {{- include "throwaway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: spire-controller-manager
+webhooks:
+  - name: vclusterspiffeid.kb.io
+    admissionReviewVersions: ["v1"]
+    sideEffects: None
+    failurePolicy: Fail
+    clientConfig:
+      service:
+        name: spire-controller-manager-webhook
+        namespace: {{ $ns | quote }}
+        path: /validate-spire-spiffe-io-v1alpha1-clusterspiffeid
+    rules:
+      - apiGroups: ["spire.spiffe.io"]
+        apiVersions: ["v1alpha1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["clusterspiffeids"]
+  - name: vclusterfederatedtrustdomain.kb.io
+    admissionReviewVersions: ["v1"]
+    sideEffects: None
+    failurePolicy: Fail
+    clientConfig:
+      service:
+        name: spire-controller-manager-webhook
+        namespace: {{ $ns | quote }}
+        path: /validate-spire-spiffe-io-v1alpha1-clusterfederatedtrustdomain
+    rules:
+      - apiGroups: ["spire.spiffe.io"]
+        apiVersions: ["v1alpha1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["clusterfederatedtrustdomains"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: spire-server
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwaway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: spire-server
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: spire-server
+  ports:
+    - name: grpc
+      port: 8081
+      targetPort: 8081
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: spire-server
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwaway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: spire-server
+spec:
+  serviceName: spire-server
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: spire-server
+  template:
+    metadata:
+      annotations:
+        checksum/config: {{ printf "%s:%s:%s" $td $cluster $bundleCm | sha256sum | quote }}
+      labels:
+        {{- include "throwaway.labels" . | nindent 8 }}
+        app.kubernetes.io/name: spire-server
+    spec:
+      serviceAccountName: spire-server
+      shareProcessNamespace: true
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: spire-server
+          image: {{ $serverImg | quote }}
+          imagePullPolicy: IfNotPresent
+          args:
+            - -config
+            - /run/spire/config/server.conf
+          ports:
+            - name: grpc
+              containerPort: 8081
+              protocol: TCP
+            - name: healthz
+              containerPort: 8080
+              protocol: TCP
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          livenessProbe:
+            httpGet:
+              path: /live
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          resources:
+            {{- toYaml .Values.spire.serverResources | nindent 12 }}
+          volumeMounts:
+            - name: spire-config
+              mountPath: /run/spire/config
+              readOnly: true
+            - name: spire-data
+              mountPath: /run/spire/data
+            - name: spire-server-socket
+              mountPath: /run/spire/sockets
+        - name: spire-controller-manager
+          image: {{ $cmImg | quote }}
+          imagePullPolicy: IfNotPresent
+          args:
+            - --config=/etc/spire-cm/controller-manager-config.yaml
+          ports:
+            - name: cm-healthz
+              containerPort: 8083
+              protocol: TCP
+            - name: webhook
+              containerPort: 9443
+              protocol: TCP
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8083
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8083
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          resources:
+            {{- toYaml .Values.spire.controllerManagerResources | nindent 12 }}
+          volumeMounts:
+            - name: spire-cm-config
+              mountPath: /etc/spire-cm
+              readOnly: true
+            - name: spire-server-socket
+              mountPath: /run/spire/sockets
+            - name: spire-cm-tmp
+              mountPath: /tmp
+      volumes:
+        - name: spire-config
+          configMap:
+            name: spire-server
+        - name: spire-cm-config
+          configMap:
+            name: spire-controller-manager
+        - name: spire-server-socket
+          emptyDir: {}
+        - name: spire-cm-tmp
+          emptyDir: {}
+  volumeClaimTemplates:
+    - metadata:
+        name: spire-data
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        storageClassName: {{ .Values.storage.retainClassName | quote }}
+        resources:
+          requests:
+            storage: {{ .Values.spire.storageSize | quote }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: spire-agent
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwaway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: spire-agent
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: throwaway-spire-agent
+  labels:
+    {{- include "throwaway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: spire-agent
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "nodes", "nodes/proxy"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: throwaway-spire-agent
+  labels:
+    {{- include "throwaway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: spire-agent
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: throwaway-spire-agent
+subjects:
+  - kind: ServiceAccount
+    name: spire-agent
+    namespace: {{ $ns | quote }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: spire-agent
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwaway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: spire-agent
+data:
+  agent.conf: |
+    agent {
+      data_dir = "/run/spire/data"
+      log_level = "INFO"
+      server_address = {{ printf "spire-server.%s.svc.cluster.local" $ns | quote }}
+      server_port = "8081"
+      socket_path = "/run/spire/sockets/spire-agent.sock"
+      trust_bundle_path = "/run/spire/bundle/bundle.crt"
+      trust_domain = {{ $td | quote }}
+      rebootstrap_mode = "never"
+    }
+
+    plugins {
+      NodeAttestor "k8s_psat" {
+        plugin_data {
+          cluster = {{ $cluster | quote }}
+        }
+      }
+
+      KeyManager "memory" {
+        plugin_data {}
+      }
+
+      WorkloadAttestor "k8s" {
+        plugin_data {
+          # shortcut: skip kubelet TLS verification on single-node throwaway k3s (self-signed kubelet cert);
+          # replace with kubelet CA verification when deploying SPIRE via factory-iac on production clusters.
+          skip_kubelet_verification = true
+        }
+      }
+    }
+
+    health_checks {
+      listener_enabled = true
+      bind_address = "127.0.0.1"
+      bind_port = "9988"
+      live_path = "/live"
+      ready_path = "/ready"
+    }
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: spire-agent
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwaway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: spire-agent
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: spire-agent
+  template:
+    metadata:
+      labels:
+        {{- include "throwaway.labels" . | nindent 8 }}
+        app.kubernetes.io/name: spire-agent
+    spec:
+      serviceAccountName: spire-agent
+      hostPID: true
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      containers:
+        - name: spire-agent
+          image: {{ $agentImg | quote }}
+          imagePullPolicy: IfNotPresent
+          args:
+            - -config
+            - /run/spire/config/agent.conf
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            seccompProfile:
+              type: RuntimeDefault
+          livenessProbe:
+            httpGet:
+              host: 127.0.0.1
+              path: /live
+              port: 9988
+            initialDelaySeconds: 15
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              host: 127.0.0.1
+              path: /ready
+              port: 9988
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          resources:
+            {{- toYaml .Values.spire.agentResources | nindent 12 }}
+          volumeMounts:
+            - name: spire-config
+              mountPath: /run/spire/config
+              readOnly: true
+            - name: spire-bundle
+              mountPath: /run/spire/bundle
+              readOnly: true
+            - name: spire-token
+              mountPath: /var/run/secrets/tokens
+              readOnly: true
+            - name: spire-agent-socket-dir
+              mountPath: /run/spire/sockets
+            - name: spire-agent-data
+              mountPath: /run/spire/data
+      volumes:
+        - name: spire-config
+          configMap:
+            name: spire-agent
+        - name: spire-bundle
+          configMap:
+            name: {{ $bundleCm | quote }}
+        - name: spire-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: spire-agent
+                  expirationSeconds: 7200
+                  audience: spire-server
+        - name: spire-agent-socket-dir
+          hostPath:
+            path: {{ .Values.spire.agentSocketHostPath | quote }}
+            type: DirectoryOrCreate
+        - name: spire-agent-data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: spiffe-csi-driver
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwaway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: spiffe-csi-driver
+---
+apiVersion: storage.k8s.io/v1
+kind: CSIDriver
+metadata:
+  name: csi.spiffe.io
+  labels:
+    {{- include "throwaway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: spiffe-csi-driver
+spec:
+  attachRequired: false
+  podInfoOnMount: true
+  fsGroupPolicy: None
+  volumeLifecycleModes:
+    - Ephemeral
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: spiffe-csi-driver
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwaway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: spiffe-csi-driver
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: spiffe-csi-driver
+  template:
+    metadata:
+      labels:
+        {{- include "throwaway.labels" . | nindent 8 }}
+        app.kubernetes.io/name: spiffe-csi-driver
+    spec:
+      serviceAccountName: spiffe-csi-driver
+      containers:
+        - name: spiffe-csi-driver
+          image: {{ $csiImg | quote }}
+          imagePullPolicy: IfNotPresent
+          args:
+            - -workload-api-socket-dir
+            - /spire-agent-socket
+            - -csi-socket-path
+            - /spiffe-csi/csi.sock
+          env:
+            - name: MY_NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          securityContext:
+            readOnlyRootFilesystem: true
+            privileged: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            {{- toYaml .Values.spire.csiResources | nindent 12 }}
+          volumeMounts:
+            - name: spire-agent-socket-dir
+              mountPath: /spire-agent-socket
+              readOnly: true
+            - name: spiffe-csi-socket-dir
+              mountPath: /spiffe-csi
+            - name: mountpoint-dir
+              mountPath: {{ printf "%s/pods" (trimSuffix "/" .Values.spire.kubeletRootDir) | quote }}
+              mountPropagation: Bidirectional
+        - name: node-driver-registrar
+          image: {{ $regImg | quote }}
+          imagePullPolicy: IfNotPresent
+          args:
+            - -csi-address
+            - /spiffe-csi/csi.sock
+            - -kubelet-registration-path
+            - {{ printf "%s/plugins/csi.spiffe.io/csi.sock" (trimSuffix "/" .Values.spire.kubeletRootDir) | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            {{- toYaml .Values.spire.registrarResources | nindent 12 }}
+          volumeMounts:
+            - name: spiffe-csi-socket-dir
+              mountPath: /spiffe-csi
+            - name: kubelet-plugin-registration-dir
+              mountPath: /registration
+      volumes:
+        - name: spire-agent-socket-dir
+          hostPath:
+            path: {{ .Values.spire.agentSocketHostPath | quote }}
+            type: DirectoryOrCreate
+        - name: spiffe-csi-socket-dir
+          hostPath:
+            path: {{ printf "%s/plugins/csi.spiffe.io" (trimSuffix "/" .Values.spire.kubeletRootDir) | quote }}
+            type: DirectoryOrCreate
+        - name: mountpoint-dir
+          hostPath:
+            path: {{ printf "%s/pods" (trimSuffix "/" .Values.spire.kubeletRootDir) | quote }}
+            type: Directory
+        - name: kubelet-plugin-registration-dir
+          hostPath:
+            path: {{ printf "%s/plugins_registry" (trimSuffix "/" .Values.spire.kubeletRootDir) | quote }}
+            type: Directory

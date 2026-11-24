@@ -1,0 +1,11 @@
+# Feature: WS-INST-3
+apiVersion: v2
+name: throwaway-host-base
+description: >-
+  Declarative, digest-pinned single-node throwaway-host base composition supplying
+  local-path-retain StorageClass, in-cluster OCI registry, TLS PostgreSQL, SPIRE
+  (Server, Controller Manager, Agent, csi.spiffe.io), Forgejo, Keycloak >= 26.6,
+  Argo CD v3.6.1, and minimal Prometheus.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

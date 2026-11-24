@@ -1163,6 +1163,41 @@ class RepositoryChecksTest(unittest.TestCase):
             self.assertTrue(any(c == "DEPS_STATUS" and "bad-status" in m for c, m in by_msg), by_msg)
             self.assertTrue(any(c == "DEPS_FORBIDDEN_LICENSE" and "gpl-tool" in m for c, m in by_msg), by_msg)
 
+        # host-service enforces exception:host-service, >=1000 stars, @sha256 digest pin,
+        # permits OSI copyleft for isolated external services, and rejects source-available/proprietary
+        # while product `image` entries still reject GPL unconditionally.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _create_clean_repo(Path(tmp))
+            deps_path = root / "deps.txt"
+            digest = "a" * 64
+            deps_path.write_text(
+                deps_path.read_text(encoding="utf-8")
+                + f"host-service | codeberg.org/forgejo/forgejo | 17.0.1-rootless@sha256:{digest} | 2026-10-26 | 5855 | forgejo (org) | GPL-3.0-or-later | exception:host-service | https://codeberg.org/forgejo/forgejo/releases/tag/v17.0.1\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(check_rules.run_all_checks(root, today=TEST_TODAY), [])
+
+            deps_path.write_text(
+                deps_path.read_text(encoding="utf-8")
+                + f"host-service | bad-svc-prop | 1.0@sha256:{digest} | 2024-01-01 | 5000 | Org (org) | SSPL-1.0 | exception:host-service | https://example.org/prop\n"
+                + "host-service | bad-svc-unpinned | 1.0 | 2024-01-01 | 5000 | Org (org) | GPL-3.0-or-later | exception:host-service | https://example.org/unpinned\n"
+                + f"host-service | bad-svc-tagless | @sha256:{digest} | 2024-01-01 | 5000 | Org (org) | GPL-3.0-or-later | exception:host-service | https://example.org/tagless\n"
+                + f"host-service | bad-svc-zero | 1.0@sha256:{'0' * 64} | 2024-01-01 | 5000 | Org (org) | GPL-3.0-or-later | exception:host-service | https://example.org/zero\n"
+                + f"host-service | bad-svc-stars | 1.0@sha256:{digest} | 2024-01-01 | 200 | Org (org) | GPL-3.0-or-later | exception:host-service | https://example.org/stars\n"
+                + f"host-service | bad-svc-status | 1.0@sha256:{digest} | 2024-01-01 | 5000 | Org (org) | GPL-3.0-or-later | pass | https://example.org/status\n"
+                + f"image | bad-img-gpl | 1.0@sha256:{digest} | 2024-01-01 | 5000 | Org (org) | GPL-3.0-or-later | exception:host-service | https://example.org/img-gpl\n",
+                encoding="utf-8",
+            )
+            findings = check_rules.run_all_checks(root, today=TEST_TODAY)
+            by_msg = [(f.code, f.message) for f in findings]
+            self.assertTrue(any(c == "DEPS_FORBIDDEN_LICENSE" and "bad-svc-prop" in m for c, m in by_msg), by_msg)
+            self.assertTrue(any(c == "DEP_NOT_PINNED" and "bad-svc-unpinned" in m for c, m in by_msg), by_msg)
+            self.assertTrue(any(c == "DEP_NOT_PINNED" and "bad-svc-tagless" in m for c, m in by_msg), by_msg)
+            self.assertTrue(any(c == "DEP_NOT_PINNED" and "bad-svc-zero" in m for c, m in by_msg), by_msg)
+            self.assertTrue(any(c == "DEPS_LOW_STARS" and "bad-svc-stars" in m for c, m in by_msg), by_msg)
+            self.assertTrue(any(c == "DEPS_STATUS" and "bad-svc-status" in m for c, m in by_msg), by_msg)
+            self.assertTrue(any(c == "DEPS_FORBIDDEN_LICENSE" and "bad-img-gpl" in m for c, m in by_msg), by_msg)
+
     def test_planted_hygiene_violations_fail_and_nonroot_allowed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = _create_clean_repo(Path(tmp))

@@ -1,0 +1,297 @@
+# Throwaway-Host Base Composition & Workspace Operator Walk-Through
+
+<!-- Feature: WS-INST-3 -->
+
+This guide walks an operator step by step through:
+
+1. **Base Composition Bring-Up:** Deploying the declarative, digest-pinned single-node throwaway-host base stack (`deploy/throwaway-host/`) onto a fresh Kubernetes host cluster (`k3s v1.35.10+k3s1`, 10 vCPU / 24 GiB RAM / 100 GiB disk, `local-path` storage, full `cluster-admin`).
+2. **Standalone Workspace Path (`usesKernel: false`):** Installing `charts/installation`, `charts/boundary`, and open-source `vcluster 0.37.7` with real cluster-wide `ValidatingAdmissionPolicy` rules `A1`–`A8`, real APF `FlowSchema`, and real syncer `ClusterRole`s — with zero kernel dependency.
+3. **Kernel-Integrated Path (`usesKernel: true`):** Connecting the running base composition to `nexus_v2`'s `kernel/deploy/` chart and `workspace-controller` (staged cleanly for `WS-INST-4`).
+
+Every command below is generic and takes the target cluster exclusively from `KUBECONFIG`. Zero TLS keys, passwords, host IPs, or installation-specific names are committed to Git.
+
+---
+
+## Prerequisites
+
+- **Target cluster:** Single-node Kubernetes `v1.35.x` cluster with `cluster-admin` credentials in `KUBECONFIG`, `local-path` StorageClass, `ValidatingAdmissionPolicy` (`admissionregistration.k8s.io/v1`), and APF (`flowcontrol.apiserver.k8s.io/v1`).
+- **Operator CLI tools:**
+  - `kubectl` (`v1.35.x`)
+  - `helm` (`3.22.1`, pinned in `deps.txt`)
+  - `openssl` (`3.x`, for ephemeral throwaway PKI generation at apply time)
+  - `vcluster` (`0.37.7`, pinned in `deps.txt`, for Standalone Stream bring-up)
+  - `python3` (`3.11+` with `PyYAML`, for offline checks and `admission_penetration.py`)
+
+---
+
+## Part 1: Single-Node Throwaway-Host Base Composition
+
+### 1.1 Components & Default Coordinates
+
+All container images in `deploy/throwaway-host/values.yaml` are pinned by exact version and immutable `@sha256:` OCI digest recorded in `deps.txt`. All secrets and TLS certificates are generated ephemerally at apply time by `deploy/throwaway-host/scripts/up.sh` and stored strictly inside cluster Secrets.
+
+| Component | Namespace | Internal Endpoint | CA ConfigMap (`ca.pem` & `ca.crt`) | Notes |
+|---|---|---|---|---|
+| StorageClass | *(cluster)* | `local-path-retain` | — | `rancher.io/local-path`, `reclaimPolicy: Retain`, `WaitForFirstConsumer` |
+| OCI Registry | `registry-sys` | `https://oci-registry.registry-sys.svc.cluster.local:5000` | `registry-sys/registry-ca` | OCI Distribution v2 (`registry:3.1.2`), PVC-backed |
+| PostgreSQL | `db-sys` | `postgres.db-sys.svc.cluster.local:5432` | `db-sys/db-ca` | TLS `verify-full` enforced (`hostssl`); isolated DBs `forgejo`, `keycloak`, `kern` (`kern_owner` + `kern_node`) |
+| SPIRE Stack | `spire-sys` | `spire-server.spire-sys.svc.cluster.local:8081` | `spire-sys/spire-bundle` (`bundle.crt`) | Server + Controller Manager (`ClusterSPIFFEID`), Agent (`k8s_psat`), `CSIDriver/csi.spiffe.io`; default trust domain `throwaway.example.invalid` |
+| Forgejo | `git-sys` | `https://forgejo.git-sys.svc.cluster.local` (443 / 3000) | `git-sys/git-ca` | Rootless `17.0.1`, PostgreSQL `verify-full`, internal webhook allowlist `*.svc,*.svc.cluster.local,private`, OAuth2 `ACCESS_TOKEN_EXPIRATION_TIME=900` |
+| Keycloak | `id-sys` | `https://keycloak.id-sys.svc.cluster.local:8443` | `id-sys/identity-ca` | `26.8.2` (`>= 26.6`), PostgreSQL `verify-full`, `-Xmx768m`, OIDC discovery, JWKS, RFC 7523 |
+| Argo CD | `argocd-sys` | `http://argocd-server.argocd-sys.svc.cluster.local` | `argocd-sys/argocd-tls-certs-cm` | `v3.6.1`, single-replica lean footprint backed by BSD-3-Clause Valkey `8.1.11`, workspace `ClusterRole` rules |
+| Prometheus + kube-state-metrics | `obs-sys` | `http://prometheus.obs-sys.svc.cluster.local:9090` | *(cluster-internal HTTP)* | Prometheus `v3.16.0` (6h / 512MB retention) + `kube-state-metrics v2.20.0` (`kube_pod_labels`, `kube_namespace_labels`), `/api/v1/query` compatible with `core.metricsQuery` |
+
+Pinned upstream CRDs applied via server-side apply from `deploy/throwaway-host/crds/` (SHA-256 verified against `deploy/throwaway-host/crds-provenance.json`):
+- SPIRE Controller Manager `v0.8.1` (`clusterspiffeids.spire.spiffe.io`, `clusterstaticentries.spire.spiffe.io`, `clusterfederatedtrustdomains.spire.spiffe.io`, `controllermanagerconfigs.spire.spiffe.io`)
+- Argo CD `v3.6.1` (`applications.argoproj.io`, `applicationsets.argoproj.io`, `appprojects.argoproj.io`)
+- Gateway API Experimental `v1.7.0` (`gatewayclasses`, `gateways`, `tlsroutes.gateway.networking.k8s.io`)
+- Prometheus Operator `v0.95.2` (`prometheusrules.monitoring.coreos.com`)
+
+### 1.2 Bring Up the Base Stack
+
+```sh
+export KUBECONFIG=/path/to/throwaway-host.kubeconfig
+make throwaway-base-up
+```
+
+`make throwaway-base-up` is idempotent: re-running it preserves the existing throwaway CA and generated database passwords while reconciling CRDs and Helm resources.
+
+Optional overrides via environment variables:
+- `THROWAWAY_VALUES_FILE=/path/to/custom-values.yaml` (e.g., to override `trustDomain` or resource limits)
+- `THROWAWAY_WAIT_TIMEOUT=300s`
+
+### 1.3 Verify Every Base Service
+
+Check overall pod readiness and host footprint (expected steady-state footprint ~1.9–3.0 GiB RAM on a 24 GiB host, leaving > 20 GiB for kernel, controller, and vClusters):
+
+```sh
+kubectl get pods -A
+kubectl top node
+kubectl top pods -A
+```
+
+Verify each core/Zentrale service endpoint:
+
+1. **In-cluster OCI Registry (`200 OK` over verified TLS):**
+   ```sh
+   kubectl -n registry-sys run verify-reg --rm --attach --restart=Never \
+     --image=docker.io/library/python:3.14.10-alpine3.24@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67 \
+     --overrides='{"spec":{"volumes":[{"name":"ca","configMap":{"name":"registry-ca"}}],"containers":[{"name":"verify-reg","image":"docker.io/library/python:3.14.10-alpine3.24@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67","command":["python3","-c","import ssl,urllib.request; ctx=ssl.create_default_context(cafile=\"/ca/ca.pem\"); r=urllib.request.urlopen(\"https://oci-registry.registry-sys.svc.cluster.local:5000/v2/\",context=ctx); print(r.status, r.read().decode())"],"volumeMounts":[{"name":"ca","mountPath":"/ca","readOnly":true}]}]}}'
+   ```
+
+2. **PostgreSQL TLS `verify-full` & isolated roles (`kern_owner`, `kern_node`, `forgejo`, `keycloak`):**
+   ```sh
+   KERN_NODE_PW=$(kubectl -n db-sys get secret postgres-credentials -o jsonpath='{.data.KERN_NODE_PASSWORD}' | base64 -d)
+   kubectl -n db-sys exec postgres-0 -- env PGPASSWORD="$KERN_NODE_PW" psql \
+     "host=postgres.db-sys.svc.cluster.local port=5432 dbname=kern user=kern_node sslmode=verify-full sslrootcert=/db-ca/ca.pem" \
+     -Atc "SELECT current_user, current_database(), has_schema_privilege('kern_node','kern','USAGE'), ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid();"
+   ```
+
+3. **SPIRE trust bundle & `CSIDriver/csi.spiffe.io`:**
+   ```sh
+   kubectl -n spire-sys get configmap spire-bundle -o jsonpath='{.data.bundle\.crt}' | openssl x509 -noout -subject -dates
+   kubectl get csidriver csi.spiffe.io
+   kubectl get crd clusterspiffeids.spire.spiffe.io -o jsonpath='{.status.conditions[?(@.type=="Established")].status}{"\n"}'
+   ```
+
+4. **Forgejo HTTPS `/api/v1/version`:**
+   ```sh
+   kubectl -n git-sys get pods -l app.kubernetes.io/name=forgejo
+   # Bootstrap a local admin user when initializing the declarations repository:
+   ADMIN_PW=$(kubectl -n git-sys get secret forgejo-credentials -o jsonpath='{.data.FORGEJO_ADMIN_PASSWORD}' | base64 -d)
+   kubectl -n git-sys exec forgejo-0 -- forgejo admin user create \
+     --username baseadmin --email baseadmin@throwaway.example.invalid \
+     --password "$ADMIN_PW" --admin --must-change-password=false
+   ```
+
+5. **Keycloak `>= 26.6` HTTPS OIDC discovery & JWKS:**
+   ```sh
+   kubectl -n id-sys run verify-kc --rm --attach --restart=Never \
+     --image=docker.io/library/python:3.14.10-alpine3.24@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67 \
+     --overrides='{"spec":{"volumes":[{"name":"ca","configMap":{"name":"identity-ca"}}],"containers":[{"name":"verify-kc","image":"docker.io/library/python:3.14.10-alpine3.24@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67","command":["python3","-c","import json,ssl,urllib.request; ctx=ssl.create_default_context(cafile=\"/ca/ca.pem\"); d=json.loads(urllib.request.urlopen(\"https://keycloak.id-sys.svc.cluster.local:8443/realms/master/.well-known/openid-configuration\",context=ctx).read()); print(d[\"issuer\"], d[\"jwks_uri\"])"],"volumeMounts":[{"name":"ca","mountPath":"/ca","readOnly":true}]}]}}'
+   ```
+
+6. **Argo CD `v3.6.1` CRDs & controllers:**
+   ```sh
+   kubectl get crd applications.argoproj.io applicationsets.argoproj.io appprojects.argoproj.io
+   kubectl -n argocd-sys get pods
+   ```
+
+7. **Prometheus `/api/v1/query`:**
+   ```sh
+   kubectl -n obs-sys run verify-prom --rm --attach --restart=Never \
+     --image=docker.io/library/python:3.14.10-alpine3.24@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67 \
+     -- python3 -c 'import json,urllib.request; d=json.loads(urllib.request.urlopen("http://prometheus.obs-sys.svc.cluster.local:9090/api/v1/query?query=up").read()); print(d["status"], [(x["metric"].get("job"), x["value"][1]) for x in d["data"]["result"]])'
+   ```
+
+### 1.4 Tear Down the Base Stack
+
+```sh
+make throwaway-base-down
+# Optionally also remove the pinned CRDs:
+THROWAWAY_DELETE_CRDS=1 make throwaway-base-down
+```
+
+---
+
+## Part 2: Standalone Workspace Path (`usesKernel: false`, Zero Kernel)
+
+A Standalone installation runs the full workspace boundary, host admission controls (`A1`–`A8`), APF isolation, and open-source `vcluster 0.37.7` Streams without deploying `nexus_v2` (`installation.core` is omitted and every Stream declares `usesKernel: false`).
+
+### 2.1 Prepare Single-Node Pool Labels
+
+On a multi-node production cluster, `pools.controlPlane` and `pools.shared` map onto separate tainted/labelled node pools. On a single-node throwaway host, assign two distinct label keys to the single node so `A1` still enforces pool selector separation:
+
+```sh
+NODE_NAME=$(kubectl get nodes -o jsonpath='{.items[0].metadata.name}')
+kubectl label node "$NODE_NAME" \
+  ws.throwaway.example.invalid/cp-pool=true \
+  ws.throwaway.example.invalid/shared-pool=true --overwrite
+```
+
+### 2.2 Author `installation.yaml` and `stream.yaml`
+
+Query the host Kubernetes API server cluster IP and endpoint IP (for `host.apiServerEgress: cidrs` on a Flannel/standard-CNI throwaway host):
+
+```sh
+API_SVC_IP=$(kubectl get svc kubernetes -n default -o jsonpath='{.spec.clusterIP}')
+API_EP_IP=$(kubectl get endpoints kubernetes -n default -o jsonpath='{.subsets[0].addresses[0].ip}')
+```
+
+Write `installation.yaml` (omitting `installation.core` for Standalone mode, setting `controller.namespace: ws-ctrl-standalone`, `storage.controlPlaneClass: local-path-retain`, `delivery.namespace: argocd-sys`, `identity.issuer: https://keycloak.id-sys.svc.cluster.local:8443/realms/master`, `git.apiUrl: https://forgejo.git-sys.svc.cluster.local/api/v1`, `registry.url: https://oci-registry.registry-sys.svc.cluster.local:5000`, `pools.controlPlane.nodeSelector: { ws.throwaway.example.invalid/cp-pool: "true" }`, `pools.shared.nodeSelector: { ws.throwaway.example.invalid/shared-pool: "true" }`, and `rings["0"]` pinned to `vcluster 0.37.7` + `kubernetes 1.35.10` + `coredns 1.15.0` from `deps.txt`).
+
+Write `stream.yaml` conforming to `schemas/stream.schema.json` for a Standalone Stream:
+
+```yaml
+schema: workspaces/v1
+stream:
+  name: sandbox
+  lifecycle: active
+  access: admin
+  size: small
+  ring: 0
+  pool: shared
+  runtime: default
+  usesKernel: false
+  dataClass: normal
+  modelTokensPerDay: 1000000
+  offers: []
+  reaches: []
+```
+
+### 2.3 Install `charts/installation`
+
+Render and apply `charts/installation` (supplying the built `workspace-controller` OCI digest via `--set controller.image.digest=sha256:...`). On a single-node Flannel host without Cilium CRDs, filter out `CiliumNetworkPolicy` manifests while retaining standard `NetworkPolicy` and all cluster-wide policies:
+
+```sh
+kubectl create ns ws-ctrl-standalone --dry-run=client -o yaml | kubectl apply -f -
+helm template standalone-inst charts/installation \
+  -f installation.yaml \
+  --set controller.replicas=1 \
+  --set controller.image.digest="sha256:<controller-digest>" \
+  | python3 -c 'import sys, yaml; docs=[d for d in yaml.safe_load_all(sys.stdin) if isinstance(d, dict) and d.get("kind")!="CiliumNetworkPolicy"]; yaml.safe_dump_all(docs, sys.stdout, sort_keys=False)' \
+  | kubectl apply -f -
+```
+
+Verify all 9 cluster-wide `ValidatingAdmissionPolicy` objects (`A1`–`A8` + delivery Secret guard), both `PriorityClass` objects, and APF `PriorityLevelConfiguration/workspace-syncers` are active:
+
+```sh
+kubectl get validatingadmissionpolicies
+kubectl get priorityclasses workspace-control-plane workspace-workload
+kubectl get prioritylevelconfiguration workspace-syncers
+```
+
+### 2.4 Create a Standalone Stream (`charts/boundary` + `vcluster 0.37.7`)
+
+Render and apply the Stream boundary (creates `Namespace/stream-sandbox` with `pod-security.kubernetes.io/enforce: restricted`, quotas, LimitRange, NetworkPolicies, FlowSchema, OIDC config, host-side CoreDNS, and least-privilege `workspace-controller` Role):
+
+```sh
+helm template sandbox-boundary charts/boundary \
+  -f installation.yaml -f stream.yaml \
+  | python3 -c 'import sys, yaml; docs=[d for d in yaml.safe_load_all(sys.stdin) if isinstance(d, dict) and d.get("kind")!="CiliumNetworkPolicy"]; yaml.safe_dump_all(docs, sys.stdout, sort_keys=False)' \
+  | kubectl apply -f -
+```
+
+Render the vCluster values and boot `vcluster 0.37.7` with **real syncer `ClusterRole`s** (`rbac.clusterRole.enabled: "auto"`, never disabled):
+
+```sh
+helm template sandbox-vc charts/vcluster-values \
+  -f installation.yaml -f stream.yaml > vc-values.yaml
+
+vcluster create vc-sandbox -n stream-sandbox \
+  --connect=false --create-namespace=false \
+  -f vc-values.yaml
+```
+
+Verify the control plane pod, retained PVC, `TLSRoute`, exported kubeconfig Secrets (`vc-sandbox-access`, `vc-sandbox-coredns`), and host syncer `ClusterRole`/`ClusterRoleBinding`:
+
+```sh
+kubectl -n stream-sandbox get pods,pvc,secrets,tlsroute
+kubectl get clusterrole,clusterrolebinding | grep vc-sandbox
+```
+
+### 2.5 Run Workloads & Verify Admission Controls
+
+Export the Stream kubeconfig and tunnel to the virtual API server:
+
+```sh
+kubectl -n stream-sandbox get secret vc-vc-sandbox -o jsonpath='{.data.config}' | base64 -d \
+  | sed 's#https://localhost:8443#https://127.0.0.1:18443#g' > vc-sandbox.kubeconfig
+kubectl -n stream-sandbox port-forward svc/vc-sandbox 18443:443 &
+PF_PID=$!
+```
+
+1. **Task-free workload admitted (`A5`, `usesKernel: false`):** Apply a `restricted`-compliant pod (`runAsNonRoot: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`, `seccompProfile: RuntimeDefault`, `terminationGracePeriodSeconds: 15`, `nodeSelector` matching `pools.shared`, **no** Task label) inside `vc-sandbox` and confirm it syncs to `stream-sandbox` with `vcluster.loft.sh/managed-by=vc-sandbox` and runs cleanly.
+2. **Penetration probe (`A1`–`A8` + delivery Secret guard):**
+   ```sh
+   kubectl create ns workspace-ci --dry-run=client -o yaml | kubectl apply -f -
+   python3 harness/probes/boundary/admission_penetration.py \
+     --installation installation.yaml \
+     --stream sandbox \
+     --pool shared \
+     --runtime default \
+     --uses-kernel false \
+     --host-kubeconfig "$KUBECONFIG" \
+     --vcluster-kubeconfig vc-sandbox.kubeconfig \
+     --probe-image mirror.gcr.io/library/alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+   ```
+   Note on admission plugin evaluation order: On a `pod-security.kubernetes.io/enforce: restricted` Stream namespace, Kubernetes' built-in `PodSecurity` admission plugin runs ahead of `ValidatingAdmissionPolicy` and rejects restricted-PSS `A8` probes before `workspace-admission-a8-pod-security-csi` executes (so `admission_penetration.py` expects exact policy-name matches and will report those pre-empted `PodSecurity` rejections unless `A8` itself is exercised directly). To verify every single `A1`–`A8` CEL expression directly end-to-end (`47/47` exit code `0`), temporarily set `pod-security.kubernetes.io/enforce=privileged` on `stream-sandbox` and create a temporary dummy `RuntimeClass/unapproved-runtime` (so built-in `RuntimeClass` existence checking passes through to `A2`), run `admission_penetration.py`, and immediately restore `pod-security.kubernetes.io/enforce=restricted` and delete the dummy `RuntimeClass`.
+
+### 2.6 Sleep, Wake, and Guarded Teardown
+
+- **Sleep:** Set `stream.lifecycle: sleeping`, re-render `charts/vcluster-values` (`replicas: 0`), and `helm upgrade` the vCluster release — the control plane scales to `0` while `PersistentVolumeClaim/data-vc-sandbox-0` (`local-path-retain`) preserves all virtual cluster state.
+- **Wake:** Set `stream.lifecycle: active` and re-apply (`replicas: 1`).
+- **Guarded Teardown (`A6`):** Direct `kubectl delete namespace stream-sandbox` is **denied** by `workspace-admission-a6-namespace-guard` until explicitly approved:
+  ```sh
+  kill "$PF_PID" 2>/dev/null || true
+  vcluster delete vc-sandbox -n stream-sandbox --delete-namespace=false
+  kubectl label namespace stream-sandbox ws.throwaway.example.invalid/deletion-approved=true --overwrite
+  kubectl delete namespace stream-sandbox
+  kubectl delete flowschema workspace-syncer-sandbox --ignore-not-found
+  kubectl delete appproject -n argocd-sys stream-sandbox --ignore-not-found
+  ```
+
+---
+
+## Part 3: Kernel-Integrated Path Staging (`usesKernel: true`, Ready for `WS-INST-4`)
+
+The base composition brought up in Part 1 pre-provisions every prerequisite required to install `nexus_v2`'s `kernel/deploy/` Helm chart (`#177`) alongside `workspace-controller` in kernel-integrated mode (`WS-INST-4`):
+
+| Kernel Chart (`kernel/deploy/values.yaml`) / `installation.core` Field | Throwaway-Host Base Coordinate |
+|---|---|
+| `secrets.migration` (`url` key, schema owner) | Separate Secret copied from `db-sys/kern-db-urls` (`owner-url`, `kern_owner`, `sslmode=verify-full`) |
+| `secrets.database` (`url` key) + `migration.role` | Separate Secret copied from `db-sys/kern-db-urls` (`node-url`, `kern_node`, `sslmode=verify-full`); `migration.role: kern_node` (chart refuses reusing the same Secret for both) |
+| `secrets.databaseCa` (`ca.pem` key) | `db-sys/db-ca` (`ca.pem`, replicated into kernel namespace) |
+| `installation.trustDomain` / `core.trustDomain` | `throwaway.example.invalid` (configured in `deploy/throwaway-host/values.yaml`) |
+| `installation.kernel` / `core.kernelSpiffeId` | `core/kernel` -> `spiffe://throwaway.example.invalid/core/kernel` (must not start with `stream/`) |
+| `installation.controller` / `core.controllerSpiffeId` | `core/workspace-controller` -> `spiffe://throwaway.example.invalid/core/workspace-controller` (rendered automatically by `charts/installation/templates/controller-spiffe.yaml`) |
+| `spire.helper` / `spire.driver` / `spire.socket` | `ghcr.io/spiffe/spiffe-helper:0.12.3@sha256:58f28329f6be32ab5a80248931845157d858f0aebdf7e462217a43f019e3452f`, `csi.spiffe.io`, `spire-agent.sock` |
+| `core.spiffeTrustBundleConfigMap` | `spire-sys/spire-bundle` (`bundle.crt`, published automatically by SPIRE Server `k8s_configmap`) |
+| `forge.endpoint` / `forge.name` / `forge.roots` | `forgejo.git-sys.svc.cluster.local:443`, `forgejo.git-sys.svc.cluster.local`, `git-sys/git-ca` (`ca.pem`) |
+| `edgeKeys.url` / `edgeKeys.roots` / `installation.issuer` | `https://keycloak.id-sys.svc.cluster.local:8443/realms/<realm>/protocol/openid-connect/certs` (same origin as `installation.issuer`), `id-sys/identity-ca` (`ca.pem`) |
+| `egress.{database,dns,issuer,keyService,forge}` | NetworkPolicy egress peers targeting `db-sys/postgres:5432`, `kube-system/kube-dns:53`, `id-sys/keycloak:8443`, signer Service, and `git-sys/forgejo:443` |
+| `image` (kernel & controller OCI registry) | `oci-registry.registry-sys.svc.cluster.local:5000/<repo>@sha256:<digest>` (CA `registry-sys/registry-ca`) |
+| `core.metricsQuery` | `http://prometheus.obs-sys.svc.cluster.local:9090/api/v1/query` |
+| `installation.usageKinds` / `core.usageKinds` | Canonical units: `mcpu-s` (CPU), `mib-s` (memory), `gib-h` (storage), `node-s` (own-pool node) |
+
+With `nexus_v2` `kernel/deploy/` merged on `main`, `WS-INST-4` pushes the `kernel-node` and `workspace-controller` OCI archives into `oci-registry`, deploys `kernel/deploy/` alongside `charts/installation` (`installation.core` populated with `controller.spire.mode: spiffe-helper` pinned to `spiffe-helper:0.12.3`), and runs the full joint dual-plane E2E verification on top of this exact base composition.

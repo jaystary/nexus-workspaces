@@ -1,5 +1,5 @@
 # Maintenance-gate ledger for every external toolchain, tool, action, crate, chart, and image.
-# Feature: WS0b, WS1a, WS4a, WS6, WS8a, WS9, WS-INST-1
+# Feature: WS0b, WS1a, WS4a, WS6, WS8a, WS9, WS-INST-1, WS-INST-3
 #
 # Gate rules (AGENTS.md; kernel REPORT.md section 8.2):
 #   - Not archived; a commit within 6 months; a release within 12 months
@@ -11,7 +11,7 @@
 # Format (9 pipe-separated columns):
 # kind | name | pin | release_date | stars | maintainers | license | status | source
 #
-# Valid kinds: toolchain, tool, host-pkg, action, crate, chart, image
+# Valid kinds: toolchain, tool, host-pkg, host-service, action, crate, chart, image
 # Valid status: pass | exception:<ref>
 
 toolchain | rust | 1.99.1 | 2026-10-16 | 122310 | rust-lang (org) | Apache-2.0 OR MIT | pass | https://github.com/rust-lang/rust/releases/tag/1.99.1
@@ -78,3 +78,33 @@ crate | tracing-subscriber | 0.3.23 | 2026-03-13 | 7018 | tokio-rs (org) | MIT |
 crate | aws-lc-rs | 1.19.0 | 2026-10-28 | 678 | aws (org) | ISC AND (Apache-2.0 OR ISC) | exception:owner-2026-11-24 | https://github.com/aws/aws-lc-rs/releases/tag/v1.19.0
 crate | ed25519-dalek | 3.0.0 | 2026-07-06 | 1215 | dalek-cryptography (org) | BSD-3-Clause | pass | https://github.com/dalek-cryptography/curve25519-dalek/releases/tag/ed25519-3.0.0
 crate | rustls | 0.23.46 | 2026-10-14 | 7783 | rustls (org) | Apache-2.0 OR ISC OR MIT | pass | https://github.com/rustls/rustls/releases/tag/v/0.23.46
+
+# Feature: WS-INST-3 — Digest-pinned single-node throwaway-host base composition images
+# (deploy/throwaway-host/; every pin verified against upstream OCI index digests and >= 7 days old).
+# Official OCI Distribution v2 registry (distribution/distribution v3.1.2, 10704 stars, Apache-2.0; OCI index built 2026-11-05).
+image | docker.io/library/registry | 3.1.2@sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c | 2026-11-05 | 10704 | distribution (org); docker-library (org) | Apache-2.0 | pass | https://github.com/distribution/distribution/releases/tag/v3.1.2
+# Official PostgreSQL 17.11 Alpine 3.24 image (postgres/postgres 22924 stars; docker-library/postgres 2534 stars; OCI index built 2026-11-05).
+image | docker.io/library/postgres | 17.11-alpine3.24@sha256:e5d2edd28b1f8d40a0a6c0c9cdc545b19b56a0d5d88f94bc11a97d970d4700d0 | 2026-11-05 | 22924 | postgres (org); docker-library (org) | PostgreSQL | pass | https://github.com/docker-library/postgres
+# CNCF Graduated SPIRE stack under spiffe (org) (parent project spiffe/spire 2634 stars, Apache-2.0;
+# companion official repos spiffe/spiffe-csi 71 stars, spiffe/spire-controller-manager 81 stars,
+# spiffe/spiffe-helper 77 stars; all active, not archived, Apache-2.0).
+image | ghcr.io/spiffe/spire-server | 1.16.0@sha256:ff546f4c62dafc479a0cd79eae9a7b6df2975754d75efd31706098e0d7548837 | 2026-11-05 | 2634 | spiffe (org) | Apache-2.0 | pass | https://github.com/spiffe/spire/releases/tag/v1.16.0
+image | ghcr.io/spiffe/spire-agent | 1.16.0@sha256:ab3a8ce70435374cc5d84c81eabf0278dc046ddbc0a736d59694ba9e5975b1b6 | 2026-11-05 | 2634 | spiffe (org) | Apache-2.0 | pass | https://github.com/spiffe/spire/releases/tag/v1.16.0
+image | ghcr.io/spiffe/spiffe-csi-driver | 0.3.0@sha256:53bfb07bdde667f7f20f0d46cadca17043064c48d7603902fd090f03f38a40a1 | 2026-10-23 | 2634 | spiffe (org) | Apache-2.0 | pass | https://github.com/spiffe/spiffe-csi/releases/tag/v0.3.0
+image | ghcr.io/spiffe/spire-controller-manager | 0.8.1@sha256:4d2e7d0f46535190a0fb6b276db44b8b3fd9376b9f42e58c643ba407a3e5e15e | 2026-10-31 | 2634 | spiffe (org) | Apache-2.0 | pass | https://github.com/spiffe/spire-controller-manager/releases/tag/v0.8.1
+image | ghcr.io/spiffe/spiffe-helper | 0.12.3@sha256:58f28329f6be32ab5a80248931845157d858f0aebdf7e462217a43f019e3452f | 2026-10-28 | 2634 | spiffe (org) | Apache-2.0 | pass | https://github.com/spiffe/spiffe-helper/releases/tag/v0.12.3
+# Official Kubernetes SIG-Storage CSI node-driver-registrar sidecar (kubernetes-csi/node-driver-registrar 169 stars;
+# official Kubernetes org companion to kubernetes/kubernetes 129254 stars, Apache-2.0).
+image | registry.k8s.io/sig-storage/csi-node-driver-registrar | v2.18.0@sha256:b7fefd08651f00ac4df1a196ed4c621c2451fbb899297fe9fad9e36c667af0c0 | 2026-09-04 | 129254 | kubernetes-csi (org); kubernetes (org) | Apache-2.0 | pass | https://github.com/kubernetes-csi/node-driver-registrar/releases/tag/v2.18.0
+# External Zentrale Git service (Forgejo v17.0.1 rootless; isolated HTTPS server strictly outside product
+# artifacts under deploy/throwaway-host/, recorded with `host-service` + `exception:host-service`).
+host-service | codeberg.org/forgejo/forgejo | 17.0.1-rootless@sha256:5ef02fbcf22beef56b8c844952ffad58cfe177b6f98e46e6abb5df90b88dc8d3 | 2026-10-26 | 5855 | forgejo (org) | GPL-3.0-or-later | exception:host-service | https://codeberg.org/forgejo/forgejo/releases/tag/v17.0.1
+# Zentrale OIDC Identity service (Keycloak 26.8.2 >= 26.6, Apache-2.0, RFC 7523 JWT client assertions).
+image | quay.io/keycloak/keycloak | 26.8.2@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3 | 2026-11-05 | 38031 | keycloak (org) | Apache-2.0 | pass | https://github.com/keycloak/keycloak/releases/tag/26.8.2
+# Zentrale Delivery service (Argo CD v3.6.1 matching charts/tests/schemas/argocd-v3.6.1-provenance.json, Apache-2.0)
+# paired with BSD-3-Clause Valkey 8.1.11-alpine as its Redis-compatible cache (zero SSPL/RSALv2/AGPL Redis image).
+image | quay.io/argoproj/argocd | v3.6.1@sha256:296e3d74f449b2ce45265613fcb68c18ed7366488360c8ea32f5f2a93d2e5c54 | 2026-11-04 | 24680 | argoproj (org) | Apache-2.0 | pass | https://github.com/argoproj/argo-cd/releases/tag/v3.6.1
+image | docker.io/valkey/valkey | 8.1.11-alpine@sha256:2602ace2be6569bc2bbb06f873776516ab9089821525be34f4305c67eb9db02a | 2026-10-26 | 27851 | valkey-io (org) | BSD-3-Clause | pass | https://github.com/valkey-io/valkey/releases/tag/8.1.11
+# Minimal core metrics query endpoint (Prometheus v3.16.0, Apache-2.0) and kube-state-metrics (v2.20.0, Apache-2.0).
+image | docker.io/prom/prometheus | v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06 | 2026-11-05 | 67788 | prometheus (org) | Apache-2.0 | pass | https://github.com/prometheus/prometheus/releases/tag/v3.16.0
+image | registry.k8s.io/kube-state-metrics/kube-state-metrics | v2.20.0@sha256:42cfe3723a5f058171c627537fb57a3ea0f26e4380fa18555a95cb1a1b4cfc5b | 2026-08-18 | 6241 | kubernetes (org) | Apache-2.0 | pass | https://github.com/kubernetes/kube-state-metrics/releases/tag/v2.20.0

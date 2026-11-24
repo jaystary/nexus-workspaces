@@ -1,0 +1,185 @@
+{{- /* Feature: WS-INST-3 */ -}}
+{{- /* Forgejo rootless HTTPS Git service backed by TLS PostgreSQL with internal webhook allowlist. */ -}}
+{{- $ns := .Values.namespaces.git -}}
+{{- $pgHost := include "throwaway.pgHost" . -}}
+{{- $img := include "throwaway.pinnedImage" (dict "name" "forgejo" "ref" .Values.images.forgejo) -}}
+{{- $fqdn := printf "forgejo.%s.svc.cluster.local" $ns -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: forgejo
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwaway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: forgejo
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: forgejo
+  ports:
+    - name: https
+      port: 443
+      targetPort: 3000
+      protocol: TCP
+    - name: https-alt
+      port: 3000
+      targetPort: 3000
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: forgejo
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwaway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: forgejo
+spec:
+  serviceName: forgejo
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: forgejo
+  template:
+    metadata:
+      labels:
+        {{- include "throwaway.labels" . | nindent 8 }}
+        app.kubernetes.io/name: forgejo
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: forgejo
+          image: {{ $img | quote }}
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: https
+              containerPort: 3000
+              protocol: TCP
+          env:
+            - name: SSL_CERT_FILE
+              value: "/etc/git-ca/ca.pem"
+            - name: PGSSLROOTCERT
+              value: "/etc/git-ca/ca.pem"
+            - name: FORGEJO__database__DB_TYPE
+              value: "postgres"
+            - name: FORGEJO__database__HOST
+              value: {{ printf "%s:5432" $pgHost | quote }}
+            - name: FORGEJO__database__NAME
+              value: "forgejo"
+            - name: FORGEJO__database__USER
+              value: "forgejo"
+            - name: FORGEJO__database__PASSWD
+              valueFrom:
+                secretKeyRef:
+                  name: forgejo-credentials
+                  key: FORGEJO_DB_PASSWORD
+            - name: FORGEJO__database__SSL_MODE
+              value: "verify-full"
+            - name: FORGEJO__server__PROTOCOL
+              value: "https"
+            - name: FORGEJO__server__HTTP_ADDR
+              value: "0.0.0.0"
+            - name: FORGEJO__server__HTTP_PORT
+              value: "3000"
+            - name: FORGEJO__server__DOMAIN
+              value: {{ $fqdn | quote }}
+            - name: FORGEJO__server__ROOT_URL
+              value: {{ printf "https://%s/" $fqdn | quote }}
+            - name: FORGEJO__server__CERT_FILE
+              value: "/etc/forgejo-tls/tls.crt"
+            - name: FORGEJO__server__KEY_FILE
+              value: "/etc/forgejo-tls/tls.key"
+            - name: FORGEJO__server__START_SSH_SERVER
+              value: "false"
+            - name: FORGEJO__security__INSTALL_LOCK
+              value: "true"
+            - name: FORGEJO__security__SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: forgejo-credentials
+                  key: FORGEJO_SECRET_KEY
+            - name: FORGEJO__security__INTERNAL_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: forgejo-credentials
+                  key: FORGEJO_INTERNAL_TOKEN
+            - name: FORGEJO__service__DISABLE_REGISTRATION
+              value: "true"
+            - name: FORGEJO__webhook__ALLOWED_HOST_LIST
+              value: {{ .Values.forgejo.webhookAllowedHosts | quote }}
+            - name: FORGEJO__openid__ENABLE_OPENID_SIGNIN
+              value: "false"
+            - name: FORGEJO__oauth2_client__ENABLE_AUTO_REGISTRATION
+              value: "true"
+            - name: FORGEJO__oauth2__ACCESS_TOKEN_EXPIRATION_TIME
+              value: "900"
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          startupProbe:
+            httpGet:
+              path: /api/v1/version
+              port: 3000
+              scheme: HTTPS
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /api/v1/version
+              port: 3000
+              scheme: HTTPS
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /api/v1/version
+              port: 3000
+              scheme: HTTPS
+            periodSeconds: 20
+          resources:
+            {{- toYaml .Values.forgejo.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/gitea
+            - name: tls
+              mountPath: /etc/forgejo-tls
+              readOnly: true
+            - name: ca
+              mountPath: /etc/git-ca
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tls
+          secret:
+            secretName: forgejo-tls
+            defaultMode: 0440
+        - name: ca
+          configMap:
+            name: git-ca
+        - name: tmp
+          emptyDir: {}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        storageClassName: {{ .Values.storage.retainClassName | quote }}
+        resources:
+          requests:
+            storage: {{ .Values.forgejo.storageSize | quote }}
