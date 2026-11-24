@@ -963,7 +963,7 @@ def validate_prometheus_rule(
         violations.append(f"PROMRULE_KIND: expected 'PrometheusRule', found {prom_rule_doc.get('kind')!r}")
 
     core = installation.get("core")
-    if isinstance(core, Mapping):
+    if isinstance(core, dict):
         expected_tel_ns = str(core["telemetry"]["service"]).split("/", 1)[0]
     else:
         expected_tel_ns = str(installation["controller"]["namespace"])
@@ -1645,7 +1645,7 @@ def evaluate_seeded_alerts(
     core = installation.get("core")
     alerts_ns = (
         str(core["telemetry"]["service"]).split("/", 1)[0]
-        if isinstance(core, Mapping)
+        if isinstance(core, dict)
         else str(installation["controller"]["namespace"])
     )
     return AlertEvalReport(

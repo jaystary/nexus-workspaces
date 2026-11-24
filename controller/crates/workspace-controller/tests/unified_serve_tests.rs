@@ -929,8 +929,7 @@ async fn production_in_cluster_leader_spawner_wires_exact_standalone_and_six_loo
     .unwrap();
     assert!(!full_subsystems.is_standalone());
 
-    let (full_spawner_opt, full_loops) =
-        build_in_cluster_leader_spawner(client, &full_subsystems);
+    let (full_spawner_opt, full_loops) = build_in_cluster_leader_spawner(client, &full_subsystems);
     assert_eq!(
         full_loops,
         vec![
