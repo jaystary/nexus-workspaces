@@ -1184,6 +1184,30 @@ class AdminSnapshotTests(unittest.TestCase):
                 self.assertEqual(p_due.returncode, 0, p_due.stderr)
                 self.assertEqual(len(st_due.created_snapshots), 1)
 
+            with self.subTest(edge="a snapshot cut late in the previous due tick does not push the next one a tick later"):
+                now = datetime.now(timezone.utc)
+                if now.minute == 59 and now.second > 45:
+                    time.sleep(16)  # keep the test's hour and the runner's hour the same
+                tick = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+                late_ts = (tick - timedelta(hours=5) + timedelta(minutes=59)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                st_late = DRILL.MockClusterState(
+                    statefulset=old_sts,
+                    pvc=bound_pvc,
+                    pod=ready_pod,
+                    snapshots={
+                        "vc-versand-late": {
+                            "metadata": {"name": "vc-versand-late", "creationTimestamp": late_ts},
+                            "status": {"readyToUse": True},
+                        }
+                    },
+                )
+                p_late = DRILL.execute_rendered_runner(
+                    sched_script, sched_env, st_late, tmp_dir, cert_p, key_p,
+                    extra_env={"SNAPSHOT_EVERY_HOURS": "5", "SNAPSHOT_INTERVAL_GATE": "true"},
+                )
+                self.assertEqual(p_late.returncode, 0, p_late.stderr)
+                self.assertEqual(len(st_late.created_snapshots), 1, p_late.stderr)
+
     def test_restore_pod_builder_satisfies_restricted_pss_and_cross_zone_affinity(self) -> None:
         common = dict(
             namespace="stream-sample",

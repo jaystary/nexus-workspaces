@@ -111,12 +111,14 @@ POD_NAME = os.environ["CONTROL_PLANE_POD"]
 VSC = os.environ["SNAPSHOT_CLASS"]
 KEEP = int(os.environ["SNAPSHOT_KEEP"])
 EVERY_HOURS = int(os.environ["SNAPSHOT_EVERY_HOURS"])
+RUN_STARTED = datetime.now(timezone.utc)
 USE_INTERVAL_GATE = os.environ.get("SNAPSHOT_INTERVAL_GATE", "false").lower() == "true"
 PREFIX = os.environ["LABEL_PREFIX"]
 MODE = os.environ["MODE"]
 TARGET_VC_IMG = os.environ["TARGET_VCLUSTER_IMAGE"]
 TARGET_K8S_IMG = os.environ["TARGET_KUBERNETES_IMAGE"]
 TARGET_K8S_VER = os.environ["TARGET_KUBERNETES_VERSION"]
+# Defaults without a source are (Vorschlag): poll 5 s, error grace 60 s, stale unready snapshot 1 h.
 POLL_INTERVAL = float(os.environ.get("POLL_INTERVAL_SECONDS", "5"))
 WAIT_TIMEOUT = float(os.environ.get("WAIT_TIMEOUT_SECONDS", "900"))
 ERROR_GRACE = float(os.environ.get("ERROR_GRACE_SECONDS", "60"))
@@ -154,6 +156,10 @@ class SnapshotFailure(RuntimeError):
 def log(msg):
     sys.stderr.write(f"[snapshot:{MODE}:{RELEASE}] {msg}\n")
     sys.stderr.flush()
+
+
+def floor_hour(dt):
+    return dt.replace(minute=0, second=0, microsecond=0)
 
 
 def parse_rfc3339(ts):
@@ -641,8 +647,10 @@ def snapshot_under_lock():
                     return 0
         elif USE_INTERVAL_GATE:
             # Uniform interval gating for non-divisor everyHours (e.g. 5, 18, 36, 48).
-            now_utc = datetime.now(timezone.utc)
-            min_interval = max(0, EVERY_HOURS * 3600 - 300)
+            # The cron fires on the hour, so a run and a snapshot belong to the hour they fall in: a snapshot
+            # created late in its tick still counts for that tick, and a PreSync one for the hour it was cut in.
+            # shortcut: assumes a scheduled snapshot exists within the hour of its tick (startingDeadlineSeconds
+            # 1800 + Lease wait 600 + export 360 s); replace by a tick annotation if that budget grows past it.
             newest_ready = None
             for snap in existing:
                 if (snap.get("status") or {}).get("readyToUse") is not True:
@@ -650,7 +658,7 @@ def snapshot_under_lock():
                 created = parse_rfc3339(snap.get("metadata", {}).get("creationTimestamp", ""))
                 if created is not None and (newest_ready is None or created > newest_ready):
                     newest_ready = created
-            if newest_ready is not None and (now_utc - newest_ready).total_seconds() < min_interval:
+            if newest_ready is not None and (floor_hour(RUN_STARTED) - floor_hour(newest_ready)).total_seconds() < EVERY_HOURS * 3600:
                 log(f"newest ready snapshot is younger than everyHours={EVERY_HOURS}h; skipping hourly tick")
                 return 0
 
@@ -781,7 +789,9 @@ spec:
   schedule: {{ $schedule | quote }}
   timeZone: Etc/UTC
   concurrencyPolicy: Forbid
-  startingDeadlineSeconds: 600
+  # A run may start up to 30 minutes late (Vorschlag), so a short controller pause does not cost a whole period;
+  # history of one success and three failures (Vorschlag).
+  startingDeadlineSeconds: 1800
   successfulJobsHistoryLimit: 1
   failedJobsHistoryLimit: 3
   suspend: false
