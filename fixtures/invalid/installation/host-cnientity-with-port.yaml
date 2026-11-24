@@ -35,16 +35,16 @@ installation:
     usageKinds:
       cpu:
         name: host_cpu_mcpu_h
-        unit: mcpu-hour
+        unit: mcpu-s
       memory:
         name: host_mem_mib_h
-        unit: mib-hour
+        unit: mib-s
       ownNode:
         name: host_node_h
-        unit: node-hour
+        unit: node-s
       storage:
         name: host_vol_gib_h
-        unit: gib-hour
+        unit: gib-h
   dataClasses:
   - public
   - normal

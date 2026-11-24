@@ -1693,16 +1693,16 @@ installation:
     usageKinds:
       cpu:
         name: host-cpu
-        unit: millicore-hours
+        unit: mcpu-s
       memory:
         name: host-mem
-        unit: mib-hours
+        unit: mib-s
       storage:
         name: host-storage
-        unit: gib-hours
+        unit: gib-h
       ownNode:
         name: host-own-node
-        unit: node-hours
+        unit: node-s
   entry:
     gateway: ingress-ns/shared-gw
     dataPlaneNamespace: ingress-ns

@@ -677,6 +677,15 @@ class CurReconcileTests(unittest.TestCase):
         self.assertFalse(report_hr.passed)
         self.assertTrue(any("PARITY_HOUR_MISMATCH" in a for a in report_hr.anomalies))
 
+        # WS-INST-2: Non-canonical declared usageKind unit MUST fail closed (never silently skip parity)!
+        bad_unit_inst = copy.deepcopy(inst)
+        bad_unit_inst["core"]["usageKinds"]["cpu"]["unit"] = "mcpu-hour"
+        report_bad_unit = CUR_RECONCILE.reconcile_cur_with_k3(
+            bad_unit_inst, streams, items, CUR_RECONCILE.parse_k3_records(k3_rows, bad_unit_inst), tombstones=tombstones
+        )
+        self.assertFalse(report_bad_unit.passed)
+        self.assertTrue(any("PARITY_NON_CANONICAL_UNIT" in a for a in report_bad_unit.anomalies))
+
         # M3: EBS:SnapshotUsage classified as storage (never own_node)!
         snap_row = {
             "identity_line_item_id": "ws-snap-1",

@@ -338,7 +338,7 @@ spec:
               value: /var/run/nexus/ca/metrics/ca.crt
             {{- end }}
             - name: WORKSPACE_CONTROLLER_USAGE_KINDS_JSON
-              value: {{ $inst.core.usageKinds | toJson | quote }}
+              value: {{ include "installation.validatedUsageKindsJson" . | quote }}
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
               value: {{ $telemetryUrl | quote }}
             {{- end }}

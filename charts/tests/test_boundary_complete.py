@@ -611,7 +611,10 @@ def audit_complete_boundary_objects(
         obj_name = str(meta.get("name", ""))
         if kind == "CustomResourceDefinition":
             violations.append(f"W8_CRD_DEFINED: {obj_name}")
-        by_kind_name[(kind, obj_name)] = doc
+        key = (kind, obj_name)
+        if key in by_kind_name:
+            violations.append(f"W6_DUPLICATE_OBJECT: duplicate {kind}/{obj_name}")
+        by_kind_name[key] = doc
 
     # 1. OIDC structured AuthenticationConfiguration ConfigMap (A-05, D19, W15, ring-aware v1beta1/v1).
     oidc_cm = by_kind_name.get(("ConfigMap", f"{release}-oidc-auth"))
@@ -947,6 +950,103 @@ def audit_complete_boundary_objects(
             expected_subjects = [{"kind": "ServiceAccount", "serviceAccount": {"name": release, "namespace": ns}}]
             if not rules or rules[0].get("subjects") != expected_subjects:
                 violations.append(f"W28_FLOWSCHEMA_SUBJECT: expected {expected_subjects!r}, found {rules!r}")
+
+    # 7. Per-Stream controller least-privilege Role and RoleBinding (SPEC.md §5.6 item 1, W37, WS-INST-2).
+    # Must NEVER render cluster-scoped RBAC from charts/boundary.
+    for cluster_rbac_kind in ("ClusterRole", "ClusterRoleBinding"):
+        for leaked in (d for d in docs if d.get("kind") == cluster_rbac_kind):
+            violations.append(
+                f"S56_CLUSTER_RBAC_FORBIDDEN: charts/boundary must not render {cluster_rbac_kind}/"
+                f"{(leaked.get('metadata') or {}).get('name')!r}"
+            )
+
+    ctrl_role = by_kind_name.get(("Role", "workspace-controller"))
+    ctrl_rb = by_kind_name.get(("RoleBinding", "workspace-controller"))
+    expected_access_secret = f"{release}-access"
+    ctrl_ns = inst["controller"]["namespace"]
+    ctrl_sa = inst["controller"]["serviceAccount"]
+
+    if ctrl_role is None:
+        violations.append("S56_CONTROLLER_ROLE_MISSING: Role/workspace-controller missing")
+    else:
+        if ctrl_role.get("apiVersion") != "rbac.authorization.k8s.io/v1":
+            violations.append(f"S56_CONTROLLER_ROLE_APIVERSION: {ctrl_role.get('apiVersion')!r}")
+        if (ctrl_role.get("metadata") or {}).get("namespace") != ns:
+            violations.append(
+                f"S56_CONTROLLER_ROLE_NS: expected {ns!r}, found {(ctrl_role.get('metadata') or {}).get('namespace')!r}"
+            )
+        role_rules = ctrl_role.get("rules") or []
+        for rule in role_rules:
+            if not isinstance(rule, dict):
+                violations.append(f"S56_CONTROLLER_ROLE_RULE_TYPE: {rule!r}")
+                continue
+            for field in ("apiGroups", "resources", "verbs"):
+                vals = rule.get(field) or []
+                if "*" in vals:
+                    violations.append(f"S56_CONTROLLER_ROLE_WILDCARD: wildcard in {field}: {rule!r}")
+            if "secrets" in (rule.get("resources") or []):
+                rnames = rule.get("resourceNames") or []
+                if rnames != [expected_access_secret]:
+                    violations.append(
+                        f"S56_CONTROLLER_ROLE_SECRETS_RESOURCENAMES: expected {[expected_access_secret]!r}, found {rnames!r}"
+                    )
+                if any(v in (rule.get("verbs") or []) for v in ("list", "create", "update", "patch", "delete", "*")):
+                    violations.append(f"S56_CONTROLLER_ROLE_SECRETS_OVERPRIV: {rule!r}")
+            if "persistentvolumeclaims" in (rule.get("resources") or []):
+                if any(v in (rule.get("verbs") or []) for v in ("create", "update", "patch", "delete", "*")):
+                    violations.append(f"W37_CONTROLLER_ROLE_PVC_WRITE_FORBIDDEN: {rule!r}")
+        expected_rules = [
+            {
+                "apiGroups": [""],
+                "resources": ["secrets"],
+                "resourceNames": [expected_access_secret],
+                "verbs": ["get", "watch"],
+            },
+            {
+                "apiGroups": [""],
+                "resources": ["pods"],
+                "verbs": ["get", "list", "watch", "delete"],
+            },
+            {
+                "apiGroups": [""],
+                "resources": ["persistentvolumeclaims"],
+                "verbs": ["get", "list", "watch"],
+            },
+        ]
+        if role_rules != expected_rules:
+            violations.append(
+                f"S56_CONTROLLER_ROLE_RULES_MISMATCH: expected {expected_rules!r}, found {role_rules!r}"
+            )
+
+    if ctrl_rb is None:
+        violations.append("S56_CONTROLLER_RB_MISSING: RoleBinding/workspace-controller missing")
+    else:
+        if ctrl_rb.get("apiVersion") != "rbac.authorization.k8s.io/v1":
+            violations.append(f"S56_CONTROLLER_RB_APIVERSION: {ctrl_rb.get('apiVersion')!r}")
+        if (ctrl_rb.get("metadata") or {}).get("namespace") != ns:
+            violations.append(
+                f"S56_CONTROLLER_RB_NS: expected {ns!r}, found {(ctrl_rb.get('metadata') or {}).get('namespace')!r}"
+            )
+        expected_role_ref = {
+            "apiGroup": "rbac.authorization.k8s.io",
+            "kind": "Role",
+            "name": "workspace-controller",
+        }
+        if ctrl_rb.get("roleRef") != expected_role_ref:
+            violations.append(
+                f"S56_CONTROLLER_RB_ROLEREF: expected {expected_role_ref!r}, found {ctrl_rb.get('roleRef')!r}"
+            )
+        expected_rb_subjects = [
+            {
+                "kind": "ServiceAccount",
+                "name": ctrl_sa,
+                "namespace": ctrl_ns,
+            }
+        ]
+        if ctrl_rb.get("subjects") != expected_rb_subjects:
+            violations.append(
+                f"S56_CONTROLLER_RB_SUBJECTS: expected {expected_rb_subjects!r}, found {ctrl_rb.get('subjects')!r}"
+            )
 
     return sorted(violations)
 
@@ -1638,6 +1738,69 @@ class BoundaryCompleteTests(unittest.TestCase):
         i_bad_gw["installation"]["entry"]["gateway"] = "missing-slash"
         cases.append(("malformed_entry_gateway", VCLUSTER_VALUES_CHART, i_bad_gw, base_stream, "must be namespace/name"))
 
+        # 12. WS-INST-2 fail-closed controller.namespace and controller.serviceAccount validation.
+        i_no_ctrl = copy.deepcopy(base_inst)
+        del i_no_ctrl["installation"]["controller"]
+        cases.append(("controller_missing", BOUNDARY_CHART, i_no_ctrl, base_stream, "installation.controller is required"))
+
+        i_nonmap_ctrl = copy.deepcopy(base_inst)
+        i_nonmap_ctrl["installation"]["controller"] = "not-a-map"
+        cases.append(("controller_non_map", BOUNDARY_CHART, i_nonmap_ctrl, base_stream, "must be a map"))
+
+        i_int_ctrl_ns = copy.deepcopy(base_inst)
+        i_int_ctrl_ns["installation"]["controller"]["namespace"] = 123
+        cases.append(
+            (
+                "controller_ns_non_string",
+                BOUNDARY_CHART,
+                i_int_ctrl_ns,
+                base_stream,
+                "must be a string matching an RFC 1123 DNS label",
+            )
+        )
+
+        i_bad_ctrl_ns = copy.deepcopy(base_inst)
+        i_bad_ctrl_ns["installation"]["controller"]["namespace"] = "stream-collide"
+        cases.append(
+            ("controller_ns_stream_prefix", BOUNDARY_CHART, i_bad_ctrl_ns, base_stream, "reserved stream-* prefix")
+        )
+
+        i_bad_ctrl_ns_fmt = copy.deepcopy(base_inst)
+        i_bad_ctrl_ns_fmt["installation"]["controller"]["namespace"] = "Bad_NS"
+        cases.append(
+            (
+                "controller_ns_invalid_dns",
+                BOUNDARY_CHART,
+                i_bad_ctrl_ns_fmt,
+                base_stream,
+                "valid RFC 1123 DNS label",
+            )
+        )
+
+        i_bad_ctrl_sa = copy.deepcopy(base_inst)
+        i_bad_ctrl_sa["installation"]["controller"]["serviceAccount"] = ""
+        cases.append(
+            (
+                "controller_sa_empty",
+                BOUNDARY_CHART,
+                i_bad_ctrl_sa,
+                base_stream,
+                "installation.controller.serviceAccount is required",
+            )
+        )
+
+        i_bad_ctrl_sa_fmt = copy.deepcopy(base_inst)
+        i_bad_ctrl_sa_fmt["installation"]["controller"]["serviceAccount"] = "INVALID_SA!"
+        cases.append(
+            (
+                "controller_sa_invalid_dns",
+                BOUNDARY_CHART,
+                i_bad_ctrl_sa_fmt,
+                base_stream,
+                "valid RFC 1123 DNS subdomain",
+            )
+        )
+
         for case_name, chart_dir, i_doc, s_doc, expected_err in cases:
             with self.subTest(case=case_name):
                 with tempfile.TemporaryDirectory() as tmp:
@@ -1930,6 +2093,97 @@ class BoundaryCompleteTests(unittest.TestCase):
                 sp["spec"]["spiffeIDTemplate"] = bad_tpl
                 v = _audit_b(mutated, lp_stream)
                 self.assertTrue(any("W17_SPIFFE_TEMPLATE" in m for m in v), v)
+
+        # 11. WS-INST-2 per-Stream controller RBAC planted faults (SPEC.md §5.6 item 1, W37).
+        with self.subTest(fault="wildcard secret read without resourceNames"):
+            mutated = copy.deepcopy(lp_b)
+            role = next(d for d in mutated if d["kind"] == "Role" and d["metadata"]["name"] == "workspace-controller")
+            role["rules"][0].pop("resourceNames")
+            role["rules"][0]["verbs"].append("list")
+            v = _audit_b(mutated, lp_stream)
+            self.assertTrue(any("S56_CONTROLLER_ROLE_SECRETS_RESOURCENAMES" in m for m in v), v)
+            self.assertTrue(any("S56_CONTROLLER_ROLE_SECRETS_OVERPRIV" in m for m in v), v)
+
+        with self.subTest(fault="PVC delete verb or wildcard rule or ClusterRole leak"):
+            mutated = copy.deepcopy(lp_b)
+            role = next(d for d in mutated if d["kind"] == "Role" and d["metadata"]["name"] == "workspace-controller")
+            role["rules"][2]["verbs"].append("delete")
+            role["rules"].append({"apiGroups": ["*"], "resources": ["*"], "verbs": ["*"]})
+            mutated.append({"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRole", "metadata": {"name": "cluster-admin-leak"}})
+            v = _audit_b(mutated, lp_stream)
+            self.assertTrue(any("W37_CONTROLLER_ROLE_PVC_WRITE_FORBIDDEN" in m for m in v), v)
+            self.assertTrue(any("S56_CONTROLLER_ROLE_WILDCARD" in m for m in v), v)
+            self.assertTrue(any("S56_CLUSTER_RBAC_FORBIDDEN" in m for m in v), v)
+
+        with self.subTest(fault="RoleBinding binds wrong controller ServiceAccount or namespace"):
+            mutated = copy.deepcopy(lp_b)
+            rb = next(d for d in mutated if d["kind"] == "RoleBinding" and d["metadata"]["name"] == "workspace-controller")
+            rb["subjects"][0]["namespace"] = "wrong-ns"
+            rb["subjects"][0]["name"] = "cluster-admin"
+            v = _audit_b(mutated, lp_stream)
+            self.assertTrue(any("S56_CONTROLLER_RB_SUBJECTS" in m for m in v), v)
+
+    def test_ws_inst_2_per_stream_controller_rbac_standalone_and_kernel_integrated(self) -> None:
+        """Explicitly proves per-Stream Role/RoleBinding across standalone and kernel-integrated fixtures."""
+        all_sets = [
+            ("standalone", FIXTURES_DIR / "standalone" / "installation.yaml", FIXTURES_DIR / "standalone" / "streams"),
+            ("nordwerk", FIXTURES_DIR / "nordwerk" / "installation.yaml", FIXTURES_DIR / "nordwerk" / "streams"),
+            ("suedlicht", FIXTURES_DIR / "suedlicht" / "installation.yaml", FIXTURES_DIR / "suedlicht" / "streams"),
+        ]
+        for label, inst_path, streams_dir in all_sets:
+            inst = yaml.safe_load(inst_path.read_text(encoding="utf-8"))["installation"]
+            for stream_path in sorted(streams_dir.glob("*.yaml")):
+                stream = yaml.safe_load(stream_path.read_text(encoding="utf-8"))["stream"]
+                name = stream["name"]
+                ns = f"stream-{name}"
+                with self.subTest(fixture=label, stream=name, usesKernel=stream["usesKernel"]):
+                    _, docs = BOUNDARY.render_boundary([inst_path, stream_path], f"vc-{name}")
+                    roles = [d for d in docs if d["kind"] == "Role" and d["metadata"]["name"] == "workspace-controller"]
+                    rbs = [
+                        d
+                        for d in docs
+                        if d["kind"] == "RoleBinding" and d["metadata"]["name"] == "workspace-controller"
+                    ]
+                    self.assertEqual(len(roles), 1)
+                    self.assertEqual(len(rbs), 1)
+                    role = roles[0]
+                    rb = rbs[0]
+                    self.assertEqual(role["metadata"]["namespace"], ns)
+                    self.assertEqual(rb["metadata"]["namespace"], ns)
+                    self.assertEqual(
+                        rb["subjects"],
+                        [
+                            {
+                                "kind": "ServiceAccount",
+                                "name": inst["controller"]["serviceAccount"],
+                                "namespace": inst["controller"]["namespace"],
+                            }
+                        ],
+                    )
+                    self.assertEqual(
+                        rb["roleRef"],
+                        {
+                            "apiGroup": "rbac.authorization.k8s.io",
+                            "kind": "Role",
+                            "name": "workspace-controller",
+                        },
+                    )
+                    secret_rules = [r for r in role["rules"] if "secrets" in r.get("resources", [])]
+                    self.assertEqual(
+                        secret_rules,
+                        [
+                            {
+                                "apiGroups": [""],
+                                "resources": ["secrets"],
+                                "resourceNames": [f"vc-{name}-access"],
+                                "verbs": ["get", "watch"],
+                            }
+                        ],
+                    )
+                    self.assertEqual(
+                        [d for d in docs if d["kind"] in ("ClusterRole", "ClusterRoleBinding")],
+                        [],
+                    )
 
 
 if __name__ == "__main__":

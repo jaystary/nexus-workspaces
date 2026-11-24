@@ -62,16 +62,16 @@ installation:
     usageKinds:
       cpu:
         name: compute_core_sec
-        unit: millicore-second
+        unit: mcpu-s
       memory:
         name: ram_mb_sec
-        unit: megabyte-second
+        unit: mib-s
       storage:
         name: disk_gb_day
-        unit: gigabyte-day
+        unit: gib-h
       ownNode:
         name: dedicated_host_min
-        unit: host-minute
+        unit: node-s
   entry:
     gateway: ingress-mesh/tenant-gw
     dataPlaneNamespace: ingress-mesh

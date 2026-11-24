@@ -631,7 +631,7 @@ fn subsystems_config_supports_standalone_zero_kernel_and_full_six_loops_and_fail
     );
     full_env.insert(
         "WORKSPACE_CONTROLLER_USAGE_KINDS_JSON",
-        r#"{"cpu":{"name":"host_cpu_mcpu_h","unit":"mcpu-hour"},"memory":{"name":"host_mem_mib_h","unit":"mib-hour"},"storage":{"name":"host_vol_gib_h","unit":"gib-hour"},"ownNode":{"name":"host_node_h","unit":"node-hour"}}"#,
+        r#"{"cpu":{"name":"host_cpu_mcpu_s","unit":"mcpu-s"},"memory":{"name":"host_mem_mib_s","unit":"mib-s"},"storage":{"name":"host_vol_gib_h","unit":"gib-h"},"ownNode":{"name":"host_node_s","unit":"node-s"}}"#,
     );
 
     let full = ServeSubsystemsConfig::from_controller_config_and_env(&ctrl, |k| {
@@ -1132,7 +1132,7 @@ async fn production_in_cluster_leader_spawner_wires_exact_standalone_and_six_loo
             }
             "WORKSPACE_CONTROLLER_METRICS_QUERY_URL" => Some(metrics_url.clone()),
             "WORKSPACE_CONTROLLER_USAGE_KINDS_JSON" => Some(
-                r#"{"cpu":{"name":"host_cpu_mcpu_h","unit":"mcpu-hour"},"memory":{"name":"host_mem_mib_h","unit":"mib-hour"},"storage":{"name":"host_vol_gib_h","unit":"gib-hour"},"ownNode":{"name":"host_node_h","unit":"node-hour"}}"#
+                r#"{"cpu":{"name":"host_cpu_mcpu_s","unit":"mcpu-s"},"memory":{"name":"host_mem_mib_s","unit":"mib-s"},"storage":{"name":"host_vol_gib_h","unit":"gib-h"},"ownNode":{"name":"host_node_s","unit":"node-s"}}"#
                     .to_owned(),
             ),
             _ => standalone_env.get(k).map(|v| (*v).to_owned()),

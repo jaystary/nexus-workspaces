@@ -1161,6 +1161,76 @@ class InstallationControllerChartTests(unittest.TestCase):
         pre_ci_line = next(line for line in mk_text.splitlines() if line.startswith("pre-ci:"))
         self.assertNotIn("controller-image", pre_ci_line)
 
+    def test_ws_inst_2_usage_kinds_non_canonical_unit_fails_closed(self) -> None:
+        def _render_expect_fail(mutated_doc: dict[str, Any], expected_err: str, label: str) -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                vp = Path(tmp) / "inst.yaml"
+                vp.write_text(yaml.safe_dump(mutated_doc, sort_keys=False), encoding="utf-8")
+                proc = subprocess.run(
+                    [
+                        "helm",
+                        "template",
+                        "bad-unit",
+                        str(CHART_DIR),
+                        "-f",
+                        str(vp),
+                        "--set",
+                        f"controller.image.digest={TEST_CTRL_DIGEST}",
+                        "--set",
+                        f"controller.spire.helperImage.digest={TEST_HELPER_DIGEST}",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+            self.assertNotEqual(proc.returncode, 0, f"expected helm template failure for {label}")
+            self.assertIn(expected_err, proc.stderr, f"unexpected stderr for {label}: {proc.stderr}")
+
+        for kind_key, bad_unit, expected_unit in (
+            ("cpu", "mcpu-hour", "mcpu-s"),
+            ("memory", "mib-hour", "mib-s"),
+            ("storage", "gib-hour", "gib-h"),
+            ("ownNode", "node-hour", "node-s"),
+        ):
+            with self.subTest(kind=kind_key, bad_unit=bad_unit):
+                bad_doc = copy.deepcopy(self.nordwerk_doc)
+                bad_doc["installation"]["core"]["usageKinds"][kind_key]["unit"] = bad_unit
+                _render_expect_fail(bad_doc, expected_unit, f"{kind_key}={bad_unit}")
+
+        # W21 / additionalProperties parity: extra child key (pricePerUnit) must fail closed at Helm render time!
+        with self.subTest(case="w21_extra_child_price_field"):
+            bad_doc = copy.deepcopy(self.nordwerk_doc)
+            bad_doc["installation"]["core"]["usageKinds"]["cpu"]["pricePerUnit"] = 0.05
+            _render_expect_fail(bad_doc, "only name and unit are allowed", "w21_extra_child_price_field")
+
+        with self.subTest(case="extra_top_level_usage_kind"):
+            bad_doc = copy.deepcopy(self.nordwerk_doc)
+            bad_doc["installation"]["core"]["usageKinds"]["gpu"] = {"name": "host_gpu", "unit": "gpu-s"}
+            _render_expect_fail(bad_doc, 'unexpected key "gpu"', "extra_top_level_usage_kind")
+
+        with self.subTest(case="duplicate_usage_kind_name"):
+            bad_doc = copy.deepcopy(self.nordwerk_doc)
+            bad_doc["installation"]["core"]["usageKinds"]["memory"]["name"] = bad_doc["installation"]["core"][
+                "usageKinds"
+            ]["cpu"]["name"]
+            _render_expect_fail(bad_doc, "four distinct names", "duplicate_usage_kind_name")
+
+        with self.subTest(case="missing_own_node_kind"):
+            bad_doc = copy.deepcopy(self.nordwerk_doc)
+            del bad_doc["installation"]["core"]["usageKinds"]["ownNode"]
+            _render_expect_fail(bad_doc, "usageKinds.ownNode is required", "missing_own_node_kind")
+
+        for label, bad_val in (("int_unit", 123), ("bool_false_unit", False)):
+            with self.subTest(case=label):
+                bad_doc = copy.deepcopy(self.nordwerk_doc)
+                bad_doc["installation"]["core"]["usageKinds"]["cpu"]["unit"] = bad_val
+                _render_expect_fail(bad_doc, "must be a string", label)
+
+        with self.subTest(case="bool_false_name"):
+            bad_doc = copy.deepcopy(self.nordwerk_doc)
+            bad_doc["installation"]["core"]["usageKinds"]["cpu"]["name"] = False
+            _render_expect_fail(bad_doc, "must be a string", "bool_false_name")
+
 
 if __name__ == "__main__":
     unittest.main()

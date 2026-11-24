@@ -593,3 +593,66 @@ service
 {{- end -}}
 {{- $kid -}}
 {{- end -}}
+
+{{/*
+Feature: WS-INST-2
+Validates `installation.core.usageKinds` against the exact canonical integer units emitted by
+`workspace-controller` (`mcpu-s`, `mib-s`, `gib-h`, `node-s`; SPEC.md §9) and four distinct
+valid usage kind names before emitting `WORKSPACE_CONTROLLER_USAGE_KINDS_JSON`.
+*/}}
+{{- define "installation.validatedUsageKindsJson" -}}
+{{- $core := required "installation.core is required" .Values.installation.core -}}
+{{- $uk := required "installation.core.usageKinds is required" $core.usageKinds -}}
+{{- if not (kindIs "map" $uk) -}}
+  {{- fail "installation.core.usageKinds must be a map" -}}
+{{- end -}}
+{{- $expected := dict "cpu" "mcpu-s" "memory" "mib-s" "storage" "gib-h" "ownNode" "node-s" -}}
+{{- $seenNames := dict -}}
+{{- $sanitized := dict -}}
+{{- range $kindKey := list "cpu" "memory" "storage" "ownNode" -}}
+  {{- $expectedUnit := index $expected $kindKey -}}
+  {{- if not (hasKey $uk $kindKey) -}}
+    {{- fail (printf "installation.core.usageKinds.%s is required" $kindKey) -}}
+  {{- end -}}
+  {{- $spec := index $uk $kindKey -}}
+  {{- if not (kindIs "map" $spec) -}}
+    {{- fail (printf "installation.core.usageKinds.%s must be a map" $kindKey) -}}
+  {{- end -}}
+  {{- range $childKey, $_ := $spec -}}
+    {{- if and (ne $childKey "name") (ne $childKey "unit") -}}
+      {{- fail (printf "unexpected key %q in installation.core.usageKinds.%s (only name and unit are allowed; W21)" $childKey $kindKey) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if not (hasKey $spec "name") -}}
+    {{- fail (printf "installation.core.usageKinds.%s.name is required" $kindKey) -}}
+  {{- end -}}
+  {{- $kName := index $spec "name" -}}
+  {{- if not (kindIs "string" $kName) -}}
+    {{- fail (printf "installation.core.usageKinds.%s.name must be a string, got %v (%T)" $kindKey $kName $kName) -}}
+  {{- end -}}
+  {{- if not (regexMatch "^[a-z][a-z0-9._-]{0,63}$" $kName) -}}
+    {{- fail (printf "installation.core.usageKinds.%s.name must match ^[a-z][a-z0-9._-]{0,63}$, got %q" $kindKey $kName) -}}
+  {{- end -}}
+  {{- if hasKey $seenNames $kName -}}
+    {{- fail (printf "installation.core.usageKinds must declare four distinct names (duplicate %q)" $kName) -}}
+  {{- end -}}
+  {{- $_ := set $seenNames $kName true -}}
+  {{- if not (hasKey $spec "unit") -}}
+    {{- fail (printf "installation.core.usageKinds.%s.unit is required" $kindKey) -}}
+  {{- end -}}
+  {{- $kUnit := index $spec "unit" -}}
+  {{- if not (kindIs "string" $kUnit) -}}
+    {{- fail (printf "installation.core.usageKinds.%s.unit must be a string equal to %q, got %v (%T)" $kindKey $expectedUnit $kUnit $kUnit) -}}
+  {{- end -}}
+  {{- if ne $kUnit $expectedUnit -}}
+    {{- fail (printf "installation.core.usageKinds.%s.unit must equal canonical emitted unit %q, got %q (SPEC.md §9)" $kindKey $expectedUnit $kUnit) -}}
+  {{- end -}}
+  {{- $_ := set $sanitized $kindKey (dict "name" $kName "unit" $kUnit) -}}
+{{- end -}}
+{{- range $extraKey, $_ := $uk -}}
+  {{- if not (hasKey $expected $extraKey) -}}
+    {{- fail (printf "unexpected key %q in installation.core.usageKinds" $extraKey) -}}
+  {{- end -}}
+{{- end -}}
+{{- $sanitized | toJson -}}
+{{- end -}}

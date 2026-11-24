@@ -9,7 +9,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::declarations::{
-    IdentityTarget, InstallationFile, StreamFile, TombstonesFile, TreeSide, ValidationFinding,
+    CANONICAL_CPU_USAGE_UNIT, CANONICAL_MEMORY_USAGE_UNIT, CANONICAL_OWN_NODE_USAGE_UNIT,
+    CANONICAL_STORAGE_USAGE_UNIT, IdentityTarget, InstallationFile, StreamFile, TombstonesFile,
+    TreeSide, ValidationFinding,
 };
 use crate::domain::{AccessMode, Lifecycle};
 use crate::quantities::{
@@ -1092,6 +1094,59 @@ fn check_installation_consistency_and_w31(
                 "`controllerSpiffeId` must be distinct from `kernelSpiffeId` (`K2`)",
             );
         }
+
+        // WS-INST-2 / SPEC.md §9: enforce exact canonical emitted units on `core.usageKinds` so
+        // declarations can never disagree with `workspace-controller`'s integer metering units
+        // (`nexus_v2` stores declared units verbatim without conversion), and require four distinct
+        // usage kind names.
+        let mut seen_usage_kind_names = BTreeSet::new();
+        for (kind_key, spec, expected_unit) in [
+            ("cpu", &core.usage_kinds.cpu, CANONICAL_CPU_USAGE_UNIT),
+            (
+                "memory",
+                &core.usage_kinds.memory,
+                CANONICAL_MEMORY_USAGE_UNIT,
+            ),
+            (
+                "storage",
+                &core.usage_kinds.storage,
+                CANONICAL_STORAGE_USAGE_UNIT,
+            ),
+            (
+                "ownNode",
+                &core.usage_kinds.own_node,
+                CANONICAL_OWN_NODE_USAGE_UNIT,
+            ),
+        ] {
+            if spec.unit != expected_unit {
+                let ptr = format!("/installation/core/usageKinds/{kind_key}/unit");
+                push_head(
+                    findings,
+                    head_inst,
+                    &ptr,
+                    "usage-kind-unit-mismatch",
+                    "W14",
+                    format!(
+                        "`installation.core.usageKinds.{kind_key}.unit` must equal canonical emitted unit `{expected_unit}`, got `{}` (`SPEC.md` §9)",
+                        spec.unit
+                    ),
+                );
+            }
+            if !seen_usage_kind_names.insert(spec.name.as_str()) {
+                let ptr = format!("/installation/core/usageKinds/{kind_key}/name");
+                push_head(
+                    findings,
+                    head_inst,
+                    &ptr,
+                    "duplicate-usage-kind-name",
+                    "W14",
+                    format!(
+                        "`installation.core.usageKinds.{kind_key}.name` (`{}`) must be distinct across `cpu`, `memory`, `storage`, and `ownNode` (`SPEC.md` §9)",
+                        spec.name
+                    ),
+                );
+            }
+        }
     } else {
         for entry in &head.streams {
             if entry.loaded.doc.stream.uses_kernel {
@@ -1454,10 +1509,10 @@ installation:
     spiffeTrustBundleConfigMap: trust-sys/bundle
     metricsQuery: https://metrics.sample.example.org/api/v1/query
     usageKinds:
-      cpu: {name: host_cpu, unit: mcpu-h}
-      memory: {name: host_mem, unit: mib-h}
+      cpu: {name: host_cpu, unit: mcpu-s}
+      memory: {name: host_mem, unit: mib-s}
       storage: {name: host_vol, unit: gib-h}
-      ownNode: {name: host_node, unit: node-h}
+      ownNode: {name: host_node, unit: node-s}
   entry:
     gateway: entry-sys/gw
     dataPlaneNamespace: entry-sys
@@ -1907,5 +1962,100 @@ installation:
         assert_eq!(findings[0].code, "uses-kernel-requires-core");
         assert_eq!(findings[0].rule_ref, "W20");
         assert_eq!(findings[0].path, "streams/beta.yaml");
+    }
+
+    #[test]
+    fn usage_kinds_reject_non_canonical_units_in_schema_and_pr_validation() {
+        // 1. Single-file schema validator (`declarations.rs`) rejects each non-canonical unit.
+        for (old, bad, expected) in [
+            ("unit: mcpu-s", "unit: mcpu-hour", "mcpu-s"),
+            ("unit: mib-s", "unit: mib-hour", "mib-s"),
+            ("unit: gib-h", "unit: gib-hour", "gib-h"),
+            ("unit: node-s", "unit: node-hour", "node-s"),
+        ] {
+            let mutated_yaml = sample_installation_yaml().replacen(old, bad, 1);
+            let (val, spans) = parse_strict_yaml_with_spans(&mutated_yaml).unwrap();
+            let (doc, findings) =
+                validate_installation_value(&val, &spans, "installation.yaml", TreeSide::Head);
+            assert!(doc.is_none(), "expected rejection for {bad}");
+            assert_eq!(
+                findings.len(),
+                1,
+                "unexpected findings for {bad}: {findings:?}"
+            );
+            assert_eq!(findings[0].code, "schema-invalid-const");
+            assert!(
+                findings[0].message.contains(expected),
+                "message should name canonical unit `{expected}`: {}",
+                findings[0].message
+            );
+        }
+
+        // 2. Cross-file PR validator (`validate.rs`) ALSO rejects non-canonical units even if a
+        //    caller constructs `DeclarationSet` programmatically bypassing `validate_installation_value`.
+        let opts = ValidationOptions::default();
+        let base = make_set(&[], &[]);
+        type UnitAccessor = fn(&mut crate::declarations::UsageKindsSpec) -> &mut String;
+        let cases: [(&str, &str, &str, UnitAccessor); 4] = [
+            ("cpu", "mcpu-hour", CANONICAL_CPU_USAGE_UNIT, |uk| {
+                &mut uk.cpu.unit
+            }),
+            ("memory", "mib-hour", CANONICAL_MEMORY_USAGE_UNIT, |uk| {
+                &mut uk.memory.unit
+            }),
+            ("storage", "gib-hour", CANONICAL_STORAGE_USAGE_UNIT, |uk| {
+                &mut uk.storage.unit
+            }),
+            (
+                "ownNode",
+                "node-hour",
+                CANONICAL_OWN_NODE_USAGE_UNIT,
+                |uk| &mut uk.own_node.unit,
+            ),
+        ];
+        for (kind_key, bad_unit, expected_unit, accessor) in cases {
+            let mut head = make_set(&[], &[]);
+            let core = head
+                .installation
+                .as_mut()
+                .unwrap()
+                .doc
+                .installation
+                .core
+                .as_mut()
+                .unwrap();
+            *accessor(&mut core.usage_kinds) = bad_unit.to_owned();
+            let findings = validate_declaration_pr(&base, &head, &opts);
+            assert_eq!(
+                findings.len(),
+                1,
+                "expected 1 finding for {kind_key}={bad_unit}, got {findings:?}"
+            );
+            assert_eq!(findings[0].code, "usage-kind-unit-mismatch");
+            assert_eq!(findings[0].rule_ref, "W14");
+            assert!(findings[0].message.contains(expected_unit));
+            assert!(findings[0].message.contains(bad_unit));
+        }
+
+        // 3. Duplicate usageKind names are also rejected by `validate.rs`.
+        let mut head_dup = make_set(&[], &[]);
+        let core = head_dup
+            .installation
+            .as_mut()
+            .unwrap()
+            .doc
+            .installation
+            .core
+            .as_mut()
+            .unwrap();
+        core.usage_kinds.memory.name = core.usage_kinds.cpu.name.clone();
+        let dup_findings = validate_declaration_pr(&base, &head_dup, &opts);
+        assert_eq!(
+            dup_findings.len(),
+            1,
+            "expected 1 finding, got {dup_findings:?}"
+        );
+        assert_eq!(dup_findings[0].code, "duplicate-usage-kind-name");
+        assert_eq!(dup_findings[0].rule_ref, "W14");
     }
 }

@@ -312,7 +312,6 @@ def extract_vocabulary(fixture_dir: Path) -> set[str]:
         vocab.add(inst["identity"]["service"])
     for kind_cfg in inst["core"]["usageKinds"].values():
         vocab.add(kind_cfg["name"])
-        vocab.add(kind_cfg["unit"])
     vocab.update(inst["delivery"]["catalogSources"])
     vocab.update(inst["sizes"].keys())
     vocab.update(inst["runtimes"]["allowed"])
@@ -347,7 +346,7 @@ def extract_vocabulary(fixture_dir: Path) -> set[str]:
 # Every invalid counter-example fixture is mapped to:
 #   relative_path_under_fixtures_invalid -> (schema_rel, expected_keywords_set, expected_instance_path)
 INVALID_FIXTURE_EXPECTATIONS: dict[str, tuple[str, set[str], tuple[Any, ...]]] = {
-    # installation (28)
+    # installation (33)
     "installation/extra-top-level-property.yaml": (
         "installation.schema.json",
         {"additionalProperties"},
@@ -502,6 +501,16 @@ INVALID_FIXTURE_EXPECTATIONS: dict[str, tuple[str, set[str], tuple[Any, ...]]] =
         "installation.schema.json",
         {"maxLength"},
         ("installation", "entry", "domain"),
+    ),
+    "installation/invalid-usage-kind-cpu-unit.yaml": (
+        "installation.schema.json",
+        {"const"},
+        ("installation", "core", "usageKinds", "cpu", "unit"),
+    ),
+    "installation/invalid-usage-kind-own-node-unit.yaml": (
+        "installation.schema.json",
+        {"const"},
+        ("installation", "core", "usageKinds", "ownNode", "unit"),
     ),
     # stream (31)
     "stream/extra-top-level-property.yaml": (
@@ -1425,6 +1434,39 @@ class SchemaSuiteTest(unittest.TestCase):
                 "const"
             ),
         )
+        _mutate_and_verify(
+            "drop_usageKinds_cpu_unit_const",
+            "installation.schema.json",
+            "installation/invalid-usage-kind-cpu-unit.yaml",
+            lambda s: s["properties"]["installation"]["properties"]["core"]["properties"]["usageKinds"]["properties"][
+                "cpu"
+            ]["properties"]["unit"].pop("const"),
+        )
+        _mutate_and_verify(
+            "drop_usageKinds_ownNode_unit_const",
+            "installation.schema.json",
+            "installation/invalid-usage-kind-own-node-unit.yaml",
+            lambda s: s["properties"]["installation"]["properties"]["core"]["properties"]["usageKinds"]["properties"][
+                "ownNode"
+            ]["properties"]["unit"].pop("const"),
+        )
+
+        # Also verify memory.unit and storage.unit reject non-canonical units (`mib-hour`, `gib-hour`).
+        base_inst = load_yaml(FIXTURES_DIR / "nordwerk" / "installation.yaml")
+        for kind_key, bad_unit in (
+            ("cpu", "mcpu-hour"),
+            ("memory", "mib-hour"),
+            ("storage", "gib-hour"),
+            ("ownNode", "node-hour"),
+        ):
+            with self.subTest(usage_kind=kind_key, bad_unit=bad_unit):
+                bad_inst = copy.deepcopy(base_inst)
+                bad_inst["installation"]["core"]["usageKinds"][kind_key]["unit"] = bad_unit
+                errs = list(self.validators["installation.schema.json"].iter_errors(bad_inst))
+                self.assertEqual(
+                    [(e.validator, tuple(e.absolute_path)) for e in errs],
+                    [("const", ("installation", "core", "usageKinds", kind_key, "unit"))],
+                )
         _mutate_and_verify(
             "drop_cidrs_apiServerPort_required",
             "installation.schema.json",

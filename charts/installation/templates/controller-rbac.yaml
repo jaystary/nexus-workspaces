@@ -13,8 +13,9 @@ Least-privilege Kubernetes identity and RBAC for `workspace-controller` (SPEC.md
   - Cluster-wide read-only ClusterRole + ClusterRoleBinding:
       * Strictly `get`/`list`/`watch` ONLY (zero write/delete verbs, zero Secrets, zero `*` wildcards,
         zero `cluster-admin`, zero delete on Namespace/PV/PVC per W37)
-      * Per-Stream `stream-<name>` permissions (`vc-<name>-access` Secret get/watch by resourceNames
-        and synced Pod delete) remain scoped to each Stream namespace per SPEC.md §5.6 item 1.
+      * Per-Stream `stream-<name>` permissions (`vc-<name>-access` Secret get/watch by resourceNames,
+        synced Pod get/list/watch/delete, and read-only PersistentVolumeClaim get/list/watch) remain
+        scoped to each Stream namespace via `charts/boundary` per SPEC.md §5.6 item 1.
 */ -}}
 {{- $hasCore := eq (include "installation.hasCore" .) "true" -}}
 {{- $ctrlNs := required "installation.controller.namespace is required" .Values.installation.controller.namespace -}}

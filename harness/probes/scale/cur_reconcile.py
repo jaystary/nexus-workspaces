@@ -89,38 +89,20 @@ SENSITIVE_IDENTITY_COLUMNS: frozenset[str] = frozenset(
     }
 )
 
-# Conversion factors from AWS CUR base units (vCPU-hour, GB-hour, instance-hour) to declared K3 units.
+# Exact canonical K3 units emitted by workspace-controller (SPEC.md §9, WS-INST-2)
+# and their conversion factors from AWS CUR base units (vCPU-hour, GB-hour, instance-hour).
+CANONICAL_USAGE_KIND_UNITS: dict[str, str] = {
+    "cpu": "mcpu-s",
+    "memory": "mib-s",
+    "storage": "gib-h",
+    "ownNode": "node-s",
+}
+
 _UNIT_FACTORS: dict[str, dict[str, float]] = {
-    "cpu": {
-        "mcpu-hour": 1000.0,
-        "millicore-hour": 1000.0,
-        "millicore-second": 3_600_000.0,
-        "cpu-hour": 1.0,
-        "vcpu-hour": 1.0,
-        "core-second": 3600.0,
-    },
-    "memory": {
-        "mib-hour": 1024.0,
-        "mb-hour": 1000.0,
-        "megabyte-second": 1024.0 * 3600.0,
-        "mib-second": 1024.0 * 3600.0,
-        "gib-hour": 1.0,
-        "gb-hour": 1.0,
-    },
-    "storage": {
-        "gib-hour": 1.0,
-        "gb-hour": 1.0,
-        "gigabyte-day": 1.0 / 24.0,
-        "gib-day": 1.0 / 24.0,
-        "gb-month": 1.0 / 730.0,
-    },
-    "ownNode": {
-        "node-hour": 1.0,
-        "instance-hour": 1.0,
-        "host-hour": 1.0,
-        "host-minute": 60.0,
-        "node-minute": 60.0,
-    },
+    "cpu": {"mcpu-s": 3_600_000.0},
+    "memory": {"mib-s": 1024.0 * 3600.0},
+    "storage": {"gib-h": 1.0},
+    "ownNode": {"node-s": 3600.0},
 }
 
 
@@ -623,7 +605,7 @@ def _pod_compute_subrole(usage_type: str) -> str:
 
 def _convert_cur_usage_to_k3_units(role: str, cur_amount: float, declared_unit: str) -> float | None:
     unit_map = _UNIT_FACTORS.get(role, {})
-    factor = unit_map.get(declared_unit.strip().lower())
+    factor = unit_map.get(declared_unit)
     if factor is None:
         return None
     return cur_amount * factor
@@ -951,7 +933,12 @@ def reconcile_cur_with_k3(
                         continue
                     declared_unit = str(usage_kinds_cfg[role]["unit"])
                     expected_k3 = _convert_cur_usage_to_k3_units(role, cur_val, declared_unit)
-                    if expected_k3 is not None and expected_k3 > 0.0:
+                    if expected_k3 is None:
+                        issues.append(
+                            f"PARITY_NON_CANONICAL_UNIT: {s_name} @ {hour} role={role} declared unit "
+                            f"{declared_unit!r} != canonical {CANONICAL_USAGE_KIND_UNITS[role]!r} (SPEC.md §9)"
+                        )
+                    elif expected_k3 > 0.0:
                         rel_diff = abs(k3_val - expected_k3) / expected_k3
                         if rel_diff > quantity_tolerance_ratio and not math.isclose(rel_diff, quantity_tolerance_ratio, abs_tol=1e-9):
                             issues.append(

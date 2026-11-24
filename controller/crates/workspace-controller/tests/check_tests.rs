@@ -390,14 +390,16 @@ fn u18_matrix_matches_charts_pins_vcluster_ring_defaults_and_enforces_host_minor
 
 fn expected_schema_code_for_invalid_fixture(category: &str, fname: &str) -> &'static str {
     match (category, fname) {
-        // installation (31)
+        // installation (33)
         ("installation", "extra-top-level-property.yaml")
         | ("installation", "extra-installation-property.yaml")
         | ("installation", "task-budget-field.yaml")
         | ("installation", "price-field-in-usage-kinds.yaml") => "schema-unknown-field",
         ("installation", "bad-schema-version.yaml")
         | ("installation", "invalid-cni-policy-kind.yaml")
-        | ("installation", "invalid-provisioner.yaml") => "schema-invalid-const",
+        | ("installation", "invalid-provisioner.yaml")
+        | ("installation", "invalid-usage-kind-cpu-unit.yaml")
+        | ("installation", "invalid-usage-kind-own-node-unit.yaml") => "schema-invalid-const",
         ("installation", "factory-name-31-chars.yaml")
         | ("installation", "identity-missing-group-scheme-placeholder.yaml")
         | ("installation", "bad-image-digest.yaml")
@@ -468,10 +470,10 @@ fn expected_schema_code_for_invalid_fixture(category: &str, fname: &str) -> &'st
 }
 
 #[test]
-fn exact_schema_parity_rejects_all_68_invalid_declaration_fixtures() {
+fn exact_schema_parity_rejects_all_70_invalid_declaration_fixtures() {
     let invalid_root = fixtures_dir().join("invalid");
     let categories = [
-        ("installation", 31usize),
+        ("installation", 33usize),
         ("stream", 31usize),
         ("tombstones", 6usize),
     ];
@@ -580,7 +582,7 @@ fn exact_schema_parity_rejects_all_68_invalid_declaration_fixtures() {
             assert_eq!(report.status, CheckStatus::Failed);
         }
     }
-    assert_eq!(total_checked, 68);
+    assert_eq!(total_checked, 70);
 
     // 3. Positive schema boundary corpus (exact max lengths and boundary values must pass).
     let pr_boundary = PrFixture::from_vocab("nordwerk");
@@ -1337,4 +1339,27 @@ fn standalone_fixture_without_core_passes_and_uses_kernel_without_core_fails_clo
         "usesKernel: true",
     );
     assert_refused(&pr_toggle.run(), "uses-kernel-requires-core", "W20");
+}
+
+#[test]
+fn check_rejects_non_canonical_metering_usage_kind_units_across_all_four_kinds() {
+    for (old_line, bad_line, expected_canonical) in [
+        ("        unit: mcpu-s", "        unit: mcpu-hour", "mcpu-s"),
+        ("        unit: mib-s", "        unit: mib-hour", "mib-s"),
+        ("        unit: gib-h", "        unit: gib-hour", "gib-h"),
+        ("        unit: node-s", "        unit: node-hour", "node-s"),
+    ] {
+        let pr = PrFixture::from_vocab("nordwerk");
+        pr.replace_in_head("installation.yaml", old_line, bad_line);
+        let (code, rep, _) = pr.run_cli(&[]);
+        assert_eq!(code, 1, "expected exit 1 for {bad_line}, got {rep:?}");
+        assert_refused(&rep, "schema-invalid-const", "schema");
+        assert!(
+            rep.findings
+                .iter()
+                .any(|f| f.message.contains(expected_canonical)),
+            "finding message should cite canonical unit `{expected_canonical}`: {:?}",
+            rep.findings
+        );
+    }
 }

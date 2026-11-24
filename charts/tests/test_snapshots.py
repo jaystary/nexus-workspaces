@@ -32,6 +32,20 @@ FORBIDDEN_RBAC_RESOURCES: frozenset[str] = frozenset(
 )
 
 
+def _is_controller_stream_rbac(doc: dict[str, Any], expected_ns: str) -> bool:
+    meta = doc.get("metadata") or {}
+    labels = meta.get("labels") or {}
+    annotations = meta.get("annotations") or {}
+    return (
+        doc.get("kind") in ("Role", "RoleBinding")
+        and meta.get("name") == "workspace-controller"
+        and meta.get("namespace") == expected_ns
+        and labels.get("app.kubernetes.io/component") == "workspace-controller"
+        and labels.get("app.kubernetes.io/name") != "control-plane-snapshot"
+        and "argocd.argoproj.io/hook" not in annotations
+    )
+
+
 def _load_module(name: str, path: Path) -> Any:
     spec = importlib.util.spec_from_file_location(name, path)
     if spec is None or spec.loader is None:
@@ -306,7 +320,15 @@ def audit_snapshot_manifests(
     should_render = stream["access"] == "admin" and stream["lifecycle"] != "detached"
     forbidden_patterns = [str(p) for p in compliance.get("forbiddenImagePatterns", [])]
 
-    snap_docs = [d for d in docs if d.get("kind") in SNAPSHOT_KINDS]
+    excluded_ctrl_rbac = [d for d in docs if _is_controller_stream_rbac(d, ns)]
+    ctrl_roles = [d for d in excluded_ctrl_rbac if d.get("kind") == "Role"]
+    ctrl_rbs = [d for d in excluded_ctrl_rbac if d.get("kind") == "RoleBinding"]
+    if len(ctrl_roles) > 1:
+        violations.append(f"SNAP_DUPLICATE_CTRL_ROLE: found {len(ctrl_roles)} workspace-controller Roles")
+    if len(ctrl_rbs) > 1:
+        violations.append(f"SNAP_DUPLICATE_CTRL_RB: found {len(ctrl_rbs)} workspace-controller RoleBindings")
+
+    snap_docs = [d for d in docs if d.get("kind") in SNAPSHOT_KINDS and not _is_controller_stream_rbac(d, ns)]
     if not should_render:
         for d in snap_docs:
             violations.append(
@@ -527,7 +549,10 @@ class AdminSnapshotTests(unittest.TestCase):
                     _, docs = self._render_from_dicts(inst_doc, s_copy)
                     violations = audit_snapshot_manifests(docs, inst, s_copy["stream"], self.compliance, self.python_pin)
                     self.assertEqual(violations, [], f"synthesized {synth_lc} violations: {violations}")
-                    snap_docs = [d for d in docs if d.get("kind") in SNAPSHOT_KINDS]
+                    synth_ns = f"stream-{s_copy['stream']['name']}"
+                    snap_docs = [
+                        d for d in docs if d.get("kind") in SNAPSHOT_KINDS and not _is_controller_stream_rbac(d, synth_ns)
+                    ]
                     if synth_lc == "detached":
                         self.assertEqual(snap_docs, [])
                     else:
@@ -735,8 +760,14 @@ class AdminSnapshotTests(unittest.TestCase):
         _, docs_alpha = self._render_from_dicts(nw_inst, nw_stream)
         _, docs_beta = self._render_from_dicts(inst_beta, stream_beta)
 
-        snap_alpha = [d for d in docs_alpha if d.get("kind") in SNAPSHOT_KINDS]
-        snap_beta = [d for d in docs_beta if d.get("kind") in SNAPSHOT_KINDS]
+        alpha_ns = f"stream-{nw_stream['stream']['name']}"
+        beta_ns = f"stream-{stream_beta['stream']['name']}"
+        snap_alpha = [
+            d for d in docs_alpha if d.get("kind") in SNAPSHOT_KINDS and not _is_controller_stream_rbac(d, alpha_ns)
+        ]
+        snap_beta = [
+            d for d in docs_beta if d.get("kind") in SNAPSHOT_KINDS and not _is_controller_stream_rbac(d, beta_ns)
+        ]
         self.assertEqual(len(snap_alpha), 8)
         self.assertEqual(len(snap_beta), 8)
 
@@ -802,6 +833,34 @@ class AdminSnapshotTests(unittest.TestCase):
             role["rules"].append({"apiGroups": [""], "resources": ["secrets"], "verbs": ["get"]})
             v = audit_snapshot_manifests(mutated, nw_inst, admin_stream, self.compliance, self.python_pin)
             self.assertTrue(any("RBAC_FORBIDDEN_RESOURCE" in m for m in v), v)
+
+        with self.subTest(fault="disguised snapshot or PreSync Role named workspace-controller cannot evade audit"):
+            for label_mode, extra_meta in (
+                ("snapshot-label", {"labels": {"app.kubernetes.io/component": "workspace-controller", "app.kubernetes.io/name": "control-plane-snapshot"}}),
+                ("presync-hook", {"labels": {"app.kubernetes.io/component": "workspace-controller"}, "annotations": {"argocd.argoproj.io/hook": "PreSync"}}),
+                ("wrong-namespace", {"namespace": "stream-other", "labels": {"app.kubernetes.io/component": "workspace-controller"}}),
+            ):
+                mutated = copy.deepcopy(gitops_docs)
+                fake_role: dict[str, Any] = {
+                    "apiVersion": "rbac.authorization.k8s.io/v1",
+                    "kind": "Role",
+                    "metadata": {"name": "workspace-controller", "namespace": "stream-lagerplanung", **extra_meta},
+                    "rules": [{"apiGroups": [""], "resources": ["secrets"], "verbs": ["get"]}],
+                }
+                mutated.append(fake_role)
+                v = audit_snapshot_manifests(mutated, nw_inst, gitops_stream, self.compliance, self.python_pin)
+                self.assertTrue(
+                    any("SNAP_UNEXPECTED_FOR_NON_ADMIN" in m for m in v),
+                    f"{label_mode} disguised Role should be flagged: {v}",
+                )
+
+            dup_ctrl = copy.deepcopy(gitops_docs)
+            ctrl_role = copy.deepcopy(
+                next(d for d in dup_ctrl if d["kind"] == "Role" and d["metadata"]["name"] == "workspace-controller")
+            )
+            dup_ctrl.append(ctrl_role)
+            v_dup = audit_snapshot_manifests(dup_ctrl, nw_inst, gitops_stream, self.compliance, self.python_pin)
+            self.assertTrue(any("SNAP_DUPLICATE_CTRL_ROLE" in m for m in v_dup), v_dup)
 
         with self.subTest(fault="remove resourceNames scope from pods/exec"):
             mutated = copy.deepcopy(admin_docs)

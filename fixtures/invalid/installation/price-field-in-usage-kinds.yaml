@@ -63,17 +63,17 @@ installation:
     usageKinds:
       cpu:
         name: host_cpu_mcpu_h
-        unit: mcpu-hour
+        unit: mcpu-s
         priceUsd: 0.05
       memory:
         name: host_mem_mib_h
-        unit: mib-hour
+        unit: mib-s
       storage:
         name: host_vol_gib_h
-        unit: gib-hour
+        unit: gib-h
       ownNode:
         name: host_node_h
-        unit: node-hour
+        unit: node-s
   entry:
     gateway: edge-entry/stream-api-gw
     dataPlaneNamespace: edge-entry

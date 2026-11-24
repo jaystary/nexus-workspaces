@@ -620,6 +620,8 @@ def audit_boundary_manifests(
         ("ConfigMap", f"{release}-oidc-auth"),
         ("Deployment", "coredns"),
         ("Service", svc_name),
+        ("Role", "workspace-controller"),
+        ("RoleBinding", "workspace-controller"),
     }
     has_core = isinstance(inst.get("core"), dict)
     if lifecycle != "detached":
@@ -1409,6 +1411,7 @@ class BoundaryAndVClusterValuesTests(unittest.TestCase):
                 ("argocd-sys", "gitops-ns"),
                 ("argocd-application-controller", "gitops-sync-pod"),
                 ("ws-ctrl", "operator-ns"),
+                ("ws-controller-sa", "operator-sa"),
                 ("workspace-controller", "tenant-operator"),
                 ("kern-sys", "engine-ns"),
                 ("kernel-api", "engine-rpc"),
@@ -1456,6 +1459,8 @@ class BoundaryAndVClusterValuesTests(unittest.TestCase):
 
         # Protect Kubernetes/vCluster protocol constants (`kube-dns-x-kube-system-x-`, `kube-system/kube-dns`,
         # CoreDNS SA `namespace: kube-system`), then substitute ONLY input-derived tokens.
+        # Fixed chart constants on Role/RoleBinding (`metadata.name`, `roleRef.name`, and component label)
+        # are restored structurally so `RoleBinding.subjects[0].name` is never masked.
         protected = [
             ("kube-dns-x-kube-system-x-", "__CONST_KUBE_DNS_PREFIX__"),
             ("kube-system/kube-dns", "__CONST_KUBE_DNS_VIRTUAL__"),
@@ -1477,7 +1482,20 @@ class BoundaryAndVClusterValuesTests(unittest.TestCase):
                 s = re.sub(rf"\b{old_p}\b", str(new_p), s)
             for k, tok in protected:
                 s = s.replace(tok, k)
-            return yaml.safe_load(s)
+            loaded = yaml.safe_load(s)
+            if isinstance(loaded, list):
+                for doc in loaded:
+                    if isinstance(doc, dict) and doc.get("kind") in ("Role", "RoleBinding"):
+                        meta = doc.get("metadata") or {}
+                        if meta.get("name") == "tenant-operator":
+                            meta["name"] = "workspace-controller"
+                        labels = meta.get("labels") or {}
+                        if labels.get("app.kubernetes.io/component") == "tenant-operator":
+                            labels["app.kubernetes.io/component"] = "workspace-controller"
+                        role_ref = doc.get("roleRef")
+                        if isinstance(role_ref, dict) and role_ref.get("name") == "tenant-operator":
+                            role_ref["name"] = "workspace-controller"
+            return loaded
 
         self.assertEqual(
             _normalize_alpha_to_beta(b_docs_alpha),
