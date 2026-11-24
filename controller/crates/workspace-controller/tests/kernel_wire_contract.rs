@@ -1355,6 +1355,9 @@ fn forge_page(path: &str, value: &Value, query: &str) -> (String, Option<usize>)
             let total = (!got.is_empty()).then_some(all.len());
             let mut combined = obj.clone();
             combined.insert("total_count".to_owned(), json!(got.len()));
+            if got.is_empty() {
+                combined.insert("state".to_owned(), json!(""));
+            }
             combined.insert(
                 "statuses".to_owned(),
                 if got.is_empty() {
@@ -1367,6 +1370,29 @@ fn forge_page(path: &str, value: &Value, query: &str) -> (String, Option<usize>)
         }
         other => (other.to_string(), None),
     }
+}
+
+/// The mock forge's whole HTTP/1.1 answer to request target `target` (`path?query`).
+fn forge_response(routes: &BTreeMap<String, Value>, target: &str) -> String {
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let (status, body, total) = match routes.get(path) {
+        Some(value) => {
+            let (body, total) = forge_page(path, value, query);
+            ("200 OK", body, total)
+        }
+        None => (
+            "404 Not Found",
+            r#"{"message":"not found"}"#.to_owned(),
+            None,
+        ),
+    };
+    let total_header = total
+        .map(|n| format!("X-Total-Count: {n}\r\n"))
+        .unwrap_or_default();
+    format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{total_header}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
 }
 
 #[test]
@@ -1407,8 +1433,43 @@ fn mock_forge_pages_lists_like_forgejo() {
     let (body, total) = forge_page("/commits/x/status", &status, "page=3&limit=1");
     assert_eq!(
         (serde_json::from_str::<Value>(&body).unwrap(), total),
-        (json!({ "total_count": 0, "statuses": null }), None)
+        (
+            json!({ "state": "", "total_count": 0, "statuses": null }),
+            None
+        )
     );
+
+    // `limit` is capped at 50, and a missing `limit` means 30.
+    let many = Value::Array((0..60).map(|i| json!({ "id": i })).collect());
+    let count = |q: &str| {
+        let (body, _) = forge_page("/pulls/42/commits", &many, q);
+        serde_json::from_str::<Value>(&body)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    assert_eq!(
+        (
+            count("limit=100"),
+            count(""),
+            count("page=2"),
+            count("page=3")
+        ),
+        (50, 30, 30, 0)
+    );
+
+    // The HTTP answer carries the total header on a list, and none on an empty combined status page.
+    let routes = BTreeMap::from([
+        ("/pulls/42/reviews".to_owned(), reviews),
+        ("/commits/x/status".to_owned(), status),
+    ]);
+    let listed = forge_response(&routes, "/pulls/42/reviews?page=1&limit=2");
+    assert!(listed.starts_with("HTTP/1.1 200 OK\r\n"), "{listed}");
+    assert!(listed.contains("\r\nX-Total-Count: 3\r\n"), "{listed}");
+    let empty = forge_response(&routes, "/commits/x/status?page=9&limit=1");
+    assert!(!empty.contains("X-Total-Count"), "{empty}");
+    assert!(forge_response(&routes, "/pulls/43").starts_with("HTTP/1.1 404 Not Found\r\n"));
 }
 
 /// Minimal in-process HTTPS Forgejo mock serving `#140` endpoints for `Acme-Org/Declarations`
@@ -1457,21 +1518,7 @@ async fn spawn_mock_https_forge(
                             .next()
                             .and_then(|line| line.split_whitespace().nth(1))
                             .unwrap_or("");
-                        let (path, query) = target.split_once('?').unwrap_or((target, ""));
-                        let (status, body, total) = match routes_cloned.get(path) {
-                            Some(value) => {
-                                let (body, total) = forge_page(path, value, query);
-                                ("200 OK", body, total)
-                            }
-                            None => ("404 Not Found", r#"{"message":"not found"}"#.to_owned(), None),
-                        };
-                        let total_header = total
-                            .map(|n| format!("X-Total-Count: {n}\r\n"))
-                            .unwrap_or_default();
-                        let resp = format!(
-                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{total_header}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                            body.len()
-                        );
+                        let resp = forge_response(&routes_cloned, target);
                         let _ = tls.write_all_plaintext(resp.as_bytes()).await;
                         tls.shutdown().await;
                     });

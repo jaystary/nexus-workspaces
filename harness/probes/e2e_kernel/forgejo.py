@@ -10,6 +10,7 @@ import http.cookiejar
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import socket
@@ -31,7 +32,7 @@ def forgejo_image_ref() -> str:
     """The Forgejo image of deps.txt as `<name>:<tag>@sha256:<digest>`."""
     # The installation's own Forgejo admission (`host-service`); the probe starts that same image.
     pin = _load_deps_pins().get(("host-service", FORGEJO_IMAGE_NAME), "")
-    if "@sha256:" not in pin:
+    if not re.fullmatch(r"[^@\s]+@sha256:[0-9a-f]{64}", pin):
         raise ValueError(f"deps.txt has no digest-pinned `host-service | {FORGEJO_IMAGE_NAME}` entry")
     return f"{FORGEJO_IMAGE_NAME}:{pin}"
 
