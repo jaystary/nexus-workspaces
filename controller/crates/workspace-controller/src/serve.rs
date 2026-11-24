@@ -1,11 +1,11 @@
 //! In-cluster controller runtime (`workspace-controller serve`).
 //!
-//! Feature: WS4a, WS5
+//! Feature: WS4a, WS5, WS7
 //!
 //! Coordinates structured JSON stderr logging, direct OpenTelemetry spans (with Mode C graceful
 //! degradation), `/healthz` and `/readyz` HTTP probes, namespace-scoped `Lease` leader election,
-//! leader-gated background reconcilers (delivery access), and bounded `SIGTERM`/`SIGINT` graceful
-//! drain.
+//! leader-gated background reconcilers (delivery access, virtual `workspace-members` RBAC, and
+//! lifecycle pod cleanup / detached prune status), and bounded `SIGTERM`/`SIGINT` graceful drain.
 
 use core::future::Future;
 use std::env;
@@ -22,8 +22,10 @@ use workspace_model::error::{ErrorClass, ModelError};
 use crate::delivery::{DeliveryConfig, DeliveryError, spawn_kube_delivery_reconciler};
 use crate::error::ControllerError;
 use crate::leader::{KubeLeaseStore, LeaseElector, LeaseStepOutcome, LeaseStore};
+use crate::lifecycle::{LifecycleConfig, LifecycleError, spawn_kube_lifecycle_reconciler};
 use crate::logging::{active_span_id, active_trace_id};
 use crate::probes::{ProbeServer, ProbeState};
+use crate::rbac::{RbacError, VirtualRbacConfig, spawn_kube_virtual_rbac_reconciler};
 use crate::telemetry::TelemetryGuard;
 
 /// Factory spawning a leader-scoped background task cancelled when `stop_rx` signals `true`.
@@ -128,6 +130,52 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
             },
         )?;
 
+    let rbac_config =
+        VirtualRbacConfig::from_controller_config_and_env(&config, |key| env::var(key).ok())
+            .map_err(|err| {
+                tracing::error!(
+                    event = "rbac_config_invalid",
+                    error_code = err.code(),
+                    error_class = err.class().as_str(),
+                    detail = %err,
+                );
+                match err {
+                    RbacError::InvalidConfig { field, reason } => {
+                        ControllerError::Model(ModelError::ConfigInvalid { field, reason })
+                    }
+                    _ => ControllerError::Model(ModelError::ConfigInvalid {
+                        field: "rbac",
+                        reason: "invalid virtual RBAC reconciler configuration",
+                    }),
+                }
+            })?;
+
+    let lifecycle_config =
+        LifecycleConfig::from_controller_config_and_env(&config, |key| env::var(key).ok())
+            .map_err(|err| {
+                tracing::error!(
+                    event = "lifecycle_config_invalid",
+                    error_code = err.code(),
+                    error_class = err.class().as_str(),
+                    detail = %err,
+                );
+                match err {
+                    LifecycleError::InvalidConfig { field, reason } => {
+                        ControllerError::Model(ModelError::ConfigInvalid { field, reason })
+                    }
+                    LifecycleError::GracePeriodExceeded { .. } => {
+                        ControllerError::Model(ModelError::ConfigInvalid {
+                            field: "podGracePeriodSecs",
+                            reason: "exceeds rule A7 maximum of 30 seconds",
+                        })
+                    }
+                    _ => ControllerError::Model(ModelError::ConfigInvalid {
+                        field: "lifecycle",
+                        reason: "invalid lifecycle reconciler configuration",
+                    }),
+                }
+            })?;
+
     let client = tokio::select! {
         biased;
         () = &mut shutdown_fut => {
@@ -144,29 +192,69 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
         })?,
     };
 
-    let leader_spawner: Option<LeaderTaskSpawner> = delivery_config.map(|delivery_cfg| {
-        let client_for_delivery = client.clone();
-        let spawner: LeaderTaskSpawner = Box::new(move |stop_rx| {
-            match spawn_kube_delivery_reconciler(
-                client_for_delivery.clone(),
-                delivery_cfg.clone(),
-                stop_rx,
-            ) {
-                Ok(handle) => handle,
-                Err(err) => {
-                    tracing::error!(
-                        event = "delivery_reconciler_spawn_failed",
-                        task_id = LOCAL_OPERATIONAL_TASK_LABEL,
-                        error_code = err.code(),
-                        error_class = err.class().as_str(),
-                        detail = %err,
-                    );
-                    tokio::spawn(async {})
-                }
-            }
-        });
-        spawner
-    });
+    let leader_spawner: Option<LeaderTaskSpawner> =
+        if delivery_config.is_some() || rbac_config.is_some() || lifecycle_config.is_some() {
+            let client_for_reconcilers = client.clone();
+            let spawner: LeaderTaskSpawner = Box::new(move |stop_rx| {
+                let client_cloned = client_for_reconcilers.clone();
+                let delivery_cfg = delivery_config.clone();
+                let rbac_cfg = rbac_config.clone();
+                let lifecycle_cfg = lifecycle_config.clone();
+
+                tokio::spawn(async move {
+                    struct AbortOnDrop(Vec<JoinHandle<()>>);
+                    impl Drop for AbortOnDrop {
+                        fn drop(&mut self) {
+                            for handle in &self.0 {
+                                handle.abort();
+                            }
+                        }
+                    }
+
+                    let mut tasks = AbortOnDrop(Vec::new());
+
+                    if let Some(cfg) = delivery_cfg {
+                        match spawn_kube_delivery_reconciler(
+                            client_cloned.clone(),
+                            cfg,
+                            stop_rx.clone(),
+                        ) {
+                            Ok(handle) => tasks.0.push(handle),
+                            Err(err) => {
+                                tracing::error!(
+                                    event = "delivery_reconciler_spawn_failed",
+                                    task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                                    error_code = err.code(),
+                                    error_class = err.class().as_str(),
+                                    detail = %err,
+                                );
+                            }
+                        }
+                    }
+
+                    if let Some(cfg) = rbac_cfg {
+                        tasks.0.push(spawn_kube_virtual_rbac_reconciler(
+                            client_cloned.clone(),
+                            cfg,
+                            stop_rx.clone(),
+                        ));
+                    }
+
+                    if let Some(cfg) = lifecycle_cfg {
+                        tasks
+                            .0
+                            .push(spawn_kube_lifecycle_reconciler(client_cloned, cfg, stop_rx));
+                    }
+
+                    for handle in tasks.0.drain(..) {
+                        let _ = handle.await;
+                    }
+                })
+            });
+            Some(spawner)
+        } else {
+            None
+        };
 
     let store = KubeLeaseStore::new(client, config.namespace.as_str());
     run_serve_with_store_and_leader_task(config, store, shutdown_fut, None, leader_spawner).await
