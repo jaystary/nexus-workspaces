@@ -12,7 +12,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 import yaml
 
@@ -44,7 +44,10 @@ from harness.runner.lease import (  # noqa: E402
     KubectlLeaseBackend,
     LeaseAcquisitionRecord,
     LeaseAcquisitionTimeoutError,
+    LeaseBackend,
+    generate_holder_identity,
     utc_now,
+    wait_until_lease_free,
 )
 from harness.runner.report import (  # noqa: E402
     EvidenceEntry,
@@ -150,11 +153,32 @@ def run_ws0c_preflight(
             detail=f"unparseable preflight JSON output: {exc}",
         )
 
+    if not isinstance(payload, dict):
+        return PreflightSummary(
+            status="FAIL",
+            profile=profile,
+            mode=mode_str,
+            elapsed_ms=elapsed_ms,
+            total=0,
+            applicable=0,
+            passed=0,
+            failed=1,
+            skipped=0,
+            detail="preflight JSON output was not an object",
+        )
+
     if dry_run:
         total = int(payload.get("totalChecks", 0))
         applicable = int(payload.get("applicableCount", 0))
         skipped = int(payload.get("skippedCount", 0))
-        ok = payload.get("status") == "OK"
+        # Fail-closed (M12): require explicit status == OK and at least one applicable check.
+        ok = payload.get("status") == "OK" and total > 0 and applicable > 0
+        detail = (
+            f"WS0c preflight --dry-run profile={profile} status={payload.get('status')} "
+            f"applicable={applicable}/{total}"
+        )
+        if not ok:
+            detail += " (fail-closed: expected status=OK with applicableCount > 0)"
         return PreflightSummary(
             status="PASS" if ok else "FAIL",
             profile=profile,
@@ -165,16 +189,36 @@ def run_ws0c_preflight(
             passed=applicable if ok else 0,
             failed=0 if ok else 1,
             skipped=skipped,
-            detail=f"WS0c preflight --dry-run profile={profile} status={payload.get('status')}",
+            detail=detail,
         )
 
-    summary = payload.get("summary", {})
-    passed = int(summary.get("pass", 0))
-    failed = int(summary.get("fail", 0))
+    summary = payload.get("summary")
+    if not isinstance(summary, dict) or "pass" not in summary or "fail" not in summary:
+        return PreflightSummary(
+            status="FAIL",
+            profile=profile,
+            mode=mode_str,
+            elapsed_ms=elapsed_ms,
+            total=0,
+            applicable=0,
+            passed=0,
+            failed=1,
+            skipped=0,
+            detail="live preflight JSON output missing required summary.pass/summary.fail counts",
+        )
+    passed = int(summary["pass"])
+    failed = int(summary["fail"])
     skipped = int(summary.get("skipped", 0))
     total = passed + failed + skipped
     applicable = passed + failed
-    ok = failed == 0
+    # Fail-closed (M12): live preflight must have zero failures AND at least one passed check.
+    ok = failed == 0 and passed > 0
+    detail = (
+        f"WS0c preflight live profile={profile} namespace={payload.get('namespace')} "
+        f"pass={passed} fail={failed} skipped={skipped}"
+    )
+    if not ok and failed == 0:
+        detail += " (fail-closed: zero checks passed)"
     return PreflightSummary(
         status="PASS" if ok else "FAIL",
         profile=profile,
@@ -183,13 +227,34 @@ def run_ws0c_preflight(
         total=total,
         applicable=applicable,
         passed=passed,
-        failed=failed,
+        failed=failed if failed > 0 else (0 if ok else 1),
         skipped=skipped,
-        detail=(
-            f"WS0c preflight live profile={profile} namespace={payload.get('namespace')} "
-            f"pass={passed} fail={failed} skipped={skipped}"
-        ),
+        detail=detail,
     )
+
+
+def collect_git_diff_paths(
+    git_base: str,
+    git_head: str,
+    *,
+    repo_dir: Path | None = None,
+) -> list[str]:
+    """Extracts changed paths using --no-renames -z and merge-base diff (...) so renames never hide source paths (H2)."""
+    base = git_base.strip()
+    head = git_head.strip()
+    if not base or not head:
+        raise ValueError("git_base and git_head must be non-empty")
+    if base.startswith("-") or head.startswith("-"):
+        raise ValueError(f"git refs must not start with '-': base={base!r}, head={head!r}")
+
+    cmd = ["git"]
+    if repo_dir is not None:
+        cmd.extend(["-C", str(repo_dir)])
+    cmd.extend(["diff", "--name-only", "--no-renames", "-z", f"{base}...{head}", "--"])
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"git diff failed: {proc.stderr.strip() or proc.stdout.strip()}")
+    return [p for p in proc.stdout.split("\0") if p]
 
 
 def _collect_paths(args: argparse.Namespace) -> list[str]:
@@ -207,18 +272,7 @@ def _collect_paths(args: argparse.Namespace) -> list[str]:
     if git_base is not None or git_head is not None:
         if not git_base or not git_head:
             raise ValueError("--git-base and --git-head must be provided together")
-        proc = subprocess.run(
-            ["git", "diff", "--name-only", f"{git_base}..{git_head}"],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-        if proc.returncode != 0:
-            raise RuntimeError(f"git diff failed: {proc.stderr.strip() or proc.stdout.strip()}")
-        for line in proc.stdout.splitlines():
-            if line.strip():
-                paths.append(line.strip())
+        paths.extend(collect_git_diff_paths(git_base, git_head))
     return paths
 
 
@@ -233,14 +287,35 @@ def run_live_sandbox_lease_smoke(
     namespace: str,
     lease_name: str,
     pr_number: int,
+    *,
+    context: str | None = None,
+    backend: LeaseBackend | None = None,
 ) -> LeaseAcquisitionRecord:
-    """Exercises real coordination.k8s.io/v1 Lease serialization in an explicit sandbox namespace."""
-    backend = KubectlLeaseBackend()
-    holder_a = f"ws2a-pr{pr_number}-contender-a"
-    holder_b = f"ws2a-pr{pr_number}-contender-b"
+    """Exercises real coordination.k8s.io/v1 Lease serialization in an explicit non-production sandbox namespace."""
+    validate_pr_number(pr_number)
+    if namespace.strip() == DEFAULT_LEASE_NAMESPACE or lease_name.strip() == DEFAULT_LEASE_NAME:
+        raise ValueError(
+            f"refusing Lease smoke test against reserved dev-host Lease "
+            f"{DEFAULT_LEASE_NAMESPACE}/{DEFAULT_LEASE_NAME} (M9 safety guard)"
+        )
+
+    active_backend: LeaseBackend = (
+        backend if backend is not None else KubectlLeaseBackend(context=context)
+    )
+    holder_a = generate_holder_identity(pr_number, "smoke-a")
+    holder_b = generate_holder_identity(pr_number, "smoke-b")
+    own_holders = {holder_a, holder_b}
+
+    # Never stomp on or delete an active Lease owned by another contender (M9).
+    preexisting = active_backend.get_lease(namespace, lease_name)
+    if preexisting is not None and not preexisting.is_free():
+        raise RuntimeError(
+            f"refusing Lease smoke test: {namespace}/{lease_name} is currently held by "
+            f"{preexisting.holder_identity!r}"
+        )
 
     lease_a = ExclusiveHostLease(
-        backend,
+        active_backend,
         holder_a,
         name=lease_name,
         namespace=namespace,
@@ -250,7 +325,7 @@ def run_live_sandbox_lease_smoke(
         wait_for_pr_drain=False,
     )
     lease_b = ExclusiveHostLease(
-        backend,
+        active_backend,
         holder_b,
         name=lease_name,
         namespace=namespace,
@@ -261,7 +336,9 @@ def run_live_sandbox_lease_smoke(
     )
 
     try:
-        backend.delete_lease(namespace, lease_name)
+        if preexisting is not None and preexisting.is_free():
+            active_backend.delete_lease(namespace, lease_name)
+
         record_a = lease_a.acquire()
 
         # Contender B must be cleanly refused while A holds the active Lease.
@@ -285,7 +362,10 @@ def run_live_sandbox_lease_smoke(
             )
         return record_a
     finally:
-        backend.delete_lease(namespace, lease_name)
+        # Clean up ONLY if the Lease is free or still owned by our own smoke contenders (M9).
+        current = active_backend.get_lease(namespace, lease_name)
+        if current is not None and (current.is_free() or current.holder_identity in own_holders):
+            active_backend.delete_lease(namespace, lease_name)
 
 
 def _cmd_generate_matrix(args: argparse.Namespace) -> int:
@@ -326,6 +406,14 @@ def _cmd_generate_matrix(args: argparse.Namespace) -> int:
 def _cmd_classify_diff(args: argparse.Namespace) -> int:
     paths = _collect_paths(args)
     manifests = _load_rendered_manifests(args.manifests)
+    # Fail-closed (M14): auditing rendered manifests requires both installation.yaml and --pr.
+    if manifests and (args.installation is None or args.pr is None):
+        print(
+            "classify-diff error: --manifests requires both --installation and --pr "
+            "for fail-closed namespace and PR-scope verification",
+            file=sys.stderr,
+        )
+        return 1
     inst = load_installation(args.installation) if args.installation else None
     result: DiffClassification = classify_diff(
         paths,
@@ -379,7 +467,7 @@ def _cmd_verify_teardown(args: argparse.Namespace) -> int:
         snapshot = json.loads(args.snapshot_json.read_text(encoding="utf-8"))
         backend: Any = InMemoryTeardownBackend.from_snapshot(snapshot)
     else:
-        backend = KubectlTeardownBackend()
+        backend = KubectlTeardownBackend(context=args.kube_context)
 
     audit = verify_teardown(
         backend,
@@ -410,6 +498,7 @@ def execute_dry_run(
     pr_number: int,
     changed_paths: Sequence[str],
     rendered_manifests: Sequence[Mapping[str, Any]] = (),
+    tombstones: Iterable[str] = (),
     outage_drill: bool = False,
     load_measurement: bool = False,
     preflight_profile: str | None = None,
@@ -418,13 +507,16 @@ def execute_dry_run(
     preflight_command_runner: Any | None = None,
     live_sandbox_lease_ns: str | None = None,
     live_sandbox_lease_name: str = "ws2a-smoke-lease",
+    kube_context: str | None = None,
+    lease_backend: LeaseBackend | None = None,
     throwaway_hook: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[int, dict[str, Any]]:
-    """Executes the full WS2a offline dry-run pipeline (fail-closed on preflight failure)."""
+    """Executes the WS2a harness pipeline (strictly offline by default; fail-closed on preflight failure)."""
     started_at = utc_now()
     run_start_ns = time.monotonic_ns()
     inst_name = str(installation_doc["installation"]["name"])
     run_id = f"pr{pr_number}-{started_at.strftime('%Y%m%dT%H%M%SZ')}"
+    is_fully_dry_run = preflight_live_sandbox_ns is None and live_sandbox_lease_ns is None
 
     classification = classify_diff(
         changed_paths,
@@ -454,7 +546,7 @@ def execute_dry_run(
             run_id=run_id,
             pr_number=pr_number,
             installation_name=inst_name,
-            dry_run=True,
+            dry_run=is_fully_dry_run,
             started_at=started_at,
             finished_at=finished_at,
             total_elapsed_ms=total_ms,
@@ -480,22 +572,28 @@ def execute_dry_run(
         return 1, report
 
     mat_start_ns = time.monotonic_ns()
-    plan = generate_matrix(installation_doc, pr_number)
+    plan = generate_matrix(installation_doc, pr_number, tombstones=tombstones)
     mat_elapsed_ms = int((time.monotonic_ns() - mat_start_ns) // 1_000_000)
     stream_names = tuple(s.name for s in plan.streams)
 
     lease_record: LeaseAcquisitionRecord | None = None
     throwaway_plan: ThrowawayDispatchPlan | None = None
+    active_lease_backend: LeaseBackend = (
+        lease_backend if lease_backend is not None else InMemoryLeaseBackend()
+    )
 
     if live_sandbox_lease_ns is not None:
         lease_record = run_live_sandbox_lease_smoke(
-            live_sandbox_lease_ns, live_sandbox_lease_name, pr_number
+            live_sandbox_lease_ns,
+            live_sandbox_lease_name,
+            pr_number,
+            context=kube_context,
         )
     elif classification.requires_lease:
-        mock_backend = InMemoryLeaseBackend()
+        holder_id = generate_holder_identity(pr_number, run_id)
         lease_mgr = ExclusiveHostLease(
-            mock_backend,
-            f"dry-run-pr{pr_number}",
+            active_lease_backend,
+            holder_id,
             name=DEFAULT_LEASE_NAME,
             namespace=DEFAULT_LEASE_NAMESPACE,
             lease_duration_seconds=30,
@@ -505,7 +603,16 @@ def execute_dry_run(
             exclude_pr_prefix=f"stream-pr{pr_number}-",
         )
         with lease_mgr as rec:
+            lease_mgr.check_still_held()
             lease_record = rec
+    elif classification.mode == ExecutionMode.ISOLATED_DEV_HOST:
+        # H6: isolated runs must verify the exclusive dev-host Lease is free before mutating namespaces.
+        wait_until_lease_free(
+            active_lease_backend,
+            name=DEFAULT_LEASE_NAME,
+            namespace=DEFAULT_LEASE_NAMESPACE,
+            timeout_seconds=0.0,
+        )
 
     if classification.requires_throwaway:
         throwaway_plan = build_throwaway_dispatch_plan(classification, pr_number)
@@ -518,7 +625,9 @@ def execute_dry_run(
         plan,
         installation_doc,
         teardown_backend,
+        drain_timeout_seconds=2.0,
         prune_timeout_seconds=2.0,
+        delete_timeout_seconds=2.0,
         poll_interval_seconds=0.01,
     )
 
@@ -550,7 +659,7 @@ def execute_dry_run(
             elapsed_ms=teardown_audit.elapsed_ms,
             stream_names=stream_names,
             detail=(
-                "offline teardown pipeline verified detached prune, deletion-approved label, and zero leaks"
+                "offline teardown pipeline verified kernel drain, detached prune, deletion-approved label, and zero leaks"
                 if teardown_audit.ok
                 else f"teardown audit detected {len(teardown_audit.leaked_objects)} leaked object(s)"
             ),
@@ -579,7 +688,7 @@ def execute_dry_run(
         run_id=run_id,
         pr_number=pr_number,
         installation_name=inst_name,
-        dry_run=True,
+        dry_run=is_fully_dry_run,
         started_at=started_at,
         finished_at=finished_at,
         total_elapsed_ms=total_ms,
@@ -598,9 +707,9 @@ def execute_dry_run(
 
 def _cmd_dry_run(args: argparse.Namespace) -> int:
     inst = load_installation(args.installation)
+    tombstones = load_tombstones(args.tombstones) if args.tombstones else ()
+    # H3: never fabricate a default path when diff inputs are empty; let classify_diff fail closed.
     paths = _collect_paths(args)
-    if not paths and not args.manifests and not args.outage_drill and not args.load_measurement:
-        paths = ["charts/boundary/templates/namespace.yaml"]
     manifests = _load_rendered_manifests(args.manifests)
 
     rc, report = execute_dry_run(
@@ -608,6 +717,7 @@ def _cmd_dry_run(args: argparse.Namespace) -> int:
         pr_number=args.pr,
         changed_paths=paths,
         rendered_manifests=manifests,
+        tombstones=tombstones,
         outage_drill=args.outage_drill,
         load_measurement=args.load_measurement,
         preflight_profile=args.preflight_profile,
@@ -615,6 +725,7 @@ def _cmd_dry_run(args: argparse.Namespace) -> int:
         preflight_live_sandbox_ns=args.preflight_live_sandbox_ns,
         live_sandbox_lease_ns=args.live_sandbox_lease_ns,
         live_sandbox_lease_name=args.live_sandbox_lease_name,
+        kube_context=args.kube_context,
     )
 
     serialized = serialize_report(report)
@@ -703,6 +814,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Explicit opt-in read-only live kubectl leak scan.",
     )
+    p_td.add_argument(
+        "--kube-context",
+        default=None,
+        help="Optional explicit kubectl context for --live-kubectl.",
+    )
     p_td.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_td.set_defaults(func=_cmd_verify_teardown)
 
@@ -719,6 +835,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_dry.add_argument(
         "--manifests", type=Path, default=None, help="Optional rendered multi-doc YAML manifests."
     )
+    p_dry.add_argument("--tombstones", type=Path, default=None, help="Optional tombstones.yaml path.")
     p_dry.add_argument("--outage-drill", action="store_true", help="Mark run as W41 outage drill.")
     p_dry.add_argument(
         "--load-measurement", action="store_true", help="Mark run as U14 load measurement."
@@ -748,6 +865,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--live-sandbox-lease-name",
         default="ws2a-smoke-lease",
         help="Lease object name for --live-sandbox-lease-ns (default: ws2a-smoke-lease).",
+    )
+    p_dry.add_argument(
+        "--kube-context",
+        default=None,
+        help="Optional explicit kubectl context for live sandbox flags.",
     )
     p_dry.add_argument(
         "--report-out",

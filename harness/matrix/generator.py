@@ -31,14 +31,28 @@ OFFER_HOST_PREFIX = "offer-"
 
 STREAM_NAME_RE = re.compile(r"^[a-z](?:[a-z0-9-]{0,33}[a-z0-9])?$")
 OFFER_SERVICE_RE = re.compile(r"^[a-z](?:[a-z0-9-]{0,55}[a-z0-9])?$")
-PR_PREFIX_RE = re.compile(r"^[a-z](?:[a-z0-9-]{0,20}[a-z0-9])?$")
 
 VALID_LIFECYCLES: frozenset[str] = frozenset({"active", "draining", "sleeping", "detached"})
+
+# Allowed lifecycle transitions per SPEC.md §4.6 (W34).
+KERNEL_ALLOWED_TRANSITIONS: dict[str, frozenset[str]] = {
+    "active": frozenset({"active", "draining"}),
+    "draining": frozenset({"draining", "active", "sleeping", "detached"}),
+    "sleeping": frozenset({"sleeping", "active", "detached"}),
+    "detached": frozenset({"detached", "active"}),
+}
+NON_KERNEL_ALLOWED_TRANSITIONS: dict[str, frozenset[str]] = {
+    "active": frozenset({"active", "draining", "sleeping", "detached"}),
+    "draining": frozenset({"draining", "active", "sleeping", "detached"}),
+    "sleeping": frozenset({"sleeping", "active", "detached"}),
+    "detached": frozenset({"detached", "active"}),
+}
 
 # Vorschlag defaults for harness probe metadata (SPEC.md §13; kept outside streams/*.yaml so
 # Stream declarations remain strictly valid against schemas/stream.schema.json).
 ADMIN_SNAPSHOT_INTERVAL_MINUTES = 5  # Vorschlag: snapshot interval of minutes for admin matrix fixture.
 ADMIN_SNAPSHOT_KEEP = 3  # Vorschlag: bounded snapshot retention during PR harness runs.
+DEFAULT_STREAM_TOKEN_CAP_VORSCHLAG = 1_000_000  # Vorschlag: upper bound per matrix Stream day cap.
 ADMIN_UNRELATED_PUBLIC_CHART = {
     "purpose": "Verify an admin Stream can install an unrelated Helm chart inside its virtual cluster without weakening host boundaries (W5).",
     "namespace": "sample-app",
@@ -48,8 +62,9 @@ ADMIN_UNRELATED_PUBLIC_CHART = {
 W9_DUMMY_BINDING_ADAPTER_ROUTE = "/binding-adapters/dummy-harness-adapter"
 W9_DUMMY_CREDENTIAL_ROUTE = "/credentials/dummy-harness-secret"
 
+# Kubernetes resource quantity: either binary/decimal suffix OR scientific exponent, never both.
 QUANTITY_RE = re.compile(
-    r"^([0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE]([+-]?[0-9]+))?(Ki|Mi|Gi|Ti|Pi|Ei|m|k|M|G|T|P|E)?$"
+    r"^([0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:(?:[eE]([+-]?[0-9]+))|(Ki|Mi|Gi|Ti|Pi|Ei|m|k|M|G|T|P|E))?$"
 )
 BINARY_MULTIPLIERS: dict[str, int] = {
     "Ki": 1024,
@@ -275,7 +290,6 @@ class MatrixPlan:
     """Complete 6-Stream fixture matrix and associated harness probe metadata."""
 
     pr_number: int
-    run_prefix: str
     installation_name: str
     label_prefix: str
     lifecycle: str
@@ -291,7 +305,6 @@ class MatrixPlan:
     def to_dict(self) -> dict[str, Any]:
         return {
             "prNumber": self.pr_number,
-            "runPrefix": self.run_prefix,
             "installationName": self.installation_name,
             "labelPrefix": self.label_prefix,
             "lifecycle": self.lifecycle,
@@ -328,15 +341,11 @@ def _parse_quantity_decimal(raw: str) -> Decimal:
 
 def parse_cpu_millicores(raw: str) -> int:
     val = _parse_quantity_decimal(raw)
-    if val < 0:
-        raise ValueError(f"negative CPU quantity: {raw!r}")
     return int((val * Decimal(1000)).to_integral_value())
 
 
 def parse_byte_quantity(raw: str) -> int:
     val = _parse_quantity_decimal(raw)
-    if val < 0:
-        raise ValueError(f"negative byte quantity: {raw!r}")
     return int(val.to_integral_value())
 
 
@@ -400,18 +409,13 @@ def validate_pr_number(pr_number: int) -> int:
     return pr_number
 
 
-def build_pr_stream_name(pr_number: int, fixture_slug: str, run_prefix: str | None = None) -> str:
+def build_pr_stream_name(pr_number: int, fixture_slug: str) -> str:
     """Builds a PR-scoped Stream name `pr<number>-<fixture>` strictly obeying SPEC.md v3 (<= 35 chars)."""
     validate_pr_number(pr_number)
-    prefix = f"pr{pr_number}" if run_prefix is None else run_prefix.strip()
-    if not PR_PREFIX_RE.fullmatch(prefix):
-        raise ValueError(
-            f"run_prefix {prefix!r} must be a lowercase RFC 1035 label prefix matching {PR_PREFIX_RE.pattern}"
-        )
     slug = fixture_slug.strip()
     if not slug or not re.fullmatch(r"^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$", slug):
         raise ValueError(f"invalid fixture_slug {fixture_slug!r}")
-    name = f"{prefix}-{slug}"
+    name = f"pr{pr_number}-{slug}"
     if len(name) > STREAM_NAME_MAX_LEN:
         raise ValueError(
             f"PR-scoped Stream name {name!r} has length {len(name)}, exceeding SPEC.md v3 max {STREAM_NAME_MAX_LEN}"
@@ -442,10 +446,39 @@ def _select_data_classes(inst: Mapping[str, Any]) -> tuple[str, str]:
     return clearance, elevated
 
 
-def _select_matrix_size(inst: Mapping[str, Any], stream_count: int) -> str:
+def _existing_workload_usage(
+    inst: Mapping[str, Any],
+    existing_streams: Iterable[Mapping[str, Any]],
+) -> tuple[int, int]:
+    """Sums workload CPU (millicores) and memory (bytes) of already-declared host Streams (SPEC.md §4.2)."""
+    sizes: Mapping[str, Any] = inst["sizes"]
+    used_cpu = 0
+    used_mem = 0
+    for doc in existing_streams:
+        stream_obj = doc.get("stream", doc)
+        if not isinstance(stream_obj, Mapping):
+            continue
+        size_name = str(stream_obj.get("size", ""))
+        if size_name not in sizes:
+            raise ValueError(f"existing Stream references unknown size class {size_name!r}")
+        wl = sizes[size_name]["workloads"]
+        used_cpu += parse_cpu_millicores(str(wl["cpu"]))
+        used_mem += parse_byte_quantity(str(wl["memory"]))
+    return used_cpu, used_mem
+
+
+def _select_matrix_size(
+    inst: Mapping[str, Any],
+    stream_count: int,
+    existing_streams: Iterable[Mapping[str, Any]] = (),
+) -> str:
+    """Selects the smallest size class whose 6-Stream workload quota sum fits remaining capacity (SPEC.md §4.2)."""
     sizes: Mapping[str, Any] = inst["sizes"]
     cap_cpu = parse_cpu_millicores(str(inst["capacity"]["cpu"]))
     cap_mem = parse_byte_quantity(str(inst["capacity"]["memory"]))
+    used_cpu, used_mem = _existing_workload_usage(inst, existing_streams)
+    avail_cpu = cap_cpu - used_cpu
+    avail_mem = cap_mem - used_mem
 
     ranked: list[tuple[int, int, str]] = []
     for size_name, size_spec in sizes.items():
@@ -456,13 +489,14 @@ def _select_matrix_size(inst: Mapping[str, Any], stream_count: int) -> str:
     ranked.sort()
 
     for wl_cpu, wl_mem, size_name in ranked:
-        if wl_cpu * stream_count <= cap_cpu and wl_mem * stream_count <= cap_mem:
+        if wl_cpu * stream_count <= avail_cpu and wl_mem * stream_count <= avail_mem:
             return size_name
 
     smallest_cpu, smallest_mem, smallest_name = ranked[0]
     raise ValueError(
-        f"installation capacity (cpu={cap_cpu}m, mem={cap_mem}B) cannot fit {stream_count} Streams "
-        f"even at smallest size {smallest_name!r} ({smallest_cpu * stream_count}m, {smallest_mem * stream_count}B)"
+        f"remaining installation workload capacity (cpu={avail_cpu}m, mem={avail_mem}B) cannot fit "
+        f"{stream_count} Streams even at smallest size {smallest_name!r} "
+        f"({smallest_cpu * stream_count}m, {smallest_mem * stream_count}B)"
     )
 
 
@@ -489,7 +523,7 @@ def _compute_stream_token_cap(inst: Mapping[str, Any], stream_count: int) -> int
     inst_cap = int(inst["modelTokensPerDay"])
     if inst_cap <= 0:
         return 0
-    return min(1_000_000, inst_cap // stream_count)
+    return min(DEFAULT_STREAM_TOKEN_CAP_VORSCHLAG, inst_cap // stream_count)
 
 
 def generate_matrix(
@@ -497,8 +531,8 @@ def generate_matrix(
     pr_number: int,
     *,
     lifecycle: str = "active",
-    run_prefix: str | None = None,
     tombstones: Iterable[str] = (),
+    existing_streams: Iterable[Mapping[str, Any]] = (),
 ) -> MatrixPlan:
     """Generates the schema-valid 6-Stream fixture matrix for an installation and PR number."""
     validate_installation(installation_doc)
@@ -509,18 +543,21 @@ def generate_matrix(
     inst = installation_doc["installation"]
     stream_count = len(MATRIX_BLUEPRINT)
     clearance_class, elevated_class = _select_data_classes(inst)
-    selected_size = _select_matrix_size(inst, stream_count)
+    selected_size = _select_matrix_size(inst, stream_count, existing_streams=existing_streams)
     rings = _select_rings(inst)
     per_stream_tokens = _compute_stream_token_cap(inst, stream_count)
     tombstone_set = frozenset(tombstones)
 
-    effective_prefix = f"pr{pr_number}" if run_prefix is None else run_prefix.strip()
     slug_to_name: dict[str, str] = {}
+    slug_to_data_class: dict[str, str] = {}
     for spec in MATRIX_BLUEPRINT:
-        stream_name = build_pr_stream_name(pr_number, spec.slug, run_prefix=effective_prefix)
+        stream_name = build_pr_stream_name(pr_number, spec.slug)
         if stream_name in tombstone_set:
             raise ValueError(f"generated PR-scoped Stream name {stream_name!r} is tombstoned (W2)")
         slug_to_name[spec.slug] = stream_name
+        slug_to_data_class[spec.slug] = (
+            clearance_class if spec.data_class_tier == "clearance" else elevated_class
+        )
 
     if not OFFER_SERVICE_RE.fullmatch(OFFER_SERVICE) or len(OFFER_SERVICE) > OFFER_SERVICE_MAX_LEN:
         raise ValueError(f"invalid matrix offer service name {OFFER_SERVICE!r}")
@@ -534,7 +571,7 @@ def generate_matrix(
 
     for idx, spec in enumerate(MATRIX_BLUEPRINT):
         stream_name = slug_to_name[spec.slug]
-        data_class = clearance_class if spec.data_class_tier == "clearance" else elevated_class
+        data_class = slug_to_data_class[spec.slug]
         ring = rings[idx % len(rings)]
 
         offers: list[dict[str, Any]] = []
@@ -550,6 +587,12 @@ def generate_matrix(
         reaches: list[dict[str, Any]] = []
         if spec.reaches_slug is not None:
             target_name = slug_to_name[spec.reaches_slug]
+            target_data_class = slug_to_data_class[spec.reaches_slug]
+            if target_data_class != data_class:
+                raise ValueError(
+                    f"cross-Stream reach {stream_name!r} ({data_class}) -> {target_name!r} "
+                    f"({target_data_class}) requires equal dataClass without installation.declassifications (SPEC.md §4.3)"
+                )
             replicated = f"{target_name}-{OFFER_SERVICE}"
             if len(replicated) > REACH_SERVICE_MAX_LEN:
                 raise ValueError(
@@ -647,7 +690,6 @@ def generate_matrix(
 
     return MatrixPlan(
         pr_number=pr_number,
-        run_prefix=effective_prefix,
         installation_name=str(inst["name"]),
         label_prefix=str(inst["labelPrefix"]),
         lifecycle=lifecycle,
@@ -663,7 +705,7 @@ def generate_matrix(
 
 
 def transition_matrix_lifecycle(plan: MatrixPlan, target_lifecycle: str) -> MatrixPlan:
-    """Returns a new MatrixPlan with all Stream declarations moved to target_lifecycle."""
+    """Returns a new MatrixPlan moved to target_lifecycle, enforcing SPEC.md §4.6 state machine rules."""
     if target_lifecycle not in VALID_LIFECYCLES:
         raise ValueError(
             f"invalid target_lifecycle {target_lifecycle!r}; expected one of {sorted(VALID_LIFECYCLES)}"
@@ -671,6 +713,15 @@ def transition_matrix_lifecycle(plan: MatrixPlan, target_lifecycle: str) -> Matr
     updated: list[MatrixStreamFixture] = []
     for item in plan.streams:
         decl = copy.deepcopy(item.declaration)
+        current = str(decl["stream"]["lifecycle"])
+        uses_kernel = bool(decl["stream"]["usesKernel"])
+        table = KERNEL_ALLOWED_TRANSITIONS if uses_kernel else NON_KERNEL_ALLOWED_TRANSITIONS
+        if target_lifecycle not in table[current]:
+            raise ValueError(
+                f"disallowed lifecycle transition {current!r} -> {target_lifecycle!r} for Stream "
+                f"{item.name!r} (usesKernel={uses_kernel}; SPEC.md §4.6 requires draining before "
+                "sleeping/detached when usesKernel=true)"
+            )
         decl["stream"]["lifecycle"] = target_lifecycle
         validate_stream(decl)
         updated.append(
@@ -687,7 +738,6 @@ def transition_matrix_lifecycle(plan: MatrixPlan, target_lifecycle: str) -> Matr
         )
     return MatrixPlan(
         pr_number=plan.pr_number,
-        run_prefix=plan.run_prefix,
         installation_name=plan.installation_name,
         label_prefix=plan.label_prefix,
         lifecycle=target_lifecycle,
@@ -724,16 +774,20 @@ __all__ = [
     "ADMIN_SNAPSHOT_INTERVAL_MINUTES",
     "ADMIN_SNAPSHOT_KEEP",
     "AdminSnapshotCheck",
+    "DEFAULT_STREAM_TOKEN_CAP_VORSCHLAG",
     "DNS_LABEL_MAX_LEN",
+    "KERNEL_ALLOWED_TRANSITIONS",
     "MATRIX_BLUEPRINT",
     "MatrixPlan",
     "MatrixStreamFixture",
     "MatrixStreamSpec",
+    "NON_KERNEL_ALLOWED_TRANSITIONS",
     "OFFER_SERVICE_MAX_LEN",
     "OffersReachesEdge",
     "REACH_SERVICE_MAX_LEN",
     "STREAM_NAME_MAX_LEN",
     "STREAM_NAME_RE",
+    "VALID_LIFECYCLES",
     "W9GatewayCheck",
     "build_pr_stream_name",
     "generate_matrix",

@@ -33,8 +33,10 @@ from harness.runner.lease import (
     LeaseLostError,
     LeaseObject,
     format_micro_time,
+    generate_holder_identity,
     parse_micro_time,
     utc_now,
+    wait_until_lease_free,
 )
 from harness.runner.report import (
     EvidenceEntry,
@@ -101,6 +103,7 @@ __all__ = [
     "classify_rendered_manifest",
     "dispatch_throwaway_dry_run",
     "format_micro_time",
+    "generate_holder_identity",
     "load_report_schema",
     "matches_pr_resource",
     "parse_micro_time",
@@ -109,4 +112,5 @@ __all__ = [
     "utc_now",
     "validate_report",
     "verify_teardown",
+    "wait_until_lease_free",
 ]

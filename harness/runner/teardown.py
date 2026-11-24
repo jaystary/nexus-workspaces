@@ -7,22 +7,23 @@ import copy
 from dataclasses import dataclass
 import json
 import re
-import subprocess
 import time
 from typing import Any, Callable, Iterable, Mapping, Protocol, Sequence
 
 from harness.matrix.generator import MatrixPlan, validate_pr_number
+from harness.runner.lease import KubectlRunner, SubprocessResult, _default_kubectl_runner
 
 DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
 # Objects pruned by delivery and the controller once Streams reach lifecycle=detached (SPEC.md §4.6).
+# VolumeSnapshotContent stays bound until Stage 4 deletes VolumeSnapshots, so it is verified in Stage 5.
 DETACHED_PRUNE_KINDS: tuple[tuple[str, str], ...] = (
     ("NodePool", "cluster"),
+    ("NodeClaim", "cluster"),
     ("FlowSchema", "cluster"),
     ("ClusterRole", "cluster"),
     ("ClusterRoleBinding", "cluster"),
     ("ClusterSPIFFEID", "cluster"),
-    ("VolumeSnapshotContent", "cluster"),
     ("TLSRoute", "namespaced"),
     ("Application", "namespaced"),
     ("AppProject", "namespaced"),
@@ -37,6 +38,7 @@ POST_TEARDOWN_SCAN_KINDS: tuple[tuple[str, str], ...] = (
     ("VolumeSnapshot", "namespaced"),
     ("VolumeSnapshotContent", "cluster"),
     ("NodePool", "cluster"),
+    ("NodeClaim", "cluster"),
     ("FlowSchema", "cluster"),
     ("ClusterRole", "cluster"),
     ("ClusterRoleBinding", "cluster"),
@@ -45,9 +47,13 @@ POST_TEARDOWN_SCAN_KINDS: tuple[tuple[str, str], ...] = (
     ("Application", "namespaced"),
     ("AppProject", "namespaced"),
     ("Secret", "namespaced"),
+    ("ConfigMap", "namespaced"),
+    ("Service", "namespaced"),
+    ("RoleBinding", "namespaced"),
+    ("CiliumNetworkPolicy", "namespaced"),
 )
 
-# Resource plural/API names used by KubectlTeardownBackend.
+# Resource plural/API names and optional-CRD flag used by KubectlTeardownBackend.
 KUBECTL_RESOURCE_MAP: dict[str, tuple[str, bool]] = {
     "Namespace": ("namespaces", False),
     "PersistentVolumeClaim": ("persistentvolumeclaims", False),
@@ -55,6 +61,7 @@ KUBECTL_RESOURCE_MAP: dict[str, tuple[str, bool]] = {
     "VolumeSnapshot": ("volumesnapshots.snapshot.storage.k8s.io", True),
     "VolumeSnapshotContent": ("volumesnapshotcontents.snapshot.storage.k8s.io", True),
     "NodePool": ("nodepools.karpenter.sh", True),
+    "NodeClaim": ("nodeclaims.karpenter.sh", True),
     "FlowSchema": ("flowschemas.flowcontrol.apiserver.k8s.io", False),
     "ClusterRole": ("clusterroles.rbac.authorization.k8s.io", False),
     "ClusterRoleBinding": ("clusterrolebindings.rbac.authorization.k8s.io", False),
@@ -63,12 +70,21 @@ KUBECTL_RESOURCE_MAP: dict[str, tuple[str, bool]] = {
     "Application": ("applications.argoproj.io", True),
     "AppProject": ("appprojects.argoproj.io", True),
     "Secret": ("secrets", False),
+    "ConfigMap": ("configmaps", False),
+    "Service": ("services", False),
+    "RoleBinding": ("rolebindings.rbac.authorization.k8s.io", False),
+    "CiliumNetworkPolicy": ("ciliumnetworkpolicies.cilium.io", True),
 }
+
+# Namespaced kinds matched strictly by PR namespace or PR labels (never broad name substring).
+LABEL_OR_NS_ONLY_KINDS: frozenset[str] = frozenset(
+    {"ConfigMap", "Service", "RoleBinding", "CiliumNetworkPolicy"}
+)
 
 
 @dataclass(frozen=True)
 class ClusterResource:
-    """Normalized Kubernetes object representation used for prune and leak audits."""
+    """Normalized Kubernetes object metadata used for prune and leak audits (never holds Secret data)."""
 
     kind: str
     name: str
@@ -78,6 +94,8 @@ class ClusterResource:
     claim_ref_namespace: str | None = None
     claim_ref_name: str | None = None
     hostnames: tuple[str, ...] = ()
+    reclaim_policy: str | None = None
+    volume_handle: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "labels", dict(self.labels) if self.labels else {})
@@ -99,6 +117,8 @@ class ClusterResource:
             "claimRefNamespace": self.claim_ref_namespace,
             "claimRefName": self.claim_ref_name,
             "hostnames": list(self.hostnames),
+            "reclaimPolicy": self.reclaim_policy,
+            "volumeHandle": self.volume_handle,
         }
 
     @classmethod
@@ -132,6 +152,17 @@ class ClusterResource:
 
         raw_hosts = spec.get("hostnames") if isinstance(spec.get("hostnames"), list) else []
         hostnames = tuple(str(h) for h in raw_hosts if isinstance(h, str))
+        reclaim_policy = (
+            str(spec["persistentVolumeReclaimPolicy"])
+            if isinstance(spec.get("persistentVolumeReclaimPolicy"), str)
+            else None
+        )
+        csi = spec.get("csi") if isinstance(spec.get("csi"), Mapping) else None
+        volume_handle = (
+            str(csi["volumeHandle"])
+            if csi is not None and isinstance(csi.get("volumeHandle"), str)
+            else None
+        )
         return cls(
             kind=kind,
             name=name,
@@ -141,6 +172,8 @@ class ClusterResource:
             claim_ref_namespace=claim_ref_ns,
             claim_ref_name=claim_ref_name,
             hostnames=hostnames,
+            reclaim_policy=reclaim_policy,
+            volume_handle=volume_handle,
         )
 
 
@@ -201,8 +234,15 @@ class TeardownBackend(Protocol):
 
     def set_stream_lifecycle(self, stream_name: str, lifecycle: str) -> None: ...
 
+    def is_stream_drained(self, stream_name: str) -> bool: ...
+
     def list_resources(
-        self, kind: str, scope: str, *, delivery_namespace: str | None = None
+        self,
+        kind: str,
+        scope: str,
+        *,
+        delivery_namespace: str | None = None,
+        label_prefix: str | None = None,
     ) -> list[ClusterResource]: ...
 
     def label_namespace(self, namespace: str, key: str, value: str) -> None: ...
@@ -211,7 +251,9 @@ class TeardownBackend(Protocol):
 
     def delete_namespace(self, namespace: str) -> None: ...
 
-    def delete_persistent_volume(self, name: str) -> None: ...
+    def patch_pv_reclaim_policy(self, name: str, policy: str) -> None: ...
+
+    def delete_persistent_volume(self, name: str, *, claim_ref_namespace: str | None = None) -> None: ...
 
 
 def matches_pr_resource(
@@ -222,7 +264,7 @@ def matches_pr_resource(
     delivery_namespace: str | None = None,
     stream_names: Iterable[str] = (),
 ) -> str | None:
-    """Returns a match reason if resource belongs to pr<pr_number>-*, else None."""
+    """Read-only leak matcher returning a match reason if resource belongs to pr<pr_number>-*, else None."""
     validate_pr_number(pr_number)
     pr_token_re = re.compile(rf"(?:^|-)pr{pr_number}-[a-z0-9]")
     pr_ns_re = re.compile(rf"^stream-pr{pr_number}-[a-z0-9][a-z0-9-]*$")
@@ -231,17 +273,21 @@ def matches_pr_resource(
     known_streams = set(stream_names)
     known_namespaces = {f"stream-{s}" for s in known_streams}
 
-    # For Secret in delivery.namespace, match only workspace-cluster-pr<N>-* or PR stream labels
-    # (never flag unrelated delivery Secrets).
+    stream_label = resource.labels.get(f"{label_prefix}/stream", "")
+    managed_by = resource.labels.get("vcluster.loft.sh/managed-by", "")
+    nodepool_label = resource.labels.get("karpenter.sh/nodepool", "")
+
+    # Secret: check PR namespace, PR labels in ANY namespace (M6), and delivery cluster Secret name.
     if resource.kind == "Secret":
         if resource.namespace is not None and (
             resource.namespace in known_namespaces or pr_ns_re.fullmatch(resource.namespace)
         ):
             return f"Secret resides in PR Stream namespace {resource.namespace!r}"
+        if stream_label and (stream_label in known_streams or pr_token_re.search(stream_label)):
+            return f"Secret carries PR stream label {label_prefix}/stream={stream_label!r}"
+        if managed_by and pr_vc_re.fullmatch(managed_by):
+            return f"Secret carries PR syncer label {managed_by!r}"
         if delivery_namespace and resource.namespace == delivery_namespace:
-            stream_label = resource.labels.get(f"{label_prefix}/stream", "")
-            if stream_label in known_streams or pr_token_re.search(stream_label):
-                return f"delivery Secret carries PR stream label {stream_label!r}"
             if re.match(rf"^workspace-cluster-pr{pr_number}-[a-z0-9]", resource.name):
                 return f"delivery cluster registration Secret {resource.name!r} remains"
         return None
@@ -255,13 +301,18 @@ def matches_pr_resource(
     ):
         return f"{resource.kind} resides in PR Stream namespace {resource.namespace!r}"
 
-    stream_label = resource.labels.get(f"{label_prefix}/stream", "")
     if stream_label and (stream_label in known_streams or pr_token_re.search(stream_label)):
         return f"{resource.kind} carries PR stream label {label_prefix}/stream={stream_label!r}"
 
-    managed_by = resource.labels.get("vcluster.loft.sh/managed-by", "")
     if managed_by and pr_vc_re.fullmatch(managed_by):
         return f"{resource.kind} carries syncer marker {managed_by!r}"
+
+    if nodepool_label and pr_token_re.search(nodepool_label):
+        return f"{resource.kind} belongs to PR NodePool {nodepool_label!r}"
+
+    # Avoid broad name-substring false positives on generic cluster ConfigMaps/Services/RoleBindings.
+    if resource.kind in LABEL_OR_NS_ONLY_KINDS:
+        return None
 
     if resource.claim_ref_namespace and (
         resource.claim_ref_namespace in known_namespaces
@@ -296,7 +347,12 @@ def _scan_kinds(
 
     for kind, scope in kinds:
         try:
-            resources = backend.list_resources(kind, scope, delivery_namespace=delivery_namespace)
+            resources = backend.list_resources(
+                kind,
+                scope,
+                delivery_namespace=delivery_namespace,
+                label_prefix=label_prefix,
+            )
         except Exception as exc:  # noqa: BLE001
             errors.append(f"failed scanning {kind} ({scope}): {exc}")
             continue
@@ -360,27 +416,66 @@ def run_teardown(
     installation_doc: Mapping[str, Any],
     backend: TeardownBackend,
     *,
+    drain_timeout_seconds: float = 30.0,
     prune_timeout_seconds: float = 30.0,
+    delete_timeout_seconds: float = 30.0,
     poll_interval_seconds: float = 0.05,
     sleep: Callable[[float], None] = time.sleep,
 ) -> TeardownAuditResult:
-    """Drives PR matrix Streams through detached -> prune check -> deletion label -> delete -> leak scan."""
+    """Drives PR matrix Streams through draining -> detached -> prune check -> deletion label -> exact-set delete -> leak scan."""
     start_ns = time.monotonic_ns()
     inst = installation_doc["installation"]
     label_prefix = str(inst["labelPrefix"])
     delivery_ns = str(inst["delivery"]["namespace"])
     stream_names = tuple(s.name for s in plan.streams)
+    plan_namespaces = frozenset(s.namespace for s in plan.streams)
     stages: list[str] = []
+    stage_errors: list[str] = []
 
-    # Stage 1: transition Streams to detached (usesKernel=true passes through draining first, W34).
-    for fixture in plan.streams:
-        if fixture.declaration["stream"]["usesKernel"]:
-            backend.set_stream_lifecycle(fixture.name, "draining")
-        backend.set_stream_lifecycle(fixture.name, "detached")
+    # Stage 1: transition kernel Streams through draining (awaiting quiesce/drain, W34), then detached.
+    kernel_streams = [f.name for f in plan.streams if f.declaration["stream"]["usesKernel"]]
+    try:
+        for name in kernel_streams:
+            backend.set_stream_lifecycle(name, "draining")
+
+        if kernel_streams:
+            drain_deadline = time.monotonic() + max(0.0, drain_timeout_seconds)
+            while True:
+                pending = [name for name in kernel_streams if not backend.is_stream_drained(name)]
+                if not pending:
+                    break
+                if time.monotonic() >= drain_deadline:
+                    elapsed_ms = int((time.monotonic_ns() - start_ns) // 1_000_000)
+                    return TeardownAuditResult(
+                        ok=False,
+                        pr_number=plan.pr_number,
+                        streams=stream_names,
+                        stages_completed=tuple(stages),
+                        leaked_objects=(),
+                        scan_errors=(
+                            f"timed out awaiting kernel drain (W34) before detached for Streams: {pending}",
+                        ),
+                        elapsed_ms=elapsed_ms,
+                    )
+                sleep(poll_interval_seconds)
+
+        for fixture in plan.streams:
+            backend.set_stream_lifecycle(fixture.name, "detached")
+    except Exception as exc:  # noqa: BLE001
+        elapsed_ms = int((time.monotonic_ns() - start_ns) // 1_000_000)
+        return TeardownAuditResult(
+            ok=False,
+            pr_number=plan.pr_number,
+            streams=stream_names,
+            stages_completed=tuple(stages),
+            leaked_objects=(),
+            scan_errors=(f"stage transition_detached failed: {exc}",),
+            elapsed_ms=elapsed_ms,
+        )
     stages.append("transition_detached")
 
     # Stage 2: wait for cluster-scoped and cross-namespace prune verification BEFORE deletion (W36).
-    deadline = time.monotonic() + max(0.0, prune_timeout_seconds)
+    prune_deadline = time.monotonic() + max(0.0, prune_timeout_seconds)
     while True:
         remaining, scan_errors = _scan_kinds(
             backend,
@@ -390,17 +485,15 @@ def run_teardown(
             delivery_namespace=delivery_ns,
             stream_names=stream_names,
         )
-        # Filter out Secrets inside stream-<name> namespaces during detached stage:
-        # SPEC.md §4.6 keeps in-namespace Secrets/PVCs until deletion, while delivery
-        # cluster registration Secrets in delivery.namespace MUST be pruned in detached!
+        # In-namespace Secrets inside stream-<name> remain until Stage 4; delivery cluster Secrets MUST prune.
         unpruned = [
             obj
             for obj in remaining
-            if not (obj.kind == "Secret" and obj.namespace != delivery_ns)
+            if not (obj.kind == "Secret" and obj.namespace in plan_namespaces)
         ]
         if not unpruned and not scan_errors:
             break
-        if time.monotonic() >= deadline:
+        if time.monotonic() >= prune_deadline:
             elapsed_ms = int((time.monotonic_ns() - start_ns) // 1_000_000)
             return TeardownAuditResult(
                 ok=False,
@@ -414,62 +507,75 @@ def run_teardown(
         sleep(poll_interval_seconds)
     stages.append("verify_detached_prune")
 
-    # Stage 3: apply <labelPrefix>/deletion-approved: "true" (rule A6).
+    # Stage 3: apply <labelPrefix>/deletion-approved: "true" strictly on exact plan Namespaces (rule A6).
     deletion_label_key = f"{label_prefix}/deletion-approved"
-    for fixture in plan.streams:
-        backend.label_namespace(fixture.namespace, deletion_label_key, "true")
+    try:
+        for fixture in plan.streams:
+            backend.label_namespace(fixture.namespace, deletion_label_key, "true")
+    except Exception as exc:  # noqa: BLE001
+        elapsed_ms = int((time.monotonic_ns() - start_ns) // 1_000_000)
+        return TeardownAuditResult(
+            ok=False,
+            pr_number=plan.pr_number,
+            streams=stream_names,
+            stages_completed=tuple(stages),
+            leaked_objects=(),
+            scan_errors=(f"stage apply_deletion_approval failed: {exc}",),
+            elapsed_ms=elapsed_ms,
+        )
     stages.append("apply_deletion_approval")
 
-    # Stage 4: delete VolumeSnapshots, PVCs, Namespaces, and retained PVs.
-    for kind in ("VolumeSnapshot", "PersistentVolumeClaim"):
-        for res in backend.list_resources(kind, "namespaced", delivery_namespace=delivery_ns):
-            if (
-                matches_pr_resource(
-                    res,
-                    plan.pr_number,
-                    label_prefix=label_prefix,
-                    delivery_namespace=delivery_ns,
-                    stream_names=stream_names,
-                )
-                is not None
-                and res.namespace
+    # Stage 4: destructive deletes strictly scoped to exact plan_namespaces (never broad regex!).
+    try:
+        for kind in ("VolumeSnapshot", "PersistentVolumeClaim"):
+            for res in backend.list_resources(
+                kind, "namespaced", delivery_namespace=delivery_ns, label_prefix=label_prefix
             ):
-                backend.delete_namespaced_resource(kind, res.namespace, res.name)
+                if res.namespace in plan_namespaces:
+                    backend.delete_namespaced_resource(kind, res.namespace, res.name)
 
-    for fixture in plan.streams:
-        backend.delete_namespace(fixture.namespace)
+        for fixture in plan.streams:
+            backend.delete_namespace(fixture.namespace)
 
-    for pv in backend.list_resources("PersistentVolume", "cluster", delivery_namespace=delivery_ns):
-        if (
-            matches_pr_resource(
-                pv,
-                plan.pr_number,
-                label_prefix=label_prefix,
-                delivery_namespace=delivery_ns,
-                stream_names=stream_names,
-            )
-            is not None
+        for pv in backend.list_resources(
+            "PersistentVolume", "cluster", delivery_namespace=delivery_ns, label_prefix=label_prefix
         ):
-            backend.delete_persistent_volume(pv.name)
-    stages.append("delete_namespaces_and_storage")
+            if pv.claim_ref_namespace in plan_namespaces:
+                # Reclaim policy Retain would orphan underlying cloud disks; switch to Delete first (M5).
+                if pv.reclaim_policy != "Delete":
+                    backend.patch_pv_reclaim_policy(pv.name, "Delete")
+                backend.delete_persistent_volume(pv.name, claim_ref_namespace=pv.claim_ref_namespace)
+    except Exception as exc:  # noqa: BLE001
+        stage_errors.append(f"stage delete_namespaces_and_storage failed: {exc}")
+    else:
+        stages.append("delete_namespaces_and_storage")
 
-    # Stage 5: strict post-teardown leak scan.
-    audit = verify_teardown(
-        backend,
-        plan.pr_number,
-        label_prefix=label_prefix,
-        delivery_namespace=delivery_ns,
-        stream_names=stream_names,
-    )
+    # Stage 5: poll strict post-teardown leak scan until clean or delete_timeout_seconds expires (M4).
+    delete_deadline = time.monotonic() + max(0.0, delete_timeout_seconds)
+    while True:
+        audit = verify_teardown(
+            backend,
+            plan.pr_number,
+            label_prefix=label_prefix,
+            delivery_namespace=delivery_ns,
+            stream_names=stream_names,
+        )
+        if audit.ok and not stage_errors:
+            break
+        if time.monotonic() >= delete_deadline:
+            break
+        sleep(poll_interval_seconds)
+
     stages.append("verify_post_teardown_leaks")
     elapsed_ms = int((time.monotonic_ns() - start_ns) // 1_000_000)
+    all_errors = tuple(stage_errors) + audit.scan_errors
     return TeardownAuditResult(
-        ok=audit.ok,
+        ok=(audit.ok and len(all_errors) == 0),
         pr_number=plan.pr_number,
         streams=stream_names,
         stages_completed=tuple(stages),
         leaked_objects=audit.leaked_objects,
-        scan_errors=audit.scan_errors,
+        scan_errors=all_errors,
         elapsed_ms=elapsed_ms,
     )
 
@@ -483,6 +589,8 @@ class InMemoryTeardownBackend:
         self.lifecycle_history: dict[str, list[str]] = {}
         self.namespace_labels: dict[str, dict[str, str]] = {}
         self.sticky_refs: set[str] = set()
+        self.undrained_streams: set[str] = set()
+        self.patched_pv_policies: dict[str, str] = {}
 
     def plant_object(self, resource: ClusterResource, *, sticky: bool = False) -> None:
         key = (resource.kind, resource.namespace, resource.name)
@@ -540,6 +648,8 @@ class InMemoryTeardownBackend:
                     labels=common,
                     claim_ref_namespace=ns,
                     claim_ref_name=f"data-{rel}-0",
+                    reclaim_policy="Retain",
+                    volume_handle=f"vol-fixture-{name}",
                 )
             )
             self.plant_object(
@@ -629,6 +739,14 @@ class InMemoryTeardownBackend:
                         labels=common,
                     )
                 )
+                self.plant_object(
+                    ClusterResource(
+                        kind="NodeClaim",
+                        name=f"stream-{name}-nc1",
+                        scope="cluster",
+                        labels={**common, "karpenter.sh/nodepool": f"stream-{name}"},
+                    )
+                )
             if s["access"] == "admin":
                 self.plant_object(
                     ClusterResource(
@@ -670,6 +788,8 @@ class InMemoryTeardownBackend:
                 claim_ref_namespace=item.get("claimRefNamespace"),
                 claim_ref_name=item.get("claimRefName"),
                 hostnames=tuple(item.get("hostnames") or ()),
+                reclaim_policy=item.get("reclaimPolicy"),
+                volume_handle=item.get("volumeHandle"),
             )
             backend.plant_object(res)
         return backend
@@ -702,8 +822,16 @@ class InMemoryTeardownBackend:
             for key in to_remove:
                 self._resources.pop(key, None)
 
+    def is_stream_drained(self, stream_name: str) -> bool:
+        return stream_name not in self.undrained_streams
+
     def list_resources(
-        self, kind: str, scope: str, *, delivery_namespace: str | None = None
+        self,
+        kind: str,
+        scope: str,
+        *,
+        delivery_namespace: str | None = None,
+        label_prefix: str | None = None,
     ) -> list[ClusterResource]:
         return [
             copy.deepcopy(res)
@@ -730,27 +858,58 @@ class InMemoryTeardownBackend:
         res = self._resources.get(key)
         if res is not None and res.ref not in self.sticky_refs:
             self._resources.pop(key, None)
+            # Simulate VolumeSnapshotClass deletionPolicy: Delete cascading to VolumeSnapshotContent.
+            if kind == "VolumeSnapshot":
+                for c_key in list(self._resources.keys()):
+                    c_res = self._resources[c_key]
+                    if (
+                        c_res.kind == "VolumeSnapshotContent"
+                        and c_res.claim_ref_namespace == namespace
+                        and c_res.claim_ref_name == name
+                        and c_res.ref not in self.sticky_refs
+                    ):
+                        self._resources.pop(c_key, None)
 
     def delete_namespace(self, namespace: str) -> None:
         ns_key = ("Namespace", None, namespace)
         ns_obj = self._resources.get(ns_key)
         if ns_obj is not None and ns_obj.ref not in self.sticky_refs:
             self._resources.pop(ns_key, None)
-        # Cascade delete non-sticky namespaced objects inside the namespace.
         for key in list(self._resources.keys()):
             res = self._resources[key]
             if res.namespace == namespace and res.ref not in self.sticky_refs:
                 self._resources.pop(key, None)
 
-    def delete_persistent_volume(self, name: str) -> None:
+    def patch_pv_reclaim_policy(self, name: str, policy: str) -> None:
+        self.patched_pv_policies[name] = policy
+        key = ("PersistentVolume", None, name)
+        pv = self._resources.get(key)
+        if pv is not None:
+            self._resources[key] = ClusterResource(
+                kind=pv.kind,
+                name=pv.name,
+                namespace=None,
+                scope="cluster",
+                labels=pv.labels,
+                claim_ref_namespace=pv.claim_ref_namespace,
+                claim_ref_name=pv.claim_ref_name,
+                reclaim_policy=policy,
+                volume_handle=pv.volume_handle,
+            )
+
+    def delete_persistent_volume(self, name: str, *, claim_ref_namespace: str | None = None) -> None:
         key = ("PersistentVolume", None, name)
         pv = self._resources.get(key)
         if pv is not None and pv.ref not in self.sticky_refs:
             self._resources.pop(key, None)
 
 
+def _escape_jsonpath_label(key: str) -> str:
+    return key.replace(".", r"\.")
+
+
 class KubectlTeardownBackend:
-    """Real kubectl-backed teardown and leak-scan backend for live dev/throwaway hosts."""
+    """Real kubectl-backed teardown and metadata-only leak-scan backend for live dev/throwaway hosts."""
 
     def __init__(
         self,
@@ -758,12 +917,20 @@ class KubectlTeardownBackend:
         kubectl_bin: str = "kubectl",
         context: str | None = None,
         kubeconfig: str | None = None,
+        allowed_namespaces: Iterable[str] | None = None,
         lifecycle_updater: Callable[[str, str], None] | None = None,
+        drain_checker: Callable[[str], bool] | None = None,
+        runner: KubectlRunner = _default_kubectl_runner,
     ) -> None:
         self._kubectl = kubectl_bin
         self._context = context
         self._kubeconfig = kubeconfig
+        self._allowed_namespaces = (
+            frozenset(allowed_namespaces) if allowed_namespaces is not None else None
+        )
         self._lifecycle_updater = lifecycle_updater
+        self._drain_checker = drain_checker
+        self._runner = runner
 
     def _base_cmd(self) -> list[str]:
         cmd = [self._kubectl]
@@ -773,14 +940,16 @@ class KubectlTeardownBackend:
             cmd.extend(["--context", self._context])
         return cmd
 
-    def _run(self, args: Sequence[str]) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            self._base_cmd() + list(args),
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
+    def _run(self, args: Sequence[str], stdin_data: str | None = None) -> SubprocessResult:
+        return self._runner(self._base_cmd() + list(args), stdin_data)
+
+    def _assert_allowed_namespace(self, namespace: str, op: str) -> None:
+        if not DNS_LABEL_RE.fullmatch(namespace):
+            raise ValueError(f"invalid namespace {namespace!r} for {op}")
+        if self._allowed_namespaces is None or namespace not in self._allowed_namespaces:
+            raise PermissionError(
+                f"refusing {op} on namespace {namespace!r}: not in allowed_namespaces plan set"
+            )
 
     def set_stream_lifecycle(self, stream_name: str, lifecycle: str) -> None:
         if self._lifecycle_updater is None:
@@ -789,30 +958,86 @@ class KubectlTeardownBackend:
             )
         self._lifecycle_updater(stream_name, lifecycle)
 
-    def list_resources(
-        self, kind: str, scope: str, *, delivery_namespace: str | None = None
+    def is_stream_drained(self, stream_name: str) -> bool:
+        if self._drain_checker is None:
+            raise RuntimeError(
+                "KubectlTeardownBackend requires an explicit drain_checker hook to confirm W34 kernel drain"
+            )
+        return bool(self._drain_checker(stream_name))
+
+    def _list_secrets_metadata_only(
+        self, label_prefix: str | None
     ) -> list[ClusterResource]:
+        """Lists Secret metadata via jsonpath without ever reading .data or .stringData (M8)."""
+        stream_key = f"{label_prefix}/stream" if label_prefix else ""
+        escaped_stream = _escape_jsonpath_label(stream_key) if stream_key else ""
+        stream_expr = f"{{.metadata.labels.{escaped_stream}}}" if escaped_stream else ""
+        jsonpath = (
+            "{range .items[*]}{.metadata.namespace}{\"\\t\"}{.metadata.name}{\"\\t\"}"
+            f"{stream_expr}"
+            "{\"\\t\"}{.metadata.labels.vcluster\\.loft\\.sh/managed-by}{\"\\n\"}{end}"
+        )
+        res = self._run(["get", "secrets", "--all-namespaces", "-o", f"jsonpath={jsonpath}"])
+        if res.returncode != 0:
+            err = res.stderr.strip() or res.stdout.strip()
+            raise RuntimeError(f"kubectl get secrets (metadata-only) failed: {err}")
+        out: list[ClusterResource] = []
+        for line in res.stdout.splitlines():
+            if not line.strip():
+                continue
+            parts = line.split("\t")
+            while len(parts) < 4:
+                parts.append("")
+            ns, name, stream_val, managed_val = parts[0], parts[1], parts[2], parts[3]
+            labels: dict[str, str] = {}
+            if stream_key and stream_val:
+                labels[stream_key] = stream_val
+            if managed_val:
+                labels["vcluster.loft.sh/managed-by"] = managed_val
+            out.append(
+                ClusterResource(
+                    kind="Secret",
+                    name=name,
+                    namespace=ns,
+                    scope="namespaced",
+                    labels=labels,
+                )
+            )
+        return out
+
+    def list_resources(
+        self,
+        kind: str,
+        scope: str,
+        *,
+        delivery_namespace: str | None = None,
+        label_prefix: str | None = None,
+    ) -> list[ClusterResource]:
+        if kind == "Secret":
+            return self._list_secrets_metadata_only(label_prefix)
+
         resource_spec = KUBECTL_RESOURCE_MAP.get(kind)
         if resource_spec is None:
             raise ValueError(f"unsupported teardown scan kind {kind!r}")
         plural, optional_crd = resource_spec
         args = ["get", plural, "-o", "json"]
         if scope == "namespaced":
-            if kind in ("Application", "AppProject") and delivery_namespace:
-                args.extend(["-n", delivery_namespace])
-            else:
-                args.append("--all-namespaces")
-        proc = self._run(args)
-        if proc.returncode != 0:
-            err = proc.stderr.strip() or proc.stdout.strip()
+            args.append("--all-namespaces")
+        res = self._run(args)
+        if res.returncode != 0:
+            err = res.stderr.strip() or res.stdout.strip()
             low = err.lower()
-            if optional_crd and (
-                "the server doesn't have a resource type" in low
-                or "no matches for kind" in low
+            if (
+                optional_crd
+                and res.returncode != 127
+                and (
+                    "the server doesn't have a resource type" in low
+                    or "no matches for kind" in low
+                )
             ):
                 return []
-            raise RuntimeError(f"kubectl get {plural} failed: {err}")
-        payload = json.loads(proc.stdout)
+            raise RuntimeError(f"kubectl get {plural} failed (rc={res.returncode}): {err}")
+        payload = json.loads(res.stdout)
         items = payload.get("items", [])
         return [
             ClusterResource.from_k8s_dict(item, kind, scope)
@@ -821,36 +1046,56 @@ class KubectlTeardownBackend:
         ]
 
     def label_namespace(self, namespace: str, key: str, value: str) -> None:
-        if not DNS_LABEL_RE.fullmatch(namespace):
-            raise ValueError(f"invalid namespace {namespace!r}")
-        proc = self._run(["label", "namespace", namespace, f"{key}={value}", "--overwrite"])
-        if proc.returncode != 0:
+        self._assert_allowed_namespace(namespace, "label_namespace")
+        res = self._run(["label", "namespace", namespace, f"{key}={value}", "--overwrite"])
+        if res.returncode != 0:
             raise RuntimeError(
-                f"kubectl label namespace {namespace} failed: {proc.stderr.strip() or proc.stdout.strip()}"
+                f"kubectl label namespace {namespace} failed: {res.stderr.strip() or res.stdout.strip()}"
             )
 
     def delete_namespaced_resource(self, kind: str, namespace: str, name: str) -> None:
+        self._assert_allowed_namespace(namespace, f"delete {kind}")
         resource_spec = KUBECTL_RESOURCE_MAP.get(kind)
         if resource_spec is None:
             raise ValueError(f"unsupported delete kind {kind!r}")
         plural, _ = resource_spec
-        proc = self._run(["delete", plural, name, "-n", namespace, "--ignore-not-found=true"])
-        if proc.returncode != 0:
+        res = self._run(
+            ["delete", plural, name, "-n", namespace, "--ignore-not-found=true", "--wait=false"]
+        )
+        if res.returncode != 0:
             raise RuntimeError(
-                f"kubectl delete {plural}/{name} -n {namespace} failed: {proc.stderr.strip()}"
+                f"kubectl delete {plural}/{name} -n {namespace} failed: {res.stderr.strip()}"
             )
 
     def delete_namespace(self, namespace: str) -> None:
-        if not DNS_LABEL_RE.fullmatch(namespace):
-            raise ValueError(f"invalid namespace {namespace!r}")
-        proc = self._run(["delete", "namespace", namespace, "--ignore-not-found=true"])
-        if proc.returncode != 0:
-            raise RuntimeError(f"kubectl delete namespace {namespace} failed: {proc.stderr.strip()}")
+        self._assert_allowed_namespace(namespace, "delete_namespace")
+        res = self._run(
+            ["delete", "namespace", namespace, "--ignore-not-found=true", "--wait=false"]
+        )
+        if res.returncode != 0:
+            raise RuntimeError(
+                f"kubectl delete namespace {namespace} failed: {res.stderr.strip()}"
+            )
 
-    def delete_persistent_volume(self, name: str) -> None:
-        proc = self._run(["delete", "pv", name, "--ignore-not-found=true"])
-        if proc.returncode != 0:
-            raise RuntimeError(f"kubectl delete pv {name} failed: {proc.stderr.strip()}")
+    def patch_pv_reclaim_policy(self, name: str, policy: str) -> None:
+        if policy not in {"Delete", "Retain"}:
+            raise ValueError(f"invalid persistentVolumeReclaimPolicy {policy!r}")
+        patch_json = json.dumps({"spec": {"persistentVolumeReclaimPolicy": policy}})
+        res = self._run(["patch", "pv", name, "--type=merge", "-p", patch_json])
+        if res.returncode != 0:
+            raise RuntimeError(
+                f"kubectl patch pv {name} reclaimPolicy={policy} failed: {res.stderr.strip()}"
+            )
+
+    def delete_persistent_volume(self, name: str, *, claim_ref_namespace: str | None = None) -> None:
+        if claim_ref_namespace is None:
+            raise PermissionError(
+                f"refusing delete_persistent_volume({name!r}) without verified claim_ref_namespace"
+            )
+        self._assert_allowed_namespace(claim_ref_namespace, "delete_persistent_volume")
+        res = self._run(["delete", "pv", name, "--ignore-not-found=true", "--wait=false"])
+        if res.returncode != 0:
+            raise RuntimeError(f"kubectl delete pv {name} failed: {res.stderr.strip()}")
 
 
 __all__ = [
