@@ -112,13 +112,13 @@ verify-kernel-live:
 # Live identity proof (Issue #17, U5): the Keycloak image pinned in deps.txt runs in a throwaway
 # loopback container that is removed on every exit, driven by the ignored `keycloak_live_*` test
 # (outside pre-ci). Startup wait of 120 s *(Vorschlag)*. Without a working container runtime the
-# target is SKIPPED with exit code 77 (the automake skip code, never a pass); with
-# E2E_REQUIRE_RUNTIME=1 a missing or broken runtime fails with exit code 1.
+# target fails with exit code 1 (E2E_REQUIRE_CONTAINER_RUNTIME=1, the default of this Makefile); with
+# E2E_REQUIRE_CONTAINER_RUNTIME=0 it is SKIPPED with exit code 77 (the automake skip code, never a pass).
 verify-identity-live:
 	@set -eu; \
 	if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then \
-		if [ "$${E2E_REQUIRE_RUNTIME:-0}" = 1 ]; then \
-			printf 'error: verify-identity-live needs a running container runtime (docker) and E2E_REQUIRE_RUNTIME=1\n' >&2; \
+		if [ "$${E2E_REQUIRE_CONTAINER_RUNTIME:-0}" = 1 ]; then \
+			printf 'error: verify-identity-live needs a running container runtime (docker) and E2E_REQUIRE_CONTAINER_RUNTIME=1\n' >&2; \
 			exit 1; \
 		fi; \
 		printf 'SKIPPED: verify-identity-live needs a running container runtime (docker); none found.\n' >&2; \
