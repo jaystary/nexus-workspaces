@@ -142,7 +142,8 @@ pub struct InstallationSpec {
     pub delivery: DeliverySpec,
     pub controller: ControllerSpec,
     pub registry: RegistrySpec,
-    pub core: CoreSpec,
+    /// Optional core/kernel wiring (`None` for standalone installations where every Stream has `usesKernel: false`).
+    pub core: Option<CoreSpec>,
     pub entry: EntrySpec,
     pub host: HostSpec,
     pub storage: StorageSpec,
@@ -1332,9 +1333,10 @@ fn validate_installation_spec(
     let registry = ctx
         .require_field(obj, p, "registry")
         .and_then(|v| validate_registry(ctx, v));
-    let core = ctx
-        .require_field(obj, p, "core")
-        .and_then(|v| validate_core(ctx, v));
+    let core = match obj.get("core") {
+        Some(v) => validate_core(ctx, v).map(Some),
+        None => Some(None),
+    };
     let entry = ctx
         .require_field(obj, p, "entry")
         .and_then(|v| validate_entry(ctx, v));

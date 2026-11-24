@@ -3,6 +3,10 @@
 {{- include "boundary.requireInputs" . -}}
 {{- $ns := include "boundary.namespace" . -}}
 {{- $prefix := include "boundary.labelPrefix" . -}}
+{{- $access := required "stream.access is required" .Values.stream.access -}}
+{{- if and (ne $access "gitops") (ne $access "admin") -}}
+{{- fail (printf "invalid stream.access %q (expected gitops or admin)" $access) -}}
+{{- end -}}
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -14,6 +18,7 @@ metadata:
     {{ $prefix }}/lifecycle: {{ .Values.stream.lifecycle | quote }}
     {{ $prefix }}/pool: {{ .Values.stream.pool | quote }}
     {{ $prefix }}/runtime: {{ .Values.stream.runtime | quote }}
+    {{ $prefix }}/access: {{ $access | quote }}
     {{ $prefix }}/uses-kernel: {{ .Values.stream.usesKernel | toString | quote }}
     pod-security.kubernetes.io/enforce: restricted
     pod-security.kubernetes.io/audit: restricted

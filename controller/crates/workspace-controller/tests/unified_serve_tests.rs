@@ -1,0 +1,1042 @@
+//! Integration tests for unified `workspace-controller serve` across all six subsystems
+//! (`WS5`–`WS8c`) and first-class standalone (no-kernel) mode (`SPEC.md` §§4.2, 7.1–7.3, 8.1–8.3).
+//!
+//! Feature: WS4a, WS5, WS6, WS7, WS8a, WS8b, WS8c
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "integration test crate helpers and assertions"
+)]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use k8s_openapi::api::coordination::v1::{Lease, LeaseSpec};
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::{MicroTime, ObjectMeta};
+use k8s_openapi::jiff::Timestamp;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::{oneshot, watch};
+use tokio::task::JoinHandle;
+use workspace_controller::gate::{FailClosedPreGateHook, PrGatePipeline, stop_webhook_server};
+use workspace_controller::git::{
+    CommitStatusState, CommitStatusWrite, DEFAULT_WEBHOOK_PATH, DEFAULT_WEBHOOK_SIGNATURE_HEADER,
+    DeclarationTreeSnapshot, GitAdapter, GitError, GitSha, PullRequestMetadata,
+    StaticWebhookSecretSource, StatusContext, TreeEntryContent, TreeEntryKind, TreeFileEntry,
+    WebhookSecretSet, WebhookServer, WebhookServerConfig, compute_webhook_hmac_header,
+};
+use workspace_controller::leader::{LeaseStore, LeaseStoreError};
+use workspace_controller::serve::{
+    LeaderTaskSpawner, LeaderWorker, ServeSubsystemsConfig, build_in_cluster_leader_spawner,
+    compose_leader_spawners, leader_spawner_from_worker, run_serve_with_store_and_leader_task,
+};
+use workspace_model::config::ControllerConfig;
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .unwrap()
+        .to_path_buf()
+}
+
+fn load_standalone_snapshot() -> DeclarationTreeSnapshot {
+    let dir = repo_root().join("fixtures").join("standalone");
+    let inst = fs::read_to_string(dir.join("installation.yaml")).unwrap();
+    let tomb = fs::read_to_string(dir.join("tombstones.yaml")).unwrap();
+
+    let mut streams_entries = Vec::new();
+    for entry in fs::read_dir(dir.join("streams")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|s| s.to_str()) == Some("yaml") {
+            let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+            let content = fs::read_to_string(&path).unwrap();
+            streams_entries.push(TreeFileEntry {
+                name,
+                kind: TreeEntryKind::File,
+                content: TreeEntryContent::Utf8(content),
+            });
+        }
+    }
+    streams_entries.sort_by(|a, b| a.name.cmp(&b.name));
+
+    DeclarationTreeSnapshot {
+        root_entries: vec![
+            TreeFileEntry {
+                name: "installation.yaml".to_owned(),
+                kind: TreeEntryKind::File,
+                content: TreeEntryContent::Utf8(inst),
+            },
+            TreeFileEntry {
+                name: "tombstones.yaml".to_owned(),
+                kind: TreeEntryKind::File,
+                content: TreeEntryContent::Utf8(tomb),
+            },
+            TreeFileEntry {
+                name: "streams".to_owned(),
+                kind: TreeEntryKind::Directory,
+                content: TreeEntryContent::None,
+            },
+        ],
+        streams_entries,
+    }
+}
+
+#[derive(Clone, Default)]
+struct MemoryLeaseStore {
+    inner: Arc<Mutex<(Option<Lease>, u64)>>,
+}
+
+impl MemoryLeaseStore {
+    fn current_holder(&self) -> Option<String> {
+        let guard = self.inner.lock().unwrap();
+        guard
+            .0
+            .as_ref()
+            .and_then(|l| l.spec.as_ref())
+            .and_then(|s| s.holder_identity.clone())
+    }
+
+    fn hijack_holder(&self, other_holder: &str) {
+        let mut guard = self.inner.lock().unwrap();
+        guard.1 += 1;
+        let rv = guard.1.to_string();
+        let now = MicroTime(Timestamp::now());
+        guard.0 = Some(Lease {
+            metadata: ObjectMeta {
+                name: Some("workspace-controller-leader".to_owned()),
+                namespace: Some("meridian-ctrl".to_owned()),
+                resource_version: Some(rv),
+                ..ObjectMeta::default()
+            },
+            spec: Some(LeaseSpec {
+                holder_identity: Some(other_holder.to_owned()),
+                lease_duration_seconds: Some(30),
+                acquire_time: Some(now.clone()),
+                renew_time: Some(now),
+                lease_transitions: Some(9),
+                ..LeaseSpec::default()
+            }),
+        });
+    }
+
+    fn release_holder(&self) {
+        let mut guard = self.inner.lock().unwrap();
+        let (lease_slot, rev) = &mut *guard;
+        if let Some(lease) = lease_slot.as_mut() {
+            if let Some(spec) = lease.spec.as_mut() {
+                spec.holder_identity = None;
+            }
+            *rev += 1;
+            lease.metadata.resource_version = Some(rev.to_string());
+        }
+    }
+}
+
+impl LeaseStore for MemoryLeaseStore {
+    async fn get_lease(&self, _name: &str) -> Result<Option<Lease>, LeaseStoreError> {
+        let guard = self.inner.lock().unwrap();
+        Ok(guard.0.clone())
+    }
+
+    async fn create_lease(&self, lease: &Lease) -> Result<Lease, LeaseStoreError> {
+        let mut guard = self.inner.lock().unwrap();
+        if guard.0.is_some() {
+            return Err(LeaseStoreError::Conflict);
+        }
+        guard.1 += 1;
+        let mut created = lease.clone();
+        created.metadata.resource_version = Some(guard.1.to_string());
+        guard.0 = Some(created.clone());
+        Ok(created)
+    }
+
+    async fn replace_lease(&self, _name: &str, lease: &Lease) -> Result<Lease, LeaseStoreError> {
+        let mut guard = self.inner.lock().unwrap();
+        let Some(existing) = guard.0.as_ref() else {
+            return Err(LeaseStoreError::Conflict);
+        };
+        if existing.metadata.resource_version != lease.metadata.resource_version {
+            return Err(LeaseStoreError::Conflict);
+        }
+        guard.1 += 1;
+        let mut updated = lease.clone();
+        updated.metadata.resource_version = Some(guard.1.to_string());
+        guard.0 = Some(updated.clone());
+        Ok(updated)
+    }
+}
+
+#[derive(Clone, Default)]
+struct LoopTracker {
+    starts: Arc<AtomicUsize>,
+    stops: Arc<AtomicUsize>,
+    active: Arc<AtomicUsize>,
+}
+
+impl LoopTracker {
+    fn starts(&self) -> usize {
+        self.starts.load(Ordering::SeqCst)
+    }
+
+    fn stops(&self) -> usize {
+        self.stops.load(Ordering::SeqCst)
+    }
+
+    fn active(&self) -> usize {
+        self.active.load(Ordering::SeqCst)
+    }
+
+    fn to_spawner(&self) -> LeaderTaskSpawner {
+        let tracker = self.clone();
+        Box::new(move |mut stop_rx| {
+            let t = tracker.clone();
+            tokio::spawn(async move {
+                struct ActiveDropGuard(Arc<AtomicUsize>);
+                impl Drop for ActiveDropGuard {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::SeqCst);
+                    }
+                }
+                t.starts.fetch_add(1, Ordering::SeqCst);
+                t.active.fetch_add(1, Ordering::SeqCst);
+                let _active_guard = ActiveDropGuard(Arc::clone(&t.active));
+                while !*stop_rx.borrow() {
+                    if stop_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+                t.stops.fetch_add(1, Ordering::SeqCst);
+            })
+        })
+    }
+}
+
+/// Mock `LeaderWorker` exercising `leader_spawner_from_worker` (mirroring `IdentityLeaderWorker`).
+struct TrackedLeaderWorker {
+    tracker: LoopTracker,
+}
+
+impl LeaderWorker for TrackedLeaderWorker {
+    fn spawn_leader_loop(&self, mut cancel_rx: watch::Receiver<bool>) -> JoinHandle<()> {
+        let t = self.tracker.clone();
+        tokio::spawn(async move {
+            t.starts.fetch_add(1, Ordering::SeqCst);
+            t.active.fetch_add(1, Ordering::SeqCst);
+            while !*cancel_rx.borrow() {
+                if cancel_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+            t.active.fetch_sub(1, Ordering::SeqCst);
+            t.stops.fetch_add(1, Ordering::SeqCst);
+        })
+    }
+}
+
+#[derive(Clone)]
+struct InMemoryStandaloneGit {
+    status_context: StatusContext,
+    base_sha: GitSha,
+    head_sha: GitSha,
+    base_tree: DeclarationTreeSnapshot,
+    head_tree: DeclarationTreeSnapshot,
+    statuses: Arc<Mutex<Vec<(String, CommitStatusState)>>>,
+}
+
+impl GitAdapter for InMemoryStandaloneGit {
+    fn declaration_repo(&self) -> &str {
+        "https://git.meridian.example.invalid/meridian/declarations.git"
+    }
+
+    fn status_context(&self) -> &StatusContext {
+        &self.status_context
+    }
+
+    async fn fetch_pull_request_metadata(
+        &self,
+        pr_number: u64,
+    ) -> Result<PullRequestMetadata, GitError> {
+        Ok(PullRequestMetadata {
+            repository: "meridian/declarations".to_owned(),
+            pr_number,
+            base_branch: "main".to_owned(),
+            base_sha: self.base_sha.clone(),
+            head_sha: self.head_sha.clone(),
+            merge_base: Some(self.base_sha.clone()),
+        })
+    }
+
+    async fn list_open_pull_requests_for_base(
+        &self,
+        _base_branch: &str,
+    ) -> Result<Vec<u64>, GitError> {
+        Ok(vec![1])
+    }
+
+    async fn fetch_pull_request_trees(
+        &self,
+        _base_sha: &GitSha,
+        _head_sha: &GitSha,
+    ) -> Result<(DeclarationTreeSnapshot, DeclarationTreeSnapshot), GitError> {
+        Ok((self.base_tree.clone(), self.head_tree.clone()))
+    }
+
+    async fn publish_commit_status(
+        &self,
+        _commit_sha: &GitSha,
+        status: &CommitStatusWrite,
+    ) -> Result<(), GitError> {
+        self.statuses
+            .lock()
+            .unwrap()
+            .push((status.context.clone(), status.state));
+        Ok(())
+    }
+}
+
+async fn http_get_status_and_body(addr: SocketAddr, path: &str) -> (u16, String) {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.unwrap();
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let status = text
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap();
+    let body = text
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b.to_owned())
+        .unwrap_or_default();
+    (status, body)
+}
+
+async fn http_post_signed_webhook(
+    addr: SocketAddr,
+    path: &str,
+    secret: &[u8],
+    body: &str,
+) -> (u16, String) {
+    let sig = compute_webhook_hmac_header(secret, body.as_bytes());
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nX-Gitea-Event: pull_request\r\n{DEFAULT_WEBHOOK_SIGNATURE_HEADER}: {sig}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.unwrap();
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let status = text
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap();
+    let resp_body = text
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b.to_owned())
+        .unwrap_or_default();
+    (status, resp_body)
+}
+
+async fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if pred() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    pred()
+}
+
+#[test]
+fn subsystems_config_supports_standalone_zero_kernel_and_full_six_loops_and_fails_closed() {
+    let ctrl = ControllerConfig::from_yaml_and_env(
+        Some(
+            "namespace: meridian-ctrl\n\
+             holderIdentity: meridian-ctrl-0\n\
+             installationName: meridian-local\n\
+             webhookHmacSecret: synthetic-webhook-hmac-test-value\n",
+        ),
+        |_| None,
+    )
+    .unwrap();
+
+    // 1. Standalone config: WS5 delivery + WS6 identity + WS7 RBAC + WS7 lifecycle + WS8a standalone
+    //    with ZERO kernel/SPIFFE/metrics environment variables.
+    let standalone_env: BTreeMap<&str, &str> = BTreeMap::from([
+        (
+            "WORKSPACE_CONTROLLER_LABEL_PREFIX",
+            "meridian.example.invalid",
+        ),
+        ("WORKSPACE_CONTROLLER_FACTORY_NAME", "meridian"),
+        ("WORKSPACE_CONTROLLER_DELIVERY_NAMESPACE", "gitops-ctrl"),
+        (
+            "WORKSPACE_CONTROLLER_IDENTITY_ADMIN_URL",
+            "https://id.meridian.example.invalid/admin/realms/meridian",
+        ),
+        (
+            "WORKSPACE_CONTROLLER_IDENTITY_ISSUER",
+            "https://id.meridian.example.invalid/realms/meridian",
+        ),
+        (
+            "WORKSPACE_CONTROLLER_ENTRY_DOMAIN",
+            "streams.meridian.example.invalid",
+        ),
+        (
+            "WORKSPACE_CONTROLLER_IDENTITY_CLIENT_ID",
+            "meridian-controller",
+        ),
+        (
+            "WORKSPACE_CONTROLLER_GROUP_SCHEME",
+            "/{factory}/{stream}/{role}",
+        ),
+        ("WORKSPACE_CONTROLLER_LIFECYCLE_ENABLED", "true"),
+        ("WORKSPACE_CONTROLLER_WEBHOOK_LISTEN_ADDR", "127.0.0.1:0"),
+        (
+            "WORKSPACE_CONTROLLER_GIT_API_URL",
+            "https://git.meridian.example.invalid/api/v1",
+        ),
+        (
+            "WORKSPACE_CONTROLLER_GIT_DECLARATION_REPO",
+            "https://git.meridian.example.invalid/meridian/declarations.git",
+        ),
+        ("WORKSPACE_CONTROLLER_GIT_STATUS_CONTEXT", "meridian-ws"),
+        (
+            "WORKSPACE_CONTROLLER_OIDC_TOKEN_ENDPOINT",
+            "https://id.meridian.example.invalid/realms/meridian/protocol/openid-connect/token",
+        ),
+        (
+            "WORKSPACE_CONTROLLER_SA_TOKEN_FILE",
+            "/var/run/secrets/tokens/controller-jwt",
+        ),
+    ]);
+
+    let standalone = ServeSubsystemsConfig::from_controller_config_and_env(&ctrl, |k| {
+        standalone_env.get(k).map(|v| (*v).to_owned())
+    })
+    .unwrap();
+    assert!(standalone.is_standalone());
+    assert!(standalone.has_leader_reconcilers());
+    assert!(standalone.delivery.is_some());
+    assert!(standalone.identity.is_some());
+    assert!(standalone.rbac.is_some());
+    assert!(standalone.lifecycle.is_some());
+    assert!(standalone.git_gate.is_some());
+    assert!(standalone.git_gate.as_ref().unwrap().kernel_gate.is_none());
+    assert!(standalone.quiesce.is_none());
+    assert!(standalone.metering.is_none());
+    assert_eq!(
+        standalone.enabled_subsystem_names(),
+        vec![
+            "delivery",
+            "identity",
+            "rbac",
+            "lifecycle",
+            "git-check-standalone",
+        ]
+    );
+
+    // 2. Partial kernel Gate SPIFFE configuration fails closed (never silently downgrades to standalone).
+    let mut partial_kernel = standalone_env.clone();
+    partial_kernel.insert(
+        "WORKSPACE_CONTROLLER_KERNEL_API_URL",
+        "https://kernel.core-ns.svc:8443",
+    );
+    assert!(
+        ServeSubsystemsConfig::from_controller_config_and_env(&ctrl, |k| {
+            partial_kernel.get(k).map(|v| (*v).to_owned())
+        })
+        .is_err(),
+        "partial kernel Gate env vars must fail closed"
+    );
+
+    // 3. Partial WS6 identity configuration fails closed.
+    let mut partial_identity = standalone_env.clone();
+    partial_identity.remove("WORKSPACE_CONTROLLER_ENTRY_DOMAIN");
+    assert!(
+        ServeSubsystemsConfig::from_controller_config_and_env(&ctrl, |k| {
+            partial_identity.get(k).map(|v| (*v).to_owned())
+        })
+        .is_err(),
+        "missing entryDomain when identity adminUrl is set must fail closed"
+    );
+
+    // 3b. Mismatched kernel mode between Git Gate and WS8b/WS8c fails closed at startup (N1).
+    let mut quiesce_without_gate_kernel = standalone_env.clone();
+    quiesce_without_gate_kernel.insert("WORKSPACE_CONTROLLER_KERNEL_URL", "http://127.0.0.1:8443");
+    assert!(
+        ServeSubsystemsConfig::from_controller_config_and_env(&ctrl, |k| {
+            quiesce_without_gate_kernel.get(k).map(|v| (*v).to_owned())
+        })
+        .is_err(),
+        "WS8b quiesce without kernel Gate endpoint must fail closed at startup"
+    );
+
+    let mut gate_kernel_without_quiesce = standalone_env.clone();
+    gate_kernel_without_quiesce.insert(
+        "WORKSPACE_CONTROLLER_KERNEL_API_URL",
+        "https://kernel.core-ns.svc:8443",
+    );
+    gate_kernel_without_quiesce.insert(
+        "WORKSPACE_CONTROLLER_SPIFFE_SVID_CERT_FILE",
+        "/var/run/spire/svid.pem",
+    );
+    gate_kernel_without_quiesce.insert(
+        "WORKSPACE_CONTROLLER_SPIFFE_SVID_KEY_FILE",
+        "/var/run/spire/key.pem",
+    );
+    gate_kernel_without_quiesce.insert(
+        "WORKSPACE_CONTROLLER_SPIFFE_TRUST_BUNDLE_FILE",
+        "/var/run/spire/bundle.pem",
+    );
+    gate_kernel_without_quiesce.insert(
+        "WORKSPACE_CONTROLLER_SPIFFE_CONTROLLER_ID",
+        "spiffe://trust.meridian.example.invalid/core/workspace-controller",
+    );
+    gate_kernel_without_quiesce.insert(
+        "WORKSPACE_CONTROLLER_SPIFFE_KERNEL_ID",
+        "spiffe://trust.meridian.example.invalid/core/kernel",
+    );
+    assert!(
+        ServeSubsystemsConfig::from_controller_config_and_env(&ctrl, |k| {
+            gate_kernel_without_quiesce.get(k).map(|v| (*v).to_owned())
+        })
+        .is_err(),
+        "kernel Gate without WS8b quiesce must fail closed at startup"
+    );
+
+    // 4. Full 6-loop configuration enables WS5 + WS6 + WS7 RBAC/lifecycle + WS8a kernel Gate + WS8b + WS8c.
+    let mut full_env = standalone_env;
+    full_env.insert(
+        "WORKSPACE_CONTROLLER_KERNEL_API_URL",
+        "https://kernel.core-ns.svc:8443",
+    );
+    full_env.insert(
+        "WORKSPACE_CONTROLLER_SPIFFE_SVID_CERT_FILE",
+        "/var/run/spire/svid.pem",
+    );
+    full_env.insert(
+        "WORKSPACE_CONTROLLER_SPIFFE_SVID_KEY_FILE",
+        "/var/run/spire/key.pem",
+    );
+    full_env.insert(
+        "WORKSPACE_CONTROLLER_SPIFFE_TRUST_BUNDLE_FILE",
+        "/var/run/spire/bundle.pem",
+    );
+    full_env.insert(
+        "WORKSPACE_CONTROLLER_SPIFFE_CONTROLLER_ID",
+        "spiffe://trust.meridian.example.invalid/core/workspace-controller",
+    );
+    full_env.insert(
+        "WORKSPACE_CONTROLLER_SPIFFE_KERNEL_ID",
+        "spiffe://trust.meridian.example.invalid/core/kernel",
+    );
+    full_env.insert("WORKSPACE_CONTROLLER_KERNEL_URL", "http://127.0.0.1:8443");
+    full_env.insert(
+        "WORKSPACE_CONTROLLER_METRICS_QUERY_URL",
+        "http://127.0.0.1:9090/api/v1/query",
+    );
+    full_env.insert(
+        "WORKSPACE_CONTROLLER_USAGE_KINDS_JSON",
+        r#"{"cpu":{"name":"host_cpu_mcpu_h","unit":"mcpu-hour"},"memory":{"name":"host_mem_mib_h","unit":"mib-hour"},"storage":{"name":"host_vol_gib_h","unit":"gib-hour"},"ownNode":{"name":"host_node_h","unit":"node-hour"}}"#,
+    );
+
+    let full = ServeSubsystemsConfig::from_controller_config_and_env(&ctrl, |k| {
+        full_env.get(k).map(|v| (*v).to_owned())
+    })
+    .unwrap();
+    assert!(!full.is_standalone());
+    assert_eq!(
+        full.enabled_subsystem_names(),
+        vec![
+            "delivery",
+            "identity",
+            "rbac",
+            "lifecycle",
+            "git-gate",
+            "quiesce",
+            "metering",
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn standalone_serve_boots_with_zero_kernel_config_handles_webhook_and_drains_cleanly() {
+    let config = ControllerConfig::from_yaml_and_env(
+        Some(
+            "namespace: meridian-ctrl\n\
+             holderIdentity: meridian-ctrl-0\n\
+             probeListenAddr: 127.0.0.1:0\n\
+             leaseDurationSecs: 6\n\
+             leaseRenewIntervalSecs: 1\n\
+             shutdownGraceSecs: 5\n",
+        ),
+        |_| None,
+    )
+    .unwrap();
+
+    let store = MemoryLeaseStore::default();
+    let ws5_delivery = LoopTracker::default();
+    let ws6_identity = LoopTracker::default();
+    let ws7_rbac = LoopTracker::default();
+    let ws7_lifecycle = LoopTracker::default();
+
+    // Zero kernel loops (WS8b/WS8c dormant) in standalone mode!
+    let leader_spawner = compose_leader_spawners(vec![
+        ws5_delivery.to_spawner(),
+        leader_spawner_from_worker(TrackedLeaderWorker {
+            tracker: ws6_identity.clone(),
+        }),
+        ws7_rbac.to_spawner(),
+        ws7_lifecycle.to_spawner(),
+    ]);
+
+    // Real standalone WebhookServer backed by `PrGatePipeline::new_standalone` and fixtures/standalone.
+    let base_tree = load_standalone_snapshot();
+    let mut head_tree = base_tree.clone();
+    for entry in &mut head_tree.streams_entries {
+        if entry.name == "atelier.yaml"
+            && let TreeEntryContent::Utf8(ref mut body) = entry.content
+        {
+            *body = body.replacen("size: small", "size: medium", 1);
+        }
+    }
+    let recorded_statuses = Arc::new(Mutex::new(Vec::<(String, CommitStatusState)>::new()));
+    let git_adapter = InMemoryStandaloneGit {
+        status_context: StatusContext::parse("meridian-ws").unwrap(),
+        base_sha: GitSha::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "base").unwrap(),
+        head_sha: GitSha::parse("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "head").unwrap(),
+        base_tree,
+        head_tree,
+        statuses: Arc::clone(&recorded_statuses),
+    };
+    let pipeline = Arc::new(PrGatePipeline::new_standalone(
+        git_adapter,
+        FailClosedPreGateHook,
+        Default::default(),
+    ));
+    let hmac_secret = b"standalone-webhook-secret-value";
+    let (wh_stop_tx, wh_stop_rx) = watch::channel(false);
+    let wh_server = WebhookServer::start(
+        WebhookServerConfig::new("127.0.0.1:0".parse().unwrap()),
+        Arc::new(StaticWebhookSecretSource::new(
+            WebhookSecretSet::new(hmac_secret.to_vec(), None).unwrap(),
+        )),
+        pipeline,
+        wh_stop_rx,
+    )
+    .await
+    .unwrap();
+    let wh_addr = wh_server.local_addr();
+
+    let (bound_tx, bound_rx) = oneshot::channel();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let wh_stop_on_sig = wh_stop_tx.clone();
+    let store_clone = store.clone();
+    let serve_task = tokio::spawn(async move {
+        let res = run_serve_with_store_and_leader_task(
+            config,
+            store_clone,
+            async move {
+                let _ = shutdown_rx.await;
+                let _ = wh_stop_on_sig.send(true);
+            },
+            Some(bound_tx),
+            leader_spawner,
+        )
+        .await;
+        stop_webhook_server(Some((wh_stop_tx, wh_server)), Duration::from_secs(2)).await;
+        res
+    });
+
+    let probe_addr = bound_rx.await.unwrap();
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            ws5_delivery.active() == 1
+                && ws6_identity.active() == 1
+                && ws7_rbac.active() == 1
+                && ws7_lifecycle.active() == 1
+        })
+        .await,
+        "all 4 standalone leader loops must start upon acquiring Lease"
+    );
+    let (hz_status, _) = http_get_status_and_body(probe_addr, "/healthz").await;
+    let (rz_status, rz_body) = http_get_status_and_body(probe_addr, "/readyz").await;
+    assert_eq!(hz_status, 200);
+    assert_eq!(rz_status, 200);
+    assert!(rz_body.contains("\"leader\":true"), "body={rz_body}");
+
+    // Send signed PR webhook -> standalone pipeline posts `meridian-ws/check = success`, 0 `/gate` calls.
+    let (wh_status, wh_body) = http_post_signed_webhook(
+        wh_addr,
+        DEFAULT_WEBHOOK_PATH,
+        hmac_secret,
+        r#"{"action":"synchronized","number":7}"#,
+    )
+    .await;
+    assert_eq!(wh_status, 200, "unexpected webhook response: {wh_body}");
+    assert!(wh_body.contains("\"gate_open\":true"), "body={wh_body}");
+    {
+        let statuses = recorded_statuses.lock().unwrap();
+        assert_eq!(
+            statuses.as_slice(),
+            &[
+                ("meridian-ws/check".to_owned(), CommitStatusState::Pending),
+                ("meridian-ws/check".to_owned(), CommitStatusState::Success),
+            ]
+        );
+    }
+
+    // Trigger SIGTERM-equivalent shutdown -> clean bounded drain, 0 active tasks, Lease released.
+    let drain_start = Instant::now();
+    let _ = shutdown_tx.send(());
+    serve_task.await.unwrap().unwrap();
+    assert!(
+        drain_start.elapsed() < Duration::from_secs(3),
+        "standalone serve drain exceeded bounded budget"
+    );
+    assert_eq!(ws5_delivery.active(), 0);
+    assert_eq!(ws6_identity.active(), 0);
+    assert_eq!(ws7_rbac.active(), 0);
+    assert_eq!(ws7_lifecycle.active(), 0);
+    assert_eq!(ws5_delivery.stops(), 1);
+    assert_eq!(ws6_identity.stops(), 1);
+    assert_eq!(ws7_rbac.stops(), 1);
+    assert_eq!(ws7_lifecycle.stops(), 1);
+    assert_eq!(store.current_holder(), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_six_loop_serve_boots_steps_down_reacquires_and_drains_cleanly() {
+    let config = ControllerConfig::from_yaml_and_env(
+        Some(
+            "namespace: meridian-ctrl\n\
+             holderIdentity: meridian-ctrl-0\n\
+             probeListenAddr: 127.0.0.1:0\n\
+             leaseDurationSecs: 6\n\
+             leaseRenewIntervalSecs: 1\n\
+             shutdownGraceSecs: 5\n",
+        ),
+        |_| None,
+    )
+    .unwrap();
+
+    let store = MemoryLeaseStore::default();
+    let ws5_delivery = LoopTracker::default();
+    let ws6_identity = LoopTracker::default();
+    let ws7_rbac = LoopTracker::default();
+    let ws7_lifecycle = LoopTracker::default();
+    let ws8b_quiesce = LoopTracker::default();
+    let ws8c_metering = LoopTracker::default();
+
+    let leader_spawner = compose_leader_spawners(vec![
+        ws5_delivery.to_spawner(),
+        leader_spawner_from_worker(TrackedLeaderWorker {
+            tracker: ws6_identity.clone(),
+        }),
+        ws7_rbac.to_spawner(),
+        ws7_lifecycle.to_spawner(),
+        ws8b_quiesce.to_spawner(),
+        ws8c_metering.to_spawner(),
+    ]);
+
+    let all_trackers = [
+        &ws5_delivery,
+        &ws6_identity,
+        &ws7_rbac,
+        &ws7_lifecycle,
+        &ws8b_quiesce,
+        &ws8c_metering,
+    ];
+
+    let (bound_tx, bound_rx) = oneshot::channel();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let store_clone = store.clone();
+    let serve_task = tokio::spawn(async move {
+        run_serve_with_store_and_leader_task(
+            config,
+            store_clone,
+            async move {
+                let _ = shutdown_rx.await;
+            },
+            Some(bound_tx),
+            leader_spawner,
+        )
+        .await
+    });
+
+    let probe_addr = bound_rx.await.unwrap();
+
+    // 1. All 6 leader loops start on leadership acquisition.
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            all_trackers.iter().all(|t| t.active() == 1)
+        })
+        .await,
+        "all 6 leader loops must start when Lease is acquired"
+    );
+    let (rz1_status, rz1_body) = http_get_status_and_body(probe_addr, "/readyz").await;
+    assert_eq!(rz1_status, 200);
+    assert!(rz1_body.contains("\"leader\":true"), "body={rz1_body}");
+
+    // 2. Leadership preemption steps down cleanly: all 6 loops stop with 0 dangling tasks.
+    store.hijack_holder("other-replica-1");
+    assert!(
+        wait_until(Duration::from_secs(4), || {
+            all_trackers
+                .iter()
+                .all(|t| t.active() == 0 && t.stops() == 1)
+        })
+        .await,
+        "all 6 leader loops must cancel cleanly upon leadership loss"
+    );
+    let (rz2_status, rz2_body) = http_get_status_and_body(probe_addr, "/readyz").await;
+    assert_eq!(rz2_status, 200);
+    assert!(rz2_body.contains("\"leader\":false"), "body={rz2_body}");
+
+    // 3. Once the competing Lease holder releases, all 6 leader loops restart cleanly.
+    store.release_holder();
+    assert!(
+        wait_until(Duration::from_secs(4), || {
+            all_trackers
+                .iter()
+                .all(|t| t.active() == 1 && t.starts() == 2)
+        })
+        .await,
+        "all 6 leader loops must respawn upon re-acquiring leadership"
+    );
+    let (rz3_status, rz3_body) = http_get_status_and_body(probe_addr, "/readyz").await;
+    assert_eq!(rz3_status, 200);
+    assert!(rz3_body.contains("\"leader\":true"), "body={rz3_body}");
+
+    // 4. SIGTERM-equivalent shutdown drains all 6 loops cleanly and releases the Lease.
+    let drain_start = Instant::now();
+    let _ = shutdown_tx.send(());
+    serve_task.await.unwrap().unwrap();
+    assert!(
+        drain_start.elapsed() < Duration::from_secs(3),
+        "full 6-loop serve drain exceeded bounded budget"
+    );
+    assert!(
+        all_trackers
+            .iter()
+            .all(|t| t.active() == 0 && t.stops() == 2)
+    );
+    assert_eq!(store.current_holder(), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn production_in_cluster_leader_spawner_wires_exact_standalone_and_six_loop_sets_and_cancels()
+{
+    let ctrl = ControllerConfig::from_yaml_and_env(
+        Some(
+            "namespace: meridian-ctrl\n\
+             holderIdentity: meridian-ctrl-0\n\
+             installationName: meridian-local\n\
+             webhookHmacSecret: synthetic-webhook-hmac-test-value\n",
+        ),
+        |_| None,
+    )
+    .unwrap();
+
+    // Closed loopback listener so `kube::Client` fails fast with connection-refused during any
+    // initial poll without hanging on external DNS or network I/O.
+    let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_addr = closed_listener.local_addr().unwrap();
+    drop(closed_listener);
+
+    let kube_cfg = kube::Config::new(
+        format!("http://{closed_addr}")
+            .parse::<http::Uri>()
+            .unwrap(),
+    );
+    let client = kube::Client::try_from(kube_cfg).unwrap();
+
+    // 1. Standalone production wiring: WS5 + WS6 + WS7 RBAC + WS7 lifecycle (zero kernel loops).
+    let standalone_env: BTreeMap<&str, &str> = BTreeMap::from([
+        (
+            "WORKSPACE_CONTROLLER_LABEL_PREFIX",
+            "meridian.example.invalid",
+        ),
+        ("WORKSPACE_CONTROLLER_FACTORY_NAME", "meridian"),
+        ("WORKSPACE_CONTROLLER_DELIVERY_NAMESPACE", "gitops-ctrl"),
+        (
+            "WORKSPACE_CONTROLLER_IDENTITY_ADMIN_URL",
+            "https://id.meridian.example.invalid/admin/realms/meridian",
+        ),
+        (
+            "WORKSPACE_CONTROLLER_IDENTITY_ISSUER",
+            "https://id.meridian.example.invalid/realms/meridian",
+        ),
+        (
+            "WORKSPACE_CONTROLLER_ENTRY_DOMAIN",
+            "streams.meridian.example.invalid",
+        ),
+        (
+            "WORKSPACE_CONTROLLER_IDENTITY_CLIENT_ID",
+            "meridian-controller",
+        ),
+        (
+            "WORKSPACE_CONTROLLER_GROUP_SCHEME",
+            "/{factory}/{stream}/{role}",
+        ),
+        ("WORKSPACE_CONTROLLER_LIFECYCLE_ENABLED", "true"),
+    ]);
+    let standalone_subsystems = ServeSubsystemsConfig::from_controller_config_and_env(&ctrl, |k| {
+        standalone_env.get(k).map(|v| (*v).to_owned())
+    })
+    .unwrap();
+    assert!(standalone_subsystems.is_standalone());
+
+    let (sa_spawner_opt, sa_loops) =
+        build_in_cluster_leader_spawner(client.clone(), &standalone_subsystems);
+    assert_eq!(sa_loops, vec!["delivery", "identity", "rbac", "lifecycle"]);
+    let sa_spawner = sa_spawner_opt.unwrap();
+    let (sa_stop_tx, sa_stop_rx) = watch::channel(false);
+    let sa_handle = sa_spawner(sa_stop_rx);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let _ = sa_stop_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(2), sa_handle)
+        .await
+        .expect("standalone production leader spawner must drain promptly")
+        .unwrap();
+
+    // 2. Full 6-loop production wiring: WS5 + WS6 + WS7 RBAC + WS7 lifecycle + WS8b + WS8c.
+    let kernel_url = format!("http://{closed_addr}");
+    let metrics_url = format!("http://{closed_addr}/api/v1/query");
+    let full_subsystems = ServeSubsystemsConfig::from_controller_config_and_env(&ctrl, |k| {
+        if k == "WORKSPACE_CONTROLLER_KERNEL_URL" {
+            Some(kernel_url.clone())
+        } else if k == "WORKSPACE_CONTROLLER_METRICS_QUERY_URL" {
+            Some(metrics_url.clone())
+        } else if k == "WORKSPACE_CONTROLLER_USAGE_KINDS_JSON" {
+            Some(
+                r#"{"cpu":{"name":"host_cpu_mcpu_h","unit":"mcpu-hour"},"memory":{"name":"host_mem_mib_h","unit":"mib-hour"},"storage":{"name":"host_vol_gib_h","unit":"gib-hour"},"ownNode":{"name":"host_node_h","unit":"node-hour"}}"#
+                    .to_owned(),
+            )
+        } else {
+            standalone_env.get(k).map(|v| (*v).to_owned())
+        }
+    })
+    .unwrap();
+    assert!(!full_subsystems.is_standalone());
+
+    let (full_spawner_opt, full_loops) = build_in_cluster_leader_spawner(client, &full_subsystems);
+    assert_eq!(
+        full_loops,
+        vec![
+            "delivery",
+            "identity",
+            "rbac",
+            "lifecycle",
+            "quiesce",
+            "metering",
+        ]
+    );
+    let full_spawner = full_spawner_opt.unwrap();
+    let (full_stop_tx, full_stop_rx) = watch::channel(false);
+    let full_handle = full_spawner(full_stop_rx);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let _ = full_stop_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(2), full_handle)
+        .await
+        .expect("full 6-loop production leader spawner must drain promptly")
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn early_child_exit_while_leader_cancels_siblings_and_respawns_on_next_renewal() {
+    let config = ControllerConfig::from_yaml_and_env(
+        Some(
+            "namespace: meridian-ctrl\n\
+             holderIdentity: meridian-ctrl-0\n\
+             probeListenAddr: 127.0.0.1:0\n\
+             leaseDurationSecs: 6\n\
+             leaseRenewIntervalSecs: 1\n\
+             shutdownGraceSecs: 5\n",
+        ),
+        |_| None,
+    )
+    .unwrap();
+
+    let store = MemoryLeaseStore::default();
+    let transient_attempts = Arc::new(AtomicUsize::new(0));
+    let transient_active = Arc::new(AtomicUsize::new(0));
+    let sibling = LoopTracker::default();
+
+    let attempts_clone = Arc::clone(&transient_attempts);
+    let active_clone = Arc::clone(&transient_active);
+    let transient_spawner: LeaderTaskSpawner = Box::new(move |mut stop_rx| {
+        let attempts = Arc::clone(&attempts_clone);
+        let active = Arc::clone(&active_clone);
+        let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+        if attempt == 0 {
+            // Simulate a transient spawn failure returning an immediately-exiting task (N2).
+            tokio::spawn(async {})
+        } else {
+            tokio::spawn(async move {
+                active.fetch_add(1, Ordering::SeqCst);
+                while !*stop_rx.borrow() {
+                    if stop_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+                active.fetch_sub(1, Ordering::SeqCst);
+            })
+        }
+    });
+
+    let leader_spawner = compose_leader_spawners(vec![transient_spawner, sibling.to_spawner()]);
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let store_clone = store.clone();
+    let serve_task = tokio::spawn(async move {
+        run_serve_with_store_and_leader_task(
+            config,
+            store_clone,
+            async move {
+                let _ = shutdown_rx.await;
+            },
+            None,
+            leader_spawner,
+        )
+        .await
+    });
+
+    // On attempt 0, the transient child exits immediately -> supervisor aborts sibling cleanly
+    // and `ensure_leader_task_started` respawns the entire leader set on the next renewal tick!
+    assert!(
+        wait_until(Duration::from_secs(4), || {
+            transient_attempts.load(Ordering::SeqCst) >= 2
+                && transient_active.load(Ordering::SeqCst) == 1
+                && sibling.starts() >= 2
+                && sibling.active() == 1
+        })
+        .await,
+        "early child exit while leader must cancel siblings and respawn full set on next renewal (attempts={}, transient_active={}, sibling_starts={}, sibling_active={})",
+        transient_attempts.load(Ordering::SeqCst),
+        transient_active.load(Ordering::SeqCst),
+        sibling.starts(),
+        sibling.active(),
+    );
+
+    let _ = shutdown_tx.send(());
+    serve_task.await.unwrap().unwrap();
+    assert_eq!(transient_active.load(Ordering::SeqCst), 0);
+    assert_eq!(sibling.active(), 0);
+    assert_eq!(store.current_holder(), None);
+}

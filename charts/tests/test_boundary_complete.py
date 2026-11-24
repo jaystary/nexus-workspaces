@@ -599,7 +599,9 @@ def audit_complete_boundary_objects(
     awake = lifecycle in ("active", "draining")
     delivery_ns = inst["delivery"]["namespace"]
     expected_server = f"https://{release}.{ns}.svc:443"
-    expected_spiffe = f"spiffe://{inst['core']['trustDomain']}/stream/{name}"
+    core = inst.get("core")
+    has_core = isinstance(core, dict)
+    expected_spiffe = f"spiffe://{core['trustDomain']}/stream/{name}" if has_core else None
     ring = inst["rings"][str(stream["ring"])]
 
     by_kind_name: dict[tuple[str, str], dict[str, Any]] = {}
@@ -642,7 +644,7 @@ def audit_complete_boundary_objects(
                 audiences = issuer.get("audiences", [])
                 if audiences != [ns]:
                     violations.append(f"D19_OIDC_AUDIENCE: expected {[ns]!r}, found {audiences!r}")
-                if inst["core"]["kernelAudience"] in audiences:
+                if has_core and core["kernelAudience"] in audiences:
                     violations.append("D19_KERNEL_AUDIENCE_REUSED: OIDC config must never accept core.kernelAudience")
                 cm_map = jwt_cfg.get("claimMappings", {})
                 if cm_map.get("username") != {"claim": "sub", "prefix": "oidc:"}:
@@ -660,11 +662,12 @@ def audit_complete_boundary_objects(
                         f"found {jwt_cfg.get('userValidationRules')!r}"
                     )
 
-    # 2. SPIFFE ClusterSPIFFEID (W17, U23, A-09).
+    # 2. SPIFFE ClusterSPIFFEID (W17, U23, A-09, #137 exact 2-segment spiffe://<td>/stream/<name>).
     spiffe_objs = [d for d in docs if d.get("kind") == "ClusterSPIFFEID"]
-    if detached:
+    if detached or not has_core:
         if spiffe_objs:
-            violations.append("A09_DETACHED_LEAK_SPIFFE: ClusterSPIFFEID must be omitted when detached")
+            code = "A09_DETACHED_LEAK_SPIFFE" if detached else "STANDALONE_LEAK_SPIFFE"
+            violations.append(f"{code}: ClusterSPIFFEID must be omitted when detached or standalone")
     else:
         if len(spiffe_objs) != 1:
             violations.append(f"W17_SPIFFE_COUNT: expected 1 ClusterSPIFFEID, found {len(spiffe_objs)}")
@@ -677,9 +680,18 @@ def audit_complete_boundary_objects(
             if sp.get("metadata", {}).get("namespace") is not None:
                 violations.append("W17_SPIFFE_NAMESPACED: ClusterSPIFFEID must be cluster-scoped")
             spec = sp.get("spec", {})
-            if spec.get("spiffeIDTemplate") != expected_spiffe:
+            spiffe_tpl = spec.get("spiffeIDTemplate")
+            if spiffe_tpl != expected_spiffe:
                 violations.append(
-                    f"W17_SPIFFE_TEMPLATE: expected {expected_spiffe!r}, found {spec.get('spiffeIDTemplate')!r}"
+                    f"W17_SPIFFE_TEMPLATE: expected {expected_spiffe!r}, found {spiffe_tpl!r}"
+                )
+            elif "*" in spiffe_tpl or "{{" in spiffe_tpl or spiffe_tpl[len("spiffe://") :].split("/") != [
+                core["trustDomain"],
+                "stream",
+                name,
+            ]:
+                violations.append(
+                    f"W17_SPIFFE_SEGMENT_RULE: expected exact 2-segment spiffe://<td>/stream/<name> with zero wildcards, found {spiffe_tpl!r}"
                 )
             if spec.get("namespaceSelector") != {"matchLabels": {"kubernetes.io/metadata.name": ns}}:
                 violations.append(f"W17_SPIFFE_NS_SELECTOR: {spec.get('namespaceSelector')!r}")
@@ -794,9 +806,10 @@ def audit_complete_boundary_objects(
 
     # 4. Gateway policy ConfigMap (W3, W9, W10, W11, D5, A-09).
     gw_cm = by_kind_name.get(("ConfigMap", f"workspace-gateway-{name}"))
-    if detached:
+    if detached or not has_core:
         if gw_cm is not None:
-            violations.append("A09_DETACHED_LEAK_GATEWAY: gateway ConfigMap must be omitted when detached")
+            code = "A09_DETACHED_LEAK_GATEWAY" if detached else "STANDALONE_LEAK_GATEWAY"
+            violations.append(f"{code}: gateway ConfigMap must be omitted when detached or standalone")
     else:
         if gw_cm is None:
             violations.append(f"W10_GATEWAY_CM_MISSING: ConfigMap/workspace-gateway-{name} missing")
@@ -964,9 +977,18 @@ def audit_complete_vcluster_values(
     )
 
     name = stream["name"]
+    ns = f"stream-{name}"
     release = f"vc-{name}"
     detached = stream["lifecycle"] == "detached"
     entry_host = f"{name}.{inst['entry']['domain']}"
+    internal_host = f"{release}.{ns}.svc"
+    sa_issuer = f"https://sa.{name}.{inst['entry']['domain']}"
+    expected_audiences_arg = (
+        f"--api-audiences={sa_issuer},"
+        "https://kubernetes.default.svc.cluster.local,"
+        "https://kubernetes.default.svc,"
+        "https://kubernetes.default"
+    )
     gw_ns, gw_name = inst["entry"]["gateway"].split("/", 1)
     cp = vals.get("controlPlane", {})
 
@@ -975,10 +997,12 @@ def audit_complete_vcluster_values(
     if sa != {"enabled": True, "name": release}:
         violations.append(f"W28_SYNCER_SA_NAME: expected enabled=True name={release!r}, found {sa!r}")
 
-    # 2. OIDC --authentication-config arg + read-only ConfigMap volume mount (A-05).
+    # 2. OIDC --authentication-config + --api-audiences args + read-only ConfigMap volume mount (A-05, U5, U6).
     extra_args = cp.get("distro", {}).get("k8s", {}).get("apiServer", {}).get("extraArgs", [])
     if OIDC_AUTH_ARG not in extra_args:
         violations.append(f"A05_OIDC_ARG_MISSING: expected {OIDC_AUTH_ARG!r} in {extra_args!r}")
+    if expected_audiences_arg not in extra_args:
+        violations.append(f"U5_API_AUDIENCES_MISSING: expected {expected_audiences_arg!r} in {extra_args!r}")
     pers = cp.get("statefulSet", {}).get("persistence", {})
     add_vols = pers.get("addVolumes", [])
     expected_vol = {"name": "oidc-auth", "configMap": {"name": f"{release}-oidc-auth", "defaultMode": 292}}
@@ -1005,8 +1029,8 @@ def audit_complete_vcluster_values(
         }
         if tls_route != expected_tls:
             violations.append(f"U22_TLSROUTE_MISMATCH: expected {expected_tls!r}, found {tls_route!r}")
-        if proxy != {"extraSANs": [entry_host]}:
-            violations.append(f"U22_PROXY_SAN_MISMATCH: expected {[entry_host]!r}, found {proxy!r}")
+        if proxy != {"extraSANs": [entry_host, internal_host]}:
+            violations.append(f"U22_PROXY_SAN_MISMATCH: expected {[entry_host, internal_host]!r}, found {proxy!r}")
 
     # 4. Detached RBAC cleanup (A-09, W29).
     expected_cr = False if detached else "auto"
@@ -1479,7 +1503,13 @@ class BoundaryCompleteTests(unittest.TestCase):
                     )
                     vc_cfg = yaml.safe_load(base64.b64decode(cfg_sec["data"]["config.yaml"]).decode("utf-8"))
                     api_args = vc_cfg["controlPlane"]["distro"]["k8s"]["apiServer"]["extraArgs"]
-                    self.assertIn(f"--service-account-issuer=https://sa.{name}.{inst['entry']['domain']}", api_args)
+                    sa_issuer = f"https://sa.{name}.{inst['entry']['domain']}"
+                    self.assertIn(f"--service-account-issuer={sa_issuer}", api_args)
+                    self.assertIn(
+                        f"--api-audiences={sa_issuer},https://kubernetes.default.svc.cluster.local,"
+                        "https://kubernetes.default.svc,https://kubernetes.default",
+                        api_args,
+                    )
                     self.assertIn(OIDC_AUTH_ARG, api_args)
 
                     # W29 & A-09: minimal syncer ClusterRole when not detached; absent when detached.
@@ -1862,6 +1892,44 @@ class BoundaryCompleteTests(unittest.TestCase):
             self.assertTrue(any("W28_PRIORITY_LEVEL" in m for m in v), v)
             self.assertTrue(any("W28_DISTINGUISHER" in m for m in v), v)
             self.assertTrue(any("W28_FLOWSCHEMA_SUBJECT" in m for m in v), v)
+
+        # 10. Standalone boundary completeness + #137 exact 2-segment SPIFFE template rejection on wildcards/extra segments.
+        with self.subTest(case="standalone installation renders OIDC/delivery/FlowSchema without SPIFFE/gateway"):
+            sa_inst_doc = yaml.safe_load((FIXTURES_DIR / "standalone" / "installation.yaml").read_text(encoding="utf-8"))
+            for sf in sorted((FIXTURES_DIR / "standalone" / "streams").glob("*.yaml")):
+                sa_stream_doc = yaml.safe_load(sf.read_text(encoding="utf-8"))
+                _, b_docs, _, v_vals = self._render_from_dicts(sa_inst_doc, sa_stream_doc)
+                self.assertEqual(
+                    audit_complete_boundary_objects(
+                        b_docs,
+                        sa_inst_doc["installation"],
+                        sa_stream_doc["stream"],
+                        appproject_validator=self.appproject_validator,
+                        app_validator=self.app_validator,
+                    ),
+                    [],
+                )
+                self.assertEqual(
+                    audit_complete_vcluster_values(
+                        v_vals,
+                        sa_inst_doc["installation"],
+                        sa_stream_doc["stream"],
+                        vcluster_values_validator=self.vcluster_values_validator,
+                        compliance=self.compliance,
+                    ),
+                    [],
+                )
+
+        with self.subTest(fault="SPIFFE template adds extra path segment or wildcard (#137)"):
+            for bad_tpl in (
+                f"spiffe://{nw_inst['core']['trustDomain']}/stream/lagerplanung/sa/app",
+                f"spiffe://{nw_inst['core']['trustDomain']}/stream/*",
+            ):
+                mutated = copy.deepcopy(lp_b)
+                sp = next(d for d in mutated if d["kind"] == "ClusterSPIFFEID")
+                sp["spec"]["spiffeIDTemplate"] = bad_tpl
+                v = _audit_b(mutated, lp_stream)
+                self.assertTrue(any("W17_SPIFFE_TEMPLATE" in m for m in v), v)
 
 
 if __name__ == "__main__":

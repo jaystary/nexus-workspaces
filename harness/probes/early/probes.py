@@ -2123,27 +2123,28 @@ def render_sandbox_vcluster_values(
         sec["namespace"] = namespace
         sec["server"] = server_url
 
-    # shortcut: empirical vCluster 0.37.7 sandbox shims until follow-up PR updates SPEC.md §4.4 and charts/vcluster-values:
-    # (1) proxy.extraSANs adds vc-<name>.<ns>.svc so strict TLS verifies the exported kubeconfig server URL (U6);
-    # (2) --api-audiences retains kubernetes.default.svc* so vCluster's coredns SA token authenticates alongside custom iss (U5/U6).
+    # Sandbox adaptation 3: rewrite proxy.extraSANs to the sandbox namespace host
+    # (charts/vcluster-values already emits vc-<name>.stream-<name>.svc and --api-audiences natively;
+    # sandbox probes run inside the shared namespace instead of stream-<name>).
     adapted["controlPlane"]["proxy"] = {"extraSANs": [f"{release_name}.{namespace}.svc"]}
     extra_args = list(adapted["controlPlane"]["distro"]["k8s"]["apiServer"].get("extraArgs") or [])
-    custom_iss = ""
-    for arg in extra_args:
-        if isinstance(arg, str) and arg.startswith("--service-account-issuer="):
-            custom_iss = arg.split("=", 1)[1]
-            break
-    audiences = [
-        a
-        for a in (
-            custom_iss,
-            "https://kubernetes.default.svc.cluster.local",
-            "https://kubernetes.default.svc",
-            "https://kubernetes.default",
-        )
-        if a
-    ]
-    extra_args.append(f"--api-audiences={','.join(audiences)}")
+    if not any(isinstance(arg, str) and arg.startswith("--api-audiences=") for arg in extra_args):
+        custom_iss = ""
+        for arg in extra_args:
+            if isinstance(arg, str) and arg.startswith("--service-account-issuer="):
+                custom_iss = arg.split("=", 1)[1]
+                break
+        audiences = [
+            a
+            for a in (
+                custom_iss,
+                "https://kubernetes.default.svc.cluster.local",
+                "https://kubernetes.default.svc",
+                "https://kubernetes.default",
+            )
+            if a
+        ]
+        extra_args.append(f"--api-audiences={','.join(audiences)}")
     adapted["controlPlane"]["distro"]["k8s"]["apiServer"]["extraArgs"] = extra_args
 
     return raw_values, adapted

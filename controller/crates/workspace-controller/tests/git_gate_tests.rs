@@ -45,9 +45,10 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing_subscriber::fmt::MakeWriter;
 use workspace_controller::gate::{
-    AsyncTlsServerStream, CodeGateRequest, CodeGateResponse, DetachedPruneReporterHook,
-    FailClosedPreGateHook, KernelGateClient, KernelGateError, MtlsError, MtlsHttpKernelGateClient,
-    PrGatePipeline, ReloadingSpiffeClientConfig, SpiffeMtlsConfig, verify_exact_spiffe_uri_san,
+    AsyncTlsServerStream, CodeGateRequest, CodeGateResponse, FailClosedPreGateHook,
+    KernelGateClient, KernelGateError, LivePreGateHook, MtlsError, MtlsHttpKernelGateClient,
+    PrGatePipeline, QuiescePreGateVerifier, ReloadingSpiffeClientConfig, SpiffeMtlsConfig,
+    verify_exact_spiffe_uri_san,
 };
 use workspace_controller::git::{
     CommitStatusState, FileTokenProvider, FileWebhookSecretSource, ForgejoConfig,
@@ -60,6 +61,9 @@ use workspace_controller::lifecycle::{
     LifecycleStreamDiscovery, LifecycleStreamSnapshot, ObjectRef,
 };
 use workspace_controller::logging::build_json_subscriber;
+use workspace_controller::quiesce::{
+    KernelQuiesceClient, QuiesceAck, QuiesceError, StreamOpenStatus,
+};
 use workspace_model::config::LogLevel;
 use workspace_model::domain::{Lifecycle, StreamName};
 
@@ -2170,7 +2174,7 @@ async fn pre_gate_hooks_fail_closed_for_unpruned_deletion_and_unquiesced_drain()
             remaining: Arc::clone(&remaining_objs),
         },
     );
-    let hook = DetachedPruneReporterHook::new(reporter);
+    let hook = LivePreGateHook::prune_only(reporter);
 
     let pipeline = PrGatePipeline::with_hook_and_options(
         ForgejoGitAdapter::new(forgejo_cfg, FileTokenProvider::new(token_file)),
@@ -2610,4 +2614,430 @@ fn git_sha_and_status_context_reject_invalid_values() {
     assert!(GitSha::parse("not-a-sha", "head").is_err());
     assert!(StatusContext::parse("UPPERCASE").is_err());
     assert!(StatusContext::parse("valid-ctx_1.0").is_ok());
+}
+
+#[derive(Clone)]
+struct MockQuiesceClient {
+    response: Arc<Mutex<Result<StreamOpenStatus, QuiesceError>>>,
+    calls: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+impl MockQuiesceClient {
+    fn new(initial: Result<StreamOpenStatus, QuiesceError>) -> Self {
+        Self {
+            response: Arc::new(Mutex::new(initial)),
+            calls: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn set_response(&self, next: Result<StreamOpenStatus, QuiesceError>) {
+        *self.response.lock().unwrap() = next;
+    }
+
+    fn calls(&self) -> Vec<(String, String)> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl KernelQuiesceClient for MockQuiesceClient {
+    async fn stream_open(
+        &self,
+        factory: &str,
+        stream: &str,
+    ) -> Result<StreamOpenStatus, QuiesceError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((factory.to_owned(), stream.to_owned()));
+        self.response.lock().unwrap().clone()
+    }
+
+    async fn stream_quiesce(
+        &self,
+        _factory: &str,
+        _stream: &str,
+    ) -> Result<QuiesceAck, QuiesceError> {
+        Err(QuiesceError::KernelUnavailable {
+            operation: "stream-quiesce",
+            status_code: None,
+        })
+    }
+
+    async fn stream_resume(
+        &self,
+        _factory: &str,
+        _stream: &str,
+    ) -> Result<QuiesceAck, QuiesceError> {
+        Err(QuiesceError::KernelUnavailable {
+            operation: "stream-resume",
+            status_code: None,
+        })
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn live_pre_gate_hook_enforces_ws8b_k4_stream_open_ws7_prune_and_bypasses_non_kernel() {
+    let tmp = TempDirGuard::new("ws-int-1-live-pre-gate-hook");
+    let ctrl_spiffe = "spiffe://trust.nordwerk.example.org/core/workspace-controller";
+    let kern_spiffe = "spiffe://trust.nordwerk.example.org/core/kernel";
+
+    let pki = TestSpiffePki::generate("nordwerk-ca-live-hook", kern_spiffe, ctrl_spiffe);
+    let (svid_cert, svid_key, bundle) = pki.write_client_files(tmp.path());
+
+    let oidc_token = make_short_lived_test_jwt("workspace-controller", 600, "live-hook-oidc");
+    let token_file = tmp.path().join("oidc.token");
+    fs::write(&token_file, &oidc_token).unwrap();
+
+    let kernel = MockKernelServer::start(
+        pki.build_server_config(),
+        ctrl_spiffe,
+        MockKernelBehavior::Open {
+            decision_id: "dec-k4-01".to_owned(),
+            risk_class: 2,
+        },
+    )
+    .await;
+    let git_srv = MockForgejoServer::start(&oidc_token).await;
+
+    let base_files = load_fixture_commit_files("nordwerk");
+
+    // PR 30: `usesKernel: true` Stream `lagerplanung` transitioning `draining -> sleeping`.
+    let mut drain_base = base_files.clone();
+    let lp_draining = drain_base
+        .get("streams/lagerplanung.yaml")
+        .unwrap()
+        .replacen("lifecycle: active", "lifecycle: draining", 1);
+    drain_base.insert("streams/lagerplanung.yaml".to_owned(), lp_draining);
+    let mut drain_head = drain_base.clone();
+    let lp_sleeping = drain_head
+        .get("streams/lagerplanung.yaml")
+        .unwrap()
+        .replacen("lifecycle: draining", "lifecycle: sleeping", 1);
+    drain_head.insert("streams/lagerplanung.yaml".to_owned(), lp_sleeping);
+    let d_base = "1010101010101010101010101010101010101010";
+    let d_head = "2020202020202020202020202020202020202020";
+    git_srv.insert_commit_tree(d_base, drain_base);
+    git_srv.insert_commit_tree(d_head, drain_head);
+    git_srv.insert_pr(30, "main", d_base, d_head);
+
+    // PR 31: `usesKernel: false` Stream `werkstatt` transitioning `draining -> sleeping`
+    // (must bypass K4 `stream-open` with zero kernel calls).
+    let mut non_kernel_base = base_files.clone();
+    let ws_draining = non_kernel_base
+        .get("streams/werkstatt.yaml")
+        .unwrap()
+        .replacen("lifecycle: sleeping", "lifecycle: draining", 1);
+    non_kernel_base.insert("streams/werkstatt.yaml".to_owned(), ws_draining);
+    let mut non_kernel_head = non_kernel_base.clone();
+    let ws_sleeping = non_kernel_head
+        .get("streams/werkstatt.yaml")
+        .unwrap()
+        .replacen("lifecycle: draining", "lifecycle: sleeping", 1);
+    non_kernel_head.insert("streams/werkstatt.yaml".to_owned(), ws_sleeping);
+    let nk_base = "3030303030303030303030303030303030303030";
+    let nk_head = "4040404040404040404040404040404040404040";
+    git_srv.insert_commit_tree(nk_base, non_kernel_base);
+    git_srv.insert_commit_tree(nk_head, non_kernel_head);
+    git_srv.insert_pr(31, "main", nk_base, nk_head);
+
+    // PR 32: Deleting detached Stream `pruefstand` (exercises WS7 prune through same composite hook).
+    let mut del_head = base_files.clone();
+    del_head.remove("streams/pruefstand.yaml");
+    let tomb = format!(
+        "{}  - pruefstand\n",
+        del_head.get("tombstones.yaml").unwrap()
+    );
+    del_head.insert("tombstones.yaml".to_owned(), tomb);
+    let del_base = "5050505050505050505050505050505050505050";
+    let del_head_sha = "6060606060606060606060606060606060606060";
+    git_srv.insert_commit_tree(del_base, base_files);
+    git_srv.insert_commit_tree(del_head_sha, del_head);
+    git_srv.insert_pr(32, "main", del_base, del_head_sha);
+
+    let forgejo_cfg = ForgejoConfig::new_with_options(
+        &git_srv.api_url(),
+        &git_srv.declaration_repo_url("nordwerk", "declarations"),
+        StatusContext::parse("workspace").unwrap(),
+        None,
+        true,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let mtls = Arc::new(
+        ReloadingSpiffeClientConfig::new(
+            SpiffeMtlsConfig::new(svid_cert, svid_key, bundle, ctrl_spiffe, kern_spiffe).unwrap(),
+        )
+        .unwrap(),
+    );
+
+    let pruefstand_name = StreamName::parse("pruefstand").unwrap();
+    let snapshots = BTreeMap::from([(
+        pruefstand_name.clone(),
+        LifecycleStreamSnapshot {
+            name: pruefstand_name,
+            namespace: "stream-pruefstand".to_owned(),
+            lifecycle: Lifecycle::Detached,
+        },
+    )]);
+    let remaining_objs = Arc::new(Mutex::new(vec![ObjectRef::cluster(
+        "FlowSchema",
+        "workspace-syncer-pruefstand",
+    )]));
+    let reporter = DetachedPruneReporter::new(
+        MockPruneDiscovery { snapshots },
+        MockPruneInspector {
+            remaining: Arc::clone(&remaining_objs),
+        },
+    );
+
+    let mock_quiesce = MockQuiesceClient::new(Ok(StreamOpenStatus {
+        factory: "nordwerk".to_owned(),
+        stream: "lagerplanung".to_owned(),
+        quiesced: true,
+        runs: 2,
+        holds: 0,
+        timers: 0,
+        seq: 11,
+    }));
+    let verifier = QuiescePreGateVerifier::new("nordwerk", mock_quiesce.clone()).unwrap();
+    let hook = LivePreGateHook::with_prune_and_quiesce(reporter, verifier);
+
+    let pipeline = PrGatePipeline::with_hook_and_options(
+        ForgejoGitAdapter::new(forgejo_cfg, FileTokenProvider::new(token_file)),
+        MtlsHttpKernelGateClient::new(&kernel.base_url(), mtls, Duration::from_secs(5)).unwrap(),
+        hook,
+        Default::default(),
+    );
+
+    // 1. Open runs / holds / timers / not-quiesced / identity mismatch / kernel error ALL refuse.
+    let blocking_cases: Vec<Result<StreamOpenStatus, QuiesceError>> = vec![
+        Ok(StreamOpenStatus {
+            factory: "nordwerk".to_owned(),
+            stream: "lagerplanung".to_owned(),
+            quiesced: true,
+            runs: 2,
+            holds: 0,
+            timers: 0,
+            seq: 11,
+        }),
+        Ok(StreamOpenStatus {
+            factory: "nordwerk".to_owned(),
+            stream: "lagerplanung".to_owned(),
+            quiesced: true,
+            runs: 0,
+            holds: 1,
+            timers: 0,
+            seq: 12,
+        }),
+        Ok(StreamOpenStatus {
+            factory: "nordwerk".to_owned(),
+            stream: "lagerplanung".to_owned(),
+            quiesced: true,
+            runs: 0,
+            holds: 0,
+            timers: 3,
+            seq: 13,
+        }),
+        Ok(StreamOpenStatus {
+            factory: "nordwerk".to_owned(),
+            stream: "lagerplanung".to_owned(),
+            quiesced: false,
+            runs: 0,
+            holds: 0,
+            timers: 0,
+            seq: 14,
+        }),
+        Ok(StreamOpenStatus {
+            factory: "other-factory".to_owned(),
+            stream: "lagerplanung".to_owned(),
+            quiesced: true,
+            runs: 0,
+            holds: 0,
+            timers: 0,
+            seq: 15,
+        }),
+        Err(QuiesceError::KernelUnavailable {
+            operation: "stream-open",
+            status_code: Some(503),
+        }),
+    ];
+    for case in blocking_cases {
+        mock_quiesce.set_response(case);
+        let outcome = pipeline.evaluate_pull_request(30).await.unwrap();
+        assert!(outcome.check_report.is_ok());
+        assert!(!outcome.quiesce_ready);
+        assert!(!outcome.gate_open);
+        assert_eq!(outcome.gate_status, CommitStatusState::Failure);
+        assert!(kernel.requests().is_empty());
+    }
+
+    // 2. Once `stream-open` reports quiesced=true and 0 runs/holds/timers, Gate opens!
+    mock_quiesce.set_response(Ok(StreamOpenStatus {
+        factory: "nordwerk".to_owned(),
+        stream: "lagerplanung".to_owned(),
+        quiesced: true,
+        runs: 0,
+        holds: 0,
+        timers: 0,
+        seq: 16,
+    }));
+    let admitted = pipeline.evaluate_pull_request(30).await.unwrap();
+    assert!(admitted.check_report.is_ok());
+    assert!(admitted.quiesce_ready);
+    assert!(admitted.gate_open);
+    assert_eq!(admitted.gate_status, CommitStatusState::Success);
+    assert_eq!(kernel.requests().len(), 1);
+
+    // 3. `usesKernel: false` Stream `werkstatt` draining -> sleeping bypasses K4 with 0 calls!
+    let calls_before = mock_quiesce.calls().len();
+    let non_kernel_outcome = pipeline.evaluate_pull_request(31).await.unwrap();
+    assert!(non_kernel_outcome.check_report.is_ok());
+    assert!(non_kernel_outcome.quiesce_ready);
+    assert!(non_kernel_outcome.gate_open);
+    assert_eq!(non_kernel_outcome.gate_status, CommitStatusState::Success);
+    assert_eq!(
+        mock_quiesce.calls().len(),
+        calls_before,
+        "usesKernel: false Stream must make zero K4 stream-open calls"
+    );
+
+    // 4. WS7 detached prune on PR 32 blocks while leftover objects exist and admits once pruned.
+    let del_blocked = pipeline.evaluate_pull_request(32).await.unwrap();
+    assert!(!del_blocked.detached_prune_ready);
+    assert!(!del_blocked.gate_open);
+    assert_eq!(del_blocked.gate_status, CommitStatusState::Failure);
+
+    remaining_objs.lock().unwrap().clear();
+    let del_ready = pipeline.evaluate_pull_request(32).await.unwrap();
+    assert!(del_ready.detached_prune_ready);
+    assert!(del_ready.gate_open);
+    assert_eq!(del_ready.gate_status, CommitStatusState::Success);
+
+    kernel.shutdown().await;
+    git_srv.shutdown().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn standalone_pr_pipeline_runs_ws4b_without_kernel_and_fails_closed_on_uses_kernel() {
+    let tmp = TempDirGuard::new("ws-int-1-standalone-pipeline");
+    let oidc_token = make_short_lived_test_jwt("meridian-controller", 600, "sa-oidc");
+    let token_file = tmp.path().join("oidc.token");
+    fs::write(&token_file, &oidc_token).unwrap();
+
+    let git_srv = MockForgejoServer::start(&oidc_token).await;
+    let base_files = load_fixture_commit_files("standalone");
+
+    // PR 40: valid standalone resize (`atelier` small -> medium, core omitted, usesKernel: false).
+    let mut ok_head = base_files.clone();
+    let updated_atelier =
+        ok_head
+            .get("streams/atelier.yaml")
+            .unwrap()
+            .replacen("size: small", "size: medium", 1);
+    ok_head.insert("streams/atelier.yaml".to_owned(), updated_atelier);
+    let sha_base = "7171717171717171717171717171717171717171";
+    let sha_ok = "7272727272727272727272727272727272727272";
+    git_srv.insert_commit_tree(sha_base, base_files.clone());
+    git_srv.insert_commit_tree(sha_ok, ok_head);
+    git_srv.insert_pr(40, "main", sha_base, sha_ok);
+
+    // PR 41: invalid standalone PR attempting to set `usesKernel: true` -> fails closed!
+    let mut kern_head = base_files.clone();
+    let bad_atelier = kern_head.get("streams/atelier.yaml").unwrap().replacen(
+        "usesKernel: false",
+        "usesKernel: true",
+        1,
+    );
+    kern_head.insert("streams/atelier.yaml".to_owned(), bad_atelier);
+    let sha_kern = "7373737373737373737373737373737373737373";
+    git_srv.insert_commit_tree(sha_kern, kern_head);
+    git_srv.insert_pr(41, "main", sha_base, sha_kern);
+
+    // PR 42: standalone WS4b failure (capacity exceeded) -> `<statusContext>/check = failure`, zero `/gate`.
+    let mut fail_head = base_files;
+    let orig_inst = fail_head.get("installation.yaml").unwrap().clone();
+    let tiny_cap = orig_inst.replacen("cpu: \"16\"", "cpu: \"1\"", 1);
+    assert_ne!(tiny_cap, orig_inst);
+    fail_head.insert("installation.yaml".to_owned(), tiny_cap);
+    let sha_fail = "7474747474747474747474747474747474747474";
+    git_srv.insert_commit_tree(sha_fail, fail_head);
+    git_srv.insert_pr(42, "main", sha_base, sha_fail);
+
+    let forgejo_cfg = ForgejoConfig::new_with_options(
+        &git_srv.api_url(),
+        &git_srv.declaration_repo_url("meridian", "declarations"),
+        StatusContext::parse("meridian-ws").unwrap(),
+        None,
+        true,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+
+    let pipeline = PrGatePipeline::new_standalone(
+        ForgejoGitAdapter::new(forgejo_cfg, FileTokenProvider::new(token_file)),
+        FailClosedPreGateHook,
+        Default::default(),
+    );
+    assert!(pipeline.is_standalone());
+    assert!(pipeline.kernel().is_none());
+
+    // 1. Valid standalone PR succeeds with `<statusContext>/check` only (zero `/gate` posts).
+    let ok_outcome = pipeline.evaluate_pull_request(40).await.unwrap();
+    assert!(ok_outcome.check_report.is_ok());
+    assert!(ok_outcome.gate_open);
+    assert_eq!(ok_outcome.gate_status, CommitStatusState::Success);
+    assert!(ok_outcome.decision.is_none());
+    let ok_statuses: Vec<_> = git_srv
+        .statuses()
+        .into_iter()
+        .filter(|s| s.sha == sha_ok)
+        .collect();
+    assert_eq!(ok_statuses.len(), 2);
+    assert_eq!(ok_statuses[0].context, "meridian-ws/check");
+    assert_eq!(ok_statuses[0].state, "pending");
+    assert_eq!(ok_statuses[1].context, "meridian-ws/check");
+    assert_eq!(ok_statuses[1].state, "success");
+
+    // 2. PR enabling `usesKernel: true` on standalone controller fails closed with `gate-kernel-not-configured`.
+    let kern_outcome = pipeline.evaluate_pull_request(41).await.unwrap();
+    assert!(!kern_outcome.gate_open);
+    assert_eq!(kern_outcome.gate_status, CommitStatusState::Error);
+    assert_eq!(
+        kern_outcome.kernel_error_code,
+        Some("gate-kernel-not-configured")
+    );
+    let kern_statuses: Vec<_> = git_srv
+        .statuses()
+        .into_iter()
+        .filter(|s| s.sha == sha_kern)
+        .collect();
+    assert!(
+        kern_statuses
+            .iter()
+            .any(|s| s.context == "meridian-ws/check" && s.state == "error")
+    );
+    assert!(
+        kern_statuses
+            .iter()
+            .any(|s| s.context == "meridian-ws/gate" && s.state == "error")
+    );
+
+    // 3. Standalone WS4b failure posts `meridian-ws/check = failure` with zero `/gate` status.
+    let fail_outcome = pipeline.evaluate_pull_request(42).await.unwrap();
+    assert!(!fail_outcome.check_report.is_ok());
+    assert!(!fail_outcome.gate_open);
+    assert_eq!(fail_outcome.gate_status, CommitStatusState::Failure);
+    let fail_statuses: Vec<_> = git_srv
+        .statuses()
+        .into_iter()
+        .filter(|s| s.sha == sha_fail)
+        .collect();
+    assert!(
+        fail_statuses
+            .iter()
+            .all(|s| s.context == "meridian-ws/check")
+    );
+    assert_eq!(fail_statuses.last().unwrap().state, "failure");
+
+    git_srv.shutdown().await;
 }

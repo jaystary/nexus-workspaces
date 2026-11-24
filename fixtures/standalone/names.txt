@@ -1,0 +1,6 @@
+# Feature: WS1b
+# Disjoint installation, Factory, and Stream names for fixtures/standalone (W7).
+meridian
+meridian-local
+atelier
+studio

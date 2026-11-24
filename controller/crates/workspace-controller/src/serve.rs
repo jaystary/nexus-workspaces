@@ -26,6 +26,7 @@ use crate::error::ControllerError;
 use crate::gate::{
     GitGateRuntimeConfig, PipelineError, start_git_gate_webhook_server, stop_webhook_server,
 };
+use crate::identity::{IdentityError, IdentityRuntimeConfig, spawn_kube_identity_reconciler};
 use crate::leader::{KubeLeaseStore, LeaseElector, LeaseStepOutcome, LeaseStore};
 use crate::lifecycle::{LifecycleConfig, LifecycleError, spawn_kube_lifecycle_reconciler};
 use crate::logging::{active_span_id, active_trace_id};
@@ -50,6 +51,330 @@ const WORKER_STEPDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// (within `WORKER_STEPDOWN_TIMEOUT` on step-down or `task_budget` on shutdown).
 pub trait LeaderWorker: Send + Sync {
     fn spawn_leader_loop(&self, cancel_rx: watch::Receiver<bool>) -> JoinHandle<()>;
+}
+
+/// Adapts any [`LeaderWorker`] (such as [`crate::identity::IdentityLeaderWorker`]) into a
+/// composable [`LeaderTaskSpawner`] for [`compose_leader_spawners`].
+pub fn leader_spawner_from_worker<W>(worker: W) -> LeaderTaskSpawner
+where
+    W: LeaderWorker + 'static,
+{
+    Box::new(move |stop_rx| worker.spawn_leader_loop(stop_rx))
+}
+
+/// Composes multiple leader-scoped [`LeaderTaskSpawner`]s into a single supervised
+/// [`LeaderTaskSpawner`] whose child tasks start together on leadership acquisition, cancel
+/// cleanly together on leadership step-down or `SIGTERM`/`SIGINT`, and abort siblings cleanly
+/// without dangling tasks if any child exits unexpectedly while still leader.
+///
+/// Returns `None` when `spawners` is empty.
+#[must_use]
+pub fn compose_leader_spawners(spawners: Vec<LeaderTaskSpawner>) -> Option<LeaderTaskSpawner> {
+    if spawners.is_empty() {
+        return None;
+    }
+    let spawners = std::sync::Arc::new(spawners);
+    Some(Box::new(move |stop_rx| {
+        let spawners = std::sync::Arc::clone(&spawners);
+        tokio::spawn(async move {
+            struct AbortHandleOnDrop(JoinHandle<()>);
+            impl Drop for AbortHandleOnDrop {
+                fn drop(&mut self) {
+                    self.0.abort();
+                }
+            }
+
+            // JoinSet + AbortHandleOnDrop guarantees every spawned reconciler task is
+            // aborted if this supervisor is cancelled on shutdown/step-down or exits early.
+            let mut children = tokio::task::JoinSet::new();
+            for spawner in spawners.iter() {
+                let handle = spawner(stop_rx.clone());
+                children.spawn(async move {
+                    let mut guard = AbortHandleOnDrop(handle);
+                    (&mut guard.0).await
+                });
+            }
+
+            while let Some(res) = children.join_next().await {
+                match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) | Err(err) => {
+                        tracing::error!(
+                            event = "leader_child_task_failed",
+                            task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                            cancelled = err.is_cancelled(),
+                            panicked = err.is_panic(),
+                        );
+                    }
+                }
+                if !*stop_rx.borrow() {
+                    // Unexpected child exit while still leader: dropping `children` aborts
+                    // siblings cleanly so `ensure_leader_task_started` respawns the full
+                    // leader task set on the next renewal tick.
+                    tracing::warn!(
+                        event = "leader_child_exited_while_leader",
+                        task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                    );
+                    break;
+                }
+            }
+        })
+    }))
+}
+
+/// Unified parsed subsystem configuration for `workspace-controller serve` spanning all six
+/// runtime loops (`WS5` delivery, `WS6` identity, `WS7` RBAC + lifecycle, `WS8a` Git/Gate,
+/// `WS8b` kernel quiesce, `WS8c` hourly metering).
+///
+/// Standalone installations (where `installation.core` is omitted and every Stream declares
+/// `usesKernel: false`) require zero kernel configuration: `WS5`, `WS6`, `WS7`, and standalone
+/// `WS8a` run cleanly while `WS8b` and `WS8c` remain dormant (`is_standalone() == true`).
+#[derive(Clone)]
+pub struct ServeSubsystemsConfig {
+    pub delivery: Option<DeliveryConfig>,
+    pub identity: Option<IdentityRuntimeConfig>,
+    pub rbac: Option<VirtualRbacConfig>,
+    pub lifecycle: Option<LifecycleConfig>,
+    pub git_gate: Option<GitGateRuntimeConfig>,
+    pub quiesce: Option<QuiesceConfig>,
+    pub metering: Option<MeteringConfig>,
+}
+
+impl ServeSubsystemsConfig {
+    /// Parses and validates all optional subsystem configurations from [`ControllerConfig`] and
+    /// environment variables, failing closed on any partial or invalid subsystem configuration.
+    pub fn from_controller_config_and_env<F>(
+        config: &ControllerConfig,
+        env_lookup: F,
+    ) -> Result<Self, ControllerError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let delivery = DeliveryConfig::from_controller_config_and_env(config, &env_lookup)
+            .map_err(|err| {
+                tracing::error!(
+                    event = "delivery_config_invalid",
+                    error_code = err.code(),
+                    error_class = err.class().as_str(),
+                    detail = %err,
+                );
+                match err {
+                    DeliveryError::InvalidConfig { field, reason } => {
+                        ControllerError::Model(ModelError::ConfigInvalid { field, reason })
+                    }
+                    _ => ControllerError::Model(ModelError::ConfigInvalid {
+                        field: "delivery",
+                        reason: "invalid delivery reconciler configuration",
+                    }),
+                }
+            })?;
+
+        let identity = IdentityRuntimeConfig::from_controller_config_and_env(config, &env_lookup)
+            .map_err(|err| {
+            tracing::error!(
+                event = "identity_config_invalid",
+                error_code = err.code(),
+                error_class = err.class().as_str(),
+                detail = %err,
+            );
+            match err {
+                IdentityError::InvalidConfig { field, reason } => {
+                    ControllerError::Model(ModelError::ConfigInvalid { field, reason })
+                }
+                _ => ControllerError::Model(ModelError::ConfigInvalid {
+                    field: "identity",
+                    reason: "invalid identity JWKS reconciler configuration",
+                }),
+            }
+        })?;
+
+        let rbac = VirtualRbacConfig::from_controller_config_and_env(config, &env_lookup).map_err(
+            |err| {
+                tracing::error!(
+                    event = "rbac_config_invalid",
+                    error_code = err.code(),
+                    error_class = err.class().as_str(),
+                    detail = %err,
+                );
+                match err {
+                    RbacError::InvalidConfig { field, reason } => {
+                        ControllerError::Model(ModelError::ConfigInvalid { field, reason })
+                    }
+                    _ => ControllerError::Model(ModelError::ConfigInvalid {
+                        field: "rbac",
+                        reason: "invalid virtual RBAC reconciler configuration",
+                    }),
+                }
+            },
+        )?;
+
+        let lifecycle = LifecycleConfig::from_controller_config_and_env(config, &env_lookup)
+            .map_err(|err| {
+                tracing::error!(
+                    event = "lifecycle_config_invalid",
+                    error_code = err.code(),
+                    error_class = err.class().as_str(),
+                    detail = %err,
+                );
+                match err {
+                    LifecycleError::InvalidConfig { field, reason } => {
+                        ControllerError::Model(ModelError::ConfigInvalid { field, reason })
+                    }
+                    LifecycleError::GracePeriodOutOfBounds { .. } => {
+                        ControllerError::Model(ModelError::ConfigInvalid {
+                            field: "podGracePeriodSecs",
+                            reason: "must be between 1 and 30 seconds (rule A7, zero force-delete)",
+                        })
+                    }
+                    _ => ControllerError::Model(ModelError::ConfigInvalid {
+                        field: "lifecycle",
+                        reason: "invalid lifecycle reconciler configuration",
+                    }),
+                }
+            })?;
+
+        let quiesce =
+            QuiesceConfig::from_controller_config_and_env(config, &env_lookup).map_err(|err| {
+                tracing::error!(
+                    event = "quiesce_config_invalid",
+                    error_code = err.code(),
+                    error_class = err.class().as_str(),
+                    detail = %err,
+                );
+                match err {
+                    QuiesceError::InvalidConfig { field, reason } => {
+                        ControllerError::Model(ModelError::ConfigInvalid { field, reason })
+                    }
+                    _ => ControllerError::Model(ModelError::ConfigInvalid {
+                        field: "quiesce",
+                        reason: "invalid kernel quiesce reconciler configuration",
+                    }),
+                }
+            })?;
+
+        let metering = MeteringConfig::from_controller_config_and_env(config, &env_lookup)
+            .map_err(|err| {
+                tracing::error!(
+                    event = "metering_config_invalid",
+                    error_code = err.code(),
+                    error_class = err.class().as_str(),
+                    detail = %err,
+                );
+                match err {
+                    MeteringError::InvalidConfig { field, reason }
+                    | MeteringError::UnsupportedTransport { field, reason, .. } => {
+                        ControllerError::Model(ModelError::ConfigInvalid { field, reason })
+                    }
+                    _ => ControllerError::Model(ModelError::ConfigInvalid {
+                        field: "metering",
+                        reason: "invalid hourly metering reconciler configuration",
+                    }),
+                }
+            })?;
+
+        let git_gate = GitGateRuntimeConfig::from_controller_config_and_env(config, &env_lookup)
+            .map_err(|err| {
+                tracing::error!(
+                    event = "git_gate_config_invalid",
+                    error_code = err.code(),
+                    error_class = err.class().as_str(),
+                    detail = %err,
+                );
+                match err {
+                    PipelineError::InvalidConfig { field, reason } => {
+                        ControllerError::Model(ModelError::ConfigInvalid { field, reason })
+                    }
+                    _ => ControllerError::Model(ModelError::ConfigInvalid {
+                        field: "gitGate",
+                        reason: "invalid Git webhook / PR Gate configuration",
+                    }),
+                }
+            })?;
+
+        // Fail closed at startup when Git/Gate kernel mode contradicts WS8b quiesce or WS8c
+        // metering kernel settings so mismatched standalone/kernel deployments never silently drop
+        // K4 verification or strand PRs in error state.
+        if let Some(ref gate) = git_gate {
+            let kernel_loops_enabled = quiesce.is_some() || metering.is_some();
+            if kernel_loops_enabled && gate.kernel_gate.is_none() {
+                return Err(ControllerError::Model(ModelError::ConfigInvalid {
+                    field: "kernelApiUrl",
+                    reason: "kernel Gate endpoint must be configured when quiesce or metering kernel subsystems are enabled",
+                }));
+            }
+            if gate.kernel_gate.is_some() && quiesce.is_none() {
+                return Err(ControllerError::Model(ModelError::ConfigInvalid {
+                    field: "quiesceKernelUrl",
+                    reason: "WS8b quiesce kernel URL must be configured whenever kernel Gate is enabled so K4 stream-open verification is wired",
+                }));
+            }
+        }
+
+        Ok(Self {
+            delivery,
+            identity,
+            rbac,
+            lifecycle,
+            git_gate,
+            quiesce,
+            metering,
+        })
+    }
+
+    /// Returns `true` when zero kernel subsystems (`WS8b`, `WS8c`, or kernel Gate endpoint on
+    /// `WS8a`) are configured.
+    #[must_use]
+    pub fn is_standalone(&self) -> bool {
+        self.quiesce.is_none()
+            && self.metering.is_none()
+            && self
+                .git_gate
+                .as_ref()
+                .is_none_or(|g| g.kernel_gate.is_none())
+    }
+
+    /// Returns `true` when at least one leader-scoped reconciler loop is enabled.
+    #[must_use]
+    pub const fn has_leader_reconcilers(&self) -> bool {
+        self.delivery.is_some()
+            || self.identity.is_some()
+            || self.rbac.is_some()
+            || self.lifecycle.is_some()
+            || self.quiesce.is_some()
+            || self.metering.is_some()
+    }
+
+    /// Stable names of enabled runtime subsystems for diagnostics and verification.
+    #[must_use]
+    pub fn enabled_subsystem_names(&self) -> Vec<&'static str> {
+        let mut names = Vec::new();
+        if self.delivery.is_some() {
+            names.push("delivery");
+        }
+        if self.identity.is_some() {
+            names.push("identity");
+        }
+        if self.rbac.is_some() {
+            names.push("rbac");
+        }
+        if self.lifecycle.is_some() {
+            names.push("lifecycle");
+        }
+        if let Some(ref gate) = self.git_gate {
+            if gate.kernel_gate.is_some() {
+                names.push("git-gate");
+            } else {
+                names.push("git-check-standalone");
+            }
+        }
+        if self.quiesce.is_some() {
+            names.push("quiesce");
+        }
+        if self.metering.is_some() {
+            names.push("metering");
+        }
+        names
+    }
 }
 
 /// Pre-registered OS termination signal handle (`SIGTERM` / `SIGINT`).
@@ -119,6 +444,132 @@ impl ShutdownSignal {
     }
 }
 
+/// Builds the production leader-scoped reconciler spawner for all enabled subsystems in
+/// `subsystems` (`WS5` delivery, `WS6` identity, `WS7` RBAC + lifecycle, `WS8b` quiesce, `WS8c`
+/// metering), returning both the composed [`LeaderTaskSpawner`] and the ordered names of wired
+/// leader loops.
+///
+/// If a subsystem fails to spawn while still leader, its child exits immediately so the supervisor
+/// cancels sibling tasks and retries spawning the full leader set on the next renewal tick.
+#[must_use]
+pub fn build_in_cluster_leader_spawner(
+    client: kube::Client,
+    subsystems: &ServeSubsystemsConfig,
+) -> (Option<LeaderTaskSpawner>, Vec<&'static str>) {
+    let mut spawners: Vec<LeaderTaskSpawner> = Vec::new();
+    let mut wired_loops: Vec<&'static str> = Vec::new();
+
+    if let Some(delivery_cfg) = subsystems.delivery.clone() {
+        wired_loops.push("delivery");
+        let client_for_delivery = client.clone();
+        spawners.push(Box::new(move |stop_rx| {
+            let client_cloned = client_for_delivery.clone();
+            let cfg = delivery_cfg.clone();
+            match spawn_kube_delivery_reconciler(client_cloned, cfg, stop_rx) {
+                Ok(handle) => handle,
+                Err(err) => {
+                    tracing::error!(
+                        event = "delivery_reconciler_spawn_failed",
+                        task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                        error_code = err.code(),
+                        error_class = err.class().as_str(),
+                        detail = %err,
+                    );
+                    tokio::spawn(async {})
+                }
+            }
+        }));
+    }
+
+    if let Some(identity_cfg) = subsystems.identity.clone() {
+        wired_loops.push("identity");
+        let client_for_identity = client.clone();
+        spawners.push(Box::new(move |stop_rx| {
+            let client_cloned = client_for_identity.clone();
+            let cfg = identity_cfg.clone();
+            match spawn_kube_identity_reconciler(client_cloned, cfg, stop_rx) {
+                Ok(handle) => handle,
+                Err(err) => {
+                    tracing::error!(
+                        event = "identity_reconciler_spawn_failed",
+                        task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                        error_code = err.code(),
+                        error_class = err.class().as_str(),
+                        detail = %err,
+                    );
+                    tokio::spawn(async {})
+                }
+            }
+        }));
+    }
+
+    if let Some(rbac_cfg) = subsystems.rbac.clone() {
+        wired_loops.push("rbac");
+        let client_for_rbac = client.clone();
+        spawners.push(Box::new(move |stop_rx| {
+            spawn_kube_virtual_rbac_reconciler(client_for_rbac.clone(), rbac_cfg.clone(), stop_rx)
+        }));
+    }
+
+    if let Some(lifecycle_cfg) = subsystems.lifecycle.clone() {
+        wired_loops.push("lifecycle");
+        let client_for_lifecycle = client.clone();
+        spawners.push(Box::new(move |stop_rx| {
+            spawn_kube_lifecycle_reconciler(
+                client_for_lifecycle.clone(),
+                lifecycle_cfg.clone(),
+                stop_rx,
+            )
+        }));
+    }
+
+    if let Some(quiesce_cfg) = subsystems.quiesce.clone() {
+        wired_loops.push("quiesce");
+        let client_for_quiesce = client.clone();
+        spawners.push(Box::new(move |stop_rx| {
+            let client_cloned = client_for_quiesce.clone();
+            let cfg = quiesce_cfg.clone();
+            match spawn_kube_quiesce_reconciler(client_cloned, cfg, stop_rx) {
+                Ok(handle) => handle,
+                Err(err) => {
+                    tracing::error!(
+                        event = "quiesce_reconciler_spawn_failed",
+                        task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                        error_code = err.code(),
+                        error_class = err.class().as_str(),
+                        detail = %err,
+                    );
+                    tokio::spawn(async {})
+                }
+            }
+        }));
+    }
+
+    if let Some(metering_cfg) = subsystems.metering.clone() {
+        wired_loops.push("metering");
+        let client_for_metering = client;
+        spawners.push(Box::new(move |stop_rx| {
+            let client_cloned = client_for_metering.clone();
+            let cfg = metering_cfg.clone();
+            match spawn_kube_metering_reconciler(client_cloned, cfg, stop_rx) {
+                Ok(handle) => handle,
+                Err(err) => {
+                    tracing::error!(
+                        event = "metering_reconciler_spawn_failed",
+                        task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                        error_code = err.code(),
+                        error_class = err.class().as_str(),
+                        detail = %err,
+                    );
+                    tokio::spawn(async {})
+                }
+            }
+        }));
+    }
+
+    (compose_leader_spawners(spawners), wired_loops)
+}
+
 /// Runs `workspace-controller serve` against the ambient Kubernetes cluster (in-cluster or
 /// `KUBECONFIG`) until `SIGTERM` or `SIGINT` triggers graceful drain.
 pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), ControllerError> {
@@ -127,135 +578,26 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
     let shutdown_fut = signal.wait();
     tokio::pin!(shutdown_fut);
 
-    let delivery_config =
-        DeliveryConfig::from_controller_config_and_env(&config, |key| env::var(key).ok()).map_err(
-            |err| {
-                tracing::error!(
-                    event = "delivery_config_invalid",
-                    error_code = err.code(),
-                    error_class = err.class().as_str(),
-                    detail = %err,
-                );
-                match err {
-                    DeliveryError::InvalidConfig { field, reason } => {
-                        ControllerError::Model(ModelError::ConfigInvalid { field, reason })
-                    }
-                    _ => ControllerError::Model(ModelError::ConfigInvalid {
-                        field: "delivery",
-                        reason: "invalid delivery reconciler configuration",
-                    }),
-                }
-            },
-        )?;
+    let subsystems =
+        ServeSubsystemsConfig::from_controller_config_and_env(&config, |key| env::var(key).ok())?;
 
-    let rbac_config =
-        VirtualRbacConfig::from_controller_config_and_env(&config, |key| env::var(key).ok())
-            .map_err(|err| {
-                tracing::error!(
-                    event = "rbac_config_invalid",
-                    error_code = err.code(),
-                    error_class = err.class().as_str(),
-                    detail = %err,
-                );
-                match err {
-                    RbacError::InvalidConfig { field, reason } => {
-                        ControllerError::Model(ModelError::ConfigInvalid { field, reason })
-                    }
-                    _ => ControllerError::Model(ModelError::ConfigInvalid {
-                        field: "rbac",
-                        reason: "invalid virtual RBAC reconciler configuration",
-                    }),
-                }
-            })?;
+    tracing::info!(
+        event = "controller_subsystems_configured",
+        task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+        standalone = subsystems.is_standalone(),
+        delivery = subsystems.delivery.is_some(),
+        identity = subsystems.identity.is_some(),
+        rbac = subsystems.rbac.is_some(),
+        lifecycle = subsystems.lifecycle.is_some(),
+        git_gate = subsystems.git_gate.is_some(),
+        git_gate_kernel = subsystems
+            .git_gate
+            .as_ref()
+            .is_some_and(|g| g.kernel_gate.is_some()),
+        quiesce = subsystems.quiesce.is_some(),
+        metering = subsystems.metering.is_some(),
+    );
 
-    let lifecycle_config =
-        LifecycleConfig::from_controller_config_and_env(&config, |key| env::var(key).ok())
-            .map_err(|err| {
-                tracing::error!(
-                    event = "lifecycle_config_invalid",
-                    error_code = err.code(),
-                    error_class = err.class().as_str(),
-                    detail = %err,
-                );
-                match err {
-                    LifecycleError::InvalidConfig { field, reason } => {
-                        ControllerError::Model(ModelError::ConfigInvalid { field, reason })
-                    }
-                    LifecycleError::GracePeriodOutOfBounds { .. } => {
-                        ControllerError::Model(ModelError::ConfigInvalid {
-                            field: "podGracePeriodSecs",
-                            reason: "must be between 1 and 30 seconds (rule A7, zero force-delete)",
-                        })
-                    }
-                    _ => ControllerError::Model(ModelError::ConfigInvalid {
-                        field: "lifecycle",
-                        reason: "invalid lifecycle reconciler configuration",
-                    }),
-                }
-            })?;
-
-    let quiesce_config =
-        QuiesceConfig::from_controller_config_and_env(&config, |key| env::var(key).ok()).map_err(
-            |err| {
-                tracing::error!(
-                    event = "quiesce_config_invalid",
-                    error_code = err.code(),
-                    error_class = err.class().as_str(),
-                    detail = %err,
-                );
-                match err {
-                    QuiesceError::InvalidConfig { field, reason } => {
-                        ControllerError::Model(ModelError::ConfigInvalid { field, reason })
-                    }
-                    _ => ControllerError::Model(ModelError::ConfigInvalid {
-                        field: "quiesce",
-                        reason: "invalid kernel quiesce reconciler configuration",
-                    }),
-                }
-            },
-        )?;
-
-    let metering_config =
-        MeteringConfig::from_controller_config_and_env(&config, |key| env::var(key).ok()).map_err(
-            |err| {
-                tracing::error!(
-                    event = "metering_config_invalid",
-                    error_code = err.code(),
-                    error_class = err.class().as_str(),
-                    detail = %err,
-                );
-                match err {
-                    MeteringError::InvalidConfig { field, reason }
-                    | MeteringError::UnsupportedTransport { field, reason, .. } => {
-                        ControllerError::Model(ModelError::ConfigInvalid { field, reason })
-                    }
-                    _ => ControllerError::Model(ModelError::ConfigInvalid {
-                        field: "metering",
-                        reason: "invalid hourly metering reconciler configuration",
-                    }),
-                }
-            },
-        )?;
-
-    let git_gate_config =
-        GitGateRuntimeConfig::from_controller_config_and_env(&config, |key| env::var(key).ok())
-            .map_err(|err| {
-                tracing::error!(
-                    event = "git_gate_config_invalid",
-                    error_code = err.code(),
-                    error_class = err.class().as_str(),
-                    detail = %err,
-                );
-                match err {
-                    PipelineError::InvalidConfig { field, reason } => {
-                        ControllerError::Model(ModelError::ConfigInvalid { field, reason })
-                    }
-                    _ => ControllerError::Model(ModelError::ConfigInvalid {
-                        field: "gitGate",
-                        reason: "invalid Git webhook / PR Gate configuration",
-                    }),
-                }
-            })?;
     let client = tokio::select! {
         biased;
         () = &mut shutdown_fut => {
@@ -272,168 +614,31 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
         })?,
     };
 
-    let kube_prune_context = lifecycle_config
+    let kube_prune_context = subsystems
+        .lifecycle
         .as_ref()
         .map(|cfg| (client.clone(), cfg.clone()));
-
-    let leader_spawner: Option<LeaderTaskSpawner> = if delivery_config.is_some()
-        || rbac_config.is_some()
-        || lifecycle_config.is_some()
-        || quiesce_config.is_some()
-        || metering_config.is_some()
-    {
-        let client_for_reconcilers = client.clone();
-        let spawner: LeaderTaskSpawner = Box::new(move |stop_rx| {
-            let client_cloned = client_for_reconcilers.clone();
-            let delivery_cfg = delivery_config.clone();
-            let rbac_cfg = rbac_config.clone();
-            let lifecycle_cfg = lifecycle_config.clone();
-            let quiesce_cfg = quiesce_config.clone();
-            let metering_cfg = metering_config.clone();
-            tokio::spawn(async move {
-                struct AbortHandleOnDrop(JoinHandle<()>);
-                impl Drop for AbortHandleOnDrop {
-                    fn drop(&mut self) {
-                        self.0.abort();
-                    }
-                }
-
-                // JoinSet + AbortHandleOnDrop guarantees every spawned reconciler task is
-                // aborted if this supervisor is cancelled on shutdown/step-down or exits early.
-                let mut children = tokio::task::JoinSet::new();
-
-                if let Some(cfg) = delivery_cfg {
-                    match spawn_kube_delivery_reconciler(
-                        client_cloned.clone(),
-                        cfg,
-                        stop_rx.clone(),
-                    ) {
-                        Ok(handle) => {
-                            children.spawn(async move {
-                                let mut guard = AbortHandleOnDrop(handle);
-                                (&mut guard.0).await
-                            });
-                        }
-                        Err(err) => {
-                            tracing::error!(
-                                event = "delivery_reconciler_spawn_failed",
-                                task_id = LOCAL_OPERATIONAL_TASK_LABEL,
-                                error_code = err.code(),
-                                error_class = err.class().as_str(),
-                                detail = %err,
-                            );
-                        }
-                    }
-                }
-
-                if let Some(cfg) = rbac_cfg {
-                    let handle = spawn_kube_virtual_rbac_reconciler(
-                        client_cloned.clone(),
-                        cfg,
-                        stop_rx.clone(),
-                    );
-                    children.spawn(async move {
-                        let mut guard = AbortHandleOnDrop(handle);
-                        (&mut guard.0).await
-                    });
-                }
-
-                if let Some(cfg) = lifecycle_cfg {
-                    let handle = spawn_kube_lifecycle_reconciler(
-                        client_cloned.clone(),
-                        cfg,
-                        stop_rx.clone(),
-                    );
-                    children.spawn(async move {
-                        let mut guard = AbortHandleOnDrop(handle);
-                        (&mut guard.0).await
-                    });
-                }
-
-                if let Some(cfg) = quiesce_cfg {
-                    match spawn_kube_quiesce_reconciler(client_cloned.clone(), cfg, stop_rx.clone())
-                    {
-                        Ok(handle) => {
-                            children.spawn(async move {
-                                let mut guard = AbortHandleOnDrop(handle);
-                                (&mut guard.0).await
-                            });
-                        }
-                        Err(err) => {
-                            tracing::error!(
-                                event = "quiesce_reconciler_spawn_failed",
-                                task_id = LOCAL_OPERATIONAL_TASK_LABEL,
-                                error_code = err.code(),
-                                error_class = err.class().as_str(),
-                                detail = %err,
-                            );
-                        }
-                    }
-                }
-
-                if let Some(cfg) = metering_cfg {
-                    match spawn_kube_metering_reconciler(client_cloned, cfg, stop_rx.clone()) {
-                        Ok(handle) => {
-                            children.spawn(async move {
-                                let mut guard = AbortHandleOnDrop(handle);
-                                (&mut guard.0).await
-                            });
-                        }
-                        Err(err) => {
-                            tracing::error!(
-                                event = "metering_reconciler_spawn_failed",
-                                task_id = LOCAL_OPERATIONAL_TASK_LABEL,
-                                error_code = err.code(),
-                                error_class = err.class().as_str(),
-                                detail = %err,
-                            );
-                        }
-                    }
-                }
-
-                while let Some(res) = children.join_next().await {
-                    match res {
-                        Ok(Ok(())) => {}
-                        Ok(Err(err)) | Err(err) => {
-                            tracing::error!(
-                                event = "leader_child_task_failed",
-                                task_id = LOCAL_OPERATIONAL_TASK_LABEL,
-                                cancelled = err.is_cancelled(),
-                                panicked = err.is_panic(),
-                            );
-                        }
-                    }
-                    if !*stop_rx.borrow() {
-                        // Unexpected child exit while still leader: dropping `children` aborts
-                        // siblings cleanly so `ensure_leader_task_started` respawns the full
-                        // leader task set on the next renewal tick.
-                        tracing::warn!(
-                            event = "leader_child_exited_while_leader",
-                            task_id = LOCAL_OPERATIONAL_TASK_LABEL,
-                        );
-                        break;
-                    }
-                }
-            })
-        });
-        Some(spawner)
-    } else {
-        None
-    };
-    let webhook_handle = match git_gate_config {
+    let quiesce_context_for_gate = subsystems.quiesce.clone();
+    let (leader_spawner, _) = build_in_cluster_leader_spawner(client.clone(), &subsystems);
+    let webhook_handle = match subsystems.git_gate {
         Some(cfg) => {
             let (stop_tx, stop_rx) = watch::channel(false);
-            let server = start_git_gate_webhook_server(cfg, kube_prune_context, stop_rx)
-                .await
-                .map_err(|err| {
-                    tracing::error!(
-                        event = "webhook_server_init_failed",
-                        error_code = err.code(),
-                        error_class = err.class().as_str(),
-                        detail = %err,
-                    );
-                    ControllerError::RuntimeInitFailed
-                })?;
+            let server = start_git_gate_webhook_server(
+                cfg,
+                kube_prune_context,
+                quiesce_context_for_gate,
+                stop_rx,
+            )
+            .await
+            .map_err(|err| {
+                tracing::error!(
+                    event = "webhook_server_init_failed",
+                    error_code = err.code(),
+                    error_class = err.class().as_str(),
+                    detail = %err,
+                );
+                ControllerError::RuntimeInitFailed
+            })?;
             Some((stop_tx, server))
         }
         None => None,
@@ -448,8 +653,6 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
     };
 
     let store = KubeLeaseStore::new(client, config.namespace.as_str());
-    // shortcut: wire `identity::build_in_cluster_identity_worker` into `leader_spawner` once
-    // unified identity installation runtime config fields land in `ControllerConfig`.
     let serve_result = run_serve_with_store_and_leader_task(
         config,
         store,

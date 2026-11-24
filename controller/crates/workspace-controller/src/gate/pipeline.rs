@@ -58,7 +58,7 @@ use workspace_model::validate::{
 use crate::check::{CheckReport, CheckStatus, MAX_DECLARATION_FILE_BYTES};
 use crate::gate::client::{
     CodeGateRequest, CodeGateResponse, DEFAULT_KERNEL_GATE_TIMEOUT, KernelGateClient,
-    MtlsHttpKernelGateClient,
+    KernelGateError, MtlsHttpKernelGateClient,
 };
 use crate::gate::mtls::{MtlsError, ReloadingSpiffeClientConfig, SpiffeMtlsConfig};
 use crate::git::adapter::{
@@ -76,6 +76,10 @@ use crate::git::webhook::{
 use crate::lifecycle::{
     DetachedPruneInspector, DetachedPruneReporter, KubeDetachedPruneInspector,
     KubeLifecycleStreamDiscovery, LifecycleConfig, LifecycleStreamDiscovery,
+};
+use crate::quiesce::{
+    HttpKernelQuiesceClient, KernelQuiesceClient, QuiesceAck, QuiesceConfig, QuiesceError,
+    StreamOpenStatus, validate_factory_name,
 };
 
 /// Typed error returned by [`PrGatePipeline`] when Git itself cannot be read/written or runtime
@@ -149,6 +153,10 @@ pub struct PreGateTransitionRequirements {
     /// `usesKernel: true` Streams leaving `draining` to `sleeping` or `detached` requiring K4
     /// `stream-open` confirmation (`quiesced == true` and zero open runs/holds/timers; `WS8b`, `W34`).
     pub quiesce_required_streams: Vec<StreamName>,
+    /// True whenever `base` or `head` declares `installation.core` or any Stream sets
+    /// `usesKernel: true`. Standalone controllers (without kernel Gate configured) fail closed on
+    /// PRs where `requires_kernel == true`.
+    pub requires_kernel: bool,
 }
 
 /// Pluggable read-only live pre-gate hook invoked before kernel `POST /v1/gate` (`SPEC.md` §4.6).
@@ -198,38 +206,169 @@ impl PreGateHook for FailClosedPreGateHook {
     }
 }
 
-/// Live [`PreGateHook`] backed by `WS7`'s read-only [`DetachedPruneReporter`] for Stream deletion
-/// pull requests (`SPEC.md` §4.6, `W36`).
-///
-/// Fails closed on any Stream whose namespace is absent, not `detached`, carries remaining
-/// objects, carries unverified checks, or encounters a Kubernetes API error. Also fails closed on
-/// K4 `stream-open` transitions until `WS8b` supplies a live K4 verifier.
-pub struct DetachedPruneReporterHook<D, I> {
-    reporter: DetachedPruneReporter<D, I>,
-}
+/// Zero-sized disabled [`KernelQuiesceClient`] marker used when [`LivePreGateHook`] is
+/// instantiated without a live `WS8b` K4 `stream-open` verifier.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DisabledQuiesceClient;
 
-impl<D, I> DetachedPruneReporterHook<D, I>
-where
-    D: LifecycleStreamDiscovery,
-    I: DetachedPruneInspector,
-{
-    #[must_use]
-    pub const fn new(reporter: DetachedPruneReporter<D, I>) -> Self {
-        Self { reporter }
+impl KernelQuiesceClient for DisabledQuiesceClient {
+    async fn stream_open(
+        &self,
+        _factory: &str,
+        _stream: &str,
+    ) -> Result<StreamOpenStatus, QuiesceError> {
+        Err(QuiesceError::KernelUnavailable {
+            operation: "stream-open",
+            status_code: None,
+        })
+    }
+
+    async fn stream_quiesce(
+        &self,
+        _factory: &str,
+        _stream: &str,
+    ) -> Result<QuiesceAck, QuiesceError> {
+        Err(QuiesceError::KernelUnavailable {
+            operation: "stream-quiesce",
+            status_code: None,
+        })
+    }
+
+    async fn stream_resume(
+        &self,
+        _factory: &str,
+        _stream: &str,
+    ) -> Result<QuiesceAck, QuiesceError> {
+        Err(QuiesceError::KernelUnavailable {
+            operation: "stream-resume",
+            status_code: None,
+        })
     }
 }
 
-impl<D, I> PreGateHook for DetachedPruneReporterHook<D, I>
+/// Read-only `WS8b` K4 `stream-open` verifier invoked by [`LivePreGateHook`] before admitting
+/// `draining -> sleeping|detached` on any `usesKernel: true` Stream (`SPEC.md` §§4.6, 8.3, `W34`).
+pub struct QuiescePreGateVerifier<Q> {
+    factory: String,
+    client: Q,
+}
+
+impl<Q> QuiescePreGateVerifier<Q>
+where
+    Q: KernelQuiesceClient,
+{
+    /// Constructs a validated K4 `stream-open` verifier scoped to `factory` (`D10`, `W7`).
+    pub fn new(factory: impl Into<String>, client: Q) -> Result<Self, QuiesceError> {
+        let factory = factory.into();
+        validate_factory_name(&factory)?;
+        Ok(Self { factory, client })
+    }
+
+    /// Queries K4 `stream-open` for every Stream in `streams`, returning `Ok(true)` iff every
+    /// response echoes the exact `(factory, stream)` identity AND confirms `quiesced == true`,
+    /// `runs == 0`, `holds == 0`, and `timers == 0`.
+    ///
+    /// Makes zero kernel calls when `streams` is empty (e.g., `usesKernel: false` Streams).
+    pub async fn verify_streams_quiesced(&self, streams: &[StreamName]) -> Result<bool, String> {
+        for stream in streams {
+            match self
+                .client
+                .stream_open(&self.factory, stream.as_str())
+                .await
+            {
+                Ok(status) => {
+                    if status.factory != self.factory || status.stream != stream.as_str() {
+                        return Ok(false);
+                    }
+                    if !status.is_drained_and_quiesced() {
+                        return Ok(false);
+                    }
+                }
+                Err(err) => return Err(err.code().to_owned()),
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// Composite live [`PreGateHook`] wiring BOTH `WS7`'s read-only [`DetachedPruneReporter`] (Stream
+/// deletion readiness, `W36`) AND `WS8b`'s K4 [`QuiescePreGateVerifier`] (`stream-open` drain
+/// verification, `W34`) into [`PrGatePipeline`] (`SPEC.md` §§4.6, 8.3).
+///
+/// Either verifier may be omitted (`None`), in which case non-empty requirements for that side
+/// fail closed (`Ok(false)`) while empty requirements (such as `usesKernel: false` Streams having
+/// no `quiesce_required_streams`) pass with zero external calls.
+pub struct LivePreGateHook<D, I, Q = DisabledQuiesceClient> {
+    prune_reporter: Option<DetachedPruneReporter<D, I>>,
+    quiesce_verifier: Option<QuiescePreGateVerifier<Q>>,
+}
+
+impl<D, I, Q> LivePreGateHook<D, I, Q>
+where
+    D: LifecycleStreamDiscovery,
+    I: DetachedPruneInspector,
+    Q: KernelQuiesceClient,
+{
+    /// Constructs a composite live pre-gate hook with optional detached-prune and K4 quiesce
+    /// verifiers (either absent side fails closed on non-empty requirements).
+    #[must_use]
+    pub const fn new(
+        prune_reporter: Option<DetachedPruneReporter<D, I>>,
+        quiesce_verifier: Option<QuiescePreGateVerifier<Q>>,
+    ) -> Self {
+        Self {
+            prune_reporter,
+            quiesce_verifier,
+        }
+    }
+
+    /// Constructs a full composite hook with both `WS7` detached-prune and `WS8b` K4 quiesce
+    /// verification enabled.
+    #[must_use]
+    pub const fn with_prune_and_quiesce(
+        prune_reporter: DetachedPruneReporter<D, I>,
+        quiesce_verifier: QuiescePreGateVerifier<Q>,
+    ) -> Self {
+        Self {
+            prune_reporter: Some(prune_reporter),
+            quiesce_verifier: Some(quiesce_verifier),
+        }
+    }
+}
+
+impl<D, I> LivePreGateHook<D, I, DisabledQuiesceClient>
 where
     D: LifecycleStreamDiscovery,
     I: DetachedPruneInspector,
 {
+    /// Constructs a hook with live `WS7` detached-prune verification while failing closed on any
+    /// `usesKernel: true` K4 quiesce requirement (used in standalone installations).
+    #[must_use]
+    pub const fn prune_only(prune_reporter: DetachedPruneReporter<D, I>) -> Self {
+        Self {
+            prune_reporter: Some(prune_reporter),
+            quiesce_verifier: None,
+        }
+    }
+}
+
+impl<D, I, Q> PreGateHook for LivePreGateHook<D, I, Q>
+where
+    D: LifecycleStreamDiscovery,
+    I: DetachedPruneInspector,
+    Q: KernelQuiesceClient,
+{
     async fn check_detached_prune(&self, deleted_streams: &[StreamName]) -> Result<bool, String> {
+        if deleted_streams.is_empty() {
+            return Ok(true);
+        }
+        let Some(ref reporter) = self.prune_reporter else {
+            return Ok(false);
+        };
         for stream in deleted_streams {
-            match self.reporter.report_stream(stream).await {
+            match reporter.report_stream(stream).await {
                 Ok(Some(report)) if report.ready_for_deletion => {}
-                Ok(Some(_)) => return Ok(false),
-                Ok(None) => return Ok(false),
+                Ok(Some(_)) | Ok(None) => return Ok(false),
                 Err(err) => return Err(err.code().to_owned()),
             }
         }
@@ -241,11 +380,32 @@ where
         quiesce_required_streams: &[StreamName],
     ) -> Result<bool, String> {
         if quiesce_required_streams.is_empty() {
-            Ok(true)
-        } else {
-            // shortcut: wire WS8b K4 stream-open query once nexus_v2 #139 (N51c) and WS8b merge
-            Ok(false)
+            return Ok(true);
         }
+        let Some(ref verifier) = self.quiesce_verifier else {
+            return Ok(false);
+        };
+        verifier
+            .verify_streams_quiesced(quiesce_required_streams)
+            .await
+    }
+}
+
+/// Zero-sized marker [`KernelGateClient`] used by [`PrGatePipeline::new_standalone`] when running
+/// without a kernel (`installation.core` absent, all Streams `usesKernel: false`).
+///
+/// Standalone pipelines never call `evaluate_code_gate`; if invoked directly, it fails closed.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StandaloneNoKernel;
+
+impl KernelGateClient for StandaloneNoKernel {
+    async fn evaluate_code_gate(
+        &self,
+        _request: &CodeGateRequest,
+    ) -> Result<CodeGateResponse, KernelGateError> {
+        Err(KernelGateError::Transport {
+            detail: "standalone mode has no kernel Gate client configured",
+        })
     }
 }
 
@@ -267,11 +427,16 @@ pub struct PrGateOutcome {
 /// End-to-end pull-request Gate evaluation pipeline (`SPEC.md` §§4.6, 7.2, 8.1–8.3, `W35`).
 ///
 /// Serializes evaluations per PR number so concurrent triggers cannot overwrite newer decisions
-/// with stale results, marks `<statusContext>/gate = pending` before tree/check/kernel work, and
-/// re-verifies PR `base_sha`/`head_sha` immediately before posting `success`.
+/// with stale results, clears stale green statuses via `pending` before tree/check/kernel work,
+/// and re-verifies PR `base_sha`/`head_sha` immediately before posting `success`.
+///
+/// Supports both kernel-gated installations (`kernel: Some(K)`, posting `<statusContext>/check`
+/// and `<statusContext>/gate`) and standalone installations (`kernel: None`, posting
+/// `<statusContext>/check` with zero kernel calls and failing closed on any declaration carrying
+/// `installation.core` or `usesKernel: true`).
 pub struct PrGatePipeline<G, K, H = FailClosedPreGateHook> {
     git: G,
-    kernel: K,
+    kernel: Option<K>,
     pre_gate_hook: H,
     validation_options: ValidationOptions,
     pr_locks: Mutex<BTreeMap<u64, Arc<tokio::sync::Mutex<()>>>>,
@@ -282,15 +447,35 @@ where
     G: GitAdapter,
     K: KernelGateClient,
 {
-    /// Constructs a pipeline using the default fail-closed pre-gate hook and default `U18`
-    /// validation options.
+    /// Constructs a kernel-gated pipeline using the default fail-closed pre-gate hook and default
+    /// `U18` validation options.
     #[must_use]
     pub fn new(git: G, kernel: K) -> Self {
         Self {
             git,
-            kernel,
+            kernel: Some(kernel),
             pre_gate_hook: FailClosedPreGateHook,
             validation_options: ValidationOptions::default(),
+            pr_locks: Mutex::new(BTreeMap::new()),
+        }
+    }
+}
+
+impl<G, H> PrGatePipeline<G, StandaloneNoKernel, H>
+where
+    G: GitAdapter,
+    H: PreGateHook,
+{
+    /// Constructs a standalone (no-kernel) pipeline that validates declaration PRs via `WS4b` and
+    /// `WS7` detached-prune checks, publishes `<statusContext>/check`, makes zero kernel calls,
+    /// and fails closed if any PR declares `installation.core` or `usesKernel: true`.
+    #[must_use]
+    pub fn new_standalone(git: G, pre_gate_hook: H, validation_options: ValidationOptions) -> Self {
+        Self {
+            git,
+            kernel: None,
+            pre_gate_hook,
+            validation_options,
             pr_locks: Mutex::new(BTreeMap::new()),
         }
     }
@@ -302,7 +487,8 @@ where
     K: KernelGateClient,
     H: PreGateHook,
 {
-    /// Constructs a pipeline with explicit pre-gate live hooks and `WS4b` validation options.
+    /// Constructs a kernel-gated pipeline with explicit pre-gate live hooks and `WS4b` validation
+    /// options.
     #[must_use]
     pub fn with_hook_and_options(
         git: G,
@@ -312,7 +498,7 @@ where
     ) -> Self {
         Self {
             git,
-            kernel,
+            kernel: Some(kernel),
             pre_gate_hook,
             validation_options,
             pr_locks: Mutex::new(BTreeMap::new()),
@@ -325,10 +511,16 @@ where
         &self.git
     }
 
-    /// Borrows the configured [`KernelGateClient`].
+    /// Borrows the configured [`KernelGateClient`], or `None` in standalone mode.
     #[must_use]
-    pub const fn kernel(&self) -> &K {
-        &self.kernel
+    pub const fn kernel(&self) -> Option<&K> {
+        self.kernel.as_ref()
+    }
+
+    /// Returns `true` when this pipeline runs in standalone (no-kernel) mode.
+    #[must_use]
+    pub const fn is_standalone(&self) -> bool {
+        self.kernel.is_none()
     }
 
     fn lock_for_pr(&self, pr_number: u64) -> Arc<tokio::sync::Mutex<()>> {
@@ -348,15 +540,24 @@ where
     }
 
     async fn best_effort_post_gate_error(&self, head_sha: &GitSha, code: &str) {
-        let gate_context = self.git.status_context().gate_context();
-        let desc = format!("Gate unavailable (fail closed): {code}");
-        let status = CommitStatusWrite::new(&gate_context, CommitStatusState::Error, &desc, None);
+        let context = if self.is_standalone() {
+            self.git.status_context().check_context()
+        } else {
+            self.git.status_context().gate_context()
+        };
+        let desc = if self.is_standalone() {
+            format!("Declaration check unavailable (fail closed): {code}")
+        } else {
+            format!("Gate unavailable (fail closed): {code}")
+        };
+        let status = CommitStatusWrite::new(&context, CommitStatusState::Error, &desc, None);
         let _ = self.git.publish_commit_status(head_sha, &status).await;
     }
 
     /// Evaluates pull request `pr_number` end to end, serializing per PR, clearing any stale green
     /// via `pending` first, verifying `merge_base` freshness, and publishing `<statusContext>/check`
-    /// and `<statusContext>/gate` against the authoritative `head_sha` read from Git.
+    /// (plus `<statusContext>/gate` when kernel-gated) against the authoritative `head_sha` read
+    /// from Git.
     pub async fn evaluate_pull_request(
         &self,
         pr_number: u64,
@@ -364,6 +565,7 @@ where
         let pr_lock = self.lock_for_pr(pr_number);
         let _pr_guard = pr_lock.lock().await;
 
+        let standalone = self.is_standalone();
         let tracer = global::tracer("workspace-controller");
         let mut span = tracer
             .span_builder("gate.evaluate_pull_request")
@@ -374,6 +576,7 @@ where
                     "workspace.pr_number",
                     i64::try_from(pr_number).unwrap_or(i64::MAX),
                 ),
+                KeyValue::new("workspace.standalone", standalone),
             ])
             .start(&tracer);
         let (trace_id, span_id) = span_ids(&span);
@@ -406,12 +609,24 @@ where
         let check_context = self.git.status_context().check_context();
         let gate_context = self.git.status_context().gate_context();
 
-        // 2. Immediately mark `<statusContext>/gate = pending` BEFORE fetching trees or evaluating
-        //    so no previously green status can survive a failed or interrupted re-check (B1).
+        // 2. Immediately mark `<statusContext>/gate = pending` (or `<statusContext>/check = pending`
+        //    in standalone mode) BEFORE fetching trees or evaluating so no previously green status
+        //    can survive a failed or interrupted re-check (B1).
+        let (pending_context, pending_desc) = if standalone {
+            (
+                check_context.as_str(),
+                "Recomputing declaration check (standalone mode)",
+            )
+        } else {
+            (
+                gate_context.as_str(),
+                "Recomputing declaration check and Gate decision",
+            )
+        };
         let pending_write = CommitStatusWrite::new(
-            &gate_context,
+            pending_context,
             CommitStatusState::Pending,
-            "Recomputing declaration check and Gate decision",
+            pending_desc,
             None,
         );
         if let Err(err) = self
@@ -425,7 +640,7 @@ where
                 task_id = LOCAL_OPERATIONAL_TASK_LABEL,
                 pr_number = pr_number,
                 head_sha = %meta.head_sha,
-                context = %gate_context,
+                context = pending_context,
                 error_code = err.code(),
                 error_class = err.class().as_str(),
                 trace_id = %trace_id,
@@ -433,7 +648,7 @@ where
             );
             span.end();
             return Err(PipelineError::GitStatusWrite {
-                context: gate_context,
+                context: pending_context.to_owned(),
                 source: err,
             });
         }
@@ -459,27 +674,42 @@ where
                 findings: vec![stale_finding],
             };
             let check_write = build_check_status_write(&check_context, &check_report);
-            let _ = self
-                .git
-                .publish_commit_status(&meta.head_sha, &check_write)
-                .await;
-            let gate_write = CommitStatusWrite::new(
-                &gate_context,
-                CommitStatusState::Failure,
-                "Gate closed: pull request branch is out of date with base; rebase/update required",
-                None,
-            );
-            if let Err(err) = self
-                .git
-                .publish_commit_status(&meta.head_sha, &gate_write)
-                .await
-            {
-                span.set_attribute(KeyValue::new("workspace.error_code", err.code()));
-                span.end();
-                return Err(PipelineError::GitStatusWrite {
-                    context: gate_context,
-                    source: err,
-                });
+            if standalone {
+                if let Err(err) = self
+                    .git
+                    .publish_commit_status(&meta.head_sha, &check_write)
+                    .await
+                {
+                    span.set_attribute(KeyValue::new("workspace.error_code", err.code()));
+                    span.end();
+                    return Err(PipelineError::GitStatusWrite {
+                        context: check_context,
+                        source: err,
+                    });
+                }
+            } else {
+                let _ = self
+                    .git
+                    .publish_commit_status(&meta.head_sha, &check_write)
+                    .await;
+                let gate_write = CommitStatusWrite::new(
+                    &gate_context,
+                    CommitStatusState::Failure,
+                    "Gate closed: pull request branch is out of date with base; rebase/update required",
+                    None,
+                );
+                if let Err(err) = self
+                    .git
+                    .publish_commit_status(&meta.head_sha, &gate_write)
+                    .await
+                {
+                    span.set_attribute(KeyValue::new("workspace.error_code", err.code()));
+                    span.end();
+                    return Err(PipelineError::GitStatusWrite {
+                        context: gate_context,
+                        source: err,
+                    });
+                }
             }
             tracing::info!(
                 event = "pr_gate_evaluated",
@@ -487,6 +717,7 @@ where
                 pr_number = pr_number,
                 base_sha = %meta.base_sha,
                 head_sha = %meta.head_sha,
+                standalone = standalone,
                 check_passed = false,
                 findings_count = 1usize,
                 detached_prune_ready = false,
@@ -514,7 +745,8 @@ where
         }
 
         // 4. Fetch authoritative `base` and `head` declaration trees directly from Git.
-        //    On any error, make a best-effort post of `<statusContext>/gate = error` (B1).
+        //    On any error, make a best-effort post of `<statusContext>/gate = error`
+        //    (or `<statusContext>/check = error` in standalone mode) (B1).
         let (base_tree, head_tree) = match self
             .git
             .fetch_pull_request_trees(&meta.base_sha, &meta.head_sha)
@@ -545,6 +777,226 @@ where
         let (check_report, transition_reqs) =
             validate_declaration_trees(&base_tree, &head_tree, &self.validation_options);
         let check_passed = check_report.is_ok();
+
+        // Standalone branch: zero kernel calls; fails closed if declarations require a kernel,
+        // otherwise runs WS4b + WS7 detached prune and publishes `<statusContext>/check` only.
+        let Some(ref kernel) = self.kernel else {
+            if transition_reqs.requires_kernel {
+                let err_code = "gate-kernel-not-configured";
+                let check_err = CommitStatusWrite::new(
+                    &check_context,
+                    CommitStatusState::Error,
+                    "Standalone controller cannot evaluate kernel-enabled declarations (`installation.core` or `usesKernel: true`); configure kernel Gate",
+                    None,
+                );
+                let _ = self
+                    .git
+                    .publish_commit_status(&meta.head_sha, &check_err)
+                    .await;
+                let gate_err = CommitStatusWrite::new(
+                    &gate_context,
+                    CommitStatusState::Error,
+                    "Gate unavailable (fail closed): gate-kernel-not-configured",
+                    None,
+                );
+                if let Err(err) = self
+                    .git
+                    .publish_commit_status(&meta.head_sha, &gate_err)
+                    .await
+                {
+                    span.set_attribute(KeyValue::new("workspace.error_code", err.code()));
+                    span.end();
+                    return Err(PipelineError::GitStatusWrite {
+                        context: gate_context,
+                        source: err,
+                    });
+                }
+                span.set_attribute(KeyValue::new("workspace.check_passed", false));
+                span.set_attribute(KeyValue::new("workspace.gate_open", false));
+                span.set_attribute(KeyValue::new("workspace.error_code", err_code));
+                tracing::warn!(
+                    event = "pr_gate_evaluated",
+                    task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                    pr_number = pr_number,
+                    base_sha = %meta.base_sha,
+                    head_sha = %meta.head_sha,
+                    standalone = true,
+                    check_passed = check_passed,
+                    findings_count = check_report.findings.len(),
+                    detached_prune_ready = false,
+                    quiesce_ready = false,
+                    gate_open = false,
+                    gate_status = "error",
+                    decision_id = "",
+                    reason_code = err_code,
+                    trace_id = %trace_id,
+                    span_id = %span_id,
+                );
+                span.end();
+                return Ok(PrGateOutcome {
+                    pr_number,
+                    base_sha: meta.base_sha,
+                    head_sha: meta.head_sha,
+                    check_report,
+                    detached_prune_ready: false,
+                    quiesce_ready: false,
+                    gate_open: false,
+                    gate_status: CommitStatusState::Error,
+                    decision: None,
+                    kernel_error_code: Some(err_code),
+                });
+            }
+
+            let (detached_prune_ready, prune_block_reason) =
+                if transition_reqs.deleted_streams.is_empty() {
+                    (true, None)
+                } else if !check_passed {
+                    (false, Some("declaration check failed".to_owned()))
+                } else {
+                    match self
+                        .pre_gate_hook
+                        .check_detached_prune(&transition_reqs.deleted_streams)
+                        .await
+                    {
+                        Ok(true) => (true, None),
+                        Ok(false) => (
+                            false,
+                            Some("detached Stream prune verification not complete".to_owned()),
+                        ),
+                        Err(code) => (
+                            false,
+                            Some(format!("detached prune verifier unavailable ({code})")),
+                        ),
+                    }
+                };
+            // `requires_kernel == false` guarantees zero `usesKernel: true` Streams, so K4 quiesce
+            // verification is bypassed with zero kernel calls.
+            let quiesce_ready = true;
+
+            let (mut gate_open, mut gate_status, mut final_check_write) = if !check_passed {
+                (
+                    false,
+                    CommitStatusState::Failure,
+                    build_check_status_write(&check_context, &check_report),
+                )
+            } else if !detached_prune_ready {
+                let reason = prune_block_reason
+                    .as_deref()
+                    .unwrap_or("detached prune check not ready");
+                let desc = format!("Declaration check blocked (fail closed): {reason}");
+                (
+                    false,
+                    CommitStatusState::Failure,
+                    CommitStatusWrite::new(&check_context, CommitStatusState::Failure, &desc, None),
+                )
+            } else {
+                (
+                    true,
+                    CommitStatusState::Success,
+                    build_check_status_write(&check_context, &check_report),
+                )
+            };
+
+            if gate_open {
+                match self.git.fetch_pull_request_metadata(pr_number).await {
+                    Ok(fresh)
+                        if fresh.base_sha == meta.base_sha && fresh.head_sha == meta.head_sha => {}
+                    Ok(_) => {
+                        gate_open = false;
+                        gate_status = CommitStatusState::Pending;
+                        final_check_write = CommitStatusWrite::new(
+                            &check_context,
+                            CommitStatusState::Pending,
+                            "Pull request base or head changed during evaluation; re-evaluation required",
+                            None,
+                        );
+                    }
+                    Err(err) => {
+                        gate_open = false;
+                        gate_status = CommitStatusState::Error;
+                        let desc = format!(
+                            "Declaration check re-verification failed (fail closed): {}",
+                            err.code()
+                        );
+                        final_check_write = CommitStatusWrite::new(
+                            &check_context,
+                            CommitStatusState::Error,
+                            &desc,
+                            None,
+                        );
+                    }
+                }
+            }
+
+            if let Err(err) = self
+                .git
+                .publish_commit_status(&meta.head_sha, &final_check_write)
+                .await
+            {
+                span.set_attribute(KeyValue::new("workspace.error_code", err.code()));
+                tracing::error!(
+                    event = "pr_gate_check_status_write_failed",
+                    task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                    pr_number = pr_number,
+                    head_sha = %meta.head_sha,
+                    context = %check_context,
+                    error_code = err.code(),
+                    error_class = err.class().as_str(),
+                    trace_id = %trace_id,
+                    span_id = %span_id,
+                );
+                span.end();
+                return Err(PipelineError::GitStatusWrite {
+                    context: check_context,
+                    source: err,
+                });
+            }
+
+            let reason_code_str = if gate_open {
+                "standalone_check_passed"
+            } else if gate_status == CommitStatusState::Pending {
+                "pr_changed_during_evaluation"
+            } else if !check_passed {
+                "check_failed"
+            } else if !detached_prune_ready {
+                "pre_gate_blocked"
+            } else {
+                "reverification_failed"
+            };
+            span.set_attribute(KeyValue::new("workspace.check_passed", check_passed));
+            span.set_attribute(KeyValue::new("workspace.gate_open", gate_open));
+            tracing::info!(
+                event = "pr_gate_evaluated",
+                task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                pr_number = pr_number,
+                base_sha = %meta.base_sha,
+                head_sha = %meta.head_sha,
+                standalone = true,
+                check_passed = check_passed,
+                findings_count = check_report.findings.len(),
+                detached_prune_ready = detached_prune_ready,
+                quiesce_ready = quiesce_ready,
+                gate_open = gate_open,
+                gate_status = gate_status.as_str(),
+                decision_id = "",
+                reason_code = reason_code_str,
+                trace_id = %trace_id,
+                span_id = %span_id,
+            );
+            span.end();
+            return Ok(PrGateOutcome {
+                pr_number,
+                base_sha: meta.base_sha,
+                head_sha: meta.head_sha,
+                check_report,
+                detached_prune_ready,
+                quiesce_ready,
+                gate_open,
+                gate_status,
+                decision: None,
+                kernel_error_code: None,
+            });
+        };
 
         // 6. Publish `<statusContext>/check` status; on failure best-effort mark gate error.
         let check_write = build_check_status_write(&check_context, &check_report);
@@ -669,7 +1121,7 @@ where
                     detached_prune_ready,
                     quiesce_ready,
                 );
-                match self.kernel.evaluate_code_gate(&request).await {
+                match kernel.evaluate_code_gate(&request).await {
                     Ok(resp) => {
                         let is_open = check_passed && pre_gate_ok && resp.open;
                         if is_open {
@@ -1229,9 +1681,21 @@ fn compute_transition_requirements(
         deleted.insert(stream_name);
     }
 
+    let requires_kernel = base
+        .installation
+        .as_ref()
+        .is_some_and(|i| i.doc.installation.core.is_some())
+        || head
+            .installation
+            .as_ref()
+            .is_some_and(|i| i.doc.installation.core.is_some())
+        || base.streams.iter().any(|e| e.loaded.doc.stream.uses_kernel)
+        || head.streams.iter().any(|e| e.loaded.doc.stream.uses_kernel);
+
     PreGateTransitionRequirements {
         deleted_streams: deleted.into_iter().collect(),
         quiesce_required_streams: quiesce_needed.into_iter().collect(),
+        requires_kernel,
     }
 }
 
@@ -1282,6 +1746,16 @@ pub enum GitTokenSourceConfig {
     ProjectedJwtFile(PathBuf),
 }
 
+/// Optional kernel Gate (`POST /v1/gate`) SPIFFE mTLS endpoint settings.
+///
+/// Omitted (`None`) in standalone installations where `installation.core` is absent and all
+/// Streams declare `usesKernel: false`.
+#[derive(Clone)]
+pub struct KernelGateEndpointConfig {
+    pub kernel_base_url: String,
+    pub spiffe_mtls: SpiffeMtlsConfig,
+}
+
 /// Optional runtime configuration for wiring the `WS8a` Git webhook listener and PR Gate pipeline
 /// into `workspace-controller serve` (`SPEC.md` §§4.2, 7.2, 8.1–8.3; `W7`).
 #[derive(Clone)]
@@ -1290,8 +1764,10 @@ pub struct GitGateRuntimeConfig {
     pub secret_source: WebhookSecretSourceConfig,
     pub forgejo: ForgejoConfig,
     pub token_source: GitTokenSourceConfig,
-    pub kernel_base_url: String,
-    pub spiffe_mtls: SpiffeMtlsConfig,
+    /// `None` runs the Git webhook pipeline in standalone mode (`WS4b` + `WS7` checks posting
+    /// `<statusContext>/check`, zero kernel calls); `Some` enables full kernel `POST /v1/gate`
+    /// over SPIFFE mTLS.
+    pub kernel_gate: Option<KernelGateEndpointConfig>,
     pub validation_options: ValidationOptions,
 }
 
@@ -1459,60 +1935,66 @@ impl GitGateRuntimeConfig {
             });
         };
 
-        let kernel_base_url = non_empty("WORKSPACE_CONTROLLER_KERNEL_API_URL").ok_or(
-            PipelineError::InvalidConfig {
+        let raw_kernel_url = non_empty("WORKSPACE_CONTROLLER_KERNEL_API_URL");
+        let raw_svid_cert = non_empty("WORKSPACE_CONTROLLER_SPIFFE_SVID_CERT_FILE");
+        let raw_svid_key = non_empty("WORKSPACE_CONTROLLER_SPIFFE_SVID_KEY_FILE");
+        let raw_trust_bundle = non_empty("WORKSPACE_CONTROLLER_SPIFFE_TRUST_BUNDLE_FILE");
+        let raw_controller_spiffe = non_empty("WORKSPACE_CONTROLLER_SPIFFE_CONTROLLER_ID");
+        let raw_kernel_spiffe = non_empty("WORKSPACE_CONTROLLER_SPIFFE_KERNEL_ID");
+
+        let any_kernel_field = raw_kernel_url.is_some()
+            || raw_svid_cert.is_some()
+            || raw_svid_key.is_some()
+            || raw_trust_bundle.is_some()
+            || raw_controller_spiffe.is_some()
+            || raw_kernel_spiffe.is_some();
+
+        let kernel_gate = if any_kernel_field {
+            let kernel_base_url = raw_kernel_url.ok_or(PipelineError::InvalidConfig {
                 field: "kernelApiUrl",
-                reason: "must be configured as https:// URL when PR Gate is enabled",
-            },
-        )?;
-        let svid_cert = PathBuf::from(
-            non_empty("WORKSPACE_CONTROLLER_SPIFFE_SVID_CERT_FILE").ok_or(
-                PipelineError::InvalidConfig {
-                    field: "spiffeSvidCertFile",
-                    reason: "must be configured when PR Gate is enabled",
-                },
-            )?,
-        );
-        let svid_key = PathBuf::from(
-            non_empty("WORKSPACE_CONTROLLER_SPIFFE_SVID_KEY_FILE").ok_or(
-                PipelineError::InvalidConfig {
-                    field: "spiffeSvidKeyFile",
-                    reason: "must be configured when PR Gate is enabled",
-                },
-            )?,
-        );
-        let trust_bundle = PathBuf::from(
-            non_empty("WORKSPACE_CONTROLLER_SPIFFE_TRUST_BUNDLE_FILE").ok_or(
-                PipelineError::InvalidConfig {
+                reason: "must be configured as https:// URL when kernel Gate SPIFFE settings are present",
+            })?;
+            let svid_cert = PathBuf::from(raw_svid_cert.ok_or(PipelineError::InvalidConfig {
+                field: "spiffeSvidCertFile",
+                reason: "must be configured when kernel Gate is enabled",
+            })?);
+            let svid_key = PathBuf::from(raw_svid_key.ok_or(PipelineError::InvalidConfig {
+                field: "spiffeSvidKeyFile",
+                reason: "must be configured when kernel Gate is enabled",
+            })?);
+            let trust_bundle =
+                PathBuf::from(raw_trust_bundle.ok_or(PipelineError::InvalidConfig {
                     field: "spiffeTrustBundleFile",
-                    reason: "must be configured when PR Gate is enabled",
-                },
-            )?,
-        );
-        let controller_spiffe_id = non_empty("WORKSPACE_CONTROLLER_SPIFFE_CONTROLLER_ID").ok_or(
-            PipelineError::InvalidConfig {
-                field: "controllerSpiffeId",
-                reason: "must be configured via core.controllerSpiffeId (W7)",
-            },
-        )?;
-        let kernel_spiffe_id = non_empty("WORKSPACE_CONTROLLER_SPIFFE_KERNEL_ID").ok_or(
-            PipelineError::InvalidConfig {
+                    reason: "must be configured when kernel Gate is enabled",
+                })?);
+            let controller_spiffe_id =
+                raw_controller_spiffe.ok_or(PipelineError::InvalidConfig {
+                    field: "controllerSpiffeId",
+                    reason: "must be configured via core.controllerSpiffeId (W7)",
+                })?;
+            let kernel_spiffe_id = raw_kernel_spiffe.ok_or(PipelineError::InvalidConfig {
                 field: "kernelSpiffeId",
                 reason: "must be configured via core.kernelSpiffeId (W7)",
-            },
-        )?;
+            })?;
 
-        let spiffe_mtls = SpiffeMtlsConfig::new(
-            svid_cert,
-            svid_key,
-            trust_bundle,
-            controller_spiffe_id,
-            kernel_spiffe_id,
-        )
-        .map_err(|_| PipelineError::InvalidConfig {
-            field: "spiffeIds",
-            reason: "controllerSpiffeId and kernelSpiffeId must be valid spiffe:// URIs",
-        })?;
+            let spiffe_mtls = SpiffeMtlsConfig::new(
+                svid_cert,
+                svid_key,
+                trust_bundle,
+                controller_spiffe_id,
+                kernel_spiffe_id,
+            )
+            .map_err(|_| PipelineError::InvalidConfig {
+                field: "spiffeIds",
+                reason: "controllerSpiffeId and kernelSpiffeId must be valid spiffe:// URIs",
+            })?;
+            Some(KernelGateEndpointConfig {
+                kernel_base_url,
+                spiffe_mtls,
+            })
+        } else {
+            None
+        };
 
         let host_k8s_minor = match non_empty("WORKSPACE_CONTROLLER_HOST_K8S_MINOR") {
             Some(raw) => Some(
@@ -1529,8 +2011,7 @@ impl GitGateRuntimeConfig {
             secret_source,
             forgejo,
             token_source,
-            kernel_base_url,
-            spiffe_mtls,
+            kernel_gate,
             validation_options: ValidationOptions {
                 host_k8s_minor,
                 ..ValidationOptions::default()
@@ -1539,23 +2020,43 @@ impl GitGateRuntimeConfig {
     }
 }
 
-/// Spawns the production `WS8a` Git webhook server wired to [`ForgejoGitAdapter`],
+/// Spawns the production `WS8a` Git webhook server wired to [`ForgejoGitAdapter`], optional
 /// [`MtlsHttpKernelGateClient`] (lazy-loading + hot-reloading SPIFFE X.509 mTLS from CSI disk
-/// mounts), and `WS7`'s live [`DetachedPruneReporterHook`] when `kube_prune_context` is supplied.
+/// mounts, omitted in standalone mode), and composite [`LivePreGateHook`] uniting `WS7` detached
+/// prune verification and `WS8b` K4 `stream-open` quiesce verification.
 pub async fn start_git_gate_webhook_server(
     config: GitGateRuntimeConfig,
     kube_prune_context: Option<(kube::Client, LifecycleConfig)>,
+    quiesce_context: Option<QuiesceConfig>,
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<WebhookServer, PipelineError> {
-    // Lazy reload avoids startup crash-loops if the SPIRE CSI mount finishes shortly after container
-    // start, while still failing closed on every request until valid SVID + trust bundle exist.
-    let mtls = Arc::new(ReloadingSpiffeClientConfig::new_lazy(config.spiffe_mtls));
-    let kernel_client =
-        MtlsHttpKernelGateClient::new(&config.kernel_base_url, mtls, DEFAULT_KERNEL_GATE_TIMEOUT)
+    let kernel_client = match config.kernel_gate {
+        Some(kernel_cfg) => {
+            // Lazy reload avoids startup crash-loops if the SPIRE CSI mount finishes shortly after
+            // container start, while still failing closed on every request until valid SVID + trust
+            // bundle exist.
+            let mtls = Arc::new(ReloadingSpiffeClientConfig::new_lazy(
+                kernel_cfg.spiffe_mtls,
+            ));
+            let client = MtlsHttpKernelGateClient::new(
+                &kernel_cfg.kernel_base_url,
+                mtls,
+                DEFAULT_KERNEL_GATE_TIMEOUT,
+            )
             .map_err(|_| PipelineError::InvalidConfig {
-            field: "kernelApiUrl",
-            reason: "must be a valid https:// URL without credentials",
-        })?;
+                field: "kernelApiUrl",
+                reason: "must be a valid https:// URL without credentials",
+            })?;
+            Some(client)
+        }
+        None => None,
+    };
+
+    let effective_quiesce = if kernel_client.is_some() {
+        quiesce_context
+    } else {
+        None
+    };
 
     match config.token_source {
         GitTokenSourceConfig::OidcClientAssertion {
@@ -1585,6 +2086,7 @@ pub async fn start_git_gate_webhook_server(
                 kernel_client,
                 config.validation_options,
                 kube_prune_context,
+                effective_quiesce,
                 shutdown_rx,
             )
             .await
@@ -1599,6 +2101,7 @@ pub async fn start_git_gate_webhook_server(
                 kernel_client,
                 config.validation_options,
                 kube_prune_context,
+                effective_quiesce,
                 shutdown_rx,
             )
             .await
@@ -1606,38 +2109,61 @@ pub async fn start_git_gate_webhook_server(
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal webhook server wiring forwards distinct validated runtime configs"
+)]
 async fn start_with_hook<G>(
     webhook_cfg: WebhookServerConfig,
     secret_source: WebhookSecretSourceConfig,
     git_adapter: G,
-    kernel_client: MtlsHttpKernelGateClient,
+    kernel_client: Option<MtlsHttpKernelGateClient>,
     validation_options: ValidationOptions,
     kube_prune_context: Option<(kube::Client, LifecycleConfig)>,
+    quiesce_context: Option<QuiesceConfig>,
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<WebhookServer, PipelineError>
 where
     G: GitAdapter + 'static,
 {
-    match kube_prune_context {
-        Some((client, lifecycle_cfg)) => {
-            let discovery =
-                KubeLifecycleStreamDiscovery::new(client.clone(), lifecycle_cfg.clone());
-            let inspector = KubeDetachedPruneInspector::new(client, lifecycle_cfg);
-            let hook =
-                DetachedPruneReporterHook::new(DetachedPruneReporter::new(discovery, inspector));
+    let prune_reporter = kube_prune_context.map(|(client, lifecycle_cfg)| {
+        let discovery = KubeLifecycleStreamDiscovery::new(client.clone(), lifecycle_cfg.clone());
+        let inspector = KubeDetachedPruneInspector::new(client, lifecycle_cfg);
+        DetachedPruneReporter::new(discovery, inspector)
+    });
+    let quiesce_verifier = match quiesce_context {
+        Some(q_cfg) => {
+            let q_client =
+                HttpKernelQuiesceClient::new(q_cfg.kernel_base_url(), q_cfg.request_timeout())
+                    .map_err(|_| PipelineError::InvalidConfig {
+                        field: "quiesceKernelUrl",
+                        reason: "invalid kernel base URL for K4 stream-open pre-gate verifier",
+                    })?;
+            let verifier = QuiescePreGateVerifier::new(q_cfg.factory_name().as_str(), q_client)
+                .map_err(|_| PipelineError::InvalidConfig {
+                    field: "factory",
+                    reason: "invalid factory name for K4 stream-open pre-gate verifier",
+                })?;
+            Some(verifier)
+        }
+        None => None,
+    };
+
+    let hook = LivePreGateHook::new(prune_reporter, quiesce_verifier);
+    match kernel_client {
+        Some(client) => {
             let pipeline = Arc::new(PrGatePipeline::with_hook_and_options(
                 git_adapter,
-                kernel_client,
+                client,
                 hook,
                 validation_options,
             ));
             start_with_secrets(webhook_cfg, secret_source, pipeline, shutdown_rx).await
         }
         None => {
-            let pipeline = Arc::new(PrGatePipeline::with_hook_and_options(
+            let pipeline = Arc::new(PrGatePipeline::new_standalone(
                 git_adapter,
-                kernel_client,
-                FailClosedPreGateHook,
+                hook,
                 validation_options,
             ));
             start_with_secrets(webhook_cfg, secret_source, pipeline, shutdown_rx).await
