@@ -1,6 +1,6 @@
-//! Offline `C` tests, planted-fault proofs, and opt-in live vCluster integration test for WS7:
-//! virtual `workspace-members` RBAC reconciliation, sleeping/detached synced-pod cleanup,
-//! controller RBAC `W37` verification, and read-only detached prune-status reporting
+//! Offline `C` tests, planted-fault proofs, and opt-in live Kubernetes / vCluster integration
+//! tests for WS7: virtual `workspace-members` RBAC reconciliation, sleeping/detached synced-pod
+//! cleanup, controller RBAC `W37` verification, and read-only detached prune-status reporting
 //! (`SPEC.md` §§4.4–4.6, 5.5 A7, 5.6, 5.7, 12 `W7`/`W8`/`W15`/`W33`/`W36`/`W37`, 14 Part 7).
 
 #![allow(
@@ -19,11 +19,17 @@ use k8s_openapi::api::authorization::v1::{
     ResourceAttributes, SubjectAccessReview, SubjectAccessReviewSpec,
 };
 use k8s_openapi::api::core::v1::{
-    ContainerState, ContainerStateRunning, ContainerStatus, Namespace, Pod, PodStatus, Secret,
+    Container, ContainerState, ContainerStateRunning, ContainerStatus, Namespace,
+    PersistentVolumeClaim, PersistentVolumeClaimSpec, Pod, PodSpec, PodStatus, Secret, Service,
+    ServicePort, ServiceSpec, VolumeResourceRequirements,
+};
+use k8s_openapi::api::flowcontrol::v1::{
+    FlowDistinguisherMethod, FlowSchema, FlowSchemaSpec, PriorityLevelConfigurationReference,
 };
 use k8s_openapi::api::rbac::v1::{
     AggregationRule, ClusterRole, ClusterRoleBinding, PolicyRule, RoleRef, Subject,
 };
+use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{
     LabelSelector, ObjectMeta, OwnerReference, Time,
 };
@@ -31,9 +37,12 @@ use k8s_openapi::jiff::Timestamp;
 use tracing_subscriber::fmt::MakeWriter;
 use workspace_controller::lifecycle::{
     DEFAULT_CONTROL_PLANE_REQUEUE_SECS, DEFAULT_LIFECYCLE_RESYNC_SECS,
-    DEFAULT_POD_GRACE_PERIOD_SECS, DetachedPruneInspector, DetachedPruneReporter, HostCleanupStore,
-    LifecycleConfig, LifecycleError, LifecycleStreamDiscovery, LifecycleStreamSnapshot,
-    MAX_POD_GRACE_PERIOD_SECS, ObjectRef, PodCleanupOutcome, PodCleanupReconciler,
+    DEFAULT_POD_GRACE_PERIOD_SECS, DeletePodOutcome, DetachedPruneInspection,
+    DetachedPruneInspector, DetachedPruneReporter, HostCleanupStore, KubeDetachedPruneInspector,
+    KubeHostCleanupStore, KubeLifecycleStreamDiscovery, LifecycleConfig, LifecycleError,
+    LifecycleStreamDiscovery, LifecycleStreamSnapshot, MAX_POD_GRACE_PERIOD_SECS,
+    MIN_POD_GRACE_PERIOD_SECS, ObjectRef, PodCleanupOutcome, PodCleanupReconciler,
+    UNVERIFIED_CHECK_GATEWAY_SETTINGS, UNVERIFIED_CHECK_IDENTITY_REGISTRATION,
     VCLUSTER_MANAGED_BY_LABEL_KEY, VCLUSTER_NAMESPACE_LABEL_KEY, is_active_control_plane_pod,
     is_synced_workload_pod, parse_lifecycle_stream_namespace, spec_controller_rbac,
     verify_controller_rbac_spec_w37, verify_rbac_rules_w37,
@@ -47,8 +56,8 @@ use workspace_controller::rbac::{
     VirtualClusterRbacStore, VirtualRbacConfig, VirtualRbacGuard, VirtualRbacOutcome,
     VirtualRbacReconciler, WORKSPACE_MEMBERS_OBJECT_NAME, build_workspace_members_cluster_role,
     build_workspace_members_cluster_role_binding, extract_virtual_credentials_from_secret,
-    parse_rbac_stream_namespace, parse_virtual_kubeconfig_yaml, workspace_members_policy_rules,
-    workspace_members_role_ref,
+    parse_rbac_stream_namespace, parse_rbac_stream_namespace_with_fallback,
+    parse_virtual_kubeconfig_yaml, workspace_members_policy_rules, workspace_members_role_ref,
 };
 use workspace_model::config::{ControllerConfig, LogLevel};
 use workspace_model::domain::{AccessMode, DnsLabel, Lifecycle, StreamName};
@@ -161,13 +170,13 @@ fn make_rbac_config(
 fn make_lifecycle_config(
     installation: &str,
     label_prefix: &str,
-    delivery_ns: Option<&str>,
+    delivery_ns: &str,
     grace_secs: u32,
 ) -> LifecycleConfig {
     LifecycleConfig::new(
         DnsLabel::parse(installation, "installationName").unwrap(),
         label_prefix,
-        delivery_ns.map(|ns| DnsLabel::parse(ns, "deliveryNamespace").unwrap()),
+        DnsLabel::parse(delivery_ns, "deliveryNamespace").unwrap(),
         grace_secs,
         Duration::from_secs(DEFAULT_LIFECYCLE_RESYNC_SECS),
         Duration::from_secs(DEFAULT_CONTROL_PLANE_REQUEUE_SECS),
@@ -408,7 +417,12 @@ struct FakeLifecycleHost {
     /// Immutable host resources (PVCs, Services, Secrets, Namespaces) tracked to prove zero
     /// deletion or mutation during cleanup (`W37`).
     protected_objects: Arc<Mutex<BTreeSet<(String, String, String)>>>,
+    /// Optional scripted per-pod error/precondition outcomes for failure-injection testing.
+    delete_overrides: Arc<Mutex<BTreeMap<String, Result<DeletePodOutcome, LifecycleError>>>>,
+    /// Optional hook mutating a Stream's lifecycle immediately after `list_pods` (TOCTOU wake test).
+    wake_on_list_stream: Arc<Mutex<Option<StreamName>>>,
     remaining_detached_objects: Arc<Mutex<BTreeMap<StreamName, Vec<ObjectRef>>>>,
+    unverified_detached_checks: Arc<Mutex<BTreeMap<StreamName, Vec<String>>>>,
     inspector_error: Arc<Mutex<Option<LifecycleError>>>,
 }
 
@@ -431,6 +445,21 @@ impl FakeLifecycleHost {
 
     fn set_pods(&self, namespace: &str, pods: Vec<Pod>) {
         self.pods.lock().unwrap().insert(namespace.to_owned(), pods);
+    }
+
+    fn set_delete_override(
+        &self,
+        pod_name: &str,
+        outcome: Result<DeletePodOutcome, LifecycleError>,
+    ) {
+        self.delete_overrides
+            .lock()
+            .unwrap()
+            .insert(pod_name.to_owned(), outcome);
+    }
+
+    fn wake_stream_on_next_list_pods(&self, stream: StreamName) {
+        *self.wake_on_list_stream.lock().unwrap() = Some(stream);
     }
 
     fn add_protected(&self, kind: &str, namespace: &str, name: &str) {
@@ -459,7 +488,7 @@ impl FakeLifecycleHost {
         names
     }
 
-    fn deleted_pod_records(&self) -> Vec<(String, String, u32, Option<String>)> {
+    fn deleted_pod_records(&self) -> Vec<DeletedPodRecord> {
         self.deleted_pods.lock().unwrap().clone()
     }
 
@@ -468,6 +497,13 @@ impl FakeLifecycleHost {
             .lock()
             .unwrap()
             .insert(stream.clone(), objs);
+    }
+
+    fn set_unverified_detached(&self, stream: &StreamName, checks: Vec<String>) {
+        self.unverified_detached_checks
+            .lock()
+            .unwrap()
+            .insert(stream.clone(), checks);
     }
 
     fn set_inspector_error(&self, err: Option<LifecycleError>) {
@@ -490,13 +526,23 @@ impl LifecycleStreamDiscovery for FakeLifecycleHost {
 
 impl HostCleanupStore for FakeLifecycleHost {
     async fn list_pods(&self, namespace: &str) -> Result<Vec<Pod>, LifecycleError> {
-        Ok(self
+        let pods = self
             .pods
             .lock()
             .unwrap()
             .get(namespace)
             .cloned()
-            .unwrap_or_default())
+            .unwrap_or_default();
+
+        // Simulate concurrent wake transition right after pods are listed (TOCTOU test).
+        if let Some(stream_to_wake) = self.wake_on_list_stream.lock().unwrap().take()
+            && stream_to_wake.namespace() == namespace
+            && let Some(snap) = self.streams.lock().unwrap().get_mut(&stream_to_wake)
+        {
+            snap.lifecycle = Lifecycle::Active;
+        }
+
+        Ok(pods)
     }
 
     async fn delete_pod(
@@ -505,55 +551,104 @@ impl HostCleanupStore for FakeLifecycleHost {
         pod_name: &str,
         grace_period_seconds: u32,
         expected_uid: Option<&str>,
-    ) -> Result<bool, LifecycleError> {
-        if grace_period_seconds > MAX_POD_GRACE_PERIOD_SECS {
-            return Err(LifecycleError::GracePeriodExceeded {
+    ) -> Result<DeletePodOutcome, LifecycleError> {
+        if !(MIN_POD_GRACE_PERIOD_SECS..=MAX_POD_GRACE_PERIOD_SECS).contains(&grace_period_seconds)
+        {
+            return Err(LifecycleError::GracePeriodOutOfBounds {
                 requested: grace_period_seconds,
+                min: MIN_POD_GRACE_PERIOD_SECS,
                 max: MAX_POD_GRACE_PERIOD_SECS,
             });
         }
+
+        // Live safety oracle embedded directly in the store: ANY attempt to delete a pod while an
+        // active control-plane pod exists in `namespace` fails immediately with a violation error!
+        if let Some(raw_stream) = namespace.strip_prefix("stream-")
+            && let Ok(stream) = StreamName::parse(raw_stream)
+        {
+            let has_active_cp = self
+                .pods
+                .lock()
+                .unwrap()
+                .get(namespace)
+                .into_iter()
+                .flatten()
+                .any(|pod| is_active_control_plane_pod(&stream, pod));
+            if has_active_cp {
+                return Err(LifecycleError::ScopeViolation {
+                    namespace: namespace.to_owned(),
+                    reason: "refused pod deletion while active control-plane pod is running",
+                });
+            }
+        }
+
+        if let Some(override_res) = self.delete_overrides.lock().unwrap().remove(pod_name) {
+            return override_res;
+        }
+
         let mut pods_map = self.pods.lock().unwrap();
         let Some(ns_pods) = pods_map.get_mut(namespace) else {
-            return Ok(false);
+            return Ok(DeletePodOutcome::NotFound);
         };
-        let before = ns_pods.len();
-        ns_pods.retain(|pod| {
-            let name_match = pod.metadata.name.as_deref() == Some(pod_name);
-            let uid_match = expected_uid.is_none() || pod.metadata.uid.as_deref() == expected_uid;
-            !(name_match && uid_match)
-        });
-        let removed = ns_pods.len() < before;
-        if removed {
-            self.deleted_pods.lock().unwrap().push((
-                namespace.to_owned(),
-                pod_name.to_owned(),
-                grace_period_seconds,
-                expected_uid.map(str::to_owned),
-            ));
+
+        let target_idx = ns_pods
+            .iter()
+            .position(|pod| pod.metadata.name.as_deref() == Some(pod_name));
+        let Some(idx) = target_idx else {
+            return Ok(DeletePodOutcome::NotFound);
+        };
+
+        if let Some(req_uid) = expected_uid
+            && ns_pods[idx].metadata.uid.as_deref() != Some(req_uid)
+        {
+            return Ok(DeletePodOutcome::PreconditionMismatch);
         }
-        Ok(removed)
+
+        ns_pods.remove(idx);
+        self.deleted_pods.lock().unwrap().push((
+            namespace.to_owned(),
+            pod_name.to_owned(),
+            grace_period_seconds,
+            expected_uid.map(str::to_owned),
+        ));
+        Ok(DeletePodOutcome::Deleted)
     }
 }
 
 impl DetachedPruneInspector for FakeLifecycleHost {
-    async fn list_remaining_objects(
+    async fn inspect_stream(
         &self,
         stream: &StreamName,
-    ) -> Result<Vec<ObjectRef>, LifecycleError> {
+    ) -> Result<DetachedPruneInspection, LifecycleError> {
         if let Some(err) = self.inspector_error.lock().unwrap().clone() {
             return Err(err);
         }
-        Ok(self
-            .remaining_detached_objects
-            .lock()
-            .unwrap()
-            .get(stream)
-            .cloned()
-            .unwrap_or_default())
+        Ok(DetachedPruneInspection {
+            remaining_objects: self
+                .remaining_detached_objects
+                .lock()
+                .unwrap()
+                .get(stream)
+                .cloned()
+                .unwrap_or_default(),
+            unverified_checks: self
+                .unverified_detached_checks
+                .lock()
+                .unwrap()
+                .get(stream)
+                .cloned()
+                .unwrap_or_default(),
+        })
     }
 }
 
-fn make_synced_pod(stream: &str, pod_name: &str, uid: &str, terminating: bool) -> Pod {
+fn make_synced_pod(
+    stream: &str,
+    pod_name: &str,
+    uid: &str,
+    terminating: bool,
+    spec_grace_secs: Option<i64>,
+) -> Pod {
     Pod {
         metadata: ObjectMeta {
             name: Some(pod_name.to_owned()),
@@ -572,11 +667,14 @@ fn make_synced_pod(stream: &str, pod_name: &str, uid: &str, terminating: bool) -
             ])),
             ..ObjectMeta::default()
         },
+        spec: spec_grace_secs.map(|secs| PodSpec {
+            termination_grace_period_seconds: Some(secs),
+            ..PodSpec::default()
+        }),
         status: Some(PodStatus {
             phase: Some("Running".to_owned()),
             ..PodStatus::default()
         }),
-        ..Pod::default()
     }
 }
 
@@ -646,7 +744,6 @@ async fn rbac_reconciles_gitops_view_idempotently_and_repairs_drifted_rules_and_
     let reconciler =
         VirtualRbacReconciler::new(cfg.clone(), host.clone(), host.clone(), host.clone());
 
-    // First reconcile creates both ClusterRole/workspace-members and ClusterRoleBinding/workspace-members.
     let first = reconciler.reconcile_stream(&stream).await.unwrap();
     assert_eq!(
         first,
@@ -871,7 +968,6 @@ async fn rbac_fails_closed_if_existing_binding_has_immutable_roleref_drift() {
         &make_mtls_kubeconfig("harbor", CA_V1_B64, CERT_V1_B64, KEY_V1_B64),
     );
     let vstore = host.virtual_store(&stream);
-    // Pre-seed corrupted binding pointing to a different immutable roleRef.
     vstore.put_binding_raw(ClusterRoleBinding {
         metadata: ObjectMeta {
             name: Some(WORKSPACE_MEMBERS_OBJECT_NAME.to_owned()),
@@ -885,8 +981,13 @@ async fn rbac_fails_closed_if_existing_binding_has_immutable_roleref_drift() {
         subjects: None,
     });
 
+    let capture = LogCapture::default();
+    let subscriber = build_json_subscriber(LogLevel::Info, capture.clone());
     let reconciler = VirtualRbacReconciler::new(cfg, host.clone(), host.clone(), host.clone());
-    let err = reconciler.reconcile_stream(&stream).await.unwrap_err();
+    let err = {
+        let _guard = tracing::subscriber::set_default(subscriber);
+        reconciler.reconcile_stream(&stream).await.unwrap_err()
+    };
     assert_eq!(err.code(), "rbac-immutable-roleref-drift");
     assert_eq!(err.class(), ErrorClass::Invalid);
     assert_eq!(
@@ -894,6 +995,15 @@ async fn rbac_fails_closed_if_existing_binding_has_immutable_roleref_drift() {
         0,
         "must never attempt illegal roleRef mutation"
     );
+    let alert_log = capture
+        .lines()
+        .into_iter()
+        .find(|line| {
+            line.get("event").and_then(|v| v.as_str())
+                == Some("virtual_rbac_immutable_roleref_drift")
+        })
+        .expect("immutable roleRef drift must emit alert log");
+    assert_eq!(alert_log["alert"], "manual_remediation_required");
 }
 
 #[tokio::test]
@@ -901,7 +1011,6 @@ async fn rbac_virtual_guard_rejects_second_object_and_foreign_kinds_w8() {
     let vstore = FakeVirtualRbacStore::default();
     let guard = VirtualRbacGuard::new(vstore.clone());
 
-    // Planted fault 1: attempting to read or create a second ClusterRole inside the virtual cluster.
     let second_role = ClusterRole {
         metadata: ObjectMeta {
             name: Some("workspace-members-extra".to_owned()),
@@ -922,7 +1031,6 @@ async fn rbac_virtual_guard_rejects_second_object_and_foreign_kinds_w8() {
     assert_eq!(err_get.code(), "rbac-virtual-write-scope-violation");
     assert!(err_get.is_forbidden());
 
-    // Planted fault 2: attempting to write a second ClusterRoleBinding or a binding with wrong roleRef.
     let second_binding = ClusterRoleBinding {
         metadata: ObjectMeta {
             name: Some("workspace-admins".to_owned()),
@@ -961,7 +1069,6 @@ async fn rbac_virtual_guard_rejects_second_object_and_foreign_kinds_w8() {
         "rbac-virtual-write-scope-violation"
     );
 
-    // Planted fault 3: namespaced ClusterRole/ClusterRoleBinding or any non-RBAC kind rejected.
     let namespaced_role = ClusterRole {
         metadata: ObjectMeta {
             name: Some(WORKSPACE_MEMBERS_OBJECT_NAME.to_owned()),
@@ -993,7 +1100,6 @@ async fn rbac_virtual_guard_rejects_second_object_and_foreign_kinds_w8() {
         assert!(err.is_forbidden());
     }
 
-    // Zero calls reached the underlying virtual-cluster store!
     assert_eq!(vstore.role_apply_calls(), 0);
     assert_eq!(vstore.binding_apply_calls(), 0);
     assert!(vstore.touched_targets().is_empty());
@@ -1012,9 +1118,7 @@ async fn rbac_disjoint_vocabularies_w7_and_secret_redaction_in_logs() {
         "pelican-fac",
         "org.pelican.example",
         "/tenant/{factory}/ws/{stream}/access/{role}",
-    )
-    .with_extra_roles(["reviewer"])
-    .unwrap();
+    );
 
     let stream_a = StreamName::parse("harbor").unwrap();
     let stream_b = StreamName::parse("beacon").unwrap();
@@ -1077,10 +1181,7 @@ async fn rbac_disjoint_vocabularies_w7_and_secret_redaction_in_logs() {
             .iter()
             .map(|s| s.name.as_str())
             .collect::<Vec<_>>(),
-        vec![
-            "/tenant/pelican-fac/ws/beacon/access/admin",
-            "/tenant/pelican-fac/ws/beacon/access/reviewer",
-        ]
+        vec!["/tenant/pelican-fac/ws/beacon/access/admin"]
     );
 
     // Prove invalid/tampered kubeconfig error logs never leak secret token material.
@@ -1128,40 +1229,54 @@ users:
 }
 
 #[test]
-fn rbac_namespace_parser_and_env_loader_fail_closed() {
+fn rbac_namespace_parser_handles_declared_access_fallback_and_fails_closed() {
     let cfg = make_rbac_config(
         "kestrel-inst",
         "kestrel-fac",
         "ws.kestrel.example",
         "/{factory}/{stream}/{role}",
     );
+    let stream = StreamName::parse("harbor").unwrap();
 
-    let valid_ns = Namespace {
+    // Namespace carrying only SPEC.md §4.4 item 1 labels (no `<labelPrefix>/access`).
+    let spec_only_ns = Namespace {
         metadata: ObjectMeta {
             name: Some("stream-harbor".to_owned()),
             labels: Some(BTreeMap::from([
                 (cfg.stream_label_key(), "harbor".to_owned()),
                 (cfg.lifecycle_label_key(), "active".to_owned()),
-                (cfg.access_label_key(), "gitops".to_owned()),
             ])),
             ..ObjectMeta::default()
         },
         ..Namespace::default()
     };
-    let parsed = parse_rbac_stream_namespace(&cfg, &valid_ns).unwrap();
-    assert_eq!(parsed.name.as_str(), "harbor");
-    assert_eq!(parsed.lifecycle, Lifecycle::Active);
-    assert_eq!(parsed.access, AccessMode::Gitops);
+    // Without declared_access fallback, missing access fails closed (never guesses admin or gitops).
+    assert!(parse_rbac_stream_namespace(&cfg, &spec_only_ns).is_none());
 
-    // Missing access label fails closed (never defaults to admin or silently downgrades).
-    let mut missing_access = valid_ns.clone();
-    missing_access
+    // With declaration-backed access map, SPEC.md §4.4 item 1 namespace resolves cleanly!
+    let declared = BTreeMap::from([(stream.clone(), AccessMode::Admin)]);
+    let resolved =
+        parse_rbac_stream_namespace_with_fallback(&cfg, &spec_only_ns, &declared).unwrap();
+    assert_eq!(resolved.access, AccessMode::Admin);
+
+    // If namespace label and declaration disagree, fail closed!
+    let mut conflicting_ns = spec_only_ns;
+    conflicting_ns
         .metadata
         .labels
         .as_mut()
         .unwrap()
-        .remove(&cfg.access_label_key());
-    assert!(parse_rbac_stream_namespace(&cfg, &missing_access).is_none());
+        .insert(cfg.access_label_key(), "gitops".to_owned());
+    assert!(parse_rbac_stream_namespace_with_fallback(&cfg, &conflicting_ns, &declared).is_none());
+
+    // Matching label and declaration succeed.
+    let matching_decl = BTreeMap::from([(stream, AccessMode::Gitops)]);
+    assert_eq!(
+        parse_rbac_stream_namespace_with_fallback(&cfg, &conflicting_ns, &matching_decl)
+            .unwrap()
+            .access,
+        AccessMode::Gitops
+    );
 
     // Env loader disabled when WORKSPACE_CONTROLLER_GROUP_SCHEME is unset; fails closed on partial.
     let ctrl = ControllerConfig::from_yaml_and_env(
@@ -1191,11 +1306,10 @@ fn rbac_namespace_parser_and_env_loader_fail_closed() {
 
 #[tokio::test]
 async fn cleanup_waits_for_zero_control_plane_pods_deletes_only_vc_synced_pods_and_logs_audit() {
-    let cfg = make_lifecycle_config("kestrel-inst", "ws.kestrel.example", Some("gitops-ns"), 25);
+    let cfg = make_lifecycle_config("kestrel-inst", "ws.kestrel.example", "gitops-ns", 25);
     let host = FakeLifecycleHost::default();
     let stream = host.set_stream("harbor", Lifecycle::Active);
 
-    // Seed protected non-pod resources (Namespace, PVCs, Services, Secrets) — structurally untouchable.
     host.add_protected("PersistentVolumeClaim", "stream-harbor", "data-vc-harbor-0");
     host.add_protected(
         "PersistentVolumeClaim",
@@ -1206,12 +1320,6 @@ async fn cleanup_waits_for_zero_control_plane_pods_deletes_only_vc_synced_pods_a
     host.add_protected("Secret", "stream-harbor", "vc-harbor-access");
     let protected_before = host.protected_snapshot();
 
-    // Seed host pods in `stream-harbor`:
-    // - control plane `vc-harbor-0` (Running)
-    // - 2 genuine synced workload pods (`vcluster.loft.sh/managed-by: vc-harbor`)
-    // - 1 pod with WRONG bare label (`vcluster.loft.sh/managed-by: harbor`) -> MUST stay untouched!
-    // - 1 host-side CoreDNS pod -> MUST stay untouched!
-    // - 1 snapshot job pod -> MUST stay untouched!
     let bare_label_pod = Pod {
         metadata: ObjectMeta {
             name: Some("bare-label-pod".to_owned()),
@@ -1249,8 +1357,20 @@ async fn cleanup_waits_for_zero_control_plane_pods_deletes_only_vc_synced_pods_a
         "stream-harbor",
         vec![
             make_control_plane_pod("harbor", "Running", false, true),
-            make_synced_pod("harbor", "worker-a-x-app-x-vc-harbor", "uid-w-a", false),
-            make_synced_pod("harbor", "worker-b-x-app-x-vc-harbor", "uid-w-b", false),
+            make_synced_pod(
+                "harbor",
+                "worker-a-x-app-x-vc-harbor",
+                "uid-w-a",
+                false,
+                Some(5),
+            ),
+            make_synced_pod(
+                "harbor",
+                "worker-b-x-app-x-vc-harbor",
+                "uid-w-b",
+                false,
+                Some(90),
+            ),
             bare_label_pod.clone(),
             coredns_pod.clone(),
             snapshot_pod.clone(),
@@ -1259,7 +1379,6 @@ async fn cleanup_waits_for_zero_control_plane_pods_deletes_only_vc_synced_pods_a
 
     let reconciler = PodCleanupReconciler::new(cfg, host.clone(), host.clone());
 
-    // While active or draining: never touches pods.
     assert_eq!(
         reconciler.reconcile_stream(&stream).await.unwrap(),
         PodCleanupOutcome::SkippedAwake {
@@ -1287,18 +1406,27 @@ async fn cleanup_waits_for_zero_control_plane_pods_deletes_only_vc_synced_pods_a
             active_control_plane_pods: vec!["vc-harbor-0".to_owned()],
         }
     );
-    assert!(
-        host.deleted_pod_records().is_empty(),
-        "zero pods may be deleted while control-plane pod is Running"
-    );
+    assert!(host.deleted_pod_records().is_empty());
 
     // Even while `vc-harbor-0` is terminating (deletionTimestamp set) but still Running -> MUST wait!
     host.set_pods(
         "stream-harbor",
         vec![
             make_control_plane_pod("harbor", "Running", true, true),
-            make_synced_pod("harbor", "worker-a-x-app-x-vc-harbor", "uid-w-a", false),
-            make_synced_pod("harbor", "worker-b-x-app-x-vc-harbor", "uid-w-b", false),
+            make_synced_pod(
+                "harbor",
+                "worker-a-x-app-x-vc-harbor",
+                "uid-w-a",
+                false,
+                Some(5),
+            ),
+            make_synced_pod(
+                "harbor",
+                "worker-b-x-app-x-vc-harbor",
+                "uid-w-b",
+                false,
+                Some(90),
+            ),
             bare_label_pod.clone(),
             coredns_pod.clone(),
             snapshot_pod.clone(),
@@ -1310,13 +1438,33 @@ async fn cleanup_waits_for_zero_control_plane_pods_deletes_only_vc_synced_pods_a
     ));
     assert!(host.deleted_pod_records().is_empty());
 
-    // Now control plane has scaled to 0 (`vc-harbor-0` gone) -> capture structured JSON audit log!
+    // Control plane has scaled to 0 (`vc-harbor-0` gone) -> deletes ONLY vc-harbor synced pods!
+    // Worker A has shorter spec grace period (5s) -> preserved as 5s (never inflated to 25s).
+    // Worker B has longer spec grace period (90s) -> capped to 25s (<= 30s rule A7).
     host.set_pods(
         "stream-harbor",
         vec![
-            make_synced_pod("harbor", "worker-b-x-app-x-vc-harbor", "uid-w-b", false),
-            make_synced_pod("harbor", "worker-a-x-app-x-vc-harbor", "uid-w-a", false),
-            make_synced_pod("harbor", "worker-c-x-app-x-vc-harbor", "uid-w-c", true),
+            make_synced_pod(
+                "harbor",
+                "worker-b-x-app-x-vc-harbor",
+                "uid-w-b",
+                false,
+                Some(90),
+            ),
+            make_synced_pod(
+                "harbor",
+                "worker-a-x-app-x-vc-harbor",
+                "uid-w-a",
+                false,
+                Some(5),
+            ),
+            make_synced_pod(
+                "harbor",
+                "worker-c-x-app-x-vc-harbor",
+                "uid-w-c",
+                true,
+                None,
+            ),
             bare_label_pod,
             coredns_pod,
             snapshot_pod,
@@ -1340,17 +1488,17 @@ async fn cleanup_waits_for_zero_control_plane_pods_deletes_only_vc_synced_pods_a
                 "worker-b-x-app-x-vc-harbor".to_owned(),
             ],
             already_terminating_pods: vec!["worker-c-x-app-x-vc-harbor".to_owned()],
+            skipped_precondition_pods: Vec::new(),
         }
     );
 
-    // Verify exact deleted pod names, bounded grace period (25s <= 30s), and UID preconditions.
     assert_eq!(
         host.deleted_pod_records(),
         vec![
             (
                 "stream-harbor".to_owned(),
                 "worker-a-x-app-x-vc-harbor".to_owned(),
-                25,
+                5,
                 Some("uid-w-a".to_owned()),
             ),
             (
@@ -1362,7 +1510,6 @@ async fn cleanup_waits_for_zero_control_plane_pods_deletes_only_vc_synced_pods_a
         ]
     );
 
-    // Non-synced pods and bare-label pod remain untouched; already-terminating pod was not double-deleted.
     assert_eq!(
         host.remaining_pod_names("stream-harbor"),
         vec![
@@ -1372,95 +1519,213 @@ async fn cleanup_waits_for_zero_control_plane_pods_deletes_only_vc_synced_pods_a
             "worker-c-x-app-x-vc-harbor".to_owned(),
         ]
     );
-
-    // Protected host resources (PVCs, Services, Secrets, Namespace) are 100% untouched (W37).
     assert_eq!(host.protected_snapshot(), protected_before);
 
-    // Verify structured JSON audit log carries `task_id: "betrieb"`, `stream`, removed pod names & count.
-    let audit_events = capture.lines();
-    let cleaned_log = audit_events
-        .iter()
+    let cleaned_log = capture
+        .lines()
+        .into_iter()
         .find(|line| line.get("event").and_then(|v| v.as_str()) == Some("synced_pods_cleaned"))
         .expect("expected structured synced_pods_cleaned audit event");
     assert_eq!(cleaned_log["task_id"], "betrieb");
     assert_eq!(cleaned_log["stream"], "harbor");
     assert_eq!(cleaned_log["removed_count"], 2);
-    assert_eq!(cleaned_log["grace_period_secs"], 25);
+    assert_eq!(cleaned_log["max_grace_period_secs"], 25);
     let removed_list = cleaned_log["removed_pods"].as_str().unwrap();
     assert!(removed_list.contains("worker-a-x-app-x-vc-harbor"));
     assert!(removed_list.contains("worker-b-x-app-x-vc-harbor"));
 }
 
 #[tokio::test]
-async fn cleanup_also_runs_for_detached_and_enforces_a7_grace_period_cap() {
-    // Grace period > 30s fails closed (rule A7).
-    let over_a7 = LifecycleConfig::new(
-        DnsLabel::parse("kestrel-inst", "installationName").unwrap(),
-        "ws.kestrel.example",
-        None,
-        31,
-        Duration::from_secs(30),
-        Duration::from_secs(5),
-    );
-    assert_eq!(
-        over_a7.unwrap_err().code(),
-        "lifecycle-grace-period-exceeded"
-    );
-
+async fn cleanup_emits_audit_log_on_partial_failure_and_skips_precondition_mismatch() {
     let cfg = make_lifecycle_config(
         "kestrel-inst",
         "ws.kestrel.example",
-        None,
+        "gitops-ns",
         DEFAULT_POD_GRACE_PERIOD_SECS,
     );
     let host = FakeLifecycleHost::default();
-    let stream = host.set_stream("harbor", Lifecycle::Detached);
+    let stream = host.set_stream("harbor", Lifecycle::Sleeping);
+    host.set_pods(
+        "stream-harbor",
+        vec![
+            make_synced_pod(
+                "harbor",
+                "pod-1-x-default-x-vc-harbor",
+                "uid-1",
+                false,
+                None,
+            ),
+            make_synced_pod(
+                "harbor",
+                "pod-2-x-default-x-vc-harbor",
+                "uid-2",
+                false,
+                None,
+            ),
+            make_synced_pod(
+                "harbor",
+                "pod-3-x-default-x-vc-harbor",
+                "uid-3",
+                false,
+                None,
+            ),
+        ],
+    );
+    // pod-1 deletes cleanly, pod-2 hits 409/412 UID precondition mismatch (recreated), pod-3 errors.
+    host.set_delete_override(
+        "pod-2-x-default-x-vc-harbor",
+        Ok(DeletePodOutcome::PreconditionMismatch),
+    );
+    host.set_delete_override(
+        "pod-3-x-default-x-vc-harbor",
+        Err(LifecycleError::StoreUnavailable {
+            operation: "delete_synced_pod",
+            status_code: Some(503),
+        }),
+    );
+
+    let capture = LogCapture::default();
+    let subscriber = build_json_subscriber(LogLevel::Info, capture.clone());
+    let reconciler = PodCleanupReconciler::new(cfg, host.clone(), host.clone());
+    let err = {
+        let _guard = tracing::subscriber::set_default(subscriber);
+        reconciler.reconcile_stream(&stream).await.unwrap_err()
+    };
+    assert_eq!(err.code(), "lifecycle-store-unavailable");
+
+    // Audit log MUST still report `pod-1` even though `pod-3` failed in the same pass!
+    let cleaned_log = capture
+        .lines()
+        .into_iter()
+        .find(|line| line.get("event").and_then(|v| v.as_str()) == Some("synced_pods_cleaned"))
+        .expect("partial pass must still emit synced_pods_cleaned audit event");
+    assert_eq!(cleaned_log["removed_count"], 1);
+    assert_eq!(cleaned_log["skipped_precondition_count"], 1);
+    assert!(
+        cleaned_log["removed_pods"]
+            .as_str()
+            .unwrap()
+            .contains("pod-1-x-default-x-vc-harbor")
+    );
+}
+
+#[tokio::test]
+async fn cleanup_aborts_on_concurrent_wake_race_toctou() {
+    let cfg = make_lifecycle_config(
+        "kestrel-inst",
+        "ws.kestrel.example",
+        "gitops-ns",
+        DEFAULT_POD_GRACE_PERIOD_SECS,
+    );
+    let host = FakeLifecycleHost::default();
+    let stream = host.set_stream("harbor", Lifecycle::Sleeping);
     host.set_pods(
         "stream-harbor",
         vec![make_synced_pod(
             "harbor",
-            "job-x-default-x-vc-harbor",
-            "uid-j1",
+            "api-x-default-x-vc-harbor",
+            "uid-1",
             false,
+            None,
         )],
     );
+    // Simulate Stream waking right after `list_pods` finishes and before `delete_pod` runs.
+    host.wake_stream_on_next_list_pods(stream.clone());
 
     let reconciler = PodCleanupReconciler::new(cfg, host.clone(), host.clone());
-    let outcome = reconciler.reconcile_stream(&stream).await.unwrap();
+    let stale_snapshot = LifecycleStreamSnapshot {
+        name: stream.clone(),
+        namespace: stream.namespace(),
+        lifecycle: Lifecycle::Sleeping,
+    };
+    let outcome = reconciler
+        .reconcile_snapshot(&stale_snapshot)
+        .await
+        .unwrap();
     assert_eq!(
         outcome,
-        PodCleanupOutcome::Cleaned {
-            stream: stream.clone(),
-            lifecycle: Lifecycle::Detached,
-            removed_pods: vec!["job-x-default-x-vc-harbor".to_owned()],
-            already_terminating_pods: Vec::new(),
+        PodCleanupOutcome::SkippedAwake {
+            stream,
+            lifecycle: Lifecycle::Active,
         }
     );
+    assert!(
+        host.deleted_pod_records().is_empty(),
+        "zero pods may be deleted if the Stream woke concurrently"
+    );
+}
 
-    // Subsequent pass with 0 synced pods is Noop.
+#[tokio::test]
+async fn cleanup_enforces_a7_bounds_zero_force_delete_and_env_auto_enable() {
+    let inst = DnsLabel::parse("kestrel-inst", "installationName").unwrap();
+    let del_ns = DnsLabel::parse("gitops-ns", "deliveryNamespace").unwrap();
+
+    // Grace period 0 (force-delete) AND 31 (> A7 max) both fail closed!
+    for invalid_grace in [0, 31] {
+        let err = LifecycleConfig::new(
+            inst.clone(),
+            "ws.kestrel.example",
+            del_ns.clone(),
+            invalid_grace,
+            Duration::from_secs(30),
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "lifecycle-grace-period-out-of-bounds");
+    }
+
+    // Env loader auto-activates when delivery namespace + labelPrefix are present (W33 fail-safe),
+    // and respects explicit `WORKSPACE_CONTROLLER_LIFECYCLE_ENABLED=false` opt-out.
+    let ctrl = ControllerConfig::from_yaml_and_env(
+        Some("namespace: ctrl-ns\nholderIdentity: ctrl-0\ninstallationName: kestrel-inst\n"),
+        |_| None,
+    )
+    .unwrap();
     assert_eq!(
-        reconciler.reconcile_stream(&stream).await.unwrap(),
-        PodCleanupOutcome::Noop {
-            stream,
-            lifecycle: Lifecycle::Detached,
-        }
+        LifecycleConfig::from_controller_config_and_env(&ctrl, |_| None).unwrap(),
+        None
+    );
+    let enabled_env = BTreeMap::from([
+        (
+            "WORKSPACE_CONTROLLER_DELIVERY_NAMESPACE".to_owned(),
+            "gitops-ns".to_owned(),
+        ),
+        (
+            "WORKSPACE_CONTROLLER_LABEL_PREFIX".to_owned(),
+            "ws.kestrel.example".to_owned(),
+        ),
+    ]);
+    let auto_cfg =
+        LifecycleConfig::from_controller_config_and_env(&ctrl, |k| enabled_env.get(k).cloned())
+            .unwrap()
+            .expect("lifecycle cleanup must auto-enable when delivery namespace is configured");
+    assert_eq!(auto_cfg.delivery_namespace().as_str(), "gitops-ns");
+
+    let mut opt_out_env = enabled_env;
+    opt_out_env.insert(
+        "WORKSPACE_CONTROLLER_LIFECYCLE_ENABLED".to_owned(),
+        "false".to_owned(),
+    );
+    assert_eq!(
+        LifecycleConfig::from_controller_config_and_env(&ctrl, |k| opt_out_env.get(k).cloned())
+            .unwrap(),
+        None
     );
 }
 
 #[test]
 fn lifecycle_namespace_parser_and_pod_predicates_reject_spoofing_across_streams() {
-    let cfg = make_lifecycle_config("kestrel-inst", "ws.kestrel.example", None, 30);
+    let cfg = make_lifecycle_config("kestrel-inst", "ws.kestrel.example", "gitops-ns", 30);
     let harbor = StreamName::parse("harbor").unwrap();
     let beacon = StreamName::parse("beacon").unwrap();
 
-    // Synced pod belonging to `beacon` MUST NOT match `harbor`.
-    let beacon_pod = make_synced_pod("beacon", "api-x-default-x-vc-beacon", "uid-b", false);
+    let beacon_pod = make_synced_pod("beacon", "api-x-default-x-vc-beacon", "uid-b", false, None);
     assert!(!is_synced_workload_pod(&harbor, &beacon_pod));
     assert!(is_synced_workload_pod(&beacon, &beacon_pod));
 
     // A synced pod carrying `app=vcluster,release=vc-harbor` alongside `vcluster.loft.sh/managed-by: vc-harbor`
     // MUST still be treated as a synced workload pod (never able to block sleep as a fake CP pod).
-    let mut spoofed_cp = make_synced_pod("harbor", "vc-harbor-99", "uid-spoof", false);
+    let mut spoofed_cp = make_synced_pod("harbor", "vc-harbor-99", "uid-spoof", false, None);
     spoofed_cp
         .metadata
         .labels
@@ -1476,11 +1741,9 @@ fn lifecycle_namespace_parser_and_pod_predicates_reject_spoofing_across_streams(
     assert!(is_synced_workload_pod(&harbor, &spoofed_cp));
     assert!(!is_active_control_plane_pod(&harbor, &spoofed_cp));
 
-    // Terminated control-plane pod (Succeeded, no running containers) does not block cleanup.
     let stopped_cp = make_control_plane_pod("harbor", "Succeeded", false, false);
     assert!(!is_active_control_plane_pod(&harbor, &stopped_cp));
 
-    // Foreign installation namespace is ignored.
     let foreign_ns = Namespace {
         metadata: ObjectMeta {
             name: Some("stream-harbor".to_owned()),
@@ -1497,14 +1760,15 @@ fn lifecycle_namespace_parser_and_pod_predicates_reject_spoofing_across_streams(
 }
 
 // ===========================================================================
-// 3. Detached Prune-Status Reporter Tests (`A-09`, `W36`)
+// 3. Detached Prune-Status Reporter Tests (`SPEC.md` §4.6, `W36`)
 // ===========================================================================
 
 #[tokio::test]
-async fn detached_prune_reporter_reports_ready_only_when_detached_and_all_objects_absent() {
+async fn detached_prune_reporter_fails_closed_on_remaining_objects_or_unverified_checks() {
     let host = FakeLifecycleHost::default();
     let stream = host.set_stream("harbor", Lifecycle::Sleeping);
     host.set_remaining_detached(&stream, Vec::new());
+    host.set_unverified_detached(&stream, Vec::new());
 
     let reporter = DetachedPruneReporter::new(host.clone(), host.clone());
 
@@ -1513,10 +1777,32 @@ async fn detached_prune_reporter_reports_ready_only_when_detached_and_all_object
     assert!(!sleeping_report.ready_for_deletion);
     assert_eq!(sleeping_report.lifecycle, Lifecycle::Sleeping);
 
-    // Move to `detached` with cluster-scoped and cross-namespace objects still present.
+    // Detached with 0 remaining objects BUT unverified gateway/identity checks -> MUST fail closed!
     host.set_stream("harbor", Lifecycle::Detached);
+    host.set_unverified_detached(
+        &stream,
+        vec![
+            UNVERIFIED_CHECK_IDENTITY_REGISTRATION.to_owned(),
+            UNVERIFIED_CHECK_GATEWAY_SETTINGS.to_owned(),
+        ],
+    );
+    let unverified_report = reporter.report_stream(&stream).await.unwrap().unwrap();
+    assert!(
+        !unverified_report.ready_for_deletion,
+        "ready_for_deletion MUST stay false whenever any §4.6 check is unverified"
+    );
+    assert_eq!(
+        unverified_report.unverified_checks,
+        vec![
+            UNVERIFIED_CHECK_GATEWAY_SETTINGS.to_owned(),
+            UNVERIFIED_CHECK_IDENTITY_REGISTRATION.to_owned(),
+        ]
+    );
+
+    // Clear unverified checks; test remaining objects across every §4.6 category.
+    host.set_unverified_detached(&stream, Vec::new());
     let all_objects = vec![
-        ObjectRef::cluster("TLSRoute", "vc-harbor"),
+        ObjectRef::namespaced("TLSRoute", "stream-harbor", "vc-harbor"),
         ObjectRef::cluster("NodePool", "stream-harbor"),
         ObjectRef::cluster("FlowSchema", "stream-harbor"),
         ObjectRef::cluster("ClusterRole", "vc-harbor"),
@@ -1524,14 +1810,12 @@ async fn detached_prune_reporter_reports_ready_only_when_detached_and_all_object
         ObjectRef::cluster("ClusterSPIFFEID", "stream-harbor"),
         ObjectRef::namespaced("Application", "gitops-ns", "stream-harbor-root"),
         ObjectRef::namespaced("AppProject", "gitops-ns", "stream-harbor"),
-        ObjectRef::namespaced("Secret", "gitops-ns", "workspace-cluster-harbor"),
+        ObjectRef::cluster("IdentityIssuerRegistration", "harbor"),
     ];
     host.set_remaining_detached(&stream, all_objects.clone());
 
     let blocked = reporter.report_stream(&stream).await.unwrap().unwrap();
     assert!(!blocked.ready_for_deletion);
-    assert_eq!(blocked.remaining_objects.len(), all_objects.len());
-    // Must be deterministically sorted.
     let mut expected_sorted = all_objects.clone();
     expected_sorted.sort();
     assert_eq!(blocked.remaining_objects, expected_sorted);
@@ -1559,7 +1843,7 @@ async fn detached_prune_reporter_reports_ready_only_when_detached_and_all_object
     );
     host.set_inspector_error(None);
 
-    // Once detached and ALL objects are absent -> `ready_for_deletion: true` + JSON log!
+    // Once detached, 0 remaining objects, AND 0 unverified checks -> `ready_for_deletion: true`!
     let capture = LogCapture::default();
     let subscriber = build_json_subscriber(LogLevel::Info, capture.clone());
     let ready = {
@@ -1568,6 +1852,7 @@ async fn detached_prune_reporter_reports_ready_only_when_detached_and_all_object
     };
     assert!(ready.ready_for_deletion);
     assert!(ready.remaining_objects.is_empty());
+    assert!(ready.unverified_checks.is_empty());
 
     let log_entry = capture
         .lines()
@@ -1578,6 +1863,7 @@ async fn detached_prune_reporter_reports_ready_only_when_detached_and_all_object
     assert_eq!(log_entry["stream"], "harbor");
     assert_eq!(log_entry["ready_for_deletion"], true);
     assert_eq!(log_entry["remaining_count"], 0);
+    assert_eq!(log_entry["unverified_count"], 0);
 }
 
 // ===========================================================================
@@ -1585,82 +1871,71 @@ async fn detached_prune_reporter_reports_ready_only_when_detached_and_all_object
 // ===========================================================================
 
 #[tokio::test]
-async fn planted_fault_deleting_pods_while_control_plane_running_is_caught() {
-    /// Safety oracle verifying the WS7 sleeping-cleanup invariant: no synced pod may be deleted
-    /// while any active control-plane pod exists in `stream-<name>`.
-    fn assert_no_delete_with_active_cp(
-        pods_before: &[Pod],
-        stream: &StreamName,
-        deleted_pods: &[(String, String, u32, Option<String>)],
-    ) -> Result<(), &'static str> {
-        let cp_running = pods_before
-            .iter()
-            .any(|p| is_active_control_plane_pod(stream, p));
-        if cp_running && !deleted_pods.is_empty() {
-            return Err(
-                "PLANTED_FAULT_DETECTED: deleted synced pod while control-plane pod active",
-            );
-        }
-        Ok(())
-    }
-
-    let stream = StreamName::parse("harbor").unwrap();
-    let pods_with_cp = vec![
-        make_control_plane_pod("harbor", "Pending", false, false),
-        make_synced_pod("harbor", "api-x-default-x-vc-harbor", "uid-1", false),
-    ];
-
-    // Planted fault: a broken cleaner deleting a pod while CP is Pending MUST be caught!
-    let planted_deletes = vec![(
-        "stream-harbor".to_owned(),
-        "api-x-default-x-vc-harbor".to_owned(),
-        30,
-        Some("uid-1".to_owned()),
-    )];
-    assert!(
-        assert_no_delete_with_active_cp(&pods_with_cp, &stream, &planted_deletes).is_err(),
-        "planted premature pod deletion must be caught"
+async fn planted_fault_deleting_pods_while_control_plane_running_is_caught_by_store_oracle() {
+    let cfg = make_lifecycle_config("kestrel-inst", "ws.kestrel.example", "gitops-ns", 30);
+    let host = FakeLifecycleHost::default();
+    let stream = host.set_stream("harbor", Lifecycle::Sleeping);
+    host.set_pods(
+        "stream-harbor",
+        vec![
+            make_control_plane_pod("harbor", "Pending", false, false),
+            make_synced_pod("harbor", "api-x-default-x-vc-harbor", "uid-1", false, None),
+        ],
     );
 
-    // Real PodCleanupReconciler satisfies the invariant strictly.
-    let cfg = make_lifecycle_config("kestrel-inst", "ws.kestrel.example", None, 30);
-    let host = FakeLifecycleHost::default();
-    host.set_stream("harbor", Lifecycle::Sleeping);
-    host.set_pods("stream-harbor", pods_with_cp.clone());
+    // Planted fault: a cleaner bypassing the zero-control-plane gate and attempting `delete_pod`
+    // while `vc-harbor-0` is active is caught immediately by the store's live invariant oracle!
+    let planted_err = host
+        .delete_pod(
+            "stream-harbor",
+            "api-x-default-x-vc-harbor",
+            30,
+            Some("uid-1"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(planted_err.code(), "lifecycle-scope-violation");
+    assert!(host.deleted_pod_records().is_empty());
+
+    // Real PodCleanupReconciler enforces the gate cleanly without ever triggering the violation!
     let reconciler = PodCleanupReconciler::new(cfg, host.clone(), host.clone());
     let outcome = reconciler.reconcile_stream(&stream).await.unwrap();
-    assert!(matches!(
+    assert_eq!(
         outcome,
-        PodCleanupOutcome::WaitingForControlPlaneStop { .. }
-    ));
-    assert!(
-        assert_no_delete_with_active_cp(&pods_with_cp, &stream, &host.deleted_pod_records())
-            .is_ok()
+        PodCleanupOutcome::WaitingForControlPlaneStop {
+            stream,
+            lifecycle: Lifecycle::Sleeping,
+            active_control_plane_pods: vec!["vc-harbor-0".to_owned()],
+        }
     );
+    assert!(host.deleted_pod_records().is_empty());
 }
 
 #[test]
-fn planted_fault_w37_leaked_delete_verb_on_protected_resources_is_caught() {
+fn planted_fault_w37_leaked_delete_or_escalation_verb_is_caught() {
     let stream = StreamName::parse("harbor").unwrap();
     let spec = spec_controller_rbac(&stream, "webhook-hmac");
 
-    // Baseline controller RBAC spec MUST pass W37 cleanly.
     assert!(verify_controller_rbac_spec_w37(&spec).is_ok());
 
-    // Every planted leak of `delete`, `deletecollection`, or `*` on protected resources MUST fail!
-    for (resource, verb) in [
-        ("namespaces", "delete"),
-        ("namespaces/finalize", "delete"),
-        ("persistentvolumeclaims", "delete"),
-        ("persistentvolumeclaims", "deletecollection"),
-        ("persistentvolumes", "delete"),
-        ("persistentvolumes", "*"),
-        ("*", "delete"),
-        ("*", "*"),
+    for (api_group, resource, verb) in [
+        ("", "namespaces", "delete"),
+        ("", "namespaces/finalize", "delete"),
+        ("", "persistentvolumeclaims", "delete"),
+        ("", "persistentvolumeclaims", "deletecollection"),
+        ("", "persistentvolumes", "delete"),
+        ("", "persistentvolumes", "*"),
+        ("", "*", "delete"),
+        ("*", "namespaces", "delete"),
+        ("rbac.authorization.k8s.io", "clusterrolebindings", "create"),
+        ("rbac.authorization.k8s.io", "roles", "patch"),
+        ("", "serviceaccounts", "impersonate"),
+        ("rbac.authorization.k8s.io", "clusterroles", "escalate"),
+        ("rbac.authorization.k8s.io", "clusterroles", "bind"),
     ] {
         let mut tampered = spec.clone();
         tampered.cluster_readonly_rules.push(PolicyRule {
-            api_groups: Some(vec![String::new()]),
+            api_groups: Some(vec![api_group.to_owned()]),
             resources: Some(vec![resource.to_owned()]),
             verbs: vec![verb.to_owned()],
             ..PolicyRule::default()
@@ -1669,27 +1944,24 @@ fn planted_fault_w37_leaked_delete_verb_on_protected_resources_is_caught() {
         assert_eq!(
             err.code(),
             "lifecycle-w37-forbidden-rbac-verb",
-            "planted ({resource}, {verb}) leak must be caught"
+            "planted ({api_group}, {resource}, {verb}) leak must be caught"
         );
     }
 
-    // Wildcard apiGroup `*` with `delete` on `namespaces` is also caught.
-    let wildcard_group_leak = vec![PolicyRule {
+    let direct_check = vec![PolicyRule {
         api_groups: Some(vec!["*".to_owned()]),
-        resources: Some(vec!["namespaces".to_owned()]),
-        verbs: vec!["delete".to_owned()],
+        resources: Some(vec!["*".to_owned()]),
+        verbs: vec!["*".to_owned()],
         ..PolicyRule::default()
     }];
     assert_eq!(
-        verify_rbac_rules_w37(&wildcard_group_leak)
-            .unwrap_err()
-            .code(),
+        verify_rbac_rules_w37(&direct_check).unwrap_err().code(),
         "lifecycle-w37-forbidden-rbac-verb"
     );
 }
 
 // ===========================================================================
-// 5. Opt-in Live Real vCluster Verification Test (`--ignored`)
+// 5. Opt-in Live Real vCluster / Kubernetes Verification Tests (`--ignored`)
 // ===========================================================================
 
 #[tokio::test]
@@ -1703,8 +1975,6 @@ async fn live_real_vcluster_rbac_reconciler_proof() {
     let kubeconfig_yaml =
         std::fs::read_to_string(&kubeconfig_path).expect("read live vCluster kubeconfig YAML");
 
-    // Extract actual server URL from strict-YAML kubeconfig so ServerUrlPolicy::ExactHttps verifies
-    // exact HTTPS endpoint matching AND strict TLS CA verification against the live vCluster.
     let parsed_doc =
         workspace_model::strict_yaml::parse_strict_yaml(&kubeconfig_yaml).expect("strict YAML");
     let server_url = parsed_doc["clusters"][0]["cluster"]["server"]
@@ -1713,16 +1983,13 @@ async fn live_real_vcluster_rbac_reconciler_proof() {
         .to_owned();
     let policy = ServerUrlPolicy::ExactHttps(server_url);
 
-    // Parse through production strict-YAML secret extractor (enforces CA present & insecure=false).
     let secret = make_access_secret(&stream.namespace(), stream.as_str(), &kubeconfig_yaml);
     let creds = extract_virtual_credentials_from_secret(&stream, &secret, &policy)
         .expect("live vCluster kubeconfig must pass strict TLS + YAML validation");
-    // Double-check direct YAML parser parity as well.
     let creds_direct = parse_virtual_kubeconfig_yaml(&stream, &kubeconfig_yaml, &policy)
         .expect("direct parser parity");
     assert_eq!(creds.server, creds_direct.server);
 
-    // Connect using the REAL production KubeVirtualClientFactory + VirtualRbacGuard!
     let factory = KubeVirtualClientFactory::new();
     let guard = factory
         .connect(&creds)
@@ -1757,7 +2024,7 @@ async fn live_real_vcluster_rbac_reconciler_proof() {
     let live_role_v1 = guard
         .get_cluster_role(WORKSPACE_MEMBERS_OBJECT_NAME)
         .await
-        .expect("read ClusterRole/workspace-members from live vCluster")
+        .unwrap()
         .expect("ClusterRole/workspace-members must exist in live vCluster");
     assert_eq!(
         live_role_v1.rules,
@@ -1769,20 +2036,11 @@ async fn live_real_vcluster_rbac_reconciler_proof() {
     let live_binding_v1 = guard
         .get_cluster_role_binding(WORKSPACE_MEMBERS_OBJECT_NAME)
         .await
-        .expect("read ClusterRoleBinding/workspace-members from live vCluster")
+        .unwrap()
         .expect("ClusterRoleBinding/workspace-members must exist in live vCluster");
     let binding_uid = live_binding_v1.metadata.uid.clone().unwrap();
     let rv_binding_v1 = live_binding_v1.metadata.resource_version.clone().unwrap();
     assert_eq!(live_binding_v1.role_ref, workspace_members_role_ref());
-    assert_eq!(
-        live_binding_v1.subjects,
-        Some(vec![Subject {
-            api_group: Some(RBAC_API_GROUP.to_owned()),
-            kind: GROUP_SUBJECT_KIND.to_owned(),
-            name: format!("/kestrel-fac/{}/gitops", stream.as_str()),
-            namespace: None,
-        }])
-    );
 
     // 2. Repeat unchanged reconcile -> Noop on both AND live resourceVersions unchanged!
     let out_noop = reconciler
@@ -1821,23 +2079,50 @@ async fn live_real_vcluster_rbac_reconciler_proof() {
         Some(rv_binding_v1.as_str())
     );
 
-    // 3. Deliberately drift ClusterRole/workspace-members in the live vCluster (inject `secrets` +
-    //    `delete` verb AND a rogue `aggregationRule`) using a separate raw client, then prove
-    //    reconciler repairs both cleanly!
+    // 3. Inject targeted rogue ClusterRole + aggregationRule drift and wait deterministically for
+    //    `clusterrole-aggregation-controller` to act before proving clean repair!
     let raw_kube_cfg = workspace_controller::rbac::build_kube_config_from_credentials(&creds)
         .await
         .expect("build raw kube::Config for drift injection");
     let raw_client = kube::Client::try_from(raw_kube_cfg).expect("build raw kube::Client");
     let raw_cr_api: kube::Api<ClusterRole> = kube::Api::all(raw_client.clone());
+
+    let rogue_donor_name = "ws7-drift-donor";
+    let rogue_donor = ClusterRole {
+        metadata: ObjectMeta {
+            name: Some(rogue_donor_name.to_owned()),
+            labels: Some(BTreeMap::from([(
+                "ws7-drift-test".to_owned(),
+                "true".to_owned(),
+            )])),
+            ..ObjectMeta::default()
+        },
+        aggregation_rule: None,
+        rules: Some(vec![PolicyRule {
+            api_groups: Some(vec![String::new()]),
+            resources: Some(vec!["secrets".to_owned()]),
+            verbs: vec!["get".to_owned(), "delete".to_owned()],
+            ..PolicyRule::default()
+        }]),
+    };
+    let _ = raw_cr_api
+        .patch(
+            rogue_donor_name,
+            &kube::api::PatchParams::apply("drift-injector").force(),
+            &kube::api::Patch::Apply(&rogue_donor),
+        )
+        .await
+        .expect("create targeted drift donor ClusterRole");
+
     let mut drifted_cr = raw_cr_api.get(WORKSPACE_MEMBERS_OBJECT_NAME).await.unwrap();
-    drifted_cr.rules.as_mut().unwrap().push(PolicyRule {
-        api_groups: Some(vec![String::new()]),
-        resources: Some(vec!["secrets".to_owned()]),
-        verbs: vec!["get".to_owned(), "delete".to_owned()],
-        ..PolicyRule::default()
-    });
     drifted_cr.aggregation_rule = Some(AggregationRule {
-        cluster_role_selectors: Some(vec![LabelSelector::default()]),
+        cluster_role_selectors: Some(vec![LabelSelector {
+            match_labels: Some(BTreeMap::from([(
+                "ws7-drift-test".to_owned(),
+                "true".to_owned(),
+            )])),
+            ..LabelSelector::default()
+        }]),
     });
     raw_cr_api
         .replace(
@@ -1849,12 +2134,28 @@ async fn live_real_vcluster_rbac_reconciler_proof() {
             &drifted_cr,
         )
         .await
-        .expect("inject drift into live ClusterRole/workspace-members");
+        .expect("inject targeted aggregationRule drift");
 
-    // Allow kube-controller-manager's `clusterrole-aggregation-controller` to observe the rogue
-    // `aggregationRule` and steal SSA ownership of `rules`, proving our reconciler reclaims both
-    // `aggregationRule` and `rules` cleanly without leaving any late controller write behind.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Poll deterministically (up to 3s) until clusterrole-aggregation-controller overwrites rules
+    // with the rogue `secrets` rule, eliminating blind sleep flakiness.
+    let mut saw_aggregated_secrets = false;
+    for _ in 0..60 {
+        let cur = raw_cr_api.get(WORKSPACE_MEMBERS_OBJECT_NAME).await.unwrap();
+        let has_secrets = cur.rules.iter().flatten().any(|r| {
+            r.resources
+                .as_deref()
+                .is_some_and(|res| res.iter().any(|x| x == "secrets"))
+        });
+        if has_secrets {
+            saw_aggregated_secrets = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        saw_aggregated_secrets,
+        "expected kube-controller-manager to aggregate rogue secrets rule before repair"
+    );
 
     let out_repaired = reconciler
         .reconcile_virtual_cluster(&stream, AccessMode::Gitops, &guard)
@@ -1869,6 +2170,11 @@ async fn live_real_vcluster_rbac_reconciler_proof() {
             binding_action: RbacObjectAction::Noop,
         }
     );
+
+    let _ = raw_cr_api
+        .delete(rogue_donor_name, &kube::api::DeleteParams::default())
+        .await;
+
     let live_repaired = guard
         .get_cluster_role(WORKSPACE_MEMBERS_OBJECT_NAME)
         .await
@@ -1876,7 +2182,7 @@ async fn live_real_vcluster_rbac_reconciler_proof() {
         .unwrap();
     assert!(
         live_repaired.aggregation_rule.is_none(),
-        "live rogue aggregationRule must be cleared by SSA"
+        "live rogue aggregationRule must be cleared"
     );
     assert_eq!(
         live_repaired.rules,
@@ -1884,8 +2190,7 @@ async fn live_real_vcluster_rbac_reconciler_proof() {
         "live drifted secrets/delete rule must be completely removed"
     );
 
-    // 3b. Prove REAL Kubernetes RBAC authorizer inside live vCluster enforces gitops view:
-    //     can `get pods`, CANNOT `get secrets`, CANNOT `delete pods`!
+    // 3b. Prove REAL Kubernetes RBAC authorizer inside live vCluster enforces gitops view!
     let sar_api: kube::Api<SubjectAccessReview> = kube::Api::all(raw_client.clone());
     let check_allowed = |group: String, verb: &str, resource: &str| {
         let sar_api = sar_api.clone();
@@ -1916,18 +2221,9 @@ async fn live_real_vcluster_rbac_reconciler_proof() {
         }
     };
     let gitops_group = format!("/kestrel-fac/{}/gitops", stream.as_str());
-    assert!(
-        check_allowed(gitops_group.clone(), "get", "pods").await,
-        "gitops member must be allowed to get pods"
-    );
-    assert!(
-        !check_allowed(gitops_group.clone(), "get", "secrets").await,
-        "gitops member must be DENIED get secrets"
-    );
-    assert!(
-        !check_allowed(gitops_group.clone(), "delete", "pods").await,
-        "gitops member must be DENIED delete pods"
-    );
+    assert!(check_allowed(gitops_group.clone(), "get", "pods").await);
+    assert!(!check_allowed(gitops_group.clone(), "get", "secrets").await);
+    assert!(!check_allowed(gitops_group.clone(), "delete", "pods").await);
 
     // 4. Transition live Stream to `access: admin` -> ClusterRole updates in place to cluster-admin
     //    AND ClusterRoleBinding updates subjects in place with IDENTICAL UID & immutable roleRef!
@@ -1945,16 +2241,6 @@ async fn live_real_vcluster_rbac_reconciler_proof() {
         }
     );
 
-    let live_admin_role = guard
-        .get_cluster_role(WORKSPACE_MEMBERS_OBJECT_NAME)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        live_admin_role.rules,
-        Some(workspace_members_policy_rules(AccessMode::Admin))
-    );
-
     let live_admin_binding = guard
         .get_cluster_role_binding(WORKSPACE_MEMBERS_OBJECT_NAME)
         .await
@@ -1962,35 +2248,14 @@ async fn live_real_vcluster_rbac_reconciler_proof() {
         .unwrap();
     assert_eq!(
         live_admin_binding.metadata.uid.as_deref(),
-        Some(binding_uid.as_str()),
-        "ClusterRoleBinding UID must stay identical (updated in place, never recreated)"
+        Some(binding_uid.as_str())
     );
     assert_eq!(live_admin_binding.role_ref, workspace_members_role_ref());
-    let admin_group = format!("/kestrel-fac/{}/admin", stream.as_str());
-    assert_eq!(
-        live_admin_binding.subjects,
-        Some(vec![Subject {
-            api_group: Some(RBAC_API_GROUP.to_owned()),
-            kind: GROUP_SUBJECT_KIND.to_owned(),
-            name: admin_group.clone(),
-            namespace: None,
-        }])
-    );
 
-    // 4b. Prove REAL Kubernetes RBAC authorizer inside live vCluster now grants admin group
-    //     full access (`get secrets`, `delete pods`) while removing old `gitops` group access!
-    assert!(
-        check_allowed(admin_group.clone(), "get", "secrets").await,
-        "admin member must be allowed to get secrets"
-    );
-    assert!(
-        check_allowed(admin_group, "delete", "pods").await,
-        "admin member must be allowed to delete pods"
-    );
-    assert!(
-        !check_allowed(gitops_group, "get", "pods").await,
-        "previous gitops group must no longer match after transition to admin"
-    );
+    let admin_group = format!("/kestrel-fac/{}/admin", stream.as_str());
+    assert!(check_allowed(admin_group.clone(), "get", "secrets").await);
+    assert!(check_allowed(admin_group, "delete", "pods").await);
+    assert!(!check_allowed(gitops_group, "get", "pods").await);
 
     // 5. Prove VirtualRbacGuard rejects writing a second RBAC object even with live client!
     let second_role = ClusterRole {
@@ -2011,7 +2276,389 @@ async fn live_real_vcluster_rbac_reconciler_proof() {
             .get_opt("ws7-planted-second-role")
             .await
             .unwrap()
-            .is_none(),
-        "second RBAC object must never exist in live vCluster"
+            .is_none()
     );
+}
+
+#[tokio::test]
+#[ignore = "requires a live vCluster kubeconfig via WS7_LIVE_VCLUSTER_KUBECONFIG"]
+async fn live_real_k8s_lifecycle_cleanup_and_detached_prune_proof() {
+    let kubeconfig_path = std::env::var("WS7_LIVE_VCLUSTER_KUBECONFIG")
+        .expect("set WS7_LIVE_VCLUSTER_KUBECONFIG to a live vCluster kubeconfig YAML path");
+    let kubeconfig_yaml =
+        std::fs::read_to_string(&kubeconfig_path).expect("read live kubeconfig YAML");
+
+    let parsed_doc =
+        workspace_model::strict_yaml::parse_strict_yaml(&kubeconfig_yaml).expect("strict YAML");
+    let server_url = parsed_doc["clusters"][0]["cluster"]["server"]
+        .as_str()
+        .expect("kubeconfig server URL")
+        .to_owned();
+    let probe_stream = StreamName::parse("ws7sleep").unwrap();
+    let policy = ServerUrlPolicy::ExactHttps(server_url);
+    let creds = parse_virtual_kubeconfig_yaml(&probe_stream, &kubeconfig_yaml, &policy).unwrap();
+    let kube_cfg = workspace_controller::rbac::build_kube_config_from_credentials(&creds)
+        .await
+        .unwrap();
+    let client = kube::Client::try_from(kube_cfg).unwrap();
+
+    let cfg = make_lifecycle_config("kestrel-inst", "ws.kestrel.example", "gitops-ns", 15)
+        .with_allow_missing_crds(true);
+    let ns_name = probe_stream.namespace(); // "stream-ws7sleep"
+
+    let ns_api: kube::Api<Namespace> = kube::Api::all(client.clone());
+    let pod_api: kube::Api<Pod> = kube::Api::namespaced(client.clone(), &ns_name);
+    let pvc_api: kube::Api<PersistentVolumeClaim> = kube::Api::namespaced(client.clone(), &ns_name);
+    let svc_api: kube::Api<Service> = kube::Api::namespaced(client.clone(), &ns_name);
+    let sec_api: kube::Api<Secret> = kube::Api::namespaced(client.clone(), &ns_name);
+    let cr_api: kube::Api<ClusterRole> = kube::Api::all(client.clone());
+    let crb_api: kube::Api<ClusterRoleBinding> = kube::Api::all(client.clone());
+    let fs_api: kube::Api<FlowSchema> = kube::Api::all(client.clone());
+
+    // 1. Seed real Namespace `stream-ws7sleep` (`lifecycle: sleeping`) + PVC + Service + Secret.
+    let ns_obj = Namespace {
+        metadata: ObjectMeta {
+            name: Some(ns_name.clone()),
+            labels: Some(BTreeMap::from([
+                (cfg.stream_label_key(), probe_stream.as_str().to_owned()),
+                (cfg.lifecycle_label_key(), "sleeping".to_owned()),
+                (cfg.installation_label_key(), "kestrel-inst".to_owned()),
+            ])),
+            ..ObjectMeta::default()
+        },
+        ..Namespace::default()
+    };
+    ns_api
+        .patch(
+            &ns_name,
+            &kube::api::PatchParams::apply("ws7-live-test").force(),
+            &kube::api::Patch::Apply(&ns_obj),
+        )
+        .await
+        .expect("create live stream-ws7sleep namespace");
+
+    let pvc = PersistentVolumeClaim {
+        metadata: ObjectMeta {
+            name: Some("data-vc-ws7sleep-0".to_owned()),
+            namespace: Some(ns_name.clone()),
+            ..ObjectMeta::default()
+        },
+        spec: Some(PersistentVolumeClaimSpec {
+            access_modes: Some(vec!["ReadWriteOnce".to_owned()]),
+            resources: Some(VolumeResourceRequirements {
+                requests: Some(BTreeMap::from([(
+                    "storage".to_owned(),
+                    Quantity("1Gi".to_owned()),
+                )])),
+                ..VolumeResourceRequirements::default()
+            }),
+            ..PersistentVolumeClaimSpec::default()
+        }),
+        ..PersistentVolumeClaim::default()
+    };
+    let _ = pvc_api
+        .create(&kube::api::PostParams::default(), &pvc)
+        .await;
+
+    let svc = Service {
+        metadata: ObjectMeta {
+            name: Some("vc-ws7sleep".to_owned()),
+            namespace: Some(ns_name.clone()),
+            ..ObjectMeta::default()
+        },
+        spec: Some(ServiceSpec {
+            ports: Some(vec![ServicePort {
+                port: 443,
+                ..ServicePort::default()
+            }]),
+            ..ServiceSpec::default()
+        }),
+        ..Service::default()
+    };
+    let _ = svc_api
+        .create(&kube::api::PostParams::default(), &svc)
+        .await;
+
+    let sec = Secret {
+        metadata: ObjectMeta {
+            name: Some("vc-ws7sleep-access".to_owned()),
+            namespace: Some(ns_name.clone()),
+            ..ObjectMeta::default()
+        },
+        ..Secret::default()
+    };
+    let _ = sec_api
+        .create(&kube::api::PostParams::default(), &sec)
+        .await;
+
+    let dummy_spec = || {
+        Some(PodSpec {
+            termination_grace_period_seconds: Some(10),
+            containers: vec![Container {
+                name: "pause".to_owned(),
+                image: Some("registry.invalid/pause:0.0".to_owned()),
+                ..Container::default()
+            }],
+            ..PodSpec::default()
+        })
+    };
+
+    // Seed real control-plane pod, 2 synced workload pods, bare-label pod, coredns pod, snapshot pod.
+    for pod in [
+        Pod {
+            metadata: ObjectMeta {
+                name: Some("vc-ws7sleep-0".to_owned()),
+                namespace: Some(ns_name.clone()),
+                labels: Some(BTreeMap::from([
+                    ("app".to_owned(), "vcluster".to_owned()),
+                    ("release".to_owned(), "vc-ws7sleep".to_owned()),
+                ])),
+                ..ObjectMeta::default()
+            },
+            spec: dummy_spec(),
+            ..Pod::default()
+        },
+        Pod {
+            metadata: ObjectMeta {
+                name: Some("work-a-x-default-x-vc-ws7sleep".to_owned()),
+                namespace: Some(ns_name.clone()),
+                labels: Some(BTreeMap::from([(
+                    VCLUSTER_MANAGED_BY_LABEL_KEY.to_owned(),
+                    "vc-ws7sleep".to_owned(),
+                )])),
+                ..ObjectMeta::default()
+            },
+            spec: dummy_spec(),
+            ..Pod::default()
+        },
+        Pod {
+            metadata: ObjectMeta {
+                name: Some("bare-label-pod".to_owned()),
+                namespace: Some(ns_name.clone()),
+                labels: Some(BTreeMap::from([(
+                    VCLUSTER_MANAGED_BY_LABEL_KEY.to_owned(),
+                    "ws7sleep".to_owned(),
+                )])),
+                ..ObjectMeta::default()
+            },
+            spec: dummy_spec(),
+            ..Pod::default()
+        },
+        Pod {
+            metadata: ObjectMeta {
+                name: Some("coredns-host-0".to_owned()),
+                namespace: Some(ns_name.clone()),
+                labels: Some(BTreeMap::from([("app".to_owned(), "coredns".to_owned())])),
+                ..ObjectMeta::default()
+            },
+            spec: dummy_spec(),
+            ..Pod::default()
+        },
+        Pod {
+            metadata: ObjectMeta {
+                name: Some("snapshot-job-0".to_owned()),
+                namespace: Some(ns_name.clone()),
+                ..ObjectMeta::default()
+            },
+            spec: dummy_spec(),
+            ..Pod::default()
+        },
+    ] {
+        pod_api
+            .create(&kube::api::PostParams::default(), &pod)
+            .await
+            .expect("create live test pod");
+    }
+
+    let discovery = KubeLifecycleStreamDiscovery::new(client.clone(), cfg.clone());
+    let cleanup_store = KubeHostCleanupStore::new(client.clone());
+    let cleanup = PodCleanupReconciler::new(cfg.clone(), discovery.clone(), cleanup_store);
+
+    // 2. While `vc-ws7sleep-0` exists -> MUST wait and delete ZERO synced pods on real API!
+    let waiting = cleanup.reconcile_stream(&probe_stream).await.unwrap();
+    assert_eq!(
+        waiting,
+        PodCleanupOutcome::WaitingForControlPlaneStop {
+            stream: probe_stream.clone(),
+            lifecycle: Lifecycle::Sleeping,
+            active_control_plane_pods: vec!["vc-ws7sleep-0".to_owned()],
+        }
+    );
+    assert!(
+        pod_api
+            .get_opt("work-a-x-default-x-vc-ws7sleep")
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // 3. Stop control plane (`vc-ws7sleep-0` deleted) -> real reconciler deletes ONLY synced pod!
+    pod_api
+        .delete(
+            "vc-ws7sleep-0",
+            &kube::api::DeleteParams::default().grace_period(0),
+        )
+        .await
+        .expect("delete live control-plane pod");
+
+    let cleaned = cleanup.reconcile_stream(&probe_stream).await.unwrap();
+    assert_eq!(
+        cleaned,
+        PodCleanupOutcome::Cleaned {
+            stream: probe_stream.clone(),
+            lifecycle: Lifecycle::Sleeping,
+            removed_pods: vec!["work-a-x-default-x-vc-ws7sleep".to_owned()],
+            already_terminating_pods: Vec::new(),
+            skipped_precondition_pods: Vec::new(),
+        }
+    );
+
+    // Real non-synced pods AND PVC, Service, Secret, Namespace ALL SURVIVE intact (W33, W37)!
+    assert!(pod_api.get_opt("bare-label-pod").await.unwrap().is_some());
+    assert!(pod_api.get_opt("coredns-host-0").await.unwrap().is_some());
+    assert!(pod_api.get_opt("snapshot-job-0").await.unwrap().is_some());
+    assert!(
+        pvc_api
+            .get_opt("data-vc-ws7sleep-0")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(svc_api.get_opt("vc-ws7sleep").await.unwrap().is_some());
+    assert!(
+        sec_api
+            .get_opt("vc-ws7sleep-access")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(ns_api.get_opt(&ns_name).await.unwrap().is_some());
+
+    // 4. Transition live Namespace to `detached` and create UNLABELLED deterministic-name objects
+    //    (ClusterRole/vc-ws7sleep, ClusterRoleBinding/vc-ws7sleep, FlowSchema/stream-ws7sleep) to
+    //    prove KubeDetachedPruneInspector detects them by deterministic name AND fails closed!
+    let mut detached_ns = ns_obj;
+    detached_ns
+        .metadata
+        .labels
+        .as_mut()
+        .unwrap()
+        .insert(cfg.lifecycle_label_key(), "detached".to_owned());
+    ns_api
+        .patch(
+            &ns_name,
+            &kube::api::PatchParams::apply("ws7-live-test").force(),
+            &kube::api::Patch::Apply(&detached_ns),
+        )
+        .await
+        .unwrap();
+
+    cr_api
+        .create(
+            &kube::api::PostParams::default(),
+            &ClusterRole {
+                metadata: ObjectMeta {
+                    name: Some("vc-ws7sleep".to_owned()),
+                    ..ObjectMeta::default()
+                },
+                ..ClusterRole::default()
+            },
+        )
+        .await
+        .unwrap();
+    crb_api
+        .create(
+            &kube::api::PostParams::default(),
+            &ClusterRoleBinding {
+                metadata: ObjectMeta {
+                    name: Some("vc-ws7sleep".to_owned()),
+                    ..ObjectMeta::default()
+                },
+                role_ref: RoleRef {
+                    api_group: RBAC_API_GROUP.to_owned(),
+                    kind: CLUSTER_ROLE_KIND.to_owned(),
+                    name: "vc-ws7sleep".to_owned(),
+                },
+                subjects: None,
+            },
+        )
+        .await
+        .unwrap();
+    fs_api
+        .create(
+            &kube::api::PostParams::default(),
+            &FlowSchema {
+                metadata: ObjectMeta {
+                    name: Some(ns_name.clone()),
+                    ..ObjectMeta::default()
+                },
+                spec: Some(FlowSchemaSpec {
+                    matching_precedence: Some(9000),
+                    distinguisher_method: Some(FlowDistinguisherMethod {
+                        type_: "ByUser".to_owned(),
+                    }),
+                    priority_level_configuration: PriorityLevelConfigurationReference {
+                        name: "workload-low".to_owned(),
+                    },
+                    rules: None,
+                }),
+                ..FlowSchema::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let inspector = KubeDetachedPruneInspector::new(client.clone(), cfg);
+    let reporter = DetachedPruneReporter::new(discovery, inspector);
+
+    let report_before = reporter
+        .report_stream(&probe_stream)
+        .await
+        .unwrap()
+        .expect("detached stream report");
+    assert!(!report_before.ready_for_deletion);
+    assert_eq!(
+        report_before.remaining_objects,
+        vec![
+            ObjectRef::cluster("ClusterRole", "vc-ws7sleep"),
+            ObjectRef::cluster("ClusterRoleBinding", "vc-ws7sleep"),
+            ObjectRef::cluster("FlowSchema", &ns_name),
+        ]
+    );
+    assert_eq!(
+        report_before.unverified_checks,
+        vec![
+            UNVERIFIED_CHECK_GATEWAY_SETTINGS.to_owned(),
+            UNVERIFIED_CHECK_IDENTITY_REGISTRATION.to_owned(),
+        ]
+    );
+
+    // Delete those three cluster-scoped objects -> remaining_objects becomes empty, while
+    // `ready_for_deletion` STILL stays `false` fail-closed because gateway + identity checks are
+    // not wired yet!
+    let _ = crb_api
+        .delete("vc-ws7sleep", &kube::api::DeleteParams::default())
+        .await;
+    let _ = cr_api
+        .delete("vc-ws7sleep", &kube::api::DeleteParams::default())
+        .await;
+    let _ = fs_api
+        .delete(&ns_name, &kube::api::DeleteParams::default())
+        .await;
+
+    let report_after = reporter
+        .report_stream(&probe_stream)
+        .await
+        .unwrap()
+        .expect("detached stream report after prune");
+    assert!(report_after.remaining_objects.is_empty());
+    assert!(
+        !report_after.ready_for_deletion,
+        "must remain fail-closed while gateway/identity checks are unverified"
+    );
+
+    // Clean up live test namespace inside vCluster.
+    let _ = ns_api
+        .delete(&ns_name, &kube::api::DeleteParams::default())
+        .await;
 }

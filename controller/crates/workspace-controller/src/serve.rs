@@ -163,10 +163,10 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
                     LifecycleError::InvalidConfig { field, reason } => {
                         ControllerError::Model(ModelError::ConfigInvalid { field, reason })
                     }
-                    LifecycleError::GracePeriodExceeded { .. } => {
+                    LifecycleError::GracePeriodOutOfBounds { .. } => {
                         ControllerError::Model(ModelError::ConfigInvalid {
                             field: "podGracePeriodSecs",
-                            reason: "exceeds rule A7 maximum of 30 seconds",
+                            reason: "must be between 1 and 30 seconds (rule A7, zero force-delete)",
                         })
                     }
                     _ => ControllerError::Model(ModelError::ConfigInvalid {
@@ -202,16 +202,16 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
                 let lifecycle_cfg = lifecycle_config.clone();
 
                 tokio::spawn(async move {
-                    struct AbortOnDrop(Vec<JoinHandle<()>>);
-                    impl Drop for AbortOnDrop {
+                    struct AbortHandleOnDrop(JoinHandle<()>);
+                    impl Drop for AbortHandleOnDrop {
                         fn drop(&mut self) {
-                            for handle in &self.0 {
-                                handle.abort();
-                            }
+                            self.0.abort();
                         }
                     }
 
-                    let mut tasks = AbortOnDrop(Vec::new());
+                    // JoinSet + AbortHandleOnDrop guarantees every spawned reconciler task is
+                    // aborted if this supervisor is cancelled on shutdown/step-down or exits early.
+                    let mut children = tokio::task::JoinSet::new();
 
                     if let Some(cfg) = delivery_cfg {
                         match spawn_kube_delivery_reconciler(
@@ -219,7 +219,12 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
                             cfg,
                             stop_rx.clone(),
                         ) {
-                            Ok(handle) => tasks.0.push(handle),
+                            Ok(handle) => {
+                                children.spawn(async move {
+                                    let mut guard = AbortHandleOnDrop(handle);
+                                    (&mut guard.0).await
+                                });
+                            }
                             Err(err) => {
                                 tracing::error!(
                                     event = "delivery_reconciler_spawn_failed",
@@ -233,21 +238,48 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
                     }
 
                     if let Some(cfg) = rbac_cfg {
-                        tasks.0.push(spawn_kube_virtual_rbac_reconciler(
+                        let handle = spawn_kube_virtual_rbac_reconciler(
                             client_cloned.clone(),
                             cfg,
                             stop_rx.clone(),
-                        ));
+                        );
+                        children.spawn(async move {
+                            let mut guard = AbortHandleOnDrop(handle);
+                            (&mut guard.0).await
+                        });
                     }
 
                     if let Some(cfg) = lifecycle_cfg {
-                        tasks
-                            .0
-                            .push(spawn_kube_lifecycle_reconciler(client_cloned, cfg, stop_rx));
+                        let handle =
+                            spawn_kube_lifecycle_reconciler(client_cloned, cfg, stop_rx.clone());
+                        children.spawn(async move {
+                            let mut guard = AbortHandleOnDrop(handle);
+                            (&mut guard.0).await
+                        });
                     }
 
-                    for handle in tasks.0.drain(..) {
-                        let _ = handle.await;
+                    while let Some(res) = children.join_next().await {
+                        match res {
+                            Ok(Ok(())) => {}
+                            Ok(Err(err)) | Err(err) => {
+                                tracing::error!(
+                                    event = "leader_child_task_failed",
+                                    task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                                    cancelled = err.is_cancelled(),
+                                    panicked = err.is_panic(),
+                                );
+                            }
+                        }
+                        if !*stop_rx.borrow() {
+                            // Unexpected child exit while still leader: dropping `children` aborts
+                            // siblings cleanly so `ensure_leader_task_started` respawns the full
+                            // leader task set on the next renewal tick.
+                            tracing::warn!(
+                                event = "leader_child_exited_while_leader",
+                                task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                            );
+                            break;
+                        }
                     }
                 })
             });

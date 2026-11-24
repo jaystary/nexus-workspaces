@@ -3,18 +3,22 @@
 //!
 //! Feature: WS7
 //!
-//! Enforces three safety invariants:
+//! Enforces four safety invariants:
 //! 1. **Zero-control-plane gate:** while a Stream is `sleeping` or `detached`, synced host pods
 //!    are deleted ONLY after zero active control-plane pods (`vc-<name>-*`) remain in
 //!    `stream-<name>`, preventing the syncer from immediately recreating deleted pods.
-//! 2. **Strict syncer-marker scoping (`U3`, `A7`):** deletes ONLY pods in `stream-<name>`
-//!    carrying `vcluster.loft.sh/managed-by: vc-<name>` (never bare `<name>`, never control-plane
-//!    pods, never host-side CoreDNS or snapshot jobs) with `grace_period_seconds <= 30`.
-//! 3. **Hard structural `W37` protection:** [`HostCleanupStore`] and [`KubeHostCleanupStore`]
+//! 2. **Wake-race (TOCTOU) re-verification:** re-checks the Stream's current lifecycle right
+//!    before deleting synced pods so a concurrent wake transition aborts deletion cleanly.
+//! 3. **Strict syncer-marker & grace-period scoping (`U3`, `A7`):** deletes ONLY pods in
+//!    `stream-<name>` carrying `vcluster.loft.sh/managed-by: vc-<name>` (never bare `<name>`,
+//!    never control-plane pods, never host-side CoreDNS or snapshot jobs) with bounded grace
+//!    period `1..=30`s (never force-deleting with `0`s and never extending a shorter pod spec
+//!    grace period), while emitting a complete audit log even on partial failures.
+//! 4. **Hard structural `W37` protection:** [`HostCleanupStore`] and [`KubeHostCleanupStore`]
 //!    expose exclusively `list_pods` and `delete_pod` — structurally impossible to delete
 //!    `Namespace`, `PersistentVolumeClaim`, `PersistentVolume`, `Service`, or `Secret` — and
-//!    [`verify_rbac_rules_w37`] verifies zero `delete` verbs on `namespaces`,
-//!    `persistentvolumeclaims`, or `persistentvolumes`.
+//!    [`verify_rbac_rules_w37`] verifies zero `delete` verbs on protected resources and zero
+//!    RBAC privilege-escalation paths.
 
 use core::fmt;
 use core::future::Future;
@@ -28,8 +32,10 @@ use kube::api::{DeleteParams, ListParams, Preconditions};
 use opentelemetry::trace::{Span, SpanKind, Tracer};
 use opentelemetry::{KeyValue, global};
 use workspace_model::config::ControllerConfig;
-use workspace_model::domain::{DnsLabel, Lifecycle, StreamName, validate_dns_label};
+use workspace_model::domain::{DnsLabel, Lifecycle, StreamName};
 use workspace_model::{LOCAL_OPERATIONAL_TASK_LABEL, STREAM_NAMESPACE_PREFIX};
+
+use crate::delivery::adapter::validate_dns_subdomain;
 
 /// vCluster syncer marker label placed on every synced workload pod (`SPEC.md` §4.4, `U3`).
 pub const VCLUSTER_MANAGED_BY_LABEL_KEY: &str = "vcluster.loft.sh/managed-by";
@@ -37,10 +43,13 @@ pub const VCLUSTER_MANAGED_BY_LABEL_KEY: &str = "vcluster.loft.sh/managed-by";
 /// vCluster virtual-namespace label placed on every synced workload pod (`SPEC.md` §4.4, `U3`).
 pub const VCLUSTER_NAMESPACE_LABEL_KEY: &str = "vcluster.loft.sh/namespace";
 
+/// Minimum termination grace period (`1`s — `0`s would force-delete pods without graceful drain).
+pub const MIN_POD_GRACE_PERIOD_SECS: u32 = 1;
+
 /// Maximum termination grace period allowed by admission rule `A7` (`SPEC.md` §5.5 *(Vorschlag)*).
 pub const MAX_POD_GRACE_PERIOD_SECS: u32 = 30;
 
-/// Default termination grace period passed to pod deletion (`<= MAX_POD_GRACE_PERIOD_SECS`).
+/// Default termination grace period cap passed to pod deletion (`1..=30`s).
 pub const DEFAULT_POD_GRACE_PERIOD_SECS: u32 = 30;
 
 /// Default periodic lifecycle cleanup & prune-status interval in seconds *(Vorschlag)*.
@@ -52,15 +61,11 @@ pub const MIN_LIFECYCLE_RESYNC_SECS: u64 = 5;
 /// Maximum permitted lifecycle resync interval in seconds *(Vorschlag)*.
 pub const MAX_LIFECYCLE_RESYNC_SECS: u64 = 3_600;
 
-/// Default requeue delay when a sleeping/detached Stream still has an active control-plane pod
-/// *(Vorschlag)*.
+/// Default initial requeue delay when waiting for a control-plane pod to stop *(Vorschlag)*.
 pub const DEFAULT_CONTROL_PLANE_REQUEUE_SECS: u64 = 5;
 
-/// Maximum permitted requeue delay in seconds *(Vorschlag)*.
+/// Maximum permitted initial requeue delay in seconds *(Vorschlag)*.
 pub const MAX_CONTROL_PLANE_REQUEUE_SECS: u64 = 300;
-
-/// Maximum DNS subdomain length in Kubernetes label prefixes (`<= 253` bytes).
-const MAX_LABEL_PREFIX_LEN: usize = 253;
 
 /// Typed error for lifecycle pod cleanup, detached-prune inspection, and `W37` RBAC verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,8 +78,9 @@ pub enum LifecycleError {
         namespace: String,
         reason: &'static str,
     },
-    GracePeriodExceeded {
+    GracePeriodOutOfBounds {
         requested: u32,
+        min: u32,
         max: u32,
     },
     ForbiddenRbacVerb {
@@ -99,7 +105,7 @@ impl LifecycleError {
         match self {
             Self::InvalidConfig { .. } => "lifecycle-config-invalid",
             Self::ScopeViolation { .. } => "lifecycle-scope-violation",
-            Self::GracePeriodExceeded { .. } => "lifecycle-grace-period-exceeded",
+            Self::GracePeriodOutOfBounds { .. } => "lifecycle-grace-period-out-of-bounds",
             Self::ForbiddenRbacVerb { .. } => "lifecycle-w37-forbidden-rbac-verb",
             Self::StoreRejected { .. } => "lifecycle-store-rejected",
             Self::StoreUnavailable { .. } => "lifecycle-store-unavailable",
@@ -112,7 +118,7 @@ impl LifecycleError {
         match self {
             Self::InvalidConfig { .. }
             | Self::ScopeViolation { .. }
-            | Self::GracePeriodExceeded { .. }
+            | Self::GracePeriodOutOfBounds { .. }
             | Self::ForbiddenRbacVerb { .. }
             | Self::StoreRejected { .. } => workspace_model::error::ErrorClass::Invalid,
             Self::StoreUnavailable { .. } => workspace_model::error::ErrorClass::Unavailable,
@@ -132,9 +138,13 @@ impl fmt::Display for LifecycleError {
                     "lifecycle pod cleanup refused targeting namespace `{namespace}`: {reason}"
                 )
             }
-            Self::GracePeriodExceeded { requested, max } => write!(
+            Self::GracePeriodOutOfBounds {
+                requested,
+                min,
+                max,
+            } => write!(
                 f,
-                "requested pod termination grace period {requested}s exceeds rule A7 maximum {max}s"
+                "requested pod termination grace period {requested}s must be within {min}..={max}s (rule A7, zero force-delete)"
             ),
             Self::ForbiddenRbacVerb { resource, verb } => write!(
                 f,
@@ -173,21 +183,21 @@ impl core::error::Error for LifecycleError {}
 pub struct LifecycleConfig {
     installation_name: DnsLabel,
     label_prefix: String,
-    delivery_namespace: Option<DnsLabel>,
+    delivery_namespace: DnsLabel,
     pod_grace_period_secs: u32,
     resync_interval: Duration,
     requeue_delay: Duration,
-    check_delivery_cluster_secret: bool,
     allow_missing_crds: bool,
 }
 
 impl LifecycleConfig {
-    /// Constructs and validates a [`LifecycleConfig`], enforcing `pod_grace_period_secs <= 30`
-    /// (`SPEC.md` §5.5 rule `A7`).
+    /// Constructs and validates a [`LifecycleConfig`], enforcing `pod_grace_period_secs` within
+    /// `1..=30` (`SPEC.md` §5.5 rule `A7`; never force-deleting with `0`s) and requiring
+    /// `delivery_namespace` so cross-namespace delivery objects are always inspected.
     pub fn new(
         installation_name: DnsLabel,
         label_prefix: impl Into<String>,
-        delivery_namespace: Option<DnsLabel>,
+        delivery_namespace: DnsLabel,
         pod_grace_period_secs: u32,
         resync_interval: Duration,
         requeue_delay: Duration,
@@ -198,9 +208,11 @@ impl LifecycleConfig {
             reason,
         })?;
 
-        if pod_grace_period_secs > MAX_POD_GRACE_PERIOD_SECS {
-            return Err(LifecycleError::GracePeriodExceeded {
+        if !(MIN_POD_GRACE_PERIOD_SECS..=MAX_POD_GRACE_PERIOD_SECS).contains(&pod_grace_period_secs)
+        {
+            return Err(LifecycleError::GracePeriodOutOfBounds {
                 requested: pod_grace_period_secs,
+                min: MIN_POD_GRACE_PERIOD_SECS,
                 max: MAX_POD_GRACE_PERIOD_SECS,
             });
         }
@@ -230,19 +242,8 @@ impl LifecycleConfig {
             pod_grace_period_secs,
             resync_interval,
             requeue_delay,
-            // Under SPEC.md §5.6 item (3) the controller holds no `get`/`list` on Secrets in
-            // `delivery.namespace`; disabled by default so live checks never hit 403 Forbidden.
-            check_delivery_cluster_secret: false,
             allow_missing_crds: false,
         })
-    }
-
-    /// Configures whether the detached prune inspector also reads `workspace-cluster-<name>`
-    /// Secrets in `delivery.namespace` (defaults to `false` per `SPEC.md` §5.6 item 3).
-    #[must_use]
-    pub const fn with_check_delivery_cluster_secret(mut self, enabled: bool) -> Self {
-        self.check_delivery_cluster_secret = enabled;
-        self
     }
 
     /// Configures whether missing optional CRD groups (`404 Not Found` on CRD API paths) are
@@ -253,12 +254,13 @@ impl LifecycleConfig {
         self
     }
 
-    /// Loads optional lifecycle reconciler configuration from [`ControllerConfig`] and environment
-    /// variables.
+    /// Loads lifecycle reconciler configuration from [`ControllerConfig`] and environment
+    /// variables mirroring `installation.yaml` (`SPEC.md` §4.2).
     ///
-    /// Returns `Ok(None)` when `WORKSPACE_CONTROLLER_LIFECYCLE_ENABLED` is unset or `"false"`.
-    /// When enabled, fails closed if `installation_name`, `WORKSPACE_CONTROLLER_LABEL_PREFIX`, or
-    /// timing/grace-period bounds are missing or invalid (`W7`, `A7`).
+    /// Automatically activates whenever `WORKSPACE_CONTROLLER_DELIVERY_NAMESPACE` is configured
+    /// (preventing `W33` sleeping pod cleanup from silently remaining off in a configured
+    /// installation), unless explicitly opted out via `WORKSPACE_CONTROLLER_LIFECYCLE_ENABLED=false`.
+    /// Fails closed on partial or invalid configuration (`W7`, `A7`).
     pub fn from_controller_config_and_env<F>(
         controller: &ControllerConfig,
         env_lookup: F,
@@ -277,11 +279,11 @@ impl LifecycleConfig {
             })
         };
 
-        let enabled = match non_empty("WORKSPACE_CONTROLLER_LIFECYCLE_ENABLED") {
-            None => false,
+        let explicit_toggle = match non_empty("WORKSPACE_CONTROLLER_LIFECYCLE_ENABLED") {
+            None => None,
             Some(raw) => match raw.to_ascii_lowercase().as_str() {
-                "true" | "1" => true,
-                "false" | "0" => false,
+                "true" | "1" => Some(true),
+                "false" | "0" => Some(false),
                 _ => {
                     return Err(LifecycleError::InvalidConfig {
                         field: "lifecycleEnabled",
@@ -290,9 +292,26 @@ impl LifecycleConfig {
                 }
             },
         };
-        if !enabled {
+        if explicit_toggle == Some(false) {
             return Ok(None);
         }
+
+        let raw_delivery_ns = non_empty("WORKSPACE_CONTROLLER_DELIVERY_NAMESPACE");
+        if explicit_toggle.is_none() && raw_delivery_ns.is_none() {
+            return Ok(None);
+        }
+
+        let raw_delivery_ns = raw_delivery_ns.ok_or(LifecycleError::InvalidConfig {
+            field: "deliveryNamespace",
+            reason: "must be configured via WORKSPACE_CONTROLLER_DELIVERY_NAMESPACE when lifecycle reconciliation is enabled",
+        })?;
+        let delivery_namespace =
+            DnsLabel::parse(&raw_delivery_ns, "deliveryNamespace").map_err(|_| {
+                LifecycleError::InvalidConfig {
+                    field: "deliveryNamespace",
+                    reason: "must be a valid lowercase RFC 1123 DNS label (1..=63 characters)",
+                }
+            })?;
 
         let installation_name = match controller.installation_name.clone() {
             Some(name) => name,
@@ -318,22 +337,12 @@ impl LifecycleConfig {
                 reason: "must be configured via WORKSPACE_CONTROLLER_LABEL_PREFIX when lifecycle reconciliation is enabled",
             })?;
 
-        let delivery_namespace = match non_empty("WORKSPACE_CONTROLLER_DELIVERY_NAMESPACE") {
-            Some(raw) => Some(DnsLabel::parse(&raw, "deliveryNamespace").map_err(|_| {
-                LifecycleError::InvalidConfig {
-                    field: "deliveryNamespace",
-                    reason: "must be a valid lowercase RFC 1123 DNS label (1..=63 characters)",
-                }
-            })?),
-            None => None,
-        };
-
         let grace_secs = match non_empty("WORKSPACE_CONTROLLER_POD_GRACE_PERIOD_SECS") {
             Some(raw) => raw
                 .parse::<u32>()
                 .map_err(|_| LifecycleError::InvalidConfig {
                     field: "podGracePeriodSecs",
-                    reason: "must be an integer between 0 and 30 seconds",
+                    reason: "must be an integer between 1 and 30 seconds",
                 })?,
             None => DEFAULT_POD_GRACE_PERIOD_SECS,
         };
@@ -381,13 +390,13 @@ impl LifecycleConfig {
         &self.label_prefix
     }
 
-    /// Optional delivery namespace for cross-namespace `Application`/`AppProject` prune checks.
+    /// Delivery namespace for cross-namespace `Application`/`AppProject` prune checks.
     #[must_use]
-    pub const fn delivery_namespace(&self) -> Option<&DnsLabel> {
-        self.delivery_namespace.as_ref()
+    pub const fn delivery_namespace(&self) -> &DnsLabel {
+        &self.delivery_namespace
     }
 
-    /// Bounded pod termination grace period (`<= 30`s per rule `A7`).
+    /// Bounded pod termination grace period cap (`1..=30`s per rule `A7`).
     #[must_use]
     pub const fn pod_grace_period_secs(&self) -> u32 {
         self.pod_grace_period_secs
@@ -399,16 +408,10 @@ impl LifecycleConfig {
         self.resync_interval
     }
 
-    /// Requeue delay when waiting for a control-plane pod to stop.
+    /// Initial requeue delay when waiting for a control-plane pod to stop.
     #[must_use]
     pub const fn requeue_delay(&self) -> Duration {
         self.requeue_delay
-    }
-
-    /// Whether detached prune inspection checks `delivery.namespace` cluster Secrets.
-    #[must_use]
-    pub const fn check_delivery_cluster_secret(&self) -> bool {
-        self.check_delivery_cluster_secret
     }
 
     /// Whether detached prune inspection treats missing optional CRDs (`404`) as absent.
@@ -434,18 +437,6 @@ impl LifecycleConfig {
     pub fn lifecycle_label_key(&self) -> String {
         format!("{}/lifecycle", self.label_prefix)
     }
-}
-
-fn validate_dns_subdomain(value: &str) -> Result<(), &'static str> {
-    if value.is_empty() || value.len() > MAX_LABEL_PREFIX_LEN {
-        return Err("must be a non-empty DNS subdomain of at most 253 characters");
-    }
-    for label in value.split('.') {
-        if validate_dns_label(label, 63).is_err() {
-            return Err("every dot-separated segment must be a valid lowercase RFC 1123 DNS label");
-        }
-    }
-    Ok(())
 }
 
 /// Observed runtime state of a declared Stream namespace on the host cluster.
@@ -640,12 +631,29 @@ pub fn is_active_control_plane_pod(stream: &StreamName, pod: &Pod) -> bool {
     }
 
     let release = stream.vcluster_release();
-    let is_cp_identity = matches_control_plane_identity(&release, pod);
-    if !is_cp_identity {
+    if !matches_control_plane_identity(&release, pod) {
         return false;
     }
 
     !is_pod_terminal_stopped(pod)
+}
+
+/// Computes the effective termination grace period for `pod`, bounded to `1..=max_grace_secs`:
+/// preserves any shorter positive grace period already declared in `pod.spec` while clamping
+/// longer or unset values to `max_grace_secs` (never force-deleting with `0`s).
+#[must_use]
+pub fn effective_pod_grace_period(pod: &Pod, max_grace_secs: u32) -> u32 {
+    let capped_max = max_grace_secs.clamp(MIN_POD_GRACE_PERIOD_SECS, MAX_POD_GRACE_PERIOD_SECS);
+    let pod_grace = pod
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.termination_grace_period_seconds)
+        .and_then(|secs| u32::try_from(secs).ok());
+
+    match pod_grace {
+        Some(secs) if secs >= MIN_POD_GRACE_PERIOD_SECS => secs.min(capped_max),
+        _ => capped_max,
+    }
 }
 
 fn matches_control_plane_identity(release: &str, pod: &Pod) -> bool {
@@ -709,6 +717,18 @@ fn is_pod_terminal_stopped(pod: &Pod) -> bool {
     !any_running
 }
 
+/// Outcome of a single pod deletion request against [`HostCleanupStore`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeletePodOutcome {
+    /// Pod existed with matching UID and deletion was accepted.
+    Deleted,
+    /// Pod was already absent (`404 Not Found`).
+    NotFound,
+    /// UID precondition did not match (`409 Conflict` / `412 PreconditionFailed`, e.g. pod was
+    /// recreated under the same name); skip safely and relist on the next pass.
+    PreconditionMismatch,
+}
+
 /// Hard `W37`-scoped host pod cleanup storage boundary.
 ///
 /// Intentionally exposes ONLY [`Self::list_pods`] and [`Self::delete_pod`]. It is structurally
@@ -721,15 +741,15 @@ pub trait HostCleanupStore: Send + Sync {
         namespace: &str,
     ) -> impl Future<Output = Result<Vec<Pod>, LifecycleError>> + Send;
 
-    /// Deletes a single `Pod` inside `namespace` with bounded `grace_period_seconds` (`<= 30`s)
-    /// and optional UID precondition. Returns `Ok(true)` when deleted and `Ok(false)` on `404`.
+    /// Deletes a single `Pod` inside `namespace` with bounded `grace_period_seconds` (`1..=30`s)
+    /// and optional UID precondition.
     fn delete_pod(
         &self,
         namespace: &str,
         pod_name: &str,
         grace_period_seconds: u32,
         expected_uid: Option<&str>,
-    ) -> impl Future<Output = Result<bool, LifecycleError>> + Send;
+    ) -> impl Future<Output = Result<DeletePodOutcome, LifecycleError>> + Send;
 }
 
 /// Production [`HostCleanupStore`] backed solely by namespaced `kube::Api<Pod>` (`W37`).
@@ -776,11 +796,13 @@ impl HostCleanupStore for KubeHostCleanupStore {
         pod_name: &str,
         grace_period_seconds: u32,
         expected_uid: Option<&str>,
-    ) -> Result<bool, LifecycleError> {
+    ) -> Result<DeletePodOutcome, LifecycleError> {
         validate_stream_namespace(namespace)?;
-        if grace_period_seconds > MAX_POD_GRACE_PERIOD_SECS {
-            return Err(LifecycleError::GracePeriodExceeded {
+        if !(MIN_POD_GRACE_PERIOD_SECS..=MAX_POD_GRACE_PERIOD_SECS).contains(&grace_period_seconds)
+        {
+            return Err(LifecycleError::GracePeriodOutOfBounds {
                 requested: grace_period_seconds,
+                min: MIN_POD_GRACE_PERIOD_SECS,
                 max: MAX_POD_GRACE_PERIOD_SECS,
             });
         }
@@ -797,8 +819,13 @@ impl HostCleanupStore for KubeHostCleanupStore {
         };
 
         match api.delete(pod_name, &params).await {
-            Ok(_) => Ok(true),
-            Err(kube::Error::Api(status)) if status.is_not_found() => Ok(false),
+            Ok(_) => Ok(DeletePodOutcome::Deleted),
+            Err(kube::Error::Api(status)) if status.is_not_found() => {
+                Ok(DeletePodOutcome::NotFound)
+            }
+            Err(kube::Error::Api(status)) if status.is_conflict() || status.code == 412 => {
+                Ok(DeletePodOutcome::PreconditionMismatch)
+            }
             Err(err) => Err(classify_lifecycle_kube_error("delete_synced_pod", &err)),
         }
     }
@@ -819,13 +846,13 @@ pub enum PodCleanupOutcome {
         lifecycle: Lifecycle,
         active_control_plane_pods: Vec<String>,
     },
-    /// Zero control-plane pods remain and synced workload pods were deleted (and/or are already
-    /// terminating).
+    /// Zero control-plane pods remain and synced workload pods were processed.
     Cleaned {
         stream: StreamName,
         lifecycle: Lifecycle,
         removed_pods: Vec<String>,
         already_terminating_pods: Vec<String>,
+        skipped_precondition_pods: Vec<String>,
     },
     /// Stream is `sleeping` or `detached` with zero control-plane pods and zero synced pods.
     Noop {
@@ -841,6 +868,7 @@ pub enum PodCleanupOutcome {
 pub struct PodCleanupPassReport {
     pub outcomes: Vec<PodCleanupOutcome>,
     pub needs_requeue: bool,
+    pub made_progress: bool,
     pub errors: Vec<(StreamName, LifecycleError)>,
 }
 
@@ -990,9 +1018,38 @@ where
             });
         }
 
-        let grace_secs = self.config.pod_grace_period_secs();
+        // Wake-race (TOCTOU) re-check: verify the Stream is still `sleeping` or `detached` right
+        // before issuing any `delete_pod` calls.
+        let current_lifecycle = match self.discovery.get_stream(&snapshot.name).await? {
+            None => {
+                return Ok(PodCleanupOutcome::StreamAbsent {
+                    stream: snapshot.name.clone(),
+                });
+            }
+            Some(fresh) => match fresh.lifecycle {
+                Lifecycle::Active | Lifecycle::Draining => {
+                    tracing::info!(
+                        event = "pod_cleanup_aborted_stream_woke",
+                        task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                        stream = %snapshot.name,
+                        lifecycle = fresh.lifecycle.as_str(),
+                        trace_id = trace_id,
+                        span_id = span_id,
+                    );
+                    return Ok(PodCleanupOutcome::SkippedAwake {
+                        stream: snapshot.name.clone(),
+                        lifecycle: fresh.lifecycle,
+                    });
+                }
+                lc @ (Lifecycle::Sleeping | Lifecycle::Detached) => lc,
+            },
+        };
+
+        let max_grace_secs = self.config.pod_grace_period_secs();
         let mut removed_pods = Vec::new();
         let mut already_terminating_pods = Vec::new();
+        let mut skipped_precondition_pods = Vec::new();
+        let mut first_error: Option<LifecycleError> = None;
 
         for pod in synced_pods {
             let Some(pod_name) = pod.metadata.name.as_deref() else {
@@ -1002,7 +1059,8 @@ where
                 already_terminating_pods.push(pod_name.to_owned());
                 continue;
             }
-            let deleted = self
+            let grace_secs = effective_pod_grace_period(pod, max_grace_secs);
+            match self
                 .store
                 .delete_pod(
                     &snapshot.namespace,
@@ -1010,35 +1068,71 @@ where
                     grace_secs,
                     pod.metadata.uid.as_deref(),
                 )
-                .await?;
-            if deleted {
-                removed_pods.push(pod_name.to_owned());
+                .await
+            {
+                Ok(DeletePodOutcome::Deleted) => {
+                    removed_pods.push(pod_name.to_owned());
+                }
+                Ok(DeletePodOutcome::NotFound) => {}
+                Ok(DeletePodOutcome::PreconditionMismatch) => {
+                    skipped_precondition_pods.push(pod_name.to_owned());
+                }
+                Err(err) => {
+                    tracing::error!(
+                        event = "synced_pod_delete_failed",
+                        task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                        stream = %snapshot.name,
+                        pod = pod_name,
+                        error_code = err.code(),
+                        error_class = err.class().as_str(),
+                        detail = %err,
+                        trace_id = trace_id,
+                        span_id = span_id,
+                    );
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
             }
         }
 
-        span.set_attribute(KeyValue::new(
-            "workspace.cleanup.removed_count",
-            i64::try_from(removed_pods.len()).unwrap_or(i64::MAX),
-        ));
-        let removed_json = serde_json::to_string(&removed_pods).unwrap_or_else(|_| "[]".to_owned());
-        tracing::info!(
-            event = "synced_pods_cleaned",
-            task_id = LOCAL_OPERATIONAL_TASK_LABEL,
-            stream = %snapshot.name,
-            lifecycle = snapshot.lifecycle.as_str(),
-            removed_count = removed_pods.len(),
-            removed_pods = %removed_json,
-            already_terminating_count = already_terminating_pods.len(),
-            grace_period_secs = grace_secs,
-            trace_id = trace_id,
-            span_id = span_id,
-        );
+        // Always emit the structured audit log for any pods actually removed in this pass, even if
+        // a later pod in the batch failed to delete.
+        if !removed_pods.is_empty()
+            || !already_terminating_pods.is_empty()
+            || !skipped_precondition_pods.is_empty()
+        {
+            span.set_attribute(KeyValue::new(
+                "workspace.cleanup.removed_count",
+                i64::try_from(removed_pods.len()).unwrap_or(i64::MAX),
+            ));
+            let removed_json =
+                serde_json::to_string(&removed_pods).unwrap_or_else(|_| "[]".to_owned());
+            tracing::info!(
+                event = "synced_pods_cleaned",
+                task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                stream = %snapshot.name,
+                lifecycle = current_lifecycle.as_str(),
+                removed_count = removed_pods.len(),
+                removed_pods = %removed_json,
+                already_terminating_count = already_terminating_pods.len(),
+                skipped_precondition_count = skipped_precondition_pods.len(),
+                max_grace_period_secs = max_grace_secs,
+                trace_id = trace_id,
+                span_id = span_id,
+            );
+        }
+
+        if let Some(err) = first_error {
+            return Err(err);
+        }
 
         Ok(PodCleanupOutcome::Cleaned {
             stream: snapshot.name.clone(),
-            lifecycle: snapshot.lifecycle,
+            lifecycle: current_lifecycle,
             removed_pods,
             already_terminating_pods,
+            skipped_precondition_pods,
         })
     }
 
@@ -1050,12 +1144,29 @@ where
         for snapshot in &streams {
             match self.reconcile_snapshot(snapshot).await {
                 Ok(outcome) => {
-                    if matches!(
-                        outcome,
-                        PodCleanupOutcome::WaitingForControlPlaneStop { .. }
-                            | PodCleanupOutcome::Cleaned { .. }
-                    ) {
-                        report.needs_requeue = true;
+                    match &outcome {
+                        PodCleanupOutcome::WaitingForControlPlaneStop { .. } => {
+                            report.needs_requeue = true;
+                        }
+                        PodCleanupOutcome::Cleaned {
+                            removed_pods,
+                            already_terminating_pods,
+                            skipped_precondition_pods,
+                            ..
+                        } => {
+                            if !removed_pods.is_empty() {
+                                report.made_progress = true;
+                            }
+                            if !removed_pods.is_empty()
+                                || !already_terminating_pods.is_empty()
+                                || !skipped_precondition_pods.is_empty()
+                            {
+                                report.needs_requeue = true;
+                            }
+                        }
+                        PodCleanupOutcome::SkippedAwake { .. }
+                        | PodCleanupOutcome::Noop { .. }
+                        | PodCleanupOutcome::StreamAbsent { .. } => {}
                     }
                     report.outcomes.push(outcome);
                 }
@@ -1071,8 +1182,8 @@ where
 }
 
 /// Complete RBAC permission specification of `workspace-controller` matching `SPEC.md` §5.6 items
-/// (1)–(4), used to enforce `W37` (zero `delete` verbs on `namespaces`, `persistentvolumeclaims`,
-/// or `persistentvolumes`).
+/// (1)–(4), used to verify `W37` (zero `delete` verbs on `namespaces`, `persistentvolumeclaims`,
+/// or `persistentvolumes` and zero privilege-escalation verbs).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ControllerRbacSpec {
     /// Item (1): per-Stream namespace-scoped `Role` in `stream-<name>`.
@@ -1193,9 +1304,12 @@ pub fn spec_controller_rbac(stream: &StreamName, webhook_secret_name: &str) -> C
     }
 }
 
-/// Verifies `W37` over an arbitrary RBAC rule list: fails closed if ANY rule grants `delete`,
-/// `deletecollection`, or `*` on `namespaces`, `persistentvolumeclaims`, `persistentvolumes`, or
-/// `*` (including any subresource) in the core API group (`""` or `"*"`).
+/// Verifies `W37` over an arbitrary RBAC rule list (e.g. rendered installation/boundary chart RBAC
+/// manifests): fails closed if ANY rule grants:
+/// - `delete`, `deletecollection`, or `*` on `namespaces`, `persistentvolumeclaims`,
+///   `persistentvolumes`, or `*` (including subresources) in the core API group (`""` or `"*"`), or
+/// - privilege-escalation paths (`bind`, `escalate`, `impersonate`, or write verbs on `roles`,
+///   `rolebindings`, `clusterroles`, `clusterrolebindings`) that could bypass `W37`.
 pub fn verify_rbac_rules_w37(rules: &[PolicyRule]) -> Result<(), LifecycleError> {
     const PROTECTED_RESOURCES: [&str; 4] = [
         "namespaces",
@@ -1203,32 +1317,86 @@ pub fn verify_rbac_rules_w37(rules: &[PolicyRule]) -> Result<(), LifecycleError>
         "persistentvolumes",
         "*",
     ];
-    const FORBIDDEN_VERBS: [&str; 3] = ["delete", "deletecollection", "*"];
+    const DELETE_VERBS: [&str; 3] = ["delete", "deletecollection", "*"];
+    const ESCALATION_VERBS: [&str; 3] = ["bind", "escalate", "impersonate"];
+    const RBAC_WRITE_VERBS: [&str; 6] = [
+        "create",
+        "update",
+        "patch",
+        "delete",
+        "deletecollection",
+        "*",
+    ];
+    const RBAC_RESOURCES: [&str; 5] = [
+        "roles",
+        "rolebindings",
+        "clusterroles",
+        "clusterrolebindings",
+        "*",
+    ];
 
     for rule in rules {
+        // 1. Direct escalation verbs (`bind`, `escalate`, `impersonate`) are forbidden anywhere.
+        if let Some(verb) = rule
+            .verbs
+            .iter()
+            .find(|v| ESCALATION_VERBS.contains(&v.as_str()))
+        {
+            let resource = rule
+                .resources
+                .as_deref()
+                .and_then(|r| r.first())
+                .cloned()
+                .unwrap_or_else(|| "*".to_owned());
+            return Err(LifecycleError::ForbiddenRbacVerb {
+                resource,
+                verb: verb.clone(),
+            });
+        }
+
+        // 2. Direct delete verbs on protected core resources (`namespaces`, `persistentvolumeclaims`,
+        //    `persistentvolumes`, or `*`).
         let covers_core_group = rule
             .api_groups
             .as_deref()
             .is_some_and(|groups| groups.iter().any(|g| g.is_empty() || g == "*"));
-        if !covers_core_group {
-            continue;
+        if covers_core_group
+            && let Some(verb) = rule
+                .verbs
+                .iter()
+                .find(|v| DELETE_VERBS.contains(&v.as_str()))
+        {
+            for resource in rule.resources.as_deref().unwrap_or(&[]) {
+                let base_resource = resource.split('/').next().unwrap_or(resource.as_str());
+                if PROTECTED_RESOURCES.contains(&base_resource) {
+                    return Err(LifecycleError::ForbiddenRbacVerb {
+                        resource: resource.clone(),
+                        verb: verb.clone(),
+                    });
+                }
+            }
         }
 
-        let forbidden_verb = rule
-            .verbs
-            .iter()
-            .find(|v| FORBIDDEN_VERBS.contains(&v.as_str()));
-        let Some(verb) = forbidden_verb else {
-            continue;
-        };
-
-        for resource in rule.resources.as_deref().unwrap_or(&[]) {
-            let base_resource = resource.split('/').next().unwrap_or(resource.as_str());
-            if PROTECTED_RESOURCES.contains(&base_resource) {
-                return Err(LifecycleError::ForbiddenRbacVerb {
-                    resource: resource.clone(),
-                    verb: verb.clone(),
-                });
+        // 3. Mutating verbs on host RBAC resources could escalate to namespace/PVC/PV deletion.
+        let covers_rbac_group = rule.api_groups.as_deref().is_some_and(|groups| {
+            groups
+                .iter()
+                .any(|g| g == "rbac.authorization.k8s.io" || g == "*")
+        });
+        if covers_rbac_group
+            && let Some(verb) = rule
+                .verbs
+                .iter()
+                .find(|v| RBAC_WRITE_VERBS.contains(&v.as_str()))
+        {
+            for resource in rule.resources.as_deref().unwrap_or(&[]) {
+                let base_resource = resource.split('/').next().unwrap_or(resource.as_str());
+                if RBAC_RESOURCES.contains(&base_resource) {
+                    return Err(LifecycleError::ForbiddenRbacVerb {
+                        resource: resource.clone(),
+                        verb: verb.clone(),
+                    });
+                }
             }
         }
     }
@@ -1281,7 +1449,7 @@ pub(crate) fn span_ids<S: Span>(span: &S) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use k8s_openapi::api::core::v1::PodStatus;
+    use k8s_openapi::api::core::v1::{PodSpec, PodStatus};
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
     use std::collections::BTreeMap;
 
@@ -1341,7 +1509,37 @@ mod tests {
     }
 
     #[test]
-    fn spec_controller_rbac_passes_w37_and_rejects_planted_delete_verbs() {
+    fn effective_grace_period_preserves_shorter_pod_spec_and_caps_longer_or_zero() {
+        let short_pod = Pod {
+            spec: Some(PodSpec {
+                termination_grace_period_seconds: Some(5),
+                ..PodSpec::default()
+            }),
+            ..Pod::default()
+        };
+        assert_eq!(effective_pod_grace_period(&short_pod, 30), 5);
+
+        let long_pod = Pod {
+            spec: Some(PodSpec {
+                termination_grace_period_seconds: Some(120),
+                ..PodSpec::default()
+            }),
+            ..Pod::default()
+        };
+        assert_eq!(effective_pod_grace_period(&long_pod, 25), 25);
+
+        let zero_pod = Pod {
+            spec: Some(PodSpec {
+                termination_grace_period_seconds: Some(0),
+                ..PodSpec::default()
+            }),
+            ..Pod::default()
+        };
+        assert_eq!(effective_pod_grace_period(&zero_pod, 30), 30);
+    }
+
+    #[test]
+    fn spec_controller_rbac_passes_w37_and_rejects_planted_delete_or_escalation_verbs() {
         let stream = StreamName::parse("harbor").unwrap();
         let spec = spec_controller_rbac(&stream, "webhook-hmac");
         assert!(verify_controller_rbac_spec_w37(&spec).is_ok());
@@ -1361,5 +1559,17 @@ mod tests {
             let err = verify_rbac_rules_w37(&planted).unwrap_err();
             assert_eq!(err.code(), "lifecycle-w37-forbidden-rbac-verb");
         }
+
+        // Escalation paths (impersonate / bind / RBAC writes) are also refused.
+        let escalation = vec![PolicyRule {
+            api_groups: Some(vec!["rbac.authorization.k8s.io".to_owned()]),
+            resources: Some(vec!["clusterrolebindings".to_owned()]),
+            verbs: vec!["create".to_owned()],
+            ..PolicyRule::default()
+        }];
+        assert_eq!(
+            verify_rbac_rules_w37(&escalation).unwrap_err().code(),
+            "lifecycle-w37-forbidden-rbac-verb"
+        );
     }
 }

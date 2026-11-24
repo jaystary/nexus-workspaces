@@ -8,14 +8,14 @@
 //! - `ClusterRole/workspace-members`: full `cluster-admin` rules for `access: admin`, or
 //!   Kubernetes built-in read-only `view` rules (explicitly excluding `secrets` and all write
 //!   verbs) for `access: gitops`.
-//! - `ClusterRoleBinding/workspace-members`: binds the Stream's `Group` subjects rendered from
+//! - `ClusterRoleBinding/workspace-members`: binds the Stream's `Group` subject rendered from
 //!   `installation.identity.groupScheme` (`{factory}`, `{stream}`, `{role}`) to the immutable
 //!   `roleRef: ClusterRole/workspace-members`.
 
 use core::fmt;
 use core::future::Future;
 use core::str::FromStr;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use k8s_openapi::api::core::v1::{Namespace, Secret};
@@ -28,9 +28,10 @@ use opentelemetry::{KeyValue, global};
 use tokio::sync::watch;
 use tokio::time::MissedTickBehavior;
 use workspace_model::config::ControllerConfig;
-use workspace_model::domain::{AccessMode, DnsLabel, Lifecycle, StreamName, validate_dns_label};
+use workspace_model::domain::{AccessMode, DnsLabel, Lifecycle, StreamName};
 use workspace_model::{LOCAL_OPERATIONAL_TASK_LABEL, MAX_FACTORY_NAME_LEN};
 
+use crate::delivery::adapter::validate_dns_subdomain;
 use crate::rbac::client_guard::{
     CLUSTER_ROLE_KIND, GROUP_SUBJECT_KIND, RBAC_API_GROUP, RbacError, ServerUrlPolicy,
     VIRTUAL_RBAC_FIELD_MANAGER, VirtualClientFactory, VirtualClusterRbacStore, VirtualRbacGuard,
@@ -50,9 +51,6 @@ pub const MAX_RBAC_RESYNC_SECS: u64 = 3_600;
 /// Maximum permitted `groupScheme` string length (`schemas/installation.schema.json`).
 pub const MAX_GROUP_SCHEME_LEN: usize = 256;
 
-/// Maximum DNS subdomain length in Kubernetes label prefixes (`<= 253` bytes).
-const MAX_LABEL_PREFIX_LEN: usize = 253;
-
 /// Universal configuration for the virtual `workspace-members` RBAC reconciler (`W7`, `W15`).
 ///
 /// Contains zero hardcoded installation, Factory, Stream, label-prefix, or group-scheme strings.
@@ -62,7 +60,6 @@ pub struct VirtualRbacConfig {
     factory_name: DnsLabel,
     label_prefix: String,
     group_scheme: String,
-    extra_roles: Vec<String>,
     resync_interval: Duration,
     server_url_policy: ServerUrlPolicy,
 }
@@ -111,26 +108,9 @@ impl VirtualRbacConfig {
             factory_name,
             label_prefix,
             group_scheme,
-            extra_roles: Vec::new(),
             resync_interval,
             server_url_policy: ServerUrlPolicy::InClusterStream,
         })
-    }
-
-    /// Configures optional additional `{role}` tokens to bind alongside the Stream's `access` role.
-    pub fn with_extra_roles<I, S>(mut self, roles: I) -> Result<Self, RbacError>
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        let mut validated = BTreeSet::new();
-        for raw in roles {
-            let role = raw.into();
-            validate_role_token(&role)?;
-            validated.insert(role);
-        }
-        self.extra_roles = validated.into_iter().collect();
-        Ok(self)
     }
 
     /// Overrides the virtual API server URL verification policy (production defaults to
@@ -210,23 +190,13 @@ impl VirtualRbacConfig {
             None => DEFAULT_RBAC_RESYNC_SECS,
         };
 
-        let mut cfg = Self::new(
+        let cfg = Self::new(
             installation_name,
             factory_name,
             label_prefix,
             group_scheme,
             Duration::from_secs(resync_secs),
         )?;
-
-        if let Some(raw_extra) = non_empty("WORKSPACE_CONTROLLER_RBAC_EXTRA_ROLES") {
-            let roles = raw_extra
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect::<Vec<_>>();
-            cfg = cfg.with_extra_roles(roles)?;
-        }
 
         Ok(Some(cfg))
     }
@@ -303,8 +273,8 @@ impl VirtualRbacConfig {
         format!("vc-{}-access", stream.as_str())
     }
 
-    /// Renders a single OIDC group name from `installation.identity.groupScheme` using
-    /// `{factory}`, `{stream}`, and `{role}` with zero hardcoded paths (`W7`).
+    /// Renders an OIDC group name from `installation.identity.groupScheme` using `{factory}`,
+    /// `{stream}`, and `{role}` with zero hardcoded paths (`W7`).
     #[must_use]
     pub fn render_group_name(&self, stream: &StreamName, role: &str) -> String {
         self.group_scheme
@@ -313,25 +283,16 @@ impl VirtualRbacConfig {
             .replace("{role}", role)
     }
 
-    /// Computes the deterministic, deduplicated, sorted list of Kubernetes RBAC `Group` subjects
-    /// bound to `ClusterRoleBinding/workspace-members` for `(stream, access)`.
+    /// Computes the deterministic Kubernetes RBAC `Group` subject list bound to
+    /// `ClusterRoleBinding/workspace-members` for `(stream, access)`.
     #[must_use]
     pub fn group_subjects_for(&self, stream: &StreamName, access: AccessMode) -> Vec<Subject> {
-        let mut group_names = BTreeSet::new();
-        group_names.insert(self.render_group_name(stream, access.as_str()));
-        for extra_role in &self.extra_roles {
-            group_names.insert(self.render_group_name(stream, extra_role));
-        }
-
-        group_names
-            .into_iter()
-            .map(|name| Subject {
-                api_group: Some(RBAC_API_GROUP.to_owned()),
-                kind: GROUP_SUBJECT_KIND.to_owned(),
-                name,
-                namespace: None,
-            })
-            .collect()
+        vec![Subject {
+            api_group: Some(RBAC_API_GROUP.to_owned()),
+            kind: GROUP_SUBJECT_KIND.to_owned(),
+            name: self.render_group_name(stream, access.as_str()),
+            namespace: None,
+        }]
     }
 }
 
@@ -378,33 +339,6 @@ pub fn validate_group_scheme(scheme: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn validate_role_token(role: &str) -> Result<(), RbacError> {
-    if role.is_empty()
-        || role.len() > 64
-        || !role
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
-    {
-        return Err(RbacError::InvalidConfig {
-            field: "extraRoles",
-            reason: "each role token must be 1..=64 characters of [A-Za-z0-9_.-]",
-        });
-    }
-    Ok(())
-}
-
-fn validate_dns_subdomain(value: &str) -> Result<(), &'static str> {
-    if value.is_empty() || value.len() > MAX_LABEL_PREFIX_LEN {
-        return Err("must be a non-empty DNS subdomain of at most 253 characters");
-    }
-    for label in value.split('.') {
-        if validate_dns_label(label, 63).is_err() {
-            return Err("every dot-separated segment must be a valid lowercase RFC 1123 DNS label");
-        }
-    }
-    Ok(())
-}
-
 /// Builds the fixed `RoleRef` targeting `ClusterRole/workspace-members` (`SPEC.md` §5.7).
 #[must_use]
 pub fn workspace_members_role_ref() -> RoleRef {
@@ -419,10 +353,18 @@ pub fn workspace_members_role_ref() -> RoleRef {
 /// `D13`, `W15`):
 /// - [`AccessMode::Admin`]: full Kubernetes `cluster-admin` rules (`*` API groups/resources/verbs
 ///   and `*` non-resource URLs).
-/// - [`AccessMode::Gitops`]: Kubernetes built-in read-only `view` rules (`get`, `list`, `watch` on
-///   non-Secret core, `apps`, `autoscaling`, `batch`, `discovery.k8s.io`, `events.k8s.io`,
-///   `networking.k8s.io`, and `policy` resources — explicitly excluding `secrets`, `pods/exec`,
-///   `pods/attach`, `pods/portforward`, `serviceaccounts/token`, and all mutating verbs).
+/// - [`AccessMode::Gitops`]: explicit Kubernetes 1.35 built-in read-only `view` rules (`get`,
+///   `list`, `watch` on non-Secret core, `apps`, `autoscaling`, `batch`, `discovery.k8s.io`,
+///   `events.k8s.io`, `networking.k8s.io`, and `policy` resources — explicitly excluding `secrets`,
+///   `pods/exec`, `pods/attach`, `pods/portforward`, `serviceaccounts/token`, and all mutating
+///   verbs).
+///
+/// shortcut: static Kubernetes 1.35 `view` rule list is applied directly instead of an
+/// `aggregationRule` (`rbac.authorization.k8s.io/aggregate-to-view`) so in-cluster charts or
+/// ClusterRoles carrying `aggregate-to-view: "true"` cannot silently widen `gitops` grants to
+/// `secrets` or write verbs and so `clusterrole-aggregation-controller` cannot race SSA ownership
+/// of `rules`, review and update rules alongside ring Kubernetes minor version upgrades and align
+/// `SPEC.md` §5.7 wording.
 #[must_use]
 pub fn workspace_members_policy_rules(access: AccessMode) -> Vec<PolicyRule> {
     match access {
@@ -642,10 +584,17 @@ pub trait SourceAccessSecretReader: Send + Sync {
 }
 
 /// Production read-only [`RbacStreamDiscovery`] backed by cluster-scoped `Api<Namespace>`.
+///
+/// shortcut: resolves each Stream's `access` mode from an explicit declaration-backed map when
+/// supplied or from the `<labelPrefix>/access` host namespace label (failing closed if neither is
+/// present rather than guessing `admin` or silently downgrading); emit `<labelPrefix>/access` in
+/// the boundary chart (`WS3b`) and `SPEC.md` §4.4 item 1 or attach the Git declaration reader in
+/// `WS8a`.
 #[derive(Clone)]
 pub struct KubeRbacStreamDiscovery {
     namespaces: Api<Namespace>,
     config: VirtualRbacConfig,
+    declared_access: BTreeMap<StreamName, AccessMode>,
 }
 
 impl KubeRbacStreamDiscovery {
@@ -655,7 +604,19 @@ impl KubeRbacStreamDiscovery {
         Self {
             namespaces: Api::all(client),
             config,
+            declared_access: BTreeMap::new(),
         }
+    }
+
+    /// Supplies authoritative per-Stream `access` modes read from Stream declarations (used when a
+    /// host `stream-<name>` Namespace does not carry `<labelPrefix>/access`).
+    #[must_use]
+    pub fn with_declared_access(
+        mut self,
+        declared_access: BTreeMap<StreamName, AccessMode>,
+    ) -> Self {
+        self.declared_access = declared_access;
+        self
     }
 }
 
@@ -670,7 +631,9 @@ impl RbacStreamDiscovery for KubeRbacStreamDiscovery {
 
         let mut snapshots = Vec::new();
         for ns in &list.items {
-            if let Some(snap) = parse_rbac_stream_namespace(&self.config, ns) {
+            if let Some(snap) =
+                parse_rbac_stream_namespace_with_fallback(&self.config, ns, &self.declared_access)
+            {
                 snapshots.push(snap);
             }
         }
@@ -691,7 +654,9 @@ impl RbacStreamDiscovery for KubeRbacStreamDiscovery {
 
         Ok(maybe_ns
             .as_ref()
-            .and_then(|ns| parse_rbac_stream_namespace(&self.config, ns))
+            .and_then(|ns| {
+                parse_rbac_stream_namespace_with_fallback(&self.config, ns, &self.declared_access)
+            })
             .filter(|snap| snap.name == *stream))
     }
 }
@@ -730,6 +695,18 @@ impl SourceAccessSecretReader for KubeSourceAccessSecretReader {
 pub fn parse_rbac_stream_namespace(
     config: &VirtualRbacConfig,
     ns: &Namespace,
+) -> Option<RbacStreamSnapshot> {
+    parse_rbac_stream_namespace_with_fallback(config, ns, &BTreeMap::new())
+}
+
+/// Parses a host [`Namespace`] into an [`RbacStreamSnapshot`], resolving `access` from
+/// `<labelPrefix>/access` or falling back to `declared_access` when the namespace carries only
+/// `SPEC.md` §4.4 item 1 labels (failing closed if both disagree or neither provides a valid mode).
+#[must_use]
+pub fn parse_rbac_stream_namespace_with_fallback(
+    config: &VirtualRbacConfig,
+    ns: &Namespace,
+    declared_access: &BTreeMap<StreamName, AccessMode>,
 ) -> Option<RbacStreamSnapshot> {
     if ns.metadata.deletion_timestamp.is_some() {
         return None;
@@ -794,23 +771,42 @@ pub fn parse_rbac_stream_namespace(
     };
 
     let access_key = config.access_label_key();
-    let Some(raw_access) = labels.get(&access_key) else {
-        tracing::warn!(
-            event = "rbac_stream_namespace_ignored",
-            reason = "missing_access_label",
-            namespace = ns_name,
-            stream = %stream,
-        );
-        return None;
+    let label_access = match labels.get(&access_key) {
+        Some(raw) => match AccessMode::from_str(raw) {
+            Ok(mode) => Some(mode),
+            Err(_) => {
+                tracing::warn!(
+                    event = "rbac_stream_namespace_ignored",
+                    reason = "invalid_access_label",
+                    namespace = ns_name,
+                    stream = %stream,
+                );
+                return None;
+            }
+        },
+        None => None,
     };
-    let Ok(access) = AccessMode::from_str(raw_access) else {
-        tracing::warn!(
-            event = "rbac_stream_namespace_ignored",
-            reason = "invalid_access_label",
-            namespace = ns_name,
-            stream = %stream,
-        );
-        return None;
+
+    let access = match (label_access, declared_access.get(&stream).copied()) {
+        (Some(lbl), Some(decl)) if lbl != decl => {
+            tracing::warn!(
+                event = "rbac_stream_namespace_ignored",
+                reason = "access_label_declaration_mismatch",
+                namespace = ns_name,
+                stream = %stream,
+            );
+            return None;
+        }
+        (Some(mode), _) | (None, Some(mode)) => mode,
+        (None, None) => {
+            tracing::warn!(
+                event = "rbac_stream_namespace_ignored",
+                reason = "missing_access_mode",
+                namespace = ns_name,
+                stream = %stream,
+            );
+            return None;
+        }
     };
 
     Some(RbacStreamSnapshot {
@@ -1246,6 +1242,24 @@ fn log_rbac_outcome<S: Span>(
                 event = "virtual_rbac_stream_absent",
                 task_id = LOCAL_OPERATIONAL_TASK_LABEL,
                 stream = %stream,
+                trace_id = trace_id,
+                span_id = span_id,
+            );
+        }
+        Err(err @ RbacError::ImmutableRoleRefDrift { .. }) => {
+            span.set_attribute(KeyValue::new("workspace.error_code", err.code()));
+            span.set_attribute(KeyValue::new(
+                "workspace.alert",
+                "manual_remediation_required",
+            ));
+            tracing::error!(
+                event = "virtual_rbac_immutable_roleref_drift",
+                alert = "manual_remediation_required",
+                task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                stream = %stream,
+                error_code = err.code(),
+                error_class = err.class().as_str(),
+                detail = %err,
                 trace_id = trace_id,
                 span_id = span_id,
             );
