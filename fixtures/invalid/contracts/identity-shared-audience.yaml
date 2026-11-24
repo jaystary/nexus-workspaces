@@ -103,8 +103,8 @@ samplePayloads:
     human: true
   workloadAssertion:
     iss: https://sa.lagerplanung.streams.nordwerk.example.org
-    sub: stream-lagerplanung-workload
-    aud: https://id.nordwerk.example.org/realms/nordwerk/protocol/openid-connect/token
+    sub: system:serviceaccount:default:workload
+    aud: https://id.nordwerk.example.org/realms/nordwerk
     jti: nw-assert-20261123-0001
     exp: 1795479000
     iat: 1795478400
