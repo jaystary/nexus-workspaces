@@ -1,0 +1,21 @@
+{{- /* Feature: WS9 */ -}}
+{{- /* Classes an installation names in storage.controlPlaneClass and storage.volumeSnapshotClass (SPEC.md section 4.2). */ -}}
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: {{ .Values.storageClassName | quote }}
+  labels:
+    {{- include "snapshots.labels" . | nindent 4 }}
+provisioner: hostpath.csi.k8s.io
+reclaimPolicy: Retain
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: false
+---
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshotClass
+metadata:
+  name: {{ .Values.volumeSnapshotClassName | quote }}
+  labels:
+    {{- include "snapshots.labels" . | nindent 4 }}
+driver: hostpath.csi.k8s.io
+deletionPolicy: Delete

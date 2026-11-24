@@ -1,0 +1,257 @@
+{{- /* Feature: WS9 */ -}}
+{{- /* Upstream kubernetes-csi/csi-driver-host-path v1.19.0 deploy/kubernetes-1.35/hostpath (plugin, CSIDriver, */ -}}
+{{- /* sidecar RBAC), without csi-resizer, livenessprobe and snapshot-metadata, and without leader election: */ -}}
+{{- /* one replica on one node, so the sidecars need no Lease Roles. */ -}}
+{{- $ns := .Values.namespace -}}
+{{- $sa := "csi-hostpathplugin" -}}
+apiVersion: storage.k8s.io/v1
+kind: CSIDriver
+metadata:
+  name: hostpath.csi.k8s.io
+  labels:
+    {{- include "snapshots.labels" . | nindent 4 }}
+spec:
+  volumeLifecycleModes:
+    - Persistent
+  podInfoOnMount: true
+  fsGroupPolicy: File
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $sa }}
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "snapshots.labels" . | nindent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ printf "%s-external-provisioner" .Release.Name | quote }}
+  labels:
+    {{- include "snapshots.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["persistentvolumes"]
+    verbs: ["get", "list", "watch", "create", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["get", "list", "watch", "update"]
+  - apiGroups: ["storage.k8s.io"]
+    resources: ["storageclasses"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["list", "watch", "create", "update", "patch"]
+  - apiGroups: ["snapshot.storage.k8s.io"]
+    resources: ["volumesnapshots"]
+    verbs: ["get", "list", "watch", "update"]
+  - apiGroups: ["snapshot.storage.k8s.io"]
+    resources: ["volumesnapshotcontents"]
+    verbs: ["get", "list"]
+  - apiGroups: ["storage.k8s.io"]
+    resources: ["csinodes"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["storage.k8s.io"]
+    resources: ["volumeattachments"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ printf "%s-external-attacher" .Release.Name | quote }}
+  labels:
+    {{- include "snapshots.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["persistentvolumes"]
+    verbs: ["get", "list", "watch", "patch"]
+  - apiGroups: ["storage.k8s.io"]
+    resources: ["csinodes"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["storage.k8s.io"]
+    resources: ["volumeattachments"]
+    verbs: ["get", "list", "watch", "patch"]
+  - apiGroups: ["storage.k8s.io"]
+    resources: ["volumeattachments/status"]
+    verbs: ["patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ printf "%s-external-snapshotter" .Release.Name | quote }}
+  labels:
+    {{- include "snapshots.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["list", "watch", "create", "update", "patch"]
+  - apiGroups: ["snapshot.storage.k8s.io"]
+    resources: ["volumesnapshotclasses"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["snapshot.storage.k8s.io"]
+    resources: ["volumesnapshotcontents"]
+    verbs: ["get", "list", "watch", "update", "patch"]
+  - apiGroups: ["snapshot.storage.k8s.io"]
+    resources: ["volumesnapshotcontents/status"]
+    verbs: ["update", "patch"]
+{{- range $role := list "external-provisioner" "external-attacher" "external-snapshotter" }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ printf "%s-%s" $.Release.Name $role | quote }}
+  labels:
+    {{- include "snapshots.labels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ printf "%s-%s" $.Release.Name $role | quote }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $sa }}
+    namespace: {{ $ns | quote }}
+{{- end }}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: csi-hostpathplugin
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "snapshots.labels" . | nindent 4 }}
+    app.kubernetes.io/name: csi-hostpathplugin
+spec:
+  serviceName: csi-hostpathplugin
+  # The hostpath driver keeps every volume on the node it runs on: one replica only.
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: csi-hostpathplugin
+  template:
+    metadata:
+      labels:
+        {{- include "snapshots.labels" . | nindent 8 }}
+        app.kubernetes.io/name: csi-hostpathplugin
+    spec:
+      serviceAccountName: {{ $sa }}
+      containers:
+        - name: hostpath
+          image: {{ include "snapshots.pinnedImage" (dict "name" "hostpathPlugin" "ref" .Values.images.hostpathPlugin) | quote }}
+          args:
+            - "--drivername=hostpath.csi.k8s.io"
+            - "--v=2"
+            - "--endpoint=$(CSI_ENDPOINT)"
+            - "--nodeid=$(KUBE_NODE_NAME)"
+          env:
+            - name: CSI_ENDPOINT
+              value: unix:///csi/csi.sock
+            - name: KUBE_NODE_NAME
+              valueFrom:
+                fieldRef:
+                  apiVersion: v1
+                  fieldPath: spec.nodeName
+          # The plugin mounts volumes into kubelet's pod directories (upstream runs it privileged).
+          securityContext:
+            privileged: true
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - mountPath: /csi
+              name: socket-dir
+            - mountPath: /var/lib/kubelet/pods
+              mountPropagation: Bidirectional
+              name: mountpoint-dir
+            - mountPath: /var/lib/kubelet/plugins
+              mountPropagation: Bidirectional
+              name: plugins-dir
+            - mountPath: /csi-data-dir
+              name: csi-data-dir
+            - mountPath: /dev
+              name: dev-dir
+        - name: node-driver-registrar
+          image: {{ include "snapshots.pinnedImage" (dict "name" "nodeDriverRegistrar" "ref" .Values.images.nodeDriverRegistrar) | quote }}
+          args:
+            - "--v=2"
+            - "--csi-address=/csi/csi.sock"
+            - "--kubelet-registration-path=/var/lib/kubelet/plugins/csi-hostpath/csi.sock"
+          env:
+            - name: KUBE_NODE_NAME
+              valueFrom:
+                fieldRef:
+                  apiVersion: v1
+                  fieldPath: spec.nodeName
+          securityContext:
+            privileged: true
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - mountPath: /csi
+              name: socket-dir
+            - mountPath: /registration
+              name: registration-dir
+        - name: csi-attacher
+          image: {{ include "snapshots.pinnedImage" (dict "name" "csiAttacher" "ref" .Values.images.csiAttacher) | quote }}
+          args:
+            - "--v=2"
+            - "--csi-address=/csi/csi.sock"
+          securityContext:
+            privileged: true
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - mountPath: /csi
+              name: socket-dir
+        - name: csi-provisioner
+          image: {{ include "snapshots.pinnedImage" (dict "name" "csiProvisioner" "ref" .Values.images.csiProvisioner) | quote }}
+          args:
+            - "--v=2"
+            - "--csi-address=/csi/csi.sock"
+            - "--feature-gates=Topology=true"
+          securityContext:
+            privileged: true
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - mountPath: /csi
+              name: socket-dir
+        - name: csi-snapshotter
+          image: {{ include "snapshots.pinnedImage" (dict "name" "csiSnapshotter" "ref" .Values.images.csiSnapshotter) | quote }}
+          args:
+            - "--v=2"
+            - "--csi-address=/csi/csi.sock"
+          securityContext:
+            privileged: true
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - mountPath: /csi
+              name: socket-dir
+      volumes:
+        - name: socket-dir
+          hostPath:
+            path: /var/lib/kubelet/plugins/csi-hostpath
+            type: DirectoryOrCreate
+        - name: mountpoint-dir
+          hostPath:
+            path: /var/lib/kubelet/pods
+            type: DirectoryOrCreate
+        - name: registration-dir
+          hostPath:
+            path: /var/lib/kubelet/plugins_registry
+            type: Directory
+        - name: plugins-dir
+          hostPath:
+            path: /var/lib/kubelet/plugins
+            type: Directory
+        - name: csi-data-dir
+          hostPath:
+            path: {{ .Values.dataDir | quote }}
+            type: DirectoryOrCreate
+        - name: dev-dir
+          hostPath:
+            path: /dev
+            type: Directory

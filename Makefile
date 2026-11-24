@@ -1,5 +1,5 @@
 # Feature: WS0b, WS-INST-1, WS-INST-3, WS-INST-4. Offline verification entry points for local work and CI.
-.PHONY: pre-ci check-rules check-tests check-helm check-rust deny deny-install helm-install verify-kernel-live verify-identity-live e2e-sandbox kani-proofs controller-image throwaway-base-up throwaway-base-down throwaway-core-up throwaway-core-down
+.PHONY: pre-ci check-rules check-tests check-helm check-rust deny deny-install helm-install verify-kernel-live verify-identity-live e2e-sandbox kani-proofs controller-image throwaway-base-up throwaway-base-down throwaway-core-up throwaway-core-down throwaway-snapshots-up throwaway-snapshots-down
 
 export DENY_VERSION = 0.20.2
 DENY_SHA256_X86_64 = 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
@@ -348,3 +348,10 @@ throwaway-core-up:
 
 throwaway-core-down:
 	bash deploy/throwaway-host/scripts/core-down.sh
+
+# Feature: WS9. Snapshot-capable CSI add-on for the throwaway host (after throwaway-base-up; single node only).
+throwaway-snapshots-up:
+	bash deploy/throwaway-snapshots/scripts/up.sh
+
+throwaway-snapshots-down:
+	bash deploy/throwaway-snapshots/scripts/down.sh
