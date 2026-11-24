@@ -33,8 +33,7 @@ pub const DEFAULT_SA_TOKEN_PATH: &str = "/var/run/secrets/kubernetes.io/servicea
 pub const RFC7523_JWT_BEARER_ASSERTION_TYPE: &str =
     "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
 
-/// Default timeout for token-endpoint and Admin REST API HTTP requests (*(Vorschlag)*; kept
-/// strictly below `serve.rs` `WORKER_STEPDOWN_TIMEOUT` so step-down drains in-flight writes).
+/// Default timeout for each token-endpoint and Admin REST API HTTP request (*(Vorschlag)*).
 pub const DEFAULT_KEYCLOAK_REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// Default early-refresh margin before an exchanged bearer access token expires (*(Vorschlag)*).
@@ -677,10 +676,11 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
         let canonical_jwks = jwks.to_canonical_json()?;
         let (idp, client) = self.find_owned_registration(&name, stream, issuer).await?;
 
-        // shortcut: the Keycloak Admin REST API exposes no optimistic-concurrency ETag;
-        // `DEFAULT_KEYCLOAK_REQUEST_TIMEOUT` (4 s) is kept below `serve.rs`
-        // `WORKER_STEPDOWN_TIMEOUT` (5 s) so an outgoing leader drains before Lease handoff, and
-        // the periodic resync converges any rare partition overlap.
+        // shortcut: the Keycloak Admin REST API exposes no optimistic-concurrency ETag, and an
+        // upsert of up to five requests outlasts `serve.rs` `WORKER_STEPDOWN_TIMEOUT` (2 s), so a
+        // step-down can abort it between writes. Each write is idempotent and the next pass
+        // re-reads both objects, so an aborted upsert or delete is resumed and two leaders
+        // writing at once converge to the same objects; replace with ETags if Keycloak offers them.
         let idp_outcome = match idp {
             None => {
                 let mut obj = Map::new();

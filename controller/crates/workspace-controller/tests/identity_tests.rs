@@ -1953,6 +1953,71 @@ async fn planted_global_issuer_fault_is_caught_by_cross_stream_isolation_check()
     let _ = fs::remove_dir_all(sa_path.parent().unwrap());
 }
 
+/// A step-down can abort a registration or a removal between its writes; the next pass resumes.
+#[tokio::test]
+async fn aborted_two_object_writes_resume_on_the_next_pass() {
+    let ctrl_key = TestRsaKeypair::from_prime_offsets("host-ctrl-rs", KEY_PAIR_CONTROLLER);
+    let key = TestRsaKeypair::from_prime_offsets("resume-k1", KEY_PAIR_STREAM_A_V1);
+    let host_issuer = "https://kubernetes.default.svc.cluster.local";
+    let entry_domain = "streams.resume-inst.example.org";
+    let server = MockKeycloakServer::start(
+        "resume-realm",
+        "workspace-controller-rs",
+        &ctrl_key,
+        host_issuer,
+        false,
+    )
+    .await;
+    let ctrl_jwt =
+        make_controller_sa_jwt(&ctrl_key, host_issuer, &server.realm_issuer(), "rs-0001");
+    let sa_path = write_temp_sa_token("ws6-resume", &ctrl_jwt);
+    let adapter = KeycloakIdentityAdapter::new(
+        server.adapter_config(sa_path.clone(), StreamClientIdTemplate::default()),
+    )
+    .unwrap();
+    let fetcher = MapJwksFetcher::default();
+    fetcher.set_keys("resume", &[&key]);
+    let reconciler = IdentityReconciler::new(
+        IdentityReconcilerConfig::new(entry_domain).unwrap(),
+        fetcher,
+        adapter,
+    );
+    let stream = StreamName::parse("resume").unwrap();
+    let reconcile = |lifecycle| {
+        let target = StreamIdentityTarget::new(stream.clone(), lifecycle);
+        let reconciler = &reconciler;
+        async move { reconciler.reconcile_stream(&target).await.unwrap().action }
+    };
+    let drop_client = || server.state.lock().unwrap().clients.clear();
+
+    // Registration aborted after the identity provider: the next pass creates the client.
+    assert_eq!(reconcile(Lifecycle::Active).await, ReconcileAction::Created);
+    drop_client();
+    assert_eq!(reconcile(Lifecycle::Active).await, ReconcileAction::Created);
+    let jwt = make_workload_sa_jwt(&key, &stream, entry_domain, &server.realm_issuer());
+    assert_eq!(
+        server
+            .present_workload_assertion("stream-resume", &jwt)
+            .await
+            .0,
+        200
+    );
+
+    // Removal aborted after the client: the next pass removes the identity provider.
+    drop_client();
+    assert_eq!(
+        reconcile(Lifecycle::Detached).await,
+        ReconcileAction::Deleted
+    );
+    assert!(server.state.lock().unwrap().idps.is_empty());
+    assert_eq!(
+        reconcile(Lifecycle::Detached).await,
+        ReconcileAction::AlreadyAbsent
+    );
+
+    let _ = fs::remove_dir_all(sa_path.parent().unwrap());
+}
+
 // ============================================================================
 // Proof 4: Key Rotation (Overlap + Retirement) & Idempotent No-op Resync
 // ============================================================================
