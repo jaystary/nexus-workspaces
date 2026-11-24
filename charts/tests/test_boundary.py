@@ -630,6 +630,19 @@ def audit_boundary_manifests(
         expected_objects.add(("Application", f"stream-{name}-root"))
     expected_objects.update(("NetworkPolicy", n) for n in expected_std_nps)
     expected_objects.update(("CiliumNetworkPolicy", n) for n in expected_cilium_nps)
+    if stream["access"] == "admin" and lifecycle != "detached":
+        expected_objects.update(
+            {
+                ("ServiceAccount", f"{release}-snapshot"),
+                ("Role", f"{release}-snapshot"),
+                ("RoleBinding", f"{release}-snapshot"),
+                ("CronJob", f"{release}-snapshot"),
+                ("ServiceAccount", f"{release}-presync-snapshot"),
+                ("Role", f"{release}-presync-snapshot"),
+                ("RoleBinding", f"{release}-presync-snapshot"),
+                ("Job", f"{release}-presync-snapshot"),
+            }
+        )
 
     actual_objects = set(by_kind_name.keys())
     for extra in sorted(actual_objects - expected_objects):
