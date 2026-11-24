@@ -83,6 +83,7 @@ installation:
     apiServerCidrs:
     - 192.0.2.10/32
     - 192.0.2.11/32
+    apiServerPort: 6443
     dns:
       namespace: dns-system
       podSelector:

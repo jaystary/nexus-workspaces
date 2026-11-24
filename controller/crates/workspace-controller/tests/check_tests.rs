@@ -388,12 +388,13 @@ fn u18_matrix_matches_charts_pins_vcluster_ring_defaults_and_enforces_host_minor
 
 fn expected_schema_code_for_invalid_fixture(category: &str, fname: &str) -> &'static str {
     match (category, fname) {
-        // installation (28)
+        // installation (31)
         ("installation", "extra-top-level-property.yaml")
         | ("installation", "extra-installation-property.yaml")
         | ("installation", "task-budget-field.yaml")
         | ("installation", "price-field-in-usage-kinds.yaml") => "schema-unknown-field",
         ("installation", "bad-schema-version.yaml")
+        | ("installation", "invalid-cni-policy-kind.yaml")
         | ("installation", "invalid-provisioner.yaml") => "schema-invalid-const",
         ("installation", "factory-name-31-chars.yaml")
         | ("installation", "identity-missing-group-scheme-placeholder.yaml")
@@ -414,9 +415,11 @@ fn expected_schema_code_for_invalid_fixture(category: &str, fname: &str) -> &'st
         ("installation", "host-cidrs-mode-empty-cidrs.yaml")
         | ("installation", "empty-pod-selector.yaml") => "schema-empty-collection",
         ("installation", "host-cidrs-mode-missing-cidrs.yaml")
+        | ("installation", "host-cidrs-mode-missing-port.yaml")
         | ("installation", "host-missing-cni-policy-kind.yaml")
         | ("installation", "missing-coredns-image.yaml") => "schema-missing-field",
-        ("installation", "host-cnientity-with-cidrs.yaml") => "schema-host-egress-invalid",
+        ("installation", "host-cnientity-with-cidrs.yaml")
+        | ("installation", "host-cnientity-with-port.yaml") => "schema-host-egress-invalid",
         ("installation", "negative-model-tokens.yaml")
         | ("installation", "zero-snapshot-interval.yaml") => "schema-out-of-range",
         // stream (31)
@@ -463,10 +466,10 @@ fn expected_schema_code_for_invalid_fixture(category: &str, fname: &str) -> &'st
 }
 
 #[test]
-fn exact_schema_parity_rejects_all_65_invalid_declaration_fixtures() {
+fn exact_schema_parity_rejects_all_68_invalid_declaration_fixtures() {
     let invalid_root = fixtures_dir().join("invalid");
     let categories = [
-        ("installation", 28usize),
+        ("installation", 31usize),
         ("stream", 31usize),
         ("tombstones", 6usize),
     ];
@@ -575,7 +578,7 @@ fn exact_schema_parity_rejects_all_65_invalid_declaration_fixtures() {
             assert_eq!(report.status, CheckStatus::Failed);
         }
     }
-    assert_eq!(total_checked, 65);
+    assert_eq!(total_checked, 68);
 
     // 3. Positive schema boundary corpus (exact max lengths and boundary values must pass).
     let pr_boundary = PrFixture::from_vocab("nordwerk");

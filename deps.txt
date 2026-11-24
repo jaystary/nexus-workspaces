@@ -1,5 +1,5 @@
 # Maintenance-gate ledger for every external toolchain, tool, action, crate, chart, and image.
-# Feature: WS0b, WS1a, WS4a
+# Feature: WS0b, WS1a, WS4a, WS6, WS8a
 #
 # Gate rules (AGENTS.md; kernel REPORT.md section 8.2):
 #   - Not archived; a commit within 6 months; a release within 12 months
@@ -16,7 +16,9 @@
 
 toolchain | rust | 1.99.1 | 2026-10-16 | 122310 | rust-lang (org) | Apache-2.0 OR MIT | pass | https://github.com/rust-lang/rust/releases/tag/1.99.1
 tool | cargo-deny | 0.20.2 | 2026-07-09 | 2505 | EmbarkStudios (org) | Apache-2.0 OR MIT | pass | https://github.com/EmbarkStudios/cargo-deny/releases/tag/0.20.2
+tool | helm | 3.22.1 | 2026-10-15 | 30468 | helm (org) | Apache-2.0 | pass | https://github.com/helm/helm/releases/tag/v3.22.1
 action | actions/checkout | 3d3c42e5aac5ba805825da76410c181273ba90b1 | 2026-07-20 | 9038 | actions (org) | MIT | pass | https://github.com/actions/checkout/releases/tag/v7.0.1
+
 # Feature: WS1a — vCluster OSS chart and mirrored container images.
 # vCluster 0.37.7 is pinned because 0.38.0 (released 2026-11-17) is younger than 7 days on 2026-11-23 UTC
 # and becomes eligible from 2026-11-24 UTC. Upstream publishes the Helm chart archive at
@@ -34,7 +36,9 @@ image | docker.io/coredns/coredns | 1.15.0@sha256:0a9d8c8ddf34347eb59aad9a8784f0
 # Optional sync.toHost.pods.rewriteHosts initContainer image (replaces upstream EOL alpine:3.20; identical OCI index digest on docker.io/library/alpine:3.24.4; omit and disable if U7 finds a restricted-PSS conflict).
 image | mirror.gcr.io/library/alpine | 3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf | 2026-11-05 | 1314 | alpinelinux (org) | MIT | pass | https://github.com/alpinelinux/docker-alpine/commit/0c9af76133a2dd9a31dedf3600e423087b29a879
 
-# Feature: WS4a — Rust controller workspace direct crates.
+# Feature: WS4a, WS6 — Rust controller workspace direct crates.
+crate | futures-util | 0.3.34 | 2026-08-11 | 5945 | rust-lang (org) | MIT OR Apache-2.0 | pass | https://github.com/rust-lang/futures-rs/releases/tag/0.3.34
+crate | http | 1.5.0 | 2026-07-29 | 1391 | hyperium (org) | MIT OR Apache-2.0 | pass | https://github.com/hyperium/http/releases/tag/v1.5.0
 crate | k8s-openapi | 0.29.0 | 2026-10-28 | 446 | Arnavion (+4 contributors) | Apache-2.0 | exception:D11 | https://github.com/Arnavion/k8s-openapi/releases/tag/v0.29.0
 crate | kube | 5.1.0 | 2026-11-12 | 3869 | kube-rs (org) | Apache-2.0 | pass | https://github.com/kube-rs/kube/releases/tag/5.1.0
 crate | opentelemetry | 0.33.1 | 2026-10-09 | 2777 | open-telemetry (org) | Apache-2.0 | pass | https://github.com/open-telemetry/opentelemetry-rust/releases/tag/opentelemetry-0.33.1
@@ -46,3 +50,8 @@ crate | serde_json | 1.0.154 | 2026-10-11 | 5686 | serde-rs (org) | MIT OR Apach
 crate | tokio | 1.54.1 | 2026-10-21 | 33771 | tokio-rs (org) | MIT | pass | https://github.com/tokio-rs/tokio/releases/tag/tokio-1.54.1
 crate | tracing | 0.1.44 | 2025-12-18 | 7018 | tokio-rs (org) | MIT | pass | https://github.com/tokio-rs/tracing/releases/tag/tracing-0.1.44
 crate | tracing-subscriber | 0.3.23 | 2026-03-13 | 7018 | tokio-rs (org) | MIT | pass | https://github.com/tokio-rs/tracing/releases/tag/tracing-subscriber-0.3.23
+
+# Feature: WS8a — Direct crypto and TLS crates (already present in Cargo.lock via kube/ring + rustls-tls; zero new transitive crates).
+# Note: ring 0.17.14 is the latest upstream crates.io release (active commits through 2026-11-07 by 6 committers) and is already the pinned transitive crypto provider of kube/rustls.
+crate | ring | 0.17.14 | 2025-03-11 | 4150 | briansmith (+5 contributors) | Apache-2.0 AND ISC | pass | https://crates.io/crates/ring/0.17.14
+crate | rustls | 0.23.46 | 2026-10-14 | 7783 | rustls (org) | Apache-2.0 OR ISC OR MIT | pass | https://github.com/rustls/rustls/releases/tag/v/0.23.46
