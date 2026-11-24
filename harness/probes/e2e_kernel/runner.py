@@ -1419,6 +1419,7 @@ class DualPlaneE2eRunner:
                     "ws8a_real_forgejo_gate_refuses_without_approval",
                     ci_status == 201
                     and checked is not None
+                    and (checked.get("creator") or {}).get("login") == controller_user
                     and refused is not None
                     and refused.get("status") == "failure"
                     and "at least one peer approval is required" in str(refused.get("description"))
