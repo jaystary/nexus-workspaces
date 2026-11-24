@@ -602,7 +602,9 @@ def snapshot_under_lock():
 
     pvc_code, pvc = k8s_request("GET", f"/api/v1/namespaces/{NS}/persistentvolumeclaims/{PVC_NAME}", allow_404=True)
     if pvc_code == 404:
-        log(f"PVC {PVC_NAME} does not exist yet; skipping snapshot")
+        if replicas > 0:
+            raise SnapshotFailure("pvc-missing", f"PVC {PVC_NAME} is missing while StatefulSet {RELEASE} wants {replicas} replica(s)")
+        log(f"PVC {PVC_NAME} does not exist while stopped; skipping snapshot")
         return 0
     pvc_phase = (pvc.get("status") or {}).get("phase")
     if pvc_phase != "Bound":
@@ -888,7 +890,9 @@ spec:
                   ephemeral-storage: 64Mi
 ---
 # Self-contained PreSync hook RBAC (wave -1) so PreSync never deadlocks on detached->active re-attach
-# or first rollout before Sync-phase resources exist (Argo CD runs PreSync before Sync).
+# or first rollout before Sync-phase resources exist (Argo CD runs PreSync before Sync). Argo CD deletes the
+# hook RBAC when the sync operation ends either way and the Job when it succeeds, so nothing of the hook
+# outlives a sync into lifecycle detached; a failed Job stays for inspection until ttlSecondsAfterFinished.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -896,7 +900,7 @@ metadata:
   namespace: {{ $ns | quote }}
   annotations:
     argocd.argoproj.io/hook: PreSync
-    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation,HookSucceeded,HookFailed
     argocd.argoproj.io/sync-wave: "-1"
   labels:
     {{- include "boundary.commonLabels" . | nindent 4 }}
@@ -912,7 +916,7 @@ metadata:
   namespace: {{ $ns | quote }}
   annotations:
     argocd.argoproj.io/hook: PreSync
-    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation,HookSucceeded,HookFailed
     argocd.argoproj.io/sync-wave: "-1"
   labels:
     {{- include "boundary.commonLabels" . | nindent 4 }}
@@ -960,7 +964,7 @@ metadata:
   namespace: {{ $ns | quote }}
   annotations:
     argocd.argoproj.io/hook: PreSync
-    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation,HookSucceeded,HookFailed
     argocd.argoproj.io/sync-wave: "-1"
   labels:
     {{- include "boundary.commonLabels" . | nindent 4 }}
@@ -983,7 +987,7 @@ metadata:
   namespace: {{ $ns | quote }}
   annotations:
     argocd.argoproj.io/hook: PreSync
-    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation,HookSucceeded
     argocd.argoproj.io/sync-wave: "0"
   labels:
     {{- include "boundary.commonLabels" . | nindent 4 }}
@@ -993,6 +997,8 @@ metadata:
 spec:
   backoffLimit: 0
   activeDeadlineSeconds: {{ $activeDeadline }}
+  # A failed hook Job is the evidence of a blocked upgrade; one day (Vorschlag) to read it, then it goes.
+  ttlSecondsAfterFinished: 86400
   template:
     metadata:
       labels:

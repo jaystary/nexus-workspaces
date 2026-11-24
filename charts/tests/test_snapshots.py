@@ -404,8 +404,11 @@ def audit_snapshot_manifests(
             ann = (obj.get("metadata") or {}).get("annotations") or {}
             if ann.get("argocd.argoproj.io/hook") != "PreSync":
                 violations.append(f"PRESYNC_RBAC_HOOK {hook_kind}/{presync_name}: missing hook: PreSync")
-            if ann.get("argocd.argoproj.io/hook-delete-policy") != "BeforeHookCreation":
-                violations.append(f"PRESYNC_RBAC_DELETE_POLICY {hook_kind}/{presync_name}: missing BeforeHookCreation")
+            if ann.get("argocd.argoproj.io/hook-delete-policy") != "BeforeHookCreation,HookSucceeded,HookFailed":
+                violations.append(
+                    f"PRESYNC_RBAC_DELETE_POLICY {hook_kind}/{presync_name}: hook RBAC must go after every sync "
+                    "(BeforeHookCreation,HookSucceeded,HookFailed)"
+                )
             if ann.get("argocd.argoproj.io/sync-wave") != "-1":
                 violations.append(f"PRESYNC_RBAC_WAVE {hook_kind}/{presync_name}: expected sync-wave '-1'")
 
@@ -455,14 +458,17 @@ def audit_snapshot_manifests(
         ann = (job.get("metadata") or {}).get("annotations") or {}
         if ann.get("argocd.argoproj.io/hook") != "PreSync":
             violations.append(f"PRESYNC_HOOK_ANNOTATION: expected 'PreSync', found {ann.get('argocd.argoproj.io/hook')!r}")
-        if ann.get("argocd.argoproj.io/hook-delete-policy") != "BeforeHookCreation":
+        if ann.get("argocd.argoproj.io/hook-delete-policy") != "BeforeHookCreation,HookSucceeded":
             violations.append(
-                f"PRESYNC_DELETE_POLICY: expected 'BeforeHookCreation', found {ann.get('argocd.argoproj.io/hook-delete-policy')!r}"
+                "PRESYNC_DELETE_POLICY: expected 'BeforeHookCreation,HookSucceeded', "
+                f"found {ann.get('argocd.argoproj.io/hook-delete-policy')!r}"
             )
         if ann.get("argocd.argoproj.io/sync-wave") != "0":
             violations.append(f"PRESYNC_JOB_WAVE: expected sync-wave '0', found {ann.get('argocd.argoproj.io/sync-wave')!r}")
         jspec = job.get("spec") or {}
         violations.extend(_audit_run_budget(jspec, "PreSyncJob"))
+        if not isinstance(jspec.get("ttlSecondsAfterFinished"), int) or jspec["ttlSecondsAfterFinished"] <= 0:
+            violations.append("PRESYNC_TTL: a failed hook Job must expire (ttlSecondsAfterFinished), also after a detach")
         if jspec.get("backoffLimit") != 0:
             violations.append(f"PRESYNC_BACKOFF_LIMIT: expected 0 so failures block sync fast, found {jspec.get('backoffLimit')!r}")
         violations.extend(
@@ -837,6 +843,19 @@ class AdminSnapshotTests(unittest.TestCase):
             v = audit_snapshot_manifests(mutated, nw_inst, admin_stream, self.compliance)
             self.assertTrue(any("PRESYNC_RBAC_WAVE" in m for m in v), v)
 
+        with self.subTest(fault="hook Role kept after a sync (orphaned on detach)"):
+            mutated = copy.deepcopy(admin_docs)
+            role = next(d for d in mutated if d["kind"] == "Role" and d["metadata"]["name"] == "vc-versand-presync-snapshot")
+            role["metadata"]["annotations"]["argocd.argoproj.io/hook-delete-policy"] = "BeforeHookCreation"
+            v = audit_snapshot_manifests(mutated, nw_inst, admin_stream, self.compliance)
+            self.assertTrue(any("PRESYNC_RBAC_DELETE_POLICY" in m for m in v), v)
+
+        with self.subTest(fault="failed hook Job never expires"):
+            mutated = copy.deepcopy(admin_docs)
+            del next(d for d in mutated if d["kind"] == "Job")["spec"]["ttlSecondsAfterFinished"]
+            v = audit_snapshot_manifests(mutated, nw_inst, admin_stream, self.compliance)
+            self.assertTrue(any("PRESYNC_TTL" in m for m in v), v)
+
         with self.subTest(fault="grant update on statefulsets (W6 violation)"):
             mutated = copy.deepcopy(admin_docs)
             role = next(d for d in mutated if d["kind"] == "Role" and d["metadata"]["name"] == "vc-versand-snapshot")
@@ -1060,6 +1079,18 @@ class AdminSnapshotTests(unittest.TestCase):
                 self.assertIn("ERROR[terminated]", err)
                 self.assertEqual(len(st.created_snapshots), 1)
                 self.assertEqual((st.deleted_snapshots, st.leases), (st.created_snapshots, {}))
+
+            with self.subTest(edge="a missing claim of a running control plane fails, a stopped one skips"):
+                st = DRILL.MockClusterState(statefulset=old_sts, pvc=None, pod=ready_pod)
+                p = DRILL.execute_rendered_runner(presync_script, presync_env, st, tmp_dir, cert_p, key_p)
+                self.assertNotEqual(p.returncode, 0)
+                self.assertIn("ERROR[pvc-missing]", p.stderr)
+                stopped = copy.deepcopy(old_sts)
+                stopped["spec"]["replicas"] = 0
+                st = DRILL.MockClusterState(statefulset=stopped, pvc=None, pod=None)
+                p = DRILL.execute_rendered_runner(sched_script, sched_env, st, tmp_dir, cert_p, key_p)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertEqual((st.created_snapshots, st.leases), ([], {}))
 
             with self.subTest(edge="Pod not Ready aborts online snapshot (L4)"):
                 unready_pod = {
