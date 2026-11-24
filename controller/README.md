@@ -4,7 +4,7 @@ Cargo workspace for the workspace layer's single Rust controller (`SPEC.md` D9, 
 
 ## Layout
 
-- `crates/workspace-model/`: pure library crate containing typed domain primitives (`StreamName`, `OfferServiceName`, `Lifecycle`, `AccessMode`, `PoolKind`, `RuntimeKind`), typed errors and `Redacted<T>`, the strict-YAML subset reader built on `saphyr-parser` (D20), and the typed `ControllerConfig` loader. Strictly zero Kubernetes, async runtime, or network dependencies.
+- `crates/workspace-model/`: pure library crate containing typed domain primitives (`StreamName`, `OfferServiceName`, `Lifecycle`, `AccessMode`, `PoolKind`, `RuntimeKind`), typed errors and `Redacted<T>`, the strict-YAML subset reader with `SpanMap` coordinates built on `saphyr-parser` (D20), exact integer resource quantities and format validators, the `U18` Kubernetes compatibility matrix, Draft 2020-12 schema-equivalent declaration validators, cross-Stream/PR-diff validation (`WS4b`), and the typed `ControllerConfig` loader. Strictly zero Kubernetes, async runtime, or network dependencies.
 - `crates/workspace-controller/`: single Rust controller binary (`workspace-controller`) with `check` and `serve` subcommands, structured JSON logging on `stderr`, direct OpenTelemetry SDK tracing with Mode C graceful degradation, HTTP `/healthz` and `/readyz` probes, namespace-scoped `coordination.k8s.io/v1` `Lease` leader election (clock-skew-safe observed-record algorithm), and bounded `SIGTERM`/`SIGINT` graceful drain.
 
 ## Usage
@@ -12,7 +12,7 @@ Cargo workspace for the workspace layer's single Rust controller (`SPEC.md` D9, 
 Offline declaration check (zero network; exit `0` valid, `1` declaration findings, `2` CLI/tool error):
 
 ```sh
-workspace-controller check --base <base-dir> --head <head-dir> [--format json|text]
+workspace-controller check --base <base-dir> --head <head-dir> [--format json|text] [--u18-matrix <path>] [--host-k8s-minor <X.Y>]
 ```
 
 In-cluster controller runtime:

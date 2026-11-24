@@ -1,0 +1,2458 @@
+//! Typed declaration models and Draft 2020-12 schema-equivalent validators (`SPEC.md` §§4.1–4.3).
+//!
+//! Feature: WS4b
+//!
+//! Enforces 1-to-1 parity with `schemas/{installation,stream,tombstones}.schema.json` using pure
+//! Rust validation with zero external schema-engine crates, attaching exact 1-based `(line, col)`
+//! source coordinates from [`SpanMap`].
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::WORKSPACE_SCHEMA_VERSION;
+use crate::domain::{AccessMode, Lifecycle, PoolKind, RuntimeKind};
+use crate::quantities::{
+    CpuMillicores, ExactBytes, K8sVersion, MAX_SAFE_MODEL_TOKENS, UrlSchemeKind, is_cidr,
+    is_cni_policy_kind, is_dns_label, is_dns_subdomain, is_entry_domain, is_factory_name,
+    is_git_revision, is_group_claim, is_group_scheme, is_identity_client_id, is_k8s_label_key,
+    is_k8s_label_value, is_kernel_audience, is_namespaced_dns_label, is_namespaced_service_name,
+    is_namespaced_subdomain, is_oci_chart_ref, is_offer_service_name, is_pinned_image_ref,
+    is_provider_name, is_qualified_dns_name, is_relative_repo_path, is_spiffe_id,
+    is_status_context, is_stream_name, is_trust_domain, is_url_path, is_usage_kind_name,
+    is_usage_kind_unit, is_valid_url, parse_ring_key,
+};
+use crate::strict_yaml::{SpanMap, join_index, join_pointer};
+
+/// Which declaration tree produced a finding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TreeSide {
+    Base,
+    Head,
+}
+
+/// Structured diagnostic entry emitted by declaration validation and `workspace-controller check`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValidationFinding {
+    pub code: String,
+    pub side: TreeSide,
+    pub path: String,
+    pub line: usize,
+    pub column: usize,
+    pub rule_ref: String,
+    pub message: String,
+}
+
+impl ValidationFinding {
+    /// Creates a new finding with explicit coordinates and rule reference.
+    #[must_use]
+    pub fn new(
+        code: impl Into<String>,
+        side: TreeSide,
+        path: impl Into<String>,
+        line: usize,
+        column: usize,
+        rule_ref: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            code: code.into(),
+            side,
+            path: path.into(),
+            line,
+            column,
+            rule_ref: rule_ref.into(),
+            message: message.into(),
+        }
+    }
+}
+
+/// Validated `tombstones.yaml` declaration (`SPEC.md` §§4.1, 4.6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TombstonesFile {
+    pub tombstones: Vec<String>,
+}
+
+/// Validated `streams/<name>.yaml` declaration (`SPEC.md` §§4.1, 4.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamFile {
+    pub stream: StreamSpec,
+}
+
+/// Validated `stream` block inside `streams/<name>.yaml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamSpec {
+    pub name: String,
+    pub lifecycle: Lifecycle,
+    pub size: String,
+    pub pool: PoolKind,
+    pub runtime: RuntimeKind,
+    pub access: AccessMode,
+    pub uses_kernel: bool,
+    pub data_class: String,
+    pub model_tokens_per_day: u64,
+    pub delivery: Option<StreamDeliverySpec>,
+    pub offers: Vec<OfferSpec>,
+    pub reaches: Vec<ReachSpec>,
+    pub ring: u64,
+}
+
+/// Validated `stream.delivery` block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamDeliverySpec {
+    pub repo: String,
+    pub path: String,
+    pub revision: String,
+}
+
+/// Validated `stream.offers[]` item.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct OfferSpec {
+    pub namespace: String,
+    pub service: String,
+    pub port: u16,
+    pub output_data_class: Option<String>,
+}
+
+/// Validated `stream.reaches[]` item.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ReachSpec {
+    pub stream: String,
+    pub service: String,
+    pub port: u16,
+}
+
+/// Validated `installation.yaml` declaration (`SPEC.md` §§4.1, 4.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallationFile {
+    pub installation: InstallationSpec,
+}
+
+/// Validated `installation` block inside `installation.yaml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallationSpec {
+    pub name: String,
+    pub factory: String,
+    pub model_tokens_per_day: u64,
+    pub capacity: CapacitySpec,
+    pub identity: IdentitySpec,
+    pub git: GitSpec,
+    pub delivery: DeliverySpec,
+    pub controller: ControllerSpec,
+    pub registry: RegistrySpec,
+    pub core: CoreSpec,
+    pub entry: EntrySpec,
+    pub host: HostSpec,
+    pub storage: StorageSpec,
+    pub rings: BTreeMap<u64, RingPin>,
+    pub sizes: BTreeMap<String, SizeClass>,
+    pub pools: PoolsSpec,
+    pub runtimes: RuntimesSpec,
+    pub data_classes: Vec<String>,
+    pub hosted_model_clearance: String,
+    pub declassifications: Vec<DeclassificationSpec>,
+    pub snapshots: SnapshotsSpec,
+    pub label_prefix: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapacitySpec {
+    pub cpu: CpuMillicores,
+    pub memory: ExactBytes,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdentityTarget {
+    InCluster {
+        service: String,
+        pod_selector: BTreeMap<String, String>,
+    },
+    ExternalCidrs(Vec<String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentitySpec {
+    pub issuer: String,
+    pub port: u16,
+    pub target: IdentityTarget,
+    pub admin_url: String,
+    pub token_proxy_path: String,
+    pub group_claim: String,
+    pub group_scheme: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitSpec {
+    pub declaration_repo: String,
+    pub api_url: String,
+    pub provider: String,
+    pub status_context: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliverySpec {
+    pub namespace: String,
+    pub pod_selector: BTreeMap<String, String>,
+    pub catalog_sources: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControllerSpec {
+    pub namespace: String,
+    pub pod_selector: BTreeMap<String, String>,
+    pub service_account: String,
+    pub identity_client_id: String,
+    pub webhook_secret_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegistrySpec {
+    pub url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreServiceEndpoint {
+    pub service: String,
+    pub port: u16,
+    pub pod_selector: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageKindSpec {
+    pub name: String,
+    pub unit: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageKindsSpec {
+    pub cpu: UsageKindSpec,
+    pub memory: UsageKindSpec,
+    pub storage: UsageKindSpec,
+    pub own_node: UsageKindSpec,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreSpec {
+    pub kernel: CoreServiceEndpoint,
+    pub gateway: CoreServiceEndpoint,
+    pub telemetry: CoreServiceEndpoint,
+    pub kernel_audience: String,
+    pub trust_domain: String,
+    pub kernel_spiffe_id: String,
+    pub controller_spiffe_id: String,
+    pub spiffe_trust_bundle_config_map: String,
+    pub metrics_query: String,
+    pub usage_kinds: UsageKindsSpec,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntrySpec {
+    pub gateway: String,
+    pub data_plane_namespace: String,
+    pub pod_selector: BTreeMap<String, String>,
+    pub domain: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApiServerEgressMode {
+    CniEntity,
+    Cidrs,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostDnsSpec {
+    pub namespace: String,
+    pub pod_selector: BTreeMap<String, String>,
+    pub port: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostSpec {
+    pub api_server_egress: ApiServerEgressMode,
+    pub cni_policy_kind: String,
+    pub api_server_cidrs: Vec<String>,
+    pub dns: HostDnsSpec,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StorageSpec {
+    pub control_plane_class: String,
+    pub volume_snapshot_class: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RingImages {
+    pub vcluster: String,
+    pub kubernetes: String,
+    pub coredns: String,
+    pub rewrite_hosts: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RingPin {
+    pub vcluster_chart: String,
+    pub boundary_chart: String,
+    pub kubernetes_version: K8sVersion,
+    pub images: RingImages,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlPlaneQuota {
+    pub cpu: CpuMillicores,
+    pub memory: ExactBytes,
+    pub storage: ExactBytes,
+    pub ephemeral_storage: ExactBytes,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkloadsQuota {
+    pub cpu: CpuMillicores,
+    pub memory: ExactBytes,
+    pub storage: ExactBytes,
+    pub ephemeral_storage: ExactBytes,
+    pub pods: u64,
+    pub claims: u64,
+    pub objects: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SizeClass {
+    pub control_plane: ControlPlaneQuota,
+    pub workloads: WorkloadsQuota,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeSelectorPool {
+    pub node_selector: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnPoolSpec {
+    pub provisioner: String,
+    pub node_class: String,
+    pub sandboxed_node_class: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoolsSpec {
+    pub control_plane: NodeSelectorPool,
+    pub shared: NodeSelectorPool,
+    pub own: OwnPoolSpec,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimesSpec {
+    pub allowed: Vec<String>,
+    pub sandboxed: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DeclassificationSpec {
+    pub stream: String,
+    pub service: String,
+    pub output_data_class: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotsSpec {
+    pub every_hours: u64,
+    pub keep: u64,
+}
+
+struct ValidatorCtx<'a> {
+    file_path: &'a str,
+    side: TreeSide,
+    spans: &'a SpanMap,
+    findings: Vec<ValidationFinding>,
+}
+
+impl<'a> ValidatorCtx<'a> {
+    fn new(file_path: &'a str, side: TreeSide, spans: &'a SpanMap) -> Self {
+        Self {
+            file_path,
+            side,
+            spans,
+            findings: Vec::new(),
+        }
+    }
+
+    fn err_val(&mut self, pointer: &str, code: &str, rule_ref: &str, message: impl Into<String>) {
+        let (line, column) = self.spans.value_span(pointer);
+        self.findings.push(ValidationFinding::new(
+            code,
+            self.side,
+            self.file_path,
+            line,
+            column,
+            rule_ref,
+            message,
+        ));
+    }
+
+    fn err_key(&mut self, pointer: &str, code: &str, rule_ref: &str, message: impl Into<String>) {
+        let (line, column) = self.spans.key_span(pointer);
+        self.findings.push(ValidationFinding::new(
+            code,
+            self.side,
+            self.file_path,
+            line,
+            column,
+            rule_ref,
+            message,
+        ));
+    }
+
+    fn require_object<'v>(
+        &mut self,
+        val: &'v Value,
+        pointer: &str,
+    ) -> Option<&'v Map<String, Value>> {
+        match val.as_object() {
+            Some(map) => Some(map),
+            None => {
+                self.err_val(
+                    pointer,
+                    "schema-invalid-type",
+                    "schema",
+                    format!("`{}` must be a YAML mapping", display_ptr(pointer)),
+                );
+                None
+            }
+        }
+    }
+
+    fn check_closed_keys(&mut self, obj: &Map<String, Value>, pointer: &str, allowed: &[&str]) {
+        for key in obj.keys() {
+            if !allowed.contains(&key.as_str()) {
+                let key_ptr = join_pointer(pointer, key);
+                let safe_key: String = key.escape_debug().collect();
+                let rule_ref = if looks_like_w21_forbidden_key(key) {
+                    "W21"
+                } else {
+                    "schema"
+                };
+                self.err_key(
+                    &key_ptr,
+                    "schema-unknown-field",
+                    rule_ref,
+                    format!(
+                        "unexpected property `{safe_key}` at `{}` (additionalProperties: false)",
+                        display_ptr(pointer)
+                    ),
+                );
+            }
+        }
+    }
+
+    fn require_field<'v>(
+        &mut self,
+        obj: &'v Map<String, Value>,
+        parent_ptr: &str,
+        key: &str,
+    ) -> Option<&'v Value> {
+        match obj.get(key) {
+            Some(v) => Some(v),
+            None => {
+                self.err_key(
+                    parent_ptr,
+                    "schema-missing-field",
+                    "schema",
+                    format!(
+                        "missing required property `{key}` at `{}`",
+                        display_ptr(parent_ptr)
+                    ),
+                );
+                None
+            }
+        }
+    }
+
+    fn require_string(
+        &mut self,
+        obj: &Map<String, Value>,
+        parent_ptr: &str,
+        key: &str,
+    ) -> Option<String> {
+        let val = self.require_field(obj, parent_ptr, key)?;
+        let ptr = join_pointer(parent_ptr, key);
+        self.as_string(val, &ptr)
+    }
+
+    fn as_string(&mut self, val: &Value, pointer: &str) -> Option<String> {
+        match val.as_str() {
+            Some(s) => Some(s.to_owned()),
+            None => {
+                self.err_val(
+                    pointer,
+                    "schema-invalid-type",
+                    "schema",
+                    format!("`{}` must be a string", display_ptr(pointer)),
+                );
+                None
+            }
+        }
+    }
+
+    fn require_const_string(
+        &mut self,
+        obj: &Map<String, Value>,
+        parent_ptr: &str,
+        key: &str,
+        expected: &str,
+    ) -> Option<String> {
+        let s = self.require_string(obj, parent_ptr, key)?;
+        if s != expected {
+            let ptr = join_pointer(parent_ptr, key);
+            self.err_val(
+                &ptr,
+                "schema-invalid-const",
+                "schema",
+                format!("`{}` must equal `{expected}`", display_ptr(&ptr)),
+            );
+            return None;
+        }
+        Some(s)
+    }
+
+    fn require_bool(
+        &mut self,
+        obj: &Map<String, Value>,
+        parent_ptr: &str,
+        key: &str,
+    ) -> Option<bool> {
+        let val = self.require_field(obj, parent_ptr, key)?;
+        let ptr = join_pointer(parent_ptr, key);
+        match val.as_bool() {
+            Some(b) => Some(b),
+            None => {
+                self.err_val(
+                    &ptr,
+                    "schema-invalid-type",
+                    "schema",
+                    format!("`{}` must be a boolean", display_ptr(&ptr)),
+                );
+                None
+            }
+        }
+    }
+
+    fn require_u64_range(
+        &mut self,
+        obj: &Map<String, Value>,
+        parent_ptr: &str,
+        key: &str,
+        min: u64,
+        max: u64,
+    ) -> Option<u64> {
+        let val = self.require_field(obj, parent_ptr, key)?;
+        let ptr = join_pointer(parent_ptr, key);
+        self.as_u64_range(val, &ptr, min, max)
+    }
+
+    // shortcut: unsigned integer fields (`ring`, `pods`, `claims`, `objects`, `everyHours`,
+    // `keep`) are bounded to `u64::MAX` (strict-YAML integers are bounded to `i64::MAX`), which
+    // exceeds all practical Kubernetes object counts and ring numbers.
+    fn as_u64_range(&mut self, val: &Value, pointer: &str, min: u64, max: u64) -> Option<u64> {
+        let Some(num) = val.as_number() else {
+            self.err_val(
+                pointer,
+                "schema-invalid-type",
+                "schema",
+                format!("`{}` must be an integer", display_ptr(pointer)),
+            );
+            return None;
+        };
+        if let Some(u) = num.as_u64() {
+            if u < min || u > max {
+                self.err_val(
+                    pointer,
+                    "schema-out-of-range",
+                    "schema",
+                    format!("`{}` must be between {min} and {max}", display_ptr(pointer)),
+                );
+                return None;
+            }
+            return Some(u);
+        }
+        if num.is_i64() {
+            self.err_val(
+                pointer,
+                "schema-out-of-range",
+                "schema",
+                format!("`{}` must be between {min} and {max}", display_ptr(pointer)),
+            );
+            return None;
+        }
+        self.err_val(
+            pointer,
+            "schema-invalid-type",
+            "schema",
+            format!("`{}` must be an integer", display_ptr(pointer)),
+        );
+        None
+    }
+
+    fn require_port(
+        &mut self,
+        obj: &Map<String, Value>,
+        parent_ptr: &str,
+        key: &str,
+    ) -> Option<u16> {
+        let n = self.require_u64_range(obj, parent_ptr, key, 1, 65535)?;
+        u16::try_from(n).ok()
+    }
+
+    fn require_formatted_string<F>(
+        &mut self,
+        obj: &Map<String, Value>,
+        parent_ptr: &str,
+        key: &str,
+        predicate: F,
+        rule_ref: &str,
+        reason: &str,
+    ) -> Option<String>
+    where
+        F: FnOnce(&str) -> bool,
+    {
+        let s = self.require_string(obj, parent_ptr, key)?;
+        let ptr = join_pointer(parent_ptr, key);
+        if !predicate(&s) {
+            self.err_val(
+                &ptr,
+                "schema-invalid-format",
+                rule_ref,
+                format!("`{}` {reason}", display_ptr(&ptr)),
+            );
+            return None;
+        }
+        Some(s)
+    }
+
+    fn require_cpu(
+        &mut self,
+        obj: &Map<String, Value>,
+        parent_ptr: &str,
+        key: &str,
+    ) -> Option<CpuMillicores> {
+        let s = self.require_string(obj, parent_ptr, key)?;
+        let ptr = join_pointer(parent_ptr, key);
+        match CpuMillicores::parse(&s) {
+            Ok(q) => Some(q),
+            Err(msg) => {
+                self.err_val(
+                    &ptr,
+                    "schema-invalid-quantity",
+                    "schema",
+                    format!("`{}`: {msg}", display_ptr(&ptr)),
+                );
+                None
+            }
+        }
+    }
+
+    fn require_bytes(
+        &mut self,
+        obj: &Map<String, Value>,
+        parent_ptr: &str,
+        key: &str,
+    ) -> Option<ExactBytes> {
+        let s = self.require_string(obj, parent_ptr, key)?;
+        let ptr = join_pointer(parent_ptr, key);
+        match ExactBytes::parse(&s) {
+            Ok(q) => Some(q),
+            Err(msg) => {
+                self.err_val(
+                    &ptr,
+                    "schema-invalid-quantity",
+                    "schema",
+                    format!("`{}`: {msg}", display_ptr(&ptr)),
+                );
+                None
+            }
+        }
+    }
+
+    fn validate_k8s_label_map(
+        &mut self,
+        val: &Value,
+        pointer: &str,
+    ) -> Option<BTreeMap<String, String>> {
+        let map = self.require_object(val, pointer)?;
+        if map.is_empty() {
+            self.err_val(
+                pointer,
+                "schema-empty-collection",
+                "schema",
+                format!("`{}` must contain at least one label", display_ptr(pointer)),
+            );
+            return None;
+        }
+        let mut out = BTreeMap::new();
+        let mut ok = true;
+        for (k, v) in map {
+            let entry_ptr = join_pointer(pointer, k);
+            if !is_k8s_label_key(k) {
+                self.err_key(
+                    &entry_ptr,
+                    "schema-invalid-format",
+                    "schema",
+                    format!(
+                        "invalid Kubernetes label key at `{}`",
+                        display_ptr(&entry_ptr)
+                    ),
+                );
+                ok = false;
+            }
+            match v.as_str() {
+                Some(vs) if is_k8s_label_value(vs) => {
+                    out.insert(k.clone(), vs.to_owned());
+                }
+                Some(_) => {
+                    self.err_val(
+                        &entry_ptr,
+                        "schema-invalid-format",
+                        "schema",
+                        format!(
+                            "invalid Kubernetes label value at `{}`",
+                            display_ptr(&entry_ptr)
+                        ),
+                    );
+                    ok = false;
+                }
+                None => {
+                    self.err_val(
+                        &entry_ptr,
+                        "schema-invalid-type",
+                        "schema",
+                        format!(
+                            "Kubernetes label value at `{}` must be a string",
+                            display_ptr(&entry_ptr)
+                        ),
+                    );
+                    ok = false;
+                }
+            }
+        }
+        if ok { Some(out) } else { None }
+    }
+
+    fn require_k8s_label_map(
+        &mut self,
+        obj: &Map<String, Value>,
+        parent_ptr: &str,
+        key: &str,
+    ) -> Option<BTreeMap<String, String>> {
+        let val = self.require_field(obj, parent_ptr, key)?;
+        let ptr = join_pointer(parent_ptr, key);
+        self.validate_k8s_label_map(val, &ptr)
+    }
+
+    fn validate_unique_string_array<F>(
+        &mut self,
+        val: &Value,
+        pointer: &str,
+        min_items: usize,
+        mut predicate: F,
+        rule_ref: &str,
+        item_reason: &str,
+    ) -> Option<Vec<String>>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        let Some(arr) = val.as_array() else {
+            self.err_val(
+                pointer,
+                "schema-invalid-type",
+                "schema",
+                format!("`{}` must be a list", display_ptr(pointer)),
+            );
+            return None;
+        };
+        if arr.len() < min_items {
+            self.err_val(
+                pointer,
+                "schema-empty-collection",
+                "schema",
+                format!(
+                    "`{}` must contain at least {min_items} item(s)",
+                    display_ptr(pointer)
+                ),
+            );
+            return None;
+        }
+        let mut out = Vec::with_capacity(arr.len());
+        let mut seen = BTreeSet::new();
+        let mut ok = true;
+        for (idx, item) in arr.iter().enumerate() {
+            let item_ptr = join_index(pointer, idx);
+            let Some(s) = self.as_string(item, &item_ptr) else {
+                ok = false;
+                continue;
+            };
+            if !predicate(&s) {
+                self.err_val(
+                    &item_ptr,
+                    "schema-invalid-format",
+                    rule_ref,
+                    format!("`{}` {item_reason}", display_ptr(&item_ptr)),
+                );
+                ok = false;
+                continue;
+            }
+            if !seen.insert(s.clone()) {
+                self.err_val(
+                    &item_ptr,
+                    "schema-duplicate-item",
+                    rule_ref,
+                    format!("duplicate entry at `{}`", display_ptr(&item_ptr)),
+                );
+                ok = false;
+                continue;
+            }
+            out.push(s);
+        }
+        if ok { Some(out) } else { None }
+    }
+}
+
+fn display_ptr(pointer: &str) -> &str {
+    if pointer.is_empty() { "$" } else { pointer }
+}
+
+fn looks_like_w21_forbidden_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower.contains("budget")
+        || lower.contains("price")
+        || lower.contains("cost")
+        || lower.contains("currency")
+        || lower.contains("billing")
+}
+
+/// Validates a parsed `tombstones.yaml` value against `schemas/tombstones.schema.json`.
+#[must_use]
+pub fn validate_tombstones_value(
+    value: &Value,
+    spans: &SpanMap,
+    file_path: &str,
+    side: TreeSide,
+) -> (Option<TombstonesFile>, Vec<ValidationFinding>) {
+    let mut ctx = ValidatorCtx::new(file_path, side, spans);
+    let Some(root) = ctx.require_object(value, "") else {
+        return (None, ctx.findings);
+    };
+    ctx.check_closed_keys(root, "", &["schema", "tombstones"]);
+    let schema_ok = ctx
+        .require_const_string(root, "", "schema", WORKSPACE_SCHEMA_VERSION)
+        .is_some();
+    let tombstones = ctx.require_field(root, "", "tombstones").and_then(|v| {
+        ctx.validate_unique_string_array(
+            v,
+            "/tombstones",
+            0,
+            is_stream_name,
+            "W2",
+            "must be a 1..=35 character RFC 1035 Stream name",
+        )
+    });
+
+    let doc = if schema_ok && ctx.findings.is_empty() {
+        tombstones.map(|items| TombstonesFile { tombstones: items })
+    } else {
+        None
+    };
+    (doc, ctx.findings)
+}
+
+/// Validates a parsed `streams/<name>.yaml` value against `schemas/stream.schema.json`.
+#[must_use]
+pub fn validate_stream_value(
+    value: &Value,
+    spans: &SpanMap,
+    file_path: &str,
+    side: TreeSide,
+) -> (Option<StreamFile>, Vec<ValidationFinding>) {
+    let mut ctx = ValidatorCtx::new(file_path, side, spans);
+    let Some(root) = ctx.require_object(value, "") else {
+        return (None, ctx.findings);
+    };
+    ctx.check_closed_keys(root, "", &["schema", "stream"]);
+    let schema_ok = ctx
+        .require_const_string(root, "", "schema", WORKSPACE_SCHEMA_VERSION)
+        .is_some();
+
+    let stream_opt = ctx
+        .require_field(root, "", "stream")
+        .and_then(|v| ctx.require_object(v, "/stream"))
+        .and_then(|obj| validate_stream_spec(&mut ctx, obj));
+
+    let doc = if schema_ok && ctx.findings.is_empty() {
+        stream_opt.map(|stream| StreamFile { stream })
+    } else {
+        None
+    };
+    (doc, ctx.findings)
+}
+
+fn validate_stream_spec(
+    ctx: &mut ValidatorCtx<'_>,
+    obj: &Map<String, Value>,
+) -> Option<StreamSpec> {
+    const STREAM_KEYS: [&str; 13] = [
+        "name",
+        "lifecycle",
+        "size",
+        "pool",
+        "runtime",
+        "access",
+        "usesKernel",
+        "dataClass",
+        "modelTokensPerDay",
+        "delivery",
+        "offers",
+        "reaches",
+        "ring",
+    ];
+    ctx.check_closed_keys(obj, "/stream", &STREAM_KEYS);
+
+    let name = ctx.require_formatted_string(
+        obj,
+        "/stream",
+        "name",
+        is_stream_name,
+        "W2",
+        "must be a 1..=35 character RFC 1035 label starting with [a-z]",
+    );
+
+    let lifecycle = ctx
+        .require_string(obj, "/stream", "lifecycle")
+        .and_then(|s| match s.parse::<Lifecycle>() {
+            Ok(lc) => Some(lc),
+            Err(_) => {
+                ctx.err_val(
+                    "/stream/lifecycle",
+                    "schema-invalid-enum",
+                    "schema",
+                    "`/stream/lifecycle` must be one of active, draining, sleeping, detached",
+                );
+                None
+            }
+        });
+
+    let size = ctx.require_formatted_string(
+        obj,
+        "/stream",
+        "size",
+        is_dns_label,
+        "schema",
+        "must be a valid DNS label (1..=63)",
+    );
+
+    let pool =
+        ctx.require_string(obj, "/stream", "pool")
+            .and_then(|s| match s.parse::<PoolKind>() {
+                Ok(p) => Some(p),
+                Err(_) => {
+                    ctx.err_val(
+                        "/stream/pool",
+                        "schema-invalid-enum",
+                        "schema",
+                        "`/stream/pool` must be `shared` or `own`",
+                    );
+                    None
+                }
+            });
+
+    let runtime = ctx.require_string(obj, "/stream", "runtime").and_then(|s| {
+        match s.parse::<RuntimeKind>() {
+            Ok(r) => Some(r),
+            Err(_) => {
+                ctx.err_val(
+                    "/stream/runtime",
+                    "schema-invalid-enum",
+                    "schema",
+                    "`/stream/runtime` must be `default` or `sandboxed`",
+                );
+                None
+            }
+        }
+    });
+
+    let access =
+        ctx.require_string(obj, "/stream", "access")
+            .and_then(|s| match s.parse::<AccessMode>() {
+                Ok(a) => Some(a),
+                Err(_) => {
+                    ctx.err_val(
+                        "/stream/access",
+                        "schema-invalid-enum",
+                        "schema",
+                        "`/stream/access` must be `gitops` or `admin`",
+                    );
+                    None
+                }
+            });
+
+    let uses_kernel = ctx.require_bool(obj, "/stream", "usesKernel");
+
+    let data_class = ctx.require_formatted_string(
+        obj,
+        "/stream",
+        "dataClass",
+        is_dns_label,
+        "schema",
+        "must be a valid DNS label (1..=63)",
+    );
+
+    let model_tokens_per_day = ctx.require_u64_range(
+        obj,
+        "/stream",
+        "modelTokensPerDay",
+        0,
+        MAX_SAFE_MODEL_TOKENS,
+    );
+
+    let delivery = match obj.get("delivery") {
+        Some(v) => validate_stream_delivery(ctx, v),
+        None => None,
+    };
+
+    let offers = ctx
+        .require_field(obj, "/stream", "offers")
+        .and_then(|v| validate_offers(ctx, v));
+
+    let reaches = ctx
+        .require_field(obj, "/stream", "reaches")
+        .and_then(|v| validate_reaches(ctx, v));
+
+    let ring = ctx.require_u64_range(obj, "/stream", "ring", 0, u64::MAX);
+
+    Some(StreamSpec {
+        name: name?,
+        lifecycle: lifecycle?,
+        size: size?,
+        pool: pool?,
+        runtime: runtime?,
+        access: access?,
+        uses_kernel: uses_kernel?,
+        data_class: data_class?,
+        model_tokens_per_day: model_tokens_per_day?,
+        delivery,
+        offers: offers?,
+        reaches: reaches?,
+        ring: ring?,
+    })
+}
+
+fn validate_stream_delivery(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<StreamDeliverySpec> {
+    let ptr = "/stream/delivery";
+    let obj = ctx.require_object(val, ptr)?;
+    ctx.check_closed_keys(obj, ptr, &["repo", "path", "revision"]);
+    let repo = ctx.require_formatted_string(
+        obj,
+        ptr,
+        "repo",
+        |s| is_valid_url(s, UrlSchemeKind::HttpsOnly),
+        "W31",
+        "must be a valid https:// URL",
+    );
+    let path = ctx.require_formatted_string(
+        obj,
+        ptr,
+        "path",
+        is_relative_repo_path,
+        "W31",
+        "must be a relative repository path without `..` traversal",
+    );
+    let revision = ctx.require_formatted_string(
+        obj,
+        ptr,
+        "revision",
+        is_git_revision,
+        "schema",
+        "must be a valid Git revision name",
+    );
+    Some(StreamDeliverySpec {
+        repo: repo?,
+        path: path?,
+        revision: revision?,
+    })
+}
+
+fn validate_offers(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<Vec<OfferSpec>> {
+    let ptr = "/stream/offers";
+    let Some(arr) = val.as_array() else {
+        ctx.err_val(
+            ptr,
+            "schema-invalid-type",
+            "schema",
+            "`/stream/offers` must be a list",
+        );
+        return None;
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    let mut seen = BTreeSet::new();
+    let mut ok = true;
+    for (idx, item) in arr.iter().enumerate() {
+        let item_ptr = join_index(ptr, idx);
+        let Some(obj) = ctx.require_object(item, &item_ptr) else {
+            ok = false;
+            continue;
+        };
+        ctx.check_closed_keys(
+            obj,
+            &item_ptr,
+            &["namespace", "service", "port", "outputDataClass"],
+        );
+        let namespace = ctx.require_formatted_string(
+            obj,
+            &item_ptr,
+            "namespace",
+            is_dns_label,
+            "schema",
+            "must be a valid DNS label (1..=63)",
+        );
+        let service = ctx.require_formatted_string(
+            obj,
+            &item_ptr,
+            "service",
+            is_offer_service_name,
+            "W38",
+            "must be a 1..=57 character RFC 1035 label starting with [a-z]",
+        );
+        let port = ctx.require_port(obj, &item_ptr, "port");
+        let output_data_class = match obj.get("outputDataClass") {
+            Some(v) => {
+                let dc_ptr = join_pointer(&item_ptr, "outputDataClass");
+                match ctx.as_string(v, &dc_ptr) {
+                    Some(s) if is_dns_label(&s) => Some(s),
+                    Some(_) => {
+                        ctx.err_val(
+                            &dc_ptr,
+                            "schema-invalid-format",
+                            "schema",
+                            format!("`{dc_ptr}` must be a valid DNS label (1..=63)"),
+                        );
+                        ok = false;
+                        None
+                    }
+                    None => {
+                        ok = false;
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+
+        if let (Some(namespace), Some(service), Some(port)) = (namespace, service, port) {
+            let offer = OfferSpec {
+                namespace,
+                service,
+                port,
+                output_data_class,
+            };
+            if !seen.insert(offer.clone()) {
+                ctx.err_val(
+                    &item_ptr,
+                    "schema-duplicate-item",
+                    "W38",
+                    format!("duplicate offer entry at `{item_ptr}`"),
+                );
+                ok = false;
+            } else {
+                out.push(offer);
+            }
+        } else {
+            ok = false;
+        }
+    }
+    if ok { Some(out) } else { None }
+}
+
+fn validate_reaches(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<Vec<ReachSpec>> {
+    let ptr = "/stream/reaches";
+    let Some(arr) = val.as_array() else {
+        ctx.err_val(
+            ptr,
+            "schema-invalid-type",
+            "schema",
+            "`/stream/reaches` must be a list",
+        );
+        return None;
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    let mut seen = BTreeSet::new();
+    let mut ok = true;
+    for (idx, item) in arr.iter().enumerate() {
+        let item_ptr = join_index(ptr, idx);
+        let Some(obj) = ctx.require_object(item, &item_ptr) else {
+            ok = false;
+            continue;
+        };
+        ctx.check_closed_keys(obj, &item_ptr, &["stream", "service", "port"]);
+        let stream = ctx.require_formatted_string(
+            obj,
+            &item_ptr,
+            "stream",
+            is_stream_name,
+            "W38",
+            "must be a 1..=35 character RFC 1035 Stream name",
+        );
+        let service = ctx.require_formatted_string(
+            obj,
+            &item_ptr,
+            "service",
+            is_offer_service_name,
+            "W38",
+            "must be a 1..=57 character RFC 1035 service name",
+        );
+        let port = ctx.require_port(obj, &item_ptr, "port");
+
+        if let (Some(stream), Some(service), Some(port)) = (stream, service, port) {
+            let reach = ReachSpec {
+                stream,
+                service,
+                port,
+            };
+            if !seen.insert(reach.clone()) {
+                ctx.err_val(
+                    &item_ptr,
+                    "schema-duplicate-item",
+                    "W38",
+                    format!("duplicate reach entry at `{item_ptr}`"),
+                );
+                ok = false;
+            } else {
+                out.push(reach);
+            }
+        } else {
+            ok = false;
+        }
+    }
+    if ok { Some(out) } else { None }
+}
+
+/// Validates a parsed `installation.yaml` value against `schemas/installation.schema.json`.
+#[must_use]
+pub fn validate_installation_value(
+    value: &Value,
+    spans: &SpanMap,
+    file_path: &str,
+    side: TreeSide,
+) -> (Option<InstallationFile>, Vec<ValidationFinding>) {
+    let mut ctx = ValidatorCtx::new(file_path, side, spans);
+    let Some(root) = ctx.require_object(value, "") else {
+        return (None, ctx.findings);
+    };
+    ctx.check_closed_keys(root, "", &["schema", "installation"]);
+    let schema_ok = ctx
+        .require_const_string(root, "", "schema", WORKSPACE_SCHEMA_VERSION)
+        .is_some();
+
+    let inst_opt = ctx
+        .require_field(root, "", "installation")
+        .and_then(|v| ctx.require_object(v, "/installation"))
+        .and_then(|obj| validate_installation_spec(&mut ctx, obj));
+
+    let doc = if schema_ok && ctx.findings.is_empty() {
+        inst_opt.map(|installation| InstallationFile { installation })
+    } else {
+        None
+    };
+    (doc, ctx.findings)
+}
+
+fn validate_installation_spec(
+    ctx: &mut ValidatorCtx<'_>,
+    obj: &Map<String, Value>,
+) -> Option<InstallationSpec> {
+    const INST_KEYS: [&str; 22] = [
+        "name",
+        "factory",
+        "modelTokensPerDay",
+        "capacity",
+        "identity",
+        "git",
+        "delivery",
+        "controller",
+        "registry",
+        "core",
+        "entry",
+        "host",
+        "storage",
+        "rings",
+        "sizes",
+        "pools",
+        "runtimes",
+        "dataClasses",
+        "hostedModelClearance",
+        "declassifications",
+        "snapshots",
+        "labelPrefix",
+    ];
+    let p = "/installation";
+    ctx.check_closed_keys(obj, p, &INST_KEYS);
+
+    let name = ctx.require_formatted_string(
+        obj,
+        p,
+        "name",
+        is_dns_label,
+        "schema",
+        "must be a valid DNS label (1..=63)",
+    );
+    let factory = ctx.require_formatted_string(
+        obj,
+        p,
+        "factory",
+        is_factory_name,
+        "W3",
+        "must be a valid Factory DNS label (1..=30)",
+    );
+    let model_tokens_per_day =
+        ctx.require_u64_range(obj, p, "modelTokensPerDay", 0, MAX_SAFE_MODEL_TOKENS);
+    let capacity = ctx
+        .require_field(obj, p, "capacity")
+        .and_then(|v| validate_capacity(ctx, v));
+    let identity = ctx
+        .require_field(obj, p, "identity")
+        .and_then(|v| validate_identity(ctx, v));
+    let git = ctx
+        .require_field(obj, p, "git")
+        .and_then(|v| validate_git(ctx, v));
+    let delivery = ctx
+        .require_field(obj, p, "delivery")
+        .and_then(|v| validate_delivery(ctx, v));
+    let controller = ctx
+        .require_field(obj, p, "controller")
+        .and_then(|v| validate_controller(ctx, v));
+    let registry = ctx
+        .require_field(obj, p, "registry")
+        .and_then(|v| validate_registry(ctx, v));
+    let core = ctx
+        .require_field(obj, p, "core")
+        .and_then(|v| validate_core(ctx, v));
+    let entry = ctx
+        .require_field(obj, p, "entry")
+        .and_then(|v| validate_entry(ctx, v));
+    let host = ctx
+        .require_field(obj, p, "host")
+        .and_then(|v| validate_host(ctx, v));
+    let storage = ctx
+        .require_field(obj, p, "storage")
+        .and_then(|v| validate_storage(ctx, v));
+    let rings = ctx
+        .require_field(obj, p, "rings")
+        .and_then(|v| validate_rings(ctx, v));
+    let sizes = ctx
+        .require_field(obj, p, "sizes")
+        .and_then(|v| validate_sizes(ctx, v));
+    let pools = ctx
+        .require_field(obj, p, "pools")
+        .and_then(|v| validate_pools(ctx, v));
+    let runtimes = ctx
+        .require_field(obj, p, "runtimes")
+        .and_then(|v| validate_runtimes(ctx, v));
+    let data_classes = ctx.require_field(obj, p, "dataClasses").and_then(|v| {
+        ctx.validate_unique_string_array(
+            v,
+            "/installation/dataClasses",
+            1,
+            is_dns_label,
+            "schema",
+            "must be a valid DNS label (1..=63)",
+        )
+    });
+    let hosted_model_clearance = ctx.require_formatted_string(
+        obj,
+        p,
+        "hostedModelClearance",
+        is_dns_label,
+        "schema",
+        "must be a valid DNS label (1..=63)",
+    );
+    let declassifications = match obj.get("declassifications") {
+        Some(v) => validate_declassifications(ctx, v),
+        None => Some(Vec::new()),
+    };
+    let snapshots = ctx
+        .require_field(obj, p, "snapshots")
+        .and_then(|v| validate_snapshots(ctx, v));
+    let label_prefix = ctx.require_formatted_string(
+        obj,
+        p,
+        "labelPrefix",
+        is_qualified_dns_name,
+        "schema",
+        "must be a qualified DNS name containing at least one dot (3..=253)",
+    );
+
+    Some(InstallationSpec {
+        name: name?,
+        factory: factory?,
+        model_tokens_per_day: model_tokens_per_day?,
+        capacity: capacity?,
+        identity: identity?,
+        git: git?,
+        delivery: delivery?,
+        controller: controller?,
+        registry: registry?,
+        core: core?,
+        entry: entry?,
+        host: host?,
+        storage: storage?,
+        rings: rings?,
+        sizes: sizes?,
+        pools: pools?,
+        runtimes: runtimes?,
+        data_classes: data_classes?,
+        hosted_model_clearance: hosted_model_clearance?,
+        declassifications: declassifications?,
+        snapshots: snapshots?,
+        label_prefix: label_prefix?,
+    })
+}
+
+fn validate_capacity(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<CapacitySpec> {
+    let p = "/installation/capacity";
+    let obj = ctx.require_object(val, p)?;
+    ctx.check_closed_keys(obj, p, &["cpu", "memory"]);
+    let cpu = ctx.require_cpu(obj, p, "cpu");
+    let memory = ctx.require_bytes(obj, p, "memory");
+    Some(CapacitySpec {
+        cpu: cpu?,
+        memory: memory?,
+    })
+}
+
+fn validate_identity(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<IdentitySpec> {
+    let p = "/installation/identity";
+    let obj = ctx.require_object(val, p)?;
+    ctx.check_closed_keys(
+        obj,
+        p,
+        &[
+            "issuer",
+            "service",
+            "port",
+            "podSelector",
+            "egressCidrs",
+            "adminUrl",
+            "tokenProxyPath",
+            "groupClaim",
+            "groupScheme",
+        ],
+    );
+    let issuer = ctx.require_formatted_string(
+        obj,
+        p,
+        "issuer",
+        |s| is_valid_url(s, UrlSchemeKind::HttpsOnly),
+        "W31",
+        "must be a valid https:// URL",
+    );
+    let port = ctx.require_port(obj, p, "port");
+    let admin_url = ctx.require_formatted_string(
+        obj,
+        p,
+        "adminUrl",
+        |s| is_valid_url(s, UrlSchemeKind::HttpsOnly),
+        "W31",
+        "must be a valid https:// URL",
+    );
+    let token_proxy_path = ctx.require_formatted_string(
+        obj,
+        p,
+        "tokenProxyPath",
+        is_url_path,
+        "schema",
+        "must be a clean URL path starting with `/`",
+    );
+    let group_claim = ctx.require_formatted_string(
+        obj,
+        p,
+        "groupClaim",
+        is_group_claim,
+        "schema",
+        "must match allowed group claim identifier syntax (1..=128)",
+    );
+    let group_scheme = ctx.require_formatted_string(
+        obj,
+        p,
+        "groupScheme",
+        is_group_scheme,
+        "schema",
+        "must contain `{factory}`, `{stream}`, and `{role}` placeholders with valid path chars",
+    );
+
+    let has_service = obj.contains_key("service");
+    let has_selector = obj.contains_key("podSelector");
+    let has_cidrs = obj.contains_key("egressCidrs");
+
+    let service = obj.get("service").and_then(|v| {
+        let ptr = join_pointer(p, "service");
+        let s = ctx.as_string(v, &ptr)?;
+        if !is_namespaced_service_name(&s) {
+            ctx.err_val(
+                &ptr,
+                "schema-invalid-format",
+                "schema",
+                "`/installation/identity/service` must be `<namespace>/<rfc1035-service>`",
+            );
+            return None;
+        }
+        Some(s)
+    });
+    let pod_selector = obj
+        .get("podSelector")
+        .and_then(|v| ctx.validate_k8s_label_map(v, &join_pointer(p, "podSelector")));
+    let egress_cidrs = obj.get("egressCidrs").and_then(|v| {
+        ctx.validate_unique_string_array(
+            v,
+            &join_pointer(p, "egressCidrs"),
+            1,
+            is_cidr,
+            "schema",
+            "must be a valid IPv4 or IPv6 CIDR",
+        )
+    });
+
+    let target = match (has_service, has_selector, has_cidrs) {
+        (true, true, false) => Some(IdentityTarget::InCluster {
+            service: service?,
+            pod_selector: pod_selector?,
+        }),
+        (false, false, true) => Some(IdentityTarget::ExternalCidrs(egress_cidrs?)),
+        _ => {
+            ctx.err_key(
+                p,
+                "schema-identity-target-invalid",
+                "schema",
+                "`/installation/identity` must set either (`service` and `podSelector`) OR `egressCidrs`, never both or partial",
+            );
+            None
+        }
+    };
+
+    Some(IdentitySpec {
+        issuer: issuer?,
+        port: port?,
+        target: target?,
+        admin_url: admin_url?,
+        token_proxy_path: token_proxy_path?,
+        group_claim: group_claim?,
+        group_scheme: group_scheme?,
+    })
+}
+
+fn validate_git(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<GitSpec> {
+    let p = "/installation/git";
+    let obj = ctx.require_object(val, p)?;
+    ctx.check_closed_keys(
+        obj,
+        p,
+        &["declarationRepo", "apiUrl", "provider", "statusContext"],
+    );
+    let declaration_repo = ctx.require_formatted_string(
+        obj,
+        p,
+        "declarationRepo",
+        |s| is_valid_url(s, UrlSchemeKind::HttpsOnly),
+        "W31",
+        "must be a valid https:// URL",
+    );
+    let api_url = ctx.require_formatted_string(
+        obj,
+        p,
+        "apiUrl",
+        |s| is_valid_url(s, UrlSchemeKind::HttpsOnly),
+        "W31",
+        "must be a valid https:// URL",
+    );
+    let provider = ctx.require_formatted_string(
+        obj,
+        p,
+        "provider",
+        is_provider_name,
+        "schema",
+        "must match `^[a-z][a-z0-9-]{0,31}$`",
+    );
+    let status_context = ctx.require_formatted_string(
+        obj,
+        p,
+        "statusContext",
+        is_status_context,
+        "schema",
+        "must match allowed commit-status context syntax (1..=63)",
+    );
+    Some(GitSpec {
+        declaration_repo: declaration_repo?,
+        api_url: api_url?,
+        provider: provider?,
+        status_context: status_context?,
+    })
+}
+
+fn validate_delivery(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<DeliverySpec> {
+    let p = "/installation/delivery";
+    let obj = ctx.require_object(val, p)?;
+    ctx.check_closed_keys(obj, p, &["namespace", "podSelector", "catalogSources"]);
+    let namespace = ctx.require_formatted_string(
+        obj,
+        p,
+        "namespace",
+        is_dns_label,
+        "schema",
+        "must be a valid DNS label (1..=63)",
+    );
+    let pod_selector = ctx.require_k8s_label_map(obj, p, "podSelector");
+    let catalog_sources = ctx.require_field(obj, p, "catalogSources").and_then(|v| {
+        ctx.validate_unique_string_array(
+            v,
+            "/installation/delivery/catalogSources",
+            0,
+            |s| is_valid_url(s, UrlSchemeKind::HttpsOrOci),
+            "W31",
+            "must be a valid https:// or oci:// URL",
+        )
+    });
+    Some(DeliverySpec {
+        namespace: namespace?,
+        pod_selector: pod_selector?,
+        catalog_sources: catalog_sources?,
+    })
+}
+
+fn validate_controller(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<ControllerSpec> {
+    let p = "/installation/controller";
+    let obj = ctx.require_object(val, p)?;
+    ctx.check_closed_keys(
+        obj,
+        p,
+        &[
+            "namespace",
+            "podSelector",
+            "serviceAccount",
+            "identityClientId",
+            "webhookSecretName",
+        ],
+    );
+    let namespace = ctx.require_formatted_string(
+        obj,
+        p,
+        "namespace",
+        is_dns_label,
+        "schema",
+        "must be a valid DNS label (1..=63)",
+    );
+    let pod_selector = ctx.require_k8s_label_map(obj, p, "podSelector");
+    let service_account = ctx.require_formatted_string(
+        obj,
+        p,
+        "serviceAccount",
+        is_dns_subdomain,
+        "schema",
+        "must be a valid DNS subdomain (1..=253)",
+    );
+    let identity_client_id = ctx.require_formatted_string(
+        obj,
+        p,
+        "identityClientId",
+        is_identity_client_id,
+        "schema",
+        "must match allowed identity client id syntax (1..=128)",
+    );
+    let webhook_secret_name = ctx.require_formatted_string(
+        obj,
+        p,
+        "webhookSecretName",
+        is_dns_subdomain,
+        "schema",
+        "must be a valid DNS subdomain (1..=253)",
+    );
+    Some(ControllerSpec {
+        namespace: namespace?,
+        pod_selector: pod_selector?,
+        service_account: service_account?,
+        identity_client_id: identity_client_id?,
+        webhook_secret_name: webhook_secret_name?,
+    })
+}
+
+fn validate_registry(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<RegistrySpec> {
+    let p = "/installation/registry";
+    let obj = ctx.require_object(val, p)?;
+    ctx.check_closed_keys(obj, p, &["url"]);
+    let url = ctx.require_formatted_string(
+        obj,
+        p,
+        "url",
+        |s| is_valid_url(s, UrlSchemeKind::HttpsOrOci),
+        "W31",
+        "must be a valid https:// or oci:// URL",
+    );
+    Some(RegistrySpec { url: url? })
+}
+
+fn validate_core_endpoint(
+    ctx: &mut ValidatorCtx<'_>,
+    val: &Value,
+    pointer: &str,
+) -> Option<CoreServiceEndpoint> {
+    let obj = ctx.require_object(val, pointer)?;
+    ctx.check_closed_keys(obj, pointer, &["service", "port", "podSelector"]);
+    let service = ctx.require_formatted_string(
+        obj,
+        pointer,
+        "service",
+        is_namespaced_service_name,
+        "schema",
+        "must be `<namespace>/<rfc1035-service>`",
+    );
+    let port = ctx.require_port(obj, pointer, "port");
+    let pod_selector = ctx.require_k8s_label_map(obj, pointer, "podSelector");
+    Some(CoreServiceEndpoint {
+        service: service?,
+        port: port?,
+        pod_selector: pod_selector?,
+    })
+}
+
+fn validate_usage_kind(
+    ctx: &mut ValidatorCtx<'_>,
+    val: &Value,
+    pointer: &str,
+) -> Option<UsageKindSpec> {
+    let obj = ctx.require_object(val, pointer)?;
+    ctx.check_closed_keys(obj, pointer, &["name", "unit"]);
+    let name = ctx.require_formatted_string(
+        obj,
+        pointer,
+        "name",
+        is_usage_kind_name,
+        "schema",
+        "must match `^[a-z][a-z0-9._-]{0,63}$`",
+    );
+    let unit = ctx.require_formatted_string(
+        obj,
+        pointer,
+        "unit",
+        is_usage_kind_unit,
+        "schema",
+        "must match `^[A-Za-z0-9._/-]{1,64}$`",
+    );
+    Some(UsageKindSpec {
+        name: name?,
+        unit: unit?,
+    })
+}
+
+fn validate_core(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<CoreSpec> {
+    let p = "/installation/core";
+    let obj = ctx.require_object(val, p)?;
+    ctx.check_closed_keys(
+        obj,
+        p,
+        &[
+            "kernel",
+            "gateway",
+            "telemetry",
+            "kernelAudience",
+            "trustDomain",
+            "kernelSpiffeId",
+            "controllerSpiffeId",
+            "spiffeTrustBundleConfigMap",
+            "metricsQuery",
+            "usageKinds",
+        ],
+    );
+    let kernel = ctx
+        .require_field(obj, p, "kernel")
+        .and_then(|v| validate_core_endpoint(ctx, v, "/installation/core/kernel"));
+    let gateway = ctx
+        .require_field(obj, p, "gateway")
+        .and_then(|v| validate_core_endpoint(ctx, v, "/installation/core/gateway"));
+    let telemetry = ctx
+        .require_field(obj, p, "telemetry")
+        .and_then(|v| validate_core_endpoint(ctx, v, "/installation/core/telemetry"));
+    let kernel_audience = ctx.require_formatted_string(
+        obj,
+        p,
+        "kernelAudience",
+        is_kernel_audience,
+        "schema",
+        "must match allowed audience syntax (1..=256)",
+    );
+    let trust_domain = ctx.require_formatted_string(
+        obj,
+        p,
+        "trustDomain",
+        is_trust_domain,
+        "schema",
+        "must be a valid SPIFFE trust domain (1..=255)",
+    );
+    let kernel_spiffe_id = ctx.require_formatted_string(
+        obj,
+        p,
+        "kernelSpiffeId",
+        is_spiffe_id,
+        "W31",
+        "must be a valid SPIFFE ID (`spiffe://<trustDomain>/<path>`)",
+    );
+    let controller_spiffe_id = ctx.require_formatted_string(
+        obj,
+        p,
+        "controllerSpiffeId",
+        is_spiffe_id,
+        "W31",
+        "must be a valid SPIFFE ID (`spiffe://<trustDomain>/<path>`)",
+    );
+    let spiffe_trust_bundle_config_map = ctx.require_formatted_string(
+        obj,
+        p,
+        "spiffeTrustBundleConfigMap",
+        is_namespaced_subdomain,
+        "schema",
+        "must be `<namespace>/<name>`",
+    );
+    let metrics_query = ctx.require_formatted_string(
+        obj,
+        p,
+        "metricsQuery",
+        |s| is_valid_url(s, UrlSchemeKind::HttpOrHttps),
+        "W31",
+        "must be a valid http:// or https:// URL",
+    );
+    let usage_kinds = ctx.require_field(obj, p, "usageKinds").and_then(|v| {
+        let uk_p = "/installation/core/usageKinds";
+        let uk_obj = ctx.require_object(v, uk_p)?;
+        ctx.check_closed_keys(uk_obj, uk_p, &["cpu", "memory", "storage", "ownNode"]);
+        let cpu = ctx
+            .require_field(uk_obj, uk_p, "cpu")
+            .and_then(|x| validate_usage_kind(ctx, x, "/installation/core/usageKinds/cpu"));
+        let memory = ctx
+            .require_field(uk_obj, uk_p, "memory")
+            .and_then(|x| validate_usage_kind(ctx, x, "/installation/core/usageKinds/memory"));
+        let storage = ctx
+            .require_field(uk_obj, uk_p, "storage")
+            .and_then(|x| validate_usage_kind(ctx, x, "/installation/core/usageKinds/storage"));
+        let own_node = ctx
+            .require_field(uk_obj, uk_p, "ownNode")
+            .and_then(|x| validate_usage_kind(ctx, x, "/installation/core/usageKinds/ownNode"));
+        Some(UsageKindsSpec {
+            cpu: cpu?,
+            memory: memory?,
+            storage: storage?,
+            own_node: own_node?,
+        })
+    });
+
+    Some(CoreSpec {
+        kernel: kernel?,
+        gateway: gateway?,
+        telemetry: telemetry?,
+        kernel_audience: kernel_audience?,
+        trust_domain: trust_domain?,
+        kernel_spiffe_id: kernel_spiffe_id?,
+        controller_spiffe_id: controller_spiffe_id?,
+        spiffe_trust_bundle_config_map: spiffe_trust_bundle_config_map?,
+        metrics_query: metrics_query?,
+        usage_kinds: usage_kinds?,
+    })
+}
+
+fn validate_entry(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<EntrySpec> {
+    let p = "/installation/entry";
+    let obj = ctx.require_object(val, p)?;
+    ctx.check_closed_keys(
+        obj,
+        p,
+        &["gateway", "dataPlaneNamespace", "podSelector", "domain"],
+    );
+    let gateway = ctx.require_formatted_string(
+        obj,
+        p,
+        "gateway",
+        is_namespaced_dns_label,
+        "schema",
+        "must be `<namespace>/<name>` with DNS labels",
+    );
+    let data_plane_namespace = ctx.require_formatted_string(
+        obj,
+        p,
+        "dataPlaneNamespace",
+        is_dns_label,
+        "schema",
+        "must be a valid DNS label (1..=63)",
+    );
+    let pod_selector = ctx.require_k8s_label_map(obj, p, "podSelector");
+    let domain = ctx.require_formatted_string(
+        obj,
+        p,
+        "domain",
+        is_entry_domain,
+        "schema",
+        "must be a qualified DNS domain bounded at 214 characters",
+    );
+    Some(EntrySpec {
+        gateway: gateway?,
+        data_plane_namespace: data_plane_namespace?,
+        pod_selector: pod_selector?,
+        domain: domain?,
+    })
+}
+
+fn validate_host(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<HostSpec> {
+    let p = "/installation/host";
+    let obj = ctx.require_object(val, p)?;
+    ctx.check_closed_keys(
+        obj,
+        p,
+        &["apiServerEgress", "cniPolicyKind", "apiServerCidrs", "dns"],
+    );
+    let mode = ctx
+        .require_string(obj, p, "apiServerEgress")
+        .and_then(|s| match s.as_str() {
+            "cniEntity" => Some(ApiServerEgressMode::CniEntity),
+            "cidrs" => Some(ApiServerEgressMode::Cidrs),
+            _ => {
+                ctx.err_val(
+                    "/installation/host/apiServerEgress",
+                    "schema-invalid-enum",
+                    "schema",
+                    "`/installation/host/apiServerEgress` must be `cniEntity` or `cidrs`",
+                );
+                None
+            }
+        });
+    let cni_policy_kind = ctx.require_formatted_string(
+        obj,
+        p,
+        "cniPolicyKind",
+        is_cni_policy_kind,
+        "schema",
+        "must be a PascalCase Kubernetes Kind (2..=63 chars, required in both egress modes)",
+    );
+    let cidrs_opt = obj.get("apiServerCidrs").and_then(|v| {
+        ctx.validate_unique_string_array(
+            v,
+            "/installation/host/apiServerCidrs",
+            0,
+            is_cidr,
+            "schema",
+            "must be a valid IPv4 or IPv6 CIDR",
+        )
+    });
+    let cidrs_present = obj.contains_key("apiServerCidrs");
+    let dns = ctx.require_field(obj, p, "dns").and_then(|v| {
+        let dns_p = "/installation/host/dns";
+        let dns_obj = ctx.require_object(v, dns_p)?;
+        ctx.check_closed_keys(dns_obj, dns_p, &["namespace", "podSelector", "port"]);
+        let namespace = ctx.require_formatted_string(
+            dns_obj,
+            dns_p,
+            "namespace",
+            is_dns_label,
+            "schema",
+            "must be a valid DNS label (1..=63)",
+        );
+        let pod_selector = ctx.require_k8s_label_map(dns_obj, dns_p, "podSelector");
+        let port = ctx.require_port(dns_obj, dns_p, "port");
+        Some(HostDnsSpec {
+            namespace: namespace?,
+            pod_selector: pod_selector?,
+            port: port?,
+        })
+    });
+
+    let mode = mode?;
+    let api_server_cidrs = match mode {
+        ApiServerEgressMode::Cidrs => {
+            if !cidrs_present {
+                ctx.err_key(
+                    p,
+                    "schema-missing-field",
+                    "schema",
+                    "`/installation/host/apiServerCidrs` is required when `apiServerEgress` is `cidrs`",
+                );
+                return None;
+            }
+            let list = cidrs_opt?;
+            if list.is_empty() {
+                ctx.err_val(
+                    "/installation/host/apiServerCidrs",
+                    "schema-empty-collection",
+                    "schema",
+                    "`/installation/host/apiServerCidrs` must be non-empty when `apiServerEgress` is `cidrs`",
+                );
+                return None;
+            }
+            list
+        }
+        ApiServerEgressMode::CniEntity => {
+            if cidrs_present {
+                let list = cidrs_opt?;
+                if !list.is_empty() {
+                    ctx.err_val(
+                        "/installation/host/apiServerCidrs",
+                        "schema-host-egress-invalid",
+                        "schema",
+                        "`/installation/host/apiServerCidrs` must be omitted or empty when `apiServerEgress` is `cniEntity`",
+                    );
+                    return None;
+                }
+                list
+            } else {
+                Vec::new()
+            }
+        }
+    };
+
+    Some(HostSpec {
+        api_server_egress: mode,
+        cni_policy_kind: cni_policy_kind?,
+        api_server_cidrs,
+        dns: dns?,
+    })
+}
+
+fn validate_storage(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<StorageSpec> {
+    let p = "/installation/storage";
+    let obj = ctx.require_object(val, p)?;
+    ctx.check_closed_keys(obj, p, &["controlPlaneClass", "volumeSnapshotClass"]);
+    let control_plane_class = ctx.require_formatted_string(
+        obj,
+        p,
+        "controlPlaneClass",
+        is_dns_subdomain,
+        "schema",
+        "must be a valid DNS subdomain (1..=253)",
+    );
+    let volume_snapshot_class = ctx.require_formatted_string(
+        obj,
+        p,
+        "volumeSnapshotClass",
+        is_dns_subdomain,
+        "schema",
+        "must be a valid DNS subdomain (1..=253)",
+    );
+    Some(StorageSpec {
+        control_plane_class: control_plane_class?,
+        volume_snapshot_class: volume_snapshot_class?,
+    })
+}
+
+fn validate_rings(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<BTreeMap<u64, RingPin>> {
+    let p = "/installation/rings";
+    let obj = ctx.require_object(val, p)?;
+    if obj.is_empty() {
+        ctx.err_val(
+            p,
+            "schema-empty-collection",
+            "W40",
+            "`/installation/rings` must declare at least one ring",
+        );
+        return None;
+    }
+    let mut rings = BTreeMap::new();
+    let mut ok = true;
+    for (ring_key, ring_val) in obj {
+        let rp = join_pointer(p, ring_key);
+        let Ok(ring_id) = parse_ring_key(ring_key) else {
+            ctx.err_key(
+                &rp,
+                "schema-invalid-format",
+                "W40",
+                format!(
+                    "ring key at `{rp}` must be a canonical non-negative integer (`0`, `1`, ...)"
+                ),
+            );
+            ok = false;
+            continue;
+        };
+        if let Some(pin) = validate_ring_pin(ctx, ring_val, &rp) {
+            rings.insert(ring_id, pin);
+        } else {
+            ok = false;
+        }
+    }
+    if ok { Some(rings) } else { None }
+}
+
+fn validate_ring_pin(ctx: &mut ValidatorCtx<'_>, val: &Value, pointer: &str) -> Option<RingPin> {
+    let obj = ctx.require_object(val, pointer)?;
+    ctx.check_closed_keys(
+        obj,
+        pointer,
+        &[
+            "vclusterChart",
+            "boundaryChart",
+            "kubernetesVersion",
+            "images",
+        ],
+    );
+    let vcluster_chart = ctx.require_formatted_string(
+        obj,
+        pointer,
+        "vclusterChart",
+        is_oci_chart_ref,
+        "W40",
+        "must be an oci:// chart reference pinned by explicit semver and @sha256 digest",
+    );
+    let boundary_chart = ctx.require_formatted_string(
+        obj,
+        pointer,
+        "boundaryChart",
+        is_oci_chart_ref,
+        "W40",
+        "must be an oci:// chart reference pinned by explicit semver and @sha256 digest",
+    );
+    let kubernetes_version = ctx
+        .require_string(obj, pointer, "kubernetesVersion")
+        .and_then(|s| {
+            let vp = join_pointer(pointer, "kubernetesVersion");
+            match K8sVersion::parse(&s) {
+                Ok(v) => Some(v),
+                Err(msg) => {
+                    ctx.err_val(
+                        &vp,
+                        "schema-invalid-version",
+                        "W40",
+                        format!("`{vp}`: {msg}"),
+                    );
+                    None
+                }
+            }
+        });
+    let images = ctx.require_field(obj, pointer, "images").and_then(|v| {
+        let ip = join_pointer(pointer, "images");
+        let iobj = ctx.require_object(v, &ip)?;
+        ctx.check_closed_keys(iobj, &ip, &["vcluster", "kubernetes", "coredns", "rewriteHosts"]);
+        let vcluster = ctx.require_formatted_string(
+            iobj,
+            &ip,
+            "vcluster",
+            is_pinned_image_ref,
+            "W40",
+            "must be a digest-pinned image reference (`<host>/<repo>[:tag]@sha256:...`)",
+        );
+        let kubernetes = ctx.require_formatted_string(
+            iobj,
+            &ip,
+            "kubernetes",
+            is_pinned_image_ref,
+            "W40",
+            "must be a digest-pinned image reference (`<host>/<repo>[:tag]@sha256:...`)",
+        );
+        let coredns = ctx.require_formatted_string(
+            iobj,
+            &ip,
+            "coredns",
+            is_pinned_image_ref,
+            "W40",
+            "must be a digest-pinned image reference (`<host>/<repo>[:tag]@sha256:...`)",
+        );
+        let rewrite_hosts = match iobj.get("rewriteHosts") {
+            Some(rv) => {
+                let rwp = join_pointer(&ip, "rewriteHosts");
+                let s = ctx.as_string(rv, &rwp)?;
+                if !is_pinned_image_ref(&s) {
+                    ctx.err_val(
+                        &rwp,
+                        "schema-invalid-format",
+                        "W40",
+                        format!(
+                            "`{rwp}` must be a digest-pinned image reference (`<host>/<repo>[:tag]@sha256:...`)"
+                        ),
+                    );
+                    return None;
+                }
+                Some(s)
+            }
+            None => None,
+        };
+        Some(RingImages {
+            vcluster: vcluster?,
+            kubernetes: kubernetes?,
+            coredns: coredns?,
+            rewrite_hosts,
+        })
+    });
+
+    Some(RingPin {
+        vcluster_chart: vcluster_chart?,
+        boundary_chart: boundary_chart?,
+        kubernetes_version: kubernetes_version?,
+        images: images?,
+    })
+}
+
+fn validate_sizes(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<BTreeMap<String, SizeClass>> {
+    let p = "/installation/sizes";
+    let obj = ctx.require_object(val, p)?;
+    if obj.is_empty() {
+        ctx.err_val(
+            p,
+            "schema-empty-collection",
+            "schema",
+            "`/installation/sizes` must declare at least one size class",
+        );
+        return None;
+    }
+    let mut sizes = BTreeMap::new();
+    let mut ok = true;
+    for (size_key, size_val) in obj {
+        let sp = join_pointer(p, size_key);
+        if !is_dns_label(size_key) {
+            ctx.err_key(
+                &sp,
+                "schema-invalid-format",
+                "schema",
+                format!("size class key at `{sp}` must be a valid DNS label (1..=63)"),
+            );
+            ok = false;
+            continue;
+        }
+        if let Some(sc) = validate_size_class(ctx, size_val, &sp) {
+            sizes.insert(size_key.clone(), sc);
+        } else {
+            ok = false;
+        }
+    }
+    if ok { Some(sizes) } else { None }
+}
+
+fn validate_size_class(
+    ctx: &mut ValidatorCtx<'_>,
+    val: &Value,
+    pointer: &str,
+) -> Option<SizeClass> {
+    let obj = ctx.require_object(val, pointer)?;
+    ctx.check_closed_keys(obj, pointer, &["controlPlane", "workloads"]);
+    let control_plane = ctx
+        .require_field(obj, pointer, "controlPlane")
+        .and_then(|v| {
+            let cp = join_pointer(pointer, "controlPlane");
+            let cobj = ctx.require_object(v, &cp)?;
+            ctx.check_closed_keys(cobj, &cp, &["cpu", "memory", "storage", "ephemeralStorage"]);
+            let cpu = ctx.require_cpu(cobj, &cp, "cpu");
+            let memory = ctx.require_bytes(cobj, &cp, "memory");
+            let storage = ctx.require_bytes(cobj, &cp, "storage");
+            let ephemeral_storage = ctx.require_bytes(cobj, &cp, "ephemeralStorage");
+            Some(ControlPlaneQuota {
+                cpu: cpu?,
+                memory: memory?,
+                storage: storage?,
+                ephemeral_storage: ephemeral_storage?,
+            })
+        });
+    let workloads = ctx.require_field(obj, pointer, "workloads").and_then(|v| {
+        let wp = join_pointer(pointer, "workloads");
+        let wobj = ctx.require_object(v, &wp)?;
+        ctx.check_closed_keys(
+            wobj,
+            &wp,
+            &[
+                "cpu",
+                "memory",
+                "storage",
+                "ephemeralStorage",
+                "pods",
+                "claims",
+                "objects",
+            ],
+        );
+        let cpu = ctx.require_cpu(wobj, &wp, "cpu");
+        let memory = ctx.require_bytes(wobj, &wp, "memory");
+        let storage = ctx.require_bytes(wobj, &wp, "storage");
+        let ephemeral_storage = ctx.require_bytes(wobj, &wp, "ephemeralStorage");
+        let pods = ctx.require_u64_range(wobj, &wp, "pods", 1, u64::MAX);
+        let claims = ctx.require_u64_range(wobj, &wp, "claims", 1, u64::MAX);
+        let objects = ctx.require_u64_range(wobj, &wp, "objects", 1, u64::MAX);
+        Some(WorkloadsQuota {
+            cpu: cpu?,
+            memory: memory?,
+            storage: storage?,
+            ephemeral_storage: ephemeral_storage?,
+            pods: pods?,
+            claims: claims?,
+            objects: objects?,
+        })
+    });
+    Some(SizeClass {
+        control_plane: control_plane?,
+        workloads: workloads?,
+    })
+}
+
+fn validate_pools(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<PoolsSpec> {
+    let p = "/installation/pools";
+    let obj = ctx.require_object(val, p)?;
+    ctx.check_closed_keys(obj, p, &["controlPlane", "shared", "own"]);
+    let control_plane = ctx.require_field(obj, p, "controlPlane").and_then(|v| {
+        let cp = "/installation/pools/controlPlane";
+        let cobj = ctx.require_object(v, cp)?;
+        ctx.check_closed_keys(cobj, cp, &["nodeSelector"]);
+        let node_selector = ctx.require_k8s_label_map(cobj, cp, "nodeSelector")?;
+        Some(NodeSelectorPool { node_selector })
+    });
+    let shared = ctx.require_field(obj, p, "shared").and_then(|v| {
+        let sp = "/installation/pools/shared";
+        let sobj = ctx.require_object(v, sp)?;
+        ctx.check_closed_keys(sobj, sp, &["nodeSelector"]);
+        let node_selector = ctx.require_k8s_label_map(sobj, sp, "nodeSelector")?;
+        Some(NodeSelectorPool { node_selector })
+    });
+    let own = ctx.require_field(obj, p, "own").and_then(|v| {
+        let op = "/installation/pools/own";
+        let oobj = ctx.require_object(v, op)?;
+        ctx.check_closed_keys(
+            oobj,
+            op,
+            &["provisioner", "nodeClass", "sandboxedNodeClass"],
+        );
+        let provisioner = ctx.require_const_string(oobj, op, "provisioner", "karpenter");
+        let node_class = ctx.require_formatted_string(
+            oobj,
+            op,
+            "nodeClass",
+            is_dns_subdomain,
+            "schema",
+            "must be a valid DNS subdomain (1..=253)",
+        );
+        let sandboxed_node_class = ctx.require_formatted_string(
+            oobj,
+            op,
+            "sandboxedNodeClass",
+            is_dns_subdomain,
+            "schema",
+            "must be a valid DNS subdomain (1..=253)",
+        );
+        Some(OwnPoolSpec {
+            provisioner: provisioner?,
+            node_class: node_class?,
+            sandboxed_node_class: sandboxed_node_class?,
+        })
+    });
+    Some(PoolsSpec {
+        control_plane: control_plane?,
+        shared: shared?,
+        own: own?,
+    })
+}
+
+fn validate_runtimes(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<RuntimesSpec> {
+    let p = "/installation/runtimes";
+    let obj = ctx.require_object(val, p)?;
+    ctx.check_closed_keys(obj, p, &["allowed", "sandboxed"]);
+    let allowed = ctx.require_field(obj, p, "allowed").and_then(|v| {
+        ctx.validate_unique_string_array(
+            v,
+            "/installation/runtimes/allowed",
+            1,
+            is_dns_subdomain,
+            "schema",
+            "must be a valid DNS subdomain (1..=253)",
+        )
+    });
+    let sandboxed = ctx.require_formatted_string(
+        obj,
+        p,
+        "sandboxed",
+        is_dns_subdomain,
+        "schema",
+        "must be a valid DNS subdomain (1..=253)",
+    );
+    Some(RuntimesSpec {
+        allowed: allowed?,
+        sandboxed: sandboxed?,
+    })
+}
+
+fn validate_declassifications(
+    ctx: &mut ValidatorCtx<'_>,
+    val: &Value,
+) -> Option<Vec<DeclassificationSpec>> {
+    let p = "/installation/declassifications";
+    let Some(arr) = val.as_array() else {
+        ctx.err_val(
+            p,
+            "schema-invalid-type",
+            "schema",
+            "`/installation/declassifications` must be a list",
+        );
+        return None;
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    let mut seen = BTreeSet::new();
+    let mut ok = true;
+    for (idx, item) in arr.iter().enumerate() {
+        let ip = join_index(p, idx);
+        let Some(obj) = ctx.require_object(item, &ip) else {
+            ok = false;
+            continue;
+        };
+        ctx.check_closed_keys(obj, &ip, &["stream", "service", "outputDataClass"]);
+        let stream = ctx.require_formatted_string(
+            obj,
+            &ip,
+            "stream",
+            is_stream_name,
+            "W38",
+            "must be a 1..=35 character RFC 1035 Stream name",
+        );
+        let service = ctx.require_formatted_string(
+            obj,
+            &ip,
+            "service",
+            is_offer_service_name,
+            "W38",
+            "must be a 1..=57 character RFC 1035 service name",
+        );
+        let output_data_class = ctx.require_formatted_string(
+            obj,
+            &ip,
+            "outputDataClass",
+            is_dns_label,
+            "W38",
+            "must be a valid DNS label (1..=63)",
+        );
+        if let (Some(stream), Some(service), Some(output_data_class)) =
+            (stream, service, output_data_class)
+        {
+            let entry = DeclassificationSpec {
+                stream,
+                service,
+                output_data_class,
+            };
+            if !seen.insert(entry.clone()) {
+                ctx.err_val(
+                    &ip,
+                    "schema-duplicate-item",
+                    "W38",
+                    format!("duplicate declassification entry at `{ip}`"),
+                );
+                ok = false;
+            } else {
+                out.push(entry);
+            }
+        } else {
+            ok = false;
+        }
+    }
+    if ok { Some(out) } else { None }
+}
+
+fn validate_snapshots(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<SnapshotsSpec> {
+    let p = "/installation/snapshots";
+    let obj = ctx.require_object(val, p)?;
+    ctx.check_closed_keys(obj, p, &["everyHours", "keep"]);
+    let every_hours = ctx.require_u64_range(obj, p, "everyHours", 1, u64::MAX);
+    let keep = ctx.require_u64_range(obj, p, "keep", 1, u64::MAX);
+    Some(SnapshotsSpec {
+        every_hours: every_hours?,
+        keep: keep?,
+    })
+}

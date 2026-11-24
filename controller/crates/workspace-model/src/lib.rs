@@ -1,6 +1,6 @@
 //! Pure declaration and runtime configuration model for the workspace controller.
 //!
-//! Feature: WS4a
+//! Feature: WS4a, WS4b
 //!
 //! This crate is intentionally free of Kubernetes client, async runtime, and network I/O
 //! dependencies so declaration parsing and validation remain deterministic and offline-testable.
@@ -8,9 +8,13 @@
 #![forbid(unsafe_code)]
 
 pub mod config;
+pub mod declarations;
 pub mod domain;
 pub mod error;
+pub mod quantities;
 pub mod strict_yaml;
+pub mod u18;
+pub mod validate;
 
 /// Schema version shared by workspace layer declarations (`SPEC.md` section 4.1).
 pub const WORKSPACE_SCHEMA_VERSION: &str = "workspaces/v1";
