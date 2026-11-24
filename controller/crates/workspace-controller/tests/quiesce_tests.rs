@@ -1,0 +1,1813 @@
+//! Offline `C` tests and planted-fault proofs for `WS8b`: kernel `K4` read-only PR activity gate
+//! (`stream-open`) and `K5` merge/lifecycle quiesce & resume reconciler (`stream-quiesce`,
+//! `stream-resume`) (`SPEC.md` §§4.6, 8.1–8.3, 10.4, 12 `W34`, 14 Part 8).
+//!
+//! Spins up a real local loopback stateful HTTP mock `kernel-node` implementing `N51c`
+//! (`POST /v1/stream-quiesce`, `POST /v1/stream-resume`, `POST /v1/stream-open`, plus mock
+//! `POST /v1/begin` enforcing quiesce refusal) against the `nexus_v2` PR `#143` baseline contract.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "integration test crate helpers and assertions"
+)]
+
+use std::collections::BTreeMap;
+use std::io::{self, Write};
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
+use tracing_subscriber::fmt::MakeWriter;
+use workspace_controller::logging::build_json_subscriber;
+use workspace_controller::quiesce::{
+    FINDING_DELETE_NOT_DETACHED, FINDING_IDENTITY_MISMATCH, FINDING_LIFECYCLE_TRANSITION_FORBIDDEN,
+    FINDING_NOT_QUIESCED, FINDING_OPEN_HOLDS, FINDING_OPEN_RUNS, FINDING_OPEN_TIMERS,
+    FINDING_UNREACHABLE, FINDING_USES_KERNEL_DISABLE_REQUIRES_STOPPED,
+    FINDING_USES_KERNEL_ENABLE_DURING_DRAIN_EXIT, HttpKernelQuiesceClient, KernelQuiesceClient,
+    QuiesceAck, QuiesceConfig, QuiesceError, QuiesceGateReport, QuiesceReconciler,
+    QuiesceStreamOutcome, QuiesceStreamSnapshot, QuiesceStreamSource, ROUTE_STREAM_OPEN,
+    ROUTE_STREAM_QUIESCE, ROUTE_STREAM_RESUME, StreamIdentityRequest, StreamOpenStatus,
+    evaluate_declaration_sets_quiesce_gate, evaluate_pr_quiesce_gate,
+};
+use workspace_model::config::LogLevel;
+use workspace_model::declarations::{
+    StreamFile, StreamSpec, TreeSide, ValidationFinding, validate_installation_value,
+    validate_stream_value,
+};
+use workspace_model::domain::{AccessMode, DnsLabel, Lifecycle, PoolKind, RuntimeKind, StreamName};
+use workspace_model::strict_yaml::parse_strict_yaml_with_spans;
+use workspace_model::validate::{DeclarationSet, LoadedDoc, StreamEntry};
+
+// ===========================================================================
+// Loopback Stateful Mock `kernel-node` (`N51c` + `Begin`)
+// ===========================================================================
+
+#[derive(Debug, Clone, Default)]
+struct KernelStreamState {
+    quiesced: bool,
+    runs: u64,
+    holds: u64,
+    timers: u64,
+    seq: u64,
+}
+
+#[derive(Debug, Clone)]
+enum FaultMode {
+    None,
+    /// Return HTTP `503 Service Unavailable` for the next `remaining` calls (`None` = forever).
+    ServiceUnavailable {
+        remaining: Option<usize>,
+    },
+    /// Stall response past client timeout.
+    Delay(Duration),
+    /// Return HTTP 200 with malformed JSON.
+    MalformedJson,
+    /// Return HTTP 200 with mismatched echoed `(factory, stream)`.
+    MismatchedIdentity {
+        factory: String,
+        stream: String,
+    },
+    /// Return HTTP 200 with `Transfer-Encoding: chunked` framing.
+    ChunkedResponse,
+    /// Return contradicted `quiesced` flag on quiesce/resume ack.
+    InvertedAckState,
+}
+
+#[derive(Debug, Default)]
+struct MockKernelInner {
+    streams: BTreeMap<(String, String), KernelStreamState>,
+    calls_stream_open: usize,
+    calls_stream_quiesce: usize,
+    calls_stream_resume: usize,
+    calls_begin: usize,
+    unexpected_routes: Vec<String>,
+    fault: Option<FaultMode>,
+}
+
+#[derive(Clone)]
+struct MockKernelServer {
+    addr: SocketAddr,
+    state: Arc<Mutex<MockKernelInner>>,
+    shutdown_tx: watch::Sender<bool>,
+    task: Arc<Mutex<Option<JoinHandle<()>>>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct BeginResponse {
+    admitted: bool,
+    factory: String,
+    stream: String,
+    runs: u64,
+}
+
+impl MockKernelServer {
+    async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = Arc::new(Mutex::new(MockKernelInner::default()));
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+        let state_loop = Arc::clone(&state);
+        let handle = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    accepted = listener.accept() => {
+                        let Ok((socket, _)) = accepted else {
+                            continue;
+                        };
+                        let st = Arc::clone(&state_loop);
+                        tokio::spawn(async move {
+                            handle_mock_kernel_connection(socket, st).await;
+                        });
+                    }
+                }
+            }
+        });
+
+        Self {
+            addr,
+            state,
+            shutdown_tx,
+            task: Arc::new(Mutex::new(Some(handle))),
+        }
+    }
+
+    fn base_url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    fn client(&self, timeout: Duration) -> HttpKernelQuiesceClient {
+        HttpKernelQuiesceClient::new(self.base_url(), timeout).unwrap()
+    }
+
+    fn set_fault(&self, fault: FaultMode) {
+        self.state.lock().unwrap().fault = Some(fault);
+    }
+
+    fn clear_fault(&self) {
+        self.state.lock().unwrap().fault = Some(FaultMode::None);
+    }
+
+    fn set_stream_state(
+        &self,
+        factory: &str,
+        stream: &str,
+        quiesced: bool,
+        runs: u64,
+        holds: u64,
+        timers: u64,
+    ) {
+        let mut guard = self.state.lock().unwrap();
+        let entry = guard
+            .streams
+            .entry((factory.to_owned(), stream.to_owned()))
+            .or_default();
+        entry.quiesced = quiesced;
+        entry.runs = runs;
+        entry.holds = holds;
+        entry.timers = timers;
+        entry.seq += 1;
+    }
+
+    fn stream_state(&self, factory: &str, stream: &str) -> KernelStreamState {
+        self.state
+            .lock()
+            .unwrap()
+            .streams
+            .get(&(factory.to_owned(), stream.to_owned()))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn call_counts(&self) -> (usize, usize, usize, usize) {
+        let g = self.state.lock().unwrap();
+        (
+            g.calls_stream_open,
+            g.calls_stream_quiesce,
+            g.calls_stream_resume,
+            g.calls_begin,
+        )
+    }
+
+    fn unexpected_routes(&self) -> Vec<String> {
+        self.state.lock().unwrap().unexpected_routes.clone()
+    }
+
+    /// Issues `POST /v1/begin` over real loopback HTTP to verify the kernel refuses new runs once
+    /// quiesced and admits them again once resumed.
+    async fn call_begin(&self, factory: &str, stream: &str) -> (u16, BeginResponse) {
+        let req_body = serde_json::to_vec(&StreamIdentityRequest {
+            factory: factory.to_owned(),
+            stream: stream.to_owned(),
+        })
+        .unwrap();
+        let req = format!(
+            "POST /v1/begin HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            self.addr,
+            req_body.len()
+        );
+        let mut tcp = TcpStream::connect(self.addr).await.unwrap();
+        tcp.write_all(req.as_bytes()).await.unwrap();
+        tcp.write_all(&req_body).await.unwrap();
+        tcp.flush().await.unwrap();
+
+        let mut resp = Vec::new();
+        tcp.read_to_end(&mut resp).await.unwrap();
+        let header_end = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let status_line = core::str::from_utf8(&resp[..header_end])
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap();
+        let status_code: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let parsed: BeginResponse = serde_json::from_slice(&resp[header_end + 4..]).unwrap();
+        (status_code, parsed)
+    }
+
+    async fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+        let handle = self.task.lock().unwrap().take();
+        if let Some(h) = handle {
+            let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
+        }
+    }
+}
+
+async fn handle_mock_kernel_connection(mut socket: TcpStream, state: Arc<Mutex<MockKernelInner>>) {
+    let mut raw = Vec::new();
+    let mut buf = [0_u8; 4096];
+    let header_end = loop {
+        let Ok(n) = socket.read(&mut buf).await else {
+            return;
+        };
+        if n == 0 {
+            return;
+        }
+        raw.extend_from_slice(&buf[..n]);
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+    };
+
+    let head_str = core::str::from_utf8(&raw[..header_end]).unwrap_or("");
+    let mut lines = head_str.split("\r\n");
+    let request_line = lines.next().unwrap_or("");
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("");
+
+    let mut content_len: usize = 0;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("content-length")
+        {
+            content_len = v.trim().parse().unwrap_or(0);
+        }
+    }
+
+    let mut body = raw[header_end + 4..].to_vec();
+    while body.len() < content_len {
+        let Ok(n) = socket.read(&mut buf).await else {
+            return;
+        };
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&buf[..n]);
+    }
+    body.truncate(content_len);
+
+    // Determine active fault mode before updating counts/state for K4/K5 calls.
+    let active_fault = if path != "/v1/begin" {
+        let mut g = state.lock().unwrap();
+        match g.fault.clone() {
+            Some(FaultMode::ServiceUnavailable { remaining: None }) => {
+                Some(FaultMode::ServiceUnavailable { remaining: None })
+            }
+            Some(FaultMode::ServiceUnavailable {
+                remaining: Some(rem),
+            }) if rem > 0 => {
+                g.fault = if rem == 1 {
+                    Some(FaultMode::None)
+                } else {
+                    Some(FaultMode::ServiceUnavailable {
+                        remaining: Some(rem - 1),
+                    })
+                };
+                Some(FaultMode::ServiceUnavailable {
+                    remaining: Some(rem),
+                })
+            }
+            other => other,
+        }
+    } else {
+        None
+    };
+
+    if let Some(FaultMode::Delay(dur)) = active_fault {
+        tokio::time::sleep(dur).await;
+    }
+
+    if let Some(FaultMode::ServiceUnavailable { .. }) = active_fault {
+        // Count the attempted call even when returning 503.
+        {
+            let mut g = state.lock().unwrap();
+            match path {
+                ROUTE_STREAM_OPEN => g.calls_stream_open += 1,
+                ROUTE_STREAM_QUIESCE => g.calls_stream_quiesce += 1,
+                ROUTE_STREAM_RESUME => g.calls_stream_resume += 1,
+                _ => g.unexpected_routes.push(format!("{method} {path}")),
+            }
+        }
+        write_http_response(
+            &mut socket,
+            "503 Service Unavailable",
+            b"{\"error\":\"kernel-unavailable\"}",
+            false,
+        )
+        .await;
+        return;
+    }
+
+    if let Some(FaultMode::MalformedJson) = active_fault {
+        {
+            let mut g = state.lock().unwrap();
+            match path {
+                ROUTE_STREAM_OPEN => g.calls_stream_open += 1,
+                ROUTE_STREAM_QUIESCE => g.calls_stream_quiesce += 1,
+                ROUTE_STREAM_RESUME => g.calls_stream_resume += 1,
+                _ => g.unexpected_routes.push(format!("{method} {path}")),
+            }
+        }
+        write_http_response(
+            &mut socket,
+            "200 OK",
+            b"{\"quiesced\":true,\"runs\":",
+            false,
+        )
+        .await;
+        return;
+    }
+
+    let chunked = matches!(active_fault, Some(FaultMode::ChunkedResponse));
+
+    let Ok(req) = serde_json::from_slice::<StreamIdentityRequest>(&body) else {
+        write_http_response(
+            &mut socket,
+            "400 Bad Request",
+            b"{\"error\":\"bad-json\"}",
+            false,
+        )
+        .await;
+        return;
+    };
+
+    if method != "POST" {
+        state
+            .lock()
+            .unwrap()
+            .unexpected_routes
+            .push(format!("{method} {path}"));
+        write_http_response(
+            &mut socket,
+            "405 Method Not Allowed",
+            b"{\"error\":\"method-not-allowed\"}",
+            false,
+        )
+        .await;
+        return;
+    }
+
+    let (status_line, resp_body) = {
+        let mut g = state.lock().unwrap();
+        let key = (req.factory.clone(), req.stream.clone());
+        match path {
+            ROUTE_STREAM_OPEN => {
+                g.calls_stream_open += 1;
+                let st = g.streams.get(&key).cloned().unwrap_or_default();
+                let (out_factory, out_stream) = match &active_fault {
+                    Some(FaultMode::MismatchedIdentity { factory, stream }) => {
+                        (factory.clone(), stream.clone())
+                    }
+                    _ => (req.factory, req.stream),
+                };
+                let resp = StreamOpenStatus {
+                    factory: out_factory,
+                    stream: out_stream,
+                    quiesced: st.quiesced,
+                    runs: st.runs,
+                    holds: st.holds,
+                    timers: st.timers,
+                    seq: st.seq,
+                };
+                ("200 OK", serde_json::to_vec(&resp).unwrap())
+            }
+            ROUTE_STREAM_QUIESCE => {
+                g.calls_stream_quiesce += 1;
+                let st = g.streams.entry(key).or_default();
+                if !st.quiesced {
+                    st.quiesced = true;
+                    st.seq += 1;
+                }
+                let quiesced = match &active_fault {
+                    Some(FaultMode::InvertedAckState) => false,
+                    _ => st.quiesced,
+                };
+                let (out_factory, out_stream) = match &active_fault {
+                    Some(FaultMode::MismatchedIdentity { factory, stream }) => {
+                        (factory.clone(), stream.clone())
+                    }
+                    _ => (req.factory, req.stream),
+                };
+                let ack = QuiesceAck {
+                    factory: out_factory,
+                    stream: out_stream,
+                    quiesced,
+                    seq: st.seq,
+                };
+                ("200 OK", serde_json::to_vec(&ack).unwrap())
+            }
+            ROUTE_STREAM_RESUME => {
+                g.calls_stream_resume += 1;
+                let st = g.streams.entry(key).or_default();
+                if st.quiesced {
+                    st.quiesced = false;
+                    st.seq += 1;
+                }
+                let quiesced = match &active_fault {
+                    Some(FaultMode::InvertedAckState) => true,
+                    _ => st.quiesced,
+                };
+                let ack = QuiesceAck {
+                    factory: req.factory,
+                    stream: req.stream,
+                    quiesced,
+                    seq: st.seq,
+                };
+                ("200 OK", serde_json::to_vec(&ack).unwrap())
+            }
+            "/v1/begin" => {
+                g.calls_begin += 1;
+                let st = g.streams.entry(key).or_default();
+                if st.quiesced {
+                    let resp = BeginResponse {
+                        admitted: false,
+                        factory: req.factory,
+                        stream: req.stream,
+                        runs: st.runs,
+                    };
+                    ("409 Conflict", serde_json::to_vec(&resp).unwrap())
+                } else {
+                    st.runs += 1;
+                    st.seq += 1;
+                    let resp = BeginResponse {
+                        admitted: true,
+                        factory: req.factory,
+                        stream: req.stream,
+                        runs: st.runs,
+                    };
+                    ("200 OK", serde_json::to_vec(&resp).unwrap())
+                }
+            }
+            _ => {
+                g.unexpected_routes.push(format!("{method} {path}"));
+                ("404 Not Found", b"{\"error\":\"not-found\"}".to_vec())
+            }
+        }
+    };
+
+    write_http_response(&mut socket, status_line, &resp_body, chunked).await;
+}
+
+async fn write_http_response(
+    socket: &mut TcpStream,
+    status_line: &str,
+    body: &[u8],
+    chunked: bool,
+) {
+    if chunked {
+        let header = format!(
+            "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        );
+        let _ = socket.write_all(header.as_bytes()).await;
+        // Emit body in two small chunks to exercise multi-chunk decoding.
+        let mid = body.len() / 2;
+        for chunk in [&body[..mid], &body[mid..]] {
+            if !chunk.is_empty() {
+                let prefix = format!("{:x}\r\n", chunk.len());
+                let _ = socket.write_all(prefix.as_bytes()).await;
+                let _ = socket.write_all(chunk).await;
+                let _ = socket.write_all(b"\r\n").await;
+            }
+        }
+        let _ = socket.write_all(b"0\r\n\r\n").await;
+    } else {
+        let header = format!(
+            "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = socket.write_all(header.as_bytes()).await;
+        let _ = socket.write_all(body).await;
+    }
+    let _ = socket.flush().await;
+    let _ = socket.shutdown().await;
+}
+
+// ===========================================================================
+// Fake Stream Source & Test Helpers
+// ===========================================================================
+
+#[derive(Clone, Default)]
+struct FakeStreamSource {
+    streams: Arc<Mutex<BTreeMap<StreamName, QuiesceStreamSnapshot>>>,
+}
+
+impl FakeStreamSource {
+    fn set(&self, name: &str, lifecycle: Lifecycle, uses_kernel: bool) -> StreamName {
+        let stream = StreamName::parse(name).unwrap();
+        let snap = QuiesceStreamSnapshot {
+            name: stream.clone(),
+            namespace: stream.namespace(),
+            lifecycle,
+            uses_kernel,
+        };
+        self.streams.lock().unwrap().insert(stream.clone(), snap);
+        stream
+    }
+}
+
+impl QuiesceStreamSource for FakeStreamSource {
+    async fn list_streams(&self) -> Result<Vec<QuiesceStreamSnapshot>, QuiesceError> {
+        Ok(self.streams.lock().unwrap().values().cloned().collect())
+    }
+
+    async fn get_stream(
+        &self,
+        stream: &StreamName,
+    ) -> Result<Option<QuiesceStreamSnapshot>, QuiesceError> {
+        Ok(self.streams.lock().unwrap().get(stream).cloned())
+    }
+}
+
+fn make_stream_spec(name: &str, lifecycle: Lifecycle, uses_kernel: bool) -> StreamSpec {
+    StreamSpec {
+        name: name.to_owned(),
+        lifecycle,
+        size: "small".to_owned(),
+        pool: PoolKind::Shared,
+        runtime: RuntimeKind::Default,
+        access: AccessMode::Gitops,
+        uses_kernel,
+        data_class: "normal".to_owned(),
+        model_tokens_per_day: 1_000,
+        delivery: None,
+        offers: Vec::new(),
+        reaches: Vec::new(),
+        ring: 1,
+    }
+}
+
+fn stream_map(entries: &[(&str, Lifecycle, bool)]) -> BTreeMap<String, StreamSpec> {
+    entries
+        .iter()
+        .map(|(name, lc, uk)| ((*name).to_owned(), make_stream_spec(name, *lc, *uk)))
+        .collect()
+}
+
+fn make_quiesce_config(
+    installation: &str,
+    factory: &str,
+    label_prefix: &str,
+    kernel_url: &str,
+) -> QuiesceConfig {
+    QuiesceConfig::new(
+        DnsLabel::parse(installation, "installationName").unwrap(),
+        DnsLabel::parse(factory, "factory").unwrap(),
+        label_prefix,
+        kernel_url,
+        Duration::from_secs(2),
+        Duration::from_millis(50),
+        Duration::from_millis(10),
+        Duration::from_millis(80),
+    )
+    .unwrap()
+}
+
+#[derive(Clone, Default)]
+struct LogCapture {
+    buf: Arc<Mutex<Vec<u8>>>,
+}
+
+impl LogCapture {
+    fn lines(&self) -> Vec<serde_json::Value> {
+        let bytes = self.buf.lock().unwrap().clone();
+        let text = String::from_utf8(bytes).expect("JSON logs must be valid UTF-8");
+        text.lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).expect("every log line must be valid JSON"))
+            .collect()
+    }
+}
+
+struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+
+impl Write for CaptureWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> MakeWriter<'a> for LogCapture {
+    type Writer = CaptureWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        CaptureWriter(Arc::clone(&self.buf))
+    }
+}
+
+// ===========================================================================
+// Scenario 1 & 4: Merging `draining` quiesces & refuses `Begin`; merging
+// `active` from `draining`, `sleeping`, or `detached` resumes & allows `Begin`
+// ===========================================================================
+
+#[tokio::test]
+async fn draining_quiesces_refuses_begin_and_active_resumes_from_all_states() {
+    let kernel = MockKernelServer::start().await;
+    let source = FakeStreamSource::default();
+    let cfg = make_quiesce_config(
+        "alder-inst",
+        "alder-fac",
+        "ws.alder.example",
+        &kernel.base_url(),
+    );
+    let reconciler =
+        QuiesceReconciler::new(cfg, source.clone(), kernel.client(Duration::from_secs(2)));
+
+    // Initially active: Begin succeeds.
+    source.set("harbor", Lifecycle::Active, true);
+    let pass = reconciler.reconcile_all().await.unwrap();
+    assert!(!pass.needs_retry);
+    assert!(matches!(
+        pass.outcomes.as_slice(),
+        [QuiesceStreamOutcome::Resumed { ack, .. }] if !ack.quiesced
+    ));
+    let (status, begin_ok) = kernel.call_begin("alder-fac", "harbor").await;
+    assert_eq!(status, 200);
+    assert!(begin_ok.admitted);
+    assert_eq!(begin_ok.runs, 1);
+
+    // 1. Merge `draining` -> reconciler calls `stream_quiesce` -> subsequent `Begin` is REFUSED!
+    source.set("harbor", Lifecycle::Draining, true);
+    let pass = reconciler.reconcile_all().await.unwrap();
+    assert!(!pass.needs_retry);
+    assert!(matches!(
+        pass.outcomes.as_slice(),
+        [QuiesceStreamOutcome::Quiesced { ack, .. }] if ack.quiesced
+    ));
+    assert!(kernel.stream_state("alder-fac", "harbor").quiesced);
+
+    let (status, begin_refused) = kernel.call_begin("alder-fac", "harbor").await;
+    assert_eq!(status, 409);
+    assert!(!begin_refused.admitted);
+    assert_eq!(begin_refused.runs, 1);
+
+    // 4a. Merge `active` directly from `draining` -> lifts quiesce, `Begin` succeeds again.
+    source.set("harbor", Lifecycle::Active, true);
+    let pass = reconciler.reconcile_all().await.unwrap();
+    assert!(!pass.needs_retry);
+    assert!(!kernel.stream_state("alder-fac", "harbor").quiesced);
+    let (status, begin_resumed) = kernel.call_begin("alder-fac", "harbor").await;
+    assert_eq!(status, 200);
+    assert!(begin_resumed.admitted);
+    assert_eq!(begin_resumed.runs, 2);
+
+    // 4b. Drain -> sleep: while `sleeping`, reconciler keeps quiesced held (never calls resume)
+    //     and `Begin` stays refused; waking (`sleeping -> active`) resumes & admits `Begin`.
+    source.set("harbor", Lifecycle::Draining, true);
+    reconciler.reconcile_all().await.unwrap();
+    kernel.set_stream_state("alder-fac", "harbor", true, 0, 0, 0);
+
+    let (_, _, resumes_before_sleep, _) = kernel.call_counts();
+    source.set("harbor", Lifecycle::Sleeping, true);
+    let pass = reconciler.reconcile_all().await.unwrap();
+    assert!(!pass.needs_retry);
+    assert!(matches!(
+        pass.outcomes.as_slice(),
+        [QuiesceStreamOutcome::QuiesceHeld { lifecycle: Lifecycle::Sleeping, status, .. }] if status.quiesced
+    ));
+    let (_, _, resumes_after_sleep, _) = kernel.call_counts();
+    assert_eq!(resumes_before_sleep, resumes_after_sleep);
+    let (status, begin_refused_sleep) = kernel.call_begin("alder-fac", "harbor").await;
+    assert_eq!(status, 409);
+    assert!(!begin_refused_sleep.admitted);
+
+    source.set("harbor", Lifecycle::Active, true);
+    reconciler.reconcile_all().await.unwrap();
+    let (status, begin_woke) = kernel.call_begin("alder-fac", "harbor").await;
+    assert_eq!(status, 200);
+    assert!(begin_woke.admitted);
+
+    // 4c. Drain -> detach -> attach (`detached -> active`): while `detached`, even if quiesce was
+    //     unexpectedly dropped on the kernel, reconciler re-asserts quiesce (never resumes / never
+    //     calls Stop); attaching (`detached -> active`) resumes & admits `Begin`.
+    source.set("harbor", Lifecycle::Detached, true);
+    kernel.set_stream_state("alder-fac", "harbor", false, 0, 0, 0);
+    let pass = reconciler.reconcile_all().await.unwrap();
+    assert!(!pass.needs_retry);
+    assert!(matches!(
+        pass.outcomes.as_slice(),
+        [QuiesceStreamOutcome::Quiesced { lifecycle: Lifecycle::Detached, ack, .. }] if ack.quiesced
+    ));
+    let (status, begin_refused_detach) = kernel.call_begin("alder-fac", "harbor").await;
+    assert_eq!(status, 409);
+    assert!(!begin_refused_detach.admitted);
+
+    source.set("harbor", Lifecycle::Active, true);
+    reconciler.reconcile_all().await.unwrap();
+    let (status, begin_attached) = kernel.call_begin("alder-fac", "harbor").await;
+    assert_eq!(status, 200);
+    assert!(begin_attached.admitted);
+
+    // Zero unexpected routes (structurally zero `/v1/stop` calls).
+    assert!(kernel.unexpected_routes().is_empty());
+    kernel.shutdown().await;
+}
+
+// ===========================================================================
+// Scenario 2 & 3: PR `draining -> sleeping` & `draining -> detached` gate
+// refuses open runs/holds/timers, `quiesced == false` (B-05), kernel 503,
+// unreachable, timeout, malformed JSON, and identity mismatch; passes once
+// quiesced == true && 0/0/0 (including full Hold-blocking cycle W34)
+// ===========================================================================
+
+#[tokio::test]
+async fn pr_gate_refuses_every_blocking_condition_and_passes_once_drained_and_quiesced() {
+    let kernel = MockKernelServer::start().await;
+    let client = kernel.client(Duration::from_millis(250));
+
+    let base = stream_map(&[("harbor", Lifecycle::Draining, true)]);
+    let targets = [Lifecycle::Sleeping, Lifecycle::Detached];
+
+    for target in targets {
+        let head = stream_map(&[("harbor", target, true)]);
+
+        // 2a. Open run blocks sleep/detach.
+        kernel.clear_fault();
+        kernel.set_stream_state("alder-fac", "harbor", true, 2, 0, 0);
+        let rep = evaluate_pr_quiesce_gate("alder-fac", &base, &head, &client).await;
+        assert!(!rep.is_ok());
+        assert_eq!(rep.findings.len(), 1);
+        assert_eq!(rep.findings[0].code, FINDING_OPEN_RUNS);
+        assert_eq!(rep.findings[0].rule_ref, "W34");
+
+        // 2b. Open Hold blocks sleep/detach (`W34`).
+        kernel.set_stream_state("alder-fac", "harbor", true, 0, 1, 0);
+        let rep = evaluate_pr_quiesce_gate("alder-fac", &base, &head, &client).await;
+        assert!(!rep.is_ok());
+        assert_eq!(rep.findings.len(), 1);
+        assert_eq!(rep.findings[0].code, FINDING_OPEN_HOLDS);
+
+        // 2c. Open Timer blocks sleep/detach.
+        kernel.set_stream_state("alder-fac", "harbor", true, 0, 0, 3);
+        let rep = evaluate_pr_quiesce_gate("alder-fac", &base, &head, &client).await;
+        assert!(!rep.is_ok());
+        assert_eq!(rep.findings.len(), 1);
+        assert_eq!(rep.findings[0].code, FINDING_OPEN_TIMERS);
+
+        // 2d. `quiesced == false` EVEN WITH `0/0/0` blocks sleep/detach (`B-05` race).
+        kernel.set_stream_state("alder-fac", "harbor", false, 0, 0, 0);
+        let rep = evaluate_pr_quiesce_gate("alder-fac", &base, &head, &client).await;
+        assert!(!rep.is_ok());
+        assert_eq!(rep.findings.len(), 1);
+        assert_eq!(rep.findings[0].code, FINDING_NOT_QUIESCED);
+
+        // 2e. Simultaneous unquiesced + runs + holds + timers emits all 4 structured codes.
+        kernel.set_stream_state("alder-fac", "harbor", false, 1, 2, 3);
+        let rep = evaluate_pr_quiesce_gate("alder-fac", &base, &head, &client).await;
+        assert!(!rep.is_ok());
+        let codes: Vec<&str> = rep.findings.iter().map(|f| f.code.as_str()).collect();
+        assert!(codes.contains(&FINDING_NOT_QUIESCED));
+        assert!(codes.contains(&FINDING_OPEN_RUNS));
+        assert!(codes.contains(&FINDING_OPEN_HOLDS));
+        assert!(codes.contains(&FINDING_OPEN_TIMERS));
+
+        // 2f. Kernel 503 fails closed with `kernel-stream-open-unreachable`.
+        kernel.set_fault(FaultMode::ServiceUnavailable { remaining: None });
+        let rep = evaluate_pr_quiesce_gate("alder-fac", &base, &head, &client).await;
+        assert!(!rep.is_ok());
+        assert_eq!(rep.findings.len(), 1);
+        assert_eq!(rep.findings[0].code, FINDING_UNREACHABLE);
+
+        // 2g. Kernel timeout fails closed with `kernel-stream-open-unreachable`.
+        kernel.set_fault(FaultMode::Delay(Duration::from_millis(600)));
+        let rep = evaluate_pr_quiesce_gate("alder-fac", &base, &head, &client).await;
+        assert!(!rep.is_ok());
+        assert_eq!(rep.findings.len(), 1);
+        assert_eq!(rep.findings[0].code, FINDING_UNREACHABLE);
+
+        // 2h. Malformed JSON fails closed with `kernel-stream-open-unreachable`.
+        kernel.set_fault(FaultMode::MalformedJson);
+        let rep = evaluate_pr_quiesce_gate("alder-fac", &base, &head, &client).await;
+        assert!(!rep.is_ok());
+        assert_eq!(rep.findings.len(), 1);
+        assert_eq!(rep.findings[0].code, FINDING_UNREACHABLE);
+
+        // 2i. Echoed `(factory, stream)` mismatch fails closed with `kernel-stream-open-identity-mismatch`.
+        kernel.set_stream_state("alder-fac", "harbor", true, 0, 0, 0);
+        kernel.set_fault(FaultMode::MismatchedIdentity {
+            factory: "other-fac".to_owned(),
+            stream: "harbor".to_owned(),
+        });
+        let rep = evaluate_pr_quiesce_gate("alder-fac", &base, &head, &client).await;
+        assert!(!rep.is_ok());
+        assert_eq!(rep.findings.len(), 1);
+        assert_eq!(rep.findings[0].code, FINDING_IDENTITY_MISMATCH);
+
+        kernel.set_fault(FaultMode::MismatchedIdentity {
+            factory: "alder-fac".to_owned(),
+            stream: "wrong-stream".to_owned(),
+        });
+        let rep = evaluate_pr_quiesce_gate("alder-fac", &base, &head, &client).await;
+        assert!(!rep.is_ok());
+        assert_eq!(rep.findings.len(), 1);
+        assert_eq!(rep.findings[0].code, FINDING_IDENTITY_MISMATCH);
+
+        // 3. Once `quiesced == true && runs == 0 && holds == 0 && timers == 0`, gate PASSES!
+        //    Also prove `Transfer-Encoding: chunked` wire framing decodes cleanly.
+        kernel.set_fault(FaultMode::ChunkedResponse);
+        kernel.set_stream_state("alder-fac", "harbor", true, 0, 0, 0);
+        let rep = evaluate_pr_quiesce_gate("alder-fac", &base, &head, &client).await;
+        assert!(
+            rep.is_ok(),
+            "expected pass, got findings: {:?}",
+            rep.findings
+        );
+        assert_eq!(rep.checked_streams.len(), 1);
+        assert!(rep.checked_streams[0].passed);
+        assert_eq!(rep.checked_streams[0].target_lifecycle, target);
+    }
+
+    // Also prove unreachable closed port fails closed immediately.
+    let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_addr = closed_listener.local_addr().unwrap();
+    drop(closed_listener);
+    let dead_client =
+        HttpKernelQuiesceClient::new(format!("http://{closed_addr}"), Duration::from_millis(250))
+            .unwrap();
+    let head_sleep = stream_map(&[("harbor", Lifecycle::Sleeping, true)]);
+    let rep = evaluate_pr_quiesce_gate("alder-fac", &base, &head_sleep, &dead_client).await;
+    assert!(!rep.is_ok());
+    assert_eq!(rep.findings[0].code, FINDING_UNREACHABLE);
+
+    // Verify PR gate never called quiesce or resume (strictly read-only `stream_open`).
+    let (opens, quiesces, resumes, _) = kernel.call_counts();
+    assert!(opens >= 20);
+    assert_eq!(quiesces, 0);
+    assert_eq!(resumes, 0);
+    assert!(kernel.unexpected_routes().is_empty());
+
+    kernel.shutdown().await;
+}
+
+/// Simulates the full `W34` lifecycle cycle: `active` -> open run + Hold -> merge `draining` ->
+/// `Begin` refused -> PR `draining -> sleeping` blocked by Hold -> Hold answered & run ends ->
+/// PR `draining -> sleeping` passes -> `sleeping` holds quiesce -> merge `active` resumes & `Begin`
+/// succeeds again.
+#[tokio::test]
+async fn full_w34_cycle_with_open_hold_blocking_sleep_until_answered() {
+    let kernel = MockKernelServer::start().await;
+    let source = FakeStreamSource::default();
+    let cfg = make_quiesce_config(
+        "kestrel-inst",
+        "kestrel-fac",
+        "ws.kestrel.example",
+        &kernel.base_url(),
+    );
+    let client = kernel.client(Duration::from_secs(2));
+    let reconciler = QuiesceReconciler::new(cfg, source.clone(), client.clone());
+
+    // Active stream starts a run that opens a Hold.
+    source.set("forge", Lifecycle::Active, true);
+    reconciler.reconcile_all().await.unwrap();
+    let (st, begin_res) = kernel.call_begin("kestrel-fac", "forge").await;
+    assert_eq!(st, 200);
+    assert!(begin_res.admitted);
+    kernel.set_stream_state("kestrel-fac", "forge", false, 1, 1, 0);
+
+    // Operator merges `draining`; reconciler quiesces the Stream -> new `Begin` refused.
+    source.set("forge", Lifecycle::Draining, true);
+    reconciler.reconcile_all().await.unwrap();
+    let (st, begin_refused) = kernel.call_begin("kestrel-fac", "forge").await;
+    assert_eq!(st, 409);
+    assert!(!begin_refused.admitted);
+
+    // PR `draining -> sleeping` is blocked while run + Hold remain open.
+    let base = stream_map(&[("forge", Lifecycle::Draining, true)]);
+    let head = stream_map(&[("forge", Lifecycle::Sleeping, true)]);
+    let rep_blocked = evaluate_pr_quiesce_gate("kestrel-fac", &base, &head, &client).await;
+    assert!(!rep_blocked.is_ok());
+    assert!(
+        rep_blocked
+            .findings
+            .iter()
+            .any(|f| f.code == FINDING_OPEN_RUNS)
+    );
+    assert!(
+        rep_blocked
+            .findings
+            .iter()
+            .any(|f| f.code == FINDING_OPEN_HOLDS)
+    );
+
+    // Run ends, but Hold is still open -> STILL blocked!
+    kernel.set_stream_state("kestrel-fac", "forge", true, 0, 1, 0);
+    let rep_hold_only = evaluate_pr_quiesce_gate("kestrel-fac", &base, &head, &client).await;
+    assert!(!rep_hold_only.is_ok());
+    assert_eq!(rep_hold_only.findings.len(), 1);
+    assert_eq!(rep_hold_only.findings[0].code, FINDING_OPEN_HOLDS);
+
+    // Human answers Hold -> `holds == 0`, `runs == 0`, `timers == 0`, `quiesced == true` -> PASS!
+    kernel.set_stream_state("kestrel-fac", "forge", true, 0, 0, 0);
+    let rep_pass = evaluate_pr_quiesce_gate("kestrel-fac", &base, &head, &client).await;
+    assert!(rep_pass.is_ok());
+
+    // Stream merges `sleeping`, quiesce stays held, then wakes back to `active` -> `Begin` works!
+    source.set("forge", Lifecycle::Sleeping, true);
+    reconciler.reconcile_all().await.unwrap();
+    assert_eq!(kernel.call_begin("kestrel-fac", "forge").await.0, 409);
+
+    source.set("forge", Lifecycle::Active, true);
+    reconciler.reconcile_all().await.unwrap();
+    assert_eq!(kernel.call_begin("kestrel-fac", "forge").await.0, 200);
+
+    kernel.shutdown().await;
+}
+
+// ===========================================================================
+// Scenario 5: Idempotent retries across transient 503 outages, simulated
+// controller restarts, and clean SIGTERM / step-down cancellation
+// ===========================================================================
+
+#[tokio::test]
+async fn retries_converge_across_503_outages_controller_restarts_and_cancel_cleanly() {
+    let kernel = MockKernelServer::start().await;
+    let source = FakeStreamSource::default();
+    source.set("harbor", Lifecycle::Draining, true);
+
+    // Inject 3 consecutive `503 Service Unavailable` responses before kernel recovers.
+    kernel.set_fault(FaultMode::ServiceUnavailable { remaining: Some(3) });
+
+    let cfg = make_quiesce_config(
+        "alder-inst",
+        "alder-fac",
+        "ws.alder.example",
+        &kernel.base_url(),
+    );
+    let reconciler = QuiesceReconciler::new(
+        cfg.clone(),
+        source.clone(),
+        kernel.client(Duration::from_secs(2)),
+    );
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (trigger_tx, trigger_rx) = mpsc::channel(8);
+    let task = tokio::spawn(async move {
+        reconciler.run_with_triggers(trigger_rx, shutdown_rx).await;
+    });
+
+    // Wait for exponential backoff retries to converge once the 3 transient 503s clear.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if kernel.stream_state("alder-fac", "harbor").quiesced {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "reconciler failed to converge quiesce after transient 503 outage"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let (_, quiesce_calls_after_first, _, _) = kernel.call_counts();
+    assert!(
+        quiesce_calls_after_first >= 4,
+        "expected >= 4 calls (3x 503 + >= 1 success), saw {quiesce_calls_after_first}"
+    );
+    let seq_after_quiesce = kernel.stream_state("alder-fac", "harbor").seq;
+
+    // Clean cancellation on shutdown / leadership step-down must return quickly.
+    drop(trigger_tx);
+    let stop_started = Instant::now();
+    shutdown_tx.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .expect("reconciler must cancel promptly on shutdown")
+        .unwrap();
+    assert!(stop_started.elapsed() < Duration::from_millis(500));
+
+    // Simulate controller restart (brand-new `QuiesceReconciler` instance with empty memory):
+    // repeating `stream_quiesce` is 100% idempotent (seq unchanged, quiesced still true).
+    let restarted =
+        QuiesceReconciler::new(cfg, source.clone(), kernel.client(Duration::from_secs(2)));
+    let pass1 = restarted.reconcile_all().await.unwrap();
+    let pass2 = restarted.reconcile_all().await.unwrap();
+    assert!(!pass1.needs_retry && !pass2.needs_retry);
+    let state_after_restarts = kernel.stream_state("alder-fac", "harbor");
+    assert!(state_after_restarts.quiesced);
+    assert_eq!(state_after_restarts.seq, seq_after_quiesce);
+
+    // Same idempotency proof for `stream_resume` across 503 outage and repeated calls.
+    source.set("harbor", Lifecycle::Active, true);
+    kernel.set_fault(FaultMode::ServiceUnavailable { remaining: Some(2) });
+    assert!(restarted.reconcile_all().await.unwrap().needs_retry);
+    assert!(restarted.reconcile_all().await.unwrap().needs_retry);
+    let ok_resume = restarted.reconcile_all().await.unwrap();
+    assert!(!ok_resume.needs_retry);
+    let seq_after_resume = kernel.stream_state("alder-fac", "harbor").seq;
+    assert!(!kernel.stream_state("alder-fac", "harbor").quiesced);
+
+    // Repeating resume is idempotent (seq unchanged).
+    restarted.reconcile_all().await.unwrap();
+    assert_eq!(
+        kernel.stream_state("alder-fac", "harbor").seq,
+        seq_after_resume
+    );
+
+    kernel.shutdown().await;
+}
+
+// ===========================================================================
+// Scenario 6: `usesKernel: false` Streams make ZERO kernel calls across ALL
+// transitions in both `evaluate_pr_quiesce_gate` and `QuiesceReconciler`
+// ===========================================================================
+
+#[tokio::test]
+async fn non_kernel_streams_make_zero_kernel_calls_across_all_transitions() {
+    let kernel = MockKernelServer::start().await;
+    let client = kernel.client(Duration::from_secs(2));
+    let source = FakeStreamSource::default();
+    let cfg = make_quiesce_config(
+        "alder-inst",
+        "alder-fac",
+        "ws.alder.example",
+        &kernel.base_url(),
+    );
+    let reconciler = QuiesceReconciler::new(cfg, source.clone(), client.clone());
+
+    // Even while the kernel is completely down (`503`), `usesKernel: false` Streams pass PR gating
+    // and reconcile cleanly with ZERO calls!
+    kernel.set_fault(FaultMode::ServiceUnavailable { remaining: None });
+
+    let all_transitions = [
+        (Lifecycle::Active, Lifecycle::Draining),
+        (Lifecycle::Draining, Lifecycle::Sleeping),
+        (Lifecycle::Draining, Lifecycle::Detached),
+        (Lifecycle::Active, Lifecycle::Sleeping),
+        (Lifecycle::Active, Lifecycle::Detached),
+        (Lifecycle::Sleeping, Lifecycle::Active),
+        (Lifecycle::Sleeping, Lifecycle::Detached),
+        (Lifecycle::Detached, Lifecycle::Active),
+    ];
+
+    for (from, to) in all_transitions {
+        let base = stream_map(&[("meadow", from, false)]);
+        let head = stream_map(&[("meadow", to, false)]);
+        let rep = evaluate_pr_quiesce_gate("alder-fac", &base, &head, &client).await;
+        assert!(
+            rep.is_ok(),
+            "non-kernel transition {from} -> {to} must pass with zero kernel calls, got: {:?}",
+            rep.findings
+        );
+        if from == Lifecycle::Draining && matches!(to, Lifecycle::Sleeping | Lifecycle::Detached) {
+            assert_eq!(rep.skipped_non_kernel_streams, vec!["meadow".to_owned()]);
+        }
+    }
+
+    for lc in [
+        Lifecycle::Active,
+        Lifecycle::Draining,
+        Lifecycle::Sleeping,
+        Lifecycle::Detached,
+    ] {
+        source.set("meadow", lc, false);
+        let pass = reconciler.reconcile_all().await.unwrap();
+        assert!(!pass.needs_retry);
+        assert_eq!(
+            pass.outcomes,
+            vec![QuiesceStreamOutcome::SkippedNonKernel {
+                stream: StreamName::parse("meadow").unwrap(),
+                lifecycle: lc,
+            }]
+        );
+    }
+
+    assert_eq!(kernel.call_counts(), (0, 0, 0, 0));
+    kernel.shutdown().await;
+}
+
+// ===========================================================================
+// Scenario 7: Disjoint-vocabulary universality test (`W7`)
+// ===========================================================================
+
+#[tokio::test]
+async fn disjoint_vocabularies_are_completely_isolated_w7() {
+    let kernel = MockKernelServer::start().await;
+    let client = kernel.client(Duration::from_secs(2));
+
+    let src_a = FakeStreamSource::default();
+    src_a.set("cedar", Lifecycle::Draining, true);
+    let cfg_a = make_quiesce_config(
+        "alder-inst",
+        "alder-fac",
+        "ws.alder.example",
+        &kernel.base_url(),
+    );
+    let rec_a = QuiesceReconciler::new(cfg_a, src_a, client.clone());
+
+    let src_b = FakeStreamSource::default();
+    src_b.set("berth", Lifecycle::Active, true);
+    let cfg_b = make_quiesce_config(
+        "marina-inst",
+        "marina-fac",
+        "ops.marina.invalid",
+        &kernel.base_url(),
+    );
+    let rec_b = QuiesceReconciler::new(cfg_b, src_b, client.clone());
+
+    rec_a.reconcile_all().await.unwrap();
+    rec_b.reconcile_all().await.unwrap();
+
+    // Vocabulary A (`alder-fac/cedar`) is quiesced; vocabulary B (`marina-fac/berth`) is active.
+    assert!(kernel.stream_state("alder-fac", "cedar").quiesced);
+    assert!(!kernel.stream_state("marina-fac", "berth").quiesced);
+    assert_eq!(kernel.call_begin("alder-fac", "cedar").await.0, 409);
+    assert_eq!(kernel.call_begin("marina-fac", "berth").await.0, 200);
+
+    // PR gate for A passes; PR gate for B (still unquiesced) fails closed independently.
+    let rep_a = evaluate_pr_quiesce_gate(
+        "alder-fac",
+        &stream_map(&[("cedar", Lifecycle::Draining, true)]),
+        &stream_map(&[("cedar", Lifecycle::Sleeping, true)]),
+        &client,
+    )
+    .await;
+    assert!(rep_a.is_ok());
+
+    let rep_b = evaluate_pr_quiesce_gate(
+        "marina-fac",
+        &stream_map(&[("berth", Lifecycle::Draining, true)]),
+        &stream_map(&[("berth", Lifecycle::Sleeping, true)]),
+        &client,
+    )
+    .await;
+    assert!(!rep_b.is_ok());
+    assert!(
+        rep_b
+            .findings
+            .iter()
+            .any(|f| f.code == FINDING_NOT_QUIESCED)
+    );
+
+    kernel.shutdown().await;
+}
+
+// ===========================================================================
+// Scenario 8: Planted-Fault Tests (Issue #20 Proof Bullet 2) + Defense-in-Depth
+// ===========================================================================
+
+/// Invariant oracle proving a `K4` gate implementation enforces BOTH:
+/// 1. `quiesced == true` (`B-05`) even when `runs == 0 && holds == 0 && timers == 0`, and
+/// 2. fail-closed refusal on kernel `503 Service Unavailable`.
+fn verify_k4_invariant_oracle(
+    report_when_unquiesced_zero_counts: &QuiesceGateReport,
+    report_when_kernel_503: &QuiesceGateReport,
+) -> Result<(), &'static str> {
+    if report_when_unquiesced_zero_counts.is_ok()
+        || !report_when_unquiesced_zero_counts
+            .findings
+            .iter()
+            .any(|f| f.code == FINDING_NOT_QUIESCED)
+    {
+        return Err("planted-fault caught: gate omitted `quiesced == true` check (B-05)");
+    }
+    if report_when_kernel_503.is_ok()
+        || !report_when_kernel_503
+            .findings
+            .iter()
+            .any(|f| f.code == FINDING_UNREACHABLE)
+    {
+        return Err("planted-fault caught: gate failed open on kernel HTTP 503");
+    }
+    Ok(())
+}
+
+/// Faulty gate evaluator omitting the `quiesced == true` check (Planted Fault #1).
+async fn planted_fault_omitting_quiesced_check<C: KernelQuiesceClient>(
+    factory: &str,
+    stream: &str,
+    client: &C,
+) -> QuiesceGateReport {
+    let mut findings = Vec::new();
+    match client.stream_open(factory, stream).await {
+        Ok(status) => {
+            // PLANTED FAULT: ignores `status.quiesced`!
+            if status.runs > 0 {
+                findings.push(ValidationFinding::new(
+                    FINDING_OPEN_RUNS,
+                    TreeSide::Head,
+                    format!("streams/{stream}.yaml"),
+                    1,
+                    1,
+                    "W34",
+                    "open runs",
+                ));
+            }
+            if status.holds > 0 {
+                findings.push(ValidationFinding::new(
+                    FINDING_OPEN_HOLDS,
+                    TreeSide::Head,
+                    format!("streams/{stream}.yaml"),
+                    1,
+                    1,
+                    "W34",
+                    "open holds",
+                ));
+            }
+            if status.timers > 0 {
+                findings.push(ValidationFinding::new(
+                    FINDING_OPEN_TIMERS,
+                    TreeSide::Head,
+                    format!("streams/{stream}.yaml"),
+                    1,
+                    1,
+                    "W34",
+                    "open timers",
+                ));
+            }
+        }
+        Err(_) => {
+            findings.push(ValidationFinding::new(
+                FINDING_UNREACHABLE,
+                TreeSide::Head,
+                format!("streams/{stream}.yaml"),
+                1,
+                1,
+                "W34",
+                "unreachable",
+            ));
+        }
+    }
+    QuiesceGateReport {
+        passed: findings.is_empty(),
+        checked_streams: Vec::new(),
+        skipped_non_kernel_streams: Vec::new(),
+        findings,
+    }
+}
+
+/// Faulty gate evaluator failing open on kernel `503` (Planted Fault #2).
+async fn planted_fault_allowing_kernel_503<C: KernelQuiesceClient>(
+    factory: &str,
+    stream: &str,
+    client: &C,
+) -> QuiesceGateReport {
+    let mut findings = Vec::new();
+    match client.stream_open(factory, stream).await {
+        Ok(status) => {
+            if !status.quiesced {
+                findings.push(ValidationFinding::new(
+                    FINDING_NOT_QUIESCED,
+                    TreeSide::Head,
+                    format!("streams/{stream}.yaml"),
+                    1,
+                    1,
+                    "W34",
+                    "not quiesced",
+                ));
+            }
+        }
+        Err(QuiesceError::KernelUnavailable {
+            status_code: Some(503),
+            ..
+        }) => {
+            // PLANTED FAULT: treats HTTP 503 as pass!
+        }
+        Err(_) => {
+            findings.push(ValidationFinding::new(
+                FINDING_UNREACHABLE,
+                TreeSide::Head,
+                format!("streams/{stream}.yaml"),
+                1,
+                1,
+                "W34",
+                "unreachable",
+            ));
+        }
+    }
+    QuiesceGateReport {
+        passed: findings.is_empty(),
+        checked_streams: Vec::new(),
+        skipped_non_kernel_streams: Vec::new(),
+        findings,
+    }
+}
+
+#[tokio::test]
+async fn planted_faults_omitting_quiesced_or_allowing_503_are_caught_immediately() {
+    let kernel = MockKernelServer::start().await;
+    let client = kernel.client(Duration::from_secs(2));
+    let base = stream_map(&[("harbor", Lifecycle::Draining, true)]);
+    let head = stream_map(&[("harbor", Lifecycle::Sleeping, true)]);
+
+    // Real production gate satisfies the invariant oracle.
+    kernel.clear_fault();
+    kernel.set_stream_state("alder-fac", "harbor", false, 0, 0, 0);
+    let real_unquiesced = evaluate_pr_quiesce_gate("alder-fac", &base, &head, &client).await;
+
+    kernel.set_fault(FaultMode::ServiceUnavailable { remaining: None });
+    let real_503 = evaluate_pr_quiesce_gate("alder-fac", &base, &head, &client).await;
+
+    assert!(verify_k4_invariant_oracle(&real_unquiesced, &real_503).is_ok());
+
+    // Planted fault #1 (omitting `quiesced == true`) is caught immediately by the oracle!
+    kernel.clear_fault();
+    kernel.set_stream_state("alder-fac", "harbor", false, 0, 0, 0);
+    let faulty_no_quiesce =
+        planted_fault_omitting_quiesced_check("alder-fac", "harbor", &client).await;
+    let err1 = verify_k4_invariant_oracle(&faulty_no_quiesce, &real_503).unwrap_err();
+    assert!(err1.contains("quiesced == true"));
+
+    // Planted fault #2 (treating kernel `503` as pass) is caught immediately by the oracle!
+    kernel.set_fault(FaultMode::ServiceUnavailable { remaining: None });
+    let faulty_503_pass = planted_fault_allowing_kernel_503("alder-fac", "harbor", &client).await;
+    let err2 = verify_k4_invariant_oracle(&real_unquiesced, &faulty_503_pass).unwrap_err();
+    assert!(err2.contains("503"));
+
+    kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn defense_in_depth_refuses_uses_kernel_bypass_direct_sleep_and_active_delete() {
+    let kernel = MockKernelServer::start().await;
+    let client = kernel.client(Duration::from_secs(2));
+    kernel.set_stream_state("alder-fac", "harbor", true, 0, 0, 0);
+
+    // 1. Disabling `usesKernel: true -> false` while `active` is refused.
+    let rep = evaluate_pr_quiesce_gate(
+        "alder-fac",
+        &stream_map(&[("harbor", Lifecycle::Active, true)]),
+        &stream_map(&[("harbor", Lifecycle::Active, false)]),
+        &client,
+    )
+    .await;
+    assert!(!rep.is_ok());
+    assert!(
+        rep.findings
+            .iter()
+            .any(|f| f.code == FINDING_USES_KERNEL_DISABLE_REQUIRES_STOPPED)
+    );
+
+    // 2. Disabling `usesKernel: true -> false` while `draining` (even with `draining -> sleeping`)
+    //    is refused AND still checks K4 rather than skipping it.
+    kernel.set_stream_state("alder-fac", "harbor", false, 1, 0, 0);
+    let rep = evaluate_pr_quiesce_gate(
+        "alder-fac",
+        &stream_map(&[("harbor", Lifecycle::Draining, true)]),
+        &stream_map(&[("harbor", Lifecycle::Sleeping, false)]),
+        &client,
+    )
+    .await;
+    assert!(!rep.is_ok());
+    assert!(
+        rep.findings
+            .iter()
+            .any(|f| f.code == FINDING_USES_KERNEL_DISABLE_REQUIRES_STOPPED)
+    );
+    assert!(rep.findings.iter().any(|f| f.code == FINDING_NOT_QUIESCED));
+    assert!(rep.findings.iter().any(|f| f.code == FINDING_OPEN_RUNS));
+
+    // 3. Disabling `usesKernel: true -> false` when already `sleeping` or `detached` at base IS allowed.
+    let rep_ok = evaluate_pr_quiesce_gate(
+        "alder-fac",
+        &stream_map(&[("harbor", Lifecycle::Sleeping, true)]),
+        &stream_map(&[("harbor", Lifecycle::Sleeping, false)]),
+        &client,
+    )
+    .await;
+    assert!(rep_ok.is_ok());
+
+    // 4. Enabling `usesKernel: false -> true` while leaving `draining` to `sleeping` is refused.
+    let rep = evaluate_pr_quiesce_gate(
+        "alder-fac",
+        &stream_map(&[("harbor", Lifecycle::Draining, false)]),
+        &stream_map(&[("harbor", Lifecycle::Sleeping, true)]),
+        &client,
+    )
+    .await;
+    assert!(!rep.is_ok());
+    assert!(
+        rep.findings
+            .iter()
+            .any(|f| f.code == FINDING_USES_KERNEL_ENABLE_DURING_DRAIN_EXIT)
+    );
+
+    // 5. Direct `active -> sleeping` on a kernel Stream is refused.
+    let rep = evaluate_pr_quiesce_gate(
+        "alder-fac",
+        &stream_map(&[("harbor", Lifecycle::Active, true)]),
+        &stream_map(&[("harbor", Lifecycle::Sleeping, true)]),
+        &client,
+    )
+    .await;
+    assert!(!rep.is_ok());
+    assert!(
+        rep.findings
+            .iter()
+            .any(|f| f.code == FINDING_LIFECYCLE_TRANSITION_FORBIDDEN)
+    );
+
+    // 6. Deleting a non-`detached` kernel Stream is refused.
+    let rep = evaluate_pr_quiesce_gate(
+        "alder-fac",
+        &stream_map(&[("harbor", Lifecycle::Draining, true)]),
+        &BTreeMap::new(),
+        &client,
+    )
+    .await;
+    assert!(!rep.is_ok());
+    assert!(
+        rep.findings
+            .iter()
+            .any(|f| f.code == FINDING_DELETE_NOT_DETACHED)
+    );
+
+    kernel.shutdown().await;
+}
+
+// ===========================================================================
+// Direct Trait Mock Identity Mismatch + Inverted Ack State + Structured Logs
+// + WS4b DeclarationSet Integration
+// ===========================================================================
+
+struct SpoofingKernelClient;
+
+impl KernelQuiesceClient for SpoofingKernelClient {
+    async fn stream_open(
+        &self,
+        _factory: &str,
+        _stream: &str,
+    ) -> Result<StreamOpenStatus, QuiesceError> {
+        // Deliberately returns Ok(...) with mismatched factory/stream to prove activity.rs
+        // defense-in-depth validates echoed identity even on non-HTTP client implementations.
+        Ok(StreamOpenStatus {
+            factory: "spoofed-fac".to_owned(),
+            stream: "spoofed-stream".to_owned(),
+            quiesced: true,
+            runs: 0,
+            holds: 0,
+            timers: 0,
+            seq: 99,
+        })
+    }
+
+    async fn stream_quiesce(
+        &self,
+        factory: &str,
+        stream: &str,
+    ) -> Result<QuiesceAck, QuiesceError> {
+        Ok(QuiesceAck {
+            factory: factory.to_owned(),
+            stream: stream.to_owned(),
+            quiesced: true,
+            seq: 1,
+        })
+    }
+
+    async fn stream_resume(&self, factory: &str, stream: &str) -> Result<QuiesceAck, QuiesceError> {
+        Ok(QuiesceAck {
+            factory: factory.to_owned(),
+            stream: stream.to_owned(),
+            quiesced: false,
+            seq: 2,
+        })
+    }
+}
+
+#[tokio::test]
+async fn activity_gate_catches_spoofed_identity_and_http_client_rejects_inverted_ack() {
+    let base = stream_map(&[("harbor", Lifecycle::Draining, true)]);
+    let head = stream_map(&[("harbor", Lifecycle::Sleeping, true)]);
+    let rep = evaluate_pr_quiesce_gate("alder-fac", &base, &head, &SpoofingKernelClient).await;
+    assert!(!rep.is_ok());
+    assert_eq!(rep.findings.len(), 1);
+    assert_eq!(rep.findings[0].code, FINDING_IDENTITY_MISMATCH);
+
+    // HTTP client rejects inverted `quiesced` flag on `stream-quiesce` and `stream-resume`.
+    let kernel = MockKernelServer::start().await;
+    let client = kernel.client(Duration::from_secs(2));
+    kernel.set_fault(FaultMode::InvertedAckState);
+    assert_eq!(
+        client
+            .stream_quiesce("alder-fac", "harbor")
+            .await
+            .unwrap_err()
+            .code(),
+        "quiesce-kernel-unexpected-state"
+    );
+    assert_eq!(
+        client
+            .stream_resume("alder-fac", "harbor")
+            .await
+            .unwrap_err()
+            .code(),
+        "quiesce-kernel-unexpected-state"
+    );
+    kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn structured_json_logs_carry_required_fields_and_declaration_set_entry_works() {
+    let kernel = MockKernelServer::start().await;
+    kernel.set_stream_state("alder-fac", "harbor", true, 0, 0, 0);
+    let client = kernel.client(Duration::from_secs(2));
+
+    let capture = LogCapture::default();
+    let subscriber = build_json_subscriber(LogLevel::Debug, capture.clone());
+
+    let inst_yaml = r#"
+schema: workspaces/v1
+installation:
+  name: alder-inst
+  factory: alder-fac
+  modelTokensPerDay: 100000
+  capacity:
+    cpu: "16"
+    memory: 32Gi
+  identity:
+    issuer: https://id.alder.example/realms/main
+    port: 443
+    egressCidrs:
+      - 10.20.0.0/24
+    adminUrl: https://id.alder.example/admin
+    tokenProxyPath: /oauth/token
+    groupClaim: groups
+    groupScheme: "/{factory}/{stream}/{role}"
+  git:
+    declarationRepo: https://git.alder.example/org/decls.git
+    apiUrl: https://git.alder.example/api/v1
+    provider: forgejo
+    statusContext: workspace-layer
+  delivery:
+    namespace: gitops-system
+    podSelector:
+      app.kubernetes.io/part-of: delivery
+    catalogSources:
+      - https://git.alder.example/org/catalog.git
+  controller:
+    namespace: workspace-controller
+    podSelector:
+      app.kubernetes.io/name: workspace-controller
+    serviceAccount: workspace-controller
+    identityClientId: workspace-controller
+    webhookSecretName: webhook-hmac
+  registry:
+    url: https://registry.alder.example/mirror
+  core:
+    kernel:
+      service: core-ns/kernel-node
+      port: 8443
+      podSelector:
+        app: kernel-node
+    gateway:
+      service: core-ns/gateway
+      port: 8443
+      podSelector:
+        app: gateway
+    telemetry:
+      service: core-ns/otel-collector
+      port: 4318
+      podSelector:
+        app: otel-collector
+    kernelAudience: kernel-api
+    trustDomain: alder.example
+    kernelSpiffeId: spiffe://alder.example/kernel-node
+    controllerSpiffeId: spiffe://alder.example/workspace-controller
+    spiffeTrustBundleConfigMap: core-ns/spiffe-bundle
+    metricsQuery: http://metrics.core-ns.svc:9090
+    usageKinds:
+      cpu:
+        name: host-cpu
+        unit: millicore-hours
+      memory:
+        name: host-mem
+        unit: mib-hours
+      storage:
+        name: host-storage
+        unit: gib-hours
+      ownNode:
+        name: host-own-node
+        unit: node-hours
+  entry:
+    gateway: ingress-ns/shared-gw
+    dataPlaneNamespace: ingress-ns
+    podSelector:
+      app: entry-dp
+    domain: ws.alder.example
+  host:
+    apiServerEgress: cniEntity
+    cniPolicyKind: CiliumNetworkPolicy
+    dns:
+      namespace: kube-system
+      podSelector:
+        k8s-app: kube-dns
+      port: 53
+  storage:
+    controlPlaneClass: gp3-zonal
+    volumeSnapshotClass: csi-ebs-snap
+  rings:
+    "0":
+      vclusterChart: oci://registry.alder.example/mirror/vcluster:0.38.0@sha256:1111111111111111111111111111111111111111111111111111111111111111
+      boundaryChart: oci://registry.alder.example/mirror/boundary:0.1.0@sha256:2222222222222222222222222222222222222222222222222222222222222222
+      kubernetesVersion: 1.35.10
+      images:
+        vcluster: registry.alder.example/mirror/vcluster@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+        kubernetes: registry.alder.example/mirror/k8s:v1.35.10@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+        coredns: registry.alder.example/mirror/coredns@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+  sizes:
+    small:
+      controlPlane:
+        cpu: 500m
+        memory: 1Gi
+        storage: 10Gi
+        ephemeralStorage: 2Gi
+      workloads:
+        cpu: "2"
+        memory: 4Gi
+        storage: 20Gi
+        ephemeralStorage: 4Gi
+        pods: 20
+        claims: 10
+        objects: 200
+  pools:
+    controlPlane:
+      nodeSelector:
+        pool: cp
+    shared:
+      nodeSelector:
+        pool: shared
+    own:
+      provisioner: karpenter
+      nodeClass: default-nc
+      sandboxedNodeClass: sandbox-nc
+  runtimes:
+    allowed:
+      - runc
+      - kata
+    sandboxed: kata
+  dataClasses:
+    - normal
+    - confidential
+  hostedModelClearance: normal
+  snapshots:
+    everyHours: 6
+    keep: 4
+  labelPrefix: ws.alder.example
+"#;
+
+    let parse_stream = |lc: &str| -> StreamEntry {
+        let yaml = format!(
+            "schema: workspaces/v1\nstream:\n  name: harbor\n  lifecycle: {lc}\n  size: small\n  pool: shared\n  runtime: default\n  access: gitops\n  usesKernel: true\n  dataClass: normal\n  modelTokensPerDay: 1000\n  offers: []\n  reaches: []\n  ring: 0\n"
+        );
+        let (val, spans) = parse_strict_yaml_with_spans(&yaml).unwrap();
+        let (doc, findings) =
+            validate_stream_value(&val, &spans, "streams/harbor.yaml", TreeSide::Head);
+        assert!(findings.is_empty(), "stream findings: {findings:?}");
+        StreamEntry {
+            file_stem: "harbor".to_owned(),
+            loaded: LoadedDoc::<StreamFile> {
+                path: "streams/harbor.yaml".to_owned(),
+                doc: doc.unwrap(),
+                spans,
+            },
+        }
+    };
+
+    let (inst_val, inst_spans) = parse_strict_yaml_with_spans(inst_yaml).unwrap();
+    let (inst_doc, inst_findings) =
+        validate_installation_value(&inst_val, &inst_spans, "installation.yaml", TreeSide::Head);
+    assert!(inst_findings.is_empty(), "inst findings: {inst_findings:?}");
+
+    let base_set = DeclarationSet {
+        has_installation_file: true,
+        installation: Some(LoadedDoc {
+            path: "installation.yaml".to_owned(),
+            doc: inst_doc.clone().unwrap(),
+            spans: inst_spans.clone(),
+        }),
+        streams: vec![parse_stream("draining")],
+        ..DeclarationSet::default()
+    };
+    let head_set = DeclarationSet {
+        has_installation_file: true,
+        installation: Some(LoadedDoc {
+            path: "installation.yaml".to_owned(),
+            doc: inst_doc.unwrap(),
+            spans: inst_spans,
+        }),
+        streams: vec![parse_stream("sleeping")],
+        ..DeclarationSet::default()
+    };
+
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let rep = evaluate_declaration_sets_quiesce_gate(&base_set, &head_set, &client).await;
+    assert!(rep.is_ok());
+
+    let source = FakeStreamSource::default();
+    let cfg = make_quiesce_config(
+        "alder-inst",
+        "alder-fac",
+        "ws.alder.example",
+        &kernel.base_url(),
+    );
+    let reconciler = QuiesceReconciler::new(cfg, source.clone(), client);
+    source.set("harbor", Lifecycle::Draining, true);
+    reconciler.reconcile_all().await.unwrap();
+    source.set("harbor", Lifecycle::Sleeping, true);
+    reconciler.reconcile_all().await.unwrap();
+    source.set("harbor", Lifecycle::Active, true);
+    reconciler.reconcile_all().await.unwrap();
+
+    let lines = capture.lines();
+    let gate_log = lines
+        .iter()
+        .find(|line| line["event"] == "pr_quiesce_gate_passed")
+        .expect("expected structured pr_quiesce_gate_passed JSON log entry");
+    assert_eq!(gate_log["task_id"], "betrieb");
+    assert_eq!(gate_log["factory"], "alder-fac");
+    assert_eq!(gate_log["stream"], "harbor");
+    assert_eq!(gate_log["lifecycle"], "sleeping");
+    assert_eq!(gate_log["action"], "stream_open");
+    assert_eq!(gate_log["quiesced"], true);
+    assert_eq!(gate_log["runs"], 0);
+    assert_eq!(gate_log["holds"], 0);
+    assert_eq!(gate_log["timers"], 0);
+
+    let quiesce_log = lines
+        .iter()
+        .find(|line| line["event"] == "quiesce_stream_quiesced")
+        .expect("expected structured quiesce_stream_quiesced JSON log entry");
+    assert_eq!(quiesce_log["task_id"], "betrieb");
+    assert_eq!(quiesce_log["factory"], "alder-fac");
+    assert_eq!(quiesce_log["stream"], "harbor");
+    assert_eq!(quiesce_log["lifecycle"], "draining");
+    assert_eq!(quiesce_log["action"], "stream_quiesce");
+    assert_eq!(quiesce_log["quiesced"], true);
+
+    let held_log = lines
+        .iter()
+        .find(|line| line["event"] == "quiesce_stream_held")
+        .expect("expected structured quiesce_stream_held JSON log entry");
+    assert_eq!(held_log["task_id"], "betrieb");
+    assert_eq!(held_log["factory"], "alder-fac");
+    assert_eq!(held_log["stream"], "harbor");
+    assert_eq!(held_log["lifecycle"], "sleeping");
+    assert_eq!(held_log["action"], "observe_quiesced");
+    assert_eq!(held_log["quiesced"], true);
+    assert_eq!(held_log["runs"], 0);
+    assert_eq!(held_log["holds"], 0);
+    assert_eq!(held_log["timers"], 0);
+
+    let resume_log = lines
+        .iter()
+        .find(|line| line["event"] == "quiesce_stream_resumed")
+        .expect("expected structured quiesce_stream_resumed JSON log entry");
+    assert_eq!(resume_log["task_id"], "betrieb");
+    assert_eq!(resume_log["factory"], "alder-fac");
+    assert_eq!(resume_log["stream"], "harbor");
+    assert_eq!(resume_log["lifecycle"], "active");
+    assert_eq!(resume_log["action"], "stream_resume");
+    assert_eq!(resume_log["quiesced"], false);
+
+    kernel.shutdown().await;
+}
