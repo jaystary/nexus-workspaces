@@ -299,7 +299,6 @@ def extract_vocabulary(fixture_dir: Path) -> set[str]:
             inst["controller"]["identityClientId"],
             inst["controller"]["webhookSecretName"],
             inst["registry"]["url"],
-            inst["host"]["cniPolicyKind"],
             inst["host"]["dns"]["namespace"],
             inst["storage"]["controlPlaneClass"],
             inst["storage"]["volumeSnapshotClass"],
@@ -417,6 +416,21 @@ INVALID_FIXTURE_EXPECTATIONS: dict[str, tuple[str, set[str], tuple[Any, ...]]] =
     "installation/host-missing-cni-policy-kind.yaml": (
         "installation.schema.json",
         {"required"},
+        ("installation", "host"),
+    ),
+    "installation/invalid-cni-policy-kind.yaml": (
+        "installation.schema.json",
+        {"const"},
+        ("installation", "host", "cniPolicyKind"),
+    ),
+    "installation/host-cidrs-mode-missing-port.yaml": (
+        "installation.schema.json",
+        {"required"},
+        ("installation", "host"),
+    ),
+    "installation/host-cnientity-with-port.yaml": (
+        "installation.schema.json",
+        {"not"},
         ("installation", "host"),
     ),
     "installation/bad-image-digest.yaml": (
@@ -1401,6 +1415,22 @@ class SchemaSuiteTest(unittest.TestCase):
             "installation/host-missing-cni-policy-kind.yaml",
             lambda s: s["properties"]["installation"]["properties"]["host"]["required"].remove(
                 "cniPolicyKind"
+            ),
+        )
+        _mutate_and_verify(
+            "drop_cniPolicyKind_const",
+            "installation.schema.json",
+            "installation/invalid-cni-policy-kind.yaml",
+            lambda s: s["properties"]["installation"]["properties"]["host"]["properties"]["cniPolicyKind"].pop(
+                "const"
+            ),
+        )
+        _mutate_and_verify(
+            "drop_cidrs_apiServerPort_required",
+            "installation.schema.json",
+            "installation/host-cidrs-mode-missing-port.yaml",
+            lambda s: s["properties"]["installation"]["properties"]["host"]["allOf"][0]["then"]["required"].remove(
+                "apiServerPort"
             ),
         )
         def _relax_stream_len(s: dict[str, Any]) -> None:

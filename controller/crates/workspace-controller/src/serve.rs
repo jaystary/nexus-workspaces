@@ -1,12 +1,15 @@
 //! In-cluster controller runtime (`workspace-controller serve`).
 //!
-//! Feature: WS4a, WS6
+//! Feature: WS4a, WS5, WS6, WS7
 //!
 //! Coordinates structured JSON stderr logging, direct OpenTelemetry spans (with Mode C graceful
 //! degradation), `/healthz` and `/readyz` HTTP probes, namespace-scoped `Lease` leader election,
-//! leader-gated background reconciliation loops, and bounded `SIGTERM`/`SIGINT` graceful drain.
+//! leader-gated background reconcilers (delivery access, identity JWKS/OIDC client binding,
+//! virtual `workspace-members` RBAC, and lifecycle pod cleanup / detached prune status), and
+//! bounded `SIGTERM`/`SIGINT` graceful drain.
 
 use core::future::Future;
+use std::env;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
@@ -15,51 +18,32 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 use workspace_model::LOCAL_OPERATIONAL_TASK_LABEL;
 use workspace_model::config::ControllerConfig;
-use workspace_model::error::ErrorClass;
+use workspace_model::error::{ErrorClass, ModelError};
 
+use crate::delivery::{DeliveryConfig, DeliveryError, spawn_kube_delivery_reconciler};
 use crate::error::ControllerError;
 use crate::leader::{KubeLeaseStore, LeaseElector, LeaseStepOutcome, LeaseStore};
+use crate::lifecycle::{LifecycleConfig, LifecycleError, spawn_kube_lifecycle_reconciler};
 use crate::logging::{active_span_id, active_trace_id};
 use crate::probes::{ProbeServer, ProbeState};
+use crate::rbac::{RbacError, VirtualRbacConfig, spawn_kube_virtual_rbac_reconciler};
 use crate::telemetry::TelemetryGuard;
+
+/// Factory spawning a leader-scoped background task cancelled when `stop_rx` signals `true`.
+pub type LeaderTaskSpawner = Box<dyn Fn(watch::Receiver<bool>) -> JoinHandle<()> + Send + Sync>;
 
 /// Backoff interval after a non-retryable RBAC/configuration rejection (`401`/`403`/`422`).
 const REJECTED_BACKOFF: Duration = Duration::from_secs(10);
 
-/// Bounded wait for a leader-scoped background loop to stop on leadership loss (*(Vorschlag)*;
-/// strictly exceeds the 4 s default per-request timeout in `identity::jwks` / `identity::keycloak`
-/// so in-flight requests drain before Lease handoff).
-const WORKER_STEPDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bounded wait for a leader-scoped background task to acknowledge cancellation before aborting on
+/// leadership step-down (*(Vorschlag)*; kept short so Lease-expiry overlap stays tightly bounded;
+/// `SIGTERM`/`SIGINT` shutdown uses `task_budget` capped at 3 s).
+const WORKER_STEPDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Spawns leader-scoped background reconciliation work that stops cleanly when `cancel_rx`
-/// transitions to `true` (on leadership loss or `SIGTERM`).
+/// Spawns leader-scoped background reconciliation work that stops on `cancel_rx == true`
+/// (within `WORKER_STEPDOWN_TIMEOUT` on step-down or `task_budget` on shutdown).
 pub trait LeaderWorker: Send + Sync {
     fn spawn_leader_loop(&self, cancel_rx: watch::Receiver<bool>) -> JoinHandle<()>;
-}
-
-struct NoopLeaderWorker;
-
-impl LeaderWorker for NoopLeaderWorker {
-    fn spawn_leader_loop(&self, _cancel_rx: watch::Receiver<bool>) -> JoinHandle<()> {
-        tokio::spawn(async {})
-    }
-}
-
-struct ActiveWorker {
-    cancel_tx: watch::Sender<bool>,
-    handle: JoinHandle<()>,
-}
-
-async fn stop_active_worker(slot: &mut Option<ActiveWorker>, timeout: Duration) {
-    if let Some(mut active) = slot.take() {
-        let _ = active.cancel_tx.send(true);
-        if tokio::time::timeout(timeout, &mut active.handle)
-            .await
-            .is_err()
-        {
-            active.handle.abort();
-        }
-    }
 }
 
 /// Pre-registered OS termination signal handle (`SIGTERM` / `SIGINT`).
@@ -137,6 +121,73 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
     let shutdown_fut = signal.wait();
     tokio::pin!(shutdown_fut);
 
+    let delivery_config =
+        DeliveryConfig::from_controller_config_and_env(&config, |key| env::var(key).ok()).map_err(
+            |err| {
+                tracing::error!(
+                    event = "delivery_config_invalid",
+                    error_code = err.code(),
+                    error_class = err.class().as_str(),
+                    detail = %err,
+                );
+                match err {
+                    DeliveryError::InvalidConfig { field, reason } => {
+                        ControllerError::Model(ModelError::ConfigInvalid { field, reason })
+                    }
+                    _ => ControllerError::Model(ModelError::ConfigInvalid {
+                        field: "delivery",
+                        reason: "invalid delivery reconciler configuration",
+                    }),
+                }
+            },
+        )?;
+
+    let rbac_config =
+        VirtualRbacConfig::from_controller_config_and_env(&config, |key| env::var(key).ok())
+            .map_err(|err| {
+                tracing::error!(
+                    event = "rbac_config_invalid",
+                    error_code = err.code(),
+                    error_class = err.class().as_str(),
+                    detail = %err,
+                );
+                match err {
+                    RbacError::InvalidConfig { field, reason } => {
+                        ControllerError::Model(ModelError::ConfigInvalid { field, reason })
+                    }
+                    _ => ControllerError::Model(ModelError::ConfigInvalid {
+                        field: "rbac",
+                        reason: "invalid virtual RBAC reconciler configuration",
+                    }),
+                }
+            })?;
+
+    let lifecycle_config =
+        LifecycleConfig::from_controller_config_and_env(&config, |key| env::var(key).ok())
+            .map_err(|err| {
+                tracing::error!(
+                    event = "lifecycle_config_invalid",
+                    error_code = err.code(),
+                    error_class = err.class().as_str(),
+                    detail = %err,
+                );
+                match err {
+                    LifecycleError::InvalidConfig { field, reason } => {
+                        ControllerError::Model(ModelError::ConfigInvalid { field, reason })
+                    }
+                    LifecycleError::GracePeriodOutOfBounds { .. } => {
+                        ControllerError::Model(ModelError::ConfigInvalid {
+                            field: "podGracePeriodSecs",
+                            reason: "must be between 1 and 30 seconds (rule A7, zero force-delete)",
+                        })
+                    }
+                    _ => ControllerError::Model(ModelError::ConfigInvalid {
+                        field: "lifecycle",
+                        reason: "invalid lifecycle reconciler configuration",
+                    }),
+                }
+            })?;
+
     let client = tokio::select! {
         biased;
         () = &mut shutdown_fut => {
@@ -153,11 +204,106 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
         })?,
     };
 
+    let leader_spawner: Option<LeaderTaskSpawner> =
+        if delivery_config.is_some() || rbac_config.is_some() || lifecycle_config.is_some() {
+            let client_for_reconcilers = client.clone();
+            let spawner: LeaderTaskSpawner = Box::new(move |stop_rx| {
+                let client_cloned = client_for_reconcilers.clone();
+                let delivery_cfg = delivery_config.clone();
+                let rbac_cfg = rbac_config.clone();
+                let lifecycle_cfg = lifecycle_config.clone();
+
+                tokio::spawn(async move {
+                    struct AbortHandleOnDrop(JoinHandle<()>);
+                    impl Drop for AbortHandleOnDrop {
+                        fn drop(&mut self) {
+                            self.0.abort();
+                        }
+                    }
+
+                    // JoinSet + AbortHandleOnDrop guarantees every spawned reconciler task is
+                    // aborted if this supervisor is cancelled on shutdown/step-down or exits early.
+                    let mut children = tokio::task::JoinSet::new();
+
+                    if let Some(cfg) = delivery_cfg {
+                        match spawn_kube_delivery_reconciler(
+                            client_cloned.clone(),
+                            cfg,
+                            stop_rx.clone(),
+                        ) {
+                            Ok(handle) => {
+                                children.spawn(async move {
+                                    let mut guard = AbortHandleOnDrop(handle);
+                                    (&mut guard.0).await
+                                });
+                            }
+                            Err(err) => {
+                                tracing::error!(
+                                    event = "delivery_reconciler_spawn_failed",
+                                    task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                                    error_code = err.code(),
+                                    error_class = err.class().as_str(),
+                                    detail = %err,
+                                );
+                            }
+                        }
+                    }
+
+                    if let Some(cfg) = rbac_cfg {
+                        let handle = spawn_kube_virtual_rbac_reconciler(
+                            client_cloned.clone(),
+                            cfg,
+                            stop_rx.clone(),
+                        );
+                        children.spawn(async move {
+                            let mut guard = AbortHandleOnDrop(handle);
+                            (&mut guard.0).await
+                        });
+                    }
+
+                    if let Some(cfg) = lifecycle_cfg {
+                        let handle =
+                            spawn_kube_lifecycle_reconciler(client_cloned, cfg, stop_rx.clone());
+                        children.spawn(async move {
+                            let mut guard = AbortHandleOnDrop(handle);
+                            (&mut guard.0).await
+                        });
+                    }
+
+                    while let Some(res) = children.join_next().await {
+                        match res {
+                            Ok(Ok(())) => {}
+                            Ok(Err(err)) | Err(err) => {
+                                tracing::error!(
+                                    event = "leader_child_task_failed",
+                                    task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                                    cancelled = err.is_cancelled(),
+                                    panicked = err.is_panic(),
+                                );
+                            }
+                        }
+                        if !*stop_rx.borrow() {
+                            // Unexpected child exit while still leader: dropping `children` aborts
+                            // siblings cleanly so `ensure_leader_task_started` respawns the full
+                            // leader task set on the next renewal tick.
+                            tracing::warn!(
+                                event = "leader_child_exited_while_leader",
+                                task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                            );
+                            break;
+                        }
+                    }
+                })
+            });
+            Some(spawner)
+        } else {
+            None
+        };
+
     let store = KubeLeaseStore::new(client, config.namespace.as_str());
-    // shortcut: `run_serve_in_cluster` wires leader-gated workers (WS5 delivery, WS6 identity via
-    // `identity::build_in_cluster_identity_worker`, WS7 lifecycle, WS8 kernel) once the unified
-    // installation runtime config fields land in `workspace-model::config::ControllerConfig`.
-    run_serve_with_store(config, store, shutdown_fut, None).await
+    // shortcut: wire `identity::build_in_cluster_identity_worker` into `leader_spawner` once
+    // unified identity installation runtime config fields land in `ControllerConfig`.
+    run_serve_with_store_and_leader_task(config, store, shutdown_fut, None, leader_spawner).await
 }
 
 fn classify_kube_init_error(err: &kube::Error) -> &'static str {
@@ -185,19 +331,12 @@ where
     S: LeaseStore,
     F: Future<Output = ()>,
 {
-    run_serve_with_worker::<S, F, NoopLeaderWorker>(
-        config,
-        store,
-        shutdown_signal,
-        bound_addr_tx,
-        None,
-    )
-    .await
+    run_serve_with_store_and_leader_task(config, store, shutdown_signal, bound_addr_tx, None).await
 }
 
 /// Runs the controller runtime with an optional leader-gated background [`LeaderWorker`] (e.g.,
-/// [`crate::identity::IdentityLeaderWorker`]) that starts upon acquiring the Lease and stops
-/// cleanly upon leadership loss or `SIGTERM`/`SIGINT` before Lease release.
+/// [`crate::identity::IdentityLeaderWorker`]) that starts upon acquiring the Lease and is cancelled
+/// within the bounded step-down / shutdown drain budget before Lease release.
 pub async fn run_serve_with_worker<S, F, W>(
     config: ControllerConfig,
     store: S,
@@ -208,7 +347,34 @@ pub async fn run_serve_with_worker<S, F, W>(
 where
     S: LeaseStore,
     F: Future<Output = ()>,
-    W: LeaderWorker,
+    W: LeaderWorker + 'static,
+{
+    let leader_spawner = leader_worker.map(|worker| -> LeaderTaskSpawner {
+        Box::new(move |stop_rx| worker.spawn_leader_loop(stop_rx))
+    });
+    run_serve_with_store_and_leader_task(
+        config,
+        store,
+        shutdown_signal,
+        bound_addr_tx,
+        leader_spawner,
+    )
+    .await
+}
+
+/// Runs the controller runtime over an injected [`LeaseStore`], shutdown trigger, and optional
+/// leader-scoped background task spawner (such as the delivery, RBAC, lifecycle, and identity
+/// reconcilers).
+pub async fn run_serve_with_store_and_leader_task<S, F>(
+    config: ControllerConfig,
+    store: S,
+    shutdown_signal: F,
+    bound_addr_tx: Option<oneshot::Sender<SocketAddr>>,
+    leader_spawner: Option<LeaderTaskSpawner>,
+) -> Result<(), ControllerError>
+where
+    S: LeaseStore,
+    F: Future<Output = ()>,
 {
     let telemetry = TelemetryGuard::init(&config);
     let probe_state = ProbeState::new();
@@ -241,7 +407,7 @@ where
     let mut is_leader = false;
     let mut may_still_hold_lease = false;
     let mut last_renewed_at: Option<Instant> = None;
-    let mut active_worker: Option<ActiveWorker> = None;
+    let mut active_leader_task: Option<(watch::Sender<bool>, JoinHandle<()>)> = None;
 
     tracing::info!(
         event = "controller_started",
@@ -279,13 +445,7 @@ where
                 may_still_hold_lease = true;
                 last_renewed_at = Some(now_mono);
                 probe_state.set_ready(true, true);
-                if active_worker.is_none()
-                    && let Some(ref worker) = leader_worker
-                {
-                    let (cancel_tx, cancel_rx) = watch::channel(false);
-                    let handle = worker.spawn_leader_loop(cancel_rx);
-                    active_worker = Some(ActiveWorker { cancel_tx, handle });
-                }
+                ensure_leader_task_started(&mut active_leader_task, leader_spawner.as_ref());
                 telemetry.in_operation_span(
                     "leader_election.acquired",
                     Some(LOCAL_OPERATIONAL_TASK_LABEL),
@@ -309,13 +469,7 @@ where
                 may_still_hold_lease = true;
                 last_renewed_at = Some(now_mono);
                 probe_state.set_ready(true, true);
-                if active_worker.is_none()
-                    && let Some(ref worker) = leader_worker
-                {
-                    let (cancel_tx, cancel_rx) = watch::channel(false);
-                    let handle = worker.spawn_leader_loop(cancel_rx);
-                    active_worker = Some(ActiveWorker { cancel_tx, handle });
-                }
+                ensure_leader_task_started(&mut active_leader_task, leader_spawner.as_ref());
                 tracing::debug!(
                     event = "leader_renewed",
                     namespace = %config.namespace,
@@ -328,7 +482,7 @@ where
                     is_leader = false;
                     may_still_hold_lease = false;
                     last_renewed_at = None;
-                    stop_active_worker(&mut active_worker, WORKER_STEPDOWN_TIMEOUT).await;
+                    stop_leader_task(&mut active_leader_task, WORKER_STEPDOWN_TIMEOUT).await;
                     tracing::warn!(
                         event = "leader_lost",
                         namespace = %config.namespace,
@@ -352,7 +506,7 @@ where
                 if is_leader {
                     is_leader = false;
                     last_renewed_at = None;
-                    stop_active_worker(&mut active_worker, WORKER_STEPDOWN_TIMEOUT).await;
+                    stop_leader_task(&mut active_leader_task, WORKER_STEPDOWN_TIMEOUT).await;
                 }
                 probe_state.set_ready(true, false);
                 tracing::warn!(
@@ -368,7 +522,7 @@ where
                 if is_leader && (deadline_exceeded || err.class() == ErrorClass::Invalid) {
                     is_leader = false;
                     last_renewed_at = None;
-                    stop_active_worker(&mut active_worker, WORKER_STEPDOWN_TIMEOUT).await;
+                    stop_leader_task(&mut active_leader_task, WORKER_STEPDOWN_TIMEOUT).await;
                     tracing::warn!(
                         event = "leader_stepped_down",
                         reason = "renew_deadline_or_rejection",
@@ -412,19 +566,19 @@ where
     probe_state.set_ready(false, false);
 
     let grace_budget = Duration::from_secs(config.shutdown_grace_secs);
-    // Split the grace budget cleanly so leader worker drain, lease release, probe drain, and OTel
-    // flush each get bounded time without starving one another.
-    let worker_budget =
-        (grace_budget / 4).clamp(Duration::from_millis(250), Duration::from_secs(2));
+    // Split the grace budget cleanly across leader-task drain, lease release, probe drain, and
+    // OTel flush so no phase starves another even when `shutdown_grace_secs` is small.
+    let task_budget = (grace_budget / 4).clamp(Duration::from_millis(200), Duration::from_secs(3));
     let release_budget =
-        (grace_budget / 4).clamp(Duration::from_millis(250), Duration::from_secs(3));
-    let probe_budget = (grace_budget / 4).clamp(Duration::from_millis(250), Duration::from_secs(2));
+        (grace_budget / 4).clamp(Duration::from_millis(200), Duration::from_secs(3));
+    let probe_budget = (grace_budget / 4).clamp(Duration::from_millis(200), Duration::from_secs(2));
     let telemetry_budget =
-        (grace_budget / 4).clamp(Duration::from_millis(250), Duration::from_secs(2));
+        (grace_budget / 4).clamp(Duration::from_millis(200), Duration::from_secs(2));
 
     let drain_result = tokio::time::timeout(grace_budget, async {
-        // Stop leader-scoped reconciliation loops BEFORE releasing the Lease to avoid split-brain.
-        stop_active_worker(&mut active_worker, worker_budget).await;
+        // Drain leader-scoped reconcilers BEFORE releasing the Lease so the next leader cannot
+        // overlap with an in-flight write.
+        stop_leader_task(&mut active_leader_task, task_budget).await;
 
         if may_still_hold_lease {
             let release_result =
@@ -468,6 +622,7 @@ where
     .await;
 
     if drain_result.is_err() {
+        stop_leader_task(&mut active_leader_task, Duration::from_millis(100)).await;
         tracing::warn!(
             event = "shutdown_grace_exceeded",
             error_code = "shutdown-grace-timeout",
@@ -477,4 +632,40 @@ where
     probe_state.set_alive(false);
     tracing::info!(event = "shutdown_complete");
     Ok(())
+}
+
+fn ensure_leader_task_started(
+    active: &mut Option<(watch::Sender<bool>, JoinHandle<()>)>,
+    spawner: Option<&LeaderTaskSpawner>,
+) {
+    if let Some((_, handle)) = active.as_ref() {
+        if !handle.is_finished() {
+            return;
+        }
+        // Reap unexpectedly terminated task so leadership renewal self-heals via respawn.
+        let _ = active.take();
+        tracing::warn!(
+            event = "leader_task_exited_unexpectedly",
+            task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+        );
+    }
+    if let Some(spawn_fn) = spawner {
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let handle = spawn_fn(stop_rx);
+        *active = Some((stop_tx, handle));
+    }
+}
+
+async fn stop_leader_task(
+    active: &mut Option<(watch::Sender<bool>, JoinHandle<()>)>,
+    budget: Duration,
+) {
+    let Some((stop_tx, mut handle)) = active.take() else {
+        return;
+    };
+    let _ = stop_tx.send(true);
+    if tokio::time::timeout(budget, &mut handle).await.is_err() {
+        handle.abort();
+        let _ = handle.await;
+    }
 }
