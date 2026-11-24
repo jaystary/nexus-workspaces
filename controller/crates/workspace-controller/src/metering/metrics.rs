@@ -8,6 +8,7 @@
 //! zero hardcoded usage kind names).
 
 use core::future::Future;
+use core::str::FromStr;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
@@ -25,24 +26,38 @@ use crate::metering::buffer::{SECONDS_PER_HOUR, UtcHourBucket};
 use crate::metering::client::{UsageEntry, http1, validate_http_timeout};
 use crate::metering::{MeteringConfig, MeteringError, StreamMeteringTarget, classify_kube_error};
 
+/// Exact byte size of one binary mebibyte (`2^20`).
+const BYTES_PER_MIB: u128 = 1_u128 << 20;
+
 /// Exact byte size of one binary gibibyte (`2^30`).
 const BYTES_PER_GIB: u128 = 1_u128 << 30;
 
-/// Reduced numerator of `3600 / 1_048_576` (`3600 / 16 = 225`) for exact memory byte -> MiB-s conversion.
-const MEM_MIB_SEC_NUM: u128 = 225;
+/// Exact number of seconds in one hour as `u128`.
+const SECONDS_PER_HOUR_U128: u128 = 3_600;
 
-/// Reduced denominator of `3600 / 1_048_576` (`1_048_576 / 16 = 65_536`).
-const MEM_MIB_SEC_DEN: u128 = 65_536;
+/// Ownership classification of a pod observed in a Stream's host namespace (`SPEC.md` §§4.4, 5.5, 9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PodOwnership {
+    /// Confirmed layer-owned non-synced pod (control plane, host-side CoreDNS, snapshot job)
+    /// without `vcluster.loft.sh/managed-by: vc-<stream>`.
+    LayerOwned,
+    /// Confirmed vCluster-synced workload pod carrying `vcluster.loft.sh/managed-by: vc-<stream>`.
+    SyncedWorkload,
+    /// Pod observed in telemetry whose labels were absent from both live Kubernetes Pods and
+    /// historical `kube_pod_labels` metrics for the UTC hour bucket. Fails closed to
+    /// `betrieb/<stream>` with an explicit operational warning rather than pretending to be
+    /// layer-owned.
+    Unknown,
+}
 
 /// Hourly CPU and memory measurement for one pod in a Stream's host namespace.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PodMetricSample {
     pub pod_name: String,
-    /// Value of `<labelPrefix>/task` on the pod, if present.
+    /// Value of `<labelPrefix>/task` on the pod, if observed in live Pods or `kube_pod_labels`.
     pub task_label: Option<String>,
-    /// `true` iff the pod carries `vcluster.loft.sh/managed-by: vc-<stream>` (synced workload pod).
-    /// Layer-owned pods (control plane, host-side CoreDNS, snapshot jobs) have `false`.
-    pub is_synced_workload: bool,
+    /// Confirmed ownership classification of this pod (layer-owned, synced workload, or unknown).
+    pub ownership: PodOwnership,
     /// Non-negative integer CPU usage in millicore-seconds over the completed UTC hour.
     pub cpu_millicore_seconds: u64,
     /// Non-negative integer memory usage in MiB-seconds over the completed UTC hour.
@@ -53,7 +68,8 @@ pub struct PodMetricSample {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PvcStorageSample {
     pub pvc_name: String,
-    /// Non-negative integer GiB-hours for the completed UTC hour (ceiling-rounded from exact bytes).
+    /// Non-negative integer GiB-hours for the completed UTC hour (proportional to active overlap
+    /// within the bucket and ceiling-rounded from exact bytes).
     pub storage_gib_hours: u64,
 }
 
@@ -77,17 +93,17 @@ pub struct StreamHostMetrics {
 /// (`SPEC.md` §§5.5 A5, 9; `D14`, `D18`, `W12`, `W14`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PodTaskDisposition {
-    /// Layer-owned pod (control plane, host-side CoreDNS, snapshot job) -> always booked under
-    /// `betrieb/<stream>`.
+    /// Confirmed layer-owned pod (control plane, host-side CoreDNS, snapshot job) -> always booked
+    /// under `betrieb/<stream>`.
     IncludedLayerOwned {
         unexpected_task_label: Option<String>,
     },
-    /// Workload pod in a `usesKernel: false` Stream -> always booked under `betrieb/<stream>`
-    /// regardless of any `<labelPrefix>/task` label (`D18`, `SPEC.md` §9).
+    /// Pod in a `usesKernel: false` Stream -> always booked under `betrieb/<stream>` regardless of
+    /// any `<labelPrefix>/task` label (`D18`, `SPEC.md` §9).
     IncludedNonKernelStream,
     /// Synced workload pod in a `usesKernel: true` Stream whose `<labelPrefix>/task` matches a
-    /// verified application Task returned by K3 `stream-tasks` -> excluded from `betrieb/<stream>`
-    /// so application-Task usage is never double-booked (`W14`).
+    /// verified active application Task returned by K3 `stream-tasks` -> excluded from
+    /// `betrieb/<stream>` so application-Task usage is never double-booked (`W14`).
     ExcludedVerifiedApplicationTask { task_id: String },
     /// Synced workload pod in a `usesKernel: true` Stream carrying no `<labelPrefix>/task` label
     /// -> booked under `betrieb/<stream>` with warning (`W12`, defense-in-depth behind rule `A5`).
@@ -99,6 +115,10 @@ pub enum PodTaskDisposition {
     /// foreign-Stream Task label not present in K3 `stream-tasks` -> booked under `betrieb/<stream>`
     /// with warning (`SPEC.md` v3 Task-label spoofing loophole closure).
     IncludedUnverifiedTaskLabel { task_label: String },
+    /// Pod observed in telemetry for a `usesKernel: true` Stream whose ownership/Task metadata was
+    /// unavailable in both live Kubernetes Pods and historical `kube_pod_labels` -> booked
+    /// fail-closed under `betrieb/<stream>` with an explicit operational warning.
+    IncludedUnknownPodMetadata,
 }
 
 impl PodTaskDisposition {
@@ -108,8 +128,8 @@ impl PodTaskDisposition {
         !matches!(self, Self::ExcludedVerifiedApplicationTask { .. })
     }
 
-    /// Returns `true` when the pod carries a missing, forbidden, or unverified/spoofed Task label
-    /// warranting a structured operational warning.
+    /// Returns `true` when the pod carries a missing, forbidden, unverified/spoofed, or unknown
+    /// metadata condition warranting a structured operational warning.
     #[must_use]
     pub const fn is_warning_anomaly(&self) -> bool {
         matches!(
@@ -117,6 +137,7 @@ impl PodTaskDisposition {
             Self::IncludedMissingTaskLabel
                 | Self::IncludedStandingTaskLabel { .. }
                 | Self::IncludedUnverifiedTaskLabel { .. }
+                | Self::IncludedUnknownPodMetadata
                 | Self::IncludedLayerOwned {
                     unexpected_task_label: Some(_)
                 }
@@ -128,10 +149,12 @@ impl PodTaskDisposition {
 ///
 /// A pod is excluded from `betrieb/<stream>` **ONLY IF**:
 /// 1. `uses_kernel == true`,
-/// 2. `pod.is_synced_workload == true` (never a control-plane, CoreDNS, or snapshot pod),
+/// 2. `pod.ownership == PodOwnership::SyncedWorkload` (never a control-plane, CoreDNS, snapshot,
+///    or metadata-missing pod),
 /// 3. `pod.task_label` is `Some(label)` where `!label.is_empty()`, `label != "betrieb"`,
 ///    `label != "betrieb/<stream>"`, AND
-/// 4. `valid_stream_tasks` contains `label` (verified via K3 `stream-tasks` for this exact Stream).
+/// 4. `valid_stream_tasks` contains `label` (verified via K3 `stream-tasks` for this exact Stream
+///    and UTC hour bucket).
 #[must_use]
 pub fn classify_pod_task(
     uses_kernel: bool,
@@ -139,19 +162,39 @@ pub fn classify_pod_task(
     pod: &PodMetricSample,
     valid_stream_tasks: Option<&BTreeSet<String>>,
 ) -> PodTaskDisposition {
-    if !pod.is_synced_workload {
-        let unexpected = pod
-            .task_label
-            .as_deref()
-            .filter(|label| !label.is_empty() && *label != LOCAL_OPERATIONAL_TASK_LABEL)
-            .map(str::to_owned);
-        return PodTaskDisposition::IncludedLayerOwned {
-            unexpected_task_label: unexpected,
+    if !uses_kernel {
+        return match pod.ownership {
+            PodOwnership::LayerOwned => {
+                let unexpected = pod
+                    .task_label
+                    .as_deref()
+                    .filter(|label| !label.is_empty() && *label != LOCAL_OPERATIONAL_TASK_LABEL)
+                    .map(str::to_owned);
+                PodTaskDisposition::IncludedLayerOwned {
+                    unexpected_task_label: unexpected,
+                }
+            }
+            PodOwnership::SyncedWorkload | PodOwnership::Unknown => {
+                PodTaskDisposition::IncludedNonKernelStream
+            }
         };
     }
 
-    if !uses_kernel {
-        return PodTaskDisposition::IncludedNonKernelStream;
+    match pod.ownership {
+        PodOwnership::LayerOwned => {
+            let unexpected = pod
+                .task_label
+                .as_deref()
+                .filter(|label| !label.is_empty() && *label != LOCAL_OPERATIONAL_TASK_LABEL)
+                .map(str::to_owned);
+            return PodTaskDisposition::IncludedLayerOwned {
+                unexpected_task_label: unexpected,
+            };
+        }
+        PodOwnership::Unknown => {
+            return PodTaskDisposition::IncludedUnknownPodMetadata;
+        }
+        PodOwnership::SyncedWorkload => {}
     }
 
     let Some(raw_label) = pod.task_label.as_deref() else {
@@ -255,6 +298,16 @@ pub fn aggregate_stream_usage(
                     stream = %target.stream,
                     pod = %pod.pod_name,
                     claimed_task = %task_label,
+                    booked_task = %target.stream.standing_task(),
+                );
+            }
+            PodTaskDisposition::IncludedUnknownPodMetadata => {
+                spoofed_or_unverified_pod_count = spoofed_or_unverified_pod_count.saturating_add(1);
+                tracing::warn!(
+                    event = "metering_unknown_pod_metadata_booked_to_standing_task",
+                    task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                    stream = %target.stream,
+                    pod = %pod.pod_name,
                     booked_task = %target.stream.standing_task(),
                 );
             }
@@ -436,8 +489,16 @@ impl HostClusterMetricsReader for KubeHostClusterMetricsReader {
 
 /// Prometheus HTTP instant-query + Kubernetes read-only [`MetricsSource`] (`SPEC.md` §§4.2, 9).
 ///
-/// Queries `installation.core.metricsQuery` for hourly pod CPU and memory and reads Kubernetes
-/// Pods (for label enrichment), PVCs (storage GiB-hours), and `pool: own` Nodes (node-seconds).
+/// Queries `installation.core.metricsQuery` for:
+/// 1. Hourly pod CPU seconds (`increase(container_cpu_usage_seconds_total[1h])`),
+/// 2. Hourly pod memory byte-seconds via fixed 60s subquery integration
+///    (`sum_over_time((sum by (pod) (container_memory_working_set_bytes))[1h:60s]) * 60`,
+///    avoiding partial-hour and container-restart over-counting),
+/// 3. Historical pod labels over the bucket (`max_over_time(kube_pod_labels[1h])`) so short-lived
+///    application-Task pods that terminated before the hourly pass retain their verified labels.
+///
+/// Also reads Kubernetes Pods, PVCs (clamped to `[creationTimestamp, deletionTimestamp)` overlap
+/// with the UTC hour), and `pool: own` Nodes (requiring explicit `<labelPrefix>/pool=own`).
 ///
 /// shortcut: plaintext HTTP/1.1 Prometheus transport until rustls HTTP client or K7 connector is wired
 #[derive(Clone)]
@@ -567,12 +628,21 @@ impl<R: HostClusterMetricsReader> MetricsSource for PrometheusKubeMetricsSource<
         let cpu_promql = format!(
             "sum by (pod) (increase(container_cpu_usage_seconds_total{{namespace=\"{ns}\",pod!=\"\",container!=\"\",container!=\"POD\"}}[1h]))"
         );
+        // Fixed 60-second step subquery integrates byte-seconds over the actual lifetime of each
+        // pod within the hour and deduplicates restarted containers inside the same pod.
         let mem_promql = format!(
-            "sum by (pod) (avg_over_time(container_memory_working_set_bytes{{namespace=\"{ns}\",pod!=\"\",container!=\"\",container!=\"POD\"}}[1h]))"
+            "sum by (pod) (sum_over_time((sum by (pod) (container_memory_working_set_bytes{{namespace=\"{ns}\",pod!=\"\",container!=\"\",container!=\"POD\"}}))[1h:60s])) * 60"
         );
+        // Historical kube-state-metrics pod labels preserve `<labelPrefix>/task` and
+        // `vcluster.loft.sh/managed-by` even for short-lived pods terminated before pass time.
+        let pod_labels_promql =
+            format!("max_over_time(kube_pod_labels{{namespace=\"{ns}\",pod!=\"\"}}[1h])");
 
         let cpu_series = self.query_prom_vector(&cpu_promql, eval_time).await?;
         let mem_series = self.query_prom_vector(&mem_promql, eval_time).await?;
+        let pod_label_series = self
+            .query_prom_vector(&pod_labels_promql, eval_time)
+            .await?;
 
         let live_pods = self.cluster_reader.list_stream_pods(&ns).await?;
         let live_pvcs = self.cluster_reader.list_stream_pvcs(&ns).await?;
@@ -585,7 +655,29 @@ impl<R: HostClusterMetricsReader> MetricsSource for PrometheusKubeMetricsSource<
             sanitize_prom_label_name(VCLUSTER_MANAGED_BY_LABEL_KEY)
         );
 
-        let mut live_pod_meta: BTreeMap<String, (Option<String>, bool)> = BTreeMap::new();
+        // Historical `kube_pod_labels` metadata forms the baseline (covering terminated pods),
+        // and live Kubernetes Pod metadata overrides when the pod is still present.
+        let mut pod_meta: BTreeMap<String, (Option<String>, PodOwnership)> = BTreeMap::new();
+        for item in &pod_label_series {
+            let pod_name = extract_required_pod_name(&item.metric)?;
+            let task = item
+                .metric
+                .get(&prom_sanitized_task_key)
+                .or_else(|| item.metric.get(&task_label_key))
+                .cloned();
+            let is_synced = item
+                .metric
+                .get(&prom_sanitized_managed_by_key)
+                .or_else(|| item.metric.get(VCLUSTER_MANAGED_BY_LABEL_KEY))
+                .is_some_and(|v| v == &expected_managed_by);
+            let ownership = if is_synced {
+                PodOwnership::SyncedWorkload
+            } else {
+                PodOwnership::LayerOwned
+            };
+            pod_meta.insert(pod_name, (task, ownership));
+        }
+
         for pod in &live_pods {
             let Some(name) = pod.metadata.name.as_deref() else {
                 continue;
@@ -595,7 +687,12 @@ impl<R: HostClusterMetricsReader> MetricsSource for PrometheusKubeMetricsSource<
             let is_synced = labels
                 .and_then(|m| m.get(VCLUSTER_MANAGED_BY_LABEL_KEY))
                 .is_some_and(|v| v == &expected_managed_by);
-            live_pod_meta.insert(name.to_owned(), (task, is_synced));
+            let ownership = if is_synced {
+                PodOwnership::SyncedWorkload
+            } else {
+                PodOwnership::LayerOwned
+            };
+            pod_meta.insert(name.to_owned(), (task, ownership));
         }
 
         let mut pods_by_name: BTreeMap<String, PodMetricSample> = BTreeMap::new();
@@ -603,17 +700,9 @@ impl<R: HostClusterMetricsReader> MetricsSource for PrometheusKubeMetricsSource<
         for item in cpu_series {
             let pod_name = extract_required_pod_name(&item.metric)?;
             let cpu_ms = parse_prom_cpu_seconds_to_millicore_seconds(&item.value.1)?;
-            let entry = pods_by_name.entry(pod_name.clone()).or_insert_with(|| {
-                build_pod_sample_metadata(
-                    &pod_name,
-                    &item.metric,
-                    &live_pod_meta,
-                    &task_label_key,
-                    &prom_sanitized_task_key,
-                    &prom_sanitized_managed_by_key,
-                    &expected_managed_by,
-                )
-            });
+            let entry = pods_by_name
+                .entry(pod_name.clone())
+                .or_insert_with(|| build_pod_sample_metadata(&pod_name, &pod_meta));
             entry.cpu_millicore_seconds = entry
                 .cpu_millicore_seconds
                 .checked_add(cpu_ms)
@@ -622,18 +711,10 @@ impl<R: HostClusterMetricsReader> MetricsSource for PrometheusKubeMetricsSource<
 
         for item in mem_series {
             let pod_name = extract_required_pod_name(&item.metric)?;
-            let mem_mib_s = parse_prom_memory_bytes_to_mib_seconds(&item.value.1)?;
-            let entry = pods_by_name.entry(pod_name.clone()).or_insert_with(|| {
-                build_pod_sample_metadata(
-                    &pod_name,
-                    &item.metric,
-                    &live_pod_meta,
-                    &task_label_key,
-                    &prom_sanitized_task_key,
-                    &prom_sanitized_managed_by_key,
-                    &expected_managed_by,
-                )
-            });
+            let mem_mib_s = parse_prom_memory_byte_seconds_to_mib_seconds(&item.value.1)?;
+            let entry = pods_by_name
+                .entry(pod_name.clone())
+                .or_insert_with(|| build_pod_sample_metadata(&pod_name, &pod_meta));
             entry.memory_mib_seconds = entry
                 .memory_mib_seconds
                 .checked_add(mem_mib_s)
@@ -642,32 +723,12 @@ impl<R: HostClusterMetricsReader> MetricsSource for PrometheusKubeMetricsSource<
 
         let mut pvcs = Vec::with_capacity(live_pvcs.len());
         for pvc in &live_pvcs {
-            let pvc_name = pvc.metadata.name.clone().unwrap_or_default();
-            let raw_qty = pvc
-                .status
-                .as_ref()
-                .and_then(|s| s.capacity.as_ref())
-                .and_then(|cap| cap.get("storage"))
-                .or_else(|| {
-                    pvc.spec
-                        .as_ref()
-                        .and_then(|s| s.resources.as_ref())
-                        .and_then(|r| r.requests.as_ref())
-                        .and_then(|req| req.get("storage"))
+            let storage_gib_hours = pvc_storage_gib_hours_in_bucket(pvc, bucket)?;
+            if storage_gib_hours > 0 {
+                pvcs.push(PvcStorageSample {
+                    pvc_name: pvc.metadata.name.clone().unwrap_or_default(),
+                    storage_gib_hours,
                 });
-            if let Some(qty) = raw_qty {
-                let bytes = parse_k8s_storage_bytes(&qty.0)?;
-                let gib_hours_u128 = bytes.div_ceil(BYTES_PER_GIB);
-                let storage_gib_hours =
-                    u64::try_from(gib_hours_u128).map_err(|_| MeteringError::QuantityOverflow {
-                        category: "storage",
-                    })?;
-                if storage_gib_hours > 0 {
-                    pvcs.push(PvcStorageSample {
-                        pvc_name,
-                        storage_gib_hours,
-                    });
-                }
             }
         }
 
@@ -678,11 +739,13 @@ impl<R: HostClusterMetricsReader> MetricsSource for PrometheusKubeMetricsSource<
             let selector = format!("{stream_label_key}={}", target.stream.as_str());
             let nodes = self.cluster_reader.list_own_pool_nodes(&selector).await?;
             for node in &nodes {
-                let labels = node.metadata.labels.as_ref();
-                // Skip any node explicitly marked shared or control-plane.
-                if let Some(pool_val) = labels.and_then(|m| m.get(&pool_label_key))
-                    && pool_val != "own"
-                {
+                let is_explicit_own_pool = node
+                    .metadata
+                    .labels
+                    .as_ref()
+                    .and_then(|m| m.get(&pool_label_key))
+                    .is_some_and(|pool_val| PoolKind::from_str(pool_val) == Ok(PoolKind::Own));
+                if !is_explicit_own_pool {
                     continue;
                 }
                 let seconds = node_active_seconds_in_bucket(node, bucket);
@@ -705,36 +768,24 @@ impl<R: HostClusterMetricsReader> MetricsSource for PrometheusKubeMetricsSource<
 
 fn build_pod_sample_metadata(
     pod_name: &str,
-    prom_metric: &BTreeMap<String, String>,
-    live_pod_meta: &BTreeMap<String, (Option<String>, bool)>,
-    task_label_key: &str,
-    prom_sanitized_task_key: &str,
-    prom_sanitized_managed_by_key: &str,
-    expected_managed_by: &str,
+    pod_meta: &BTreeMap<String, (Option<String>, PodOwnership)>,
 ) -> PodMetricSample {
-    if let Some((task_label, is_synced_workload)) = live_pod_meta.get(pod_name) {
+    if let Some((task_label, ownership)) = pod_meta.get(pod_name) {
         return PodMetricSample {
             pod_name: pod_name.to_owned(),
             task_label: task_label.clone(),
-            is_synced_workload: *is_synced_workload,
+            ownership: *ownership,
             cpu_millicore_seconds: 0,
             memory_mib_seconds: 0,
         };
     }
 
-    let task_label = prom_metric
-        .get(task_label_key)
-        .or_else(|| prom_metric.get(prom_sanitized_task_key))
-        .cloned();
-    let is_synced_workload = prom_metric
-        .get(VCLUSTER_MANAGED_BY_LABEL_KEY)
-        .or_else(|| prom_metric.get(prom_sanitized_managed_by_key))
-        .is_some_and(|v| v == expected_managed_by);
-
+    // Absent from both live Pods and historical `kube_pod_labels`: record explicitly as `Unknown`
+    // (never silently disguised as `LayerOwned`).
     PodMetricSample {
         pod_name: pod_name.to_owned(),
-        task_label,
-        is_synced_workload,
+        task_label: None,
+        ownership: PodOwnership::Unknown,
         cpu_millicore_seconds: 0,
         memory_mib_seconds: 0,
     }
@@ -764,29 +815,88 @@ fn sanitize_prom_label_name(label_key: &str) -> String {
         .collect()
 }
 
-/// Computes exact overlap seconds `[0..=3600]` between a Kubernetes `Node`'s lifetime and `bucket`.
-#[must_use]
-pub fn node_active_seconds_in_bucket(node: &Node, bucket: UtcHourBucket) -> u64 {
+/// Computes exact overlap seconds `[0..=3600]` between an object's `[creation, deletion)` lifetime
+/// and `bucket`.
+fn object_active_seconds_in_bucket(
+    creation_timestamp: Option<&k8s_openapi::apimachinery::pkg::apis::meta::v1::Time>,
+    deletion_timestamp: Option<&k8s_openapi::apimachinery::pkg::apis::meta::v1::Time>,
+    bucket: UtcHourBucket,
+) -> u64 {
     let bucket_start = bucket.start_unix_secs();
     let bucket_end = bucket.end_unix_secs();
-    let node_start = node
-        .metadata
-        .creation_timestamp
-        .as_ref()
-        .map_or(bucket_start, |t| t.0.as_second());
-    let node_end = node
-        .metadata
-        .deletion_timestamp
-        .as_ref()
-        .map_or(bucket_end, |t| t.0.as_second());
+    let start = creation_timestamp.map_or(bucket_start, |t| t.0.as_second());
+    let end = deletion_timestamp.map_or(bucket_end, |t| t.0.as_second());
 
-    let overlap_start = node_start.max(bucket_start);
-    let overlap_end = node_end.min(bucket_end);
+    let overlap_start = start.max(bucket_start);
+    let overlap_end = end.min(bucket_end);
     if overlap_end <= overlap_start {
         return 0;
     }
     let secs = overlap_end - overlap_start;
     u64::try_from(secs.min(SECONDS_PER_HOUR)).unwrap_or(0)
+}
+
+/// Computes exact overlap seconds `[0..=3600]` between a Kubernetes `Node`'s lifetime and `bucket`.
+#[must_use]
+pub fn node_active_seconds_in_bucket(node: &Node, bucket: UtcHourBucket) -> u64 {
+    object_active_seconds_in_bucket(
+        node.metadata.creation_timestamp.as_ref(),
+        node.metadata.deletion_timestamp.as_ref(),
+        bucket,
+    )
+}
+
+/// Computes exact overlap seconds `[0..=3600]` between a Kubernetes `PersistentVolumeClaim`'s
+/// lifetime and `bucket` (preventing newly created PVCs from being billed to prior backfill hours).
+#[must_use]
+pub fn pvc_active_seconds_in_bucket(pvc: &PersistentVolumeClaim, bucket: UtcHourBucket) -> u64 {
+    object_active_seconds_in_bucket(
+        pvc.metadata.creation_timestamp.as_ref(),
+        pvc.metadata.deletion_timestamp.as_ref(),
+        bucket,
+    )
+}
+
+/// Computes exact integer GiB-hours (`ceil(bytes * active_secs / (2^30 * 3600))`) for a PVC in
+/// `bucket`, returning `0` when the PVC did not exist during `bucket` or has 0 storage.
+pub fn pvc_storage_gib_hours_in_bucket(
+    pvc: &PersistentVolumeClaim,
+    bucket: UtcHourBucket,
+) -> Result<u64, MeteringError> {
+    let active_secs = pvc_active_seconds_in_bucket(pvc, bucket);
+    if active_secs == 0 {
+        return Ok(0);
+    }
+    let raw_qty = pvc
+        .status
+        .as_ref()
+        .and_then(|s| s.capacity.as_ref())
+        .and_then(|cap| cap.get("storage"))
+        .or_else(|| {
+            pvc.spec
+                .as_ref()
+                .and_then(|s| s.resources.as_ref())
+                .and_then(|r| r.requests.as_ref())
+                .and_then(|req| req.get("storage"))
+        });
+    let Some(qty) = raw_qty else {
+        return Ok(0);
+    };
+    let bytes = parse_k8s_storage_bytes(&qty.0)?;
+    if bytes == 0 {
+        return Ok(0);
+    }
+    let byte_seconds =
+        bytes
+            .checked_mul(u128::from(active_secs))
+            .ok_or(MeteringError::QuantityOverflow {
+                category: "storage",
+            })?;
+    let gib_seconds = BYTES_PER_GIB * SECONDS_PER_HOUR_U128;
+    let gib_hours_u128 = byte_seconds.div_ceil(gib_seconds);
+    u64::try_from(gib_hours_u128).map_err(|_| MeteringError::QuantityOverflow {
+        category: "storage",
+    })
 }
 
 /// Parses a Kubernetes storage quantity (either suffixed via [`ExactBytes`] or plain canonical
@@ -958,43 +1068,20 @@ pub fn parse_prom_cpu_seconds_to_millicore_seconds(raw: &str) -> Result<u64, Met
     u64::try_from(val).map_err(|_| MeteringError::QuantityOverflow { category: "cpu" })
 }
 
-/// Converts an exact Prometheus average memory working-set bytes decimal string over a 1-hour
-/// bucket into integer MiB-seconds (`ceil(avg_bytes * 3600 / 1_048_576)`) using strictly checked
-/// `u128`/`u64` integer math (zero floats!).
-pub fn parse_prom_memory_bytes_to_mib_seconds(raw: &str) -> Result<u64, MeteringError> {
+/// Converts an exact Prometheus integrated memory byte-seconds decimal string over a 1-hour
+/// bucket into integer MiB-seconds (`ceil(byte_seconds / 1_048_576)`) using strictly checked
+/// `u128`/`u64` integer math (zero floats, mathematically exact for arbitrary fractional digits!).
+pub fn parse_prom_memory_byte_seconds_to_mib_seconds(raw: &str) -> Result<u64, MeteringError> {
     let dec = parse_non_negative_decimal(raw)?;
     if dec.digits.is_empty() {
         return Ok(0);
     }
 
-    // Keep up to 6 fractional digits so any truncated tail `eps < 10^-6` satisfies
-    // `eps * 225 < 1`, preserving exact ceiling equality:
-    // ceil((M * 225 + eps * 225) / D) == ceil((M * 225 + 1) / D).
-    const MAX_FRAC_DIGITS: u32 = 6;
-
-    let (mantissa, neg_scale, has_truncated_nonzero) =
-        quantize_decimal_for_rational(&dec.digits, dec.exp10, MAX_FRAC_DIGITS, "memory")?;
-
-    let scaled_num = mantissa
-        .checked_mul(MEM_MIB_SEC_NUM)
-        .ok_or(MeteringError::QuantityOverflow { category: "memory" })?;
-    let numerator = if has_truncated_nonzero {
-        scaled_num
-            .checked_add(1)
-            .ok_or(MeteringError::QuantityOverflow { category: "memory" })?
-    } else {
-        scaled_num
-    };
-
-    let pow10 = 10_u128
-        .checked_pow(neg_scale)
-        .ok_or(MeteringError::QuantityOverflow { category: "memory" })?;
-    let denominator = MEM_MIB_SEC_DEN
-        .checked_mul(pow10)
-        .ok_or(MeteringError::QuantityOverflow { category: "memory" })?;
-
-    let result = numerator.div_ceil(denominator);
-    u64::try_from(result).map_err(|_| MeteringError::QuantityOverflow { category: "memory" })
+    // Because `BYTES_PER_MIB` is a positive integer, for any non-negative real `x = W + f` with
+    // integer `W` and `0 <= f < 1`, `ceil(x / D) == ceil(ceil(x) / D)` identically!
+    let whole_byte_seconds = ceil_decimal_to_u128(&dec.digits, dec.exp10, "memory")?;
+    let mib_seconds = whole_byte_seconds.div_ceil(BYTES_PER_MIB);
+    u64::try_from(mib_seconds).map_err(|_| MeteringError::QuantityOverflow { category: "memory" })
 }
 
 /// Computes exact `ceil(digits * 10^exp10)` in `u128`.
@@ -1024,7 +1111,7 @@ fn ceil_decimal_to_u128(
 
     let frac_count = usize::try_from(exp10.unsigned_abs()).unwrap_or(usize::MAX);
     if frac_count >= digits.len() {
-        // Strictly between 0 and 1 (digits has no leading/trailing zeros and is non-empty).
+        // Strictly between 0 and 1 (`digits` is non-empty with no leading/trailing zeros).
         return Ok(1);
     }
     let split = digits.len() - frac_count;
@@ -1037,36 +1124,6 @@ fn ceil_decimal_to_u128(
     } else {
         Ok(whole)
     }
-}
-
-/// Represents `digits * 10^exp10` as `(mantissa / 10^neg_scale) + eps` where `0 <= neg_scale <= max_frac`,
-/// `eps == 0` iff `!has_truncated_nonzero`, and `0 < eps < 10^-max_frac` when `has_truncated_nonzero`.
-fn quantize_decimal_for_rational(
-    digits: &[u8],
-    exp10: i32,
-    max_frac: u32,
-    category: &'static str,
-) -> Result<(u128, u32, bool), MeteringError> {
-    if exp10 >= 0 {
-        let whole = ceil_decimal_to_u128(digits, exp10, category)?;
-        return Ok((whole, 0, false));
-    }
-
-    let neg_exp = exp10.unsigned_abs();
-    if neg_exp <= max_frac {
-        let m = digits_to_u128(digits, category)?;
-        return Ok((m, neg_exp, false));
-    }
-
-    let drop_count = usize::try_from(neg_exp - max_frac).unwrap_or(usize::MAX);
-    if drop_count >= digits.len() {
-        // Strictly between 0 and 10^-max_frac -> mantissa = 0, neg_scale = max_frac, truncated_nonzero = true.
-        return Ok((0, max_frac, true));
-    }
-    let keep = digits.len() - drop_count;
-    let m = digits_to_u128(&digits[..keep], category)?;
-    let has_tail = digits[keep..].iter().any(|&d| d != 0);
-    Ok((m, max_frac, has_tail))
 }
 
 fn digits_to_u128(digits: &[u8], category: &'static str) -> Result<u128, MeteringError> {
@@ -1083,6 +1140,10 @@ fn digits_to_u128(digits: &[u8], category: &'static str) -> Result<u128, Meterin
 #[cfg(test)]
 mod tests {
     use super::*;
+    use k8s_openapi::api::core::v1::{
+        PersistentVolumeClaimSpec, PersistentVolumeClaimStatus, VolumeResourceRequirements,
+    };
+    use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, Time};
     use workspace_model::declarations::UsageKindSpec;
     use workspace_model::domain::Lifecycle;
@@ -1109,7 +1170,7 @@ mod tests {
     }
 
     #[test]
-    fn exact_decimal_prom_conversions_have_zero_float_drift_and_reject_bad_inputs() {
+    fn exact_decimal_prom_conversions_have_zero_float_drift_and_exact_ceil_boundary() {
         assert_eq!(parse_prom_cpu_seconds_to_millicore_seconds("0").unwrap(), 0);
         assert_eq!(
             parse_prom_cpu_seconds_to_millicore_seconds("-0.0").unwrap(),
@@ -1135,33 +1196,45 @@ mod tests {
         assert!(parse_prom_cpu_seconds_to_millicore_seconds("NaN").is_err());
         assert!(parse_prom_cpu_seconds_to_millicore_seconds("+Inf").is_err());
 
-        // 1 MiB average over 1h = 3600 MiB-seconds; 0.5 MiB = 1800 MiB-seconds.
+        // 1 MiB for 3600s = 3_774_873_600 byte-seconds = 3_600 MiB-seconds.
         assert_eq!(
-            parse_prom_memory_bytes_to_mib_seconds("1048576").unwrap(),
+            parse_prom_memory_byte_seconds_to_mib_seconds("3774873600").unwrap(),
             3_600
         );
+        // Partial hour: 1 MiB for 10 min (600s) = 629_145_600 byte-seconds = 600 MiB-seconds.
         assert_eq!(
-            parse_prom_memory_bytes_to_mib_seconds("524288").unwrap(),
-            1_800
+            parse_prom_memory_byte_seconds_to_mib_seconds("629145600").unwrap(),
+            600
+        );
+        // Exact boundary + tiny fractional epsilon (arbitrary precision):
+        assert_eq!(
+            parse_prom_memory_byte_seconds_to_mib_seconds("1048576").unwrap(),
+            1
         );
         assert_eq!(
-            parse_prom_memory_bytes_to_mib_seconds("1048576.0000000001").unwrap(),
-            3_601
+            parse_prom_memory_byte_seconds_to_mib_seconds("1048576.00000032").unwrap(),
+            2
         );
-        assert_eq!(parse_prom_memory_bytes_to_mib_seconds("1").unwrap(), 1);
-        assert_eq!(parse_prom_memory_bytes_to_mib_seconds("0").unwrap(), 0);
-        assert!(parse_prom_memory_bytes_to_mib_seconds("-5").is_err());
+        assert_eq!(
+            parse_prom_memory_byte_seconds_to_mib_seconds("0.0000000000001").unwrap(),
+            1
+        );
+        assert_eq!(
+            parse_prom_memory_byte_seconds_to_mib_seconds("0").unwrap(),
+            0
+        );
+        assert!(parse_prom_memory_byte_seconds_to_mib_seconds("-5").is_err());
     }
 
     #[test]
-    fn pod_task_classification_closes_spoofing_loophole_and_handles_both_stream_modes() {
+    fn pod_task_classification_closes_spoofing_and_distinguishes_unknown_metadata() {
         let stream = StreamName::parse("kern").unwrap();
         let known = BTreeSet::from(["task-valid-1".to_owned()]);
 
         let cp_pod = PodMetricSample {
             pod_name: "vc-kern-0".to_owned(),
             task_label: Some("betrieb".to_owned()),
-            is_synced_workload: false,
+            ownership: PodOwnership::LayerOwned,
             cpu_millicore_seconds: 500,
             memory_mib_seconds: 1000,
         };
@@ -1175,28 +1248,39 @@ mod tests {
         let app_pod = PodMetricSample {
             pod_name: "worker-1".to_owned(),
             task_label: Some("task-valid-1".to_owned()),
-            is_synced_workload: true,
+            ownership: PodOwnership::SyncedWorkload,
             cpu_millicore_seconds: 900,
             memory_mib_seconds: 2000,
         };
-        // Excluded in usesKernel: true when verified by stream-tasks:
         assert_eq!(
             classify_pod_task(true, &stream, &app_pod, Some(&known)),
             PodTaskDisposition::ExcludedVerifiedApplicationTask {
                 task_id: "task-valid-1".to_owned()
             }
         );
-        // Included in usesKernel: false even when carrying a Task label:
         assert_eq!(
             classify_pod_task(false, &stream, &app_pod, None),
             PodTaskDisposition::IncludedNonKernelStream
+        );
+
+        // Unknown metadata pod is NEVER misclassified as LayerOwned in usesKernel: true.
+        let unknown_pod = PodMetricSample {
+            pod_name: "gone-pod".to_owned(),
+            task_label: None,
+            ownership: PodOwnership::Unknown,
+            cpu_millicore_seconds: 300,
+            memory_mib_seconds: 600,
+        };
+        assert_eq!(
+            classify_pod_task(true, &stream, &unknown_pod, Some(&known)),
+            PodTaskDisposition::IncludedUnknownPodMetadata
         );
 
         // Spoofed / foreign-Stream Task label is INCLUDED in betrieb/<stream>:
         let spoofed_pod = PodMetricSample {
             pod_name: "worker-spoof".to_owned(),
             task_label: Some("foreign-stream-task".to_owned()),
-            is_synced_workload: true,
+            ownership: PodOwnership::SyncedWorkload,
             cpu_millicore_seconds: 400,
             memory_mib_seconds: 800,
         };
@@ -1209,7 +1293,7 @@ mod tests {
         let betrieb_workload = PodMetricSample {
             pod_name: "worker-betrieb".to_owned(),
             task_label: Some("betrieb".to_owned()),
-            is_synced_workload: true,
+            ownership: PodOwnership::SyncedWorkload,
             cpu_millicore_seconds: 100,
             memory_mib_seconds: 200,
         };
@@ -1235,14 +1319,14 @@ mod tests {
                 PodMetricSample {
                     pod_name: "p1".to_owned(),
                     task_label: Some("betrieb".to_owned()),
-                    is_synced_workload: false,
+                    ownership: PodOwnership::LayerOwned,
                     cpu_millicore_seconds: u64::MAX,
                     memory_mib_seconds: 1,
                 },
                 PodMetricSample {
                     pod_name: "p2".to_owned(),
                     task_label: Some("betrieb".to_owned()),
-                    is_synced_workload: false,
+                    ownership: PodOwnership::LayerOwned,
                     cpu_millicore_seconds: 1,
                     memory_mib_seconds: 1,
                 },
@@ -1254,13 +1338,11 @@ mod tests {
             }],
         };
 
-        // Missing valid_stream_tasks for usesKernel: true fails closed.
         assert!(matches!(
             aggregate_stream_usage(&target, &metrics, &kinds, None),
             Err(MeteringError::MissingStreamTasksVerification { .. })
         ));
 
-        // Checked integer addition catches u64 overflow cleanly without wrapping.
         let empty_tasks = BTreeSet::new();
         assert!(matches!(
             aggregate_stream_usage(&target, &metrics, &kinds, Some(&empty_tasks)),
@@ -1269,7 +1351,7 @@ mod tests {
     }
 
     #[test]
-    fn node_active_seconds_clamps_exact_overlap_to_utc_hour() {
+    fn pvc_and_node_active_overlap_respect_creation_and_deletion_timestamps() {
         let bucket = UtcHourBucket::new(2026, 11, 23, 14).unwrap();
         let start = bucket.start_unix_secs();
 
@@ -1286,19 +1368,61 @@ mod tests {
             ..Node::default()
         };
 
-        // Alive entire hour -> 3600s
         assert_eq!(
             node_active_seconds_in_bucket(&make_node(start - 500, None), bucket),
             3_600
         );
-        // Created 1000s into hour, deleted 2500s into hour -> 1500s
         assert_eq!(
             node_active_seconds_in_bucket(&make_node(start + 1000, Some(start + 2500)), bucket),
             1_500
         );
-        // Created after hour ended -> 0s
         assert_eq!(
             node_active_seconds_in_bucket(&make_node(start + 3600, None), bucket),
+            0
+        );
+
+        let make_pvc = |size: &str, created: i64, deleted: Option<i64>| PersistentVolumeClaim {
+            metadata: ObjectMeta {
+                name: Some("pvc-1".to_owned()),
+                creation_timestamp: Some(Time(
+                    k8s_openapi::jiff::Timestamp::from_second(created).unwrap(),
+                )),
+                deletion_timestamp: deleted
+                    .map(|d| Time(k8s_openapi::jiff::Timestamp::from_second(d).unwrap())),
+                ..ObjectMeta::default()
+            },
+            spec: Some(PersistentVolumeClaimSpec {
+                resources: Some(VolumeResourceRequirements {
+                    requests: Some(BTreeMap::from([(
+                        "storage".to_owned(),
+                        Quantity(size.to_owned()),
+                    )])),
+                    ..VolumeResourceRequirements::default()
+                }),
+                ..PersistentVolumeClaimSpec::default()
+            }),
+            status: Some(PersistentVolumeClaimStatus {
+                capacity: Some(BTreeMap::from([(
+                    "storage".to_owned(),
+                    Quantity(size.to_owned()),
+                )])),
+                ..PersistentVolumeClaimStatus::default()
+            }),
+        };
+
+        // Full hour 10Gi -> 10 GiB-h.
+        assert_eq!(
+            pvc_storage_gib_hours_in_bucket(&make_pvc("10Gi", start - 600, None), bucket).unwrap(),
+            10
+        );
+        // Half hour 10Gi -> 5 GiB-h.
+        assert_eq!(
+            pvc_storage_gib_hours_in_bucket(&make_pvc("10Gi", start + 1800, None), bucket).unwrap(),
+            5
+        );
+        // Created after bucket ended -> 0 GiB-h (never falsely billed to past backfill hours!).
+        assert_eq!(
+            pvc_storage_gib_hours_in_bucket(&make_pvc("10Gi", start + 3600, None), bucket).unwrap(),
             0
         );
     }

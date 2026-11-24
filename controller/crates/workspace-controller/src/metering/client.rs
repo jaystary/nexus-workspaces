@@ -189,12 +189,13 @@ impl UsageAppendOutcome {
 
 /// Abstract kernel `K3` (`N51b` `#138`) metering boundary (`SPEC.md` §§8.1, 8.3, 9).
 pub trait KernelMeteringClient: Send + Sync {
-    /// Queries K3 `stream-tasks` for the set of known application Task IDs belonging to
-    /// `(factory, stream)` (`SPEC.md` §§8.1, 8.3, 9).
+    /// Queries K3 `stream-tasks` for the set of application Task IDs active for
+    /// `(factory, stream)` during `bucket` (`SPEC.md` §§8.1, 8.3, 9).
     fn stream_tasks(
         &self,
         factory: &str,
         stream: &StreamName,
+        bucket: UtcHourBucket,
     ) -> impl Future<Output = Result<BTreeSet<String>, MeteringError>> + Send;
 
     /// Appends an hourly non-application host usage batch under `betrieb/<stream>` via K3
@@ -233,10 +234,10 @@ impl HttpKernelMeteringClient {
 }
 
 #[derive(Debug, Serialize)]
-#[serde(deny_unknown_fields)]
 struct StreamTasksRequest<'a> {
     factory: &'a str,
     stream: &'a str,
+    hour_utc: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -263,6 +264,7 @@ impl KernelMeteringClient for HttpKernelMeteringClient {
         &self,
         factory: &str,
         stream: &StreamName,
+        bucket: UtcHourBucket,
     ) -> Result<BTreeSet<String>, MeteringError> {
         if !is_factory_name(factory) {
             return Err(MeteringError::InvalidRequest {
@@ -280,6 +282,7 @@ impl KernelMeteringClient for HttpKernelMeteringClient {
         let payload = StreamTasksRequest {
             factory,
             stream: stream.as_str(),
+            hour_utc: bucket.format_utc_hour(),
         };
         let body = serde_json::to_vec(&payload).map_err(|_| MeteringError::InvalidRequest {
             field: "stream_tasks",
@@ -374,36 +377,25 @@ impl KernelMeteringClient for HttpKernelMeteringClient {
             status_code: None,
         })?;
 
-        let parsed_body = serde_json::from_slice::<UsageAppendResponseBody>(&resp.body).ok();
-
         match resp.status {
-            200 | 201 => {
-                if parsed_body
-                    .as_ref()
-                    .is_some_and(response_indicates_idempotent_duplicate)
-                {
-                    Ok(UsageAppendOutcome::DuplicateIdempotent)
-                } else {
-                    Ok(UsageAppendOutcome::Accepted)
-                }
-            }
+            200 | 201 => parse_usage_append_success_outcome(resp.status, &resp.body),
+            // Fail closed on EVERY `409 Conflict`: never guess idempotent duplicate convergence
+            // from error text on 409 because a payload mismatch on the same idempotency key must
+            // always surface as `IdempotencyConflict` (`SPEC.md` §8.3).
             409 => {
-                if parsed_body
+                let parsed_body =
+                    serde_json::from_slice::<UsageAppendResponseBody>(&resp.body).ok();
+                let detail = parsed_body
                     .as_ref()
-                    .is_some_and(response_indicates_idempotent_duplicate)
-                {
-                    Ok(UsageAppendOutcome::DuplicateIdempotent)
-                } else {
-                    let detail = parsed_body
-                        .as_ref()
-                        .and_then(|b| b.reason.as_deref().or(b.code.as_deref()))
-                        .unwrap_or("idempotency key already bound to a different payload")
-                        .to_owned();
-                    Err(MeteringError::IdempotencyConflict {
-                        idempotency_key: request.idempotency_key.clone(),
-                        detail,
-                    })
-                }
+                    .and_then(|b| b.reason.as_deref().or(b.code.as_deref()))
+                    .map(sanitize_log_snippet)
+                    .unwrap_or_else(|| {
+                        "idempotency key already bound to a different payload".to_owned()
+                    });
+                Err(MeteringError::IdempotencyConflict {
+                    idempotency_key: request.idempotency_key.clone(),
+                    detail,
+                })
             }
             _ => {
                 classify_kernel_status(
@@ -412,32 +404,45 @@ impl KernelMeteringClient for HttpKernelMeteringClient {
                     &resp.body,
                     Some(&request.idempotency_key),
                 )?;
-                Ok(UsageAppendOutcome::Accepted)
+                Err(MeteringError::KernelInvalidResponse {
+                    operation: "usage_append",
+                    reason: "unexpected 2xx status code for usage-append",
+                })
             }
         }
     }
 }
 
-fn response_indicates_idempotent_duplicate(body: &UsageAppendResponseBody) -> bool {
-    if body.idempotent_replay == Some(true) {
-        return true;
+fn parse_usage_append_success_outcome(
+    status: u16,
+    body: &[u8],
+) -> Result<UsageAppendOutcome, MeteringError> {
+    let parsed: UsageAppendResponseBody =
+        serde_json::from_slice(body).map_err(|_| MeteringError::KernelInvalidResponse {
+            operation: "usage_append",
+            reason: "2xx usage-append response must be a valid JSON object",
+        })?;
+
+    if parsed.idempotent_replay == Some(true) {
+        return Ok(UsageAppendOutcome::DuplicateIdempotent);
     }
-    for token in [
-        body.status.as_deref(),
-        body.outcome.as_deref(),
-        body.code.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if matches!(
-            token.to_ascii_lowercase().as_str(),
-            "duplicate" | "duplicate_idempotent" | "already_exists" | "idempotent_replay"
-        ) {
-            return true;
+
+    let declared = parsed
+        .status
+        .as_deref()
+        .or(parsed.outcome.as_deref())
+        .map(str::to_ascii_lowercase);
+
+    match (status, declared.as_deref()) {
+        (_, Some("duplicate_idempotent" | "idempotent_replay")) => {
+            Ok(UsageAppendOutcome::DuplicateIdempotent)
         }
+        (200 | 201, Some("accepted")) | (201, None) => Ok(UsageAppendOutcome::Accepted),
+        _ => Err(MeteringError::KernelInvalidResponse {
+            operation: "usage_append",
+            reason: "unrecognized status/outcome in 2xx usage-append response",
+        }),
     }
-    false
 }
 
 fn classify_kernel_status(
@@ -449,7 +454,9 @@ fn classify_kernel_status(
     if (200..=299).contains(&status) {
         return Ok(());
     }
-    if status == 408 || status == 429 || (500..=599).contains(&status) {
+    // 401 may occur transiently during SVID / OIDC token rotation; treat alongside 408/429/5xx
+    // as retryable `Unavailable` so an hour is never dropped on credential rotation.
+    if matches!(status, 401 | 408 | 429) || (500..=599).contains(&status) {
         return Err(MeteringError::KernelUnavailable {
             operation,
             status_code: Some(status),
@@ -775,8 +782,7 @@ pub(crate) mod http1 {
                 .map_err(|_| HttpTransportError::Io)?;
             stream.flush().await.map_err(|_| HttpTransportError::Io)?;
 
-            let raw = read_bounded_response(&mut stream).await?;
-            parse_http_response(&raw)
+            read_and_parse_http_response(&mut stream).await
         })
         .await;
 
@@ -786,26 +792,129 @@ pub(crate) mod http1 {
         }
     }
 
-    async fn read_bounded_response(stream: &mut TcpStream) -> Result<Vec<u8>, HttpTransportError> {
-        let cap = MAX_HTTP_HEADER_BYTES + MAX_HTTP_RESPONSE_BYTES + 1;
-        let mut out = Vec::with_capacity(1024);
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum BodyFraming {
+        NoBody,
+        ContentLength(usize),
+        Chunked,
+        UntilEof,
+    }
+
+    /// Reads headers first and then reads ONLY the exact framed body (`Content-Length`, `chunked`,
+    /// `204`/`304`, or EOF fallback) so a keep-alive peer never causes a hang until timeout.
+    async fn read_and_parse_http_response(
+        stream: &mut TcpStream,
+    ) -> Result<HttpResponse, HttpTransportError> {
+        let mut buf = Vec::with_capacity(1024);
         let mut chunk = [0_u8; 8192];
-        loop {
+
+        let header_end = loop {
+            if let Some(pos) = find_crlf_crlf(&buf) {
+                if pos > MAX_HTTP_HEADER_BYTES {
+                    return Err(HttpTransportError::ResponseTooLarge);
+                }
+                break pos;
+            }
+            if buf.len() > MAX_HTTP_HEADER_BYTES + 4 {
+                return Err(HttpTransportError::ResponseTooLarge);
+            }
             let n = stream
                 .read(&mut chunk)
                 .await
                 .map_err(|_| HttpTransportError::Io)?;
             if n == 0 {
-                break;
+                return Err(HttpTransportError::MalformedResponse);
             }
-            if out.len().saturating_add(n) > cap {
-                return Err(HttpTransportError::ResponseTooLarge);
+            buf.extend_from_slice(&chunk[..n]);
+        };
+
+        let (status, framing) = parse_response_headers(&buf[..header_end])?;
+        let body_start = header_end + 4;
+
+        match framing {
+            BodyFraming::NoBody => Ok(HttpResponse {
+                status,
+                body: Vec::new(),
+            }),
+            BodyFraming::ContentLength(len) => {
+                if len > MAX_HTTP_RESPONSE_BYTES {
+                    return Err(HttpTransportError::ResponseTooLarge);
+                }
+                let target_total = body_start
+                    .checked_add(len)
+                    .ok_or(HttpTransportError::ResponseTooLarge)?;
+                while buf.len() < target_total {
+                    let n = stream
+                        .read(&mut chunk)
+                        .await
+                        .map_err(|_| HttpTransportError::Io)?;
+                    if n == 0 {
+                        return Err(HttpTransportError::MalformedResponse);
+                    }
+                    let remaining_cap = target_total.saturating_sub(buf.len());
+                    buf.extend_from_slice(&chunk[..n.min(remaining_cap)]);
+                }
+                Ok(HttpResponse {
+                    status,
+                    body: buf[body_start..target_total].to_vec(),
+                })
             }
-            out.extend_from_slice(&chunk[..n]);
+            BodyFraming::Chunked => {
+                let cap = body_start + MAX_HTTP_RESPONSE_BYTES + 65_536;
+                loop {
+                    match try_decode_chunked_body(&buf[body_start..])? {
+                        ChunkDecode::Complete(decoded) => {
+                            return Ok(HttpResponse {
+                                status,
+                                body: decoded,
+                            });
+                        }
+                        ChunkDecode::Incomplete => {
+                            if buf.len() >= cap {
+                                return Err(HttpTransportError::ResponseTooLarge);
+                            }
+                            let n = stream
+                                .read(&mut chunk)
+                                .await
+                                .map_err(|_| HttpTransportError::Io)?;
+                            if n == 0 {
+                                return Err(HttpTransportError::MalformedResponse);
+                            }
+                            if buf.len().saturating_add(n) > cap {
+                                return Err(HttpTransportError::ResponseTooLarge);
+                            }
+                            buf.extend_from_slice(&chunk[..n]);
+                        }
+                    }
+                }
+            }
+            BodyFraming::UntilEof => {
+                let cap = body_start + MAX_HTTP_RESPONSE_BYTES;
+                if buf.len() > cap {
+                    return Err(HttpTransportError::ResponseTooLarge);
+                }
+                loop {
+                    let n = stream
+                        .read(&mut chunk)
+                        .await
+                        .map_err(|_| HttpTransportError::Io)?;
+                    if n == 0 {
+                        break;
+                    }
+                    if buf.len().saturating_add(n) > cap {
+                        return Err(HttpTransportError::ResponseTooLarge);
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                Ok(HttpResponse {
+                    status,
+                    body: buf[body_start..].to_vec(),
+                })
+            }
         }
-        Ok(out)
     }
 
+    #[cfg(test)]
     pub(crate) fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, HttpTransportError> {
         let Some(header_end) = find_crlf_crlf(raw) else {
             return Err(HttpTransportError::MalformedResponse);
@@ -813,9 +922,41 @@ pub(crate) mod http1 {
         if header_end > MAX_HTTP_HEADER_BYTES {
             return Err(HttpTransportError::ResponseTooLarge);
         }
-        let header_bytes = &raw[..header_end];
+        let (status, framing) = parse_response_headers(&raw[..header_end])?;
         let body_bytes = &raw[header_end + 4..];
 
+        let decoded = match framing {
+            BodyFraming::NoBody => Vec::new(),
+            BodyFraming::Chunked => match try_decode_chunked_body(body_bytes)? {
+                ChunkDecode::Complete(d) => d,
+                ChunkDecode::Incomplete => return Err(HttpTransportError::MalformedResponse),
+            },
+            BodyFraming::ContentLength(len) => {
+                if len > MAX_HTTP_RESPONSE_BYTES {
+                    return Err(HttpTransportError::ResponseTooLarge);
+                }
+                if body_bytes.len() < len {
+                    return Err(HttpTransportError::MalformedResponse);
+                }
+                body_bytes[..len].to_vec()
+            }
+            BodyFraming::UntilEof => {
+                if body_bytes.len() > MAX_HTTP_RESPONSE_BYTES {
+                    return Err(HttpTransportError::ResponseTooLarge);
+                }
+                body_bytes.to_vec()
+            }
+        };
+
+        Ok(HttpResponse {
+            status,
+            body: decoded,
+        })
+    }
+
+    fn parse_response_headers(
+        header_bytes: &[u8],
+    ) -> Result<(u16, BodyFraming), HttpTransportError> {
         let header_text = core::str::from_utf8(header_bytes)
             .map_err(|_| HttpTransportError::MalformedResponse)?;
         let mut lines = header_text.split("\r\n");
@@ -849,6 +990,9 @@ pub(crate) mod http1 {
             let name_lower = name.trim().to_ascii_lowercase();
             let val_trimmed = value.trim();
             if name_lower == "content-length" {
+                if val_trimmed.is_empty() || !val_trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(HttpTransportError::MalformedResponse);
+                }
                 let parsed = val_trimmed
                     .parse::<usize>()
                     .map_err(|_| HttpTransportError::MalformedResponse)?;
@@ -859,10 +1003,14 @@ pub(crate) mod http1 {
                 }
                 content_length = Some(parsed);
             } else if name_lower == "transfer-encoding" {
-                if val_trimmed
+                // Accept ONLY plain `chunked` as the sole transfer coding (refuse stacked codings
+                // like `gzip, chunked` rather than misinterpreting compressed bytes as UTF-8 JSON).
+                let codings: Vec<&str> = val_trimmed
                     .split(',')
-                    .any(|t| t.trim().eq_ignore_ascii_case("chunked"))
-                {
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if codings.len() == 1 && codings[0].eq_ignore_ascii_case("chunked") && !is_chunked {
                     is_chunked = true;
                 } else {
                     return Err(HttpTransportError::MalformedResponse);
@@ -874,34 +1022,17 @@ pub(crate) mod http1 {
             return Err(HttpTransportError::MalformedResponse);
         }
 
-        if status == 204 || status == 304 {
-            return Ok(HttpResponse {
-                status,
-                body: Vec::new(),
-            });
-        }
-
-        let decoded = if is_chunked {
-            decode_chunked_body(body_bytes)?
+        let framing = if status == 204 || status == 304 {
+            BodyFraming::NoBody
+        } else if is_chunked {
+            BodyFraming::Chunked
         } else if let Some(len) = content_length {
-            if len > MAX_HTTP_RESPONSE_BYTES {
-                return Err(HttpTransportError::ResponseTooLarge);
-            }
-            if body_bytes.len() < len {
-                return Err(HttpTransportError::MalformedResponse);
-            }
-            body_bytes[..len].to_vec()
+            BodyFraming::ContentLength(len)
         } else {
-            if body_bytes.len() > MAX_HTTP_RESPONSE_BYTES {
-                return Err(HttpTransportError::ResponseTooLarge);
-            }
-            body_bytes.to_vec()
+            BodyFraming::UntilEof
         };
 
-        Ok(HttpResponse {
-            status,
-            body: decoded,
-        })
+        Ok((status, framing))
     }
 
     fn find_crlf_crlf(buf: &[u8]) -> Option<usize> {
@@ -912,10 +1043,17 @@ pub(crate) mod http1 {
         buf.windows(2).position(|w| w == b"\r\n")
     }
 
-    fn decode_chunked_body(mut rest: &[u8]) -> Result<Vec<u8>, HttpTransportError> {
+    enum ChunkDecode {
+        Complete(Vec<u8>),
+        Incomplete,
+    }
+
+    fn try_decode_chunked_body(mut rest: &[u8]) -> Result<ChunkDecode, HttpTransportError> {
         let mut out = Vec::new();
         loop {
-            let line_end = find_crlf(rest).ok_or(HttpTransportError::MalformedResponse)?;
+            let Some(line_end) = find_crlf(rest) else {
+                return Ok(ChunkDecode::Incomplete);
+            };
             let size_line = core::str::from_utf8(&rest[..line_end])
                 .map_err(|_| HttpTransportError::MalformedResponse)?;
             let size_hex = size_line.split(';').next().unwrap_or("").trim();
@@ -926,17 +1064,16 @@ pub(crate) mod http1 {
                 .map_err(|_| HttpTransportError::MalformedResponse)?;
             rest = &rest[line_end + 2..];
             if chunk_size == 0 {
-                // Consume terminating CRLF (or trailers ending in CRLFCRLF).
                 if rest.starts_with(b"\r\n") || find_crlf_crlf(rest).is_some() {
-                    return Ok(out);
+                    return Ok(ChunkDecode::Complete(out));
                 }
-                return Err(HttpTransportError::MalformedResponse);
+                return Ok(ChunkDecode::Incomplete);
             }
             if out.len().saturating_add(chunk_size) > MAX_HTTP_RESPONSE_BYTES {
                 return Err(HttpTransportError::ResponseTooLarge);
             }
             if rest.len() < chunk_size + 2 {
-                return Err(HttpTransportError::MalformedResponse);
+                return Ok(ChunkDecode::Incomplete);
             }
             out.extend_from_slice(&rest[..chunk_size]);
             if &rest[chunk_size..chunk_size + 2] != b"\r\n" {
@@ -1080,5 +1217,11 @@ mod tests {
         let smuggled =
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n";
         assert!(http1::parse_http_response(smuggled).is_err());
+
+        // Reject stacked Transfer-Encoding (`gzip, chunked`) and signed Content-Length (`+5`).
+        let stacked_te = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n";
+        assert!(http1::parse_http_response(stacked_te).is_err());
+        let signed_cl = b"HTTP/1.1 200 OK\r\nContent-Length: +2\r\n\r\n{}";
+        assert!(http1::parse_http_response(signed_cl).is_err());
     }
 }

@@ -5,8 +5,8 @@
 //!
 //! Built against the pinned `nexus_v2` PR `#143` baseline (`K3` / `N51b` `#138`, `K7` `#126`).
 //! Measures every non-deleted Stream (`usesKernel: true` and `false`, across `active`, `draining`,
-//! `sleeping`, and `detached` states), excludes verified application-Task workload pods only for
-//! `usesKernel: true` Streams after consulting K3 `stream-tasks`, aggregates strictly integer
+//! `sleeping`, and `detached` states), excludes verified active application-Task workload pods only
+//! for `usesKernel: true` Streams after consulting K3 `stream-tasks`, aggregates strictly integer
 //! quantities mapped purely from `installation.core.usageKinds` (`W7`) with zero prices (`W21`),
 //! and replays buffered UTC-hour buckets under deterministic key `host-usage/<stream>/<YYYY-MM-DDTHH>Z`
 //! across transient outages (`§10.2`).
@@ -50,10 +50,11 @@ pub use client::{
 };
 pub use metrics::{
     AggregatedUsage, HostClusterMetricsReader, KubeHostClusterMetricsReader, MetricsSource,
-    OwnPoolNodeSample, PodMetricSample, PodTaskDisposition, PrometheusKubeMetricsSource,
-    PvcStorageSample, StreamHostMetrics, aggregate_stream_usage, classify_pod_task,
-    node_active_seconds_in_bucket, parse_k8s_storage_bytes,
-    parse_prom_cpu_seconds_to_millicore_seconds, parse_prom_memory_bytes_to_mib_seconds,
+    OwnPoolNodeSample, PodMetricSample, PodOwnership, PodTaskDisposition,
+    PrometheusKubeMetricsSource, PvcStorageSample, StreamHostMetrics, aggregate_stream_usage,
+    classify_pod_task, node_active_seconds_in_bucket, parse_k8s_storage_bytes,
+    parse_prom_cpu_seconds_to_millicore_seconds, parse_prom_memory_byte_seconds_to_mib_seconds,
+    pvc_active_seconds_in_bucket, pvc_storage_gib_hours_in_bucket,
 };
 pub use reconciler::{
     Clock, MeteringPassReport, MeteringReconciler, StreamHourRecord, StreamMeteringOutcome,
@@ -68,6 +69,12 @@ pub const MIN_METERING_POLL_SECS: u64 = 1;
 
 /// Maximum permitted metering polling interval in seconds *(Vorschlag)*.
 pub const MAX_METERING_POLL_SECS: u64 = 3_600;
+
+/// Default settle delay in seconds after a UTC hour boundary before querying Prometheus *(Vorschlag: 120s)*.
+pub const DEFAULT_METERING_SETTLE_DELAY_SECS: u64 = 120;
+
+/// Maximum permitted settle delay in seconds *(Vorschlag: 30 minutes)*.
+pub const MAX_METERING_SETTLE_DELAY_SECS: u64 = 1_800;
 
 /// Default startup backfill window in hours (`SPEC.md` §9 *(Vorschlag: 24 hours)*).
 pub const DEFAULT_BACKFILL_WINDOW_HOURS: u32 = 24;
@@ -290,6 +297,7 @@ pub struct MeteringConfig {
     metrics_query_url: String,
     usage_kinds: UsageKindsSpec,
     poll_interval: Duration,
+    settle_delay: Duration,
     backfill_window_hours: u32,
     max_pending_buckets: usize,
     http_timeout: Duration,
@@ -313,7 +321,13 @@ struct RawUsageKindsJson {
 
 impl MeteringConfig {
     /// Constructs and validates a [`MeteringConfig`] enforcing `W7` universality, distinct
-    /// declared `usageKinds` names (`SPEC.md` §9), and bounded intervals/buffers.
+    /// declared `usageKinds` names (`SPEC.md` §9), fail-fast endpoint transport checks, and
+    /// bounded intervals/buffers.
+    ///
+    /// Defaults `settle_delay` to [`DEFAULT_METERING_SETTLE_DELAY_SECS`] (120s *(Vorschlag)*);
+    /// call [`Self::with_settle_delay`] to override.
+    ///
+    /// shortcut: allow https:// in MeteringConfig once nexus_v2 K7 SPIFFE mTLS / rustls connector replaces plaintext http1 adapter
     #[allow(
         clippy::too_many_arguments,
         reason = "explicit validated installation fields mirroring SPEC.md §4.2 without hidden defaults"
@@ -345,11 +359,15 @@ impl MeteringConfig {
             reason,
         })?;
 
+        // Fail fast on unsupported schemes (such as `https://` before K7/rustls) or malformed URLs
+        // at config construction time so `serve.rs` surfaces startup errors instead of silently
+        // running without metering (`M1`).
         let kernel_url = kernel_url.into();
-        validate_http_or_https_url(&kernel_url, "kernelUrl")?;
+        let _ = client::http1::ParsedHttpEndpoint::parse_base_url(&kernel_url, "kernelUrl")?;
 
         let metrics_query_url = metrics_query_url.into();
-        validate_http_or_https_url(&metrics_query_url, "metricsQuery")?;
+        let _ =
+            client::http1::ParsedHttpEndpoint::parse_base_url(&metrics_query_url, "metricsQuery")?;
 
         validate_usage_kinds(&usage_kinds)?;
 
@@ -387,10 +405,26 @@ impl MeteringConfig {
             metrics_query_url,
             usage_kinds,
             poll_interval,
+            settle_delay: Duration::from_secs(DEFAULT_METERING_SETTLE_DELAY_SECS),
             backfill_window_hours,
             max_pending_buckets,
             http_timeout,
         })
+    }
+
+    /// Configures the post-hour settle delay (`0..=1800`s) waited before querying Prometheus for
+    /// a newly completed UTC hour (`M5`).
+    pub fn with_settle_delay(mut self, settle_delay: Duration) -> Result<Self, MeteringError> {
+        if settle_delay.subsec_nanos() != 0
+            || settle_delay.as_secs() > MAX_METERING_SETTLE_DELAY_SECS
+        {
+            return Err(MeteringError::InvalidConfig {
+                field: "settleDelay",
+                reason: "must be a whole number of seconds between 0 and 1800",
+            });
+        }
+        self.settle_delay = settle_delay;
+        Ok(self)
     }
 
     /// Loads optional metering reconciler configuration from [`ControllerConfig`] and environment
@@ -529,6 +563,16 @@ impl MeteringConfig {
             None => DEFAULT_METERING_POLL_SECS,
         };
 
+        let settle_secs = match non_empty("WORKSPACE_CONTROLLER_METERING_SETTLE_DELAY_SECS") {
+            Some(raw) => raw
+                .parse::<u64>()
+                .map_err(|_| MeteringError::InvalidConfig {
+                    field: "settleDelay",
+                    reason: "must be an integer between 0 and 1800 seconds",
+                })?,
+            None => DEFAULT_METERING_SETTLE_DELAY_SECS,
+        };
+
         let backfill_hours = match non_empty("WORKSPACE_CONTROLLER_METERING_BACKFILL_HOURS") {
             Some(raw) => raw
                 .parse::<u32>()
@@ -570,7 +614,8 @@ impl MeteringConfig {
             backfill_hours,
             max_pending,
             Duration::from_secs(timeout_secs),
-        )?;
+        )?
+        .with_settle_delay(Duration::from_secs(settle_secs))?;
         Ok(Some(cfg))
     }
 
@@ -607,6 +652,11 @@ impl MeteringConfig {
     #[must_use]
     pub const fn poll_interval(&self) -> Duration {
         self.poll_interval
+    }
+
+    #[must_use]
+    pub const fn settle_delay(&self) -> Duration {
+        self.settle_delay
     }
 
     #[must_use]
@@ -691,39 +741,6 @@ fn validate_usage_kinds(kinds: &UsageKindsSpec) -> Result<(), MeteringError> {
     Ok(())
 }
 
-fn validate_http_or_https_url(raw: &str, field: &'static str) -> Result<(), MeteringError> {
-    if raw.is_empty() || raw.len() > 2048 || raw.bytes().any(|b| b.is_ascii_control() || b == b' ')
-    {
-        return Err(MeteringError::InvalidConfig {
-            field,
-            reason: "URL must be 1..=2048 bytes free of whitespace and control characters",
-        });
-    }
-    let Some(rest) = raw
-        .strip_prefix("http://")
-        .or_else(|| raw.strip_prefix("https://"))
-    else {
-        return Err(MeteringError::InvalidConfig {
-            field,
-            reason: "URL must start with http:// or https://",
-        });
-    };
-    if rest.contains('?') || rest.contains('#') {
-        return Err(MeteringError::InvalidConfig {
-            field,
-            reason: "endpoint URL must not contain query string or fragment",
-        });
-    }
-    let authority = rest.split('/').next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') {
-        return Err(MeteringError::InvalidConfig {
-            field,
-            reason: "URL authority must be non-empty and contain no embedded credentials",
-        });
-    }
-    Ok(())
-}
-
 /// Discovered non-deleted Stream namespace targeted for hourly host metering (`D18`, `SPEC.md` §9).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamMeteringTarget {
@@ -782,9 +799,10 @@ impl MeteringStreamDiscovery for KubeMeteringStreamDiscovery {
     }
 }
 
-/// Parses a Kubernetes `Namespace` into a [`StreamMeteringTarget`] if and only if it belongs to
-/// `config.installation_name()`, is non-terminating, carries valid `stream`, `lifecycle`, `pool`,
-/// and `usesKernel` labels matching `SPEC.md` §4.4, and has exact name `stream-<name>`.
+/// Parses a Kubernetes `Namespace` into a [`StreamMeteringTarget`] if and only if it carries a
+/// matching `<labelPrefix>/installation` label for `config.installation_name()` (`W31`), is
+/// non-terminating, carries valid `stream`, `lifecycle`, `pool`, and `usesKernel` labels matching
+/// `SPEC.md` §4.4, and has exact name `stream-<name>`.
 ///
 /// Fails closed (returns `None` with a structured warning) on missing, invalid, or conflicting
 /// labels.
@@ -818,11 +836,20 @@ pub fn parse_metering_stream_namespace(
         return None;
     }
 
+    // Require explicit `<labelPrefix>/installation` matching this installation (`W31`, `M3`).
     let inst_key = config.installation_label_key();
-    if let Some(inst_val) = labels.get(&inst_key)
-        && inst_val != config.installation_name().as_str()
-    {
-        return None;
+    match labels.get(&inst_key) {
+        Some(inst_val) if inst_val == config.installation_name().as_str() => {}
+        Some(_) => return None,
+        None => {
+            tracing::warn!(
+                event = "metering_ignored_missing_installation_label",
+                namespace = ns_name,
+                stream = %stream,
+                label_key = %inst_key,
+            );
+            return None;
+        }
     }
 
     let lifecycle_key = config.lifecycle_label_key();
@@ -919,7 +946,9 @@ pub(crate) fn classify_kube_error(operation: &'static str, err: &kube::Error) ->
     match err {
         kube::Error::Api(status) => {
             let code = status.code;
-            if matches!(code, 400 | 401 | 403 | 404 | 422) {
+            // Treat 401 as transient `StoreUnavailable` (projected ServiceAccount token rotation)
+            // so a temporary auth refresh never permanently drops an hour (`M4`).
+            if matches!(code, 400 | 403 | 404 | 422) {
                 MeteringError::StoreRejected {
                     operation,
                     status_code: code,
@@ -968,7 +997,7 @@ mod tests {
     }
 
     #[test]
-    fn metering_config_env_loader_is_opt_in_and_fails_closed_on_partial_or_duplicate_kinds() {
+    fn metering_config_env_loader_is_opt_in_and_fails_fast_on_https_partial_or_duplicate_kinds() {
         let ctrl = ControllerConfig::from_yaml_and_env(
             Some("namespace: ctrl-ns\nholderIdentity: ctrl-0\ninstallationName: inst-a\n"),
             |_| None,
@@ -1010,6 +1039,25 @@ mod tests {
         assert_eq!(cfg.factory_name().as_str(), "fac-a");
         assert_eq!(cfg.usage_kinds().cpu.name, "cpu_m_s");
         assert_eq!(cfg.backfill_window_hours(), DEFAULT_BACKFILL_WINDOW_HOURS);
+        assert_eq!(
+            cfg.settle_delay(),
+            Duration::from_secs(DEFAULT_METERING_SETTLE_DELAY_SECS)
+        );
+
+        // Fail fast on https:// before leader spawn (`M1`).
+        let mut https_env = env.clone();
+        https_env.insert(
+            "WORKSPACE_CONTROLLER_KERNEL_URL".to_owned(),
+            "https://kernel.internal:8443".to_owned(),
+        );
+        assert!(matches!(
+            MeteringConfig::from_controller_config_and_env(&ctrl, |k| https_env.get(k).cloned()),
+            Err(MeteringError::UnsupportedTransport {
+                field: "kernelUrl",
+                scheme: "https",
+                ..
+            })
+        ));
 
         // Duplicate usageKind names rejected (`SPEC.md` §9).
         let mut dup_env = env.clone();
@@ -1032,7 +1080,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_metering_stream_namespace_handles_kebab_and_camel_and_rejects_conflicts() {
+    fn parse_metering_stream_namespace_requires_installation_label_and_rejects_conflicts() {
         let ctrl = ControllerConfig::from_yaml_and_env(
             Some("namespace: ctrl-ns\nholderIdentity: ctrl-0\ninstallationName: inst-a\n"),
             |_| None,
@@ -1086,6 +1134,19 @@ mod tests {
         assert_eq!(target.lifecycle, Lifecycle::Sleeping);
         assert_eq!(target.pool, PoolKind::Own);
         assert!(target.uses_kernel);
+
+        // Missing installation label fails closed (`M3`, `W31`).
+        let mut missing_inst = labels.clone();
+        missing_inst.remove("ws.example.org/installation");
+        let no_inst_ns = Namespace {
+            metadata: ObjectMeta {
+                name: Some("stream-alpha".to_owned()),
+                labels: Some(missing_inst),
+                ..ObjectMeta::default()
+            },
+            ..Namespace::default()
+        };
+        assert!(parse_metering_stream_namespace(&no_inst_ns, &cfg).is_none());
 
         // Conflicting kebab + camel usesKernel labels fail closed.
         let mut conflict = labels;

@@ -1,5 +1,5 @@
-//! Hourly UTC host-usage metering reconciler with startup backfill and outage replay
-//! (`SPEC.md` §§8.1, 8.3 `K3`, 9, 10.2; `D18`, `W12`, `W14`, `W21`).
+//! Hourly UTC host-usage metering reconciler with startup backfill, settle delay, per-dependency
+//! circuit breaking, and outage replay (`SPEC.md` §§8.1, 8.3 `K3`, 9, 10.2; `D18`, `W12`, `W14`, `W21`).
 //!
 //! Feature: WS8c
 
@@ -106,6 +106,28 @@ impl MeteringPassReport {
         }
         self.records.push(record);
     }
+
+    fn merge(&mut self, other: Self) {
+        self.accepted = self.accepted.saturating_add(other.accepted);
+        self.duplicate_idempotent = self
+            .duplicate_idempotent
+            .saturating_add(other.duplicate_idempotent);
+        self.skipped_empty = self.skipped_empty.saturating_add(other.skipped_empty);
+        self.deferred = self.deferred.saturating_add(other.deferred);
+        self.failed_permanent = self.failed_permanent.saturating_add(other.failed_permanent);
+        self.evicted_on_enqueue = self
+            .evicted_on_enqueue
+            .saturating_add(other.evicted_on_enqueue);
+        self.pending_remaining = other.pending_remaining;
+        self.records.extend(other.records);
+    }
+}
+
+/// Per-pass circuit-breaker flags preventing repeated 10s timeouts against an unavailable backend.
+#[derive(Debug, Default)]
+struct PassCircuitState {
+    metrics_unavailable: bool,
+    kernel_unavailable: bool,
 }
 
 /// Hourly host-usage metering reconciler (`SPEC.md` §§8.1, 8.3 `K3`, 9, 10.2; `D18`, `W14`).
@@ -117,6 +139,7 @@ pub struct MeteringReconciler<D, M, K, C> {
     clock: C,
     pending: PendingBucketBuffer,
     last_enqueued_hour: Option<UtcHourBucket>,
+    startup_backfill_completed: bool,
 }
 
 impl<D, M, K, C> MeteringReconciler<D, M, K, C>
@@ -143,6 +166,7 @@ where
             clock,
             pending,
             last_enqueued_hour: None,
+            startup_backfill_completed: false,
         })
     }
 
@@ -158,33 +182,58 @@ where
         self.pending.len()
     }
 
+    /// Whether the initial bounded startup backfill has completed Stream discovery at least once.
+    #[must_use]
+    pub const fn startup_backfill_completed(&self) -> bool {
+        self.startup_backfill_completed
+    }
+
     /// Runs the bounded startup backfill window (`SPEC.md` §9 *(Vorschlag: 24h)*) across every
-    /// non-deleted Stream (`usesKernel: true` and `false`, `D18`) and flushes all pending entries.
+    /// non-deleted Stream (`usesKernel: true` and `false`, `D18`), flushing **hour-by-hour**
+    /// (oldest to newest) so healthy installations with many Streams (`streams * window > buffer`)
+    /// never evict backfill hours.
+    ///
+    /// shortcut: query K3 latest booked hour watermark per Stream before backfill once nexus_v2 #138 adds a read watermark; until then first write wins and deleted-node historical state relies on Prometheus/host retention
     pub async fn reconcile_startup_backfill(
         &mut self,
     ) -> Result<MeteringPassReport, MeteringError> {
         let now = self.clock.now_unix_secs();
-        let buckets = UtcHourBucket::backfill_buckets(now, self.config.backfill_window_hours())?;
+        let settle_secs = self.config.settle_delay().as_secs();
+        let buckets = UtcHourBucket::backfill_buckets_with_settle(
+            now,
+            settle_secs,
+            self.config.backfill_window_hours(),
+        )?;
         if buckets.is_empty() {
-            if let Ok(latest) = UtcHourBucket::completed_hour_at(now) {
+            if let Ok(latest) = UtcHourBucket::completed_hour_at_with_settle(now, settle_secs) {
                 self.last_enqueued_hour = Some(latest);
             }
+            self.startup_backfill_completed = true;
             return Ok(self.flush_pending().await);
         }
 
+        // If discovery fails transiently here, `startup_backfill_completed` stays `false` so the
+        // next poll tick retries the full backfill window rather than silently dropping 23 hours.
         let streams = self.discovery.list_streams().await?;
-        let mut evicted_on_enqueue = 0usize;
+
+        let mut total = MeteringPassReport::default();
+        let mut circuit = PassCircuitState::default();
+
+        // Enqueue and flush one UTC hour bucket at a time so healthy starts with >42 Streams do
+        // not exceed `max_pending_buckets` before flushing (`H3`).
         for &bucket in &buckets {
-            evicted_on_enqueue = evicted_on_enqueue
-                .saturating_add(self.enqueue_streams_for_bucket(bucket, &streams));
+            let evicted = self.enqueue_streams_for_bucket(bucket, &streams);
+            total.evicted_on_enqueue = total.evicted_on_enqueue.saturating_add(evicted);
+            let step = self.flush_pending_with_circuit(&mut circuit).await;
+            total.merge(step);
         }
+
         if let Some(&latest) = buckets.last() {
             self.last_enqueued_hour = Some(latest);
         }
-
-        let mut report = self.flush_pending().await;
-        report.evicted_on_enqueue = evicted_on_enqueue;
-        Ok(report)
+        self.startup_backfill_completed = true;
+        total.pending_remaining = self.pending.len();
+        Ok(total)
     }
 
     /// Meters a specific completed UTC hour across all discovered non-deleted Streams and flushes
@@ -201,31 +250,51 @@ where
     }
 
     /// Advances the reconciler by one poll tick:
-    /// - Enqueues every newly completed UTC hour since the previous tick (bounded by
-    ///   `backfill_window_hours`), discovering all non-deleted Streams only when new hours crossed.
+    /// - Enqueues every newly settled completed UTC hour since the previous tick (bounded by
+    ///   `backfill_window_hours`), flushing hour-by-hour and discovering non-deleted Streams only
+    ///   when new settled hours have crossed.
     /// - Replays all buffered pending buckets (including outage backlog) in deterministic
-    ///   `(bucket, stream)` order.
+    ///   `(bucket, stream)` order with per-dependency circuit breaking.
     pub async fn reconcile_tick(&mut self) -> Result<MeteringPassReport, MeteringError> {
-        let completed = UtcHourBucket::completed_hour_at(self.clock.now_unix_secs())?;
+        let completed = UtcHourBucket::completed_hour_at_with_settle(
+            self.clock.now_unix_secs(),
+            self.config.settle_delay().as_secs(),
+        )?;
         let due_buckets = self.newly_completed_buckets(completed)?;
 
-        let mut evicted_on_enqueue = 0usize;
+        let mut total = MeteringPassReport::default();
+        let mut circuit = PassCircuitState::default();
+
         if !due_buckets.is_empty() {
             let streams = self.discovery.list_streams().await?;
             for &bucket in &due_buckets {
-                evicted_on_enqueue = evicted_on_enqueue
-                    .saturating_add(self.enqueue_streams_for_bucket(bucket, &streams));
+                let evicted = self.enqueue_streams_for_bucket(bucket, &streams);
+                total.evicted_on_enqueue = total.evicted_on_enqueue.saturating_add(evicted);
+                let step = self.flush_pending_with_circuit(&mut circuit).await;
+                total.merge(step);
             }
             self.last_enqueued_hour = Some(completed);
+            total.pending_remaining = self.pending.len();
+            return Ok(total);
         }
 
-        let mut report = self.flush_pending().await;
-        report.evicted_on_enqueue = evicted_on_enqueue;
-        Ok(report)
+        let step = self.flush_pending_with_circuit(&mut circuit).await;
+        total.merge(step);
+        total.pending_remaining = self.pending.len();
+        Ok(total)
     }
 
-    /// Flushes all buffered `(bucket, stream)` entries in deterministic `(bucket, stream)` order.
+    /// Flushes all buffered `(bucket, stream)` entries in deterministic `(bucket, stream)` order
+    /// with per-dependency circuit breaking (`M6`).
     pub async fn flush_pending(&mut self) -> MeteringPassReport {
+        let mut circuit = PassCircuitState::default();
+        self.flush_pending_with_circuit(&mut circuit).await
+    }
+
+    async fn flush_pending_with_circuit(
+        &mut self,
+        circuit: &mut PassCircuitState,
+    ) -> MeteringPassReport {
         let mut report = MeteringPassReport::default();
         let keys = self.pending.keys_in_order();
 
@@ -233,7 +302,9 @@ where
             let Some(entry) = self.pending.get(&key).cloned() else {
                 continue;
             };
-            let outcome = self.process_pending_entry(&key, entry.payload).await;
+            let outcome = self
+                .process_pending_entry(&key, entry.payload, circuit)
+                .await;
             report.push(StreamHourRecord {
                 stream: key.stream,
                 bucket: key.bucket,
@@ -256,11 +327,13 @@ where
             installation = %self.config.installation_name(),
             factory = %self.config.factory_name(),
             poll_secs = poll_interval.as_secs(),
+            settle_delay_secs = self.config.settle_delay().as_secs(),
             backfill_window_hours = self.config.backfill_window_hours(),
             max_pending_buckets = self.config.max_pending_buckets(),
         );
 
-        // Initial startup backfill (cancellable on shutdown/leadership loss).
+        // Initial startup backfill (cancellable on shutdown/leadership loss; retried on future
+        // ticks if discovery fails transiently so the backfill window is never lost, `M2`).
         if !*shutdown_rx.borrow() {
             let backfill_res = tokio::select! {
                 biased;
@@ -307,15 +380,30 @@ where
                 break;
             }
 
-            let tick_res = tokio::select! {
-                biased;
-                changed = shutdown_rx.changed() => {
-                    if changed.is_err() || *shutdown_rx.borrow() {
-                        break;
+            // If startup backfill has not yet succeeded, retry the full backfill window rather
+            // than silently collapsing to a single hour (`M2`).
+            let tick_res = if !self.startup_backfill_completed {
+                tokio::select! {
+                    biased;
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                        continue;
                     }
-                    continue;
+                    res = self.reconcile_startup_backfill() => res,
                 }
-                res = self.reconcile_tick() => res,
+            } else {
+                tokio::select! {
+                    biased;
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                    res = self.reconcile_tick() => res,
+                }
             };
 
             if let Err(err) = tick_res {
@@ -326,9 +414,17 @@ where
                     error_class = err.class().as_str(),
                     detail = %err,
                 );
-                // Even if Stream namespace discovery failed transiently, still try flushing
-                // already-buffered outage items so kernel recovery converges promptly.
-                let _ = self.flush_pending().await;
+                // Cancellable flush on discovery error so already-buffered outage items keep
+                // replaying while still honouring prompt SIGTERM / step-down drain (`M6`).
+                tokio::select! {
+                    biased;
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = self.flush_pending() => {}
+                }
             }
         }
 
@@ -362,6 +458,18 @@ where
                 Ok(earlier) => cursor = earlier,
                 Err(_) => break,
             }
+        }
+        if cursor > prev {
+            let skipped_hours = (cursor.start_unix_secs() - prev.start_unix_secs())
+                / crate::metering::buffer::SECONDS_PER_HOUR;
+            tracing::warn!(
+                event = "metering_catchup_window_truncated",
+                task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                previous_hour_utc = %prev.format_utc_hour(),
+                latest_hour_utc = %completed.format_utc_hour(),
+                max_catchup_hours = max_catchup,
+                skipped_hours,
+            );
         }
         collected.reverse();
         Ok(collected)
@@ -401,6 +509,7 @@ where
         &mut self,
         key: &PendingBucketKey,
         initial_payload: PendingPayload,
+        circuit: &mut PassCircuitState,
     ) -> StreamMeteringOutcome {
         let standing_task = key.stream.standing_task();
         let hour_utc = key.bucket.format_utc_hour();
@@ -424,6 +533,18 @@ where
 
         // Stage 1: collect raw telemetry & Kubernetes PVC/Node metrics if not yet captured.
         if let PendingPayload::AwaitingMetrics { target } = stage {
+            if circuit.metrics_unavailable {
+                self.pending.record_deferred_attempt(key, None);
+                span.set_attribute(KeyValue::new("workspace.outcome", "deferred"));
+                span.set_attribute(KeyValue::new(
+                    "workspace.error_code",
+                    "metering-metrics-circuit-open",
+                ));
+                span.end();
+                return StreamMeteringOutcome::Deferred {
+                    error_code: "metering-metrics-circuit-open",
+                };
+            }
             match self
                 .metrics
                 .collect_stream_metrics(&target, key.bucket)
@@ -474,6 +595,9 @@ where
                     }
                 }
                 Err(err) => {
+                    if err.class() == ErrorClass::Unavailable {
+                        circuit.metrics_unavailable = true;
+                    }
                     return self.handle_stage_error(
                         key,
                         None,
@@ -489,12 +613,33 @@ where
             }
         }
 
-        // Stage 2: for `usesKernel: true` Streams, query K3 `stream-tasks` to verify valid
-        // application Task IDs before filtering workload pods (`W12`, `W14`).
+        // Stage 2: for `usesKernel: true` Streams, query K3 `stream-tasks` scoped to
+        // `(factory, stream, bucket)` to verify active application Task IDs (`W12`, `W14`).
         if let PendingPayload::AwaitingStreamTasks { target, metrics } = stage {
+            if circuit.kernel_unavailable {
+                // Persist the newly captured metrics snapshot into the buffer without hammering
+                // the already-unavailable kernel again in this pass (`M6`).
+                self.pending.record_deferred_attempt(
+                    key,
+                    Some(PendingPayload::AwaitingStreamTasks { target, metrics }),
+                );
+                span.set_attribute(KeyValue::new("workspace.outcome", "deferred"));
+                span.set_attribute(KeyValue::new(
+                    "workspace.error_code",
+                    "metering-kernel-circuit-open",
+                ));
+                span.end();
+                return StreamMeteringOutcome::Deferred {
+                    error_code: "metering-kernel-circuit-open",
+                };
+            }
             match self
                 .kernel
-                .stream_tasks(self.config.factory_name().as_str(), &target.stream)
+                .stream_tasks(
+                    self.config.factory_name().as_str(),
+                    &target.stream,
+                    key.bucket,
+                )
                 .await
             {
                 Ok(valid_tasks) => {
@@ -540,6 +685,9 @@ where
                     }
                 }
                 Err(err) => {
+                    if err.class() == ErrorClass::Unavailable {
+                        circuit.kernel_unavailable = true;
+                    }
                     // Preserve captured hour metrics while kernel is unavailable!
                     return self.handle_stage_error(
                         key,
@@ -572,6 +720,21 @@ where
                 );
             }
 
+            if circuit.kernel_unavailable {
+                // Persist finalized `Ready(request)` in buffer without another kernel timeout (`M6`).
+                self.pending
+                    .record_deferred_attempt(key, Some(PendingPayload::Ready(request)));
+                span.set_attribute(KeyValue::new("workspace.outcome", "deferred"));
+                span.set_attribute(KeyValue::new(
+                    "workspace.error_code",
+                    "metering-kernel-circuit-open",
+                ));
+                span.end();
+                return StreamMeteringOutcome::Deferred {
+                    error_code: "metering-kernel-circuit-open",
+                };
+            }
+
             let entry_count = request.entries.len();
             match self.kernel.usage_append(&request).await {
                 Ok(append_outcome) => {
@@ -600,17 +763,22 @@ where
                     );
                     outcome
                 }
-                Err(err) => self.handle_stage_error(
-                    key,
-                    Some(PendingPayload::Ready(request)),
-                    &err,
-                    &standing_task,
-                    &hour_utc,
-                    &idempotency_key,
-                    &trace_id,
-                    &span_id,
-                    &mut span,
-                ),
+                Err(err) => {
+                    if err.class() == ErrorClass::Unavailable {
+                        circuit.kernel_unavailable = true;
+                    }
+                    self.handle_stage_error(
+                        key,
+                        Some(PendingPayload::Ready(request)),
+                        &err,
+                        &standing_task,
+                        &hour_utc,
+                        &idempotency_key,
+                        &trace_id,
+                        &span_id,
+                        &mut span,
+                    )
+                }
             }
         } else {
             // Unreachable by construction; treat as permanent failure without panicking.

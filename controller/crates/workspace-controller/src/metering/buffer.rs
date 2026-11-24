@@ -207,16 +207,46 @@ impl UtcHourBucket {
         current.prev_hour()
     }
 
+    /// Returns the most recently **settled** completed UTC hour as of `now_unix_secs`, waiting
+    /// `settle_delay_secs` past the hour boundary so telemetry scrape / remote-write ingestion has
+    /// finalized before freezing the idempotent hour record (`SPEC.md` §9).
+    pub fn completed_hour_at_with_settle(
+        now_unix_secs: i64,
+        settle_delay_secs: u64,
+    ) -> Result<Self, MeteringError> {
+        let delay =
+            i64::try_from(settle_delay_secs).map_err(|_| MeteringError::InvalidUtcHour {
+                reason: "settle delay overflow",
+            })?;
+        let effective_now =
+            now_unix_secs
+                .checked_sub(delay)
+                .ok_or(MeteringError::InvalidUtcHour {
+                    reason: "timestamp minus settle delay precedes Unix epoch",
+                })?;
+        Self::completed_hour_at(effective_now)
+    }
+
     /// Returns up to `window_hours` completed UTC hours ending at `completed_hour_at(now_unix_secs)`,
     /// ordered strictly oldest-to-newest (`SPEC.md` §9 startup backfill).
     pub fn backfill_buckets(
         now_unix_secs: i64,
         window_hours: u32,
     ) -> Result<Vec<Self>, MeteringError> {
+        Self::backfill_buckets_with_settle(now_unix_secs, 0, window_hours)
+    }
+
+    /// Returns up to `window_hours` settled completed UTC hours ending at
+    /// `completed_hour_at_with_settle(now_unix_secs, settle_delay_secs)`, ordered oldest-to-newest.
+    pub fn backfill_buckets_with_settle(
+        now_unix_secs: i64,
+        settle_delay_secs: u64,
+        window_hours: u32,
+    ) -> Result<Vec<Self>, MeteringError> {
         if window_hours == 0 {
             return Ok(Vec::new());
         }
-        let latest = Self::completed_hour_at(now_unix_secs)?;
+        let latest = Self::completed_hour_at_with_settle(now_unix_secs, settle_delay_secs)?;
         let count = usize::try_from(window_hours).unwrap_or(usize::MAX);
         let mut buckets = Vec::with_capacity(count.min(256));
         let mut cursor = latest;
