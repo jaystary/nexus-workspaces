@@ -177,12 +177,15 @@ WS8B_ROWS = (
 )
 
 
-def prove_ws8b(stack: Stack) -> list[CheckRecord]:
-    """#20: a run with an open consent Hold in the vCluster Stream, quiesce through the controller's
-    reconciler, resume, and the same Hold answered by a reviewer."""
-    kernel, pki, h = stack.kernel, stack.pki, stack.host
-    assert kernel is not None and stack.vc is not None
-    checks: list[CheckRecord] = []
+def prove_ws8b(stack: Stack, checks: list[CheckRecord]) -> None:
+    """#20 (W34): a run with an open consent Hold; the merge to `draining` and the controller's reconciler
+    quiesce the Stream, `begin` is refused; the Gate refuses `draining -> sleeping` while the Hold is open;
+    resume keeps the same Hold, which a reviewer answers; drained again, the Gate admits `sleeping`; the
+    merge back to `active` resumes the Stream and `begin` runs again. The lifecycle reconciler is off in
+    the probe: it sets the namespace label that reconciler would write."""
+    kernel, pki, h, forge = stack.kernel, stack.pki, stack.host, stack.forge
+    assert kernel is not None and stack.vc is not None and forge is not None
+    author, reviewer_user = stack.users[0], stack.users[1]
     ctrl = pki.controller_svid_id
     rows = {(c["call"], c["subject"]) for c in stack.node_input.get("calls", [])}
     named = [f"{call}:{subject}" for call, subject in WS8B_ROWS if (call, ctrl if subject == "controller" else subject) in rows]
@@ -196,6 +199,10 @@ def prove_ws8b(stack: Stack) -> list[CheckRecord]:
     )
     starter = pki.sign_oidc_jwt(sub=STARTER_SUBJECT, roles=[CONSENT_ROLE], human=True)
     reviewer = pki.sign_oidc_jwt(sub=REVIEWER_SUBJECT, roles=[CONSENT_ROLE], human=True)
+    lifecycle = f"{h.label_prefix}/lifecycle"
+
+    def label(value: str) -> None:
+        kubectl("label", "namespace", h.stream_namespace, f"{lifecycle}={value}", "--overwrite")
 
     def stream_open() -> dict[str, Any]:
         so = kernel.request("POST", "/v1/stream-open", body={"factory": h.factory, "stream": h.stream},
@@ -206,19 +213,35 @@ def prove_ws8b(stack: Stack) -> list[CheckRecord]:
         hr = kernel.request("POST", "/v1/holds", body={"factory": h.factory}, bearer_token=reviewer)
         return next((x for x in (hr.body_json or {}).get("holds") or [] if x.get("run") == chain), None) if hr.status == 200 else None
 
-    begin = kernel.request(
-        "POST",
-        "/v1/begin",
-        body={"factory": h.factory, "stream": h.stream, "run": "r-live-hold", "capability_version": capability_version_digest(), "input": {"case": "live-hold"}},
-        bearer_token=starter,
-    )
-    chain = str((begin.body_json or {}).get("chain", ""))
+    def begin(run: str) -> Any:
+        return kernel.request(
+            "POST",
+            "/v1/begin",
+            body={"factory": h.factory, "stream": h.stream, "run": run, "capability_version": capability_version_digest(), "input": {"case": run}},
+            bearer_token=starter,
+        )
+
+    def merged(head: str, number: int) -> tuple[dict[str, Any] | None, int, str]:
+        gate = _settled_gate(stack, head, "success")
+        status, msg = forge.merge(number, user=author)
+        return gate, status, msg
+
+    started = begin("r-live-hold")
+    chain = str((started.body_json or {}).get("chain", ""))
     held = _wait(lambda: chain and open_hold(chain), 20.0)
     held_id = str((held or {}).get("hold", ""))
-    checks.append(CheckRecord("ws8b_run_with_open_consent_hold", begin.status == 200 and bool(held_id), f"begin={begin.status} chain={chain} hold={held_id}"))
+    checks.append(CheckRecord("ws8b_run_with_open_consent_hold", started.status == 200 and bool(held_id), f"begin={started.status} chain={chain} hold={held_id}"))
 
-    lifecycle = f"{h.label_prefix}/lifecycle"
-    kubectl("label", "namespace", h.stream_namespace, f"{lifecycle}=draining", "--overwrite")
+    d_head, d_pr, d_review = _lifecycle_pr(stack, "drain", "draining")
+    d_gate, d_merge, d_msg = merged(d_head, d_pr)
+    checks.append(
+        CheckRecord(
+            "ws8b_pr_to_draining_passes_gate_and_merges",
+            d_review == 200 and d_gate is not None and d_merge == 200,
+            f"pr={d_pr} review={d_review} gate={(d_gate or {}).get('status')} merge={d_merge} {d_msg[:80]}",
+        )
+    )
+    label("draining")
     quiesced = _wait(lambda: (d := stream_open()).get("quiesced") is True and held_id in {x.get("hold") for x in d.get("holds") or []} and d, 90.0)
     checks.append(
         CheckRecord(
@@ -227,14 +250,41 @@ def prove_ws8b(stack: Stack) -> list[CheckRecord]:
             f"{lifecycle}=draining on {h.stream_namespace}; stream-open={json.dumps(quiesced or stream_open())[:240]}",
         )
     )
-    kubectl("label", "namespace", h.stream_namespace, f"{lifecycle}=active", "--overwrite")
+    blocked = begin("r-live-blocked")
+    checks.append(
+        CheckRecord(
+            "ws8b_begin_refused_while_quiesced",
+            blocked.status == 403 and (blocked.body_json or {}).get("refused") == "begin-stream-quiesced",
+            f"begin={blocked.status} {blocked.body_text[:160]}",
+        )
+    )
+    s_head, s_pr, s_review = _lifecycle_pr(stack, "sleep", "sleeping")
+    s_refused = forge.wait_for_status(s_head, "workspace/gate", ("failure", "error"), timeout_seconds=120.0)
+    during = stream_open()
+    s_blocked, s_msg = forge.merge(s_pr, user=author)
+    checks.append(
+        CheckRecord(
+            "ws8b_gate_refuses_sleep_while_hold_open",
+            s_review == 200
+            and s_refused is not None
+            and "quiesce" in str(s_refused.get("description"))
+            and during.get("quiesced") is True
+            and held_id in {x.get("hold") for x in during.get("holds") or []}
+            and s_blocked == 405,
+            f"pr={s_pr} gate={(s_refused or {}).get('status')}: {str((s_refused or {}).get('description'))[:120]} "
+            f"quiesced={during.get('quiesced')} holds={len(during.get('holds') or [])} merge={s_blocked}",
+        )
+    )
+
+    label("active")
     resumed = _wait(lambda: stream_open().get("quiesced") is False, 90.0)
     after = open_hold(chain) if chain else None
+    same_revision = after is not None and after.get("revision") is not None and after.get("revision") == (held or {}).get("revision")
     checks.append(
         CheckRecord(
             "ws8b_controller_reconciler_resumes_and_hold_stays",
-            bool(quiesced) and bool(resumed) and after is not None and str(after.get("hold")) == held_id,
-            f"resumed={bool(resumed)} hold_after={(after or {}).get('hold')} revision_unchanged={(after or {}).get('revision') == (held or {}).get('revision')}",
+            bool(quiesced) and bool(resumed) and after is not None and str(after.get("hold")) == held_id and same_revision,
+            f"resumed={bool(resumed)} hold_after={(after or {}).get('hold')} revision_unchanged={same_revision}",
         )
     )
     answer = 0
@@ -248,7 +298,33 @@ def prove_ws8b(stack: Stack) -> list[CheckRecord]:
         ).status
     ended = _wait(lambda: (d := stream_open()) and chain not in (d.get("runs") or []) and held_id not in {x.get("hold") for x in d.get("holds") or []}, 30.0)
     checks.append(CheckRecord("ws8b_same_hold_answered_by_reviewer_and_run_ends", answer == 200 and bool(ended), f"answer={answer} run_ended={bool(ended)}"))
-    return checks
+
+    label("draining")
+    drained = _wait(lambda: (d := stream_open()).get("quiesced") is True and not d.get("runs") and not d.get("holds") and not d.get("timers") and d, 90.0)
+    # A second approval is the event that runs the Gate again on the unchanged head.
+    again, _ = forge.api("POST", f"/repos/{stack.repo_slug}/pulls/{s_pr}/reviews", {"event": "APPROVED", "body": "live, Hold answered"}, user=reviewer_user)
+    s_gate, s_merge, s_msg = merged(s_head, s_pr)
+    checks.append(
+        CheckRecord(
+            "ws8b_gate_admits_sleep_after_hold_answered",
+            drained is not None and again == 200 and s_gate is not None and s_merge == 200,
+            f"drained={json.dumps(drained or stream_open())[:160]} review={again} gate={(s_gate or {}).get('status')} merge={s_merge} {s_msg[:80]}",
+        )
+    )
+    label("sleeping")
+
+    w_head, w_pr, w_review = _lifecycle_pr(stack, "wake", "active")
+    w_gate, w_merge, w_msg = merged(w_head, w_pr)
+    label("active")
+    woke = _wait(lambda: stream_open().get("quiesced") is False, 90.0)
+    again_begin = begin("r-live-again")
+    checks.append(
+        CheckRecord(
+            "ws8b_pr_to_active_merges_resumes_and_begin_runs",
+            w_review == 200 and w_gate is not None and w_merge == 200 and bool(woke) and again_begin.status == 200,
+            f"pr={w_pr} gate={(w_gate or {}).get('status')} merge={w_merge} {w_msg[:60]} resumed={bool(woke)} begin={again_begin.status}",
+        )
+    )
 
 
 def _prom(port: int, query: str, at: int) -> list[dict[str, Any]]:
