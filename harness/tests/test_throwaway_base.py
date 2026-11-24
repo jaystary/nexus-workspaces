@@ -436,6 +436,216 @@ class ThrowawayBaseCompositionTest(unittest.TestCase):
         self.assertEqual(pod_spec.get("serviceAccountName"), "keycloak")
         self.assertIs(pod_spec.get("automountServiceAccountToken"), True)
 
+    def test_argocd_respects_rbac_and_grants_minimal_cluster_cache_reads(self) -> None:
+        argo_cms = [
+            d
+            for d in self.docs
+            if d.get("kind") == "ConfigMap"
+            and (d.get("metadata") or {}).get("name") == "argocd-cm"
+        ]
+        self.assertEqual(len(argo_cms), 1, "expected exactly one ConfigMap/argocd-cm")
+        cm_meta = argo_cms[0].get("metadata") or {}
+        self.assertEqual(cm_meta.get("namespace"), "argocd-sys")
+        self.assertEqual((cm_meta.get("labels") or {}).get("app.kubernetes.io/part-of"), "argocd")
+        cm_data = argo_cms[0].get("data") or {}
+        self.assertEqual(
+            cm_data.get("resource.respectRBAC"),
+            "normal",
+            "ConfigMap/argocd-cm must set resource.respectRBAC='normal' so least-privilege RBAC does not stall cluster cache sync",
+        )
+
+        argo_crs = [
+            d
+            for d in self.docs
+            if d.get("kind") == "ClusterRole"
+            and (d.get("metadata") or {}).get("name") == "throwaway-argocd-application-controller"
+        ]
+        self.assertEqual(
+            len(argo_crs),
+            1,
+            "expected exactly one ClusterRole/throwaway-argocd-application-controller",
+        )
+        rules = argo_crs[0].get("rules") or []
+        self.assertGreater(len(rules), 0)
+
+        verbs_by_resource: dict[tuple[str, str], set[str]] = {}
+        for rule in rules:
+            api_groups = rule.get("apiGroups") or []
+            resources = rule.get("resources") or []
+            verbs = set(rule.get("verbs") or [])
+            for grp in api_groups:
+                self.assertNotIn(
+                    "*",
+                    grp,
+                    f"Argo CD ClusterRole must not grant wildcard apiGroup {grp!r}: {rule}",
+                )
+            for res in resources:
+                self.assertNotIn(
+                    "*",
+                    res,
+                    f"Argo CD ClusterRole must not grant wildcard resource {res!r}: {rule}",
+                )
+            self.assertFalse(
+                rule.get("resourceNames"),
+                f"Argo CD ClusterRole must not restrict cluster-wide rules with resourceNames: {rule}",
+            )
+            self.assertFalse(
+                rule.get("nonResourceURLs"),
+                f"Argo CD ClusterRole must not grant nonResourceURLs: {rule}",
+            )
+            for grp in api_groups:
+                for res in resources:
+                    verbs_by_resource.setdefault((grp, res), set()).update(verbs)
+
+        # Verify exclusive RBAC binding wiring for ServiceAccount/argocd-application-controller.
+        argo_crbs = [
+            d
+            for d in self.docs
+            if d.get("kind") == "ClusterRoleBinding"
+            and (d.get("metadata") or {}).get("name") == "throwaway-argocd-application-controller"
+        ]
+        self.assertEqual(
+            len(argo_crbs),
+            1,
+            "expected exactly one ClusterRoleBinding/throwaway-argocd-application-controller",
+        )
+        self.assertEqual(
+            argo_crbs[0].get("roleRef"),
+            {
+                "apiGroup": "rbac.authorization.k8s.io",
+                "kind": "ClusterRole",
+                "name": "throwaway-argocd-application-controller",
+            },
+        )
+        self.assertEqual(
+            argo_crbs[0].get("subjects"),
+            [
+                {
+                    "kind": "ServiceAccount",
+                    "name": "argocd-application-controller",
+                    "namespace": "argocd-sys",
+                }
+            ],
+        )
+
+        extra_bindings: list[str] = []
+        for doc in self.docs:
+            kind = doc.get("kind")
+            if kind not in {"RoleBinding", "ClusterRoleBinding"}:
+                continue
+            meta = doc.get("metadata") or {}
+            name = meta.get("name", "<unknown>")
+            if kind == "ClusterRoleBinding" and name == "throwaway-argocd-application-controller":
+                continue
+            binding_ns = meta.get("namespace")
+            binding_ref = f"{kind}/{name}"
+            for subj in doc.get("subjects") or []:
+                subj_kind = subj.get("kind")
+                subj_name = subj.get("name")
+                subj_ns = subj.get("namespace") or binding_ns
+                if (
+                    subj_kind == "ServiceAccount"
+                    and subj_name == "argocd-application-controller"
+                    and subj_ns in {None, "argocd-sys"}
+                ):
+                    extra_bindings.append(binding_ref)
+                elif (
+                    subj_kind == "User"
+                    and subj_name
+                    == "system:serviceaccount:argocd-sys:argocd-application-controller"
+                ):
+                    extra_bindings.append(binding_ref)
+                elif subj_kind == "Group" and subj_name in {
+                    "system:serviceaccounts:argocd-sys",
+                    "system:serviceaccounts",
+                    "system:authenticated",
+                }:
+                    extra_bindings.append(binding_ref)
+        self.assertEqual(
+            extra_bindings,
+            [],
+            f"unexpected secondary RBAC bindings for argocd-application-controller: {extra_bindings}",
+        )
+
+        # Verify workload wiring and config-checksum rollout annotations on controller & server.
+        argo_ctrl = next(
+            d
+            for d in self.docs
+            if d.get("kind") == "StatefulSet"
+            and (d.get("metadata") or {}).get("name") == "argocd-application-controller"
+        )
+        self.assertEqual((argo_ctrl.get("metadata") or {}).get("namespace"), "argocd-sys")
+        self.assertEqual(
+            _extract_pod_spec(argo_ctrl).get("serviceAccountName"),
+            "argocd-application-controller",
+        )
+        ctrl_annotations = (
+            ((argo_ctrl.get("spec") or {}).get("template") or {}).get("metadata") or {}
+        ).get("annotations") or {}
+        ctrl_checksum = ctrl_annotations.get("checksum/config", "")
+        self.assertRegex(
+            ctrl_checksum,
+            r"^[0-9a-f]{64}$",
+            "StatefulSet/argocd-application-controller must annotate a sha256 checksum/config for helm upgrade rollouts",
+        )
+
+        argo_srv = next(
+            d
+            for d in self.docs
+            if d.get("kind") == "Deployment"
+            and (d.get("metadata") or {}).get("name") == "argocd-server"
+        )
+        srv_annotations = (
+            ((argo_srv.get("spec") or {}).get("template") or {}).get("metadata") or {}
+        ).get("annotations") or {}
+        self.assertEqual(
+            srv_annotations.get("checksum/config"),
+            ctrl_checksum,
+            "Deployment/argocd-server checksum/config must match StatefulSet/argocd-application-controller",
+        )
+
+        # Discovery, resource-tree, and health-check reads must be strictly read-only.
+        expected_readonly = (
+            ("", "endpoints"),
+            ("", "nodes"),
+            ("", "persistentvolumes"),
+            ("apps", "controllerrevisions"),
+            ("discovery.k8s.io", "endpointslices"),
+            ("events.k8s.io", "events"),
+            ("storage.k8s.io", "storageclasses"),
+            ("snapshot.storage.k8s.io", "volumesnapshotclasses"),
+            ("snapshot.storage.k8s.io", "volumesnapshotcontents"),
+            ("apiextensions.k8s.io", "customresourcedefinitions"),
+            ("gateway.networking.k8s.io", "gatewayclasses"),
+            ("node.k8s.io", "runtimeclasses"),
+        )
+        for key in expected_readonly:
+            self.assertIn(key, verbs_by_resource, f"Argo CD ClusterRole missing discovery read {key}")
+            self.assertEqual(
+                verbs_by_resource[key],
+                {"get", "list", "watch"},
+                f"Argo CD ClusterRole discovery resource {key} must be strictly read-only, got {sorted(verbs_by_resource[key])}",
+            )
+
+        # Workspace, snapshot, CNI, and gateway sync resources must remain writable.
+        expected_managed = (
+            ("batch", "jobs"),
+            ("batch", "cronjobs"),
+            ("cilium.io", "ciliumnetworkpolicies"),
+            ("gateway.networking.k8s.io", "tlsroutes"),
+            ("gateway.networking.k8s.io", "gateways"),
+            ("gateway.networking.k8s.io", "httproutes"),
+            ("agentgateway.dev", "agentgatewaypolicies"),
+            ("snapshot.storage.k8s.io", "volumesnapshots"),
+        )
+        for key in expected_managed:
+            self.assertIn(key, verbs_by_resource, f"Argo CD ClusterRole missing managed resource {key}")
+            self.assertEqual(
+                verbs_by_resource[key],
+                {"*"},
+                f"Argo CD ClusterRole managed resource {key} must grant write sync verbs, got {sorted(verbs_by_resource[key])}",
+            )
+
     def test_makefile_declares_throwaway_base_targets(self) -> None:
         text = MAKEFILE.read_text(encoding="utf-8")
         self.assertIn("throwaway-base-up:", text)

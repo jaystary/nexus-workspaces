@@ -5,6 +5,19 @@
 {{- $valkeyImg := include "throwaway.pinnedImage" (dict "name" "valkey" "ref" .Values.images.valkey) -}}
 {{- $redisAddr := printf "argocd-redis.%s.svc.cluster.local:6379" $ns -}}
 {{- $repoAddr := printf "argocd-repo-server.%s.svc.cluster.local:8081" $ns -}}
+{{- $argocdCmData := dict
+  "resource.respectRBAC" "normal"
+  "statusbadge.enabled" "false"
+  "users.anonymous.enabled" "false"
+-}}
+{{- $argocdCmdParamsData := dict
+  "server.insecure" "true"
+  "controller.status.processors" "5"
+  "controller.operation.processors" "3"
+  "controller.repo.server.timeout.seconds" "60"
+  "reposerver.parallelism.limit" "2"
+-}}
+{{- $argocdConfigChecksum := printf "%s\n---\n%s" (toYaml $argocdCmData) (toYaml $argocdCmdParamsData) | sha256sum -}}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -92,7 +105,13 @@ rules:
     resources: ["clusterspiffeids"]
     verbs: ["*"]
   - apiGroups: ["gateway.networking.k8s.io"]
-    resources: ["tlsroutes", "gateways"]
+    resources: ["tlsroutes", "gateways", "httproutes"]
+    verbs: ["*"]
+  - apiGroups: ["agentgateway.dev"]
+    resources: ["agentgatewaypolicies"]
+    verbs: ["*"]
+  - apiGroups: ["cilium.io"]
+    resources: ["ciliumnetworkpolicies"]
     verbs: ["*"]
   - apiGroups: ["snapshot.storage.k8s.io"]
     resources: ["volumesnapshots"]
@@ -106,6 +125,35 @@ rules:
   - apiGroups: ["argoproj.io"]
     resources: ["applications", "applicationsets", "appprojects"]
     verbs: ["*"]
+  # Read-only cluster-cache, resource-tree, and health-check discovery (paired with
+  # resource.respectRBAC: "normal" in argocd-cm; never grants */* wildcard or write on host storage/nodes)
+  - apiGroups: [""]
+    resources: ["endpoints", "nodes", "persistentvolumes"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["apps"]
+    resources: ["controllerrevisions"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["events.k8s.io"]
+    resources: ["events"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["storage.k8s.io"]
+    resources: ["storageclasses"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["snapshot.storage.k8s.io"]
+    resources: ["volumesnapshotclasses", "volumesnapshotcontents"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["apiextensions.k8s.io"]
+    resources: ["customresourcedefinitions"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["gatewayclasses"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["node.k8s.io"]
+    resources: ["runtimeclasses"]
+    verbs: ["get", "list", "watch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -201,8 +249,10 @@ metadata:
     {{- include "throwaway.baseLabels" . | nindent 4 }}
     app.kubernetes.io/part-of: argocd
 data:
-  statusbadge.enabled: "false"
-  users.anonymous.enabled: "false"
+  # why: Argo CD v3.6.1's cluster cache otherwise tries to list/watch every discovered API
+  # resource on the host and stalls on 403 Forbidden, preventing any Application from syncing
+  # when the application-controller runs with least-privilege RBAC.
+  {{- toYaml $argocdCmData | nindent 2 }}
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -213,11 +263,7 @@ metadata:
     {{- include "throwaway.baseLabels" . | nindent 4 }}
     app.kubernetes.io/part-of: argocd
 data:
-  server.insecure: "true"
-  controller.status.processors: "5"
-  controller.operation.processors: "3"
-  controller.repo.server.timeout.seconds: "60"
-  reposerver.parallelism.limit: "2"
+  {{- toYaml $argocdCmdParamsData | nindent 2 }}
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -515,6 +561,9 @@ spec:
         {{- include "throwaway.labels" . | nindent 8 }}
         app.kubernetes.io/name: argocd-application-controller
       annotations:
+        # why: roll the controller pod automatically when argocd-cm or argocd-cmd-params-cm changes
+        # so cluster-cache settings such as resource.respectRBAC take effect on helm upgrade.
+        checksum/config: {{ $argocdConfigChecksum | quote }}
         prometheus.io/scrape: "true"
         prometheus.io/port: "8082"
     spec:
@@ -744,6 +793,8 @@ spec:
       app.kubernetes.io/name: argocd-server
   template:
     metadata:
+      annotations:
+        checksum/config: {{ $argocdConfigChecksum | quote }}
       labels:
         {{- include "throwaway.labels" . | nindent 8 }}
         app.kubernetes.io/name: argocd-server
