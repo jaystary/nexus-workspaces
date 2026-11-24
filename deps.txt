@@ -1,0 +1,19 @@
+# Maintenance-gate ledger for every external toolchain, tool, action, crate, chart, and image.
+# Feature: WS0b
+#
+# Gate rules (AGENTS.md; kernel REPORT.md section 8.2):
+#   - Not archived; a commit within 6 months; a release within 12 months
+#   - At least two committers in 12 months or an organisation behind the project
+#   - At least 1,000 GitHub stars (unless an explicit owner exception is recorded as `exception:<ref>`)
+#   - Pinned by exact version, commit SHA, or content digest, at least 7 days old
+#   - Permissive licence only; no paid, proprietary, source-available, or licence-gated edition
+#
+# Format (9 pipe-separated columns):
+# kind | name | pin | release_date | stars | maintainers | license | status | source
+#
+# Valid kinds: toolchain, tool, action, crate, chart, image
+# Valid status: pass | exception:<ref>
+
+toolchain | rust | 1.99.1 | 2026-10-16 | 122310 | rust-lang (org) | Apache-2.0 OR MIT | pass | https://github.com/rust-lang/rust/releases/tag/1.99.1
+tool | cargo-deny | 0.20.2 | 2026-07-09 | 2505 | EmbarkStudios (org) | Apache-2.0 OR MIT | pass | https://github.com/EmbarkStudios/cargo-deny/releases/tag/0.20.2
+action | actions/checkout | 3d3c42e5aac5ba805825da76410c181273ba90b1 | 2026-07-20 | 9038 | actions (org) | MIT | pass | https://github.com/actions/checkout/releases/tag/v7.0.1
