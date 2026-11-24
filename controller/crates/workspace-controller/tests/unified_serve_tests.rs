@@ -33,8 +33,8 @@ use workspace_controller::git::{
 };
 use workspace_controller::leader::{LeaseStore, LeaseStoreError};
 use workspace_controller::serve::{
-    LeaderTaskSpawner, LeaderWorker, ServeSubsystemsConfig, compose_leader_spawners,
-    leader_spawner_from_worker, run_serve_with_store_and_leader_task,
+    LeaderTaskSpawner, LeaderWorker, ServeSubsystemsConfig, build_in_cluster_leader_spawner,
+    compose_leader_spawners, leader_spawner_from_worker, run_serve_with_store_and_leader_task,
 };
 use workspace_model::config::ControllerConfig;
 
@@ -469,6 +469,50 @@ fn subsystems_config_supports_standalone_zero_kernel_and_full_six_loops_and_fail
         "missing entryDomain when identity adminUrl is set must fail closed"
     );
 
+    // 3b. Mismatched kernel mode between Git Gate and WS8b/WS8c fails closed at startup (N1).
+    let mut quiesce_without_gate_kernel = standalone_env.clone();
+    quiesce_without_gate_kernel.insert("WORKSPACE_CONTROLLER_KERNEL_URL", "http://127.0.0.1:8443");
+    assert!(
+        ServeSubsystemsConfig::from_controller_config_and_env(&ctrl, |k| {
+            quiesce_without_gate_kernel.get(k).map(|v| (*v).to_owned())
+        })
+        .is_err(),
+        "WS8b quiesce without kernel Gate endpoint must fail closed at startup"
+    );
+
+    let mut gate_kernel_without_quiesce = standalone_env.clone();
+    gate_kernel_without_quiesce.insert(
+        "WORKSPACE_CONTROLLER_KERNEL_API_URL",
+        "https://kernel.core-ns.svc:8443",
+    );
+    gate_kernel_without_quiesce.insert(
+        "WORKSPACE_CONTROLLER_SPIFFE_SVID_CERT_FILE",
+        "/var/run/spire/svid.pem",
+    );
+    gate_kernel_without_quiesce.insert(
+        "WORKSPACE_CONTROLLER_SPIFFE_SVID_KEY_FILE",
+        "/var/run/spire/key.pem",
+    );
+    gate_kernel_without_quiesce.insert(
+        "WORKSPACE_CONTROLLER_SPIFFE_TRUST_BUNDLE_FILE",
+        "/var/run/spire/bundle.pem",
+    );
+    gate_kernel_without_quiesce.insert(
+        "WORKSPACE_CONTROLLER_SPIFFE_CONTROLLER_ID",
+        "spiffe://trust.meridian.example.invalid/core/workspace-controller",
+    );
+    gate_kernel_without_quiesce.insert(
+        "WORKSPACE_CONTROLLER_SPIFFE_KERNEL_ID",
+        "spiffe://trust.meridian.example.invalid/core/kernel",
+    );
+    assert!(
+        ServeSubsystemsConfig::from_controller_config_and_env(&ctrl, |k| {
+            gate_kernel_without_quiesce.get(k).map(|v| (*v).to_owned())
+        })
+        .is_err(),
+        "kernel Gate without WS8b quiesce must fail closed at startup"
+    );
+
     // 4. Full 6-loop configuration enables WS5 + WS6 + WS7 RBAC/lifecycle + WS8a kernel Gate + WS8b + WS8c.
     let mut full_env = standalone_env;
     full_env.insert(
@@ -787,4 +831,124 @@ async fn full_six_loop_serve_boots_steps_down_reacquires_and_drains_cleanly() {
             .all(|t| t.active() == 0 && t.stops() == 2)
     );
     assert_eq!(store.current_holder(), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn production_in_cluster_leader_spawner_wires_exact_standalone_and_six_loop_sets_and_cancels()
+{
+    let ctrl = ControllerConfig::from_yaml_and_env(
+        Some(
+            "namespace: meridian-ctrl\n\
+             holderIdentity: meridian-ctrl-0\n\
+             installationName: meridian-local\n\
+             webhookHmacSecret: synthetic-webhook-hmac-test-value\n",
+        ),
+        |_| None,
+    )
+    .unwrap();
+
+    // Closed loopback listener so `kube::Client` fails fast with connection-refused during any
+    // initial poll without hanging on external DNS or network I/O.
+    let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_addr = closed_listener.local_addr().unwrap();
+    drop(closed_listener);
+
+    let kube_cfg = kube::Config::new(
+        format!("http://{closed_addr}")
+            .parse::<http::Uri>()
+            .unwrap(),
+    );
+    let client = kube::Client::try_from(kube_cfg).unwrap();
+
+    // 1. Standalone production wiring: WS5 + WS6 + WS7 RBAC + WS7 lifecycle (zero kernel loops).
+    let standalone_env: BTreeMap<&str, &str> = BTreeMap::from([
+        (
+            "WORKSPACE_CONTROLLER_LABEL_PREFIX",
+            "meridian.example.invalid",
+        ),
+        ("WORKSPACE_CONTROLLER_FACTORY_NAME", "meridian"),
+        ("WORKSPACE_CONTROLLER_DELIVERY_NAMESPACE", "gitops-ctrl"),
+        (
+            "WORKSPACE_CONTROLLER_IDENTITY_ADMIN_URL",
+            "https://id.meridian.example.invalid/admin/realms/meridian",
+        ),
+        (
+            "WORKSPACE_CONTROLLER_IDENTITY_ISSUER",
+            "https://id.meridian.example.invalid/realms/meridian",
+        ),
+        (
+            "WORKSPACE_CONTROLLER_ENTRY_DOMAIN",
+            "streams.meridian.example.invalid",
+        ),
+        (
+            "WORKSPACE_CONTROLLER_IDENTITY_CLIENT_ID",
+            "meridian-controller",
+        ),
+        (
+            "WORKSPACE_CONTROLLER_GROUP_SCHEME",
+            "/{factory}/{stream}/{role}",
+        ),
+        ("WORKSPACE_CONTROLLER_LIFECYCLE_ENABLED", "true"),
+    ]);
+    let standalone_subsystems = ServeSubsystemsConfig::from_controller_config_and_env(&ctrl, |k| {
+        standalone_env.get(k).map(|v| (*v).to_owned())
+    })
+    .unwrap();
+    assert!(standalone_subsystems.is_standalone());
+
+    let (sa_spawner_opt, sa_loops) =
+        build_in_cluster_leader_spawner(client.clone(), &standalone_subsystems);
+    assert_eq!(sa_loops, vec!["delivery", "identity", "rbac", "lifecycle"]);
+    let sa_spawner = sa_spawner_opt.unwrap();
+    let (sa_stop_tx, sa_stop_rx) = watch::channel(false);
+    let sa_handle = sa_spawner(sa_stop_rx);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let _ = sa_stop_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(2), sa_handle)
+        .await
+        .expect("standalone production leader spawner must drain promptly")
+        .unwrap();
+
+    // 2. Full 6-loop production wiring: WS5 + WS6 + WS7 RBAC + WS7 lifecycle + WS8b + WS8c.
+    let kernel_url = format!("http://{closed_addr}");
+    let metrics_url = format!("http://{closed_addr}/api/v1/query");
+    let full_subsystems = ServeSubsystemsConfig::from_controller_config_and_env(&ctrl, |k| {
+        if k == "WORKSPACE_CONTROLLER_KERNEL_URL" {
+            Some(kernel_url.clone())
+        } else if k == "WORKSPACE_CONTROLLER_METRICS_QUERY_URL" {
+            Some(metrics_url.clone())
+        } else if k == "WORKSPACE_CONTROLLER_USAGE_KINDS_JSON" {
+            Some(
+                r#"{"cpu":{"name":"host_cpu_mcpu_h","unit":"mcpu-hour"},"memory":{"name":"host_mem_mib_h","unit":"mib-hour"},"storage":{"name":"host_vol_gib_h","unit":"gib-hour"},"ownNode":{"name":"host_node_h","unit":"node-hour"}}"#
+                    .to_owned(),
+            )
+        } else {
+            standalone_env.get(k).map(|v| (*v).to_owned())
+        }
+    })
+    .unwrap();
+    assert!(!full_subsystems.is_standalone());
+
+    let (full_spawner_opt, full_loops) =
+        build_in_cluster_leader_spawner(client, &full_subsystems);
+    assert_eq!(
+        full_loops,
+        vec![
+            "delivery",
+            "identity",
+            "rbac",
+            "lifecycle",
+            "quiesce",
+            "metering",
+        ]
+    );
+    let full_spawner = full_spawner_opt.unwrap();
+    let (full_stop_tx, full_stop_rx) = watch::channel(false);
+    let full_handle = full_spawner(full_stop_rx);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let _ = full_stop_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(2), full_handle)
+        .await
+        .expect("full 6-loop production leader spawner must drain promptly")
+        .unwrap();
 }

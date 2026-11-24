@@ -12,29 +12,25 @@ are universal chart constants (Vorschlag) with zero unschema'd installation inpu
 {{- define "installation.declarationRevision" -}}HEAD{{- end -}}
 
 {{- /*
-Returns "true" when installation.core is configured, or "false" in standalone mode
-(core omitted or nil).
-shortcut: Helm deep-merges the default placeholder core map from values.yaml into -f overlays;
-when labelPrefix is overridden and all placeholder sentinel fields remain untouched, treat
-installation.core as omitted; replace when Helm CI defaults move to a dedicated ci/values file.
+Returns "true" when installation.core is configured as a complete object, or "false" when
+installation.core is omitted (standalone mode). Fails closed on explicit null, empty {},
+non-map values, or partial core objects missing any required key.
 */ -}}
 {{- define "installation.hasCore" -}}
 {{- $inst := .Values.installation -}}
-{{- if or (not (hasKey $inst "core")) (empty (index $inst "core")) -}}
+{{- if not (hasKey $inst "core") -}}
 false
 {{- else -}}
   {{- $core := index $inst "core" -}}
-  {{- $labelPrefix := toString (index $inst "labelPrefix" | default "") -}}
-  {{- $trustDomain := toString (index $core "trustDomain" | default "") -}}
-  {{- $metricsQuery := toString (index $core "metricsQuery" | default "") -}}
-  {{- $kernelSpiffe := toString (index $core "kernelSpiffeId" | default "") -}}
-  {{- $telMap := index $core "telemetry" | default dict -}}
-  {{- $telSvc := toString (index $telMap "service" | default "") -}}
-  {{- if and (ne $labelPrefix "workspace.example.invalid") (eq $trustDomain "trust.example.invalid") (eq $metricsQuery "https://metrics.example.invalid/api/v1/query") (eq $kernelSpiffe "spiffe://trust.example.invalid/core/kernel") (eq $telSvc "telemetry-system/otel-collector") -}}
-false
-  {{- else -}}
-true
+  {{- if or (not (kindIs "map" $core)) (empty $core) -}}
+    {{- fail "installation.core must be omitted or a complete object" -}}
   {{- end -}}
+  {{- range $reqKey := list "kernel" "gateway" "telemetry" "kernelAudience" "trustDomain" "kernelSpiffeId" "controllerSpiffeId" "spiffeTrustBundleConfigMap" "metricsQuery" "usageKinds" -}}
+    {{- if or (not (hasKey $core $reqKey)) (empty (index $core $reqKey)) -}}
+      {{- fail (printf "installation.core.%s is required when installation.core is present" $reqKey) -}}
+    {{- end -}}
+  {{- end -}}
+true
 {{- end -}}
 {{- end -}}
 

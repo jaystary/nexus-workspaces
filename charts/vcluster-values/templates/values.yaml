@@ -28,7 +28,7 @@
 {{- end -}}
 {{- $hasRewriteHosts := hasKey $ring.images "rewriteHosts" -}}
 {{- $rewriteHostsRef := index $ring.images "rewriteHosts" | default "" -}}
-{{- $hasCore := and (hasKey $inst "core") (not (empty (index $inst "core"))) -}}
+{{- $hasCore := eq (include "vclusterValues.hasCore" .) "true" -}}
 {{- if and $stream.usesKernel (not $hasCore) -}}
 {{- fail (printf "stream %q declares usesKernel: true but installation.core is absent" $name) -}}
 {{- end -}}

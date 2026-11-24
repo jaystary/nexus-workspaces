@@ -74,9 +74,8 @@ use crate::git::webhook::{
     WebhookSecretSource, WebhookServer, WebhookServerConfig, WebhookTrigger,
 };
 use crate::lifecycle::{
-    DetachedPruneInspection, DetachedPruneInspector, DetachedPruneReporter,
-    KubeDetachedPruneInspector, KubeLifecycleStreamDiscovery, LifecycleConfig, LifecycleError,
-    LifecycleStreamDiscovery, LifecycleStreamSnapshot,
+    DetachedPruneInspector, DetachedPruneReporter, KubeDetachedPruneInspector,
+    KubeLifecycleStreamDiscovery, LifecycleConfig, LifecycleStreamDiscovery,
 };
 use crate::quiesce::{
     HttpKernelQuiesceClient, KernelQuiesceClient, QuiesceAck, QuiesceConfig, QuiesceError,
@@ -207,41 +206,6 @@ impl PreGateHook for FailClosedPreGateHook {
     }
 }
 
-/// Zero-sized disabled [`LifecycleStreamDiscovery`] marker used when [`LivePreGateHook`] is
-/// instantiated without a live `WS7` detached-prune verifier.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct DisabledPruneDiscovery;
-
-impl LifecycleStreamDiscovery for DisabledPruneDiscovery {
-    async fn list_streams(&self) -> Result<Vec<LifecycleStreamSnapshot>, LifecycleError> {
-        Ok(Vec::new())
-    }
-
-    async fn get_stream(
-        &self,
-        _stream: &StreamName,
-    ) -> Result<Option<LifecycleStreamSnapshot>, LifecycleError> {
-        Ok(None)
-    }
-}
-
-/// Zero-sized disabled [`DetachedPruneInspector`] marker used when [`LivePreGateHook`] is
-/// instantiated without a live `WS7` detached-prune verifier.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct DisabledPruneInspector;
-
-impl DetachedPruneInspector for DisabledPruneInspector {
-    async fn inspect_stream(
-        &self,
-        _stream: &StreamName,
-    ) -> Result<DetachedPruneInspection, LifecycleError> {
-        Ok(DetachedPruneInspection {
-            remaining_objects: Vec::new(),
-            unverified_checks: vec!["detached-prune-verifier-disabled".to_owned()],
-        })
-    }
-}
-
 /// Zero-sized disabled [`KernelQuiesceClient`] marker used when [`LivePreGateHook`] is
 /// instantiated without a live `WS8b` K4 `stream-open` verifier.
 #[derive(Debug, Clone, Copy, Default)]
@@ -334,11 +298,7 @@ where
 /// Either verifier may be omitted (`None`), in which case non-empty requirements for that side
 /// fail closed (`Ok(false)`) while empty requirements (such as `usesKernel: false` Streams having
 /// no `quiesce_required_streams`) pass with zero external calls.
-pub struct LivePreGateHook<
-    D = DisabledPruneDiscovery,
-    I = DisabledPruneInspector,
-    Q = DisabledQuiesceClient,
-> {
+pub struct LivePreGateHook<D, I, Q = DisabledQuiesceClient> {
     prune_reporter: Option<DetachedPruneReporter<D, I>>,
     quiesce_verifier: Option<QuiescePreGateVerifier<Q>>,
 }
@@ -388,21 +348,6 @@ where
         Self {
             prune_reporter: Some(prune_reporter),
             quiesce_verifier: None,
-        }
-    }
-}
-
-impl<Q> LivePreGateHook<DisabledPruneDiscovery, DisabledPruneInspector, Q>
-where
-    Q: KernelQuiesceClient,
-{
-    /// Constructs a hook with live `WS8b` K4 `stream-open` verification while failing closed on
-    /// Stream deletion prune checks.
-    #[must_use]
-    pub const fn quiesce_only(quiesce_verifier: QuiescePreGateVerifier<Q>) -> Self {
-        Self {
-            prune_reporter: None,
-            quiesce_verifier: Some(quiesce_verifier),
         }
     }
 }

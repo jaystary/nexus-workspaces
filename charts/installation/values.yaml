@@ -43,41 +43,6 @@ installation:
     webhookSecretName: git-webhook-hmac
   registry:
     url: oci://registry.example.invalid
-  core:
-    kernel:
-      service: kernel-system/kernel-api
-      port: 8443
-      podSelector:
-        app.kubernetes.io/name: kernel-node
-    gateway:
-      service: gateway-system/model-gateway
-      port: 8080
-      podSelector:
-        app.kubernetes.io/name: model-gateway
-    telemetry:
-      service: telemetry-system/otel-collector
-      port: 4317
-      podSelector:
-        app.kubernetes.io/name: otel-collector
-    kernelAudience: workspace-kernel-api
-    trustDomain: trust.example.invalid
-    kernelSpiffeId: spiffe://trust.example.invalid/core/kernel
-    controllerSpiffeId: spiffe://trust.example.invalid/core/workspace-controller
-    spiffeTrustBundleConfigMap: trust-system/spire-bundle
-    metricsQuery: https://metrics.example.invalid/api/v1/query
-    usageKinds:
-      cpu:
-        name: host_cpu_mcpu_h
-        unit: mcpu-hour
-      memory:
-        name: host_mem_mib_h
-        unit: mib-hour
-      storage:
-        name: host_vol_gib_h
-        unit: gib-hour
-      ownNode:
-        name: host_node_h
-        unit: node-hour
   entry:
     gateway: entry-system/stream-api-gw
     dataPlaneNamespace: entry-system

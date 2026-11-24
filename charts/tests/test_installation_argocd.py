@@ -886,7 +886,7 @@ class InstallationArgoCDChartTests(unittest.TestCase):
                 "pool": "shared",
                 "runtime": "default",
                 "access": "gitops",
-                "usesKernel": True,
+                "usesKernel": False,
                 "dataClass": "normal",
                 "modelTokensPerDay": 1000000,
                 "offers": [],
@@ -1549,6 +1549,25 @@ class InstallationArgoCDChartTests(unittest.TestCase):
         with self.assertRaises(RuntimeError) as ctx:
             render_generated_application(appset, sa_inst_doc, bad_stream_doc, bad_stream_path.name)
         self.assertIn("usesKernel: true", str(ctx.exception))
+
+        # B3: explicit null, empty {}, non-map, or partial core must fail closed in templatePatch.
+        ok_stream_path = FIXTURES_DIR / "standalone" / "streams" / "atelier.yaml"
+        ok_stream_doc = yaml.safe_load(ok_stream_path.read_text(encoding="utf-8"))
+        partial_core = {
+            "kernel": copy.deepcopy(self.nordwerk_doc["installation"]["core"]["kernel"]),
+            "gateway": copy.deepcopy(self.nordwerk_doc["installation"]["core"]["gateway"]),
+        }
+        for label, bad_core in (
+            ("null", None),
+            ("empty_map", {}),
+            ("non_map", "invalid"),
+            ("partial_core", partial_core),
+        ):
+            with self.subTest(bad_core=label):
+                mutated_inst = copy.deepcopy(sa_inst_doc)
+                mutated_inst["installation"]["core"] = bad_core
+                with self.assertRaises(RuntimeError):
+                    render_generated_application(appset, mutated_inst, ok_stream_doc, ok_stream_path.name)
 
 
 if __name__ == "__main__":

@@ -25,17 +25,23 @@ shortcut: Starting thresholds and `for` windows below are universal chart consta
 to be calibrated from empirical U14 throwaway-host measurements; promote per-installation
 overrides (such as subnet free-IP floors) to installation.schema.json once U14 settles sizing.
 */ -}}
-{{- if eq (include "installation.hasCore" .) "true" -}}
 {{- $labelPrefix := include "installation.validatedLabelPrefix" . -}}
 {{- $promLabelPrefix := regexReplaceAll "[^a-zA-Z0-9_]" $labelPrefix "_" -}}
 {{- $deliveryNs := required "installation.delivery.namespace is required" .Values.installation.delivery.namespace -}}
 {{- include "installation.validateDnsLabel" (dict "name" "installation.delivery.namespace" "value" $deliveryNs) -}}
+{{- $hasCore := eq (include "installation.hasCore" .) "true" -}}
+{{- $alertsNs := "" -}}
+{{- if $hasCore -}}
 {{- $telemetrySvc := required "installation.core.telemetry.service is required" .Values.installation.core.telemetry.service -}}
 {{- if not (regexMatch "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?/[a-z]([a-z0-9-]{0,61}[a-z0-9])?$" $telemetrySvc) -}}
   {{- fail (printf "installation.core.telemetry.service must be a valid namespace/service coordinate, got %q" $telemetrySvc) -}}
 {{- end -}}
-{{- $telemetryNs := index (splitList "/" $telemetrySvc) 0 -}}
-{{- include "installation.validateDnsLabel" (dict "name" "installation.core.telemetry.service namespace" "value" $telemetryNs) -}}
+{{- $alertsNs = index (splitList "/" $telemetrySvc) 0 -}}
+{{- include "installation.validateDnsLabel" (dict "name" "installation.core.telemetry.service namespace" "value" $alertsNs) -}}
+{{- else -}}
+{{- $alertsNs = required "installation.controller.namespace is required" .Values.installation.controller.namespace -}}
+{{- include "installation.validateDnsLabel" (dict "name" "installation.controller.namespace" "value" $alertsNs) -}}
+{{- end -}}
 {{- $cpPriorityClass := include "installation.controlPlanePriorityClassName" . -}}
 {{- /*
 shortcut: Helm deep-merges default delivery.podSelector from values.yaml into -f overlays;
@@ -73,7 +79,7 @@ apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata:
   name: workspace-host-ceiling-alerts
-  namespace: {{ $telemetryNs | quote }}
+  namespace: {{ $alertsNs | quote }}
   labels:
     {{- include "installation.labels" . | nindent 4 }}
     app.kubernetes.io/component: host-ceiling-alerts
@@ -219,4 +225,3 @@ spec:
             threshold: "20"
             threshold_status: "Vorschlag (pending U14 measurement)"
             spec_ref: "SPEC.md §10.5 (W42)"
-{{- end }}

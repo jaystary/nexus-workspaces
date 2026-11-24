@@ -962,7 +962,11 @@ def validate_prometheus_rule(
     if prom_rule_doc.get("kind") != "PrometheusRule":
         violations.append(f"PROMRULE_KIND: expected 'PrometheusRule', found {prom_rule_doc.get('kind')!r}")
 
-    expected_tel_ns = installation["core"]["telemetry"]["service"].split("/", 1)[0]
+    core = installation.get("core")
+    if isinstance(core, Mapping):
+        expected_tel_ns = str(core["telemetry"]["service"]).split("/", 1)[0]
+    else:
+        expected_tel_ns = str(installation["controller"]["namespace"])
     expected_del_ns = installation["delivery"]["namespace"]
     label_prefix = installation["labelPrefix"]
     prom_prefix = sanitize_prom_label_prefix(label_prefix)
@@ -1638,9 +1642,15 @@ def evaluate_seeded_alerts(
     all_ceilings_ok = set(ceilings_covered) == set(REQUIRED_CEILINGS) and signal_guard_ok
     passed = not violations and all_ceilings_ok and len(per_rule) == len(REQUIRED_ALERT_NAMES)
 
+    core = installation.get("core")
+    alerts_ns = (
+        str(core["telemetry"]["service"]).split("/", 1)[0]
+        if isinstance(core, Mapping)
+        else str(installation["controller"]["namespace"])
+    )
     return AlertEvalReport(
         installation_name=str(installation["name"]),
-        telemetry_namespace=installation["core"]["telemetry"]["service"].split("/", 1)[0],
+        telemetry_namespace=alerts_ns,
         delivery_namespace=str(installation["delivery"]["namespace"]),
         label_prefix=str(installation["labelPrefix"]),
         rules_checked=len(per_rule),

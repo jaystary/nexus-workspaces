@@ -291,6 +291,25 @@ impl ServeSubsystemsConfig {
                 }
             })?;
 
+        // Fail closed at startup when Git/Gate kernel mode contradicts WS8b quiesce or WS8c
+        // metering kernel settings so mismatched standalone/kernel deployments never silently drop
+        // K4 verification or strand PRs in error state.
+        if let Some(ref gate) = git_gate {
+            let kernel_loops_enabled = quiesce.is_some() || metering.is_some();
+            if kernel_loops_enabled && gate.kernel_gate.is_none() {
+                return Err(ControllerError::Model(ModelError::ConfigInvalid {
+                    field: "kernelApiUrl",
+                    reason: "kernel Gate endpoint must be configured when quiesce or metering kernel subsystems are enabled",
+                }));
+            }
+            if gate.kernel_gate.is_some() && quiesce.is_none() {
+                return Err(ControllerError::Model(ModelError::ConfigInvalid {
+                    field: "quiesceKernelUrl",
+                    reason: "WS8b quiesce kernel URL must be configured whenever kernel Gate is enabled so K4 stream-open verification is wired",
+                }));
+            }
+        }
+
         Ok(Self {
             delivery,
             identity,
@@ -425,6 +444,132 @@ impl ShutdownSignal {
     }
 }
 
+/// Builds the production leader-scoped reconciler spawner for all enabled subsystems in
+/// `subsystems` (`WS5` delivery, `WS6` identity, `WS7` RBAC + lifecycle, `WS8b` quiesce, `WS8c`
+/// metering), returning both the composed [`LeaderTaskSpawner`] and the ordered names of wired
+/// leader loops.
+///
+/// If a subsystem fails to spawn while still leader, its child exits immediately so the supervisor
+/// cancels sibling tasks and retries spawning the full leader set on the next renewal tick.
+#[must_use]
+pub fn build_in_cluster_leader_spawner(
+    client: kube::Client,
+    subsystems: &ServeSubsystemsConfig,
+) -> (Option<LeaderTaskSpawner>, Vec<&'static str>) {
+    let mut spawners: Vec<LeaderTaskSpawner> = Vec::new();
+    let mut wired_loops: Vec<&'static str> = Vec::new();
+
+    if let Some(delivery_cfg) = subsystems.delivery.clone() {
+        wired_loops.push("delivery");
+        let client_for_delivery = client.clone();
+        spawners.push(Box::new(move |stop_rx| {
+            let client_cloned = client_for_delivery.clone();
+            let cfg = delivery_cfg.clone();
+            match spawn_kube_delivery_reconciler(client_cloned, cfg, stop_rx) {
+                Ok(handle) => handle,
+                Err(err) => {
+                    tracing::error!(
+                        event = "delivery_reconciler_spawn_failed",
+                        task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                        error_code = err.code(),
+                        error_class = err.class().as_str(),
+                        detail = %err,
+                    );
+                    tokio::spawn(async {})
+                }
+            }
+        }));
+    }
+
+    if let Some(identity_cfg) = subsystems.identity.clone() {
+        wired_loops.push("identity");
+        let client_for_identity = client.clone();
+        spawners.push(Box::new(move |stop_rx| {
+            let client_cloned = client_for_identity.clone();
+            let cfg = identity_cfg.clone();
+            match spawn_kube_identity_reconciler(client_cloned, cfg, stop_rx) {
+                Ok(handle) => handle,
+                Err(err) => {
+                    tracing::error!(
+                        event = "identity_reconciler_spawn_failed",
+                        task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                        error_code = err.code(),
+                        error_class = err.class().as_str(),
+                        detail = %err,
+                    );
+                    tokio::spawn(async {})
+                }
+            }
+        }));
+    }
+
+    if let Some(rbac_cfg) = subsystems.rbac.clone() {
+        wired_loops.push("rbac");
+        let client_for_rbac = client.clone();
+        spawners.push(Box::new(move |stop_rx| {
+            spawn_kube_virtual_rbac_reconciler(client_for_rbac.clone(), rbac_cfg.clone(), stop_rx)
+        }));
+    }
+
+    if let Some(lifecycle_cfg) = subsystems.lifecycle.clone() {
+        wired_loops.push("lifecycle");
+        let client_for_lifecycle = client.clone();
+        spawners.push(Box::new(move |stop_rx| {
+            spawn_kube_lifecycle_reconciler(
+                client_for_lifecycle.clone(),
+                lifecycle_cfg.clone(),
+                stop_rx,
+            )
+        }));
+    }
+
+    if let Some(quiesce_cfg) = subsystems.quiesce.clone() {
+        wired_loops.push("quiesce");
+        let client_for_quiesce = client.clone();
+        spawners.push(Box::new(move |stop_rx| {
+            let client_cloned = client_for_quiesce.clone();
+            let cfg = quiesce_cfg.clone();
+            match spawn_kube_quiesce_reconciler(client_cloned, cfg, stop_rx) {
+                Ok(handle) => handle,
+                Err(err) => {
+                    tracing::error!(
+                        event = "quiesce_reconciler_spawn_failed",
+                        task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                        error_code = err.code(),
+                        error_class = err.class().as_str(),
+                        detail = %err,
+                    );
+                    tokio::spawn(async {})
+                }
+            }
+        }));
+    }
+
+    if let Some(metering_cfg) = subsystems.metering.clone() {
+        wired_loops.push("metering");
+        let client_for_metering = client;
+        spawners.push(Box::new(move |stop_rx| {
+            let client_cloned = client_for_metering.clone();
+            let cfg = metering_cfg.clone();
+            match spawn_kube_metering_reconciler(client_cloned, cfg, stop_rx) {
+                Ok(handle) => handle,
+                Err(err) => {
+                    tracing::error!(
+                        event = "metering_reconciler_spawn_failed",
+                        task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                        error_code = err.code(),
+                        error_class = err.class().as_str(),
+                        detail = %err,
+                    );
+                    tokio::spawn(async {})
+                }
+            }
+        }));
+    }
+
+    (compose_leader_spawners(spawners), wired_loops)
+}
+
 /// Runs `workspace-controller serve` against the ambient Kubernetes cluster (in-cluster or
 /// `KUBECONFIG`) until `SIGTERM` or `SIGINT` triggers graceful drain.
 pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), ControllerError> {
@@ -474,112 +619,7 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
         .as_ref()
         .map(|cfg| (client.clone(), cfg.clone()));
     let quiesce_context_for_gate = subsystems.quiesce.clone();
-
-    let mut spawners: Vec<LeaderTaskSpawner> = Vec::new();
-
-    if let Some(delivery_cfg) = subsystems.delivery {
-        let client_for_delivery = client.clone();
-        spawners.push(Box::new(move |stop_rx| {
-            let client_cloned = client_for_delivery.clone();
-            let cfg = delivery_cfg.clone();
-            match spawn_kube_delivery_reconciler(client_cloned, cfg, stop_rx.clone()) {
-                Ok(handle) => handle,
-                Err(err) => {
-                    tracing::error!(
-                        event = "delivery_reconciler_spawn_failed",
-                        task_id = LOCAL_OPERATIONAL_TASK_LABEL,
-                        error_code = err.code(),
-                        error_class = err.class().as_str(),
-                        detail = %err,
-                    );
-                    spawn_wait_for_stop(stop_rx)
-                }
-            }
-        }));
-    }
-
-    if let Some(identity_cfg) = subsystems.identity {
-        let client_for_identity = client.clone();
-        spawners.push(Box::new(move |stop_rx| {
-            let client_cloned = client_for_identity.clone();
-            let cfg = identity_cfg.clone();
-            match spawn_kube_identity_reconciler(client_cloned, cfg, stop_rx.clone()) {
-                Ok(handle) => handle,
-                Err(err) => {
-                    tracing::error!(
-                        event = "identity_reconciler_spawn_failed",
-                        task_id = LOCAL_OPERATIONAL_TASK_LABEL,
-                        error_code = err.code(),
-                        error_class = err.class().as_str(),
-                        detail = %err,
-                    );
-                    spawn_wait_for_stop(stop_rx)
-                }
-            }
-        }));
-    }
-
-    if let Some(rbac_cfg) = subsystems.rbac {
-        let client_for_rbac = client.clone();
-        spawners.push(Box::new(move |stop_rx| {
-            spawn_kube_virtual_rbac_reconciler(client_for_rbac.clone(), rbac_cfg.clone(), stop_rx)
-        }));
-    }
-
-    if let Some(lifecycle_cfg) = subsystems.lifecycle {
-        let client_for_lifecycle = client.clone();
-        spawners.push(Box::new(move |stop_rx| {
-            spawn_kube_lifecycle_reconciler(
-                client_for_lifecycle.clone(),
-                lifecycle_cfg.clone(),
-                stop_rx,
-            )
-        }));
-    }
-
-    if let Some(quiesce_cfg) = subsystems.quiesce {
-        let client_for_quiesce = client.clone();
-        spawners.push(Box::new(move |stop_rx| {
-            let client_cloned = client_for_quiesce.clone();
-            let cfg = quiesce_cfg.clone();
-            match spawn_kube_quiesce_reconciler(client_cloned, cfg, stop_rx.clone()) {
-                Ok(handle) => handle,
-                Err(err) => {
-                    tracing::error!(
-                        event = "quiesce_reconciler_spawn_failed",
-                        task_id = LOCAL_OPERATIONAL_TASK_LABEL,
-                        error_code = err.code(),
-                        error_class = err.class().as_str(),
-                        detail = %err,
-                    );
-                    spawn_wait_for_stop(stop_rx)
-                }
-            }
-        }));
-    }
-
-    if let Some(metering_cfg) = subsystems.metering {
-        let client_for_metering = client.clone();
-        spawners.push(Box::new(move |stop_rx| {
-            let client_cloned = client_for_metering.clone();
-            let cfg = metering_cfg.clone();
-            match spawn_kube_metering_reconciler(client_cloned, cfg, stop_rx.clone()) {
-                Ok(handle) => handle,
-                Err(err) => {
-                    tracing::error!(
-                        event = "metering_reconciler_spawn_failed",
-                        task_id = LOCAL_OPERATIONAL_TASK_LABEL,
-                        error_code = err.code(),
-                        error_class = err.class().as_str(),
-                        detail = %err,
-                    );
-                    spawn_wait_for_stop(stop_rx)
-                }
-            }
-        }));
-    }
-
-    let leader_spawner = compose_leader_spawners(spawners);
+    let (leader_spawner, _) = build_in_cluster_leader_spawner(client.clone(), &subsystems);
     let webhook_handle = match subsystems.git_gate {
         Some(cfg) => {
             let (stop_tx, stop_rx) = watch::channel(false);
@@ -623,16 +663,6 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
     .await;
     stop_webhook_server(webhook_handle, Duration::from_secs(2)).await;
     serve_result
-}
-
-fn spawn_wait_for_stop(mut stop_rx: watch::Receiver<bool>) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        while !*stop_rx.borrow() {
-            if stop_rx.changed().await.is_err() {
-                break;
-            }
-        }
-    })
 }
 
 fn classify_kube_init_error(err: &kube::Error) -> &'static str {

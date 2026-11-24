@@ -1892,6 +1892,31 @@ class BoundaryAndVClusterValuesTests(unittest.TestCase):
                     fn([bad_inst_path, bad_stream_path])
                 self.assertIn("usesKernel: true", str(ctx.exception))
 
+        # B3: empty {}, non-map, or partial core must fail closed in BOTH boundary and vcluster-values.
+        ok_stream_path = FIXTURES_DIR / "standalone" / "streams" / "atelier.yaml"
+        nw_inst = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "installation.yaml").read_text(encoding="utf-8"))
+        partial_core = {
+            "kernel": copy.deepcopy(nw_inst["installation"]["core"]["kernel"]),
+            "gateway": copy.deepcopy(nw_inst["installation"]["core"]["gateway"]),
+        }
+        for bad_label, bad_core in (
+            ("empty_map", {}),
+            ("non_map", "invalid"),
+            ("partial_core", partial_core),
+        ):
+            mutated = copy.deepcopy(sa_inst)
+            mutated["installation"]["core"] = bad_core
+            with tempfile.TemporaryDirectory(prefix="ws-int-1-bad-core-") as tmpdir:
+                bad_inst_file = Path(tmpdir) / "installation.yaml"
+                bad_inst_file.write_text(yaml.safe_dump(mutated, sort_keys=False), encoding="utf-8")
+                for chart_label, fn in (
+                    ("boundary", render_boundary),
+                    ("vcluster-values", render_vcluster_values),
+                ):
+                    with self.subTest(bad_core=bad_label, chart=chart_label):
+                        with self.assertRaises(AssertionError):
+                            fn([bad_inst_file, ok_stream_path])
+
 
 if __name__ == "__main__":
     unittest.main()

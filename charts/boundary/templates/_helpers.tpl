@@ -2,10 +2,20 @@
 {{/* Helper templates for charts/boundary (SPEC.md sections 4.2-4.6, 5.1-5.4). */}}
 
 {{- define "boundary.hasCore" -}}
-{{- if and (hasKey .Values.installation "core") (not (empty (index .Values.installation "core"))) -}}
-true
-{{- else -}}
+{{- $inst := .Values.installation -}}
+{{- if not (hasKey $inst "core") -}}
 false
+{{- else -}}
+{{- $core := index $inst "core" -}}
+{{- if or (not (kindIs "map" $core)) (empty $core) -}}
+{{- fail "installation.core must be omitted or a complete object" -}}
+{{- end -}}
+{{- range $reqKey := list "kernel" "gateway" "telemetry" "kernelAudience" "trustDomain" "kernelSpiffeId" "controllerSpiffeId" "spiffeTrustBundleConfigMap" "metricsQuery" "usageKinds" -}}
+{{- if or (not (hasKey $core $reqKey)) (empty (index $core $reqKey)) -}}
+{{- fail (printf "installation.core.%s is required when installation.core is present" $reqKey) -}}
+{{- end -}}
+{{- end -}}
+true
 {{- end -}}
 {{- end -}}
 
