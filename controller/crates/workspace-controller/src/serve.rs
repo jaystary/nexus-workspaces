@@ -365,6 +365,7 @@ impl ServeSubsystemsConfig {
                 "WORKSPACE_CONTROLLER_SPIFFE_TRUST_BUNDLE_FILE",
                 "WORKSPACE_CONTROLLER_SPIFFE_CONTROLLER_ID",
                 "WORKSPACE_CONTROLLER_SPIFFE_KERNEL_ID",
+                "WORKSPACE_CONTROLLER_GATEWAY_NAMESPACE",
             ];
             if KERNEL_OR_SPIFFE_ENVS.iter().any(|k| non_empty(k).is_some())
                 || RETIRED_KERNEL_BEARER_ENVS
@@ -411,9 +412,20 @@ impl ServeSubsystemsConfig {
             }
         }
 
-        // In standalone mode (zero kernel/SPIRE configuration), align detached prune inspection
-        // with standalone RBAC (which omits `spire.spiffe.io/clusterspiffeids`) so Stream deletion
-        // is never blocked on absent SPIRE CRDs or RBAC.
+        // In standalone mode (zero kernel/SPIRE configuration), fail closed if a stray
+        // WORKSPACE_CONTROLLER_GATEWAY_NAMESPACE is set and align detached prune inspection
+        // with standalone RBAC (which omits `spire.spiffe.io/clusterspiffeids`, `httproutes`,
+        // and `agentgatewaypolicies`) so Stream deletion is never blocked on absent core CRDs.
+        if standalone
+            && lifecycle
+                .as_ref()
+                .is_some_and(|cfg| cfg.gateway_namespace().is_some())
+        {
+            return Err(ControllerError::Model(ModelError::ConfigInvalid {
+                field: "gatewayNamespace",
+                reason: "WORKSPACE_CONTROLLER_GATEWAY_NAMESPACE may not be set in standalone mode without kernel configuration",
+            }));
+        }
         let lifecycle = if standalone {
             lifecycle.map(|cfg| cfg.with_spire_enabled(false))
         } else {

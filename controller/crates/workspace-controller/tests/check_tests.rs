@@ -5,7 +5,7 @@
 //! Covers:
 //! - Positive fixtures across both disjoint invented vocabularies (`nordwerk` and `suedlicht`, `W7`),
 //!   Zentrale swap (`W18`), initial bootstrap PRs, and valid lifecycle/ring/access transitions.
-//! - 100% parity against all 71 invalid declaration counter-examples in
+//! - 100% parity against all 74 invalid declaration counter-examples in
 //!   `fixtures/invalid/{installation,stream,tombstones}/`.
 //! - Live parity with `charts/pins/vcluster-ring-defaults.yaml` (`U18`).
 //! - Strict-YAML refusals (`name: no`, duplicate key, anchor, alias, merge key, multi-doc, directive)
@@ -390,11 +390,12 @@ fn u18_matrix_matches_charts_pins_vcluster_ring_defaults_and_enforces_host_minor
 
 fn expected_schema_code_for_invalid_fixture(category: &str, fname: &str) -> &'static str {
     match (category, fname) {
-        // installation (34)
+        // installation (37)
         ("installation", "extra-top-level-property.yaml")
         | ("installation", "extra-installation-property.yaml")
         | ("installation", "task-budget-field.yaml")
-        | ("installation", "price-field-in-usage-kinds.yaml") => "schema-unknown-field",
+        | ("installation", "price-field-in-usage-kinds.yaml")
+        | ("installation", "gateway-extra-property.yaml") => "schema-unknown-field",
         ("installation", "bad-schema-version.yaml")
         | ("installation", "invalid-cni-policy-kind.yaml")
         | ("installation", "invalid-provisioner.yaml")
@@ -403,6 +404,7 @@ fn expected_schema_code_for_invalid_fixture(category: &str, fname: &str) -> &'st
         ("installation", "factory-name-31-chars.yaml")
         | ("installation", "identity-missing-group-scheme-placeholder.yaml")
         | ("installation", "identity-workload-subject-kube-system.yaml")
+        | ("installation", "gateway-identity-token-path-traversal.yaml")
         | ("installation", "bad-image-digest.yaml")
         | ("installation", "bad-chart-ref-no-digest.yaml")
         | ("installation", "bad-chart-ref-no-version.yaml")
@@ -411,7 +413,8 @@ fn expected_schema_code_for_invalid_fixture(category: &str, fname: &str) -> &'st
         | ("installation", "bad-cidr.yaml")
         | ("installation", "bad-spiffe-id.yaml")
         | ("installation", "declassification-stream-36-chars.yaml")
-        | ("installation", "entry-domain-over-214-chars.yaml") => "schema-invalid-format",
+        | ("installation", "entry-domain-over-214-chars.yaml")
+        | ("installation", "gateway-bad-hosted-backend.yaml") => "schema-invalid-format",
         ("installation", "identity-both-incluster-and-cidrs.yaml")
         | ("installation", "identity-neither-incluster-nor-cidrs.yaml")
         | ("installation", "identity-service-without-podselector.yaml") => {
@@ -422,11 +425,13 @@ fn expected_schema_code_for_invalid_fixture(category: &str, fname: &str) -> &'st
         ("installation", "host-cidrs-mode-missing-cidrs.yaml")
         | ("installation", "host-cidrs-mode-missing-port.yaml")
         | ("installation", "host-missing-cni-policy-kind.yaml")
-        | ("installation", "missing-coredns-image.yaml") => "schema-missing-field",
+        | ("installation", "missing-coredns-image.yaml")
+        | ("installation", "gateway-missing-token-limit-service.yaml") => "schema-missing-field",
         ("installation", "host-cnientity-with-cidrs.yaml")
         | ("installation", "host-cnientity-with-port.yaml") => "schema-host-egress-invalid",
         ("installation", "negative-model-tokens.yaml")
-        | ("installation", "zero-snapshot-interval.yaml") => "schema-out-of-range",
+        | ("installation", "zero-snapshot-interval.yaml")
+        | ("installation", "gateway-token-limit-service-bad-port.yaml") => "schema-out-of-range",
         // stream (31)
         ("stream", "extra-top-level-property.yaml")
         | ("stream", "extra-stream-property.yaml")
@@ -471,10 +476,10 @@ fn expected_schema_code_for_invalid_fixture(category: &str, fname: &str) -> &'st
 }
 
 #[test]
-fn exact_schema_parity_rejects_all_71_invalid_declaration_fixtures() {
+fn exact_schema_parity_rejects_all_74_invalid_declaration_fixtures() {
     let invalid_root = fixtures_dir().join("invalid");
     let categories = [
-        ("installation", 34usize),
+        ("installation", 39usize),
         ("stream", 31usize),
         ("tombstones", 6usize),
     ];
@@ -583,7 +588,7 @@ fn exact_schema_parity_rejects_all_71_invalid_declaration_fixtures() {
             assert_eq!(report.status, CheckStatus::Failed);
         }
     }
-    assert_eq!(total_checked, 71);
+    assert_eq!(total_checked, 76);
 
     // 3. Positive schema boundary corpus (exact max lengths and boundary values must pass).
     let pr_boundary = PrFixture::from_vocab("nordwerk");
@@ -601,7 +606,7 @@ fn exact_schema_parity_rejects_all_71_invalid_declaration_fixtures() {
         "schema: workspaces/v1\nstream:\n  name: {max_stream}\n  lifecycle: active\n  size: small\n  pool: shared\n  runtime: default\n  access: gitops\n  usesKernel: false\n  dataClass: normal\n  modelTokensPerDay: 0\n  offers:\n    - namespace: ns-a\n      service: {max_offer_svc}\n      port: 65535\n    - namespace: ns-b\n      service: {fit_reach_svc}\n      port: 1\n  reaches: []\n  ring: 1\n"
     );
     let reaching = format!(
-        "schema: workspaces/v1\nstream:\n  name: consumer-a\n  lifecycle: sleeping\n  size: small\n  pool: shared\n  runtime: default\n  access: gitops\n  usesKernel: false\n  dataClass: normal\n  modelTokensPerDay: 9007199254740991\n  offers: []\n  reaches:\n    - stream: {max_stream}\n      service: {fit_reach_svc}\n      port: 1\n  ring: 1\n"
+        "schema: workspaces/v1\nstream:\n  name: consumer-a\n  lifecycle: sleeping\n  size: small\n  pool: shared\n  runtime: default\n  access: gitops\n  usesKernel: false\n  dataClass: normal\n  modelTokensPerDay: 4294967295\n  offers: []\n  reaches:\n    - stream: {max_stream}\n      service: {fit_reach_svc}\n      port: 1\n  ring: 1\n"
     );
     fs::write(
         pr_boundary.head.join(format!("streams/{max_stream}.yaml")),
@@ -614,6 +619,25 @@ fn exact_schema_parity_rejects_all_71_invalid_declaration_fixtures() {
         boundary_rep.is_ok(),
         "valid boundary corpus failed check: {:?}",
         boundary_rep.findings
+    );
+
+    // 4. W11 / D22: when installation.core is present, modelTokensPerDay > u32::MAX (4294967295)
+    //    must be rejected at PR check time so check never passes caps that charts/boundary rejects.
+    let pr_u32 = PrFixture::from_vocab("nordwerk");
+    pr_u32.replace_in_head(
+        "streams/lagerplanung.yaml",
+        "modelTokensPerDay: 2000000",
+        "modelTokensPerDay: 4294967296",
+    );
+    let u32_rep = pr_u32.run();
+    assert_eq!(u32_rep.status, CheckStatus::Failed);
+    assert!(
+        u32_rep
+            .findings
+            .iter()
+            .any(|f| f.code == "gateway-token-cap-exceeds-u32"),
+        "expected gateway-token-cap-exceeds-u32 finding, got {:?}",
+        u32_rep.findings
     );
 }
 

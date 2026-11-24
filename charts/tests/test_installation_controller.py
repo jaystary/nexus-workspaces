@@ -403,9 +403,11 @@ class InstallationControllerChartTests(unittest.TestCase):
                 self.assertNotIn("core", inst)
                 self._assert_common_hardening(docs, inst)
 
-                # ZERO ClusterSPIFFEID and ZERO spiffe-helper ConfigMap
+                # ZERO ClusterSPIFFEID, ZERO spiffe-helper ConfigMap, ZERO installation gateway CRDs
                 self.assertEqual(by_kind(docs, "ClusterSPIFFEID"), [])
                 self.assertEqual(by_kind(docs, "ConfigMap"), [])
+                self.assertEqual(by_kind(docs, "HTTPRoute"), [])
+                self.assertEqual(by_kind(docs, "AgentgatewayPolicy"), [])
 
                 dep = one_by_kind(docs, "Deployment")
                 pod_spec = dep["spec"]["template"]["spec"]
@@ -413,10 +415,11 @@ class InstallationControllerChartTests(unittest.TestCase):
                 c = pod_spec["containers"][0]
                 envs = env_map(c)
 
-                # ZERO kernel, SPIFFE, metering, or OTLP exporter env vars
+                # ZERO kernel, SPIFFE, gateway, metering, or OTLP exporter env vars
                 for name in envs:
                     self.assertFalse(name.startswith("WORKSPACE_CONTROLLER_KERNEL_"), f"standalone leaked {name}")
                     self.assertFalse(name.startswith("WORKSPACE_CONTROLLER_SPIFFE_"), f"standalone leaked {name}")
+                self.assertNotIn("WORKSPACE_CONTROLLER_GATEWAY_NAMESPACE", envs)
                 self.assertNotIn("WORKSPACE_CONTROLLER_METRICS_QUERY_URL", envs)
                 self.assertNotIn("WORKSPACE_CONTROLLER_METRICS_CA_BUNDLE_FILE", envs)
                 self.assertNotIn("WORKSPACE_CONTROLLER_USAGE_KINDS_JSON", envs)
@@ -432,10 +435,12 @@ class InstallationControllerChartTests(unittest.TestCase):
                     self.assertNotIn("spire", mount["mountPath"])
                     self.assertNotIn("kernel", mount["mountPath"])
 
-                # ZERO spire.spiffe.io RBAC rules
+                # ZERO spire.spiffe.io or agentgateway.dev/httproutes RBAC rules in standalone
                 cr = one_by_kind(docs, "ClusterRole")
                 for rule in cr["rules"]:
                     self.assertNotIn("spire.spiffe.io", rule["apiGroups"])
+                    self.assertNotIn("agentgateway.dev", rule["apiGroups"])
+                    self.assertNotIn("httproutes", rule["resources"])
 
                 # ZERO default-open ingress AND ZERO core.kernel / core.telemetry / metricsQuery NetworkPolicy rules
                 allow_np = {np["metadata"]["name"]: np for np in by_kind(docs, "NetworkPolicy")}[
@@ -487,7 +492,9 @@ class InstallationControllerChartTests(unittest.TestCase):
                 c = pod_spec["containers"][0]
                 envs = env_map(c)
 
-                # Exact kernel, SPIFFE, metering, and OTLP env vars matching Rust source constants
+                # Exact kernel, gateway, SPIFFE, metering, and OTLP env vars matching Rust source constants
+                gw_ns, _ = core["gateway"]["service"].split("/", 1)
+                self.assertEqual(envs["WORKSPACE_CONTROLLER_GATEWAY_NAMESPACE"]["value"], gw_ns)
                 self.assertEqual(envs["WORKSPACE_CONTROLLER_KERNEL_API_URL"]["value"], expected_kernel_url)
                 self.assertEqual(envs["WORKSPACE_CONTROLLER_KERNEL_URL"]["value"], expected_kernel_url)
                 self.assertEqual(
@@ -578,12 +585,74 @@ class InstallationControllerChartTests(unittest.TestCase):
                 )
                 self.assertEqual(spiffe["spec"]["podSelector"]["matchLabels"], ctrl_sel)
 
-                # ClusterRole includes read-only spire.spiffe.io/clusterspiffeids in kernel-integrated mode
+                # ClusterRole includes read-only spire.spiffe.io/clusterspiffeids and agentgateway/httproute detached-prune rules
                 cr = one_by_kind(docs, "ClusterRole")
                 spiffe_rules = [r for r in cr["rules"] if "spire.spiffe.io" in r["apiGroups"]]
                 self.assertEqual(len(spiffe_rules), 1)
                 self.assertEqual(spiffe_rules[0]["resources"], ["clusterspiffeids"])
                 self.assertEqual(set(spiffe_rules[0]["verbs"]), {"get", "list", "watch"})
+                agw_rules = [r for r in cr["rules"] if "agentgateway.dev" in r["apiGroups"]]
+                self.assertEqual(len(agw_rules), 1)
+                self.assertEqual(agw_rules[0]["resources"], ["agentgatewaypolicies"])
+                self.assertEqual(set(agw_rules[0]["verbs"]), {"get", "list", "watch"})
+                hr_rules = [
+                    r
+                    for r in cr["rules"]
+                    if "gateway.networking.k8s.io" in r["apiGroups"] and "httproutes" in r["resources"]
+                ]
+                self.assertEqual(len(hr_rules), 1)
+                self.assertEqual(set(hr_rules[0]["verbs"]), {"get", "list", "watch"})
+
+                # Installation-level agentgateway PreRouting + OIDC token proxy route & policy (WS2c, SPEC.md §5.2, U21 2A)
+                gw_cfg = core["gateway"]
+                gw_hrs = by_kind(docs, "HTTPRoute")
+                gw_pols = {p["metadata"]["name"]: p for p in by_kind(docs, "AgentgatewayPolicy")}
+                self.assertEqual(len(gw_hrs), 1)
+                token_hr = gw_hrs[0]
+                self.assertEqual(token_hr["metadata"]["name"], "workspace-identity-token-proxy")
+                self.assertEqual(token_hr["metadata"]["namespace"], gw_ns)
+                self.assertEqual(
+                    token_hr["spec"]["parentRefs"],
+                    [
+                        {
+                            "group": "gateway.networking.k8s.io",
+                            "kind": "Gateway",
+                            "name": gw_cfg["gatewayName"],
+                            "sectionName": "stream-mtls",
+                        }
+                    ],
+                )
+                self.assertEqual(
+                    token_hr["spec"]["rules"][0]["matches"],
+                    [{"path": {"type": "Exact", "value": inst["identity"]["tokenProxyPath"]}, "method": "POST"}],
+                )
+                self.assertEqual(
+                    token_hr["spec"]["rules"][0]["backendRefs"],
+                    [{"group": "agentgateway.dev", "kind": "AgentgatewayBackend", "name": gw_cfg["identityBackend"]}],
+                )
+                self.assertEqual(set(gw_pols.keys()), {"workspace-gateway-prerouting", "workspace-identity-token-proxy"})
+                pre = gw_pols["workspace-gateway-prerouting"]
+                self.assertEqual(pre["metadata"]["namespace"], gw_ns)
+                self.assertEqual(pre["spec"]["traffic"]["phase"], "PreRouting")
+                pre_req = pre["spec"]["traffic"]["transformation"]["request"]
+                # Crucial: x-agw-verified-stream MUST NOT be in `remove` (agentgateway runs `set` before `remove`!).
+                self.assertNotIn("x-agw-verified-stream", pre_req["remove"])
+                for spoof_hdr in (
+                    "x-workspace-stream",
+                    "x-forwarded-for",
+                    "x-forwarded-client-cert",
+                    "x-forwarded-host",
+                    "x-forwarded-proto",
+                    "forwarded",
+                ):
+                    self.assertIn(spoof_hdr, pre_req["remove"])
+                self.assertEqual(pre_req["set"][0]["name"], "x-agw-verified-stream")
+                self.assertIn(f"spiffe://{core['trustDomain']}/stream/", pre_req["set"][0]["value"])
+                tok_pol = gw_pols["workspace-identity-token-proxy"]
+                self.assertEqual(tok_pol["metadata"]["namespace"], gw_ns)
+                tok_expr = tok_pol["spec"]["traffic"]["authorization"]["policy"]["matchExpressions"][0]
+                self.assertNotIn("!has(source.spiffeId)", tok_expr)
+                self.assertIn(f"spiffe://{core['trustDomain']}/stream/", tok_expr)
 
                 # NetworkPolicy includes core.kernel + core.telemetry egress AND metrics scrape from telemetryNs
                 allow_np = {np["metadata"]["name"]: np for np in by_kind(docs, "NetworkPolicy")}[
@@ -994,6 +1063,7 @@ class InstallationControllerChartTests(unittest.TestCase):
         beta["installation"]["entry"]["domain"] = "streams.solaris.example.net"
         beta["installation"]["core"]["kernel"]["service"] = "k-solaris/k-api"
         beta["installation"]["core"]["kernel"]["podSelector"] = {"ws.solaris.example.net/app": "k-node"}
+        beta["installation"]["core"]["gateway"]["service"] = "gw-solaris/gw-svc"
         beta["installation"]["core"]["telemetry"]["service"] = "obs-solaris/obs-svc"
         beta["installation"]["core"]["telemetry"]["podSelector"] = {"ws.solaris.example.net/app": "obs-pod"}
         beta["installation"]["core"]["trustDomain"] = "trust.solaris.example.net"
@@ -1066,6 +1136,7 @@ class InstallationControllerChartTests(unittest.TestCase):
                 ("kern-sys", "<KERN_NS>"),
                 ("kernel-api", "<KERN_SVC>"),
                 ("kernel-node", "<KERN_APP>"),
+                ("edge-gw", "<GW_NS>"),
                 ("obs-sys", "<OTEL_NS>"),
                 ("otel-collector", "<OTEL_SVC>"),
                 ("nordwerk", "<FACTORY>"),
@@ -1114,6 +1185,7 @@ class InstallationControllerChartTests(unittest.TestCase):
                 ("k-solaris", "<KERN_NS>"),
                 ("k-api", "<KERN_SVC>"),
                 ("k-node", "<KERN_APP>"),
+                ("gw-solaris", "<GW_NS>"),
                 ("obs-solaris", "<OTEL_NS>"),
                 ("obs-svc", "<OTEL_SVC>"),
                 ("obs-pod", "<OTEL_SVC>"),

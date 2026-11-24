@@ -1,0 +1,37 @@
+# Feature: WS2c
+# Universal defaults for the throwaway-host Core Gateway add-on (W7: zero fixture names, zero secrets,
+# zero host IPv4 literals). Every container image is digest-pinned and matches deps.txt verbatim.
+namespace: ws-core
+identityNamespace: id-sys
+identityService: keycloak
+identityPort: 8443
+identityCaConfigMap: identity-ca
+identityCaKey: ca.crt
+
+trustDomain: throwaway.example.invalid
+kernelSpiffeId: spiffe://throwaway.example.invalid/core/kernel
+
+gatewayClassName: agentgateway
+gatewayName: model-gateway
+internalGatewayName: model-gateway-internal
+hostedBackendName: hosted-models
+selfHostedBackendName: self-hosted-models
+identityBackendName: identity-token-endpoint
+rateLimitServiceName: gateway-ratelimit
+rateLimitDomain: workspace-tokens
+
+spire:
+  csiDriver: csi.spiffe.io
+  socketMountPath: /var/run/spire/sockets
+  socketName: spire-agent.sock
+
+images:
+  agentgatewayController: cr.agentgateway.dev/controller:v1.7.0@sha256:87c1363bf0cbc7fdb375866e592294114c8763097d2d0c9fc45fcb1fe00a4ab8
+  agentgatewayProxy:
+    registry: cr.agentgateway.dev
+    repository: agentgateway
+    tag: v1.7.0
+    digest: sha256:60216aafb03d37f94e952ff3d51d2f630a65b10ecaebdc0a864882f92610c45b
+  ratelimit: docker.io/envoyproxy/ratelimit:3dfe2f9a@sha256:c695e3a40d6047621ed05346147f23c919beb50a7943b1e32a241b549362a93f
+  valkey: docker.io/valkey/valkey:8.1.11-alpine@sha256:2602ace2be6569bc2bbb06f873776516ab9089821525be34f4305c67eb9db02a
+  python: docker.io/library/python:3.14.10-alpine3.24@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67

@@ -47,6 +47,15 @@ installation:
       port: 8888
       podSelector:
         sl.example.net/service: proxy-router
+      gatewayName: proxy-router
+      hostedBackend: sl-external-llm
+      selfHostedBackend: sl-local-llm
+      identityBackend: sl-idp-token
+      identityTokenPath: /oauth2/token
+      tokenLimitService:
+        name: sl-quota-rls
+        port: 8082
+        domain: sl-tokens
     telemetry:
       service: tele-sys/trace-ingest
       port: 4318

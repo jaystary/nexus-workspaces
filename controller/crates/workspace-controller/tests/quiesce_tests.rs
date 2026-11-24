@@ -1734,6 +1734,14 @@ installation:
       port: 8443
       podSelector:
         app: gateway
+      gatewayName: model-gateway
+      hostedBackend: hosted-models
+      selfHostedBackend: self-hosted-models
+      identityBackend: identity-token
+      tokenLimitService:
+        name: token-rls
+        port: 8081
+        domain: alder-tokens
     telemetry:
       service: core-ns/otel-collector
       port: 4318

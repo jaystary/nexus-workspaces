@@ -139,6 +139,14 @@ PriorityClasses, syncer APF, and CEL ValidatingAdmissionPolicies.
 {{- end -}}
 {{- end -}}
 
+{{- define "installation.validateRfc1035Label" -}}
+{{- $name := .name -}}
+{{- $val := .value -}}
+{{- if or (not (kindIs "string" $val)) (not (regexMatch "^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$" $val)) -}}
+  {{- fail (printf "%s must be a valid RFC 1035 DNS label, got %q" $name $val) -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "installation.validateDnsSubdomain" -}}
 {{- $name := .name -}}
 {{- $val := .value -}}
@@ -239,8 +247,13 @@ helpers for the workspace-controller Deployment, Service, RBAC, NetworkPolicies,
 {{- define "installation.validateAbsPath" -}}
 {{- $name := .name -}}
 {{- $val := .value -}}
-{{- if or (not (kindIs "string" $val)) (empty $val) (not (hasPrefix "/" $val)) (contains ".." $val) (regexMatch "[[:space:]]" $val) -}}
-  {{- fail (printf "%s must be an absolute path without whitespace or '..' segments, got %q" $name $val) -}}
+{{- if or (not (kindIs "string" $val)) (lt (len $val) 2) (not (regexMatch "^/[A-Za-z0-9._~-]+(/[A-Za-z0-9._~-]+)*$" $val)) -}}
+  {{- fail (printf "%s must be a clean non-root absolute path without whitespace, empty segments, query, fragment, or percent-encoding, got %q" $name $val) -}}
+{{- end -}}
+{{- range $seg := splitList "/" (trimPrefix "/" $val) -}}
+  {{- if or (eq $seg ".") (eq $seg "..") -}}
+    {{- fail (printf "%s must not contain '.' or '..' path traversal segments, got %q" $name $val) -}}
+  {{- end -}}
 {{- end -}}
 {{- $val -}}
 {{- end -}}

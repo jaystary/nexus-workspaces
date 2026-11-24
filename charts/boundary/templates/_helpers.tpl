@@ -26,6 +26,10 @@ true
 {{- if empty .Values.stream -}}
 {{- fail "stream values are required" -}}
 {{- end -}}
+{{- $streamName := required "stream.name is required" .Values.stream.name -}}
+{{- if or (not (kindIs "string" $streamName)) (not (regexMatch "^[a-z]([a-z0-9-]{0,33}[a-z0-9])?$" $streamName)) -}}
+{{- fail (printf "stream.name must be an RFC 1035 label of 1..=35 characters (^[a-z]([a-z0-9-]{0,33}[a-z0-9])?$), got %q" $streamName) -}}
+{{- end -}}
 {{- $instName := required "installation.name is required" .Values.installation.name -}}
 {{- include "boundary.validateDnsLabel" (dict "name" "installation.name" "value" $instName) -}}
 {{- if and .Values.stream.usesKernel (ne (include "boundary.hasCore" .) "true") -}}
@@ -66,6 +70,17 @@ true
 {{- end -}}
 {{- if not (regexMatch "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$" $val) -}}
 {{- fail (printf "%s must be a valid RFC 1123 DNS label, got %q" $name $val) -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "boundary.validateRfc1035Label" -}}
+{{- $name := .name -}}
+{{- $val := .value -}}
+{{- if not (kindIs "string" $val) -}}
+{{- fail (printf "%s must be a string matching an RFC 1035 DNS label, got %v (%T)" $name $val $val) -}}
+{{- end -}}
+{{- if not (regexMatch "^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$" $val) -}}
+{{- fail (printf "%s must be a valid RFC 1035 DNS label, got %q" $name $val) -}}
 {{- end -}}
 {{- end -}}
 

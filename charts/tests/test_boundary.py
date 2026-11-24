@@ -555,6 +555,10 @@ def audit_boundary_manifests(
                     violations.append(f"W3_FACTORY_METADATA {kind}/{obj_name}: forbidden key {k!r}")
 
         for hit in _collect_forbidden_keys(doc, _is_w21_forbidden_key):
+            # AgentgatewayPolicy v1alpha1 upstream CRD uses `spec.traffic.rateLimit` for token-cap enforcement
+            # (not currency/billing rate or Task budget; W21 still forbids `rate` everywhere else).
+            if kind == "AgentgatewayPolicy" and hit == "spec.traffic.rateLimit":
+                continue
             violations.append(f"W21_FORBIDDEN_KEY {kind}/{obj_name}: {hit}")
 
         key = (kind, obj_name, obj_ns)
@@ -577,6 +581,10 @@ def audit_boundary_manifests(
             ("argoproj.io", "AppProject"),
             ("argoproj.io", "Application"),
         }
+        gateway_scoped_gks = {
+            ("gateway.networking.k8s.io", "HTTPRoute"),
+            ("agentgateway.dev", "AgentgatewayPolicy"),
+        }
         if gk == ("", "Namespace"):
             if obj_name != ns:
                 violations.append(f"W1_NAMESPACE_NAME: expected {ns!r}, found {obj_name!r}")
@@ -594,6 +602,18 @@ def audit_boundary_manifests(
                     violations.append(
                         f"W1_OBJECT_NAMESPACE {kind}/{obj_name}: expected {expected_del_ns!r}, found {obj_ns!r}"
                     )
+            elif gk in gateway_scoped_gks:
+                core_obj = inst.get("core")
+                if not isinstance(core_obj, dict):
+                    violations.append(
+                        f"W1_OBJECT_NAMESPACE {kind}/{obj_name}: gateway object rendered without installation.core"
+                    )
+                else:
+                    expected_gw_ns, _ = _split_service(core_obj["gateway"]["service"])
+                    if obj_ns != expected_gw_ns:
+                        violations.append(
+                            f"W1_OBJECT_NAMESPACE {kind}/{obj_name}: expected {expected_gw_ns!r}, found {obj_ns!r}"
+                        )
             elif obj_ns != ns:
                 violations.append(f"W1_OBJECT_NAMESPACE {kind}/{obj_name}: expected {ns!r}, found {obj_ns!r}")
             if "Prune=false" in str(sync_opts) or "Delete=false" in str(sync_opts):
@@ -621,7 +641,11 @@ def audit_boundary_manifests(
     if lifecycle != "detached":
         if has_core:
             expected_objects.add(("ClusterSPIFFEID", f"workspace-stream-{name}"))
-            expected_objects.add(("ConfigMap", f"workspace-gateway-{name}"))
+            expected_objects.add(("HTTPRoute", f"workspace-stream-{name}-models"))
+            expected_objects.add(("AgentgatewayPolicy", f"workspace-stream-{name}"))
+            classes = inst["dataClasses"]
+            if classes.index(stream["dataClass"]) > classes.index(inst["hostedModelClearance"]):
+                expected_objects.add(("AgentgatewayPolicy", f"workspace-{name}-hosted-deny"))
         expected_objects.add(("AppProject", ns))
         expected_objects.add(("FlowSchema", f"workspace-syncer-{name}"))
         if stream["pool"] == "own":
@@ -1403,6 +1427,9 @@ class BoundaryAndVClusterValuesTests(unittest.TestCase):
         # Set distinct port values on alpha so every input port maps 1-to-1 to beta without colliding with 8443/1053/53.
         inst_alpha["installation"]["host"]["dns"]["port"] = 5301
         inst_alpha["installation"]["core"]["gateway"]["port"] = 18001
+        inst_alpha["installation"]["core"]["gateway"]["tokenLimitService"]["port"] = 18007
+        inst_alpha["installation"]["core"]["gateway"]["kernelExtAuth"]["port"] = 18008
+        inst_alpha["installation"]["core"]["gateway"]["kernelExtProc"]["port"] = 18009
         inst_alpha["installation"]["core"]["telemetry"]["port"] = 18002
         inst_alpha["installation"]["core"]["kernel"]["port"] = 18003
         inst_alpha["installation"]["identity"]["port"] = 18004
@@ -1437,6 +1464,13 @@ class BoundaryAndVClusterValuesTests(unittest.TestCase):
                 ("edge-gw", "egress-ns"),
                 ("model-gateway", "egress-svc"),
                 ("edge-gateway", "egress-pod"),
+                ("nw-hosted-models", "mr-ext-llm"),
+                ("nw-self-hosted-models", "mr-local-llm"),
+                ("nw-identity-token", "mr-oidc-token"),
+                ("nw-token-rls", "mr-quota-rls"),
+                ("nw-tokens", "mr-tokens"),
+                ("nw-kernel-authz", "mr-engine-authz"),
+                ("nw-kernel-grant-proc", "mr-engine-proc"),
                 ("obs-sys", "metrics-ns"),
                 ("otel-collector", "span-sink"),
                 ("edge-entry", "ingress-ns"),
@@ -1457,6 +1491,9 @@ class BoundaryAndVClusterValuesTests(unittest.TestCase):
             18004: 28004,
             18005: 28005,
             18006: 28006,
+            18007: 28007,
+            18008: 28008,
+            18009: 28009,
         }
 
         inst_beta = _substitute_tokens(copy.deepcopy(inst_alpha), string_replacements)
@@ -1466,6 +1503,9 @@ class BoundaryAndVClusterValuesTests(unittest.TestCase):
         }
         inst_beta["installation"]["host"]["dns"]["port"] = 6301
         inst_beta["installation"]["core"]["gateway"]["port"] = 28001
+        inst_beta["installation"]["core"]["gateway"]["tokenLimitService"]["port"] = 28007
+        inst_beta["installation"]["core"]["gateway"]["kernelExtAuth"]["port"] = 28008
+        inst_beta["installation"]["core"]["gateway"]["kernelExtProc"]["port"] = 28009
         inst_beta["installation"]["core"]["telemetry"]["port"] = 28002
         inst_beta["installation"]["core"]["kernel"]["port"] = 28003
         inst_beta["installation"]["identity"]["port"] = 28004
@@ -1957,6 +1997,7 @@ class BoundaryAndVClusterValuesTests(unittest.TestCase):
                 self.assertEqual(audit_rendered_vcluster_values(v_vals, sa_inst["installation"], sa_stream["stream"], self.compliance), [])
                 self.assertFalse(any(d.get("kind") == "ClusterSPIFFEID" for d in b_docs))
                 self.assertFalse(any(d.get("metadata", {}).get("name") == "allow-workload-to-core" for d in b_docs))
+                self.assertFalse(any(d.get("kind") in ("HTTPRoute", "AgentgatewayPolicy") for d in b_docs))
                 self.assertFalse(
                     any(
                         d.get("kind") == "ConfigMap"

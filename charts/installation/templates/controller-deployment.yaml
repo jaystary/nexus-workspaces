@@ -100,6 +100,7 @@ mount, full WS8a/WS8b/WS8c SPIFFE mTLS and OTLP configuration) modes (SPEC.md §
 {{- end -}}
 {{- $kernelUrl := "" -}}
 {{- $telemetryUrl := "" -}}
+{{- $gatewayNs := "" -}}
 {{- $ctrlSpiffeId := "" -}}
 {{- $kernelSpiffeId := "" -}}
 {{- $spireMode := "" -}}
@@ -119,6 +120,7 @@ mount, full WS8a/WS8b/WS8c SPIFFE mTLS and OTLP configuration) modes (SPEC.md §
 {{- if $hasCore -}}
   {{- $kernelUrl = include "installation.serviceUrl" (dict "name" "installation.core.kernel" "scheme" "https" "service" $inst.core.kernel.service "port" $inst.core.kernel.port) -}}
   {{- $telemetryUrl = include "installation.serviceUrl" (dict "name" "installation.core.telemetry" "scheme" "http" "service" $inst.core.telemetry.service "port" $inst.core.telemetry.port) -}}
+  {{- $gatewayNs = include "installation.serviceNamespace" (dict "name" "installation.core.gateway.service" "value" $inst.core.gateway.service) -}}
   {{- $ctrlSpiffeId = include "installation.validatedControllerSpiffeId" . -}}
   {{- $kernelSpiffeId = include "installation.validatedKernelSpiffeId" . -}}
   {{- $spireCfg := $ctrlVals.spire | default dict -}}
@@ -332,6 +334,8 @@ spec:
               value: /var/run/nexus/ca/identity/ca.crt
             {{- end }}
             {{- if $hasCore }}
+            - name: WORKSPACE_CONTROLLER_GATEWAY_NAMESPACE
+              value: {{ $gatewayNs | quote }}
             - name: WORKSPACE_CONTROLLER_KERNEL_API_URL
               value: {{ $kernelUrl | quote }}
             - name: WORKSPACE_CONTROLLER_KERNEL_URL

@@ -1,5 +1,5 @@
 # Maintenance-gate ledger for every external toolchain, tool, action, crate, chart, and image.
-# Feature: WS0b, WS1a, WS4a, WS6, WS8a, WS9, WS-INST-1, WS-INST-3
+# Feature: WS0b, WS1a, WS2c, WS4a, WS6, WS8a, WS9, WS-INST-1, WS-INST-3
 #
 # Gate rules (AGENTS.md; kernel REPORT.md section 8.2):
 #   - Not archived; a commit within 6 months; a release within 12 months
@@ -124,3 +124,17 @@ image | docker.io/valkey/valkey | 8.1.11-alpine@sha256:2602ace2be6569bc2bbb06f87
 # Minimal core metrics query endpoint (Prometheus v3.16.0, Apache-2.0) and kube-state-metrics (v2.20.0, Apache-2.0).
 image | docker.io/prom/prometheus | v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06 | 2026-11-05 | 67788 | prometheus (org) | Apache-2.0 | pass | https://github.com/prometheus/prometheus/releases/tag/v3.16.0
 image | registry.k8s.io/kube-state-metrics/kube-state-metrics | v2.20.0@sha256:42cfe3723a5f058171c627537fb57a3ea0f26e4380fa18555a95cb1a1b4cfc5b | 2026-08-18 | 6241 | kubernetes (org) | Apache-2.0 | pass | https://github.com/kubernetes/kube-state-metrics/releases/tag/v2.20.0
+
+# Feature: WS2c — Core Gateway (agentgateway v1.7.0, Apache-2.0, LF Projects, LLC) and shared 24h
+# Envoy rls.proto token counter (envoyproxy/ratelimit 3dfe2f9a, Apache-2.0, CNCF, paired with
+# BSD-3-Clause Valkey 8.1.11-alpine above; owner decision 2026-11-24 admitting commit-hash release
+# cadence under exception:owner-2026-11-24 because Kuadrant/limitador v2.6.0 ignores per-descriptor
+# hits_addend and limitOverride required by agentgateway v1.7.0).
+# Verified OCI Helm chart digests:
+# - cr.agentgateway.dev/charts/agentgateway-crds:v1.7.0@sha256:946b739c0fcda4d47a72d1589d184b6fd507772e733cbedf02789bafd0468064
+# - cr.agentgateway.dev/charts/agentgateway:v1.7.0@sha256:40340d639e35206317c934e9af3e29575cf7c5377b2940679732baac6e108c15
+chart | agentgateway-crds | 1.7.0 | 2026-10-27 | 6385 | agentgateway (org; LF Projects, LLC) | Apache-2.0 | pass | https://github.com/agentgateway/agentgateway/releases/tag/v1.7.0
+chart | agentgateway | 1.7.0 | 2026-10-27 | 6385 | agentgateway (org; LF Projects, LLC) | Apache-2.0 | pass | https://github.com/agentgateway/agentgateway/releases/tag/v1.7.0
+image | cr.agentgateway.dev/agentgateway | v1.7.0@sha256:60216aafb03d37f94e952ff3d51d2f630a65b10ecaebdc0a864882f92610c45b | 2026-10-27 | 6385 | agentgateway (org; LF Projects, LLC) | Apache-2.0 | pass | https://github.com/agentgateway/agentgateway/releases/tag/v1.7.0
+image | cr.agentgateway.dev/controller | v1.7.0@sha256:87c1363bf0cbc7fdb375866e592294114c8763097d2d0c9fc45fcb1fe00a4ab8 | 2026-10-27 | 6385 | agentgateway (org; LF Projects, LLC) | Apache-2.0 | pass | https://github.com/agentgateway/agentgateway/releases/tag/v1.7.0
+image | docker.io/envoyproxy/ratelimit | 3dfe2f9a@sha256:c695e3a40d6047621ed05346147f23c919beb50a7943b1e32a241b549362a93f | 2026-11-13 | 2720 | envoyproxy (org; CNCF) | Apache-2.0 | exception:owner-2026-11-24 | https://github.com/envoyproxy/ratelimit/commit/3dfe2f9a

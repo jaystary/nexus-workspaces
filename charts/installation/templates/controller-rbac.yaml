@@ -211,6 +211,23 @@ rules:
       - get
       - list
       - watch
+  # Feature: WS2c, WS7 — read-only agentgateway v1.7.0 per-Stream HTTPRoute and AgentgatewayPolicy detached-prune verification (kernel-integrated mode only).
+  - apiGroups:
+      - gateway.networking.k8s.io
+    resources:
+      - httproutes
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - agentgateway.dev
+    resources:
+      - agentgatewaypolicies
+    verbs:
+      - get
+      - list
+      - watch
   {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1

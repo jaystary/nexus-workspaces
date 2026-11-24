@@ -1,4 +1,3 @@
-# Invalid counter-example: host apiServerEgress=cniEntity must not set apiServerPort
 installation:
   capacity:
     cpu: '64'
@@ -13,10 +12,18 @@ installation:
   core:
     controllerSpiffeId: spiffe://trust.nordwerk.example.org/core/workspace-controller
     gateway:
+      gatewayName: model-gateway
+      hostedBackend: nw-hosted-models
+      identityBackend: nw-identity-token
       podSelector:
         app.kubernetes.io/name: edge-gateway
       port: 8080
+      selfHostedBackend: nw-self-hosted-models
       service: edge-gw/model-gateway
+      tokenLimitService:
+        domain: nw-tokens
+        name: nw-token-rls
+        port: 8081
     kernel:
       podSelector:
         app.kubernetes.io/name: kernel-node
@@ -75,13 +82,13 @@ installation:
     statusContext: workspace
   host:
     apiServerEgress: cniEntity
+    apiServerPort: 6443
     cniPolicyKind: CiliumNetworkPolicy
     dns:
       namespace: kube-system
       podSelector:
         k8s-app: kube-dns
       port: 53
-    apiServerPort: 6443
   hostedModelClearance: normal
   identity:
     adminUrl: https://id.nordwerk.example.org/admin/realms/nordwerk

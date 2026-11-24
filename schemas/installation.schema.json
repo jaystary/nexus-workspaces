@@ -291,7 +291,7 @@
               "$ref": "#/$defs/coreServiceEndpoint"
             },
             "gateway": {
-              "$ref": "#/$defs/coreServiceEndpoint"
+              "$ref": "#/$defs/coreGatewayEndpoint"
             },
             "telemetry": {
               "$ref": "#/$defs/coreServiceEndpoint"
@@ -755,6 +755,12 @@
       "maxLength": 127,
       "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
     },
+    "rfc1035ServiceName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 63,
+      "pattern": "^[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$"
+    },
     "namespacedServiceName": {
       "type": "string",
       "minLength": 3,
@@ -800,7 +806,7 @@
       "type": "string",
       "minLength": 2,
       "maxLength": 512,
-      "pattern": "^/(?:[A-Za-z0-9._~-]+(?:/[A-Za-z0-9._~-]+)*)$"
+      "pattern": "^(?:/(?:[A-Za-z0-9_~-][A-Za-z0-9._~-]*|\\.[A-Za-z0-9_~-][A-Za-z0-9._~-]*|\\.\\.[A-Za-z0-9._~-]+))+$"
     },
     "spiffeId": {
       "type": "string",
@@ -864,6 +870,99 @@
         },
         "podSelector": {
           "$ref": "#/$defs/k8sLabelMap"
+        }
+      }
+    },
+    "gatewayServicePort": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "port"
+      ],
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/rfc1035ServiceName"
+        },
+        "port": {
+          "$ref": "#/$defs/portNumber"
+        }
+      }
+    },
+    "gatewayTokenLimitService": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "port",
+        "domain"
+      ],
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/rfc1035ServiceName"
+        },
+        "port": {
+          "$ref": "#/$defs/portNumber"
+        },
+        "domain": {
+          "$ref": "#/$defs/dnsLabel"
+        }
+      }
+    },
+    "coreGatewayEndpoint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "service",
+        "port",
+        "podSelector",
+        "gatewayName",
+        "hostedBackend",
+        "selfHostedBackend",
+        "identityBackend",
+        "tokenLimitService"
+      ],
+      "properties": {
+        "service": {
+          "$ref": "#/$defs/namespacedServiceName"
+        },
+        "port": {
+          "$ref": "#/$defs/portNumber"
+        },
+        "podSelector": {
+          "$ref": "#/$defs/k8sLabelMap"
+        },
+        "gatewayName": {
+          "$ref": "#/$defs/rfc1035ServiceName",
+          "description": "Gateway API Gateway resource name in core.gateway.service's namespace (agentgateway v1.7.0 strict SPIFFE mTLS listener stream-mtls)."
+        },
+        "hostedBackend": {
+          "$ref": "#/$defs/rfc1035ServiceName",
+          "description": "AgentgatewayBackend resource name in core.gateway.service's namespace for hosted models (W10)."
+        },
+        "selfHostedBackend": {
+          "$ref": "#/$defs/rfc1035ServiceName",
+          "description": "AgentgatewayBackend resource name in core.gateway.service's namespace for self-hosted models."
+        },
+        "identityBackend": {
+          "$ref": "#/$defs/rfc1035ServiceName",
+          "description": "AgentgatewayBackend resource name in core.gateway.service's namespace proxying identity.tokenProxyPath (SPEC.md section 5.2)."
+        },
+        "identityTokenPath": {
+          "$ref": "#/$defs/urlPath",
+          "description": "Optional upstream token endpoint path written via HTTPRoute URLRewrite on identity.tokenProxyPath."
+        },
+        "tokenLimitService": {
+          "$ref": "#/$defs/gatewayTokenLimitService",
+          "description": "Shared 24h Envoy rls.proto token-cap Service coordinate and domain in core.gateway.service's namespace (W11)."
+        },
+        "kernelExtAuth": {
+          "$ref": "#/$defs/gatewayServicePort",
+          "description": "Optional fail-closed Envoy ext_authz gRPC Service in core.gateway.service's namespace attached to usesKernel Streams (N39)."
+        },
+        "kernelExtProc": {
+          "$ref": "#/$defs/gatewayServicePort",
+          "description": "Optional fail-closed Envoy ext_proc gRPC Service in core.gateway.service's namespace attached to usesKernel Streams (D5, N49b)."
         }
       }
     },

@@ -537,7 +537,12 @@ def audit_host_appproject(
     cni_group = CNI_KIND_TO_GROUP.get(cni_kind)
     if cni_group is None:
         violations.append(f"W19_UNKNOWN_CNI_KIND: {cni_kind!r}")
-    expected_ns_wl = BASE_NAMESPACE_WHITELIST | ({(cni_group, cni_kind)} if cni_group else set())
+    core_gateway_wl: set[tuple[str, str]] = (
+        {("gateway.networking.k8s.io", "HTTPRoute"), ("agentgateway.dev", "AgentgatewayPolicy")}
+        if isinstance(installation.get("core"), dict)
+        else set()
+    )
+    expected_ns_wl = BASE_NAMESPACE_WHITELIST | ({(cni_group, cni_kind)} if cni_group else set()) | core_gateway_wl
     if not isinstance(ns_wl, list) or not ns_wl:
         violations.append("W19_NAMESPACE_WHITELIST_EMPTY: namespaceResourceWhitelist must be non-empty")
     else:
@@ -949,8 +954,8 @@ class InstallationArgoCDChartTests(unittest.TestCase):
             with self.subTest(fixture=label):
                 self.assertEqual(
                     len(docs),
-                    39,
-                    f"{label}: expected ApplicationSet, AppProject, 2 PriorityClasses, 1 PLC, 9 VAPs, 9 VAPBindings, 1 PrometheusRule, and 15 kernel-integrated controller manifests",
+                    42,
+                    f"{label}: expected ApplicationSet, AppProject, 2 PriorityClasses, 1 PLC, 9 VAPs, 9 VAPBindings, 1 PrometheusRule, 15 kernel-integrated controller manifests, and 3 installation gateway manifests",
                 )
                 self.assertEqual(
                     {d["kind"] for d in docs},
@@ -974,6 +979,8 @@ class InstallationArgoCDChartTests(unittest.TestCase):
                         "NetworkPolicy",
                         "CiliumNetworkPolicy",
                         "ClusterSPIFFEID",
+                        "AgentgatewayPolicy",
+                        "HTTPRoute",
                     },
                 )
 

@@ -397,6 +397,12 @@ pub fn is_namespaced_dns_label(raw: &str) -> bool {
     !name.contains('/') && is_dns_label(ns) && is_dns_label(name)
 }
 
+/// Validates an RFC 1035 Kubernetes Service name (`1..=63`, starts with `[a-z]`).
+#[must_use]
+pub fn is_rfc1035_service_name(raw: &str) -> bool {
+    validate_rfc1035_label(raw, MAX_DNS_LABEL_LEN).is_ok()
+}
+
 /// Validates `namespace/service` where namespace is RFC 1123 and service is RFC 1035 (`3..=127`).
 #[must_use]
 pub fn is_namespaced_service_name(raw: &str) -> bool {
@@ -726,6 +732,8 @@ pub fn is_url_path(raw: &str) -> bool {
     };
     rest.split('/').all(|seg| {
         !seg.is_empty()
+            && seg != "."
+            && seg != ".."
             && seg
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-'))

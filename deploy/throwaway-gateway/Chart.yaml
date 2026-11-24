@@ -1,0 +1,12 @@
+# Feature: WS2c
+apiVersion: v2
+name: throwaway-gateway
+description: >-
+  Core Gateway add-on for the single-node throwaway host, beside deploy/throwaway-host:
+  pinned agentgateway v1.7.0 controller and CRDs, strict SPIFFE-only Stream Gateway (2A),
+  separate internal W9 Gateway, envoyproxy/ratelimit + Valkey shared 24h token counter (1B),
+  and a read-only mock OpenAI-compatible LLM echo backend for live U21 verification.
+  Single node only; not for production.
+type: application
+version: 0.1.0
+appVersion: "1.7.0"

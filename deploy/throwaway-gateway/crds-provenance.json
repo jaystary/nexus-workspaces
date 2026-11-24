@@ -1,0 +1,59 @@
+{
+  "feature": "WS2c",
+  "crds": {
+    "gateway-api-httproutes.yaml": {
+      "repository": "https://github.com/kubernetes-sigs/gateway-api",
+      "tag": "v1.7.0",
+      "releaseDate": "2026-10-29",
+      "license": "Apache-2.0",
+      "sourceUrl": "https://raw.githubusercontent.com/kubernetes-sigs/gateway-api/v1.7.0/config/crd/experimental/gateway.networking.k8s.io_httproutes.yaml",
+      "sha256": "sha256:6a7f6ea5b7f05ff659a5fc861bd4fc84877dc29d2c48c0a626f1759ef39a46d1"
+    },
+    "gateway-api-referencegrants.yaml": {
+      "repository": "https://github.com/kubernetes-sigs/gateway-api",
+      "tag": "v1.7.0",
+      "releaseDate": "2026-10-29",
+      "license": "Apache-2.0",
+      "sourceUrl": "https://raw.githubusercontent.com/kubernetes-sigs/gateway-api/v1.7.0/config/crd/experimental/gateway.networking.k8s.io_referencegrants.yaml",
+      "sha256": "sha256:49ff28e27cbf477c418053299693c6038500e772d2272635139fb27f35fb2846"
+    },
+    "agentgateway-agentgatewaybackends.yaml": {
+      "repository": "https://github.com/agentgateway/agentgateway",
+      "tag": "v1.7.0",
+      "releaseDate": "2026-10-27",
+      "license": "Apache-2.0",
+      "sourceUrl": "oci://cr.agentgateway.dev/charts/agentgateway-crds:v1.7.0@sha256:946b739c0fcda4d47a72d1589d184b6fd507772e733cbedf02789bafd0468064#agentgateway.dev_agentgatewaybackends.yaml",
+      "sha256": "sha256:d53da4473c9e806547f999c3c697e72d178e613e84f6080304ac37cf0cef5b74",
+      "upstreamSha256": "sha256:1280d0bbdd1fcbd6985ce92b95ee389cc9e3a904c0afaef535fbf212fd0303c1",
+      "sanitized": "removed unused provider doc strings and unused provider schema branches for repository hygiene"
+    },
+    "agentgateway-agentgatewaymodels.yaml": {
+      "repository": "https://github.com/agentgateway/agentgateway",
+      "tag": "v1.7.0",
+      "releaseDate": "2026-10-27",
+      "license": "Apache-2.0",
+      "sourceUrl": "oci://cr.agentgateway.dev/charts/agentgateway-crds:v1.7.0@sha256:946b739c0fcda4d47a72d1589d184b6fd507772e733cbedf02789bafd0468064#agentgateway.dev_agentgatewaymodels.yaml",
+      "sha256": "sha256:71945213bc6f323cfa8023d07fe5556c6dc1fe40a65c4af04975518844be0567",
+      "upstreamSha256": "sha256:4774542004765e5e29ff8ebbbd46a5c8d663382005cfa5ca71a5b55ee401c453",
+      "sanitized": "removed unused provider doc strings and unused provider schema branches for repository hygiene"
+    },
+    "agentgateway-agentgatewayparameters.yaml": {
+      "repository": "https://github.com/agentgateway/agentgateway",
+      "tag": "v1.7.0",
+      "releaseDate": "2026-10-27",
+      "license": "Apache-2.0",
+      "sourceUrl": "oci://cr.agentgateway.dev/charts/agentgateway-crds:v1.7.0@sha256:946b739c0fcda4d47a72d1589d184b6fd507772e733cbedf02789bafd0468064#agentgateway.dev_agentgatewayparameters.yaml",
+      "sha256": "sha256:959d8bdc92e15faf840107b8b214d58b7cd2f8598354db47b570284232c10e27"
+    },
+    "agentgateway-agentgatewaypolicies.yaml": {
+      "repository": "https://github.com/agentgateway/agentgateway",
+      "tag": "v1.7.0",
+      "releaseDate": "2026-10-27",
+      "license": "Apache-2.0",
+      "sourceUrl": "oci://cr.agentgateway.dev/charts/agentgateway-crds:v1.7.0@sha256:946b739c0fcda4d47a72d1589d184b6fd507772e733cbedf02789bafd0468064#agentgateway.dev_agentgatewaypolicies.yaml",
+      "sha256": "sha256:293c6c181f77e6b401417ef122ed642546a34156357a6659213b1a8d7fc13231",
+      "upstreamSha256": "sha256:31f3a78d193edea91b0f707838614d268c2d557450b84b7d5a189eb80d11c265",
+      "sanitized": "removed unused provider doc strings and unused provider schema branches for repository hygiene"
+    }
+  }
+}

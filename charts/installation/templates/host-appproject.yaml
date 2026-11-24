@@ -99,6 +99,12 @@ spec:
       kind: VolumeSnapshot
     - group: gateway.networking.k8s.io
       kind: TLSRoute
+    {{- if $hasCore }}
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+    - group: agentgateway.dev
+      kind: AgentgatewayPolicy
+    {{- end }}
     - group: argoproj.io
       kind: AppProject
     - group: argoproj.io
