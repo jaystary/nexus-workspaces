@@ -1,0 +1,18 @@
+schema: workspaces/v1
+stream:
+  name: compass-dr
+  lifecycle: draining
+  size: compact
+  pool: shared
+  runtime: default
+  access: gitops
+  usesKernel: true
+  dataClass: internal
+  modelTokensPerDay: 1200000
+  delivery:
+    repo: https://code.suedlicht.example.net/suedlicht/compass-dr.git
+    path: env/cluster
+    revision: v3.1.0
+  offers: []
+  reaches: []
+  ring: 1

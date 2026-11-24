@@ -1,0 +1,21 @@
+schema: workspaces/v1
+stream:
+  name: harbor-ops
+  lifecycle: active
+  size: compact
+  pool: shared
+  runtime: default
+  access: gitops
+  usesKernel: true
+  dataClass: internal
+  modelTokensPerDay: 4000000
+  delivery:
+    repo: https://code.suedlicht.example.net/suedlicht/harbor-ops.git
+    path: k8s/live
+    revision: trunk
+  offers:
+    - namespace: dock
+      service: berth-api
+      port: 9000
+  reaches: []
+  ring: 1

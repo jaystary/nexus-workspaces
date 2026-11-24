@@ -1,0 +1,4 @@
+schema: workspaces/v1
+tombstones:
+  - alt-archiv
+  - frueh-probe

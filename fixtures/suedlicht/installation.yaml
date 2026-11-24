@@ -1,0 +1,179 @@
+schema: workspaces/v1
+installation:
+  name: suedlicht-ap
+  factory: suedlicht
+  modelTokensPerDay: 35000000
+  capacity:
+    cpu: "96"
+    memory: 256Gi
+  identity:
+    issuer: https://auth.suedlicht.example.net/oauth2
+    port: 443
+    egressCidrs:
+      - 198.51.100.0/24
+      - 2001:db8:42::/48
+    adminUrl: https://auth.suedlicht.example.net/manage/v1
+    tokenProxyPath: /auth/assert-token
+    groupClaim: entitlements
+    groupScheme: /org/{factory}/ws/{stream}/role/{role}
+  git:
+    declarationRepo: https://code.suedlicht.example.net/suedlicht/manifests.git
+    apiUrl: https://code.suedlicht.example.net/api/v4
+    provider: gitlab
+    statusContext: sl-verify
+  delivery:
+    namespace: deploy-ctrl
+    podSelector:
+      sl.example.net/component: delivery-agent
+    catalogSources:
+      - oci://mirror.suedlicht.example.net/catalog-charts
+  controller:
+    namespace: reconcile-ns
+    podSelector:
+      sl.example.net/component: layer-reconciler
+    serviceAccount: layer-agent-sa
+    identityClientId: suedlicht-layer-ctrl
+    webhookSecretName: scm-webhook-keys
+  registry:
+    url: oci://mirror.suedlicht.example.net/library
+  core:
+    kernel:
+      service: core-engine/engine-svc
+      port: 9443
+      podSelector:
+        sl.example.net/service: engine-core
+    gateway:
+      service: egress-hub/proxy-router
+      port: 8888
+      podSelector:
+        sl.example.net/service: proxy-router
+    telemetry:
+      service: tele-sys/trace-ingest
+      port: 4318
+      podSelector:
+        sl.example.net/service: trace-ingest
+    kernelAudience: suedlicht-core-edge
+    trustDomain: spiffe.suedlicht.example.net
+    kernelSpiffeId: spiffe://spiffe.suedlicht.example.net/platform/engine
+    controllerSpiffeId: spiffe://spiffe.suedlicht.example.net/platform/reconciler
+    spiffeTrustBundleConfigMap: mesh-ca/spiffe-roots
+    metricsQuery: http://prom.tele-sys.svc:9090/api/v1/query
+    usageKinds:
+      cpu:
+        name: compute_core_sec
+        unit: millicore-second
+      memory:
+        name: ram_mb_sec
+        unit: megabyte-second
+      storage:
+        name: disk_gb_day
+        unit: gigabyte-day
+      ownNode:
+        name: dedicated_host_min
+        unit: host-minute
+  entry:
+    gateway: ingress-mesh/tenant-gw
+    dataPlaneNamespace: ingress-mesh
+    podSelector:
+      sl.example.net/gateway: tenant-gw
+    domain: clusters.suedlicht.example.net
+  host:
+    apiServerEgress: cidrs
+    cniPolicyKind: CalicoNetworkPolicy
+    apiServerCidrs:
+      - 192.0.2.10/32
+      - 192.0.2.11/32
+    dns:
+      namespace: dns-system
+      podSelector:
+        sl.example.net/app: node-dns
+      port: 5353
+  storage:
+    controlPlaneClass: ssd-preserve
+    volumeSnapshotClass: csi-snap-clean
+  rings:
+    "0":
+      vclusterChart: oci://mirror.suedlicht.example.net/library/charts/vcluster:0.38.0@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+      boundaryChart: oci://mirror.suedlicht.example.net/library/charts/boundary:0.2.0@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+      kubernetesVersion: 1.34.1
+      images:
+        vcluster: mirror.suedlicht.example.net/library/vcluster-oss:0.38.0@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+        kubernetes: mirror.suedlicht.example.net/library/kubernetes:1.34.1@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+        coredns: mirror.suedlicht.example.net/library/coredns:1.12.2@sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+    "1":
+      vclusterChart: oci://mirror.suedlicht.example.net/library/charts/vcluster:0.38.0@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+      boundaryChart: oci://mirror.suedlicht.example.net/library/charts/boundary:0.2.0@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+      kubernetesVersion: 1.33.5
+      images:
+        vcluster: mirror.suedlicht.example.net/library/vcluster-oss:0.38.0@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+        kubernetes: mirror.suedlicht.example.net/library/kubernetes:1.33.5@sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+        coredns: mirror.suedlicht.example.net/library/coredns:1.12.2@sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+  sizes:
+    compact:
+      controlPlane:
+        cpu: 750m
+        memory: 1.5Gi
+        storage: 6Gi
+        ephemeralStorage: 3Gi
+      workloads:
+        cpu: "4"
+        memory: 8Gi
+        storage: 40Gi
+        ephemeralStorage: 15Gi
+        pods: 40
+        claims: 12
+        objects: 80
+    standard:
+      controlPlane:
+        cpu: "1.5"
+        memory: 3Gi
+        storage: 8Gi
+        ephemeralStorage: 3Gi
+      workloads:
+        cpu: "12"
+        memory: 24Gi
+        storage: 150Gi
+        ephemeralStorage: 50Gi
+        pods: 120
+        claims: 30
+        objects: 250
+    xl:
+      controlPlane:
+        cpu: "2"
+        memory: 4Gi
+        storage: 16Gi
+        ephemeralStorage: 4Gi
+      workloads:
+        cpu: "40"
+        memory: 80Gi
+        storage: 600Gi
+        ephemeralStorage: 200Gi
+        pods: 350
+        claims: 60
+        objects: 700
+  pools:
+    controlPlane:
+      nodeSelector:
+        sl.example.net/tier: cp-nodes
+    shared:
+      nodeSelector:
+        sl.example.net/tier: general-nodes
+    own:
+      provisioner: karpenter
+      nodeClass: sl-std-nodes
+      sandboxedNodeClass: sl-microvm-nodes
+  runtimes:
+    allowed:
+      - crun
+      - gvisor
+    sandboxed: gvisor
+  dataClasses:
+    - open
+    - internal
+    - secret
+    - top-secret
+  hostedModelClearance: internal
+  snapshots:
+    everyHours: 12
+    keep: 14
+  labelPrefix: mesh.suedlicht.example.net

@@ -1,0 +1,50 @@
+contract: workspaces.zentrale.delivery/v1
+provider: gitops-alt
+clusterRegistration:
+  namespace: gitops-alt
+  secretNamePrefix: ws-cluster-reg-
+  secretTypeLabel:
+    key: delivery.example.org/secret-kind
+    value: target-cluster
+  serverUrlTemplate: https://vc-{stream}.stream-{stream}.svc:443
+  kubeconfigSourceSecretTemplate: vc-{stream}-access
+  renewIntervalSeconds: 300
+  removedWhenSleepingOrDetached: true
+hostProject:
+  scopedToDeclarationRepoAndRegistry: true
+  allowedClusterKinds:
+    - Namespace
+    - NodePool
+    - FlowSchema
+    - ClusterRole
+    - ClusterRoleBinding
+    - ClusterSPIFFEID
+  allowedNamespaceKinds:
+    - CiliumNetworkPolicy
+    - TLSRoute
+    - AppProject
+    - Application
+  allowedNamespacePatterns:
+    - stream-*
+    - gitops-alt
+streamProject:
+  onePerStream: true
+  admitsOnlyStreamAndCatalogSources: true
+  admitsOnlyOwnVirtualClusterDestination: true
+  removedWhenDetached: true
+generator:
+  kind: matrix_multi_source
+  installationFile: installation.yaml
+  streamsGlob: streams/*.yaml
+  distinctPathParamPrefixes: true
+  typedValueRendering: true
+  sourcesPerStream: 2
+deletionSafety:
+  preserveResourcesOnApplicationDeletion: true
+  cascadingFinalizerAbsent: true
+  namespacePruneDisabled: true
+  namespaceDeleteDisabled: true
+preSyncHook:
+  supported: true
+  blocksSyncOnFailure: true
+  phaseName: PreApply

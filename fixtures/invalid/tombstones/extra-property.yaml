@@ -1,0 +1,6 @@
+# Invalid counter-example: extra top-level property
+schema: workspaces/v1
+tombstones:
+- alt-archiv
+- frueh-probe
+factory: nordwerk
