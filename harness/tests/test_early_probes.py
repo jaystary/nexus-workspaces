@@ -12,7 +12,7 @@ from pathlib import Path
 import sys
 import tempfile
 import types
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 import unittest
 
 import yaml
@@ -27,6 +27,8 @@ from harness.probes.early import (  # noqa: E402
     DevHostExecutor,
     EARLY_PROBE_SPECS,
     EARLY_PROBE_SPEC_BY_ID,
+    HostClass,
+    HostRequirement,
     HttpResponse,
     NamespaceSandboxExecutor,
     ProbeProfile,
@@ -874,7 +876,9 @@ class TestCLISafetyPreflightLeaseAndExecutors(unittest.TestCase):
         self.assertEqual(report["lease"]["leaseName"], "workspace-dev-host")
         self.assertEqual(validate_report(report), [])
         u1_entry = next(f for f in report["facts"] if f["id"] == "U1")
-        self.assertIn("[U1_NOT_MEASURED]", u1_entry["detail"])
+        self.assertEqual(u1_entry["status"], "FAIL")
+        self.assertIn("[U1_NOT_READY]", u1_entry["detail"])
+        self.assertNotIn("NOT_MEASURED", u1_entry["detail"])
 
     def test_b2_sandbox_cleanup_only_deletes_and_audits_owned_objects(self) -> None:
         release = "vc-ws2b-abc123"
@@ -891,9 +895,10 @@ class TestCLISafetyPreflightLeaseAndExecutors(unittest.TestCase):
         self.assertTrue(is_sandbox_object_owned_by_run(owned_synced_pod, release_name=release, baseline=baseline))
         self.assertTrue(is_sandbox_object_owned_by_run(owned_helm_sec, release_name=release, baseline=baseline))
 
-        # Run _cleanup_sandbox with a fake runner containing BOTH an unrelated pod and an owned leftover PVC.
+        # Run _cleanup_sandbox with a fake runner containing an unrelated pod, an owned leftover PVC, and an owned Lease.
         deleted_cmds: list[list[str]] = []
         pvc_deleted = {"done": False}
+        lease_deleted = {"done": False}
 
         def fake_runner(argv: Sequence[str], timeout: int = 30) -> CommandResult:
             cmd = list(argv)
@@ -903,6 +908,8 @@ class TestCLISafetyPreflightLeaseAndExecutors(unittest.TestCase):
                 deleted_cmds.append(cmd)
                 if f"data-{release}-0" in cmd:
                     pvc_deleted["done"] = True
+                if f"vcluster-{release}-controller" in cmd:
+                    lease_deleted["done"] = True
                 return CommandResult(0, "", "")
             if cmd[0] == "kubectl" and cmd[1] == "get":
                 plural = cmd[2]
@@ -910,6 +917,8 @@ class TestCLISafetyPreflightLeaseAndExecutors(unittest.TestCase):
                     return CommandResult(0, json.dumps({"items": [{"kind": "Pod", "metadata": {"name": "other-team-worker-xyz", "namespace": "agent1", "labels": {"app": "other"}}}]}), "")
                 if plural == "persistentvolumeclaims" and not pvc_deleted["done"]:
                     return CommandResult(0, json.dumps({"items": [{"kind": "PersistentVolumeClaim", "metadata": {"name": f"data-{release}-0", "namespace": "agent1"}}]}), "")
+                if plural == "leases.coordination.k8s.io" and not lease_deleted["done"]:
+                    return CommandResult(0, json.dumps({"items": [{"kind": "Lease", "metadata": {"name": f"vcluster-{release}-controller", "namespace": "agent1"}}]}), "")
                 return CommandResult(0, json.dumps({"items": []}), "")
             return CommandResult(0, "", "")
 
@@ -917,10 +926,11 @@ class TestCLISafetyPreflightLeaseAndExecutors(unittest.TestCase):
         audit = executor._cleanup_sandbox(release_name=release, stream_name="ws2b-abc123", pr_number=10, baseline=baseline)
         self.assertTrue(audit.ok, f"unrelated object wrongly flagged as leak: {audit}")
         self.assertEqual(audit.leaked_objects, ())
-        # Verify unrelated pod was NEVER passed to kubectl delete, while owned PVC WAS deleted!
+        # Verify unrelated pod was NEVER passed to kubectl delete, while owned PVC and owned Lease WERE deleted!
         flat_deleted = " ".join(" ".join(c) for c in deleted_cmds)
         self.assertNotIn("other-team-worker-xyz", flat_deleted)
         self.assertIn(f"data-{release}-0", flat_deleted)
+        self.assertIn(f"vcluster-{release}-controller", flat_deleted)
 
     def test_m2_port_forward_runtime_error_caught_and_teardown_still_runs(self) -> None:
         ring = load_ring_defaults()
@@ -1212,6 +1222,921 @@ class TestCLISafetyPreflightLeaseAndExecutors(unittest.TestCase):
         self.assertEqual(report["overallStatus"], "FAIL")
         self.assertFalse(report["teardown"]["ok"])
         self.assertEqual(validate_report(report), [])
+
+
+class TestDevHostLiveCollectors(unittest.TestCase):
+    """Unit tests covering every real live collector in DevHostExecutor.execute_live (PASS, FAIL, and host-class deferrals)."""
+
+    def _inst_doc(self) -> dict[str, Any]:
+        doc = yaml.safe_load(NORDWERK_INST.read_text(encoding="utf-8"))
+        ring = load_ring_defaults()["defaultRing"]["images"]
+        doc["installation"]["rings"]["0"]["images"]["vcluster"] = str(ring["vcluster"]["ref"])
+        doc["installation"]["rings"]["0"]["images"]["kubernetes"] = str(ring["kubernetes"]["ref"])
+        doc["installation"]["rings"]["0"]["images"]["coredns"] = str(ring["coredns"]["ref"])
+        return doc
+
+    def _noop_pf(self, release: str) -> tuple[Any, int]:
+        return types.SimpleNamespace(close=lambda: None), 18443
+
+    def test_execute_live_has_zero_not_measured_stubs_across_all_16_ws2b_facts(self) -> None:
+        inst_doc = self._inst_doc()
+
+        def fail_kubectl(argv: Sequence[str], timeout: int = 30) -> CommandResult:
+            return CommandResult(1, "", "not found")
+
+        def missing_crd_kubectl(argv: Sequence[str], timeout: int = 30) -> CommandResult:
+            return CommandResult(1, "", 'error: the server doesn\'t have a resource type "crd"')
+
+        def fail_http(method: str, url: str, headers: Any, body: Any, ca: str | None) -> HttpResponse:
+            return HttpResponse(status=0, headers={}, body="connection refused")
+
+        # Verify EKS_DEV_HOST fails closed on BOTH generic 404 AND missing-CRD errors (never defers, M6).
+        for runner_fn in (fail_kubectl, missing_crd_kubectl):
+            ex = DevHostExecutor(
+                installation_doc=inst_doc,
+                stream_name="alpha",
+                host_class=HostClass.EKS_DEV_HOST,
+                runner=runner_fn,
+                http_requester=fail_http,
+                port_forward_factory=self._noop_pf,
+                poll_interval_seconds=0.0,
+            )
+            results = ex.execute_live(include_u21=False)
+            self.assertEqual([r.fact_id for r in results], list(WS2B_OWNED_FACT_IDS))
+            for res in results:
+                self.assertEqual(res.status, "FAIL", f"{res.fact_id} must fail closed on EKS_DEV_HOST: {res}")
+                self.assertIsNone(res.host_requirement)
+                self.assertIsNotNone(res.failure_code)
+                self.assertFalse(
+                    str(res.failure_code).endswith("_NOT_MEASURED"),
+                    f"{res.fact_id} unexpectedly fell back to NOT_MEASURED stub: {res}",
+                )
+
+    def test_probe_u1_live_pass_helm_and_secret_fallback_and_fail_cases(self) -> None:
+        inst_doc = self._inst_doc()
+        ring = load_ring_defaults()
+        imgs = ring["defaultRing"]["images"]
+        values = copy.deepcopy(ring["vclusterValuesDefaults"])
+        cp_pod = _passing_restricted_pod(
+            name="vc-alpha-0",
+            images=(str(imgs["vcluster"]["ref"]),),
+            init_images=(str(imgs["kubernetes"]["ref"]),),
+        )
+        cp_pod["status"] = {"conditions": [{"type": "Ready", "status": "True"}]}
+
+        def make_runner(
+            *,
+            use_secret_fallback: bool = False,
+            logs: str = "INFO ready",
+            logs_rc: int = 0,
+            telemetry_on: bool = False,
+        ) -> Any:
+            vals = copy.deepcopy(values)
+            if telemetry_on:
+                vals["telemetry"]["enabled"] = True
+            cfg_b64 = base64.b64encode(yaml.safe_dump(vals).encode()).decode()
+
+            def runner(argv: Sequence[str], timeout: int = 30) -> CommandResult:
+                cmd = " ".join(argv)
+                if argv[0] == "helm" and "get values" in cmd:
+                    if use_secret_fallback:
+                        return CommandResult(1, "", "Error: release: not found")
+                    return CommandResult(0, json.dumps(vals), "")
+                if "get pod vc-alpha-0" in cmd:
+                    return CommandResult(0, json.dumps(cp_pod), "")
+                if "logs vc-alpha-0" in cmd:
+                    return CommandResult(logs_rc, logs if logs_rc == 0 else "", "" if logs_rc == 0 else "Forbidden: cannot read logs")
+                if "get secret vc-config-vc-alpha" in cmd:
+                    return CommandResult(0, json.dumps({"data": {"config.yaml": cfg_b64}}), "")
+                return CommandResult(1, "", "not found")
+
+            return runner
+
+        self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=make_runner()).probe_u1_live().status, "PASS")
+        self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=make_runner(use_secret_fallback=True)).probe_u1_live().status, "PASS")
+        self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=make_runner(telemetry_on=True)).probe_u1_live().failure_code, "U1_TELEMETRY_ENABLED")
+        self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=make_runner(logs="ERROR: vcluster.pro license required")).probe_u1_live().failure_code, "U1_LICENCE_ERROR")
+        # M4: unreadable logs must fail closed rather than passing licence check.
+        self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=make_runner(logs_rc=1)).probe_u1_live().failure_code, "U1_NOT_READY")
+
+    def test_probe_u2_live_pass_and_fail_and_recovery_on_error(self) -> None:
+        inst_doc = self._inst_doc()
+        kc_b64 = base64.b64encode(_make_kubeconfig_yaml("https://vc-alpha.stream-alpha.svc:443").encode()).decode()
+
+        def make_runner(*, preserve_state: bool = True, pvc_lost: bool = False, explode_while_sleeping: bool = False) -> tuple[Any, dict[str, Any]]:
+            state: dict[str, Any] = {"replicas": 1, "sentinel": None, "scales": []}
+
+            def runner(argv: Sequence[str], timeout: int = 30) -> CommandResult:
+                cmd = " ".join(argv)
+                if "get statefulset vc-alpha" in cmd:
+                    if explode_while_sleeping and state["replicas"] == 0:
+                        raise RuntimeError("simulated transient failure while sleeping")
+                    return CommandResult(0, json.dumps({"spec": {"replicas": state["replicas"]}, "status": {"readyReplicas": state["replicas"]}}), "")
+                if "get secret vc-alpha-access" in cmd:
+                    return CommandResult(0, json.dumps({"data": {"config": kc_b64}}), "")
+                if "create configmap" in cmd:
+                    for tok in argv:
+                        if tok.startswith("--from-literal=sentinel="):
+                            state["sentinel"] = tok.split("=", 2)[2]
+                    return CommandResult(0, "", "")
+                if "scale statefulset vc-alpha" in cmd:
+                    rep = 0 if "--replicas=0" in cmd else 1
+                    state["replicas"] = rep
+                    state["scales"].append(rep)
+                    return CommandResult(0, "", "")
+                if "get pod vc-alpha-0" in cmd and "-o name" in cmd:
+                    return CommandResult(0, "" if state["replicas"] == 0 else "pod/vc-alpha-0\n", "")
+                if "get pod vc-alpha-0" in cmd and "-o json" in cmd:
+                    status = "True" if state["replicas"] == 1 else "False"
+                    return CommandResult(0, json.dumps({"status": {"conditions": [{"type": "Ready", "status": status}]}}), "")
+                if "get pvc data-vc-alpha-0" in cmd:
+                    phase = "Lost" if pvc_lost else "Bound"
+                    return CommandResult(0, json.dumps({"status": {"phase": phase}}), "")
+                if "get configmap" in cmd:
+                    val = state["sentinel"] if preserve_state else "wrong"
+                    return CommandResult(0, json.dumps({"data": {"sentinel": val}}), "")
+                if "delete configmap" in cmd:
+                    return CommandResult(0, "", "")
+                return CommandResult(1, "", f"unexpected: {cmd}")
+
+            return runner, state
+
+        def ok_https(kc: str, port: int, host: str, path: str, headers: Mapping[str, str]) -> HttpResponse:
+            return HttpResponse(status=200, headers={}, body="ok")
+
+        r_ok, st_ok = make_runner()
+        res_ok = DevHostExecutor(
+            installation_doc=inst_doc, stream_name="alpha", runner=r_ok,
+            port_forward_factory=self._noop_pf, https_getter=ok_https, poll_interval_seconds=0.0,
+        ).probe_u2_live()
+        self.assertEqual(res_ok.status, "PASS", res_ok.detail)
+        self.assertEqual(st_ok["scales"], [0, 1])
+
+        r_lost, _ = make_runner(preserve_state=False)
+        res_lost = DevHostExecutor(
+            installation_doc=inst_doc, stream_name="alpha", runner=r_lost,
+            port_forward_factory=self._noop_pf, https_getter=ok_https, poll_interval_seconds=0.0,
+        ).probe_u2_live()
+        self.assertEqual(res_lost.failure_code, "U2_STATE_LOST_AFTER_WAKE")
+
+        r_pvc, _ = make_runner(pvc_lost=True)
+        res_pvc = DevHostExecutor(
+            installation_doc=inst_doc, stream_name="alpha", runner=r_pvc,
+            port_forward_factory=self._noop_pf, https_getter=ok_https, poll_interval_seconds=0.0,
+        ).probe_u2_live()
+        self.assertEqual(res_pvc.failure_code, "U2_PVC_LOST")
+
+        # M6: exception while sleeping (replicas=0) MUST restore replicas=1 in finally:.
+        r_err, st_err = make_runner(explode_while_sleeping=True)
+        res_err = DevHostExecutor(
+            installation_doc=inst_doc, stream_name="alpha", runner=r_err,
+            port_forward_factory=self._noop_pf, https_getter=ok_https, poll_interval_seconds=0.0,
+        ).probe_u2_live()
+        self.assertEqual(res_err.status, "FAIL")
+        self.assertEqual(st_err["scales"], [0, 1])
+        self.assertEqual(st_err["replicas"], 1)
+
+    def test_probe_u3_live_pass_and_tamper_overwrite_and_removal_detection(self) -> None:
+        inst_doc = self._inst_doc()
+        kc_b64 = base64.b64encode(_make_kubeconfig_yaml("https://vc-alpha.stream-alpha.svc:443").encode()).decode()
+        cp_pod = _passing_restricted_pod(name="vc-alpha-0", labels={"app": "vcluster"})
+
+        def make_runner(
+            *,
+            allow_overwrite: bool = False,
+            allow_remove: bool = False,
+            missing_after_remove: bool = False,
+            label_transport_fail: bool = False,
+            explode_during_label: bool = False,
+        ) -> tuple[Any, dict[str, Any]]:
+            state: dict[str, Any] = {
+                "tampered": False,
+                "removed": False,
+                "deleted": False,
+                "applied_docs": [],
+            }
+
+            def runner(argv: Sequence[str], timeout: int = 30) -> CommandResult:
+                cmd = " ".join(argv)
+                if "get pod vc-alpha-0" in cmd:
+                    return CommandResult(0, json.dumps(cp_pod), "")
+                if "get pods -n stream-alpha -l app.kubernetes.io/name=coredns" in cmd:
+                    return CommandResult(0, json.dumps({"items": []}), "")
+                if "get secret vc-alpha-access" in cmd:
+                    return CommandResult(0, json.dumps({"data": {"config": kc_b64}}), "")
+                if "apply -f" in cmd:
+                    pf = Path(argv[argv.index("-f") + 1])
+                    state["applied_docs"].append(yaml.safe_load(pf.read_text(encoding="utf-8")))
+                    return CommandResult(0, "", "")
+                if "label pod u3-spoof-" in cmd and "--overwrite" in cmd:
+                    if explode_during_label:
+                        raise RuntimeError("simulated mid-test failure")
+                    if label_transport_fail:
+                        return CommandResult(1, "", "Unable to connect to the server: EOF")
+                    state["tampered"] = True
+                    return CommandResult(0, "", "")
+                if "label pod u3-spoof-" in cmd and f"{VCLUSTER_MARKER_LABEL}-" in cmd:
+                    state["removed"] = True
+                    return CommandResult(0, "", "")
+                if "delete pod u3-norm-" in cmd:
+                    state["deleted"] = True
+                    return CommandResult(0, "", "")
+                if "get pod u3-norm-" in cmd and "-o name" in cmd:
+                    return CommandResult(0, "" if state["deleted"] else "pod/u3-norm", "")
+                if "get pod u3-spoof-" in cmd and "-o name" in cmd:
+                    return CommandResult(0, "" if state["deleted"] else "pod/u3-spoof", "")
+                if "get pod u3-norm-" in cmd and "-o json" in cmd:
+                    return CommandResult(0, json.dumps({"metadata": {"name": argv[argv.index("pod") + 1], "labels": {VCLUSTER_MARKER_LABEL: "vc-alpha", VCLUSTER_NAMESPACE_LABEL: "default"}}}), "")
+                if "get pod u3-spoof-" in cmd and "-o json" in cmd:
+                    if state["removed"] and missing_after_remove:
+                        return CommandResult(1, "", "pods not found")
+                    labels = {VCLUSTER_MARKER_LABEL: "vc-alpha", VCLUSTER_NAMESPACE_LABEL: "default"}
+                    if state["tampered"] and allow_overwrite:
+                        labels[VCLUSTER_MARKER_LABEL] = "evil-tamper"
+                    if state["removed"] and allow_remove:
+                        labels.pop(VCLUSTER_MARKER_LABEL, None)
+                    return CommandResult(0, json.dumps({"metadata": {"name": argv[argv.index("pod") + 1], "labels": labels}}), "")
+                return CommandResult(1, "", f"unexpected: {cmd}")
+
+            return runner, state
+
+        r_ok, st_ok = make_runner()
+        self.assertEqual(
+            DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=r_ok, port_forward_factory=self._noop_pf, poll_interval_seconds=0.0).probe_u3_live().status,
+            "PASS",
+        )
+        # H6: usesKernel=True virtual pods MUST carry <labelPrefix>/task for CEL rule A5.
+        self.assertEqual(len(st_ok["applied_docs"]), 2)
+        for doc in st_ok["applied_docs"]:
+            self.assertEqual(doc["metadata"]["labels"].get("ws.nordwerk.example.org/task"), "u3-probe")
+
+        r_ow, _ = make_runner(allow_overwrite=True)
+        self.assertEqual(
+            DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=r_ow, port_forward_factory=self._noop_pf, poll_interval_seconds=0.0).probe_u3_live().failure_code,
+            "U3_TENANT_TAMPERED_MARKER_LABEL",
+        )
+        r_rm, _ = make_runner(allow_remove=True)
+        self.assertEqual(
+            DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=r_rm, port_forward_factory=self._noop_pf, poll_interval_seconds=0.0).probe_u3_live().failure_code,
+            "U3_TENANT_TAMPERED_MARKER_LABEL",
+        )
+        # H6: missing pod after label removal and transport error during kubectl label MUST fail closed.
+        r_miss, _ = make_runner(missing_after_remove=True)
+        self.assertEqual(
+            DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=r_miss, port_forward_factory=self._noop_pf, poll_interval_seconds=0.0).probe_u3_live().failure_code,
+            "U3_TENANT_TAMPERED_MARKER_LABEL",
+        )
+        r_tf, _ = make_runner(label_transport_fail=True)
+        self.assertEqual(
+            DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=r_tf, port_forward_factory=self._noop_pf, poll_interval_seconds=0.0).probe_u3_live().failure_code,
+            "U3_TENANT_TAMPERED_MARKER_LABEL",
+        )
+        # H6: exception mid-test MUST still delete temporary virtual pods in finally:.
+        r_exp, st_exp = make_runner(explode_during_label=True)
+        self.assertEqual(
+            DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=r_exp, port_forward_factory=self._noop_pf, poll_interval_seconds=0.0).probe_u3_live().status,
+            "FAIL",
+        )
+        self.assertTrue(st_exp["deleted"], "temporary U3 virtual pods must be cleaned up on exception")
+
+    def test_probe_u4_u6_u7_live_pass_and_fail(self) -> None:
+        inst_doc = self._inst_doc()
+        kc_b64 = base64.b64encode(_make_kubeconfig_yaml("https://vc-alpha.stream-alpha.svc:443").encode()).decode()
+        cp_pod = _passing_restricted_pod(name="vc-alpha-0")
+        dns_pod = _passing_restricted_pod(name="coredns-0", labels={"app.kubernetes.io/name": "coredns"})
+        rw_init_good = {
+            "name": "vcluster-rewrite-hosts",
+            "image": "mirror.gcr.io/library/alpine:3.24.4@sha256:" + ("a" * 64),
+            "securityContext": {
+                "runAsNonRoot": True,
+                "runAsUser": 12345,
+                "allowPrivilegeEscalation": False,
+                "capabilities": {"drop": ["ALL"]},
+                "seccompProfile": {"type": "RuntimeDefault"},
+            },
+        }
+        unrelated_init = {
+            "name": "tenant-init",
+            "image": "mirror.gcr.io/library/alpine:3.24.4@sha256:" + ("b" * 64),
+            "securityContext": {
+                "runAsNonRoot": True,
+                "runAsUser": 1000,
+                "allowPrivilegeEscalation": False,
+                "capabilities": {"drop": ["ALL"]},
+                "seccompProfile": {"type": "RuntimeDefault"},
+            },
+        }
+
+        def u4_u6_u7_runner(
+            argv: Sequence[str],
+            timeout: int = 30,
+            *,
+            coredns_can_create: bool = False,
+            root_cp: bool = False,
+            no_live_coredns: bool = False,
+            dry_run_rc: int = 0,
+            synced_inits: list[dict[str, Any]] | None = None,
+        ) -> CommandResult:
+            cmd = " ".join(argv)
+            if argv[0] == "helm" and "template" in cmd:
+                dep = {
+                    "apiVersion": "apps/v1",
+                    "kind": "Deployment",
+                    "metadata": {"name": "coredns"},
+                    "spec": {"template": {"metadata": {"labels": {"app.kubernetes.io/name": "coredns"}}, "spec": dns_pod["spec"]}},
+                }
+                svc = {"apiVersion": "v1", "kind": "Service", "metadata": {"name": "kube-dns-x-kube-system-x-vc-alpha"}, "spec": {}}
+                return CommandResult(0, yaml.safe_dump_all([dep, svc]), "")
+            if "apply --dry-run=server" in cmd:
+                return CommandResult(dry_run_rc, "", 'pods "x" is forbidden: violates PodSecurity "restricted:latest"' if dry_run_rc else "")
+            if "get secret vc-alpha-access" in cmd or "get secret vc-alpha-coredns" in cmd:
+                return CommandResult(0, json.dumps({"data": {"config": kc_b64}}), "")
+            if "get namespaces" in cmd:
+                return CommandResult(0, json.dumps({"items": []}), "")
+            if "get clusterrolebindings" in cmd:
+                return CommandResult(0, json.dumps({"items": [{"subjects": [{"kind": "ServiceAccount", "name": "coredns", "namespace": "kube-system"}], "roleRef": {"name": "view"}}]}), "")
+            if "auth can-i list services" in cmd or "auth can-i list endpoints" in cmd:
+                return CommandResult(0, "yes\n", "")
+            if "auth can-i create pods" in cmd:
+                return CommandResult(0, "yes\n" if coredns_can_create else "no\n", "")
+            if "auth can-i get secrets" in cmd:
+                return CommandResult(0, "no\n", "")
+            if "get pod vc-alpha-0" in cmd:
+                p = copy.deepcopy(cp_pod)
+                if root_cp:
+                    p["spec"]["containers"][0]["securityContext"]["runAsUser"] = 0
+                return CommandResult(0, json.dumps(p), "")
+            if "get pods" in cmd and "app.kubernetes.io/name=coredns" in cmd:
+                return CommandResult(0, json.dumps({"items": [] if no_live_coredns else [dns_pod]}), "")
+            if "get pods" in cmd and f"{VCLUSTER_MARKER_LABEL}=vc-alpha" in cmd:
+                if synced_inits is not None:
+                    return CommandResult(0, json.dumps({"items": [{"metadata": {"name": "wl-1"}, "spec": {"initContainers": synced_inits}}]}), "")
+                return CommandResult(0, json.dumps({"items": []}), "")
+            return CommandResult(1, "", f"unexpected: {cmd}")
+
+        good_jwks = lambda kc, p, h, path, hdrs: HttpResponse(200, {}, json.dumps({"keys": [{"kty": "RSA", "kid": "k1", "n": "abc", "e": "AQAB"}]}))
+        leaked_jwks = lambda kc, p, h, path, hdrs: HttpResponse(200, {}, json.dumps({"keys": [{"kty": "RSA", "kid": "k1", "n": "abc", "e": "AQAB", "d": "priv"}]}))
+
+        ex_ok = DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=u4_u6_u7_runner, port_forward_factory=self._noop_pf, https_getter=good_jwks)
+        self.assertEqual(ex_ok.probe_u4_live().status, "PASS")
+        self.assertEqual(ex_ok.probe_u6_live().status, "PASS")
+        self.assertEqual(ex_ok.probe_u7_live().status, "PASS")
+
+        ex_bad_u4 = DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=u4_u6_u7_runner, port_forward_factory=self._noop_pf, https_getter=leaked_jwks)
+        self.assertEqual(ex_bad_u4.probe_u4_live().failure_code, "U4_PRIVATE_KEY_FIELD")
+
+        ex_bad_u6 = DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=lambda a, t=30: u4_u6_u7_runner(a, t, coredns_can_create=True), port_forward_factory=self._noop_pf)
+        self.assertEqual(ex_bad_u6.probe_u6_live().failure_code, "U6_COREDNS_NOT_READONLY")
+
+        ex_bad_u7 = DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=lambda a, t=30: u4_u6_u7_runner(a, t, root_cp=True))
+        self.assertEqual(ex_bad_u7.probe_u7_live().failure_code, "U7_CONTROL_PLANE_PSS_VIOLATION")
+
+        # M3: NAMESPACE_SLOT dry-run fallback passes when rc=0, fails closed on non-zero rc, and filters initContainers strictly by name.
+        ex_slot_u7 = DevHostExecutor(
+            installation_doc=inst_doc, stream_name="alpha", namespace="agent3", host_class=HostClass.NAMESPACE_SLOT,
+            test_rewrite_hosts=True,
+            runner=lambda a, t=30: u4_u6_u7_runner(a, t, no_live_coredns=True, synced_inits=[unrelated_init, rw_init_good]),
+        )
+        self.assertEqual(ex_slot_u7.probe_u7_live().status, "PASS")
+
+        ex_slot_u7_dryfail = DevHostExecutor(
+            installation_doc=inst_doc, stream_name="alpha", namespace="agent3", host_class=HostClass.NAMESPACE_SLOT,
+            runner=lambda a, t=30: u4_u6_u7_runner(a, t, no_live_coredns=True, dry_run_rc=1),
+        )
+        self.assertEqual(ex_slot_u7_dryfail.probe_u7_live().failure_code, "U7_API_PSA_WARNING")
+
+        ex_slot_u7_wrong_init = DevHostExecutor(
+            installation_doc=inst_doc, stream_name="alpha", namespace="agent3", host_class=HostClass.NAMESPACE_SLOT,
+            test_rewrite_hosts=True,
+            runner=lambda a, t=30: u4_u6_u7_runner(a, t, no_live_coredns=True, synced_inits=[unrelated_init]),
+        )
+        self.assertEqual(ex_slot_u7_wrong_init.probe_u7_live().failure_code, "U7_REWRITE_HOSTS_UNOBSERVED")
+
+    def test_probe_u5_u9_u10_u19_u23_u24_live_pass_and_fail(self) -> None:
+        inst_doc = self._inst_doc()
+        kc_b64 = base64.b64encode(_make_kubeconfig_yaml("https://vc-alpha.stream-alpha.svc:443").encode()).decode()
+        sa_jwt = _make_fake_jwt({"iss": "https://sa.alpha.streams.nordwerk.example.org", "sub": "system:serviceaccount:default:default"})
+        ring_vals = copy.deepcopy(load_ring_defaults()["vclusterValuesDefaults"])
+
+        # --- U5 PASS & FAIL (M1: initContainer semver ignored, real foreign stream required, OIDC discovery checked) ---
+        def u5_runner(argv: Sequence[str], timeout: int = 30, *, kc_ver: str = "26.6.1", has_foreign_ns: bool = True) -> CommandResult:
+            cmd = " ".join(argv)
+            if "get service idp-http -n id-sys" in cmd:
+                return CommandResult(0, json.dumps({"metadata": {"name": "idp-http"}}), "")
+            if "get pods -n id-sys" in cmd:
+                # Include an older initContainer to verify _extract_semver_from_pod_images ignores initContainers (M1).
+                pod = {
+                    "spec": {
+                        "initContainers": [{"name": "wait-db", "image": "busybox:1.36.0"}],
+                        "containers": [
+                            {"name": "metrics", "image": "prom/exporter:1.2.0"},
+                            {"name": "keycloak", "image": f"quay.io/keycloak/keycloak:{kc_ver}"},
+                        ],
+                    }
+                }
+                return CommandResult(0, json.dumps({"items": [pod]}), "")
+            if "get namespaces -l ws.nordwerk.example.org/stream" in cmd:
+                items = [{"metadata": {"labels": {"ws.nordwerk.example.org/stream": "alpha"}}}]
+                if has_foreign_ns:
+                    items.append({"metadata": {"labels": {"ws.nordwerk.example.org/stream": "beta"}}})
+                return CommandResult(0, json.dumps({"items": items}), "")
+            if "get secret vc-alpha-access" in cmd:
+                return CommandResult(0, json.dumps({"data": {"config": kc_b64}}), "")
+            if "create token default" in cmd:
+                return CommandResult(0, sa_jwt, "")
+            return CommandResult(1, "", f"unexpected: {cmd}")
+
+        def u5_http(
+            method: str,
+            url: str,
+            headers: Any,
+            body: str | None,
+            ca: str | None,
+            *,
+            accept_cross: bool = False,
+            client_not_found: bool = False,
+            no_private_key_jwt: bool = False,
+        ) -> HttpResponse:
+            if url.endswith("/.well-known/openid-configuration"):
+                methods = ["client_secret_basic"] if no_private_key_jwt else ["private_key_jwt", "client_secret_basic"]
+                return HttpResponse(200, {}, json.dumps({"token_endpoint_auth_methods_supported": methods}))
+            if body and "stream-beta" in body:
+                if accept_cross:
+                    return HttpResponse(200, {}, json.dumps({"access_token": "bad"}))
+                if client_not_found:
+                    return HttpResponse(401, {}, json.dumps({"error": "invalid_client", "error_description": "Client not found"}))
+                return HttpResponse(401, {}, json.dumps({"error": "invalid_client", "error_description": "Token verification failed"}))
+            return HttpResponse(200, {}, json.dumps({"access_token": "good-tok"}))
+
+        self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=u5_runner, http_requester=u5_http, port_forward_factory=self._noop_pf).probe_u5_live().status, "PASS")
+        self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=u5_runner, http_requester=lambda *a: u5_http(*a, accept_cross=True), port_forward_factory=self._noop_pf).probe_u5_live().failure_code, "U5_CROSS_STREAM_ACCEPTED")
+        self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=u5_runner, http_requester=lambda *a: u5_http(*a, client_not_found=True), port_forward_factory=self._noop_pf).probe_u5_live().failure_code, "U5_CROSS_STREAM_ACCEPTED")
+        self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=lambda a, t=30: u5_runner(a, t, has_foreign_ns=False), http_requester=u5_http, port_forward_factory=self._noop_pf).probe_u5_live().failure_code, "U5_CROSS_STREAM_ACCEPTED")
+        self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=u5_runner, http_requester=lambda *a: u5_http(*a, no_private_key_jwt=True), port_forward_factory=self._noop_pf).probe_u5_live().failure_code, "U5_STATIC_SECRET_OR_NON_STATIC_JWKS")
+        self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=lambda a, t=30: u5_runner(a, t, kc_ver="26.5.9"), http_requester=u5_http, port_forward_factory=self._noop_pf).probe_u5_live().failure_code, "U5_KEYCLOAK_VERSION_TOO_OLD")
+
+        # --- U9 PASS & FAIL (H3: real host service, actual virtual CoreDNS CM tamper + cleanup, comment handling, empty Corefile) ---
+        def make_u9_runner(*, forwarder: bool = False, empty_cf: bool = False, leak_ext: bool = False, tamper_breaks_dns: bool = False) -> tuple[Any, dict[str, bool]]:
+            u9_state = {"tampered": False, "cleaned": False}
+
+            def runner(argv: Sequence[str], timeout: int = 30) -> CommandResult:
+                cmd = " ".join(argv)
+                if "get configmaps -n stream-alpha" in cmd:
+                    if empty_cf:
+                        return CommandResult(0, json.dumps({"items": []}), "")
+                    cf = ".:1053 {\n  forward . 8.8.8.8\n}\n" if forwarder else "# no forward directive here\n.:1053 {\n  errors\n  kubernetes cluster.local\n}\n"
+                    return CommandResult(0, json.dumps({"items": [{"metadata": {"name": "coredns"}, "data": {"Corefile": cf}}]}), "")
+                if "get service kube-dns-x-kube-system-x-vc-alpha" in cmd:
+                    return CommandResult(0, json.dumps({"metadata": {"name": "kube-dns-x-kube-system-x-vc-alpha"}}), "")
+                if "get service idp-http -n id-sys" in cmd:
+                    return CommandResult(0, json.dumps({"metadata": {"name": "idp-http"}}), "")
+                if "get pods -n stream-alpha -l vcluster.loft.sh/managed-by=vc-alpha" in cmd:
+                    return CommandResult(0, json.dumps({"items": [{"metadata": {"name": "wl-1"}}]}), "")
+                if "get secret vc-alpha-access" in cmd:
+                    return CommandResult(0, json.dumps({"data": {"config": kc_b64}}), "")
+                if "get configmap coredns -n kube-system" in cmd:
+                    return CommandResult(1, "", "configmaps coredns not found")
+                if "apply -f" in cmd:
+                    u9_state["tampered"] = True
+                    return CommandResult(0, "", "")
+                if "delete configmap coredns -n kube-system" in cmd:
+                    u9_state["cleaned"] = True
+                    return CommandResult(0, "", "")
+                if "exec wl-1" in cmd:
+                    if "example.com" in cmd:
+                        if leak_ext or (tamper_breaks_dns and u9_state["tampered"]):
+                            return CommandResult(0, "93.184.216.34", "")
+                        return CommandResult(2, "", "")
+                    if "idp-http.id-sys.svc.cluster.local" in cmd:
+                        return CommandResult(2, "", "")
+                    return CommandResult(0, "10.43.0.10", "")
+                return CommandResult(1, "", f"unexpected: {cmd}")
+
+            return runner, u9_state
+
+        r_u9_ok, st_u9 = make_u9_runner()
+        self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=r_u9_ok, port_forward_factory=self._noop_pf).probe_u9_live().status, "PASS")
+        self.assertTrue(st_u9["tampered"] and st_u9["cleaned"], "U9 must apply and clean up virtual CoreDNS tamper CM")
+        self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=make_u9_runner(forwarder=True)[0], port_forward_factory=self._noop_pf).probe_u9_live().failure_code, "U9_COREFILE_HAS_FORWARDER")
+        self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=make_u9_runner(empty_cf=True)[0], port_forward_factory=self._noop_pf).probe_u9_live().failure_code, "U9_COREFILE_HAS_FORWARDER")
+        self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=make_u9_runner(leak_ext=True)[0], port_forward_factory=self._noop_pf).probe_u9_live().failure_code, "U9_EXTERNAL_OR_HOST_DNS_RESOLVED")
+        self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=make_u9_runner(tamper_breaks_dns=True)[0], port_forward_factory=self._noop_pf).probe_u9_live().failure_code, "U9_VIRTUAL_ADMIN_BYPASSED_DNS")
+
+        # --- U10 PASS & FAIL (H2: omitted/unreadable coredns.enabled fails closed; M2: idle own-pool probe pod flow) ---
+        own_stream_doc = {"stream": {"pool": "own", "runtime": "sandboxed", "usesKernel": True, "ring": "0"}}
+        wl_pod_u10 = _passing_restricted_pod(
+            name="wl-x-default-x-vc-alpha",
+            labels={VCLUSTER_MARKER_LABEL: "vc-alpha"},
+            node_selector={"ws.nordwerk.example.org/pool": "alpha"},
+            tolerations=[{"key": "ws.nordwerk.example.org/pool", "value": "alpha", "effect": "NoSchedule"}],
+            runtime_class="kata",
+            priority_class="workspace-workload",
+        )
+        dns_pod_u10 = _passing_restricted_pod(name="coredns-0", node_selector={"nw.example.org/pool": "control-plane"})
+
+        def u10_runner(
+            argv: Sequence[str],
+            timeout: int = 30,
+            *,
+            coredns_enabled: bool | None = False,
+            own_nodes: int = 0,
+            synced_coredns_pod: bool = False,
+            idle_create_probe: bool = False,
+        ) -> CommandResult:
+            cmd = " ".join(argv)
+            if argv[0] == "helm" and "get values" in cmd:
+                if coredns_enabled is None:
+                    return CommandResult(1, "", "release not found")
+                v = copy.deepcopy(ring_vals)
+                v["controlPlane"]["coredns"]["enabled"] = coredns_enabled
+                return CommandResult(0, json.dumps(v), "")
+            if "get secret vc-config-vc-alpha" in cmd:
+                return CommandResult(1, "", "not found")
+            if "get pods -n stream-alpha -l vcluster.loft.sh/managed-by=vc-alpha" in cmd:
+                if idle_create_probe:
+                    return CommandResult(0, json.dumps({"items": []}), "")
+                items = [wl_pod_u10]
+                if synced_coredns_pod:
+                    items.append(_passing_restricted_pod(name="coredns-abc-x-kube-system-x-vc-alpha"))
+                return CommandResult(0, json.dumps({"items": items}), "")
+            if "get pods -n stream-alpha -l app.kubernetes.io/name=coredns" in cmd:
+                return CommandResult(0, json.dumps({"items": [dns_pod_u10]}), "")
+            if "get nodes -l ws.nordwerk.example.org/pool=alpha" in cmd:
+                return CommandResult(0, json.dumps({"items": [{"metadata": {"name": f"n-{i}"}} for i in range(own_nodes)]}), "")
+            if "get secret vc-alpha-access" in cmd:
+                return CommandResult(0, json.dumps({"data": {"config": kc_b64}}), "")
+            if "apply -f" in cmd or "delete pod u10-place-" in cmd:
+                return CommandResult(0, "", "")
+            if "get pod u10-place-" in cmd and "-o json" in cmd:
+                return CommandResult(0, json.dumps(wl_pod_u10), "")
+            if "get pod " in cmd and "-o name" in cmd:
+                return CommandResult(0, "", "")
+            return CommandResult(1, "", f"unexpected: {cmd}")
+
+        self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", stream_doc=own_stream_doc, runner=u10_runner).probe_u10_live().status, "PASS")
+        self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", stream_doc=own_stream_doc, runner=lambda a, t=30: u10_runner(a, t, idle_create_probe=True), port_forward_factory=self._noop_pf, poll_interval_seconds=0.0).probe_u10_live().status, "PASS")
+        self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", stream_doc=own_stream_doc, runner=lambda a, t=30: u10_runner(a, t, coredns_enabled=True)).probe_u10_live().failure_code, "U10_VCLUSTER_COREDNS_ENABLED")
+        self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", stream_doc=own_stream_doc, runner=lambda a, t=30: u10_runner(a, t, coredns_enabled=None)).probe_u10_live().failure_code, "U10_VCLUSTER_COREDNS_ENABLED")
+        self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", stream_doc=own_stream_doc, runner=lambda a, t=30: u10_runner(a, t, synced_coredns_pod=True)).probe_u10_live().failure_code, "U10_VCLUSTER_COREDNS_ENABLED")
+        self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", stream_doc=own_stream_doc, runner=lambda a, t=30: u10_runner(a, t, own_nodes=2)).probe_u10_live().failure_code, "U10_OWN_POOL_NOT_SCALED_TO_ZERO")
+
+        # --- U19 PASS & FAIL (H5: port 8080 health, nslookup -port=1053, NetworkPolicy CP port-8443 verification) ---
+        valid_u19_netpols = [
+            {"spec": {"podSelector": {}, "policyTypes": ["Ingress", "Egress"]}},
+            {
+                "spec": {
+                    "podSelector": {"matchLabels": {VCLUSTER_MARKER_LABEL: "vc-alpha"}},
+                    "policyTypes": ["Egress"],
+                    "egress": [
+                        {
+                            "to": [{"podSelector": {"matchLabels": {"app": "vcluster", "release": "vc-alpha"}}}],
+                            "ports": [{"protocol": "TCP", "port": 8443}],
+                        }
+                    ],
+                }
+            },
+        ]
+
+        def u19_runner(argv: Sequence[str], timeout: int = 30, *, non_api_open: bool = False, missing_netpol: bool = False, port_8080_open: bool = False) -> CommandResult:
+            cmd = " ".join(argv)
+            if "get pod vc-alpha-0" in cmd:
+                return CommandResult(0, json.dumps({"metadata": {"labels": {"app": "vcluster", "release": "vc-alpha"}}, "status": {"podIP": "10.42.0.10"}}), "")
+            if "get pods -n stream-alpha -l app.kubernetes.io/name=coredns" in cmd:
+                return CommandResult(0, json.dumps({"items": [{"status": {"podIP": "10.42.0.11"}}]}), "")
+            if "get pods -n stream-alpha -l vcluster.loft.sh/managed-by=vc-alpha" in cmd:
+                return CommandResult(0, json.dumps({"items": [{"metadata": {"name": "wl-1", "labels": {VCLUSTER_MARKER_LABEL: "vc-alpha"}}, "status": {"podIP": "10.42.0.12"}}]}), "")
+            if "get networkpolicies.networking.k8s.io" in cmd:
+                return CommandResult(0, json.dumps({"items": [] if missing_netpol else valid_u19_netpols}), "")
+            if "exec wl-1" in cmd:
+                if "10250" in cmd:
+                    return CommandResult(0, "", "") if non_api_open else CommandResult(1, "", "refused")
+                if "8080" in cmd:
+                    return CommandResult(0, "", "") if port_8080_open else CommandResult(1, "", "refused")
+                if "nslookup -port=1053" in cmd:
+                    return CommandResult(0, "Address: 10.43.0.1\n", "")
+                return CommandResult(0, "", "")
+            if "exec vc-alpha-0" in cmd:
+                return CommandResult(0, "", "")
+            return CommandResult(1, "", f"unexpected: {cmd}")
+
+        self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=u19_runner).probe_u19_live().status, "PASS")
+        self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=lambda a, t=30: u19_runner(a, t, non_api_open=True)).probe_u19_live().failure_code, "U19_CP_NON_API_PORT_EXPOSED")
+        self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=lambda a, t=30: u19_runner(a, t, missing_netpol=True)).probe_u19_live().failure_code, "U19_CP_NON_API_PORT_EXPOSED")
+        self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=lambda a, t=30: u19_runner(a, t, port_8080_open=True)).probe_u19_live().failure_code, "U19_COREDNS_NON_DNS_PORT_EXPOSED")
+
+        # --- U23 PASS & FAIL (H1: no fabricated SVID, snapshot selector, empty podSelector: {}, exact A8 policy name) ---
+        def u23_runner(
+            argv: Sequence[str],
+            timeout: int = 30,
+            *,
+            cp_has_csi: bool = False,
+            a8_allows_other: bool = False,
+            a8_unrelated_err: bool = False,
+            empty_svid_read: bool = False,
+            empty_pod_selector: bool = False,
+            snap_has_csi: bool = False,
+        ) -> CommandResult:
+            cmd = " ".join(argv)
+            if "get clusterspiffeids.spire.spiffe.io" in cmd:
+                pod_sel: dict[str, Any] = {} if empty_pod_selector else {"matchLabels": {VCLUSTER_MARKER_LABEL: "vc-alpha"}}
+                csid = {
+                    "spec": {
+                        "spiffeIDTemplate": "spiffe://trust.nordwerk.example.org/stream/alpha",
+                        "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "stream-alpha"}},
+                        "podSelector": pod_sel,
+                    }
+                }
+                return CommandResult(0, json.dumps({"items": [csid]}), "")
+            if "get namespace stream-alpha" in cmd:
+                return CommandResult(0, json.dumps({"metadata": {"name": "stream-alpha", "labels": {"kubernetes.io/metadata.name": "stream-alpha"}}}), "")
+            if "get pods -n stream-alpha -l vcluster.loft.sh/managed-by=vc-alpha" in cmd:
+                return CommandResult(0, json.dumps({"items": [{"metadata": {"name": "wl-1", "labels": {VCLUSTER_MARKER_LABEL: "vc-alpha"}}, "spec": {"volumes": [{"name": "spiffe", "csi": {"driver": "csi.spiffe.io", "readOnly": True}}]}}]}), "")
+            if "exec wl-1" in cmd:
+                return CommandResult(0, "" if empty_svid_read else "spiffe://trust.nordwerk.example.org/stream/alpha\n", "")
+            if "get pod vc-alpha-0" in cmd:
+                vols = [{"name": "spiffe", "csi": {"driver": "csi.spiffe.io", "readOnly": True}}] if cp_has_csi else []
+                return CommandResult(0, json.dumps({"metadata": {"name": "vc-alpha-0", "labels": {"app": "vcluster"}}, "spec": {"volumes": vols}}), "")
+            if "get pods -n stream-alpha -l app.kubernetes.io/name=coredns" in cmd:
+                return CommandResult(0, json.dumps({"items": []}), "")
+            if "get pods -n stream-alpha -l app.kubernetes.io/name=control-plane-snapshot" in cmd:
+                vols = [{"name": "spiffe", "csi": {"driver": "csi.spiffe.io", "readOnly": True}}] if snap_has_csi else []
+                return CommandResult(0, json.dumps({"items": [{"metadata": {"name": "snap-1", "labels": {"app.kubernetes.io/name": "control-plane-snapshot"}}, "spec": {"volumes": vols}}]}), "")
+            if "create --dry-run=server" in cmd:
+                if "u23-other-csi" in cmd and a8_allows_other:
+                    return CommandResult(0, "pod/u23-other-csi created (server dry run)", "")
+                if a8_unrelated_err:
+                    return CommandResult(1, "", "Error from server (Forbidden): stream-alpha8 rbac denied")
+                return CommandResult(1, "", 'pods is forbidden: ValidatingAdmissionPolicy "workspace-admission-a8-pod-security-csi" denied')
+            return CommandResult(1, "", f"unexpected: {cmd}")
+
+        self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=u23_runner).probe_u23_live().status, "PASS")
+        self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=lambda a, t=30: u23_runner(a, t, cp_has_csi=True)).probe_u23_live().failure_code, "U23_LAYER_POD_RECEIVED_SVID")
+        self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=lambda a, t=30: u23_runner(a, t, snap_has_csi=True)).probe_u23_live().failure_code, "U23_LAYER_POD_RECEIVED_SVID")
+        self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=lambda a, t=30: u23_runner(a, t, empty_pod_selector=True)).probe_u23_live().failure_code, "U23_LAYER_POD_RECEIVED_SVID")
+        self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=lambda a, t=30: u23_runner(a, t, empty_svid_read=True)).probe_u23_live().failure_code, "U23_WORKLOAD_SVID_MISMATCH")
+        self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=lambda a, t=30: u23_runner(a, t, a8_allows_other=True)).probe_u23_live().failure_code, "U23_A8_ALLOWED_OTHER_CSI_DRIVER")
+        self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=lambda a, t=30: u23_runner(a, t, a8_unrelated_err=True)).probe_u23_live().failure_code, "U23_A8_ALLOWED_OTHER_CSI_DRIVER")
+
+        # --- U24 PASS & FAIL (H4: explicit commit_sha, separate kernel K6 SA OIDC exchange, envFrom/volume PAT scan, >0 ctrl pods) ---
+        def u24_runner(
+            argv: Sequence[str],
+            timeout: int = 30,
+            *,
+            static_pat: bool = False,
+            kernel_pat_vol: bool = False,
+            no_ctrl_pods: bool = False,
+            no_kern_pods: bool = False,
+        ) -> CommandResult:
+            cmd = " ".join(argv)
+            if "get serviceaccount ws-controller-sa -n ws-ctrl" in cmd:
+                return CommandResult(0, json.dumps({"metadata": {"name": "ws-controller-sa"}}), "")
+            if "get pods -n ws-ctrl" in cmd:
+                if no_ctrl_pods:
+                    return CommandResult(0, json.dumps({"items": []}), "")
+                env = [{"name": "FORGEJO_PAT", "value": "x"}] if static_pat else [{"name": "WORKSPACE_CONTROLLER_IDENTITY_CLIENT_ID", "value": "c"}]
+                return CommandResult(0, json.dumps({"items": [{"spec": {"containers": [{"name": "ctrl", "env": env}]}}]}), "")
+            if "get pods -n kern-sys" in cmd:
+                if no_kern_pods:
+                    return CommandResult(0, json.dumps({"items": []}), "")
+                vols = [{"name": "pat", "secret": {"secretName": "git-pat-secret"}}] if kernel_pat_vol else []
+                return CommandResult(0, json.dumps({"items": [{"spec": {"serviceAccountName": "kernel-k6-sa", "volumes": vols, "containers": [{"name": "kernel"}]}}]}), "")
+            if "create token ws-controller-sa" in cmd:
+                return CommandResult(0, sa_jwt, "")
+            if "create token kernel-k6-sa -n kern-sys" in cmd:
+                return CommandResult(0, sa_jwt, "")
+            return CommandResult(1, "", f"unexpected: {cmd}")
+
+        def u24_http(method: str, url: str, headers: Any, body: str | None, ca: str | None, *, miss_gate: bool = False, k6_denied: bool = False) -> HttpResponse:
+            if url.endswith("/protocol/openid-connect/token"):
+                if body and "kernel-k6-sa" in body:
+                    return HttpResponse(401, {}, "{}") if k6_denied else HttpResponse(200, {}, json.dumps({"access_token": "kern-oidc-tok"}))
+                return HttpResponse(200, {}, json.dumps({"access_token": "ctrl-oidc-tok"}))
+            if method == "GET" and url.endswith("/repos/nordwerk/declarations"):
+                # Must be called with kernel's own OIDC token, NOT controller's token!
+                if headers.get("Authorization") == "Bearer kern-oidc-tok":
+                    return HttpResponse(200, {}, json.dumps({"full_name": "nordwerk/declarations"}))
+                return HttpResponse(403, {}, "wrong principal")
+            if method == "POST" and "/statuses/abcdef123456" in url:
+                return HttpResponse(201, {}, "{}")
+            if method == "GET" and url.endswith("/commits/abcdef123456/statuses"):
+                ctxs = [{"context": "workspace/check"}] if miss_gate else [{"context": "workspace/check"}, {"context": "workspace/gate"}]
+                return HttpResponse(200, {}, json.dumps(ctxs))
+            return HttpResponse(404, {}, "not found")
+
+        self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=u24_runner, http_requester=u24_http).probe_u24_live(commit_sha="abcdef123456").status, "PASS")
+        # Empty commit_sha must fail closed instead of mutating default_branch HEAD.
+        self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=u24_runner, http_requester=u24_http).probe_u24_live(commit_sha="").failure_code, "U24_STATUS_POST_FAILED")
+        self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=lambda a, t=30: u24_runner(a, t, static_pat=True), http_requester=u24_http).probe_u24_live(commit_sha="abcdef123456").failure_code, "U24_STATIC_PAT_USED")
+        self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=lambda a, t=30: u24_runner(a, t, kernel_pat_vol=True), http_requester=u24_http).probe_u24_live(commit_sha="abcdef123456").failure_code, "U24_STATIC_PAT_USED")
+        self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=lambda a, t=30: u24_runner(a, t, no_ctrl_pods=True), http_requester=u24_http).probe_u24_live(commit_sha="abcdef123456").failure_code, "U24_OIDC_EXCHANGE_FAILED")
+        self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=lambda a, t=30: u24_runner(a, t, no_kern_pods=True), http_requester=u24_http).probe_u24_live(commit_sha="abcdef123456").failure_code, "U24_K6_OIDC_READ_FAILED")
+        self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=u24_runner, http_requester=lambda *a: u24_http(*a, k6_denied=True)).probe_u24_live(commit_sha="abcdef123456").failure_code, "U24_K6_OIDC_READ_FAILED")
+        self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=u24_runner, http_requester=lambda *a: u24_http(*a, miss_gate=True)).probe_u24_live(commit_sha="abcdef123456").failure_code, "U24_STATUS_READBACK_MISSING")
+
+    def test_host_class_structured_deferrals_and_observable_fail_closed_guards(self) -> None:
+        inst_doc = self._inst_doc()
+        ring_vals = copy.deepcopy(load_ring_defaults()["vclusterValuesDefaults"])
+
+        def slot_kubectl(
+            argv: Sequence[str],
+            timeout: int = 30,
+            *,
+            expose_sa_token: bool = False,
+            forwarder_cf: bool = False,
+            omit_coredns_val: bool = False,
+        ) -> CommandResult:
+            cmd = " ".join(argv)
+            if argv[0] == "helm" and "get values" in cmd:
+                if omit_coredns_val:
+                    return CommandResult(0, json.dumps({}), "")
+                return CommandResult(0, json.dumps(ring_vals), "")
+            if "get secret vc-config-vc-alpha" in cmd:
+                return CommandResult(1, "", "not found")
+            if "get configmaps" in cmd:
+                items = [{"data": {"Corefile": ".:1053 { forward . 8.8.8.8 }"}}] if forwarder_cf else []
+                return CommandResult(0, json.dumps({"items": items}), "")
+            if "get pods" in cmd and f"{VCLUSTER_MARKER_LABEL}=vc-alpha" in cmd:
+                items = [{"metadata": {"name": "wl-1"}, "spec": {"automountServiceAccountToken": True}}] if expose_sa_token else []
+                return CommandResult(0, json.dumps({"items": items}), "")
+            return CommandResult(1, "", "Error from server (Forbidden): cluster-scoped resource is forbidden")
+
+        ex_slot = DevHostExecutor(
+            installation_doc=inst_doc,
+            stream_name="alpha",
+            namespace="agent3",
+            host_class=HostClass.NAMESPACE_SLOT,
+            runner=slot_kubectl,
+        )
+        for fid in ("U8", "U10"):
+            res = ex_slot.execute_live(selected_facts=(fid,), include_u21=False)[0]
+            self.assertEqual(res.status, "SKIPPED")
+            self.assertEqual(res.host_requirement, HostRequirement.NEEDS_EKS_CLASS_HOST.value)
+            self.assertIn("[needs_eks_class_host]", res.to_evidence_entry().detail)
+        for fid in ("U5", "U9", "U11", "U19", "U20", "U22", "U23", "U24"):
+            res = ex_slot.execute_live(selected_facts=(fid,), include_u21=False)[0]
+            self.assertEqual(res.status, "SKIPPED")
+            self.assertEqual(res.host_requirement, HostRequirement.REQUIRES_CLUSTER_ADMIN_HOST.value)
+            self.assertIn("[requires_cluster_admin_host]", res.to_evidence_entry().detail)
+
+        # Observable violations in NAMESPACE_SLOT MUST fail closed before deferring (H2, M2).
+        self.assertEqual(
+            DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", namespace="agent3", host_class=HostClass.NAMESPACE_SLOT, runner=lambda a, t=30: slot_kubectl(a, t, expose_sa_token=True)).probe_u8_live().failure_code,
+            "U8_HOST_SA_TOKEN_EXPOSED",
+        )
+        self.assertEqual(
+            DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", namespace="agent3", host_class=HostClass.NAMESPACE_SLOT, runner=lambda a, t=30: slot_kubectl(a, t, forwarder_cf=True)).probe_u9_live().failure_code,
+            "U9_COREFILE_HAS_FORWARDER",
+        )
+        self.assertEqual(
+            DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", namespace="agent3", host_class=HostClass.NAMESPACE_SLOT, runner=lambda a, t=30: slot_kubectl(a, t, omit_coredns_val=True)).probe_u10_live().failure_code,
+            "U10_VCLUSTER_COREDNS_ENABLED",
+        )
+
+        # Single-node k3s: verifies observable invariants BEFORE deferring on missing CRDs/services (H4, M2, M6).
+        default_deny_np = {"spec": {"podSelector": {}, "policyTypes": ["Ingress", "Egress"]}}
+
+        def bare_k3s(argv: Sequence[str], timeout: int = 30, *, omit_default_deny: bool = False) -> CommandResult:
+            cmd = " ".join(argv)
+            if argv[0] == "helm" and "get values" in cmd:
+                return CommandResult(0, json.dumps(ring_vals), "")
+            if "get networkpolicies.networking.k8s.io" in cmd:
+                return CommandResult(0, json.dumps({"items": [] if omit_default_deny else [default_deny_np]}), "")
+            if "get service idp-http -n id-sys" in cmd or "get serviceaccount ws-controller-sa -n ws-ctrl" in cmd:
+                return CommandResult(1, "", 'Error from server (NotFound): resource not found')
+            if "ciliumnetworkpolicies" in cmd or "nodepools.karpenter.sh" in cmd or "applicationsets.argoproj.io" in cmd or "tlsroutes.gateway.networking.k8s.io" in cmd or "clusterspiffeids.spire.spiffe.io" in cmd:
+                return CommandResult(1, "", 'error: the server doesn\'t have a resource type "crd"')
+            return CommandResult(0, json.dumps({"items": []}), "")
+
+        ex_k3s = DevHostExecutor(
+            installation_doc=inst_doc,
+            stream_name="alpha",
+            stream_doc={"stream": {"pool": "own", "runtime": "default", "usesKernel": True, "ring": "0"}},
+            host_class=HostClass.SINGLE_NODE_K3S,
+            runner=bare_k3s,
+        )
+        self.assertEqual(ex_k3s.probe_u5_live().host_requirement, HostRequirement.REQUIRES_CLUSTER_ADMIN_HOST.value)
+        self.assertEqual(ex_k3s.probe_u8_live().host_requirement, HostRequirement.NEEDS_EKS_CLASS_HOST.value)
+        self.assertEqual(ex_k3s.probe_u10_live().host_requirement, HostRequirement.NEEDS_EKS_CLASS_HOST.value)
+        self.assertEqual(ex_k3s.probe_u11_live().host_requirement, HostRequirement.REQUIRES_CLUSTER_ADMIN_HOST.value)
+        self.assertEqual(ex_k3s.probe_u22_live().host_requirement, HostRequirement.REQUIRES_CLUSTER_ADMIN_HOST.value)
+        self.assertEqual(ex_k3s.probe_u23_live().host_requirement, HostRequirement.REQUIRES_CLUSTER_ADMIN_HOST.value)
+        self.assertEqual(ex_k3s.probe_u24_live().host_requirement, HostRequirement.REQUIRES_CLUSTER_ADMIN_HOST.value)
+
+        # Missing default-deny on SINGLE_NODE_K3S MUST fail closed instead of deferring on Cilium CRD (M2).
+        ex_k3s_no_dd = DevHostExecutor(
+            installation_doc=inst_doc,
+            stream_name="alpha",
+            host_class=HostClass.SINGLE_NODE_K3S,
+            runner=lambda a, t=30: bare_k3s(a, t, omit_default_deny=True),
+        )
+        self.assertEqual(ex_k3s_no_dd.probe_u8_live().failure_code, "U8_DEFAULT_DENY_MISSING")
+
+    def test_cli_dev_host_namespace_slot_bypasses_cluster_lease_and_passes_stream_file(self) -> None:
+        ring_vals = copy.deepcopy(load_ring_defaults()["vclusterValuesDefaults"])
+        lease_called = {"flag": False}
+
+        class _ExplodingLeaseBackend(InMemoryLeaseBackend):
+            def get_lease(self, name: str, namespace: str) -> Any:
+                lease_called["flag"] = True
+                raise AssertionError("namespace-slot dev-host run must not touch workspace-ci Lease")
+
+        def slot_runner(argv: Sequence[str], timeout: int = 30) -> CommandResult:
+            cmd = " ".join(argv)
+            if argv[0] == "helm" and "get values" in cmd:
+                return CommandResult(0, json.dumps(ring_vals), "")
+            if "get configmaps" in cmd or "get pods" in cmd:
+                return CommandResult(0, json.dumps({"items": []}), "")
+            return CommandResult(1, "", "Forbidden")
+
+        with tempfile.TemporaryDirectory(prefix="ws2b-cli-slot-") as tmpdir:
+            stream_file = Path(tmpdir) / "stream.yaml"
+            stream_file.write_text(
+                yaml.safe_dump({"stream": {"name": "alpha", "pool": "own", "runtime": "default", "usesKernel": True, "ring": "0"}}),
+                encoding="utf-8",
+            )
+            rc, report = execute_early_probes(
+                profile=ProbeProfile.DEV_HOST,
+                dry_run=False,
+                confirm_dev_host=True,
+                host_class=HostClass.NAMESPACE_SLOT,
+                namespace="agent3",
+                kube_context="slot-ctx",
+                installation_path=NORDWERK_INST,
+                stream_path=stream_file,
+                selected_facts=("U8", "U10", "U11"),
+                include_u21=False,
+                command_runner=slot_runner,
+                preflight_override=_ok_preflight(),
+                lease_backend=_ExplodingLeaseBackend(),
+            )
+        self.assertFalse(lease_called["flag"], "H7: namespace-slot must not acquire workspace-ci Lease")
+        self.assertEqual(rc, 0, report)
+        self.assertEqual(report["classification"]["preflightProfile"], "dev-slot-non-product")
+        self.assertEqual(validate_report(report), [])
+
+        # Missing --namespace with --host-class namespace-slot fails closed with ValueError.
+        with self.assertRaises(ValueError):
+            execute_early_probes(
+                profile=ProbeProfile.DEV_HOST,
+                dry_run=False,
+                confirm_dev_host=True,
+                host_class=HostClass.NAMESPACE_SLOT,
+                kube_context="slot-ctx",
+                installation_path=NORDWERK_INST,
+                selected_facts=("U8",),
+                include_u21=False,
+                command_runner=slot_runner,
+                preflight_override=_ok_preflight(),
+            )
+
+    def test_exec_probe_timeout_rc124_and_sandbox_values_stripping(self) -> None:
+        inst_doc = self._inst_doc()
+        # M4: rc=124 (subprocess timeout) must be classified as exec error (None), never network block (False).
+        ex = DevHostExecutor(
+            installation_doc=inst_doc,
+            stream_name="alpha",
+            runner=lambda a, t=30: CommandResult(124, "", "command timed out after 15s"),
+        )
+        ok, _ = ex._exec_probe("wl-1", "nc -z -w 2 10.0.0.1 443")
+        self.assertIsNone(ok)
+
+        # M6: render_sandbox_vcluster_values strips tlsRoute and oidc-auth from adapted values while leaving raw intact.
+        rendered_raw = {
+            "telemetry": {"enabled": False},
+            "rbac": {"clusterRole": {"enabled": True}},
+            "sync": {
+                "fromHost": {"runtimeClasses": {"enabled": True}, "nodes": {"selector": {"labels": {"a": "b"}}}},
+                "toHost": {"pods": {"priorityClassName": "workspace-workload", "runtimeClassName": "kata", "enforceTolerations": []}},
+            },
+            "networking": {"replicateServices": {"fromHost": [{"from": "a/b", "to": "c/d"}], "toHost": []}},
+            "controlPlane": {
+                "coredns": {"enabled": False},
+                "tlsRoute": {"enabled": True},
+                "distro": {"k8s": {"apiServer": {"extraArgs": ["--authentication-config=/etc/oidc/auth.yaml", "--service-account-issuer=https://sa.x.example.org"]}}},
+                "statefulSet": {
+                    "scheduling": {"podManagementPolicy": "OrderedReady"},
+                    "resources": {"limits": {"cpu": "300m"}},
+                    "persistence": {
+                        "volumeClaim": {"storageClass": "gp3-retain", "retentionPolicy": "Retain"},
+                        "addVolumes": [{"name": "oidc-auth", "configMap": {"name": "oidc-auth"}}],
+                        "addVolumeMounts": [{"name": "oidc-auth", "mountPath": "/etc/oidc"}],
+                    },
+                },
+            },
+            "exportKubeConfig": {"additionalSecrets": [{"name": "vc-alpha-access", "namespace": "stream-alpha", "server": "https://old"}]},
+        }
+        raw_vals, adapted = render_sandbox_vcluster_values(
+            stream_name="alpha",
+            namespace="agent3",
+            runner=lambda a, t=30: CommandResult(0, yaml.safe_dump(rendered_raw), ""),
+        )
+        self.assertTrue(raw_vals["controlPlane"]["tlsRoute"]["enabled"])
+        self.assertFalse(adapted["controlPlane"]["tlsRoute"]["enabled"])
+        self.assertNotIn("addVolumes", adapted["controlPlane"]["statefulSet"]["persistence"])
+        self.assertNotIn("addVolumeMounts", adapted["controlPlane"]["statefulSet"]["persistence"])
+        self.assertFalse(
+            any(arg.startswith("--authentication-config=") for arg in adapted["controlPlane"]["distro"]["k8s"]["apiServer"]["extraArgs"])
+        )
 
 
 if __name__ == "__main__":

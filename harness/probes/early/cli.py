@@ -26,6 +26,7 @@ from harness.probes.early.probes import (  # noqa: E402
     DevHostExecutor,
     EARLY_PROBE_SPECS,
     EARLY_PROBE_SPEC_BY_ID,
+    HostClass,
     HttpRequester,
     NamespaceSandboxExecutor,
     ProbeProfile,
@@ -76,6 +77,7 @@ def _build_classification(
     profile: ProbeProfile,
     dry_run: bool,
     is_observations_replay: bool,
+    host_class: HostClass = HostClass.EKS_DEV_HOST,
 ) -> DiffClassification:
     if is_observations_replay:
         return DiffClassification(
@@ -87,6 +89,18 @@ def _build_classification(
             matches=(),
             reasons=(
                 "WS2b offline observations replay (non-live evaluation; provenance hashed in fact details)",
+            ),
+        )
+    if profile == ProbeProfile.DEV_HOST and host_class == HostClass.NAMESPACE_SLOT:
+        return DiffClassification(
+            mode=ExecutionMode.ISOLATED_DEV_HOST,
+            requires_lease=False,
+            requires_throwaway=False,
+            preflight_profile="dev-slot-non-product",
+            changed_paths=(),
+            matches=(),
+            reasons=(
+                "WS2b live collector run in isolated namespace-scoped slot (no cluster-wide workspace-ci Lease)",
             ),
         )
     if profile == ProbeProfile.DEV_HOST:
@@ -174,10 +188,15 @@ def execute_early_probes(
     sandbox_executor: NamespaceSandboxExecutor | None = None,
     lease_backend: LeaseBackend | None = None,
     dev_host_stream_name: str | None = None,
+    stream_path: Path | None = None,
+    foreign_stream_name: str | None = None,
     oidc_token: str = "",
+    u24_commit_sha: str = "",
+    host_class: HostClass | str = HostClass.EKS_DEV_HOST,
 ) -> tuple[int, dict[str, Any]]:
     """Executes early probes and returns (exit_code, schema-validated harness report)."""
     validate_pr_number(pr_number)
+    resolved_host_class = host_class if isinstance(host_class, HostClass) else HostClass(str(host_class))
 
     if selected_facts is not None:
         unknown = sorted(set(selected_facts) - set(EARLY_PROBE_SPEC_BY_ID.keys()))
@@ -213,10 +232,22 @@ def execute_early_probes(
             raise ValueError(
                 "--profile dev-host --confirm-dev-host requires explicit --kube-context <context> for live execution"
             )
+        if resolved_host_class == HostClass.NAMESPACE_SLOT:
+            if not namespace:
+                raise ValueError(
+                    "--profile dev-host --host-class namespace-slot requires a valid --namespace <dns-label>"
+                )
+            namespace = validate_sandbox_namespace(namespace)
 
     installation_doc: dict[str, Any] | None = None
     if installation_path is not None:
         installation_doc = load_installation(installation_path)
+    stream_doc: dict[str, Any] | None = None
+    if stream_path is not None:
+        raw_stream_doc = yaml.safe_load(stream_path.read_text(encoding="utf-8"))
+        if not isinstance(raw_stream_doc, dict):
+            raise ValueError(f"stream file {stream_path} must parse as a YAML mapping")
+        stream_doc = raw_stream_doc
     inst_name = (
         str(installation_doc["installation"]["name"])
         if installation_doc is not None
@@ -231,6 +262,7 @@ def execute_early_probes(
         profile=profile,
         dry_run=dry_run,
         is_observations_replay=is_observations_replay,
+        host_class=resolved_host_class,
     )
     ring_defaults = load_ring_defaults()
 
@@ -298,32 +330,52 @@ def execute_early_probes(
             pr_number=pr_number,
         )
     else:
-        # H2: Acquire workspace-dev-host Lease in workspace-ci before touching standing dev host (SPEC.md §13).
         assert installation_doc is not None
-        stream_name = dev_host_stream_name or f"pr{pr_number}-early"
-        backend = lease_backend or KubectlLeaseBackend(kube_context=kube_context)
-        holder = generate_holder_identity(pr_number=pr_number, run_id=run_id)
-        host_lease = ExclusiveHostLease(
-            backend=backend,
-            holder_identity=holder,
-            name=DEFAULT_LEASE_NAME,
-            namespace=DEFAULT_LEASE_NAMESPACE,
+        stream_name = dev_host_stream_name or (
+            str((stream_doc.get("stream") or {}).get("name", "")).strip()
+            if isinstance(stream_doc, Mapping) and isinstance(stream_doc.get("stream"), Mapping)
+            else ""
+        ) or f"pr{pr_number}-early"
+        dev_exec = DevHostExecutor(
+            installation_doc=installation_doc,
+            stream_name=stream_name,
+            kube_context=kube_context,
+            namespace=namespace,
+            host_class=resolved_host_class,
+            stream_doc=stream_doc,
+            foreign_stream_name=foreign_stream_name,
+            runner=command_runner,
+            http_requester=http_requester,
+            timeout_seconds=timeout_seconds,
+            test_rewrite_hosts=test_rewrite_hosts,
+            ring_defaults=ring_defaults,
         )
-        with host_lease as acquired_rec:
-            lease_record = acquired_rec
-            dev_exec = DevHostExecutor(
-                installation_doc=installation_doc,
-                stream_name=stream_name,
-                kube_context=kube_context,
-                runner=command_runner,
-                http_requester=http_requester,
-                ring_defaults=ring_defaults,
-            )
+        if resolved_host_class == HostClass.NAMESPACE_SLOT:
+            # Namespace-scoped slots do not hold cluster-wide workspace-ci Lease RBAC (H7).
             probe_results = dev_exec.execute_live(
                 selected_facts=selected_facts,
                 include_u21=include_u21,
                 valid_oidc_token=oidc_token,
+                u24_commit_sha=u24_commit_sha,
             )
+        else:
+            # H2: Acquire workspace-dev-host Lease in workspace-ci before touching standing dev host (SPEC.md §13).
+            backend = lease_backend or KubectlLeaseBackend(kube_context=kube_context)
+            holder = generate_holder_identity(pr_number=pr_number, run_id=run_id)
+            host_lease = ExclusiveHostLease(
+                backend=backend,
+                holder_identity=holder,
+                name=DEFAULT_LEASE_NAME,
+                namespace=DEFAULT_LEASE_NAMESPACE,
+            )
+            with host_lease as acquired_rec:
+                lease_record = acquired_rec
+                probe_results = dev_exec.execute_live(
+                    selected_facts=selected_facts,
+                    include_u21=include_u21,
+                    valid_oidc_token=oidc_token,
+                    u24_commit_sha=u24_commit_sha,
+                )
 
     # B1: Belt-and-suspenders guard — in any non-dry run, unmeasured NOT_RUN facts (other than optional U21) fail closed.
     if not dry_run:
@@ -415,7 +467,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--stream-name",
         default=None,
-        help="Optional PR-scoped Stream name for live dev-host probes (default: pr<pr>-early).",
+        help="Optional PR-scoped Stream name for live dev-host probes (default: stream.name from --stream-file or pr<pr>-early).",
+    )
+    parser.add_argument(
+        "--stream-file",
+        type=Path,
+        default=None,
+        help="Optional path to a Stream declaration YAML file (passes pool, runtime, usesKernel, ring, reaches to DevHostExecutor).",
+    )
+    parser.add_argument(
+        "--foreign-stream-name",
+        default=None,
+        help="Optional registered second Stream name used to verify cross-Stream RFC 7523 denial in U5.",
+    )
+    parser.add_argument(
+        "--u24-commit-sha",
+        default="",
+        help="Explicit non-default probe commit SHA for live U24 Git commit-status POST/readback.",
     )
     parser.add_argument(
         "--oidc-token-env",
@@ -442,6 +510,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--kube-context",
         default=None,
         help="Explicit kubectl/vcluster context name (required for live --profile dev-host).",
+    )
+    parser.add_argument(
+        "--host-class",
+        choices=[hc.value for hc in HostClass],
+        default=HostClass.EKS_DEV_HOST.value,
+        help="Target host capability class for --profile dev-host (default: eks-dev-host).",
     )
     parser.add_argument(
         "--timeout-seconds",
@@ -527,7 +601,11 @@ def main(
             sandbox_executor=sandbox_executor,
             lease_backend=lease_backend,
             dev_host_stream_name=args.stream_name,
+            stream_path=args.stream_file,
+            foreign_stream_name=args.foreign_stream_name,
             oidc_token=oidc_token,
+            u24_commit_sha=args.u24_commit_sha,
+            host_class=HostClass(args.host_class),
         )
     except DevHostConfirmationError as exc:
         print(f"early-probes refused: {exc}", file=sys.stderr)
