@@ -1,5 +1,5 @@
 # Feature: WS0b. Offline verification entry points for local work and CI.
-.PHONY: pre-ci check-rules check-tests check-helm check-rust deny deny-install helm-install verify-kernel-live
+.PHONY: pre-ci check-rules check-tests check-helm check-rust deny deny-install helm-install verify-kernel-live kani-proofs
 
 export DENY_VERSION = 0.20.2
 DENY_SHA256_X86_64 = 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
@@ -10,6 +10,8 @@ HELM_SHA256_X86_64 = 896cf63684a42a723d61c980369d6e588330927deb13676ca0d85006dd6
 HELM_SHA256_AARCH64 = 4c29e286b279d170fa048ddfc3e4e83dcd069ca9c52102766ba672d7149e694d
 HELM_INSTALL_DIR ?= $(HOME)/.local/bin
 CARGO_DENY_FLAGS ?=
+# Per-harness Kani verification timeout in seconds *(Vorschlag)*.
+KANI_TIMEOUT ?= 300
 
 pre-ci: check-rules check-tests check-helm check-rust deny
 
@@ -134,3 +136,18 @@ helm-install:
 	tar -xzf "$$tmp/$$archive" -C "$$tmp"; \
 	mkdir -p "$(HELM_INSTALL_DIR)"; \
 	install -m 0755 "$$tmp/$$target/helm" "$(HELM_INSTALL_DIR)/helm"
+
+# Discovers and runs every bounded `#[kani::proof]` harness individually under an explicit timeout guard.
+kani-proofs:
+	@set -eu; \
+	command -v cargo-kani >/dev/null 2>&1 || { printf 'error: cargo-kani is not installed; run kani-proofs where Kani is available\n' >&2; exit 1; }; \
+	command -v timeout >/dev/null 2>&1 || { printf 'error: timeout is not installed\n' >&2; exit 1; }; \
+	cargo kani --version; \
+	for pkg in workspace-model workspace-controller; do \
+		harnesses=$$(python3 -c 'import pathlib, re, sys; src = pathlib.Path(sys.argv[1]).read_text(); names = re.findall(r"#\[kani::proof\](?:\s*#\[[^\]]*\])*\s*fn\s+([A-Za-z0-9_]+)", src); assert names, f"no #[kani::proof] harnesses found in {sys.argv[1]}"; print("\n".join(names))' "controller/crates/$$pkg/src/kani_proofs.rs"); \
+		printf '%s\n' "$$harnesses" | while IFS= read -r harness; do \
+			[ -n "$$harness" ] || continue; \
+			printf '==> Kani [%s] %s (timeout=%ss)\n' "$$pkg" "$$harness" "$(KANI_TIMEOUT)"; \
+			timeout "$(KANI_TIMEOUT)" cargo kani --manifest-path controller/Cargo.toml -p "$$pkg" --harness "$$harness"; \
+		done; \
+	done

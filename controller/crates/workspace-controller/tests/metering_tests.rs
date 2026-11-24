@@ -2662,16 +2662,32 @@ async fn test_409_conflict_including_already_exists_fails_permanently_never_conv
     assert!(matches!(err, MeteringError::IdempotencyConflict { .. }));
     assert_eq!(err.class(), ErrorClass::Invalid);
 
-    // Even a 409 carrying `{"code":"already_exists"}` MUST fail closed as `IdempotencyConflict`,
-    // NEVER guessing converged (`H5`).
+    // `409 {"code":"journal-key-conflict-digest","class":"invalid"}` (same key under another
+    // Factory/Stream per `#138` review) maps to `IdempotencyConflict` (`Invalid`), NEVER converged.
+    kernel_srv.set_forced_append_response(Some((
+        "409 Conflict",
+        r#"{"code":"journal-key-conflict-digest","class":"invalid"}"#,
+    )));
+    let err_409_conflict = client.usage_append(&first).await.unwrap_err();
+    assert!(matches!(
+        err_409_conflict,
+        MeteringError::IdempotencyConflict { .. }
+    ));
+    assert_eq!(err_409_conflict.class(), ErrorClass::Invalid);
+
+    // Unknown opaque `409` (e.g., proxy or non-kernel body `{"code":"already_exists"}`) MUST
+    // NEVER guess converged (`H5`) and MUST keep the hour buffered (`KernelUnavailable`).
     kernel_srv.set_forced_append_response(Some((
         "409 Conflict",
         r#"{"code":"already_exists","reason":"key already exists"}"#,
     )));
-    let err_already = client.usage_append(&first).await.unwrap_err();
+    let err_opaque_409 = client.usage_append(&first).await.unwrap_err();
     assert!(matches!(
-        err_already,
-        MeteringError::IdempotencyConflict { .. }
+        err_opaque_409,
+        MeteringError::KernelUnavailable {
+            status_code: Some(409),
+            ..
+        }
     ));
 
     // `403 {"refused":"usage-denied"}` and `400 {"code":"usage-kind-unknown","class":"invalid"}`

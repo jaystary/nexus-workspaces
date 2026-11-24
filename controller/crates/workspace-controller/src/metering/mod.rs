@@ -10,7 +10,7 @@
 //! `betrieb/<stream>` (with optional application-Task exclusion hook when enabled), aggregates
 //! strictly integer quantities mapped purely from `installation.core.usageKinds` (`W7`) with zero
 //! prices (`W21`), and replays buffered UTC-hour buckets under deterministic key
-//! `host-usage/<stream>/<YYYY-MM-DDTHH>Z` across transient outages (`§10.2`).
+//! `host-usage/<factory>/<stream>/<YYYY-MM-DDTHH>Z` across transient outages (`§10.2`).
 
 pub mod buffer;
 pub mod client;

@@ -162,8 +162,9 @@ struct RawFailureEnvelope {
 ///
 /// Strictly ties status codes to OpenAPI schemas:
 /// - `401` / `403` -> `Refusal` (`{"refused":"..."}`)
-/// - `400` / `408` / `413` / `503` -> `Failure` (`{"code":"...","class":"invalid"|"unavailable"}`,
-///   `additionalProperties: false`)
+/// - `400` / `408` / `409` / `413` / `503` -> `Failure` (`{"code":"...","class":"invalid"|"unavailable"}`,
+///   `additionalProperties: false`; includes `409 journal-key-conflict-digest` on `usage-append`
+///   and `503 journal-unavailable` on `stream-open`)
 /// - Any other status or mismatched body -> [`KernelErrorEnvelope::Opaque`].
 ///
 /// Sanitizes control characters and bounds string lengths so untrusted peer payloads cannot forge
@@ -177,7 +178,7 @@ pub fn parse_kernel_error_envelope(status: u16, body: &[u8]) -> KernelErrorEnvel
                 return KernelErrorEnvelope::Refused { refused };
             }
         }
-    } else if matches!(status, 400 | 408 | 413 | 503)
+    } else if matches!(status, 400 | 408 | 409 | 413 | 503)
         && let Ok(parsed) = serde_json::from_slice::<RawFailureEnvelope>(body)
     {
         let code = sanitize_wire_snippet(&parsed.code);
@@ -1502,6 +1503,26 @@ mod tests {
             KernelErrorEnvelope::Failure {
                 code: "journal-key-conflict-digest".to_owned(),
                 class: "invalid".to_owned(),
+            }
+        );
+        assert_eq!(
+            parse_kernel_error_envelope(
+                409,
+                br#"{"code":"journal-key-conflict-digest","class":"invalid"}"#
+            ),
+            KernelErrorEnvelope::Failure {
+                code: "journal-key-conflict-digest".to_owned(),
+                class: "invalid".to_owned(),
+            }
+        );
+        assert_eq!(
+            parse_kernel_error_envelope(
+                503,
+                br#"{"code":"journal-unavailable","class":"unavailable"}"#
+            ),
+            KernelErrorEnvelope::Failure {
+                code: "journal-unavailable".to_owned(),
+                class: "unavailable".to_owned(),
             }
         );
         assert_eq!(

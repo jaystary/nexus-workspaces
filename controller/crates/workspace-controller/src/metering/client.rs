@@ -5,15 +5,15 @@
 //!
 //! Aligned to the decided `nexus_v2#138` (`N51b`) wire contract:
 //! - `POST /v1/usage-append` `{factory, stream, task, key, from, to, used: {<kind>: <u64>}}`
-//!   (`from <= to` Unix ms, non-empty `used`, NO `Idempotency-Key` HTTP header!)
+//!   (`from < to` Unix ms, non-empty `used`, NO `Idempotency-Key` HTTP header!)
 //!   -> `200 {chain, chain_seq, key}` on both first write and idempotent replay.
 //! - Errors:
-//!   - `400 {"code":"journal-key-conflict-digest","class":"invalid"}` -> [`MeteringError::IdempotencyConflict`]
+//!   - `400` or `409` `{"code":"journal-key-conflict-digest","class":"invalid"}` -> [`MeteringError::IdempotencyConflict`]
 //!   - `400 {"code":"usage-kind-unknown"|"node-request-invalid","class":"invalid"}` -> [`MeteringError::KernelRejected`]
 //!   - `403 {"refused":"usage-denied"|"stream-denied"|...}` -> [`MeteringError::KernelRejected`]
 //!   - `401 {"refused":"*-expired"|"*-early"}` -> [`MeteringError::KernelUnavailable`] (buffered)
 //!   - Any other `401` refusal -> [`MeteringError::AuthConfigError`] (buffered + operator metric & readiness degraded)
-//!   - Every other unrecognized `400` (`node-call-unknown`, `journal-stale`, etc.), `3xx`, `404`, `408`, `413`, `429`, `5xx` -> [`MeteringError::KernelUnavailable`] (never drops a completed hour on an unknown answer)
+//!   - Every other unrecognized `400`/`409` (`node-call-unknown`, `journal-stale`, `usage-overflow`, opaque `409`, etc.), `3xx`, `404`, `408`, `413`, `429`, `5xx` -> [`MeteringError::KernelUnavailable`] (never drops a completed hour on an unknown answer)
 //! - No `/v1/stream-tasks` endpoint exists in `nexus_v2#138`; task-lookup filtering is strictly
 //!   optional and defaults to booking all host pod/PVC/own-pool-node usage kinds under
 //!   `betrieb/<stream>`.
@@ -76,8 +76,9 @@ pub struct UsageEntry {
 /// (`POST /v1/usage-append`).
 ///
 /// Books host usage strictly under `betrieb/<stream>` using deterministic UTC-hour key
-/// `host-usage/<stream>/<YYYY-MM-DDTHH>Z`, millisecond window `[from, to]` (`from <= to`), and
-/// map `used: {<declared kind>: <u64>}`. Structurally holds zero price or currency fields (`W21`).
+/// `host-usage/<factory>/<stream>/<YYYY-MM-DDTHH>Z`, non-empty millisecond window `[from, to)`
+/// (`from < to`), and map `used: {<declared kind>: <u64>}`. Structurally holds zero price or
+/// currency fields (`W21`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UsageAppendRequest {
@@ -94,9 +95,9 @@ impl UsageAppendRequest {
     /// Builds and validates a canonical [`UsageAppendRequest`] for `(factory, stream, bucket)`.
     ///
     /// Automatically derives `task = "betrieb/<stream>"`,
-    /// `key = "host-usage/<stream>/<YYYY-MM-DDTHH>Z"`, and half-open UTC hour window `[from, to)`
-    /// in Unix milliseconds (`from = hour_start_ms`, `to = hour_end_ms = from + 3_600_000`,
-    /// satisfying `from <= to` per `nexus_v2#138`).
+    /// `key = "host-usage/<factory>/<stream>/<YYYY-MM-DDTHH>Z"`, and half-open UTC hour window
+    /// `[from, to)` in Unix milliseconds (`from = hour_start_ms`, `to = hour_end_ms = from + 3_600_000`,
+    /// satisfying `from < to` per `nexus_v2#138`).
     /// Rejects empty entries, zero quantities, or duplicate usage kind names.
     pub fn new(
         factory: impl Into<String>,
@@ -170,7 +171,7 @@ impl UsageAppendRequest {
     /// - `stream` is a valid Stream name (`1..=35` RFC 1035 label),
     /// - `task` equals exact `betrieb/<stream>`,
     /// - `key` parses as canonical `host-usage/<factory>/<stream>/<YYYY-MM-DDTHH>Z` matching `factory` and `stream`,
-    /// - `from <= to <= MAX_CANONICAL_INT` and matches `[bucket.start_ms, bucket.end_ms]`,
+    /// - `from < to <= MAX_CANONICAL_INT` and matches `[bucket.start_ms, bucket.end_ms]`,
     /// - `used` is non-empty, contains only valid declared usage kind names, and every quantity
     ///   is in `1..=MAX_CANONICAL_INT`.
     pub fn validate(&self) -> Result<(), MeteringError> {
@@ -210,10 +211,10 @@ impl UsageAppendRequest {
                 reason: "key stream segment does not match request stream",
             });
         }
-        if self.from > self.to || self.to > MAX_CANONICAL_INT {
+        if self.from >= self.to || self.to > MAX_CANONICAL_INT {
             return Err(MeteringError::InvalidRequest {
                 field: "from",
-                reason: "must satisfy `from <= to <= 2^53 - 1` (Unix milliseconds)",
+                reason: "must satisfy `from < to <= 2^53 - 1` (non-empty Unix millisecond period)",
             });
         }
         let expected_from = u64::try_from(key_bucket.start_unix_secs())
@@ -461,15 +462,16 @@ fn is_transient_auth_refusal(refused: &str) -> bool {
 fn classify_usage_append_error(status: u16, body: &[u8], request_key: &str) -> MeteringError {
     match parse_kernel_error_envelope(status, body) {
         KernelErrorEnvelope::Failure { code, .. } => {
-            if code == "journal-key-conflict-digest" {
+            if matches!(status, 400 | 409) && code == "journal-key-conflict-digest" {
                 return MeteringError::IdempotencyConflict {
                     idempotency_key: request_key.to_owned(),
                     detail: code,
                 };
             }
             // Drop the hour ONLY on explicit payload contract rejections (`usage-kind-unknown`,
-            // `node-request-invalid`). Keep every other 400 (including `node-call-unknown` before
-            // `#138` merges and `journal-stale`) and all 408/413/503 responses buffered!
+            // `node-request-invalid`). Keep every other 400/409 (including `node-call-unknown`
+            // before `#138` merges, `journal-stale`, `usage-overflow`) and all 408/413/503
+            // responses buffered!
             if status == 400
                 && matches!(code.as_str(), "usage-kind-unknown" | "node-request-invalid")
             {
@@ -510,16 +512,6 @@ fn classify_usage_append_error(status: u16, body: &[u8], request_key: &str) -> M
             }
         }
         KernelErrorEnvelope::Opaque { status, snippet } => {
-            if status == 409 {
-                return MeteringError::IdempotencyConflict {
-                    idempotency_key: request_key.to_owned(),
-                    detail: if snippet.is_empty() {
-                        "idempotency key already bound to a different payload".to_owned()
-                    } else {
-                        snippet
-                    },
-                };
-            }
             if status == 401 {
                 return MeteringError::AuthConfigError {
                     operation: "usage_append",
@@ -532,7 +524,7 @@ fn classify_usage_append_error(status: u16, body: &[u8], request_key: &str) -> M
                 };
             }
             // Never drop a completed UTC hour on an unrecognized answer (3xx redirects such as 307,
-            // proxy 404, 408, 413, 429, 5xx, or opaque 400): keep buffered for retry.
+            // proxy 404, 408, opaque 409, 413, 429, 5xx, or opaque 400): keep buffered for retry.
             MeteringError::KernelUnavailable {
                 operation: "usage_append",
                 status_code: Some(status),
@@ -1371,6 +1363,60 @@ mod tests {
                 }
             );
         }
+
+        // Cross-factory/stream conflict returns 409 `journal-key-conflict-digest` (`#138` review).
+        assert_eq!(
+            classify_usage_append_error(
+                409,
+                br#"{"code":"journal-key-conflict-digest","class":"invalid"}"#,
+                key,
+            ),
+            MeteringError::IdempotencyConflict {
+                idempotency_key: key.to_owned(),
+                detail: "journal-key-conflict-digest".to_owned(),
+            }
+        );
+
+        // `usage-overflow` and opaque non-kernel 409 keep the hour buffered (`KernelUnavailable`).
+        assert_eq!(
+            classify_usage_append_error(
+                400,
+                br#"{"code":"usage-overflow","class":"invalid"}"#,
+                key,
+            ),
+            MeteringError::KernelUnavailable {
+                operation: "usage_append",
+                status_code: Some(400),
+            }
+        );
+        assert_eq!(
+            classify_usage_append_error(409, br#"{"code":"already_exists"}"#, key),
+            MeteringError::KernelUnavailable {
+                operation: "usage_append",
+                status_code: Some(409),
+            }
+        );
+    }
+
+    #[test]
+    fn usage_append_request_rejects_empty_period_from_equal_to() {
+        let bucket = UtcHourBucket::new(2026, 11, 24, 14).unwrap();
+        let stream = StreamName::parse("kern").unwrap();
+        let mut req = UsageAppendRequest::new(
+            "fac-a",
+            stream,
+            bucket,
+            vec![UsageEntry {
+                kind: "host_cpu".to_owned(),
+                quantity: 10,
+            }],
+        )
+        .unwrap();
+        req.to = req.from;
+        assert!(matches!(
+            req.validate(),
+            Err(MeteringError::InvalidRequest { field: "from", .. })
+        ));
     }
 
     #[test]
