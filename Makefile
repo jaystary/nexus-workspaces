@@ -1,0 +1,85 @@
+# Feature: WS0b. Offline verification entry points for local work and CI.
+.PHONY: pre-ci check-rules check-tests check-helm check-rust deny deny-install
+
+export DENY_VERSION = 0.20.2
+DENY_SHA256_X86_64 = 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
+DENY_SHA256_AARCH64 = 995c82be0defc7a025cae49a2aa2644ce8245c9a3318fc4103907c6a285e8c7d
+DENY_INSTALL_DIR ?= $(HOME)/.cargo/bin
+CARGO_DENY_FLAGS ?=
+
+pre-ci: check-rules check-tests check-helm check-rust deny
+
+check-rules:
+	python3 tools/check-rules/check_rules.py
+	python3 -m unittest discover -s tools/check-rules -p 'test_*.py' -v
+
+check-tests:
+	@set -eu; \
+	found=0; \
+	for dir in schemas/tests charts/tests harness/tests; do \
+		if [ -d "$$dir" ]; then \
+			if find "$$dir" -type f -name 'test_*.py' | grep -q .; then \
+				found=1; \
+				python3 -m unittest discover -s "$$dir" -p 'test_*.py' -v; \
+			fi; \
+			if find "$$dir" -type f -name '*_test.py' | grep -q .; then \
+				found=1; \
+				python3 -m unittest discover -s "$$dir" -p '*_test.py' -v; \
+			fi; \
+		fi; \
+	done; \
+	if [ "$$found" -eq 0 ]; then \
+		printf 'Notice: no schema/chart/harness test suites present yet; skipping.\n'; \
+	fi
+
+check-helm:
+	@set -eu; \
+	charts=""; \
+	if [ -d charts ]; then \
+		charts=$$(find charts -mindepth 2 -maxdepth 2 -name Chart.yaml | sort); \
+	fi; \
+	if [ -z "$$charts" ]; then \
+		printf 'Notice: no charts/*/Chart.yaml present yet; skipping helm lint and template.\n'; \
+	else \
+		command -v helm >/dev/null 2>&1 || { printf 'error: charts exist but helm is not installed\n' >&2; exit 1; }; \
+		printf '%s\n' "$$charts" | while IFS= read -r chart_file; do \
+			[ -n "$$chart_file" ] || continue; \
+			chart_dir=$$(dirname "$$chart_file"); \
+			helm lint "$$chart_dir"; \
+			helm template pre-ci-check "$$chart_dir" >/dev/null; \
+		done; \
+	fi
+
+check-rust:
+	cargo fmt --manifest-path controller/Cargo.toml --all --check
+	CLIPPY_CONF_DIR="$(CURDIR)/controller" cargo clippy --manifest-path controller/Cargo.toml --workspace --all-targets --all-features --locked -- -D warnings
+	cargo test --manifest-path controller/Cargo.toml --workspace --all-features --locked
+
+# Fetches the RustSec advisory database unless CARGO_DENY_FLAGS=--offline is set with a cached DB.
+deny:
+	test "$$(cargo deny --version)" = "cargo-deny $(DENY_VERSION)"
+	cargo deny $(CARGO_DENY_FLAGS) --locked --config deny.toml --manifest-path controller/Cargo.toml check
+
+# Installs the pinned cargo-deny release binary verified by SHA-256 digest (Linux x86_64/aarch64).
+deny-install:
+	@set -eu; \
+	os=$$(uname -s); \
+	if [ "$$os" != "Linux" ]; then \
+		printf 'error: deny-install supports Linux only (found %s); install cargo-deny %s manually\n' "$$os" "$(DENY_VERSION)" >&2; \
+		exit 1; \
+	fi; \
+	arch=$$(uname -m); \
+	case "$$arch" in \
+		x86_64) target="x86_64-unknown-linux-musl"; sha="$(DENY_SHA256_X86_64)" ;; \
+		aarch64) target="aarch64-unknown-linux-musl"; sha="$(DENY_SHA256_AARCH64)" ;; \
+		*) printf 'error: unsupported architecture %s; install cargo-deny %s manually\n' "$$arch" "$(DENY_VERSION)" >&2; exit 1 ;; \
+	esac; \
+	archive="cargo-deny-$(DENY_VERSION)-$$target.tar.gz"; \
+	url="https://github.com/EmbarkStudios/cargo-deny/releases/download/$(DENY_VERSION)/$$archive"; \
+	tmp=$$(mktemp -d); \
+	trap 'rm -rf "$$tmp"' EXIT; \
+	curl -fsSL "$$url" -o "$$tmp/$$archive"; \
+	printf '%s  %s\n' "$$sha" "$$tmp/$$archive" | sha256sum -c -; \
+	tar -xzf "$$tmp/$$archive" -C "$$tmp"; \
+	mkdir -p "$(DENY_INSTALL_DIR)"; \
+	install -m 0755 "$$tmp/cargo-deny-$(DENY_VERSION)-$$target/cargo-deny" "$(DENY_INSTALL_DIR)/cargo-deny"
