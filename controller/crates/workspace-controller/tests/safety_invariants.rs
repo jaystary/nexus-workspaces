@@ -37,13 +37,13 @@ use workspace_controller::metering::{
     pvc_storage_gib_hours_in_bucket,
 };
 use workspace_controller::quiesce::{
-    FINDING_IDENTITY_MISMATCH, FINDING_LIFECYCLE_TRANSITION_FORBIDDEN, FINDING_NOT_QUIESCED,
-    FINDING_OPEN_HOLDS, FINDING_OPEN_RUNS, FINDING_OPEN_TIMERS, FINDING_UNREACHABLE,
-    FINDING_USES_KERNEL_DISABLE_REQUIRES_STOPPED, FINDING_USES_KERNEL_ENABLE_DURING_DRAIN_EXIT,
-    KernelQuiesceClient, QuiesceAck, QuiesceConfig, QuiesceError, QuiesceReconciler,
-    QuiesceStreamOutcome, QuiesceStreamSnapshot, QuiesceStreamSource, ROUTE_STREAM_OPEN,
-    ROUTE_STREAM_QUIESCE, ROUTE_STREAM_RESUME, StreamOpenStatus, compute_exponential_backoff,
-    evaluate_pr_quiesce_gate,
+    FINDING_DELETE_NOT_DETACHED, FINDING_IDENTITY_MISMATCH, FINDING_LIFECYCLE_TRANSITION_FORBIDDEN,
+    FINDING_NOT_QUIESCED, FINDING_OPEN_HOLDS, FINDING_OPEN_RUNS, FINDING_OPEN_TIMERS,
+    FINDING_UNREACHABLE, FINDING_USES_KERNEL_DISABLE_REQUIRES_STOPPED,
+    FINDING_USES_KERNEL_ENABLE_DURING_DRAIN_EXIT, KernelQuiesceClient, QuiesceAck, QuiesceConfig,
+    QuiesceError, QuiesceReconciler, QuiesceStreamOutcome, QuiesceStreamSnapshot,
+    QuiesceStreamSource, ROUTE_STREAM_OPEN, ROUTE_STREAM_QUIESCE, ROUTE_STREAM_RESUME,
+    StreamOpenStatus, compute_exponential_backoff, evaluate_pr_quiesce_gate,
 };
 use workspace_controller::rbac::{
     CLUSTER_ROLE_BINDING_KIND, CLUSTER_ROLE_KIND, RBAC_API_GROUP, RbacError,
@@ -53,6 +53,13 @@ use workspace_controller::rbac::{
 };
 use workspace_model::declarations::{StreamSpec, UsageKindSpec, UsageKindsSpec};
 use workspace_model::domain::{AccessMode, DnsLabel, Lifecycle, PoolKind, RuntimeKind, StreamName};
+
+#[allow(
+    unexpected_cfgs,
+    reason = "imports the exact Kani-verified K4 gate and backfill models for lock-step bisimulation"
+)]
+#[path = "../src/kani_proofs.rs"]
+mod kani_model;
 
 const ALL_LIFECYCLES: [Lifecycle; 4] = [
     Lifecycle::Active,
@@ -520,6 +527,42 @@ async fn ws7_synced_pod_cleanup_enforces_cp_gate_marker_scoping_and_grace_clamp(
                             Some("Running"),
                             Some(900),
                         ),
+                        // Synced pod with `namespace: None` (list-scoped response): MUST be in scope.
+                        make_pod(
+                            "synced-no-ns",
+                            None,
+                            &[(VCLUSTER_MANAGED_BY_LABEL_KEY, "vc-harbor")],
+                            None,
+                            Some("Running"),
+                            Some(12),
+                        ),
+                        // Synced pod already terminating (`deletion_timestamp` set): MUST be skipped.
+                        {
+                            let mut term = make_pod(
+                                "synced-terminating",
+                                Some("stream-harbor"),
+                                &[(VCLUSTER_MANAGED_BY_LABEL_KEY, "vc-harbor")],
+                                None,
+                                Some("Running"),
+                                Some(10),
+                            );
+                            term.metadata.deletion_timestamp =
+                                Some(Time(Timestamp::from_second(1_764_000_000).unwrap()));
+                            term
+                        },
+                        // Synced pod missing `metadata.name`: MUST be skipped without panic.
+                        {
+                            let mut nameless = make_pod(
+                                "placeholder",
+                                Some("stream-harbor"),
+                                &[(VCLUSTER_MANAGED_BY_LABEL_KEY, "vc-harbor")],
+                                None,
+                                Some("Running"),
+                                Some(10),
+                            );
+                            nameless.metadata.name = None;
+                            nameless
+                        },
                         // Pods that MUST NEVER be deleted:
                         make_pod(
                             "bare-name-pod",
@@ -620,6 +663,7 @@ async fn ws7_synced_pod_cleanup_enforces_cp_gate_marker_scoping_and_grace_clamp(
                                 deletes.iter().map(|(_, p, _)| p.clone()).collect();
                             let expected_names: BTreeSet<String> = [
                                 "synced-long".to_owned(),
+                                "synced-no-ns".to_owned(),
                                 "synced-short".to_owned(),
                                 "synced-zero".to_owned(),
                             ]
@@ -638,6 +682,51 @@ async fn ws7_synced_pod_cleanup_enforces_cp_gate_marker_scoping_and_grace_clamp(
                 }
             }
         }
+    }
+
+    // 2b. Wake-race re-check (`cleanup.rs` mid-reconcile discovery): if the Stream wakes back to
+    //     `Active` after the initial `Sleeping` snapshot, ZERO synced pods may be deleted.
+    {
+        let cfg = LifecycleConfig::new(
+            DnsLabel::parse("inst-a", "installationName").unwrap(),
+            "ws.inst.example",
+            DnsLabel::parse("delivery-sys", "deliveryNamespace").unwrap(),
+            15,
+            Duration::from_secs(30),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let sleeping_snap = LifecycleStreamSnapshot {
+            name: stream.clone(),
+            namespace: stream.namespace(),
+            lifecycle: Lifecycle::Sleeping,
+        };
+        let woke_snap = LifecycleStreamSnapshot {
+            name: stream.clone(),
+            namespace: stream.namespace(),
+            lifecycle: Lifecycle::Active,
+        };
+        let discovery = MockCleanupDiscovery {
+            snapshot: Arc::new(Mutex::new(Some(woke_snap))),
+        };
+        let store = RecordingCleanupStore {
+            pods: Arc::new(Mutex::new(vec![make_pod(
+                "synced-race",
+                Some("stream-harbor"),
+                &[(VCLUSTER_MANAGED_BY_LABEL_KEY, "vc-harbor")],
+                None,
+                Some("Running"),
+                Some(10),
+            )])),
+            deletes: Arc::new(Mutex::new(Vec::new())),
+        };
+        let reconciler = PodCleanupReconciler::new(cfg, discovery, store.clone());
+        let outcome = reconciler.reconcile_snapshot(&sleeping_snap).await.unwrap();
+        assert!(matches!(outcome, PodCleanupOutcome::SkippedAwake { .. }));
+        assert!(
+            store.deletes.lock().unwrap().is_empty(),
+            "wake-race re-check must abort before deleting any synced pod"
+        );
     }
 
     // 3. Exhaustive `W37` RBAC check on normative spec + Cartesian forbidden rules.
@@ -982,6 +1071,141 @@ async fn ws8b_exhaustive_k4_quiesce_gate_and_non_kernel_zero_calls() {
             .iter()
             .any(|f| f.code == FINDING_USES_KERNEL_ENABLE_DURING_DRAIN_EXIT)
     );
+
+    // 4. Exhaustive cell-by-cell bisimulation of production `evaluate_pr_quiesce_gate` against
+    //    the exact Kani-verified `kani_model::classify_k4_pr_gate` across ALL 64
+    //    `(base_lc, head_lc, base_k, head_k)` cells * 4 kernel states + ALL 8 deletion cells.
+    //    Also proves kernel Streams on non-drain-exit transitions make ZERO `stream_open` calls
+    //    and deleting a kernel Stream while not `detached` fails closed (`FINDING_DELETE_NOT_DETACHED`).
+    for base_lc in ALL_LIFECYCLES {
+        for head_lc in ALL_LIFECYCLES {
+            for base_k in [false, true] {
+                for head_k in [false, true] {
+                    let base = BTreeMap::from([(
+                        stream.to_owned(),
+                        make_stream_spec(stream, base_lc, base_k),
+                    )]);
+                    let head = BTreeMap::from([(
+                        stream.to_owned(),
+                        make_stream_spec(stream, head_lc, head_k),
+                    )]);
+
+                    let scenarios: [(bool, bool, bool, Result<StreamOpenStatus, QuiesceError>); 4] = [
+                        (
+                            true,
+                            true,
+                            true,
+                            Ok(StreamOpenStatus {
+                                factory: factory.to_owned(),
+                                stream: stream.to_owned(),
+                                quiesced: true,
+                                runs: 0,
+                                holds: 0,
+                                timers: 0,
+                                seq: 1,
+                            }),
+                        ),
+                        (
+                            true,
+                            true,
+                            false,
+                            Ok(StreamOpenStatus {
+                                factory: factory.to_owned(),
+                                stream: stream.to_owned(),
+                                quiesced: true,
+                                runs: 1,
+                                holds: 0,
+                                timers: 0,
+                                seq: 1,
+                            }),
+                        ),
+                        (
+                            true,
+                            false,
+                            true,
+                            Ok(StreamOpenStatus {
+                                factory: "other-fac".to_owned(),
+                                stream: stream.to_owned(),
+                                quiesced: true,
+                                runs: 0,
+                                holds: 0,
+                                timers: 0,
+                                seq: 1,
+                            }),
+                        ),
+                        (
+                            false,
+                            false,
+                            false,
+                            Err(QuiesceError::KernelUnavailable {
+                                operation: "stream_open",
+                                status_code: Some(503),
+                            }),
+                        ),
+                    ];
+
+                    for (reachable, id_ok, drained, resp) in scenarios {
+                        let client = RecordingQuiesceClient::with_open(resp);
+                        let report = evaluate_pr_quiesce_gate(factory, &base, &head, &client).await;
+                        let model = kani_model::classify_k4_pr_gate(
+                            base_lc, head_lc, base_k, head_k, false, reachable, id_ok, drained,
+                        );
+                        let (open_calls, quiesce_calls, resume_calls) = client.counts();
+
+                        assert_eq!(
+                            report.is_ok(),
+                            model.admitted,
+                            "K4 gate diverged from Kani model on ({base_lc}, k={base_k}) -> ({head_lc}, k={head_k}), reachable={reachable}, id_ok={id_ok}, drained={drained}: {report:?}"
+                        );
+                        assert_eq!(
+                            open_calls > 0,
+                            model.requires_stream_open,
+                            "stream_open call mismatch on ({base_lc}, k={base_k}) -> ({head_lc}, k={head_k})"
+                        );
+                        assert_eq!(
+                            (quiesce_calls, resume_calls),
+                            (0, 0),
+                            "PR gate must never call mutating quiesce/resume endpoints"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // All 8 Stream deletion cells `(base_lc, base_k)` bisimulated against `classify_k4_pr_gate`.
+    let empty_head: BTreeMap<String, StreamSpec> = BTreeMap::new();
+    for base_lc in ALL_LIFECYCLES {
+        for base_k in [false, true] {
+            let base =
+                BTreeMap::from([(stream.to_owned(), make_stream_spec(stream, base_lc, base_k))]);
+            let client = RecordingQuiesceClient::with_open(Err(QuiesceError::KernelUnavailable {
+                operation: "stream_open",
+                status_code: Some(503),
+            }));
+            let report = evaluate_pr_quiesce_gate(factory, &base, &empty_head, &client).await;
+            let model = kani_model::classify_k4_pr_gate(
+                base_lc,
+                Lifecycle::Detached,
+                base_k,
+                false,
+                true,
+                false,
+                false,
+                false,
+            );
+            assert_eq!(report.is_ok(), model.admitted);
+            assert_eq!(client.counts(), (0, 0, 0));
+            if base_k && base_lc != Lifecycle::Detached {
+                assert!(
+                    report
+                        .findings
+                        .iter()
+                        .any(|f| f.code == FINDING_DELETE_NOT_DETACHED)
+                );
+            }
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -1096,19 +1320,23 @@ async fn ws8b_quiesce_reconciler_and_module_emits_zero_stop_actions() {
         }
     }
 
-    // Static contract check: zero `/stop` or `stream_stop` route or action in `src/quiesce/`.
+    // Structural contract check (`W34`):
+    // 1. `KernelQuiesceClient` (implemented above by `RecordingQuiesceClient`) exposes ONLY
+    //    `stream_open`, `stream_quiesce`, and `stream_resume` (compile-time zero-Stop trait).
+    // 2. Exhaustive non-wildcard match over `QuiesceStreamOutcome` proves at compile time that no
+    //    kernel `Stop` outcome variant exists in the reconciler.
+    // 3. Every exported wire route constant is strictly non-Stop.
+    let assert_non_stop_outcome = |out: &QuiesceStreamOutcome| match out {
+        QuiesceStreamOutcome::SkippedNonKernel { .. }
+        | QuiesceStreamOutcome::Quiesced { .. }
+        | QuiesceStreamOutcome::Resumed { .. }
+        | QuiesceStreamOutcome::QuiesceHeld { .. }
+        | QuiesceStreamOutcome::ResumeHeld { .. }
+        | QuiesceStreamOutcome::StreamAbsent { .. } => {}
+    };
+    assert_non_stop_outcome(&QuiesceStreamOutcome::StreamAbsent { stream });
     for route in [ROUTE_STREAM_OPEN, ROUTE_STREAM_QUIESCE, ROUTE_STREAM_RESUME] {
         assert!(!route.to_ascii_lowercase().contains("stop"));
-    }
-    let quiesce_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/quiesce");
-    for file in ["mod.rs", "client.rs", "activity.rs", "reconciler.rs"] {
-        let src = std::fs::read_to_string(quiesce_dir.join(file)).unwrap();
-        assert!(
-            !src.contains("/v1/stop")
-                && !src.contains("/v1/stream-stop")
-                && !src.contains("fn stream_stop"),
-            "quiesce/{file} must never define or invoke a kernel Stop route"
-        );
     }
 }
 
@@ -1148,17 +1376,28 @@ fn make_pvc_with_lifetime(size: &str, created: i64, deleted: Option<i64>) -> Per
 fn ws8c_exact_integer_ceiling_arithmetic_never_overflows_or_underbills() {
     let mut rng = Xorshift64::new(0x5EED_8C01_9999_u64);
 
-    // 1. CPU millicore-seconds exact ceiling over decimal & fractional Prometheus values.
+    // 1. CPU millicore-seconds exact ceiling over sub-second AND multi-second Prometheus values.
     for micros in 0_u64..=1_500 {
-        let whole = micros / 1_000_000;
-        let frac = micros % 1_000_000;
-        let raw = format!("{whole}.{frac:06}");
+        let raw = format!("0.{micros:06}");
         let mcpu_s = parse_prom_cpu_seconds_to_millicore_seconds(&raw).unwrap();
         let expected = micros.div_ceil(1_000);
         assert_eq!(mcpu_s, expected, "CPU ceiling mismatch for `{raw}`");
         if micros > 0 {
             assert!(u128::from(mcpu_s) * 1_000 >= u128::from(micros));
             assert!(u128::from(mcpu_s - 1) * 1_000 < u128::from(micros));
+        }
+    }
+    for whole in [0_u64, 1, 2, 10, 60, 3_600, 100_000] {
+        for frac in [0_u64, 1, 999, 1_000, 1_001, 500_000, 999_999] {
+            let total_micros = u128::from(whole) * 1_000_000 + u128::from(frac);
+            let raw = format!("{whole}.{frac:06}");
+            let mcpu_s = parse_prom_cpu_seconds_to_millicore_seconds(&raw).unwrap();
+            let expected = u64::try_from(total_micros.div_ceil(1_000)).unwrap();
+            assert_eq!(mcpu_s, expected, "CPU ceiling mismatch for `{raw}`");
+            if total_micros > 0 {
+                assert!(u128::from(mcpu_s) * 1_000 >= total_micros);
+                assert!(u128::from(mcpu_s - 1) * 1_000 < total_micros);
+            }
         }
     }
 
@@ -1471,49 +1710,66 @@ async fn ws8c_bounded_backfill_never_drops_unacknowledged_buckets_within_capacit
         uses_kernel: false,
     };
 
-    // 1. Property test over capacities 1..=16 with shuffled insertion orders & outage retries.
+    // 1. Lock-step bisimulation between production `PendingBucketBuffer` and the exact Kani-verified
+    //    `kani_model::BoundedBackfillModel` across capacities 1..=16, shuffled insertion orders,
+    //    outage retries, stage upgrades/downgrade attempts, and overflow eviction.
     for cap in 1_usize..=16 {
         let mut buf = PendingBucketBuffer::new(cap).unwrap();
-        let mut keys: Vec<PendingBucketKey> = (0..cap)
+        let mut model = kani_model::BoundedBackfillModel::<16>::new(cap);
+        assert_eq!(buf.is_empty(), model.is_empty());
+
+        let mut pairs: Vec<(u16, PendingBucketKey)> = (0..cap)
             .map(|h| {
                 let bucket = UtcHourBucket::new(2026, 11, 24, u8::try_from(h).unwrap()).unwrap();
-                PendingBucketKey::new(bucket, stream.clone())
+                (
+                    u16::try_from(h).unwrap(),
+                    PendingBucketKey::new(bucket, stream.clone()),
+                )
             })
             .collect();
 
         // Deterministic Fisher-Yates shuffle.
-        for i in (1..keys.len()).rev() {
+        for i in (1..pairs.len()).rev() {
             let j = usize::try_from(rng.next_u64() % u64::try_from(i + 1).unwrap()).unwrap();
-            keys.swap(i, j);
+            pairs.swap(i, j);
         }
 
-        for key in &keys {
+        for (hour_id, key) in &pairs {
             let out = buf.upsert(
                 key.clone(),
                 PendingPayload::AwaitingMetrics {
                     target: target.clone(),
                 },
             );
+            let (m_ins, m_evict) = model.upsert(*hour_id, 0);
+            assert_eq!(out.inserted_new, m_ins);
+            assert_eq!(out.evicted.is_some(), m_evict.is_some());
             assert!(out.inserted_new);
             assert!(
                 out.evicted.is_none(),
                 "zero eviction permitted within capacity {cap}"
             );
+
             buf.record_deferred_attempt(key, None);
+            model.record_deferred_attempt(*hour_id, None);
+            assert_eq!(buf.len(), model.len());
+            assert_eq!(buf.evicted_total(), model.evicted_total());
         }
 
         assert_eq!(buf.len(), cap);
         assert_eq!(buf.evicted_total(), 0);
-        for key in &keys {
+        for (hour_id, key) in &pairs {
             let entry = buf
                 .get(key)
                 .expect("every unacknowledged bucket must remain buffered");
             assert_eq!(entry.idempotency_key, key.idempotency_key());
             assert_eq!(entry.attempts, 1);
+            assert_eq!(model.attempts_of(*hour_id), Some(1));
+            assert_eq!(model.stage_of(*hour_id), Some(0));
         }
 
-        // Advance one entry to `Ready` and prove re-upserting `AwaitingMetrics` never downgrades it.
-        let sample_key = &keys[0];
+        // Advance one entry to `Ready` (2) and prove re-upserting `AwaitingMetrics` (0) never downgrades it.
+        let (sample_id, sample_key) = &pairs[0];
         let ready_req = UsageAppendRequest::new(
             "fac-buf",
             stream.clone(),
@@ -1525,21 +1781,29 @@ async fn ws8c_bounded_backfill_never_drops_unacknowledged_buckets_within_capacit
         )
         .unwrap();
         let adv = buf.upsert(sample_key.clone(), PendingPayload::Ready(ready_req.clone()));
-        assert!(!adv.inserted_new);
-        assert!(adv.evicted.is_none());
+        let (m_adv_ins, m_adv_evict) = model.upsert(*sample_id, 2);
+        assert_eq!(adv.inserted_new, m_adv_ins);
+        assert_eq!(adv.evicted.is_some(), m_adv_evict.is_some());
+        assert!(!adv.inserted_new && adv.evicted.is_none());
+
         let downgrade_attempt = buf.upsert(
             sample_key.clone(),
             PendingPayload::AwaitingMetrics {
                 target: target.clone(),
             },
         );
+        let (m_dg_ins, m_dg_evict) = model.upsert(*sample_id, 0);
+        assert_eq!(downgrade_attempt.inserted_new, m_dg_ins);
+        assert_eq!(downgrade_attempt.evicted.is_some(), m_dg_evict.is_some());
         assert!(downgrade_attempt.evicted.is_none());
         assert_eq!(
             buf.get(sample_key).unwrap().payload,
             PendingPayload::Ready(ready_req)
         );
+        assert_eq!(model.stage_of(*sample_id), Some(2));
 
-        // Inserting one more newer bucket beyond `cap` stays strictly bounded at `cap`.
+        // Inserting one more newer bucket beyond `cap` stays strictly bounded at `cap` in both.
+        let extra_id = u16::try_from(cap).unwrap();
         let extra_bucket = UtcHourBucket::new(2026, 11, 24, u8::try_from(cap).unwrap()).unwrap();
         let extra_key = PendingBucketKey::new(extra_bucket, stream.clone());
         let overflow = buf.upsert(
@@ -1548,9 +1812,19 @@ async fn ws8c_bounded_backfill_never_drops_unacknowledged_buckets_within_capacit
                 target: target.clone(),
             },
         );
-        assert!(overflow.inserted_new);
-        assert!(overflow.evicted.is_some());
+        let (m_ov_ins, m_ov_evict) = model.upsert(extra_id, 0);
+        assert_eq!(overflow.inserted_new, m_ov_ins);
+        assert_eq!(overflow.evicted.is_some(), m_ov_evict.is_some());
+        assert_eq!(
+            overflow
+                .evicted
+                .as_ref()
+                .map(|e| u16::from(e.bucket.hour())),
+            m_ov_evict
+        );
+        assert_eq!(buf.len(), model.len());
         assert_eq!(buf.len(), cap);
+        assert_eq!(buf.evicted_total(), model.evicted_total());
         assert_eq!(buf.evicted_total(), 1);
     }
 

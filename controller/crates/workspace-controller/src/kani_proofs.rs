@@ -3,543 +3,83 @@
 //!
 //! Feature: WS7, WS8b, WS8c
 //!
-//! Run each harness individually with an explicit `timeout` guard via `schwer` on the build server:
-//! `timeout 300 schwer cargo kani --manifest-path controller/Cargo.toml -p workspace-controller --harness <name>`
+//! Run each harness individually under an explicit timeout guard:
+//! `timeout 300 cargo kani --manifest-path controller/Cargo.toml -p workspace-controller --harness <name>`
+//!
+//! Pure state-machine models (`classify_k4_pr_gate`, `BoundedBackfillModel`) are compiled both
+//! into the Kani harnesses (under `#[cfg(kani)]`) and directly into `tests/safety_invariants.rs`
+//! (via `#[path]`), where every transition cell and buffer operation is bisimulated against
+//! production `evaluate_pr_quiesce_gate` and `PendingBucketBuffer`.
 
-use std::time::Duration;
+use workspace_model::domain::Lifecycle;
 
-use k8s_openapi::api::core::v1::{Pod, PodSpec};
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
-use workspace_model::domain::{Lifecycle, StreamName};
-
-use crate::lifecycle::{
-    MAX_POD_GRACE_PERIOD_SECS, MIN_POD_GRACE_PERIOD_SECS, effective_pod_grace_period,
-    is_synced_workload_pod,
-};
-use crate::metering::{SECONDS_PER_HOUR, UtcHourBucket};
-use crate::quiesce::{
-    ROUTE_STREAM_OPEN, ROUTE_STREAM_QUIESCE, ROUTE_STREAM_RESUME, StreamOpenStatus,
-    compute_exponential_backoff,
-};
-use crate::rbac::{
-    CLUSTER_ROLE_BINDING_KIND, CLUSTER_ROLE_KIND, RBAC_API_GROUP, VirtualRbacGuard,
-    WORKSPACE_MEMBERS_OBJECT_NAME, validate_virtual_scope, workspace_members_role_ref,
-};
-
-fn any_lifecycle() -> Lifecycle {
-    let idx: u8 = kani::any();
-    kani::assume(idx < 4);
-    match idx {
-        0 => Lifecycle::Active,
-        1 => Lifecycle::Draining,
-        2 => Lifecycle::Sleeping,
-        _ => Lifecycle::Detached,
-    }
-}
-
-// ===========================================================================
-// WS7: Structural Data-Preservation & Grace-Period Clamp Proofs
-// ===========================================================================
-
-/// Proves `effective_pod_grace_period` NEVER panics, NEVER force-deletes (`0`s), ALWAYS clamps
-/// strictly into `1..=30` (`MIN_POD_GRACE_PERIOD_SECS..=MAX_POD_GRACE_PERIOD_SECS`, rule `A7` /
-/// `W37`), and preserves shorter positive pod grace periods across ALL `Option<i64>` and `u32`.
-#[kani::proof]
-#[kani::unwind(4)]
-fn verify_ws7_grace_period_strict_clamp() {
-    let has_spec: bool = kani::any();
-    let has_grace: bool = kani::any();
-    let raw_grace: i64 = kani::any();
-    let max_grace_secs: u32 = kani::any();
-
-    let pod_without_spec = Pod::default();
-    let pod_with_spec = Pod {
-        spec: Some(PodSpec {
-            termination_grace_period_seconds: if has_grace { Some(raw_grace) } else { None },
-            ..PodSpec::default()
-        }),
-        ..Pod::default()
-    };
-
-    let pod_ref = if has_spec {
-        &pod_with_spec
-    } else {
-        &pod_without_spec
-    };
-    let effective = effective_pod_grace_period(pod_ref, max_grace_secs);
-
-    // Hard bounds: strictly inside 1..=30 (never 0, never > 30).
-    assert!(effective >= MIN_POD_GRACE_PERIOD_SECS);
-    assert!(effective <= MAX_POD_GRACE_PERIOD_SECS);
-    assert!(effective >= 1 && effective <= 30);
-
-    // Exact functional specification:
-    let capped_max = max_grace_secs.clamp(MIN_POD_GRACE_PERIOD_SECS, MAX_POD_GRACE_PERIOD_SECS);
-    if has_spec && has_grace && raw_grace >= 1 && raw_grace <= i64::from(capped_max) {
-        assert!(i64::from(effective) == raw_grace);
-    } else {
-        assert!(effective == capped_max);
-    }
-
-    // Both `Pod` fixtures contain zero heap allocations; skip CBMC walking 60 unreachable
-    // `k8s_openapi` drop-glue arms after all assertions have already completed.
-    core::mem::forget(pod_without_spec);
-    core::mem::forget(pod_with_spec);
-}
-
-/// Proves `VirtualRbacGuard::guard_write` and `validate_virtual_scope` NEVER admit any target
-/// resource outside `ClusterRole/workspace-members` and `ClusterRoleBinding/workspace-members`,
-/// and proves `workspace_members_role_ref()` targets ONLY `ClusterRole/workspace-members` (`W8`).
-#[kani::proof]
-#[kani::unwind(28)]
-fn verify_ws7_virtual_rbac_scope_guard() {
-    let kind_idx: u8 = kani::any();
-    kani::assume(kind_idx < 14);
-    let kind: &'static str = match kind_idx {
-        0 => CLUSTER_ROLE_KIND,
-        1 => CLUSTER_ROLE_BINDING_KIND,
-        2 => "Namespace",
-        3 => "PersistentVolumeClaim",
-        4 => "PersistentVolume",
-        5 => "Secret",
-        6 => "ConfigMap",
-        7 => "Pod",
-        8 => "Service",
-        9 => "Role",
-        10 => "RoleBinding",
-        11 => "ServiceAccount",
-        12 => "Node",
-        _ => "",
-    };
-
-    let name_idx: u8 = kani::any();
-    kani::assume(name_idx < 8);
-    let name: &'static str = match name_idx {
-        0 => WORKSPACE_MEMBERS_OBJECT_NAME,
-        1 => "cluster-admin",
-        2 => "system:masters",
-        3 => "workspace-member",
-        4 => "workspace-members-extra",
-        5 => "WORKSPACE-MEMBERS",
-        6 => "default",
-        _ => "",
-    };
-
-    let guard = VirtualRbacGuard::new(());
-    let direct = validate_virtual_scope(kind, name);
-    let guarded = guard.guard_write(kind, name);
-    assert!(direct.is_ok() == guarded.is_ok());
-
-    let expected_ok = (kind_idx == 0 || kind_idx == 1) && name_idx == 0;
-    assert!(guarded.is_ok() == expected_ok);
-
-    // Explicitly verify `Namespace`, `PersistentVolumeClaim`, and `PersistentVolume` are NEVER admitted.
-    if kind_idx == 2 || kind_idx == 3 || kind_idx == 4 {
-        assert!(guarded.is_err());
-    }
-
-    // Verify fixed RoleRef targets ONLY `rbac.authorization.k8s.io/ClusterRole/workspace-members`.
-    let role_ref = workspace_members_role_ref();
-    assert!(role_ref.api_group == RBAC_API_GROUP);
-    assert!(role_ref.kind == CLUSTER_ROLE_KIND);
-    assert!(role_ref.name == WORKSPACE_MEMBERS_OBJECT_NAME);
-    assert!(validate_virtual_scope(&role_ref.kind, &role_ref.name).is_ok());
-}
-
-/// Resource kind candidate evaluated by the `WS7` cleanup & data-preservation safety gate.
+/// Deterministic outcome of the `WS8b` `K4` PR quiesce gate (`SPEC.md` §§4.6, 8.3; `W34`/`W36`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CleanupResourceKind {
-    Pod,
-    Namespace,
-    PersistentVolumeClaim,
-    PersistentVolume,
-    Service,
-    Secret,
+pub struct K4GateDecision {
+    pub requires_stream_open: bool,
+    pub admitted: bool,
 }
 
-/// Syncer marker state on a host Pod (`vcluster.loft.sh/managed-by`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SyncerMarkerState {
-    Absent,
-    ExactVcRelease,
-    BareStreamName,
-    ForeignVcRelease,
-    Empty,
-}
-
-/// Pure cleanup decision matching `PodCleanupReconciler::reconcile_snapshot` (`lifecycle/cleanup.rs`),
-/// bisimulated exhaustively against the live async reconciler in `tests/safety_invariants.rs`.
-const fn plan_cleanup_delete(
-    kind: CleanupResourceKind,
-    lifecycle: Lifecycle,
-    active_control_plane_pods: u32,
-    namespace_matches_stream: bool,
-    marker: SyncerMarkerState,
-    already_terminating: bool,
-) -> bool {
-    matches!(kind, CleanupResourceKind::Pod)
-        && matches!(lifecycle, Lifecycle::Sleeping | Lifecycle::Detached)
-        && active_control_plane_pods == 0
-        && namespace_matches_stream
-        && matches!(marker, SyncerMarkerState::ExactVcRelease)
-        && !already_terminating
-}
-
-/// Proves structural `W37` data preservation & synced-pod cleanup gating:
-/// - Never selects `Namespace`, `PersistentVolumeClaim`, `PersistentVolume`, `Service`, or `Secret`.
-/// - Never selects any Pod lacking `vcluster.loft.sh/managed-by: vc-<name>` (verified both on
-///   unlabeled `Pod` via production `is_synced_workload_pod` and across all marker/namespace states).
-/// - Never runs when `active_control_plane_pods > 0` or `lifecycle` is `active`/`draining`.
-/// - Always clamps deletion `gracePeriodSeconds` into `1..=30` via production `effective_pod_grace_period`.
-#[kani::proof]
-#[kani::unwind(10)]
-fn verify_ws7_synced_pod_cleanup_data_preservation() {
-    let kind_idx: u8 = kani::any();
-    kani::assume(kind_idx < 6);
-    let kind = match kind_idx {
-        0 => CleanupResourceKind::Pod,
-        1 => CleanupResourceKind::Namespace,
-        2 => CleanupResourceKind::PersistentVolumeClaim,
-        3 => CleanupResourceKind::PersistentVolume,
-        4 => CleanupResourceKind::Service,
-        _ => CleanupResourceKind::Secret,
-    };
-
-    let marker_idx: u8 = kani::any();
-    kani::assume(marker_idx < 5);
-    let marker = match marker_idx {
-        0 => SyncerMarkerState::Absent,
-        1 => SyncerMarkerState::ExactVcRelease,
-        2 => SyncerMarkerState::BareStreamName,
-        3 => SyncerMarkerState::ForeignVcRelease,
-        _ => SyncerMarkerState::Empty,
-    };
-
-    let lifecycle = any_lifecycle();
-    let active_cp_pods: u32 = kani::any();
-    let ns_matches: bool = kani::any();
-    let already_terminating: bool = kani::any();
-
-    let selected = plan_cleanup_delete(
-        kind,
-        lifecycle,
-        active_cp_pods,
-        ns_matches,
-        marker,
-        already_terminating,
-    );
-
-    // 1. Protected data resources are NEVER selected under any lifecycle or CP state (`W37`).
-    if !matches!(kind, CleanupResourceKind::Pod) {
-        assert!(!selected);
+/// Pure `K4` PR quiesce gate classifier over `(base_lc, head_lc, base_uses_kernel,
+/// head_uses_kernel, deleted, kernel_reachable, identity_matches, drained_and_quiesced)`.
+///
+/// Verified symbolically by Kani and bisimulated exhaustively cell-by-cell against production
+/// `evaluate_pr_quiesce_gate` in `tests/safety_invariants.rs`.
+#[must_use]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "models every orthogonal input axis of evaluate_pr_quiesce_gate cleanly without heap allocation"
+)]
+pub const fn classify_k4_pr_gate(
+    base_lc: Lifecycle,
+    head_lc: Lifecycle,
+    base_uses_kernel: bool,
+    head_uses_kernel: bool,
+    deleted: bool,
+    kernel_reachable: bool,
+    identity_matches: bool,
+    drained_and_quiesced: bool,
+) -> K4GateDecision {
+    if deleted {
+        let forbidden_delete = base_uses_kernel && !matches!(base_lc, Lifecycle::Detached);
+        return K4GateDecision {
+            requires_stream_open: false,
+            admitted: !forbidden_delete,
+        };
     }
 
-    // 2. Zero-control-plane gate: NEVER deletes when control-plane pods > 0.
-    if active_cp_pods > 0 {
-        assert!(!selected);
-    }
-
-    // 3. Awake Streams (`active` / `draining`) NEVER have synced pods deleted.
-    if matches!(lifecycle, Lifecycle::Active | Lifecycle::Draining) {
-        assert!(!selected);
-    }
-
-    // 4. Missing marker, bare `<name>` marker, foreign `vc-<other>` marker, or wrong namespace
-    //    are NEVER selected (`U3`).
-    if !ns_matches || !matches!(marker, SyncerMarkerState::ExactVcRelease) {
-        assert!(!selected);
-    }
-
-    // 5. Verify production `is_synced_workload_pod` rejects unlabeled pods across namespaces.
-    let Ok(stream) = StreamName::parse("a") else {
-        assert!(false);
-        return;
-    };
-    let unlabeled_pod = Pod {
-        metadata: ObjectMeta {
-            namespace: if ns_matches {
-                Some(String::from("stream-a"))
-            } else {
-                Some(String::from("stream-b"))
-            },
-            labels: None,
-            ..ObjectMeta::default()
-        },
-        ..Pod::default()
-    };
-    assert!(!is_synced_workload_pod(&stream, &unlabeled_pod));
-
-    // 6. Whenever a pod IS selected, production `effective_pod_grace_period` clamps strictly to `1..=30`.
-    let max_grace: u32 = kani::any();
-    let eff = effective_pod_grace_period(&unlabeled_pod, max_grace);
-    assert!(eff >= MIN_POD_GRACE_PERIOD_SECS && eff <= MAX_POD_GRACE_PERIOD_SECS);
-
-    core::mem::forget(unlabeled_pod);
-}
-
-// ===========================================================================
-// WS8b: Fail-Closed K4 Quiesce Gate & Zero-Stop Proofs
-// ===========================================================================
-
-/// Proves fail-closed `K4` quiesce admission over arbitrary `(quiesced, runs, holds, timers,
-/// uses_kernel, transition)`, zero kernel calls when `uses_kernel == false`, bounded monotonic
-/// exponential backoff, and ZERO kernel `Stop` route/action (`W34`).
-#[kani::proof]
-#[kani::unwind(20)]
-fn verify_ws8b_fail_closed_k4_quiesce_gate_and_zero_stop() {
-    let quiesced: bool = kani::any();
-    let runs: u32 = kani::any();
-    let holds: u32 = kani::any();
-    let timers: u32 = kani::any();
-    let seq: u64 = kani::any();
-    let base_uses_kernel: bool = kani::any();
-    let head_uses_kernel: bool = kani::any();
-    let base_lc = any_lifecycle();
-    let head_lc = any_lifecycle();
-    let kernel_reachable: bool = kani::any();
-    let identity_matches: bool = kani::any();
-
-    let status = StreamOpenStatus {
-        factory: String::new(),
-        stream: String::new(),
-        quiesced,
-        runs: u64::from(runs),
-        holds: u64::from(holds),
-        timers: u64::from(timers),
-        seq,
-    };
-
-    // 1. Exact fail-closed K4 status predicate on production `StreamOpenStatus`.
-    let drained_and_quiesced = status.is_drained_and_quiesced();
-    assert!(drained_and_quiesced == (quiesced && runs == 0 && holds == 0 && timers == 0));
-
-    // 2. Also prove full `u64` width (including values > u32::MAX) cannot wrap or misclassify.
-    let wide_status = StreamOpenStatus {
-        factory: String::new(),
-        stream: String::new(),
-        quiesced,
-        runs: kani::any(),
-        holds: kani::any(),
-        timers: kani::any(),
-        seq,
-    };
-    assert!(
-        wide_status.is_drained_and_quiesced()
-            == (wide_status.quiesced
-                && wide_status.runs == 0
-                && wide_status.holds == 0
-                && wide_status.timers == 0)
-    );
-
-    // 3. K4 PR gate decision over `(base_lc, head_lc, base_uses_kernel, head_uses_kernel)`.
-    let is_drain_exit = matches!(base_lc, Lifecycle::Draining)
-        && matches!(head_lc, Lifecycle::Sleeping | Lifecycle::Detached);
-    let requires_k4_call = is_drain_exit && base_uses_kernel;
     let disable_during_active_or_drain = base_uses_kernel
         && !head_uses_kernel
         && matches!(base_lc, Lifecycle::Active | Lifecycle::Draining);
+    let is_drain_exit = matches!(base_lc, Lifecycle::Draining)
+        && matches!(head_lc, Lifecycle::Sleeping | Lifecycle::Detached);
     let enable_during_drain_exit = !base_uses_kernel && head_uses_kernel && is_drain_exit;
     let direct_active_stop = matches!(base_lc, Lifecycle::Active)
         && matches!(head_lc, Lifecycle::Sleeping | Lifecycle::Detached)
         && (base_uses_kernel || head_uses_kernel);
 
+    let requires_stream_open = is_drain_exit && base_uses_kernel;
+    let open_ok =
+        !requires_stream_open || (kernel_reachable && identity_matches && drained_and_quiesced);
+
     let admitted = !disable_during_active_or_drain
         && !enable_during_drain_exit
         && !direct_active_stop
-        && (!requires_k4_call || (kernel_reachable && identity_matches && drained_and_quiesced));
+        && open_ok;
 
-    // When `uses_kernel == true` at both base and head, `draining -> sleeping` is admitted
-    // IF AND ONLY IF `kernel_reachable && identity_matches && quiesced && runs == 0 && holds == 0 && timers == 0`.
-    if base_uses_kernel
-        && head_uses_kernel
-        && matches!(base_lc, Lifecycle::Draining)
-        && matches!(head_lc, Lifecycle::Sleeping)
-    {
-        assert!(requires_k4_call);
-        assert!(
-            admitted
-                == (kernel_reachable
-                    && identity_matches
-                    && quiesced
-                    && runs == 0
-                    && holds == 0
-                    && timers == 0)
-        );
+    K4GateDecision {
+        requires_stream_open,
+        admitted,
     }
-
-    // When `uses_kernel == false` at both base and head, ZERO kernel quiesce/open call is required.
-    if !base_uses_kernel && !head_uses_kernel {
-        assert!(!requires_k4_call);
-    }
-
-    // 4. Verify ZERO `Stop` route exists in the quiesce client wire contract (`W34`).
-    let routes = [ROUTE_STREAM_OPEN, ROUTE_STREAM_QUIESCE, ROUTE_STREAM_RESUME];
-    for route in routes {
-        assert!(route != "/v1/stop");
-        assert!(route != "/v1/stream-stop");
-        assert!(route != "/v1/Stop");
-    }
-
-    // 5. Prove bounded monotonic exponential backoff never overflows or exceeds `max`.
-    let initial_ms: u64 = kani::any();
-    let max_ms: u64 = kani::any();
-    let attempt: u32 = kani::any();
-    kani::assume(initial_ms >= 5 && initial_ms <= 600_000);
-    kani::assume(max_ms >= initial_ms && max_ms <= 600_000);
-
-    let initial = Duration::from_millis(initial_ms);
-    let max = Duration::from_millis(max_ms);
-    let wait = compute_exponential_backoff(initial, max, attempt);
-    let next_wait = compute_exponential_backoff(initial, max, attempt.saturating_add(1));
-
-    assert!(wait >= initial);
-    assert!(wait <= max);
-    assert!(next_wait >= wait);
-    assert!(next_wait <= max);
-}
-
-// ===========================================================================
-// WS8c: Exact Integer Ceiling Arithmetic, W21 & Zero-Eviction Backfill Proofs
-// ===========================================================================
-
-/// Proves checked multiplication overflow freedom over realistic hourly metering inputs
-/// (CPU millicores, memory bytes, PVC storage MiB, duration seconds) and proves full 64-bit
-/// `u64` accumulation widened to `u128` + `u64::try_from` NEVER wraps silently (`WS8c`).
-#[kani::proof]
-#[kani::unwind(4)]
-fn verify_ws8c_checked_metering_bounds_and_accumulation() {
-    // 1. Checked multiplication overflow freedom over realistic hourly metering bounds:
-    //    - CPU millicores up to 1,000 cores (1,000,000 mCPU) * 0..=3600s <= 3.6e9 < u32::MAX
-    //    - Memory bytes up to 4 TiB (2^42 B) * 0..=3600s < 2^54 < u64::MAX
-    //    - PVC storage MiB up to 1,000,000 MiB * 0..=3600s <= 3.6e9 < u32::MAX
-    let millicores: u32 = kani::any();
-    let storage_mib: u32 = kani::any();
-    let duration_secs: u32 = kani::any();
-    let bytes: u64 = kani::any();
-    kani::assume(millicores <= 1_000_000);
-    kani::assume(storage_mib <= 1_000_000);
-    kani::assume(duration_secs <= 3_600);
-    kani::assume(bytes <= (1_u64 << 42));
-
-    let cpu_m_secs = millicores.checked_mul(duration_secs);
-    assert!(cpu_m_secs.is_some());
-    if let Some(prod) = cpu_m_secs {
-        assert!(prod <= 3_600_000_000);
-        assert!((prod == 0) == (millicores == 0 || duration_secs == 0));
-    }
-
-    let byte_secs_prod = bytes.checked_mul(u64::from(duration_secs));
-    assert!(byte_secs_prod.is_some());
-    if let Some(prod) = byte_secs_prod {
-        assert!((prod == 0) == (bytes == 0 || duration_secs == 0));
-    }
-
-    let mib_secs = storage_mib.checked_mul(duration_secs);
-    assert!(mib_secs.is_some());
-    if let Some(prod) = mib_secs {
-        assert!(prod <= 3_600_000_000);
-    }
-
-    // 2. Full 64-bit `u64` accumulation widened to `u128` + `u64::try_from` (matching
-    //    `aggregate_stream_usage`): never wraps silently and fails closed iff sum > `u64::MAX`.
-    let q1: u64 = kani::any();
-    let q2: u64 = kani::any();
-    let sum_u128 = u128::from(q1).checked_add(u128::from(q2));
-    assert!(sum_u128.is_some());
-    if let Some(total) = sum_u128 {
-        let narrowed = u64::try_from(total);
-        match q1.checked_add(q2) {
-            Some(exact) => {
-                assert!(narrowed == Ok(exact));
-            }
-            None => {
-                assert!(narrowed.is_err());
-            }
-        }
-    }
-}
-
-/// Proves exact integer ceiling division (`div_ceil`) NEVER overflows, NEVER under-bills
-/// (`ceil(a / b) * b >= a` whenever `a > 0`), and is tight (`(ceil(a / b) - 1) * b < a`)
-/// for full 64-bit power-of-two memory MiB conversion (`2^20`), bounded CPU millicore conversion
-/// (`1_000`), and general symbolic `(a, b)` ceiling division (`WS8c`).
-#[kani::proof]
-#[kani::unwind(4)]
-fn verify_ws8c_ceiling_division_no_overflow_and_no_underbill() {
-    const BYTES_PER_MIB_SHIFT: u32 = 20;
-    const BYTES_PER_MIB_U64: u64 = 1_u64 << BYTES_PER_MIB_SHIFT;
-
-    // 1. Full 64-bit memory ceiling exactness (`ceil(byte_secs / 2^20)` over ALL `u64` values).
-    let byte_secs: u64 = kani::any();
-    let mib_s = byte_secs.div_ceil(BYTES_PER_MIB_U64);
-    if byte_secs == 0 {
-        assert!(mib_s == 0);
-    } else {
-        assert!(mib_s >= 1);
-        assert!((u128::from(mib_s) << BYTES_PER_MIB_SHIFT) >= u128::from(byte_secs));
-        assert!((u128::from(mib_s - 1) << BYTES_PER_MIB_SHIFT) < u128::from(byte_secs));
-    }
-
-    // 2. Non-power-of-two CPU ceiling law (`ceil(a / 1000) * 1000 >= a` and tight)
-    //    over `a: u16` (0..=65_535, spanning 66 core-second boundaries).
-    let cpu_a: u16 = kani::any();
-    let cpu_q = cpu_a.div_ceil(1_000);
-    if cpu_a == 0 {
-        assert!(cpu_q == 0);
-    } else {
-        assert!(cpu_q >= 1);
-        assert!(u32::from(cpu_q) * 1_000 >= u32::from(cpu_a));
-        assert!(u32::from(cpu_q - 1) * 1_000 < u32::from(cpu_a));
-    }
-
-    // 3. General symbolic ceiling law over all `(gen_a: u8, gen_b: u8 >= 1)` (all 65,280 pairs).
-    let gen_a: u8 = kani::any();
-    let gen_b: u8 = kani::any();
-    kani::assume(gen_b >= 1);
-    let gen_q = gen_a.div_ceil(gen_b);
-    if gen_a == 0 {
-        assert!(gen_q == 0);
-    } else {
-        assert!(gen_q >= 1);
-        assert!(u16::from(gen_q) * u16::from(gen_b) >= u16::from(gen_a));
-        assert!(u16::from(gen_q - 1) * u16::from(gen_b) < u16::from(gen_a));
-    }
-}
-
-/// Proves the canonical `UsageAppendRequest` and `UsageEntry` JSON key set NEVER includes any
-/// price, cost, rate, tariff, or currency key (`W21`; paired with live `serde_json` schema and
-/// `deny_unknown_fields` tests in `tests/safety_invariants.rs`).
-#[kani::proof]
-#[kani::unwind(20)]
-fn verify_ws8c_w21_zero_price_payload_keys() {
-    let payload_keys: [&str; 8] = [
-        "factory",
-        "stream",
-        "task",
-        "idempotency_key",
-        "hour_utc",
-        "entries",
-        "kind",
-        "quantity",
-    ];
-    let banned_keys: [&str; 12] = [
-        "price", "cost", "currency", "rate", "usd", "eur", "gbp", "amount", "tariff", "invoice",
-        "charge", "billing",
-    ];
-
-    let key_idx: usize = kani::any();
-    let banned_idx: usize = kani::any();
-    kani::assume(key_idx < payload_keys.len());
-    kani::assume(banned_idx < banned_keys.len());
-
-    assert!(payload_keys[key_idx] != banned_keys[banned_idx]);
 }
 
 /// Fixed-capacity bounded backfill queue model mirroring `PendingBucketBuffer`'s exact ordering,
 /// monotonic stage retention (`0=AwaitingMetrics < 1=AwaitingStreamTasks < 2=Ready`), and eviction
-/// semantics without `std::collections::BTreeMap` node-split symex overhead; bisimulated against
-/// production `PendingBucketBuffer` in `tests/safety_invariants.rs`.
-struct BoundedBackfillModel<const CAP: usize> {
+/// semantics without `std::collections::BTreeMap` node-split symex overhead.
+///
+/// Verified symbolically by Kani and bisimulated in lock-step against production
+/// `PendingBucketBuffer` in `tests/safety_invariants.rs`.
+pub struct BoundedBackfillModel<const CAP: usize> {
     cap: usize,
     len: usize,
     keys: [u16; CAP],
@@ -549,7 +89,8 @@ struct BoundedBackfillModel<const CAP: usize> {
 }
 
 impl<const CAP: usize> BoundedBackfillModel<CAP> {
-    fn new(cap: usize) -> Self {
+    #[must_use]
+    pub fn new(cap: usize) -> Self {
         Self {
             cap,
             len: 0,
@@ -560,7 +101,23 @@ impl<const CAP: usize> BoundedBackfillModel<CAP> {
         }
     }
 
-    fn find(&self, key: u16) -> Option<usize> {
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[must_use]
+    pub const fn evicted_total(&self) -> u64 {
+        self.evicted_total
+    }
+
+    #[must_use]
+    pub fn find(&self, key: u16) -> Option<usize> {
         let mut i = 0;
         while i < self.len {
             if self.keys[i] == key {
@@ -571,8 +128,18 @@ impl<const CAP: usize> BoundedBackfillModel<CAP> {
         None
     }
 
+    #[must_use]
+    pub fn stage_of(&self, key: u16) -> Option<u8> {
+        self.find(key).map(|idx| self.stages[idx])
+    }
+
+    #[must_use]
+    pub fn attempts_of(&self, key: u16) -> Option<u32> {
+        self.find(key).map(|idx| self.attempts[idx])
+    }
+
     /// Inserts or updates a bucket, returning `(inserted_new, evicted_key)`.
-    fn upsert(&mut self, key: u16, stage: u8) -> (bool, Option<u16>) {
+    pub fn upsert(&mut self, key: u16, stage: u8) -> (bool, Option<u16>) {
         if let Some(idx) = self.find(key) {
             if stage > self.stages[idx] {
                 self.stages[idx] = stage;
@@ -581,7 +148,6 @@ impl<const CAP: usize> BoundedBackfillModel<CAP> {
         }
 
         if self.len >= self.cap {
-            // Find the oldest buffered key (minimum key).
             let mut oldest_idx = 0usize;
             let mut i = 1usize;
             while i < self.len {
@@ -610,7 +176,7 @@ impl<const CAP: usize> BoundedBackfillModel<CAP> {
         (true, None)
     }
 
-    fn record_deferred_attempt(&mut self, key: u16, stage: Option<u8>) {
+    pub fn record_deferred_attempt(&mut self, key: u16, stage: Option<u8>) {
         if let Some(idx) = self.find(key) {
             if let Some(next_stage) = stage
                 && next_stage >= self.stages[idx]
@@ -622,98 +188,601 @@ impl<const CAP: usize> BoundedBackfillModel<CAP> {
     }
 }
 
-/// Proves zero-eviction within capacity, monotonic payload stage preservation, and strict memory
-/// bound enforcement on the bounded backfill queue (`WS8c`).
-#[kani::proof]
-#[kani::unwind(8)]
-fn verify_ws8c_zero_eviction_bounded_backfill() {
-    let cap: usize = kani::any();
-    kani::assume((1..=4).contains(&cap));
-    let mut queue = BoundedBackfillModel::<4>::new(cap);
+#[cfg(kani)]
+mod proofs {
+    use std::time::Duration;
 
-    let k0: u16 = kani::any();
-    let k1: u16 = kani::any();
-    let k2: u16 = kani::any();
-    let k3: u16 = kani::any();
-    let k4: u16 = kani::any();
-    // Five strictly distinct bucket timestamps in arbitrary insertion order.
-    kani::assume(k0 != k1 && k0 != k2 && k0 != k3 && k0 != k4);
-    kani::assume(k1 != k2 && k1 != k3 && k1 != k4);
-    kani::assume(k2 != k3 && k2 != k4);
-    kani::assume(k3 != k4);
-    let keys = [k0, k1, k2, k3, k4];
+    use k8s_openapi::api::core::v1::{Node, PersistentVolumeClaim, Pod, PodSpec, PodStatus};
+    use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, Time};
+    use k8s_openapi::jiff::Timestamp;
+    use workspace_model::domain::{Lifecycle, StreamName};
 
-    let mut i = 0usize;
-    while i < cap {
-        let stage: u8 = kani::any();
-        kani::assume(stage <= 2);
-        let (inserted, evicted) = queue.upsert(keys[i], stage);
-        assert!(inserted);
-        assert!(evicted.is_none());
-        queue.record_deferred_attempt(keys[i], None);
-        assert!(queue.find(keys[i]).is_some());
-        i += 1;
-    }
+    use crate::lifecycle::{
+        MAX_POD_GRACE_PERIOD_SECS, MIN_POD_GRACE_PERIOD_SECS, effective_pod_grace_period,
+        is_active_control_plane_pod, is_synced_workload_pod,
+    };
+    use crate::metering::{
+        PodMetricSample, PodOwnership, PodTaskDisposition, SECONDS_PER_HOUR, UtcHourBucket,
+        classify_pod_task, is_leap_year, node_active_seconds_in_bucket,
+        pvc_active_seconds_in_bucket,
+    };
+    use crate::quiesce::{StreamOpenStatus, compute_exponential_backoff};
+    use crate::rbac::{
+        CLUSTER_ROLE_BINDING_KIND, CLUSTER_ROLE_KIND, RBAC_API_GROUP, VirtualRbacGuard,
+        WORKSPACE_MEMBERS_OBJECT_NAME, validate_virtual_scope, workspace_members_role_ref,
+    };
 
-    // Zero unacknowledged buckets were dropped within capacity!
-    assert!(queue.evicted_total == 0);
-    assert!(queue.len == cap);
-    let mut check = 0usize;
-    while check < cap {
-        assert!(queue.find(keys[check]).is_some());
-        check += 1;
-    }
+    use super::{BoundedBackfillModel, classify_k4_pr_gate};
 
-    // Advancing an existing entry to `Ready` (stage 2) and re-upserting `AwaitingMetrics` (0)
-    // NEVER downgrades stage and NEVER evicts.
-    let (re_ins, re_evict) = queue.upsert(keys[0], 2);
-    assert!(!re_ins && re_evict.is_none());
-    let (_, downgrade_evict) = queue.upsert(keys[0], 0);
-    assert!(downgrade_evict.is_none());
-    if let Some(pos0) = queue.find(keys[0]) {
-        assert!(queue.stages[pos0] == 2);
-    } else {
-        assert!(false);
-    }
-    assert!(queue.evicted_total == 0);
-
-    // Inserting a `(cap + 1)`-th distinct bucket strictly respects `len == cap` and accounts eviction.
-    let (_, overflow_evict) = queue.upsert(keys[cap], 0);
-    assert!(overflow_evict.is_some());
-    assert!(queue.evicted_total == 1);
-    assert!(queue.len == cap);
-}
-
-/// Proves exact UTC calendar validation and 3600s hour-interval invariants on production
-/// `UtcHourBucket::new`, `start_unix_secs`, and `end_unix_secs` over ALL `(year, month, day, hour)`
-/// combinations (`1970..=9999`, leap years included).
-#[kani::proof]
-#[kani::unwind(4)]
-fn verify_ws8c_utc_hour_bucket_bounds() {
-    let year: u16 = kani::any();
-    let month: u8 = kani::any();
-    let day: u8 = kani::any();
-    let hour: u8 = kani::any();
-
-    match UtcHourBucket::new(year, month, day, hour) {
-        Ok(bucket) => {
-            assert!((1970..=9999).contains(&year));
-            assert!((1..=12).contains(&month));
-            assert!((1..=31).contains(&day));
-            assert!(hour < 24);
-            let start = bucket.start_unix_secs();
-            let end = bucket.end_unix_secs();
-            assert!(start >= 0);
-            assert!(end - start == SECONDS_PER_HOUR);
+    fn any_lifecycle() -> Lifecycle {
+        let idx: u8 = kani::any();
+        kani::assume(idx < 4);
+        match idx {
+            0 => Lifecycle::Active,
+            1 => Lifecycle::Draining,
+            2 => Lifecycle::Sleeping,
+            _ => Lifecycle::Detached,
         }
-        Err(_) => {
-            // Rejection must correspond to an out-of-range year, month, day, or hour.
-            let valid_year = (1970..=9999).contains(&year);
-            let valid_month = (1..=12).contains(&month);
-            let valid_hour = hour < 24;
-            if valid_year && valid_month && valid_hour {
-                assert!(day == 0 || day > 28);
+    }
+
+    // =======================================================================
+    // WS7: Structural Data-Preservation & Grace-Period Clamp Proofs
+    // =======================================================================
+
+    /// Proves production `effective_pod_grace_period` NEVER panics, NEVER force-deletes (`0`s),
+    /// ALWAYS clamps strictly into `1..=30` (`MIN_POD_GRACE_PERIOD_SECS..=MAX_POD_GRACE_PERIOD_SECS`,
+    /// rule `A7`/`W37`), and preserves shorter positive pod grace periods across ALL `Option<i64>`
+    /// and `u32`.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn verify_ws7_grace_period_strict_clamp() {
+        let has_spec: bool = kani::any();
+        let has_grace: bool = kani::any();
+        let raw_grace: i64 = kani::any();
+        let max_grace_secs: u32 = kani::any();
+
+        let pod_without_spec = Pod::default();
+        let pod_with_spec = Pod {
+            spec: Some(PodSpec {
+                termination_grace_period_seconds: if has_grace { Some(raw_grace) } else { None },
+                ..PodSpec::default()
+            }),
+            ..Pod::default()
+        };
+
+        let pod_ref = if has_spec {
+            &pod_with_spec
+        } else {
+            &pod_without_spec
+        };
+        let effective = effective_pod_grace_period(pod_ref, max_grace_secs);
+
+        assert!(effective >= MIN_POD_GRACE_PERIOD_SECS);
+        assert!(effective <= MAX_POD_GRACE_PERIOD_SECS);
+        assert!(effective >= 1 && effective <= 30);
+
+        let capped_max = max_grace_secs.clamp(MIN_POD_GRACE_PERIOD_SECS, MAX_POD_GRACE_PERIOD_SECS);
+        if has_spec && has_grace && raw_grace >= 1 && raw_grace <= i64::from(capped_max) {
+            assert!(i64::from(effective) == raw_grace);
+        } else {
+            assert!(effective == capped_max);
+        }
+
+        // Both `Pod` fixtures contain zero heap allocations; skip CBMC walking 60 unreachable
+        // `k8s_openapi` drop-glue arms after all assertions have already completed.
+        core::mem::forget(pod_without_spec);
+        core::mem::forget(pod_with_spec);
+    }
+
+    /// Proves production `VirtualRbacGuard::guard_write` NEVER admits any target resource outside
+    /// `ClusterRole/workspace-members` and `ClusterRoleBinding/workspace-members`, and proves
+    /// `workspace_members_role_ref()` targets ONLY `ClusterRole/workspace-members` (`W8`).
+    #[kani::proof]
+    #[kani::unwind(28)]
+    fn verify_ws7_virtual_rbac_scope_guard() {
+        let kind_idx: u8 = kani::any();
+        kani::assume(kind_idx < 14);
+        let kind: &'static str = match kind_idx {
+            0 => CLUSTER_ROLE_KIND,
+            1 => CLUSTER_ROLE_BINDING_KIND,
+            2 => "Namespace",
+            3 => "PersistentVolumeClaim",
+            4 => "PersistentVolume",
+            5 => "Secret",
+            6 => "ConfigMap",
+            7 => "Pod",
+            8 => "Service",
+            9 => "Role",
+            10 => "RoleBinding",
+            11 => "ServiceAccount",
+            12 => "Node",
+            _ => "",
+        };
+
+        let name_idx: u8 = kani::any();
+        kani::assume(name_idx < 8);
+        let name: &'static str = match name_idx {
+            0 => WORKSPACE_MEMBERS_OBJECT_NAME,
+            1 => "cluster-admin",
+            2 => "system:masters",
+            3 => "workspace-member",
+            4 => "workspace-members-extra",
+            5 => "WORKSPACE-MEMBERS",
+            6 => "default",
+            _ => "",
+        };
+
+        let guard = VirtualRbacGuard::new(());
+        let guarded = guard.guard_write(kind, name);
+
+        let expected_ok = (kind_idx == 0 || kind_idx == 1) && name_idx == 0;
+        assert!(guarded.is_ok() == expected_ok);
+
+        // Protected data resources are NEVER admitted.
+        if kind_idx == 2 || kind_idx == 3 || kind_idx == 4 {
+            assert!(guarded.is_err());
+        }
+
+        // Fixed RoleRef targets ONLY `rbac.authorization.k8s.io/ClusterRole/workspace-members`.
+        let role_ref = workspace_members_role_ref();
+        assert!(role_ref.api_group == RBAC_API_GROUP);
+        assert!(role_ref.kind == CLUSTER_ROLE_KIND);
+        assert!(role_ref.name == WORKSPACE_MEMBERS_OBJECT_NAME);
+        assert!(validate_virtual_scope(&role_ref.kind, &role_ref.name).is_ok());
+    }
+
+    /// Proves directly on production `is_synced_workload_pod` and `is_active_control_plane_pod`:
+    /// - Any Pod lacking `vcluster.loft.sh/managed-by` is NEVER classified as a synced workload
+    ///   pod across all namespace (`None`, matching, foreign), name, and phase combinations (`U3`).
+    /// - Control-plane pod detection matches `vc-a-<ordinal>` in matching/`None` namespace iff the
+    ///   pod phase is non-terminal (`None`/`Pending`/`Running`), and NEVER matches foreign
+    ///   namespaces, foreign releases, or terminal `Succeeded`/`Failed` pods.
+    /// - `is_synced_workload_pod` and `is_active_control_plane_pod` are mutually exclusive.
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn verify_ws7_pod_cleanup_predicates_and_disjointness() {
+        let Ok(stream) = StreamName::parse("a") else {
+            kani::assert(false, "`a` is a valid StreamName");
+            return;
+        };
+
+        let ns_idx: u8 = kani::any();
+        kani::assume(ns_idx < 3);
+        let name_idx: u8 = kani::any();
+        kani::assume(name_idx < 4);
+        let phase_idx: u8 = kani::any();
+        kani::assume(phase_idx < 5);
+
+        let namespace = match ns_idx {
+            0 => None,
+            1 => Some(String::from("stream-a")),
+            _ => Some(String::from("stream-b")),
+        };
+        let name = match name_idx {
+            0 => None,
+            1 => Some(String::from("app-0")),
+            2 => Some(String::from("vc-a-0")),
+            _ => Some(String::from("vc-b-0")),
+        };
+        let phase = match phase_idx {
+            0 => None,
+            1 => Some(String::from("Pending")),
+            2 => Some(String::from("Running")),
+            3 => Some(String::from("Succeeded")),
+            _ => Some(String::from("Failed")),
+        };
+
+        let pod = Pod {
+            metadata: ObjectMeta {
+                name,
+                namespace,
+                labels: None,
+                ..ObjectMeta::default()
+            },
+            status: Some(PodStatus {
+                phase,
+                ..PodStatus::default()
+            }),
+            ..Pod::default()
+        };
+
+        let is_synced = is_synced_workload_pod(&stream, &pod);
+        let is_active_cp = is_active_control_plane_pod(&stream, &pod);
+
+        // Unlabeled pods are NEVER selected for synced-pod deletion (`U3`).
+        assert!(!is_synced);
+
+        // Mutual exclusion holds unconditionally.
+        assert!(!(is_synced && is_active_cp));
+
+        // Exact characterization of production `is_active_control_plane_pod` for unlabeled pods:
+        let ns_in_scope = ns_idx == 0 || ns_idx == 1;
+        let cp_name = name_idx == 2;
+        let non_terminal = phase_idx <= 2;
+        assert!(is_active_cp == (ns_in_scope && cp_name && non_terminal));
+
+        core::mem::forget(pod);
+    }
+
+    // =======================================================================
+    // WS8b: Fail-Closed K4 Quiesce Gate & Backoff Proofs
+    // =======================================================================
+
+    /// Proves directly on production `StreamOpenStatus::is_drained_and_quiesced` (full `u64`
+    /// width), production `compute_exponential_backoff`, and the shared `classify_k4_pr_gate`
+    /// (bisimulated exhaustively against production `evaluate_pr_quiesce_gate` in
+    /// `tests/safety_invariants.rs`) that:
+    /// - `is_drained_and_quiesced() <=> quiesced && runs == 0 && holds == 0 && timers == 0`.
+    /// - For `usesKernel == true`, `draining -> sleeping` / `draining -> detached` is admitted
+    ///   IFF `kernel_reachable && identity_matches && quiesced && runs == 0 && holds == 0 && timers == 0`.
+    /// - For `usesKernel == false`, zero `stream-open` call is required.
+    /// - Backoff stays bounded within `[initial, max]` and is monotonic without overflow.
+    #[kani::proof]
+    #[kani::unwind(16)]
+    fn verify_ws8b_fail_closed_k4_quiesce_gate_and_backoff() {
+        let quiesced: bool = kani::any();
+        let runs: u64 = kani::any();
+        let holds: u64 = kani::any();
+        let timers: u64 = kani::any();
+        let seq: u64 = kani::any();
+
+        let status = StreamOpenStatus {
+            factory: String::new(),
+            stream: String::new(),
+            quiesced,
+            runs,
+            holds,
+            timers,
+            seq,
+        };
+        let drained_and_quiesced = status.is_drained_and_quiesced();
+        assert!(drained_and_quiesced == (quiesced && runs == 0 && holds == 0 && timers == 0));
+
+        let base_lc = any_lifecycle();
+        let head_lc = any_lifecycle();
+        let base_uses_kernel: bool = kani::any();
+        let head_uses_kernel: bool = kani::any();
+        let deleted: bool = kani::any();
+        let kernel_reachable: bool = kani::any();
+        let identity_matches: bool = kani::any();
+
+        let decision = classify_k4_pr_gate(
+            base_lc,
+            head_lc,
+            base_uses_kernel,
+            head_uses_kernel,
+            deleted,
+            kernel_reachable,
+            identity_matches,
+            drained_and_quiesced,
+        );
+
+        // When `usesKernel == true` at both base and head, `draining -> sleeping` / `detached`
+        // requires `stream-open` and admits IFF kernel is reachable, identity matches, and
+        // `quiesced && runs == 0 && holds == 0 && timers == 0`.
+        if !deleted
+            && base_uses_kernel
+            && head_uses_kernel
+            && matches!(base_lc, Lifecycle::Draining)
+            && matches!(head_lc, Lifecycle::Sleeping | Lifecycle::Detached)
+        {
+            assert!(decision.requires_stream_open);
+            assert!(
+                decision.admitted
+                    == (kernel_reachable
+                        && identity_matches
+                        && quiesced
+                        && runs == 0
+                        && holds == 0
+                        && timers == 0)
+            );
+        }
+
+        // When `usesKernel == false` at both base and head, ZERO kernel call is ever required.
+        if !base_uses_kernel && !head_uses_kernel {
+            assert!(!decision.requires_stream_open);
+        }
+
+        // Deleting a `usesKernel: true` Stream while not `detached` is ALWAYS rejected (`W36`).
+        if deleted && base_uses_kernel && !matches!(base_lc, Lifecycle::Detached) {
+            assert!(!decision.admitted);
+        }
+
+        // Bounded monotonic exponential backoff directly on production `compute_exponential_backoff`.
+        let initial_ms: u64 = kani::any();
+        let max_ms: u64 = kani::any();
+        let attempt: u32 = kani::any();
+        kani::assume(initial_ms >= 5 && initial_ms <= 600_000);
+        kani::assume(max_ms >= initial_ms && max_ms <= 600_000);
+
+        let initial = Duration::from_millis(initial_ms);
+        let max = Duration::from_millis(max_ms);
+        let wait = compute_exponential_backoff(initial, max, attempt);
+        let next_wait = compute_exponential_backoff(initial, max, attempt.saturating_add(1));
+
+        assert!(wait >= initial);
+        assert!(wait <= max);
+        assert!(next_wait >= wait);
+        assert!(next_wait <= max);
+    }
+
+    // =======================================================================
+    // WS8c: Production Metering Bounds, Parsers & Zero-Eviction Backfill Proofs
+    // =======================================================================
+
+    /// Proves exact UTC calendar validation (including leap-year month lengths) and 3600s interval
+    /// invariants directly on production `UtcHourBucket::new`, `start_unix_secs`, `end_unix_secs`,
+    /// and `is_leap_year` over ALL `(year, month, day, hour)` combinations (`WS8c`).
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn verify_ws8c_utc_hour_bucket_bounds() {
+        let year: u16 = kani::any();
+        let month: u8 = kani::any();
+        let day: u8 = kani::any();
+        let hour: u8 = kani::any();
+
+        let expected_max_day = match month {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31_u8,
+            4 | 6 | 9 | 11 => 30_u8,
+            2 => {
+                if is_leap_year(year) {
+                    29_u8
+                } else {
+                    28_u8
+                }
+            }
+            _ => 0_u8,
+        };
+        let expected_valid = (1970..=9999).contains(&year)
+            && (1..=12).contains(&month)
+            && day >= 1
+            && day <= expected_max_day
+            && hour < 24;
+
+        match UtcHourBucket::new(year, month, day, hour) {
+            Ok(bucket) => {
+                assert!(expected_valid);
+                assert!(bucket.year() == year);
+                assert!(bucket.month() == month);
+                assert!(bucket.day() == day);
+                assert!(bucket.hour() == hour);
+                let start = bucket.start_unix_secs();
+                let end = bucket.end_unix_secs();
+                assert!(start >= 0);
+                assert!(end - start == SECONDS_PER_HOUR);
+            }
+            Err(_) => {
+                assert!(!expected_valid);
             }
         }
+    }
+
+    /// Proves directly on production `node_active_seconds_in_bucket` and
+    /// `pvc_active_seconds_in_bucket` that object lifetime overlap is ALWAYS clamped into
+    /// `0..=3600`, returns `0` for disjoint or inverted lifetimes, and matches exact clipped
+    /// interval length (`WS8c`).
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn verify_ws8c_active_seconds_overlap_bounds() {
+        let Ok(bucket) = UtcHourBucket::new(2026, 11, 24, 10) else {
+            kani::assert(false, "fixed valid UTC hour bucket must construct");
+            return;
+        };
+        let b_start = bucket.start_unix_secs();
+        let b_end = bucket.end_unix_secs();
+
+        let has_created: bool = kani::any();
+        let has_deleted: bool = kani::any();
+        let created_offset: i32 = kani::any();
+        let deleted_offset: i32 = kani::any();
+        // Cover wide window before, inside, and after the 3600s hour bucket.
+        kani::assume((-10_000..=10_000).contains(&created_offset));
+        kani::assume((-10_000..=10_000).contains(&deleted_offset));
+
+        let created_ts = if has_created {
+            Some(Time(Timestamp::constant(
+                b_start + i64::from(created_offset),
+                0,
+            )))
+        } else {
+            None
+        };
+        let deleted_ts = if has_deleted {
+            Some(Time(Timestamp::constant(
+                b_start + i64::from(deleted_offset),
+                0,
+            )))
+        } else {
+            None
+        };
+
+        let node = Node {
+            metadata: ObjectMeta {
+                creation_timestamp: created_ts.clone(),
+                deletion_timestamp: deleted_ts.clone(),
+                ..ObjectMeta::default()
+            },
+            ..Node::default()
+        };
+        let pvc = PersistentVolumeClaim {
+            metadata: ObjectMeta {
+                creation_timestamp: created_ts,
+                deletion_timestamp: deleted_ts,
+                ..ObjectMeta::default()
+            },
+            ..PersistentVolumeClaim::default()
+        };
+
+        let node_secs = node_active_seconds_in_bucket(&node, bucket);
+        let pvc_secs = pvc_active_seconds_in_bucket(&pvc, bucket);
+        assert!(node_secs == pvc_secs);
+        assert!(node_secs <= 3_600);
+
+        let eff_start = if has_created {
+            (b_start + i64::from(created_offset)).max(b_start)
+        } else {
+            b_start
+        };
+        let eff_end = if has_deleted {
+            (b_start + i64::from(deleted_offset)).min(b_end)
+        } else {
+            b_end
+        };
+        let expected = if eff_end <= eff_start {
+            0_u64
+        } else {
+            (eff_end - eff_start) as u64
+        };
+        assert!(node_secs == expected);
+
+        core::mem::forget(node);
+        core::mem::forget(pvc);
+    }
+
+    /// Proves directly on production `classify_pod_task` (anti-spoofing / fail-closed billing,
+    /// `W12`, `W14`, `D14`, `D18`) over ALL `(uses_kernel, PodOwnership, task_label)` states when
+    /// no verified K3 `stream-tasks` set matches:
+    /// - ZERO pods are ever excluded from `betrieb/<stream>` without verified K3 `stream-tasks`.
+    /// - `LayerOwned` and `Unknown` pods ALWAYS count in standing operational usage.
+    /// - Spoofed standing labels (`"betrieb"`, `"betrieb/a"`) and unverified task labels ALWAYS
+    ///   fail closed into standing usage with `is_warning_anomaly() == true`.
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn verify_ws8c_classify_pod_task_standing_attribution() {
+        let Ok(stream) = StreamName::parse("a") else {
+            kani::assert(false, "`a` is a valid StreamName");
+            return;
+        };
+        let uses_kernel: bool = kani::any();
+        let own_idx: u8 = kani::any();
+        kani::assume(own_idx < 3);
+        let ownership = match own_idx {
+            0 => PodOwnership::LayerOwned,
+            1 => PodOwnership::SyncedWorkload,
+            _ => PodOwnership::Unknown,
+        };
+        let lbl_idx: u8 = kani::any();
+        kani::assume(lbl_idx < 5);
+        let task_label = match lbl_idx {
+            0 => None,
+            1 => Some(String::new()),
+            2 => Some(String::from("betrieb")),
+            3 => Some(String::from("betrieb/a")),
+            _ => Some(String::from("t1")),
+        };
+
+        let pod = PodMetricSample {
+            pod_name: String::from("p"),
+            task_label,
+            ownership,
+            cpu_millicore_seconds: 1,
+            memory_mib_seconds: 1,
+        };
+
+        let disp = classify_pod_task(uses_kernel, &stream, &pod, None);
+
+        // Fail-closed invariant: without verified K3 `stream-tasks`, NO pod may ever be excluded.
+        assert!(disp.counts_in_standing_task());
+
+        match (uses_kernel, ownership) {
+            (_, PodOwnership::LayerOwned) => {
+                assert!(matches!(
+                    disp,
+                    PodTaskDisposition::IncludedLayerOwned { .. }
+                ));
+            }
+            (false, PodOwnership::SyncedWorkload | PodOwnership::Unknown) => {
+                assert!(matches!(disp, PodTaskDisposition::IncludedNonKernelStream));
+                assert!(!disp.is_warning_anomaly());
+            }
+            (true, PodOwnership::Unknown) => {
+                assert!(matches!(
+                    disp,
+                    PodTaskDisposition::IncludedUnknownPodMetadata
+                ));
+                assert!(disp.is_warning_anomaly());
+            }
+            (true, PodOwnership::SyncedWorkload) => {
+                assert!(disp.is_warning_anomaly());
+                match lbl_idx {
+                    0 | 1 => {
+                        assert!(matches!(disp, PodTaskDisposition::IncludedMissingTaskLabel));
+                    }
+                    2 | 3 => {
+                        assert!(matches!(
+                            disp,
+                            PodTaskDisposition::IncludedStandingTaskLabel { .. }
+                        ));
+                    }
+                    _ => {
+                        assert!(matches!(
+                            disp,
+                            PodTaskDisposition::IncludedUnverifiedTaskLabel { .. }
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Proves zero-eviction within capacity, monotonic payload stage preservation, and strict
+    /// memory bound enforcement on the shared `BoundedBackfillModel` (bisimulated in lock-step
+    /// against production `PendingBucketBuffer` in `tests/safety_invariants.rs`) (`WS8c`).
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn verify_ws8c_zero_eviction_bounded_backfill() {
+        let cap: usize = kani::any();
+        kani::assume((1..=4).contains(&cap));
+        let mut queue = BoundedBackfillModel::<4>::new(cap);
+        assert!(queue.is_empty());
+
+        let k0: u16 = kani::any();
+        let k1: u16 = kani::any();
+        let k2: u16 = kani::any();
+        let k3: u16 = kani::any();
+        let k4: u16 = kani::any();
+        kani::assume(k0 != k1 && k0 != k2 && k0 != k3 && k0 != k4);
+        kani::assume(k1 != k2 && k1 != k3 && k1 != k4);
+        kani::assume(k2 != k3 && k2 != k4);
+        kani::assume(k3 != k4);
+        let keys = [k0, k1, k2, k3, k4];
+
+        let mut i = 0usize;
+        while i < cap {
+            let stage: u8 = kani::any();
+            kani::assume(stage <= 2);
+            let (inserted, evicted) = queue.upsert(keys[i], stage);
+            assert!(inserted);
+            assert!(evicted.is_none());
+            queue.record_deferred_attempt(keys[i], None);
+            assert!(queue.find(keys[i]).is_some());
+            assert!(queue.attempts_of(keys[i]) == Some(1));
+            i += 1;
+        }
+
+        // Zero unacknowledged buckets were dropped within capacity.
+        assert!(!queue.is_empty());
+        assert!(queue.evicted_total() == 0);
+        assert!(queue.len() == cap);
+        let mut check = 0usize;
+        while check < cap {
+            assert!(queue.find(keys[check]).is_some());
+            check += 1;
+        }
+
+        // Advancing an entry to `Ready` (2) and re-upserting `AwaitingMetrics` (0)
+        // NEVER downgrades stage and NEVER evicts.
+        let (re_ins, re_evict) = queue.upsert(keys[0], 2);
+        assert!(!re_ins && re_evict.is_none());
+        let (_, downgrade_evict) = queue.upsert(keys[0], 0);
+        assert!(downgrade_evict.is_none());
+        assert!(queue.stage_of(keys[0]) == Some(2));
+        assert!(queue.evicted_total() == 0);
+
+        // Inserting a `(cap + 1)`-th distinct bucket stays strictly bounded at `cap`.
+        let (_, overflow_evict) = queue.upsert(keys[cap], 0);
+        assert!(overflow_evict.is_some());
+        assert!(queue.evicted_total() == 1);
+        assert!(queue.len() == cap);
     }
 }

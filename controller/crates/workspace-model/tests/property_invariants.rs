@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 use workspace_model::declarations::{
     TreeSide, validate_installation_value, validate_stream_value, validate_tombstones_value,
 };
-use workspace_model::domain::{AccessMode, Lifecycle, OfferServiceName, StreamName};
+use workspace_model::domain::{self, AccessMode, Lifecycle, OfferServiceName, StreamName};
 use workspace_model::quantities::{CpuMillicores, ExactBytes};
 use workspace_model::strict_yaml::parse_strict_yaml_with_spans;
 use workspace_model::validate::{
@@ -23,6 +23,13 @@ use workspace_model::validate::{
 use workspace_model::{
     MAX_DNS_LABEL_LEN, MAX_OFFER_SERVICE_NAME_LEN, MAX_STREAM_NAME_LEN, STANDING_TASK_PREFIX,
 };
+
+#[allow(
+    unexpected_cfgs,
+    reason = "imports the exact Kani-verified transition/deletion classifiers for cell-by-cell bisimulation"
+)]
+#[path = "../src/kani_proofs.rs"]
+mod kani_model;
 
 const ALL_LIFECYCLES: [Lifecycle; 4] = [
     Lifecycle::Active,
@@ -309,15 +316,33 @@ fn exhaustive_272_cell_transition_and_access_matrix_is_total_deterministic_and_e
                 assert_eq!(f1, f2, "new-stream validation must be deterministic");
 
                 let expected_ok = matches!(new_lc, Lifecycle::Active | Lifecycle::Sleeping);
+                let model_verdict = kani_model::classify_stream_transition(
+                    true,
+                    Lifecycle::Active,
+                    new_lc,
+                    AccessMode::Gitops,
+                    new_acc,
+                    false,
+                    new_k,
+                );
+                assert_eq!(
+                    model_verdict == kani_model::TransitionVerdict::Admitted,
+                    expected_ok,
+                    "Kani model must agree with SPEC.md §4.6 for new Stream ({new_lc}, {new_k})"
+                );
                 assert_eq!(
                     f1.is_empty(),
-                    expected_ok,
-                    "new Stream ({new_lc}, usesKernel={new_k}, access={new_acc}) findings: {f1:?}"
+                    model_verdict == kani_model::TransitionVerdict::Admitted,
+                    "production validate_declaration_pr diverged from Kani model on new Stream ({new_lc}, usesKernel={new_k}, access={new_acc}): {f1:?}"
                 );
                 if expected_ok {
                     new_admitted += 1;
                 } else {
                     new_rejected += 1;
+                    assert_eq!(
+                        model_verdict,
+                        kani_model::TransitionVerdict::RejectedInvalidInitialStateW35
+                    );
                     assert!(
                         f1.iter()
                             .any(|f| f.code == "lifecycle-invalid-initial-state")
@@ -352,12 +377,56 @@ fn exhaustive_272_cell_transition_and_access_matrix_is_total_deterministic_and_e
                                 old_lc, old_k, new_lc, new_k,
                             );
                             let expected_ok = access_ok && lifecycle_ok;
+                            let model_verdict = kani_model::classify_stream_transition(
+                                false, old_lc, new_lc, old_acc, new_acc, old_k, new_k,
+                            );
 
+                            // True cell-by-cell bisimulation: production == Kani model == SPEC.md §4.6.
+                            assert_eq!(
+                                model_verdict == kani_model::TransitionVerdict::Admitted,
+                                expected_ok,
+                                "Kani model diverged from SPEC.md §4.6 on ({old_lc}, {old_k}, {old_acc}) -> ({new_lc}, {new_k}, {new_acc})"
+                            );
                             assert_eq!(
                                 f1.is_empty(),
-                                expected_ok,
-                                "({old_lc}, {old_k}, {old_acc}) -> ({new_lc}, {new_k}, {new_acc}) got {f1:?}"
+                                model_verdict == kani_model::TransitionVerdict::Admitted,
+                                "production validate_declaration_pr diverged from Kani model on ({old_lc}, {old_k}, {old_acc}) -> ({new_lc}, {new_k}, {new_acc}): {f1:?}"
                             );
+                            match model_verdict {
+                                kani_model::TransitionVerdict::Admitted => assert!(f1.is_empty()),
+                                kani_model::TransitionVerdict::RejectedInvalidInitialStateW35 => {
+                                    panic!("existing stream must never return invalid initial state");
+                                }
+                                kani_model::TransitionVerdict::RejectedAccessDowngradeW15 => {
+                                    assert!(f1.iter().any(|f| {
+                                        f.code == "access-downgrade-forbidden" && f.rule_ref == "W15"
+                                    }));
+                                }
+                                kani_model::TransitionVerdict::RejectedUsesKernelDisableW34 => {
+                                    assert!(f1.iter().any(|f| {
+                                        f.code == "uses-kernel-disable-requires-stopped"
+                                            && f.rule_ref == "W34"
+                                    }));
+                                }
+                                kani_model::TransitionVerdict::RejectedUsesKernelEnableDrainExitW34 => {
+                                    assert!(f1.iter().any(|f| {
+                                        f.code == "uses-kernel-enable-during-drain-exit"
+                                            && f.rule_ref == "W34"
+                                    }));
+                                }
+                                kani_model::TransitionVerdict::RejectedDirectActiveStopW34 => {
+                                    assert!(f1.iter().any(|f| {
+                                        f.code == "lifecycle-transition-forbidden"
+                                            && f.rule_ref == "W34"
+                                    }));
+                                }
+                                kani_model::TransitionVerdict::RejectedLifecycleEdgeW35 => {
+                                    assert!(f1.iter().any(|f| {
+                                        f.code == "lifecycle-transition-forbidden"
+                                            && f.rule_ref == "W35"
+                                    }));
+                                }
+                            }
 
                             if !access_ok {
                                 assert!(
@@ -448,10 +517,12 @@ fn exhaustive_stream_deletion_tombstone_and_non_reuse_invariants() {
                     build_declaration_set(&[], &[])
                 };
                 let findings = validate_declaration_pr(&base, &head, &opts);
+                let model_ok = kani_model::classify_stream_deletion(old_lc, tombstoned);
                 let expected_ok = old_lc == Lifecycle::Detached && tombstoned;
+                assert_eq!(model_ok, expected_ok);
                 assert_eq!(
                     findings.is_empty(),
-                    expected_ok,
+                    model_ok,
                     "delete from ({old_lc}, k={old_k}, tombstoned={tombstoned}): {findings:?}"
                 );
                 if old_lc != Lifecycle::Detached {
@@ -568,32 +639,64 @@ fn property_cpu_and_byte_quantities_ceiling_round_and_never_wrap() {
         }
     }
 
-    // Checked addition overflow guard across boundary and pseudo-random u128 quantities.
-    let mut edge_values = vec![
-        0_u128,
-        1,
-        999,
-        1_000,
-        u64::MAX as u128,
-        u128::MAX - 1,
-        u128::MAX,
+    // Checked addition overflow guard directly on production `CpuMillicores` and `ExactBytes`.
+    let mut cpu_samples = vec![
+        CpuMillicores::ZERO,
+        CpuMillicores::parse("1m").unwrap(),
+        CpuMillicores::parse("999m").unwrap(),
+        CpuMillicores::parse("1").unwrap(),
     ];
-    for _ in 0..256 {
-        let hi = u128::from(rng.next_u64());
-        let lo = u128::from(rng.next_u64());
-        edge_values.push((hi << 64) | lo);
+    for _ in 0..64 {
+        let raw_m = format!("{}m", (rng.next_u64() % 1_000_000) + 1);
+        cpu_samples.push(CpuMillicores::parse(&raw_m).unwrap());
     }
-    for &a in &edge_values {
-        for &b in &edge_values[..16] {
-            match a.checked_add(b) {
-                Some(sum) => {
-                    assert!(a <= u128::MAX - b);
-                    assert!(sum >= a && sum >= b);
-                }
-                None => assert!(a > u128::MAX - b),
+    for &a in &cpu_samples {
+        for &b in &cpu_samples[..8] {
+            let sum = a.checked_add(b).unwrap();
+            assert_eq!(sum.as_millicores(), a.as_millicores() + b.as_millicores());
+        }
+    }
+    // Repeated doubling of a large valid `CpuMillicores` reaches > u128::MAX/2 and fails closed.
+    let mut big_cpu = CpuMillicores::parse("9999999999999999999999999999999").unwrap();
+    let mut saw_cpu_overflow = false;
+    for _ in 0..32 {
+        match big_cpu.checked_add(big_cpu) {
+            Some(doubled) => {
+                assert_eq!(doubled.as_millicores(), big_cpu.as_millicores() * 2);
+                big_cpu = doubled;
+            }
+            None => {
+                assert!(big_cpu.as_millicores() > u128::MAX / 2);
+                saw_cpu_overflow = true;
+                break;
             }
         }
     }
+    assert!(
+        saw_cpu_overflow,
+        "CpuMillicores::checked_add must detect u128 overflow"
+    );
+
+    // Repeated doubling of a large valid `ExactBytes` reaches > u128::MAX/2 and fails closed.
+    let mut big_bytes = ExactBytes::parse("10000000000000000000000000Ti").unwrap();
+    let mut saw_bytes_overflow = false;
+    for _ in 0..16 {
+        match big_bytes.checked_add(big_bytes) {
+            Some(doubled) => {
+                assert_eq!(doubled.whole_bytes(), big_bytes.whole_bytes() * 2);
+                big_bytes = doubled;
+            }
+            None => {
+                assert!(big_bytes.whole_bytes() > u128::MAX / 2);
+                saw_bytes_overflow = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_bytes_overflow,
+        "ExactBytes::checked_add must detect u128 overflow"
+    );
 }
 
 #[test]
