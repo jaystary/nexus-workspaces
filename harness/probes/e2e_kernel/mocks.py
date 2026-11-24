@@ -63,6 +63,7 @@ class RecordedCommitStatus:
     context: str
     state: str
     description: str
+    id: int = 0
 
 
 class MockForgejoServer:
@@ -88,10 +89,17 @@ class MockForgejoServer:
         self._subtrees: dict[str, tuple[str, dict[str, str]]] = {}
         self._prs: dict[int, MockPullRequest] = {}
         self._statuses: list[RecordedCommitStatus] = []
+        self._next_status_id: int = 1
+        self._extra_status_ids: dict[tuple[str, str], int] = {}
         self._requests: list[tuple[str, str]] = []
         self._httpd: http.server.ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self.port: int = 0
+
+    def _alloc_status_id_locked(self) -> int:
+        sid = self._next_status_id
+        self._next_status_id += 1
+        return sid
 
     def register_commit_tree(self, commit_sha: str, files: Mapping[str, str]) -> None:
         """Registers a commit snapshot mapping relative paths (`installation.yaml`, `streams/*.yaml`) to UTF-8 text."""
@@ -109,6 +117,10 @@ class MockForgejoServer:
     def register_pr(self, pr: MockPullRequest) -> None:
         with self._lock:
             self._prs[pr.number] = pr
+            for st in pr.extra_statuses:
+                key = (pr.head_sha, st["context"])
+                if key not in self._extra_status_ids:
+                    self._extra_status_ids[key] = self._alloc_status_id_locked()
 
     def recorded_statuses(self, sha: str | None = None) -> list[RecordedCommitStatus]:
         with self._lock:
@@ -291,20 +303,36 @@ class MockForgejoServer:
 
         if method == "GET" and sub.startswith("/commits/") and sub.endswith("/status"):
             commit_sha = sub[len("/commits/") : -len("/status")]
-            by_context: dict[str, str] = {}
+            by_context: dict[str, tuple[int, str]] = {}
             with self._lock:
                 for pr in self._prs.values():
                     if pr.head_sha == commit_sha:
                         for st in pr.extra_statuses:
-                            by_context[st["context"]] = st["status"]
+                            ctx = st["context"]
+                            sid = self._extra_status_ids.setdefault(
+                                (commit_sha, ctx), self._alloc_status_id_locked()
+                            )
+                            by_context[ctx] = (sid, st["status"])
                 for rec in self._statuses:
                     if rec.sha == commit_sha:
-                        by_context[rec.context] = rec.state
-            statuses = [{"context": ctx, "status": st} for ctx, st in sorted(by_context.items())]
+                        by_context[rec.context] = (rec.id, rec.state)
+            ordered = sorted(by_context.items(), key=lambda kv: (kv[1][0], kv[0]))
+            statuses = [{"id": sid, "context": ctx, "status": st} for ctx, (sid, st) in ordered]
             page = forgejo_page(statuses, qs, max_items=self.max_page_size)
+            all_states = {st for _, (_, st) in ordered}
+            if not page:
+                combined_state = ""
+            elif "error" in all_states:
+                combined_state = "error"
+            elif "failure" in all_states:
+                combined_state = "failure"
+            elif "pending" in all_states:
+                combined_state = "pending"
+            else:
+                combined_state = "success"
             # Forgejo 17 pages the combined status too: `total_count` counts this page only, the
             # total is in `X-Total-Count`, and an empty page has no total and `statuses: null`.
-            combined = {"state": "success" if page else "", "total_count": len(page), "statuses": page or None}
+            combined = {"state": combined_state, "total_count": len(page), "statuses": page or None}
             headers = {"X-Total-Count": str(len(statuses))} if page else {}
             return 200, "application/json", json.dumps(combined).encode("utf-8"), headers
 
@@ -314,16 +342,17 @@ class MockForgejoServer:
                 doc = json.loads(body.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError):
                 return 400, "application/json", b"{}", {}
-            rec = RecordedCommitStatus(
-                sha=commit_sha,
-                context=str(doc.get("context", "")),
-                state=str(doc.get("state", "")),
-                description=str(doc.get("description", "")),
-            )
             with self._lock:
+                sid = self._alloc_status_id_locked()
+                rec = RecordedCommitStatus(
+                    sha=commit_sha,
+                    context=str(doc.get("context", "")),
+                    state=str(doc.get("state", "")),
+                    description=str(doc.get("description", "")),
+                    id=sid,
+                )
                 self._statuses.append(rec)
-                idx = len(self._statuses)
-            return 201, "application/json", json.dumps({"id": idx, "status": rec.state}).encode("utf-8"), {}
+            return 201, "application/json", json.dumps({"id": sid, "status": rec.state}).encode("utf-8"), {}
 
         return 404, "application/json", json.dumps({"error": f"unhandled {method} {sub}"}).encode("utf-8"), {}
 

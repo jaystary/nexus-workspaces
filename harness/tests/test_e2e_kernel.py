@@ -22,6 +22,7 @@ import yaml
 from harness.probes.e2e_kernel.__main__ import main as e2e_cli_main
 from harness.probes.e2e_kernel.kernel_client import (
     CAPABILITY_NAME,
+    NO_READS_SUBJECT,
     OPERATOR_SUBJECT,
     build_native_kernel_node_input,
     capability_version_digest,
@@ -209,6 +210,15 @@ class TestE2eKernelOffline(unittest.TestCase):
             assert bad_report.kernel_pin is not None
             self.assertTrue(any("kernel_worker_sha256 mismatch" in e for e in bad_report.kernel_pin.errors))
 
+            # Malformed multi-arch platform digest in kernel-pin.json fails closed.
+            bad_plat_doc = json.loads(custom_pin.read_text(encoding="utf-8"))
+            bad_plat_doc["binaries"]["image_platform_digests"]["linux/arm64"] = "sha256:not-hex"
+            bad_plat_pin = tmp / "bad-plat-pin.json"
+            bad_plat_pin.write_text(json.dumps(bad_plat_doc), encoding="utf-8")
+            bad_plat_m = measure_and_verify_kernel_pin(pin_path=bad_plat_pin)
+            self.assertFalse(bad_plat_m.verified)
+            self.assertTrue(any("image_platform_digests" in e for e in bad_plat_m.errors))
+
     def test_synthetic_declarations_satisfy_draft_2020_12_schemas(self) -> None:
         inst_schema = json.loads((REPO_ROOT / "schemas" / "installation.schema.json").read_text(encoding="utf-8"))
         stream_schema = json.loads((REPO_ROOT / "schemas" / "stream.schema.json").read_text(encoding="utf-8"))
@@ -267,6 +277,7 @@ class TestE2eKernelOffline(unittest.TestCase):
         node_input, key_list = build_native_kernel_node_input(
             factory="kestrel",
             trust_domain="kestrel.example.org",
+            kernel_svid="spiffe://kestrel.example.org/kernel/node",
             controller_svid="spiffe://kestrel.example.org/controller/workspace",
             gateway_svid="spiffe://kestrel.example.org/core/gateway",
             stream_svid_pattern="spiffe://kestrel.example.org/stream/{stream}",
@@ -282,7 +293,9 @@ class TestE2eKernelOffline(unittest.TestCase):
             key_service_endpoint="127.0.0.1:19000",
             node_public_hex="ab" * 32,
         )
-        # Verify #137 workloads, #138 usage_kinds, #139 chains.stream, #140 forge.repositories, and Phase 5 capability.
+        # Verify #137 workloads, #138 usage_kinds, #139 chains.stream, #140 forge.repositories,
+        # #170 top-level spiffe_id, #173 N55d read-right least privilege, and Phase 5 capability.
+        self.assertEqual(node_input["spiffe_id"], "spiffe://kestrel.example.org/kernel/node")
         self.assertEqual(node_input["workloads"]["trust_domain"], "kestrel.example.org")
         self.assertEqual(node_input["forge"]["repositories"], ["Kestrel-Org/Declarations"])
         self.assertEqual(node_input["chains"]["stream"], "stream/{factory}/{stream}")
@@ -295,10 +308,18 @@ class TestE2eKernelOffline(unittest.TestCase):
         self.assertTrue(
             {"gate", "usage-append", "budgets", "stream-open", "stream-quiesce", "stream-resume", "authorize", "holds", "unused", "checkpoint"}.issubset(call_names)
         )
-        # Point 8: least-privilege controller SPIFFE subject holds ONLY the 5 controller calls (NO `budgets`).
+        # Point 8 + N55d: least-privilege controller SPIFFE subject holds ONLY the 5 controller calls
+        # (NO `budgets`, and ZERO read rows `project`/`fold`/`records`/`mode`).
         ctrl_id = "spiffe://kestrel.example.org/controller/workspace"
         ctrl_calls = {c["call"] for c in node_input["calls"] if c["subject"] == ctrl_id}
         self.assertEqual(ctrl_calls, {"gate", "usage-append", "stream-open", "stream-quiesce", "stream-resume"})
+        self.assertTrue({"project", "fold", "records", "mode"}.isdisjoint(ctrl_calls))
+        # Stream-bound workload pattern holds ONLY Stream-scoped reads (`project`, `fold`, `records`), NEVER `mode` or `gate`.
+        stream_pattern = "spiffe://kestrel.example.org/stream/{stream}"
+        stream_calls = {c["call"] for c in node_input["calls"] if c["subject"] == stream_pattern}
+        self.assertEqual(stream_calls, {"project", "fold", "records"})
+        # Negative-control subject holds zero call rows.
+        self.assertEqual([c for c in node_input["calls"] if c["subject"] == NO_READS_SUBJECT], [])
         op_calls = {c["call"] for c in node_input["calls"] if c["subject"] == OPERATOR_SUBJECT}
         self.assertIn("budgets", op_calls)
         self.assertIn("checkpoint", op_calls)
@@ -376,13 +397,36 @@ class TestE2eKernelOffline(unittest.TestCase):
 
             body = json.dumps({"context": "workspace/check", "state": "success", "description": "ok"}).encode()
             conn.request("POST", "/api/v1/repos/Kestrel-Org/Declarations/statuses/" + ("2" * 40), body=body, headers={"Content-Length": str(len(body))})
-            self.assertEqual(conn.getresponse().status, 201)
+            r_post = conn.getresponse()
+            self.assertEqual(r_post.status, 201)
+            posted_check_id = json.loads(r_post.read())["id"]
 
             conn.request("GET", "/api/v1/repos/Kestrel-Org/Declarations/commits/" + ("2" * 40) + "/status?limit=50")
             r_st = conn.getresponse()
             self.assertEqual(r_st.status, 200)
-            ctxs = {s["context"]: s["status"] for s in json.loads(r_st.read())["statuses"]}
+            st_doc = json.loads(r_st.read())
+            self.assertEqual(st_doc["state"], "success")
+            ctxs = {s["context"]: s["status"] for s in st_doc["statuses"]}
+            ids_before = {s["context"]: s["id"] for s in st_doc["statuses"]}
             self.assertEqual(ctxs, {"ci": "success", "workspace/check": "success"})
+            self.assertEqual(ids_before["workspace/check"], posted_check_id)
+
+            # Adding an alphabetically earlier failing status keeps existing IDs stable and updates combined state.
+            fail_body = json.dumps({"context": "aa-lint", "state": "failure", "description": "lint failed"}).encode()
+            conn.request("POST", "/api/v1/repos/Kestrel-Org/Declarations/statuses/" + ("2" * 40), body=fail_body, headers={"Content-Length": str(len(fail_body))})
+            r_post_fail = conn.getresponse()
+            self.assertEqual(r_post_fail.status, 201)
+            posted_fail_id = json.loads(r_post_fail.read())["id"]
+
+            conn.request("GET", "/api/v1/repos/Kestrel-Org/Declarations/commits/" + ("2" * 40) + "/status?limit=50")
+            r_st2 = conn.getresponse()
+            self.assertEqual(r_st2.status, 200)
+            st_doc2 = json.loads(r_st2.read())
+            self.assertEqual(st_doc2["state"], "failure")
+            ids_after = {s["context"]: s["id"] for s in st_doc2["statuses"]}
+            self.assertEqual(ids_after["ci"], ids_before["ci"])
+            self.assertEqual(ids_after["workspace/check"], posted_check_id)
+            self.assertEqual(ids_after["aa-lint"], posted_fail_id)
             conn.close()
 
             self.assertTrue(prom.base_url.endswith("/api/v1/query"))
@@ -494,6 +538,9 @@ class TestE2eKernelOffline(unittest.TestCase):
             self.assertEqual([f["filename"] for f in files], [f"streams/s{i}.yaml" for i in range(3)])
             statuses, pages = read_all(f"/commits/{head}/status", pick=lambda doc: doc["statuses"])
             self.assertEqual(([s["context"] for s in statuses], pages), (["ci-0", "ci-1", "ci-2"], 2))
+            status_ids = [s.get("id") for s in statuses]
+            self.assertTrue(all(isinstance(i, int) and i >= 1 for i in status_ids), f"status ids invalid: {status_ids}")
+            self.assertEqual(len(set(status_ids)), len(status_ids), "paged status ids must be unique for c81cb026")
 
             # A page shorter than `limit` is not the end; the total says more follows.
             total, first = get("/pulls/7/reviews?page=1&limit=50")

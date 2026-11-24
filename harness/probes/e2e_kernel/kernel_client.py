@@ -1,5 +1,5 @@
 # Feature: WS10a, WS8a, WS8b, WS8c
-"""Native pinned nexus_v2 (0a816560) kernel-node + key-stand-in launcher and TLS 1.3 SPIFFE mTLS client."""
+"""Native pinned nexus_v2 (c81cb026) kernel-node + key-stand-in launcher and TLS 1.3 SPIFFE mTLS client."""
 
 from __future__ import annotations
 
@@ -29,6 +29,7 @@ CAPABILITY_RUN_SUBJECT = "run.kestrel.approve"
 STARTER_SUBJECT = "e2e-starter"
 REVIEWER_SUBJECT = "e2e-reviewer"
 OPERATOR_SUBJECT = "e2e-operator"
+NO_READS_SUBJECT = "e2e-no-reads"
 CONSENT_ROLE = "reviewer"
 TOOL_PROBE_ACTION = "tool-probe"
 ACT_ACTION = "CommitRecord"
@@ -90,6 +91,7 @@ def build_native_kernel_node_input(
     *,
     factory: str,
     trust_domain: str,
+    kernel_svid: str,
     controller_svid: str,
     gateway_svid: str,
     stream_svid_pattern: str,
@@ -105,7 +107,7 @@ def build_native_kernel_node_input(
     key_service_endpoint: str,
     node_public_hex: str,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Builds 100% native pinned `nexus_v2` (`0a816560`) `node-input.json` and `CellKeyList` (zero bridge shim)."""
+    """Builds 100% native pinned `nexus_v2` (`c81cb026`) `node-input.json` and `CellKeyList` (zero bridge shim)."""
     gate_rules = {
         "classes": {
             "docs/readme.md": 0,
@@ -228,10 +230,12 @@ def build_native_kernel_node_input(
             "tasks": ["betrieb/{stream}"],
         },
         {"call": "checkpoint", "capability": "", "object_type": "", "subject": OPERATOR_SUBJECT},
-        # Stream-bound SPIFFE pattern (`#137`): allowed ONLY Stream-scoped reads, NEVER `gate`.
+        # Stream-bound SPIFFE pattern (`#137`, `N55d`): allowed ONLY Stream-scoped reads
+        # (`project`, `fold`, `records`, matching `streams.reads` in the kernel chart), NEVER `gate` or `mode`.
         {"call": "project", "capability": CAPABILITY_NAME, "object_type": "", "subject": stream_svid_pattern},
+        {"call": "fold", "capability": CAPABILITY_NAME, "object_type": "", "subject": stream_svid_pattern},
         {"call": "records", "capability": CAPABILITY_NAME, "object_type": "", "subject": stream_svid_pattern},
-        # Phase 5 capability run & gateway rights (plus explicit read rights forward-compat with kernel #173).
+        # Phase 5 capability run & gateway rights (including explicit read rights required by kernel #173 / N55d).
         {"call": "authorize", "capability": CAPABILITY_NAME, "object_type": "", "subject": gateway_svid},
         {"call": "holds", "capability": "", "object_type": factory, "subject": REVIEWER_SUBJECT},
         {"call": "holds", "capability": "", "object_type": factory, "subject": STARTER_SUBJECT},
@@ -354,6 +358,7 @@ def build_native_kernel_node_input(
             "certificate": kernel_cert_path,
             "key": kernel_key_path,
         },
+        "spiffe_id": kernel_svid,
         "gate": {
             "digest": canonical_sha256_ref(gate_rules),
             "rules": gate_rules,
@@ -434,7 +439,7 @@ class KernelHttpResponse:
 
 
 class NativeKernelStack:
-    """Manages real compiled `nexus_v2@1f31601` `key-stand-in` + `kernel-node` over SPIFFE mTLS."""
+    """Manages real compiled `nexus_v2@c81cb026` `key-stand-in` + `kernel-node` over SPIFFE mTLS."""
 
     def __init__(
         self,
@@ -501,6 +506,7 @@ class NativeKernelStack:
             node_input, keys_list = build_native_kernel_node_input(
                 factory=self.factory,
                 trust_domain=self.pki.trust_domain,
+                kernel_svid=self.pki.kernel_svid_id,
                 controller_svid=self.pki.controller_svid_id,
                 gateway_svid=self.pki.gateway_svid_id,
                 stream_svid_pattern=stream_pattern,

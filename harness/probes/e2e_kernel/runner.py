@@ -28,6 +28,7 @@ from harness.probes.early.probes import (
 from harness.probes.e2e_kernel.kernel_client import (
     CAPABILITY_NAME,
     CONSENT_ROLE,
+    NO_READS_SUBJECT,
     NativeKernelStack,
     OPERATOR_SUBJECT,
     REVIEWER_SUBJECT,
@@ -94,7 +95,7 @@ KERNEL_PHASES: tuple[tuple[str, str], ...] = (
     ("Phase-2", "Live WS3a CEL ValidatingAdmissionPolicies (A1-A8 + delivery guard + A5 Task-label refusal)"),
     ("Phase-3", "Live workspace-controller serve over real SPIFFE X.509-SVID mTLS (probes, WS5) + WS6/WS7 Rust vCluster tests"),
     ("Phase-4", "WS8a webhook -> WS4b -> real POST /v1/gate (#140 Forgejo, Ed25519, D21 Class 2 vs Class 3, verletzt, C2SP checkpoint, sibling isolation)"),
-    ("Phase-5", "Real capability run + cross-Stream SVID controls (begin, project own/cross-Stream, authorize, holds 4-eyes, answer, unused)"),
+    ("Phase-5", "Real capability run + N55d read-denied controls (begin, project/fold/records/mode allow & 403 read-denied, authorize, holds 4-eyes, answer, unused)"),
     ("Phase-6", "Synced pod + live WS8b K4 stream-open/quiesce/resume + sleep/cleanup/wake (U2)"),
     ("Phase-7", "Live WS8c metering -> real POST /v1/usage-append + operator POST /v1/budgets + controller-restart backfill replay + signerless replay + outage fail-closed"),
     ("Phase-8", "Zero-leak kernel-integrated teardown diff"),
@@ -610,6 +611,7 @@ class DualPlaneE2eRunner:
                 ni, _ = build_native_kernel_node_input(
                     factory=cfg.factory_name,
                     trust_domain=cfg.trust_domain,
+                    kernel_svid=f"spiffe://{cfg.trust_domain}/kernel/node",
                     controller_svid=ctrl_id,
                     gateway_svid=f"spiffe://{cfg.trust_domain}/core/gateway",
                     stream_svid_pattern=f"spiffe://{cfg.trust_domain}/stream/{{stream}}",
@@ -626,13 +628,20 @@ class DualPlaneE2eRunner:
                     node_public_hex="ab" * 32,
                 )
                 ctrl_calls = {c["call"] for c in ni["calls"] if c["subject"] == ctrl_id}
+                stream_pattern = f"spiffe://{cfg.trust_domain}/stream/{{stream}}"
+                stream_calls = {c["call"] for c in ni["calls"] if c["subject"] == stream_pattern}
                 rule_names = {r["name"] for r in ni["gate"]["rules"]["rules"]}
                 node_input_ok = (
-                    ctrl_calls == {"gate", "usage-append", "stream-open", "stream-quiesce", "stream-resume"}
+                    ni.get("spiffe_id") == f"spiffe://{cfg.trust_domain}/kernel/node"
+                    and ctrl_calls == {"gate", "usage-append", "stream-open", "stream-quiesce", "stream-resume"}
+                    and {"project", "fold", "records", "mode"}.isdisjoint(ctrl_calls)
+                    and stream_calls == {"project", "fold", "records"}
                     and "workspace-class3-two-approvals" in rule_names
                     and "budgets" not in ctrl_calls
                 )
-                node_input_detail = f"ctrl_calls={sorted(ctrl_calls)} rules={sorted(rule_names)}"
+                node_input_detail = (
+                    f"ctrl_calls={sorted(ctrl_calls)} stream_calls={sorted(stream_calls)} rules={sorted(rule_names)}"
+                )
             except Exception as exc:  # noqa: BLE001
                 node_input_detail = f"node_input error: {exc}"
 
@@ -1632,7 +1641,7 @@ class DualPlaneE2eRunner:
                 )
 
                 # Stream-bound SVID (`spiffe://<td>/stream/<kn_stream>`) calling /v1/gate (unheld) -> 403 gate-denied (#137).
-                # Positive + negative cross-Stream `stream-denied` controls run on REAL runs in Phase 5!
+                # Positive + negative cross-Stream and N55d `read-denied` controls run on REAL runs in Phase 5!
                 stream_gate_resp = kernel.request(
                     "POST",
                     "/v1/gate",
@@ -2305,16 +2314,46 @@ class DualPlaneE2eRunner:
                 )
                 run_chain = str((begin_resp.body_json or {}).get("chain", ""))
 
-                # Point 1: Real-run cross-Stream X.509-SVID positive & negative controls (#137 N51a):
-                #   1) Positive control: project `run_chain` (in `kn_stream`) with `kn_stream`'s OWN cert -> 200 OK!
-                #   2) Negative control A: begin a REAL run in `sb_stream` and project THAT run with `kn_stream`'s cert -> 403 stream-denied!
-                #   3) Negative control B: project `run_chain` (in `kn_stream`) with `unauth` cert (`spiffe://<td>/stream/other`) -> 403 stream-denied!
+                # Point 1 + N55d (`#173`): Real-run read-right positive & negative controls (`403 read-denied`):
+                #   1) Positive controls: `kn_stream` workload SVID reads `project`/`fold`/`records` on its OWN run -> 200 OK;
+                #      human reviewer with explicit read rows reads `project` and `mode` -> 200 OK.
+                #   2) Cross-Stream negative controls (`N55d`): `kn_stream` SVID on sibling's REAL run, `unauth` SVID on
+                #      primary REAL run, and `kn_stream` SVID on a nonexistent chain -> all 403 `read-denied`!
+                #   3) Least-privilege negative controls (`N55d`): controller SPIFFE SVID (ZERO read rows!) AND an
+                #      authenticated edge-token caller with ZERO read rows (`NO_READS_SUBJECT`) calling `project`,
+                #      `fold`, `records` (on BOTH real `run_chain` and a nonexistent chain) and `mode` -> all 403 `read-denied`!
                 own_project_resp = kernel.request(
                     "POST",
                     "/v1/project",
                     body={"chain": run_chain},
                     client_cert=pki.stream_cert_path,
                     client_key=pki.stream_key_path,
+                )
+                own_fold_resp = kernel.request(
+                    "POST",
+                    "/v1/fold",
+                    body={"chain": run_chain},
+                    client_cert=pki.stream_cert_path,
+                    client_key=pki.stream_key_path,
+                )
+                own_records_resp = kernel.request(
+                    "POST",
+                    "/v1/records",
+                    body={"chain": run_chain},
+                    client_cert=pki.stream_cert_path,
+                    client_key=pki.stream_key_path,
+                )
+                reviewer_project_resp = kernel.request(
+                    "POST",
+                    "/v1/project",
+                    body={"chain": run_chain},
+                    bearer_token=reviewer_jwt,
+                )
+                reviewer_mode_resp = kernel.request(
+                    "POST",
+                    "/v1/mode",
+                    body={"factory": cfg.factory_name},
+                    bearer_token=reviewer_jwt,
                 )
                 sibling_begin_resp = kernel.request(
                     "POST",
@@ -2329,19 +2368,77 @@ class DualPlaneE2eRunner:
                     bearer_token=starter_jwt,
                 )
                 sibling_run_chain = str((sibling_begin_resp.body_json or {}).get("chain", ""))
-                cross_sibling_resp = kernel.request(
-                    "POST",
-                    "/v1/project",
-                    body={"chain": sibling_run_chain},
+                nonexistent_chain = f"ausfuehrung/{cfg.factory_name}/{kn_stream}/{CAPABILITY_NAME}/nonexistent-read-probe"
+
+                def _check_reads_denied(
+                    probe_calls: Sequence[tuple[str, dict[str, Any], str]],
+                    *,
+                    client_cert: Path | None = None,
+                    client_key: Path | None = None,
+                    bearer_token: str | None = None,
+                ) -> tuple[bool, str]:
+                    failures: list[str] = []
+                    for route, payload, tag in probe_calls:
+                        r = kernel.request(
+                            "POST",
+                            route,
+                            body=payload,
+                            client_cert=client_cert,
+                            client_key=client_key,
+                            bearer_token=bearer_token,
+                        )
+                        refused = (r.body_json or {}).get("refused")
+                        if r.status != 403 or refused != "read-denied":
+                            failures.append(f"{tag}=>{r.status}:{refused or r.body_text[:60]}")
+                    if failures:
+                        return False, "unexpected: " + ", ".join(failures)
+                    return True, f"all {len(probe_calls)}/{len(probe_calls)} read probes returned 403 read-denied"
+
+                all_read_probes: tuple[tuple[str, dict[str, Any], str], ...] = (
+                    ("/v1/project", {"chain": run_chain}, "project:real"),
+                    ("/v1/project", {"chain": nonexistent_chain}, "project:missing"),
+                    ("/v1/fold", {"chain": run_chain}, "fold:real"),
+                    ("/v1/fold", {"chain": nonexistent_chain}, "fold:missing"),
+                    ("/v1/records", {"chain": run_chain}, "records:real"),
+                    ("/v1/records", {"chain": nonexistent_chain}, "records:missing"),
+                    ("/v1/mode", {"factory": cfg.factory_name}, "mode:factory"),
+                )
+                sibling_read_probes: tuple[tuple[str, dict[str, Any], str], ...] = (
+                    ("/v1/project", {"chain": sibling_run_chain}, "project:sibling"),
+                    ("/v1/fold", {"chain": sibling_run_chain}, "fold:sibling"),
+                    ("/v1/records", {"chain": sibling_run_chain}, "records:sibling"),
+                )
+                stream_missing_and_mode_probes: tuple[tuple[str, dict[str, Any], str], ...] = (
+                    ("/v1/project", {"chain": nonexistent_chain}, "project:missing"),
+                    ("/v1/fold", {"chain": nonexistent_chain}, "fold:missing"),
+                    ("/v1/records", {"chain": nonexistent_chain}, "records:missing"),
+                    ("/v1/mode", {"factory": cfg.factory_name}, "mode:factory"),
+                )
+
+                cross_sibling_ok, cross_sibling_detail = _check_reads_denied(
+                    sibling_read_probes,
                     client_cert=pki.stream_cert_path,
                     client_key=pki.stream_key_path,
                 )
-                unauth_cross_resp = kernel.request(
-                    "POST",
-                    "/v1/project",
-                    body={"chain": run_chain},
+                stream_missing_mode_ok, stream_missing_mode_detail = _check_reads_denied(
+                    stream_missing_and_mode_probes,
+                    client_cert=pki.stream_cert_path,
+                    client_key=pki.stream_key_path,
+                )
+                unauth_stream_ok, unauth_stream_detail = _check_reads_denied(
+                    all_read_probes,
                     client_cert=pki.unauth_cert_path,
                     client_key=pki.unauth_key_path,
+                )
+                ctrl_reads_denied_ok, ctrl_reads_denied_detail = _check_reads_denied(
+                    all_read_probes,
+                    client_cert=pki.controller_cert_path,
+                    client_key=pki.controller_key_path,
+                )
+                no_reads_jwt = pki.sign_oidc_jwt(sub=NO_READS_SUBJECT, roles=[], human=True)
+                unauth_reads_denied_ok, unauth_reads_denied_detail = _check_reads_denied(
+                    all_read_probes,
+                    bearer_token=no_reads_jwt,
                 )
                 if sibling_run_chain:
                     kernel.request(
@@ -2469,23 +2566,36 @@ class DualPlaneE2eRunner:
                 p5_checks = (
                     CheckRecord("capability_begin_200", begin_resp.status == 200 and bool(run_chain), f"status={begin_resp.status} chain={run_chain}"),
                     CheckRecord(
-                        "k2_stream_svid_own_run_project_200_positive_control",
-                        own_project_resp.status == 200,
-                        f"status={own_project_resp.status} chain={run_chain}",
+                        "k2_stream_svid_own_run_reads_200_positive_control",
+                        own_project_resp.status == 200
+                        and own_fold_resp.status == 200
+                        and own_records_resp.status == 200
+                        and reviewer_project_resp.status == 200
+                        and reviewer_mode_resp.status == 200,
+                        f"project={own_project_resp.status} fold={own_fold_resp.status} records={own_records_resp.status} reviewer_project={reviewer_project_resp.status} reviewer_mode={reviewer_mode_resp.status} chain={run_chain}",
                     ),
                     CheckRecord(
-                        "k2_stream_svid_sibling_real_run_403_stream_denied",
+                        "k2_stream_svid_sibling_real_run_403_read_denied",
                         sibling_begin_resp.status == 200
                         and bool(sibling_run_chain)
-                        and cross_sibling_resp.status == 403
-                        and (cross_sibling_resp.body_json or {}).get("refused") == "stream-denied",
-                        f"sibling_begin={sibling_begin_resp.status} cross_status={cross_sibling_resp.status} body={cross_sibling_resp.body_text[:120]}",
+                        and cross_sibling_ok
+                        and stream_missing_mode_ok,
+                        f"sibling_begin={sibling_begin_resp.status} sibling=({cross_sibling_detail}) missing_and_mode=({stream_missing_mode_detail})",
                     ),
                     CheckRecord(
-                        "k2_unauth_stream_svid_primary_real_run_403_stream_denied",
-                        unauth_cross_resp.status == 403
-                        and (unauth_cross_resp.body_json or {}).get("refused") == "stream-denied",
-                        f"status={unauth_cross_resp.status} body={unauth_cross_resp.body_text[:120]}",
+                        "k2_unauth_stream_svid_primary_real_run_403_read_denied",
+                        unauth_stream_ok,
+                        unauth_stream_detail,
+                    ),
+                    CheckRecord(
+                        "n55d_controller_zero_read_rows_403_read_denied",
+                        ctrl_reads_denied_ok,
+                        ctrl_reads_denied_detail,
+                    ),
+                    CheckRecord(
+                        "n55d_unauth_caller_all_reads_403_read_denied",
+                        unauth_reads_denied_ok,
+                        unauth_reads_denied_detail,
                     ),
                     CheckRecord("capability_consent_hold_listed", open_hold is not None, f"hold={(open_hold or {}).get('hold')}"),
                     CheckRecord(

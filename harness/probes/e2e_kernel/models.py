@@ -15,14 +15,15 @@ from typing import Any, Mapping, Sequence
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_KERNEL_PIN_PATH = REPO_ROOT / "fixtures" / "kernel-contract" / "kernel-pin.json"
 DEFAULT_KERNEL_HANDOVER_ROOT = Path("/opt/nexus-kernel")
-PINNED_KERNEL_COMMIT = "0a81656037f005cb639a81e5033a788672606e8c"
-PINNED_KERNEL_SHORT = "0a816560"
+PINNED_KERNEL_COMMIT = "c81cb026a00dab04b4cbd6f6e680b2eb20671a3b"
+PINNED_KERNEL_SHORT = "c81cb026"
 PINNED_VCLUSTER_VERSION = "0.37.7"
 
 VALID_MODES: frozenset[str] = frozenset({"dual", "standalone", "kernel"})
 E2E_NAMESPACE_PREFIX_RE = re.compile(r"^e2e-[a-z0-9]([-a-z0-9]{0,57}[a-z0-9])?$")
 DNS_LABEL_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+SHA256_REF_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 
 def sha256_file(path: Path) -> str:
@@ -54,6 +55,16 @@ def load_kernel_pin(pin_path: Path | None = None) -> dict[str, Any]:
     ):
         if not isinstance(val, str) or not HEX64_RE.fullmatch(val):
             raise ValueError(f"kernel pin {label} must be 64 lowercase hex chars, got {val!r}")
+    img_digest = bins.get("image_manifest_digest")
+    if not isinstance(img_digest, str) or not SHA256_REF_RE.fullmatch(img_digest):
+        raise ValueError(f"kernel pin binaries.image_manifest_digest must match sha256:<64-hex>, got {img_digest!r}")
+    plat_digests = bins.get("image_platform_digests")
+    if not isinstance(plat_digests, dict):
+        raise ValueError("kernel pin binaries.image_platform_digests must be a JSON object")
+    for plat in ("linux/amd64", "linux/arm64"):
+        p_val = plat_digests.get(plat)
+        if not isinstance(p_val, str) or not SHA256_REF_RE.fullmatch(p_val):
+            raise ValueError(f"kernel pin binaries.image_platform_digests[{plat!r}] invalid: {p_val!r}")
     return doc
 
 
