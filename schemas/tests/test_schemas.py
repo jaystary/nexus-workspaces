@@ -346,7 +346,7 @@ def extract_vocabulary(fixture_dir: Path) -> set[str]:
 # Every invalid counter-example fixture is mapped to:
 #   relative_path_under_fixtures_invalid -> (schema_rel, expected_keywords_set, expected_instance_path)
 INVALID_FIXTURE_EXPECTATIONS: dict[str, tuple[str, set[str], tuple[Any, ...]]] = {
-    # installation (33)
+    # installation (34)
     "installation/extra-top-level-property.yaml": (
         "installation.schema.json",
         {"additionalProperties"},
@@ -396,6 +396,11 @@ INVALID_FIXTURE_EXPECTATIONS: dict[str, tuple[str, set[str], tuple[Any, ...]]] =
         "installation.schema.json",
         {"pattern"},
         ("installation", "identity", "groupScheme"),
+    ),
+    "installation/identity-workload-subject-kube-system.yaml": (
+        "installation.schema.json",
+        {"not"},
+        ("installation", "identity", "workloadSubject"),
     ),
     "installation/host-cidrs-mode-empty-cidrs.yaml": (
         "installation.schema.json",

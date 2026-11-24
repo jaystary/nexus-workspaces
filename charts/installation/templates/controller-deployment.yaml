@@ -288,6 +288,10 @@ spec:
               value: {{ $entryDomain | quote }}
             - name: WORKSPACE_CONTROLLER_IDENTITY_CLIENT_ID
               value: {{ $identityClientId | quote }}
+            {{- with $inst.identity.workloadSubject }}
+            - name: WORKSPACE_CONTROLLER_IDENTITY_WORKLOAD_SUBJECT
+              value: {{ . | quote }}
+            {{- end }}
             - name: WORKSPACE_CONTROLLER_OIDC_TOKEN_ENDPOINT
               value: {{ $oidcTokenEndpoint | quote }}
             - name: WORKSPACE_CONTROLLER_SA_TOKEN_FILE

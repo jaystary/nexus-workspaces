@@ -444,6 +444,19 @@ pub fn is_status_context(raw: &str) -> bool {
     is_end(bytes[0]) && is_end(bytes[bytes.len() - 1]) && bytes.iter().all(|b| is_mid(*b))
 }
 
+/// Validates `identity.workloadSubject`: `system:serviceaccount:<namespace>:<name>` with a DNS
+/// label namespace other than `kube-system` and a DNS subdomain name (`SPEC.md` §5.7).
+#[must_use]
+pub fn is_workload_subject(raw: &str) -> bool {
+    let Some((namespace, name)) = raw
+        .strip_prefix("system:serviceaccount:")
+        .and_then(|rest| rest.split_once(':'))
+    else {
+        return false;
+    };
+    namespace != "kube-system" && is_dns_label(namespace) && is_dns_subdomain(name)
+}
+
 /// Validates `identity.groupClaim` (`^[A-Za-z0-9_.:-]+$`, 1..=128).
 #[must_use]
 pub fn is_group_claim(raw: &str) -> bool {
@@ -1149,6 +1162,27 @@ fn is_git_revision_segment(seg: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workload_subject_is_one_service_account_outside_kube_system() {
+        assert!(is_workload_subject(
+            "system:serviceaccount:default:workload"
+        ));
+        assert!(is_workload_subject(
+            "system:serviceaccount:lager:lager-api.v2"
+        ));
+        for bad in [
+            "system:serviceaccount:kube-system:coredns",
+            "system:serviceaccount:default",
+            "system:serviceaccount:default:*",
+            "system:serviceaccount:Default:workload",
+            "system:serviceaccount:default:work:load",
+            "system:node:default:workload",
+            "",
+        ] {
+            assert!(!is_workload_subject(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn cpu_millicores_parses_exact_forms_and_rejects_invalid() {

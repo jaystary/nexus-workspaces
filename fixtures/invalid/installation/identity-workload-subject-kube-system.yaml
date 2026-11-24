@@ -1,0 +1,184 @@
+# Invalid counter-example: identity workloadSubject names a kube-system service account
+schema: workspaces/v1
+installation:
+  name: nordwerk-eu
+  factory: nordwerk
+  modelTokensPerDay: 20000000
+  capacity:
+    cpu: "64"
+    memory: 128Gi
+  identity:
+    issuer: https://id.nordwerk.example.org/realms/nordwerk
+    service: id-sys/idp-http
+    port: 8443
+    podSelector:
+      app.kubernetes.io/name: idp-core
+    adminUrl: https://id.nordwerk.example.org/admin/realms/nordwerk
+    tokenProxyPath: /oidc/token
+    groupClaim: groups
+    groupScheme: /{factory}/{stream}/{role}
+    workloadSubject: system:serviceaccount:kube-system:coredns
+  git:
+    declarationRepo: https://git.nordwerk.example.org/nordwerk/declarations.git
+    apiUrl: https://git.nordwerk.example.org/api/v1
+    provider: forgejo
+    statusContext: workspace
+  delivery:
+    namespace: argocd-sys
+    podSelector:
+      app.kubernetes.io/name: argocd-application-controller
+    catalogSources:
+      - https://git.nordwerk.example.org/catalog/charts.git
+      - oci://registry.nordwerk.example.org/catalog
+  controller:
+    namespace: ws-ctrl
+    podSelector:
+      app.kubernetes.io/name: workspace-controller
+    serviceAccount: ws-controller-sa
+    identityClientId: nordwerk-ws-controller
+    webhookSecretName: git-hook-hmac
+  registry:
+    url: https://registry.nordwerk.example.org
+  core:
+    kernel:
+      service: kern-sys/kernel-api
+      port: 8443
+      podSelector:
+        app.kubernetes.io/name: kernel-node
+    gateway:
+      service: edge-gw/model-gateway
+      port: 8080
+      podSelector:
+        app.kubernetes.io/name: edge-gateway
+    telemetry:
+      service: obs-sys/otel-collector
+      port: 4317
+      podSelector:
+        app.kubernetes.io/name: otel-collector
+    kernelAudience: nordwerk-kernel-api
+    trustDomain: trust.nordwerk.example.org
+    kernelSpiffeId: spiffe://trust.nordwerk.example.org/core/kernel
+    controllerSpiffeId: spiffe://trust.nordwerk.example.org/core/workspace-controller
+    spiffeTrustBundleConfigMap: trust-root/spire-bundle
+    metricsQuery: https://metrics.nordwerk.example.org/api/v1/query
+    usageKinds:
+      cpu:
+        name: host_cpu_mcpu_s
+        unit: mcpu-s
+      memory:
+        name: host_mem_mib_s
+        unit: mib-s
+      storage:
+        name: host_vol_gib_h
+        unit: gib-h
+      ownNode:
+        name: host_node_s
+        unit: node-s
+  entry:
+    gateway: edge-entry/stream-api-gw
+    dataPlaneNamespace: edge-entry
+    podSelector:
+      gateway.networking.k8s.io/gateway-name: stream-api-gw
+    domain: streams.nordwerk.example.org
+  host:
+    apiServerEgress: cniEntity
+    cniPolicyKind: CiliumNetworkPolicy
+    dns:
+      namespace: kube-system
+      podSelector:
+        k8s-app: kube-dns
+      port: 53
+  storage:
+    controlPlaneClass: gp3-retain
+    volumeSnapshotClass: ebs-vsc-delete
+  rings:
+    "0":
+      vclusterChart: oci://registry.nordwerk.example.org/charts/vcluster:0.37.7@sha256:1111111111111111111111111111111111111111111111111111111111111111
+      boundaryChart: oci://registry.nordwerk.example.org/charts/boundary:0.1.0@sha256:2222222222222222222222222222222222222222222222222222222222222222
+      kubernetesVersion: 1.35.10
+      images:
+        vcluster: registry.nordwerk.example.org/mirror/loft-sh/vcluster-oss:0.37.7@sha256:3333333333333333333333333333333333333333333333333333333333333333
+        kubernetes: registry.nordwerk.example.org/mirror/loft-sh/kubernetes:1.35.10@sha256:4444444444444444444444444444444444444444444444444444444444444444
+        coredns: registry.nordwerk.example.org/mirror/coredns/coredns:1.12.1@sha256:5555555555555555555555555555555555555555555555555555555555555555
+    "1":
+      vclusterChart: oci://registry.nordwerk.example.org/charts/vcluster:0.37.7@sha256:1111111111111111111111111111111111111111111111111111111111111111
+      boundaryChart: oci://registry.nordwerk.example.org/charts/boundary:0.1.0@sha256:2222222222222222222222222222222222222222222222222222222222222222
+      kubernetesVersion: 1.35.10
+      images:
+        vcluster: registry.nordwerk.example.org/mirror/loft-sh/vcluster-oss:0.37.7@sha256:3333333333333333333333333333333333333333333333333333333333333333
+        kubernetes: registry.nordwerk.example.org/mirror/loft-sh/kubernetes:1.35.10@sha256:4444444444444444444444444444444444444444444444444444444444444444
+        coredns: registry.nordwerk.example.org/mirror/coredns/coredns:1.12.1@sha256:5555555555555555555555555555555555555555555555555555555555555555
+        rewriteHosts: registry.nordwerk.example.org/mirror/library/alpine:3.21.3@sha256:6666666666666666666666666666666666666666666666666666666666666666
+  sizes:
+    small:
+      controlPlane:
+        cpu: 500m
+        memory: 1Gi
+        storage: 5Gi
+        ephemeralStorage: 2Gi
+      workloads:
+        cpu: "2"
+        memory: 4Gi
+        storage: 20Gi
+        ephemeralStorage: 10Gi
+        pods: 30
+        claims: 10
+        objects: 50
+    medium:
+      controlPlane:
+        cpu: "1"
+        memory: 2Gi
+        storage: 5Gi
+        ephemeralStorage: 2Gi
+      workloads:
+        cpu: "8"
+        memory: 16Gi
+        storage: 100Gi
+        ephemeralStorage: 40Gi
+        pods: 100
+        claims: 25
+        objects: 200
+    large:
+      controlPlane:
+        cpu: "1"
+        memory: 2Gi
+        storage: 10Gi
+        ephemeralStorage: 2Gi
+      workloads:
+        cpu: "32"
+        memory: 64Gi
+        storage: 500Gi
+        ephemeralStorage: 160Gi
+        pods: 300
+        claims: 50
+        objects: 600
+  pools:
+    controlPlane:
+      nodeSelector:
+        nw.example.org/pool: control-plane
+    shared:
+      nodeSelector:
+        nw.example.org/pool: shared-workloads
+    own:
+      provisioner: karpenter
+      nodeClass: nw-ec2-default
+      sandboxedNodeClass: nw-ec2-kata
+  runtimes:
+    allowed:
+      - runc
+      - kata
+    sandboxed: kata
+  dataClasses:
+    - public
+    - normal
+    - vertraulich
+    - streng-vertraulich
+  hostedModelClearance: normal
+  declassifications:
+    - stream: versand
+      service: status-feed
+      outputDataClass: normal
+  snapshots:
+    everyHours: 24
+    keep: 7
+  labelPrefix: ws.nordwerk.example.org

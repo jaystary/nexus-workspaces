@@ -16,6 +16,7 @@ installation:
     tokenProxyPath: /oidc/token
     groupClaim: groups
     groupScheme: /{factory}/{stream}/{role}
+    workloadSubject: system:serviceaccount:default:workload
   git:
     declarationRepo: https://git.nordwerk.example.org/nordwerk/declarations.git
     apiUrl: https://git.nordwerk.example.org/api/v1

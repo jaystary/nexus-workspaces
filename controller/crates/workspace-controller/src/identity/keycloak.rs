@@ -70,9 +70,9 @@ pub const ATTR_JWT_CREDENTIAL_ISSUER: &str = "jwt.credential.issuer";
 /// Keycloak client attribute naming the one assertion `sub` the client accepts.
 pub const ATTR_JWT_CREDENTIAL_SUB: &str = "jwt.credential.sub";
 
-/// Subject of the virtual service account whose token a Stream's client accepts: `workload` in
-/// namespace `default` inside the virtual cluster *(Vorschlag)*; Keycloak binds one subject per
-/// `federated-jwt` client.
+/// Default subject of the virtual service account whose token a Stream's client accepts:
+/// `workload` in namespace `default` inside the virtual cluster *(Vorschlag)*; Keycloak binds one
+/// exact subject per `federated-jwt` client (`installation.identity.workloadSubject`).
 pub const STREAM_WORKLOAD_SUBJECT: &str = "system:serviceaccount:default:workload";
 
 /// Keycloak identity provider type that accepts a static key set (`useJwksUrl=false`), so the
@@ -114,6 +114,9 @@ pub struct KeycloakAdapterConfig {
     /// Universal per-Stream client identifier template (must contain `{stream}` plus a static
     /// prefix or suffix).
     pub client_id_template: StreamClientIdTemplate,
+    /// The one virtual service-account subject each Stream's client accepts
+    /// (`installation.identity.workloadSubject`).
+    pub workload_subject: String,
     /// Optional custom PEM CA bundle for verifying TLS certificates on `admin_url` and
     /// `token_endpoint` (`None` uses the OS platform trust store; TLS verification is never
     /// disabled).
@@ -139,6 +142,7 @@ impl KeycloakAdapterConfig {
             controller_client_id: controller_client_id.into(),
             sa_token_path: PathBuf::from(DEFAULT_SA_TOKEN_PATH),
             client_id_template: StreamClientIdTemplate::default(),
+            workload_subject: STREAM_WORKLOAD_SUBJECT.to_owned(),
             ca_cert_pem: None,
             request_timeout: DEFAULT_KEYCLOAK_REQUEST_TIMEOUT,
             token_refresh_margin: DEFAULT_TOKEN_REFRESH_MARGIN,
@@ -164,6 +168,7 @@ impl KeycloakAdapterConfig {
     /// HTTPS endpoints, and optional PEM CA bundle) without requiring an active Tokio runtime.
     pub fn validate(&self) -> Result<(), IdentityError> {
         validate_client_id(&self.controller_client_id, "controllerClientId")?;
+        validate_workload_subject(&self.workload_subject)?;
         if self.request_timeout.is_zero() {
             return Err(IdentityError::InvalidConfig {
                 field: "requestTimeout",
@@ -212,6 +217,7 @@ impl fmt::Debug for KeycloakAdapterConfig {
             .field("controller_client_id", &self.controller_client_id)
             .field("sa_token_path", &self.sa_token_path)
             .field("client_id_template", &self.client_id_template)
+            .field("workload_subject", &self.workload_subject)
             .field("has_custom_ca", &self.ca_cert_pem.is_some())
             .field("request_timeout", &self.request_timeout)
             .finish()
@@ -248,6 +254,7 @@ pub struct KeycloakIdentityAdapter {
     controller_client_id: String,
     sa_token_path: PathBuf,
     client_id_template: StreamClientIdTemplate,
+    workload_subject: String,
     request_timeout: Duration,
     token_refresh_margin: Duration,
     token_cache: Mutex<Option<CachedAdminToken>>,
@@ -271,6 +278,7 @@ impl KeycloakIdentityAdapter {
     /// Admin REST API.
     pub fn new(config: KeycloakAdapterConfig) -> Result<Self, IdentityError> {
         validate_client_id(&config.controller_client_id, "controllerClientId")?;
+        validate_workload_subject(&config.workload_subject)?;
 
         if config.request_timeout.is_zero() {
             return Err(IdentityError::InvalidConfig {
@@ -325,6 +333,7 @@ impl KeycloakIdentityAdapter {
             controller_client_id: config.controller_client_id,
             sa_token_path: config.sa_token_path,
             client_id_template: config.client_id_template,
+            workload_subject: config.workload_subject,
             request_timeout: config.request_timeout,
             token_refresh_margin: config.token_refresh_margin,
             token_cache: Mutex::new(None),
@@ -715,18 +724,32 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
         let client_outcome = match client {
             None => {
                 let mut obj = Map::new();
-                apply_managed_client_fields(&mut obj, &name, stream, issuer);
+                apply_managed_client_fields(
+                    &mut obj,
+                    &name,
+                    &self.workload_subject,
+                    stream,
+                    issuer,
+                );
                 let path = format!("{}/clients", self.admin_base_path);
                 self.write_admin_object(http::Method::POST, &path, obj, "create_client")
                     .await?;
                 UpsertOutcome::Created
             }
-            Some(obj) if client_matches_desired(&obj, &name, stream, issuer) => {
+            Some(obj)
+                if client_matches_desired(&obj, &name, &self.workload_subject, stream, issuer) =>
+            {
                 UpsertOutcome::Unchanged
             }
             Some(mut obj) => {
                 let internal_id = extract_safe_client_uuid(&obj, "update_client")?;
-                apply_managed_client_fields(&mut obj, &name, stream, issuer);
+                apply_managed_client_fields(
+                    &mut obj,
+                    &name,
+                    &self.workload_subject,
+                    stream,
+                    issuer,
+                );
                 let path = format!(
                     "{}/clients/{}",
                     self.admin_base_path,
@@ -805,6 +828,7 @@ type ClientFields = ([(&'static str, Value); 11], [(&'static str, String); 5]);
 /// Desired top-level fields and `attributes` of a Stream's `federated-jwt` client.
 fn desired_client_fields(
     alias: &str,
+    subject: &str,
     stream: &StreamName,
     issuer: &StreamSaIssuer,
 ) -> ClientFields {
@@ -828,7 +852,7 @@ fn desired_client_fields(
         ],
         [
             (ATTR_JWT_CREDENTIAL_ISSUER, alias.to_owned()),
-            (ATTR_JWT_CREDENTIAL_SUB, STREAM_WORKLOAD_SUBJECT.to_owned()),
+            (ATTR_JWT_CREDENTIAL_SUB, subject.to_owned()),
             (ATTR_WORKSPACE_STREAM, stream.as_str().to_owned()),
             (ATTR_WORKSPACE_ISSUER, issuer.as_str().to_owned()),
             (
@@ -866,13 +890,14 @@ fn desired_idp_config(stream: &StreamName, issuer: &StreamSaIssuer) -> [(&'stati
 fn apply_managed_client_fields(
     obj: &mut Map<String, Value>,
     alias: &str,
+    subject: &str,
     stream: &StreamName,
     issuer: &StreamSaIssuer,
 ) {
     // Keycloak returns a generated `secret` on every confidential client and refuses it while the
     // authenticator is `federated-jwt` (U5); never send it back (SPEC.md §5.7, W16).
     obj.remove("secret");
-    let (fields, attributes) = desired_client_fields(alias, stream, issuer);
+    let (fields, attributes) = desired_client_fields(alias, subject, stream, issuer);
     for (key, value) in fields {
         obj.insert(key.to_owned(), value);
     }
@@ -960,10 +985,11 @@ fn verify_idp_ownership(
 fn client_matches_desired(
     obj: &Map<String, Value>,
     alias: &str,
+    subject: &str,
     stream: &StreamName,
     issuer: &StreamSaIssuer,
 ) -> bool {
-    let (fields, attributes) = desired_client_fields(alias, stream, issuer);
+    let (fields, attributes) = desired_client_fields(alias, subject, stream, issuer);
     let attrs = obj.get("attributes").and_then(Value::as_object);
     fields
         .iter()
@@ -1123,6 +1149,19 @@ fn validate_client_id(value: &str, field: &'static str) -> Result<(), IdentityEr
         });
     }
     Ok(())
+}
+
+/// Requires one exact virtual service account outside `kube-system`, whose service accounts (such
+/// as host-side CoreDNS's `vc-<name>-coredns` reader) must never act as a Stream's client.
+fn validate_workload_subject(value: &str) -> Result<(), IdentityError> {
+    if workspace_model::quantities::is_workload_subject(value) {
+        Ok(())
+    } else {
+        Err(IdentityError::InvalidConfig {
+            field: "workloadSubject",
+            reason: "must be system:serviceaccount:<namespace>:<name> outside kube-system",
+        })
+    }
 }
 
 fn parse_verified_endpoint(
@@ -1368,6 +1407,21 @@ fn b64_val(byte: u8) -> Result<u8, IdentityError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workload_subject_is_configurable_but_never_in_kube_system() {
+        let mut cfg = KeycloakAdapterConfig::from_installation(
+            "https://id.example.org/admin/realms/demo",
+            "https://id.example.org/realms/demo",
+            "workspace-controller",
+        );
+        assert_eq!(cfg.workload_subject, STREAM_WORKLOAD_SUBJECT);
+        cfg.workload_subject = "system:serviceaccount:lager:lager-api".to_owned();
+        assert!(cfg.validate().is_ok());
+        cfg.workload_subject = "system:serviceaccount:kube-system:coredns".to_owned();
+        assert!(cfg.validate().is_err());
+        assert!(KeycloakIdentityAdapter::new(cfg).is_err());
+    }
 
     #[test]
     fn from_installation_derives_keycloak_token_endpoint_from_issuer() {
