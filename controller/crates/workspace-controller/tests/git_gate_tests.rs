@@ -2667,6 +2667,127 @@ async fn exhaustive_kernel_error_fail_closed_and_planted_faults_caught() {
     git_srv.shutdown().await;
 }
 
+#[tokio::test]
+async fn pipeline_routes_single_stream_installation_and_multi_stream_prs() {
+    let tmp = TempDirGuard::new("ws8a-routing-matrix");
+    let ctrl_spiffe = "spiffe://trust.nordwerk.example.org/core/workspace-controller";
+    let kern_spiffe = "spiffe://trust.nordwerk.example.org/core/kernel";
+
+    let pki = TestSpiffePki::generate("spiffe-ca-matrix", kern_spiffe, ctrl_spiffe);
+    let (svid_cert, svid_key, bundle) = pki.write_client_files(tmp.path());
+
+    let jwt = make_short_lived_test_jwt("nordwerk-ws-controller", 600, "matrix");
+    let token_file = tmp.path().join("oidc.token");
+    fs::write(&token_file, &jwt).unwrap();
+
+    let kernel = MockKernelServer::start(
+        pki.build_server_config(),
+        ctrl_spiffe,
+        MockKernelBehavior::Open {
+            decision_id: "dec-matrix".to_owned(),
+            risk_class: 3,
+        },
+    )
+    .await;
+    let git_srv = MockForgejoServer::start(&jwt).await;
+
+    let base_sha = "1111111111111111111111111111111111111111";
+    let head_single = "2222222222222222222222222222222222222222";
+    let head_inst = "3333333333333333333333333333333333333333";
+    let head_multi = "4444444444444444444444444444444444444444";
+
+    let base_files = load_fixture_commit_files("nordwerk");
+
+    let mut single_files = base_files.clone();
+    let lp = single_files
+        .get("streams/lagerplanung.yaml")
+        .unwrap()
+        .replacen("size: small", "size: medium", 1);
+    single_files.insert("streams/lagerplanung.yaml".to_owned(), lp.clone());
+
+    let mut inst_files = base_files.clone();
+    let inst = inst_files.get("installation.yaml").unwrap().replacen(
+        "modelTokensPerDay: 20000000",
+        "modelTokensPerDay: 25000000",
+        1,
+    );
+    inst_files.insert("installation.yaml".to_owned(), inst);
+
+    let mut multi_files = base_files.clone();
+    multi_files.insert("streams/lagerplanung.yaml".to_owned(), lp);
+    let orig_ws = multi_files.get("streams/werkstatt.yaml").unwrap().clone();
+    let ws = orig_ws.replacen("modelTokensPerDay: 500000", "modelTokensPerDay: 600000", 1);
+    assert_ne!(ws, orig_ws);
+    multi_files.insert("streams/werkstatt.yaml".to_owned(), ws);
+
+    git_srv.insert_commit_tree(base_sha, base_files);
+    git_srv.insert_commit_tree(head_single, single_files);
+    git_srv.insert_commit_tree(head_inst, inst_files);
+    git_srv.insert_commit_tree(head_multi, multi_files);
+
+    git_srv.insert_pr(71, "main", base_sha, head_single);
+    git_srv.insert_pr(72, "main", base_sha, head_inst);
+    git_srv.insert_pr(73, "main", base_sha, head_multi);
+
+    let forgejo_cfg = ForgejoConfig::new_with_options(
+        &git_srv.api_url(),
+        &git_srv.declaration_repo_url("nordwerk", "declarations"),
+        StatusContext::parse("workspace").unwrap(),
+        None,
+        true,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let mtls = Arc::new(
+        ReloadingSpiffeClientConfig::new(
+            SpiffeMtlsConfig::new(svid_cert, svid_key, bundle, ctrl_spiffe, kern_spiffe).unwrap(),
+        )
+        .unwrap(),
+    );
+    let pipeline = PrGatePipeline::new(
+        ForgejoGitAdapter::new(forgejo_cfg, FileTokenProvider::new(token_file)),
+        MtlsHttpKernelGateClient::new(&kernel.base_url(), mtls, Duration::from_secs(5)).unwrap(),
+    );
+
+    assert!(pipeline.evaluate_pull_request(71).await.unwrap().gate_open);
+    assert!(pipeline.evaluate_pull_request(72).await.unwrap().gate_open);
+    assert!(pipeline.evaluate_pull_request(73).await.unwrap().gate_open);
+
+    let reqs = kernel.requests();
+    assert_eq!(reqs.len(), 3);
+
+    // 1. Single-Stream PR -> stream = <stream>, task = betrieb/<stream>
+    assert_eq!(reqs[0].factory, "nordwerk");
+    assert_eq!(reqs[0].stream, "lagerplanung");
+    assert_eq!(reqs[0].task, "betrieb/lagerplanung");
+    assert_eq!(
+        reqs[0].objects,
+        vec!["streams/lagerplanung.yaml".to_owned()]
+    );
+    assert_eq!(reqs[0].body.repository, "nordwerk/declarations");
+
+    // 2. Installation-wide PR (`installation.yaml`) -> stream = installation.name, task = betrieb
+    assert_eq!(reqs[1].factory, "nordwerk");
+    assert_eq!(reqs[1].stream, "nordwerk-eu");
+    assert_eq!(reqs[1].task, "betrieb");
+    assert_eq!(reqs[1].objects, vec!["installation.yaml".to_owned()]);
+
+    // 3. Multi-Stream PR -> stream = installation.name, task = betrieb, sorted objects
+    assert_eq!(reqs[2].factory, "nordwerk");
+    assert_eq!(reqs[2].stream, "nordwerk-eu");
+    assert_eq!(reqs[2].task, "betrieb");
+    assert_eq!(
+        reqs[2].objects,
+        vec![
+            "streams/lagerplanung.yaml".to_owned(),
+            "streams/werkstatt.yaml".to_owned(),
+        ]
+    );
+
+    kernel.shutdown().await;
+    git_srv.shutdown().await;
+}
+
 #[test]
 fn git_sha_and_status_context_reject_invalid_values() {
     assert!(GitSha::parse("not-a-sha", "head").is_err());

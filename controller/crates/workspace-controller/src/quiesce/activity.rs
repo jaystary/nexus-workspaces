@@ -42,9 +42,6 @@ pub const FINDING_OPEN_TIMERS: &str = "kernel-stream-open-timers";
 /// Finding code when `stream-open` fails (`503`, timeout, transport, or malformed JSON; fail closed).
 pub const FINDING_UNREACHABLE: &str = "kernel-stream-open-unreachable";
 
-/// Finding code when `stream-open` echoes a `(factory, stream)` pair different from the request.
-pub const FINDING_IDENTITY_MISMATCH: &str = "kernel-stream-open-identity-mismatch";
-
 /// Defense-in-depth finding code matching `WS4b` when disabling `usesKernel` outside stopped states.
 pub const FINDING_USES_KERNEL_DISABLE_REQUIRES_STOPPED: &str =
     "uses-kernel-disable-requires-stopped";

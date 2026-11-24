@@ -1716,14 +1716,10 @@ pub async fn start_git_gate_webhook_server(
             reason: "must be a valid https:// URL without credentials",
         })?;
     if let Some(ref key_list_path) = config.kernel_key_list_file {
-        let raw_keys = std::fs::read(key_list_path).map_err(|_| PipelineError::InvalidConfig {
-            field: "kernelKeyListFile",
-            reason: "failed to read Cell KeyList JSON file",
-        })?;
         let key_list =
-            CellKeyList::from_json_bytes(&raw_keys).map_err(|_| PipelineError::InvalidConfig {
+            CellKeyList::from_file(key_list_path).map_err(|_| PipelineError::InvalidConfig {
                 field: "kernelKeyListFile",
-                reason: "invalid Cell KeyList JSON",
+                reason: "failed to load or validate Cell KeyList JSON file",
             })?;
         kernel_client = kernel_client.with_key_list(Arc::new(key_list));
     }

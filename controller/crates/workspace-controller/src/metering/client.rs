@@ -28,13 +28,14 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use workspace_model::domain::StreamName;
+use workspace_model::error::ErrorClass;
 use workspace_model::quantities::{is_factory_name, is_usage_kind_name};
 
 use crate::gate::mtls::ReloadingSpiffeClientConfig;
 use crate::kernel_transport::{
     BearerTokenSource, HttpKernelTransport, KernelErrorEnvelope, KernelTransport,
     KernelTransportConfig, KernelTransportError, KernelWireRequest, MAX_CANONICAL_INT,
-    parse_kernel_error_envelope, sanitize_wire_snippet,
+    classify_kernel_refusal, parse_kernel_error_envelope, sanitize_wire_snippet,
 };
 use crate::metering::MeteringError;
 use crate::metering::buffer::{UtcHourBucket, parse_idempotency_key};
@@ -93,7 +94,9 @@ impl UsageAppendRequest {
     /// Builds and validates a canonical [`UsageAppendRequest`] for `(factory, stream, bucket)`.
     ///
     /// Automatically derives `task = "betrieb/<stream>"`,
-    /// `key = "host-usage/<stream>/<YYYY-MM-DDTHH>Z"`, and Unix millisecond window `[from, to]`.
+    /// `key = "host-usage/<stream>/<YYYY-MM-DDTHH>Z"`, and half-open UTC hour window `[from, to)`
+    /// in Unix milliseconds (`from = hour_start_ms`, `to = hour_end_ms = from + 3_600_000`,
+    /// satisfying `from <= to` per `nexus_v2#138`).
     /// Rejects empty entries, zero quantities, or duplicate usage kind names.
     pub fn new(
         factory: impl Into<String>,
@@ -469,9 +472,7 @@ fn classify_usage_append_error(status: u16, body: &[u8], request_key: &str) -> M
             }
         }
         KernelErrorEnvelope::Refused { refused } => {
-            // 401 may occur transiently during SVID / OIDC token rotation; keep buffered for
-            // retry while treating 403 (`usage-denied`, `stream-denied`) as permanent rejection.
-            if status == 401 {
+            if classify_kernel_refusal(status, &refused) == ErrorClass::Unavailable {
                 MeteringError::KernelUnavailable {
                     operation: "usage_append",
                     status_code: Some(status),

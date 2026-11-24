@@ -374,6 +374,23 @@ pub fn build_https_client_config_from_ca_bundle(
     Ok(Arc::new(config))
 }
 
+/// Builds a strict TLS 1.3 WebPKI HTTPS [`ClientConfig`] (no client certificate, session
+/// resumption disabled) for kernel Client API `BearerHttp` over `https://` (`nexus_v2#137`).
+pub fn build_tls13_https_client_config_from_ca_bundle(
+    ca_bundle_path: &Path,
+) -> Result<Arc<ClientConfig>, MtlsError> {
+    let bundle_pem = read_bounded_pem_file(ca_bundle_path, "ca-bundle.pem")?;
+    let (roots, _) = parse_root_store_pem(&bundle_pem, "ca-bundle.pem")?;
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut config = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|_| MtlsError::ClientConfigBuildFailed)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.resumption = rustls::client::Resumption::disabled();
+    Ok(Arc::new(config))
+}
+
 fn parse_cert_chain_pem(
     pem_bytes: &[u8],
     label: &'static str,

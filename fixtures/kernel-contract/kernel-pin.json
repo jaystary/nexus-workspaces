@@ -16,7 +16,16 @@
       "kernel_issue": 137,
       "status": "decided_pre_merge",
       "listener": "single TLS 1.3 listener accepting client SPIFFE X.509-SVID XOR Authorization Bearer JWT (never both)",
-      "errors": ["auth-conflict", "mtls-subject-invalid", "token-missing", "token-audience"]
+      "errors": [
+        "caller-both",
+        "token-missing",
+        "token-audience",
+        "workload-chain",
+        "workload-expired",
+        "workload-early",
+        "workload-id",
+        "workload-trust-domain"
+      ]
     },
     "k3_usage_append": {
       "kernel_issue": 138,

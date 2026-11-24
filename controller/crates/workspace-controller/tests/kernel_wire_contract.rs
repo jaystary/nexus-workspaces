@@ -42,8 +42,8 @@ use workspace_controller::gate::{
 };
 use workspace_controller::kernel_transport::{
     BearerTokenSource, HttpKernelTransport, KernelErrorEnvelope, KernelTransportConfig,
-    KernelTransportError, canonical_json_bytes, decode_lowercase_hex, encode_lowercase_hex,
-    parse_kernel_error_envelope,
+    KernelTransportError, canonical_json_bytes, classify_kernel_refusal, decode_lowercase_hex,
+    encode_lowercase_hex, parse_kernel_error_envelope,
 };
 use workspace_controller::metering::{
     HttpKernelMeteringClient, KernelMeteringClient, MeteringError, UsageAppendOutcome,
@@ -54,7 +54,7 @@ use workspace_controller::quiesce::{
     QuiesceError, StreamIdentityRequest, StreamOpenStatus, StreamQuiesceRequest,
 };
 use workspace_model::domain::StreamName;
-use workspace_model::error::Redacted;
+use workspace_model::error::{ErrorClass, Redacted};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -681,14 +681,45 @@ fn offline_live_vectors_ed25519_fact_block_and_gate_receipt_verification() {
             bad_sig.verify_signature(&key_list, req_time_ms),
             Err(KernelGateError::SignatureInvalid { .. })
         ));
+
+        // Flipping `open: false` -> `open: true` on a `verletzt` decision MUST be rejected by
+        // `validate()` (fail closed on self-contradictory verdict!).
+        if !resp.open {
+            let mut forged_open = resp.clone();
+            forged_open.open = true;
+            assert!(
+                matches!(
+                    forged_open.validate(),
+                    Err(KernelGateError::MalformedResponse { .. })
+                ),
+                "forged open=true on violated vector `{name}` must be rejected"
+            );
+        }
     }
 
-    // 3. Verify `class == 0` signed receipt through `CellKeyList`.
+    // 3. Verify `class == 0` signed receipt through `CellKeyList`, plus empty-results rejection
+    //    and bounded `reason_code()` truncation.
     let rng = SystemRandom::new();
     let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
     let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
-    let class0_digest = format!("sha256:{}", "a".repeat(64));
-    let raw_d = decode_lowercase_hex(&"a".repeat(64)).unwrap();
+    let class0_req = CodeGateRequest::new(
+        "acme",
+        "docs",
+        "betrieb/docs",
+        vec!["docs/readme.md".to_owned()],
+        CodeChangeBody {
+            repository: "acme/declarations".to_owned(),
+            pull_request: 1,
+            base_sha: "1".repeat(40),
+            head_sha: "2".repeat(40),
+        },
+        1_795_496_810_479,
+    );
+    let computed_key = class0_req
+        .canonical_request_key("spiffe://trust.example.org/workspace-controller")
+        .unwrap();
+    let raw_d = digest::digest(&digest::SHA256, computed_key.as_bytes());
+    let class0_digest = format!("sha256:{}", encode_lowercase_hex(raw_d.as_ref()));
     let class0_resp = CodeGateResponse {
         open: true,
         class: 0,
@@ -699,9 +730,9 @@ fn offline_live_vectors_ed25519_fact_block_and_gate_receipt_verification() {
         }],
         chain: "evidenz/acme".to_owned(),
         chain_seq: 1,
-        key: format!("sha256:{}", "9".repeat(64)),
+        key: computed_key,
         digest: class0_digest,
-        sig: encode_lowercase_hex(kp.sign(&raw_d).as_ref()),
+        sig: encode_lowercase_hex(kp.sign(raw_d.as_ref()).as_ref()),
     };
     let ephemeral_keys = CellKeyList::from_json_bytes(
         &serde_json::to_vec(&json!({
@@ -724,7 +755,26 @@ fn offline_live_vectors_ed25519_fact_block_and_gate_receipt_verification() {
         "ephemeral-gate-1"
     );
 
-    // 4. Verify live captured error envelopes (`401`/`403` Refused, `400`/`503` Failure).
+    let mut empty_results_open = class0_resp.clone();
+    empty_results_open.results.clear();
+    assert!(empty_results_open.validate().is_err());
+
+    let mut long_msg_closed = class0_resp;
+    long_msg_closed.open = false;
+    long_msg_closed.results = vec![GateRuleResult {
+        rule: "code".to_owned(),
+        outcome: "verletzt".to_owned(),
+        message: "ü".repeat(250), // 500 UTF-8 bytes
+    }];
+    assert!(long_msg_closed.reason_code().len() <= 200);
+    assert!(
+        long_msg_closed
+            .reason_code()
+            .is_char_boundary(long_msg_closed.reason_code().len())
+    );
+
+    // 4. Verify live captured error envelopes (`401`/`403` Refused, `400`/`503` Failure) AND
+    //    strict status/schema enforcement (`additionalProperties: false` on Failure).
     for err_vec in doc["error_envelopes"].as_array().unwrap() {
         let status = u16::try_from(err_vec["status"].as_u64().unwrap()).unwrap();
         let body_bytes = serde_json::to_vec(&err_vec["body"]).unwrap();
@@ -746,6 +796,38 @@ fn offline_live_vectors_ed25519_fact_block_and_gate_receipt_verification() {
             other => panic!("unexpected envelope kind `{other}`"),
         }
     }
+    assert!(matches!(
+        parse_kernel_error_envelope(500, br#"{"refused":"gate-denied"}"#),
+        KernelErrorEnvelope::Opaque { status: 500, .. }
+    ));
+    assert!(matches!(
+        parse_kernel_error_envelope(403, br#"{"code":"bad","class":"invalid"}"#),
+        KernelErrorEnvelope::Opaque { status: 403, .. }
+    ));
+    assert!(matches!(
+        parse_kernel_error_envelope(400, br#"{"code":"bad","class":"invalid","extra":1}"#),
+        KernelErrorEnvelope::Opaque { status: 400, .. }
+    ));
+    assert_eq!(
+        classify_kernel_refusal(401, "token-expired"),
+        ErrorClass::Unavailable
+    );
+    assert_eq!(
+        classify_kernel_refusal(401, "workload-expired"),
+        ErrorClass::Unavailable
+    );
+    assert_eq!(
+        classify_kernel_refusal(401, "caller-both"),
+        ErrorClass::Invalid
+    );
+    assert_eq!(
+        classify_kernel_refusal(401, "token-audience"),
+        ErrorClass::Invalid
+    );
+    assert_eq!(
+        classify_kernel_refusal(403, "gate-denied"),
+        ErrorClass::Invalid
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1323,10 +1405,20 @@ fn kernel_transport_auth_xor_conflict_and_scheme_guards() {
             .is_err()
     );
 
-    // `BearerHttp` forbids non-loopback `http://`, permits loopback `http://127.0.0.1`.
+    // `BearerHttp` forbids non-loopback `http://` AND `http://localhost`, permitting only
+    // numeric loopback `http://127.0.0.1` / `http://[::1]`.
     assert!(
         KernelTransportConfig::bearer_http(
             "http://kernel.internal:8443",
+            BearerTokenSource::Static(Redacted::new("jwt".to_owned())),
+            None,
+            Duration::from_secs(5),
+        )
+        .is_err()
+    );
+    assert!(
+        KernelTransportConfig::bearer_http(
+            "http://localhost:8443",
             BearerTokenSource::Static(Redacted::new("jwt".to_owned())),
             None,
             Duration::from_secs(5),
@@ -1342,6 +1434,42 @@ fn kernel_transport_auth_xor_conflict_and_scheme_guards() {
         )
         .is_ok()
     );
+    assert!(
+        KernelTransportConfig::bearer_http(
+            "http://[::1]:8443",
+            BearerTokenSource::Static(Redacted::new("jwt".to_owned())),
+            None,
+            Duration::from_secs(5),
+        )
+        .is_ok()
+    );
+
+    // Setting `WORKSPACE_CONTROLLER_KERNEL_CA_BUNDLE_FILE` alongside SPIFFE mTLS env vars MUST
+    // fail closed with `AuthModeConflict` rather than being silently ignored.
+    let ca_conflict = KernelTransportConfig::from_env_exclusive(
+        "https://kernel.example.org:8443",
+        Duration::from_secs(5),
+        |k| match k {
+            "WORKSPACE_CONTROLLER_SPIFFE_SVID_CERT_FILE" => Some("svid.pem".to_owned()),
+            "WORKSPACE_CONTROLLER_SPIFFE_SVID_KEY_FILE" => Some("svid.key".to_owned()),
+            "WORKSPACE_CONTROLLER_SPIFFE_TRUST_BUNDLE_FILE" => Some("bundle.pem".to_owned()),
+            "WORKSPACE_CONTROLLER_SPIFFE_CONTROLLER_ID" => {
+                Some("spiffe://trust.example.org/workspace-controller".to_owned())
+            }
+            "WORKSPACE_CONTROLLER_SPIFFE_KERNEL_ID" => {
+                Some("spiffe://trust.example.org/core/kernel".to_owned())
+            }
+            "WORKSPACE_CONTROLLER_KERNEL_CA_BUNDLE_FILE" => Some("other-ca.pem".to_owned()),
+            _ => None,
+        },
+    );
+    assert_eq!(ca_conflict, Err(KernelTransportError::AuthModeConflict));
+
+    // Bounded KeyList file reader rejects oversized files (> 256 KiB).
+    let tmp = TempDirGuard::new("ws-int-2-keylist-cap");
+    let huge_path = tmp.path().join("huge-keys.json");
+    fs::write(&huge_path, vec![b' '; 300 * 1024]).unwrap();
+    assert!(CellKeyList::from_file(&huge_path).is_err());
 }
 
 // ---------------------------------------------------------------------------
@@ -1613,6 +1741,10 @@ async fn live_kernel_node_gate_end_to_end() {
     assert!(resp0.open);
     assert_eq!(resp0.class, 0);
     assert_eq!(resp0.chain_seq, 1);
+    assert_eq!(
+        resp0.key,
+        req0.canonical_request_key(controller_sub).unwrap()
+    );
     println!(
         "LIVE_CASE_A_CLASS0 open={} class={} chain={} seq={} digest={}",
         resp0.open, resp0.class, resp0.chain, resp0.chain_seq, resp0.digest
@@ -1638,6 +1770,10 @@ async fn live_kernel_node_gate_end_to_end() {
     assert!(resp2.open);
     assert_eq!(resp2.class, 2);
     assert_eq!(resp2.chain_seq, 2);
+    assert_eq!(
+        resp2.key,
+        req2.canonical_request_key(controller_sub).unwrap()
+    );
     let resp2_replay = client.evaluate_code_gate(&req2).await.unwrap();
     assert_eq!(
         resp2, resp2_replay,
@@ -1668,6 +1804,10 @@ async fn live_kernel_node_gate_end_to_end() {
     assert!(resp3.open);
     assert_eq!(resp3.class, 3);
     assert_eq!(resp3.chain_seq, 3);
+    assert_eq!(
+        resp3.key,
+        req3.canonical_request_key(controller_sub).unwrap()
+    );
     println!(
         "LIVE_CASE_C_CLASS3 open={} class={} chain={} seq={} digest={}",
         resp3.open, resp3.class, resp3.chain, resp3.chain_seq, resp3.digest

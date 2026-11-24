@@ -13,9 +13,9 @@
 //!     X.509-SVID over `https://` using [`ReloadingSpiffeClientConfig`], NEVER sending an
 //!     `Authorization` header.
 //!   - [`HttpKernelTransport::BearerHttp`] (explicit opt-in pre-`N51a` / live-verification mode):
-//!     sends `Authorization: Bearer <jwt>` with zero TLS client certificate, allowing loopback
-//!     `http://127.0.0.1` / `localhost` / `[::1]` or CA-verified `https://` while refusing
-//!     non-loopback plaintext `http://`.
+//!     sends `Authorization: Bearer <jwt>` with zero TLS client certificate, allowing strictly
+//!     numeric loopback `http://127.0.0.1` / `http://[::1]` or CA-verified TLS 1.3 `https://`
+//!     while refusing `http://localhost` and non-loopback plaintext `http://`.
 //! - Configuring both SPIFFE mTLS and a Bearer token simultaneously is refused fail-closed with
 //!   [`KernelTransportError::AuthModeConflict`].
 //!
@@ -39,7 +39,7 @@ use workspace_model::error::{ErrorClass, Redacted};
 
 use crate::gate::mtls::{
     Http1Error, MtlsError, ReloadingSpiffeClientConfig, SpiffeMtlsConfig, build_http1_request,
-    build_https_client_config_from_ca_bundle, http1_roundtrip_plain, http1_roundtrip_tls,
+    build_tls13_https_client_config_from_ca_bundle, http1_roundtrip_plain, http1_roundtrip_tls,
 };
 use crate::git::adapter::ParsedHttpUrl;
 
@@ -147,6 +147,7 @@ struct RawRefusalEnvelope {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawFailureEnvelope {
     code: String,
     class: String,
@@ -154,30 +155,30 @@ struct RawFailureEnvelope {
 
 /// Decodes a non-200 `nexus_v2` `kernel-node` error response into [`KernelErrorEnvelope`].
 ///
-/// Recognizes `401`/`403` `{"refused":"..."}` and `400`/`408`/`413`/`503` `{"code":"...","class":"..."}`
-/// strictly, sanitizing control characters and bounding string lengths so untrusted peer payloads
-/// cannot forge structured logs.
+/// Strictly ties status codes to OpenAPI schemas:
+/// - `401` / `403` -> `Refusal` (`{"refused":"..."}`)
+/// - `400` / `408` / `413` / `503` -> `Failure` (`{"code":"...","class":"invalid"|"unavailable"}`,
+///   `additionalProperties: false`)
+/// - Any other status or mismatched body -> [`KernelErrorEnvelope::Opaque`].
+///
+/// Sanitizes control characters and bounds string lengths so untrusted peer payloads cannot forge
+/// structured logs.
 #[must_use]
 pub fn parse_kernel_error_envelope(status: u16, body: &[u8]) -> KernelErrorEnvelope {
-    if matches!(status, 401 | 403)
-        && let Ok(parsed) = serde_json::from_slice::<RawRefusalEnvelope>(body)
-    {
-        let refused = sanitize_wire_snippet(&parsed.refused);
-        if !refused.is_empty() {
-            return KernelErrorEnvelope::Refused { refused };
+    if matches!(status, 401 | 403) {
+        if let Ok(parsed) = serde_json::from_slice::<RawRefusalEnvelope>(body) {
+            let refused = sanitize_wire_snippet(&parsed.refused);
+            if !refused.is_empty() {
+                return KernelErrorEnvelope::Refused { refused };
+            }
         }
-    }
-    if let Ok(parsed) = serde_json::from_slice::<RawFailureEnvelope>(body) {
+    } else if matches!(status, 400 | 408 | 413 | 503)
+        && let Ok(parsed) = serde_json::from_slice::<RawFailureEnvelope>(body)
+    {
         let code = sanitize_wire_snippet(&parsed.code);
         let class = sanitize_wire_snippet(&parsed.class);
         if !code.is_empty() && matches!(class.as_str(), "invalid" | "unavailable") {
             return KernelErrorEnvelope::Failure { code, class };
-        }
-    }
-    if let Ok(parsed) = serde_json::from_slice::<RawRefusalEnvelope>(body) {
-        let refused = sanitize_wire_snippet(&parsed.refused);
-        if !refused.is_empty() {
-            return KernelErrorEnvelope::Refused { refused };
         }
     }
     let snippet = match core::str::from_utf8(body) {
@@ -185,6 +186,33 @@ pub fn parse_kernel_error_envelope(status: u16, body: &[u8]) -> KernelErrorEnvel
         Err(_) => "non-utf8 error body".to_owned(),
     };
     KernelErrorEnvelope::Opaque { status, snippet }
+}
+
+/// Unified `401`/`403` refusal classification shared across `WS8a`, `WS8b`, and `WS8c` (`#137`).
+///
+/// - Transient `401` credential-window codes (`token-expired`, `token-early`, `workload-expired`,
+///   `workload-early`) classify as [`ErrorClass::Unavailable`] so controllers retry after reloading
+///   rotated SVIDs/tokens.
+/// - All other `401`/`403` refusals (`caller-both`, `token-missing`, `token-audience`,
+///   `workload-chain`, `workload-id`, `workload-trust-domain`, `gate-denied`,
+///   `stream-open-denied`, `stream-quiesce-denied`, `stream-resume-denied`, `usage-denied`,
+///   `stream-denied`) classify as [`ErrorClass::Invalid`].
+#[must_use]
+pub fn classify_kernel_refusal(status: u16, refused: &str) -> ErrorClass {
+    if status == 401
+        && matches!(
+            refused,
+            "token-expired" | "token-early" | "workload-expired" | "workload-early"
+        )
+    {
+        ErrorClass::Unavailable
+    } else {
+        ErrorClass::Invalid
+    }
+}
+
+fn is_numeric_loopback_host(host: &str) -> bool {
+    host == "127.0.0.1" || host == "::1"
 }
 
 /// Typed error returned by [`KernelTransport`] implementations (`REPORT.md` §3.10).
@@ -499,7 +527,7 @@ impl BearerTokenSource {
 /// Explicit opt-in pre-`N51a` / test kernel transport sending `Authorization: Bearer <jwt>` with
 /// zero TLS client certificate (`nexus_v2#137` client cert XOR Bearer).
 ///
-/// Allows loopback `http://127.0.0.1` / `localhost` / `[::1]` for live verification against
+/// Allows numeric loopback `http://127.0.0.1` / `http://[::1]` for live verification against
 /// `nexus_v2@main` before `#137` adds SPIFFE mTLS, or `https://` with an explicit CA bundle and
 /// `with_no_client_auth()`. Refuses non-loopback plain `http://`.
 ///
@@ -517,9 +545,10 @@ pub struct BearerHttpTransport {
 impl BearerHttpTransport {
     /// Constructs a validated opt-in `BearerHttp` transport.
     ///
-    /// - Loopback `http://127.0.0.1:<port>`, `http://localhost:<port>`, `http://[::1]:<port>` are
-    ///   allowed without TLS (strictly refused for non-loopback hosts).
-    /// - `https://` requires `ca_bundle_path` and constructs a `rustls` client with
+    /// - Strictly numeric loopback `http://127.0.0.1:<port>` and `http://[::1]:<port>` are allowed
+    ///   without TLS (`http://localhost` and non-loopback hosts are strictly refused so DNS cannot
+    ///   divert a Bearer JWT over plaintext).
+    /// - `https://` requires `ca_bundle_path` and constructs a TLS 1.3 `rustls` client with
     ///   `with_no_client_auth()` so a client certificate can never be sent alongside Bearer.
     pub fn new(
         kernel_base_url: &str,
@@ -532,9 +561,15 @@ impl BearerHttpTransport {
             ParsedHttpUrl::parse(kernel_base_url, "kernelBaseUrl", true).map_err(|_| {
                 KernelTransportError::InvalidConfig {
                     field: "kernelBaseUrl",
-                    reason: "BearerHttp requires https:// or loopback http://127.0.0.1/localhost/[::1] without credentials",
+                    reason: "BearerHttp requires https:// or numeric loopback http://127.0.0.1 / http://[::1] without credentials",
                 }
             })?;
+        if !base_url.is_https && !is_numeric_loopback_host(&base_url.host) {
+            return Err(KernelTransportError::InvalidConfig {
+                field: "kernelBaseUrl",
+                reason: "plain http:// BearerHttp permits only numeric loopback 127.0.0.1 or [::1]",
+            });
+        }
 
         let (server_name, tls_no_client_auth) = if base_url.is_https {
             let ca_path = ca_bundle_path.ok_or(KernelTransportError::InvalidConfig {
@@ -547,7 +582,7 @@ impl BearerHttpTransport {
                     reason: "host is not a valid TLS ServerName",
                 }
             })?;
-            let cfg = build_https_client_config_from_ca_bundle(ca_path)?;
+            let cfg = build_tls13_https_client_config_from_ca_bundle(ca_path)?;
             (Some(sn), Some(cfg))
         } else {
             (None, None)
@@ -843,8 +878,14 @@ impl KernelTransportConfig {
                 let parsed = ParsedHttpUrl::parse(kernel_base_url, "kernelBaseUrl", true)
                     .map_err(|_| KernelTransportError::InvalidConfig {
                         field: "kernelBaseUrl",
-                        reason: "BearerHttp requires https:// or loopback http://127.0.0.1/localhost/[::1] without credentials",
+                        reason: "BearerHttp requires https:// or numeric loopback http://127.0.0.1 / http://[::1] without credentials",
                     })?;
+                if !parsed.is_https && !is_numeric_loopback_host(&parsed.host) {
+                    return Err(KernelTransportError::InvalidConfig {
+                        field: "kernelBaseUrl",
+                        reason: "plain http:// BearerHttp permits only numeric loopback 127.0.0.1 or [::1]",
+                    });
+                }
                 if parsed.is_https && ca_bundle_path.is_none() {
                     return Err(KernelTransportError::InvalidConfig {
                         field: "kernelCaBundleFile",
@@ -906,7 +947,7 @@ impl KernelTransportConfig {
         let bearer_file = non_empty("WORKSPACE_CONTROLLER_KERNEL_BEARER_TOKEN_FILE");
         let ca_bundle = non_empty("WORKSPACE_CONTROLLER_KERNEL_CA_BUNDLE_FILE").map(PathBuf::from);
 
-        if any_spiffe && bearer_file.is_some() {
+        if any_spiffe && (bearer_file.is_some() || ca_bundle.is_some()) {
             return Err(KernelTransportError::AuthModeConflict);
         }
 

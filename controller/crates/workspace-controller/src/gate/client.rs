@@ -2,20 +2,25 @@
 //!
 //! Pull-request `Gate` (`kind: "code"`) kernel client aligned to live `nexus_v2` `POST /v1/gate`
 //! (`openapi.json` pinned in `fixtures/kernel-contract/kernel-pin.json`), backed by the shared
-//! [`HttpKernelTransport`] (`SpiffeMtls` primary, opt-in `BearerHttp` pre-`N51a`) and Cell
-//! `KeyList` Ed25519 receipt verification (`SPEC.md` §§8.1–8.3; `K2`, `K6`, `K7`, `W35`).
+//! [`HttpKernelTransport`] (`SpiffeMtls` primary, opt-in `BearerHttp` pre-`N51a`) and optional
+//! Cell `KeyList` Ed25519 digest-signature verification (`SPEC.md` §§8.1–8.3; `K2`, `K6`, `K7`,
+//! `W35`).
 //!
 //! Request `body` identifies ONLY the change (`repository`, `pull_request`, `base_sha`, `head_sha`)
-//! so `nexus_v2#140` (`N51d`) can read approvals, signatures, changed paths, and check statuses
-//! directly from Git without taking claims from the request.
+//! so `nexus_v2#140` (`N51d`) reads approvals, signatures, changed paths, and check statuses
+//! directly from Git without taking claims from the request. Production `PrGatePipeline`
+//! intentionally sends zero `evidence` blocks (so production Gates stay fail-closed until `#140`
+//! merges onto `nexus_v2@main`).
 //!
-//! shortcut: drop optional interim `evidence` signed fact-block helpers once `nexus_v2#140`
+//! shortcut: drop optional pre-`#140` `evidence` signed fact-block test helpers once `nexus_v2#140`
 //! (`N51d`) merges the Git `Facts` port, and swap underlying transport framing to `nexus-client`
 //! once `WS-INT-4` lands.
 
 use core::fmt;
 use core::future::Future;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,7 +35,8 @@ use crate::gate::mtls::{MtlsError, ReloadingSpiffeClientConfig};
 use crate::kernel_transport::{
     BearerTokenSource, HttpKernelTransport, KernelErrorEnvelope, KernelTransport,
     KernelTransportError, KernelWireRequest, MAX_CANONICAL_INT, MAX_KERNEL_RESPONSE_BYTES,
-    canonical_json_bytes, decode_lowercase_hex, encode_lowercase_hex, parse_kernel_error_envelope,
+    canonical_json_bytes, classify_kernel_refusal, decode_lowercase_hex, encode_lowercase_hex,
+    parse_kernel_error_envelope,
 };
 
 /// Fixed change kind for declaration repository pull requests (`SPEC.md` §8.1).
@@ -54,6 +60,12 @@ pub const MAX_KERNEL_GATE_RESPONSE_BYTES: usize = 256 * 1024;
 
 /// Maximum permitted number of keys in a Cell `KeyList` (matches `nexus_v2` `kernel-keys`).
 const MAX_CELL_KEYS: usize = 64;
+
+/// Maximum permitted file size for a Cell `KeyList` JSON document read from disk (256 KiB).
+pub const MAX_KEY_LIST_FILE_BYTES: u64 = 256 * 1024;
+
+/// Maximum length of a `reason_code()` excerpt propagated to Git commit status descriptions.
+const MAX_GATE_REASON_BYTES: usize = 200;
 
 /// Maximum permitted length of a `chain`, `key`, `rule`, or `outcome` identifier on the wire.
 const MAX_WIRE_IDENT_LEN: usize = 256;
@@ -275,6 +287,72 @@ impl CodeGateRequest {
         }
         Ok(())
     }
+
+    /// Computes the exact evidence-chain request `key` (`sha256:<64-lower-hex>`) derived by
+    /// `nexus_v2` `kernel-shell::gate::key_of` from the authenticated `caller` subject plus the
+    /// canonicalized request fields (`body`, `caller`, `evidence`, `factory`, `kind`, `objects`,
+    /// `stream`, `task`, `time`).
+    pub fn canonical_request_key(&self, caller: &str) -> Result<String, KernelGateError> {
+        self.validate()?;
+        if caller.trim().is_empty() || caller.bytes().any(|b| b.is_ascii_control()) {
+            return Err(KernelGateError::InvalidConfig {
+                field: "caller",
+                reason: "caller subject must be non-empty without control characters",
+            });
+        }
+        let body_val =
+            serde_json::to_value(&self.body).map_err(|_| KernelGateError::InvalidConfig {
+                field: "body",
+                reason: "failed to encode CodeChangeBody",
+            })?;
+        let evidence_val =
+            serde_json::to_value(&self.evidence).map_err(|_| KernelGateError::InvalidConfig {
+                field: "evidence",
+                reason: "failed to encode evidence map",
+            })?;
+        let mut map = serde_json::Map::with_capacity(9);
+        map.insert("body".to_owned(), body_val);
+        map.insert(
+            "caller".to_owned(),
+            serde_json::Value::String(caller.to_owned()),
+        );
+        map.insert("evidence".to_owned(), evidence_val);
+        map.insert(
+            "factory".to_owned(),
+            serde_json::Value::String(self.factory.clone()),
+        );
+        map.insert(
+            "kind".to_owned(),
+            serde_json::Value::String(self.kind.clone()),
+        );
+        map.insert(
+            "objects".to_owned(),
+            serde_json::Value::Array(
+                self.objects
+                    .iter()
+                    .map(|o| serde_json::Value::String(o.clone()))
+                    .collect(),
+            ),
+        );
+        map.insert(
+            "stream".to_owned(),
+            serde_json::Value::String(self.stream.clone()),
+        );
+        map.insert(
+            "task".to_owned(),
+            serde_json::Value::String(self.task.clone()),
+        );
+        map.insert("time".to_owned(), serde_json::Value::from(self.time));
+
+        let canonical = canonical_json_bytes(&serde_json::Value::Object(map)).map_err(|_| {
+            KernelGateError::InvalidConfig {
+                field: "request",
+                reason: "request contains non-canonical JSON values",
+            }
+        })?;
+        let d = digest::digest(&digest::SHA256, &canonical);
+        Ok(format!("sha256:{}", encode_lowercase_hex(d.as_ref())))
+    }
 }
 
 /// Computes the exact 32-byte `block_digest` signed by Ed25519 for a `nexus_v2` `Kind::FactBlock`
@@ -450,6 +528,20 @@ impl CodeGateResponse {
                 });
             }
         }
+        // Fail closed on self-contradictory verdicts: an `open: true` response MUST carry at least
+        // one evaluated rule and ZERO violated (`verletzt`) rules.
+        if self.open {
+            if self.results.is_empty() {
+                return Err(KernelGateError::MalformedResponse {
+                    reason: "response claims `open: true` with empty `results`",
+                });
+            }
+            if self.results.iter().any(|r| r.outcome == "verletzt") {
+                return Err(KernelGateError::MalformedResponse {
+                    reason: "response claims `open: true` despite a `verletzt` rule outcome",
+                });
+            }
+        }
         Ok(())
     }
 
@@ -478,8 +570,15 @@ impl CodeGateResponse {
         })
     }
 
-    /// Verifies `sig` over the raw 32 bytes of `digest` against a Cell [`CellKeyList`] key
-    /// authorized for [`CellKeyKind::Gate`] at `at_ms` (Unix epoch milliseconds).
+    /// Verifies that `sig` is a valid Ed25519 signature over the raw 32 bytes of `digest` under a
+    /// Cell [`CellKeyList`] key authorized for [`CellKeyKind::Gate`] at `at_ms` (Unix ms).
+    ///
+    /// Note on cryptographic scope: `POST /v1/gate` (`Judged`) does not include the evidence
+    /// chain's `prev` digest or the `rules` bundle digest, so this check verifies key-window
+    /// signature validity over the returned `digest` while wire authenticity of `open`, `class`,
+    /// and `results` is enforced by pinned-SPIFFE TLS 1.3 mTLS (`core.kernelSpiffeId`). Full
+    /// independent reconstruction of `digest` requires reading back the stored journal record via
+    /// `/v1/records`.
     pub fn verify_signature(
         &self,
         key_list: &CellKeyList,
@@ -505,14 +604,18 @@ impl CodeGateResponse {
         self.class
     }
 
-    /// Concise deterministic summary reason derived from `results[]` for commit statuses and logs.
+    /// Concise, UTF-8-bounded deterministic summary reason derived from `results[]` for Git commit
+    /// statuses and structured logs (bounded to `MAX_GATE_REASON_BYTES` so descriptions stay well
+    /// below Forgejo's `MAX_STATUS_DESCRIPTION_BYTES`).
     #[must_use]
     pub fn reason_code(&self) -> &str {
         if let Some(violated) = self.results.iter().find(|r| r.outcome == "verletzt") {
-            if !violated.message.trim().is_empty() {
-                return violated.message.as_str();
-            }
-            return violated.rule.as_str();
+            let raw = if !violated.message.trim().is_empty() {
+                violated.message.as_str()
+            } else {
+                violated.rule.as_str()
+            };
+            return truncate_utf8_bytes(raw, MAX_GATE_REASON_BYTES);
         }
         if self.open { "open" } else { "gate_closed" }
     }
@@ -604,6 +707,29 @@ struct RawCellKeyEntry {
 }
 
 impl CellKeyList {
+    /// Reads and validates a `nexus_v2` Cell `KeyList` JSON file with a strict
+    /// [`MAX_KEY_LIST_FILE_BYTES`] upper bound (never performing an unbounded read).
+    pub fn from_file(path: &Path) -> Result<Self, KernelGateError> {
+        let file = File::open(path).map_err(|_| KernelGateError::InvalidConfig {
+            field: "cellKeyListFile",
+            reason: "failed to open Cell KeyList JSON file",
+        })?;
+        let mut buf = Vec::new();
+        file.take(MAX_KEY_LIST_FILE_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|_| KernelGateError::InvalidConfig {
+                field: "cellKeyListFile",
+                reason: "failed to read Cell KeyList JSON file",
+            })?;
+        if (buf.len() as u64) > MAX_KEY_LIST_FILE_BYTES {
+            return Err(KernelGateError::InvalidConfig {
+                field: "cellKeyListFile",
+                reason: "Cell KeyList JSON file exceeds 256 KiB bound",
+            });
+        }
+        Self::from_json_bytes(&buf)
+    }
+
     /// Parses and validates a `nexus_v2` Cell `KeyList` JSON document (`{"keys":[...]}`).
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, KernelGateError> {
         let raw: RawCellKeyList =
@@ -824,10 +950,13 @@ impl KernelGateError {
     #[must_use]
     pub fn class(&self) -> ErrorClass {
         match self {
-            Self::InvalidConfig { .. }
-            | Self::AuthModeConflict
-            | Self::Refused { .. }
-            | Self::SignatureInvalid { .. } => ErrorClass::Invalid,
+            Self::InvalidConfig { .. } | Self::AuthModeConflict | Self::SignatureInvalid { .. } => {
+                ErrorClass::Invalid
+            }
+            Self::Refused {
+                status_code,
+                refused,
+            } => classify_kernel_refusal(*status_code, refused),
             Self::KernelFailure {
                 status_code, class, ..
             } => {
@@ -1119,6 +1248,17 @@ fn is_valid_commit_sha_hex(raw: &str) -> bool {
         && raw
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn truncate_utf8_bytes(raw: &str, max_bytes: usize) -> &str {
+    if raw.len() <= max_bytes {
+        return raw;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    &raw[..end]
 }
 
 fn validate_fact_block_entry(

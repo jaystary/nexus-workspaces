@@ -34,7 +34,7 @@ use crate::gate::mtls::ReloadingSpiffeClientConfig;
 use crate::kernel_transport::{
     BearerTokenSource, HttpKernelTransport, KernelErrorEnvelope, KernelTransport,
     KernelTransportConfig, KernelTransportError, KernelWireRequest, MAX_CANONICAL_INT,
-    parse_kernel_error_envelope,
+    classify_kernel_refusal, parse_kernel_error_envelope,
 };
 
 /// `K4` read-only open-activity query route name (`POST /v1/stream-open`, `nexus_v2#139`).
@@ -555,11 +555,20 @@ impl KernelQuiesceClient for HttpKernelQuiesceClient {
 
 fn classify_non_200(operation: &'static str, status: u16, body: &[u8]) -> QuiesceError {
     match parse_kernel_error_envelope(status, body) {
-        KernelErrorEnvelope::Refused { refused } => QuiesceError::KernelRejected {
-            operation,
-            status_code: status,
-            reason: Some(refused),
-        },
+        KernelErrorEnvelope::Refused { refused } => {
+            if classify_kernel_refusal(status, &refused) == ErrorClass::Unavailable {
+                QuiesceError::KernelUnavailable {
+                    operation,
+                    status_code: Some(status),
+                }
+            } else {
+                QuiesceError::KernelRejected {
+                    operation,
+                    status_code: status,
+                    reason: Some(refused),
+                }
+            }
+        }
         KernelErrorEnvelope::Failure { code, class } => {
             if class == "invalid" || matches!(status, 400 | 413 | 422) {
                 QuiesceError::KernelRejected {
