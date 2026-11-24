@@ -6,6 +6,7 @@ statuses and merges over its API."""
 from __future__ import annotations
 
 import base64
+import http.client
 import http.cookiejar
 import json
 import os
@@ -64,6 +65,22 @@ def _basic(user: str, secret: str) -> str:
     return "Basic " + base64.b64encode(f"{user}:{secret}".encode("utf-8")).decode("ascii")
 
 
+def _opener(ctx: ssl.SSLContext, tls_name: str, *handlers: Any) -> urllib.request.OpenerDirector:
+    """HTTPS to the address of the URL, checking the server's certificate for `tls_name` when set (a
+    port-forward on 127.0.0.1 to a Forgejo whose certificate names its Service only)."""
+
+    class _Conn(http.client.HTTPSConnection):
+        def connect(self) -> None:
+            http.client.HTTPConnection.connect(self)
+            self.sock = ctx.wrap_socket(self.sock, server_hostname=tls_name or self.host)
+
+    class _Https(urllib.request.HTTPSHandler):
+        def https_open(self, req: Any) -> Any:
+            return self.do_open(_Conn, req)
+
+    return urllib.request.build_opener(_Https(), *handlers)
+
+
 def _decode(raw: bytes) -> Any:
     text = raw.decode("utf-8", errors="replace")
     try:
@@ -73,21 +90,41 @@ def _decode(raw: bytes) -> Any:
 
 
 class RealForgejo:
-    """One Forgejo container on the host network, listening with TLS on 127.0.0.1 only."""
+    """One Forgejo reached with TLS on 127.0.0.1: a container on the host network, or (with `exec_prefix`, the
+    command that runs the `forgejo` CLI in its pod, `port` set to a port-forward, and `tls_name` the name its
+    certificate carries) one in a cluster, seeded with an admin of its own (`admin_user`)."""
 
-    def __init__(self, *, work_dir: Path, name: str, image: str, cert_path: Path, key_path: Path, ca_path: Path) -> None:
+    def __init__(
+        self,
+        *,
+        work_dir: Path,
+        name: str,
+        image: str,
+        cert_path: Path,
+        key_path: Path,
+        ca_path: Path,
+        exec_prefix: Sequence[str] = (),
+        tls_name: str = "",
+        admin_user: str = FORGE_ADMIN_USER,
+    ) -> None:
         self.work_dir = work_dir
         self.name = name
         self.image = image
+        self.exec_prefix = list(exec_prefix) or ["docker", "exec", name]
+        self.tls_name = tls_name
+        self.admin_user = admin_user
         self.ca_path = ca_path
         self._cert_path = cert_path
         self._key_path = key_path
         self._ctx = ssl.create_default_context(cafile=str(ca_path))
+        self._open = _opener(self._ctx, tls_name)
         self._gnupg_home = work_dir / "gnupg"
         self._checkout = work_dir / "declarations"
         self._signing_key = ""
         self._passwords: dict[str, str] = {}
         self.tokens: dict[str, str] = {}
+        # What `seed` created, as (kind, name) in creation order: what a teardown may remove.
+        self.made: list[tuple[str, str]] = []
         self.repo_slug = ""
         self.port = 0
 
@@ -165,19 +202,21 @@ class RealForgejo:
         )
         return res.returncode == 0 and not res.stdout.strip()
 
-    def api(self, method: str, path: str, body: Any = None, *, user: str | None = None) -> tuple[int, Any]:
-        """Calls the API as `user` (its token; the admin by password) or anonymously."""
+    def api(self, method: str, path: str, body: Any = None, *, user: str | None = None, bearer: str = "") -> tuple[int, Any]:
+        """Calls the API as `user` (its token; the admin by password), with the access token `bearer`, or anonymously."""
         data = None if body is None else json.dumps(body).encode("utf-8")
         req = urllib.request.Request(self.api_url + path, data=data, method=method)
         req.add_header("Accept", "application/json")
         if data is not None:
             req.add_header("Content-Type", "application/json")
-        if user in self.tokens:
+        if bearer:
+            req.add_header("Authorization", f"Bearer {bearer}")
+        elif user in self.tokens:
             req.add_header("Authorization", f"token {self.tokens[user]}")
         elif user is not None:
             req.add_header("Authorization", _basic(user, self._passwords[user]))
         try:
-            with urllib.request.urlopen(req, context=self._ctx, timeout=30) as resp:
+            with self._open.open(req, timeout=30) as resp:
                 return resp.status, _decode(resp.read())
         except urllib.error.HTTPError as err:
             return err.code, _decode(err.read())
@@ -188,31 +227,40 @@ class RealForgejo:
             raise RuntimeError(f"Forgejo {method} {path} answered {status}, expected {expected}: {str(doc)[:300]}")
         return doc
 
-    def seed(self, *, repo_slug: str, writers: Sequence[str]) -> None:
-        """Creates the admin, the `writers` with tokens and write access, and the public repository `repo_slug`."""
+    def seed(self, *, repo_slug: str, writers: Sequence[str], token_users: Sequence[str] | None = None) -> None:
+        """Creates the admin, the `writers` with write access, a personal access token for each of `token_users`
+        (default: every writer), and the public repository `repo_slug`."""
         self.repo_slug = repo_slug
         owner, name = repo_slug.split("/", 1)
-        self._passwords[FORGE_ADMIN_USER] = secrets.token_urlsafe(18)
-        _run(
+        # No secret on a command line: Forgejo picks the admin's password, which the probe keeps in memory only.
+        created = _run(
             [
-                "docker", "exec", self.name, "forgejo", "admin", "user", "create", "--admin",
-                "--username", FORGE_ADMIN_USER, "--password", self._passwords[FORGE_ADMIN_USER],
-                "--email", f"{FORGE_ADMIN_USER}@forge.test", "--must-change-password=false",
+                *self.exec_prefix, "forgejo", "admin", "user", "create", "--admin", "--random-password",
+                "--username", self.admin_user, "--email", f"{self.admin_user}@forge.test", "--must-change-password=false",
             ]
         )
+        self.made.append(("admin", self.admin_user))
+        found = re.search(r"generated random password is '([^']+)'", created)
+        if not found:
+            raise RuntimeError("Forgejo created the admin without telling its generated password")
+        self._passwords[self.admin_user] = found.group(1)
         for user in writers:
             self._passwords[user] = secrets.token_urlsafe(18)
             self._must(201, "POST", "/admin/users", {
                 "username": user, "email": f"{user}@forge.test", "password": self._passwords[user], "must_change_password": False,
-            }, user=FORGE_ADMIN_USER)
+            }, user=self.admin_user)
+            self.made.append(("user", user))
+        for user in writers if token_users is None else token_users:
             doc = self._must(201, "POST", f"/users/{user}/tokens", {
                 "name": "e2e", "scopes": ["write:repository", "write:user"],
             }, user=user)
             self.tokens[user] = str(doc["sha1"])
-        self._must(201, "POST", "/orgs", {"username": owner}, user=FORGE_ADMIN_USER)
-        self._must(201, "POST", f"/orgs/{owner}/repos", {"name": name, "default_branch": "main", "private": False}, user=FORGE_ADMIN_USER)
+        self._must(201, "POST", "/orgs", {"username": owner}, user=self.admin_user)
+        self.made.append(("org", owner))
+        self._must(201, "POST", f"/orgs/{owner}/repos", {"name": name, "default_branch": "main", "private": False}, user=self.admin_user)
+        self.made.append(("repo", repo_slug))
         for user in writers:
-            self._must(204, "PUT", f"/repos/{repo_slug}/collaborators/{user}", {"permission": "write"}, user=FORGE_ADMIN_USER)
+            self._must(204, "PUT", f"/repos/{repo_slug}/collaborators/{user}", {"permission": "write"}, user=self.admin_user)
 
     def oauth_access_token(self, user: str) -> str:
         """A Forgejo-issued OAuth2 access token of `user` (an RS256 JWT with `iat`/`exp`, 900 s), from the
@@ -225,18 +273,14 @@ class RealForgejo:
         )
         req.add_header("Content-Type", "application/json")
         req.add_header("Authorization", _basic(user, self._passwords[user]))
-        with urllib.request.urlopen(req, context=self._ctx, timeout=30) as resp:
+        with self._open.open(req, timeout=30) as resp:
             app = json.loads(resp.read())
 
         class _Stop(urllib.request.HTTPRedirectHandler):
             def redirect_request(self, *args: Any, **kwargs: Any) -> None:
                 return None
 
-        web = urllib.request.build_opener(
-            urllib.request.HTTPSHandler(context=self._ctx),
-            urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()),
-            _Stop,
-        )
+        web = _opener(self._ctx, self.tls_name, urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()), _Stop)
 
         def post(path: str, form: Mapping[str, str]) -> tuple[int, str]:
             try:
@@ -283,27 +327,33 @@ class RealForgejo:
         """Writes `files` on `branch` (cut from `base`), commits signed as `user`, pushes and returns the head SHA."""
         env = dict(
             self._gpg_env(),
-            GIT_CONFIG_COUNT="2",
+            GIT_CONFIG_COUNT="3",
             GIT_CONFIG_KEY_0="http.extraHeader",
             GIT_CONFIG_VALUE_0=f"Authorization: {_basic(user, self.tokens[user])}",
             GIT_CONFIG_KEY_1="http.sslCAInfo",
             GIT_CONFIG_VALUE_1=str(self.ca_path),
+            # With `tls_name`, git dials 127.0.0.1 under the name the certificate carries.
+            GIT_CONFIG_KEY_2="http.curloptResolve",
+            GIT_CONFIG_VALUE_2=f"{self.tls_name}:{self.port}:127.0.0.1" if self.tls_name else "",
         )
         git = [
             "git", "-C", str(self._checkout), "-c", f"user.name={user}", "-c", f"user.email={user}@forge.test",
             "-c", f"user.signingkey={self._signing_key}", "-c", "commit.gpgsign=true",
         ]
+        url = f"https://{self.tls_name or '127.0.0.1'}:{self.port}/{self.repo_slug}.git"
         if not self._checkout.exists():
             _run(["git", "init", "-q", "-b", branch, str(self._checkout)], env=env)
         else:
-            _run([*git, "checkout", "-q", "-B", branch, base], env=env)
+            # Cut from `base` as Forgejo holds it, with the pull requests merged since.
+            _run([*git, "fetch", "-q", url, base], env=env)
+            _run([*git, "checkout", "-q", "-B", branch, "FETCH_HEAD"], env=env)
         for rel, text in files.items():
             target = self._checkout / rel
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(text, encoding="utf-8")
         _run([*git, "add", "-A"], env=env)
         _run([*git, "commit", "-q", "-m", f"e2e: {branch}"], env=env)
-        _run([*git, "push", "-q", f"https://127.0.0.1:{self.port}/{self.repo_slug}.git", f"{branch}:{branch}"], env=env)
+        _run([*git, "push", "-q", url, f"{branch}:{branch}"], env=env)
         head = _run([*git, "rev-parse", "HEAD"], env=env).strip()
         # Forgejo records pushed branches asynchronously; a pull request needs the branch recorded.
         deadline = time.monotonic() + 30.0

@@ -1,0 +1,39 @@
+# Feature: WS8a, WS8b, WS8c
+# The host of the live probe `harness/probes/live_host`: a throwaway host cluster carrying the base of
+# `deploy/throwaway-host` at its default values, reached through `KUBECONFIG`. Every name the probe
+# makes, and every base service it uses, comes from this file.
+
+# The probe's own namespace: its registry, PostgreSQL, key service, kernel and controller.
+namespace: kl-live
+# Of everything the probe makes outside that namespace: Forgejo objects, cluster-scoped objects.
+prefix: kl-
+# Its one Stream; its namespace is `stream-<stream>` (SPEC.md section 4.4).
+stream: kl-hold
+installation: kl-live
+factory: kl-factory
+labelPrefix: kl-live.workspaces.example
+# The trust domain and the edge-token issuer of the probe's own throwaway PKI (no SPIRE, no Keycloak).
+trustDomain: kl-live.example.invalid
+issuer: https://id.kl-live.example.invalid/realms/kl-live
+# The node port of the probe's registry, through which the host's kubelet pulls the probe's images.
+registryNodePort: 30511
+# A StorageClass of the host that deletes its volumes with their claims.
+storageClass: local-path
+# The base's Prometheus: the query URL the controller meters with, and its Service for the probe's readback.
+metricsQueryUrl: http://prometheus.obs-sys.svc.cluster.local:9090/api/v1/query
+prometheus:
+  namespace: obs-sys
+  service: prometheus
+  port: 9090
+# The base's Forgejo: its Service and HTTPS port, the port and label of its pods (for the kernel's
+# egress), the pod and container its CLI runs in, and the ConfigMap of its roots.
+forgejo:
+  namespace: git-sys
+  service: forgejo
+  port: 443
+  targetPort: 3000
+  podLabel:
+    app.kubernetes.io/name: forgejo
+  pod: forgejo-0
+  container: forgejo
+  caConfigMap: git-ca
