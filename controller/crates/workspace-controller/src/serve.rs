@@ -1,10 +1,10 @@
 //! In-cluster controller runtime (`workspace-controller serve`).
 //!
-//! Feature: WS4a
+//! Feature: WS4a, WS6
 //!
 //! Coordinates structured JSON stderr logging, direct OpenTelemetry spans (with Mode C graceful
 //! degradation), `/healthz` and `/readyz` HTTP probes, namespace-scoped `Lease` leader election,
-//! and bounded `SIGTERM`/`SIGINT` graceful drain.
+//! leader-gated background reconciliation loops, and bounded `SIGTERM`/`SIGINT` graceful drain.
 
 use core::future::Future;
 use std::net::SocketAddr;
@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use k8s_openapi::jiff::Timestamp;
 use tokio::sync::{oneshot, watch};
+use tokio::task::JoinHandle;
 use workspace_model::LOCAL_OPERATIONAL_TASK_LABEL;
 use workspace_model::config::ControllerConfig;
 use workspace_model::error::ErrorClass;
@@ -24,6 +25,40 @@ use crate::telemetry::TelemetryGuard;
 
 /// Backoff interval after a non-retryable RBAC/configuration rejection (`401`/`403`/`422`).
 const REJECTED_BACKOFF: Duration = Duration::from_secs(10);
+
+/// Bounded wait for a leader-scoped background loop to stop on leadership loss.
+const WORKER_STEPDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Spawns leader-scoped background reconciliation work that stops cleanly when `cancel_rx`
+/// transitions to `true` (on leadership loss or `SIGTERM`).
+pub trait LeaderWorker: Send + Sync {
+    fn spawn_leader_loop(&self, cancel_rx: watch::Receiver<bool>) -> JoinHandle<()>;
+}
+
+struct NoopLeaderWorker;
+
+impl LeaderWorker for NoopLeaderWorker {
+    fn spawn_leader_loop(&self, _cancel_rx: watch::Receiver<bool>) -> JoinHandle<()> {
+        tokio::spawn(async {})
+    }
+}
+
+struct ActiveWorker {
+    cancel_tx: watch::Sender<bool>,
+    handle: JoinHandle<()>,
+}
+
+async fn stop_active_worker(slot: &mut Option<ActiveWorker>, timeout: Duration) {
+    if let Some(mut active) = slot.take() {
+        let _ = active.cancel_tx.send(true);
+        if tokio::time::timeout(timeout, &mut active.handle)
+            .await
+            .is_err()
+        {
+            active.handle.abort();
+        }
+    }
+}
 
 /// Pre-registered OS termination signal handle (`SIGTERM` / `SIGINT`).
 ///
@@ -145,6 +180,31 @@ where
     S: LeaseStore,
     F: Future<Output = ()>,
 {
+    run_serve_with_worker::<S, F, NoopLeaderWorker>(
+        config,
+        store,
+        shutdown_signal,
+        bound_addr_tx,
+        None,
+    )
+    .await
+}
+
+/// Runs the controller runtime with an optional leader-gated background [`LeaderWorker`] (e.g.,
+/// [`crate::identity::IdentityLeaderWorker`]) that starts upon acquiring the Lease and stops
+/// cleanly upon leadership loss or `SIGTERM`/`SIGINT` before Lease release.
+pub async fn run_serve_with_worker<S, F, W>(
+    config: ControllerConfig,
+    store: S,
+    shutdown_signal: F,
+    bound_addr_tx: Option<oneshot::Sender<SocketAddr>>,
+    leader_worker: Option<W>,
+) -> Result<(), ControllerError>
+where
+    S: LeaseStore,
+    F: Future<Output = ()>,
+    W: LeaderWorker,
+{
     let telemetry = TelemetryGuard::init(&config);
     let probe_state = ProbeState::new();
     let (probe_stop_tx, probe_stop_rx) = watch::channel(false);
@@ -176,6 +236,7 @@ where
     let mut is_leader = false;
     let mut may_still_hold_lease = false;
     let mut last_renewed_at: Option<Instant> = None;
+    let mut active_worker: Option<ActiveWorker> = None;
 
     tracing::info!(
         event = "controller_started",
@@ -213,6 +274,13 @@ where
                 may_still_hold_lease = true;
                 last_renewed_at = Some(now_mono);
                 probe_state.set_ready(true, true);
+                if active_worker.is_none()
+                    && let Some(ref worker) = leader_worker
+                {
+                    let (cancel_tx, cancel_rx) = watch::channel(false);
+                    let handle = worker.spawn_leader_loop(cancel_rx);
+                    active_worker = Some(ActiveWorker { cancel_tx, handle });
+                }
                 telemetry.in_operation_span(
                     "leader_election.acquired",
                     Some(LOCAL_OPERATIONAL_TASK_LABEL),
@@ -236,6 +304,13 @@ where
                 may_still_hold_lease = true;
                 last_renewed_at = Some(now_mono);
                 probe_state.set_ready(true, true);
+                if active_worker.is_none()
+                    && let Some(ref worker) = leader_worker
+                {
+                    let (cancel_tx, cancel_rx) = watch::channel(false);
+                    let handle = worker.spawn_leader_loop(cancel_rx);
+                    active_worker = Some(ActiveWorker { cancel_tx, handle });
+                }
                 tracing::debug!(
                     event = "leader_renewed",
                     namespace = %config.namespace,
@@ -248,6 +323,7 @@ where
                     is_leader = false;
                     may_still_hold_lease = false;
                     last_renewed_at = None;
+                    stop_active_worker(&mut active_worker, WORKER_STEPDOWN_TIMEOUT).await;
                     tracing::warn!(
                         event = "leader_lost",
                         namespace = %config.namespace,
@@ -271,6 +347,7 @@ where
                 if is_leader {
                     is_leader = false;
                     last_renewed_at = None;
+                    stop_active_worker(&mut active_worker, WORKER_STEPDOWN_TIMEOUT).await;
                 }
                 probe_state.set_ready(true, false);
                 tracing::warn!(
@@ -286,6 +363,7 @@ where
                 if is_leader && (deadline_exceeded || err.class() == ErrorClass::Invalid) {
                     is_leader = false;
                     last_renewed_at = None;
+                    stop_active_worker(&mut active_worker, WORKER_STEPDOWN_TIMEOUT).await;
                     tracing::warn!(
                         event = "leader_stepped_down",
                         reason = "renew_deadline_or_rejection",
@@ -329,15 +407,20 @@ where
     probe_state.set_ready(false, false);
 
     let grace_budget = Duration::from_secs(config.shutdown_grace_secs);
-    // Split the grace budget cleanly so lease release, probe drain, and OTel flush each get
-    // bounded time without starving one another even when `shutdown_grace_secs` is small.
+    // Split the grace budget cleanly so leader worker drain, lease release, probe drain, and OTel
+    // flush each get bounded time without starving one another.
+    let worker_budget =
+        (grace_budget / 4).clamp(Duration::from_millis(250), Duration::from_secs(2));
     let release_budget =
-        (grace_budget / 3).clamp(Duration::from_millis(250), Duration::from_secs(3));
-    let probe_budget = (grace_budget / 3).clamp(Duration::from_millis(250), Duration::from_secs(2));
+        (grace_budget / 4).clamp(Duration::from_millis(250), Duration::from_secs(3));
+    let probe_budget = (grace_budget / 4).clamp(Duration::from_millis(250), Duration::from_secs(2));
     let telemetry_budget =
-        (grace_budget / 3).clamp(Duration::from_millis(250), Duration::from_secs(2));
+        (grace_budget / 4).clamp(Duration::from_millis(250), Duration::from_secs(2));
 
     let drain_result = tokio::time::timeout(grace_budget, async {
+        // Stop leader-scoped reconciliation loops BEFORE releasing the Lease to avoid split-brain.
+        stop_active_worker(&mut active_worker, worker_budget).await;
+
         if may_still_hold_lease {
             let release_result =
                 tokio::time::timeout(release_budget, elector.release(&store, Timestamp::now()))

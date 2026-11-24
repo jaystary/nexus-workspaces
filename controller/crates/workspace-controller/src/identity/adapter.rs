@@ -1,0 +1,173 @@
+//! Replaceable Zentrale identity service adapter trait (`SPEC.md` §7.1, `W16`, `W18`).
+//!
+//! Feature: WS6
+
+use core::future::Future;
+
+use workspace_model::domain::StreamName;
+
+use crate::identity::jwks::PublicJwks;
+use crate::identity::{IdentityError, StreamSaIssuer};
+
+/// Maximum length of a rendered per-Stream client identifier (`schemas/contracts/identity.schema.json`).
+pub const MAX_CLIENT_ID_LEN: usize = 128;
+
+/// Placeholder token replaced by a Stream's validated name inside [`StreamClientIdTemplate`].
+pub const STREAM_PLACEHOLDER: &str = "{stream}";
+
+/// Default universal template mapping a Stream to its identity client identifier (`W7`).
+pub const DEFAULT_STREAM_CLIENT_ID_TEMPLATE: &str = "stream-{stream}";
+
+/// Validated template mapping a [`StreamName`] to a Stream-exclusive client identifier (`W7`, `W16`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamClientIdTemplate(String);
+
+impl StreamClientIdTemplate {
+    /// Parses and validates a client-id template.
+    ///
+    /// The template must contain `{stream}` so distinct Streams always map to distinct client IDs,
+    /// and may contain only safe identifier characters (`A-Za-z0-9._:-`) outside the placeholder.
+    pub fn parse(raw: &str) -> Result<Self, IdentityError> {
+        if !raw.contains(STREAM_PLACEHOLDER) {
+            return Err(IdentityError::InvalidConfig {
+                field: "clientIdTemplate",
+                reason: "must contain `{stream}` placeholder so every Stream gets a distinct client id",
+            });
+        }
+        // Reject multiple placeholders or stray braces.
+        let stripped = raw.replacen(STREAM_PLACEHOLDER, "", 1);
+        if stripped.contains('{') || stripped.contains('}') {
+            return Err(IdentityError::InvalidConfig {
+                field: "clientIdTemplate",
+                reason: "must contain exactly one `{stream}` placeholder and no other braces",
+            });
+        }
+        if !stripped
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+        {
+            return Err(IdentityError::InvalidConfig {
+                field: "clientIdTemplate",
+                reason: "static characters must be ASCII alphanumeric or one of '.', '_', '-', ':'",
+            });
+        }
+        // Verify even a 35-char Stream name stays within the 128-char contract limit.
+        if stripped.len() + workspace_model::MAX_STREAM_NAME_LEN > MAX_CLIENT_ID_LEN {
+            return Err(IdentityError::InvalidConfig {
+                field: "clientIdTemplate",
+                reason: "rendered client id may exceed 128 characters for a 35-character Stream name",
+            });
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    /// Renders the client identifier for `stream`.
+    #[must_use]
+    pub fn render(&self, stream: &StreamName) -> String {
+        self.0.replacen(STREAM_PLACEHOLDER, stream.as_str(), 1)
+    }
+
+    /// Borrows the raw template string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Default for StreamClientIdTemplate {
+    fn default() -> Self {
+        Self(DEFAULT_STREAM_CLIENT_ID_TEMPLATE.to_owned())
+    }
+}
+
+/// Outcome of an idempotent Stream static JWKS registration or rotation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpsertOutcome {
+    /// A new per-Stream client static JWKS registration was created.
+    Created,
+    /// An existing per-Stream client static JWKS registration was updated (e.g., key rotation).
+    Updated,
+    /// Existing registration already matched the fetched public JWKS (zero admin writes).
+    Unchanged,
+}
+
+/// Outcome of removing a Stream's static JWKS registration (`detached` lifecycle, `SPEC.md` §4.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteOutcome {
+    /// Existing registration was deleted cleanly.
+    Deleted,
+    /// Registration was already absent (idempotent no-op).
+    NotFound,
+}
+
+/// Replaceable Zentrale identity service adapter behind the `SPEC.md` §7.1 contract (`W18`).
+///
+/// Replacing the identity service changes only the installation configuration and the
+/// implementation of this trait; declaration schemas and reconciliation logic stay unchanged.
+pub trait IdentityAdapter: Send + Sync {
+    /// Registers or rotates the Stream's static public JWKS bound **exclusively** to that Stream's
+    /// client and unique issuer `https://sa.<stream>.<entry.domain>` (`W16`).
+    ///
+    /// Implementations must be idempotent: when the already-registered JWKS and issuer match,
+    /// return [`UpsertOutcome::Unchanged`] without issuing mutating admin writes.
+    fn upsert_stream_client_jwks(
+        &self,
+        stream: &StreamName,
+        issuer: &StreamSaIssuer,
+        jwks: &PublicJwks,
+    ) -> impl Future<Output = Result<UpsertOutcome, IdentityError>> + Send;
+
+    /// Removes the Stream's identity registration cleanly (`detached` lifecycle, `SPEC.md` §4.6).
+    ///
+    /// Must treat an already-absent registration (`404 Not Found`) as [`DeleteOutcome::NotFound`].
+    fn delete_stream_client_jwks(
+        &self,
+        stream: &StreamName,
+    ) -> impl Future<Output = Result<DeleteOutcome, IdentityError>> + Send;
+
+    /// Read-only probe returning whether the Stream currently has an active identity registration
+    /// (supports `detached` live-absence verification in `SPEC.md` §4.6).
+    fn has_stream_client_jwks(
+        &self,
+        stream: &StreamName,
+    ) -> impl Future<Output = Result<bool, IdentityError>> + Send;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_id_template_validates_placeholder_and_renders_distinct_ids() {
+        let tmpl = StreamClientIdTemplate::parse("stream-{stream}-workload").unwrap();
+        let a = StreamName::parse("alpha").unwrap();
+        let b = StreamName::parse("beta").unwrap();
+        assert_eq!(tmpl.render(&a), "stream-alpha-workload");
+        assert_eq!(tmpl.render(&b), "stream-beta-workload");
+        assert_ne!(tmpl.render(&a), tmpl.render(&b));
+
+        assert_eq!(
+            StreamClientIdTemplate::parse("static-global-client")
+                .unwrap_err()
+                .code(),
+            "identity-config-invalid"
+        );
+        assert_eq!(
+            StreamClientIdTemplate::parse("stream-{stream}-{other}")
+                .unwrap_err()
+                .code(),
+            "identity-config-invalid"
+        );
+        assert_eq!(
+            StreamClientIdTemplate::parse("stream/{stream}")
+                .unwrap_err()
+                .code(),
+            "identity-config-invalid"
+        );
+        let too_long = format!("{}-{{stream}}", "x".repeat(100));
+        assert_eq!(
+            StreamClientIdTemplate::parse(&too_long).unwrap_err().code(),
+            "identity-config-invalid"
+        );
+    }
+}
