@@ -1262,7 +1262,6 @@ def run_full_throwaway_probe(
     # Step 1: WS0c preflight validation (catalog dry-run + live host cluster checks when not dry_run).
     preflight_summary = run_ws0c_preflight(
         profile="throwaway-probe-host",
-        dry_run=True,
         checks_path=preflight_checks_path,
         no_doc_parity=(preflight_checks_path is not None),
     )
