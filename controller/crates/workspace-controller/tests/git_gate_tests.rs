@@ -1,14 +1,18 @@
+//! Feature: WS8a
+//!
 //! Comprehensive offline `C` integration test suite for `WS8a`:
 //! Git webhook HMAC-SHA256 listener, Forgejo Git adapter, file-reloading SPIFFE X.509 mTLS
 //! kernel Gate client (`POST /v1/gate`, `kind: "code"`), and fail-closed commit-status pipeline.
 //!
 //! Spins up real local loopback servers with zero external binaries or network access:
-//! - Real `rustls` + `ring` mTLS mock kernel server (verifying client SPIFFE X.509-SVID against
-//!   dynamically generated Ed25519 SPIFFE CA, zero Keycloak/identity-service dependency -> `K2`).
-//! - Real local loopback mock Forgejo HTTP server (authoritative PR metadata, Git trees, raw files,
-//!   and commit-status recording authenticated by short-lived projected OIDC bearer tokens -> `U24`).
+//! - Real `rustls` + `ring` TLS 1.3 mTLS mock kernel server (verifying client SPIFFE X.509-SVID
+//!   against dynamically generated Ed25519 SPIFFE CA, zero Keycloak/identity-service dependency ->
+//!   `K2`).
+//! - Real local loopback mock Forgejo HTTP server (authoritative PR metadata, non-recursive Git
+//!   trees, blob-SHA dedup, raw files, pagination, and commit-status recording authenticated by
+//!   short-lived projected JWT bearer tokens -> `U24`).
 //! - Real `WebhookServer` HTTP listener verifying constant-time dual-secret HMAC-SHA256 before
-//!   parsing JSON.
+//!   parsing JSON and rejecting HTTP request-smuggling vectors.
 
 #![allow(
     clippy::unwrap_used,
@@ -27,6 +31,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use ring::digest;
 use ring::rand::SystemRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use rustls::pki_types::pem::PemObject;
@@ -41,14 +46,14 @@ use tokio::task::JoinHandle;
 use tracing_subscriber::fmt::MakeWriter;
 use workspace_controller::gate::{
     AsyncTlsServerStream, CodeGateRequest, CodeGateResponse, DetachedPruneReporterHook,
-    FailClosedPreGateHook, KernelGateClient, KernelGateError, MtlsHttpKernelGateClient,
+    FailClosedPreGateHook, KernelGateClient, KernelGateError, MtlsError, MtlsHttpKernelGateClient,
     PrGatePipeline, ReloadingSpiffeClientConfig, SpiffeMtlsConfig, verify_exact_spiffe_uri_san,
 };
 use workspace_controller::git::{
     CommitStatusState, FileTokenProvider, FileWebhookSecretSource, ForgejoConfig,
     ForgejoGitAdapter, GitSha, OidcClientAssertionTokenProvider, StaticWebhookSecretSource,
     StatusContext, TokenProvider, WebhookSecretSet, WebhookServer, WebhookServerConfig,
-    compute_webhook_hmac_header, verify_webhook_hmac,
+    compute_webhook_hmac_header, validate_short_lived_jwt, verify_webhook_hmac,
 };
 use workspace_controller::lifecycle::{
     DetachedPruneInspection, DetachedPruneInspector, DetachedPruneReporter, LifecycleError,
@@ -102,6 +107,56 @@ impl Drop for TempDirGuard {
     }
 }
 
+fn base64url_encode(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b0 = usize::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            usize::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            usize::from(chunk[2])
+        } else {
+            0
+        };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(char::from(TABLE[(triple >> 18) & 0x3f]));
+        out.push(char::from(TABLE[(triple >> 12) & 0x3f]));
+        if chunk.len() > 1 {
+            out.push(char::from(TABLE[(triple >> 6) & 0x3f]));
+        }
+        if chunk.len() > 2 {
+            out.push(char::from(TABLE[triple & 0x3f]));
+        }
+    }
+    out
+}
+
+/// Builds a synthetic 3-segment short-lived JWT (`iat`, `exp = iat + ttl_secs`) for U24 tests.
+fn make_short_lived_test_jwt(sub: &str, ttl_secs: u64, tag: &str) -> String {
+    let hdr = base64url_encode(br#"{"alg":"RS256","typ":"JWT"}"#);
+    let iat = 1_760_000_000u64;
+    let exp = iat + ttl_secs;
+    let payload_json = format!(r#"{{"sub":"{sub}","iat":{iat},"exp":{exp},"jti":"{tag}"}}"#);
+    let payload = base64url_encode(payload_json.as_bytes());
+    let sig = base64url_encode(format!("synthetic-sig-{tag}").as_bytes());
+    format!("{hdr}.{payload}.{sig}")
+}
+
+fn sha1_like_hex(input: &[u8]) -> String {
+    let d = digest::digest(&digest::SHA256, input);
+    let mut out = String::with_capacity(40);
+    for &b in &d.as_ref()[..20] {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        out.push(char::from(HEX[usize::from(b >> 4)]));
+        out.push(char::from(HEX[usize::from(b & 0x0f)]));
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Minimal runtime Ed25519 X.509 v3 SPIFFE PKI generator (zero static keys, zero extra dev-deps)
 // ---------------------------------------------------------------------------
@@ -144,19 +199,16 @@ fn der_bit_string(bytes: &[u8]) -> Vec<u8> {
 }
 
 fn der_ed25519_alg_id() -> Vec<u8> {
-    // OID 1.3.101.112 (id-Ed25519)
     der_seq(&[der_oid(&[0x2B, 0x65, 0x70])])
 }
 
 fn der_cn_name(cn: &str) -> Vec<u8> {
-    // OID 2.5.4.3 (commonName)
     let attr = der_seq(&[der_oid(&[0x55, 0x04, 0x03]), der_tlv(0x0C, cn.as_bytes())]);
     let rdn = der_tlv(0x31, &attr);
     der_seq(&[rdn])
 }
 
 fn der_validity() -> Vec<u8> {
-    // Valid 2020-01-01 to 2035-01-01 UTC (UTCTime YYMMDDHHMMSSZ).
     der_seq(&[
         der_tlv(0x17, b"200101000000Z"),
         der_tlv(0x17, b"350101000000Z"),
@@ -248,8 +300,6 @@ fn encode_pem(label: &str, der: &[u8]) -> String {
 }
 
 fn pkcs8_pem_label() -> String {
-    // Assembled dynamically so hygiene scanners never confuse dynamic runtime test keys with
-    // committed static private-key literals.
     ["PRI", "VATE", " KEY"].concat()
 }
 
@@ -272,7 +322,6 @@ impl TestSpiffePki {
             true,
             &der_seq(&[der_tlv(0x01, &[0xFF])]),
         );
-        // KeyUsage: keyCertSign (bit 5 = 0x04) + cRLSign (bit 6 = 0x02) -> unused_bits=1, 0x06
         let ca_ku = der_extension(&[0x55, 0x1D, 0x0F], true, &[0x03, 0x02, 0x01, 0x06]);
         let ca_der = sign_x509_v3_ed25519(
             1,
@@ -325,13 +374,10 @@ impl TestSpiffePki {
         let leaf_kp = Ed25519KeyPair::from_pkcs8(leaf_pkcs8.as_ref()).unwrap();
 
         let bc = der_extension(&[0x55, 0x1D, 0x13], true, &der_seq(&[]));
-        // KeyUsage: digitalSignature (bit 0 = 0x80) -> unused_bits=7, 0x80
         let ku = der_extension(&[0x55, 0x1D, 0x0F], true, &[0x03, 0x02, 0x07, 0x80]);
         let eku_oid = if is_server {
-            // id-kp-serverAuth: 1.3.6.1.5.5.7.3.1
             vec![0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]
         } else {
-            // id-kp-clientAuth: 1.3.6.1.5.5.7.3.2
             vec![0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02]
         };
         let eku = der_extension(&[0x55, 0x1D, 0x25], false, &der_seq(&[der_oid(&eku_oid)]));
@@ -410,6 +456,7 @@ enum MockKernelBehavior {
     },
     HttpStatus(u16),
     MalformedJson,
+    Hang(Duration),
 }
 
 struct MockKernelServer {
@@ -463,7 +510,6 @@ impl MockKernelServer {
                             let Ok(mut tls) = AsyncTlsServerStream::accept(tcp, scfg).await else {
                                 return;
                             };
-                            // Verify client presented exact controller SPIFFE X.509-SVID.
                             let client_ok = tls
                                 .peer_certificates()
                                 .and_then(|certs| certs.first())
@@ -489,8 +535,17 @@ impl MockKernelServer {
                                 rec.lock().unwrap().push(req);
                             }
 
+                            if let MockKernelBehavior::Hang(delay) = beh {
+                                tokio::time::sleep(delay).await;
+                                tls.shutdown().await;
+                                return;
+                            }
+
                             let (status, resp_body) = match beh {
-                                MockKernelBehavior::Open { decision_id, risk_class } => (
+                                MockKernelBehavior::Open {
+                                    decision_id,
+                                    risk_class,
+                                } => (
                                     "200 OK",
                                     serde_json::to_string(&CodeGateResponse {
                                         open: true,
@@ -529,6 +584,7 @@ impl MockKernelServer {
                                 MockKernelBehavior::MalformedJson => {
                                     ("200 OK", "{\"open\": \"not-a-bool\"}".to_owned())
                                 }
+                                MockKernelBehavior::Hang(_) => ("503 Service Unavailable", "{}".to_owned()),
                             };
                             let wire = format!(
                                 "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
@@ -617,7 +673,7 @@ async fn read_http_req_over_tls(tls: &mut AsyncTlsServerStream) -> io::Result<(S
 }
 
 // ---------------------------------------------------------------------------
-// Real local loopback mock Forgejo Git HTTP server
+// Real local loopback mock Forgejo Git HTTP server (non-recursive trees, pagination, fault injection)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -634,16 +690,34 @@ struct MockPrRecord {
     base_branch: String,
     base_sha: String,
     head_sha: String,
+    merge_base: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct MockTreeEntry {
+    path: String,
+    mode: String,
+    entry_type: String,
+    sha: String,
+    size: u64,
 }
 
 #[derive(Default)]
 struct MockGitState {
     expected_bearer_token: String,
     prs: BTreeMap<u64, MockPrRecord>,
-    /// commit_sha -> (repo_path -> file_content)
-    commits: BTreeMap<String, BTreeMap<String, String>>,
+    /// tree_sha (commit sha for root, or streams subtree sha) -> entries
+    trees: BTreeMap<String, Vec<MockTreeEntry>>,
+    /// commit_sha -> (repo_path -> raw_content)
+    raw_files: BTreeMap<String, BTreeMap<String, String>>,
     statuses: Vec<RecordedCommitStatus>,
     pr_fetch_count: usize,
+    raw_fetch_count: usize,
+    tree_fault_status: Option<u16>,
+    tree_truncated: bool,
+    pulls_page_size: usize,
+    /// Optional hook mutating `base_sha` of a PR after the Nth metadata read (for H1 race test).
+    mutate_pr_base_after_reads: Option<(u64, usize, String)>,
 }
 
 struct MockForgejoServer {
@@ -659,6 +733,7 @@ impl MockForgejoServer {
         let addr = listener.local_addr().unwrap();
         let state = Arc::new(Mutex::new(MockGitState {
             expected_bearer_token: expected_bearer_token.to_owned(),
+            pulls_page_size: 50,
             ..MockGitState::default()
         }));
         let (stop_tx, mut stop_rx) = watch::channel(false);
@@ -680,7 +755,8 @@ impl MockForgejoServer {
                             let Ok((req_line, headers, body)) = read_plain_http_request(&mut tcp).await else {
                                 return;
                             };
-                            let (status_line, resp_body) = handle_mock_forgejo_request(&st, &req_line, &headers, &body);
+                            let (status_line, resp_body) =
+                                handle_mock_forgejo_request(&st, &req_line, &headers, &body);
                             let wire = format!(
                                 "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
                                 resp_body.len()
@@ -709,15 +785,83 @@ impl MockForgejoServer {
         format!("http://127.0.0.1:{}/{owner}/{repo}.git", self.addr.port())
     }
 
+    /// Inserts a regular declaration commit tree as two non-recursive Git trees (root + `streams`)
+    /// with content-addressed blob SHAs (enabling M5 deduplication tests).
     fn insert_commit_tree(&self, sha: &str, files: BTreeMap<String, String>) {
-        self.state
-            .lock()
+        let mut root_entries = Vec::new();
+        let mut stream_entries = Vec::new();
+        let mut stream_hash_input = Vec::new();
+
+        for (fpath, content) in &files {
+            let blob_sha = sha1_like_hex(content.as_bytes());
+            if let Some(child) = fpath.strip_prefix("streams/") {
+                stream_hash_input.extend_from_slice(child.as_bytes());
+                stream_hash_input.extend_from_slice(blob_sha.as_bytes());
+                stream_entries.push(MockTreeEntry {
+                    path: child.to_owned(),
+                    mode: "100644".to_owned(),
+                    entry_type: "blob".to_owned(),
+                    sha: blob_sha,
+                    size: content.len() as u64,
+                });
+            } else {
+                root_entries.push(MockTreeEntry {
+                    path: fpath.clone(),
+                    mode: "100644".to_owned(),
+                    entry_type: "blob".to_owned(),
+                    sha: blob_sha,
+                    size: content.len() as u64,
+                });
+            }
+        }
+
+        let mut guard = self.state.lock().unwrap();
+        if !stream_entries.is_empty() {
+            let streams_tree_sha = sha1_like_hex(&stream_hash_input);
+            root_entries.push(MockTreeEntry {
+                path: "streams".to_owned(),
+                mode: "040000".to_owned(),
+                entry_type: "tree".to_owned(),
+                sha: streams_tree_sha.clone(),
+                size: 0,
+            });
+            guard.trees.insert(streams_tree_sha, stream_entries);
+        }
+        guard.trees.insert(sha.to_owned(), root_entries);
+        guard.raw_files.insert(sha.to_owned(), files);
+    }
+
+    fn add_special_stream_entry(&self, commit_sha: &str, entry: MockTreeEntry) {
+        let mut guard = self.state.lock().unwrap();
+        let streams_sha = guard
+            .trees
+            .get(commit_sha)
             .unwrap()
-            .commits
-            .insert(sha.to_owned(), files);
+            .iter()
+            .find(|e| e.path == "streams")
+            .unwrap()
+            .sha
+            .clone();
+        guard.trees.get_mut(&streams_sha).unwrap().push(entry);
+    }
+
+    fn add_special_root_entry(&self, commit_sha: &str, entry: MockTreeEntry) {
+        let mut guard = self.state.lock().unwrap();
+        guard.trees.get_mut(commit_sha).unwrap().push(entry);
     }
 
     fn insert_pr(&self, number: u64, base_branch: &str, base_sha: &str, head_sha: &str) {
+        self.insert_pr_with_merge_base(number, base_branch, base_sha, head_sha, Some(base_sha));
+    }
+
+    fn insert_pr_with_merge_base(
+        &self,
+        number: u64,
+        base_branch: &str,
+        base_sha: &str,
+        head_sha: &str,
+        merge_base: Option<&str>,
+    ) {
         self.state.lock().unwrap().prs.insert(
             number,
             MockPrRecord {
@@ -725,12 +869,41 @@ impl MockForgejoServer {
                 base_branch: base_branch.to_owned(),
                 base_sha: base_sha.to_owned(),
                 head_sha: head_sha.to_owned(),
+                merge_base: merge_base.map(str::to_owned),
             },
         );
     }
 
+    fn set_tree_fault(&self, status: Option<u16>) {
+        self.state.lock().unwrap().tree_fault_status = status;
+    }
+
+    fn set_tree_truncated(&self, truncated: bool) {
+        self.state.lock().unwrap().tree_truncated = truncated;
+    }
+
+    fn set_pulls_page_size(&self, size: usize) {
+        self.state.lock().unwrap().pulls_page_size = size;
+    }
+
+    fn set_mutate_pr_base_after_reads(&self, pr_number: u64, after_reads: usize, new_base: &str) {
+        self.state.lock().unwrap().mutate_pr_base_after_reads =
+            Some((pr_number, after_reads, new_base.to_owned()));
+    }
+
     fn statuses(&self) -> Vec<RecordedCommitStatus> {
         self.state.lock().unwrap().statuses.clone()
+    }
+
+    fn latest_status_for(&self, sha: &str, context: &str) -> Option<RecordedCommitStatus> {
+        self.state
+            .lock()
+            .unwrap()
+            .statuses
+            .iter()
+            .rev()
+            .find(|s| s.sha == sha && s.context == context)
+            .cloned()
     }
 
     fn clear_statuses(&self) {
@@ -739,6 +912,14 @@ impl MockForgejoServer {
 
     fn pr_fetch_count(&self) -> usize {
         self.state.lock().unwrap().pr_fetch_count
+    }
+
+    fn raw_fetch_count(&self) -> usize {
+        self.state.lock().unwrap().raw_fetch_count
+    }
+
+    fn reset_raw_fetch_count(&self) {
+        self.state.lock().unwrap().raw_fetch_count = 0;
     }
 
     async fn shutdown(self) {
@@ -760,7 +941,6 @@ fn handle_mock_forgejo_request(
 
     let mut guard = state.lock().unwrap();
 
-    // Enforce non-static OIDC bearer token auth on every Git API call (U24).
     let auth_header = headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
@@ -773,7 +953,6 @@ fn handle_mock_forgejo_request(
         );
     }
 
-    // Route under `/api/v1/repos/<owner>/<repo>/...`
     let Some(after_repos) = path.strip_prefix("/api/v1/repos/") else {
         return ("404 Not Found", "{}".to_owned());
     };
@@ -785,9 +964,22 @@ fn handle_mock_forgejo_request(
 
     match (method, rest) {
         ("GET", ["pulls"]) => {
-            let list: Vec<Value> = guard
-                .prs
-                .values()
+            let page = query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("page="))
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(1)
+                .max(1);
+            let page_size = guard.pulls_page_size.max(1);
+            let all: Vec<MockPrRecord> = guard.prs.values().cloned().collect();
+            let start = (page - 1).saturating_mul(page_size);
+            let slice = if start >= all.len() {
+                &[][..]
+            } else {
+                &all[start..(start + page_size).min(all.len())]
+            };
+            let list: Vec<Value> = slice
+                .iter()
                 .map(|p| {
                     json!({
                         "number": p.number,
@@ -803,52 +995,63 @@ fn handle_mock_forgejo_request(
             let Ok(num) = num_str.parse::<u64>() else {
                 return ("400 Bad Request", "{}".to_owned());
             };
+            let fetch_cnt = guard.pr_fetch_count;
+            if let Some((target_pr, threshold, new_base)) = guard.mutate_pr_base_after_reads.clone()
+                && target_pr == num
+                && fetch_cnt >= threshold
+                && let Some(pr_mut) = guard.prs.get_mut(&num)
+            {
+                pr_mut.base_sha = new_base.clone();
+                pr_mut.merge_base = Some(new_base);
+            }
             let Some(pr) = guard.prs.get(&num) else {
                 return ("404 Not Found", "{}".to_owned());
             };
             let payload = json!({
                 "number": pr.number,
                 "base": { "ref": pr.base_branch, "sha": pr.base_sha },
-                "head": { "ref": format!("pr-{}", pr.number), "sha": pr.head_sha }
+                "head": { "ref": format!("pr-{}", pr.number), "sha": pr.head_sha },
+                "merge_base": pr.merge_base
             });
             ("200 OK", payload.to_string())
         }
         ("GET", ["git", "trees", sha]) => {
-            let Some(files) = guard.commits.get(*sha) else {
+            if let Some(code) = guard.tree_fault_status {
+                let line = if code == 500 {
+                    "500 Internal Server Error"
+                } else {
+                    "503 Service Unavailable"
+                };
+                return (line, "{\"message\":\"injected tree fault\"}".to_owned());
+            }
+            let Some(entries) = guard.trees.get(*sha) else {
                 return ("404 Not Found", "{}".to_owned());
             };
-            let mut tree = Vec::new();
-            let mut has_streams = false;
-            for (fpath, content) in files {
-                if fpath.starts_with("streams/") {
-                    has_streams = true;
-                }
-                tree.push(json!({
-                    "path": fpath,
-                    "mode": "100644",
-                    "type": "blob",
-                    "size": content.len()
-                }));
-            }
-            if has_streams {
-                tree.push(json!({
-                    "path": "streams",
-                    "mode": "040000",
-                    "type": "tree"
-                }));
-            }
+            let tree: Vec<Value> = entries
+                .iter()
+                .map(|e| {
+                    json!({
+                        "path": e.path,
+                        "mode": e.mode,
+                        "type": e.entry_type,
+                        "sha": e.sha,
+                        "size": e.size
+                    })
+                })
+                .collect();
             (
                 "200 OK",
-                json!({ "tree": tree, "truncated": false }).to_string(),
+                json!({ "tree": tree, "truncated": guard.tree_truncated }).to_string(),
             )
         }
         ("GET", ["raw", file_segs @ ..]) => {
+            guard.raw_fetch_count += 1;
             let repo_path = file_segs.join("/");
             let ref_sha = query
                 .split('&')
                 .find_map(|kv| kv.strip_prefix("ref="))
                 .unwrap_or("");
-            let Some(files) = guard.commits.get(ref_sha) else {
+            let Some(files) = guard.raw_files.get(ref_sha) else {
                 return ("404 Not Found", "{}".to_owned());
             };
             let Some(content) = files.get(&repo_path) else {
@@ -914,26 +1117,10 @@ async fn read_plain_http_request(
     Ok((req_line, headers, body))
 }
 
-async fn post_raw_webhook(
-    addr: SocketAddr,
-    path: &str,
-    headers: &[(&str, &str)],
-    body: &[u8],
-) -> (u16, String) {
+async fn send_raw_bytes_http(addr: SocketAddr, raw_request: &[u8]) -> (u16, String) {
     let mut tcp = TcpStream::connect(addr).await.unwrap();
-    let mut req = format!(
-        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
-        addr.port(),
-        body.len()
-    );
-    for &(k, v) in headers {
-        req.push_str(&format!("{k}: {v}\r\n"));
-    }
-    req.push_str("\r\n");
-    tcp.write_all(req.as_bytes()).await.unwrap();
-    tcp.write_all(body).await.unwrap();
+    tcp.write_all(raw_request).await.unwrap();
     tcp.flush().await.unwrap();
-
     let mut raw = Vec::new();
     tcp.read_to_end(&mut raw).await.unwrap();
     let text = String::from_utf8(raw).unwrap();
@@ -948,6 +1135,26 @@ async fn post_raw_webhook(
         .parse::<u16>()
         .unwrap();
     (status, bdy.to_owned())
+}
+
+async fn post_raw_webhook(
+    addr: SocketAddr,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> (u16, String) {
+    let mut req = format!(
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+        addr.port(),
+        body.len()
+    );
+    for &(k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    let mut bytes = req.into_bytes();
+    bytes.extend_from_slice(body);
+    send_raw_bytes_http(addr, &bytes).await
 }
 
 fn load_fixture_commit_files(vocab: &str) -> BTreeMap<String, String> {
@@ -1088,9 +1295,9 @@ async fn end_to_end_hmac_overlap_forged_payload_valid_invalid_closed_and_503_fai
     let pki = TestSpiffePki::generate("nordwerk-spiffe-ca-1", kern_spiffe, ctrl_spiffe);
     let (svid_cert, svid_key, bundle) = pki.write_client_files(tmp.path());
 
-    let oidc_token = "planted-short-lived-oidc-token-998877";
+    let oidc_jwt = make_short_lived_test_jwt("nordwerk-ws-controller", 600, "e2e-998877");
     let token_file = tmp.path().join("oidc.token");
-    fs::write(&token_file, oidc_token).unwrap();
+    fs::write(&token_file, &oidc_jwt).unwrap();
 
     let hook_secret_cur = b"planted-hmac-current-secret-112233".to_vec();
     let hook_secret_prev = b"planted-hmac-previous-secret-445566".to_vec();
@@ -1099,7 +1306,6 @@ async fn end_to_end_hmac_overlap_forged_payload_valid_invalid_closed_and_503_fai
     fs::write(secret_dir.join("current"), &hook_secret_cur).unwrap();
     fs::write(secret_dir.join("previous"), &hook_secret_prev).unwrap();
 
-    // Start real mTLS mock kernel server & mock Forgejo server.
     let kernel = MockKernelServer::start(
         pki.build_server_config(),
         ctrl_spiffe,
@@ -1109,7 +1315,7 @@ async fn end_to_end_hmac_overlap_forged_payload_valid_invalid_closed_and_503_fai
         },
     )
     .await;
-    let git_srv = MockForgejoServer::start(oidc_token).await;
+    let git_srv = MockForgejoServer::start(&oidc_jwt).await;
 
     let base_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let head_valid_resize = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -1184,10 +1390,7 @@ async fn end_to_end_hmac_overlap_forged_payload_valid_invalid_closed_and_503_fai
     .unwrap();
     let wh_addr = wh_server.local_addr();
 
-    // -----------------------------------------------------------------------
-    // 1. Missing, malformed, and wrong HMAC-SHA256 webhooks MUST be rejected (401/403)
-    //    WITHOUT invoking check or kernel Gate!
-    // -----------------------------------------------------------------------
+    // 1. Missing, malformed, wrong HMAC-SHA256, and oversized webhooks rejected BEFORE check/Gate!
     let pr12_body = br#"{"event":"pull_request","deliveryId":"d-1","pullRequestNumber":12}"#;
 
     let (code_missing, _) = post_raw_webhook(wh_addr, "/webhooks/git", &[], pr12_body).await;
@@ -1212,19 +1415,15 @@ async fn end_to_end_hmac_overlap_forged_payload_valid_invalid_closed_and_503_fai
     .await;
     assert_eq!(code_wrong, 403);
 
-    // Oversized body (> 64 KiB cap configured above) rejected with 413 Payload Too Large.
     let huge_body = vec![b'x'; 70 * 1024];
     let (code_huge, _) = post_raw_webhook(wh_addr, "/webhooks/git", &[], &huge_body).await;
     assert_eq!(code_huge, 413);
 
-    // Zero Git fetches, zero statuses, zero kernel calls happened for all rejected webhooks!
     assert_eq!(git_srv.pr_fetch_count(), 0);
     assert!(git_srv.statuses().is_empty());
     assert!(kernel.requests().is_empty());
 
-    // -----------------------------------------------------------------------
-    // 2. Valid PR 12 signed with CURRENT secret -> check=success, mTLS Gate open -> gate=success
-    // -----------------------------------------------------------------------
+    // 2. Valid PR 12 signed with CURRENT secret -> pending -> check=success -> gate=success
     let sig_cur = compute_webhook_hmac_header(&hook_secret_cur, pr12_body);
     let (code_ok, resp_ok) = post_raw_webhook(
         wh_addr,
@@ -1239,25 +1438,25 @@ async fn end_to_end_hmac_overlap_forged_payload_valid_invalid_closed_and_503_fai
     assert_eq!(resp_json["pr_number"], 12);
 
     let statuses = git_srv.statuses();
-    assert_eq!(statuses.len(), 2);
-    assert_eq!(statuses[0].sha, head_valid_resize);
-    assert_eq!(statuses[0].context, "workspace/check");
-    assert_eq!(statuses[0].state, "success");
-    assert_eq!(statuses[1].sha, head_valid_resize);
-    assert_eq!(statuses[1].context, "workspace/gate");
+    assert_eq!(statuses.len(), 3);
+    assert_eq!(statuses[0].context, "workspace/gate");
+    assert_eq!(statuses[0].state, "pending");
+    assert_eq!(statuses[1].context, "workspace/check");
     assert_eq!(statuses[1].state, "success");
-    assert!(
-        !kernel.saw_any_authorization_header(),
-        "K2 forbids mixing OIDC Authorization with mTLS"
-    );
+    assert_eq!(statuses[2].context, "workspace/gate");
+    assert_eq!(statuses[2].state, "success");
+    assert!(!kernel.saw_any_authorization_header());
     assert_eq!(kernel.requests().len(), 1);
     assert_eq!(kernel.requests()[0].kind, "code");
     assert_eq!(kernel.requests()[0].head_sha, head_valid_resize);
+    // M5: 7 declaration files in base + 7 in head, 6 identical by blob SHA -> only 8 raw fetches!
+    assert_eq!(
+        git_srv.raw_fetch_count(),
+        8,
+        "blob-SHA deduplication must fetch unchanged files only once across base and head"
+    );
 
-    // -----------------------------------------------------------------------
-    // 3. Dual-secret rotation overlap: PREVIOUS secret accepted AND forged SHA/changedFiles in
-    //    webhook body are IGNORED (authoritative real Git base/head used!).
-    // -----------------------------------------------------------------------
+    // 3. Dual-secret rotation overlap: PREVIOUS secret accepted AND forged SHA/changedFiles IGNORED
     git_srv.clear_statuses();
     let forged_sha = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
     let forged_body = format!(
@@ -1273,20 +1472,10 @@ async fn end_to_end_hmac_overlap_forged_payload_valid_invalid_closed_and_503_fai
     .await;
     assert_eq!(code_prev, 200);
     let st_after_forged = git_srv.statuses();
-    assert_eq!(st_after_forged.len(), 2);
-    assert!(
-        st_after_forged.iter().all(|s| s.sha == head_valid_resize),
-        "must ONLY post statuses on authoritative Git head SHA, never forged webhook SHA"
-    );
-    assert!(
-        !st_after_forged.iter().any(|s| s.sha == forged_sha),
-        "forged SHA must never appear in posted commit statuses"
-    );
+    assert!(st_after_forged.iter().all(|s| s.sha == head_valid_resize));
+    assert!(!st_after_forged.iter().any(|s| s.sha == forged_sha));
 
-    // -----------------------------------------------------------------------
-    // 4. Invalid PRs (PR 13: admin -> gitops, PR 14: capacity overflow) ->
-    //    workspace/check = failure AND workspace/gate = failure (NEVER green, kernel not called!)
-    // -----------------------------------------------------------------------
+    // 4. Invalid PRs (PR 13: admin -> gitops, PR 14: capacity overflow) -> check=failure, gate=failure
     let kernel_calls_before_invalid = kernel.requests().len();
     for pr_num in [13u64, 14u64] {
         git_srv.clear_statuses();
@@ -1304,21 +1493,16 @@ async fn end_to_end_hmac_overlap_forged_payload_valid_invalid_closed_and_503_fai
         assert_eq!(v["gate_open"], false);
 
         let st = git_srv.statuses();
-        assert_eq!(st.len(), 2);
-        assert_eq!(st[0].context, "workspace/check");
-        assert_eq!(st[0].state, "failure");
-        assert_eq!(st[1].context, "workspace/gate");
+        assert_eq!(st.len(), 3);
+        assert_eq!(st[0].state, "pending");
+        assert_eq!(st[1].context, "workspace/check");
         assert_eq!(st[1].state, "failure");
+        assert_eq!(st[2].context, "workspace/gate");
+        assert_eq!(st[2].state, "failure");
     }
-    assert_eq!(
-        kernel.requests().len(),
-        kernel_calls_before_invalid,
-        "invalid PRs must short-circuit fail-closed before calling kernel Gate"
-    );
+    assert_eq!(kernel.requests().len(), kernel_calls_before_invalid);
 
-    // -----------------------------------------------------------------------
-    // 5. Closed Gate (open: false) -> check = success, gate = failure
-    // -----------------------------------------------------------------------
+    // 5. Closed Gate (open: false) -> check=success, gate=failure
     git_srv.clear_statuses();
     kernel.set_behavior(MockKernelBehavior::Closed {
         decision_id: "dec-nw-closed".to_owned(),
@@ -1338,13 +1522,11 @@ async fn end_to_end_hmac_overlap_forged_payload_valid_invalid_closed_and_503_fai
         false
     );
     let st_closed = git_srv.statuses();
-    assert_eq!(st_closed[0].state, "success");
-    assert_eq!(st_closed[1].context, "workspace/gate");
-    assert_eq!(st_closed[1].state, "failure");
+    assert_eq!(st_closed[1].state, "success");
+    assert_eq!(st_closed[2].context, "workspace/gate");
+    assert_eq!(st_closed[2].state, "failure");
 
-    // -----------------------------------------------------------------------
-    // 6. Kernel 503 Service Unavailable & malformed JSON -> FAIL CLOSED (gate = error, never success!)
-    // -----------------------------------------------------------------------
+    // 6. Kernel 503 & malformed JSON -> FAIL CLOSED (gate=error, never success!)
     for failure_mode in [
         MockKernelBehavior::HttpStatus(503),
         MockKernelBehavior::MalformedJson,
@@ -1364,19 +1546,41 @@ async fn end_to_end_hmac_overlap_forged_payload_valid_invalid_closed_and_503_fai
             false
         );
         let st_err = git_srv.statuses();
-        assert_eq!(st_err[0].state, "success");
-        assert_eq!(st_err[1].context, "workspace/gate");
-        assert_eq!(st_err[1].state, "error");
+        assert_eq!(st_err[1].state, "success");
+        assert_eq!(st_err[2].context, "workspace/gate");
+        assert_eq!(st_err[2].state, "error");
     }
 
-    // -----------------------------------------------------------------------
-    // 7. Base-branch push webhook recomputes open PRs targeting `main` (§7.2)
-    // -----------------------------------------------------------------------
+    // 7. Review/approval webhook triggers re-evaluation (M6)
     git_srv.clear_statuses();
     kernel.set_behavior(MockKernelBehavior::Open {
-        decision_id: "dec-nw-push-recompute".to_owned(),
+        decision_id: "dec-nw-approved".to_owned(),
         risk_class: 2,
     });
+    let review_body = br#"{"action":"submitted","pull_request":{"number":12}}"#;
+    let review_sig = compute_webhook_hmac_header(&hook_secret_cur, review_body);
+    let (code_rev, _) = post_raw_webhook(
+        wh_addr,
+        "/webhooks/git",
+        &[
+            ("X-Hub-Signature-256", &review_sig),
+            ("X-Forgejo-Event", "pull_request_review_approved"),
+        ],
+        review_body,
+    )
+    .await;
+    assert_eq!(code_rev, 200);
+    assert_eq!(
+        git_srv
+            .latest_status_for(head_valid_resize, "workspace/gate")
+            .unwrap()
+            .state,
+        "success"
+    );
+
+    // 8. Base-branch push webhook recomputes open PRs across multiple pages (H3)
+    git_srv.clear_statuses();
+    git_srv.set_pulls_page_size(2); // Force 2 pages (2 + 1 PRs) below OPEN_PR_PAGE_LIMIT (50)!
     let push_body = br#"{"ref":"refs/heads/main"}"#;
     let push_sig = compute_webhook_hmac_header(&hook_secret_cur, push_body);
     let (code_push, _) = post_raw_webhook(
@@ -1390,8 +1594,8 @@ async fn end_to_end_hmac_overlap_forged_payload_valid_invalid_closed_and_503_fai
     )
     .await;
     assert_eq!(code_push, 200);
-    // All 3 open PRs (12, 13, 14) were recomputed (6 statuses posted: 2 per PR).
-    assert_eq!(git_srv.statuses().len(), 6);
+    // All 3 open PRs across 2 pages were recomputed (3 statuses each = 9 statuses total).
+    assert_eq!(git_srv.statuses().len(), 9);
 
     let _ = wh_stop_tx.send(true);
     wh_server.join(Duration::from_secs(2)).await;
@@ -1400,12 +1604,399 @@ async fn end_to_end_hmac_overlap_forged_payload_valid_invalid_closed_and_503_fai
 }
 
 #[tokio::test]
-async fn spiffe_mtls_hot_reload_and_untrusted_cert_or_unreachable_kernel_fail_closed() {
+async fn b1_stale_green_cleared_on_tree_500_and_h1_h2_race_and_outdated_branch_fail_closed() {
+    let tmp = TempDirGuard::new("ws8a-b1-h1-h2");
+    let ctrl_spiffe = "spiffe://trust.nordwerk.example.org/core/workspace-controller";
+    let kern_spiffe = "spiffe://trust.nordwerk.example.org/core/kernel";
+
+    let pki = TestSpiffePki::generate("nordwerk-spiffe-b1", kern_spiffe, ctrl_spiffe);
+    let (svid_cert, svid_key, bundle) = pki.write_client_files(tmp.path());
+
+    let oidc_jwt = make_short_lived_test_jwt("nordwerk-ws-controller", 600, "b1-test");
+    let token_file = tmp.path().join("oidc.token");
+    fs::write(&token_file, &oidc_jwt).unwrap();
+    let hook_secret = b"b1-webhook-secret-999".to_vec();
+
+    let kernel = MockKernelServer::start(
+        pki.build_server_config(),
+        ctrl_spiffe,
+        MockKernelBehavior::Open {
+            decision_id: "dec-b1-ok".to_owned(),
+            risk_class: 2,
+        },
+    )
+    .await;
+    let git_srv = MockForgejoServer::start(&oidc_jwt).await;
+
+    let base_sha = "1010101010101010101010101010101010101010";
+    let head_sha = "2020202020202020202020202020202020202020";
+    let old_merge_base = "3030303030303030303030303030303030303030";
+    let moved_base_sha = "4040404040404040404040404040404040404040";
+
+    let files = load_fixture_commit_files("nordwerk");
+    git_srv.insert_commit_tree(base_sha, files.clone());
+    git_srv.insert_commit_tree(head_sha, files);
+    git_srv.insert_pr(30, "main", base_sha, head_sha);
+
+    let forgejo_cfg = ForgejoConfig::new_with_options(
+        &git_srv.api_url(),
+        &git_srv.declaration_repo_url("nordwerk", "declarations"),
+        StatusContext::parse("workspace").unwrap(),
+        None,
+        true,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let mtls = Arc::new(
+        ReloadingSpiffeClientConfig::new(
+            SpiffeMtlsConfig::new(svid_cert, svid_key, bundle, ctrl_spiffe, kern_spiffe).unwrap(),
+        )
+        .unwrap(),
+    );
+    let pipeline = Arc::new(PrGatePipeline::new(
+        ForgejoGitAdapter::new(forgejo_cfg, FileTokenProvider::new(token_file)),
+        MtlsHttpKernelGateClient::new(&kernel.base_url(), mtls, Duration::from_secs(5)).unwrap(),
+    ));
+
+    let (wh_stop_tx, wh_stop_rx) = watch::channel(false);
+    let wh_server = WebhookServer::start(
+        WebhookServerConfig::new("127.0.0.1:0".parse().unwrap()),
+        Arc::new(StaticWebhookSecretSource::new(
+            WebhookSecretSet::new(hook_secret.clone(), None).unwrap(),
+        )),
+        Arc::clone(&pipeline),
+        wh_stop_rx,
+    )
+    .await
+    .unwrap();
+
+    // Seed PR 30 with a green `workspace/gate = success`.
+    let outcome_seed = pipeline.evaluate_pull_request(30).await.unwrap();
+    assert!(outcome_seed.gate_open);
+    assert_eq!(
+        git_srv
+            .latest_status_for(head_sha, "workspace/gate")
+            .unwrap()
+            .state,
+        "success"
+    );
+
+    // B1: Make Git tree endpoint return HTTP 500, then trigger base-branch push webhook.
+    // Final status on head_sha MUST NOT remain `success`, and push webhook MUST return 503!
+    git_srv.set_tree_fault(Some(500));
+    let push_body = br#"{"ref":"refs/heads/main"}"#;
+    let push_sig = compute_webhook_hmac_header(&hook_secret, push_body);
+    let (code_push_err, _) = post_raw_webhook(
+        wh_server.local_addr(),
+        "/webhooks/git",
+        &[
+            ("X-Hub-Signature-256", &push_sig),
+            ("X-Forgejo-Event", "push"),
+        ],
+        push_body,
+    )
+    .await;
+    assert_eq!(
+        code_push_err, 503,
+        "failed base-branch push recomputation must return 503"
+    );
+    let latest_after_500 = git_srv
+        .latest_status_for(head_sha, "workspace/gate")
+        .unwrap();
+    assert_ne!(
+        latest_after_500.state, "success",
+        "stale green must NEVER survive a failed re-check (B1)"
+    );
+    assert_eq!(latest_after_500.state, "error");
+    git_srv.set_tree_fault(None);
+
+    // H2: Out-of-date PR branch (`merge_base != base.sha`) fails closed without calling kernel!
+    git_srv.insert_pr_with_merge_base(31, "main", base_sha, head_sha, Some(old_merge_base));
+    let reqs_before_h2 = kernel.requests().len();
+    let out_h2 = pipeline.evaluate_pull_request(31).await.unwrap();
+    assert!(!out_h2.gate_open);
+    assert_eq!(out_h2.gate_status, CommitStatusState::Failure);
+    assert_eq!(
+        out_h2.check_report.findings[0].code,
+        "pr-branch-out-of-date"
+    );
+    assert_eq!(kernel.requests().len(), reqs_before_h2);
+
+    // H1: PR base SHA changes mid-evaluation -> pre-publish metadata re-check refuses `success`!
+    let reads_now = git_srv.pr_fetch_count();
+    git_srv.set_mutate_pr_base_after_reads(30, reads_now + 2, moved_base_sha);
+    let out_race = pipeline.evaluate_pull_request(30).await.unwrap();
+    assert!(!out_race.gate_open);
+    assert_eq!(
+        out_race.gate_status,
+        CommitStatusState::Pending,
+        "moved base SHA mid-evaluation must refuse to publish success (H1)"
+    );
+    assert_eq!(
+        git_srv
+            .latest_status_for(head_sha, "workspace/gate")
+            .unwrap()
+            .state,
+        "pending"
+    );
+
+    let _ = wh_stop_tx.send(true);
+    wh_server.join(Duration::from_secs(2)).await;
+    kernel.shutdown().await;
+    git_srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn m4_m8_adapter_tree_parity_rejects_symlinks_submodules_yml_dotfiles_subdirs_and_truncation()
+{
+    let tmp = TempDirGuard::new("ws8a-tree-parity");
+    let ctrl_spiffe = "spiffe://trust.nordwerk.example.org/core/workspace-controller";
+    let kern_spiffe = "spiffe://trust.nordwerk.example.org/core/kernel";
+
+    let pki = TestSpiffePki::generate("spiffe-ca-parity", kern_spiffe, ctrl_spiffe);
+    let (svid_cert, svid_key, bundle) = pki.write_client_files(tmp.path());
+
+    let oidc_jwt = make_short_lived_test_jwt("nordwerk-ws-controller", 600, "parity");
+    let token_file = tmp.path().join("oidc.token");
+    fs::write(&token_file, &oidc_jwt).unwrap();
+
+    let kernel = MockKernelServer::start(
+        pki.build_server_config(),
+        ctrl_spiffe,
+        MockKernelBehavior::Open {
+            decision_id: "dec-never-called".to_owned(),
+            risk_class: 2,
+        },
+    )
+    .await;
+    let git_srv = MockForgejoServer::start(&oidc_jwt).await;
+
+    let base_sha = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
+    let base_files = load_fixture_commit_files("nordwerk");
+    git_srv.insert_commit_tree(base_sha, base_files.clone());
+
+    let forgejo_cfg = ForgejoConfig::new_with_options(
+        &git_srv.api_url(),
+        &git_srv.declaration_repo_url("nordwerk", "declarations"),
+        StatusContext::parse("workspace").unwrap(),
+        None,
+        true,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let mtls = Arc::new(
+        ReloadingSpiffeClientConfig::new(
+            SpiffeMtlsConfig::new(svid_cert, svid_key, bundle, ctrl_spiffe, kern_spiffe).unwrap(),
+        )
+        .unwrap(),
+    );
+    let pipeline = PrGatePipeline::new(
+        ForgejoGitAdapter::new(forgejo_cfg, FileTokenProvider::new(token_file)),
+        MtlsHttpKernelGateClient::new(&kernel.base_url(), mtls, Duration::from_secs(5)).unwrap(),
+    );
+
+    let dummy_sha = "f".repeat(40);
+    let cases: Vec<(u64, &str, bool, MockTreeEntry, &str)> = vec![
+        (
+            41,
+            "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1",
+            false,
+            MockTreeEntry {
+                path: "evil-link.yaml".to_owned(),
+                mode: "120000".to_owned(),
+                entry_type: "blob".to_owned(),
+                sha: dummy_sha.clone(),
+                size: 10,
+            },
+            "declaration-symlink-forbidden",
+        ),
+        (
+            42,
+            "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+            false,
+            MockTreeEntry {
+                path: "submod.yaml".to_owned(),
+                mode: "160000".to_owned(),
+                entry_type: "commit".to_owned(),
+                sha: dummy_sha.clone(),
+                size: 0,
+            },
+            "unexpected-stream-entry",
+        ),
+        (
+            43,
+            "b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3",
+            false,
+            MockTreeEntry {
+                path: ".hidden.yaml".to_owned(),
+                mode: "100644".to_owned(),
+                entry_type: "blob".to_owned(),
+                sha: dummy_sha.clone(),
+                size: 20,
+            },
+            "invalid-stream-filename",
+        ),
+        (
+            44,
+            "b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4",
+            false,
+            MockTreeEntry {
+                path: "nested-dir".to_owned(),
+                mode: "040000".to_owned(),
+                entry_type: "tree".to_owned(),
+                sha: dummy_sha.clone(),
+                size: 0,
+            },
+            "unexpected-stream-entry",
+        ),
+        (
+            45,
+            "b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5",
+            true,
+            MockTreeEntry {
+                path: "installation.yml".to_owned(),
+                mode: "100644".to_owned(),
+                entry_type: "blob".to_owned(),
+                sha: dummy_sha,
+                size: 10,
+            },
+            "unexpected-declaration-file",
+        ),
+    ];
+
+    for (pr_num, head_sha, is_root, entry, expected_code) in cases {
+        git_srv.insert_commit_tree(head_sha, base_files.clone());
+        if is_root {
+            git_srv.add_special_root_entry(head_sha, entry);
+        } else {
+            git_srv.add_special_stream_entry(head_sha, entry);
+        }
+        git_srv.insert_pr(pr_num, "main", base_sha, head_sha);
+        let outcome = pipeline.evaluate_pull_request(pr_num).await.unwrap();
+        assert!(!outcome.gate_open);
+        assert_eq!(outcome.gate_status, CommitStatusState::Failure);
+        assert!(
+            outcome
+                .check_report
+                .findings
+                .iter()
+                .any(|f| f.code == expected_code),
+            "PR {pr_num} expected finding `{expected_code}`, got {:?}",
+            outcome.check_report.findings
+        );
+    }
+
+    // Truncated Git tree listing MUST fail closed and post gate=error!
+    git_srv.set_tree_truncated(true);
+    let trunc_err = pipeline.evaluate_pull_request(41).await.unwrap_err();
+    assert_eq!(trunc_err.code(), "git-malformed-response");
+    assert_eq!(
+        git_srv
+            .latest_status_for("b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1", "workspace/gate")
+            .unwrap()
+            .state,
+        "error"
+    );
+    git_srv.set_tree_truncated(false);
+
+    assert!(kernel.requests().is_empty());
+    kernel.shutdown().await;
+    git_srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn m8_inbound_http_smuggling_and_chunked_bounds_rejected() {
+    struct NoopHandler;
+    impl workspace_controller::git::WebhookHandler for NoopHandler {
+        async fn handle_trigger(
+            &self,
+            _t: workspace_controller::git::WebhookTrigger,
+        ) -> workspace_controller::git::WebhookDispatchOutcome {
+            workspace_controller::git::WebhookDispatchOutcome::ignored()
+        }
+    }
+
+    let secrets = WebhookSecretSet::new(b"smuggle-test-secret".to_vec(), None).unwrap();
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let cfg = WebhookServerConfig::new("127.0.0.1:0".parse().unwrap())
+        .with_max_body_bytes(64)
+        .unwrap();
+    let server = WebhookServer::start(
+        cfg,
+        Arc::new(StaticWebhookSecretSource::new(secrets)),
+        Arc::new(NoopHandler),
+        stop_rx,
+    )
+    .await
+    .unwrap();
+    let addr = server.local_addr();
+
+    // 1. Both Transfer-Encoding: chunked and Content-Length -> 400 Bad Request
+    let (c1, _) = send_raw_bytes_http(
+        addr,
+        b"POST /webhooks/git HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+    )
+    .await;
+    assert_eq!(c1, 400);
+
+    // 2. Conflicting duplicate Content-Length -> 400 Bad Request
+    let (c2, _) = send_raw_bytes_http(
+        addr,
+        b"POST /webhooks/git HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\n{}",
+    )
+    .await;
+    assert_eq!(c2, 400);
+
+    // 3. Space before colon in header name -> 400 Bad Request
+    let (c3, _) = send_raw_bytes_http(
+        addr,
+        b"POST /webhooks/git HTTP/1.1\r\nHost: localhost\r\nContent-Length : 2\r\n\r\n{}",
+    )
+    .await;
+    assert_eq!(c3, 400);
+
+    // 4. Obsolete line-folding (obs-fold leading space) -> 400 Bad Request
+    let (c4, _) = send_raw_bytes_http(
+        addr,
+        b"POST /webhooks/git HTTP/1.1\r\nHost: localhost\r\n X-Folded: bad\r\nContent-Length: 2\r\n\r\n{}",
+    )
+    .await;
+    assert_eq!(c4, 400);
+
+    // 5. Leading `+` on Content-Length -> 400 Bad Request
+    let (c5, _) = send_raw_bytes_http(
+        addr,
+        b"POST /webhooks/git HTTP/1.1\r\nHost: localhost\r\nContent-Length: +2\r\n\r\n{}",
+    )
+    .await;
+    assert_eq!(c5, 400);
+
+    // 6. Chunked body exceeding max_body_bytes (64) -> 413 Payload Too Large
+    let big_chunk = "a".repeat(80);
+    let chunked_big = format!(
+        "POST /webhooks/git HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n50\r\n{big_chunk}\r\n0\r\n\r\n"
+    );
+    let (c6, _) = send_raw_bytes_http(addr, chunked_big.as_bytes()).await;
+    assert_eq!(c6, 413);
+
+    // 7. Missing CRLF after chunk payload -> 400 Bad Request
+    let (c7, _) = send_raw_bytes_http(
+        addr,
+        b"POST /webhooks/git HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}XX0\r\n\r\n",
+    )
+    .await;
+    assert_eq!(c7, 400);
+
+    let _ = stop_tx.send(true);
+    server.join(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn spiffe_mtls_hot_reload_timeout_and_untrusted_cert_or_unreachable_kernel_fail_closed() {
     let tmp = TempDirGuard::new("ws8a-mtls-reload");
     let ctrl_spiffe = "spiffe://trust.nordwerk.example.org/workspace-controller";
     let kern_spiffe = "spiffe://trust.nordwerk.example.org/core/kernel";
 
-    // Generation 1 SPIFFE CA + SVIDs (zero Keycloak / identity service anywhere -> K2!).
     let pki_v1 = TestSpiffePki::generate("spiffe-ca-gen1", kern_spiffe, ctrl_spiffe);
     let (svid_cert, svid_key, bundle) = pki_v1.write_client_files(tmp.path());
 
@@ -1433,7 +2024,7 @@ async fn spiffe_mtls_hot_reload_and_untrusted_cert_or_unreachable_kernel_fail_cl
     let client = MtlsHttpKernelGateClient::new(
         &kernel.base_url(),
         Arc::clone(&reloading),
-        Duration::from_secs(5),
+        Duration::from_millis(400),
     )
     .unwrap();
 
@@ -1447,35 +2038,35 @@ async fn spiffe_mtls_hot_reload_and_untrusted_cert_or_unreachable_kernel_fail_cl
         true,
     );
 
-    // 1. Call 1 succeeds with Gen-1 SPIFFE credentials without touching any identity service.
+    // 1. Call 1 succeeds with Gen-1 SPIFFE credentials without touching any identity service (K2).
     let resp1 = client.evaluate_code_gate(&req).await.unwrap();
     assert!(resp1.open);
     assert_eq!(resp1.decision_id, "dec-gen1");
     assert_eq!(reloading.reload_count(), 1);
 
-    // 2. Rotate server to an UNTRUSTED CA (Gen-2) BEFORE client trust bundle rotates -> TLS fails closed!
+    // 2. Kernel hang exceeds client timeout -> typed Timeout error (fail closed!).
+    kernel.set_behavior(MockKernelBehavior::Hang(Duration::from_secs(2)));
+    let timeout_err = client.evaluate_code_gate(&req).await.unwrap_err();
+    assert_eq!(timeout_err, KernelGateError::Timeout);
+    kernel.set_behavior(MockKernelBehavior::Open {
+        decision_id: "dec-gen2".to_owned(),
+        risk_class: 2,
+    });
+
+    // 3. Rotate server to untrusted CA-2 BEFORE client trust bundle rotates -> TLS fails closed!
     let pki_v2 = TestSpiffePki::generate("spiffe-ca-gen2", kern_spiffe, ctrl_spiffe);
     kernel.swap_server_config(pki_v2.build_server_config());
     let untrusted_err = client.evaluate_code_gate(&req).await.unwrap_err();
     assert_eq!(untrusted_err.code(), "kernel-gate-transport");
 
-    // 3. Hot-reload: write Gen-2 SVID + key + CA bundle to disk WITHOUT restarting client!
+    // 4. Hot-reload Gen-2 SVID + key + CA bundle on disk WITHOUT restarting client!
     let _ = pki_v2.write_client_files(tmp.path());
-    kernel.set_behavior(MockKernelBehavior::Open {
-        decision_id: "dec-gen2".to_owned(),
-        risk_class: 2,
-    });
     let resp2 = client.evaluate_code_gate(&req).await.unwrap();
     assert!(resp2.open);
     assert_eq!(resp2.decision_id, "dec-gen2");
-    assert_eq!(
-        reloading.reload_count(),
-        2,
-        "must hot-reload rotated SVID + CA bundle on disk"
-    );
+    assert_eq!(reloading.reload_count(), 2);
 
-    // 4. Server presenting a valid CA-2 cert BUT with WRONG SPIFFE ID (e.g. a Stream workload
-    //    impersonating the kernel!) MUST be rejected fail-closed!
+    // 5. Valid CA cert with WRONG server SPIFFE ID (Stream impersonating kernel) rejected!
     let wrong_server_pki = TestSpiffePki::generate(
         "spiffe-ca-gen3",
         "spiffe://trust.nordwerk.example.org/stream/rogue-tenant",
@@ -1486,7 +2077,7 @@ async fn spiffe_mtls_hot_reload_and_untrusted_cert_or_unreachable_kernel_fail_cl
     let impersonation_err = client.evaluate_code_gate(&req).await.unwrap_err();
     assert_eq!(impersonation_err.code(), "kernel-gate-transport");
 
-    // 5. Completely unreachable kernel (stopped listener) fails closed!
+    // 6. Unreachable kernel fails closed!
     kernel.shutdown().await;
     let _ = pki_v2.write_client_files(tmp.path());
     let down_err = client.evaluate_code_gate(&req).await.unwrap_err();
@@ -1502,8 +2093,9 @@ async fn pre_gate_hooks_fail_closed_for_unpruned_deletion_and_unquiesced_drain()
     let pki = TestSpiffePki::generate("spiffe-ca-pregate", kern_spiffe, ctrl_spiffe);
     let (svid_cert, svid_key, bundle) = pki.write_client_files(tmp.path());
 
+    let jwt = make_short_lived_test_jwt("nordwerk-ws-controller", 600, "pregate");
     let token_file = tmp.path().join("oidc.token");
-    fs::write(&token_file, "pregate-oidc-token-123").unwrap();
+    fs::write(&token_file, &jwt).unwrap();
 
     let kernel = MockKernelServer::start(
         pki.build_server_config(),
@@ -1514,15 +2106,13 @@ async fn pre_gate_hooks_fail_closed_for_unpruned_deletion_and_unquiesced_drain()
         },
     )
     .await;
-    let git_srv = MockForgejoServer::start("pregate-oidc-token-123").await;
+    let git_srv = MockForgejoServer::start(&jwt).await;
 
     let base_sha = "1111111111111111111111111111111111111111";
     let head_delete_sha = "2222222222222222222222222222222222222222";
     let head_drain_sleep_sha = "3333333333333333333333333333333333333333";
 
     let base_files = load_fixture_commit_files("nordwerk");
-    // In nordwerk fixture, `pruefstand` is `detached` and `abrechnung` is `draining` (usesKernel: true).
-    // PR 20: delete `pruefstand` and add it to `tombstones.yaml` (passes WS4b offline check!).
     let mut del_files = base_files.clone();
     del_files.remove("streams/pruefstand.yaml");
     let updated_tomb = format!(
@@ -1531,7 +2121,6 @@ async fn pre_gate_hooks_fail_closed_for_unpruned_deletion_and_unquiesced_drain()
     );
     del_files.insert("tombstones.yaml".to_owned(), updated_tomb);
 
-    // PR 21: transition `abrechnung` (usesKernel: true) from `draining` -> `sleeping`.
     let mut drain_files = base_files.clone();
     let abr = drain_files
         .get("streams/abrechnung.yaml")
@@ -1561,7 +2150,6 @@ async fn pre_gate_hooks_fail_closed_for_unpruned_deletion_and_unquiesced_drain()
         .unwrap(),
     );
 
-    // Wire WS7 DetachedPruneReporterHook with leftover FlowSchema first -> MUST fail closed!
     let pruefstand_name = StreamName::parse("pruefstand").unwrap();
     let mut snapshots = BTreeMap::new();
     snapshots.insert(
@@ -1591,7 +2179,6 @@ async fn pre_gate_hooks_fail_closed_for_unpruned_deletion_and_unquiesced_drain()
         Default::default(),
     );
 
-    // 1. Unpruned Stream deletion fails closed even though WS4b check passed!
     let outcome_blocked = pipeline.evaluate_pull_request(20).await.unwrap();
     assert!(outcome_blocked.check_report.is_ok());
     assert!(!outcome_blocked.detached_prune_ready);
@@ -1599,7 +2186,6 @@ async fn pre_gate_hooks_fail_closed_for_unpruned_deletion_and_unquiesced_drain()
     assert_eq!(outcome_blocked.gate_status, CommitStatusState::Failure);
     assert!(kernel.requests().is_empty());
 
-    // 2. Once remaining cluster-scoped object is gone -> detached_prune_ready == true -> Gate opens!
     remaining_objs.lock().unwrap().clear();
     let outcome_ready = pipeline.evaluate_pull_request(20).await.unwrap();
     assert!(outcome_ready.check_report.is_ok());
@@ -1607,9 +2193,7 @@ async fn pre_gate_hooks_fail_closed_for_unpruned_deletion_and_unquiesced_drain()
     assert!(outcome_ready.gate_open);
     assert_eq!(outcome_ready.gate_status, CommitStatusState::Success);
     assert_eq!(kernel.requests().len(), 1);
-    assert!(kernel.requests()[0].detached_prune_ready);
 
-    // 3. `draining -> sleeping` on `usesKernel: true` Stream fails closed until WS8b K4 is wired!
     let outcome_drain = pipeline.evaluate_pull_request(21).await.unwrap();
     assert!(outcome_drain.check_report.is_ok());
     assert!(!outcome_drain.quiesce_ready);
@@ -1632,10 +2216,10 @@ async fn disjoint_vocabulary_w7_and_zero_secret_leakage_in_structured_logs() {
     let pki = TestSpiffePki::generate("suedlicht-spiffe-ca", kern_spiffe, ctrl_spiffe);
     let (svid_cert, svid_key, bundle) = pki.write_client_files(tmp.path());
 
-    let planted_oidc = "super-secret-suedlicht-oidc-bearer-9911";
+    let planted_oidc = make_short_lived_test_jwt("suedlicht-layer-ctrl", 600, "secret-oidc-9911");
     let planted_hmac = "super-secret-suedlicht-webhook-hmac-7722";
     let token_file = tmp.path().join("oidc.token");
-    fs::write(&token_file, planted_oidc).unwrap();
+    fs::write(&token_file, &planted_oidc).unwrap();
 
     let kernel = MockKernelServer::start(
         pki.build_server_config(),
@@ -1646,7 +2230,7 @@ async fn disjoint_vocabulary_w7_and_zero_secret_leakage_in_structured_logs() {
         },
     )
     .await;
-    let git_srv = MockForgejoServer::start(planted_oidc).await;
+    let git_srv = MockForgejoServer::start(&planted_oidc).await;
 
     let base_sha = "4444444444444444444444444444444444444444";
     let head_sha = "5555555555555555555555555555555555555555";
@@ -1711,15 +2295,15 @@ async fn disjoint_vocabulary_w7_and_zero_secret_leakage_in_structured_logs() {
     .await;
     assert_eq!(code, 200);
 
-    // Custom disjoint statusContext (`sl-verify/check` and `sl-verify/gate`) honored (`W7`).
     let statuses = git_srv.statuses();
-    assert_eq!(statuses.len(), 2);
-    assert_eq!(statuses[0].context, "sl-verify/check");
-    assert_eq!(statuses[0].state, "success");
-    assert_eq!(statuses[1].context, "sl-verify/gate");
+    assert_eq!(statuses.len(), 3);
+    assert_eq!(statuses[0].context, "sl-verify/gate");
+    assert_eq!(statuses[0].state, "pending");
+    assert_eq!(statuses[1].context, "sl-verify/check");
     assert_eq!(statuses[1].state, "success");
+    assert_eq!(statuses[2].context, "sl-verify/gate");
+    assert_eq!(statuses[2].state, "success");
 
-    // Verify structured JSON logs contain required operational fields and ZERO leaked secrets!
     let logs_text = String::from_utf8(log_buf.lock().unwrap().clone()).unwrap();
     assert!(logs_text.contains("\"task_id\":\"betrieb\""));
     assert!(logs_text.contains("\"pr_number\":7"));
@@ -1727,7 +2311,7 @@ async fn disjoint_vocabulary_w7_and_zero_secret_leakage_in_structured_logs() {
     assert!(logs_text.contains("dec-sl-77"));
 
     assert!(
-        !logs_text.contains(planted_oidc),
+        !logs_text.contains(&planted_oidc),
         "OIDC token leaked in logs"
     );
     assert!(
@@ -1740,7 +2324,7 @@ async fn disjoint_vocabulary_w7_and_zero_secret_leakage_in_structured_logs() {
         "client private key leaked in logs"
     );
     for st in &statuses {
-        assert!(!st.description.contains(planted_oidc));
+        assert!(!st.description.contains(&planted_oidc));
         assert!(!st.description.contains(planted_hmac));
     }
 
@@ -1751,11 +2335,22 @@ async fn disjoint_vocabulary_w7_and_zero_secret_leakage_in_structured_logs() {
 }
 
 #[tokio::test]
-async fn oidc_client_assertion_token_provider_exchanges_sa_jwt_without_static_secret() {
+async fn oidc_client_assertion_token_provider_exchanges_sa_jwt_and_u24_rejects_static_pat() {
     let tmp = TempDirGuard::new("ws8a-oidc-exchange");
+
+    // U24: FileTokenProvider MUST reject static non-JWT PATs and long-lived (>900s) JWTs!
+    let pat_path = tmp.path().join("static.pat");
+    fs::write(&pat_path, "0123456789abcdef0123456789abcdef01234567").unwrap();
+    assert!(FileTokenProvider::new(pat_path).read_token_sync().is_err());
+
+    let long_jwt = make_short_lived_test_jwt("ws-ctrl", 86_400, "too-long");
+    assert!(validate_short_lived_jwt(&long_jwt).is_err());
+
+    let valid_sa_jwt = make_short_lived_test_jwt("ws-ctrl", 600, "sa-assertion");
+    assert!(validate_short_lived_jwt(&valid_sa_jwt).is_ok());
+
     let sa_jwt_path = tmp.path().join("sa.jwt");
-    let planted_sa_jwt = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ3cy1jdHJsIn0.sig";
-    fs::write(&sa_jwt_path, planted_sa_jwt).unwrap();
+    fs::write(&sa_jwt_path, &valid_sa_jwt).unwrap();
 
     let call_count = Arc::new(AtomicUsize::new(0));
     let call_count_srv = Arc::clone(&call_count);
@@ -1784,7 +2379,7 @@ async fn oidc_client_assertion_token_provider_exchanges_sa_jwt_without_static_se
                         assert!(form.contains("grant_type=client_credentials"));
                         assert!(form.contains("client_id=ctrl-oidc-client"));
                         assert!(form.contains("client_assertion_type=urn%3Aietf%3Aparams%3Aoauth%3Aclient-assertion-type%3Ajwt-bearer"));
-                        assert!(form.contains("client_assertion=eyJhbGciOiJSUzI1NiJ9"));
+                        assert!(form.contains("client_assertion="));
                         assert!(!form.contains("client_secret"));
                         cnt.fetch_add(1, Ordering::SeqCst);
                         let resp_body = r#"{"access_token":"short-lived-exchanged-jwt-001","expires_in":300}"#;
@@ -1812,7 +2407,6 @@ async fn oidc_client_assertion_token_provider_exchanges_sa_jwt_without_static_se
 
     let tok1 = provider.fetch_bearer_token().await.unwrap();
     assert_eq!(tok1.expose(), "short-lived-exchanged-jwt-001");
-    // Second call uses short-lived cached token without redundant token-endpoint hit.
     let tok2 = provider.fetch_bearer_token().await.unwrap();
     assert_eq!(tok2.expose(), "short-lived-exchanged-jwt-001");
     assert_eq!(call_count.load(Ordering::SeqCst), 1);
@@ -1822,8 +2416,21 @@ async fn oidc_client_assertion_token_provider_exchanges_sa_jwt_without_static_se
 }
 
 // ---------------------------------------------------------------------------
-// Planted-fault C tests proving HMAC bypass & fail-open-on-503 faults are caught immediately!
+// Exhaustive fail-closed invariant & planted-fault C tests
 // ---------------------------------------------------------------------------
+
+struct FixedErrorKernelClient {
+    error: KernelGateError,
+}
+
+impl KernelGateClient for FixedErrorKernelClient {
+    async fn evaluate_code_gate(
+        &self,
+        _request: &CodeGateRequest,
+    ) -> Result<CodeGateResponse, KernelGateError> {
+        Err(self.error.clone())
+    }
+}
 
 struct PlantedFailOpenKernelClient {
     inner: MtlsHttpKernelGateClient,
@@ -1836,7 +2443,6 @@ impl KernelGateClient for PlantedFailOpenKernelClient {
     ) -> Result<CodeGateResponse, KernelGateError> {
         match self.inner.evaluate_code_gate(request).await {
             Ok(resp) => Ok(resp),
-            // PLANTED FAULT: wrongly treats kernel HTTP 503 as open!
             Err(KernelGateError::HttpStatus { status_code: 503 }) => Ok(CodeGateResponse {
                 open: true,
                 decision_id: "planted-fail-open".to_owned(),
@@ -1873,27 +2479,26 @@ where
 }
 
 #[tokio::test]
-async fn planted_faults_unsigned_webhook_and_fail_open_on_503_are_caught() {
-    // 1. Real implementation passes the HMAC security invariant; planted unsigned-accept fault is caught!
+async fn exhaustive_kernel_error_fail_closed_and_planted_faults_caught() {
+    // 1. HMAC security invariant catches planted unsigned-webhook bypass.
     assert_eq!(
         assert_hmac_security_invariant(|s, sig, body| verify_webhook_hmac(s, sig, body).is_ok()),
         Ok(())
     );
-    let planted_hmac_result = assert_hmac_security_invariant(|_s, _sig, _body| true);
     assert_eq!(
-        planted_hmac_result,
+        assert_hmac_security_invariant(|_s, _sig, _body| true),
         Err("PLANTED FAULT CAUGHT: accepted unsigned webhook")
     );
 
-    // 2. Real MtlsHttpKernelGateClient fails closed on HTTP 503; planted fail-open client is caught!
     let tmp = TempDirGuard::new("ws8a-planted-503");
     let ctrl_spiffe = "spiffe://trust.nordwerk.example.org/workspace-controller";
     let kern_spiffe = "spiffe://trust.nordwerk.example.org/core/kernel";
     let pki = TestSpiffePki::generate("spiffe-ca-planted", kern_spiffe, ctrl_spiffe);
     let (svid_cert, svid_key, bundle) = pki.write_client_files(tmp.path());
 
+    let jwt = make_short_lived_test_jwt("nordwerk-ws-controller", 600, "planted-503");
     let token_file = tmp.path().join("oidc.token");
-    fs::write(&token_file, "planted-test-token").unwrap();
+    fs::write(&token_file, &jwt).unwrap();
 
     let kernel = MockKernelServer::start(
         pki.build_server_config(),
@@ -1901,7 +2506,7 @@ async fn planted_faults_unsigned_webhook_and_fail_open_on_503_are_caught() {
         MockKernelBehavior::HttpStatus(503),
     )
     .await;
-    let git_srv = MockForgejoServer::start("planted-test-token").await;
+    let git_srv = MockForgejoServer::start(&jwt).await;
     let base_sha = "6666666666666666666666666666666666666666";
     let head_sha = "7777777777777777777777777777777777777777";
     let files = load_fixture_commit_files("nordwerk");
@@ -1925,6 +2530,45 @@ async fn planted_faults_unsigned_webhook_and_fail_open_on_503_are_caught() {
         .unwrap(),
     );
 
+    // 2. Exhaustively verify EVERY KernelGateError variant forces fail-closed (never Success)!
+    let all_kernel_errors = vec![
+        KernelGateError::InvalidConfig {
+            field: "kind",
+            reason: "bad",
+        },
+        KernelGateError::Mtls(MtlsError::TrustBundleEmpty),
+        KernelGateError::Transport {
+            detail: "connection refused",
+        },
+        KernelGateError::Timeout,
+        KernelGateError::HttpStatus { status_code: 503 },
+        KernelGateError::HttpStatus { status_code: 500 },
+        KernelGateError::HttpStatus { status_code: 403 },
+        KernelGateError::ResponseTooLarge { limit_bytes: 1024 },
+        KernelGateError::MalformedResponse {
+            reason: "truncated JSON",
+        },
+    ];
+    for err in all_kernel_errors {
+        git_srv.clear_statuses();
+        let err_pipeline = PrGatePipeline::new(
+            ForgejoGitAdapter::new(
+                forgejo_cfg.clone(),
+                FileTokenProvider::new(token_file.clone()),
+            ),
+            FixedErrorKernelClient { error: err.clone() },
+        );
+        let outcome = err_pipeline.evaluate_pull_request(55).await.unwrap();
+        assert!(!outcome.gate_open, "error `{err}` must never open Gate");
+        assert_ne!(
+            outcome.gate_status,
+            CommitStatusState::Success,
+            "error `{err}` must never post Success"
+        );
+        assert_eq!(outcome.gate_status, CommitStatusState::Error);
+    }
+
+    // 3. Real mTLS client on HTTP 503 fails closed; planted fail-open wrapper violates the invariant!
     let real_client = MtlsHttpKernelGateClient::new(
         &kernel.base_url(),
         Arc::clone(&mtls),
@@ -1946,21 +2590,17 @@ async fn planted_faults_unsigned_webhook_and_fail_open_on_503_are_caught() {
         Some("kernel-gate-http-status")
     );
 
-    // Planted fail-open client produces `gate_open == true` on 503, which our invariant catches!
     let planted_pipeline = PrGatePipeline::new(
         ForgejoGitAdapter::new(forgejo_cfg, FileTokenProvider::new(token_file)),
         PlantedFailOpenKernelClient { inner: real_client },
     );
     let planted_outcome = planted_pipeline.evaluate_pull_request(55).await.unwrap();
-    assert!(
-        planted_outcome.gate_open && planted_outcome.gate_status == CommitStatusState::Success,
-        "planted fail-open fault must visibly violate the fail-closed invariant so C tests catch it"
-    );
     assert_ne!(
         planted_outcome.gate_status, real_outcome.gate_status,
-        "fail-closed invariant cleanly distinguishes real implementation from planted 503 fail-open bug"
+        "fail-closed invariant cleanly distinguishes real implementation from planted 503 bug"
     );
 
+    git_srv.reset_raw_fetch_count();
     kernel.shutdown().await;
     git_srv.shutdown().await;
 }

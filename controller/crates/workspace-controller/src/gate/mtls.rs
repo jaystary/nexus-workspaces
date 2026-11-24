@@ -344,13 +344,16 @@ fn build_spiffe_client_config(
         provider: Arc::clone(&provider),
     });
 
-    let client_config = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
+    let mut client_config = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|_| MtlsError::ClientConfigBuildFailed)?
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_client_auth_cert(cert_chain, private_key)
         .map_err(|_| MtlsError::ClientConfigBuildFailed)?;
+    // Disable TLS session resumption so every kernel Gate connection re-runs full server
+    // certificate chain, expiry, and SPIFFE URI SAN verification.
+    client_config.resumption = rustls::client::Resumption::disabled();
 
     Ok((client_config, bundle_count))
 }
@@ -608,6 +611,9 @@ fn read_der_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8]), &'static str> {
         return Err("truncated DER TLV");
     }
     let tag = input[0];
+    if (tag & 0x1f) == 0x1f {
+        return Err("unsupported DER high-tag-number form");
+    }
     let len_byte = input[1];
     let (len, header_len) = if len_byte & 0x80 == 0 {
         (usize::from(len_byte), 2usize)
@@ -716,13 +722,19 @@ impl AsyncTlsClientStream {
     }
 
     /// Writes plaintext bytes encrypted over TLS and flushes the underlying TCP socket.
+    ///
+    /// Chunks writes to stay well below rustls's internal plaintext send buffer limit.
     pub async fn write_all_plaintext(&mut self, data: &[u8]) -> io::Result<()> {
-        self.conn.writer().write_all(data)?;
+        for chunk in data.chunks(16 * 1024) {
+            self.conn.writer().write_all(chunk)?;
+            self.flush_tls_write().await?;
+        }
         self.flush_tls_write().await?;
         self.tcp.flush().await
     }
 
-    /// Reads decrypted plaintext bytes into `dst`, returning `0` on clean TLS/TCP EOF.
+    /// Reads decrypted plaintext bytes into `dst`, returning `0` ONLY on clean TLS `close_notify`
+    /// EOF and failing closed with `UnexpectedEof` if the peer cuts TCP without `close_notify`.
     pub async fn read_plaintext(&mut self, dst: &mut [u8]) -> io::Result<usize> {
         loop {
             match self.conn.reader().read(dst) {
@@ -733,7 +745,12 @@ impl AsyncTlsClientStream {
                     if n == 0 {
                         match self.conn.reader().read(dst) {
                             Ok(m) => return Ok(m),
-                            Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(0),
+                            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                                return Err(io::Error::new(
+                                    ErrorKind::UnexpectedEof,
+                                    "TLS peer closed TCP connection without close_notify",
+                                ));
+                            }
                             Err(e) => return Err(e),
                         }
                     }
@@ -831,14 +848,17 @@ impl AsyncTlsServerStream {
         Ok(())
     }
 
-    /// Writes encrypted plaintext bytes to the peer.
+    /// Writes encrypted plaintext bytes to the peer in bounded chunks.
     pub async fn write_all_plaintext(&mut self, data: &[u8]) -> io::Result<()> {
-        self.conn.writer().write_all(data)?;
+        for chunk in data.chunks(16 * 1024) {
+            self.conn.writer().write_all(chunk)?;
+            self.flush_tls_write().await?;
+        }
         self.flush_tls_write().await?;
         self.tcp.flush().await
     }
 
-    /// Reads decrypted plaintext bytes from the peer.
+    /// Reads decrypted plaintext bytes from the peer, failing closed on missing `close_notify`.
     pub async fn read_plaintext(&mut self, dst: &mut [u8]) -> io::Result<usize> {
         loop {
             match self.conn.reader().read(dst) {
@@ -849,7 +869,12 @@ impl AsyncTlsServerStream {
                     if n == 0 {
                         match self.conn.reader().read(dst) {
                             Ok(m) => return Ok(m),
-                            Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(0),
+                            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                                return Err(io::Error::new(
+                                    ErrorKind::UnexpectedEof,
+                                    "TLS client closed TCP connection without close_notify",
+                                ));
+                            }
                             Err(e) => return Err(e),
                         }
                     }
@@ -1021,12 +1046,28 @@ async fn execute_http1_exchange(
     let mut content_length: Option<usize> = None;
     let mut is_chunked = false;
     for line in lines {
+        if line.starts_with([' ', '\t']) {
+            return Err(Http1Error::MalformedResponse(
+                "obsolete line-folded response header forbidden",
+            ));
+        }
         let Some((k, v)) = line.split_once(':') else {
             return Err(Http1Error::MalformedResponse("malformed response header"));
         };
-        let key = k.trim();
+        if k.is_empty()
+            || k.bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        {
+            return Err(Http1Error::MalformedResponse(
+                "invalid response header name",
+            ));
+        }
+        let key = k;
         let val = v.trim();
         if key.eq_ignore_ascii_case("content-length") {
+            if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(Http1Error::MalformedResponse("invalid Content-Length"));
+            }
             let parsed = val
                 .parse::<usize>()
                 .map_err(|_| Http1Error::MalformedResponse("invalid Content-Length"))?;
@@ -1084,26 +1125,11 @@ async fn execute_http1_exchange(
         }
         body
     } else {
-        // Connection-delimited response (Connection: close).
-        let mut body = leftover;
-        if body.len() > max_body_bytes {
-            return Err(Http1Error::ResponseTooLarge {
-                limit_bytes: max_body_bytes,
-            });
-        }
-        loop {
-            let n = stream.read(&mut chunk).await.map_err(|_| Http1Error::Io)?;
-            if n == 0 {
-                break;
-            }
-            if body.len().saturating_add(n) > max_body_bytes {
-                return Err(Http1Error::ResponseTooLarge {
-                    limit_bytes: max_body_bytes,
-                });
-            }
-            body.extend_from_slice(&chunk[..n]);
-        }
-        body
+        // Reject unframed non-204/304 responses so a truncated TCP stream can never be mistaken
+        // for a complete YAML or Gate JSON payload.
+        return Err(Http1Error::MalformedResponse(
+            "HTTP response missing Content-Length or Transfer-Encoding: chunked",
+        ));
     };
 
     Ok(Http1Response { status_code, body })
@@ -1136,6 +1162,9 @@ async fn read_chunked_response_body(
         let size_line = core::str::from_utf8(&raw[cursor..line_end])
             .map_err(|_| Http1Error::MalformedResponse("invalid chunk size UTF-8"))?;
         let size_hex = size_line.split(';').next().unwrap_or(size_line).trim();
+        if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Http1Error::MalformedResponse("invalid chunk size hex"));
+        }
         let chunk_len = usize::from_str_radix(size_hex, 16)
             .map_err(|_| Http1Error::MalformedResponse("invalid chunk size hex"))?;
         cursor = line_end + 2;
@@ -1185,15 +1214,42 @@ async fn read_chunked_response_body(
     }
 }
 
-/// Formats an HTTP/1.1 request with `Connection: close` and explicit `Host` + headers.
-#[must_use]
+/// Formats an HTTP/1.1 request with `Connection: close` and explicit `Host` + headers,
+/// rejecting CR/LF/NUL injection characters in any request-line or header component.
 pub fn build_http1_request(
     method: &str,
     path_and_query: &str,
     host_header: &str,
     headers: &[(&str, &str)],
     body: Option<&[u8]>,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, Http1Error> {
+    let has_forbidden = |s: &str| s.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0));
+    if method.is_empty()
+        || path_and_query.is_empty()
+        || host_header.is_empty()
+        || has_forbidden(method)
+        || has_forbidden(path_and_query)
+        || has_forbidden(host_header)
+        || method.bytes().any(|b| b.is_ascii_whitespace())
+        || path_and_query.bytes().any(|b| b.is_ascii_whitespace())
+    {
+        return Err(Http1Error::MalformedResponse(
+            "outbound HTTP request line or Host header contains forbidden characters",
+        ));
+    }
+    for &(name, value) in headers {
+        if name.is_empty()
+            || name
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || b == b':')
+            || has_forbidden(value)
+        {
+            return Err(Http1Error::MalformedResponse(
+                "outbound HTTP header contains forbidden characters",
+            ));
+        }
+    }
+
     let body_bytes = body.unwrap_or(&[]);
     let mut req = Vec::with_capacity(256 + body_bytes.len());
     req.extend_from_slice(method.as_bytes());
@@ -1215,7 +1271,7 @@ pub fn build_http1_request(
     }
     req.extend_from_slice(b"\r\n");
     req.extend_from_slice(body_bytes);
-    req
+    Ok(req)
 }
 
 #[cfg(test)]
@@ -1288,6 +1344,40 @@ mod tests {
         // Zero URI SANs must fail closed.
         let cert_empty = synthetic_cert_with_uri_sans(&[]);
         assert!(verify_exact_spiffe_uri_san(&cert_empty, id).is_err());
+
+        // Malformed DER inputs must fail closed: truncated, indefinite length, non-canonical
+        // length, high-tag-number form, and trailing garbage.
+        assert!(extract_uri_sans_from_x509_der(&[]).is_err());
+        assert!(extract_uri_sans_from_x509_der(&[0x30, 0x80, 0x00, 0x00]).is_err());
+        assert!(extract_uri_sans_from_x509_der(&[0x30, 0x81, 0x01, 0x00]).is_err());
+        assert!(extract_uri_sans_from_x509_der(&[0x30, 0x82, 0x00, 0x80]).is_err());
+        assert!(extract_uri_sans_from_x509_der(&[0x1F, 0x01, 0x00]).is_err());
+        let mut with_trailing = cert_ok.clone();
+        with_trailing.push(0x00);
+        assert!(extract_uri_sans_from_x509_der(&with_trailing).is_err());
+    }
+
+    #[test]
+    fn build_http1_request_rejects_crlf_and_nul_injection() {
+        assert!(build_http1_request("GET", "/v1/gate", "kernel:8443", &[], None).is_ok());
+        assert!(
+            build_http1_request("GET", "/v1/gate\r\nEvil: 1", "kernel:8443", &[], None).is_err()
+        );
+        assert!(build_http1_request("GET", "/v1/gate", "kernel:8443\r\nX: 1", &[], None).is_err());
+        assert!(
+            build_http1_request(
+                "GET",
+                "/v1/gate",
+                "kernel:8443",
+                &[("Authorization", "Bearer a\r\nX-Inject: 1")],
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            build_http1_request("GET", "/v1/gate", "kernel:8443", &[("Bad Name", "v")], None)
+                .is_err()
+        );
     }
 
     #[test]

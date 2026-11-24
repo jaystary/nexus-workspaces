@@ -53,11 +53,17 @@ pub const MAX_WEBHOOK_SECRET_FILE_BYTES: u64 = 8 * 1024;
 /// Default inbound webhook read/write timeout.
 pub const DEFAULT_WEBHOOK_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Default maximum time an authenticated webhook trigger handler may run before timing out.
+pub const DEFAULT_WEBHOOK_HANDLER_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Default maximum time awaiting a concurrency permit before shedding load.
 const WEBHOOK_PERMIT_WAIT: Duration = Duration::from_millis(250);
 
-/// Maximum concurrent inbound webhook deliveries processed simultaneously.
-const MAX_CONCURRENT_WEBHOOKS: usize = 64;
+/// Maximum concurrent unauthenticated read/HMAC verification connections.
+const MAX_CONCURRENT_UNAUTH_READS: usize = 64;
+
+/// Maximum concurrent authenticated webhook handler dispatches (isolated from unauth readers).
+const MAX_CONCURRENT_AUTH_DISPATCH: usize = 32;
 
 /// Dual-secret HMAC-SHA256 verification key set supporting 90-day overlap rotation (`SPEC.md` §7.2).
 ///
@@ -415,7 +421,14 @@ pub fn extract_webhook_trigger(
         .ok_or("missing webhook event name")?;
 
     match event {
-        "pull_request" | "pull_request_base_update" | "pull_request_sync" => {
+        "pull_request"
+        | "pull_request_base_update"
+        | "pull_request_sync"
+        | "pull_request_review"
+        | "pull_request_review_approved"
+        | "pull_request_review_rejected"
+        | "pull_request_review_comment"
+        | "pull_request_review_request" => {
             if let Some(action) = envelope.action.as_deref()
                 && matches!(action, "closed" | "labeled" | "unlabeled" | "assigned")
             {
@@ -536,18 +549,20 @@ pub struct WebhookServerConfig {
     pub path: String,
     pub signature_header: String,
     pub io_timeout: Duration,
+    pub handler_timeout: Duration,
     pub max_body_bytes: usize,
 }
 
 impl WebhookServerConfig {
     /// Creates a validated [`WebhookServerConfig`] with conservative defaults (`<= 1 MiB` body,
-    /// `5s` I/O timeout, `/webhooks/git`, `X-Hub-Signature-256`).
+    /// `5s` I/O timeout, `30s` handler timeout, `/webhooks/git`, `X-Hub-Signature-256`).
     pub fn new(listen_addr: SocketAddr) -> Self {
         Self {
             listen_addr,
             path: DEFAULT_WEBHOOK_PATH.to_owned(),
             signature_header: DEFAULT_WEBHOOK_SIGNATURE_HEADER.to_owned(),
             io_timeout: DEFAULT_WEBHOOK_IO_TIMEOUT,
+            handler_timeout: DEFAULT_WEBHOOK_HANDLER_TIMEOUT,
             max_body_bytes: MAX_WEBHOOK_BODY_BYTES,
         }
     }
@@ -629,7 +644,8 @@ impl WebhookServer {
         let local_addr = listener
             .local_addr()
             .map_err(|_| GitError::WebhookBindFailed)?;
-        let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_WEBHOOKS));
+        let read_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_UNAUTH_READS));
+        let dispatch_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_AUTH_DISPATCH));
         let shared_cfg = Arc::new(config);
 
         tracing::info!(
@@ -641,7 +657,11 @@ impl WebhookServer {
         );
 
         let task = tokio::spawn(async move {
+            // Track active connection tasks so graceful shutdown drains in-flight Gate updates
+            // instead of abandoning them mid-run (B1).
+            let mut active_tasks = tokio::task::JoinSet::new();
             loop {
+                while active_tasks.try_join_next().is_some() {}
                 tokio::select! {
                     biased;
                     changed = shutdown_rx.changed() => {
@@ -652,22 +672,21 @@ impl WebhookServer {
                     accepted = listener.accept() => {
                         match accepted {
                             Ok((stream, _peer)) => {
-                                let sem = Arc::clone(&semaphore);
+                                let r_sem = Arc::clone(&read_sem);
+                                let d_sem = Arc::clone(&dispatch_sem);
                                 let cfg = Arc::clone(&shared_cfg);
                                 let secrets = Arc::clone(&secret_source);
                                 let h = Arc::clone(&handler);
-                                tokio::spawn(async move {
-                                    let Ok(Ok(permit)) = tokio::time::timeout(
-                                        WEBHOOK_PERMIT_WAIT,
-                                        sem.acquire_owned(),
+                                active_tasks.spawn(async move {
+                                    handle_webhook_connection(
+                                        stream,
+                                        &cfg,
+                                        r_sem,
+                                        d_sem,
+                                        secrets.as_ref(),
+                                        h.as_ref(),
                                     )
-                                    .await
-                                    else {
-                                        drop(stream);
-                                        return;
-                                    };
-                                    let _permit = permit;
-                                    handle_webhook_connection(stream, &cfg, secrets.as_ref(), h.as_ref()).await;
+                                    .await;
                                 });
                             }
                             Err(_) => {
@@ -677,6 +696,7 @@ impl WebhookServer {
                     }
                 }
             }
+            while active_tasks.join_next().await.is_some() {}
             tracing::info!(
                 event = "webhook_server_stopped",
                 task_id = LOCAL_OPERATIONAL_TASK_LABEL,
@@ -718,12 +738,32 @@ enum ReadRequestError {
 async fn handle_webhook_connection<S, H>(
     mut stream: TcpStream,
     config: &WebhookServerConfig,
+    read_sem: Arc<Semaphore>,
+    dispatch_sem: Arc<Semaphore>,
     secret_source: &S,
     handler: &H,
 ) where
     S: WebhookSecretSource,
     H: WebhookHandler,
 {
+    // Stage 1: acquire unauthenticated read permit, read request, verify HMAC, and release read
+    // permit BEFORE invoking the handler so slow unauthenticated peers cannot starve authenticated
+    // Gate evaluations (M2).
+    let read_permit =
+        match tokio::time::timeout(WEBHOOK_PERMIT_WAIT, read_sem.acquire_owned()).await {
+            Ok(Ok(p)) => p,
+            _ => {
+                send_json_response(
+                    &mut stream,
+                    503,
+                    "{\"status\":\"overloaded\"}\n",
+                    config.io_timeout,
+                )
+                .await;
+                return;
+            }
+        };
+
     let req = match tokio::time::timeout(
         config.io_timeout,
         read_bounded_http_request(&mut stream, config.max_body_bytes),
@@ -842,6 +882,9 @@ async fn handle_webhook_connection<S, H>(
         }
     };
 
+    // Release the unauthenticated read permit now that HMAC authentication succeeded.
+    drop(read_permit);
+
     // 2. Extract minimal trigger-only event (discards SHAs, files, authors).
     let event_header = find_header(&req.headers, "X-Forgejo-Event")
         .or_else(|| find_header(&req.headers, "X-Gitea-Event"))
@@ -876,8 +919,33 @@ async fn handle_webhook_connection<S, H>(
         secret_slot = matched_slot.as_str(),
     );
 
-    // 3. Dispatch authenticated trigger to Gate pipeline handler.
-    let outcome = handler.handle_trigger(trigger).await;
+    // Stage 2: acquire authenticated dispatch permit and run handler under a strict timeout.
+    let _dispatch_permit =
+        match tokio::time::timeout(config.io_timeout, dispatch_sem.acquire_owned()).await {
+            Ok(Ok(p)) => p,
+            _ => {
+                send_json_response(
+                    &mut stream,
+                    503,
+                    "{\"status\":\"dispatch-overloaded\"}\n",
+                    config.io_timeout,
+                )
+                .await;
+                return;
+            }
+        };
+
+    let outcome =
+        match tokio::time::timeout(config.handler_timeout, handler.handle_trigger(trigger)).await {
+            Ok(o) => o,
+            Err(_) => {
+                tracing::warn!(
+                    event = "webhook_handler_timed_out",
+                    task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                );
+                WebhookDispatchOutcome::unavailable()
+            }
+        };
     let body = serde_json::json!({
         "status": outcome.status_label,
         "pr_number": outcome.pr_number,
@@ -914,12 +982,6 @@ async fn read_bounded_http_request(
             .map_err(|_| ReadRequestError::Io)?;
         if n == 0 {
             return Err(ReadRequestError::BadRequest("EOF before end of headers"));
-        }
-        let remaining_allowed = MAX_WEBHOOK_HEADER_BYTES
-            .saturating_add(max_body_bytes)
-            .saturating_add(1024);
-        if buf.len().saturating_add(n) > remaining_allowed && find_crlf_crlf(&buf).is_none() {
-            return Err(ReadRequestError::HeaderTooLarge);
         }
         buf.extend_from_slice(&chunk[..n]);
     };
@@ -960,15 +1022,26 @@ async fn read_bounded_http_request(
     let mut is_chunked = false;
 
     for line in lines {
+        if line.starts_with([' ', '\t']) {
+            return Err(ReadRequestError::BadRequest(
+                "obsolete line-folded header forbidden",
+            ));
+        }
         let Some((name, value)) = line.split_once(':') else {
             return Err(ReadRequestError::BadRequest("malformed header line"));
         };
-        let name_trimmed = name.trim();
-        let val_trimmed = value.trim();
-        if name_trimmed.is_empty() || name_trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
+        if name.is_empty()
+            || name
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        {
             return Err(ReadRequestError::BadRequest("invalid header name"));
         }
-        if name_trimmed.eq_ignore_ascii_case("content-length") {
+        let val_trimmed = value.trim();
+        if name.eq_ignore_ascii_case("content-length") {
+            if val_trimmed.is_empty() || !val_trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(ReadRequestError::BadRequest("invalid Content-Length"));
+            }
             let parsed = val_trimmed
                 .parse::<usize>()
                 .map_err(|_| ReadRequestError::BadRequest("invalid Content-Length"))?;
@@ -978,7 +1051,7 @@ async fn read_bounded_http_request(
                 return Err(ReadRequestError::BadRequest("conflicting Content-Length"));
             }
             content_length = Some(parsed);
-        } else if name_trimmed.eq_ignore_ascii_case("transfer-encoding") {
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
             if val_trimmed.eq_ignore_ascii_case("chunked") {
                 is_chunked = true;
             } else {
@@ -987,7 +1060,7 @@ async fn read_bounded_http_request(
                 ));
             }
         }
-        headers.push((name_trimmed.to_owned(), val_trimmed.to_owned()));
+        headers.push((name.to_owned(), val_trimmed.to_owned()));
     }
 
     // Reject HTTP request smuggling ambiguity (RFC 9112 §6.3).
@@ -1066,6 +1139,9 @@ async fn read_chunked_body(
         let size_line = core::str::from_utf8(&raw[cursor..line_end])
             .map_err(|_| ReadRequestError::BadRequest("invalid chunk size encoding"))?;
         let size_hex = size_line.split(';').next().unwrap_or(size_line).trim();
+        if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ReadRequestError::BadRequest("invalid hex chunk size"));
+        }
         let chunk_len = usize::from_str_radix(size_hex, 16)
             .map_err(|_| ReadRequestError::BadRequest("invalid hex chunk size"))?;
         cursor = line_end + 2;

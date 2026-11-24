@@ -295,7 +295,8 @@ impl KernelGateClient for MtlsHttpKernelGateClient {
             ("Accept", "application/json"),
             ("User-Agent", "workspace-controller/ws8a"),
         ];
-        let raw_request = build_http1_request("POST", &path, &host_header, &headers, Some(&body));
+        let raw_request = build_http1_request("POST", &path, &host_header, &headers, Some(&body))
+            .map_err(map_kernel_http_err)?;
         let connect_addr = self.base_url.connect_addr();
 
         let response = http1_roundtrip_tls(

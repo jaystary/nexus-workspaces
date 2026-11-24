@@ -48,5 +48,6 @@ crate | tracing | 0.1.44 | 2025-12-18 | 7018 | tokio-rs (org) | MIT | pass | htt
 crate | tracing-subscriber | 0.3.23 | 2026-03-13 | 7018 | tokio-rs (org) | MIT | pass | https://github.com/tokio-rs/tracing/releases/tag/tracing-subscriber-0.3.23
 
 # Feature: WS8a — Direct crypto and TLS crates (already present in Cargo.lock via kube/ring + rustls-tls; zero new transitive crates).
+# Note: ring 0.17.14 is the latest upstream crates.io release (active commits through 2026-11-07 by 6 committers) and is already the pinned transitive crypto provider of kube/rustls.
 crate | ring | 0.17.14 | 2025-03-11 | 4150 | briansmith (+5 contributors) | Apache-2.0 AND ISC | pass | https://crates.io/crates/ring/0.17.14
 crate | rustls | 0.23.46 | 2026-10-14 | 7783 | rustls (org) | Apache-2.0 OR ISC OR MIT | pass | https://github.com/rustls/rustls/releases/tag/v/0.23.46

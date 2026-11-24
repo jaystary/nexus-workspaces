@@ -216,6 +216,10 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
         })?,
     };
 
+    let kube_prune_context = lifecycle_config
+        .as_ref()
+        .map(|cfg| (client.clone(), cfg.clone()));
+
     let leader_spawner: Option<LeaderTaskSpawner> =
         if delivery_config.is_some() || rbac_config.is_some() || lifecycle_config.is_some() {
             let client_for_reconcilers = client.clone();
@@ -315,7 +319,7 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
     let webhook_handle = match git_gate_config {
         Some(cfg) => {
             let (stop_tx, stop_rx) = watch::channel(false);
-            let server = start_git_gate_webhook_server(cfg, stop_rx)
+            let server = start_git_gate_webhook_server(cfg, kube_prune_context, stop_rx)
                 .await
                 .map_err(|err| {
                     tracing::error!(

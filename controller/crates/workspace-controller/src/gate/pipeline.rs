@@ -3,19 +3,30 @@
 //! Deterministic pull-request Gate pipeline (`SPEC.md` §§4.6, 7.2, 8.1–8.3, 11, `W35`, Invariant 4).
 //!
 //! Flow on every authenticated webhook trigger:
-//! 1. Fetch authoritative `base` and `head` commits and declaration trees directly from Git via
-//!    [`GitAdapter`] (never trusting webhook body SHAs or file lists).
-//! 2. Run the deterministic `WS4b` declaration validator (`workspace_model::validate`) over `base`
+//! 1. Acquire a per-PR async serialization mutex so concurrent webhooks for the same PR cannot
+//!    interleave out of order.
+//! 2. Fetch authoritative PR metadata (`base_sha`, `head_sha`, `base_branch`, optional `merge_base`)
+//!    directly from Git via [`GitAdapter`] (never trusting webhook body SHAs or file lists).
+//! 3. Immediately post `<git.statusContext>/gate = pending` on `head_sha` so no stale green status
+//!    can survive any subsequent Git, check, kernel, or shutdown failure.
+//! 4. If `merge_base` is reported and `!= base_sha`, fail closed (`failure`: branch out of date
+//!    with base; rebase/update required) so stale branches cannot bypass cross-Stream `W38` rules.
+//! 5. Fetch authoritative `base` and `head` declaration trees directly from Git; on any fetch
+//!    error, make a best-effort post of `<git.statusContext>/gate = error` and fail closed.
+//! 6. Run the deterministic `WS4b` declaration validator (`workspace_model::validate`) over `base`
 //!    and `head` with 1-to-1 parity to offline `workspace-controller check`.
-//! 3. Publish `<git.statusContext>/check` (`success` iff 0 findings, else `failure`).
-//! 4. Run pluggable read-only pre-gate live hooks (`WS7` detached-prune check on Stream deletion
+//! 7. Publish `<git.statusContext>/check` (`success` iff 0 findings, else `failure`).
+//! 8. Run pluggable read-only pre-gate live hooks (`WS7` detached-prune check on Stream deletion
 //!    and `WS8b` K4 `stream-open` quiesce check on `draining -> sleeping/detached`, both failing
 //!    closed when unverified or unconfigured).
-//! 5. Call [`KernelGateClient::evaluate_code_gate`] (`POST /v1/gate`, `kind: "code"`) over SPIFFE
+//! 9. Call [`KernelGateClient::evaluate_code_gate`] (`POST /v1/gate`, `kind: "code"`) over SPIFFE
 //!    X.509 mTLS ONLY when `check` and pre-gate checks pass.
-//! 6. Publish `<git.statusContext>/gate` as `success` **IFF** `check_passed && detached_prune_ready
-//!    && quiesce_ready && gate_response.open == true`; on any closed Gate, kernel `503`/outage,
-//!    timeout, TLS error, or malformed response, publish `failure`/`error` (**strict fail-closed**).
+//! 10. Before posting `<git.statusContext>/gate = success`, re-read PR metadata from Git to verify
+//!     neither `base_sha` nor `head_sha` moved during evaluation; if either changed, refuse to
+//!     post `success` and leave `pending`.
+//! 11. Publish `<git.statusContext>/gate` as `success` **IFF** `check_passed &&
+//!     detached_prune_ready && quiesce_ready && gate_response.open == true && shas_unchanged`;
+//!     otherwise fail closed (`failure` / `error` / `pending`).
 //!
 //! Zero model calls anywhere on this path (`W35`, §11).
 
@@ -24,7 +35,7 @@ use core::future::Future;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use opentelemetry::trace::{Span, SpanKind, Tracer};
@@ -54,15 +65,21 @@ use crate::git::adapter::{
     CommitStatusState, CommitStatusWrite, DeclarationTreeSnapshot, FileTokenProvider, GitAdapter,
     GitError, GitSha, StatusContext, TreeEntryContent, TreeEntryKind, TreeFileEntry,
 };
-use crate::git::forgejo::{DEFAULT_GIT_HTTP_TIMEOUT, ForgejoConfig, ForgejoGitAdapter};
+use crate::git::forgejo::{
+    DEFAULT_GIT_HTTP_TIMEOUT, ForgejoConfig, ForgejoGitAdapter, OidcClientAssertionTokenProvider,
+};
 use crate::git::webhook::{
     DEFAULT_WEBHOOK_PATH, DEFAULT_WEBHOOK_SIGNATURE_HEADER, FileWebhookSecretSource,
     StaticWebhookSecretSource, WebhookDispatchOutcome, WebhookHandler, WebhookSecretSet,
     WebhookSecretSource, WebhookServer, WebhookServerConfig, WebhookTrigger,
 };
-use crate::lifecycle::{DetachedPruneInspector, DetachedPruneReporter, LifecycleStreamDiscovery};
+use crate::lifecycle::{
+    DetachedPruneInspector, DetachedPruneReporter, KubeDetachedPruneInspector,
+    KubeLifecycleStreamDiscovery, LifecycleConfig, LifecycleStreamDiscovery,
+};
 
-/// Typed error returned by [`PrGatePipeline`] when Git itself cannot be read or written.
+/// Typed error returned by [`PrGatePipeline`] when Git itself cannot be read/written or runtime
+/// startup fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PipelineError {
     GitFetch(GitError),
@@ -70,6 +87,7 @@ pub enum PipelineError {
         context: String,
         source: GitError,
     },
+    WebhookBindFailed,
     InvalidConfig {
         field: &'static str,
         reason: &'static str,
@@ -83,6 +101,7 @@ impl PipelineError {
         match self {
             Self::GitFetch(err) => err.code(),
             Self::GitStatusWrite { source, .. } => source.code(),
+            Self::WebhookBindFailed => "gate-webhook-bind-failed",
             Self::InvalidConfig { .. } => "gate-pipeline-invalid-config",
             Self::MtlsInit(err) => err.code(),
         }
@@ -93,6 +112,7 @@ impl PipelineError {
         match self {
             Self::GitFetch(err) => err.class(),
             Self::GitStatusWrite { source, .. } => source.class(),
+            Self::WebhookBindFailed => ErrorClass::Unavailable,
             Self::InvalidConfig { .. } => ErrorClass::Invalid,
             Self::MtlsInit(err) => err.class(),
         }
@@ -106,6 +126,7 @@ impl fmt::Display for PipelineError {
             Self::GitStatusWrite { context, source } => {
                 write!(f, "failed to publish commit status `{context}`: {source}")
             }
+            Self::WebhookBindFailed => f.write_str("failed to bind Git webhook HTTP listener"),
             Self::InvalidConfig { field, reason } => {
                 write!(
                     f,
@@ -244,11 +265,16 @@ pub struct PrGateOutcome {
 }
 
 /// End-to-end pull-request Gate evaluation pipeline (`SPEC.md` §§4.6, 7.2, 8.1–8.3, `W35`).
+///
+/// Serializes evaluations per PR number so concurrent triggers cannot overwrite newer decisions
+/// with stale results, marks `<statusContext>/gate = pending` before tree/check/kernel work, and
+/// re-verifies PR `base_sha`/`head_sha` immediately before posting `success`.
 pub struct PrGatePipeline<G, K, H = FailClosedPreGateHook> {
     git: G,
     kernel: K,
     pre_gate_hook: H,
     validation_options: ValidationOptions,
+    pr_locks: Mutex<BTreeMap<u64, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl<G, K> PrGatePipeline<G, K, FailClosedPreGateHook>
@@ -265,6 +291,7 @@ where
             kernel,
             pre_gate_hook: FailClosedPreGateHook,
             validation_options: ValidationOptions::default(),
+            pr_locks: Mutex::new(BTreeMap::new()),
         }
     }
 }
@@ -277,7 +304,7 @@ where
 {
     /// Constructs a pipeline with explicit pre-gate live hooks and `WS4b` validation options.
     #[must_use]
-    pub const fn with_hook_and_options(
+    pub fn with_hook_and_options(
         git: G,
         kernel: K,
         pre_gate_hook: H,
@@ -288,6 +315,7 @@ where
             kernel,
             pre_gate_hook,
             validation_options,
+            pr_locks: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -303,12 +331,39 @@ where
         &self.kernel
     }
 
-    /// Evaluates pull request `pr_number` end to end, publishing both `<statusContext>/check` and
-    /// `<statusContext>/gate` statuses against the authoritative `head_sha` read from Git.
+    fn lock_for_pr(&self, pr_number: u64) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = match self.pr_locks.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        // Bound the map cleanly so historical closed PRs cannot grow memory unboundedly.
+        if guard.len() > 4096 {
+            guard.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
+        Arc::clone(
+            guard
+                .entry(pr_number)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
+    async fn best_effort_post_gate_error(&self, head_sha: &GitSha, code: &str) {
+        let gate_context = self.git.status_context().gate_context();
+        let desc = format!("Gate unavailable (fail closed): {code}");
+        let status = CommitStatusWrite::new(&gate_context, CommitStatusState::Error, &desc, None);
+        let _ = self.git.publish_commit_status(head_sha, &status).await;
+    }
+
+    /// Evaluates pull request `pr_number` end to end, serializing per PR, clearing any stale green
+    /// via `pending` first, verifying `merge_base` freshness, and publishing `<statusContext>/check`
+    /// and `<statusContext>/gate` against the authoritative `head_sha` read from Git.
     pub async fn evaluate_pull_request(
         &self,
         pr_number: u64,
     ) -> Result<PrGateOutcome, PipelineError> {
+        let pr_lock = self.lock_for_pr(pr_number);
+        let _pr_guard = pr_lock.lock().await;
+
         let tracer = global::tracer("workspace-controller");
         let mut span = tracer
             .span_builder("gate.evaluate_pull_request")
@@ -323,9 +378,9 @@ where
             .start(&tracer);
         let (trace_id, span_id) = span_ids(&span);
 
-        // 1. Read authoritative PR metadata & base/head declaration trees directly from Git.
-        let snapshot = match self.git.fetch_pull_request_snapshot(pr_number).await {
-            Ok(s) => s,
+        // 1. Read authoritative PR metadata (`base_sha`, `head_sha`, optional `merge_base`).
+        let meta = match self.git.fetch_pull_request_metadata(pr_number).await {
+            Ok(m) => m,
             Err(err) => {
                 span.set_attribute(KeyValue::new("workspace.error_code", err.code()));
                 tracing::error!(
@@ -345,31 +400,167 @@ where
 
         span.set_attribute(KeyValue::new(
             "workspace.head_sha",
-            snapshot.head_sha.as_str().to_owned(),
+            meta.head_sha.as_str().to_owned(),
         ));
 
-        // 2. Run deterministic WS4b declaration validation over authoritative base & head trees.
-        let (check_report, transition_reqs) = validate_declaration_trees(
-            &snapshot.base_tree,
-            &snapshot.head_tree,
-            &self.validation_options,
+        let check_context = self.git.status_context().check_context();
+        let gate_context = self.git.status_context().gate_context();
+
+        // 2. Immediately mark `<statusContext>/gate = pending` BEFORE fetching trees or evaluating
+        //    so no previously green status can survive a failed or interrupted re-check (B1).
+        let pending_write = CommitStatusWrite::new(
+            &gate_context,
+            CommitStatusState::Pending,
+            "Recomputing declaration check and Gate decision",
+            None,
         );
+        if let Err(err) = self
+            .git
+            .publish_commit_status(&meta.head_sha, &pending_write)
+            .await
+        {
+            span.set_attribute(KeyValue::new("workspace.error_code", err.code()));
+            tracing::error!(
+                event = "pr_gate_pending_status_write_failed",
+                task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                pr_number = pr_number,
+                head_sha = %meta.head_sha,
+                context = %gate_context,
+                error_code = err.code(),
+                error_class = err.class().as_str(),
+                trace_id = %trace_id,
+                span_id = %span_id,
+            );
+            span.end();
+            return Err(PipelineError::GitStatusWrite {
+                context: gate_context,
+                source: err,
+            });
+        }
+
+        // 3. Fail closed when `merge_base` is reported and lags behind `base.sha` (H2): an
+        //    out-of-date PR branch cannot safely be validated against the current base tip.
+        if let Some(ref mb) = meta.merge_base
+            && mb != &meta.base_sha
+        {
+            let stale_finding = ValidationFinding::new(
+                "pr-branch-out-of-date",
+                TreeSide::Head,
+                "installation.yaml",
+                1,
+                1,
+                "W38",
+                "pull request branch is out of date with base branch (`merge_base` != `base.sha`); update or rebase required",
+            );
+            let check_report = CheckReport {
+                status: CheckStatus::Failed,
+                base_files_checked: 0,
+                head_files_checked: 0,
+                findings: vec![stale_finding],
+            };
+            let check_write = build_check_status_write(&check_context, &check_report);
+            let _ = self
+                .git
+                .publish_commit_status(&meta.head_sha, &check_write)
+                .await;
+            let gate_write = CommitStatusWrite::new(
+                &gate_context,
+                CommitStatusState::Failure,
+                "Gate closed: pull request branch is out of date with base; rebase/update required",
+                None,
+            );
+            if let Err(err) = self
+                .git
+                .publish_commit_status(&meta.head_sha, &gate_write)
+                .await
+            {
+                span.set_attribute(KeyValue::new("workspace.error_code", err.code()));
+                span.end();
+                return Err(PipelineError::GitStatusWrite {
+                    context: gate_context,
+                    source: err,
+                });
+            }
+            tracing::info!(
+                event = "pr_gate_evaluated",
+                task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                pr_number = pr_number,
+                base_sha = %meta.base_sha,
+                head_sha = %meta.head_sha,
+                check_passed = false,
+                findings_count = 1usize,
+                detached_prune_ready = false,
+                quiesce_ready = false,
+                gate_open = false,
+                gate_status = "failure",
+                decision_id = "",
+                reason_code = "branch_out_of_date",
+                trace_id = %trace_id,
+                span_id = %span_id,
+            );
+            span.end();
+            return Ok(PrGateOutcome {
+                pr_number,
+                base_sha: meta.base_sha,
+                head_sha: meta.head_sha,
+                check_report,
+                detached_prune_ready: false,
+                quiesce_ready: false,
+                gate_open: false,
+                gate_status: CommitStatusState::Failure,
+                decision: None,
+                kernel_error_code: None,
+            });
+        }
+
+        // 4. Fetch authoritative `base` and `head` declaration trees directly from Git.
+        //    On any error, make a best-effort post of `<statusContext>/gate = error` (B1).
+        let (base_tree, head_tree) = match self
+            .git
+            .fetch_pull_request_trees(&meta.base_sha, &meta.head_sha)
+            .await
+        {
+            Ok(trees) => trees,
+            Err(err) => {
+                self.best_effort_post_gate_error(&meta.head_sha, err.code())
+                    .await;
+                span.set_attribute(KeyValue::new("workspace.error_code", err.code()));
+                tracing::error!(
+                    event = "pr_gate_git_tree_fetch_failed",
+                    task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                    pr_number = pr_number,
+                    head_sha = %meta.head_sha,
+                    error_code = err.code(),
+                    error_class = err.class().as_str(),
+                    detail = %err,
+                    trace_id = %trace_id,
+                    span_id = %span_id,
+                );
+                span.end();
+                return Err(PipelineError::GitFetch(err));
+            }
+        };
+
+        // 5. Run deterministic WS4b declaration validation over authoritative base & head trees.
+        let (check_report, transition_reqs) =
+            validate_declaration_trees(&base_tree, &head_tree, &self.validation_options);
         let check_passed = check_report.is_ok();
 
-        // 3. Publish `<statusContext>/check` status.
-        let check_context = self.git.status_context().check_context();
+        // 6. Publish `<statusContext>/check` status; on failure best-effort mark gate error.
         let check_write = build_check_status_write(&check_context, &check_report);
         if let Err(err) = self
             .git
-            .publish_commit_status(&snapshot.head_sha, &check_write)
+            .publish_commit_status(&meta.head_sha, &check_write)
             .await
         {
+            self.best_effort_post_gate_error(&meta.head_sha, err.code())
+                .await;
             span.set_attribute(KeyValue::new("workspace.error_code", err.code()));
             tracing::error!(
                 event = "pr_gate_check_status_write_failed",
                 task_id = LOCAL_OPERATIONAL_TASK_LABEL,
                 pr_number = pr_number,
-                head_sha = %snapshot.head_sha,
+                head_sha = %meta.head_sha,
                 context = %check_context,
                 error_code = err.code(),
                 error_class = err.class().as_str(),
@@ -383,7 +574,7 @@ where
             });
         }
 
-        // 4. Evaluate pluggable live pre-gate hooks (detached prune + K4 quiesce) — strictly fail closed.
+        // 7. Evaluate pluggable live pre-gate hooks (detached prune + K4 quiesce) — strictly fail closed.
         let (detached_prune_ready, prune_block_reason) =
             if transition_reqs.deleted_streams.is_empty() {
                 (true, None)
@@ -430,12 +621,11 @@ where
                 }
             };
 
-        // 5. Call kernel Gate (kind: code) over SPIFFE mTLS ONLY when check & pre-gate checks pass,
+        // 8. Call kernel Gate (kind: code) over SPIFFE mTLS ONLY when check & pre-gate checks pass,
         //    and compute fail-closed `<statusContext>/gate` status.
-        let gate_context = self.git.status_context().gate_context();
         let pre_gate_ok = detached_prune_ready && quiesce_ready;
 
-        let (gate_open, gate_status, gate_description, decision, kernel_error_code) =
+        let (mut gate_open, mut gate_status, mut gate_description, decision, kernel_error_code) =
             if !check_passed {
                 (
                     false,
@@ -471,18 +661,16 @@ where
                 )
             } else {
                 let request = CodeGateRequest::new(
-                    snapshot.repository.clone(),
-                    snapshot.pr_number,
-                    snapshot.base_sha.as_str(),
-                    snapshot.head_sha.as_str(),
+                    meta.repository.clone(),
+                    meta.pr_number,
+                    meta.base_sha.as_str(),
+                    meta.head_sha.as_str(),
                     check_passed,
                     detached_prune_ready,
                     quiesce_ready,
                 );
                 match self.kernel.evaluate_code_gate(&request).await {
                     Ok(resp) => {
-                        // Defense in depth: gate can ONLY open when every precondition AND
-                        // `resp.open` are all strictly true.
                         let is_open = check_passed && pre_gate_ok && resp.open;
                         if is_open {
                             let desc = format!(
@@ -499,8 +687,6 @@ where
                         }
                     }
                     Err(err) => {
-                        // Invariant 4 / W35: fail closed on any kernel 503, outage, timeout,
-                        // TLS/SPIFFE rejection, or malformed response.
                         let code = err.code();
                         let desc = format!("Gate unavailable (fail closed): {code}");
                         (false, CommitStatusState::Error, desc, None, Some(code))
@@ -508,11 +694,33 @@ where
                 }
             };
 
+        // 9. Before publishing `success`, re-verify PR `base_sha` and `head_sha` have not moved
+        //    during evaluation (closes cross-replica and base-push races, H1).
+        if gate_open {
+            match self.git.fetch_pull_request_metadata(pr_number).await {
+                Ok(fresh) if fresh.base_sha == meta.base_sha && fresh.head_sha == meta.head_sha => {
+                }
+                Ok(_) => {
+                    gate_open = false;
+                    gate_status = CommitStatusState::Pending;
+                    gate_description =
+                        "Pull request base or head changed during evaluation; re-evaluation required"
+                            .to_owned();
+                }
+                Err(err) => {
+                    gate_open = false;
+                    gate_status = CommitStatusState::Error;
+                    gate_description =
+                        format!("Gate re-verification failed (fail closed): {}", err.code());
+                }
+            }
+        }
+
         let gate_write =
             CommitStatusWrite::new(&gate_context, gate_status, &gate_description, None);
         if let Err(err) = self
             .git
-            .publish_commit_status(&snapshot.head_sha, &gate_write)
+            .publish_commit_status(&meta.head_sha, &gate_write)
             .await
         {
             span.set_attribute(KeyValue::new("workspace.error_code", err.code()));
@@ -520,7 +728,7 @@ where
                 event = "pr_gate_status_write_failed",
                 task_id = LOCAL_OPERATIONAL_TASK_LABEL,
                 pr_number = pr_number,
-                head_sha = %snapshot.head_sha,
+                head_sha = %meta.head_sha,
                 context = %gate_context,
                 error_code = err.code(),
                 error_class = err.class().as_str(),
@@ -538,15 +746,19 @@ where
             .as_ref()
             .map(|d| d.decision_id.as_str())
             .unwrap_or("");
-        let reason_code_str = decision
-            .as_ref()
-            .map(|d| d.reason_code.as_str())
-            .or(kernel_error_code)
-            .unwrap_or(if check_passed {
-                "pre_gate_blocked"
-            } else {
-                "check_failed"
-            });
+        let reason_code_str = if !gate_open && gate_status == CommitStatusState::Pending {
+            "pr_changed_during_evaluation"
+        } else {
+            decision
+                .as_ref()
+                .map(|d| d.reason_code.as_str())
+                .or(kernel_error_code)
+                .unwrap_or(if check_passed {
+                    "pre_gate_blocked"
+                } else {
+                    "check_failed"
+                })
+        };
 
         span.set_attribute(KeyValue::new("workspace.check_passed", check_passed));
         span.set_attribute(KeyValue::new("workspace.gate_open", gate_open));
@@ -561,8 +773,8 @@ where
             event = "pr_gate_evaluated",
             task_id = LOCAL_OPERATIONAL_TASK_LABEL,
             pr_number = pr_number,
-            base_sha = %snapshot.base_sha,
-            head_sha = %snapshot.head_sha,
+            base_sha = %meta.base_sha,
+            head_sha = %meta.head_sha,
             check_passed = check_passed,
             findings_count = check_report.findings.len(),
             detached_prune_ready = detached_prune_ready,
@@ -578,8 +790,8 @@ where
 
         Ok(PrGateOutcome {
             pr_number,
-            base_sha: snapshot.base_sha,
-            head_sha: snapshot.head_sha,
+            base_sha: meta.base_sha,
+            head_sha: meta.head_sha,
             check_report,
             detached_prune_ready,
             quiesce_ready,
@@ -625,7 +837,15 @@ where
             }
             WebhookTrigger::BaseBranchPush { branch, .. } => {
                 match self.recompute_open_pull_requests_for_base(&branch).await {
-                    Ok(_) => WebhookDispatchOutcome::processed_push(),
+                    Ok(results) => {
+                        // Return 503 if any PR re-evaluation failed so Git knows the base-push
+                        // recomputation was incomplete (B1).
+                        if results.iter().any(Result::is_err) {
+                            WebhookDispatchOutcome::unavailable()
+                        } else {
+                            WebhookDispatchOutcome::processed_push()
+                        }
+                    }
                     Err(_) => WebhookDispatchOutcome::unavailable(),
                 }
             }
@@ -839,7 +1059,10 @@ fn load_snapshot_tree(
                 ));
                 continue;
             }
-            if entry.kind == TreeEntryKind::Directory {
+            if matches!(
+                entry.kind,
+                TreeEntryKind::Directory | TreeEntryKind::Submodule
+            ) {
                 findings.push(ValidationFinding::new(
                     "unexpected-stream-entry",
                     side,
@@ -847,7 +1070,7 @@ fn load_snapshot_tree(
                     1,
                     1,
                     "W2",
-                    "Stream declarations must be direct `streams/<name>.yaml` files, not subdirectories",
+                    "Stream declarations must be direct regular `streams/<name>.yaml` files, not subdirectories or submodules",
                 ));
                 continue;
             }
@@ -1044,6 +1267,21 @@ fn span_ids(span: &impl Span) -> (String, String) {
     }
 }
 
+/// Configured non-static OIDC authentication mode for outbound Git API requests (`U24`).
+#[derive(Clone)]
+pub enum GitTokenSourceConfig {
+    /// RFC 7523 client-assertion exchange (production default per `SPEC.md` §§7.1, 7.2, `U24`).
+    OidcClientAssertion {
+        token_endpoint: String,
+        client_id: String,
+        scope: Option<String>,
+        sa_token_file: PathBuf,
+        ca_bundle_path: Option<PathBuf>,
+    },
+    /// Short-lived projected JWT file (strictly rejects static non-JWT PATs and `exp - iat > 900s`).
+    ProjectedJwtFile(PathBuf),
+}
+
 /// Optional runtime configuration for wiring the `WS8a` Git webhook listener and PR Gate pipeline
 /// into `workspace-controller serve` (`SPEC.md` §§4.2, 7.2, 8.1–8.3; `W7`).
 #[derive(Clone)]
@@ -1051,7 +1289,7 @@ pub struct GitGateRuntimeConfig {
     pub webhook: WebhookServerConfig,
     pub secret_source: WebhookSecretSourceConfig,
     pub forgejo: ForgejoConfig,
-    pub token_file: PathBuf,
+    pub token_source: GitTokenSourceConfig,
     pub kernel_base_url: String,
     pub spiffe_mtls: SpiffeMtlsConfig,
     pub validation_options: ValidationOptions,
@@ -1173,7 +1411,7 @@ impl GitGateRuntimeConfig {
             &api_url,
             &decl_repo,
             status_context,
-            git_ca_bundle,
+            git_ca_bundle.clone(),
             false,
             DEFAULT_GIT_HTTP_TIMEOUT,
         )
@@ -1182,14 +1420,44 @@ impl GitGateRuntimeConfig {
             reason: "invalid HTTPS Git API URL, declarationRepo, or CA bundle",
         })?;
 
-        let token_file = PathBuf::from(
-            non_empty("WORKSPACE_CONTROLLER_GIT_TOKEN_FILE").ok_or(
+        // U24: prefer RFC 7523 OIDC client-assertion exchange (zero static PAT); fall back to
+        // strictly-validated short-lived projected JWT file if configured.
+        let token_source = if let Some(token_endpoint) =
+            non_empty("WORKSPACE_CONTROLLER_OIDC_TOKEN_ENDPOINT")
+        {
+            let client_id = non_empty("WORKSPACE_CONTROLLER_IDENTITY_CLIENT_ID").ok_or(
                 PipelineError::InvalidConfig {
-                    field: "gitTokenFile",
-                    reason: "short-lived projected OIDC token file path is required (zero static PAT, U24)",
+                    field: "identityClientId",
+                    reason: "must be set when WORKSPACE_CONTROLLER_OIDC_TOKEN_ENDPOINT is configured",
                 },
-            )?,
-        );
+            )?;
+            let sa_token_file = PathBuf::from(
+                non_empty("WORKSPACE_CONTROLLER_SA_TOKEN_FILE").ok_or(
+                    PipelineError::InvalidConfig {
+                        field: "saTokenFile",
+                        reason: "projected ServiceAccount JWT file is required for RFC 7523 client assertion",
+                    },
+                )?,
+            );
+            let scope = non_empty("WORKSPACE_CONTROLLER_OIDC_SCOPE");
+            let oidc_ca = non_empty("WORKSPACE_CONTROLLER_OIDC_CA_BUNDLE_FILE")
+                .map(PathBuf::from)
+                .or(git_ca_bundle);
+            GitTokenSourceConfig::OidcClientAssertion {
+                token_endpoint,
+                client_id,
+                scope,
+                sa_token_file,
+                ca_bundle_path: oidc_ca,
+            }
+        } else if let Some(jwt_file) = non_empty("WORKSPACE_CONTROLLER_GIT_TOKEN_FILE") {
+            GitTokenSourceConfig::ProjectedJwtFile(PathBuf::from(jwt_file))
+        } else {
+            return Err(PipelineError::InvalidConfig {
+                field: "oidcTokenEndpoint",
+                reason: "must configure RFC 7523 WORKSPACE_CONTROLLER_OIDC_TOKEN_ENDPOINT or short-lived JWT WORKSPACE_CONTROLLER_GIT_TOKEN_FILE (zero static PAT, U24)",
+            });
+        };
 
         let kernel_base_url = non_empty("WORKSPACE_CONTROLLER_KERNEL_API_URL").ok_or(
             PipelineError::InvalidConfig {
@@ -1260,7 +1528,7 @@ impl GitGateRuntimeConfig {
             webhook,
             secret_source,
             forgejo,
-            token_file,
+            token_source,
             kernel_base_url,
             spiffe_mtls,
             validation_options: ValidationOptions {
@@ -1271,38 +1539,129 @@ impl GitGateRuntimeConfig {
     }
 }
 
-/// Spawns the production `WS8a` Git webhook server wired to [`ForgejoGitAdapter`] and
-/// [`MtlsHttpKernelGateClient`] (reloading SPIFFE X.509 mTLS credentials from disk without restart).
+/// Spawns the production `WS8a` Git webhook server wired to [`ForgejoGitAdapter`],
+/// [`MtlsHttpKernelGateClient`] (lazy-loading + hot-reloading SPIFFE X.509 mTLS from CSI disk
+/// mounts), and `WS7`'s live [`DetachedPruneReporterHook`] when `kube_prune_context` is supplied.
 pub async fn start_git_gate_webhook_server(
     config: GitGateRuntimeConfig,
+    kube_prune_context: Option<(kube::Client, LifecycleConfig)>,
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<WebhookServer, PipelineError> {
-    let mtls = Arc::new(
-        ReloadingSpiffeClientConfig::new(config.spiffe_mtls).map_err(PipelineError::MtlsInit)?,
-    );
+    // Lazy reload avoids startup crash-loops if the SPIRE CSI mount finishes shortly after container
+    // start, while still failing closed on every request until valid SVID + trust bundle exist.
+    let mtls = Arc::new(ReloadingSpiffeClientConfig::new_lazy(config.spiffe_mtls));
     let kernel_client =
         MtlsHttpKernelGateClient::new(&config.kernel_base_url, mtls, DEFAULT_KERNEL_GATE_TIMEOUT)
             .map_err(|_| PipelineError::InvalidConfig {
             field: "kernelApiUrl",
             reason: "must be a valid https:// URL without credentials",
         })?;
-    let git_adapter =
-        ForgejoGitAdapter::new(config.forgejo, FileTokenProvider::new(config.token_file));
-    let pipeline = Arc::new(PrGatePipeline::with_hook_and_options(
-        git_adapter,
-        kernel_client,
-        FailClosedPreGateHook,
-        config.validation_options,
-    ));
 
-    match config.secret_source {
+    match config.token_source {
+        GitTokenSourceConfig::OidcClientAssertion {
+            token_endpoint,
+            client_id,
+            scope,
+            sa_token_file,
+            ca_bundle_path,
+        } => {
+            let provider = OidcClientAssertionTokenProvider::new(
+                &token_endpoint,
+                client_id,
+                scope,
+                sa_token_file,
+                ca_bundle_path,
+                false,
+            )
+            .map_err(|_| PipelineError::InvalidConfig {
+                field: "oidcTokenEndpoint",
+                reason: "invalid RFC 7523 OIDC token endpoint configuration",
+            })?;
+            let git_adapter = ForgejoGitAdapter::new(config.forgejo, provider);
+            start_with_hook(
+                config.webhook,
+                config.secret_source,
+                git_adapter,
+                kernel_client,
+                config.validation_options,
+                kube_prune_context,
+                shutdown_rx,
+            )
+            .await
+        }
+        GitTokenSourceConfig::ProjectedJwtFile(token_file) => {
+            let git_adapter =
+                ForgejoGitAdapter::new(config.forgejo, FileTokenProvider::new(token_file));
+            start_with_hook(
+                config.webhook,
+                config.secret_source,
+                git_adapter,
+                kernel_client,
+                config.validation_options,
+                kube_prune_context,
+                shutdown_rx,
+            )
+            .await
+        }
+    }
+}
+
+async fn start_with_hook<G>(
+    webhook_cfg: WebhookServerConfig,
+    secret_source: WebhookSecretSourceConfig,
+    git_adapter: G,
+    kernel_client: MtlsHttpKernelGateClient,
+    validation_options: ValidationOptions,
+    kube_prune_context: Option<(kube::Client, LifecycleConfig)>,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> Result<WebhookServer, PipelineError>
+where
+    G: GitAdapter + 'static,
+{
+    match kube_prune_context {
+        Some((client, lifecycle_cfg)) => {
+            let discovery =
+                KubeLifecycleStreamDiscovery::new(client.clone(), lifecycle_cfg.clone());
+            let inspector = KubeDetachedPruneInspector::new(client, lifecycle_cfg);
+            let hook =
+                DetachedPruneReporterHook::new(DetachedPruneReporter::new(discovery, inspector));
+            let pipeline = Arc::new(PrGatePipeline::with_hook_and_options(
+                git_adapter,
+                kernel_client,
+                hook,
+                validation_options,
+            ));
+            start_with_secrets(webhook_cfg, secret_source, pipeline, shutdown_rx).await
+        }
+        None => {
+            let pipeline = Arc::new(PrGatePipeline::with_hook_and_options(
+                git_adapter,
+                kernel_client,
+                FailClosedPreGateHook,
+                validation_options,
+            ));
+            start_with_secrets(webhook_cfg, secret_source, pipeline, shutdown_rx).await
+        }
+    }
+}
+
+async fn start_with_secrets<H>(
+    webhook_cfg: WebhookServerConfig,
+    secret_source: WebhookSecretSourceConfig,
+    pipeline: Arc<H>,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> Result<WebhookServer, PipelineError>
+where
+    H: WebhookHandler,
+{
+    match secret_source {
         WebhookSecretSourceConfig::Directory(dir) => {
             let source = Arc::new(FileWebhookSecretSource::new(dir));
-            start_server_inner(config.webhook, source, pipeline, shutdown_rx).await
+            start_server_inner(webhook_cfg, source, pipeline, shutdown_rx).await
         }
         WebhookSecretSourceConfig::Static(set) => {
             let source = Arc::new(StaticWebhookSecretSource::new(set));
-            start_server_inner(config.webhook, source, pipeline, shutdown_rx).await
+            start_server_inner(webhook_cfg, source, pipeline, shutdown_rx).await
         }
     }
 }
@@ -1319,7 +1678,10 @@ where
 {
     WebhookServer::start(cfg, secrets, handler, shutdown_rx)
         .await
-        .map_err(PipelineError::GitFetch)
+        .map_err(|err| match err {
+            GitError::WebhookBindFailed => PipelineError::WebhookBindFailed,
+            other => PipelineError::GitFetch(other),
+        })
 }
 
 /// Drains an optional running [`WebhookServer`] cleanly within `budget`.

@@ -334,12 +334,17 @@ pub fn sanitize_status_description(input: &str) -> String {
     }
 }
 
+/// Maximum permitted lifetime (`exp - iat`) in seconds for projected short-lived OIDC/SA JWTs
+/// (`SPEC.md` §7.1: tokens live <= 15 minutes, client assertions <= 10 minutes; `U24`).
+pub const MAX_SHORT_LIVED_JWT_TTL_SECS: u64 = 900;
+
 /// Kind of entry observed inside a Git declaration tree (`SPEC.md` §4.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TreeEntryKind {
     File,
     Directory,
     Symlink,
+    Submodule,
 }
 
 /// Bounded file content fetched from Git for a declaration entry.
@@ -395,6 +400,16 @@ impl TreeFileEntry {
             content: TreeEntryContent::None,
         }
     }
+
+    /// Constructs a Git submodule (`160000` / `commit`) entry (always refused by declaration check).
+    #[must_use]
+    pub fn submodule(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            kind: TreeEntryKind::Submodule,
+            content: TreeEntryContent::None,
+        }
+    }
 }
 
 /// Authoritative declaration tree read directly from Git for one commit (`base` or `head`).
@@ -440,6 +455,23 @@ impl DeclarationTreeSnapshot {
     }
 }
 
+/// Authoritative pull-request metadata fetched directly from Git (`SPEC.md` §7.2).
+///
+/// Never constructed from untrusted webhook body fields. Fetched separately before declaration
+/// trees so the pipeline can immediately mark `<statusContext>/gate = pending` (preventing stale
+/// green survival on subsequent tree/check errors) and verify `merge_base` freshness.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullRequestMetadata {
+    pub pr_number: u64,
+    pub repository: String,
+    pub base_branch: String,
+    pub base_sha: GitSha,
+    pub head_sha: GitSha,
+    /// Optional Git merge base reported by the Git service; when present and `!= base_sha`, the
+    /// PR branch is out of date relative to `base_branch` and fails closed pending rebase/update.
+    pub merge_base: Option<GitSha>,
+}
+
 /// Authoritative pull-request state fetched directly from Git (`SPEC.md` §7.2).
 ///
 /// Never constructed from untrusted webhook body fields.
@@ -450,6 +482,7 @@ pub struct PullRequestSnapshot {
     pub base_branch: String,
     pub base_sha: GitSha,
     pub head_sha: GitSha,
+    pub merge_base: Option<GitSha>,
     pub base_tree: DeclarationTreeSnapshot,
     pub head_tree: DeclarationTreeSnapshot,
 }
@@ -465,8 +498,10 @@ pub trait TokenProvider: Send + Sync {
     -> impl Future<Output = Result<Redacted<String>, GitError>> + Send;
 }
 
-/// [`TokenProvider`] reading a short-lived projected OIDC token from a mounted file on every call.
+/// [`TokenProvider`] reading a short-lived projected JWT from a mounted file on every call.
 ///
+/// Enforces `U24` ("zero static PAT") by rejecting non-JWT tokens and tokens whose declared
+/// lifetime (`exp - iat`) exceeds [`MAX_SHORT_LIVED_JWT_TTL_SECS`] (900 seconds, `SPEC.md` §7.1).
 /// Re-reading on each call ensures kubelet/agent token rotation is picked up immediately without
 /// restarting the controller or caching static credentials.
 #[derive(Debug, Clone)]
@@ -481,7 +516,8 @@ impl FileTokenProvider {
         Self { path }
     }
 
-    /// Reads and validates the projected token file synchronously with strict size bounds.
+    /// Reads and validates the projected short-lived JWT file synchronously with strict size
+    /// and lifetime bounds (`U24`).
     pub fn read_token_sync(&self) -> Result<Redacted<String>, GitError> {
         let file = File::open(&self.path).map_err(|_| GitError::TokenUnavailable {
             reason: "failed to open projected OIDC token file",
@@ -512,13 +548,95 @@ impl FileTokenProvider {
             });
         }
         let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control()) {
-            return Err(GitError::TokenUnavailable {
-                reason: "projected OIDC token is empty or contains control characters",
-            });
-        }
+        validate_short_lived_jwt(trimmed)?;
         Ok(Redacted::new(trimmed.to_owned()))
     }
+}
+
+/// Validates that `token` is a 3-segment base64url JWT with `exp > iat` and `exp - iat <= 900s`
+/// (`SPEC.md` §7.1, `U24` — refuses static personal access tokens fail-closed).
+pub fn validate_short_lived_jwt(token: &str) -> Result<(), GitError> {
+    if token.is_empty() || token.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+        return Err(GitError::TokenUnavailable {
+            reason: "projected token is empty or contains forbidden characters",
+        });
+    }
+    let mut parts = token.split('.');
+    let (Some(header), Some(payload), Some(sig), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(GitError::TokenUnavailable {
+            reason: "static non-JWT tokens are forbidden (U24 requires a short-lived JWT)",
+        });
+    };
+    if header.is_empty() || payload.is_empty() || sig.is_empty() {
+        return Err(GitError::TokenUnavailable {
+            reason: "JWT contains empty segment (static tokens forbidden by U24)",
+        });
+    }
+    let is_b64url = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'='))
+    };
+    if !is_b64url(header) || !is_b64url(payload) || !is_b64url(sig) {
+        return Err(GitError::TokenUnavailable {
+            reason: "JWT segments must use base64url encoding",
+        });
+    }
+
+    let decoded_payload = decode_base64url(payload).ok_or(GitError::TokenUnavailable {
+        reason: "JWT payload is not valid base64url",
+    })?;
+    let claims: serde_json::Value =
+        serde_json::from_slice(&decoded_payload).map_err(|_| GitError::TokenUnavailable {
+            reason: "JWT payload is not valid JSON claims",
+        })?;
+    let iat = claims
+        .get("iat")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or(GitError::TokenUnavailable {
+            reason: "short-lived JWT must declare integer `iat` claim (U24)",
+        })?;
+    let exp = claims
+        .get("exp")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or(GitError::TokenUnavailable {
+            reason: "short-lived JWT must declare integer `exp` claim (U24)",
+        })?;
+    if exp <= iat || exp.saturating_sub(iat) > MAX_SHORT_LIVED_JWT_TTL_SECS {
+        return Err(GitError::TokenUnavailable {
+            reason: "JWT lifetime (`exp - iat`) must be 1..=900 seconds (SPEC.md §7.1, U24)",
+        });
+    }
+    Ok(())
+}
+
+fn decode_base64url(input: &str) -> Option<Vec<u8>> {
+    let trimmed = input.trim_end_matches('=');
+    let mut out = Vec::with_capacity(trimmed.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in trimmed.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(u8::try_from((buf >> bits) & 0xff).ok()?);
+        }
+    }
+    // Reject non-zero trailing bits or impossible 1-char remainder (bits == 6).
+    if bits == 6 || (bits > 0 && (buf & ((1u32 << bits) - 1)) != 0) {
+        return None;
+    }
+    Some(out)
 }
 
 impl TokenProvider for FileTokenProvider {
@@ -535,11 +653,44 @@ pub trait GitAdapter: Send + Sync {
     /// Canonical declaration repository URL (`installation.git.declarationRepo`).
     fn declaration_repo(&self) -> &str;
 
-    /// Reads authoritative base/head commit SHAs and declaration trees directly from Git.
+    /// Reads authoritative PR commit metadata (`base_sha`, `head_sha`, `base_branch`, optional
+    /// `merge_base`) directly from Git without fetching file contents yet.
+    fn fetch_pull_request_metadata(
+        &self,
+        pr_number: u64,
+    ) -> impl Future<Output = Result<PullRequestMetadata, GitError>> + Send;
+
+    /// Reads authoritative `base` and `head` declaration trees directly from Git (deduplicating
+    /// unchanged blobs by blob SHA when supported by the adapter).
+    fn fetch_pull_request_trees(
+        &self,
+        base_sha: &GitSha,
+        head_sha: &GitSha,
+    ) -> impl Future<Output = Result<(DeclarationTreeSnapshot, DeclarationTreeSnapshot), GitError>> + Send;
+
+    /// Convenience helper combining [`Self::fetch_pull_request_metadata`] and
+    /// [`Self::fetch_pull_request_trees`].
     fn fetch_pull_request_snapshot(
         &self,
         pr_number: u64,
-    ) -> impl Future<Output = Result<PullRequestSnapshot, GitError>> + Send;
+    ) -> impl Future<Output = Result<PullRequestSnapshot, GitError>> + Send {
+        async move {
+            let meta = self.fetch_pull_request_metadata(pr_number).await?;
+            let (base_tree, head_tree) = self
+                .fetch_pull_request_trees(&meta.base_sha, &meta.head_sha)
+                .await?;
+            Ok(PullRequestSnapshot {
+                pr_number: meta.pr_number,
+                repository: meta.repository,
+                base_branch: meta.base_branch,
+                base_sha: meta.base_sha,
+                head_sha: meta.head_sha,
+                merge_base: meta.merge_base,
+                base_tree,
+                head_tree,
+            })
+        }
+    }
 
     /// Lists open pull request numbers currently targeting `base_branch` (for base-branch update
     /// recomputation per `SPEC.md` §7.2 `recomputeOnPushAndBaseChange`).
