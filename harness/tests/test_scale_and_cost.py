@@ -169,7 +169,7 @@ def _build_sanitized_cur_and_k3_for_fixture(
         )
         k3_rows.append(
             {
-                "idempotency_key": f"host-usage/{s_name}/{hour_short}/{usage_kinds['storage']['name']}",
+                "idempotency_key": f"host-usage.{factory}.{s_name}.{hour_short}.{usage_kinds['storage']['name']}",
                 "factory": factory,
                 "stream": s_name,
                 "task": f"betrieb/{s_name}",
@@ -203,7 +203,7 @@ def _build_sanitized_cur_and_k3_for_fixture(
                 )
                 k3_rows.append(
                     {
-                        "idempotency_key": f"host-usage/{s_name}/{hour_short}/{usage_kinds['ownNode']['name']}",
+                        "idempotency_key": f"host-usage.{factory}.{s_name}.{hour_short}.{usage_kinds['ownNode']['name']}",
                         "factory": factory,
                         "stream": s_name,
                         "task": f"betrieb/{s_name}",
@@ -254,7 +254,7 @@ def _build_sanitized_cur_and_k3_for_fixture(
             k3_rows.extend(
                 [
                     {
-                        "idempotency_key": f"host-usage/{s_name}/{hour_short}/{usage_kinds['cpu']['name']}",
+                        "idempotency_key": f"host-usage.{factory}.{s_name}.{hour_short}.{usage_kinds['cpu']['name']}",
                         "factory": factory,
                         "stream": s_name,
                         "task": f"betrieb/{s_name}",
@@ -263,7 +263,7 @@ def _build_sanitized_cur_and_k3_for_fixture(
                         "quantity": _k3_expected_int("cpu", cpu_vcpu_h, usage_kinds["cpu"]["unit"]),
                     },
                     {
-                        "idempotency_key": f"host-usage/{s_name}/{hour_short}/{usage_kinds['memory']['name']}",
+                        "idempotency_key": f"host-usage.{factory}.{s_name}.{hour_short}.{usage_kinds['memory']['name']}",
                         "factory": factory,
                         "stream": s_name,
                         "task": f"betrieb/{s_name}",
@@ -684,11 +684,40 @@ class CurReconcileTests(unittest.TestCase):
             CUR_RECONCILE.parse_k3_records(conflicting, inst)
         self.assertIn("K3_IDEMPOTENCY_CONFLICT", str(ctx.exception))
 
-        # M5: idempotency_key suffix must equal exact usage_kind
+        # M5: single-segment batch form `host-usage.<factory>.<stream>.<hour>` across multiple usage kinds
+        batch_rows = copy.deepcopy(k3_rows)
+        for rec in batch_rows:
+            rec["idempotency_key"] = f"host-usage.{rec['factory']}.{rec['stream']}.{rec['hour_utc']}"
+        parsed_batch = CUR_RECONCILE.parse_k3_records(batch_rows, inst)
+        self.assertEqual(len(parsed_batch), len(k3_rows))
+
+        # Conflicting replay in batch form (same batch key + kind, different quantity) MUST fail
+        batch_conflict = list(batch_rows) + [copy.deepcopy(batch_rows[0])]
+        batch_conflict[-1]["quantity"] += 1
+        with self.assertRaises(CUR_RECONCILE.K3ContractError) as batch_ctx:
+            CUR_RECONCILE.parse_k3_records(batch_conflict, inst)
+        self.assertIn("K3_IDEMPOTENCY_CONFLICT", str(batch_ctx.exception))
+
+        # Mixing batch and per-kind forms for the same (factory, stream, hour, kind) MUST fail (no double count)
+        mixed_forms = list(batch_rows) + [copy.deepcopy(k3_rows[0])]
+        with self.assertRaises(CUR_RECONCILE.K3ContractError) as mixed_ctx:
+            CUR_RECONCILE.parse_k3_records(mixed_forms, inst)
+        self.assertIn("K3_IDEMPOTENCY_CONFLICT", str(mixed_ctx.exception))
+
+        # M5: idempotency_key suffix must equal exact usage_kind and legacy slash keys are rejected
         bad_suffix = copy.deepcopy(k3_rows)
-        bad_suffix[0]["idempotency_key"] = bad_suffix[0]["idempotency_key"].rsplit("/", 1)[0] + "/wrong_kind"
+        bad_suffix[0]["idempotency_key"] = bad_suffix[0]["idempotency_key"].rsplit(".", 1)[0] + ".wrong_kind"
         with self.assertRaises(CUR_RECONCILE.K3ContractError):
             CUR_RECONCILE.parse_k3_records(bad_suffix, inst)
+
+        for legacy_key in (
+            f"host-usage/{k3_rows[0]['stream']}/{k3_rows[0]['hour_utc']}",
+            f"host-usage/{k3_rows[0]['factory']}/{k3_rows[0]['stream']}/{k3_rows[0]['hour_utc']}",
+        ):
+            legacy_rows = copy.deepcopy(k3_rows)
+            legacy_rows[0]["idempotency_key"] = legacy_key
+            with self.assertRaises(CUR_RECONCILE.K3ContractError):
+                CUR_RECONCILE.parse_k3_records(legacy_rows, inst)
 
         # Low: impossible calendar dates/hours rejected
         for bad_ts in ("2026-13-01T01Z", "2026-11-32T01Z", "2026-11-24T25Z"):

@@ -2478,9 +2478,10 @@ async fn live_kernel_node_gate_end_to_end() {
     ));
     println!("LIVE_MTLS_USAGE_CONFLICT_400 code=journal-key-conflict-digest");
 
-    // Same key reused on the same reservation chain under another stream (`billing`) ->
-    // live `journal-key-conflict-digest` (`400` or `409`)!
-    let cross_stream_body = serde_json::to_vec(&json!({
+    // Same key reused on the same reservation chain (`task = betrieb/payments`) with a
+    // mismatched `stream` field (`billing`) -> live `journal-key-conflict-digest` (`400` or `409`,
+    // enforcing `found.stream != meta[1]` in `kernel-shell/src/usage.rs`)!
+    let mismatched_stream_body = serde_json::to_vec(&json!({
         "factory": "acme",
         "stream": "billing",
         "task": "betrieb/payments",
@@ -2490,26 +2491,26 @@ async fn live_kernel_node_gate_end_to_end() {
         "used": { "host_cpu": 3_600, "host_mem": 8_192 }
     }))
     .unwrap();
-    let cross_resp = ctrl_transport
-        .post_v1(KernelWireRequest::new("usage-append", cross_stream_body).unwrap())
+    let mismatched_resp = ctrl_transport
+        .post_v1(KernelWireRequest::new("usage-append", mismatched_stream_body).unwrap())
         .await
         .unwrap();
     assert!(
-        matches!(cross_resp.status, 400 | 409),
+        matches!(mismatched_resp.status, 400 | 409),
         "expected 400 or 409 journal-key-conflict-digest, got {} {}",
-        cross_resp.status,
-        String::from_utf8_lossy(&cross_resp.body)
+        mismatched_resp.status,
+        String::from_utf8_lossy(&mismatched_resp.body)
     );
     assert_eq!(
-        parse_kernel_error_envelope(cross_resp.status, &cross_resp.body),
+        parse_kernel_error_envelope(mismatched_resp.status, &mismatched_resp.body),
         KernelErrorEnvelope::Failure {
             code: "journal-key-conflict-digest".to_owned(),
             class: "invalid".to_owned(),
         }
     );
     println!(
-        "LIVE_MTLS_USAGE_CROSS_STREAM_CONFLICT status={} code=journal-key-conflict-digest",
-        cross_resp.status
+        "LIVE_MTLS_USAGE_MISMATCHED_STREAM_CONFLICT status={} code=journal-key-conflict-digest",
+        mismatched_resp.status
     );
 
     // Proof that legacy slash-separated keys are refused by live `kernel-node@1f31601` (`400 node-request-invalid`).
@@ -2537,17 +2538,18 @@ async fn live_kernel_node_gate_end_to_end() {
     );
     println!("LIVE_MTLS_USAGE_SLASH_KEY_REJECTED status=400 code=node-request-invalid");
 
-    // Unauthorized SPIFFE workload SVID calling `usage-append` -> `403` -> `AuthConfigError`!
+    // Unauthorized SPIFFE workload SVID calling `usage-append` -> `403 usage-denied` -> `AuthConfigError`!
     let unauth_metering =
         HttpKernelMeteringClient::from_transport(unauth_transport.clone()).unwrap();
     assert!(matches!(
         unauth_metering.usage_append(&usage_req).await,
         Err(MeteringError::AuthConfigError {
             status_code: 403,
+            ref refused,
             ..
-        })
+        }) if refused == "usage-denied"
     ));
-    println!("LIVE_MTLS_USAGE_DENIED status=403 mapped=AuthConfigError");
+    println!("LIVE_MTLS_USAGE_DENIED status=403 refused=usage-denied mapped=AuthConfigError");
 
     // =========================================================================
     // 6. CALLS 3, 4, 5 (`stream-open`, `stream-quiesce`, `stream-resume`, `#139`)
@@ -2597,16 +2599,36 @@ async fn live_kernel_node_gate_end_to_end() {
         open0.seq, q1.chain_seq, open1.seq, r1.chain_seq, open2.seq
     );
 
-    // Unauthorized SPIFFE workload SVID calling `stream-open` -> `403 stream-open-denied`!
+    // Unauthorized SPIFFE workload SVID calling `stream-open`, `stream-quiesce`, and
+    // `stream-resume` -> exact `403` refusal codes!
     let unauth_quiesce = HttpKernelQuiesceClient::from_transport(unauth_transport).unwrap();
     assert!(matches!(
         unauth_quiesce.stream_open("acme", "payments").await,
         Err(QuiesceError::KernelRejected {
             status_code: 403,
+            ref reason,
             ..
-        })
+        }) if reason.as_deref() == Some("stream-open-denied")
     ));
-    println!("LIVE_MTLS_STREAM_OPEN_DENIED status=403");
+    assert!(matches!(
+        unauth_quiesce.stream_quiesce("acme", "payments").await,
+        Err(QuiesceError::KernelRejected {
+            status_code: 403,
+            ref reason,
+            ..
+        }) if reason.as_deref() == Some("stream-quiesce-denied")
+    ));
+    assert!(matches!(
+        unauth_quiesce.stream_resume("acme", "payments").await,
+        Err(QuiesceError::KernelRejected {
+            status_code: 403,
+            ref reason,
+            ..
+        }) if reason.as_deref() == Some("stream-resume-denied")
+    ));
+    println!(
+        "LIVE_MTLS_STREAM_DENIED open=stream-open-denied quiesce=stream-quiesce-denied resume=stream-resume-denied"
+    );
 
     let _ = forge_stop_tx.send(true);
     let _ = forge_handle.await;
