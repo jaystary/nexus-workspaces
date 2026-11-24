@@ -403,7 +403,8 @@ def iter_files(base: Path) -> list[Path]:
         cur = Path(dirpath)
         for name in sorted(filenames):
             path = cur / name
-            if path.is_symlink() or not path.is_file():
+            # In a linked worktree `.git` is a file pointing at the main repository, not content.
+            if name == ".git" or path.is_symlink() or not path.is_file():
                 continue
             found.append(path)
     return found

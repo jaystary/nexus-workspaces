@@ -393,6 +393,68 @@ class TestE2eKernelOffline(unittest.TestCase):
             forge.stop()
             prom.stop()
 
+    def test_mock_forgejo_pages_lists_like_forgejo(self) -> None:
+        # Reference: Forgejo 17.0.1 run with `MAX_RESPONSE_ITEMS=2`, so pages are cut below `limit`.
+        head = "2" * 40
+        forge = MockForgejoServer(repo_slug="Kestrel-Org/Declarations", max_page_size=2)
+        forge.register_pr(
+            MockPullRequest(
+                number=7,
+                base_ref="main",
+                base_sha="1" * 40,
+                head_sha=head,
+                reviews=[{"id": i, "user": {"login": f"rev-{i}"}, "state": "APPROVED", "commit_id": head} for i in range(5)],
+                commits=[{"sha": f"{i:040x}", "commit": {"verification": {"verified": True}}} for i in range(3)],
+                files=[{"filename": f"streams/s{i}.yaml"} for i in range(3)],
+                extra_statuses=[{"context": f"ci-{i}", "status": "success"} for i in range(3)],
+            )
+        )
+        forge.start()
+        prefix = "/api/v1/repos/Kestrel-Org/Declarations"
+
+        def get(target: str) -> tuple[str | None, object]:
+            conn = http.client.HTTPConnection("127.0.0.1", forge.port, timeout=5.0)
+            try:
+                conn.request("GET", prefix + target)
+                resp = conn.getresponse()
+                return resp.getheader("X-Total-Count"), json.loads(resp.read())
+            finally:
+                conn.close()
+
+        def read_all(path: str, pick=lambda doc: doc) -> tuple[list, int]:
+            # As the paging kernel reads: `page`/`limit`, at most 20 pages, ends on the total or an empty page.
+            items: list = []
+            sep = "&" if "?" in path else "?"
+            for page in range(1, 21):
+                total, doc = get(f"{path}{sep}page={page}&limit=50")
+                got = pick(doc) or []
+                items.extend(got)
+                if not got or (total is not None and len(items) >= int(total)):
+                    return items, page
+            self.fail(f"{path} did not end within 20 pages")
+
+        try:
+            reviews, pages = read_all("/pulls/7/reviews")
+            self.assertEqual(([r["id"] for r in reviews], pages), ([0, 1, 2, 3, 4], 3))
+            commits, _ = read_all("/pulls/7/commits?verification=true&files=false")
+            self.assertEqual([c["sha"] for c in commits], [f"{i:040x}" for i in range(3)])
+            files, _ = read_all("/pulls/7/files")
+            self.assertEqual([f["filename"] for f in files], [f"streams/s{i}.yaml" for i in range(3)])
+            statuses, pages = read_all(f"/commits/{head}/status", pick=lambda doc: doc["statuses"])
+            self.assertEqual(([s["context"] for s in statuses], pages), (["ci-0", "ci-1", "ci-2"], 2))
+
+            # A page shorter than `limit` is not the end; the total says more follows.
+            total, first = get("/pulls/7/reviews?page=1&limit=50")
+            self.assertEqual((total, len(first)), ("5", 2))
+            # Past the end as Forgejo 17 answers: `[]` with the total, `null` for files, a combined status without total.
+            self.assertEqual(get("/pulls/7/reviews?page=9&limit=50"), ("5", []))
+            self.assertEqual(get("/pulls/7/files?page=9&limit=50"), ("3", None))
+            total, empty_status = get(f"/commits/{head}/status?page=9&limit=50")
+            self.assertIsNone(total)
+            self.assertEqual((empty_status["total_count"], empty_status["statuses"]), (0, None))
+        finally:
+            forge.stop()
+
     def test_teardown_diff_detects_leaked_resources_and_processes(self) -> None:
         base_res = {("ConfigMap", "kube-root-ca.crt"): {}}
         base_procs = [ProcessEntry(1, "bwrap", "bwrap")]
