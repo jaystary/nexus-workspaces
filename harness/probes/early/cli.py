@@ -105,11 +105,11 @@ def _build_classification(
         mode=ExecutionMode.ISOLATED_DEV_HOST,
         requires_lease=False,
         requires_throwaway=False,
-        preflight_profile="namespace-sandbox",
+        preflight_profile="dev-slot-non-product",
         changed_paths=(),
         matches=(),
         reasons=(
-            "WS2b early probe executes sandbox-feasible subset (U1-U4, U6, U7) in an isolated namespace",
+            "WS2b early probe executes dev-slot feasible subset (U1-U4, U6, U7) in an isolated namespace (not a product host profile)",
         ),
     )
 
@@ -234,19 +234,17 @@ def execute_early_probes(
     )
     ring_defaults = load_ring_defaults()
 
-    # Run WS0c preflight (live for live namespace-sandbox, dry-run otherwise).
+    # Run WS0c preflight catalog dry-run validation (without mislabeling dev-slot as a product host profile).
     if preflight_override is not None:
         preflight_summary = preflight_override
-    elif profile == ProbeProfile.NAMESPACE_SANDBOX and not dry_run and not is_observations_replay:
+    elif classification.preflight_profile == "dev-slot-non-product":
         preflight_summary = run_ws0c_preflight(
-            profile="namespace-sandbox",
-            dry_run=False,
-            namespace=namespace,
+            profile=None,
+            report_profile="dev-slot-non-product",
         )
     else:
         preflight_summary = run_ws0c_preflight(
             profile=classification.preflight_profile,
-            dry_run=True,
         )
 
     probe_results: list[ProbeResult]

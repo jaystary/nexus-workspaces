@@ -1,3 +1,5 @@
+//! Feature: WS8b
+//!
 //! Offline `C` tests and planted-fault proofs for `WS8b`: kernel `K4` read-only PR activity gate
 //! (`stream-open`) and `K5` merge/lifecycle quiesce & resume reconciler (`stream-quiesce`,
 //! `stream-resume`) (`SPEC.md` §§4.6, 8.1–8.3, 10.4, 12 `W34`, 14 Part 8).

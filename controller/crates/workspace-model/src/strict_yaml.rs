@@ -1045,9 +1045,9 @@ stream:
         }
 
         // Planted secret-like scalar failures must never echo raw scalar values in error messages.
-        let secret_octal = "webhookHmacSecret: 009988776655\n";
+        let secret_octal = "webhookHmacSecret: 0099887766\n";
         let err_octal = parse_strict_yaml(secret_octal).unwrap_err();
-        assert!(!err_octal.to_string().contains("009988776655"));
+        assert!(!err_octal.to_string().contains("0099887766"));
 
         let secret_huge = "webhookHmacSecret: 99999999999999999999999999\n";
         let err_huge = parse_strict_yaml(secret_huge).unwrap_err();

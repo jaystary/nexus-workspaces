@@ -430,33 +430,33 @@ def _all_passing_observations() -> dict[str, Any]:
     }
 
 
-def _ok_preflight(profile: str = "namespace-sandbox", mode: str = "dry-run") -> PreflightSummary:
+def _ok_preflight(profile: str = "standing-dev-host", mode: str = "dry-run") -> PreflightSummary:
     return PreflightSummary(
         status="PASS",
         profile=profile,
         mode=mode,
         elapsed_ms=5,
-        total=5,
-        applicable=5,
-        passed=5,
+        total=31,
+        applicable=31,
+        passed=31,
         failed=0,
         skipped=0,
         detail="test preflight pass",
     )
 
 
-def _fail_preflight(profile: str = "namespace-sandbox", mode: str = "live") -> PreflightSummary:
+def _fail_preflight(profile: str = "standing-dev-host", mode: str = "dry-run") -> PreflightSummary:
     return PreflightSummary(
         status="FAIL",
         profile=profile,
         mode=mode,
         elapsed_ms=5,
-        total=5,
-        applicable=5,
-        passed=4,
+        total=31,
+        applicable=31,
+        passed=30,
         failed=1,
         skipped=0,
-        detail="simulated preflight RBAC failure",
+        detail="simulated preflight failure",
     )
 
 
@@ -829,7 +829,7 @@ class TestCLISafetyPreflightLeaseAndExecutors(unittest.TestCase):
             dry_run=False,
             namespace="agent1",
             command_runner=spy_runner,
-            preflight_override=_fail_preflight("namespace-sandbox", "live"),
+            preflight_override=_fail_preflight(),
         )
         self.assertEqual(rc, 1)
         self.assertEqual(report["overallStatus"], "FAIL")
@@ -1205,7 +1205,7 @@ class TestCLISafetyPreflightLeaseAndExecutors(unittest.TestCase):
             profile=ProbeProfile.NAMESPACE_SANDBOX,
             dry_run=False,
             namespace="agent1",
-            preflight_override=_ok_preflight("namespace-sandbox", "live"),
+            preflight_override=_ok_preflight(),
             sandbox_executor=_LeakingSandboxStub(namespace="agent1"),
         )
         self.assertEqual(rc, 1)
