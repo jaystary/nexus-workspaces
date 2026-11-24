@@ -48,7 +48,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing_subscriber::fmt::MakeWriter;
-use workspace_controller::identity::keycloak::STREAM_WORKLOAD_SUBJECT;
+use workspace_controller::identity::keycloak::{ADMIN_API_SCOPE, STREAM_WORKLOAD_SUBJECT};
 use workspace_controller::identity::{
     IdentityAdapter, IdentityError, IdentityLeaderWorker, IdentityReconciler,
     IdentityReconcilerConfig, IdentityTrigger, KeycloakAdapterConfig, KeycloakIdentityAdapter,
@@ -61,7 +61,7 @@ use workspace_controller::logging::build_json_subscriber;
 use workspace_controller::serve::run_serve_with_worker;
 use workspace_model::config::{ControllerConfig, LogLevel};
 use workspace_model::domain::{DnsLabel, Lifecycle, StreamName};
-use workspace_model::error::Redacted;
+use workspace_model::error::{ErrorClass, Redacted};
 
 // ============================================================================
 // Pure-Rust SHA-256 + 2048-bit RSA PKCS#1 v1.5 (RS256) JWT test crypto (CRT)
@@ -983,7 +983,11 @@ fn route_mock_keycloak(
             let seq = st.next_token_seq;
             st.next_token_seq += 1;
             let tok = format!("mock-keycloak-admin-bearer-token-secret-{seq:06}");
-            st.valid_admin_tokens.push(tok.clone());
+            // Only a token requested with the admin scope opens the admin API (Keycloak 26.8.2).
+            let scopes = form.get("scope").map(String::as_str).unwrap_or("");
+            if scopes.split(' ').any(|s| s == ADMIN_API_SCOPE) {
+                st.valid_admin_tokens.push(tok.clone());
+            }
             return (
                 "200 OK",
                 json!({"access_token": tok, "token_type": "Bearer", "expires_in": 300}).to_string(),
@@ -3419,7 +3423,8 @@ async fn keycloak_live_registers_rotates_removes_and_refuses_foreign_assertions(
         .await;
     assert_eq!(status, 201);
     // The host cluster's issuer. On a host this is Keycloak's `kubernetes` provider reading the
-    // issuer's key set (reuse permitted, 3600 s); with no API server here, a static key set.
+    // issuer's key set (reuse permitted, 3600 s *(unverified)*, SPEC.md §14.1 U5); with no API
+    // server here, a static key set. Reuse is needed: identity and Git present the same token.
     let ctrl_jwks = json!({ "keys": [ctrl_key.public_jwk_value()] }).to_string();
     let host_idp = json!({
         "alias": "host-cluster", "providerId": "oidc", "enabled": true, "hideOnLogin": true,
@@ -3441,7 +3446,8 @@ async fn keycloak_live_registers_rotates_removes_and_refuses_foreign_assertions(
     let ctrl_client = json!({
         "clientId": ctrl_client_id, "enabled": true, "publicClient": false,
         "serviceAccountsEnabled": true, "standardFlowEnabled": false,
-        "directAccessGrantsEnabled": false, "clientAuthenticatorType": "federated-jwt",
+        "directAccessGrantsEnabled": false, "fullScopeAllowed": false,
+        "clientAuthenticatorType": "federated-jwt",
         "attributes": {"jwt.credential.issuer": "host-cluster", "jwt.credential.sub": ctrl_sub},
     });
     let (status, body) = kc
@@ -3462,6 +3468,28 @@ async fn keycloak_live_registers_rotates_removes_and_refuses_foreign_assertions(
         sa_user["id"].as_str().unwrap()
     );
     let (status, _) = kc
+        .admin(
+            post.clone(),
+            &path,
+            &admin,
+            Some(Value::Array(roles.clone())),
+        )
+        .await;
+    assert_eq!(status, 204);
+    // With full scope off, the roles reach a token only through the `kc-admin-api` client scope.
+    let (_, scopes) = kc
+        .admin(http::Method::GET, "/client-scopes", &admin, None)
+        .await;
+    let scope_id = scopes
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == ADMIN_API_SCOPE)
+        .and_then(|s| s["id"].as_str())
+        .unwrap()
+        .to_owned();
+    let path = format!("/client-scopes/{scope_id}/scope-mappings/clients/{rm_uuid}");
+    let (status, _) = kc
         .admin(post.clone(), &path, &admin, Some(Value::Array(roles)))
         .await;
     assert_eq!(status, 204);
@@ -3480,37 +3508,60 @@ async fn keycloak_live_registers_rotates_removes_and_refuses_foreign_assertions(
     let beta = StreamName::parse("beta").unwrap();
     let alpha_issuer = StreamSaIssuer::for_stream(&alpha, entry_domain).unwrap();
 
-    // Keycloak 26.8.2 opens its admin API only to tokens carrying the `kc-admin-api` scope.
+    // The adapter asks for the admin scope; until the client may carry it, Keycloak refuses the
+    // exchange, a refusal that is not retried.
     let err = adapter
         .has_stream_client_jwks(&alpha, &alpha_issuer)
         .await
         .unwrap_err();
+    println!("admin scope not yet on the client: {err:?}");
     assert!(
         matches!(
             err,
-            IdentityError::AdminApiFailed {
-                status_code: Some(401),
+            IdentityError::TokenExchangeFailed {
+                status_code: Some(400),
                 ..
             }
-        ),
-        "{err}"
+        ) && err.class() == ErrorClass::Invalid,
+        "{err:?}"
     );
     let admin = kc.master_token().await;
-    let (_, scopes) = kc
-        .admin(http::Method::GET, "/client-scopes", &admin, None)
-        .await;
-    let scope_id = scopes
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|s| s["name"] == "kc-admin-api")
-        .and_then(|s| s["id"].as_str())
-        .unwrap()
-        .to_owned();
-    let path = format!("/clients/{ctrl_uuid}/default-client-scopes/{scope_id}");
+    let path = format!("/clients/{ctrl_uuid}/optional-client-scopes/{scope_id}");
     let (status, _) = kc.admin(http::Method::PUT, &path, &admin, None).await;
     assert_eq!(status, 204);
-    adapter.invalidate_cached_token();
+
+    // A token of the same client without the scope, as the Git service receives it, carries
+    // neither the admin scope nor the realm-management roles, and the admin API refuses it.
+    let (status, body) = kc
+        .token(
+            realm,
+            &[
+                ("grant_type", "client_credentials"),
+                ("client_id", ctrl_client_id),
+                ("client_assertion_type", RFC7523_JWT_BEARER_ASSERTION_TYPE),
+                ("client_assertion", &ctrl_jwt),
+            ],
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let git_token = body["access_token"].as_str().unwrap().to_owned();
+    let git_claims = decode_jwt_part(&git_token, 1).unwrap();
+    println!(
+        "token without the admin scope: scope={} aud={} resource_access={}",
+        git_claims["scope"], git_claims["aud"], git_claims["resource_access"]
+    );
+    assert!(
+        !git_claims["scope"]
+            .as_str()
+            .unwrap_or("")
+            .split(' ')
+            .any(|s| s == ADMIN_API_SCOPE)
+    );
+    assert!(git_claims["resource_access"]["realm-management"].is_null());
+    let (status, _) = kc
+        .admin(http::Method::GET, "/clients", &git_token, None)
+        .await;
+    assert_eq!(status, 401);
 
     // --- Registration of two Streams' key sets by the adapter.
     let fetcher = MapJwksFetcher::default();

@@ -52,6 +52,11 @@ const MAX_CACHED_TOKEN_TTL_SECS: u64 = 3_600;
 /// Conservative fallback TTL when a token response omits `expires_in` (`60 s`, *(Vorschlag)*).
 const DEFAULT_FALLBACK_TOKEN_TTL_SECS: u64 = 60;
 
+/// Client scope the controller requests for its admin token only: Keycloak 26.8.2 opens the admin
+/// API to tokens carrying it, and it is optional on the controller's client, so a token of the same
+/// client without it (as the Git service receives one) carries no admin audience or roles.
+pub const ADMIN_API_SCOPE: &str = "kc-admin-api";
+
 /// Keycloak client authenticator for assertions signed by a key of an identity provider.
 ///
 /// Measured against Keycloak 26.8.2 (`U5`): `client-jwt` requires `iss == sub == client_id` and
@@ -363,10 +368,11 @@ impl KeycloakIdentityAdapter {
 
         let assertion = self.read_projected_sa_jwt().await?;
         let form_body = format!(
-            "grant_type=client_credentials&client_id={}&client_assertion_type={}&client_assertion={}",
+            "grant_type=client_credentials&client_id={}&client_assertion_type={}&client_assertion={}&scope={}",
             percent_encode_component(&self.controller_client_id),
             percent_encode_component(RFC7523_JWT_BEARER_ASSERTION_TYPE),
             percent_encode_component(assertion.expose()),
+            percent_encode_component(ADMIN_API_SCOPE),
         );
 
         let request = http::Request::builder()
