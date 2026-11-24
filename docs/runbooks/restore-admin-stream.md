@@ -3,10 +3,11 @@
 **Scope:** Restoring the virtual Kubernetes API state (`data-vc-<stream>-0` SQLite volume) of an `access: admin` Stream from a CSI `VolumeSnapshot` (`SPEC.md` §§4.6, 10.1, 10.3, 10.4, `W39`, `U16`).
 **Out of scope:** Application workload PVCs (each Stream's applications own their own backup/restore per `SPEC.md` §10.1) and `access: gitops` Streams (which rebuild virtual API state from Git through delivery).
 
-> **Break-glass and single-writer rules (`D16`, `W6`, `W37`):**
+> **Break-glass, single-writer, and verification status (`D16`, `W6`, `W37`, `U16`):**
 > - Never scale `StatefulSet/vc-<stream>` by hand while delivery is reconciling it. Always transition the Stream's declaration (`streams/<stream>.yaml`) through Git to `lifecycle: sleeping` first so delivery sets `replicas: 0` cleanly and the controller removes synced workload pods and the delivery cluster registration.
 > - Host-cluster PVC replacement and one-shot `/vcluster restore` execution use break-glass host administrator access granted per incident (`D16`); record every manual command on the incident issue.
 > - Because `installation.storage.controlPlaneClass` uses `reclaimPolicy: Retain`, deleting the old PVC `data-vc-<stream>-0` preserves its underlying PersistentVolume (`PV`) and cloud disk until you explicitly clean it up after verification.
+> - Runtime behavior of `/vcluster snapshot`, `/vcluster restore`, `--new-vcluster`, and EBS CSI cross-AZ hydration below is derived from `loft-sh/vcluster` `v0.37.7` source and Kubernetes CSI documentation and remains *(unverified; U16)* until proven by `harness/probes/snapshots/snapshot_drill.py --live` on the dev host.
 
 ## 0. Placeholders
 
@@ -119,7 +120,7 @@ spec:
 EOF
 ```
 
-> Note: With `volumeBindingMode: WaitForFirstConsumer`, `${PVC}` stays `Pending` until the restore Pod (Step 4, Case A) or `Pod/${RELEASE}-0` on wake (Step 5, Case B) schedules onto a control-plane pool node and triggers zonal EBS volume hydration.
+> **Expected behavior while PVC is `Pending`:** With `volumeBindingMode: WaitForFirstConsumer`, `${PVC}` remains `Pending` until either the Case A restore Pod (Step 4) or `Pod/${RELEASE}-0` on wake (Step 5) schedules onto a control-plane pool node and triggers zonal EBS volume hydration. If a scheduled `CronJob/${RELEASE}-snapshot` tick fires while `${PVC}` is `Pending`, it intentionally exits non-zero (`PVC ... is in phase 'Pending', expected 'Bound'`) without creating a snapshot; this clears automatically as soon as `${PVC}` binds.
 
 ---
 
@@ -127,7 +128,7 @@ EOF
 
 ### Case A: `SNAP_MODE == "online-vcluster-kv"` (snapshot taken while awake)
 
-Snapshots taken while the control plane was running contain a consistent key-value archive staged by `/vcluster snapshot` at `/data/snapshot-staging/state-snapshot.tar.gz`, alongside the live SQLite WAL files from that instant. Run a one-shot restore Pod on the control-plane pool to replay the consistent archive into a clean `/data/state.db` via `/vcluster restore` (which automatically moves aside stale `/data/state.db`, `/data/state.db-wal`, and `/data/state.db-shm`, bumps revision by `+1000`, resets pod `nodeName`/status, and compacts):
+Snapshots taken while the control plane was running contain a consistent key-value archive staged by `/vcluster snapshot` at `/data/snapshot-staging/state-snapshot.tar.gz`, alongside the live SQLite WAL files from that instant. Run a one-shot restore Pod on the control-plane pool to replay the consistent archive into a clean `/data/state.db` via `/vcluster restore` *(unverified; U16: per `loft-sh/vcluster` `v0.37.7` `pkg/snapshot/restoreclient.go`, `/vcluster restore` moves aside stale `/data/state.db`, `/data/state.db-wal`, and `/data/state.db-shm`, bumps revision by `+1000`, starts embedded `/binaries/kine` from the `kubernetes` initContainer to replay the archive, resets pod `nodeName`/status, and compacts)*:
 
 ```bash
 export RESTORE_OPTS_B64="$(printf '{"type":"container","container":{"path":"/data/snapshot-staging/state-snapshot.tar.gz"}}' | base64 | tr -d '\n')"
@@ -158,6 +159,7 @@ spec:
     fsGroup: 12345
     seccompProfile:
       type: RuntimeDefault
+  # Copies /binaries/kine needed by /vcluster restore -> k8s.StartBackingStore (vCluster v0.37.7 pkg/snapshot/store.go; unverified, U16).
   initContainers:
     - name: kubernetes
       image: ${K8S_IMAGE}
@@ -226,7 +228,7 @@ kubectl -n "${NS}" logs "pod/${RELEASE}-restore" -c restore
 kubectl -n "${NS}" delete pod "${RELEASE}-restore" --wait=true
 ```
 
-> If `pod/${RELEASE}-restore` fails, inspect `kubectl -n "${NS}" logs "pod/${RELEASE}-restore" -c restore`; `/vcluster restore` automatically reverts its `.backup` files on error (`pkg/snapshot/restoreclient.go`). Do NOT wake the Stream until restore succeeds.
+> If `pod/${RELEASE}-restore` fails, inspect `kubectl -n "${NS}" logs "pod/${RELEASE}-restore" -c restore`; per `loft-sh/vcluster` `v0.37.7` `pkg/snapshot/restoreclient.go`, `/vcluster restore` reverts its `.backup` files on error *(unverified; U16)*. Do NOT wake the Stream until restore succeeds.
 
 ### Case B: `SNAP_MODE == "stopped-volume"` (snapshot taken while `sleeping` at 0 replicas)
 
@@ -266,9 +268,9 @@ kubectl -n "${NS}" delete job "${RELEASE}-post-restore-snap"
 
 ## 6. Cross-Zone Restore (Availability Zone Loss, `SPEC.md` §10.1, `U16`)
 
-EBS snapshots are stored regionally (independent of any single Availability Zone), while `storage.controlPlaneClass` uses `volumeBindingMode: WaitForFirstConsumer`.
+EBS snapshots are stored regionally (independent of any single Availability Zone), while `storage.controlPlaneClass` uses `volumeBindingMode: WaitForFirstConsumer` *(cross-zone hydration unverified; U16)*.
 
-1. Follow Steps 1–3 above while the failed AZ is cordoned/drained (or specify a node affinity / topology constraint on the restore Pod in Step 4 targeting a healthy zone, e.g. `topology.kubernetes.io/zone: <healthy-zone>`).
+1. Follow Steps 1–3 above while the failed AZ is cordoned/drained (or add `topology.kubernetes.io/zone: <healthy-zone>` to the Case A restore Pod's `nodeSelector` in Step 4 so the replacement PVC binds in the desired healthy zone).
 2. Confirm the newly hydrated PV bound in the healthy Availability Zone:
 
 ```bash
@@ -286,8 +288,16 @@ Moving an `admin` Stream to another installation (or changing its Factory under 
 
 ### In the source installation
 
-1. Transition `streams/${STREAM}.yaml` to `lifecycle: draining` (wait for K4 `quiesced == true` and zero open runs, holds, and timers if `usesKernel: true`), then to `lifecycle: sleeping`.
-2. Trigger one final `stopped-volume` `VolumeSnapshot` of `PVC/data-vc-${STREAM}-0` (confirm `Pod/vc-${STREAM}-0` is absent and `<labelPrefix>/snapshot-mode == stopped-volume` with `status.readyToUse == true`). Snapshot application workload PVCs separately according to each application's procedure.
+1. Transition `streams/${STREAM}.yaml` to `lifecycle: draining` (wait for K4 `quiesced == true` and zero open runs, holds, and timers if `usesKernel: true`), then to `lifecycle: sleeping`. Confirm `StatefulSet/${RELEASE}` is at `replicas: 0` and `Pod/${RELEASE}-0` is absent (Step 1).
+2. Trigger one final `stopped-volume` `VolumeSnapshot` of `PVC/data-vc-${STREAM}-0` (idempotent: if a ready `stopped-volume` snapshot already exists for the current stopped `StatefulSet` generation, the Job skips cleanly and you can reuse it):
+
+```bash
+kubectl -n "${NS}" create job "${RELEASE}-move-snap" --from="cronjob/${RELEASE}-snapshot"
+kubectl -n "${NS}" wait --for=condition=Complete "job/${RELEASE}-move-snap" --timeout=15m
+kubectl -n "${NS}" delete job "${RELEASE}-move-snap"
+```
+
+   Select the newest `readyToUse == true` `stopped-volume` snapshot (`SNAP_NAME`, Step 2). Snapshot application workload PVCs separately according to each application's procedure.
 3. Read the underlying cloud snapshot ID (`snapshotHandle`) from the bound `VolumeSnapshotContent`:
 
 ```bash
@@ -304,7 +314,7 @@ echo "Source cloud snapshot handle: ${CLOUD_SNAP_ID}"
 6. Create a pre-provisioned `VolumeSnapshotContent` (`source.snapshotHandle: <target-cloud-snap-id>`, `deletionPolicy: Retain` during migration) and matching `VolumeSnapshot` in `stream-${STREAM}` bound to it.
 7. Follow Step 3 above to create `PVC/data-vc-${STREAM}-0` from that `VolumeSnapshot`.
    - If migrating from a `stopped-volume` snapshot, the database is ready as-is.
-   - If migrating from an `online-vcluster-kv` snapshot instead, run Step 4 Case A with **`--new-vcluster`** added to `command: ["/vcluster", "restore", "--new-vcluster"]` so `/vcluster restore` strips old `kube-root-ca.crt` ConfigMaps and source-host syncer mappings (`pkg/snapshot/restoreclient.go`).
+   - If migrating from an `online-vcluster-kv` snapshot instead, run Step 4 Case A with **`--new-vcluster`** added to `command: ["/vcluster", "restore", "--new-vcluster"]` so `/vcluster restore` strips old `kube-root-ca.crt` ConfigMaps and source-host syncer mappings *(unverified; U16, read from `loft-sh/vcluster` `v0.37.7` `pkg/snapshot/restoreclient.go`)*.
 8. Restore any application workload volumes into `stream-${STREAM}`.
 9. Open and merge a declaration PR setting `lifecycle: active` in the target installation (`sleeping` -> `active`):
    - Because the Stream started in `sleeping`, its identity registration was intentionally deferred until **first wake** (`SPEC.md` §§4.6, 10.4). On wake, the target installation's controller reads `/openid/v1/jwks` from `https://vc-${STREAM}.stream-${STREAM}.svc:443/openid/v1/jwks` and registers the static public key set with the target identity service.

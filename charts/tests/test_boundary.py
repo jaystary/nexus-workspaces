@@ -603,6 +603,9 @@ def audit_boundary_manifests(
                 ("Role", f"{release}-snapshot"),
                 ("RoleBinding", f"{release}-snapshot"),
                 ("CronJob", f"{release}-snapshot"),
+                ("ServiceAccount", f"{release}-presync-snapshot"),
+                ("Role", f"{release}-presync-snapshot"),
+                ("RoleBinding", f"{release}-presync-snapshot"),
                 ("Job", f"{release}-presync-snapshot"),
             }
         )
