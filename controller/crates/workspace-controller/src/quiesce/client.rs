@@ -17,13 +17,13 @@ use workspace_model::domain::StreamName;
 use workspace_model::error::ErrorClass;
 use workspace_model::quantities::is_factory_name;
 
-/// `K4` read-only open-activity query route (`SPEC.md` §8.3, `nexus_v2#139` `N51c`).
+/// `K4` read-only open-activity query route *(unverified)* (`SPEC.md` §8.3, pending `nexus_v2#139` `N51c`).
 pub const ROUTE_STREAM_OPEN: &str = "/v1/stream-open";
 
-/// `K5` idempotent quiesce route (`SPEC.md` §8.3, `nexus_v2#139` `N51c`).
+/// `K5` idempotent quiesce route *(unverified)* (`SPEC.md` §8.3, pending `nexus_v2#139` `N51c`).
 pub const ROUTE_STREAM_QUIESCE: &str = "/v1/stream-quiesce";
 
-/// `K5` idempotent resume route (`SPEC.md` §8.3, `nexus_v2#139` `N51c`).
+/// `K5` idempotent resume route *(unverified)* (`SPEC.md` §8.3, pending `nexus_v2#139` `N51c`).
 pub const ROUTE_STREAM_RESUME: &str = "/v1/stream-resume";
 
 /// Default per-call kernel request timeout in seconds *(Vorschlag)*.
@@ -41,13 +41,17 @@ pub const MAX_KERNEL_HEADER_BYTES: usize = 16 * 1024;
 /// Maximum HTTP response body size accepted from the kernel (64 KiB).
 pub const MAX_KERNEL_RESPONSE_BYTES: usize = 64 * 1024;
 
+/// Maximum permitted length in bytes of a single HTTP chunk-size header line.
+const MAX_CHUNK_LINE_BYTES: usize = 128;
+
 /// Maximum wire bytes read for a chunked HTTP response body (headers excluded).
 const MAX_CHUNKED_WIRE_BYTES: usize = MAX_KERNEL_RESPONSE_BYTES * 2;
 
 /// Maximum length of an echoed identifier preserved in error diagnostics.
 const MAX_DIAGNOSTIC_IDENT_LEN: usize = 64;
 
-/// Wire request body shared by `stream-open`, `stream-quiesce`, and `stream-resume` (`N51c`).
+/// Wire request body shared by `stream-open`, `stream-quiesce`, and `stream-resume`
+/// *(unverified; pending `nexus_v2#139` `N51c`)*.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StreamIdentityRequest {
@@ -55,7 +59,8 @@ pub struct StreamIdentityRequest {
     pub stream: String,
 }
 
-/// Wire response returned by read-only `K4` `POST /v1/stream-open` (`SPEC.md` §§4.6, 8.1, 8.3).
+/// Wire response returned by read-only `K4` `POST /v1/stream-open`
+/// *(unverified wire schema; pending `nexus_v2#139` `N51c`)* (`SPEC.md` §§4.6, 8.1, 8.3).
 ///
 /// Every field is mandatory on the wire (zero implicit defaults) so partial or truncated kernel
 /// payloads fail closed during deserialization.
@@ -79,7 +84,8 @@ impl StreamOpenStatus {
     }
 }
 
-/// Wire response returned by idempotent `K5` `POST /v1/stream-quiesce` and `POST /v1/stream-resume`.
+/// Wire response returned by idempotent `K5` `POST /v1/stream-quiesce` and `POST /v1/stream-resume`
+/// *(unverified wire schema; pending `nexus_v2#139` `N51c`)*.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuiesceAck {
     pub factory: String,
@@ -343,7 +349,7 @@ impl ParsedHttpEndpoint {
             });
         }
 
-        // shortcut: swap HTTP client wire calls onto nexus_v2 K7 client crate once nexus_v2 #126/#137/#139 merge after PR #143
+        // shortcut: plaintext HTTP/1.1 without SPIFFE mTLS, swap HTTP client wire calls onto nexus_v2 K7 client crate once nexus_v2 #126/#137/#139 merge after PR #143
         let Some(after_scheme) = raw.strip_prefix("http://") else {
             return Err(QuiesceError::InvalidConfig {
                 field: "kernelBaseUrl",
@@ -496,13 +502,13 @@ fn normalize_base_path(raw_path: &str) -> Result<String, QuiesceError> {
     Ok(trimmed.to_owned())
 }
 
-/// Hardened HTTP/1.1 JSON wire adapter for `K4`/`K5` endpoints (`POST /v1/stream-open`,
-/// `POST /v1/stream-quiesce`, `POST /v1/stream-resume`).
+/// Hardened HTTP/1.1 JSON wire adapter for `K4`/`K5` endpoints *(unverified pre-N51c routes)*
+/// (`POST /v1/stream-open`, `POST /v1/stream-quiesce`, `POST /v1/stream-resume`).
 ///
 /// Enforces bounded request timeouts, bounded response header/body sizes, strict HTTP/1.1 framing
 /// validation, strict `(factory, stream)` input & echoed-identity checks, and structurally omits
 /// any `Stop` method (`SPEC.md` §8.1).
-// shortcut: swap HTTP client wire calls onto nexus_v2 K7 client crate once nexus_v2 #126/#137/#139 merge after PR #143
+// shortcut: minimal plaintext HTTP/1.1 client without SPIFFE mTLS, swap HTTP client wire calls onto nexus_v2 K7 client crate once nexus_v2 #126/#137/#139 merge after PR #143
 #[derive(Debug, Clone)]
 pub struct HttpKernelQuiesceClient {
     endpoint: ParsedHttpEndpoint,
@@ -668,7 +674,7 @@ fn verify_echoed_identity(
     Ok(())
 }
 
-fn sanitize_diagnostic_ident(raw: &str) -> String {
+pub(crate) fn sanitize_diagnostic_ident(raw: &str) -> String {
     let mut out = String::new();
     for ch in raw.chars() {
         if out.len() >= MAX_DIAGNOSTIC_IDENT_LEN {
@@ -840,10 +846,17 @@ fn parse_response_headers(
                 reason: "malformed HTTP header line",
             });
         };
-        let trimmed_name = name.trim();
+        // RFC 9112 §5.1: no whitespace is allowed between field-name and colon, and field-name
+        // must be a non-empty HTTP token (RFC 9110 §5.6.2).
+        if name.is_empty() || !name.bytes().all(is_http_tchar) {
+            return Err(QuiesceError::ProtocolError {
+                operation,
+                reason: "invalid HTTP header field-name (whitespace or non-token byte rejected)",
+            });
+        }
         let trimmed_value = value.trim();
 
-        if trimmed_name.eq_ignore_ascii_case("content-length") {
+        if name.eq_ignore_ascii_case("content-length") {
             if content_length.is_some() {
                 return Err(QuiesceError::ProtocolError {
                     operation,
@@ -869,7 +882,7 @@ fn parse_response_headers(
                 });
             }
             content_length = Some(len);
-        } else if trimmed_name.eq_ignore_ascii_case("transfer-encoding") {
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
             if is_chunked || !trimmed_value.eq_ignore_ascii_case("chunked") {
                 return Err(QuiesceError::ProtocolError {
                     operation,
@@ -973,9 +986,15 @@ async fn read_chunked_body(
         // Read until the chunk size line `\r\n` is available.
         let line_end = loop {
             if let Some(rel) = find_crlf(&wire[cursor..]) {
+                if rel > MAX_CHUNK_LINE_BYTES {
+                    return Err(QuiesceError::ProtocolError {
+                        operation,
+                        reason: "chunk size line exceeds limit",
+                    });
+                }
                 break cursor + rel;
             }
-            if wire.len().saturating_sub(cursor) > 128 {
+            if wire.len().saturating_sub(cursor) > MAX_CHUNK_LINE_BYTES {
                 return Err(QuiesceError::ProtocolError {
                     operation,
                     reason: "chunk size line exceeds limit",
@@ -997,24 +1016,7 @@ async fn read_chunked_body(
             }
         };
 
-        let size_line = core::str::from_utf8(&wire[cursor..line_end]).map_err(|_| {
-            QuiesceError::ProtocolError {
-                operation,
-                reason: "chunk size line is not valid UTF-8",
-            }
-        })?;
-        let hex_part = size_line.split(';').next().unwrap_or("").trim();
-        if hex_part.is_empty() || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(QuiesceError::ProtocolError {
-                operation,
-                reason: "invalid hex chunk size",
-            });
-        }
-        let chunk_len =
-            usize::from_str_radix(hex_part, 16).map_err(|_| QuiesceError::ProtocolError {
-                operation,
-                reason: "chunk size overflows usize",
-            })?;
+        let chunk_len = parse_chunk_size_line(operation, &wire[cursor..line_end])?;
         cursor = line_end + 2;
 
         if chunk_len == 0 {
@@ -1127,6 +1129,54 @@ fn find_crlf(buf: &[u8]) -> Option<usize> {
     buf.windows(2).position(|w| w == b"\r\n")
 }
 
+/// RFC 9110 §5.6.2 HTTP header field-name token byte check (`tchar`).
+const fn is_http_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+/// Parses an RFC 9112 §7.1 chunk-size line (`1*HEXDIG [chunk-ext]`) strictly without leading or
+/// trailing whitespace around the hex size and bounded to [`MAX_CHUNK_LINE_BYTES`].
+fn parse_chunk_size_line(operation: &'static str, line: &[u8]) -> Result<usize, QuiesceError> {
+    if line.len() > MAX_CHUNK_LINE_BYTES {
+        return Err(QuiesceError::ProtocolError {
+            operation,
+            reason: "chunk size line exceeds limit",
+        });
+    }
+    let size_line = core::str::from_utf8(line).map_err(|_| QuiesceError::ProtocolError {
+        operation,
+        reason: "chunk size line is not valid UTF-8",
+    })?;
+    let hex_part = size_line.split(';').next().unwrap_or("");
+    if hex_part.is_empty() || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(QuiesceError::ProtocolError {
+            operation,
+            reason: "invalid hex chunk size",
+        });
+    }
+    usize::from_str_radix(hex_part, 16).map_err(|_| QuiesceError::ProtocolError {
+        operation,
+        reason: "chunk size overflows usize",
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1225,6 +1275,35 @@ mod tests {
                 .code(),
             "quiesce-kernel-protocol"
         );
+
+        // RFC 9112 §5.1: whitespace before header colon must be rejected.
+        let space_before_colon = b"HTTP/1.1 200 OK\r\nContent-Length : 2";
+        assert_eq!(
+            parse_response_headers("stream_open", space_before_colon)
+                .unwrap_err()
+                .code(),
+            "quiesce-kernel-protocol"
+        );
+
+        // RFC 9112 §7.1: strict hex chunk-size without whitespace and bounded line length.
+        assert_eq!(parse_chunk_size_line("stream_open", b"1a").unwrap(), 0x1a);
+        assert_eq!(
+            parse_chunk_size_line("stream_open", b"1a;ext=1").unwrap(),
+            0x1a
+        );
+        for bad_chunk in [
+            b" 1a".as_slice(),
+            b"1a ".as_slice(),
+            b"".as_slice(),
+            &[b'a'; MAX_CHUNK_LINE_BYTES + 1],
+        ] {
+            assert_eq!(
+                parse_chunk_size_line("stream_open", bad_chunk)
+                    .unwrap_err()
+                    .code(),
+                "quiesce-kernel-protocol"
+            );
+        }
     }
 
     #[test]

@@ -3,22 +3,28 @@
 //!
 //! Feature: WS8b
 //!
-//! Watches Stream lifecycles (via pluggable [`QuiesceStreamSource`] or read-only Kubernetes
-//! `stream-*` namespace discovery reading `<labelPrefix>/stream`, `<labelPrefix>/lifecycle`, and
-//! `<labelPrefix>/uses-kernel`) and converges kernel quiesce state with bounded exponential
-//! backoff:
+//! Periodically reconciles Stream lifecycles (with optional coalescing trigger notifications via
+//! [`QuiesceReconciler::run_with_triggers`]) over a pluggable [`QuiesceStreamSource`] or read-only
+//! Kubernetes `stream-*` namespace discovery reading `<labelPrefix>/stream`,
+//! `<labelPrefix>/lifecycle`, and `<labelPrefix>/uses-kernel` *(Vorschlag)*, converging kernel
+//! quiesce state with bounded exponential backoff:
 //! - `usesKernel: false`: ZERO kernel calls (immediately skipped).
-//! - `usesKernel: true` & `lifecycle == draining`: repeatedly calls `stream_quiesce(factory, stream)`
-//!   until confirmed (idempotent across controller and kernel restarts).
-//! - `usesKernel: true` & `lifecycle == active`: repeatedly calls `stream_resume(factory, stream)`
+//! - `usesKernel: true` & `lifecycle == draining`: calls idempotent `stream_quiesce(factory, stream)`
+//!   with bounded exponential backoff until confirmed; once confirmed, periodic resyncs observe via
+//!   read-only `stream_open` (avoiding redundant journal writes) and re-assert `stream_quiesce` if
+//!   kernel state ever drifts.
+//! - `usesKernel: true` & `lifecycle == active`: calls idempotent `stream_resume(factory, stream)`
 //!   until confirmed (safe when already resumed; lifts quiesce when waking from `draining`,
-//!   `sleeping`, or `detached`).
-//! - `usesKernel: true` & `lifecycle == sleeping | detached`: ensures quiesce remains held (read-only
-//!   `stream_open` observation, re-asserting `stream_quiesce` if ever unexpectedly unquiesced; never
-//!   calls `stream_resume` and never calls `Stop`).
+//!   `sleeping`, or `detached`); once confirmed, periodic resyncs observe via read-only `stream_open`
+//!   and re-assert `stream_resume` if kernel state ever drifts.
+//! - `usesKernel: true` & `lifecycle == sleeping | detached`: verifies quiesce remains held via
+//!   read-only `stream_open` observation (re-asserting `stream_quiesce` if ever unexpectedly
+//!   unquiesced; never calls `stream_resume` and never calls `Stop`).
 
 use core::future::Future;
 use core::str::FromStr;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use k8s_openapi::api::core::v1::Namespace;
@@ -35,6 +41,7 @@ use workspace_model::quantities::{is_dns_subdomain, is_factory_name};
 use crate::quiesce::client::{
     DEFAULT_KERNEL_TIMEOUT_SECS, HttpKernelQuiesceClient, KernelQuiesceClient,
     MAX_KERNEL_TIMEOUT_SECS, MIN_KERNEL_TIMEOUT_MS, QuiesceAck, QuiesceError, StreamOpenStatus,
+    sanitize_diagnostic_ident,
 };
 
 /// Default periodic quiesce resync interval in seconds *(Vorschlag)*.
@@ -394,7 +401,7 @@ impl QuiesceConfig {
         format!("{}/lifecycle", self.label_prefix)
     }
 
-    /// Kernel opt-in label key: `<labelPrefix>/uses-kernel`.
+    /// Kernel opt-in label key: `<labelPrefix>/uses-kernel` *(Vorschlag)*.
     #[must_use]
     pub fn uses_kernel_label_key(&self) -> String {
         format!("{}/uses-kernel", self.label_prefix)
@@ -519,6 +526,8 @@ pub fn parse_quiesce_stream_namespace(
         return None;
     }
 
+    // `SPEC.md` §4.4 does not mandate `<labelPrefix>/installation` on every namespace; when
+    // present, enforce strict installation isolation (`W31`).
     let inst_key = config.installation_label_key();
     if let Some(found_inst) = labels.get(&inst_key)
         && found_inst != config.installation_name().as_str()
@@ -630,8 +639,15 @@ pub enum QuiesceStreamOutcome {
         ack: QuiesceAck,
     },
     /// Observed read-only `stream_open(factory, stream)` confirming quiesce remains held while
-    /// `sleeping` or `detached` (never calling `stream_resume` or `Stop`).
+    /// `draining`, `sleeping`, or `detached` without emitting redundant journal writes.
     QuiesceHeld {
+        stream: StreamName,
+        lifecycle: Lifecycle,
+        status: StreamOpenStatus,
+    },
+    /// Observed read-only `stream_open(factory, stream)` confirming Stream remains resumed while
+    /// `active` without emitting redundant journal writes.
+    ResumeHeld {
         stream: StreamName,
         lifecycle: Lifecycle,
         status: StreamOpenStatus,
@@ -656,11 +672,18 @@ pub fn compute_exponential_backoff(initial: Duration, max: Duration, attempt: u3
     initial.saturating_mul(factor).min(max)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfirmedKernelState {
+    Quiesced,
+    Resumed,
+}
+
 /// `K5` merge/lifecycle kernel quiesce and resume reconciler (`SPEC.md` §§4.6, 8.1, 8.3 `K5`).
 pub struct QuiesceReconciler<S, C> {
     config: QuiesceConfig,
     source: S,
     client: C,
+    confirmed: Mutex<BTreeMap<StreamName, ConfirmedKernelState>>,
 }
 
 impl<S, C> QuiesceReconciler<S, C>
@@ -675,6 +698,7 @@ where
             config,
             source,
             client,
+            confirmed: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -684,12 +708,38 @@ where
         &self.config
     }
 
+    fn get_confirmed(&self, stream: &StreamName) -> Option<ConfirmedKernelState> {
+        self.confirmed
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(stream).copied())
+    }
+
+    fn set_confirmed(&self, stream: &StreamName, state: ConfirmedKernelState) {
+        if let Ok(mut guard) = self.confirmed.lock() {
+            guard.insert(stream.clone(), state);
+        }
+    }
+
+    fn clear_confirmed(&self, stream: &StreamName) {
+        if let Ok(mut guard) = self.confirmed.lock() {
+            guard.remove(stream);
+        }
+    }
+
+    fn retain_confirmed(&self, live: &BTreeSet<StreamName>) {
+        if let Ok(mut guard) = self.confirmed.lock() {
+            guard.retain(|name, _| live.contains(name));
+        }
+    }
+
     /// Reconciles kernel quiesce state for a single Stream by name.
     pub async fn reconcile_stream(
         &self,
         stream: &StreamName,
     ) -> Result<QuiesceStreamOutcome, QuiesceError> {
         let Some(snapshot) = self.source.get_stream(stream).await? else {
+            self.clear_confirmed(stream);
             return Ok(QuiesceStreamOutcome::StreamAbsent {
                 stream: stream.clone(),
             });
@@ -707,6 +757,7 @@ where
         let lifecycle = snapshot.lifecycle;
 
         if !snapshot.uses_kernel {
+            self.clear_confirmed(&snapshot.name);
             tracing::debug!(
                 event = "quiesce_reconcile_skipped_non_kernel",
                 task_id = LOCAL_OPERATIONAL_TASK_LABEL,
@@ -714,10 +765,7 @@ where
                 stream = stream,
                 lifecycle = lifecycle.as_str(),
                 action = "skip_non_kernel",
-                quiesced = false,
-                runs = 0_u64,
-                holds = 0_u64,
-                timers = 0_u64,
+                uses_kernel = false,
             );
             return Ok(QuiesceStreamOutcome::SkippedNonKernel {
                 stream: snapshot.name.clone(),
@@ -780,8 +828,38 @@ where
         lifecycle: Lifecycle,
         span: &mut Sp,
     ) -> Result<QuiesceStreamOutcome, QuiesceError> {
+        // Once confirmed quiesced in this process, resync passes observe read-only `stream_open`
+        // so steady-state polling avoids redundant journal writes while still self-healing if the
+        // kernel ever loses quiesce state across a restart.
+        if self.get_confirmed(stream) == Some(ConfirmedKernelState::Quiesced) {
+            let status = self.observe_stream_open(factory, stream, span).await?;
+            if status.quiesced {
+                span.set_attribute(KeyValue::new("workspace.action", "observe_quiesced"));
+                tracing::info!(
+                    event = "quiesce_stream_held",
+                    task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                    factory = factory,
+                    stream = stream.as_str(),
+                    lifecycle = lifecycle.as_str(),
+                    action = "observe_quiesced",
+                    quiesced = status.quiesced,
+                    runs = status.runs,
+                    holds = status.holds,
+                    timers = status.timers,
+                    seq = status.seq,
+                );
+                return Ok(QuiesceStreamOutcome::QuiesceHeld {
+                    stream: stream.clone(),
+                    lifecycle,
+                    status,
+                });
+            }
+            self.clear_confirmed(stream);
+        }
+
         let ack = self.client.stream_quiesce(factory, stream.as_str()).await?;
         verify_ack("stream_quiesce", factory, stream.as_str(), true, &ack)?;
+        self.set_confirmed(stream, ConfirmedKernelState::Quiesced);
 
         span.set_attribute(KeyValue::new("workspace.quiesced", ack.quiesced));
         tracing::info!(
@@ -809,8 +887,37 @@ where
         lifecycle: Lifecycle,
         span: &mut Sp,
     ) -> Result<QuiesceStreamOutcome, QuiesceError> {
+        // Once confirmed resumed in this process, resync passes observe read-only `stream_open`
+        // to avoid redundant journal writes while self-healing if quiesce ever reappears.
+        if self.get_confirmed(stream) == Some(ConfirmedKernelState::Resumed) {
+            let status = self.observe_stream_open(factory, stream, span).await?;
+            if !status.quiesced {
+                span.set_attribute(KeyValue::new("workspace.action", "observe_resumed"));
+                tracing::info!(
+                    event = "quiesce_stream_resume_held",
+                    task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                    factory = factory,
+                    stream = stream.as_str(),
+                    lifecycle = lifecycle.as_str(),
+                    action = "observe_resumed",
+                    quiesced = status.quiesced,
+                    runs = status.runs,
+                    holds = status.holds,
+                    timers = status.timers,
+                    seq = status.seq,
+                );
+                return Ok(QuiesceStreamOutcome::ResumeHeld {
+                    stream: stream.clone(),
+                    lifecycle,
+                    status,
+                });
+            }
+            self.clear_confirmed(stream);
+        }
+
         let ack = self.client.stream_resume(factory, stream.as_str()).await?;
         verify_ack("stream_resume", factory, stream.as_str(), false, &ack)?;
+        self.set_confirmed(stream, ConfirmedKernelState::Resumed);
 
         span.set_attribute(KeyValue::new("workspace.quiesced", ack.quiesced));
         tracing::info!(
@@ -839,32 +946,10 @@ where
         span: &mut Sp,
     ) -> Result<QuiesceStreamOutcome, QuiesceError> {
         // Read-only observation first: never calls `stream_resume` and never calls `Stop`.
-        let status = self.client.stream_open(factory, stream.as_str()).await?;
-        if status.factory != factory || status.stream != stream.as_str() {
-            return Err(QuiesceError::IdentityMismatch {
-                operation: "stream_open",
-                expected_factory: factory.to_owned(),
-                expected_stream: stream.as_str().to_owned(),
-                actual_factory: status.factory,
-                actual_stream: status.stream,
-            });
-        }
-
-        span.set_attribute(KeyValue::new("workspace.quiesced", status.quiesced));
-        span.set_attribute(KeyValue::new(
-            "workspace.runs",
-            i64::try_from(status.runs).unwrap_or(i64::MAX),
-        ));
-        span.set_attribute(KeyValue::new(
-            "workspace.holds",
-            i64::try_from(status.holds).unwrap_or(i64::MAX),
-        ));
-        span.set_attribute(KeyValue::new(
-            "workspace.timers",
-            i64::try_from(status.timers).unwrap_or(i64::MAX),
-        ));
+        let status = self.observe_stream_open(factory, stream, span).await?;
 
         if status.quiesced {
+            self.set_confirmed(stream, ConfirmedKernelState::Quiesced);
             tracing::info!(
                 event = "quiesce_stream_held",
                 task_id = LOCAL_OPERATIONAL_TASK_LABEL,
@@ -887,9 +972,11 @@ where
 
         // Unexpectedly unquiesced while `sleeping`/`detached`: re-assert quiesce idempotently so
         // no new `Begin` can enter a stopped Stream.
+        self.clear_confirmed(stream);
         span.set_attribute(KeyValue::new("workspace.action", "reassert_quiesce"));
         let ack = self.client.stream_quiesce(factory, stream.as_str()).await?;
         verify_ack("stream_quiesce", factory, stream.as_str(), true, &ack)?;
+        self.set_confirmed(stream, ConfirmedKernelState::Quiesced);
 
         span.set_attribute(KeyValue::new("workspace.quiesced", ack.quiesced));
         tracing::warn!(
@@ -913,11 +1000,47 @@ where
         })
     }
 
+    async fn observe_stream_open<Sp: Span>(
+        &self,
+        factory: &str,
+        stream: &StreamName,
+        span: &mut Sp,
+    ) -> Result<StreamOpenStatus, QuiesceError> {
+        let status = self.client.stream_open(factory, stream.as_str()).await?;
+        if status.factory != factory || status.stream != stream.as_str() {
+            return Err(QuiesceError::IdentityMismatch {
+                operation: "stream_open",
+                expected_factory: factory.to_owned(),
+                expected_stream: stream.as_str().to_owned(),
+                actual_factory: sanitize_diagnostic_ident(&status.factory),
+                actual_stream: sanitize_diagnostic_ident(&status.stream),
+            });
+        }
+
+        span.set_attribute(KeyValue::new("workspace.quiesced", status.quiesced));
+        span.set_attribute(KeyValue::new(
+            "workspace.runs",
+            i64::try_from(status.runs).unwrap_or(i64::MAX),
+        ));
+        span.set_attribute(KeyValue::new(
+            "workspace.holds",
+            i64::try_from(status.holds).unwrap_or(i64::MAX),
+        ));
+        span.set_attribute(KeyValue::new(
+            "workspace.timers",
+            i64::try_from(status.timers).unwrap_or(i64::MAX),
+        ));
+        Ok(status)
+    }
+
     /// Runs one full reconciliation pass across all Streams discovered from [`QuiesceStreamSource`].
     ///
     /// A failure on one Stream never stops other Streams from converging in the same pass.
     pub async fn reconcile_all(&self) -> Result<QuiescePassReport, QuiesceError> {
         let snapshots = self.source.list_streams().await?;
+        let live_names: BTreeSet<StreamName> = snapshots.iter().map(|s| s.name.clone()).collect();
+        self.retain_confirmed(&live_names);
+
         let mut report = QuiescePassReport::default();
 
         for snapshot in &snapshots {
@@ -941,6 +1064,9 @@ where
 
     /// Runs the background `K5` quiesce/resume loop with an optional coalescing trigger channel
     /// (for immediate reconciliation on lifecycle updates) and clean cancellation via `shutdown_rx`.
+    ///
+    /// Dropping all trigger senders disables the trigger branch cleanly without busy-looping; the
+    /// periodic resync and backoff timer continue until `shutdown_rx` signals shutdown.
     pub async fn run_with_triggers(
         &self,
         mut trigger_rx: mpsc::Receiver<()>,
@@ -950,8 +1076,9 @@ where
         let initial_backoff = self.config.initial_backoff();
         let max_backoff = self.config.max_backoff();
         let mut backoff_attempt: u32 = 0;
+        let mut triggers_open = true;
 
-        loop {
+        'reconcile: loop {
             if *shutdown_rx.borrow() {
                 break;
             }
@@ -993,19 +1120,34 @@ where
                 }
             };
 
-            tokio::select! {
-                biased;
-                changed = shutdown_rx.changed() => {
-                    if changed.is_err() || *shutdown_rx.borrow() {
+            let sleep = tokio::time::sleep(next_wait);
+            tokio::pin!(sleep);
+
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break 'reconcile;
+                        }
+                    }
+                    maybe_trigger = trigger_rx.recv(), if triggers_open => {
+                        match maybe_trigger {
+                            Some(()) => {
+                                while trigger_rx.try_recv().is_ok() {}
+                                break;
+                            }
+                            None => {
+                                // All trigger senders were dropped: disable the trigger arm and
+                                // finish waiting out the remaining timer without busy-looping.
+                                triggers_open = false;
+                            }
+                        }
+                    }
+                    () = &mut sleep => {
                         break;
                     }
                 }
-                maybe_trigger = trigger_rx.recv() => {
-                    if maybe_trigger.is_some() {
-                        while trigger_rx.try_recv().is_ok() {}
-                    }
-                }
-                () = tokio::time::sleep(next_wait) => {}
             }
         }
 
@@ -1029,8 +1171,8 @@ fn verify_ack(
             operation,
             expected_factory: expected_factory.to_owned(),
             expected_stream: expected_stream.to_owned(),
-            actual_factory: ack.factory.clone(),
-            actual_stream: ack.stream.clone(),
+            actual_factory: sanitize_diagnostic_ident(&ack.factory),
+            actual_stream: sanitize_diagnostic_ident(&ack.stream),
         });
     }
     if ack.quiesced != expected_quiesced {

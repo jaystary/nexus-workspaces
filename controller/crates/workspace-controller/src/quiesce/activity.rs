@@ -61,6 +61,9 @@ pub const FINDING_LIFECYCLE_TRANSITION_FORBIDDEN: &str = "lifecycle-transition-f
 /// Defense-in-depth finding code matching `WS4b` when deleting a non-`detached` kernel Stream.
 pub const FINDING_DELETE_NOT_DETACHED: &str = "stream-delete-not-detached";
 
+/// Finding code when a PR attempts to change `installation.factory` (`SPEC.md` D10, §10.4, `W3`).
+pub const FINDING_FACTORY_CHANGE_FORBIDDEN: &str = "installation-factory-change-forbidden";
+
 /// Finding code when caller-supplied factory/stream inputs fail validation.
 pub const FINDING_INVALID_INPUT: &str = "kernel-stream-invalid-input";
 
@@ -254,10 +257,7 @@ pub async fn evaluate_pr_quiesce_gate<C: KernelQuiesceClient>(
                     stream = stream_key.as_str(),
                     lifecycle = head_spec.lifecycle.as_str(),
                     action = "pr_gate_skip_non_kernel",
-                    quiesced = false,
-                    runs = 0_u64,
-                    holds = 0_u64,
-                    timers = 0_u64,
+                    uses_kernel = false,
                 );
                 continue;
             }
@@ -328,8 +328,11 @@ pub async fn evaluate_pr_quiesce_gate<C: KernelQuiesceClient>(
 
 /// Convenience entry point consuming parsed [`DeclarationSet`] trees directly from `WS4b`.
 ///
-/// Fails closed if `head.installation` is absent or if either declaration tree carries duplicate
-/// Stream names or filename mismatches.
+/// Uses the merge-base `installation.factory` as the authoritative Factory currently holding open
+/// runs and quiesce state (`SPEC.md` D10, §10.4), refuses any PR attempting to change
+/// `installation.factory` between `base` and `head`, fails closed if `head.installation` (or a
+/// non-bootstrap `base.installation`) is missing, and attaches exact YAML `(line, column)` spans
+/// from `head` documents where available.
 pub async fn evaluate_declaration_sets_quiesce_gate<C: KernelQuiesceClient>(
     base: &DeclarationSet,
     head: &DeclarationSet,
@@ -352,6 +355,23 @@ pub async fn evaluate_declaration_sets_quiesce_gate<C: KernelQuiesceClient>(
         };
     };
 
+    if !base.is_empty_bootstrap() && base.installation.is_none() {
+        return QuiesceGateReport {
+            passed: false,
+            checked_streams: Vec::new(),
+            skipped_non_kernel_streams: Vec::new(),
+            findings: vec![ValidationFinding::new(
+                FINDING_INVALID_INPUT,
+                TreeSide::Base,
+                "installation.yaml",
+                1,
+                1,
+                "W34",
+                "non-empty base declaration tree is missing a valid `installation.yaml`; cannot evaluate K4 quiesce gate",
+            )],
+        };
+    }
+
     let mut prep_findings = Vec::new();
     let base_map = collect_stream_map(base, TreeSide::Base, &mut prep_findings);
     let head_map = collect_stream_map(head, TreeSide::Head, &mut prep_findings);
@@ -366,8 +386,60 @@ pub async fn evaluate_declaration_sets_quiesce_gate<C: KernelQuiesceClient>(
         };
     }
 
-    let factory = head_inst.doc.installation.factory.as_str();
-    evaluate_pr_quiesce_gate(factory, &base_map, &head_map, client).await
+    let mut extra_findings = Vec::new();
+    let authoritative_factory = if let Some(base_inst) = base.installation.as_ref() {
+        let base_factory = base_inst.doc.installation.factory.as_str();
+        let head_factory = head_inst.doc.installation.factory.as_str();
+        if base_factory != head_factory {
+            let (line, column) = head_inst.spans.value_span("/installation/factory");
+            extra_findings.push(ValidationFinding::new(
+                FINDING_FACTORY_CHANGE_FORBIDDEN,
+                TreeSide::Head,
+                &head_inst.path,
+                line,
+                column,
+                "W3",
+                format!(
+                    "installation.factory cannot change from `{base_factory}` to `{head_factory}` in place; move Streams to another installation instead (`SPEC.md` D10, §10.4)"
+                ),
+            ));
+        }
+        base_factory
+    } else {
+        head_inst.doc.installation.factory.as_str()
+    };
+
+    let mut report =
+        evaluate_pr_quiesce_gate(authoritative_factory, &base_map, &head_map, client).await;
+
+    // Attach exact YAML `(line, column)` coordinates from parsed head Stream documents.
+    let head_spans: BTreeMap<&str, &workspace_model::strict_yaml::SpanMap> = head
+        .streams
+        .iter()
+        .map(|entry| (entry.loaded.path.as_str(), &entry.loaded.spans))
+        .collect();
+    for finding in &mut report.findings {
+        if finding.side == TreeSide::Head
+            && let Some(spans) = head_spans.get(finding.path.as_str())
+        {
+            let pointer = match finding.code.as_str() {
+                FINDING_USES_KERNEL_DISABLE_REQUIRES_STOPPED
+                | FINDING_USES_KERNEL_ENABLE_DURING_DRAIN_EXIT => "/stream/usesKernel",
+                _ => "/stream/lifecycle",
+            };
+            let (line, col) = spans.value_span(pointer);
+            finding.line = line;
+            finding.column = col;
+        }
+    }
+
+    if !extra_findings.is_empty() {
+        report.findings.extend(extra_findings);
+        sort_findings(&mut report.findings);
+        report.passed = false;
+    }
+
+    report
 }
 
 fn collect_stream_map(

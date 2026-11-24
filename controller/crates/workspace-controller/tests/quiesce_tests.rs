@@ -26,14 +26,15 @@ use tokio::task::JoinHandle;
 use tracing_subscriber::fmt::MakeWriter;
 use workspace_controller::logging::build_json_subscriber;
 use workspace_controller::quiesce::{
-    FINDING_DELETE_NOT_DETACHED, FINDING_IDENTITY_MISMATCH, FINDING_LIFECYCLE_TRANSITION_FORBIDDEN,
-    FINDING_NOT_QUIESCED, FINDING_OPEN_HOLDS, FINDING_OPEN_RUNS, FINDING_OPEN_TIMERS,
-    FINDING_UNREACHABLE, FINDING_USES_KERNEL_DISABLE_REQUIRES_STOPPED,
-    FINDING_USES_KERNEL_ENABLE_DURING_DRAIN_EXIT, HttpKernelQuiesceClient, KernelQuiesceClient,
-    QuiesceAck, QuiesceConfig, QuiesceError, QuiesceGateReport, QuiesceReconciler,
-    QuiesceStreamOutcome, QuiesceStreamSnapshot, QuiesceStreamSource, ROUTE_STREAM_OPEN,
-    ROUTE_STREAM_QUIESCE, ROUTE_STREAM_RESUME, StreamIdentityRequest, StreamOpenStatus,
-    evaluate_declaration_sets_quiesce_gate, evaluate_pr_quiesce_gate,
+    FINDING_DELETE_NOT_DETACHED, FINDING_FACTORY_CHANGE_FORBIDDEN, FINDING_IDENTITY_MISMATCH,
+    FINDING_LIFECYCLE_TRANSITION_FORBIDDEN, FINDING_NOT_QUIESCED, FINDING_OPEN_HOLDS,
+    FINDING_OPEN_RUNS, FINDING_OPEN_TIMERS, FINDING_UNREACHABLE,
+    FINDING_USES_KERNEL_DISABLE_REQUIRES_STOPPED, FINDING_USES_KERNEL_ENABLE_DURING_DRAIN_EXIT,
+    HttpKernelQuiesceClient, KernelQuiesceClient, QuiesceAck, QuiesceConfig, QuiesceError,
+    QuiesceGateReport, QuiesceReconciler, QuiesceStreamOutcome, QuiesceStreamSnapshot,
+    QuiesceStreamSource, ROUTE_STREAM_OPEN, ROUTE_STREAM_QUIESCE, ROUTE_STREAM_RESUME,
+    StreamIdentityRequest, StreamOpenStatus, evaluate_declaration_sets_quiesce_gate,
+    evaluate_pr_quiesce_gate,
 };
 use workspace_model::config::LogLevel;
 use workspace_model::declarations::{
@@ -1808,6 +1809,183 @@ installation:
     assert_eq!(resume_log["lifecycle"], "active");
     assert_eq!(resume_log["action"], "stream_resume");
     assert_eq!(resume_log["quiesced"], false);
+
+    // Verify changing `installation.factory` between base and head fails closed (M4, D10, §10.4)
+    // while querying K4 against the authoritative merge-base Factory.
+    let changed_factory_yaml = inst_yaml.replace("factory: alder-fac", "factory: renamed-fac");
+    let (bad_inst_val, bad_inst_spans) =
+        parse_strict_yaml_with_spans(&changed_factory_yaml).unwrap();
+    let (bad_inst_doc, bad_inst_findings) = validate_installation_value(
+        &bad_inst_val,
+        &bad_inst_spans,
+        "installation.yaml",
+        TreeSide::Head,
+    );
+    assert!(bad_inst_findings.is_empty());
+    let head_changed_factory = DeclarationSet {
+        has_installation_file: true,
+        installation: Some(LoadedDoc {
+            path: "installation.yaml".to_owned(),
+            doc: bad_inst_doc.unwrap(),
+            spans: bad_inst_spans,
+        }),
+        streams: vec![parse_stream("sleeping")],
+        ..DeclarationSet::default()
+    };
+    kernel.set_stream_state("alder-fac", "harbor", true, 0, 0, 0);
+    let rep_factory_change = evaluate_declaration_sets_quiesce_gate(
+        &base_set,
+        &head_changed_factory,
+        &kernel.client(Duration::from_secs(2)),
+    )
+    .await;
+    assert!(!rep_factory_change.is_ok());
+    let fac_finding = rep_factory_change
+        .findings
+        .iter()
+        .find(|f| f.code == FINDING_FACTORY_CHANGE_FORBIDDEN)
+        .expect("changing installation.factory must emit installation-factory-change-forbidden");
+    assert_eq!(fac_finding.rule_ref, "W3");
+    assert!(fac_finding.line > 1, "must carry real YAML line coordinate");
+    assert_eq!(rep_factory_change.checked_streams.len(), 1);
+    assert_eq!(
+        rep_factory_change.checked_streams[0].factory, "alder-fac",
+        "K4 must query authoritative merge-base factory"
+    );
+
+    kernel.shutdown().await;
+}
+
+/// Regression proof (M1): dropping all trigger senders in `run_with_triggers` must NOT busy-loop
+/// on `trigger_rx.recv() == None`; periodic resync timer continues cleanly until shutdown.
+#[tokio::test]
+async fn dropped_trigger_sender_does_not_busy_loop() {
+    let kernel = MockKernelServer::start().await;
+    let source = FakeStreamSource::default();
+    source.set("harbor", Lifecycle::Draining, true);
+
+    let cfg = QuiesceConfig::new(
+        DnsLabel::parse("alder-inst", "installationName").unwrap(),
+        DnsLabel::parse("alder-fac", "factory").unwrap(),
+        "ws.alder.example",
+        kernel.base_url(),
+        Duration::from_secs(2),
+        Duration::from_millis(120),
+        Duration::from_millis(10),
+        Duration::from_millis(80),
+    )
+    .unwrap();
+    let reconciler = QuiesceReconciler::new(cfg, source, kernel.client(Duration::from_secs(2)));
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (trigger_tx, trigger_rx) = mpsc::channel(4);
+    // Drop the sender immediately before spawning so `trigger_rx.recv()` yields `None`.
+    drop(trigger_tx);
+
+    let handle = tokio::spawn(async move {
+        reconciler.run_with_triggers(trigger_rx, shutdown_rx).await;
+    });
+
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    shutdown_tx.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), handle)
+        .await
+        .expect("reconciler must exit cleanly on shutdown")
+        .unwrap();
+
+    let (opens, quiesces, resumes, _) = kernel.call_counts();
+    let total_calls = opens + quiesces + resumes;
+    assert!(
+        total_calls <= 4,
+        "dropped trigger sender caused busy-loop: observed {total_calls} kernel calls in 180ms (opens={opens}, quiesces={quiesces}, resumes={resumes})"
+    );
+    assert_eq!(quiesces, 1, "only initial quiesce write should occur");
+
+    kernel.shutdown().await;
+}
+
+/// Regression proof (M2): steady-state periodic resyncs observe read-only `stream_open` without
+/// redundant `stream_quiesce`/`stream_resume` journal writes, and immediately self-heal if kernel
+/// state drifts across a simulated kernel restart.
+#[tokio::test]
+async fn steady_state_resync_avoids_redundant_writes_and_heals_kernel_drift() {
+    let kernel = MockKernelServer::start().await;
+    let source = FakeStreamSource::default();
+    let cfg = make_quiesce_config(
+        "alder-inst",
+        "alder-fac",
+        "ws.alder.example",
+        &kernel.base_url(),
+    );
+    let reconciler =
+        QuiesceReconciler::new(cfg, source.clone(), kernel.client(Duration::from_secs(2)));
+
+    // 1. Draining: first pass calls `stream_quiesce`; subsequent steady-state passes use read-only
+    //    `stream_open` with ZERO additional `stream_quiesce` writes.
+    source.set("harbor", Lifecycle::Draining, true);
+    let p1 = reconciler.reconcile_all().await.unwrap();
+    assert!(matches!(
+        p1.outcomes.as_slice(),
+        [QuiesceStreamOutcome::Quiesced { .. }]
+    ));
+    let p2 = reconciler.reconcile_all().await.unwrap();
+    let p3 = reconciler.reconcile_all().await.unwrap();
+    assert!(matches!(
+        p2.outcomes.as_slice(),
+        [QuiesceStreamOutcome::QuiesceHeld {
+            lifecycle: Lifecycle::Draining,
+            ..
+        }]
+    ));
+    assert!(matches!(
+        p3.outcomes.as_slice(),
+        [QuiesceStreamOutcome::QuiesceHeld {
+            lifecycle: Lifecycle::Draining,
+            ..
+        }]
+    ));
+    let (opens, quiesces, resumes, _) = kernel.call_counts();
+    assert_eq!(quiesces, 1);
+    assert_eq!(opens, 2);
+    assert_eq!(resumes, 0);
+
+    // 2. Simulate kernel state loss while `draining` -> next resync detects `quiesced == false`
+    //    via `stream_open` and immediately re-asserts `stream_quiesce`!
+    kernel.set_stream_state("alder-fac", "harbor", false, 0, 0, 0);
+    let healed = reconciler.reconcile_all().await.unwrap();
+    assert!(matches!(
+        healed.outcomes.as_slice(),
+        [QuiesceStreamOutcome::Quiesced { .. }]
+    ));
+    assert!(kernel.stream_state("alder-fac", "harbor").quiesced);
+    assert_eq!(kernel.call_counts().1, 2);
+
+    // 3. Active: first pass calls `stream_resume`; steady-state passes observe `ResumeHeld` with
+    //    ZERO redundant `stream_resume` writes, and self-heal if quiesce drifts back to `true`.
+    source.set("harbor", Lifecycle::Active, true);
+    let r1 = reconciler.reconcile_all().await.unwrap();
+    assert!(matches!(
+        r1.outcomes.as_slice(),
+        [QuiesceStreamOutcome::Resumed { .. }]
+    ));
+    let r2 = reconciler.reconcile_all().await.unwrap();
+    assert!(matches!(
+        r2.outcomes.as_slice(),
+        [QuiesceStreamOutcome::ResumeHeld {
+            lifecycle: Lifecycle::Active,
+            ..
+        }]
+    ));
+    assert_eq!(kernel.call_counts().2, 1);
+
+    kernel.set_stream_state("alder-fac", "harbor", true, 0, 0, 0);
+    let r_heal = reconciler.reconcile_all().await.unwrap();
+    assert!(matches!(
+        r_heal.outcomes.as_slice(),
+        [QuiesceStreamOutcome::Resumed { .. }]
+    ));
+    assert!(!kernel.stream_state("alder-fac", "harbor").quiesced);
+    assert_eq!(kernel.call_counts().2, 2);
 
     kernel.shutdown().await;
 }
