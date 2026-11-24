@@ -59,6 +59,17 @@ mount, full WS8a/WS8b/WS8c SPIFFE mTLS and OTLP configuration) modes (SPEC.md §
 {{- if or (ne (float64 $saExp) (float64 $saExpRaw)) (lt $saExp 600) (gt $saExp 900) -}}
   {{- fail (printf "controller.saTokenExpirationSeconds must be an integer between 600 and 900 (matching short-lived JWT max TTL), got %v" $saExpRaw) -}}
 {{- end -}}
+{{- $resyncRaw := 3600 -}}
+{{- if hasKey $ctrlVals "identityResyncSeconds" -}}
+  {{- $resyncRaw = index $ctrlVals "identityResyncSeconds" -}}
+{{- end -}}
+{{- if or (kindIs "invalid" $resyncRaw) (kindIs "bool" $resyncRaw) (kindIs "string" $resyncRaw) (kindIs "map" $resyncRaw) (kindIs "slice" $resyncRaw) -}}
+  {{- fail (printf "controller.identityResyncSeconds must be an integer between 1 and 86400, got %v" $resyncRaw) -}}
+{{- end -}}
+{{- $resync := int64 $resyncRaw -}}
+{{- if or (ne (float64 $resync) (float64 $resyncRaw)) (lt $resync 1) (gt $resync 86400) -}}
+  {{- fail (printf "controller.identityResyncSeconds must be an integer between 1 and 86400, got %v" $resyncRaw) -}}
+{{- end -}}
 {{- $identityIssuer := required "installation.identity.issuer is required" $inst.identity.issuer -}}
 {{- $identityAdminUrl := required "installation.identity.adminUrl is required" $inst.identity.adminUrl -}}
 {{- $groupScheme := required "installation.identity.groupScheme is required" $inst.identity.groupScheme -}}
@@ -288,6 +299,8 @@ spec:
               value: {{ $entryDomain | quote }}
             - name: WORKSPACE_CONTROLLER_IDENTITY_CLIENT_ID
               value: {{ $identityClientId | quote }}
+            - name: WORKSPACE_CONTROLLER_IDENTITY_RESYNC_SECS
+              value: {{ $resync | quote }}
             {{- with $inst.identity.workloadSubject }}
             - name: WORKSPACE_CONTROLLER_IDENTITY_WORKLOAD_SUBJECT
               value: {{ . | quote }}
