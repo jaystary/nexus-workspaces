@@ -1,20 +1,27 @@
 //! Integration tests for WS6 identity service adapter and virtual SA JWKS reconciliation.
 //!
 //! Exercises a real loopback mock Keycloak >= 26.6 Admin REST API + RFC 7523 token endpoint with
-//! cryptographic RS256 (SHA-256 + RSA PKCS#1 v1.5) JWT verification, proving:
+//! cryptographic 2048-bit RS256 (SHA-256 + RSA PKCS#1 v1.5) JWT verification and full
+//! `identity.schema.json` claim validation, proving:
 //! 1. Controller authenticates via RFC 7523 projected SA JWT (zero `client_secret`) and Stream A's
-//!    virtual SA JWT is accepted for Stream A's client.
+//!    virtual SA JWT is accepted for Stream A's client (rejecting wrong `aud`, expired tokens, and
+//!    lifetimes > 600 s).
 //! 2. Cross-Stream isolation (`W16`): Stream A's JWT is refused when asserting as Stream B's client.
 //! 3. Planted global-issuer fault is caught by the cross-Stream isolation check.
 //! 4. Key rotation updates static JWKS (dual-key overlap -> old key retired) and unchanged JWKS is
-//!    an idempotent no-op with zero admin writes.
+//!    an idempotent no-op with zero admin writes (even if Keycloak echoes a server-generated
+//!    `secret` attribute on confidential-client GET responses).
 //! 5. Lifecycle transitions: `sleeping` preserves registration, `detached` deletes it (refusing
 //!    subsequent assertions), and moved/newly-awake Streams register immediately on wake.
 //! 6. Private-key guard (Invariant 3): every forbidden field (`d`, `p`, `q`, `dp`, `dq`, `qi`,
 //!    `k`, `oth`, `kty: "oct"`) is rejected fail-closed BEFORE any call to `identity.adminUrl`.
-//! 7. Disjoint vocabularies (`W7`), projected SA token rotation + `401` auto-refresh, and zero
+//! 7. Ownership guards & cross-installation realm isolation: unmanaged pre-existing clients and
+//!    foreign-installation clients sharing a realm are refused on both upsert and delete.
+//! 8. Disjoint vocabularies (`W7`), projected SA token rotation + `401` auto-refresh, and zero
 //!    secret/JWT leakage in structured JSON logs.
-//! 8. Event-driven triggers, periodic resync, and leader-gated cancellation in `serve.rs`.
+//! 9. Bounded retry backoff for waking Streams (`Unavailable` retried, `Invalid` not retried),
+//!    event-driven triggers, periodic resync, leadership loss preemption, and graceful `SIGTERM`
+//!    shutdown in `serve.rs`.
 
 #![allow(
     clippy::unwrap_used,
@@ -36,7 +43,7 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tracing_subscriber::fmt::MakeWriter;
 use workspace_controller::identity::{
     IdentityAdapter, IdentityError, IdentityLeaderWorker, IdentityReconciler,
@@ -53,19 +60,20 @@ use workspace_model::domain::{DnsLabel, Lifecycle, StreamName};
 use workspace_model::error::Redacted;
 
 // ============================================================================
-// Pure-Rust SHA-256 + RSA PKCS#1 v1.5 (RS256) JWT test crypto (zero PEM literals)
+// Pure-Rust SHA-256 + 2048-bit RSA PKCS#1 v1.5 (RS256) JWT test crypto (CRT)
 // ============================================================================
 
 const RSA_PUBLIC_EXPONENT: u32 = 65_537;
 
-/// Synthetic test prime offsets `(k1, k2)` where `p = 2^255 + k1` and `q = 2^255 + k2` are prime
-/// and `gcd(65537, (p-1)(q-1)) == 1`, producing valid 511-bit (64-byte) RSA moduli for RS256.
-const KEY_PAIR_CONTROLLER: (u64, u64) = (95, 141);
-const KEY_PAIR_STREAM_A_V1: (u64, u64) = (275, 333);
-const KEY_PAIR_STREAM_A_V2: (u64, u64) = (443, 491);
-const KEY_PAIR_STREAM_B_V1: (u64, u64) = (539, 611);
+/// Synthetic test prime offsets `(k1, k2)` where `p = 3*2^1022 + k1` and `q = 3*2^1022 + k2`
+/// are 1024-bit primes with `gcd(65537, (p-1)(q-1)) == 1`, producing exact 2048-bit RSA moduli
+/// computed arithmetically at runtime (zero static PEM private keys in repository).
+const KEY_PAIR_CONTROLLER: (u64, u64) = (1037, 1697);
+const KEY_PAIR_STREAM_A_V1: (u64, u64) = (1937, 2087);
+const KEY_PAIR_STREAM_A_V2: (u64, u64) = (2197, 3031);
+const KEY_PAIR_STREAM_B_V1: (u64, u64) = (3727, 5111);
 
-/// Minimal unsigned big integer in little-endian base 2^32 limbs for test-only RS256 math.
+/// Minimal unsigned big integer in little-endian base 2^32 limbs for test-only 2048-bit RS256.
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct BigUint {
     limbs: Vec<u32>,
@@ -94,14 +102,11 @@ impl BigUint {
         }
     }
 
-    fn pow2_plus(exp: usize, offset: u64) -> Self {
-        let limb_idx = exp / 32;
-        let bit_idx = exp % 32;
-        let mut limbs = vec![0_u32; limb_idx + 1];
-        limbs[limb_idx] = 1_u32 << bit_idx;
-        let mut val = Self { limbs };
-        val.trim();
-        val.add(&Self::from_u64(offset))
+    /// Computes `3 * 2^1022 + offset` (exact 1024-bit integer so product of two is 2048 bits).
+    fn prime_1024(offset: u64) -> Self {
+        let two_1022 = Self::one().shl_bits(1022);
+        let three_times = two_1022.add(&two_1022).add(&two_1022);
+        three_times.add(&Self::from_u64(offset))
     }
 
     fn from_be_bytes(bytes: &[u8]) -> Self {
@@ -302,11 +307,10 @@ impl BigUint {
         result
     }
 
-    /// Computes modular inverse `a^-1 mod m` via extended Euclidean algorithm.
     fn mod_inv(&self, modulus: &Self) -> Self {
         let mut r0 = modulus.clone();
         let mut r1 = self.rem(modulus);
-        let mut t0 = (Self::zero(), false); // (magnitude, is_negative)
+        let mut t0 = (Self::zero(), false);
         let mut t1 = (Self::one(), false);
 
         while !r1.is_zero() {
@@ -505,24 +509,36 @@ struct TestRsaKeypair {
     kid: String,
     n: BigUint,
     e: BigUint,
-    d: BigUint,
+    p: BigUint,
+    q: BigUint,
+    dp: BigUint,
+    dq: BigUint,
+    qinv: BigUint,
     modulus_bytes: usize,
 }
 
 impl TestRsaKeypair {
     fn from_prime_offsets(kid: impl Into<String>, (k1, k2): (u64, u64)) -> Self {
-        let p = BigUint::pow2_plus(255, k1);
-        let q = BigUint::pow2_plus(255, k2);
+        let p = BigUint::prime_1024(k1);
+        let q = BigUint::prime_1024(k2);
         let n = p.mul(&q);
-        let phi = p.sub(&BigUint::one()).mul(&q.sub(&BigUint::one()));
         let e = BigUint::from_u64(u64::from(RSA_PUBLIC_EXPONENT));
-        let d = e.mod_inv(&phi);
+        let p1 = p.sub(&BigUint::one());
+        let q1 = q.sub(&BigUint::one());
+        let dp = e.mod_inv(&p1);
+        let dq = e.mod_inv(&q1);
+        let qinv = q.mod_inv(&p);
         let modulus_bytes = n.bit_len().div_ceil(8);
+        assert_eq!(n.bit_len(), 2048);
         Self {
             kid: kid.into(),
             n,
             e,
-            d,
+            p,
+            q,
+            dp,
+            dq,
+            qinv,
             modulus_bytes,
         }
     }
@@ -550,7 +566,17 @@ impl TestRsaKeypair {
 
         let em = emsa_pkcs1_v15_sha256(signing_input.as_bytes(), self.modulus_bytes);
         let m = BigUint::from_be_bytes(&em);
-        let s = m.mod_pow(&self.d, &self.n);
+        // CRT RSA signing: m1 = m^dp mod p, m2 = m^dq mod q, h = qinv * (m1 - m2) mod p, s = m2 + h*q
+        let m1 = m.rem(&self.p).mod_pow(&self.dp, &self.p);
+        let m2 = m.rem(&self.q).mod_pow(&self.dq, &self.q);
+        let m2_mod_p = m2.rem(&self.p);
+        let diff = if m1.cmp_val(&m2_mod_p) != std::cmp::Ordering::Less {
+            m1.sub(&m2_mod_p)
+        } else {
+            m1.add(&self.p).sub(&m2_mod_p)
+        };
+        let h = self.qinv.mul(&diff).rem(&self.p);
+        let s = m2.add(&h.mul(&self.q));
         let sig_b64 = b64url_encode(&s.to_be_bytes_padded(self.modulus_bytes));
         format!("{signing_input}.{sig_b64}")
     }
@@ -574,13 +600,10 @@ fn verify_rs256_against_public_jwk(
     let n = BigUint::from_be_bytes(&n_bytes);
     let e = BigUint::from_be_bytes(&e_bytes);
     let s = BigUint::from_be_bytes(&sig_bytes);
-    if n.is_zero() || s.cmp_val(&n) != std::cmp::Ordering::Less {
+    if n.bit_len() < 2048 || s.cmp_val(&n) != std::cmp::Ordering::Less {
         return false;
     }
     let k_bytes = n.bit_len().div_ceil(8);
-    if k_bytes < SHA256_DIGEST_INFO_PREFIX.len() + 32 + 11 {
-        return false;
-    }
     let recovered = s.mod_pow(&e, &n).to_be_bytes_padded(k_bytes);
     let expected = emsa_pkcs1_v15_sha256(signing_input.as_bytes(), k_bytes);
     recovered == expected
@@ -597,7 +620,7 @@ fn unix_now_secs() -> u64 {
 // Loopback Mock Keycloak >= 26.6 Admin API + RFC 7523 Token Endpoint Server
 // ============================================================================
 
-#[derive(Default)]
+#[derive(Debug, Clone, Default)]
 struct MockKeycloakMetrics {
     token_exchanges: usize,
     workload_assertions_accepted: usize,
@@ -612,18 +635,20 @@ struct MockKeycloakMetrics {
 
 struct MockKeycloakState {
     realm: String,
+    token_endpoint_url: String,
     controller_client_id: String,
     controller_public_jwks: PublicJwks,
     expected_controller_issuer: String,
     /// When `true`, injects the planted fault from Issue #17: issuers/JWKS are trusted globally
     /// across all clients in the realm instead of strictly per-Stream client!
     global_issuer_fault: bool,
+    /// Simulates Keycloak synthesizing a read-only `secret` attribute on confidential client GETs.
+    synthesize_readonly_secret_on_get: bool,
     /// Force next Admin API call to return `401 Unauthorized` once (tests auto-refresh).
     force_next_admin_401: bool,
     valid_admin_tokens: Vec<String>,
     next_token_seq: u64,
     next_client_uuid_seq: u64,
-    /// Map of internal client UUID -> Keycloak client JSON object.
     clients: BTreeMap<String, Map<String, Value>>,
     metrics: MockKeycloakMetrics,
 }
@@ -642,16 +667,24 @@ impl MockKeycloakServer {
         expected_controller_issuer: impl Into<String>,
         global_issuer_fault: bool,
     ) -> Self {
+        let realm = realm.into();
         let controller_jwks_raw =
             serde_json::to_vec(&json!({ "keys": [controller_key.public_jwk_value()] })).unwrap();
         let controller_public_jwks = PublicJwks::parse_and_validate(&controller_jwks_raw).unwrap();
 
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let token_endpoint_url =
+            format!("http://{addr}/realms/{realm}/protocol/openid-connect/token");
+
         let state = Arc::new(Mutex::new(MockKeycloakState {
-            realm: realm.into(),
+            realm,
+            token_endpoint_url,
             controller_client_id: controller_client_id.into(),
             controller_public_jwks,
             expected_controller_issuer: expected_controller_issuer.into(),
             global_issuer_fault,
+            synthesize_readonly_secret_on_get: false,
             force_next_admin_401: false,
             valid_admin_tokens: Vec::new(),
             next_token_seq: 1,
@@ -660,10 +693,7 @@ impl MockKeycloakServer {
             metrics: MockKeycloakMetrics::default(),
         }));
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
         let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
-
         let server_state = Arc::clone(&state);
         tokio::spawn(async move {
             loop {
@@ -694,11 +724,7 @@ impl MockKeycloakServer {
     }
 
     fn token_endpoint(&self) -> String {
-        let realm = self.state.lock().unwrap().realm.clone();
-        format!(
-            "http://{}/realms/{realm}/protocol/openid-connect/token",
-            self.addr
-        )
+        self.state.lock().unwrap().token_endpoint_url.clone()
     }
 
     fn adapter_config(
@@ -707,32 +733,36 @@ impl MockKeycloakServer {
         client_id_template: StreamClientIdTemplate,
     ) -> KeycloakAdapterConfig {
         let ctrl_id = self.state.lock().unwrap().controller_client_id.clone();
-        let mut cfg = KeycloakAdapterConfig::new(self.admin_url(), self.token_endpoint(), ctrl_id);
+        let mut cfg = KeycloakAdapterConfig::new(self.admin_url(), self.token_endpoint(), ctrl_id)
+            .allow_loopback_http_for_tests();
         cfg.sa_token_path = sa_token_path;
         cfg.client_id_template = client_id_template;
-        cfg.allow_loopback_http = true;
-        cfg.request_timeout = Duration::from_secs(5);
+        cfg.request_timeout = Duration::from_secs(4);
         cfg
     }
 
-    fn metrics_snapshot(&self) -> (usize, usize, usize, usize, usize, usize, usize, bool, bool) {
-        let st = self.state.lock().unwrap();
-        let m = &st.metrics;
-        (
-            m.token_exchanges,
-            m.workload_assertions_accepted,
-            m.workload_assertions_rejected,
-            m.admin_lookups,
-            m.admin_creates,
-            m.admin_updates,
-            m.admin_deletes,
-            m.saw_client_secret_param,
-            m.saw_secret_field_in_client_write,
-        )
+    fn metrics(&self) -> MockKeycloakMetrics {
+        self.state.lock().unwrap().metrics.clone()
     }
 
-    /// Simulates a workload pod presenting its virtual SA JWT at Keycloak's token endpoint via
-    /// RFC 7523 for `client_id` (zero `client_secret`). Returns `(http_status, body)`.
+    fn insert_preexisting_client(&self, uuid: &str, client_obj: Map<String, Value>) {
+        self.state
+            .lock()
+            .unwrap()
+            .clients
+            .insert(uuid.to_owned(), client_obj);
+    }
+
+    fn get_client_by_client_id(&self, client_id: &str) -> Option<Map<String, Value>> {
+        self.state
+            .lock()
+            .unwrap()
+            .clients
+            .values()
+            .find(|c| c.get("clientId").and_then(Value::as_str) == Some(client_id))
+            .cloned()
+    }
+
     async fn present_workload_assertion(&self, client_id: &str, jwt: &str) -> (u16, String) {
         let token_path = {
             let realm = self.state.lock().unwrap().realm.clone();
@@ -849,6 +879,7 @@ fn route_mock_keycloak(
     let mut st = state.lock().unwrap();
     let token_path = format!("/realms/{}/protocol/openid-connect/token", st.realm);
     let clients_prefix = format!("/admin/realms/{}/clients", st.realm);
+    let expected_aud = st.token_endpoint_url.clone();
 
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
 
@@ -888,7 +919,7 @@ fn route_mock_keycloak(
         if client_id == &st.controller_client_id {
             let expected_iss = st.expected_controller_issuer.clone();
             let ctrl_jwks = st.controller_public_jwks.clone();
-            if verify_jwt_with_issuer_and_jwks(assertion, &expected_iss, &ctrl_jwks) {
+            if verify_jwt_contract(assertion, &expected_iss, &expected_aud, &ctrl_jwks) {
                 st.metrics.token_exchanges += 1;
                 let seq = st.next_token_seq;
                 st.next_token_seq += 1;
@@ -931,10 +962,10 @@ fn route_mock_keycloak(
             // PLANTED FAULT (Issue #17): accept ANY registered Stream's issuer/JWKS globally
             // instead of isolating to `client_obj`!
             st.clients.values().any(|any_client| {
-                verify_assertion_against_client_representation(assertion, any_client)
+                verify_assertion_against_client_representation(assertion, &expected_aud, any_client)
             })
         } else {
-            verify_assertion_against_client_representation(assertion, &client_obj)
+            verify_assertion_against_client_representation(assertion, &expected_aud, &client_obj)
         };
 
         if verified {
@@ -983,7 +1014,7 @@ fn route_mock_keycloak(
             st.metrics.admin_lookups += 1;
             let qp = parse_form_urlencoded(query);
             let filter_id = qp.get("clientId").map(String::as_str);
-            let exact = qp.get("exact").map(String::as_str) == Some("true");
+            let synth_secret = st.synthesize_readonly_secret_on_get;
             let items: Vec<Value> = st
                 .clients
                 .values()
@@ -991,15 +1022,19 @@ fn route_mock_keycloak(
                     None => true,
                     Some(target_id) => {
                         let cid = c.get("clientId").and_then(Value::as_str).unwrap_or("");
-                        if exact {
-                            cid == target_id
-                        } else {
-                            cid.contains(target_id)
-                        }
+                        cid == target_id
                     }
                 })
                 .cloned()
-                .map(Value::Object)
+                .map(|mut obj| {
+                    if synth_secret {
+                        obj.insert(
+                            "secret".to_owned(),
+                            Value::String("kc-server-synthesized-unused".to_owned()),
+                        );
+                    }
+                    Value::Object(obj)
+                })
                 .collect();
             return ("200 OK", Value::Array(items).to_string());
         }
@@ -1088,6 +1123,7 @@ fn route_mock_keycloak(
 
 fn verify_assertion_against_client_representation(
     assertion: &str,
+    expected_aud: &str,
     client: &Map<String, Value>,
 ) -> bool {
     if client.get("enabled").and_then(Value::as_bool) != Some(true)
@@ -1115,10 +1151,18 @@ fn verify_assertion_against_client_representation(
     let Ok(jwks) = PublicJwks::parse_and_validate(jwks_str.as_bytes()) else {
         return false;
     };
-    verify_jwt_with_issuer_and_jwks(assertion, expected_issuer, &jwks)
+    verify_jwt_contract(assertion, expected_issuer, expected_aud, &jwks)
 }
 
-fn verify_jwt_with_issuer_and_jwks(jwt: &str, expected_issuer: &str, jwks: &PublicJwks) -> bool {
+/// Validates EVERY claim required by `schemas/contracts/identity.schema.json`
+/// `$defs.workloadClientAssertionClaims` (`iss`, `sub`, `aud`, `jti`, `iat`, `nbf`, `exp` with
+/// `exp - iat <= 600`) AND cryptographically verifies the 2048-bit RS256 signature.
+fn verify_jwt_contract(
+    jwt: &str,
+    expected_issuer: &str,
+    expected_aud: &str,
+    jwks: &PublicJwks,
+) -> bool {
     let mut parts = jwt.split('.');
     let (Some(h_b64), Some(p_b64), Some(sig_b64), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
@@ -1147,12 +1191,46 @@ fn verify_jwt_with_issuer_and_jwks(jwt: &str, expected_issuer: &str, jwks: &Publ
     if payload.get("iss").and_then(Value::as_str) != Some(expected_issuer) {
         return false;
     }
+    let Some(sub) = payload.get("sub").and_then(Value::as_str) else {
+        return false;
+    };
+    if sub.is_empty() || sub.len() > 255 {
+        return false;
+    }
+    let Some(jti) = payload.get("jti").and_then(Value::as_str) else {
+        return false;
+    };
+    if jti.len() < 8 || jti.len() > 128 {
+        return false;
+    }
+
+    // `aud` may be a string or non-empty string array matching `expected_aud`.
+    let aud_ok = match payload.get("aud") {
+        Some(Value::String(s)) => s == expected_aud,
+        Some(Value::Array(items)) => items.iter().any(|item| item.as_str() == Some(expected_aud)),
+        _ => false,
+    };
+    if !aud_ok {
+        return false;
+    }
+
     let now = unix_now_secs();
+    let Some(iat) = payload.get("iat").and_then(Value::as_u64) else {
+        return false;
+    };
     let Some(exp) = payload.get("exp").and_then(Value::as_u64) else {
         return false;
     };
-    if exp <= now {
+    if iat > now + 5 || exp <= now || exp <= iat || (exp - iat) > 600 {
         return false;
+    }
+    if let Some(nbf) = payload.get("nbf") {
+        let Some(nbf_u64) = nbf.as_u64() else {
+            return false;
+        };
+        if nbf_u64 > now + 5 {
+            return false;
+        }
     }
 
     let Some(jwk) = jwks.keys().iter().find(|k| k.kid == kid) else {
@@ -1260,7 +1338,10 @@ fn parse_form_urlencoded(raw: &str) -> BTreeMap<String, String> {
 #[derive(Clone, Default)]
 struct MapJwksFetcher {
     responses: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+    /// Optional countdown of transient `503` responses per Stream before serving `responses`.
+    transient_failures: Arc<Mutex<BTreeMap<String, usize>>>,
     fetch_calls: Arc<AtomicUsize>,
+    per_stream_calls: Arc<Mutex<BTreeMap<String, usize>>>,
 }
 
 impl MapJwksFetcher {
@@ -1277,14 +1358,50 @@ impl MapJwksFetcher {
         self.set_raw_jwks(stream, bytes);
     }
 
+    fn set_transient_failures(&self, stream: &str, count: usize) {
+        self.transient_failures
+            .lock()
+            .unwrap()
+            .insert(stream.to_owned(), count);
+    }
+
     fn fetch_count(&self) -> usize {
         self.fetch_calls.load(Ordering::SeqCst)
+    }
+
+    fn stream_fetch_count(&self, stream: &str) -> usize {
+        *self
+            .per_stream_calls
+            .lock()
+            .unwrap()
+            .get(stream)
+            .unwrap_or(&0)
     }
 }
 
 impl VirtualJwksFetcher for MapJwksFetcher {
     async fn fetch_stream_jwks(&self, stream: &StreamName) -> Result<PublicJwks, IdentityError> {
         self.fetch_calls.fetch_add(1, Ordering::SeqCst);
+        *self
+            .per_stream_calls
+            .lock()
+            .unwrap()
+            .entry(stream.as_str().to_owned())
+            .or_insert(0) += 1;
+
+        {
+            let mut fails = self.transient_failures.lock().unwrap();
+            if let Some(remaining) = fails.get_mut(stream.as_str())
+                && *remaining > 0
+            {
+                *remaining -= 1;
+                return Err(IdentityError::VirtualJwksFetchFailed {
+                    stream: stream.as_str().to_owned(),
+                    status_code: Some(503),
+                });
+            }
+        }
+
         let raw = self
             .responses
             .lock()
@@ -1295,7 +1412,6 @@ impl VirtualJwksFetcher for MapJwksFetcher {
                 stream: stream.as_str().to_owned(),
                 status_code: Some(404),
             })?;
-        // Runs the EXACT production strict PublicJwks validator (Invariant 3).
         PublicJwks::parse_and_validate(&raw)
     }
 }
@@ -1379,8 +1495,9 @@ fn make_controller_sa_jwt(key: &TestRsaKeypair, issuer: &str, audience: &str, jt
         "iss": issuer,
         "sub": "system:serviceaccount:workspace-system:workspace-controller",
         "aud": audience,
-        "jti": jti,
+        "jti": format!("ctrl-jti-{jti}"),
         "iat": now,
+        "nbf": now,
         "exp": now + 600,
     }))
 }
@@ -1398,14 +1515,13 @@ fn make_workload_sa_jwt(
         "iss": issuer.as_str(),
         "sub": sub,
         "aud": audience,
-        "jti": format!("jti-{}-{now}", stream.as_str()),
+        "jti": format!("wkld-jti-{}-{now}", stream.as_str()),
         "iat": now,
+        "nbf": now,
         "exp": now + 600,
     }))
 }
 
-/// Shared cross-Stream W16 assertion helper reused by BOTH the normal test AND the planted-fault
-/// test so the planted fault is proven to break the exact same security assertion.
 async fn assert_cross_stream_isolation(
     server: &MockKeycloakServer,
     stream_a_client_id: &str,
@@ -1469,7 +1585,8 @@ async fn rfc7523_auth_own_stream_accepted_and_cross_stream_refused() {
     )
     .await;
 
-    let ctrl_jwt = make_controller_sa_jwt(&ctrl_key, host_issuer, &server.token_endpoint(), "c-1");
+    let ctrl_jwt =
+        make_controller_sa_jwt(&ctrl_key, host_issuer, &server.token_endpoint(), "c-0001");
     let sa_path = write_temp_sa_token("ws6-rfc7523", &ctrl_jwt);
     let adapter = KeycloakIdentityAdapter::new(
         server.adapter_config(sa_path.clone(), StreamClientIdTemplate::default()),
@@ -1512,7 +1629,6 @@ async fn rfc7523_auth_own_stream_accepted_and_cross_stream_refused() {
         .unwrap();
     assert_eq!(out_b.action, ReconcileAction::Created);
 
-    // Build real RS256 virtual SA JWTs for Stream A and Stream B.
     let jwt_a = make_workload_sa_jwt(
         &key_a,
         &stream_a,
@@ -1539,8 +1655,7 @@ async fn rfc7523_auth_own_stream_accepted_and_cross_stream_refused() {
     .await
     .unwrap();
 
-    // Even if a compromised admin inside Stream A mints a JWT forging Stream B's issuer claim
-    // signed with Stream A's key, Stream B's client MUST still refuse it (key mismatch).
+    // Forged issuer signed by Stream A's key against Stream B's client is refused.
     let forged_iss_jwt = make_workload_sa_jwt(
         &key_a,
         &stream_b,
@@ -1548,19 +1663,70 @@ async fn rfc7523_auth_own_stream_accepted_and_cross_stream_refused() {
         &server.token_endpoint(),
         "system:serviceaccount:app:forged",
     );
-    let (forged_status, _) = server
-        .present_workload_assertion("stream-stream-b", &forged_iss_jwt)
-        .await;
-    assert_eq!(forged_status, 401);
+    assert_eq!(
+        server
+            .present_workload_assertion("stream-stream-b", &forged_iss_jwt)
+            .await
+            .0,
+        401
+    );
 
-    // Verify controller authenticated via RFC 7523 with ZERO static secrets.
-    let (tok_exchanges, _, _, _, creates, updates, _, saw_secret_param, saw_secret_field) =
-        server.metrics_snapshot();
-    assert_eq!(tok_exchanges, 1);
-    assert_eq!(creates, 2);
-    assert_eq!(updates, 0);
-    assert!(!saw_secret_param);
-    assert!(!saw_secret_field);
+    // Contract claim checks (M2): wrong `aud`, expired JWT, and lifetime > 600 s are all refused!
+    let wrong_aud_jwt = make_workload_sa_jwt(
+        &key_a,
+        &stream_a,
+        entry_domain,
+        "https://wrong-audience.example.org/token",
+        "system:serviceaccount:app:worker-a",
+    );
+    assert_eq!(
+        server
+            .present_workload_assertion("stream-stream-a", &wrong_aud_jwt)
+            .await
+            .0,
+        401
+    );
+
+    let now = unix_now_secs();
+    let iss_a = StreamSaIssuer::for_stream(&stream_a, entry_domain).unwrap();
+    let overlong_ttl_jwt = key_a.sign_rs256_jwt(&json!({
+        "iss": iss_a.as_str(),
+        "sub": "system:serviceaccount:app:worker-a",
+        "aud": server.token_endpoint(),
+        "jti": "overlong-jti-0001",
+        "iat": now,
+        "exp": now + 900, // exceeds 600 s contract cap
+    }));
+    assert_eq!(
+        server
+            .present_workload_assertion("stream-stream-a", &overlong_ttl_jwt)
+            .await
+            .0,
+        401
+    );
+
+    let expired_jwt = key_a.sign_rs256_jwt(&json!({
+        "iss": iss_a.as_str(),
+        "sub": "system:serviceaccount:app:worker-a",
+        "aud": server.token_endpoint(),
+        "jti": "expired-jti-0001",
+        "iat": now - 700,
+        "exp": now - 100,
+    }));
+    assert_eq!(
+        server
+            .present_workload_assertion("stream-stream-a", &expired_jwt)
+            .await
+            .0,
+        401
+    );
+
+    let m = server.metrics();
+    assert_eq!(m.token_exchanges, 1);
+    assert_eq!(m.admin_creates, 2);
+    assert_eq!(m.admin_updates, 0);
+    assert!(!m.saw_client_secret_param);
+    assert!(!m.saw_secret_field_in_client_write);
 
     let _ = fs::remove_dir_all(sa_path.parent().unwrap());
 }
@@ -1577,7 +1743,6 @@ async fn planted_global_issuer_fault_is_caught_by_cross_stream_isolation_check()
 
     let host_issuer = "https://kubernetes.default.svc.cluster.local";
     let entry_domain = "streams.fault-inst.example.org";
-    // Enable the planted fault: global realm-wide issuer trust instead of per-Stream client binding.
     let server = MockKeycloakServer::start(
         "fault-realm",
         "workspace-controller-fault",
@@ -1587,7 +1752,8 @@ async fn planted_global_issuer_fault_is_caught_by_cross_stream_isolation_check()
     )
     .await;
 
-    let ctrl_jwt = make_controller_sa_jwt(&ctrl_key, host_issuer, &server.token_endpoint(), "pf-1");
+    let ctrl_jwt =
+        make_controller_sa_jwt(&ctrl_key, host_issuer, &server.token_endpoint(), "pf-0001");
     let sa_path = write_temp_sa_token("ws6-planted-fault", &ctrl_jwt);
     let adapter = KeycloakIdentityAdapter::new(
         server.adapter_config(sa_path.clone(), StreamClientIdTemplate::default()),
@@ -1628,7 +1794,6 @@ async fn planted_global_issuer_fault_is_caught_by_cross_stream_isolation_check()
         "system:serviceaccount:ns:sa-b",
     );
 
-    // The exact same cross-Stream isolation check MUST catch the planted global-issuer fault!
     let err = assert_cross_stream_isolation(&server, "stream-alpha", "stream-beta", &jwt_a, &jwt_b)
         .await
         .unwrap_err();
@@ -1657,9 +1822,16 @@ async fn key_rotation_updates_jwks_and_unchanged_resync_is_idempotent_noop() {
         false,
     )
     .await;
+    // Simulate Keycloak synthesizing a read-only `secret` attribute on confidential client GETs
+    // (M1): unchanged resync must STILL be an idempotent no-op with zero PUT writes!
+    server
+        .state
+        .lock()
+        .unwrap()
+        .synthesize_readonly_secret_on_get = true;
 
     let ctrl_jwt =
-        make_controller_sa_jwt(&ctrl_key, host_issuer, &server.token_endpoint(), "rot-1");
+        make_controller_sa_jwt(&ctrl_key, host_issuer, &server.token_endpoint(), "rot-001");
     let sa_path = write_temp_sa_token("ws6-rotate", &ctrl_jwt);
     let adapter = KeycloakIdentityAdapter::new(
         server.adapter_config(sa_path.clone(), StreamClientIdTemplate::default()),
@@ -1715,9 +1887,9 @@ async fn key_rotation_updates_jwks_and_unchanged_resync_is_idempotent_noop() {
         reconciler.reconcile_stream(&target).await.unwrap().action,
         ReconcileAction::Unchanged
     );
-    let (_, _, _, _, creates, updates, _, _, _) = server.metrics_snapshot();
-    assert_eq!(creates, 1);
-    assert_eq!(updates, 0);
+    let m = server.metrics();
+    assert_eq!(m.admin_creates, 1);
+    assert_eq!(m.admin_updates, 0);
 
     // 3. Dual-key overlap rotation ([v2, v1]) -> Updated, both v1 and v2 accepted!
     fetcher.set_keys("gamma", &[&key_v2, &key_v1]);
@@ -1745,7 +1917,7 @@ async fn key_rotation_updates_jwks_and_unchanged_resync_is_idempotent_noop() {
         reconciler.reconcile_stream(&target).await.unwrap().action,
         ReconcileAction::Unchanged
     );
-    assert_eq!(server.metrics_snapshot().5, 1);
+    assert_eq!(server.metrics().admin_updates, 1);
 
     // 5. Retire v1 ([v2] only) -> Updated; v2 accepted, rotated-out v1 rejected!
     fetcher.set_keys("gamma", &[&key_v2]);
@@ -1766,6 +1938,7 @@ async fn key_rotation_updates_jwks_and_unchanged_resync_is_idempotent_noop() {
             .0,
         401
     );
+    assert!(!server.metrics().saw_secret_field_in_client_write);
 
     let _ = fs::remove_dir_all(sa_path.parent().unwrap());
 }
@@ -1791,7 +1964,8 @@ async fn lifecycle_sleeping_preserves_detached_deletes_and_moved_stream_register
     )
     .await;
 
-    let ctrl_jwt = make_controller_sa_jwt(&ctrl_key, host_issuer, &server.token_endpoint(), "lc-1");
+    let ctrl_jwt =
+        make_controller_sa_jwt(&ctrl_key, host_issuer, &server.token_endpoint(), "lc-0001");
     let sa_path = write_temp_sa_token("ws6-lifecycle", &ctrl_jwt);
     let adapter = KeycloakIdentityAdapter::new(
         server.adapter_config(sa_path.clone(), StreamClientIdTemplate::default()),
@@ -1808,6 +1982,7 @@ async fn lifecycle_sleeping_preserves_detached_deletes_and_moved_stream_register
     );
 
     let delta = StreamName::parse("delta").unwrap();
+    let delta_issuer = StreamSaIssuer::for_stream(&delta, entry_domain).unwrap();
     let jwt_delta = make_workload_sa_jwt(
         &key_delta,
         &delta,
@@ -1816,7 +1991,6 @@ async fn lifecycle_sleeping_preserves_detached_deletes_and_moved_stream_register
         "system:serviceaccount:ns:delta-sa",
     );
 
-    // active -> registered
     assert_eq!(
         reconciler
             .reconcile_stream(&StreamIdentityTarget::new(delta.clone(), Lifecycle::Active))
@@ -1828,7 +2002,7 @@ async fn lifecycle_sleeping_preserves_detached_deletes_and_moved_stream_register
     assert!(
         reconciler
             .adapter()
-            .has_stream_client_jwks(&delta)
+            .has_stream_client_jwks(&delta, &delta_issuer)
             .await
             .unwrap()
     );
@@ -1840,7 +2014,6 @@ async fn lifecycle_sleeping_preserves_detached_deletes_and_moved_stream_register
         200
     );
 
-    // draining -> stays registered (unchanged)
     assert_eq!(
         reconciler
             .reconcile_stream(&StreamIdentityTarget::new(
@@ -1855,8 +2028,7 @@ async fn lifecycle_sleeping_preserves_detached_deletes_and_moved_stream_register
 
     // sleeping -> preserves registration intact with ZERO fetcher or admin calls!
     let fetches_before_sleep = fetcher.fetch_count();
-    let (_, _, _, lookups_before, creates_before, updates_before, deletes_before, _, _) =
-        server.metrics_snapshot();
+    let before = server.metrics();
     assert_eq!(
         reconciler
             .reconcile_stream(&StreamIdentityTarget::new(
@@ -1869,17 +2041,15 @@ async fn lifecycle_sleeping_preserves_detached_deletes_and_moved_stream_register
         ReconcileAction::PreservedSleeping
     );
     assert_eq!(fetcher.fetch_count(), fetches_before_sleep);
-    let (_, _, _, lookups_after, creates_after, updates_after, deletes_after, _, _) =
-        server.metrics_snapshot();
-    assert_eq!(lookups_after, lookups_before);
-    assert_eq!(creates_after, creates_before);
-    assert_eq!(updates_after, updates_before);
-    assert_eq!(deletes_after, deletes_before);
-    // Registration is still intact during sleep for fast wake (§4.6).
+    let after = server.metrics();
+    assert_eq!(after.admin_lookups, before.admin_lookups);
+    assert_eq!(after.admin_creates, before.admin_creates);
+    assert_eq!(after.admin_updates, before.admin_updates);
+    assert_eq!(after.admin_deletes, before.admin_deletes);
     assert!(
         reconciler
             .adapter()
-            .has_stream_client_jwks(&delta)
+            .has_stream_client_jwks(&delta, &delta_issuer)
             .await
             .unwrap()
     );
@@ -1899,7 +2069,7 @@ async fn lifecycle_sleeping_preserves_detached_deletes_and_moved_stream_register
     assert!(
         !reconciler
             .adapter()
-            .has_stream_client_jwks(&delta)
+            .has_stream_client_jwks(&delta, &delta_issuer)
             .await
             .unwrap()
     );
@@ -1910,7 +2080,6 @@ async fn lifecycle_sleeping_preserves_detached_deletes_and_moved_stream_register
             .0,
         401
     );
-    // Repeated detached reconcile -> idempotent AlreadyAbsent.
     assert_eq!(
         reconciler
             .reconcile_stream(&StreamIdentityTarget::new(
@@ -1923,8 +2092,9 @@ async fn lifecycle_sleeping_preserves_detached_deletes_and_moved_stream_register
         ReconcileAction::AlreadyAbsent
     );
 
-    // Moved Stream starting in `sleeping` (SPEC.md §§4.6, 10.4): no-op until first wake -> registers immediately!
+    // Moved Stream starting in `sleeping`: no-op until first wake -> registers immediately!
     let moved = StreamName::parse("moved-stream").unwrap();
+    let moved_issuer = StreamSaIssuer::for_stream(&moved, entry_domain).unwrap();
     assert_eq!(
         reconciler
             .reconcile_stream(&StreamIdentityTarget::new(
@@ -1939,7 +2109,7 @@ async fn lifecycle_sleeping_preserves_detached_deletes_and_moved_stream_register
     assert!(
         !reconciler
             .adapter()
-            .has_stream_client_jwks(&moved)
+            .has_stream_client_jwks(&moved, &moved_issuer)
             .await
             .unwrap()
     );
@@ -1977,6 +2147,7 @@ async fn lifecycle_sleeping_preserves_detached_deletes_and_moved_stream_register
 #[tokio::test]
 async fn private_key_material_in_jwks_rejected_fail_closed_before_admin_api_call() {
     let ctrl_key = TestRsaKeypair::from_prime_offsets("host-ctrl-pk", KEY_PAIR_CONTROLLER);
+    let valid_pub = TestRsaKeypair::from_prime_offsets("k1", KEY_PAIR_STREAM_A_V1);
     let host_issuer = "https://kubernetes.default.svc.cluster.local";
     let entry_domain = "streams.guard-inst.example.org";
     let server = MockKeycloakServer::start(
@@ -1988,7 +2159,8 @@ async fn private_key_material_in_jwks_rejected_fail_closed_before_admin_api_call
     )
     .await;
 
-    let ctrl_jwt = make_controller_sa_jwt(&ctrl_key, host_issuer, &server.token_endpoint(), "pk-1");
+    let ctrl_jwt =
+        make_controller_sa_jwt(&ctrl_key, host_issuer, &server.token_endpoint(), "pk-0001");
     let sa_path = write_temp_sa_token("ws6-priv-guard", &ctrl_jwt);
     let adapter = KeycloakIdentityAdapter::new(
         server.adapter_config(sa_path.clone(), StreamClientIdTemplate::default()),
@@ -2004,12 +2176,14 @@ async fn private_key_material_in_jwks_rejected_fail_closed_before_admin_api_call
     let stream = StreamName::parse("epsilon").unwrap();
     let target = StreamIdentityTarget::new(stream.clone(), Lifecycle::Active);
 
-    // Every RFC 7518 private/symmetric JWK field must fail closed BEFORE any call to identity.adminUrl.
     for forbidden_field in ["d", "p", "q", "dp", "dq", "qi", "k", "oth"] {
-        let poisoned_jwks = format!(
-            r#"{{"keys":[{{"use":"sig","kty":"RSA","kid":"k1","alg":"RS256","n":"AQAB","e":"AQAB","{forbidden_field}":"planted-private-key-secret-value-xyz"}}]}}"#
+        let mut jwk_val = valid_pub.public_jwk_value();
+        jwk_val.as_object_mut().unwrap().insert(
+            forbidden_field.to_owned(),
+            Value::String("planted-private-key-secret-value-xyz".to_owned()),
         );
-        fetcher.set_raw_jwks("epsilon", poisoned_jwks.into_bytes());
+        let poisoned = serde_json::to_vec(&json!({ "keys": [jwk_val] })).unwrap();
+        fetcher.set_raw_jwks("epsilon", poisoned);
         let err = reconciler.reconcile_stream(&target).await.unwrap_err();
         assert_eq!(
             err.code(),
@@ -2023,7 +2197,6 @@ async fn private_key_material_in_jwks_rejected_fail_closed_before_admin_api_call
         );
     }
 
-    // Symmetric `kty: "oct"` must also be rejected fail-closed.
     fetcher.set_raw_jwks(
         "epsilon",
         br#"{"keys":[{"use":"sig","kty":"oct","kid":"sym1","alg":"HS256","k":"c2VjcmV0"}]}"#
@@ -2032,19 +2205,168 @@ async fn private_key_material_in_jwks_rejected_fail_closed_before_admin_api_call
     let oct_err = reconciler.reconcile_stream(&target).await.unwrap_err();
     assert_eq!(oct_err.code(), "identity-private-key-rejected");
 
-    // Verify ZERO token exchanges and ZERO admin API requests occurred!
-    let (tok_exchanges, _, _, lookups, creates, updates, deletes, _, _) = server.metrics_snapshot();
-    assert_eq!(tok_exchanges, 0);
-    assert_eq!(lookups, 0);
-    assert_eq!(creates, 0);
-    assert_eq!(updates, 0);
-    assert_eq!(deletes, 0);
+    let m = server.metrics();
+    assert_eq!(m.token_exchanges, 0);
+    assert_eq!(m.admin_lookups, 0);
+    assert_eq!(m.admin_creates, 0);
+    assert_eq!(m.admin_updates, 0);
+    assert_eq!(m.admin_deletes, 0);
 
     let _ = fs::remove_dir_all(sa_path.parent().unwrap());
 }
 
 // ============================================================================
-// Proof 7: Disjoint Vocabularies (W7), SA Token Rotation, Zero Log Leakage
+// Proof 7: Ownership Guards (H1) & Cross-Installation Realm Isolation (H2)
+// ============================================================================
+
+#[tokio::test]
+async fn ownership_guards_refuse_unmanaged_clients_and_cross_installation_mutations() {
+    let ctrl_key = TestRsaKeypair::from_prime_offsets("host-ctrl-own", KEY_PAIR_CONTROLLER);
+    let key_a = TestRsaKeypair::from_prime_offsets("own-a-k1", KEY_PAIR_STREAM_A_V1);
+    let key_b = TestRsaKeypair::from_prime_offsets("own-b-k1", KEY_PAIR_STREAM_B_V1);
+    let host_issuer = "https://kubernetes.default.svc.cluster.local";
+
+    let server = MockKeycloakServer::start(
+        "shared-realm",
+        "workspace-controller-shared",
+        &ctrl_key,
+        host_issuer,
+        false,
+    )
+    .await;
+
+    // Pre-seed a manually created operator client (`stream-legacy`) with NO ownership markers.
+    let mut manual_client = Map::new();
+    manual_client.insert("id".to_owned(), Value::String("manual-uuid-1".to_owned()));
+    manual_client.insert(
+        "clientId".to_owned(),
+        Value::String("stream-legacy".to_owned()),
+    );
+    manual_client.insert("enabled".to_owned(), Value::Bool(true));
+    manual_client.insert(
+        "clientAuthenticatorType".to_owned(),
+        Value::String("client-secret".to_owned()),
+    );
+    server.insert_preexisting_client("manual-uuid-1", manual_client);
+
+    let ctrl_jwt =
+        make_controller_sa_jwt(&ctrl_key, host_issuer, &server.token_endpoint(), "own-001");
+    let sa_path = write_temp_sa_token("ws6-ownership", &ctrl_jwt);
+
+    let fetcher = MapJwksFetcher::default();
+    fetcher.set_keys("legacy", &[&key_a]);
+    fetcher.set_keys("moving", &[&key_a]);
+
+    // Installation A reconciler
+    let adapter_a = KeycloakIdentityAdapter::new(
+        server.adapter_config(sa_path.clone(), StreamClientIdTemplate::default()),
+    )
+    .unwrap();
+    let rec_a = IdentityReconciler::new(
+        IdentityReconcilerConfig::new("streams.inst-a.example.org").unwrap(),
+        fetcher.clone(),
+        adapter_a,
+    );
+
+    // H1: Unmanaged pre-existing client `stream-legacy` is REFUSED on both upsert and delete!
+    let legacy = StreamName::parse("legacy").unwrap();
+    let upsert_err = rec_a
+        .reconcile_stream(&StreamIdentityTarget::new(
+            legacy.clone(),
+            Lifecycle::Active,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(upsert_err.code(), "identity-ownership-conflict");
+    let delete_err = rec_a
+        .reconcile_stream(&StreamIdentityTarget::new(
+            legacy.clone(),
+            Lifecycle::Detached,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(delete_err.code(), "identity-ownership-conflict");
+    // Unmanaged client remains completely untouched!
+    assert_eq!(
+        server
+            .get_client_by_client_id("stream-legacy")
+            .unwrap()
+            .get("clientAuthenticatorType")
+            .and_then(Value::as_str),
+        Some("client-secret")
+    );
+
+    // H2: Two installations sharing the same realm cannot overwrite or delete each other's Stream!
+    let moving = StreamName::parse("moving").unwrap();
+    assert_eq!(
+        rec_a
+            .reconcile_stream(&StreamIdentityTarget::new(
+                moving.clone(),
+                Lifecycle::Active
+            ))
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Created
+    );
+
+    let fetcher_b = MapJwksFetcher::default();
+    fetcher_b.set_keys("moving", &[&key_b]);
+    let adapter_b = KeycloakIdentityAdapter::new(
+        server.adapter_config(sa_path.clone(), StreamClientIdTemplate::default()),
+    )
+    .unwrap();
+    let rec_b = IdentityReconciler::new(
+        IdentityReconcilerConfig::new("streams.inst-b.example.org").unwrap(),
+        fetcher_b,
+        adapter_b,
+    );
+
+    // Installation B trying to upsert OR detach `moving` under `inst-b` issuer MUST fail closed!
+    assert_eq!(
+        rec_b
+            .reconcile_stream(&StreamIdentityTarget::new(
+                moving.clone(),
+                Lifecycle::Active
+            ))
+            .await
+            .unwrap_err()
+            .code(),
+        "identity-ownership-conflict"
+    );
+    assert_eq!(
+        rec_b
+            .reconcile_stream(&StreamIdentityTarget::new(
+                moving.clone(),
+                Lifecycle::Detached
+            ))
+            .await
+            .unwrap_err()
+            .code(),
+        "identity-ownership-conflict"
+    );
+
+    // Installation A's workload assertion STILL succeeds untouched!
+    let jwt_a = make_workload_sa_jwt(
+        &key_a,
+        &moving,
+        "streams.inst-a.example.org",
+        &server.token_endpoint(),
+        "system:serviceaccount:ns:sa-a",
+    );
+    assert_eq!(
+        server
+            .present_workload_assertion("stream-moving", &jwt_a)
+            .await
+            .0,
+        200
+    );
+
+    let _ = fs::remove_dir_all(sa_path.parent().unwrap());
+}
+
+// ============================================================================
+// Proof 8: Disjoint Vocabularies (W7), SA Token Rotation, Zero Log Leakage
 // ============================================================================
 
 #[tokio::test]
@@ -2054,7 +2376,6 @@ async fn disjoint_vocabularies_sa_token_rotation_and_zero_secret_leakage_in_logs
     let key_2 = TestRsaKeypair::from_prime_offsets("sl-k1", KEY_PAIR_STREAM_B_V1);
     let host_issuer = "https://kubernetes.default.svc.cluster.local";
 
-    // Vocabulary 1: nordwerk
     let server_nw = MockKeycloakServer::start(
         "nordwerk",
         "nw-workspace-controller",
@@ -2063,7 +2384,6 @@ async fn disjoint_vocabularies_sa_token_rotation_and_zero_secret_leakage_in_logs
         false,
     )
     .await;
-    // Vocabulary 2: suedlicht
     let server_sl = MockKeycloakServer::start(
         "suedlicht",
         "sl-workspace-controller",
@@ -2073,12 +2393,24 @@ async fn disjoint_vocabularies_sa_token_rotation_and_zero_secret_leakage_in_logs
     )
     .await;
 
-    let ctrl_jwt_nw =
-        make_controller_sa_jwt(&ctrl_key, host_issuer, &server_nw.token_endpoint(), "nw-1");
-    let ctrl_jwt_sl_v1 =
-        make_controller_sa_jwt(&ctrl_key, host_issuer, &server_sl.token_endpoint(), "sl-1");
-    let ctrl_jwt_sl_v2 =
-        make_controller_sa_jwt(&ctrl_key, host_issuer, &server_sl.token_endpoint(), "sl-2");
+    let ctrl_jwt_nw = make_controller_sa_jwt(
+        &ctrl_key,
+        host_issuer,
+        &server_nw.token_endpoint(),
+        "nw-0001",
+    );
+    let ctrl_jwt_sl_v1 = make_controller_sa_jwt(
+        &ctrl_key,
+        host_issuer,
+        &server_sl.token_endpoint(),
+        "sl-0001",
+    );
+    let ctrl_jwt_sl_v2 = make_controller_sa_jwt(
+        &ctrl_key,
+        host_issuer,
+        &server_sl.token_endpoint(),
+        "sl-0002",
+    );
 
     let sa_nw = write_temp_sa_token("ws6-nw", &ctrl_jwt_nw);
     let sa_sl = write_temp_sa_token("ws6-sl", &ctrl_jwt_sl_v1);
@@ -2109,8 +2441,6 @@ async fn disjoint_vocabularies_sa_token_rotation_and_zero_secret_leakage_in_logs
         adapter_sl,
     );
 
-    // Ensure global JSON subscriber is installed once for the test binary (avoids tracing
-    // callsite-interest cache races across parallel test threads) and record our byte offset.
     let log_buf = global_test_log_buffer();
     let log_start = log_buf.lock().unwrap().len();
 
@@ -2126,8 +2456,7 @@ async fn disjoint_vocabularies_sa_token_rotation_and_zero_secret_leakage_in_logs
         .await
         .unwrap();
 
-    // Rotate the projected SA token on disk and force a `401 Unauthorized` on the next Admin API
-    // call: the adapter MUST transparently re-read the rotated token file and re-exchange!
+    // Rotate projected SA token on disk and force `401` on next Admin call -> auto re-exchange!
     fs::write(&sa_sl, format!("{ctrl_jwt_sl_v2}\n")).unwrap();
     server_sl.state.lock().unwrap().force_next_admin_401 = true;
     assert_eq!(
@@ -2138,13 +2467,8 @@ async fn disjoint_vocabularies_sa_token_rotation_and_zero_secret_leakage_in_logs
             .action,
         ReconcileAction::Unchanged
     );
-    assert_eq!(
-        server_sl.metrics_snapshot().0,
-        2,
-        "must have re-exchanged after 401"
-    );
+    assert_eq!(server_sl.metrics().token_exchanges, 2);
 
-    // Verify workload assertions work under both disjoint client-id schemes and domains.
     let jwt_nw = make_workload_sa_jwt(
         &key_1,
         &s_nw,
@@ -2174,7 +2498,6 @@ async fn disjoint_vocabularies_sa_token_rotation_and_zero_secret_leakage_in_logs
         200
     );
 
-    // Inspect captured structured JSON logs: valid JSON, required fields present, ZERO token leaks!
     let log_text = {
         let guard = log_buf.lock().unwrap();
         String::from_utf8(guard[log_start..].to_vec()).unwrap()
@@ -2206,13 +2529,11 @@ async fn disjoint_vocabularies_sa_token_rotation_and_zero_secret_leakage_in_logs
     }
     assert!(saw_reconciled_nw && saw_reconciled_sl);
 
-    // Assert ZERO projected SA JWTs and ZERO exchanged admin bearer tokens leaked into logs!
     assert!(!log_text.contains(&ctrl_jwt_nw));
     assert!(!log_text.contains(&ctrl_jwt_sl_v1));
     assert!(!log_text.contains(&ctrl_jwt_sl_v2));
     assert!(!log_text.contains("mock-keycloak-admin-bearer-token-secret-"));
 
-    // Assert Debug output of adapter never leaks tokens either.
     let debug_str = format!("{:?}", rec_sl.adapter());
     assert!(!debug_str.contains(&ctrl_jwt_sl_v2));
     assert!(!debug_str.contains("mock-keycloak-admin-bearer-token-secret-"));
@@ -2222,8 +2543,92 @@ async fn disjoint_vocabularies_sa_token_rotation_and_zero_secret_leakage_in_logs
 }
 
 // ============================================================================
-// Proof 8: Event-Driven Triggers, Periodic Resync & Leader-Gated serve.rs
+// Proof 9: Bounded Retry Backoff (H4), Leader-Gated serve.rs & Leadership Loss (M3)
 // ============================================================================
+
+#[tokio::test]
+async fn bounded_retry_backoff_recovers_waking_stream_and_does_not_retry_invalid_jwks() {
+    let ctrl_key = TestRsaKeypair::from_prime_offsets("host-ctrl-retry", KEY_PAIR_CONTROLLER);
+    let key_wake = TestRsaKeypair::from_prime_offsets("wake-k1", KEY_PAIR_STREAM_A_V1);
+    let host_issuer = "https://kubernetes.default.svc.cluster.local";
+    let entry_domain = "streams.retry-inst.example.org";
+
+    let server = MockKeycloakServer::start(
+        "retry-realm",
+        "workspace-controller-retry",
+        &ctrl_key,
+        host_issuer,
+        false,
+    )
+    .await;
+    let ctrl_jwt =
+        make_controller_sa_jwt(&ctrl_key, host_issuer, &server.token_endpoint(), "retry-01");
+    let sa_path = write_temp_sa_token("ws6-retry", &ctrl_jwt);
+    let adapter = KeycloakIdentityAdapter::new(
+        server.adapter_config(sa_path.clone(), StreamClientIdTemplate::default()),
+    )
+    .unwrap();
+
+    let fetcher = MapJwksFetcher::default();
+    // `waking` fails twice with transient HTTP 503 before becoming ready!
+    fetcher.set_keys("waking", &[&key_wake]);
+    fetcher.set_transient_failures("waking", 2);
+    // `poisoned` returns private key material (`ErrorClass::Invalid`) — must NOT be retried!
+    let mut bad_jwk = key_wake.public_jwk_value();
+    bad_jwk
+        .as_object_mut()
+        .unwrap()
+        .insert("d".to_owned(), Value::String("private-secret".to_owned()));
+    fetcher.set_raw_jwks(
+        "poisoned",
+        serde_json::to_vec(&json!({ "keys": [bad_jwk] })).unwrap(),
+    );
+
+    let source = StaticStreamSource::default();
+    source.set(vec![
+        StreamIdentityTarget::new(StreamName::parse("waking").unwrap(), Lifecycle::Active),
+        StreamIdentityTarget::new(StreamName::parse("poisoned").unwrap(), Lifecycle::Active),
+    ]);
+
+    // Periodic resync is 1 hour, while bounded retry backoff is 25ms..=100ms!
+    let rec_cfg = IdentityReconcilerConfig::new(entry_domain)
+        .unwrap()
+        .with_resync_interval(Duration::from_secs(3_600))
+        .unwrap()
+        .with_retry_backoff(Duration::from_millis(25), Duration::from_millis(100))
+        .unwrap();
+    let reconciler = Arc::new(IdentityReconciler::new(rec_cfg, fetcher.clone(), adapter));
+
+    let (_tx, mut rx) = mpsc::channel(4);
+    let (cancel_tx, mut cancel_rx) = watch::channel(false);
+    let rec_clone = Arc::clone(&reconciler);
+    let loop_task = tokio::spawn(async move {
+        rec_clone.run_loop(&source, &mut rx, &mut cancel_rx).await;
+    });
+
+    // `waking` recovers automatically in < 2 s (far sooner than the 1-hour periodic resync!).
+    let recovered = wait_until(Duration::from_secs(3), || {
+        server.metrics().admin_creates >= 1
+    })
+    .await;
+    assert!(
+        recovered,
+        "waking Stream should recover via bounded retry backoff after transient 503s"
+    );
+    assert_eq!(fetcher.stream_fetch_count("waking"), 3);
+
+    // Wait an extra 150ms and confirm `poisoned` (`Invalid`) was NEVER retried beyond initial pass.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        fetcher.stream_fetch_count("poisoned"),
+        1,
+        "non-retryable PrivateKeyMaterialRejected must not spin-retry"
+    );
+
+    let _ = cancel_tx.send(true);
+    loop_task.await.unwrap();
+    let _ = fs::remove_dir_all(sa_path.parent().unwrap());
+}
 
 #[derive(Clone, Default)]
 struct TestMemoryLeaseStore {
@@ -2307,7 +2712,7 @@ impl LeaseStore for TestMemoryLeaseStore {
 }
 
 #[tokio::test]
-async fn leader_gated_serve_starts_identity_loop_on_acquisition_and_stops_cleanly_on_shutdown() {
+async fn leader_gated_serve_starts_rotates_stops_on_leader_loss_and_shuts_down_cleanly() {
     let ctrl_key = TestRsaKeypair::from_prime_offsets("host-ctrl-srv", KEY_PAIR_CONTROLLER);
     let key_zeta = TestRsaKeypair::from_prime_offsets("zeta-k1", KEY_PAIR_STREAM_A_V1);
     let key_zeta_v2 = TestRsaKeypair::from_prime_offsets("zeta-k2", KEY_PAIR_STREAM_A_V2);
@@ -2323,7 +2728,7 @@ async fn leader_gated_serve_starts_identity_loop_on_acquisition_and_stops_cleanl
     )
     .await;
     let ctrl_jwt =
-        make_controller_sa_jwt(&ctrl_key, host_issuer, &server.token_endpoint(), "srv-1");
+        make_controller_sa_jwt(&ctrl_key, host_issuer, &server.token_endpoint(), "srv-0001");
     let sa_path = write_temp_sa_token("ws6-serve", &ctrl_jwt);
     let adapter = KeycloakIdentityAdapter::new(
         server.adapter_config(sa_path.clone(), StreamClientIdTemplate::default()),
@@ -2342,14 +2747,13 @@ async fn leader_gated_serve_starts_identity_loop_on_acquisition_and_stops_cleanl
 
     let rec_cfg = IdentityReconcilerConfig::new(entry_domain)
         .unwrap()
-        .with_resync_interval(Duration::from_millis(200))
+        .with_resync_interval(Duration::from_millis(150))
         .unwrap();
     let reconciler = Arc::new(IdentityReconciler::new(rec_cfg, fetcher.clone(), adapter));
     let (trigger_tx, trigger_rx) = mpsc::channel(16);
     let worker =
         IdentityLeaderWorker::new(Arc::clone(&reconciler), Arc::clone(&source), trigger_rx);
 
-    // Lease starts held by another replica -> standby must NOT reconcile!
     let lease_store = TestMemoryLeaseStore::held_by("other-replica");
     let cfg = ControllerConfig {
         namespace: DnsLabel::parse("ws6-ctrl", "namespace").unwrap(),
@@ -2385,13 +2789,15 @@ async fn leader_gated_serve_starts_identity_loop_on_acquisition_and_stops_cleanl
 
     let _probe_addr = addr_rx.await.unwrap();
     tokio::time::sleep(Duration::from_millis(120)).await;
-    // While standby, zero identity reconciliations occurred.
     assert_eq!(fetcher.fetch_count(), 0);
-    assert_eq!(server.metrics_snapshot().4, 0);
+    assert_eq!(server.metrics().admin_creates, 0);
 
-    // Release other replica's Lease -> this replica acquires leadership and reconciles immediately!
+    // Acquire leadership -> registers immediately!
     lease_store.set_holder(None);
-    let registered = wait_until(Duration::from_secs(4), || server.metrics_snapshot().4 >= 1).await;
+    let registered = wait_until(Duration::from_secs(4), || {
+        server.metrics().admin_creates >= 1
+    })
+    .await;
     assert!(
         registered,
         "leader should register zeta after acquiring Lease"
@@ -2405,16 +2811,34 @@ async fn leader_gated_serve_starts_identity_loop_on_acquisition_and_stops_cleanl
         ))
         .await
         .unwrap();
-    let rotated = wait_until(Duration::from_secs(3), || server.metrics_snapshot().5 >= 1).await;
-    assert!(rotated, "event trigger should immediately rotate zeta JWKS");
-
-    // Periodic resync ticks cleanly too without spawning errors or extra writes.
-    let fetches_before_periodic = fetcher.fetch_count();
-    let ticked = wait_until(Duration::from_secs(2), || {
-        fetcher.fetch_count() > fetches_before_periodic
+    let rotated = wait_until(Duration::from_secs(3), || {
+        server.metrics().admin_updates >= 1
     })
     .await;
-    assert!(ticked, "periodic resync should run on configured interval");
+    assert!(rotated, "event trigger should immediately rotate zeta JWKS");
+
+    // Preempt Lease to another holder (leadership loss, M3) -> worker MUST stop immediately!
+    lease_store.set_holder(Some("preempting-peer"));
+    // Wait for next renewal tick (1 s) to observe leadership loss and cancel the worker.
+    tokio::time::sleep(Duration::from_millis(1_300)).await;
+    let fetches_after_loss = fetcher.fetch_count();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        fetcher.fetch_count(),
+        fetches_after_loss,
+        "identity reconciler must stop completely after leadership loss"
+    );
+
+    // Re-acquire leadership -> resumes cleanly on the same trigger channel!
+    lease_store.set_holder(None);
+    let resumed = wait_until(Duration::from_secs(3), || {
+        fetcher.fetch_count() > fetches_after_loss
+    })
+    .await;
+    assert!(
+        resumed,
+        "identity reconciler should resume upon re-acquiring leadership"
+    );
 
     // Graceful shutdown stops worker BEFORE releasing Lease.
     let _ = shutdown_tx.send(());
@@ -2444,7 +2868,7 @@ async fn wait_until<F: Fn() -> bool>(timeout: Duration, pred: F) -> bool {
 }
 
 // ============================================================================
-// Opt-In Live vCluster `/openid/v1/jwks` Sandbox Verifier (run on agent3)
+// Opt-In Live vCluster `/openid/v1/jwks` Sandbox Verifier (U4)
 // ============================================================================
 
 #[tokio::test]
@@ -2455,9 +2879,7 @@ async fn live_vcluster_jwks_sandbox_verifier() {
     let kubeconfig_yaml = fs::read_to_string(&kubeconfig_path).unwrap();
     let stream = StreamName::parse("sandbox-live").unwrap();
 
-    // Uses the EXACT production kubeconfig TLS verifier + streaming 1 MiB `/openid/v1/jwks`
-    // fetcher + strict PublicJwks private-key guard!
-    let policy = VirtualClusterTlsPolicy::verified_tls_any_host(Duration::from_secs(15));
+    let policy = VirtualClusterTlsPolicy::verified_tls_any_host_for_tests(Duration::from_secs(15));
     let jwks = fetch_jwks_from_kubeconfig_yaml(&stream, &kubeconfig_yaml, &policy)
         .await
         .expect(
@@ -2469,13 +2891,11 @@ async fn live_vcluster_jwks_sandbox_verifier() {
         "live vCluster must publish at least one public signing key"
     );
     let canonical = jwks.to_canonical_json().unwrap();
-    // Double-check round-trip and zero private fields.
     assert_eq!(
         PublicJwks::parse_and_validate(canonical.as_bytes()).unwrap(),
         jwks
     );
 
-    // Register the real live vCluster JWKS in the loopback mock Keycloak via RFC 7523!
     let ctrl_key = TestRsaKeypair::from_prime_offsets("live-ctrl-1", KEY_PAIR_CONTROLLER);
     let host_issuer = "https://kubernetes.default.svc.cluster.local";
     let server = MockKeycloakServer::start(
@@ -2486,7 +2906,8 @@ async fn live_vcluster_jwks_sandbox_verifier() {
         false,
     )
     .await;
-    let ctrl_jwt = make_controller_sa_jwt(&ctrl_key, host_issuer, &server.token_endpoint(), "lv-1");
+    let ctrl_jwt =
+        make_controller_sa_jwt(&ctrl_key, host_issuer, &server.token_endpoint(), "lv-00001");
     let sa_path = write_temp_sa_token("ws6-live-vc", &ctrl_jwt);
     let adapter = KeycloakIdentityAdapter::new(
         server.adapter_config(sa_path.clone(), StreamClientIdTemplate::default()),
@@ -2500,7 +2921,6 @@ async fn live_vcluster_jwks_sandbox_verifier() {
             .unwrap(),
         UpsertOutcome::Created
     );
-    // Second upsert with same live JWKS is an idempotent no-op!
     assert_eq!(
         adapter
             .upsert_stream_client_jwks(&stream, &issuer, &jwks)

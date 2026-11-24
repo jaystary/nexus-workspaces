@@ -7,14 +7,16 @@
 //!   `vc-<name>-access`, validates strict public JWKS (Invariant 3), and upserts per-Stream static
 //!   JWKS at the replaceable [`IdentityAdapter`] (`W16`, `W18`).
 //! - `sleeping`: preserves existing registration intact for fast wake (§4.6).
-//! - `detached`: removes the Stream's registration cleanly (`W16`, §4.6).
+//! - `detached`: removes the Stream's registration cleanly (`W16`, §4.6), matching both Stream
+//!   and installation issuer so installations sharing a realm never delete each other's clients.
 //!
-//! Runs event-driven on wake / `vc-<name>-access` changes plus a 1-hour periodic resync (§7.1),
-//! emitting structured JSON logs and direct OpenTelemetry spans under `task_id = "betrieb"` with
-//! zero JWT or secret leakage.
+//! Runs event-driven on wake / `vc-<name>-access` changes, retries `ErrorClass::Unavailable`
+//! failures per Stream with bounded exponential backoff (so newly waking Streams converge in
+//! seconds rather than waiting an hour), plus a 1-hour periodic resync (§7.1).
 
 use core::fmt;
 use core::future::Future;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,15 +32,26 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
 use workspace_model::LOCAL_OPERATIONAL_TASK_LABEL;
 use workspace_model::domain::{Lifecycle, StreamName};
+use workspace_model::error::ErrorClass;
 
 use crate::identity::adapter::{DeleteOutcome, IdentityAdapter, UpsertOutcome};
-use crate::identity::jwks::VirtualJwksFetcher;
+use crate::identity::jwks::{KubeVirtualJwksFetcher, VirtualJwksFetcher};
+use crate::identity::keycloak::{KeycloakAdapterConfig, KeycloakIdentityAdapter};
 use crate::identity::{IdentityError, StreamSaIssuer, validate_entry_domain};
 use crate::logging::{active_span_id, active_trace_id};
 use crate::serve::LeaderWorker;
 
-/// Default periodic resync interval for awake Stream `/openid/v1/jwks` (`SPEC.md` §7.1: 1 hour).
+/// Default periodic resync interval for awake Stream `/openid/v1/jwks` (`SPEC.md` §7.1: 1 hour,
+/// *(Vorschlag)*).
 pub const DEFAULT_JWKS_RESYNC_INTERVAL: Duration = Duration::from_secs(3_600);
+
+/// Initial per-Stream retry backoff after an `ErrorClass::Unavailable` failure (e.g., a waking
+/// Stream whose virtual API server is still starting, *(Vorschlag)*).
+pub const DEFAULT_INITIAL_RETRY_BACKOFF: Duration = Duration::from_secs(2);
+
+/// Maximum per-Stream retry backoff for consecutive `ErrorClass::Unavailable` failures
+/// (*(Vorschlag)*).
+pub const DEFAULT_MAX_RETRY_BACKOFF: Duration = Duration::from_secs(60);
 
 /// Configuration for [`IdentityReconciler`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,16 +60,23 @@ pub struct IdentityReconcilerConfig {
     pub entry_domain: String,
     /// Periodic full-resync interval (`SPEC.md` §7.1 default: 1 hour).
     pub resync_interval: Duration,
+    /// Initial exponential retry delay for retryable (`ErrorClass::Unavailable`) failures.
+    pub initial_retry_backoff: Duration,
+    /// Maximum exponential retry delay for retryable (`ErrorClass::Unavailable`) failures.
+    pub max_retry_backoff: Duration,
 }
 
 impl IdentityReconcilerConfig {
-    /// Creates and validates an [`IdentityReconcilerConfig`] with the default 1-hour resync period.
+    /// Creates and validates an [`IdentityReconcilerConfig`] with the default 1-hour resync period
+    /// and 2 s..=60 s bounded retry backoff.
     pub fn new(entry_domain: impl Into<String>) -> Result<Self, IdentityError> {
         let entry_domain = entry_domain.into();
         validate_entry_domain(&entry_domain)?;
         Ok(Self {
             entry_domain,
             resync_interval: DEFAULT_JWKS_RESYNC_INTERVAL,
+            initial_retry_backoff: DEFAULT_INITIAL_RETRY_BACKOFF,
+            max_retry_backoff: DEFAULT_MAX_RETRY_BACKOFF,
         })
     }
 
@@ -69,6 +89,23 @@ impl IdentityReconcilerConfig {
             });
         }
         self.resync_interval = interval;
+        Ok(self)
+    }
+
+    /// Overrides the bounded exponential retry backoff for `ErrorClass::Unavailable` errors.
+    pub fn with_retry_backoff(
+        mut self,
+        initial: Duration,
+        max: Duration,
+    ) -> Result<Self, IdentityError> {
+        if initial.is_zero() || max < initial {
+            return Err(IdentityError::InvalidConfig {
+                field: "retryBackoff",
+                reason: "initial backoff must be > 0 and max backoff must be >= initial",
+            });
+        }
+        self.initial_retry_backoff = initial;
+        self.max_retry_backoff = max;
         Ok(self)
     }
 }
@@ -121,7 +158,7 @@ pub struct KubeStreamNamespaceSource {
 
 impl KubeStreamNamespaceSource {
     /// Creates a namespace inventory reader using `<label_prefix>/stream` and
-    /// `<label_prefix>/lifecycle`.
+    /// `<label_prefix>/lifecycle` (`SPEC.md` §4.4 item 1).
     pub fn new(host_client: kube::Client, label_prefix: &str) -> Result<Self, IdentityError> {
         validate_entry_domain(label_prefix).map_err(|_| IdentityError::InvalidConfig {
             field: "labelPrefix",
@@ -286,6 +323,13 @@ pub enum IdentityTrigger {
     FullResync,
 }
 
+#[derive(Debug, Clone)]
+struct PendingRetry {
+    target: StreamIdentityTarget,
+    next_at: Instant,
+    backoff: Duration,
+}
+
 /// Reconciler coordinating virtual cluster `/openid/v1/jwks` fetches and per-Stream static JWKS
 /// registrations at the Zentrale identity service (`SPEC.md` §§4.6, 5.7, 7.1).
 pub struct IdentityReconciler<F, A> {
@@ -407,9 +451,9 @@ where
         &self,
         target: &StreamIdentityTarget,
     ) -> Result<ReconcileOutcome, IdentityError> {
+        let issuer = StreamSaIssuer::for_stream(&target.stream, &self.config.entry_domain)?;
         match target.lifecycle {
             Lifecycle::Active | Lifecycle::Draining => {
-                let issuer = StreamSaIssuer::for_stream(&target.stream, &self.config.entry_domain)?;
                 let jwks = self.fetcher.fetch_stream_jwks(&target.stream).await?;
                 let key_count = jwks.keys().len();
                 let upsert = self
@@ -442,7 +486,7 @@ where
             Lifecycle::Detached => {
                 let deletion = self
                     .adapter
-                    .delete_stream_client_jwks(&target.stream)
+                    .delete_stream_client_jwks(&target.stream, &issuer)
                     .await?;
                 let action = match deletion {
                     DeleteOutcome::Deleted => ReconcileAction::Deleted,
@@ -451,7 +495,7 @@ where
                 Ok(ReconcileOutcome {
                     stream: target.stream.clone(),
                     lifecycle: target.lifecycle,
-                    issuer: None,
+                    issuer: Some(issuer),
                     action,
                     key_count: 0,
                 })
@@ -473,11 +517,12 @@ where
                 Err(_) => summary.errors += 1,
             }
         }
+        log_pass_summary(&summary);
         Ok(summary)
     }
 
-    /// Runs the event-driven + periodic resync reconciliation loop until `cancel_rx` signals `true`
-    /// (on `SIGTERM` or leadership loss).
+    /// Runs the event-driven + bounded-backoff retry + periodic resync reconciliation loop until
+    /// `cancel_rx` signals `true` (on `SIGTERM` or leadership loss).
     pub async fn run_loop<S: StreamIdentitySource>(
         &self,
         source: &S,
@@ -494,9 +539,14 @@ where
             resync_interval_secs = self.config.resync_interval.as_secs(),
         );
 
+        let mut pending_retries = BTreeMap::<StreamName, PendingRetry>::new();
+
         // Initial full reconciliation immediately upon leadership acquisition (also covers moved
         // Streams waking for the first time, SPEC.md §§4.6, 10.4).
-        if !self.run_cancellable_full_pass(source, cancel_rx).await {
+        if !self
+            .run_cancellable_full_pass(source, &mut pending_retries, cancel_rx)
+            .await
+        {
             tracing::info!(
                 event = "identity_reconcile_loop_stopped",
                 task_id = LOCAL_OPERATIONAL_TASK_LABEL,
@@ -517,29 +567,28 @@ where
                 break;
             }
 
+            let next_retry = next_retry_deadline(&pending_retries);
+
             tokio::select! {
                 biased;
-                changed = cancel_rx.changed() => {
-                    if changed.is_err() || *cancel_rx.borrow() {
-                        break;
-                    }
+                () = wait_for_cancel(cancel_rx) => {
+                    break;
                 }
                 maybe_trigger = trigger_rx.recv(), if triggers_open => {
                     match maybe_trigger {
                         Some(IdentityTrigger::Stream(target)) => {
-                            let cancelled = tokio::select! {
-                                biased;
-                                changed = cancel_rx.changed() => {
-                                    changed.is_err() || *cancel_rx.borrow()
-                                }
-                                _ = self.reconcile_stream(&target) => false,
-                            };
-                            if cancelled {
+                            if !self
+                                .reconcile_one_cancellable(&target, &mut pending_retries, cancel_rx)
+                                .await
+                            {
                                 break;
                             }
                         }
                         Some(IdentityTrigger::FullResync) => {
-                            if !self.run_cancellable_full_pass(source, cancel_rx).await {
+                            if !self
+                                .run_cancellable_full_pass(source, &mut pending_retries, cancel_rx)
+                                .await
+                            {
                                 break;
                             }
                         }
@@ -548,8 +597,31 @@ where
                         }
                     }
                 }
+                () = sleep_until_optional(next_retry), if next_retry.is_some() => {
+                    let now = Instant::now();
+                    let due: Vec<StreamIdentityTarget> = pending_retries
+                        .values()
+                        .filter(|entry| entry.next_at <= now)
+                        .map(|entry| entry.target.clone())
+                        .collect();
+                    for target in due {
+                        if !self
+                            .reconcile_one_cancellable(&target, &mut pending_retries, cancel_rx)
+                            .await
+                        {
+                            tracing::info!(
+                                event = "identity_reconcile_loop_stopped",
+                                task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                            );
+                            return;
+                        }
+                    }
+                }
                 _ = ticker.tick() => {
-                    if !self.run_cancellable_full_pass(source, cancel_rx).await {
+                    if !self
+                        .run_cancellable_full_pass(source, &mut pending_retries, cancel_rx)
+                        .await
+                    {
                         break;
                     }
                 }
@@ -562,19 +634,69 @@ where
         );
     }
 
+    async fn reconcile_one_cancellable(
+        &self,
+        target: &StreamIdentityTarget,
+        pending_retries: &mut BTreeMap<StreamName, PendingRetry>,
+        cancel_rx: &mut watch::Receiver<bool>,
+    ) -> bool {
+        if *cancel_rx.borrow() {
+            return false;
+        }
+        tokio::select! {
+            biased;
+            () = wait_for_cancel(cancel_rx) => false,
+            res = self.reconcile_stream(target) => {
+                self.update_retry_schedule(target, &res, pending_retries);
+                true
+            }
+        }
+    }
+
+    fn update_retry_schedule(
+        &self,
+        target: &StreamIdentityTarget,
+        result: &Result<ReconcileOutcome, IdentityError>,
+        pending_retries: &mut BTreeMap<StreamName, PendingRetry>,
+    ) {
+        match result {
+            Ok(_) => {
+                pending_retries.remove(&target.stream);
+            }
+            Err(err) if err.class() == ErrorClass::Unavailable => {
+                let next_backoff = match pending_retries.get(&target.stream) {
+                    Some(prev) => prev
+                        .backoff
+                        .saturating_mul(2)
+                        .min(self.config.max_retry_backoff),
+                    None => self.config.initial_retry_backoff,
+                };
+                pending_retries.insert(
+                    target.stream.clone(),
+                    PendingRetry {
+                        target: target.clone(),
+                        next_at: Instant::now() + next_backoff,
+                        backoff: next_backoff,
+                    },
+                );
+            }
+            Err(_) => {
+                // Non-retryable contract/policy failure (e.g., PrivateKeyMaterialRejected or
+                // OwnershipConflict): do not spin-retry until the next explicit change or hourly pass.
+                pending_retries.remove(&target.stream);
+            }
+        }
+    }
+
     async fn run_cancellable_full_pass<S: StreamIdentitySource>(
         &self,
         source: &S,
+        pending_retries: &mut BTreeMap<StreamName, PendingRetry>,
         cancel_rx: &mut watch::Receiver<bool>,
     ) -> bool {
         let targets = tokio::select! {
             biased;
-            changed = cancel_rx.changed() => {
-                if changed.is_err() || *cancel_rx.borrow() {
-                    return false;
-                }
-                return true;
-            }
+            () = wait_for_cancel(cancel_rx) => return false,
             res = source.list_streams() => match res {
                 Ok(list) => list,
                 Err(err) => {
@@ -590,23 +712,70 @@ where
             }
         };
 
+        let mut summary = ReconcilePassSummary::default();
         for target in &targets {
             if *cancel_rx.borrow() {
                 return false;
             }
-            let cancelled = tokio::select! {
+            let outcome_opt = tokio::select! {
                 biased;
-                changed = cancel_rx.changed() => {
-                    changed.is_err() || *cancel_rx.borrow()
+                () = wait_for_cancel(cancel_rx) => None,
+                res = self.reconcile_stream(target) => {
+                    self.update_retry_schedule(target, &res, pending_retries);
+                    Some(res)
                 }
-                _ = self.reconcile_stream(target) => false,
             };
-            if cancelled {
+            let Some(res) = outcome_opt else {
                 return false;
+            };
+            match res {
+                Ok(outcome) => summary.record_outcome(outcome.action),
+                Err(_) => summary.errors += 1,
             }
         }
+        log_pass_summary(&summary);
         true
     }
+}
+
+/// Resolves ONLY when `cancel_rx` holds `true` or its sender has been dropped, never returning
+/// early on a spurious `false` notification.
+async fn wait_for_cancel(cancel_rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *cancel_rx.borrow() {
+            return;
+        }
+        if cancel_rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+fn next_retry_deadline(pending: &BTreeMap<StreamName, PendingRetry>) -> Option<Instant> {
+    pending.values().map(|entry| entry.next_at).min()
+}
+
+async fn sleep_until_optional(deadline: Option<Instant>) {
+    if let Some(at) = deadline {
+        tokio::time::sleep_until(at).await;
+    } else {
+        core::future::pending::<()>().await;
+    }
+}
+
+fn log_pass_summary(summary: &ReconcilePassSummary) {
+    tracing::info!(
+        event = "identity_jwks_resync_pass_completed",
+        task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+        reconciled = summary.reconciled,
+        created = summary.created,
+        updated = summary.updated,
+        unchanged = summary.unchanged,
+        preserved_sleeping = summary.preserved_sleeping,
+        deleted = summary.deleted,
+        already_absent = summary.already_absent,
+        errors = summary.errors,
+    );
 }
 
 /// [`LeaderWorker`] adapter wiring [`IdentityReconciler::run_loop`] into `serve.rs` leader
@@ -657,4 +826,33 @@ where
                 .await;
         })
     }
+}
+
+/// Concrete in-cluster [`IdentityLeaderWorker`] type wired to Kubernetes namespaces,
+/// `vc-<name>-access` virtual `/openid/v1/jwks`, and [`KeycloakIdentityAdapter`].
+pub type InClusterIdentityWorker = IdentityLeaderWorker<
+    KubeStreamNamespaceSource,
+    KubeVirtualJwksFetcher,
+    KeycloakIdentityAdapter,
+>;
+
+/// Production assembly helper returning a ready-to-run [`InClusterIdentityWorker`] and its trigger
+/// sender over the in-cluster host `kube::Client` and validated Keycloak/reconciler configs.
+pub fn build_in_cluster_identity_worker(
+    host_client: kube::Client,
+    label_prefix: &str,
+    reconciler_config: IdentityReconcilerConfig,
+    keycloak_config: KeycloakAdapterConfig,
+    trigger_buffer: usize,
+) -> Result<(InClusterIdentityWorker, mpsc::Sender<IdentityTrigger>), IdentityError> {
+    let source = Arc::new(KubeStreamNamespaceSource::new(
+        host_client.clone(),
+        label_prefix,
+    )?);
+    let fetcher = KubeVirtualJwksFetcher::new(host_client);
+    let adapter = KeycloakIdentityAdapter::new(keycloak_config)?;
+    let reconciler = Arc::new(IdentityReconciler::new(reconciler_config, fetcher, adapter));
+    let (tx, rx) = mpsc::channel(trigger_buffer.max(1));
+    let worker = IdentityLeaderWorker::new(reconciler, source, rx);
+    Ok((worker, tx))
 }

@@ -22,17 +22,20 @@ use workspace_model::error::ErrorClass;
 pub use adapter::{DeleteOutcome, IdentityAdapter, StreamClientIdTemplate, UpsertOutcome};
 pub use jwks::{
     FORBIDDEN_PRIVATE_JWK_FIELDS, JwkKeyMaterial, KubeVirtualJwksFetcher, MAX_JWKS_BODY_BYTES,
-    MAX_JWKS_KEYS, OPENID_JWKS_PATH, PublicJwk, PublicJwks, VirtualClusterTlsPolicy,
-    VirtualJwksFetcher, X509PublicMetadata, fetch_jwks_from_kubeconfig_yaml,
+    MAX_JWKS_KEYS, MAX_RSA_MODULUS_BITS, MIN_RSA_MODULUS_BITS, OPENID_JWKS_PATH, PublicJwk,
+    PublicJwks, VirtualClusterTlsPolicy, VirtualJwksFetcher, X509PublicMetadata,
+    fetch_jwks_from_kubeconfig_yaml,
 };
 pub use keycloak::{
     DEFAULT_SA_TOKEN_PATH, KeycloakAdapterConfig, KeycloakIdentityAdapter,
     RFC7523_JWT_BEARER_ASSERTION_TYPE,
 };
 pub use reconciler::{
-    DEFAULT_JWKS_RESYNC_INTERVAL, IdentityLeaderWorker, IdentityReconciler,
-    IdentityReconcilerConfig, IdentityTrigger, KubeStreamNamespaceSource, ReconcileAction,
-    ReconcileOutcome, ReconcilePassSummary, StreamIdentitySource, StreamIdentityTarget,
+    DEFAULT_INITIAL_RETRY_BACKOFF, DEFAULT_JWKS_RESYNC_INTERVAL, DEFAULT_MAX_RETRY_BACKOFF,
+    IdentityLeaderWorker, IdentityReconciler, IdentityReconcilerConfig, IdentityTrigger,
+    InClusterIdentityWorker, KubeStreamNamespaceSource, ReconcileAction, ReconcileOutcome,
+    ReconcilePassSummary, StreamIdentitySource, StreamIdentityTarget,
+    build_in_cluster_identity_worker,
 };
 
 /// Maximum `entry.domain` length so `https://sa.<35-char-stream>.<domain>` stays within 261 bytes

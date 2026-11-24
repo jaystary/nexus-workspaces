@@ -26,8 +26,10 @@ use crate::telemetry::TelemetryGuard;
 /// Backoff interval after a non-retryable RBAC/configuration rejection (`401`/`403`/`422`).
 const REJECTED_BACKOFF: Duration = Duration::from_secs(10);
 
-/// Bounded wait for a leader-scoped background loop to stop on leadership loss.
-const WORKER_STEPDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Bounded wait for a leader-scoped background loop to stop on leadership loss (*(Vorschlag)*;
+/// strictly exceeds the 4 s default per-request timeout in `identity::jwks` / `identity::keycloak`
+/// so in-flight requests drain before Lease handoff).
+const WORKER_STEPDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Spawns leader-scoped background reconciliation work that stops cleanly when `cancel_rx`
 /// transitions to `true` (on leadership loss or `SIGTERM`).
@@ -152,6 +154,9 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
     };
 
     let store = KubeLeaseStore::new(client, config.namespace.as_str());
+    // shortcut: `run_serve_in_cluster` wires leader-gated workers (WS5 delivery, WS6 identity via
+    // `identity::build_in_cluster_identity_worker`, WS7 lifecycle, WS8 kernel) once the unified
+    // installation runtime config fields land in `workspace-model::config::ControllerConfig`.
     run_serve_with_store(config, store, shutdown_fut, None).await
 }
 

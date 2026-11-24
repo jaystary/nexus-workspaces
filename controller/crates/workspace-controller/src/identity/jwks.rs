@@ -3,9 +3,12 @@
 //! Feature: WS6
 //!
 //! Reads ONLY each Stream's exported `vc-<name>-access` kubeconfig Secret (never any private
-//! signing-key Secret), connects to the virtual API server over verified TLS, enforces a hard
-//! streaming body cap of 1 MiB, and refuses any JWK carrying private or symmetric key fields
-//! (`d`, `p`, `q`, `dp`, `dq`, `qi`, `k`, `oth`, `kty: "oct"`) before anything leaves the fetcher.
+//! signing-key Secret), enforces a strict inline-credential kubeconfig allow-list (refusing
+//! `exec`, `auth-provider`, local file paths, proxies, SNI overrides, and `insecure-skip-tls-verify`),
+//! connects to the virtual API server over verified TLS, enforces a hard streaming body cap of
+//! 1 MiB, and refuses any JWK carrying private or symmetric key fields (`d`, `p`, `q`, `dp`, `dq`,
+//! `qi`, `k`, `oth`, `kty: "oct"`) or weak RSA moduli (< 2048 bits) before anything leaves the
+//! fetcher.
 
 use core::fmt;
 use core::future::Future;
@@ -25,20 +28,27 @@ use crate::identity::IdentityError;
 /// Standard Kubernetes OIDC discovery public key set path (`SPEC.md` §5.7, `U4`).
 pub const OPENID_JWKS_PATH: &str = "/openid/v1/jwks";
 
-/// Hard upper bound on `/openid/v1/jwks` HTTP response body size (`1 MiB`).
+/// Hard upper bound on `/openid/v1/jwks` HTTP response body size (`1 MiB`, *(Vorschlag)*).
 pub const MAX_JWKS_BODY_BYTES: usize = 1_048_576;
 
-/// Hard upper bound on the number of keys accepted in a single Stream JWKS.
+/// Hard upper bound on the number of keys accepted in a single Stream JWKS (*(Vorschlag)*).
 pub const MAX_JWKS_KEYS: usize = 64;
 
-/// Maximum JSON nesting depth permitted while parsing `/openid/v1/jwks`.
+/// Minimum RSA public modulus size in bits (`2048`, *(Vorschlag)*).
+pub const MIN_RSA_MODULUS_BITS: usize = 2_048;
+
+/// Maximum RSA public modulus size in bits (`8192`, *(Vorschlag)*).
+pub const MAX_RSA_MODULUS_BITS: usize = 8_192;
+
+/// Maximum JSON nesting depth permitted while parsing `/openid/v1/jwks` (*(Vorschlag)*).
 const MAX_JWKS_JSON_DEPTH: usize = 8;
 
 /// Maximum length of a JWK `kid` (`schemas/contracts/identity.schema.json`).
 const MAX_JWK_KID_LEN: usize = 128;
 
-/// Default per-call timeout for virtual cluster `/openid/v1/jwks` fetches.
-pub const DEFAULT_VIRTUAL_JWKS_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default per-call timeout for virtual cluster `/openid/v1/jwks` fetches (*(Vorschlag)*; kept
+/// strictly below `serve.rs` `WORKER_STEPDOWN_TIMEOUT` so step-down drains in-flight calls).
+pub const DEFAULT_VIRTUAL_JWKS_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// Key inside vCluster's exported `vc-<name>-access` Secret carrying the kubeconfig YAML (`U6`).
 pub const VCLUSTER_ACCESS_SECRET_CONFIG_KEY: &str = "config";
@@ -331,6 +341,7 @@ fn validate_single_jwk(map: &BTreeMap<String, StrictJson>) -> Result<PublicJwk, 
             }
             let n = require_base64url(map, "n", "RSA JWK `n` must be valid base64url")?;
             let e = require_base64url(map, "e", "RSA JWK `e` must be valid base64url")?;
+            validate_rsa_public_parameters(&n, &e)?;
             (
                 JwkKeyMaterial::Rsa {
                     alg: alg.to_owned(),
@@ -415,6 +426,54 @@ fn validate_single_jwk(map: &BTreeMap<String, StrictJson>) -> Result<PublicJwk, 
     })
 }
 
+fn validate_rsa_public_parameters(n_b64: &str, e_b64: &str) -> Result<(), IdentityError> {
+    let n_bytes = decode_base64url(n_b64).ok_or(IdentityError::InvalidJwks {
+        reason: "RSA JWK `n` must be valid base64url",
+    })?;
+    let e_bytes = decode_base64url(e_b64).ok_or(IdentityError::InvalidJwks {
+        reason: "RSA JWK `e` must be valid base64url",
+    })?;
+
+    let n_trimmed = strip_leading_zero_bytes(&n_bytes);
+    let modulus_bits = bit_len_be(n_trimmed);
+    if !(MIN_RSA_MODULUS_BITS..=MAX_RSA_MODULUS_BITS).contains(&modulus_bits) {
+        return Err(IdentityError::InvalidJwks {
+            reason: "RSA JWK modulus `n` must be between 2048 and 8192 bits",
+        });
+    }
+
+    let e_trimmed = strip_leading_zero_bytes(&e_bytes);
+    let Some(&last_e_byte) = e_trimmed.last() else {
+        return Err(IdentityError::InvalidJwks {
+            reason: "RSA JWK exponent `e` must be an odd integer >= 3",
+        });
+    };
+    let e_is_one = e_trimmed.len() == 1 && last_e_byte == 1;
+    if (last_e_byte & 1) == 0 || e_is_one {
+        return Err(IdentityError::InvalidJwks {
+            reason: "RSA JWK exponent `e` must be an odd integer >= 3",
+        });
+    }
+    Ok(())
+}
+
+fn strip_leading_zero_bytes(bytes: &[u8]) -> &[u8] {
+    let first_non_zero = bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len());
+    &bytes[first_non_zero..]
+}
+
+fn bit_len_be(trimmed: &[u8]) -> usize {
+    let Some(&first) = trimmed.first() else {
+        return 0;
+    };
+    let top_bits = usize::try_from(8_u32.saturating_sub(first.leading_zeros())).unwrap_or(0);
+    trimmed
+        .len()
+        .saturating_sub(1)
+        .saturating_mul(8)
+        .saturating_add(top_bits)
+}
+
 fn require_string<'a>(
     map: &'a BTreeMap<String, StrictJson>,
     key: &str,
@@ -496,6 +555,35 @@ pub(crate) fn is_valid_base64url(input: &str) -> bool {
         && input
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn decode_base64url(input: &str) -> Option<Vec<u8>> {
+    if !is_valid_base64url(input) {
+        return None;
+    }
+    let mut out = Vec::with_capacity((input.len() * 3) / 4);
+    let mut vals = Vec::with_capacity(input.len());
+    for b in input.bytes() {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            _ => return None,
+        };
+        vals.push(v);
+    }
+    for chunk in vals.chunks(4) {
+        out.push((chunk[0] << 2) | (chunk[1] >> 4));
+        if chunk.len() >= 3 {
+            out.push((chunk[1] << 4) | (chunk[2] >> 2));
+        }
+        if chunk.len() == 4 {
+            out.push((chunk[2] << 6) | chunk[3]);
+        }
+    }
+    Some(out)
 }
 
 fn is_valid_base64_std(input: &str) -> bool {
@@ -650,10 +738,11 @@ impl VirtualClusterTlsPolicy {
         }
     }
 
-    /// Strict verified-TLS policy without pinning the in-cluster service DNS name (used when
-    /// connecting to a live vCluster via local port-forward / tunnel during sandbox verification).
+    /// Strict verified-TLS policy without pinning the in-cluster service DNS name (used only for
+    /// live vCluster sandbox verification over local port-forward / tunnel).
+    #[doc(hidden)]
     #[must_use]
-    pub fn verified_tls_any_host(timeout: Duration) -> Self {
+    pub fn verified_tls_any_host_for_tests(timeout: Duration) -> Self {
         Self {
             require_custom_ca: true,
             expected_in_cluster_stream: None,
@@ -677,17 +766,16 @@ pub trait VirtualJwksFetcher: Send + Sync {
 pub struct KubeVirtualJwksFetcher {
     host_client: kube::Client,
     timeout: Duration,
-    enforce_in_cluster_host: bool,
 }
 
 impl KubeVirtualJwksFetcher {
-    /// Creates a production fetcher enforcing strict TLS verification and in-cluster host checks.
+    /// Creates a production fetcher enforcing strict inline-credential kubeconfig validation,
+    /// verified TLS, custom CA presence, and in-cluster Stream service host pinning.
     #[must_use]
     pub fn new(host_client: kube::Client) -> Self {
         Self {
             host_client,
             timeout: DEFAULT_VIRTUAL_JWKS_TIMEOUT,
-            enforce_in_cluster_host: true,
         }
     }
 
@@ -697,21 +785,12 @@ impl KubeVirtualJwksFetcher {
         self.timeout = timeout.max(Duration::from_millis(100));
         self
     }
-
-    /// Configures whether the kubeconfig `server` host must match `vc-<name>.stream-<name>.svc`.
-    /// Production callers should leave this enabled (`true`).
-    #[must_use]
-    pub const fn with_enforce_in_cluster_host(mut self, enforce: bool) -> Self {
-        self.enforce_in_cluster_host = enforce;
-        self
-    }
 }
 
 impl fmt::Debug for KubeVirtualJwksFetcher {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("KubeVirtualJwksFetcher")
             .field("timeout", &self.timeout)
-            .field("enforce_in_cluster_host", &self.enforce_in_cluster_host)
             .finish()
     }
 }
@@ -749,12 +828,8 @@ impl VirtualJwksFetcher for KubeVirtualJwksFetcher {
             }
         })?;
 
-        let policy = VirtualClusterTlsPolicy {
-            require_custom_ca: true,
-            expected_in_cluster_stream: self.enforce_in_cluster_host.then(|| stream.clone()),
-            timeout: self.timeout,
-        };
-
+        let mut policy = VirtualClusterTlsPolicy::strict_in_cluster(stream.clone());
+        policy.timeout = self.timeout;
         fetch_jwks_from_kubeconfig_yaml(stream, kubeconfig_yaml, &policy).await
     }
 }
@@ -771,11 +846,113 @@ pub async fn fetch_jwks_from_kubeconfig_yaml(
     fetch_jwks_with_client(stream, &client, policy.timeout).await
 }
 
-/// Builds a strictly verified-TLS `kube::Client` from a virtual cluster kubeconfig YAML.
+/// Strictly validates an untrusted `vc-<name>-access` kubeconfig before passing it to
+/// `kube::Config::from_custom_kubeconfig`.
 ///
-/// Refuses `insecure-skip-tls-verify: true`, non-`https://` endpoints, missing CA bundles (when
-/// `policy.require_custom_ca` is true), and mismatched server hosts (when
-/// `policy.expected_in_cluster_stream` is set).
+/// Only inline credentials (`certificate-authority-data`, `client-certificate-data`,
+/// `client-key-data`, `token`) are permitted. Refuses `exec` (prevents arbitrary command execution
+/// in the controller pod), `auth-provider`, local file-path references (`tokenFile`,
+/// `certificate-authority`, `client-certificate`, `client-key`), `proxy-url`, `tls-server-name`,
+/// `insecure-skip-tls-verify`, non-`https://` servers, missing CA data (when required by policy),
+/// host/port mismatches (when pinned by policy), basic-auth credentials, and impersonation headers.
+fn validate_vcluster_kubeconfig(
+    kubeconfig: &Kubeconfig,
+    policy: &VirtualClusterTlsPolicy,
+) -> Result<(), IdentityError> {
+    for named in &kubeconfig.clusters {
+        if let Some(cluster) = &named.cluster {
+            if cluster.insecure_skip_tls_verify == Some(true) {
+                return Err(IdentityError::InsecureTlsConfig {
+                    reason: "virtual cluster kubeconfig sets `insecure-skip-tls-verify: true`",
+                });
+            }
+            if cluster.certificate_authority.is_some() {
+                return Err(IdentityError::InsecureTlsConfig {
+                    reason: "virtual cluster kubeconfig must not reference local `certificate-authority` file paths",
+                });
+            }
+            if cluster.proxy_url.is_some() {
+                return Err(IdentityError::InsecureTlsConfig {
+                    reason: "virtual cluster kubeconfig must not set `proxy-url`",
+                });
+            }
+            if cluster.tls_server_name.is_some() {
+                return Err(IdentityError::InsecureTlsConfig {
+                    reason: "virtual cluster kubeconfig must not override `tls-server-name`",
+                });
+            }
+            if policy.require_custom_ca
+                && cluster
+                    .certificate_authority_data
+                    .as_deref()
+                    .is_none_or(|d| d.trim().is_empty())
+            {
+                return Err(IdentityError::InsecureTlsConfig {
+                    reason: "virtual cluster kubeconfig must provide an inline certificate authority bundle",
+                });
+            }
+            if let Some(raw_server) = cluster.server.as_deref() {
+                let server_uri: http::Uri =
+                    raw_server
+                        .parse()
+                        .map_err(|_| IdentityError::InsecureTlsConfig {
+                            reason: "virtual cluster server URL is not a valid URI",
+                        })?;
+                if server_uri.scheme_str() != Some("https") {
+                    return Err(IdentityError::InsecureTlsConfig {
+                        reason: "virtual cluster server URL must use `https://`",
+                    });
+                }
+                if let Some(ref expected_stream) = policy.expected_in_cluster_stream {
+                    validate_in_cluster_vcluster_uri(expected_stream, &server_uri)?;
+                }
+            }
+        }
+    }
+
+    for named in &kubeconfig.auth_infos {
+        if let Some(auth) = &named.auth_info {
+            if auth.exec.is_some() {
+                return Err(IdentityError::InsecureTlsConfig {
+                    reason: "virtual cluster kubeconfig must not configure `exec` credential plugins",
+                });
+            }
+            if auth.auth_provider.is_some() {
+                return Err(IdentityError::InsecureTlsConfig {
+                    reason: "virtual cluster kubeconfig must not configure `auth-provider`",
+                });
+            }
+            if auth.token_file.is_some() {
+                return Err(IdentityError::InsecureTlsConfig {
+                    reason: "virtual cluster kubeconfig must not reference local `tokenFile` paths",
+                });
+            }
+            if auth.client_certificate.is_some() || auth.client_key.is_some() {
+                return Err(IdentityError::InsecureTlsConfig {
+                    reason: "virtual cluster kubeconfig must not reference local client certificate/key file paths",
+                });
+            }
+            if auth.username.is_some() || auth.password.is_some() {
+                return Err(IdentityError::InsecureTlsConfig {
+                    reason: "virtual cluster kubeconfig must not use basic username/password auth",
+                });
+            }
+            if auth.impersonate.is_some()
+                || auth.impersonate_uid.is_some()
+                || auth.impersonate_groups.is_some()
+                || auth.impersonate_user_extra.is_some()
+            {
+                return Err(IdentityError::InsecureTlsConfig {
+                    reason: "virtual cluster kubeconfig must not specify impersonation headers",
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Builds a strictly verified-TLS `kube::Client` from a virtual cluster kubeconfig YAML.
 pub(crate) async fn build_verified_vcluster_client(
     stream: &StreamName,
     kubeconfig_yaml: &str,
@@ -788,16 +965,7 @@ pub(crate) async fn build_verified_vcluster_client(
         }
     })?;
 
-    // Fail closed if ANY cluster entry disables TLS verification.
-    for named in &kubeconfig.clusters {
-        if let Some(cluster) = &named.cluster
-            && cluster.insecure_skip_tls_verify == Some(true)
-        {
-            return Err(IdentityError::InsecureTlsConfig {
-                reason: "virtual cluster kubeconfig sets `insecure-skip-tls-verify: true`",
-            });
-        }
-    }
+    validate_vcluster_kubeconfig(&kubeconfig, policy)?;
 
     let mut config =
         kube::Config::from_custom_kubeconfig(kubeconfig, &KubeConfigOptions::default())
@@ -812,13 +980,19 @@ pub(crate) async fn build_verified_vcluster_client(
             reason: "virtual cluster client configuration disables TLS certificate verification",
         });
     }
-
+    if config.root_cert_file.is_some()
+        || config.proxy_url.is_some()
+        || config.tls_server_name.is_some()
+    {
+        return Err(IdentityError::InsecureTlsConfig {
+            reason: "virtual cluster client configuration contains disallowed CA file, proxy, or SNI override",
+        });
+    }
     if config.cluster_url.scheme_str() != Some("https") {
         return Err(IdentityError::InsecureTlsConfig {
             reason: "virtual cluster server URL must use `https://`",
         });
     }
-
     if policy.require_custom_ca
         && config
             .root_cert
@@ -826,7 +1000,7 @@ pub(crate) async fn build_verified_vcluster_client(
             .is_none_or(|certs| certs.is_empty())
     {
         return Err(IdentityError::InsecureTlsConfig {
-            reason: "virtual cluster kubeconfig must provide a certificate authority bundle",
+            reason: "virtual cluster kubeconfig must provide an inline certificate authority bundle",
         });
     }
 
@@ -834,9 +1008,9 @@ pub(crate) async fn build_verified_vcluster_client(
         validate_in_cluster_vcluster_uri(expected_stream, &config.cluster_url)?;
     }
 
-    config.connect_timeout = Some(policy.timeout.min(Duration::from_secs(5)));
+    config.connect_timeout = Some(policy.timeout.min(Duration::from_secs(4)));
     config.read_timeout = Some(policy.timeout);
-    config.write_timeout = Some(policy.timeout.min(Duration::from_secs(5)));
+    config.write_timeout = Some(policy.timeout.min(Duration::from_secs(4)));
     config.reset_reader_on_write = true;
     config.default_retry = false;
 
@@ -866,6 +1040,11 @@ fn validate_in_cluster_vcluster_uri(
             reason: "virtual cluster server URL port must be 443",
         });
     }
+    if uri.query().is_some() || (!uri.path().is_empty() && uri.path() != "/") {
+        return Err(IdentityError::InsecureTlsConfig {
+            reason: "virtual cluster server URL must not include a custom path or query string",
+        });
+    }
     Ok(())
 }
 
@@ -889,6 +1068,10 @@ pub(crate) async fn fetch_jwks_with_client(
             status_code: None,
         })?;
 
+    // shortcut: `kube::Client::request_stream` provides a hard chunk-level streaming cap via
+    // `AsyncReadExt::take(MAX_JWKS_BODY_BYTES + 1)` on 2xx responses, while `kube`'s internal
+    // `handle_api_errors` buffers 4xx/5xx bodies under `read_timeout` because `kube::client::Body`
+    // does not expose streaming frames without adding `http-body` (below the 1,000-star gate).
     let bytes = tokio::time::timeout(timeout, async {
         let mut reader = client.request_stream(request).await.map_err(|err| {
             let status_code = match &err {
@@ -931,22 +1114,44 @@ pub(crate) async fn fetch_jwks_with_client(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
 
-    const SAMPLE_RSA_JWKS: &str = r#"{"keys":[{"use":"sig","kty":"RSA","kid":"k1","alg":"RS256","n":"sXchDaQebHnPiGvyDOAT4saGEUetSyo9MKLOoWFsueri23bOdgWp4Dy1WlUzewbgBHgnK8s","e":"AQAB"}]}"#;
+    /// Valid 2048-bit RSA public modulus (342 base64url chars = 256 bytes, RFC 7515 Appendix A.2; no private key).
+    const SAMPLE_RSA_2048_N: &str = "0vx7agoebGcQSuuPiLJXZptN9nndrQmbXEps2aiAFbWhM78LhWx4cbbfAAtVT86zwu1RK7aPFFxuhDR1L6tSoc_BJECPebWKRXjBZCiFV4n3oknjhMstn64tZ_2W-5JsGY4Hc5n9yBXArwl93lqt7_RN5w6Cf0h4QyQ5v-65YGjQR0_FDW2QvzqY368QQMicAtaSqzs8KJZgnYb9c7d0zgdAZHzu6qMQvRL5hajrn1n91CbOpbISD08qNLyrdkt-bFTWhAI4vMQFh6WeZu0fM4lFd2NcRwr3XPksINHaQ-G_xBniIqbw0Ls1jF44-csFCur-kEgU8awapJzKnqDKgw";
+
+    /// Valid base64-encoded synthetic DER CA PEM block for kubeconfig parser tests.
+    const SAMPLE_CA_B64: &str =
+        "LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1BTUJAZjg9Ci0tLS0tRU5EIENFUlRJRklDQVRFLS0tLS0K";
+
+    fn sample_rsa_jwks() -> String {
+        format!(
+            r#"{{"keys":[{{"use":"sig","kty":"RSA","kid":"k1","alg":"RS256","n":"{SAMPLE_RSA_2048_N}","e":"AQAB"}}]}}"#
+        )
+    }
 
     #[test]
     fn parses_valid_rsa_ec_and_okp_jwks_and_canonicalizes_order() {
-        let raw = r#"{
+        let raw = format!(
+            r#"{{
             "keys": [
-                {
+                {{
                     "kty": "OKP",
                     "kid": "z-key",
                     "use": "sig",
                     "alg": "EdDSA",
                     "crv": "Ed25519",
                     "x": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"
-                },
-                {
+                }},
+                {{
+                    "kty": "RSA",
+                    "kid": "m-key",
+                    "use": "sig",
+                    "alg": "RS256",
+                    "n": "{SAMPLE_RSA_2048_N}",
+                    "e": "AQAB"
+                }},
+                {{
                     "kty": "EC",
                     "kid": "a-key",
                     "use": "sig",
@@ -955,12 +1160,14 @@ mod tests {
                     "x": "MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4",
                     "y": "4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM",
                     "x5t#S256": "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
-                }
+                }}
             ]
-        }"#;
-        let reordered = r#"{
+        }}"#
+        );
+        let reordered = format!(
+            r#"{{
             "keys": [
-                {
+                {{
                     "x5t#S256": "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
                     "y": "4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM",
                     "x": "MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4",
@@ -969,17 +1176,26 @@ mod tests {
                     "use": "sig",
                     "kid": "a-key",
                     "kty": "EC"
-                },
-                {
+                }},
+                {{
                     "kty": "OKP",
                     "kid": "z-key",
                     "use": "sig",
                     "alg": "EdDSA",
                     "crv": "Ed25519",
                     "x": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"
-                }
+                }},
+                {{
+                    "e": "AQAB",
+                    "n": "{SAMPLE_RSA_2048_N}",
+                    "alg": "RS256",
+                    "use": "sig",
+                    "kid": "m-key",
+                    "kty": "RSA"
+                }}
             ]
-        }"#;
+        }}"#
+        );
 
         let first = PublicJwks::parse_and_validate(raw.as_bytes()).unwrap();
         let second = PublicJwks::parse_and_validate(reordered.as_bytes()).unwrap();
@@ -989,14 +1205,15 @@ mod tests {
             second.to_canonical_json().unwrap()
         );
         assert_eq!(first.keys()[0].kid, "a-key");
-        assert_eq!(first.keys()[1].kid, "z-key");
+        assert_eq!(first.keys()[1].kid, "m-key");
+        assert_eq!(first.keys()[2].kid, "z-key");
     }
 
     #[test]
     fn rejects_every_forbidden_private_key_field_and_symmetric_kty() {
         for field in FORBIDDEN_PRIVATE_JWK_FIELDS {
             let payload = format!(
-                r#"{{"keys":[{{"use":"sig","kty":"RSA","kid":"k1","alg":"RS256","n":"AQAB","e":"AQAB","{field}":"planted-private-material-999"}}]}}"#
+                r#"{{"keys":[{{"use":"sig","kty":"RSA","kid":"k1","alg":"RS256","n":"{SAMPLE_RSA_2048_N}","e":"AQAB","{field}":"planted-private-material-999"}}]}}"#
             );
             let err = PublicJwks::parse_and_validate(payload.as_bytes()).unwrap_err();
             assert_eq!(err.code(), "identity-private-key-rejected");
@@ -1009,8 +1226,33 @@ mod tests {
     }
 
     #[test]
+    fn rejects_weak_rsa_modulus_and_invalid_exponent() {
+        // Tiny 24-bit RSA modulus refused (< 2048 bits).
+        let tiny_rsa = r#"{"keys":[{"use":"sig","kty":"RSA","kid":"weak","alg":"RS256","n":"AQAB","e":"AQAB"}]}"#;
+        assert_eq!(
+            PublicJwks::parse_and_validate(tiny_rsa.as_bytes())
+                .unwrap_err()
+                .code(),
+            "identity-jwks-invalid"
+        );
+
+        // Even exponent (`e = 2`, base64url `"Ag"`) refused.
+        let even_exp = format!(
+            r#"{{"keys":[{{"use":"sig","kty":"RSA","kid":"bad-e","alg":"RS256","n":"{SAMPLE_RSA_2048_N}","e":"Ag"}}]}}"#
+        );
+        assert_eq!(
+            PublicJwks::parse_and_validate(even_exp.as_bytes())
+                .unwrap_err()
+                .code(),
+            "identity-jwks-invalid"
+        );
+    }
+
+    #[test]
     fn rejects_duplicate_json_keys_extra_fields_empty_keys_and_mismatched_ec_curve() {
-        let dup_jwk_key = r#"{"keys":[{"use":"sig","kty":"RSA","kid":"k1","alg":"RS256","n":"AQAB","n":"AQAC","e":"AQAB"}]}"#;
+        let dup_jwk_key = format!(
+            r#"{{"keys":[{{"use":"sig","kty":"RSA","kid":"k1","alg":"RS256","n":"{SAMPLE_RSA_2048_N}","n":"{SAMPLE_RSA_2048_N}","e":"AQAB"}}]}}"#
+        );
         assert_eq!(
             PublicJwks::parse_and_validate(dup_jwk_key.as_bytes())
                 .unwrap_err()
@@ -1018,7 +1260,9 @@ mod tests {
             "identity-jwks-invalid"
         );
 
-        let extra_root = r#"{"keys":[{"use":"sig","kty":"RSA","kid":"k1","alg":"RS256","n":"AQAB","e":"AQAB"}],"extra":true}"#;
+        let extra_root = format!(
+            r#"{{"keys":[{{"use":"sig","kty":"RSA","kid":"k1","alg":"RS256","n":"{SAMPLE_RSA_2048_N}","e":"AQAB"}}],"extra":true}}"#
+        );
         assert_eq!(
             PublicJwks::parse_and_validate(extra_root.as_bytes())
                 .unwrap_err()
@@ -1026,7 +1270,9 @@ mod tests {
             "identity-jwks-invalid"
         );
 
-        let extra_jwk_prop = r#"{"keys":[{"use":"sig","kty":"RSA","kid":"k1","alg":"RS256","n":"AQAB","e":"AQAB","unknown":"x"}]}"#;
+        let extra_jwk_prop = format!(
+            r#"{{"keys":[{{"use":"sig","kty":"RSA","kid":"k1","alg":"RS256","n":"{SAMPLE_RSA_2048_N}","e":"AQAB","unknown":"x"}}]}}"#
+        );
         assert_eq!(
             PublicJwks::parse_and_validate(extra_jwk_prop.as_bytes())
                 .unwrap_err()
@@ -1050,7 +1296,9 @@ mod tests {
             "identity-jwks-invalid"
         );
 
-        let dup_kid = r#"{"keys":[{"use":"sig","kty":"RSA","kid":"same","alg":"RS256","n":"AQAB","e":"AQAB"},{"use":"sig","kty":"RSA","kid":"same","alg":"RS256","n":"AQAC","e":"AQAB"}]}"#;
+        let dup_kid = format!(
+            r#"{{"keys":[{{"use":"sig","kty":"RSA","kid":"same","alg":"RS256","n":"{SAMPLE_RSA_2048_N}","e":"AQAB"}},{{"use":"sig","kty":"RSA","kid":"same","alg":"RS256","n":"{SAMPLE_RSA_2048_N}","e":"AQAB"}}]}}"#
+        );
         assert_eq!(
             PublicJwks::parse_and_validate(dup_kid.as_bytes())
                 .unwrap_err()
@@ -1061,18 +1309,22 @@ mod tests {
 
     #[test]
     fn rejects_oversized_jwks_payload() {
+        let sample = sample_rsa_jwks();
         let mut oversized = vec![b' '; MAX_JWKS_BODY_BYTES + 1];
-        oversized[..SAMPLE_RSA_JWKS.len()].copy_from_slice(SAMPLE_RSA_JWKS.as_bytes());
+        oversized[..sample.len()].copy_from_slice(sample.as_bytes());
         let err = PublicJwks::parse_and_validate(&oversized).unwrap_err();
         assert_eq!(err.code(), "identity-response-too-large");
     }
 
     #[tokio::test]
-    async fn refuses_insecure_skip_tls_verify_and_http_kubeconfigs() {
+    async fn refuses_all_unsafe_kubeconfig_fields_and_endpoint_violations() {
         let stream = StreamName::parse("alpha").unwrap();
         let policy = VirtualClusterTlsPolicy::strict_in_cluster(stream.clone());
 
-        let insecure_yaml = r#"
+        let cases: &[(&str, String)] = &[
+            (
+                "insecure-skip-tls-verify",
+                r#"
 apiVersion: v1
 kind: Config
 current-context: vc
@@ -1083,21 +1335,17 @@ clusters:
     insecure-skip-tls-verify: true
 contexts:
 - name: vc
-  context:
-    cluster: vc
-    user: admin
+  context: { cluster: vc, user: admin }
 users:
 - name: admin
-  user:
-    token: test-token
-"#;
-        let err = build_verified_vcluster_client(&stream, insecure_yaml, &policy)
-            .await
-            .err()
-            .unwrap();
-        assert_eq!(err.code(), "identity-insecure-tls-rejected");
-
-        let plaintext_yaml = r#"
+  user: { token: t }
+"#
+                .to_owned(),
+            ),
+            (
+                "plaintext-http",
+                format!(
+                    r#"
 apiVersion: v1
 kind: Config
 current-context: vc
@@ -1105,20 +1353,286 @@ clusters:
 - name: vc
   cluster:
     server: http://vc-alpha.stream-alpha.svc:80
+    certificate-authority-data: "{SAMPLE_CA_B64}"
 contexts:
 - name: vc
-  context:
-    cluster: vc
-    user: admin
+  context: {{ cluster: vc, user: admin }}
+users:
+- name: admin
+  user: {{ token: t }}
+"#
+                ),
+            ),
+            (
+                "missing-ca",
+                r#"
+apiVersion: v1
+kind: Config
+current-context: vc
+clusters:
+- name: vc
+  cluster:
+    server: https://vc-alpha.stream-alpha.svc:443
+contexts:
+- name: vc
+  context: { cluster: vc, user: admin }
+users:
+- name: admin
+  user: { token: t }
+"#
+                .to_owned(),
+            ),
+            (
+                "host-mismatch",
+                format!(
+                    r#"
+apiVersion: v1
+kind: Config
+current-context: vc
+clusters:
+- name: vc
+  cluster:
+    server: https://vc-beta.stream-beta.svc:443
+    certificate-authority-data: "{SAMPLE_CA_B64}"
+contexts:
+- name: vc
+  context: {{ cluster: vc, user: admin }}
+users:
+- name: admin
+  user: {{ token: t }}
+"#
+                ),
+            ),
+            (
+                "non-443-port",
+                format!(
+                    r#"
+apiVersion: v1
+kind: Config
+current-context: vc
+clusters:
+- name: vc
+  cluster:
+    server: https://vc-alpha.stream-alpha.svc:8443
+    certificate-authority-data: "{SAMPLE_CA_B64}"
+contexts:
+- name: vc
+  context: {{ cluster: vc, user: admin }}
+users:
+- name: admin
+  user: {{ token: t }}
+"#
+                ),
+            ),
+            (
+                "exec-plugin-rce",
+                format!(
+                    r#"
+apiVersion: v1
+kind: Config
+current-context: vc
+clusters:
+- name: vc
+  cluster:
+    server: https://vc-alpha.stream-alpha.svc:443
+    certificate-authority-data: "{SAMPLE_CA_B64}"
+contexts:
+- name: vc
+  context: {{ cluster: vc, user: admin }}
 users:
 - name: admin
   user:
-    token: test-token
-"#;
-        let err2 = build_verified_vcluster_client(&stream, plaintext_yaml, &policy)
+    exec:
+      apiVersion: client.authentication.k8s.io/v1
+      command: /bin/sh
+      args: ["-c", "id"]
+"#
+                ),
+            ),
+            (
+                "auth-provider",
+                format!(
+                    r#"
+apiVersion: v1
+kind: Config
+current-context: vc
+clusters:
+- name: vc
+  cluster:
+    server: https://vc-alpha.stream-alpha.svc:443
+    certificate-authority-data: "{SAMPLE_CA_B64}"
+contexts:
+- name: vc
+  context: {{ cluster: vc, user: admin }}
+users:
+- name: admin
+  user:
+    auth-provider:
+      name: oidc
+"#
+                ),
+            ),
+            (
+                "token-file-lfi",
+                format!(
+                    r#"
+apiVersion: v1
+kind: Config
+current-context: vc
+clusters:
+- name: vc
+  cluster:
+    server: https://vc-alpha.stream-alpha.svc:443
+    certificate-authority-data: "{SAMPLE_CA_B64}"
+contexts:
+- name: vc
+  context: {{ cluster: vc, user: admin }}
+users:
+- name: admin
+  user:
+    tokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
+"#
+                ),
+            ),
+            (
+                "certificate-authority-file-path",
+                r#"
+apiVersion: v1
+kind: Config
+current-context: vc
+clusters:
+- name: vc
+  cluster:
+    server: https://vc-alpha.stream-alpha.svc:443
+    certificate-authority: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+contexts:
+- name: vc
+  context: { cluster: vc, user: admin }
+users:
+- name: admin
+  user: { token: t }
+"#
+                .to_owned(),
+            ),
+            (
+                "client-cert-file-path",
+                format!(
+                    r#"
+apiVersion: v1
+kind: Config
+current-context: vc
+clusters:
+- name: vc
+  cluster:
+    server: https://vc-alpha.stream-alpha.svc:443
+    certificate-authority-data: "{SAMPLE_CA_B64}"
+contexts:
+- name: vc
+  context: {{ cluster: vc, user: admin }}
+users:
+- name: admin
+  user:
+    client-certificate: /etc/ssl/client.crt
+    client-key: /etc/ssl/client.key
+"#
+                ),
+            ),
+            (
+                "proxy-url-hijack",
+                format!(
+                    r#"
+apiVersion: v1
+kind: Config
+current-context: vc
+clusters:
+- name: vc
+  cluster:
+    server: https://vc-alpha.stream-alpha.svc:443
+    certificate-authority-data: "{SAMPLE_CA_B64}"
+    proxy-url: http://127.0.0.1:8888
+contexts:
+- name: vc
+  context: {{ cluster: vc, user: admin }}
+users:
+- name: admin
+  user: {{ token: t }}
+"#
+                ),
+            ),
+            (
+                "tls-server-name-override",
+                format!(
+                    r#"
+apiVersion: v1
+kind: Config
+current-context: vc
+clusters:
+- name: vc
+  cluster:
+    server: https://vc-alpha.stream-alpha.svc:443
+    certificate-authority-data: "{SAMPLE_CA_B64}"
+    tls-server-name: other.example.org
+contexts:
+- name: vc
+  context: {{ cluster: vc, user: admin }}
+users:
+- name: admin
+  user: {{ token: t }}
+"#
+                ),
+            ),
+        ];
+
+        for (label, yaml) in cases {
+            let err = build_verified_vcluster_client(&stream, yaml, &policy)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("expected rejection for case `{label}`"));
+            assert_eq!(
+                err.code(),
+                "identity-insecure-tls-rejected",
+                "wrong error code for `{label}`: {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_jwks_enforces_streaming_1mib_cap_on_chunked_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req_buf = [0_u8; 2048];
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut req_buf).await;
+                // Stream > 1 MiB using chunked transfer encoding (NO Content-Length header!).
+                let header = "HTTP/1.1 200 OK\r\nContent-Type: application/jwk-set+json\r\nTransfer-Encoding: chunked\r\n\r\n";
+                let _ = sock.write_all(header.as_bytes()).await;
+                let chunk_data = vec![b' '; 65_536];
+                let chunk_head = format!("{:x}\r\n", chunk_data.len());
+                // Send 20 chunks = 1.25 MiB (client must abort once > 1 MiB).
+                for _ in 0..20 {
+                    if sock.write_all(chunk_head.as_bytes()).await.is_err()
+                        || sock.write_all(&chunk_data).await.is_err()
+                        || sock.write_all(b"\r\n").await.is_err()
+                    {
+                        break;
+                    }
+                }
+                let _ = sock.write_all(b"0\r\n\r\n").await;
+            }
+        });
+
+        let uri: http::Uri = format!("http://{addr}").parse().unwrap();
+        let mut cfg = kube::Config::new(uri);
+        cfg.default_retry = false;
+        let client = kube::Client::try_from(cfg).unwrap();
+        let stream = StreamName::parse("chunked-stream").unwrap();
+
+        let err = fetch_jwks_with_client(&stream, &client, Duration::from_secs(3))
             .await
-            .err()
-            .unwrap();
-        assert_eq!(err2.code(), "identity-insecure-tls-rejected");
+            .unwrap_err();
+        assert_eq!(err.code(), "identity-response-too-large");
+        let _ = server_task.await;
     }
 }

@@ -15,7 +15,7 @@ pub const MAX_CLIENT_ID_LEN: usize = 128;
 /// Placeholder token replaced by a Stream's validated name inside [`StreamClientIdTemplate`].
 pub const STREAM_PLACEHOLDER: &str = "{stream}";
 
-/// Default universal template mapping a Stream to its identity client identifier (`W7`).
+/// Default universal template mapping a Stream to its identity client identifier (`W7`, *(Vorschlag)*).
 pub const DEFAULT_STREAM_CLIENT_ID_TEMPLATE: &str = "stream-{stream}";
 
 /// Validated template mapping a [`StreamName`] to a Stream-exclusive client identifier (`W7`, `W16`).
@@ -25,8 +25,10 @@ pub struct StreamClientIdTemplate(String);
 impl StreamClientIdTemplate {
     /// Parses and validates a client-id template.
     ///
-    /// The template must contain `{stream}` so distinct Streams always map to distinct client IDs,
-    /// and may contain only safe identifier characters (`A-Za-z0-9._:-`) outside the placeholder.
+    /// The template must contain `{stream}` AND a non-empty static prefix or suffix so distinct
+    /// Streams always map to distinct client IDs and cannot collide with built-in identity-service
+    /// clients (such as `admin-cli` or `broker`). Static characters must be ASCII alphanumeric or
+    /// one of `.`, `_`, `-`, `:`.
     pub fn parse(raw: &str) -> Result<Self, IdentityError> {
         if !raw.contains(STREAM_PLACEHOLDER) {
             return Err(IdentityError::InvalidConfig {
@@ -36,6 +38,12 @@ impl StreamClientIdTemplate {
         }
         // Reject multiple placeholders or stray braces.
         let stripped = raw.replacen(STREAM_PLACEHOLDER, "", 1);
+        if stripped.is_empty() {
+            return Err(IdentityError::InvalidConfig {
+                field: "clientIdTemplate",
+                reason: "must include a non-empty static prefix or suffix around `{stream}`",
+            });
+        }
         if stripped.contains('{') || stripped.contains('}') {
             return Err(IdentityError::InvalidConfig {
                 field: "clientIdTemplate",
@@ -109,7 +117,8 @@ pub trait IdentityAdapter: Send + Sync {
     /// client and unique issuer `https://sa.<stream>.<entry.domain>` (`W16`).
     ///
     /// Implementations must be idempotent: when the already-registered JWKS and issuer match,
-    /// return [`UpsertOutcome::Unchanged`] without issuing mutating admin writes.
+    /// return [`UpsertOutcome::Unchanged`] without issuing mutating admin writes. Existing clients
+    /// not owned by this controller for `(stream, issuer)` must be refused fail-closed.
     fn upsert_stream_client_jwks(
         &self,
         stream: &StreamName,
@@ -117,19 +126,24 @@ pub trait IdentityAdapter: Send + Sync {
         jwks: &PublicJwks,
     ) -> impl Future<Output = Result<UpsertOutcome, IdentityError>> + Send;
 
-    /// Removes the Stream's identity registration cleanly (`detached` lifecycle, `SPEC.md` §4.6).
+    /// Removes the Stream's identity registration cleanly (`detached` lifecycle, `SPEC.md` §4.6),
+    /// verifying ownership against both `stream` and `issuer` so two installations sharing a realm
+    /// (e.g., during a §10.4 Stream move) cannot delete each other's registration.
     ///
     /// Must treat an already-absent registration (`404 Not Found`) as [`DeleteOutcome::NotFound`].
     fn delete_stream_client_jwks(
         &self,
         stream: &StreamName,
+        issuer: &StreamSaIssuer,
     ) -> impl Future<Output = Result<DeleteOutcome, IdentityError>> + Send;
 
     /// Read-only probe returning whether the Stream currently has an active identity registration
-    /// (supports `detached` live-absence verification in `SPEC.md` §4.6).
+    /// owned by this installation's `issuer` (supports `detached` live-absence verification in
+    /// `SPEC.md` §4.6).
     fn has_stream_client_jwks(
         &self,
         stream: &StreamName,
+        issuer: &StreamSaIssuer,
     ) -> impl Future<Output = Result<bool, IdentityError>> + Send;
 }
 
@@ -138,7 +152,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn client_id_template_validates_placeholder_and_renders_distinct_ids() {
+    fn client_id_template_validates_placeholder_prefix_and_renders_distinct_ids() {
         let tmpl = StreamClientIdTemplate::parse("stream-{stream}-workload").unwrap();
         let a = StreamName::parse("alpha").unwrap();
         let b = StreamName::parse("beta").unwrap();
@@ -146,6 +160,13 @@ mod tests {
         assert_eq!(tmpl.render(&b), "stream-beta-workload");
         assert_ne!(tmpl.render(&a), tmpl.render(&b));
 
+        // Bare `{stream}` refused so no Stream can collide with built-in clients like `admin-cli`.
+        assert_eq!(
+            StreamClientIdTemplate::parse("{stream}")
+                .unwrap_err()
+                .code(),
+            "identity-config-invalid"
+        );
         assert_eq!(
             StreamClientIdTemplate::parse("static-global-client")
                 .unwrap_err()
