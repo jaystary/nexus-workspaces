@@ -25,9 +25,15 @@ prometheus:
   namespace: obs-sys
   service: prometheus
   port: 9090
-# The base's Forgejo: its Service, the pod its CLI runs in, and the ConfigMap of its roots.
+# The base's Forgejo: its Service and HTTPS port, the port and label of its pods (for the kernel's
+# egress), the pod and container its CLI runs in, and the ConfigMap of its roots.
 forgejo:
   namespace: git-sys
   service: forgejo
+  port: 443
+  targetPort: 3000
+  podLabel:
+    app.kubernetes.io/name: forgejo
   pod: forgejo-0
+  container: forgejo
   caConfigMap: git-ca

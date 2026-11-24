@@ -123,6 +123,8 @@ class RealForgejo:
         self._signing_key = ""
         self._passwords: dict[str, str] = {}
         self.tokens: dict[str, str] = {}
+        # What `seed` created, as (kind, name) in creation order: what a teardown may remove.
+        self.made: list[tuple[str, str]] = []
         self.repo_slug = ""
         self.port = 0
 
@@ -200,14 +202,16 @@ class RealForgejo:
         )
         return res.returncode == 0 and not res.stdout.strip()
 
-    def api(self, method: str, path: str, body: Any = None, *, user: str | None = None) -> tuple[int, Any]:
-        """Calls the API as `user` (its token; the admin by password) or anonymously."""
+    def api(self, method: str, path: str, body: Any = None, *, user: str | None = None, bearer: str = "") -> tuple[int, Any]:
+        """Calls the API as `user` (its token; the admin by password), with the access token `bearer`, or anonymously."""
         data = None if body is None else json.dumps(body).encode("utf-8")
         req = urllib.request.Request(self.api_url + path, data=data, method=method)
         req.add_header("Accept", "application/json")
         if data is not None:
             req.add_header("Content-Type", "application/json")
-        if user in self.tokens:
+        if bearer:
+            req.add_header("Authorization", f"Bearer {bearer}")
+        elif user in self.tokens:
             req.add_header("Authorization", f"token {self.tokens[user]}")
         elif user is not None:
             req.add_header("Authorization", _basic(user, self._passwords[user]))
@@ -223,8 +227,9 @@ class RealForgejo:
             raise RuntimeError(f"Forgejo {method} {path} answered {status}, expected {expected}: {str(doc)[:300]}")
         return doc
 
-    def seed(self, *, repo_slug: str, writers: Sequence[str]) -> None:
-        """Creates the admin, the `writers` with tokens and write access, and the public repository `repo_slug`."""
+    def seed(self, *, repo_slug: str, writers: Sequence[str], token_users: Sequence[str] | None = None) -> None:
+        """Creates the admin, the `writers` with write access, a personal access token for each of `token_users`
+        (default: every writer), and the public repository `repo_slug`."""
         self.repo_slug = repo_slug
         owner, name = repo_slug.split("/", 1)
         # No secret on a command line: Forgejo picks the admin's password, which the probe keeps in memory only.
@@ -234,6 +239,7 @@ class RealForgejo:
                 "--username", self.admin_user, "--email", f"{self.admin_user}@forge.test", "--must-change-password=false",
             ]
         )
+        self.made.append(("admin", self.admin_user))
         found = re.search(r"generated random password is '([^']+)'", created)
         if not found:
             raise RuntimeError("Forgejo created the admin without telling its generated password")
@@ -243,12 +249,16 @@ class RealForgejo:
             self._must(201, "POST", "/admin/users", {
                 "username": user, "email": f"{user}@forge.test", "password": self._passwords[user], "must_change_password": False,
             }, user=self.admin_user)
+            self.made.append(("user", user))
+        for user in writers if token_users is None else token_users:
             doc = self._must(201, "POST", f"/users/{user}/tokens", {
                 "name": "e2e", "scopes": ["write:repository", "write:user"],
             }, user=user)
             self.tokens[user] = str(doc["sha1"])
         self._must(201, "POST", "/orgs", {"username": owner}, user=self.admin_user)
+        self.made.append(("org", owner))
         self._must(201, "POST", f"/orgs/{owner}/repos", {"name": name, "default_branch": "main", "private": False}, user=self.admin_user)
+        self.made.append(("repo", repo_slug))
         for user in writers:
             self._must(204, "PUT", f"/repos/{repo_slug}/collaborators/{user}", {"permission": "write"}, user=self.admin_user)
 
@@ -330,17 +340,20 @@ class RealForgejo:
             "git", "-C", str(self._checkout), "-c", f"user.name={user}", "-c", f"user.email={user}@forge.test",
             "-c", f"user.signingkey={self._signing_key}", "-c", "commit.gpgsign=true",
         ]
+        url = f"https://{self.tls_name or '127.0.0.1'}:{self.port}/{self.repo_slug}.git"
         if not self._checkout.exists():
             _run(["git", "init", "-q", "-b", branch, str(self._checkout)], env=env)
         else:
-            _run([*git, "checkout", "-q", "-B", branch, base], env=env)
+            # Cut from `base` as Forgejo holds it, with the pull requests merged since.
+            _run([*git, "fetch", "-q", url, base], env=env)
+            _run([*git, "checkout", "-q", "-B", branch, "FETCH_HEAD"], env=env)
         for rel, text in files.items():
             target = self._checkout / rel
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(text, encoding="utf-8")
         _run([*git, "add", "-A"], env=env)
         _run([*git, "commit", "-q", "-m", f"e2e: {branch}"], env=env)
-        _run([*git, "push", "-q", f"https://{self.tls_name or '127.0.0.1'}:{self.port}/{self.repo_slug}.git", f"{branch}:{branch}"], env=env)
+        _run([*git, "push", "-q", url, f"{branch}:{branch}"], env=env)
         head = _run([*git, "rev-parse", "HEAD"], env=env).strip()
         # Forgejo records pushed branches asynchronously; a pull request needs the branch recorded.
         deadline = time.monotonic() + 30.0

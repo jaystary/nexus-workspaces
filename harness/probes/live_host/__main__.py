@@ -6,7 +6,8 @@
 against the cluster of `KUBECONFIG`, with `NEXUS_KERNEL_REPO` a clone of the kernel repository that
 holds the pinned commit and the handover of the pin on disk. `--plant` plants one fault per proof
 (`webhook-secret` for WS8a, `row-quiesce` for WS8b, `metrics-url` for WS8c), each of which makes
-its proof fail. The probe removes all it made and exits 0 only when every check passed."""
+its proof fail. The probe removes all it made, also on SIGTERM, and exits 0 only when every check
+passed and every teardown step succeeded."""
 
 from __future__ import annotations
 
@@ -14,6 +15,7 @@ import argparse
 from dataclasses import asdict
 import json
 from pathlib import Path
+import signal
 import sys
 import tempfile
 import time
@@ -51,6 +53,13 @@ def main(argv: list[str] | None = None) -> int:
     host = Host.load(args.host)
     started = time.time()
     checks: list[CheckRecord] = []
+    interrupted = False
+
+    def _terminate(signum: int, _frame: object) -> None:
+        raise SystemExit(128 + signum)
+
+    # SIGTERM unwinds like an error, so that the teardown below and the removal of the keys run.
+    signal.signal(signal.SIGTERM, _terminate)
     with tempfile.TemporaryDirectory(prefix="live-host-") as tmp:
         stack = Stack(host, Path(tmp), plants=plants)
         try:
@@ -62,10 +71,18 @@ def main(argv: list[str] | None = None) -> int:
             if stack.vc is not None and stack.task_started:
                 checks += _guarded("ws8b_step_ran", prove_ws8b, stack)
                 checks += _guarded("ws8c_step_ran", prove_ws8c, stack, settle_secs=SETTLE_SECS, poll_secs=POLL_SECS)
+        except SystemExit as exc:
+            interrupted = True
+            checks.append(CheckRecord("live_host_not_interrupted", False, f"signal, exit {exc.code}; the teardown runs"))
         finally:
+            # A second SIGTERM must not cut the teardown short.
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
             problems = stack.down()
-            left = leftovers(host)
-            names = kubectl("get", "namespaces", "-o", "jsonpath={.items[*].metadata.name}").split()
+            try:
+                left = leftovers(host)
+                names = kubectl("get", "namespaces", "-o", "jsonpath={.items[*].metadata.name}").split()
+            except Exception as exc:  # noqa: BLE001 - an unreadable host is not a host left as found
+                left, names = [f"listing failed: {str(exc)[:200]}"], []
             checks.append(
                 CheckRecord(
                     "host_left_as_found",
@@ -91,7 +108,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.report_out:
         args.report_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(f"[live-host] {'PASS' if passed else 'FAIL'}: {sum(c.passed for c in checks)}/{len(checks)} checks, plants={sorted(plants)}", flush=True)
-    return 0 if passed else 1
+    return 143 if interrupted else 0 if passed else 1
 
 
 if __name__ == "__main__":

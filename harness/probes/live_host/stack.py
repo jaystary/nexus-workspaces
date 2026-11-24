@@ -18,10 +18,11 @@ import re
 import secrets
 import shutil
 import subprocess
+import sys
 import tarfile
 import threading
 import time
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import yaml
 
@@ -41,7 +42,11 @@ from harness.probes.early.probes import load_ring_defaults
 REPO_ROOT = Path(__file__).resolve().parents[3]
 BASE_CHART = REPO_ROOT / "deploy" / "throwaway-host"
 KERNEL_PIN = REPO_ROOT / "fixtures" / "kernel-contract" / "kernel-pin.json"
+# The repository's OCI Distribution push of an OCI archive, which keeps the archive's index digest.
+OCI_PUSH = REPO_ROOT / "deploy" / "throwaway-host" / "scripts" / "oci-push.py"
 DNS_LABEL = re.compile(r"[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?")
+PREFIX = re.compile(r"[a-z0-9][-a-z0-9]*-")
+FORGEJO_KEYS = ("namespace", "service", "port", "targetPort", "podLabel", "pod", "container", "caConfigMap")
 # Where the kernel chart mounts the SVID of the node (kernel/deploy/templates/_input.tpl).
 KERNEL_SVID_DIR = "/var/run/nexus/svid"
 USAGE_KINDS = {
@@ -93,16 +98,31 @@ class Host:
             prometheus=dict(doc["prometheus"]),
             forgejo=dict(doc["forgejo"]),
         )
+        # The prefix is what keeps the probe's names apart from everyone else's; an empty one would match all.
+        if not PREFIX.fullmatch(host.prefix):
+            raise ValueError(f"host file: prefix {host.prefix!r} is not a DNS label start ending in '-'")
+        missing = [k for k in FORGEJO_KEYS if k not in host.forgejo]
+        if missing:
+            raise ValueError(f"host file: forgejo lacks {missing}")
         for value in (host.namespace, host.stream, host.installation, host.factory, host.stream_namespace):
             if not DNS_LABEL.fullmatch(value):
                 raise ValueError(f"host file: {value!r} is not a DNS label")
             if not value.startswith(host.prefix) and value != host.stream_namespace:
                 raise ValueError(f"host file: {value!r} does not start with the prefix {host.prefix!r}")
+        # The probe deletes its namespaces at the end; never one of the system or of the base it uses.
+        base = {"default", str(host.forgejo["namespace"]), str(host.prometheus["namespace"])}
+        for ns in (host.namespace, host.stream_namespace):
+            if ns in base or ns.startswith("kube-"):
+                raise ValueError(f"host file: {ns!r} is a system or base namespace")
         return host
 
     @property
     def forge_host(self) -> str:
         return f"{self.forgejo['service']}.{self.forgejo['namespace']}.svc.cluster.local"
+
+    @property
+    def forge_endpoint(self) -> str:
+        return f"{self.forge_host}:{int(self.forgejo['port'])}"
 
 
 def _run(args: Sequence[str], *, stdin: str | bytes | None = None, env: Mapping[str, str] | None = None, timeout: int = 300) -> str:
@@ -215,10 +235,11 @@ def _deps_ref(name: str) -> str:
     return f"{name}:{_load_deps_pins()[('image', name)]}"
 
 
-def database_tls(names: Sequence[str]) -> tuple[bytes, bytes, bytes]:
-    """A throwaway ECDSA CA and PostgreSQL server pair (CA, certificate, key, PEM): SCRAM channel binding
-    (`tls-server-end-point`, which PostgreSQL's clients ask for) hashes the certificate with the hash of its
-    signature, and an Ed25519 signature has none, so the probe's Ed25519 CA cannot sign it."""
+def server_tls(names: Sequence[str]) -> tuple[bytes, bytes, bytes]:
+    """A throwaway ECDSA CA and server pair (CA, certificate, key, PEM) for PostgreSQL and the registry:
+    SCRAM channel binding (`tls-server-end-point`, which PostgreSQL's clients ask for) hashes the
+    certificate with the hash of its signature, and an Ed25519 signature has none, so the probe's
+    Ed25519 CA cannot sign it."""
     from datetime import datetime, timedelta, timezone
 
     from cryptography import x509
@@ -228,7 +249,7 @@ def database_tls(names: Sequence[str]) -> tuple[bytes, bytes, bytes]:
 
     now = datetime.now(timezone.utc)
     ca_key, key = ec.generate_private_key(ec.SECP256R1()), ec.generate_private_key(ec.SECP256R1())
-    ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "live-host database CA")])
+    ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "live-host CA")])
     ca = (
         x509.CertificateBuilder().subject_name(ca_name).issuer_name(ca_name).public_key(ca_key.public_key())
         .serial_number(x509.random_serial_number()).not_valid_before(now - timedelta(minutes=5)).not_valid_after(now + timedelta(days=1))
@@ -277,6 +298,37 @@ def _controller_context(dest: Path) -> Path:
     return dest
 
 
+def kernel_node_input(
+    host: Host, pki: EphemeralE2ePki, *, repo_slug: str, node_public_hex: str, plants: frozenset[str] = frozenset()
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The kernel's node input and Cell key list for the probe's installation, by the harness's builder of the pin."""
+    node_input, key_list = build_native_kernel_node_input(
+        factory=host.factory,
+        trust_domain=host.trust_domain,
+        kernel_svid=pki.kernel_svid_id,
+        controller_svid=pki.controller_svid_id,
+        gateway_svid=pki.gateway_svid_id,
+        stream_svid_pattern=f"spiffe://{host.trust_domain}/stream/{{stream}}",
+        spiffe_bundle_path=f"{KERNEL_SVID_DIR}/svid_bundle.pem",
+        kernel_cert_path=f"{KERNEL_SVID_DIR}/svid.pem",
+        kernel_key_path=f"{KERNEL_SVID_DIR}/svid_key.pem",
+        svid_dir_path=KERNEL_SVID_DIR,
+        forge_repo_slug=repo_slug,
+        forge_endpoint=host.forge_endpoint,
+        edge_issuer=pki.oidc_issuer,
+        edge_audience=pki.oidc_audience,
+        edge_keys=pki.edge_keys_doc,
+        key_service_endpoint=f"signer.{host.namespace}.svc.cluster.local:8080",
+        node_public_hex=node_public_hex,
+    )
+    # The base's Forgejo: the name its certificate carries, and its roots where the chart mounts them.
+    node_input["forge"].update(name=host.forge_host, bundle="/etc/nexus/forge/ca.pem")
+    if "row-quiesce" in plants:
+        # Planted: the controller's `stream-quiesce` row is gone from the node input.
+        node_input["calls"] = [c for c in node_input["calls"] if c["call"] != "stream-quiesce"]
+    return node_input, key_list
+
+
 class Stack:
     """Brings the probe's installation up on the host and down again; every object carries its names."""
 
@@ -311,6 +363,8 @@ class Stack:
         self.node_input: dict[str, Any] = {}
         self.forge_token = ""
         self.forge_admin_kept = ""
+        # What this run created, as (kind, name) in creation order: all `down` removes.
+        self.made: list[tuple[str, str]] = []
         self.stream_created = 0.0
         self.task_started = 0.0
         self.inst_doc: dict[str, Any] = {}
@@ -334,6 +388,7 @@ class Stack:
         if found:
             raise RuntimeError(f"the host already holds the probe's names: {found}")
         kubectl("create", "namespace", ns)
+        self.made.append(("namespace", ns))
         kubectl("label", "namespace", ns, f"app.kubernetes.io/part-of={ns}")
         self._say(f"namespace {ns} created")
         self._registry_and_images()
@@ -345,19 +400,36 @@ class Stack:
     def _registry_and_images(self) -> None:
         h, ns = self.host, self.host.namespace
         registry = _deps_ref("docker.io/library/registry")
+        # One storage, two listeners: plain HTTP for the kubelet (node port) and `docker push`, TLS for
+        # oci-push.py, which speaks HTTPS only.
+        reg_name = f"registry.{ns}.svc.cluster.local"
+        reg_ca, reg_cert, reg_key = (b.decode() for b in server_tls([reg_name, f"registry.{ns}.svc", "registry"]))
+        create_secret(ns, "registry-tls", {"tls.crt": reg_cert, "tls.key": reg_key}, kind="kubernetes.io/tls")
+        (self.work / "registry-ca.pem").write_text(reg_ca, encoding="utf-8")
+        data = {"name": "data", "mountPath": "/var/lib/registry"}
         apply(
             [
                 deployment(ns, "registry", {
                     "automountServiceAccountToken": False,
-                    "containers": [{
-                        "name": "registry",
-                        "image": registry,
-                        "ports": [{"containerPort": 5000}],
-                        "volumeMounts": [{"name": "data", "mountPath": "/var/lib/registry"}],
-                    }],
-                    "volumes": [{"name": "data", "emptyDir": {"sizeLimit": "4Gi"}}],
+                    "containers": [
+                        {"name": "registry", "image": registry, "ports": [{"containerPort": 5000}], "volumeMounts": [data]},
+                        {
+                            "name": "registry-tls",
+                            "image": registry,
+                            "env": [
+                                {"name": "REGISTRY_HTTP_ADDR", "value": ":5443"},
+                                # The plain twin holds the image's debug port (5001) in the same pod.
+                                {"name": "REGISTRY_HTTP_DEBUG_ADDR", "value": ":5002"},
+                                {"name": "REGISTRY_HTTP_TLS_CERTIFICATE", "value": "/tls/tls.crt"},
+                                {"name": "REGISTRY_HTTP_TLS_KEY", "value": "/tls/tls.key"},
+                            ],
+                            "ports": [{"containerPort": 5443}],
+                            "volumeMounts": [data, {"name": "tls", "mountPath": "/tls", "readOnly": True}],
+                        },
+                    ],
+                    "volumes": [{"name": "data", "emptyDir": {"sizeLimit": "4Gi"}}, {"name": "tls", "secret": {"secretName": "registry-tls"}}],
                 }),
-                service(ns, "registry", {"registry": 5000}, node_port=h.registry_node_port),
+                service(ns, "registry", {"registry": 5000, "registry-tls": 5443}, node_port=h.registry_node_port),
             ]
         )
         kubectl("-n", ns, "rollout", "status", "deployment/registry", "--timeout=180s")
@@ -365,17 +437,18 @@ class Stack:
         local = f"127.0.0.1:{push.port}/{ns}"
         pull = f"localhost:{h.registry_node_port}/{ns}"
 
-        # The kernel image of the pin, by the digest the handover names.
-        loaded = _docker("load", "-i", str(self.image_dir / "kernel.tar"))
-        image_id = re.search(r"sha256:[0-9a-f]{64}", loaded)
+        # The kernel image of the pin under the index digest the handover names (all its platforms).
         expected = self.pin["binaries"]["image_manifest_digest"]
-        if not image_id or image_id.group(0) != expected:
-            raise RuntimeError(f"kernel.tar holds {image_id and image_id.group(0)}, the pin names {expected}")
-        tag = f"{local}/kernel-node:{self.pin['short_commit']}"
-        _docker("tag", expected, tag)
-        self.local_tags.append(tag)
-        if _push(tag) != expected:
-            raise RuntimeError("the registry holds the kernel image under another digest than the pin")
+        tls = self.forward(ns, "svc/registry", 5443)
+        pushed = _run([
+            sys.executable, str(OCI_PUSH), "--connect-port", str(tls.port), "--sni-host", reg_name,
+            "--host-header", f"{reg_name}:5443", "--ca-file", str(self.work / "registry-ca.pem"),
+            "push-archive", "--archive", str(self.image_dir / "kernel.tar"), "--repo", f"{ns}/kernel-node",
+            "--tag", self.pin["short_commit"], "--expected-digest", expected,
+        ], timeout=1800).strip()
+        tls.close()
+        if pushed != expected:
+            raise RuntimeError(f"the registry holds the kernel image under {pushed}, the pin names {expected}")
         self.images["kernel"] = f"{pull}/kernel-node@{expected}"
 
         # The key service stand-in of the handover on the controller's distroless base.
@@ -409,7 +482,7 @@ class Stack:
 
     def _postgres(self) -> None:
         h, ns, f = self.host, self.host.namespace, self.host.forgejo
-        db_ca, db_cert, db_key = (b.decode() for b in database_tls(self.pg_names))
+        db_ca, db_cert, db_key = (b.decode() for b in server_tls(self.pg_names))
         # The roots of the base's Forgejo, a ConfigMap of the base, for the controller and the kernel.
         forge_ca = json.loads(kubectl("-n", str(f["namespace"]), "get", "configmap", str(f["caConfigMap"]), "-o", "json"))["data"]["ca.pem"]
         (self.work / "forge-ca.pem").write_text(forge_ca, encoding="utf-8")
@@ -459,29 +532,7 @@ class Stack:
             time.sleep(1)
         public = str(json.loads(first)["keys"][0]["public"])
 
-        node_input, key_list = build_native_kernel_node_input(
-            factory=h.factory,
-            trust_domain=h.trust_domain,
-            controller_svid=pki.controller_svid_id,
-            gateway_svid=pki.gateway_svid_id,
-            stream_svid_pattern=f"spiffe://{h.trust_domain}/stream/{{stream}}",
-            spiffe_bundle_path=f"{KERNEL_SVID_DIR}/svid_bundle.pem",
-            kernel_cert_path=f"{KERNEL_SVID_DIR}/svid.pem",
-            kernel_key_path=f"{KERNEL_SVID_DIR}/svid_key.pem",
-            svid_dir_path=KERNEL_SVID_DIR,
-            forge_repo_slug=self.repo_slug,
-            forge_endpoint=f"{h.forge_host}:443",
-            edge_issuer=pki.oidc_issuer,
-            edge_audience=pki.oidc_audience,
-            edge_keys=pki.edge_keys_doc,
-            key_service_endpoint=f"signer.{ns}.svc.cluster.local:8080",
-            node_public_hex=public,
-        )
-        # The base's Forgejo: the name its certificate carries, and its roots where the chart mounts them.
-        node_input["forge"].update(name=h.forge_host, bundle="/etc/nexus/forge/ca.pem")
-        if "row-quiesce" in self.plants:
-            # Planted: the controller's `stream-quiesce` row is gone from the node input.
-            node_input["calls"] = [c for c in node_input["calls"] if c["call"] != "stream-quiesce"]
+        node_input, key_list = kernel_node_input(h, pki, repo_slug=self.repo_slug, node_public_hex=public, plants=self.plants)
         self.node_input = node_input
         input_path = self.work / "node-input.json"
         input_path.write_text(json.dumps(node_input), encoding="utf-8")
@@ -508,14 +559,14 @@ class Stack:
             "migration": {"role": "kern_node"},
             # The edge keys stand in the input; the key-set sidecar finds no identity service and leaves them.
             "edgeKeys": {"url": f"{origin.group(0) if origin else ''}/keys", "roots": "forge-ca"},
-            "forge": {"endpoint": f"{h.forge_host}:443", "name": h.forge_host, "repositories": [self.repo_slug], "roots": "forge-ca"},
+            "forge": {"endpoint": h.forge_endpoint, "name": h.forge_host, "repositories": [self.repo_slug], "roots": "forge-ca"},
             "callers": [{"podSelector": {}}],
             "egress": {
                 "database": same_ns("postgres", 5432),
                 "dns": [{"to": [{"namespaceSelector": {}}], "ports": [{"port": 53, "protocol": "UDP"}, {"port": 53, "protocol": "TCP"}]}],
                 "forge": [{"to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": str(h.forgejo["namespace"])}},
-                                   "podSelector": {"matchLabels": {"app.kubernetes.io/name": "forgejo"}}}],
-                           "ports": [{"port": 3000, "protocol": "TCP"}]}],
+                                   "podSelector": {"matchLabels": dict(h.forgejo["podLabel"])}}],
+                           "ports": [{"port": int(h.forgejo["targetPort"]), "protocol": "TCP"}]}],
                 "keyService": same_ns("signer", 8080),
                 # The chart asks for the identity service's egress; the probe runs none (its keys are in the input).
                 "issuer": same_ns("identity", 443),
@@ -523,6 +574,7 @@ class Stack:
         }
         values_path = self.work / "kernel-values.yaml"
         values_path.write_text(yaml.safe_dump(values, sort_keys=False), encoding="utf-8")
+        self.made.append(("helm", "kernel"))
         _run(["helm", "install", "kernel", str(chart), "-n", ns, "-f", str(values_path), "--set-file", f"input={input_path}", "--wait", "--timeout", "420s"], timeout=480)
         fwd = self.forward(ns, "svc/kernel-node", 8443)
         self.kernel = NativeKernelStack(
@@ -535,7 +587,7 @@ class Stack:
 
     def _seed_forge(self) -> None:
         ns, f = self.host.namespace, self.host.forgejo
-        fwd = self.forward(str(f["namespace"]), f"svc/{f['service']}", 443)
+        fwd = self.forward(str(f["namespace"]), f"svc/{f['service']}", int(f["port"]))
         forge = RealForgejo(
             work_dir=self.work,
             name=str(f["service"]),
@@ -543,7 +595,7 @@ class Stack:
             cert_path=Path(),
             key_path=Path(),
             ca_path=self.work / "forge-ca.pem",
-            exec_prefix=["kubectl", "-n", str(f["namespace"]), "exec", str(f["pod"]), "-c", "forgejo", "--"],
+            exec_prefix=["kubectl", "-n", str(f["namespace"]), "exec", str(f["pod"]), "-c", str(f["container"]), "--"],
             tls_name=self.host.forge_host,
             admin_user=self.forge_admin,
         )
@@ -592,6 +644,8 @@ class Stack:
         hmac = secrets.token_hex(16) if "webhook-secret" in self.plants else self.hmac
         create_secret(ns, "controller-forge", {"token": self.forge_token, "hmac": hmac})
         role = f"{ns}-workspace-controller"
+        # Absent when the run began (`leftovers`), so this run is their writer.
+        self.made += [("clusterrole", role), ("clusterrolebinding", role)]
         apply(
             [
                 {"apiVersion": "v1", "kind": "ServiceAccount", "metadata": _meta("workspace-controller", ns)},
@@ -627,7 +681,6 @@ class Stack:
             ]
         )
         kernel_url = f"https://kernel-node.{ns}.svc.cluster.local:8443"
-        forge_host = h.forge_host
         env = {
             "WORKSPACE_CONTROLLER_NAMESPACE": ns,
             "WORKSPACE_CONTROLLER_INSTALLATION_NAME": h.installation,
@@ -635,8 +688,8 @@ class Stack:
             "WORKSPACE_CONTROLLER_LABEL_PREFIX": h.label_prefix,
             "WORKSPACE_CONTROLLER_PROBE_ADDR": "0.0.0.0:8081",
             "WORKSPACE_CONTROLLER_WEBHOOK_LISTEN_ADDR": "0.0.0.0:8080",
-            "WORKSPACE_CONTROLLER_GIT_API_URL": f"https://{forge_host}/api/v1",
-            "WORKSPACE_CONTROLLER_GIT_DECLARATION_REPO": f"https://{forge_host}/{self.repo_slug}.git",
+            "WORKSPACE_CONTROLLER_GIT_API_URL": f"https://{h.forge_endpoint}/api/v1",
+            "WORKSPACE_CONTROLLER_GIT_DECLARATION_REPO": f"https://{h.forge_endpoint}/{self.repo_slug}.git",
             "WORKSPACE_CONTROLLER_GIT_STATUS_CONTEXT": "workspace",
             "WORKSPACE_CONTROLLER_GIT_CA_BUNDLE_FILE": "/etc/forge-ca/ca.pem",
             "WORKSPACE_CONTROLLER_GIT_TOKEN_FILE": "/var/run/forge/token",
@@ -732,6 +785,7 @@ class Stack:
             work_dir=self.work,
             timeout_seconds=300,
         )
+        self.made.append(("vcluster", f"vc-{h.stream}"))
         self.vc.create(adapted, chart_version=str(ring["vclusterChart"]["version"]))
         # The vCluster syncs no pod before the host Service of its DNS (charts/boundary) has an address.
         if not _apply_boundary_coredns_service_for_sandbox(self.vc, boundary, namespace=sns, release_name=f"vc-{h.stream}"):
@@ -767,67 +821,68 @@ class Stack:
     # -- teardown ---------------------------------------------------------------------------------
 
     def down(self) -> list[str]:
-        """Removes everything the probe made, each step on its own; returns what could not be removed."""
-        h, ns = self.host, self.host.namespace
+        """Removes what this run made (`made`, and in Forgejo the seed's `made`), newest first, each step
+        on its own so that one failure never keeps the next from running; returns every failed step."""
+        h = self.host
         problems: list[str] = []
 
-        def step(what: str, args: Sequence[str]) -> None:
-            res = subprocess.run(list(args), capture_output=True, text=True, timeout=600, check=False)
-            if res.returncode != 0 and "not found" not in (res.stderr or ""):
-                problems.append(f"{what}: {res.stderr.strip()[:200]}")
+        def step(what: str, fn: Callable[[], Any]) -> None:
+            try:
+                fn()
+            except Exception as exc:  # noqa: BLE001 - every failure is reported, none stops the teardown
+                if "not found" not in str(exc):
+                    problems.append(f"{what}: {str(exc)[:200]}")
 
         if self.forge is not None:
-            problems += self._forge_down()
+            step("Forgejo", lambda: problems.extend(self._forge_down()))
         for fwd in self.forwards:
-            fwd.close()
+            step("port-forward", fwd.close)
         if self.vc is not None:
-            self.vc.stop_port_forward()
-            step("vcluster", ["vcluster", "delete", f"vc-{h.stream}", "-n", h.stream_namespace, "--delete-namespace=false"])
-        step("kernel release", ["helm", "uninstall", "kernel", "-n", ns, "--wait", "--timeout", "180s"])
-        for name in (h.stream_namespace, ns):
-            step(f"namespace {name}", ["kubectl", "delete", "namespace", name, "--ignore-not-found", "--wait=true", "--timeout=420s"])
-        for kind in ("clusterrolebinding", "clusterrole"):
-            step(kind, ["kubectl", "delete", kind, f"{ns}-workspace-controller", "--ignore-not-found"])
+            step("vCluster port-forward", self.vc.stop_port_forward)
+        undo: dict[str, Callable[[str], list[str]]] = {
+            "vcluster": lambda n: ["vcluster", "delete", n, "-n", h.stream_namespace, "--delete-namespace=false"],
+            "helm": lambda n: ["helm", "uninstall", n, "-n", h.namespace, "--wait", "--timeout", "180s"],
+            "namespace": lambda n: ["kubectl", "delete", "namespace", n, "--wait=true", "--timeout=420s"],
+            "clusterrolebinding": lambda n: ["kubectl", "delete", "clusterrolebinding", n],
+            "clusterrole": lambda n: ["kubectl", "delete", "clusterrole", n],
+        }
+        for kind, name in reversed(self.made):
+            step(f"{kind} {name}", lambda kind=kind, name=name: _run(undo[kind](name), timeout=600))
         for tag in self.local_tags:
-            step(f"docker tag {tag}", ["docker", "rmi", tag])
+            step(f"docker tag {tag}", lambda tag=tag: _docker("rmi", tag))
         gnupg = self.work / "gnupg"
         if gnupg.exists():
             # The GPG agent of the signing key lives as long as its home; it goes with the run.
-            subprocess.run(["gpgconf", "--kill", "all"], env=dict(os.environ, GNUPGHOME=str(gnupg)), capture_output=True, timeout=30, check=False)
+            step("gpg-agent", lambda: _run(["gpgconf", "--kill", "all"], env=dict(os.environ, GNUPGHOME=str(gnupg)), timeout=30))
         return problems
 
     def _forge_down(self) -> list[str]:
-        """Removes the probe's repository, organisation, users and admin from the base's Forgejo."""
+        """Removes from the base's Forgejo what this run's seed created, newest first."""
         forge, problems = self.forge, []
         assert forge is not None
-        owner = self.repo_slug.split("/", 1)[0]
-        for what, path in ((f"repository {self.repo_slug}", f"/repos/{self.repo_slug}"), (f"organisation {owner}", f"/orgs/{owner}")):
-            status, _ = forge.api("DELETE", path, user=self.forge_admin)
-            if status not in (204, 404):
-                problems.append(f"Forgejo {what}: {status}")
-        for user in self.users:
-            status, _ = forge.api("DELETE", f"/admin/users/{user}?purge=true", user=self.forge_admin)
-            if status not in (204, 404):
-                problems.append(f"Forgejo user {user}: {status}")
         cli = [*forge.exec_prefix, "forgejo", "admin", "user"]
+        for kind, name in reversed(forge.made):
+            try:
+                if kind in ("repo", "org"):
+                    status, _ = forge.api("DELETE", f"/repos/{name}" if kind == "repo" else f"/orgs/{name}", user=forge.admin_user)
+                    if status not in (204, 404):
+                        problems.append(f"Forgejo {kind} {name}: {status}")
+                    continue
+                res = subprocess.run([*cli, "delete", "--username", name, "--purge"], capture_output=True, text=True, timeout=120, check=False)
+                out = (res.stdout + res.stderr).strip()
+                if res.returncode != 0 and kind == "admin" and "last admin" in out:
+                    # Forgejo keeps its last admin, and the base has none of its own. It stays with a password
+                    # that only this run knew; the next run's admin is no longer the last and goes.
+                    self.forge_admin_kept = name
+                elif res.returncode != 0 and "does not exist" not in out:
+                    problems.append(f"Forgejo {kind} {name}: {out[-200:]}")
+            except Exception as exc:  # noqa: BLE001 - the next object is still removed
+                problems.append(f"Forgejo {kind} {name}: {str(exc)[:200]}")
         listing = subprocess.run([*cli, "list"], capture_output=True, text=True, timeout=120, check=False)
-        names = [ln.split()[1] for ln in listing.stdout.splitlines()[1:] if len(ln.split()) > 1]
-        mine = f"{self.host.prefix}forge-admin"
-        admins = [n for n in names if n == mine or n.startswith(f"{mine}-")]
-        # This run's admin last: the admins of earlier runs go while it still stands.
-        for admin in sorted(admins, key=lambda n: n == self.forge_admin):
-            res = subprocess.run([*cli, "delete", "--username", admin, "--purge"], capture_output=True, text=True, timeout=120, check=False)
-            if res.returncode != 0 and "last admin" in res.stdout + res.stderr:
-                # Forgejo refuses to delete its last admin; the base has none of its own. It stays, and its
-                # password, which only this run knew, goes with the run.
-                self.forge_admin_kept = admin
-            elif res.returncode != 0:
-                problems.append(f"Forgejo admin {admin}: {(res.stdout + res.stderr).strip()[-200:]}")
-        listing = subprocess.run([*cli, "list"], capture_output=True, text=True, timeout=120, check=False)
-        names = [ln.split()[1] for ln in listing.stdout.splitlines()[1:] if len(ln.split()) > 1]
-        left = [n for n in names if n in self.users or ((n == mine or n.startswith(f"{mine}-")) and n != self.forge_admin_kept)]
-        if listing.returncode != 0 or left:
-            problems.append(f"Forgejo still lists {left or listing.stderr.strip()[-200:]}")
+        names = {ln.split()[1] for ln in listing.stdout.splitlines()[1:] if len(ln.split()) > 1}
+        made = {name for kind, name in forge.made if kind in ("user", "admin")} - {self.forge_admin_kept}
+        if listing.returncode != 0 or names & made:
+            problems.append(f"Forgejo still lists {sorted(names & made) or listing.stderr.strip()[-200:]}")
         return problems
 
 
