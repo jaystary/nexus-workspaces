@@ -420,8 +420,9 @@ pub fn extract_webhook_trigger(
         .filter(|s| !s.is_empty())
         .ok_or("missing webhook event name")?;
 
-    // Forgejo 17 sends review deliveries as `pull_request_{approved,rejected,comment}` in
-    // `X-Forgejo-Event` / `X-Gitea-Event` and `pull_request_review_*` only in `X-*-Event-Type`.
+    // Forgejo 17 sends review verdicts as `pull_request_{approved,rejected}` in `X-Forgejo-Event` /
+    // `X-Gitea-Event` (`pull_request_review_*` only in `X-*-Event-Type`). Comments and review
+    // requests change none of the facts the Gate reads, so they fall through to `Ignored`.
     match event {
         "pull_request"
         | "pull_request_base_update"
@@ -429,11 +430,8 @@ pub fn extract_webhook_trigger(
         | "pull_request_review"
         | "pull_request_review_approved"
         | "pull_request_review_rejected"
-        | "pull_request_review_comment"
-        | "pull_request_review_request"
         | "pull_request_approved"
-        | "pull_request_rejected"
-        | "pull_request_comment" => {
+        | "pull_request_rejected" => {
             if let Some(action) = envelope.action.as_deref()
                 && matches!(action, "closed" | "labeled" | "unlabeled" | "assigned")
             {
@@ -1321,17 +1319,26 @@ mod tests {
             }
         );
 
-        // Native Forgejo 17 review delivery: an approval must re-run the Gate.
+        // Native Forgejo 17 review delivery: a verdict re-runs the Gate, a comment does not.
         let forgejo_review = br#"{"action":"reviewed","number":9,"pull_request":{"number":9}}"#;
-        for event in [
-            "pull_request_approved",
-            "pull_request_rejected",
-            "pull_request_comment",
-        ] {
+        for event in ["pull_request_approved", "pull_request_rejected"] {
             assert_eq!(
                 extract_webhook_trigger(Some(event), None, forgejo_review).unwrap(),
                 WebhookTrigger::PullRequest {
                     pr_number: 9,
+                    delivery_id: None,
+                }
+            );
+        }
+        for event in [
+            "pull_request_comment",
+            "pull_request_review_comment",
+            "pull_request_review_request",
+        ] {
+            assert_eq!(
+                extract_webhook_trigger(Some(event), None, forgejo_review).unwrap(),
+                WebhookTrigger::Ignored {
+                    event: event.to_owned(),
                     delivery_id: None,
                 }
             );
