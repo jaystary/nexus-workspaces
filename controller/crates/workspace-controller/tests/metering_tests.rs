@@ -3236,3 +3236,77 @@ async fn test_fail_fast_https_backfill_retry_settle_delay_and_circuit_breaker() 
 
     kernel_srv.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_401_workload_chain_keeps_hour_buffered_and_replays_after_recovery() {
+    let kernel_srv = MockKernelServer::start().await;
+    let kinds = nordwerk_usage_kinds();
+    let bucket = UtcHourBucket::new(2026, 11, 23, 14).unwrap();
+
+    let metrics = StaticMetricsSource::default();
+    metrics.set(
+        "kern",
+        "2026-11-23T14Z",
+        StreamHostMetrics {
+            pods: vec![PodMetricSample {
+                pod_name: "vc-kern-0".to_owned(),
+                task_label: Some("betrieb".to_owned()),
+                ownership: PodOwnership::LayerOwned,
+                cpu_millicore_seconds: 2_500,
+                memory_mib_seconds: 1_200,
+            }],
+            pvcs: Vec::new(),
+            own_pool_nodes: Vec::new(),
+        },
+    );
+
+    let cfg = make_config(
+        "nordwerk-eu",
+        "nordwerk",
+        "ws.nordwerk.example.org",
+        &kernel_srv.base_url(),
+        "http://127.0.0.1:9090/api/v1/query",
+        kinds.clone(),
+        24,
+        1024,
+    );
+    let discovery = FakeDiscovery::new(vec![make_stream_target(
+        "kern",
+        Lifecycle::Active,
+        PoolKind::Shared,
+        true,
+    )]);
+    let client = make_kernel_client(&cfg);
+    let clock = TestClock::at_iso("2026-11-23T15:02:00Z");
+
+    let mut reconciler = MeteringReconciler::new(cfg, discovery, metrics, client, clock).unwrap();
+
+    // Simulate SPIFFE trust-bundle rotation lag (`401 {"refused":"workload-chain"}`):
+    // MUST stay buffered (`deferred == 1`, `pending_len == 1`, `failed_permanent == 0`) rather
+    // than permanently dropping the billing hour!
+    kernel_srv.set_forced_append_response(Some((
+        "401 Unauthorized",
+        r#"{"refused":"workload-chain"}"#,
+    )));
+    let rep_401 = reconciler.reconcile_hour(bucket).await.unwrap();
+    assert_eq!(rep_401.deferred, 1);
+    assert_eq!(rep_401.failed_permanent, 0);
+    assert_eq!(reconciler.pending_len(), 1);
+    assert!(kernel_srv.journal().is_empty());
+
+    // Once trust bundle catches up, flushing pending books the exact original UTC hour!
+    kernel_srv.set_forced_append_response(None);
+    let rep_recovered = reconciler.flush_pending().await;
+    assert_eq!(rep_recovered.accepted, 1);
+    assert_eq!(reconciler.pending_len(), 0);
+    verify_standing_task_journal_invariant(
+        &kernel_srv.journal(),
+        "kern",
+        "2026-11-23T14Z",
+        &kinds.cpu.name,
+        2_500,
+    )
+    .unwrap();
+
+    kernel_srv.shutdown().await;
+}

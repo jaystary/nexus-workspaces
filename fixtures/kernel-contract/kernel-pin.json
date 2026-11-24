@@ -20,6 +20,8 @@
         "caller-both",
         "token-missing",
         "token-audience",
+        "token-expired",
+        "token-early",
         "workload-chain",
         "workload-expired",
         "workload-early",

@@ -472,7 +472,12 @@ fn classify_usage_append_error(status: u16, body: &[u8], request_key: &str) -> M
             }
         }
         KernelErrorEnvelope::Refused { refused } => {
-            if classify_kernel_refusal(status, &refused) == ErrorClass::Unavailable {
+            // Every HTTP 401 refusal (including trust-bundle lag `workload-chain` or SVID/token
+            // rotation) is a caller-authentication failure rather than a payload error: keep the
+            // completed UTC hour buffered for retry so billing data is never dropped. Only 403
+            // (`usage-denied`, `stream-denied`) rejects permanently.
+            if status == 401 || classify_kernel_refusal(status, &refused) == ErrorClass::Unavailable
+            {
                 MeteringError::KernelUnavailable {
                     operation: "usage_append",
                     status_code: Some(status),

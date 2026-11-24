@@ -5,9 +5,9 @@
 //!
 //! Connects Stream lifecycle transitions (`active <-> draining -> sleeping|detached`) to:
 //! - `K4` read-only PR activity gating ([`activity::evaluate_pr_quiesce_gate`]): verifies
-//!   `quiesced == true && runs == 0 && holds == 0 && timers == 0` via `stream-open` before any
-//!   `usesKernel: true` Stream sleeps or detaches (`B-05`, `W34`), failing closed on any open
-//!   work, unconfirmed quiesce, identity mismatch, or kernel outage.
+//!   `quiesced == true && runs.is_empty() && holds.is_empty() && timers.is_empty()` via
+//!   `stream-open` before any `usesKernel: true` Stream sleeps or detaches (`B-05`, `W34`), failing
+//!   closed on any open work, unconfirmed quiesce, malformed response, or kernel outage.
 //! - `K5` merge/lifecycle quiesce & resume reconciliation ([`reconciler::QuiesceReconciler`]):
 //!   repeatedly calls idempotent `stream-quiesce` on `draining` and `stream-resume` on `active`
 //!   with bounded exponential backoff until confirmed, holds quiesce while `sleeping`/`detached`,

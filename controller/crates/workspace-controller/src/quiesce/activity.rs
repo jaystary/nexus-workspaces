@@ -5,10 +5,10 @@
 //! Evaluates `base`-vs-`head` Stream declarations during pull-request gating:
 //! - For every `usesKernel: true` Stream transitioning from `draining` to `sleeping` or
 //!   `detached`, performs a read-only `stream_open(factory, stream)` query and passes ONLY when
-//!   `status.factory == factory && status.stream == stream && status.quiesced && status.runs == 0
-//!   && status.holds == 0 && status.timers == 0` (`B-05`, `W34`).
+//!   `status.quiesced && status.runs.is_empty() && status.holds.is_empty()
+//!   && status.timers.is_empty()` (`B-05`, `W34`, `nexus_v2#139`).
 //! - Fails closed with explicit structured finding codes on any open run/hold/timer, unconfirmed
-//!   quiesce, echoed identity mismatch, or kernel outage (`503`/timeout/malformed JSON).
+//!   quiesce, malformed response, `403 stream-open-denied`, or kernel outage (`503`/timeout).
 //! - Guarantees ZERO kernel calls for `usesKernel: false` Streams across all transitions.
 //! - Provides defense-in-depth refusals matching `WS4b` if a PR attempts to bypass `draining` by
 //!   disabling `usesKernel: true -> false` while `active`/`draining`, transitioning `active ->
@@ -96,8 +96,8 @@ impl QuiesceGateReport {
 /// - Read-only: calls ONLY `client.stream_open(factory, stream)` — never `stream_quiesce`,
 ///   `stream_resume`, or `Stop`.
 /// - Zero kernel calls for `usesKernel: false` Streams across every lifecycle transition.
-/// - Fail-closed on unconfirmed quiesce (`quiesced == false`), open runs/holds/timers, response
-///   identity mismatch, invalid input, or any kernel transport/HTTP/timeout/JSON error.
+/// - Fail-closed on unconfirmed quiesce (`quiesced == false`), open runs/holds/timers, malformed
+///   response, invalid input, or any kernel transport/HTTP/timeout/JSON error.
 pub async fn evaluate_pr_quiesce_gate<C: KernelQuiesceClient>(
     factory: &str,
     base_streams: &BTreeMap<String, StreamSpec>,
