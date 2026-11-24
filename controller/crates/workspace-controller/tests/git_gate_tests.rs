@@ -1536,7 +1536,14 @@ async fn end_to_end_hmac_overlap_forged_payload_valid_invalid_closed_and_503_fai
     assert_eq!(kernel.requests()[0].body.pull_request, 12);
     assert_eq!(kernel.requests()[0].body.base_sha, base_sha);
     assert_eq!(kernel.requests()[0].body.head_sha, head_valid_resize);
-    assert!(kernel.requests()[0].evidence.is_empty());
+    assert!(
+        !serde_json::to_value(&kernel.requests()[0])
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .contains_key("evidence"),
+        "post-#140 CodeGateRequest must never emit request evidence"
+    );
     // M5: 7 declaration files in base + 7 in head, 6 identical by blob SHA -> only 8 raw fetches!
     assert_eq!(
         git_srv.raw_fetch_count(),

@@ -16,11 +16,7 @@
 //!   - Every other unrecognized `400`/`409` (`node-call-unknown`, `journal-stale`, `usage-overflow`, opaque `409`, etc.), `3xx`, `404`, `408`, `413`, `429`, `5xx` -> [`MeteringError::KernelUnavailable`] (never drops a completed hour on an unknown answer)
 //! - No `/v1/stream-tasks` endpoint exists in `nexus_v2#138`; task-lookup filtering is strictly
 //!   optional and defaults to booking all host pod/PVC/own-pool-node usage kinds under
-//!   `betrieb/<stream>`.
-//!
-//! shortcut: reconcile against final merged `nexus_v2#138` `openapi.json` once `N51b` lands on
-//! `nexus_v2@main` and swap transport framing onto `nexus-client` in `WS-INT-4`; revisit optional
-//! task-lookup filtering once the owner decides on host-vs-run usage kinds.
+//!   `betrieb/<stream>` until an owner decision on host-vs-run usage kind separation.
 
 use core::future::Future;
 use std::collections::{BTreeMap, BTreeSet};
@@ -33,9 +29,8 @@ use workspace_model::quantities::{is_factory_name, is_usage_kind_name};
 
 use crate::gate::mtls::ReloadingSpiffeClientConfig;
 use crate::kernel_transport::{
-    BearerTokenSource, HttpKernelTransport, KernelErrorEnvelope, KernelTransport,
-    KernelTransportConfig, KernelTransportError, KernelWireRequest, MAX_CANONICAL_INT,
-    parse_kernel_error_envelope,
+    HttpKernelTransport, KernelErrorEnvelope, KernelTransport, KernelTransportConfig,
+    KernelTransportError, KernelWireRequest, MAX_CANONICAL_INT, parse_kernel_error_envelope,
 };
 use crate::metering::MeteringError;
 use crate::metering::buffer::{UtcHourBucket, parse_idempotency_key};
@@ -355,14 +350,11 @@ pub trait KernelMeteringClient: Send + Sync {
     ) -> impl Future<Output = Result<UsageAppendOutcome, MeteringError>> + Send;
 }
 
-/// Kernel `K3` (`nexus_v2#138`) Client API adapter backed by the shared [`HttpKernelTransport`]
-/// (`SpiffeMtls` primary, opt-in `BearerHttp` pre-`N51a`).
+/// Kernel `K3` (`nexus_v2#138`) Client API adapter backed by the shared TLS 1.3 SPIFFE
+/// X.509-SVID mTLS [`HttpKernelTransport`].
 ///
 /// Never calls a nonexistent `/v1/stream-tasks` endpoint and never sends a custom
 /// `Idempotency-Key` HTTP header (`key` is carried strictly inside the JSON body per `#138`).
-///
-/// shortcut: align against final merged `nexus_v2#138` `openapi.json` once `N51b` merges onto
-/// `nexus_v2@main` and swap transport framing onto `nexus-client` in `WS-INT-4`.
 #[derive(Clone)]
 pub struct HttpKernelMeteringClient {
     transport: HttpKernelTransport,
@@ -378,21 +370,6 @@ impl HttpKernelMeteringClient {
     ) -> Result<Self, MeteringError> {
         validate_http_timeout(timeout)?;
         let transport = HttpKernelTransport::spiffe_mtls(base_url, mtls, timeout)
-            .map_err(map_config_transport_err)?
-            .with_max_response_bytes(MAX_KERNEL_METERING_RESPONSE_BYTES)
-            .map_err(map_config_transport_err)?;
-        Ok(Self { transport })
-    }
-
-    /// Constructs an explicit opt-in loopback-only pre-`N51a` / test [`HttpKernelMeteringClient`]
-    /// sending `Authorization: Bearer <jwt>` over numeric loopback `http://127.0.0.1` / `http://[::1]`.
-    pub fn new_bearer_http(
-        base_url: &str,
-        token_source: BearerTokenSource,
-        timeout: Duration,
-    ) -> Result<Self, MeteringError> {
-        validate_http_timeout(timeout)?;
-        let transport = HttpKernelTransport::bearer_http(base_url, token_source, None, timeout)
             .map_err(map_config_transport_err)?
             .with_max_response_bytes(MAX_KERNEL_METERING_RESPONSE_BYTES)
             .map_err(map_config_transport_err)?;
@@ -477,9 +454,8 @@ fn classify_usage_append_error(status: u16, body: &[u8], request_key: &str) -> M
                 };
             }
             // Drop the hour ONLY on explicit payload contract rejections (`usage-kind-unknown`,
-            // `node-request-invalid`). Keep every other 400/409 (including `node-call-unknown`
-            // before `#138` merges, `journal-stale`, `usage-overflow`) and all 408/413/503
-            // responses buffered!
+            // `node-request-invalid`). Keep every other 400/409 (including `node-call-unknown`,
+            // `journal-stale`, `usage-overflow`) and all 408/413/503 responses buffered!
             if status == 400
                 && matches!(code.as_str(), "usage-kind-unknown" | "node-request-invalid")
             {
@@ -546,7 +522,7 @@ pub(crate) fn map_config_transport_err(err: KernelTransportError) -> MeteringErr
         }
         KernelTransportError::AuthModeConflict => MeteringError::InvalidConfig {
             field: "kernelAuth",
-            reason: "cannot combine SPIFFE mTLS and Bearer token (K2 XOR)",
+            reason: "kernel Bearer token or non-SPIFFE CA bundle configuration is retired (K2 requires SPIFFE mTLS)",
         },
         KernelTransportError::Mtls(_) => MeteringError::InvalidConfig {
             field: "spiffeMtls",
@@ -566,7 +542,7 @@ fn map_runtime_transport_err(err: KernelTransportError) -> MeteringError {
         }
         KernelTransportError::AuthModeConflict => MeteringError::InvalidConfig {
             field: "kernelAuth",
-            reason: "cannot combine SPIFFE mTLS and Bearer token (K2 XOR)",
+            reason: "kernel Bearer token or non-SPIFFE CA bundle configuration is retired (K2 requires SPIFFE mTLS)",
         },
         KernelTransportError::RequestTooLarge { .. } => MeteringError::InvalidRequest {
             field: "usage_append",
@@ -575,7 +551,6 @@ fn map_runtime_transport_err(err: KernelTransportError) -> MeteringError {
         KernelTransportError::ResponseTooLarge { .. }
         | KernelTransportError::MalformedResponse { .. }
         | KernelTransportError::Mtls(_)
-        | KernelTransportError::BearerTokenUnavailable { .. }
         | KernelTransportError::ConnectFailed
         | KernelTransportError::TlsHandshakeFailed
         | KernelTransportError::Timeout
@@ -1372,7 +1347,7 @@ mod tests {
             );
         }
 
-        // Unrecognized 400 codes (`node-call-unknown` against 9bc016e, `journal-stale`, etc.),
+        // Unrecognized 400 codes (`node-call-unknown`, `journal-stale`, etc.),
         // redirects (`307`), proxy `404`, and `503` MUST remain buffered as `KernelUnavailable`.
         for (status, body) in [
             (

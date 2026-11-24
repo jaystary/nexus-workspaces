@@ -13,9 +13,11 @@
     reason = "integration contract test helpers, fixtures, and assertions"
 )]
 
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{self, BufRead, BufReader};
+use std::io::{BufRead, BufReader};
 use std::net::{SocketAddr, TcpListener as StdTcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -26,10 +28,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use aws_lc_rs::digest;
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
-use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use rustls::server::WebPkiClientVerifier;
-use rustls::{RootCertStore, ServerConfig};
+use common::{EphemeralSpiffePki, TempDirGuard, base64url_encode, read_tls_http1_request};
+use rustls::ServerConfig;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -37,14 +37,12 @@ use tokio::task::JoinHandle;
 use workspace_controller::gate::{
     AsyncTlsServerStream, CellKeyList, CodeChangeBody, CodeGateRequest, CodeGateResponse,
     GateRuleResult, HttpKernelGateClient, KernelGateClient, KernelGateError,
-    ReloadingSpiffeClientConfig, SignedFactBlock, SpiffeMtlsConfig, compute_fact_block_digest,
-    verify_exact_spiffe_uri_san, verify_fact_block_signature,
+    ReloadingSpiffeClientConfig, SpiffeMtlsConfig, verify_exact_spiffe_uri_san,
 };
 use workspace_controller::kernel_transport::{
-    BearerTokenSource, HttpKernelTransport, KernelErrorEnvelope, KernelTransport,
-    KernelTransportConfig, KernelTransportError, KernelWireRequest, canonical_json_bytes,
-    classify_kernel_refusal, decode_lowercase_hex, encode_lowercase_hex,
-    parse_kernel_error_envelope,
+    HttpKernelTransport, KernelErrorEnvelope, KernelTransport, KernelTransportConfig,
+    KernelTransportError, KernelWireRequest, canonical_json_bytes, classify_kernel_refusal,
+    encode_lowercase_hex, parse_kernel_error_envelope,
 };
 use workspace_controller::metering::{
     HttpKernelMeteringClient, KernelMeteringClient, MeteringError, UsageAppendOutcome,
@@ -55,9 +53,7 @@ use workspace_controller::quiesce::{
     QuiesceError, StreamIdentityRequest, StreamOpenStatus, StreamQuiesceRequest,
 };
 use workspace_model::domain::StreamName;
-use workspace_model::error::{ErrorClass, Redacted};
-
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+use workspace_model::error::ErrorClass;
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -70,32 +66,6 @@ fn repo_root() -> PathBuf {
 
 fn kernel_contract_dir() -> PathBuf {
     repo_root().join("fixtures").join("kernel-contract")
-}
-
-struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    fn new(prefix: &str) -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("{prefix}-{}-{nanos}-{seq}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
 }
 
 struct ChildGuard(Option<Child>);
@@ -116,404 +86,6 @@ impl Drop for ChildGuard {
             let _ = child.kill();
             let _ = child.wait();
         }
-    }
-}
-
-fn base64url_encode(data: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let b0 = usize::from(chunk[0]);
-        let b1 = if chunk.len() > 1 {
-            usize::from(chunk[1])
-        } else {
-            0
-        };
-        let b2 = if chunk.len() > 2 {
-            usize::from(chunk[2])
-        } else {
-            0
-        };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(char::from(TABLE[(triple >> 18) & 0x3f]));
-        out.push(char::from(TABLE[(triple >> 12) & 0x3f]));
-        if chunk.len() > 1 {
-            out.push(char::from(TABLE[(triple >> 6) & 0x3f]));
-        }
-        if chunk.len() > 2 {
-            out.push(char::from(TABLE[triple & 0x3f]));
-        }
-    }
-    out
-}
-
-fn base64_std_encode(data: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let b0 = usize::from(chunk[0]);
-        let b1 = if chunk.len() > 1 {
-            usize::from(chunk[1])
-        } else {
-            0
-        };
-        let b2 = if chunk.len() > 2 {
-            usize::from(chunk[2])
-        } else {
-            0
-        };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(char::from(TABLE[(triple >> 18) & 0x3f]));
-        out.push(char::from(TABLE[(triple >> 12) & 0x3f]));
-        if chunk.len() > 1 {
-            out.push(char::from(TABLE[(triple >> 6) & 0x3f]));
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(char::from(TABLE[triple & 0x3f]));
-        } else {
-            out.push('=');
-        }
-    }
-    out
-}
-
-fn encode_pem(label: &str, der: &[u8]) -> String {
-    let b64 = base64_std_encode(der);
-    let mut pem = format!("-----BEGIN {label}-----\n");
-    for chunk in b64.as_bytes().chunks(64) {
-        pem.push_str(core::str::from_utf8(chunk).unwrap());
-        pem.push('\n');
-    }
-    pem.push_str(&format!("-----END {label}-----\n"));
-    pem
-}
-
-fn pkcs8_pem_label() -> String {
-    ["PRI", "VATE", " KEY"].concat()
-}
-
-// ---------------------------------------------------------------------------
-// Minimal ephemeral Ed25519 X.509 v3 SPIFFE PKI helper for TLS 1.3 mTLS proofs
-// ---------------------------------------------------------------------------
-
-fn der_tlv(tag: u8, value: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(value.len() + 5);
-    out.push(tag);
-    let len = value.len();
-    if len < 128 {
-        out.push(u8::try_from(len).unwrap());
-    } else if len <= 0xff {
-        out.push(0x81);
-        out.push(u8::try_from(len).unwrap());
-    } else {
-        out.push(0x82);
-        out.push(u8::try_from(len >> 8).unwrap());
-        out.push(u8::try_from(len & 0xff).unwrap());
-    }
-    out.extend_from_slice(value);
-    out
-}
-
-fn der_seq(parts: &[Vec<u8>]) -> Vec<u8> {
-    let mut inner = Vec::new();
-    for p in parts {
-        inner.extend_from_slice(p);
-    }
-    der_tlv(0x30, &inner)
-}
-
-fn der_oid(oid_bytes: &[u8]) -> Vec<u8> {
-    der_tlv(0x06, oid_bytes)
-}
-
-fn der_bit_string(bytes: &[u8]) -> Vec<u8> {
-    let mut v = Vec::with_capacity(bytes.len() + 1);
-    v.push(0x00);
-    v.extend_from_slice(bytes);
-    der_tlv(0x03, &v)
-}
-
-fn der_ed25519_alg_id() -> Vec<u8> {
-    der_seq(&[der_oid(&[0x2B, 0x65, 0x70])])
-}
-
-fn der_cn_name(cn: &str) -> Vec<u8> {
-    let attr = der_seq(&[der_oid(&[0x55, 0x04, 0x03]), der_tlv(0x0C, cn.as_bytes())]);
-    let rdn = der_tlv(0x31, &attr);
-    der_seq(&[rdn])
-}
-
-fn der_validity() -> Vec<u8> {
-    der_seq(&[
-        der_tlv(0x17, concat!("200101", "000000Z").as_bytes()),
-        der_tlv(0x17, concat!("350101", "000000Z").as_bytes()),
-    ])
-}
-
-fn der_extension(oid: &[u8], critical: bool, value: &[u8]) -> Vec<u8> {
-    let mut parts = vec![der_oid(oid)];
-    if critical {
-        parts.push(der_tlv(0x01, &[0xFF]));
-    }
-    parts.push(der_tlv(0x04, value));
-    der_seq(&parts)
-}
-
-fn sign_x509_v3_ed25519(
-    serial: u8,
-    issuer_cn: &str,
-    subject_cn: &str,
-    subject_pubkey: &[u8],
-    extensions: &[Vec<u8>],
-    signer: &Ed25519KeyPair,
-) -> Vec<u8> {
-    let version = der_tlv(0xA0, &der_tlv(0x02, &[2]));
-    let serial_num = der_tlv(0x02, &[serial]);
-    let alg = der_ed25519_alg_id();
-    let issuer = der_cn_name(issuer_cn);
-    let validity = der_validity();
-    let subject = der_cn_name(subject_cn);
-    let spki = der_seq(&[alg.clone(), der_bit_string(subject_pubkey)]);
-    let exts_seq = der_seq(extensions);
-    let exts_wrap = der_tlv(0xA3, &exts_seq);
-
-    let tbs = der_seq(&[
-        version,
-        serial_num,
-        alg.clone(),
-        issuer,
-        validity,
-        subject,
-        spki,
-        exts_wrap,
-    ]);
-    let sig = signer.sign(&tbs);
-    der_seq(&[tbs, alg, der_bit_string(sig.as_ref())])
-}
-
-struct EphemeralSpiffePki {
-    ca_cn: String,
-    ca_kp: Ed25519KeyPair,
-    ca_cert_pem: String,
-    server_cert_pem: String,
-    server_key_pem: String,
-    client_cert_pem: String,
-    client_key_pem: String,
-}
-
-impl EphemeralSpiffePki {
-    fn generate(ca_cn: &str, server_spiffe_id: &str, client_spiffe_id: &str) -> Self {
-        let rng = SystemRandom::new();
-        let ca_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
-        let ca_kp = Ed25519KeyPair::from_pkcs8(ca_pkcs8.as_ref()).unwrap();
-
-        let ca_bc = der_extension(
-            &[0x55, 0x1D, 0x13],
-            true,
-            &der_seq(&[der_tlv(0x01, &[0xFF])]),
-        );
-        let ca_ku = der_extension(&[0x55, 0x1D, 0x0F], true, &[0x03, 0x02, 0x01, 0x06]);
-        let ca_der = sign_x509_v3_ed25519(
-            1,
-            ca_cn,
-            ca_cn,
-            ca_kp.public_key().as_ref(),
-            &[ca_bc, ca_ku],
-            &ca_kp,
-        );
-
-        let (server_cert_der, server_key_pkcs8) = Self::issue_svid(
-            &rng,
-            &ca_kp,
-            ca_cn,
-            2,
-            "kernel-node",
-            server_spiffe_id,
-            true,
-        );
-        let (client_cert_der, client_key_pkcs8) = Self::issue_svid(
-            &rng,
-            &ca_kp,
-            ca_cn,
-            3,
-            "workspace-controller",
-            client_spiffe_id,
-            false,
-        );
-
-        let key_label = pkcs8_pem_label();
-        Self {
-            ca_cn: ca_cn.to_owned(),
-            ca_kp,
-            ca_cert_pem: encode_pem("CERTIFICATE", &ca_der),
-            server_cert_pem: encode_pem("CERTIFICATE", &server_cert_der),
-            server_key_pem: encode_pem(&key_label, &server_key_pkcs8),
-            client_cert_pem: encode_pem("CERTIFICATE", &client_cert_der),
-            client_key_pem: encode_pem(&key_label, &client_key_pkcs8),
-        }
-    }
-
-    fn issue_extra_client_svid(
-        &self,
-        serial: u8,
-        subject_cn: &str,
-        spiffe_id: &str,
-    ) -> (String, String) {
-        let rng = SystemRandom::new();
-        let (cert_der, key_pkcs8) = Self::issue_svid(
-            &rng,
-            &self.ca_kp,
-            &self.ca_cn,
-            serial,
-            subject_cn,
-            spiffe_id,
-            false,
-        );
-        let key_label = pkcs8_pem_label();
-        (
-            encode_pem("CERTIFICATE", &cert_der),
-            encode_pem(&key_label, &key_pkcs8),
-        )
-    }
-
-    fn issue_dns_server_cert(&self, serial: u8, dns_name: &str) -> (String, String) {
-        let rng = SystemRandom::new();
-        let leaf_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
-        let leaf_kp = Ed25519KeyPair::from_pkcs8(leaf_pkcs8.as_ref()).unwrap();
-
-        let bc = der_extension(&[0x55, 0x1D, 0x13], true, &der_seq(&[]));
-        let ku = der_extension(&[0x55, 0x1D, 0x0F], true, &[0x03, 0x02, 0x07, 0x80]);
-        let eku = der_extension(
-            &[0x55, 0x1D, 0x25],
-            false,
-            &der_seq(&[der_oid(&[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01])]),
-        );
-        let san = der_extension(
-            &[0x55, 0x1D, 0x11],
-            false,
-            &der_seq(&[der_tlv(0x82, dns_name.as_bytes())]),
-        );
-        let cert_der = sign_x509_v3_ed25519(
-            serial,
-            &self.ca_cn,
-            dns_name,
-            leaf_kp.public_key().as_ref(),
-            &[bc, ku, eku, san],
-            &self.ca_kp,
-        );
-        let key_label = pkcs8_pem_label();
-        (
-            encode_pem("CERTIFICATE", &cert_der),
-            encode_pem(&key_label, leaf_pkcs8.as_ref()),
-        )
-    }
-
-    fn write_server_files(&self, dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
-        let cert = dir.join("kernel-svid.pem");
-        let key = dir.join("kernel-svid.key");
-        let bundle = dir.join("spiffe-bundle.pem");
-        fs::write(&cert, &self.server_cert_pem).unwrap();
-        fs::write(&key, &self.server_key_pem).unwrap();
-        fs::write(&bundle, &self.ca_cert_pem).unwrap();
-        (cert, key, bundle)
-    }
-
-    fn build_tls13_https_server_config_no_client_auth(
-        cert_pem: &str,
-        key_pem: &str,
-    ) -> Arc<ServerConfig> {
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let server_certs: Vec<CertificateDer<'static>> =
-            CertificateDer::pem_slice_iter(cert_pem.as_bytes())
-                .map(Result::unwrap)
-                .collect();
-        let server_key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).unwrap();
-        let cfg = ServerConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(server_certs, server_key)
-            .unwrap();
-        Arc::new(cfg)
-    }
-
-    fn issue_svid(
-        rng: &SystemRandom,
-        ca_kp: &Ed25519KeyPair,
-        ca_cn: &str,
-        serial: u8,
-        subject_cn: &str,
-        spiffe_id: &str,
-        is_server: bool,
-    ) -> (Vec<u8>, Vec<u8>) {
-        let leaf_pkcs8 = Ed25519KeyPair::generate_pkcs8(rng).unwrap();
-        let leaf_kp = Ed25519KeyPair::from_pkcs8(leaf_pkcs8.as_ref()).unwrap();
-
-        let bc = der_extension(&[0x55, 0x1D, 0x13], true, &der_seq(&[]));
-        let ku = der_extension(&[0x55, 0x1D, 0x0F], true, &[0x03, 0x02, 0x07, 0x80]);
-        let eku_oid = if is_server {
-            vec![0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]
-        } else {
-            vec![0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02]
-        };
-        let eku = der_extension(&[0x55, 0x1D, 0x25], false, &der_seq(&[der_oid(&eku_oid)]));
-        let san = der_extension(
-            &[0x55, 0x1D, 0x11],
-            false,
-            &der_seq(&[der_tlv(0x86, spiffe_id.as_bytes())]),
-        );
-
-        let cert_der = sign_x509_v3_ed25519(
-            serial,
-            ca_cn,
-            subject_cn,
-            leaf_kp.public_key().as_ref(),
-            &[bc, ku, eku, san],
-            ca_kp,
-        );
-        (cert_der, leaf_pkcs8.as_ref().to_vec())
-    }
-
-    fn write_client_files(&self, dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
-        let cert = dir.join("svid.pem");
-        let key = dir.join("svid.key");
-        let bundle = dir.join("bundle.pem");
-        fs::write(&cert, &self.client_cert_pem).unwrap();
-        fs::write(&key, &self.client_key_pem).unwrap();
-        fs::write(&bundle, &self.ca_cert_pem).unwrap();
-        (cert, key, bundle)
-    }
-
-    fn build_tls13_mtls_server_config(&self) -> Arc<ServerConfig> {
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let ca_certs: Vec<CertificateDer<'static>> =
-            CertificateDer::pem_slice_iter(self.ca_cert_pem.as_bytes())
-                .map(Result::unwrap)
-                .collect();
-        let mut roots = RootCertStore::empty();
-        let (added, _) = roots.add_parsable_certificates(ca_certs);
-        assert_eq!(added, 1);
-
-        let client_verifier =
-            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
-                .build()
-                .unwrap();
-
-        let server_certs: Vec<CertificateDer<'static>> =
-            CertificateDer::pem_slice_iter(self.server_cert_pem.as_bytes())
-                .map(Result::unwrap)
-                .collect();
-        let server_key = PrivateKeyDer::from_pem_slice(self.server_key_pem.as_bytes()).unwrap();
-
-        let cfg = ServerConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
-            .with_client_cert_verifier(client_verifier)
-            .with_single_cert(server_certs, server_key)
-            .unwrap();
-        Arc::new(cfg)
     }
 }
 
@@ -828,53 +400,17 @@ fn kernel_pin_and_gate_openapi_subset_match_serialized_dtos() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn offline_live_vectors_ed25519_fact_block_and_gate_receipt_verification() {
+fn offline_live_vectors_ed25519_gate_receipt_verification() {
     let raw = fs::read_to_string(kernel_contract_dir().join("gate-live-vectors.json")).unwrap();
     let doc: Value = serde_json::from_str(&raw).unwrap();
 
-    // 1. Verify live captured `block_digest` and Ed25519 `Kind::FactBlock` signature.
-    let fb = &doc["fact_block_vector"];
-    let facts_map = fb["facts"].as_object().unwrap().clone();
-    let digest_bytes = compute_fact_block_digest(
-        fb["block"].as_str().unwrap(),
-        fb["factory"].as_str().unwrap(),
-        fb["key"].as_str().unwrap(),
-        &facts_map,
-    )
-    .unwrap();
-    assert_eq!(
-        encode_lowercase_hex(&digest_bytes),
-        fb["block_digest_hex"].as_str().unwrap()
-    );
-
-    let signed_block = SignedFactBlock {
-        key: fb["key"].as_str().unwrap().to_owned(),
-        facts: facts_map,
-        sig: fb["sig"].as_str().unwrap().to_owned(),
-    };
-    let check_pub: [u8; 32] = decode_lowercase_hex(fb["public_key_hex"].as_str().unwrap())
-        .unwrap()
-        .try_into()
-        .unwrap();
-    verify_fact_block_signature(
-        fb["block"].as_str().unwrap(),
-        fb["factory"].as_str().unwrap(),
-        &signed_block,
-        &check_pub,
-    )
-    .unwrap();
-
-    // Tampering factory or facts must fail signature verification.
+    // Confirm dead pre-#140 fact-block vectors have been retired from the fixture.
     assert!(
-        verify_fact_block_signature("check", "other-factory", &signed_block, &check_pub).is_err()
+        doc.get("fact_block_vector").is_none(),
+        "pre-#140 fact_block_vector must be retired from gate-live-vectors.json"
     );
-    let mut tampered_block = signed_block;
-    tampered_block
-        .facts
-        .insert("ok".to_owned(), Value::Bool(false));
-    assert!(verify_fact_block_signature("check", "nordwerk", &tampered_block, &check_pub).is_err());
 
-    // 2. Verify EVERY live captured `POST /v1/gate` `200` receipt signature via CellKeyList.
+    // Verify EVERY live captured `POST /v1/gate` `200` receipt signature via CellKeyList.
     let key_list_bytes = serde_json::to_vec(&doc["keys_list"]).unwrap();
     let key_list = CellKeyList::from_json_bytes(&key_list_bytes).unwrap();
 
@@ -1072,52 +608,6 @@ struct RecordedMtlsCall {
     path: String,
     headers: BTreeMap<String, String>,
     body: Value,
-}
-
-async fn read_tls_http1_request(
-    tls: &mut AsyncTlsServerStream,
-) -> io::Result<(String, String, BTreeMap<String, String>, Vec<u8>)> {
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 4096];
-    let header_end = loop {
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos;
-        }
-        let n = tls.read_plaintext(&mut chunk).await?;
-        if n == 0 {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof"));
-        }
-        buf.extend_from_slice(&chunk[..n]);
-    };
-    let head_str = String::from_utf8(buf[..header_end].to_vec()).unwrap();
-    let mut lines = head_str.split("\r\n");
-    let req_line = lines.next().unwrap_or("");
-    let mut parts = req_line.split_whitespace();
-    let method = parts.next().unwrap_or("").to_owned();
-    let path = parts.next().unwrap_or("").to_owned();
-
-    let mut headers = BTreeMap::new();
-    let mut content_len = 0usize;
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            let lower = k.trim().to_ascii_lowercase();
-            let val = v.trim().to_owned();
-            if lower == "content-length" {
-                content_len = val.parse::<usize>().unwrap_or(0);
-            }
-            headers.insert(lower, val);
-        }
-    }
-    let mut body = buf[header_end + 4..].to_vec();
-    while body.len() < content_len {
-        let n = tls.read_plaintext(&mut chunk).await?;
-        if n == 0 {
-            break;
-        }
-        body.extend_from_slice(&chunk[..n]);
-    }
-    body.truncate(content_len);
-    Ok((method, path, headers, body))
 }
 
 struct UnifiedMtlsMockKernel {
@@ -1625,11 +1115,11 @@ async fn shared_spiffe_mtls_transport_serves_ws8a_ws8b_and_ws8c_with_strict_wire
 }
 
 // ---------------------------------------------------------------------------
-// Test 4: Auth XOR conflict (`SpiffeMtls` XOR `BearerHttp`) & URL guards
+// Test 4: SPIFFE-only transport URL guards & retired Bearer env rejection
 // ---------------------------------------------------------------------------
 
 #[test]
-fn kernel_transport_auth_xor_conflict_and_scheme_guards() {
+fn kernel_transport_spiffe_only_and_retired_bearer_env_guards() {
     let spiffe = SpiffeMtlsConfig::new(
         PathBuf::from("svid.pem"),
         PathBuf::from("svid.key"),
@@ -1639,86 +1129,36 @@ fn kernel_transport_auth_xor_conflict_and_scheme_guards() {
     )
     .unwrap();
 
-    // Configuring BOTH SPIFFE mTLS and Bearer token MUST fail closed (`#137` XOR).
-    let conflict = KernelTransportConfig::from_exclusive_auth(
-        "https://kernel.example.org:8443",
-        Duration::from_secs(5),
-        Some(spiffe.clone()),
-        Some((
-            BearerTokenSource::Static(Redacted::new("jwt".to_owned())),
-            None,
-        )),
-    );
-    assert_eq!(conflict, Err(KernelTransportError::AuthModeConflict));
-
-    // Configuring NEITHER auth mode MUST fail closed.
-    let missing = KernelTransportConfig::from_exclusive_auth(
-        "https://kernel.example.org:8443",
-        Duration::from_secs(5),
-        None,
-        None,
-    );
-    assert!(matches!(
-        missing,
-        Err(KernelTransportError::InvalidConfig { .. })
-    ));
-
-    // `SpiffeMtls` forbids `http://` even on loopback.
+    // `SpiffeMtls` forbids `http://` even on numeric loopback.
     assert!(
-        KernelTransportConfig::spiffe_mtls("http://127.0.0.1:8443", spiffe, Duration::from_secs(5))
-            .is_err()
-    );
-
-    // `BearerHttp` forbids `https://`, non-loopback `http://`, AND `http://localhost`, permitting
-    // ONLY numeric loopback plain `http://127.0.0.1` / `http://[::1]`.
-    assert!(
-        KernelTransportConfig::bearer_http(
-            "https://kernel.internal:8443",
-            BearerTokenSource::Static(Redacted::new("jwt".to_owned())),
-            None,
-            Duration::from_secs(5),
-        )
-        .is_err()
-    );
-    assert!(
-        KernelTransportConfig::bearer_http(
-            "http://kernel.internal:8443",
-            BearerTokenSource::Static(Redacted::new("jwt".to_owned())),
-            None,
-            Duration::from_secs(5),
-        )
-        .is_err()
-    );
-    assert!(
-        KernelTransportConfig::bearer_http(
-            "http://localhost:8443",
-            BearerTokenSource::Static(Redacted::new("jwt".to_owned())),
-            None,
-            Duration::from_secs(5),
-        )
-        .is_err()
-    );
-    assert!(
-        KernelTransportConfig::bearer_http(
+        KernelTransportConfig::spiffe_mtls(
             "http://127.0.0.1:8443",
-            BearerTokenSource::Static(Redacted::new("jwt".to_owned())),
-            None,
+            spiffe.clone(),
             Duration::from_secs(5),
         )
-        .is_ok()
+        .is_err()
     );
     assert!(
-        KernelTransportConfig::bearer_http(
+        KernelTransportConfig::spiffe_mtls(
             "http://[::1]:8443",
-            BearerTokenSource::Static(Redacted::new("jwt".to_owned())),
-            None,
+            spiffe.clone(),
             Duration::from_secs(5),
         )
-        .is_ok()
+        .is_err()
+    );
+    let ok = KernelTransportConfig::spiffe_mtls(
+        "https://kernel.example.org:8443",
+        spiffe,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(
+        ok.caller_subject(),
+        "spiffe://trust.example.org/workspace-controller"
     );
 
-    // Production env configuration NEVER silently falls into Bearer mode when SPIFFE vars are
-    // absent, and rejects `WORKSPACE_CONTROLLER_KERNEL_AUTH_MODE=bearer-loopback` over `https://`.
+    // Configuring retired `WORKSPACE_CONTROLLER_KERNEL_BEARER_TOKEN_FILE` fails closed both alone
+    // and alongside SPIFFE env vars.
     let silent_bearer = KernelTransportConfig::from_env_exclusive(
         "https://kernel.example.org:8443",
         Duration::from_secs(5),
@@ -1729,19 +1169,37 @@ fn kernel_transport_auth_xor_conflict_and_scheme_guards() {
     );
     assert_eq!(silent_bearer, Err(KernelTransportError::AuthModeConflict));
 
-    let https_loopback_mode = KernelTransportConfig::from_env_exclusive(
-        "https://127.0.0.1:8443",
-        Duration::from_secs(5),
-        |k| match k {
-            "WORKSPACE_CONTROLLER_KERNEL_AUTH_MODE" => Some("bearer-loopback".to_owned()),
-            "WORKSPACE_CONTROLLER_KERNEL_BEARER_TOKEN_FILE" => Some("edge.jwt".to_owned()),
-            _ => None,
-        },
-    );
-    assert!(matches!(
-        https_loopback_mode,
-        Err(KernelTransportError::InvalidConfig { .. })
-    ));
+    // Configuring retired `WORKSPACE_CONTROLLER_KERNEL_AUTH_MODE` (whether `bearer-loopback`,
+    // `spiffe-mtls`, or any other value) fails closed at startup.
+    for mode in ["bearer-loopback", "spiffe-mtls", "unknown"] {
+        let res = KernelTransportConfig::from_env_exclusive(
+            "https://127.0.0.1:8443",
+            Duration::from_secs(5),
+            |k| match k {
+                "WORKSPACE_CONTROLLER_KERNEL_AUTH_MODE" => Some(mode.to_owned()),
+                "WORKSPACE_CONTROLLER_SPIFFE_SVID_CERT_FILE" => Some("svid.pem".to_owned()),
+                "WORKSPACE_CONTROLLER_SPIFFE_SVID_KEY_FILE" => Some("svid.key".to_owned()),
+                "WORKSPACE_CONTROLLER_SPIFFE_TRUST_BUNDLE_FILE" => Some("bundle.pem".to_owned()),
+                "WORKSPACE_CONTROLLER_SPIFFE_CONTROLLER_ID" => {
+                    Some("spiffe://trust.example.org/workspace-controller".to_owned())
+                }
+                "WORKSPACE_CONTROLLER_SPIFFE_KERNEL_ID" => {
+                    Some("spiffe://trust.example.org/core/kernel".to_owned())
+                }
+                _ => None,
+            },
+        );
+        assert!(
+            matches!(
+                res,
+                Err(KernelTransportError::InvalidConfig {
+                    field: "kernelAuthMode",
+                    ..
+                })
+            ),
+            "retired WORKSPACE_CONTROLLER_KERNEL_AUTH_MODE={mode} must fail closed"
+        );
+    }
 
     // Setting `WORKSPACE_CONTROLLER_KERNEL_CA_BUNDLE_FILE` alongside SPIFFE mTLS env vars MUST
     // fail closed with `AuthModeConflict` rather than being silently ignored.
@@ -1764,6 +1222,32 @@ fn kernel_transport_auth_xor_conflict_and_scheme_guards() {
     );
     assert_eq!(ca_conflict, Err(KernelTransportError::AuthModeConflict));
 
+    // Setting retired `WORKSPACE_CONTROLLER_KERNEL_CALLER_SUBJECT` fails closed.
+    let caller_subj = KernelTransportConfig::from_env_exclusive(
+        "https://kernel.example.org:8443",
+        Duration::from_secs(5),
+        |k| match k {
+            "WORKSPACE_CONTROLLER_SPIFFE_SVID_CERT_FILE" => Some("svid.pem".to_owned()),
+            "WORKSPACE_CONTROLLER_SPIFFE_SVID_KEY_FILE" => Some("svid.key".to_owned()),
+            "WORKSPACE_CONTROLLER_SPIFFE_TRUST_BUNDLE_FILE" => Some("bundle.pem".to_owned()),
+            "WORKSPACE_CONTROLLER_SPIFFE_CONTROLLER_ID" => {
+                Some("spiffe://trust.example.org/workspace-controller".to_owned())
+            }
+            "WORKSPACE_CONTROLLER_SPIFFE_KERNEL_ID" => {
+                Some("spiffe://trust.example.org/core/kernel".to_owned())
+            }
+            "WORKSPACE_CONTROLLER_KERNEL_CALLER_SUBJECT" => Some("workspace-controller".to_owned()),
+            _ => None,
+        },
+    );
+    assert!(matches!(
+        caller_subj,
+        Err(KernelTransportError::InvalidConfig {
+            field: "callerSubject",
+            ..
+        })
+    ));
+
     // Bounded KeyList file reader rejects oversized files (> 256 KiB).
     let tmp = TempDirGuard::new("ws-int-2-keylist-cap");
     let huge_path = tmp.path().join("huge-keys.json");
@@ -1773,9 +1257,9 @@ fn kernel_transport_auth_xor_conflict_and_scheme_guards() {
 
 // ---------------------------------------------------------------------------
 // Test 5 (`#[ignore]`): LIVE end-to-end verification against REAL compiled
-// `nexus_v2@1f31601` `kernel-node` + `key-stand-in` over REAL TLS 1.3 SPIFFE
-// X.509-SVID mTLS covering ALL 5 controller endpoints (`#137`, `#138`, `#139`,
-// `#140`)!
+// pinned `nexus_v2` (`b1981243`) `kernel-node` + `key-stand-in` over REAL
+// TLS 1.3 SPIFFE X.509-SVID mTLS covering ALL 5 controller endpoints (`#137`,
+// `#138`, `#139`, `#140`)!
 // ---------------------------------------------------------------------------
 
 fn canonical_sha256_ref(val: &Value) -> String {
@@ -1816,7 +1300,7 @@ fn sign_ed25519_jwt(
 }
 
 /// Minimal in-process HTTPS Forgejo mock serving `#140` endpoints for `Acme-Org/Declarations`
-/// over TLS 1.3 (`DNS: forge.test`) so live `kernel-node@1f31601` reads PR facts directly from
+/// over TLS 1.3 (`DNS: forge.test`) so live `kernel-node` (`b1981243`) reads PR facts directly from
 /// the forge without any caller-supplied evidence blocks!
 async fn spawn_mock_https_forge(
     server_cfg: Arc<ServerConfig>,
@@ -2110,7 +1594,7 @@ async fn live_kernel_node_gate_end_to_end() {
         .unwrap()
         .to_owned();
 
-    // 3. Configure real `kernel-node@1f31601` with `workloads` (SPIFFE TLS 1.3 mTLS), `forge`
+    // 3. Configure real `kernel-node` (`b1981243`) with `workloads` (SPIFFE TLS 1.3 mTLS), `forge`
     //    (`#140`), `usage_kinds` (`#138`), `chains.stream` (`#139`), and all 5 controller rights.
     let rng = SystemRandom::new();
     let oidc_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
@@ -2486,11 +1970,7 @@ async fn live_kernel_node_gate_end_to_end() {
             now_secs,
         );
         let tcp = tokio::net::TcpStream::connect(&listen_addr).await.unwrap();
-        let mtls_cfg = ctrl_transport
-            .spiffe_mtls_loader()
-            .unwrap()
-            .client_config()
-            .unwrap();
+        let mtls_cfg = ctrl_transport.spiffe_mtls_loader().client_config().unwrap();
         let mut tls = workspace_controller::gate::AsyncTlsClientStream::connect(
             tcp,
             mtls_cfg,
@@ -2608,7 +2088,7 @@ async fn live_kernel_node_gate_end_to_end() {
         mismatched_resp.status
     );
 
-    // Proof that legacy slash-separated keys are refused by live `kernel-node@1f31601` (`400 node-request-invalid`).
+    // Proof that legacy slash-separated keys are refused by live `kernel-node` (`b1981243`, `400 node-request-invalid`).
     let slash_key_body = serde_json::to_vec(&json!({
         "factory": "acme",
         "stream": "payments",

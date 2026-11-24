@@ -27,6 +27,9 @@ use crate::gate::{
     GitGateRuntimeConfig, PipelineError, start_git_gate_webhook_server, stop_webhook_server,
 };
 use crate::identity::{IdentityError, IdentityRuntimeConfig, spawn_kube_identity_reconciler};
+use crate::kernel_transport::{
+    KernelTransportConfig, KernelTransportError, RETIRED_KERNEL_BEARER_ENVS,
+};
 use crate::leader::{KubeLeaseStore, LeaseElector, LeaseStepOutcome, LeaseStore};
 use crate::lifecycle::{LifecycleConfig, LifecycleError, spawn_kube_lifecycle_reconciler};
 use crate::logging::{active_span_id, active_trace_id};
@@ -150,6 +153,33 @@ impl ServeSubsystemsConfig {
     where
         F: Fn(&str) -> Option<String>,
     {
+        // Reject retired pre-N51a Bearer/auth-mode environment variables unconditionally at
+        // startup (for both standalone and kernel-integrated deployments) so no installation can
+        // accidentally attempt retired Bearer kernel authentication (`K2`).
+        KernelTransportConfig::reject_retired_bearer_envs(&env_lookup).map_err(|err| {
+            tracing::error!(
+                event = "kernel_auth_config_invalid",
+                error_code = err.code(),
+                error_class = err.class().as_str(),
+                detail = %err,
+            );
+            match err {
+                KernelTransportError::AuthModeConflict => {
+                    ControllerError::Model(ModelError::ConfigInvalid {
+                        field: "kernelAuth",
+                        reason: "kernel Bearer token or non-SPIFFE CA bundle configuration is retired; kernel Client API requires TLS 1.3 SPIFFE X.509-SVID mTLS exclusively (K2)",
+                    })
+                }
+                KernelTransportError::InvalidConfig { field, reason } => {
+                    ControllerError::Model(ModelError::ConfigInvalid { field, reason })
+                }
+                _ => ControllerError::Model(ModelError::ConfigInvalid {
+                    field: "kernelAuth",
+                    reason: "retired kernel Bearer authentication environment variable is forbidden",
+                }),
+            }
+        })?;
+
         let delivery = DeliveryConfig::from_controller_config_and_env(config, &env_lookup)
             .map_err(|err| {
                 tracing::error!(
@@ -329,10 +359,6 @@ impl ServeSubsystemsConfig {
                 "WORKSPACE_CONTROLLER_KERNEL_API_URL",
                 "WORKSPACE_CONTROLLER_KERNEL_URL",
                 "WORKSPACE_CONTROLLER_KERNEL_KEY_LIST_FILE",
-                "WORKSPACE_CONTROLLER_KERNEL_AUTH_MODE",
-                "WORKSPACE_CONTROLLER_KERNEL_BEARER_TOKEN_FILE",
-                "WORKSPACE_CONTROLLER_KERNEL_CA_BUNDLE_FILE",
-                "WORKSPACE_CONTROLLER_KERNEL_CALLER_SUBJECT",
                 "WORKSPACE_CONTROLLER_KERNEL_TIMEOUT_SECS",
                 "WORKSPACE_CONTROLLER_SPIFFE_SVID_CERT_FILE",
                 "WORKSPACE_CONTROLLER_SPIFFE_SVID_KEY_FILE",
@@ -340,7 +366,11 @@ impl ServeSubsystemsConfig {
                 "WORKSPACE_CONTROLLER_SPIFFE_CONTROLLER_ID",
                 "WORKSPACE_CONTROLLER_SPIFFE_KERNEL_ID",
             ];
-            if KERNEL_OR_SPIFFE_ENVS.iter().any(|k| non_empty(k).is_some()) {
+            if KERNEL_OR_SPIFFE_ENVS.iter().any(|k| non_empty(k).is_some())
+                || RETIRED_KERNEL_BEARER_ENVS
+                    .iter()
+                    .any(|k| env_lookup(k).is_some())
+            {
                 return Err(ControllerError::Model(ModelError::ConfigInvalid {
                     field: "kernelConfig",
                     reason: "partial kernel or SPIFFE mTLS environment variables are set without a complete kernel subsystem configuration; refusing silent standalone degradation",

@@ -485,7 +485,6 @@ class InstallationControllerChartTests(unittest.TestCase):
                 # Exact kernel, SPIFFE, metering, and OTLP env vars matching Rust source constants
                 self.assertEqual(envs["WORKSPACE_CONTROLLER_KERNEL_API_URL"]["value"], expected_kernel_url)
                 self.assertEqual(envs["WORKSPACE_CONTROLLER_KERNEL_URL"]["value"], expected_kernel_url)
-                self.assertEqual(envs["WORKSPACE_CONTROLLER_KERNEL_AUTH_MODE"]["value"], "spiffe-mtls")
                 self.assertEqual(
                     envs["WORKSPACE_CONTROLLER_KERNEL_KEY_LIST_FILE"]["value"],
                     "/var/run/nexus/kernel-keys/key-list.json",
@@ -508,8 +507,14 @@ class InstallationControllerChartTests(unittest.TestCase):
                     core["usageKinds"],
                 )
                 self.assertEqual(envs["OTEL_EXPORTER_OTLP_ENDPOINT"]["value"], expected_tel_url)
-                # Production mode NEVER sets loopback Bearer token envs
-                self.assertNotIn("WORKSPACE_CONTROLLER_KERNEL_BEARER_TOKEN_FILE", envs)
+                # Production mode NEVER emits retired pre-N51a Bearer/auth-mode env vars
+                for retired_env in (
+                    "WORKSPACE_CONTROLLER_KERNEL_AUTH_MODE",
+                    "WORKSPACE_CONTROLLER_KERNEL_BEARER_TOKEN_FILE",
+                    "WORKSPACE_CONTROLLER_KERNEL_CA_BUNDLE_FILE",
+                    "WORKSPACE_CONTROLLER_KERNEL_CALLER_SUBJECT",
+                ):
+                    self.assertNotIn(retired_env, envs)
 
                 # SPIRE Workload API socket (csi.spiffe.io, readOnly) mounted ONLY into hardened spiffe-helper sidecar;
                 # workspace-controller reads rotating PEMs read-only from in-memory emptyDir + Cell key-list ConfigMap.

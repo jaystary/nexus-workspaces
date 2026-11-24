@@ -3,3 +3,19 @@
 Host preflight checks, cloud development harness, and probe suites (`SPEC.md` sections 13 and 14).
 
 Host prerequisites (`preflight-checks.yaml`) are defined in `WS0c`, and the cloud harness is implemented in `WS2a` and `WS2b`.
+
+## Live Kernel Wire & Dual-Plane E2E Verification
+
+`make pre-ci` stays strictly offline. Two on-demand targets exercise the compiled `workspace-controller` directly against the handed-over `nexus_v2` release binaries pinned in `fixtures/kernel-contract/kernel-pin.json` (auto-discovered from `/opt/nexus-kernel/<pinned_commit>/` with fail-closed SHA-256 verification of `kernel-node`, `kernel-worker`, `key-stand-in`, and `openapi.json`):
+
+- **`make verify-kernel-live`**: runs all five controller kernel calls (`POST /v1/gate`, `/v1/usage-append`, `/v1/stream-open`, `/v1/stream-quiesce`, `/v1/stream-resume`) plus negative `401 caller-both` and `403` refusal controls over native TLS 1.3 SPIFFE X.509-SVID mTLS (`nexus_v2#137`–`#140`).
+- **`make e2e-sandbox`**: runs the dual-plane live verification suite (`harness/probes/e2e_kernel`) on k3s + vCluster across Track 1 (Standalone, zero kernel/SPIFFE configuration) and Track 2 (Kernel-Integrated 9 phases with SHA-256 pin-verified `kernel-node`, `kernel-worker`, `key-stand-in`, and `openapi.json`, launching `kernel-node`, `key-stand-in`, and `workspace-controller serve` live, including cross-Stream SVID refusal, C2SP checkpoint verification, and zero-leak teardown).
+
+### Sandbox Namespace Rules (`e2e-*` Prefix vs Build-Server Slots)
+
+- **GitHub Actions workflow (`.github/workflows/kernel-live.yml`):** enforces the `e2e-*` namespace prefix rule (`E2E_REQUIRE_PREFIX=1` / `--require-e2e-namespace-prefix`, matching `^e2e-[a-z0-9]([-a-z0-9]{0,57}[a-z0-9])?$`) with one concurrency group per namespace.
+- **Manual build-server slot runs:** each build-server agent slot is scoped exclusively to its own namespace (`agent1`..`agent4`), so manual runs on a slot pass the slot's own namespace without `--require-e2e-namespace-prefix`:
+
+```sh
+make e2e-sandbox E2E_MODE=dual E2E_NAMESPACE=agent2
+```

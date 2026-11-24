@@ -1,11 +1,11 @@
-//! Kernel `K4`/`K5` quiesce and open-activity client boundary aligned to the decided
-//! `nexus_v2#139` (`N51c`) wire contract and backed by the shared [`HttpKernelTransport`]
-//! (`SpiffeMtls` primary, opt-in `BearerHttp` pre-`N51a`) (`SPEC.md` §§8.1, 8.3; `K2`, `K4`,
-//! `K5`, `W34`).
+//! Kernel `K4`/`K5` quiesce and open-activity client boundary aligned to the merged
+//! `nexus_v2#139` (`N51c`, PR `#161`, pinned in `fixtures/kernel-contract/kernel-pin.json`) wire
+//! contract and backed by the shared TLS 1.3 SPIFFE X.509-SVID mTLS [`HttpKernelTransport`]
+//! (`SPEC.md` §§8.1, 8.3; `K2`, `K4`, `K5`, `W34`).
 //!
 //! Feature: WS8b
 //!
-//! Wire contract (`nexus_v2#139`, pre-merge decided wire):
+//! Wire contract (`nexus_v2#139`):
 //! - `POST /v1/stream-open` `{factory, stream}` ->
 //!   `200 {quiesced, runs: [chain], holds: [{hold, run}], timers: [{run, due}], seq}`
 //!   (`403 {"refused":"stream-open-denied"}`)
@@ -15,9 +15,6 @@
 //!   `200 {chain, chain_seq}` (`403 {"refused":"stream-resume-denied"}`)
 //!
 //! Structurally exposes ZERO `Stop`, `Begin`, or `SetMode` operations (`SPEC.md` §8.1).
-//!
-//! shortcut: reconcile against final merged `nexus_v2#139` `openapi.json` once `N51c` lands on
-//! `nexus_v2@main` and swap transport framing onto `nexus-client` in `WS-INT-4`.
 
 use core::fmt;
 use core::future::Future;
@@ -31,9 +28,9 @@ use workspace_model::quantities::is_factory_name;
 
 use crate::gate::mtls::ReloadingSpiffeClientConfig;
 use crate::kernel_transport::{
-    BearerTokenSource, HttpKernelTransport, KernelErrorEnvelope, KernelTransport,
-    KernelTransportConfig, KernelTransportError, KernelWireRequest, MAX_CANONICAL_INT,
-    classify_kernel_refusal, parse_kernel_error_envelope,
+    HttpKernelTransport, KernelErrorEnvelope, KernelTransport, KernelTransportConfig,
+    KernelTransportError, KernelWireRequest, MAX_CANONICAL_INT, classify_kernel_refusal,
+    parse_kernel_error_envelope,
 };
 
 /// `K4` read-only open-activity query route name (`POST /v1/stream-open`, `nexus_v2#139`).
@@ -407,13 +404,10 @@ pub trait KernelQuiesceClient: Send + Sync {
     ) -> impl Future<Output = Result<QuiesceAck, QuiesceError>> + Send;
 }
 
-/// Kernel `K4`/`K5` Client API adapter over the shared [`HttpKernelTransport`] (`SpiffeMtls`
-/// primary, opt-in `BearerHttp` pre-`N51a`).
+/// Kernel `K4`/`K5` Client API adapter over the shared TLS 1.3 SPIFFE X.509-SVID mTLS
+/// [`HttpKernelTransport`].
 ///
 /// Structurally omits any `Stop`, `Begin`, or `SetMode` method (`SPEC.md` §8.1).
-///
-/// shortcut: align against merged `nexus_v2#139` (`N51c`) `openapi.json` once merged onto
-/// `nexus_v2@main` and swap transport framing onto `nexus-client` in `WS-INT-4`.
 #[derive(Clone)]
 pub struct HttpKernelQuiesceClient {
     transport: HttpKernelTransport,
@@ -432,22 +426,6 @@ impl HttpKernelQuiesceClient {
             .map_err(map_config_transport_err)?
             .with_max_response_bytes(MAX_KERNEL_RESPONSE_BYTES)
             .map_err(map_config_transport_err)?;
-        Ok(Self { transport })
-    }
-
-    /// Constructs an explicit opt-in loopback-only pre-`N51a` / test [`HttpKernelQuiesceClient`]
-    /// using `Authorization: Bearer <jwt>` over numeric loopback `http://127.0.0.1` / `http://[::1]`.
-    pub fn new_bearer_http(
-        base_url: impl AsRef<str>,
-        token_source: BearerTokenSource,
-        timeout: Duration,
-    ) -> Result<Self, QuiesceError> {
-        validate_timeout(timeout)?;
-        let transport =
-            HttpKernelTransport::bearer_http(base_url.as_ref(), token_source, None, timeout)
-                .map_err(map_config_transport_err)?
-                .with_max_response_bytes(MAX_KERNEL_RESPONSE_BYTES)
-                .map_err(map_config_transport_err)?;
         Ok(Self { transport })
     }
 
@@ -628,7 +606,7 @@ pub(crate) fn map_config_transport_err(err: KernelTransportError) -> QuiesceErro
         }
         KernelTransportError::AuthModeConflict => QuiesceError::InvalidConfig {
             field: "kernelAuth",
-            reason: "cannot combine SPIFFE mTLS and Bearer token (K2 XOR)",
+            reason: "kernel Bearer token or non-SPIFFE CA bundle configuration is retired (K2 requires SPIFFE mTLS)",
         },
         KernelTransportError::Mtls(_) => QuiesceError::InvalidConfig {
             field: "spiffeMtls",
@@ -647,10 +625,7 @@ fn map_runtime_transport_err(operation: &'static str, err: KernelTransportError)
         KernelTransportError::ConnectFailed
         | KernelTransportError::TlsHandshakeFailed
         | KernelTransportError::Io
-        | KernelTransportError::Mtls(_)
-        | KernelTransportError::BearerTokenUnavailable { .. } => {
-            QuiesceError::Transport { operation }
-        }
+        | KernelTransportError::Mtls(_) => QuiesceError::Transport { operation },
         KernelTransportError::ResponseTooLarge { .. } => QuiesceError::ProtocolError {
             operation,
             reason: "response exceeded maximum permitted size",
@@ -663,7 +638,7 @@ fn map_runtime_transport_err(operation: &'static str, err: KernelTransportError)
         }
         KernelTransportError::AuthModeConflict => QuiesceError::InvalidConfig {
             field: "kernelAuth",
-            reason: "cannot combine SPIFFE mTLS and Bearer token",
+            reason: "kernel Bearer token or non-SPIFFE CA bundle configuration is retired (K2 requires SPIFFE mTLS)",
         },
         KernelTransportError::RequestTooLarge { .. } => QuiesceError::ProtocolError {
             operation,
@@ -677,7 +652,6 @@ mod tests {
     use super::*;
     use crate::gate::mtls::SpiffeMtlsConfig;
     use std::path::PathBuf;
-    use workspace_model::error::Redacted;
 
     #[test]
     fn validates_factory_and_stream_identifiers_strictly() {
@@ -717,7 +691,7 @@ mod tests {
     }
 
     #[test]
-    fn spiffe_and_bearer_constructors_enforce_transport_rules() {
+    fn spiffe_constructor_enforces_https_only_transport_rules() {
         let mtls = Arc::new(ReloadingSpiffeClientConfig::new_lazy(
             SpiffeMtlsConfig::new(
                 PathBuf::from("svid.pem"),
@@ -740,38 +714,19 @@ mod tests {
         );
         assert!(
             HttpKernelQuiesceClient::new_spiffe_mtls(
+                "http://[::1]:8080",
+                Arc::clone(&mtls),
+                Duration::from_secs(2)
+            )
+            .is_err()
+        );
+        assert!(
+            HttpKernelQuiesceClient::new_spiffe_mtls(
                 "https://127.0.0.1:8443",
                 mtls,
                 Duration::from_secs(2)
             )
             .is_ok()
-        );
-
-        // BearerHttp allows ONLY numeric loopback http:// and refuses non-loopback and https://.
-        let tok = BearerTokenSource::Static(Redacted::new("jwt.payload.sig".to_owned()));
-        assert!(
-            HttpKernelQuiesceClient::new_bearer_http(
-                "http://127.0.0.1:8080",
-                tok.clone(),
-                Duration::from_secs(2)
-            )
-            .is_ok()
-        );
-        assert!(
-            HttpKernelQuiesceClient::new_bearer_http(
-                "https://127.0.0.1:8443",
-                tok.clone(),
-                Duration::from_secs(2)
-            )
-            .is_err()
-        );
-        assert!(
-            HttpKernelQuiesceClient::new_bearer_http(
-                "http://kernel.internal:8080",
-                tok,
-                Duration::from_secs(2)
-            )
-            .is_err()
         );
     }
 

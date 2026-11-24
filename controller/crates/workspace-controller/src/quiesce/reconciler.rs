@@ -86,8 +86,8 @@ pub struct QuiesceConfig {
 }
 
 impl QuiesceConfig {
-    /// Constructs and validates a [`QuiesceConfig`] backed by an exclusive [`KernelTransportConfig`]
-    /// (`SpiffeMtls` primary, opt-in `BearerHttp` pre-`N51a`).
+    /// Constructs and validates a [`QuiesceConfig`] backed by a TLS 1.3 SPIFFE X.509-SVID mTLS
+    /// [`KernelTransportConfig`] (`K2`).
     #[allow(
         clippy::too_many_arguments,
         reason = "explicit universal W7 installation and timing parameters without hidden defaults"
@@ -176,6 +176,11 @@ impl QuiesceConfig {
     where
         F: Fn(&str) -> Option<String>,
     {
+        // Reject retired pre-N51a Bearer/auth-mode env vars unconditionally before any early
+        // Ok(None) return so direct library callers also fail closed in standalone/disabled mode.
+        KernelTransportConfig::reject_retired_bearer_envs(&env_lookup)
+            .map_err(map_config_transport_err)?;
+
         let non_empty = |key: &str| -> Option<String> {
             env_lookup(key).and_then(|raw| {
                 let trimmed = raw.trim();
@@ -352,7 +357,7 @@ impl QuiesceConfig {
         &self.label_prefix
     }
 
-    /// Shared kernel Client API transport configuration (`SpiffeMtls` XOR `BearerHttp`).
+    /// Shared TLS 1.3 SPIFFE X.509-SVID mTLS kernel Client API transport configuration (`K2`).
     #[must_use]
     pub const fn kernel_transport(&self) -> &KernelTransportConfig {
         &self.kernel_transport
@@ -1183,11 +1188,10 @@ mod tests {
             "spiffe://trust.example.org/core/kernel",
         )
         .unwrap();
-        let transport = KernelTransportConfig::from_exclusive_auth(
+        let transport = KernelTransportConfig::spiffe_mtls(
             "https://127.0.0.1:18443",
+            spiffe,
             Duration::from_secs(2),
-            Some(spiffe),
-            None,
         )
         .unwrap();
         QuiesceConfig::new(
@@ -1361,16 +1365,53 @@ mod tests {
         assert_eq!(loaded.factory_name().as_str(), "kestrel-fac");
         assert_eq!(loaded.kernel_base_url(), "https://127.0.0.1:18443");
 
-        // Mixing SPIFFE mTLS and Bearer token fails closed (K2 XOR).
-        partial.insert(
-            "WORKSPACE_CONTROLLER_KERNEL_BEARER_TOKEN_FILE".to_owned(),
-            "token.jwt".to_owned(),
-        );
-        assert_eq!(
-            QuiesceConfig::from_controller_config_and_env(&ctrl, |k| partial.get(k).cloned())
+        // Retired Bearer/auth-mode env vars fail closed both alongside SPIFFE mTLS and when
+        // quiesce is standalone/disabled (`K2` strict SPIFFE-only guard).
+        for (retired_key, retired_val) in [
+            ("WORKSPACE_CONTROLLER_KERNEL_BEARER_TOKEN_FILE", "token.jwt"),
+            ("WORKSPACE_CONTROLLER_KERNEL_AUTH_MODE", "bearer-loopback"),
+            ("WORKSPACE_CONTROLLER_KERNEL_AUTH_MODE", "   "),
+            ("WORKSPACE_CONTROLLER_KERNEL_CA_BUNDLE_FILE", "ca.pem"),
+            (
+                "WORKSPACE_CONTROLLER_KERNEL_CALLER_SUBJECT",
+                "workspace-controller",
+            ),
+        ] {
+            let mut mixed = partial.clone();
+            mixed.insert(retired_key.to_owned(), retired_val.to_owned());
+            assert_eq!(
+                QuiesceConfig::from_controller_config_and_env(&ctrl, |k| mixed.get(k).cloned())
+                    .unwrap_err()
+                    .code(),
+                "quiesce-config-invalid",
+                "retired env {retired_key}={retired_val:?} must fail closed when quiesce is enabled"
+            );
+
+            let mut standalone_retired = BTreeMap::new();
+            standalone_retired.insert(retired_key.to_owned(), retired_val.to_owned());
+            assert_eq!(
+                QuiesceConfig::from_controller_config_and_env(&ctrl, |k| {
+                    standalone_retired.get(k).cloned()
+                })
                 .unwrap_err()
                 .code(),
-            "quiesce-config-invalid"
-        );
+                "quiesce-config-invalid",
+                "retired env {retired_key}={retired_val:?} must fail closed even when quiesce is unset"
+            );
+
+            standalone_retired.insert(
+                "WORKSPACE_CONTROLLER_QUIESCE_ENABLED".to_owned(),
+                "false".to_owned(),
+            );
+            assert_eq!(
+                QuiesceConfig::from_controller_config_and_env(&ctrl, |k| {
+                    standalone_retired.get(k).cloned()
+                })
+                .unwrap_err()
+                .code(),
+                "quiesce-config-invalid",
+                "retired env {retired_key}={retired_val:?} must fail closed even when quiesce is explicitly disabled"
+            );
+        }
     }
 }

@@ -283,7 +283,7 @@ where
     /// (oldest to newest) so healthy installations with many Streams (`streams * window > buffer`)
     /// never evict backfill hours.
     ///
-    /// shortcut: query K3 latest booked hour watermark per Stream before backfill once nexus_v2 #138 adds a read watermark; until then first write wins and deleted-node historical state relies on Prometheus/host retention
+    /// shortcut: query a future kernel K3 read-watermark API per Stream before backfill (`nexus_v2#138` is append-only; until a read watermark exists, first write wins and deleted-node historical state relies on Prometheus/host retention)
     pub async fn reconcile_startup_backfill(
         &mut self,
     ) -> Result<MeteringPassReport, MeteringError> {

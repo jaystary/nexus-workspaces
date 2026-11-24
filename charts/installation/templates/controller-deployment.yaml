@@ -319,8 +319,6 @@ spec:
               value: {{ $kernelUrl | quote }}
             - name: WORKSPACE_CONTROLLER_KERNEL_URL
               value: {{ $kernelUrl | quote }}
-            - name: WORKSPACE_CONTROLLER_KERNEL_AUTH_MODE
-              value: spiffe-mtls
             - name: WORKSPACE_CONTROLLER_KERNEL_KEY_LIST_FILE
               value: {{ printf "%s/key-list.json" (trimSuffix "/" $keyListMount) | quote }}
             - name: WORKSPACE_CONTROLLER_SPIFFE_SVID_CERT_FILE

@@ -1,34 +1,30 @@
 //! Feature: WS8a, WS8b, WS8c
 //!
-//! Shared kernel Client API HTTP/1 transport, RFC 8785 canonical JSON encoder, and error-envelope
-//! parser used across `WS8a` (`POST /v1/gate`), `WS8b` (`POST /v1/stream-open`,
-//! `/v1/stream-quiesce`, `/v1/stream-resume`), and `WS8c` (`POST /v1/usage-append`)
-//! (`SPEC.md` §§8.1–8.3; `K2`, `K3`, `K4`, `K5`, `K7`).
+//! Shared kernel Client API HTTP/1.1 TLS 1.3 SPIFFE X.509-SVID mTLS transport, RFC 8785 canonical
+//! JSON encoder, and error-envelope parser used across `WS8a` (`POST /v1/gate`), `WS8b`
+//! (`POST /v1/stream-open`, `/v1/stream-quiesce`, `/v1/stream-resume`), and `WS8c`
+//! (`POST /v1/usage-append`) (`SPEC.md` §§8.1–8.3; `K2`, `K3`, `K4`, `K5`, `K7`).
 //!
 //! Transport semantics follow `nexus_v2` `kernel/tools/client` (`exchange()`):
-//! - Every call is `POST <base_path>/v1/<route>` over HTTP/1.1 with `Content-Type: application/json`,
-//!   optional W3C `traceparent`, 1 MiB body limit, and zero custom headers ignored by `kernel-node`.
-//! - Authentication strictly enforces client-certificate XOR Bearer token (`nexus_v2#137` `N51a`):
-//!   - [`HttpKernelTransport::SpiffeMtls`] (primary production mode): TLS 1.3 mutual SPIFFE
-//!     X.509-SVID over `https://` using [`ReloadingSpiffeClientConfig`], NEVER sending an
-//!     `Authorization` header.
-//!   - [`HttpKernelTransport::BearerHttp`] (explicit opt-in loopback-only pre-`N51a` / test mode):
-//!     sends `Authorization: Bearer <jwt>` with zero TLS client certificate, allowing ONLY numeric
-//!     loopback plain `http://127.0.0.1` / `http://[::1]` and refusing `https://`, `http://localhost`,
-//!     and all non-loopback hosts. Environment configuration requires BOTH
-//!     `WORKSPACE_CONTROLLER_KERNEL_AUTH_MODE=bearer-loopback` AND a numeric loopback `http://` URL
-//!     so production deployments can never silently fall back from SPIFFE mTLS into Bearer mode.
-//! - Configuring both SPIFFE mTLS and a Bearer token simultaneously is refused fail-closed with
-//!   [`KernelTransportError::AuthModeConflict`].
+//! - Every call is `POST <base_path>/v1/<route>` over HTTP/1.1 TLS 1.3 mutual SPIFFE X.509-SVID
+//!   authentication (`https://` exclusively, backed by [`ReloadingSpiffeClientConfig`]) with
+//!   `Content-Type: application/json`, optional W3C `traceparent`, 1 MiB body limit, and zero
+//!   custom headers ignored by `kernel-node`.
+//! - Authentication is strictly SPIFFE X.509-SVID mTLS with structurally zero `Authorization`
+//!   header (`nexus_v2#137` `N51a`), making `401 caller-both` impossible by construction.
+//! - Retired pre-`N51a` Bearer / auth-mode environment variables
+//!   (`WORKSPACE_CONTROLLER_KERNEL_AUTH_MODE`, `WORKSPACE_CONTROLLER_KERNEL_BEARER_TOKEN_FILE`,
+//!   `WORKSPACE_CONTROLLER_KERNEL_CA_BUNDLE_FILE`, `WORKSPACE_CONTROLLER_KERNEL_CALLER_SUBJECT`)
+//!   are rejected fail-closed at startup.
 //!
-//! shortcut: replace raw HTTP/1 framing with `nexus_v2` `nexus-client::exchange()` once private Git
-//! dependency credentials are approved for CI (`WS-INT-4`), and retire `BearerHttp` once
-//! `nexus_v2#137` (`N51a`) merges SPIFFE mTLS onto `nexus_v2@main`.
+//! shortcut: implements TLS 1.3 SPIFFE mTLS HTTP/1.1 framing directly instead of importing
+//! `nexus_v2` `nexus-client::exchange()` because CI has no private cross-repo Git dependency
+//! credentials; wire contract is verified offline against pinned `openapi.json` SHA-256 and live
+//! against handed-over `/opt/nexus-kernel/<commit>/` release binaries — replace once cross-repo
+//! crate publishing or CI Git credentials are approved.
 
 use core::fmt;
 use core::future::Future;
-use std::fs::File;
-use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -36,17 +32,21 @@ use std::time::Duration;
 use opentelemetry::trace::TraceContextExt;
 use rustls::pki_types::ServerName;
 use serde::Deserialize;
-use workspace_model::error::{ErrorClass, Redacted};
+use workspace_model::error::ErrorClass;
 
 use crate::gate::mtls::{
     Http1Error, MtlsError, ReloadingSpiffeClientConfig, SpiffeMtlsConfig, build_http1_request,
-    http1_roundtrip_plain, http1_roundtrip_tls,
+    http1_roundtrip_tls,
 };
 use crate::git::adapter::ParsedHttpUrl;
 
-/// Environment variable selecting explicit kernel authentication mode (`spiffe-mtls` default;
-/// `bearer-loopback` opt-in for numeric loopback `http://127.0.0.1` / `http://[::1]` test harnesses).
-pub const KERNEL_AUTH_MODE_ENV: &str = "WORKSPACE_CONTROLLER_KERNEL_AUTH_MODE";
+/// Retired pre-`N51a` kernel Bearer/auth-mode environment variables refused fail-closed at startup.
+pub const RETIRED_KERNEL_BEARER_ENVS: &[&str] = &[
+    "WORKSPACE_CONTROLLER_KERNEL_AUTH_MODE",
+    "WORKSPACE_CONTROLLER_KERNEL_BEARER_TOKEN_FILE",
+    "WORKSPACE_CONTROLLER_KERNEL_CA_BUNDLE_FILE",
+    "WORKSPACE_CONTROLLER_KERNEL_CALLER_SUBJECT",
+];
 
 /// Maximum outbound request body accepted by `nexus_v2` `kernel-node` (`BODY_MAX` = 1 MiB).
 pub const MAX_KERNEL_REQUEST_BYTES: usize = 1 << 20;
@@ -65,9 +65,6 @@ pub const MAX_CANONICAL_SIGNED_INT: i64 = 1_i64 << 53;
 
 /// Maximum recursion depth for RFC 8785 canonical JSON encoding (matches `kernel-core::canonical`).
 const MAX_CANONICAL_DEPTH: usize = 128;
-
-/// Maximum size of a mounted Bearer JWT file (64 KiB).
-const MAX_BEARER_TOKEN_FILE_BYTES: u64 = 64 * 1024;
 
 /// Maximum length of sanitized error snippets extracted from peer responses.
 const MAX_WIRE_SNIPPET_LEN: usize = 128;
@@ -217,10 +214,6 @@ pub fn classify_kernel_refusal(status: u16, refused: &str) -> ErrorClass {
     }
 }
 
-fn is_numeric_loopback_host(host: &str) -> bool {
-    host == "127.0.0.1" || host == "::1"
-}
-
 /// Typed error returned by [`KernelTransport`] implementations (`REPORT.md` §3.10).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KernelTransportError {
@@ -228,16 +221,13 @@ pub enum KernelTransportError {
         field: &'static str,
         reason: &'static str,
     },
-    /// Attempted to configure or send both a SPIFFE client certificate and an OIDC Bearer token
-    /// (`nexus_v2#137` strictly enforces client cert XOR Bearer).
+    /// Retired Bearer token or non-SPIFFE CA bundle configuration was provided (`nexus_v2#137`
+    /// `K2` requires TLS 1.3 SPIFFE X.509-SVID mTLS exclusively without `Authorization` headers).
     AuthModeConflict,
     RequestTooLarge {
         limit_bytes: usize,
     },
     Mtls(MtlsError),
-    BearerTokenUnavailable {
-        reason: &'static str,
-    },
     ConnectFailed,
     TlsHandshakeFailed,
     Timeout,
@@ -259,7 +249,6 @@ impl KernelTransportError {
             Self::AuthModeConflict => "kernel-transport-auth-conflict",
             Self::RequestTooLarge { .. } => "kernel-transport-request-too-large",
             Self::Mtls(err) => err.code(),
-            Self::BearerTokenUnavailable { .. } => "kernel-transport-bearer-unavailable",
             Self::ConnectFailed => "kernel-transport-connect-failed",
             Self::TlsHandshakeFailed => "kernel-transport-tls-handshake-failed",
             Self::Timeout => "kernel-transport-timeout",
@@ -277,8 +266,7 @@ impl KernelTransportError {
                 ErrorClass::Invalid
             }
             Self::Mtls(err) => err.class(),
-            Self::BearerTokenUnavailable { .. }
-            | Self::ConnectFailed
+            Self::ConnectFailed
             | Self::TlsHandshakeFailed
             | Self::Timeout
             | Self::Io
@@ -301,7 +289,7 @@ impl fmt::Display for KernelTransportError {
                 write!(f, "invalid kernel transport config `{field}`: {reason}")
             }
             Self::AuthModeConflict => f.write_str(
-                "cannot combine SPIFFE mTLS client certificate and Bearer Authorization token (K2 enforces client cert XOR Bearer)",
+                "kernel Bearer token or non-SPIFFE CA bundle configuration is retired; kernel Client API requires TLS 1.3 SPIFFE X.509-SVID mTLS exclusively without Authorization headers (K2)",
             ),
             Self::RequestTooLarge { limit_bytes } => {
                 write!(
@@ -310,9 +298,6 @@ impl fmt::Display for KernelTransportError {
                 )
             }
             Self::Mtls(err) => err.fmt(f),
-            Self::BearerTokenUnavailable { reason } => {
-                write!(f, "kernel Bearer token unavailable: {reason}")
-            }
             Self::ConnectFailed => f.write_str("connection to kernel Client API failed"),
             Self::TlsHandshakeFailed => f.write_str("kernel Client API TLS handshake rejected"),
             Self::Timeout => f.write_str("kernel Client API request timed out"),
@@ -335,8 +320,8 @@ impl core::error::Error for KernelTransportError {}
 /// Shared kernel Client API transport trait (`SPEC.md` §§8.1–8.3; `K2`, `K7`).
 ///
 /// Compatible with `nexus_v2` `nexus-client::Transport`: every call is `POST /v1/<route>` with
-/// JSON body, optional `traceparent`, bounded 1 MiB payload, and strict client-cert XOR Bearer
-/// authentication.
+/// JSON body, optional `traceparent`, bounded 1 MiB payload, and TLS 1.3 SPIFFE X.509-SVID mTLS
+/// with zero `Authorization` header.
 pub trait KernelTransport: Send + Sync {
     /// Executes one `POST /v1/<route>` exchange against `kernel-node`.
     fn post_v1(
@@ -467,308 +452,58 @@ impl KernelTransport for SpiffeMtlsTransport {
     }
 }
 
-/// Source supplying an OIDC `Authorization: Bearer <jwt>` token for explicit opt-in pre-`N51a`
-/// [`BearerHttpTransport`] (`shortcut: remove once nexus_v2#137 merges SPIFFE mTLS`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BearerTokenSource {
-    /// Mounted token file re-read on each call (supports projected JWT rotation).
-    File(PathBuf),
-    /// In-memory ephemeral Bearer JWT (used by offline & live loopback verification tests).
-    Static(Redacted<String>),
-}
-
-impl BearerTokenSource {
-    /// Reads and validates the Bearer token, rejecting empty strings and header-injection bytes.
-    pub fn load_token(&self) -> Result<Redacted<String>, KernelTransportError> {
-        let raw = match self {
-            Self::Static(token) => token.expose().to_owned(),
-            Self::File(path) => {
-                let file =
-                    File::open(path).map_err(|_| KernelTransportError::BearerTokenUnavailable {
-                        reason: "failed to open kernel Bearer token file",
-                    })?;
-                let meta =
-                    file.metadata()
-                        .map_err(|_| KernelTransportError::BearerTokenUnavailable {
-                            reason: "failed to stat kernel Bearer token file",
-                        })?;
-                if !meta.file_type().is_file() {
-                    return Err(KernelTransportError::BearerTokenUnavailable {
-                        reason: "kernel Bearer token path must be a regular file",
-                    });
-                }
-                if meta.len() > MAX_BEARER_TOKEN_FILE_BYTES {
-                    return Err(KernelTransportError::BearerTokenUnavailable {
-                        reason: "kernel Bearer token file exceeds 64 KiB bound",
-                    });
-                }
-                let mut text = String::new();
-                file.take(MAX_BEARER_TOKEN_FILE_BYTES.saturating_add(1))
-                    .read_to_string(&mut text)
-                    .map_err(|_| KernelTransportError::BearerTokenUnavailable {
-                        reason: "failed to read UTF-8 kernel Bearer token file",
-                    })?;
-                if text.len() as u64 > MAX_BEARER_TOKEN_FILE_BYTES {
-                    return Err(KernelTransportError::BearerTokenUnavailable {
-                        reason: "kernel Bearer token file exceeds 64 KiB bound",
-                    });
-                }
-                text
-            }
-        };
-        let trimmed = raw.trim();
-        if trimmed.is_empty()
-            || trimmed
-                .bytes()
-                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
-        {
-            return Err(KernelTransportError::BearerTokenUnavailable {
-                reason: "kernel Bearer token is empty or contains whitespace/control characters",
-            });
-        }
-        Ok(Redacted::new(trimmed.to_owned()))
-    }
-}
-
-/// Explicit opt-in loopback-only pre-`N51a` / test kernel transport sending
-/// `Authorization: Bearer <jwt>` with zero TLS client certificate (`nexus_v2#137` client cert XOR
-/// Bearer).
-///
-/// Permits ONLY numeric loopback plain `http://127.0.0.1:<port>` and `http://[::1]:<port>` for
-/// live local verification against `nexus_v2@main` before `#137` adds SPIFFE mTLS. Strictly
-/// refuses `https://` (preventing hostname-only TLS without SPIFFE ID pinning), `http://localhost`,
-/// and every non-loopback host.
-///
-/// shortcut: retire BearerHttpTransport once nexus_v2 #137 (N51a) merges SPIFFE mTLS onto nexus_v2 main
-#[derive(Clone)]
-pub struct BearerHttpTransport {
-    base_url: ParsedHttpUrl,
-    token_source: BearerTokenSource,
-    caller_subject: Option<String>,
-    timeout: Duration,
-    max_response_bytes: usize,
-}
-
-impl BearerHttpTransport {
-    /// Constructs a validated opt-in loopback-only `BearerHttp` transport.
-    ///
-    /// Permits ONLY numeric loopback plain `http://127.0.0.1:<port>` and `http://[::1]:<port>`.
-    /// Refuses `https://`, `http://localhost`, and all non-loopback hosts.
-    pub fn new(
-        kernel_base_url: &str,
-        token_source: BearerTokenSource,
-        caller_subject: Option<String>,
-        timeout: Duration,
-    ) -> Result<Self, KernelTransportError> {
-        validate_timeout(timeout)?;
-        let base_url =
-            ParsedHttpUrl::parse(kernel_base_url, "kernelBaseUrl", true).map_err(|_| {
-                KernelTransportError::InvalidConfig {
-                    field: "kernelBaseUrl",
-                    reason: "BearerHttp requires numeric loopback http://127.0.0.1 or http://[::1] without credentials",
-                }
-            })?;
-        if base_url.is_https || !is_numeric_loopback_host(&base_url.host) {
-            return Err(KernelTransportError::InvalidConfig {
-                field: "kernelBaseUrl",
-                reason: "BearerHttp permits only numeric loopback plain http://127.0.0.1 or http://[::1] (production https:// requires SPIFFE mTLS)",
-            });
-        }
-        if let Some(ref subj) = caller_subject
-            && !is_valid_caller_subject(subj)
-        {
-            return Err(KernelTransportError::InvalidConfig {
-                field: "callerSubject",
-                reason: "callerSubject must be 1..=256 printable non-whitespace characters",
-            });
-        }
-
-        Ok(Self {
-            base_url,
-            token_source,
-            caller_subject,
-            timeout,
-            max_response_bytes: MAX_KERNEL_RESPONSE_BYTES,
-        })
-    }
-
-    /// Overrides the inbound response byte limit (clamped to `1..=MAX_KERNEL_RESPONSE_BYTES`).
-    pub fn with_max_response_bytes(
-        mut self,
-        max_bytes: usize,
-    ) -> Result<Self, KernelTransportError> {
-        if max_bytes == 0 || max_bytes > MAX_KERNEL_RESPONSE_BYTES {
-            return Err(KernelTransportError::InvalidConfig {
-                field: "maxResponseBytes",
-                reason: "must be between 1 byte and 1 MiB",
-            });
-        }
-        self.max_response_bytes = max_bytes;
-        Ok(self)
-    }
-
-    /// Normalized base URL (never containing credentials).
-    #[must_use]
-    pub fn base_url(&self) -> String {
-        format_base_url(&self.base_url)
-    }
-
-    /// Optional explicit caller subject (`sub` claim of the test edge JWT) for Gate receipt binding.
-    #[must_use]
-    pub fn caller_subject(&self) -> Option<&str> {
-        self.caller_subject.as_deref()
-    }
-}
-
-impl KernelTransport for BearerHttpTransport {
-    async fn post_v1(
-        &self,
-        request: KernelWireRequest,
-    ) -> Result<KernelWireResponse, KernelTransportError> {
-        validate_route_segment(&request.route)?;
-        if request.body.len() > MAX_KERNEL_REQUEST_BYTES {
-            return Err(KernelTransportError::RequestTooLarge {
-                limit_bytes: MAX_KERNEL_REQUEST_BYTES,
-            });
-        }
-        if let Some(ref tp) = request.traceparent {
-            validate_header_value(tp, "traceparent")?;
-        }
-
-        let token = self.token_source.load_token()?;
-        let auth_header = format!("Bearer {}", token.expose());
-        let path = format!("{}/v1/{}", self.base_url.base_path, request.route);
-        let host_header = self.base_url.host_header();
-
-        let mut headers: Vec<(&str, &str)> = Vec::with_capacity(3);
-        headers.push(("Content-Type", "application/json"));
-        headers.push(("Authorization", auth_header.as_str()));
-        if let Some(ref tp) = request.traceparent {
-            headers.push(("traceparent", tp.as_str()));
-        }
-
-        let raw_request =
-            build_http1_request("POST", &path, &host_header, &headers, Some(&request.body))
-                .map_err(map_http1_error)?;
-        let connect_addr = self.base_url.connect_addr();
-
-        let response = http1_roundtrip_plain(
-            &connect_addr,
-            &raw_request,
-            self.timeout,
-            self.max_response_bytes,
-        )
-        .await
-        .map_err(map_http1_error)?;
-
-        Ok(KernelWireResponse {
-            status: response.status_code,
-            traceparent: response.traceparent,
-            body: response.body,
-        })
-    }
-}
-
 /// Unified concrete kernel transport shared by `WS8a`, `WS8b`, and `WS8c`.
+///
+/// Speaks TLS 1.3 SPIFFE X.509-SVID mTLS over `https://` exclusively, structurally omitting any
+/// `Authorization` header (`nexus_v2#137` `N51a`).
 #[derive(Clone)]
-pub enum HttpKernelTransport {
-    /// Primary production `K2` mode: TLS 1.3 SPIFFE X.509-SVID mTLS over `https://` (zero Bearer).
-    SpiffeMtls(SpiffeMtlsTransport),
-    /// Explicit opt-in loopback-only pre-`N51a` / test mode: `Authorization: Bearer <jwt>` over
-    /// numeric loopback `http://127.0.0.1` / `http://[::1]` (zero client cert).
-    BearerHttp(BearerHttpTransport),
+pub struct HttpKernelTransport {
+    inner: SpiffeMtlsTransport,
 }
 
 impl HttpKernelTransport {
-    /// Builds the primary production `SpiffeMtls` transport.
+    /// Builds the TLS 1.3 SPIFFE X.509-SVID mTLS transport.
     pub fn spiffe_mtls(
         kernel_base_url: &str,
         mtls: Arc<ReloadingSpiffeClientConfig>,
         timeout: Duration,
     ) -> Result<Self, KernelTransportError> {
-        Ok(Self::SpiffeMtls(SpiffeMtlsTransport::new(
-            kernel_base_url,
-            mtls,
-            timeout,
-        )?))
-    }
-
-    /// Builds the explicit opt-in loopback-only `BearerHttp` transport.
-    pub fn bearer_http(
-        kernel_base_url: &str,
-        token_source: BearerTokenSource,
-        caller_subject: Option<String>,
-        timeout: Duration,
-    ) -> Result<Self, KernelTransportError> {
-        Ok(Self::BearerHttp(BearerHttpTransport::new(
-            kernel_base_url,
-            token_source,
-            caller_subject,
-            timeout,
-        )?))
+        Ok(Self {
+            inner: SpiffeMtlsTransport::new(kernel_base_url, mtls, timeout)?,
+        })
     }
 
     /// Builds an [`HttpKernelTransport`] from a validated [`KernelTransportConfig`], lazily loading
     /// SPIFFE mTLS credentials so container CSI mount races do not crash-loop startup.
     pub fn from_config(config: &KernelTransportConfig) -> Result<Self, KernelTransportError> {
-        match &config.auth {
-            KernelAuthConfig::SpiffeMtls(spiffe) => {
-                let mtls = Arc::new(ReloadingSpiffeClientConfig::new_lazy(spiffe.clone()));
-                Self::spiffe_mtls(&config.base_url, mtls, config.timeout)
-            }
-            KernelAuthConfig::BearerHttp {
-                token_source,
-                caller_subject,
-            } => Self::bearer_http(
-                &config.base_url,
-                token_source.clone(),
-                caller_subject.clone(),
-                config.timeout,
-            ),
-        }
+        let mtls = Arc::new(ReloadingSpiffeClientConfig::new_lazy(config.spiffe.clone()));
+        Self::spiffe_mtls(&config.base_url, mtls, config.timeout)
     }
 
     /// Overrides the inbound response byte limit (clamped to `1..=MAX_KERNEL_RESPONSE_BYTES`).
     pub fn with_max_response_bytes(self, max_bytes: usize) -> Result<Self, KernelTransportError> {
-        match self {
-            Self::SpiffeMtls(t) => Ok(Self::SpiffeMtls(t.with_max_response_bytes(max_bytes)?)),
-            Self::BearerHttp(t) => Ok(Self::BearerHttp(t.with_max_response_bytes(max_bytes)?)),
-        }
+        Ok(Self {
+            inner: self.inner.with_max_response_bytes(max_bytes)?,
+        })
     }
 
-    /// Returns the underlying SPIFFE mTLS config loader when operating in `SpiffeMtls` mode.
+    /// Borrows the underlying file-reloading SPIFFE mTLS config loader.
     #[must_use]
-    pub fn spiffe_mtls_loader(&self) -> Option<&ReloadingSpiffeClientConfig> {
-        match self {
-            Self::SpiffeMtls(t) => Some(t.mtls()),
-            Self::BearerHttp(_) => None,
-        }
+    pub fn spiffe_mtls_loader(&self) -> &ReloadingSpiffeClientConfig {
+        self.inner.mtls()
     }
 
-    /// Returns the authenticated caller subject used by `kernel-node` to derive the Gate record
-    /// key (`expected_client_spiffe_id` in `SpiffeMtls` mode, or explicit test subject in
-    /// `BearerHttp` mode).
+    /// Returns the authenticated caller SPIFFE ID used by `kernel-node` to derive the Gate record
+    /// key (`expected_client_spiffe_id`).
     #[must_use]
-    pub fn caller_subject(&self) -> Option<&str> {
-        match self {
-            Self::SpiffeMtls(t) => Some(t.mtls().expected_client_spiffe_id()),
-            Self::BearerHttp(t) => t.caller_subject(),
-        }
+    pub fn caller_subject(&self) -> &str {
+        self.inner.mtls().expected_client_spiffe_id()
     }
 
     /// Normalized base URL (never containing credentials).
     #[must_use]
     pub fn base_url(&self) -> String {
-        match self {
-            Self::SpiffeMtls(t) => t.base_url(),
-            Self::BearerHttp(t) => t.base_url(),
-        }
-    }
-
-    /// Returns `true` iff operating in primary production `SpiffeMtls` mode.
-    #[must_use]
-    pub const fn is_spiffe_mtls(&self) -> bool {
-        matches!(self, Self::SpiffeMtls(_))
+        self.inner.base_url()
     }
 }
 
@@ -777,151 +512,92 @@ impl KernelTransport for HttpKernelTransport {
         &self,
         request: KernelWireRequest,
     ) -> Result<KernelWireResponse, KernelTransportError> {
-        match self {
-            Self::SpiffeMtls(t) => t.post_v1(request).await,
-            Self::BearerHttp(t) => t.post_v1(request).await,
-        }
+        self.inner.post_v1(request).await
     }
 }
 
-/// Exclusive authentication mode for connecting to `kernel-node` (`nexus_v2#137` XOR invariant).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum KernelAuthConfig {
-    /// Primary production `K2` mode: SPIFFE X.509-SVID mTLS over `https://`.
-    SpiffeMtls(SpiffeMtlsConfig),
-    /// Explicit opt-in loopback-only pre-`N51a` / test mode: OIDC `Authorization: Bearer <jwt>`
-    /// over numeric loopback plain `http://127.0.0.1` / `http://[::1]` only.
-    BearerHttp {
-        token_source: BearerTokenSource,
-        caller_subject: Option<String>,
-    },
-}
-
 /// Validated kernel Client API transport configuration shared by `WS8a`, `WS8b`, and `WS8c`.
+///
+/// Represents TLS 1.3 SPIFFE X.509-SVID mTLS over `https://` exclusively so non-mTLS or Bearer
+/// kernel auth is unrepresentable in production.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KernelTransportConfig {
     pub base_url: String,
     pub timeout: Duration,
-    pub auth: KernelAuthConfig,
+    pub spiffe: SpiffeMtlsConfig,
 }
 
 impl KernelTransportConfig {
-    /// Constructs a primary production SPIFFE X.509-SVID mTLS [`KernelTransportConfig`].
+    /// Constructs a validated TLS 1.3 SPIFFE X.509-SVID mTLS [`KernelTransportConfig`].
+    ///
+    /// Strictly requires `https://` (plain `http://` is refused even on loopback).
     pub fn spiffe_mtls(
         kernel_base_url: impl AsRef<str>,
         spiffe: SpiffeMtlsConfig,
         timeout: Duration,
     ) -> Result<Self, KernelTransportError> {
-        Self::from_exclusive_auth(kernel_base_url.as_ref(), timeout, Some(spiffe), None)
-    }
-
-    /// Constructs an explicit opt-in loopback-only pre-`N51a` / test [`KernelTransportConfig`]
-    /// using Bearer JWT auth over numeric loopback plain `http://127.0.0.1` / `http://[::1]`.
-    pub fn bearer_http(
-        kernel_base_url: impl AsRef<str>,
-        token_source: BearerTokenSource,
-        caller_subject: Option<String>,
-        timeout: Duration,
-    ) -> Result<Self, KernelTransportError> {
-        Self::from_exclusive_auth(
-            kernel_base_url.as_ref(),
-            timeout,
-            None,
-            Some((token_source, caller_subject)),
-        )
-    }
-
-    /// Returns the authenticated caller subject (`expected_client_spiffe_id` in `SpiffeMtls` mode,
-    /// or explicit test subject in `BearerHttp` mode).
-    #[must_use]
-    pub fn caller_subject(&self) -> Option<&str> {
-        match &self.auth {
-            KernelAuthConfig::SpiffeMtls(s) => Some(&s.expected_client_spiffe_id),
-            KernelAuthConfig::BearerHttp { caller_subject, .. } => caller_subject.as_deref(),
-        }
-    }
-
-    /// Constructs a validated [`KernelTransportConfig`] enforcing strict client-cert XOR Bearer:
-    /// passing both `Some(spiffe)` and `Some(bearer)` fails closed with
-    /// [`KernelTransportError::AuthModeConflict`], and passing neither fails closed with
-    /// [`KernelTransportError::InvalidConfig`].
-    pub fn from_exclusive_auth(
-        kernel_base_url: &str,
-        timeout: Duration,
-        spiffe: Option<SpiffeMtlsConfig>,
-        bearer: Option<(BearerTokenSource, Option<String>)>,
-    ) -> Result<Self, KernelTransportError> {
         validate_timeout(timeout)?;
-        match (spiffe, bearer) {
-            (Some(_), Some(_)) => Err(KernelTransportError::AuthModeConflict),
-            (None, None) => Err(KernelTransportError::InvalidConfig {
-                field: "kernelAuth",
-                reason: "must configure either SPIFFE mTLS or explicit opt-in loopback BearerHttp (never neither)",
-            }),
-            (Some(spiffe_cfg), None) => {
-                let parsed = ParsedHttpUrl::parse(kernel_base_url, "kernelBaseUrl", false)
-                    .map_err(|_| KernelTransportError::InvalidConfig {
-                        field: "kernelBaseUrl",
-                        reason: "SPIFFE mTLS requires a valid https:// URL without credentials",
-                    })?;
-                let _ = ServerName::try_from(parsed.host.clone()).map_err(|_| {
-                    KernelTransportError::InvalidConfig {
-                        field: "kernelBaseUrl",
-                        reason: "host is not a valid TLS ServerName",
-                    }
-                })?;
-                Ok(Self {
-                    base_url: format_base_url(&parsed),
-                    timeout,
-                    auth: KernelAuthConfig::SpiffeMtls(spiffe_cfg),
-                })
+        let parsed = ParsedHttpUrl::parse(kernel_base_url.as_ref(), "kernelBaseUrl", false)
+            .map_err(|_| KernelTransportError::InvalidConfig {
+                field: "kernelBaseUrl",
+                reason: "SPIFFE mTLS requires a valid https:// URL without credentials",
+            })?;
+        let _ = ServerName::try_from(parsed.host.clone()).map_err(|_| {
+            KernelTransportError::InvalidConfig {
+                field: "kernelBaseUrl",
+                reason: "host is not a valid TLS ServerName",
             }
-            (None, Some((token_source, caller_subject))) => {
-                let parsed = ParsedHttpUrl::parse(kernel_base_url, "kernelBaseUrl", true)
-                    .map_err(|_| KernelTransportError::InvalidConfig {
-                        field: "kernelBaseUrl",
-                        reason: "BearerHttp requires numeric loopback plain http://127.0.0.1 or http://[::1] without credentials",
-                    })?;
-                if parsed.is_https || !is_numeric_loopback_host(&parsed.host) {
-                    return Err(KernelTransportError::InvalidConfig {
-                        field: "kernelBaseUrl",
-                        reason: "BearerHttp permits only numeric loopback plain http://127.0.0.1 or http://[::1] (production https:// requires SPIFFE mTLS)",
-                    });
-                }
-                if let Some(ref subj) = caller_subject
-                    && !is_valid_caller_subject(subj)
-                {
-                    return Err(KernelTransportError::InvalidConfig {
-                        field: "callerSubject",
-                        reason: "callerSubject must be 1..=256 printable non-whitespace characters",
-                    });
-                }
-                Ok(Self {
-                    base_url: format_base_url(&parsed),
-                    timeout,
-                    auth: KernelAuthConfig::BearerHttp {
-                        token_source,
-                        caller_subject,
-                    },
-                })
-            }
-        }
+        })?;
+        Ok(Self {
+            base_url: format_base_url(&parsed),
+            timeout,
+            spiffe,
+        })
     }
 
-    /// Loads exclusive kernel authentication from environment variables shared across `WS8a`,
-    /// `WS8b`, and `WS8c`:
-    /// - Default (`WORKSPACE_CONTROLLER_KERNEL_AUTH_MODE` unset or `"spiffe-mtls"`): **SPIFFE mTLS
-    ///   ONLY** over `https://` (`WORKSPACE_CONTROLLER_SPIFFE_SVID_CERT_FILE`,
-    ///   `WORKSPACE_CONTROLLER_SPIFFE_SVID_KEY_FILE`, `WORKSPACE_CONTROLLER_SPIFFE_TRUST_BUNDLE_FILE`,
+    /// Returns the authenticated controller SPIFFE ID (`expected_client_spiffe_id`).
+    #[must_use]
+    pub fn caller_subject(&self) -> &str {
+        &self.spiffe.expected_client_spiffe_id
+    }
+
+    /// Rejects any retired pre-`N51a` Bearer or auth-mode environment variable fail-closed
+    /// (including empty or whitespace-only values) so no deployment can accidentally configure
+    /// Bearer authentication against `kernel-node` (`K2`).
+    pub fn reject_retired_bearer_envs<F>(env_lookup: F) -> Result<(), KernelTransportError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        if env_lookup("WORKSPACE_CONTROLLER_KERNEL_BEARER_TOKEN_FILE").is_some()
+            || env_lookup("WORKSPACE_CONTROLLER_KERNEL_CA_BUNDLE_FILE").is_some()
+        {
+            return Err(KernelTransportError::AuthModeConflict);
+        }
+        if env_lookup("WORKSPACE_CONTROLLER_KERNEL_AUTH_MODE").is_some() {
+            return Err(KernelTransportError::InvalidConfig {
+                field: "kernelAuthMode",
+                reason: "WORKSPACE_CONTROLLER_KERNEL_AUTH_MODE is retired; kernel Client API uses TLS 1.3 SPIFFE X.509-SVID mTLS exclusively",
+            });
+        }
+        if env_lookup("WORKSPACE_CONTROLLER_KERNEL_CALLER_SUBJECT").is_some() {
+            return Err(KernelTransportError::InvalidConfig {
+                field: "callerSubject",
+                reason: "WORKSPACE_CONTROLLER_KERNEL_CALLER_SUBJECT is retired; SPIFFE mTLS derives caller subject from WORKSPACE_CONTROLLER_SPIFFE_CONTROLLER_ID",
+            });
+        }
+        Ok(())
+    }
+
+    /// Loads exclusive TLS 1.3 SPIFFE X.509-SVID mTLS kernel authentication from environment
+    /// variables shared across `WS8a`, `WS8b`, and `WS8c`:
+    /// - Strictly requires `https://` and all five SPIFFE mTLS variables
+    ///   (`WORKSPACE_CONTROLLER_SPIFFE_SVID_CERT_FILE`, `WORKSPACE_CONTROLLER_SPIFFE_SVID_KEY_FILE`,
+    ///   `WORKSPACE_CONTROLLER_SPIFFE_TRUST_BUNDLE_FILE`,
     ///   `WORKSPACE_CONTROLLER_SPIFFE_CONTROLLER_ID`, `WORKSPACE_CONTROLLER_SPIFFE_KERNEL_ID`).
-    ///   Never falls back to Bearer mode; configuring `WORKSPACE_CONTROLLER_KERNEL_BEARER_TOKEN_FILE`
-    ///   or `WORKSPACE_CONTROLLER_KERNEL_CA_BUNDLE_FILE` fails closed with
-    ///   [`KernelTransportError::AuthModeConflict`].
-    /// - Explicit test opt-in (`WORKSPACE_CONTROLLER_KERNEL_AUTH_MODE=bearer-loopback`): permits
-    ///   ONLY numeric loopback plain `http://127.0.0.1` / `http://[::1]` with
-    ///   `WORKSPACE_CONTROLLER_KERNEL_BEARER_TOKEN_FILE` (and optional
-    ///   `WORKSPACE_CONTROLLER_KERNEL_CALLER_SUBJECT`), refusing any SPIFFE env var, any CA bundle
-    ///   env var, and any `https://` or non-loopback URL.
+    /// - Refuses every retired Bearer / auth-mode environment variable fail-closed
+    ///   (`WORKSPACE_CONTROLLER_KERNEL_BEARER_TOKEN_FILE`,
+    ///   `WORKSPACE_CONTROLLER_KERNEL_CA_BUNDLE_FILE`, `WORKSPACE_CONTROLLER_KERNEL_AUTH_MODE`,
+    ///   `WORKSPACE_CONTROLLER_KERNEL_CALLER_SUBJECT`).
     pub fn from_env_exclusive<F>(
         kernel_base_url: &str,
         timeout: Duration,
@@ -930,6 +606,8 @@ impl KernelTransportConfig {
     where
         F: Fn(&str) -> Option<String>,
     {
+        Self::reject_retired_bearer_envs(&env_lookup)?;
+
         let non_empty = |key: &str| -> Option<String> {
             env_lookup(key).and_then(|raw| {
                 let trimmed = raw.trim();
@@ -941,93 +619,36 @@ impl KernelTransportConfig {
             })
         };
 
-        let raw_mode = non_empty(KERNEL_AUTH_MODE_ENV);
         let svid_cert = non_empty("WORKSPACE_CONTROLLER_SPIFFE_SVID_CERT_FILE");
         let svid_key = non_empty("WORKSPACE_CONTROLLER_SPIFFE_SVID_KEY_FILE");
         let trust_bundle = non_empty("WORKSPACE_CONTROLLER_SPIFFE_TRUST_BUNDLE_FILE");
         let controller_id = non_empty("WORKSPACE_CONTROLLER_SPIFFE_CONTROLLER_ID");
         let kernel_id = non_empty("WORKSPACE_CONTROLLER_SPIFFE_KERNEL_ID");
-        let any_spiffe = svid_cert.is_some()
-            || svid_key.is_some()
-            || trust_bundle.is_some()
-            || controller_id.is_some()
-            || kernel_id.is_some();
 
-        let bearer_file = non_empty("WORKSPACE_CONTROLLER_KERNEL_BEARER_TOKEN_FILE");
-        let ca_bundle = non_empty("WORKSPACE_CONTROLLER_KERNEL_CA_BUNDLE_FILE");
-        let caller_subject = non_empty("WORKSPACE_CONTROLLER_KERNEL_CALLER_SUBJECT");
-
-        if any_spiffe && (bearer_file.is_some() || ca_bundle.is_some()) {
-            return Err(KernelTransportError::AuthModeConflict);
-        }
-
-        match raw_mode.as_deref() {
-            None | Some("spiffe-mtls") => {
-                if bearer_file.is_some() || ca_bundle.is_some() {
-                    return Err(KernelTransportError::AuthModeConflict);
-                }
-                let spiffe = SpiffeMtlsConfig::new(
-                    PathBuf::from(svid_cert.ok_or(KernelTransportError::InvalidConfig {
-                        field: "spiffeSvidCertFile",
-                        reason: "must be configured when SPIFFE mTLS is enabled",
-                    })?),
-                    PathBuf::from(svid_key.ok_or(KernelTransportError::InvalidConfig {
-                        field: "spiffeSvidKeyFile",
-                        reason: "must be configured when SPIFFE mTLS is enabled",
-                    })?),
-                    PathBuf::from(trust_bundle.ok_or(KernelTransportError::InvalidConfig {
-                        field: "spiffeTrustBundleFile",
-                        reason: "must be configured when SPIFFE mTLS is enabled",
-                    })?),
-                    controller_id.ok_or(KernelTransportError::InvalidConfig {
-                        field: "controllerSpiffeId",
-                        reason: "must be configured via core.controllerSpiffeId (W7)",
-                    })?,
-                    kernel_id.ok_or(KernelTransportError::InvalidConfig {
-                        field: "kernelSpiffeId",
-                        reason: "must be configured via core.kernelSpiffeId (W7)",
-                    })?,
-                )?;
-                Self::from_exclusive_auth(kernel_base_url, timeout, Some(spiffe), None)
-            }
-            Some("bearer-loopback") => {
-                if any_spiffe {
-                    return Err(KernelTransportError::AuthModeConflict);
-                }
-                if ca_bundle.is_some() {
-                    return Err(KernelTransportError::InvalidConfig {
-                        field: "kernelCaBundleFile",
-                        reason: "bearer-loopback permits only numeric loopback plain http:// (CA bundle / https:// is forbidden)",
-                    });
-                }
-                let token_path = bearer_file.ok_or(KernelTransportError::InvalidConfig {
-                    field: "kernelBearerTokenFile",
-                    reason: "WORKSPACE_CONTROLLER_KERNEL_BEARER_TOKEN_FILE is required when WORKSPACE_CONTROLLER_KERNEL_AUTH_MODE=bearer-loopback",
-                })?;
-                Self::from_exclusive_auth(
-                    kernel_base_url,
-                    timeout,
-                    None,
-                    Some((
-                        BearerTokenSource::File(PathBuf::from(token_path)),
-                        caller_subject,
-                    )),
-                )
-            }
-            Some(_) => Err(KernelTransportError::InvalidConfig {
-                field: "kernelAuthMode",
-                reason: "WORKSPACE_CONTROLLER_KERNEL_AUTH_MODE must be `spiffe-mtls` or `bearer-loopback`",
-            }),
-        }
+        let spiffe = SpiffeMtlsConfig::new(
+            PathBuf::from(svid_cert.ok_or(KernelTransportError::InvalidConfig {
+                field: "spiffeSvidCertFile",
+                reason: "must be configured for SPIFFE mTLS kernel access",
+            })?),
+            PathBuf::from(svid_key.ok_or(KernelTransportError::InvalidConfig {
+                field: "spiffeSvidKeyFile",
+                reason: "must be configured for SPIFFE mTLS kernel access",
+            })?),
+            PathBuf::from(trust_bundle.ok_or(KernelTransportError::InvalidConfig {
+                field: "spiffeTrustBundleFile",
+                reason: "must be configured for SPIFFE mTLS kernel access",
+            })?),
+            controller_id.ok_or(KernelTransportError::InvalidConfig {
+                field: "controllerSpiffeId",
+                reason: "must be configured via core.controllerSpiffeId (W7)",
+            })?,
+            kernel_id.ok_or(KernelTransportError::InvalidConfig {
+                field: "kernelSpiffeId",
+                reason: "must be configured via core.kernelSpiffeId (W7)",
+            })?,
+        )?;
+        Self::spiffe_mtls(kernel_base_url, spiffe, timeout)
     }
-}
-
-fn is_valid_caller_subject(raw: &str) -> bool {
-    !raw.is_empty()
-        && raw.len() <= 256
-        && !raw
-            .bytes()
-            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
 }
 
 /// Returns the active OpenTelemetry span context formatted as W3C `traceparent`
@@ -1245,7 +866,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     #[test]
-    fn exclusive_auth_config_rejects_both_spiffe_and_bearer_or_neither() {
+    fn spiffe_mtls_config_enforces_https_only_even_on_loopback() {
         let spiffe = SpiffeMtlsConfig::new(
             PathBuf::from("svid.pem"),
             PathBuf::from("svid.key"),
@@ -1254,109 +875,78 @@ mod tests {
             "spiffe://trust.example.org/core/kernel",
         )
         .unwrap();
-        let bearer = (
-            BearerTokenSource::Static(Redacted::new("jwt.payload.sig".to_owned())),
-            None,
-        );
 
-        let conflict = KernelTransportConfig::from_exclusive_auth(
-            "https://127.0.0.1:8443",
-            Duration::from_secs(5),
-            Some(spiffe.clone()),
-            Some(bearer.clone()),
-        );
-        assert_eq!(
-            conflict.unwrap_err(),
-            KernelTransportError::AuthModeConflict
-        );
-
-        let neither = KernelTransportConfig::from_exclusive_auth(
-            "https://127.0.0.1:8443",
-            Duration::from_secs(5),
-            None,
-            None,
-        );
-        assert_eq!(
-            neither.unwrap_err().code(),
-            "kernel-transport-invalid-config"
-        );
-
-        // SpiffeMtls strictly rejects http:// even on loopback.
+        // SpiffeMtls strictly rejects http:// even on numeric loopback.
         assert!(
-            KernelTransportConfig::from_exclusive_auth(
+            KernelTransportConfig::spiffe_mtls(
                 "http://127.0.0.1:8080",
+                spiffe.clone(),
                 Duration::from_secs(5),
-                Some(spiffe.clone()),
-                None,
             )
             .is_err()
         );
         assert!(
-            KernelTransportConfig::from_exclusive_auth(
-                "https://127.0.0.1:8443",
-                Duration::from_secs(5),
-                Some(spiffe),
-                None,
-            )
-            .is_ok()
-        );
-
-        // BearerHttp allows ONLY numeric loopback plain http:// (refuses https://, localhost, and remote http://).
-        assert!(
-            KernelTransportConfig::from_exclusive_auth(
-                "http://127.0.0.1:8080",
-                Duration::from_secs(5),
-                None,
-                Some(bearer.clone()),
-            )
-            .is_ok()
-        );
-        assert!(
-            KernelTransportConfig::from_exclusive_auth(
+            KernelTransportConfig::spiffe_mtls(
                 "http://[::1]:8080",
+                spiffe.clone(),
                 Duration::from_secs(5),
-                None,
-                Some(bearer.clone()),
-            )
-            .is_ok()
-        );
-        assert!(
-            KernelTransportConfig::from_exclusive_auth(
-                "https://127.0.0.1:8443",
-                Duration::from_secs(5),
-                None,
-                Some(bearer.clone()),
             )
             .is_err()
         );
-        assert!(
-            KernelTransportConfig::from_exclusive_auth(
-                "http://localhost:8080",
-                Duration::from_secs(5),
-                None,
-                Some(bearer.clone()),
-            )
-            .is_err()
-        );
-        assert!(
-            KernelTransportConfig::from_exclusive_auth(
-                "http://kernel.internal:8080",
-                Duration::from_secs(5),
-                None,
-                Some(bearer),
-            )
-            .is_err()
+        let ok = KernelTransportConfig::spiffe_mtls(
+            "https://127.0.0.1:8443",
+            spiffe,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(
+            ok.caller_subject(),
+            "spiffe://trust.example.org/workspace-controller"
         );
     }
 
     #[test]
-    fn env_exclusive_blocks_silent_bearer_fallback_and_enforces_loopback_opt_in() {
-        // 1. Mixed SPIFFE + Bearer -> AuthModeConflict.
-        let mut mixed = BTreeMap::new();
-        mixed.insert(
-            "WORKSPACE_CONTROLLER_SPIFFE_SVID_CERT_FILE".to_owned(),
-            "svid.pem".to_owned(),
+    fn env_exclusive_refuses_all_retired_bearer_and_auth_mode_envs_fail_closed() {
+        let valid_spiffe = || {
+            let mut env = BTreeMap::new();
+            env.insert(
+                "WORKSPACE_CONTROLLER_SPIFFE_SVID_CERT_FILE".to_owned(),
+                "svid.pem".to_owned(),
+            );
+            env.insert(
+                "WORKSPACE_CONTROLLER_SPIFFE_SVID_KEY_FILE".to_owned(),
+                "svid.key".to_owned(),
+            );
+            env.insert(
+                "WORKSPACE_CONTROLLER_SPIFFE_TRUST_BUNDLE_FILE".to_owned(),
+                "bundle.pem".to_owned(),
+            );
+            env.insert(
+                "WORKSPACE_CONTROLLER_SPIFFE_CONTROLLER_ID".to_owned(),
+                "spiffe://trust.example.org/workspace-controller".to_owned(),
+            );
+            env.insert(
+                "WORKSPACE_CONTROLLER_SPIFFE_KERNEL_ID".to_owned(),
+                "spiffe://trust.example.org/core/kernel".to_owned(),
+            );
+            env
+        };
+
+        // Valid SPIFFE-only env loads cleanly over https://.
+        let ok_env = valid_spiffe();
+        let loaded = KernelTransportConfig::from_env_exclusive(
+            "https://kernel.internal:8443",
+            Duration::from_secs(5),
+            |k| ok_env.get(k).cloned(),
+        )
+        .unwrap();
+        assert_eq!(
+            loaded.caller_subject(),
+            "spiffe://trust.example.org/workspace-controller"
         );
+
+        // 1. Mixed SPIFFE + retired Bearer token -> AuthModeConflict.
+        let mut mixed = valid_spiffe();
         mixed.insert(
             "WORKSPACE_CONTROLLER_KERNEL_BEARER_TOKEN_FILE".to_owned(),
             "token.jwt".to_owned(),
@@ -1371,81 +961,97 @@ mod tests {
             KernelTransportError::AuthModeConflict
         );
 
-        // 2. Missing SPIFFE env vars + Bearer token WITHOUT explicit bearer-loopback mode
-        //    MUST fail closed (never silently falling into Bearer mode in production).
-        let mut silent_bearer = BTreeMap::new();
-        silent_bearer.insert(
+        // 2. Bearer token alone -> AuthModeConflict (never falls back to Bearer).
+        let mut bearer_only = BTreeMap::new();
+        bearer_only.insert(
             "WORKSPACE_CONTROLLER_KERNEL_BEARER_TOKEN_FILE".to_owned(),
             "token.jwt".to_owned(),
         );
-        assert_eq!(
-            KernelTransportConfig::from_env_exclusive(
-                "https://kernel.internal:8443",
-                Duration::from_secs(5),
-                |k| silent_bearer.get(k).cloned(),
-            )
-            .unwrap_err(),
-            KernelTransportError::AuthModeConflict
-        );
-        assert_eq!(
-            KernelTransportConfig::from_env_exclusive(
-                "http://127.0.0.1:8080",
-                Duration::from_secs(5),
-                |k| silent_bearer.get(k).cloned(),
-            )
-            .unwrap_err(),
-            KernelTransportError::AuthModeConflict
-        );
+        for url in ["https://kernel.internal:8443", "http://127.0.0.1:8080"] {
+            assert_eq!(
+                KernelTransportConfig::from_env_exclusive(url, Duration::from_secs(5), |k| {
+                    bearer_only.get(k).cloned()
+                })
+                .unwrap_err(),
+                KernelTransportError::AuthModeConflict
+            );
+        }
 
-        // 3. Explicit WORKSPACE_CONTROLLER_KERNEL_AUTH_MODE=bearer-loopback rejects https://
-        //    and non-loopback hosts, and accepts ONLY numeric loopback http://127.0.0.1 / [::1].
-        let mut explicit_loopback = BTreeMap::new();
-        explicit_loopback.insert(
-            KERNEL_AUTH_MODE_ENV.to_owned(),
-            "bearer-loopback".to_owned(),
-        );
-        explicit_loopback.insert(
-            "WORKSPACE_CONTROLLER_KERNEL_BEARER_TOKEN_FILE".to_owned(),
-            "token.jwt".to_owned(),
-        );
-        explicit_loopback.insert(
+        // 3. Retired WORKSPACE_CONTROLLER_KERNEL_AUTH_MODE (bearer-loopback, spiffe-mtls,
+        //    unknown, empty, or whitespace-only) MUST fail closed with a clear InvalidConfig error.
+        for mode in ["bearer-loopback", "spiffe-mtls", "bearer-https", "", "   "] {
+            let mut with_mode = valid_spiffe();
+            with_mode.insert(
+                "WORKSPACE_CONTROLLER_KERNEL_AUTH_MODE".to_owned(),
+                mode.to_owned(),
+            );
+            let err = KernelTransportConfig::from_env_exclusive(
+                "https://127.0.0.1:8443",
+                Duration::from_secs(5),
+                |k| with_mode.get(k).cloned(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    KernelTransportError::InvalidConfig {
+                        field: "kernelAuthMode",
+                        ..
+                    }
+                ),
+                "expected kernelAuthMode rejection for `{mode}`, got {err:?}"
+            );
+        }
+
+        // 3b. Empty and whitespace-only retired Bearer/CA/callerSubject env vars also fail closed.
+        for retired_key in RETIRED_KERNEL_BEARER_ENVS {
+            for blank in ["", "   ", "\t"] {
+                let mut env = valid_spiffe();
+                env.insert((*retired_key).to_owned(), blank.to_owned());
+                assert!(
+                    KernelTransportConfig::from_env_exclusive(
+                        "https://127.0.0.1:8443",
+                        Duration::from_secs(5),
+                        |k| env.get(k).cloned(),
+                    )
+                    .is_err(),
+                    "retired env {retired_key}={blank:?} must fail closed"
+                );
+            }
+        }
+
+        // 4. Retired WORKSPACE_CONTROLLER_KERNEL_CALLER_SUBJECT fails closed.
+        let mut with_subj = valid_spiffe();
+        with_subj.insert(
             "WORKSPACE_CONTROLLER_KERNEL_CALLER_SUBJECT".to_owned(),
             "workspace-controller".to_owned(),
         );
-        assert!(
-            KernelTransportConfig::from_env_exclusive(
-                "https://kernel.internal:8443",
-                Duration::from_secs(5),
-                |k| explicit_loopback.get(k).cloned(),
-            )
-            .is_err()
-        );
-        assert!(
+        assert!(matches!(
             KernelTransportConfig::from_env_exclusive(
                 "https://127.0.0.1:8443",
                 Duration::from_secs(5),
-                |k| explicit_loopback.get(k).cloned(),
-            )
-            .is_err()
-        );
-        let ok_loopback = KernelTransportConfig::from_env_exclusive(
-            "http://127.0.0.1:8080",
-            Duration::from_secs(5),
-            |k| explicit_loopback.get(k).cloned(),
-        )
-        .unwrap();
-        assert_eq!(ok_loopback.caller_subject(), Some("workspace-controller"));
+                |k| with_subj.get(k).cloned(),
+            ),
+            Err(KernelTransportError::InvalidConfig {
+                field: "callerSubject",
+                ..
+            })
+        ));
 
-        // 4. Unknown auth mode fails closed.
-        let mut bad_mode = explicit_loopback;
-        bad_mode.insert(KERNEL_AUTH_MODE_ENV.to_owned(), "bearer-https".to_owned());
-        assert!(
+        // 5. Retired WORKSPACE_CONTROLLER_KERNEL_CA_BUNDLE_FILE fails closed.
+        let mut with_ca = valid_spiffe();
+        with_ca.insert(
+            "WORKSPACE_CONTROLLER_KERNEL_CA_BUNDLE_FILE".to_owned(),
+            "ca.pem".to_owned(),
+        );
+        assert_eq!(
             KernelTransportConfig::from_env_exclusive(
-                "http://127.0.0.1:8080",
+                "https://127.0.0.1:8443",
                 Duration::from_secs(5),
-                |k| bad_mode.get(k).cloned(),
+                |k| with_ca.get(k).cloned(),
             )
-            .is_err()
+            .unwrap_err(),
+            KernelTransportError::AuthModeConflict
         );
     }
 

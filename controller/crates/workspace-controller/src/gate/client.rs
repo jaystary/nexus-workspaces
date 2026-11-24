@@ -1,25 +1,19 @@
 //! Feature: WS8a
 //!
-//! Pull-request `Gate` (`kind: "code"`) kernel client aligned to live `nexus_v2` `POST /v1/gate`
+//! Pull-request `Gate` (`kind: "code"`) kernel client aligned to merged `nexus_v2` `POST /v1/gate`
 //! (`openapi.json` pinned in `fixtures/kernel-contract/kernel-pin.json`), backed by the shared
-//! [`HttpKernelTransport`] (`SpiffeMtls` primary, opt-in loopback `BearerHttp` pre-`N51a`) with
-//! mandatory receipt request-key binding (`parsed.key == request.canonical_request_key(caller)`)
-//! and mandatory strict Ed25519 Cell `KeyList` signature verification (`SPEC.md` §§8.1–8.3; `K2`,
-//! `K6`, `K7`, `W35`).
+//! TLS 1.3 SPIFFE X.509-SVID mTLS [`HttpKernelTransport`] with mandatory receipt request-key
+//! binding (`parsed.key == request.canonical_request_key(caller)`) and mandatory strict Ed25519
+//! Cell `KeyList` signature verification (`SPEC.md` §§8.1–8.3; `K2`, `K6`, `K7`, `W35`).
 //!
 //! Request `body` identifies ONLY the change (`repository`, `pull_request`, `base_sha`, `head_sha`)
 //! preserving exact repository casing so `nexus_v2#140` (`N51d`) matches its configured forge
 //! allowlist and reads approvals, signatures, changed paths, and check statuses directly from Git
-//! without taking claims from the request. Production `PrGatePipeline` intentionally sends zero
-//! `evidence` blocks (so production Gates stay fail-closed until `#140` merges onto `nexus_v2@main`).
-//!
-//! shortcut: drop optional pre-`#140` `evidence` signed fact-block test helpers once `nexus_v2#140`
-//! (`N51d`) merges the Git `Facts` port, and swap underlying transport framing to `nexus-client`
-//! once `WS-INT-4` lands.
+//! without taking caller-claimed `evidence` from the request.
 
 use core::fmt;
 use core::future::Future;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -27,7 +21,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aws_lc_rs::digest;
-use aws_lc_rs::signature::Ed25519KeyPair;
 use ed25519_dalek::{Signature as DalekSignature, VerifyingKey as DalekVerifyingKey};
 use k8s_openapi::jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -35,10 +28,10 @@ use workspace_model::error::ErrorClass;
 
 use crate::gate::mtls::{MtlsError, ReloadingSpiffeClientConfig};
 use crate::kernel_transport::{
-    BearerTokenSource, HttpKernelTransport, KernelErrorEnvelope, KernelTransport,
-    KernelTransportConfig, KernelTransportError, KernelWireRequest, MAX_CANONICAL_INT,
-    MAX_KERNEL_RESPONSE_BYTES, canonical_json_bytes, classify_kernel_refusal, decode_lowercase_hex,
-    encode_lowercase_hex, parse_kernel_error_envelope,
+    HttpKernelTransport, KernelErrorEnvelope, KernelTransport, KernelTransportConfig,
+    KernelTransportError, KernelWireRequest, MAX_CANONICAL_INT, MAX_KERNEL_RESPONSE_BYTES,
+    canonical_json_bytes, classify_kernel_refusal, decode_lowercase_hex, encode_lowercase_hex,
+    parse_kernel_error_envelope,
 };
 
 /// Fixed change kind for declaration repository pull requests (`SPEC.md` §8.1).
@@ -49,10 +42,6 @@ pub const GATE_ROUTE_NAME: &str = "gate";
 
 /// Kernel Client API route path for Gate evaluation (`SPEC.md` §§8.1, 8.3).
 pub const GATE_ENDPOINT_PATH: &str = "/v1/gate";
-
-/// Domain separation prefix hashed before canonical JSON for `Kind::FactBlock` signatures
-/// (exact match to `nexus_v2` `kernel-shell::gate::block_digest`).
-pub const FACT_BLOCK_DOMAIN: &[u8] = b"nexus/fact-block/1\n";
 
 /// Default kernel Gate HTTP request timeout.
 pub const DEFAULT_KERNEL_GATE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -161,21 +150,12 @@ pub fn normalize_repository_slug(raw: &str) -> Result<String, KernelGateError> {
     Ok(slug)
 }
 
-/// Cryptographically signed interim `Kind::FactBlock` entry carried inside `POST /v1/gate`
-/// `evidence.<name>` prior to `nexus_v2#140` (`N51d`).
-///
-/// `sig` is the 128-character lowercase hex Ed25519 signature over
-/// `SHA256(b"nexus/fact-block/1\n" || canonical({"block": name, "factory": factory, "facts": facts, "key": key}))`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SignedFactBlock {
-    pub key: String,
-    pub facts: serde_json::Map<String, serde_json::Value>,
-    pub sig: String,
-}
-
 /// Request payload submitted to live `nexus_v2` `POST /v1/gate` with `kind: "code"`
 /// (`openapi.json` `Gate` = `Change` + `kind`).
+///
+/// Strictly change-only per `nexus_v2#140` (`N51d`): carries zero caller-claimed `evidence`
+/// because `kernel-node` fetches Git approvals, commit signatures, changed paths, and check
+/// statuses directly from the configured forge repository into `evidenz.code`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CodeGateRequest {
@@ -186,13 +166,10 @@ pub struct CodeGateRequest {
     pub objects: Vec<String>,
     pub body: CodeChangeBody,
     pub time: u64,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub evidence: BTreeMap<String, SignedFactBlock>,
 }
 
 impl CodeGateRequest {
-    /// Builds a `kind: "code"` Gate request payload whose `body` identifies ONLY the change
-    /// (`#140`), with empty `evidence` (omitted on the wire unless a signed fact block is attached).
+    /// Builds a strictly change-only `kind: "code"` Gate request payload (`nexus_v2#140`).
     #[must_use]
     pub fn new(
         factory: impl Into<String>,
@@ -210,36 +187,7 @@ impl CodeGateRequest {
             objects,
             body,
             time,
-            evidence: BTreeMap::new(),
         }
-    }
-
-    /// Attaches an interim Ed25519-signed fact block under `evidence.<block_name>` (pre-`#140`).
-    ///
-    /// shortcut: retire interim controller-signed evidence blocks once `nexus_v2#140` (`N51d`)
-    /// reads Git facts directly from `git.apiUrl`.
-    pub fn with_fact_block(
-        mut self,
-        block_name: impl Into<String>,
-        block: SignedFactBlock,
-    ) -> Result<Self, KernelGateError> {
-        let name = block_name.into();
-        validate_fact_block_entry(&name, &block)?;
-        self.evidence.insert(name, block);
-        Ok(self)
-    }
-
-    /// Signs `facts` with `signer` using `nexus/fact-block/1\n` domain separation and attaches the
-    /// resulting [`SignedFactBlock`] under `evidence.<block_name>` (pre-`#140`).
-    pub fn with_signed_fact_block(
-        self,
-        block_name: &str,
-        key_id: &str,
-        facts: serde_json::Map<String, serde_json::Value>,
-        signer: &Ed25519KeyPair,
-    ) -> Result<Self, KernelGateError> {
-        let block = sign_fact_block(block_name, &self.factory, key_id, facts, signer)?;
-        self.with_fact_block(block_name, block)
     }
 
     /// Validates all live `nexus_v2` `POST /v1/gate` wire constraints before sending.
@@ -286,16 +234,13 @@ impl CodeGateRequest {
                 });
             }
         }
-        for (block_name, block) in &self.evidence {
-            validate_fact_block_entry(block_name, block)?;
-        }
         Ok(())
     }
 
     /// Computes the exact evidence-chain request `key` (`sha256:<64-lower-hex>`) derived by
     /// `nexus_v2` `kernel-shell::gate::key_of` from the authenticated `caller` subject plus the
-    /// canonicalized request fields (`body`, `caller`, `evidence`, `factory`, `kind`, `objects`,
-    /// `stream`, `task`, `time`).
+    /// canonicalized request fields (`body`, `caller`, `evidence: {}`, `factory`, `kind`,
+    /// `objects`, `stream`, `task`, `time`).
     pub fn canonical_request_key(&self, caller: &str) -> Result<String, KernelGateError> {
         self.validate()?;
         if caller.trim().is_empty() || caller.bytes().any(|b| b.is_ascii_control()) {
@@ -309,18 +254,18 @@ impl CodeGateRequest {
                 field: "body",
                 reason: "failed to encode CodeChangeBody",
             })?;
-        let evidence_val =
-            serde_json::to_value(&self.evidence).map_err(|_| KernelGateError::InvalidConfig {
-                field: "evidence",
-                reason: "failed to encode evidence map",
-            })?;
+        // `nexus_v2` `kernel-shell::gate::key_of` always includes `"evidence": {}` in the
+        // canonical object even though `kind: "code"` omits `evidence` on the wire (`#140`).
         let mut map = serde_json::Map::with_capacity(9);
         map.insert("body".to_owned(), body_val);
         map.insert(
             "caller".to_owned(),
             serde_json::Value::String(caller.to_owned()),
         );
-        map.insert("evidence".to_owned(), evidence_val);
+        map.insert(
+            "evidence".to_owned(),
+            serde_json::Value::Object(serde_json::Map::new()),
+        );
         map.insert(
             "factory".to_owned(),
             serde_json::Value::String(self.factory.clone()),
@@ -357,112 +302,6 @@ impl CodeGateRequest {
         let d = digest::digest(&digest::SHA256, &canonical);
         Ok(format!("sha256:{}", encode_lowercase_hex(d.as_ref())))
     }
-}
-
-/// Computes the exact 32-byte `block_digest` signed by Ed25519 for a `nexus_v2` `Kind::FactBlock`
-/// (`kernel-shell/src/gate.rs:86-94`):
-/// `SHA256(b"nexus/fact-block/1\n" || canonical({"block": block, "factory": factory, "facts": facts, "key": key}))`.
-pub fn compute_fact_block_digest(
-    block: &str,
-    factory: &str,
-    key: &str,
-    facts: &serde_json::Map<String, serde_json::Value>,
-) -> Result<[u8; 32], KernelGateError> {
-    if block.is_empty() || block.contains('.') || block.bytes().any(|b| b.is_ascii_control()) {
-        return Err(KernelGateError::InvalidConfig {
-            field: "evidence.block",
-            reason: "fact block name must be a non-empty single segment without `.`",
-        });
-    }
-    if !is_valid_segment(factory) {
-        return Err(KernelGateError::InvalidConfig {
-            field: "factory",
-            reason: "must be a non-empty single segment",
-        });
-    }
-    if key.is_empty() || key.bytes().any(|b| b.is_ascii_control()) {
-        return Err(KernelGateError::InvalidConfig {
-            field: "evidence.key",
-            reason: "fact block key id must be non-empty",
-        });
-    }
-
-    let mut signed_obj = serde_json::Map::with_capacity(4);
-    signed_obj.insert(
-        "block".to_owned(),
-        serde_json::Value::String(block.to_owned()),
-    );
-    signed_obj.insert(
-        "factory".to_owned(),
-        serde_json::Value::String(factory.to_owned()),
-    );
-    signed_obj.insert("facts".to_owned(), serde_json::Value::Object(facts.clone()));
-    signed_obj.insert("key".to_owned(), serde_json::Value::String(key.to_owned()));
-
-    let canonical = canonical_json_bytes(&serde_json::Value::Object(signed_obj)).map_err(|_| {
-        KernelGateError::InvalidConfig {
-            field: "evidence.facts",
-            reason: "facts contain non-canonical JSON values (floats or out-of-range integers)",
-        }
-    })?;
-
-    let mut ctx = digest::Context::new(&digest::SHA256);
-    ctx.update(FACT_BLOCK_DOMAIN);
-    ctx.update(&canonical);
-    let finished = ctx.finish();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(finished.as_ref());
-    Ok(out)
-}
-
-/// Signs a `Kind::FactBlock` over its raw 32-byte `block_digest` using Ed25519 and encodes `sig`
-/// as 128 lowercase hexadecimal characters (matching `nexus_v2` `kernel-keys`).
-pub fn sign_fact_block(
-    block: &str,
-    factory: &str,
-    key_id: &str,
-    facts: serde_json::Map<String, serde_json::Value>,
-    signer: &Ed25519KeyPair,
-) -> Result<SignedFactBlock, KernelGateError> {
-    let digest_bytes = compute_fact_block_digest(block, factory, key_id, &facts)?;
-    let sig = signer.sign(&digest_bytes);
-    Ok(SignedFactBlock {
-        key: key_id.to_owned(),
-        facts,
-        sig: encode_lowercase_hex(sig.as_ref()),
-    })
-}
-
-/// Strictly verifies a [`SignedFactBlock`] Ed25519 signature against a 32-byte public key,
-/// rejecting weak/small-order public keys and non-canonical signatures (matching `kernel-keys`).
-pub fn verify_fact_block_signature(
-    block: &str,
-    factory: &str,
-    fact_block: &SignedFactBlock,
-    public_key: &[u8; 32],
-) -> Result<(), KernelGateError> {
-    validate_fact_block_entry(block, fact_block)?;
-    let vk = DalekVerifyingKey::from_bytes(public_key)
-        .ok()
-        .filter(|k| !k.is_weak())
-        .ok_or(KernelGateError::SignatureInvalid {
-            reason: "weak or invalid Ed25519 public key",
-        })?;
-    let digest_bytes =
-        compute_fact_block_digest(block, factory, &fact_block.key, &fact_block.facts)?;
-    let sig_bytes = decode_lowercase_hex(&fact_block.sig)
-        .filter(|b| b.len() == 64)
-        .ok_or(KernelGateError::SignatureInvalid {
-            reason: "fact block signature must be 128 lowercase hex characters",
-        })?;
-    let sig =
-        DalekSignature::from_slice(&sig_bytes).map_err(|_| KernelGateError::SignatureInvalid {
-            reason: "fact block signature is not 64 bytes",
-        })?;
-    vk.verify_strict(&digest_bytes, &sig)
-        .map_err(|_| KernelGateError::SignatureInvalid {
-            reason: "Ed25519 fact block strict signature verification failed",
-        })
 }
 
 /// Single CEL rule outcome returned in live `nexus_v2` `POST /v1/gate` `results[]`.
@@ -1057,9 +896,6 @@ impl From<KernelTransportError> for KernelGateError {
                 reason: "POST /v1/gate request body exceeds 1 MiB kernel BODY_MAX",
             },
             KernelTransportError::Mtls(e) => Self::Mtls(e),
-            KernelTransportError::BearerTokenUnavailable { reason } => {
-                Self::Transport { detail: reason }
-            }
             KernelTransportError::ConnectFailed => Self::Transport {
                 detail: "connection to kernel API failed",
             },
@@ -1086,9 +922,9 @@ impl fmt::Display for KernelGateError {
             Self::InvalidConfig { field, reason } => {
                 write!(f, "invalid kernel Gate client config `{field}`: {reason}")
             }
-            Self::AuthModeConflict => {
-                f.write_str("kernel Gate transport cannot combine SPIFFE mTLS and Bearer token")
-            }
+            Self::AuthModeConflict => f.write_str(
+                "kernel Bearer token or non-SPIFFE CA bundle configuration is retired; kernel Gate requires TLS 1.3 SPIFFE X.509-SVID mTLS exclusively (K2)",
+            ),
             Self::Mtls(err) => err.fmt(f),
             Self::Transport { detail } => {
                 write!(f, "kernel Gate transport failed: {detail}")
@@ -1142,8 +978,8 @@ pub trait KernelGateClient: Send + Sync {
     ) -> impl Future<Output = Result<CodeGateResponse, KernelGateError>> + Send;
 }
 
-/// Real [`KernelGateClient`] calling live `nexus_v2` `POST /v1/gate` over the shared
-/// [`HttpKernelTransport`] (`SpiffeMtls` primary; opt-in loopback `BearerHttp` pre-`N51a`).
+/// Real [`KernelGateClient`] calling live `nexus_v2` `POST /v1/gate` over the shared TLS 1.3
+/// SPIFFE X.509-SVID mTLS [`HttpKernelTransport`].
 ///
 /// Every `200` Gate response is unconditionally bound to the submitted request and caller via
 /// `parsed.key == request.canonical_request_key(caller_subject)` AND strictly verified against the
@@ -1163,7 +999,7 @@ impl HttpKernelGateClient {
     /// mandatory Cell [`CellKeyList`].
     ///
     /// Strictly requires `https://` for `kernel_base_url` (plain `http://` is never permitted,
-    /// even on loopback, in `SpiffeMtls` mode), and binds receipt `key` verification to
+    /// even on loopback), and binds receipt `key` verification to
     /// `mtls.expected_client_spiffe_id()`.
     pub fn new(
         kernel_base_url: &str,
@@ -1183,6 +1019,7 @@ impl HttpKernelGateClient {
         timeout: Duration,
     ) -> Result<Self, KernelGateError> {
         let caller_subject = mtls.expected_client_spiffe_id().to_owned();
+        validate_caller_subject(&caller_subject)?;
         let transport = HttpKernelTransport::spiffe_mtls(kernel_base_url, mtls, timeout)?
             .with_max_response_bytes(MAX_KERNEL_GATE_RESPONSE_BYTES)?;
         Ok(Self {
@@ -1192,48 +1029,14 @@ impl HttpKernelGateClient {
         })
     }
 
-    /// Constructs an explicit opt-in loopback-only pre-`N51a` / live-verification
-    /// [`HttpKernelGateClient`] sending `Authorization: Bearer <jwt>` over numeric loopback plain
-    /// `http://127.0.0.1` / `http://[::1]`, with mandatory `caller_subject` (matching the edge JWT
-    /// `sub` claim) and mandatory Cell [`CellKeyList`].
-    pub fn new_bearer_http(
-        kernel_base_url: &str,
-        token_source: BearerTokenSource,
-        caller_subject: impl Into<String>,
-        key_list: Arc<CellKeyList>,
-        timeout: Duration,
-    ) -> Result<Self, KernelGateError> {
-        let caller_subject = caller_subject.into();
-        validate_caller_subject(&caller_subject)?;
-        let transport = HttpKernelTransport::bearer_http(
-            kernel_base_url,
-            token_source,
-            Some(caller_subject.clone()),
-            timeout,
-        )?
-        .with_max_response_bytes(MAX_KERNEL_GATE_RESPONSE_BYTES)?;
-        Ok(Self {
-            transport,
-            caller_subject,
-            key_list,
-        })
-    }
-
-    /// Wraps an already-constructed shared [`HttpKernelTransport`] with a mandatory Cell
-    /// [`CellKeyList`]. Derives `caller_subject` from `transport.caller_subject()` (the pinned
-    /// controller SPIFFE ID in `SpiffeMtls` mode, or explicit `caller_subject` in loopback
-    /// `BearerHttp` mode) and fails closed if missing.
+    /// Wraps an already-constructed shared TLS 1.3 SPIFFE mTLS [`HttpKernelTransport`] with a
+    /// mandatory Cell [`CellKeyList`], deriving `caller_subject` from the pinned controller
+    /// SPIFFE ID.
     pub fn from_transport(
         transport: HttpKernelTransport,
         key_list: Arc<CellKeyList>,
     ) -> Result<Self, KernelGateError> {
-        let caller_subject = transport
-            .caller_subject()
-            .ok_or(KernelGateError::InvalidConfig {
-                field: "callerSubject",
-                reason: "callerSubject is required to bind Gate receipts to requests",
-            })?
-            .to_owned();
+        let caller_subject = transport.caller_subject().to_owned();
         validate_caller_subject(&caller_subject)?;
         let bounded = transport.with_max_response_bytes(
             MAX_KERNEL_GATE_RESPONSE_BYTES.min(MAX_KERNEL_RESPONSE_BYTES),
@@ -1245,8 +1048,8 @@ impl HttpKernelGateClient {
         })
     }
 
-    /// Constructs a client from a validated [`KernelTransportConfig`] (`SpiffeMtls` primary or
-    /// opt-in loopback `BearerHttp`) and a mandatory Cell [`CellKeyList`].
+    /// Constructs a client from a validated SPIFFE mTLS [`KernelTransportConfig`] and a mandatory
+    /// Cell [`CellKeyList`].
     pub fn from_transport_config(
         config: &KernelTransportConfig,
         key_list: Arc<CellKeyList>,
@@ -1255,16 +1058,16 @@ impl HttpKernelGateClient {
         Self::from_transport(transport, key_list)
     }
 
-    /// Returns the authenticated caller subject used to verify `parsed.key == canonical_request_key`.
+    /// Returns the authenticated controller SPIFFE ID used to verify
+    /// `parsed.key == canonical_request_key`.
     #[must_use]
     pub fn caller_subject(&self) -> &str {
         &self.caller_subject
     }
 
-    /// Borrows the underlying file-reloading SPIFFE mTLS provider when operating in `SpiffeMtls`
-    /// mode.
+    /// Borrows the underlying file-reloading SPIFFE mTLS provider.
     #[must_use]
-    pub fn mtls(&self) -> Option<&ReloadingSpiffeClientConfig> {
+    pub fn mtls(&self) -> &ReloadingSpiffeClientConfig {
         self.transport.spiffe_mtls_loader()
     }
 }
@@ -1387,41 +1190,6 @@ fn truncate_utf8_bytes(raw: &str, max_bytes: usize) -> &str {
     &raw[..end]
 }
 
-fn validate_fact_block_entry(
-    block_name: &str,
-    block: &SignedFactBlock,
-) -> Result<(), KernelGateError> {
-    if block_name.is_empty()
-        || block_name.contains('.')
-        || block_name.bytes().any(|b| b.is_ascii_control())
-    {
-        return Err(KernelGateError::InvalidConfig {
-            field: "evidence",
-            reason: "fact block name must be a non-empty single segment without `.`",
-        });
-    }
-    if block.key.is_empty() || block.key.bytes().any(|b| b.is_ascii_control()) {
-        return Err(KernelGateError::InvalidConfig {
-            field: "evidence.key",
-            reason: "fact block key id must be non-empty without control characters",
-        });
-    }
-    if decode_lowercase_hex(&block.sig).is_none_or(|b| b.len() != 64) {
-        return Err(KernelGateError::InvalidConfig {
-            field: "evidence.sig",
-            reason: "fact block signature must be 128 lowercase hex characters",
-        });
-    }
-    let _ =
-        canonical_json_bytes(&serde_json::Value::Object(block.facts.clone())).map_err(|_| {
-            KernelGateError::InvalidConfig {
-                field: "evidence.facts",
-                reason: "fact block facts must be valid canonical JSON without floats",
-            }
-        })?;
-    Ok(())
-}
-
 fn parse_utc_rfc3339_ms(raw: &str, field: &'static str) -> Result<i64, KernelGateError> {
     if !raw.ends_with('Z') {
         return Err(KernelGateError::InvalidConfig {
@@ -1441,7 +1209,7 @@ mod tests {
     use super::*;
     use crate::gate::mtls::SpiffeMtlsConfig;
     use aws_lc_rs::rand::SystemRandom;
-    use aws_lc_rs::signature::KeyPair;
+    use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
     use std::path::PathBuf;
 
     fn sample_response(class: u8) -> CodeGateResponse {
@@ -1486,17 +1254,28 @@ mod tests {
     }
 
     #[test]
-    fn fact_block_digest_sign_and_receipt_key_list_verify_roundtrip() {
+    fn receipt_key_list_verify_roundtrip_and_change_only_serialization() {
         let rng = SystemRandom::new();
         let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
         let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
         let pub_hex = encode_lowercase_hex(kp.public_key().as_ref());
 
-        let mut facts = serde_json::Map::new();
-        facts.insert("ok".to_owned(), serde_json::Value::Bool(true));
-        let signed = sign_fact_block("check", "acme", "ws-check-1", facts, &kp).unwrap();
-        let pub_arr: [u8; 32] = kp.public_key().as_ref().try_into().unwrap();
-        assert!(verify_fact_block_signature("check", "acme", &signed, &pub_arr).is_ok());
+        // Confirm `CodeGateRequest` serializes strictly change-only without any `evidence` field.
+        let req = CodeGateRequest::new(
+            "acme",
+            "payments",
+            "betrieb/payments",
+            vec!["streams/payments.yaml".to_owned()],
+            CodeChangeBody {
+                repository: "Acme/Declarations".to_owned(),
+                pull_request: 7,
+                base_sha: "a".repeat(40),
+                head_sha: "b".repeat(40),
+            },
+            1_760_000_000_000,
+        );
+        let req_json = serde_json::to_value(&req).unwrap();
+        assert!(!req_json.as_object().unwrap().contains_key("evidence"));
 
         // Sign a Gate receipt digest and verify through CellKeyList.
         let mut resp = sample_response(0);
@@ -1520,6 +1299,58 @@ mod tests {
 
         // Outside key validity window fails closed.
         assert!(resp.verify_signature(&key_list, 1_000).is_err());
+
+        // A valid Ed25519 signature made by a `fact-block`-only key MUST be rejected for Gate
+        // receipts (both when `fact-block` is the only key and when mixed with a `gate` key).
+        let fb_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let fb_kp = Ed25519KeyPair::from_pkcs8(fb_pkcs8.as_ref()).unwrap();
+        let fb_pub_hex = encode_lowercase_hex(fb_kp.public_key().as_ref());
+        let mut fb_signed_resp = sample_response(0);
+        let fb_d_raw = fb_signed_resp.digest_bytes().unwrap();
+        fb_signed_resp.sig = encode_lowercase_hex(fb_kp.sign(&fb_d_raw).as_ref());
+
+        let fb_only_json = serde_json::json!({
+            "keys": [{
+                "id": "fact-block-only-1",
+                "scheme": "ed25519",
+                "public": fb_pub_hex,
+                "kinds": ["fact-block"],
+                "from": "2020-01-01T00:00:00Z"
+            }]
+        });
+        let fb_only_list =
+            CellKeyList::from_json_bytes(&serde_json::to_vec(&fb_only_json).unwrap()).unwrap();
+        assert_eq!(
+            fb_signed_resp.verify_signature(&fb_only_list, 1_760_000_000_000),
+            Err(KernelGateError::SignatureInvalid { reason: "key-kind" })
+        );
+
+        let mixed_json = serde_json::json!({
+            "keys": [
+                {
+                    "id": "node-1",
+                    "scheme": "ed25519",
+                    "public": pub_hex,
+                    "kinds": ["gate"],
+                    "from": "2020-01-01T00:00:00Z"
+                },
+                {
+                    "id": "fact-block-only-1",
+                    "scheme": "ed25519",
+                    "public": fb_pub_hex,
+                    "kinds": ["fact-block"],
+                    "from": "2020-01-01T00:00:00Z"
+                }
+            ]
+        });
+        let mixed_list =
+            CellKeyList::from_json_bytes(&serde_json::to_vec(&mixed_json).unwrap()).unwrap();
+        assert_eq!(
+            fb_signed_resp.verify_signature(&mixed_list, 1_760_000_000_000),
+            Err(KernelGateError::SignatureInvalid {
+                reason: "signature-invalid"
+            })
+        );
     }
 
     #[test]
