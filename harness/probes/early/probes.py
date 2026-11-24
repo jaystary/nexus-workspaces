@@ -3461,25 +3461,76 @@ def _std_netpol_allows_cp_dns(
     return False
 
 
-def _cnp_has_issuer_dns_match(cnp_items: Sequence[Mapping[str, Any]], issuer_host: str) -> bool:
-    """Structurally verifies a CiliumNetworkPolicy L7 DNS matchName rule matching issuer_host (B3)."""
-    if not issuer_host:
+def _cnp_has_issuer_dns_match(
+    cnp_items: Sequence[Mapping[str, Any]],
+    issuer_host: str,
+    *,
+    namespace: str = "",
+    release_name: str = "",
+) -> bool:
+    """Structurally verifies CiliumNetworkPolicy L7 DNS rules are scoped strictly to CP + issuer_host (B3, U8)."""
+    clean_host = issuer_host.strip().rstrip(".").lower()
+    if not clean_host:
         return False
+    allowed_names: set[str] = {clean_host}
+    if namespace:
+        for suffix in (f"{namespace}.svc.cluster.local", "svc.cluster.local", "cluster.local"):
+            expanded = f"{clean_host}.{suffix}"
+            if len(expanded) <= 253:
+                allowed_names.add(expanded)
+    else:
+        for suffix in ("svc.cluster.local", "cluster.local"):
+            expanded = f"{clean_host}.{suffix}"
+            if len(expanded) <= 253:
+                allowed_names.add(expanded)
+
+    matched_issuer = False
     for cnp in cnp_items:
         spec = cnp.get("spec")
         if not isinstance(spec, Mapping):
             continue
+        ep_sel = spec.get("endpointSelector")
+        if not isinstance(ep_sel, Mapping) or not ep_sel:
+            return False
+        ep_exprs = ep_sel.get("matchExpressions") or []
+        has_cp_guard = any(
+            isinstance(ex, Mapping)
+            and ex.get("key") == VCLUSTER_MARKER_LABEL
+            and ex.get("operator") == "DoesNotExist"
+            for ex in ep_exprs
+        )
+        if not has_cp_guard:
+            return False
+        ep_labels = ep_sel.get("matchLabels") or {}
+        is_cp_cnp = (
+            isinstance(ep_labels, Mapping)
+            and ep_labels.get("app") == "vcluster"
+            and (not release_name or ep_labels.get("release") == release_name)
+        )
         for rule in spec.get("egress") or []:
             if not isinstance(rule, Mapping):
                 continue
+            if any(ent != "kube-apiserver" for ent in (rule.get("toEntities") or [])):
+                return False
+            if rule.get("toCIDR") or rule.get("toCIDRSet") or rule.get("toFQDNs"):
+                return False
             for tp in rule.get("toPorts") or []:
                 if not isinstance(tp, Mapping):
                     continue
                 dns_rules = (tp.get("rules") or {}).get("dns") or []
+                if not dns_rules:
+                    return False
+                if not is_cp_cnp:
+                    return False
                 for dr in dns_rules:
-                    if isinstance(dr, Mapping) and str(dr.get("matchName", "")).rstrip(".") == issuer_host.rstrip("."):
-                        return True
-    return False
+                    if not isinstance(dr, Mapping) or "matchPattern" in dr:
+                        return False
+                    mn = str(dr.get("matchName", "")).strip().rstrip(".").lower()
+                    if not mn or mn not in allowed_names:
+                        return False
+                    if mn == clean_host:
+                        matched_issuer = True
+    return matched_issuer
 
 
 def _is_missing_crd_error(err: str) -> bool:
@@ -4685,7 +4736,12 @@ class DevHostExecutor:
                 stream_names=(self.stream_name,),
             )
         cnp_items = [i for i in ((cnps or {}).get("items") or []) if isinstance(i, Mapping)]
-        cni_dns_present = _cnp_has_issuer_dns_match(cnp_items, issuer_host)
+        cni_dns_present = _cnp_has_issuer_dns_match(
+            cnp_items,
+            issuer_host,
+            namespace=self.namespace,
+            release_name=self.release_name,
+        )
 
         # Resolve REAL host API server IP and host DNS ClusterIP (never virtual kubernetes.default.svc).
         host_ep = self._kubectl_json("get", "endpoints", "kubernetes", "-n", "default") or {}

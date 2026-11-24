@@ -38,6 +38,106 @@ IMAGE_WITH_DIGEST_RE = re.compile(r"^[^@\s]+@sha256:[0-9a-f]{64}$")
 ENV_LITERAL_RE = re.compile(r'"(WORKSPACE_CONTROLLER_[A-Z0-9_]+|OTEL_[A-Z0-9_]+|POD_[A-Z0-9_]+|HOSTNAME)"')
 FROM_RE = re.compile(r"^\s*FROM\s+(?:--platform=\S+\s+)?(\S+)(?:\s+AS\s+\S+)?\s*$", re.IGNORECASE)
 
+# Exact mirror of Cilium v1.20.5 pkg/fqdn/matchpattern/matchpattern.go, pkg/policy/api/fqdn.go,
+# pkg/fqdn/dns/dns.go, and pkg/fqdn/dnsproxy/proxy.go (GeneratePattern).
+CILIUM_MAX_FQDN_LENGTH = 255
+CILIUM_ALLOWED_DNS_CHARS = "[-a-zA-Z0-9_]"
+CILIUM_DNS_WILDCARD_RE_GROUP = f"({CILIUM_ALLOWED_DNS_CHARS}+([.]{CILIUM_ALLOWED_DNS_CHARS}+){{0,}})[.]"
+CILIUM_DNS_WILDCARD_RE = re.compile(r"^[*]{1,}[.]?$")
+CILIUM_ALLOWED_PATTERN_CHARS_RE = re.compile(r"^[-a-zA-Z0-9_.*]+$")
+CILIUM_ALLOWED_MATCH_NAME_CHARS_RE = re.compile(r"^[-a-zA-Z0-9_.]+$")
+CILIUM_CRD_MATCH_NAME_RE = re.compile(r"^([-a-zA-Z0-9_]+[.]?)+$")
+CILIUM_CRD_MATCH_PATTERN_RE = re.compile(r"^([-a-zA-Z0-9_*]+[.]?)+$")
+CILIUM_SUBDOMAIN_WILDCARD_PREFIX_RE = re.compile(r"^[*]{2,}\[\.\]")
+CILIUM_WILDCARD_SPECIFIER_RE = re.compile(r"[*]{1,}")
+CILIUM_MATCH_ALL_UNANCHORED = ".*"
+CILIUM_MATCH_ALL_ANCHORED = "(?:)"
+
+
+def cilium_fqdn(name: str) -> str:
+    """Mirrors Cilium v1.20.5 pkg/fqdn/dns/dns.go FQDN()."""
+    low = name.lower()
+    if low.endswith("."):
+        return low
+    return low + "."
+
+
+def cilium_sanitize_match_pattern(pattern: str) -> str:
+    """Mirrors Cilium v1.20.5 pkg/fqdn/matchpattern/matchpattern.go Sanitize()."""
+    if CILIUM_DNS_WILDCARD_RE.match(pattern):
+        return pattern
+    return cilium_fqdn(pattern)
+
+
+def cilium_escape_regexp_characters(pattern: str) -> str:
+    """Mirrors Cilium v1.20.5 pkg/fqdn/matchpattern/matchpattern.go escapeRegexpCharacters()."""
+    pattern = pattern.replace(".", "[.]")
+    pattern = CILIUM_SUBDOMAIN_WILDCARD_PREFIX_RE.sub(CILIUM_DNS_WILDCARD_RE_GROUP, pattern)
+    pattern = CILIUM_WILDCARD_SPECIFIER_RE.sub(f"{CILIUM_ALLOWED_DNS_CHARS}*", pattern)
+    return pattern
+
+
+def cilium_to_anchored_regexp(pattern: str) -> str:
+    """Mirrors Cilium v1.20.5 pkg/fqdn/matchpattern/matchpattern.go ToAnchoredRegexp().
+
+    Note: In Python `re`, `$` matches before a trailing `\\n`, whereas Go RE2 `$` only matches
+    end-of-string without `(?m)`. `cilium_compile_dns_rules()` therefore anchors with `\\A...\\Z`.
+    """
+    pattern = pattern.strip().lower()
+    if CILIUM_DNS_WILDCARD_RE.match(pattern):
+        return f"(^({CILIUM_ALLOWED_DNS_CHARS}+[.])+$)|(^[.]$)"
+    return f"^{cilium_escape_regexp_characters(pattern)}$"
+
+
+def cilium_to_unanchored_regexp(pattern: str) -> str:
+    """Mirrors Cilium v1.20.5 pkg/fqdn/matchpattern/matchpattern.go ToUnAnchoredRegexp()."""
+    pattern = pattern.strip().lower()
+    if CILIUM_DNS_WILDCARD_RE.match(pattern):
+        return CILIUM_MATCH_ALL_UNANCHORED
+    return cilium_escape_regexp_characters(pattern)
+
+
+def cilium_validate_dns_rule(rule: dict[str, Any]) -> None:
+    """Mirrors Cilium v1.20.5 PortRuleDNS CRD OpenAPI markers + matchpattern.Validate()."""
+    has_name = "matchName" in rule and bool(rule["matchName"])
+    has_pattern = "matchPattern" in rule and bool(rule["matchPattern"])
+    if has_name == has_pattern:
+        raise ValueError(f"PortRuleDNS must set exactly one of matchName or matchPattern: {rule!r}")
+    if has_name:
+        val = str(rule["matchName"])
+        if len(val) > CILIUM_MAX_FQDN_LENGTH:
+            raise ValueError(f"matchName exceeds CRD maxLength {CILIUM_MAX_FQDN_LENGTH}: {val!r}")
+        if len(cilium_fqdn(val)) > 254:
+            raise ValueError(f"matchName FQDN exceeds RFC 1035 253+1 limit: {val!r}")
+        if not CILIUM_ALLOWED_MATCH_NAME_CHARS_RE.fullmatch(val) or not CILIUM_CRD_MATCH_NAME_RE.fullmatch(val):
+            raise ValueError(f"invalid Cilium v1.20.5 matchName: {val!r}")
+        re.compile(cilium_to_anchored_regexp(cilium_fqdn(val)))
+    else:
+        val = str(rule["matchPattern"])
+        if len(val) > CILIUM_MAX_FQDN_LENGTH:
+            raise ValueError(f"matchPattern exceeds CRD maxLength {CILIUM_MAX_FQDN_LENGTH}: {val!r}")
+        if not CILIUM_ALLOWED_PATTERN_CHARS_RE.fullmatch(val) or not CILIUM_CRD_MATCH_PATTERN_RE.fullmatch(val):
+            raise ValueError(f"invalid Cilium v1.20.5 matchPattern: {val!r}")
+        re.compile(cilium_to_anchored_regexp(cilium_sanitize_match_pattern(val)))
+
+
+def cilium_compile_dns_rules(dns_rules: list[dict[str, Any]]) -> re.Pattern[str]:
+    """Mirrors Cilium v1.20.5 pkg/fqdn/dnsproxy/proxy.go GeneratePattern() with Go RE2 end-of-string `\\Z`."""
+    if not dns_rules:
+        return re.compile(CILIUM_MATCH_ALL_ANCHORED)
+    re_strings: list[str] = []
+    for rule in dns_rules:
+        cilium_validate_dns_rule(rule)
+        if rule.get("matchName"):
+            re_strings.append(cilium_to_unanchored_regexp(cilium_fqdn(str(rule["matchName"]))))
+        if rule.get("matchPattern"):
+            sanitized = cilium_sanitize_match_pattern(str(rule["matchPattern"]))
+            as_re = cilium_to_unanchored_regexp(sanitized)
+            if as_re == CILIUM_MATCH_ALL_UNANCHORED:
+                return re.compile(CILIUM_MATCH_ALL_ANCHORED)
+            re_strings.append(as_re)
+    return re.compile(r"\A(?:" + "|".join(re_strings) + r")\Z")
+
 CONTROLLER_KINDS: frozenset[str] = frozenset(
     {
         "ConfigMap",
@@ -1321,6 +1421,214 @@ class InstallationControllerChartTests(unittest.TestCase):
             bad_doc = copy.deepcopy(self.nordwerk_doc)
             bad_doc["installation"]["core"]["usageKinds"]["cpu"]["name"] = False
             _render_expect_fail(bad_doc, "must be a string", "bool_false_name")
+
+    def test_cilium_v1_20_5_dns_matchpattern_semantics_and_ndots_search_paths(self) -> None:
+        # 1. Self-check against Cilium v1.20.5 pkg/fqdn/matchpattern/matchpattern_test.go vectors
+        #    and prove the legacy broken `*.svc` / `*.svc.*` rules fail real cluster-local lookups.
+        self.assertEqual(
+            cilium_to_anchored_regexp(cilium_sanitize_match_pattern("*.cilium.io")),
+            "^[-a-zA-Z0-9_]*[.]cilium[.]io[.]$",
+        )
+        self.assertEqual(
+            cilium_to_anchored_regexp(cilium_sanitize_match_pattern("**.cilium.io")),
+            "^([-a-zA-Z0-9_]+([.][-a-zA-Z0-9_]+){0,})[.]cilium[.]io[.]$",
+        )
+        self.assertEqual(
+            cilium_to_anchored_regexp(cilium_sanitize_match_pattern("test.**.cilium.io")),
+            "^test[.][-a-zA-Z0-9_]*[.]cilium[.]io[.]$",
+        )
+        legacy_broken = cilium_compile_dns_rules([{"matchPattern": "*.svc"}, {"matchPattern": "*.svc.*"}])
+        for broken_target in (
+            "vc-alpha.stream-alpha.svc.",
+            "vc-alpha.stream-alpha.svc.cluster.local.",
+            "keycloak.zentrale.svc.cluster.local.",
+            "kubernetes.default.svc.cluster.local.",
+        ):
+            self.assertIsNone(
+                legacy_broken.search(broken_target),
+                f"legacy broken patterns must NOT match {broken_target} under Cilium v1.20.5",
+            )
+
+        # 2. Validate every rendered fixture (standalone, default, nordwerk, suedlicht, swap)
+        #    plus an in-cluster `.svc.cluster.local` installation and external `.svc.<domain>` host.
+        in_cluster_doc = copy.deepcopy(self.nordwerk_doc)
+        in_cluster_doc["installation"]["identity"]["issuer"] = "https://keycloak.zentrale.svc.cluster.local:8443/realms/f"
+        in_cluster_doc["installation"]["identity"]["adminUrl"] = (
+            "https://keycloak.zentrale.svc.cluster.local:8443/admin/realms/f"
+        )
+        in_cluster_doc["installation"]["git"]["apiUrl"] = "https://forgejo.zentrale.svc.cluster.local:3000/api/v1"
+        in_cluster_doc["installation"]["core"]["metricsQuery"] = (
+            "http://prometheus.obs-sys.svc.cluster.local:9090/api/v1/query"
+        )
+        in_cluster_docs = render_mutated(in_cluster_doc)
+
+        # External domain whose 3rd label happens to be `svc` MUST render toFQDNs (never hijacked into toServices!)
+        # and MUST appear in rules.dns matchName.
+        ext_svc_label_doc = copy.deepcopy(self.standalone_doc)
+        ext_svc_label_doc["installation"]["git"]["apiUrl"] = "https://api.prod.svc.example.com:8443/api/v1"
+        ext_svc_label_docs = render_mutated(ext_svc_label_doc)
+        ext_svc_cnp = one_by_kind(ext_svc_label_docs, "CiliumNetworkPolicy")
+        self.assertTrue(
+            any(e.get("toFQDNs") == [{"matchName": "api.prod.svc.example.com"}] for e in ext_svc_cnp["spec"]["egress"]),
+            "external api.prod.svc.example.com must use toFQDNs, not be hijacked as k8sService",
+        )
+        self.assertFalse(
+            any("toServices" in e for e in ext_svc_cnp["spec"]["egress"]),
+            "external api.prod.svc.example.com must not emit k8sService toServices",
+        )
+
+        # Mixed-case / trailing-dot in-cluster OIDC override MUST normalize and emit toServices (not broken toFQDNs).
+        mixed_case_doc = copy.deepcopy(self.standalone_doc)
+        mixed_case_doc["controller"] = {"oidcTokenEndpoint": "https://Keycloak.id-sys.svc.cluster.local.:8443/token"}
+        mixed_case_docs = render_mutated(mixed_case_doc)
+        mixed_case_cnp = one_by_kind(mixed_case_docs, "CiliumNetworkPolicy")
+        self.assertTrue(
+            any(
+                e.get("toServices") == [{"k8sService": {"namespace": "id-sys", "serviceName": "keycloak"}}]
+                for e in mixed_case_cnp["spec"]["egress"]
+            ),
+            "mixed-case trailing-dot *.svc.cluster.local. must normalize to toServices",
+        )
+
+        # Over-253-char URL hostname MUST fail closed at Helm render time (Cilium MaxFQDNLength / RFC 1035 guard).
+        overlong_doc = copy.deepcopy(self.standalone_doc)
+        overlong_host = f"{'a' * 60}.{'b' * 60}.{'c' * 60}.{'d' * 60}.example.org"  # 255 chars > 253
+        overlong_doc["installation"]["git"]["apiUrl"] = f"https://{overlong_host}/api/v1"
+        with self.assertRaises(RuntimeError):
+            render_mutated(overlong_doc)
+
+        fixture_cases = (
+            (
+                "standalone",
+                self.standalone_doc["installation"],
+                self.standalone_docs,
+                ("git.meridian.example.org", "id.meridian.example.org"),
+            ),
+            (
+                "default-values",
+                self.default_doc["installation"],
+                self.default_docs,
+                ("git.example.invalid", "id.example.invalid"),
+            ),
+            (
+                "nordwerk",
+                self.nordwerk_doc["installation"],
+                self.nordwerk_docs,
+                ("git.nordwerk.example.org", "id.nordwerk.example.org", "metrics.nordwerk.example.org"),
+            ),
+            (
+                "suedlicht",
+                self.suedlicht_doc["installation"],
+                self.suedlicht_docs,
+                ("code.suedlicht.example.net", "auth.suedlicht.example.net"),
+            ),
+            (
+                "zentrale-swap",
+                self.swap_doc["installation"],
+                self.swap_docs,
+                ("sso.alt-id.nordwerk.example.org", "scm.alt-git.nordwerk.example.org"),
+            ),
+            (
+                "in-cluster-svc",
+                in_cluster_doc["installation"],
+                in_cluster_docs,
+                (
+                    "keycloak.zentrale.svc.cluster.local",
+                    "forgejo.zentrale.svc.cluster.local",
+                    "prometheus.obs-sys.svc.cluster.local",
+                ),
+            ),
+            (
+                "external-svc-label",
+                ext_svc_label_doc["installation"],
+                ext_svc_label_docs,
+                ("api.prod.svc.example.com", "id.meridian.example.org"),
+            ),
+        )
+
+        for label, inst, docs, configured_hosts in fixture_cases:
+            with self.subTest(fixture=label):
+                ctrl_ns = inst["controller"]["namespace"]
+                cni_np = one_by_kind(docs, "CiliumNetworkPolicy")
+                dns_rules = [
+                    entry
+                    for rule in cni_np["spec"]["egress"]
+                    for tp in rule.get("toPorts", [])
+                    for entry in tp.get("rules", {}).get("dns", [])
+                ]
+                self.assertGreaterEqual(len(dns_rules), 1)
+
+                # Exactly one scoped matchPattern (`**.svc.cluster.local`); NEVER bare `*.svc` / `*.*.svc`
+                # (which host CoreDNS forwards upstream) or `**.cluster.local` (pod DNS recon) or `*` / `**`.
+                patterns = [r["matchPattern"] for r in dns_rules if "matchPattern" in r]
+                self.assertEqual(patterns, ["**.svc.cluster.local"])
+                for rule in dns_rules:
+                    cilium_validate_dns_rule(rule)
+                    if "matchPattern" in rule:
+                        self.assertIsNone(
+                            CILIUM_DNS_WILDCARD_RE.match(rule["matchPattern"]),
+                            f"{label}: catch-all DNS wildcard forbidden: {rule!r}",
+                        )
+
+                compiled = cilium_compile_dns_rules(dns_rules)
+                self.assertNotEqual(compiled.pattern, CILIUM_MATCH_ALL_ANCHORED)
+
+                must_match = [
+                    "vc-alpha.stream-alpha.svc.cluster.local.",
+                    "keycloak.zentrale.svc.cluster.local.",
+                    "forgejo.zentrale.svc.cluster.local.",
+                    "kubernetes.default.svc.cluster.local.",
+                    "prom.tele-sys.svc.cluster.local.",
+                    f"vc-alpha.stream-alpha.svc.{ctrl_ns}.svc.cluster.local.",
+                    "vc-alpha.stream-alpha.svc.svc.cluster.local.",
+                    f"keycloak.zentrale.svc.cluster.local.{ctrl_ns}.svc.cluster.local.",
+                    "keycloak.zentrale.svc.cluster.local.svc.cluster.local.",
+                ]
+                for host in configured_hosts:
+                    must_match.extend(
+                        [
+                            f"{host}.",
+                            f"{host}.{ctrl_ns}.svc.cluster.local.",
+                            f"{host}.svc.cluster.local.",
+                            f"{host}.cluster.local.",
+                        ]
+                    )
+                for qname in must_match:
+                    self.assertIsNotNone(
+                        compiled.search(qname),
+                        f"{label}: Cilium v1.20.5 regex must allow {qname!r} (regex={compiled.pattern})",
+                    )
+
+                must_refuse = [
+                    "example.org.",
+                    "attacker.com.",
+                    "svc.attacker.com.",
+                    "cluster.local.attacker.com.",
+                    "svc.cluster.local.attacker.com.",
+                    # Bare `.svc.` is NOT authoritative in CoreDNS and would be forwarded upstream (exfil channel);
+                    # under ClusterFirst ndots:5, `<svc>.<ns>.svc` resolves via `<svc>.<ns>.svc.cluster.local.`.
+                    "vc-alpha.stream-alpha.svc.",
+                    "exfil1.exfil2.svc.",
+                    "single.svc.",
+                    "a.b.c.svc.",
+                    "svc.",
+                    # Non-Service `.cluster.local.` records (pod DNS recon) must also be refused.
+                    "10-244-0-5.kube-system.pod.cluster.local.",
+                    "arbitrary.cluster.local.",
+                    "cluster.local.",
+                    "svc.cluster.local.",
+                    "evil.example.org.",
+                    # Trailing newline must NOT match (Go RE2 `$` fidelity via `\Z`).
+                    "vc-alpha.stream-alpha.svc.cluster.local.\n",
+                ]
+                for host in configured_hosts:
+                    if not host.endswith(".svc.cluster.local"):
+                        must_refuse.append(f"sub.{host}.")
+                for qname in must_refuse:
+                    self.assertIsNone(
+                        compiled.search(qname),
+                        f"{label}: Cilium v1.20.5 regex must REFUSE {qname!r} (regex={compiled.pattern})",
+                    )
 
     def test_inline_identity_ca_renders_configmap_checksum_and_wires_controller_and_login_redirects(self) -> None:
         ca_path = FIXTURES_DIR / "private-ca" / "installation.yaml"

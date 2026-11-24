@@ -1815,19 +1815,55 @@ class TestZeroNotImplementedAndLiveBackends(unittest.TestCase):
                         },
                     )
 
-                if res == "ciliumnetworkpolicies.cilium.io" and name == "allow-control-plane-cni-egress":
-                    return _cp(
-                        argv,
-                        0,
-                        {
-                            "metadata": {"name": name},
-                            "spec": {
-                                "egress": [
-                                    {"toPorts": [{"rules": {"dns": [{"matchName": identity_host}]}}]}
-                                ]
-                            },
-                        },
+                if res == "ciliumnetworkpolicies.cilium.io":
+                    clean_id_host = identity_host.rstrip(".").lower()
+                    expected_names = list(
+                        dict.fromkeys(
+                            c
+                            for c in (
+                                clean_id_host,
+                                f"{clean_id_host}.{ns}.svc.cluster.local",
+                                f"{clean_id_host}.svc.cluster.local",
+                                f"{clean_id_host}.cluster.local",
+                            )
+                            if len(c) <= 253
+                        )
                     )
+                    f_obj = by_ns.get(ns)
+                    rel = f_obj.release_name if f_obj else f"vc-{ns.removeprefix('stream-')}"
+                    dns_entries: list[dict[str, str]] = [{"matchName": n} for n in expected_names]
+                    if plant_fault == "w26_cnp_wildcard":
+                        dns_entries.append({"matchPattern": "*.svc"})
+                    elif plant_fault == "w26_cnp_missing_ndots":
+                        dns_entries = [{"matchName": clean_id_host}]
+                    ep_sel: dict[str, Any] = (
+                        {}
+                        if plant_fault == "w26_cnp_broad_selector"
+                        else {
+                            "matchLabels": {"app": "vcluster", "release": rel},
+                            "matchExpressions": [
+                                {"key": "vcluster.loft.sh/managed-by", "operator": "DoesNotExist"}
+                            ],
+                        }
+                    )
+                    cp_cnp = {
+                        "metadata": {"name": "allow-control-plane-cni-egress", "namespace": ns},
+                        "spec": {
+                            "endpointSelector": ep_sel,
+                            "egress": [{"toPorts": [{"rules": {"dns": dns_entries}}]}],
+                        },
+                    }
+                    if name == "allow-control-plane-cni-egress":
+                        return _cp(argv, 0, cp_cnp)
+                    items = [cp_cnp]
+                    if plant_fault == "w26_cnp_rogue_policy":
+                        items.append(
+                            {
+                                "metadata": {"name": "rogue-open-dns", "namespace": ns},
+                                "spec": {"endpointSelector": {}, "egress": [{"toEntities": ["world"]}]},
+                            }
+                        )
+                    return _cp(argv, 0, {"items": items})
 
                 if res == "tlsroutes.gateway.networking.k8s.io":
                     if ns and ns in by_ns:
@@ -2317,6 +2353,10 @@ class TestZeroNotImplementedAndLiveBackends(unittest.TestCase):
             ("W26", "w26_host_dns", "host DNS"),
             ("W26", "w26_broad_selector", "0.0.0.0/0"),
             ("W26", "w26_empty_peer", "empty peer"),
+            ("W26", "w26_cnp_wildcard", "hasPattern=True"),
+            ("W26", "w26_cnp_missing_ndots", "dns matchName="),
+            ("W26", "w26_cnp_broad_selector", "broad/invalid endpointSelector"),
+            ("W26", "w26_cnp_rogue_policy", "unexpected CiliumNetworkPolicy"),
             ("W27", "w27_forward", "forward"),
             ("W27", "w27_apf_borrow", "borrowingLimitPercent"),
             ("W29", "w29_cluster_admin", "cluster-admin"),
@@ -2333,7 +2373,10 @@ class TestZeroNotImplementedAndLiveBackends(unittest.TestCase):
         )
         for req_id, fault, expected_msg in fault_cases:
             with self.subTest(req=req_id, fault=fault):
-                backend = self._build_live_probe_backend(plant_fault=fault)
+                backend = self._build_live_probe_backend(
+                    plant_fault=fault,
+                    eks_class=fault.startswith("w26_cnp_"),
+                )
                 entry = backend.verify_requirement(req_id, self.plan_nw, self.nordwerk)
                 self.assertEqual(entry.status, "FAIL", msg=f"{req_id}/{fault}: got {entry}")
                 self.assertIn(expected_msg, entry.detail)

@@ -449,7 +449,11 @@ service
 {{- if empty $hostname -}}
   {{- fail (printf "cannot extract hostname from %s (%q)" $name $url) -}}
 {{- end -}}
-{{- $hostname -}}
+{{- $clean := trimSuffix "." (lower $hostname) -}}
+{{- if or (empty $clean) (gt (len $clean) 253) -}}
+  {{- fail (printf "%s hostname must be 1..=253 characters, got %q" $name $hostname) -}}
+{{- end -}}
+{{- $clean -}}
 {{- end -}}
 
 {{- define "installation.urlPort" -}}
@@ -482,8 +486,8 @@ service
 {{- end -}}
 
 {{- define "installation.k8sServiceFromHost" -}}
-{{- $host := trimSuffix "." . -}}
-{{- if regexMatch "^[a-z]([a-z0-9-]{0,61}[a-z0-9])?\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.svc(\\.[a-z0-9.-]+)?$" $host -}}
+{{- $host := trimSuffix "." (lower .) -}}
+{{- if regexMatch "^[a-z]([a-z0-9-]{0,61}[a-z0-9])?\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.svc(\\.cluster\\.local)?$" $host -}}
 {{- $parts := splitList "." $host -}}
 {{- printf "%s/%s" (index $parts 1) (index $parts 0) -}}
 {{- end -}}

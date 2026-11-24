@@ -992,13 +992,43 @@ class TestCLISafetyPreflightLeaseAndExecutors(unittest.TestCase):
     def test_b3_probe_u8_live_distinguishes_exec_errors_from_blocks_and_decodes_jwt(self) -> None:
         inst_doc = yaml.safe_load(NORDWERK_INST.read_text(encoding="utf-8"))
 
+        valid_cp_cnp = {
+            "items": [
+                {
+                    "metadata": {"name": "allow-control-plane-cni-egress"},
+                    "spec": {
+                        "endpointSelector": {
+                            "matchLabels": {"app": "vcluster", "release": "vc-alpha"},
+                            "matchExpressions": [{"key": "vcluster.loft.sh/managed-by", "operator": "DoesNotExist"}],
+                        },
+                        "egress": [
+                            {
+                                "toPorts": [
+                                    {
+                                        "rules": {
+                                            "dns": [
+                                                {"matchName": "id.nordwerk.example.org"},
+                                                {"matchName": "id.nordwerk.example.org.stream-alpha.svc.cluster.local"},
+                                                {"matchName": "id.nordwerk.example.org.svc.cluster.local"},
+                                                {"matchName": "id.nordwerk.example.org.cluster.local"},
+                                            ]
+                                        }
+                                    }
+                                ]
+                            }
+                        ],
+                    },
+                }
+            ]
+        }
+
         # Case 1: missing nc (rc=127) must FAIL with U8_PROBE_EXEC_FAILED, NOT pass as blocked!
         def missing_tool_kubectl(argv: Sequence[str], timeout: int = 30) -> CommandResult:
             cmd = " ".join(argv)
             if "get networkpolicies" in cmd:
                 return CommandResult(0, json.dumps({"items": [{"spec": {"podSelector": {}, "policyTypes": ["Ingress", "Egress"]}}]}), "")
             if "get ciliumnetworkpolicies" in cmd:
-                return CommandResult(0, json.dumps({"items": [{"spec": {"egress": [{"toPorts": [{"rules": {"dns": [{"matchName": "id.nordwerk.example.org"}]}}]}]}}]}), "")
+                return CommandResult(0, json.dumps(valid_cp_cnp), "")
             if "get pods" in cmd and "managed-by" in cmd:
                 return CommandResult(0, json.dumps({"items": [{"metadata": {"name": "wl-1"}, "spec": {"automountServiceAccountToken": False}}]}), "")
             if "exec" in cmd:
@@ -1019,7 +1049,7 @@ class TestCLISafetyPreflightLeaseAndExecutors(unittest.TestCase):
             if "get networkpolicies" in cmd:
                 return CommandResult(0, json.dumps({"items": [{"spec": {"podSelector": {}, "policyTypes": ["Ingress", "Egress"]}}]}), "")
             if "get ciliumnetworkpolicies" in cmd:
-                return CommandResult(0, json.dumps({"items": [{"spec": {"egress": [{"toPorts": [{"rules": {"dns": [{"matchName": "id.nordwerk.example.org"}]}}]}]}}]}), "")
+                return CommandResult(0, json.dumps(valid_cp_cnp), "")
             if "get pod vc-alpha-0" in cmd:
                 return CommandResult(0, json.dumps({"metadata": {"labels": {"app": "vcluster", "release": "vc-alpha"}}}), "")
             if "get endpoints kubernetes" in cmd:
@@ -1057,6 +1087,94 @@ class TestCLISafetyPreflightLeaseAndExecutors(unittest.TestCase):
         ex_ok = DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=lambda a, t=30: full_u8_kubectl(a, t, leak_token=False))
         res_ok = ex_ok.probe_u8_live()
         self.assertEqual(res_ok.status, "PASS", res_ok.detail)
+
+        # Case 3: Planted CNP regressions (wildcard matchPattern, extra matchName, broad endpointSelector)
+        # MUST fail closed with U8_CP_DNS_FILTER_BYPASSED even if single external probe looks blocked!
+        bad_cnp_variants = (
+            (
+                "wildcard_pattern",
+                {
+                    "items": [
+                        {
+                            "metadata": {"name": "allow-control-plane-cni-egress"},
+                            "spec": {
+                                "endpointSelector": valid_cp_cnp["items"][0]["spec"]["endpointSelector"],
+                                "egress": [
+                                    {
+                                        "toPorts": [
+                                            {
+                                                "rules": {
+                                                    "dns": [
+                                                        {"matchName": "id.nordwerk.example.org"},
+                                                        {"matchPattern": "*"},
+                                                    ]
+                                                }
+                                            }
+                                        ]
+                                    }
+                                ],
+                            },
+                        }
+                    ]
+                },
+            ),
+            (
+                "extra_match_name",
+                {
+                    "items": [
+                        {
+                            "metadata": {"name": "allow-control-plane-cni-egress"},
+                            "spec": {
+                                "endpointSelector": valid_cp_cnp["items"][0]["spec"]["endpointSelector"],
+                                "egress": [
+                                    {
+                                        "toPorts": [
+                                            {
+                                                "rules": {
+                                                    "dns": [
+                                                        {"matchName": "id.nordwerk.example.org"},
+                                                        {"matchName": "exfil.attacker.example"},
+                                                    ]
+                                                }
+                                            }
+                                        ]
+                                    }
+                                ],
+                            },
+                        }
+                    ]
+                },
+            ),
+            (
+                "broad_endpoint_selector",
+                {
+                    "items": [
+                        {
+                            "metadata": {"name": "allow-control-plane-cni-egress"},
+                            "spec": {
+                                "endpointSelector": {},
+                                "egress": valid_cp_cnp["items"][0]["spec"]["egress"],
+                            },
+                        }
+                    ]
+                },
+            ),
+        )
+        for fault_label, bad_cnp_obj in bad_cnp_variants:
+            with self.subTest(cnp_fault=fault_label):
+                def bad_cnp_kubectl(
+                    argv: Sequence[str],
+                    timeout: int = 30,
+                    _cnp: dict[str, Any] = bad_cnp_obj,
+                ) -> CommandResult:
+                    if "get ciliumnetworkpolicies" in " ".join(argv):
+                        return CommandResult(0, json.dumps(_cnp), "")
+                    return full_u8_kubectl(argv, timeout, leak_token=False)
+
+                ex_bad = DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=bad_cnp_kubectl)
+                res_bad = ex_bad.probe_u8_live()
+                self.assertEqual(res_bad.status, "FAIL", f"{fault_label}: {res_bad}")
+                self.assertEqual(res_bad.failure_code, "U8_CP_DNS_FILTER_BYPASSED")
 
     def test_h1_m1_m3_dev_host_live_u11_u20_u22_probes(self) -> None:
         inst_doc = yaml.safe_load(NORDWERK_INST.read_text(encoding="utf-8"))

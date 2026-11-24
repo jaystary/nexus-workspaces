@@ -93,20 +93,22 @@ CiliumNetworkPolicy for `workspace-controller` (SPEC.md §§5.2, 5.6):
   {{- $metricsK8sSvc = include "installation.k8sServiceFromHost" $metricsHost -}}
 {{- end -}}
 {{- $dnsMatchNames := list -}}
-{{- if empty $gitK8sSvc -}}
-  {{- $dnsMatchNames = append $dnsMatchNames $gitHost -}}
-{{- end -}}
-{{- if empty (include "installation.k8sServiceFromHost" $identityIssuerHost) -}}
-  {{- $dnsMatchNames = append $dnsMatchNames $identityIssuerHost -}}
-{{- end -}}
-{{- if empty (include "installation.k8sServiceFromHost" $identityAdminHost) -}}
-  {{- $dnsMatchNames = append $dnsMatchNames $identityAdminHost -}}
-{{- end -}}
-{{- if and (not (empty $oidcHost)) (empty $oidcK8sSvc) -}}
-  {{- $dnsMatchNames = append $dnsMatchNames $oidcHost -}}
-{{- end -}}
-{{- if and $hasCore (empty $metricsK8sSvc) -}}
-  {{- $dnsMatchNames = append $dnsMatchNames $metricsHost -}}
+{{- range $candidate := list $gitHost $identityIssuerHost $identityAdminHost $oidcHost $metricsHost -}}
+  {{- $h := trimSuffix "." (lower $candidate) -}}
+  {{- if not (empty $h) -}}
+    {{- $isShortSvc := regexMatch "^[a-z]([a-z0-9-]{0,61}[a-z0-9])?\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.svc$" $h -}}
+    {{- if not $isShortSvc -}}
+      {{- if not (hasSuffix ".svc.cluster.local" $h) -}}
+        {{- $dnsMatchNames = append $dnsMatchNames $h -}}
+      {{- end -}}
+      {{- if ne $h "cluster.local" -}}
+        {{- $expanded := printf "%s.cluster.local" $h -}}
+        {{- if le (len $expanded) 253 -}}
+          {{- $dnsMatchNames = append $dnsMatchNames $expanded -}}
+        {{- end -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
 {{- end -}}
 {{- $dnsMatchNames = uniq $dnsMatchNames | sortAlpha -}}
 {{- $hasWebhookIngress := gt (len $webhookFrom) 0 -}}
@@ -286,10 +288,15 @@ spec:
               protocol: UDP
             - port: {{ printf "%d" $dnsPort | quote }}
               protocol: TCP
+          # Cilium v1.20.5 matchpattern.go: single `*` matches one DNS label only (never `.`),
+          # while leading `**.` matches one or more labels. `**.svc.cluster.local` covers all
+          # cluster-local Services (`<svc>.<ns>.svc.cluster.local`) and `ndots:5` `.svc.cluster.local`
+          # search-path expansions (including `<svc>.<ns>.svc.<ctrlNs>.svc.cluster.local` and
+          # `<svc>.<ns>.svc.svc.cluster.local`) without opening `.svc.` (which host CoreDNS
+          # would forward upstream) or `*.pod.cluster.local`.
           rules:
             dns:
-              - matchPattern: "*.svc"
-              - matchPattern: "*.svc.*"
+              - matchPattern: "**.svc.cluster.local"
               {{- range $host := $dnsMatchNames }}
               - matchName: {{ $host | quote }}
               {{- end }}
