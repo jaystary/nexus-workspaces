@@ -198,6 +198,14 @@ impl IdentityError {
             Self::AdminApiFailed {
                 retryable: false, ..
             } => ErrorClass::Invalid,
+            // A refused assertion (wrong client, subject, audience or scope) stays refused until the
+            // configuration changes; only timeouts, conflicts, throttling and 5xx are retried.
+            Self::TokenExchangeFailed {
+                status_code: Some(code),
+                ..
+            } if *code >= 400 && *code < 500 && !matches!(*code, 408 | 409 | 429) => {
+                ErrorClass::Invalid
+            }
             Self::VirtualAccessSecretUnavailable { .. }
             | Self::VirtualJwksFetchFailed { .. }
             | Self::ProjectedTokenUnavailable { .. }
@@ -308,6 +316,20 @@ impl core::error::Error for IdentityError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refused_token_exchange_is_not_retried_but_outages_are() {
+        let exchange = |status_code| IdentityError::TokenExchangeFailed {
+            status_code,
+            reason: "test",
+        };
+        for code in [400, 401, 403] {
+            assert_eq!(exchange(Some(code)).class(), ErrorClass::Invalid);
+        }
+        for code in [Some(408), Some(429), Some(503), None] {
+            assert_eq!(exchange(code).class(), ErrorClass::Unavailable);
+        }
+    }
 
     #[test]
     fn stream_sa_issuer_builds_and_validates_contract_format() {

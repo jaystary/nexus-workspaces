@@ -4,8 +4,9 @@
 //!
 //! Authenticates to the identity service using the controller's projected Kubernetes
 //! ServiceAccount JWT via RFC 7523 (`client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer`,
-//! zero static `client_secret`) and reconciles each Stream's static public JWKS bound exclusively
-//! to that Stream's client and unique issuer `https://sa.<stream>.<entry.domain>`.
+//! zero static `client_secret`) and reconciles each Stream's static public JWKS as one `oidc`
+//! identity provider for the unique issuer `https://sa.<stream>.<entry.domain>` plus one
+//! `federated-jwt` client bound exclusively to that provider (Keycloak 26.8.2, `U5`).
 
 use core::fmt;
 use std::fs::File;
@@ -32,8 +33,7 @@ pub const DEFAULT_SA_TOKEN_PATH: &str = "/var/run/secrets/kubernetes.io/servicea
 pub const RFC7523_JWT_BEARER_ASSERTION_TYPE: &str =
     "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
 
-/// Default timeout for token-endpoint and Admin REST API HTTP requests (*(Vorschlag)*; kept
-/// strictly below `serve.rs` `WORKER_STEPDOWN_TIMEOUT` so step-down drains in-flight writes).
+/// Default timeout for each token-endpoint and Admin REST API HTTP request (*(Vorschlag)*).
 pub const DEFAULT_KEYCLOAK_REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// Default early-refresh margin before an exchanged bearer access token expires (*(Vorschlag)*).
@@ -52,33 +52,45 @@ const MAX_CACHED_TOKEN_TTL_SECS: u64 = 3_600;
 /// Conservative fallback TTL when a token response omits `expires_in` (`60 s`, *(Vorschlag)*).
 const DEFAULT_FALLBACK_TOKEN_TTL_SECS: u64 = 60;
 
-/// Keycloak client authenticator id for asymmetric RFC 7523 JWT client authentication.
+/// Client scope the controller requests for its admin token only: Keycloak 26.8.2 opens the admin
+/// API to tokens carrying it, and it is optional on the controller's client, so a token of the same
+/// client without it (as the Git service receives one) carries no admin audience or roles.
+pub const ADMIN_API_SCOPE: &str = "kc-admin-api";
+
+/// Keycloak client authenticator for assertions signed by a key of an identity provider.
 ///
-/// shortcut: two Keycloak >= 26.6 wire details remain *(unverified)* until the containerized
-/// Keycloak >= 26.6 probe (`SPEC.md` §14.1 `U5`): (1) whether Kubernetes SA tokens
-/// (`sub=system:serviceaccount:...`, `iss=https://sa.<stream>.<entry.domain>`) authenticate via
-/// `client-jwt` (`use.jwks.string` + `jwks.string` + `jwt.credential.issuer`) or require
-/// `federated-jwt` paired with a per-Stream Kubernetes Identity Provider alias; and (2) whether
-/// Keycloak synthesizes a read-only `secret` attribute on confidential clients even when
-/// `clientAuthenticatorType` is not `client-secret`. Adjust the client/IdP payload mapping here
-/// once `U5` is measured against containerized Keycloak >= 26.6.
-pub const CLIENT_JWT_AUTHENTICATOR: &str = "client-jwt";
+/// Measured against Keycloak 26.8.2 (`U5`): `client-jwt` requires `iss == sub == client_id` and
+/// refuses a service-account token, so each Stream gets an identity provider holding its issuer
+/// and static key set, and a `federated-jwt` client bound to that provider and one subject.
+pub const FEDERATED_JWT_AUTHENTICATOR: &str = "federated-jwt";
 
-/// Keycloak client attribute disabling outbound JWKS URL polling (no network path from Zentrale
-/// to virtual API servers, `SPEC.md` §5.7).
-pub const ATTR_USE_JWKS_URL: &str = "use.jwks.url";
-
-/// Keycloak client attribute enabling inline static JWKS verification.
-pub const ATTR_USE_JWKS_STRING: &str = "use.jwks.string";
-
-/// Keycloak client attribute storing the validated canonical public JWKS JSON.
-pub const ATTR_JWKS_STRING: &str = "jwks.string";
-
-/// Keycloak client attribute pinning the single Stream ServiceAccount issuer (`A-05`, `W16`).
+/// Keycloak client attribute naming the identity provider (its alias) that signs assertions.
 pub const ATTR_JWT_CREDENTIAL_ISSUER: &str = "jwt.credential.issuer";
 
-/// Ownership attribute recording the Stream name owning this client representation (*(Vorschlag)*).
+/// Keycloak client attribute naming the one assertion `sub` the client accepts.
+pub const ATTR_JWT_CREDENTIAL_SUB: &str = "jwt.credential.sub";
+
+/// Default subject of the virtual service account whose token a Stream's client accepts:
+/// `workload` in namespace `default` inside the virtual cluster *(Vorschlag)*; Keycloak binds one
+/// exact subject per `federated-jwt` client (`installation.identity.workloadSubject`).
+pub const STREAM_WORKLOAD_SUBJECT: &str = "system:serviceaccount:default:workload";
+
+/// Keycloak identity provider type that accepts a static key set (`useJwksUrl=false`), so the
+/// identity service needs no network path to a virtual API server (`SPEC.md` §5.7).
+pub const IDP_PROVIDER_ID: &str = "oidc";
+
+/// Oldest client assertion (`now - iat`, seconds) the identity provider accepts: the 10-minute
+/// assertion lifetime of `SPEC.md` §7.1. Keycloak's default for an `oidc` provider is 300 s, which
+/// a projected token refreshed at 80 % of 600 s would outlive.
+pub const CLIENT_ASSERTION_MAX_AGE_SECS: &str = "600";
+
+/// Ownership attribute recording the Stream name owning this client or identity provider
+/// (*(Vorschlag)*).
 pub const ATTR_WORKSPACE_STREAM: &str = "workspace.stream";
+
+/// Ownership attribute recording the Stream issuer on the client (`jwt.credential.issuer` holds
+/// the identity provider alias, *(Vorschlag)*).
+pub const ATTR_WORKSPACE_ISSUER: &str = "workspace.issuer";
 
 /// Ownership marker preventing deletion or mutation of operator-managed clients (*(Vorschlag)*).
 pub const ATTR_WORKSPACE_MANAGED_BY: &str = "workspace.managed-by";
@@ -102,6 +114,9 @@ pub struct KeycloakAdapterConfig {
     /// Universal per-Stream client identifier template (must contain `{stream}` plus a static
     /// prefix or suffix).
     pub client_id_template: StreamClientIdTemplate,
+    /// The one virtual service-account subject each Stream's client accepts
+    /// (`installation.identity.workloadSubject`).
+    pub workload_subject: String,
     /// Optional custom PEM CA bundle for verifying TLS certificates on `admin_url` and
     /// `token_endpoint` (`None` uses the OS platform trust store; TLS verification is never
     /// disabled).
@@ -127,6 +142,7 @@ impl KeycloakAdapterConfig {
             controller_client_id: controller_client_id.into(),
             sa_token_path: PathBuf::from(DEFAULT_SA_TOKEN_PATH),
             client_id_template: StreamClientIdTemplate::default(),
+            workload_subject: STREAM_WORKLOAD_SUBJECT.to_owned(),
             ca_cert_pem: None,
             request_timeout: DEFAULT_KEYCLOAK_REQUEST_TIMEOUT,
             token_refresh_margin: DEFAULT_TOKEN_REFRESH_MARGIN,
@@ -152,6 +168,7 @@ impl KeycloakAdapterConfig {
     /// HTTPS endpoints, and optional PEM CA bundle) without requiring an active Tokio runtime.
     pub fn validate(&self) -> Result<(), IdentityError> {
         validate_client_id(&self.controller_client_id, "controllerClientId")?;
+        validate_workload_subject(&self.workload_subject)?;
         if self.request_timeout.is_zero() {
             return Err(IdentityError::InvalidConfig {
                 field: "requestTimeout",
@@ -200,6 +217,7 @@ impl fmt::Debug for KeycloakAdapterConfig {
             .field("controller_client_id", &self.controller_client_id)
             .field("sa_token_path", &self.sa_token_path)
             .field("client_id_template", &self.client_id_template)
+            .field("workload_subject", &self.workload_subject)
             .field("has_custom_ca", &self.ca_cert_pem.is_some())
             .field("request_timeout", &self.request_timeout)
             .finish()
@@ -236,6 +254,7 @@ pub struct KeycloakIdentityAdapter {
     controller_client_id: String,
     sa_token_path: PathBuf,
     client_id_template: StreamClientIdTemplate,
+    workload_subject: String,
     request_timeout: Duration,
     token_refresh_margin: Duration,
     token_cache: Mutex<Option<CachedAdminToken>>,
@@ -259,6 +278,7 @@ impl KeycloakIdentityAdapter {
     /// Admin REST API.
     pub fn new(config: KeycloakAdapterConfig) -> Result<Self, IdentityError> {
         validate_client_id(&config.controller_client_id, "controllerClientId")?;
+        validate_workload_subject(&config.workload_subject)?;
 
         if config.request_timeout.is_zero() {
             return Err(IdentityError::InvalidConfig {
@@ -313,6 +333,7 @@ impl KeycloakIdentityAdapter {
             controller_client_id: config.controller_client_id,
             sa_token_path: config.sa_token_path,
             client_id_template: config.client_id_template,
+            workload_subject: config.workload_subject,
             request_timeout: config.request_timeout,
             token_refresh_margin: config.token_refresh_margin,
             token_cache: Mutex::new(None),
@@ -356,10 +377,11 @@ impl KeycloakIdentityAdapter {
 
         let assertion = self.read_projected_sa_jwt().await?;
         let form_body = format!(
-            "grant_type=client_credentials&client_id={}&client_assertion_type={}&client_assertion={}",
+            "grant_type=client_credentials&client_id={}&client_assertion_type={}&client_assertion={}&scope={}",
             percent_encode_component(&self.controller_client_id),
             percent_encode_component(RFC7523_JWT_BEARER_ASSERTION_TYPE),
             percent_encode_component(assertion.expose()),
+            percent_encode_component(ADMIN_API_SCOPE),
         );
 
         let request = http::Request::builder()
@@ -555,6 +577,105 @@ impl KeycloakIdentityAdapter {
         }
         Ok(matched)
     }
+
+    fn idp_path(&self, alias: &str) -> String {
+        format!(
+            "{}/identity-provider/instances/{}",
+            self.admin_base_path,
+            percent_encode_component(alias),
+        )
+    }
+
+    async fn find_idp(&self, alias: &str) -> Result<Option<Map<String, Value>>, IdentityError> {
+        let (status, body) = self
+            .send_admin_request(http::Method::GET, &self.idp_path(alias), None, "lookup_idp")
+            .await?;
+        if status == http::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if status != http::StatusCode::OK {
+            return Err(classify_admin_status("lookup_idp", status));
+        }
+        match serde_json::from_slice(&body) {
+            Ok(Value::Object(obj)) if obj.get("alias").and_then(Value::as_str) == Some(alias) => {
+                Ok(Some(obj))
+            }
+            _ => Err(IdentityError::AdminApiFailed {
+                operation: "lookup_idp",
+                status_code: Some(status.as_u16()),
+                retryable: false,
+            }),
+        }
+    }
+
+    /// Creates (`POST`) or replaces (`PUT`) one admin object and maps the status.
+    async fn write_admin_object(
+        &self,
+        method: http::Method,
+        path: &str,
+        obj: Map<String, Value>,
+        operation: &'static str,
+    ) -> Result<(), IdentityError> {
+        let body = serde_json::to_vec(&Value::Object(obj)).map_err(|_| {
+            IdentityError::SerializationFailed {
+                context: "Keycloak admin payload",
+            }
+        })?;
+        let (status, _) = self
+            .send_admin_request(method, path, Some(&body), operation)
+            .await?;
+        if matches!(
+            status,
+            http::StatusCode::CREATED | http::StatusCode::NO_CONTENT | http::StatusCode::OK
+        ) {
+            Ok(())
+        } else {
+            Err(classify_admin_status(operation, status))
+        }
+    }
+
+    async fn delete_admin_object(
+        &self,
+        path: &str,
+        operation: &'static str,
+    ) -> Result<(), IdentityError> {
+        let (status, _) = self
+            .send_admin_request(http::Method::DELETE, path, None, operation)
+            .await?;
+        if matches!(
+            status,
+            http::StatusCode::NOT_FOUND | http::StatusCode::NO_CONTENT | http::StatusCode::OK
+        ) {
+            Ok(())
+        } else {
+            Err(classify_admin_status(operation, status))
+        }
+    }
+
+    /// Reads the Stream's identity provider and client, refusing either one when it is not owned
+    /// by workspace-controller for this exact `(stream, issuer)` pair (prevents hijacking
+    /// unmanaged objects and isolates installations sharing a realm during §10.4 Stream moves).
+    async fn find_owned_registration(
+        &self,
+        name: &str,
+        stream: &StreamName,
+        issuer: &StreamSaIssuer,
+    ) -> Result<(Option<Map<String, Value>>, Option<Map<String, Value>>), IdentityError> {
+        if name == self.controller_client_id {
+            return Err(IdentityError::OwnershipConflict {
+                stream: stream.as_str().to_owned(),
+            });
+        }
+        let idp = self.find_idp(name).await?;
+        let client = self.find_client_by_id(name).await?;
+        if let Some(ref obj) = idp {
+            verify_idp_ownership(obj, stream, issuer)?;
+        }
+        if let Some(ref obj) = client {
+            verify_client_ownership(obj, stream, issuer)?;
+        }
+        Ok((idp, client))
+    }
 }
 
 impl IdentityAdapter for KeycloakIdentityAdapter {
@@ -564,85 +685,87 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
         issuer: &StreamSaIssuer,
         jwks: &PublicJwks,
     ) -> Result<UpsertOutcome, IdentityError> {
-        let client_id = self.stream_client_id(stream);
-        if client_id == self.controller_client_id {
-            return Err(IdentityError::OwnershipConflict {
-                stream: stream.as_str().to_owned(),
-            });
-        }
-
+        // One name per Stream: the client id is also the alias of its identity provider.
+        let name = self.stream_client_id(stream);
         // Defense in depth: re-serialize canonical validated public JWKS.
         let canonical_jwks = jwks.to_canonical_json()?;
-        let existing = self.find_client_by_id(&client_id).await?;
+        let (idp, client) = self.find_owned_registration(&name, stream, issuer).await?;
 
-        match existing {
+        // shortcut: the Keycloak Admin REST API exposes no optimistic-concurrency ETag, and an
+        // upsert of up to five requests outlasts `serve.rs` `WORKER_STEPDOWN_TIMEOUT` (2 s), so a
+        // step-down can abort it between writes. Each write is idempotent and the next pass
+        // re-reads both objects, so an aborted upsert or delete is resumed and two leaders
+        // writing at once converge to the same objects; replace with ETags if Keycloak offers them.
+        let idp_outcome = match idp {
             None => {
-                let mut payload = Map::new();
-                apply_managed_client_fields(
-                    &mut payload,
-                    &client_id,
-                    stream,
-                    issuer,
-                    &canonical_jwks,
-                );
-                let body = serde_json::to_vec(&Value::Object(payload)).map_err(|_| {
-                    IdentityError::SerializationFailed {
-                        context: "Keycloak client creation payload",
-                    }
-                })?;
-
-                let path = format!("{}/clients", self.admin_base_path);
-                let (status, _) = self
-                    .send_admin_request(http::Method::POST, &path, Some(&body), "create_client")
+                let mut obj = Map::new();
+                apply_managed_idp_fields(&mut obj, &name, stream, issuer, &canonical_jwks);
+                let path = format!("{}/identity-provider/instances", self.admin_base_path);
+                self.write_admin_object(http::Method::POST, &path, obj, "create_idp")
                     .await?;
-
-                if matches!(
-                    status,
-                    http::StatusCode::CREATED | http::StatusCode::NO_CONTENT | http::StatusCode::OK
-                ) {
-                    Ok(UpsertOutcome::Created)
-                } else {
-                    Err(classify_admin_status("create_client", status))
-                }
+                UpsertOutcome::Created
+            }
+            Some(obj) if idp_matches_desired(&obj, &name, stream, issuer, jwks) => {
+                UpsertOutcome::Unchanged
             }
             Some(mut obj) => {
-                // Fail closed if the existing client was not created by workspace-controller for
-                // this exact `(stream, issuer)` pair (prevents hijacking unmanaged clients and
-                // isolates installations sharing a realm during §10.4 Stream moves).
-                verify_client_ownership(&obj, stream, issuer)?;
+                apply_managed_idp_fields(&mut obj, &name, stream, issuer, &canonical_jwks);
+                self.write_admin_object(
+                    http::Method::PUT,
+                    &self.idp_path(&name),
+                    obj,
+                    "update_idp",
+                )
+                .await?;
+                UpsertOutcome::Updated
+            }
+        };
 
-                if client_matches_desired(&obj, &client_id, stream, issuer, jwks) {
-                    return Ok(UpsertOutcome::Unchanged);
-                }
-
+        let client_outcome = match client {
+            None => {
+                let mut obj = Map::new();
+                apply_managed_client_fields(
+                    &mut obj,
+                    &name,
+                    &self.workload_subject,
+                    stream,
+                    issuer,
+                );
+                let path = format!("{}/clients", self.admin_base_path);
+                self.write_admin_object(http::Method::POST, &path, obj, "create_client")
+                    .await?;
+                UpsertOutcome::Created
+            }
+            Some(obj)
+                if client_matches_desired(&obj, &name, &self.workload_subject, stream, issuer) =>
+            {
+                UpsertOutcome::Unchanged
+            }
+            Some(mut obj) => {
                 let internal_id = extract_safe_client_uuid(&obj, "update_client")?;
-                apply_managed_client_fields(&mut obj, &client_id, stream, issuer, &canonical_jwks);
-                let body = serde_json::to_vec(&Value::Object(obj)).map_err(|_| {
-                    IdentityError::SerializationFailed {
-                        context: "Keycloak client update payload",
-                    }
-                })?;
-
-                // shortcut: Keycloak Client Admin REST API exposes no optimistic-concurrency ETag
-                // header; `DEFAULT_KEYCLOAK_REQUEST_TIMEOUT` (4 s) is kept below `serve.rs`
-                // `WORKER_STEPDOWN_TIMEOUT` (5 s) so an outgoing leader drains before Lease
-                // handoff, and the periodic resync converges any rare partition overlap.
+                apply_managed_client_fields(
+                    &mut obj,
+                    &name,
+                    &self.workload_subject,
+                    stream,
+                    issuer,
+                );
                 let path = format!(
                     "{}/clients/{}",
                     self.admin_base_path,
                     percent_encode_component(&internal_id),
                 );
-                let (status, _) = self
-                    .send_admin_request(http::Method::PUT, &path, Some(&body), "update_client")
+                self.write_admin_object(http::Method::PUT, &path, obj, "update_client")
                     .await?;
-
-                if matches!(status, http::StatusCode::NO_CONTENT | http::StatusCode::OK) {
-                    Ok(UpsertOutcome::Updated)
-                } else {
-                    Err(classify_admin_status("update_client", status))
-                }
+                UpsertOutcome::Updated
             }
-        }
+        };
+
+        Ok(match (idp_outcome, client_outcome) {
+            (UpsertOutcome::Created, _) | (_, UpsertOutcome::Created) => UpsertOutcome::Created,
+            (UpsertOutcome::Updated, _) | (_, UpsertOutcome::Updated) => UpsertOutcome::Updated,
+            _ => UpsertOutcome::Unchanged,
+        })
     }
 
     async fn delete_stream_client_jwks(
@@ -650,36 +773,26 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
         stream: &StreamName,
         issuer: &StreamSaIssuer,
     ) -> Result<DeleteOutcome, IdentityError> {
-        let client_id = self.stream_client_id(stream);
-        if client_id == self.controller_client_id {
-            return Err(IdentityError::OwnershipConflict {
-                stream: stream.as_str().to_owned(),
-            });
-        }
-
-        let Some(obj) = self.find_client_by_id(&client_id).await? else {
+        let name = self.stream_client_id(stream);
+        let (idp, client) = self.find_owned_registration(&name, stream, issuer).await?;
+        if idp.is_none() && client.is_none() {
             return Ok(DeleteOutcome::NotFound);
-        };
-
-        verify_client_ownership(&obj, stream, issuer)?;
-        let internal_id = extract_safe_client_uuid(&obj, "delete_client")?;
-
-        let path = format!(
-            "{}/clients/{}",
-            self.admin_base_path,
-            percent_encode_component(&internal_id),
-        );
-        let (status, _) = self
-            .send_admin_request(http::Method::DELETE, &path, None, "delete_client")
-            .await?;
-
-        if status == http::StatusCode::NOT_FOUND {
-            Ok(DeleteOutcome::NotFound)
-        } else if matches!(status, http::StatusCode::NO_CONTENT | http::StatusCode::OK) {
-            Ok(DeleteOutcome::Deleted)
-        } else {
-            Err(classify_admin_status("delete_client", status))
         }
+        // The client first: without it no assertion of the Stream is accepted.
+        if let Some(obj) = client {
+            let internal_id = extract_safe_client_uuid(&obj, "delete_client")?;
+            let path = format!(
+                "{}/clients/{}",
+                self.admin_base_path,
+                percent_encode_component(&internal_id),
+            );
+            self.delete_admin_object(&path, "delete_client").await?;
+        }
+        if idp.is_some() {
+            self.delete_admin_object(&self.idp_path(&name), "delete_idp")
+                .await?;
+        }
+        Ok(DeleteOutcome::Deleted)
     }
 
     async fn has_stream_client_jwks(
@@ -687,11 +800,16 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
         stream: &StreamName,
         issuer: &StreamSaIssuer,
     ) -> Result<bool, IdentityError> {
-        let client_id = self.stream_client_id(stream);
-        let Some(obj) = self.find_client_by_id(&client_id).await? else {
-            return Ok(false);
-        };
-        Ok(verify_client_ownership(&obj, stream, issuer).is_ok())
+        let name = self.stream_client_id(stream);
+        let idp_owned = self
+            .find_idp(&name)
+            .await?
+            .is_some_and(|obj| verify_idp_ownership(&obj, stream, issuer).is_ok());
+        let client_owned = self
+            .find_client_by_id(&name)
+            .await?
+            .is_some_and(|obj| verify_client_ownership(&obj, stream, issuer).is_ok());
+        Ok(idp_owned || client_owned)
     }
 }
 
@@ -704,82 +822,140 @@ struct TokenResponse {
     expires_in: Option<u64>,
 }
 
-fn apply_managed_client_fields(
-    obj: &mut Map<String, Value>,
-    client_id: &str,
+/// Top-level fields and `attributes` of a client representation.
+type ClientFields = ([(&'static str, Value); 11], [(&'static str, String); 5]);
+
+/// Desired top-level fields and `attributes` of a Stream's `federated-jwt` client.
+fn desired_client_fields(
+    alias: &str,
+    subject: &str,
     stream: &StreamName,
     issuer: &StreamSaIssuer,
-    canonical_jwks: &str,
-) {
-    // Never transmit a static client secret in create/update payloads (SPEC.md §5.7, W16).
-    obj.remove("secret");
-    obj.insert("clientId".to_owned(), Value::String(client_id.to_owned()));
-    obj.insert("enabled".to_owned(), Value::Bool(true));
-    obj.insert("publicClient".to_owned(), Value::Bool(false));
-    obj.insert("serviceAccountsEnabled".to_owned(), Value::Bool(true));
-    obj.insert("standardFlowEnabled".to_owned(), Value::Bool(false));
-    obj.insert("directAccessGrantsEnabled".to_owned(), Value::Bool(false));
-    obj.insert(
-        "clientAuthenticatorType".to_owned(),
-        Value::String(CLIENT_JWT_AUTHENTICATOR.to_owned()),
-    );
+) -> ClientFields {
+    (
+        [
+            ("clientId", Value::String(alias.to_owned())),
+            ("enabled", Value::Bool(true)),
+            ("protocol", Value::String("openid-connect".to_owned())),
+            ("publicClient", Value::Bool(false)),
+            ("bearerOnly", Value::Bool(false)),
+            ("serviceAccountsEnabled", Value::Bool(true)),
+            ("standardFlowEnabled", Value::Bool(false)),
+            ("implicitFlowEnabled", Value::Bool(false)),
+            ("directAccessGrantsEnabled", Value::Bool(false)),
+            // Keycloak 26.8.2 warns on every token request of a client with full scope.
+            ("fullScopeAllowed", Value::Bool(false)),
+            (
+                "clientAuthenticatorType",
+                Value::String(FEDERATED_JWT_AUTHENTICATOR.to_owned()),
+            ),
+        ],
+        [
+            (ATTR_JWT_CREDENTIAL_ISSUER, alias.to_owned()),
+            (ATTR_JWT_CREDENTIAL_SUB, subject.to_owned()),
+            (ATTR_WORKSPACE_STREAM, stream.as_str().to_owned()),
+            (ATTR_WORKSPACE_ISSUER, issuer.as_str().to_owned()),
+            (
+                ATTR_WORKSPACE_MANAGED_BY,
+                WORKSPACE_CONTROLLER_OWNER.to_owned(),
+            ),
+        ],
+    )
+}
 
+/// Desired `config` of a Stream's identity provider, without its key set.
+fn desired_idp_config(stream: &StreamName, issuer: &StreamSaIssuer) -> [(&'static str, String); 9] {
+    [
+        ("issuer", issuer.as_str().to_owned()),
+        ("useJwksUrl", "false".to_owned()),
+        ("validateSignature", "true".to_owned()),
+        // Pinned so a drifted skew cannot stretch the assertion's activity window.
+        ("allowedClockSkew", "0".to_owned()),
+        ("supportsClientAssertions", "true".to_owned()),
+        // A projected token lives at least 600 s and stays the same for 480 s, so it is presented
+        // again on every access-token refresh and restart; its age bounds the reuse (SPEC.md §5.7).
+        ("supportsClientAssertionReuse", "true".to_owned()),
+        (
+            "fedClientAssertionMaxExp",
+            CLIENT_ASSERTION_MAX_AGE_SECS.to_owned(),
+        ),
+        (ATTR_WORKSPACE_STREAM, stream.as_str().to_owned()),
+        (
+            ATTR_WORKSPACE_MANAGED_BY,
+            WORKSPACE_CONTROLLER_OWNER.to_owned(),
+        ),
+    ]
+}
+
+fn apply_managed_client_fields(
+    obj: &mut Map<String, Value>,
+    alias: &str,
+    subject: &str,
+    stream: &StreamName,
+    issuer: &StreamSaIssuer,
+) {
+    // Keycloak returns a generated `secret` on every confidential client and refuses it while the
+    // authenticator is `federated-jwt` (U5); never send it back (SPEC.md §5.7, W16).
+    obj.remove("secret");
+    let (fields, attributes) = desired_client_fields(alias, subject, stream, issuer);
+    for (key, value) in fields {
+        obj.insert(key.to_owned(), value);
+    }
     let mut attrs = match obj.remove("attributes") {
         Some(Value::Object(existing)) => existing,
         _ => Map::new(),
     };
-    attrs.insert(
-        ATTR_USE_JWKS_URL.to_owned(),
-        Value::String("false".to_owned()),
-    );
-    attrs.insert(
-        ATTR_USE_JWKS_STRING.to_owned(),
-        Value::String("true".to_owned()),
-    );
-    attrs.insert(
-        ATTR_JWKS_STRING.to_owned(),
-        Value::String(canonical_jwks.to_owned()),
-    );
-    attrs.insert(
-        ATTR_JWT_CREDENTIAL_ISSUER.to_owned(),
-        Value::String(issuer.as_str().to_owned()),
-    );
-    attrs.insert(
-        ATTR_WORKSPACE_STREAM.to_owned(),
-        Value::String(stream.as_str().to_owned()),
-    );
-    attrs.insert(
-        ATTR_WORKSPACE_MANAGED_BY.to_owned(),
-        Value::String(WORKSPACE_CONTROLLER_OWNER.to_owned()),
-    );
+    for (key, value) in attributes {
+        attrs.insert(key.to_owned(), Value::String(value));
+    }
     obj.insert("attributes".to_owned(), Value::Object(attrs));
 }
 
-/// Requires an existing client representation to carry ALL THREE ownership markers matching
-/// `(workspace-controller, stream, issuer)`.
+fn apply_managed_idp_fields(
+    obj: &mut Map<String, Value>,
+    alias: &str,
+    stream: &StreamName,
+    issuer: &StreamSaIssuer,
+    canonical_jwks: &str,
+) {
+    obj.insert("alias".to_owned(), Value::String(alias.to_owned()));
+    obj.insert(
+        "providerId".to_owned(),
+        Value::String(IDP_PROVIDER_ID.to_owned()),
+    );
+    obj.insert("enabled".to_owned(), Value::Bool(true));
+    obj.insert("hideOnLogin".to_owned(), Value::Bool(true));
+    let mut config = match obj.remove("config") {
+        Some(Value::Object(existing)) => existing,
+        _ => Map::new(),
+    };
+    for (key, value) in desired_idp_config(stream, issuer) {
+        config.insert(key.to_owned(), Value::String(value));
+    }
+    // With `useJwksUrl=false` Keycloak reads a JSON Web Key Set from this field.
+    config.insert(
+        "publicKeySignatureVerifier".to_owned(),
+        Value::String(canonical_jwks.to_owned()),
+    );
+    obj.insert("config".to_owned(), Value::Object(config));
+}
+
+/// Requires `markers` (attributes of a client, `config` of an identity provider) to carry the
+/// owner, Stream and issuer recorded by workspace-controller.
 ///
-/// Used identically by both upsert and delete so the controller can neither take over an
-/// unmanaged operator/built-in client nor overwrite/delete another installation's Stream
+/// Used identically by upsert, delete and the presence probe so the controller can neither take
+/// over an unmanaged operator/built-in object nor overwrite/delete another installation's Stream
 /// registration when two installations share a Keycloak realm (e.g., during a §10.4 Stream move).
-fn verify_client_ownership(
-    obj: &Map<String, Value>,
+fn verify_markers(
+    markers: Option<&Map<String, Value>>,
+    issuer_key: &str,
     stream: &StreamName,
     issuer: &StreamSaIssuer,
 ) -> Result<(), IdentityError> {
-    let attrs = obj.get("attributes").and_then(Value::as_object);
-    let owner = attrs
-        .and_then(|a| a.get(ATTR_WORKSPACE_MANAGED_BY))
-        .and_then(Value::as_str);
-    let recorded_stream = attrs
-        .and_then(|a| a.get(ATTR_WORKSPACE_STREAM))
-        .and_then(Value::as_str);
-    let recorded_issuer = attrs
-        .and_then(|a| a.get(ATTR_JWT_CREDENTIAL_ISSUER))
-        .and_then(Value::as_str);
-
-    if owner != Some(WORKSPACE_CONTROLLER_OWNER)
-        || recorded_stream != Some(stream.as_str())
-        || recorded_issuer != Some(issuer.as_str())
+    let get = |key: &str| markers.and_then(|m| m.get(key)).and_then(Value::as_str);
+    if get(ATTR_WORKSPACE_MANAGED_BY) != Some(WORKSPACE_CONTROLLER_OWNER)
+        || get(ATTR_WORKSPACE_STREAM) != Some(stream.as_str())
+        || get(issuer_key) != Some(issuer.as_str())
     {
         return Err(IdentityError::OwnershipConflict {
             stream: stream.as_str().to_owned(),
@@ -788,55 +964,62 @@ fn verify_client_ownership(
     Ok(())
 }
 
+fn verify_client_ownership(
+    obj: &Map<String, Value>,
+    stream: &StreamName,
+    issuer: &StreamSaIssuer,
+) -> Result<(), IdentityError> {
+    let attrs = obj.get("attributes").and_then(Value::as_object);
+    verify_markers(attrs, ATTR_WORKSPACE_ISSUER, stream, issuer)
+}
+
+fn verify_idp_ownership(
+    obj: &Map<String, Value>,
+    stream: &StreamName,
+    issuer: &StreamSaIssuer,
+) -> Result<(), IdentityError> {
+    let config = obj.get("config").and_then(Value::as_object);
+    verify_markers(config, "issuer", stream, issuer)
+}
+
 fn client_matches_desired(
     obj: &Map<String, Value>,
-    client_id: &str,
+    alias: &str,
+    subject: &str,
+    stream: &StreamName,
+    issuer: &StreamSaIssuer,
+) -> bool {
+    let (fields, attributes) = desired_client_fields(alias, subject, stream, issuer);
+    let attrs = obj.get("attributes").and_then(Value::as_object);
+    fields
+        .iter()
+        .all(|(key, value)| obj.get(*key) == Some(value))
+        && attributes.iter().all(|(key, value)| {
+            attrs.and_then(|a| a.get(*key)).and_then(Value::as_str) == Some(value.as_str())
+        })
+}
+
+fn idp_matches_desired(
+    obj: &Map<String, Value>,
+    alias: &str,
     stream: &StreamName,
     issuer: &StreamSaIssuer,
     desired_jwks: &PublicJwks,
 ) -> bool {
-    // Note: Keycloak may synthesize a read-only `secret` field on GET for confidential clients
-    // even when `clientAuthenticatorType` is `client-jwt` (static-secret auth is disabled by the
-    // authenticator type, not by removing `secret`; verified under U5). We still strip `secret`
-    // on every write in `apply_managed_client_fields`.
-    if obj.get("clientId").and_then(Value::as_str) != Some(client_id)
-        || obj.get("enabled").and_then(Value::as_bool) != Some(true)
-        || obj.get("publicClient").and_then(Value::as_bool) != Some(false)
-        || obj.get("serviceAccountsEnabled").and_then(Value::as_bool) != Some(true)
-        || obj.get("standardFlowEnabled").and_then(Value::as_bool) != Some(false)
-        || obj
-            .get("directAccessGrantsEnabled")
-            .and_then(Value::as_bool)
-            != Some(false)
-        || obj.get("clientAuthenticatorType").and_then(Value::as_str)
-            != Some(CLIENT_JWT_AUTHENTICATOR)
-    {
-        return false;
-    }
-
-    let Some(attrs) = obj.get("attributes").and_then(Value::as_object) else {
+    let Some(config) = obj.get("config").and_then(Value::as_object) else {
         return false;
     };
-    if attrs.get(ATTR_USE_JWKS_URL).and_then(Value::as_str) != Some("false")
-        || attrs.get(ATTR_USE_JWKS_STRING).and_then(Value::as_str) != Some("true")
-        || attrs
-            .get(ATTR_JWT_CREDENTIAL_ISSUER)
-            .and_then(Value::as_str)
-            != Some(issuer.as_str())
-        || attrs.get(ATTR_WORKSPACE_STREAM).and_then(Value::as_str) != Some(stream.as_str())
-        || attrs.get(ATTR_WORKSPACE_MANAGED_BY).and_then(Value::as_str)
-            != Some(WORKSPACE_CONTROLLER_OWNER)
-    {
-        return false;
-    }
-
-    let Some(existing_jwks_str) = attrs.get(ATTR_JWKS_STRING).and_then(Value::as_str) else {
-        return false;
-    };
-    match PublicJwks::parse_and_validate(existing_jwks_str.as_bytes()) {
-        Ok(existing_jwks) => &existing_jwks == desired_jwks,
-        Err(_) => false,
-    }
+    let config_str = |key: &str| config.get(key).and_then(Value::as_str);
+    obj.get("alias").and_then(Value::as_str) == Some(alias)
+        && obj.get("providerId").and_then(Value::as_str) == Some(IDP_PROVIDER_ID)
+        && obj.get("enabled").and_then(Value::as_bool) == Some(true)
+        && obj.get("hideOnLogin").and_then(Value::as_bool) == Some(true)
+        && desired_idp_config(stream, issuer)
+            .iter()
+            .all(|(key, value)| config_str(key) == Some(value.as_str()))
+        && config_str("publicKeySignatureVerifier")
+            .and_then(|raw| PublicJwks::parse_and_validate(raw.as_bytes()).ok())
+            .is_some_and(|existing| &existing == desired_jwks)
 }
 
 fn extract_safe_client_uuid(
@@ -966,6 +1149,19 @@ fn validate_client_id(value: &str, field: &'static str) -> Result<(), IdentityEr
         });
     }
     Ok(())
+}
+
+/// Requires one exact virtual service account outside `kube-system`, whose service accounts (such
+/// as host-side CoreDNS's `vc-<name>-coredns` reader) must never act as a Stream's client.
+fn validate_workload_subject(value: &str) -> Result<(), IdentityError> {
+    if workspace_model::quantities::is_workload_subject(value) {
+        Ok(())
+    } else {
+        Err(IdentityError::InvalidConfig {
+            field: "workloadSubject",
+            reason: "must be system:serviceaccount:<namespace>:<name> outside kube-system",
+        })
+    }
 }
 
 fn parse_verified_endpoint(
@@ -1211,6 +1407,21 @@ fn b64_val(byte: u8) -> Result<u8, IdentityError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workload_subject_is_configurable_but_never_in_kube_system() {
+        let mut cfg = KeycloakAdapterConfig::from_installation(
+            "https://id.example.org/admin/realms/demo",
+            "https://id.example.org/realms/demo",
+            "workspace-controller",
+        );
+        assert_eq!(cfg.workload_subject, STREAM_WORKLOAD_SUBJECT);
+        cfg.workload_subject = "system:serviceaccount:lager:lager-api".to_owned();
+        assert!(cfg.validate().is_ok());
+        cfg.workload_subject = "system:serviceaccount:kube-system:coredns".to_owned();
+        assert!(cfg.validate().is_err());
+        assert!(KeycloakIdentityAdapter::new(cfg).is_err());
+    }
 
     #[test]
     fn from_installation_derives_keycloak_token_endpoint_from_issuer() {

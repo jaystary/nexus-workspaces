@@ -5,7 +5,7 @@
 //! Covers:
 //! - Positive fixtures across both disjoint invented vocabularies (`nordwerk` and `suedlicht`, `W7`),
 //!   Zentrale swap (`W18`), initial bootstrap PRs, and valid lifecycle/ring/access transitions.
-//! - 100% parity against all 65 invalid declaration counter-examples in
+//! - 100% parity against all 71 invalid declaration counter-examples in
 //!   `fixtures/invalid/{installation,stream,tombstones}/`.
 //! - Live parity with `charts/pins/vcluster-ring-defaults.yaml` (`U18`).
 //! - Strict-YAML refusals (`name: no`, duplicate key, anchor, alias, merge key, multi-doc, directive)
@@ -390,7 +390,7 @@ fn u18_matrix_matches_charts_pins_vcluster_ring_defaults_and_enforces_host_minor
 
 fn expected_schema_code_for_invalid_fixture(category: &str, fname: &str) -> &'static str {
     match (category, fname) {
-        // installation (33)
+        // installation (34)
         ("installation", "extra-top-level-property.yaml")
         | ("installation", "extra-installation-property.yaml")
         | ("installation", "task-budget-field.yaml")
@@ -402,6 +402,7 @@ fn expected_schema_code_for_invalid_fixture(category: &str, fname: &str) -> &'st
         | ("installation", "invalid-usage-kind-own-node-unit.yaml") => "schema-invalid-const",
         ("installation", "factory-name-31-chars.yaml")
         | ("installation", "identity-missing-group-scheme-placeholder.yaml")
+        | ("installation", "identity-workload-subject-kube-system.yaml")
         | ("installation", "bad-image-digest.yaml")
         | ("installation", "bad-chart-ref-no-digest.yaml")
         | ("installation", "bad-chart-ref-no-version.yaml")
@@ -470,10 +471,10 @@ fn expected_schema_code_for_invalid_fixture(category: &str, fname: &str) -> &'st
 }
 
 #[test]
-fn exact_schema_parity_rejects_all_70_invalid_declaration_fixtures() {
+fn exact_schema_parity_rejects_all_71_invalid_declaration_fixtures() {
     let invalid_root = fixtures_dir().join("invalid");
     let categories = [
-        ("installation", 33usize),
+        ("installation", 34usize),
         ("stream", 31usize),
         ("tombstones", 6usize),
     ];
@@ -582,7 +583,7 @@ fn exact_schema_parity_rejects_all_70_invalid_declaration_fixtures() {
             assert_eq!(report.status, CheckStatus::Failed);
         }
     }
-    assert_eq!(total_checked, 70);
+    assert_eq!(total_checked, 71);
 
     // 3. Positive schema boundary corpus (exact max lengths and boundary values must pass).
     let pr_boundary = PrFixture::from_vocab("nordwerk");

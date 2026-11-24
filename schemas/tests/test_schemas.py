@@ -346,7 +346,7 @@ def extract_vocabulary(fixture_dir: Path) -> set[str]:
 # Every invalid counter-example fixture is mapped to:
 #   relative_path_under_fixtures_invalid -> (schema_rel, expected_keywords_set, expected_instance_path)
 INVALID_FIXTURE_EXPECTATIONS: dict[str, tuple[str, set[str], tuple[Any, ...]]] = {
-    # installation (33)
+    # installation (34)
     "installation/extra-top-level-property.yaml": (
         "installation.schema.json",
         {"additionalProperties"},
@@ -396,6 +396,11 @@ INVALID_FIXTURE_EXPECTATIONS: dict[str, tuple[str, set[str], tuple[Any, ...]]] =
         "installation.schema.json",
         {"pattern"},
         ("installation", "identity", "groupScheme"),
+    ),
+    "installation/identity-workload-subject-kube-system.yaml": (
+        "installation.schema.json",
+        {"not"},
+        ("installation", "identity", "workloadSubject"),
     ),
     "installation/host-cidrs-mode-empty-cidrs.yaml": (
         "installation.schema.json",
@@ -700,6 +705,11 @@ INVALID_FIXTURE_EXPECTATIONS: dict[str, tuple[str, set[str], tuple[Any, ...]]] =
         ("schema",),
     ),
     # contracts (22)
+    "contracts/identity-two-audiences.yaml": (
+        "contracts/identity.schema.json",
+        {"oneOf"},
+        ("samplePayloads", "workloadAssertion", "aud"),
+    ),
     "contracts/identity-static-secret-allowed.yaml": (
         "contracts/identity.schema.json",
         {"const"},
@@ -848,6 +858,11 @@ class SchemaSuiteTest(unittest.TestCase):
             id_c["humanTokens"]["workspace"]["groupScheme"], inst["identity"]["groupScheme"]
         )
         self.assertEqual(id_c["humanTokens"]["kernel"]["audience"], inst["core"]["kernelAudience"])
+        if id_c["provider"] == "keycloak-oidc":
+            # Keycloak 26.8.2 accepts a client assertion only with the realm issuer as sole audience.
+            self.assertEqual(
+                id_c["samplePayloads"]["workloadAssertion"]["aud"], id_c["discovery"]["issuer"]
+            )
 
         git_c = load_yaml(contracts_dir / "git.yaml")
         self.assertEqual(git_c["apiUrl"], inst["git"]["apiUrl"])

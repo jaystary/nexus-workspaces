@@ -997,6 +997,10 @@ impl IdentityRuntimeConfig {
             keycloak.sa_token_path = PathBuf::from(DEFAULT_SA_TOKEN_PATH);
         }
 
+        if let Some(subject) = non_empty("WORKSPACE_CONTROLLER_IDENTITY_WORKLOAD_SUBJECT") {
+            keycloak.workload_subject = subject;
+        }
+
         if let Some(tpl_raw) = non_empty("WORKSPACE_CONTROLLER_IDENTITY_CLIENT_ID_TEMPLATE") {
             keycloak.client_id_template = StreamClientIdTemplate::parse(&tpl_raw)?;
         }

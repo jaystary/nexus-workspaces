@@ -21,7 +21,7 @@ use crate::quantities::{
     is_namespaced_subdomain, is_oci_chart_ref, is_offer_service_name, is_pinned_image_ref,
     is_provider_name, is_qualified_dns_name, is_relative_repo_path, is_spiffe_id,
     is_status_context, is_stream_name, is_trust_domain, is_url_path, is_usage_kind_name,
-    is_valid_url, parse_ring_key,
+    is_valid_url, is_workload_subject, parse_ring_key,
 };
 use crate::strict_yaml::{SpanMap, join_index, join_pointer};
 
@@ -182,6 +182,8 @@ pub struct IdentitySpec {
     pub token_proxy_path: String,
     pub group_claim: String,
     pub group_scheme: String,
+    /// The one virtual service account whose token a Stream's client accepts (`None`: default).
+    pub workload_subject: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1458,6 +1460,7 @@ fn validate_identity(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<Identity
             "tokenProxyPath",
             "groupClaim",
             "groupScheme",
+            "workloadSubject",
         ],
     );
     let issuer = ctx.require_formatted_string(
@@ -1501,6 +1504,20 @@ fn validate_identity(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<Identity
         "schema",
         "must contain `{factory}`, `{stream}`, and `{role}` placeholders with valid path chars",
     );
+
+    let workload_subject = if obj.contains_key("workloadSubject") {
+        ctx.require_formatted_string(
+            obj,
+            p,
+            "workloadSubject",
+            is_workload_subject,
+            "schema",
+            "must be `system:serviceaccount:<namespace>:<name>` outside `kube-system`",
+        )
+        .map(Some)
+    } else {
+        Some(None)
+    };
 
     let has_service = obj.contains_key("service");
     let has_selector = obj.contains_key("podSelector");
@@ -1559,6 +1576,7 @@ fn validate_identity(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<Identity
         token_proxy_path: token_proxy_path?,
         group_claim: group_claim?,
         group_scheme: group_scheme?,
+        workload_subject: workload_subject?,
     })
 }
 

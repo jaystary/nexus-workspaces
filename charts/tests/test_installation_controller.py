@@ -276,6 +276,10 @@ class InstallationControllerChartTests(unittest.TestCase):
         self.assertEqual(envs["WORKSPACE_CONTROLLER_GROUP_SCHEME"]["value"], inst["identity"]["groupScheme"])
         self.assertEqual(envs["WORKSPACE_CONTROLLER_IDENTITY_ADMIN_URL"]["value"], inst["identity"]["adminUrl"])
         self.assertEqual(envs["WORKSPACE_CONTROLLER_IDENTITY_ISSUER"]["value"], inst["identity"]["issuer"])
+        self.assertEqual(
+            envs.get("WORKSPACE_CONTROLLER_IDENTITY_WORKLOAD_SUBJECT", {}).get("value"),
+            inst["identity"].get("workloadSubject"),
+        )
         self.assertEqual(envs["WORKSPACE_CONTROLLER_ENTRY_DOMAIN"]["value"], inst["entry"]["domain"])
         self.assertEqual(envs["WORKSPACE_CONTROLLER_IDENTITY_CLIENT_ID"]["value"], inst["controller"]["identityClientId"])
         self.assertEqual(envs["WORKSPACE_CONTROLLER_GIT_API_URL"]["value"], inst["git"]["apiUrl"])
