@@ -34,6 +34,7 @@ pub struct ProbeState {
     leader: Arc<AtomicBool>,
     metering_auth_healthy: Arc<AtomicBool>,
     metering_auth_config_error_total: Arc<AtomicU64>,
+    metering_invalid_response_total: Arc<AtomicU64>,
 }
 
 impl ProbeState {
@@ -47,6 +48,7 @@ impl ProbeState {
             leader: Arc::new(AtomicBool::new(false)),
             metering_auth_healthy: Arc::new(AtomicBool::new(true)),
             metering_auth_config_error_total: Arc::new(AtomicU64::new(0)),
+            metering_invalid_response_total: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -64,35 +66,51 @@ impl ProbeState {
         self.ready.store(ready, Ordering::Release);
     }
 
-    /// Records a persistent metering kernel `401` credential/configuration error (any `401` code
-    /// other than transient `*-expired`/`*-early` rotation codes).
+    /// Records a persistent metering kernel `401`/`403` credential or authorization configuration
+    /// error (any `401` code other than transient `*-expired`/`*-early` rotation codes, or any
+    /// `403` refusal such as `usage-denied`/`stream-denied`).
     ///
     /// Increments `workspace_metering_auth_config_error_total` and degrades `/readyz` to `503` so
-    /// operators detect misconfigured credentials immediately rather than waiting for buffer
-    /// eviction (`WS8c`).
+    /// operators detect misconfigured credentials or missing rights immediately rather than
+    /// waiting for buffer eviction (`WS8c`).
     pub fn record_metering_auth_config_error(&self) {
         self.metering_auth_config_error_total
             .fetch_add(1, Ordering::Relaxed);
         self.metering_auth_healthy.store(false, Ordering::Release);
     }
 
-    /// Clears the metering authentication configuration error state after a subsequent kernel
-    /// flush succeeds, restoring `/readyz` and `workspace_metering_auth_config_healthy` to healthy.
+    /// Clears the metering authentication/authorization configuration error state after a
+    /// subsequent non-401/non-403 kernel HTTP response (or leadership step-down), restoring
+    /// `/readyz` and `workspace_metering_auth_config_healthy` to healthy.
     pub fn clear_metering_auth_config_error(&self) {
         self.metering_auth_healthy.store(true, Ordering::Release);
     }
 
-    /// Returns whether metering authentication is free of persistent `401` config errors.
+    /// Records a malformed HTTP `200` metering response (unparseable JSON or receipt key mismatch)
+    /// that keeps the hour buffered without stalling later hours (`WS8c`).
+    pub fn record_metering_invalid_response(&self) {
+        self.metering_invalid_response_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Returns whether metering authentication/authorization is free of persistent `401`/`403`
+    /// configuration errors.
     #[must_use]
     pub fn is_metering_auth_healthy(&self) -> bool {
         self.metering_auth_healthy.load(Ordering::Acquire)
     }
 
-    /// Cumulative count of persistent metering `401` credential/configuration errors observed.
+    /// Cumulative count of persistent metering `401`/`403` credential/configuration errors.
     #[must_use]
     pub fn metering_auth_config_error_total(&self) -> u64 {
         self.metering_auth_config_error_total
             .load(Ordering::Relaxed)
+    }
+
+    /// Cumulative count of malformed HTTP `200` metering kernel responses observed.
+    #[must_use]
+    pub fn metering_invalid_response_total(&self) -> u64 {
+        self.metering_invalid_response_total.load(Ordering::Relaxed)
     }
 
     /// Returns whether the process reports healthy.
@@ -119,13 +137,17 @@ impl ProbeState {
     pub fn render_prometheus_metrics(&self) -> String {
         let total = self.metering_auth_config_error_total();
         let healthy = u8::from(self.is_metering_auth_healthy());
+        let invalid_resp = self.metering_invalid_response_total();
         format!(
-            "# HELP workspace_metering_auth_config_error_total Total persistent HTTP 401 kernel authentication configuration errors observed by WS8c metering (excludes transient *-expired and *-early codes).\n\
+            "# HELP workspace_metering_auth_config_error_total Total persistent HTTP 401/403 kernel authentication or authorization configuration errors observed by WS8c metering (excludes transient 401 *-expired and *-early codes).\n\
              # TYPE workspace_metering_auth_config_error_total counter\n\
              workspace_metering_auth_config_error_total {total}\n\
-             # HELP workspace_metering_auth_config_healthy 1 when WS8c metering has no active persistent HTTP 401 authentication configuration error, 0 when degraded.\n\
+             # HELP workspace_metering_auth_config_healthy 1 when WS8c metering has no active persistent HTTP 401/403 authentication or authorization configuration error, 0 when degraded.\n\
              # TYPE workspace_metering_auth_config_healthy gauge\n\
-             workspace_metering_auth_config_healthy {healthy}\n"
+             workspace_metering_auth_config_healthy {healthy}\n\
+             # HELP workspace_metering_invalid_response_total Total malformed HTTP 200 metering kernel responses kept buffered without stalling later hours.\n\
+             # TYPE workspace_metering_invalid_response_total counter\n\
+             workspace_metering_invalid_response_total {invalid_resp}\n"
         )
     }
 }

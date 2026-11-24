@@ -152,6 +152,7 @@ pub struct MeteringReconciler<D, M, K, C> {
     auth_config_error_total: u64,
     auth_config_healthy: bool,
     last_auth_config_error: Option<String>,
+    invalid_response_total: u64,
 }
 
 impl<D, M, K, C> MeteringReconciler<D, M, K, C>
@@ -183,15 +184,16 @@ where
             auth_config_error_total: 0,
             auth_config_healthy: true,
             last_auth_config_error: None,
+            invalid_response_total: 0,
         })
     }
 
-    /// Attaches the controller's shared [`ProbeState`] so persistent HTTP `401` credential/config
-    /// refusals degrade `/readyz` to `503` and increment `/metrics` immediately while keeping
-    /// completed UTC hours buffered for replay.
+    /// Attaches the controller's shared [`ProbeState`] so persistent HTTP `401`/`403` credential
+    /// or authorization refusals degrade `/readyz` to `503` and increment `/metrics` immediately
+    /// while keeping completed UTC hours buffered for replay.
     ///
     /// Synchronizes local `auth_config_healthy` from `probe_state` so a newly spawned leader
-    /// reconciler always clears any prior degraded probe state on its first successful flush.
+    /// reconciler always clears any prior degraded probe state on its next non-auth kernel reply.
     #[must_use]
     pub fn with_probe_state(mut self, probe_state: ProbeState) -> Self {
         self.auth_config_healthy = probe_state.is_metering_auth_healthy();
@@ -199,19 +201,25 @@ where
         self
     }
 
-    /// Cumulative count of persistent HTTP `401` credential/configuration errors observed.
+    /// Cumulative count of persistent HTTP `401`/`403` credential/configuration errors observed.
     #[must_use]
     pub const fn auth_config_error_total(&self) -> u64 {
         self.auth_config_error_total
     }
 
-    /// Returns `true` when metering has no active persistent HTTP `401` authentication config error.
+    /// Cumulative count of malformed HTTP `200` kernel responses buffered without stalling passes.
+    #[must_use]
+    pub const fn invalid_response_total(&self) -> u64 {
+        self.invalid_response_total
+    }
+
+    /// Returns `true` when metering has no active persistent HTTP `401`/`403` auth config error.
     #[must_use]
     pub const fn auth_config_healthy(&self) -> bool {
         self.auth_config_healthy
     }
 
-    /// Last persistent HTTP `401` refusal code currently degrading metering auth readiness, if any.
+    /// Last persistent HTTP `401`/`403` refusal code currently degrading readiness, if any.
     #[must_use]
     pub fn last_auth_config_error(&self) -> Option<&str> {
         self.last_auth_config_error.as_deref()
@@ -223,6 +231,13 @@ where
         self.last_auth_config_error = Some(refused.to_owned());
         if let Some(ref probes) = self.probe_state {
             probes.record_metering_auth_config_error();
+        }
+    }
+
+    fn record_invalid_response(&mut self) {
+        self.invalid_response_total = self.invalid_response_total.saturating_add(1);
+        if let Some(ref probes) = self.probe_state {
+            probes.record_metering_invalid_response();
         }
     }
 
@@ -840,15 +855,26 @@ where
                     outcome
                 }
                 Err(err) => {
-                    if matches!(err, MeteringError::IdempotencyConflict { .. }) {
+                    // Clear any prior 401/403 auth config degradation as soon as the kernel
+                    // answers with any non-401/non-403 HTTP status (proving credentials and
+                    // rights now pass auth even if another error such as 400/503 occurred).
+                    let cleared_by_non_auth_http = match &err {
+                        MeteringError::IdempotencyConflict { .. }
+                        | MeteringError::KernelRejected { .. }
+                        | MeteringError::KernelInvalidResponse { .. } => true,
+                        MeteringError::KernelUnavailable {
+                            status_code: Some(code),
+                            ..
+                        } => !matches!(code, 401 | 403),
+                        _ => false,
+                    };
+                    if cleared_by_non_auth_http {
                         self.clear_auth_config_error();
                     }
+                    // Do NOT trip the pass circuit on `KernelInvalidResponse` so one bad 200
+                    // response on an older hour cannot silently block later hours in the pass.
                     if err.class() == ErrorClass::Unavailable
-                        || matches!(
-                            err,
-                            MeteringError::AuthConfigError { .. }
-                                | MeteringError::KernelInvalidResponse { .. }
-                        )
+                        || matches!(err, MeteringError::AuthConfigError { .. })
                     {
                         circuit.kernel_unavailable = true;
                     }
@@ -944,12 +970,32 @@ where
             );
             return StreamMeteringOutcome::Deferred { error_code };
         }
-        // Keep completed UTC hours buffered on transient errors AND on malformed/unrecognized 200
-        // responses (e.g., proxy HTML page or mismatched receipt key), because the kernel may never
-        // have committed the hour and idempotent replay under the exact same key is safe.
-        if err.class() == ErrorClass::Unavailable
-            || matches!(err, MeteringError::KernelInvalidResponse { .. })
-        {
+        if matches!(err, MeteringError::KernelInvalidResponse { .. }) {
+            self.record_invalid_response();
+            self.pending.record_deferred_attempt(key, updated_payload);
+            let attempts = self.pending.get(key).map_or(1, |e| e.attempts);
+            span.set_attribute(KeyValue::new("workspace.outcome", "deferred"));
+            span.set_attribute(KeyValue::new("workspace.error_code", error_code));
+            span.end();
+            tracing::error!(
+                event = "metering_kernel_invalid_response",
+                task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                standing_task = %standing_task,
+                stream = %key.stream,
+                hour_utc = %hour_utc,
+                idempotency_key = %idempotency_key,
+                attempts,
+                invalid_response_total = self.invalid_response_total,
+                error_code,
+                error_class = err.class().as_str(),
+                detail = %err,
+                outcome = "deferred",
+                trace_id = %trace_id,
+                span_id = %span_id,
+            );
+            return StreamMeteringOutcome::Deferred { error_code };
+        }
+        if err.class() == ErrorClass::Unavailable {
             self.pending.record_deferred_attempt(key, updated_payload);
             let attempts = self.pending.get(key).map_or(1, |e| e.attempts);
             span.set_attribute(KeyValue::new("workspace.outcome", "deferred"));

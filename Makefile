@@ -73,9 +73,11 @@ check-rust:
 	CLIPPY_CONF_DIR="$(CURDIR)/controller" cargo clippy --manifest-path controller/Cargo.toml --workspace --all-targets --all-features --locked -- -D warnings
 	cargo test --manifest-path controller/Cargo.toml --workspace --all-features --locked
 
-# Live binary integration verification against a compiled nexus_v2 `kernel-node` and `key-stand-in`
-# (kept outside `pre-ci` so `pre-ci` stays strictly offline per AGENTS.md; optionally verifies
-# `NEXUS_V2_OPENAPI_JSON` SHA-256 against `fixtures/kernel-contract/kernel-pin.json` when set).
+# Live binary integration verification of ALL 5 controller kernel calls (`gate`, `usage-append`,
+# `stream-open`, `stream-quiesce`, `stream-resume`) over real TLS 1.3 SPIFFE X.509-SVID mTLS
+# against compiled `nexus_v2@1f31601` `kernel-node` and `key-stand-in` binaries (kept outside
+# `pre-ci` so `pre-ci` stays strictly offline per AGENTS.md; verifies `NEXUS_V2_OPENAPI_JSON`
+# SHA-256 against `fixtures/kernel-contract/kernel-pin.json` when set).
 verify-kernel-live:
 	@set -eu; \
 	if [ -z "$${NEXUS_LIVE_KERNEL_NODE_BIN:-}" ] || [ -z "$${NEXUS_LIVE_KEY_STAND_IN_BIN:-}" ]; then \

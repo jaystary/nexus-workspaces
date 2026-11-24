@@ -38,12 +38,13 @@ use workspace_controller::gate::{
     AsyncTlsServerStream, CellKeyList, CodeChangeBody, CodeGateRequest, CodeGateResponse,
     GateRuleResult, HttpKernelGateClient, KernelGateClient, KernelGateError,
     ReloadingSpiffeClientConfig, SignedFactBlock, SpiffeMtlsConfig, compute_fact_block_digest,
-    sign_fact_block, verify_exact_spiffe_uri_san, verify_fact_block_signature,
+    verify_exact_spiffe_uri_san, verify_fact_block_signature,
 };
 use workspace_controller::kernel_transport::{
-    BearerTokenSource, HttpKernelTransport, KernelErrorEnvelope, KernelTransportConfig,
-    KernelTransportError, canonical_json_bytes, classify_kernel_refusal, decode_lowercase_hex,
-    encode_lowercase_hex, parse_kernel_error_envelope,
+    BearerTokenSource, HttpKernelTransport, KernelErrorEnvelope, KernelTransport,
+    KernelTransportConfig, KernelTransportError, KernelWireRequest, canonical_json_bytes,
+    classify_kernel_refusal, decode_lowercase_hex, encode_lowercase_hex,
+    parse_kernel_error_envelope,
 };
 use workspace_controller::metering::{
     HttpKernelMeteringClient, KernelMeteringClient, MeteringError, UsageAppendOutcome,
@@ -293,6 +294,8 @@ fn sign_x509_v3_ed25519(
 }
 
 struct EphemeralSpiffePki {
+    ca_cn: String,
+    ca_kp: Ed25519KeyPair,
     ca_cert_pem: String,
     server_cert_pem: String,
     server_key_pem: String,
@@ -342,12 +345,98 @@ impl EphemeralSpiffePki {
 
         let key_label = pkcs8_pem_label();
         Self {
+            ca_cn: ca_cn.to_owned(),
+            ca_kp,
             ca_cert_pem: encode_pem("CERTIFICATE", &ca_der),
             server_cert_pem: encode_pem("CERTIFICATE", &server_cert_der),
             server_key_pem: encode_pem(&key_label, &server_key_pkcs8),
             client_cert_pem: encode_pem("CERTIFICATE", &client_cert_der),
             client_key_pem: encode_pem(&key_label, &client_key_pkcs8),
         }
+    }
+
+    fn issue_extra_client_svid(
+        &self,
+        serial: u8,
+        subject_cn: &str,
+        spiffe_id: &str,
+    ) -> (String, String) {
+        let rng = SystemRandom::new();
+        let (cert_der, key_pkcs8) = Self::issue_svid(
+            &rng,
+            &self.ca_kp,
+            &self.ca_cn,
+            serial,
+            subject_cn,
+            spiffe_id,
+            false,
+        );
+        let key_label = pkcs8_pem_label();
+        (
+            encode_pem("CERTIFICATE", &cert_der),
+            encode_pem(&key_label, &key_pkcs8),
+        )
+    }
+
+    fn issue_dns_server_cert(&self, serial: u8, dns_name: &str) -> (String, String) {
+        let rng = SystemRandom::new();
+        let leaf_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let leaf_kp = Ed25519KeyPair::from_pkcs8(leaf_pkcs8.as_ref()).unwrap();
+
+        let bc = der_extension(&[0x55, 0x1D, 0x13], true, &der_seq(&[]));
+        let ku = der_extension(&[0x55, 0x1D, 0x0F], true, &[0x03, 0x02, 0x07, 0x80]);
+        let eku = der_extension(
+            &[0x55, 0x1D, 0x25],
+            false,
+            &der_seq(&[der_oid(&[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01])]),
+        );
+        let san = der_extension(
+            &[0x55, 0x1D, 0x11],
+            false,
+            &der_seq(&[der_tlv(0x82, dns_name.as_bytes())]),
+        );
+        let cert_der = sign_x509_v3_ed25519(
+            serial,
+            &self.ca_cn,
+            dns_name,
+            leaf_kp.public_key().as_ref(),
+            &[bc, ku, eku, san],
+            &self.ca_kp,
+        );
+        let key_label = pkcs8_pem_label();
+        (
+            encode_pem("CERTIFICATE", &cert_der),
+            encode_pem(&key_label, leaf_pkcs8.as_ref()),
+        )
+    }
+
+    fn write_server_files(&self, dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let cert = dir.join("kernel-svid.pem");
+        let key = dir.join("kernel-svid.key");
+        let bundle = dir.join("spiffe-bundle.pem");
+        fs::write(&cert, &self.server_cert_pem).unwrap();
+        fs::write(&key, &self.server_key_pem).unwrap();
+        fs::write(&bundle, &self.ca_cert_pem).unwrap();
+        (cert, key, bundle)
+    }
+
+    fn build_tls13_https_server_config_no_client_auth(
+        cert_pem: &str,
+        key_pem: &str,
+    ) -> Arc<ServerConfig> {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let server_certs: Vec<CertificateDer<'static>> =
+            CertificateDer::pem_slice_iter(cert_pem.as_bytes())
+                .map(Result::unwrap)
+                .collect();
+        let server_key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).unwrap();
+        let cfg = ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(server_certs, server_key)
+            .unwrap();
+        Arc::new(cfg)
     }
 
     fn issue_svid(
@@ -429,7 +518,7 @@ impl EphemeralSpiffePki {
 }
 
 // ---------------------------------------------------------------------------
-// Test 1: Pinned `nexus_v2` `f6af29a` `openapi.json` + `#140` body contract
+// Test 1: Pinned `nexus_v2` `1f31601` `openapi.json` + all 5 controller calls
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -438,14 +527,20 @@ fn kernel_pin_and_gate_openapi_subset_match_serialized_dtos() {
     let pin: Value = serde_json::from_str(&pin_raw).unwrap();
     assert_eq!(
         pin["commit"].as_str(),
-        Some("f6af29aabf710e6cdd063f349415b6b9f1086870")
+        Some("1f316013a3f1f4fe7a1b770642802fa58a96535a")
     );
-    assert_eq!(pin["short_commit"].as_str(), Some("f6af29a"));
-    assert_eq!(pin["pr"].as_u64(), Some(158));
-    assert_eq!(pin["openapi"]["routes_count"].as_u64(), Some(35));
-    let openapi_sha = pin["openapi"]["sha256"].as_str().unwrap();
-    assert_eq!(decode_lowercase_hex(openapi_sha).unwrap().len(), 32);
+    assert_eq!(pin["short_commit"].as_str(), Some("1f31601"));
+    assert_eq!(pin["pr"].as_u64(), Some(161));
+    assert_eq!(pin["openapi"]["routes_count"].as_u64(), Some(41));
+    assert_eq!(
+        pin["openapi"]["sha256"].as_str(),
+        Some("d9e7023b6b1cf1c438c59f5e21c2bce76cb9bab0a47bac80f6239475af2b2727")
+    );
     assert!(pin["decided_layer_wires"]["k3_usage_append"]["stream_tasks_endpoint"].is_null());
+    assert_eq!(
+        pin["decided_layer_wires"]["k3_usage_append"]["idempotency_key_format"].as_str(),
+        Some("host-usage.<factory>.<stream>.<YYYY-MM-DDTHH>Z")
+    );
 
     let subset_path = kernel_contract_dir().join("gate-openapi-subset.json");
     let oa_bytes = fs::read(&subset_path).unwrap();
@@ -458,10 +553,38 @@ fn kernel_pin_and_gate_openapi_subset_match_serialized_dtos() {
     );
     let oa: Value = serde_json::from_slice(&oa_bytes).unwrap();
     assert_eq!(oa["openapi"].as_str(), Some("3.1.0"));
-    assert_eq!(
-        oa["paths"]["/v1/gate"]["post"]["operationId"].as_str(),
-        Some("gate")
-    );
+    for (path, method, op_id) in [
+        ("/v1/gate", "post", "gate"),
+        ("/v1/usage-append", "post", "usage-append"),
+        ("/v1/stream-open", "post", "stream-open"),
+        ("/v1/stream-quiesce", "post", "stream-quiesce"),
+        ("/v1/stream-resume", "post", "stream-resume"),
+        ("/healthz", "get", "healthz"),
+        ("/readyz", "get", "readyz"),
+    ] {
+        assert_eq!(
+            oa["paths"][path][method]["operationId"].as_str(),
+            Some(op_id),
+            "missing or mismatched OpenAPI route {method} {path}"
+        );
+    }
+
+    let req_required = |name: &str| -> BTreeSet<&str> {
+        oa["components"]["requestBodies"][name]["content"]["application/json"]["schema"]["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect()
+    };
+    let resp_required = |name: &str| -> BTreeSet<&str> {
+        oa["components"]["responses"][name]["content"]["application/json"]["schema"]["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect()
+    };
 
     let change_required: BTreeSet<&str> = oa["components"]["schemas"]["Change"]["required"]
         .as_array()
@@ -594,6 +717,95 @@ fn kernel_pin_and_gate_openapi_subset_match_serialized_dtos() {
                 "CodeGateResponse missing OpenAPI required field `{field}`"
             );
         }
+    }
+
+    // 3. Validate `#138` `UsageAppendRequest` & `UsageAppendReceipt` against OpenAPI `AppendUsage` / `UsageAppended`.
+    let usage_req = UsageAppendRequest::new(
+        "acme",
+        StreamName::parse("payments").unwrap(),
+        UtcHourBucket::new(2026, 11, 24, 5).unwrap(),
+        vec![UsageEntry {
+            kind: "host_cpu".to_owned(),
+            quantity: 3_600,
+        }],
+    )
+    .unwrap();
+    assert!(!usage_req.key.contains('/'));
+    let usage_req_obj = serde_json::to_value(&usage_req).unwrap();
+    for field in req_required("AppendUsage") {
+        assert!(
+            usage_req_obj.as_object().unwrap().contains_key(field),
+            "UsageAppendRequest missing OpenAPI required field `{field}`"
+        );
+    }
+    let usage_rec = UsageAppendReceipt {
+        chain: "verbrauch/acme/betrieb/payments".to_owned(),
+        chain_seq: 1,
+        key: usage_req.key.clone(),
+    };
+    let usage_rec_obj = serde_json::to_value(&usage_rec).unwrap();
+    for field in resp_required("UsageAppended") {
+        assert!(
+            usage_rec_obj.as_object().unwrap().contains_key(field),
+            "UsageAppendReceipt missing OpenAPI required field `{field}`"
+        );
+    }
+
+    // 4. Validate `#139` `stream-open`, `stream-quiesce`, `stream-resume` DTOs against OpenAPI
+    //    `Stream` / `StreamOpen` and `StreamSet` / `StreamSet`.
+    let open_req = StreamIdentityRequest {
+        factory: "acme".to_owned(),
+        stream: "payments".to_owned(),
+    };
+    let open_req_obj = serde_json::to_value(&open_req).unwrap();
+    for field in req_required("Stream") {
+        assert!(
+            open_req_obj.as_object().unwrap().contains_key(field),
+            "StreamIdentityRequest missing OpenAPI required field `{field}`"
+        );
+    }
+    let open_resp = StreamOpenStatus {
+        quiesced: true,
+        runs: vec!["ausfuehrung/acme/payments/cap/r1".to_owned()],
+        holds: vec![OpenHoldRef {
+            hold: "hold/acme/1".to_owned(),
+            run: "ausfuehrung/acme/payments/cap/r1".to_owned(),
+        }],
+        timers: vec![OpenTimerRef {
+            run: "ausfuehrung/acme/payments/cap/r1".to_owned(),
+            due: 1_795_496_900_000,
+        }],
+        seq: 12,
+    };
+    let open_resp_obj = serde_json::to_value(&open_resp).unwrap();
+    for field in resp_required("StreamOpen") {
+        assert!(
+            open_resp_obj.as_object().unwrap().contains_key(field),
+            "StreamOpenStatus missing OpenAPI required field `{field}`"
+        );
+    }
+    let set_req = StreamQuiesceRequest {
+        factory: "acme".to_owned(),
+        stream: "payments".to_owned(),
+        task: "betrieb/payments".to_owned(),
+    };
+    let set_req_obj = serde_json::to_value(&set_req).unwrap();
+    for field in req_required("StreamSet") {
+        assert!(
+            set_req_obj.as_object().unwrap().contains_key(field),
+            "StreamQuiesceRequest missing OpenAPI required field `{field}`"
+        );
+    }
+    let set_resp = QuiesceAck {
+        chain: "stream/acme/payments".to_owned(),
+        chain_seq: 1,
+    };
+    let set_resp_obj = serde_json::to_value(&set_resp).unwrap();
+    for field in resp_required("StreamSet") {
+        assert!(
+            set_resp_obj.as_object().unwrap().contains_key(field),
+            "QuiesceAck missing OpenAPI required field `{field}`"
+        );
     }
 }
 
@@ -1335,7 +1547,7 @@ async fn shared_spiffe_mtls_transport_serves_ws8a_ws8b_and_ws8c_with_strict_wire
         "idempotent replay must return identical receipt"
     );
     assert_eq!(rec1.chain, "verbrauch/acme/betrieb/alpha");
-    assert_eq!(rec1.key, "host-usage/acme/alpha/2026-11-24T05Z");
+    assert_eq!(rec1.key, "host-usage.acme.alpha.2026-11-24T05Z");
 
     let conflicting = UsageAppendRequest::new(
         "acme",
@@ -1547,7 +1759,9 @@ fn kernel_transport_auth_xor_conflict_and_scheme_guards() {
 
 // ---------------------------------------------------------------------------
 // Test 5 (`#[ignore]`): LIVE end-to-end verification against REAL compiled
-// `nexus_v2` `kernel-node` + `key-stand-in` (`f6af29a`)
+// `nexus_v2@1f31601` `kernel-node` + `key-stand-in` over REAL TLS 1.3 SPIFFE
+// X.509-SVID mTLS covering ALL 5 controller endpoints (`#137`, `#138`, `#139`,
+// `#140`)!
 // ---------------------------------------------------------------------------
 
 fn canonical_sha256_ref(val: &Value) -> String {
@@ -1587,17 +1801,201 @@ fn sign_ed25519_jwt(
     format!("{signing_input}.{s_b64}")
 }
 
+/// Minimal in-process HTTPS Forgejo mock serving `#140` endpoints for `Acme-Org/Declarations`
+/// over TLS 1.3 (`DNS: forge.test`) so live `kernel-node@1f31601` reads PR facts directly from
+/// the forge without any caller-supplied evidence blocks!
+async fn spawn_mock_https_forge(
+    server_cfg: Arc<ServerConfig>,
+    routes: Arc<BTreeMap<String, String>>,
+) -> (SocketAddr, watch::Sender<bool>, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop_tx, mut stop_rx) = watch::channel(false);
+
+    let handle = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = stop_rx.changed() => break,
+                accepted = listener.accept() => {
+                    let Ok((tcp, _)) = accepted else { break; };
+                    let cfg = Arc::clone(&server_cfg);
+                    let routes_cloned = Arc::clone(&routes);
+                    tokio::spawn(async move {
+                        let Ok(mut tls) = AsyncTlsServerStream::accept(tcp, cfg).await else {
+                            return;
+                        };
+                        let mut buf = Vec::new();
+                        let mut chunk = [0_u8; 4096];
+                        let header_end = loop {
+                            let Ok(n) = tls.read_plaintext(&mut chunk).await else { return; };
+                            if n == 0 {
+                                return;
+                            }
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break pos + 4;
+                            }
+                            if buf.len() > 32 * 1024 {
+                                return;
+                            }
+                        };
+                        let header_str = String::from_utf8_lossy(&buf[..header_end]);
+                        let path = header_str
+                            .lines()
+                            .next()
+                            .and_then(|line| line.split_whitespace().nth(1))
+                            .unwrap_or("");
+                        let (status, body) = match routes_cloned.get(path) {
+                            Some(json_body) => ("200 OK", json_body.as_str()),
+                            None => ("404 Not Found", r#"{"message":"not found"}"#),
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = tls.write_all_plaintext(resp.as_bytes()).await;
+                        tls.shutdown().await;
+                    });
+                }
+            }
+        }
+    });
+
+    (addr, stop_tx, handle)
+}
+
 #[tokio::test]
-#[ignore = "requires live compiled nexus_v2 binaries via NEXUS_LIVE_KERNEL_NODE_BIN and NEXUS_LIVE_KEY_STAND_IN_BIN"]
+#[ignore = "requires live compiled nexus_v2@1f31601 binaries via NEXUS_LIVE_KERNEL_NODE_BIN and NEXUS_LIVE_KEY_STAND_IN_BIN"]
 async fn live_kernel_node_gate_end_to_end() {
     let kernel_node_bin = std::env::var("NEXUS_LIVE_KERNEL_NODE_BIN")
         .expect("set NEXUS_LIVE_KERNEL_NODE_BIN to compiled kernel-node binary");
     let key_stand_in_bin = std::env::var("NEXUS_LIVE_KEY_STAND_IN_BIN")
         .expect("set NEXUS_LIVE_KEY_STAND_IN_BIN to compiled key-stand-in binary");
 
-    let tmp = TempDirGuard::new("ws-int-2-live-kernel");
+    let tmp = TempDirGuard::new("ws-int-2-live-kernel-mtls");
 
-    // 1. Spawn real `key-stand-in 127.0.0.1:0 node-1` and read its single JSON startup line.
+    // 0. Verify upstream `openapi.json` SHA-256 against `fixtures/kernel-contract/kernel-pin.json`
+    //    when `NEXUS_V2_OPENAPI_JSON` is provided (e.g. via `make verify-kernel-live`).
+    if let Ok(oa_path) = std::env::var("NEXUS_V2_OPENAPI_JSON") {
+        let pin_raw = fs::read_to_string(kernel_contract_dir().join("kernel-pin.json")).unwrap();
+        let pin: Value = serde_json::from_str(&pin_raw).unwrap();
+        let upstream_bytes = fs::read(&oa_path).expect("failed to read NEXUS_V2_OPENAPI_JSON");
+        let got_sha =
+            encode_lowercase_hex(digest::digest(&digest::SHA256, &upstream_bytes).as_ref());
+        assert_eq!(
+            pin["openapi"]["sha256"].as_str(),
+            Some(got_sha.as_str()),
+            "upstream nexus_v2 openapi.json SHA-256 drifted from kernel-pin.json"
+        );
+        println!("LIVE_OPENAPI_SHA256_MATCH sha256={got_sha}");
+    }
+
+    // 1. Generate ephemeral SPIFFE X.509-SVID PKI (`acme.example.org`) + Forgejo HTTPS cert
+    //    (`DNS: forge.test`) for real TLS 1.3 SPIFFE mTLS (`#137`) + `#140` forge facts!
+    let trust_domain = "acme.example.org";
+    let kernel_spiffe_id = "spiffe://acme.example.org/core/kernel";
+    let controller_sub = "spiffe://acme.example.org/workspace-controller";
+    let unauth_sub = "spiffe://acme.example.org/stream/other";
+    let pki = EphemeralSpiffePki::generate("acme-spiffe-ca", kernel_spiffe_id, controller_sub);
+    let (kernel_cert_path, kernel_key_path, spiffe_bundle_path) =
+        pki.write_server_files(tmp.path());
+    let (ctrl_cert_path, ctrl_key_path, ctrl_bundle_path) = pki.write_client_files(tmp.path());
+    let (unauth_cert_pem, unauth_key_pem) =
+        pki.issue_extra_client_svid(4, "other-workload", unauth_sub);
+    let unauth_cert_path = tmp.path().join("unauth-svid.pem");
+    let unauth_key_path = tmp.path().join("unauth-svid.key");
+    fs::write(&unauth_cert_path, &unauth_cert_pem).unwrap();
+    fs::write(&unauth_key_path, &unauth_key_pem).unwrap();
+
+    // Start in-process HTTPS mock Forgejo (`forge.test`, exact mixed-case `Acme-Org/Declarations`).
+    let (forge_cert_pem, forge_key_pem) = pki.issue_dns_server_cert(5, "forge.test");
+    let forge_server_cfg = EphemeralSpiffePki::build_tls13_https_server_config_no_client_auth(
+        &forge_cert_pem,
+        &forge_key_pem,
+    );
+    let repo_slug = "Acme-Org/Declarations";
+    let base_open = "1".repeat(40);
+    let head_open = "2".repeat(40);
+    let base_closed = "4".repeat(40);
+    let head_closed = "5".repeat(40);
+    let mut forge_routes = BTreeMap::new();
+    // PR #42: approved by reviewer != author, 1 verified commit, status `ci=success` -> OPENS!
+    forge_routes.insert(
+        format!("/api/v1/repos/{repo_slug}/pulls/42"),
+        json!({
+            "user": { "login": "p-author" },
+            "base": { "sha": base_open },
+            "head": { "sha": head_open },
+        })
+        .to_string(),
+    );
+    forge_routes.insert(
+        format!("/api/v1/repos/{repo_slug}/pulls/42/reviews?limit=50"),
+        json!([{
+            "id": 101,
+            "user": { "login": "p-reviewer" },
+            "state": "APPROVED",
+            "commit_id": head_open,
+            "dismissed": false,
+            "stale": false
+        }])
+        .to_string(),
+    );
+    forge_routes.insert(
+        format!(
+            "/api/v1/repos/{repo_slug}/pulls/42/commits?limit=50&verification=true&files=false"
+        ),
+        json!([{
+            "sha": head_open,
+            "commit": { "verification": { "verified": true } }
+        }])
+        .to_string(),
+    );
+    forge_routes.insert(
+        format!("/api/v1/repos/{repo_slug}/pulls/42/files?limit=50"),
+        json!([{ "filename": "streams/payments.yaml" }]).to_string(),
+    );
+    forge_routes.insert(
+        format!("/api/v1/repos/{repo_slug}/commits/{head_open}/status?limit=50"),
+        json!({ "statuses": [{ "context": "ci", "status": "success" }] }).to_string(),
+    );
+    // PR #43: 0 approvals -> CLOSES with `verletzt`!
+    forge_routes.insert(
+        format!("/api/v1/repos/{repo_slug}/pulls/43"),
+        json!({
+            "user": { "login": "p-author" },
+            "base": { "sha": base_closed },
+            "head": { "sha": head_closed },
+        })
+        .to_string(),
+    );
+    forge_routes.insert(
+        format!("/api/v1/repos/{repo_slug}/pulls/43/reviews?limit=50"),
+        json!([]).to_string(),
+    );
+    forge_routes.insert(
+        format!(
+            "/api/v1/repos/{repo_slug}/pulls/43/commits?limit=50&verification=true&files=false"
+        ),
+        json!([{
+            "sha": head_closed,
+            "commit": { "verification": { "verified": true } }
+        }])
+        .to_string(),
+    );
+    forge_routes.insert(
+        format!("/api/v1/repos/{repo_slug}/pulls/43/files?limit=50"),
+        json!([{ "filename": "streams/payments.yaml" }]).to_string(),
+    );
+    forge_routes.insert(
+        format!("/api/v1/repos/{repo_slug}/commits/{head_closed}/status?limit=50"),
+        json!({ "statuses": [{ "context": "ci", "status": "success" }] }).to_string(),
+    );
+    let (forge_addr, forge_stop_tx, forge_handle) =
+        spawn_mock_https_forge(forge_server_cfg, Arc::new(forge_routes)).await;
+
+    // 2. Spawn real `key-stand-in 127.0.0.1:0 node-1` and read its single JSON startup line.
     let mut stand_in = ChildGuard::new(
         Command::new(&key_stand_in_bin)
             .args(["127.0.0.1:0", "node-1"])
@@ -1617,17 +2015,14 @@ async fn live_kernel_node_gate_end_to_end() {
         .unwrap()
         .to_owned();
 
-    // 2. Generate ephemeral Ed25519 keys for OIDC edge JWT signing + interim `check` fact block.
+    // 3. Configure real `kernel-node@1f31601` with `workloads` (SPIFFE TLS 1.3 mTLS), `forge`
+    //    (`#140`), `usage_kinds` (`#138`), `chains.stream` (`#139`), and all 5 controller rights.
     let rng = SystemRandom::new();
     let oidc_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
     let oidc_kp = Ed25519KeyPair::from_pkcs8(oidc_pkcs8.as_ref()).unwrap();
-    let check_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
-    let check_kp = Ed25519KeyPair::from_pkcs8(check_pkcs8.as_ref()).unwrap();
-    let check_pub_hex = encode_lowercase_hex(check_kp.public_key().as_ref());
 
     let issuer = "https://id.example.org/realms/acme";
     let audience = "nexus-kernel";
-    let controller_sub = "spiffe://acme.example.org/workspace-controller";
     let edge_keys = json!({
         "keys": [{
             "alg": "EdDSA",
@@ -1645,17 +2040,27 @@ async fn live_kernel_node_gate_end_to_end() {
             "tombstones.yaml": 3
         },
         "names": {
-            "evidenz.check.ok": "bool"
+            "evidenz.code.approved": "int",
+            "evidenz.code.unsigned": "int",
+            "evidenz.code.checks.ci": "text"
         },
         "required": {
-            "code": ["workspace-check"]
+            "code": ["workspace-code", "workspace-reviewed"]
         },
-        "rules": [{
-            "gilt": "art == \"code\"",
-            "meldung": "workspace declaration check failed",
-            "name": "workspace-check",
-            "regel": "evidenz.check.ok == true"
-        }]
+        "rules": [
+            {
+                "gilt": "art == \"code\"",
+                "meldung": "commits must be signed and ci check must pass",
+                "name": "workspace-code",
+                "regel": "evidenz.code.unsigned == 0 && evidenz.code.checks.ci == \"success\""
+            },
+            {
+                "gilt": "art == \"code\"",
+                "meldung": "at least one peer approval is required",
+                "name": "workspace-reviewed",
+                "regel": "evidenz.code.approved >= 1"
+            }
+        ]
     });
     let keys_list = json!({
         "keys": [
@@ -1664,13 +2069,6 @@ async fn live_kernel_node_gate_end_to_end() {
                 "id": "node-1",
                 "kinds": ["gate", "checkpoint", "report"],
                 "public": node_pub_hex,
-                "scheme": "ed25519"
-            },
-            {
-                "from": "1970-01-01T00:00:00Z",
-                "id": "workspace-check-1",
-                "kinds": ["fact-block"],
-                "public": check_pub_hex,
                 "scheme": "ed25519"
             }
         ]
@@ -1683,6 +2081,31 @@ async fn live_kernel_node_gate_end_to_end() {
                 "call": "gate",
                 "capability": "",
                 "object_type": "code",
+                "subject": controller_sub
+            },
+            {
+                "call": "usage-append",
+                "capability": "",
+                "object_type": "acme",
+                "subject": controller_sub,
+                "tasks": ["betrieb/{stream}", "betrieb/payments"]
+            },
+            {
+                "call": "stream-open",
+                "capability": "",
+                "object_type": "acme",
+                "subject": controller_sub
+            },
+            {
+                "call": "stream-quiesce",
+                "capability": "",
+                "object_type": "acme",
+                "subject": controller_sub
+            },
+            {
+                "call": "stream-resume",
+                "capability": "",
+                "object_type": "acme",
                 "subject": controller_sub
             }
         ],
@@ -1697,8 +2120,13 @@ async fn live_kernel_node_gate_end_to_end() {
             "reservation": "reservierung/{factory}/{task}",
             "run": "ausfuehrung/{factory}/{stream}/{capability}/{run}",
             "scope": "bereich/{factory}",
+            "stream": "stream/{factory}/{stream}",
             "task": "c-{capability}",
             "usage": "verbrauch/{factory}/{task}"
+        },
+        "usage_kinds": {
+            "host_cpu": "mcpu-s",
+            "host_mem": "mib-s"
         },
         "reservation_deadline": 60000,
         "edge": {
@@ -1706,6 +2134,18 @@ async fn live_kernel_node_gate_end_to_end() {
             "digest": canonical_sha256_ref(&edge_keys),
             "issuer": issuer,
             "keys": edge_keys
+        },
+        "forge": {
+            "repositories": [repo_slug],
+            "endpoint": forge_addr.to_string(),
+            "name": "forge.test",
+            "bundle": spiffe_bundle_path.to_str().unwrap()
+        },
+        "workloads": {
+            "trust_domain": trust_domain,
+            "bundle": spiffe_bundle_path.to_str().unwrap(),
+            "certificate": kernel_cert_path.to_str().unwrap(),
+            "key": kernel_key_path.to_str().unwrap()
         },
         "gate": {
             "digest": canonical_sha256_ref(&gate_rules),
@@ -1730,7 +2170,6 @@ async fn live_kernel_node_gate_end_to_end() {
     )
     .unwrap();
 
-    // Reserve an ephemeral free loopback port, then hand it to `kernel-node`.
     let free_port = {
         let probe = StdTcpListener::bind("127.0.0.1:0").unwrap();
         probe.local_addr().unwrap().port()
@@ -1750,7 +2189,6 @@ async fn live_kernel_node_gate_end_to_end() {
             .expect("spawn kernel-node"),
     );
 
-    // Wait up to 5 seconds for `kernel-node` to accept TCP connections.
     let mut ready = false;
     for _ in 0..100 {
         if tokio::net::TcpStream::connect(&listen_addr).await.is_ok() {
@@ -1769,64 +2207,69 @@ async fn live_kernel_node_gate_end_to_end() {
         .unwrap()
         .as_secs();
     let now_ms = now_secs * 1000;
-    let valid_jwt = sign_ed25519_jwt(
-        &oidc_kp,
-        "oidc-live-1",
-        issuer,
-        audience,
-        controller_sub,
-        now_secs,
-    );
     let cell_key_list =
         Arc::new(CellKeyList::from_json_bytes(&serde_json::to_vec(&keys_list).unwrap()).unwrap());
 
-    // Optionally verify upstream `openapi.json` SHA-256 against `fixtures/kernel-contract/kernel-pin.json`
-    // when `NEXUS_V2_OPENAPI_JSON` is provided (e.g. via `make verify-kernel-live`).
-    if let Ok(oa_path) = std::env::var("NEXUS_V2_OPENAPI_JSON") {
-        let pin_raw = fs::read_to_string(kernel_contract_dir().join("kernel-pin.json")).unwrap();
-        let pin: Value = serde_json::from_str(&pin_raw).unwrap();
-        let upstream_bytes = fs::read(&oa_path).expect("failed to read NEXUS_V2_OPENAPI_JSON");
-        let got_sha =
-            encode_lowercase_hex(digest::digest(&digest::SHA256, &upstream_bytes).as_ref());
-        assert_eq!(
-            pin["openapi"]["sha256"].as_str(),
-            Some(got_sha.as_str()),
-            "upstream nexus_v2 openapi.json SHA-256 drifted from kernel-pin.json"
-        );
-        println!("LIVE_OPENAPI_SHA256_MATCH sha256={got_sha}");
-    }
-
-    let client = HttpKernelGateClient::new_bearer_http(
-        &format!("http://{listen_addr}"),
-        BearerTokenSource::Static(Redacted::new(valid_jwt)),
+    // Build ONE shared production SPIFFE X.509-SVID mTLS transport (TLS 1.3 only, zero Bearer)!
+    let ctrl_mtls_cfg = SpiffeMtlsConfig::new(
+        ctrl_cert_path,
+        ctrl_key_path,
+        ctrl_bundle_path.clone(),
         controller_sub,
-        Arc::clone(&cell_key_list),
-        Duration::from_secs(5),
+        kernel_spiffe_id,
+    )
+    .unwrap();
+    let ctrl_transport = HttpKernelTransport::from_config(
+        &KernelTransportConfig::spiffe_mtls(
+            format!("https://{listen_addr}"),
+            ctrl_mtls_cfg,
+            Duration::from_secs(5),
+        )
+        .unwrap(),
     )
     .unwrap();
 
-    let mut ok_facts = serde_json::Map::new();
-    ok_facts.insert("ok".to_owned(), Value::Bool(true));
-    let ok_block =
-        sign_fact_block("check", "acme", "workspace-check-1", ok_facts, &check_kp).unwrap();
+    // Unauthorized workload SPIFFE mTLS transport (`spiffe://acme.example.org/stream/other`).
+    let unauth_mtls_cfg = SpiffeMtlsConfig::new(
+        unauth_cert_path,
+        unauth_key_path,
+        ctrl_bundle_path,
+        unauth_sub,
+        kernel_spiffe_id,
+    )
+    .unwrap();
+    let unauth_transport = HttpKernelTransport::from_config(
+        &KernelTransportConfig::spiffe_mtls(
+            format!("https://{listen_addr}"),
+            unauth_mtls_cfg,
+            Duration::from_secs(5),
+        )
+        .unwrap(),
+    )
+    .unwrap();
 
-    // Case A: Class 0 open + verified Ed25519 receipt signature.
+    // =========================================================================
+    // 4. CALL 1 (`POST /v1/gate`, `WS8a`, `#140` forge facts, ZERO evidence!)
+    // =========================================================================
+    let gate_client =
+        HttpKernelGateClient::from_transport(ctrl_transport.clone(), Arc::clone(&cell_key_list))
+            .unwrap();
+
+    // Case A: Class 0 open via `#140` mock HTTPS forge (zero request evidence!), verified Ed25519 receipt.
     let req0 = CodeGateRequest::new(
         "acme",
-        "e2e",
-        "betrieb/e2e",
+        "payments",
+        "betrieb/payments",
         vec!["docs/readme.md".to_owned()],
         CodeChangeBody {
-            repository: "acme/declarations".to_owned(),
-            pull_request: 1,
-            base_sha: "1".repeat(40),
-            head_sha: "2".repeat(40),
+            repository: repo_slug.to_owned(),
+            pull_request: 42,
+            base_sha: base_open.clone(),
+            head_sha: head_open.clone(),
         },
         now_ms,
-    )
-    .with_fact_block("check", ok_block.clone())
-    .unwrap();
-    let resp0 = client.evaluate_code_gate(&req0).await.unwrap();
+    );
+    let resp0 = gate_client.evaluate_code_gate(&req0).await.unwrap();
     assert!(resp0.open);
     assert_eq!(resp0.class, 0);
     assert_eq!(resp0.chain_seq, 1);
@@ -1835,27 +2278,25 @@ async fn live_kernel_node_gate_end_to_end() {
         req0.canonical_request_key(controller_sub).unwrap()
     );
     println!(
-        "LIVE_CASE_A_CLASS0 open={} class={} chain={} seq={} digest={}",
+        "LIVE_MTLS_GATE_CLASS0 open={} class={} chain={} seq={} digest={}",
         resp0.open, resp0.class, resp0.chain, resp0.chain_seq, resp0.digest
     );
 
-    // Case B: Class 2 open (`streams/e2e.yaml` defaults to class 2) + idempotent replay.
+    // Case B: Class 2 open (`streams/payments.yaml`) + byte-identical idempotent replay.
     let req2 = CodeGateRequest::new(
         "acme",
-        "e2e",
-        "betrieb/e2e",
-        vec!["streams/e2e.yaml".to_owned()],
+        "payments",
+        "betrieb/payments",
+        vec!["streams/payments.yaml".to_owned()],
         CodeChangeBody {
-            repository: "acme/declarations".to_owned(),
-            pull_request: 2,
-            base_sha: "2".repeat(40),
-            head_sha: "3".repeat(40),
+            repository: repo_slug.to_owned(),
+            pull_request: 42,
+            base_sha: base_open.clone(),
+            head_sha: head_open.clone(),
         },
         now_ms + 1,
-    )
-    .with_fact_block("check", ok_block.clone())
-    .unwrap();
-    let resp2 = client.evaluate_code_gate(&req2).await.unwrap();
+    );
+    let resp2 = gate_client.evaluate_code_gate(&req2).await.unwrap();
     assert!(resp2.open);
     assert_eq!(resp2.class, 2);
     assert_eq!(resp2.chain_seq, 2);
@@ -1863,124 +2304,310 @@ async fn live_kernel_node_gate_end_to_end() {
         resp2.key,
         req2.canonical_request_key(controller_sub).unwrap()
     );
-    let resp2_replay = client.evaluate_code_gate(&req2).await.unwrap();
+    let resp2_replay = gate_client.evaluate_code_gate(&req2).await.unwrap();
     assert_eq!(
         resp2, resp2_replay,
         "live idempotent retry must match byte-for-byte"
     );
     println!(
-        "LIVE_CASE_B_CLASS2 open={} class={} chain={} seq={} digest={} replay_identical=true",
-        resp2.open, resp2.class, resp2.chain, resp2.chain_seq, resp2.digest
+        "LIVE_MTLS_GATE_CLASS2 open={} class={} chain={} seq={} replay_identical=true",
+        resp2.open, resp2.class, resp2.chain, resp2.chain_seq
     );
 
     // Case C: Class 3 open (`installation.yaml`).
     let req3 = CodeGateRequest::new(
         "acme",
-        "e2e",
-        "betrieb/e2e",
+        "payments",
+        "betrieb/payments",
         vec!["installation.yaml".to_owned()],
         CodeChangeBody {
-            repository: "acme/declarations".to_owned(),
-            pull_request: 3,
-            base_sha: "3".repeat(40),
-            head_sha: "4".repeat(40),
+            repository: repo_slug.to_owned(),
+            pull_request: 42,
+            base_sha: base_open,
+            head_sha: head_open,
         },
         now_ms + 2,
-    )
-    .with_fact_block("check", ok_block.clone())
-    .unwrap();
-    let resp3 = client.evaluate_code_gate(&req3).await.unwrap();
+    );
+    let resp3 = gate_client.evaluate_code_gate(&req3).await.unwrap();
     assert!(resp3.open);
     assert_eq!(resp3.class, 3);
     assert_eq!(resp3.chain_seq, 3);
-    assert_eq!(
-        resp3.key,
-        req3.canonical_request_key(controller_sub).unwrap()
-    );
     println!(
-        "LIVE_CASE_C_CLASS3 open={} class={} chain={} seq={} digest={}",
-        resp3.open, resp3.class, resp3.chain, resp3.chain_seq, resp3.digest
+        "LIVE_MTLS_GATE_CLASS3 open={} class={} chain={} seq={}",
+        resp3.open, resp3.class, resp3.chain, resp3.chain_seq
     );
 
-    // Case D: `open: false` when `evidenz.check.ok == false` + verified Ed25519 receipt signature.
-    let mut fail_facts = serde_json::Map::new();
-    fail_facts.insert("ok".to_owned(), Value::Bool(false));
-    let fail_block =
-        sign_fact_block("check", "acme", "workspace-check-1", fail_facts, &check_kp).unwrap();
+    // Case D: PR #43 (zero approvals on mock forge) -> `open: false`, `verletzt`!
     let req_closed = CodeGateRequest::new(
         "acme",
-        "e2e",
-        "betrieb/e2e",
-        vec!["streams/e2e.yaml".to_owned()],
+        "payments",
+        "betrieb/payments",
+        vec!["streams/payments.yaml".to_owned()],
         CodeChangeBody {
-            repository: "acme/declarations".to_owned(),
-            pull_request: 4,
-            base_sha: "4".repeat(40),
-            head_sha: "5".repeat(40),
+            repository: repo_slug.to_owned(),
+            pull_request: 43,
+            base_sha: base_closed,
+            head_sha: head_closed,
         },
         now_ms + 3,
-    )
-    .with_fact_block("check", fail_block)
-    .unwrap();
-    let resp_closed = client.evaluate_code_gate(&req_closed).await.unwrap();
+    );
+    let resp_closed = gate_client.evaluate_code_gate(&req_closed).await.unwrap();
     assert!(!resp_closed.open);
     assert_eq!(resp_closed.class, 2);
     assert_eq!(resp_closed.chain_seq, 4);
-    assert_eq!(resp_closed.results[0].outcome, "verletzt");
+    assert!(
+        resp_closed
+            .results
+            .iter()
+            .any(|r| r.rule == "workspace-reviewed" && r.outcome == "verletzt")
+    );
     println!(
-        "LIVE_CASE_D_CLOSED open={} class={} seq={} outcome={}",
-        resp_closed.open, resp_closed.class, resp_closed.chain_seq, resp_closed.results[0].outcome
+        "LIVE_MTLS_GATE_CLOSED open={} class={} seq={} rule=workspace-reviewed outcome=verletzt",
+        resp_closed.open, resp_closed.class, resp_closed.chain_seq
     );
 
-    // Case E: `403 {"refused":"gate-denied"}` for unauthorized subject.
-    let denied_jwt = sign_ed25519_jwt(
-        &oidc_kp,
-        "oidc-live-1",
-        issuer,
-        audience,
-        "spiffe://acme.example.org/unauthorized-caller",
-        now_secs,
-    );
-    let denied_client = HttpKernelGateClient::new_bearer_http(
-        &format!("http://{listen_addr}"),
-        BearerTokenSource::Static(Redacted::new(denied_jwt)),
-        "spiffe://acme.example.org/unauthorized-caller",
-        Arc::clone(&cell_key_list),
-        Duration::from_secs(5),
-    )
-    .unwrap();
+    // Case E: Unauthorized SPIFFE workload SVID -> `403 gate-denied` over real SPIFFE mTLS!
+    let unauth_gate_client =
+        HttpKernelGateClient::from_transport(unauth_transport.clone(), Arc::clone(&cell_key_list))
+            .unwrap();
     assert_eq!(
-        denied_client.evaluate_code_gate(&req2).await,
+        unauth_gate_client.evaluate_code_gate(&req2).await,
         Err(KernelGateError::Refused {
             status_code: 403,
             refused: "gate-denied".to_owned(),
         })
     );
-    println!("LIVE_CASE_E_REFUSED status=403 refused=gate-denied");
+    println!("LIVE_MTLS_GATE_REFUSED status=403 refused=gate-denied");
 
-    // Case F: `401 {"refused":"token-audience"}` for wrong audience (D19).
-    let wrong_aud_jwt = sign_ed25519_jwt(
-        &oidc_kp,
-        "oidc-live-1",
-        issuer,
-        "stream-e2e",
-        controller_sub,
-        now_secs,
-    );
-    let wrong_aud_client = HttpKernelGateClient::new_bearer_http(
-        &format!("http://{listen_addr}"),
-        BearerTokenSource::Static(Redacted::new(wrong_aud_jwt)),
-        controller_sub,
-        cell_key_list,
-        Duration::from_secs(5),
+    // Case F: Sending BOTH client X.509-SVID + Bearer Authorization header over SPIFFE mTLS ->
+    // `401 {"refused":"caller-both"}` (`#137` strict K2 XOR)!
+    {
+        let extra_jwt = sign_ed25519_jwt(
+            &oidc_kp,
+            "oidc-live-1",
+            issuer,
+            audience,
+            controller_sub,
+            now_secs,
+        );
+        let tcp = tokio::net::TcpStream::connect(&listen_addr).await.unwrap();
+        let mtls_cfg = ctrl_transport
+            .spiffe_mtls_loader()
+            .unwrap()
+            .client_config()
+            .unwrap();
+        let mut tls = workspace_controller::gate::AsyncTlsClientStream::connect(
+            tcp,
+            mtls_cfg,
+            rustls::pki_types::ServerName::try_from("kernel.spiffe.invalid").unwrap(),
+        )
+        .await
+        .unwrap();
+        let payload = serde_json::to_vec(&req2).unwrap();
+        let mut wire = format!(
+            "POST /v1/gate HTTP/1.1\r\nHost: {listen_addr}\r\nAuthorization: Bearer {extra_jwt}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        )
+        .into_bytes();
+        wire.extend_from_slice(&payload);
+        tls.write_all_plaintext(&wire).await.unwrap();
+        let mut raw_resp = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        loop {
+            match tls.read_plaintext(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => raw_resp.extend_from_slice(&chunk[..n]),
+            }
+        }
+        let resp_str = String::from_utf8_lossy(&raw_resp);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 401") && resp_str.contains("caller-both"),
+            "mTLS + Authorization header must be refused with 401 caller-both: {resp_str}"
+        );
+        println!("LIVE_MTLS_CALLER_BOTH status=401 refused=caller-both");
+    }
+
+    // =========================================================================
+    // 5. CALL 2 (`POST /v1/usage-append`, `WS8c`, `#138`, single-segment dot key!)
+    // =========================================================================
+    let metering_client = HttpKernelMeteringClient::from_transport(ctrl_transport.clone()).unwrap();
+    let stream_pay = StreamName::parse("payments").unwrap();
+    let bucket = UtcHourBucket::new(2026, 11, 24, 5).unwrap();
+    let usage_req = UsageAppendRequest::new(
+        "acme",
+        stream_pay.clone(),
+        bucket,
+        vec![
+            UsageEntry {
+                kind: "host_cpu".to_owned(),
+                quantity: 3_600,
+            },
+            UsageEntry {
+                kind: "host_mem".to_owned(),
+                quantity: 8_192,
+            },
+        ],
     )
     .unwrap();
-    assert_eq!(
-        wrong_aud_client.evaluate_code_gate(&req2).await,
-        Err(KernelGateError::Refused {
-            status_code: 401,
-            refused: "token-audience".to_owned(),
-        })
+    assert_eq!(usage_req.key, "host-usage.acme.payments.2026-11-24T05Z");
+    let UsageAppendOutcome::Recorded(u_rec1) =
+        metering_client.usage_append(&usage_req).await.unwrap();
+    let UsageAppendOutcome::Recorded(u_rec2) =
+        metering_client.usage_append(&usage_req).await.unwrap();
+    assert_eq!(u_rec1, u_rec2, "live usage-append replay must be identical");
+    println!(
+        "LIVE_MTLS_USAGE_APPEND_OK chain={} seq={} key={} replay_identical=true",
+        u_rec1.chain, u_rec1.chain_seq, u_rec1.key
     );
-    println!("LIVE_CASE_F_UNVERIFIED status=401 refused=token-audience");
+
+    // Same key + same factory/stream + altered `used` -> live `400 journal-key-conflict-digest`!
+    let usage_conflict_400 = UsageAppendRequest::new(
+        "acme",
+        stream_pay,
+        bucket,
+        vec![UsageEntry {
+            kind: "host_cpu".to_owned(),
+            quantity: 9_999,
+        }],
+    )
+    .unwrap();
+    assert!(matches!(
+        metering_client.usage_append(&usage_conflict_400).await,
+        Err(MeteringError::IdempotencyConflict { ref detail, .. })
+            if detail == "journal-key-conflict-digest"
+    ));
+    println!("LIVE_MTLS_USAGE_CONFLICT_400 code=journal-key-conflict-digest");
+
+    // Same key reused on the same reservation chain under another stream (`billing`) ->
+    // live `journal-key-conflict-digest` (`400` or `409`)!
+    let cross_stream_body = serde_json::to_vec(&json!({
+        "factory": "acme",
+        "stream": "billing",
+        "task": "betrieb/payments",
+        "key": usage_req.key,
+        "from": usage_req.from,
+        "to": usage_req.to,
+        "used": { "host_cpu": 3_600, "host_mem": 8_192 }
+    }))
+    .unwrap();
+    let cross_resp = ctrl_transport
+        .post_v1(KernelWireRequest::new("usage-append", cross_stream_body).unwrap())
+        .await
+        .unwrap();
+    assert!(
+        matches!(cross_resp.status, 400 | 409),
+        "expected 400 or 409 journal-key-conflict-digest, got {} {}",
+        cross_resp.status,
+        String::from_utf8_lossy(&cross_resp.body)
+    );
+    assert_eq!(
+        parse_kernel_error_envelope(cross_resp.status, &cross_resp.body),
+        KernelErrorEnvelope::Failure {
+            code: "journal-key-conflict-digest".to_owned(),
+            class: "invalid".to_owned(),
+        }
+    );
+    println!(
+        "LIVE_MTLS_USAGE_CROSS_STREAM_CONFLICT status={} code=journal-key-conflict-digest",
+        cross_resp.status
+    );
+
+    // Proof that legacy slash-separated keys are refused by live `kernel-node@1f31601` (`400 node-request-invalid`).
+    let slash_key_body = serde_json::to_vec(&json!({
+        "factory": "acme",
+        "stream": "payments",
+        "task": "betrieb/payments",
+        "key": "host-usage/acme/payments/2026-11-24T05Z",
+        "from": usage_req.from,
+        "to": usage_req.to,
+        "used": { "host_cpu": 3_600 }
+    }))
+    .unwrap();
+    let slash_resp = ctrl_transport
+        .post_v1(KernelWireRequest::new("usage-append", slash_key_body).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(slash_resp.status, 400);
+    assert_eq!(
+        parse_kernel_error_envelope(slash_resp.status, &slash_resp.body),
+        KernelErrorEnvelope::Failure {
+            code: "node-request-invalid".to_owned(),
+            class: "invalid".to_owned(),
+        }
+    );
+    println!("LIVE_MTLS_USAGE_SLASH_KEY_REJECTED status=400 code=node-request-invalid");
+
+    // Unauthorized SPIFFE workload SVID calling `usage-append` -> `403` -> `AuthConfigError`!
+    let unauth_metering =
+        HttpKernelMeteringClient::from_transport(unauth_transport.clone()).unwrap();
+    assert!(matches!(
+        unauth_metering.usage_append(&usage_req).await,
+        Err(MeteringError::AuthConfigError {
+            status_code: 403,
+            ..
+        })
+    ));
+    println!("LIVE_MTLS_USAGE_DENIED status=403 mapped=AuthConfigError");
+
+    // =========================================================================
+    // 6. CALLS 3, 4, 5 (`stream-open`, `stream-quiesce`, `stream-resume`, `#139`)
+    // =========================================================================
+    let quiesce_client = HttpKernelQuiesceClient::from_transport(ctrl_transport).unwrap();
+    let open0 = quiesce_client
+        .stream_open("acme", "payments")
+        .await
+        .unwrap();
+    assert!(!open0.quiesced);
+    assert!(open0.runs.is_empty());
+    assert!(open0.holds.is_empty());
+    assert!(open0.timers.is_empty());
+
+    let q1 = quiesce_client
+        .stream_quiesce("acme", "payments")
+        .await
+        .unwrap();
+    let q2 = quiesce_client
+        .stream_quiesce("acme", "payments")
+        .await
+        .unwrap();
+    assert_eq!(q1, q2, "live stream-quiesce must be idempotent");
+
+    let open1 = quiesce_client
+        .stream_open("acme", "payments")
+        .await
+        .unwrap();
+    assert!(open1.quiesced);
+    assert!(open1.is_drained_and_quiesced());
+    assert!(open1.seq > open0.seq);
+
+    let r1 = quiesce_client
+        .stream_resume("acme", "payments")
+        .await
+        .unwrap();
+    assert!(r1.chain_seq > q1.chain_seq);
+
+    let open2 = quiesce_client
+        .stream_open("acme", "payments")
+        .await
+        .unwrap();
+    assert!(!open2.quiesced);
+    assert!(open2.seq > open1.seq);
+    println!(
+        "LIVE_MTLS_STREAM_QUIESCE_RESUME_OK open0_seq={} quiesce_seq={} open1_seq={} resume_seq={} open2_seq={}",
+        open0.seq, q1.chain_seq, open1.seq, r1.chain_seq, open2.seq
+    );
+
+    // Unauthorized SPIFFE workload SVID calling `stream-open` -> `403 stream-open-denied`!
+    let unauth_quiesce = HttpKernelQuiesceClient::from_transport(unauth_transport).unwrap();
+    assert!(matches!(
+        unauth_quiesce.stream_open("acme", "payments").await,
+        Err(QuiesceError::KernelRejected {
+            status_code: 403,
+            ..
+        })
+    ));
+    println!("LIVE_MTLS_STREAM_OPEN_DENIED status=403");
+
+    let _ = forge_stop_tx.send(true);
+    let _ = forge_handle.await;
 }

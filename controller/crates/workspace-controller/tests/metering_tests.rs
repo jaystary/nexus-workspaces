@@ -1205,7 +1205,7 @@ fn assert_no_price_or_currency_fields(val: &serde_json::Value) {
 
 /// Shared `C` journal invariant checker used by both positive and planted-fault tests:
 /// 1. Every `(stream, hour_utc)` has AT MOST ONE journal entry (no duplicate keys / retries).
-/// 2. Every entry's `key` equals canonical `host-usage/<factory>/<stream>/<hour_utc>`.
+/// 2. Every entry's `key` equals canonical `host-usage.<factory>.<stream>.<hour_utc>`.
 /// 3. The booked standing-Task CPU total matches the expected non-application CPU sum exactly.
 fn verify_standing_task_journal_invariant(
     journal: &BTreeMap<String, UsageAppendRequest>,
@@ -1225,7 +1225,7 @@ fn verify_standing_task_journal_invariant(
         ));
     }
     let rec = matching[0];
-    let expected_key = format!("host-usage/{}/{stream}/{hour_utc}", rec.factory);
+    let expected_key = format!("host-usage.{}.{stream}.{hour_utc}", rec.factory);
     if rec.key != expected_key {
         return Err(format!(
             "non-deterministic key `{}` != `{expected_key}`",
@@ -1393,7 +1393,7 @@ async fn test_hourly_metering_appends_once_for_both_uses_kernel_true_and_false_s
     assert_eq!(journal.len(), 2);
 
     let kern_rec = journal
-        .get("host-usage/nordwerk/kern/2026-11-23T14Z")
+        .get("host-usage.nordwerk.kern.2026-11-23T14Z")
         .unwrap();
     assert_eq!(kern_rec.factory, "nordwerk");
     assert_eq!(kern_rec.task, "betrieb/kern");
@@ -1426,7 +1426,7 @@ async fn test_hourly_metering_appends_once_for_both_uses_kernel_true_and_false_s
     );
 
     let ws_rec = journal
-        .get("host-usage/nordwerk/werkstatt/2026-11-23T14Z")
+        .get("host-usage.nordwerk.werkstatt.2026-11-23T14Z")
         .unwrap();
     assert_eq!(ws_rec.task, "betrieb/werkstatt");
     assert_eq!(
@@ -1509,7 +1509,7 @@ async fn test_replaying_same_utc_hour_is_idempotent_with_exact_deterministic_key
     assert_eq!(pass2.accepted, 1);
     assert_eq!(
         pass2.records[0].idempotency_key,
-        "host-usage/nordwerk/kern/2026-11-23T14Z"
+        "host-usage.nordwerk.kern.2026-11-23T14Z"
     );
     assert_eq!(kernel_srv.unexpected_stream_tasks_calls(), 0);
     assert_eq!(kernel_srv.observed_idempotency_headers(), 0);
@@ -1760,7 +1760,7 @@ async fn test_uses_kernel_true_excludes_only_verified_stream_tasks_and_catches_s
     );
     assert_eq!(
         appended_log.get("idempotency_key").and_then(|v| v.as_str()),
-        Some("host-usage/nordwerk/lagerplanung/2026-11-23T14Z")
+        Some("host-usage.nordwerk.lagerplanung.2026-11-23T14Z")
     );
     assert_eq!(
         appended_log.get("outcome").and_then(|v| v.as_str()),
@@ -1979,10 +1979,10 @@ async fn test_kernel_outage_buffers_two_hours_and_replays_exact_deterministic_ke
     assert_eq!(
         buffered_keys,
         vec![
-            "host-usage/nordwerk/kern/2026-11-23T14Z",
-            "host-usage/nordwerk/plain/2026-11-23T14Z",
-            "host-usage/nordwerk/kern/2026-11-23T15Z",
-            "host-usage/nordwerk/plain/2026-11-23T15Z",
+            "host-usage.nordwerk.kern.2026-11-23T14Z",
+            "host-usage.nordwerk.plain.2026-11-23T14Z",
+            "host-usage.nordwerk.kern.2026-11-23T15Z",
+            "host-usage.nordwerk.plain.2026-11-23T15Z",
         ]
     );
 
@@ -2104,7 +2104,7 @@ async fn test_sleeping_stream_books_retained_pvc_and_empty_stream_skips_cleanly(
     assert_eq!(kernel_srv.journal().len(), 1);
     let rec = kernel_srv
         .journal()
-        .get("host-usage/nordwerk/asleep/2026-11-23T14Z")
+        .get("host-usage.nordwerk.asleep.2026-11-23T14Z")
         .unwrap()
         .clone();
     assert_eq!(rec.used, BTreeMap::from([(kinds.storage.name, 5)]));
@@ -2307,12 +2307,12 @@ async fn test_disjoint_usage_kinds_vocabularies_w7_zero_hardcoded_names() {
 
     let rec_a_entry = kernel_a
         .journal()
-        .get("host-usage/nordwerk/versand/2026-11-23T14Z")
+        .get("host-usage.nordwerk.versand.2026-11-23T14Z")
         .unwrap()
         .clone();
     let rec_b_entry = kernel_b
         .journal()
-        .get("host-usage/suedlicht/harbor-ops/2026-11-23T14Z")
+        .get("host-usage.suedlicht.harbor-ops.2026-11-23T14Z")
         .unwrap()
         .clone();
 
@@ -2429,7 +2429,7 @@ async fn test_zero_price_or_currency_fields_on_serialized_wire_payload_w21() {
         "factory": "nordwerk",
         "stream": "abrechnung",
         "task": "betrieb/abrechnung",
-        "key": "host-usage/nordwerk/abrechnung/2026-11-23T14Z",
+        "key": "host-usage.nordwerk.abrechnung.2026-11-23T14Z",
         "from": 1795442400000,
         "to": 1795446000000,
         "currency": "EUR",
@@ -2565,7 +2565,7 @@ async fn test_planted_fault_random_non_deterministic_key_on_retry_fails_c_tests(
         factory: "nordwerk".to_owned(),
         stream,
         task: "betrieb/kern".to_owned(),
-        key: "host-usage/kern/550e8400-e29b-41d4-a716-446655440000".to_owned(),
+        key: "host-usage.kern.550e8400-e29b-41d4-a716-446655440000".to_owned(),
         from: u64::try_from(bucket.start_unix_secs()).unwrap() * 1_000,
         to: u64::try_from(bucket.end_unix_secs()).unwrap() * 1_000,
         used: BTreeMap::from([(kinds.cpu.name.clone(), 1_000)]),
@@ -2580,8 +2580,8 @@ async fn test_planted_fault_random_non_deterministic_key_on_retry_fails_c_tests(
     );
 
     for key in [
-        "host-usage/kern/2026-11-23T14Z-rand-1",
-        "host-usage/kern/2026-11-23T14Z-rand-2",
+        "host-usage.kern.2026-11-23T14Z-rand-1",
+        "host-usage.kern.2026-11-23T14Z-rand-2",
     ] {
         let body = serde_json::json!({
             "factory": "nordwerk",
@@ -2690,15 +2690,16 @@ async fn test_409_conflict_including_already_exists_fails_permanently_never_conv
         }
     ));
 
-    // `403 {"refused":"usage-denied"}` and `400 {"code":"usage-kind-unknown","class":"invalid"}`
-    // fail permanently as `KernelRejected`.
+    // `403 {"refused":"usage-denied"}` surfaces `AuthConfigError` (keeps buffered + operator alert),
+    // while `400 {"code":"usage-kind-unknown","class":"invalid"}` fails permanently as `KernelRejected`.
     kernel_srv.set_forced_append_response(Some(("403 Forbidden", r#"{"refused":"usage-denied"}"#)));
     assert!(matches!(
         client.usage_append(&first).await.unwrap_err(),
-        MeteringError::KernelRejected {
+        MeteringError::AuthConfigError {
             status_code: 403,
+            refused,
             ..
-        }
+        } if refused == "usage-denied"
     ));
     kernel_srv.set_forced_append_response(Some((
         "400 Bad Request",
@@ -3049,7 +3050,7 @@ async fn test_partial_hour_memory_and_pvc_creation_overlap_during_backfill() {
     );
 
     let rec_13 = journal
-        .get("host-usage/nordwerk/partial/2026-11-23T13Z")
+        .get("host-usage.nordwerk.partial.2026-11-23T13Z")
         .unwrap();
     assert_eq!(
         rec_13.used,
@@ -3057,7 +3058,7 @@ async fn test_partial_hour_memory_and_pvc_creation_overlap_during_backfill() {
     );
 
     let rec_14 = journal
-        .get("host-usage/nordwerk/partial/2026-11-23T14Z")
+        .get("host-usage.nordwerk.partial.2026-11-23T14Z")
         .unwrap();
     assert_eq!(rec_14.used.get(kinds.memory.name.as_str()), Some(&600));
     assert_eq!(rec_14.used.get(kinds.storage.name.as_str()), Some(&10));
@@ -3231,7 +3232,7 @@ async fn test_fail_fast_https_backfill_retry_settle_delay_and_circuit_breaker() 
     assert!(
         !kernel_srv
             .journal()
-            .contains_key("host-usage/nordwerk/s1/2026-11-23T14Z")
+            .contains_key("host-usage.nordwerk.s1.2026-11-23T14Z")
     );
 
     // M5 + M6: Advance clock to 15:02:00Z (14Z is now settled!) while kernel is DOWN (503).
@@ -3257,7 +3258,7 @@ async fn test_fail_fast_https_backfill_retry_settle_delay_and_circuit_breaker() 
     assert!(
         kernel_srv
             .journal()
-            .contains_key("host-usage/nordwerk/s1/2026-11-23T14Z")
+            .contains_key("host-usage.nordwerk.s1.2026-11-23T14Z")
     );
 
     kernel_srv.shutdown().await;
@@ -3359,16 +3360,22 @@ async fn test_401_workload_chain_keeps_hour_buffered_and_replays_after_recovery(
         assert!(prom.contains("workspace_metering_auth_config_healthy 1\n"));
     }
 
-    // 2. Persistent 401 credential/configuration codes (`token-audience`, `workload-chain`):
+    // 2. Persistent 401 credential/configuration codes (`token-audience`, `workload-chain`) AND
+    //    403 missing-right refusals (`usage-denied`, `stream-denied`):
     //    MUST keep bucket buffered (zero dropped hours) AND immediately surface an operator-visible
     //    configuration error on BOTH `/metrics` AND `/readyz` (503 metering-auth-config-error)!
-    for config_err in ["token-audience", "workload-chain"] {
+    for (http_status, config_err) in [
+        ("401 Unauthorized", "token-audience"),
+        ("401 Unauthorized", "workload-chain"),
+        ("403 Forbidden", "usage-denied"),
+        ("403 Forbidden", "stream-denied"),
+    ] {
         let body = format!(r#"{{"refused":"{config_err}"}}"#);
-        kernel_srv.set_forced_append_response(Some(("401 Unauthorized", &body)));
-        let rep_401 = reconciler.flush_pending().await;
-        assert_eq!(rep_401.deferred, 1);
-        assert_eq!(rep_401.failed_permanent, 0);
-        assert_eq!(rep_401.auth_config_errors, 1);
+        kernel_srv.set_forced_append_response(Some((http_status, &body)));
+        let rep_cfg = reconciler.flush_pending().await;
+        assert_eq!(rep_cfg.deferred, 1);
+        assert_eq!(rep_cfg.failed_permanent, 0);
+        assert_eq!(rep_cfg.auth_config_errors, 1);
         assert_eq!(reconciler.pending_len(), 1);
         assert!(!reconciler.auth_config_healthy());
         assert_eq!(reconciler.last_auth_config_error(), Some(config_err));
@@ -3377,15 +3384,47 @@ async fn test_401_workload_chain_keeps_hour_buffered_and_replays_after_recovery(
         let readyz = http_get("/readyz").await;
         assert!(
             readyz.starts_with("HTTP/1.1 503 Service Unavailable"),
-            "persistent 401 `{config_err}` must degrade /readyz to 503: {readyz}"
+            "persistent {http_status} `{config_err}` must degrade /readyz to 503: {readyz}"
         );
         assert!(readyz.contains("metering-auth-config-error"));
         let prom = http_get("/metrics").await;
         assert!(prom.contains("workspace_metering_auth_config_healthy 0\n"));
     }
-    assert_eq!(reconciler.auth_config_error_total(), 2);
+    assert_eq!(reconciler.auth_config_error_total(), 4);
     let prom_degraded = http_get("/metrics").await;
-    assert!(prom_degraded.contains("workspace_metering_auth_config_error_total 2\n"));
+    assert!(prom_degraded.contains("workspace_metering_auth_config_error_total 4\n"));
+
+    // 2b. Item 4: ANY non-401/non-403 HTTP answer from the kernel (e.g., `400 node-call-unknown`
+    //     or `503 journal-unavailable`) immediately clears `/readyz` back to 200 OK while keeping
+    //     the hour buffered — readiness must not remain stuck red once credentials/rights pass!
+    kernel_srv.set_forced_append_response(Some((
+        "400 Bad Request",
+        r#"{"code":"node-call-unknown","class":"invalid"}"#,
+    )));
+    let rep_non_auth = reconciler.flush_pending().await;
+    assert_eq!(rep_non_auth.deferred, 1);
+    assert_eq!(rep_non_auth.failed_permanent, 0);
+    assert_eq!(reconciler.pending_len(), 1);
+    assert!(reconciler.auth_config_healthy());
+    assert!(http_get("/readyz").await.starts_with("HTTP/1.1 200 OK"));
+    assert!(
+        http_get("/metrics")
+            .await
+            .contains("workspace_metering_auth_config_healthy 1\n")
+    );
+
+    // Re-degrade with 401 so step 3 also proves 200 recovery clears `/readyz`.
+    kernel_srv.set_forced_append_response(Some((
+        "401 Unauthorized",
+        r#"{"refused":"workload-chain"}"#,
+    )));
+    let _ = reconciler.flush_pending().await;
+    assert!(!reconciler.auth_config_healthy());
+    assert!(
+        http_get("/readyz")
+            .await
+            .starts_with("HTTP/1.1 503 Service Unavailable")
+    );
 
     // 3. Once credentials recover, flushing pending books the exact original UTC hour AND
     //    restores `/readyz` to 200 OK + `workspace_metering_auth_config_healthy 1`!
@@ -3398,7 +3437,7 @@ async fn test_401_workload_chain_keeps_hour_buffered_and_replays_after_recovery(
     let readyz_ok = http_get("/readyz").await;
     assert!(readyz_ok.starts_with("HTTP/1.1 200 OK"));
     let prom_ok = http_get("/metrics").await;
-    assert!(prom_ok.contains("workspace_metering_auth_config_error_total 2\n"));
+    assert!(prom_ok.contains("workspace_metering_auth_config_error_total 5\n"));
     assert!(prom_ok.contains("workspace_metering_auth_config_healthy 1\n"));
     verify_standing_task_journal_invariant(
         &kernel_srv.journal(),
@@ -3458,7 +3497,7 @@ async fn test_401_workload_chain_keeps_hour_buffered_and_replays_after_recovery(
     assert!(probe_state.is_metering_auth_healthy());
     assert!(http_get("/readyz").await.starts_with("HTTP/1.1 200 OK"));
     let prom_respawned = http_get("/metrics").await;
-    assert!(prom_respawned.contains("workspace_metering_auth_config_error_total 3\n"));
+    assert!(prom_respawned.contains("workspace_metering_auth_config_error_total 6\n"));
     assert!(prom_respawned.contains("workspace_metering_auth_config_healthy 1\n"));
 
     let _ = probe_stop_tx.send(true);
@@ -3563,8 +3602,8 @@ async fn test_unknown_400_404_and_307_keep_hour_buffered_while_known_rejections_
     )
     .unwrap();
 
-    // Explicit permanent contract rejections (`400 usage-kind-unknown`, `400 node-request-invalid`,
-    // `403 usage-denied`) DO drop the bucket cleanly.
+    // Explicit permanent contract rejections (`400 usage-kind-unknown`, `400 node-request-invalid`)
+    // drop the bucket cleanly; `403 usage-denied` stays buffered as `AuthConfigError`.
     let metrics2 = StaticMetricsSource::default();
     for h in [15_u8, 16, 17] {
         metrics2.set(
@@ -3589,7 +3628,7 @@ async fn test_unknown_400_404_and_307_keep_hour_buffered_while_known_rejections_
         "ws.nordwerk.example.org",
         &kernel_srv.base_url(),
         "http://127.0.0.1:9090/api/v1/query",
-        kinds,
+        kinds.clone(),
         24,
         1024,
     );
@@ -3618,11 +3657,6 @@ async fn test_unknown_400_404_and_307_keep_hour_buffered_while_known_rejections_
             "400 Bad Request",
             r#"{"code":"node-request-invalid","class":"invalid"}"#,
         ),
-        (
-            UtcHourBucket::new(2026, 11, 23, 17).unwrap(),
-            "403 Forbidden",
-            r#"{"refused":"usage-denied"}"#,
-        ),
     ] {
         kernel_srv.set_forced_append_response(Some((status, body)));
         let rep = rec2.reconcile_hour(b).await.unwrap();
@@ -3633,5 +3667,130 @@ async fn test_unknown_400_404_and_307_keep_hour_buffered_while_known_rejections_
         assert_eq!(rec2.pending_len(), 0, "{status} {body} must drop bucket");
     }
 
+    // `403 usage-denied` MUST keep the bucket buffered and report `AuthConfigError`.
+    kernel_srv.set_forced_append_response(Some(("403 Forbidden", r#"{"refused":"usage-denied"}"#)));
+    let rep_403 = rec2
+        .reconcile_hour(UtcHourBucket::new(2026, 11, 23, 17).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(rep_403.deferred, 1);
+    assert_eq!(rep_403.failed_permanent, 0);
+    assert_eq!(rep_403.auth_config_errors, 1);
+    assert_eq!(rec2.pending_len(), 1);
+    assert!(!rec2.auth_config_healthy());
+
     kernel_srv.shutdown().await;
+}
+
+/// Proves Item 3: a malformed `200` response (`KernelInvalidResponse`) on an older hour keeps that
+/// hour buffered AND increments `workspace_metering_invalid_response_total` WITHOUT tripping the
+/// pass circuit breaker, so later hours flush cleanly in the same pass!
+#[tokio::test]
+async fn test_kernel_invalid_200_does_not_stall_later_hours_and_increments_metric() {
+    #[derive(Clone)]
+    struct OneBadBucketKernel {
+        bad_key: String,
+        accepted: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl KernelMeteringClient for OneBadBucketKernel {
+        async fn usage_append(
+            &self,
+            request: &UsageAppendRequest,
+        ) -> Result<UsageAppendOutcome, MeteringError> {
+            if request.key == self.bad_key {
+                return Err(MeteringError::KernelInvalidResponse {
+                    operation: "usage_append",
+                    reason: "simulated malformed 200 proxy payload",
+                });
+            }
+            self.accepted.lock().unwrap().push(request.key.clone());
+            Ok(UsageAppendOutcome::Recorded(
+                workspace_controller::metering::UsageAppendReceipt {
+                    chain: format!("verbrauch/nordwerk/{}", request.task),
+                    chain_seq: 1,
+                    key: request.key.clone(),
+                },
+            ))
+        }
+    }
+
+    let kinds = nordwerk_usage_kinds();
+    let b1 = UtcHourBucket::new(2026, 11, 23, 14).unwrap();
+    let b2 = UtcHourBucket::new(2026, 11, 23, 15).unwrap();
+    let metrics = StaticMetricsSource::default();
+    for h in ["2026-11-23T14Z", "2026-11-23T15Z"] {
+        metrics.set(
+            "kern",
+            h,
+            StreamHostMetrics {
+                pods: vec![PodMetricSample {
+                    pod_name: "vc-kern-0".to_owned(),
+                    task_label: Some("betrieb".to_owned()),
+                    ownership: PodOwnership::LayerOwned,
+                    cpu_millicore_seconds: 1_000,
+                    memory_mib_seconds: 500,
+                }],
+                pvcs: Vec::new(),
+                own_pool_nodes: Vec::new(),
+            },
+        );
+    }
+
+    let cfg = make_config(
+        "nordwerk-eu",
+        "nordwerk",
+        "ws.nordwerk.example.org",
+        "http://127.0.0.1:18443",
+        "http://127.0.0.1:9090/api/v1/query",
+        kinds,
+        24,
+        1024,
+    );
+    let accepted = Arc::new(Mutex::new(Vec::new()));
+    let kernel = OneBadBucketKernel {
+        bad_key: "host-usage.nordwerk.kern.2026-11-23T14Z".to_owned(),
+        accepted: Arc::clone(&accepted),
+    };
+    let probe_state = workspace_controller::probes::ProbeState::new();
+    probe_state.set_ready(true, true);
+    let mut reconciler = MeteringReconciler::new(
+        cfg,
+        FakeDiscovery::new(vec![make_stream_target(
+            "kern",
+            Lifecycle::Active,
+            PoolKind::Shared,
+            true,
+        )]),
+        metrics,
+        kernel,
+        TestClock::at_iso("2026-11-23T16:05:00Z"),
+    )
+    .unwrap()
+    .with_probe_state(probe_state.clone());
+
+    // First hour hits KernelInvalidResponse -> stays buffered, metric increments to 1.
+    let rep1 = reconciler.reconcile_hour(b1).await.unwrap();
+    assert_eq!(rep1.deferred, 1);
+    assert_eq!(rep1.failed_permanent, 0);
+    assert_eq!(reconciler.pending_len(), 1);
+    assert_eq!(reconciler.invalid_response_total(), 1);
+
+    // Enqueue second hour and run a single flush pass: b1 fails with KernelInvalidResponse again,
+    // yet b2 MUST NOT be blocked by a tripped circuit and MUST flush and be accepted in this pass!
+    let rep2 = reconciler.reconcile_hour(b2).await.unwrap();
+    assert_eq!(rep2.deferred, 1, "b1 stays deferred");
+    assert_eq!(
+        rep2.accepted, 1,
+        "b2 must flush without being stalled by b1"
+    );
+    assert_eq!(rep2.failed_permanent, 0);
+    assert_eq!(reconciler.pending_len(), 1, "only b1 remains buffered");
+    assert_eq!(reconciler.invalid_response_total(), 2);
+    assert_eq!(
+        accepted.lock().unwrap().as_slice(),
+        &["host-usage.nordwerk.kern.2026-11-23T15Z"]
+    );
+    let prom = probe_state.render_prometheus_metrics();
+    assert!(prom.contains("workspace_metering_invalid_response_total 2\n"));
 }

@@ -10,7 +10,7 @@
 //! `betrieb/<stream>` (with optional application-Task exclusion hook when enabled), aggregates
 //! strictly integer quantities mapped purely from `installation.core.usageKinds` (`W7`) with zero
 //! prices (`W21`), and replays buffered UTC-hour buckets under deterministic key
-//! `host-usage/<factory>/<stream>/<YYYY-MM-DDTHH>Z` across transient outages (`§10.2`).
+//! `host-usage.<factory>.<stream>.<YYYY-MM-DDTHH>Z` across transient outages (`§10.2`).
 
 pub mod buffer;
 pub mod client;
@@ -124,9 +124,10 @@ pub enum MeteringError {
         operation: &'static str,
         status_code: Option<u16>,
     },
-    /// Persistent HTTP 401 credential/configuration refusal (any `401` code other than transient
-    /// `*-expired` or `*-early` rotation codes). Keeps the completed UTC hour buffered while
-    /// surfacing an operator-visible metric and degrading `/readyz` until credentials recover.
+    /// Persistent HTTP 401/403 credential or authorization configuration refusal (any `401` code
+    /// other than transient `*-expired`/`*-early` rotation codes, or any `403` refusal such as
+    /// `usage-denied` / `stream-denied`). Keeps the completed UTC hour buffered while surfacing
+    /// an operator-visible metric and degrading `/readyz` until credentials/rights recover.
     AuthConfigError {
         operation: &'static str,
         status_code: u16,

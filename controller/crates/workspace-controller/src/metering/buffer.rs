@@ -18,8 +18,9 @@ use crate::metering::StreamMeteringTarget;
 use crate::metering::client::UsageAppendRequest;
 use crate::metering::metrics::StreamHostMetrics;
 
-/// Deterministic prefix for hourly host-usage idempotency keys (`SPEC.md` §§8.3, 9).
-pub const HOST_USAGE_KEY_PREFIX: &str = "host-usage/";
+/// Deterministic prefix for single-segment hourly host-usage idempotency keys (`SPEC.md` §§8.3, 9;
+/// `nexus_v2#138` requires a single path segment without `/`, `{`, `}`, `@`, `%`).
+pub const HOST_USAGE_KEY_PREFIX: &str = "host-usage.";
 
 /// Exact number of seconds in one UTC calendar hour.
 pub const SECONDS_PER_HOUR: i64 = 3_600;
@@ -138,12 +139,12 @@ impl UtcHourBucket {
         )
     }
 
-    /// Computes the deterministic K3 idempotency key
-    /// `host-usage/<factory>/<stream>/<YYYY-MM-DDTHH>Z` (`SPEC.md` §§8.3, 9).
+    /// Computes the deterministic single-segment K3 idempotency key
+    /// `host-usage.<factory>.<stream>.<YYYY-MM-DDTHH>Z` (`SPEC.md` §§8.3, 9; `nexus_v2#138`).
     #[must_use]
     pub fn idempotency_key(self, factory: &str, stream: &StreamName) -> String {
         format!(
-            "{}{factory}/{}/{}",
+            "{}{factory}.{}.{}",
             HOST_USAGE_KEY_PREFIX,
             stream.as_str(),
             self.format_utc_hour()
@@ -275,29 +276,35 @@ impl fmt::Display for UtcHourBucket {
     }
 }
 
-/// Parses and validates a deterministic host-usage idempotency key
-/// (`host-usage/<factory>/<stream>/<YYYY-MM-DDTHH>Z`).
+/// Parses and validates a deterministic single-segment host-usage idempotency key
+/// (`host-usage.<factory>.<stream>.<YYYY-MM-DDTHH>Z`, free of `/`, `{`, `}`, `@`, `%` per
+/// `nexus_v2#138` segment rules).
 pub fn parse_idempotency_key(
     key: &str,
 ) -> Result<(String, StreamName, UtcHourBucket), MeteringError> {
+    if key.contains(['/', '{', '}', '@', '%']) {
+        return Err(MeteringError::InvalidIdempotencyKey {
+            reason: "must be a single kernel segment free of '/', '{', '}', '@', and '%'",
+        });
+    }
     let Some(rest) = key.strip_prefix(HOST_USAGE_KEY_PREFIX) else {
         return Err(MeteringError::InvalidIdempotencyKey {
-            reason: "must start with `host-usage/`",
+            reason: "must start with `host-usage.`",
         });
     };
-    let Some((raw_factory, after_factory)) = rest.split_once('/') else {
+    let Some((raw_factory, after_factory)) = rest.split_once('.') else {
         return Err(MeteringError::InvalidIdempotencyKey {
-            reason: "must have format `host-usage/<factory>/<stream>/<YYYY-MM-DDTHH>Z`",
+            reason: "must have format `host-usage.<factory>.<stream>.<YYYY-MM-DDTHH>Z`",
         });
     };
-    let Some((raw_stream, raw_hour)) = after_factory.split_once('/') else {
+    let Some((raw_stream, raw_hour)) = after_factory.split_once('.') else {
         return Err(MeteringError::InvalidIdempotencyKey {
-            reason: "must have format `host-usage/<factory>/<stream>/<YYYY-MM-DDTHH>Z`",
+            reason: "must have format `host-usage.<factory>.<stream>.<YYYY-MM-DDTHH>Z`",
         });
     };
-    if raw_hour.contains('/') {
+    if raw_hour.contains('.') {
         return Err(MeteringError::InvalidIdempotencyKey {
-            reason: "must not contain extra path segments after `<YYYY-MM-DDTHH>Z`",
+            reason: "must not contain extra segments after `<YYYY-MM-DDTHH>Z`",
         });
     }
     if !is_factory_name(raw_factory) {
@@ -668,7 +675,7 @@ mod tests {
         assert_eq!(b.format_utc_hour(), "2026-11-23T14Z");
         assert_eq!(
             b.idempotency_key("fac-a", &stream),
-            "host-usage/fac-a/kern/2026-11-23T14Z"
+            "host-usage.fac-a.kern.2026-11-23T14Z"
         );
         assert_eq!(UtcHourBucket::parse_utc_hour("2026-11-23T14Z").unwrap(), b);
 
@@ -789,21 +796,23 @@ mod tests {
     }
 
     #[test]
-    fn parse_idempotency_key_rejects_random_uuids_and_extra_segments() {
+    fn parse_idempotency_key_rejects_random_uuids_slashes_and_extra_segments() {
         let (factory, stream, bucket) =
-            parse_idempotency_key("host-usage/fac-a/kern/2026-11-23T14Z").unwrap();
+            parse_idempotency_key("host-usage.fac-a.kern.2026-11-23T14Z").unwrap();
         assert_eq!(factory, "fac-a");
         assert_eq!(stream.as_str(), "kern");
         assert_eq!(bucket.format_utc_hour(), "2026-11-23T14Z");
 
-        assert!(parse_idempotency_key("host-usage/kern/2026-11-23T14Z").is_err());
+        // Legacy slash-separated keys are rejected because nexus_v2 requires a single segment.
+        assert!(parse_idempotency_key("host-usage/fac-a/kern/2026-11-23T14Z").is_err());
+        assert!(parse_idempotency_key("host-usage.kern.2026-11-23T14Z").is_err());
         assert!(
-            parse_idempotency_key("host-usage/fac-a/kern/550e8400-e29b-41d4-a716-446655440000")
+            parse_idempotency_key("host-usage.fac-a.kern.550e8400-e29b-41d4-a716-446655440000")
                 .is_err()
         );
-        assert!(parse_idempotency_key("host-usage/fac-a/kern/2026-11-23T14Z/extra").is_err());
-        assert!(parse_idempotency_key("other/fac-a/kern/2026-11-23T14Z").is_err());
-        assert!(parse_idempotency_key("host-usage/INVALID/kern/2026-11-23T14Z").is_err());
-        assert!(parse_idempotency_key("host-usage/fac-a/INVALID/2026-11-23T14Z").is_err());
+        assert!(parse_idempotency_key("host-usage.fac-a.kern.2026-11-23T14Z.extra").is_err());
+        assert!(parse_idempotency_key("other.fac-a.kern.2026-11-23T14Z").is_err());
+        assert!(parse_idempotency_key("host-usage.INVALID.kern.2026-11-23T14Z").is_err());
+        assert!(parse_idempotency_key("host-usage.fac-a.INVALID.2026-11-23T14Z").is_err());
     }
 }

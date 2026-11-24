@@ -1581,7 +1581,7 @@ fn ws8c_serialized_metering_payloads_never_contain_price_or_currency_keys_w21() 
     let to_ms = u64::try_from(bucket.end_unix_secs()).unwrap() * 1_000;
     for forbidden_field in ["price", "cost", "currency", "rate", "usd"] {
         let smuggled_req = format!(
-            r#"{{"factory":"f","stream":"alpha","task":"betrieb/alpha","key":"host-usage/f/alpha/2026-11-24T14Z","from":{from_ms},"to":{to_ms},"used":{{"cpu":10}},"{forbidden_field}":1}}"#
+            r#"{{"factory":"f","stream":"alpha","task":"betrieb/alpha","key":"host-usage.f.alpha.2026-11-24T14Z","from":{from_ms},"to":{to_ms},"used":{{"cpu":10}},"{forbidden_field}":1}}"#
         );
         assert!(serde_json::from_str::<UsageAppendRequest>(&smuggled_req).is_err());
 
