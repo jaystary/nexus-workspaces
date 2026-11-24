@@ -282,6 +282,7 @@ class InstallationControllerChartTests(unittest.TestCase):
         )
         self.assertEqual(envs["WORKSPACE_CONTROLLER_ENTRY_DOMAIN"]["value"], inst["entry"]["domain"])
         self.assertEqual(envs["WORKSPACE_CONTROLLER_IDENTITY_CLIENT_ID"]["value"], inst["controller"]["identityClientId"])
+        self.assertEqual(envs["WORKSPACE_CONTROLLER_IDENTITY_RESYNC_SECS"]["value"], "3600")
         self.assertEqual(envs["WORKSPACE_CONTROLLER_GIT_API_URL"]["value"], inst["git"]["apiUrl"])
         self.assertEqual(envs["WORKSPACE_CONTROLLER_GIT_DECLARATION_REPO"]["value"], inst["git"]["declarationRepo"])
         self.assertEqual(envs["WORKSPACE_CONTROLLER_GIT_STATUS_CONTEXT"]["value"], inst["git"]["statusContext"])
@@ -678,6 +679,15 @@ class InstallationControllerChartTests(unittest.TestCase):
         self.assertEqual(by_kind(docs, "PodDisruptionBudget"), [])
         dep = one_by_kind(docs, "Deployment")
         self.assertEqual(dep["spec"]["replicas"], 1)
+        resync = render_chart(
+            self.standalone_path,
+            release_name="resync",
+            extra_args=["--set", "controller.identityResyncSeconds=120"],
+        )
+        resync_envs = {
+            e["name"]: e for e in one_by_kind(resync, "Deployment")["spec"]["template"]["spec"]["containers"][0]["env"]
+        }
+        self.assertEqual(resync_envs["WORKSPACE_CONTROLLER_IDENTITY_RESYNC_SECS"]["value"], "120")
         self.assertEqual(
             dep["spec"]["template"]["spec"]["containers"][0]["image"],
             f"registry.custom.example.org/ops/workspace-controller:1.2.3@{custom_digest}",
@@ -716,6 +726,10 @@ class InstallationControllerChartTests(unittest.TestCase):
             ("sa-token-ttl-3600", ["controller.saTokenExpirationSeconds=3600"]),
             ("sa-token-ttl-fractional", ["controller.saTokenExpirationSeconds=600.5"]),
             ("sa-token-ttl-bool", ["controller.saTokenExpirationSeconds=true"]),
+            ("identity-resync-zero", ["controller.identityResyncSeconds=0"]),
+            ("identity-resync-above-a-day", ["controller.identityResyncSeconds=86401"]),
+            ("identity-resync-fractional", ["controller.identityResyncSeconds=60.5"]),
+            ("identity-resync-string", ["controller.identityResyncSeconds=hourly"]),
             ("disallowed-spire-csi-driver", ["controller.spire.csiDriver=ebs.csi.aws.com"]),
             ("invalid-spire-mode", ["controller.spire.mode=raw-socket"]),
             ("csi-files-with-socket-only-driver", ["controller.spire.mode=csi-files", "controller.spire.csiDriver=csi.spiffe.io"]),

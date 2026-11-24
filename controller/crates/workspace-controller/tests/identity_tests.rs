@@ -54,7 +54,8 @@ use workspace_controller::identity::{
     IdentityReconcilerConfig, IdentityTrigger, KeycloakAdapterConfig, KeycloakIdentityAdapter,
     PublicJwks, RFC7523_JWT_BEARER_ASSERTION_TYPE, ReconcileAction, StreamClientIdTemplate,
     StreamIdentitySource, StreamIdentityTarget, StreamSaIssuer, UpsertOutcome,
-    VirtualClusterTlsPolicy, VirtualJwksFetcher, fetch_jwks_from_kubeconfig_yaml,
+    VirtualClusterTlsPolicy, VirtualJwksFetcher, fetch_jwks_from_kubeconfig_yaml, seed_access,
+    send_access_changes,
 };
 use workspace_controller::leader::{LeaseStore, LeaseStoreError};
 use workspace_controller::logging::build_json_subscriber;
@@ -1632,17 +1633,44 @@ impl VirtualJwksFetcher for MapJwksFetcher {
 #[derive(Clone, Default)]
 struct StaticStreamSource {
     streams: Arc<Mutex<Vec<StreamIdentityTarget>>>,
+    /// Streams whose next access observation fails once.
+    failing_once: Arc<Mutex<BTreeSet<String>>>,
 }
 
 impl StaticStreamSource {
     fn set(&self, targets: Vec<StreamIdentityTarget>) {
         *self.streams.lock().unwrap() = targets;
     }
+
+    fn fail_access_once(&self, stream: &str) {
+        self.failing_once.lock().unwrap().insert(stream.to_owned());
+    }
 }
 
 impl StreamIdentitySource for StaticStreamSource {
     async fn list_streams(&self) -> Result<Vec<StreamIdentityTarget>, IdentityError> {
         Ok(self.streams.lock().unwrap().clone())
+    }
+
+    async fn observe_access(
+        &self,
+        targets: &[StreamIdentityTarget],
+    ) -> BTreeMap<StreamName, Result<Option<String>, IdentityError>> {
+        let mut failing = self.failing_once.lock().unwrap();
+        targets
+            .iter()
+            .map(|t| {
+                let observed = if failing.remove(t.stream.as_str()) {
+                    Err(IdentityError::VirtualAccessSecretUnavailable {
+                        stream: t.stream.as_str().to_owned(),
+                        status_code: Some(503),
+                    })
+                } else {
+                    Ok(t.access_revision.clone())
+                };
+                (t.stream.clone(), observed)
+            })
+            .collect()
     }
 }
 
@@ -3173,6 +3201,157 @@ async fn leader_gated_serve_starts_rotates_stops_on_leader_loss_and_shuts_down_c
     );
 
     let _ = fs::remove_dir_all(sa_path.parent().unwrap());
+}
+
+#[tokio::test]
+async fn access_secret_or_lifecycle_change_triggers_a_re_read_of_that_stream_only() {
+    let zeta = StreamName::parse("zeta").unwrap();
+    let eta = StreamName::parse("eta").unwrap();
+    let theta = StreamName::parse("theta").unwrap();
+    let active = |stream: &StreamName, rev: &str| {
+        StreamIdentityTarget::new(stream.clone(), Lifecycle::Active).with_access_revision(rev)
+    };
+    let source = StaticStreamSource::default();
+    source.set(vec![active(&zeta, "rv-1"), active(&eta, "rv-7")]);
+    // The seed covers the Streams the initial full pass reconciles: nothing is sent for them.
+    let seen = seed_access(&source).await;
+    let (trigger_tx, mut trigger_rx) = mpsc::channel(8);
+    let (cancel_tx, mut cancel_rx) = watch::channel(false);
+    let poller = tokio::spawn({
+        let source = source.clone();
+        async move {
+            send_access_changes(
+                &source,
+                &trigger_tx,
+                Duration::from_millis(20),
+                seen,
+                &mut cancel_rx,
+            )
+            .await;
+        }
+    });
+    assert_no_trigger(
+        &mut trigger_rx,
+        "an unchanged Stream must not be re-read before its resync",
+    )
+    .await;
+
+    // A failed read is no change: zeta keeps what was seen and nothing is sent.
+    source.fail_access_once("zeta");
+    assert_no_trigger(
+        &mut trigger_rx,
+        "a failed read must not look like an absent Secret",
+    )
+    .await;
+
+    // A new `vc-zeta-access` revision re-reads zeta alone, also when the first read after the
+    // change fails.
+    source.fail_access_once("zeta");
+    source.set(vec![active(&zeta, "rv-2"), active(&eta, "rv-7")]);
+    assert_eq!(
+        next_trigger(&mut trigger_rx).await,
+        Some(IdentityTrigger::Stream(active(&zeta, "rv-2")))
+    );
+
+    // A lifecycle change (here detach) is sent at once as well.
+    let detached = StreamIdentityTarget::new(eta.clone(), Lifecycle::Detached);
+    source.set(vec![active(&zeta, "rv-2"), detached.clone()]);
+    assert_eq!(
+        next_trigger(&mut trigger_rx).await,
+        Some(IdentityTrigger::Stream(detached))
+    );
+
+    // A new Stream is sent, a Stream no longer listed is one removal.
+    source.set(vec![active(&theta, "rv-1"), active(&zeta, "rv-2")]);
+    assert_eq!(
+        next_trigger(&mut trigger_rx).await,
+        Some(IdentityTrigger::Stream(active(&theta, "rv-1")))
+    );
+    assert_eq!(
+        next_trigger(&mut trigger_rx).await,
+        Some(IdentityTrigger::Gone(eta.clone()))
+    );
+    assert_no_trigger(&mut trigger_rx, "a removal is sent once").await;
+
+    cancel_tx.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), poller)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_gone_stream_drops_its_pending_retries() {
+    let ctrl_key = TestRsaKeypair::from_prime_offsets("host-ctrl-gone", KEY_PAIR_CONTROLLER);
+    let host_issuer = "https://kubernetes.default.svc.cluster.local";
+    let server = MockKeycloakServer::start(
+        "gone-realm",
+        "workspace-controller-gone",
+        &ctrl_key,
+        host_issuer,
+        false,
+    )
+    .await;
+    let ctrl_jwt =
+        make_controller_sa_jwt(&ctrl_key, host_issuer, &server.realm_issuer(), "gone-01");
+    let sa_path = write_temp_sa_token("ws6-gone", &ctrl_jwt);
+    let adapter = KeycloakIdentityAdapter::new(
+        server.adapter_config(sa_path.clone(), StreamClientIdTemplate::default()),
+    )
+    .unwrap();
+    let fetcher = MapJwksFetcher::default();
+    // Unavailable on every attempt, so it is retried until it is gone.
+    fetcher.set_transient_failures("leaving", usize::MAX);
+    let leaving = StreamName::parse("leaving").unwrap();
+    let source = StaticStreamSource::default();
+    source.set(vec![StreamIdentityTarget::new(
+        leaving.clone(),
+        Lifecycle::Active,
+    )]);
+    let rec_cfg = IdentityReconcilerConfig::new("streams.gone-inst.example.org")
+        .unwrap()
+        .with_retry_backoff(Duration::from_millis(25), Duration::from_millis(50))
+        .unwrap();
+    let reconciler = Arc::new(IdentityReconciler::new(rec_cfg, fetcher.clone(), adapter));
+    let (tx, mut rx) = mpsc::channel(4);
+    let (cancel_tx, mut cancel_rx) = watch::channel(false);
+    let loop_task = tokio::spawn({
+        let source = source.clone();
+        let reconciler = Arc::clone(&reconciler);
+        async move { reconciler.run_loop(&source, &mut rx, &mut cancel_rx).await }
+    });
+    assert!(
+        wait_until(Duration::from_secs(3), || fetcher
+            .stream_fetch_count("leaving")
+            >= 3)
+        .await,
+        "an unavailable Stream is retried"
+    );
+    source.set(Vec::new());
+    tx.send(IdentityTrigger::Gone(leaving)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let after_gone = fetcher.stream_fetch_count("leaving");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        fetcher.stream_fetch_count("leaving"),
+        after_gone,
+        "a gone Stream must not be retried"
+    );
+    let _ = cancel_tx.send(true);
+    loop_task.await.unwrap();
+    let _ = fs::remove_dir_all(sa_path.parent().unwrap());
+}
+
+async fn assert_no_trigger(rx: &mut mpsc::Receiver<IdentityTrigger>, why: &str) {
+    let got = tokio::time::timeout(Duration::from_millis(150), rx.recv()).await;
+    assert!(got.is_err(), "{why}: {got:?}");
+}
+
+async fn next_trigger(rx: &mut mpsc::Receiver<IdentityTrigger>) -> Option<IdentityTrigger> {
+    tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .ok()
+        .flatten()
 }
 
 async fn wait_until<F: Fn() -> bool>(timeout: Duration, pred: F) -> bool {

@@ -136,6 +136,8 @@ controller:
   oidcTokenEndpoint: ""
   # Projected ServiceAccount token lifetime in seconds for RFC 7523 client assertions (600..=900s; SPEC.md §5.6).
   saTokenExpirationSeconds: 600
+  # Full identity resync: how often every Stream's key set is re-read without a change (1..=86400s; SPEC.md §7.1).
+  identityResyncSeconds: 3600
   terminationGracePeriodSeconds: 30
   resources:
     requests:

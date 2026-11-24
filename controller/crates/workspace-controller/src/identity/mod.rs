@@ -31,11 +31,12 @@ pub use keycloak::{
     RFC7523_JWT_BEARER_ASSERTION_TYPE,
 };
 pub use reconciler::{
-    DEFAULT_IDENTITY_TRIGGER_BUFFER, DEFAULT_INITIAL_RETRY_BACKOFF, DEFAULT_JWKS_RESYNC_INTERVAL,
-    DEFAULT_MAX_RETRY_BACKOFF, IdentityLeaderWorker, IdentityReconciler, IdentityReconcilerConfig,
-    IdentityRuntimeConfig, IdentityTrigger, InClusterIdentityWorker, KubeStreamNamespaceSource,
-    MAX_IDENTITY_RESYNC_SECS, ReconcileAction, ReconcileOutcome, ReconcilePassSummary,
-    StreamIdentitySource, StreamIdentityTarget, build_in_cluster_identity_worker,
+    AccessSeen, DEFAULT_IDENTITY_TRIGGER_BUFFER, DEFAULT_INITIAL_RETRY_BACKOFF,
+    DEFAULT_JWKS_RESYNC_INTERVAL, DEFAULT_MAX_RETRY_BACKOFF, IdentityLeaderWorker,
+    IdentityReconciler, IdentityReconcilerConfig, IdentityRuntimeConfig, IdentityTrigger,
+    InClusterIdentityWorker, KubeStreamNamespaceSource, MAX_IDENTITY_RESYNC_SECS, ReconcileAction,
+    ReconcileOutcome, ReconcilePassSummary, StreamIdentitySource, StreamIdentityTarget,
+    build_in_cluster_identity_worker, seed_access, send_access_changes,
     spawn_kube_identity_reconciler,
 };
 
@@ -155,7 +156,7 @@ pub enum IdentityError {
     },
     /// Target client in the identity service is owned by another Stream or operator.
     OwnershipConflict { stream: String },
-    /// Host Stream namespace inventory could not be listed.
+    /// Host Stream inventory (the Stream namespaces or the control-plane pods) could not be listed.
     StreamInventoryFailed { status_code: Option<u16> },
     /// Deterministic serialization error.
     SerializationFailed { context: &'static str },
@@ -299,10 +300,10 @@ impl fmt::Display for IdentityError {
                 status_code: Some(code),
             } => write!(
                 f,
-                "listing Stream namespaces for identity reconciliation failed (HTTP {code})"
+                "listing Stream namespaces or control-plane pods for identity reconciliation failed (HTTP {code})"
             ),
             Self::StreamInventoryFailed { status_code: None } => {
-                f.write_str("listing Stream namespaces for identity reconciliation failed")
+                f.write_str("listing Stream namespaces or control-plane pods for identity reconciliation failed")
             }
             Self::SerializationFailed { context } => {
                 write!(f, "JSON serialization failed during {context}")
