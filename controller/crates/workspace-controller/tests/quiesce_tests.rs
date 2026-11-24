@@ -4,8 +4,8 @@
 //! (`stream-open`) and `K5` merge/lifecycle quiesce & resume reconciler (`stream-quiesce`,
 //! `stream-resume`) (`SPEC.md` §§4.6, 8.1–8.3, 10.4, 12 `W34`, 14 Part 8).
 //!
-//! Spins up a real local loopback stateful HTTP mock `kernel-node` implementing the decided
-//! `nexus_v2#139` (`N51c`) wire (`POST /v1/stream-quiesce`, `POST /v1/stream-resume`,
+//! Spins up a real local TLS 1.3 SPIFFE X.509-SVID mTLS stateful mock `kernel-node` implementing
+//! the merged `nexus_v2#139` (`N51c`) wire (`POST /v1/stream-quiesce`, `POST /v1/stream-resume`,
 //! `POST /v1/stream-open`, plus mock `POST /v1/begin` enforcing quiesce refusal) via the shared
 //! [`workspace_controller::kernel_transport::HttpKernelTransport`].
 
@@ -15,6 +15,8 @@
     reason = "integration test crate helpers and assertions"
 )]
 
+mod common;
+
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Write};
 use std::net::SocketAddr;
@@ -22,13 +24,20 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
+use common::{EphemeralSpiffePki, TempDirGuard, read_tls_http1_request, write_tls_http1_response};
+use rustls::ServerConfig;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing_subscriber::fmt::MakeWriter;
-use workspace_controller::kernel_transport::{BearerTokenSource, KernelTransportConfig};
+use workspace_controller::gate::{
+    AsyncTlsServerStream, ReloadingSpiffeClientConfig, SpiffeMtlsConfig,
+    verify_exact_spiffe_uri_san,
+};
+use workspace_controller::kernel_transport::{
+    HttpKernelTransport, KernelTransport, KernelTransportConfig, KernelWireRequest,
+};
 use workspace_controller::logging::build_json_subscriber;
 use workspace_controller::quiesce::{
     FINDING_DELETE_NOT_DETACHED, FINDING_FACTORY_CHANGE_FORBIDDEN,
@@ -47,9 +56,11 @@ use workspace_model::declarations::{
     validate_stream_value,
 };
 use workspace_model::domain::{AccessMode, DnsLabel, Lifecycle, PoolKind, RuntimeKind, StreamName};
-use workspace_model::error::Redacted;
 use workspace_model::strict_yaml::parse_strict_yaml_with_spans;
 use workspace_model::validate::{DeclarationSet, LoadedDoc, StreamEntry};
+
+const MOCK_KERNEL_SPIFFE_ID: &str = "spiffe://trust.quiesce.invalid/core/kernel";
+const MOCK_CONTROLLER_SPIFFE_ID: &str = "spiffe://trust.quiesce.invalid/core/workspace-controller";
 
 // ===========================================================================
 // Loopback Stateful Mock `kernel-node` (`N51c` + `Begin`)
@@ -100,6 +111,8 @@ struct MockKernelInner {
 struct MockKernelServer {
     addr: SocketAddr,
     state: Arc<Mutex<MockKernelInner>>,
+    spiffe_config: SpiffeMtlsConfig,
+    _pki_dir: Arc<TempDirGuard>,
     shutdown_tx: watch::Sender<bool>,
     task: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
@@ -114,6 +127,19 @@ struct BeginResponse {
 
 impl MockKernelServer {
     async fn start() -> Self {
+        let pki = EphemeralSpiffePki::generate(
+            "quiesce-test-ca",
+            MOCK_KERNEL_SPIFFE_ID,
+            MOCK_CONTROLLER_SPIFFE_ID,
+        );
+        let pki_dir = Arc::new(TempDirGuard::new("ws-quiesce-mtls"));
+        let spiffe_config = pki.client_spiffe_config(
+            pki_dir.path(),
+            MOCK_CONTROLLER_SPIFFE_ID,
+            MOCK_KERNEL_SPIFFE_ID,
+        );
+        let server_cfg = pki.build_tls13_mtls_server_config();
+
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let state = Arc::new(Mutex::new(MockKernelInner::default()));
@@ -134,8 +160,9 @@ impl MockKernelServer {
                             continue;
                         };
                         let st = Arc::clone(&state_loop);
+                        let scfg = Arc::clone(&server_cfg);
                         tokio::spawn(async move {
-                            handle_mock_kernel_connection(socket, st).await;
+                            handle_mock_kernel_connection(socket, scfg, st).await;
                         });
                     }
                 }
@@ -145,22 +172,27 @@ impl MockKernelServer {
         Self {
             addr,
             state,
+            spiffe_config,
+            _pki_dir: pki_dir,
             shutdown_tx,
             task: Arc::new(Mutex::new(Some(handle))),
         }
     }
 
     fn base_url(&self) -> String {
-        format!("http://{}", self.addr)
+        format!("https://{}", self.addr)
+    }
+
+    fn spiffe_config(&self) -> SpiffeMtlsConfig {
+        self.spiffe_config.clone()
+    }
+
+    fn transport_config(&self, timeout: Duration) -> KernelTransportConfig {
+        KernelTransportConfig::spiffe_mtls(self.base_url(), self.spiffe_config(), timeout).unwrap()
     }
 
     fn client(&self, timeout: Duration) -> HttpKernelQuiesceClient {
-        HttpKernelQuiesceClient::new_bearer_http(
-            self.base_url(),
-            BearerTokenSource::Static(Redacted::new("test-quiesce-bearer-jwt".to_owned())),
-            timeout,
-        )
-        .unwrap()
+        HttpKernelQuiesceClient::from_transport_config(&self.transport_config(timeout)).unwrap()
     }
 
     fn set_fault(&self, fault: FaultMode) {
@@ -216,40 +248,23 @@ impl MockKernelServer {
         self.state.lock().unwrap().unexpected_routes.clone()
     }
 
-    /// Issues `POST /v1/begin` over real loopback HTTP to verify the kernel refuses new runs once
-    /// quiesced and admits them again once resumed.
+    /// Issues `POST /v1/begin` over real TLS 1.3 SPIFFE mTLS to verify the kernel refuses new runs
+    /// once quiesced and admits them again once resumed.
     async fn call_begin(&self, factory: &str, stream: &str) -> (u16, BeginResponse) {
         let req_body = serde_json::to_vec(&StreamIdentityRequest {
             factory: factory.to_owned(),
             stream: stream.to_owned(),
         })
         .unwrap();
-        let req = format!(
-            "POST /v1/begin HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            self.addr,
-            req_body.len()
-        );
-        let mut tcp = TcpStream::connect(self.addr).await.unwrap();
-        tcp.write_all(req.as_bytes()).await.unwrap();
-        tcp.write_all(&req_body).await.unwrap();
-        tcp.flush().await.unwrap();
-
-        let mut resp = Vec::new();
-        tcp.read_to_end(&mut resp).await.unwrap();
-        let header_end = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
-        let status_line = core::str::from_utf8(&resp[..header_end])
-            .unwrap()
-            .lines()
-            .next()
+        let transport =
+            HttpKernelTransport::from_config(&self.transport_config(Duration::from_secs(2)))
+                .unwrap();
+        let resp = transport
+            .post_v1(KernelWireRequest::new("begin", req_body).unwrap())
+            .await
             .unwrap();
-        let status_code: u16 = status_line
-            .split_whitespace()
-            .nth(1)
-            .unwrap()
-            .parse()
-            .unwrap();
-        let parsed: BeginResponse = serde_json::from_slice(&resp[header_end + 4..]).unwrap();
-        (status_code, parsed)
+        let parsed: BeginResponse = serde_json::from_slice(&resp.body).unwrap();
+        (resp.status, parsed)
     }
 
     async fn shutdown(&self) {
@@ -261,49 +276,38 @@ impl MockKernelServer {
     }
 }
 
-async fn handle_mock_kernel_connection(mut socket: TcpStream, state: Arc<Mutex<MockKernelInner>>) {
-    let mut raw = Vec::new();
-    let mut buf = [0_u8; 4096];
-    let header_end = loop {
-        let Ok(n) = socket.read(&mut buf).await else {
-            return;
-        };
-        if n == 0 {
-            return;
-        }
-        raw.extend_from_slice(&buf[..n]);
-        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos;
-        }
+async fn handle_mock_kernel_connection(
+    socket: TcpStream,
+    server_cfg: Arc<ServerConfig>,
+    state: Arc<Mutex<MockKernelInner>>,
+) {
+    let Ok(mut tls) = AsyncTlsServerStream::accept(socket, server_cfg).await else {
+        return;
     };
-
-    let head_str = core::str::from_utf8(&raw[..header_end]).unwrap_or("");
-    let mut lines = head_str.split("\r\n");
-    let request_line = lines.next().unwrap_or("");
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let path = parts.next().unwrap_or("");
-
-    let mut content_len: usize = 0;
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':')
-            && k.trim().eq_ignore_ascii_case("content-length")
-        {
-            content_len = v.trim().parse().unwrap_or(0);
-        }
+    let spiffe_ok = tls
+        .peer_certificates()
+        .and_then(|certs| certs.first())
+        .is_some_and(|leaf| {
+            verify_exact_spiffe_uri_san(leaf.as_ref(), MOCK_CONTROLLER_SPIFFE_ID).is_ok()
+        });
+    if !spiffe_ok {
+        write_tls_http1_response(
+            &mut tls,
+            "403 Forbidden",
+            b"{\"refused\":\"mtls-subject-invalid\"}",
+            false,
+        )
+        .await;
+        return;
     }
 
-    let mut body = raw[header_end + 4..].to_vec();
-    while body.len() < content_len {
-        let Ok(n) = socket.read(&mut buf).await else {
-            return;
-        };
-        if n == 0 {
-            break;
-        }
-        body.extend_from_slice(&buf[..n]);
-    }
-    body.truncate(content_len);
+    let Ok((method, path, headers, body)) = read_tls_http1_request(&mut tls).await else {
+        return;
+    };
+    assert!(
+        !headers.contains_key("authorization"),
+        "SPIFFE mTLS transport must never send an Authorization header"
+    );
 
     // Determine active fault mode before updating counts/state for K4/K5 calls.
     let active_fault = if path != "/v1/begin" {
@@ -340,15 +344,15 @@ async fn handle_mock_kernel_connection(mut socket: TcpStream, state: Arc<Mutex<M
         // Count the attempted call even when returning 503.
         {
             let mut g = state.lock().unwrap();
-            match path {
+            match path.as_str() {
                 ROUTE_STREAM_OPEN => g.calls_stream_open += 1,
                 ROUTE_STREAM_QUIESCE => g.calls_stream_quiesce += 1,
                 ROUTE_STREAM_RESUME => g.calls_stream_resume += 1,
                 _ => g.unexpected_routes.push(format!("{method} {path}")),
             }
         }
-        write_http_response(
-            &mut socket,
+        write_tls_http1_response(
+            &mut tls,
             "503 Service Unavailable",
             b"{\"error\":\"kernel-unavailable\"}",
             false,
@@ -360,27 +364,21 @@ async fn handle_mock_kernel_connection(mut socket: TcpStream, state: Arc<Mutex<M
     if let Some(FaultMode::MalformedJson) = active_fault {
         {
             let mut g = state.lock().unwrap();
-            match path {
+            match path.as_str() {
                 ROUTE_STREAM_OPEN => g.calls_stream_open += 1,
                 ROUTE_STREAM_QUIESCE => g.calls_stream_quiesce += 1,
                 ROUTE_STREAM_RESUME => g.calls_stream_resume += 1,
                 _ => g.unexpected_routes.push(format!("{method} {path}")),
             }
         }
-        write_http_response(
-            &mut socket,
-            "200 OK",
-            b"{\"quiesced\":true,\"runs\":",
-            false,
-        )
-        .await;
+        write_tls_http1_response(&mut tls, "200 OK", b"{\"quiesced\":true,\"runs\":", false).await;
         return;
     }
 
     if let Some(FaultMode::Forbidden(refused)) = active_fault {
         {
             let mut g = state.lock().unwrap();
-            match path {
+            match path.as_str() {
                 ROUTE_STREAM_OPEN => g.calls_stream_open += 1,
                 ROUTE_STREAM_QUIESCE => g.calls_stream_quiesce += 1,
                 ROUTE_STREAM_RESUME => g.calls_stream_resume += 1,
@@ -388,7 +386,7 @@ async fn handle_mock_kernel_connection(mut socket: TcpStream, state: Arc<Mutex<M
             }
         }
         let payload = format!("{{\"refused\":\"{refused}\"}}");
-        write_http_response(&mut socket, "403 Forbidden", payload.as_bytes(), false).await;
+        write_tls_http1_response(&mut tls, "403 Forbidden", payload.as_bytes(), false).await;
         return;
     }
 
@@ -400,8 +398,8 @@ async fn handle_mock_kernel_connection(mut socket: TcpStream, state: Arc<Mutex<M
             .unwrap()
             .unexpected_routes
             .push(format!("{method} {path}"));
-        write_http_response(
-            &mut socket,
+        write_tls_http1_response(
+            &mut tls,
             "405 Method Not Allowed",
             b"{\"code\":\"method-not-allowed\",\"class\":\"invalid\"}",
             false,
@@ -410,11 +408,11 @@ async fn handle_mock_kernel_connection(mut socket: TcpStream, state: Arc<Mutex<M
         return;
     }
 
-    let (status_line, resp_body) = match path {
+    let (status_line, resp_body) = match path.as_str() {
         ROUTE_STREAM_OPEN => {
             let Ok(req) = serde_json::from_slice::<StreamIdentityRequest>(&body) else {
-                write_http_response(
-                    &mut socket,
+                write_tls_http1_response(
+                    &mut tls,
                     "400 Bad Request",
                     b"{\"code\":\"node-request-invalid\",\"class\":\"invalid\"}",
                     false,
@@ -456,8 +454,8 @@ async fn handle_mock_kernel_connection(mut socket: TcpStream, state: Arc<Mutex<M
         }
         ROUTE_STREAM_QUIESCE => {
             let Ok(req) = serde_json::from_slice::<StreamQuiesceRequest>(&body) else {
-                write_http_response(
-                    &mut socket,
+                write_tls_http1_response(
+                    &mut tls,
                     "400 Bad Request",
                     b"{\"code\":\"node-request-invalid\",\"class\":\"invalid\"}",
                     false,
@@ -466,8 +464,8 @@ async fn handle_mock_kernel_connection(mut socket: TcpStream, state: Arc<Mutex<M
                 return;
             };
             if req.task != format!("betrieb/{}", req.stream) {
-                write_http_response(
-                    &mut socket,
+                write_tls_http1_response(
+                    &mut tls,
                     "400 Bad Request",
                     b"{\"code\":\"node-request-invalid\",\"class\":\"invalid\"}",
                     false,
@@ -495,8 +493,8 @@ async fn handle_mock_kernel_connection(mut socket: TcpStream, state: Arc<Mutex<M
         }
         ROUTE_STREAM_RESUME => {
             let Ok(req) = serde_json::from_slice::<StreamQuiesceRequest>(&body) else {
-                write_http_response(
-                    &mut socket,
+                write_tls_http1_response(
+                    &mut tls,
                     "400 Bad Request",
                     b"{\"code\":\"node-request-invalid\",\"class\":\"invalid\"}",
                     false,
@@ -505,8 +503,8 @@ async fn handle_mock_kernel_connection(mut socket: TcpStream, state: Arc<Mutex<M
                 return;
             };
             if req.task != format!("betrieb/{}", req.stream) {
-                write_http_response(
-                    &mut socket,
+                write_tls_http1_response(
+                    &mut tls,
                     "400 Bad Request",
                     b"{\"code\":\"node-request-invalid\",\"class\":\"invalid\"}",
                     false,
@@ -534,8 +532,8 @@ async fn handle_mock_kernel_connection(mut socket: TcpStream, state: Arc<Mutex<M
         }
         "/v1/begin" => {
             let Ok(req) = serde_json::from_slice::<StreamIdentityRequest>(&body) else {
-                write_http_response(
-                    &mut socket,
+                write_tls_http1_response(
+                    &mut tls,
                     "400 Bad Request",
                     b"{\"code\":\"node-request-invalid\",\"class\":\"invalid\"}",
                     false,
@@ -577,41 +575,7 @@ async fn handle_mock_kernel_connection(mut socket: TcpStream, state: Arc<Mutex<M
         }
     };
 
-    write_http_response(&mut socket, status_line, &resp_body, chunked).await;
-}
-
-async fn write_http_response(
-    socket: &mut TcpStream,
-    status_line: &str,
-    body: &[u8],
-    chunked: bool,
-) {
-    if chunked {
-        let header = format!(
-            "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
-        );
-        let _ = socket.write_all(header.as_bytes()).await;
-        // Emit body in two small chunks to exercise multi-chunk decoding.
-        let mid = body.len() / 2;
-        for chunk in [&body[..mid], &body[mid..]] {
-            if !chunk.is_empty() {
-                let prefix = format!("{:x}\r\n", chunk.len());
-                let _ = socket.write_all(prefix.as_bytes()).await;
-                let _ = socket.write_all(chunk).await;
-                let _ = socket.write_all(b"\r\n").await;
-            }
-        }
-        let _ = socket.write_all(b"0\r\n\r\n").await;
-    } else {
-        let header = format!(
-            "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
-        );
-        let _ = socket.write_all(header.as_bytes()).await;
-        let _ = socket.write_all(body).await;
-    }
-    let _ = socket.flush().await;
-    let _ = socket.shutdown().await;
+    write_tls_http1_response(&mut tls, status_line, &resp_body, chunked).await;
 }
 
 // ===========================================================================
@@ -679,15 +643,9 @@ fn make_quiesce_config(
     installation: &str,
     factory: &str,
     label_prefix: &str,
-    kernel_url: &str,
+    kernel: &MockKernelServer,
 ) -> QuiesceConfig {
-    let transport = KernelTransportConfig::bearer_http(
-        kernel_url,
-        BearerTokenSource::Static(Redacted::new("test-quiesce-bearer-jwt".to_owned())),
-        None,
-        Duration::from_secs(2),
-    )
-    .unwrap();
+    let transport = kernel.transport_config(Duration::from_secs(2));
     QuiesceConfig::new(
         DnsLabel::parse(installation, "installationName").unwrap(),
         DnsLabel::parse(factory, "factory").unwrap(),
@@ -790,12 +748,7 @@ impl<'a> MakeWriter<'a> for ThreadRoutedLogSink {
 async fn draining_quiesces_refuses_begin_and_active_resumes_from_all_states() {
     let kernel = MockKernelServer::start().await;
     let source = FakeStreamSource::default();
-    let cfg = make_quiesce_config(
-        "alder-inst",
-        "alder-fac",
-        "ws.alder.example",
-        &kernel.base_url(),
-    );
+    let cfg = make_quiesce_config("alder-inst", "alder-fac", "ws.alder.example", &kernel);
     let reconciler =
         QuiesceReconciler::new(cfg, source.clone(), kernel.client(Duration::from_secs(2)));
 
@@ -1001,9 +954,12 @@ async fn pr_gate_refuses_every_blocking_condition_and_passes_once_drained_and_qu
     let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let closed_addr = closed_listener.local_addr().unwrap();
     drop(closed_listener);
-    let dead_client = HttpKernelQuiesceClient::new_bearer_http(
-        format!("http://{closed_addr}"),
-        BearerTokenSource::Static(Redacted::new("test-quiesce-bearer-jwt".to_owned())),
+    let dead_mtls = Arc::new(ReloadingSpiffeClientConfig::new_lazy(
+        kernel.spiffe_config(),
+    ));
+    let dead_client = HttpKernelQuiesceClient::new_spiffe_mtls(
+        format!("https://{closed_addr}"),
+        dead_mtls,
         Duration::from_millis(250),
     )
     .unwrap();
@@ -1030,12 +986,7 @@ async fn pr_gate_refuses_every_blocking_condition_and_passes_once_drained_and_qu
 async fn full_w34_cycle_with_open_hold_blocking_sleep_until_answered() {
     let kernel = MockKernelServer::start().await;
     let source = FakeStreamSource::default();
-    let cfg = make_quiesce_config(
-        "kestrel-inst",
-        "kestrel-fac",
-        "ws.kestrel.example",
-        &kernel.base_url(),
-    );
+    let cfg = make_quiesce_config("kestrel-inst", "kestrel-fac", "ws.kestrel.example", &kernel);
     let client = kernel.client(Duration::from_secs(2));
     let reconciler = QuiesceReconciler::new(cfg, source.clone(), client.clone());
 
@@ -1110,12 +1061,7 @@ async fn retries_converge_across_503_outages_controller_restarts_and_cancel_clea
     // Inject 3 consecutive `503 Service Unavailable` responses before kernel recovers.
     kernel.set_fault(FaultMode::ServiceUnavailable { remaining: Some(3) });
 
-    let cfg = make_quiesce_config(
-        "alder-inst",
-        "alder-fac",
-        "ws.alder.example",
-        &kernel.base_url(),
-    );
+    let cfg = make_quiesce_config("alder-inst", "alder-fac", "ws.alder.example", &kernel);
     let reconciler = QuiesceReconciler::new(
         cfg.clone(),
         source.clone(),
@@ -1198,12 +1144,7 @@ async fn non_kernel_streams_make_zero_kernel_calls_across_all_transitions() {
     let kernel = MockKernelServer::start().await;
     let client = kernel.client(Duration::from_secs(2));
     let source = FakeStreamSource::default();
-    let cfg = make_quiesce_config(
-        "alder-inst",
-        "alder-fac",
-        "ws.alder.example",
-        &kernel.base_url(),
-    );
+    let cfg = make_quiesce_config("alder-inst", "alder-fac", "ws.alder.example", &kernel);
     let reconciler = QuiesceReconciler::new(cfg, source.clone(), client.clone());
 
     // Even while the kernel is completely down (`503`), `usesKernel: false` Streams pass PR gating
@@ -1268,22 +1209,12 @@ async fn disjoint_vocabularies_are_completely_isolated_w7() {
 
     let src_a = FakeStreamSource::default();
     src_a.set("cedar", Lifecycle::Draining, true);
-    let cfg_a = make_quiesce_config(
-        "alder-inst",
-        "alder-fac",
-        "ws.alder.example",
-        &kernel.base_url(),
-    );
+    let cfg_a = make_quiesce_config("alder-inst", "alder-fac", "ws.alder.example", &kernel);
     let rec_a = QuiesceReconciler::new(cfg_a, src_a, client.clone());
 
     let src_b = FakeStreamSource::default();
     src_b.set("berth", Lifecycle::Active, true);
-    let cfg_b = make_quiesce_config(
-        "marina-inst",
-        "marina-fac",
-        "ops.marina.invalid",
-        &kernel.base_url(),
-    );
+    let cfg_b = make_quiesce_config("marina-inst", "marina-fac", "ops.marina.invalid", &kernel);
     let rec_b = QuiesceReconciler::new(cfg_b, src_b, client.clone());
 
     rec_a.reconcile_all().await.unwrap();
@@ -1888,12 +1819,7 @@ installation:
     assert!(rep.is_ok());
 
     let source = FakeStreamSource::default();
-    let cfg = make_quiesce_config(
-        "alder-inst",
-        "alder-fac",
-        "ws.alder.example",
-        &kernel.base_url(),
-    );
+    let cfg = make_quiesce_config("alder-inst", "alder-fac", "ws.alder.example", &kernel);
     let reconciler = QuiesceReconciler::new(cfg, source.clone(), client);
     source.set("harbor", Lifecycle::Draining, true);
     reconciler.reconcile_all().await.unwrap();
@@ -2007,13 +1933,7 @@ async fn dropped_trigger_sender_does_not_busy_loop() {
     let source = FakeStreamSource::default();
     source.set("harbor", Lifecycle::Draining, true);
 
-    let transport = KernelTransportConfig::bearer_http(
-        kernel.base_url(),
-        BearerTokenSource::Static(Redacted::new("test-quiesce-bearer-jwt".to_owned())),
-        None,
-        Duration::from_secs(2),
-    )
-    .unwrap();
+    let transport = kernel.transport_config(Duration::from_secs(2));
     let cfg = QuiesceConfig::new(
         DnsLabel::parse("alder-inst", "installationName").unwrap(),
         DnsLabel::parse("alder-fac", "factory").unwrap(),
@@ -2060,12 +1980,7 @@ async fn dropped_trigger_sender_does_not_busy_loop() {
 async fn steady_state_resync_avoids_redundant_writes_and_heals_kernel_drift() {
     let kernel = MockKernelServer::start().await;
     let source = FakeStreamSource::default();
-    let cfg = make_quiesce_config(
-        "alder-inst",
-        "alder-fac",
-        "ws.alder.example",
-        &kernel.base_url(),
-    );
+    let cfg = make_quiesce_config("alder-inst", "alder-fac", "ws.alder.example", &kernel);
     let reconciler =
         QuiesceReconciler::new(cfg, source.clone(), kernel.client(Duration::from_secs(2)));
 

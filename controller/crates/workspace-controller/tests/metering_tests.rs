@@ -4,14 +4,14 @@
 //! metering under each Stream's standing kernel Task `betrieb/<stream>` (`SPEC.md` §§3.1 D14/D18,
 //! 4.2, 8.1, 8.3 `K3`, 9, 10.2, 12 `W7`/`W12`/`W14`/`W21`, 14 Part 8).
 //!
-//! Spins up real local loopback HTTP/1.1 mock `kernel-node` implementing the decided
+//! Spins up a real local TLS 1.3 SPIFFE X.509-SVID mTLS mock `kernel-node` implementing the merged
 //! `nexus_v2#138` wire (`POST /v1/usage-append`, zero `Idempotency-Key` HTTP header, zero
-//! `/v1/stream-tasks` calls) and mock Prometheus (`/api/v1/query` supporting CPU `increase`,
-//! fixed-step 60s memory byte-seconds integration, and historical `kube_pod_labels`) servers over
-//! `127.0.0.1:0` to verify wire serialization, idempotent UTC-hour keys, optional Task-label
-//! spoofing closure, terminated-pod attribution, PVC lifetime overlap, outage buffering & circuit
-//! breaking, settle delay, disjoint `usageKinds` vocabularies (`W7`), zero-price payloads (`W21`),
-//! and planted-fault detection.
+//! `Authorization` header, zero `/v1/stream-tasks` calls) and mock Prometheus (`/api/v1/query`
+//! supporting CPU `increase`, fixed-step 60s memory byte-seconds integration, and historical
+//! `kube_pod_labels`) servers over `127.0.0.1:0` to verify wire serialization, idempotent UTC-hour
+//! keys, optional Task-label spoofing closure, terminated-pod attribution, PVC lifetime overlap,
+//! outage buffering & circuit breaking, settle delay, disjoint `usageKinds` vocabularies (`W7`),
+//! zero-price payloads (`W21`), and planted-fault detection.
 
 #![allow(
     clippy::unwrap_used,
@@ -19,25 +19,35 @@
     reason = "integration test crate helpers and assertions"
 )]
 
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use common::{EphemeralSpiffePki, TempDirGuard, read_tls_http1_request, write_tls_http1_response};
 use k8s_openapi::api::core::v1::{
     Node, PersistentVolumeClaim, PersistentVolumeClaimSpec, PersistentVolumeClaimStatus, Pod,
     VolumeResourceRequirements,
 };
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, Time};
+use rustls::ServerConfig;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing_subscriber::fmt::MakeWriter;
-use workspace_controller::kernel_transport::{BearerTokenSource, KernelTransportConfig};
+use workspace_controller::gate::{
+    AsyncTlsServerStream, SpiffeMtlsConfig, verify_exact_spiffe_uri_san,
+};
+use workspace_controller::kernel_transport::{
+    HttpKernelTransport, KernelTransport, KernelTransportConfig, KernelWireRequest,
+};
 use workspace_controller::lifecycle::VCLUSTER_MANAGED_BY_LABEL_KEY;
 use workspace_controller::logging::build_json_subscriber;
 use workspace_controller::metering::{
@@ -51,7 +61,10 @@ use workspace_controller::metering::{
 use workspace_model::config::LogLevel;
 use workspace_model::declarations::{UsageKindSpec, UsageKindsSpec};
 use workspace_model::domain::{DnsLabel, Lifecycle, PoolKind, StreamName};
-use workspace_model::error::{ErrorClass, Redacted};
+use workspace_model::error::ErrorClass;
+
+const MOCK_KERNEL_SPIFFE_ID: &str = "spiffe://trust.metering.invalid/core/kernel";
+const MOCK_CONTROLLER_SPIFFE_ID: &str = "spiffe://trust.metering.invalid/core/workspace-controller";
 
 // ---------------------------------------------------------------------------
 // Structured JSON log capture helper
@@ -332,10 +345,7 @@ impl MetricsSource for StaticMetricsSource {
 // ---------------------------------------------------------------------------
 
 struct IncomingHttpRequest {
-    method: String,
     target: String,
-    headers: BTreeMap<String, String>,
-    body: Vec<u8>,
 }
 
 async fn read_http_request(stream: &mut TcpStream) -> Option<IncomingHttpRequest> {
@@ -356,37 +366,10 @@ async fn read_http_request(stream: &mut TcpStream) -> Option<IncomingHttpRequest
     let mut lines = header_text.split("\r\n");
     let req_line = lines.next()?;
     let mut parts = req_line.split_whitespace();
-    let method = parts.next()?.to_owned();
+    let _method = parts.next()?;
     let target = parts.next()?.to_owned();
 
-    let mut headers = BTreeMap::new();
-    let mut content_len = 0usize;
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            let lower = k.trim().to_ascii_lowercase();
-            let val = v.trim().to_owned();
-            if lower == "content-length" {
-                content_len = val.parse::<usize>().unwrap_or(0);
-            }
-            headers.insert(lower, val);
-        }
-    }
-
-    let body_start = header_end + 4;
-    while buf.len() < body_start + content_len {
-        let n = stream.read(&mut chunk).await.ok()?;
-        if n == 0 {
-            break;
-        }
-        buf.extend_from_slice(&chunk[..n]);
-    }
-    let body = buf[body_start..(body_start + content_len).min(buf.len())].to_vec();
-    Some(IncomingHttpRequest {
-        method,
-        target,
-        headers,
-        body,
-    })
+    Some(IncomingHttpRequest { target })
 }
 
 async fn write_json_response(stream: &mut TcpStream, status: &str, body: &str) {
@@ -399,7 +382,7 @@ async fn write_json_response(stream: &mut TcpStream, status: &str, body: &str) {
 }
 
 // ---------------------------------------------------------------------------
-// Real local loopback stateful HTTP mock `kernel-node` (`nexus_v2#138` wire)
+// Real local TLS 1.3 SPIFFE mTLS stateful mock `kernel-node` (`nexus_v2#138` wire)
 // ---------------------------------------------------------------------------
 
 #[derive(Default)]
@@ -426,12 +409,27 @@ struct MockKernelServer {
     addr: SocketAddr,
     state: Arc<Mutex<MockKernelState>>,
     outage: Arc<AtomicBool>,
+    spiffe_config: SpiffeMtlsConfig,
+    _pki_dir: Arc<TempDirGuard>,
     stop_tx: watch::Sender<bool>,
     task: JoinHandle<()>,
 }
 
 impl MockKernelServer {
     async fn start() -> Self {
+        let pki = EphemeralSpiffePki::generate(
+            "metering-test-ca",
+            MOCK_KERNEL_SPIFFE_ID,
+            MOCK_CONTROLLER_SPIFFE_ID,
+        );
+        let pki_dir = Arc::new(TempDirGuard::new("ws-metering-mtls"));
+        let spiffe_config = pki.client_spiffe_config(
+            pki_dir.path(),
+            MOCK_CONTROLLER_SPIFFE_ID,
+            MOCK_KERNEL_SPIFFE_ID,
+        );
+        let server_cfg = pki.build_tls13_mtls_server_config();
+
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let state = Arc::new(Mutex::new(MockKernelState::default()));
@@ -450,11 +448,12 @@ impl MockKernelServer {
                         }
                     }
                     accepted = listener.accept() => {
-                        if let Ok((mut stream, _)) = accepted {
+                        if let Ok((stream, _)) = accepted {
                             let st_c = Arc::clone(&st);
                             let out_c = Arc::clone(&out);
+                            let scfg = Arc::clone(&server_cfg);
                             tokio::spawn(async move {
-                                handle_kernel_conn(&mut stream, &st_c, &out_c).await;
+                                handle_kernel_conn(stream, scfg, &st_c, &out_c).await;
                             });
                         }
                     }
@@ -466,13 +465,32 @@ impl MockKernelServer {
             addr,
             state,
             outage,
+            spiffe_config,
+            _pki_dir: pki_dir,
             stop_tx,
             task,
         }
     }
 
     fn base_url(&self) -> String {
-        format!("http://{}", self.addr)
+        format!("https://{}", self.addr)
+    }
+
+    fn spiffe_config(&self) -> SpiffeMtlsConfig {
+        self.spiffe_config.clone()
+    }
+
+    fn transport_config(&self) -> KernelTransportConfig {
+        KernelTransportConfig::spiffe_mtls(
+            self.base_url(),
+            self.spiffe_config(),
+            Duration::from_secs(5),
+        )
+        .unwrap()
+    }
+
+    fn client(&self) -> HttpKernelMeteringClient {
+        HttpKernelMeteringClient::from_transport_config(&self.transport_config()).unwrap()
     }
 
     fn set_forced_append_response(&self, resp: Option<(&str, &str)>) {
@@ -599,63 +617,92 @@ impl KernelMeteringClient for TaskLookupKernelClient {
 }
 
 async fn handle_kernel_conn(
-    stream: &mut TcpStream,
+    stream: TcpStream,
+    server_cfg: Arc<ServerConfig>,
     state: &Arc<Mutex<MockKernelState>>,
     outage: &Arc<AtomicBool>,
 ) {
-    let Some(req) = read_http_request(stream).await else {
+    let Ok(mut tls) = AsyncTlsServerStream::accept(stream, server_cfg).await else {
         return;
     };
-
-    if req.target == "/v1/stream-tasks" {
-        state.lock().unwrap().unexpected_stream_tasks_calls += 1;
-        write_json_response(
-            stream,
-            "404 Not Found",
-            r#"{"code":"not-found","class":"invalid"}"#,
+    let spiffe_ok = tls
+        .peer_certificates()
+        .and_then(|certs| certs.first())
+        .is_some_and(|leaf| {
+            verify_exact_spiffe_uri_san(leaf.as_ref(), MOCK_CONTROLLER_SPIFFE_ID).is_ok()
+        });
+    if !spiffe_ok {
+        write_tls_http1_response(
+            &mut tls,
+            "403 Forbidden",
+            br#"{"refused":"mtls-subject-invalid"}"#,
+            false,
         )
         .await;
         return;
     }
 
-    if req.method == "POST" && req.target == "/v1/usage-append" {
+    let Ok((method, target, headers, body)) = read_tls_http1_request(&mut tls).await else {
+        return;
+    };
+    assert!(
+        !headers.contains_key("authorization"),
+        "SPIFFE mTLS transport must never send an Authorization header"
+    );
+
+    if target == "/v1/stream-tasks" {
+        state.lock().unwrap().unexpected_stream_tasks_calls += 1;
+        write_tls_http1_response(
+            &mut tls,
+            "404 Not Found",
+            br#"{"code":"not-found","class":"invalid"}"#,
+            false,
+        )
+        .await;
+        return;
+    }
+
+    if method == "POST" && target == "/v1/usage-append" {
         let forced = {
             let mut guard = state.lock().unwrap();
             guard.append_http_calls += 1;
-            if req.headers.contains_key("idempotency-key") {
+            if headers.contains_key("idempotency-key") {
                 guard.observed_idempotency_headers += 1;
             }
             guard.forced_append_response.clone()
         };
-        if let Some((status, body)) = forced {
-            write_json_response(stream, &status, &body).await;
+        if let Some((status, resp_body)) = forced {
+            write_tls_http1_response(&mut tls, &status, resp_body.as_bytes(), false).await;
             return;
         }
         if outage.load(Ordering::Acquire) {
-            write_json_response(
-                stream,
+            write_tls_http1_response(
+                &mut tls,
                 "503 Service Unavailable",
-                r#"{"code":"unavailable","class":"unavailable"}"#,
+                br#"{"code":"unavailable","class":"unavailable"}"#,
+                false,
             )
             .await;
             return;
         }
 
-        let raw_str = String::from_utf8_lossy(&req.body).into_owned();
-        let Ok(parsed) = serde_json::from_slice::<UsageAppendRequest>(&req.body) else {
-            write_json_response(
-                stream,
+        let raw_str = String::from_utf8_lossy(&body).into_owned();
+        let Ok(parsed) = serde_json::from_slice::<UsageAppendRequest>(&body) else {
+            write_tls_http1_response(
+                &mut tls,
                 "400 Bad Request",
-                r#"{"code":"node-request-invalid","class":"invalid"}"#,
+                br#"{"code":"node-request-invalid","class":"invalid"}"#,
+                false,
             )
             .await;
             return;
         };
         if parsed.from > parsed.to || parsed.used.is_empty() {
-            write_json_response(
-                stream,
+            write_tls_http1_response(
+                &mut tls,
                 "400 Bad Request",
-                r#"{"code":"node-request-invalid","class":"invalid"}"#,
+                br#"{"code":"node-request-invalid","class":"invalid"}"#,
+                false,
             )
             .await;
             return;
@@ -699,11 +746,17 @@ async fn handle_kernel_conn(
                 ("200 OK", serde_json::to_string(&receipt).unwrap())
             }
         };
-        write_json_response(stream, status, &resp_body).await;
+        write_tls_http1_response(&mut tls, status, resp_body.as_bytes(), false).await;
         return;
     }
 
-    write_json_response(stream, "404 Not Found", r#"{"reason":"not found"}"#).await;
+    write_tls_http1_response(
+        &mut tls,
+        "404 Not Found",
+        br#"{"reason":"not found"}"#,
+        false,
+    )
+    .await;
 }
 
 // ---------------------------------------------------------------------------
@@ -1021,20 +1074,13 @@ fn make_config(
     inst: &str,
     factory: &str,
     label_prefix: &str,
-    kernel_url: &str,
+    transport: KernelTransportConfig,
     metrics_url: &str,
     usage_kinds: UsageKindsSpec,
     backfill_hours: u32,
     max_pending: usize,
 ) -> MeteringConfig {
     ensure_parallel_safe_tracing();
-    let transport = KernelTransportConfig::bearer_http(
-        kernel_url,
-        BearerTokenSource::Static(Redacted::new("test-metering-bearer-jwt".to_owned())),
-        None,
-        Duration::from_secs(5),
-    )
-    .unwrap();
     MeteringConfig::new(
         DnsLabel::parse(inst, "installationName").unwrap(),
         DnsLabel::parse(factory, "factory").unwrap(),
@@ -1055,13 +1101,16 @@ fn make_kernel_client(cfg: &MeteringConfig) -> HttpKernelMeteringClient {
     HttpKernelMeteringClient::from_transport_config(cfg.kernel_transport()).unwrap()
 }
 
-fn make_loopback_kernel_client(base_url: &str) -> HttpKernelMeteringClient {
-    HttpKernelMeteringClient::new_bearer_http(
-        base_url,
-        BearerTokenSource::Static(Redacted::new("test-metering-bearer-jwt".to_owned())),
-        Duration::from_secs(5),
+fn dummy_spiffe_transport(url: &str) -> KernelTransportConfig {
+    let spiffe = SpiffeMtlsConfig::new(
+        PathBuf::from("svid.pem"),
+        PathBuf::from("svid.key"),
+        PathBuf::from("bundle.pem"),
+        MOCK_CONTROLLER_SPIFFE_ID,
+        MOCK_KERNEL_SPIFFE_ID,
     )
-    .unwrap()
+    .unwrap();
+    KernelTransportConfig::spiffe_mtls(url, spiffe, Duration::from_secs(5)).unwrap()
 }
 
 fn make_stream_target(
@@ -1361,7 +1410,7 @@ async fn test_hourly_metering_appends_once_for_both_uses_kernel_true_and_false_s
         "nordwerk-eu",
         "nordwerk",
         label_prefix,
-        &kernel_srv.base_url(),
+        kernel_srv.transport_config(),
         &prom_srv.query_url(),
         kinds.clone(),
         24,
@@ -1483,7 +1532,7 @@ async fn test_replaying_same_utc_hour_is_idempotent_with_exact_deterministic_key
         "nordwerk-eu",
         "nordwerk",
         "ws.nordwerk.example.org",
-        &kernel_srv.base_url(),
+        kernel_srv.transport_config(),
         "http://127.0.0.1:9090/api/v1/query",
         kinds.clone(),
         24,
@@ -1553,8 +1602,7 @@ async fn test_uses_kernel_true_excludes_only_verified_stream_tasks_and_catches_s
 
     // Hour-scoped active application Task for `lagerplanung` at 14Z: ONLY `c-planner-7`!
     // Foreign stream `versand` owns `c-versand-99`, and `c-finished-old` was active only at 10Z.
-    let task_client =
-        TaskLookupKernelClient::new(make_loopback_kernel_client(&kernel_srv.base_url()));
+    let task_client = TaskLookupKernelClient::new(kernel_srv.client());
     task_client.set_stream_tasks_for_hour(
         "nordwerk",
         "lagerplanung",
@@ -1681,7 +1729,7 @@ async fn test_uses_kernel_true_excludes_only_verified_stream_tasks_and_catches_s
         "nordwerk-eu",
         "nordwerk",
         label_prefix,
-        &kernel_srv.base_url(),
+        kernel_srv.transport_config(),
         &prom_srv.query_url(),
         kinds.clone(),
         24,
@@ -1812,7 +1860,7 @@ async fn test_uses_kernel_false_includes_all_pods_even_with_task_label() {
         "nordwerk-eu",
         "nordwerk",
         "ws.nordwerk.example.org",
-        &kernel_srv.base_url(),
+        kernel_srv.transport_config(),
         "http://127.0.0.1:9090/api/v1/query",
         kinds.clone(),
         24,
@@ -1860,8 +1908,7 @@ async fn test_uses_kernel_false_includes_all_pods_even_with_task_label() {
 async fn test_kernel_outage_buffers_two_hours_and_replays_exact_deterministic_keys_on_recovery() {
     let kernel_srv = MockKernelServer::start().await;
     let kinds = nordwerk_usage_kinds();
-    let task_client =
-        TaskLookupKernelClient::new(make_loopback_kernel_client(&kernel_srv.base_url()));
+    let task_client = TaskLookupKernelClient::new(kernel_srv.client());
     task_client.set_stream_tasks("nordwerk", "kern", &["c-job-1"]);
 
     let metrics = StaticMetricsSource::default();
@@ -1939,7 +1986,7 @@ async fn test_kernel_outage_buffers_two_hours_and_replays_exact_deterministic_ke
         "nordwerk-eu",
         "nordwerk",
         "ws.nordwerk.example.org",
-        &kernel_srv.base_url(),
+        kernel_srv.transport_config(),
         "http://127.0.0.1:9090/api/v1/query",
         kinds.clone(),
         24,
@@ -2078,7 +2125,7 @@ async fn test_sleeping_stream_books_retained_pvc_and_empty_stream_skips_cleanly(
         "nordwerk-eu",
         "nordwerk",
         "ws.nordwerk.example.org",
-        &kernel_srv.base_url(),
+        kernel_srv.transport_config(),
         "http://127.0.0.1:9090/api/v1/query",
         kinds.clone(),
         24,
@@ -2143,7 +2190,7 @@ async fn test_startup_backfill_and_bounded_buffer_eviction() {
         "nordwerk-eu",
         "nordwerk",
         "ws.nordwerk.example.org",
-        &kernel_srv.base_url(),
+        kernel_srv.transport_config(),
         "http://127.0.0.1:9090/api/v1/query",
         kinds.clone(),
         3,
@@ -2198,7 +2245,7 @@ async fn test_startup_backfill_and_bounded_buffer_eviction() {
         "nordwerk-eu",
         "nordwerk",
         "ws.nordwerk.example.org",
-        &kernel_srv.base_url(),
+        kernel_srv.transport_config(),
         "http://127.0.0.1:9090/api/v1/query",
         kinds,
         3,
@@ -2256,7 +2303,7 @@ async fn test_disjoint_usage_kinds_vocabularies_w7_zero_hardcoded_names() {
         "nordwerk-eu",
         "nordwerk",
         "ws.nordwerk.example.org",
-        &kernel_a.base_url(),
+        kernel_a.transport_config(),
         "http://127.0.0.1:9090/api/v1/query",
         kinds_a.clone(),
         24,
@@ -2284,7 +2331,7 @@ async fn test_disjoint_usage_kinds_vocabularies_w7_zero_hardcoded_names() {
         "suedlicht-ap",
         "suedlicht",
         "mesh.suedlicht.example.net",
-        &kernel_b.base_url(),
+        kernel_b.transport_config(),
         "http://127.0.0.1:9090/api/v1/query",
         kinds_b.clone(),
         24,
@@ -2398,7 +2445,7 @@ async fn test_zero_price_or_currency_fields_on_serialized_wire_payload_w21() {
         "nordwerk-eu",
         "nordwerk",
         "ws.nordwerk.example.org",
-        &kernel_srv.base_url(),
+        kernel_srv.transport_config(),
         "http://127.0.0.1:9090/api/v1/query",
         kinds,
         24,
@@ -2481,7 +2528,7 @@ async fn test_planted_fault_including_valid_application_task_pod_fails_c_invaria
         }],
     )
     .unwrap();
-    let client = make_loopback_kernel_client(&kernel_srv.base_url());
+    let client = kernel_srv.client();
     let outcome = client.usage_append(&faulty_req).await.unwrap();
     assert!(matches!(outcome, UsageAppendOutcome::Recorded(_)));
 
@@ -2513,7 +2560,7 @@ async fn test_planted_fault_including_valid_application_task_pod_fails_c_invaria
         "nordwerk-eu",
         "nordwerk",
         "ws.nordwerk.example.org",
-        &clean_kernel.base_url(),
+        clean_kernel.transport_config(),
         "http://127.0.0.1:9090/api/v1/query",
         kinds.clone(),
         24,
@@ -2559,7 +2606,7 @@ async fn test_planted_fault_random_non_deterministic_key_on_retry_fails_c_tests(
     let kinds = nordwerk_usage_kinds();
     let stream = StreamName::parse("kern").unwrap();
     let bucket = UtcHourBucket::new(2026, 11, 23, 14).unwrap();
-    let client = make_loopback_kernel_client(&kernel_srv.base_url());
+    let client = kernel_srv.client();
 
     let random_key_req = UsageAppendRequest {
         factory: "nordwerk".to_owned(),
@@ -2579,11 +2626,12 @@ async fn test_planted_fault_random_non_deterministic_key_on_retry_fails_c_tests(
         "client must refuse non-deterministic key before touching wire"
     );
 
+    let raw_transport = HttpKernelTransport::from_config(&kernel_srv.transport_config()).unwrap();
     for key in [
         "host-usage.kern.2026-11-23T14Z-rand-1",
         "host-usage.kern.2026-11-23T14Z-rand-2",
     ] {
-        let body = serde_json::json!({
+        let body = serde_json::to_vec(&serde_json::json!({
             "factory": "nordwerk",
             "stream": "kern",
             "task": "betrieb/kern",
@@ -2591,28 +2639,34 @@ async fn test_planted_fault_random_non_deterministic_key_on_retry_fails_c_tests(
             "from": u64::try_from(bucket.start_unix_secs()).unwrap() * 1_000,
             "to": u64::try_from(bucket.end_unix_secs()).unwrap() * 1_000,
             "used": { &kinds.cpu.name: 1000 }
-        })
-        .to_string();
-        let mut tcp = TcpStream::connect(kernel_srv.addr).await.unwrap();
-        let req = format!(
-            "POST /v1/usage-append HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
+        }))
+        .unwrap();
+        let resp = raw_transport
+            .post_v1(KernelWireRequest::new("usage-append", body).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status, 200,
+            "planted random-key POST over TLS 1.3 mTLS must reach mock kernel and record 200"
         );
-        tcp.write_all(req.as_bytes()).await.unwrap();
-        let mut resp = Vec::new();
-        let _ = tcp.read_to_end(&mut resp).await;
     }
 
-    let fault_check = verify_standing_task_journal_invariant(
+    assert_eq!(
+        kernel_srv.journal().len(),
+        2,
+        "both planted random-key entries must be recorded in mock kernel journal"
+    );
+    let fault_err = verify_standing_task_journal_invariant(
         &kernel_srv.journal(),
         "kern",
         "2026-11-23T14Z",
         &kinds.cpu.name,
         1_000,
-    );
+    )
+    .expect_err("planted random-key retry fault MUST fail C uniqueness invariant");
     assert!(
-        fault_check.is_err(),
-        "planted random-key retry fault MUST fail C uniqueness invariant"
+        fault_err.contains("found 2"),
+        "C uniqueness invariant must fail specifically due to duplicate records (found 2), got: {fault_err}"
     );
 
     kernel_srv.shutdown().await;
@@ -2629,7 +2683,7 @@ async fn test_409_conflict_including_already_exists_fails_permanently_never_conv
     let kinds = nordwerk_usage_kinds();
     let stream = StreamName::parse("kern").unwrap();
     let bucket = UtcHourBucket::new(2026, 11, 23, 14).unwrap();
-    let client = make_loopback_kernel_client(&kernel_srv.base_url());
+    let client = kernel_srv.client();
 
     // First booking accepted (`200 {chain, chain_seq, key}`).
     let first = UsageAppendRequest::new(
@@ -2735,7 +2789,7 @@ async fn test_409_conflict_including_already_exists_fails_permanently_never_conv
         "nordwerk-eu",
         "nordwerk",
         "ws.nordwerk.example.org",
-        &kernel_srv.base_url(),
+        kernel_srv.transport_config(),
         "http://127.0.0.1:9090/api/v1/query",
         kinds,
         24,
@@ -2799,7 +2853,7 @@ async fn test_prometheus_outage_buffers_awaiting_metrics_and_recovers_with_same_
         "nordwerk-eu",
         "nordwerk",
         label_prefix,
-        &kernel_srv.base_url(),
+        kernel_srv.transport_config(),
         &prom_srv.query_url(),
         kinds.clone(),
         24,
@@ -2858,8 +2912,7 @@ async fn test_terminated_short_lived_pods_resolve_from_kube_pod_labels_and_unkno
     let bucket = UtcHourBucket::new(2026, 11, 23, 14).unwrap();
     let ns = "stream-kern";
 
-    let task_client =
-        TaskLookupKernelClient::new(make_loopback_kernel_client(&kernel_srv.base_url()));
+    let task_client = TaskLookupKernelClient::new(kernel_srv.client());
     task_client.set_stream_tasks("nordwerk", "kern", &["c-short-run-1"]);
 
     // 1. Terminated verified app-Task pod -> present in `kube_pod_labels` -> MUST BE EXCLUDED!
@@ -2918,7 +2971,7 @@ async fn test_terminated_short_lived_pods_resolve_from_kube_pod_labels_and_unkno
         "nordwerk-eu",
         "nordwerk",
         label_prefix,
-        &kernel_srv.base_url(),
+        kernel_srv.transport_config(),
         &prom_srv.query_url(),
         kinds.clone(),
         24,
@@ -3020,7 +3073,7 @@ async fn test_partial_hour_memory_and_pvc_creation_overlap_during_backfill() {
         "nordwerk-eu",
         "nordwerk",
         label_prefix,
-        &kernel_srv.base_url(),
+        kernel_srv.transport_config(),
         &prom_srv.query_url(),
         kinds.clone(),
         3,
@@ -3104,7 +3157,7 @@ async fn test_healthy_startup_backfill_exceeding_buffer_cap_evicts_zero_buckets(
         "nordwerk-eu",
         "nordwerk",
         "ws.nordwerk.example.org",
-        &kernel_srv.base_url(),
+        kernel_srv.transport_config(),
         "http://127.0.0.1:9090/api/v1/query",
         kinds,
         24,
@@ -3136,29 +3189,23 @@ async fn test_fail_fast_https_backfill_retry_settle_delay_and_circuit_breaker() 
     let kernel_srv = MockKernelServer::start().await;
     let kinds = nordwerk_usage_kinds();
 
-    // M1: Non-loopback plain `http://` in `BearerHttp` mode fails fast at startup, and
-    // unsupported `https://` for plain-HTTP Prometheus `metricsQuery` fails fast at `MeteringConfig::new`.
+    // M1: Plain `http://` (even on loopback) fails fast at startup for SPIFFE mTLS kernel
+    // transport, and unsupported `https://` for plain-HTTP Prometheus `metricsQuery` fails fast at
+    // `MeteringConfig::new`.
     assert!(
-        KernelTransportConfig::bearer_http(
-            "http://kernel.internal:8443",
-            BearerTokenSource::Static(Redacted::new("jwt".to_owned())),
-            None,
+        KernelTransportConfig::spiffe_mtls(
+            "http://127.0.0.1:8443",
+            kernel_srv.spiffe_config(),
             Duration::from_secs(5),
         )
         .is_err()
     );
-    let loopback_transport = KernelTransportConfig::bearer_http(
-        kernel_srv.base_url(),
-        BearerTokenSource::Static(Redacted::new("test-metering-bearer-jwt".to_owned())),
-        None,
-        Duration::from_secs(5),
-    )
-    .unwrap();
+    let mtls_transport = kernel_srv.transport_config();
     let https_err = MeteringConfig::new(
         DnsLabel::parse("nordwerk-eu", "installationName").unwrap(),
         DnsLabel::parse("nordwerk", "factory").unwrap(),
         "ws.nordwerk.example.org",
-        loopback_transport.clone(),
+        mtls_transport.clone(),
         "https://prometheus.internal:9090/api/v1/query",
         kinds.clone(),
         Duration::from_secs(1),
@@ -3201,7 +3248,7 @@ async fn test_fail_fast_https_backfill_retry_settle_delay_and_circuit_breaker() 
         DnsLabel::parse("nordwerk-eu", "installationName").unwrap(),
         DnsLabel::parse("nordwerk", "factory").unwrap(),
         "ws.nordwerk.example.org",
-        loopback_transport,
+        mtls_transport,
         "http://127.0.0.1:9090/api/v1/query",
         kinds,
         Duration::from_secs(1),
@@ -3291,7 +3338,7 @@ async fn test_401_workload_chain_keeps_hour_buffered_and_replays_after_recovery(
         "nordwerk-eu",
         "nordwerk",
         "ws.nordwerk.example.org",
-        &kernel_srv.base_url(),
+        kernel_srv.transport_config(),
         "http://127.0.0.1:9090/api/v1/query",
         kinds.clone(),
         24,
@@ -3532,7 +3579,7 @@ async fn test_unknown_400_404_and_307_keep_hour_buffered_while_known_rejections_
         "nordwerk-eu",
         "nordwerk",
         "ws.nordwerk.example.org",
-        &kernel_srv.base_url(),
+        kernel_srv.transport_config(),
         "http://127.0.0.1:9090/api/v1/query",
         kinds.clone(),
         24,
@@ -3626,7 +3673,7 @@ async fn test_unknown_400_404_and_307_keep_hour_buffered_while_known_rejections_
         "nordwerk-eu",
         "nordwerk",
         "ws.nordwerk.example.org",
-        &kernel_srv.base_url(),
+        kernel_srv.transport_config(),
         "http://127.0.0.1:9090/api/v1/query",
         kinds.clone(),
         24,
@@ -3741,7 +3788,7 @@ async fn test_kernel_invalid_200_does_not_stall_later_hours_and_increments_metri
         "nordwerk-eu",
         "nordwerk",
         "ws.nordwerk.example.org",
-        "http://127.0.0.1:18443",
+        dummy_spiffe_transport("https://127.0.0.1:18443"),
         "http://127.0.0.1:9090/api/v1/query",
         kinds,
         24,

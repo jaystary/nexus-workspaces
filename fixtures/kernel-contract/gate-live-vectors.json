@@ -1,6 +1,6 @@
 {
   "schema": "nexus-workspaces/gate-live-vectors/v1",
-  "note": "Sanitized real wire vectors captured against compiled nexus_v2 kernel-node + key-stand-in. Zero private keys or bearer tokens are stored; all Ed25519 keys were ephemeral and destroyed on exit.",
+  "note": "Sanitized real POST /v1/gate Ed25519 receipt and error-envelope wire vectors captured against compiled nexus_v2 kernel-node + key-stand-in (matching b1981243 receipt verification; pre-#140 caller-signed fact-block helpers retired). Zero private keys or bearer tokens are stored; all Ed25519 keys were ephemeral and destroyed on exit.",
   "keys_list": {
     "keys": [
       {
@@ -18,18 +18,6 @@
         "from": "1970-01-01T00:00:00Z"
       }
     ]
-  },
-  "fact_block_vector": {
-    "block": "check",
-    "factory": "nordwerk",
-    "key": "workspace-check-1",
-    "facts": {
-      "ok": true
-    },
-    "canonical_signed_object": "{\"block\":\"check\",\"factory\":\"nordwerk\",\"facts\":{\"ok\":true},\"key\":\"workspace-check-1\"}",
-    "block_digest_hex": "3488600d0d1c71896f8dc49028cb54f38a4019ea9bc792ecd3e91f4cc3418376",
-    "sig": "113d9dd2cca7229ee3a687e5c1e55844246c6aaee293e59a4df51e75f21259ea82163e865e859bd05a24f5d9b7362edcdf09918f624a7d5fad878fe2fdf31302",
-    "public_key_hex": "db4dfb85b95d44e6df14abd77df6efe1f4d582aec9207cf9bc0010ca8b477770"
   },
   "gate_200_vectors": [
     {
@@ -105,7 +93,7 @@
       }
     },
     {
-      "name": "gate_code_missing_fact_block_closed",
+      "name": "gate_code_unbound_rule_closed",
       "request_time_ms": 1795496810483,
       "objects": ["streams/e2e.yaml"],
       "expected_open": false,
@@ -129,7 +117,7 @@
       }
     },
     {
-      "name": "gate_code_failed_fact_block_closed",
+      "name": "gate_code_failed_rule_closed",
       "request_time_ms": 1795496810484,
       "objects": ["streams/e2e.yaml"],
       "expected_open": false,

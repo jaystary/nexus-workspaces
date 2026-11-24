@@ -33,7 +33,7 @@
       "kernel_issue": 137,
       "status": "merged_on_main",
       "listener": "single TLS 1.3 listener accepting client SPIFFE X.509-SVID XOR Authorization Bearer JWT (never both)",
-      "controller_env_mode": "spiffe-mtls default over https://; bearer-loopback opt-in strictly over numeric loopback http://127.0.0.1 or http://[::1]",
+      "controller_env_mode": "spiffe-mtls exclusively over https:// (TLS 1.3 SPIFFE X.509-SVID mTLS; pre-N51a bearer-loopback retired and refused fail-closed)",
       "errors": [
         "caller-both",
         "token-missing",

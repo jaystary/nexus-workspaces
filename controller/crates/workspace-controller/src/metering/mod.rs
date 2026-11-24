@@ -342,7 +342,7 @@ struct RawUsageKindsJson {
 
 impl MeteringConfig {
     /// Constructs and validates a [`MeteringConfig`] enforcing `W7` universality, distinct
-    /// declared `usageKinds` names (`SPEC.md` §9), exclusive SPIFFE mTLS XOR Bearer kernel
+    /// declared `usageKinds` names (`SPEC.md` §9), TLS 1.3 SPIFFE X.509-SVID mTLS kernel
     /// transport validation (`K2`), and bounded intervals/buffers.
     ///
     /// Defaults `settle_delay` to [`DEFAULT_METERING_SETTLE_DELAY_SECS`] (120s *(Vorschlag)*);
@@ -451,6 +451,11 @@ impl MeteringConfig {
     where
         F: Fn(&str) -> Option<String>,
     {
+        // Reject retired pre-N51a Bearer/auth-mode env vars unconditionally before any early
+        // Ok(None) return so direct library callers also fail closed in standalone/disabled mode.
+        KernelTransportConfig::reject_retired_bearer_envs(&env_lookup)
+            .map_err(client::map_config_transport_err)?;
+
         let non_empty = |key: &str| -> Option<String> {
             env_lookup(key).and_then(|raw| {
                 let trimmed = raw.trim();
@@ -1107,16 +1112,50 @@ mod tests {
             Duration::from_secs(DEFAULT_METERING_SETTLE_DELAY_SECS)
         );
 
-        // Mixing SPIFFE mTLS and Bearer token fails closed (`K2` XOR).
-        let mut mixed_env = env.clone();
-        mixed_env.insert(
-            "WORKSPACE_CONTROLLER_KERNEL_BEARER_TOKEN_FILE".to_owned(),
-            "token.jwt".to_owned(),
-        );
-        assert!(
-            MeteringConfig::from_controller_config_and_env(&ctrl, |k| mixed_env.get(k).cloned())
-                .is_err()
-        );
+        // Retired Bearer/auth-mode env vars fail closed both alongside SPIFFE mTLS and when
+        // metering is standalone/disabled (`K2` strict SPIFFE-only guard).
+        for (retired_key, retired_val) in [
+            ("WORKSPACE_CONTROLLER_KERNEL_BEARER_TOKEN_FILE", "token.jwt"),
+            ("WORKSPACE_CONTROLLER_KERNEL_AUTH_MODE", "bearer-loopback"),
+            ("WORKSPACE_CONTROLLER_KERNEL_AUTH_MODE", "   "),
+            ("WORKSPACE_CONTROLLER_KERNEL_CA_BUNDLE_FILE", "ca.pem"),
+            (
+                "WORKSPACE_CONTROLLER_KERNEL_CALLER_SUBJECT",
+                "workspace-controller",
+            ),
+        ] {
+            let mut mixed_env = env.clone();
+            mixed_env.insert(retired_key.to_owned(), retired_val.to_owned());
+            assert!(
+                MeteringConfig::from_controller_config_and_env(&ctrl, |k| {
+                    mixed_env.get(k).cloned()
+                })
+                .is_err(),
+                "retired env {retired_key}={retired_val:?} must fail closed when metering is enabled"
+            );
+
+            let mut standalone_retired = BTreeMap::new();
+            standalone_retired.insert(retired_key.to_owned(), retired_val.to_owned());
+            assert!(
+                MeteringConfig::from_controller_config_and_env(&ctrl, |k| {
+                    standalone_retired.get(k).cloned()
+                })
+                .is_err(),
+                "retired env {retired_key}={retired_val:?} must fail closed even when metering is unset"
+            );
+
+            standalone_retired.insert(
+                "WORKSPACE_CONTROLLER_METERING_ENABLED".to_owned(),
+                "false".to_owned(),
+            );
+            assert!(
+                MeteringConfig::from_controller_config_and_env(&ctrl, |k| {
+                    standalone_retired.get(k).cloned()
+                })
+                .is_err(),
+                "retired env {retired_key}={retired_val:?} must fail closed even when metering is explicitly disabled"
+            );
+        }
 
         // Fail fast on https:// Prometheus endpoint before leader spawn (`M1`).
         let mut https_prom = env.clone();

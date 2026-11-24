@@ -10,10 +10,9 @@ pub mod pipeline;
 
 pub use client::{
     CellKeyEntry, CellKeyKind, CellKeyList, CodeChangeBody, CodeGateRequest, CodeGateResponse,
-    DEFAULT_KERNEL_GATE_TIMEOUT, FACT_BLOCK_DOMAIN, GATE_ENDPOINT_PATH, GATE_KIND_CODE,
-    GATE_ROUTE_NAME, GateRuleResult, HttpKernelGateClient, KernelGateClient, KernelGateError,
-    MAX_KERNEL_GATE_RESPONSE_BYTES, MtlsHttpKernelGateClient, SignedFactBlock,
-    compute_fact_block_digest, sign_fact_block, verify_fact_block_signature,
+    DEFAULT_KERNEL_GATE_TIMEOUT, GATE_ENDPOINT_PATH, GATE_KIND_CODE, GATE_ROUTE_NAME,
+    GateRuleResult, HttpKernelGateClient, KernelGateClient, KernelGateError,
+    MAX_KERNEL_GATE_RESPONSE_BYTES, MtlsHttpKernelGateClient,
 };
 pub use mtls::{
     AsyncTlsClientStream, AsyncTlsServerStream, Http1Error, Http1Response,

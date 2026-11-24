@@ -10,6 +10,7 @@
 )]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,9 +22,8 @@ use k8s_openapi::api::rbac::v1::{ClusterRole, ClusterRoleBinding, PolicyRule, Ro
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference, Time};
 use k8s_openapi::jiff::Timestamp;
-use workspace_controller::kernel_transport::{
-    BearerTokenSource, KernelTransportConfig, MAX_CANONICAL_INT,
-};
+use workspace_controller::gate::SpiffeMtlsConfig;
+use workspace_controller::kernel_transport::{KernelTransportConfig, MAX_CANONICAL_INT};
 use workspace_controller::lifecycle::{
     DeletePodOutcome, HostCleanupStore, LifecycleConfig, LifecycleError, LifecycleStreamDiscovery,
     LifecycleStreamSnapshot, MAX_POD_GRACE_PERIOD_SECS, MIN_POD_GRACE_PERIOD_SECS,
@@ -56,7 +56,6 @@ use workspace_controller::rbac::{
 };
 use workspace_model::declarations::{StreamSpec, UsageKindSpec, UsageKindsSpec};
 use workspace_model::domain::{AccessMode, DnsLabel, Lifecycle, PoolKind, RuntimeKind, StreamName};
-use workspace_model::error::Redacted;
 
 #[allow(
     unexpected_cfgs,
@@ -1195,10 +1194,17 @@ impl QuiesceStreamSource for DummyQuiesceSource {
 
 #[tokio::test]
 async fn ws8b_quiesce_reconciler_and_module_emits_zero_stop_actions() {
-    let transport = KernelTransportConfig::bearer_http(
-        "http://127.0.0.1:18443",
-        BearerTokenSource::Static(Redacted::new("test-loopback-token".to_owned())),
-        None,
+    let spiffe = SpiffeMtlsConfig::new(
+        PathBuf::from("svid.pem"),
+        PathBuf::from("svid.key"),
+        PathBuf::from("bundle.pem"),
+        "spiffe://trust.example.org/workspace-controller",
+        "spiffe://trust.example.org/core/kernel",
+    )
+    .unwrap();
+    let transport = KernelTransportConfig::spiffe_mtls(
+        "https://127.0.0.1:18443",
+        spiffe,
         Duration::from_secs(2),
     )
     .unwrap();
@@ -1847,10 +1853,17 @@ async fn ws8c_bounded_backfill_never_drops_unacknowledged_buckets_within_capacit
             }
         })
         .collect();
-    let metering_transport = KernelTransportConfig::bearer_http(
-        "http://127.0.0.1:18443",
-        BearerTokenSource::Static(Redacted::new("test-loopback-token".to_owned())),
-        None,
+    let metering_spiffe = SpiffeMtlsConfig::new(
+        PathBuf::from("svid.pem"),
+        PathBuf::from("svid.key"),
+        PathBuf::from("bundle.pem"),
+        "spiffe://trust.example.org/workspace-controller",
+        "spiffe://trust.example.org/core/kernel",
+    )
+    .unwrap();
+    let metering_transport = KernelTransportConfig::spiffe_mtls(
+        "https://127.0.0.1:18443",
+        metering_spiffe,
         Duration::from_secs(5),
     )
     .unwrap();

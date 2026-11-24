@@ -479,11 +479,29 @@ fn subsystems_config_supports_standalone_zero_kernel_and_full_six_loops_and_fail
 
     // 3b. Mismatched kernel mode between Git Gate and WS8b/WS8c fails closed at startup (N1).
     let mut quiesce_without_gate_kernel = standalone_env.clone();
-    quiesce_without_gate_kernel.insert("WORKSPACE_CONTROLLER_KERNEL_URL", "http://127.0.0.1:8443");
-    quiesce_without_gate_kernel.insert("WORKSPACE_CONTROLLER_KERNEL_AUTH_MODE", "bearer-loopback");
     quiesce_without_gate_kernel.insert(
-        "WORKSPACE_CONTROLLER_KERNEL_BEARER_TOKEN_FILE",
-        "/var/run/secrets/kernel-edge.jwt",
+        "WORKSPACE_CONTROLLER_KERNEL_URL",
+        "https://kernel.core-ns.svc:8443",
+    );
+    quiesce_without_gate_kernel.insert(
+        "WORKSPACE_CONTROLLER_SPIFFE_SVID_CERT_FILE",
+        "/var/run/spire/svid.pem",
+    );
+    quiesce_without_gate_kernel.insert(
+        "WORKSPACE_CONTROLLER_SPIFFE_SVID_KEY_FILE",
+        "/var/run/spire/key.pem",
+    );
+    quiesce_without_gate_kernel.insert(
+        "WORKSPACE_CONTROLLER_SPIFFE_TRUST_BUNDLE_FILE",
+        "/var/run/spire/bundle.pem",
+    );
+    quiesce_without_gate_kernel.insert(
+        "WORKSPACE_CONTROLLER_SPIFFE_CONTROLLER_ID",
+        "spiffe://trust.meridian.example.invalid/core/workspace-controller",
+    );
+    quiesce_without_gate_kernel.insert(
+        "WORKSPACE_CONTROLLER_SPIFFE_KERNEL_ID",
+        "spiffe://trust.meridian.example.invalid/core/kernel",
     );
     assert!(
         ServeSubsystemsConfig::from_controller_config_and_env(&ctrl, |k| {
@@ -492,6 +510,48 @@ fn subsystems_config_supports_standalone_zero_kernel_and_full_six_loops_and_fail
         .is_err(),
         "WS8b quiesce without kernel Gate endpoint must fail closed at startup"
     );
+
+    // 3c. Retired pre-N51a Bearer/auth-mode env vars MUST fail closed even in standalone mode
+    //     (including empty/whitespace-only values and direct GitGateRuntimeConfig calls without
+    //     WORKSPACE_CONTROLLER_WEBHOOK_LISTEN_ADDR)!
+    for (retired_key, retired_val) in [
+        ("WORKSPACE_CONTROLLER_KERNEL_AUTH_MODE", "bearer-loopback"),
+        ("WORKSPACE_CONTROLLER_KERNEL_AUTH_MODE", "spiffe-mtls"),
+        ("WORKSPACE_CONTROLLER_KERNEL_AUTH_MODE", "   "),
+        ("WORKSPACE_CONTROLLER_KERNEL_AUTH_MODE", ""),
+        (
+            "WORKSPACE_CONTROLLER_KERNEL_BEARER_TOKEN_FILE",
+            "/var/run/secrets/kernel-edge.jwt",
+        ),
+        ("WORKSPACE_CONTROLLER_KERNEL_BEARER_TOKEN_FILE", " \t"),
+        (
+            "WORKSPACE_CONTROLLER_KERNEL_CA_BUNDLE_FILE",
+            "/var/run/secrets/kernel-ca.pem",
+        ),
+        (
+            "WORKSPACE_CONTROLLER_KERNEL_CALLER_SUBJECT",
+            "workspace-controller",
+        ),
+    ] {
+        let mut retired_standalone = standalone_env.clone();
+        retired_standalone.insert(retired_key, retired_val);
+        assert!(
+            ServeSubsystemsConfig::from_controller_config_and_env(&ctrl, |k| {
+                retired_standalone.get(k).map(|v| (*v).to_owned())
+            })
+            .is_err(),
+            "retired env var {retired_key}={retired_val:?} must fail closed in standalone mode"
+        );
+
+        assert!(
+            workspace_controller::gate::GitGateRuntimeConfig::from_controller_config_and_env(
+                &ctrl,
+                |k| (k == retired_key).then(|| retired_val.to_owned()),
+            )
+            .is_err(),
+            "direct GitGateRuntimeConfig loader must reject retired env {retired_key}={retired_val:?} even without webhookListenAddr"
+        );
+    }
 
     let mut gate_kernel_without_quiesce = standalone_env.clone();
     gate_kernel_without_quiesce.insert(
@@ -604,19 +664,34 @@ fn subsystems_config_supports_standalone_zero_kernel_and_full_six_loops_and_fail
         "kernel Gate without WORKSPACE_CONTROLLER_KERNEL_KEY_LIST_FILE must fail closed"
     );
 
-    // 4b. Mixing SPIFFE mTLS with Bearer token fails closed across WS8a/WS8b/WS8c (`K2` XOR).
-    let mut mixed_auth = full_env;
-    mixed_auth.insert(
-        "WORKSPACE_CONTROLLER_KERNEL_BEARER_TOKEN_FILE",
-        "/var/run/secrets/kernel-edge.jwt",
-    );
-    assert!(
-        ServeSubsystemsConfig::from_controller_config_and_env(&ctrl, |k| {
-            mixed_auth.get(k).map(|v| (*v).to_owned())
-        })
-        .is_err(),
-        "mixing SPIFFE mTLS with Bearer token must fail closed (K2 XOR)"
-    );
+    // 4b. Retired Bearer/auth-mode env vars fail closed across WS8a/WS8b/WS8c even when all five
+    //     SPIFFE mTLS env vars are also present (`K2` strict SPIFFE-only guard).
+    for (retired_key, retired_val) in [
+        (
+            "WORKSPACE_CONTROLLER_KERNEL_BEARER_TOKEN_FILE",
+            "/var/run/secrets/kernel-edge.jwt",
+        ),
+        ("WORKSPACE_CONTROLLER_KERNEL_AUTH_MODE", "bearer-loopback"),
+        ("WORKSPACE_CONTROLLER_KERNEL_AUTH_MODE", "spiffe-mtls"),
+        (
+            "WORKSPACE_CONTROLLER_KERNEL_CA_BUNDLE_FILE",
+            "/var/run/secrets/kernel-ca.pem",
+        ),
+        (
+            "WORKSPACE_CONTROLLER_KERNEL_CALLER_SUBJECT",
+            "workspace-controller",
+        ),
+    ] {
+        let mut mixed_auth = full_env.clone();
+        mixed_auth.insert(retired_key, retired_val);
+        assert!(
+            ServeSubsystemsConfig::from_controller_config_and_env(&ctrl, |k| {
+                mixed_auth.get(k).map(|v| (*v).to_owned())
+            })
+            .is_err(),
+            "retired env var {retired_key}={retired_val} must fail closed alongside SPIFFE mTLS"
+        );
+    }
 
     // 4c. Guard (3) (`SPEC.md` §7.2): partial kernel, SPIFFE, quiesce-tuning, or metering-tuning
     //     env vars must fail closed at startup rather than silently degrading to standalone mode.

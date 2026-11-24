@@ -1910,10 +1910,10 @@ pub enum GitTokenSourceConfig {
 
 /// Optional kernel Gate (`POST /v1/gate`) transport and mandatory Cell `KeyList` settings.
 ///
-/// Uses the shared [`KernelTransportConfig`] (`SpiffeMtls` primary over TLS 1.3; explicit opt-in
-/// loopback `BearerHttp` pre-`N51a`, strictly enforcing client-cert XOR Bearer exclusivity `K2`).
-/// Whenever kernel Gate is enabled, `kernel_key_list_file` is mandatory so every `200` receipt
-/// has its Ed25519 signature strictly verified and its `key` bound to the canonical request key.
+/// Uses the shared TLS 1.3 SPIFFE X.509-SVID mTLS [`KernelTransportConfig`] (`K2`, zero
+/// `Authorization` header). Whenever kernel Gate is enabled, `kernel_key_list_file` is mandatory
+/// so every `200` receipt has its Ed25519 signature strictly verified and its `key` bound to the
+/// canonical request key.
 ///
 /// Omitted (`None`) in standalone installations where `installation.core` is absent and all
 /// Streams declare `usesKernel: false`.
@@ -1933,7 +1933,7 @@ pub struct GitGateRuntimeConfig {
     pub token_source: GitTokenSourceConfig,
     /// `None` runs the Git webhook pipeline in standalone mode (`WS4b` + `WS7` checks posting
     /// `<statusContext>/check`, zero kernel calls); `Some` enables full kernel `POST /v1/gate`
-    /// over the shared kernel transport (`SpiffeMtls` primary).
+    /// over the shared TLS 1.3 SPIFFE X.509-SVID mTLS kernel transport.
     pub kernel_gate: Option<KernelGateEndpointConfig>,
     pub validation_options: ValidationOptions,
 }
@@ -1959,6 +1959,22 @@ impl GitGateRuntimeConfig {
     where
         F: Fn(&str) -> Option<String>,
     {
+        // Reject retired pre-N51a Bearer/auth-mode env vars unconditionally before any early
+        // Ok(None) return so direct library callers also fail closed in standalone/unset mode.
+        KernelTransportConfig::reject_retired_bearer_envs(&env_lookup).map_err(|err| match err {
+            KernelTransportError::AuthModeConflict => PipelineError::InvalidConfig {
+                field: "kernelAuth",
+                reason: "kernel Bearer token or non-SPIFFE CA bundle configuration is retired; kernel Gate requires TLS 1.3 SPIFFE X.509-SVID mTLS exclusively (K2)",
+            },
+            KernelTransportError::InvalidConfig { field, reason } => {
+                PipelineError::InvalidConfig { field, reason }
+            }
+            _ => PipelineError::InvalidConfig {
+                field: "kernelAuth",
+                reason: "retired kernel Bearer authentication environment variable is forbidden",
+            },
+        })?;
+
         let non_empty = |key: &str| -> Option<String> {
             env_lookup(key).and_then(|raw| {
                 let trimmed = raw.trim();
@@ -2103,27 +2119,19 @@ impl GitGateRuntimeConfig {
         };
 
         let raw_kernel_url = non_empty("WORKSPACE_CONTROLLER_KERNEL_API_URL");
-        let raw_auth_mode = non_empty("WORKSPACE_CONTROLLER_KERNEL_AUTH_MODE");
         let raw_svid_cert = non_empty("WORKSPACE_CONTROLLER_SPIFFE_SVID_CERT_FILE");
         let raw_svid_key = non_empty("WORKSPACE_CONTROLLER_SPIFFE_SVID_KEY_FILE");
         let raw_trust_bundle = non_empty("WORKSPACE_CONTROLLER_SPIFFE_TRUST_BUNDLE_FILE");
         let raw_controller_spiffe = non_empty("WORKSPACE_CONTROLLER_SPIFFE_CONTROLLER_ID");
         let raw_kernel_spiffe = non_empty("WORKSPACE_CONTROLLER_SPIFFE_KERNEL_ID");
-        let raw_bearer_file = non_empty("WORKSPACE_CONTROLLER_KERNEL_BEARER_TOKEN_FILE");
-        let raw_ca_bundle = non_empty("WORKSPACE_CONTROLLER_KERNEL_CA_BUNDLE_FILE");
-        let raw_caller_subject = non_empty("WORKSPACE_CONTROLLER_KERNEL_CALLER_SUBJECT");
         let raw_key_list_file = non_empty("WORKSPACE_CONTROLLER_KERNEL_KEY_LIST_FILE");
 
         let any_kernel_field = raw_kernel_url.is_some()
-            || raw_auth_mode.is_some()
             || raw_svid_cert.is_some()
             || raw_svid_key.is_some()
             || raw_trust_bundle.is_some()
             || raw_controller_spiffe.is_some()
             || raw_kernel_spiffe.is_some()
-            || raw_bearer_file.is_some()
-            || raw_ca_bundle.is_some()
-            || raw_caller_subject.is_some()
             || raw_key_list_file.is_some();
 
         let kernel_gate = if any_kernel_field {
@@ -2145,7 +2153,7 @@ impl GitGateRuntimeConfig {
             .map_err(|err| match err {
                 KernelTransportError::AuthModeConflict => PipelineError::InvalidConfig {
                     field: "kernelAuth",
-                    reason: "cannot combine SPIFFE mTLS with Bearer token or CA bundle settings (K2 XOR)",
+                    reason: "kernel Bearer token or non-SPIFFE CA bundle configuration is retired; kernel Gate requires TLS 1.3 SPIFFE X.509-SVID mTLS exclusively (K2)",
                 },
                 KernelTransportError::InvalidConfig { field, reason } => {
                     PipelineError::InvalidConfig { field, reason }
@@ -2155,12 +2163,6 @@ impl GitGateRuntimeConfig {
                     reason: "invalid kernel Gate transport configuration",
                 },
             })?;
-            if kernel_transport.caller_subject().is_none() {
-                return Err(PipelineError::InvalidConfig {
-                    field: "callerSubject",
-                    reason: "WORKSPACE_CONTROLLER_KERNEL_CALLER_SUBJECT is required in bearer-loopback mode to bind Gate receipts",
-                });
-            }
             Some(KernelGateEndpointConfig {
                 kernel_transport,
                 kernel_key_list_file,
@@ -2194,10 +2196,10 @@ impl GitGateRuntimeConfig {
 }
 
 /// Spawns the production `WS8a` Git webhook server wired to [`ForgejoGitAdapter`], optional
-/// [`MtlsHttpKernelGateClient`] (lazy-loading + hot-reloading SPIFFE X.509 mTLS from CSI disk
-/// mounts or explicit loopback `BearerHttp` via [`KernelTransportConfig`] with mandatory Cell
-/// `KeyList` verification; omitted in standalone mode), and composite [`LivePreGateHook`] uniting
-/// `WS7` detached prune verification and `WS8b` K4 `stream-open` quiesce verification.
+/// [`MtlsHttpKernelGateClient`] (lazy-loading + hot-reloading TLS 1.3 SPIFFE X.509-SVID mTLS from
+/// CSI disk mounts via [`KernelTransportConfig`] with mandatory Cell `KeyList` verification;
+/// omitted in standalone mode), and composite [`LivePreGateHook`] uniting `WS7` detached prune
+/// verification and `WS8b` K4 `stream-open` quiesce verification.
 pub async fn start_git_gate_webhook_server(
     config: GitGateRuntimeConfig,
     kube_prune_context: Option<(kube::Client, LifecycleConfig)>,

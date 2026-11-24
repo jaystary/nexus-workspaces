@@ -38,9 +38,8 @@ All installation-specific values come from strict-YAML configuration or environm
 - `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` (used verbatim) / `OTEL_EXPORTER_OTLP_ENDPOINT` (base `http://` URL; `/v1/traces` appended automatically; unset = Mode C without export)
 - `OTEL_SERVICE_NAME` (default: `workspace-controller`)
 - `OTEL_EXPORTER_OTLP_HEADERS` (optional W3C baggage `k=v,...` with percent-decoding, redacted in logs and `Debug`)
-- `WORKSPACE_CONTROLLER_KERNEL_AUTH_MODE` (`spiffe-mtls` default over `https://`; `bearer-loopback` explicit opt-in restricted strictly to numeric loopback plain `http://127.0.0.1` / `http://[::1]` test harnesses — production `https://` never falls back to Bearer mode)
-- `WORKSPACE_CONTROLLER_KERNEL_KEY_LIST_FILE` (mandatory whenever kernel `POST /v1/gate` is enabled; JSON Cell `KeyList` validated strictly against weak/small-order Ed25519 keys via `ed25519-dalek`)
-- `WORKSPACE_CONTROLLER_KERNEL_CALLER_SUBJECT` (required in `bearer-loopback` mode for Gate receipt `key` binding; in `spiffe-mtls` mode the pinned controller SPIFFE ID is used automatically)
+- `WORKSPACE_CONTROLLER_SPIFFE_SVID_CERT_FILE`, `WORKSPACE_CONTROLLER_SPIFFE_SVID_KEY_FILE`, `WORKSPACE_CONTROLLER_SPIFFE_TRUST_BUNDLE_FILE`, `WORKSPACE_CONTROLLER_SPIFFE_CONTROLLER_ID`, `WORKSPACE_CONTROLLER_SPIFFE_KERNEL_ID` (required whenever any kernel subsystem is enabled; kernel Client API connections strictly enforce TLS 1.3 SPIFFE X.509-SVID mTLS over `https://` with zero `Authorization` header, and retired pre-`N51a` Bearer env vars `WORKSPACE_CONTROLLER_KERNEL_AUTH_MODE`, `WORKSPACE_CONTROLLER_KERNEL_BEARER_TOKEN_FILE`, `WORKSPACE_CONTROLLER_KERNEL_CA_BUNDLE_FILE`, and `WORKSPACE_CONTROLLER_KERNEL_CALLER_SUBJECT` are refused fail-closed at startup in both kernel and standalone modes)
+- `WORKSPACE_CONTROLLER_KERNEL_KEY_LIST_FILE` (mandatory whenever kernel `POST /v1/gate` is enabled; JSON Cell `KeyList` validated strictly against weak/small-order Ed25519 keys via `ed25519-dalek`; receipt `key` binding automatically uses `WORKSPACE_CONTROLLER_SPIFFE_CONTROLLER_ID`)
 
 ## Probes, Metrics, TLS, and Leader Election
 
@@ -58,14 +57,17 @@ All installation-specific values come from strict-YAML configuration or environm
 
 ## Live Kernel Binary Verification
 
-`make pre-ci` stays strictly offline (CI runners have no private `nexus_v2` repository clone). To verify ALL five controller kernel calls (`POST /v1/gate` via `#140` forge facts, `POST /v1/usage-append` `#138`, `POST /v1/stream-open`, `/v1/stream-quiesce`, `/v1/stream-resume` `#139`) end-to-end over real TLS 1.3 SPIFFE X.509-SVID mTLS (`#137`) against compiled `nexus_v2@1f31601` binaries (`kernel-node` and `key-stand-in`) and verify the upstream `openapi.json` SHA-256 against `fixtures/kernel-contract/kernel-pin.json`:
+`make pre-ci` stays strictly offline (CI runners have no private `nexus_v2` repository clone). To verify ALL five controller kernel calls (`POST /v1/gate` via `#140` forge facts, `POST /v1/usage-append` `#138`, `POST /v1/stream-open`, `/v1/stream-quiesce`, `/v1/stream-resume` `#139`) end-to-end over real TLS 1.3 SPIFFE X.509-SVID mTLS (`#137`) against the handed-over `nexus_v2` release binaries pinned in `fixtures/kernel-contract/kernel-pin.json` (auto-discovered at `/opt/nexus-kernel/<pinned_commit>/`, or overridden via `KERNEL_HANDOVER_DIR` / `NEXUS_LIVE_*`) and verify all binary and upstream `openapi.json` SHA-256 digests fail-closed:
 
 ```sh
-NEXUS_LIVE_KERNEL_NODE_BIN=/path/to/kernel-node \
-NEXUS_LIVE_KEY_STAND_IN_BIN=/path/to/key-stand-in \
-NEXUS_V2_OPENAPI_JSON=/path/to/kernel/crates/kernel-node/openapi.json \
+# Uses /opt/nexus-kernel/<pinned_commit>/ automatically when present:
 make verify-kernel-live
+
+# Or point to an explicit handover directory:
+KERNEL_HANDOVER_DIR=/opt/nexus-kernel/<commit> make verify-kernel-live
 ```
+
+For full dual-plane (Standalone + Kernel-Integrated) k3s + vCluster verification, run `make e2e-sandbox` (see `../harness/README.md` for workflow `e2e-*` namespace prefix enforcement vs manual build-server slot namespaces `E2E_NAMESPACE=agentN`).
 
 ## Operating in Mode C
 
