@@ -855,12 +855,14 @@ class AdminSnapshotTests(unittest.TestCase):
             self.assertTrue(any("W32_SNAP_UNPINNED" in m for m in v), v)
 
     def test_dry_run_drill_and_edge_case_runner_scenarios(self) -> None:
-        report = DRILL.run_dry_run_drill()
-        self.assertEqual(report["status"], "pass")
-        self.assertEqual(report["sqlite_wal_background_sanity"]["integrity_check"], "ok")
-        self.assertTrue(report["sqlite_wal_background_sanity"]["wal_present_during_backup"])
-        for scenario, outcome in report["runner_scenarios"].items():
-            self.assertEqual(outcome, "pass", f"scenario {scenario} failed")
+        for fixture_arg in (None, FIXTURES_DIR / "suedlicht"):
+            with self.subTest(fixture_dir=fixture_arg):
+                report = DRILL.run_dry_run_drill(fixture_dir=fixture_arg)
+                self.assertEqual(report["status"], "pass")
+                self.assertEqual(report["sqlite_wal_background_sanity"]["integrity_check"], "ok")
+                self.assertTrue(report["sqlite_wal_background_sanity"]["wal_present_during_backup"])
+                for scenario, outcome in report["runner_scenarios"].items():
+                    self.assertEqual(outcome, "pass", f"scenario {scenario} failed")
 
         # Additional L4 / M2 / L1 edge-case runner tests against mock TLS + WebSocket K8s API.
         inst_p = FIXTURES_DIR / "nordwerk" / "installation.yaml"

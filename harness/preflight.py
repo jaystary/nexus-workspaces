@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict, dataclass
+import ipaddress
 import json
 from pathlib import Path
 import re
@@ -12,7 +13,7 @@ import shlex
 import subprocess
 import sys
 from typing import Any, Callable, Sequence
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 import yaml
 from jsonschema import Draft202012Validator, SchemaError
@@ -52,14 +53,49 @@ REQUIRED_HOST_IDS = frozenset(
 )
 
 ALLOWED_VERBS = frozenset({"get", "list", "head", "query"})
-ALLOWED_KUBECTL_SUBCOMMANDS = frozenset(
-    {"get", "describe", "version", "api-resources", "api-versions"}
-)
+# Strict read-only kubectl allowlist scoped strictly to what preflight-checks.yaml uses:
+# only `get` (no `describe`), no `-A`/`--all-namespaces`, and an explicit resource allowlist
+# (excluding `all`, `pods`, `secrets`, and unrestricted `configmaps`).
+ALLOWED_KUBECTL_SUBCOMMANDS = frozenset({"get"})
 FORBIDDEN_KUBECTL_RESOURCES = frozenset({"secret", "secrets"})
+ALLOWED_KUBECTL_RESOURCES = frozenset(
+    {
+        "namespace",
+        "namespaces",
+        "node",
+        "nodes",
+        "daemonset",
+        "daemonsets",
+        "statefulset",
+        "statefulsets",
+        "deployment",
+        "deployments",
+        "service",
+        "services",
+        "endpoints",
+        "crd",
+        "crds",
+        "customresourcedefinition",
+        "customresourcedefinitions",
+        "ec2nodeclasses.karpenter.k8s.aws",
+        "runtimeclass",
+        "runtimeclasses",
+        "gateways.gateway.networking.k8s.io",
+        "storageclass",
+        "storageclasses",
+        "volumesnapshotclasses.snapshot.storage.k8s.io",
+        "csidriver",
+        "csidrivers",
+        "lease",
+        "leases",
+    }
+)
+# `configmap` is needed only by `core-spire-server-and-agent` to verify the SPIRE trust-bundle
+# ConfigMap exists in the trust-root namespace; restrict it strictly to `-n <ns>` with `-o name`
+# so no ConfigMap `.data`/`.binaryData` can ever be read.
+METADATA_ONLY_KUBECTL_RESOURCES = frozenset({"configmap", "configmaps"})
 ALLOWED_KUBECTL_BOOL_FLAGS = frozenset(
     {
-        "-A",
-        "--all-namespaces",
         "--no-headers",
         "--show-labels",
         "--ignore-not-found",
@@ -78,8 +114,12 @@ ALLOWED_KUBECTL_VALUE_FLAGS = frozenset(
         "--field-selector",
     }
 )
+ALLOWED_KUBECTL_OUTPUT_LITERAL_FORMATS = frozenset({"json", "yaml", "name", "wide"})
+ALLOWED_KUBECTL_OUTPUT_INLINE_PREFIXES: tuple[str, ...] = ("jsonpath=", "custom-columns=")
 
-# Exact (service, action) allowlist matching read-only cloud probes in preflight-checks.yaml.
+# Exact (service, action) allowlist and per-action flag allowlists matching preflight-checks.yaml.
+# `--endpoint-url`, `--profile`, and `--cli-input-*` are intentionally excluded so signed requests
+# cannot be redirected or fed local files.
 ALLOWED_AWS_COMMANDS: frozenset[tuple[str, str]] = frozenset(
     {
         ("eks", "describe-cluster"),
@@ -90,25 +130,61 @@ ALLOWED_AWS_COMMANDS: frozenset[tuple[str, str]] = frozenset(
 ALLOWED_AWS_GLOBAL_VALUE_FLAGS = frozenset(
     {
         "--region",
-        "--profile",
         "--output",
-        "--endpoint-url",
         "--ca-bundle",
         "--cli-read-timeout",
         "--cli-connect-timeout",
     }
 )
+ALLOWED_AWS_OUTPUT_FORMATS = frozenset({"json", "text", "table", "yaml"})
 ALLOWED_AWS_GLOBAL_BOOL_FLAGS = frozenset({"--no-paginate", "--no-cli-pager"})
+ALLOWED_AWS_ACTION_SINGLE_VALUE_FLAGS: dict[tuple[str, str], frozenset[str]] = {
+    ("eks", "describe-cluster"): frozenset({"--name", "--query"}),
+    ("ec2", "describe-instances"): frozenset({"--query"}),
+    ("bcm-data-exports", "get-export"): frozenset({"--export-arn", "--query"}),
+}
+ALLOWED_AWS_ACTION_MULTI_VALUE_FLAGS: dict[tuple[str, str], frozenset[str]] = {
+    ("eks", "describe-cluster"): frozenset(),
+    ("ec2", "describe-instances"): frozenset({"--filters"}),
+    ("bcm-data-exports", "get-export"): frozenset(),
+}
 
-# Strict read-only allowlist for curl flags (no data, upload, config-file, or insecure flags).
-ALLOWED_CURL_SHORT_BOOL_CHARS = frozenset({"f", "s", "S", "I", "L"})
-ALLOWED_CURL_LONG_BOOL_FLAGS = frozenset(
-    {"--fail", "--silent", "--show-error", "--head", "--location"}
-)
+# Strict read-only allowlist for curl flags (no data, upload, config-file, redirect, DNS override,
+# or insecure flags; `-H`/`--header` values starting with `@` are refused).
+ALLOWED_CURL_SHORT_BOOL_CHARS = frozenset({"f", "s", "S", "I"})
+ALLOWED_CURL_LONG_BOOL_FLAGS = frozenset({"--fail", "--silent", "--show-error", "--head"})
 ALLOWED_CURL_VALUE_FLAGS = frozenset(
-    {"--max-time", "--connect-timeout", "--cacert", "--resolve", "--header", "-H"}
+    {"--max-time", "--connect-timeout", "--cacert", "--header", "-H"}
 )
+CURL_HEADER_FLAGS = frozenset({"-H", "--header"})
 ALLOWED_CURL_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+# Plain `http://` is refused everywhere except this named in-cluster Prometheus/Mimir catalog entry
+# (`installation.core.metricsQuery` allows `httpOrHttpsUrl` in installation.schema.json).
+CURL_HTTP_ALLOWED_CHECK_IDS = frozenset({"core-host-ceiling-alerts"})
+ALLOWED_CURL_URL_BASE_PLACEHOLDERS = frozenset(
+    {"identity.issuer", "git.apiUrl", "registry.url", "core.metricsQuery"}
+)
+FORBIDDEN_CURL_HOSTNAMES = frozenset(
+    {
+        "localhost",
+        "ip6-localhost",
+        "ip6-loopback",
+        "metadata.google.internal",
+        "metadata",
+        "instance-data",
+        "instance-data.ec2.internal",
+    }
+)
+# AWS EC2 link-local ULA prefix covers IPv6 IMDS (fd00:ec2::254), EKS Pod Identity (fd00:ec2::23),
+# VPC DNS (fd00:ec2::253), and Time Sync (fd00:ec2::123).
+AWS_EC2_LOCAL_IPV6 = ipaddress.IPv6Network("fd00:ec2::/32")
+IPV4_THIS_NETWORK = ipaddress.IPv4Network("0.0.0.0/8")
+IPV6_NAT64_WELL_KNOWN = ipaddress.IPv6Network("64:ff9b::/96")
+BRACKETED_IPV6_NETLOC_RE = re.compile(r"^\[([0-9a-fA-F:.]+)\](?::([0-9]{1,5}))?$")
+STRICT_NON_IPV6_HOST_RE = re.compile(r"^[a-z0-9.-]+$")
+NUMERIC_IPV4_LABEL_RE = re.compile(r"^(?:0[xX][0-9a-fA-F]+|[0-9]+)$")
+AWS_REGION_RE = re.compile(r"^[a-z0-9-]+$")
+CURL_BASE_PLACEHOLDER_RE = re.compile(r"^\{\{([a-zA-Z][a-zA-Z0-9._-]*)\}\}(.*)$")
 
 SHELL_CONTROL_TOKENS = frozenset({";", "|", "||", "&&", "&", ">", ">>", "<", "<<", "$(", "`"})
 PLACEHOLDER_RE = re.compile(r"\{\{([a-zA-Z][a-zA-Z0-9._-]*)\}\}")
@@ -301,26 +377,94 @@ def _validate_kubectl_raw_path(raw_path: str) -> list[str]:
     ]
 
 
-def _validate_kubectl_resource_arg(arg: str) -> list[str]:
+def _validate_kubectl_output_value(val: str) -> list[str]:
+    """Allows only safe non-file kubectl output formats (no *-file or templatefile local file reads)."""
+    if not val:
+        return ["kubectl -o/--output value must not be empty"]
+    if val in ALLOWED_KUBECTL_OUTPUT_LITERAL_FORMATS:
+        return []
+    for prefix in ALLOWED_KUBECTL_OUTPUT_INLINE_PREFIXES:
+        if val.startswith(prefix):
+            inline_expr = val[len(prefix) :]
+            if not inline_expr.strip():
+                return [f"kubectl -o/--output {prefix!r} requires a non-empty inline expression"]
+            return []
+    return [
+        f"kubectl -o/--output value {val!r} is not in read-only allowlist "
+        "(allowed: json, yaml, name, wide, or inline jsonpath=<expr> / custom-columns=<spec>)"
+    ]
+
+
+def _validate_kubectl_resource_type(res_type: str) -> tuple[bool, list[str]]:
+    """Validates a single kubectl resource type token. Returns (is_metadata_only, errors)."""
+    lowered = res_type.strip().lower()
+    if not lowered:
+        return False, ["empty kubectl resource type"]
+    base_resource = lowered.split(".", 1)[0]
+    if base_resource in FORBIDDEN_KUBECTL_RESOURCES:
+        return False, [
+            f"kubectl resource argument {res_type!r} references forbidden secret resource {base_resource!r}"
+        ]
+    if lowered in ALLOWED_KUBECTL_RESOURCES:
+        return False, []
+    if lowered in METADATA_ONLY_KUBECTL_RESOURCES:
+        return True, []
+    return False, [
+        f"kubectl resource type {res_type!r} is not in catalog read-only allowlist"
+    ]
+
+
+def _validate_kubectl_get_positionals(
+    extra_positionals: Sequence[str],
+) -> tuple[bool, list[str]]:
+    """Validates `kubectl get` target resources strictly against the catalog resource allowlist."""
     errors: list[str] = []
-    for part in arg.split(","):
-        cleaned = part.strip()
-        if not cleaned:
-            continue
-        res_head = cleaned.split("/", 1)[0]
-        base_resource = res_head.split(".", 1)[0].lower()
-        if base_resource in FORBIDDEN_KUBECTL_RESOURCES:
+    has_metadata_only = False
+    if not extra_positionals:
+        return False, errors
+
+    if any("/" in arg for arg in extra_positionals):
+        # Type/name form: every positional must be `<allowed-type>/<name>` (no mixed forms).
+        for arg in extra_positionals:
+            if "," in arg or arg.count("/") != 1:
+                errors.append(
+                    f"kubectl resource argument {arg!r} must be a single <type>/<name> pair"
+                )
+                continue
+            res_type, res_name = arg.split("/", 1)
+            if not res_name.strip():
+                errors.append(f"kubectl resource argument {arg!r} is missing an object name")
+                continue
+            is_meta, res_errs = _validate_kubectl_resource_type(res_type)
+            has_metadata_only = has_metadata_only or is_meta
+            errors.extend(res_errs)
+        return has_metadata_only, errors
+
+    # `<type[,type...]>` followed by zero or more object names (object names must not contain `/` or `,`).
+    type_parts = [part.strip() for part in extra_positionals[0].split(",")]
+    if not type_parts or any(not part for part in type_parts):
+        errors.append(f"invalid kubectl resource list {extra_positionals[0]!r}")
+    else:
+        for res_type in type_parts:
+            is_meta, res_errs = _validate_kubectl_resource_type(res_type)
+            has_metadata_only = has_metadata_only or is_meta
+            errors.extend(res_errs)
+
+    for name_arg in extra_positionals[1:]:
+        if "/" in name_arg or "," in name_arg or not name_arg.strip():
             errors.append(
-                f"kubectl resource argument {arg!r} references forbidden secret resource {base_resource!r}"
+                f"invalid kubectl object name argument {name_arg!r} after resource type {extra_positionals[0]!r}"
             )
-    return errors
+    return has_metadata_only, errors
 
 
 def _validate_kubectl_args(args: Sequence[str]) -> list[str]:
-    """Strict allowlist for kubectl subcommands, flags, --raw paths, and resource arguments."""
+    """Strict allowlist for kubectl subcommands, flags, -o/--output values, --raw paths, and catalog resources."""
     errors: list[str] = []
     positionals: list[str] = []
     saw_raw = False
+    has_namespace = False
+    output_values: list[str] = []
     idx = 0
     after_double_dash = False
     n = len(args)
@@ -368,12 +512,23 @@ def _validate_kubectl_args(args: Sequence[str]) -> list[str]:
 
         if flag_name in ALLOWED_KUBECTL_VALUE_FLAGS:
             if "=" in tok:
+                val = tok.split("=", 1)[1]
                 idx += 1
-            elif idx + 1 >= n:
+            elif idx + 1 >= n or args[idx + 1].startswith("-"):
                 errors.append(f"kubectl flag {flag_name!r} missing value")
                 idx += 1
+                continue
             else:
+                val = args[idx + 1]
                 idx += 2
+
+            if not val.strip():
+                errors.append(f"kubectl flag {flag_name!r} value must not be empty")
+            elif flag_name in {"-o", "--output"}:
+                output_values.append(val)
+                errors.extend(_validate_kubectl_output_value(val))
+            elif flag_name in {"-n", "--namespace"}:
+                has_namespace = True
             continue
 
         errors.append(f"kubectl flag {tok!r} is not in read-only allowlist")
@@ -385,30 +540,218 @@ def _validate_kubectl_args(args: Sequence[str]) -> list[str]:
         return errors
 
     extra_positionals = positionals[1:]
-    if subcmd in {"get", "describe"}:
-        if subcmd == "describe" and saw_raw:
-            errors.append("kubectl describe does not support --raw")
-        if not extra_positionals and not saw_raw:
-            errors.append(f"kubectl {subcmd} missing target resource")
-        for res_arg in extra_positionals:
-            errors.extend(_validate_kubectl_resource_arg(res_arg))
-    else:
-        if saw_raw:
-            errors.append(f"kubectl {subcmd} does not allow --raw")
+    if saw_raw:
         if extra_positionals:
             errors.append(
-                f"kubectl {subcmd} does not allow positional arguments: {extra_positionals!r}"
+                f"kubectl get --raw does not allow positional resource arguments: {extra_positionals!r}"
             )
+    else:
+        if not extra_positionals:
+            errors.append("kubectl get missing target resource")
+        else:
+            has_metadata_only, res_errors = _validate_kubectl_get_positionals(extra_positionals)
+            errors.extend(res_errors)
+            if has_metadata_only:
+                if not has_namespace:
+                    errors.append(
+                        "kubectl get configmap requires an explicit -n/--namespace scope"
+                    )
+                if not output_values or not all(v == "name" for v in output_values):
+                    errors.append(
+                        "kubectl get configmap is restricted to `-o name` metadata-only output"
+                    )
 
     return errors
 
 
-def _validate_curl_args(args: Sequence[str]) -> list[str]:
+def _is_noncanonical_numeric_ipv4(host: str) -> bool:
+    """Detects decimal/octal/hex/short-form numeric IPv4 tricks (e.g. 2130706433, 0x7f000001, 0177.0.0.1, 127.1)."""
+    labels = host.split(".")
+    if not (1 <= len(labels) <= 4):
+        return False
+    return all(NUMERIC_IPV4_LABEL_RE.fullmatch(label) is not None for label in labels)
+
+
+def _ip_is_forbidden_curl_target(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Rejects loopback, link-local, unspecified, multicast, 0.0.0.0/8, AWS EC2 local IPv6 (fd00:ec2::/32), and mapped/NAT64 forms."""
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip in AWS_EC2_LOCAL_IPV6:
+            return True
+        if ip.ipv4_mapped is not None:
+            return _ip_is_forbidden_curl_target(ip.ipv4_mapped)
+        if ip in IPV6_NAT64_WELL_KNOWN:
+            embedded_v4 = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+            return _ip_is_forbidden_curl_target(embedded_v4)
+        return ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast
+    return (
+        ip.is_loopback
+        or ip.is_link_local
+        or ip.is_unspecified
+        or ip.is_multicast
+        or ip in IPV4_THIS_NETWORK
+    )
+
+
+def _validate_curl_url(
+    url: str,
+    *,
+    check_id: str | None = None,
+    allow_placeholders: bool = False,
+) -> list[str]:
+    """Enforces HTTPS-by-default (named HTTP opt-in only), no loopback/link-local/IMDS/globbing or disguised IP hosts."""
+    if not url or any(ch.isspace() or ord(ch) < 32 for ch in url):
+        return [f"invalid curl URL {url!r}"]
+
+    allow_plain_http = check_id in CURL_HTTP_ALLOWED_CHECK_IDS
+    concrete_url = url
+
+    if allow_placeholders:
+        base_match = CURL_BASE_PLACEHOLDER_RE.fullmatch(url)
+        if base_match:
+            param_name, rest = base_match.group(1), base_match.group(2)
+            if param_name not in ALLOWED_CURL_URL_BASE_PLACEHOLDERS:
+                return [
+                    f"curl URL base placeholder {{{{{param_name}}}}} is not in read-only allowlist"
+                ]
+            if rest and not rest.startswith("/"):
+                return [f"curl URL template {url!r} must append a '/' path to base placeholder"]
+            placeholder_scheme = (
+                "http" if param_name == "core.metricsQuery" and allow_plain_http else "https"
+            )
+            concrete_url = f"{placeholder_scheme}://placeholder.example.invalid" + PLACEHOLDER_RE.sub(
+                "placeholder", rest
+            )
+        elif "{{" in url:
+            if not (
+                url.lower().startswith("https://")
+                or (allow_plain_http and url.lower().startswith("http://"))
+            ):
+                return [f"curl URL template {url!r} must use an allowed scheme"]
+            concrete_url = re.sub(r":\{\{[a-zA-Z][a-zA-Z0-9._-]*\}\}", ":443", url)
+            concrete_url = PLACEHOLDER_RE.sub("placeholder", concrete_url)
+
+    # Reject any remaining `{`/`}` (curl brace globbing or unexpanded placeholders) and backslashes.
+    if "{" in concrete_url or "}" in concrete_url:
+        return [
+            f"curl URL {url!r} must not contain unexpanded placeholders or brace globbing"
+        ]
+    if "\\" in concrete_url:
+        return [f"curl URL {url!r} must not contain backslash characters"]
+
+    try:
+        parsed = urlsplit(concrete_url)
+    except ValueError as exc:
+        return [f"unparseable curl URL {url!r}: {exc}"]
+
+    scheme = parsed.scheme.lower()
+    allowed_schemes = {"https", "http"} if allow_plain_http else {"https"}
+    if scheme not in allowed_schemes:
+        return [
+            f"curl URL {url!r} uses disallowed scheme {scheme!r} "
+            f"(allowed: {sorted(allowed_schemes)})"
+        ]
+
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return [f"curl URL {url!r} must not embed userinfo credentials"]
+
+    if any(ch in part for part in (parsed.path, parsed.query, parsed.fragment) for ch in "[]"):
+        return [f"curl URL {url!r} must not contain bracket range globbing in path/query/fragment"]
+
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        return [f"curl URL {url!r} has invalid port: {exc}"]
+
+    if "%" in parsed.netloc:
+        return [f"curl URL {url!r} must not contain percent-encoded host or IPv6 zone IDs"]
+
+    if "[" in parsed.netloc or "]" in parsed.netloc:
+        # Brackets in netloc are valid ONLY for a full literal IPv6 host (never curl `[a-b]` range globs).
+        ipv6_match = BRACKETED_IPV6_NETLOC_RE.fullmatch(parsed.netloc)
+        if not ipv6_match:
+            return [
+                f"curl URL {url!r} contains disallowed bracket globbing or malformed IPv6 netloc"
+            ]
+        raw_host = ipv6_match.group(1)
+        try:
+            ip: ipaddress.IPv4Address | ipaddress.IPv6Address = ipaddress.IPv6Address(raw_host)
+        except ValueError:
+            return [f"curl URL {url!r} contains invalid bracketed IPv6 host {raw_host!r}"]
+        if _ip_is_forbidden_curl_target(ip):
+            return [
+                f"curl URL {url!r} targets forbidden loopback/link-local/IMDS/unspecified IP {raw_host!r}"
+            ]
+        return []
+
+    raw_host = parsed.hostname
+    if not raw_host:
+        return [f"curl URL {url!r} is missing a host"]
+
+    host = raw_host.lower().rstrip(".")
+    if not host or not STRICT_NON_IPV6_HOST_RE.fullmatch(host):
+        return [f"curl URL {url!r} contains invalid hostname characters in {raw_host!r}"]
+
+    if (
+        host in FORBIDDEN_CURL_HOSTNAMES
+        or host.endswith(".localhost")
+        or host.endswith(".localdomain")
+        or (
+            host.startswith("instance-data.")
+            and (host.endswith(".compute.internal") or host.endswith(".ec2.internal"))
+        )
+    ):
+        return [f"curl URL {url!r} targets forbidden loopback/metadata host {raw_host!r}"]
+
+    try:
+        ip_v4 = ipaddress.ip_address(host)
+    except ValueError:
+        if _is_noncanonical_numeric_ipv4(host):
+            return [
+                f"curl URL {url!r} uses non-canonical numeric IPv4 host {raw_host!r}"
+            ]
+    else:
+        if _ip_is_forbidden_curl_target(ip_v4):
+            return [
+                f"curl URL {url!r} targets forbidden loopback/link-local/IMDS/unspecified IP {raw_host!r}"
+            ]
+
+    return []
+
+
+def _validate_curl_header_value(val: str) -> list[str]:
+    if not val.strip():
+        return ["curl -H/--header value must not be empty"]
+    if val.lstrip().startswith("@"):
+        return [
+            f"curl -H/--header value {val!r} must not start with '@' (local file read)"
+        ]
+    return []
+
+
+def _validate_curl_args(
+    args: Sequence[str],
+    *,
+    check_id: str | None = None,
+    allow_placeholders: bool = False,
+) -> list[str]:
     errors: list[str] = []
+    urls: list[str] = []
     idx = 0
-    while idx < len(args):
+    after_double_dash = False
+    n = len(args)
+
+    while idx < n:
         tok = args[idx]
+        if after_double_dash:
+            urls.append(tok)
+            idx += 1
+            continue
+        if tok == "--":
+            after_double_dash = True
+            idx += 1
+            continue
         if not tok.startswith("-") or tok == "-":
+            urls.append(tok)
             idx += 1
             continue
 
@@ -421,17 +764,31 @@ def _validate_curl_args(args: Sequence[str]) -> list[str]:
 
         if flag_name in ALLOWED_CURL_VALUE_FLAGS:
             if "=" in tok:
+                if flag_name == "-H":
+                    errors.append(
+                        f"curl flag {tok!r} must pass header as separate token `-H <header>`"
+                    )
+                    idx += 1
+                    continue
+                val = tok.split("=", 1)[1]
                 idx += 1
-            elif idx + 1 >= len(args):
+            elif idx + 1 >= n:
                 errors.append(f"curl flag {flag_name!r} missing value")
                 idx += 1
+                continue
             else:
+                val = args[idx + 1]
                 idx += 2
+
+            if flag_name in CURL_HEADER_FLAGS:
+                errors.extend(_validate_curl_header_value(val))
+            elif not val.strip() or val.startswith("-"):
+                errors.append(f"curl flag {flag_name!r} has invalid value {val!r}")
             continue
 
         if tok in {"-X", "--request"}:
-            if idx + 1 >= len(args) or args[idx + 1].upper() not in ALLOWED_CURL_METHODS:
-                method = args[idx + 1] if idx + 1 < len(args) else "<missing>"
+            if idx + 1 >= n or args[idx + 1].upper() not in ALLOWED_CURL_METHODS:
+                method = args[idx + 1] if idx + 1 < n else "<missing>"
                 errors.append(f"forbidden curl HTTP method {method!r}")
             idx += 2
             continue
@@ -459,16 +816,63 @@ def _validate_curl_args(args: Sequence[str]) -> list[str]:
         errors.append(f"curl flag {tok!r} is not in read-only allowlist")
         idx += 1
 
+    if len(urls) != 1:
+        errors.append(f"curl command must specify exactly one URL (found {len(urls)})")
+    else:
+        errors.extend(
+            _validate_curl_url(
+                urls[0],
+                check_id=check_id,
+                allow_placeholders=allow_placeholders,
+            )
+        )
+
     return errors
 
 
-def _validate_aws_args(args: Sequence[str]) -> list[str]:
+def _validate_aws_flag_value(
+    flag_name: str,
+    val: str,
+    *,
+    allow_placeholders: bool = False,
+) -> list[str]:
+    if not val.strip():
+        return [f"aws flag {flag_name!r} value must not be empty"]
+    lowered = val.strip().lower()
+    if any(scheme in lowered for scheme in ("file://", "fileb://", "http://", "https://")):
+        return [
+            f"aws flag {flag_name!r} value {val!r} must not reference file://, fileb://, http://, or https:// URLs"
+        ]
+    if flag_name == "--output":
+        if not (allow_placeholders and "{{" in val):
+            if lowered not in ALLOWED_AWS_OUTPUT_FORMATS:
+                return [
+                    f"aws --output value {val!r} is not in allowlist "
+                    f"{sorted(ALLOWED_AWS_OUTPUT_FORMATS)}"
+                ]
+    if flag_name == "--region":
+        if not (allow_placeholders and "{{" in val):
+            if not AWS_REGION_RE.fullmatch(val.strip()):
+                return [f"aws --region value {val!r} contains disallowed characters"]
+    return []
+
+
+def _validate_aws_args(
+    args: Sequence[str],
+    *,
+    allow_placeholders: bool = False,
+) -> list[str]:
     errors: list[str] = []
     positional: list[str] = []
     idx = 0
     n = len(args)
+
+    # Phase 1: parse global flags preceding `<service> <action>`.
     while idx < n and len(positional) < 2:
         tok = args[idx]
+        if tok == "--":
+            errors.append("aws command must not use `--`")
+            return errors
         if not tok.startswith("-"):
             positional.append(tok)
             idx += 1
@@ -481,12 +885,18 @@ def _validate_aws_args(args: Sequence[str]) -> list[str]:
             continue
         if flag_name in ALLOWED_AWS_GLOBAL_VALUE_FLAGS:
             if "=" in tok:
+                val = tok.split("=", 1)[1]
                 idx += 1
-            elif idx + 1 >= n:
+            elif idx + 1 >= n or args[idx + 1].startswith("-"):
                 errors.append(f"aws flag {flag_name!r} missing value")
                 idx += 1
+                continue
             else:
+                val = args[idx + 1]
                 idx += 2
+            errors.extend(
+                _validate_aws_flag_value(flag_name, val, allow_placeholders=allow_placeholders)
+            )
             continue
         errors.append(f"aws global flag {tok!r} is not in read-only allowlist")
         idx += 1
@@ -495,15 +905,96 @@ def _validate_aws_args(args: Sequence[str]) -> list[str]:
         errors.append("aws command missing service/action")
         return errors
 
-    service, action = positional[0], positional[1]
-    if (service, action) not in ALLOWED_AWS_COMMANDS:
+    cmd_key = (positional[0], positional[1])
+    if cmd_key not in ALLOWED_AWS_COMMANDS:
         errors.append(
-            f"aws command `{service} {action}` is not in read-only allowlist"
+            f"aws command `{cmd_key[0]} {cmd_key[1]}` is not in read-only allowlist"
         )
+        return errors
+
+    # Phase 2: validate EVERY token after `<service> <action>` against global + per-action allowlists.
+    single_value_flags = (
+        ALLOWED_AWS_GLOBAL_VALUE_FLAGS | ALLOWED_AWS_ACTION_SINGLE_VALUE_FLAGS[cmd_key]
+    )
+    multi_value_flags = ALLOWED_AWS_ACTION_MULTI_VALUE_FLAGS[cmd_key]
+
+    while idx < n:
+        tok = args[idx]
+        if tok == "--":
+            errors.append("aws command must not use `--`")
+            idx += 1
+            continue
+        if not tok.startswith("-"):
+            errors.append(
+                f"unexpected positional argument {tok!r} for aws `{cmd_key[0]} {cmd_key[1]}`"
+            )
+            idx += 1
+            continue
+
+        flag_name = tok.split("=", 1)[0]
+        if flag_name in ALLOWED_AWS_GLOBAL_BOOL_FLAGS:
+            if "=" in tok:
+                errors.append(f"boolean aws flag {flag_name!r} does not take a value")
+            idx += 1
+            continue
+
+        if flag_name in single_value_flags:
+            if "=" in tok:
+                val = tok.split("=", 1)[1]
+                idx += 1
+            elif idx + 1 >= n or args[idx + 1].startswith("-"):
+                errors.append(f"aws flag {flag_name!r} missing value")
+                idx += 1
+                continue
+            else:
+                val = args[idx + 1]
+                idx += 2
+            errors.extend(
+                _validate_aws_flag_value(flag_name, val, allow_placeholders=allow_placeholders)
+            )
+            continue
+
+        if flag_name in multi_value_flags:
+            if "=" in tok:
+                val = tok.split("=", 1)[1]
+                errors.extend(
+                    _validate_aws_flag_value(
+                        flag_name, val, allow_placeholders=allow_placeholders
+                    )
+                )
+                idx += 1
+                continue
+            j = idx + 1
+            consumed = 0
+            while j < n and not args[j].startswith("-"):
+                errors.extend(
+                    _validate_aws_flag_value(
+                        flag_name, args[j], allow_placeholders=allow_placeholders
+                    )
+                )
+                consumed += 1
+                j += 1
+            if consumed == 0:
+                errors.append(f"aws flag {flag_name!r} missing value")
+                idx += 1
+            else:
+                idx = j
+            continue
+
+        errors.append(
+            f"aws flag {tok!r} is not in read-only allowlist for `{cmd_key[0]} {cmd_key[1]}`"
+        )
+        idx += 1
+
     return errors
 
 
-def validate_readonly_tokens(tokens: Sequence[str]) -> list[str]:
+def validate_readonly_tokens(
+    tokens: Sequence[str],
+    *,
+    check_id: str | None = None,
+    allow_placeholders: bool = False,
+) -> list[str]:
     """Single authoritative read-only allowlist used for both catalog validation and execution."""
     if not tokens:
         return ["empty probe command"]
@@ -519,9 +1010,13 @@ def validate_readonly_tokens(tokens: Sequence[str]) -> list[str]:
     if binary == "kubectl":
         errors.extend(_validate_kubectl_args(args))
     elif binary == "aws":
-        errors.extend(_validate_aws_args(args))
+        errors.extend(_validate_aws_args(args, allow_placeholders=allow_placeholders))
     elif binary == "curl":
-        errors.extend(_validate_curl_args(args))
+        errors.extend(
+            _validate_curl_args(
+                args, check_id=check_id, allow_placeholders=allow_placeholders
+            )
+        )
     else:
         errors.append(
             f"unsupported probe binary {binary!r}; expected kubectl, aws, or curl"
@@ -530,7 +1025,12 @@ def validate_readonly_tokens(tokens: Sequence[str]) -> list[str]:
     return errors
 
 
-def validate_readonly_command(command: str) -> list[str]:
+def validate_readonly_command(
+    command: str,
+    *,
+    check_id: str | None = None,
+    allow_placeholders: bool = False,
+) -> list[str]:
     errors: list[str] = []
     for bad in ("|", ";", "&&", ">", "<", "`", "$("):
         if bad in command:
@@ -541,7 +1041,11 @@ def validate_readonly_command(command: str) -> list[str]:
     except ValueError as exc:
         return [f"unparseable command {command!r}: {exc}"]
 
-    errors.extend(validate_readonly_tokens(tokens))
+    errors.extend(
+        validate_readonly_tokens(
+            tokens, check_id=check_id, allow_placeholders=allow_placeholders
+        )
+    )
     return errors
 
 
@@ -613,7 +1117,11 @@ def validate_preflight_dataset(data: dict[str, Any], schema: dict[str, Any]) -> 
                 errors.append(f"check[{idx}] ({cid}): probe.readOnly must be true")
             cmd = probe.get("command")
             if isinstance(cmd, str):
-                for cmd_err in validate_readonly_command(cmd):
+                for cmd_err in validate_readonly_command(
+                    cmd,
+                    check_id=cid if isinstance(cid, str) else None,
+                    allow_placeholders=True,
+                ):
                     errors.append(f"check[{idx}] ({cid}): {cmd_err}")
                 used_params = set(PLACEHOLDER_RE.findall(cmd))
                 declared_params = set(probe.get("parameters", []))
@@ -710,8 +1218,12 @@ def validate_doc_parity(doc_text: str, data: dict[str, Any]) -> list[str]:
     return errors
 
 
-def default_command_runner(argv: Sequence[str]) -> CommandResult:
-    violations = validate_readonly_tokens(argv)
+def default_command_runner(
+    argv: Sequence[str],
+    *,
+    check_id: str | None = None,
+) -> CommandResult:
+    violations = validate_readonly_tokens(argv, check_id=check_id)
     if violations:
         raise ReadOnlyViolationError("; ".join(violations))
     try:

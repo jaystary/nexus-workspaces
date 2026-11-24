@@ -24,7 +24,6 @@ vclusterChart:
   nextEligibleRelease:
     version: "0.38.0"
     releaseDate: "2026-11-17"
-    eligibleFrom: "2026-11-24"
     gitCommit: "85fed7e0d0c49d3cebda636e9be84b49985cd6a7"
     source: "https://github.com/loft-sh/vcluster/releases/tag/v0.38.0"
     configDiffSource: "https://github.com/loft-sh/vcluster/compare/v0.37.7...v0.38.0"

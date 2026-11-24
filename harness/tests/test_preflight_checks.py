@@ -8,6 +8,7 @@ import copy
 import io
 import json
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -339,6 +340,116 @@ class TestPreflightChecks(unittest.TestCase):
             "aws ec2 get-password-data --instance-id i-0123456789abcdef0",
             "aws lightsail get-instance-access-details --instance-name demo",
             "aws ecr get-login-password --region eu-central-1",
+            "kubectl get nodes -o go-template-file=/etc/passwd",
+            "kubectl get nodes -o jsonpath-file=/tmp/x",
+            "kubectl get nodes -o custom-columns-file=/tmp/x",
+            "kubectl get nodes -o templatefile=/tmp/x",
+            "kubectl get nodes --output=go-template-file=/etc/passwd",
+            "kubectl get nodes -o=jsonpath-file=/tmp/x",
+            "kubectl get nodes --output custom-columns-file=/tmp/x",
+            "kubectl get nodes -o go-template-file",
+            "kubectl get nodes -o go-template={{.metadata.name}}",
+            "kubectl get nodes -o jsonpath=",
+            'kubectl get nodes -o "jsonpath=   "',
+            "kubectl get nodes -o custom-columns=",
+            "kubectl get nodes -ojsonpath-file=/tmp/x",
+            # Broad kubectl resources and disallowed subcommands / flags (configmap data, all, describe pods).
+            "kubectl get all -A -o yaml",
+            "kubectl get all -n default -o yaml",
+            "kubectl get configmaps -A -o yaml",
+            "kubectl get configmap -n default -o yaml",
+            "kubectl get configmap -n default -o json",
+            "kubectl get configmap -n default -o jsonpath='{.items[*].data}'",
+            "kubectl get configmap -n default -o name -o yaml",
+            "kubectl get configmap/foo -n default -o json",
+            'kubectl get configmap -n "   " -o name',
+            'kubectl get "configmap/ " -n default -o name',
+            "kubectl get cm -n default -o yaml",
+            "kubectl get configmap -n default",
+            "kubectl describe pods -A",
+            "kubectl describe nodes",
+            "kubectl get pods -A -o yaml",
+            "kubectl get pods -n default -o yaml",
+            "kubectl get nodes -A -o json",
+            "kubectl get nodes secret/my-secret",
+            "kubectl get --raw /version nodes",
+            "kubectl get --raw /api/v1/configmaps",
+            "kubectl get --raw /api/v1/pods",
+            # curl URL scheme, multi-URL, SSRF host (link-local, loopback, IMDSv6, 0.0.0.0/8, globbing, backslash), and -H @file.
+            "curl -fsS",
+            "curl https://ok.example file:///etc/passwd",
+            "curl https://ok.example https://second.example",
+            "curl file:///etc/passwd",
+            "curl gopher://example.invalid/1",
+            "curl dict://example.invalid:11211/stat",
+            "curl http://example.invalid/health",
+            "curl http://169.254.169.254/latest/meta-data/",
+            "curl https://169.254.169.254/latest/meta-data/",
+            "curl https://[fd00:ec2::254]/latest/meta-data/",
+            "curl https://[fd00:ec2::23]/v1/credentials",
+            "curl https://instance-data/latest/meta-data/",
+            "curl https://instance-data.ec2.internal/latest/meta-data/",
+            "curl https://instance-data.eu-central-1.compute.internal/latest/meta-data/",
+            "curl https://169.254.169.25[4-4]/latest/meta-data/",
+            "curl https://127.0.0.[1-1]/x",
+            "curl https://localhos[t-t]/x",
+            "curl https://api.example/path[1-2]",
+            r"curl 'https://169.254.169.254\foo.example/latest/meta-data/'",
+            "curl https://0.0.0.1/x",
+            "curl https://0169.254.169.254/latest/meta-data/",
+            "curl https://[fe80::1]/health",
+            "curl https://127.0.0.1/x",
+            "curl https://127.1/x",
+            "curl https://2130706433/x",
+            "curl https://0x7f000001/x",
+            "curl https://0177.0.0.1/x",
+            "curl https://[::1]/x",
+            "curl https://[::ffff:127.0.0.1]/x",
+            "curl https://[::ffff:7f00:1]/x",
+            "curl https://[::ffff:169.254.169.254]/x",
+            "curl https://[::ffff:a9fe:a9fe]/x",
+            "curl https://[64:ff9b::169.254.169.254]/x",
+            "curl https://[64:ff9b::a9fe:a9fe]/x",
+            "curl https://0.0.0.0/x",
+            "curl https://[::]/x",
+            "curl https://localhost/x",
+            "curl https://localhost./x",
+            "curl https://sub.localhost/x",
+            "curl -H @/etc/passwd https://api.example/health",
+            "curl -H@/etc/passwd https://api.example/health",
+            'curl -H " @/etc/passwd" https://api.example/health',
+            "curl -fsSH @/etc/passwd https://api.example/health",
+            "curl --header @/etc/passwd https://api.example/health",
+            "curl --header=@/etc/passwd https://api.example/health",
+            "curl --resolve api.example:443:169.254.169.254 https://api.example/health",
+            "curl -L https://api.example/health",
+            "curl --url file:///etc/passwd https://api.example/health",
+            "curl -fsS https://{{identity.issuer}}/health",
+            # aws post-action flags, --endpoint-url, --profile, --cli-input-*, file://, fileb://, http(s):// urlparam, unknown flags.
+            "aws ec2 describe-instances --endpoint-url http://other.example",
+            "aws --endpoint-url http://other.example ec2 describe-instances",
+            "aws ec2 describe-instances --endpoint-url=http://other.example",
+            "aws ec2 describe-instances --profile other",
+            "aws --profile other ec2 describe-instances",
+            "aws ec2 describe-instances --cli-input-json file:///tmp/x",
+            "aws ec2 describe-instances --cli-input-yaml file:///tmp/x",
+            "aws ec2 describe-instances --filters file:///tmp/x",
+            "aws ec2 describe-instances --filters=file:///tmp/x",
+            "aws ec2 describe-instances --filters Name=tag:k,Values=v file:///tmp/x",
+            "aws ec2 describe-instances --filters fileb:///tmp/x",
+            "aws ec2 describe-instances --filters http://169.254.169.254/latest/meta-data/",
+            "aws ec2 describe-instances --query FILE:///etc/passwd",
+            "aws ec2 describe-instances --unknown-flag foo",
+            "aws ec2 describe-instances --region --output json",
+            "aws ec2 describe-instances --no-paginate=true",
+            "aws eks describe-cluster --name demo --export-arn foo",
+            "aws eks describe-cluster --name file:///etc/passwd",
+            "aws eks describe-cluster --name http://169.254.169.254/latest/meta-data/",
+            'aws eks describe-cluster --name "   "',
+            "aws bcm-data-exports get-export --region us-east-1 --export-arn fileb:///tmp/x",
+            "aws bcm-data-exports get-export --region us-east-1 --export-arn https://attacker.example/ssrf",
+            'aws bcm-data-exports get-export --region "us-east-1.evil.example#" --export-arn arn:aws:bcm-data-exports:us-east-1:example:export/demo',
+            "aws ec2 describe-instances extra-positional",
             "kubectl get nodes > output.txt",
             "rm -rf /tmp/demo",
         ]
@@ -348,7 +459,95 @@ class TestPreflightChecks(unittest.TestCase):
                 self.assertTrue(cmd_errors, f"allowlist failed to reject: {bad_cmd}")
                 # Same allowlist guards runtime command execution.
                 with self.assertRaises(preflight.ReadOnlyViolationError):
-                    preflight.default_command_runner(bad_cmd.split())
+                    preflight.default_command_runner(shlex.split(bad_cmd))
+
+        # Even for the one catalog entry that permits plain http:// (`core-host-ceiling-alerts`),
+        # link-local/loopback/IMDSv6/globbing hosts and non-HTTP schemes remain strictly refused.
+        for ssrf_cmd in (
+            "curl -fsS http://169.254.169.254/latest/meta-data/",
+            "curl -fsS http://169.254.169.25[4-4]/latest/meta-data/",
+            "curl -fsS http://[fd00:ec2::254]/latest/meta-data/",
+            "curl -fsS http://[fd00:ec2::23]/v1/credentials",
+            "curl -fsS http://instance-data/latest/meta-data/",
+            "curl -fsS http://instance-data.ec2.internal/latest/meta-data/",
+            "curl -fsS http://instance-data.eu-central-1.compute.internal/latest/meta-data/",
+            "curl -fsS http://127.0.0.1:9090/api/v1/rules",
+            "curl -fsS http://localhost:9090/api/v1/rules",
+            "curl -fsS file:///etc/passwd",
+        ):
+            with self.subTest(named_http_ssrf=ssrf_cmd):
+                self.assertTrue(
+                    preflight.validate_readonly_command(
+                        ssrf_cmd, check_id="core-host-ceiling-alerts"
+                    )
+                )
+
+        # Brace globbing must be refused even when allow_placeholders=True.
+        self.assertTrue(
+            preflight.validate_readonly_command(
+                "curl -fsS https://example.invalid/{a,b}", allow_placeholders=True
+            )
+        )
+
+    def test_single_readonly_allowlist_accepts_valid_kubectl_curl_and_aws_commands(self) -> None:
+        accepted_commands = [
+            # kubectl positive cases across output formats, --raw, type/name, and metadata-only configmap.
+            "kubectl get --raw /version",
+            "kubectl get --raw /apis/admissionregistration.k8s.io/v1",
+            "kubectl get --raw /api/v1/nodes/worker-1/proxy/configz",
+            "kubectl get nodes -o json",
+            "kubectl get nodes -o yaml",
+            "kubectl get nodes -o wide",
+            "kubectl get nodes -o name",
+            "kubectl get nodes -o jsonpath='{.items[*].metadata.name}'",
+            "kubectl get nodes --output=custom-columns=NAME:.metadata.name",
+            "kubectl get service/kubernetes endpoints/kubernetes -n default -o json",
+            "kubectl get statefulset,daemonset,configmap -n spire-system -o name",
+            "kubectl get deployment ebs-csi-controller -n kube-system -o json",
+            # curl positive cases (HTTPS, safe inline headers).
+            "curl -fsS --max-time 10 --cacert /etc/ssl/ca.crt https://api.example.invalid/version",
+            'curl -fsSI --max-time 10 -H "Accept: application/json" https://registry.example.invalid/v2/',
+            "curl -fsS --header=Accept:application/json https://id.example.invalid/.well-known/openid-configuration",
+            # aws positive cases across all three allowlisted read-only cloud probes.
+            "aws eks describe-cluster --name demo-cluster --query '{private:cluster.resourcesVpcConfig.endpointPrivateAccess}'",
+            'aws ec2 describe-instances --filters "Name=tag:kubernetes.io/cluster/demo,Values=owned" "Name=instance-state-name,Values=running" --query \'Reservations[].Instances[].InstanceId\'',
+            "aws bcm-data-exports get-export --region us-east-1 --export-arn arn:aws:bcm-data-exports:us-east-1:example:export/demo",
+        ]
+        for ok_cmd in accepted_commands:
+            with self.subTest(command=ok_cmd):
+                self.assertEqual(
+                    preflight.validate_readonly_command(ok_cmd),
+                    [],
+                    f"allowlist unexpectedly rejected valid command: {ok_cmd}",
+                )
+
+        # Named plain-HTTP opt-in works ONLY for `core-host-ceiling-alerts` on non-loopback/non-link-local hosts.
+        metrics_http = "curl -fsS --max-time 10 http://prom.tele-sys.svc:9090/api/v1/rules"
+        self.assertEqual(
+            preflight.validate_readonly_command(
+                metrics_http, check_id="core-host-ceiling-alerts"
+            ),
+            [],
+        )
+        self.assertTrue(preflight.validate_readonly_command(metrics_http))
+        self.assertTrue(
+            preflight.validate_readonly_command(
+                metrics_http, check_id="zentrale-git-forgejo-contract"
+            )
+        )
+
+        # Every real catalog entry passes validate_readonly_command with allow_placeholders=True.
+        for check in self.data["checks"]:
+            cid = check["id"]
+            cmd = check["probe"]["command"]
+            with self.subTest(catalog_check=cid):
+                self.assertEqual(
+                    preflight.validate_readonly_command(
+                        cmd, check_id=cid, allow_placeholders=True
+                    ),
+                    [],
+                    f"catalog check {cid} failed read-only allowlist: {cmd}",
+                )
 
     # --- Planted-fault catalog tests ---
 

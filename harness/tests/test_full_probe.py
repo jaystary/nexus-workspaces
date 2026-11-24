@@ -612,7 +612,7 @@ class TestZeroLeakTeardownAuditor(unittest.TestCase):
         self.assertEqual(detect_unredacted_aws_account_ids(cleaned), [])
 
         # Canonical UUID with all-digit tail and 64-hex SHA256 digest must NOT false-positive.
-        all_digit_uuid = "00000000-0000-0000-0000-" + "".join(("0000", "0000", "0001"))
+        all_digit_uuid = "00000000-0000-0000-0000-000000000001"
         sha_digest = "sha256:" + ("0" * 64)
         self.assertEqual(detect_unredacted_aws_account_ids(f"{all_digit_uuid} {sha_digest}"), [])
 
