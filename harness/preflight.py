@@ -1307,6 +1307,223 @@ def check_k8s_version_window(
     )
 
 
+GATEWAY_API_CRDS_CHECK_ID = "gateway-api-crds"
+GATEWAY_API_GROUP = "gateway.networking.k8s.io"
+REQUIRED_GATEWAY_API_CRDS: tuple[str, ...] = (
+    "gateways.gateway.networking.k8s.io",
+    "gatewayclasses.gateway.networking.k8s.io",
+    "tlsroutes.gateway.networking.k8s.io",
+)
+REQUIRED_GATEWAY_API_VERSION = "v1"
+GATEWAY_API_CRDS_COMMAND: tuple[str, ...] = (
+    "kubectl",
+    "get",
+    "crd",
+    *REQUIRED_GATEWAY_API_CRDS,
+    "-o",
+    "json",
+)
+GATEWAY_API_REMEDIATION = (
+    "Install or upgrade digest-pinned Gateway API >= 1.5 CRDs (Standard or "
+    "Experimental channel) so gateways.gateway.networking.k8s.io, "
+    "gatewayclasses.gateway.networking.k8s.io, and "
+    "tlsroutes.gateway.networking.k8s.io are Established=True and serve "
+    "gateway.networking.k8s.io/v1 (vCluster 0.37+ renders TLSRoute v1; "
+    "v1alpha2/v1alpha3 alone are insufficient)."
+)
+
+
+def evaluate_gateway_api_crds(payload: Any) -> CheckOutcome:
+    """Evaluates a `kubectl get crd ... -o json` List payload for Gateway API v1 readiness."""
+    if not isinstance(payload, dict):
+        return CheckOutcome(
+            GATEWAY_API_CRDS_CHECK_ID,
+            "FAIL",
+            f"Gateway API CRD response must be a JSON object. Remediation: {GATEWAY_API_REMEDIATION}",
+        )
+
+    items = payload.get("items")
+    if not isinstance(items, list):
+        return CheckOutcome(
+            GATEWAY_API_CRDS_CHECK_ID,
+            "FAIL",
+            f"Gateway API CRD response missing 'items' array. Remediation: {GATEWAY_API_REMEDIATION}",
+        )
+
+    crds_by_name: dict[str, dict[str, Any]] = {}
+    for idx, item in enumerate(items):
+        if not isinstance(item, dict):
+            return CheckOutcome(
+                GATEWAY_API_CRDS_CHECK_ID,
+                "FAIL",
+                f"Gateway API CRD item[{idx}] must be a JSON object. Remediation: {GATEWAY_API_REMEDIATION}",
+            )
+        metadata = item.get("metadata")
+        if not isinstance(metadata, dict):
+            return CheckOutcome(
+                GATEWAY_API_CRDS_CHECK_ID,
+                "FAIL",
+                f"Gateway API CRD item[{idx}] missing metadata object. Remediation: {GATEWAY_API_REMEDIATION}",
+            )
+        name = metadata.get("name")
+        if not isinstance(name, str) or not name.strip():
+            return CheckOutcome(
+                GATEWAY_API_CRDS_CHECK_ID,
+                "FAIL",
+                f"Gateway API CRD item[{idx}] missing metadata.name string. Remediation: {GATEWAY_API_REMEDIATION}",
+            )
+        if name in crds_by_name:
+            return CheckOutcome(
+                GATEWAY_API_CRDS_CHECK_ID,
+                "FAIL",
+                f"duplicate Gateway API CRD entry for {name!r}. Remediation: {GATEWAY_API_REMEDIATION}",
+            )
+        crds_by_name[name] = item
+
+    missing = [name for name in REQUIRED_GATEWAY_API_CRDS if name not in crds_by_name]
+    if missing:
+        return CheckOutcome(
+            GATEWAY_API_CRDS_CHECK_ID,
+            "FAIL",
+            f"missing required Gateway API CRD(s): {', '.join(missing)}. "
+            f"Remediation: {GATEWAY_API_REMEDIATION}",
+        )
+
+    failures: list[str] = []
+    summaries: list[str] = []
+
+    for name in REQUIRED_GATEWAY_API_CRDS:
+        crd = crds_by_name[name]
+        spec = crd.get("spec")
+        status = crd.get("status")
+
+        if crd["metadata"].get("deletionTimestamp") is not None:
+            failures.append(f"{name} has metadata.deletionTimestamp set (terminating)")
+
+        if not isinstance(status, dict) or not isinstance(status.get("conditions"), list):
+            failures.append(f"{name} is missing status.conditions (not Established=True)")
+        else:
+            conditions = status["conditions"]
+            if any(not isinstance(cond, dict) for cond in conditions):
+                failures.append(f"{name} has malformed status.conditions entries")
+            else:
+                established_statuses = [
+                    cond.get("status")
+                    for cond in conditions
+                    if cond.get("type") == "Established"
+                ]
+                if established_statuses != ["True"]:
+                    failures.append(
+                        f"{name} is not Established=True "
+                        f"(observed Established={established_statuses!r})"
+                    )
+                terminating_statuses = [
+                    cond.get("status")
+                    for cond in conditions
+                    if cond.get("type") == "Terminating"
+                ]
+                if terminating_statuses and terminating_statuses != ["False"]:
+                    if terminating_statuses == ["True"]:
+                        failures.append(f"{name} is Terminating=True")
+                    else:
+                        failures.append(
+                            f"{name} has non-False Terminating condition "
+                            f"(observed Terminating={terminating_statuses!r})"
+                        )
+
+        served_versions: list[str] = []
+        if not isinstance(spec, dict):
+            failures.append(f"{name} is missing spec object")
+        else:
+            group = spec.get("group")
+            if group != GATEWAY_API_GROUP:
+                failures.append(
+                    f"{name} has spec.group={group!r} (expected {GATEWAY_API_GROUP!r})"
+                )
+            versions = spec.get("versions")
+            if not isinstance(versions, list):
+                failures.append(f"{name} is missing spec.versions array")
+            else:
+                malformed_versions = False
+                seen_versions: set[str] = set()
+                duplicate_versions: list[str] = []
+                for ver in versions:
+                    if not isinstance(ver, dict):
+                        malformed_versions = True
+                        break
+                    vname = ver.get("name")
+                    vserved = ver.get("served")
+                    if (
+                        not isinstance(vname, str)
+                        or not vname
+                        or vname != vname.strip()
+                        or not isinstance(vserved, bool)
+                    ):
+                        malformed_versions = True
+                        break
+                    if vname in seen_versions:
+                        duplicate_versions.append(vname)
+                    seen_versions.add(vname)
+                    if vserved is True:
+                        served_versions.append(vname)
+                if malformed_versions:
+                    failures.append(f"{name} has malformed spec.versions entries")
+                elif duplicate_versions:
+                    dups = ", ".join(sorted(set(duplicate_versions)))
+                    failures.append(f"{name} has duplicate spec.versions entries ({dups})")
+                elif REQUIRED_GATEWAY_API_VERSION not in served_versions:
+                    served_desc = ", ".join(served_versions) if served_versions else "none"
+                    failures.append(
+                        f"{name} does not serve {REQUIRED_GATEWAY_API_VERSION} "
+                        f"(served versions: {served_desc})"
+                    )
+
+        annotations = _as_dict(_as_dict(crd.get("metadata")).get("annotations"))
+        channel = annotations.get("gateway.networking.k8s.io/channel")
+        bundle = annotations.get("gateway.networking.k8s.io/bundle-version")
+        meta_parts = [f"served={','.join(served_versions)}"]
+        if isinstance(channel, str) and channel.strip():
+            meta_parts.append(f"channel={channel.strip()}")
+        if isinstance(bundle, str) and bundle.strip():
+            meta_parts.append(f"bundle={bundle.strip()}")
+        summaries.append(f"{name} ({', '.join(meta_parts)})")
+
+    if failures:
+        return CheckOutcome(
+            GATEWAY_API_CRDS_CHECK_ID,
+            "FAIL",
+            "; ".join(failures) + f". Remediation: {GATEWAY_API_REMEDIATION}",
+        )
+
+    return CheckOutcome(
+        GATEWAY_API_CRDS_CHECK_ID,
+        "PASS",
+        "all required Gateway API CRDs Established=True and serving v1: "
+        + "; ".join(summaries),
+    )
+
+
+def check_gateway_api_crds(runner: CommandRunner) -> CheckOutcome:
+    """Checks Gateway, GatewayClass, and TLSRoute CRDs are Established=True and serve v1."""
+    res = runner(list(GATEWAY_API_CRDS_COMMAND))
+    if res.returncode != 0:
+        err = res.stderr.strip() or res.stdout.strip() or f"exit code {res.returncode}"
+        return CheckOutcome(
+            GATEWAY_API_CRDS_CHECK_ID,
+            "FAIL",
+            f"kubectl get crd failed: {err}. Remediation: {GATEWAY_API_REMEDIATION}",
+        )
+    try:
+        parsed = json.loads(res.stdout)
+    except json.JSONDecodeError as exc:
+        return CheckOutcome(
+            GATEWAY_API_CRDS_CHECK_ID,
+            "FAIL",
+            f"invalid Gateway API CRD list JSON: {exc}. Remediation: {GATEWAY_API_REMEDIATION}",
+        )
+    return evaluate_gateway_api_crds(parsed)
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Read-only host cluster preflight catalog validator for nexus-workspaces."
@@ -1320,6 +1537,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--check-k8s-version",
         action="store_true",
         help="Run read-only `kubectl get --raw /version` and verify host Kubernetes minor against ring pins.",
+    )
+    parser.add_argument(
+        "--check-gateway-api-crds",
+        action="store_true",
+        help=(
+            "Run read-only `kubectl get crd ... -o json` and verify Gateway, GatewayClass, "
+            "and TLSRoute CRDs are Established=True and serve gateway.networking.k8s.io/v1."
+        ),
     )
     parser.add_argument(
         "--profile",
@@ -1377,8 +1602,21 @@ def main(
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
-    if not args.dry_run and not args.check_k8s_version and args.profile is None:
-        parser.error("specify --dry-run, --check-k8s-version, and/or --profile <profile>")
+    if (
+        not args.dry_run
+        and not args.check_k8s_version
+        and not args.check_gateway_api_crds
+        and args.profile is None
+    ):
+        parser.error(
+            "specify --dry-run, --check-k8s-version, --check-gateway-api-crds, "
+            "and/or --profile <profile>"
+        )
+
+    if args.dry_run and (args.check_k8s_version or args.check_gateway_api_crds):
+        parser.error(
+            "--dry-run cannot be combined with --check-k8s-version or --check-gateway-api-crds"
+        )
 
     try:
         schema = load_schema(args.schema)
@@ -1420,10 +1658,40 @@ def main(
         print(f"preflight: FAILED with {len(errors)} validation error(s)", file=sys.stderr)
         return 1
 
+    if args.check_k8s_version and args.check_gateway_api_crds:
+        outcomes = [
+            check_k8s_version_window(runner, pins_path=args.pins),
+            check_gateway_api_crds(runner),
+        ]
+        if args.json:
+            print(
+                json.dumps(
+                    {"mode": "live-checks", "checks": [asdict(o) for o in outcomes]},
+                    indent=2,
+                )
+            )
+        else:
+            for outcome in outcomes:
+                print(f"[{outcome.status}] {outcome.id}: {outcome.detail}")
+        return 0 if all(o.status == "PASS" for o in outcomes) else 1
+
     if args.check_k8s_version:
         outcome = check_k8s_version_window(runner, pins_path=args.pins)
         if args.json:
             print(json.dumps({"mode": "live-version", "check": asdict(outcome)}, indent=2))
+        else:
+            print(f"[{outcome.status}] {outcome.id}: {outcome.detail}")
+        return 0 if outcome.status == "PASS" else 1
+
+    if args.check_gateway_api_crds:
+        outcome = check_gateway_api_crds(runner)
+        if args.json:
+            print(
+                json.dumps(
+                    {"mode": "live-gateway-api-crds", "check": asdict(outcome)},
+                    indent=2,
+                )
+            )
         else:
             print(f"[{outcome.status}] {outcome.id}: {outcome.detail}")
         return 0 if outcome.status == "PASS" else 1
@@ -1469,8 +1737,9 @@ def main(
 
     print(
         f"preflight: live execution for cluster-scoped profile {args.profile!r} requires "
-        "installation.yaml and the cloud harness (WS2a/WS10a); use --dry-run for offline catalog validation "
-        "or --check-k8s-version for a read-only host version probe.",
+        "installation.yaml and the cloud harness (WS2a/WS10a); use --dry-run for offline catalog validation, "
+        "--check-k8s-version for a read-only host version probe, or --check-gateway-api-crds for a read-only "
+        "Gateway API v1 CRD probe.",
         file=sys.stderr,
     )
     return 2
