@@ -380,6 +380,62 @@ class ThrowawayBaseCompositionTest(unittest.TestCase):
             f"missing required CRDs: {sorted(expected_crd_names - seen_crd_names)}",
         )
 
+    def test_keycloak_service_account_for_kubernetes_idp(self) -> None:
+        keycloak_sas = [
+            d
+            for d in self.docs
+            if d.get("kind") == "ServiceAccount"
+            and (d.get("metadata") or {}).get("name") == "keycloak"
+        ]
+        self.assertEqual(len(keycloak_sas), 1, "expected exactly one ServiceAccount/keycloak")
+        sa_meta = keycloak_sas[0].get("metadata") or {}
+        self.assertEqual(sa_meta.get("namespace"), "id-sys")
+        sa_labels = sa_meta.get("labels") or {}
+        self.assertEqual(sa_labels.get("app.kubernetes.io/part-of"), "throwaway-host-base")
+        self.assertEqual(sa_labels.get("app.kubernetes.io/name"), "keycloak")
+
+        # Dedicated keycloak ServiceAccount must hold zero RoleBindings or ClusterRoleBindings
+        # (including indirect User/Group grants) beyond public OIDC discovery/JWKS access.
+        keycloak_bindings: list[str] = []
+        for doc in self.docs:
+            kind = doc.get("kind")
+            if kind not in {"RoleBinding", "ClusterRoleBinding"}:
+                continue
+            meta = doc.get("metadata") or {}
+            binding_ns = meta.get("namespace")
+            binding_ref = f"{kind}/{meta.get('name', '<unknown>')}"
+            for subj in doc.get("subjects") or []:
+                subj_kind = subj.get("kind")
+                subj_name = subj.get("name")
+                subj_ns = subj.get("namespace") or binding_ns
+                if subj_kind == "ServiceAccount" and subj_name == "keycloak" and subj_ns in {None, "id-sys"}:
+                    keycloak_bindings.append(binding_ref)
+                elif subj_kind == "User" and subj_name == "system:serviceaccount:id-sys:keycloak":
+                    keycloak_bindings.append(binding_ref)
+                elif subj_kind == "Group" and subj_name in {
+                    "system:serviceaccounts:id-sys",
+                    "system:serviceaccounts",
+                    "system:authenticated",
+                }:
+                    keycloak_bindings.append(binding_ref)
+        self.assertEqual(
+            keycloak_bindings,
+            [],
+            f"ServiceAccount/keycloak must not have RBAC bindings: {keycloak_bindings}",
+        )
+
+        keycloak_sts = [
+            d
+            for d in self.docs
+            if d.get("kind") == "StatefulSet"
+            and (d.get("metadata") or {}).get("name") == "keycloak"
+        ]
+        self.assertEqual(len(keycloak_sts), 1, "expected exactly one StatefulSet/keycloak")
+        self.assertEqual((keycloak_sts[0].get("metadata") or {}).get("namespace"), "id-sys")
+        pod_spec = _extract_pod_spec(keycloak_sts[0])
+        self.assertEqual(pod_spec.get("serviceAccountName"), "keycloak")
+        self.assertIs(pod_spec.get("automountServiceAccountToken"), True)
+
     def test_makefile_declares_throwaway_base_targets(self) -> None:
         text = MAKEFILE.read_text(encoding="utf-8")
         self.assertIn("throwaway-base-up:", text)
