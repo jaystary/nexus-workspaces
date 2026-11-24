@@ -1,0 +1,52 @@
+//! Pure declaration and runtime configuration model for the workspace controller.
+//!
+//! Feature: WS4a
+//!
+//! This crate is intentionally free of Kubernetes client, async runtime, and network I/O
+//! dependencies so declaration parsing and validation remain deterministic and offline-testable.
+
+#![forbid(unsafe_code)]
+
+pub mod config;
+pub mod domain;
+pub mod error;
+pub mod strict_yaml;
+
+/// Schema version shared by workspace layer declarations (`SPEC.md` section 4.1).
+pub const WORKSPACE_SCHEMA_VERSION: &str = "workspaces/v1";
+
+/// Maximum length of a Stream name (`SPEC.md` section 4.3).
+///
+/// `kube-dns-x-kube-system-x-vc-` (28 bytes) plus 35 bytes fills Kubernetes's 63-byte DNS label
+/// limit without name hashing, and `vc-<name>` (38 bytes) stays inside StatefulSet's 52-byte
+/// `controller-revision-hash` limit.
+pub const MAX_STREAM_NAME_LEN: usize = 35;
+
+/// Maximum length of an offered Service name (`SPEC.md` section 4.3).
+///
+/// `offer-` (6 bytes) plus 57 bytes fills Kubernetes's 63-byte DNS label limit.
+pub const MAX_OFFER_SERVICE_NAME_LEN: usize = 57;
+
+/// Maximum length of a Factory name (`SPEC.md` section 4.2).
+pub const MAX_FACTORY_NAME_LEN: usize = 30;
+
+/// Standard RFC 1123 DNS label maximum length in Kubernetes.
+pub const MAX_DNS_LABEL_LEN: usize = 63;
+
+/// Prefix prepended to a Stream name to form its host namespace (`SPEC.md` section 2).
+pub const STREAM_NAMESPACE_PREFIX: &str = "stream-";
+
+/// Prefix prepended to a Stream name to form its vCluster release name (`SPEC.md` section 4.4).
+pub const VCLUSTER_RELEASE_PREFIX: &str = "vc-";
+
+/// Prefix prepended to an offered Service name on the host (`SPEC.md` section 4.3).
+pub const OFFER_SERVICE_PREFIX: &str = "offer-";
+
+/// Prefix prepended to a Stream name to form its host-side CoreDNS Service (`SPEC.md` section 4.4).
+pub const COREDNS_SERVICE_PREFIX: &str = "kube-dns-x-kube-system-x-vc-";
+
+/// Local Task label value placed on layer-owned non-synced pods (`SPEC.md` section 2, D14).
+pub const LOCAL_OPERATIONAL_TASK_LABEL: &str = "betrieb";
+
+/// Standing kernel Task prefix for Stream-level host metering (`SPEC.md` section 2, D14, D18).
+pub const STANDING_TASK_PREFIX: &str = "betrieb/";
