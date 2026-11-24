@@ -3190,8 +3190,8 @@ async fn test_fail_fast_https_backfill_retry_settle_delay_and_circuit_breaker() 
     let kinds = nordwerk_usage_kinds();
 
     // M1: Plain `http://` (even on loopback) fails fast at startup for SPIFFE mTLS kernel
-    // transport, and unsupported `https://` for plain-HTTP Prometheus `metricsQuery` fails fast at
-    // `MeteringConfig::new`.
+    // transport; `https://` Prometheus URLs are accepted (TLS via rustls + aws-lc-rs) and
+    // non-HTTP schemes fail fast at `MeteringConfig::new`.
     assert!(
         KernelTransportConfig::spiffe_mtls(
             "http://127.0.0.1:8443",
@@ -3201,7 +3201,7 @@ async fn test_fail_fast_https_backfill_retry_settle_delay_and_circuit_breaker() 
         .is_err()
     );
     let mtls_transport = kernel_srv.transport_config();
-    let https_err = MeteringConfig::new(
+    let https_cfg = MeteringConfig::new(
         DnsLabel::parse("nordwerk-eu", "installationName").unwrap(),
         DnsLabel::parse("nordwerk", "factory").unwrap(),
         "ws.nordwerk.example.org",
@@ -3212,12 +3212,29 @@ async fn test_fail_fast_https_backfill_retry_settle_delay_and_circuit_breaker() 
         24,
         1024,
     )
+    .unwrap();
+    assert_eq!(
+        https_cfg.metrics_query_url(),
+        "https://prometheus.internal:9090/api/v1/query"
+    );
+
+    let grpc_err = MeteringConfig::new(
+        DnsLabel::parse("nordwerk-eu", "installationName").unwrap(),
+        DnsLabel::parse("nordwerk", "factory").unwrap(),
+        "ws.nordwerk.example.org",
+        mtls_transport.clone(),
+        "grpc://prometheus.internal:9090/api/v1/query",
+        kinds.clone(),
+        Duration::from_secs(1),
+        24,
+        1024,
+    )
     .unwrap_err();
     assert!(matches!(
-        https_err,
+        grpc_err,
         MeteringError::UnsupportedTransport {
             field: "metricsQuery",
-            scheme: "https",
+            scheme: "grpc",
             ..
         }
     ));

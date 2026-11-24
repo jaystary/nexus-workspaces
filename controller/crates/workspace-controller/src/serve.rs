@@ -395,6 +395,7 @@ impl ServeSubsystemsConfig {
         if metering.is_none() && !is_explicit_false("WORKSPACE_CONTROLLER_METERING_ENABLED") {
             const METERING_TUNING_ENVS: &[&str] = &[
                 "WORKSPACE_CONTROLLER_METRICS_QUERY_URL",
+                "WORKSPACE_CONTROLLER_METRICS_CA_BUNDLE_FILE",
                 "WORKSPACE_CONTROLLER_USAGE_KINDS_JSON",
                 "WORKSPACE_CONTROLLER_METERING_POLL_SECS",
                 "WORKSPACE_CONTROLLER_METERING_SETTLE_DELAY_SECS",
@@ -409,6 +410,15 @@ impl ServeSubsystemsConfig {
                 }));
             }
         }
+
+        // In standalone mode (zero kernel/SPIRE configuration), align detached prune inspection
+        // with standalone RBAC (which omits `spire.spiffe.io/clusterspiffeids`) so Stream deletion
+        // is never blocked on absent SPIRE CRDs or RBAC.
+        let lifecycle = if standalone {
+            lifecycle.map(|cfg| cfg.with_spire_enabled(false))
+        } else {
+            lifecycle
+        };
 
         Ok(Self {
             delivery,

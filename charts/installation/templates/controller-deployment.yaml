@@ -1,0 +1,497 @@
+{{- /*
+Feature: WS-INST-1
+Hardened `restricted`-profile Deployment, conditional spiffe-helper ConfigMap, and
+PodDisruptionBudget for `workspace-controller` supporting both Standalone (`installation.core`
+absent: zero kernel/SPIFFE/metering/OTLP env vars, zero sidecar, zero SPIRE CSI or Cell key-list
+mounts) and Kernel-Integrated (`installation.core` present: SPIRE X.509-SVID delivery via
+`csi.spiffe.io` + `spiffe-helper` sidecar or `spiffe.csi.cert-manager.io`, Cell key-list ConfigMap
+mount, full WS8a/WS8b/WS8c SPIFFE mTLS and OTLP configuration) modes (SPEC.md §§4.2, 5.6, 5.7, 10.2).
+*/ -}}
+{{- $inst := .Values.installation -}}
+{{- $ctrlVals := .Values.controller | default dict -}}
+{{- $hasCore := eq (include "installation.hasCore" .) "true" -}}
+{{- $ctrlNs := required "installation.controller.namespace is required" $inst.controller.namespace -}}
+{{- include "installation.validateDnsLabel" (dict "name" "installation.controller.namespace" "value" $ctrlNs) -}}
+{{- $ctrlSa := required "installation.controller.serviceAccount is required" $inst.controller.serviceAccount -}}
+{{- include "installation.validateDnsSubdomain" (dict "name" "installation.controller.serviceAccount" "value" $ctrlSa) -}}
+{{- $webhookSecret := required "installation.controller.webhookSecretName is required" $inst.controller.webhookSecretName -}}
+{{- include "installation.validateDnsSubdomain" (dict "name" "installation.controller.webhookSecretName" "value" $webhookSecret) -}}
+{{- $instName := required "installation.name is required" $inst.name -}}
+{{- include "installation.validateDnsLabel" (dict "name" "installation.name" "value" $instName) -}}
+{{- $factory := required "installation.factory is required" $inst.factory -}}
+{{- include "installation.validateDnsLabel" (dict "name" "installation.factory" "value" $factory) -}}
+{{- $labelPrefix := include "installation.validatedLabelPrefix" . -}}
+{{- $deliveryNs := required "installation.delivery.namespace is required" $inst.delivery.namespace -}}
+{{- include "installation.validateDnsLabel" (dict "name" "installation.delivery.namespace" "value" $deliveryNs) -}}
+{{- $image := include "installation.controllerImage" . -}}
+{{- $imgCfg := $ctrlVals.image | default dict -}}
+{{- $pullPolicy := $imgCfg.pullPolicy | default "IfNotPresent" -}}
+{{- if not (has $pullPolicy (list "IfNotPresent" "Always" "Never")) -}}
+  {{- fail (printf "controller.image.pullPolicy must be IfNotPresent, Always, or Never; got %q" $pullPolicy) -}}
+{{- end -}}
+{{- $replicas := int (include "installation.controllerReplicas" .) -}}
+{{- $portsCfg := $ctrlVals.ports | default dict -}}
+{{- $webhookPort := int (include "installation.validatePort" (dict "name" "controller.ports.webhook" "value" ($portsCfg.webhook | default 8080))) -}}
+{{- $probesPort := int (include "installation.validatePort" (dict "name" "controller.ports.probes" "value" ($portsCfg.probes | default 8081))) -}}
+{{- if eq $webhookPort $probesPort -}}
+  {{- fail (printf "controller.ports.webhook and controller.ports.probes must be distinct (both %d)" $webhookPort) -}}
+{{- end -}}
+{{- $logLevel := include "installation.controllerLogLevel" . -}}
+{{- $termGraceRaw := 30 -}}
+{{- if hasKey $ctrlVals "terminationGracePeriodSeconds" -}}
+  {{- $termGraceRaw = index $ctrlVals "terminationGracePeriodSeconds" -}}
+{{- end -}}
+{{- if or (kindIs "invalid" $termGraceRaw) (kindIs "bool" $termGraceRaw) (kindIs "string" $termGraceRaw) (kindIs "map" $termGraceRaw) (kindIs "slice" $termGraceRaw) -}}
+  {{- fail (printf "controller.terminationGracePeriodSeconds must be an integer between 1 and 120, got %v" $termGraceRaw) -}}
+{{- end -}}
+{{- $termGrace := int64 $termGraceRaw -}}
+{{- if or (ne (float64 $termGrace) (float64 $termGraceRaw)) (lt $termGrace 1) (gt $termGrace 120) -}}
+  {{- fail (printf "controller.terminationGracePeriodSeconds must be an integer between 1 and 120, got %v" $termGraceRaw) -}}
+{{- end -}}
+{{- $saExpRaw := 600 -}}
+{{- if hasKey $ctrlVals "saTokenExpirationSeconds" -}}
+  {{- $saExpRaw = index $ctrlVals "saTokenExpirationSeconds" -}}
+{{- end -}}
+{{- if or (kindIs "invalid" $saExpRaw) (kindIs "bool" $saExpRaw) (kindIs "string" $saExpRaw) (kindIs "map" $saExpRaw) (kindIs "slice" $saExpRaw) -}}
+  {{- fail (printf "controller.saTokenExpirationSeconds must be an integer between 600 and 900 (matching short-lived JWT max TTL), got %v" $saExpRaw) -}}
+{{- end -}}
+{{- $saExp := int64 $saExpRaw -}}
+{{- if or (ne (float64 $saExp) (float64 $saExpRaw)) (lt $saExp 600) (gt $saExp 900) -}}
+  {{- fail (printf "controller.saTokenExpirationSeconds must be an integer between 600 and 900 (matching short-lived JWT max TTL), got %v" $saExpRaw) -}}
+{{- end -}}
+{{- $identityIssuer := required "installation.identity.issuer is required" $inst.identity.issuer -}}
+{{- $identityAdminUrl := required "installation.identity.adminUrl is required" $inst.identity.adminUrl -}}
+{{- $groupScheme := required "installation.identity.groupScheme is required" $inst.identity.groupScheme -}}
+{{- $entryDomain := required "installation.entry.domain is required" $inst.entry.domain -}}
+{{- $identityClientId := required "installation.controller.identityClientId is required" $inst.controller.identityClientId -}}
+{{- $gitApiUrl := required "installation.git.apiUrl is required" $inst.git.apiUrl -}}
+{{- $gitDeclRepo := required "installation.git.declarationRepo is required" $inst.git.declarationRepo -}}
+{{- $gitStatusContext := required "installation.git.statusContext is required" $inst.git.statusContext -}}
+{{- $oidcTokenEndpoint := $ctrlVals.oidcTokenEndpoint | default "" -}}
+{{- if empty $oidcTokenEndpoint -}}
+  {{- $oidcTokenEndpoint = printf "%s/protocol/openid-connect/token" (trimSuffix "/" $identityIssuer) -}}
+{{- end -}}
+{{- $caBundles := $ctrlVals.caBundles | default dict -}}
+{{- $gitCaCm := $caBundles.gitConfigMap | default "" -}}
+{{- if not (empty $gitCaCm) -}}
+  {{- include "installation.validateDnsSubdomain" (dict "name" "controller.caBundles.gitConfigMap" "value" $gitCaCm) -}}
+{{- end -}}
+{{- $idCaCm := $caBundles.identityConfigMap | default "" -}}
+{{- if not (empty $idCaCm) -}}
+  {{- include "installation.validateDnsSubdomain" (dict "name" "controller.caBundles.identityConfigMap" "value" $idCaCm) -}}
+{{- end -}}
+{{- $metricsCaCm := $caBundles.metricsConfigMap | default "" -}}
+{{- if not (empty $metricsCaCm) -}}
+  {{- if not $hasCore -}}
+    {{- fail "controller.caBundles.metricsConfigMap may only be set when installation.core is present" -}}
+  {{- end -}}
+  {{- include "installation.validateDnsSubdomain" (dict "name" "controller.caBundles.metricsConfigMap" "value" $metricsCaCm) -}}
+{{- end -}}
+{{- $kernelUrl := "" -}}
+{{- $telemetryUrl := "" -}}
+{{- $ctrlSpiffeId := "" -}}
+{{- $kernelSpiffeId := "" -}}
+{{- $spireMode := "" -}}
+{{- $spireDriver := "" -}}
+{{- $spireSocketDir := "" -}}
+{{- $spireSocketFile := "" -}}
+{{- $spireMount := "" -}}
+{{- $svidCert := "" -}}
+{{- $svidKey := "" -}}
+{{- $trustBundle := "" -}}
+{{- $helperImage := "" -}}
+{{- $helperPullPolicy := "IfNotPresent" -}}
+{{- $helperResources := dict -}}
+{{- $keyListCm := "" -}}
+{{- $keyListKey := "" -}}
+{{- $keyListMount := "" -}}
+{{- if $hasCore -}}
+  {{- $kernelUrl = include "installation.serviceUrl" (dict "name" "installation.core.kernel" "scheme" "https" "service" $inst.core.kernel.service "port" $inst.core.kernel.port) -}}
+  {{- $telemetryUrl = include "installation.serviceUrl" (dict "name" "installation.core.telemetry" "scheme" "http" "service" $inst.core.telemetry.service "port" $inst.core.telemetry.port) -}}
+  {{- $ctrlSpiffeId = include "installation.validatedControllerSpiffeId" . -}}
+  {{- $kernelSpiffeId = include "installation.validatedKernelSpiffeId" . -}}
+  {{- $spireCfg := $ctrlVals.spire | default dict -}}
+  {{- $spireMode = $spireCfg.mode | default "spiffe-helper" -}}
+  {{- if not (has $spireMode (list "spiffe-helper" "csi-files")) -}}
+    {{- fail (printf "controller.spire.mode must be spiffe-helper or csi-files, got %q" $spireMode) -}}
+  {{- end -}}
+  {{- $spireDriver = $spireCfg.csiDriver | default "csi.spiffe.io" -}}
+  {{- $spireMount = include "installation.validateAbsPath" (dict "name" "controller.spire.mountPath" "value" ($spireCfg.mountPath | default "/var/run/spire/svid")) -}}
+  {{- $svidCert = include "installation.validateAbsPath" (dict "name" "controller.spire.svidCertFile" "value" ($spireCfg.svidCertFile | default (printf "%s/svid.pem" (trimSuffix "/" $spireMount)))) -}}
+  {{- $svidKey = include "installation.validateAbsPath" (dict "name" "controller.spire.svidKeyFile" "value" ($spireCfg.svidKeyFile | default (printf "%s/svid.key" (trimSuffix "/" $spireMount)))) -}}
+  {{- $trustBundle = include "installation.validateAbsPath" (dict "name" "controller.spire.trustBundleFile" "value" ($spireCfg.trustBundleFile | default (printf "%s/bundle.pem" (trimSuffix "/" $spireMount)))) -}}
+  {{- if eq $spireMode "spiffe-helper" -}}
+    {{- if ne $spireDriver "csi.spiffe.io" -}}
+      {{- fail (printf "controller.spire.csiDriver must be csi.spiffe.io when controller.spire.mode is spiffe-helper, got %q" $spireDriver) -}}
+    {{- end -}}
+    {{- $spireSocketDir = include "installation.validateAbsPath" (dict "name" "controller.spire.socketDir" "value" ($spireCfg.socketDir | default "/var/run/spire/sockets")) -}}
+    {{- if eq (trimSuffix "/" $spireSocketDir) (trimSuffix "/" $spireMount) -}}
+      {{- fail "controller.spire.socketDir and controller.spire.mountPath must be distinct directories" -}}
+    {{- end -}}
+    {{- $spireSocketFile = $spireCfg.socketFile | default "spire-agent.sock" -}}
+    {{- if or (not (kindIs "string" $spireSocketFile)) (empty $spireSocketFile) (contains "/" $spireSocketFile) (contains ".." $spireSocketFile) (regexMatch "[[:space:]\"\\\\]" $spireSocketFile) -}}
+      {{- fail (printf "controller.spire.socketFile must be a plain socket filename, got %q" $spireSocketFile) -}}
+    {{- end -}}
+    {{- $normMount := trimSuffix "/" $spireMount -}}
+    {{- if or (ne (dir $svidCert) $normMount) (ne (dir $svidKey) $normMount) (ne (dir $trustBundle) $normMount) -}}
+      {{- fail (printf "in spiffe-helper mode, svidCertFile/svidKeyFile/trustBundleFile must reside directly inside controller.spire.mountPath (%s)" $normMount) -}}
+    {{- end -}}
+    {{- $helperImage = include "installation.spiffeHelperImage" . -}}
+    {{- $helperImgCfg := $spireCfg.helperImage | default dict -}}
+    {{- $helperPullPolicy = $helperImgCfg.pullPolicy | default "IfNotPresent" -}}
+    {{- if not (has $helperPullPolicy (list "IfNotPresent" "Always" "Never")) -}}
+      {{- fail (printf "controller.spire.helperImage.pullPolicy must be IfNotPresent, Always, or Never; got %q" $helperPullPolicy) -}}
+    {{- end -}}
+    {{- $helperResources = $spireCfg.helperResources | default dict -}}
+  {{- else -}}
+    {{- if eq $spireDriver "csi.spiffe.io" -}}
+      {{- fail "controller.spire.mode=csi-files cannot use csi.spiffe.io because csi.spiffe.io exposes only a Workload API Unix socket (use mode=spiffe-helper or a file-materializing driver such as spiffe.csi.cert-manager.io)" -}}
+    {{- end -}}
+    {{- if ne $spireDriver "spiffe.csi.cert-manager.io" -}}
+      {{- fail (printf "controller.spire.csiDriver in csi-files mode must be spiffe.csi.cert-manager.io, got %q" $spireDriver) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $klCfg := $ctrlVals.kernelKeyList | default dict -}}
+  {{- $keyListCm = $klCfg.configMapName | default "nexus-cell-key-list" -}}
+  {{- include "installation.validateDnsSubdomain" (dict "name" "controller.kernelKeyList.configMapName" "value" $keyListCm) -}}
+  {{- $keyListKey = $klCfg.key | default "key-list.json" -}}
+  {{- if or (not (kindIs "string" $keyListKey)) (empty $keyListKey) (contains "/" $keyListKey) (contains ".." $keyListKey) -}}
+    {{- fail (printf "controller.kernelKeyList.key must be a plain ConfigMap key filename, got %q" $keyListKey) -}}
+  {{- end -}}
+  {{- $keyListMount = include "installation.validateAbsPath" (dict "name" "controller.kernelKeyList.mountPath" "value" ($klCfg.mountPath | default "/var/run/nexus/kernel-keys")) -}}
+{{- end -}}
+{{- if and $hasCore (eq $spireMode "spiffe-helper") }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: workspace-controller-spiffe-helper
+  namespace: {{ $ctrlNs | quote }}
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+    app.kubernetes.io/component: workspace-controller
+data:
+  helper.conf: |
+    agent_address = {{ printf "%s/%s" (trimSuffix "/" $spireSocketDir) $spireSocketFile | quote }}
+    cert_dir = {{ trimSuffix "/" $spireMount | quote }}
+    svid_file_name = {{ base $svidCert | quote }}
+    svid_key_file_name = {{ base $svidKey | quote }}
+    svid_bundle_file_name = {{ base $trustBundle | quote }}
+    cert_file_mode = 0644
+    key_file_mode = 0600
+    add_intermediates_to_bundle = false
+    include_federated_domains = false
+    daemon_mode = true
+{{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: workspace-controller
+  namespace: {{ $ctrlNs | quote }}
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+    app.kubernetes.io/component: workspace-controller
+spec:
+  replicas: {{ $replicas }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: {{ ternary 0 1 (ge $replicas 2) }}
+      maxSurge: 1
+  selector:
+    matchLabels:
+      {{- include "installation.effectiveControllerSelectorYaml" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "installation.controllerPodLabelsYaml" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ $ctrlSa | quote }}
+      automountServiceAccountToken: true
+      terminationGracePeriodSeconds: {{ $termGrace }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      {{- with $ctrlVals.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $ctrlVals.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if ge $replicas 2 }}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    {{- include "installation.effectiveControllerSelectorYaml" . | nindent 20 }}
+      {{- end }}
+      containers:
+        - name: workspace-controller
+          image: {{ $image | quote }}
+          imagePullPolicy: {{ $pullPolicy | quote }}
+          args:
+            - serve
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          ports:
+            - name: webhook
+              containerPort: {{ $webhookPort }}
+              protocol: TCP
+            - name: probes
+              containerPort: {{ $probesPort }}
+              protocol: TCP
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: WORKSPACE_CONTROLLER_INSTALLATION_NAME
+              value: {{ $instName | quote }}
+            - name: WORKSPACE_CONTROLLER_FACTORY_NAME
+              value: {{ $factory | quote }}
+            - name: WORKSPACE_CONTROLLER_LABEL_PREFIX
+              value: {{ $labelPrefix | quote }}
+            - name: WORKSPACE_CONTROLLER_PROBE_ADDR
+              value: {{ printf "0.0.0.0:%d" $probesPort | quote }}
+            - name: WORKSPACE_CONTROLLER_LOG_LEVEL
+              value: {{ $logLevel | quote }}
+            - name: WORKSPACE_CONTROLLER_DELIVERY_NAMESPACE
+              value: {{ $deliveryNs | quote }}
+            - name: WORKSPACE_CONTROLLER_LIFECYCLE_ENABLED
+              value: "true"
+            - name: WORKSPACE_CONTROLLER_GROUP_SCHEME
+              value: {{ $groupScheme | quote }}
+            - name: WORKSPACE_CONTROLLER_IDENTITY_ADMIN_URL
+              value: {{ $identityAdminUrl | quote }}
+            - name: WORKSPACE_CONTROLLER_IDENTITY_ISSUER
+              value: {{ $identityIssuer | quote }}
+            - name: WORKSPACE_CONTROLLER_ENTRY_DOMAIN
+              value: {{ $entryDomain | quote }}
+            - name: WORKSPACE_CONTROLLER_IDENTITY_CLIENT_ID
+              value: {{ $identityClientId | quote }}
+            - name: WORKSPACE_CONTROLLER_OIDC_TOKEN_ENDPOINT
+              value: {{ $oidcTokenEndpoint | quote }}
+            - name: WORKSPACE_CONTROLLER_SA_TOKEN_FILE
+              value: /var/run/secrets/tokens/controller-jwt
+            - name: WORKSPACE_CONTROLLER_WEBHOOK_LISTEN_ADDR
+              value: {{ printf "0.0.0.0:%d" $webhookPort | quote }}
+            - name: WORKSPACE_CONTROLLER_WEBHOOK_SECRET_DIR
+              value: /var/run/nexus/webhook-secrets
+            - name: WORKSPACE_CONTROLLER_GIT_API_URL
+              value: {{ $gitApiUrl | quote }}
+            - name: WORKSPACE_CONTROLLER_GIT_DECLARATION_REPO
+              value: {{ $gitDeclRepo | quote }}
+            - name: WORKSPACE_CONTROLLER_GIT_STATUS_CONTEXT
+              value: {{ $gitStatusContext | quote }}
+            - name: OTEL_SERVICE_NAME
+              value: workspace-controller
+            {{- if not (empty $gitCaCm) }}
+            - name: WORKSPACE_CONTROLLER_GIT_CA_BUNDLE_FILE
+              value: /var/run/nexus/ca/git/ca.crt
+            {{- end }}
+            {{- if not (empty $idCaCm) }}
+            - name: WORKSPACE_CONTROLLER_IDENTITY_CA_BUNDLE_FILE
+              value: /var/run/nexus/ca/identity/ca.crt
+            - name: WORKSPACE_CONTROLLER_OIDC_CA_BUNDLE_FILE
+              value: /var/run/nexus/ca/identity/ca.crt
+            {{- end }}
+            {{- if $hasCore }}
+            - name: WORKSPACE_CONTROLLER_KERNEL_API_URL
+              value: {{ $kernelUrl | quote }}
+            - name: WORKSPACE_CONTROLLER_KERNEL_URL
+              value: {{ $kernelUrl | quote }}
+            - name: WORKSPACE_CONTROLLER_KERNEL_KEY_LIST_FILE
+              value: {{ printf "%s/key-list.json" (trimSuffix "/" $keyListMount) | quote }}
+            - name: WORKSPACE_CONTROLLER_SPIFFE_SVID_CERT_FILE
+              value: {{ $svidCert | quote }}
+            - name: WORKSPACE_CONTROLLER_SPIFFE_SVID_KEY_FILE
+              value: {{ $svidKey | quote }}
+            - name: WORKSPACE_CONTROLLER_SPIFFE_TRUST_BUNDLE_FILE
+              value: {{ $trustBundle | quote }}
+            - name: WORKSPACE_CONTROLLER_SPIFFE_CONTROLLER_ID
+              value: {{ $ctrlSpiffeId | quote }}
+            - name: WORKSPACE_CONTROLLER_SPIFFE_KERNEL_ID
+              value: {{ $kernelSpiffeId | quote }}
+            - name: WORKSPACE_CONTROLLER_METRICS_QUERY_URL
+              value: {{ $inst.core.metricsQuery | quote }}
+            {{- if not (empty $metricsCaCm) }}
+            - name: WORKSPACE_CONTROLLER_METRICS_CA_BUNDLE_FILE
+              value: /var/run/nexus/ca/metrics/ca.crt
+            {{- end }}
+            - name: WORKSPACE_CONTROLLER_USAGE_KINDS_JSON
+              value: {{ $inst.core.usageKinds | toJson | quote }}
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: {{ $telemetryUrl | quote }}
+            {{- end }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: probes
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: probes
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
+          {{- with $ctrlVals.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: webhook-secrets
+              mountPath: /var/run/nexus/webhook-secrets
+              readOnly: true
+            - name: oidc-sa-token
+              mountPath: /var/run/secrets/tokens
+              readOnly: true
+            {{- if not (empty $gitCaCm) }}
+            - name: git-ca-bundle
+              mountPath: /var/run/nexus/ca/git
+              readOnly: true
+            {{- end }}
+            {{- if not (empty $idCaCm) }}
+            - name: identity-ca-bundle
+              mountPath: /var/run/nexus/ca/identity
+              readOnly: true
+            {{- end }}
+            {{- if and $hasCore (not (empty $metricsCaCm)) }}
+            - name: metrics-ca-bundle
+              mountPath: /var/run/nexus/ca/metrics
+              readOnly: true
+            {{- end }}
+            {{- if $hasCore }}
+            {{- if eq $spireMode "spiffe-helper" }}
+            - name: spiffe-svid-files
+              mountPath: {{ $spireMount | quote }}
+              readOnly: true
+            {{- else }}
+            - name: spiffe-workload-svid
+              mountPath: {{ $spireMount | quote }}
+              readOnly: true
+            {{- end }}
+            - name: kernel-key-list
+              mountPath: {{ $keyListMount | quote }}
+              readOnly: true
+            {{- end }}
+        {{- if and $hasCore (eq $spireMode "spiffe-helper") }}
+        - name: spiffe-helper
+          image: {{ $helperImage | quote }}
+          imagePullPolicy: {{ $helperPullPolicy | quote }}
+          args:
+            - -config
+            - /etc/spiffe-helper/helper.conf
+            - -daemon-mode=true
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          {{- with $helperResources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: spiffe-workload-socket
+              mountPath: {{ $spireSocketDir | quote }}
+              readOnly: true
+            - name: spiffe-svid-files
+              mountPath: {{ $spireMount | quote }}
+              readOnly: false
+            - name: spiffe-helper-config
+              mountPath: /etc/spiffe-helper
+              readOnly: true
+        {{- end }}
+      volumes:
+        - name: webhook-secrets
+          secret:
+            secretName: {{ $webhookSecret | quote }}
+        - name: oidc-sa-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: {{ $identityIssuer | quote }}
+                  expirationSeconds: {{ $saExp }}
+                  path: controller-jwt
+        {{- if not (empty $gitCaCm) }}
+        - name: git-ca-bundle
+          configMap:
+            name: {{ $gitCaCm | quote }}
+        {{- end }}
+        {{- if not (empty $idCaCm) }}
+        - name: identity-ca-bundle
+          configMap:
+            name: {{ $idCaCm | quote }}
+        {{- end }}
+        {{- if and $hasCore (not (empty $metricsCaCm)) }}
+        - name: metrics-ca-bundle
+          configMap:
+            name: {{ $metricsCaCm | quote }}
+        {{- end }}
+        {{- if $hasCore }}
+        {{- if eq $spireMode "spiffe-helper" }}
+        - name: spiffe-workload-socket
+          csi:
+            driver: {{ $spireDriver | quote }}
+            readOnly: true
+        - name: spiffe-svid-files
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: spiffe-helper-config
+          configMap:
+            name: workspace-controller-spiffe-helper
+        {{- else }}
+        - name: spiffe-workload-svid
+          csi:
+            driver: {{ $spireDriver | quote }}
+            readOnly: true
+        {{- end }}
+        - name: kernel-key-list
+          configMap:
+            name: {{ $keyListCm | quote }}
+            items:
+              - key: {{ $keyListKey | quote }}
+                path: key-list.json
+        {{- end }}
+{{- if ge $replicas 2 }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: workspace-controller
+  namespace: {{ $ctrlNs | quote }}
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+    app.kubernetes.io/component: workspace-controller
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      {{- include "installation.effectiveControllerSelectorYaml" . | nindent 6 }}
+{{- end }}

@@ -48,7 +48,18 @@ def _render_prom_rule_for_fixture(fixture_name: str) -> dict[str, Any]:
         raise RuntimeError("helm CLI is required for harness/tests/test_scale_and_cost.py")
     inst_path = FIXTURES_DIR / fixture_name / "installation.yaml"
     proc = subprocess.run(
-        ["helm", "template", f"scale-test-{fixture_name}", str(CHART_DIR), "-f", str(inst_path)],
+        [
+            "helm",
+            "template",
+            f"scale-test-{fixture_name}",
+            str(CHART_DIR),
+            "-f",
+            str(inst_path),
+            "--set",
+            "controller.image.digest=sha256:1111111111111111111111111111111111111111111111111111111111111111",
+            "--set",
+            "controller.spire.helperImage.digest=sha256:2222222222222222222222222222222222222222222222222222222222222222",
+        ],
         capture_output=True,
         text=True,
         check=True,
@@ -348,7 +359,18 @@ class AlertEvalEngineTests(unittest.TestCase):
             raise RuntimeError("helm CLI is required for test_alert_eval_cli_end_to_end")
         inst_path = FIXTURES_DIR / "nordwerk" / "installation.yaml"
         proc = subprocess.run(
-            ["helm", "template", "cli-test", str(CHART_DIR), "-f", str(inst_path)],
+            [
+                "helm",
+                "template",
+                "cli-test",
+                str(CHART_DIR),
+                "-f",
+                str(inst_path),
+                "--set",
+                "controller.image.digest=sha256:1111111111111111111111111111111111111111111111111111111111111111",
+                "--set",
+                "controller.spire.helperImage.digest=sha256:2222222222222222222222222222222222222222222222222222222222222222",
+            ],
             capture_output=True,
             text=True,
             check=True,

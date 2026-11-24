@@ -1,0 +1,33 @@
+{{- /*
+Feature: WS-INST-1
+SPIRE ClusterSPIFFEID issuing the controller's X.509-SVID (`installation.core.controllerSpiffeId`)
+strictly to pods in `installation.controller.namespace` running under
+`installation.controller.serviceAccount` and matching `installation.controller.podSelector`.
+Strictly omitted in standalone mode when `installation.core` is absent (SPEC.md §§4.2, 5.6, 5.7, K2).
+*/ -}}
+{{- $hasCore := eq (include "installation.hasCore" .) "true" -}}
+{{- if $hasCore }}
+{{- $inst := .Values.installation -}}
+{{- $ctrlNs := required "installation.controller.namespace is required" $inst.controller.namespace -}}
+{{- include "installation.validateDnsLabel" (dict "name" "installation.controller.namespace" "value" $ctrlNs) -}}
+{{- $ctrlSa := required "installation.controller.serviceAccount is required" $inst.controller.serviceAccount -}}
+{{- include "installation.validateDnsSubdomain" (dict "name" "installation.controller.serviceAccount" "value" $ctrlSa) -}}
+{{- $spiffeId := include "installation.validatedControllerSpiffeId" . -}}
+apiVersion: spire.spiffe.io/v1alpha1
+kind: ClusterSPIFFEID
+metadata:
+  name: workspace-controller
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+    app.kubernetes.io/component: workspace-controller
+spec:
+  spiffeIDTemplate: {{ $spiffeId | quote }}
+  workloadSelectorTemplates:
+    - {{ printf "k8s:sa:%s" $ctrlSa | quote }}
+  namespaceSelector:
+    matchLabels:
+      kubernetes.io/metadata.name: {{ $ctrlNs | quote }}
+  podSelector:
+    matchLabels:
+      {{- include "installation.effectiveControllerSelectorYaml" . | nindent 6 }}
+{{- end }}

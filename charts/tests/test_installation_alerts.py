@@ -116,7 +116,16 @@ def render_chart(
     *,
     release_name: str = "alerts-test",
 ) -> list[dict[str, Any]]:
-    cmd = ["helm", "template", release_name, str(CHART_DIR)]
+    cmd = [
+        "helm",
+        "template",
+        release_name,
+        str(CHART_DIR),
+        "--set",
+        "controller.image.digest=sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        "--set",
+        "controller.spire.helperImage.digest=sha256:2222222222222222222222222222222222222222222222222222222222222222",
+    ]
     if values_file is not None:
         cmd.extend(["-f", str(values_file)])
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)

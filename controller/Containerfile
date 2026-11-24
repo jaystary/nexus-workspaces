@@ -1,0 +1,28 @@
+# Feature: WS-INST-1
+#
+# Reproducible non-root distroless OCI image for `workspace-controller` (SPEC.md §5.6,
+# controller/README.md): `/usr/local/bin/workspace-controller` on Debian 13 distroless
+# with no shell, UID/GID 65532:65532, read-only root filesystem compatible.
+#
+# Both base images are pinned by exact digest, recorded in ../deps.txt, and were at least
+# 7 days old when pinned (matching rust-toolchain.toml 1.99.1 and the kernel N52c pins).
+# `aws-lc-sys 0.47.0` compiles via its static CcBuilder path using the C compiler already
+# shipped in `rust:1.99.1-slim-trixie` (`bindgen`/`fips` features disabled in Cargo.toml),
+# so zero `apt-get` calls or extra build packages are required.
+
+# rust 1.99.1-slim-trixie (Debian 13), pinned to rust-toolchain.toml, pushed 2026-11-08.
+FROM rust:1.99.1-slim-trixie@sha256:f6c4a35d21dbb3c89d7a8d056c193e94fc09037f2b58dd858b09c39a47dd02d7 AS build
+# BuildKit forwards the commit timestamp so compilers emit reproducible metadata.
+ARG SOURCE_DATE_EPOCH
+WORKDIR /src
+COPY . .
+# Use the toolchain bundled in the pinned builder image rather than fetching extra components.
+ENV RUSTUP_TOOLCHAIN=1.99.1
+RUN cargo build --locked --release --bin workspace-controller
+
+# distroless cc-debian13 nonroot (Debian 13 glibc + libgcc, no shell), pushed 2026-11-12.
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:cb87acc574abe719b6e5c547384defa2f7b1f24af9605d3f618cf852495d8be2
+COPY --from=build /src/target/release/workspace-controller /usr/local/bin/workspace-controller
+USER 65532:65532
+ENTRYPOINT ["/usr/local/bin/workspace-controller"]
+CMD ["serve"]

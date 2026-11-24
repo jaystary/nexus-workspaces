@@ -188,6 +188,7 @@ pub struct LifecycleConfig {
     resync_interval: Duration,
     requeue_delay: Duration,
     allow_missing_crds: bool,
+    spire_enabled: bool,
 }
 
 impl LifecycleConfig {
@@ -243,6 +244,7 @@ impl LifecycleConfig {
             resync_interval,
             requeue_delay,
             allow_missing_crds: false,
+            spire_enabled: true,
         })
     }
 
@@ -251,6 +253,16 @@ impl LifecycleConfig {
     #[must_use]
     pub const fn with_allow_missing_crds(mut self, allow: bool) -> Self {
         self.allow_missing_crds = allow;
+        self
+    }
+
+    /// Configures whether detached prune inspection queries `spire.spiffe.io/v1alpha1`
+    /// `ClusterSPIFFEID` resources (defaults to `true` — fail closed; set `false` in standalone
+    /// installations where `installation.core` and SPIRE are absent so standalone RBAC omits
+    /// `spire.spiffe.io` cleanly).
+    #[must_use]
+    pub const fn with_spire_enabled(mut self, enabled: bool) -> Self {
+        self.spire_enabled = enabled;
         self
     }
 
@@ -418,6 +430,13 @@ impl LifecycleConfig {
     #[must_use]
     pub const fn allow_missing_crds(&self) -> bool {
         self.allow_missing_crds
+    }
+
+    /// Whether detached prune inspection queries `spire.spiffe.io/v1alpha1` `ClusterSPIFFEID`
+    /// objects (`true` when `installation.core` is present, `false` in standalone mode).
+    #[must_use]
+    pub const fn spire_enabled(&self) -> bool {
+        self.spire_enabled
     }
 
     /// Stream label key: `<labelPrefix>/stream`.

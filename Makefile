@@ -1,5 +1,5 @@
-# Feature: WS0b. Offline verification entry points for local work and CI.
-.PHONY: pre-ci check-rules check-tests check-helm check-rust deny deny-install helm-install verify-kernel-live e2e-sandbox kani-proofs
+# Feature: WS0b, WS-INST-1. Offline verification entry points for local work and CI.
+.PHONY: pre-ci check-rules check-tests check-helm check-rust deny deny-install helm-install verify-kernel-live e2e-sandbox kani-proofs controller-image
 
 export DENY_VERSION = 0.20.2
 DENY_SHA256_X86_64 = 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
@@ -12,6 +12,7 @@ HELM_INSTALL_DIR ?= $(HOME)/.local/bin
 CARGO_DENY_FLAGS ?=
 # Per-harness Kani verification timeout in seconds *(Vorschlag)*.
 KANI_TIMEOUT ?= 300
+CONTROLLER_IMAGE_OUT ?= controller/target/workspace-controller.oci.tar
 
 pre-ci: check-rules check-tests check-helm check-rust deny
 
@@ -235,3 +236,22 @@ kani-proofs:
 			timeout "$(KANI_TIMEOUT)" cargo kani --manifest-path controller/Cargo.toml -p "$$pkg" --harness "$$harness"; \
 		done; \
 	done
+
+# Feature: WS-INST-1. Builds the reproducible non-root distroless `workspace-controller` OCI archive
+# using Docker BuildKit with SOURCE_DATE_EPOCH and rewrite-timestamp=true. Kept strictly outside
+# offline `make pre-ci` (requires a build host with Docker BuildKit).
+controller-image:
+	@set -eu; \
+	command -v docker >/dev/null 2>&1 || { printf 'error: docker with buildx/BuildKit is required for controller-image\n' >&2; exit 1; }; \
+	docker buildx version >/dev/null 2>&1 || { printf 'error: docker buildx is required for reproducible OCI output\n' >&2; exit 1; }; \
+	epoch="$${SOURCE_DATE_EPOCH:-$$(git log -1 --format=%ct 2>/dev/null || printf '0')}"; \
+	mkdir -p "$$(dirname "$(CONTROLLER_IMAGE_OUT)")"; \
+	docker buildx build \
+		--no-cache \
+		--provenance=false \
+		--sbom=false \
+		--build-arg "SOURCE_DATE_EPOCH=$$epoch" \
+		--output "type=oci,dest=$(CONTROLLER_IMAGE_OUT),rewrite-timestamp=true" \
+		-f controller/Containerfile \
+		controller; \
+	printf 'built %s (SOURCE_DATE_EPOCH=%s)\n' "$(CONTROLLER_IMAGE_OUT)" "$$epoch"

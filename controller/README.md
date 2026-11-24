@@ -69,6 +69,25 @@ KERNEL_HANDOVER_DIR=/opt/nexus-kernel/<commit> make verify-kernel-live
 
 For full dual-plane (Standalone + Kernel-Integrated) k3s + vCluster verification, run `make e2e-sandbox` (see `../harness/README.md` for workflow `e2e-*` namespace prefix enforcement vs manual build-server slot namespaces `E2E_NAMESPACE=agentN`).
 
+## Container Image and Helm Deployment
+
+`controller/Containerfile` builds a reproducible non-root distroless OCI image for `workspace-controller` (`SPEC.md` §5.6, `WS-INST-1`):
+
+- **Base images (digest-pinned and recorded in `../deps.txt`):**
+  - Builder: `rust:1.99.1-slim-trixie@sha256:f6c4a35d21dbb3c89d7a8d056c193e94fc09037f2b58dd858b09c39a47dd02d7` (matches `../rust-toolchain.toml`; `aws-lc-sys 0.47.0` compiles via its static `CcBuilder` using the image's bundled C toolchain with zero `apt-get` calls or extra packages).
+  - Runtime: `gcr.io/distroless/cc-debian13:nonroot@sha256:cb87acc574abe719b6e5c547384defa2f7b1f24af9605d3f618cf852495d8be2` (Debian 13 glibc + libgcc, no shell, no package manager).
+- **Runtime hardening:** `USER 65532:65532`, read-only root filesystem, `ENTRYPOINT ["/usr/local/bin/workspace-controller"]`, `CMD ["serve"]`.
+- **Reproducible local/build-host archive (outside offline `make pre-ci`):**
+
+```sh
+make controller-image   # Docker BuildKit OCI archive with SOURCE_DATE_EPOCH + rewrite-timestamp=true
+```
+
+`charts/installation` deploys `workspace-controller` in `installation.controller.namespace` with `replicas: 2` (active/standby Lease leader election + `PodDisruptionBudget` `minAvailable: 1`), `restricted` Pod/Container security context, `ClusterIP` `Service` (`webhook` port `8080`, `metrics`/`probes` port `8081`), least-privilege RBAC (`SPEC.md` §5.6 items 2–4: zero `cluster-admin`, zero wildcards, zero cluster-wide Secret access, write-only delivery Secrets bounded by VAP), and default-deny + strictly explicit-peer `NetworkPolicy` / `CiliumNetworkPolicy` (never emitting default-open ingress rules; populate `controller.networkPolicy.webhookIngressFrom` to admit inbound Git webhooks and `metricsIngressFrom` for extra Prometheus scrapers; DNS egress lives exclusively in `CiliumNetworkPolicy` L7 DNS inspection). Chart rendering fails closed if `controller.image.digest` (or `controller.spire.helperImage.digest` in kernel `spiffe-helper` mode) is empty, all-zero, or does not match `^sha256:[0-9a-f]{64}$`.
+
+- **Standalone mode (`installation.core` absent):** mounts only the read-only `installation.controller.webhookSecretName` Secret (`/var/run/nexus/webhook-secrets`) and projected OIDC ServiceAccount token (`/var/run/secrets/tokens/controller-jwt`, `audience: <installation.identity.issuer>`, `expirationSeconds: 600` in `600..=900`). Zero `WORKSPACE_CONTROLLER_KERNEL_*`, `WORKSPACE_CONTROLLER_SPIFFE_*`, `WORKSPACE_CONTROLLER_METRICS_*`, `WORKSPACE_CONTROLLER_USAGE_KINDS_JSON`, or `OTEL_EXPORTER_OTLP_ENDPOINT` environment variables, zero `spiffe-helper` sidecar or ConfigMap, zero SPIRE CSI or Cell key-list mounts, zero `ClusterSPIFFEID`, zero `spire.spiffe.io` RBAC rules, and zero `core.*` NetworkPolicy rules are rendered; standalone detached-prune inspection skips `spire.spiffe.io/v1alpha1 ClusterSPIFFEID` queries to match standalone RBAC.
+- **Kernel-integrated mode (`installation.core` present):** additionally delivers rotating X.509-SVID PEMs via either `controller.spire.mode: spiffe-helper` (default: `csi.spiffe.io` read-only Workload API socket mounted solely into a `restricted`-hardened digest-pinned `spiffe-helper` sidecar writing `svid.pem`/`svid.key`/`bundle.pem` into an in-memory `emptyDir` mounted read-only on `workspace-controller`) or `controller.spire.mode: csi-files` (`spiffe.csi.cert-manager.io`, rejecting bare `csi.spiffe.io`), mounts the Cell key-list ConfigMap (`/var/run/nexus/kernel-keys/key-list.json`), sets all `WORKSPACE_CONTROLLER_KERNEL_*` (SPIFFE mTLS only, never retired Bearer/auth-mode vars), `WORKSPACE_CONTROLLER_SPIFFE_*`, `WORKSPACE_CONTROLLER_METRICS_QUERY_URL` (supporting both `http://` and TLS `https://` via `rustls` + `aws-lc-rs`, with optional `controller.caBundles.metricsConfigMap` -> `WORKSPACE_CONTROLLER_METRICS_CA_BUNDLE_FILE`), `WORKSPACE_CONTROLLER_USAGE_KINDS_JSON`, and `OTEL_EXPORTER_OTLP_ENDPOINT` (`http://` to `core.telemetry`) variables, renders the controller `ClusterSPIFFEID` matching `installation.core.controllerSpiffeId`, and opens egress to `core.kernel`, `core.telemetry`, and `core.metricsQuery` (`toServices` for in-cluster `*.svc` endpoints, `toFQDNs` for external hosts). Custom `controller.caBundles.identityConfigMap` configures both `WORKSPACE_CONTROLLER_IDENTITY_CA_BUNDLE_FILE` and `WORKSPACE_CONTROLLER_OIDC_CA_BUNDLE_FILE`.
+
 ## Operating in Mode C
 
 No model or external telemetry collector is required on the operating path (`SPEC.md` section 11):

@@ -571,30 +571,36 @@ pub(crate) fn validate_http_timeout(timeout: Duration) -> Result<(), MeteringErr
     Ok(())
 }
 
-/// Minimal hardened HTTP/1.1 client over `tokio::net::TcpStream` retained strictly for
+/// Minimal hardened HTTP/1.1 + HTTPS (TLS via `rustls` + `aws-lc-rs`) client retained strictly for
 /// `PrometheusKubeMetricsSource` (`GET /api/v1/query`). Kernel calls use `crate::kernel_transport`.
 pub(crate) mod http1 {
+    use std::sync::Arc;
     use std::time::Duration;
 
+    use rustls::ClientConfig;
+    use rustls::pki_types::ServerName;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
 
+    use crate::gate::mtls::{Http1Error, http1_roundtrip_tls};
     use crate::metering::MeteringError;
     use crate::metering::client::{MAX_HTTP_HEADER_BYTES, MAX_HTTP_RESPONSE_BYTES};
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub(crate) struct ParsedHttpEndpoint {
+        is_https: bool,
+        host: String,
         base_path: String,
         host_header: String,
         connect_addr: String,
     }
 
     impl ParsedHttpEndpoint {
-        /// Parses a strict `http://host[:port][/path]` Prometheus endpoint.
+        /// Parses a strict `http://host[:port][/path]` or `https://host[:port][/path]` Prometheus
+        /// endpoint.
         ///
-        /// Refuses `https://` cleanly with [`MeteringError::UnsupportedTransport`] until TLS
-        /// Prometheus client auth is wired; refuses embedded userinfo credentials, query strings,
-        /// fragments, and control characters.
+        /// Refuses non-HTTP schemes with [`MeteringError::UnsupportedTransport`] and refuses
+        /// embedded userinfo credentials, query strings, fragments, and control characters.
         pub(crate) fn parse_base_url(
             raw: &str,
             field: &'static str,
@@ -608,14 +614,26 @@ pub(crate) mod http1 {
                     reason: "URL must be non-empty, <= 2048 bytes, and free of whitespace or control chars",
                 });
             }
-            if raw.starts_with("https://") {
+            let (is_https, default_port, rest) = if let Some(r) = raw.strip_prefix("https://") {
+                (true, 443_u16, r)
+            } else if let Some(r) = raw.strip_prefix("http://") {
+                (false, 80_u16, r)
+            } else if let Some((scheme, _)) = raw.split_once("://") {
+                let unsupported = match scheme {
+                    "grpc" => "grpc",
+                    "grpcs" => "grpcs",
+                    "ws" => "ws",
+                    "wss" => "wss",
+                    "ftp" => "ftp",
+                    "file" => "file",
+                    _ => "non-http",
+                };
                 return Err(MeteringError::UnsupportedTransport {
                     field,
-                    scheme: "https",
-                    reason: "plaintext Prometheus HTTP/1.1 adapter refuses https://",
+                    scheme: unsupported,
+                    reason: "Prometheus HTTP/HTTPS adapter requires http:// or https://",
                 });
-            }
-            let Some(rest) = raw.strip_prefix("http://") else {
+            } else {
                 return Err(MeteringError::InvalidConfig {
                     field,
                     reason: "URL must start with http:// or https://",
@@ -638,57 +656,64 @@ pub(crate) mod http1 {
                 });
             }
 
-            let (host_header, connect_addr) = if let Some(after_open) = authority.strip_prefix('[')
-            {
-                let Some((ipv6_host, after_close)) = after_open.split_once(']') else {
-                    return Err(MeteringError::InvalidConfig {
-                        field,
-                        reason: "unclosed IPv6 bracket in URL authority",
-                    });
-                };
-                if ipv6_host.is_empty()
-                    || !ipv6_host
-                        .bytes()
-                        .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
-                {
-                    return Err(MeteringError::InvalidConfig {
-                        field,
-                        reason: "invalid IPv6 literal in URL authority",
-                    });
-                }
-                let port = parse_optional_port(after_close, field)?;
-                let hdr = if port == 80 {
-                    format!("[{ipv6_host}]")
+            let (host, host_header, connect_addr) =
+                if let Some(after_open) = authority.strip_prefix('[') {
+                    let Some((ipv6_host, after_close)) = after_open.split_once(']') else {
+                        return Err(MeteringError::InvalidConfig {
+                            field,
+                            reason: "unclosed IPv6 bracket in URL authority",
+                        });
+                    };
+                    if ipv6_host.is_empty()
+                        || !ipv6_host
+                            .bytes()
+                            .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+                    {
+                        return Err(MeteringError::InvalidConfig {
+                            field,
+                            reason: "invalid IPv6 literal in URL authority",
+                        });
+                    }
+                    let port = parse_optional_port(after_close, default_port, field)?;
+                    let hdr = if port == default_port {
+                        format!("[{ipv6_host}]")
+                    } else {
+                        format!("[{ipv6_host}]:{port}")
+                    };
+                    (ipv6_host.to_owned(), hdr, format!("[{ipv6_host}]:{port}"))
                 } else {
-                    format!("[{ipv6_host}]:{port}")
+                    let (h, port_suffix) = match authority.split_once(':') {
+                        Some((h, p)) => (h, Some(p)),
+                        None => (authority, None),
+                    };
+                    if h.is_empty()
+                        || !h
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+                    {
+                        return Err(MeteringError::InvalidConfig {
+                            field,
+                            reason: "invalid host in URL authority",
+                        });
+                    }
+                    let port = match port_suffix {
+                        Some(p) => parse_port_digits(p, field)?,
+                        None => default_port,
+                    };
+                    let hdr = if port == default_port {
+                        h.to_owned()
+                    } else {
+                        format!("{h}:{port}")
+                    };
+                    (h.to_owned(), hdr, format!("{h}:{port}"))
                 };
-                (hdr, format!("[{ipv6_host}]:{port}"))
-            } else {
-                let (h, port_suffix) = match authority.split_once(':') {
-                    Some((h, p)) => (h, Some(p)),
-                    None => (authority, None),
-                };
-                if h.is_empty()
-                    || !h
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
-                {
-                    return Err(MeteringError::InvalidConfig {
-                        field,
-                        reason: "invalid host in URL authority",
-                    });
-                }
-                let port = match port_suffix {
-                    Some(p) => parse_port_digits(p, field)?,
-                    None => 80,
-                };
-                let hdr = if port == 80 {
-                    h.to_owned()
-                } else {
-                    format!("{h}:{port}")
-                };
-                (hdr, format!("{h}:{port}"))
-            };
+
+            if is_https && ServerName::try_from(host.clone()).is_err() {
+                return Err(MeteringError::InvalidConfig {
+                    field,
+                    reason: "host is not a valid TLS ServerName",
+                });
+            }
 
             let base_path = if raw_path == "/" {
                 String::new()
@@ -697,10 +722,17 @@ pub(crate) mod http1 {
             };
 
             Ok(Self {
+                is_https,
+                host,
                 base_path,
                 host_header,
                 connect_addr,
             })
+        }
+
+        #[must_use]
+        pub(crate) const fn is_https(&self) -> bool {
+            self.is_https
         }
 
         #[must_use]
@@ -719,9 +751,13 @@ pub(crate) mod http1 {
         }
     }
 
-    fn parse_optional_port(after_close: &str, field: &'static str) -> Result<u16, MeteringError> {
+    fn parse_optional_port(
+        after_close: &str,
+        default_port: u16,
+        field: &'static str,
+    ) -> Result<u16, MeteringError> {
         if after_close.is_empty() {
-            return Ok(80);
+            return Ok(default_port);
         }
         let Some(p) = after_close.strip_prefix(':') else {
             return Err(MeteringError::InvalidConfig {
@@ -762,13 +798,15 @@ pub(crate) mod http1 {
     pub(crate) enum HttpTransportError {
         Timeout,
         Connect,
+        Tls,
         Io,
         InvalidHeaderValue,
         MalformedResponse,
         ResponseTooLarge,
     }
 
-    /// Sends one HTTP/1.1 request over TCP with `Connection: close` and bounded timeout/memory.
+    /// Sends one HTTP/1.1 request over TCP or TLS (`rustls` + `aws-lc-rs`) with
+    /// `Connection: close` and bounded timeout/memory.
     pub(crate) async fn send_request(
         endpoint: &ParsedHttpEndpoint,
         method: &str,
@@ -776,6 +814,7 @@ pub(crate) mod http1 {
         headers: &[(&str, &str)],
         body: &[u8],
         timeout: Duration,
+        tls_config: Option<&Arc<ClientConfig>>,
     ) -> Result<HttpResponse, HttpTransportError> {
         if request_target.is_empty()
             || !request_target.starts_with('/')
@@ -812,6 +851,35 @@ pub(crate) mod http1 {
         }
         wire.extend_from_slice(b"\r\n");
         wire.extend_from_slice(body);
+
+        if endpoint.is_https {
+            let Some(tls) = tls_config else {
+                return Err(HttpTransportError::Tls);
+            };
+            let server_name =
+                ServerName::try_from(endpoint.host.clone()).map_err(|_| HttpTransportError::Tls)?;
+            let resp = http1_roundtrip_tls(
+                &endpoint.connect_addr,
+                Arc::clone(tls),
+                server_name,
+                &wire,
+                timeout,
+                MAX_HTTP_RESPONSE_BYTES,
+            )
+            .await
+            .map_err(|err| match err {
+                Http1Error::Timeout => HttpTransportError::Timeout,
+                Http1Error::ConnectFailed => HttpTransportError::Connect,
+                Http1Error::TlsHandshakeFailed => HttpTransportError::Tls,
+                Http1Error::Io => HttpTransportError::Io,
+                Http1Error::MalformedResponse(_) => HttpTransportError::MalformedResponse,
+                Http1Error::ResponseTooLarge { .. } => HttpTransportError::ResponseTooLarge,
+            })?;
+            return Ok(HttpResponse {
+                status: resp.status_code,
+                body: resp.body,
+            });
+        }
 
         let result = tokio::time::timeout(timeout, async {
             let mut stream = TcpStream::connect(&endpoint.connect_addr)
