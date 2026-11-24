@@ -5,6 +5,15 @@
 {{- $img := include "throwaway.pinnedImage" (dict "name" "keycloak" "ref" .Values.images.keycloak) -}}
 {{- $fqdn := printf "keycloak.%s.svc.cluster.local" $ns -}}
 apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: keycloak
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwaway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: keycloak
+---
+apiVersion: v1
 kind: Service
 metadata:
   name: keycloak
@@ -50,7 +59,11 @@ spec:
         {{- include "throwaway.labels" . | nindent 8 }}
         app.kubernetes.io/name: keycloak
     spec:
-      automountServiceAccountToken: false
+      serviceAccountName: keycloak
+      # why: Keycloak's kubernetes identity provider (SPEC.md §7.1) requires the pod's mounted
+      # service-account token and cluster CA to verify projected host tokens against the cluster
+      # OIDC issuer/JWKS; the dedicated keycloak ServiceAccount holds zero RBAC bindings.
+      automountServiceAccountToken: true
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000
