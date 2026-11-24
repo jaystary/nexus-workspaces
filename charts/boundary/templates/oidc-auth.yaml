@@ -1,0 +1,54 @@
+{{- /* Feature: WS3b */ -}}
+{{- /* SPEC.md sections 4.4 (item 4), 4.6, 5.7, 7.1, and D19/W15: structured OIDC AuthenticationConfiguration ConfigMap. */ -}}
+{{- /* Retained in stream-<name> while scaled down in sleeping/detached (matching ConfigMap/coredns so the replicas=0 StatefulSet keeps no dangling volume ref); deleted with the namespace per SPEC.md section 4.6. */ -}}
+{{- include "boundary.requireInputs" . -}}
+{{- $inst := .Values.installation -}}
+{{- $ns := include "boundary.namespace" . -}}
+{{- $release := include "boundary.releaseName" . -}}
+{{- $lifecycle := include "boundary.lifecycle" . -}}
+{{- $issuer := required "installation.identity.issuer is required" $inst.identity.issuer -}}
+{{- if not (hasPrefix "https://" (toString $issuer)) -}}
+{{- fail (printf "installation.identity.issuer must use https://, got %q" $issuer) -}}
+{{- end -}}
+{{- $groupClaim := required "installation.identity.groupClaim is required" $inst.identity.groupClaim -}}
+{{- $kernelAudience := required "installation.core.kernelAudience is required" $inst.core.kernelAudience -}}
+{{- $audience := $ns -}}
+{{- if eq (toString $kernelAudience) $audience -}}
+{{- fail (printf "D19 violation: installation.core.kernelAudience %q must never equal Stream audience %q" $kernelAudience $audience) -}}
+{{- end -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ printf "%s-oidc-auth" $release | quote }}
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: oidc-auth
+data:
+  authentication-config.yaml: |
+    apiVersion: apiserver.config.k8s.io/v1
+    kind: AuthenticationConfiguration
+    jwt:
+      - issuer:
+          url: {{ $issuer | quote }}
+          audiences:
+            - {{ $audience | quote }}
+        claimValidationRules:
+          - expression: "'exp' in claims && (!('iat' in claims) || claims.exp - claims.iat <= 900)"
+            message: "OIDC token must carry exp and stay within the 15-minute maximum lifetime"
+          - expression: "'sub' in claims && size(string(claims.sub)) > 0"
+            message: "OIDC token must carry a non-empty sub claim"
+          - expression: "!('human' in claims) || claims.human == true"
+            message: "Non-human tokens are not permitted on a Stream virtual API server"
+        claimMappings:
+          username:
+            claim: sub
+            prefix: "oidc:"
+          groups:
+            claim: {{ $groupClaim | quote }}
+            prefix: ""
+        userValidationRules:
+          - expression: "!user.username.startsWith('system:')"
+            message: "OIDC username must not use the reserved system: prefix"
+          - expression: "!user.groups.exists(g, g.startsWith('system:'))"
+            message: "OIDC groups must not use the reserved system: prefix"

@@ -31,15 +31,34 @@ app.kubernetes.io/managed-by: {{ .Release.Service | quote }}
 {{ $prefix }}/stream: {{ .Values.stream.name | quote }}
 {{- end -}}
 
-{{- define "boundary.replicas" -}}
+{{- define "boundary.lifecycle" -}}
 {{- $lc := required "stream.lifecycle is required" .Values.stream.lifecycle -}}
-{{- if or (eq $lc "active") (eq $lc "draining") -}}
-1
-{{- else if or (eq $lc "sleeping") (eq $lc "detached") -}}
-0
+{{- if or (eq $lc "active") (eq $lc "draining") (eq $lc "sleeping") (eq $lc "detached") -}}
+{{- $lc -}}
 {{- else -}}
 {{- fail (printf "invalid stream.lifecycle %q (expected active, draining, sleeping, or detached)" $lc) -}}
 {{- end -}}
+{{- end -}}
+
+{{- define "boundary.replicas" -}}
+{{- $lc := include "boundary.lifecycle" . -}}
+{{- if or (eq $lc "active") (eq $lc "draining") -}}
+1
+{{- else -}}
+0
+{{- end -}}
+{{- end -}}
+
+{{- define "boundary.virtualServerUrl" -}}
+{{- $ns := include "boundary.namespace" . -}}
+{{- $release := include "boundary.releaseName" . -}}
+{{- printf "https://%s.%s.svc:443" $release $ns -}}
+{{- end -}}
+
+{{- define "boundary.spiffeId" -}}
+{{- $name := required "stream.name is required" .Values.stream.name -}}
+{{- $trustDomain := required "installation.core.trustDomain is required" .Values.installation.core.trustDomain -}}
+{{- printf "spiffe://%s/stream/%s" $trustDomain $name -}}
 {{- end -}}
 
 {{/* Returns the host namespace part of a `namespace/service` string. */}}

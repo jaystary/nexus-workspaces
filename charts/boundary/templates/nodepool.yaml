@@ -1,0 +1,76 @@
+{{- /* Feature: WS3b */ -}}
+{{- /* SPEC.md sections 4.4 (item 3), 4.6, 5.4, U13, U15, W22, and W30: Karpenter v1 NodePool for pool: own Streams. */ -}}
+{{- include "boundary.requireInputs" . -}}
+{{- $inst := .Values.installation -}}
+{{- $stream := .Values.stream -}}
+{{- $name := required "stream.name is required" $stream.name -}}
+{{- $prefix := include "boundary.labelPrefix" . -}}
+{{- $lifecycle := include "boundary.lifecycle" . -}}
+{{- $instName := required "installation.name is required" $inst.name -}}
+{{- $pool := required "stream.pool is required" $stream.pool -}}
+{{- if and (ne $pool "shared") (ne $pool "own") -}}
+{{- fail (printf "invalid stream.pool %q (expected shared or own)" $pool) -}}
+{{- end -}}
+{{- $runtime := required "stream.runtime is required" $stream.runtime -}}
+{{- if and (ne $runtime "default") (ne $runtime "sandboxed") -}}
+{{- fail (printf "invalid stream.runtime %q (expected default or sandboxed)" $runtime) -}}
+{{- end -}}
+{{- $sizeName := required "stream.size is required" $stream.size -}}
+{{- $size := index $inst.sizes $sizeName -}}
+{{- if not $size -}}
+{{- fail (printf "stream.size %q not found in installation.sizes" $sizeName) -}}
+{{- end -}}
+{{- if eq $pool "own" -}}
+  {{- $provisioner := required "installation.pools.own.provisioner is required" $inst.pools.own.provisioner -}}
+  {{- if ne $provisioner "karpenter" -}}
+    {{- fail (printf "unsupported installation.pools.own.provisioner %q (v1 supports karpenter only)" $provisioner) -}}
+  {{- end -}}
+  {{- $defaultNodeClass := required "installation.pools.own.nodeClass is required" $inst.pools.own.nodeClass -}}
+  {{- $sandboxedNodeClass := required "installation.pools.own.sandboxedNodeClass is required" $inst.pools.own.sandboxedNodeClass -}}
+  {{- $nodeClass := ternary $sandboxedNodeClass $defaultNodeClass (eq $runtime "sandboxed") -}}
+  {{- if ne $lifecycle "detached" }}
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: {{ printf "workspace-own-%s" $name | quote }}
+  labels:
+    {{- include "boundary.commonLabels" . | nindent 4 }}
+    {{ $prefix }}/installation: {{ $instName | quote }}
+spec:
+  # Bounded from sizes[stream.size].workloads (Vorschlag).
+  limits:
+    cpu: {{ $size.workloads.cpu | toString | quote }}
+    memory: {{ $size.workloads.memory | toString | quote }}
+  template:
+    metadata:
+      labels:
+        {{ $prefix }}/pool: {{ $name | quote }}
+        {{ $prefix }}/stream: {{ $name | quote }}
+        {{ $prefix }}/installation: {{ $instName | quote }}
+    spec:
+      nodeClassRef:
+        group: karpenter.k8s.aws
+        kind: EC2NodeClass
+        name: {{ $nodeClass | quote }}
+      taints:
+        - key: {{ printf "%s/pool" $prefix | quote }}
+          value: {{ $name | quote }}
+          effect: NoSchedule
+      requirements:
+        - key: kubernetes.io/os
+          operator: In
+          values:
+            - linux
+        # On-demand capacity starting default (Vorschlag).
+        - key: karpenter.sh/capacity-type
+          operator: In
+          values:
+            - on-demand
+      # Periodic node rotation interval (Vorschlag).
+      expireAfter: 720h
+  disruption:
+    consolidationPolicy: WhenEmpty
+    # Scale-to-zero delay once empty (Vorschlag).
+    consolidateAfter: 1m
+  {{- end -}}
+{{- end }}
