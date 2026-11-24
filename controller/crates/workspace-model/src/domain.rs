@@ -419,6 +419,18 @@ mod tests {
                 reason: DnsLabelReason::InvalidLeadingLetter
             })
         );
+        // Dots are explicitly excluded by RFC 1123/1035 DNS-label rules so dot-delimited
+        // single-segment kernel usage keys (`host-usage.<factory>.<stream>.<hour>Z`) stay unambiguous.
+        assert_eq!(
+            StreamName::parse("a.b"),
+            Err(ModelError::InvalidStreamName {
+                reason: DnsLabelReason::InvalidCharacter
+            })
+        );
+        assert_eq!(
+            validate_dns_label("fac.a", 30),
+            Err(DnsLabelReason::InvalidCharacter)
+        );
     }
 
     #[test]

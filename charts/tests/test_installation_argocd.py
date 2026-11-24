@@ -1183,6 +1183,7 @@ class InstallationArgoCDChartTests(unittest.TestCase):
                                 "extraArgs": [
                                     f"--service-account-issuer={sa_issuer}",
                                     expected_audiences,
+                                    "--authentication-config=/etc/kubernetes/auth/authentication-config.yaml",
                                 ]
                             },
                         },
@@ -1209,12 +1210,30 @@ class InstallationArgoCDChartTests(unittest.TestCase):
                     }
                     self.assertEqual(ss["resources"], {"requests": expected_cp_res, "limits": expected_cp_res})
                     self.assertEqual(
-                        ss["persistence"]["volumeClaim"],
+                        ss["persistence"],
                         {
-                            "enabled": True,
-                            "retentionPolicy": "Retain",
-                            "size": size["controlPlane"]["storage"],
-                            "storageClass": inst["storage"]["controlPlaneClass"],
+                            "volumeClaim": {
+                                "enabled": True,
+                                "retentionPolicy": "Retain",
+                                "size": size["controlPlane"]["storage"],
+                                "storageClass": inst["storage"]["controlPlaneClass"],
+                            },
+                            "addVolumes": [
+                                {
+                                    "name": "oidc-auth",
+                                    "configMap": {
+                                        "name": f"vc-{stream_name}-oidc-auth",
+                                        "defaultMode": 292,
+                                    },
+                                }
+                            ],
+                            "addVolumeMounts": [
+                                {
+                                    "name": "oidc-auth",
+                                    "mountPath": "/etc/kubernetes/auth",
+                                    "readOnly": True,
+                                }
+                            ],
                         },
                     )
 
@@ -1576,6 +1595,50 @@ class InstallationArgoCDChartTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError) as bad_ctx:
                     render_generated_application(appset, mutated_inst, ok_stream_doc, ok_stream_path.name)
                 self.assertIn("installation.core must be omitted or a complete object", str(bad_ctx.exception))
+
+    def test_applicationset_oidc_authentication_config_parity_with_vcluster_values_chart(self) -> None:
+        vcluster_values_chart = REPO_ROOT / "charts" / "vcluster-values"
+        cases = (
+            ("nordwerk", self.nordwerk_path, self.nordwerk_doc, self.nordwerk_manifests, FIXTURES_DIR / "nordwerk" / "streams" / "lagerplanung.yaml"),
+            ("standalone", FIXTURES_DIR / "standalone" / "installation.yaml", yaml.safe_load((FIXTURES_DIR / "standalone" / "installation.yaml").read_text(encoding="utf-8")), render_chart(FIXTURES_DIR / "standalone" / "installation.yaml", release_name="sa-oidc"), FIXTURES_DIR / "standalone" / "streams" / "atelier.yaml"),
+        )
+        for label, inst_path, inst_doc, manifests, stream_path in cases:
+            with self.subTest(fixture=label):
+                stream_doc = yaml.safe_load(stream_path.read_text(encoding="utf-8"))
+                appset = extract_manifest_by_kind(manifests, "ApplicationSet")
+                app = render_generated_application(appset, inst_doc, stream_doc, stream_path.name)
+                as_vc = app["spec"]["sources"][0]["helm"]["valuesObject"]
+
+                proc = subprocess.run(
+                    [
+                        "helm",
+                        "template",
+                        f"vc-{stream_doc['stream']['name']}",
+                        str(vcluster_values_chart),
+                        "-f",
+                        str(inst_path),
+                        "-f",
+                        str(stream_path),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                ref_vc = yaml.safe_load(proc.stdout)
+
+                self.assertEqual(
+                    as_vc["controlPlane"]["distro"]["k8s"]["apiServer"]["extraArgs"],
+                    ref_vc["controlPlane"]["distro"]["k8s"]["apiServer"]["extraArgs"],
+                )
+                self.assertEqual(
+                    as_vc["controlPlane"]["statefulSet"]["persistence"]["addVolumes"],
+                    ref_vc["controlPlane"]["statefulSet"]["persistence"]["addVolumes"],
+                )
+                self.assertEqual(
+                    as_vc["controlPlane"]["statefulSet"]["persistence"]["addVolumeMounts"],
+                    ref_vc["controlPlane"]["statefulSet"]["persistence"]["addVolumeMounts"],
+                )
 
 
 if __name__ == "__main__":

@@ -250,16 +250,16 @@ impl CodeGateRequest {
                 reason: "PR Gate requests must use kind `code`",
             });
         }
-        if !is_valid_segment(&self.factory) {
+        if self.factory.contains('.') || !is_valid_segment(&self.factory) {
             return Err(KernelGateError::InvalidConfig {
                 field: "factory",
-                reason: "must be a non-empty single path segment without `/`, `.`, or `..`",
+                reason: "must be a non-empty single path segment without `/` or `.`",
             });
         }
-        if !is_valid_segment(&self.stream) {
+        if self.stream.contains('.') || !is_valid_segment(&self.stream) {
             return Err(KernelGateError::InvalidConfig {
                 field: "stream",
-                reason: "must be a non-empty single path segment without `/`, `.`, or `..`",
+                reason: "must be a non-empty single path segment without `/` or `.`",
             });
         }
         if self.task.is_empty()
