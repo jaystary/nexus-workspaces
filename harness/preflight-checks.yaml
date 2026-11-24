@@ -1,11 +1,10 @@
 schema: workspaces/preflight-checks/v1
 description: >-
-  Read-only host cluster and namespace-sandbox preflight checks verifying the
-  universal base composition contract required before installing nexus-workspaces
-  on a namespace-scoped sandbox, a standing development host, a throwaway probe
-  host, or a production host cluster.
+  Read-only host cluster preflight checks verifying the universal base
+  composition contract required before installing nexus-workspaces on a
+  standing development host, a throwaway probe host, or a production host
+  cluster.
 targetHosts:
-  - namespace-sandbox
   - standing-dev-host
   - throwaway-probe-host
   - production-host
@@ -36,7 +35,6 @@ checks:
     requirements:
       - U18
     appliesTo:
-      - namespace-sandbox
       - standing-dev-host
       - throwaway-probe-host
       - production-host
@@ -48,12 +46,11 @@ checks:
       command: kubectl get --raw /version
       parameters: []
     expectedInvariant: >-
-      Host Kubernetes major.minor version falls within the supported compatibility
-      window of the pinned open-source vCluster release declared in installation.yaml
-      rings (starting window 1.33-1.37 Vorschlag matching SPEC.md §14.2 k8s-openapi
-      support, well above GA APF in 1.29 and GA CEL ValidatingAdmissionPolicy in
-      1.30; verified namespace-sandbox baseline k3s 1.35.10 with vCluster 0.37.7,
-      with 0.38.0 eligible from 2026-11-24; full host matrix verified by U18).
+      Host Kubernetes major.minor version falls within the host-to-virtual
+      compatibility matrix declared in the ring pins
+      (charts/pins/vcluster-ring-defaults.yaml kubernetesCompatibilityMatrix.hostToVirtual,
+      above GA APF in 1.29 and GA CEL ValidatingAdmissionPolicy in 1.30; full
+      host matrix verified live by U18).
     failureMode:
       severity: blocker
       blocks:
@@ -1398,147 +1395,3 @@ checks:
         VPC/in-cluster runner connectivity in factory-iac.
     remediationOwner: factory-iac
     vorschlag: true
-
-  - id: sandbox-namespace-quotas-and-psa
-    title: Namespace sandbox enforces ResourceQuotas, LimitRange, and baseline Pod Security
-    category: namespace-sandbox
-    specRefs:
-      - SPEC.md §5.1
-      - SPEC.md §5.3
-      - SPEC.md §13
-    requirements: []
-    appliesTo:
-      - namespace-sandbox
-    probe:
-      kind: k8s-object
-      verb: get
-      readOnly: true
-      target: ResourceQuota, LimitRange, and Namespace PSA labels in {{sandbox.namespace}}
-      command: kubectl get resourcequota,limitrange -n {{sandbox.namespace}} -o json
-      parameters:
-        - sandbox.namespace
-    expectedInvariant: >-
-      Sandbox namespace carries pod-security.kubernetes.io/enforce=baseline (or
-      restricted), verified fail-closed via namespace GET alongside this readback,
-      binds an unscoped ResourceQuota meeting the sandbox baseline (8 CPU requests
-      / 16 limits, 8 GiB memory requests / 12 GiB limits, 100 pods, 20 PVCs,
-      200 GiB storage, 0 NodePort, and 0 LoadBalancer services) with free
-      headroom, and defines a Container LimitRange with CPU/memory defaults.
-    failureMode:
-      severity: blocker
-      blocks:
-        - namespace-sandbox
-      symptom: >-
-        Sandbox namespace lacks unscoped quotas, omits LimitRange defaults,
-        allows NodePort/LoadBalancer services, permits privileged pods (or hides
-        namespace labels), or has exhausted pod/PVC headroom.
-      remediation: >-
-        Apply the unscoped sandbox ResourceQuota, Container LimitRange defaults,
-        pod-security.kubernetes.io/enforce=baseline label, read-only own-namespace
-        GET permission, and clean up leftover pods or PVCs.
-    remediationOwner: host-operator
-
-  - id: sandbox-namespace-rbac-boundary
-    title: Namespace sandbox holds scoped namespace RBAC and zero cluster privileges
-    category: namespace-sandbox
-    specRefs:
-      - SPEC.md §5.6
-      - SPEC.md §13
-    requirements: []
-    appliesTo:
-      - namespace-sandbox
-    probe:
-      kind: k8s-auth-can-i
-      verb: query
-      readOnly: true
-      target: Namespace-scoped RBAC boundary in {{sandbox.namespace}}
-      command: kubectl auth can-i --list -n {{sandbox.namespace}}
-      parameters:
-        - sandbox.namespace
-    expectedInvariant: >-
-      Current sandbox principal returns a readable namespace permission list and
-      passes explicit kubectl auth can-i checks confirming namespace-scoped
-      vCluster verbs (pods, statefulsets, services, persistentvolumeclaims,
-      secrets, configmaps, roles, rolebindings, resourcequotas) are allowed while
-      cluster-wide privileges (wildcard, namespaces, clusterroles,
-      clusterrolebindings, nodes, all-namespace secrets/pods, impersonate,
-      escalate, bind, CRDs, validatingadmissionpolicies) are denied.
-    failureMode:
-      severity: blocker
-      blocks:
-        - namespace-sandbox
-      symptom: >-
-        Sandbox principal either cannot launch a namespace-scoped vCluster or
-        holds unintended cluster-wide privileges violating sandbox isolation.
-      remediation: >-
-        Bind a namespace-scoped Role for the sandbox slot, revoke cluster-wide
-        ClusterRoleBindings, and invoke vCluster with rbac.clusterRole.enabled=false
-        and --create-namespace=false.
-    remediationOwner: host-operator
-
-  - id: sandbox-helm-cli-version
-    title: Supported open-source helm CLI available in sandbox environment
-    category: namespace-sandbox
-    specRefs:
-      - SPEC.md §4.4
-      - SPEC.md §13
-    requirements: []
-    appliesTo:
-      - namespace-sandbox
-    probe:
-      kind: cli-version
-      verb: get
-      readOnly: true
-      target: helm CLI version
-      command: helm version --short
-      parameters: []
-    expectedInvariant: >-
-      Open-source helm v3 CLI is installed and reports at least the verified
-      baseline release 3.22.1 (Vorschlag) for chart linting, template rendering,
-      and vCluster chart packaging.
-    failureMode:
-      severity: blocker
-      blocks:
-        - namespace-sandbox
-      symptom: >-
-        Helm chart linting, template checks, or vCluster Helm chart rendering
-        fail due to a missing or incompatible helm CLI version.
-      remediation: >-
-        Install a pinned open-source helm v3 release (baseline 3.22.1) in the
-        sandbox environment.
-    remediationOwner: host-operator
-    vorschlag: true
-
-  - id: sandbox-vcluster-cli-version
-    title: Supported open-source vcluster CLI available in sandbox environment
-    category: namespace-sandbox
-    specRefs:
-      - SPEC.md §13
-      - SPEC.md §14
-      - WS0c
-    requirements: []
-    appliesTo:
-      - namespace-sandbox
-    probe:
-      kind: cli-version
-      verb: get
-      readOnly: true
-      target: open-source vcluster CLI version
-      command: vcluster --version
-      parameters: []
-    expectedInvariant: >-
-      Open-source vcluster CLI is installed at the eligible pinned release
-      (0.37.7 prior to 2026-11-24; 0.37.7 or 0.38.0 from 2026-11-24 onward per
-      SPEC.md §14 7-day release-age rule) so namespace-scoped create/connect/delete
-      smoke tests execute without commercial platform features.
-    failureMode:
-      severity: blocker
-      blocks:
-        - namespace-sandbox
-      symptom: >-
-        Namespace-scoped vCluster lifecycle smoke tests cannot run, use an
-        unpinned or younger-than-7-day release, or fail due to unsupported flags.
-      remediation: >-
-        Install the pinned open-source vcluster CLI release (0.37.7, or 0.38.0
-        from 2026-11-24 onward) in the sandbox environment.
-    remediationOwner: host-operator

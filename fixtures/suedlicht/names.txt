@@ -1,0 +1,11 @@
+# Feature: WS1b
+# Disjoint installation, Factory, Stream, and tombstone names for fixtures/suedlicht (W7).
+suedlicht
+suedlicht-ap
+anchor-old
+beacon-lab
+compass-dr
+harbor-ops
+lantern-dev
+retired-beacon
+old-harbor

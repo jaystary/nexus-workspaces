@@ -1,6 +1,6 @@
 # Host Cluster Prerequisites and Base Composition Contract
 
-This document defines the universal, machine-checkable prerequisite contract that **any** host environment — a lightweight **namespace-scoped Kubernetes sandbox** (`namespace-sandbox`), a standing development host (`standing-dev-host`), a throwaway probe host (`throwaway-probe-host`, `SPEC.md §13`), or a production installation (`production-host`) — must satisfy before `nexus-workspaces` workloads or verification checks run on top of it.
+This document defines the universal, machine-checkable prerequisite contract that **any** product host cluster — a standing development host (`standing-dev-host`), a throwaway probe host (`throwaway-probe-host`, `SPEC.md §13`), or a production installation (`production-host`) — must satisfy before `nexus-workspaces` workloads or verification checks run on top of it.
 
 Host cluster bootstrap and cloud infrastructure provisioning are outside `nexus-workspaces` (`SPEC.md §15`) and belong to `factory-iac`. Every prerequisite below pairs with an executable, strictly read-only check in [`harness/preflight-checks.yaml`](../harness/preflight-checks.yaml), validated against [`harness/preflight-checks.schema.json`](../harness/preflight-checks.schema.json) by [`harness/preflight.py`](../harness/preflight.py).
 
@@ -8,7 +8,7 @@ Host cluster bootstrap and cloud infrastructure provisioning are outside `nexus-
 
 **Probe Parameter Provenance.** Placeholders in `harness/preflight-checks.yaml` come from two sources:
 1. **`installation.yaml` fields (`SPEC.md §4.2`):** `runtimes.sandboxed`, `storage.controlPlaneClass`, `storage.volumeSnapshotClass`, `core.metricsQuery`, `identity.issuer`, `git.apiUrl`, `delivery.namespace`, `registry.url`, plus `namespace`/`name` parts split from `SPEC.md §4.2` `namespace/name` coordinates (`entry.gateway`, `core.gateway.service`, `core.telemetry.service`, `core.kernel.service`, `core.spiffeTrustBundleConfigMap` -> `core.trustRoot.namespace`).
-2. **Harness / host runtime context parameters (outside `installation.yaml`):** `host.clusterName`, `host.curExportArn`, `host.internalCaBundlePath`, `core.trustRoot.caBundlePath`, `core.kernel.deployment`, `node.name`, and `sandbox.namespace`.
+2. **Harness / host runtime context parameters (outside `installation.yaml`):** `host.clusterName`, `host.curExportArn`, `host.internalCaBundlePath`, `core.trustRoot.caBundlePath`, `core.kernel.deployment`, and `node.name`.
 
 ---
 
@@ -28,7 +28,7 @@ An installation consists of one host cluster hosting one Factory (`SPEC.md §3.1
 
 ### 2.1 Kubernetes Control Plane and API Capabilities
 
-- **Version compatibility window (`k8s-version-window`, `U18` *(unverified)*):** The host Kubernetes minor version must lie within the compatibility matrix of the pinned open-source vCluster release declared in `installation.yaml` `rings` (`SPEC.md §4.2`, `§10.3`) — starting window `1.33`–`1.37` *(Vorschlag; matches `SPEC.md §14.2` `k8s-openapi` support, above GA APF in `1.29` and GA CEL `ValidatingAdmissionPolicy` in `1.30`)*. Host upgrades wait until every active ring's vCluster pin supports the target host minor version.
+- **Version compatibility window (`k8s-version-window`, `U18` *(unverified)*):** The host Kubernetes minor version must lie within the host-to-virtual compatibility matrix published for the installation's pinned open-source vCluster release in [`charts/pins/vcluster-ring-defaults.yaml`](../charts/pins/vcluster-ring-defaults.yaml) (`kubernetesCompatibilityMatrix.hostToVirtual`, above GA APF in `1.29` and GA CEL `ValidatingAdmissionPolicy` in `1.30`, `SPEC.md §4.2`, `§10.3`). Host upgrades wait until every active ring's vCluster pin supports the target host minor version.
 - **CEL `ValidatingAdmissionPolicy` GA (`k8s-cel-vap-ga`, `U18` *(unverified)*, `W22`, `W25`):** `admissionregistration.k8s.io/v1` must expose `ValidatingAdmissionPolicy` and `ValidatingAdmissionPolicyBinding` so host admission rules `A1`–`A8` (`SPEC.md §5.5`) run inside `kube-apiserver` without an external webhook.
 - **API Priority and Fairness GA (`k8s-apf-ga`, `U18` *(unverified)*, `W28`):** `flowcontrol.apiserver.k8s.io/v1` must expose `PriorityLevelConfiguration` and `FlowSchema` so all vCluster syncers share one bounded priority level with per-Stream flow isolation (`SPEC.md §5.6`).
 - **Pod Security Admission (`k8s-pod-security-admission`, `U7` *(unverified)*):** Built-in `PodSecurity` admission must be active on `kube-apiserver` (configuration verified via namespace labels; live enforcement verified by early probe `U7`). Stream namespaces enforce `pod-security.kubernetes.io/enforce: restricted` *(Vorschlag)* (`SPEC.md §5.3`). If `U7` proves that the vCluster control plane cannot run under `restricted`, the namespace label may fall back to `baseline` **only** while CEL policy `A8` enforces `restricted` on every synced workload pod so Linux capabilities (including `NET_RAW`) remain dropped for all tenant workloads (`SPEC.md §6`).
@@ -125,82 +125,21 @@ Core services are non-replaceable parts of an installation that must continue op
 
 ---
 
-## 3. Namespace-Scoped Kubernetes Sandbox Profile (`namespace-sandbox`)
+## 3. Read-Only Preflight CLI (`harness/preflight.py`)
 
-Before provisioning a full cloud `factory-iac` host cluster, local-adjacent development and CI smoke verification can run inside a **namespace-scoped Kubernetes sandbox slot** on a shared single-cluster k3s/Kubernetes environment. This profile carries strictly namespace-scoped RBAC (no cluster-wide role creation or namespace creation rights) and never substitutes for full host verification (`standing-dev-host`, `throwaway-probe-host`, `production-host`).
+[`harness/preflight.py`](../harness/preflight.py) provides strictly read-only verification of this contract without mutating any cluster object (requires Python 3.11+ stdlib plus pinned `PyYAML` and `jsonschema` recorded in [`deps.txt`](../deps.txt)):
 
-### 3.1 Verified Baseline Toolset
-
-| Component | Verified Baseline | Notes |
-|---|---|---|
-| Host Kubernetes / k3s | `1.35.10` | Exposes GA `admissionregistration.k8s.io/v1` (`ValidatingAdmissionPolicy`) and `flowcontrol.apiserver.k8s.io/v1` (APF); checked via `k8s-version-window` |
-| `helm` | `3.22.1` | Chart linting, template rendering, and vCluster packaging; checked via `sandbox-helm-cli-version` |
-| `vcluster` (open-source) | `0.37.7` | Active pin prior to `2026-11-24`; `0.38.0` (released `2026-11-17`) qualifies under the 7-day rule from `2026-11-24` (`SPEC.md §14`); checked via `sandbox-vcluster-cli-version` |
-
-### 3.2 Namespace-Scoped vCluster Invocation Contract
-
-Because a sandbox slot holds namespace-scoped RBAC only (`sandbox-namespace-rbac-boundary`), creating a virtual cluster inside a sandbox namespace MUST disable cluster-scoped RBAC rendering and skip namespace creation:
-
-```yaml
-rbac:
-  clusterRole:
-    enabled: false
-```
-
-Standard non-interactive lifecycle smoke test contract:
-
-```sh
-vcluster create <name> -n <sandbox-namespace> --connect=false --create-namespace=false -f <values-file>
-vcluster connect <name> -n <sandbox-namespace> -- kubectl get ns
-vcluster delete <name> -n <sandbox-namespace>
-kubectl get pods,pvc -n <sandbox-namespace>
-```
-
-Every smoke test must delete temporary virtual clusters and confirm zero leftover pods or PVCs remain in `<sandbox-namespace>`.
-
-### 3.3 Namespace Sandbox Constraints (`sandbox-namespace-quotas-and-psa`)
-
-| Constraint | Baseline Value | Enforcement Purpose |
-|---|---|---|
-| Pod Security Admission | `pod-security.kubernetes.io/enforce: baseline` (`warn: restricted` recommended) | Blocks privileged containers and host namespace escapes while allowing namespace-scoped vCluster smoke tests |
-| CPU quota | `8` requests / `16` limits | Bounds compute per sandbox slot |
-| Memory quota | `8 GiB` (`8Gi`) requests / `12 GiB` (`12Gi`) limits | Bounds memory per sandbox slot |
-| Object count quotas | `100` pods, `20` PVCs | Prevents runaway pod or volume-claim proliferation |
-| Storage quota | `200 GiB` (`200Gi`) `requests.storage` | Bounds persistent volume consumption |
-| Restricted service types | `services.nodeports: 0`, `services.loadbalancers: 0` | Prohibits `NodePort` and `LoadBalancer` Services inside the sandbox |
-| Container `LimitRange` defaults | `defaultRequest: 100m` CPU / `256Mi` memory; `default: 2` CPU / `2Gi` memory *(Vorschlag)* | Ensures pods omitting explicit requests still pass quota admission |
-
-### 3.4 Verification Boundary: Namespace Sandbox vs Full `factory-iac` Host
-
-| Capability Area | Verifiable in `namespace-sandbox` | Requires Full Cluster-Scoped `factory-iac` Host |
-|---|---|---|
-| Kubernetes API reachability & version floor | Yes (`k8s-version-window`, verified `1.35.10`) | Yes (plus EKS private endpoint & IAM break-glass `W41`) |
-| Namespace `ResourceQuota`, `LimitRange`, `NodePort`/`LoadBalancer` denial & PSA `baseline` | Yes (`sandbox-namespace-quotas-and-psa`) | Yes (plus Stream `restricted` enforcement `U7` and CEL `A8`) |
-| Namespace-scoped RBAC confinement & vCluster `create`/`connect`/`delete` smoke lifecycle | Yes (`sandbox-namespace-rbac-boundary`, `rbac.clusterRole.enabled: false` + `--create-namespace=false`) | Yes (full syncer `ClusterRole` `U20` + `W29` + multi-Stream isolation) |
-| Local `helm` (`3.22.1`) and open-source `vcluster` (`0.37.7` / `0.38.0+`) CLI readiness | Yes (`sandbox-helm-cli-version`, `sandbox-vcluster-cli-version`) | CI runner image / host harness pin |
-| Cluster-scoped CEL `ValidatingAdmissionPolicy` (`A1`–`A8`) & APF (`FlowSchema`, `PriorityLevelConfiguration`) | **Skipped** (requires cluster-scoped write/enforce) | Required (`k8s-cel-vap-ga`, `k8s-apf-ga`, `WS3a`) |
-| Node inspection, kubelet `/proxy/configz` (`podPidsLimit`), EC2 IMDSv2 hop limit `1` | **Skipped** (no cluster `nodes` access) | Required (`kubelet-pod-pids-limit`, `node-imds-hop-limit`, `W30`, `U8`) |
-| CNI `NetworkPolicy` ingress/egress, `host.cniPolicyKind` + `host.dns` DNS filtering, & `kube-apiserver` entity / `host.apiServerCidrs` | **Skipped** (no host CNI or node-level probe) | Required (`cni-network-policy-enforcement`, `cni-apiserver-egress-contract`, `U8`, `W26`) |
-| Karpenter v1 (`NodePool`, `EC2NodeClass` default/sandboxed), `controlPlane`/`shared` pools, Kata `RuntimeClass` | **Skipped** (cluster-scoped & bare-metal/KVM nodes) | Required (`U15`, `W22`, `W30`) |
-| Gateway API Experimental CRDs (`TLSRoute`) & TLS passthrough controller | **Skipped** (cluster-scoped CRDs & entry Gateway) | Required (`gateway-api-experimental-crds`, `entry-gateway-tls-passthrough`, `U22`) |
-| EBS CSI `csi-snapshotter`, KMS `Retain` `gp3` `StorageClass`, `Delete` `VolumeSnapshotClass`, AWS SCAD / CUR 2.0 | **Skipped** (cloud storage & billing APIs) | Required (`U13`, `U16`, `W13`, `W39`) |
-| Core services (SPIRE + `csi.spiffe.io` + `ClusterSPIFFEID`, Core Gateway, OTel pod-IP collector, ceiling alerts, Rust `kernel-node`) | **Skipped** (cluster-scoped core deployment) | Required (`U21`, `U23`, `W13`, `W17`, `W41`, `W42`) |
-| Zentrale services (Keycloak >= 26.6 RFC 7523, Forgejo, Argo CD, OCI mirror) & `workspace-ci` Lease | **Skipped** (full host installation & runner topology) | Required (`U5`, `U11`, `U17`, `U24`, `W15`, `W16`, `W19`, `W32`, `W35`, `W37`) |
-
-### 3.5 Read-Only Preflight CLI (`harness/preflight.py`)
-
-[`harness/preflight.py`](../harness/preflight.py) provides strictly read-only verification of this contract without mutating any cluster object (requires Python 3.11+ stdlib plus `PyYAML` `6.0.1+` and `jsonschema` `4.10.3+` for Draft 2020-12 validation, matching the repository rule checker in `WS0b`):
-
-- **Offline catalog validation (standalone command wired into `make pre-ci` once `WS0b` adds the repository `Makefile`):**
+- **Offline catalog and pin validation (`make pre-ci`):**
   ```sh
   python3 harness/preflight.py --dry-run
+  python3 harness/preflight.py --dry-run --profile standing-dev-host --json
   ```
-  Validates `harness/preflight-checks.yaml` against `harness/preflight-checks.schema.json` (Draft 2020-12), enforces unique IDs, `readOnly: true`, strict read-only command allowlists (blocking mutating verbs, shell redirections, kubectl impersonation flags, curl mutating flags, and AWS secret-read actions), parameter-placeholder parity, `unverified: true` on all `U*` checks, required `U*`/`W*` coverage, and 1-to-1 documentation traceability parity.
-- **Live namespace-sandbox preflight:**
+  Validates `harness/preflight-checks.yaml` against `harness/preflight-checks.schema.json` (Draft 2020-12), enforces unique IDs, `readOnly: true`, a single strict Python read-only command and flag allowlist (blocking mutating verbs, unknown flags, shell redirections, kubectl impersonation flags, Kubernetes `secret`/`secrets` reads including `--raw .../secrets`, curl mutating flags, and AWS secret-read actions), parameter-placeholder parity, `unverified: true` on all `U*` checks, required `U*`/`W*` coverage, 1-to-1 documentation traceability parity, and ring-pin/`deps.txt` version parity.
+- **Read-only host Kubernetes version probe:**
   ```sh
-  python3 harness/preflight.py --profile namespace-sandbox
+  python3 harness/preflight.py --check-k8s-version --json
   ```
-  Runs the five read-only sandbox checks (`kubectl get --raw /version`, fail-closed `kubectl get resourcequota,limitrange` + `kubectl get namespace` PSA check, `kubectl auth can-i --list` plus 9 namespace and 12 cluster-scoped `--all-namespaces` `can-i` probes, `helm version --short`, and date-gated `vcluster --version`) against the active `kubectl` namespace context and explicitly marks all 31 cluster-scoped `factory-iac` checks as `SKIPPED`.
+  Runs `kubectl get --raw /version` through the single read-only command allowlist, guards parsed JSON against non-object/null payloads, and checks the host Kubernetes minor version against [`charts/pins/vcluster-ring-defaults.yaml`](../charts/pins/vcluster-ring-defaults.yaml) (`kubernetesCompatibilityMatrix.hostToVirtual`) with zero calendar-date-gated version flips.
 
 ---
 
@@ -226,17 +165,13 @@ Every host assumption (`U7, U8, U13, U15, U16, U18, U21, U22, U23, U24, W13, W17
 | `W41` | `SPEC.md §10.2`, `§12` | Core services (SPIRE, Gateway, Telemetry, ceiling alerts, `kernel-node`) and cloud-IAM break-glass operate while Zentrale is down | `k8s-private-endpoint-breakglass`, `core-spire-server-and-agent`, `core-gateway-service`, `core-otel-collector-service`, `core-host-ceiling-alerts`, `core-kernel-node-deployment`, `core-kernel-node-readyz` |
 | `W42` | `SPEC.md §10.5`, `§12` | Host telemetry measures and alerts on all six section 10.5 scaling ceilings | `core-host-ceiling-alerts` |
 
-Additional supporting checks in `harness/preflight-checks.yaml` covering Zentrale, CI harness, and namespace-sandbox contracts:
+Additional supporting checks in `harness/preflight-checks.yaml` covering Zentrale and CI harness contracts:
 
 | Check ID | Scope | Additional `U*`/`W*` / Spec Mapping |
 |---|---|---|
 | `zentrale-identity-oidc-rfc7523` | Zentrale Identity (Keycloak >= 26.6, RFC 7523 static JWKS, separate audiences) | `U5`, `W15`, `W16` (`SPEC.md §5.7`, `§7.1`) |
 | `zentrale-delivery-argocd-capabilities` | Zentrale Delivery (Argo CD Matrix, multi-source, `PreSync`, non-cascading deletion, host RBAC) | `U11`, `U17`, `W19`, `W37` (`SPEC.md §4.4`, `§7.3`, `§10.3`) |
 | `ci-harness-runner-topology` | Standing dev-host `workspace-ci` namespace, `workspace-dev-host` Lease, private runner reachability | `SPEC.md §13` |
-| `sandbox-namespace-quotas-and-psa` | Namespace sandbox `ResourceQuota` bounds (`8`/`16` CPU, `8Gi`/`12Gi` memory, `100` pods, `20` PVCs, `200Gi` storage, `0` NodePort/LoadBalancer) and Pod Security `baseline` | `SPEC.md §5.1`, `§5.3`, `§13` |
-| `sandbox-namespace-rbac-boundary` | Namespace sandbox RBAC confinement (namespace vCluster verbs present, zero cluster-wide permissions, requiring `rbac.clusterRole.enabled: false` + `--create-namespace=false`) | `SPEC.md §5.6`, `§13` |
-| `sandbox-helm-cli-version` | Open-source `helm` CLI readiness (verified baseline `3.22.1`) | `SPEC.md §4.4`, `§13` |
-| `sandbox-vcluster-cli-version` | Open-source `vcluster` CLI readiness (verified baseline `0.37.7`, `0.38.0` eligible from `2026-11-24`) | `SPEC.md §13`, `§14`, `WS0c` |
 
 ---
 
@@ -257,3 +192,26 @@ Comparing this contract against the existing platform IaC snapshot inspected for
 - [ ] **11. Keycloak RFC 7523 static JWKS and non-static Forgejo status auth (`U5`, `U24`):** Existing Keycloak (>= 26.6) and Forgejo deployments have not verified per-Stream external-issuer static JWKS client assertions (`U5`), allowlist only legacy internal webhook hosts, and rely on static bootstrapped tokens for commit statuses (`U24`). Configure RFC 7523 client auth, controller service-account admin auth, `workspace-controller` webhook allowlisting, and non-static commit-status auth.
 - [ ] **12. Argo CD host RBAC scope for workspace objects (`U11`, `U17`, `W19`, `W37`):** Existing Argo CD controller `ClusterRole` omits workspace installation and boundary resource kinds (`ValidatingAdmissionPolicy`, `FlowSchema`, `PriorityLevelConfiguration`, `NodePool`, `ClusterSPIFFEID`, `TLSRoute`, `VolumeSnapshot`, and the namespace-scoped `host.cniPolicyKind` resource). Extend the controller `ClusterRole` cleanly for workspace host clusters.
 - [ ] **13. Isolated CI harness runner topology (`SPEC.md §13`):** Existing CI runners block in-cluster API access and live on an existing platform cluster. Provision a separate standing development host (and throwaway probe host profile) with namespace `workspace-ci`, Lease `workspace-dev-host`, minimal harness RBAC, and private runner connectivity.
+
+---
+
+## 6. Development Slot Note (Not a Product Host Profile)
+
+> This note describes the shared build-server development slot (source: external build-server agent-slot documentation `build-server-agents.md`, single-cluster k3s namespace-scoped slot). It is **not** a product host profile and is intentionally excluded from `harness/preflight-checks.yaml`.
+
+### Spec Requirements NOT Met by the Development Slot
+
+1. **Syncer `ClusterRole` (`SPEC.md §5.6`, `U20`, `W29`):** The development slot holds namespace-scoped RBAC only (no `ClusterRole`, `ClusterRoleBinding`, `Namespace`, or node permissions). Local vCluster smoke runs therefore disable cluster-scoped RBAC via `rbac.clusterRole.enabled: false` and pass `--create-namespace=false`, which contradicts the product syncer contract.
+2. **Pod Security `restricted` (`SPEC.md §5.3`, `U7`, `A8`):** The development slot enforces `pod-security.kubernetes.io/enforce: baseline` (not `restricted`) and cannot install cluster-wide CEL `ValidatingAdmissionPolicy` rules `A1`–`A8`.
+3. **Cluster-scoped host capabilities (`U8`, `U13`, `U15`, `U16`, `U21`–`U24`, `W13`, `W17`, `W22`, `W26`, `W28`, `W30`, `W41`, `W42`):** The development slot has no node/kubelet `/proxy/configz` access, no CNI `host.cniPolicyKind`, no Karpenter/Kata node pools, no Gateway API `TLSRoute`, no EBS CSI/SCAD, and no Core or Zentrale deployments.
+
+### Development-Slot Smoke Invocation
+
+For lightweight single-vCluster smoke checks inside an assigned namespace slot (always delete temporary clusters afterward):
+
+```sh
+printf 'rbac:\n  clusterRole:\n    enabled: false\n' > vc.yaml
+vcluster create <name> -n <slot-namespace> --connect=false --create-namespace=false -f vc.yaml
+vcluster connect <name> -n <slot-namespace> -- kubectl get ns
+vcluster delete <name> -n <slot-namespace>
+```

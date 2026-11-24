@@ -81,24 +81,20 @@ def _load_preflight_module() -> Any:
 
 def run_ws0c_preflight(
     *,
-    profile: str,
-    dry_run: bool = True,
-    namespace: str | None = None,
+    profile: str | None,
     checks_path: Path | None = None,
     schema_path: Path | None = None,
     no_doc_parity: bool = False,
-    command_runner: Any | None = None,
+    report_profile: str | None = None,
 ) -> PreflightSummary:
-    """Invokes WS0c's harness/preflight.py and returns a fail-closed PreflightSummary."""
+    """Invokes WS0c's harness/preflight.py --dry-run and returns a fail-closed PreflightSummary."""
     start_ns = time.monotonic_ns()
     preflight_mod = _load_preflight_module()
+    summary_profile = report_profile or profile or "catalog"
 
-    argv: list[str] = ["--json"]
-    if dry_run:
-        argv.append("--dry-run")
-    argv.extend(["--profile", profile])
-    if namespace is not None:
-        argv.extend(["--namespace", namespace])
+    argv: list[str] = ["--json", "--dry-run"]
+    if profile is not None:
+        argv.extend(["--profile", profile])
     if checks_path is not None:
         argv.extend(["--checks", str(checks_path)])
     if schema_path is not None:
@@ -110,23 +106,20 @@ def run_ws0c_preflight(
     err_buf = io.StringIO()
     with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
         try:
-            if command_runner is not None:
-                rc = preflight_mod.main(argv, runner=command_runner)
-            else:
-                rc = preflight_mod.main(argv)
+            rc = preflight_mod.main(argv)
         except SystemExit as exc:
             rc = exc.code if isinstance(exc.code, int) else 1
 
     elapsed_ms = int((time.monotonic_ns() - start_ns) // 1_000_000)
     stdout_text = out_buf.getvalue().strip()
     stderr_text = err_buf.getvalue().strip()
-    mode_str = "dry-run" if dry_run else "live"
+    mode_str = "dry-run"
 
     if rc != 0:
         detail = stderr_text or stdout_text or f"preflight exited with code {rc}"
         return PreflightSummary(
             status="FAIL",
-            profile=profile,
+            profile=summary_profile,
             mode=mode_str,
             elapsed_ms=elapsed_ms,
             total=0,
@@ -142,7 +135,7 @@ def run_ws0c_preflight(
     except json.JSONDecodeError as exc:
         return PreflightSummary(
             status="FAIL",
-            profile=profile,
+            profile=summary_profile,
             mode=mode_str,
             elapsed_ms=elapsed_ms,
             total=0,
@@ -156,7 +149,7 @@ def run_ws0c_preflight(
     if not isinstance(payload, dict):
         return PreflightSummary(
             status="FAIL",
-            profile=profile,
+            profile=summary_profile,
             mode=mode_str,
             elapsed_ms=elapsed_ms,
             total=0,
@@ -167,67 +160,26 @@ def run_ws0c_preflight(
             detail="preflight JSON output was not an object",
         )
 
-    if dry_run:
-        total = int(payload.get("totalChecks", 0))
-        applicable = int(payload.get("applicableCount", 0))
-        skipped = int(payload.get("skippedCount", 0))
-        # Fail-closed (M12): require explicit status == OK and at least one applicable check.
-        ok = payload.get("status") == "OK" and total > 0 and applicable > 0
-        detail = (
-            f"WS0c preflight --dry-run profile={profile} status={payload.get('status')} "
-            f"applicable={applicable}/{total}"
-        )
-        if not ok:
-            detail += " (fail-closed: expected status=OK with applicableCount > 0)"
-        return PreflightSummary(
-            status="PASS" if ok else "FAIL",
-            profile=profile,
-            mode=mode_str,
-            elapsed_ms=elapsed_ms,
-            total=total,
-            applicable=applicable,
-            passed=applicable if ok else 0,
-            failed=0 if ok else 1,
-            skipped=skipped,
-            detail=detail,
-        )
-
-    summary = payload.get("summary")
-    if not isinstance(summary, dict) or "pass" not in summary or "fail" not in summary:
-        return PreflightSummary(
-            status="FAIL",
-            profile=profile,
-            mode=mode_str,
-            elapsed_ms=elapsed_ms,
-            total=0,
-            applicable=0,
-            passed=0,
-            failed=1,
-            skipped=0,
-            detail="live preflight JSON output missing required summary.pass/summary.fail counts",
-        )
-    passed = int(summary["pass"])
-    failed = int(summary["fail"])
-    skipped = int(summary.get("skipped", 0))
-    total = passed + failed + skipped
-    applicable = passed + failed
-    # Fail-closed (M12): live preflight must have zero failures AND at least one passed check.
-    ok = failed == 0 and passed > 0
+    total = int(payload.get("totalChecks", 0))
+    applicable = int(payload.get("applicableCount", 0))
+    skipped = int(payload.get("skippedCount", 0))
+    # Fail-closed (M12): require explicit status == OK and at least one applicable check.
+    ok = payload.get("status") == "OK" and total > 0 and applicable > 0
     detail = (
-        f"WS0c preflight live profile={profile} namespace={payload.get('namespace')} "
-        f"pass={passed} fail={failed} skipped={skipped}"
+        f"WS0c preflight --dry-run profile={summary_profile} status={payload.get('status')} "
+        f"applicable={applicable}/{total}"
     )
-    if not ok and failed == 0:
-        detail += " (fail-closed: zero checks passed)"
+    if not ok:
+        detail += " (fail-closed: expected status=OK with applicableCount > 0)"
     return PreflightSummary(
         status="PASS" if ok else "FAIL",
-        profile=profile,
+        profile=summary_profile,
         mode=mode_str,
         elapsed_ms=elapsed_ms,
         total=total,
         applicable=applicable,
-        passed=passed,
-        failed=failed if failed > 0 else (0 if ok else 1),
+        passed=applicable if ok else 0,
+        failed=0 if ok else 1,
         skipped=skipped,
         detail=detail,
     )
@@ -503,8 +455,6 @@ def execute_dry_run(
     load_measurement: bool = False,
     preflight_profile: str | None = None,
     preflight_checks_path: Path | None = None,
-    preflight_live_sandbox_ns: str | None = None,
-    preflight_command_runner: Any | None = None,
     live_sandbox_lease_ns: str | None = None,
     live_sandbox_lease_name: str = "ws2a-smoke-lease",
     kube_context: str | None = None,
@@ -516,7 +466,7 @@ def execute_dry_run(
     run_start_ns = time.monotonic_ns()
     inst_name = str(installation_doc["installation"]["name"])
     run_id = f"pr{pr_number}-{started_at.strftime('%Y%m%dT%H%M%SZ')}"
-    is_fully_dry_run = preflight_live_sandbox_ns is None and live_sandbox_lease_ns is None
+    is_fully_dry_run = live_sandbox_lease_ns is None
 
     classification = classify_diff(
         changed_paths,
@@ -527,16 +477,11 @@ def execute_dry_run(
         load_measurement=load_measurement,
     )
 
-    effective_profile = preflight_profile or (
-        "namespace-sandbox" if preflight_live_sandbox_ns else classification.preflight_profile
-    )
+    effective_profile = preflight_profile or classification.preflight_profile
     preflight_summary = run_ws0c_preflight(
         profile=effective_profile,
-        dry_run=(preflight_live_sandbox_ns is None),
-        namespace=preflight_live_sandbox_ns,
         checks_path=preflight_checks_path,
         no_doc_parity=(preflight_checks_path is not None),
-        command_runner=preflight_command_runner,
     )
 
     if preflight_summary.status != "PASS":
@@ -722,7 +667,6 @@ def _cmd_dry_run(args: argparse.Namespace) -> int:
         load_measurement=args.load_measurement,
         preflight_profile=args.preflight_profile,
         preflight_checks_path=args.preflight_checks,
-        preflight_live_sandbox_ns=args.preflight_live_sandbox_ns,
         live_sandbox_lease_ns=args.live_sandbox_lease_ns,
         live_sandbox_lease_name=args.live_sandbox_lease_name,
         kube_context=args.kube_context,
@@ -850,11 +794,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="Optional override path for preflight-checks.yaml.",
-    )
-    p_dry.add_argument(
-        "--preflight-live-sandbox-ns",
-        default=None,
-        help="Explicit opt-in namespace for live WS0c namespace-sandbox preflight.",
     )
     p_dry.add_argument(
         "--live-sandbox-lease-ns",

@@ -1,3 +1,5 @@
+//! Feature: WS8c
+//!
 //! Comprehensive `C` integration tests and planted-fault proofs for `WS8c`: hourly host usage
 //! metering under each Stream's standing kernel Task `betrieb/<stream>` (`SPEC.md` §§3.1 D14/D18,
 //! 4.2, 8.1, 8.3 `K3`, 9, 10.2, 12 `W7`/`W12`/`W14`/`W21`, 14 Part 8).
