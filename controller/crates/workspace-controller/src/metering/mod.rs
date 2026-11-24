@@ -32,10 +32,13 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use workspace_model::MAX_FACTORY_NAME_LEN;
 use workspace_model::config::ControllerConfig;
-use workspace_model::declarations::{UsageKindSpec, UsageKindsSpec};
+use workspace_model::declarations::{
+    CANONICAL_CPU_USAGE_UNIT, CANONICAL_MEMORY_USAGE_UNIT, CANONICAL_OWN_NODE_USAGE_UNIT,
+    CANONICAL_STORAGE_USAGE_UNIT, UsageKindSpec, UsageKindsSpec,
+};
 use workspace_model::domain::{DnsLabel, Lifecycle, PoolKind, StreamName};
 use workspace_model::error::ErrorClass;
-use workspace_model::quantities::{is_factory_name, is_usage_kind_name, is_usage_kind_unit};
+use workspace_model::quantities::{is_factory_name, is_usage_kind_name};
 
 use crate::delivery::adapter::validate_dns_subdomain;
 use crate::kernel_transport::KernelTransportConfig;
@@ -764,23 +767,43 @@ impl MeteringConfig {
 
 fn validate_usage_kinds(kinds: &UsageKindsSpec) -> Result<(), MeteringError> {
     let entries = [
-        ("usageKinds.cpu", &kinds.cpu),
-        ("usageKinds.memory", &kinds.memory),
-        ("usageKinds.storage", &kinds.storage),
-        ("usageKinds.ownNode", &kinds.own_node),
+        (
+            "usageKinds.cpu",
+            &kinds.cpu,
+            CANONICAL_CPU_USAGE_UNIT,
+            "usageKinds.cpu.unit must equal canonical emitted unit `mcpu-s` (SPEC.md §9)",
+        ),
+        (
+            "usageKinds.memory",
+            &kinds.memory,
+            CANONICAL_MEMORY_USAGE_UNIT,
+            "usageKinds.memory.unit must equal canonical emitted unit `mib-s` (SPEC.md §9)",
+        ),
+        (
+            "usageKinds.storage",
+            &kinds.storage,
+            CANONICAL_STORAGE_USAGE_UNIT,
+            "usageKinds.storage.unit must equal canonical emitted unit `gib-h` (SPEC.md §9)",
+        ),
+        (
+            "usageKinds.ownNode",
+            &kinds.own_node,
+            CANONICAL_OWN_NODE_USAGE_UNIT,
+            "usageKinds.ownNode.unit must equal canonical emitted unit `node-s` (SPEC.md §9)",
+        ),
     ];
     let mut seen_names = BTreeSet::new();
-    for (field, spec) in entries {
+    for (field, spec, expected_unit, unit_reason) in entries {
         if !is_usage_kind_name(&spec.name) {
             return Err(MeteringError::InvalidConfig {
                 field,
                 reason: "usageKind name must match `^[a-z][a-z0-9._-]{0,63}$`",
             });
         }
-        if !is_usage_kind_unit(&spec.unit) {
+        if spec.unit != expected_unit {
             return Err(MeteringError::InvalidConfig {
                 field,
-                reason: "usageKind unit must match `^[A-Za-z0-9._/-]{1,64}$`",
+                reason: unit_reason,
             });
         }
         if !seen_names.insert(spec.name.as_str()) {
@@ -1224,12 +1247,46 @@ mod tests {
         let mut dup_env = env.clone();
         dup_env.insert(
             "WORKSPACE_CONTROLLER_USAGE_KINDS_JSON".to_owned(),
-            r#"{"cpu":{"name":"same_kind","unit":"u1"},"memory":{"name":"same_kind","unit":"u2"},"storage":{"name":"vol_g_h","unit":"u3"},"ownNode":{"name":"node_s","unit":"u4"}}"#.to_owned(),
+            r#"{"cpu":{"name":"same_kind","unit":"mcpu-s"},"memory":{"name":"same_kind","unit":"mib-s"},"storage":{"name":"vol_g_h","unit":"gib-h"},"ownNode":{"name":"node_s","unit":"node-s"}}"#.to_owned(),
         );
         assert!(
             MeteringConfig::from_controller_config_and_env(&ctrl, |k| dup_env.get(k).cloned())
                 .is_err()
         );
+
+        // Non-canonical units fail closed at startup (WS-INST-2 / SPEC.md §9).
+        for (bad_json, expected_field) in [
+            (
+                r#"{"cpu":{"name":"cpu_m_s","unit":"mcpu-hour"},"memory":{"name":"mem_m_s","unit":"mib-s"},"storage":{"name":"vol_g_h","unit":"gib-h"},"ownNode":{"name":"node_s","unit":"node-s"}}"#,
+                "usageKinds.cpu",
+            ),
+            (
+                r#"{"cpu":{"name":"cpu_m_s","unit":"mcpu-s"},"memory":{"name":"mem_m_s","unit":"mib-hour"},"storage":{"name":"vol_g_h","unit":"gib-h"},"ownNode":{"name":"node_s","unit":"node-s"}}"#,
+                "usageKinds.memory",
+            ),
+            (
+                r#"{"cpu":{"name":"cpu_m_s","unit":"mcpu-s"},"memory":{"name":"mem_m_s","unit":"mib-s"},"storage":{"name":"vol_g_h","unit":"gib-hour"},"ownNode":{"name":"node_s","unit":"node-s"}}"#,
+                "usageKinds.storage",
+            ),
+            (
+                r#"{"cpu":{"name":"cpu_m_s","unit":"mcpu-s"},"memory":{"name":"mem_m_s","unit":"mib-s"},"storage":{"name":"vol_g_h","unit":"gib-h"},"ownNode":{"name":"node_s","unit":"node-hour"}}"#,
+                "usageKinds.ownNode",
+            ),
+        ] {
+            let mut bad_unit_env = env.clone();
+            bad_unit_env.insert(
+                "WORKSPACE_CONTROLLER_USAGE_KINDS_JSON".to_owned(),
+                bad_json.to_owned(),
+            );
+            let err = MeteringConfig::from_controller_config_and_env(&ctrl, |k| {
+                bad_unit_env.get(k).cloned()
+            })
+            .unwrap_err();
+            assert!(
+                matches!(err, MeteringError::InvalidConfig { field, .. } if field == expected_field),
+                "expected InvalidConfig for {expected_field}, got {err:?}"
+            );
+        }
 
         // Partial config missing usageKinds fails closed.
         let mut partial = env;

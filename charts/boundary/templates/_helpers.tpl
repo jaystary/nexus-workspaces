@@ -29,6 +29,17 @@ true
 {{- if and .Values.stream.usesKernel (ne (include "boundary.hasCore" .) "true") -}}
 {{- fail (printf "stream %q declares usesKernel: true but installation.core is absent" (.Values.stream.name | default "")) -}}
 {{- end -}}
+{{- $ctrl := required "installation.controller is required" .Values.installation.controller -}}
+{{- if not (kindIs "map" $ctrl) -}}
+{{- fail "installation.controller must be a map" -}}
+{{- end -}}
+{{- $ctrlNs := required "installation.controller.namespace is required" $ctrl.namespace -}}
+{{- include "boundary.validateDnsLabel" (dict "name" "installation.controller.namespace" "value" $ctrlNs) -}}
+{{- if hasPrefix "stream-" $ctrlNs -}}
+{{- fail (printf "installation.controller.namespace %q must not collide with reserved stream-* prefix (W31)" $ctrlNs) -}}
+{{- end -}}
+{{- $ctrlSa := required "installation.controller.serviceAccount is required" $ctrl.serviceAccount -}}
+{{- include "boundary.validateDnsSubdomain" (dict "name" "installation.controller.serviceAccount" "value" $ctrlSa) -}}
 {{- end -}}
 
 {{- define "boundary.namespace" -}}
@@ -43,6 +54,28 @@ true
 
 {{- define "boundary.labelPrefix" -}}
 {{- required "installation.labelPrefix is required" .Values.installation.labelPrefix -}}
+{{- end -}}
+
+{{- define "boundary.validateDnsLabel" -}}
+{{- $name := .name -}}
+{{- $val := .value -}}
+{{- if not (kindIs "string" $val) -}}
+{{- fail (printf "%s must be a string matching an RFC 1123 DNS label, got %v (%T)" $name $val $val) -}}
+{{- end -}}
+{{- if not (regexMatch "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$" $val) -}}
+{{- fail (printf "%s must be a valid RFC 1123 DNS label, got %q" $name $val) -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "boundary.validateDnsSubdomain" -}}
+{{- $name := .name -}}
+{{- $val := .value -}}
+{{- if not (kindIs "string" $val) -}}
+{{- fail (printf "%s must be a string matching an RFC 1123 DNS subdomain, got %v (%T)" $name $val $val) -}}
+{{- end -}}
+{{- if or (gt (len $val) 253) (not (regexMatch "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$" $val)) -}}
+{{- fail (printf "%s must be a valid RFC 1123 DNS subdomain, got %q" $name $val) -}}
+{{- end -}}
 {{- end -}}
 
 {{- define "boundary.commonLabels" -}}

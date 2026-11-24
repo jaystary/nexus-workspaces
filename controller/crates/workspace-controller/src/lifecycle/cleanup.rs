@@ -1231,7 +1231,18 @@ pub fn spec_controller_rbac(stream: &StreamName, webhook_secret_name: &str) -> C
         PolicyRule {
             api_groups: Some(vec![String::new()]),
             resources: Some(vec!["pods".to_owned()]),
-            verbs: vec!["get".to_owned(), "list".to_owned(), "delete".to_owned()],
+            verbs: vec![
+                "get".to_owned(),
+                "list".to_owned(),
+                "watch".to_owned(),
+                "delete".to_owned(),
+            ],
+            ..PolicyRule::default()
+        },
+        PolicyRule {
+            api_groups: Some(vec![String::new()]),
+            resources: Some(vec!["persistentvolumeclaims".to_owned()]),
+            verbs: vec!["get".to_owned(), "list".to_owned(), "watch".to_owned()],
             ..PolicyRule::default()
         },
     ];

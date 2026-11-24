@@ -1689,6 +1689,65 @@ class InstallationArgoCDChartTests(unittest.TestCase):
                     ref_vc["controlPlane"]["statefulSet"]["persistence"]["addVolumeMounts"],
                 )
 
+    def test_applicationset_passes_controller_sa_to_boundary_for_per_stream_rbac(self) -> None:
+        boundary_chart = REPO_ROOT / "charts" / "boundary"
+        cases = (
+            (
+                "nordwerk",
+                self.nordwerk_doc,
+                self.nordwerk_manifests,
+                FIXTURES_DIR / "nordwerk" / "streams" / "lagerplanung.yaml",
+            ),
+            (
+                "standalone",
+                yaml.safe_load((FIXTURES_DIR / "standalone" / "installation.yaml").read_text(encoding="utf-8")),
+                render_chart(FIXTURES_DIR / "standalone" / "installation.yaml", release_name="sa-rbac"),
+                FIXTURES_DIR / "standalone" / "streams" / "atelier.yaml",
+            ),
+        )
+        for label, inst_doc, manifests, stream_path in cases:
+            with self.subTest(fixture=label):
+                stream_doc = yaml.safe_load(stream_path.read_text(encoding="utf-8"))
+                stream_name = stream_doc["stream"]["name"]
+                appset = extract_manifest_by_kind(manifests, "ApplicationSet")
+                app = render_generated_application(appset, inst_doc, stream_doc, stream_path.name)
+                bd_vals = app["spec"]["sources"][1]["helm"]["valuesObject"]
+                self.assertEqual(
+                    bd_vals["installation"]["controller"]["namespace"],
+                    inst_doc["installation"]["controller"]["namespace"],
+                )
+                self.assertEqual(
+                    bd_vals["installation"]["controller"]["serviceAccount"],
+                    inst_doc["installation"]["controller"]["serviceAccount"],
+                )
+                with tempfile.TemporaryDirectory() as tmp:
+                    vals_path = Path(tmp) / "values.yaml"
+                    vals_path.write_text(yaml.safe_dump(bd_vals, sort_keys=False), encoding="utf-8")
+                    proc = subprocess.run(
+                        ["helm", "template", f"boundary-{stream_name}", str(boundary_chart), "-f", str(vals_path)],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    docs = [d for d in yaml.safe_load_all(proc.stdout) if d is not None]
+                rb = next(
+                    d
+                    for d in docs
+                    if d["kind"] == "RoleBinding" and d["metadata"]["name"] == "workspace-controller"
+                )
+                self.assertEqual(rb["metadata"]["namespace"], f"stream-{stream_name}")
+                self.assertEqual(
+                    rb["subjects"],
+                    [
+                        {
+                            "kind": "ServiceAccount",
+                            "name": inst_doc["installation"]["controller"]["serviceAccount"],
+                            "namespace": inst_doc["installation"]["controller"]["namespace"],
+                        }
+                    ],
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1022,20 +1022,20 @@ fn percent_decode(raw: &str) -> String {
 fn nordwerk_usage_kinds() -> UsageKindsSpec {
     UsageKindsSpec {
         cpu: UsageKindSpec {
-            name: "host_cpu_mcpu_h".to_owned(),
-            unit: "mcpu-hour".to_owned(),
+            name: "host_cpu_mcpu_s".to_owned(),
+            unit: "mcpu-s".to_owned(),
         },
         memory: UsageKindSpec {
-            name: "host_mem_mib_h".to_owned(),
-            unit: "mib-hour".to_owned(),
+            name: "host_mem_mib_s".to_owned(),
+            unit: "mib-s".to_owned(),
         },
         storage: UsageKindSpec {
             name: "host_vol_gib_h".to_owned(),
-            unit: "gib-hour".to_owned(),
+            unit: "gib-h".to_owned(),
         },
         own_node: UsageKindSpec {
-            name: "host_node_h".to_owned(),
-            unit: "node-hour".to_owned(),
+            name: "host_node_s".to_owned(),
+            unit: "node-s".to_owned(),
         },
     }
 }
@@ -1044,19 +1044,19 @@ fn suedlicht_usage_kinds() -> UsageKindsSpec {
     UsageKindsSpec {
         cpu: UsageKindSpec {
             name: "compute_core_sec".to_owned(),
-            unit: "millicore-second".to_owned(),
+            unit: "mcpu-s".to_owned(),
         },
         memory: UsageKindSpec {
-            name: "ram_mb_sec".to_owned(),
-            unit: "megabyte-second".to_owned(),
+            name: "ram_mib_sec".to_owned(),
+            unit: "mib-s".to_owned(),
         },
         storage: UsageKindSpec {
-            name: "disk_gb_day".to_owned(),
-            unit: "gigabyte-day".to_owned(),
+            name: "disk_gib_hr".to_owned(),
+            unit: "gib-h".to_owned(),
         },
         own_node: UsageKindSpec {
-            name: "dedicated_host_min".to_owned(),
-            unit: "host-minute".to_owned(),
+            name: "dedicated_host_sec".to_owned(),
+            unit: "node-s".to_owned(),
         },
     }
 }
@@ -2480,7 +2480,7 @@ async fn test_zero_price_or_currency_fields_on_serialized_wire_payload_w21() {
         "from": 1795442400000,
         "to": 1795446000000,
         "currency": "EUR",
-        "used": {"host_cpu_mcpu_h": 4000}
+        "used": {"host_cpu_mcpu_s": 4000}
     }"#;
     assert!(serde_json::from_str::<UsageAppendRequest>(poisoned).is_err());
 

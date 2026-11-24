@@ -21,7 +21,7 @@ use crate::quantities::{
     is_namespaced_subdomain, is_oci_chart_ref, is_offer_service_name, is_pinned_image_ref,
     is_provider_name, is_qualified_dns_name, is_relative_repo_path, is_spiffe_id,
     is_status_context, is_stream_name, is_trust_domain, is_url_path, is_usage_kind_name,
-    is_usage_kind_unit, is_valid_url, parse_ring_key,
+    is_valid_url, parse_ring_key,
 };
 use crate::strict_yaml::{SpanMap, join_index, join_pointer};
 
@@ -219,6 +219,18 @@ pub struct CoreServiceEndpoint {
     pub port: u16,
     pub pod_selector: BTreeMap<String, String>,
 }
+
+/// Exact canonical integer CPU usage unit emitted by `workspace-controller` (`SPEC.md` §9).
+pub const CANONICAL_CPU_USAGE_UNIT: &str = "mcpu-s";
+
+/// Exact canonical integer memory usage unit emitted by `workspace-controller` (`SPEC.md` §9).
+pub const CANONICAL_MEMORY_USAGE_UNIT: &str = "mib-s";
+
+/// Exact canonical integer storage usage unit emitted by `workspace-controller` (`SPEC.md` §9).
+pub const CANONICAL_STORAGE_USAGE_UNIT: &str = "gib-h";
+
+/// Exact canonical integer own-pool node usage unit emitted by `workspace-controller` (`SPEC.md` §9).
+pub const CANONICAL_OWN_NODE_USAGE_UNIT: &str = "node-s";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsageKindSpec {
@@ -1727,6 +1739,7 @@ fn validate_usage_kind(
     ctx: &mut ValidatorCtx<'_>,
     val: &Value,
     pointer: &str,
+    expected_unit: &str,
 ) -> Option<UsageKindSpec> {
     let obj = ctx.require_object(val, pointer)?;
     ctx.check_closed_keys(obj, pointer, &["name", "unit"]);
@@ -1738,14 +1751,23 @@ fn validate_usage_kind(
         "schema",
         "must match `^[a-z][a-z0-9._-]{0,63}$`",
     );
-    let unit = ctx.require_formatted_string(
-        obj,
-        pointer,
-        "unit",
-        is_usage_kind_unit,
-        "schema",
-        "must match `^[A-Za-z0-9._/-]{1,64}$`",
-    );
+    let unit = ctx.require_string(obj, pointer, "unit").and_then(|u| {
+        if u == expected_unit {
+            Some(u)
+        } else {
+            let unit_ptr = join_pointer(pointer, "unit");
+            ctx.err_val(
+                &unit_ptr,
+                "schema-invalid-const",
+                "schema",
+                format!(
+                    "`{}` must equal canonical emitted unit `{expected_unit}`, got `{u}` (`SPEC.md` §9)",
+                    display_ptr(&unit_ptr)
+                ),
+            );
+            None
+        }
+    });
     Some(UsageKindSpec {
         name: name?,
         unit: unit?,
@@ -1832,18 +1854,38 @@ fn validate_core(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<CoreSpec> {
         let uk_p = "/installation/core/usageKinds";
         let uk_obj = ctx.require_object(v, uk_p)?;
         ctx.check_closed_keys(uk_obj, uk_p, &["cpu", "memory", "storage", "ownNode"]);
-        let cpu = ctx
-            .require_field(uk_obj, uk_p, "cpu")
-            .and_then(|x| validate_usage_kind(ctx, x, "/installation/core/usageKinds/cpu"));
-        let memory = ctx
-            .require_field(uk_obj, uk_p, "memory")
-            .and_then(|x| validate_usage_kind(ctx, x, "/installation/core/usageKinds/memory"));
-        let storage = ctx
-            .require_field(uk_obj, uk_p, "storage")
-            .and_then(|x| validate_usage_kind(ctx, x, "/installation/core/usageKinds/storage"));
-        let own_node = ctx
-            .require_field(uk_obj, uk_p, "ownNode")
-            .and_then(|x| validate_usage_kind(ctx, x, "/installation/core/usageKinds/ownNode"));
+        let cpu = ctx.require_field(uk_obj, uk_p, "cpu").and_then(|x| {
+            validate_usage_kind(
+                ctx,
+                x,
+                "/installation/core/usageKinds/cpu",
+                CANONICAL_CPU_USAGE_UNIT,
+            )
+        });
+        let memory = ctx.require_field(uk_obj, uk_p, "memory").and_then(|x| {
+            validate_usage_kind(
+                ctx,
+                x,
+                "/installation/core/usageKinds/memory",
+                CANONICAL_MEMORY_USAGE_UNIT,
+            )
+        });
+        let storage = ctx.require_field(uk_obj, uk_p, "storage").and_then(|x| {
+            validate_usage_kind(
+                ctx,
+                x,
+                "/installation/core/usageKinds/storage",
+                CANONICAL_STORAGE_USAGE_UNIT,
+            )
+        });
+        let own_node = ctx.require_field(uk_obj, uk_p, "ownNode").and_then(|x| {
+            validate_usage_kind(
+                ctx,
+                x,
+                "/installation/core/usageKinds/ownNode",
+                CANONICAL_OWN_NODE_USAGE_UNIT,
+            )
+        });
         Some(UsageKindsSpec {
             cpu: cpu?,
             memory: memory?,

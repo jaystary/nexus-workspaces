@@ -1,0 +1,74 @@
+{{- /*
+Feature: WS1c, WS-INST-2
+Per-Stream namespace-scoped least-privilege controller RBAC in `stream-<name>` (SPEC.md §§4.4 item 3, 5.6 item 1; W37):
+  - `secrets`: `get`/`watch` STRICTLY restricted via `resourceNames: ["vc-<name>-access"]` (zero wildcard Secret reads,
+    never any signing-key Secret per SPEC.md §5.7).
+  - `pods`: `get`/`list`/`watch`/`delete` (WS7 zero-CP synced-pod cleanup and WS8c pod ownership inspection).
+  - `persistentvolumeclaims`: `get`/`list`/`watch` (WS8c hourly storage metering; strictly NO `delete` verb per W37).
+Rendered identically across all four lifecycle states and in both Standalone (`usesKernel: false`, `installation.core` omitted)
+and Kernel-Integrated (`usesKernel: true`, `installation.core` present) Streams.
+*/ -}}
+{{- include "boundary.requireInputs" . -}}
+{{- $_ := include "boundary.lifecycle" . -}}
+{{- $ns := include "boundary.namespace" . -}}
+{{- $release := include "boundary.releaseName" . -}}
+{{- $accessSecret := printf "%s-access" $release -}}
+{{- $ctrl := .Values.installation.controller -}}
+{{- $ctrlNs := $ctrl.namespace -}}
+{{- $ctrlSa := $ctrl.serviceAccount -}}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: workspace-controller
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: workspace-controller
+rules:
+  # Feature: WS5, WS6, WS7 — strictly pinned read-only access to the exported virtual-cluster kubeconfig Secret (SPEC.md §5.6 item 1).
+  - apiGroups:
+      - ""
+    resources:
+      - secrets
+    resourceNames:
+      - {{ $accessSecret | quote }}
+    verbs:
+      - get
+      - watch
+  # Feature: WS7, WS8c — zero-CP synced-pod cleanup and pod ownership inspection (SPEC.md §5.6 item 1).
+  - apiGroups:
+      - ""
+    resources:
+      - pods
+    verbs:
+      - get
+      - list
+      - watch
+      - delete
+  # Feature: WS8c — read-only PVC storage metering (zero delete verb per W37, SPEC.md §5.6 item 1).
+  - apiGroups:
+      - ""
+    resources:
+      - persistentvolumeclaims
+    verbs:
+      - get
+      - list
+      - watch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: workspace-controller
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: workspace-controller
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: workspace-controller
+subjects:
+  - kind: ServiceAccount
+    name: {{ $ctrlSa | quote }}
+    namespace: {{ $ctrlNs | quote }}

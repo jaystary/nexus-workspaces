@@ -322,16 +322,76 @@
               ],
               "properties": {
                 "cpu": {
-                  "$ref": "#/$defs/usageKindSpec"
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "name",
+                    "unit"
+                  ],
+                  "properties": {
+                    "name": {
+                      "$ref": "#/$defs/usageKindName"
+                    },
+                    "unit": {
+                      "type": "string",
+                      "const": "mcpu-s",
+                      "description": "Canonical integer CPU usage unit emitted by workspace-controller (millicore-seconds; SPEC.md section 9)."
+                    }
+                  }
                 },
                 "memory": {
-                  "$ref": "#/$defs/usageKindSpec"
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "name",
+                    "unit"
+                  ],
+                  "properties": {
+                    "name": {
+                      "$ref": "#/$defs/usageKindName"
+                    },
+                    "unit": {
+                      "type": "string",
+                      "const": "mib-s",
+                      "description": "Canonical integer memory usage unit emitted by workspace-controller (MiB-seconds; SPEC.md section 9)."
+                    }
+                  }
                 },
                 "storage": {
-                  "$ref": "#/$defs/usageKindSpec"
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "name",
+                    "unit"
+                  ],
+                  "properties": {
+                    "name": {
+                      "$ref": "#/$defs/usageKindName"
+                    },
+                    "unit": {
+                      "type": "string",
+                      "const": "gib-h",
+                      "description": "Canonical integer storage usage unit emitted by workspace-controller (GiB-hours; SPEC.md section 9)."
+                    }
+                  }
                 },
                 "ownNode": {
-                  "$ref": "#/$defs/usageKindSpec"
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "name",
+                    "unit"
+                  ],
+                  "properties": {
+                    "name": {
+                      "$ref": "#/$defs/usageKindName"
+                    },
+                    "unit": {
+                      "type": "string",
+                      "const": "node-s",
+                      "description": "Canonical integer own-pool node usage unit emitted by workspace-controller (active node-seconds; SPEC.md section 9)."
+                    }
+                  }
                 }
               }
             }
@@ -798,27 +858,11 @@
         }
       }
     },
-    "usageKindSpec": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "name",
-        "unit"
-      ],
-      "properties": {
-        "name": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 64,
-          "pattern": "^[a-z][a-z0-9._-]{0,63}$"
-        },
-        "unit": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 64,
-          "pattern": "^[A-Za-z0-9._/-]{1,64}$"
-        }
-      }
+    "usageKindName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[a-z][a-z0-9._-]{0,63}$"
     },
     "ociChartRef": {
       "type": "string",

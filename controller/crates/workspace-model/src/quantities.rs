@@ -535,15 +535,6 @@ pub fn is_usage_kind_name(raw: &str) -> bool {
         })
 }
 
-/// Validates `core.usageKinds.*.unit` (`^[A-Za-z0-9._/-]{1,64}$`, 1..=64).
-#[must_use]
-pub fn is_usage_kind_unit(raw: &str) -> bool {
-    (1..=64).contains(&raw.len())
-        && raw
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
-}
-
 /// Permitted URL scheme families matching `installation.schema.json` and `stream.schema.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UrlSchemeKind {

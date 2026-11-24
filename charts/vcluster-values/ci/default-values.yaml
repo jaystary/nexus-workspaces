@@ -62,17 +62,17 @@ installation:
     metricsQuery: https://metrics.workspace.example.org/api/v1/query
     usageKinds:
       cpu:
-        name: host_cpu_mcpu_h
-        unit: mcpu-hour
+        name: host_cpu_mcpu_s
+        unit: mcpu-s
       memory:
-        name: host_mem_mib_h
-        unit: mib-hour
+        name: host_mem_mib_s
+        unit: mib-s
       storage:
         name: host_vol_gib_h
-        unit: gib-hour
+        unit: gib-h
       ownNode:
-        name: host_node_h
-        unit: node-hour
+        name: host_node_s
+        unit: node-s
   entry:
     gateway: entry-ns/stream-gateway
     dataPlaneNamespace: entry-ns
