@@ -1,3 +1,5 @@
+//! Feature: WS7
+//!
 //! Offline `C` tests, planted-fault proofs, and opt-in live Kubernetes / vCluster integration
 //! tests for WS7: virtual `workspace-members` RBAC reconciliation, sleeping/detached synced-pod
 //! cleanup, controller RBAC `W37` verification, and read-only detached prune-status reporting

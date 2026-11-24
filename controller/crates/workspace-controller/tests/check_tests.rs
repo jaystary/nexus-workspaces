@@ -1,3 +1,5 @@
+//! Feature: WS4b
+//!
 //! Comprehensive offline `C` integration test suite for `workspace-controller check` (`WS4b`).
 //!
 //! Covers:

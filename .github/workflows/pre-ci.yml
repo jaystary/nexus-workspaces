@@ -29,38 +29,87 @@ jobs:
         run: |
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
-      - name: Install build and validation prerequisites
+      - name: Verify base tools and pinned build/validation prerequisites
         run: |
           set -eu
           export PATH="$HOME/.cargo/bin:$PATH"
-          missing=0
-          for tool in cc curl make rustup; do
-            if ! command -v "$tool" >/dev/null 2>&1; then
-              missing=1
+          for base_tool in curl python3; do
+            if ! command -v "$base_tool" >/dev/null 2>&1; then
+              echo "error: required base host tool '$base_tool' is missing on runner" >&2
+              exit 1
             fi
           done
-          if ! python3 -c "import jsonschema, yaml; assert hasattr(jsonschema, 'Draft202012Validator')" >/dev/null 2>&1; then
-            missing=1
+          missing=""
+          for tool in cc make rustup; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              missing="$missing $tool"
+            fi
+          done
+          if ! python3 -c "import importlib.metadata, jsonschema, yaml; assert hasattr(jsonschema, 'Draft202012Validator')" >/dev/null 2>&1; then
+            missing="$missing python3-yaml/python3-jsonschema"
           fi
-          if [ "$missing" -ne 0 ]; then
+          if [ -n "$missing" ]; then
+            codename=""
+            if [ -r /etc/os-release ]; then
+              codename="$(. /etc/os-release && printf '%s' "${VERSION_CODENAME:-}")"
+            fi
+            if [ "$codename" != "noble" ]; then
+              echo "error: missing required tools ($missing) on unsupported host '${codename:-unknown}'; install pinned prerequisites listed in deps.txt" >&2
+              exit 1
+            fi
             if [ "$(id -u)" -eq 0 ]; then
               apt_prefix=""
             elif command -v sudo >/dev/null 2>&1; then
               apt_prefix="sudo"
             else
-              echo "error: missing prerequisites and neither root nor sudo is available" >&2
+              echo "error: missing required tools ($missing) and neither root nor sudo is available" >&2
               exit 1
             fi
+            # Exact Ubuntu 24.04 (noble) package pins verified against apt-cache policy and runner logs.
             $apt_prefix apt-get update
             $apt_prefix apt-get install -y --no-install-recommends \
-              build-essential \
-              ca-certificates \
-              curl \
-              make \
-              python3-jsonschema \
-              python3-yaml \
-              rustup
+              build-essential=12.10ubuntu1 \
+              make=4.3-4.1build2 \
+              python3-jsonschema=4.10.3-2ubuntu1 \
+              python3-yaml=6.0.1-2build2 \
+              rustup=1.26.0-5ubuntu0.1
           fi
+          for tool in cc curl make python3 rustup; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              echo "error: required tool '$tool' is missing" >&2
+              exit 1
+            fi
+          done
+          python3 - <<'PY'
+          import importlib.metadata, pathlib, sys, yaml, jsonschema
+
+          pins = {}
+          for raw in pathlib.Path("deps.txt").read_text(encoding="utf-8").splitlines():
+              line = raw.strip()
+              if not line or line.startswith("#"):
+                  continue
+              parts = [p.strip() for p in line.split("|")]
+              if len(parts) >= 3 and parts[0] == "tool":
+                  pins[parts[1]] = parts[2]
+
+          assert hasattr(jsonschema, "Draft202012Validator"), "jsonschema missing Draft202012Validator"
+          got_yaml = yaml.__version__
+          got_js = importlib.metadata.version("jsonschema")
+          exp_yaml = pins.get("pyyaml")
+          exp_js = pins.get("jsonschema")
+          if got_yaml != exp_yaml:
+              sys.exit(f"error: pyyaml {got_yaml!r} differs from deps.txt pin {exp_yaml!r}")
+          if got_js != exp_js:
+              sys.exit(f"error: jsonschema {got_js!r} differs from deps.txt pin {exp_js!r}")
+          print(f"verified pyyaml={got_yaml} jsonschema={got_js}")
+          PY
+          exp_rustup="$(awk -F'|' '$1 ~ /^[[:space:]]*tool[[:space:]]*$/ && $2 ~ /^[[:space:]]*rustup[[:space:]]*$/ { gsub(/^[[:space:]]+|[[:space:]]+$/, "", $3); print $3 }' deps.txt)"
+          got_rustup="$(rustup --version | awk '{print $2}')"
+          if [ -z "$exp_rustup" ] || [ "$got_rustup" != "$exp_rustup" ]; then
+            echo "error: rustup '$got_rustup' differs from deps.txt pin '$exp_rustup'" >&2
+            exit 1
+          fi
+          rustup --version
 
       - name: Activate pinned Rust toolchain
         run: |

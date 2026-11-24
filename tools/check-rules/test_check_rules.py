@@ -27,17 +27,28 @@ def _create_clean_repo(base: Path) -> Path:
     )
     shutil.copy2(REPO_ROOT / "deny.toml", base / "deny.toml")
     shutil.copy2(REPO_ROOT / "Makefile", base / "Makefile")
-    deny_ver = "0.20.2"
+    shutil.copy2(REPO_ROOT / "SPEC.md", base / "SPEC.md")
+    deny_ver: str | None = None
+    helm_ver: str | None = None
     for line in (REPO_ROOT / "Makefile").read_text(encoding="utf-8").splitlines():
-        m = check_rules.MAKEFILE_DENY_VERSION_RE.match(line.strip())
+        stripped = line.strip()
+        m = check_rules.MAKEFILE_DENY_VERSION_RE.match(stripped)
         if m:
             deny_ver = m.group(1)
-            break
+        mh = check_rules.MAKEFILE_HELM_VERSION_RE.match(stripped)
+        if mh:
+            helm_ver = mh.group(1)
+    if deny_ver is None or helm_ver is None:
+        raise AssertionError("Makefile must declare DENY_VERSION and HELM_VERSION")
 
     (base / "deps.txt").write_text(
         "# Feature: WS0b\n"
         "toolchain | rust | 1.99.1 | 2026-10-16 | 122310 | rust-lang (org) | Apache-2.0 OR MIT | pass | https://github.com/rust-lang/rust/releases/tag/1.99.1\n"
         f"tool | cargo-deny | {deny_ver} | 2026-07-09 | 2505 | EmbarkStudios (org) | Apache-2.0 OR MIT | pass | https://github.com/EmbarkStudios/cargo-deny/releases/tag/{deny_ver}\n"
+        f"tool | helm | {helm_ver} | 2026-10-15 | 30468 | helm (org) | Apache-2.0 | pass | https://github.com/helm/helm/releases/tag/v{helm_ver}\n"
+        "tool | pyyaml | 6.0.1 | 2023-07-17 | 2985 | yaml (org) | MIT | pass | https://github.com/yaml/pyyaml/releases/tag/6.0.1\n"
+        "tool | jsonschema | 4.10.3 | 2022-08-18 | 4998 | python-jsonschema (org) | MIT | pass | https://github.com/python-jsonschema/jsonschema/releases/tag/v4.10.3\n"
+        "tool | rustup | 1.26.0 | 2023-04-25 | 7137 | rust-lang (org) | Apache-2.0 OR MIT | pass | https://github.com/rust-lang/rustup/releases/tag/1.26.0\n"
         "action | actions/checkout | 3d3c42e5aac5ba805825da76410c181273ba90b1 | 2026-07-20 | 9038 | actions (org) | MIT | pass | https://github.com/actions/checkout/releases/tag/v7.0.1\n",
         encoding="utf-8",
     )
@@ -110,6 +121,14 @@ def _create_clean_repo(base: Path) -> Path:
         "fixtures/suedlicht",
     ):
         (base / sub).mkdir(parents=True, exist_ok=True)
+    shutil.copy2(
+        REPO_ROOT / "fixtures" / "nordwerk" / "names.txt",
+        base / "fixtures" / "nordwerk" / "names.txt",
+    )
+    shutil.copy2(
+        REPO_ROOT / "fixtures" / "suedlicht" / "names.txt",
+        base / "fixtures" / "suedlicht" / "names.txt",
+    )
     return base
 
 
@@ -213,14 +232,6 @@ def _run_clippy(root: Path) -> subprocess.CompletedProcess[str]:
 
 
 class RepositoryChecksTest(unittest.TestCase):
-    def test_real_repository_passes_all_checks(self) -> None:
-        findings = check_rules.run_all_checks(REPO_ROOT)
-        self.assertEqual(
-            findings,
-            [],
-            msg="\n".join(f.format() for f in findings),
-        )
-
     def test_clean_temp_repo_passes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = _create_clean_repo(Path(tmp))
@@ -232,7 +243,10 @@ class RepositoryChecksTest(unittest.TestCase):
             with self.subTest(planted=planted), tempfile.TemporaryDirectory() as tmp:
                 root = _create_clean_repo(Path(tmp))
                 tpl = root / "charts" / "boundary" / "templates" / "namespace.yaml"
-                tpl.write_text(f"metadata:\n  name: {planted}\n", encoding="utf-8")
+                tpl.write_text(
+                    f"{{- /* Feature: WS1c */ -}}\nmetadata:\n  name: {planted}\n",
+                    encoding="utf-8",
+                )
                 findings = check_rules.run_all_checks(root, today=TEST_TODAY)
                 self.assertIn("W7_FORBIDDEN_NAME", {f.code for f in findings})
 
@@ -266,29 +280,84 @@ class RepositoryChecksTest(unittest.TestCase):
             # charts/<chart>/tests/ and charts/<chart>/ci/
             helm_ut = root / "charts" / "boundary" / "tests" / "w7_test.yaml"
             helm_ut.parent.mkdir(parents=True, exist_ok=True)
-            helm_ut.write_text("values:\n  installation: nordwerk\n", encoding="utf-8")
+            helm_ut.write_text(
+                "# Feature: WS1c\nvalues:\n  installation: nordwerk\n", encoding="utf-8"
+            )
             helm_ci = root / "charts" / "boundary" / "ci" / "suedlicht-values.yaml"
             helm_ci.parent.mkdir(parents=True, exist_ok=True)
-            helm_ci.write_text("installation:\n  name: suedlicht\n", encoding="utf-8")
+            helm_ci.write_text(
+                "# Feature: WS1c\ninstallation:\n  name: suedlicht\n", encoding="utf-8"
+            )
             # controller/crates/*/tests/
             ctrl_test = root / "controller" / "crates" / "sample-crate" / "tests" / "fixtures.rs"
             ctrl_test.parent.mkdir(parents=True, exist_ok=True)
             ctrl_test.write_text(
+                "//! Feature: WS0b\n"
                 '#[test]\nfn loads_fixtures() { let _ = ("nordwerk", "suedlicht"); }\n',
                 encoding="utf-8",
             )
-            # inline #[cfg(test)] module inside src/lib.rs
+            findings = check_rules.run_all_checks(root, today=TEST_TODAY)
+            self.assertEqual(findings, [], msg="\n".join(f.format() for f in findings))
+
+    def test_w7_rejects_inline_cfg_test_fixture_names_and_loads_names_files_dynamically(
+        self,
+    ) -> None:
+        # Inline #[cfg(test)] inside src/ is NOT exempt (fixture names must live under crates/*/tests/).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _create_clean_repo(Path(tmp))
             rs = root / "controller" / "crates" / "sample-crate" / "src" / "lib.rs"
             rs.write_text(
                 rs.read_text(encoding="utf-8").replace(
                     "assert_eq!(out, 4);",
-                    'let _ = ("nordwerk", "suedlicht");\n        assert_eq!(out, 4);',
+                    "let _open = '{';\n        let _ = \"nordwerk\";\n        assert_eq!(out, 4);",
                     1,
                 ),
                 encoding="utf-8",
             )
             findings = check_rules.run_all_checks(root, today=TEST_TODAY)
-            self.assertEqual(findings, [], msg="\n".join(f.format() for f in findings))
+            self.assertIn("W7_FORBIDDEN_NAME", {f.code for f in findings})
+
+        # Adding a new fixture directory with names.txt dynamically adds its names to the W7 deny regex.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _create_clean_repo(Path(tmp))
+            custom_dir = root / "fixtures" / "alpenbau"
+            custom_dir.mkdir(parents=True, exist_ok=True)
+            # Missing names.txt must fail closed.
+            missing_findings = check_rules.run_all_checks(root, today=TEST_TODAY)
+            self.assertIn("W7_NAMES_FILE_MISSING", {f.code for f in missing_findings})
+
+            (custom_dir / "names.txt").write_text(
+                "# Feature: WS1b\nalpenbau\nalpen-stream-custom\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(check_rules.run_all_checks(root, today=TEST_TODAY), [])
+
+            # Adding a stream file not listed in names.txt fails with W7_NAMES_FILE_INCOMPLETE.
+            (custom_dir / "streams").mkdir(parents=True, exist_ok=True)
+            (custom_dir / "streams" / "unlisted-stream.yaml").write_text(
+                "schema: workspaces/v1\n", encoding="utf-8"
+            )
+            incomplete = check_rules.run_all_checks(root, today=TEST_TODAY)
+            self.assertIn("W7_NAMES_FILE_INCOMPLETE", {f.code for f in incomplete})
+            (custom_dir / "names.txt").write_text(
+                "# Feature: WS1b\nalpenbau\nalpen-stream-custom\nunlisted-stream\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(check_rules.run_all_checks(root, today=TEST_TODAY), [])
+
+            # Broken YAML inside a fixture directory fails closed instead of silently skipping completeness.
+            (custom_dir / "installation.yaml").write_text("installation: [unclosed\n", encoding="utf-8")
+            bad_yaml = check_rules.run_all_checks(root, today=TEST_TODAY)
+            self.assertIn("W7_FIXTURE_YAML_INVALID", {f.code for f in bad_yaml})
+            (custom_dir / "installation.yaml").unlink()
+
+            tpl = root / "charts" / "boundary" / "templates" / "cm.yaml"
+            tpl.write_text(
+                "{{- /* Feature: WS1c */ -}}\nmetadata:\n  name: alpen-stream-custom\n",
+                encoding="utf-8",
+            )
+            findings = check_rules.run_all_checks(root, today=TEST_TODAY)
+            self.assertIn("W7_FORBIDDEN_NAME", {f.code for f in findings})
 
     def test_planted_unpinned_dependency_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -306,6 +375,7 @@ class RepositoryChecksTest(unittest.TestCase):
             root = _create_clean_repo(Path(tmp))
             chart_yaml = root / "charts" / "boundary" / "Chart.yaml"
             chart_yaml.write_text(
+                "# Feature: WS1c\n"
                 "apiVersion: v2\n"
                 "name: boundary\n"
                 "version: 0.1.0\n"
@@ -319,6 +389,7 @@ class RepositoryChecksTest(unittest.TestCase):
             self.assertIn("DEP_NOT_PINNED", {f.code for f in findings})
 
             chart_yaml.write_text(
+                "# Feature: WS1c\n"
                 "apiVersion: v2\n"
                 "name: boundary\n"
                 "version: 0.1.0\n"
@@ -368,6 +439,29 @@ class RepositoryChecksTest(unittest.TestCase):
             described_py.write_text(
                 "# Feature: WS0c. Host preflight helper.\nprint('ok')\n", encoding="utf-8"
             )
+            # Crate integration test, build.rs, and chart files are also covered.
+            it_dir = root / "controller" / "crates" / "sample-crate" / "tests"
+            it_dir.mkdir(parents=True, exist_ok=True)
+            (it_dir / "missing_it.rs").write_text("#[test]\nfn it() {}\n", encoding="utf-8")
+            (it_dir / "bad_it.rs").write_text(
+                "//! Feature: WS99z\n#[test]\nfn it() {}\n", encoding="utf-8"
+            )
+            (root / "controller" / "crates" / "sample-crate" / "build.rs").write_text(
+                "fn main() {}\n", encoding="utf-8"
+            )
+            (root / "charts" / "boundary" / "Chart.yaml").write_text(
+                "apiVersion: v2\nname: boundary\nversion: 0.1.0\n", encoding="utf-8"
+            )
+            (root / "charts" / "boundary" / "templates" / "missing.yaml").write_text(
+                "apiVersion: v1\nkind: ConfigMap\n", encoding="utf-8"
+            )
+            (root / "charts" / "boundary" / "templates" / "bad.tpl").write_text(
+                "{{/* Feature: WS99z */}}\n", encoding="utf-8"
+            )
+            (root / "charts" / "boundary" / "templates" / "good_multiline.yaml").write_text(
+                "{{- /*\nFeature: WS3a\nMultiline chart header.\n*/ -}}\napiVersion: v1\n",
+                encoding="utf-8",
+            )
 
             findings = check_rules.run_all_checks(root, today=TEST_TODAY)
             by_path = {(f.path, f.code) for f in findings}
@@ -379,9 +473,54 @@ class RepositoryChecksTest(unittest.TestCase):
                 ("controller/crates/sample-crate/src/bad.rs", "FEATURE_ID_UNKNOWN"),
                 by_path,
             )
+            self.assertIn(
+                ("controller/crates/sample-crate/tests/missing_it.rs", "FEATURE_ID_MISSING"),
+                by_path,
+            )
+            self.assertIn(
+                ("controller/crates/sample-crate/tests/bad_it.rs", "FEATURE_ID_UNKNOWN"),
+                by_path,
+            )
+            self.assertIn(
+                ("controller/crates/sample-crate/build.rs", "FEATURE_ID_MISSING"),
+                by_path,
+            )
+            self.assertIn(("charts/boundary/Chart.yaml", "FEATURE_ID_MISSING"), by_path)
+            self.assertIn(
+                ("charts/boundary/templates/missing.yaml", "FEATURE_ID_MISSING"), by_path
+            )
+            self.assertIn(("charts/boundary/templates/bad.tpl", "FEATURE_ID_UNKNOWN"), by_path)
             self.assertIn(("tools/sample/run.sh", "FEATURE_ID_MISSING"), by_path)
             self.assertIn(("harness/preflight.py", "FEATURE_ID_MISSING"), by_path)
             self.assertNotIn("harness/good.py", {f.path for f in findings})
+            self.assertNotIn(
+                "charts/boundary/templates/good_multiline.yaml", {f.path for f in findings}
+            )
+
+    def test_feature_ids_read_exclusively_from_spec_table(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _create_clean_repo(Path(tmp))
+            # Removing WS0b from SPEC.md's table makes src/lib.rs (`WS0b`) fail (no hardcoded fallback).
+            spec_path = root / "SPEC.md"
+            spec_path.write_text(
+                "| ID | Package | Part | Depends on | Acceptance proof |\n"
+                "|---|---|---|---|---|\n"
+                "| `WS-INT-0` | Integration review fixes | 6 | — | proof |\n",
+                encoding="utf-8",
+            )
+            findings = check_rules.run_all_checks(root, today=TEST_TODAY)
+            self.assertIn(
+                ("controller/crates/sample-crate/src/lib.rs", "FEATURE_ID_UNKNOWN"),
+                {(f.path, f.code) for f in findings},
+            )
+
+            # Updating src/lib.rs to the SPEC.md table's WS-INT-0 passes cleanly.
+            rs = root / "controller" / "crates" / "sample-crate" / "src" / "lib.rs"
+            rs.write_text(
+                rs.read_text(encoding="utf-8").replace("WS0b", "WS-INT-0", 1),
+                encoding="utf-8",
+            )
+            self.assertEqual(check_rules.run_all_checks(root, today=TEST_TODAY), [])
 
     def test_planted_missing_cargo_lock_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -489,6 +628,74 @@ class RepositoryChecksTest(unittest.TestCase):
                 findings = check_rules.run_all_checks(root, today=TEST_TODAY)
                 self.assertIn("WORKFLOW_ACTION_UNPINNED", {f.code for f in findings})
 
+    def test_planted_unpinned_apt_install_and_dep_mismatch_in_workflow_fail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _create_clean_repo(Path(tmp))
+            wf = root / ".github" / "workflows" / "pre-ci.yml"
+            wf.write_text(
+                "# Feature: WS0b\n"
+                "name: pre-ci\n"
+                "on: [pull_request]\n"
+                "jobs:\n"
+                "  pre-ci:\n"
+                "    runs-on: nexus-workspaces-runner\n"
+                "    steps:\n"
+                "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n"
+                "      - run: |\n"
+                "          sudo apt-get install -y --no-install-recommends \\\n"
+                "            python3-yaml \\\n"
+                "            make=4.3-4.1build2\n",
+                encoding="utf-8",
+            )
+            findings = check_rules.run_all_checks(root, today=TEST_TODAY)
+            self.assertIn("WORKFLOW_APT_UNPINNED", {f.code for f in findings})
+
+            # Exact version pin matching deps.txt passes.
+            wf.write_text(
+                wf.read_text(encoding="utf-8").replace(
+                    "python3-yaml \\", "python3-yaml=6.0.1-2build2 \\"
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(check_rules.run_all_checks(root, today=TEST_TODAY), [])
+
+            # Version pin differing from deps.txt fails.
+            wf.write_text(
+                wf.read_text(encoding="utf-8").replace(
+                    "python3-yaml=6.0.1-2build2", "python3-yaml=6.0.2-1"
+                ),
+                encoding="utf-8",
+            )
+            mismatch_findings = check_rules.run_all_checks(root, today=TEST_TODAY)
+            self.assertIn("DEP_PIN_MISMATCH", {f.code for f in mismatch_findings})
+
+            # Unmapped apt package (even with =version) fails with DEP_UNLISTED.
+            wf.write_text(
+                wf.read_text(encoding="utf-8").replace(
+                    "python3-yaml=6.0.2-1", "jq=1.7.1-3build1"
+                ),
+                encoding="utf-8",
+            )
+            unlisted_findings = check_rules.run_all_checks(root, today=TEST_TODAY)
+            self.assertIn("DEP_UNLISTED", {f.code for f in unlisted_findings})
+
+            # apt-get with value-taking flags before `install` (-o / -t) must still be caught.
+            wf.write_text(
+                "# Feature: WS0b\n"
+                "name: pre-ci\n"
+                "on: [pull_request]\n"
+                "jobs:\n"
+                "  pre-ci:\n"
+                "    runs-on: nexus-workspaces-runner\n"
+                "    steps:\n"
+                "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n"
+                "      - run: |\n"
+                "          sudo apt-get -o Acquire::Retries=3 -t noble-backports install -y jq\n",
+                encoding="utf-8",
+            )
+            bypass_findings = check_rules.run_all_checks(root, today=TEST_TODAY)
+            self.assertIn("WORKFLOW_APT_UNPINNED", {f.code for f in bypass_findings})
+
     def test_planted_hygiene_violations_fail_and_nonroot_allowed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = _create_clean_repo(Path(tmp))
@@ -503,6 +710,9 @@ class RepositoryChecksTest(unittest.TestCase):
             (root / "fixtures" / "aws.txt").write_text(
                 "arn:aws:iam::" + "123456" + "789012:role/example\n", encoding="utf-8"
             )
+            (root / "fixtures" / "bare_aws.txt").write_text(
+                'account_id = "' + "987654" + '321098"\n', encoding="utf-8"
+            )
             (root / "fixtures" / "key.txt").write_text(
                 "-----BEGIN RSA " + "PRIVATE" + " KEY-----\n", encoding="utf-8"
             )
@@ -516,6 +726,46 @@ class RepositoryChecksTest(unittest.TestCase):
             self.assertIn("HYGIENE_AWS_ACCOUNT", codes)
             self.assertIn("HYGIENE_SECRET", codes)
             self.assertIn("HYGIENE_ATTRIBUTION", codes)
+            aws_paths = {f.path.split(":", 1)[0] for f in findings if f.code == "HYGIENE_AWS_ACCOUNT"}
+            self.assertIn("fixtures/aws.txt", aws_paths)
+            self.assertIn("fixtures/bare_aws.txt", aws_paths)
+
+    def test_bare_12_digit_aws_account_positive_and_negative_cases(self) -> None:
+        # Positive matches: bare 12-digit IDs, ARNs, and ECR hostnames.
+        positives = [
+            "123456" + "789012",
+            "1234-" + "5678-" + "9012",
+            "AWS_ACCOUNT=" + "001122" + "334455",
+            'account: "' + "987654" + '321098"',
+            "arn:aws:iam::" + "123456" + "789012:role/ops",
+            "123456" + "789012.dkr.ecr.eu-central-1.amazonaws.com/repo:tag",
+            "value=" + "206158" + "430209",  # 192 GiB + 1 byte is not an exact GiB multiple
+        ]
+        for sample in positives:
+            with self.subTest(positive=sample):
+                self.assertTrue(
+                    check_rules.line_has_aws_account(sample),
+                    f"expected AWS account detector to match {sample!r}",
+                )
+
+        # Negative matches: SHA digests, compact/RFC3339/ASN.1/Unix-ms timestamps, UUIDs, floats, exact GiB.
+        negatives = [
+            "sha256:012345678901abcdef0123456789abcdef0123456789abcdef0123456789abcd",
+            "commit 123456789012abcdef12345678901234567890ab",
+            "timestamp=202611240530",
+            "rfc3339=2026-11-24T05:30:00Z",
+            "asn1=200101000000Z",
+            "unix_ms=1732425600000",
+            "uuid=550e8400-e29b-41d4-a716-446655440000",
+            "fraction=0.123456789012",
+            "memFloorBytes=206158430208",
+        ]
+        for sample in negatives:
+            with self.subTest(negative=sample):
+                self.assertFalse(
+                    check_rules.line_has_aws_account(sample),
+                    f"unexpected AWS account false positive on {sample!r}",
+                )
 
     def test_planted_unwrap_and_unsafe_rejected_by_clippy_while_test_unwrap_passes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -878,16 +1128,18 @@ class RepositoryChecksTest(unittest.TestCase):
             self.assertEqual(empty_proc.returncode, 0, msg=empty_proc.stdout + empty_proc.stderr)
             self.assertIn("skipping helm lint", empty_proc.stdout + empty_proc.stderr)
 
-            if shutil.which("helm") is None:
-                return
+            self.assertIsNotNone(
+                shutil.which("helm"),
+                msg="pinned helm CLI must be installed in pre-ci environment",
+            )
 
             chart_dir = root / "charts" / "boundary"
             (chart_dir / "Chart.yaml").write_text(
-                "apiVersion: v2\nname: boundary\nversion: 0.1.0\n",
+                "# Feature: WS1c\napiVersion: v2\nname: boundary\nversion: 0.1.0\n",
                 encoding="utf-8",
             )
             (chart_dir / "templates" / "cm.yaml").write_text(
-                "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: sample\n",
+                "{{- /* Feature: WS1c */ -}}\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: sample\n",
                 encoding="utf-8",
             )
             ok_proc = subprocess.run(

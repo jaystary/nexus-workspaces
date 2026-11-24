@@ -11,43 +11,13 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import sys
 import tomllib
 from typing import Any
 
 import jsonschema
 import yaml
-
-if sys.version_info < (3, 11):  # pragma: no cover - guarded interpreter version
-    raise SystemExit("error: check_rules.py requires Python 3.11 or newer")
-
-DECLARED_FEATURE_IDS: frozenset[str] = frozenset(
-    {
-        "WS0a",
-        "WS0b",
-        "WS0c",
-        "WS1a",
-        "WS1b",
-        "WS1c",
-        "WS1d",
-        "WS2a",
-        "WS2b",
-        "WS2c",
-        "WS3a",
-        "WS3b",
-        "WS4a",
-        "WS4b",
-        "WS5",
-        "WS6",
-        "WS7",
-        "WS8a",
-        "WS8b",
-        "WS8c",
-        "WS9",
-        "WS10a",
-        "WS10b",
-    }
-)
 
 REQUIRED_CLIPPY_DENY: tuple[str, ...] = (
     "unwrap_used",
@@ -74,10 +44,21 @@ FORBIDDEN_LICENSE_RE = re.compile(
     re.IGNORECASE,
 )
 
-W7_FORBIDDEN_RE = re.compile(
-    r"(?<![a-z0-9])(?:nordwerk|suedlicht|lagerplanung|bau-eu-central-1|unternehmen|pilot)(?![a-z0-9])",
-    re.IGNORECASE,
+# Legacy platform names prohibited outside fixtures/tests in addition to every fixtures/*/names.txt entry.
+W7_LEGACY_FORBIDDEN_NAMES: tuple[str, ...] = (
+    "bau-eu-central-1",
+    "unternehmen",
+    "pilot",
 )
+W7_EXEMPT_FIXTURE_DIRS: frozenset[str] = frozenset({"invalid"})
+CHART_FEATURE_SUFFIXES: frozenset[str] = frozenset({".yaml", ".yml", ".tpl"})
+APT_TOOL_DEP_MAP: dict[str, str] = {
+    "python3-yaml": "pyyaml",
+    "python3-jsonschema": "jsonschema",
+    "rustup": "rustup",
+}
+# Build-host GNU compiler/make utilities (never bundled into product artifacts; not subject to permissive deps.txt gate).
+APT_BUILD_HOST_EXEMPT_PKGS: frozenset[str] = frozenset({"build-essential", "make"})
 
 EXACT_CARGO_SEMVER_RE = re.compile(
     r"^=[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$"
@@ -90,11 +71,20 @@ DOCKER_DIGEST_RE = re.compile(r"@sha256:[0-9a-f]{64}$")
 MAKEFILE_DENY_VERSION_RE = re.compile(
     r"^(?:export\s+)?DENY_VERSION\s*[:?]?=\s*([^\s#]+)"
 )
-SPEC_FEATURE_ROW_RE = re.compile(r"^\|\s*`?(WS[0-9]+[a-z]?)`?\s*\|")
+MAKEFILE_HELM_VERSION_RE = re.compile(
+    r"^(?:export\s+)?HELM_VERSION\s*[:?]?=\s*([^\s#]+)"
+)
+SPEC_FEATURE_TABLE_HEADER_RE = re.compile(r"^\|\s*ID\s*\|\s*Package\s*\|")
+SPEC_FEATURE_ROW_RE = re.compile(
+    r"^\|\s*`?(WS(?:[0-9]+[a-z]?|-[A-Z]+-[0-9]+[a-z]?))`?\s*\|"
+)
 RUST_FEATURE_RE = re.compile(r"^//! Feature:\s*(.+?)\s*$")
 SCRIPT_FEATURE_RE = re.compile(r"^#\s*Feature:\s*(.+?)\s*$")
+HELM_INLINE_FEATURE_RE = re.compile(r"^\{\{-?\s*/\*\s*Feature:\s*(.+?)\s*\*/\s*-?\}\}$")
+HELM_BLOCK_OPEN_RE = re.compile(r"^\{\{-?\s*/\*")
+HELM_BLOCK_CLOSE_RE = re.compile(r"\*/\s*-?\}\}")
+HELM_BLOCK_FEATURE_RE = re.compile(r"^\s*Feature:\s*(.+?)\s*$")
 FEATURE_DESC_SPLIT_RE = re.compile(r"(?:\.\s+|\s+[-—]\s+|\s*\()")
-CFG_TEST_ATTR_RE = re.compile(r"^\s*#\[\s*cfg\s*\(\s*test\s*\)\s*\]")
 STATUS_EXCEPTION_RE = re.compile(r"^exception:[A-Za-z0-9._-]+$")
 DRAFT_2020_12_URI = "https://json-schema.org/draft/2020-12/schema"
 
@@ -153,6 +143,13 @@ AWS_ACCOUNT_RE = re.compile(
     r"arn:aws[a-z-]*:[a-z0-9-]+:[a-z0-9-]*:\d{12}:|"
     r"\b\d{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com\b"
 )
+UUID_RE = re.compile(
+    r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+)
+ASN1_UTCTIME_RE = re.compile(r"(?<![0-9A-Za-z])\d{12}Z(?![0-9A-Za-z])")
+BARE_12_DIGIT_RE = re.compile(r"(?<![0-9a-fA-F.])\d{12}(?![0-9a-fA-F])")
+DASHED_12_DIGIT_RE = re.compile(r"(?<![0-9a-fA-F-])\d{4}-\d{4}-\d{4}(?![0-9a-fA-F-])")
+GIB_BYTES = 1024**3
 SECRET_LITERAL_RE = re.compile(
     r"-----BEGIN (?:[A-Z0-9 ]+ )?" + "PRIVATE" + r" KEY-----|"
     r"\bgh[pousr]_[A-Za-z0-9]{20,}\b|"
@@ -275,16 +272,34 @@ def license_is_forbidden(expr: str) -> bool:
 
 
 def declared_feature_ids(root: Path) -> frozenset[str]:
+    """Reads declared Feature IDs dynamically from SPEC.md's feature table."""
     spec_path = root / "SPEC.md"
-    if spec_path.exists():
-        spec_ids: set[str] = set()
-        for line in spec_path.read_text(encoding="utf-8").splitlines():
+    if not spec_path.exists():
+        return frozenset()
+    spec_ids: set[str] = set()
+    in_feature_table = False
+    for line in spec_path.read_text(encoding="utf-8").splitlines():
+        if SPEC_FEATURE_TABLE_HEADER_RE.match(line):
+            in_feature_table = True
+            continue
+        if in_feature_table:
+            if not line.startswith("|"):
+                in_feature_table = False
+                continue
             match = SPEC_FEATURE_ROW_RE.match(line)
             if match:
                 spec_ids.add(match.group(1))
-        if spec_ids:
-            return DECLARED_FEATURE_IDS | spec_ids
-    return DECLARED_FEATURE_IDS
+    return frozenset(spec_ids)
+
+
+def _split_feature_header_ids(raw: str) -> list[str]:
+    ids: list[str] = []
+    head = FEATURE_DESC_SPLIT_RE.split(raw, maxsplit=1)[0].rstrip(".")
+    for item in head.split(","):
+        cleaned = item.strip()
+        if cleaned:
+            ids.append(cleaned)
+    return ids
 
 
 def _extract_feature_ids(text: str, pattern: re.Pattern[str]) -> list[str]:
@@ -292,45 +307,112 @@ def _extract_feature_ids(text: str, pattern: re.Pattern[str]) -> list[str]:
     for line in text.splitlines():
         match = pattern.match(line)
         if match:
-            head = FEATURE_DESC_SPLIT_RE.split(match.group(1), maxsplit=1)[0].rstrip(".")
-            for item in head.split(","):
-                cleaned = item.strip()
-                if cleaned:
-                    ids.append(cleaned)
+            ids.extend(_split_feature_header_ids(match.group(1)))
     return ids
+
+
+def _extract_chart_feature_ids(text: str) -> list[str]:
+    """Extracts Feature IDs from YAML `# Feature:` or Helm `{{/* ... */}}` comments."""
+    ids: list[str] = []
+    in_helm_comment = False
+    for line in text.splitlines():
+        if not in_helm_comment:
+            yaml_match = SCRIPT_FEATURE_RE.match(line)
+            if yaml_match:
+                ids.extend(_split_feature_header_ids(yaml_match.group(1)))
+                continue
+            inline_match = HELM_INLINE_FEATURE_RE.match(line.strip())
+            if inline_match:
+                ids.extend(_split_feature_header_ids(inline_match.group(1)))
+                continue
+            stripped = line.strip()
+            if HELM_BLOCK_OPEN_RE.match(stripped) and not HELM_BLOCK_CLOSE_RE.search(stripped):
+                in_helm_comment = True
+                continue
+        else:
+            close_match = HELM_BLOCK_CLOSE_RE.search(line)
+            segment = line[: close_match.start()] if close_match else line
+            block_match = HELM_BLOCK_FEATURE_RE.match(segment)
+            if block_match:
+                ids.extend(_split_feature_header_ids(block_match.group(1)))
+            if close_match:
+                in_helm_comment = False
+    return ids
+
+
+def _validate_file_feature_ids(
+    root: Path,
+    path: Path,
+    ids: list[str],
+    known: frozenset[str],
+    missing_hint: str,
+    findings: list[Finding],
+) -> None:
+    rel = relpath(root, path)
+    if not ids:
+        findings.append(Finding("FEATURE_ID_MISSING", rel, missing_hint))
+        return
+    for fid in ids:
+        if fid not in known:
+            findings.append(Finding("FEATURE_ID_UNKNOWN", rel, f"undeclared Feature ID `{fid}`"))
 
 
 def check_feature_ids(root: Path) -> list[Finding]:
     findings: list[Finding] = []
     known = declared_feature_ids(root)
+    if not known:
+        findings.append(
+            Finding(
+                "SPEC_FEATURE_TABLE_MISSING",
+                "SPEC.md",
+                "missing SPEC.md feature ID table (`| ID | Package | ...`)",
+            )
+        )
+        return findings
 
+    rust_files: list[Path] = []
+    top_build_rs = root / "controller" / "build.rs"
+    if top_build_rs.is_file() and not top_build_rs.is_symlink():
+        rust_files.append(top_build_rs)
     crates_dir = root / "controller" / "crates"
     if crates_dir.exists():
         for crate_dir in sorted(p for p in crates_dir.iterdir() if p.is_dir()):
-            src_dir = crate_dir / "src"
-            for rs_file in iter_files(src_dir):
-                if rs_file.suffix != ".rs" or rs_file.name.endswith("_test.rs"):
-                    continue
-                text = rs_file.read_text(encoding="utf-8")
-                ids = _extract_feature_ids(text, RUST_FEATURE_RE)
-                if not ids:
-                    findings.append(
-                        Finding(
-                            "FEATURE_ID_MISSING",
-                            relpath(root, rs_file),
-                            "missing `//! Feature: WS...` declaration",
-                        )
-                    )
-                    continue
-                for fid in ids:
-                    if fid not in known:
-                        findings.append(
-                            Finding(
-                                "FEATURE_ID_UNKNOWN",
-                                relpath(root, rs_file),
-                                f"undeclared Feature ID `{fid}`",
-                            )
-                        )
+            build_rs = crate_dir / "build.rs"
+            if build_rs.is_file() and not build_rs.is_symlink():
+                rust_files.append(build_rs)
+            for sub_name in ("src", "tests"):
+                for rs_file in iter_files(crate_dir / sub_name):
+                    if rs_file.suffix == ".rs":
+                        rust_files.append(rs_file)
+
+    for rs_file in sorted(set(rust_files)):
+        text = rs_file.read_text(encoding="utf-8")
+        ids = _extract_feature_ids(text, RUST_FEATURE_RE)
+        _validate_file_feature_ids(
+            root,
+            rs_file,
+            ids,
+            known,
+            "missing `//! Feature: WS...` declaration",
+            findings,
+        )
+
+    charts_dir = root / "charts"
+    for chart_file in iter_files(charts_dir):
+        if chart_file.suffix not in CHART_FEATURE_SUFFIXES:
+            continue
+        text = read_text_if_utf8(chart_file)
+        if text is None:
+            continue
+        ids = _extract_chart_feature_ids(text)
+        _validate_file_feature_ids(
+            root,
+            chart_file,
+            ids,
+            known,
+            "missing `# Feature: WS...` or `{{/* Feature: WS... */}}` declaration",
+            findings,
+        )
 
     for script_root_name in ("tools", "charts", "harness", "schemas"):
         script_root = root / script_root_name
@@ -339,24 +421,14 @@ def check_feature_ids(root: Path) -> list[Finding]:
                 continue
             text = script_file.read_text(encoding="utf-8")
             ids = _extract_feature_ids(text, SCRIPT_FEATURE_RE)
-            if not ids:
-                findings.append(
-                    Finding(
-                        "FEATURE_ID_MISSING",
-                        relpath(root, script_file),
-                        "missing `# Feature: WS...` declaration",
-                    )
-                )
-                continue
-            for fid in ids:
-                if fid not in known:
-                    findings.append(
-                        Finding(
-                            "FEATURE_ID_UNKNOWN",
-                            relpath(root, script_file),
-                            f"undeclared Feature ID `{fid}`",
-                        )
-                    )
+            _validate_file_feature_ids(
+                root,
+                script_file,
+                ids,
+                known,
+                "missing `# Feature: WS...` declaration",
+                findings,
+            )
 
     return findings
 
@@ -371,88 +443,143 @@ def _is_w7_exempt_test_path(root: Path, path: Path) -> bool:
     if len(rel) >= 4 and rel[0] == "controller" and rel[1] == "crates":
         if rel[3] == "tests":
             return True
-        if path.name.endswith("_test.rs"):
-            return True
     return False
 
 
-def _line_brace_delta(line: str) -> tuple[int, bool]:
-    """Counts net `{`/`}` outside line comments and standard string literals on a single line."""
-    delta = 0
-    saw_open = False
-    in_str = False
-    escaped = False
-    i = 0
-    n = len(line)
-    while i < n:
-        ch = line[i]
-        if escaped:
-            escaped = False
-            i += 1
+def _expected_fixture_names(root: Path, fixture_dir: Path) -> tuple[set[str], list[Finding]]:
+    """Collects installation, factory, Stream, and tombstone names declared inside a fixture tree."""
+    expected: set[str] = set()
+    parse_findings: list[Finding] = []
+    for inst_path in sorted(fixture_dir.rglob("installation.yaml")):
+        if not inst_path.is_file() or inst_path.is_symlink():
             continue
-        if in_str:
-            if ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_str = False
-            i += 1
+        try:
+            doc = yaml.safe_load(inst_path.read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            parse_findings.append(
+                Finding(
+                    "W7_FIXTURE_YAML_INVALID",
+                    relpath(root, inst_path),
+                    f"failed to parse fixture YAML: {exc}",
+                )
+            )
             continue
-        if ch == "/" and i + 1 < n and line[i + 1] == "/":
-            break
-        if ch == '"':
-            in_str = True
-        elif ch == "{":
-            delta += 1
-            saw_open = True
-        elif ch == "}":
-            delta -= 1
-        i += 1
-    return delta, saw_open
+        if isinstance(doc, dict) and isinstance(doc.get("installation"), dict):
+            inst = doc["installation"]
+            for key in ("name", "factory"):
+                val = inst.get(key)
+                if isinstance(val, str) and val.strip():
+                    expected.add(val.strip())
+    for streams_dir in sorted(fixture_dir.rglob("streams")):
+        if not streams_dir.is_dir() or streams_dir.is_symlink():
+            continue
+        for stream_file in sorted(streams_dir.glob("*.yaml")):
+            if stream_file.is_file() and not stream_file.is_symlink():
+                expected.add(stream_file.stem)
+    for tomb_path in sorted(fixture_dir.rglob("tombstones.yaml")):
+        if not tomb_path.is_file() or tomb_path.is_symlink():
+            continue
+        try:
+            doc = yaml.safe_load(tomb_path.read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            parse_findings.append(
+                Finding(
+                    "W7_FIXTURE_YAML_INVALID",
+                    relpath(root, tomb_path),
+                    f"failed to parse fixture YAML: {exc}",
+                )
+            )
+            continue
+        if isinstance(doc, dict) and isinstance(doc.get("tombstones"), list):
+            for item in doc["tombstones"]:
+                if isinstance(item, str) and item.strip():
+                    expected.add(item.strip())
+    return expected, parse_findings
 
 
-def _mask_rust_cfg_test_lines(text: str) -> list[str]:
-    """Replaces inline `#[cfg(test)]` items with empty lines, preserving 1-based line numbers."""
-    masked: list[str] = []
-    pending_cfg_test = False
-    brace_depth = 0
-    for line in text.splitlines():
-        if brace_depth > 0:
-            delta, _ = _line_brace_delta(line)
-            brace_depth = max(0, brace_depth + delta)
-            masked.append("")
-            continue
-        if pending_cfg_test:
-            stripped = line.strip()
-            masked.append("")
-            if not stripped or stripped.startswith("#[") or stripped.startswith("//"):
+def load_w7_forbidden_names(root: Path) -> tuple[frozenset[str], list[Finding]]:
+    """Loads forbidden installation/Factory/Stream names from every fixtures/*/names.txt."""
+    findings: list[Finding] = []
+    names: set[str] = set(W7_LEGACY_FORBIDDEN_NAMES)
+    fixtures_dir = root / "fixtures"
+    if fixtures_dir.is_dir():
+        for entry in sorted(fixtures_dir.iterdir()):
+            if (
+                not entry.is_dir()
+                or entry.is_symlink()
+                or entry.name in SKIP_DIRS
+                or entry.name in W7_EXEMPT_FIXTURE_DIRS
+                or entry.name.startswith(".")
+            ):
                 continue
-            delta, saw_open = _line_brace_delta(line)
-            if saw_open:
-                brace_depth = max(0, delta)
-                pending_cfg_test = False
-            elif stripped.endswith(";"):
-                pending_cfg_test = False
-            continue
-        if CFG_TEST_ATTR_RE.match(line):
-            pending_cfg_test = True
-            masked.append("")
-            continue
-        masked.append(line)
-    return masked
+            names_file = entry / "names.txt"
+            if not names_file.is_file() or names_file.is_symlink():
+                findings.append(
+                    Finding(
+                        "W7_NAMES_FILE_MISSING",
+                        relpath(root, names_file),
+                        f"fixture directory `fixtures/{entry.name}` must provide a `names.txt` list for W7 checks",
+                    )
+                )
+                continue
+            file_names: list[str] = []
+            for raw_line in names_file.read_text(encoding="utf-8").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                file_names.append(line)
+            if not file_names:
+                findings.append(
+                    Finding(
+                        "W7_NAMES_FILE_EMPTY",
+                        relpath(root, names_file),
+                        f"`{relpath(root, names_file)}` must list at least one fixture name",
+                    )
+                )
+                continue
+            listed_lower = {n.lower() for n in file_names}
+            expected, parse_findings = _expected_fixture_names(root, entry)
+            findings.extend(parse_findings)
+            missing_declared = sorted(n for n in expected if n.lower() not in listed_lower)
+            if missing_declared:
+                findings.append(
+                    Finding(
+                        "W7_NAMES_FILE_INCOMPLETE",
+                        relpath(root, names_file),
+                        f"`{relpath(root, names_file)}` is missing fixture names: {', '.join(missing_declared)}",
+                    )
+                )
+            names.update(file_names)
+    return frozenset(names), findings
+
+
+def build_w7_forbidden_regex(names: frozenset[str]) -> re.Pattern[str]:
+    ordered = sorted(names, key=lambda s: (-len(s), s))
+    return re.compile(
+        r"(?<![a-z0-9])(?:" + "|".join(re.escape(name) for name in ordered) + r")(?![a-z0-9])",
+        re.IGNORECASE,
+    )
 
 
 def check_w7_universality(root: Path) -> list[Finding]:
-    findings: list[Finding] = []
-    for sub in (root / "charts", root / "controller" / "crates"):
+    names, findings = load_w7_forbidden_names(root)
+    if not names:
+        return findings
+    forbidden_re = build_w7_forbidden_regex(names)
+    for sub in (
+        root / "charts",
+        root / "controller" / "crates",
+        root / "harness" / "matrix",
+        root / "harness" / "runner",
+    ):
         for path in iter_files(sub):
             if _is_w7_exempt_test_path(root, path):
                 continue
             text = read_text_if_utf8(path)
             if text is None:
                 continue
-            lines = _mask_rust_cfg_test_lines(text) if path.suffix == ".rs" else text.splitlines()
-            for line_no, line in enumerate(lines, start=1):
-                match = W7_FORBIDDEN_RE.search(line)
+            for line_no, line in enumerate(text.splitlines(), start=1):
+                match = forbidden_re.search(line)
                 if match:
                     findings.append(
                         Finding(
@@ -910,23 +1037,55 @@ def check_rust_workspace(
     makefile_path = root / "Makefile"
     if makefile_path.exists():
         tools_by_name = {e.name: e for e in dep_entries if e.kind == "tool"}
+        checked_deny = False
+        checked_helm = False
         for line in makefile_path.read_text(encoding="utf-8").splitlines():
-            m = MAKEFILE_DENY_VERSION_RE.match(line.strip())
-            if m:
-                mk_deny_ver = m.group(1)
-                deny_entry = tools_by_name.get("cargo-deny")
-                if deny_entry is None:
-                    findings.append(
-                        Finding("DEP_UNLISTED", "deps.txt", "missing `tool | cargo-deny` entry in deps.txt")
-                    )
-                elif deny_entry.pin != mk_deny_ver:
-                    findings.append(
-                        Finding(
-                            "DEP_PIN_MISMATCH",
-                            "Makefile",
-                            f"DENY_VERSION `{mk_deny_ver}` differs from deps.txt cargo-deny pin `{deny_entry.pin}`",
+            stripped = line.strip()
+            if not checked_deny:
+                m = MAKEFILE_DENY_VERSION_RE.match(stripped)
+                if m:
+                    checked_deny = True
+                    mk_deny_ver = m.group(1)
+                    deny_entry = tools_by_name.get("cargo-deny")
+                    if deny_entry is None:
+                        findings.append(
+                            Finding(
+                                "DEP_UNLISTED",
+                                "deps.txt",
+                                "missing `tool | cargo-deny` entry in deps.txt",
+                            )
                         )
-                    )
+                    elif deny_entry.pin != mk_deny_ver:
+                        findings.append(
+                            Finding(
+                                "DEP_PIN_MISMATCH",
+                                "Makefile",
+                                f"DENY_VERSION `{mk_deny_ver}` differs from deps.txt cargo-deny pin `{deny_entry.pin}`",
+                            )
+                        )
+            if not checked_helm:
+                mh = MAKEFILE_HELM_VERSION_RE.match(stripped)
+                if mh:
+                    checked_helm = True
+                    mk_helm_ver = mh.group(1)
+                    helm_entry = tools_by_name.get("helm")
+                    if helm_entry is None:
+                        findings.append(
+                            Finding(
+                                "DEP_UNLISTED",
+                                "deps.txt",
+                                "missing `tool | helm` entry in deps.txt",
+                            )
+                        )
+                    elif helm_entry.pin != mk_helm_ver:
+                        findings.append(
+                            Finding(
+                                "DEP_PIN_MISMATCH",
+                                "Makefile",
+                                f"HELM_VERSION `{mk_helm_ver}` differs from deps.txt helm pin `{helm_entry.pin}`",
+                            )
+                        )
+            if checked_deny and checked_helm:
                 break
 
     crates_dir = root / "controller" / "crates"
@@ -1090,6 +1249,111 @@ def _check_workflow_uses(
         )
 
 
+def _check_workflow_run_apt(
+    run_script: Any,
+    w_rel: str,
+    tools_by_name: dict[str, DepEntry],
+    findings: list[Finding],
+) -> None:
+    if not isinstance(run_script, str):
+        return
+    joined = re.sub(r"\\\r?\n", " ", run_script)
+    for raw_line in joined.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        try:
+            tokens = shlex.split(line, comments=True)
+        except ValueError:
+            tokens = line.split()
+        idx = 0
+        n = len(tokens)
+        while idx < n:
+            tok = tokens[idx]
+            if tok in {"apt", "apt-get"} and idx + 1 < n:
+                j = idx + 1
+                apt_value_flags = {
+                    "-o",
+                    "--option",
+                    "-t",
+                    "--target-release",
+                    "--default-release",
+                    "-c",
+                    "--config-file",
+                    "-a",
+                    "--host-architecture",
+                    "-C",
+                }
+                while j < n and tokens[j].startswith("-"):
+                    if tokens[j] in apt_value_flags:
+                        j += 2
+                    else:
+                        j += 1
+                if j < n and tokens[j] == "install":
+                    k = j + 1
+                    skip_next = False
+                    while k < n:
+                        arg = tokens[k]
+                        if skip_next:
+                            skip_next = False
+                            k += 1
+                            continue
+                        if arg in {";", "&&", "||", "|", "&", ")"} or arg.startswith("#"):
+                            break
+                        if arg in apt_value_flags:
+                            skip_next = True
+                            k += 1
+                            continue
+                        if arg.startswith("-"):
+                            k += 1
+                            continue
+                        if "=" not in arg or arg.startswith("=") or arg.endswith("="):
+                            findings.append(
+                                Finding(
+                                    "WORKFLOW_APT_UNPINNED",
+                                    w_rel,
+                                    f"apt package `{arg}` must pin an exact version (`pkg=version`)",
+                                )
+                            )
+                        else:
+                            pkg, deb_ver = arg.split("=", 1)
+                            if pkg in APT_BUILD_HOST_EXEMPT_PKGS:
+                                k += 1
+                                continue
+                            dep_name = APT_TOOL_DEP_MAP.get(pkg)
+                            if dep_name is None:
+                                findings.append(
+                                    Finding(
+                                        "DEP_UNLISTED",
+                                        w_rel,
+                                        f"workflow apt package `{pkg}` is not mapped to a deps.txt entry",
+                                    )
+                                )
+                            else:
+                                upstream_ver = deb_ver.split(":", 1)[-1].split("-", 1)[0]
+                                entry = tools_by_name.get(dep_name)
+                                if entry is None:
+                                    findings.append(
+                                        Finding(
+                                            "DEP_UNLISTED",
+                                            w_rel,
+                                            f"workflow apt package `{pkg}` is missing `tool | {dep_name}` in deps.txt",
+                                        )
+                                    )
+                                elif entry.pin != upstream_ver:
+                                    findings.append(
+                                        Finding(
+                                            "DEP_PIN_MISMATCH",
+                                            w_rel,
+                                            f"workflow apt package `{arg}` upstream version `{upstream_ver}` differs from deps.txt `{dep_name}` pin `{entry.pin}`",
+                                        )
+                                    )
+                        k += 1
+                    idx = k
+                    continue
+            idx += 1
+
+
 def check_workflows(root: Path, dep_entries: list[DepEntry]) -> list[Finding]:
     findings: list[Finding] = []
     wf_dir = root / ".github" / "workflows"
@@ -1097,6 +1361,7 @@ def check_workflows(root: Path, dep_entries: list[DepEntry]) -> list[Finding]:
         return findings
 
     actions_by_name = {e.name: e for e in dep_entries if e.kind == "action"}
+    tools_by_name = {e.name: e for e in dep_entries if e.kind == "tool"}
 
     for wf_path in sorted(wf_dir.iterdir()):
         if not wf_path.is_file() or wf_path.suffix not in {".yml", ".yaml"}:
@@ -1124,6 +1389,7 @@ def check_workflows(root: Path, dep_entries: list[DepEntry]) -> list[Finding]:
                 if not isinstance(step, dict):
                     continue
                 _check_workflow_uses(step.get("uses"), w_rel, actions_by_name, findings)
+                _check_workflow_run_apt(step.get("run"), w_rel, tools_by_name, findings)
 
     return findings
 
@@ -1161,6 +1427,38 @@ def check_json_schemas(root: Path) -> list[Finding]:
     return findings
 
 
+def _is_compact_timestamp_12(digits: str) -> bool:
+    """Returns True for 12-digit compact UTC timestamps YYYYMMDDHHMM (e.g. 202611240530)."""
+    yyyy = int(digits[0:4])
+    mm = int(digits[4:6])
+    dd = int(digits[6:8])
+    hh = int(digits[8:10])
+    minute = int(digits[10:12])
+    return 1900 <= yyyy <= 2099 and 1 <= mm <= 12 and 1 <= dd <= 31 and 0 <= hh <= 23 and 0 <= minute <= 59
+
+
+def _is_exact_gib_bytes(digits: str) -> bool:
+    """Returns True for exact whole-GiB binary byte constants (e.g. 206158430208 = 192 GiB)."""
+    val = int(digits)
+    return val > 0 and val % GIB_BYTES == 0
+
+
+def line_has_aws_account(line: str) -> bool:
+    """Matches ARN/ECR account numbers, bare 12-digit IDs, and dashed 4-4-4 IDs while avoiding hashes/timestamps/UUIDs."""
+    if AWS_ACCOUNT_RE.search(line):
+        return True
+    scrubbed = UUID_RE.sub("", line)
+    scrubbed = ASN1_UTCTIME_RE.sub("", scrubbed)
+    if DASHED_12_DIGIT_RE.search(scrubbed):
+        return True
+    for match in BARE_12_DIGIT_RE.finditer(scrubbed):
+        digits = match.group(0)
+        if _is_compact_timestamp_12(digits) or _is_exact_gib_bytes(digits):
+            continue
+        return True
+    return False
+
+
 def check_hygiene(root: Path) -> list[Finding]:
     findings: list[Finding] = []
     for path in iter_files(root):
@@ -1174,7 +1472,7 @@ def check_hygiene(root: Path) -> list[Finding]:
                 findings.append(
                     Finding("HYGIENE_HOME_PATH", loc, "home directory path is forbidden in tracked files")
                 )
-            if AWS_ACCOUNT_RE.search(line):
+            if line_has_aws_account(line):
                 findings.append(
                     Finding("HYGIENE_AWS_ACCOUNT", loc, "12-digit AWS account number is forbidden")
                 )

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://workspace.example.org/schemas/preflight-checks/v1.json",
   "title": "Workspace Layer Host Cluster Preflight Checks",
-  "description": "Strict Draft 2020-12 schema for read-only host cluster and namespace-sandbox prerequisite verification checks shared across namespace sandboxes, standing development hosts, throwaway probe hosts, and production installations.",
+  "description": "Strict Draft 2020-12 schema for read-only host cluster prerequisite verification checks shared across standing development hosts, throwaway probe hosts, and production installations.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -23,13 +23,12 @@
     },
     "targetHosts": {
       "type": "array",
-      "minItems": 4,
-      "maxItems": 4,
+      "minItems": 3,
+      "maxItems": 3,
       "uniqueItems": true,
       "items": {
         "type": "string",
         "enum": [
-          "namespace-sandbox",
           "standing-dev-host",
           "throwaway-probe-host",
           "production-host"
@@ -90,8 +89,7 @@
             "storage-cost",
             "core-services",
             "zentrale-services",
-            "ci-harness",
-            "namespace-sandbox"
+            "ci-harness"
           ]
         },
         "specRefs": {
@@ -106,7 +104,7 @@
         "requirements": {
           "type": "array",
           "uniqueItems": true,
-          "description": "Zero or more U*/W* requirement or unverified-fact IDs covered by this check; empty only for harness or namespace-sandbox prerequisites without a numbered U*/W* ID.",
+          "description": "Zero or more U*/W* requirement or unverified-fact IDs covered by this check; empty only for harness prerequisites without a numbered U*/W* ID.",
           "items": {
             "type": "string",
             "pattern": "^(U|W)[1-9][0-9]*$"
@@ -119,7 +117,6 @@
           "items": {
             "type": "string",
             "enum": [
-              "namespace-sandbox",
               "standing-dev-host",
               "throwaway-probe-host",
               "production-host"
@@ -172,8 +169,6 @@
             "k8s-api-resource",
             "k8s-object",
             "k8s-node-configz",
-            "k8s-auth-can-i",
-            "cli-version",
             "http-get",
             "cloud-api-read"
           ]
@@ -198,10 +193,7 @@
         "command": {
           "type": "string",
           "minLength": 5,
-          "maxLength": 600,
-          "not": {
-            "pattern": "(^|[;&|\\s])((kubectl|helm|vcluster|tofu|terraform|terragrunt|git)\\s+([^;&|]*\\s)?(apply|create|delete|patch|replace|edit|scale|annotate|label|exec|run|attach|cp|cordon|uncordon|drain|taint|rollout|set|autoscale|expose|debug|install|upgrade|uninstall|rollback|destroy|import|untaint|push|commit|reset|checkout|merge|rebase|reconcile|pause|resume|connect|disconnect|login|logout|platform)\\b|kubectl\\s+([^;&|]*\\s)?(--as|--as-group|--as-uid|--username|--password|--token)(\\s|=|$)|curl\\s+([^;&|]*\\s)?((-[A-Za-z]*X|--request)[\\s=]*(POST|PUT|PATCH|DELETE)\\b|-[A-Za-z]+X\\S*|-[A-Za-z]*[dFTkK]\\S*|(--data(?:-[a-z-]+)?|--json|--form(?:-[a-z-]+)?|--upload-file|--config|--insecure|--next)(\\s|=|$))|aws\\s+([^;&|]*\\s)?((create|delete|put|update|modify|attach|detach|terminate|run|start|stop|schedule|tag|untag|revoke|authorize)-[a-z0-9-]+|get-secret-value|get-parameter|get-parameters|get-parameters-by-path|get-token|get-login-password|get-session-token|get-federation-token|get-authorization-token)\\b)|[<>]|\\|\\s*(sh|bash|zsh)\\b"
-          }
+          "maxLength": 600
         },
         "parameters": {
           "type": "array",
@@ -245,8 +237,7 @@
               "kernel-integration",
               "cost-attribution",
               "outage-resilience",
-              "ci-harness",
-              "namespace-sandbox"
+              "ci-harness"
             ]
           }
         },

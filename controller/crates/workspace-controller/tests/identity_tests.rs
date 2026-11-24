@@ -1,3 +1,5 @@
+//! Feature: WS6
+//!
 //! Integration tests for WS6 identity service adapter and virtual SA JWKS reconciliation.
 //!
 //! Exercises a real loopback mock Keycloak >= 26.6 Admin REST API + RFC 7523 token endpoint with

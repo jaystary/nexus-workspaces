@@ -1,12 +1,10 @@
 # Feature: WS0c
-"""Read-only preflight validation and namespace-sandbox probe CLI for host prerequisites."""
+"""Read-only host cluster preflight validator and ring-pin version helper."""
 
 from __future__ import annotations
 
 import argparse
 from dataclasses import asdict, dataclass
-from datetime import date, datetime, timezone
-from decimal import Decimal, InvalidOperation
 import json
 from pathlib import Path
 import re
@@ -14,6 +12,7 @@ import shlex
 import subprocess
 import sys
 from typing import Any, Callable, Sequence
+from urllib.parse import unquote
 
 import yaml
 from jsonschema import Draft202012Validator, SchemaError
@@ -22,11 +21,11 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SCHEMA_PATH = REPO_ROOT / "harness" / "preflight-checks.schema.json"
 DEFAULT_CHECKS_PATH = REPO_ROOT / "harness" / "preflight-checks.yaml"
 DEFAULT_DOC_PATH = REPO_ROOT / "docs" / "host-prerequisites.md"
+DEFAULT_RING_PINS_PATH = REPO_ROOT / "charts" / "pins" / "vcluster-ring-defaults.yaml"
+DEFAULT_DEPS_PATH = REPO_ROOT / "deps.txt"
 
 DRAFT_2020_12_URI = "https://json-schema.org/draft/2020-12/schema"
-SANDBOX_PROFILE = "namespace-sandbox"
 ALL_PROFILES: tuple[str, ...] = (
-    SANDBOX_PROFILE,
     "standing-dev-host",
     "throwaway-probe-host",
     "production-host",
@@ -54,27 +53,23 @@ REQUIRED_HOST_IDS = frozenset(
 
 ALLOWED_VERBS = frozenset({"get", "list", "head", "query"})
 ALLOWED_KUBECTL_SUBCOMMANDS = frozenset(
-    {"get", "describe", "version", "api-resources", "api-versions", "auth"}
+    {"get", "describe", "version", "api-resources", "api-versions"}
 )
-ALLOWED_KUBECTL_AUTH_SUBCOMMANDS = frozenset({"can-i"})
-ALLOWED_HELM_SUBCOMMANDS = frozenset({"version"})
-ALLOWED_VCLUSTER_ARGS = frozenset({"--version", "version"})
-
-KUBECTL_VALUE_FLAGS = frozenset(
+FORBIDDEN_KUBECTL_RESOURCES = frozenset({"secret", "secrets"})
+ALLOWED_KUBECTL_BOOL_FLAGS = frozenset(
+    {
+        "-A",
+        "--all-namespaces",
+        "--no-headers",
+        "--show-labels",
+        "--ignore-not-found",
+    }
+)
+ALLOWED_KUBECTL_VALUE_FLAGS = frozenset(
     {
         "-n",
         "--namespace",
         "--context",
-        "--kubeconfig",
-        "--cluster",
-        "--user",
-        "--server",
-        "-s",
-        "--certificate-authority",
-        "--client-certificate",
-        "--client-key",
-        "--cache-dir",
-        "--tls-server-name",
         "--request-timeout",
         "-o",
         "--output",
@@ -83,32 +78,16 @@ KUBECTL_VALUE_FLAGS = frozenset(
         "--field-selector",
     }
 )
-FORBIDDEN_KUBECTL_FLAGS = frozenset(
-    {
-        "--as",
-        "--as-group",
-        "--as-uid",
-        "--username",
-        "--password",
-        "--token",
-    }
-)
 
-ALLOWED_AWS_ACTION_PREFIXES = ("describe-", "list-", "get-")
-FORBIDDEN_AWS_SECRET_ACTIONS = frozenset(
+# Exact (service, action) allowlist matching read-only cloud probes in preflight-checks.yaml.
+ALLOWED_AWS_COMMANDS: frozenset[tuple[str, str]] = frozenset(
     {
-        "get-secret-value",
-        "get-parameter",
-        "get-parameters",
-        "get-parameters-by-path",
-        "get-token",
-        "get-login-password",
-        "get-session-token",
-        "get-federation-token",
-        "get-authorization-token",
+        ("eks", "describe-cluster"),
+        ("ec2", "describe-instances"),
+        ("bcm-data-exports", "get-export"),
     }
 )
-AWS_GLOBAL_VALUE_FLAGS = frozenset(
+ALLOWED_AWS_GLOBAL_VALUE_FLAGS = frozenset(
     {
         "--region",
         "--profile",
@@ -119,6 +98,7 @@ AWS_GLOBAL_VALUE_FLAGS = frozenset(
         "--cli-connect-timeout",
     }
 )
+ALLOWED_AWS_GLOBAL_BOOL_FLAGS = frozenset({"--no-paginate", "--no-cli-pager"})
 
 # Strict read-only allowlist for curl flags (no data, upload, config-file, or insecure flags).
 ALLOWED_CURL_SHORT_BOOL_CHARS = frozenset({"f", "s", "S", "I", "L"})
@@ -133,82 +113,11 @@ ALLOWED_CURL_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 SHELL_CONTROL_TOKENS = frozenset({";", "|", "||", "&&", "&", ">", ">>", "<", "<<", "$(", "`"})
 PLACEHOLDER_RE = re.compile(r"\{\{([a-zA-Z][a-zA-Z0-9._-]*)\}\}")
 SEMVER_RE = re.compile(r"v?([0-9]+)\.([0-9]+)\.([0-9]+)")
-DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?$")
-QUANTITY_RE = re.compile(
-    r"^([0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE]([+-]?[0-9]+))?(Ki|Mi|Gi|Ti|Pi|Ei|m|k|M|G|T|P|E)?$"
-)
-
-BINARY_SUFFIX_MULTIPLIERS: dict[str, int] = {
-    "Ki": 1024,
-    "Mi": 1024**2,
-    "Gi": 1024**3,
-    "Ti": 1024**4,
-    "Pi": 1024**5,
-    "Ei": 1024**6,
-}
-DECIMAL_SUFFIX_MULTIPLIERS: dict[str, Decimal] = {
-    "m": Decimal("0.001"),
-    "k": Decimal("1e3"),
-    "M": Decimal("1e6"),
-    "G": Decimal("1e9"),
-    "T": Decimal("1e12"),
-    "P": Decimal("1e15"),
-    "E": Decimal("1e18"),
-}
-
-# Starting host Kubernetes minor window (Vorschlag; matches SPEC.md §14.2 k8s-openapi 1.33-1.37).
-# shortcut: static 1.33-1.37 bounds until U18 measures the full host/vCluster matrix.
-MIN_K8S_VERSION = (1, 33)
-MAX_K8S_VERSION = (1, 37)
-
-# Verified baseline CLI pins (SPEC.md §14: vCluster 0.37.7 prior to 2026-11-24, 0.38.0 from 2026-11-24).
-# shortcut: static eligible vCluster pin set until WS1a/installation rings advance past 0.38.0.
-MIN_HELM_VERSION = (3, 22, 1)
-VCLUSTER_PIN_PRE_CUTOFF = (0, 37, 7)
-VCLUSTER_PIN_POST_CUTOFF = (0, 38, 0)
-VCLUSTER_0_38_ELIGIBLE_DATE = date(2026, 11, 24)
-
-# Documented namespace-sandbox baseline ResourceQuota minimums (Vorschlag; docs/host-prerequisites.md §3.3).
-SANDBOX_QUOTA_BASELINE: dict[str, tuple[str, int]] = {
-    "requests.cpu": ("cpu", 8000),
-    "limits.cpu": ("cpu", 16000),
-    "requests.memory": ("bytes", 8 * 1024**3),
-    "limits.memory": ("bytes", 12 * 1024**3),
-    "pods": ("count", 100),
-    "persistentvolumeclaims": ("count", 20),
-    "requests.storage": ("bytes", 200 * 1024**3),
-}
-
-REQUIRED_SANDBOX_NAMESPACE_PERMS: tuple[tuple[str, str], ...] = (
-    ("create", "pods"),
-    ("create", "statefulsets.apps"),
-    ("create", "services"),
-    ("create", "persistentvolumeclaims"),
-    ("create", "secrets"),
-    ("create", "configmaps"),
-    ("create", "roles.rbac.authorization.k8s.io"),
-    ("create", "rolebindings.rbac.authorization.k8s.io"),
-    ("get", "resourcequotas"),
-)
-
-FORBIDDEN_SANDBOX_CLUSTER_PERMS: tuple[tuple[str, str], ...] = (
-    ("*", "*"),
-    ("create", "namespaces"),
-    ("create", "clusterroles.rbac.authorization.k8s.io"),
-    ("create", "clusterrolebindings.rbac.authorization.k8s.io"),
-    ("get", "nodes"),
-    ("get", "secrets"),
-    ("create", "pods"),
-    ("impersonate", "users"),
-    ("escalate", "clusterroles.rbac.authorization.k8s.io"),
-    ("bind", "clusterroles.rbac.authorization.k8s.io"),
-    ("create", "customresourcedefinitions.apiextensions.k8s.io"),
-    ("create", "validatingadmissionpolicies.admissionregistration.k8s.io"),
-)
+MINOR_VERSION_RE = re.compile(r"^v?([0-9]+)\.([0-9]+)$")
 
 
 class ReadOnlyViolationError(ValueError):
-    """Raised when a runtime command violates the strictly read-only execution guard."""
+    """Raised when a command violates the single read-only command allowlist."""
 
 
 @dataclass(frozen=True)
@@ -221,11 +130,23 @@ class CommandResult:
 @dataclass(frozen=True)
 class CheckOutcome:
     id: str
-    status: str  # PASS | FAIL | SKIPPED
+    status: str  # PASS | FAIL
     detail: str
 
 
 CommandRunner = Callable[[Sequence[str]], CommandResult]
+
+
+def _as_dict(value: Any) -> dict[str, Any]:
+    """Guards nested JSON/YAML .get chains against null or non-mapping values."""
+    return value if isinstance(value, dict) else {}
+
+
+def parse_semver(raw: str) -> tuple[int, int, int] | None:
+    match = SEMVER_RE.search(raw)
+    if not match:
+        return None
+    return int(match.group(1)), int(match.group(2)), int(match.group(3))
 
 
 def load_schema(path: Path = DEFAULT_SCHEMA_PATH) -> dict[str, Any]:
@@ -242,6 +163,80 @@ def load_checks(path: Path = DEFAULT_CHECKS_PATH) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise ValueError(f"{path} must load as a YAML mapping")
     return data
+
+
+def load_ring_pins(path: Path = DEFAULT_RING_PINS_PATH) -> dict[str, Any]:
+    with path.open("r", encoding="utf-8") as handle:
+        data = yaml.safe_load(handle)
+    if not isinstance(data, dict):
+        raise ValueError(f"{path} must load as a YAML mapping")
+    return data
+
+
+def _load_deps_pins(path: Path = DEFAULT_DEPS_PATH) -> dict[tuple[str, str], str]:
+    pins: dict[tuple[str, str], str] = {}
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = [p.strip() for p in line.split("|")]
+        if len(parts) >= 3:
+            pins[(parts[0], parts[1])] = parts[2]
+    return pins
+
+
+def load_k8s_version_window(
+    pins_path: Path = DEFAULT_RING_PINS_PATH,
+) -> tuple[tuple[int, int], ...]:
+    """Derives supported host Kubernetes major.minor versions from ring pins hostToVirtual."""
+    pins = load_ring_pins(pins_path)
+    matrix = _as_dict(pins.get("kubernetesCompatibilityMatrix"))
+    host_map = _as_dict(matrix.get("hostToVirtual"))
+    versions: set[tuple[int, int]] = set()
+    for key in host_map:
+        match = MINOR_VERSION_RE.fullmatch(str(key).strip())
+        if not match:
+            raise ValueError(
+                f"invalid host minor version {key!r} in {pins_path} kubernetesCompatibilityMatrix.hostToVirtual"
+            )
+        versions.add((int(match.group(1)), int(match.group(2))))
+    if not versions:
+        raise ValueError(
+            f"{pins_path} missing kubernetesCompatibilityMatrix.hostToVirtual host versions"
+        )
+    return tuple(sorted(versions))
+
+
+def load_pinned_vcluster_version(
+    pins_path: Path = DEFAULT_RING_PINS_PATH,
+    deps_path: Path = DEFAULT_DEPS_PATH,
+) -> tuple[int, int, int]:
+    """Reads the pinned vCluster OSS release from ring pins and verifies parity with deps.txt."""
+    pins = load_ring_pins(pins_path)
+    raw_chart_ver = str(_as_dict(pins.get("vclusterChart")).get("version", "")).strip()
+    chart_ver = parse_semver(raw_chart_ver)
+    if chart_ver is None:
+        raise ValueError(f"invalid vclusterChart.version {raw_chart_ver!r} in {pins_path}")
+    deps = _load_deps_pins(deps_path)
+    raw_deps_ver = deps.get(("chart", "vcluster"), "")
+    deps_ver = parse_semver(raw_deps_ver)
+    if deps_ver is None:
+        raise ValueError(f"missing or invalid `chart | vcluster` entry in {deps_path}")
+    if chart_ver != deps_ver:
+        raise ValueError(
+            f"vCluster pin mismatch: {pins_path} has {raw_chart_ver!r} but {deps_path} has {raw_deps_ver!r}"
+        )
+    return chart_ver
+
+
+def load_pinned_helm_version(deps_path: Path = DEFAULT_DEPS_PATH) -> tuple[int, int, int]:
+    """Reads the pinned Helm CLI release from deps.txt."""
+    deps = _load_deps_pins(deps_path)
+    raw_helm_ver = deps.get(("tool", "helm"), "")
+    helm_ver = parse_semver(raw_helm_ver)
+    if helm_ver is None:
+        raise ValueError(f"missing or invalid `tool | helm` entry in {deps_path}")
+    return helm_ver
 
 
 def collect_object_schemas_without_strict_additional_properties(
@@ -263,28 +258,149 @@ def collect_object_schemas_without_strict_additional_properties(
     return violations
 
 
-def _inspect_kubectl_args(args: Sequence[str], limit: int = 2) -> tuple[list[str], list[str]]:
+def _validate_kubectl_raw_path(raw_path: str) -> list[str]:
+    """Allowlists only exact read-only discovery and kubelet configz --raw paths (never secrets or service proxies)."""
+    decoded = raw_path
+    for _ in range(4):
+        next_decoded = unquote(decoded)
+        if next_decoded == decoded:
+            break
+        decoded = next_decoded
+    path_only = decoded.split("?", 1)[0].split("#", 1)[0]
+    if not path_only.startswith("/"):
+        return [f"kubectl --raw path {raw_path!r} must start with '/'"]
+    segments = [seg.lower() for seg in path_only.split("/") if seg]
+    errors: list[str] = []
+    if ".." in segments:
+        errors.append(f"kubectl --raw path {raw_path!r} must not contain path traversal")
+    for seg in segments:
+        if seg in FORBIDDEN_KUBECTL_RESOURCES:
+            errors.append(
+                f"kubectl --raw path {raw_path!r} accesses forbidden secret resource {seg!r}"
+            )
+            return errors
+    if errors:
+        return errors
+    # Exact allowlisted raw paths: /version, /apis/<group>/<version>, /api/v1/nodes/<node>/proxy/configz.
+    if segments == ["version"]:
+        return []
+    if len(segments) == 3 and segments[0] == "apis":
+        return []
+    if (
+        len(segments) == 6
+        and segments[0] == "api"
+        and segments[1] == "v1"
+        and segments[2] == "nodes"
+        and segments[4] == "proxy"
+        and segments[5] == "configz"
+    ):
+        return []
+    return [
+        f"kubectl --raw path {raw_path!r} is not in read-only allowlist "
+        "(allowed: /version, /apis/<group>/<version>, /api/v1/nodes/<node>/proxy/configz)"
+    ]
+
+
+def _validate_kubectl_resource_arg(arg: str) -> list[str]:
+    errors: list[str] = []
+    for part in arg.split(","):
+        cleaned = part.strip()
+        if not cleaned:
+            continue
+        res_head = cleaned.split("/", 1)[0]
+        base_resource = res_head.split(".", 1)[0].lower()
+        if base_resource in FORBIDDEN_KUBECTL_RESOURCES:
+            errors.append(
+                f"kubectl resource argument {arg!r} references forbidden secret resource {base_resource!r}"
+            )
+    return errors
+
+
+def _validate_kubectl_args(args: Sequence[str]) -> list[str]:
+    """Strict allowlist for kubectl subcommands, flags, --raw paths, and resource arguments."""
+    errors: list[str] = []
     positionals: list[str] = []
-    flag_errors: list[str] = []
-    skip_next = False
-    for tok in args:
-        if skip_next:
-            skip_next = False
-            continue
-        flag_name = tok.split("=", 1)[0]
-        if flag_name in FORBIDDEN_KUBECTL_FLAGS:
-            flag_errors.append(f"forbidden kubectl impersonation or auth flag {flag_name!r}")
-            if "=" not in tok:
-                skip_next = True
-            continue
-        if tok in KUBECTL_VALUE_FLAGS:
-            skip_next = True
-            continue
-        if tok.startswith("-"):
-            continue
-        if len(positionals) < limit:
+    saw_raw = False
+    idx = 0
+    after_double_dash = False
+    n = len(args)
+
+    while idx < n:
+        tok = args[idx]
+        if after_double_dash:
             positionals.append(tok)
-    return positionals, flag_errors
+            idx += 1
+            continue
+        if tok == "--":
+            after_double_dash = True
+            idx += 1
+            continue
+        if not tok.startswith("-") or tok == "-":
+            positionals.append(tok)
+            idx += 1
+            continue
+
+        if tok == "--raw":
+            saw_raw = True
+            if idx + 1 >= n:
+                errors.append("kubectl --raw flag is missing a path")
+                idx += 1
+            else:
+                errors.extend(_validate_kubectl_raw_path(args[idx + 1]))
+                idx += 2
+            continue
+        if tok.startswith("--raw="):
+            saw_raw = True
+            raw_val = tok.split("=", 1)[1]
+            if not raw_val:
+                errors.append("kubectl --raw flag is missing a path")
+            else:
+                errors.extend(_validate_kubectl_raw_path(raw_val))
+            idx += 1
+            continue
+
+        flag_name = tok.split("=", 1)[0]
+        if flag_name in ALLOWED_KUBECTL_BOOL_FLAGS:
+            if "=" in tok:
+                errors.append(f"boolean kubectl flag {flag_name!r} does not take a value")
+            idx += 1
+            continue
+
+        if flag_name in ALLOWED_KUBECTL_VALUE_FLAGS:
+            if "=" in tok:
+                idx += 1
+            elif idx + 1 >= n:
+                errors.append(f"kubectl flag {flag_name!r} missing value")
+                idx += 1
+            else:
+                idx += 2
+            continue
+
+        errors.append(f"kubectl flag {tok!r} is not in read-only allowlist")
+        idx += 1
+
+    subcmd = positionals[0] if positionals else None
+    if subcmd not in ALLOWED_KUBECTL_SUBCOMMANDS:
+        errors.append(f"kubectl subcommand {subcmd!r} is not in read-only allowlist")
+        return errors
+
+    extra_positionals = positionals[1:]
+    if subcmd in {"get", "describe"}:
+        if subcmd == "describe" and saw_raw:
+            errors.append("kubectl describe does not support --raw")
+        if not extra_positionals and not saw_raw:
+            errors.append(f"kubectl {subcmd} missing target resource")
+        for res_arg in extra_positionals:
+            errors.extend(_validate_kubectl_resource_arg(res_arg))
+    else:
+        if saw_raw:
+            errors.append(f"kubectl {subcmd} does not allow --raw")
+        if extra_positionals:
+            errors.append(
+                f"kubectl {subcmd} does not allow positional arguments: {extra_positionals!r}"
+            )
+
+    return errors
 
 
 def _validate_curl_args(args: Sequence[str]) -> list[str]:
@@ -306,12 +422,11 @@ def _validate_curl_args(args: Sequence[str]) -> list[str]:
         if flag_name in ALLOWED_CURL_VALUE_FLAGS:
             if "=" in tok:
                 idx += 1
+            elif idx + 1 >= len(args):
+                errors.append(f"curl flag {flag_name!r} missing value")
+                idx += 1
             else:
-                if idx + 1 >= len(args):
-                    errors.append(f"curl flag {flag_name!r} missing value")
-                    idx += 1
-                else:
-                    idx += 2
+                idx += 2
             continue
 
         if tok in {"-X", "--request"}:
@@ -347,6 +462,74 @@ def _validate_curl_args(args: Sequence[str]) -> list[str]:
     return errors
 
 
+def _validate_aws_args(args: Sequence[str]) -> list[str]:
+    errors: list[str] = []
+    positional: list[str] = []
+    idx = 0
+    n = len(args)
+    while idx < n and len(positional) < 2:
+        tok = args[idx]
+        if not tok.startswith("-"):
+            positional.append(tok)
+            idx += 1
+            continue
+        flag_name = tok.split("=", 1)[0]
+        if flag_name in ALLOWED_AWS_GLOBAL_BOOL_FLAGS:
+            if "=" in tok:
+                errors.append(f"boolean aws flag {flag_name!r} does not take a value")
+            idx += 1
+            continue
+        if flag_name in ALLOWED_AWS_GLOBAL_VALUE_FLAGS:
+            if "=" in tok:
+                idx += 1
+            elif idx + 1 >= n:
+                errors.append(f"aws flag {flag_name!r} missing value")
+                idx += 1
+            else:
+                idx += 2
+            continue
+        errors.append(f"aws global flag {tok!r} is not in read-only allowlist")
+        idx += 1
+
+    if len(positional) < 2:
+        errors.append("aws command missing service/action")
+        return errors
+
+    service, action = positional[0], positional[1]
+    if (service, action) not in ALLOWED_AWS_COMMANDS:
+        errors.append(
+            f"aws command `{service} {action}` is not in read-only allowlist"
+        )
+    return errors
+
+
+def validate_readonly_tokens(tokens: Sequence[str]) -> list[str]:
+    """Single authoritative read-only allowlist used for both catalog validation and execution."""
+    if not tokens:
+        return ["empty probe command"]
+
+    errors: list[str] = []
+    for tok in tokens:
+        if tok in SHELL_CONTROL_TOKENS:
+            errors.append(f"forbidden shell control token {tok!r}")
+
+    binary = tokens[0]
+    args = tokens[1:]
+
+    if binary == "kubectl":
+        errors.extend(_validate_kubectl_args(args))
+    elif binary == "aws":
+        errors.extend(_validate_aws_args(args))
+    elif binary == "curl":
+        errors.extend(_validate_curl_args(args))
+    else:
+        errors.append(
+            f"unsupported probe binary {binary!r}; expected kubectl, aws, or curl"
+        )
+
+    return errors
+
+
 def validate_readonly_command(command: str) -> list[str]:
     errors: list[str] = []
     for bad in ("|", ";", "&&", ">", "<", "`", "$("):
@@ -358,66 +541,7 @@ def validate_readonly_command(command: str) -> list[str]:
     except ValueError as exc:
         return [f"unparseable command {command!r}: {exc}"]
 
-    if not tokens:
-        return ["empty probe command"]
-
-    for tok in tokens:
-        if tok in SHELL_CONTROL_TOKENS:
-            errors.append(f"forbidden shell control token {tok!r}")
-
-    binary = tokens[0]
-    args = tokens[1:]
-
-    if binary == "kubectl":
-        positionals, flag_errors = _inspect_kubectl_args(args, limit=2)
-        errors.extend(flag_errors)
-        subcmd = positionals[0] if positionals else None
-        if subcmd not in ALLOWED_KUBECTL_SUBCOMMANDS:
-            errors.append(f"kubectl subcommand {subcmd!r} is not in read-only allowlist")
-        elif subcmd == "auth":
-            auth_sub = positionals[1] if len(positionals) > 1 else None
-            if auth_sub not in ALLOWED_KUBECTL_AUTH_SUBCOMMANDS:
-                errors.append(
-                    f"kubectl auth subcommand {auth_sub!r} is not read-only (expected 'can-i')"
-                )
-    elif binary == "helm":
-        if not args or args[0] not in ALLOWED_HELM_SUBCOMMANDS or any(
-            not tok.startswith("-") for tok in args[1:]
-        ):
-            errors.append(f"helm arguments {args!r} are not in read-only allowlist")
-    elif binary == "vcluster":
-        if len(args) != 1 or args[0] not in ALLOWED_VCLUSTER_ARGS:
-            errors.append(f"vcluster arguments {args!r} are not in read-only allowlist")
-    elif binary == "aws":
-        positional: list[str] = []
-        skip_next = False
-        for tok in args:
-            if skip_next:
-                skip_next = False
-                continue
-            if tok in AWS_GLOBAL_VALUE_FLAGS:
-                skip_next = True
-                continue
-            if tok.startswith("-"):
-                continue
-            positional.append(tok)
-            if len(positional) == 2:
-                break
-        if len(positional) < 2:
-            errors.append(f"aws command missing service/action: {command}")
-        else:
-            action = positional[1]
-            if action in FORBIDDEN_AWS_SECRET_ACTIONS:
-                errors.append(f"aws action {action!r} is forbidden (returns credentials or secrets)")
-            elif not action.startswith(ALLOWED_AWS_ACTION_PREFIXES):
-                errors.append(f"aws action {action!r} is not read-only")
-    elif binary == "curl":
-        errors.extend(_validate_curl_args(args))
-    else:
-        errors.append(
-            f"unsupported probe binary {binary!r}; expected kubectl, helm, vcluster, aws, or curl"
-        )
-
+    errors.extend(validate_readonly_tokens(tokens))
     return errors
 
 
@@ -571,7 +695,9 @@ def validate_doc_parity(doc_text: str, data: dict[str, Any]) -> list[str]:
 
     missing_doc_reqs = sorted(REQUIRED_HOST_IDS - set(req_to_checks.keys()))
     if missing_doc_reqs:
-        errors.append(f"required U*/W* IDs missing from doc traceability table: {missing_doc_reqs}")
+        errors.append(
+            f"required U*/W* IDs missing from doc traceability table: {missing_doc_reqs}"
+        )
 
     for req_id in sorted(REQUIRED_HOST_IDS):
         yaml_mapped = {cid for cid, c in yaml_checks.items() if req_id in c["requirements"]}
@@ -584,98 +710,10 @@ def validate_doc_parity(doc_text: str, data: dict[str, Any]) -> list[str]:
     return errors
 
 
-def _parse_k8s_quantity_decimal(raw: str) -> Decimal:
-    text = raw.strip()
-    match = QUANTITY_RE.fullmatch(text)
-    if not match:
-        raise ValueError(f"invalid Kubernetes quantity: {raw!r}")
-    mantissa, exponent, suffix = match.groups()
-    try:
-        value = Decimal(mantissa)
-        if exponent is not None:
-            value *= Decimal(10) ** int(exponent)
-    except (InvalidOperation, ValueError) as exc:
-        raise ValueError(f"invalid Kubernetes quantity: {raw!r}") from exc
-    if suffix is None:
-        return value
-    if suffix in BINARY_SUFFIX_MULTIPLIERS:
-        return value * Decimal(BINARY_SUFFIX_MULTIPLIERS[suffix])
-    return value * DECIMAL_SUFFIX_MULTIPLIERS[suffix]
-
-
-def parse_k8s_cpu_millicores(raw: str) -> int:
-    val = _parse_k8s_quantity_decimal(raw)
-    if val < 0:
-        raise ValueError(f"negative CPU quantity: {raw!r}")
-    return int((val * Decimal(1000)).to_integral_value())
-
-
-def parse_k8s_bytes(raw: str) -> int:
-    val = _parse_k8s_quantity_decimal(raw)
-    if val < 0:
-        raise ValueError(f"negative byte quantity: {raw!r}")
-    return int(val.to_integral_value())
-
-
-def parse_k8s_count(raw: str) -> int:
-    val = _parse_k8s_quantity_decimal(raw)
-    if val < 0:
-        raise ValueError(f"negative count quantity: {raw!r}")
-    return int(val.to_integral_value())
-
-
-def parse_semver(raw: str) -> tuple[int, int, int] | None:
-    match = SEMVER_RE.search(raw)
-    if not match:
-        return None
-    return int(match.group(1)), int(match.group(2)), int(match.group(3))
-
-
-def is_valid_dns_label(value: str) -> bool:
-    return bool(DNS_LABEL_RE.fullmatch(value))
-
-
-def eligible_vcluster_versions(today: date) -> tuple[tuple[int, int, int], ...]:
-    if today >= VCLUSTER_0_38_ELIGIBLE_DATE:
-        return (VCLUSTER_PIN_PRE_CUTOFF, VCLUSTER_PIN_POST_CUTOFF)
-    return (VCLUSTER_PIN_PRE_CUTOFF,)
-
-
-def assert_readonly_argv(argv: Sequence[str]) -> None:
-    """Defense-in-depth runtime guard ensuring preflight.py never executes a mutating command."""
-    if not argv:
-        raise ReadOnlyViolationError("empty command argv")
-    binary = argv[0]
-    args = argv[1:]
-    if binary == "kubectl":
-        positionals, flag_errors = _inspect_kubectl_args(args, limit=2)
-        if flag_errors:
-            raise ReadOnlyViolationError("; ".join(flag_errors))
-        if not positionals:
-            raise ReadOnlyViolationError("kubectl command missing subcommand")
-        sub = positionals[0]
-        if sub in {"get", "version"}:
-            return
-        if sub == "config" and len(positionals) > 1 and positionals[1] == "view":
-            return
-        if sub == "auth" and len(positionals) > 1 and positionals[1] == "can-i":
-            return
-        raise ReadOnlyViolationError(f"blocked non-read-only kubectl argv: {list(argv)!r}")
-    if binary == "helm":
-        if args and args[0] in ALLOWED_HELM_SUBCOMMANDS and all(
-            tok.startswith("-") for tok in args[1:]
-        ):
-            return
-        raise ReadOnlyViolationError(f"blocked non-read-only helm argv: {list(argv)!r}")
-    if binary == "vcluster":
-        if len(args) == 1 and args[0] in ALLOWED_VCLUSTER_ARGS:
-            return
-        raise ReadOnlyViolationError(f"blocked non-read-only vcluster argv: {list(argv)!r}")
-    raise ReadOnlyViolationError(f"blocked unsupported runtime binary: {binary!r}")
-
-
 def default_command_runner(argv: Sequence[str]) -> CommandResult:
-    assert_readonly_argv(argv)
+    violations = validate_readonly_tokens(argv)
+    if violations:
+        raise ReadOnlyViolationError("; ".join(violations))
     try:
         proc = subprocess.run(
             list(argv),
@@ -691,54 +729,50 @@ def default_command_runner(argv: Sequence[str]) -> CommandResult:
         return CommandResult(124, "", f"command timed out: {' '.join(argv)}")
 
 
-def _resolve_sandbox_namespace(
-    runner: CommandRunner, explicit_namespace: str | None
-) -> tuple[str | None, str | None]:
-    if explicit_namespace is not None:
-        ns = explicit_namespace.strip()
-        if not is_valid_dns_label(ns):
-            return None, f"invalid Kubernetes namespace DNS label: {explicit_namespace!r}"
-        return ns, None
+def check_k8s_version_window(
+    runner: CommandRunner,
+    pins_path: Path = DEFAULT_RING_PINS_PATH,
+) -> CheckOutcome:
+    """Checks host Kubernetes major.minor against the ring-pins hostToVirtual matrix."""
+    try:
+        supported = load_k8s_version_window(pins_path)
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        return CheckOutcome("k8s-version-window", "FAIL", f"failed to load ring pins: {exc}")
 
-    res = runner(
-        [
-            "kubectl",
-            "config",
-            "view",
-            "--minify",
-            "-o",
-            "jsonpath={.contexts[0].context.namespace}",
-        ]
-    )
-    if res.returncode != 0:
-        err = res.stderr.strip() or res.stdout.strip() or f"exit code {res.returncode}"
-        return None, f"failed to read active kubectl context namespace: {err}"
-    ns = res.stdout.strip()
-    if not ns:
-        return (
-            None,
-            "active kubectl context has no default namespace; pass --namespace <sandbox-ns>",
-        )
-    if not is_valid_dns_label(ns):
-        return None, f"active kubectl context namespace is not a valid DNS label: {ns!r}"
-    return ns, None
-
-
-def _check_k8s_version_window(runner: CommandRunner) -> CheckOutcome:
     res = runner(["kubectl", "get", "--raw", "/version"])
     if res.returncode != 0:
         err = res.stderr.strip() or res.stdout.strip() or f"exit code {res.returncode}"
-        return CheckOutcome("k8s-version-window", "FAIL", f"kubectl get --raw /version failed: {err}")
+        return CheckOutcome(
+            "k8s-version-window", "FAIL", f"kubectl get --raw /version failed: {err}"
+        )
     try:
-        server = json.loads(res.stdout)
+        parsed = json.loads(res.stdout)
     except json.JSONDecodeError as exc:
         return CheckOutcome("k8s-version-window", "FAIL", f"invalid /version JSON: {exc}")
 
-    if not isinstance(server, dict):
-        return CheckOutcome("k8s-version-window", "FAIL", "/version response must be a JSON object")
-    git_version = str(server.get("gitVersion", ""))
-    major_match = re.match(r"^[0-9]+", str(server.get("major", "")))
-    minor_match = re.match(r"^[0-9]+", str(server.get("minor", "")))
+    server = _as_dict(parsed)
+    if not server:
+        return CheckOutcome(
+            "k8s-version-window", "FAIL", "/version response must be a non-empty JSON object"
+        )
+
+    raw_git = server.get("gitVersion")
+    git_version = raw_git if isinstance(raw_git, str) else ""
+    raw_major = server.get("major")
+    raw_minor = server.get("minor")
+    if (
+        isinstance(raw_major, bool)
+        or isinstance(raw_minor, bool)
+        or not isinstance(raw_major, (str, int))
+        or not isinstance(raw_minor, (str, int))
+    ):
+        return CheckOutcome(
+            "k8s-version-window",
+            "FAIL",
+            f"unparseable server version major/minor types: {server!r}",
+        )
+    major_match = re.match(r"^[0-9]+", str(raw_major))
+    minor_match = re.match(r"^[0-9]+", str(raw_minor))
     if not major_match or not minor_match:
         return CheckOutcome(
             "k8s-version-window",
@@ -746,420 +780,40 @@ def _check_k8s_version_window(runner: CommandRunner) -> CheckOutcome:
             f"unparseable server version major/minor: {server!r}",
         )
     ver = (int(major_match.group(0)), int(minor_match.group(0)))
-    if not (MIN_K8S_VERSION <= ver <= MAX_K8S_VERSION):
+    window_label = f"{supported[0][0]}.{supported[0][1]}-{supported[-1][0]}.{supported[-1][1]}"
+    if ver not in supported:
         return CheckOutcome(
             "k8s-version-window",
             "FAIL",
-            f"server {git_version} ({ver[0]}.{ver[1]}) outside supported window "
-            f"{MIN_K8S_VERSION[0]}.{MIN_K8S_VERSION[1]}-{MAX_K8S_VERSION[0]}.{MAX_K8S_VERSION[1]}",
+            f"server {git_version} ({ver[0]}.{ver[1]}) outside ring-pin host compatibility window "
+            f"{window_label}",
         )
     return CheckOutcome(
         "k8s-version-window",
         "PASS",
-        f"server={git_version} (within window "
-        f"{MIN_K8S_VERSION[0]}.{MIN_K8S_VERSION[1]}-{MAX_K8S_VERSION[0]}.{MAX_K8S_VERSION[1]})",
-    )
-
-
-def _parse_quantity_by_kind(kind: str, raw: str) -> int:
-    if kind == "cpu":
-        return parse_k8s_cpu_millicores(raw)
-    if kind == "bytes":
-        return parse_k8s_bytes(raw)
-    return parse_k8s_count(raw)
-
-
-def _check_sandbox_quotas_and_psa(runner: CommandRunner, namespace: str) -> CheckOutcome:
-    cid = "sandbox-namespace-quotas-and-psa"
-    rq_res = runner(
-        ["kubectl", "get", "resourcequota,limitrange", "-n", namespace, "-o", "json"]
-    )
-    if rq_res.returncode != 0:
-        err = rq_res.stderr.strip() or rq_res.stdout.strip() or f"exit code {rq_res.returncode}"
-        return CheckOutcome(cid, "FAIL", f"kubectl get resourcequota,limitrange failed: {err}")
-    try:
-        payload = json.loads(rq_res.stdout)
-    except json.JSONDecodeError as exc:
-        return CheckOutcome(cid, "FAIL", f"invalid ResourceQuota/LimitRange JSON: {exc}")
-
-    items = payload.get("items")
-    if not isinstance(items, list):
-        return CheckOutcome(cid, "FAIL", f"malformed list response in namespace {namespace!r}")
-
-    quotas = [
-        item for item in items if isinstance(item, dict) and item.get("kind") == "ResourceQuota"
-    ]
-    limit_ranges = [
-        item for item in items if isinstance(item, dict) and item.get("kind") == "LimitRange"
-    ]
-
-    unscoped_quotas = [
-        q
-        for q in quotas
-        if not (q.get("spec") or {}).get("scopes")
-        and not (q.get("spec") or {}).get("scopeSelector")
-    ]
-
-    failures: list[str] = []
-    if not unscoped_quotas:
-        failures.append(
-            f"no unscoped ResourceQuota found in namespace {namespace!r} "
-            "(scoped quotas alone do not bound namespace totals)"
-        )
-
-    effective_hard: dict[str, tuple[int, str]] = {}
-    for quota in unscoped_quotas:
-        qname = str(quota.get("metadata", {}).get("name", "<unnamed>"))
-        status = quota.get("status") if isinstance(quota.get("status"), dict) else {}
-        spec = quota.get("spec") if isinstance(quota.get("spec"), dict) else {}
-        hard = status.get("hard") if isinstance(status.get("hard"), dict) else spec.get("hard")
-        used = status.get("used") if isinstance(status.get("used"), dict) else {}
-        if not isinstance(hard, dict):
-            continue
-
-        for key in ("services.nodeports", "services.loadbalancers"):
-            if key in hard:
-                raw_val = str(hard[key])
-                try:
-                    parsed = parse_k8s_count(raw_val)
-                except ValueError as exc:
-                    failures.append(f"quota {qname} {key}: {exc}")
-                    continue
-                if key not in effective_hard or parsed < effective_hard[key][0]:
-                    effective_hard[key] = (parsed, raw_val)
-
-        for key, (qkind, _floor) in SANDBOX_QUOTA_BASELINE.items():
-            if key not in hard:
-                continue
-            raw_hard = str(hard[key])
-            raw_used = str(used.get(key, "0"))
-            try:
-                hard_val = _parse_quantity_by_kind(qkind, raw_hard)
-                used_val = _parse_quantity_by_kind(qkind, raw_used)
-            except ValueError as exc:
-                failures.append(f"quota {qname} {key}: {exc}")
-                continue
-            if key not in effective_hard or hard_val < effective_hard[key][0]:
-                effective_hard[key] = (hard_val, raw_hard)
-            if hard_val <= used_val:
-                failures.append(
-                    f"quota {qname} exhausted for {key} (used={raw_used}, hard={raw_hard})"
-                )
-
-    for forbidden_svc_key in ("services.nodeports", "services.loadbalancers"):
-        if forbidden_svc_key not in effective_hard:
-            failures.append(f"unscoped ResourceQuota missing {forbidden_svc_key}=0 restriction")
-        elif effective_hard[forbidden_svc_key][0] != 0:
-            failures.append(
-                f"ResourceQuota {forbidden_svc_key}={effective_hard[forbidden_svc_key][1]} must be 0"
-            )
-
-    for key, (_qkind, baseline_min) in SANDBOX_QUOTA_BASELINE.items():
-        if key not in effective_hard:
-            failures.append(f"unscoped ResourceQuota missing bounded hard cap for {key}")
-        elif effective_hard[key][0] < baseline_min:
-            failures.append(
-                f"ResourceQuota {key}={effective_hard[key][1]} below sandbox baseline"
-            )
-
-    # Verify Container LimitRange defaults exist so pods without explicit requests satisfy quota.
-    lr_summary = ""
-    has_container_defaults = False
-    for lr in limit_ranges:
-        limits = (lr.get("spec") or {}).get("limits")
-        if not isinstance(limits, list):
-            continue
-        for entry in limits:
-            if not isinstance(entry, dict) or entry.get("type") != "Container":
-                continue
-            defaults = entry.get("default")
-            default_req = entry.get("defaultRequest")
-            if (
-                isinstance(defaults, dict)
-                and isinstance(default_req, dict)
-                and "cpu" in defaults
-                and "memory" in defaults
-                and "cpu" in default_req
-                and "memory" in default_req
-            ):
-                try:
-                    if (
-                        parse_k8s_cpu_millicores(str(defaults["cpu"])) > 0
-                        and parse_k8s_bytes(str(defaults["memory"])) > 0
-                        and parse_k8s_cpu_millicores(str(default_req["cpu"])) > 0
-                        and parse_k8s_bytes(str(default_req["memory"])) > 0
-                    ):
-                        has_container_defaults = True
-                        lr_summary = (
-                            f"limitrange(req={default_req['cpu']}/{default_req['memory']},"
-                            f"lim={defaults['cpu']}/{defaults['memory']})"
-                        )
-                        break
-                except ValueError:
-                    continue
-        if has_container_defaults:
-            break
-    if not has_container_defaults:
-        failures.append(
-            f"no Container LimitRange with positive CPU/memory default and defaultRequest in {namespace!r}"
-        )
-
-    # Fail-closed Pod Security Admission check via own-namespace readback.
-    psa_note = ""
-    ns_res = runner(["kubectl", "get", "namespace", namespace, "-o", "json"])
-    if ns_res.returncode != 0:
-        err = ns_res.stderr.strip() or ns_res.stdout.strip() or f"exit code {ns_res.returncode}"
-        failures.append(
-            f"cannot verify Pod Security Admission fail-closed (kubectl get namespace {namespace} failed: {err})"
-        )
-    else:
-        try:
-            ns_payload = json.loads(ns_res.stdout)
-        except json.JSONDecodeError as exc:
-            failures.append(f"invalid Namespace JSON: {exc}")
-        else:
-            labels = ns_payload.get("metadata", {}).get("labels") or {}
-            enforce = labels.get("pod-security.kubernetes.io/enforce")
-            warn = labels.get("pod-security.kubernetes.io/warn")
-            if enforce not in {"baseline", "restricted"}:
-                failures.append(
-                    f"namespace pod-security.kubernetes.io/enforce={enforce!r} must be 'baseline' or 'restricted'"
-                )
-            else:
-                psa_note = f"psa.enforce={enforce}" + (f" psa.warn={warn}" if warn else "")
-
-    if failures:
-        return CheckOutcome(cid, "FAIL", "; ".join(failures))
-
-    summary_keys = (
-        "requests.cpu",
-        "limits.cpu",
-        "requests.memory",
-        "limits.memory",
-        "pods",
-        "persistentvolumeclaims",
-        "requests.storage",
-        "services.nodeports",
-        "services.loadbalancers",
-    )
-    quota_summary = ", ".join(f"{k}={effective_hard[k][1]}" for k in summary_keys)
-    return CheckOutcome(cid, "PASS", f"ns={namespace} {psa_note} {lr_summary} quota({quota_summary})")
-
-
-def _parse_can_i_answer(res: CommandResult) -> str | None:
-    lines = [line.strip().lower() for line in res.stdout.splitlines() if line.strip()]
-    if not lines:
-        return None
-    answer = lines[-1]
-    if answer in {"yes", "no"}:
-        return answer
-    return None
-
-
-def _check_sandbox_rbac_boundary(runner: CommandRunner, namespace: str) -> CheckOutcome:
-    cid = "sandbox-namespace-rbac-boundary"
-    missing_ns_perms: list[str] = []
-    leaked_cluster_perms: list[str] = []
-    errors: list[str] = []
-
-    list_res = runner(["kubectl", "auth", "can-i", "--list", "-n", namespace])
-    if list_res.returncode != 0 or not list_res.stdout.strip():
-        err = list_res.stderr.strip() or list_res.stdout.strip() or f"exit code {list_res.returncode}"
-        errors.append(f"can-i --list -n {namespace} failed: {err}")
-
-    for verb, resource in REQUIRED_SANDBOX_NAMESPACE_PERMS:
-        res = runner(["kubectl", "auth", "can-i", verb, resource, "-n", namespace])
-        answer = _parse_can_i_answer(res)
-        if answer is None:
-            err = res.stderr.strip() or res.stdout.strip() or f"exit code {res.returncode}"
-            errors.append(f"can-i {verb} {resource} -n {namespace}: {err}")
-        elif answer != "yes":
-            missing_ns_perms.append(f"{verb} {resource}")
-
-    for verb, resource in FORBIDDEN_SANDBOX_CLUSTER_PERMS:
-        res = runner(["kubectl", "auth", "can-i", verb, resource, "--all-namespaces"])
-        answer = _parse_can_i_answer(res)
-        if answer is None:
-            err = res.stderr.strip() or res.stdout.strip() or f"exit code {res.returncode}"
-            errors.append(f"can-i {verb} {resource} --all-namespaces: {err}")
-        elif answer != "no":
-            leaked_cluster_perms.append(f"{verb} {resource}")
-
-    problems: list[str] = []
-    if errors:
-        problems.extend(errors)
-    if missing_ns_perms:
-        problems.append(f"missing namespace permissions in {namespace}: {', '.join(missing_ns_perms)}")
-    if leaked_cluster_perms:
-        problems.append(
-            f"unexpected cluster-scoped permissions granted: {', '.join(leaked_cluster_perms)}"
-        )
-
-    if problems:
-        return CheckOutcome(cid, "FAIL", "; ".join(problems))
-
-    return CheckOutcome(
-        cid,
-        "PASS",
-        f"ns={namespace} namespace_verbs={len(REQUIRED_SANDBOX_NAMESPACE_PERMS)}/ok "
-        f"cluster_verbs={len(FORBIDDEN_SANDBOX_CLUSTER_PERMS)}/denied "
-        "(requires rbac.clusterRole.enabled=false and --create-namespace=false)",
-    )
-
-
-def _check_helm_cli_version(runner: CommandRunner) -> CheckOutcome:
-    cid = "sandbox-helm-cli-version"
-    res = runner(["helm", "version", "--short"])
-    if res.returncode != 0:
-        err = res.stderr.strip() or res.stdout.strip() or f"exit code {res.returncode}"
-        return CheckOutcome(cid, "FAIL", f"helm version failed: {err}")
-    raw = res.stdout.strip()
-    ver = parse_semver(raw)
-    if ver is None:
-        return CheckOutcome(cid, "FAIL", f"unparseable helm version output: {raw!r}")
-    if ver[0] != 3 or ver < MIN_HELM_VERSION:
-        min_str = ".".join(str(x) for x in MIN_HELM_VERSION)
-        return CheckOutcome(cid, "FAIL", f"helm {raw} is unsupported (expected v3 >= {min_str})")
-    return CheckOutcome(cid, "PASS", f"helm={raw}")
-
-
-def _check_vcluster_cli_version(runner: CommandRunner, today: date) -> CheckOutcome:
-    cid = "sandbox-vcluster-cli-version"
-    res = runner(["vcluster", "--version"])
-    if res.returncode != 0:
-        err = res.stderr.strip() or res.stdout.strip() or f"exit code {res.returncode}"
-        return CheckOutcome(cid, "FAIL", f"vcluster --version failed: {err}")
-    raw = res.stdout.strip()
-    ver = parse_semver(raw)
-    if ver is None:
-        return CheckOutcome(cid, "FAIL", f"unparseable vcluster version output: {raw!r}")
-    eligible = eligible_vcluster_versions(today)
-    if ver not in eligible:
-        allowed_str = ", ".join(".".join(str(p) for p in v) for v in eligible)
-        return CheckOutcome(
-            cid,
-            "FAIL",
-            f"vcluster {raw} is not an eligible pinned release on {today.isoformat()} "
-            f"(allowed: {allowed_str}; 0.38.0 eligible from {VCLUSTER_0_38_ELIGIBLE_DATE.isoformat()})",
-        )
-    return CheckOutcome(cid, "PASS", f"vcluster={raw} (pinned eligible on {today.isoformat()})")
-
-
-def run_namespace_sandbox_profile(
-    data: dict[str, Any],
-    runner: CommandRunner = default_command_runner,
-    namespace: str | None = None,
-    today: date | None = None,
-) -> tuple[str | None, list[CheckOutcome]]:
-    check_date = today or datetime.now(timezone.utc).date()
-    resolved_ns, ns_err = _resolve_sandbox_namespace(runner, namespace)
-    if ns_err is not None or resolved_ns is None:
-        return None, [
-            CheckOutcome(
-                "namespace-sandbox-context",
-                "FAIL",
-                ns_err or "failed to determine active sandbox namespace",
-            )
-        ]
-
-    handlers: dict[str, Callable[[], CheckOutcome]] = {
-        "k8s-version-window": lambda: _check_k8s_version_window(runner),
-        "sandbox-namespace-quotas-and-psa": lambda: _check_sandbox_quotas_and_psa(
-            runner, resolved_ns
-        ),
-        "sandbox-namespace-rbac-boundary": lambda: _check_sandbox_rbac_boundary(
-            runner, resolved_ns
-        ),
-        "sandbox-helm-cli-version": lambda: _check_helm_cli_version(runner),
-        "sandbox-vcluster-cli-version": lambda: _check_vcluster_cli_version(runner, check_date),
-    }
-
-    outcomes: list[CheckOutcome] = []
-    for check in data["checks"]:
-        cid = str(check["id"])
-        applies_to = check.get("appliesTo", [])
-        if SANDBOX_PROFILE not in applies_to:
-            targets = ", ".join(applies_to)
-            outcomes.append(
-                CheckOutcome(
-                    cid,
-                    "SKIPPED",
-                    f"cluster-scoped prerequisite (requires full host profile: {targets})",
-                )
-            )
-            continue
-        handler = handlers.get(cid)
-        if handler is None:
-            outcomes.append(
-                CheckOutcome(
-                    cid,
-                    "FAIL",
-                    f"no namespace-sandbox live handler implemented for check {cid!r}",
-                )
-            )
-            continue
-        outcomes.append(handler())
-
-    return resolved_ns, outcomes
-
-
-def _print_outcomes(
-    profile: str,
-    namespace: str | None,
-    outcomes: Sequence[CheckOutcome],
-    as_json: bool,
-) -> None:
-    counts = {
-        "pass": sum(1 for o in outcomes if o.status == "PASS"),
-        "fail": sum(1 for o in outcomes if o.status == "FAIL"),
-        "skipped": sum(1 for o in outcomes if o.status == "SKIPPED"),
-    }
-    if as_json:
-        payload = {
-            "mode": "live",
-            "profile": profile,
-            "namespace": namespace,
-            "summary": counts,
-            "checks": [asdict(o) for o in outcomes],
-        }
-        print(json.dumps(payload, indent=2))
-        return
-
-    ns_label = f" namespace={namespace}" if namespace else ""
-    print(f"preflight: profile={profile}{ns_label}")
-    for outcome in outcomes:
-        print(f"  [{outcome.status:<7}] {outcome.id}: {outcome.detail}")
-    print(
-        f"preflight summary: {counts['pass']} passed, {counts['fail']} failed, "
-        f"{counts['skipped']} skipped ({len(outcomes)} total)"
+        f"server={git_version} (within ring-pin host compatibility window {window_label})",
     )
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Read-only preflight validator and namespace-sandbox probe for nexus-workspaces."
+        description="Read-only host cluster preflight catalog validator for nexus-workspaces."
     )
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Validate preflight catalog YAML against Draft 2020-12 schema and integrity rules without running live probes.",
+        help="Validate preflight catalog YAML, schema, doc parity, and ring-pin/deps.txt parity without live cluster calls.",
+    )
+    parser.add_argument(
+        "--check-k8s-version",
+        action="store_true",
+        help="Run read-only `kubectl get --raw /version` and verify host Kubernetes minor against ring pins.",
     )
     parser.add_argument(
         "--profile",
         choices=ALL_PROFILES,
         default=None,
-        help="Host verification profile to inspect or execute (live execution supports 'namespace-sandbox').",
-    )
-    parser.add_argument(
-        "--namespace",
-        default=None,
-        help="Optional namespace override for --profile namespace-sandbox (defaults to current kubectl context namespace).",
-    )
-    parser.add_argument(
-        "--today",
-        type=date.fromisoformat,
-        default=None,
-        help="Optional ISO date (YYYY-MM-DD) for deterministic vCluster 7-day pin eligibility checks.",
+        help="Product host verification profile to inspect (standing-dev-host, throwaway-probe-host, production-host).",
     )
     parser.add_argument(
         "--checks",
@@ -1172,6 +826,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=Path,
         default=DEFAULT_SCHEMA_PATH,
         help="Path to preflight-checks.schema.json.",
+    )
+    parser.add_argument(
+        "--pins",
+        type=Path,
+        default=DEFAULT_RING_PINS_PATH,
+        help="Path to charts/pins/vcluster-ring-defaults.yaml.",
+    )
+    parser.add_argument(
+        "--deps",
+        type=Path,
+        default=DEFAULT_DEPS_PATH,
+        help="Path to deps.txt.",
     )
     parser.add_argument(
         "--doc",
@@ -1199,8 +865,8 @@ def main(
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
-    if not args.dry_run and args.profile is None:
-        parser.error("specify --dry-run and/or --profile <profile>")
+    if not args.dry_run and not args.check_k8s_version and args.profile is None:
+        parser.error("specify --dry-run, --check-k8s-version, and/or --profile <profile>")
 
     try:
         schema = load_schema(args.schema)
@@ -1210,6 +876,16 @@ def main(
         return 1
 
     errors = validate_preflight_dataset(data, schema)
+
+    k8s_window: tuple[tuple[int, int], ...] = ()
+    pinned_vcluster: tuple[int, int, int] | None = None
+    pinned_helm: tuple[int, int, int] | None = None
+    try:
+        k8s_window = load_k8s_version_window(args.pins)
+        pinned_vcluster = load_pinned_vcluster_version(args.pins, args.deps)
+        pinned_helm = load_pinned_helm_version(args.deps)
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        errors.append(f"pin consistency error: {exc}")
 
     check_doc_path: Path | None = None
     if not errors and not args.no_doc_parity:
@@ -1232,6 +908,14 @@ def main(
         print(f"preflight: FAILED with {len(errors)} validation error(s)", file=sys.stderr)
         return 1
 
+    if args.check_k8s_version:
+        outcome = check_k8s_version_window(runner, pins_path=args.pins)
+        if args.json:
+            print(json.dumps({"mode": "live-version", "check": asdict(outcome)}, indent=2))
+        else:
+            print(f"[{outcome.status}] {outcome.id}: {outcome.detail}")
+        return 0 if outcome.status == "PASS" else 1
+
     if args.dry_run:
         checks = data["checks"]
         if args.profile is not None:
@@ -1252,6 +936,13 @@ def main(
                         "skippedCount": len(skipped),
                         "applicableChecks": applicable,
                         "skippedChecks": skipped,
+                        "k8sVersionWindow": [f"{maj}.{minor}" for maj, minor in k8s_window],
+                        "pinnedTools": {
+                            "vcluster": ".".join(str(p) for p in pinned_vcluster)
+                            if pinned_vcluster
+                            else None,
+                            "helm": ".".join(str(p) for p in pinned_helm) if pinned_helm else None,
+                        },
                     },
                     indent=2,
                 )
@@ -1264,17 +955,10 @@ def main(
             )
         return 0
 
-    if args.profile == SANDBOX_PROFILE:
-        resolved_ns, outcomes = run_namespace_sandbox_profile(
-            data, runner=runner, namespace=args.namespace, today=args.today
-        )
-        _print_outcomes(SANDBOX_PROFILE, resolved_ns, outcomes, as_json=args.json)
-        return 0 if all(o.status != "FAIL" for o in outcomes) else 1
-
     print(
         f"preflight: live execution for cluster-scoped profile {args.profile!r} requires "
-        "installation.yaml and the cloud harness (WS2a); use --dry-run for offline validation "
-        f"or --profile {SANDBOX_PROFILE} for namespace-scoped sandbox checks.",
+        "installation.yaml and the cloud harness (WS2a/WS10a); use --dry-run for offline catalog validation "
+        "or --check-k8s-version for a read-only host version probe.",
         file=sys.stderr,
     )
     return 2

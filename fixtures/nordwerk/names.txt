@@ -1,0 +1,11 @@
+# Feature: WS1b
+# Disjoint installation, Factory, Stream, and tombstone names for fixtures/nordwerk (W7).
+nordwerk
+nordwerk-eu
+abrechnung
+lagerplanung
+pruefstand
+versand
+werkstatt
+alt-archiv
+frueh-probe

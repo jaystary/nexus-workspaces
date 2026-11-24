@@ -1,3 +1,5 @@
+//! Feature: WS5
+//!
 //! Integration, RBAC-enforcement, and fault-injection tests for the WS5 delivery access
 //! reconciler (`SPEC.md` §§4.4, 4.6, 5.5, 5.6, 7.3; `W6`, `W7`, `W18`, `W31`, `W33`).
 
