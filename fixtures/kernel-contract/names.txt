@@ -1,0 +1,4 @@
+# Feature: WS8a
+# Fixture-only Factory and test key identifiers used in fixtures/kernel-contract/gate-live-vectors.json (W7).
+nordwerk
+workspace-check-1
