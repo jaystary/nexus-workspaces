@@ -300,14 +300,22 @@ class TestPreflightChecks(unittest.TestCase):
             all_findings.extend(check_hygiene(path.read_text(encoding="utf-8"), path.name))
         self.assertEqual(all_findings, [], "\n".join(all_findings))
 
-        py_files = sorted(HARNESS_DIR.rglob("*.py"))
-        self.assertGreaterEqual(len(py_files), 2)
-        for py_path in py_files:
+        ws0c_py_files = (PREFLIGHT_SCRIPT_PATH, SELF_PATH)
+        for py_path in ws0c_py_files:
             first_line = py_path.read_text(encoding="utf-8").splitlines()[0]
             self.assertEqual(
                 first_line,
                 "# Feature: WS0c",
                 f"{py_path.relative_to(REPO_ROOT)} must start with '# Feature: WS0c'",
+            )
+
+        py_files = sorted(HARNESS_DIR.rglob("*.py"))
+        self.assertGreaterEqual(len(py_files), 2)
+        for py_path in py_files:
+            lines = py_path.read_text(encoding="utf-8").splitlines()
+            self.assertTrue(
+                any(line.startswith("# Feature: WS") for line in lines[:5]),
+                f"{py_path.relative_to(REPO_ROOT)} must declare '# Feature: WS...' in its header",
             )
 
     # --- CLI --dry-run tests ---
