@@ -16,12 +16,13 @@
 
 use core::fmt;
 use core::future::Future;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::future::join_all;
 use k8s_openapi::api::core::v1::{Namespace, Pod, Secret};
 use kube::Api;
 use kube::api::ListParams;
@@ -153,6 +154,22 @@ pub trait StreamIdentitySource: Send + Sync {
     fn list_streams(
         &self,
     ) -> impl Future<Output = Result<Vec<StreamIdentityTarget>, IdentityError>> + Send;
+
+    /// Observes the access revision of each awake Stream in `targets` for the change trigger
+    /// ([`send_access_changes`]): `Ok(None)` while its access Secret is absent. A Stream mapped to
+    /// an error, or missing, was not observed in this poll. The default reports the revision each
+    /// target already carries.
+    fn observe_access(
+        &self,
+        targets: &[StreamIdentityTarget],
+    ) -> impl Future<Output = BTreeMap<StreamName, Result<Option<String>, IdentityError>>> + Send
+    {
+        let observed = targets
+            .iter()
+            .map(|target| (target.stream.clone(), Ok(target.access_revision.clone())))
+            .collect();
+        async move { observed }
+    }
 }
 
 /// Production [`StreamIdentitySource`] reading Stream-labelled host `Namespace`s via the
@@ -191,62 +208,31 @@ impl fmt::Debug for KubeStreamNamespaceSource {
     }
 }
 
-impl KubeStreamNamespaceSource {
-    /// Observes what makes a Stream's key set worth re-reading: the `resourceVersion` of
-    /// `vc-<name>-access` (metadata only) and the identity and readiness of its control-plane pods,
-    /// since a restarted control plane may serve a new key set while the Secret stays the same.
-    /// `None` while the Secret is absent or either read fails.
-    async fn access_revision(&self, stream: &StreamName) -> Option<String> {
-        let namespace = stream.namespace();
-        let release = stream.vcluster_release();
-        let secrets: Api<Secret> = Api::namespaced(self.client.clone(), &namespace);
-        let pods: Api<Pod> = Api::namespaced(self.client.clone(), &namespace);
-        let control_plane =
-            ListParams::default().labels(&format!("app=vcluster,release={release}"));
-        let observed = match secrets.get_metadata_opt(&format!("{release}-access")).await {
-            Ok(secret) => match pods.list(&control_plane).await {
-                Ok(list) => Ok(access_observation(
-                    secret
-                        .and_then(|meta| meta.metadata.resource_version)
-                        .as_deref(),
-                    &list.items,
-                )),
-                Err(err) => Err(err),
-            },
-            Err(err) => Err(err),
-        };
-        observed.unwrap_or_else(|err| {
-            tracing::warn!(
-                event = "identity_access_revision_unavailable",
-                task_id = LOCAL_OPERATIONAL_TASK_LABEL,
-                stream = %stream,
-                status_code = match &err {
-                    kube::Error::Api(status) => status.code,
-                    _ => 0,
-                },
-            );
-            None
-        })
-    }
-}
-
-/// `<Secret resourceVersion>/<uid>:<ready>,...` over the control-plane pods, sorted; `None` without
-/// the Secret.
-fn access_observation(secret_revision: Option<&str>, control_plane: &[Pod]) -> Option<String> {
+/// `<Secret resourceVersion>/<uid>:<ready>:<restarts>,...` over the control-plane pods, sorted;
+/// `None` without the Secret. A restarted control plane, whether a new pod or a container
+/// restarted in place, may serve a new key set while the Secret stays the same.
+fn access_observation(secret_revision: Option<&str>, control_plane: &[&Pod]) -> Option<String> {
     let secret_revision = secret_revision?;
     let mut pods: Vec<String> = control_plane
         .iter()
         .map(|pod| {
-            let ready = pod
-                .status
-                .as_ref()
+            let status = pod.status.as_ref();
+            let ready = status
                 .and_then(|status| status.conditions.as_ref())
                 .is_some_and(|conditions| {
                     conditions
                         .iter()
                         .any(|c| c.type_ == "Ready" && c.status == "True")
                 });
-            format!("{}:{ready}", pod.metadata.uid.as_deref().unwrap_or(""))
+            let restarts: i64 = status
+                .and_then(|status| status.container_statuses.as_ref())
+                .map_or(0, |containers| {
+                    containers.iter().map(|c| i64::from(c.restart_count)).sum()
+                });
+            format!(
+                "{}:{ready}:{restarts}",
+                pod.metadata.uid.as_deref().unwrap_or("")
+            )
         })
         .collect();
     pods.sort();
@@ -314,19 +300,93 @@ impl StreamIdentitySource for KubeStreamNamespaceSource {
                 );
                 continue;
             };
-            let access_revision = match lifecycle {
-                Lifecycle::Active | Lifecycle::Draining => self.access_revision(&stream).await,
-                Lifecycle::Sleeping | Lifecycle::Detached => None,
-            };
-            targets.push(StreamIdentityTarget {
-                stream,
-                lifecycle,
-                access_revision,
-            });
+            targets.push(StreamIdentityTarget::new(stream, lifecycle));
         }
 
         targets.sort_by(|a, b| a.stream.cmp(&b.stream));
         Ok(targets)
+    }
+
+    /// One cluster-wide list of vCluster control-plane pods, then a metadata-only read of each
+    /// awake Stream's `vc-<name>-access` (the only Secret the controller may read, by name).
+    async fn observe_access(
+        &self,
+        targets: &[StreamIdentityTarget],
+    ) -> BTreeMap<StreamName, Result<Option<String>, IdentityError>> {
+        let awake: Vec<&StreamName> = targets
+            .iter()
+            .filter(|t| matches!(t.lifecycle, Lifecycle::Active | Lifecycle::Draining))
+            .map(|t| &t.stream)
+            .collect();
+        if awake.is_empty() {
+            return BTreeMap::new();
+        }
+        let control_planes = ListParams::default().labels("app=vcluster");
+        let pods = match Api::<Pod>::all(self.client.clone())
+            .list(&control_planes)
+            .await
+        {
+            Ok(list) => list.items,
+            Err(err) => {
+                let status_code = kube_status_code(&err);
+                return awake
+                    .into_iter()
+                    .map(|s| {
+                        (
+                            s.clone(),
+                            Err(IdentityError::StreamInventoryFailed { status_code }),
+                        )
+                    })
+                    .collect();
+            }
+        };
+        let reads = awake.into_iter().map(|stream| {
+            let secrets: Api<Secret> = Api::namespaced(self.client.clone(), &stream.namespace());
+            let name = format!("{}-access", stream.vcluster_release());
+            async move { (stream, secrets.get_metadata_opt(&name).await) }
+        });
+        join_all(reads)
+            .await
+            .into_iter()
+            .map(|(stream, secret)| {
+                let observed = match secret {
+                    Ok(secret) => {
+                        let namespace = stream.namespace();
+                        let release = stream.vcluster_release();
+                        let own: Vec<&Pod> = pods
+                            .iter()
+                            .filter(|pod| {
+                                pod.metadata.namespace.as_deref() == Some(namespace.as_str())
+                                    && pod
+                                        .metadata
+                                        .labels
+                                        .as_ref()
+                                        .and_then(|labels| labels.get("release"))
+                                        .is_some_and(|r| *r == release)
+                            })
+                            .collect();
+                        Ok(access_observation(
+                            secret
+                                .and_then(|meta| meta.metadata.resource_version)
+                                .as_deref(),
+                            &own,
+                        ))
+                    }
+                    Err(err) => Err(IdentityError::VirtualAccessSecretUnavailable {
+                        stream: stream.as_str().to_owned(),
+                        status_code: kube_status_code(&err),
+                    }),
+                };
+                (stream.clone(), observed)
+            })
+            .collect()
+    }
+}
+
+fn kube_status_code(err: &kube::Error) -> Option<u16> {
+    match err {
+        kube::Error::Api(status) => Some(status.code),
+        _ => None,
     }
 }
 
@@ -401,28 +461,42 @@ pub enum IdentityTrigger {
     Stream(StreamIdentityTarget),
     /// Reconcile every Stream reported by [`StreamIdentitySource`].
     FullResync,
+    /// The Stream is no longer listed: drop its pending retries.
+    Gone(StreamName),
 }
 
 /// Interval at which [`send_access_changes`] polls Stream lifecycles and `vc-<name>-access`
 /// revisions *(Vorschlag)*.
 pub const DEFAULT_ACCESS_POLL_INTERVAL: Duration = Duration::from_secs(10);
 
-/// Sends an [`IdentityTrigger::Stream`] for every Stream whose lifecycle or access revision (the
-/// `vc-<name>-access` Secret and the control-plane pods) differs from the previous poll, so a
-/// changed Secret, a restarted control plane, a new Stream or a wake is re-read at once instead of
-/// on the next resync (`SPEC.md` §§4.6, 7.1). The first poll sends every Stream.
-/// Returns when `cancel_rx` signals `true` or the receiver is gone.
-// shortcut: one Secret metadata GET and one control-plane pod list per active Stream and poll;
-// replace with watches per Stream namespace when the Stream count makes that load visible on the
-// host API server.
+/// Last observation per Stream: its lifecycle and access revision.
+pub type AccessSeen = BTreeMap<StreamName, (Lifecycle, Option<String>)>;
+
+/// The first observation of every Stream, sending nothing: taken before the reconciler's initial
+/// full pass, so a change after it is sent and no Stream is reconciled twice at start.
+pub async fn seed_access<S: StreamIdentitySource>(source: &S) -> AccessSeen {
+    let mut seen = AccessSeen::new();
+    send_changed_streams(source, None, &mut seen).await;
+    seen
+}
+
+/// Polls every `poll_interval` from `seen` on, and sends an [`IdentityTrigger::Stream`] for every Stream whose
+/// lifecycle or access revision (the `vc-<name>-access` Secret and the control-plane pods)
+/// differs from the previous poll, and an [`IdentityTrigger::Gone`] for a Stream no longer
+/// listed. So a changed Secret, a restarted control plane, a new Stream, a wake or a detach is
+/// re-read at once instead of on the next resync (`SPEC.md` §§4.6, 7.1). A Stream whose reads
+/// fail keeps its last observation and is tried again on the next poll. Returns when
+/// `cancel_rx` signals `true` or the receiver is gone.
+// shortcut: one cluster-wide control-plane pod list and one Secret metadata GET per awake Stream
+// and poll; replace with watches when the Stream count makes that load visible on the host API.
 pub async fn send_access_changes<S: StreamIdentitySource>(
     source: &S,
     trigger_tx: &mpsc::Sender<IdentityTrigger>,
     poll_interval: Duration,
+    mut seen: AccessSeen,
     cancel_rx: &mut watch::Receiver<bool>,
 ) {
-    let mut seen = BTreeMap::new();
-    let mut ticker = tokio::time::interval(poll_interval);
+    let mut ticker = tokio::time::interval_at(Instant::now() + poll_interval, poll_interval);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         let open = tokio::select! {
@@ -430,7 +504,7 @@ pub async fn send_access_changes<S: StreamIdentitySource>(
             () = wait_for_cancel(cancel_rx) => false,
             open = async {
                 ticker.tick().await;
-                send_changed_streams(source, trigger_tx, &mut seen).await
+                send_changed_streams(source, Some(trigger_tx), &mut seen).await
             } => open,
         };
         if !open {
@@ -439,10 +513,11 @@ pub async fn send_access_changes<S: StreamIdentitySource>(
     }
 }
 
+/// One poll; with `trigger_tx` `None` it only records. Returns `false` once the receiver is gone.
 async fn send_changed_streams<S: StreamIdentitySource>(
     source: &S,
-    trigger_tx: &mpsc::Sender<IdentityTrigger>,
-    seen: &mut BTreeMap<StreamName, (Lifecycle, Option<String>)>,
+    trigger_tx: Option<&mpsc::Sender<IdentityTrigger>>,
+    seen: &mut AccessSeen,
 ) -> bool {
     let targets = match source.list_streams().await {
         Ok(targets) => targets,
@@ -455,20 +530,54 @@ async fn send_changed_streams<S: StreamIdentitySource>(
             return true;
         }
     };
-    let mut next = BTreeMap::new();
-    for target in targets {
-        let observed = (target.lifecycle, target.access_revision.clone());
-        if seen.get(&target.stream) != Some(&observed)
-            && trigger_tx
-                .send(IdentityTrigger::Stream(target.clone()))
-                .await
-                .is_err()
-        {
-            return false;
+    let mut observed = source.observe_access(&targets).await;
+    let listed: BTreeSet<StreamName> = targets.iter().map(|t| t.stream.clone()).collect();
+    let mut triggers = Vec::new();
+    let mut next = AccessSeen::new();
+    for mut target in targets {
+        let revision = match target.lifecycle {
+            Lifecycle::Active | Lifecycle::Draining => match observed.remove(&target.stream) {
+                Some(Ok(revision)) => revision,
+                failed => {
+                    if let Some(Err(err)) = failed {
+                        tracing::warn!(
+                            event = "identity_access_observation_failed",
+                            task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                            stream = %target.stream,
+                            error_code = err.code(),
+                            detail = %err,
+                        );
+                    }
+                    // Not observed in this poll: what was seen stays, the next poll tries again.
+                    if let Some(previous) = seen.get(&target.stream) {
+                        next.insert(target.stream.clone(), previous.clone());
+                    }
+                    continue;
+                }
+            },
+            Lifecycle::Sleeping | Lifecycle::Detached => None,
+        };
+        target.access_revision.clone_from(&revision);
+        let observation = (target.lifecycle, revision);
+        if seen.get(&target.stream) != Some(&observation) {
+            triggers.push(IdentityTrigger::Stream(target.clone()));
         }
-        next.insert(target.stream, observed);
+        next.insert(target.stream, observation);
     }
+    triggers.extend(
+        seen.keys()
+            .filter(|stream| !listed.contains(*stream))
+            .cloned()
+            .map(IdentityTrigger::Gone),
+    );
     *seen = next;
+    if let Some(tx) = trigger_tx {
+        for trigger in triggers {
+            if tx.send(trigger).await.is_err() {
+                return false;
+            }
+        }
+    }
     true
 }
 
@@ -733,6 +842,14 @@ where
                                 break;
                             }
                         }
+                        Some(IdentityTrigger::Gone(stream)) => {
+                            pending_retries.remove(&stream);
+                            tracing::info!(
+                                event = "identity_stream_gone",
+                                task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                                stream = %stream,
+                            );
+                        }
                         Some(IdentityTrigger::FullResync) => {
                             if !self
                                 .run_cancellable_full_pass(source, &mut pending_retries, cancel_rx)
@@ -861,6 +978,7 @@ where
             }
         };
 
+        pending_retries.retain(|stream, _| targets.iter().any(|t| &t.stream == stream));
         let mut summary = ReconcilePassSummary::default();
         for target in &targets {
             if *cancel_rx.borrow() {
@@ -1233,11 +1351,17 @@ pub fn spawn_kube_identity_reconciler(
     );
 
     Ok(tokio::spawn(async move {
+        let seen = tokio::select! {
+            biased;
+            () = wait_for_cancel(&mut poll_cancel_rx) => return,
+            seen = seed_access(&source) => seen,
+        };
         tokio::join!(
             send_access_changes(
                 &source,
                 &trigger_tx,
                 DEFAULT_ACCESS_POLL_INTERVAL,
+                seen,
                 &mut poll_cancel_rx,
             ),
             reconciler.run_loop(&source, &mut trigger_rx, &mut shutdown_rx),
@@ -1247,12 +1371,12 @@ pub fn spawn_kube_identity_reconciler(
 
 #[cfg(test)]
 mod tests {
-    use k8s_openapi::api::core::v1::{PodCondition, PodStatus};
+    use k8s_openapi::api::core::v1::{ContainerStatus, PodCondition, PodStatus};
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 
     use super::*;
 
-    fn control_plane_pod(uid: &str, ready: &str) -> Pod {
+    fn control_plane_pod(uid: &str, ready: &str, restarts: i32) -> Pod {
         Pod {
             metadata: ObjectMeta {
                 uid: Some(uid.to_owned()),
@@ -1264,6 +1388,11 @@ mod tests {
                     status: ready.to_owned(),
                     ..PodCondition::default()
                 }]),
+                container_statuses: Some(vec![ContainerStatus {
+                    name: "syncer".to_owned(),
+                    restart_count: restarts,
+                    ..ContainerStatus::default()
+                }]),
                 ..PodStatus::default()
             }),
             ..Pod::default()
@@ -1272,25 +1401,26 @@ mod tests {
 
     #[test]
     fn access_observation_changes_on_restart_and_readiness_but_not_otherwise() {
-        let before = access_observation(Some("7"), &[control_plane_pod("u1", "True")]);
-        assert_eq!(before.as_deref(), Some("7/u1:true"));
+        let pod = control_plane_pod;
+        let before = access_observation(Some("7"), &[&pod("u1", "True", 0)]);
+        assert_eq!(before.as_deref(), Some("7/u1:true:0"));
         assert_eq!(
-            access_observation(Some("7"), &[control_plane_pod("u1", "True")]),
+            access_observation(Some("7"), &[&pod("u1", "True", 0)]),
             before
         );
+        // A container restarted in place keeps the pod and counts up.
+        let in_place = access_observation(Some("7"), &[&pod("u1", "True", 1)]);
+        assert_ne!(in_place, before);
         // A restarted control plane is a new pod, first not ready, then ready.
-        let starting = access_observation(Some("7"), &[control_plane_pod("u2", "False")]);
-        let restarted = access_observation(Some("7"), &[control_plane_pod("u2", "True")]);
+        let starting = access_observation(Some("7"), &[&pod("u2", "False", 0)]);
+        let restarted = access_observation(Some("7"), &[&pod("u2", "True", 0)]);
         assert_ne!(starting, before);
         assert_ne!(restarted, starting);
         assert_ne!(
-            access_observation(Some("8"), &[control_plane_pod("u2", "True")]),
+            access_observation(Some("8"), &[&pod("u2", "True", 0)]),
             restarted
         );
-        assert_eq!(
-            access_observation(None, &[control_plane_pod("u2", "True")]),
-            None
-        );
+        assert_eq!(access_observation(None, &[&pod("u2", "True", 0)]), None);
         assert_eq!(access_observation(Some("8"), &[]).as_deref(), Some("8/"));
     }
 }
