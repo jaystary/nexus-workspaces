@@ -1,4 +1,4 @@
-# Feature: WS8a
+# Feature: WS8a, WS8b
 # The host of the live probe `harness/probes/live_host`: a throwaway host cluster carrying the base of
 # `deploy/throwaway-host` at its default values, reached through `KUBECONFIG`. Every name the probe
 # makes, and every base service it uses, comes from this file.

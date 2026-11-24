@@ -1,7 +1,7 @@
-# Feature: WS8a
+# Feature: WS8a, WS8b
 """The probe's own installation on the host of a host file: a registry the host's kubelet pulls from,
 the PostgreSQL of `deploy/throwaway-host` rendered into the probe's namespace with its own credentials
-and CA, the key service and the kernel by its chart, and the controller; in the
+and CA, the key service and the kernel by its chart, the controller, and one vCluster Stream; in the
 base's Forgejo an admin, users, an organisation and a repository of its own. `Stack.down` removes all
 of it again."""
 
@@ -29,10 +29,14 @@ from harness.preflight import _load_deps_pins
 from harness.probes.e2e_kernel.forgejo import RealForgejo
 from harness.probes.e2e_kernel.kernel_client import NativeKernelStack, build_native_kernel_node_input
 from harness.probes.e2e_kernel.pki import EphemeralE2ePki
+from harness.probes.e2e_kernel.runner import _apply_boundary_coredns_service_for_sandbox
 from harness.probes.e2e_kernel.sandbox import (
+    LiveVClusterHandle,
     build_synthetic_installation_doc,
     build_synthetic_stream_doc,
+    render_vcluster_and_boundary_charts,
 )
+from harness.probes.early.probes import load_ring_defaults
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 BASE_CHART = REPO_ROOT / "deploy" / "throwaway-host"
@@ -291,8 +295,10 @@ class Stack:
         self.local_tags: list[str] = []
         self.forge: RealForgejo | None = None
         self.kernel: NativeKernelStack | None = None
+        self.vc: LiveVClusterHandle | None = None
         self.hmac = secrets.token_hex(16)
         self.base_decl: dict[str, str] = {}
+        self.node_input: dict[str, Any] = {}
         self.forge_token = ""
         self.forge_admin_kept = ""
         self.inst_doc: dict[str, Any] = {}
@@ -461,6 +467,10 @@ class Stack:
         )
         # The base's Forgejo: the name its certificate carries, and its roots where the chart mounts them.
         node_input["forge"].update(name=h.forge_host, bundle="/etc/nexus/forge/ca.pem")
+        if "row-quiesce" in self.plants:
+            # Planted: the controller's `stream-quiesce` row is gone from the node input.
+            node_input["calls"] = [c for c in node_input["calls"] if c["call"] != "stream-quiesce"]
+        self.node_input = node_input
         input_path = self.work / "node-input.json"
         input_path.write_text(json.dumps(node_input), encoding="utf-8")
         self.key_list = key_list
@@ -678,6 +688,37 @@ class Stack:
             raise RuntimeError(f"webhook registration answered {status}")
         self._say("controller ready; the base's Forgejo delivers its webhooks to the controller's Service")
 
+    def up_stream(self) -> None:
+        """The Stream: its host namespace and its vCluster."""
+        h = self.host
+        sns = h.stream_namespace
+        labels = {
+            f"{h.label_prefix}/stream": h.stream,
+            f"{h.label_prefix}/installation": h.installation,
+            f"{h.label_prefix}/lifecycle": "active",
+            f"{h.label_prefix}/uses-kernel": "true",
+            f"{h.label_prefix}/pool": "shared",
+            "app.kubernetes.io/part-of": h.namespace,
+        }
+        kubectl("create", "namespace", sns)
+        kubectl("label", "namespace", sns, *(f"{k}={v}" for k, v in labels.items()))
+        ring = load_ring_defaults()
+        stream_doc = build_synthetic_stream_doc(stream_name=h.stream, lifecycle="active", uses_kernel=True)
+        _, adapted, boundary = render_vcluster_and_boundary_charts(installation_doc=self.inst_doc, stream_doc=stream_doc, namespace=sns, ring_defaults=ring)
+        self.vc = LiveVClusterHandle(
+            namespace=sns,
+            stream_name=h.stream,
+            release_name=f"vc-{h.stream}",
+            entry_domain=str(self.inst_doc["installation"]["entry"]["domain"]),
+            work_dir=self.work,
+            timeout_seconds=300,
+        )
+        self.vc.create(adapted, chart_version=str(ring["vclusterChart"]["version"]))
+        # The vCluster syncs no pod before the host Service of its DNS (charts/boundary) has an address.
+        if not _apply_boundary_coredns_service_for_sandbox(self.vc, boundary, namespace=sns, release_name=f"vc-{h.stream}"):
+            raise RuntimeError("charts/boundary rendered no DNS Service for the Stream")
+        self._say(f"vCluster Stream {h.stream} ready in {sns}")
+
     # -- teardown ---------------------------------------------------------------------------------
 
     def down(self) -> list[str]:
@@ -694,6 +735,9 @@ class Stack:
             problems += self._forge_down()
         for fwd in self.forwards:
             fwd.close()
+        if self.vc is not None:
+            self.vc.stop_port_forward()
+            step("vcluster", ["vcluster", "delete", f"vc-{h.stream}", "-n", h.stream_namespace, "--delete-namespace=false"])
         step("kernel release", ["helm", "uninstall", "kernel", "-n", ns, "--wait", "--timeout", "180s"])
         for name in (h.stream_namespace, ns):
             step(f"namespace {name}", ["kubectl", "delete", "namespace", name, "--ignore-not-found", "--wait=true", "--timeout=420s"])
