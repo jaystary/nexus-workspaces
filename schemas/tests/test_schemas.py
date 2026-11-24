@@ -700,6 +700,11 @@ INVALID_FIXTURE_EXPECTATIONS: dict[str, tuple[str, set[str], tuple[Any, ...]]] =
         ("schema",),
     ),
     # contracts (22)
+    "contracts/identity-two-audiences.yaml": (
+        "contracts/identity.schema.json",
+        {"oneOf"},
+        ("samplePayloads", "workloadAssertion", "aud"),
+    ),
     "contracts/identity-static-secret-allowed.yaml": (
         "contracts/identity.schema.json",
         {"const"},
@@ -848,6 +853,11 @@ class SchemaSuiteTest(unittest.TestCase):
             id_c["humanTokens"]["workspace"]["groupScheme"], inst["identity"]["groupScheme"]
         )
         self.assertEqual(id_c["humanTokens"]["kernel"]["audience"], inst["core"]["kernelAudience"])
+        if id_c["provider"] == "keycloak-oidc":
+            # Keycloak 26.8.2 accepts a client assertion only with the realm issuer as sole audience.
+            self.assertEqual(
+                id_c["samplePayloads"]["workloadAssertion"]["aud"], id_c["discovery"]["issuer"]
+            )
 
         git_c = load_yaml(contracts_dir / "git.yaml")
         self.assertEqual(git_c["apiUrl"], inst["git"]["apiUrl"])
