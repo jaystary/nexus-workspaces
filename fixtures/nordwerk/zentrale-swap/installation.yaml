@@ -93,18 +93,18 @@ installation:
     "0":
       vclusterChart: oci://oci.alt-reg.nordwerk.example.org/mirror/charts/vcluster:0.37.7@sha256:1111111111111111111111111111111111111111111111111111111111111111
       boundaryChart: oci://oci.alt-reg.nordwerk.example.org/mirror/charts/boundary:0.1.0@sha256:2222222222222222222222222222222222222222222222222222222222222222
-      kubernetesVersion: 1.33.4
+      kubernetesVersion: 1.35.10
       images:
         vcluster: oci.alt-reg.nordwerk.example.org/mirror/loft-sh/vcluster-oss:0.37.7@sha256:3333333333333333333333333333333333333333333333333333333333333333
-        kubernetes: oci.alt-reg.nordwerk.example.org/mirror/loft-sh/kubernetes:1.33.4@sha256:4444444444444444444444444444444444444444444444444444444444444444
+        kubernetes: oci.alt-reg.nordwerk.example.org/mirror/loft-sh/kubernetes:1.35.10@sha256:4444444444444444444444444444444444444444444444444444444444444444
         coredns: oci.alt-reg.nordwerk.example.org/mirror/coredns/coredns:1.12.1@sha256:5555555555555555555555555555555555555555555555555555555555555555
     "1":
       vclusterChart: oci://oci.alt-reg.nordwerk.example.org/mirror/charts/vcluster:0.37.7@sha256:1111111111111111111111111111111111111111111111111111111111111111
       boundaryChart: oci://oci.alt-reg.nordwerk.example.org/mirror/charts/boundary:0.1.0@sha256:2222222222222222222222222222222222222222222222222222222222222222
-      kubernetesVersion: 1.33.4
+      kubernetesVersion: 1.35.10
       images:
         vcluster: oci.alt-reg.nordwerk.example.org/mirror/loft-sh/vcluster-oss:0.37.7@sha256:3333333333333333333333333333333333333333333333333333333333333333
-        kubernetes: oci.alt-reg.nordwerk.example.org/mirror/loft-sh/kubernetes:1.33.4@sha256:4444444444444444444444444444444444444444444444444444444444444444
+        kubernetes: oci.alt-reg.nordwerk.example.org/mirror/loft-sh/kubernetes:1.35.10@sha256:4444444444444444444444444444444444444444444444444444444444444444
         coredns: oci.alt-reg.nordwerk.example.org/mirror/coredns/coredns:1.12.1@sha256:5555555555555555555555555555555555555555555555555555555555555555
   sizes:
     small:

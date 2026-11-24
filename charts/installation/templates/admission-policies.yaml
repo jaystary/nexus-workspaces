@@ -1,0 +1,574 @@
+{{- /*
+Feature: WS3a
+Cluster-wide CEL ValidatingAdmissionPolicies and ValidatingAdmissionPolicyBindings:
+  - A1 Placement allow-list by pool & spec.nodeName guard (SPEC.md §§5.4, 5.5; W5, W22)
+  - A2 RuntimeClass enforcement by Stream runtime & pool (SPEC.md §§5.4, 5.5; W5, W22)
+  - A3 PriorityClass separation (SPEC.md §5.5; W5, W22, W23)
+  - A4 Service restrictions: no externalIPs/ExternalName/LoadBalancer/NodePort (SPEC.md §5.5; W5, W25)
+  - A5 Task label enforcement for usesKernel Streams & betrieb reservation; Task-id regex ^[a-z0-9]([a-z0-9._-]{0,61}[a-z0-9])?$ (Vorschlag) (SPEC.md §5.5, D14; W5, W12)
+  - A6 Stream namespace deletion guard requiring deletion-approved="true" (Vorschlag) (SPEC.md §§4.6, 5.5; W37)
+  - A7 Synced pod terminationGracePeriodSeconds cap <= 30 Vorschlag (SPEC.md §5.5; W5, W30)
+  - A8 Synced workload full Kubernetes restricted PSS + csi.spiffe.io read-only CSI allow-list (SPEC.md §§5.3, 5.5, 5.7; W5, W17, U23)
+  - Delivery namespace Secret guard scoping controller.serviceAccount to workspace-cluster-<stream> (Vorschlag, ^[a-z]([a-z0-9-]{0,33}[a-z0-9])?$) cluster Secrets with matching data.server URL (SPEC.md §§5.5, 5.6, 7.3; W6, W31)
+  - Syncer ServiceAccount enforcement (vc-<stream> / vc-vc-<stream>, unverified): syncer SA must always carry vcluster.loft.sh/managed-by: vc-<stream> (SPEC.md §§5.4, 5.5; W22)
+*/ -}}
+{{- $prefix := include "installation.validatedLabelPrefix" . -}}
+{{- $deliveryNs := required "installation.delivery.namespace is required" .Values.installation.delivery.namespace -}}
+{{- include "installation.validateDnsLabel" (dict "name" "installation.delivery.namespace" "value" $deliveryNs) -}}
+{{- $controllerNs := required "installation.controller.namespace is required" .Values.installation.controller.namespace -}}
+{{- include "installation.validateDnsLabel" (dict "name" "installation.controller.namespace" "value" $controllerNs) -}}
+{{- $controllerSa := required "installation.controller.serviceAccount is required" .Values.installation.controller.serviceAccount -}}
+{{- include "installation.validateDnsSubdomain" (dict "name" "installation.controller.serviceAccount" "value" $controllerSa) -}}
+{{- $sandboxedRuntime := required "installation.runtimes.sandboxed is required" .Values.installation.runtimes.sandboxed -}}
+{{- include "installation.validateDnsSubdomain" (dict "name" "installation.runtimes.sandboxed" "value" $sandboxedRuntime) -}}
+{{- $allowedRuntimesCel := include "installation.validatedAllowedRuntimesCelList" . -}}
+{{- $cpPc := include "installation.controlPlanePriorityClassName" . -}}
+{{- $wlPc := include "installation.workloadPriorityClassName" . -}}
+
+{{- $streamLabelKey := printf "%s/stream" $prefix -}}
+{{- $poolLabelKey := printf "%s/pool" $prefix -}}
+{{- $runtimeLabelKey := printf "%s/runtime" $prefix -}}
+{{- $usesKernelLabelKey := printf "%s/uses-kernel" $prefix -}}
+{{- $taskLabelKey := printf "%s/task" $prefix -}}
+{{- $deletionApprovedLabelKey := printf "%s/deletion-approved" $prefix -}}
+
+{{- $cpNodeSelectorCel := include "installation.nodeSelectorCelCondition" (dict "name" "installation.pools.controlPlane.nodeSelector" "selector" .Values.installation.pools.controlPlane.nodeSelector "labelPrefix" $prefix "mapExpr" "variables.nodeSelector") -}}
+{{- $sharedNodeSelectorCel := include "installation.nodeSelectorCelCondition" (dict "name" "installation.pools.shared.nodeSelector" "selector" .Values.installation.pools.shared.nodeSelector "labelPrefix" $prefix "mapExpr" "variables.nodeSelector") -}}
+{{- $sharedUsesPoolKey := include "installation.nodeSelectorHasKey" (dict "selector" .Values.installation.pools.shared.nodeSelector "labelPrefix" $prefix "key" $poolLabelKey) -}}
+{{- $cpUsesPoolKey := include "installation.nodeSelectorHasKey" (dict "selector" .Values.installation.pools.controlPlane.nodeSelector "labelPrefix" $prefix "key" $poolLabelKey) -}}
+
+{{- $controllerUsername := printf "system:serviceaccount:%s:%s" $controllerNs $controllerSa }}
+{{/* =========================================================================
+    A1: Placement allow-list by pool and spec.nodeName guard
+   ========================================================================= */ -}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: workspace-admission-a1-placement
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchExpressions:
+        - key: {{ $streamLabelKey | quote }}
+          operator: Exists
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  variables:
+    - name: nsLabels
+      expression: "has(namespaceObject.metadata.labels) ? namespaceObject.metadata.labels : {}"
+    - name: streamName
+      expression: {{ printf "(%s in variables.nsLabels) ? variables.nsLabels[%s] : \"\"" ($streamLabelKey | toJson) ($streamLabelKey | toJson) | quote }}
+    - name: pool
+      expression: {{ printf "(%s in variables.nsLabels) ? variables.nsLabels[%s] : \"\"" ($poolLabelKey | toJson) ($poolLabelKey | toJson) | quote }}
+    - name: hasMarker
+      expression: "has(object.metadata.labels) && \"vcluster.loft.sh/managed-by\" in object.metadata.labels"
+    - name: nodeSelector
+      expression: "has(object.spec.nodeSelector) ? object.spec.nodeSelector : {}"
+    - name: matchesControlPlane
+      expression: {{ $cpNodeSelectorCel | quote }}
+    - name: matchesShared
+      expression: {{ $sharedNodeSelectorCel | quote }}
+    - name: matchesOwn
+      expression: {{ printf "(%s in variables.nodeSelector && variables.nodeSelector[%s] == variables.streamName)" ($poolLabelKey | toJson) ($poolLabelKey | toJson) | quote }}
+  validations:
+    - expression: "variables.streamName != \"\" && namespaceObject.metadata.name == \"stream-\" + variables.streamName && variables.pool in [\"shared\", \"own\"]"
+      message: "A1 placement: Stream namespace must declare valid stream name and pool label (shared or own)."
+      reason: Forbidden
+    - expression: "(!(request.userInfo.username in [\"system:serviceaccount:\" + namespaceObject.metadata.name + \":vc-\" + variables.streamName, \"system:serviceaccount:\" + namespaceObject.metadata.name + \":vc-vc-\" + variables.streamName]) || variables.hasMarker) && (!variables.hasMarker || object.metadata.labels[\"vcluster.loft.sh/managed-by\"] == \"vc-\" + variables.streamName) && (request.operation != \"UPDATE\" || (oldObject != null && ((has(oldObject.metadata.labels) && \"vcluster.loft.sh/managed-by\" in oldObject.metadata.labels) == variables.hasMarker) && (!variables.hasMarker || object.metadata.labels[\"vcluster.loft.sh/managed-by\"] == oldObject.metadata.labels[\"vcluster.loft.sh/managed-by\"])))"
+      message: "A1 placement: synced pod marker label vcluster.loft.sh/managed-by must be present for syncer requests, match vc-<stream>, and stay immutable on update."
+      reason: Forbidden
+    - expression: "(!has(object.spec.nodeName) || object.spec.nodeName == \"\") || (request.operation == \"UPDATE\" && oldObject != null && has(oldObject.spec.nodeName) && oldObject.spec.nodeName != \"\" && object.spec.nodeName == oldObject.spec.nodeName)"
+      message: "A1 placement: pods in Stream namespaces must not set or mutate spec.nodeName."
+      reason: Forbidden
+    - expression: {{ printf "variables.hasMarker ? (variables.pool == \"shared\" ? (variables.matchesShared%s) : (variables.matchesOwn && !variables.matchesControlPlane && !variables.matchesShared)) : (variables.matchesControlPlane%s)" (ternary "" (printf " && !(%s in variables.nodeSelector)" ($poolLabelKey | toJson)) (eq $sharedUsesPoolKey "true")) (ternary "" (printf " && !(%s in variables.nodeSelector)" ($poolLabelKey | toJson)) (eq $cpUsesPoolKey "true")) | quote }}
+      message: "A1 placement: pod nodeSelector must match the Stream's assigned pool (shared or own for synced pods, controlPlane for layer-owned pods)."
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: workspace-admission-a1-placement
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+spec:
+  policyName: workspace-admission-a1-placement
+  validationActions:
+    - Deny
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+        - key: {{ $streamLabelKey | quote }}
+          operator: Exists
+---
+{{/* =========================================================================
+    A2: RuntimeClass enforcement
+   ========================================================================= */ -}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: workspace-admission-a2-runtime
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchExpressions:
+        - key: {{ $streamLabelKey | quote }}
+          operator: Exists
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  variables:
+    - name: nsLabels
+      expression: "has(namespaceObject.metadata.labels) ? namespaceObject.metadata.labels : {}"
+    - name: streamName
+      expression: {{ printf "(%s in variables.nsLabels) ? variables.nsLabels[%s] : \"\"" ($streamLabelKey | toJson) ($streamLabelKey | toJson) | quote }}
+    - name: pool
+      expression: {{ printf "(%s in variables.nsLabels) ? variables.nsLabels[%s] : \"\"" ($poolLabelKey | toJson) ($poolLabelKey | toJson) | quote }}
+    - name: runtime
+      expression: {{ printf "(%s in variables.nsLabels) ? variables.nsLabels[%s] : \"\"" ($runtimeLabelKey | toJson) ($runtimeLabelKey | toJson) | quote }}
+    - name: hasMarker
+      expression: "has(object.metadata.labels) && \"vcluster.loft.sh/managed-by\" in object.metadata.labels"
+    - name: rc
+      expression: "(has(object.spec.runtimeClassName) && object.spec.runtimeClassName != \"\") ? object.spec.runtimeClassName : \"\""
+  validations:
+    - expression: "variables.streamName != \"\" && namespaceObject.metadata.name == \"stream-\" + variables.streamName && variables.pool in [\"shared\", \"own\"] && variables.runtime in [\"default\", \"sandboxed\"]"
+      message: "A2 runtime: Stream namespace must declare valid stream name, pool, and runtime labels."
+      reason: Forbidden
+    - expression: "(!(request.userInfo.username in [\"system:serviceaccount:\" + namespaceObject.metadata.name + \":vc-\" + variables.streamName, \"system:serviceaccount:\" + namespaceObject.metadata.name + \":vc-vc-\" + variables.streamName]) || variables.hasMarker) && (!variables.hasMarker || object.metadata.labels[\"vcluster.loft.sh/managed-by\"] == \"vc-\" + variables.streamName) && (request.operation != \"UPDATE\" || (oldObject != null && ((has(oldObject.metadata.labels) && \"vcluster.loft.sh/managed-by\" in oldObject.metadata.labels) == variables.hasMarker) && (!variables.hasMarker || object.metadata.labels[\"vcluster.loft.sh/managed-by\"] == oldObject.metadata.labels[\"vcluster.loft.sh/managed-by\"])))"
+      message: "A2 runtime: synced pod marker label vcluster.loft.sh/managed-by must be present for syncer requests, match vc-<stream>, and stay immutable on update."
+      reason: Forbidden
+    - expression: {{ printf "variables.hasMarker ? (variables.runtime == \"sandboxed\" ? variables.rc == %s : (variables.pool == \"own\" ? (variables.rc == \"\" || (variables.rc in %s && variables.rc != %s)) : (variables.rc == \"\" || variables.rc in %s))) : (variables.rc == \"\" || (variables.rc in %s && variables.rc != %s))" ($sandboxedRuntime | toJson) $allowedRuntimesCel ($sandboxedRuntime | toJson) $allowedRuntimesCel $allowedRuntimesCel ($sandboxedRuntime | toJson) | quote }}
+      message: "A2 runtime: pod runtimeClassName violates Stream runtime and pool policy."
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: workspace-admission-a2-runtime
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+spec:
+  policyName: workspace-admission-a2-runtime
+  validationActions:
+    - Deny
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+        - key: {{ $streamLabelKey | quote }}
+          operator: Exists
+---
+{{/* =========================================================================
+    A3: PriorityClass separation
+   ========================================================================= */ -}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: workspace-admission-a3-priority
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchExpressions:
+        - key: {{ $streamLabelKey | quote }}
+          operator: Exists
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  variables:
+    - name: nsLabels
+      expression: "has(namespaceObject.metadata.labels) ? namespaceObject.metadata.labels : {}"
+    - name: streamName
+      expression: {{ printf "(%s in variables.nsLabels) ? variables.nsLabels[%s] : \"\"" ($streamLabelKey | toJson) ($streamLabelKey | toJson) | quote }}
+    - name: hasMarker
+      expression: "has(object.metadata.labels) && \"vcluster.loft.sh/managed-by\" in object.metadata.labels"
+    - name: pc
+      expression: "(has(object.spec.priorityClassName) && object.spec.priorityClassName != \"\") ? object.spec.priorityClassName : \"\""
+  validations:
+    - expression: "variables.streamName != \"\" && namespaceObject.metadata.name == \"stream-\" + variables.streamName"
+      message: "A3 priority: Stream namespace must declare a valid stream label matching stream-<name>."
+      reason: Forbidden
+    - expression: "(!(request.userInfo.username in [\"system:serviceaccount:\" + namespaceObject.metadata.name + \":vc-\" + variables.streamName, \"system:serviceaccount:\" + namespaceObject.metadata.name + \":vc-vc-\" + variables.streamName]) || variables.hasMarker) && (!variables.hasMarker || object.metadata.labels[\"vcluster.loft.sh/managed-by\"] == \"vc-\" + variables.streamName) && (request.operation != \"UPDATE\" || (oldObject != null && ((has(oldObject.metadata.labels) && \"vcluster.loft.sh/managed-by\" in oldObject.metadata.labels) == variables.hasMarker) && (!variables.hasMarker || object.metadata.labels[\"vcluster.loft.sh/managed-by\"] == oldObject.metadata.labels[\"vcluster.loft.sh/managed-by\"])))"
+      message: "A3 priority: synced pod marker label vcluster.loft.sh/managed-by must be present for syncer requests, match vc-<stream>, and stay immutable on update."
+      reason: Forbidden
+    - expression: {{ printf "variables.hasMarker ? variables.pc == %s : variables.pc == %s" ($wlPc | toJson) ($cpPc | toJson) | quote }}
+      message: "A3 priority: synced pods must use workspace-workload and only layer-owned pods may use workspace-control-plane."
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: workspace-admission-a3-priority
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+spec:
+  policyName: workspace-admission-a3-priority
+  validationActions:
+    - Deny
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+        - key: {{ $streamLabelKey | quote }}
+          operator: Exists
+---
+{{/* =========================================================================
+    A4: Service restrictions (W25)
+   ========================================================================= */ -}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: workspace-admission-a4-services
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchExpressions:
+        - key: {{ $streamLabelKey | quote }}
+          operator: Exists
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["services"]
+  validations:
+    - expression: "!has(object.spec.externalIPs) || size(object.spec.externalIPs) == 0"
+      message: "A4 services: Services in Stream namespaces must not set spec.externalIPs."
+      reason: Forbidden
+    - expression: "(!has(object.spec.type) || object.spec.type == \"\" || object.spec.type == \"ClusterIP\") && (!has(object.spec.externalName) || object.spec.externalName == \"\")"
+      message: "A4 services: Services in Stream namespaces must be type ClusterIP (ExternalName, LoadBalancer, and NodePort are forbidden)."
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: workspace-admission-a4-services
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+spec:
+  policyName: workspace-admission-a4-services
+  validationActions:
+    - Deny
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+        - key: {{ $streamLabelKey | quote }}
+          operator: Exists
+---
+{{/* =========================================================================
+    A5: Task label enforcement (D14, W12)
+   ========================================================================= */ -}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: workspace-admission-a5-task-label
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchExpressions:
+        - key: {{ $streamLabelKey | quote }}
+          operator: Exists
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  variables:
+    - name: nsLabels
+      expression: "has(namespaceObject.metadata.labels) ? namespaceObject.metadata.labels : {}"
+    - name: streamName
+      expression: {{ printf "(%s in variables.nsLabels) ? variables.nsLabels[%s] : \"\"" ($streamLabelKey | toJson) ($streamLabelKey | toJson) | quote }}
+    - name: usesKernel
+      expression: {{ printf "(%s in variables.nsLabels) ? variables.nsLabels[%s] : \"\"" ($usesKernelLabelKey | toJson) ($usesKernelLabelKey | toJson) | quote }}
+    - name: hasMarker
+      expression: "has(object.metadata.labels) && \"vcluster.loft.sh/managed-by\" in object.metadata.labels"
+    - name: hasTask
+      expression: {{ printf "has(object.metadata.labels) && %s in object.metadata.labels" ($taskLabelKey | toJson) | quote }}
+    - name: task
+      expression: {{ printf "variables.hasTask ? object.metadata.labels[%s] : \"\"" ($taskLabelKey | toJson) | quote }}
+  validations:
+    - expression: "variables.streamName != \"\" && namespaceObject.metadata.name == \"stream-\" + variables.streamName && variables.usesKernel in [\"true\", \"false\"]"
+      message: "A5 task label: Stream namespace must declare valid stream name and uses-kernel label (true or false)."
+      reason: Forbidden
+    - expression: "(!(request.userInfo.username in [\"system:serviceaccount:\" + namespaceObject.metadata.name + \":vc-\" + variables.streamName, \"system:serviceaccount:\" + namespaceObject.metadata.name + \":vc-vc-\" + variables.streamName]) || variables.hasMarker) && (!variables.hasMarker || object.metadata.labels[\"vcluster.loft.sh/managed-by\"] == \"vc-\" + variables.streamName) && (request.operation != \"UPDATE\" || (oldObject != null && ((has(oldObject.metadata.labels) && \"vcluster.loft.sh/managed-by\" in oldObject.metadata.labels) == variables.hasMarker) && (!variables.hasMarker || object.metadata.labels[\"vcluster.loft.sh/managed-by\"] == oldObject.metadata.labels[\"vcluster.loft.sh/managed-by\"])))"
+      message: "A5 task label: synced pod marker label vcluster.loft.sh/managed-by must be present for syncer requests, match vc-<stream>, and stay immutable on update."
+      reason: Forbidden
+    - expression: "variables.hasMarker ? (variables.usesKernel == \"false\" || (variables.hasTask && variables.task != \"betrieb\" && variables.task.matches(\"^[a-z0-9]([a-z0-9._-]{0,61}[a-z0-9])?$\"))) : (variables.hasTask && variables.task == \"betrieb\")"
+      message: "A5 task label: synced pods in usesKernel Streams require a valid non-betrieb Task label; layer-owned pods require betrieb."
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: workspace-admission-a5-task-label
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+spec:
+  policyName: workspace-admission-a5-task-label
+  validationActions:
+    - Deny
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+        - key: {{ $streamLabelKey | quote }}
+          operator: Exists
+---
+{{/* =========================================================================
+    A6: Stream namespace deletion guard (W37)
+   ========================================================================= */ -}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: workspace-admission-a6-namespace-guard
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchExpressions:
+        - key: {{ $streamLabelKey | quote }}
+          operator: Exists
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["DELETE"]
+        resources: ["namespaces"]
+  validations:
+    - expression: {{ printf "oldObject != null && (!(has(oldObject.metadata.labels) && %s in oldObject.metadata.labels) || (%s in oldObject.metadata.labels && oldObject.metadata.labels[%s] == \"true\"))" ($streamLabelKey | toJson) ($deletionApprovedLabelKey | toJson) ($deletionApprovedLabelKey | toJson) | quote }}
+      message: "A6 namespace guard: deleting a Stream namespace requires the deletion-approved=true label."
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: workspace-admission-a6-namespace-guard
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+spec:
+  policyName: workspace-admission-a6-namespace-guard
+  validationActions:
+    - Deny
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+        - key: {{ $streamLabelKey | quote }}
+          operator: Exists
+---
+{{/* =========================================================================
+    A7: Synced pod termination grace period cap <= 30s Vorschlag (W30)
+   ========================================================================= */ -}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: workspace-admission-a7-grace-period
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchExpressions:
+        - key: {{ $streamLabelKey | quote }}
+          operator: Exists
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  variables:
+    - name: nsLabels
+      expression: "has(namespaceObject.metadata.labels) ? namespaceObject.metadata.labels : {}"
+    - name: streamName
+      expression: {{ printf "(%s in variables.nsLabels) ? variables.nsLabels[%s] : \"\"" ($streamLabelKey | toJson) ($streamLabelKey | toJson) | quote }}
+    - name: hasMarker
+      expression: "has(object.metadata.labels) && \"vcluster.loft.sh/managed-by\" in object.metadata.labels"
+  validations:
+    - expression: "variables.streamName != \"\" && namespaceObject.metadata.name == \"stream-\" + variables.streamName"
+      message: "A7 grace period: Stream namespace must declare a valid stream label matching stream-<name>."
+      reason: Forbidden
+    - expression: "(!(request.userInfo.username in [\"system:serviceaccount:\" + namespaceObject.metadata.name + \":vc-\" + variables.streamName, \"system:serviceaccount:\" + namespaceObject.metadata.name + \":vc-vc-\" + variables.streamName]) || variables.hasMarker) && (!variables.hasMarker || object.metadata.labels[\"vcluster.loft.sh/managed-by\"] == \"vc-\" + variables.streamName) && (request.operation != \"UPDATE\" || (oldObject != null && ((has(oldObject.metadata.labels) && \"vcluster.loft.sh/managed-by\" in oldObject.metadata.labels) == variables.hasMarker) && (!variables.hasMarker || object.metadata.labels[\"vcluster.loft.sh/managed-by\"] == oldObject.metadata.labels[\"vcluster.loft.sh/managed-by\"])))"
+      message: "A7 grace period: synced pod marker label vcluster.loft.sh/managed-by must be present for syncer requests, match vc-<stream>, and stay immutable on update."
+      reason: Forbidden
+    - expression: "!variables.hasMarker || (has(object.spec.terminationGracePeriodSeconds) && object.spec.terminationGracePeriodSeconds >= 0 && object.spec.terminationGracePeriodSeconds <= 30)"
+      message: "A7 grace period: synced pods must set spec.terminationGracePeriodSeconds between 0 and 30 seconds."
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: workspace-admission-a7-grace-period
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+spec:
+  policyName: workspace-admission-a7-grace-period
+  validationActions:
+    - Deny
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+        - key: {{ $streamLabelKey | quote }}
+          operator: Exists
+---
+{{/* =========================================================================
+    A8: Synced workload full Kubernetes restricted PSS + csi.spiffe.io read-only CSI allow-list
+   ========================================================================= */ -}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: workspace-admission-a8-pod-security-csi
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchExpressions:
+        - key: {{ $streamLabelKey | quote }}
+          operator: Exists
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods", "pods/ephemeralcontainers"]
+  variables:
+    - name: nsLabels
+      expression: "has(namespaceObject.metadata.labels) ? namespaceObject.metadata.labels : {}"
+    - name: streamName
+      expression: {{ printf "(%s in variables.nsLabels) ? variables.nsLabels[%s] : \"\"" ($streamLabelKey | toJson) ($streamLabelKey | toJson) | quote }}
+    - name: hasMarker
+      expression: "has(object.metadata.labels) && \"vcluster.loft.sh/managed-by\" in object.metadata.labels"
+    - name: stdContainers
+      expression: "(has(object.spec.containers) ? object.spec.containers : []) + (has(object.spec.initContainers) ? object.spec.initContainers : [])"
+    - name: ephContainers
+      expression: "has(object.spec.ephemeralContainers) ? object.spec.ephemeralContainers : []"
+    - name: podRunAsNonRoot
+      expression: "has(object.spec.securityContext) && has(object.spec.securityContext.runAsNonRoot) && object.spec.securityContext.runAsNonRoot == true"
+    - name: podSeccompValid
+      expression: "has(object.spec.securityContext) && has(object.spec.securityContext.seccompProfile) && has(object.spec.securityContext.seccompProfile.type) && object.spec.securityContext.seccompProfile.type in [\"RuntimeDefault\", \"Localhost\"]"
+  validations:
+    - expression: "variables.streamName != \"\" && namespaceObject.metadata.name == \"stream-\" + variables.streamName && (!(request.userInfo.username in [\"system:serviceaccount:\" + namespaceObject.metadata.name + \":vc-\" + variables.streamName, \"system:serviceaccount:\" + namespaceObject.metadata.name + \":vc-vc-\" + variables.streamName]) || variables.hasMarker) && (!variables.hasMarker || object.metadata.labels[\"vcluster.loft.sh/managed-by\"] == \"vc-\" + variables.streamName) && (request.operation != \"UPDATE\" || (oldObject != null && ((has(oldObject.metadata.labels) && \"vcluster.loft.sh/managed-by\" in oldObject.metadata.labels) == variables.hasMarker) && (!variables.hasMarker || object.metadata.labels[\"vcluster.loft.sh/managed-by\"] == oldObject.metadata.labels[\"vcluster.loft.sh/managed-by\"])))"
+      message: "A8 pod security: Stream namespace and synced pod marker label must be valid, present for syncer requests, and immutable."
+      reason: Forbidden
+    - expression: "!variables.hasMarker || ((!has(object.spec.hostNetwork) || !object.spec.hostNetwork) && (!has(object.spec.hostPID) || !object.spec.hostPID) && (!has(object.spec.hostIPC) || !object.spec.hostIPC))"
+      message: "A8 pod security: synced pods must not enable hostNetwork, hostPID, or hostIPC."
+      reason: Forbidden
+    - expression: "!variables.hasMarker || (variables.stdContainers.all(c, !has(c.ports) || c.ports.all(p, !has(p.hostPort) || p.hostPort == 0)) && variables.ephContainers.all(c, !has(c.ports) || c.ports.all(p, !has(p.hostPort) || p.hostPort == 0)))"
+      message: "A8 pod security: synced pods must not declare container hostPort bindings."
+      reason: Forbidden
+    - expression: "!variables.hasMarker || ((!has(object.spec.securityContext) || !has(object.spec.securityContext.windowsOptions) || !has(object.spec.securityContext.windowsOptions.hostProcess) || !object.spec.securityContext.windowsOptions.hostProcess) && variables.stdContainers.all(c, (!has(c.securityContext) || !has(c.securityContext.privileged) || !c.securityContext.privileged) && has(c.securityContext) && has(c.securityContext.allowPrivilegeEscalation) && c.securityContext.allowPrivilegeEscalation == false && (!has(c.securityContext.windowsOptions) || !has(c.securityContext.windowsOptions.hostProcess) || !c.securityContext.windowsOptions.hostProcess)) && variables.ephContainers.all(c, (!has(c.securityContext) || !has(c.securityContext.privileged) || !c.securityContext.privileged) && has(c.securityContext) && has(c.securityContext.allowPrivilegeEscalation) && c.securityContext.allowPrivilegeEscalation == false && (!has(c.securityContext.windowsOptions) || !has(c.securityContext.windowsOptions.hostProcess) || !c.securityContext.windowsOptions.hostProcess)))"
+      message: "A8 pod security: synced pod containers must set allowPrivilegeEscalation=false and forbid privileged or hostProcess mode."
+      reason: Forbidden
+    - expression: "!variables.hasMarker || (variables.stdContainers.all(c, has(c.securityContext) && has(c.securityContext.capabilities) && has(c.securityContext.capabilities.drop) && \"ALL\" in c.securityContext.capabilities.drop && (!has(c.securityContext.capabilities.add) || size(c.securityContext.capabilities.add) == 0)) && variables.ephContainers.all(c, has(c.securityContext) && has(c.securityContext.capabilities) && has(c.securityContext.capabilities.drop) && \"ALL\" in c.securityContext.capabilities.drop && (!has(c.securityContext.capabilities.add) || size(c.securityContext.capabilities.add) == 0)))"
+      message: "A8 pod security: synced pod containers must drop ALL capabilities and add none."
+      reason: Forbidden
+    - expression: "!variables.hasMarker || ((!has(object.spec.securityContext) || !has(object.spec.securityContext.runAsNonRoot) || object.spec.securityContext.runAsNonRoot == true) && (!has(object.spec.securityContext) || !has(object.spec.securityContext.runAsUser) || object.spec.securityContext.runAsUser != 0) && variables.stdContainers.all(c, ((has(c.securityContext) && has(c.securityContext.runAsNonRoot)) ? c.securityContext.runAsNonRoot == true : variables.podRunAsNonRoot) && (!has(c.securityContext) || !has(c.securityContext.runAsUser) || c.securityContext.runAsUser != 0)) && variables.ephContainers.all(c, ((has(c.securityContext) && has(c.securityContext.runAsNonRoot)) ? c.securityContext.runAsNonRoot == true : variables.podRunAsNonRoot) && (!has(c.securityContext) || !has(c.securityContext.runAsUser) || c.securityContext.runAsUser != 0)))"
+      message: "A8 pod security: synced pods must run as non-root (runAsNonRoot=true and runAsUser!=0)."
+      reason: Forbidden
+    - expression: "!variables.hasMarker || ((!has(object.spec.securityContext) || !has(object.spec.securityContext.seccompProfile) || variables.podSeccompValid) && variables.stdContainers.all(c, (has(c.securityContext) && has(c.securityContext.seccompProfile)) ? (has(c.securityContext.seccompProfile.type) && c.securityContext.seccompProfile.type in [\"RuntimeDefault\", \"Localhost\"]) : variables.podSeccompValid) && variables.ephContainers.all(c, (has(c.securityContext) && has(c.securityContext.seccompProfile)) ? (has(c.securityContext.seccompProfile.type) && c.securityContext.seccompProfile.type in [\"RuntimeDefault\", \"Localhost\"]) : variables.podSeccompValid))"
+      message: "A8 pod security: synced pods must enforce seccompProfile type RuntimeDefault or Localhost."
+      reason: Forbidden
+    - expression: "!variables.hasMarker || ((!has(object.spec.securityContext) || !has(object.spec.securityContext.sysctls) || object.spec.securityContext.sysctls.all(s, s.name in [\"kernel.shm_rmid_forced\", \"net.ipv4.ip_local_port_range\", \"net.ipv4.ip_unprivileged_port_start\", \"net.ipv4.tcp_syncookies\", \"net.ipv4.ping_group_range\", \"net.ipv4.ip_local_reserved_ports\", \"net.ipv4.tcp_keepalive_time\", \"net.ipv4.tcp_fin_timeout\", \"net.ipv4.tcp_keepalive_intvl\", \"net.ipv4.tcp_keepalive_probes\", \"net.ipv4.tcp_rmem\", \"net.ipv4.tcp_wmem\"])) && variables.stdContainers.all(c, !has(c.securityContext) || !has(c.securityContext.procMount) || c.securityContext.procMount == \"\" || c.securityContext.procMount == \"Default\") && variables.ephContainers.all(c, !has(c.securityContext) || !has(c.securityContext.procMount) || c.securityContext.procMount == \"\" || c.securityContext.procMount == \"Default\"))"
+      message: "A8 pod security: synced pods must allow only safe sysctls and Default procMount."
+      reason: Forbidden
+    - expression: "!variables.hasMarker || ((!has(object.spec.securityContext) || !has(object.spec.securityContext.seLinuxOptions) || ((!has(object.spec.securityContext.seLinuxOptions.type) || object.spec.securityContext.seLinuxOptions.type in [\"\", \"container_t\", \"container_init_t\", \"container_kvm_t\"]) && (!has(object.spec.securityContext.seLinuxOptions.user) || object.spec.securityContext.seLinuxOptions.user == \"\") && (!has(object.spec.securityContext.seLinuxOptions.role) || object.spec.securityContext.seLinuxOptions.role == \"\"))) && (!has(object.spec.securityContext) || !has(object.spec.securityContext.appArmorProfile) || (has(object.spec.securityContext.appArmorProfile.type) && object.spec.securityContext.appArmorProfile.type in [\"RuntimeDefault\", \"Localhost\"])) && (!has(object.metadata.annotations) || object.metadata.annotations.all(k, !k.startsWith(\"container.apparmor.security.beta.kubernetes.io/\") || object.metadata.annotations[k] == \"runtime/default\" || object.metadata.annotations[k].startsWith(\"localhost/\"))) && variables.stdContainers.all(c, (!has(c.securityContext) || !has(c.securityContext.seLinuxOptions) || ((!has(c.securityContext.seLinuxOptions.type) || c.securityContext.seLinuxOptions.type in [\"\", \"container_t\", \"container_init_t\", \"container_kvm_t\"]) && (!has(c.securityContext.seLinuxOptions.user) || c.securityContext.seLinuxOptions.user == \"\") && (!has(c.securityContext.seLinuxOptions.role) || c.securityContext.seLinuxOptions.role == \"\"))) && (!has(c.securityContext) || !has(c.securityContext.appArmorProfile) || (has(c.securityContext.appArmorProfile.type) && c.securityContext.appArmorProfile.type in [\"RuntimeDefault\", \"Localhost\"]))) && variables.ephContainers.all(c, (!has(c.securityContext) || !has(c.securityContext.seLinuxOptions) || ((!has(c.securityContext.seLinuxOptions.type) || c.securityContext.seLinuxOptions.type in [\"\", \"container_t\", \"container_init_t\", \"container_kvm_t\"]) && (!has(c.securityContext.seLinuxOptions.user) || c.securityContext.seLinuxOptions.user == \"\") && (!has(c.securityContext.seLinuxOptions.role) || c.securityContext.seLinuxOptions.role == \"\"))) && (!has(c.securityContext) || !has(c.securityContext.appArmorProfile) || (has(c.securityContext.appArmorProfile.type) && c.securityContext.appArmorProfile.type in [\"RuntimeDefault\", \"Localhost\"]))))"
+      message: "A8 pod security: synced pods must comply with restricted SELinux and AppArmor constraints."
+      reason: Forbidden
+    - expression: "!variables.hasMarker || !has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.hostPath) && (!has(v.csi) || (has(v.csi.driver) && v.csi.driver == \"csi.spiffe.io\" && has(v.csi.readOnly) && v.csi.readOnly == true && !has(v.csi.nodePublishSecretRef))) && (has(v.configMap) || has(v.downwardAPI) || has(v.emptyDir) || has(v.ephemeral) || has(v.persistentVolumeClaim) || has(v.projected) || has(v.secret) || has(v.csi)))"
+      message: "A8 pod security: synced pods may mount only restricted volume types and read-only csi.spiffe.io CSI volumes."
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: workspace-admission-a8-pod-security-csi
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+spec:
+  policyName: workspace-admission-a8-pod-security-csi
+  validationActions:
+    - Deny
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+        - key: {{ $streamLabelKey | quote }}
+          operator: Exists
+---
+{{/* =========================================================================
+    Delivery Namespace Secret-Guard VAP (SPEC.md §§5.5, 5.6; W6, W31)
+   ========================================================================= */ -}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: workspace-admission-delivery-secrets
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ $deliveryNs | quote }}
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["secrets"]
+  matchConditions:
+    - name: is-workspace-controller
+      expression: {{ printf "request.namespace == %s && request.userInfo.username == %s" ($deliveryNs | toJson) ($controllerUsername | toJson) | quote }}
+{{- /*
+shortcut: Kubernetes ValidatingAdmissionPolicy CEL does not enable cel-go ext.Encoders
+(base64.encode/decode), and Secret.data values arrive as base64 strings (with stringData
+already merged into data before VAP runs). Verify the exact base64 prefix of "https://vc-"
+followed by [a-z] ("aHR0cHM6Ly92Yy1"), exact encoded length for "https://vc-<n>.stream-<n>.svc:443",
+and exact mod-3 aligned ".svc:443" suffix; replace with full string equality once Kubernetes CEL
+exposes base64 decoding.
+*/}}
+  variables:
+    - name: newNameValid
+      expression: "object != null && object.metadata.name.matches(\"^workspace-cluster-[a-z]([a-z0-9-]{0,33}[a-z0-9])?$\")"
+    - name: newStreamLen
+      expression: "variables.newNameValid ? size(object.metadata.name.substring(18)) : 0"
+    - name: newServerValid
+      expression: "variables.newNameValid && has(object.data) && \"server\" in object.data && object.data[\"server\"].startsWith(\"aHR0cHM6Ly92Yy1\") && size(object.data[\"server\"]) == ((27 + 2 * variables.newStreamLen + 2) / 3) * 4 && ((variables.newStreamLen % 3 == 0 && object.data[\"server\"].endsWith(\"dmM6NDQz\")) || (variables.newStreamLen % 3 == 1 && object.data[\"server\"].endsWith(\"LnN2Yzo0NDM=\")) || (variables.newStreamLen % 3 == 2 && object.data[\"server\"].endsWith(\"c3ZjOjQ0Mw==\")))"
+    - name: newValid
+      expression: "variables.newNameValid && has(object.metadata.labels) && \"argocd.argoproj.io/secret-type\" in object.metadata.labels && object.metadata.labels[\"argocd.argoproj.io/secret-type\"] == \"cluster\" && variables.newServerValid"
+    - name: oldValid
+      expression: "oldObject != null && oldObject.metadata.name.matches(\"^workspace-cluster-[a-z]([a-z0-9-]{0,33}[a-z0-9])?$\") && has(oldObject.metadata.labels) && \"argocd.argoproj.io/secret-type\" in oldObject.metadata.labels && oldObject.metadata.labels[\"argocd.argoproj.io/secret-type\"] == \"cluster\""
+  validations:
+    - expression: "(request.operation == \"CREATE\" && variables.newValid) || (request.operation == \"UPDATE\" && variables.oldValid && variables.newValid) || (request.operation == \"DELETE\" && variables.oldValid)"
+      message: "Delivery Secret guard: workspace controller may only create, update, or delete workspace-cluster-<stream> cluster Secrets targeting https://vc-<stream>.stream-<stream>.svc:443."
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: workspace-admission-delivery-secrets
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+spec:
+  policyName: workspace-admission-delivery-secrets
+  validationActions:
+    - Deny
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ $deliveryNs | quote }}

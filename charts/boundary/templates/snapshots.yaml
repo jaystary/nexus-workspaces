@@ -1,0 +1,977 @@
+{{- /* Feature: WS9 */ -}}
+{{- /* SPEC.md sections 4.2 (snapshots, storage), 4.4, 5.1, 5.2, 5.3, 5.4, 5.6, 10.1, 10.3, and W4/W6/W7/W32/W39/U16. */ -}}
+{{- /* Renders snapshot RBAC, periodic CronJob, and self-contained Argo CD PreSync hook (wave -1 RBAC + wave 0 Job) */ -}}
+{{- /* exclusively for non-detached `access: admin` Streams. */ -}}
+{{- include "boundary.requireInputs" . -}}
+{{- $inst := .Values.installation -}}
+{{- $stream := .Values.stream -}}
+{{- $access := required "stream.access is required" $stream.access -}}
+{{- if and (ne $access "admin") (ne $access "gitops") -}}
+{{- fail (printf "invalid stream.access %q (expected admin or gitops)" $access) -}}
+{{- end -}}
+{{- $lifecycle := required "stream.lifecycle is required" $stream.lifecycle -}}
+{{- /* Validate lifecycle via shared helper so invalid values fail closed on every Stream. */ -}}
+{{- $_ := include "boundary.replicas" . -}}
+{{- if and (eq $access "admin") (ne $lifecycle "detached") -}}
+{{- $ns := include "boundary.namespace" . -}}
+{{- $release := include "boundary.releaseName" . -}}
+{{- $prefix := include "boundary.labelPrefix" . -}}
+{{- $pvcName := printf "data-%s-0" $release -}}
+{{- $saName := printf "%s-snapshot" $release -}}
+{{- $presyncName := printf "%s-presync-snapshot" $release -}}
+{{- $podName := printf "%s-0" $release -}}
+{{- $ringKey := toString (required "stream.ring is required" $stream.ring) -}}
+{{- $ring := index $inst.rings $ringKey -}}
+{{- if not $ring -}}
+{{- fail (printf "stream.ring %q not found in installation.rings" $ringKey) -}}
+{{- end -}}
+{{- $vclusterImage := required (printf "installation.rings[%s].images.vcluster is required" $ringKey) $ring.images.vcluster -}}
+{{- if not (regexMatch "@sha256:[0-9a-f]{64}$" (toString $vclusterImage)) -}}
+{{- fail (printf "vcluster image ref %q must include an immutable @sha256:<64-hex> digest" $vclusterImage) -}}
+{{- end -}}
+{{- $k8sImage := required (printf "installation.rings[%s].images.kubernetes is required" $ringKey) $ring.images.kubernetes -}}
+{{- if not (regexMatch "@sha256:[0-9a-f]{64}$" (toString $k8sImage)) -}}
+{{- fail (printf "kubernetes image ref %q must include an immutable @sha256:<64-hex> digest" $k8sImage) -}}
+{{- end -}}
+{{- $k8sVersion := required (printf "installation.rings[%s].kubernetesVersion is required" $ringKey) $ring.kubernetesVersion -}}
+{{- $storage := required "installation.storage is required" $inst.storage -}}
+{{- $vsc := required "installation.storage.volumeSnapshotClass is required" $storage.volumeSnapshotClass -}}
+{{- $snapshots := required "installation.snapshots is required" $inst.snapshots -}}
+{{- if empty $snapshots.everyHours -}}
+{{- fail "installation.snapshots.everyHours is required" -}}
+{{- end -}}
+{{- $everyHours := int $snapshots.everyHours -}}
+{{- if lt $everyHours 1 -}}
+{{- fail (printf "installation.snapshots.everyHours=%d must be >= 1" $everyHours) -}}
+{{- end -}}
+{{- /* Exact uniform cron for divisors of 24; hourly cron + in-runner interval gating for all other everyHours >= 1. */ -}}
+{{- $schedule := "0 * * * *" -}}
+{{- $useIntervalGate := "true" -}}
+{{- if eq $everyHours 1 -}}
+{{- $schedule = "0 * * * *" -}}
+{{- $useIntervalGate = "false" -}}
+{{- else if and (lt $everyHours 24) (eq (mod 24 $everyHours) 0) -}}
+{{- $schedule = printf "0 */%d * * *" $everyHours -}}
+{{- $useIntervalGate = "false" -}}
+{{- else if eq $everyHours 24 -}}
+{{- $schedule = "0 0 * * *" -}}
+{{- $useIntervalGate = "false" -}}
+{{- end -}}
+{{- if empty $snapshots.keep -}}
+{{- fail "installation.snapshots.keep is required" -}}
+{{- end -}}
+{{- $keep := int $snapshots.keep -}}
+{{- if lt $keep 1 -}}
+{{- fail (printf "installation.snapshots.keep=%d must be >= 1" $keep) -}}
+{{- end -}}
+{{- $regRaw := required "installation.registry.url is required" $inst.registry.url | trimSuffix "/" -}}
+{{- if and (not (hasPrefix "https://" $regRaw)) (not (hasPrefix "oci://" $regRaw)) -}}
+{{- fail (printf "installation.registry.url must start with https:// or oci://, got %q" $regRaw) -}}
+{{- end -}}
+{{- /* Prefer explicit installation.rings[ring].images.snapshot when declared; otherwise mirror-align with rings[ring].images.vcluster. */ -}}
+{{- /* shortcut: fallback derives mirror prefix from rings[ring].images.vcluster until SPEC.md §4.2 and installation.schema.json add optional rings[ring].images.snapshot. */ -}}
+{{- $pinnedPythonPin := "3.14.10-alpine3.24@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67" -}}
+{{- $snapshotImage := index $ring.images "snapshot" | default "" -}}
+{{- if not (empty $snapshotImage) -}}
+{{- if not (regexMatch "@sha256:[0-9a-f]{64}$" (toString $snapshotImage)) -}}
+{{- fail (printf "snapshot image ref %q must include an immutable @sha256:<64-hex> digest" $snapshotImage) -}}
+{{- end -}}
+{{- else -}}
+{{- $vcRepo := regexReplaceAll ":[^:/]+@sha256:[0-9a-f]{64}$" (toString $vclusterImage) "" -}}
+{{- if regexMatch "/loft-sh/vcluster-oss$" $vcRepo -}}
+{{- $mirrorPrefix := regexReplaceAll "/loft-sh/vcluster-oss$" $vcRepo "" -}}
+{{- $snapshotImage = printf "%s/library/python:%s" $mirrorPrefix $pinnedPythonPin -}}
+{{- else -}}
+{{- $mirrorPrefix := regexReplaceAll "/[^/]+$" $vcRepo "" -}}
+{{- $snapshotImage = printf "%s/python:%s" $mirrorPrefix $pinnedPythonPin -}}
+{{- end -}}
+{{- end -}}
+{{- $cpNodeSelector := required "installation.pools.controlPlane.nodeSelector is required" $inst.pools.controlPlane.nodeSelector -}}
+{{- $runnerScript := `
+import base64
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+import secrets
+import socket
+import ssl
+import struct
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+NS = os.environ["STREAM_NAMESPACE"]
+STREAM = os.environ["STREAM_NAME"]
+LIFECYCLE = os.environ["STREAM_LIFECYCLE"]
+RELEASE = os.environ["RELEASE_NAME"]
+PVC_NAME = os.environ["PVC_NAME"]
+POD_NAME = os.environ["CONTROL_PLANE_POD"]
+VSC = os.environ["SNAPSHOT_CLASS"]
+KEEP = int(os.environ["SNAPSHOT_KEEP"])
+EVERY_HOURS = int(os.environ["SNAPSHOT_EVERY_HOURS"])
+USE_INTERVAL_GATE = os.environ.get("SNAPSHOT_INTERVAL_GATE", "false").lower() == "true"
+PREFIX = os.environ["LABEL_PREFIX"]
+MODE = os.environ["MODE"]
+TARGET_VC_IMG = os.environ["TARGET_VCLUSTER_IMAGE"]
+TARGET_K8S_IMG = os.environ["TARGET_KUBERNETES_IMAGE"]
+TARGET_K8S_VER = os.environ["TARGET_KUBERNETES_VERSION"]
+POLL_INTERVAL = float(os.environ.get("POLL_INTERVAL_SECONDS", "5"))
+WAIT_TIMEOUT = float(os.environ.get("WAIT_TIMEOUT_SECONDS", "900"))
+ERROR_GRACE = float(os.environ.get("ERROR_GRACE_SECONDS", "60"))
+STALE_UNREADY_AGE = float(os.environ.get("STALE_UNREADY_SECONDS", "3600"))
+CA_PATH = os.environ.get("K8S_CA_PATH", "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt")
+TOKEN_PATH = os.environ.get("K8S_TOKEN_PATH", "/var/run/secrets/kubernetes.io/serviceaccount/token")
+STAGING_PATH = "/data/snapshot-staging/state-snapshot.tar.gz"
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+API_HOST = os.environ["KUBERNETES_SERVICE_HOST"]
+API_PORT = int(os.environ["KUBERNETES_SERVICE_PORT"])
+AUTHORITY = f"[{API_HOST}]:{API_PORT}" if ":" in API_HOST else f"{API_HOST}:{API_PORT}"
+BASE_URL = f"https://{AUTHORITY}"
+
+
+def log(msg):
+    sys.stderr.write(f"[snapshot:{MODE}:{RELEASE}] {msg}\n")
+    sys.stderr.flush()
+
+
+def parse_rfc3339(ts):
+    if not ts:
+        return None
+    try:
+        return datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def load_token():
+    with open(TOKEN_PATH, "r", encoding="utf-8") as fh:
+        return fh.read().strip()
+
+
+def make_ssl_context():
+    return ssl.create_default_context(cafile=CA_PATH)
+
+
+def k8s_request(method, path, body=None, allow_404=False):
+    headers = {
+        "Authorization": f"Bearer {load_token()}",
+        "Accept": "application/json",
+    }
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(BASE_URL + path, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, context=make_ssl_context(), timeout=30) as resp:
+            raw = resp.read().decode("utf-8")
+            return resp.status, (json.loads(raw) if raw else {})
+    except urllib.error.HTTPError as exc:
+        if allow_404 and exc.code == 404:
+            return 404, None
+        detail = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"k8s {method} {path} failed ({exc.code}): {detail}") from exc
+
+
+def _send_ws_frame(sock, opcode, payload):
+    mask = secrets.token_bytes(4)
+    length = len(payload)
+    header = bytearray([0x80 | opcode])
+    if length < 126:
+        header.append(0x80 | length)
+    elif length < 65536:
+        header.append(0x80 | 126)
+        header.extend(struct.pack("!H", length))
+    else:
+        header.append(0x80 | 127)
+        header.extend(struct.pack("!Q", length))
+    header.extend(mask)
+    masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+    sock.sendall(bytes(header) + masked)
+
+
+def exec_in_control_plane(command_argv):
+    params = [("container", "syncer"), ("stdout", "true"), ("stderr", "true")]
+    for arg in command_argv:
+        params.append(("command", arg))
+    query = urllib.parse.urlencode(params)
+    path = f"/api/v1/namespaces/{NS}/pods/{POD_NAME}/exec?{query}"
+    ws_key = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
+    expected_accept = base64.b64encode(hashlib.sha1((ws_key + WS_GUID).encode("ascii")).digest()).decode("ascii")
+
+    ctx = make_ssl_context()
+    raw_sock = socket.create_connection((API_HOST, API_PORT), timeout=WAIT_TIMEOUT)
+    tls_sock = ctx.wrap_socket(raw_sock, server_hostname=API_HOST)
+    try:
+        req = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {AUTHORITY}\r\n"
+            f"Authorization: Bearer {load_token()}\r\n"
+            f"Connection: Upgrade\r\n"
+            f"Upgrade: websocket\r\n"
+            f"Sec-WebSocket-Version: 13\r\n"
+            f"Sec-WebSocket-Key: {ws_key}\r\n"
+            f"Sec-WebSocket-Protocol: v5.channel.k8s.io, v4.channel.k8s.io\r\n"
+            f"\r\n"
+        )
+        tls_sock.sendall(req.encode("ascii"))
+
+        buf = bytearray()
+        while b"\r\n\r\n" not in buf:
+            chunk = tls_sock.recv(4096)
+            if not chunk:
+                raise RuntimeError("pods/exec closed before HTTP upgrade response")
+            buf.extend(chunk)
+        sep = buf.index(b"\r\n\r\n")
+        head_text = bytes(buf[:sep]).decode("iso-8859-1")
+        del buf[: sep + 4]
+        lines = head_text.split("\r\n")
+        if not lines or " 101 " not in lines[0]:
+            raise RuntimeError(f"pods/exec upgrade rejected: {lines[0] if lines else 'empty'}")
+        resp_headers = {}
+        for line in lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                resp_headers[k.strip().lower()] = v.strip()
+        if resp_headers.get("sec-websocket-accept") != expected_accept:
+            raise RuntimeError("pods/exec Sec-WebSocket-Accept mismatch")
+
+        def recv_exact(n):
+            while len(buf) < n:
+                chunk = tls_sock.recv(4096)
+                if not chunk:
+                    raise EOFError("unexpected EOF in WebSocket frame")
+                buf.extend(chunk)
+            out = bytes(buf[:n])
+            del buf[:n]
+            return out
+
+        exit_code = None
+        status_msg = ""
+        msg_buf = bytearray()
+        while True:
+            try:
+                b0, b1 = recv_exact(2)
+            except EOFError:
+                break
+            fin = (b0 & 0x80) != 0
+            opcode = b0 & 0x0F
+            masked = (b1 & 0x80) != 0
+            plen = b1 & 0x7F
+            if plen == 126:
+                plen = struct.unpack("!H", recv_exact(2))[0]
+            elif plen == 127:
+                plen = struct.unpack("!Q", recv_exact(8))[0]
+            mask_key = recv_exact(4) if masked else b""
+            payload = bytearray(recv_exact(plen))
+            if masked:
+                for i in range(len(payload)):
+                    payload[i] ^= mask_key[i % 4]
+            if opcode == 0x8:
+                _send_ws_frame(tls_sock, 0x8, b"")
+                break
+            if opcode == 0x9:
+                _send_ws_frame(tls_sock, 0xA, bytes(payload))
+                continue
+            if opcode == 0xA:
+                continue
+            msg_buf.extend(payload)
+            if not fin:
+                continue
+            frame = bytes(msg_buf)
+            msg_buf.clear()
+            if not frame:
+                continue
+            channel = frame[0]
+            data = frame[1:]
+            if channel == 1 and data:
+                sys.stdout.write(data.decode("utf-8", errors="replace"))
+                sys.stdout.flush()
+            elif channel == 2 and data:
+                sys.stderr.write(data.decode("utf-8", errors="replace"))
+                sys.stderr.flush()
+            elif channel == 3 and data:
+                status_obj = json.loads(data.decode("utf-8"))
+                if status_obj.get("status") == "Success":
+                    exit_code = 0
+                else:
+                    exit_code = 1
+                    status_msg = status_obj.get("message", "")
+                    for cause in (status_obj.get("details") or {}).get("causes") or []:
+                        if cause.get("reason") == "ExitCode":
+                            exit_code = int(cause["message"])
+                            break
+        if exit_code is None:
+            raise RuntimeError("pods/exec terminated without channel-3 Status frame")
+        if exit_code != 0:
+            raise RuntimeError(f"pods/exec failed with exit code {exit_code}: {status_msg}")
+    finally:
+        tls_sock.close()
+
+
+def stage_online_vcluster_snapshot():
+    # Unique temp filename + flock serialize concurrent CronJob/PreSync staging safely.
+    nonce = secrets.token_hex(4)
+    tmp_path = f"{STAGING_PATH}.{MODE}.{nonce}.tmp"
+    opts_b64 = base64.b64encode(
+        json.dumps({"type": "container", "container": {"path": tmp_path}}).encode("utf-8")
+    ).decode("ascii")
+    inner_cmd = (
+        "set -eu; "
+        f"trap 'rm -f {tmp_path}' EXIT; "
+        f"VCLUSTER_NAME={RELEASE} VCLUSTER_STORAGE_OPTIONS={opts_b64} /vcluster snapshot; "
+        f"test -s {tmp_path}; "
+        f"gzip -t {tmp_path}; "
+        f"mv -f {tmp_path} {STAGING_PATH}; "
+        "sync"
+    )
+    shell_cmd = (
+        "set -eu; "
+        "mkdir -p /data/snapshot-staging; "
+        f"flock -w 300 /data/snapshot-staging/.lock sh -c {json.dumps(inner_cmd)}"
+    )
+    log(f"staging consistent online vCluster key-value snapshot inside {POD_NAME} -> {STAGING_PATH}")
+    exec_in_control_plane(["sh", "-c", shell_cmd])
+
+
+def list_managed_snapshots():
+    selector = urllib.parse.quote(
+        f"app.kubernetes.io/name=control-plane-snapshot,app.kubernetes.io/instance={RELEASE}",
+        safe="",
+    )
+    _, obj = k8s_request(
+        "GET",
+        f"/apis/snapshot.storage.k8s.io/v1/namespaces/{NS}/volumesnapshots?labelSelector={selector}",
+    )
+    return obj.get("items") or []
+
+
+def wait_for_scheduled_jobs():
+    selector = urllib.parse.quote(
+        f"app.kubernetes.io/name=control-plane-snapshot,app.kubernetes.io/component=scheduled-snapshot,app.kubernetes.io/instance={RELEASE}",
+        safe="",
+    )
+    deadline = time.monotonic() + WAIT_TIMEOUT
+    while True:
+        _, obj = k8s_request("GET", f"/apis/batch/v1/namespaces/{NS}/jobs?labelSelector={selector}")
+        active = []
+        for job in obj.get("items") or []:
+            status = job.get("status") or {}
+            conds = {c.get("type"): c.get("status") for c in (status.get("conditions") or [])}
+            done = conds.get("Complete") == "True" or conds.get("Failed") == "True"
+            if int(status.get("active") or 0) > 0 or not done:
+                active.append(job.get("metadata", {}).get("name", "unknown"))
+        if not active:
+            return
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"timed out waiting for active scheduled snapshot jobs: {active}")
+        log(f"waiting for active scheduled snapshot job(s): {active}")
+        time.sleep(POLL_INTERVAL)
+
+
+def pod_is_ready(pod):
+    if (pod.get("status") or {}).get("phase") != "Running":
+        return False
+    for cond in (pod.get("status") or {}).get("conditions") or []:
+        if cond.get("type") == "Ready" and cond.get("status") == "True":
+            return True
+    return False
+
+
+def delete_snapshot_best_effort(snap_name):
+    try:
+        k8s_request(
+            "DELETE",
+            f"/apis/snapshot.storage.k8s.io/v1/namespaces/{NS}/volumesnapshots/{snap_name}",
+            allow_404=True,
+        )
+        log(f"cleaned up failed/unready VolumeSnapshot {snap_name}")
+    except Exception as exc:
+        log(f"warning: failed to clean up VolumeSnapshot {snap_name}: {exc}")
+
+
+def create_and_wait_snapshot(snap_mode, sts_generation):
+    ts = time.strftime("%Y%m%d%H%M%S", time.gmtime())
+    suffix = secrets.token_hex(3)
+    # Bounded to <= 62 chars even for 35-char Stream names (38 + 1 + 1 + 1 + 14 + 1 + 6 = 62).
+    snap_name = f"{RELEASE}-{MODE[0]}-{ts}-{suffix}"
+    annotations = {
+        f"{PREFIX}/snapshot-mode": snap_mode,
+        f"{PREFIX}/snapshot-trigger": MODE,
+        f"{PREFIX}/sts-generation": str(sts_generation),
+        f"{PREFIX}/target-vcluster-image": TARGET_VC_IMG,
+        f"{PREFIX}/target-kubernetes-version": TARGET_K8S_VER,
+    }
+    if snap_mode == "online-vcluster-kv":
+        annotations[f"{PREFIX}/staging-path"] = STAGING_PATH
+    body = {
+        "apiVersion": "snapshot.storage.k8s.io/v1",
+        "kind": "VolumeSnapshot",
+        "metadata": {
+            "name": snap_name,
+            "namespace": NS,
+            "labels": {
+                "app.kubernetes.io/part-of": "workspace-boundary",
+                "app.kubernetes.io/name": "control-plane-snapshot",
+                "app.kubernetes.io/instance": RELEASE,
+                f"{PREFIX}/stream": STREAM,
+            },
+            "annotations": annotations,
+        },
+        "spec": {
+            "volumeSnapshotClassName": VSC,
+            "source": {"persistentVolumeClaimName": PVC_NAME},
+        },
+    }
+    log(f"creating VolumeSnapshot {snap_name} (mode={snap_mode}, class={VSC}, pvc={PVC_NAME})")
+    k8s_request("POST", f"/apis/snapshot.storage.k8s.io/v1/namespaces/{NS}/volumesnapshots", body=body)
+
+    deadline = time.monotonic() + WAIT_TIMEOUT
+    first_error_at = None
+    last_error = None
+    try:
+        while True:
+            _, snap = k8s_request(
+                "GET", f"/apis/snapshot.storage.k8s.io/v1/namespaces/{NS}/volumesnapshots/{snap_name}"
+            )
+            status = snap.get("status") or {}
+            if status.get("readyToUse") is True:
+                log(f"VolumeSnapshot {snap_name} is readyToUse=true")
+                return snap_name
+            err_obj = status.get("error")
+            now = time.monotonic()
+            if err_obj:
+                if first_error_at is None:
+                    first_error_at = now
+                    log(f"transient CSI error on {snap_name} (grace={ERROR_GRACE}s): {err_obj}")
+                last_error = err_obj
+                if now - first_error_at >= ERROR_GRACE:
+                    raise RuntimeError(f"VolumeSnapshot {snap_name} failed after {ERROR_GRACE}s grace: {last_error}")
+            else:
+                first_error_at = None
+                last_error = None
+            if now >= deadline:
+                raise RuntimeError(f"timed out waiting for VolumeSnapshot {snap_name} readyToUse=true (last_error={last_error})")
+            time.sleep(POLL_INTERVAL)
+    except Exception:
+        delete_snapshot_best_effort(snap_name)
+        raise
+
+
+def prune_old_snapshots(protected_name):
+    snaps = list_managed_snapshots()
+    now_utc = datetime.now(timezone.utc)
+
+    # Clean up any stale non-ready managed snapshots left behind by crashed/killed prior jobs.
+    for snap in snaps:
+        name = snap.get("metadata", {}).get("name", "")
+        if name == protected_name or (snap.get("status") or {}).get("readyToUse") is True:
+            continue
+        created = parse_rfc3339(snap.get("metadata", {}).get("creationTimestamp", ""))
+        if created is not None and (now_utc - created).total_seconds() >= STALE_UNREADY_AGE:
+            log(f"pruning stale unready VolumeSnapshot {name}")
+            k8s_request("DELETE", f"/apis/snapshot.storage.k8s.io/v1/namespaces/{NS}/volumesnapshots/{name}", allow_404=True)
+
+    ready = [s for s in snaps if (s.get("status") or {}).get("readyToUse") is True]
+    ready.sort(key=lambda s: (s.get("metadata", {}).get("creationTimestamp", ""), s.get("metadata", {}).get("name", "")))
+    excess = len(ready) - KEEP
+    if excess <= 0:
+        log(f"retention ok: {len(ready)} ready snapshot(s) <= keep={KEEP}")
+        return
+    deleted = 0
+    for snap in ready:
+        if deleted >= excess:
+            break
+        name = snap.get("metadata", {}).get("name", "")
+        if name == protected_name:
+            continue
+        log(f"pruning old VolumeSnapshot {name} (keep={KEEP})")
+        k8s_request("DELETE", f"/apis/snapshot.storage.k8s.io/v1/namespaces/{NS}/volumesnapshots/{name}", allow_404=True)
+        deleted += 1
+
+
+def images_match(sts):
+    pod_spec = (sts.get("spec") or {}).get("template", {}).get("spec", {})
+    containers = {c.get("name", ""): c.get("image", "") for c in (pod_spec.get("containers") or [])}
+    init_containers = {c.get("name", ""): c.get("image", "") for c in (pod_spec.get("initContainers") or [])}
+    return containers.get("syncer") == TARGET_VC_IMG and init_containers.get("kubernetes") == TARGET_K8S_IMG
+
+
+def main():
+    code, sts = k8s_request("GET", f"/apis/apps/v1/namespaces/{NS}/statefulsets/{RELEASE}", allow_404=True)
+    if code == 404:
+        log(f"StatefulSet {RELEASE} does not exist yet (initial install); skipping snapshot")
+        return 0
+
+    pvc_code, pvc = k8s_request("GET", f"/api/v1/namespaces/{NS}/persistentvolumeclaims/{PVC_NAME}", allow_404=True)
+    if pvc_code == 404:
+        log(f"PVC {PVC_NAME} does not exist yet; skipping snapshot")
+        return 0
+    pvc_phase = (pvc.get("status") or {}).get("phase")
+    if pvc_phase != "Bound":
+        raise RuntimeError(f"PVC {PVC_NAME} is in phase {pvc_phase!r}, expected 'Bound'")
+
+    sts_meta = sts.get("metadata") or {}
+    sts_spec = sts.get("spec") or {}
+    sts_status = sts.get("status") or {}
+    generation = int(sts_meta.get("generation") or 0)
+    observed = int(sts_status.get("observedGeneration") or 0)
+    replicas = 1 if sts_spec.get("replicas") is None else int(sts_spec.get("replicas"))
+
+    if MODE == "presync":
+        if images_match(sts):
+            log("control-plane images unchanged; skipping PreSync snapshot")
+            return 0
+        log("control-plane image change detected; preparing pre-upgrade snapshot")
+        wait_for_scheduled_jobs()
+    elif MODE == "scheduled":
+        existing = list_managed_snapshots()
+        if LIFECYCLE == "sleeping" or replicas == 0:
+            for snap in existing:
+                ann = (snap.get("metadata") or {}).get("annotations") or {}
+                if (
+                    (snap.get("status") or {}).get("readyToUse") is True
+                    and ann.get(f"{PREFIX}/snapshot-mode") == "stopped-volume"
+                    and ann.get(f"{PREFIX}/sts-generation") == str(generation)
+                ):
+                    log(
+                        f"sleeping Stream unchanged since stopped-volume snapshot "
+                        f"{snap['metadata']['name']} (generation={generation}); skipping"
+                    )
+                    return 0
+        elif USE_INTERVAL_GATE:
+            # Uniform interval gating for non-divisor everyHours (e.g. 5, 18, 36, 48).
+            now_utc = datetime.now(timezone.utc)
+            min_interval = max(0, EVERY_HOURS * 3600 - 300)
+            newest_ready = None
+            for snap in existing:
+                if (snap.get("status") or {}).get("readyToUse") is not True:
+                    continue
+                created = parse_rfc3339(snap.get("metadata", {}).get("creationTimestamp", ""))
+                if created is not None and (newest_ready is None or created > newest_ready):
+                    newest_ready = created
+            if newest_ready is not None and (now_utc - newest_ready).total_seconds() < min_interval:
+                log(f"newest ready snapshot is younger than everyHours={EVERY_HOURS}h; skipping hourly tick")
+                return 0
+    else:
+        raise RuntimeError(f"unsupported MODE={MODE!r}")
+
+    if replicas == 0:
+        if observed != generation:
+            raise RuntimeError(
+                f"StatefulSet {RELEASE} scale-down not yet observed (observed={observed}, generation={generation})"
+            )
+        pod_code, _ = k8s_request("GET", f"/api/v1/namespaces/{NS}/pods/{POD_NAME}", allow_404=True)
+        if pod_code != 404:
+            raise RuntimeError(f"Pod {POD_NAME} still exists while replicas=0; refusing dirty stopped-volume snapshot")
+        snap_name = create_and_wait_snapshot("stopped-volume", generation)
+    else:
+        pod_code, pod = k8s_request("GET", f"/api/v1/namespaces/{NS}/pods/{POD_NAME}", allow_404=True)
+        if pod_code == 404 or not pod_is_ready(pod):
+            raise RuntimeError(f"Pod {POD_NAME} is not Running/Ready while replicas={replicas}; aborting snapshot")
+        stage_online_vcluster_snapshot()
+        snap_name = create_and_wait_snapshot("online-vcluster-kv", generation)
+
+    prune_old_snapshots(snap_name)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except Exception as exc:
+        log(f"ERROR: {exc}")
+        raise SystemExit(1)
+` -}}
+---
+# Sync-phase RBAC and scheduled CronJob for periodic admin Stream snapshots.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $saName | quote }}
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/name: control-plane-snapshot
+    app.kubernetes.io/instance: {{ $release | quote }}
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $saName | quote }}
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/name: control-plane-snapshot
+    app.kubernetes.io/instance: {{ $release | quote }}
+rules:
+  # Read-only StatefulSet inspection (replicas, generation); never mutates replicas (W6).
+  - apiGroups: ["apps"]
+    resources: ["statefulsets"]
+    resourceNames: [{{ $release | quote }}]
+    verbs: ["get"]
+  # Read-only check of control-plane SQLite PVC only (never workload PVCs, SPEC.md section 10.1).
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    resourceNames: [{{ $pvcName | quote }}]
+    verbs: ["get"]
+  # Scoped solely to vc-<name>-0 for readiness check and online `/vcluster snapshot` staging (U16, section 5.6).
+  - apiGroups: [""]
+    resources: ["pods"]
+    resourceNames: [{{ $podName | quote }}]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    resourceNames: [{{ $podName | quote }}]
+    verbs: ["get", "create"]
+  # Create, wait for readyToUse, clean up failed snapshots, and prune beyond installation.snapshots.keep (W39).
+  - apiGroups: ["snapshot.storage.k8s.io"]
+    resources: ["volumesnapshots"]
+    verbs: ["get", "list", "create", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $saName | quote }}
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/name: control-plane-snapshot
+    app.kubernetes.io/instance: {{ $release | quote }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $saName | quote }}
+    namespace: {{ $ns | quote }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $saName | quote }}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $saName | quote }}
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/name: control-plane-snapshot
+    app.kubernetes.io/instance: {{ $release | quote }}
+    app.kubernetes.io/component: scheduled-snapshot
+spec:
+  schedule: {{ $schedule | quote }}
+  timeZone: Etc/UTC
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 600
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  suspend: false
+  jobTemplate:
+    metadata:
+      labels:
+        {{- include "boundary.commonLabels" . | nindent 8 }}
+        app.kubernetes.io/name: control-plane-snapshot
+        app.kubernetes.io/instance: {{ $release | quote }}
+        app.kubernetes.io/component: scheduled-snapshot
+    spec:
+      backoffLimit: 1
+      # activeDeadlineSeconds (Vorschlag: 1200s) exceeds WAIT_TIMEOUT_SECONDS (900s) so cleanup finishes cleanly.
+      activeDeadlineSeconds: 1200
+      template:
+        metadata:
+          labels:
+            {{- include "boundary.commonLabels" . | nindent 12 }}
+            app.kubernetes.io/name: control-plane-snapshot
+            app.kubernetes.io/instance: {{ $release | quote }}
+            app.kubernetes.io/component: scheduled-snapshot
+            {{ $prefix }}/task: betrieb
+        spec:
+          serviceAccountName: {{ $saName | quote }}
+          automountServiceAccountToken: true
+          restartPolicy: Never
+          priorityClassName: workspace-control-plane
+          nodeSelector:
+            {{- toYaml $cpNodeSelector | nindent 12 }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            fsGroup: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: snapshot
+              image: {{ $snapshotImage | quote }}
+              imagePullPolicy: IfNotPresent
+              command:
+                - python3
+                - -c
+              args:
+                - |
+{{- $runnerScript | nindent 18 }}
+              env:
+                - name: MODE
+                  value: scheduled
+                - name: STREAM_NAME
+                  value: {{ $stream.name | quote }}
+                - name: STREAM_NAMESPACE
+                  value: {{ $ns | quote }}
+                - name: STREAM_LIFECYCLE
+                  value: {{ $lifecycle | quote }}
+                - name: RELEASE_NAME
+                  value: {{ $release | quote }}
+                - name: PVC_NAME
+                  value: {{ $pvcName | quote }}
+                - name: CONTROL_PLANE_POD
+                  value: {{ $podName | quote }}
+                - name: SNAPSHOT_CLASS
+                  value: {{ $vsc | quote }}
+                - name: SNAPSHOT_KEEP
+                  value: {{ $keep | toString | quote }}
+                - name: SNAPSHOT_EVERY_HOURS
+                  value: {{ $everyHours | toString | quote }}
+                - name: SNAPSHOT_INTERVAL_GATE
+                  value: {{ $useIntervalGate | quote }}
+                - name: LABEL_PREFIX
+                  value: {{ $prefix | quote }}
+                - name: TARGET_VCLUSTER_IMAGE
+                  value: {{ $vclusterImage | quote }}
+                - name: TARGET_KUBERNETES_IMAGE
+                  value: {{ $k8sImage | quote }}
+                - name: TARGET_KUBERNETES_VERSION
+                  value: {{ $k8sVersion | quote }}
+                # Snapshot readiness wait timeout and transient CSI error grace window (Vorschlag).
+                - name: WAIT_TIMEOUT_SECONDS
+                  value: "900"
+                - name: ERROR_GRACE_SECONDS
+                  value: "60"
+                - name: STALE_UNREADY_SECONDS
+                  value: "3600"
+                - name: PYTHONDONTWRITEBYTECODE
+                  value: "1"
+                - name: PYTHONUNBUFFERED
+                  value: "1"
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                runAsNonRoot: true
+                runAsUser: 65532
+                runAsGroup: 65532
+                capabilities:
+                  drop:
+                    - ALL
+                seccompProfile:
+                  type: RuntimeDefault
+              # Bounded resources (Vorschlag) leaving spare headroom inside small control-plane-quota (500m / 1Gi).
+              resources:
+                requests:
+                  cpu: 20m
+                  memory: 32Mi
+                  ephemeral-storage: 32Mi
+                limits:
+                  cpu: 40m
+                  memory: 56Mi
+                  ephemeral-storage: 64Mi
+---
+# Self-contained PreSync hook RBAC (wave -1) so PreSync never deadlocks on detached->active re-attach
+# or first rollout before Sync-phase resources exist (Argo CD runs PreSync before Sync).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $presyncName | quote }}
+  namespace: {{ $ns | quote }}
+  annotations:
+    argocd.argoproj.io/hook: PreSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+    argocd.argoproj.io/sync-wave: "-1"
+  labels:
+    {{- include "boundary.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/name: control-plane-snapshot
+    app.kubernetes.io/instance: {{ $release | quote }}
+    app.kubernetes.io/component: presync-snapshot
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $presyncName | quote }}
+  namespace: {{ $ns | quote }}
+  annotations:
+    argocd.argoproj.io/hook: PreSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+    argocd.argoproj.io/sync-wave: "-1"
+  labels:
+    {{- include "boundary.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/name: control-plane-snapshot
+    app.kubernetes.io/instance: {{ $release | quote }}
+    app.kubernetes.io/component: presync-snapshot
+rules:
+  # Read-only StatefulSet inspection (replicas, generation, container images); never mutates replicas (W6).
+  - apiGroups: ["apps"]
+    resources: ["statefulsets"]
+    resourceNames: [{{ $release | quote }}]
+    verbs: ["get"]
+  # Read-only check of control-plane SQLite PVC only (never workload PVCs, SPEC.md section 10.1).
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    resourceNames: [{{ $pvcName | quote }}]
+    verbs: ["get"]
+  # List namespace Jobs so PreSync waits for any active scheduled snapshot Job (SPEC.md sections 5.1, 5.6, 10.3).
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["list"]
+  # Scoped solely to vc-<name>-0 for readiness check and online `/vcluster snapshot` staging (U16, section 5.6).
+  - apiGroups: [""]
+    resources: ["pods"]
+    resourceNames: [{{ $podName | quote }}]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    resourceNames: [{{ $podName | quote }}]
+    verbs: ["get", "create"]
+  # Create, wait for readyToUse, clean up failed snapshots, and prune beyond installation.snapshots.keep (W39).
+  - apiGroups: ["snapshot.storage.k8s.io"]
+    resources: ["volumesnapshots"]
+    verbs: ["get", "list", "create", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $presyncName | quote }}
+  namespace: {{ $ns | quote }}
+  annotations:
+    argocd.argoproj.io/hook: PreSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+    argocd.argoproj.io/sync-wave: "-1"
+  labels:
+    {{- include "boundary.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/name: control-plane-snapshot
+    app.kubernetes.io/instance: {{ $release | quote }}
+    app.kubernetes.io/component: presync-snapshot
+subjects:
+  - kind: ServiceAccount
+    name: {{ $presyncName | quote }}
+    namespace: {{ $ns | quote }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $presyncName | quote }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $presyncName | quote }}
+  namespace: {{ $ns | quote }}
+  annotations:
+    argocd.argoproj.io/hook: PreSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+    argocd.argoproj.io/sync-wave: "0"
+  labels:
+    {{- include "boundary.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/name: control-plane-snapshot
+    app.kubernetes.io/instance: {{ $release | quote }}
+    app.kubernetes.io/component: presync-snapshot
+spec:
+  backoffLimit: 0
+  # activeDeadlineSeconds (Vorschlag: 1200s) exceeds WAIT_TIMEOUT_SECONDS (900s) so cleanup finishes cleanly.
+  activeDeadlineSeconds: 1200
+  template:
+    metadata:
+      labels:
+        {{- include "boundary.commonLabels" . | nindent 8 }}
+        app.kubernetes.io/name: control-plane-snapshot
+        app.kubernetes.io/instance: {{ $release | quote }}
+        app.kubernetes.io/component: presync-snapshot
+        {{ $prefix }}/task: betrieb
+    spec:
+      serviceAccountName: {{ $presyncName | quote }}
+      automountServiceAccountToken: true
+      restartPolicy: Never
+      priorityClassName: workspace-control-plane
+      nodeSelector:
+        {{- toYaml $cpNodeSelector | nindent 8 }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: snapshot
+          image: {{ $snapshotImage | quote }}
+          imagePullPolicy: IfNotPresent
+          command:
+            - python3
+            - -c
+          args:
+            - |
+{{- $runnerScript | nindent 14 }}
+          env:
+            - name: MODE
+              value: presync
+            - name: STREAM_NAME
+              value: {{ $stream.name | quote }}
+            - name: STREAM_NAMESPACE
+              value: {{ $ns | quote }}
+            - name: STREAM_LIFECYCLE
+              value: {{ $lifecycle | quote }}
+            - name: RELEASE_NAME
+              value: {{ $release | quote }}
+            - name: PVC_NAME
+              value: {{ $pvcName | quote }}
+            - name: CONTROL_PLANE_POD
+              value: {{ $podName | quote }}
+            - name: SNAPSHOT_CLASS
+              value: {{ $vsc | quote }}
+            - name: SNAPSHOT_KEEP
+              value: {{ $keep | toString | quote }}
+            - name: SNAPSHOT_EVERY_HOURS
+              value: {{ $everyHours | toString | quote }}
+            - name: SNAPSHOT_INTERVAL_GATE
+              value: "false"
+            - name: LABEL_PREFIX
+              value: {{ $prefix | quote }}
+            - name: TARGET_VCLUSTER_IMAGE
+              value: {{ $vclusterImage | quote }}
+            - name: TARGET_KUBERNETES_IMAGE
+              value: {{ $k8sImage | quote }}
+            - name: TARGET_KUBERNETES_VERSION
+              value: {{ $k8sVersion | quote }}
+            # Snapshot readiness wait timeout and transient CSI error grace window (Vorschlag).
+            - name: WAIT_TIMEOUT_SECONDS
+              value: "900"
+            - name: ERROR_GRACE_SECONDS
+              value: "60"
+            - name: STALE_UNREADY_SECONDS
+              value: "3600"
+            - name: PYTHONDONTWRITEBYTECODE
+              value: "1"
+            - name: PYTHONUNBUFFERED
+              value: "1"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          # Bounded resources (Vorschlag) leaving spare headroom inside small control-plane-quota (500m / 1Gi).
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+              ephemeral-storage: 32Mi
+            limits:
+              cpu: 40m
+              memory: 56Mi
+              ephemeral-storage: 64Mi
+{{- end }}
