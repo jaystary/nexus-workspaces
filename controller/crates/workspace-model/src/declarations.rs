@@ -304,6 +304,7 @@ pub struct RingImages {
     pub kubernetes: String,
     pub coredns: String,
     pub rewrite_hosts: Option<String>,
+    pub snapshot: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2224,7 +2225,11 @@ fn validate_ring_pin(ctx: &mut ValidatorCtx<'_>, val: &Value, pointer: &str) -> 
     let images = ctx.require_field(obj, pointer, "images").and_then(|v| {
         let ip = join_pointer(pointer, "images");
         let iobj = ctx.require_object(v, &ip)?;
-        ctx.check_closed_keys(iobj, &ip, &["vcluster", "kubernetes", "coredns", "rewriteHosts"]);
+        ctx.check_closed_keys(
+            iobj,
+            &ip,
+            &["vcluster", "kubernetes", "coredns", "rewriteHosts", "snapshot"],
+        );
         let vcluster = ctx.require_formatted_string(
             iobj,
             &ip,
@@ -2249,30 +2254,34 @@ fn validate_ring_pin(ctx: &mut ValidatorCtx<'_>, val: &Value, pointer: &str) -> 
             "W40",
             "must be a digest-pinned image reference (`<host>/<repo>[:tag]@sha256:...`)",
         );
-        let rewrite_hosts = match iobj.get("rewriteHosts") {
-            Some(rv) => {
-                let rwp = join_pointer(&ip, "rewriteHosts");
-                let s = ctx.as_string(rv, &rwp)?;
-                if !is_pinned_image_ref(&s) {
-                    ctx.err_val(
-                        &rwp,
-                        "schema-invalid-format",
-                        "W40",
-                        format!(
-                            "`{rwp}` must be a digest-pinned image reference (`<host>/<repo>[:tag]@sha256:...`)"
-                        ),
-                    );
-                    return None;
-                }
-                Some(s)
+        // Optional images: absent is `Some(None)`, an invalid value is `None`.
+        let mut optional_pinned = |key: &str| -> Option<Option<String>> {
+            let Some(rv) = iobj.get(key) else {
+                return Some(None);
+            };
+            let rwp = join_pointer(&ip, key);
+            let s = ctx.as_string(rv, &rwp)?;
+            if !is_pinned_image_ref(&s) {
+                ctx.err_val(
+                    &rwp,
+                    "schema-invalid-format",
+                    "W40",
+                    format!(
+                        "`{rwp}` must be a digest-pinned image reference (`<host>/<repo>[:tag]@sha256:...`)"
+                    ),
+                );
+                return None;
             }
-            None => None,
+            Some(Some(s))
         };
+        let rewrite_hosts = optional_pinned("rewriteHosts")?;
+        let snapshot = optional_pinned("snapshot")?;
         Some(RingImages {
             vcluster: vcluster?,
             kubernetes: kubernetes?,
             coredns: coredns?,
             rewrite_hosts,
+            snapshot,
         })
     });
 

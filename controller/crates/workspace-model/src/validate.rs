@@ -600,6 +600,25 @@ fn check_rings_and_u18(
             continue;
         };
 
+        // The boundary chart renders snapshot jobs for every awake or sleeping `admin` Stream, and their only image
+        // source is the ring's `images.snapshot` (SPEC.md sections 4.2, 10.1): refuse here instead of at delivery.
+        if hs.access == AccessMode::Admin
+            && hs.lifecycle != Lifecycle::Detached
+            && h_pin.images.snapshot.is_none()
+        {
+            push_head(
+                findings,
+                &h_entry.loaded,
+                "/stream/ring",
+                "admin-stream-ring-without-snapshot-image",
+                "W39",
+                format!(
+                    "`access: admin` Stream `{}` runs on ring `{}`, which declares no `images.snapshot` for its snapshot jobs (`W39`)",
+                    hs.name, hs.ring
+                ),
+            );
+        }
+
         if let (Some(base_inst), Some(b_entry)) = (
             base.installation.as_ref(),
             base_by_name.get(hs.name.as_str()),
@@ -1193,10 +1212,15 @@ fn check_installation_consistency_and_w31(
                 }
             }
             for (field, img_ref) in [
-                ("vcluster", pin.images.vcluster.as_str()),
-                ("kubernetes", pin.images.kubernetes.as_str()),
-                ("coredns", pin.images.coredns.as_str()),
-            ] {
+                ("vcluster", Some(pin.images.vcluster.as_str())),
+                ("kubernetes", Some(pin.images.kubernetes.as_str())),
+                ("coredns", Some(pin.images.coredns.as_str())),
+                ("rewriteHosts", pin.images.rewrite_hosts.as_deref()),
+                ("snapshot", pin.images.snapshot.as_deref()),
+            ]
+            .into_iter()
+            .filter_map(|(field, img_ref)| img_ref.map(|r| (field, r)))
+            {
                 let auth_ok = pinned_image_authority(img_ref) == Some(reg_auth);
                 let path_ok = pinned_image_repo_path(img_ref)
                     .is_some_and(|repo| repo_matches_registry_prefix(repo, reg_prefix));
@@ -1210,25 +1234,6 @@ fn check_installation_consistency_and_w31(
                         "W31",
                         format!(
                             "ring `{ring_id}` image `{field}` must be mirrored under `installation.registry.url` (`{}`) (`W31`)",
-                            inst.registry.url
-                        ),
-                    );
-                }
-            }
-            if let Some(rw) = &pin.images.rewrite_hosts {
-                let auth_ok = pinned_image_authority(rw) == Some(reg_auth);
-                let path_ok = pinned_image_repo_path(rw)
-                    .is_some_and(|repo| repo_matches_registry_prefix(repo, reg_prefix));
-                if !(auth_ok && path_ok) {
-                    let ptr = format!("/installation/rings/{ring_id}/images/rewriteHosts");
-                    push_head(
-                        findings,
-                        head_inst,
-                        &ptr,
-                        "ring-registry-host-mismatch",
-                        "W31",
-                        format!(
-                            "ring `{ring_id}` image `rewriteHosts` must be mirrored under `installation.registry.url` (`{}`) (`W31`)",
                             inst.registry.url
                         ),
                     );

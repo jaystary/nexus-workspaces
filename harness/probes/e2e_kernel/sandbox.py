@@ -142,6 +142,7 @@ def build_synthetic_installation_doc(
                     "vcluster": _mirror(str(imgs["vcluster"]["ref"])),
                     "kubernetes": _mirror(str(imgs["kubernetes"]["ref"])),
                     "coredns": _mirror(str(imgs["coredns"]["ref"])),
+                    "snapshot": _mirror(str(imgs["snapshot"]["ref"])),
                 },
             }
         },

@@ -7,11 +7,14 @@ from __future__ import annotations
 import copy
 from datetime import datetime, timedelta, timezone
 import importlib.util
+import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 from typing import Any
 import unittest
 
@@ -130,24 +133,14 @@ def expected_cron_schedule_and_gate(every_hours: int) -> tuple[str, str]:
     return "0 * * * *", "true"
 
 
-def expected_snapshot_image(inst: dict[str, Any], stream: dict[str, Any], python_pin: str) -> str:
-    ring = inst["rings"][str(stream["ring"])]
-    explicit = ring["images"].get("snapshot")
-    if explicit:
-        return str(explicit)
-    vc_repo = re.sub(r":[^:/]+@sha256:[0-9a-f]{64}$", "", str(ring["images"]["vcluster"]))
-    if vc_repo.endswith("/loft-sh/vcluster-oss"):
-        mirror_prefix = vc_repo[: -len("/loft-sh/vcluster-oss")]
-        return f"{mirror_prefix}/library/python:{python_pin}"
-    mirror_prefix = vc_repo.rsplit("/", 1)[0]
-    return f"{mirror_prefix}/python:{python_pin}"
+def expected_snapshot_image(inst: dict[str, Any], stream: dict[str, Any]) -> str:
+    return str(inst["rings"][str(stream["ring"])]["images"]["snapshot"])
 
 
 def _audit_role_rules(
     role: dict[str, Any],
     *,
     release: str,
-    allow_job_list: bool,
     context: str,
 ) -> list[str]:
     violations: list[str] = []
@@ -158,9 +151,9 @@ def _audit_role_rules(
         ([""], ["pods"], [f"{release}-0"], ["get"]),
         ([""], ["pods/exec"], [f"{release}-0"], ["get", "create"]),
         (["snapshot.storage.k8s.io"], ["volumesnapshots"], None, ["get", "list", "create", "delete"]),
+        (["coordination.k8s.io"], ["leases"], None, ["create"]),
+        (["coordination.k8s.io"], ["leases"], [f"{release}-snapshot-lock"], ["get", "update", "delete"]),
     ]
-    if allow_job_list:
-        expected_rules.append((["batch"], ["jobs"], None, ["list"]))
 
     seen_rules: set[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...] | None, tuple[str, ...]]] = set()
     for idx, rule in enumerate(rules):
@@ -176,6 +169,8 @@ def _audit_role_rules(
             violations.append(f"W6_RBAC_MUTATE_STATEFULSET {context}.rule[{idx}]: statefulsets verbs={verbs!r} (get only)")
         if ("pods" in resources or "pods/exec" in resources) and res_names != (f"{release}-0",):
             violations.append(f"RBAC_UNSCOPED_PODS {context}.rule[{idx}]: must scope resourceNames to [{release}-0]")
+        if "leases" in resources and set(verbs) - {"create"} and res_names != (f"{release}-snapshot-lock",):
+            violations.append(f"RBAC_UNSCOPED_LEASE {context}.rule[{idx}]: must scope resourceNames to [{release}-snapshot-lock]")
         if "persistentvolumeclaims" in resources and res_names != (f"data-{release}-0",):
             violations.append(f"RBAC_UNSCOPED_PVC {context}.rule[{idx}]: must scope resourceNames to [data-{release}-0]")
         if "*" in groups or "*" in verbs:
@@ -187,7 +182,7 @@ def _audit_role_rules(
         for g, r, rn, v in expected_rules
     }
     if seen_rules != expected_set:
-        violations.append(f"RBAC_RULE_SET_MISMATCH {context}: expected {sorted(expected_set)!r}, found {sorted(seen_rules)!r}")
+        violations.append(f"RBAC_RULE_SET_MISMATCH {context}: expected {sorted(expected_set, key=repr)!r}, found {sorted(seen_rules, key=repr)!r}")
     return violations
 
 
@@ -288,6 +283,8 @@ def _audit_snapshot_pod_template(
         "TARGET_VCLUSTER_IMAGE": ring["images"]["vcluster"],
         "TARGET_KUBERNETES_IMAGE": ring["images"]["kubernetes"],
         "TARGET_KUBERNETES_VERSION": ring["kubernetesVersion"],
+        "LOCK_NAME": f"{release}-snapshot-lock",
+        "INSTALLATION_NAME": inst["name"],
     }
     for ek, ev in expected_env.items():
         if env_map.get(ek) != ev:
@@ -303,12 +300,29 @@ def _audit_snapshot_pod_template(
     return violations
 
 
+def _audit_run_budget(job_spec: dict[str, Any], context: str) -> list[str]:
+    """Every bounded wait of one run fits activeDeadlineSeconds, and the Lease outlives a killed run (SPEC.md section 10.1)."""
+    containers = (((job_spec.get("template") or {}).get("spec") or {}).get("containers")) or [{}]
+    env = {e.get("name"): e.get("value") for e in containers[0].get("env") or []}
+    try:
+        lock_wait, stage, wait = (float(env[k]) for k in ("LOCK_WAIT_SECONDS", "STAGE_TIMEOUT_SECONDS", "WAIT_TIMEOUT_SECONDS"))
+        lock_seconds = float(env["LOCK_SECONDS"])
+    except (KeyError, TypeError, ValueError):
+        return [f"RUN_BUDGET_ENV {context}: Lease and wait bounds missing from env"]
+    deadline = float(job_spec.get("activeDeadlineSeconds") or 0)
+    problems = []
+    if lock_wait + stage + 60 + wait > deadline:
+        problems.append(f"RUN_BUDGET {context}: waits {lock_wait}+{stage}+60+{wait}s exceed activeDeadlineSeconds={deadline}")
+    if lock_seconds <= deadline:
+        problems.append(f"RUN_LEASE {context}: Lease duration {lock_seconds}s must outlive activeDeadlineSeconds={deadline}")
+    return problems
+
+
 def audit_snapshot_manifests(
     docs: list[dict[str, Any]],
     inst: dict[str, Any],
     stream: dict[str, Any],
     compliance: dict[str, Any],
-    python_pin: str,
 ) -> list[str]:
     """Audits all snapshot objects in rendered charts/boundary manifests (W4, W6, W7, W17, W23, W32, W39, U16)."""
     violations: list[str] = []
@@ -371,10 +385,10 @@ def audit_snapshot_manifests(
 
     cron_role = by_key.get(("Role", sa_name))
     if cron_role is not None:
-        violations.extend(_audit_role_rules(cron_role, release=release, allow_job_list=False, context="CronRole"))
+        violations.extend(_audit_role_rules(cron_role, release=release, context="CronRole"))
     presync_role = by_key.get(("Role", presync_name))
     if presync_role is not None:
-        violations.extend(_audit_role_rules(presync_role, release=release, allow_job_list=True, context="PreSyncRole"))
+        violations.extend(_audit_role_rules(presync_role, release=release, context="PreSyncRole"))
 
     for rb_name in (sa_name, presync_name):
         rb = by_key.get(("RoleBinding", rb_name))
@@ -391,12 +405,15 @@ def audit_snapshot_manifests(
             ann = (obj.get("metadata") or {}).get("annotations") or {}
             if ann.get("argocd.argoproj.io/hook") != "PreSync":
                 violations.append(f"PRESYNC_RBAC_HOOK {hook_kind}/{presync_name}: missing hook: PreSync")
-            if ann.get("argocd.argoproj.io/hook-delete-policy") != "BeforeHookCreation":
-                violations.append(f"PRESYNC_RBAC_DELETE_POLICY {hook_kind}/{presync_name}: missing BeforeHookCreation")
+            if ann.get("argocd.argoproj.io/hook-delete-policy") != "BeforeHookCreation,HookSucceeded,HookFailed":
+                violations.append(
+                    f"PRESYNC_RBAC_DELETE_POLICY {hook_kind}/{presync_name}: hook RBAC must go after every sync "
+                    "(BeforeHookCreation,HookSucceeded,HookFailed)"
+                )
             if ann.get("argocd.argoproj.io/sync-wave") != "-1":
                 violations.append(f"PRESYNC_RBAC_WAVE {hook_kind}/{presync_name}: expected sync-wave '-1'")
 
-    exp_img = expected_snapshot_image(inst, stream, python_pin)
+    exp_img = expected_snapshot_image(inst, stream)
     exp_sched, exp_gate = expected_cron_schedule_and_gate(int(inst["snapshots"]["everyHours"]))
 
     # 3. Scheduled CronJob.
@@ -416,6 +433,7 @@ def audit_snapshot_manifests(
         if cjspec.get("failedJobsHistoryLimit") != 3:
             violations.append(f"CRONJOB_FAILED_HISTORY: expected 3, found {cjspec.get('failedJobsHistoryLimit')!r}")
         jtmpl = (cjspec.get("jobTemplate") or {}).get("spec") or {}
+        violations.extend(_audit_run_budget(jtmpl, "CronJob"))
         if "ttlSecondsAfterFinished" in jtmpl:
             violations.append("CRONJOB_TTL_SHADOWS_HISTORY: omit ttlSecondsAfterFinished so failedJobsHistoryLimit retains evidence")
         violations.extend(
@@ -441,13 +459,17 @@ def audit_snapshot_manifests(
         ann = (job.get("metadata") or {}).get("annotations") or {}
         if ann.get("argocd.argoproj.io/hook") != "PreSync":
             violations.append(f"PRESYNC_HOOK_ANNOTATION: expected 'PreSync', found {ann.get('argocd.argoproj.io/hook')!r}")
-        if ann.get("argocd.argoproj.io/hook-delete-policy") != "BeforeHookCreation":
+        if ann.get("argocd.argoproj.io/hook-delete-policy") != "BeforeHookCreation,HookSucceeded":
             violations.append(
-                f"PRESYNC_DELETE_POLICY: expected 'BeforeHookCreation', found {ann.get('argocd.argoproj.io/hook-delete-policy')!r}"
+                "PRESYNC_DELETE_POLICY: expected 'BeforeHookCreation,HookSucceeded', "
+                f"found {ann.get('argocd.argoproj.io/hook-delete-policy')!r}"
             )
         if ann.get("argocd.argoproj.io/sync-wave") != "0":
             violations.append(f"PRESYNC_JOB_WAVE: expected sync-wave '0', found {ann.get('argocd.argoproj.io/sync-wave')!r}")
         jspec = job.get("spec") or {}
+        violations.extend(_audit_run_budget(jspec, "PreSyncJob"))
+        if not isinstance(jspec.get("ttlSecondsAfterFinished"), int) or jspec["ttlSecondsAfterFinished"] <= 0:
+            violations.append("PRESYNC_TTL: a failed hook Job must expire (ttlSecondsAfterFinished), also after a detach")
         if jspec.get("backoffLimit") != 0:
             violations.append(f"PRESYNC_BACKOFF_LIMIT: expected 0 so failures block sync fast, found {jspec.get('backoffLimit')!r}")
         violations.extend(
@@ -530,7 +552,7 @@ class AdminSnapshotTests(unittest.TestCase):
                 stream = stream_doc["stream"]
                 with self.subTest(fixture=label, stream=stream["name"], access=stream["access"], lc=stream["lifecycle"]):
                     _, docs = render_boundary([inst_p, sp], f"vc-{stream['name']}")
-                    violations = audit_snapshot_manifests(docs, inst, stream, self.compliance, self.python_pin)
+                    violations = audit_snapshot_manifests(docs, inst, stream, self.compliance)
                     self.assertEqual(violations, [], f"snapshot violations: {violations}")
                     if stream["access"] == "admin" and stream["lifecycle"] != "detached":
                         admin_rendered += 1
@@ -547,7 +569,7 @@ class AdminSnapshotTests(unittest.TestCase):
                     s_copy = copy.deepcopy(base_admin_stream)
                     s_copy["stream"]["lifecycle"] = synth_lc
                     _, docs = self._render_from_dicts(inst_doc, s_copy)
-                    violations = audit_snapshot_manifests(docs, inst, s_copy["stream"], self.compliance, self.python_pin)
+                    violations = audit_snapshot_manifests(docs, inst, s_copy["stream"], self.compliance)
                     self.assertEqual(violations, [], f"synthesized {synth_lc} violations: {violations}")
                     synth_ns = f"stream-{s_copy['stream']['name']}"
                     snap_docs = [
@@ -561,42 +583,56 @@ class AdminSnapshotTests(unittest.TestCase):
         self.assertGreaterEqual(admin_rendered, 4)
         self.assertGreaterEqual(non_admin_or_detached, 6)
 
-    def test_mirror_image_alignment_and_explicit_ring_snapshot_image_override(self) -> None:
-        nw_inst_p = FIXTURES_DIR / "nordwerk" / "installation.yaml"
-        nw_stream_p = FIXTURES_DIR / "nordwerk" / "streams" / "versand.yaml"
-        sl_inst_p = FIXTURES_DIR / "suedlicht" / "installation.yaml"
-        sl_stream_p = FIXTURES_DIR / "suedlicht" / "streams" / "beacon-lab.yaml"
+    def test_runner_image_comes_only_from_ring_snapshot_image(self) -> None:
+        """SPEC.md section 4.2: rings[ring].images.snapshot is the sole source of the runner image."""
+        template = (BOUNDARY_CHART / "templates" / "snapshots.yaml").read_text(encoding="utf-8")
+        self.assertNotRegex(template, r"sha256:[0-9a-f]{64}", "snapshots.yaml must not carry a literal image digest")
+        self.assertNotIn("python:", template)
 
-        # Two-segment mirror prefix matches nordwerk's `/mirror/library/...` layout.
-        _, nw_docs = render_boundary([nw_inst_p, nw_stream_p], "vc-versand")
-        nw_cj = next(d for d in nw_docs if d["kind"] == "CronJob")
-        self.assertEqual(
-            nw_cj["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0]["image"],
-            f"registry.nordwerk.example.org/mirror/library/python:{self.python_pin}",
-        )
-
-        # Flat mirror layout matches suedlicht's `/library/...` layout without doubling `/library/library`.
-        _, sl_docs = render_boundary([sl_inst_p, sl_stream_p], "vc-beacon-lab")
-        sl_cj = next(d for d in sl_docs if d["kind"] == "CronJob")
-        self.assertEqual(
-            sl_cj["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0]["image"],
-            f"mirror.suedlicht.example.net/library/python:{self.python_pin}",
-        )
-
-        # Explicit rings[ring].images.snapshot takes precedence when supplied.
-        nw_inst = yaml.safe_load(nw_inst_p.read_text(encoding="utf-8"))
-        nw_stream = yaml.safe_load(nw_stream_p.read_text(encoding="utf-8"))
+        nw_inst = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "installation.yaml").read_text(encoding="utf-8"))
+        nw_stream = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "streams" / "versand.yaml").read_text(encoding="utf-8"))
+        ring_key = str(nw_stream["stream"]["ring"])
         custom_img = f"registry.nordwerk.example.org/custom/python:{self.python_pin}"
-        nw_inst["installation"]["rings"]["0"]["images"]["snapshot"] = custom_img
+        nw_inst["installation"]["rings"][ring_key]["images"]["snapshot"] = custom_img
         _, custom_docs = self._render_from_dicts(nw_inst, nw_stream)
-        self.assertEqual(
-            audit_snapshot_manifests(custom_docs, nw_inst["installation"], nw_stream["stream"], self.compliance, self.python_pin),
-            [],
-        )
+        self.assertEqual(audit_snapshot_manifests(custom_docs, nw_inst["installation"], nw_stream["stream"], self.compliance), [])
         for kind in ("CronJob", "Job"):
             obj = next(d for d in custom_docs if d["kind"] == kind)
             spec = obj["spec"]["jobTemplate"]["spec"]["template"]["spec"] if kind == "CronJob" else obj["spec"]["template"]["spec"]
             self.assertEqual(spec["containers"][0]["image"], custom_img)
+
+        def render_err(inst_doc: dict[str, Any], stream_doc: dict[str, Any]) -> str:
+            with self.assertRaises(AssertionError) as ctx:
+                self._render_from_dicts(inst_doc, stream_doc)
+            return str(ctx.exception)
+
+        with self.subTest(fault="admin Stream on a ring without images.snapshot"):
+            missing = copy.deepcopy(nw_inst)
+            del missing["installation"]["rings"][ring_key]["images"]["snapshot"]
+            self.assertIn(f"installation.rings[{ring_key}].images.snapshot is required", render_err(missing, nw_stream))
+        with self.subTest(fault="tag-only images.snapshot"):
+            tagged = copy.deepcopy(nw_inst)
+            tagged["installation"]["rings"][ring_key]["images"]["snapshot"] = "registry.nordwerk.example.org/custom/python:3.14"
+            self.assertIn("must include an immutable @sha256", render_err(tagged, nw_stream))
+        with self.subTest(fault="image without a registry host, or with text around it"):
+            for bad in ("python@sha256:" + "a" * 64, "x registry.nordwerk.example.org/p@sha256:" + "a" * 64):
+                broken = copy.deepcopy(nw_inst)
+                broken["installation"]["rings"][ring_key]["images"]["snapshot"] = bad
+                self.assertIn("must include an immutable @sha256", render_err(broken, nw_stream))
+        with self.subTest(fault="counter-example fixture fixtures/snapshot-image-invalid (check refuses it first, W39)"):
+            bad_dir = FIXTURES_DIR / "snapshot-image-invalid"
+            bad_inst = yaml.safe_load((bad_dir / "installation.yaml").read_text(encoding="utf-8"))
+            studio = yaml.safe_load((bad_dir / "streams" / "studio.yaml").read_text(encoding="utf-8"))
+            self.assertEqual(studio["stream"]["access"], "admin")
+            self.assertIn("images.snapshot is required", render_err(bad_inst, studio))
+        with self.subTest(case="gitops Stream needs no images.snapshot"):
+            gitops = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "streams" / "lagerplanung.yaml").read_text(encoding="utf-8"))
+            self.assertEqual(gitops["stream"]["access"], "gitops")
+            missing = copy.deepcopy(nw_inst)
+            for ring in missing["installation"]["rings"].values():
+                ring["images"].pop("snapshot", None)
+            _, docs = self._render_from_dicts(missing, gitops)
+            self.assertFalse(any(d.get("kind") in ("CronJob", "Job") for d in docs))
 
     def test_control_plane_quota_headroom_across_all_sizes_for_4_pods(self) -> None:
         """Verifies SPEC.md §5.1 / W23: CP + CoreDNS + CronJob + PreSync effective limits fit every size with headroom."""
@@ -655,7 +691,7 @@ class AdminSnapshotTests(unittest.TestCase):
         stream_doc["stream"]["name"] = "a" + "b123456789" * 3 + "cd35"  # exactly 35 chars
         self.assertEqual(len(stream_doc["stream"]["name"]), 35)
         _, docs = self._render_from_dicts(inst_doc, stream_doc)
-        violations = audit_snapshot_manifests(docs, inst_doc["installation"], stream_doc["stream"], self.compliance, self.python_pin)
+        violations = audit_snapshot_manifests(docs, inst_doc["installation"], stream_doc["stream"], self.compliance)
         self.assertEqual(violations, [])
 
     def test_helm_lint_passes_with_admin_stream_values(self) -> None:
@@ -790,48 +826,61 @@ class AdminSnapshotTests(unittest.TestCase):
 
         _, admin_docs = render_boundary([nw_inst_p, admin_p], "vc-versand")
         _, gitops_docs = render_boundary([nw_inst_p, gitops_p], "vc-lagerplanung")
-        self.assertEqual(audit_snapshot_manifests(admin_docs, nw_inst, admin_stream, self.compliance, self.python_pin), [])
-        self.assertEqual(audit_snapshot_manifests(gitops_docs, nw_inst, gitops_stream, self.compliance, self.python_pin), [])
+        self.assertEqual(audit_snapshot_manifests(admin_docs, nw_inst, admin_stream, self.compliance), [])
+        self.assertEqual(audit_snapshot_manifests(gitops_docs, nw_inst, gitops_stream, self.compliance), [])
 
         with self.subTest(fault="render snapshot CronJob for gitops Stream"):
             mutated = copy.deepcopy(gitops_docs)
             mutated.append(copy.deepcopy(next(d for d in admin_docs if d["kind"] == "CronJob")))
-            v = audit_snapshot_manifests(mutated, nw_inst, gitops_stream, self.compliance, self.python_pin)
+            v = audit_snapshot_manifests(mutated, nw_inst, gitops_stream, self.compliance)
             self.assertTrue(any("SNAP_UNEXPECTED_FOR_NON_ADMIN" in m for m in v), v)
 
         with self.subTest(fault="render snapshot Job for detached admin Stream"):
             detached_stream = copy.deepcopy(admin_stream)
             detached_stream["lifecycle"] = "detached"
-            v = audit_snapshot_manifests(admin_docs, nw_inst, detached_stream, self.compliance, self.python_pin)
+            v = audit_snapshot_manifests(admin_docs, nw_inst, detached_stream, self.compliance)
             self.assertTrue(any("SNAP_UNEXPECTED_FOR_NON_ADMIN" in m for m in v), v)
 
         with self.subTest(fault="omit PreSync hook annotation on Job"):
             mutated = copy.deepcopy(admin_docs)
             job = next(d for d in mutated if d["kind"] == "Job")
             del job["metadata"]["annotations"]["argocd.argoproj.io/hook"]
-            v = audit_snapshot_manifests(mutated, nw_inst, admin_stream, self.compliance, self.python_pin)
+            v = audit_snapshot_manifests(mutated, nw_inst, admin_stream, self.compliance)
             self.assertTrue(any("PRESYNC_HOOK_ANNOTATION" in m for m in v), v)
 
         with self.subTest(fault="omit PreSync wave -1 annotation on hook ServiceAccount (B1 regression)"):
             mutated = copy.deepcopy(admin_docs)
             sa = next(d for d in mutated if d["kind"] == "ServiceAccount" and d["metadata"]["name"] == "vc-versand-presync-snapshot")
             del sa["metadata"]["annotations"]["argocd.argoproj.io/sync-wave"]
-            v = audit_snapshot_manifests(mutated, nw_inst, admin_stream, self.compliance, self.python_pin)
+            v = audit_snapshot_manifests(mutated, nw_inst, admin_stream, self.compliance)
             self.assertTrue(any("PRESYNC_RBAC_WAVE" in m for m in v), v)
+
+        with self.subTest(fault="hook Role kept after a sync (orphaned on detach)"):
+            mutated = copy.deepcopy(admin_docs)
+            role = next(d for d in mutated if d["kind"] == "Role" and d["metadata"]["name"] == "vc-versand-presync-snapshot")
+            role["metadata"]["annotations"]["argocd.argoproj.io/hook-delete-policy"] = "BeforeHookCreation"
+            v = audit_snapshot_manifests(mutated, nw_inst, admin_stream, self.compliance)
+            self.assertTrue(any("PRESYNC_RBAC_DELETE_POLICY" in m for m in v), v)
+
+        with self.subTest(fault="failed hook Job never expires"):
+            mutated = copy.deepcopy(admin_docs)
+            del next(d for d in mutated if d["kind"] == "Job")["spec"]["ttlSecondsAfterFinished"]
+            v = audit_snapshot_manifests(mutated, nw_inst, admin_stream, self.compliance)
+            self.assertTrue(any("PRESYNC_TTL" in m for m in v), v)
 
         with self.subTest(fault="grant update on statefulsets (W6 violation)"):
             mutated = copy.deepcopy(admin_docs)
             role = next(d for d in mutated if d["kind"] == "Role" and d["metadata"]["name"] == "vc-versand-snapshot")
             sts_rule = next(r for r in role["rules"] if "statefulsets" in r["resources"])
             sts_rule["verbs"].append("update")
-            v = audit_snapshot_manifests(mutated, nw_inst, admin_stream, self.compliance, self.python_pin)
+            v = audit_snapshot_manifests(mutated, nw_inst, admin_stream, self.compliance)
             self.assertTrue(any("W6_RBAC_MUTATE_STATEFULSET" in m for m in v), v)
 
         with self.subTest(fault="grant get on secrets in PreSync Role"):
             mutated = copy.deepcopy(admin_docs)
             role = next(d for d in mutated if d["kind"] == "Role" and d["metadata"]["name"] == "vc-versand-presync-snapshot")
             role["rules"].append({"apiGroups": [""], "resources": ["secrets"], "verbs": ["get"]})
-            v = audit_snapshot_manifests(mutated, nw_inst, admin_stream, self.compliance, self.python_pin)
+            v = audit_snapshot_manifests(mutated, nw_inst, admin_stream, self.compliance)
             self.assertTrue(any("RBAC_FORBIDDEN_RESOURCE" in m for m in v), v)
 
         with self.subTest(fault="disguised snapshot or PreSync Role named workspace-controller cannot evade audit"):
@@ -848,7 +897,7 @@ class AdminSnapshotTests(unittest.TestCase):
                     "rules": [{"apiGroups": [""], "resources": ["secrets"], "verbs": ["get"]}],
                 }
                 mutated.append(fake_role)
-                v = audit_snapshot_manifests(mutated, nw_inst, gitops_stream, self.compliance, self.python_pin)
+                v = audit_snapshot_manifests(mutated, nw_inst, gitops_stream, self.compliance)
                 self.assertTrue(
                     any("SNAP_UNEXPECTED_FOR_NON_ADMIN" in m for m in v),
                     f"{label_mode} disguised Role should be flagged: {v}",
@@ -859,7 +908,7 @@ class AdminSnapshotTests(unittest.TestCase):
                 next(d for d in dup_ctrl if d["kind"] == "Role" and d["metadata"]["name"] == "workspace-controller")
             )
             dup_ctrl.append(ctrl_role)
-            v_dup = audit_snapshot_manifests(dup_ctrl, nw_inst, gitops_stream, self.compliance, self.python_pin)
+            v_dup = audit_snapshot_manifests(dup_ctrl, nw_inst, gitops_stream, self.compliance)
             self.assertTrue(any("SNAP_DUPLICATE_CTRL_ROLE" in m for m in v_dup), v_dup)
 
         with self.subTest(fault="remove resourceNames scope from pods/exec"):
@@ -867,7 +916,7 @@ class AdminSnapshotTests(unittest.TestCase):
             role = next(d for d in mutated if d["kind"] == "Role" and d["metadata"]["name"] == "vc-versand-snapshot")
             exec_rule = next(r for r in role["rules"] if "pods/exec" in r["resources"])
             del exec_rule["resourceNames"]
-            v = audit_snapshot_manifests(mutated, nw_inst, admin_stream, self.compliance, self.python_pin)
+            v = audit_snapshot_manifests(mutated, nw_inst, admin_stream, self.compliance)
             self.assertTrue(any("RBAC_UNSCOPED_PODS" in m for m in v), v)
 
         with self.subTest(fault="remove resourceNames scope from persistentvolumeclaims"):
@@ -875,42 +924,42 @@ class AdminSnapshotTests(unittest.TestCase):
             role = next(d for d in mutated if d["kind"] == "Role" and d["metadata"]["name"] == "vc-versand-snapshot")
             pvc_rule = next(r for r in role["rules"] if "persistentvolumeclaims" in r["resources"])
             del pvc_rule["resourceNames"]
-            v = audit_snapshot_manifests(mutated, nw_inst, admin_stream, self.compliance, self.python_pin)
+            v = audit_snapshot_manifests(mutated, nw_inst, admin_stream, self.compliance)
             self.assertTrue(any("RBAC_UNSCOPED_PVC" in m for m in v), v)
 
         with self.subTest(fault="omit workspace-control-plane priorityClassName"):
             mutated = copy.deepcopy(admin_docs)
             cj = next(d for d in mutated if d["kind"] == "CronJob")
             cj["spec"]["jobTemplate"]["spec"]["template"]["spec"]["priorityClassName"] = "workspace-workload"
-            v = audit_snapshot_manifests(mutated, nw_inst, admin_stream, self.compliance, self.python_pin)
+            v = audit_snapshot_manifests(mutated, nw_inst, admin_stream, self.compliance)
             self.assertTrue(any("A3_PRIORITY_CLASS" in m for m in v), v)
 
         with self.subTest(fault="inject vcluster.loft.sh/managed-by marker label on snapshot pod (U3/W17)"):
             mutated = copy.deepcopy(admin_docs)
             job = next(d for d in mutated if d["kind"] == "Job")
             job["spec"]["template"]["metadata"]["labels"]["vcluster.loft.sh/managed-by"] = "vc-versand"
-            v = audit_snapshot_manifests(mutated, nw_inst, admin_stream, self.compliance, self.python_pin)
+            v = audit_snapshot_manifests(mutated, nw_inst, admin_stream, self.compliance)
             self.assertTrue(any("U3_W17_MARKER_LABEL" in m for m in v), v)
 
         with self.subTest(fault="set concurrencyPolicy Allow on CronJob"):
             mutated = copy.deepcopy(admin_docs)
             cj = next(d for d in mutated if d["kind"] == "CronJob")
             cj["spec"]["concurrencyPolicy"] = "Allow"
-            v = audit_snapshot_manifests(mutated, nw_inst, admin_stream, self.compliance, self.python_pin)
+            v = audit_snapshot_manifests(mutated, nw_inst, admin_stream, self.compliance)
             self.assertTrue(any("CRONJOB_CONCURRENCY" in m for m in v), v)
 
         with self.subTest(fault="weaken restricted PSS readOnlyRootFilesystem"):
             mutated = copy.deepcopy(admin_docs)
             job = next(d for d in mutated if d["kind"] == "Job")
             job["spec"]["template"]["spec"]["containers"][0]["securityContext"]["readOnlyRootFilesystem"] = False
-            v = audit_snapshot_manifests(mutated, nw_inst, admin_stream, self.compliance, self.python_pin)
+            v = audit_snapshot_manifests(mutated, nw_inst, admin_stream, self.compliance)
             self.assertTrue(any("U7_RO_ROOTFS" in m for m in v), v)
 
         with self.subTest(fault="unpinned container image digest"):
             mutated = copy.deepcopy(admin_docs)
             cj = next(d for d in mutated if d["kind"] == "CronJob")
             cj["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0]["image"] = "registry.nordwerk.example.org/mirror/library/python:3.14-alpine"
-            v = audit_snapshot_manifests(mutated, nw_inst, admin_stream, self.compliance, self.python_pin)
+            v = audit_snapshot_manifests(mutated, nw_inst, admin_stream, self.compliance)
             self.assertTrue(any("W32_SNAP_UNPINNED" in m for m in v), v)
 
     def test_dry_run_drill_and_edge_case_runner_scenarios(self) -> None:
@@ -983,17 +1032,77 @@ class AdminSnapshotTests(unittest.TestCase):
                 self.assertEqual(p.returncode, 0, p.stderr)
                 self.assertIn("vc-versand-stale-unready", st.deleted_snapshots)
 
-            with self.subTest(edge="PreSync times out waiting on stuck CronJob (L4)"):
+            lock = presync_env["LOCK_NAME"]
+            with self.subTest(edge="PreSync bounds its wait for a Lease a scheduled run holds"):
+                st = DRILL.MockClusterState(
+                    statefulset=old_sts, pvc=bound_pvc, pod=ready_pod, leases={lock: DRILL.held_lease(lock, "scheduled/stuck")}
+                )
+                p = DRILL.execute_rendered_runner(presync_script, presync_env, st, tmp_dir, cert_p, key_p, extra_env={"LOCK_WAIT_SECONDS": "0.08"})
+                self.assertNotEqual(p.returncode, 0)
+                self.assertIn("ERROR[lock-busy]", p.stderr)
+                self.assertEqual((st.created_snapshots, st.exec_calls, st.lease_ops), ([], [], []))
+
+            with self.subTest(edge="the expired Lease of a killed run is taken over and released"):
                 st = DRILL.MockClusterState(
                     statefulset=old_sts,
                     pvc=bound_pvc,
                     pod=ready_pod,
-                    jobs=[{"metadata": {"name": "vc-versand-snapshot-stuck"}, "status": {"active": 1}}],
+                    leases={lock: DRILL.held_lease(lock, "scheduled/killed", age_seconds=3000, duration=2160)},
                 )
-                p = DRILL.execute_rendered_runner(presync_script, presync_env, st, tmp_dir, cert_p, key_p, extra_env={"WAIT_TIMEOUT_SECONDS": "0.08"})
+                p = DRILL.execute_rendered_runner(presync_script, presync_env, st, tmp_dir, cert_p, key_p)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertEqual(st.lease_ops, ["takeover presync", "release"])
+                self.assertEqual((len(st.created_snapshots), st.leases), (1, {}))
+
+            with self.subTest(edge="an orphaned exec holding the staging lock fails typed, Lease released"):
+                st = DRILL.MockClusterState(statefulset=old_sts, pvc=bound_pvc, pod=ready_pod, exec_exit_code=75)
+                p = DRILL.execute_rendered_runner(presync_script, presync_env, st, tmp_dir, cert_p, key_p)
                 self.assertNotEqual(p.returncode, 0)
-                self.assertIn("timed out waiting for active scheduled snapshot jobs", p.stderr)
-                self.assertEqual(st.created_snapshots, [])
+                self.assertIn("ERROR[stage-lock-busy]", p.stderr)
+                self.assertEqual((st.created_snapshots, st.leases), ([], {}))
+
+            with self.subTest(edge="a stalled exec stream ends at the exec deadline"):
+                st = DRILL.MockClusterState(statefulset=old_sts, pvc=bound_pvc, pod=ready_pod, exec_stall=True)
+                p = DRILL.execute_rendered_runner(
+                    presync_script, presync_env, st, tmp_dir, cert_p, key_p,
+                    extra_env={"STAGE_TIMEOUT_SECONDS": "0", "EXEC_SLACK_SECONDS": "0.5"},
+                )
+                self.assertNotEqual(p.returncode, 0)
+                self.assertIn("ERROR[exec-deadline]", p.stderr)
+                self.assertEqual((st.created_snapshots, st.leases), ([], {}))
+
+            with self.subTest(edge="SIGTERM while waiting for readiness deletes the unready snapshot and releases the Lease"):
+                st = DRILL.MockClusterState(statefulset=old_sts, pvc=bound_pvc, pod=ready_pod, snapshot_ready_after_polls=10**6)
+                token_path = tmp_dir / "sa.token"
+                token_path.write_text(st.expected_token, encoding="utf-8")
+                with DRILL.MockK8sServer(st, cert_p, key_p) as srv:
+                    env = {
+                        **os.environ, **presync_env,
+                        "KUBERNETES_SERVICE_HOST": "127.0.0.1", "KUBERNETES_SERVICE_PORT": str(srv.port),
+                        "K8S_CA_PATH": str(cert_p), "K8S_TOKEN_PATH": str(token_path), "POLL_INTERVAL_SECONDS": "0.02",
+                    }
+                    proc = subprocess.Popen([sys.executable, "-c", presync_script], env=env, stderr=subprocess.PIPE, text=True)
+                    deadline = time.monotonic() + 20
+                    while not st.created_snapshots and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                    proc.send_signal(signal.SIGTERM)
+                    _, err = proc.communicate(timeout=20)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("ERROR[terminated]", err)
+                self.assertEqual(len(st.created_snapshots), 1)
+                self.assertEqual((st.deleted_snapshots, st.leases), (st.created_snapshots, {}))
+
+            with self.subTest(edge="a missing claim of a running control plane fails, a stopped one skips"):
+                st = DRILL.MockClusterState(statefulset=old_sts, pvc=None, pod=ready_pod)
+                p = DRILL.execute_rendered_runner(presync_script, presync_env, st, tmp_dir, cert_p, key_p)
+                self.assertNotEqual(p.returncode, 0)
+                self.assertIn("ERROR[pvc-missing]", p.stderr)
+                stopped = copy.deepcopy(old_sts)
+                stopped["spec"]["replicas"] = 0
+                st = DRILL.MockClusterState(statefulset=stopped, pvc=None, pod=None)
+                p = DRILL.execute_rendered_runner(sched_script, sched_env, st, tmp_dir, cert_p, key_p)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertEqual((st.created_snapshots, st.leases), ([], {}))
 
             with self.subTest(edge="Pod not Ready aborts online snapshot (L4)"):
                 unready_pod = {
@@ -1075,23 +1184,64 @@ class AdminSnapshotTests(unittest.TestCase):
                 self.assertEqual(p_due.returncode, 0, p_due.stderr)
                 self.assertEqual(len(st_due.created_snapshots), 1)
 
+            with self.subTest(edge="a snapshot cut late in the previous due tick does not push the next one a tick later"):
+                now = datetime.now(timezone.utc)
+                if now.minute == 59 and now.second > 45:
+                    time.sleep(16)  # keep the test's hour and the runner's hour the same
+                tick = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+                late_ts = (tick - timedelta(hours=5) + timedelta(minutes=59)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                st_late = DRILL.MockClusterState(
+                    statefulset=old_sts,
+                    pvc=bound_pvc,
+                    pod=ready_pod,
+                    snapshots={
+                        "vc-versand-late": {
+                            "metadata": {"name": "vc-versand-late", "creationTimestamp": late_ts},
+                            "status": {"readyToUse": True},
+                        }
+                    },
+                )
+                p_late = DRILL.execute_rendered_runner(
+                    sched_script, sched_env, st_late, tmp_dir, cert_p, key_p,
+                    extra_env={"SNAPSHOT_EVERY_HOURS": "5", "SNAPSHOT_INTERVAL_GATE": "true"},
+                )
+                self.assertEqual(p_late.returncode, 0, p_late.stderr)
+                self.assertEqual(len(st_late.created_snapshots), 1, p_late.stderr)
+
     def test_restore_pod_builder_satisfies_restricted_pss_and_cross_zone_affinity(self) -> None:
-        pod = DRILL.build_restore_pod_manifest(
+        common = dict(
             namespace="stream-sample",
             stream="sample",
             release="vc-sample",
+            installation="sample-inst",
             label_prefix="tenancy.example.invalid",
             cp_node_selector={"pool.example.invalid/tier": "cp"},
             vcluster_image="reg.example.invalid/mirror/loft-sh/vcluster-oss:0.37.7@sha256:" + "a" * 64,
             k8s_image="reg.example.invalid/mirror/loft-sh/kubernetes:v1.36.6@sha256:" + "b" * 64,
-            target_zone="eu-central-1b",
-            new_vcluster=True,
         )
+        pod = DRILL.build_restore_pod_manifest(**common, target_zone="eu-central-1b")
         self.assertEqual(pod["spec"]["priorityClassName"], "workspace-control-plane")
         self.assertEqual(pod["spec"]["nodeSelector"]["topology.kubernetes.io/zone"], "eu-central-1b")
         self.assertNotIn("vcluster.loft.sh/managed-by", pod["metadata"]["labels"])
-        self.assertEqual(pod["spec"]["containers"][0]["command"], ["/vcluster", "restore", "--new-vcluster"])
         self.assertEqual(pod["spec"]["containers"][0]["securityContext"]["capabilities"]["drop"], ["ALL"])
+        moved = DRILL.build_restore_pod_manifest(**common, move_from="other-inst/sample")
+        for manifest, source, cmd_end in ((pod, "sample-inst/sample", "exec /vcluster restore"), (moved, "other-inst/sample", "exec /vcluster restore --new-vcluster")):
+            c = manifest["spec"]["containers"][0]
+            env = {e["name"]: e["value"] for e in c["env"]}
+            self.assertEqual(env["EXPECTED_SOURCE"], source)
+            self.assertTrue(c["command"][2].endswith(cmd_end), c["command"])
+
+        # The guard runs as written: a matching archive proceeds to restore, a foreign one is refused (planted fault).
+        with tempfile.TemporaryDirectory() as tmp:
+            script = pod["spec"]["containers"][0]["command"][2].replace("/data/snapshot-staging/source", f"{tmp}/source")
+            script = script.replace("exec /vcluster restore", "echo restoring")
+            for found, want_rc in (("sample-inst/sample", 0), ("other-inst/sample", 3), (None, 3)):
+                if found is None:
+                    Path(tmp, "source").unlink(missing_ok=True)
+                else:
+                    Path(tmp, "source").write_text(found + "\n", encoding="utf-8")
+                proc = subprocess.run(["sh", "-c", script], env={"EXPECTED_SOURCE": "sample-inst/sample"}, capture_output=True, text=True)
+                self.assertEqual(proc.returncode, want_rc, (found, proc.stderr))
 
 
 if __name__ == "__main__":

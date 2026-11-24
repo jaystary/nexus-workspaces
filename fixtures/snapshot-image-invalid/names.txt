@@ -1,0 +1,7 @@
+# Feature: WS9
+# Names of fixtures/snapshot-image-invalid (W7): the standalone fixture whose ring 0 carries the sleeping
+# `access: admin` Stream `studio` but declares no images.snapshot, which check refuses (W39).
+meridian
+meridian-local
+atelier
+studio

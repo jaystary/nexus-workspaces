@@ -1220,6 +1220,22 @@ fn w31_cross_installation_and_consistency_refusal_fixtures_and_determinism() {
     );
     assert_refused(&pr.run(), "ring-registry-host-mismatch", "W31");
 
+    let pr_snap = PrFixture::from_vocab("nordwerk");
+    pr_snap.replace_in_head(
+        "installation.yaml",
+        "snapshot: registry.nordwerk.example.org/mirror/library/python:",
+        "snapshot: docker.io/library/python:",
+    );
+    assert_refused(&pr_snap.run(), "ring-registry-host-mismatch", "W31");
+
+    let pr_snap_tag = PrFixture::from_vocab("nordwerk");
+    pr_snap_tag.replace_in_head(
+        "installation.yaml",
+        "python:3.14.10-alpine3.24@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67",
+        "python:3.14.10-alpine3.24",
+    );
+    assert_refused(&pr_snap_tag.run(), "schema-invalid-format", "W40");
+
     let pr_prefix = PrFixture::from_vocab("suedlicht");
     pr_prefix.replace_in_head(
         "installation.yaml",
@@ -1304,6 +1320,46 @@ fn w31_cross_installation_and_consistency_refusal_fixtures_and_determinism() {
         "JSON output must be byte-for-byte deterministic"
     );
     assert!(rep1.findings.len() >= 3);
+}
+
+#[test]
+fn admin_stream_on_ring_without_snapshot_image_is_refused() {
+    // Counter-example fixture: the standalone set with ring 0 (sleeping admin Stream `studio`) lacking images.snapshot.
+    let pr_bad = PrFixture::from_vocab("snapshot-image-invalid");
+    let rep_bad = pr_bad.run();
+    assert!(
+        rep_bad.findings.iter().any(|f| {
+            f.code == "admin-stream-ring-without-snapshot-image"
+                && f.rule_ref == "W39"
+                && f.path == "streams/studio.yaml"
+        }),
+        "{rep_bad:?}"
+    );
+    assert_refused(&rep_bad, "admin-stream-ring-without-snapshot-image", "W39");
+
+    // A ring that carries only gitops Streams needs no snapshot image (suedlicht ring 1).
+    let pr_gitops = PrFixture::from_vocab("suedlicht");
+    let ring1 = "    \"1\":";
+    let inst = std::fs::read_to_string(pr_gitops.head.join("installation.yaml")).unwrap();
+    let start = inst.find(ring1).expect("suedlicht ring 1");
+    let snap = start
+        + inst[start..]
+            .find("        snapshot: ")
+            .expect("ring 1 snapshot image");
+    let end = snap + inst[snap..].find('\n').unwrap() + 1;
+    std::fs::write(
+        pr_gitops.head.join("installation.yaml"),
+        format!("{}{}", &inst[..snap], &inst[end..]),
+    )
+    .unwrap();
+    let rep_gitops = pr_gitops.run();
+    assert!(
+        !rep_gitops
+            .findings
+            .iter()
+            .any(|f| f.code == "admin-stream-ring-without-snapshot-image"),
+        "{rep_gitops:?}"
+    );
 }
 
 #[test]

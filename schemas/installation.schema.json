@@ -925,6 +925,9 @@
             },
             "rewriteHosts": {
               "$ref": "#/$defs/pinnedImageRef"
+            },
+            "snapshot": {
+              "$ref": "#/$defs/pinnedImageRef"
             }
           }
         }

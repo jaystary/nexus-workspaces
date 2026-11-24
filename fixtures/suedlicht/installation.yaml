@@ -101,6 +101,7 @@ installation:
         vcluster: mirror.suedlicht.example.net/library/vcluster-oss:0.38.0@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
         kubernetes: mirror.suedlicht.example.net/library/kubernetes:1.36.6@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
         coredns: mirror.suedlicht.example.net/library/coredns:1.12.2@sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+        snapshot: mirror.suedlicht.example.net/library/python:3.14.10-alpine3.24@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67
     "1":
       vclusterChart: oci://mirror.suedlicht.example.net/library/charts/vcluster:0.38.0@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
       boundaryChart: oci://mirror.suedlicht.example.net/library/charts/boundary:0.2.0@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
@@ -109,6 +110,7 @@ installation:
         vcluster: mirror.suedlicht.example.net/library/vcluster-oss:0.38.0@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
         kubernetes: mirror.suedlicht.example.net/library/kubernetes:1.34.13@sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
         coredns: mirror.suedlicht.example.net/library/coredns:1.12.2@sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+        snapshot: mirror.suedlicht.example.net/library/python:3.14.10-alpine3.24@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67
   sizes:
     compact:
       controlPlane:

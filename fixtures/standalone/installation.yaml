@@ -62,6 +62,7 @@ installation:
         vcluster: registry.meridian.example.org/mirror/loft-sh/vcluster-oss:0.37.7@sha256:3333333333333333333333333333333333333333333333333333333333333333
         kubernetes: registry.meridian.example.org/mirror/loft-sh/kubernetes:1.35.10@sha256:4444444444444444444444444444444444444444444444444444444444444444
         coredns: registry.meridian.example.org/mirror/coredns/coredns:1.15.0@sha256:5555555555555555555555555555555555555555555555555555555555555555
+        snapshot: registry.meridian.example.org/mirror/library/python:3.14.10-alpine3.24@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67
   sizes:
     small:
       controlPlane:

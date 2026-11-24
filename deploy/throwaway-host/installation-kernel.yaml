@@ -104,6 +104,7 @@ installation:
         kubernetes: oci-registry.registry-sys.svc.cluster.local:5000/mirror/loft-sh/kubernetes:v1.35.10@sha256:6113017f3f3508497063a82c3b3b553f5b9475c4383dbbe2a4d5479a47141286
         coredns: oci-registry.registry-sys.svc.cluster.local:5000/mirror/coredns/coredns:1.15.0@sha256:0a9d8c8ddf34347eb59aad9a8784f0710de88d6d112726d11d271f9bc6daca26
         rewriteHosts: oci-registry.registry-sys.svc.cluster.local:5000/mirror/library/alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+        snapshot: oci-registry.registry-sys.svc.cluster.local:5000/mirror/library/python:3.14.10-alpine3.24@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67
   sizes:
     small:
       controlPlane:

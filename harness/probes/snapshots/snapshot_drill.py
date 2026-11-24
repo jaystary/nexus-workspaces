@@ -3,24 +3,17 @@
 """Snapshot and restore verification drill for `admin` Streams (SPEC.md §§10.1, 10.3, 10.4, U16, W39).
 
 Modes:
-  --dry-run  Offline verification:
-               1. Renders `charts/boundary` across `admin` (`active`, `sleeping`) and `gitops`
-                  fixtures and extracts the exact Helm-rendered Python runner script.
-               2. Executes the extracted runner against an in-process TLS mock Kubernetes API +
-                  RFC 6455 `v5.channel.k8s.io` WebSocket exec server across positive, edge-case,
-                  and planted-fault scenarios (verifying exact `container=syncer` and `/vcluster snapshot`
-                  exec invocation, failed snapshot self-cleanup, transient CSI error grace, stale
-                  unready cleanup, `PreSync` failure gating, and unchanged `sleeping` skip).
-               3. Runs a local SQLite WAL concurrent-write background sanity check (background only;
-                  live `/vcluster snapshot` over `kine` is proven in `--live` / `U16`).
-  --live     Dev-host `H` probe for `U16` and `W39` (requires explicit `--confirm-live` after owner's go):
-               - Verifies `VolumeSnapshotClass` `deletionPolicy: Delete`.
-               - Verifies `vc-<name>-snapshot` and `vc-<name>-presync-snapshot` RBAC via `kubectl auth can-i`
-                 (positive checks on scoped resources + negative checks denying Secrets/StatefulSet writes/other pods).
-               - Runs active virtual-API sentinel writes (`--vcluster-kubeconfig`) during scheduled snapshot.
-               - Optionally verifies failing `PreSync` hook blocks sync (`--verify-presync-fault`) and full
-                 sleep -> PVC swap -> `/vcluster restore` (with optional `--target-zone` cross-AZ check) -> wake ->
-                 sentinel consistency diff (`--exercise-restore`).
+  --dry-run          Offline verification:
+                       1. Renders `charts/boundary` across `admin` (`active`, `sleeping`) and `gitops`
+                          fixtures and extracts the exact Helm-rendered Python runner script.
+                       2. Executes the extracted runner against an in-process TLS mock Kubernetes API +
+                          RFC 6455 `v5.channel.k8s.io` WebSocket exec server across positive, edge-case,
+                          and planted-fault scenarios (verifying exact `container=syncer` and `/vcluster snapshot`
+                          exec invocation, failed snapshot self-cleanup, transient CSI error grace, stale
+                          unready cleanup, `PreSync` failure gating, and unchanged `sleeping` skip).
+                       3. Runs a local SQLite WAL concurrent-write background sanity check.
+  --live-namespace   Live drill in a namespace-scoped sandbox (see live_drill.py).
+  --live-host        Live drill on the throwaway host with deploy/throwaway-snapshots and Argo CD (see live_drill.py).
 """
 
 from __future__ import annotations
@@ -28,6 +21,7 @@ from __future__ import annotations
 import argparse
 import base64
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 import hashlib
 import http.server
 import json
@@ -252,9 +246,10 @@ class MockClusterState:
     statefulset: dict[str, Any] | None = None
     pvc: dict[str, Any] | None = None
     pod: dict[str, Any] | None = None
-    jobs: list[dict[str, Any]] = field(default_factory=list)
-    job_list_polls: int = 0
-    clear_active_jobs_after_polls: int = 0
+    leases: dict[str, dict[str, Any]] = field(default_factory=dict)
+    lease_ops: list[str] = field(default_factory=list)
+    lease_gets: int = 0
+    drop_foreign_lease_after_gets: int = 0  # the foreign holder finishes after N reads of its Lease
     snapshots: dict[str, dict[str, Any]] = field(default_factory=dict)
     snapshot_ready_after_polls: int = 1
     snapshot_error: str | None = None
@@ -263,6 +258,7 @@ class MockClusterState:
     exec_exit_code: int = 0
     exec_stdout: str = "Successfully wrote snapshot to container:///data/snapshot-staging/state-snapshot.tar.gz.tmp\n"
     exec_stderr: str = ""
+    exec_stall: bool = False  # upgrade the exec stream, then never send its status
     exec_calls: list[dict[str, Any]] = field(default_factory=list)
     created_snapshots: list[str] = field(default_factory=list)
     deleted_snapshots: list[str] = field(default_factory=list)
@@ -324,6 +320,10 @@ class MockK8sServer:
                     "\r\n"
                 )
                 self.connection.sendall(resp.encode("ascii"))
+                if state.exec_stall:
+                    time.sleep(3)
+                    self.close_connection = True
+                    return
                 if state.exec_stdout:
                     self.connection.sendall(_ws_server_frame(0x2, b"\x01" + state.exec_stdout.encode("utf-8")))
                 if state.exec_stderr:
@@ -368,19 +368,13 @@ class MockK8sServer:
                     else:
                         self._send_json(200, state.pod)
                     return
-                if p.endswith("/jobs"):
-                    state.job_list_polls += 1
-                    if state.clear_active_jobs_after_polls and state.job_list_polls > state.clear_active_jobs_after_polls:
-                        items = [
-                            {
-                                "metadata": j["metadata"],
-                                "status": {"active": 0, "conditions": [{"type": "Complete", "status": "True"}]},
-                            }
-                            for j in state.jobs
-                        ]
-                    else:
-                        items = state.jobs
-                    self._send_json(200, {"apiVersion": "batch/v1", "kind": "JobList", "items": items})
+                if "/leases/" in p:
+                    name = p.rsplit("/", 1)[-1]
+                    state.lease_gets += 1
+                    if state.drop_foreign_lease_after_gets and state.lease_gets >= state.drop_foreign_lease_after_gets:
+                        state.leases.pop(name, None)
+                    lease = state.leases.get(name)
+                    self._send_json(200, lease) if lease else self._send_json(404, {"status": "Failure", "reason": "NotFound"})
                     return
                 if p.endswith("/volumesnapshots"):
                     self._send_json(
@@ -414,6 +408,16 @@ class MockK8sServer:
                 parsed = urlparse(self.path)
                 length = int(self.headers.get("Content-Length", "0"))
                 body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+                if parsed.path.endswith("/leases"):
+                    name = body["metadata"]["name"]
+                    if name in state.leases:
+                        self._send_json(409, {"status": "Failure", "reason": "AlreadyExists"})
+                        return
+                    body["metadata"].update(uid=f"uid-{len(state.lease_ops)}", resourceVersion="1")
+                    state.leases[name] = body
+                    state.lease_ops.append(f"create {body['spec']['holderIdentity'].split('/')[0]}")
+                    self._send_json(201, body)
+                    return
                 if parsed.path.endswith("/volumesnapshots"):
                     state.snapshot_seq += 1
                     name = body["metadata"]["name"]
@@ -425,10 +429,44 @@ class MockK8sServer:
                     return
                 self._send_json(404, {"status": "Failure", "message": f"unhandled POST {parsed.path}"})
 
+            def do_PUT(self) -> None:  # noqa: N802
+                if not self._check_auth():
+                    return
+                parsed = urlparse(self.path)
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+                name = parsed.path.rsplit("/", 1)[-1]
+                current = state.leases.get(name) if "/leases/" in parsed.path else None
+                if current is None:
+                    self._send_json(404, {"status": "Failure", "reason": "NotFound"})
+                    return
+                if body["metadata"].get("resourceVersion") != current["metadata"]["resourceVersion"]:
+                    self._send_json(409, {"status": "Failure", "reason": "Conflict"})
+                    return
+                body["metadata"]["resourceVersion"] = str(int(current["metadata"]["resourceVersion"]) + 1)
+                state.leases[name] = body
+                state.lease_ops.append(f"takeover {body['spec']['holderIdentity'].split('/')[0]}")
+                self._send_json(200, body)
+
             def do_DELETE(self) -> None:  # noqa: N802
                 if not self._check_auth():
                     return
                 parsed = urlparse(self.path)
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+                if "/leases/" in parsed.path:
+                    name = parsed.path.rsplit("/", 1)[-1]
+                    current = state.leases.get(name)
+                    pre = body.get("preconditions") or {}
+                    if current is None:
+                        self._send_json(404, {"status": "Failure", "reason": "NotFound"})
+                    elif (pre.get("uid"), pre.get("resourceVersion")) != (current["metadata"]["uid"], current["metadata"]["resourceVersion"]):
+                        self._send_json(409, {"status": "Failure", "reason": "Conflict"})
+                    else:
+                        del state.leases[name]
+                        state.lease_ops.append("release")
+                        self._send_json(200, {"status": "Success"})
+                    return
                 if "/volumesnapshots/" in parsed.path:
                     name = parsed.path.rsplit("/", 1)[-1]
                     if name in state.snapshots:
@@ -479,6 +517,7 @@ def execute_rendered_runner(
         env["K8S_TOKEN_PATH"] = str(token_path)
         env["POLL_INTERVAL_SECONDS"] = "0.02"
         env["WAIT_TIMEOUT_SECONDS"] = "5"
+        env["LOCK_WAIT_SECONDS"] = "5"
         env["ERROR_GRACE_SECONDS"] = "0.06"
         env["STALE_UNREADY_SECONDS"] = "60"
         if extra_env:
@@ -492,6 +531,17 @@ def execute_rendered_runner(
         )
 
 
+def held_lease(name: str, holder: str, *, age_seconds: float = 0.0, duration: int = 2160) -> dict[str, Any]:
+    """A Lease another run holds (or held, when age_seconds exceeds duration)."""
+    stamp = (datetime.now(timezone.utc) - timedelta(seconds=age_seconds)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    return {
+        "apiVersion": "coordination.k8s.io/v1",
+        "kind": "Lease",
+        "metadata": {"name": name, "uid": "uid-foreign", "resourceVersion": "7"},
+        "spec": {"holderIdentity": holder, "leaseDurationSeconds": duration, "acquireTime": stamp, "renewTime": stamp},
+    }
+
+
 def _assert_valid_vcluster_exec_call(call: dict[str, Any], release: str) -> None:
     if call.get("container") != "syncer":
         raise AssertionError(f"expected exec container='syncer', got {call.get('container')!r}")
@@ -500,14 +550,17 @@ def _assert_valid_vcluster_exec_call(call: dict[str, Any], release: str) -> None
         raise AssertionError(f"unexpected exec command argv: {cmd!r}")
     shell_body = cmd[2]
     for required_tok in (
-        "flock",
-        "/data/snapshot-staging/.lock",
+        "exec 9>/data/snapshot-staging/.lock",
+        "flock -n 9",
+        "rm -f /data/snapshot-staging/*.tmp",
         f"VCLUSTER_NAME={release}",
         "VCLUSTER_STORAGE_OPTIONS=",
+        "timeout ",
         "/vcluster snapshot",
         "gzip -t",
         "mv -f",
         "/data/snapshot-staging/state-snapshot.tar.gz",
+        "/data/snapshot-staging/source",
         "sync",
     ):
         if required_tok not in shell_body:
@@ -644,7 +697,8 @@ def run_dry_run_drill(fixture_dir: Path | None = None) -> dict[str, Any]:
             raise AssertionError(f"scenario unchanged_images failed: rc={p2.returncode} stderr={p2.stderr}")
         results["runner_scenarios"]["presync_unchanged_images_noop"] = "pass"
 
-        # Scenario 3: PreSync on ring upgrade -> waits for active CronJob, runs online exec, creates snapshot, prunes.
+        # Scenario 3: PreSync on ring upgrade -> waits for the Lease a scheduled run holds, runs online exec,
+        # creates snapshot, prunes, releases the Lease.
         old_sts = {
             "metadata": {"name": active_release, "generation": 4},
             "spec": {
@@ -676,17 +730,31 @@ def run_dry_run_drill(fixture_dir: Path | None = None) -> dict[str, Any]:
                 "metadata": {"name": active_pod},
                 "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}]},
             },
-            jobs=[{"metadata": {"name": f"{active_release}-snapshot-12345"}, "status": {"active": 1}}],
-            clear_active_jobs_after_polls=1,
+            leases={presync_env["LOCK_NAME"]: held_lease(presync_env["LOCK_NAME"], "scheduled/other")},
+            drop_foreign_lease_after_gets=2,
             snapshots=existing_snaps,
         )
         p3 = execute_rendered_runner(presync_script, presync_env, st3, tmp_dir, cert_path, key_path)
-        if p3.returncode != 0 or len(st3.exec_calls) != 1 or len(st3.created_snapshots) != 1 or len(st3.deleted_snapshots) != 1:
+        if (
+            p3.returncode != 0
+            or len(st3.exec_calls) != 1
+            or len(st3.created_snapshots) != 1
+            or len(st3.deleted_snapshots) != 1
+            or st3.lease_ops != ["create presync", "release"]
+            or st3.leases
+        ):
             raise AssertionError(
                 f"scenario presync_upgrade failed: rc={p3.returncode} execs={len(st3.exec_calls)} "
-                f"created={st3.created_snapshots} deleted={st3.deleted_snapshots} stderr={p3.stderr}"
+                f"created={st3.created_snapshots} deleted={st3.deleted_snapshots} lease_ops={st3.lease_ops} stderr={p3.stderr}"
             )
         _assert_valid_vcluster_exec_call(st3.exec_calls[0], active_release)
+        prefix = presync_env["LABEL_PREFIX"]
+        labels = st3.snapshots[st3.created_snapshots[0]]["metadata"]["labels"]
+        want = {f"{prefix}/stream": presync_env["STREAM_NAME"], f"{prefix}/installation": presync_env["INSTALLATION_NAME"]}
+        if {k: labels.get(k) for k in want} != want:
+            raise AssertionError(f"snapshot is not bound to its Stream and installation: {labels}")
+        if f"{presync_env['INSTALLATION_NAME']}/{presync_env['STREAM_NAME']}" not in st3.exec_calls[0]["command"][2]:
+            raise AssertionError("staged archive does not name its Stream and installation")
         results["runner_scenarios"]["presync_upgrade_online_snapshot_and_prune"] = "pass"
 
         # Scenario 4 (Planted Fault): PreSync exec fails -> non-zero exit blocks Argo CD sync, 0 snapshots created.
@@ -744,7 +812,7 @@ def run_dry_run_drill(fixture_dir: Path | None = None) -> dict[str, Any]:
         }
         st6 = MockClusterState(
             statefulset=sleep_sts,
-            pvc={"metadata": {"name": sleep_pvc}, "status": {"phase": "Bound"}},
+            pvc={"metadata": {"name": sleep_pvc, "uid": "pvc-before-restore"}, "status": {"phase": "Bound"}},
             pod=None,
         )
         p6a = execute_rendered_runner(sched_sleep_script, sched_sleep_env, st6, tmp_dir, cert_path, key_path)
@@ -754,6 +822,34 @@ def run_dry_run_drill(fixture_dir: Path | None = None) -> dict[str, Any]:
         if p6b.returncode != 0 or len(st6.created_snapshots) != 1 or st6.exec_calls:
             raise AssertionError(f"sleeping second tick was not skipped: created={st6.created_snapshots}")
         results["runner_scenarios"]["sleeping_stream_single_snapshot_then_skip"] = "pass"
+
+        # Scenario 7: a restore replaced the claim at the same StatefulSet generation -> the next tick snapshots again.
+        st6.pvc = {"metadata": {"name": sleep_pvc, "uid": "pvc-after-restore"}, "status": {"phase": "Bound"}}
+        p7 = execute_rendered_runner(sched_sleep_script, sched_sleep_env, st6, tmp_dir, cert_path, key_path)
+        if p7.returncode != 0 or len(st6.created_snapshots) != 2:
+            raise AssertionError(f"tick after a restore was skipped: created={st6.created_snapshots} stderr={p7.stderr}")
+        results["runner_scenarios"]["sleeping_stream_snapshots_again_after_restore"] = "pass"
+
+        # Scenario 8 (Planted Fault): a restore holds the Lease -> the scheduled run waits within its bound, fails
+        # with lock-busy, and neither snapshots nor touches the restore's Lease.
+        st8 = MockClusterState(
+            statefulset=sleep_sts,
+            pvc={"metadata": {"name": sleep_pvc, "uid": "pvc-x"}, "status": {"phase": "Bound"}},
+            pod=None,
+            leases={sched_sleep_env["LOCK_NAME"]: held_lease(sched_sleep_env["LOCK_NAME"], "restore/operator")},
+        )
+        p8 = execute_rendered_runner(
+            sched_sleep_script, sched_sleep_env, st8, tmp_dir, cert_path, key_path, extra_env={"LOCK_WAIT_SECONDS": "0.1"}
+        )
+        if (
+            p8.returncode == 0
+            or "ERROR[lock-busy]" not in p8.stderr
+            or st8.created_snapshots
+            or st8.lease_ops
+            or st8.leases[sched_sleep_env["LOCK_NAME"]]["spec"]["holderIdentity"] != "restore/operator"
+        ):
+            raise AssertionError(f"held restore Lease did not stop the scheduled run: rc={p8.returncode} stderr={p8.stderr}")
+        results["runner_scenarios"]["planted_fault_restore_lease_blocks_scheduled_run"] = "pass"
 
     results["status"] = "pass"
     return results
@@ -766,8 +862,12 @@ def _run_kubectl(args: list[str], *, check: bool = True, input_text: str | None 
     return proc
 
 
-def verify_live_rbac(namespace: str, release: str) -> dict[str, Any]:
-    """Verifies minimal namespace-scoped RBAC for CronJob and PreSync ServiceAccounts via kubectl auth can-i."""
+def verify_live_rbac(namespace: str, release: str, *, presync_hook_present: bool = True) -> dict[str, Any]:
+    """Verifies minimal namespace-scoped RBAC for CronJob and PreSync ServiceAccounts via kubectl auth can-i.
+
+    After a sync Argo CD has deleted the PreSync hook's Role (SPEC.md section 10.3): then its ServiceAccount must be
+    denied everything, also what the hook may do while it runs.
+    """
     pvc_name = f"data-{release}-0"
     pod_name = f"{release}-0"
     checks: list[tuple[str, list[str], bool]] = [
@@ -777,13 +877,16 @@ def verify_live_rbac(namespace: str, release: str) -> dict[str, Any]:
         (f"system:serviceaccount:{namespace}:{release}-snapshot", ["get", f"pods/{pod_name}"], True),
         (f"system:serviceaccount:{namespace}:{release}-snapshot", ["create", f"pods/{pod_name}", "--subresource=exec"], True),
         (f"system:serviceaccount:{namespace}:{release}-snapshot", ["create", "volumesnapshots.snapshot.storage.k8s.io"], True),
-        # CronJob SA negative checks (W6, zero Secrets, zero workload pods, zero Job list)
+        (f"system:serviceaccount:{namespace}:{release}-snapshot", ["update", f"leases.coordination.k8s.io/{release}-snapshot-lock"], True),
+        # CronJob SA negative checks (W6, zero Secrets, zero workload pods, zero Job list, no other Lease)
         (f"system:serviceaccount:{namespace}:{release}-snapshot", ["update", f"statefulsets.apps/{release}"], False),
         (f"system:serviceaccount:{namespace}:{release}-snapshot", ["get", "secrets"], False),
         (f"system:serviceaccount:{namespace}:{release}-snapshot", ["create", "pods/other-pod", "--subresource=exec"], False),
         (f"system:serviceaccount:{namespace}:{release}-snapshot", ["list", "jobs.batch"], False),
-        # PreSync SA positive check on Job list (for active CronJob wait)
-        (f"system:serviceaccount:{namespace}:{release}-presync-snapshot", ["list", "jobs.batch"], True),
+        (f"system:serviceaccount:{namespace}:{release}-snapshot", ["update", "leases.coordination.k8s.io/other-lease"], False),
+        (f"system:serviceaccount:{namespace}:{release}-presync-snapshot", ["delete", f"leases.coordination.k8s.io/{release}-snapshot-lock"], presync_hook_present),
+        (f"system:serviceaccount:{namespace}:{release}-presync-snapshot", ["create", f"pods/{pod_name}", "--subresource=exec"], presync_hook_present),
+        (f"system:serviceaccount:{namespace}:{release}-presync-snapshot", ["list", "jobs.batch"], False),
         (f"system:serviceaccount:{namespace}:{release}-presync-snapshot", ["get", "secrets"], False),
     ]
     results: dict[str, str] = {}
@@ -797,26 +900,42 @@ def verify_live_rbac(namespace: str, release: str) -> dict[str, Any]:
     return results
 
 
+# The restore Pod refuses a staged archive of another Stream or installation (SPEC.md section 10.1).
+RESTORE_SCRIPT = (
+    "set -eu; "
+    'found="$(cat /data/snapshot-staging/source 2>/dev/null || true)"; '
+    'if [ "$found" != "$EXPECTED_SOURCE" ]; then '
+    "echo \"refusing restore: the staged archive belongs to '${found:-unknown}', not '$EXPECTED_SOURCE'\" >&2; exit 3; fi; "
+    "exec /vcluster restore"
+)
+
+
 def build_restore_pod_manifest(
     *,
     namespace: str,
     stream: str,
     release: str,
+    installation: str,
     label_prefix: str,
     cp_node_selector: dict[str, str],
     vcluster_image: str,
     k8s_image: str,
     target_zone: str | None = None,
-    new_vcluster: bool = False,
+    move_from: str | None = None,
 ) -> dict[str, Any]:
-    """Builds the restricted-PSS one-shot /vcluster restore Pod manifest matching docs/runbooks/restore-admin-stream.md."""
+    """Builds the restricted-PSS one-shot /vcluster restore Pod manifest matching docs/runbooks/restore-admin-stream.md.
+
+    move_from names the `<installation>/<stream>` whose archive a cross-installation move replays; only then does the
+    Pod accept a foreign archive, and it replays it with --new-vcluster.
+    """
     opts_b64 = base64.b64encode(
         json.dumps({"type": "container", "container": {"path": "/data/snapshot-staging/state-snapshot.tar.gz"}}).encode("utf-8")
     ).decode("ascii")
     selector = dict(cp_node_selector)
     if target_zone:
         selector["topology.kubernetes.io/zone"] = target_zone
-    cmd = ["/vcluster", "restore", "--new-vcluster"] if new_vcluster else ["/vcluster", "restore"]
+    script = RESTORE_SCRIPT + (" --new-vcluster" if move_from else "")
+    expected_source = move_from or f"{installation}/{stream}"
     return {
         "apiVersion": "v1",
         "kind": "Pod",
@@ -868,10 +987,11 @@ def build_restore_pod_manifest(
                 {
                     "name": "restore",
                     "image": vcluster_image,
-                    "command": cmd,
+                    "command": ["sh", "-c", script],
                     "env": [
                         {"name": "VCLUSTER_NAME", "value": release},
                         {"name": "VCLUSTER_STORAGE_OPTIONS", "value": opts_b64},
+                        {"name": "EXPECTED_SOURCE", "value": expected_source},
                     ],
                     "securityContext": {
                         "allowPrivilegeEscalation": False,
@@ -903,258 +1023,28 @@ def build_restore_pod_manifest(
     }
 
 
-def _parse_selector(raw: str) -> dict[str, str]:
-    out: dict[str, str] = {}
-    for pair in raw.split(","):
-        if "=" not in pair:
-            raise ValueError(f"invalid nodeSelector pair {pair!r} (expected key=val)")
-        k, v = pair.split("=", 1)
-        out[k.strip()] = v.strip()
-    return out
-
-
-def run_live_drill(args: argparse.Namespace) -> dict[str, Any]:
-    """Live dev-host H probe orchestrator for U16 and W39 (run only after owner's go)."""
-    t0 = time.monotonic()
-    namespace = args.namespace
-    release = args.release
-    stream = release.removeprefix("vc-")
-    vsc = args.vsc
-    timeout_seconds = args.timeout
-    label_prefix = args.label_prefix
-    steps: dict[str, Any] = {}
-
-    # 1. Verify VolumeSnapshotClass uses deletionPolicy: Delete.
-    vsc_json = json.loads(_run_kubectl(["get", "volumesnapshotclass", vsc, "-o", "json"]).stdout)
-    if vsc_json.get("deletionPolicy") != "Delete":
-        raise RuntimeError(f"VolumeSnapshotClass {vsc} has deletionPolicy={vsc_json.get('deletionPolicy')!r}, expected 'Delete'")
-    steps["vsc_deletion_policy_delete"] = "pass"
-
-    # 2. Verify live namespace-scoped RBAC for snapshot ServiceAccounts (U16, §5.6).
-    steps["rbac_can_i"] = verify_live_rbac(namespace, release)
-
-    # 3. Seed baseline sentinel ConfigMaps + run background active writes during online snapshot if vcluster kubeconfig given.
-    sentinels: dict[str, str] = {}
-    stop_writers = threading.Event()
-    writer_errors: list[str] = []
-    writer_thread: threading.Thread | None = None
-    if args.vcluster_kubeconfig:
-        vc_kc = args.vcluster_kubeconfig
-        run_tag = secrets.token_hex(4)
-        for idx in range(5):
-            cm_name = f"ws9-sentinel-{run_tag}-{idx}"
-            val = hashlib.sha256(f"{run_tag}:{idx}".encode("utf-8")).hexdigest()
-            _run_kubectl(
-                [
-                    "--kubeconfig",
-                    vc_kc,
-                    "-n",
-                    "default",
-                    "create",
-                    "configmap",
-                    cm_name,
-                    f"--from-literal=checksum={val}",
-                ]
-            )
-            sentinels[cm_name] = val
-
-        def active_writer() -> None:
-            counter = 0
-            while not stop_writers.is_set():
-                counter += 1
-                cm_name = f"ws9-churn-{run_tag}-{counter}"
-                proc = _run_kubectl(
-                    [
-                        "--kubeconfig",
-                        vc_kc,
-                        "-n",
-                        "default",
-                        "create",
-                        "configmap",
-                        cm_name,
-                        f"--from-literal=seq={counter}",
-                    ],
-                    check=False,
-                )
-                if proc.returncode != 0 and not stop_writers.is_set():
-                    writer_errors.append(proc.stderr.strip())
-                    break
-                time.sleep(0.5)
-
-        writer_thread = threading.Thread(target=active_writer, daemon=True)
-        writer_thread.start()
-
-    # 4. Trigger one scheduled snapshot job via CronJob under active writes and wait for Complete.
-    job_name = f"{release}-drill-{int(time.time())}"
-    try:
-        _run_kubectl(["-n", namespace, "create", "job", job_name, f"--from=cronjob/{release}-snapshot"])
-        _run_kubectl(
-            ["-n", namespace, "wait", "--for=condition=Complete", f"job/{job_name}", f"--timeout={timeout_seconds}s"]
-        )
-        steps["scheduled_snapshot_job"] = "pass"
-    finally:
-        stop_writers.set()
-        if writer_thread is not None:
-            writer_thread.join(timeout=10.0)
-        _run_kubectl(["-n", namespace, "delete", "job", job_name, "--ignore-not-found=true"], check=False)
-
-    if writer_errors:
-        raise RuntimeError(f"active virtual API writer failed during snapshot: {writer_errors}")
-
-    # 5. Verify readyToUse == true VolumeSnapshot exists and capture metadata.
-    snaps = json.loads(
-        _run_kubectl(
-            [
-                "-n",
-                namespace,
-                "get",
-                "volumesnapshots",
-                "-l",
-                f"app.kubernetes.io/name=control-plane-snapshot,app.kubernetes.io/instance={release}",
-                "-o",
-                "json",
-            ]
-        ).stdout
-    ).get("items", [])
-    ready = [s for s in snaps if (s.get("status") or {}).get("readyToUse") is True]
-    if not ready:
-        raise RuntimeError(f"no readyToUse=true VolumeSnapshot found in {namespace} for {release}")
-    newest = sorted(ready, key=lambda s: s["metadata"]["creationTimestamp"])[-1]
-    snap_name = newest["metadata"]["name"]
-    snap_mode = (newest.get("metadata", {}).get("annotations") or {}).get(f"{label_prefix}/snapshot-mode", "")
-    steps["ready_snapshot"] = {
-        "name": snap_name,
-        "mode": snap_mode,
-        "restoreSize": newest.get("status", {}).get("restoreSize"),
-        "count_ready": len(ready),
-    }
-
-    # 6. Optional full restore drill (sleep -> PVC swap -> /vcluster restore -> cross-zone verify -> wake -> sentinel diff).
-    if args.exercise_restore:
-        pvc_name = f"data-{release}-0"
-        sts = json.loads(_run_kubectl(["-n", namespace, "get", "statefulset", release, "-o", "json"]).stdout)
-        if int((sts.get("spec") or {}).get("replicas", 1)) != 0:
-            raise RuntimeError(
-                f"StatefulSet {release} must be at replicas=0 (lifecycle: sleeping via declaration PR) before --exercise-restore"
-            )
-        pod_check = _run_kubectl(["-n", namespace, "get", "pod", f"{release}-0"], check=False)
-        if pod_check.returncode == 0:
-            raise RuntimeError(f"Pod {release}-0 still exists; wait for sleep cleanup before --exercise-restore")
-
-        _run_kubectl(["-n", namespace, "delete", "pvc", pvc_name, "--wait=true"])
-        pvc_manifest = {
-            "apiVersion": "v1",
-            "kind": "PersistentVolumeClaim",
-            "metadata": {"name": pvc_name, "namespace": namespace, "labels": {"app": "vcluster", "release": release}},
-            "spec": {
-                "accessModes": ["ReadWriteOnce"],
-                "storageClassName": args.storage_class,
-                "resources": {"requests": {"storage": args.storage_size}},
-                "dataSource": {
-                    "apiGroup": "snapshot.storage.k8s.io",
-                    "kind": "VolumeSnapshot",
-                    "name": snap_name,
-                },
-            },
-        }
-        _run_kubectl(["apply", "-f", "-"], input_text=yaml.safe_dump(pvc_manifest, sort_keys=False))
-
-        if snap_mode == "online-vcluster-kv":
-            restore_pod = build_restore_pod_manifest(
-                namespace=namespace,
-                stream=stream,
-                release=release,
-                label_prefix=label_prefix,
-                cp_node_selector=_parse_selector(args.cp_node_selector),
-                vcluster_image=args.vcluster_image,
-                k8s_image=args.k8s_image,
-                target_zone=args.target_zone,
-            )
-            _run_kubectl(["apply", "-f", "-"], input_text=yaml.safe_dump(restore_pod, sort_keys=False))
-            try:
-                _run_kubectl(
-                    [
-                        "-n",
-                        namespace,
-                        "wait",
-                        "--for=jsonpath={.status.phase}=Succeeded",
-                        f"pod/{release}-restore",
-                        f"--timeout={timeout_seconds}s",
-                    ]
-                )
-            finally:
-                _run_kubectl(["-n", namespace, "delete", "pod", f"{release}-restore", "--ignore-not-found=true"], check=False)
-
-        pv_name = _run_kubectl(["-n", namespace, "get", "pvc", pvc_name, "-o", "jsonpath={.spec.volumeName}"]).stdout.strip()
-        pv_zone = ""
-        if pv_name:
-            pv_zone = _run_kubectl(
-                ["get", "pv", pv_name, "-o", "jsonpath={.spec.nodeAffinity.required.nodeSelectorTerms[*].matchExpressions}"]
-            ).stdout.strip()
-            if args.target_zone and args.target_zone not in pv_zone:
-                raise RuntimeError(f"restored PV {pv_name} topology {pv_zone!r} does not match --target-zone {args.target_zone!r}")
-        steps["restore_pvc"] = {"pvc": pvc_name, "pv": pv_name, "topology": pv_zone, "mode": snap_mode}
-
-        if args.vcluster_kubeconfig and sentinels:
-            _run_kubectl(["-n", namespace, "rollout", "status", f"statefulset/{release}", f"--timeout={timeout_seconds}s"])
-            for cm_name, expected_val in sentinels.items():
-                actual = _run_kubectl(
-                    ["--kubeconfig", args.vcluster_kubeconfig, "-n", "default", "get", "configmap", cm_name, "-o", "jsonpath={.data.checksum}"]
-                ).stdout.strip()
-                if actual != expected_val:
-                    raise RuntimeError(f"restored sentinel {cm_name} mismatch: expected {expected_val!r}, got {actual!r}")
-            steps["restored_sentinel_verification"] = {"count": len(sentinels), "status": "pass"}
-
-    return {
-        "mode": "live",
-        "namespace": namespace,
-        "release": release,
-        "vsc": vsc,
-        "steps": steps,
-        "status": "pass",
-        "duration_seconds": round(time.monotonic() - t0, 3),
-    }
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="WS9 admin Stream snapshot and restore drill.")
-    mode_group = parser.add_mutually_exclusive_group(required=True)
-    mode_group.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Run offline render, mock TLS/WebSocket PreSync/CronJob drills, and SQLite WAL background sanity check.",
-    )
-    mode_group.add_argument("--live", action="store_true", help="Run live dev-host snapshot drill (requires --confirm-live).")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--dry-run", action="store_true", help="Offline render, mock API runner scenarios and SQLite WAL check.")
+    mode.add_argument("--live-namespace", metavar="NS", help="Live drill in a namespace-scoped sandbox without the snapshot API.")
+    mode.add_argument("--live-host", action="store_true", help="Live drill on the throwaway host with the CSI add-on and Argo CD.")
     parser.add_argument("--fixture-dir", type=Path, default=None, help="Optional fixture directory for --dry-run.")
-    parser.add_argument("--namespace", help="Target host namespace (stream-<name>) for --live.")
-    parser.add_argument("--release", help="Target vCluster release name (vc-<name>) for --live.")
-    parser.add_argument("--vsc", help="Target VolumeSnapshotClass name for --live.")
-    parser.add_argument("--label-prefix", default="workspace.example.org", help="Installation labelPrefix for --live.")
-    parser.add_argument("--vcluster-kubeconfig", help="Optional virtual-cluster kubeconfig for active write + restore diff.")
-    parser.add_argument("--exercise-restore", action="store_true", help="Run PVC replacement + /vcluster restore (requires Stream already sleeping).")
-    parser.add_argument("--storage-class", help="Control-plane StorageClass for --exercise-restore.")
-    parser.add_argument("--storage-size", default="5Gi", help="Control-plane PVC size for --exercise-restore.")
-    parser.add_argument("--cp-node-selector", help="Control-plane pool nodeSelector key=val for --exercise-restore.")
-    parser.add_argument("--vcluster-image", help="Pinned vcluster-oss image for --exercise-restore.")
-    parser.add_argument("--k8s-image", help="Pinned kubernetes image for --exercise-restore.")
-    parser.add_argument("--target-zone", help="Optional target AZ for cross-zone restore verification (U16).")
-    parser.add_argument("--timeout", type=int, default=600, help="Wait timeout in seconds for --live.")
-    parser.add_argument("--confirm-live", action="store_true", help="Explicit confirmation that owner's go was granted for --live.")
+    parser.add_argument("--storage-class", help="Control-plane StorageClass (default: deploy/throwaway-snapshots values).")
+    parser.add_argument("--snapshot-class", help="VolumeSnapshotClass (default: deploy/throwaway-snapshots values).")
+    parser.add_argument("--argocd-namespace", default="argocd-sys", help="Argo CD namespace of the throwaway host.")
+    parser.add_argument("--registry-namespace", default="registry-sys", help="OCI registry namespace of the throwaway host.")
+    parser.add_argument("--timeout", type=int, default=600, help="Wait limit in seconds for each live step.")
     args = parser.parse_args(argv)
 
     if args.dry_run:
         report = run_dry_run_drill(fixture_dir=args.fixture_dir)
     else:
-        if not args.confirm_live:
-            raise SystemExit("error: --live requires --confirm-live after owner's go (AGENTS.md)")
-        if not args.namespace or not args.release or not args.vsc:
-            raise SystemExit("error: --live requires --namespace, --release, and --vsc")
-        if args.exercise_restore and (not args.storage_class or not args.cp_node_selector or not args.vcluster_image or not args.k8s_image):
-            raise SystemExit(
-                "error: --exercise-restore requires --storage-class, --cp-node-selector, --vcluster-image, and --k8s-image"
-            )
-        report = run_live_drill(args)
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        from harness.probes.snapshots import live_drill
 
+        report = live_drill.run_namespace_drill(args.live_namespace, args.timeout) if args.live_namespace else live_drill.run_host_drill(args)
     print(json.dumps(report, indent=2, sort_keys=True))
     return 0
 

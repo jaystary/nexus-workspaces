@@ -1,0 +1,11 @@
+# Feature: WS9
+apiVersion: v2
+name: throwaway-snapshots
+description: >-
+  Snapshot-capable CSI add-on for the single-node throwaway host, beside deploy/throwaway-host:
+  the upstream VolumeSnapshot CRDs and snapshot-controller (kubernetes-csi/external-snapshotter),
+  the csi-driver-host-path plugin with its provisioner, attacher and snapshotter sidecars, a Retain
+  StorageClass and a Delete VolumeSnapshotClass. Single node only; not for production.
+type: application
+version: 0.1.0
+appVersion: "1.19.0"

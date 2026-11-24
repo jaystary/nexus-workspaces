@@ -1,0 +1,102 @@
+{{- /* Feature: WS9 */ -}}
+{{- /* Upstream kubernetes-csi/external-snapshotter v8.7.0 deploy/kubernetes/snapshot-controller, one replica without */ -}}
+{{- /* leader election; the VolumeGroupSnapshot rules are left out because no group snapshot CRDs are installed and */ -}}
+{{- /* the controller then disables that feature on its own (cmd/snapshot-controller/main.go). */ -}}
+{{- $ns := .Values.namespace -}}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: snapshot-controller
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "snapshots.labels" . | nindent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ printf "%s-snapshot-controller" .Release.Name | quote }}
+  labels:
+    {{- include "snapshots.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["persistentvolumes"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["get", "list", "watch", "update"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["list", "watch", "create", "update", "patch"]
+  - apiGroups: ["snapshot.storage.k8s.io"]
+    resources: ["volumesnapshotclasses"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["snapshot.storage.k8s.io"]
+    resources: ["volumesnapshotcontents"]
+    verbs: ["create", "get", "list", "watch", "update", "delete", "patch"]
+  - apiGroups: ["snapshot.storage.k8s.io"]
+    resources: ["volumesnapshotcontents/status"]
+    verbs: ["patch"]
+  # Without group snapshots the controller never creates or deletes a VolumeSnapshot (v8.7.0 creates one only in
+  # pkg/common-controller/groupsnapshot_controller_helper.go); it sets finalizers and annotations.
+  - apiGroups: ["snapshot.storage.k8s.io"]
+    resources: ["volumesnapshots"]
+    verbs: ["get", "list", "watch", "update", "patch"]
+  - apiGroups: ["snapshot.storage.k8s.io"]
+    resources: ["volumesnapshots/status"]
+    verbs: ["update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ printf "%s-snapshot-controller" .Release.Name | quote }}
+  labels:
+    {{- include "snapshots.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ printf "%s-snapshot-controller" .Release.Name | quote }}
+subjects:
+  - kind: ServiceAccount
+    name: snapshot-controller
+    namespace: {{ $ns | quote }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: snapshot-controller
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "snapshots.labels" . | nindent 4 }}
+    app.kubernetes.io/name: snapshot-controller
+spec:
+  replicas: 1
+  # One replica without leader election: recreate instead of running two controllers side by side.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: snapshot-controller
+  template:
+    metadata:
+      labels:
+        {{- include "snapshots.labels" . | nindent 8 }}
+        app.kubernetes.io/name: snapshot-controller
+    spec:
+      serviceAccountName: snapshot-controller
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: snapshot-controller
+          image: {{ include "snapshots.pinnedImage" (dict "name" "snapshotController" "ref" .Values.images.snapshotController) | quote }}
+          args:
+            - "--v=2"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}

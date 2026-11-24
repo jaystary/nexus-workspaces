@@ -534,42 +534,9 @@ spec:
           port: {{ $inst.host.apiServerPort }}
 {{- end }}
 {{- end }}
-{{- if $isAdmin }}
----
-# 12. Snapshot jobs (access: admin) -> own control plane API port 8443 TCP (Vorschlag, SPEC.md section 5.2).
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: allow-snapshot-to-control-plane
-  namespace: {{ $ns | quote }}
-  labels:
-    {{- include "boundary.commonLabels" . | nindent 4 }}
-spec:
-  podSelector:
-    matchLabels:
-      app.kubernetes.io/name: control-plane-snapshot
-      app.kubernetes.io/instance: {{ $release | quote }}
-    matchExpressions:
-      - key: vcluster.loft.sh/managed-by
-        operator: DoesNotExist
-  policyTypes:
-    - Egress
-  egress:
-    - to:
-        - podSelector:
-            matchLabels:
-              app: vcluster
-              release: {{ $release | quote }}
-            matchExpressions:
-              - key: vcluster.loft.sh/managed-by
-                operator: DoesNotExist
-      ports:
-        - protocol: TCP
-          port: 8443
-{{- end }}
 ---
 # 13. Control plane ingress (API port 8443 TCP only, U19): own workloads, host-side CoreDNS,
-# admin snapshot jobs, delivery, controller, and entry Gateway data-plane pods.
+# delivery, controller, and entry Gateway data-plane pods (snapshot jobs exec through the host API server).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -599,15 +566,6 @@ spec:
             matchExpressions:
               - key: vcluster.loft.sh/managed-by
                 operator: DoesNotExist
-        {{- if $isAdmin }}
-        - podSelector:
-            matchLabels:
-              app.kubernetes.io/name: control-plane-snapshot
-              app.kubernetes.io/instance: {{ $release | quote }}
-            matchExpressions:
-              - key: vcluster.loft.sh/managed-by
-                operator: DoesNotExist
-        {{- end }}
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: {{ $inst.delivery.namespace | quote }}
