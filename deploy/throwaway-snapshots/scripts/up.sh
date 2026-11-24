@@ -48,7 +48,9 @@ if ! kubectl get namespace "$NS" >/dev/null 2>&1; then
 fi
 # The hostpath plugin mounts into kubelet directories and must run privileged.
 kubectl label namespace "$NS" pod-security.kubernetes.io/enforce=privileged --overwrite >/dev/null
-helm upgrade --install "$RELEASE_NAME" "$CHART_DIR" --namespace "$NS" --set "namespace=${NS}"
+# THROWAWAY_SNAPSHOTS_VALUES_FILE may rename the classes, e.g. to give a shared host's objects one prefix.
+helm upgrade --install "$RELEASE_NAME" "$CHART_DIR" --namespace "$NS" --set "namespace=${NS}" \
+  ${THROWAWAY_SNAPSHOTS_VALUES_FILE:+--values "$THROWAWAY_SNAPSHOTS_VALUES_FILE"}
 
 printf '==> [4/4] Waiting for the snapshot controller and the hostpath driver\n'
 kubectl -n "$NS" rollout status deployment/snapshot-controller --timeout="$WAIT_TIMEOUT"
