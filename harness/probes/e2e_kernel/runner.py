@@ -16,7 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 import uuid
 
 import yaml
@@ -2804,6 +2804,96 @@ class DualPlaneE2eRunner:
                         "ws8b_stream_resume_and_new_begin_200",
                         kn_resume_label_res.returncode == 0 and resumed_ok and resumed_begin.status == 200,
                         f"label_rc={kn_resume_label_res.returncode} resumed={resumed_ok} begin_status={resumed_begin.status}",
+                    )
+                )
+
+                # WS8b Hold case: a Stream with an open Hold is quiesced and resumed; the Hold survives and is answerable.
+                def _stream_open() -> dict[str, Any]:
+                    so = kernel.request(
+                        "POST",
+                        "/v1/stream-open",
+                        body={"factory": cfg.factory_name, "stream": kn_stream},
+                        client_cert=pki.controller_cert_path,
+                        client_key=pki.controller_key_path,
+                    )
+                    return (so.body_json or {}) if so.status == 200 else {}
+
+                def _open_hold(chain: str) -> dict[str, Any] | None:
+                    hr = kernel.request("POST", "/v1/holds", body={"factory": cfg.factory_name}, bearer_token=reviewer_jwt)
+                    return next((h for h in (hr.body_json or {}).get("holds") or [] if h.get("run") == chain), None) if hr.status == 200 else None
+
+                def _wait(pred: Callable[[], Any], seconds: float) -> Any:
+                    end = time.monotonic() + seconds
+                    while time.monotonic() < end:
+                        got = pred()
+                        if got:
+                            return got
+                        time.sleep(0.5)
+                    return None
+
+                hold_begin = kernel.request(
+                    "POST",
+                    "/v1/begin",
+                    body={
+                        "factory": cfg.factory_name,
+                        "stream": kn_stream,
+                        "run": "r-hold-1",
+                        "capability_version": cap_ver,
+                        "input": {"case": "phase6-hold"},
+                    },
+                    bearer_token=starter_jwt,
+                )
+                hold_chain = str((hold_begin.body_json or {}).get("chain", ""))
+                held = _wait(lambda: hold_chain and _open_hold(hold_chain), 10.0)
+                held_id = str((held or {}).get("hold", ""))
+                hq_label = vc.vkubectl("label", "namespace", f"stream-{kn_stream}", f"{cfg.label_prefix}/lifecycle=draining", "--overwrite")
+                quiesced_doc = _wait(
+                    lambda: (d := _stream_open()).get("quiesced") is True and held_id in {h.get("hold") for h in d.get("holds") or []} and d,
+                    25.0,
+                )
+                p6_checks.append(
+                    CheckRecord(
+                        "ws8b_open_hold_reported_while_quiesced",
+                        hold_begin.status == 200 and bool(held_id) and hq_label.returncode == 0 and quiesced_doc is not None,
+                        f"begin={hold_begin.status} hold={held_id} label_rc={hq_label.returncode} open={quiesced_doc}",
+                    )
+                )
+                hr_label = vc.vkubectl("label", "namespace", f"stream-{kn_stream}", f"{cfg.label_prefix}/lifecycle=active", "--overwrite")
+                hold_resumed = _wait(lambda: _stream_open().get("quiesced") is False, 25.0)
+                held_after = _open_hold(hold_chain) if hold_chain else None
+                p6_checks.append(
+                    CheckRecord(
+                        "ws8b_open_hold_survives_resume",
+                        hr_label.returncode == 0 and bool(hold_resumed) and held_after is not None and str(held_after.get("hold")) == held_id,
+                        f"label_rc={hr_label.returncode} resumed={bool(hold_resumed)} hold_after={held_after} "
+                        f"revision_unchanged={(held_after or {}).get('revision') == (held or {}).get('revision')}",
+                    )
+                )
+                hold_answer_status = 0
+                if held_after is not None:
+                    hold_answer_status = kernel.request(
+                        "POST",
+                        "/v1/answer",
+                        body={
+                            "hold": held_id,
+                            "key": f"{held_id}/{REVIEWER_SUBJECT}",
+                            "digest": subject_answer_digest(REVIEWER_SUBJECT),
+                            "revision": str(held_after["revision"]),
+                            "choice": "verweigert",
+                        },
+                        bearer_token=reviewer_jwt,
+                    ).status
+                hold_run_ended = _wait(
+                    lambda: (d := _stream_open())
+                    and hold_chain not in (d.get("runs") or [])
+                    and held_id not in {h.get("hold") for h in d.get("holds") or []},
+                    15.0,
+                )
+                p6_checks.append(
+                    CheckRecord(
+                        "ws8b_hold_answered_after_resume_and_run_ends",
+                        hold_answer_status == 200 and bool(hold_run_ended),
+                        f"answer={hold_answer_status} run_ended={bool(hold_run_ended)}",
                     )
                 )
 
