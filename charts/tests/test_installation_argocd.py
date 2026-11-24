@@ -689,7 +689,11 @@ def evaluate_go_template_via_helm(template_text: str, context: dict[str, Any]) -
         # Wrap with `{{- with .Values }}` so `.` equals the exact Argo CD Matrix param map.
         wrapped = "{{- with .Values -}}\n" + template_text + "\n{{- end -}}\n"
         (tmp_path / "templates" / "eval.yaml").write_text(wrapped, encoding="utf-8")
-        vals_path = tmp_path / "values.yaml"
+        # Keep chart defaults empty and pass context solely via `-f` so explicit `null` values
+        # reach the template intact (matching Argo CD Git files generator semantics) instead of
+        # being stripped by Helm self-coalescing.
+        (tmp_path / "values.yaml").write_text("{}\n", encoding="utf-8")
+        vals_path = tmp_path / "override-values.yaml"
         vals_path.write_text(yaml.safe_dump(context, sort_keys=False), encoding="utf-8")
 
         proc = subprocess.run(
@@ -1550,24 +1554,28 @@ class InstallationArgoCDChartTests(unittest.TestCase):
             render_generated_application(appset, sa_inst_doc, bad_stream_doc, bad_stream_path.name)
         self.assertIn("usesKernel: true", str(ctx.exception))
 
-        # B3: explicit null, empty {}, non-map, or partial core must fail closed in templatePatch.
+        # B3: explicit null, empty {}, non-map, partial core, or empty required field must fail closed in templatePatch.
         ok_stream_path = FIXTURES_DIR / "standalone" / "streams" / "atelier.yaml"
         ok_stream_doc = yaml.safe_load(ok_stream_path.read_text(encoding="utf-8"))
         partial_core = {
             "kernel": copy.deepcopy(self.nordwerk_doc["installation"]["core"]["kernel"]),
             "gateway": copy.deepcopy(self.nordwerk_doc["installation"]["core"]["gateway"]),
         }
+        empty_td_core = copy.deepcopy(self.nordwerk_doc["installation"]["core"])
+        empty_td_core["trustDomain"] = ""
         for label, bad_core in (
             ("null", None),
             ("empty_map", {}),
             ("non_map", "invalid"),
             ("partial_core", partial_core),
+            ("empty_trust_domain", empty_td_core),
         ):
             with self.subTest(bad_core=label):
                 mutated_inst = copy.deepcopy(sa_inst_doc)
                 mutated_inst["installation"]["core"] = bad_core
-                with self.assertRaises(RuntimeError):
+                with self.assertRaises(RuntimeError) as bad_ctx:
                     render_generated_application(appset, mutated_inst, ok_stream_doc, ok_stream_path.name)
+                self.assertIn("installation.core must be omitted or a complete object", str(bad_ctx.exception))
 
 
 if __name__ == "__main__":

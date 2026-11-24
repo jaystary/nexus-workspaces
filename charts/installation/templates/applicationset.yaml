@@ -67,13 +67,19 @@ spec:
     {{- $hasCore := false -}}
     {{- if hasKey .installation "core" -}}
       {{- $coreVal := index .installation "core" -}}
-      {{- if eq $coreVal nil -}}
+      {{- if or (eq $coreVal nil) (ne (printf "%T" $coreVal) "map[string]interface {}") -}}
         {{- fail "installation.core must be omitted or a complete object" -}}
       {{- end -}}
       {{- if eq (len $coreVal) 0 -}}
         {{- fail "installation.core must be omitted or a complete object" -}}
       {{- end -}}
       {{- if or (not (hasKey $coreVal "kernel")) (not (hasKey $coreVal "gateway")) (not (hasKey $coreVal "telemetry")) (not (hasKey $coreVal "kernelAudience")) (not (hasKey $coreVal "trustDomain")) (not (hasKey $coreVal "kernelSpiffeId")) (not (hasKey $coreVal "controllerSpiffeId")) (not (hasKey $coreVal "spiffeTrustBundleConfigMap")) (not (hasKey $coreVal "metricsQuery")) (not (hasKey $coreVal "usageKinds")) -}}
+        {{- fail "installation.core must be omitted or a complete object" -}}
+      {{- end -}}
+      {{- if or (eq (index $coreVal "kernel") nil) (eq (index $coreVal "gateway") nil) (eq (index $coreVal "telemetry") nil) (eq (index $coreVal "kernelAudience") nil) (eq (index $coreVal "trustDomain") nil) (eq (index $coreVal "kernelSpiffeId") nil) (eq (index $coreVal "controllerSpiffeId") nil) (eq (index $coreVal "spiffeTrustBundleConfigMap") nil) (eq (index $coreVal "metricsQuery") nil) (eq (index $coreVal "usageKinds") nil) -}}
+        {{- fail "installation.core must be omitted or a complete object" -}}
+      {{- end -}}
+      {{- if or (eq (len (index $coreVal "kernel")) 0) (eq (len (index $coreVal "gateway")) 0) (eq (len (index $coreVal "telemetry")) 0) (eq (len (index $coreVal "kernelAudience")) 0) (eq (len (index $coreVal "trustDomain")) 0) (eq (len (index $coreVal "kernelSpiffeId")) 0) (eq (len (index $coreVal "controllerSpiffeId")) 0) (eq (len (index $coreVal "spiffeTrustBundleConfigMap")) 0) (eq (len (index $coreVal "metricsQuery")) 0) (eq (len (index $coreVal "usageKinds")) 0) -}}
         {{- fail "installation.core must be omitted or a complete object" -}}
       {{- end -}}
       {{- $hasCore = true -}}

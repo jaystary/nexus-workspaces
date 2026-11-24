@@ -199,14 +199,20 @@ impl LoopTracker {
         Box::new(move |mut stop_rx| {
             let t = tracker.clone();
             tokio::spawn(async move {
+                struct ActiveDropGuard(Arc<AtomicUsize>);
+                impl Drop for ActiveDropGuard {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::SeqCst);
+                    }
+                }
                 t.starts.fetch_add(1, Ordering::SeqCst);
                 t.active.fetch_add(1, Ordering::SeqCst);
+                let _active_guard = ActiveDropGuard(Arc::clone(&t.active));
                 while !*stop_rx.borrow() {
                     if stop_rx.changed().await.is_err() {
                         break;
                     }
                 }
-                t.active.fetch_sub(1, Ordering::SeqCst);
                 t.stops.fetch_add(1, Ordering::SeqCst);
             })
         })
@@ -950,4 +956,87 @@ async fn production_in_cluster_leader_spawner_wires_exact_standalone_and_six_loo
         .await
         .expect("full 6-loop production leader spawner must drain promptly")
         .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn early_child_exit_while_leader_cancels_siblings_and_respawns_on_next_renewal() {
+    let config = ControllerConfig::from_yaml_and_env(
+        Some(
+            "namespace: meridian-ctrl\n\
+             holderIdentity: meridian-ctrl-0\n\
+             probeListenAddr: 127.0.0.1:0\n\
+             leaseDurationSecs: 6\n\
+             leaseRenewIntervalSecs: 1\n\
+             shutdownGraceSecs: 5\n",
+        ),
+        |_| None,
+    )
+    .unwrap();
+
+    let store = MemoryLeaseStore::default();
+    let transient_attempts = Arc::new(AtomicUsize::new(0));
+    let transient_active = Arc::new(AtomicUsize::new(0));
+    let sibling = LoopTracker::default();
+
+    let attempts_clone = Arc::clone(&transient_attempts);
+    let active_clone = Arc::clone(&transient_active);
+    let transient_spawner: LeaderTaskSpawner = Box::new(move |mut stop_rx| {
+        let attempts = Arc::clone(&attempts_clone);
+        let active = Arc::clone(&active_clone);
+        let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+        if attempt == 0 {
+            // Simulate a transient spawn failure returning an immediately-exiting task (N2).
+            tokio::spawn(async {})
+        } else {
+            tokio::spawn(async move {
+                active.fetch_add(1, Ordering::SeqCst);
+                while !*stop_rx.borrow() {
+                    if stop_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+                active.fetch_sub(1, Ordering::SeqCst);
+            })
+        }
+    });
+
+    let leader_spawner = compose_leader_spawners(vec![transient_spawner, sibling.to_spawner()]);
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let store_clone = store.clone();
+    let serve_task = tokio::spawn(async move {
+        run_serve_with_store_and_leader_task(
+            config,
+            store_clone,
+            async move {
+                let _ = shutdown_rx.await;
+            },
+            None,
+            leader_spawner,
+        )
+        .await
+    });
+
+    // On attempt 0, the transient child exits immediately -> supervisor aborts sibling cleanly
+    // and `ensure_leader_task_started` respawns the entire leader set on the next renewal tick!
+    assert!(
+        wait_until(Duration::from_secs(4), || {
+            transient_attempts.load(Ordering::SeqCst) >= 2
+                && transient_active.load(Ordering::SeqCst) == 1
+                && sibling.starts() >= 2
+                && sibling.active() == 1
+        })
+        .await,
+        "early child exit while leader must cancel siblings and respawn full set on next renewal (attempts={}, transient_active={}, sibling_starts={}, sibling_active={})",
+        transient_attempts.load(Ordering::SeqCst),
+        transient_active.load(Ordering::SeqCst),
+        sibling.starts(),
+        sibling.active(),
+    );
+
+    let _ = shutdown_tx.send(());
+    serve_task.await.unwrap().unwrap();
+    assert_eq!(transient_active.load(Ordering::SeqCst), 0);
+    assert_eq!(sibling.active(), 0);
+    assert_eq!(store.current_holder(), None);
 }

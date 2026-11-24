@@ -570,6 +570,7 @@ class InstallationAlertsChartTests(unittest.TestCase):
             "gateway": copy.deepcopy(self.nordwerk_doc["installation"]["core"]["gateway"]),
         }
         for label, bad_core in (
+            ("null", None),
             ("empty_map", {}),
             ("non_map", "invalid"),
             ("partial_core_missing_telemetry_and_trust_domain", partial_core),

@@ -1900,6 +1900,7 @@ class BoundaryAndVClusterValuesTests(unittest.TestCase):
             "gateway": copy.deepcopy(nw_inst["installation"]["core"]["gateway"]),
         }
         for bad_label, bad_core in (
+            ("null", None),
             ("empty_map", {}),
             ("non_map", "invalid"),
             ("partial_core", partial_core),
