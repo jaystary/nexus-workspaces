@@ -14,11 +14,17 @@ host       The throwaway host after `make throwaway-base-up throwaway-snapshots-
            One Argo CD Application with the vCluster chart and the snapshot part of the boundary
            chart: first sync into an absent namespace, scheduled snapshot under writes, a ring
            upgrade whose planted failing PreSync hook must stop the upgrade, the fixed upgrade with
-           its PreSync snapshot, sleep, PVC destroyed and restored from the newest snapshot, wake.
+           its PreSync snapshot, sleep, the restore's Lease taken and a scheduled run refused by it,
+           PVC destroyed and restored from the PreSync snapshot, wake, Lease released and one more
+           scheduled run. After each sync it checks which PreSync hook objects are left. Every name
+           it creates starts with `sn-`, except the two PriorityClasses the product names, which it
+           creates only when absent and deletes only when no other namespace's pod uses them.
 
-Both verify the virtual API state the same way: every sentinel intact, and the churn sequence
-restored as a gap-free prefix that holds every write acknowledged before the backup started and
-none started after it ended.
+Both verify the virtual API state the same way: every sentinel intact, at least one write started
+inside the backup window, and the churn sequence restored as a gap-free prefix that holds every
+write acknowledged before the backup started and none started after it ended. In host mode the
+window runs from the sync that triggers the PreSync hook to the moment its VolumeSnapshot appears,
+which encloses the export.
 """
 
 from __future__ import annotations
@@ -29,6 +35,7 @@ import os
 from pathlib import Path
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -68,6 +75,10 @@ DEPS_FILE = REPO_ROOT / "deps.txt"
 SENTINELS = 5
 # Files of charts/boundary that make up its snapshot part; the rest needs CNI and identity CRDs the drill does not prove.
 BOUNDARY_SUBSET = ("Chart.yaml", "values.yaml", "templates/_helpers.tpl", "templates/namespace.yaml", "templates/snapshots.yaml")
+# Host mode shares the throwaway host with other builders: every name it creates starts with this prefix.
+HOST_PREFIX = "sn"
+INSTALLATION = "ws9-drill"
+LABEL_PREFIX = "ws.ws9drill.example"
 
 
 # --- pure helpers (tested offline in harness/tests/test_snapshot_live_drill.py) ---------------------------
@@ -84,7 +95,17 @@ def check_restored_churn(seqs: list[int], *, acked_before_backup: int, started_b
         problems.append(f"restored churn ends at {k}, but write {acked_before_backup} was acknowledged before the backup started")
     if k > started_by_backup_end:
         problems.append(f"restored churn reaches {k}, but only {started_by_backup_end} writes had started when the backup ended")
+    if started_by_backup_end <= acked_before_backup:
+        problems.append(
+            f"no write started inside the backup window (acknowledged before: {acked_before_backup}, "
+            f"started by its end: {started_by_backup_end}), so the restore shows nothing about writes during the backup"
+        )
     return problems
+
+
+def _terminate(signum: int, _frame: Any) -> None:
+    # SIGTERM unwinds through the drills' finally blocks, so a stopped drill still tears down what it made.
+    raise SystemExit(128 + signum)
 
 
 def staging_argv(boundary_docs: list[dict[str, Any]]) -> list[str]:
@@ -204,7 +225,6 @@ class ChurnWriter:
                 self.error = (res.stderr or res.stdout).strip()[:300]
                 return
             self.acked = seq
-            time.sleep(0.2)
 
     def start(self) -> ChurnWriter:
         self._thread.start()
@@ -280,6 +300,7 @@ def run_restore_pod(manifest: dict[str, Any], namespace: str, timeout: int) -> s
 
 def run_namespace_drill(namespace: str, timeout: int = 600) -> dict[str, Any]:
     namespace = validate_live_namespace(namespace)
+    signal.signal(signal.SIGTERM, _terminate)
     t0 = time.monotonic()
     tag = secrets.token_hex(3)
     stream = f"ws9-{tag}"
@@ -335,6 +356,8 @@ def run_namespace_drill(namespace: str, timeout: int = 600) -> dict[str, Any]:
             acked_before = writer.acked
             kubectl("-n", namespace, "exec", f"{release}-0", "-c", "syncer", "--", *argv, timeout=timeout)
             started_by_end = writer.started
+            if writer.error:
+                raise RuntimeError(f"churn writer failed during staging: {writer.error}")
             steps["staged_under_writes"] = {"acked_before": acked_before, "started_by_end": started_by_end}
 
             # Keep writing so the live SQLite file in the volume copy is newer than the staged backup.
@@ -444,12 +467,16 @@ class Host:
         self.timeout = args.timeout
         self.tmp = tmp
         self.tag = secrets.token_hex(3)
-        self.stream = f"ws9-{self.tag}"
+        # Every name the drill creates on the shared host starts with its prefix.
+        self.stream = f"{HOST_PREFIX}-{self.tag}"
         self.release = f"vc-{self.stream}"
         self.ns = f"stream-{self.stream}"
-        self.app = f"ws9-drill-{self.tag}"
-        self.repo_secret = f"ws9-drill-oci-{self.tag}"
-        self.repo_url = f"oci-registry.{self.registry_ns}.svc.cluster.local:5000/ws9-drill"
+        self.app = f"{HOST_PREFIX}-drill-{self.tag}"
+        self.repo_secret = f"{HOST_PREFIX}-drill-oci-{self.tag}"
+        self.repo_path = f"{HOST_PREFIX}-drill"
+        self.repo_url = f"oci-registry.{self.registry_ns}.svc.cluster.local:5000/{self.repo_path}"
+        self.lock = f"{self.release}-snapshot-lock"
+        self.presync = f"{self.release}-presync-snapshot"
         self.defaults = load_ring_defaults()
         self.created_priority_classes: list[str] = []
         self.syncs = 0
@@ -458,9 +485,9 @@ class Host:
         imgs = self.defaults["defaultRing"]["images"]
         k8s = self.defaults["kubernetesCompatibilityMatrix"]["virtualKubernetesImages"][k8s_minor]
         inst = build_synthetic_installation_doc(
-            installation_name="ws9-drill",
+            installation_name=INSTALLATION,
             factory_name="ws9-fac",
-            label_prefix="ws.ws9drill.example",
+            label_prefix=LABEL_PREFIX,
             entry_domain="streams.ws9drill.example",
             delivery_namespace=self.argocd_ns,
             controller_namespace="ctrl-ws9",
@@ -552,7 +579,7 @@ class Host:
             for tgz in (vc_tgz, b_tgz):
                 # shortcut: the throwaway CA names the Service, not 127.0.0.1, so the upload skips TLS verification; Argo CD pulls with the CA.
                 subprocess.run(
-                    ["helm", "push", str(tgz), f"oci://127.0.0.1:{port}/ws9-drill", "--insecure-skip-tls-verify"],
+                    ["helm", "push", str(tgz), f"oci://127.0.0.1:{port}/{self.repo_path}", "--insecure-skip-tls-verify"],
                     check=True,
                     capture_output=True,
                     text=True,
@@ -578,8 +605,9 @@ class Host:
 
     def sync(self, vc_values: Mapping[str, Any], b_values: Mapping[str, Any], *, timeout: int | None = None) -> dict[str, Any]:
         self.syncs += 1
-        who = f"ws9-drill-{self.syncs}"
+        who = f"{HOST_PREFIX}-drill-{self.syncs}"
         kapply(self.app_doc(vc_values, b_values))
+        t0 = time.monotonic()
         kubectl(
             "-n", self.argocd_ns, "patch", "application", self.app, "--type=merge", "-p",
             json.dumps({"operation": {"initiatedBy": {"username": who}, "sync": {"syncStrategy": {"hook": {}}}}}),
@@ -593,47 +621,149 @@ class Host:
 
         wait_until(f"sync {who}", done, timeout or self.timeout, 3)
         state = json.loads(kubectl("-n", self.argocd_ns, "get", "application", self.app, "-o", "json").stdout)["status"]["operationState"]
-        return {"phase": state["phase"], "message": str(state.get("message", ""))[:300]}
+        return {"phase": state["phase"], "message": str(state.get("message", ""))[:300], "seconds": round(time.monotonic() - t0)}
 
     def sts_kubernetes_image(self) -> str:
         sts = json.loads(kubectl("-n", self.ns, "get", "statefulset", self.release, "-o", "json").stdout)
         inits = sts["spec"]["template"]["spec"].get("initContainers") or []
         return next(c["image"] for c in inits if c["name"] == "kubernetes")
 
-    def ready_snapshots(self, trigger: str) -> list[dict[str, Any]]:
-        items = json.loads(
+    def snapshots(self) -> list[dict[str, Any]]:
+        return json.loads(
             kubectl("-n", self.ns, "get", "volumesnapshots", "-l", f"app.kubernetes.io/instance={self.release}", "-o", "json").stdout
         ).get("items") or []
+
+    def ready_snapshots(self, trigger: str) -> list[dict[str, Any]]:
         return sorted(
             (
                 s
-                for s in items
+                for s in self.snapshots()
                 if (s.get("status") or {}).get("readyToUse") is True
-                and (s["metadata"].get("annotations") or {}).get("ws.ws9drill.example/snapshot-trigger") == trigger
+                and (s["metadata"].get("annotations") or {}).get(f"{LABEL_PREFIX}/snapshot-trigger") == trigger
             ),
             key=lambda s: s["metadata"]["creationTimestamp"],
         )
 
+    def hook_objects(self) -> list[str]:
+        """The PreSync hook's objects still in the namespace."""
+        left = []
+        for kind in ("serviceaccount", "role", "rolebinding", "job"):
+            if kubectl("-n", self.ns, "get", kind, self.presync, check=False).returncode == 0:
+                left.append(f"{kind}/{self.presync}")
+        return left
+
+    def failed_hook_reason(self) -> str:
+        """The typed reason the failed PreSync Job wrote to its termination message."""
+        out = kubectl(
+            "-n", self.ns, "get", "pods", "-l", f"job-name={self.presync}",
+            "-o", "jsonpath={range .items[*]}{.status.containerStatuses[0].state.terminated.message}{end}", check=False,
+        ).stdout
+        return out.strip()[:300]
+
+    def syncer_memory(self) -> dict[str, str]:
+        """cgroup v2 memory of the running syncer container: now, its peak since start, and its limit."""
+        proc = kubectl(
+            "-n", self.ns, "exec", f"{self.release}-0", "-c", "syncer", "--",
+            "cat", "/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory.peak", "/sys/fs/cgroup/memory.max", check=False,
+        )
+        vals = proc.stdout.split()
+        if proc.returncode != 0 or len(vals) != 3:
+            return {"unavailable": (proc.stderr or proc.stdout).strip()[:200]}
+        return dict(zip(("current_bytes", "peak_bytes", "limit_bytes"), vals))
+
+    def take_lease(self, holder: str) -> None:
+        now = time.strftime("%Y-%m-%dT%H:%M:%S.000000Z", time.gmtime())
+        doc = {
+            "apiVersion": "coordination.k8s.io/v1",
+            "kind": "Lease",
+            "metadata": {"name": self.lock, "namespace": self.ns},
+            "spec": {"holderIdentity": holder, "leaseDurationSeconds": 86400, "acquireTime": now, "renewTime": now},
+        }
+        kubectl("create", "-f", "-", stdin=yaml.safe_dump(doc, sort_keys=False))
+
+    def release_lease(self, holder: str) -> None:
+        lease = json.loads(kubectl("-n", self.ns, "get", "lease", self.lock, "-o", "json").stdout)
+        if lease["spec"].get("holderIdentity") != holder:
+            raise RuntimeError(f"{self.lock} is held by {lease['spec'].get('holderIdentity')!r}, not by {holder}")
+        kubectl("-n", self.ns, "delete", "lease", self.lock)
+
+    def run_job_from_cronjob(self, name: str, env: Mapping[str, str]) -> tuple[str, str]:
+        """A Job from the CronJob's own template with env overrides; returns its final condition and reason."""
+        cron = json.loads(kubectl("-n", self.ns, "get", "cronjob", f"{self.release}-snapshot", "-o", "json").stdout)
+        spec = cron["spec"]["jobTemplate"]["spec"]
+        spec["backoffLimit"] = 0
+        container = spec["template"]["spec"]["containers"][0]
+        container["env"] = [e for e in container.get("env", []) if e["name"] not in env] + [{"name": k, "value": v} for k, v in env.items()]
+        kapply({"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": name, "namespace": self.ns}, "spec": spec})
+        try:
+            def ended() -> bool:
+                conds = json.loads(kubectl("-n", self.ns, "get", "job", name, "-o", "json").stdout).get("status", {}).get("conditions") or []
+                return any(c["type"] in ("Complete", "Failed") and c["status"] == "True" for c in conds)
+
+            wait_until(f"job {name}", ended, self.timeout, 2)
+            conds = json.loads(kubectl("-n", self.ns, "get", "job", name, "-o", "json").stdout)["status"]["conditions"]
+            final = next(c["type"] for c in conds if c["type"] in ("Complete", "Failed") and c["status"] == "True")
+            reason = kubectl(
+                "-n", self.ns, "get", "pods", "-l", f"job-name={name}",
+                "-o", "jsonpath={range .items[*]}{.status.containerStatuses[0].state.terminated.message}{end}", check=False,
+            ).stdout.strip()
+            return final, reason[:300]
+        finally:
+            kubectl("-n", self.ns, "delete", "job", name, "--ignore-not-found", "--cascade=foreground", "--wait=true", check=False)
+
     def teardown(self) -> dict[str, Any]:
+        """Each step runs even when an earlier one fails; the failures are reported together."""
         out: dict[str, Any] = {}
-        kubectl("-n", self.argocd_ns, "delete", "application", self.app, "--ignore-not-found", "--wait=true", check=False)
+        errors: list[str] = []
+        mine: list[str] = []
+        contents: list[str] = []
+
+        def step(name: str, fn: Callable[[], Any]) -> None:
+            try:
+                fn()
+            except Exception as exc:  # noqa: BLE001 - collected, the next step still runs
+                errors.append(f"{name}: {exc}")
+
+        def find_own() -> None:
+            pvs = json.loads(kubectl("get", "pv", "-o", "json").stdout).get("items") or []
+            mine.extend(p["metadata"]["name"] for p in pvs if (p["spec"].get("claimRef") or {}).get("namespace") == self.ns)
+            vscs = json.loads(kubectl("get", "volumesnapshotcontents", "-o", "json").stdout).get("items") or []
+            contents.extend(c["metadata"]["name"] for c in vscs if (c["spec"].get("volumeSnapshotRef") or {}).get("namespace") == self.ns)
+
+        def gone(kind: str, names: list[str]) -> Callable[[], None]:
+            return lambda: wait_until(
+                f"drill {kind} deleted", lambda: not [n for n in names if kubectl("get", kind, n, check=False).returncode == 0], self.timeout
+            )
+
+        def drop_priority_classes() -> None:
+            pods = json.loads(kubectl("get", "pods", "-A", "-o", "json").stdout).get("items") or []
+            for pc in self.created_priority_classes:
+                users = sorted({p["metadata"]["namespace"] for p in pods if p["spec"].get("priorityClassName") == pc} - {self.ns})
+                if users:
+                    out.setdefault("priority_classes_kept_in_use_by", {})[pc] = users
+                else:
+                    kubectl("delete", "priorityclass", pc, "--ignore-not-found")
+
+        step("delete application", lambda: kubectl("-n", self.argocd_ns, "delete", "application", self.app, "--ignore-not-found", "--wait=true"))
+        step("find own volumes and contents", find_own)
         # Retained drill volumes would keep their data on the node: switch them to Delete before their claims go.
-        pvs = json.loads(kubectl("get", "pv", "-o", "json").stdout).get("items") or []
-        mine = [p["metadata"]["name"] for p in pvs if ((p["spec"].get("claimRef") or {}).get("namespace")) == self.ns]
         for pv in mine:
-            kubectl("patch", "pv", pv, "-p", '{"spec":{"persistentVolumeReclaimPolicy":"Delete"}}', check=False)
-        kubectl("delete", "namespace", self.ns, "--ignore-not-found", "--wait=true", timeout=self.timeout, check=False)
-        wait_until("drill volumes deleted", lambda: not [p for p in mine if kubectl("get", "pv", p, check=False).returncode == 0], self.timeout)
-        kubectl("-n", self.argocd_ns, "delete", "secret", self.repo_secret, "--ignore-not-found", check=False)
-        for pc in self.created_priority_classes:
-            kubectl("delete", "priorityclass", pc, "--ignore-not-found", check=False)
-        out["volumes_deleted"] = mine
+            step(f"release pv {pv}", lambda pv=pv: kubectl("patch", "pv", pv, "-p", '{"spec":{"persistentVolumeReclaimPolicy":"Delete"}}'))
+        step("delete namespace", lambda: kubectl("delete", "namespace", self.ns, "--ignore-not-found", "--wait=true", timeout=self.timeout))
+        step("volumes gone", gone("pv", mine))
+        step("snapshot contents gone", gone("volumesnapshotcontent", contents))
+        step("delete repository secret", lambda: kubectl("-n", self.argocd_ns, "delete", "secret", self.repo_secret, "--ignore-not-found"))
+        step("priority classes", drop_priority_classes)
+        out.update(volumes_deleted=mine, snapshot_contents_deleted=contents)
         out["left_in_registry"] = f"{self.repo_url} (throwaway registry, removed with the host)"
+        if errors:
+            out["errors"] = errors
         return out
 
 
 def run_host_drill(args: Any) -> dict[str, Any]:
     t0 = time.monotonic()
+    signal.signal(signal.SIGTERM, _terminate)
     report: dict[str, Any] = {"mode": "host", "steps": {}}
     steps = report["steps"]
     with tempfile.TemporaryDirectory(prefix="ws9-host-drill-") as tmpdir:
@@ -641,6 +771,7 @@ def run_host_drill(args: Any) -> dict[str, Any]:
         report.update(namespace=host.ns, application=host.app)
         vc: LiveVClusterHandle | None = None
         writer: ChurnWriter | None = None
+        restore_holder = f"restore/{host.app}"
         try:
             steps["preflight"] = host.preflight()
             steps["charts_pushed"] = host.push_charts()
@@ -652,8 +783,10 @@ def run_host_drill(args: Any) -> dict[str, Any]:
             first = host.sync(old_vc, old_b)
             if first["phase"] != "Succeeded":
                 raise RuntimeError(f"first sync into an absent namespace failed: {first}")
-            steps["namespace_first_sync"] = first
-            steps["rbac_can_i"] = verify_live_rbac(host.ns, host.release)
+            if host.hook_objects():
+                raise RuntimeError(f"PreSync hook objects outlived a successful sync: {host.hook_objects()}")
+            steps["namespace_first_sync"] = {**first, "hook_objects_left": []}
+            steps["rbac_can_i"] = verify_live_rbac(host.ns, host.release, presync_hook_present=False)
 
             vc = LiveVClusterHandle(
                 namespace=host.ns, stream_name=host.stream, release_name=host.release,
@@ -671,28 +804,70 @@ def run_host_drill(args: Any) -> dict[str, Any]:
             scheduled = host.ready_snapshots("scheduled")
             if not scheduled:
                 raise RuntimeError("the scheduled job completed without a ready VolumeSnapshot")
-            steps["scheduled_snapshot_under_writes"] = {"name": scheduled[-1]["metadata"]["name"], "acked_so_far": writer.acked}
+            if writer.error:
+                raise RuntimeError(f"churn writer failed during the scheduled snapshot: {writer.error}")
+            steps["scheduled_snapshot_under_writes"] = {
+                "name": scheduled[-1]["metadata"]["name"], "acked_so_far": writer.acked, "syncer_memory": host.syncer_memory(),
+            }
 
             # Ring upgrade with a planted fault: the PreSync snapshot names a class that does not exist.
             new_vc, bad_b = host.values(k8s_minor="1.36", lifecycle="active", snapshot_class=f"{host.vsc}-missing")
             before = host.sts_kubernetes_image()
-            faulted = host.sync(new_vc, bad_b, timeout=host.timeout + 1200)
+            faulted = host.sync(new_vc, bad_b, timeout=host.timeout + 2400)
             after = host.sts_kubernetes_image()
             if faulted["phase"] == "Succeeded" or after != before:
                 raise RuntimeError(f"the failing PreSync hook did not stop the upgrade: {faulted}, image {before} -> {after}")
-            steps["planted_presync_fault_stops_upgrade"] = {**faulted, "kubernetes_image_kept": after}
+            left = host.hook_objects()
+            if left != [f"job/{host.presync}"]:
+                raise RuntimeError(f"after a failed sync only the failed hook Job may stay, found {left}")
+            if writer.error:
+                raise RuntimeError(f"churn writer failed while the faulted upgrade was refused: {writer.error}")
+            steps["planted_presync_fault_stops_upgrade"] = {
+                **faulted, "kubernetes_image_kept": after, "hook_objects_left": left, "hook_reason": host.failed_hook_reason(),
+            }
 
+            # The fixed upgrade: the window closes when the PreSync VolumeSnapshot appears, before the control plane restarts.
             _, good_b = host.values(k8s_minor="1.36", lifecycle="active", snapshot_class=host.vsc)
+            known = {s["metadata"]["name"] for s in host.snapshots()}
+            window: dict[str, Any] = {}
+
+            def close_window() -> None:
+                deadline = time.monotonic() + host.timeout + 600
+                while time.monotonic() < deadline and not window:
+                    fresh = [
+                        s for s in host.snapshots()
+                        if s["metadata"]["name"] not in known
+                        and (s["metadata"].get("annotations") or {}).get(f"{LABEL_PREFIX}/snapshot-trigger") == "presync"
+                    ]
+                    if fresh:
+                        window.update(started_by_end=writer.started, error=writer.error, syncer_memory=host.syncer_memory())
+                        writer.stop()
+                        return
+                    time.sleep(1)
+
             acked_before = writer.acked
+            watcher = threading.Thread(target=close_window, daemon=True)
+            watcher.start()
             upgraded = host.sync(new_vc, good_b)
+            watcher.join(timeout=60)
             writer.stop()
-            started_by_end = writer.started
+            if not window:
+                raise RuntimeError(f"no PreSync VolumeSnapshot appeared during the upgrade: {upgraded}")
+            if window["error"]:
+                raise RuntimeError(f"churn writer failed inside the PreSync backup window: {window['error']}")
+            started_by_end = int(window["started_by_end"])
             if upgraded["phase"] != "Succeeded" or host.sts_kubernetes_image() == before:
                 raise RuntimeError(f"the upgrade did not go through after the fix: {upgraded}")
             presync = host.ready_snapshots("presync")
             if not presync:
                 raise RuntimeError("the upgrade went through without a ready PreSync VolumeSnapshot")
-            steps["presync_snapshot_then_upgrade"] = {**upgraded, "snapshot": presync[-1]["metadata"]["name"]}
+            if host.hook_objects():
+                raise RuntimeError(f"PreSync hook objects outlived the upgrade: {host.hook_objects()}")
+            steps["presync_snapshot_then_upgrade"] = {
+                **upgraded, "snapshot": presync[-1]["metadata"]["name"], "labels": presync[-1]["metadata"].get("labels"),
+                "backup_window": {"acked_before": acked_before, "started_by_end": started_by_end},
+                "syncer_memory_at_snapshot": window["syncer_memory"], "hook_objects_left": [],
+            }
 
             vc.stop_port_forward()
             sleep_vc, sleep_b = host.values(k8s_minor="1.36", lifecycle="sleeping", snapshot_class=host.vsc)
@@ -700,9 +875,17 @@ def run_host_drill(args: Any) -> dict[str, Any]:
                 raise RuntimeError("sleep sync failed")
             vc.wait_cp_stopped(timeout_seconds=host.timeout)
 
+            # Restore under the Stream's Lease (runbook Step 2); a scheduled run meanwhile must refuse, typed.
+            host.take_lease(restore_holder)
+            count = len(host.snapshots())
+            final, reason = host.run_job_from_cronjob(f"{host.release}-excl-{host.tag}", {"LOCK_WAIT_SECONDS": "5"})
+            if final != "Failed" or "lock-busy" not in reason or len(host.snapshots()) != count:
+                raise RuntimeError(f"a scheduled run did not refuse while the restore held the Lease: {final} {reason!r}")
+            steps["scheduled_run_refused_during_restore"] = {"job": final, "reason": reason}
+
             pvc = f"data-{host.release}-0"
             size = sleep_vc["controlPlane"]["statefulSet"]["persistence"]["volumeClaim"]["size"]
-            kubectl("-n", host.ns, "delete", "pvc", pvc, "--wait=true", timeout=host.timeout)
+            kubectl("-n", host.ns, "delete", "pvc", pvc, "--ignore-not-found", "--wait=true", timeout=host.timeout)
             kapply(
                 {
                     "apiVersion": "v1",
@@ -718,8 +901,8 @@ def run_host_drill(args: Any) -> dict[str, Any]:
             )
             ring = host.docs(k8s_minor="1.36", lifecycle="sleeping", snapshot_class=host.vsc)[0]["installation"]["rings"]["0"]["images"]
             restore = build_restore_pod_manifest(
-                namespace=host.ns, stream=host.stream, release=host.release, installation="ws9-drill",
-                label_prefix="ws.ws9drill.example",
+                namespace=host.ns, stream=host.stream, release=host.release, installation=INSTALLATION,
+                label_prefix=LABEL_PREFIX,
                 cp_node_selector={"kubernetes.io/os": "linux"}, vcluster_image=ring["vcluster"], k8s_image=ring["kubernetes"],
             )
             steps["pvc_destroyed_restored_from"] = presync[-1]["metadata"]["name"]
@@ -734,18 +917,26 @@ def run_host_drill(args: Any) -> dict[str, Any]:
             steps["restored_state"] = verify_virtual_state(
                 vc, sentinels, acked_before_backup=acked_before, started_by_backup_end=started_by_end
             )
+
+            # Runbook Step 7: release the Lease, then the next scheduled run snapshots again.
+            host.release_lease(restore_holder)
+            final, reason = host.run_job_from_cronjob(f"{host.release}-post-{host.tag}", {})
+            if final != "Complete":
+                raise RuntimeError(f"the scheduled run after the restore failed: {reason!r}")
+            steps["scheduled_run_after_lease_release"] = final
             report["status"] = "pass"
         finally:
             if writer is not None:
                 writer.stop()
             if vc is not None:
                 vc.stop_port_forward()
-            try:
-                report["teardown"] = host.teardown()
-            except Exception as exc:  # noqa: BLE001 - reported below without hiding an earlier failure
-                report["teardown_error"] = str(exc)
-    if "teardown_error" in report:
-        raise RuntimeError(f"teardown of the drill left work: {report['teardown_error']}")
-    report["not_shown_here"] = ["cross-zone restore (needs a host with more than one zone)"]
+            report["teardown"] = host.teardown()
+    if report["teardown"].get("errors"):
+        raise RuntimeError(f"teardown of the drill left work: {report['teardown']['errors']}")
+    report["not_shown_here"] = [
+        "cross-zone restore (needs a host with more than one zone)",
+        "cross-installation move with /vcluster restore --new-vcluster and the certificates and tokens the target re-issues (needs a second installation)",
+        "the boundary chart outside its snapshot part (quotas, NetworkPolicies, control-plane pool placement; covered by the chart tests and the other probes)",
+    ]
     report["duration_seconds"] = round(time.monotonic() - t0, 1)
     return report

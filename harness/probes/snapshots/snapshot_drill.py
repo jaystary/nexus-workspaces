@@ -862,8 +862,12 @@ def _run_kubectl(args: list[str], *, check: bool = True, input_text: str | None 
     return proc
 
 
-def verify_live_rbac(namespace: str, release: str) -> dict[str, Any]:
-    """Verifies minimal namespace-scoped RBAC for CronJob and PreSync ServiceAccounts via kubectl auth can-i."""
+def verify_live_rbac(namespace: str, release: str, *, presync_hook_present: bool = True) -> dict[str, Any]:
+    """Verifies minimal namespace-scoped RBAC for CronJob and PreSync ServiceAccounts via kubectl auth can-i.
+
+    After a sync Argo CD has deleted the PreSync hook's Role (SPEC.md section 10.3): then its ServiceAccount must be
+    denied everything, also what the hook may do while it runs.
+    """
     pvc_name = f"data-{release}-0"
     pod_name = f"{release}-0"
     checks: list[tuple[str, list[str], bool]] = [
@@ -880,7 +884,8 @@ def verify_live_rbac(namespace: str, release: str) -> dict[str, Any]:
         (f"system:serviceaccount:{namespace}:{release}-snapshot", ["create", "pods/other-pod", "--subresource=exec"], False),
         (f"system:serviceaccount:{namespace}:{release}-snapshot", ["list", "jobs.batch"], False),
         (f"system:serviceaccount:{namespace}:{release}-snapshot", ["update", "leases.coordination.k8s.io/other-lease"], False),
-        (f"system:serviceaccount:{namespace}:{release}-presync-snapshot", ["delete", f"leases.coordination.k8s.io/{release}-snapshot-lock"], True),
+        (f"system:serviceaccount:{namespace}:{release}-presync-snapshot", ["delete", f"leases.coordination.k8s.io/{release}-snapshot-lock"], presync_hook_present),
+        (f"system:serviceaccount:{namespace}:{release}-presync-snapshot", ["create", f"pods/{pod_name}", "--subresource=exec"], presync_hook_present),
         (f"system:serviceaccount:{namespace}:{release}-presync-snapshot", ["list", "jobs.batch"], False),
         (f"system:serviceaccount:{namespace}:{release}-presync-snapshot", ["get", "secrets"], False),
     ]

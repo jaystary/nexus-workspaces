@@ -12,7 +12,9 @@ import subprocess
 import sys
 import tempfile
 import types
+from typing import Any
 import unittest
+import unittest.mock
 
 import yaml
 
@@ -39,6 +41,9 @@ class RestoredChurnTest(unittest.TestCase):
         for label, seqs in cases.items():
             with self.subTest(fault=label):
                 self.assertNotEqual(live_drill.check_restored_churn(seqs, acked_before_backup=37, started_by_backup_end=42), [])
+        with self.subTest(case="no write started inside the backup window"):
+            problems = live_drill.check_restored_churn(list(range(1, 38)), acked_before_backup=37, started_by_backup_end=37)
+            self.assertTrue(any("inside the backup window" in p for p in problems), problems)
 
 
 @unittest.skipUnless(shutil.which("helm"), "helm CLI is required")
@@ -82,6 +87,9 @@ class HostPhaseValuesTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             host = live_drill.Host(args, Path(tmp))
             self.assertEqual((host.sc, host.vsc), ("csi-hostpath-retain", "csi-hostpath-snapclass"))
+            for name in (host.stream, host.app, host.repo_secret, host.repo_path):
+                self.assertTrue(name.startswith("sn-"), name)
+            self.assertEqual(host.ns, f"stream-{host.stream}")
             subset = Path(tmp) / "boundary"
             for src in live_drill.boundary_subset_files():
                 dst = subset / src.relative_to(live_drill.BOUNDARY_CHART)
@@ -108,6 +116,7 @@ class HostPhaseValuesTest(unittest.TestCase):
                     self.assertEqual(env["SNAPSHOT_CLASS"], vsc)
                     self.assertEqual(env["TARGET_KUBERNETES_IMAGE"], ring["kubernetes"])
                     self.assertEqual(env["STREAM_LIFECYCLE"], lifecycle)
+                    self.assertEqual(env["INSTALLATION_NAME"], live_drill.INSTALLATION)
             docs = live_drill.render_installation_admission_and_priority_manifests(
                 host.docs(k8s_minor="1.35", lifecycle="active", snapshot_class=host.vsc)[0]
             )
@@ -136,6 +145,39 @@ class ApplicationTest(unittest.TestCase):
         self.assertEqual(live_drill.archive_sha256("vcluster", "0.37.7", deps), pins["vclusterChart"]["archiveSha256"])
         with self.assertRaises(RuntimeError):
             live_drill.archive_sha256("vcluster", "9.9.9", deps)
+
+
+
+class HostTeardownTest(unittest.TestCase):
+    """A failing teardown step does not skip the others, and SIGTERM unwinds into the teardown."""
+
+    def test_every_step_runs_and_failures_are_reported(self) -> None:
+        args = types.SimpleNamespace(
+            storage_class=None, snapshot_class=None, argocd_namespace="argocd-sys", registry_namespace="registry-sys", timeout=1
+        )
+        calls: list[str] = []
+
+        def fake(*a: str, **_kw: Any) -> subprocess.CompletedProcess[str]:
+            calls.append(" ".join(a))
+            if a[:2] == ("-n", "argocd-sys") and a[2] == "delete" and a[3] == "application":
+                raise RuntimeError("application controller unreachable")
+            if a[:1] == ("get",) and a[1] in ("pv", "volumesnapshotcontents", "pods"):
+                return subprocess.CompletedProcess(a, 0, '{"items": []}', "")
+            return subprocess.CompletedProcess(a, 0, "", "")
+
+        with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.object(live_drill, "kubectl", fake):
+            host = live_drill.Host(args, Path(tmp))
+            host.created_priority_classes = ["workspace-control-plane"]
+            out = host.teardown()
+        self.assertEqual(len(out["errors"]), 1, out)
+        self.assertIn("application controller unreachable", out["errors"][0])
+        for later in (f"delete namespace {host.ns}", f"delete secret {host.repo_secret}", "delete priorityclass workspace-control-plane"):
+            self.assertTrue(any(later in c for c in calls), (later, calls))
+
+    def test_sigterm_handler_unwinds(self) -> None:
+        with self.assertRaises(SystemExit) as ctx:
+            live_drill._terminate(15, None)
+        self.assertEqual(ctx.exception.code, 143)
 
 
 if __name__ == "__main__":
