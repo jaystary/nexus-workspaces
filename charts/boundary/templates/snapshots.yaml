@@ -316,10 +316,11 @@ def stage_online_vcluster_snapshot():
         f"mv -f {tmp_path} {STAGING_PATH}; "
         "sync"
     )
+    # BusyBox flock in the vCluster image has no -w; the Job's activeDeadlineSeconds bounds the wait.
     shell_cmd = (
         "set -eu; "
         "mkdir -p /data/snapshot-staging; "
-        f"flock -w 300 /data/snapshot-staging/.lock sh -c {json.dumps(inner_cmd)}"
+        f"flock /data/snapshot-staging/.lock sh -c {json.dumps(inner_cmd)}"
     )
     log(f"staging consistent online vCluster key-value snapshot inside {POD_NAME} -> {STAGING_PATH}")
     exec_in_control_plane(["sh", "-c", shell_cmd])
