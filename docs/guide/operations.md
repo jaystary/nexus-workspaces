@@ -1,6 +1,6 @@
 # Operate Streams
 
-Sleep and wake, snapshots and restore, key rotation, deletion, and what to look at when a Stream does not come up. In the commands, `<name>` is the Stream's name and `<prefix>` the installation's `labelPrefix`.
+Sleep and wake, snapshots and restore, upgrades, key rotation, deletion, and what to look at when a Stream does not come up. In the commands, `<name>` is the Stream's name and `<prefix>` the installation's `labelPrefix`.
 
 ## Sleep and wake
 
@@ -42,7 +42,13 @@ kubectl -n stream-<name> get volumesnapshots \
 
 The installation must name a StorageClass and a VolumeSnapshotClass that can snapshot (`storage.*`) and a snapshot image on the ring (`images.snapshot`). On the test host, `make throwaway-snapshots-up` adds a snapshot-capable driver for one node with the classes `csi-hostpath-retain` and `csi-hostpath-snapclass`; point `storage.controlPlaneClass` at the first. `make throwaway-snapshots-down` removes it.
 
-To restore, follow the runbook [`../runbooks/restore-admin-stream.md`](../runbooks/restore-admin-stream.md): put the Stream to sleep, take the Lease, pick a ready snapshot of this Stream, replace the control-plane volume from it, replay the export when it is an online snapshot, wake the Stream and check it, release the Lease. Every step checks its precondition and prints `STOP` instead of acting. The in-place restore has been run on a test host; a restore into another zone and a move to another installation have not.
+To restore, follow the runbook [`../runbooks/restore-admin-stream.md`](../runbooks/restore-admin-stream.md): put the Stream to sleep, take the Lease, pick a ready snapshot of this Stream, replace the control-plane volume from it, replay the export when it is an online snapshot, wake the Stream and check it, release the Lease. Every step checks its precondition and prints `STOP` instead of acting. The scheduled and pre-upgrade snapshots, a ring upgrade through Argo CD stopped by a failing hook, and the in-place restore have run on the test host (`harness/probes/snapshots/snapshot_drill.py --live-host`); a restore into another zone or host cluster, a restore into a new virtual cluster (a move to another installation), and the plain snapshot of a stopped volume have not.
+
+## Upgrade a Stream or the layer
+
+A Stream's versions come from its ring. An upgrade is a pull request on the ring's pins in `installation.yaml` (`vclusterChart`, `boundaryChart`, `kubernetesVersion`, `images`), one ring after the other; a single Stream moves by changing its `ring`. `check` refuses a lower `kubernetesVersion` for a ring and a move to a ring with a lower one, because a virtual cluster's state does not go back a version. An `admin` Stream gets its pre-upgrade snapshot first. While the one control-plane replica restarts, the Stream's API is unavailable; its workloads keep running on the host. On the test host, re-render and run `vcluster create … --upgrade` as for sleep above.
+
+The layer itself (its charts and the controller) has no release process yet: a new controller is a new `controller.image.digest` and a re-render of `charts/installation`, applied the way the operator applied it first (see [`installation.md`](installation.md#bringing-an-installation-up)).
 
 ## Keys and secrets
 
@@ -66,7 +72,7 @@ After a kernel key list change: `kubectl -n <controller.namespace> rollout resta
 
 ## Delete a Stream
 
-Deletion starts from `detached`. Once delivery and the controller have removed everything outside the namespace, one pull request removes `streams/<name>.yaml` and adds the name to `tombstones.yaml`; `check` refuses it otherwise, and the Gate checks live that nothing is left. Then an administrator removes what stays: sets `<prefix>/deletion-approved=true` on the namespace (the host refuses the deletion without it) and deletes the namespace and the retained volumes. The name is never used again in this installation.
+Deletion starts from `detached`. Once delivery and the controller have removed everything outside the namespace, one pull request removes `streams/<name>.yaml` and adds the name to `tombstones.yaml`; `check` refuses it otherwise, and, with the kernel, the kernel's Gate checks live that nothing is left. Then an administrator removes what stays: sets `<prefix>/deletion-approved=true` on the namespace (the host refuses the deletion without it) and deletes the namespace and the retained volumes. The name is never used again in this installation.
 
 ## When a Stream does not come up
 
@@ -79,7 +85,7 @@ Deletion starts from `detached`. Once delivery and the controller have removed e
 7. **The controller.** `kubectl -n <controller.namespace> logs deploy/workspace-controller` (JSON lines). `/readyz` on port 8081 reports `not-ready` with a reason, e.g. `metering-auth-config-error` when the kernel refuses its credentials.
 8. **The host.** `python3 harness/preflight.py --dry-run` lists the host checks; the commands of [`../host-prerequisites.md`](../host-prerequisites.md) read each one back.
 
-When a shared service is down, running workloads keep running: without identity no new logins; without Git or delivery no declaration changes, and so no sleep or wake; without the registry no pod whose image is not cached; without the kernel no merges of declarations.
+When a shared service is down, running workloads keep running: without identity no new logins; without Git or delivery no declaration changes, and so no sleep or wake; without the registry no pod whose image is not cached; in an installation with the kernel, without the kernel no merges of declarations.
 
 ## Reference
 

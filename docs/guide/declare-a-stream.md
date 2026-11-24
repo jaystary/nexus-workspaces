@@ -52,7 +52,7 @@ stream:
   ring: 0
 ```
 
-Inside `reports`, the API is then reachable as the Service `ledger-ledger-api` in the virtual namespace `workspace` (this name replication has not yet been tried on a live host). Both files pass the check below together with the installation of [`examples/first-stream/`](examples/first-stream), once that installation's ring 0 also names a snapshot image (`images.snapshot`), because `ledger` is an `admin` Stream.
+Inside `reports`, the API is then reachable as the Service `ledger-ledger-api` in the namespace `workspace` of its virtual cluster: the layer copies every reached offer there as `<stream>-<service>` (and, with the `core` block, the model gateway, telemetry and kernel Services). This copying of offers has not yet been tried on a live host. Both files pass the check below together with the installation of [`examples/first-stream/`](examples/first-stream), once that installation's ring 0 also names a snapshot image (`images.snapshot`), because `ledger` is an `admin` Stream.
 
 ## Every field
 
@@ -62,17 +62,17 @@ All fields are required except `delivery`. Unknown fields are refused.
 |---|---|---|
 | `name` | lowercase letters, digits and `-`, starts with a letter, at most 35 characters; equals the file name | the host namespace `stream-<name>`. Never changes, never reused after deletion. |
 | `lifecycle` | `active`, `draining`, `sleeping`, `detached` | whether the control plane and pods run; see [`operations.md`](operations.md). A new file normally starts `active`. |
-| `size` | a size class of `installation.sizes`, e.g. `small` | the quotas of control plane and workloads; the sum over all Streams must fit `installation.capacity`. |
+| `size` | a size class of `installation.sizes`, e.g. `small` | the quotas of control plane and workloads; the sum over all Streams must fit `installation.capacity`. To resize a Stream, change this field by pull request; its quotas follow on the next sync. |
 | `pool` | `shared`, `own` | `shared`: the installation's common workload nodes. `own`: a node pool for this Stream alone, made by Karpenter and meant to scale to zero when empty (not yet tried on a live host). |
 | `runtime` | `default`, `sandboxed` | `sandboxed`: every pod runs under the sandboxed (micro-VM) runtime class. `default`: a pod may name any allowed runtime class. |
-| `access` | `gitops`, `admin` | `gitops`: members read, Git writes through `delivery`. `admin`: members are cluster administrators inside, and the control plane is snapshotted. `admin` to `gitops` is refused; move to a new Stream instead. |
+| `access` | `gitops`, `admin` | `gitops`: members (the people in the Stream's identity groups) read, Git writes through `delivery`. `admin`: members are cluster administrators inside, and the control plane is snapshotted. `admin` to `gitops` is refused; move to a new Stream instead. |
 | `usesKernel` | `true`, `false` | `true`: the Stream reaches the kernel, and every workload pod must carry a Task label. Needs `installation.core`. `true` to `false` only while `sleeping` or `detached`. |
-| `dataClass` | a class of `installation.dataClasses` | the clearance the gateway checks; above `installation.hostedModelClearance`, no hosted model. |
-| `modelTokensPerDay` | integer, 0 or more | the Stream's daily token cap at the gateway, under the installation's cap. |
+| `dataClass` | a class of `installation.dataClasses` | the Stream's data clearance: `check` uses it for reaches; the model gateway is to check it on model calls (not enforced yet, no product chosen). |
+| `modelTokensPerDay` | integer, 0 or more | the Stream's daily token cap at the model gateway, under the installation's cap (declared; not enforced yet). |
 | `delivery` | `{repo: https URL, path, revision}` | optional: the root of what Argo CD installs into the Stream. Its project admits only this repository and the installation's `catalogSources`. |
 | `offers` | list of `{namespace, service, port, outputDataClass?}` | Services inside this Stream that other Streams may reach. `service` at most 57 characters, unique. |
 | `reaches` | list of `{stream, service, port}` | offers of other Streams this Stream uses. A path exists only when one `reaches` exactly what the other `offers`. |
-| `ring` | a ring number of `installation.rings` | which pinned vCluster, Kubernetes and image versions the Stream runs; a move to a ring with a lower Kubernetes version is refused. |
+| `ring` | a ring (a numbered set of pinned versions, see [`concepts.md`](concepts.md#ring)) of `installation.rings` | which vCluster, Kubernetes and image versions the Stream runs; a move to a ring with a lower Kubernetes version is refused. |
 
 The declaration holds no budget, no price and no Factory: limits are the quotas and the token caps, and the Factory is set once in `installation.yaml`.
 
@@ -82,7 +82,7 @@ A reach is allowed only when data does not flow down: the reaching Stream's `dat
 
 ## Check a change before you open the pull request
 
-The controller's `check` reads two directories, each laid out like the declaration repository (`installation.yaml`, `streams/`, `tombstones.yaml`): the state before your change (`--base`) and after it (`--head`). An empty base directory stands for a new repository.
+The controller's `check` reads two directory trees, each laid out like the declaration repository (`installation.yaml`, `streams/`, `tombstones.yaml`): the tree before your change (`--base`, named after the pull request's base branch) and the tree after it (`--head`). An empty directory as the before tree stands for a new repository. There is no prebuilt binary; build it with the Rust toolchain pinned in [`rust-toolchain.toml`](../../rust-toolchain.toml) (1.99.1, which `rustup` installs on first use):
 
 ```sh
 cargo build --manifest-path controller/Cargo.toml --bin workspace-controller --locked
@@ -100,7 +100,7 @@ Exit code 0 means pass, 1 declaration findings, 2 a usage or file error. `--form
 [admin-stream-ring-without-snapshot-image W39] Head streams/ledger.yaml:17:9 `access: admin` Stream `ledger` runs on ring `0`, which declares no `images.snapshot` for its snapshot jobs (`W39`)
 ```
 
-At the pull request the controller runs the same check and publishes it as the commit status `<git.statusContext>/check`. With the kernel, its Gate also decides: a change of a Stream file is at least Risk Class 2, a change of `installation.yaml` or `tombstones.yaml` Class 3.
+At the pull request the controller runs the same check and publishes it as the commit status `<git.statusContext>/check`. With the kernel, the kernel's Gate also decides: a change of a Stream file is at least Risk Class 2, a change of `installation.yaml` or `tombstones.yaml` Class 3 (the highest). Who may approve and merge is set in the Git service's branch protection.
 
 ## Reference
 
