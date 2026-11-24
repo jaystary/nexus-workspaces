@@ -1,11 +1,12 @@
 //! In-cluster controller runtime (`workspace-controller serve`).
 //!
-//! Feature: WS4a, WS5, WS7
+//! Feature: WS4a, WS5, WS7, WS8a
 //!
 //! Coordinates structured JSON stderr logging, direct OpenTelemetry spans (with Mode C graceful
-//! degradation), `/healthz` and `/readyz` HTTP probes, namespace-scoped `Lease` leader election,
-//! leader-gated background reconcilers (delivery access, virtual `workspace-members` RBAC, and
-//! lifecycle pod cleanup / detached prune status), and bounded `SIGTERM`/`SIGINT` graceful drain.
+//! degradation), `/healthz` and `/readyz` HTTP probes, optional HMAC-authenticated Git webhook /
+//! PR Gate HTTP server, namespace-scoped `Lease` leader election, leader-gated background
+//! reconcilers (delivery access, virtual `workspace-members` RBAC, and lifecycle pod cleanup /
+//! detached prune status), and bounded `SIGTERM`/`SIGINT` graceful drain.
 
 use core::future::Future;
 use std::env;
@@ -21,6 +22,9 @@ use workspace_model::error::{ErrorClass, ModelError};
 
 use crate::delivery::{DeliveryConfig, DeliveryError, spawn_kube_delivery_reconciler};
 use crate::error::ControllerError;
+use crate::gate::{
+    GitGateRuntimeConfig, PipelineError, start_git_gate_webhook_server, stop_webhook_server,
+};
 use crate::leader::{KubeLeaseStore, LeaseElector, LeaseStepOutcome, LeaseStore};
 use crate::lifecycle::{LifecycleConfig, LifecycleError, spawn_kube_lifecycle_reconciler};
 use crate::logging::{active_span_id, active_trace_id};
@@ -176,6 +180,26 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
                 }
             })?;
 
+    let git_gate_config =
+        GitGateRuntimeConfig::from_controller_config_and_env(&config, |key| env::var(key).ok())
+            .map_err(|err| {
+                tracing::error!(
+                    event = "git_gate_config_invalid",
+                    error_code = err.code(),
+                    error_class = err.class().as_str(),
+                    detail = %err,
+                );
+                match err {
+                    PipelineError::InvalidConfig { field, reason } => {
+                        ControllerError::Model(ModelError::ConfigInvalid { field, reason })
+                    }
+                    _ => ControllerError::Model(ModelError::ConfigInvalid {
+                        field: "gitGate",
+                        reason: "invalid Git webhook / PR Gate configuration",
+                    }),
+                }
+            })?;
+
     let client = tokio::select! {
         biased;
         () = &mut shutdown_fut => {
@@ -288,8 +312,44 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
             None
         };
 
+    let webhook_handle = match git_gate_config {
+        Some(cfg) => {
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let server = start_git_gate_webhook_server(cfg, stop_rx)
+                .await
+                .map_err(|err| {
+                    tracing::error!(
+                        event = "webhook_server_init_failed",
+                        error_code = err.code(),
+                        error_class = err.class().as_str(),
+                        detail = %err,
+                    );
+                    ControllerError::RuntimeInitFailed
+                })?;
+            Some((stop_tx, server))
+        }
+        None => None,
+    };
+
+    let webhook_stop_on_signal = webhook_handle.as_ref().map(|(tx, _)| tx.clone());
+    let combined_shutdown = async move {
+        shutdown_fut.await;
+        if let Some(tx) = webhook_stop_on_signal {
+            let _ = tx.send(true);
+        }
+    };
+
     let store = KubeLeaseStore::new(client, config.namespace.as_str());
-    run_serve_with_store_and_leader_task(config, store, shutdown_fut, None, leader_spawner).await
+    let serve_result = run_serve_with_store_and_leader_task(
+        config,
+        store,
+        combined_shutdown,
+        None,
+        leader_spawner,
+    )
+    .await;
+    stop_webhook_server(webhook_handle, Duration::from_secs(2)).await;
+    serve_result
 }
 
 fn classify_kube_init_error(err: &kube::Error) -> &'static str {

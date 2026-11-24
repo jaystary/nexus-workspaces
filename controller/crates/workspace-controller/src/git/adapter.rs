@@ -1,0 +1,833 @@
+//! Feature: WS8a
+//!
+//! Provider-agnostic Zentrale Git service contract boundary (`SPEC.md` §§4.1, 7.2, `K6`, `U24`,
+//! `W18`) aligned with `schemas/contracts/git.schema.json`.
+//!
+//! Abstracts pull-request declaration reads and commit-status writes behind [`GitAdapter`] so
+//! replacing Forgejo with another Git service changes only the adapter and installation
+//! configuration while leaving declarations and the Gate pipeline unchanged. Outbound Git
+//! authentication uses short-lived tokens from [`TokenProvider`] with zero static PATs (`U24`).
+
+use core::fmt;
+use core::future::Future;
+use std::fs::File;
+use std::io::Read;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+use workspace_model::error::{ErrorClass, Redacted};
+
+use crate::check::MAX_DECLARATION_FILE_BYTES;
+
+/// Maximum permitted length of a commit status description (`schemas/contracts/git.schema.json`).
+pub const MAX_STATUS_DESCRIPTION_BYTES: usize = 1024;
+
+/// Maximum size of a projected OIDC bearer token file read by [`FileTokenProvider`] (64 KiB).
+pub const MAX_TOKEN_FILE_BYTES: u64 = 64 * 1024;
+
+/// Maximum length of a `git.statusContext` prefix (`schemas/contracts/git.schema.json`).
+pub const MAX_STATUS_CONTEXT_LEN: usize = 63;
+
+/// Typed error returned by Git contract operations (`REPORT.md` §3.10).
+///
+/// Never embeds raw OIDC tokens, Authorization headers, or HMAC secrets in `Display` or `Debug`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GitError {
+    InvalidConfig {
+        field: &'static str,
+        reason: &'static str,
+    },
+    InvalidUrl {
+        field: &'static str,
+        reason: &'static str,
+    },
+    InvalidCommitSha {
+        field: &'static str,
+    },
+    InvalidStatusContext {
+        reason: &'static str,
+    },
+    TokenUnavailable {
+        reason: &'static str,
+    },
+    HttpTransport {
+        operation: &'static str,
+        detail: &'static str,
+    },
+    HttpStatus {
+        operation: &'static str,
+        status_code: u16,
+    },
+    ResponseTooLarge {
+        operation: &'static str,
+        limit_bytes: usize,
+    },
+    MalformedResponse {
+        operation: &'static str,
+        reason: &'static str,
+    },
+    WebhookBindFailed,
+}
+
+impl GitError {
+    /// Stable machine-readable error code for structured logs and telemetry.
+    #[must_use]
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidConfig { .. } => "git-invalid-config",
+            Self::InvalidUrl { .. } => "git-invalid-url",
+            Self::InvalidCommitSha { .. } => "git-invalid-commit-sha",
+            Self::InvalidStatusContext { .. } => "git-invalid-status-context",
+            Self::TokenUnavailable { .. } => "git-token-unavailable",
+            Self::HttpTransport { .. } => "git-http-transport",
+            Self::HttpStatus { .. } => "git-http-status",
+            Self::ResponseTooLarge { .. } => "git-response-too-large",
+            Self::MalformedResponse { .. } => "git-malformed-response",
+            Self::WebhookBindFailed => "git-webhook-bind-failed",
+        }
+    }
+
+    /// Error class separating invalid inputs/config from retryable external failures.
+    #[must_use]
+    pub const fn class(&self) -> ErrorClass {
+        match self {
+            Self::InvalidConfig { .. }
+            | Self::InvalidUrl { .. }
+            | Self::InvalidCommitSha { .. }
+            | Self::InvalidStatusContext { .. } => ErrorClass::Invalid,
+            Self::HttpStatus {
+                status_code: 400 | 401 | 403 | 404 | 422,
+                ..
+            } => ErrorClass::Invalid,
+            Self::TokenUnavailable { .. }
+            | Self::HttpTransport { .. }
+            | Self::HttpStatus { .. }
+            | Self::ResponseTooLarge { .. }
+            | Self::MalformedResponse { .. }
+            | Self::WebhookBindFailed => ErrorClass::Unavailable,
+        }
+    }
+}
+
+impl fmt::Display for GitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidConfig { field, reason } => {
+                write!(f, "invalid Git configuration field `{field}`: {reason}")
+            }
+            Self::InvalidUrl { field, reason } => {
+                write!(f, "invalid Git URL for `{field}`: {reason}")
+            }
+            Self::InvalidCommitSha { field } => {
+                write!(
+                    f,
+                    "invalid Git commit SHA for `{field}` (expected 40 lowercase hex characters)"
+                )
+            }
+            Self::InvalidStatusContext { reason } => {
+                write!(f, "invalid Git statusContext: {reason}")
+            }
+            Self::TokenUnavailable { reason } => {
+                write!(f, "Git OIDC authentication token unavailable: {reason}")
+            }
+            Self::HttpTransport { operation, detail } => {
+                write!(
+                    f,
+                    "Git HTTP transport failure during `{operation}`: {detail}"
+                )
+            }
+            Self::HttpStatus {
+                operation,
+                status_code,
+            } => {
+                write!(f, "Git API `{operation}` returned HTTP {status_code}")
+            }
+            Self::ResponseTooLarge {
+                operation,
+                limit_bytes,
+            } => {
+                write!(
+                    f,
+                    "Git API `{operation}` response exceeded {limit_bytes} byte limit"
+                )
+            }
+            Self::MalformedResponse { operation, reason } => {
+                write!(f, "malformed Git API `{operation}` response: {reason}")
+            }
+            Self::WebhookBindFailed => f.write_str("failed to bind Git webhook HTTP listener"),
+        }
+    }
+}
+
+impl core::error::Error for GitError {}
+
+/// Validated 40-character lowercase hexadecimal Git commit SHA (`git.schema.json` `$defs/gitSha`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct GitSha(String);
+
+impl GitSha {
+    /// Parses a canonical 40-character lowercase hex commit SHA.
+    pub fn parse(raw: &str, field: &'static str) -> Result<Self, GitError> {
+        let bytes = raw.as_bytes();
+        if bytes.len() != 40
+            || !bytes
+                .iter()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+        {
+            return Err(GitError::InvalidCommitSha { field });
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    /// Borrows the validated 40-hex commit SHA string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Returns `true` when this SHA is the all-zeros Git null object id (initial bootstrap base).
+    #[must_use]
+    pub fn is_null_sha(&self) -> bool {
+        self.0.bytes().all(|b| b == b'0')
+    }
+}
+
+impl fmt::Display for GitSha {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Validated commit-status prefix (`installation.git.statusContext`, `git.schema.json`).
+///
+/// Matches `^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$` (1..=63 characters). Produces
+/// `<statusContext>/check` and `<statusContext>/gate` with zero hardcoded installation prefix (`W7`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct StatusContext(String);
+
+impl StatusContext {
+    /// Validates and constructs a [`StatusContext`] matching `git.schema.json`.
+    pub fn parse(raw: &str) -> Result<Self, GitError> {
+        let bytes = raw.as_bytes();
+        if bytes.is_empty() || bytes.len() > MAX_STATUS_CONTEXT_LEN {
+            return Err(GitError::InvalidStatusContext {
+                reason: "must be 1..=63 characters",
+            });
+        }
+        let is_alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+        let first_ok = bytes.first().copied().is_some_and(is_alnum);
+        let last_ok = bytes.last().copied().is_some_and(is_alnum);
+        let all_ok = bytes
+            .iter()
+            .copied()
+            .all(|b| is_alnum(b) || matches!(b, b'.' | b'_' | b'-'));
+        if !(first_ok && last_ok && all_ok) {
+            return Err(GitError::InvalidStatusContext {
+                reason: "must match ^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$",
+            });
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    /// Borrows the raw `statusContext` prefix.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Returns `<statusContext>/check` (`SPEC.md` §7.2).
+    #[must_use]
+    pub fn check_context(&self) -> String {
+        format!("{}/check", self.0)
+    }
+
+    /// Returns `<statusContext>/gate` (`SPEC.md` §7.2).
+    #[must_use]
+    pub fn gate_context(&self) -> String {
+        format!("{}/gate", self.0)
+    }
+}
+
+impl fmt::Display for StatusContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Commit-status state matching `schemas/contracts/git.schema.json` `$defs/commitStatusWrite`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CommitStatusState {
+    Pending,
+    Success,
+    Failure,
+    Error,
+}
+
+impl CommitStatusState {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Success => "success",
+            Self::Failure => "failure",
+            Self::Error => "error",
+        }
+    }
+}
+
+impl fmt::Display for CommitStatusState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Outbound commit-status write payload (`schemas/contracts/git.schema.json` `$defs/commitStatusWrite`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitStatusWrite {
+    pub context: String,
+    pub state: CommitStatusState,
+    pub description: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_url: Option<String>,
+}
+
+impl CommitStatusWrite {
+    /// Builds a sanitized [`CommitStatusWrite`] escaping control characters and bounding
+    /// `description` to at most [`MAX_STATUS_DESCRIPTION_BYTES`] UTF-8 bytes.
+    #[must_use]
+    pub fn new(
+        context: impl Into<String>,
+        state: CommitStatusState,
+        description: &str,
+        target_url: Option<String>,
+    ) -> Self {
+        Self {
+            context: context.into(),
+            state,
+            description: sanitize_status_description(description),
+            target_url,
+        }
+    }
+}
+
+/// Sanitizes a commit-status description into a single non-empty line within
+/// [`MAX_STATUS_DESCRIPTION_BYTES`] bytes without splitting multi-byte UTF-8 characters.
+#[must_use]
+pub fn sanitize_status_description(input: &str) -> String {
+    let mut cleaned = String::with_capacity(input.len().min(MAX_STATUS_DESCRIPTION_BYTES));
+    for ch in input.chars() {
+        let replacement = if ch.is_control() { ' ' } else { ch };
+        let next_len = cleaned.len().saturating_add(replacement.len_utf8());
+        if next_len > MAX_STATUS_DESCRIPTION_BYTES {
+            break;
+        }
+        cleaned.push(replacement);
+    }
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "status recorded".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Kind of entry observed inside a Git declaration tree (`SPEC.md` §4.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeEntryKind {
+    File,
+    Directory,
+    Symlink,
+}
+
+/// Bounded file content fetched from Git for a declaration entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TreeEntryContent {
+    Utf8(String),
+    TooLarge,
+    InvalidUtf8,
+    None,
+}
+
+/// Single entry inside the root or `streams/` directory of a Git commit tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeFileEntry {
+    pub name: String,
+    pub kind: TreeEntryKind,
+    pub content: TreeEntryContent,
+}
+
+impl TreeFileEntry {
+    /// Constructs a regular UTF-8 file entry, enforcing [`MAX_DECLARATION_FILE_BYTES`].
+    #[must_use]
+    pub fn regular_utf8(name: impl Into<String>, content: impl Into<String>) -> Self {
+        let text = content.into();
+        let entry_content = if text.len() as u64 > MAX_DECLARATION_FILE_BYTES {
+            TreeEntryContent::TooLarge
+        } else {
+            TreeEntryContent::Utf8(text)
+        };
+        Self {
+            name: name.into(),
+            kind: TreeEntryKind::File,
+            content: entry_content,
+        }
+    }
+
+    /// Constructs a symlink entry (always refused by `D20` declaration validation).
+    #[must_use]
+    pub fn symlink(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            kind: TreeEntryKind::Symlink,
+            content: TreeEntryContent::None,
+        }
+    }
+
+    /// Constructs a directory entry.
+    #[must_use]
+    pub fn directory(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            kind: TreeEntryKind::Directory,
+            content: TreeEntryContent::None,
+        }
+    }
+}
+
+/// Authoritative declaration tree read directly from Git for one commit (`base` or `head`).
+///
+/// Mirrors the directory semantics of `workspace-controller check` (`WS4b`, `SPEC.md` §4.1):
+/// preserves symlinks, `.yml` files, dotfiles inside `streams/`, subdirectories, oversized files,
+/// and invalid UTF-8 entries so PR Gate evaluation has 1-to-1 parity with offline `check`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeclarationTreeSnapshot {
+    /// Direct children of repository root (e.g. `installation.yaml`, `tombstones.yaml`, `streams`).
+    pub root_entries: Vec<TreeFileEntry>,
+    /// Direct children of `streams/` (e.g. `<name>.yaml`).
+    pub streams_entries: Vec<TreeFileEntry>,
+}
+
+impl DeclarationTreeSnapshot {
+    /// Builds a standard valid-layout snapshot from optional `installation.yaml`,
+    /// `tombstones.yaml`, and `streams/<file_name>` pairs.
+    #[must_use]
+    pub fn from_files(
+        installation_yaml: Option<String>,
+        tombstones_yaml: Option<String>,
+        stream_files: impl IntoIterator<Item = (String, String)>,
+    ) -> Self {
+        let mut root_entries = Vec::new();
+        if let Some(inst) = installation_yaml {
+            root_entries.push(TreeFileEntry::regular_utf8("installation.yaml", inst));
+        }
+        if let Some(tomb) = tombstones_yaml {
+            root_entries.push(TreeFileEntry::regular_utf8("tombstones.yaml", tomb));
+        }
+        let streams_entries: Vec<TreeFileEntry> = stream_files
+            .into_iter()
+            .map(|(name, body)| TreeFileEntry::regular_utf8(name, body))
+            .collect();
+        if !streams_entries.is_empty() {
+            root_entries.push(TreeFileEntry::directory("streams"));
+        }
+        Self {
+            root_entries,
+            streams_entries,
+        }
+    }
+}
+
+/// Authoritative pull-request state fetched directly from Git (`SPEC.md` §7.2).
+///
+/// Never constructed from untrusted webhook body fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullRequestSnapshot {
+    pub pr_number: u64,
+    pub repository: String,
+    pub base_branch: String,
+    pub base_sha: GitSha,
+    pub head_sha: GitSha,
+    pub base_tree: DeclarationTreeSnapshot,
+    pub head_tree: DeclarationTreeSnapshot,
+}
+
+/// Short-lived non-static OIDC/identity-service bearer token source (`SPEC.md` §7.2, `U24`).
+///
+/// Static personal access tokens are forbidden by `schemas/contracts/git.schema.json`
+/// (`staticTokenAllowed: false`). Implementations must obtain short-lived tokens from projected
+/// workload credentials or the Zentrale identity service and wrap them in [`Redacted`].
+pub trait TokenProvider: Send + Sync {
+    /// Returns a fresh short-lived bearer token for authenticating a Git API request.
+    fn fetch_bearer_token(&self)
+    -> impl Future<Output = Result<Redacted<String>, GitError>> + Send;
+}
+
+/// [`TokenProvider`] reading a short-lived projected OIDC token from a mounted file on every call.
+///
+/// Re-reading on each call ensures kubelet/agent token rotation is picked up immediately without
+/// restarting the controller or caching static credentials.
+#[derive(Debug, Clone)]
+pub struct FileTokenProvider {
+    path: PathBuf,
+}
+
+impl FileTokenProvider {
+    /// Creates a [`FileTokenProvider`] targeting `path`.
+    #[must_use]
+    pub const fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    /// Reads and validates the projected token file synchronously with strict size bounds.
+    pub fn read_token_sync(&self) -> Result<Redacted<String>, GitError> {
+        let file = File::open(&self.path).map_err(|_| GitError::TokenUnavailable {
+            reason: "failed to open projected OIDC token file",
+        })?;
+        let meta = file.metadata().map_err(|_| GitError::TokenUnavailable {
+            reason: "failed to inspect projected OIDC token file",
+        })?;
+        if !meta.file_type().is_file() {
+            return Err(GitError::TokenUnavailable {
+                reason: "projected OIDC token path must be a regular file",
+            });
+        }
+        if meta.len() > MAX_TOKEN_FILE_BYTES {
+            return Err(GitError::TokenUnavailable {
+                reason: "projected OIDC token file exceeds 64 KiB size bound",
+            });
+        }
+        let mut raw = String::new();
+        let limit = MAX_TOKEN_FILE_BYTES.saturating_add(1);
+        file.take(limit)
+            .read_to_string(&mut raw)
+            .map_err(|_| GitError::TokenUnavailable {
+                reason: "failed to read UTF-8 projected OIDC token",
+            })?;
+        if raw.len() as u64 > MAX_TOKEN_FILE_BYTES {
+            return Err(GitError::TokenUnavailable {
+                reason: "projected OIDC token file exceeds 64 KiB size bound",
+            });
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control()) {
+            return Err(GitError::TokenUnavailable {
+                reason: "projected OIDC token is empty or contains control characters",
+            });
+        }
+        Ok(Redacted::new(trimmed.to_owned()))
+    }
+}
+
+impl TokenProvider for FileTokenProvider {
+    async fn fetch_bearer_token(&self) -> Result<Redacted<String>, GitError> {
+        self.read_token_sync()
+    }
+}
+
+/// Provider-agnostic Zentrale Git service adapter (`SPEC.md` §7.2, `W18`, `U24`).
+pub trait GitAdapter: Send + Sync {
+    /// Configured `installation.git.statusContext` prefix (`W7`).
+    fn status_context(&self) -> &StatusContext;
+
+    /// Canonical declaration repository URL (`installation.git.declarationRepo`).
+    fn declaration_repo(&self) -> &str;
+
+    /// Reads authoritative base/head commit SHAs and declaration trees directly from Git.
+    fn fetch_pull_request_snapshot(
+        &self,
+        pr_number: u64,
+    ) -> impl Future<Output = Result<PullRequestSnapshot, GitError>> + Send;
+
+    /// Lists open pull request numbers currently targeting `base_branch` (for base-branch update
+    /// recomputation per `SPEC.md` §7.2 `recomputeOnPushAndBaseChange`).
+    fn list_open_pull_requests_for_base(
+        &self,
+        base_branch: &str,
+    ) -> impl Future<Output = Result<Vec<u64>, GitError>> + Send;
+
+    /// Publishes `<statusContext>/check` or `<statusContext>/gate` on commit `sha`.
+    fn publish_commit_status(
+        &self,
+        sha: &GitSha,
+        status: &CommitStatusWrite,
+    ) -> impl Future<Output = Result<(), GitError>> + Send;
+}
+
+/// Parsed HTTP(S) endpoint URL enforcing HTTPS in production and rejecting credentials in authority.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedHttpUrl {
+    pub is_https: bool,
+    pub host: String,
+    pub port: u16,
+    pub base_path: String,
+}
+
+impl ParsedHttpUrl {
+    /// Parses an HTTP(S) URL. Plain `http://` is rejected unless `allow_loopback_http` is `true`
+    /// AND the host is strictly loopback (`127.0.0.1`, `::1`, or `localhost`).
+    pub fn parse(
+        raw: &str,
+        field: &'static str,
+        allow_loopback_http: bool,
+    ) -> Result<Self, GitError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 2048
+            || trimmed.bytes().any(|b| b.is_ascii_control() || b == b' ')
+        {
+            return Err(GitError::InvalidUrl {
+                field,
+                reason: "URL is empty, too long, or contains whitespace/control characters",
+            });
+        }
+        if trimmed.contains('?') || trimmed.contains('#') {
+            return Err(GitError::InvalidUrl {
+                field,
+                reason: "base URL must not contain query or fragment components",
+            });
+        }
+
+        let (is_https, rest) = if let Some(after) = trimmed.strip_prefix("https://") {
+            (true, after)
+        } else if let Some(after) = trimmed.strip_prefix("http://") {
+            (false, after)
+        } else {
+            return Err(GitError::InvalidUrl {
+                field,
+                reason: "must use https:// scheme",
+            });
+        };
+
+        let (authority, path_raw) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, ""),
+        };
+
+        if authority.is_empty() || authority.contains('@') {
+            return Err(GitError::InvalidUrl {
+                field,
+                reason: "must contain a valid host without embedded credentials",
+            });
+        }
+
+        let (host, explicit_port) = parse_authority(authority, field)?;
+        let port = explicit_port.unwrap_or(if is_https { 443 } else { 80 });
+        if port == 0 {
+            return Err(GitError::InvalidUrl {
+                field,
+                reason: "port must be in 1..=65535",
+            });
+        }
+
+        if !is_https && !(allow_loopback_http && is_loopback_host(&host)) {
+            return Err(GitError::InvalidUrl {
+                field,
+                reason: "plain http:// is forbidden (requires https://, or loopback-only in tests)",
+            });
+        }
+
+        for seg in path_raw.split('/') {
+            if seg == ".." || seg == "." {
+                return Err(GitError::InvalidUrl {
+                    field,
+                    reason: "URL path must not contain dot segments",
+                });
+            }
+        }
+
+        let base_path = path_raw.trim_end_matches('/').to_owned();
+        Ok(Self {
+            is_https,
+            host,
+            port,
+            base_path,
+        })
+    }
+
+    /// Formats the HTTP `Host` header value.
+    #[must_use]
+    pub fn host_header(&self) -> String {
+        let default_port = if self.is_https { 443 } else { 80 };
+        let host_fmt = if self.host.contains(':') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        if self.port == default_port {
+            host_fmt
+        } else {
+            format!("{host_fmt}:{}", self.port)
+        }
+    }
+
+    /// Formats the TCP socket address string (`host:port`).
+    #[must_use]
+    pub fn connect_addr(&self) -> String {
+        if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+}
+
+fn parse_authority(
+    authority: &str,
+    field: &'static str,
+) -> Result<(String, Option<u16>), GitError> {
+    if let Some(after_bracket) = authority.strip_prefix('[') {
+        let Some((ipv6, remainder)) = after_bracket.split_once(']') else {
+            return Err(GitError::InvalidUrl {
+                field,
+                reason: "unclosed IPv6 bracket in host authority",
+            });
+        };
+        if ipv6.is_empty() {
+            return Err(GitError::InvalidUrl {
+                field,
+                reason: "empty IPv6 host",
+            });
+        }
+        let port = if remainder.is_empty() {
+            None
+        } else if let Some(port_str) = remainder.strip_prefix(':') {
+            Some(port_str.parse::<u16>().map_err(|_| GitError::InvalidUrl {
+                field,
+                reason: "invalid TCP port in authority",
+            })?)
+        } else {
+            return Err(GitError::InvalidUrl {
+                field,
+                reason: "unexpected characters after IPv6 host bracket",
+            });
+        };
+        return Ok((ipv6.to_owned(), port));
+    }
+
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) => {
+            let parsed_port = p.parse::<u16>().map_err(|_| GitError::InvalidUrl {
+                field,
+                reason: "invalid TCP port in authority",
+            })?;
+            (h, Some(parsed_port))
+        }
+        None => (authority, None),
+    };
+
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+    {
+        return Err(GitError::InvalidUrl {
+            field,
+            reason: "invalid host characters",
+        });
+    }
+
+    Ok((host.to_ascii_lowercase(), port))
+}
+
+/// Returns `true` strictly for local loopback hosts (`127.0.0.1`, `::1`, `localhost`).
+#[must_use]
+pub fn is_loopback_host(host: &str) -> bool {
+    host == "127.0.0.1" || host == "::1" || host.eq_ignore_ascii_case("localhost")
+}
+
+/// Extracts `(owner, repo)` from a canonical declaration repository URL
+/// (e.g. `https://git.example.org/org-a/declarations.git` -> `("org-a", "declarations")`).
+pub fn parse_repo_owner_and_name(declaration_repo: &str) -> Result<(String, String), GitError> {
+    let parsed = ParsedHttpUrl::parse(declaration_repo, "declarationRepo", true)?;
+    let trimmed = parsed.base_path.trim_matches('/');
+    let segments: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+    if segments.len() != 2 {
+        return Err(GitError::InvalidUrl {
+            field: "declarationRepo",
+            reason: "repository URL path must have exact `<owner>/<repo>[.git]` form",
+        });
+    }
+    let owner = segments[0];
+    let repo_raw = segments[1];
+    let repo = repo_raw.strip_suffix(".git").unwrap_or(repo_raw);
+    let is_safe_segment = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 128
+            && s != "."
+            && s != ".."
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    if !is_safe_segment(owner) || !is_safe_segment(repo) {
+        return Err(GitError::InvalidUrl {
+            field: "declarationRepo",
+            reason: "repository owner/name contains forbidden characters",
+        });
+    }
+    Ok((owner.to_owned(), repo.to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_context_and_sha_enforce_contract_patterns() {
+        let ctx = StatusContext::parse("ws-verify.1").unwrap();
+        assert_eq!(ctx.check_context(), "ws-verify.1/check");
+        assert_eq!(ctx.gate_context(), "ws-verify.1/gate");
+
+        assert!(StatusContext::parse("").is_err());
+        assert!(StatusContext::parse("BadUpper").is_err());
+        assert!(StatusContext::parse("bad/slash").is_err());
+        assert!(StatusContext::parse("-leading").is_err());
+
+        let sha = GitSha::parse(&"a".repeat(40), "head").unwrap();
+        assert!(!sha.is_null_sha());
+        assert!(
+            GitSha::parse(&"0".repeat(40), "base")
+                .unwrap()
+                .is_null_sha()
+        );
+        assert!(GitSha::parse(&"A".repeat(40), "head").is_err());
+        assert!(GitSha::parse("short", "head").is_err());
+    }
+
+    #[test]
+    fn parsed_http_url_enforces_https_and_rejects_credentials() {
+        let ok = ParsedHttpUrl::parse("https://git.example.org/api/v1", "apiUrl", false).unwrap();
+        assert!(ok.is_https);
+        assert_eq!(ok.host, "git.example.org");
+        assert_eq!(ok.port, 443);
+        assert_eq!(ok.base_path, "/api/v1");
+
+        assert!(ParsedHttpUrl::parse("http://git.example.org/api/v1", "apiUrl", false).is_err());
+        assert!(ParsedHttpUrl::parse("http://git.example.org/api/v1", "apiUrl", true).is_err());
+        assert!(ParsedHttpUrl::parse("http://127.0.0.1:8080/api/v1", "apiUrl", false).is_err());
+        let local = ParsedHttpUrl::parse("http://127.0.0.1:8080/api/v1", "apiUrl", true).unwrap();
+        assert!(!local.is_https);
+        assert_eq!(local.port, 8080);
+
+        assert!(
+            ParsedHttpUrl::parse("https://user:pass@git.example.org/api/v1", "apiUrl", false)
+                .is_err()
+        );
+        assert!(
+            ParsedHttpUrl::parse("https://git.example.org/api/../v1", "apiUrl", false).is_err()
+        );
+    }
+
+    #[test]
+    fn parses_owner_and_repo_safely() {
+        let (owner, repo) =
+            parse_repo_owner_and_name("https://git.example.org/org-alpha/declarations.git")
+                .unwrap();
+        assert_eq!(owner, "org-alpha");
+        assert_eq!(repo, "declarations");
+        assert!(parse_repo_owner_and_name("https://git.example.org/only-one").is_err());
+        assert!(parse_repo_owner_and_name("https://git.example.org/a/b/c.git").is_err());
+    }
+}
