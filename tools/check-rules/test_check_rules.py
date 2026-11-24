@@ -1198,6 +1198,494 @@ class RepositoryChecksTest(unittest.TestCase):
             self.assertTrue(any(c == "DEPS_STATUS" and "bad-svc-status" in m for c, m in by_msg), by_msg)
             self.assertTrue(any(c == "DEPS_FORBIDDEN_LICENSE" and "bad-img-gpl" in m for c, m in by_msg), by_msg)
 
+    def test_host_service_scope_rejects_charts_containerfiles_and_product_artifacts(self) -> None:
+        digest = "5ef02fbcf22beef56b8c844952ffad58cfe177b6f98e46e6abb5df90b88dc8d3"
+        forgejo_ref = f"codeberg.org/forgejo/forgejo:17.0.1-rootless@sha256:{digest}"
+        host_service_line = (
+            f"host-service | codeberg.org/forgejo/forgejo | 17.0.1-rootless@sha256:{digest}"
+            " | 2026-10-26 | 5855 | forgejo (org) | GPL-3.0-or-later | exception:host-service"
+            " | https://codeberg.org/forgejo/forgejo/releases/tag/v17.0.1\n"
+        )
+        rust_digest = "f6c4a35d21dbb3c89d7a8d056c193e94fc09037f2b58dd858b09c39a47dd02d7"
+        distroless_digest = "cb87acc574abe719b6e5c547384defa2f7b1f24af9605d3f618cf852495d8be2"
+        base_images_lines = (
+            f"image | docker.io/library/rust | 1.99.1-slim-trixie@sha256:{rust_digest}"
+            " | 2026-11-08 | 122310 | rust-lang (org) | Apache-2.0 OR MIT | pass"
+            " | https://github.com/rust-lang/docker-rust\n"
+            f"image | gcr.io/distroless/cc-debian13 | nonroot@sha256:{distroless_digest}"
+            " | 2026-11-12 | 23301 | GoogleContainerTools (org) | Apache-2.0 | pass"
+            " | https://github.com/GoogleContainerTools/distroless\n"
+        )
+
+        def _make_repo_with_host_service(tmp_dir: str) -> Path:
+            root = _create_clean_repo(Path(tmp_dir))
+            deps_path = root / "deps.txt"
+            deps_path.write_text(
+                deps_path.read_text(encoding="utf-8") + base_images_lines + host_service_line,
+                encoding="utf-8",
+            )
+            return root
+
+        # Positive case: references in deploy/throwaway-host/, harness/, docs/*.md, and SPEC.md pass,
+        # along with legitimate non-image `provider: forgejo` config, Rust API client code, and clean Containerfile stages.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _make_repo_with_host_service(tmp)
+            throwaway_vals = root / "deploy" / "throwaway-host" / "values.yaml"
+            throwaway_vals.parent.mkdir(parents=True, exist_ok=True)
+            throwaway_vals.write_text(
+                f'# Feature: WS-INST-3\nimages:\n  forgejo: "{forgejo_ref}"\n',
+                encoding="utf-8",
+            )
+            harness_probe = root / "harness" / "probes" / "forgejo.py"
+            harness_probe.parent.mkdir(parents=True, exist_ok=True)
+            harness_probe.write_text(
+                f'# Feature: WS8a\nIMAGE = "{forgejo_ref}"\n',
+                encoding="utf-8",
+            )
+            doc_file = root / "docs" / "walkthrough.md"
+            doc_file.parent.mkdir(parents=True, exist_ok=True)
+            doc_file.write_text(f"Uses `{forgejo_ref}` on throwaway host.\n", encoding="utf-8")
+
+            chart_vals = root / "charts" / "installation" / "values.yaml"
+            chart_vals.write_text(
+                "# Feature: WS-INST-1\ninstallation:\n  git:\n    provider: forgejo\n",
+                encoding="utf-8",
+            )
+            rs = root / "controller" / "crates" / "sample-crate" / "src" / "lib.rs"
+            rs.write_text(
+                rs.read_text(encoding="utf-8")
+                + '\npub const GIT_DIALECT: &str = "forgejo";\n',
+                encoding="utf-8",
+            )
+            cf = root / "controller" / "Containerfile"
+            cf.write_text(
+                "# Feature: WS-INST-1\n"
+                f"FROM rust:1.99.1-slim-trixie@sha256:{rust_digest} AS build\n"
+                "WORKDIR /src\n"
+                f"FROM gcr.io/distroless/cc-debian13:nonroot@sha256:{distroless_digest}\n"
+                "COPY --from=build /src/app /usr/local/bin/app\n",
+                encoding="utf-8",
+            )
+            findings = check_rules.run_all_checks(root, today=TEST_TODAY)
+            self.assertEqual(findings, [], msg="\n".join(f.format() for f in findings))
+
+            # Local stage named `forgejo` backed by an admitted product image must not false-positive on `COPY --from=forgejo`.
+            cf.write_text(
+                "# Feature: WS-INST-1\n"
+                f"FROM rust:1.99.1-slim-trixie@sha256:{rust_digest} AS forgejo\n"
+                f"FROM gcr.io/distroless/cc-debian13:nonroot@sha256:{distroless_digest}\n"
+                "COPY --from=forgejo /src/app /usr/local/bin/app\n",
+                encoding="utf-8",
+            )
+            findings_stage = check_rules.run_all_checks(root, today=TEST_TODAY)
+            self.assertEqual(findings_stage, [], msg="\n".join(f.format() for f in findings_stage))
+
+        # Planted negative cases across charts/, controller/Containerfile, Dockerfiles, and other product/non-throwaway files.
+        planted_cases: list[tuple[str, str, str]] = [
+            # Planted case 1: full host-service image in charts/installation/templates/foo.yaml
+            (
+                "chart_template_full_ref",
+                "charts/installation/templates/foo.yaml",
+                "{{- /* Feature: WS-INST-1 */ -}}\n"
+                "apiVersion: v1\nkind: Pod\nspec:\n  containers:\n"
+                f"    - name: git\n      image: {forgejo_ref}\n",
+            ),
+            # Planted case 2: COPY --from=<forgejo image> in controller/Containerfile
+            (
+                "containerfile_copy_from",
+                "controller/Containerfile",
+                "# Feature: WS-INST-1\n"
+                f"FROM rust:1.99.1-slim-trixie@sha256:{rust_digest} AS build\n"
+                f"FROM gcr.io/distroless/cc-debian13:nonroot@sha256:{distroless_digest}\n"
+                f"COPY --from={forgejo_ref} /usr/local/bin/gitea /usr/local/bin/gitea\n",
+            ),
+            # Planted case 3: FROM <forgejo image> in controller/Containerfile
+            (
+                "containerfile_from",
+                "controller/Containerfile",
+                "# Feature: WS-INST-1\n"
+                f"FROM {forgejo_ref} AS svc\n"
+                f"FROM gcr.io/distroless/cc-debian13:nonroot@sha256:{distroless_digest}\n"
+                "COPY --from=svc /usr/local/bin/gitea /usr/local/bin/gitea\n",
+            ),
+            # Planted case 4: digest-only reference @sha256:<forgejo digest> in charts/
+            (
+                "chart_digest_only",
+                "charts/installation/templates/foo.yaml",
+                "{{- /* Feature: WS-INST-1 */ -}}\n"
+                "apiVersion: v1\nkind: Pod\nspec:\n  containers:\n"
+                f"    - name: git\n      image: registry.example.invalid/mirror/git@sha256:{digest}\n",
+            ),
+            # Uppercase digest bypass in charts/
+            (
+                "chart_uppercase_digest",
+                "charts/installation/values.yaml",
+                "# Feature: WS-INST-1\n"
+                "controller:\n  image:\n"
+                f'    digest: "SHA256:{digest.upper()}"\n',
+            ),
+            # Mirrored repository path bypass (different tag, no digest) in charts/
+            (
+                "chart_mirrored_repo_path",
+                "charts/boundary/ci/default-values.yaml",
+                "# Feature: WS1c\n"
+                "images:\n"
+                "  git: registry.example.invalid/mirror/forgejo/forgejo:18.0.0\n",
+            ),
+            # Flat repo + pinned tag bypass in charts/
+            (
+                "chart_short_name_pinned_tag",
+                "charts/installation/templates/foo.yaml",
+                "{{- /* Feature: WS-INST-1 */ -}}\n"
+                'image: "{{ .Values.registry }}/forgejo:17.0.1-rootless"\n',
+            ),
+            # Re-tagged YAML image: field bypass with Helm templating in charts/
+            (
+                "chart_helm_templated_retagged_image",
+                "charts/installation/templates/foo.yaml",
+                "{{- /* Feature: WS-INST-1 */ -}}\n"
+                'image: "{{ .Values.registry }}/forgejo:18.0"\n',
+            ),
+            # Helm printf expression inside image: field in charts/
+            (
+                "chart_helm_printf_image",
+                "charts/installation/templates/foo.yaml",
+                "{{- /* Feature: WS-INST-1 */ -}}\n"
+                'image: {{ printf "%s/forgejo:18.0" .Values.registry }}\n',
+            ),
+            # YAML block-scalar image: field in charts/
+            (
+                "chart_yaml_block_scalar_image",
+                "charts/installation/templates/foo.yaml",
+                "{{- /* Feature: WS-INST-1 */ -}}\n"
+                "spec:\n  containers:\n    - name: git\n"
+                "      image: >-\n"
+                "        forgejo:18.0\n",
+            ),
+            # Split repository: field in charts/ values
+            (
+                "chart_values_split_repository",
+                "charts/installation/values.yaml",
+                "# Feature: WS-INST-1\n"
+                "controller:\n  image:\n"
+                '    repository: "mirror/forgejo"\n'
+                '    tag: "18.0"\n',
+            ),
+            # Flat short name + different digest in charts/
+            (
+                "chart_short_name_different_digest",
+                "charts/installation/templates/foo.yaml",
+                "{{- /* Feature: WS-INST-1 */ -}}\n"
+                f"image: registry.example.invalid/forgejo@sha256:{'b' * 64}\n",
+            ),
+            # Containerfile line-continuation split bypass
+            (
+                "containerfile_line_continuation_split",
+                "controller/Containerfile",
+                "# Feature: WS-INST-1\n"
+                f"FROM rust:1.99.1-slim-trixie@sha256:{rust_digest} AS build\n"
+                f"FROM gcr.io/distroless/cc-debian13:nonroot@sha256:{distroless_digest}\n"
+                "COPY --from=codeberg.org/for\\\n"
+                "gejo/forgejo:17.0.1-rootless /usr/local/bin/gitea /usr/local/bin/gitea\n",
+            ),
+            # Containerfile backtick escape directive split bypass
+            (
+                "containerfile_backtick_escape_split",
+                "controller/Containerfile",
+                "# escape=`\n"
+                f"FROM rust:1.99.1-slim-trixie@sha256:{rust_digest} AS build\n"
+                "COPY --from=codeberg.org/for`\n"
+                "gejo/forgejo:17.0.1-rootless /bin/x /bin/x\n",
+            ),
+            # Containerfile ARG indirection bypass
+            (
+                "containerfile_arg_indirection",
+                "controller/Containerfile",
+                "# Feature: WS-INST-1\n"
+                "ARG REG=codeberg.org/forgejo\n"
+                "ARG IMG=forgejo\n"
+                "FROM ${REG}/${IMG}:18.0 AS svc\n",
+            ),
+            # Containerfile RUN --mount=...,from= bypass
+            (
+                "containerfile_run_mount_from",
+                "controller/Containerfile",
+                "# Feature: WS-INST-1\n"
+                f"FROM rust:1.99.1-slim-trixie@sha256:{rust_digest} AS build\n"
+                "RUN --mount=type=bind,from=forgejo:latest,source=/bin,target=/mnt ls /mnt\n",
+            ),
+            # Containerfile/Dockerfile forbidden even inside deploy/throwaway-host/ and harness/
+            (
+                "throwaway_dockerfile_forbidden",
+                "deploy/throwaway-host/Dockerfile",
+                f"FROM {forgejo_ref}\n",
+            ),
+            (
+                "harness_containerfile_forbidden",
+                "harness/Containerfile.custom",
+                f"COPY --from={forgejo_ref} /bin/x /bin/x\n",
+            ),
+            # Non-throwaway deploy directory is forbidden
+            (
+                "non_throwaway_deploy_dir",
+                "deploy/production/values.yaml",
+                f'images:\n  git: "{forgejo_ref}"\n',
+            ),
+            # Controller Rust source referencing host-service image
+            (
+                "controller_rust_source",
+                "controller/crates/sample-crate/src/extra.rs",
+                f'//! Feature: WS0b\npub const IMG: &str = "{forgejo_ref}";\n',
+            ),
+            # Workflow referencing host-service image
+            (
+                "workflow_docker_action",
+                ".github/workflows/extra.yml",
+                "# Feature: WS0b\nname: extra\non: [push]\njobs:\n  t:\n"
+                "    runs-on: nexus-workspaces-runner\n    steps:\n"
+                f"      - uses: docker://{forgejo_ref}\n",
+            ),
+            # Fixture referencing host-service image
+            (
+                "fixture_reference",
+                "fixtures/extra.yaml",
+                f'gitImage: "{forgejo_ref}"\n',
+            ),
+            # Schema referencing host-service digest
+            (
+                "schema_reference",
+                "schemas/extra.schema.json",
+                '{"$schema": "https://json-schema.org/draft/2020-12/schema",'
+                f' "description": "sha256:{digest}", "type": "object"}}\n',
+            ),
+            # Review Finding 1: non-image/repository YAML keys, Helm helpers, and local variables
+            (
+                "chart_values_images_map_other_key",
+                "charts/installation/values.yaml",
+                "# Feature: WS-INST-1\n"
+                "images:\n"
+                "  rewriteHosts: registry.example.invalid/forgejo:18.0.0\n",
+            ),
+            (
+                "chart_values_images_map_bare_short",
+                "charts/installation/values.yaml",
+                "# Feature: WS-INST-1\n"
+                "images:\n"
+                "  git: forgejo\n",
+            ),
+            (
+                "chart_helpers_tpl_define",
+                "charts/installation/templates/_helpers.tpl",
+                "{{- /* Feature: WS-INST-1 */ -}}\n"
+                '{{- define "installation.gitImage" -}}registry.example.invalid/forgejo:18.0.0{{- end -}}\n',
+            ),
+            (
+                "chart_helm_local_var",
+                "charts/installation/templates/foo.yaml",
+                "{{- /* Feature: WS-INST-1 */ -}}\n"
+                '{{- $gitImg := "registry.example.invalid/forgejo:18.0.0" -}}\n'
+                "image: {{ $gitImg | quote }}\n",
+            ),
+            # Review Finding 2: multiline Helm, flow maps, anchors/aliases, tags, next-line plain scalar, >2-, Unicode escapes, indented continuation
+            (
+                "chart_multiline_helm_expr",
+                "charts/installation/templates/foo.yaml",
+                "{{- /* Feature: WS-INST-1 */ -}}\n"
+                "image: {{\n"
+                '  printf "%s/forgejo:18.0" .Values.registry\n'
+                "}}\n",
+            ),
+            (
+                "chart_flow_map_unquoted_helm",
+                "charts/installation/templates/foo.yaml",
+                "{{- /* Feature: WS-INST-1 */ -}}\n"
+                'containers: [{ name: git, image: {{ printf "%s/forgejo:18.0" .Values.registry }} }]\n',
+            ),
+            (
+                "chart_multiline_flow_map",
+                "charts/installation/templates/foo.yaml",
+                "{{- /* Feature: WS-INST-1 */ -}}\n"
+                "containers: [{\n"
+                "  name: git, image: registry.example.invalid/forgejo:18.0\n"
+                "}]\n",
+            ),
+            (
+                "chart_next_line_plain_scalar",
+                "charts/installation/templates/foo.yaml",
+                "{{- /* Feature: WS-INST-1 */ -}}\n"
+                "spec:\n  containers:\n    - name: git\n"
+                "      image:\n"
+                "        forgejo\n",
+            ),
+            (
+                "chart_yaml_anchor_alias_and_tag",
+                "charts/installation/values.yaml",
+                "# Feature: WS-INST-1\n"
+                "x-git: &git !!str forgejo\n"
+                "image: *git\n",
+            ),
+            (
+                "chart_yaml_indent_before_chomp_block",
+                "charts/installation/templates/foo.yaml",
+                "{{- /* Feature: WS-INST-1 */ -}}\n"
+                "spec:\n  containers:\n    - name: git\n"
+                "      image: >2-\n"
+                "        forgejo:18.0\n",
+            ),
+            (
+                "chart_yaml_unicode_escape",
+                "charts/installation/templates/foo.yaml",
+                "{{- /* Feature: WS-INST-1 */ -}}\n"
+                'image: "codeberg.org/forgejo/\\u0066orgejo:17.0.1-rootless"\n',
+            ),
+            (
+                "chart_yaml_unicode_escape_colon",
+                "charts/installation/templates/foo.yaml",
+                "{{- /* Feature: WS-INST-1 */ -}}\n"
+                'image: "forgejo\\u003a18.0"\n',
+            ),
+            (
+                "chart_yaml_indented_backslash_continuation",
+                "charts/installation/templates/foo.yaml",
+                "{{- /* Feature: WS-INST-1 */ -}}\n"
+                'image: "codeberg.org/for\\\n'
+                '  gejo/forgejo:17.0.1-rootless"\n',
+            ),
+            # Review Finding 3: hyphen/underscore Containerfile names, # syntax=, ONBUILD, ARG-expanded --mount=
+            (
+                "throwaway_dockerfile_hyphen_forbidden",
+                "deploy/throwaway-host/Dockerfile-prod",
+                f"FROM {forgejo_ref}\n",
+            ),
+            (
+                "harness_containerfile_underscore_forbidden",
+                "harness/Containerfile_custom",
+                "FROM forgejo:latest\n",
+            ),
+            (
+                "controller_dockerfile_syntax_directive",
+                "controller/Dockerfile-prod",
+                "# syntax=registry.example.invalid/forgejo:18.0\n"
+                f"FROM rust:1.99.1-slim-trixie@sha256:{rust_digest}\n",
+            ),
+            (
+                "controller_containerfile_onbuild_copy",
+                "controller/Containerfile",
+                "# Feature: WS-INST-1\n"
+                f"FROM rust:1.99.1-slim-trixie@sha256:{rust_digest} AS build\n"
+                "ONBUILD COPY --from=forgejo:latest /usr/local/bin/gitea /usr/local/bin/gitea\n",
+            ),
+            (
+                "controller_containerfile_arg_expanded_mount",
+                "controller/Containerfile",
+                "# Feature: WS-INST-1\n"
+                f"FROM rust:1.99.1-slim-trixie@sha256:{rust_digest} AS build\n"
+                "ARG MNT=type=bind,from=forgejo:latest,target=/mnt\n"
+                "RUN --mount=${MNT} ls /mnt\n",
+            ),
+        ]
+
+        for label, rel_target, content in planted_cases:
+            with self.subTest(case=label, path=rel_target), tempfile.TemporaryDirectory() as tmp:
+                root = _make_repo_with_host_service(tmp)
+                target_path = root / rel_target
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                target_path.write_text(content, encoding="utf-8")
+                findings = check_rules.run_all_checks(root, today=TEST_TODAY)
+                scope_hits = [f for f in findings if f.code == "HOST_SERVICE_SCOPE"]
+                self.assertTrue(
+                    any(f.path.startswith(f"{rel_target}:") for f in scope_hits),
+                    msg=f"expected HOST_SERVICE_SCOPE on {rel_target} for case {label}, got: {findings}",
+                )
+
+        # Review Finding 5: non-UTF-8 byte in a Containerfile comment and in-repo symlink into charts/ must not bypass.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _make_repo_with_host_service(tmp)
+            cf = root / "controller" / "Containerfile"
+            cf.write_bytes(b"# \xff non-utf8 comment\nFROM forgejo:latest\n")
+            findings_bytes = check_rules.run_all_checks(root, today=TEST_TODAY)
+            self.assertIn("HOST_SERVICE_SCOPE", {f.code for f in findings_bytes})
+            cf.unlink()
+
+            throwaway_vals = root / "deploy" / "throwaway-host" / "values.yaml"
+            throwaway_vals.parent.mkdir(parents=True, exist_ok=True)
+            throwaway_vals.write_text(
+                f'# Feature: WS-INST-3\nimages:\n  forgejo: "{forgejo_ref}"\n',
+                encoding="utf-8",
+            )
+            sym = root / "charts" / "installation" / "templates" / "linked.yaml"
+            sym.parent.mkdir(parents=True, exist_ok=True)
+            sym.symlink_to(throwaway_vals)
+            findings_sym = check_rules.run_all_checks(root, today=TEST_TODAY)
+            self.assertTrue(
+                any(
+                    f.code == "HOST_SERVICE_SCOPE"
+                    and f.path.startswith("charts/installation/templates/linked.yaml:")
+                    for f in findings_sym
+                ),
+                msg=f"expected HOST_SERVICE_SCOPE on symlinked chart template, got: {findings_sym}",
+            )
+
+        # Review Finding 4: asymmetric docker.io/library/<short> normalization when a product image shares the short name.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _create_clean_repo(Path(tmp))
+            prod_digest = "d" * 64
+            svc_digest = "e" * 64
+            deps_path = root / "deps.txt"
+            deps_path.write_text(
+                deps_path.read_text(encoding="utf-8")
+                + f"image | ghcr.io/acme/gitea | 1.0.0@sha256:{prod_digest} | 2026-10-26 | 2500 | acme (org) | MIT | pass | https://github.com/acme/gitea\n"
+                + f"host-service | docker.io/library/gitea | 2.0.0@sha256:{svc_digest} | 2026-10-26 | 2500 | gitea (org) | GPL-3.0-or-later | exception:host-service | https://github.com/go-gitea/gitea\n",
+                encoding="utf-8",
+            )
+            cf = root / "controller" / "Containerfile"
+            # Product image ghcr.io/acme/gitea passes cleanly.
+            cf.write_text(f"FROM ghcr.io/acme/gitea:1.0.0@sha256:{prod_digest}\n", encoding="utf-8")
+            self.assertEqual(check_rules.run_all_checks(root, today=TEST_TODAY), [])
+            # Unqualified `gitea:latest` resolves to docker.io/library/gitea (the host-service) and must fail.
+            cf.write_text("FROM gitea:latest\n", encoding="utf-8")
+            findings_hub = check_rules.run_all_checks(root, today=TEST_TODAY)
+            self.assertIn("HOST_SERVICE_SCOPE", {f.code for f in findings_hub})
+
+        # Non-image network URLs and service ports mentioning `forgejo:443` / `http://forgejo:3000` must not false-positive.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _make_repo_with_host_service(tmp)
+            chart_vals = root / "charts" / "installation" / "values.yaml"
+            chart_vals.write_text(
+                "# Feature: WS-INST-1\n"
+                "installation:\n"
+                "  git:\n"
+                "    provider: forgejo\n"
+                "    apiUrl: https://forgejo:3000/api/v1\n"
+                "    peer: git-sys/forgejo:443\n"
+                "    mirrorUrl: https://git.example.invalid/org/forgejo\n",
+                encoding="utf-8",
+            )
+            findings_urls = check_rules.run_all_checks(root, today=TEST_TODAY)
+            self.assertEqual(findings_urls, [], msg="\n".join(f.format() for f in findings_urls))
+
+        # Scope guard enforces ALL host-service entries uniformly, even with a permissive licence.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _create_clean_repo(Path(tmp))
+            mit_digest = "c" * 64
+            deps_path = root / "deps.txt"
+            deps_path.write_text(
+                deps_path.read_text(encoding="utf-8")
+                + f"host-service | ghcr.io/example/helper-svc | 2.0.0@sha256:{mit_digest}"
+                " | 2026-10-26 | 2500 | example (org) | MIT | exception:host-service"
+                " | https://github.com/example/helper-svc/releases/tag/v2.0.0\n",
+                encoding="utf-8",
+            )
+            tpl = root / "charts" / "installation" / "templates" / "helper.yaml"
+            tpl.parent.mkdir(parents=True, exist_ok=True)
+            tpl.write_text(
+                "{{- /* Feature: WS-INST-1 */ -}}\n"
+                f"image: ghcr.io/example/helper-svc:2.0.0@sha256:{mit_digest}\n",
+                encoding="utf-8",
+            )
+            findings = check_rules.run_all_checks(root, today=TEST_TODAY)
+            self.assertIn("HOST_SERVICE_SCOPE", {f.code for f in findings})
+
     def test_git_pointer_exempt_only_at_root_as_one_line(self) -> None:
         home = "/Us" + "ers/alice/workspace"
         with tempfile.TemporaryDirectory() as tmp:

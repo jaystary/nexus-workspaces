@@ -45,15 +45,53 @@ FORBIDDEN_LICENSE_RE = re.compile(
 )
 # Build-host OS utilities (`host-pkg` + `exception:build-host`) and isolated external host services
 # deployed strictly outside product artifacts (`host-service` + `exception:host-service`, e.g. Forgejo
-# under throwaway-host base composition) are never linked or bundled into product artifacts, so
-# OSI-approved copyleft licences are permitted while still forbidding proprietary, commercial,
-# licence-gated, and source-available licences.
+# under throwaway-host base composition; enforced by `check_host_service_scope`) are never linked or
+# bundled into product artifacts, so OSI-approved copyleft licences are permitted while still
+# forbidding proprietary, commercial, licence-gated, and source-available licences.
 FORBIDDEN_HOST_PKG_LICENSE_RE = re.compile(
     r"(?<![A-Za-z0-9])(?:SSPL|BSL-1\.1|BUSL|ELASTIC|PROPRIETARY|COMMERCIAL|SOURCE-AVAILABLE)(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
 HOST_PKG_REQUIRED_STATUS = "exception:build-host"
 HOST_SERVICE_REQUIRED_STATUS = "exception:host-service"
+HOST_SERVICE_ALLOWED_DIRS: tuple[tuple[str, ...], ...] = (
+    ("deploy", "throwaway-host"),
+    ("harness",),
+)
+HOST_SERVICE_ALLOWED_EXACT_PATHS: frozenset[str] = frozenset(
+    {
+        "deps.txt",
+        "SPEC.md",
+        "tools/check-rules/test_check_rules.py",
+    }
+)
+HOST_SERVICE_YAML_SUFFIXES: frozenset[str] = frozenset({".yaml", ".yml", ".tpl", ".json"})
+CONTAINERFILE_NON_BUILD_SUFFIXES: frozenset[str] = frozenset(
+    {".dockerignore", ".md", ".txt", ".rst", ".py", ".sh", ".yaml", ".yml", ".json", ".toml", ".rs"}
+)
+CONTAINERFILE_NAME_RE = re.compile(
+    r"(?:^|[._-])(?:containerfile|dockerfile)(?:$|[._-])",
+    re.IGNORECASE,
+)
+DOCKER_HUB_HOSTS: frozenset[str] = frozenset({"docker.io", "index.docker.io", "registry-1.docker.io"})
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$", re.IGNORECASE)
+YAML_IMAGE_OR_REPO_FIELD_RE = re.compile(
+    r"^\s*(?:-\s*)?['\"]?(image|repository)['\"]?\s*:\s*(.*?)\s*$",
+    re.IGNORECASE,
+)
+YAML_FLOW_IMAGE_OR_REPO_RE = re.compile(
+    r"""['"]?(image|repository)['"]?\s*:\s*(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^']*)'|(\{\{.*?\}\})|([^\s,}\]]+))""",
+    re.IGNORECASE,
+)
+YAML_LEADING_PREFIX_RE = re.compile(r"^(?:&[^\s,\[\]{}]+|!(?:<[^>]+>|[^\s,\[\]{}]+))\s+")
+YAML_DQ_ESCAPE_RE = re.compile(r"\\(?:u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8})|x([0-9a-fA-F]{2}))")
+HELM_EXPR_RE = re.compile(r"\{\{.*?\}\}", re.DOTALL)
+QUOTED_LITERAL_RE = re.compile(r"""(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^']*)'|`([^`]*)`)""")
+YAML_BLOCK_SCALAR_RE = re.compile(r"^[|>](?:[+-][1-9]?|[1-9][+-]?)?(?:\s+#.*)?$")
+DOCKERFILE_DIRECTIVE_RE = re.compile(r"^#\s*(?:syntax|escape|check)\s*=", re.IGNORECASE)
+DOCKERFILE_ESCAPE_RE = re.compile(r"^#\s*escape\s*=\s*([\\`])\s*$", re.IGNORECASE)
+DOCKERFILE_SYNTAX_RE = re.compile(r"^#\s*syntax\s*=\s*(\S+)", re.IGNORECASE)
+DOCKERFILE_ARG_VAR_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)(?:(:-|:\+|-|\+)(.*))?$", re.DOTALL)
 
 # Legacy platform names prohibited outside fixtures/tests in addition to every fixtures/*/names.txt entry.
 W7_LEGACY_FORBIDDEN_NAMES: tuple[str, ...] = (
@@ -3810,6 +3848,1127 @@ def check_workflows(root: Path, dep_entries: list[DepEntry]) -> list[Finding]:
     return findings
 
 
+@dataclass(frozen=True)
+class HostServiceTarget:
+    entry: DepEntry
+    full_repo: str
+    canonical_repo: str
+    repo_path: str
+    image_short: str
+    tag: str | None
+    digest_hex: str | None
+    text_patterns: tuple[tuple[str, re.Pattern[str]], ...]
+
+
+def _is_containerfile_path(path: Path) -> bool:
+    """Returns True for Containerfile / Dockerfile paths anywhere in the repository."""
+    name = path.name.lower()
+    if any(name.endswith(sfx) for sfx in CONTAINERFILE_NON_BUILD_SUFFIXES):
+        return False
+    return CONTAINERFILE_NAME_RE.search(name) is not None
+
+
+def _is_host_service_allowed_path(root: Path, path: Path) -> bool:
+    """Returns True iff `path` is outside product artifacts and explicitly permitted to reference `host-service` images."""
+    if _is_containerfile_path(path):
+        # Containerfiles and Dockerfiles build images and may never reference `host-service` entries anywhere.
+        return False
+    rel_posix = relpath(root, path)
+    if rel_posix in HOST_SERVICE_ALLOWED_EXACT_PATHS:
+        return True
+    parts = path.relative_to(root).parts
+    for allowed_prefix in HOST_SERVICE_ALLOWED_DIRS:
+        if len(parts) >= len(allowed_prefix) and parts[: len(allowed_prefix)] == allowed_prefix:
+            return True
+    if len(parts) >= 2 and parts[0] == "docs" and path.suffix.lower() == ".md":
+        return True
+    return False
+
+
+def _canonical_docker_repo(full_repo: str, repo_path: str, image_short: str) -> str:
+    """Normalizes Docker Hub implicit/alias repository names to canonical `docker.io/...` form."""
+    if not full_repo:
+        return ""
+    if "/" not in full_repo:
+        return f"docker.io/library/{full_repo}"
+    first, rest = full_repo.split("/", 1)
+    if first in DOCKER_HUB_HOSTS:
+        if "/" not in rest:
+            return f"docker.io/library/{rest}"
+        return f"docker.io/{rest}"
+    if "." not in first and ":" not in first and first != "localhost":
+        if first == "library" and image_short:
+            return f"docker.io/library/{image_short}"
+        return f"docker.io/{full_repo}"
+    return full_repo
+
+
+def _split_pin_tag_and_digest(pin: str) -> tuple[str | None, str | None]:
+    """Extracts lowercased `(tag, non_zero_sha256_hex)` from a deps.txt image pin."""
+    raw = pin.strip()
+    if not raw:
+        return None, None
+    tag_part = raw
+    digest_hex: str | None = None
+    lower = raw.lower()
+    if "@sha256:" in lower:
+        idx = lower.index("@sha256:")
+        tag_part = raw[:idx].strip()
+        cand_hex = raw[idx + len("@sha256:") :].strip().lower()
+        if SHA256_HEX_RE.fullmatch(cand_hex) and cand_hex != "0" * 64:
+            digest_hex = cand_hex
+    elif lower.startswith("sha256:"):
+        tag_part = ""
+        cand_hex = raw[len("sha256:") :].strip().lower()
+        if SHA256_HEX_RE.fullmatch(cand_hex) and cand_hex != "0" * 64:
+            digest_hex = cand_hex
+    tag = tag_part.lower() if tag_part else None
+    return tag, digest_hex
+
+
+def _parse_image_ref_parts(raw_ref: str) -> tuple[str, str, str, str | None, str | None]:
+    """Parses an OCI image reference into `(full_repo, repo_path, image_short, tag, digest_hex)`."""
+    cleaned = raw_ref.strip().strip("'\"").lower()
+    for scheme in ("docker://", "oci://"):
+        if cleaned.startswith(scheme):
+            cleaned = cleaned[len(scheme) :]
+            break
+    digest_hex: str | None = None
+    if "@sha256:" in cleaned:
+        before_at, after_at = cleaned.split("@sha256:", 1)
+        cand_hex = after_at.strip()
+        if SHA256_HEX_RE.fullmatch(cand_hex) and cand_hex != "0" * 64:
+            digest_hex = cand_hex
+        cleaned = before_at
+    elif "@" in cleaned:
+        cleaned = cleaned.split("@", 1)[0]
+
+    parts = [p for p in cleaned.split("/") if p]
+    if not parts:
+        return "", "", "", None, digest_hex
+    tag: str | None = None
+    if ":" in parts[-1]:
+        last_name, raw_tag = parts[-1].split(":", 1)
+        parts[-1] = last_name
+        tag = raw_tag.strip() or None
+    if not parts[-1]:
+        return "", "", "", tag, digest_hex
+    full_repo = "/".join(parts)
+    if len(parts) >= 2 and ("." in parts[0] or ":" in parts[0] or parts[0] == "localhost"):
+        repo_path = "/".join(parts[1:])
+    else:
+        repo_path = full_repo
+    image_short = parts[-1]
+    return full_repo, repo_path, image_short, tag, digest_hex
+
+
+def _split_image_repo_components(raw_name: str) -> tuple[str, str, str]:
+    """Splits an OCI image reference or name into `(full_repo, repo_path, image_short)`."""
+    full_repo, repo_path, image_short, _, _ = _parse_image_ref_parts(raw_name)
+    return full_repo, repo_path, image_short
+
+
+def _build_host_service_targets(
+    dep_entries: list[DepEntry],
+) -> tuple[
+    list[HostServiceTarget],
+    frozenset[str],
+    frozenset[str],
+    frozenset[str],
+    frozenset[tuple[str, str]],
+]:
+    """Builds scope-enforcement targets for every `host-service` entry plus product-image allowsets."""
+    product_image_repos: set[str] = set()
+    product_image_repo_paths: set[str] = set()
+    product_image_shorts: set[str] = set()
+    product_image_short_tags: set[tuple[str, str]] = set()
+    for entry in dep_entries:
+        if entry.kind != "image":
+            continue
+        full_repo, repo_path, image_short = _split_image_repo_components(entry.name)
+        canonical = _canonical_docker_repo(full_repo, repo_path, image_short)
+        tag, _ = _split_pin_tag_and_digest(entry.pin)
+        if full_repo:
+            product_image_repos.add(full_repo)
+        if canonical:
+            product_image_repos.add(canonical)
+        if "/" in repo_path:
+            product_image_repo_paths.add(repo_path)
+        if image_short:
+            product_image_shorts.add(image_short)
+            if tag:
+                product_image_short_tags.add((image_short, tag))
+
+    targets: list[HostServiceTarget] = []
+    for entry in dep_entries:
+        if entry.kind != "host-service":
+            continue
+        full_repo, repo_path, image_short = _split_image_repo_components(entry.name)
+        canonical = _canonical_docker_repo(full_repo, repo_path, image_short)
+        tag, digest_hex = _split_pin_tag_and_digest(entry.pin)
+        patterns: list[tuple[str, re.Pattern[str]]] = []
+        if digest_hex:
+            patterns.append(
+                (
+                    f"digest `sha256:{digest_hex}`",
+                    re.compile(
+                        r"(?<![0-9A-Fa-f])" + re.escape(digest_hex) + r"(?![0-9A-Fa-f])",
+                        re.IGNORECASE,
+                    ),
+                )
+            )
+        if "/" in full_repo:
+            patterns.append(
+                (
+                    f"repository `{full_repo}`",
+                    re.compile(
+                        r"(?<![A-Za-z0-9._-])" + re.escape(full_repo) + r"(?![A-Za-z0-9._/-])",
+                        re.IGNORECASE,
+                    ),
+                )
+            )
+        if "/" in repo_path and repo_path != full_repo and repo_path not in product_image_repo_paths:
+            patterns.append(
+                (
+                    f"repository path `{repo_path}`",
+                    re.compile(
+                        r"(?<![A-Za-z0-9._-])" + re.escape(repo_path) + r"(?![A-Za-z0-9._/-])",
+                        re.IGNORECASE,
+                    ),
+                )
+            )
+        if image_short and tag and (image_short, tag) not in product_image_short_tags:
+            patterns.append(
+                (
+                    f"image `{image_short}:{tag}`",
+                    re.compile(
+                        r"(?<![A-Za-z0-9._-])"
+                        + re.escape(f"{image_short}:{tag}")
+                        + r"(?![A-Za-z0-9._-])",
+                        re.IGNORECASE,
+                    ),
+                )
+            )
+        if image_short and image_short not in product_image_shorts:
+            patterns.append(
+                (
+                    f"digest-pinned image `{image_short}@sha256:...`",
+                    re.compile(
+                        r"(?<![A-Za-z0-9._-])"
+                        + re.escape(image_short)
+                        + r"@sha256:[0-9a-f]{64}(?![0-9a-f])",
+                        re.IGNORECASE,
+                    ),
+                )
+            )
+            # Matches `<image_short>:<non-port-tag>` anywhere (e.g. Helm vars, _helpers.tpl, images.* values),
+            # while avoiding pure-integer network ports (`forgejo:443`, `http://forgejo:3000`).
+            patterns.append(
+                (
+                    f"tagged image `{image_short}:<tag>`",
+                    re.compile(
+                        r"(?<![A-Za-z0-9._-])"
+                        + re.escape(image_short)
+                        + r":(?![0-9]+(?![A-Za-z0-9._-]))[A-Za-z0-9][A-Za-z0-9._-]*",
+                        re.IGNORECASE,
+                    ),
+                )
+            )
+            # Matches registry-qualified mirror paths ending in `/<image_short>` (excluding http/https URLs).
+            patterns.append(
+                (
+                    f"registry path `.../{image_short}`",
+                    re.compile(
+                        r"(?:(?:docker|oci)://|(?<!https://)(?<!http://)(?<![A-Za-z0-9._/-]))"
+                        r"(?:(?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]+|localhost)(?::\d+)?"
+                        r"(?:/[A-Za-z0-9._-]+)*/"
+                        + re.escape(image_short)
+                        + r"(?![A-Za-z0-9._/-])",
+                        re.IGNORECASE,
+                    ),
+                )
+            )
+        targets.append(
+            HostServiceTarget(
+                entry=entry,
+                full_repo=full_repo,
+                canonical_repo=canonical,
+                repo_path=repo_path,
+                image_short=image_short,
+                tag=tag,
+                digest_hex=digest_hex,
+                text_patterns=tuple(patterns),
+            )
+        )
+    return (
+        targets,
+        frozenset(product_image_repos),
+        frozenset(product_image_repo_paths),
+        frozenset(product_image_shorts),
+        frozenset(product_image_short_tags),
+    )
+
+
+def _image_ref_matches_host_service(
+    raw_ref: str,
+    target: HostServiceTarget,
+    product_image_repos: frozenset[str],
+    product_image_repo_paths: frozenset[str],
+    product_image_shorts: frozenset[str],
+    product_image_short_tags: frozenset[tuple[str, str]],
+) -> str | None:
+    """Returns a match reason if an OCI image reference targets `target`, else None."""
+    ref_repo, ref_repo_path, ref_short, ref_tag, ref_digest = _parse_image_ref_parts(raw_ref)
+    ref_canonical = _canonical_docker_repo(ref_repo, ref_repo_path, ref_short)
+    if target.digest_hex and ref_digest == target.digest_hex:
+        return f"digest `sha256:{target.digest_hex}`"
+    if target.full_repo and ref_repo == target.full_repo:
+        return f"repository `{target.full_repo}`"
+    if target.canonical_repo and ref_canonical == target.canonical_repo:
+        return f"repository `{target.full_repo}`"
+    if (
+        "/" in target.repo_path
+        and target.repo_path not in product_image_repo_paths
+        and (ref_repo == target.repo_path or ref_repo.endswith("/" + target.repo_path))
+    ):
+        return f"repository path `{target.repo_path}`"
+    if target.image_short and ref_short == target.image_short:
+        if (
+            target.tag
+            and ref_tag == target.tag
+            and (target.image_short, target.tag) not in product_image_short_tags
+        ):
+            return f"image `{target.image_short}:{target.tag}`"
+        if (
+            ref_repo not in product_image_repos
+            and ref_canonical not in product_image_repos
+            and target.image_short not in product_image_shorts
+        ):
+            return f"image `{target.image_short}`"
+    return None
+
+
+def _parse_containerfile_instructions(
+    text: str,
+) -> tuple[str, list[tuple[int, str]], list[tuple[int, str]]]:
+    """Parses Dockerfile/Containerfile directives and continuation-joined instructions."""
+    lines = text.splitlines()
+    escape_char = "\\"
+    syntax_directives: list[tuple[int, str]] = []
+    idx = 0
+    while idx < len(lines):
+        stripped = lines[idx].strip()
+        if DOCKERFILE_DIRECTIVE_RE.match(stripped):
+            esc_m = DOCKERFILE_ESCAPE_RE.match(stripped)
+            if esc_m:
+                escape_char = esc_m.group(1)
+            syn_m = DOCKERFILE_SYNTAX_RE.match(stripped)
+            if syn_m:
+                syntax_directives.append((idx + 1, syn_m.group(1)))
+            idx += 1
+            continue
+        break
+
+    instructions: list[tuple[int, str]] = []
+    n = len(lines)
+    while idx < n:
+        raw_line = lines[idx]
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            idx += 1
+            continue
+        start_line_no = idx + 1
+        parts: list[str] = []
+        while idx < n:
+            cur = lines[idx]
+            cur_stripped = cur.strip()
+            if parts and (not cur_stripped or cur_stripped.startswith("#")):
+                idx += 1
+                continue
+            rtrimmed = cur.rstrip(" \t")
+            if rtrimmed.endswith(escape_char):
+                parts.append(rtrimmed[: -len(escape_char)])
+                idx += 1
+                continue
+            parts.append(cur)
+            idx += 1
+            break
+        joined = "".join(parts).strip()
+        if joined:
+            instructions.append((start_line_no, joined))
+    return escape_char, syntax_directives, instructions
+
+
+def _expand_dockerfile_args(value: str, env: dict[str, str], escape_char: str = "\\") -> str:
+    """Expands Dockerfile `$VAR`, `${VAR}`, `${VAR:-def}`, `${VAR-def}`, `${VAR:+alt}`, `${VAR+alt}`."""
+    cur = value
+    for _ in range(4):
+        out: list[str] = []
+        i = 0
+        n = len(cur)
+        changed = False
+        while i < n:
+            ch = cur[i]
+            if ch == escape_char and i + 1 < n and cur[i + 1] == "$":
+                out.append("$")
+                i += 2
+                continue
+            if ch == "$" and i + 1 < n:
+                if cur[i + 1] == "{":
+                    depth = 1
+                    j = i + 2
+                    while j < n and depth > 0:
+                        if cur[j] == escape_char and j + 1 < n:
+                            j += 2
+                            continue
+                        if cur[j : j + 2] == "${":
+                            depth += 1
+                            j += 2
+                            continue
+                        if cur[j] == "}":
+                            depth -= 1
+                            if depth == 0:
+                                break
+                        j += 1
+                    if depth == 0:
+                        expr = cur[i + 2 : j]
+                        m = DOCKERFILE_ARG_VAR_RE.match(expr)
+                        if m:
+                            var, op, operand = m.group(1), m.group(2), m.group(3) or ""
+                            is_set = var in env
+                            val = env.get(var, "")
+                            if op is None:
+                                repl = val
+                            elif op == ":-":
+                                repl = val if val != "" else operand
+                            elif op == "-":
+                                repl = val if is_set else operand
+                            elif op == ":+":
+                                repl = operand if val != "" else ""
+                            else:
+                                repl = operand if is_set else ""
+                            out.append(repl)
+                            changed = True
+                            i = j + 1
+                            continue
+                elif cur[i + 1].isalpha() or cur[i + 1] == "_":
+                    j = i + 2
+                    while j < n and (cur[j].isalnum() or cur[j] == "_"):
+                        j += 1
+                    var = cur[i + 1 : j]
+                    out.append(env.get(var, ""))
+                    changed = True
+                    i = j
+                    continue
+            out.append(ch)
+            i += 1
+        nxt = "".join(out)
+        if not changed or nxt == cur:
+            return nxt
+        cur = nxt
+    return cur
+
+
+def _iter_leading_dockerfile_flags(rest: str) -> tuple[list[str], str]:
+    """Extracts leading `--flag[=value]` tokens from a Dockerfile instruction body."""
+    flags: list[str] = []
+    i = 0
+    n = len(rest)
+    while i < n:
+        while i < n and rest[i] in " \t":
+            i += 1
+        if i >= n or not rest.startswith("--", i):
+            break
+        if rest[i : i + 2] == "--" and (i + 2 >= n or rest[i + 2] in " \t"):
+            i += 2
+            break
+        start = i
+        in_quote: str | None = None
+        while i < n:
+            ch = rest[i]
+            if in_quote is not None:
+                if ch == "\\" and in_quote == '"' and i + 1 < n:
+                    i += 2
+                    continue
+                if ch == in_quote:
+                    in_quote = None
+                i += 1
+                continue
+            if ch in ("'", '"'):
+                in_quote = ch
+                i += 1
+                continue
+            if ch in " \t":
+                break
+            i += 1
+        flags.append(rest[start:i])
+    return flags, rest[i:].strip()
+
+
+def _check_containerfile_host_services(
+    p_rel: str,
+    text: str,
+    targets: list[HostServiceTarget],
+    product_image_repos: frozenset[str],
+    product_image_repo_paths: frozenset[str],
+    product_image_shorts: frozenset[str],
+    product_image_short_tags: frozenset[tuple[str, str]],
+    findings: list[Finding],
+) -> None:
+    """Enforces that no Containerfile/Dockerfile references a `host-service` via `# syntax=`, FROM, ONBUILD, COPY/ADD --from=, RUN --mount=from=, ARG expansion, or raw text."""
+    escape_char, syntax_directives, instructions = _parse_containerfile_instructions(text)
+    reported: set[tuple[int, str]] = set()
+
+    def _record(line_no: int, target: HostServiceTarget, detail: str) -> None:
+        key = (line_no, target.entry.name)
+        if key in reported:
+            return
+        reported.add(key)
+        findings.append(
+            Finding(
+                "HOST_SERVICE_SCOPE",
+                f"{p_rel}:{line_no}",
+                f"host-service `{target.entry.name}` ({detail}) is forbidden in Containerfile/Dockerfile",
+            )
+        )
+
+    def _check_ref(
+        line_no: int,
+        ref: str,
+        context_label: str,
+        *,
+        defined_stages: set[str],
+        stage_count: int,
+        allow_numeric_stage: bool,
+    ) -> None:
+        ref_clean = ref.strip().strip("'\"")
+        ref_lower = ref_clean.lower()
+        if (
+            not ref_lower
+            or ref_lower == "scratch"
+            or ref_lower in defined_stages
+            or (allow_numeric_stage and ref_lower.isdigit() and int(ref_lower) < stage_count)
+        ):
+            return
+        for target in targets:
+            reason = _image_ref_matches_host_service(
+                ref_clean,
+                target,
+                product_image_repos,
+                product_image_repo_paths,
+                product_image_shorts,
+                product_image_short_tags,
+            )
+            if reason is not None:
+                _record(line_no, target, f"{context_label} references {reason}")
+
+    for syn_line, syn_ref in syntax_directives:
+        _check_ref(
+            syn_line,
+            syn_ref,
+            "# syntax=",
+            defined_stages=set(),
+            stage_count=0,
+            allow_numeric_stage=False,
+        )
+
+    global_args: dict[str, str] = {}
+    stage_args: dict[str, str] = {}
+    defined_stages: set[str] = set()
+    stage_count = 0
+    seen_from = False
+
+    for line_no, instr in instructions:
+        parts = instr.split(None, 1)
+        if not parts:
+            continue
+        keyword = parts[0].upper()
+        rest = parts[1].strip() if len(parts) > 1 else ""
+        # Unwrap leading ONBUILD wrapper(s) so `ONBUILD COPY --from=` / `ONBUILD RUN --mount=` are inspected.
+        while keyword == "ONBUILD" and rest:
+            parts = rest.split(None, 1)
+            keyword = parts[0].upper()
+            rest = parts[1].strip() if len(parts) > 1 else ""
+
+        if keyword == "ARG" and rest:
+            try:
+                arg_tokens = shlex.split(rest)
+            except ValueError:
+                arg_tokens = rest.split()
+            for tok in arg_tokens:
+                if "=" in tok:
+                    k, v = tok.split("=", 1)
+                    k = k.strip()
+                    if not k:
+                        continue
+                    env_now = {**global_args, **stage_args} if seen_from else global_args
+                    expanded_v = _expand_dockerfile_args(v, env_now, escape_char)
+                    if seen_from:
+                        stage_args[k] = expanded_v
+                    else:
+                        global_args[k] = expanded_v
+                else:
+                    k = tok.strip()
+                    if seen_from and k in global_args and k not in stage_args:
+                        stage_args[k] = global_args[k]
+        elif keyword == "FROM" and rest:
+            _flags, tail = _iter_leading_dockerfile_flags(rest)
+            tail_tokens = tail.split()
+            if tail_tokens:
+                raw_img = tail_tokens[0]
+                img_expanded = _expand_dockerfile_args(raw_img, global_args, escape_char).strip().strip("'\"")
+                img_ref = img_expanded.split()[0] if img_expanded else ""
+                _check_ref(
+                    line_no,
+                    img_ref,
+                    "FROM",
+                    defined_stages=defined_stages,
+                    stage_count=stage_count,
+                    allow_numeric_stage=False,
+                )
+                if len(tail_tokens) >= 3 and tail_tokens[1].upper() == "AS":
+                    defined_stages.add(tail_tokens[2].lower())
+                stage_count += 1
+            seen_from = True
+            stage_args = {}
+        elif keyword in {"COPY", "ADD"} and rest:
+            flags, _tail = _iter_leading_dockerfile_flags(rest)
+            env_now = {**global_args, **stage_args}
+            for flag in flags:
+                expanded_flag = _expand_dockerfile_args(flag, env_now, escape_char)
+                if expanded_flag.lower().startswith("--from="):
+                    src_ref = expanded_flag.split("=", 1)[1]
+                    _check_ref(
+                        line_no,
+                        src_ref,
+                        f"{keyword} --from=",
+                        defined_stages=defined_stages,
+                        stage_count=stage_count,
+                        allow_numeric_stage=True,
+                    )
+        elif keyword == "RUN" and rest:
+            flags, _tail = _iter_leading_dockerfile_flags(rest)
+            env_now = {**global_args, **stage_args}
+            for flag in flags:
+                expanded_flag = _expand_dockerfile_args(flag, env_now, escape_char)
+                if expanded_flag.lower().startswith("--mount="):
+                    spec = expanded_flag.split("=", 1)[1].strip().strip("'\"")
+                    for opt in spec.split(","):
+                        opt_clean = opt.strip()
+                        if opt_clean.lower().startswith("from="):
+                            src_ref = opt_clean.split("=", 1)[1]
+                            _check_ref(
+                                line_no,
+                                src_ref,
+                                "RUN --mount=from=",
+                                defined_stages=defined_stages,
+                                stage_count=stage_count,
+                                allow_numeric_stage=True,
+                            )
+
+        # Also scan continuation-joined instruction text against all host-service text patterns.
+        for target in targets:
+            for label, pattern in target.text_patterns:
+                if pattern.search(instr):
+                    _record(line_no, target, f"matched {label}")
+                    break
+
+    # Scan raw lines as well so comments or non-instruction lines cannot hide host-service refs.
+    for line_no, line in enumerate(text.splitlines(), start=1):
+        for target in targets:
+            for label, pattern in target.text_patterns:
+                if pattern.search(line):
+                    _record(line_no, target, f"matched {label}")
+                    break
+
+
+def _decode_yaml_dq_escapes(text: str) -> str:
+    """Decodes YAML/JSON `\\xXX`, `\\uXXXX`, `\\UXXXXXXXX`, `\\/`, `\\\"`, `\\\\` escape sequences."""
+    if "\\" not in text:
+        return text
+
+    def _repl(match: re.Match[str]) -> str:
+        hex_str = match.group(1) or match.group(2) or match.group(3)
+        try:
+            return chr(int(hex_str, 16))
+        except (ValueError, OverflowError):
+            return match.group(0)
+
+    decoded = YAML_DQ_ESCAPE_RE.sub(_repl, text)
+    return decoded.replace("\\/", "/").replace('\\"', '"').replace("\\\\", "\\")
+
+
+def _strip_yaml_scalar(raw_val: str) -> str:
+    """Strips leading YAML anchors/tags, surrounding quotes (decoding double-quoted escapes), trailing comma, or unquoted `# comment`."""
+    s = raw_val.strip()
+    while s:
+        m_prefix = YAML_LEADING_PREFIX_RE.match(s)
+        if not m_prefix:
+            break
+        s = s[m_prefix.end() :].lstrip()
+    if not s:
+        return ""
+    if s[0] in ("'", '"'):
+        q = s[0]
+        i = 1
+        n = len(s)
+        while i < n:
+            if q == '"' and s[i] == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if s[i] == q:
+                inner = s[1:i]
+                if q == '"':
+                    inner = _decode_yaml_dq_escapes(inner)
+                return inner.strip()
+            i += 1
+        inner = s[1:]
+        if q == '"':
+            inner = _decode_yaml_dq_escapes(inner)
+        return inner.strip()
+    s = re.sub(r"\s+#.*$", "", s).strip()
+    if s.endswith(","):
+        s = s[:-1].strip()
+    return s
+
+
+def _extract_helm_quoted_candidates(raw_expr: str, field_name: str) -> list[tuple[str, str]]:
+    """Extracts normalized string literals from a Helm `{{ ... }}` block."""
+    out: list[tuple[str, str]] = []
+    for m_q in QUOTED_LITERAL_RE.finditer(raw_expr):
+        lit = next((g for g in m_q.groups() if g is not None), None)
+        if not lit:
+            continue
+        if m_q.group(1) is not None:
+            lit = _decode_yaml_dq_escapes(lit)
+        norm = re.sub(r"%[A-Za-z]", "placeholder", lit).strip()
+        if (
+            not norm
+            or any(ch.isspace() for ch in norm)
+            or norm in {"placeholder", "placeholder:placeholder", "placeholder/placeholder"}
+        ):
+            continue
+        if field_name == "repository" and norm.lower().startswith(("http://", "https://")):
+            continue
+        out.append((field_name, norm))
+    return out
+
+
+def _extract_yaml_image_candidates(line: str) -> list[tuple[str, str]]:
+    """Extracts `(field_name, candidate_image_ref)` pairs from YAML/Helm/JSON `image:` and `repository:` lines."""
+    candidates: list[tuple[str, str]] = []
+
+    def _add_val(field_name: str, raw_val: str) -> None:
+        if "{{" in raw_val:
+            replaced = HELM_EXPR_RE.sub("placeholder.invalid", raw_val)
+            scalar = _strip_yaml_scalar(replaced)
+            if scalar and not any(ch.isspace() for ch in scalar):
+                if not (field_name == "repository" and scalar.lower().startswith(("http://", "https://"))):
+                    candidates.append((field_name, scalar))
+            for expr in HELM_EXPR_RE.findall(raw_val):
+                candidates.extend(_extract_helm_quoted_candidates(expr, field_name))
+            return
+
+        scalar = _strip_yaml_scalar(raw_val)
+        if not scalar or any(ch.isspace() for ch in scalar):
+            return
+        if field_name == "repository" and scalar.lower().startswith(("http://", "https://")):
+            return
+        candidates.append((field_name, scalar))
+
+    m = YAML_IMAGE_OR_REPO_FIELD_RE.match(line)
+    if m:
+        field_name = m.group(1).lower()
+        raw_val = m.group(2).strip()
+        if raw_val:
+            # Strip leading anchor/tag before checking for `{` flow map or block scalar indicator.
+            val_body = raw_val
+            while val_body:
+                mp = YAML_LEADING_PREFIX_RE.match(val_body)
+                if not mp:
+                    break
+                val_body = val_body[mp.end() :].lstrip()
+            if val_body.startswith("{") and not val_body.startswith("{{"):
+                for fm in YAML_FLOW_IMAGE_OR_REPO_RE.finditer(val_body):
+                    f_name = fm.group(1).lower()
+                    f_val = next((g for g in fm.groups()[1:] if g is not None), None)
+                    if f_val:
+                        _add_val(f_name, f_val)
+            elif val_body and not YAML_BLOCK_SCALAR_RE.match(val_body):
+                _add_val(field_name, val_body)
+    else:
+        for fm in YAML_FLOW_IMAGE_OR_REPO_RE.finditer(line):
+            f_name = fm.group(1).lower()
+            f_val = next((g for g in fm.groups()[1:] if g is not None), None)
+            if f_val:
+                _add_val(f_name, f_val)
+    return candidates
+
+
+def _iter_yaml_multiline_image_candidates(lines: list[str]) -> list[tuple[int, str, str]]:
+    """Extracts `(line_no, field_name, candidate)` for YAML block scalars, next-line plain scalars, and multiline Helm `{{ ... }}` under `image:`/`repository:`."""
+    out: list[tuple[int, str, str]] = []
+    n = len(lines)
+    i = 0
+    while i < n:
+        m = YAML_IMAGE_OR_REPO_FIELD_RE.match(lines[i])
+        if not m:
+            i += 1
+            continue
+        field_name = m.group(1).lower()
+        raw_val = m.group(2).strip()
+        val_body = raw_val
+        while val_body:
+            mp = YAML_LEADING_PREFIX_RE.match(val_body)
+            if not mp:
+                break
+            val_body = val_body[mp.end() :].lstrip()
+
+        # Case 1: multiline Helm expression starting on this line (`image: {{\n  ...\n}}`).
+        if "{{" in val_body and "}}" not in val_body:
+            buf = [val_body]
+            j = i + 1
+            while j < n:
+                buf.append(lines[j])
+                if "}}" in lines[j]:
+                    j += 1
+                    break
+                j += 1
+            joined_expr = "\n".join(buf)
+            for expr in HELM_EXPR_RE.findall(joined_expr):
+                for f_name, cand in _extract_helm_quoted_candidates(expr, field_name):
+                    out.append((i + 1, f_name, cand))
+            i = j
+            continue
+
+        # Case 2: YAML block scalar (`|`, `>`, `>2-`, `|-`, etc.) or empty value followed by next-line indented scalar.
+        is_block = bool(val_body and YAML_BLOCK_SCALAR_RE.match(val_body))
+        is_empty_header = val_body == ""
+        if is_block or is_empty_header:
+            base_indent = len(lines[i]) - len(lines[i].lstrip(" "))
+            j = i + 1
+            while j < n:
+                nxt = lines[j]
+                nxt_stripped = nxt.strip()
+                if not nxt_stripped or nxt_stripped.startswith("#"):
+                    j += 1
+                    continue
+                nxt_indent = len(nxt) - len(nxt.lstrip(" "))
+                if nxt_indent <= base_indent:
+                    break
+                if is_empty_header:
+                    # Only treat indented next line as a plain/quoted scalar (not a nested YAML mapping or sequence).
+                    if nxt_stripped.startswith("-") or re.match(r"^['\"]?[A-Za-z0-9_.-]+['\"]?\s*:(?:\s|$)", nxt_stripped):
+                        break
+                    for f_name, cand in _extract_yaml_image_candidates(f"{field_name}: {nxt_stripped}"):
+                        out.append((j + 1, f_name, cand))
+                    j += 1
+                    break
+                for f_name, cand in _extract_yaml_image_candidates(f"{field_name}: {nxt_stripped}"):
+                    out.append((j + 1, f_name, cand))
+                j += 1
+            i = j
+            continue
+        i += 1
+    return out
+
+
+def _iter_backslash_joined_lines(text: str) -> list[tuple[int, str]]:
+    """Joins trailing `\\` line continuations (both POSIX raw and YAML lstrip forms), preserving 1-based line numbers."""
+    lines = text.splitlines()
+    joined_runs: list[tuple[int, str]] = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        if lines[i].endswith("\\") and not lines[i].endswith("\\\\"):
+            start_no = i + 1
+            buf = [lines[i][:-1]]
+            i += 1
+            while i < n:
+                if lines[i].endswith("\\") and not lines[i].endswith("\\\\"):
+                    buf.append(lines[i][:-1])
+                    i += 1
+                else:
+                    buf.append(lines[i])
+                    i += 1
+                    break
+            raw_joined = "".join(buf)
+            joined_runs.append((start_no, raw_joined))
+            yaml_joined = buf[0] + "".join(part.lstrip(" \t") for part in buf[1:])
+            if yaml_joined != raw_joined:
+                joined_runs.append((start_no, yaml_joined))
+        else:
+            i += 1
+    return joined_runs
+
+
+def _read_text_for_scope(path: Path) -> str | None:
+    """Reads text for scope scanning, decoding non-NUL files with replacement so stray non-UTF-8 bytes cannot skip checks."""
+    raw = path.read_bytes()
+    if b"\x00" in raw:
+        return None
+    return raw.decode("utf-8", errors="replace")
+
+
+def _iter_scope_files(root: Path) -> list[tuple[Path, Path]]:
+    """Yields `(logical_path, read_path)` including in-repo symlinks at non-allowed paths so symlinks cannot bypass scope checks."""
+    if not root.exists():
+        return []
+    resolved_root = root.resolve()
+    found: list[tuple[Path, Path]] = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+        cur = Path(dirpath)
+        for name in sorted(filenames):
+            path = cur / name
+            if path.is_symlink():
+                if _is_host_service_allowed_path(root, path):
+                    continue
+                try:
+                    resolved = path.resolve(strict=True)
+                except OSError:
+                    continue
+                if resolved.is_file() and resolved.is_relative_to(resolved_root):
+                    found.append((path, resolved))
+                continue
+            if path.is_file():
+                found.append((path, path))
+    return found
+
+
+def _check_yaml_composed_nodes(
+    text: str,
+    targets: list[HostServiceTarget],
+    product_image_repos: frozenset[str],
+    product_image_repo_paths: frozenset[str],
+    product_image_shorts: frozenset[str],
+    product_image_short_tags: frozenset[tuple[str, str]],
+    record_scope: Any,
+) -> None:
+    """Parses valid YAML/JSON documents via PyYAML compose_all (resolving anchors, tags, escapes, flow maps, and block scalars) and checks all scalars and image/images/repository fields."""
+    try:
+        docs = list(yaml.compose_all(text, Loader=yaml.SafeLoader))
+    except yaml.YAMLError:
+        return
+
+    def _check_text_scalar(line_no: int, val: str) -> None:
+        for target in targets:
+            for label, pattern in target.text_patterns:
+                if pattern.search(val):
+                    record_scope(line_no, target, f"matched {label}")
+                    break
+
+    def _check_image_scalar(line_no: int, field_label: str, val: str) -> None:
+        cleaned = val.strip()
+        if not cleaned or any(ch.isspace() for ch in cleaned):
+            return
+        if field_label == "repository" and cleaned.lower().startswith(("http://", "https://")):
+            return
+        for target in targets:
+            reason = _image_ref_matches_host_service(
+                cleaned,
+                target,
+                product_image_repos,
+                product_image_repo_paths,
+                product_image_shorts,
+                product_image_short_tags,
+            )
+            if reason is not None:
+                record_scope(line_no, target, f"`{field_label}:` references {reason}")
+
+    def _walk(
+        node: yaml.Node | None,
+        *,
+        image_field: str | None,
+        in_images_map: bool,
+        report_line: int | None,
+        ancestors: frozenset[int],
+        depth: int,
+    ) -> None:
+        if node is None or depth > 48 or id(node) in ancestors:
+            return
+        next_ancestors = ancestors | {id(node)}
+        line_no = report_line if report_line is not None else (node.start_mark.line + 1)
+        if isinstance(node, yaml.ScalarNode):
+            val = node.value
+            if isinstance(val, str) and val:
+                _check_text_scalar(line_no, val)
+                if image_field is not None:
+                    _check_image_scalar(line_no, image_field, val)
+                elif in_images_map:
+                    _check_image_scalar(line_no, "images", val)
+            return
+        if isinstance(node, yaml.SequenceNode):
+            for item in node.value:
+                _walk(
+                    item,
+                    image_field=image_field,
+                    in_images_map=in_images_map,
+                    report_line=None,
+                    ancestors=next_ancestors,
+                    depth=depth + 1,
+                )
+            return
+        if isinstance(node, yaml.MappingNode):
+            # If this mapping describes a structured image object (`registry`/`repository`/`tag`/`digest`), check its assembled ref too.
+            if image_field == "image" or in_images_map:
+                scalar_fields: dict[str, str] = {}
+                for k_node, v_node in node.value:
+                    if isinstance(k_node, yaml.ScalarNode) and isinstance(v_node, yaml.ScalarNode):
+                        scalar_fields[k_node.value.strip().lower()] = v_node.value.strip()
+                repo_v = scalar_fields.get("repository", "")
+                reg_v = scalar_fields.get("registry", "")
+                tag_v = scalar_fields.get("tag", "")
+                dig_v = scalar_fields.get("digest", "")
+                if repo_v or dig_v:
+                    assembled = f"{reg_v.rstrip('/')}/{repo_v.lstrip('/')}" if (reg_v and repo_v) else repo_v
+                    if assembled and tag_v:
+                        assembled = f"{assembled}:{tag_v}"
+                    if dig_v:
+                        dig_norm = dig_v if dig_v.lower().startswith("sha256:") else f"sha256:{dig_v}"
+                        assembled = f"{assembled}@{dig_norm}" if assembled else f"placeholder@{dig_norm}"
+                    if assembled:
+                        _check_image_scalar(line_no, image_field or "images", assembled)
+
+            for k_node, v_node in node.value:
+                key_str = k_node.value.strip().lower() if isinstance(k_node, yaml.ScalarNode) else ""
+                child_field: str | None = None
+                child_images = False
+                if key_str in {"image", "repository"}:
+                    child_field = key_str
+                elif key_str == "images":
+                    child_images = True
+                elif in_images_map:
+                    child_images = True
+                # If `v_node` is an alias defined on another line, attribute the finding to the referencing key's line.
+                key_line = k_node.start_mark.line + 1
+                val_line = v_node.start_mark.line + 1
+                effective_line = key_line if val_line < key_line else val_line
+                _walk(
+                    v_node,
+                    image_field=child_field,
+                    in_images_map=child_images,
+                    report_line=effective_line,
+                    ancestors=next_ancestors,
+                    depth=depth + 1,
+                )
+
+    for doc in docs:
+        _walk(doc, image_field=None, in_images_map=False, report_line=None, ancestors=frozenset(), depth=0)
+
+
+def check_host_service_scope(root: Path, dep_entries: list[DepEntry]) -> list[Finding]:
+    """Enforces that `host-service` images are referenced only under deploy/throwaway-host/ and harness/, and never in Containerfiles, Dockerfiles, or product artifacts."""
+    (
+        targets,
+        product_image_repos,
+        product_image_repo_paths,
+        product_image_shorts,
+        product_image_short_tags,
+    ) = _build_host_service_targets(dep_entries)
+    if not targets:
+        return []
+
+    findings: list[Finding] = []
+    for path, read_path in _iter_scope_files(root):
+        if _is_host_service_allowed_path(root, path):
+            continue
+        text = _read_text_for_scope(read_path)
+        if text is None:
+            continue
+        if path == root / ".git" and GIT_WORKTREE_POINTER_RE.fullmatch(text):
+            continue
+        p_rel = relpath(root, path)
+
+        if _is_containerfile_path(path):
+            _check_containerfile_host_services(
+                p_rel,
+                text,
+                targets,
+                product_image_repos,
+                product_image_repo_paths,
+                product_image_shorts,
+                product_image_short_tags,
+                findings,
+            )
+            continue
+
+        reported: set[tuple[int, str]] = set()
+        is_yaml_like = path.suffix.lower() in HOST_SERVICE_YAML_SUFFIXES
+
+        def _record_scope(line_no: int, target: HostServiceTarget, detail: str) -> None:
+            key = (line_no, target.entry.name)
+            if key in reported:
+                return
+            reported.add(key)
+            findings.append(
+                Finding(
+                    "HOST_SERVICE_SCOPE",
+                    f"{p_rel}:{line_no}",
+                    f"host-service `{target.entry.name}` ({detail}) is forbidden outside deploy/throwaway-host/ and harness/",
+                )
+            )
+
+        def _check_text_against_targets(line_no: int, sample: str) -> None:
+            for target in targets:
+                for label, pattern in target.text_patterns:
+                    if pattern.search(sample):
+                        _record_scope(line_no, target, f"matched {label}")
+                        break
+
+        def _check_candidate_against_targets(line_no: int, field_name: str, cand: str) -> None:
+            for target in targets:
+                reason = _image_ref_matches_host_service(
+                    cand,
+                    target,
+                    product_image_repos,
+                    product_image_repo_paths,
+                    product_image_shorts,
+                    product_image_short_tags,
+                )
+                if reason is not None:
+                    _record_scope(line_no, target, f"`{field_name}:` references {reason}")
+
+        raw_lines = text.splitlines()
+        for line_no, line in enumerate(raw_lines, start=1):
+            _check_text_against_targets(line_no, line)
+            if is_yaml_like:
+                if "\\" in line:
+                    decoded_line = _decode_yaml_dq_escapes(line)
+                    if decoded_line != line:
+                        _check_text_against_targets(line_no, decoded_line)
+                for field_name, cand in _extract_yaml_image_candidates(line):
+                    _check_candidate_against_targets(line_no, field_name, cand)
+
+        if is_yaml_like:
+            _check_yaml_composed_nodes(
+                text,
+                targets,
+                product_image_repos,
+                product_image_repo_paths,
+                product_image_shorts,
+                product_image_short_tags,
+                _record_scope,
+            )
+            for line_no, field_name, cand in _iter_yaml_multiline_image_candidates(raw_lines):
+                _check_candidate_against_targets(line_no, field_name, cand)
+            if "{{" in text:
+                for expr_m in HELM_EXPR_RE.finditer(text):
+                    expr_line = text.count("\n", 0, expr_m.start()) + 1
+                    for _field, cand in _extract_helm_quoted_candidates(expr_m.group(0), "template"):
+                        _check_text_against_targets(expr_line, cand)
+
+        if "\\" in text:
+            for start_no, joined in _iter_backslash_joined_lines(text):
+                _check_text_against_targets(start_no, joined)
+                if is_yaml_like and "\\" in joined:
+                    decoded_joined = _decode_yaml_dq_escapes(joined)
+                    if decoded_joined != joined:
+                        _check_text_against_targets(start_no, decoded_joined)
+
+    return findings
+
+
 def check_json_schemas(root: Path) -> list[Finding]:
     findings: list[Finding] = []
     schemas_dir = root / "schemas"
@@ -3930,6 +5089,7 @@ def run_all_checks(root: Path, today: date | None = None) -> list[Finding]:
     findings.extend(check_rust_workspace(root, dep_entries, banned_crates))
     findings.extend(check_charts(root, dep_entries))
     findings.extend(check_workflows(root, dep_entries))
+    findings.extend(check_host_service_scope(root, dep_entries))
     findings.extend(check_json_schemas(root))
     findings.extend(check_hygiene(root))
     return sorted(findings, key=lambda f: (f.path, f.code, f.message))
