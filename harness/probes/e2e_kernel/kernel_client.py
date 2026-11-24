@@ -1,5 +1,5 @@
 # Feature: WS10a, WS8a, WS8b, WS8c
-"""Native pinned nexus_v2 (b1981243) kernel-node + key-stand-in launcher and TLS 1.3 SPIFFE mTLS client."""
+"""Native pinned nexus_v2 (0a816560) kernel-node + key-stand-in launcher and TLS 1.3 SPIFFE mTLS client."""
 
 from __future__ import annotations
 
@@ -105,7 +105,7 @@ def build_native_kernel_node_input(
     key_service_endpoint: str,
     node_public_hex: str,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Builds 100% native pinned `nexus_v2` (`b1981243`) `node-input.json` and `CellKeyList` (zero bridge shim)."""
+    """Builds 100% native pinned `nexus_v2` (`0a816560`) `node-input.json` and `CellKeyList` (zero bridge shim)."""
     gate_rules = {
         "classes": {
             "docs/readme.md": 0,

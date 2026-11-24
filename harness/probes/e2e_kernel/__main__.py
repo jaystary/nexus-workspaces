@@ -16,7 +16,7 @@ from harness.probes.e2e_kernel.runner import DualPlaneE2eRunner
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="e2e-kernel",
-        description="Run dual-plane live E2E verification (Standalone + Kernel-Integrated nexus_v2@b1981243).",
+        description="Run dual-plane live E2E verification (Standalone + Kernel-Integrated nexus_v2@0a816560).",
     )
     parser.add_argument(
         "--mode",

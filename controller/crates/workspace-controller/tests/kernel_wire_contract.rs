@@ -90,7 +90,7 @@ impl Drop for ChildGuard {
 }
 
 // ---------------------------------------------------------------------------
-// Test 1: Pinned `nexus_v2` `b1981243` `openapi.json` + all 5 controller calls
+// Test 1: Pinned `nexus_v2` `0a816560` `openapi.json` + all 5 controller calls
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -99,10 +99,10 @@ fn kernel_pin_and_gate_openapi_subset_match_serialized_dtos() {
     let pin: Value = serde_json::from_str(&pin_raw).unwrap();
     assert_eq!(
         pin["commit"].as_str(),
-        Some("b19812433afc21b5b7b46a80906d3fd7694a706a")
+        Some("0a81656037f005cb639a81e5033a788672606e8c")
     );
-    assert_eq!(pin["short_commit"].as_str(), Some("b1981243"));
-    assert_eq!(pin["pr"].as_u64(), Some(179));
+    assert_eq!(pin["short_commit"].as_str(), Some("0a816560"));
+    assert_eq!(pin["pr"].as_u64(), Some(180));
     assert_eq!(pin["openapi"]["routes_count"].as_u64(), Some(41));
     assert_eq!(
         pin["openapi"]["sha256"].as_str(),
@@ -122,6 +122,23 @@ fn kernel_pin_and_gate_openapi_subset_match_serialized_dtos() {
             "{bin_key} must be lowercase hex"
         );
     }
+    let img_digest = pin["binaries"]["image_manifest_digest"]
+        .as_str()
+        .expect("OCI image manifest digest must be pinned in kernel-pin.json");
+    let img_hex = img_digest
+        .strip_prefix("sha256:")
+        .expect("image_manifest_digest must start with sha256:");
+    assert_eq!(
+        img_hex.len(),
+        64,
+        "image_manifest_digest must have 64 lowercase hex chars"
+    );
+    assert!(
+        img_hex
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "image_manifest_digest must be lowercase hex"
+    );
     assert!(pin["decided_layer_wires"]["k3_usage_append"]["stream_tasks_endpoint"].is_null());
     assert_eq!(
         pin["decided_layer_wires"]["k3_usage_append"]["idempotency_key_format"].as_str(),
@@ -1257,7 +1274,7 @@ fn kernel_transport_spiffe_only_and_retired_bearer_env_guards() {
 
 // ---------------------------------------------------------------------------
 // Test 5 (`#[ignore]`): LIVE end-to-end verification against REAL compiled
-// pinned `nexus_v2` (`b1981243`) `kernel-node` + `key-stand-in` over REAL
+// pinned `nexus_v2` (`0a816560`) `kernel-node` + `key-stand-in` over REAL
 // TLS 1.3 SPIFFE X.509-SVID mTLS covering ALL 5 controller endpoints (`#137`,
 // `#138`, `#139`, `#140`)!
 // ---------------------------------------------------------------------------
@@ -1300,7 +1317,7 @@ fn sign_ed25519_jwt(
 }
 
 /// Minimal in-process HTTPS Forgejo mock serving `#140` endpoints for `Acme-Org/Declarations`
-/// over TLS 1.3 (`DNS: forge.test`) so live `kernel-node` (`b1981243`) reads PR facts directly from
+/// over TLS 1.3 (`DNS: forge.test`) so live `kernel-node` (`0a816560`) reads PR facts directly from
 /// the forge without any caller-supplied evidence blocks!
 async fn spawn_mock_https_forge(
     server_cfg: Arc<ServerConfig>,
@@ -1364,7 +1381,7 @@ async fn spawn_mock_https_forge(
 }
 
 #[tokio::test]
-#[ignore = "requires live compiled nexus_v2@b1981243 binaries via KERNEL_HANDOVER_DIR or NEXUS_LIVE_KERNEL_NODE_BIN and NEXUS_LIVE_KEY_STAND_IN_BIN"]
+#[ignore = "requires live compiled nexus_v2@0a816560 binaries via KERNEL_HANDOVER_DIR or NEXUS_LIVE_KERNEL_NODE_BIN and NEXUS_LIVE_KEY_STAND_IN_BIN"]
 async fn live_kernel_node_gate_end_to_end() {
     let pin_raw = fs::read_to_string(kernel_contract_dir().join("kernel-pin.json")).unwrap();
     let pin: Value = serde_json::from_str(&pin_raw).unwrap();
@@ -1594,7 +1611,7 @@ async fn live_kernel_node_gate_end_to_end() {
         .unwrap()
         .to_owned();
 
-    // 3. Configure real `kernel-node` (`b1981243`) with `workloads` (SPIFFE TLS 1.3 mTLS), `forge`
+    // 3. Configure real `kernel-node` (`0a816560`) with `workloads` (SPIFFE TLS 1.3 mTLS), `forge`
     //    (`#140`), `usage_kinds` (`#138`), `chains.stream` (`#139`), and all 5 controller rights.
     let rng = SystemRandom::new();
     let oidc_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
@@ -2088,7 +2105,7 @@ async fn live_kernel_node_gate_end_to_end() {
         mismatched_resp.status
     );
 
-    // Proof that legacy slash-separated keys are refused by live `kernel-node` (`b1981243`, `400 node-request-invalid`).
+    // Proof that legacy slash-separated keys are refused by live `kernel-node` (`0a816560`, `400 node-request-invalid`).
     let slash_key_body = serde_json::to_vec(&json!({
         "factory": "acme",
         "stream": "payments",
