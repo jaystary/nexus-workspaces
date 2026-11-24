@@ -10,17 +10,21 @@
 use core::future::Future;
 use core::str::FromStr;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use k8s_openapi::api::core::v1::{Node, PersistentVolumeClaim, Pod};
 use kube::Api;
 use kube::api::ListParams;
+use rustls::ClientConfig;
 use serde::Deserialize;
 use workspace_model::LOCAL_OPERATIONAL_TASK_LABEL;
 use workspace_model::declarations::UsageKindsSpec;
 use workspace_model::domain::{PoolKind, StreamName};
 use workspace_model::quantities::ExactBytes;
 
+use crate::gate::mtls::build_https_client_config_from_ca_bundle;
 use crate::lifecycle::VCLUSTER_MANAGED_BY_LABEL_KEY;
 use crate::metering::buffer::{SECONDS_PER_HOUR, UtcHourBucket};
 use crate::metering::client::{UsageEntry, http1, validate_http_timeout};
@@ -507,13 +511,15 @@ impl HostClusterMetricsReader for KubeHostClusterMetricsReader {
 /// 3. Historical pod labels over the bucket (`max_over_time(kube_pod_labels[1h])`) so short-lived
 ///    application-Task pods that terminated before the hourly pass retain their verified labels.
 ///
+/// Production Prometheus (`http://` and `https://` via `rustls` + `aws-lc-rs`) + Kubernetes API
+/// metrics source.
+///
 /// Also reads Kubernetes Pods, PVCs (clamped to `[creationTimestamp, deletionTimestamp)` overlap
 /// with the UTC hour), and `pool: own` Nodes (requiring explicit `<labelPrefix>/pool=own`).
-///
-/// shortcut: plaintext HTTP/1.1 Prometheus transport until rustls HTTP client or K7 connector is wired
 #[derive(Clone)]
 pub struct PrometheusKubeMetricsSource<R> {
     endpoint: http1::ParsedHttpEndpoint,
+    tls_config: Option<Arc<ClientConfig>>,
     timeout: Duration,
     label_prefix: String,
     cluster_reader: R,
@@ -522,17 +528,37 @@ pub struct PrometheusKubeMetricsSource<R> {
 impl<R> PrometheusKubeMetricsSource<R> {
     /// Builds a Prometheus + Kubernetes metrics source from [`MeteringConfig`].
     pub fn from_config(config: &MeteringConfig, cluster_reader: R) -> Result<Self, MeteringError> {
-        Self::new(
+        Self::new_with_ca_bundle(
             config.metrics_query_url(),
+            config.metrics_ca_bundle_path(),
             config.http_timeout(),
             config.label_prefix(),
             cluster_reader,
         )
     }
 
-    /// Builds a Prometheus + Kubernetes metrics source for explicit endpoint, timeout, and label prefix.
+    /// Builds a Prometheus + Kubernetes metrics source for explicit endpoint, timeout, and label
+    /// prefix, loading `/etc/ssl/certs/ca-certificates.crt` when `metrics_query_url` uses `https://`.
     pub fn new(
         metrics_query_url: &str,
+        timeout: Duration,
+        label_prefix: impl Into<String>,
+        cluster_reader: R,
+    ) -> Result<Self, MeteringError> {
+        Self::new_with_ca_bundle(
+            metrics_query_url,
+            None,
+            timeout,
+            label_prefix,
+            cluster_reader,
+        )
+    }
+
+    /// Builds a Prometheus + Kubernetes metrics source with an optional PEM CA bundle path for
+    /// `https://` endpoints (defaulting to `/etc/ssl/certs/ca-certificates.crt`).
+    pub fn new_with_ca_bundle(
+        metrics_query_url: &str,
+        ca_bundle_path: Option<&Path>,
         timeout: Duration,
         label_prefix: impl Into<String>,
         cluster_reader: R,
@@ -540,12 +566,34 @@ impl<R> PrometheusKubeMetricsSource<R> {
         validate_http_timeout(timeout)?;
         let endpoint =
             http1::ParsedHttpEndpoint::parse_base_url(metrics_query_url, "metricsQuery")?;
+        let tls_config = if endpoint.is_https() {
+            let ca_path =
+                ca_bundle_path.unwrap_or_else(|| Path::new("/etc/ssl/certs/ca-certificates.crt"));
+            let cfg = build_https_client_config_from_ca_bundle(ca_path).map_err(|_| {
+                MeteringError::InvalidConfig {
+                    field: "metricsCaBundleFile",
+                    reason: "failed to load PEM CA trust bundle for HTTPS Prometheus metrics endpoint",
+                }
+            })?;
+            Some(cfg)
+        } else {
+            None
+        };
         Ok(Self {
             endpoint,
+            tls_config,
             timeout,
             label_prefix: label_prefix.into(),
             cluster_reader,
         })
+    }
+
+    /// Overrides the `rustls::ClientConfig` used for `https://` Prometheus queries (useful for
+    /// tests with ephemeral self-signed CA roots).
+    #[must_use]
+    pub fn with_tls_config(mut self, tls_config: Arc<ClientConfig>) -> Self {
+        self.tls_config = Some(tls_config);
+        self
     }
 
     async fn query_prom_vector(
@@ -565,6 +613,7 @@ impl<R> PrometheusKubeMetricsSource<R> {
             &[("Accept", "application/json")],
             &[],
             self.timeout,
+            self.tls_config.as_ref(),
         )
         .await
         .map_err(|_| MeteringError::MetricsUnavailable {

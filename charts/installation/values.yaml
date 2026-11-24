@@ -1,7 +1,8 @@
-# Feature: WS1d
+# Feature: WS1d, WS-INST-1
 # Universal schema-valid placeholder defaults (W7: zero installation-specific names).
 # Present so `make check-helm` (`helm lint` and `helm template` with no `-f`) passes.
-# Override with `-f installation.yaml` when rendering a real installation.
+# Override with `-f installation.yaml` (plus `--set controller.image.digest=sha256:...` for
+# the built workspace-controller image) when rendering a real installation.
 # Note for WS3a+: Helm deep-merges nested maps (`identity`, `podSelector`, `nodeSelector`,
 # `rings`) from this file into `-f` overlays; templates reading map selectors or `oneOf`
 # branches must account for `.example.invalid` placeholder keys or use explicit overrides.
@@ -109,3 +110,91 @@ installation:
     everyHours: 24
     keep: 7
   labelPrefix: workspace.example.invalid
+
+# Feature: WS-INST-1
+# Chart-level deployment settings for `workspace-controller` (kept outside `installation` so
+# `schemas/installation.schema.json` and existing `installation.yaml` files remain 100%
+# backwards-compatible). Every value has universal defaults (W7); the chart fails closed if
+# `controller.image.digest` is empty, all-zero, or does not match `^sha256:[0-9a-f]{64}$`.
+controller:
+  # Default 2 replicas for active/standby Lease leader election and webhook availability (Vorschlag).
+  replicas: 2
+  image:
+    # Full OCI image repository (e.g. registry.example.org/workspace-controller).
+    # When empty, defaults to `<installation.registry.url host/path>/workspace-controller`.
+    repository: ""
+    # Optional human-readable tag; image pulls are always pinned by immutable `@sha256:` digest.
+    tag: "0.1.0"
+    # Immutable OCI digest (`sha256:<64-lowercase-hex>`). MUST be supplied on deploy (empty fails closed).
+    digest: ""
+    pullPolicy: IfNotPresent
+  ports:
+    webhook: 8080
+    probes: 8081
+  logLevel: info
+  # Optional explicit OIDC token endpoint override; defaults to `<installation.identity.issuer>/protocol/openid-connect/token`.
+  oidcTokenEndpoint: ""
+  # Projected ServiceAccount token lifetime in seconds for RFC 7523 client assertions (600..=900s; SPEC.md §5.6).
+  saTokenExpirationSeconds: 600
+  terminationGracePeriodSeconds: 30
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+      ephemeral-storage: 64Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+      ephemeral-storage: 128Mi
+  nodeSelector: {}
+  tolerations: []
+  # Optional custom CA bundle ConfigMaps (key `ca.crt`) in `installation.controller.namespace`.
+  caBundles:
+    gitConfigMap: ""
+    identityConfigMap: ""
+    metricsConfigMap: ""
+  # Kernel-integrated SPIFFE X.509-SVID delivery (USED ONLY when `installation.core` is present;
+  # completely omitted in standalone mode).
+  # - `spiffe-helper` (default): mounts read-only `csi.spiffe.io` Workload API socket into a
+  #   `restricted`-hardened `spiffe-helper` sidecar that writes rotating PEM files into an
+  #   in-memory `emptyDir` mounted read-only on `workspace-controller`.
+  # - `csi-files`: mounts a file-materializing SPIFFE CSI driver (`spiffe.csi.cert-manager.io`)
+  #   directly on `workspace-controller` without a sidecar (refuses `csi.spiffe.io` which only
+  #   exposes a Unix domain socket).
+  spire:
+    mode: spiffe-helper
+    csiDriver: csi.spiffe.io
+    socketDir: /var/run/spire/sockets
+    socketFile: spire-agent.sock
+    mountPath: /var/run/spire/svid
+    svidCertFile: /var/run/spire/svid/svid.pem
+    svidKeyFile: /var/run/spire/svid/svid.key
+    trustBundleFile: /var/run/spire/svid/bundle.pem
+    helperImage:
+      # Defaults to `<installation.registry.url host/path>/spiffe-helper` when empty.
+      repository: ""
+      tag: "0.12.3"
+      # Required non-zero `@sha256:` digest when `installation.core` is present and `mode: spiffe-helper`.
+      digest: ""
+      pullPolicy: IfNotPresent
+    helperResources:
+      requests:
+        cpu: 10m
+        memory: 32Mi
+        ephemeral-storage: 16Mi
+      limits:
+        cpu: 100m
+        memory: 64Mi
+        ephemeral-storage: 32Mi
+  kernelKeyList:
+    # ConfigMap in `installation.controller.namespace` holding the Cell KeyList JSON (`key-list.json`).
+    configMapName: nexus-cell-key-list
+    key: key-list.json
+    mountPath: /var/run/nexus/kernel-keys
+  # Explicit NetworkPolicy peers (never default-open). Populate `webhookIngressFrom` to admit
+  # inbound Git webhooks and `metricsIngressFrom` for extra Prometheus scrapers (e.g. standalone).
+  networkPolicy:
+    webhookIngressFrom: []
+    metricsIngressFrom: []
+    gitEgress: []
+    metricsQueryEgress: []

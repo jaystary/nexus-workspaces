@@ -3154,7 +3154,8 @@ async fn test_fail_fast_https_backfill_retry_settle_delay_and_circuit_breaker() 
         Duration::from_secs(5),
     )
     .unwrap();
-    let https_err = MeteringConfig::new(
+    // M1: Accept https:// Prometheus URLs (TLS via rustls + aws-lc-rs) and reject non-HTTP schemes.
+    let https_cfg = MeteringConfig::new(
         DnsLabel::parse("nordwerk-eu", "installationName").unwrap(),
         DnsLabel::parse("nordwerk", "factory").unwrap(),
         "ws.nordwerk.example.org",
@@ -3165,12 +3166,29 @@ async fn test_fail_fast_https_backfill_retry_settle_delay_and_circuit_breaker() 
         24,
         1024,
     )
+    .unwrap();
+    assert_eq!(
+        https_cfg.metrics_query_url(),
+        "https://prometheus.internal:9090/api/v1/query"
+    );
+
+    let grpc_err = MeteringConfig::new(
+        DnsLabel::parse("nordwerk-eu", "installationName").unwrap(),
+        DnsLabel::parse("nordwerk", "factory").unwrap(),
+        "ws.nordwerk.example.org",
+        loopback_transport.clone(),
+        "grpc://prometheus.internal:9090/api/v1/query",
+        kinds.clone(),
+        Duration::from_secs(1),
+        24,
+        1024,
+    )
     .unwrap_err();
     assert!(matches!(
-        https_err,
+        grpc_err,
         MeteringError::UnsupportedTransport {
             field: "metricsQuery",
-            scheme: "https",
+            scheme: "grpc",
             ..
         }
     ));

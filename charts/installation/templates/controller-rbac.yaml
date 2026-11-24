@@ -1,0 +1,229 @@
+{{- /*
+Feature: WS-INST-1
+Least-privilege Kubernetes identity and RBAC for `workspace-controller` (SPEC.md §5.6 items 2–4; W37):
+  - ServiceAccount in `installation.controller.namespace` (`automountServiceAccountToken: true`)
+  - Namespace Role + RoleBinding in `installation.controller.namespace`:
+      * WS4a: `coordination.k8s.io/leases` leader election (`create` cannot use resourceNames in Kubernetes RBAC)
+      * WS8a: read-only `secrets` restricted by `resourceNames` to `installation.controller.webhookSecretName`
+      * WS-INST-1: read-only `configmaps` in `controller.namespace` (Cell key-list / optional CA bundles)
+  - Namespace Role + RoleBinding in `installation.delivery.namespace`:
+      * WS7: read-only `argoproj.io` `applications` and `appprojects` for detached-prune checks
+      * WS5: write-only (`create`, `patch`, `delete`; strictly NO `get`/`list`/`watch`) on `secrets`,
+        bounded by `workspace-admission-delivery-secrets` ValidatingAdmissionPolicy (SPEC.md §§5.5, 5.6)
+  - Cluster-wide read-only ClusterRole + ClusterRoleBinding:
+      * Strictly `get`/`list`/`watch` ONLY (zero write/delete verbs, zero Secrets, zero `*` wildcards,
+        zero `cluster-admin`, zero delete on Namespace/PV/PVC per W37)
+      * Per-Stream `stream-<name>` permissions (`vc-<name>-access` Secret get/watch by resourceNames
+        and synced Pod delete) remain scoped to each Stream namespace per SPEC.md §5.6 item 1.
+*/ -}}
+{{- $hasCore := eq (include "installation.hasCore" .) "true" -}}
+{{- $ctrlNs := required "installation.controller.namespace is required" .Values.installation.controller.namespace -}}
+{{- include "installation.validateDnsLabel" (dict "name" "installation.controller.namespace" "value" $ctrlNs) -}}
+{{- $ctrlSa := required "installation.controller.serviceAccount is required" .Values.installation.controller.serviceAccount -}}
+{{- include "installation.validateDnsSubdomain" (dict "name" "installation.controller.serviceAccount" "value" $ctrlSa) -}}
+{{- $webhookSecret := required "installation.controller.webhookSecretName is required" .Values.installation.controller.webhookSecretName -}}
+{{- include "installation.validateDnsSubdomain" (dict "name" "installation.controller.webhookSecretName" "value" $webhookSecret) -}}
+{{- $deliveryNs := required "installation.delivery.namespace is required" .Values.installation.delivery.namespace -}}
+{{- include "installation.validateDnsLabel" (dict "name" "installation.delivery.namespace" "value" $deliveryNs) -}}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $ctrlSa | quote }}
+  namespace: {{ $ctrlNs | quote }}
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+    app.kubernetes.io/component: workspace-controller
+automountServiceAccountToken: true
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: workspace-controller-local
+  namespace: {{ $ctrlNs | quote }}
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+    app.kubernetes.io/component: workspace-controller
+rules:
+  # Feature: WS4a — active/standby leader election Lease in controller.namespace.
+  - apiGroups:
+      - coordination.k8s.io
+    resources:
+      - leases
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - update
+      - patch
+  # Feature: WS8a — read-only access to the declared inbound Git webhook HMAC Secret only (SPEC.md §5.6 item 4).
+  - apiGroups:
+      - ""
+    resources:
+      - secrets
+    resourceNames:
+      - {{ $webhookSecret | quote }}
+    verbs:
+      - get
+      - watch
+  # Feature: WS-INST-1 — read-only ConfigMaps in controller.namespace (Cell key-list and optional CA bundles).
+  - apiGroups:
+      - ""
+    resources:
+      - configmaps
+    verbs:
+      - get
+      - list
+      - watch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: workspace-controller-local
+  namespace: {{ $ctrlNs | quote }}
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+    app.kubernetes.io/component: workspace-controller
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: workspace-controller-local
+subjects:
+  - kind: ServiceAccount
+    name: {{ $ctrlSa | quote }}
+    namespace: {{ $ctrlNs | quote }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: workspace-controller-delivery
+  namespace: {{ $deliveryNs | quote }}
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+    app.kubernetes.io/component: workspace-controller
+rules:
+  # Feature: WS7 — read-only detached-prune verification of per-Stream delivery objects (SPEC.md §5.6 item 3).
+  - apiGroups:
+      - argoproj.io
+    resources:
+      - applications
+      - appprojects
+    verbs:
+      - get
+      - list
+  # Feature: WS5 — write-only Server-Side Apply and delete of workspace-cluster-<stream> cluster Secrets;
+  # strictly NO get/list/watch and bounded by workspace-admission-delivery-secrets VAP (SPEC.md §§5.5, 5.6 item 3).
+  - apiGroups:
+      - ""
+    resources:
+      - secrets
+    verbs:
+      - create
+      - patch
+      - delete
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: workspace-controller-delivery
+  namespace: {{ $deliveryNs | quote }}
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+    app.kubernetes.io/component: workspace-controller
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: workspace-controller-delivery
+subjects:
+  - kind: ServiceAccount
+    name: {{ $ctrlSa | quote }}
+    namespace: {{ $ctrlNs | quote }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: workspace-controller-readonly
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+    app.kubernetes.io/component: workspace-controller
+rules:
+  # Feature: WS5, WS6, WS7, WS8b, WS8c — read-only host object discovery, metering, and detached-prune checks
+  # (SPEC.md §5.6 item 2; zero Secrets, zero write/delete verbs).
+  - apiGroups:
+      - ""
+    resources:
+      - namespaces
+      - nodes
+      - persistentvolumes
+      - persistentvolumeclaims
+      - pods
+      - configmaps
+    verbs:
+      - get
+      - list
+      - watch
+  # Feature: WS7 — read-only Karpenter NodePool detached-prune verification.
+  - apiGroups:
+      - karpenter.sh
+    resources:
+      - nodepools
+    verbs:
+      - get
+      - list
+      - watch
+  # Feature: WS7 — read-only APF FlowSchema detached-prune verification.
+  - apiGroups:
+      - flowcontrol.apiserver.k8s.io
+    resources:
+      - flowschemas
+    verbs:
+      - get
+      - list
+      - watch
+  # Feature: WS7 — read-only syncer ClusterRole and ClusterRoleBinding detached-prune verification.
+  - apiGroups:
+      - rbac.authorization.k8s.io
+    resources:
+      - clusterroles
+      - clusterrolebindings
+    verbs:
+      - get
+      - list
+      - watch
+  # Feature: WS7 — read-only Gateway API TLSRoute detached-prune verification.
+  - apiGroups:
+      - gateway.networking.k8s.io
+    resources:
+      - tlsroutes
+    verbs:
+      - get
+      - list
+      - watch
+  {{- if $hasCore }}
+  # Feature: WS7, WS-INST-1 — read-only SPIRE ClusterSPIFFEID detached-prune verification (kernel-integrated mode only).
+  - apiGroups:
+      - spire.spiffe.io
+    resources:
+      - clusterspiffeids
+    verbs:
+      - get
+      - list
+      - watch
+  {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: workspace-controller-readonly
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+    app.kubernetes.io/component: workspace-controller
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: workspace-controller-readonly
+subjects:
+  - kind: ServiceAccount
+    name: {{ $ctrlSa | quote }}
+    namespace: {{ $ctrlNs | quote }}

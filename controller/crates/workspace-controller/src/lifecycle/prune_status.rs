@@ -383,18 +383,23 @@ impl DetachedPruneInspector for KubeDetachedPruneInspector {
         }
 
         // 4. SPIRE ClusterSPIFFEID (cluster-scoped; label + deterministic name).
-        let spiffe_gvk = GroupVersionKind::gvk("spire.spiffe.io", "v1alpha1", "ClusterSPIFFEID");
-        for obj in self
-            .list_dynamic_cluster(
-                &spiffe_gvk,
-                "clusterspiffeids",
-                &stream_selector,
-                &[stream_ns.as_str(), stream.as_str()],
-                "list_clusterspiffeids",
-            )
-            .await?
-        {
-            remaining.insert(obj);
+        //    Omitted in standalone mode (`installation.core` absent, where no `ClusterSPIFFEID` is
+        //    rendered and standalone controller RBAC grants zero `spire.spiffe.io` permissions).
+        if self.config.spire_enabled() {
+            let spiffe_gvk =
+                GroupVersionKind::gvk("spire.spiffe.io", "v1alpha1", "ClusterSPIFFEID");
+            for obj in self
+                .list_dynamic_cluster(
+                    &spiffe_gvk,
+                    "clusterspiffeids",
+                    &stream_selector,
+                    &[stream_ns.as_str(), stream.as_str()],
+                    "list_clusterspiffeids",
+                )
+                .await?
+            {
+                remaining.insert(obj);
+            }
         }
 
         // 5. Gateway API TLSRoute (in `stream-<name>`, attached cross-namespace to `entry.gateway`).

@@ -1,0 +1,1161 @@
+#!/usr/bin/env python3
+# Feature: WS-INST-1
+"""Offline Helm render, standalone vs kernel-integrated, Rust env-var parity, restricted PSS,
+least-privilege RBAC, NetworkPolicy, ClusterSPIFFEID, W7 universality, fail-closed validation,
+and reproducible Containerfile hygiene tests for workspace-controller deployment manifests.
+"""
+
+from __future__ import annotations
+
+import copy
+from datetime import datetime, timedelta, timezone
+import importlib.util
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+from typing import Any
+import unittest
+
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+CHART_DIR = REPO_ROOT / "charts" / "installation"
+FIXTURES_DIR = REPO_ROOT / "fixtures"
+CONTROLLER_DIR = REPO_ROOT / "controller"
+CONTAINERFILE_PATH = CONTROLLER_DIR / "Containerfile"
+DOCKERIGNORE_PATH = CONTROLLER_DIR / "Containerfile.dockerignore"
+RUST_TOOLCHAIN_PATH = REPO_ROOT / "rust-toolchain.toml"
+MAKEFILE_PATH = REPO_ROOT / "Makefile"
+CHECK_RULES_PATH = REPO_ROOT / "tools" / "check-rules" / "check_rules.py"
+
+DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+IMAGE_WITH_DIGEST_RE = re.compile(r"^[^@\s]+@sha256:[0-9a-f]{64}$")
+ENV_LITERAL_RE = re.compile(r'"(WORKSPACE_CONTROLLER_[A-Z0-9_]+|OTEL_[A-Z0-9_]+|POD_[A-Z0-9_]+|HOSTNAME)"')
+FROM_RE = re.compile(r"^\s*FROM\s+(?:--platform=\S+\s+)?(\S+)(?:\s+AS\s+\S+)?\s*$", re.IGNORECASE)
+
+CONTROLLER_KINDS: frozenset[str] = frozenset(
+    {
+        "ConfigMap",
+        "ServiceAccount",
+        "Role",
+        "RoleBinding",
+        "ClusterRole",
+        "ClusterRoleBinding",
+        "Deployment",
+        "PodDisruptionBudget",
+        "Service",
+        "NetworkPolicy",
+        "CiliumNetworkPolicy",
+        "ClusterSPIFFEID",
+    }
+)
+
+TEST_CTRL_DIGEST = "sha256:" + "1" * 64
+TEST_HELPER_DIGEST = "sha256:" + "2" * 64
+
+
+def _load_check_rules() -> Any:
+    spec = importlib.util.spec_from_file_location("nexus_ws_inst_1_check_rules", CHECK_RULES_PATH)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load {CHECK_RULES_PATH}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+CHECK_RULES = _load_check_rules()
+
+
+def render_chart(
+    values_file: Path | None = None,
+    *,
+    release_name: str = "inst-ctrl-test",
+    extra_args: list[str] | None = None,
+    include_default_digests: bool = True,
+) -> list[dict[str, Any]]:
+    cmd = ["helm", "template", release_name, str(CHART_DIR)]
+    if include_default_digests:
+        cmd.extend(
+            [
+                "--set",
+                f"controller.image.digest={TEST_CTRL_DIGEST}",
+                "--set",
+                f"controller.spire.helperImage.digest={TEST_HELPER_DIGEST}",
+            ]
+        )
+    if values_file is not None:
+        cmd.extend(["-f", str(values_file)])
+    if extra_args:
+        cmd.extend(extra_args)
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"helm template failed ({proc.returncode}):\n{proc.stderr}\n{proc.stdout}")
+    return [d for d in yaml.safe_load_all(proc.stdout) if d is not None]
+
+
+def render_mutated(
+    doc: dict[str, Any],
+    *,
+    extra_args: list[str] | None = None,
+    include_default_digests: bool = True,
+) -> list[dict[str, Any]]:
+    with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False, encoding="utf-8") as fh:
+        yaml.safe_dump(doc, fh, sort_keys=False)
+        tmp_path = Path(fh.name)
+    try:
+        return render_chart(
+            tmp_path,
+            release_name="mutated-ctrl",
+            extra_args=extra_args,
+            include_default_digests=include_default_digests,
+        )
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def extract_rust_controller_env_vars() -> set[str]:
+    """Extracts every exact env-var constant read by `workspace-model` and `workspace-controller` Rust sources."""
+    found: set[str] = set()
+    crates_dir = CONTROLLER_DIR / "crates"
+    for rs_path in sorted(crates_dir.rglob("*.rs")):
+        if "tests" in rs_path.relative_to(crates_dir).parts:
+            continue
+        text = rs_path.read_text(encoding="utf-8")
+        found.update(ENV_LITERAL_RE.findall(text))
+    return found
+
+
+def by_kind(docs: list[dict[str, Any]], kind: str) -> list[dict[str, Any]]:
+    return [d for d in docs if d.get("kind") == kind]
+
+
+def one_by_kind(docs: list[dict[str, Any]], kind: str) -> dict[str, Any]:
+    matches = by_kind(docs, kind)
+    if len(matches) != 1:
+        raise AssertionError(f"expected exactly 1 {kind}, found {len(matches)}")
+    return matches[0]
+
+
+def env_map(container: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {item["name"]: item for item in container.get("env", [])}
+
+
+def _normalize_docker_image_name(raw_ref: str) -> tuple[str, str]:
+    """Splits `<image>:<tag>@<digest>` into canonical `(deps_name, tag@digest)`."""
+    if "@" not in raw_ref:
+        raise AssertionError(f"image ref missing @sha256 digest: {raw_ref!r}")
+    before_at, digest = raw_ref.split("@", 1)
+    last_slash = before_at.rfind("/")
+    last_colon = before_at.rfind(":")
+    if last_colon <= last_slash:
+        raise AssertionError(f"image ref missing explicit tag before digest: {raw_ref!r}")
+    repo = before_at[:last_colon]
+    tag = before_at[last_colon + 1 :]
+    if "/" not in repo:
+        canonical_repo = f"docker.io/library/{repo}"
+    else:
+        canonical_repo = repo
+    return canonical_repo, f"{tag}@{digest}"
+
+
+class InstallationControllerChartTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        if shutil.which("helm") is None:
+            raise RuntimeError("helm CLI is required for charts/tests/test_installation_controller.py")
+
+        cls.standalone_path = FIXTURES_DIR / "standalone" / "installation.yaml"
+        cls.nordwerk_path = FIXTURES_DIR / "nordwerk" / "installation.yaml"
+        cls.suedlicht_path = FIXTURES_DIR / "suedlicht" / "installation.yaml"
+        cls.swap_path = FIXTURES_DIR / "nordwerk" / "zentrale-swap" / "installation.yaml"
+
+        cls.standalone_doc = yaml.safe_load(cls.standalone_path.read_text(encoding="utf-8"))
+        cls.nordwerk_doc = yaml.safe_load(cls.nordwerk_path.read_text(encoding="utf-8"))
+        cls.suedlicht_doc = yaml.safe_load(cls.suedlicht_path.read_text(encoding="utf-8"))
+        cls.swap_doc = yaml.safe_load(cls.swap_path.read_text(encoding="utf-8"))
+        cls.default_doc = yaml.safe_load((CHART_DIR / "values.yaml").read_text(encoding="utf-8"))
+
+        cls.standalone_docs = render_chart(cls.standalone_path, release_name="sa-ctrl")
+        cls.nordwerk_docs = render_chart(cls.nordwerk_path, release_name="nw-ctrl")
+        cls.suedlicht_docs = render_chart(cls.suedlicht_path, release_name="sl-ctrl")
+        cls.swap_docs = render_chart(cls.swap_path, release_name="sw-ctrl")
+        cls.default_docs = render_chart(None, release_name="pre-ci-check")
+
+        cls.rust_env_vars = extract_rust_controller_env_vars()
+
+    def _assert_common_hardening(self, docs: list[dict[str, Any]], inst: dict[str, Any]) -> None:
+        ctrl_ns = inst["controller"]["namespace"]
+        ctrl_sa = inst["controller"]["serviceAccount"]
+        ctrl_sel = inst["controller"]["podSelector"]
+        webhook_secret = inst["controller"]["webhookSecretName"]
+
+        # 1. ServiceAccount
+        sa = one_by_kind(docs, "ServiceAccount")
+        self.assertEqual(sa["metadata"]["name"], ctrl_sa)
+        self.assertEqual(sa["metadata"]["namespace"], ctrl_ns)
+        self.assertIs(sa["automountServiceAccountToken"], True)
+
+        # 2. Deployment hardening & probes & env-var parity
+        dep = one_by_kind(docs, "Deployment")
+        self.assertEqual(dep["metadata"]["name"], "workspace-controller")
+        self.assertEqual(dep["metadata"]["namespace"], ctrl_ns)
+        self.assertEqual(dep["spec"]["replicas"], 2)
+        self.assertEqual(dep["spec"]["selector"]["matchLabels"], ctrl_sel)
+
+        pod_tmpl = dep["spec"]["template"]
+        pod_labels = pod_tmpl["metadata"]["labels"]
+        for k, v in ctrl_sel.items():
+            self.assertEqual(pod_labels.get(k), v)
+        self.assertEqual(pod_labels.get(f"{inst['labelPrefix']}/installation"), inst["name"])
+        self.assertEqual(pod_labels.get("app.kubernetes.io/part-of"), "workspace-layer")
+
+        pod_spec = pod_tmpl["spec"]
+        self.assertEqual(pod_spec["serviceAccountName"], ctrl_sa)
+        self.assertIs(pod_spec["automountServiceAccountToken"], True)
+        self.assertEqual(pod_spec["terminationGracePeriodSeconds"], 30)
+        self.assertFalse(pod_spec.get("hostNetwork", False))
+        self.assertFalse(pod_spec.get("hostPID", False))
+        self.assertFalse(pod_spec.get("hostIPC", False))
+        self.assertEqual(
+            pod_spec["securityContext"],
+            {
+                "runAsNonRoot": True,
+                "runAsUser": 65532,
+                "runAsGroup": 65532,
+                "fsGroup": 65532,
+                "seccompProfile": {"type": "RuntimeDefault"},
+            },
+        )
+
+        containers = pod_spec["containers"]
+        expected_containers = 2 if "core" in inst else 1
+        self.assertEqual(len(containers), expected_containers)
+        for ctr in containers:
+            self.assertRegex(ctr["image"], IMAGE_WITH_DIGEST_RE)
+            self.assertEqual(
+                ctr["securityContext"],
+                {
+                    "allowPrivilegeEscalation": False,
+                    "readOnlyRootFilesystem": True,
+                    "capabilities": {"drop": ["ALL"]},
+                },
+            )
+        c = containers[0]
+        self.assertEqual(c["name"], "workspace-controller")
+        self.assertEqual(c["args"], ["serve"])
+        self.assertEqual(
+            c["livenessProbe"]["httpGet"],
+            {"path": "/healthz", "port": "probes"},
+        )
+        self.assertEqual(
+            c["readinessProbe"]["httpGet"],
+            {"path": "/readyz", "port": "probes"},
+        )
+
+        # Every single env var name rendered in Deployment MUST exist verbatim in the Rust controller source!
+        envs = env_map(c)
+        unknown_envs = sorted(set(envs.keys()) - self.rust_env_vars)
+        self.assertEqual(
+            unknown_envs,
+            [],
+            f"Deployment defines env vars not read by workspace-controller Rust source: {unknown_envs}",
+        )
+        self.assertEqual(envs["POD_NAME"]["valueFrom"]["fieldRef"]["fieldPath"], "metadata.name")
+        self.assertEqual(envs["POD_NAMESPACE"]["valueFrom"]["fieldRef"]["fieldPath"], "metadata.namespace")
+        self.assertEqual(envs["WORKSPACE_CONTROLLER_INSTALLATION_NAME"]["value"], inst["name"])
+        self.assertEqual(envs["WORKSPACE_CONTROLLER_FACTORY_NAME"]["value"], inst["factory"])
+        self.assertEqual(envs["WORKSPACE_CONTROLLER_LABEL_PREFIX"]["value"], inst["labelPrefix"])
+        self.assertEqual(envs["WORKSPACE_CONTROLLER_DELIVERY_NAMESPACE"]["value"], inst["delivery"]["namespace"])
+        self.assertEqual(envs["WORKSPACE_CONTROLLER_LIFECYCLE_ENABLED"]["value"], "true")
+        self.assertEqual(envs["WORKSPACE_CONTROLLER_GROUP_SCHEME"]["value"], inst["identity"]["groupScheme"])
+        self.assertEqual(envs["WORKSPACE_CONTROLLER_IDENTITY_ADMIN_URL"]["value"], inst["identity"]["adminUrl"])
+        self.assertEqual(envs["WORKSPACE_CONTROLLER_IDENTITY_ISSUER"]["value"], inst["identity"]["issuer"])
+        self.assertEqual(envs["WORKSPACE_CONTROLLER_ENTRY_DOMAIN"]["value"], inst["entry"]["domain"])
+        self.assertEqual(envs["WORKSPACE_CONTROLLER_IDENTITY_CLIENT_ID"]["value"], inst["controller"]["identityClientId"])
+        self.assertEqual(envs["WORKSPACE_CONTROLLER_GIT_API_URL"]["value"], inst["git"]["apiUrl"])
+        self.assertEqual(envs["WORKSPACE_CONTROLLER_GIT_DECLARATION_REPO"]["value"], inst["git"]["declarationRepo"])
+        self.assertEqual(envs["WORKSPACE_CONTROLLER_GIT_STATUS_CONTEXT"]["value"], inst["git"]["statusContext"])
+        self.assertEqual(envs["WORKSPACE_CONTROLLER_WEBHOOK_SECRET_DIR"]["value"], "/var/run/nexus/webhook-secrets")
+        self.assertEqual(envs["WORKSPACE_CONTROLLER_SA_TOKEN_FILE"]["value"], "/var/run/secrets/tokens/controller-jwt")
+
+        # Mandatory read-only webhook secret + projected OIDC SA token volumes
+        vols = {v["name"]: v for v in pod_spec["volumes"]}
+        mounts = {m["name"]: m for m in c["volumeMounts"]}
+        self.assertEqual(vols["webhook-secrets"], {"name": "webhook-secrets", "secret": {"secretName": webhook_secret}})
+        self.assertTrue(mounts["webhook-secrets"]["readOnly"])
+        self.assertEqual(mounts["webhook-secrets"]["mountPath"], "/var/run/nexus/webhook-secrets")
+        sa_tok_src = vols["oidc-sa-token"]["projected"]["sources"][0]["serviceAccountToken"]
+        self.assertEqual(sa_tok_src["audience"], inst["identity"]["issuer"])
+        self.assertEqual(sa_tok_src["expirationSeconds"], 600)
+        self.assertEqual(sa_tok_src["path"], "controller-jwt")
+        self.assertTrue(mounts["oidc-sa-token"]["readOnly"])
+
+        # 3. PodDisruptionBudget
+        pdb = one_by_kind(docs, "PodDisruptionBudget")
+        self.assertEqual(pdb["metadata"]["namespace"], ctrl_ns)
+        self.assertEqual(pdb["spec"]["minAvailable"], 1)
+        self.assertEqual(pdb["spec"]["selector"]["matchLabels"], ctrl_sel)
+
+        # 4. ClusterIP Service
+        svc = one_by_kind(docs, "Service")
+        self.assertEqual(svc["metadata"]["namespace"], ctrl_ns)
+        self.assertEqual(svc["spec"]["type"], "ClusterIP")
+        self.assertEqual(svc["spec"]["selector"], ctrl_sel)
+        ports = {p["name"]: p for p in svc["spec"]["ports"]}
+        self.assertEqual(ports["webhook"]["port"], 8080)
+        self.assertEqual(ports["webhook"]["targetPort"], "webhook")
+        self.assertEqual(ports["metrics"]["port"], 8081)
+        self.assertEqual(ports["metrics"]["targetPort"], "probes")
+
+        # 5. Least-privilege RBAC (SPEC.md §5.6 items 2–4; zero cluster-admin, zero wildcards, zero cluster Secret access)
+        roles = {r["metadata"]["name"]: r for r in by_kind(docs, "Role")}
+        rbs = {rb["metadata"]["name"]: rb for rb in by_kind(docs, "RoleBinding")}
+        cr = one_by_kind(docs, "ClusterRole")
+        crb = one_by_kind(docs, "ClusterRoleBinding")
+
+        self.assertEqual(set(roles.keys()), {"workspace-controller-local", "workspace-controller-delivery"})
+        self.assertEqual(set(rbs.keys()), {"workspace-controller-local", "workspace-controller-delivery"})
+        self.assertNotEqual(cr["metadata"]["name"], "cluster-admin")
+        self.assertNotEqual(crb["roleRef"]["name"], "cluster-admin")
+
+        # No wildcard '*' anywhere in RBAC rules
+        for rbac_obj in (roles["workspace-controller-local"], roles["workspace-controller-delivery"], cr):
+            for rule in rbac_obj["rules"]:
+                for field in ("apiGroups", "resources", "verbs"):
+                    for entry in rule.get(field, []):
+                        self.assertNotIn("*", entry, f"wildcard forbidden in {rbac_obj['metadata']['name']} {field}")
+
+        # Local Role in controller.namespace: Leases, resourceNames-pinned webhook Secret (read-only), ConfigMaps (read-only)
+        local_role = roles["workspace-controller-local"]
+        self.assertEqual(local_role["metadata"]["namespace"], ctrl_ns)
+        secret_rules = [r for r in local_role["rules"] if "secrets" in r["resources"]]
+        self.assertEqual(len(secret_rules), 1)
+        self.assertEqual(secret_rules[0]["resourceNames"], [webhook_secret])
+        self.assertEqual(set(secret_rules[0]["verbs"]), {"get", "watch"})
+        lease_rules = [r for r in local_role["rules"] if "leases" in r["resources"]]
+        self.assertEqual(len(lease_rules), 1)
+        self.assertEqual(lease_rules[0]["apiGroups"], ["coordination.k8s.io"])
+        self.assertTrue({"get", "list", "watch", "create", "update", "patch"}.issubset(set(lease_rules[0]["verbs"])))
+
+        # Delivery Role in delivery.namespace: Applications/AppProjects read-only; Secrets write-only (NO get/list/watch!)
+        del_role = roles["workspace-controller-delivery"]
+        self.assertEqual(del_role["metadata"]["namespace"], inst["delivery"]["namespace"])
+        del_secret_rules = [r for r in del_role["rules"] if "secrets" in r["resources"]]
+        self.assertEqual(len(del_secret_rules), 1)
+        self.assertEqual(set(del_secret_rules[0]["verbs"]), {"create", "patch", "delete"})
+        self.assertTrue(set(del_secret_rules[0]["verbs"]).isdisjoint({"get", "list", "watch"}))
+
+        # ClusterRole: strictly read-only (`get`, `list`, `watch`), ZERO secrets, ZERO delete/write (W37)
+        for rule in cr["rules"]:
+            self.assertTrue(
+                set(rule["verbs"]).issubset({"get", "list", "watch"}),
+                f"ClusterRole must be strictly read-only, found {rule}",
+            )
+            self.assertNotIn("secrets", rule["resources"], "ClusterRole must never grant cluster-wide Secret access")
+
+        # 6. Default-deny + allow NetworkPolicies (never default-open ingress; DNS lives exclusively in CiliumNetworkPolicy)
+        nps = {np["metadata"]["name"]: np for np in by_kind(docs, "NetworkPolicy")}
+        self.assertEqual(set(nps.keys()), {"workspace-controller-default-deny", "workspace-controller-allow"})
+        deny_np = nps["workspace-controller-default-deny"]
+        self.assertEqual(deny_np["metadata"]["namespace"], ctrl_ns)
+        self.assertEqual(deny_np["spec"]["podSelector"]["matchLabels"], ctrl_sel)
+        self.assertEqual(deny_np["spec"]["policyTypes"], ["Ingress", "Egress"])
+        self.assertNotIn("ingress", deny_np["spec"])
+        self.assertNotIn("egress", deny_np["spec"])
+
+        allow_np = nps["workspace-controller-allow"]
+        for ing_rule in allow_np["spec"].get("ingress", []):
+            peers = ing_rule.get("from")
+            self.assertIsInstance(peers, list, f"NetworkPolicy ingress rule missing explicit from list: {ing_rule}")
+            self.assertGreater(len(peers), 0, f"NetworkPolicy ingress rule must not have empty from: {ing_rule}")
+            for peer in peers:
+                self.assertIsInstance(peer, dict)
+                self.assertGreater(len(peer), 0, f"NetworkPolicy ingress peer must not be empty {{}}: {ing_rule}")
+
+        # Host DNS is NEVER opened at L4 in standard NetworkPolicy (lives exclusively in CiliumNetworkPolicy L7 rules)
+        dns_ns = inst["host"]["dns"]["namespace"]
+        dns_port = inst["host"]["dns"]["port"]
+        for eg_rule in allow_np["spec"].get("egress", []):
+            ports_set = {(p.get("protocol"), p.get("port")) for p in eg_rule.get("ports", [])}
+            self.assertNotIn(("UDP", dns_port), ports_set, f"standard NetworkPolicy must not open L4 UDP DNS: {eg_rule}")
+            for peer in eg_rule.get("to", []):
+                ns_match = peer.get("namespaceSelector", {}).get("matchLabels", {}).get("kubernetes.io/metadata.name")
+                if ns_match == dns_ns:
+                    self.assertNotIn(("TCP", dns_port), ports_set, f"standard NetworkPolicy must not open L4 TCP DNS: {eg_rule}")
+
+    def test_standalone_installation_omits_all_kernel_and_spire_resources_mounts_and_envs(self) -> None:
+        for label, inst, docs in (
+            ("standalone-fixture", self.standalone_doc["installation"], self.standalone_docs),
+            ("default-values", self.default_doc["installation"], self.default_docs),
+        ):
+            with self.subTest(case=label):
+                self.assertNotIn("core", inst)
+                self._assert_common_hardening(docs, inst)
+
+                # ZERO ClusterSPIFFEID and ZERO spiffe-helper ConfigMap
+                self.assertEqual(by_kind(docs, "ClusterSPIFFEID"), [])
+                self.assertEqual(by_kind(docs, "ConfigMap"), [])
+
+                dep = one_by_kind(docs, "Deployment")
+                pod_spec = dep["spec"]["template"]["spec"]
+                self.assertEqual(len(pod_spec["containers"]), 1)
+                c = pod_spec["containers"][0]
+                envs = env_map(c)
+
+                # ZERO kernel, SPIFFE, metering, or OTLP exporter env vars
+                for name in envs:
+                    self.assertFalse(name.startswith("WORKSPACE_CONTROLLER_KERNEL_"), f"standalone leaked {name}")
+                    self.assertFalse(name.startswith("WORKSPACE_CONTROLLER_SPIFFE_"), f"standalone leaked {name}")
+                self.assertNotIn("WORKSPACE_CONTROLLER_METRICS_QUERY_URL", envs)
+                self.assertNotIn("WORKSPACE_CONTROLLER_METRICS_CA_BUNDLE_FILE", envs)
+                self.assertNotIn("WORKSPACE_CONTROLLER_USAGE_KINDS_JSON", envs)
+                self.assertNotIn("OTEL_EXPORTER_OTLP_ENDPOINT", envs)
+                self.assertNotIn("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", envs)
+
+                # ZERO SPIRE CSI or Cell key-list volumes / volumeMounts
+                for vol in pod_spec["volumes"]:
+                    self.assertNotIn("csi", vol, f"standalone must not mount CSI volume: {vol}")
+                    self.assertNotIn("spiffe", vol["name"])
+                    self.assertNotIn("kernel", vol["name"])
+                for mount in c["volumeMounts"]:
+                    self.assertNotIn("spire", mount["mountPath"])
+                    self.assertNotIn("kernel", mount["mountPath"])
+
+                # ZERO spire.spiffe.io RBAC rules
+                cr = one_by_kind(docs, "ClusterRole")
+                for rule in cr["rules"]:
+                    self.assertNotIn("spire.spiffe.io", rule["apiGroups"])
+
+                # ZERO default-open ingress AND ZERO core.kernel / core.telemetry / metricsQuery NetworkPolicy rules
+                allow_np = {np["metadata"]["name"]: np for np in by_kind(docs, "NetworkPolicy")}[
+                    "workspace-controller-allow"
+                ]
+                self.assertEqual(allow_np["spec"]["policyTypes"], ["Egress"])
+                self.assertNotIn("ingress", allow_np["spec"])
+                # Standalone egress in standard NetworkPolicy has exactly Stream control planes (8443) and Identity (2 rules; DNS is CiliumNetworkPolicy-only)
+                self.assertEqual(len(allow_np["spec"]["egress"]), 2)
+                cni_np = one_by_kind(docs, "CiliumNetworkPolicy")
+                fqdn_rules = [e for e in cni_np["spec"]["egress"] if "toFQDNs" in e]
+                self.assertEqual(len(fqdn_rules), 1)
+                self.assertEqual(
+                    fqdn_rules[0]["toFQDNs"][0]["matchName"],
+                    inst["git"]["apiUrl"].split("://", 1)[1].split("/", 1)[0].split(":", 1)[0],
+                )
+
+        # Standalone rendering MUST succeed without controller.spire.helperImage.digest
+        sa_no_helper = render_chart(
+            self.standalone_path,
+            release_name="sa-only-ctrl-digest",
+            extra_args=["--set", f"controller.image.digest={TEST_CTRL_DIGEST}"],
+            include_default_digests=False,
+        )
+        self.assertEqual(by_kind(sa_no_helper, "ClusterSPIFFEID"), [])
+        self.assertEqual(len(one_by_kind(sa_no_helper, "Deployment")["spec"]["template"]["spec"]["containers"]), 1)
+
+    def test_kernel_integrated_fixtures_wire_spire_csi_key_list_kernel_envs_spiffe_and_network_policies(self) -> None:
+        cases = (
+            ("nordwerk", self.nordwerk_doc["installation"], self.nordwerk_docs),
+            ("suedlicht", self.suedlicht_doc["installation"], self.suedlicht_docs),
+            ("zentrale-swap", self.swap_doc["installation"], self.swap_docs),
+        )
+        for label, inst, docs in cases:
+            with self.subTest(fixture=label):
+                self._assert_common_hardening(docs, inst)
+                core = inst["core"]
+                ctrl_ns = inst["controller"]["namespace"]
+                ctrl_sa = inst["controller"]["serviceAccount"]
+                ctrl_sel = inst["controller"]["podSelector"]
+
+                kern_ns, kern_svc = core["kernel"]["service"].split("/", 1)
+                tel_ns, tel_svc = core["telemetry"]["service"].split("/", 1)
+                expected_kernel_url = f"https://{kern_svc}.{kern_ns}.svc:{core['kernel']['port']}"
+                expected_tel_url = f"http://{tel_svc}.{tel_ns}.svc:{core['telemetry']['port']}"
+
+                dep = one_by_kind(docs, "Deployment")
+                pod_spec = dep["spec"]["template"]["spec"]
+                c = pod_spec["containers"][0]
+                envs = env_map(c)
+
+                # Exact kernel, SPIFFE, metering, and OTLP env vars matching Rust source constants
+                self.assertEqual(envs["WORKSPACE_CONTROLLER_KERNEL_API_URL"]["value"], expected_kernel_url)
+                self.assertEqual(envs["WORKSPACE_CONTROLLER_KERNEL_URL"]["value"], expected_kernel_url)
+                self.assertEqual(envs["WORKSPACE_CONTROLLER_KERNEL_AUTH_MODE"]["value"], "spiffe-mtls")
+                self.assertEqual(
+                    envs["WORKSPACE_CONTROLLER_KERNEL_KEY_LIST_FILE"]["value"],
+                    "/var/run/nexus/kernel-keys/key-list.json",
+                )
+                self.assertEqual(
+                    envs["WORKSPACE_CONTROLLER_SPIFFE_SVID_CERT_FILE"]["value"], "/var/run/spire/svid/svid.pem"
+                )
+                self.assertEqual(
+                    envs["WORKSPACE_CONTROLLER_SPIFFE_SVID_KEY_FILE"]["value"], "/var/run/spire/svid/svid.key"
+                )
+                self.assertEqual(
+                    envs["WORKSPACE_CONTROLLER_SPIFFE_TRUST_BUNDLE_FILE"]["value"],
+                    "/var/run/spire/svid/bundle.pem",
+                )
+                self.assertEqual(envs["WORKSPACE_CONTROLLER_SPIFFE_CONTROLLER_ID"]["value"], core["controllerSpiffeId"])
+                self.assertEqual(envs["WORKSPACE_CONTROLLER_SPIFFE_KERNEL_ID"]["value"], core["kernelSpiffeId"])
+                self.assertEqual(envs["WORKSPACE_CONTROLLER_METRICS_QUERY_URL"]["value"], core["metricsQuery"])
+                self.assertEqual(
+                    json.loads(envs["WORKSPACE_CONTROLLER_USAGE_KINDS_JSON"]["value"]),
+                    core["usageKinds"],
+                )
+                self.assertEqual(envs["OTEL_EXPORTER_OTLP_ENDPOINT"]["value"], expected_tel_url)
+                # Production mode NEVER sets loopback Bearer token envs
+                self.assertNotIn("WORKSPACE_CONTROLLER_KERNEL_BEARER_TOKEN_FILE", envs)
+
+                # SPIRE Workload API socket (csi.spiffe.io, readOnly) mounted ONLY into hardened spiffe-helper sidecar;
+                # workspace-controller reads rotating PEMs read-only from in-memory emptyDir + Cell key-list ConfigMap.
+                helper_cm = one_by_kind(docs, "ConfigMap")
+                self.assertEqual(helper_cm["metadata"]["name"], "workspace-controller-spiffe-helper")
+                self.assertEqual(helper_cm["metadata"]["namespace"], ctrl_ns)
+                hcl_conf = helper_cm["data"]["helper.conf"]
+                self.assertIn('agent_address = "/var/run/spire/sockets/spire-agent.sock"', hcl_conf)
+                self.assertIn('cert_dir = "/var/run/spire/svid"', hcl_conf)
+                self.assertIn('svid_file_name = "svid.pem"', hcl_conf)
+                self.assertIn('svid_key_file_name = "svid.key"', hcl_conf)
+                self.assertIn('svid_bundle_file_name = "bundle.pem"', hcl_conf)
+                self.assertIn("daemon_mode = true", hcl_conf)
+
+                helper_c = pod_spec["containers"][1]
+                self.assertEqual(helper_c["name"], "spiffe-helper")
+                self.assertEqual(helper_c["args"], ["-config", "/etc/spiffe-helper/helper.conf", "-daemon-mode=true"])
+                helper_mounts = {m["name"]: m for m in helper_c["volumeMounts"]}
+                self.assertEqual(
+                    helper_mounts["spiffe-workload-socket"],
+                    {"name": "spiffe-workload-socket", "mountPath": "/var/run/spire/sockets", "readOnly": True},
+                )
+                self.assertEqual(
+                    helper_mounts["spiffe-svid-files"],
+                    {"name": "spiffe-svid-files", "mountPath": "/var/run/spire/svid", "readOnly": False},
+                )
+                self.assertTrue(helper_mounts["spiffe-helper-config"]["readOnly"])
+
+                vols = {v["name"]: v for v in pod_spec["volumes"]}
+                mounts = {m["name"]: m for m in c["volumeMounts"]}
+                self.assertEqual(
+                    vols["spiffe-workload-socket"],
+                    {"name": "spiffe-workload-socket", "csi": {"driver": "csi.spiffe.io", "readOnly": True}},
+                )
+                self.assertNotIn("nodePublishSecretRef", vols["spiffe-workload-socket"]["csi"])
+                self.assertEqual(
+                    vols["spiffe-svid-files"],
+                    {"name": "spiffe-svid-files", "emptyDir": {"medium": "Memory", "sizeLimit": "1Mi"}},
+                )
+                self.assertNotIn("spiffe-workload-socket", mounts)
+                self.assertEqual(
+                    mounts["spiffe-svid-files"],
+                    {"name": "spiffe-svid-files", "mountPath": "/var/run/spire/svid", "readOnly": True},
+                )
+                self.assertEqual(vols["kernel-key-list"]["configMap"]["name"], "nexus-cell-key-list")
+                self.assertTrue(mounts["kernel-key-list"]["readOnly"])
+
+                # Controller ClusterSPIFFEID matching installation.core.controllerSpiffeId, namespace, SA, and podSelector
+                spiffe = one_by_kind(docs, "ClusterSPIFFEID")
+                self.assertEqual(spiffe["apiVersion"], "spire.spiffe.io/v1alpha1")
+                self.assertEqual(spiffe["spec"]["spiffeIDTemplate"], core["controllerSpiffeId"])
+                self.assertEqual(spiffe["spec"]["workloadSelectorTemplates"], [f"k8s:sa:{ctrl_sa}"])
+                self.assertEqual(
+                    spiffe["spec"]["namespaceSelector"]["matchLabels"],
+                    {"kubernetes.io/metadata.name": ctrl_ns},
+                )
+                self.assertEqual(spiffe["spec"]["podSelector"]["matchLabels"], ctrl_sel)
+
+                # ClusterRole includes read-only spire.spiffe.io/clusterspiffeids in kernel-integrated mode
+                cr = one_by_kind(docs, "ClusterRole")
+                spiffe_rules = [r for r in cr["rules"] if "spire.spiffe.io" in r["apiGroups"]]
+                self.assertEqual(len(spiffe_rules), 1)
+                self.assertEqual(spiffe_rules[0]["resources"], ["clusterspiffeids"])
+                self.assertEqual(set(spiffe_rules[0]["verbs"]), {"get", "list", "watch"})
+
+                # NetworkPolicy includes core.kernel + core.telemetry egress AND metrics scrape from telemetryNs
+                allow_np = {np["metadata"]["name"]: np for np in by_kind(docs, "NetworkPolicy")}[
+                    "workspace-controller-allow"
+                ]
+                egress = allow_np["spec"]["egress"]
+                self.assertTrue(
+                    any(
+                        any(
+                            peer.get("namespaceSelector", {}).get("matchLabels", {}).get("kubernetes.io/metadata.name")
+                            == kern_ns
+                            and peer.get("podSelector", {}).get("matchLabels") == core["kernel"]["podSelector"]
+                            for peer in rule.get("to", [])
+                        )
+                        and rule.get("ports") == [{"protocol": "TCP", "port": core["kernel"]["port"]}]
+                        for rule in egress
+                    ),
+                    f"{label}: missing core.kernel egress rule",
+                )
+                self.assertTrue(
+                    any(
+                        any(
+                            peer.get("namespaceSelector", {}).get("matchLabels", {}).get("kubernetes.io/metadata.name")
+                            == tel_ns
+                            and peer.get("podSelector", {}).get("matchLabels") == core["telemetry"]["podSelector"]
+                            for peer in rule.get("to", [])
+                        )
+                        and rule.get("ports") == [{"protocol": "TCP", "port": core["telemetry"]["port"]}]
+                        for rule in egress
+                    ),
+                    f"{label}: missing core.telemetry egress rule",
+                )
+
+                # Verify host.apiServerEgress & identity topology parity per fixture
+                cni_np = one_by_kind(docs, "CiliumNetworkPolicy")
+                if inst["host"]["apiServerEgress"] == "cniEntity":
+                    self.assertTrue(any(e.get("toEntities") == ["kube-apiserver"] for e in cni_np["spec"]["egress"]))
+                else:
+                    self.assertFalse(any(e.get("toEntities") == ["kube-apiserver"] for e in cni_np["spec"]["egress"]))
+                    expected_cidrs = [{"ipBlock": {"cidr": c}} for c in inst["host"]["apiServerCidrs"]]
+                    self.assertTrue(
+                        any(
+                            rule.get("to") == expected_cidrs
+                            and rule.get("ports") == [{"protocol": "TCP", "port": inst["host"]["apiServerPort"]}]
+                            for rule in egress
+                        ),
+                        f"{label}: missing apiServerCidrs NetworkPolicy egress rule",
+                    )
+
+                # Metrics query egress in CiliumNetworkPolicy: toServices for in-cluster *.svc, toFQDNs for external hosts
+                expected_metrics_host = core["metricsQuery"].split("://", 1)[1].split("/", 1)[0].split(":", 1)[0]
+                if ".svc" in expected_metrics_host:
+                    svc_name, svc_ns = expected_metrics_host.split(".", 2)[:2]
+                    self.assertTrue(
+                        any(
+                            e.get("toServices") == [{"k8sService": {"namespace": svc_ns, "serviceName": svc_name}}]
+                            for e in cni_np["spec"]["egress"]
+                        ),
+                        f"{label}: expected in-cluster metricsQuery toServices egress for {svc_ns}/{svc_name}",
+                    )
+                    self.assertFalse(
+                        any(
+                            e.get("toFQDNs") == [{"matchName": expected_metrics_host}]
+                            for e in cni_np["spec"]["egress"]
+                        ),
+                        f"{label}: in-cluster *.svc metricsQuery must not rely on broken toFQDNs",
+                    )
+                else:
+                    self.assertTrue(
+                        any(
+                            e.get("toFQDNs") == [{"matchName": expected_metrics_host}]
+                            for e in cni_np["spec"]["egress"]
+                        ),
+                        f"{label}: missing external metricsQuery toFQDNs egress rule",
+                    )
+
+    def test_single_replica_omits_pdb_and_explicit_image_repository_and_digest_override_works(self) -> None:
+        custom_digest = "sha256:" + "a" * 64
+        docs = render_chart(
+            self.standalone_path,
+            release_name="single-rep",
+            extra_args=[
+                "--set",
+                "controller.replicas=1",
+                "--set",
+                "controller.image.repository=registry.custom.example.org/ops/workspace-controller",
+                "--set",
+                "controller.image.tag=1.2.3",
+                "--set",
+                f"controller.image.digest={custom_digest}",
+            ],
+        )
+        self.assertEqual(by_kind(docs, "PodDisruptionBudget"), [])
+        dep = one_by_kind(docs, "Deployment")
+        self.assertEqual(dep["spec"]["replicas"], 1)
+        self.assertEqual(
+            dep["spec"]["template"]["spec"]["containers"][0]["image"],
+            f"registry.custom.example.org/ops/workspace-controller:1.2.3@{custom_digest}",
+        )
+
+    def test_fail_closed_on_missing_or_malformed_image_digest_and_invalid_controller_values(self) -> None:
+        # Rendering ANY installation without supplying controller.image.digest MUST fail closed
+        for label, fixture_path in (("standalone", self.standalone_path), ("nordwerk", self.nordwerk_path)):
+            with self.subTest(missing_digest=label):
+                with self.assertRaises(RuntimeError):
+                    render_chart(fixture_path, release_name="no-digest", include_default_digests=False)
+
+        # Rendering kernel-integrated spiffe-helper mode without helperImage.digest MUST fail closed
+        with self.subTest(missing_digest="kernel-missing-helper-digest"):
+            with self.assertRaises(RuntimeError):
+                render_chart(
+                    self.nordwerk_path,
+                    release_name="no-helper-digest",
+                    extra_args=["--set", f"controller.image.digest={TEST_CTRL_DIGEST}"],
+                    include_default_digests=False,
+                )
+
+        bad_set_cases = (
+            ("empty-digest", ["controller.image.digest="]),
+            ("all-zero-digest", [f"controller.image.digest=sha256:{'0' * 64}"]),
+            ("all-zero-helper-digest", [f"controller.spire.helperImage.digest=sha256:{'0' * 64}"]),
+            ("tag-instead-of-digest", ["controller.image.digest=latest"]),
+            ("short-digest", ["controller.image.digest=sha256:abcd"]),
+            ("uppercase-hex-digest", [f"controller.image.digest=sha256:{'A' * 64}"]),
+            ("repo-with-embedded-tag", ["controller.image.repository=reg.example.org/ctrl:v1"]),
+            ("zero-replicas", ["controller.replicas=0"]),
+            ("invalid-log-level", ["controller.logLevel=trace"]),
+            ("same-webhook-and-probes-port", ["controller.ports.webhook=8081", "controller.ports.probes=8081"]),
+            ("sa-token-ttl-below-600", ["controller.saTokenExpirationSeconds=599"]),
+            ("sa-token-ttl-above-900", ["controller.saTokenExpirationSeconds=901"]),
+            ("sa-token-ttl-3600", ["controller.saTokenExpirationSeconds=3600"]),
+            ("sa-token-ttl-fractional", ["controller.saTokenExpirationSeconds=600.5"]),
+            ("sa-token-ttl-bool", ["controller.saTokenExpirationSeconds=true"]),
+            ("disallowed-spire-csi-driver", ["controller.spire.csiDriver=ebs.csi.aws.com"]),
+            ("invalid-spire-mode", ["controller.spire.mode=raw-socket"]),
+            ("csi-files-with-socket-only-driver", ["controller.spire.mode=csi-files", "controller.spire.csiDriver=csi.spiffe.io"]),
+            ("csi-files-with-disallowed-driver", ["controller.spire.mode=csi-files", "controller.spire.csiDriver=ebs.csi.aws.com"]),
+            ("svid-path-outside-mount-dir", ["controller.spire.svidCertFile=/tmp/svid.pem"]),
+        )
+        for label, set_args in bad_set_cases:
+            with self.subTest(fault=label):
+                extra: list[str] = []
+                for arg in set_args:
+                    extra.extend(["--set", arg])
+                with self.assertRaises(RuntimeError, msg=f"expected Helm render failure for {label}"):
+                    render_chart(self.nordwerk_path, release_name="fail-closed", extra_args=extra)
+
+        # Empty NetworkPolicyPeer `{}` in webhookIngressFrom / metricsIngressFrom MUST fail closed
+        for field in ("webhookIngressFrom", "metricsIngressFrom"):
+            with self.subTest(fault=f"empty-peer-in-{field}"):
+                mutated = copy.deepcopy(self.standalone_doc)
+                mutated["controller"] = {"networkPolicy": {field: [{}]}}
+                with self.assertRaises(RuntimeError):
+                    render_mutated(mutated)
+
+        # Bad controllerSpiffeId (wrong trustDomain, /stream/ path, or identical to kernelSpiffeId)
+        for label, bad_id in (
+            ("wrong-trust-domain", "spiffe://other.example.org/core/workspace-controller"),
+            ("reserved-stream-prefix", "spiffe://trust.nordwerk.example.org/stream/controller"),
+            ("same-as-kernel", self.nordwerk_doc["installation"]["core"]["kernelSpiffeId"]),
+        ):
+            with self.subTest(bad_spiffe=label):
+                mutated = copy.deepcopy(self.nordwerk_doc)
+                mutated["installation"]["core"]["controllerSpiffeId"] = bad_id
+                with self.assertRaises(RuntimeError):
+                    render_mutated(mutated)
+
+        # Conflicting identity.service + identity.egressCidrs fails closed
+        with self.subTest(fault="conflicting-identity-service-and-cidrs"):
+            mutated = copy.deepcopy(self.nordwerk_doc)
+            mutated["installation"]["identity"]["egressCidrs"] = ["198.51.100.0/24"]
+            with self.assertRaises(RuntimeError):
+                render_mutated(mutated)
+
+    def test_ca_bundles_set_oidc_and_metrics_ca_envs_and_fail_closed_in_standalone(self) -> None:
+        docs = render_chart(
+            self.nordwerk_path,
+            release_name="ca-bundles",
+            extra_args=[
+                "--set",
+                "controller.caBundles.gitConfigMap=git-ca",
+                "--set",
+                "controller.caBundles.identityConfigMap=idp-ca",
+                "--set",
+                "controller.caBundles.metricsConfigMap=prom-ca",
+            ],
+        )
+        dep = one_by_kind(docs, "Deployment")
+        c = dep["spec"]["template"]["spec"]["containers"][0]
+        envs = env_map(c)
+        self.assertEqual(envs["WORKSPACE_CONTROLLER_GIT_CA_BUNDLE_FILE"]["value"], "/var/run/nexus/ca/git/ca.crt")
+        self.assertEqual(
+            envs["WORKSPACE_CONTROLLER_IDENTITY_CA_BUNDLE_FILE"]["value"], "/var/run/nexus/ca/identity/ca.crt"
+        )
+        self.assertEqual(
+            envs["WORKSPACE_CONTROLLER_OIDC_CA_BUNDLE_FILE"]["value"], "/var/run/nexus/ca/identity/ca.crt"
+        )
+        self.assertEqual(
+            envs["WORKSPACE_CONTROLLER_METRICS_CA_BUNDLE_FILE"]["value"], "/var/run/nexus/ca/metrics/ca.crt"
+        )
+        mounts = {m["name"]: m for m in c["volumeMounts"]}
+        for vol_name, path in (
+            ("git-ca-bundle", "/var/run/nexus/ca/git"),
+            ("identity-ca-bundle", "/var/run/nexus/ca/identity"),
+            ("metrics-ca-bundle", "/var/run/nexus/ca/metrics"),
+        ):
+            self.assertEqual(mounts[vol_name], {"name": vol_name, "mountPath": path, "readOnly": True})
+
+        # metricsConfigMap in standalone mode MUST fail closed
+        with self.assertRaises(RuntimeError):
+            render_chart(
+                self.standalone_path,
+                release_name="ca-standalone-fail",
+                extra_args=["--set", "controller.caBundles.metricsConfigMap=prom-ca"],
+            )
+
+    def test_spire_csi_files_mode_mounts_cert_manager_csi_without_sidecar(self) -> None:
+        docs = render_chart(
+            self.nordwerk_path,
+            release_name="csi-files",
+            extra_args=[
+                "--set",
+                f"controller.image.digest={TEST_CTRL_DIGEST}",
+                "--set",
+                "controller.spire.mode=csi-files",
+                "--set",
+                "controller.spire.csiDriver=spiffe.csi.cert-manager.io",
+                "--set",
+                "controller.spire.mountPath=/var/run/spire",
+                "--set",
+                "controller.spire.svidCertFile=/var/run/spire/tls.crt",
+                "--set",
+                "controller.spire.svidKeyFile=/var/run/spire/tls.key",
+                "--set",
+                "controller.spire.trustBundleFile=/var/run/spire/ca.crt",
+            ],
+            include_default_digests=False,
+        )
+        self.assertEqual(by_kind(docs, "ConfigMap"), [])
+        dep = one_by_kind(docs, "Deployment")
+        pod_spec = dep["spec"]["template"]["spec"]
+        self.assertEqual(len(pod_spec["containers"]), 1)
+        c = pod_spec["containers"][0]
+        envs = env_map(c)
+        self.assertEqual(envs["WORKSPACE_CONTROLLER_SPIFFE_SVID_CERT_FILE"]["value"], "/var/run/spire/tls.crt")
+        self.assertEqual(envs["WORKSPACE_CONTROLLER_SPIFFE_SVID_KEY_FILE"]["value"], "/var/run/spire/tls.key")
+        self.assertEqual(envs["WORKSPACE_CONTROLLER_SPIFFE_TRUST_BUNDLE_FILE"]["value"], "/var/run/spire/ca.crt")
+        vols = {v["name"]: v for v in pod_spec["volumes"]}
+        self.assertEqual(
+            vols["spiffe-workload-svid"],
+            {"name": "spiffe-workload-svid", "csi": {"driver": "spiffe.csi.cert-manager.io", "readOnly": True}},
+        )
+
+    def test_network_policy_explicit_ingress_peers_and_oidc_token_endpoint_override(self) -> None:
+        mutated = copy.deepcopy(self.standalone_doc)
+        mutated["controller"] = {
+            "oidcTokenEndpoint": "https://sso-token.example.net:8443/oauth2/token",
+            "networkPolicy": {
+                "webhookIngressFrom": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "git-gw"}}}],
+                "metricsIngressFrom": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "obs-prom"}}}],
+            },
+        }
+        docs = render_mutated(mutated)
+        allow_np = {np["metadata"]["name"]: np for np in by_kind(docs, "NetworkPolicy")}["workspace-controller-allow"]
+        self.assertEqual(allow_np["spec"]["policyTypes"], ["Ingress", "Egress"])
+        self.assertEqual(len(allow_np["spec"]["ingress"]), 2)
+        self.assertEqual(
+            allow_np["spec"]["ingress"][0]["from"],
+            [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "git-gw"}}}],
+        )
+        self.assertEqual(
+            allow_np["spec"]["ingress"][1]["from"],
+            [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "obs-prom"}}}],
+        )
+        cni_np = one_by_kind(docs, "CiliumNetworkPolicy")
+        dns_names = [
+            entry["matchName"]
+            for rule in cni_np["spec"]["egress"]
+            for tp in rule.get("toPorts", [])
+            for entry in tp.get("rules", {}).get("dns", [])
+            if "matchName" in entry
+        ]
+        self.assertIn("sso-token.example.net", dns_names)
+        self.assertTrue(
+            any(
+                e.get("toFQDNs") == [{"matchName": "sso-token.example.net"}]
+                and e.get("toPorts") == [{"ports": [{"port": "8443", "protocol": "TCP"}]}]
+                for e in cni_np["spec"]["egress"]
+            )
+        )
+
+        # In-cluster *.svc OIDC token endpoint override renders toServices instead of toFQDNs
+        mutated_svc = copy.deepcopy(self.standalone_doc)
+        mutated_svc["controller"] = {"oidcTokenEndpoint": "http://token-proxy.auth-ns.svc:8080/token"}
+        docs_svc = render_mutated(mutated_svc)
+        cni_svc = one_by_kind(docs_svc, "CiliumNetworkPolicy")
+        self.assertTrue(
+            any(
+                e.get("toServices") == [{"k8sService": {"namespace": "auth-ns", "serviceName": "token-proxy"}}]
+                and e.get("toPorts") == [{"ports": [{"port": "8080", "protocol": "TCP"}]}]
+                for e in cni_svc["spec"]["egress"]
+            )
+        )
+
+    def test_standard_namespaces_with_custom_selectors_strip_values_yaml_placeholders(self) -> None:
+        mutated = copy.deepcopy(self.nordwerk_doc)
+        mutated["installation"]["host"]["dns"]["namespace"] = "kube-system"
+        mutated["installation"]["host"]["dns"]["podSelector"] = {"app.kubernetes.io/name": "coredns"}
+        mutated["installation"]["controller"]["namespace"] = "workspace-controller"
+        mutated["installation"]["controller"]["podSelector"] = {"custom.example.org/app": "reconciler"}
+        mutated["installation"]["identity"]["service"] = "id-system/idp-http"
+        mutated["installation"]["identity"]["podSelector"] = {"custom.example.org/app": "keycloak"}
+
+        docs = render_mutated(mutated)
+        dep = one_by_kind(docs, "Deployment")
+        self.assertEqual(dep["spec"]["selector"]["matchLabels"], {"custom.example.org/app": "reconciler"})
+        cni_np = one_by_kind(docs, "CiliumNetworkPolicy")
+        dns_rule = cni_np["spec"]["egress"][0]
+        self.assertEqual(
+            dns_rule["toEndpoints"][0]["matchLabels"],
+            {
+                "k8s:io.kubernetes.pod.namespace": "kube-system",
+                "k8s:app.kubernetes.io/name": "coredns",
+            },
+        )
+        allow_np = {np["metadata"]["name"]: np for np in by_kind(docs, "NetworkPolicy")}["workspace-controller-allow"]
+        id_egress = [
+            rule
+            for rule in allow_np["spec"]["egress"]
+            if any(
+                p.get("namespaceSelector", {}).get("matchLabels", {}).get("kubernetes.io/metadata.name") == "id-system"
+                for p in rule.get("to", [])
+            )
+        ]
+        self.assertEqual(len(id_egress), 1)
+        self.assertEqual(
+            id_egress[0]["to"][0]["podSelector"]["matchLabels"],
+            {"custom.example.org/app": "keycloak"},
+        )
+
+    def test_w7_zero_leaks_and_structural_isomorphism_across_disjoint_controller_manifests(self) -> None:
+        nw_ctrl = [d for d in self.nordwerk_docs if d.get("kind") in CONTROLLER_KINDS]
+        sl_ctrl = [d for d in self.suedlicht_docs if d.get("kind") in CONTROLLER_KINDS]
+        nw_text = yaml.safe_dump_all(nw_ctrl, sort_keys=True, width=10_000)
+        sl_text = yaml.safe_dump_all(sl_ctrl, sort_keys=True, width=10_000)
+
+        for forbidden in (
+            "suedlicht",
+            "reconcile-ns",
+            "layer-agent-sa",
+            "example.invalid",
+            "id-system",
+            "node-dns",
+            "dns-system",
+        ):
+            self.assertNotIn(forbidden, nw_text)
+        for forbidden in (
+            "nordwerk",
+            "ws-ctrl",
+            "ws-controller-sa",
+            "example.invalid",
+            "id-system",
+            "idp-core",
+            "kube-dns",
+            "app.kubernetes.io/name: workspace-controller",
+        ):
+            self.assertNotIn(forbidden, sl_text)
+
+        # Structural W7 isomorphism on two completely disjoint installations sharing cniEntity + in-cluster identity
+        alpha = copy.deepcopy(self.nordwerk_doc)
+        alpha["installation"]["labelPrefix"] = "ws.alpha.example.org"
+        alpha["installation"]["controller"]["podSelector"] = {"ws.alpha.example.org/role": "controller"}
+        alpha["installation"]["identity"]["podSelector"] = {"ws.alpha.example.org/app": "idp-core"}
+        alpha["installation"]["core"]["kernel"]["podSelector"] = {"ws.alpha.example.org/app": "kernel-node"}
+        alpha["installation"]["core"]["telemetry"]["podSelector"] = {"ws.alpha.example.org/app": "otel-collector"}
+
+        beta = copy.deepcopy(self.nordwerk_doc)
+        beta["installation"]["name"] = "solaris-us"
+        beta["installation"]["factory"] = "solaris"
+        beta["installation"]["labelPrefix"] = "ws.solaris.example.net"
+        beta["installation"]["delivery"]["namespace"] = "cd-solaris"
+        beta["installation"]["controller"]["namespace"] = "ctrl-solaris"
+        beta["installation"]["controller"]["serviceAccount"] = "solaris-sa"
+        beta["installation"]["controller"]["identityClientId"] = "solaris-client"
+        beta["installation"]["controller"]["webhookSecretName"] = "solaris-hook"
+        beta["installation"]["controller"]["podSelector"] = {"ws.solaris.example.net/role": "reconciler"}
+        beta["installation"]["identity"]["issuer"] = "https://id.solaris.example.net/realms/solaris"
+        beta["installation"]["identity"]["adminUrl"] = "https://id.solaris.example.net/admin/realms/solaris"
+        beta["installation"]["identity"]["service"] = "auth-solaris/authn-svc"
+        beta["installation"]["identity"]["podSelector"] = {"ws.solaris.example.net/app": "authn-pod"}
+        beta["installation"]["git"]["declarationRepo"] = "https://git.solaris.example.net/solaris/decls.git"
+        beta["installation"]["git"]["apiUrl"] = "https://git.solaris.example.net/api/v1"
+        beta["installation"]["git"]["statusContext"] = "solaris-ws"
+        beta["installation"]["registry"]["url"] = "https://reg.solaris.example.net"
+        beta["installation"]["entry"]["domain"] = "streams.solaris.example.net"
+        beta["installation"]["core"]["kernel"]["service"] = "k-solaris/k-api"
+        beta["installation"]["core"]["kernel"]["podSelector"] = {"ws.solaris.example.net/app": "k-node"}
+        beta["installation"]["core"]["telemetry"]["service"] = "obs-solaris/obs-svc"
+        beta["installation"]["core"]["telemetry"]["podSelector"] = {"ws.solaris.example.net/app": "obs-pod"}
+        beta["installation"]["core"]["trustDomain"] = "trust.solaris.example.net"
+        beta["installation"]["core"]["kernelSpiffeId"] = "spiffe://trust.solaris.example.net/core/k"
+        beta["installation"]["core"]["controllerSpiffeId"] = "spiffe://trust.solaris.example.net/core/ctrl"
+        beta["installation"]["core"]["metricsQuery"] = "https://prom.solaris.example.net/api/v1/query"
+        for rk in ("0", "1"):
+            beta["installation"]["rings"][rk]["vclusterChart"] = beta["installation"]["rings"][rk]["vclusterChart"].replace(
+                "registry.nordwerk.example.org", "reg.solaris.example.net"
+            )
+            beta["installation"]["rings"][rk]["boundaryChart"] = beta["installation"]["rings"][rk]["boundaryChart"].replace(
+                "registry.nordwerk.example.org", "reg.solaris.example.net"
+            )
+
+        alpha_ctrl = [d for d in render_mutated(alpha) if d.get("kind") in CONTROLLER_KINDS]
+        beta_ctrl = [d for d in render_mutated(beta) if d.get("kind") in CONTROLLER_KINDS]
+        self.assertEqual([d["kind"] for d in alpha_ctrl], [d["kind"] for d in beta_ctrl])
+        self.assertEqual(len(alpha_ctrl), 15)
+
+        beta_text = yaml.safe_dump_all(beta_ctrl, sort_keys=True, width=10_000)
+        for leaked in ("nordwerk", "ws-ctrl", "ws-controller-sa", "idp-core", "kern-sys", "kernel-api", "obs-sys"):
+            self.assertNotIn(leaked, beta_text)
+
+        def canonicalize_node(node: Any, replacements: list[tuple[str, str]]) -> Any:
+            if isinstance(node, str):
+                out = node
+                for old, new in replacements:
+                    out = out.replace(old, new)
+                return out
+            if isinstance(node, list):
+                return [canonicalize_node(item, replacements) for item in node]
+            if isinstance(node, dict):
+                return {
+                    canonicalize_node(k, replacements): canonicalize_node(v, replacements)
+                    for k, v in node.items()
+                }
+            return node
+
+        def canonicalize(docs: list[dict[str, Any]], replacements: list[tuple[str, str]]) -> Any:
+            ordered = sorted(replacements, key=lambda kv: len(kv[0]), reverse=True)
+            return canonicalize_node(docs, ordered)
+
+        alpha_canon = canonicalize(
+            alpha_ctrl,
+            [
+                ("spiffe://trust.nordwerk.example.org/core/workspace-controller", "<CTRL_SPIFFE>"),
+                ("spiffe://trust.nordwerk.example.org/core/kernel", "<KERN_SPIFFE>"),
+                ("https://id.nordwerk.example.org/realms/nordwerk", "<IDP_ISSUER>"),
+                ("https://id.nordwerk.example.org/admin/realms/nordwerk", "<IDP_ADMIN>"),
+                ("https://git.nordwerk.example.org/nordwerk/declarations.git", "<GIT_REPO>"),
+                ("https://git.nordwerk.example.org/api/v1", "<GIT_API>"),
+                ("https://metrics.nordwerk.example.org/api/v1/query", "<METRICS_QUERY>"),
+                ("metrics.nordwerk.example.org", "<METRICS_HOST>"),
+                ("registry.nordwerk.example.org", "<REG_HOST>"),
+                ("id.nordwerk.example.org", "<IDP_HOST>"),
+                ("git.nordwerk.example.org", "<GIT_HOST>"),
+                ("streams.nordwerk.example.org", "<ENTRY_DOMAIN>"),
+                ("trust.nordwerk.example.org", "<TRUST_DOMAIN>"),
+                ("ws.alpha.example.org/role", "<CTRL_SEL_KEY>"),
+                ("ws.alpha.example.org/app", "<APP_SEL_KEY>"),
+                ("ws.alpha.example.org", "<LABEL_PREFIX>"),
+                ("nordwerk-ws-controller", "<IDP_CLIENT>"),
+                ("nordwerk-eu", "<INST_NAME>"),
+                ("ws-controller-sa", "<CTRL_SA>"),
+                ("git-hook-hmac", "<WEBHOOK_SECRET>"),
+                ("ws-ctrl", "<CTRL_NS>"),
+                ("argocd-sys", "<DELIVERY_NS>"),
+                ("id-sys", "<IDP_NS>"),
+                ("idp-core", "<IDP_APP>"),
+                ("kern-sys", "<KERN_NS>"),
+                ("kernel-api", "<KERN_SVC>"),
+                ("kernel-node", "<KERN_APP>"),
+                ("obs-sys", "<OTEL_NS>"),
+                ("otel-collector", "<OTEL_SVC>"),
+                ("nordwerk", "<FACTORY>"),
+            ],
+        )
+        # Normalize the two fixture-specific literal values that are shorter substrings (`controller`, `workspace`)
+        for doc in alpha_canon:
+            for env in (
+                doc.get("spec", {})
+                .get("template", {})
+                .get("spec", {})
+                .get("containers", [{}])[0]
+                .get("env", [])
+            ):
+                if env.get("name") == "WORKSPACE_CONTROLLER_GIT_STATUS_CONTEXT":
+                    env["value"] = "<STATUS_CTX>"
+        beta_canon = canonicalize(
+            beta_ctrl,
+            [
+                ("spiffe://trust.solaris.example.net/core/ctrl", "<CTRL_SPIFFE>"),
+                ("spiffe://trust.solaris.example.net/core/k", "<KERN_SPIFFE>"),
+                ("https://id.solaris.example.net/realms/solaris", "<IDP_ISSUER>"),
+                ("https://id.solaris.example.net/admin/realms/solaris", "<IDP_ADMIN>"),
+                ("https://git.solaris.example.net/solaris/decls.git", "<GIT_REPO>"),
+                ("https://git.solaris.example.net/api/v1", "<GIT_API>"),
+                ("https://prom.solaris.example.net/api/v1/query", "<METRICS_QUERY>"),
+                ("prom.solaris.example.net", "<METRICS_HOST>"),
+                ("reg.solaris.example.net", "<REG_HOST>"),
+                ("id.solaris.example.net", "<IDP_HOST>"),
+                ("git.solaris.example.net", "<GIT_HOST>"),
+                ("streams.solaris.example.net", "<ENTRY_DOMAIN>"),
+                ("trust.solaris.example.net", "<TRUST_DOMAIN>"),
+                ("ws.solaris.example.net/role", "<CTRL_SEL_KEY>"),
+                ("ws.solaris.example.net/app", "<APP_SEL_KEY>"),
+                ("ws.solaris.example.net", "<LABEL_PREFIX>"),
+                ("solaris-client", "<IDP_CLIENT>"),
+                ("solaris-us", "<INST_NAME>"),
+                ("solaris-ws", "<STATUS_CTX>"),
+                ("solaris-sa", "<CTRL_SA>"),
+                ("solaris-hook", "<WEBHOOK_SECRET>"),
+                ("ctrl-solaris", "<CTRL_NS>"),
+                ("cd-solaris", "<DELIVERY_NS>"),
+                ("auth-solaris", "<IDP_NS>"),
+                ("authn-svc", "<IDP_APP>"),
+                ("authn-pod", "<IDP_APP>"),
+                ("k-solaris", "<KERN_NS>"),
+                ("k-api", "<KERN_SVC>"),
+                ("k-node", "<KERN_APP>"),
+                ("obs-solaris", "<OTEL_NS>"),
+                ("obs-svc", "<OTEL_SVC>"),
+                ("obs-pod", "<OTEL_SVC>"),
+                ("reconciler", "controller"),
+                ("solaris", "<FACTORY>"),
+            ],
+        )
+        self.assertEqual(alpha_canon, beta_canon)
+
+    def test_containerfile_pins_all_from_digests_matches_deps_txt_and_hardens_runtime(self) -> None:
+        self.assertTrue(CONTAINERFILE_PATH.is_file(), "missing controller/Containerfile")
+        self.assertTrue(DOCKERIGNORE_PATH.is_file(), "missing controller/Containerfile.dockerignore")
+        cf_text = CONTAINERFILE_PATH.read_text(encoding="utf-8")
+
+        self.assertTrue(
+            any(line.strip() == "# Feature: WS-INST-1" for line in cf_text.splitlines()),
+            "controller/Containerfile must declare `# Feature: WS-INST-1`",
+        )
+
+        # Parse rust-toolchain.toml channel
+        tc = tomllib.loads(RUST_TOOLCHAIN_PATH.read_text(encoding="utf-8"))
+        rust_ver = tc["toolchain"]["channel"]
+
+        # Parse every FROM image and cross-check against deps.txt (including >= 7-day age & pass status)
+        from_refs = [m.group(1) for line in cf_text.splitlines() if (m := FROM_RE.match(line))]
+        self.assertEqual(len(from_refs), 2, f"expected multi-stage builder + distroless runtime, got {from_refs}")
+
+        today = datetime.now(timezone.utc).date()
+        dep_entries, dep_findings = CHECK_RULES.parse_deps_ledger(REPO_ROOT, today)
+        self.assertEqual(dep_findings, [], [f.format() for f in dep_findings])
+        image_deps = {e.name: e for e in dep_entries if e.kind == "image"}
+
+        for idx, ref in enumerate(from_refs):
+            self.assertRegex(ref, IMAGE_WITH_DIGEST_RE, f"FROM stage {idx} must be pinned by @sha256: {ref!r}")
+            repo_name, pin_val = _normalize_docker_image_name(ref)
+            self.assertIn(repo_name, image_deps, f"Containerfile FROM image {repo_name!r} missing from deps.txt")
+            dep = image_deps[repo_name]
+            self.assertEqual(dep.pin, pin_val, f"Containerfile FROM {ref!r} differs from deps.txt pin {dep.pin!r}")
+            self.assertEqual(dep.status, "pass")
+            self.assertGreaterEqual(today - dep.release_date, timedelta(days=7))
+
+        # Builder matches rust-toolchain.toml; runtime is distroless nonroot
+        self.assertIn(f"rust:{rust_ver}-slim-trixie@sha256:", from_refs[0])
+        self.assertIn("gcr.io/distroless/cc-debian13:nonroot@sha256:", from_refs[1])
+
+        # Reproducible build & runtime hardening checks
+        self.assertIn("ARG SOURCE_DATE_EPOCH", cf_text)
+        self.assertIn(f"ENV RUSTUP_TOOLCHAIN={rust_ver}", cf_text)
+        self.assertRegex(cf_text, r"cargo\s+build\s+--locked\s+--release\s+--bin\s+workspace-controller")
+        self.assertIn("USER 65532:65532", cf_text)
+        self.assertIn('ENTRYPOINT ["/usr/local/bin/workspace-controller"]', cf_text)
+        self.assertIn('CMD ["serve"]', cf_text)
+        # Zero apt-get / curl / wget instructions in Containerfile
+        instruction_text = "\n".join(
+            line for line in cf_text.splitlines() if line.strip() and not line.lstrip().startswith("#")
+        )
+        for forbidden in ("apt-get", "curl ", "wget "):
+            self.assertNotIn(forbidden, instruction_text)
+
+        # Makefile defines controller-image outside pre-ci
+        mk_text = MAKEFILE_PATH.read_text(encoding="utf-8")
+        self.assertRegex(mk_text, r"(?m)^controller-image:")
+        pre_ci_line = next(line for line in mk_text.splitlines() if line.startswith("pre-ci:"))
+        self.assertNotIn("controller-image", pre_ci_line)
+
+
+if __name__ == "__main__":
+    unittest.main()

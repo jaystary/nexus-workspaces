@@ -1,0 +1,6 @@
+# Feature: WS-INST-1. Build context filter for controller/Containerfile (sources only, zero build outputs).
+*
+!Cargo.toml
+!Cargo.lock
+!crates
+**/target
