@@ -4,9 +4,13 @@
 
 Parses rendered `charts/installation/templates/alerts.yaml` (`monitoring.coreos.com/v1`
 `PrometheusRule`), verifies PromQL syntax and required metadata across all six host
-scaling ceilings of `SPEC.md` §10.5, and evaluates every alerting rule against
-parameterized synthetic Prometheus time-series to prove that each ceiling alarm fires
-when breached and stays silent when healthy.
+scaling ceilings of `SPEC.md` §10.5 plus the `absent()` telemetry-signal guard, and
+evaluates every alerting rule against product-faithful synthetic Prometheus time-series
+to prove that each alarm fires when breached and stays silent when healthy.
+
+shortcut: Uses a deterministic offline PromQL subset evaluator (without `rate()` window-edge
+extrapolation) so CI has zero unapproved external binary dependencies; replace or pair with
+pinned `promtool test rules` once Prometheus is admitted through the maintenance gate.
 """
 
 from __future__ import annotations
@@ -47,16 +51,38 @@ REQUIRED_CEILINGS: dict[str, tuple[str, ...]] = {
     ),
 }
 
-REQUIRED_ALERT_NAMES: tuple[str, ...] = tuple(
+SIGNAL_HEALTH_CEILING_ID = "ceiling-0-telemetry-signal-health"
+SIGNAL_HEALTH_ALERT_NAME = "WorkspaceHostCeilingMetricsAbsent"
+
+REQUIRED_THRESHOLD_ALERT_NAMES: tuple[str, ...] = tuple(
     name for names in REQUIRED_CEILINGS.values() for name in names
+)
+REQUIRED_ALERT_NAMES: tuple[str, ...] = (SIGNAL_HEALTH_ALERT_NAME,) + REQUIRED_THRESHOLD_ALERT_NAMES
+
+# Real product histogram bucket bounds (seconds)
+ARGOCD_RECONCILE_BUCKETS: tuple[str, ...] = ("0.25", "0.5", "1", "2", "4", "8", "16", "+Inf")
+APISERVER_LATENCY_BUCKETS: tuple[str, ...] = (
+    "0.005",
+    "0.025",
+    "0.05",
+    "0.1",
+    "0.25",
+    "0.5",
+    "1",
+    "2",
+    "5",
+    "10",
+    "+Inf",
 )
 
 PROM_LABEL_NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
-PROM_DURATION_RE = re.compile(r"^(?:([0-9]+)y)?(?:([0-9]+)w)?(?:([0-9]+)d)?(?:([0-9]+)h)?(?:([0-9]+)m)?(?:([0-9]+)s)?(?:([0-9]+)ms)?$")
+PROM_DURATION_RE = re.compile(
+    r"^(?:([0-9]+)y)?(?:([0-9]+)w)?(?:([0-9]+)d)?(?:([0-9]+)h)?(?:([0-9]+)m)?(?:([0-9]+)s)?(?:([0-9]+)ms)?$"
+)
 PROM_ALERT_NAME_RE = re.compile(r"^[A-Z][A-Za-z0-9_]+$")
 
 _AGGREGATORS: frozenset[str] = frozenset({"sum", "min", "max", "avg", "count"})
-_FUNCTIONS: frozenset[str] = frozenset({"rate", "histogram_quantile", "clamp_min", "clamp_max"})
+_FUNCTIONS: frozenset[str] = frozenset({"rate", "histogram_quantile", "clamp_min", "clamp_max", "absent"})
 _COMPARISON_OPS: frozenset[str] = frozenset({"==", "!=", "<=", ">=", "<", ">"})
 
 _DURATION_MULTIPLIERS: tuple[tuple[int, float], ...] = (
@@ -143,7 +169,6 @@ def _tokenize_promql(expr: str) -> list[_Tok]:
             pass
         elif kind == "STR":
             inner = raw[1:-1]
-            # Decode standard PromQL string escapes without unicode_escape surprises.
             unescaped = (
                 inner.replace(r"\\", "\\")
                 .replace(r"\"", '"')
@@ -329,7 +354,6 @@ class _PromQLParser:
         if tok.kind == "IDENT":
             ident = tok.value
             ident_lower = ident.lower()
-            # Aggregation operator: sum/min/max/avg/count [by|without (...)] (expr) [by|without (...)]
             if ident_lower in _AGGREGATORS and (
                 self.peek(1).kind == "("
                 or self._is_kw("by", 1)
@@ -349,7 +373,6 @@ class _PromQLParser:
                     labels = self._parse_label_list()
                 return ("aggr", ident_lower, mode, labels, arg)
 
-            # Function call: rate(...), histogram_quantile(...), clamp_min(...), clamp_max(...)
             if self.peek(1).kind == "(":
                 fn_name = self.eat("IDENT").value
                 if fn_name not in _FUNCTIONS:
@@ -364,7 +387,6 @@ class _PromQLParser:
                 self.eat(")")
                 return ("call", fn_name, tuple(args))
 
-            # Metric selector
             metric_name = self.eat("IDENT").value
             matchers = self._parse_matchers() if self.peek().kind == "{" else ()
             if self.peek().kind == "RANGE":
@@ -395,6 +417,57 @@ def extract_top_level_threshold(ast: tuple[Any, ...]) -> tuple[str, float] | Non
     return None
 
 
+def strip_top_level_threshold(expr: str) -> tuple[str, str, float]:
+    """Strips the outer comparison `OP THRESHOLD` from an alert PromQL expression.
+
+    Returns `(metric_expr, comparator, threshold)` so the load-ceiling harness can derive
+    its live measurement PromQL queries directly from the rendered PrometheusRule (M8).
+    """
+    ast = parse_promql(expr)
+    top = extract_top_level_threshold(ast)
+    if top is None:
+        raise PromQLSyntaxError(f"expression has no top-level numeric threshold: {expr!r}")
+    op, threshold = top
+    # Find the top-level comparison operator outside parentheses/braces/quotes.
+    depth = 0
+    in_quote: str | None = None
+    escaped = False
+    i = 0
+    n = len(expr)
+    split_pos: int | None = None
+    while i < n:
+        ch = expr[i]
+        if escaped:
+            escaped = False
+            i += 1
+            continue
+        if in_quote is not None:
+            if ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+            i += 1
+            continue
+        if ch in {'"', "'"}:
+            in_quote = ch
+        elif ch in "({[":
+            depth += 1
+        elif ch in ")}]":
+            depth -= 1
+        elif depth == 0 and expr.startswith(op, i):
+            # Ensure we don't match `=` inside `==` or `>` inside `>=`
+            next_ch = expr[i + len(op) : i + len(op) + 1]
+            prev_ch = expr[i - 1 : i] if i > 0 else ""
+            if len(op) == 2 or (next_ch not in {"=", "~"} and prev_ch not in {"=", "!", "<", ">"}):
+                split_pos = i
+        i += 1
+    if split_pos is None:
+        raise PromQLSyntaxError(f"unable to locate top-level operator {op!r} in {expr!r}")
+    metric_expr = expr[:split_pos].strip()
+    parse_promql(metric_expr)
+    return metric_expr, op, threshold
+
+
 # ---------------------------------------------------------------------------
 # Deterministic Synthetic Time-Series PromQL Evaluator
 # ---------------------------------------------------------------------------
@@ -408,10 +481,14 @@ class Sample:
 class TimeSeries:
     metric: str
     labels: dict[str, str]
-    samples: tuple[tuple[float, float], ...]  # ((timestamp_sec, value), ...)
+    samples: tuple[tuple[float, float], ...]
 
 
-def _labels_key(labels: dict[str, str], include: tuple[str, ...] | None = None, exclude: set[str] | None = None) -> tuple[tuple[str, str], ...]:
+def _labels_key(
+    labels: dict[str, str],
+    include: tuple[str, ...] | None = None,
+    exclude: set[str] | None = None,
+) -> tuple[tuple[str, str], ...]:
     if include is not None:
         return tuple(sorted((k, labels.get(k, "")) for k in include if k in labels))
     skip = exclude or set()
@@ -487,7 +564,6 @@ def _eval_rate(range_series: list[tuple[dict[str, str], list[tuple[float, float]
             if curr[1] >= prev[1]:
                 inc += curr[1] - prev[1]
             else:
-                # Prometheus counter reset semantics.
                 inc += curr[1]
         out.append(Sample(labels={k: v for k, v in labels.items() if k != "__name__"}, value=inc / dt))
     return out
@@ -544,6 +620,18 @@ def _eval_histogram_quantile(phi: float, vec: list[Sample]) -> list[Sample]:
             prev_count = count
         results.append(Sample(labels=label_maps[key], value=est))
     return results
+
+
+def _absent_labels_from_ast(arg_ast: tuple[Any, ...]) -> dict[str, str]:
+    """Mirrors Prometheus absent(): copies exact `=` label matchers from a vector selector."""
+    if arg_ast[0] != "vector":
+        return {}
+    matchers = arg_ast[2]
+    out: dict[str, str] = {}
+    for key, op, val in matchers:
+        if op == "=" and key != "__name__":
+            out[key] = val
+    return out
 
 
 def _match_key_for_sample(sample: Sample, mods: dict[str, Any]) -> tuple[tuple[str, str], ...]:
@@ -612,6 +700,15 @@ def _eval_node(node: tuple[Any, ...], dataset: list[TimeSeries], eval_time: floa
         return ("range_result", out_range)
     if kind == "call":
         fn_name, args = node[1], node[2]
+        if fn_name == "absent":
+            if len(args) != 1:
+                raise PromQLEvalError("absent() requires exactly 1 instant-vector argument")
+            vec = _eval_node(args[0], dataset, eval_time)
+            if not isinstance(vec, list):
+                raise PromQLEvalError("absent() argument must evaluate to an instant vector")
+            if vec:
+                return []
+            return [Sample(labels=_absent_labels_from_ast(args[0]), value=1.0)]
         if fn_name == "rate":
             if len(args) != 1:
                 raise PromQLEvalError("rate() requires exactly 1 range-vector argument")
@@ -692,13 +789,11 @@ def _eval_binop(op: str, mods: dict[str, Any], lhs: Any, rhs: Any) -> Any:
     is_cmp = op in _COMPARISON_OPS
     bool_mod = bool(mods["bool"])
 
-    # Scalar-Scalar
     if isinstance(lhs, float) and isinstance(rhs, float):
         if is_cmp:
             return 1.0 if _eval_compare(op, lhs, rhs) else 0.0
         return _eval_arith(op, lhs, rhs)
 
-    # Vector-Scalar
     if isinstance(lhs, list) and isinstance(rhs, float):
         out: list[Sample] = []
         for s in lhs:
@@ -713,7 +808,6 @@ def _eval_binop(op: str, mods: dict[str, Any], lhs: Any, rhs: Any) -> Any:
                 out.append(Sample(labels=clean, value=_eval_arith(op, s.value, rhs)))
         return out
 
-    # Scalar-Vector
     if isinstance(lhs, float) and isinstance(rhs, list):
         out = []
         for s in rhs:
@@ -728,11 +822,9 @@ def _eval_binop(op: str, mods: dict[str, Any], lhs: Any, rhs: Any) -> Any:
                 out.append(Sample(labels=clean, value=_eval_arith(op, lhs, s.value)))
         return out
 
-    # Vector-Vector
     if not (isinstance(lhs, list) and isinstance(rhs, list)):
         raise PromQLEvalError(f"invalid operands for {op}: {type(lhs)} and {type(rhs)}")
 
-    # Set operators: and, or, unless
     if op == "and":
         rhs_keys = {_match_key_for_sample(s, mods) for s in rhs}
         return [s for s in lhs if _match_key_for_sample(s, mods) in rhs_keys]
@@ -747,7 +839,6 @@ def _eval_binop(op: str, mods: dict[str, Any], lhs: Any, rhs: Any) -> Any:
                 out.append(s)
         return out
 
-    # Arithmetic / comparison vector matching
     group_mode = mods["group_mode"]
     group_labels: tuple[str, ...] = mods["group_labels"]
 
@@ -848,11 +939,19 @@ def _extract_rules(prom_rule_doc: dict[str, Any]) -> list[dict[str, Any]]:
     return rules
 
 
+def _delivery_pod_selector_prom_labels(installation: dict[str, Any]) -> dict[str, str]:
+    sel = installation["delivery"]["podSelector"]
+    return {
+        f"label_{sanitize_prom_label_prefix(k)}": str(v)
+        for k, v in sorted(sel.items())
+    }
+
+
 def validate_prometheus_rule(
     prom_rule_doc: dict[str, Any],
     installation: dict[str, Any],
 ) -> tuple[dict[str, dict[str, Any]], list[str]]:
-    """Validates PrometheusRule schema, installation scoping, PromQL syntax, and all 6 ceilings."""
+    """Validates PrometheusRule schema, installation scoping, PromQL syntax, signal guard, and all 6 ceilings."""
     violations: list[str] = []
     rules_by_name: dict[str, dict[str, Any]] = {}
 
@@ -867,6 +966,7 @@ def validate_prometheus_rule(
     expected_del_ns = installation["delivery"]["namespace"]
     label_prefix = installation["labelPrefix"]
     prom_prefix = sanitize_prom_label_prefix(label_prefix)
+    del_pod_labels = _delivery_pod_selector_prom_labels(installation)
 
     meta = prom_rule_doc.get("metadata", {})
     if not isinstance(meta, dict):
@@ -899,6 +999,7 @@ def validate_prometheus_rule(
         violations.append("PROMRULE_RULES_EMPTY: spec.groups must contain at least one alerting rule")
         return rules_by_name, sorted(violations)
 
+    allowed_ceiling_ids = set(REQUIRED_CEILINGS) | {SIGNAL_HEALTH_CEILING_ID}
     seen_ceilings: dict[str, set[str]] = {}
     for idx, rule in enumerate(raw_rules):
         alert_name = rule.get("alert")
@@ -910,7 +1011,6 @@ def validate_prometheus_rule(
             continue
         rules_by_name[alert_name] = rule
 
-        # Validate `for` duration
         for_dur = rule.get("for")
         if not isinstance(for_dur, str):
             violations.append(f"RULE_{alert_name}_FOR: missing string 'for' duration")
@@ -920,7 +1020,6 @@ def validate_prometheus_rule(
             except PromQLSyntaxError as exc:
                 violations.append(f"RULE_{alert_name}_FOR: {exc}")
 
-        # Validate labels
         labels = rule.get("labels")
         if not isinstance(labels, dict):
             violations.append(f"RULE_{alert_name}_LABELS: labels must be a mapping")
@@ -931,7 +1030,7 @@ def validate_prometheus_rule(
             if not isinstance(lv, str) or not lv:
                 violations.append(f"RULE_{alert_name}_LABEL_VAL: label {lk!r} must be a non-empty string")
         ceiling_id = labels.get("ceiling_id")
-        if ceiling_id not in REQUIRED_CEILINGS:
+        if ceiling_id not in allowed_ceiling_ids:
             violations.append(f"RULE_{alert_name}_CEILING_ID: unknown or missing ceiling_id {ceiling_id!r}")
         else:
             seen_ceilings.setdefault(ceiling_id, set()).add(alert_name)
@@ -941,7 +1040,6 @@ def validate_prometheus_rule(
         if not isinstance(lbl_threshold, str):
             violations.append(f"RULE_{alert_name}_THRESHOLD_LABEL: missing labels.threshold")
 
-        # Validate annotations
         annotations = rule.get("annotations")
         if not isinstance(annotations, dict):
             violations.append(f"RULE_{alert_name}_ANNOTATIONS: annotations must be a mapping")
@@ -955,7 +1053,6 @@ def validate_prometheus_rule(
                 f"RULE_{alert_name}_VORSCHLAG: unmeasured starting threshold must carry Vorschlag status"
             )
 
-        # Validate PromQL expression syntax & threshold parity
         expr = rule.get("expr")
         if not isinstance(expr, str) or not expr.strip():
             violations.append(f"RULE_{alert_name}_EXPR: missing PromQL expr")
@@ -973,7 +1070,10 @@ def validate_prometheus_rule(
             )
         else:
             _cmp_op, expr_threshold = top_cmp
-            for meta_src, meta_val in (("labels.threshold", lbl_threshold), ("annotations.threshold", annotations.get("threshold"))):
+            for meta_src, meta_val in (
+                ("labels.threshold", lbl_threshold),
+                ("annotations.threshold", annotations.get("threshold")),
+            ):
                 if isinstance(meta_val, str):
                     try:
                         parsed_meta = float(meta_val)
@@ -985,13 +1085,24 @@ def validate_prometheus_rule(
                                 f"RULE_{alert_name}_THRESHOLD_MISMATCH: expr threshold {expr_threshold} "
                                 f"!= {meta_src} {meta_val!r}"
                             )
+            # B1 guard: Argo CD argocd_app_reconcile max finite bucket is 16s; threshold must be < 16s.
+            if alert_name == "WorkspaceDeliverySyncLagHigh" and expr_threshold >= 16.0:
+                violations.append(
+                    f"B1_UNREACHABLE_ARGOCD_BUCKET: threshold {expr_threshold} >= 16s max finite bucket of argocd_app_reconcile"
+                )
 
-        # Installation-parameter scoping checks (W7)
-        if alert_name in REQUIRED_CEILINGS["ceiling-1-delivery-controller"]:
+        # Installation-parameter scoping checks (W7, M6, H2)
+        if alert_name in REQUIRED_CEILINGS["ceiling-1-delivery-controller"] or alert_name == SIGNAL_HEALTH_ALERT_NAME:
             if f'namespace="{expected_del_ns}"' not in expr:
                 violations.append(
                     f"W7_DELIVERY_SCOPE_{alert_name}: expr must filter on installation.delivery.namespace={expected_del_ns!r}"
                 )
+        if alert_name == "WorkspaceDeliveryControllerMemoryHigh":
+            for pk, pv in del_pod_labels.items():
+                if f'{pk}="{pv}"' not in expr:
+                    violations.append(
+                        f"M6_DELIVERY_POD_SELECTOR: expr must scope to delivery.podSelector ({pk}={pv!r})"
+                    )
         if alert_name == "WorkspaceControlPlaneCapacityShareHigh":
             if 'priority_class="workspace-control-plane"' not in expr or 'namespace=~"stream-.*"' not in expr:
                 violations.append(
@@ -1002,8 +1113,18 @@ def validate_prometheus_rule(
                 violations.append(
                     f"W7_LABEL_PREFIX_SCOPE_{alert_name}: expr must key labels to installation.labelPrefix ({prom_prefix})"
                 )
+        if alert_name == "WorkspaceOwnNodePoolsUnderutilized":
+            if f'label_{prom_prefix}_pool!=""' not in expr or 'label_karpenter_sh_nodepool=~"workspace-own-.*"' not in expr:
+                violations.append(
+                    "H2_OWN_POOL_NODE_MATCH: WorkspaceOwnNodePoolsUnderutilized must match "
+                    f"label_{prom_prefix}_pool and WS3b Karpenter NodePool workspace-own-*"
+                )
 
-    # Ensure ALL 6 SPEC.md §10.5 ceilings and all required alert rules exist
+    if SIGNAL_HEALTH_ALERT_NAME not in seen_ceilings.get(SIGNAL_HEALTH_CEILING_ID, set()):
+        violations.append(
+            f"W42_MISSING_SIGNAL_GUARD: missing absent-signal guard {SIGNAL_HEALTH_ALERT_NAME!r}"
+        )
+
     for ceiling_id, expected_alerts in REQUIRED_CEILINGS.items():
         present = seen_ceilings.get(ceiling_id, set())
         for alert_name in expected_alerts:
@@ -1031,8 +1152,9 @@ def _histogram_series(
 
 
 def build_healthy_dataset(installation: dict[str, Any], *, eval_time: float = 1000.0) -> list[TimeSeries]:
-    """Builds a synthetic healthy-cluster Prometheus dataset parameterized from `installation`."""
+    """Builds a product-faithful healthy-cluster Prometheus dataset parameterized from `installation`."""
     del_ns = installation["delivery"]["namespace"]
+    del_pod_labels = _delivery_pod_selector_prom_labels(installation)
     prom_prefix = sanitize_prom_label_prefix(installation["labelPrefix"])
     lbl_stream = f"label_{prom_prefix}_stream"
     lbl_pool = f"label_{prom_prefix}_pool"
@@ -1041,7 +1163,15 @@ def build_healthy_dataset(installation: dict[str, Any], *, eval_time: float = 10
 
     ds: list[TimeSeries] = []
 
-    # Ceiling 1a: delivery controller memory at 60% of 1 GiB limit (healthy <= 0.80)
+    # Ceiling 1a: delivery controller pod (60% of 1 GiB limit -> healthy) PLUS an unrelated
+    # pod in delivery.namespace at 95% memory to prove delivery.podSelector scoping excludes it (M6).
+    ds.append(
+        TimeSeries(
+            metric="kube_pod_labels",
+            labels={"namespace": del_ns, "pod": "delivery-ctrl-0", **del_pod_labels},
+            samples=((eval_time, 1.0),),
+        )
+    )
     ds.append(
         TimeSeries(
             metric="container_memory_working_set_bytes",
@@ -1056,30 +1186,72 @@ def build_healthy_dataset(installation: dict[str, Any], *, eval_time: float = 10
             samples=((eval_time, 1_000_000_000.0),),
         )
     )
+    ds.append(
+        TimeSeries(
+            metric="kube_pod_labels",
+            labels={"namespace": del_ns, "pod": "unrelated-redis-0", "label_app_kubernetes_io_name": "redis"},
+            samples=((eval_time, 1.0),),
+        )
+    )
+    ds.append(
+        TimeSeries(
+            metric="container_memory_working_set_bytes",
+            labels={"namespace": del_ns, "pod": "unrelated-redis-0", "container": "redis", "image": "mirror/redis:1"},
+            samples=((eval_time, 950_000_000.0),),
+        )
+    )
+    ds.append(
+        TimeSeries(
+            metric="kube_pod_container_resource_limits",
+            labels={"namespace": del_ns, "pod": "unrelated-redis-0", "container": "redis", "resource": "memory"},
+            samples=((eval_time, 1_000_000_000.0),),
+        )
+    )
 
-    # Ceiling 1b: delivery sync lag p95 ~ 4.8s (healthy <= 30s)
+    # Ceiling 1b: Argo CD real buckets {0.25, 0.5, 1, 2, 4, 8, 16, +Inf} -> healthy p95 ~ 1.8s (<= 8s).
     ds.extend(
         _histogram_series(
             "argocd_app_reconcile_bucket",
             {"namespace": del_ns},
-            [("1", 50.0), ("5", 98.0), ("10", 100.0), ("30", 100.0), ("60", 100.0), ("+Inf", 100.0)],
+            [
+                ("0.25", 20.0),
+                ("0.5", 45.0),
+                ("1", 80.0),
+                ("2", 96.0),
+                ("4", 99.0),
+                ("8", 100.0),
+                ("16", 100.0),
+                ("+Inf", 100.0),
+            ],
             t0=t0,
             t1=eval_time,
         )
     )
 
-    # Ceiling 2: host kube-apiserver watch latency p99 ~ 0.099s (healthy <= 0.5s)
+    # Ceiling 2: real kube-apiserver latency buckets -> healthy p99 ~ 0.098s (<= 0.5s).
     ds.extend(
         _histogram_series(
             "apiserver_watch_cache_read_wait_seconds_bucket",
             {"resource": "pods"},
-            [("0.05", 80.0), ("0.1", 99.5), ("0.5", 100.0), ("1.0", 100.0), ("+Inf", 100.0)],
+            [
+                ("0.005", 30.0),
+                ("0.025", 65.0),
+                ("0.05", 85.0),
+                ("0.1", 99.5),
+                ("0.25", 100.0),
+                ("0.5", 100.0),
+                ("1", 100.0),
+                ("2", 100.0),
+                ("5", 100.0),
+                ("10", 100.0),
+                ("+Inf", 100.0),
+            ],
             t0=t0,
             t1=eval_time,
         )
     )
 
-    # Host allocatable capacity: 4 shared/cp nodes (8 CPU, 16 GiB each = 32 CPU, 64 GiB) + 4 own nodes (4 CPU, 8 GiB each = 16 CPU, 32 GiB) -> total 48 CPU, 96 GiB
+    # Host allocatable capacity: 4 shared/cp nodes (8 CPU, 16 GiB each = 32 CPU, 64 GiB) + 4 own nodes (4 CPU, 8 GiB each = 16 CPU, 32 GiB) -> 48 CPU, 96 GiB
     for idx in range(1, 5):
         node_name = f"host-node-{idx}"
         ds.append(TimeSeries("kube_node_status_allocatable", {"node": node_name, "resource": "cpu"}, ((eval_time, 8.0),)))
@@ -1091,7 +1263,7 @@ def build_healthy_dataset(installation: dict[str, Any], *, eval_time: float = 10
             )
         )
 
-    # Ceiling 3: Stream control planes: 6 active Streams x (0.5 CPU, 1 GiB) = 3 CPU / 48 = 6.25%, 6 GiB / 96 = 6.25% (healthy <= 0.20)
+    # Ceiling 3 & 6: 6 active/draining Streams + 1 sleeping + 1 detached.
     active_streams = [
         ("alpha", "shared", "active"),
         ("beta", "shared", "draining"),
@@ -1141,12 +1313,12 @@ def build_healthy_dataset(installation: dict[str, Any], *, eval_time: float = 10
     ds.append(TimeSeries("aws_vpc_subnet_available_ip_addresses", {"subnet_id": "subnet-az-a"}, ((eval_time, 1024.0),)))
     ds.append(TimeSeries("aws_vpc_subnet_available_ip_addresses", {"subnet_id": "subnet-az-b"}, ((eval_time, 940.0),)))
 
-    # Ceiling 5b: 4 own-pool nodes (3 at 75% util, 1 at 25% util -> 1/4 = 0.25 underutilized <= 0.50)
+    # Ceiling 5b: 4 own-pool nodes carrying exact WS3b NodePool labels (workspace-own-<stream> + <prefix>/pool=<stream>)
     own_node_specs = [
         ("own-node-1", "own-01", 3.0, 6.0),  # 75% CPU & mem
         ("own-node-2", "own-02", 3.0, 6.0),  # 75% CPU & mem
-        ("own-node-3", "own-03", 1.0, 6.4),  # 25% CPU, 80% mem -> max=80% (>= 50%, NOT underutilized!)
-        ("own-node-4", "own-04", 1.0, 2.0),  # 25% CPU & mem -> underutilized
+        ("own-node-3", "own-03", 1.0, 6.4),  # 25% CPU, 80% mem -> max=80% (>= 50%)
+        ("own-node-4", "own-04", 1.0, 2.0),  # 25% CPU & mem -> underutilized (1/4 = 0.25 <= 0.50)
     ]
     for node_name, s_name, req_cpu, req_mem_gib in own_node_specs:
         ns = f"stream-{s_name}"
@@ -1154,7 +1326,12 @@ def build_healthy_dataset(installation: dict[str, Any], *, eval_time: float = 10
         ds.append(
             TimeSeries(
                 "kube_node_labels",
-                {"node": node_name, lbl_stream: s_name, "label_karpenter_sh_nodepool": f"stream-{s_name}"},
+                {
+                    "node": node_name,
+                    lbl_pool: s_name,
+                    lbl_stream: s_name,
+                    "label_karpenter_sh_nodepool": f"workspace-own-{s_name}",
+                },
                 ((eval_time, 1.0),),
             )
         )
@@ -1197,7 +1374,7 @@ def build_breach_dataset(
     *,
     eval_time: float = 1000.0,
 ) -> list[TimeSeries]:
-    """Mutates a healthy dataset so ONLY `target_alert` breaches its §10.5 ceiling."""
+    """Mutates a healthy dataset so ONLY `target_alert` breaches its ceiling/guard."""
     ds = copy.deepcopy(build_healthy_dataset(installation, eval_time=eval_time))
     del_ns = installation["delivery"]["namespace"]
     prom_prefix = sanitize_prom_label_prefix(installation["labelPrefix"])
@@ -1206,8 +1383,16 @@ def build_breach_dataset(
     lbl_life = f"label_{prom_prefix}_lifecycle"
     t0 = eval_time - 300.0
 
+    if target_alert == SIGNAL_HEALTH_ALERT_NAME:
+        # Simulate missing EC2 DescribeSubnets exporter -> ONLY WorkspaceHostCeilingMetricsAbsent fires!
+        return [ts for ts in ds if ts.metric != "aws_vpc_subnet_available_ip_addresses"]
+
     if target_alert == "WorkspaceDeliveryControllerMemoryHigh":
-        ds = [ts for ts in ds if ts.metric != "container_memory_working_set_bytes"]
+        ds = [
+            ts
+            for ts in ds
+            if not (ts.metric == "container_memory_working_set_bytes" and ts.labels.get("pod") == "delivery-ctrl-0")
+        ]
         ds.append(
             TimeSeries(
                 metric="container_memory_working_set_bytes",
@@ -1218,12 +1403,22 @@ def build_breach_dataset(
         return ds
 
     if target_alert == "WorkspaceDeliverySyncLagHigh":
+        # Real Argo CD buckets {0.25..16, +Inf}: 15% of reconciles land in (8, 16] -> p95 ~ 13.33s (> 8s, <= 16s).
         ds = [ts for ts in ds if ts.metric != "argocd_app_reconcile_bucket"]
         ds.extend(
             _histogram_series(
                 "argocd_app_reconcile_bucket",
                 {"namespace": del_ns},
-                [("1", 10.0), ("5", 30.0), ("10", 50.0), ("30", 80.0), ("60", 100.0), ("+Inf", 100.0)],
+                [
+                    ("0.25", 5.0),
+                    ("0.5", 15.0),
+                    ("1", 30.0),
+                    ("2", 50.0),
+                    ("4", 70.0),
+                    ("8", 85.0),
+                    ("16", 100.0),
+                    ("+Inf", 100.0),
+                ],
                 t0=t0,
                 t1=eval_time,
             )
@@ -1231,12 +1426,25 @@ def build_breach_dataset(
         return ds
 
     if target_alert == "WorkspaceHostApiserverWatchLatencyHigh":
+        # Real kube-apiserver buckets: 5% land in (0.5, 1] -> p99 = 0.9s (> 0.5s).
         ds = [ts for ts in ds if ts.metric != "apiserver_watch_cache_read_wait_seconds_bucket"]
         ds.extend(
             _histogram_series(
                 "apiserver_watch_cache_read_wait_seconds_bucket",
                 {"resource": "pods"},
-                [("0.05", 50.0), ("0.1", 80.0), ("0.5", 95.0), ("1.0", 100.0), ("+Inf", 100.0)],
+                [
+                    ("0.005", 10.0),
+                    ("0.025", 25.0),
+                    ("0.05", 50.0),
+                    ("0.1", 70.0),
+                    ("0.25", 85.0),
+                    ("0.5", 95.0),
+                    ("1", 100.0),
+                    ("2", 100.0),
+                    ("5", 100.0),
+                    ("10", 100.0),
+                    ("+Inf", 100.0),
+                ],
                 t0=t0,
                 t1=eval_time,
             )
@@ -1244,7 +1452,6 @@ def build_breach_dataset(
         return ds
 
     if target_alert == "WorkspaceControlPlaneCapacityShareHigh":
-        # Push control-plane CPU requests on stream-alpha to 12.0 CPU (total 14.5 / 48 = 30.2% > 20%).
         ds = [
             ts
             for ts in ds
@@ -1273,8 +1480,6 @@ def build_breach_dataset(
         return ds
 
     if target_alert == "WorkspaceOwnNodePoolsCountHigh":
-        # Add 18 sleeping own-pool Streams -> total active/draining/sleeping own pools = 4 + 18 = 22 (> 20),
-        # while active/draining Stream count stays at 6 (< 20).
         for idx in range(5, 23):
             s_name = f"own-{idx:02d}"
             ds.append(
@@ -1287,7 +1492,6 @@ def build_breach_dataset(
         return ds
 
     if target_alert == "WorkspaceOwnNodePoolsUnderutilized":
-        # Make own-node-1 idle (0 pods) and own-node-2 low utilization (20%) alongside own-node-4 (25%) -> 3/4 = 0.75 (> 0.50).
         ds = [
             ts
             for ts in ds
@@ -1307,22 +1511,21 @@ def build_breach_dataset(
             TimeSeries(
                 "kube_pod_container_resource_requests",
                 {"namespace": "stream-own-02", "pod": "workload-own-02-0", "container": "app", "resource": "cpu"},
-                ((eval_time, 0.8),),  # 20% CPU
+                ((eval_time, 0.8),),
             )
         )
         ds.append(
             TimeSeries(
                 "kube_pod_container_resource_requests",
                 {"namespace": "stream-own-02", "pod": "workload-own-02-0", "container": "app", "resource": "memory"},
-                ((eval_time, 1.6 * (1024**3)),),  # 20% mem
+                ((eval_time, 1.6 * (1024**3)),),
             )
         )
         return ds
 
     if target_alert == "WorkspaceActiveStreamsCeilingNear":
-        # Add 14 active shared-pool Streams -> total active/draining Streams = 6 + 14 = 20 (>= 20),
-        # while own-pool count stays at 4 (<= 20).
-        for idx in range(1, 15):
+        # Add 15 active shared-pool Streams -> total active/draining = 6 + 15 = 21 (> 20).
+        for idx in range(1, 16):
             s_name = f"shared-act-{idx:02d}"
             ds.append(
                 TimeSeries(
@@ -1342,7 +1545,7 @@ def evaluate_seeded_alerts(
     *,
     eval_time: float = 1000.0,
 ) -> AlertEvalReport:
-    """Validates PrometheusRule metadata/PromQL and proves every §10.5 alert fires on seeded breach."""
+    """Validates PrometheusRule metadata/PromQL and proves every W42 alert fires on seeded breach."""
     rules_by_name, violations = validate_prometheus_rule(prom_rule_doc, installation)
     parsed_asts: dict[str, tuple[Any, ...]] = {}
     for alert_name, rule in rules_by_name.items():
@@ -1399,7 +1602,7 @@ def evaluate_seeded_alerts(
             )
         if not breach_fired:
             violations.append(
-                f"W42_BREACH_NOT_DETECTED_{alert_name}: alert failed to fire when synthetic ceiling breach was injected"
+                f"W42_BREACH_NOT_DETECTED_{alert_name}: alert failed to fire when synthetic breach was injected"
             )
         if spurious:
             violations.append(
@@ -1429,7 +1632,10 @@ def evaluate_seeded_alerts(
             }
         )
     )
-    all_ceilings_ok = set(ceilings_covered) == set(REQUIRED_CEILINGS)
+    signal_guard_ok = any(
+        outcome.alert == SIGNAL_HEALTH_ALERT_NAME and outcome.passed for outcome in per_rule
+    )
+    all_ceilings_ok = set(ceilings_covered) == set(REQUIRED_CEILINGS) and signal_guard_ok
     passed = not violations and all_ceilings_ok and len(per_rule) == len(REQUIRED_ALERT_NAMES)
 
     return AlertEvalReport(

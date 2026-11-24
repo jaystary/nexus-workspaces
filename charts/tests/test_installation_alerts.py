@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # Feature: WS10b
-"""Offline PrometheusRule schema, W7/W18/W42 seeded threshold firing, boundary, and planted-fault tests
-for charts/installation/templates/alerts.yaml.
+"""Offline PrometheusRule schema, W7/W18/W42 seeded threshold firing, full 8-rule boundary,
+absent-signal guard, limit-less delivery fallback, and planted-fault tests for
+charts/installation/templates/alerts.yaml.
 """
 
 from __future__ import annotations
@@ -41,7 +42,6 @@ CHECK_RULES = _load_module("nexus_ws10b_check_rules", CHECK_RULES_PATH)
 ALERT_EVAL = _load_module("nexus_ws10b_alert_eval", ALERT_EVAL_PATH)
 
 
-# Strict Draft 2020-12 JSON Schema for monitoring.coreos.com/v1 PrometheusRule
 PROMETHEUS_RULE_SCHEMA: dict[str, Any] = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "type": "object",
@@ -142,6 +142,9 @@ def _canonicalize_alert_for_w7(text: str, installation: dict[str, Any]) -> str:
         (installation["delivery"]["namespace"], "<DELIVERY_NS>"),
         (tel_ns, "<TELEMETRY_NS>"),
     ]
+    for idx, (k, v) in enumerate(sorted(installation["delivery"]["podSelector"].items())):
+        prom_k = "label_" + re.sub(r"[^a-zA-Z0-9_]", "_", k)
+        replacements.append((f'{prom_k}="{v}"', f'label_<DEL_SEL_KEY_{idx}>="<DEL_SEL_VAL_{idx}>"'))
     out = text
     for old, new in sorted(replacements, key=lambda kv: len(kv[0]), reverse=True):
         out = out.replace(old, new)
@@ -195,7 +198,6 @@ class InstallationAlertsChartTests(unittest.TestCase):
                     self.assertTrue(outcome.breach_fired, f"{label}/{outcome.alert} did not fire on seeded breach")
                     self.assertEqual(outcome.spurious_alerts_on_breach, ())
 
-        # Strictness: unknown PrometheusRule spec field must fail schema validation.
         bad_rule = copy.deepcopy(self.nordwerk_rule)
         bad_rule["spec"]["unknownField"] = True
         self.assertTrue(list(self.prom_validator.iter_errors(bad_rule)))
@@ -204,9 +206,16 @@ class InstallationAlertsChartTests(unittest.TestCase):
         nw_text = yaml.safe_dump(self.nordwerk_rule, sort_keys=True, width=10_000)
         sl_text = yaml.safe_dump(self.suedlicht_rule, sort_keys=True, width=10_000)
 
-        for forbidden in ("suedlicht", "deploy-ctrl", "tele-sys", "mesh_suedlicht", "example.invalid"):
+        for forbidden in ("suedlicht", "deploy-ctrl", "tele-sys", "mesh_suedlicht", "delivery-agent", "example.invalid"):
             self.assertNotIn(forbidden, nw_text)
-        for forbidden in ("nordwerk", "argocd-sys", "obs-sys", "ws_nordwerk", "example.invalid"):
+        for forbidden in (
+            "nordwerk",
+            "argocd-sys",
+            "obs-sys",
+            "ws_nordwerk",
+            "argocd-application-controller",
+            "example.invalid",
+        ):
             self.assertNotIn(forbidden, sl_text)
 
         self.assertEqual(self.nordwerk_rule["metadata"]["namespace"], "obs-sys")
@@ -227,23 +236,145 @@ class InstallationAlertsChartTests(unittest.TestCase):
 
         nw_rules = {r["alert"]: r for r in self.nordwerk_rule["spec"]["groups"][0]["rules"]}
         sw_rules = {r["alert"]: r for r in self.swap_rule["spec"]["groups"][0]["rules"]}
+        delivery_scoped = set(ALERT_EVAL.REQUIRED_CEILINGS["ceiling-1-delivery-controller"]) | {
+            ALERT_EVAL.SIGNAL_HEALTH_ALERT_NAME
+        }
         for alert_name in ALERT_EVAL.REQUIRED_ALERT_NAMES:
-            if alert_name in ALERT_EVAL.REQUIRED_CEILINGS["ceiling-1-delivery-controller"]:
+            if alert_name in delivery_scoped:
                 self.assertIn('namespace="argocd-sys"', nw_rules[alert_name]["expr"])
                 self.assertIn('namespace="gitops-alt"', sw_rules[alert_name]["expr"])
                 self.assertNotIn("argocd-sys", sw_rules[alert_name]["expr"])
             else:
                 self.assertEqual(nw_rules[alert_name], sw_rules[alert_name])
+        self.assertIn('label_app_kubernetes_io_component="gitops-reconciler"', sw_rules["WorkspaceDeliveryControllerMemoryHigh"]["expr"])
+        self.assertNotIn("argocd-application-controller", sw_rules["WorkspaceDeliveryControllerMemoryHigh"]["expr"])
 
-    def test_exact_threshold_boundaries_and_memory_cp_breach(self) -> None:
+    def test_delivery_memory_limitless_fallback_and_absent_signal_guard_for_all_signals(self) -> None:
         inst = self.nordwerk_doc["installation"]
         rules = {r["alert"]: r for r in self.nordwerk_rule["spec"]["groups"][0]["rules"]}
 
-        # Control-plane capacity share must also fire on memory-only breach (> 20% memory, CPU healthy).
-        ds_mem = copy.deepcopy(ALERT_EVAL.build_healthy_dataset(inst))
+        # M6: Argo CD default has NO container memory limit; 4 GiB fallback must fire above 3.2 GiB (0.80 * 4 GiB).
+        ds_nolimit = [
+            ts
+            for ts in ALERT_EVAL.build_healthy_dataset(inst)
+            if not (ts.metric == "kube_pod_container_resource_limits" and ts.labels.get("pod") == "delivery-ctrl-0")
+        ]
+        # 2.0 GiB without limit -> 0.50 <= 0.80 -> silent
+        ds_nolimit_ok = [
+            ts
+            for ts in ds_nolimit
+            if not (ts.metric == "container_memory_working_set_bytes" and ts.labels.get("pod") == "delivery-ctrl-0")
+        ]
+        ds_nolimit_ok.append(
+            ALERT_EVAL.TimeSeries(
+                "container_memory_working_set_bytes",
+                {"namespace": "argocd-sys", "pod": "delivery-ctrl-0", "container": "controller", "image": "mirror/delivery:1"},
+                ((1000.0, 2.0 * (1024**3)),),
+            )
+        )
+        self.assertEqual(
+            ALERT_EVAL.evaluate_promql(rules["WorkspaceDeliveryControllerMemoryHigh"]["expr"], ds_nolimit_ok),
+            [],
+        )
+        # 3.5 GiB without limit -> 0.875 > 0.80 -> fires!
+        ds_nolimit_high = [
+            ts
+            for ts in ds_nolimit
+            if not (ts.metric == "container_memory_working_set_bytes" and ts.labels.get("pod") == "delivery-ctrl-0")
+        ]
+        ds_nolimit_high.append(
+            ALERT_EVAL.TimeSeries(
+                "container_memory_working_set_bytes",
+                {"namespace": "argocd-sys", "pod": "delivery-ctrl-0", "container": "controller", "image": "mirror/delivery:1"},
+                ((1000.0, 3.5 * (1024**3)),),
+            )
+        )
+        fired_fallback = ALERT_EVAL.evaluate_promql(rules["WorkspaceDeliveryControllerMemoryHigh"]["expr"], ds_nolimit_high)
+        self.assertEqual(len(fired_fallback), 1)
+        self.assertAlmostEqual(fired_fallback[0].value, 0.875, places=4)
+
+        # H3: Dropping ANY ONE of the 6 core telemetry metrics fires WorkspaceHostCeilingMetricsAbsent!
+        for dropped_metric in (
+            "container_memory_working_set_bytes",
+            "argocd_app_reconcile_bucket",
+            "apiserver_watch_cache_read_wait_seconds_bucket",
+            "kube_node_status_allocatable",
+            "aws_vpc_subnet_available_ip_addresses",
+            "kube_namespace_labels",
+        ):
+            with self.subTest(missing_signal=dropped_metric):
+                ds_missing = [ts for ts in ALERT_EVAL.build_healthy_dataset(inst) if ts.metric != dropped_metric]
+                res = ALERT_EVAL.evaluate_promql(rules["WorkspaceHostCeilingMetricsAbsent"]["expr"], ds_missing)
+                self.assertTrue(res, f"WorkspaceHostCeilingMetricsAbsent failed to fire when {dropped_metric} is absent")
+
+    def test_exact_threshold_boundaries_for_all_eight_threshold_rules(self) -> None:
+        inst = self.nordwerk_doc["installation"]
+        rules = {r["alert"]: r for r in self.nordwerk_rule["spec"]["groups"][0]["rules"]}
+        prom_prefix = ALERT_EVAL.sanitize_prom_label_prefix(inst["labelPrefix"])
+        del_ns = inst["delivery"]["namespace"]
+
+        # 1a. Delivery controller memory ratio: 0.80 silent vs 0.801 fires
+        for mem_bytes, should_fire in ((800_000_000.0, False), (801_000_000.0, True)):
+            ds = [
+                ts
+                for ts in ALERT_EVAL.build_healthy_dataset(inst)
+                if not (ts.metric == "container_memory_working_set_bytes" and ts.labels.get("pod") == "delivery-ctrl-0")
+            ]
+            ds.append(
+                ALERT_EVAL.TimeSeries(
+                    "container_memory_working_set_bytes",
+                    {"namespace": del_ns, "pod": "delivery-ctrl-0", "container": "controller", "image": "mirror/delivery:1"},
+                    ((1000.0, mem_bytes),),
+                )
+            )
+            res = ALERT_EVAL.evaluate_promql(rules["WorkspaceDeliveryControllerMemoryHigh"]["expr"], ds)
+            self.assertEqual(bool(res), should_fire, f"delivery_mem={mem_bytes}")
+
+        # 1b. Delivery reconcile duration p95 (Argo CD real buckets): exact 8.0s silent vs 8.4s fires
+        for b8, b16, should_fire in ((95.0, 100.0, False), (94.0, 100.0, True)):
+            ds = ALERT_EVAL._histogram_series(
+                "argocd_app_reconcile_bucket",
+                {"namespace": del_ns},
+                [("0.25", 10.0), ("0.5", 20.0), ("1", 40.0), ("2", 60.0), ("4", 80.0), ("8", b8), ("16", b16), ("+Inf", 100.0)],
+            )
+            res = ALERT_EVAL.evaluate_promql(rules["WorkspaceDeliverySyncLagHigh"]["expr"], ds)
+            self.assertEqual(bool(res), should_fire, f"argocd_b8={b8}")
+
+        # 2. Host apiserver watch latency p99: exact 0.5s silent vs > 0.5s fires
+        for b05, should_fire in ((99.0, False), (98.0, True)):
+            ds = ALERT_EVAL._histogram_series(
+                "apiserver_watch_cache_read_wait_seconds_bucket",
+                {"resource": "pods"},
+                [("0.005", 10.0), ("0.025", 30.0), ("0.05", 50.0), ("0.1", 70.0), ("0.25", 90.0), ("0.5", b05), ("1", 100.0), ("+Inf", 100.0)],
+            )
+            res = ALERT_EVAL.evaluate_promql(rules["WorkspaceHostApiserverWatchLatencyHigh"]["expr"], ds)
+            self.assertEqual(bool(res), should_fire, f"apiserver_b05={b05}")
+
+        # 3. Control-plane capacity share: exact 0.20 (9.6/48 CPU) silent vs 0.205 fires; also memory-only breach
+        for alpha_cpu, should_fire in ((7.1, False), (7.5, True)):  # other 5 streams = 2.5 CPU -> 9.6/48=0.20 vs 10.0/48=0.208
+            ds = [
+                ts
+                for ts in ALERT_EVAL.build_healthy_dataset(inst)
+                if not (
+                    ts.metric == "kube_pod_container_resource_requests"
+                    and ts.labels.get("namespace") == "stream-alpha"
+                    and ts.labels.get("resource") == "cpu"
+                )
+            ]
+            ds.append(
+                ALERT_EVAL.TimeSeries(
+                    "kube_pod_container_resource_requests",
+                    {"namespace": "stream-alpha", "pod": "vc-alpha-0", "container": "vcluster", "resource": "cpu"},
+                    ((1000.0, alpha_cpu),),
+                )
+            )
+            res = ALERT_EVAL.evaluate_promql(rules["WorkspaceControlPlaneCapacityShareHigh"]["expr"], ds)
+            self.assertEqual(bool(res), should_fire, f"cp_alpha_cpu={alpha_cpu}")
+
+        # Memory-only breach on ceiling 3
         ds_mem = [
             ts
-            for ts in ds_mem
+            for ts in ALERT_EVAL.build_healthy_dataset(inst)
             if not (
                 ts.metric == "kube_pod_container_resource_requests"
                 and ts.labels.get("namespace") == "stream-alpha"
@@ -254,22 +385,55 @@ class InstallationAlertsChartTests(unittest.TestCase):
             ALERT_EVAL.TimeSeries(
                 "kube_pod_container_resource_requests",
                 {"namespace": "stream-alpha", "pod": "vc-alpha-0", "container": "vcluster", "resource": "memory"},
-                ((1000.0, 22.0 * (1024**3)),),  # 27 / 96 GiB = 28.1% > 20%
+                ((1000.0, 22.0 * (1024**3)),),
             )
         )
-        fired = ALERT_EVAL.evaluate_promql(rules["WorkspaceControlPlaneCapacityShareHigh"]["expr"], ds_mem)
-        self.assertEqual(len(fired), 1)
-        self.assertEqual(fired[0].labels.get("resource"), "memory")
+        fired_mem = ALERT_EVAL.evaluate_promql(rules["WorkspaceControlPlaneCapacityShareHigh"]["expr"], ds_mem)
+        self.assertEqual(len(fired_mem), 1)
+        self.assertEqual(fired_mem[0].labels.get("resource"), "memory")
 
-        # Subnet free pod IPs boundary: exactly 256 is silent, 255 fires.
+        # 4. Subnet free pod IPs: exact 256 silent vs 255 fires
         for ip_count, should_fire in ((256.0, False), (255.0, True)):
             ds_ip = [ALERT_EVAL.TimeSeries("aws_vpc_subnet_available_ip_addresses", {"subnet_id": "s1"}, ((1000.0, ip_count),))]
             res = ALERT_EVAL.evaluate_promql(rules["WorkspaceHostSubnetFreePodIpsLow"]["expr"], ds_ip)
-            self.assertEqual(bool(res), should_fire, f"free IPs={ip_count}")
+            self.assertEqual(bool(res), should_fire, f"free_ips={ip_count}")
 
-        # Active streams boundary: 19 is silent, 20 fires (>= 20).
-        prom_prefix = ALERT_EVAL.sanitize_prom_label_prefix(inst["labelPrefix"])
-        for count_n, should_fire in ((19, False), (20, True)):
+        # 5a. Own node pools count: exact 20 silent vs 21 fires
+        for pool_count, should_fire in ((20, False), (21, True)):
+            ds_np = [
+                ALERT_EVAL.TimeSeries(
+                    "kube_namespace_labels",
+                    {
+                        "namespace": f"stream-op-{i:02d}",
+                        f"label_{prom_prefix}_pool": "own",
+                        f"label_{prom_prefix}_lifecycle": "active",
+                    },
+                    ((1000.0, 1.0),),
+                )
+                for i in range(pool_count)
+            ]
+            res = ALERT_EVAL.evaluate_promql(rules["WorkspaceOwnNodePoolsCountHigh"]["expr"], ds_np)
+            self.assertEqual(bool(res), should_fire, f"own_pools={pool_count}")
+
+        # 5b. Own node pools underutilized share: exact 0.50 (2/4) silent vs 0.75 (3/4) fires; 0 own nodes silent
+        ds_half = [
+            ts
+            for ts in ALERT_EVAL.build_healthy_dataset(inst)
+            if not (ts.metric in {"kube_pod_container_resource_requests", "kube_pod_info"} and ts.labels.get("pod") == "workload-own-01-0")
+        ]
+        # own-node-1 (0%) + own-node-4 (25%) = 2/4 = 0.50 -> silent
+        self.assertEqual(
+            ALERT_EVAL.evaluate_promql(rules["WorkspaceOwnNodePoolsUnderutilized"]["expr"], ds_half),
+            [],
+        )
+        ds_empty = [ts for ts in ALERT_EVAL.build_healthy_dataset(inst) if ts.metric != "kube_node_labels"]
+        self.assertEqual(
+            ALERT_EVAL.evaluate_promql(rules["WorkspaceOwnNodePoolsUnderutilized"]["expr"], ds_empty),
+            [],
+        )
+
+        # 6. Active streams count: exact 20 silent vs 21 fires (uniform strict `>`)
+        for count_n, should_fire in ((20, False), (21, True)):
             ds_cnt = [
                 ALERT_EVAL.TimeSeries(
                     "kube_namespace_labels",
@@ -285,17 +449,6 @@ class InstallationAlertsChartTests(unittest.TestCase):
             res = ALERT_EVAL.evaluate_promql(rules["WorkspaceActiveStreamsCeilingNear"]["expr"], ds_cnt)
             self.assertEqual(bool(res), should_fire, f"active_streams={count_n}")
 
-        # Zero own-pool nodes must remain silent on WorkspaceOwnNodePoolsUnderutilized.
-        ds_empty = [
-            ts
-            for ts in ALERT_EVAL.build_healthy_dataset(inst)
-            if ts.metric != "kube_node_labels"
-        ]
-        self.assertEqual(
-            ALERT_EVAL.evaluate_promql(rules["WorkspaceOwnNodePoolsUnderutilized"]["expr"], ds_empty),
-            [],
-        )
-
     def test_fail_closed_chart_rendering_on_invalid_telemetry_service(self) -> None:
         for bad_svc in ("obs-sys-no-slash", "OBS/otel", "obs-sys/1bad-svc", ""):
             with self.subTest(bad_telemetry_service=bad_svc):
@@ -310,7 +463,7 @@ class InstallationAlertsChartTests(unittest.TestCase):
                 finally:
                     tmp_path.unlink(missing_ok=True)
 
-    def test_planted_fault_dropping_any_of_the_six_ceilings_fails(self) -> None:
+    def test_planted_fault_dropping_any_ceiling_or_signal_guard_fails(self) -> None:
         inst = self.nordwerk_doc["installation"]
         for ceiling_id, alert_names in ALERT_EVAL.REQUIRED_CEILINGS.items():
             with self.subTest(dropped_ceiling=ceiling_id):
@@ -325,19 +478,30 @@ class InstallationAlertsChartTests(unittest.TestCase):
                     f"expected W42_MISSING_ALERT when dropping {ceiling_id}, got {report.violations}",
                 )
 
-    def test_planted_fault_broken_unreachable_threshold_fails(self) -> None:
-        inst = self.nordwerk_doc["installation"]
-        # Case A: expr threshold raised to unreachable value while metadata stays old -> BOTH mismatch and non-firing caught!
-        mutated_a = copy.deepcopy(self.nordwerk_rule)
-        for rule in mutated_a["spec"]["groups"][0]["rules"]:
-            if rule["alert"] == "WorkspaceDeliveryControllerMemoryHigh":
-                rule["expr"] = rule["expr"].replace("> 0.80", "> 999.0")
-        report_a = ALERT_EVAL.evaluate_seeded_alerts(mutated_a, inst)
-        self.assertFalse(report_a.passed)
-        self.assertTrue(any("THRESHOLD_MISMATCH" in v for v in report_a.violations))
-        self.assertTrue(any("W42_BREACH_NOT_DETECTED_WorkspaceDeliveryControllerMemoryHigh" in v for v in report_a.violations))
+        with self.subTest(dropped_signal_guard=ALERT_EVAL.SIGNAL_HEALTH_ALERT_NAME):
+            mutated = copy.deepcopy(self.nordwerk_rule)
+            mutated["spec"]["groups"][0]["rules"] = [
+                r for r in mutated["spec"]["groups"][0]["rules"] if r["alert"] != ALERT_EVAL.SIGNAL_HEALTH_ALERT_NAME
+            ]
+            report = ALERT_EVAL.evaluate_seeded_alerts(mutated, inst)
+            self.assertFalse(report.passed)
+            self.assertTrue(any("W42_MISSING_SIGNAL_GUARD" in v for v in report.violations))
 
-        # Case B: expr AND metadata both changed to unreachable threshold -> seeded breach test STILL catches it!
+    def test_planted_fault_broken_unreachable_thresholds_including_argocd_16s_cap_fail(self) -> None:
+        inst = self.nordwerk_doc["installation"]
+        # B1 planted fault: Argo CD sync lag threshold >= 16s is unreachable with real {0.25..16} buckets!
+        mutated_b1 = copy.deepcopy(self.nordwerk_rule)
+        for rule in mutated_b1["spec"]["groups"][0]["rules"]:
+            if rule["alert"] == "WorkspaceDeliverySyncLagHigh":
+                rule["expr"] = rule["expr"].replace("> 8", "> 30")
+                rule["labels"]["threshold"] = "30"
+                rule["annotations"]["threshold"] = "30"
+        report_b1 = ALERT_EVAL.evaluate_seeded_alerts(mutated_b1, inst)
+        self.assertFalse(report_b1.passed)
+        self.assertTrue(any("B1_UNREACHABLE_ARGOCD_BUCKET" in v for v in report_b1.violations))
+        self.assertTrue(any("W42_BREACH_NOT_DETECTED_WorkspaceDeliverySyncLagHigh" in v for v in report_b1.violations))
+
+        # Unreachable subnet IP threshold (< 0) with matching metadata still caught by seeded breach test.
         mutated_b = copy.deepcopy(self.nordwerk_rule)
         for rule in mutated_b["spec"]["groups"][0]["rules"]:
             if rule["alert"] == "WorkspaceHostSubnetFreePodIpsLow":
@@ -362,23 +526,23 @@ class InstallationAlertsChartTests(unittest.TestCase):
 
         with self.subTest(fault="broken PromQL syntax"):
             mutated = copy.deepcopy(self.nordwerk_rule)
-            mutated["spec"]["groups"][0]["rules"][0]["expr"] = "max by (namespace (broken_metric > 0.80"
+            mutated["spec"]["groups"][0]["rules"][1]["expr"] = "max by (namespace (broken_metric > 0.80"
             report = ALERT_EVAL.evaluate_seeded_alerts(mutated, inst)
             self.assertFalse(report.passed)
             self.assertTrue(any("PROMQL_SYNTAX" in v for v in report.violations))
 
         with self.subTest(fault="hardcoded wrong delivery namespace"):
             mutated = copy.deepcopy(self.nordwerk_rule)
-            mutated["spec"]["groups"][0]["rules"][0]["expr"] = mutated["spec"]["groups"][0]["rules"][0]["expr"].replace(
-                'namespace="argocd-sys"', 'namespace="wrong-ns"'
-            )
+            for rule in mutated["spec"]["groups"][0]["rules"]:
+                if rule["alert"] == "WorkspaceDeliverySyncLagHigh":
+                    rule["expr"] = rule["expr"].replace('namespace="argocd-sys"', 'namespace="wrong-ns"')
             report = ALERT_EVAL.evaluate_seeded_alerts(mutated, inst)
             self.assertFalse(report.passed)
             self.assertTrue(any("W7_DELIVERY_SCOPE" in v for v in report.violations))
 
         with self.subTest(fault="missing Vorschlag status annotation"):
             mutated = copy.deepcopy(self.nordwerk_rule)
-            mutated["spec"]["groups"][0]["rules"][0]["annotations"]["threshold_status"] = "final"
+            mutated["spec"]["groups"][0]["rules"][1]["annotations"]["threshold_status"] = "final"
             report = ALERT_EVAL.evaluate_seeded_alerts(mutated, inst)
             self.assertFalse(report.passed)
             self.assertTrue(any("VORSCHLAG" in v for v in report.violations))

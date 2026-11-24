@@ -781,6 +781,9 @@ def _canonicalize_for_w7(text: str, installation: dict[str, Any]) -> str:
     for idx, (k, v) in enumerate(sorted(installation["pools"]["shared"]["nodeSelector"].items())):
         replacements.append((json.dumps(k), f'"<SH_NS_KEY_{idx}>"'))
         replacements.append((json.dumps(v), f'"<SH_NS_VAL_{idx}>"'))
+    for idx, (k, v) in enumerate(sorted(installation["delivery"]["podSelector"].items())):
+        prom_k = "label_" + re.sub(r"[^a-zA-Z0-9_]", "_", k)
+        replacements.append((f'{prom_k}="{v}"', f'label_<DEL_SEL_KEY_{idx}>="<DEL_SEL_VAL_{idx}>"'))
     reg_base = registry_oci_base(installation["registry"]["url"])
     replacements.append((reg_base, "<REGISTRY_OCI>"))
     result = text

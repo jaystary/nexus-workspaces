@@ -6,7 +6,7 @@ Plans and (on an explicitly confirmed throwaway host cluster) executes increment
 active-Stream scaling steps while collecting all six SPEC.md §10.5 host ceiling
 metrics plus vCluster control-plane CPU/memory and SQLite write latency (U14):
 
-  1. Delivery controller memory ratio and p95 reconciliation/sync lag
+  1. Delivery controller memory ratio and p95 reconciliation duration (Argo CD 16s bucket cap)
   2. Host kube-apiserver watch cache p99 read-wait latency
   3. Control-plane share of allocatable host CPU and memory capacity
   4. Minimum free VPC subnet pod IP addresses
@@ -16,20 +16,29 @@ metrics plus vCluster control-plane CPU/memory and SQLite write latency (U14):
 
 Cloud-gate safety (AGENTS.md):
   - `--dry-run` runs strictly offline with zero cluster or cloud calls.
-  - `--live` is refused unless `--confirm-throwaway-host` and a non-production
-    `--throwaway-context` are explicitly passed on the command line.
+  - `--live` is refused unless:
+      1. `--confirm-throwaway-host` is explicitly passed,
+      2. `--throwaway-context` positively carries a `throwaway` marker segment and no
+         production/standing/zentrale substrings,
+      3. `--throwaway-metrics-url` is explicitly supplied and differs from `installation.core.metricsQuery`,
+      4. the target cluster carries ConfigMap `workspace-ci/workspace-throwaway-host-marker`
+         with `data.throwaway == "true"`, and
+      5. a live Stream rollout driver is supplied.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 from dataclasses import asdict, dataclass
+import importlib.util
 import json
 import math
 from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 import urllib.request
@@ -37,11 +46,19 @@ from typing import Any, Callable
 
 import yaml
 
-# Starting alert thresholds (Vorschlag, aligned with charts/installation/templates/alerts.yaml).
+# Load sibling alert_eval module cleanly whether imported as package or standalone file.
+_ALERT_EVAL_PATH = Path(__file__).resolve().with_name("alert_eval.py")
+_ALERT_EVAL_SPEC = importlib.util.spec_from_file_location("nexus_ws10b_scale_alert_eval", _ALERT_EVAL_PATH)
+assert _ALERT_EVAL_SPEC is not None and _ALERT_EVAL_SPEC.loader is not None
+_ALERT_EVAL = importlib.util.module_from_spec(_ALERT_EVAL_SPEC)
+sys.modules.setdefault("nexus_ws10b_scale_alert_eval", _ALERT_EVAL)
+_ALERT_EVAL_SPEC.loader.exec_module(_ALERT_EVAL)
+
+# Starting alert thresholds (Vorschlag, aligned 1:1 with charts/installation/templates/alerts.yaml).
 # Replaced only after real throwaway-host U14 measurements run on the owner's go.
 DEFAULT_CEILING_THRESHOLDS: dict[str, float] = {
     "delivery_memory_ratio_max": 0.80,
-    "delivery_sync_lag_p95_seconds_max": 30.0,
+    "delivery_sync_lag_p95_seconds_max": 8.0,  # strictly below Argo CD's 16s top finite bucket
     "host_apiserver_watch_latency_p99_seconds_max": 0.5,
     "control_plane_capacity_share_max": 0.20,
     "host_subnet_free_pod_ips_min": 256.0,
@@ -50,15 +67,35 @@ DEFAULT_CEILING_THRESHOLDS: dict[str, float] = {
     "active_streams_ceiling": 20.0,
 }
 
+# Mapping from rendered PrometheusRule alert name to harness query & threshold keys (M8).
+ALERT_TO_QUERY_AND_THRESHOLD: dict[str, tuple[str, str]] = {
+    "WorkspaceDeliveryControllerMemoryHigh": ("delivery_memory_ratio", "delivery_memory_ratio_max"),
+    "WorkspaceDeliverySyncLagHigh": ("delivery_sync_lag_p95_seconds", "delivery_sync_lag_p95_seconds_max"),
+    "WorkspaceHostApiserverWatchLatencyHigh": (
+        "host_apiserver_watch_latency_p99_seconds",
+        "host_apiserver_watch_latency_p99_seconds_max",
+    ),
+    "WorkspaceControlPlaneCapacityShareHigh": ("control_plane_capacity_share", "control_plane_capacity_share_max"),
+    "WorkspaceHostSubnetFreePodIpsLow": ("host_subnet_free_pod_ips_min", "host_subnet_free_pod_ips_min"),
+    "WorkspaceOwnNodePoolsCountHigh": ("own_node_pools_count", "own_node_pools_count_max"),
+    "WorkspaceOwnNodePoolsUnderutilized": (
+        "own_node_pools_underutilized_share",
+        "own_node_pools_underutilized_share_max",
+    ),
+    "WorkspaceActiveStreamsCeilingNear": ("active_streams_count", "active_streams_ceiling"),
+}
+
 DEFAULT_STEPS: tuple[int, ...] = (1, 5, 10, 15, 20, 25, 30)  # Vorschlag
 DEFAULT_OWN_POOL_RATIO: float = 0.25  # Vorschlag
 DEFAULT_HEADROOM_FACTOR: float = 1.25  # Vorschlag: 25% headroom over observed p99
 DEFAULT_SQLITE_WRITE_OPS_PER_STREAM: int = 20  # Vorschlag
+THROWAWAY_MARKER_NAMESPACE = "workspace-ci"  # SPEC.md §13
+THROWAWAY_MARKER_CONFIGMAP = "workspace-throwaway-host-marker"  # Vorschlag
 
 STREAM_NAME_RE = re.compile(r"^[a-z](?:[a-z0-9-]{0,33}[a-z0-9])?$")
-FORBIDDEN_LIVE_CONTEXT_TOKENS: tuple[str, ...] = (
+THROWAWAY_SEGMENT_RE = re.compile(r"(?:^|[^a-z0-9])throwaway(?:[^a-z0-9]|$)")
+FORBIDDEN_LIVE_SUBSTRINGS: tuple[str, ...] = (
     "prod",
-    "production",
     "standing",
     "main",
     "central",
@@ -67,7 +104,11 @@ FORBIDDEN_LIVE_CONTEXT_TOKENS: tuple[str, ...] = (
 
 
 class ThrowawayHostGuardError(RuntimeError):
-    """Raised when live execution is requested without explicit throwaway-host confirmation."""
+    """Raised when live execution is requested without positive throwaway-host proof."""
+
+
+class MissingMetricError(RuntimeError):
+    """Raised fail-closed whenever a required live U14 metric is absent or empty."""
 
 
 def _sanitize_prom_label_prefix(label_prefix: str) -> str:
@@ -75,10 +116,12 @@ def _sanitize_prom_label_prefix(label_prefix: str) -> str:
 
 
 def compute_percentile(values: list[float] | tuple[float, ...], pct: float) -> float:
-    """Nearest-rank linear-interpolated percentile over a non-empty numeric sequence."""
+    """Linear-interpolated percentile over a non-empty numeric sequence (fail-closed on empty)."""
     if not values:
-        return 0.0
+        raise ValueError("cannot compute percentile of empty sample sequence")
     ordered = sorted(float(v) for v in values)
+    if any(math.isnan(v) for v in ordered):
+        raise ValueError("cannot compute percentile over NaN values")
     if len(ordered) == 1:
         return ordered[0]
     pos = (pct / 100.0) * (len(ordered) - 1)
@@ -95,6 +138,7 @@ class ScaleHarnessConfig:
     factory: str
     label_prefix: str
     delivery_namespace: str
+    delivery_pod_selector: dict[str, str]
     telemetry_namespace: str
     metrics_query_url: str
     entry_domain: str
@@ -167,9 +211,10 @@ class SizeRecommendation:
 @dataclass(frozen=True)
 class CeilingAnalysis:
     empirical_safe_active_streams: int | None
-    first_breach_step: int | None
-    breached_ceilings: tuple[str, ...]
-    per_step_breaches: dict[int, tuple[str, ...]]
+    first_saturation_breach_step: int | None
+    first_saturation_breaches: tuple[str, ...]
+    per_step_saturation_breaches: dict[int, tuple[str, ...]]
+    per_step_advisory_count_crossings: dict[int, tuple[str, ...]]
     size_recommendations: tuple[SizeRecommendation, ...]
     thresholds_used: dict[str, float]
 
@@ -230,6 +275,7 @@ def config_from_installation_file(
         factory=str(inst["factory"]),
         label_prefix=str(inst["labelPrefix"]),
         delivery_namespace=str(inst["delivery"]["namespace"]),
+        delivery_pod_selector={str(k): str(v) for k, v in sorted(inst["delivery"]["podSelector"].items())},
         telemetry_namespace=tel_ns,
         metrics_query_url=str(inst["core"]["metricsQuery"]),
         entry_domain=str(inst["entry"]["domain"]),
@@ -242,14 +288,66 @@ def config_from_installation_file(
     )
 
 
-def build_metric_queries(cfg: ScaleHarnessConfig) -> dict[str, str]:
-    """Returns parameterized PromQL queries for all six SPEC.md §10.5 metrics plus U14 CP metrics."""
+def extract_queries_and_thresholds_from_prometheus_rule(
+    prom_rule_doc: dict[str, Any],
+) -> tuple[dict[str, str], dict[str, float]]:
+    """Derives measurement PromQL queries and thresholds directly from a rendered PrometheusRule (M8)."""
+    queries: dict[str, str] = {}
+    thresholds: dict[str, float] = {}
+    groups = prom_rule_doc.get("spec", {}).get("groups", [])
+    for grp in groups:
+        for rule in grp.get("rules", []):
+            alert_name = rule.get("alert")
+            if alert_name not in ALERT_TO_QUERY_AND_THRESHOLD:
+                continue
+            q_key, t_key = ALERT_TO_QUERY_AND_THRESHOLD[alert_name]
+            metric_expr, _op, thresh_val = _ALERT_EVAL.strip_top_level_threshold(rule["expr"])
+            queries[q_key] = metric_expr
+            thresholds[t_key] = thresh_val
+
+    missing = sorted(set(ALERT_TO_QUERY_AND_THRESHOLD) - {
+        a for a, (qk, _) in ALERT_TO_QUERY_AND_THRESHOLD.items() if qk in queries
+    })
+    if missing:
+        raise ValueError(f"PrometheusRule is missing required W42 alert rules: {missing}")
+    return queries, thresholds
+
+
+def build_metric_queries(
+    cfg: ScaleHarnessConfig,
+    *,
+    prom_rule_doc: dict[str, Any] | None = None,
+) -> dict[str, str]:
+    """Returns parameterized PromQL queries for all six §10.5 metrics plus U14 CP metrics.
+
+    When `prom_rule_doc` (rendered charts/installation/templates/alerts.yaml) is supplied,
+    all §10.5 queries are derived directly from the rendered PrometheusRule (M8).
+    """
+    extra_cp_queries = {
+        "vcluster_cp_cpu_millicores": (
+            'sum by (namespace) (rate(container_cpu_usage_seconds_total{namespace=~"stream-.*",pod=~"vc-.*",container!=""}[5m])) * 1000'
+        ),
+        "vcluster_cp_memory_mib": (
+            'sum by (namespace) (container_memory_working_set_bytes{namespace=~"stream-.*",pod=~"vc-.*",container!=""}) / (1024 * 1024)'
+        ),
+    }
+    if prom_rule_doc is not None:
+        derived, _ = extract_queries_and_thresholds_from_prometheus_rule(prom_rule_doc)
+        return {**derived, **extra_cp_queries}
+
     del_ns = cfg.delivery_namespace
     prom_prefix = _sanitize_prom_label_prefix(cfg.label_prefix)
+    del_matchers = [f'namespace="{del_ns}"']
+    for k, v in sorted(cfg.delivery_pod_selector.items()):
+        del_matchers.append(f'label_{_sanitize_prom_label_prefix(k)}="{v}"')
+    del_pod_sel = ",".join(del_matchers)
+
     return {
         "delivery_memory_ratio": (
-            f'max by (namespace, pod, container) (container_memory_working_set_bytes{{namespace="{del_ns}",container!="",image!=""}}) '
-            f'/ on(namespace, pod, container) (max by (namespace, pod, container) (kube_pod_container_resource_limits{{namespace="{del_ns}",resource="memory"}}) > 0)'
+            f'(max by (namespace, pod, container) (container_memory_working_set_bytes{{namespace="{del_ns}",container!="",image!=""}} '
+            f"* on(namespace, pod) group_left() max by (namespace, pod) (kube_pod_labels{{{del_pod_sel}}})) "
+            f'/ on(namespace, pod, container) ((max by (namespace, pod, container) (kube_pod_container_resource_limits{{namespace="{del_ns}",resource="memory"}}) > 0) '
+            f'or on(namespace, pod, container) (4294967296 * (max by (namespace, pod, container) (container_memory_working_set_bytes{{namespace="{del_ns}",container!="",image!=""}}) >= bool 0))))'
         ),
         "delivery_sync_lag_p95_seconds": (
             f'histogram_quantile(0.95, sum by (le, namespace) (rate(argocd_app_reconcile_bucket{{namespace="{del_ns}"}}[5m])))'
@@ -258,9 +356,9 @@ def build_metric_queries(cfg: ScaleHarnessConfig) -> dict[str, str]:
             "histogram_quantile(0.99, sum by (le, resource) (rate(apiserver_watch_cache_read_wait_seconds_bucket[5m])))"
         ),
         "control_plane_capacity_share": (
-            'sum by (resource) (max by (namespace, pod, container, resource) (kube_pod_container_resource_requests{namespace=~"stream-.*",resource=~"cpu|memory"}) '
+            '(sum by (resource) (max by (namespace, pod, container, resource) (kube_pod_container_resource_requests{namespace=~"stream-.*",resource=~"cpu|memory"}) '
             '* on(namespace, pod) group_left() max by (namespace, pod) (kube_pod_info{namespace=~"stream-.*",priority_class="workspace-control-plane"})) '
-            '/ on(resource) clamp_min(sum by (resource) (max by (node, resource) (kube_node_status_allocatable{resource=~"cpu|memory"})), 1)'
+            '/ on(resource) clamp_min(sum by (resource) (max by (node, resource) (kube_node_status_allocatable{resource=~"cpu|memory"})), 1))'
         ),
         "host_subnet_free_pod_ips_min": "min by (subnet_id) (aws_vpc_subnet_available_ip_addresses)",
         "own_node_pools_count": (
@@ -271,19 +369,14 @@ def build_metric_queries(cfg: ScaleHarnessConfig) -> dict[str, str]:
             '(kube_pod_container_resource_requests{resource=~"cpu|memory"}) * on(namespace, pod) group_left(node) '
             'max by (namespace, pod, node) (kube_pod_info{node!=""})) / on(node, resource) '
             'clamp_min(max by (node, resource) (kube_node_status_allocatable{resource=~"cpu|memory"}), 1)) '
-            f'or on(node) (0 * max by (node) (kube_node_labels{{label_{prom_prefix}_stream!="",label_karpenter_sh_nodepool=~"stream-.*"}}))) < 0.50) '
-            f'and on(node) max by (node) (kube_node_labels{{label_{prom_prefix}_stream!="",label_karpenter_sh_nodepool=~"stream-.*"}})) '
-            f'/ clamp_min(count(max by (node) (kube_node_labels{{label_{prom_prefix}_stream!="",label_karpenter_sh_nodepool=~"stream-.*"}})), 1))'
+            f'or on(node) (0 * max by (node) (kube_node_labels{{label_{prom_prefix}_pool!="",label_karpenter_sh_nodepool=~"workspace-own-.*"}}))) < 0.50) '
+            f'and on(node) max by (node) (kube_node_labels{{label_{prom_prefix}_pool!="",label_karpenter_sh_nodepool=~"workspace-own-.*"}})) '
+            f'/ clamp_min(count(max by (node) (kube_node_labels{{label_{prom_prefix}_pool!="",label_karpenter_sh_nodepool=~"workspace-own-.*"}})), 1))'
         ),
         "active_streams_count": (
             f'count(max by (namespace) (kube_namespace_labels{{namespace=~"stream-.*",label_{prom_prefix}_stream!="",label_{prom_prefix}_lifecycle=~"active|draining"}}))'
         ),
-        "vcluster_cp_cpu_millicores": (
-            'sum by (namespace) (rate(container_cpu_usage_seconds_total{namespace=~"stream-.*",pod=~"vc-.*",container!=""}[5m])) * 1000'
-        ),
-        "vcluster_cp_memory_mib": (
-            'sum by (namespace) (container_memory_working_set_bytes{namespace=~"stream-.*",pod=~"vc-.*",container!=""}) / (1024 * 1024)'
-        ),
+        **extra_cp_queries,
     }
 
 
@@ -295,9 +388,13 @@ def make_stream_name(run_id: str, index: int) -> str:
     return name
 
 
-def build_scale_plan(cfg: ScaleHarnessConfig) -> tuple[StepPlan, ...]:
+def build_scale_plan(
+    cfg: ScaleHarnessConfig,
+    *,
+    prom_rule_doc: dict[str, Any] | None = None,
+) -> tuple[StepPlan, ...]:
     """Builds the deterministic incremental Stream scaling plan across all configured steps."""
-    queries = build_metric_queries(cfg)
+    queries = build_metric_queries(cfg, prom_rule_doc=prom_rule_doc)
     plans: list[StepPlan] = []
     created_count = 0
     own_count = 0
@@ -353,11 +450,11 @@ def _round_memory_mib(mib: float) -> str:
     return f"{rounded}Mi"
 
 
-def evaluate_step_breaches(
+def evaluate_step_saturation_breaches(
     m: StepMeasurement,
     thresholds: dict[str, float] | None = None,
 ) -> tuple[str, ...]:
-    """Checks a single StepMeasurement against all six SPEC.md §10.5 thresholds."""
+    """Checks a step against physical/operational saturation ceilings (ceilings 1-4 & 5b, non-circular M9)."""
     t = thresholds or DEFAULT_CEILING_THRESHOLDS
     breaches: list[str] = []
     if m.delivery_memory_ratio > t["delivery_memory_ratio_max"]:
@@ -370,13 +467,23 @@ def evaluate_step_breaches(
         breaches.append("ceiling-3-control-plane-capacity-share")
     if m.host_subnet_free_pod_ips_min < t["host_subnet_free_pod_ips_min"]:
         breaches.append("ceiling-4-host-subnet-free-pod-ips")
-    if m.own_node_pools_count > t["own_node_pools_count_max"]:
-        breaches.append("ceiling-5-own-node-pools:count")
     if m.own_node_pools_underutilized_share > t["own_node_pools_underutilized_share_max"]:
         breaches.append("ceiling-5-own-node-pools:underutilized")
-    if m.active_streams >= t["active_streams_ceiling"]:
-        breaches.append("ceiling-6-active-streams")
     return tuple(sorted(breaches))
+
+
+def evaluate_step_advisory_count_crossings(
+    m: StepMeasurement,
+    thresholds: dict[str, float] | None = None,
+) -> tuple[str, ...]:
+    """Reports crossings of current Vorschlag count thresholds separately so U14 isn't circular (M9)."""
+    t = thresholds or DEFAULT_CEILING_THRESHOLDS
+    crossings: list[str] = []
+    if m.own_node_pools_count > t["own_node_pools_count_max"]:
+        crossings.append("ceiling-5-own-node-pools:count")
+    if m.active_streams > t["active_streams_ceiling"]:
+        crossings.append("ceiling-6-active-streams")
+    return tuple(sorted(crossings))
 
 
 def analyze_scale_measurements(
@@ -385,10 +492,11 @@ def analyze_scale_measurements(
     headroom_factor: float = DEFAULT_HEADROOM_FACTOR,
     thresholds: dict[str, float] | None = None,
 ) -> CeilingAnalysis:
-    """Computes empirical safe Stream ceiling and control-plane request recommendations."""
+    """Computes empirical safe Stream ceiling (from real saturation only, M9) and CP sizing."""
     used_thresholds = dict(thresholds or DEFAULT_CEILING_THRESHOLDS)
     ordered = sorted(measurements, key=lambda m: m.active_streams)
-    per_step: dict[int, tuple[str, ...]] = {}
+    per_step_sat: dict[int, tuple[str, ...]] = {}
+    per_step_adv: dict[int, tuple[str, ...]] = {}
     safe_ceiling: int | None = None
     first_breach_step: int | None = None
     first_breach_reasons: tuple[str, ...] = ()
@@ -398,12 +506,14 @@ def analyze_scale_measurements(
     by_size_sqlite: dict[str, list[float]] = {}
 
     for step in ordered:
-        breaches = evaluate_step_breaches(step, used_thresholds)
-        per_step[step.active_streams] = breaches
+        sat_breaches = evaluate_step_saturation_breaches(step, used_thresholds)
+        adv_crossings = evaluate_step_advisory_count_crossings(step, used_thresholds)
+        per_step_sat[step.active_streams] = sat_breaches
+        per_step_adv[step.active_streams] = adv_crossings
         if first_breach_step is None:
-            if breaches:
+            if sat_breaches:
                 first_breach_step = step.active_streams
-                first_breach_reasons = breaches
+                first_breach_reasons = sat_breaches
             else:
                 safe_ceiling = step.active_streams
 
@@ -430,9 +540,10 @@ def analyze_scale_measurements(
 
     return CeilingAnalysis(
         empirical_safe_active_streams=safe_ceiling,
-        first_breach_step=first_breach_step,
-        breached_ceilings=first_breach_reasons,
-        per_step_breaches=per_step,
+        first_saturation_breach_step=first_breach_step,
+        first_saturation_breaches=first_breach_reasons,
+        per_step_saturation_breaches=per_step_sat,
+        per_step_advisory_count_crossings=per_step_adv,
         size_recommendations=tuple(recs),
         thresholds_used=used_thresholds,
     )
@@ -466,15 +577,15 @@ def render_markdown_report(report: ScaleRunReport) -> str:
         [
             "## Planned / Measured Scaling Steps (`SPEC.md` §10.5 & `U14`)",
             "",
-            "| Active Streams | Delivery Mem Ratio | Delivery Sync p95 (s) | Host API Watch p99 (s) | CP CPU Share | CP Mem Share | Min Free Subnet IPs | Own Pools | Own Nodes <50% | Wake p95 (s) | Breached Ceilings |",
+            "| Active Streams | Delivery Mem Ratio | Delivery Sync p95 (s) | Host API Watch p99 (s) | CP CPU Share | CP Mem Share | Min Free Subnet IPs | Own Pools | Own Nodes <50% | Wake p95 (s) | Saturation Breaches |",
             "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
         ]
     )
 
     if report.measurements:
-        per_step_breaches = report.analysis.per_step_breaches if report.analysis else {}
+        per_step_sat = report.analysis.per_step_saturation_breaches if report.analysis else {}
         for m in report.measurements:
-            b_list = ", ".join(per_step_breaches.get(m.active_streams, ())) or "none"
+            b_list = ", ".join(per_step_sat.get(m.active_streams, ())) or "none"
             lines.append(
                 f"| {m.active_streams} | {m.delivery_memory_ratio:.3f} | {m.delivery_sync_lag_p95_seconds:.2f} | "
                 f"{m.host_apiserver_watch_latency_p99_seconds:.3f} | {m.control_plane_cpu_share:.3f} | "
@@ -515,13 +626,17 @@ def render_markdown_report(report: ScaleRunReport) -> str:
                 "",
                 "## Empirical Ceiling Summary",
                 "",
-                f"- **Safe active-Stream ceiling (highest step without breach):** `{report.analysis.empirical_safe_active_streams}`",
-                f"- **First breach step:** `{report.analysis.first_breach_step}`",
-                f"- **First breached ceiling(s):** `{', '.join(report.analysis.breached_ceilings) or 'none'}`",
+                f"- **Safe active-Stream ceiling (highest step without saturation breach):** `{report.analysis.empirical_safe_active_streams}`",
+                f"- **First saturation breach step:** `{report.analysis.first_saturation_breach_step}`",
+                f"- **First saturation breach(es):** `{', '.join(report.analysis.first_saturation_breaches) or 'none'}`",
             ]
         )
 
     return "\n".join(lines) + "\n"
+
+
+def _normalize_url(url: str) -> str:
+    return url.strip().rstrip("/").lower()
 
 
 def enforce_throwaway_host_guard(
@@ -529,8 +644,10 @@ def enforce_throwaway_host_guard(
     live: bool,
     confirm_throwaway_host: bool,
     throwaway_context: str | None,
+    throwaway_metrics_url: str | None,
+    installation_metrics_url: str,
 ) -> None:
-    """Fail-closed guard preventing accidental live execution outside a confirmed throwaway host."""
+    """Fail-closed positive guard preventing live execution outside a confirmed throwaway host (H6)."""
     if not live:
         return
     if not confirm_throwaway_host:
@@ -541,16 +658,58 @@ def enforce_throwaway_host_guard(
         raise ThrowawayHostGuardError(
             "refusing --live scale run without explicit --throwaway-context kubeconfig context name"
         )
-    lowered = throwaway_context.lower()
-    for token in FORBIDDEN_LIVE_CONTEXT_TOKENS:
-        if re.search(rf"(?<![a-z0-9]){re.escape(token)}(?![a-z0-9])", lowered):
+    lowered = throwaway_context.strip().lower()
+    if THROWAWAY_SEGMENT_RE.search(lowered) is None:
+        raise ThrowawayHostGuardError(
+            f"refusing --live scale run: context {throwaway_context!r} must positively carry a 'throwaway' segment"
+        )
+    for forbidden in FORBIDDEN_LIVE_SUBSTRINGS:
+        if forbidden in lowered:
             raise ThrowawayHostGuardError(
-                f"refusing --live scale run against non-throwaway context {throwaway_context!r} (matched {token!r})"
+                f"refusing --live scale run against non-throwaway context {throwaway_context!r} (matched {forbidden!r})"
             )
+    if not throwaway_metrics_url or not throwaway_metrics_url.strip():
+        raise ThrowawayHostGuardError(
+            "refusing --live scale run without explicit --throwaway-metrics-url distinct from installation.core.metricsQuery"
+        )
+    if not throwaway_metrics_url.startswith(("http://", "https://")):
+        raise ThrowawayHostGuardError(
+            f"--throwaway-metrics-url must be an http:// or https:// URL, got {throwaway_metrics_url!r}"
+        )
+    if _normalize_url(throwaway_metrics_url) == _normalize_url(installation_metrics_url):
+        raise ThrowawayHostGuardError(
+            "refusing --live scale run: --throwaway-metrics-url must not equal installation.core.metricsQuery"
+        )
+
+
+def verify_cluster_throwaway_marker(throwaway_context: str) -> None:
+    """Checks positive cluster-side marker ConfigMap workspace-ci/workspace-throwaway-host-marker (H6)."""
+    proc = subprocess.run(
+        [
+            "kubectl",
+            "--context",
+            throwaway_context,
+            "-n",
+            THROWAWAY_MARKER_NAMESPACE,
+            "get",
+            "configmap",
+            THROWAWAY_MARKER_CONFIGMAP,
+            "-o",
+            "jsonpath={.data.throwaway}",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0 or proc.stdout.strip().lower() != "true":
+        raise ThrowawayHostGuardError(
+            f"refusing --live scale run: cluster context {throwaway_context!r} lacks positive marker "
+            f"ConfigMap {THROWAWAY_MARKER_NAMESPACE}/{THROWAWAY_MARKER_CONFIGMAP} with data.throwaway=true"
+        )
 
 
 def parse_prometheus_vector(payload: dict[str, Any]) -> list[tuple[dict[str, str], float]]:
-    """Extracts `(metric_labels, float_value)` pairs from a Prometheus instant-query response."""
+    """Extracts `(metric_labels, float_value)` pairs from a Prometheus instant-query response (fail-closed on NaN)."""
     if payload.get("status") != "success":
         raise RuntimeError(f"Prometheus query failed: {payload}")
     results = payload.get("data", {}).get("result", [])
@@ -559,8 +718,8 @@ def parse_prometheus_vector(payload: dict[str, Any]) -> list[tuple[dict[str, str
         if not isinstance(item, dict) or "value" not in item:
             continue
         raw_val = float(item["value"][1])
-        if math.isnan(raw_val):
-            continue
+        if math.isnan(raw_val) or math.isinf(raw_val):
+            raise MissingMetricError(f"non-finite Prometheus sample returned: {item!r}")
         labels = {str(k): str(v) for k, v in (item.get("metric") or {}).items()}
         out.append((labels, raw_val))
     return out
@@ -572,12 +731,12 @@ def query_prometheus_vector(
     *,
     timeout_sec: float = 15.0,
 ) -> list[tuple[dict[str, str], float]]:
-    """Executes an instant PromQL query against `core.metricsQuery` (live mode only)."""
+    """Executes an instant PromQL query against a confirmed throwaway Prometheus endpoint."""
     qs = urllib.parse.urlencode({"query": promql})
     sep = "&" if "?" in metrics_query_url else "?"
     url = f"{metrics_query_url}{sep}{qs}"
     req = urllib.request.Request(url, headers={"Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:  # noqa: S310 - validated URL from installation.yaml
+    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:  # noqa: S310 - validated http/https URL
         payload = json.loads(resp.read().decode("utf-8"))
     return parse_prometheus_vector(payload)
 
@@ -590,29 +749,52 @@ def collect_step_measurement_from_prometheus(
     sqlite_latencies_ms_by_stream: dict[str, list[float]],
     wake_convergence_seconds: list[float],
 ) -> StepMeasurement:
-    """Collects all six §10.5 metrics and per-size control-plane metrics for one scaling step."""
+    """Collects all six §10.5 metrics and per-size CP metrics; fails closed on missing data (H5)."""
     q = plan.promql_queries
+    if not wake_convergence_seconds:
+        raise MissingMetricError("wake_convergence_seconds must be non-empty for a live step measurement")
 
-    def _max_or_zero(promql: str) -> float:
+    def _require_max(name: str, promql: str) -> float:
         vals = [v for _, v in query_fn(promql)]
-        return max(vals) if vals else 0.0
+        if not vals:
+            raise MissingMetricError(f"required metric {name!r} returned empty Prometheus vector")
+        if any(math.isnan(v) or math.isinf(v) for v in vals):
+            raise MissingMetricError(f"required metric {name!r} returned non-finite value")
+        return max(vals)
 
-    def _min_or_zero(promql: str) -> float:
+    def _require_min(name: str, promql: str) -> float:
         vals = [v for _, v in query_fn(promql)]
-        return min(vals) if vals else 0.0
+        if not vals:
+            raise MissingMetricError(f"required metric {name!r} returned empty Prometheus vector")
+        if any(math.isnan(v) or math.isinf(v) for v in vals):
+            raise MissingMetricError(f"required metric {name!r} returned non-finite value")
+        return min(vals)
 
-    delivery_mem = _max_or_zero(q["delivery_memory_ratio"])
-    delivery_lag = _max_or_zero(q["delivery_sync_lag_p95_seconds"])
-    api_watch = _max_or_zero(q["host_apiserver_watch_latency_p99_seconds"])
+    delivery_mem = _require_max("delivery_memory_ratio", q["delivery_memory_ratio"])
+    delivery_lag = _require_max("delivery_sync_lag_p95_seconds", q["delivery_sync_lag_p95_seconds"])
+    api_watch = _require_max("host_apiserver_watch_latency_p99_seconds", q["host_apiserver_watch_latency_p99_seconds"])
 
     cp_shares = query_fn(q["control_plane_capacity_share"])
-    cp_cpu_share = max((v for lbls, v in cp_shares if lbls.get("resource") == "cpu"), default=0.0)
-    cp_mem_share = max((v for lbls, v in cp_shares if lbls.get("resource") == "memory"), default=0.0)
+    cpu_shares = [v for lbls, v in cp_shares if lbls.get("resource") == "cpu"]
+    mem_shares = [v for lbls, v in cp_shares if lbls.get("resource") == "memory"]
+    if not cpu_shares or not mem_shares:
+        raise MissingMetricError("control_plane_capacity_share must report both resource='cpu' and resource='memory'")
+    cp_cpu_share = max(cpu_shares)
+    cp_mem_share = max(mem_shares)
 
-    free_ips_min = int(round(_min_or_zero(q["host_subnet_free_pod_ips_min"])))
-    own_pools = int(round(_max_or_zero(q["own_node_pools_count"])))
-    own_underutil = _max_or_zero(q["own_node_pools_underutilized_share"])
-    observed_active = int(round(_max_or_zero(q["active_streams_count"]))) or plan.step_active_streams
+    free_ips_min = int(round(_require_min("host_subnet_free_pod_ips_min", q["host_subnet_free_pod_ips_min"])))
+    observed_active = int(round(_require_max("active_streams_count", q["active_streams_count"])))
+    if observed_active <= 0:
+        raise MissingMetricError(f"observed active_streams_count must be > 0, got {observed_active}")
+
+    if plan.total_own_pools > 0:
+        own_pools = int(round(_require_max("own_node_pools_count", q["own_node_pools_count"])))
+        own_underutil_vals = [v for _, v in query_fn(q["own_node_pools_underutilized_share"])]
+        own_underutil = max(own_underutil_vals) if own_underutil_vals else 0.0
+    else:
+        own_pool_vals = [v for _, v in query_fn(q["own_node_pools_count"])]
+        own_pools = int(round(max(own_pool_vals))) if own_pool_vals else 0
+        own_underutil = 0.0
 
     cpu_by_ns = {lbls.get("namespace", ""): v for lbls, v in query_fn(q["vcluster_cp_cpu_millicores"])}
     mem_by_ns = {lbls.get("namespace", ""): v for lbls, v in query_fn(q["vcluster_cp_memory_mib"])}
@@ -629,6 +811,13 @@ def collect_step_measurement_from_prometheus(
         sql_lat: list[float] = []
         for st in st_list:
             sql_lat.extend(sqlite_latencies_ms_by_stream.get(st.name, ()))
+        if len(cpus) != len(st_list) or len(mems) != len(st_list):
+            raise MissingMetricError(
+                f"incomplete control-plane CPU/memory samples for size class {size_class!r}: "
+                f"expected {len(st_list)}, got cpu={len(cpus)}, mem={len(mems)}"
+            )
+        if not sql_lat:
+            raise MissingMetricError(f"missing SQLite write latency samples for size class {size_class!r}")
         cp_by_size.append(
             ControlPlaneSizeMetrics(
                 size_class=size_class,
@@ -656,9 +845,13 @@ def collect_step_measurement_from_prometheus(
     )
 
 
-def run_dry_run(cfg: ScaleHarnessConfig) -> ScaleRunReport:
+def run_dry_run(
+    cfg: ScaleHarnessConfig,
+    *,
+    prom_rule_doc: dict[str, Any] | None = None,
+) -> ScaleRunReport:
     """Executes offline dry-run planning with zero cluster/cloud side effects."""
-    plans = build_scale_plan(cfg)
+    plans = build_scale_plan(cfg, prom_rule_doc=prom_rule_doc)
     return ScaleRunReport(
         mode="dry-run",
         installation_name=cfg.installation_name,
@@ -676,59 +869,75 @@ def run_dry_run(cfg: ScaleHarnessConfig) -> ScaleRunReport:
 
 
 def _default_sqlite_write_probe(context: str, stream: PlannedStream, ops: int) -> list[float]:
-    """Measures SQLite-backed ConfigMap create/delete write latency against a live Stream control plane."""
+    """Measures virtual API write RTT over embedded SQLite via exported vc-<name>-access kubeconfig (U6).
+
+    shortcut: Measures client-observed ConfigMap create RTT through the virtual kube-apiserver
+    backed by embedded SQLite rather than scraping internal SQLite fsync histograms directly;
+    pair with virtual apiserver storage duration metrics once verified during the U14 throwaway run.
+    """
+    sec_proc = subprocess.run(
+        [
+            "kubectl",
+            "--context",
+            context,
+            "-n",
+            stream.namespace,
+            "get",
+            "secret",
+            f"vc-{stream.name}-access",
+            "-o",
+            "jsonpath={.data.config}",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if sec_proc.returncode != 0 or not sec_proc.stdout.strip():
+        raise RuntimeError(
+            f"failed to fetch exported kubeconfig Secret vc-{stream.name}-access: {sec_proc.stderr.strip()}"
+        )
+    kubeconfig_bytes = base64.b64decode(sec_proc.stdout.strip())
     latencies_ms: list[float] = []
-    for idx in range(ops):
-        cm_name = f"u14-write-probe-{idx}"
-        t_start = time.monotonic()
-        create_proc = subprocess.run(
-            [
-                "kubectl",
-                "--context",
-                context,
-                "-n",
-                stream.namespace,
-                "exec",
-                f"vc-{stream.name}-0",
-                "--",
-                "kubectl",
-                "--kubeconfig=/data/vcluster/admin.conf",
-                "create",
-                "configmap",
-                cm_name,
-                f"--from-literal=seq={idx}",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        elapsed_ms = (time.monotonic() - t_start) * 1000.0
-        if create_proc.returncode != 0:
-            raise RuntimeError(
-                f"SQLite write probe failed for {stream.name} ({cm_name}): {create_proc.stderr.strip()}"
+    with tempfile.NamedTemporaryFile("wb", suffix=".kubeconfig", delete=True) as kc_file:
+        kc_file.write(kubeconfig_bytes)
+        kc_file.flush()
+        for idx in range(ops):
+            cm_name = f"u14-write-probe-{idx}"
+            t_start = time.monotonic()
+            create_proc = subprocess.run(
+                [
+                    "kubectl",
+                    "--kubeconfig",
+                    kc_file.name,
+                    "create",
+                    "configmap",
+                    cm_name,
+                    f"--from-literal=seq={idx}",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
             )
-        latencies_ms.append(elapsed_ms)
-        subprocess.run(
-            [
-                "kubectl",
-                "--context",
-                context,
-                "-n",
-                stream.namespace,
-                "exec",
-                f"vc-{stream.name}-0",
-                "--",
-                "kubectl",
-                "--kubeconfig=/data/vcluster/admin.conf",
-                "delete",
-                "configmap",
-                cm_name,
-                "--ignore-not-found=true",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+            elapsed_ms = (time.monotonic() - t_start) * 1000.0
+            if create_proc.returncode != 0:
+                raise RuntimeError(
+                    f"SQLite write probe failed for {stream.name} ({cm_name}): {create_proc.stderr.strip()}"
+                )
+            latencies_ms.append(elapsed_ms)
+            subprocess.run(
+                [
+                    "kubectl",
+                    "--kubeconfig",
+                    kc_file.name,
+                    "delete",
+                    "configmap",
+                    cm_name,
+                    "--ignore-not-found=true",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
     return latencies_ms
 
 
@@ -737,49 +946,54 @@ def run_live_throwaway(
     *,
     confirm_throwaway_host: bool,
     throwaway_context: str | None,
-    step_apply_fn: Callable[[StepPlan], list[float]] | None = None,
+    throwaway_metrics_url: str | None,
+    step_apply_fn: Callable[[StepPlan], list[float]] | None,
+    prom_rule_doc: dict[str, Any] | None = None,
+    cluster_guard_fn: Callable[[str], None] | None = None,
     query_fn: Callable[[str], list[tuple[dict[str, str], float]]] | None = None,
     sqlite_probe_fn: Callable[[PlannedStream, int], list[float]] | None = None,
 ) -> ScaleRunReport:
-    """Executes incremental U14 measurements against a confirmed throwaway host cluster."""
+    """Executes incremental U14 measurements against a positively verified throwaway host cluster."""
     enforce_throwaway_host_guard(
         live=True,
         confirm_throwaway_host=confirm_throwaway_host,
         throwaway_context=throwaway_context,
+        throwaway_metrics_url=throwaway_metrics_url,
+        installation_metrics_url=cfg.metrics_query_url,
     )
-    assert throwaway_context is not None
+    assert throwaway_context is not None and throwaway_metrics_url is not None
 
-    if query_fn is None:
-        proc = subprocess.run(
-            ["kubectl", "--context", throwaway_context, "get", "ns", cfg.delivery_namespace, "-o", "name"],
-            capture_output=True,
-            text=True,
-            check=False,
+    if step_apply_fn is None:
+        raise ThrowawayHostGuardError(
+            "refusing --live scale run without a Stream rollout driver (step_apply_fn); "
+            "live execution requires the WS10a throwaway declaration GitOps harness"
         )
-        if proc.returncode != 0:
-            raise RuntimeError(
-                f"throwaway context {throwaway_context!r} unreachable or missing delivery namespace "
-                f"{cfg.delivery_namespace!r}: {proc.stderr.strip()}"
-            )
-        active_query_fn: Callable[[str], list[tuple[dict[str, str], float]]] = (
-            lambda promql: query_prometheus_vector(cfg.metrics_query_url, promql)
-        )
-    else:
-        active_query_fn = query_fn
 
+    guard = cluster_guard_fn if cluster_guard_fn is not None else verify_cluster_throwaway_marker
+    guard(throwaway_context)
+
+    active_query_fn: Callable[[str], list[tuple[dict[str, str], float]]] = (
+        query_fn
+        if query_fn is not None
+        else (lambda promql: query_prometheus_vector(throwaway_metrics_url, promql))
+    )
     active_probe_fn: Callable[[PlannedStream, int], list[float]] = (
         sqlite_probe_fn
         if sqlite_probe_fn is not None
         else (lambda st, ops: _default_sqlite_write_probe(throwaway_context, st, ops))
     )
 
-    plans = build_scale_plan(cfg)
+    thresholds = dict(DEFAULT_CEILING_THRESHOLDS)
+    if prom_rule_doc is not None:
+        _, thresholds = extract_queries_and_thresholds_from_prometheus_rule(prom_rule_doc)
+
+    plans = build_scale_plan(cfg, prom_rule_doc=prom_rule_doc)
     active_streams: list[PlannedStream] = []
     measurements: list[StepMeasurement] = []
 
     for plan in plans:
         active_streams.extend(plan.streams_to_add)
-        wake_times = step_apply_fn(plan) if step_apply_fn is not None else [0.0]
+        wake_times = step_apply_fn(plan)
         sql_latencies: dict[str, list[float]] = {
             st.name: active_probe_fn(st, plan.sqlite_probe_ops_per_stream) for st in active_streams
         }
@@ -793,7 +1007,17 @@ def run_live_throwaway(
             )
         )
 
-    analysis = analyze_scale_measurements(measurements, headroom_factor=cfg.headroom_factor)
+    analysis = analyze_scale_measurements(
+        measurements,
+        headroom_factor=cfg.headroom_factor,
+        thresholds=thresholds,
+    )
+    all_steps_complete = len(measurements) == len(plans) and all(
+        m.active_streams > 0
+        and len(m.control_plane_by_size) == len({sz for sz, cnt in p.size_distribution.items() if cnt > 0})
+        and all(cp.sample_count > 0 and cp.cpu_p99_millicores > 0 and cp.memory_p99_mib > 0 for cp in m.control_plane_by_size)
+        for p, m in zip(plans, measurements)
+    )
     return ScaleRunReport(
         mode="live-throwaway",
         installation_name=cfg.installation_name,
@@ -801,9 +1025,9 @@ def run_live_throwaway(
         label_prefix=cfg.label_prefix,
         delivery_namespace=cfg.delivery_namespace,
         telemetry_namespace=cfg.telemetry_namespace,
-        metrics_query_url=cfg.metrics_query_url,
+        metrics_query_url=throwaway_metrics_url,
         cluster_context=throwaway_context,
-        spec_update_ready=len(measurements) == len(plans),
+        spec_update_ready=all_steps_complete,
         step_plans=plans,
         measurements=tuple(measurements),
         analysis=analysis,
@@ -825,6 +1049,12 @@ def main(argv: list[str] | None = None) -> int:
         description="U14 load-ceiling harness for SPEC.md §10.5 (defaults to offline --dry-run)."
     )
     parser.add_argument("--installation", type=Path, required=True, help="Path to installation.yaml declaration.")
+    parser.add_argument(
+        "--rules",
+        type=Path,
+        default=None,
+        help="Optional rendered PrometheusRule YAML from which to derive PromQL queries and thresholds.",
+    )
     parser.add_argument(
         "--steps",
         type=_parse_steps_arg,
@@ -855,7 +1085,13 @@ def main(argv: list[str] | None = None) -> int:
         "--throwaway-context",
         type=str,
         default=None,
-        help="Kubeconfig context of the confirmed throwaway host cluster (required with --live).",
+        help="Kubeconfig context carrying a 'throwaway' segment (required with --live).",
+    )
+    parser.add_argument(
+        "--throwaway-metrics-url",
+        type=str,
+        default=None,
+        help="Throwaway Prometheus metrics query URL distinct from installation.core.metricsQuery (required with --live).",
     )
     parser.add_argument("--json-out", type=Path, default=None, help="Optional path to write JSON report.")
     parser.add_argument("--markdown-out", type=Path, default=None, help="Optional path to write Markdown report.")
@@ -871,6 +1107,7 @@ def main(argv: list[str] | None = None) -> int:
         own_pool_ratio=args.own_pool_ratio,
         run_id=args.run_id,
     )
+    prom_rule_doc = _ALERT_EVAL.load_prometheus_rule_from_yaml(args.rules) if args.rules is not None else None
 
     try:
         if args.live:
@@ -878,10 +1115,13 @@ def main(argv: list[str] | None = None) -> int:
                 cfg,
                 confirm_throwaway_host=args.confirm_throwaway_host,
                 throwaway_context=args.throwaway_context,
+                throwaway_metrics_url=args.throwaway_metrics_url,
+                step_apply_fn=None,
+                prom_rule_doc=prom_rule_doc,
             )
         else:
-            report = run_dry_run(cfg)
-    except ThrowawayHostGuardError as exc:
+            report = run_dry_run(cfg, prom_rule_doc=prom_rule_doc)
+    except (ThrowawayHostGuardError, MissingMetricError) as exc:
         print(f"GUARD BLOCKED: {exc}", file=sys.stderr)
         return 3
 
