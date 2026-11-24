@@ -1,17 +1,22 @@
-# Feature: WS8a, WS8b
+# Feature: WS8a, WS8b, WS8c
 """The three live proofs against the probe's installation on the host (`stack.Stack`)."""
 
 from __future__ import annotations
 
 import base64
+from datetime import datetime, timezone
+from decimal import ROUND_CEILING, Decimal
 import json
 import time
 from typing import Any, Callable
+import urllib.parse
+import urllib.request
 
 import yaml
 
 from harness.probes.e2e_kernel.kernel_client import (
     CONSENT_ROLE,
+    OPERATOR_SUBJECT,
     REVIEWER_SUBJECT,
     STARTER_SUBJECT,
     capability_version_digest,
@@ -19,7 +24,9 @@ from harness.probes.e2e_kernel.kernel_client import (
 )
 from harness.probes.e2e_kernel.models import CheckRecord
 from harness.probes.e2e_kernel.sandbox import build_synthetic_stream_doc
-from harness.probes.live_host.stack import Stack, kubectl
+from harness.probes.live_host.stack import Forward, Stack, kubectl
+
+MIB = 1_048_576
 
 
 def _wait(pred: Callable[[], Any], seconds: float, every: float = 1.0) -> Any:
@@ -195,3 +202,86 @@ def prove_ws8b(stack: Stack) -> list[CheckRecord]:
     checks.append(CheckRecord("ws8b_same_hold_answered_by_reviewer_and_run_ends", answer == 200 and bool(ended), f"answer={answer} run_ended={bool(ended)}"))
     return checks
 
+
+def _prom(port: int, query: str, at: int) -> list[dict[str, Any]]:
+    url = f"http://127.0.0.1:{port}/api/v1/query?" + urllib.parse.urlencode({"query": query, "time": str(at)})
+    with urllib.request.urlopen(url, timeout=30) as resp:
+        doc = json.loads(resp.read())
+    if doc.get("status") != "success":
+        raise RuntimeError(f"Prometheus refused {query[:60]}: {doc}")
+    return list(doc["data"]["result"])
+
+
+def _ceil(value: Decimal) -> int:
+    return int(value.to_integral_value(rounding=ROUND_CEILING))
+
+
+def expected_usage(port: int, namespace: str, hour_end: int) -> tuple[int, int, dict[str, tuple[int, int]]]:
+    """The CPU (mcpu-s) and memory (MiB-s) of `namespace` in the hour ending at `hour_end`, from the
+    queries and the rounding of the controller's metering (SPEC.md section 8.3), per pod and summed."""
+    sel = f'namespace="{namespace}",pod!="",container!="",container!="POD"'
+    cpu = _prom(port, f"sum by (pod) (increase(container_cpu_usage_seconds_total{{{sel}}}[1h]))", hour_end)
+    mem = _prom(port, f"sum by (pod) (sum_over_time((sum by (pod) (container_memory_working_set_bytes{{{sel}}}))[1h:60s])) * 60", hour_end)
+    pods: dict[str, tuple[int, int]] = {}
+    for item in cpu:
+        pod = item["metric"]["pod"]
+        pods[pod] = (_ceil(Decimal(item["value"][1]) * 1000), pods.get(pod, (0, 0))[1])
+    for item in mem:
+        pod = item["metric"]["pod"]
+        pods[pod] = (pods.get(pod, (0, 0))[0], -(-_ceil(Decimal(item["value"][1])) // MIB))
+    return sum(c for c, _ in pods.values()), sum(m for _, m in pods.values()), pods
+
+
+def prove_ws8c(stack: Stack, *, settle_secs: int, poll_secs: int) -> list[CheckRecord]:
+    """#21: the CPU and memory series of the Task-labelled pod in the base's Prometheus, and the
+    controller's usage record at the kernel for one finished UTC hour, equal to those series."""
+    kernel, pki, h = stack.kernel, stack.pki, stack.host
+    assert kernel is not None
+    checks: list[CheckRecord] = []
+    first_hour = int(stack.stream_created) // 3600 * 3600
+    # The hour the Task pod runs in for two scrape intervals at least *(Vorschlag: 180 s)*.
+    last_hour = int(stack.task_started + 180) // 3600 * 3600
+    hour_end = last_hour + 3600
+    hour_name = datetime.fromtimestamp(last_hour, timezone.utc).strftime("%Y-%m-%dT%HZ")
+    task = f"betrieb/{h.stream}"
+    operator = lambda: pki.sign_oidc_jwt(sub=OPERATOR_SUBJECT, roles=["operator"])  # noqa: E731
+    deadline = hour_end + settle_secs + 2 * poll_secs + 120
+    print(f"[live-host] #21 waits for the end of hour {hour_name} and the controller's pass (until {datetime.fromtimestamp(deadline, timezone.utc):%H:%M:%S}Z)", flush=True)
+    time.sleep(max(0.0, hour_end + settle_secs - time.time()))
+
+    prom = Forward(str(h.prometheus["namespace"]), f"svc/{h.prometheus['service']}", int(h.prometheus["port"]))
+    try:
+        hours = list(range(first_hour + 3600, hour_end + 1, 3600))
+        sums = [expected_usage(prom.port, h.stream_namespace, end) for end in hours]
+        cpu_total, mem_total = sum(s[0] for s in sums), sum(s[1] for s in sums)
+        task_pods = [p for p in sums[-1][2] if p.startswith("task-x-default")]
+        labels = _prom(prom.port, f'max_over_time(kube_pod_labels{{namespace="{h.stream_namespace}",pod!=""}}[1h])', hour_end)
+        task_label = "label_" + "".join(c if c.isalnum() else "_" for c in f"{h.label_prefix}/task")
+        labelled = sorted(i["metric"]["pod"] for i in labels if i["metric"].get(task_label) == "betrieb")
+        task_cpu_mem = [sums[-1][2][p] for p in task_pods]
+        checks.append(
+            CheckRecord(
+                "ws8c_task_pod_cpu_and_memory_series_in_base_prometheus",
+                bool(task_pods) and all(c > 0 and m > 0 for c, m in task_cpu_mem) and set(task_pods) <= set(labelled),
+                f"hour={hour_name} task_pods={task_pods} mcpu-s,MiB-s={task_cpu_mem} labelled={labelled} pods_in_stream={len(sums[-1][2])}",
+            )
+        )
+
+        def booked() -> dict[str, Any] | None:
+            bud = kernel.request("POST", "/v1/budgets", body={"factory": h.factory, "stream": h.stream, "task": task}, bearer_token=operator())
+            bal = (bud.body_json or {}).get("balance") or {} if bud.status == 200 else {}
+            return bal if int(bal.get("host_cpu", -1)) == cpu_total and int(bal.get("host_mem", -1)) == mem_total else None
+
+        balance = _wait(booked, max(1.0, deadline - time.time()), every=10.0)
+        last = kernel.request("POST", "/v1/budgets", body={"factory": h.factory, "stream": h.stream, "task": task}, bearer_token=operator())
+        checks.append(
+            CheckRecord(
+                "ws8c_usage_record_of_finished_hour_appended_at_kernel",
+                balance is not None,
+                f"task={task} key=host-usage.{h.factory}.{h.stream}.{hour_name} hours={len(hours)} "
+                f"expected host_cpu={cpu_total} host_mem={mem_total} budgets={last.status} {last.body_text[:200]}",
+            )
+        )
+    finally:
+        prom.close()
+    return checks

@@ -1,4 +1,4 @@
-# Feature: WS8a, WS8b
+# Feature: WS8a, WS8b, WS8c
 # The host of the live probe `harness/probes/live_host`: a throwaway host cluster carrying the base of
 # `deploy/throwaway-host` at its default values, reached through `KUBECONFIG`. Every name the probe
 # makes, and every base service it uses, comes from this file.
@@ -19,6 +19,12 @@ issuer: https://id.kl-live.example.invalid/realms/kl-live
 registryNodePort: 30511
 # A StorageClass of the host that deletes its volumes with their claims.
 storageClass: local-path
+# The base's Prometheus: the query URL the controller meters with, and its Service for the probe's readback.
+metricsQueryUrl: http://prometheus.obs-sys.svc.cluster.local:9090/api/v1/query
+prometheus:
+  namespace: obs-sys
+  service: prometheus
+  port: 9090
 # The base's Forgejo: its Service, the pod its CLI runs in, and the ConfigMap of its roots.
 forgejo:
   namespace: git-sys

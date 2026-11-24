@@ -1,4 +1,4 @@
-# Feature: WS8a, WS8b
+# Feature: WS8a, WS8b, WS8c
 """The probe's own installation on the host of a host file: a registry the host's kubelet pulls from,
 the PostgreSQL of `deploy/throwaway-host` rendered into the probe's namespace with its own credentials
 and CA, the key service and the kernel by its chart, the controller, and one vCluster Stream; in the
@@ -44,6 +44,12 @@ KERNEL_PIN = REPO_ROOT / "fixtures" / "kernel-contract" / "kernel-pin.json"
 DNS_LABEL = re.compile(r"[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?")
 # Where the kernel chart mounts the SVID of the node (kernel/deploy/templates/_input.tpl).
 KERNEL_SVID_DIR = "/var/run/nexus/svid"
+USAGE_KINDS = {
+    "cpu": {"name": "host_cpu", "unit": "mcpu-s"},
+    "memory": {"name": "host_mem", "unit": "mib-s"},
+    "storage": {"name": "host_storage", "unit": "gib-h"},
+    "ownNode": {"name": "host_own_node", "unit": "node-s"},
+}
 
 
 @dataclass(frozen=True)
@@ -61,6 +67,8 @@ class Host:
     issuer: str
     registry_node_port: int
     storage_class: str
+    metrics_query_url: str
+    prometheus: Mapping[str, Any]
     forgejo: Mapping[str, Any]
 
     @property
@@ -81,6 +89,8 @@ class Host:
             issuer=str(doc["issuer"]),
             registry_node_port=int(doc["registryNodePort"]),
             storage_class=str(doc["storageClass"]),
+            metrics_query_url=str(doc["metricsQueryUrl"]),
+            prometheus=dict(doc["prometheus"]),
             forgejo=dict(doc["forgejo"]),
         )
         for value in (host.namespace, host.stream, host.installation, host.factory, host.stream_namespace):
@@ -301,6 +311,8 @@ class Stack:
         self.node_input: dict[str, Any] = {}
         self.forge_token = ""
         self.forge_admin_kept = ""
+        self.stream_created = 0.0
+        self.task_started = 0.0
         self.inst_doc: dict[str, Any] = {}
         self.log: list[str] = []
 
@@ -638,7 +650,14 @@ class Stack:
             "WORKSPACE_CONTROLLER_SPIFFE_KERNEL_ID": pki.kernel_svid_id,
             "WORKSPACE_CONTROLLER_QUIESCE_ENABLED": "true",
             "WORKSPACE_CONTROLLER_QUIESCE_RESYNC_SECS": "5",
-            "WORKSPACE_CONTROLLER_METERING_ENABLED": "false",
+            "WORKSPACE_CONTROLLER_METERING_ENABLED": "true",
+            # Planted: a query URL the base's Prometheus does not serve.
+            "WORKSPACE_CONTROLLER_METRICS_QUERY_URL": h.metrics_query_url + ("-planted" if "metrics-url" in self.plants else ""),
+            "WORKSPACE_CONTROLLER_USAGE_KINDS_JSON": json.dumps(USAGE_KINDS),
+            "WORKSPACE_CONTROLLER_METERING_POLL_SECS": "30",
+            # Every scrape of the hour is in after two scrape intervals of the base's Prometheus *(Vorschlag)*.
+            "WORKSPACE_CONTROLLER_METERING_SETTLE_DELAY_SECS": "120",
+            "WORKSPACE_CONTROLLER_METERING_BACKFILL_HOURS": "0",
             "WORKSPACE_CONTROLLER_LIFECYCLE_ENABLED": "false",
             "WORKSPACE_CONTROLLER_IDENTITY_ENABLED": "false",
         }
@@ -689,7 +708,7 @@ class Stack:
         self._say("controller ready; the base's Forgejo delivers its webhooks to the controller's Service")
 
     def up_stream(self) -> None:
-        """The Stream: its host namespace and its vCluster."""
+        """The Stream: its host namespace, its vCluster, and one Task-labelled pod inside it."""
         h = self.host
         sns = h.stream_namespace
         labels = {
@@ -717,7 +736,33 @@ class Stack:
         # The vCluster syncs no pod before the host Service of its DNS (charts/boundary) has an address.
         if not _apply_boundary_coredns_service_for_sandbox(self.vc, boundary, namespace=sns, release_name=f"vc-{h.stream}"):
             raise RuntimeError("charts/boundary rendered no DNS Service for the Stream")
+        self.stream_created = time.time()
         self._say(f"vCluster Stream {h.stream} ready in {sns}")
+        # A workload of the Stream that uses CPU, labelled with the Stream's standing Task.
+        pod = {
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": "task", "namespace": "default", "labels": {f"{h.label_prefix}/task": "betrieb"}},
+            "spec": {
+                "automountServiceAccountToken": False,
+                "securityContext": {"runAsNonRoot": True, "seccompProfile": {"type": "RuntimeDefault"}},
+                "containers": [{
+                    "name": "work",
+                    "image": str(ring["defaultRing"]["images"]["rewriteHosts"]["ref"]),
+                    "command": ["/bin/sh", "-c", "while :; do :; done"],
+                    "resources": {"requests": {"cpu": "50m", "memory": "16Mi"}, "limits": {"cpu": "100m", "memory": "32Mi"}},
+                    "securityContext": restricted(),
+                }],
+            },
+        }
+        res = self.vc.vkubectl("apply", "-f", "-", stdin_text=json.dumps(pod))
+        if res.returncode != 0:
+            raise RuntimeError(f"Task pod not created in the vCluster: {res.stderr[-300:]}")
+        res = self.vc.vkubectl("wait", "--for=condition=Ready", "pod/task", "-n", "default", "--timeout=180s", timeout=200)
+        if res.returncode != 0:
+            raise RuntimeError(f"Task pod not ready: {res.stderr[-300:]}")
+        self.task_started = time.time()
+        self._say("Task-labelled pod `task` runs in the vCluster")
 
     # -- teardown ---------------------------------------------------------------------------------
 

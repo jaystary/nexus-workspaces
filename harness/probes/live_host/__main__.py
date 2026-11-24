@@ -1,12 +1,12 @@
-# Feature: WS8a, WS8b
-"""One command for the live proofs of WS8a (#19) and WS8b (#20) on a throwaway host:
+# Feature: WS8a, WS8b, WS8c
+"""One command for the live proofs of WS8a (#19), WS8b (#20) and WS8c (#21) on a throwaway host:
 
     python3 -m harness.probes.live_host --host harness/probes/live_host/throwaway-host.yaml
 
 against the cluster of `KUBECONFIG`, with `NEXUS_KERNEL_REPO` a clone of the kernel repository that
 holds the pinned commit and the handover of the pin on disk. `--plant` plants one fault per proof
-(`webhook-secret` for WS8a, `row-quiesce` for WS8b), each of which makes its proof fail. The
-probe removes all it made and exits 0 only when every check passed."""
+(`webhook-secret` for WS8a, `row-quiesce` for WS8b, `metrics-url` for WS8c), each of which makes
+its proof fail. The probe removes all it made and exits 0 only when every check passed."""
 
 from __future__ import annotations
 
@@ -19,10 +19,12 @@ import tempfile
 import time
 
 from harness.probes.e2e_kernel.models import CheckRecord
-from harness.probes.live_host.proofs import prove_ws8a, prove_ws8b
+from harness.probes.live_host.proofs import prove_ws8a, prove_ws8b, prove_ws8c
 from harness.probes.live_host.stack import Host, Stack, kubectl, leftovers
 
-PLANTS = ("webhook-secret", "row-quiesce")
+PLANTS = ("webhook-secret", "row-quiesce", "metrics-url")
+# The controller's metering pass: settle delay and poll *(Vorschlag)*, as stack.py sets them.
+SETTLE_SECS, POLL_SECS = 120, 30
 
 
 def _guarded(name: str, step, *args, **kwargs) -> list[CheckRecord]:  # type: ignore[no-untyped-def]
@@ -57,8 +59,9 @@ def main(argv: list[str] | None = None) -> int:
             if all(c.passed for c in checks):
                 checks += _guarded("ws8a_step_ran", prove_ws8a, stack)
                 checks += _guarded("live_host_stream_up", lambda: (stack.up_stream(), [])[1])
-            if stack.vc is not None:
+            if stack.vc is not None and stack.task_started:
                 checks += _guarded("ws8b_step_ran", prove_ws8b, stack)
+                checks += _guarded("ws8c_step_ran", prove_ws8c, stack, settle_secs=SETTLE_SECS, poll_secs=POLL_SECS)
         finally:
             problems = stack.down()
             left = leftovers(host)
