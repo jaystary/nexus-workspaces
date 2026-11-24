@@ -1,0 +1,824 @@
+{{- /* Feature: WS-INST-3 */ -}}
+{{- /* Lean single-replica Argo CD v3.6.1 backed by BSD-3-Clause Valkey with workspace host ClusterRole extensions. */ -}}
+{{- $ns := .Values.namespaces.delivery -}}
+{{- $argocdImg := include "throwaway.pinnedImage" (dict "name" "argocd" "ref" .Values.images.argocd) -}}
+{{- $valkeyImg := include "throwaway.pinnedImage" (dict "name" "valkey" "ref" .Values.images.valkey) -}}
+{{- $redisAddr := printf "argocd-redis.%s.svc.cluster.local:6379" $ns -}}
+{{- $repoAddr := printf "argocd-repo-server.%s.svc.cluster.local:8081" $ns -}}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: argocd-application-controller
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwaway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: argocd-application-controller
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: argocd-applicationset-controller
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwaway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: argocd-applicationset-controller
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: argocd-repo-server
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwaway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: argocd-repo-server
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: argocd-server
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwaway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: argocd-server
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: throwaway-argocd-application-controller
+  labels:
+    {{- include "throwaway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: argocd-application-controller
+rules:
+  # Core and standard workload/boundary resources
+  - apiGroups: [""]
+    resources:
+      - namespaces
+      - configmaps
+      - limitranges
+      - persistentvolumeclaims
+      - resourcequotas
+      - secrets
+      - services
+      - serviceaccounts
+      - pods
+      - events
+    verbs: ["*"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "statefulsets", "daemonsets", "replicasets"]
+    verbs: ["*"]
+  - apiGroups: ["batch"]
+    resources: ["jobs", "cronjobs"]
+    verbs: ["*"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["*"]
+  - apiGroups: ["policy"]
+    resources: ["poddisruptionbudgets"]
+    verbs: ["*"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["roles", "rolebindings", "clusterroles", "clusterrolebindings"]
+    verbs: ["*"]
+  - apiGroups: ["scheduling.k8s.io"]
+    resources: ["priorityclasses"]
+    verbs: ["*"]
+  # Workspace host cluster-scoped & CRD extensions (SPEC.md §§4.4, 5.5, 5.6, 7.3)
+  - apiGroups: ["admissionregistration.k8s.io"]
+    resources: ["validatingadmissionpolicies", "validatingadmissionpolicybindings"]
+    verbs: ["*"]
+  - apiGroups: ["flowcontrol.apiserver.k8s.io"]
+    resources: ["flowschemas", "prioritylevelconfigurations"]
+    verbs: ["*"]
+  - apiGroups: ["spire.spiffe.io"]
+    resources: ["clusterspiffeids"]
+    verbs: ["*"]
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["tlsroutes", "gateways"]
+    verbs: ["*"]
+  - apiGroups: ["snapshot.storage.k8s.io"]
+    resources: ["volumesnapshots"]
+    verbs: ["*"]
+  - apiGroups: ["karpenter.sh"]
+    resources: ["nodepools"]
+    verbs: ["*"]
+  - apiGroups: ["monitoring.coreos.com"]
+    resources: ["prometheusrules"]
+    verbs: ["*"]
+  - apiGroups: ["argoproj.io"]
+    resources: ["applications", "applicationsets", "appprojects"]
+    verbs: ["*"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: throwaway-argocd-application-controller
+  labels:
+    {{- include "throwaway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: argocd-application-controller
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: throwaway-argocd-application-controller
+subjects:
+  - kind: ServiceAccount
+    name: argocd-application-controller
+    namespace: {{ $ns | quote }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: argocd-applicationset-controller
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwaway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: argocd-applicationset-controller
+rules:
+  - apiGroups: ["argoproj.io"]
+    resources: ["applications", "applicationsets", "applicationsets/status", "applicationsets/finalizers", "appprojects"]
+    verbs: ["*"]
+  - apiGroups: [""]
+    resources: ["events", "secrets", "configmaps"]
+    verbs: ["create", "get", "list", "patch", "update", "watch"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["create", "get", "list", "update", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: argocd-applicationset-controller
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwaway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: argocd-applicationset-controller
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: argocd-applicationset-controller
+subjects:
+  - kind: ServiceAccount
+    name: argocd-applicationset-controller
+    namespace: {{ $ns | quote }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: argocd-server
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwaway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: argocd-server
+rules:
+  - apiGroups: ["argoproj.io"]
+    resources: ["applications", "applicationsets", "appprojects"]
+    verbs: ["*"]
+  - apiGroups: [""]
+    resources: ["secrets", "configmaps", "events"]
+    verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: argocd-server
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwaway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: argocd-server
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: argocd-server
+subjects:
+  - kind: ServiceAccount
+    name: argocd-server
+    namespace: {{ $ns | quote }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: argocd-cm
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwaway.baseLabels" . | nindent 4 }}
+    app.kubernetes.io/part-of: argocd
+data:
+  statusbadge.enabled: "false"
+  users.anonymous.enabled: "false"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: argocd-cmd-params-cm
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwaway.baseLabels" . | nindent 4 }}
+    app.kubernetes.io/part-of: argocd
+data:
+  server.insecure: "true"
+  controller.status.processors: "5"
+  controller.operation.processors: "3"
+  controller.repo.server.timeout.seconds: "60"
+  reposerver.parallelism.limit: "2"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: argocd-rbac-cm
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwaway.baseLabels" . | nindent 4 }}
+    app.kubernetes.io/part-of: argocd
+data:
+  policy.default: ""
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: argocd-ssh-known-hosts-cm
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwaway.baseLabels" . | nindent 4 }}
+    app.kubernetes.io/part-of: argocd
+data:
+  ssh_known_hosts: ""
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: argocd-gpg-keys-cm
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwaway.baseLabels" . | nindent 4 }}
+    app.kubernetes.io/part-of: argocd
+data: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: argocd-redis
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwaway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: argocd-redis
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: argocd-redis
+  ports:
+    - name: tcp-redis
+      port: 6379
+      targetPort: 6379
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: argocd-redis
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwaway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: argocd-redis
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: argocd-redis
+  template:
+    metadata:
+      labels:
+        {{- include "throwaway.labels" . | nindent 8 }}
+        app.kubernetes.io/name: argocd-redis
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: valkey
+          image: {{ $valkeyImg | quote }}
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -ec
+            - exec valkey-server --save "" --appendonly no --maxmemory 128mb --maxmemory-policy allkeys-lru --requirepass "$REDIS_PASSWORD"
+          ports:
+            - name: redis
+              containerPort: 6379
+              protocol: TCP
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: argocd-redis
+                  key: auth
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 999
+            runAsGroup: 1000
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          readinessProbe:
+            tcpSocket:
+              port: 6379
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: 6379
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            {{- toYaml .Values.argocd.valkeyResources | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /data
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: argocd-repo-server
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwaway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: argocd-repo-server
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: argocd-repo-server
+  ports:
+    - name: server
+      port: 8081
+      targetPort: 8081
+      protocol: TCP
+    - name: metrics
+      port: 8084
+      targetPort: 8084
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: argocd-repo-server
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwaway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: argocd-repo-server
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: argocd-repo-server
+  template:
+    metadata:
+      labels:
+        {{- include "throwaway.labels" . | nindent 8 }}
+        app.kubernetes.io/name: argocd-repo-server
+    spec:
+      serviceAccountName: argocd-repo-server
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: argocd-repo-server
+          image: {{ $argocdImg | quote }}
+          imagePullPolicy: IfNotPresent
+          args:
+            - /usr/local/bin/argocd-repo-server
+            - --redis
+            - {{ $redisAddr | quote }}
+          ports:
+            - name: server
+              containerPort: 8081
+              protocol: TCP
+            - name: metrics
+              containerPort: 8084
+              protocol: TCP
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: argocd-redis
+                  key: auth
+            - name: HELM_CACHE_HOME
+              value: /helm-working-dir
+            - name: HELM_CONFIG_HOME
+              value: /helm-working-dir
+            - name: HELM_DATA_HOME
+              value: /helm-working-dir
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 999
+            runAsGroup: 999
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          readinessProbe:
+            httpGet:
+              path: /healthz?full=true
+              port: 8084
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz?full=true
+              port: 8084
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          resources:
+            {{- toYaml .Values.argocd.repoServerResources | nindent 12 }}
+          volumeMounts:
+            - name: ssh-known-hosts
+              mountPath: /app/config/ssh
+              readOnly: true
+            - name: tls-certs
+              mountPath: /app/config/tls
+              readOnly: true
+            - name: gpg-keys
+              mountPath: /app/config/gpg/source
+              readOnly: true
+            - name: gpg-keyring
+              mountPath: /app/config/gpg/keys
+            - name: helm-working-dir
+              mountPath: /helm-working-dir
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: ssh-known-hosts
+          configMap:
+            name: argocd-ssh-known-hosts-cm
+        - name: tls-certs
+          configMap:
+            name: argocd-tls-certs-cm
+        - name: gpg-keys
+          configMap:
+            name: argocd-gpg-keys-cm
+        - name: gpg-keyring
+          emptyDir: {}
+        - name: helm-working-dir
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: argocd-metrics
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwaway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: argocd-application-controller
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: argocd-application-controller
+  ports:
+    - name: metrics
+      port: 8082
+      targetPort: 8082
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: argocd-application-controller
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwaway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: argocd-application-controller
+spec:
+  serviceName: argocd-metrics
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: argocd-application-controller
+  template:
+    metadata:
+      labels:
+        {{- include "throwaway.labels" . | nindent 8 }}
+        app.kubernetes.io/name: argocd-application-controller
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8082"
+    spec:
+      serviceAccountName: argocd-application-controller
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: argocd-application-controller
+          image: {{ $argocdImg | quote }}
+          imagePullPolicy: IfNotPresent
+          args:
+            - /usr/local/bin/argocd-application-controller
+            - --repo-server
+            - {{ $repoAddr | quote }}
+            - --redis
+            - {{ $redisAddr | quote }}
+            - --status-processors
+            - "5"
+            - --operation-processors
+            - "3"
+          ports:
+            - name: metrics
+              containerPort: 8082
+              protocol: TCP
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: argocd-redis
+                  key: auth
+            - name: ARGOCD_CONTROLLER_REPLICAS
+              value: "1"
+            - name: HOME
+              value: "/tmp/argocd"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 999
+            runAsGroup: 999
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8082
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8082
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          resources:
+            {{- toYaml .Values.argocd.controllerResources | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: argocd-applicationset-controller
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwaway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: argocd-applicationset-controller
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: argocd-applicationset-controller
+  ports:
+    - name: webhook
+      port: 7000
+      targetPort: 7000
+      protocol: TCP
+    - name: metrics
+      port: 8080
+      targetPort: 8080
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: argocd-applicationset-controller
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwaway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: argocd-applicationset-controller
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: argocd-applicationset-controller
+  template:
+    metadata:
+      labels:
+        {{- include "throwaway.labels" . | nindent 8 }}
+        app.kubernetes.io/name: argocd-applicationset-controller
+    spec:
+      serviceAccountName: argocd-applicationset-controller
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: argocd-applicationset-controller
+          image: {{ $argocdImg | quote }}
+          imagePullPolicy: IfNotPresent
+          args:
+            - /usr/local/bin/argocd-applicationset-controller
+            - --argocd-repo-server
+            - {{ $repoAddr | quote }}
+            - --namespace
+            - {{ $ns | quote }}
+          ports:
+            - name: webhook
+              containerPort: 7000
+              protocol: TCP
+            - name: metrics
+              containerPort: 8080
+              protocol: TCP
+          env:
+            - name: NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 999
+            runAsGroup: 999
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          readinessProbe:
+            tcpSocket:
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: 8080
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          resources:
+            {{- toYaml .Values.argocd.applicationsetResources | nindent 12 }}
+          volumeMounts:
+            - name: ssh-known-hosts
+              mountPath: /app/config/ssh
+              readOnly: true
+            - name: tls-certs
+              mountPath: /app/config/tls
+              readOnly: true
+            - name: gpg-keys
+              mountPath: /app/config/gpg/source
+              readOnly: true
+            - name: gpg-keyring
+              mountPath: /app/config/gpg/keys
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: ssh-known-hosts
+          configMap:
+            name: argocd-ssh-known-hosts-cm
+        - name: tls-certs
+          configMap:
+            name: argocd-tls-certs-cm
+        - name: gpg-keys
+          configMap:
+            name: argocd-gpg-keys-cm
+        - name: gpg-keyring
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: argocd-server
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwaway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: argocd-server
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: argocd-server
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080
+      protocol: TCP
+    - name: metrics
+      port: 8083
+      targetPort: 8083
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: argocd-server
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwaway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: argocd-server
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: argocd-server
+  template:
+    metadata:
+      labels:
+        {{- include "throwaway.labels" . | nindent 8 }}
+        app.kubernetes.io/name: argocd-server
+    spec:
+      serviceAccountName: argocd-server
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: argocd-server
+          image: {{ $argocdImg | quote }}
+          imagePullPolicy: IfNotPresent
+          args:
+            - /usr/local/bin/argocd-server
+            - --repo-server
+            - {{ $repoAddr | quote }}
+            - --redis
+            - {{ $redisAddr | quote }}
+            - --insecure
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+            - name: metrics
+              containerPort: 8083
+              protocol: TCP
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: argocd-redis
+                  key: auth
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 999
+            runAsGroup: 999
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          resources:
+            {{- toYaml .Values.argocd.serverResources | nindent 12 }}
+          volumeMounts:
+            - name: ssh-known-hosts
+              mountPath: /app/config/ssh
+              readOnly: true
+            - name: tls-certs
+              mountPath: /app/config/tls
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: ssh-known-hosts
+          configMap:
+            name: argocd-ssh-known-hosts-cm
+        - name: tls-certs
+          configMap:
+            name: argocd-tls-certs-cm
+        - name: tmp
+          emptyDir: {}

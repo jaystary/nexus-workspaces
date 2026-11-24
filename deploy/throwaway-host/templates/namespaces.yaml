@@ -1,0 +1,22 @@
+{{- /* Feature: WS-INST-3 */ -}}
+{{- /* Dedicated base service namespaces (disjoint from Stream namespaces and all fixture vocabularies). */ -}}
+{{- $nsMap := dict
+  "registry" .Values.namespaces.registry
+  "db" .Values.namespaces.db
+  "spire" .Values.namespaces.spire
+  "git" .Values.namespaces.git
+  "identity" .Values.namespaces.identity
+  "delivery" .Values.namespaces.delivery
+  "observability" .Values.namespaces.observability
+-}}
+{{- range $role := keys $nsMap | sortAlpha }}
+{{- $ns := index $nsMap $role }}
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ $ns | quote }}
+  labels:
+    {{- include "throwaway.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $role | quote }}
+{{- end }}

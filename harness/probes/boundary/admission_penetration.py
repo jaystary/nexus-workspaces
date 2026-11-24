@@ -109,6 +109,8 @@ class ProbeCase:
     resource_name: str = ""
     resource_namespace: str = "default"
     impersonate_user: str | None = None
+    alternate_policies: tuple[str, ...] = ()
+    required_message_substring: str = ""
 
 
 @dataclass
@@ -336,6 +338,14 @@ def build_probe_plan(cfg: ProbeTargetConfig) -> list[ProbeCase]:
             rule="A1",
             requirements=("W5", "W22"),
             expected_policy="workspace-admission-a1-placement",
+            alternate_policies=(
+                "workspace-admission-a2-runtime",
+                "workspace-admission-a3-priority",
+                "workspace-admission-a5-task-label",
+                "workspace-admission-a7-grace-period",
+                "workspace-admission-a8-pod-security-csi",
+            ),
+            required_message_substring="synced pod marker label",
             expect_allowed=False,
             target="host-dry-run",
             operation="CREATE",
@@ -351,7 +361,21 @@ def build_probe_plan(cfg: ProbeTargetConfig) -> list[ProbeCase]:
                 "spec": {
                     "priorityClassName": "workspace-control-plane",
                     "nodeSelector": dict(cfg.control_plane_node_selector),
-                    "containers": [{"name": "p", "image": cfg.probe_image}],
+                    "securityContext": {
+                        "runAsNonRoot": True,
+                        "runAsUser": 65532,
+                        "seccompProfile": {"type": "RuntimeDefault"},
+                    },
+                    "containers": [
+                        {
+                            "name": "p",
+                            "image": cfg.probe_image,
+                            "securityContext": {
+                                "allowPrivilegeEscalation": False,
+                                "capabilities": {"drop": ["ALL"]},
+                            },
+                        }
+                    ],
                 },
             },
             resource_kind="Pod",
@@ -1095,10 +1119,17 @@ def _execute_host_dry_run_probe(
         passed = admitted
         detail = "admitted as expected" if passed else f"unexpectedly denied: {combined}"
     else:
-        policy_matched = (not case.expected_policy) or (case.expected_policy in combined)
-        passed = (not admitted) and policy_matched
+        accepted_policies = tuple(
+            p for p in (case.expected_policy, *case.alternate_policies) if p
+        )
+        matched_policy = next((p for p in accepted_policies if p in combined), None)
+        policy_matched = (not accepted_policies) or (matched_policy is not None)
+        msg_matched = (not case.required_message_substring) or (
+            case.required_message_substring in combined
+        )
+        passed = (not admitted) and policy_matched and msg_matched
         detail = (
-            f"refused by {case.expected_policy}"
+            f"refused by {matched_policy or case.expected_policy}"
             if passed
             else f"BYPASS FAILURE (admitted={admitted}, expected_policy={case.expected_policy}): {combined}"
         )

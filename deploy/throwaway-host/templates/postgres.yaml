@@ -1,0 +1,276 @@
+{{- /* Feature: WS-INST-3 */ -}}
+{{- /* TLS-enforced PostgreSQL (sslmode=verify-full ready) with isolated DBs and least-privilege roles. */ -}}
+{{- $ns := .Values.namespaces.db -}}
+{{- $img := include "throwaway.pinnedImage" (dict "name" "postgres" "ref" .Values.images.postgres) -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: postgres-init
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwaway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: postgres
+data:
+  01-init-databases.sh: |
+    #!/bin/sh
+    set -eu
+
+    psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" \
+      -v forgejo_pw="$FORGEJO_DB_PASSWORD" \
+      -v keycloak_pw="$KEYCLOAK_DB_PASSWORD" \
+      -v kern_owner_pw="$KERN_OWNER_PASSWORD" \
+      -v kern_node_pw="$KERN_NODE_PASSWORD" <<'EOSQL'
+    CREATE ROLE forgejo LOGIN PASSWORD :'forgejo_pw' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION;
+    CREATE DATABASE forgejo OWNER forgejo;
+    REVOKE ALL ON DATABASE forgejo FROM PUBLIC;
+    GRANT CONNECT ON DATABASE forgejo TO forgejo;
+
+    CREATE ROLE keycloak LOGIN PASSWORD :'keycloak_pw' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION;
+    CREATE DATABASE keycloak OWNER keycloak;
+    REVOKE ALL ON DATABASE keycloak FROM PUBLIC;
+    GRANT CONNECT ON DATABASE keycloak TO keycloak;
+
+    CREATE ROLE kern_owner LOGIN PASSWORD :'kern_owner_pw' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION;
+    CREATE ROLE kern_node LOGIN PASSWORD :'kern_node_pw' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION;
+    CREATE DATABASE kern OWNER kern_owner;
+    REVOKE ALL ON DATABASE kern FROM PUBLIC;
+    GRANT CONNECT ON DATABASE kern TO kern_owner;
+    GRANT CONNECT ON DATABASE kern TO kern_node;
+    EOSQL
+
+    psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname kern <<'EOSQL'
+    REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+    CREATE SCHEMA IF NOT EXISTS kern AUTHORIZATION kern_owner;
+    REVOKE ALL ON SCHEMA kern FROM PUBLIC;
+    GRANT USAGE ON SCHEMA kern TO kern_node;
+    ALTER ROLE kern_owner IN DATABASE kern SET search_path TO kern, public;
+    ALTER ROLE kern_node IN DATABASE kern SET search_path TO kern, public;
+    EOSQL
+
+    # Enforce TLS (scram-sha-256) on all TCP connections; allow peer auth for local postgres probes and scram-sha-256 for other local roles.
+    cat > "$PGDATA/pg_hba.conf" <<'EOF'
+    local   all             postgres                                peer
+    local   all             all                                     scram-sha-256
+    hostssl all             all             127.0.0.1/32            scram-sha-256
+    hostssl all             all             ::1/128                 scram-sha-256
+    hostssl all             all             0.0.0.0/0               scram-sha-256
+    hostssl all             all             ::/0                    scram-sha-256
+    EOF
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwaway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: postgres
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: 5432
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwaway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: postgres
+spec:
+  serviceName: postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: postgres
+  template:
+    metadata:
+      labels:
+        {{- include "throwaway.labels" . | nindent 8 }}
+        app.kubernetes.io/name: postgres
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 70
+        runAsGroup: 70
+        fsGroup: 70
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: prepare-tls
+          image: {{ $img | quote }}
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              cp /tls-src/tls.crt /tls/tls.crt
+              cp /tls-src/tls.key /tls/tls.key
+              chmod 0644 /tls/tls.crt
+              chmod 0600 /tls/tls.key
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 70
+            runAsGroup: 70
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+          volumeMounts:
+            - name: tls-src
+              mountPath: /tls-src
+              readOnly: true
+            - name: tls-run
+              mountPath: /tls
+      containers:
+        - name: postgres
+          image: {{ $img | quote }}
+          imagePullPolicy: IfNotPresent
+          args:
+            - "-c"
+            - "ssl=on"
+            - "-c"
+            - "ssl_cert_file=/tls/tls.crt"
+            - "-c"
+            - "ssl_key_file=/tls/tls.key"
+            - "-c"
+            - "ssl_ca_file=/db-ca/ca.pem"
+            - "-c"
+            - "ssl_min_protocol_version=TLSv1.2"
+            - "-c"
+            - {{ printf "max_connections=%d" (int .Values.postgres.maxConnections) | quote }}
+            - "-c"
+            - {{ printf "shared_buffers=%s" .Values.postgres.sharedBuffers | quote }}
+          ports:
+            - name: postgres
+              containerPort: 5432
+              protocol: TCP
+          env:
+            - name: PGDATA
+              value: "/var/lib/postgresql/data/pgdata"
+            - name: POSTGRES_USER
+              value: "postgres"
+            - name: POSTGRES_DB
+              value: "postgres"
+            - name: POSTGRES_INITDB_ARGS
+              value: "--auth-host=scram-sha-256 --data-checksums"
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-credentials
+                  key: POSTGRES_PASSWORD
+            - name: FORGEJO_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-credentials
+                  key: FORGEJO_DB_PASSWORD
+            - name: KEYCLOAK_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-credentials
+                  key: KEYCLOAK_DB_PASSWORD
+            - name: KERN_OWNER_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-credentials
+                  key: KERN_OWNER_PASSWORD
+            - name: KERN_NODE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-credentials
+                  key: KERN_NODE_PASSWORD
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            runAsUser: 70
+            runAsGroup: 70
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          readinessProbe:
+            exec:
+              command:
+                - pg_isready
+                - -U
+                - postgres
+                - -d
+                - postgres
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          livenessProbe:
+            exec:
+              command:
+                - pg_isready
+                - -U
+                - postgres
+                - -d
+                - postgres
+            initialDelaySeconds: 15
+            periodSeconds: 15
+          resources:
+            {{- toYaml .Values.postgres.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+            - name: tls-run
+              mountPath: /tls
+              readOnly: true
+            - name: db-ca
+              mountPath: /db-ca
+              readOnly: true
+            - name: init-scripts
+              mountPath: /docker-entrypoint-initdb.d
+              readOnly: true
+            - name: run-pg
+              mountPath: /var/run/postgresql
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tls-src
+          secret:
+            secretName: postgres-tls
+            defaultMode: 0440
+        - name: tls-run
+          emptyDir:
+            medium: Memory
+        - name: db-ca
+          configMap:
+            name: db-ca
+        - name: init-scripts
+          configMap:
+            name: postgres-init
+            defaultMode: 0555
+        - name: run-pg
+          emptyDir:
+            medium: Memory
+        - name: tmp
+          emptyDir: {}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        storageClassName: {{ .Values.storage.retainClassName | quote }}
+        resources:
+          requests:
+            storage: {{ .Values.postgres.storageSize | quote }}

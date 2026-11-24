@@ -1,0 +1,162 @@
+{{- /* Feature: WS-INST-3 */ -}}
+{{- /* Keycloak >= 26.6 HTTPS OIDC identity service backed by TLS PostgreSQL with RFC 7523 support. */ -}}
+{{- $ns := .Values.namespaces.identity -}}
+{{- $pgHost := include "throwaway.pgHost" . -}}
+{{- $img := include "throwaway.pinnedImage" (dict "name" "keycloak" "ref" .Values.images.keycloak) -}}
+{{- $fqdn := printf "keycloak.%s.svc.cluster.local" $ns -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: keycloak
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwaway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: keycloak
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: keycloak
+  ports:
+    - name: https
+      port: 8443
+      targetPort: 8443
+      protocol: TCP
+    - name: https-std
+      port: 443
+      targetPort: 8443
+      protocol: TCP
+    - name: management
+      port: 9000
+      targetPort: 9000
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: keycloak
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "throwaway.labels" . | nindent 4 }}
+    app.kubernetes.io/name: keycloak
+spec:
+  serviceName: keycloak
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: keycloak
+  template:
+    metadata:
+      labels:
+        {{- include "throwaway.labels" . | nindent 8 }}
+        app.kubernetes.io/name: keycloak
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: keycloak
+          image: {{ $img | quote }}
+          imagePullPolicy: IfNotPresent
+          args:
+            - start
+            - --cache=local
+          ports:
+            - name: https
+              containerPort: 8443
+              protocol: TCP
+            - name: management
+              containerPort: 9000
+              protocol: TCP
+          env:
+            - name: KC_DB
+              value: "postgres"
+            - name: KC_DB_URL
+              value: {{ printf "jdbc:postgresql://%s:5432/keycloak?sslmode=verify-full&sslrootcert=/etc/id-ca/ca.pem" $pgHost | quote }}
+            - name: KC_DB_USERNAME
+              value: "keycloak"
+            - name: KC_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: keycloak-credentials
+                  key: KC_DB_PASSWORD
+            - name: KC_HTTPS_CERTIFICATE_FILE
+              value: "/etc/keycloak-tls/tls.crt"
+            - name: KC_HTTPS_CERTIFICATE_KEY_FILE
+              value: "/etc/keycloak-tls/tls.key"
+            - name: KC_HTTPS_PORT
+              value: "8443"
+            - name: KC_HTTP_ENABLED
+              value: "false"
+            - name: KC_HOSTNAME
+              value: {{ printf "https://%s:8443" $fqdn | quote }}
+            - name: KC_HOSTNAME_STRICT
+              value: "true"
+            - name: KC_HEALTH_ENABLED
+              value: "true"
+            - name: KC_TRUSTSTORE_PATHS
+              value: "/etc/id-ca/ca.pem"
+            - name: KC_BOOTSTRAP_ADMIN_USERNAME
+              value: "admin"
+            - name: KC_BOOTSTRAP_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: keycloak-credentials
+                  key: KC_BOOTSTRAP_ADMIN_PASSWORD
+            - name: JAVA_OPTS_APPEND
+              value: {{ .Values.keycloak.javaOpts | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          startupProbe:
+            httpGet:
+              path: /health/started
+              port: 9000
+              scheme: HTTPS
+            initialDelaySeconds: 15
+            periodSeconds: 5
+            failureThreshold: 40
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: 9000
+              scheme: HTTPS
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: 9000
+              scheme: HTTPS
+            periodSeconds: 20
+          resources:
+            {{- toYaml .Values.keycloak.resources | nindent 12 }}
+          volumeMounts:
+            - name: tls
+              mountPath: /etc/keycloak-tls
+              readOnly: true
+            - name: ca
+              mountPath: /etc/id-ca
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tls
+          secret:
+            secretName: keycloak-tls
+            defaultMode: 0440
+        - name: ca
+          configMap:
+            name: identity-ca
+        - name: tmp
+          emptyDir: {}
