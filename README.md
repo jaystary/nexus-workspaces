@@ -1,128 +1,76 @@
 # Nexus Workspaces
 
-Give every team its own Kubernetes cluster, without running a cluster per team.
+Give every team its own Kubernetes cluster without running a cluster per team.
 
-Each workspace, called a **Stream**, is a virtual cluster ([vCluster](https://github.com/loft-sh/vcluster), open source) in one namespace of a shared host cluster. The team gets a full Kubernetes API of its own. Around it the host sets a boundary the team cannot change: quota, network, pod security, identity and cost.
+Nexus is a set of components for running a team's work, including AI agents, under declared and recorded rules; its optional kernel (repository `nexus_v2`) holds the records, approvals and budgets. This repository is its workspace layer: each team's area of work, a **Stream**, gets a virtual cluster ([vCluster](https://github.com/loft-sh/vcluster), open-source edition) in one namespace of a shared host cluster, with a full Kubernetes API of its own inside a boundary the team cannot change. Agents and other applications run inside Streams; the layer knows nothing about them. It is for the operators of a host cluster and the teams working in Streams. It is not a self-service portal, not a scheduler, and nothing here spans two host clusters.
 
-## What you get
+## The cornerstones
 
-- **A cluster per Stream.** Its own API server, namespaces, CRDs and RBAC. What a team installs inside does not touch other teams.
-- **A boundary on the host.** Resource quotas, network policies that deny by default, pod security, admission rules and API server protection, all rendered from one declaration.
-- **Declared in Git.** A Stream is one YAML file. A merge creates it, changes it, puts it to sleep or detaches it.
-- **Identity built in.** People log in through your identity service with a role per Stream. Workloads get a SPIFFE identity and can exchange their service-account token for a token of the identity service.
-- **Paths between Streams only where both agree.** One Stream `offers` a service, another `reaches` it. Nothing else connects.
-- **Sleep and wake.** A sleeping Stream runs no pods and keeps its state: volumes, services and everything in its virtual cluster.
-- **Snapshots and restore** of a Stream's control plane, on a schedule and before every upgrade, for Streams with `access: admin`.
-- **Cost per Stream.** CPU, memory and storage are metered per Stream every hour.
-- **Optional: the Nexus Kernel.** A Stream that uses the kernel gets approvals by people, a Gate before effects on other systems, signed records, and budgets per task.
+```
+ one installation = one host cluster
+┌──────────────────────────────────────────────────────────────────┐
+│ base: identity · Git · delivery · registry · trust root ·        │
+│       model gateway · this layer's controller and rules · kernel │
+│ ┌ stream-studio ─────────────┐   ┌ stream-ledger ─────────────┐  │
+│ │ boundary: quota, network,  │   │ boundary                   │  │
+│ │ admission                  │   │                            │  │
+│ │   virtual cluster (own API)│   │   virtual cluster (own API)│  │
+│ └────────────────────────────┘   └────────────────────────────┘  │
+└──────────────────────────────────────────────────────────────────┘
+        ▲ declared in Git: installation.yaml + streams/<name>.yaml
+```
 
-## Concepts
+- **Installation.** One host cluster with its base on it (the shared services and this layer's controller), and its Streams run on that same cluster. A new setup brings its own host cluster and base; hard separation is a second installation, and nothing spans two. (What other project documents call a Cell is here the host cluster of one installation.)
+- **Stream.** A team's unit of work: one virtual cluster in the host namespace `stream-<name>`, with its own API server, namespaces, CRDs and RBAC; its pods run on the host's nodes.
+- **Declaration.** A Stream is one file, `streams/<name>.yaml`; the installation is one file, `installation.yaml`. Both live in Git, are checked against JSON Schemas, and change by pull request.
+- **Boundary.** Quotas, deny-by-default network policies, pod security, node placement and admission rules, written on the host; nothing inside the virtual cluster can change them.
+- **Access level.** `gitops` (members read, Git writes) or `admin` (members are cluster administrators inside).
+- **Controller.** `workspace-controller`, one Rust service that does what a chart cannot (details in the concepts guide).
+- **Shared services.** Identity, Git, delivery, registry, the trust root and the model gateway. The installation provides them; the layer uses each at the address in `installation.yaml`.
+- **Factory.** The name for the group of all Streams of an installation; a grouping, not a place.
+- **Kernel (optional).** A Stream with `usesKernel: true` gets approvals by people, the Gate before effects on other systems, signed records and budgets per Task (a unit of work with its own id).
 
-| Term | Meaning |
+Every term is explained in [`docs/guide/concepts.md`](docs/guide/concepts.md).
+
+## Who runs what
+
+| Part | Who provides it | On the throwaway test host |
+|---|---|---|
+| Host cluster, nodes, network plugin, storage | the operator | your single-node k3s |
+| Admission rules, priority classes, the controller | this layer (`charts/installation`) | applied by hand |
+| Boundary and control plane of each Stream | this layer (`charts/boundary`, `charts/vcluster-values`) | applied by hand |
+| Identity service | the operator | Keycloak |
+| Git, delivery, registry | the operator | Forgejo, Argo CD, an OCI registry |
+| Trust root (SPIFFE identities) | the operator | SPIRE |
+| Metrics | the operator | Prometheus |
+| Model gateway | the operator | not included; no product is chosen yet |
+| Entry to each Stream's API | the operator | not included (only the Gateway API CRDs) |
+| Kernel | the operator, from the kernel repository | `make throwaway-core-up` |
+
+The layer never hosts the identity service: it uses the one named in `installation.yaml`; Keycloak is the reference product. Today `make throwaway-base-up` installs a base on a single-node test host; nothing in this repository installs a base on a production cluster ([`docs/host-prerequisites.md`](docs/host-prerequisites.md) lists what one must provide).
+
+## First Stream
+
+On a single-node test cluster you provide, `make throwaway-base-up` puts the shared services on it. You then apply the layer's charts by hand for one example Stream, reach its API through a port-forward, and delete it again; the controller is left out of this first path. Every command, the tools and the example files are in [`docs/guide/first-stream.md`](docs/guide/first-stream.md).
+
+## How do I …
+
+| Task | Guide |
 |---|---|
-| Installation | one host cluster with its shared services |
-| Stream | one workspace: a virtual cluster in one host namespace |
-| Factory | a named group of Streams; an installation has one |
-| Shared services | identity (Keycloak), Git (Forgejo), delivery (Argo CD), a registry, SPIRE |
-| Controller | a small Rust service that does what a chart cannot: registering identities, metering, the Gate for declaration changes |
-
-## How it works
-
-```
-Git: installation.yaml + streams/<name>.yaml
-        │  checked against JSON Schemas
-        ▼
-Argo CD ApplicationSet ──► one Application per Stream
-        │
-        ├─► boundary chart   namespace, quota, network, identity, snapshots
-        └─► vCluster         the Stream's own Kubernetes API
-```
-
-The charts contain no name of any installation, Factory or Stream. Everything that differs comes from the two kinds of declaration files.
-
-## Quick start
-
-For a development host you need a Kubernetes 1.35 cluster with cluster-admin (a single-node k3s is enough), `kubectl`, `helm` 3.22, `vcluster` 0.37 and `python3`.
-
-```sh
-export KUBECONFIG=/path/to/host.kubeconfig
-make throwaway-base-up      # registry, PostgreSQL, SPIRE, Forgejo, Keycloak, Argo CD, Prometheus
-```
-
-This base is for development and tests only. All images are pinned by digest, and all passwords and certificates are generated in the cluster.
-
-Then follow [`docs/walkthrough.md`](docs/walkthrough.md): it installs the installation chart, a first Stream without the kernel, and then the same with the kernel.
-
-```sh
-make throwaway-base-down    # removes the base again
-```
-
-For a real host, [`docs/host-prerequisites.md`](docs/host-prerequisites.md) lists what the cluster must provide and how each point is checked.
-
-## Declaring a Stream
-
-```yaml
-# streams/studio.yaml
-schema: workspaces/v1
-stream:
-  name: studio
-  lifecycle: active        # active | draining | sleeping | detached
-  size: medium             # a size class of the installation
-  pool: shared             # shared | own (its own nodes)
-  runtime: default         # default | sandboxed
-  access: gitops           # gitops | admin (members are admins inside)
-  usesKernel: false
-  dataClass: public
-  modelTokensPerDay: 250000
-  delivery:
-    repo: https://git.example.org/acme/studio.git
-    path: "."
-    revision: main
-  offers: []               # services other Streams may reach
-  reaches: []              # services of other Streams this one uses
-  ring: 0                  # the version ring it upgrades with
-```
-
-The installation is described once in `installation.yaml`: capacity, size classes, the shared services, and the version rings. Complete examples are in [`fixtures/`](fixtures).
+| understand the parts and the words | [`concepts.md`](docs/guide/concepts.md) |
+| bring up a first Stream on a test host | [`first-stream.md`](docs/guide/first-stream.md) |
+| write or change a Stream's declaration | [`declare-a-stream.md`](docs/guide/declare-a-stream.md) |
+| describe an installation in `installation.yaml` | [`installation.md`](docs/guide/installation.md) |
+| log in to a Stream; how workloads authenticate | `docs/guide/authentication.md` (arrives with its own pull request) |
+| connect Streams to the kernel | [`with-the-kernel.md`](docs/guide/with-the-kernel.md) |
+| sleep, wake, snapshot, restore, upgrade, rotate keys, debug | [`operations.md`](docs/guide/operations.md) |
+| check that a host cluster is ready | [`docs/host-prerequisites.md`](docs/host-prerequisites.md) |
+| work on this repository | [`contributing.md`](docs/guide/contributing.md) |
 
 ## With and without the kernel
 
-| | Without the kernel | With the kernel |
-|---|---|---|
-| Limits | quota, node pool, model tokens per day | in addition a budget per task, reserved before a metered step |
-| Effects on other systems | none | only through the Gate and an adapter |
-| Approvals | none | a run can ask a person and wait for the answer |
-| Records | changes to the Stream's declaration | every effect leaves a signed record |
-| Cost | per Stream | in addition per task and step |
-
-A Stream switches by changing `usesKernel` in its declaration. Turning the kernel off needs the Stream asleep or detached.
-
-## Repository layout
-
-| Path | What |
-|---|---|
-| [`charts/installation`](charts/installation) | host-level objects: admission policies, priority classes, the ApplicationSet |
-| [`charts/boundary`](charts/boundary) | the boundary of one Stream |
-| [`charts/vcluster-values`](charts/vcluster-values) | the values a Stream's vCluster is installed with |
-| [`controller/`](controller) | the controller and the model of the declarations, in Rust |
-| [`schemas/`](schemas) | JSON Schemas of the declarations and of the contracts with the shared services |
-| [`deploy/throwaway-host`](deploy/throwaway-host) | the base stack for a development host |
-| [`deploy/throwaway-snapshots`](deploy/throwaway-snapshots) | a snapshot-capable CSI add-on for that host, for the snapshot drill |
-| [`harness/`](harness) | probes and end-to-end suites that run against a real cluster |
-| [`docs/`](docs) | walkthrough, host prerequisites, runbooks |
-| [`SPEC.md`](SPEC.md) | the full specification |
-
-## Development
-
-```sh
-make pre-ci                  # rule checks, chart rendering, Rust and Python tests
-make e2e-sandbox             # the end-to-end suite in a sandbox namespace
-make verify-kernel-live      # the controller against a running kernel node
-make verify-identity-live    # the identity adapter against a real Keycloak
-```
-
-The last three need more than the repository: a cluster namespace, the kernel's binaries or a container runtime. Each target says what it misses. Dependencies are pinned in [`deps.txt`](deps.txt). [`AGENTS.md`](AGENTS.md) has the rules for working in this repository.
+Without the kernel a Stream is a cluster with quotas and a network boundary, and it has no path to other systems. With the kernel, every effect passes the kernel's Gate and leaves a signed record, runs can wait for a person's answer, and each Stream's host usage is booked every hour. See [`docs/guide/with-the-kernel.md`](docs/guide/with-the-kernel.md).
 
 ## Related
 
-`nexus_v2` holds the Nexus Kernel that a Stream can connect to.
+The Nexus Kernel is the separate repository `nexus_v2`; a Stream with `usesKernel: true` connects to it.
