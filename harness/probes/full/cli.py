@@ -133,6 +133,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional VPC ID to broaden --live AWS teardown scanning for controller-created resources.",
     )
     parser.add_argument(
+        "--kubeconfig",
+        type=Path,
+        default=None,
+        help="Optional kubeconfig path for --live execution (defaults to KUBECONFIG / ~/.kube/config).",
+    )
+    parser.add_argument(
         "--kube-context",
         default=None,
         help="Optional kubectl context for --live execution.",
@@ -243,6 +249,7 @@ def main(
                     region=args.aws_region,
                     vpc_id=args.vpc_id,
                     kube_context=args.kube_context,
+                    kubeconfig=args.kubeconfig,
                 )
             )
         )
@@ -312,14 +319,22 @@ def main(
 
     if args.live:
         if effective_probe_backend is None:
-            effective_probe_backend = LiveProbeBackend(kube_context=args.kube_context)
+            effective_probe_backend = LiveProbeBackend(
+                kube_context=args.kube_context,
+                kubeconfig=args.kubeconfig,
+                pins_path=args.pins,
+            )
         if effective_outage_backend is None:
-            effective_outage_backend = LiveOutageDrillBackend(kube_context=args.kube_context)
+            effective_outage_backend = LiveOutageDrillBackend(
+                kube_context=args.kube_context,
+                kubeconfig=args.kubeconfig,
+            )
         if effective_cloud_backend is None:
             effective_cloud_backend = AwsCliCloudTeardownBackend(
                 region=args.aws_region,
                 vpc_id=args.vpc_id,
                 kube_context=args.kube_context,
+                kubeconfig=args.kubeconfig,
             )
 
     try:
