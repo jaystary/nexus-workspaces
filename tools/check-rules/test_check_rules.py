@@ -1198,6 +1198,18 @@ class RepositoryChecksTest(unittest.TestCase):
             self.assertTrue(any(c == "DEPS_STATUS" and "bad-svc-status" in m for c, m in by_msg), by_msg)
             self.assertTrue(any(c == "DEPS_FORBIDDEN_LICENSE" and "bad-img-gpl" in m for c, m in by_msg), by_msg)
 
+    def test_git_pointer_exempt_only_at_root_as_one_line(self) -> None:
+        home = "/Us" + "ers/alice/workspace"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _create_clean_repo(Path(tmp))
+            (root / ".git").write_text(f"gitdir: {home}/repo.git/worktrees/x\n", encoding="utf-8")
+            self.assertEqual(check_rules.run_all_checks(root, today=TEST_TODAY), [])
+
+            (root / "fixtures" / ".git").write_text(f"gitdir: {home}/repo.git\n", encoding="utf-8")
+            (root / ".git").write_text(f"gitdir: {home}/repo.git/worktrees/x\nleak = {home}\n", encoding="utf-8")
+            homes = {f.path for f in check_rules.run_all_checks(root, today=TEST_TODAY) if f.code == "HYGIENE_HOME_PATH"}
+            self.assertEqual(homes, {"fixtures/.git:1", ".git:1", ".git:2"})
+
     def test_planted_hygiene_violations_fail_and_nonroot_allowed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = _create_clean_repo(Path(tmp))
