@@ -12,10 +12,11 @@
     reason = "integration test crate helpers and assertions"
 )]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Write};
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -611,12 +612,54 @@ fn make_quiesce_config(
     .unwrap()
 }
 
+type SharedLogBuf = Arc<Mutex<Vec<u8>>>;
+type ThreadLogMap = Mutex<HashMap<ThreadId, SharedLogBuf>>;
+
+struct ThreadRoutedLogSink;
+
+struct ThreadRoutedLogWriter {
+    buf: Option<SharedLogBuf>,
+}
+
+fn thread_log_buffers() -> &'static ThreadLogMap {
+    static BUFFERS: OnceLock<ThreadLogMap> = OnceLock::new();
+    BUFFERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn install_global_test_json_subscriber() {
+    static INSTALLED: OnceLock<()> = OnceLock::new();
+    INSTALLED.get_or_init(|| {
+        let subscriber = build_json_subscriber(LogLevel::Debug, ThreadRoutedLogSink);
+        let _ = tracing::subscriber::set_global_default(subscriber);
+    });
+}
+
+struct ThreadLogCaptureGuard {
+    tid: ThreadId,
+}
+
+impl Drop for ThreadLogCaptureGuard {
+    fn drop(&mut self) {
+        thread_log_buffers().lock().unwrap().remove(&self.tid);
+    }
+}
+
 #[derive(Clone, Default)]
 struct LogCapture {
-    buf: Arc<Mutex<Vec<u8>>>,
+    buf: SharedLogBuf,
 }
 
 impl LogCapture {
+    fn capture_current_thread(&self) -> ThreadLogCaptureGuard {
+        install_global_test_json_subscriber();
+        let tid = thread::current().id();
+        thread_log_buffers()
+            .lock()
+            .unwrap()
+            .insert(tid, Arc::clone(&self.buf));
+        ThreadLogCaptureGuard { tid }
+    }
+
     fn lines(&self) -> Vec<serde_json::Value> {
         let bytes = self.buf.lock().unwrap().clone();
         let text = String::from_utf8(bytes).expect("JSON logs must be valid UTF-8");
@@ -627,11 +670,11 @@ impl LogCapture {
     }
 }
 
-struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
-
-impl Write for CaptureWriter {
+impl Write for ThreadRoutedLogWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
+        if let Some(ref target) = self.buf {
+            target.lock().unwrap().extend_from_slice(buf);
+        }
         Ok(buf.len())
     }
 
@@ -640,11 +683,13 @@ impl Write for CaptureWriter {
     }
 }
 
-impl<'a> MakeWriter<'a> for LogCapture {
-    type Writer = CaptureWriter;
+impl<'a> MakeWriter<'a> for ThreadRoutedLogSink {
+    type Writer = ThreadRoutedLogWriter;
 
     fn make_writer(&'a self) -> Self::Writer {
-        CaptureWriter(Arc::clone(&self.buf))
+        let tid = thread::current().id();
+        let buf = thread_log_buffers().lock().unwrap().get(&tid).cloned();
+        ThreadRoutedLogWriter { buf }
     }
 }
 
@@ -1554,7 +1599,6 @@ async fn structured_json_logs_carry_required_fields_and_declaration_set_entry_wo
     let client = kernel.client(Duration::from_secs(2));
 
     let capture = LogCapture::default();
-    let subscriber = build_json_subscriber(LogLevel::Debug, capture.clone());
 
     let inst_yaml = r#"
 schema: workspaces/v1
@@ -1740,7 +1784,7 @@ installation:
         ..DeclarationSet::default()
     };
 
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = capture.capture_current_thread();
     let rep = evaluate_declaration_sets_quiesce_gate(&base_set, &head_set, &client).await;
     assert!(rep.is_ok());
 
