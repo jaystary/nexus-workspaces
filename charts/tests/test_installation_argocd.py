@@ -761,9 +761,11 @@ def _canonicalize_for_w7(text: str, installation: dict[str, Any]) -> str:
     replacements: list[tuple[str, str]] = [
         (installation["git"]["declarationRepo"], "<DECL_REPO>"),
         (installation["delivery"]["namespace"], "<DELIVERY_NS>"),
+        (installation["core"]["telemetry"]["service"].split("/", 1)[0], "<TELEMETRY_NS>"),
         (installation["controller"]["namespace"], "<CTRL_NS>"),
         (installation["controller"]["serviceAccount"], "<CTRL_SA>"),
         (installation["labelPrefix"], "<LABEL_PREFIX>"),
+        (re.sub(r"[^a-zA-Z0-9_]", "_", installation["labelPrefix"]), "<PROM_LABEL_PREFIX>"),
         (installation["name"], "<INSTALL_NAME>"),
         (installation["host"]["cniPolicyKind"], "<CNI_KIND>"),
         (CNI_KIND_TO_GROUP[installation["host"]["cniPolicyKind"]], "<CNI_GROUP>"),
@@ -778,6 +780,9 @@ def _canonicalize_for_w7(text: str, installation: dict[str, Any]) -> str:
     for idx, (k, v) in enumerate(sorted(installation["pools"]["shared"]["nodeSelector"].items())):
         replacements.append((json.dumps(k), f'"<SH_NS_KEY_{idx}>"'))
         replacements.append((json.dumps(v), f'"<SH_NS_VAL_{idx}>"'))
+    for idx, (k, v) in enumerate(sorted(installation["delivery"]["podSelector"].items())):
+        prom_k = "label_" + re.sub(r"[^a-zA-Z0-9_]", "_", k)
+        replacements.append((f'{prom_k}="{v}"', f'label_<DEL_SEL_KEY_{idx}>="<DEL_SEL_VAL_{idx}>"'))
     reg_base = registry_oci_base(installation["registry"]["url"])
     replacements.append((reg_base, "<REGISTRY_OCI>"))
     result = text
@@ -863,7 +868,7 @@ class InstallationArgoCDChartTests(unittest.TestCase):
         self.assertEqual(lint.returncode, 0, f"helm lint failed:\n{lint.stderr}\n{lint.stdout}")
 
         docs = render_chart(None, release_name="pre-ci-check")
-        self.assertEqual(len(docs), 23)
+        self.assertEqual(len(docs), 24)
         appset = extract_manifest_by_kind(docs, "ApplicationSet")
         appproj = extract_manifest_by_kind(docs, "AppProject")
         self.assertEqual(list(self.appset_validator.iter_errors(appset)), [])
@@ -912,8 +917,8 @@ class InstallationArgoCDChartTests(unittest.TestCase):
             with self.subTest(fixture=label):
                 self.assertEqual(
                     len(docs),
-                    23,
-                    f"{label}: expected ApplicationSet, AppProject, 2 PriorityClasses, 1 PLC, 9 VAPs, 9 VAPBindings",
+                    24,
+                    f"{label}: expected ApplicationSet, AppProject, 2 PriorityClasses, 1 PLC, 9 VAPs, 9 VAPBindings, 1 PrometheusRule",
                 )
                 self.assertEqual(
                     {d["kind"] for d in docs},
@@ -924,6 +929,7 @@ class InstallationArgoCDChartTests(unittest.TestCase):
                         "PriorityLevelConfiguration",
                         "ValidatingAdmissionPolicy",
                         "ValidatingAdmissionPolicyBinding",
+                        "PrometheusRule",
                     },
                 )
 

@@ -1,0 +1,1087 @@
+#!/usr/bin/env python3
+# Feature: WS10b
+"""Sanitized AWS CUR 2.0 / Split Cost Allocation Data readback and K3 usage reconciler (SPEC.md §9; U13, W13, W21).
+
+Parses sanitized AWS CUR 2.0 / Split Cost Allocation Data (SCAD) CSV or JSON exports
+for all three host cost-attribution sources of SPEC.md §9:
+  1. Pod CPU/memory via `aws:eks:namespace` (`stream-<name>`)
+  2. Own-pool EC2 instances via Karpenter `karpenter.sh/nodepool` (`workspace-own-<name>`)
+     paired with `<labelPrefix>/stream` or `<labelPrefix>/pool`
+  3. EBS CSI volumes and snapshots via PVC namespace (`kubernetes.io/created-for/pvc/namespace`)
+     and/or `<labelPrefix>/stream`
+
+Security & contract invariants:
+  - Fail-closed sanitizer guard strictly rejects any unredacted 12-digit AWS account ID,
+    AWS ARN containing an account number, ECR account hostname, unredacted account/invoice/
+    billing-entity names, email addresses, or secret literals (without false-positiving on
+    12-decimal-place floats such as `0.123456789012`).
+  - Strict W21 allowlist on K3 records admits ONLY exact schema keys and rejects any extra,
+    price, or currency field (in any language) and any nested objects.
+  - Per-(stream, hour_utc, resource_role) quantity parity check normalizes CUR usage units
+    against `installation.core.usageKinds` within a stated tolerance (Vorschlag: 15%).
+  - SCAD parent-EC2 / child-pod deduplication avoids double-counting own-pool costs when
+    `split_line_item_parent_resource_id` references an own-pool EC2 instance (unverified in U13).
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+from dataclasses import asdict, dataclass
+from datetime import datetime
+import io
+import json
+import math
+from pathlib import Path
+import re
+import sys
+from typing import Any
+
+import yaml
+
+STREAM_NAME_RE = re.compile(r"^[a-z](?:[a-z0-9-]{0,33}[a-z0-9])?$")
+UTC_HOUR_RE = re.compile(r"^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2})(?::00(?::00)?)?Z$")
+OWN_NODEPOOL_PREFIX = "workspace-own-"  # Matches WS3b charts/boundary/templates/nodepool.yaml
+DEFAULT_QUANTITY_TOLERANCE_RATIO: float = 0.15  # Vorschlag: 15% tolerance between CUR and K3
+
+# Exact K3 record allowlist (H7 / W21).
+ALLOWED_K3_KEYS: frozenset[str] = frozenset(
+    {"idempotency_key", "factory", "stream", "task", "hour_utc", "usage_kind", "quantity"}
+)
+PRICE_HINT_RE = re.compile(
+    r"(?:price|preis|cost|kosten|tarif|currency|waehrung|usd|eur|gbp|dollar|cent|bill|spend|amount|betrag)",
+    re.IGNORECASE,
+)
+CURRENCY_SYMBOL_RE = re.compile(r"[$€£¥]")
+
+# Fail-closed patterns for unredacted AWS account IDs, PII, and secrets (built without literal triggers).
+AWS_ARN_ACCOUNT_RE = re.compile(r"arn:aws[a-z-]*:[a-z0-9-]+:[a-z0-9-]*:\d{12}:", re.IGNORECASE)
+AWS_ECR_ACCOUNT_RE = re.compile(r"\b\d{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com\b", re.IGNORECASE)
+# Negative lookaround on `.` prevents false positives on 12-digit decimal fractions like 0.123456789012 (M4).
+STANDALONE_12_DIGIT_RE = re.compile(r"(?<![A-Za-z0-9.])\d{12}(?![A-Za-z0-9.])")
+EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+SECRET_LITERAL_RE = re.compile(
+    r"\b(?:AK" + "IA|AS" + r"IA)[0-9A-Z]{16}\b|"
+    r"\bgh[pousr]_[A-Za-z0-9]{20,}\b|"
+    r"\bgithub_pat_[A-Za-z0-9_]{20,}\b|"
+    r"aws_secret_access_key\s*[:=]\s*['\"]?[A-Za-z0-9/+=]{20,}|"
+    r"-----BEGIN (?:[A-Z0-9 ]+ )?" + "PRIVATE" + r" KEY-----",
+    re.IGNORECASE,
+)
+ACCOUNT_COLUMN_NAMES: frozenset[str] = frozenset(
+    {
+        "bill_payer_account_id",
+        "line_item_usage_account_id",
+        "payer_account_id",
+        "usage_account_id",
+        "account_id",
+        "aws_account_id",
+    }
+)
+SENSITIVE_IDENTITY_COLUMNS: frozenset[str] = frozenset(
+    {
+        "bill_payer_account_name",
+        "line_item_usage_account_name",
+        "payer_account_name",
+        "usage_account_name",
+        "bill_invoice_id",
+        "bill_billing_entity",
+    }
+)
+
+# Conversion factors from AWS CUR base units (vCPU-hour, GB-hour, instance-hour) to declared K3 units.
+_UNIT_FACTORS: dict[str, dict[str, float]] = {
+    "cpu": {
+        "mcpu-hour": 1000.0,
+        "millicore-hour": 1000.0,
+        "millicore-second": 3_600_000.0,
+        "cpu-hour": 1.0,
+        "vcpu-hour": 1.0,
+        "core-second": 3600.0,
+    },
+    "memory": {
+        "mib-hour": 1024.0,
+        "mb-hour": 1000.0,
+        "megabyte-second": 1024.0 * 3600.0,
+        "mib-second": 1024.0 * 3600.0,
+        "gib-hour": 1.0,
+        "gb-hour": 1.0,
+    },
+    "storage": {
+        "gib-hour": 1.0,
+        "gb-hour": 1.0,
+        "gigabyte-day": 1.0 / 24.0,
+        "gib-day": 1.0 / 24.0,
+        "gb-month": 1.0 / 730.0,
+    },
+    "ownNode": {
+        "node-hour": 1.0,
+        "instance-hour": 1.0,
+        "host-hour": 1.0,
+        "host-minute": 60.0,
+        "node-minute": 60.0,
+    },
+}
+
+
+class UnsanitizedBillingInputError(ValueError):
+    """Raised fail-closed whenever unredacted AWS account IDs, ARNs, PII, or secrets appear in input."""
+
+
+class K3ContractError(ValueError):
+    """Raised when a K3 usage record violates SPEC.md §§8.3, 9, or W21."""
+
+
+def _sanitize_cur_tag_key(tag_key: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9]+", "_", tag_key).strip("_").lower()
+
+
+def parse_valid_utc_hour(raw: str) -> str:
+    """Validates a real calendar UTC hour (rejects impossible dates/hours) and returns YYYY-MM-DDTHHZ."""
+    m = UTC_HOUR_RE.match(raw.strip())
+    if m is None:
+        raise ValueError(f"invalid UTC hour timestamp {raw!r}")
+    prefix = m.group(1)
+    try:
+        datetime.strptime(prefix, "%Y-%m-%dT%H")
+    except ValueError as exc:
+        raise ValueError(f"impossible calendar UTC hour {raw!r}: {exc}") from exc
+    return f"{prefix}Z"
+
+
+def scan_for_unredacted_aws_identifiers(raw_text: str, *, source: str = "<input>") -> list[str]:
+    """Scans raw text line-by-line for unredacted AWS account numbers, ARNs, emails, or secrets."""
+    findings: list[str] = []
+    for line_no, line in enumerate(raw_text.splitlines(), start=1):
+        loc = f"{source}:{line_no}"
+        if AWS_ARN_ACCOUNT_RE.search(line):
+            findings.append(f"UNREDACTED_AWS_ARN {loc}: ARN containing 12-digit AWS account ID is forbidden")
+        if AWS_ECR_ACCOUNT_RE.search(line):
+            findings.append(f"UNREDACTED_AWS_ECR {loc}: ECR URL containing 12-digit AWS account ID is forbidden")
+        if STANDALONE_12_DIGIT_RE.search(line):
+            findings.append(f"UNREDACTED_AWS_ACCOUNT_ID {loc}: 12-digit AWS account number is forbidden")
+        if EMAIL_RE.search(line):
+            findings.append(f"UNREDACTED_EMAIL {loc}: email address is forbidden in sanitized billing data")
+        if SECRET_LITERAL_RE.search(line):
+            findings.append(f"UNREDACTED_SECRET {loc}: secret token or private key literal is forbidden")
+    return findings
+
+
+def assert_sanitized_text(raw_text: str, *, source: str = "<input>") -> None:
+    findings = scan_for_unredacted_aws_identifiers(raw_text, source=source)
+    if findings:
+        raise UnsanitizedBillingInputError("; ".join(findings))
+
+
+def _scan_value_recursive(
+    val: Any,
+    path: str,
+    findings: list[str],
+    *,
+    in_account_col: bool = False,
+    in_sensitive_identity_col: bool = False,
+) -> None:
+    if isinstance(val, dict):
+        for k, v in val.items():
+            key_str = str(k)
+            low = key_str.lower()
+            _scan_value_recursive(
+                v,
+                f"{path}.{key_str}",
+                findings,
+                in_account_col=(low in ACCOUNT_COLUMN_NAMES),
+                in_sensitive_identity_col=(low in SENSITIVE_IDENTITY_COLUMNS),
+            )
+        return
+    if isinstance(val, list):
+        for idx, item in enumerate(val):
+            _scan_value_recursive(
+                item,
+                f"{path}[{idx}]",
+                findings,
+                in_account_col=in_account_col,
+                in_sensitive_identity_col=in_sensitive_identity_col,
+            )
+        return
+    if val is None or isinstance(val, bool):
+        return
+    text = str(val).strip()
+    if not text:
+        return
+    if AWS_ARN_ACCOUNT_RE.search(text):
+        findings.append(f"UNREDACTED_AWS_ARN {path}: ARN containing 12-digit AWS account ID is forbidden")
+    if AWS_ECR_ACCOUNT_RE.search(text):
+        findings.append(f"UNREDACTED_AWS_ECR {path}: ECR URL containing 12-digit AWS account ID is forbidden")
+    if STANDALONE_12_DIGIT_RE.search(text):
+        findings.append(f"UNREDACTED_AWS_ACCOUNT_ID {path}: 12-digit AWS account number is forbidden")
+    if EMAIL_RE.search(text):
+        findings.append(f"UNREDACTED_EMAIL {path}: email address is forbidden in sanitized billing data")
+    if in_account_col:
+        digits_only = re.sub(r"[^0-9]", "", text)
+        if len(digits_only) == 12:
+            findings.append(f"UNREDACTED_ACCOUNT_COLUMN {path}: account column holds 12-digit account ID")
+    if in_sensitive_identity_col and not text.upper().startswith("REDACTED"):
+        findings.append(
+            f"UNREDACTED_BILLING_IDENTITY {path}: sensitive billing identity column must be omitted or REDACTED*"
+        )
+    if SECRET_LITERAL_RE.search(text):
+        findings.append(f"UNREDACTED_SECRET {path}: secret token or private key literal is forbidden")
+
+
+def assert_sanitized_records(records: list[dict[str, Any]], *, source: str = "<records>") -> None:
+    findings: list[str] = []
+    for idx, rec in enumerate(records):
+        _scan_value_recursive(rec, f"{source}[{idx}]", findings)
+    if findings:
+        raise UnsanitizedBillingInputError("; ".join(findings))
+
+
+@dataclass(frozen=True)
+class CurLineItem:
+    line_id: str
+    product_code: str
+    usage_type: str
+    usage_amount: float
+    unblended_cost: float
+    resource_id: str
+    parent_resource_id: str | None
+    hour_utc: str | None
+    tags: dict[str, str]
+    resource_scope: str  # "workspace" | "installation" | "auto"
+
+
+@dataclass(frozen=True)
+class K3UsageRecord:
+    idempotency_key: str
+    factory: str
+    stream: str
+    task: str
+    hour_utc: str
+    usage_kind: str
+    resource_role: str  # "cpu" | "memory" | "storage" | "ownNode"
+    quantity: int
+
+
+@dataclass(frozen=True)
+class StreamReconciliation:
+    stream: str
+    lifecycle: str
+    pool: str
+    cur_pod_cpu_usage: float
+    cur_pod_memory_usage: float
+    cur_own_node_usage: float
+    cur_storage_usage: float
+    cur_pod_compute_cost: float
+    cur_own_node_cost: float
+    cur_storage_cost: float
+    cur_net_attributed_cost: float
+    k3_cpu_quantity: int
+    k3_memory_quantity: int
+    k3_storage_quantity: int
+    k3_own_node_quantity: int
+    parity_ok: bool
+    issues: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ReconciliationReport:
+    installation_name: str
+    factory: str
+    label_prefix: str
+    quantity_tolerance_ratio: float
+    total_cur_lines: int
+    workspace_cur_lines: int
+    tagged_workspace_lines: int
+    untagged_workspace_lines: int
+    excluded_installation_lines: int
+    not_covered_spec_lines: int
+    scad_deduplicated_child_lines: int
+    tag_coverage_ratio: float
+    tagged_workspace_cost: float
+    untagged_workspace_cost: float
+    k3_records_processed: int
+    per_stream: tuple[StreamReconciliation, ...]
+    anomalies: tuple[str, ...]
+    passed: bool
+
+
+def _extract_tags_from_row(row: dict[str, Any]) -> dict[str, str]:
+    tags: dict[str, str] = {}
+
+    raw_tags = row.get("resource_tags")
+    if isinstance(raw_tags, str) and raw_tags.strip():
+        parsed = json.loads(raw_tags)
+        if not isinstance(parsed, dict):
+            raise ValueError("resource_tags JSON string must decode to an object")
+        for k, v in parsed.items():
+            if v is not None and str(v).strip() != "":
+                tags[str(k)] = str(v).strip()
+    elif isinstance(raw_tags, dict):
+        for k, v in raw_tags.items():
+            if v is not None and str(v).strip() != "":
+                tags[str(k)] = str(v).strip()
+
+    for col, val in row.items():
+        if val is None or str(val).strip() == "":
+            continue
+        col_str = str(col)
+        if col_str.startswith("resource_tags_aws_"):
+            suffix = col_str[len("resource_tags_aws_") :]
+            tags[f"aws:{suffix.replace('_', ':')}"] = str(val).strip()
+            tags[col_str.lower()] = str(val).strip()
+        elif col_str.startswith("resource_tags_user_"):
+            tags[col_str.lower()] = str(val).strip()
+
+    return tags
+
+
+def _to_float(val: Any, default: float = 0.0) -> float:
+    if val is None or val == "":
+        return default
+    return float(val)
+
+
+def _row_to_cur_line(row: dict[str, Any], idx: int) -> CurLineItem:
+    line_id = str(row.get("identity_line_item_id") or row.get("line_id") or f"line-{idx}")
+    product_code = str(row.get("line_item_product_code") or row.get("product_code") or "").strip()
+    usage_type = str(row.get("line_item_usage_type") or row.get("usage_type") or "").strip()
+    split_usage = row.get("split_line_item_split_usage")
+    if split_usage not in (None, ""):
+        usage_amount = _to_float(split_usage)
+    else:
+        usage_amount = _to_float(row.get("line_item_usage_amount", row.get("usage_amount", 0.0)))
+
+    split_cost = row.get("split_line_item_split_cost")
+    if split_cost not in (None, ""):
+        unblended_cost = _to_float(split_cost)
+    else:
+        unblended_cost = _to_float(row.get("line_item_unblended_cost", row.get("unblended_cost", 0.0)))
+
+    resource_id = str(row.get("line_item_resource_id") or row.get("resource_id") or "").strip()
+    parent_raw = row.get("split_line_item_parent_resource_id")
+    parent_resource_id = str(parent_raw).strip() if parent_raw not in (None, "") else None
+
+    start_raw = row.get("line_item_usage_start_date") or row.get("hour_utc")
+    hour_utc = parse_valid_utc_hour(str(start_raw)) if start_raw not in (None, "") else None
+
+    scope = str(row.get("resource_scope") or "auto").strip().lower()
+    if scope not in {"auto", "workspace", "installation"}:
+        raise ValueError(f"invalid resource_scope {scope!r} on line {line_id!r}")
+    return CurLineItem(
+        line_id=line_id,
+        product_code=product_code,
+        usage_type=usage_type,
+        usage_amount=usage_amount,
+        unblended_cost=unblended_cost,
+        resource_id=resource_id,
+        parent_resource_id=parent_resource_id,
+        hour_utc=hour_utc,
+        tags=_extract_tags_from_row(row),
+        resource_scope=scope,
+    )
+
+
+def parse_cur_csv_text(raw_csv: str, *, source: str = "<cur.csv>") -> list[CurLineItem]:
+    """Parses sanitized AWS CUR 2.0 / SCAD CSV text after running the fail-closed sanitizer guard."""
+    assert_sanitized_text(raw_csv, source=source)
+    reader = csv.DictReader(io.StringIO(raw_csv))
+    raw_rows = [dict(r) for r in reader]
+    assert_sanitized_records(raw_rows, source=source)
+    return [_row_to_cur_line(row, idx) for idx, row in enumerate(raw_rows)]
+
+
+def parse_cur_json_text(raw_json: str, *, source: str = "<cur.json>") -> list[CurLineItem]:
+    """Parses sanitized AWS CUR 2.0 / SCAD JSON text after running the fail-closed sanitizer guard."""
+    assert_sanitized_text(raw_json, source=source)
+    data = json.loads(raw_json)
+    if isinstance(data, dict) and isinstance(data.get("records"), list):
+        raw_rows = data["records"]
+    elif isinstance(data, list):
+        raw_rows = data
+    else:
+        raise ValueError(f"{source}: CUR JSON must be a list of records or {{\"records\": [...]}}")
+    for idx, row in enumerate(raw_rows):
+        if not isinstance(row, dict):
+            raise ValueError(f"{source}[{idx}]: CUR record must be a JSON object")
+    assert_sanitized_records(raw_rows, source=source)
+    return [_row_to_cur_line(row, idx) for idx, row in enumerate(raw_rows)]
+
+
+def load_cur_file(path: Path) -> list[CurLineItem]:
+    raw = path.read_text(encoding="utf-8")
+    if path.suffix.lower() == ".csv":
+        return parse_cur_csv_text(raw, source=path.name)
+    return parse_cur_json_text(raw, source=path.name)
+
+
+def parse_k3_records(
+    raw_records: list[dict[str, Any]],
+    installation: dict[str, Any],
+) -> list[K3UsageRecord]:
+    """Validates K3 hourly usage records via exact key allowlist (H7/W21) and SPEC.md §§8.3, 9."""
+    expected_factory = str(installation["factory"])
+    usage_kinds_cfg = installation["core"]["usageKinds"]
+    kind_name_to_role: dict[str, str] = {
+        str(spec["name"]): role for role, spec in usage_kinds_cfg.items()
+    }
+
+    seen_by_key: dict[str, tuple[str, str, str, str, str, int]] = {}
+    out: list[K3UsageRecord] = []
+
+    for idx, rec in enumerate(raw_records):
+        if not isinstance(rec, dict):
+            raise K3ContractError(f"k3[{idx}]: record must be a mapping")
+
+        # Strict W21 exact key allowlist (H7): reject ANY extra key (English, German, or nested).
+        extra_keys = sorted(set(rec.keys()) - ALLOWED_K3_KEYS)
+        if extra_keys:
+            if any(PRICE_HINT_RE.search(str(k)) for k in extra_keys):
+                raise K3ContractError(
+                    f"W21_PRICE_IN_K3_RECORD k3[{idx}]: forbidden price/currency field(s) {extra_keys}"
+                )
+            raise K3ContractError(
+                f"W21_UNEXPECTED_K3_FIELD k3[{idx}]: undeclared K3 field(s) {extra_keys} "
+                f"(allowed: {sorted(ALLOWED_K3_KEYS)})"
+            )
+
+        missing_keys = sorted(ALLOWED_K3_KEYS - set(rec.keys()))
+        if missing_keys:
+            raise K3ContractError(f"k3[{idx}]: missing required field(s) {missing_keys}")
+
+        for str_key in ("idempotency_key", "factory", "stream", "task", "hour_utc", "usage_kind"):
+            val = rec[str_key]
+            if not isinstance(val, str) or not val.strip():
+                raise K3ContractError(f"k3[{idx}]: field {str_key!r} must be a non-empty string")
+            if CURRENCY_SYMBOL_RE.search(val):
+                raise K3ContractError(
+                    f"W21_PRICE_IN_K3_RECORD k3[{idx}]: currency symbol forbidden in {str_key!r}"
+                )
+
+        idem_key = rec["idempotency_key"]
+        factory = rec["factory"]
+        stream = rec["stream"]
+        task = rec["task"]
+        hour_raw = rec["hour_utc"]
+        usage_kind = rec["usage_kind"]
+        qty = rec["quantity"]
+
+        if factory != expected_factory:
+            raise K3ContractError(
+                f"k3[{idx}]: factory {factory!r} does not match installation.factory {expected_factory!r}"
+            )
+        if not STREAM_NAME_RE.match(stream):
+            raise K3ContractError(f"k3[{idx}]: invalid Stream name {stream!r}")
+        if task != f"betrieb/{stream}":
+            raise K3ContractError(
+                f"k3[{idx}]: K3 standing task must be 'betrieb/{stream}', found {task!r}"
+            )
+        try:
+            hour_key = parse_valid_utc_hour(hour_raw)
+        except ValueError as exc:
+            raise K3ContractError(f"k3[{idx}]: {exc}") from exc
+
+        role = kind_name_to_role.get(usage_kind)
+        if role is None:
+            raise K3ContractError(
+                f"k3[{idx}]: undeclared usage_kind {usage_kind!r} (allowed: {sorted(kind_name_to_role)})"
+            )
+
+        # M5: idempotency_key must either be batch form `host-usage/<stream>/<hour>` or
+        # per-kind form `host-usage/<stream>/<hour>/<exact usage_kind>`.
+        expected_batch_key = f"host-usage/{stream}/{hour_key}"
+        expected_kind_key = f"{expected_batch_key}/{usage_kind}"
+        if idem_key not in {expected_batch_key, expected_kind_key}:
+            raise K3ContractError(
+                f"k3[{idx}]: idempotency_key {idem_key!r} must equal {expected_batch_key!r} "
+                f"or {expected_kind_key!r}"
+            )
+
+        if type(qty) is not int or qty < 0:
+            raise K3ContractError(
+                f"k3[{idx}]: quantity must be a non-negative integer, found {qty!r} ({type(qty).__name__})"
+            )
+
+        payload_sig = (factory, stream, task, hour_key, usage_kind, qty)
+        if idem_key in seen_by_key:
+            if seen_by_key[idem_key] != payload_sig:
+                raise K3ContractError(
+                    f"K3_IDEMPOTENCY_CONFLICT k3[{idx}]: key {idem_key!r} replayed with different payload"
+                )
+            continue
+        seen_by_key[idem_key] = payload_sig
+
+        out.append(
+            K3UsageRecord(
+                idempotency_key=idem_key,
+                factory=factory,
+                stream=stream,
+                task=task,
+                hour_utc=hour_key,
+                usage_kind=usage_kind,
+                resource_role=role,
+                quantity=qty,
+            )
+        )
+
+    return out
+
+
+def load_k3_file(path: Path, installation: dict[str, Any]) -> list[K3UsageRecord]:
+    raw = path.read_text(encoding="utf-8")
+    assert_sanitized_text(raw, source=path.name)
+    data = json.loads(raw)
+    if isinstance(data, dict) and isinstance(data.get("records"), list):
+        records = data["records"]
+    elif isinstance(data, list):
+        records = data
+    else:
+        raise K3ContractError(f"{path.name}: K3 JSON must be a list or {{\"records\": [...]}}")
+    return parse_k3_records(records, installation)
+
+
+def _installation_system_namespaces(installation: dict[str, Any]) -> set[str]:
+    """Derives all non-Stream core/Zentrale/system namespaces dynamically from installation.yaml."""
+    ns_set: set[str] = {"kube-system", "kube-public", "kube-node-lease", "karpenter"}
+    ns_set.add(str(installation["delivery"]["namespace"]))
+    ns_set.add(str(installation["controller"]["namespace"]))
+    ns_set.add(str(installation["entry"]["dataPlaneNamespace"]))
+    ns_set.add(str(installation["host"]["dns"]["namespace"]))
+    for core_key in ("kernel", "gateway", "telemetry"):
+        svc = str(installation["core"][core_key]["service"])
+        if "/" in svc:
+            ns_set.add(svc.split("/", 1)[0])
+    tb = str(installation["core"]["spiffeTrustBundleConfigMap"])
+    if "/" in tb:
+        ns_set.add(tb.split("/", 1)[0])
+    id_svc = installation["identity"].get("service")
+    if isinstance(id_svc, str) and "/" in id_svc:
+        ns_set.add(id_svc.split("/", 1)[0])
+    return ns_set
+
+
+def _lookup_tag(tags: dict[str, str], candidates: tuple[str, ...]) -> str | None:
+    lower_map = {k.lower(): v for k, v in tags.items()}
+    for cand in candidates:
+        val = lower_map.get(cand.lower())
+        if val:
+            return val
+    return None
+
+
+def _stream_from_namespace(ns: str | None) -> str | None:
+    if not ns or not ns.startswith("stream-"):
+        return None
+    candidate = ns[len("stream-") :]
+    if STREAM_NAME_RE.match(candidate):
+        return candidate
+    return None
+
+
+def _stream_from_own_nodepool(np_name: str | None) -> str | None:
+    if not np_name or not np_name.startswith(OWN_NODEPOOL_PREFIX):
+        return None
+    candidate = np_name[len(OWN_NODEPOOL_PREFIX) :]
+    if STREAM_NAME_RE.match(candidate):
+        return candidate
+    return None
+
+
+def _classify_line_category(item: CurLineItem) -> str:
+    ut_lower = item.usage_type.lower()
+    prod_lower = item.product_code.lower()
+    if "datatransfer" in ut_lower or "natgateway" in ut_lower or "percluster" in ut_lower:
+        return "not_covered"
+    # M3: EBS volumes AND EBS snapshots both belong to storage (never own_node).
+    if (
+        "ebs:volume" in ut_lower
+        or "ebs:snapshot" in ut_lower
+        or "volumeusage" in ut_lower
+        or "snapshotusage" in ut_lower
+        or prod_lower == "amazonebs"
+    ):
+        return "storage"
+    if (
+        prod_lower == "amazoneks"
+        or "eks-ec2-" in ut_lower
+        or item.parent_resource_id is not None
+        or "aws:eks:namespace" in {k.lower() for k in item.tags}
+    ):
+        return "pod_compute"
+    if prod_lower == "amazonec2" or "boxusage" in ut_lower or "spotusage" in ut_lower:
+        return "own_node"
+    return "other"
+
+
+def _pod_compute_subrole(usage_type: str) -> str:
+    ut = usage_type.lower()
+    if "gb-hour" in ut or "mem" in ut or "ram" in ut:
+        return "memory"
+    return "cpu"
+
+
+def _convert_cur_usage_to_k3_units(role: str, cur_amount: float, declared_unit: str) -> float | None:
+    unit_map = _UNIT_FACTORS.get(role, {})
+    factor = unit_map.get(declared_unit.strip().lower())
+    if factor is None:
+        return None
+    return cur_amount * factor
+
+
+def reconcile_cur_with_k3(
+    installation: dict[str, Any],
+    streams: dict[str, dict[str, Any]],
+    cur_items: list[CurLineItem],
+    k3_records: list[K3UsageRecord],
+    *,
+    tombstones: set[str] | None = None,
+    quantity_tolerance_ratio: float = DEFAULT_QUANTITY_TOLERANCE_RATIO,
+) -> ReconciliationReport:
+    """Reconciles sanitized AWS CUR 2.0 / SCAD items against K3 `betrieb/<stream>` records."""
+    if not (0.0 <= quantity_tolerance_ratio <= 1.0):
+        raise ValueError(f"quantity_tolerance_ratio must be in [0.0, 1.0], got {quantity_tolerance_ratio!r}")
+
+    label_prefix = str(installation["labelPrefix"])
+    stream_tag_key = f"{label_prefix}/stream"
+    pool_tag_key = f"{label_prefix}/pool"
+    stream_tag_flat = f"resource_tags_user_{_sanitize_cur_tag_key(stream_tag_key)}"
+    pool_tag_flat = f"resource_tags_user_{_sanitize_cur_tag_key(pool_tag_key)}"
+    system_namespaces = _installation_system_namespaces(installation)
+    tombstone_set = set(tombstones or set())
+    usage_kinds_cfg = installation["core"]["usageKinds"]
+
+    # Accumulators per stream and per (stream, hour, role)
+    cur_cpu_by_stream: dict[str, float] = {}
+    cur_mem_by_stream: dict[str, float] = {}
+    cur_node_by_stream: dict[str, float] = {}
+    cur_storage_by_stream: dict[str, float] = {}
+
+    cur_pod_cost_by_stream: dict[str, float] = {}
+    cur_node_cost_by_stream: dict[str, float] = {}
+    cur_storage_cost_by_stream: dict[str, float] = {}
+    own_node_instance_ids_by_stream: dict[str, set[str]] = {}
+    pod_cost_items: list[tuple[str, str | None, float]] = []  # (stream, parent_resource_id, cost)
+
+    cur_by_hour_role: dict[tuple[str, str, str], float] = {}
+
+    anomalies: list[str] = []
+    workspace_lines = 0
+    tagged_workspace_lines = 0
+    untagged_workspace_lines = 0
+    excluded_installation_lines = 0
+    not_covered_spec_lines = 0
+    tagged_workspace_cost = 0.0
+    untagged_workspace_cost = 0.0
+
+    for item in cur_items:
+        cat = _classify_line_category(item)
+        if cat == "not_covered":
+            not_covered_spec_lines += 1
+            continue
+
+        eks_ns = _lookup_tag(item.tags, ("aws:eks:namespace", "resource_tags_aws_eks_namespace"))
+        pvc_ns = _lookup_tag(
+            item.tags,
+            (
+                "kubernetes.io/created-for/pvc/namespace",
+                "user:kubernetes.io/created-for/pvc/namespace",
+                "resource_tags_user_kubernetes_io_created_for_pvc_namespace",
+            ),
+        )
+        nodepool_tag = _lookup_tag(
+            item.tags,
+            ("karpenter.sh/nodepool", "user:karpenter.sh/nodepool", "resource_tags_user_karpenter_sh_nodepool"),
+        )
+        nodegroup_tag = _lookup_tag(
+            item.tags,
+            ("eks:nodegroup-name", "aws:eks:nodegroup-name", "resource_tags_aws_eks_nodegroup_name"),
+        )
+        stream_tag = _lookup_tag(item.tags, (stream_tag_key, f"user:{stream_tag_key}", stream_tag_flat))
+        pool_tag = _lookup_tag(item.tags, (pool_tag_key, f"user:{pool_tag_key}", pool_tag_flat))
+        # Disregard pool_tag values that are clearly installation shared/control-plane pool labels.
+        pool_stream_tag = (
+            pool_tag
+            if (pool_tag and STREAM_NAME_RE.match(pool_tag) and pool_tag not in {"shared", "control-plane", "shared-workloads"})
+            else None
+        )
+
+        if item.resource_scope == "installation":
+            excluded_installation_lines += 1
+            continue
+
+        if cat == "pod_compute":
+            if eks_ns in system_namespaces:
+                excluded_installation_lines += 1
+                continue
+            workspace_lines += 1
+            ns_stream = _stream_from_namespace(eks_ns)
+            if ns_stream is None:
+                untagged_workspace_lines += 1
+                untagged_workspace_cost += item.unblended_cost
+                anomalies.append(
+                    f"UNTAGGED_STREAM_RESOURCE {item.line_id}: pod compute line missing valid aws:eks:namespace=stream-<name> (got {eks_ns!r})"
+                )
+                continue
+            if stream_tag is not None and stream_tag != ns_stream:
+                untagged_workspace_lines += 1
+                untagged_workspace_cost += item.unblended_cost
+                anomalies.append(
+                    f"TAG_CONFLICT {item.line_id}: aws:eks:namespace={eks_ns!r} conflicts with {stream_tag_key}={stream_tag!r}"
+                )
+                continue
+            tagged_workspace_lines += 1
+            tagged_workspace_cost += item.unblended_cost
+            subrole = _pod_compute_subrole(item.usage_type)
+            if subrole == "memory":
+                cur_mem_by_stream[ns_stream] = cur_mem_by_stream.get(ns_stream, 0.0) + item.usage_amount
+            else:
+                cur_cpu_by_stream[ns_stream] = cur_cpu_by_stream.get(ns_stream, 0.0) + item.usage_amount
+            if item.hour_utc is not None:
+                key = (ns_stream, item.hour_utc, subrole)
+                cur_by_hour_role[key] = cur_by_hour_role.get(key, 0.0) + item.usage_amount
+            cur_pod_cost_by_stream[ns_stream] = cur_pod_cost_by_stream.get(ns_stream, 0.0) + item.unblended_cost
+            pod_cost_items.append((ns_stream, item.parent_resource_id, item.unblended_cost))
+
+        elif cat == "own_node":
+            np_stream = _stream_from_own_nodepool(nodepool_tag)
+            has_own_marker = (
+                np_stream is not None
+                or stream_tag is not None
+                or pool_stream_tag is not None
+                or item.resource_scope == "workspace"
+            )
+            # M3: Managed node groups & non-own Karpenter pools (shared/control-plane/core) are
+            # installation-level ("Not covered" per SPEC.md §9), NOT untagged Stream leaks.
+            if not has_own_marker:
+                if nodegroup_tag is not None or nodepool_tag is not None:
+                    excluded_installation_lines += 1
+                    continue
+                # Completely unlabelled EC2 instance with neither nodegroup nor nodepool nor stream tag ->
+                # only exclude when explicitly marked installation; otherwise flag as untagged EC2 anomaly.
+                workspace_lines += 1
+                untagged_workspace_lines += 1
+                untagged_workspace_cost += item.unblended_cost
+                anomalies.append(
+                    f"UNTAGGED_STREAM_RESOURCE {item.line_id}: EC2 instance carries no nodegroup, karpenter.sh/nodepool, or {stream_tag_key} tag"
+                )
+                continue
+
+            workspace_lines += 1
+            # H2: accept <labelPrefix>/stream OR <labelPrefix>/pool alongside karpenter.sh/nodepool=workspace-own-<stream>.
+            label_candidates = {x for x in (stream_tag, pool_stream_tag) if x is not None}
+            if len(label_candidates) > 1:
+                untagged_workspace_lines += 1
+                untagged_workspace_cost += item.unblended_cost
+                anomalies.append(
+                    f"TAG_CONFLICT {item.line_id}: {stream_tag_key}={stream_tag!r} conflicts with {pool_tag_key}={pool_stream_tag!r}"
+                )
+                continue
+            label_stream = next(iter(label_candidates), None)
+
+            if np_stream is not None and label_stream is not None:
+                if np_stream != label_stream:
+                    untagged_workspace_lines += 1
+                    untagged_workspace_cost += item.unblended_cost
+                    anomalies.append(
+                        f"TAG_CONFLICT {item.line_id}: karpenter.sh/nodepool={nodepool_tag!r} conflicts with Stream tag {label_stream!r}"
+                    )
+                    continue
+                tagged_workspace_lines += 1
+                tagged_workspace_cost += item.unblended_cost
+                cur_node_by_stream[np_stream] = cur_node_by_stream.get(np_stream, 0.0) + item.usage_amount
+                if item.hour_utc is not None:
+                    key = (np_stream, item.hour_utc, "ownNode")
+                    cur_by_hour_role[key] = cur_by_hour_role.get(key, 0.0) + item.usage_amount
+                cur_node_cost_by_stream[np_stream] = cur_node_cost_by_stream.get(np_stream, 0.0) + item.unblended_cost
+                if item.resource_id:
+                    own_node_instance_ids_by_stream.setdefault(np_stream, set()).add(item.resource_id)
+            elif np_stream is not None and label_stream is None:
+                untagged_workspace_lines += 1
+                untagged_workspace_cost += item.unblended_cost
+                anomalies.append(
+                    f"PARTIAL_OWN_NODE_TAGS {item.line_id}: own-pool node carries karpenter.sh/nodepool={nodepool_tag!r} "
+                    f"but is missing {stream_tag_key}/{pool_tag_key}"
+                )
+            elif label_stream is not None and np_stream is None:
+                untagged_workspace_lines += 1
+                untagged_workspace_cost += item.unblended_cost
+                anomalies.append(
+                    f"PARTIAL_OWN_NODE_TAGS {item.line_id}: own-pool node carries Stream tag {label_stream!r} "
+                    f"but is missing karpenter.sh/nodepool={OWN_NODEPOOL_PREFIX}{label_stream}"
+                )
+            else:
+                untagged_workspace_lines += 1
+                untagged_workspace_cost += item.unblended_cost
+                anomalies.append(
+                    f"UNTAGGED_STREAM_RESOURCE {item.line_id}: workspace EC2 instance missing karpenter.sh/nodepool and {stream_tag_key} tags"
+                )
+
+        elif cat == "storage":
+            ns_val = pvc_ns or eks_ns
+            if ns_val in system_namespaces and stream_tag is None:
+                excluded_installation_lines += 1
+                continue
+            workspace_lines += 1
+            ns_stream = _stream_from_namespace(ns_val)
+            if ns_stream is not None and stream_tag is not None and ns_stream != stream_tag:
+                untagged_workspace_lines += 1
+                untagged_workspace_cost += item.unblended_cost
+                anomalies.append(
+                    f"TAG_CONFLICT {item.line_id}: volume namespace={ns_val!r} conflicts with {stream_tag_key}={stream_tag!r}"
+                )
+                continue
+            resolved = ns_stream or (stream_tag if stream_tag and STREAM_NAME_RE.match(stream_tag) else None)
+            if resolved is None:
+                untagged_workspace_lines += 1
+                untagged_workspace_cost += item.unblended_cost
+                anomalies.append(
+                    f"UNTAGGED_STREAM_RESOURCE {item.line_id}: EBS volume/snapshot missing stream-<name> PVC namespace or {stream_tag_key} tag"
+                )
+                continue
+            tagged_workspace_lines += 1
+            tagged_workspace_cost += item.unblended_cost
+            cur_storage_by_stream[resolved] = cur_storage_by_stream.get(resolved, 0.0) + item.usage_amount
+            if item.hour_utc is not None:
+                key = (resolved, item.hour_utc, "storage")
+                cur_by_hour_role[key] = cur_by_hour_role.get(key, 0.0) + item.usage_amount
+            cur_storage_cost_by_stream[resolved] = cur_storage_cost_by_stream.get(resolved, 0.0) + item.unblended_cost
+        else:
+            not_covered_spec_lines += 1
+
+    # M2: SCAD parent-EC2 / child-pod deduplication so own-pool costs are never double-counted.
+    scad_dedup_count = 0
+    dedup_pod_cost_by_stream: dict[str, float] = {}
+    for s_name, parent_id, cost in pod_cost_items:
+        own_ids = own_node_instance_ids_by_stream.get(s_name, set())
+        if parent_id and parent_id in own_ids:
+            scad_dedup_count += 1
+            continue
+        dedup_pod_cost_by_stream[s_name] = dedup_pod_cost_by_stream.get(s_name, 0.0) + cost
+
+    # Aggregate K3 usage quantities by Stream and by (stream, hour_utc, role)
+    k3_by_stream: dict[str, dict[str, int]] = {}
+    k3_by_hour_role: dict[tuple[str, str, str], int] = {}
+    for rec in k3_records:
+        bucket = k3_by_stream.setdefault(rec.stream, {"cpu": 0, "memory": 0, "storage": 0, "ownNode": 0})
+        bucket[rec.resource_role] += rec.quantity
+        hkey = (rec.stream, rec.hour_utc, rec.resource_role)
+        k3_by_hour_role[hkey] = k3_by_hour_role.get(hkey, 0) + rec.quantity
+
+    cur_streams = set(cur_cpu_by_stream) | set(cur_mem_by_stream) | set(cur_node_by_stream) | set(cur_storage_by_stream)
+    k3_streams = set(k3_by_stream)
+    declared_streams = set(streams)
+
+    for s_name in sorted((cur_streams | k3_streams) - declared_streams):
+        if s_name in tombstone_set:
+            anomalies.append(f"TOMBSTONED_STREAM_ACTIVE {s_name}: tombstoned Stream still appears in CUR/K3")
+        else:
+            anomalies.append(f"ORPHAN_STREAM_BILLING {s_name}: undeclared Stream appears in CUR/K3")
+
+    per_stream_results: list[StreamReconciliation] = []
+    for s_name in sorted(declared_streams):
+        s_decl = streams[s_name]
+        lifecycle = str(s_decl["lifecycle"])
+        pool = str(s_decl["pool"])
+        awake = lifecycle in {"active", "draining"}
+
+        cpu_u = round(cur_cpu_by_stream.get(s_name, 0.0), 6)
+        mem_u = round(cur_mem_by_stream.get(s_name, 0.0), 6)
+        node_u = round(cur_node_by_stream.get(s_name, 0.0), 6)
+        vol_u = round(cur_storage_by_stream.get(s_name, 0.0), 6)
+
+        pod_cost = round(cur_pod_cost_by_stream.get(s_name, 0.0), 6)
+        node_cost = round(cur_node_cost_by_stream.get(s_name, 0.0), 6)
+        vol_cost = round(cur_storage_cost_by_stream.get(s_name, 0.0), 6)
+        net_cost = round(dedup_pod_cost_by_stream.get(s_name, 0.0) + node_cost + vol_cost, 6)
+
+        k3_s = k3_by_stream.get(s_name, {"cpu": 0, "memory": 0, "storage": 0, "ownNode": 0})
+        issues: list[str] = []
+
+        # 1. Pod compute presence parity
+        if awake:
+            if cpu_u <= 0.0 or mem_u <= 0.0:
+                issues.append(
+                    f"PARITY_MISSING_CUR_POD_COMPUTE: awake Stream {s_name!r} missing CUR CPU/memory SCAD usage (cpu={cpu_u}, mem={mem_u})"
+                )
+            if k3_s["cpu"] <= 0 or k3_s["memory"] <= 0:
+                issues.append(f"PARITY_MISSING_K3_COMPUTE: awake Stream {s_name!r} missing K3 cpu/memory usage under betrieb/{s_name}")
+        else:
+            if cpu_u > 0.0 or mem_u > 0.0 or k3_s["cpu"] > 0 or k3_s["memory"] > 0:
+                issues.append(
+                    f"PARITY_STOPPED_STREAM_COMPUTE: {lifecycle} Stream {s_name!r} should have zero pod compute (W33)"
+                )
+
+        # 2. Own-pool node presence parity
+        if pool == "own":
+            if not awake and (node_u > 0.0 or k3_s["ownNode"] > 0):
+                issues.append(
+                    f"PARITY_STOPPED_OWN_POOL_NODES: {lifecycle} own-pool Stream {s_name!r} should have zero own-pool node usage (W33)"
+                )
+            elif (node_u > 0.0) != (k3_s["ownNode"] > 0):
+                issues.append(
+                    f"PARITY_OWN_NODE_MISMATCH: own-pool Stream {s_name!r} CUR own_node={node_u} vs K3 ownNode={k3_s['ownNode']}"
+                )
+        else:
+            if node_u > 0.0 or k3_s["ownNode"] > 0:
+                issues.append(
+                    f"PARITY_SHARED_STREAM_OWN_NODE: shared-pool Stream {s_name!r} unexpectedly billed own-pool node usage"
+                )
+
+        # 3. Control-plane / PVC storage presence parity (retained across all 4 lifecycles, SPEC.md §4.6)
+        if vol_u <= 0.0:
+            issues.append(f"PARITY_MISSING_CUR_STORAGE: Stream {s_name!r} has no CUR EBS volume tag attribution")
+        if k3_s["storage"] <= 0:
+            issues.append(f"PARITY_MISSING_K3_STORAGE: Stream {s_name!r} missing K3 storage usage under betrieb/{s_name}")
+
+        # 4. M1: Per-hour, per-role quantity & unit parity check against declared installation.core.usageKinds
+        stream_hours_cur = {hr for (st, hr, _r) in cur_by_hour_role if st == s_name}
+        stream_hours_k3 = {hr for (st, hr, _r) in k3_by_hour_role if st == s_name}
+        if stream_hours_cur and stream_hours_k3:
+            for hour in sorted(stream_hours_cur | stream_hours_k3):
+                for role in ("cpu", "memory", "storage", "ownNode"):
+                    cur_val = cur_by_hour_role.get((s_name, hour, role), 0.0)
+                    k3_val = k3_by_hour_role.get((s_name, hour, role), 0)
+                    if cur_val == 0.0 and k3_val == 0:
+                        continue
+                    if (cur_val > 0.0) != (k3_val > 0):
+                        issues.append(
+                            f"PARITY_HOUR_MISMATCH: {s_name} @ {hour} role={role} CUR={cur_val} vs K3={k3_val}"
+                        )
+                        continue
+                    declared_unit = str(usage_kinds_cfg[role]["unit"])
+                    expected_k3 = _convert_cur_usage_to_k3_units(role, cur_val, declared_unit)
+                    if expected_k3 is not None and expected_k3 > 0.0:
+                        rel_diff = abs(k3_val - expected_k3) / expected_k3
+                        if rel_diff > quantity_tolerance_ratio and not math.isclose(rel_diff, quantity_tolerance_ratio, abs_tol=1e-9):
+                            issues.append(
+                                f"PARITY_QUANTITY_DRIFT: {s_name} @ {hour} role={role} ({declared_unit}) "
+                                f"CUR_normalized={expected_k3:.2f} vs K3={k3_val} (drift={rel_diff:.1%} > {quantity_tolerance_ratio:.0%})"
+                            )
+
+        for issue in issues:
+            anomalies.append(f"{s_name}: {issue}")
+
+        per_stream_results.append(
+            StreamReconciliation(
+                stream=s_name,
+                lifecycle=lifecycle,
+                pool=pool,
+                cur_pod_cpu_usage=cpu_u,
+                cur_pod_memory_usage=mem_u,
+                cur_own_node_usage=node_u,
+                cur_storage_usage=vol_u,
+                cur_pod_compute_cost=pod_cost,
+                cur_own_node_cost=node_cost,
+                cur_storage_cost=vol_cost,
+                cur_net_attributed_cost=net_cost,
+                k3_cpu_quantity=k3_s["cpu"],
+                k3_memory_quantity=k3_s["memory"],
+                k3_storage_quantity=k3_s["storage"],
+                k3_own_node_quantity=k3_s["ownNode"],
+                parity_ok=(len(issues) == 0),
+                issues=tuple(issues),
+            )
+        )
+
+    coverage_ratio = (
+        round(tagged_workspace_lines / workspace_lines, 6) if workspace_lines > 0 else 1.0
+    )
+    sorted_anomalies = tuple(sorted(anomalies))
+    passed = len(sorted_anomalies) == 0 and all(s.parity_ok for s in per_stream_results)
+
+    return ReconciliationReport(
+        installation_name=str(installation["name"]),
+        factory=str(installation["factory"]),
+        label_prefix=label_prefix,
+        quantity_tolerance_ratio=quantity_tolerance_ratio,
+        total_cur_lines=len(cur_items),
+        workspace_cur_lines=workspace_lines,
+        tagged_workspace_lines=tagged_workspace_lines,
+        untagged_workspace_lines=untagged_workspace_lines,
+        excluded_installation_lines=excluded_installation_lines,
+        not_covered_spec_lines=not_covered_spec_lines,
+        scad_deduplicated_child_lines=scad_dedup_count,
+        tag_coverage_ratio=coverage_ratio,
+        tagged_workspace_cost=round(tagged_workspace_cost, 6),
+        untagged_workspace_cost=round(untagged_workspace_cost, 6),
+        k3_records_processed=len(k3_records),
+        per_stream=tuple(per_stream_results),
+        anomalies=sorted_anomalies,
+        passed=passed,
+    )
+
+
+def load_streams_from_dir(streams_dir: Path) -> dict[str, dict[str, Any]]:
+    streams: dict[str, dict[str, Any]] = {}
+    for p in sorted(streams_dir.glob("*.yaml")):
+        doc = yaml.safe_load(p.read_text(encoding="utf-8"))
+        if isinstance(doc, dict) and isinstance(doc.get("stream"), dict):
+            st = doc["stream"]
+            streams[str(st["name"])] = st
+    return streams
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Reconcile sanitized AWS CUR 2.0 / SCAD exports against K3 hourly usage records."
+    )
+    parser.add_argument("--installation", type=Path, required=True, help="Path to installation.yaml.")
+    parser.add_argument("--streams-dir", type=Path, required=True, help="Directory of streams/*.yaml declarations.")
+    parser.add_argument("--cur", type=Path, required=True, help="Sanitized CUR 2.0 CSV or JSON export.")
+    parser.add_argument("--k3", type=Path, required=True, help="K3 hourly usage JSON export.")
+    parser.add_argument("--tombstones", type=Path, default=None, help="Optional tombstones.yaml path.")
+    parser.add_argument(
+        "--tolerance",
+        type=float,
+        default=DEFAULT_QUANTITY_TOLERANCE_RATIO,
+        help="Maximum relative quantity drift between normalized CUR and K3 (default: 0.15).",
+    )
+    parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report.")
+    args = parser.parse_args(argv)
+
+    inst_doc = yaml.safe_load(args.installation.read_text(encoding="utf-8"))
+    if not isinstance(inst_doc, dict) or not isinstance(inst_doc.get("installation"), dict):
+        print("error: --installation must contain top-level `installation` mapping", file=sys.stderr)
+        return 2
+    inst = inst_doc["installation"]
+
+    tombstones: set[str] = set()
+    if args.tombstones is not None:
+        if not args.tombstones.is_file():
+            print(f"error: --tombstones path does not exist: {args.tombstones}", file=sys.stderr)
+            return 2
+        tb_doc = yaml.safe_load(args.tombstones.read_text(encoding="utf-8"))
+        if isinstance(tb_doc, dict) and isinstance(tb_doc.get("tombstones"), list):
+            tombstones = {str(x) for x in tb_doc["tombstones"]}
+
+    streams = load_streams_from_dir(args.streams_dir)
+    try:
+        cur_items = load_cur_file(args.cur)
+        k3_records = load_k3_file(args.k3, inst)
+    except (UnsanitizedBillingInputError, K3ContractError) as exc:
+        print(f"REJECTED: {exc}", file=sys.stderr)
+        return 3
+
+    report = reconcile_cur_with_k3(
+        inst,
+        streams,
+        cur_items,
+        k3_records,
+        tombstones=tombstones,
+        quantity_tolerance_ratio=args.tolerance,
+    )
+    if args.as_json:
+        print(json.dumps(asdict(report), indent=2, sort_keys=True))
+    else:
+        status = "PASS" if report.passed else "FAIL"
+        print(
+            f"cur-reconcile [{status}]: installation={report.installation_name} "
+            f"coverage={report.tag_coverage_ratio:.2%} "
+            f"streams={len(report.per_stream)} anomalies={len(report.anomalies)}"
+        )
+        for anom in report.anomalies:
+            print(f"  ANOMALY: {anom}", file=sys.stderr)
+    return 0 if report.passed else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
