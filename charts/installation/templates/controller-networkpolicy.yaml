@@ -1,0 +1,361 @@
+{{- /*
+Feature: WS-INST-1
+Default-deny ingress/egress NetworkPolicy plus explicit allow-list NetworkPolicy and
+CiliumNetworkPolicy for `workspace-controller` (SPEC.md §§5.2, 5.6):
+  - Default deny all ingress and egress for controller pods
+  - Ingress: strictly explicit peers ONLY (never default-open `from:` omitted); inbound Git
+    webhooks only when `controller.networkPolicy.webhookIngressFrom` is populated, and Prometheus
+    scrape from `core.telemetry` namespace (plus optional `metricsIngressFrom`) — kubelet node-local
+    probes remain reachable via host-local traffic without opening port 8081 to cluster pods
+  - Egress:
+      * Host DNS lives EXCLUSIVELY in CiliumNetworkPolicy with L7 `rules.dns` inspection (NEVER
+        opened at L4 in standard NetworkPolicy, matching SPEC.md §5.2 and U8)
+      * Host Kubernetes API server (`cniEntity` or `cidrs`), Stream virtual control planes (8443),
+        identity service (`service+podSelector` XOR `egressCidrs`), overridden OIDC token endpoint,
+        hostname/service-scoped Git API (`git.apiUrl`), and — ONLY when `installation.core` is
+        present — `core.kernel`, `core.telemetry`, and `core.metricsQuery` (`toServices` for
+        cluster-local `*.svc` Services, `toFQDNs` for external HTTPS endpoints).
+*/ -}}
+{{- $inst := .Values.installation -}}
+{{- $ctrlVals := .Values.controller | default dict -}}
+{{- $npVals := $ctrlVals.networkPolicy | default dict -}}
+{{- $webhookFrom := $npVals.webhookIngressFrom | default list -}}
+{{- include "installation.validateNetworkPolicyPeers" (dict "field" "controller.networkPolicy.webhookIngressFrom" "peers" $webhookFrom) -}}
+{{- $metricsFrom := $npVals.metricsIngressFrom | default list -}}
+{{- include "installation.validateNetworkPolicyPeers" (dict "field" "controller.networkPolicy.metricsIngressFrom" "peers" $metricsFrom) -}}
+{{- $gitEgress := $npVals.gitEgress | default list -}}
+{{- include "installation.validateNetworkPolicyPeers" (dict "field" "controller.networkPolicy.gitEgress" "peers" $gitEgress) -}}
+{{- $metricsQueryEgress := $npVals.metricsQueryEgress | default list -}}
+{{- include "installation.validateNetworkPolicyPeers" (dict "field" "controller.networkPolicy.metricsQueryEgress" "peers" $metricsQueryEgress) -}}
+{{- $hasCore := eq (include "installation.hasCore" .) "true" -}}
+{{- if and (not $hasCore) (gt (len $metricsQueryEgress) 0) -}}
+  {{- fail "controller.networkPolicy.metricsQueryEgress may only be set when installation.core is present" -}}
+{{- end -}}
+{{- $ctrlNs := required "installation.controller.namespace is required" $inst.controller.namespace -}}
+{{- include "installation.validateDnsLabel" (dict "name" "installation.controller.namespace" "value" $ctrlNs) -}}
+{{- $labelPrefix := include "installation.validatedLabelPrefix" . -}}
+{{- $portsCfg := $ctrlVals.ports | default dict -}}
+{{- $webhookPort := int (include "installation.validatePort" (dict "name" "controller.ports.webhook" "value" ($portsCfg.webhook | default 8080))) -}}
+{{- $probesPort := int (include "installation.validatePort" (dict "name" "controller.ports.probes" "value" ($portsCfg.probes | default 8081))) -}}
+{{- $cniKind := required "installation.host.cniPolicyKind is required" $inst.host.cniPolicyKind -}}
+{{- if ne $cniKind "CiliumNetworkPolicy" -}}
+  {{- fail (printf "unsupported installation.host.cniPolicyKind %q (v1 supports CiliumNetworkPolicy only under D8/W32)" $cniKind) -}}
+{{- end -}}
+{{- $apiServerEgress := required "installation.host.apiServerEgress is required" $inst.host.apiServerEgress -}}
+{{- $apiServerCidrs := $inst.host.apiServerCidrs | default list -}}
+{{- if eq $apiServerEgress "cidrs" -}}
+  {{- if eq (len $apiServerCidrs) 0 -}}
+    {{- fail "installation.host.apiServerCidrs must be non-empty when host.apiServerEgress is cidrs" -}}
+  {{- end -}}
+  {{- if empty $inst.host.apiServerPort -}}
+    {{- fail "installation.host.apiServerPort is required when host.apiServerEgress is cidrs" -}}
+  {{- end -}}
+{{- else if eq $apiServerEgress "cniEntity" -}}
+  {{- if gt (len $apiServerCidrs) 0 -}}
+    {{- fail "installation.host.apiServerCidrs must be empty when host.apiServerEgress is cniEntity" -}}
+  {{- end -}}
+  {{- if not (empty $inst.host.apiServerPort) -}}
+    {{- fail "installation.host.apiServerPort must be omitted when host.apiServerEgress is cniEntity" -}}
+  {{- end -}}
+{{- else -}}
+  {{- fail (printf "unsupported installation.host.apiServerEgress %q" $apiServerEgress) -}}
+{{- end -}}
+{{- $dnsNs := required "installation.host.dns.namespace is required" $inst.host.dns.namespace -}}
+{{- include "installation.validateDnsLabel" (dict "name" "installation.host.dns.namespace" "value" $dnsNs) -}}
+{{- $dnsPort := int (include "installation.validatePort" (dict "name" "installation.host.dns.port" "value" $inst.host.dns.port)) -}}
+{{- $dnsSel := fromYaml (include "installation.effectiveDnsSelectorYaml" .) -}}
+{{- $identityMode := include "installation.effectiveIdentityMode" . -}}
+{{- $identityPort := int (include "installation.validatePort" (dict "name" "installation.identity.port" "value" $inst.identity.port)) -}}
+{{- $identityIssuerHost := include "installation.urlHost" (dict "name" "installation.identity.issuer" "value" $inst.identity.issuer) -}}
+{{- $identityAdminHost := include "installation.urlHost" (dict "name" "installation.identity.adminUrl" "value" $inst.identity.adminUrl) -}}
+{{- $gitHost := include "installation.urlHost" (dict "name" "installation.git.apiUrl" "value" $inst.git.apiUrl) -}}
+{{- $gitPort := int (include "installation.urlPort" (dict "name" "installation.git.apiUrl" "value" $inst.git.apiUrl)) -}}
+{{- $gitK8sSvc := include "installation.k8sServiceFromHost" $gitHost -}}
+{{- $oidcOverride := $ctrlVals.oidcTokenEndpoint | default "" -}}
+{{- $oidcHost := "" -}}
+{{- $oidcPort := 0 -}}
+{{- $oidcK8sSvc := "" -}}
+{{- if not (empty $oidcOverride) -}}
+  {{- $oidcHost = include "installation.urlHost" (dict "name" "controller.oidcTokenEndpoint" "value" $oidcOverride) -}}
+  {{- $oidcPort = int (include "installation.urlPort" (dict "name" "controller.oidcTokenEndpoint" "value" $oidcOverride)) -}}
+  {{- $oidcK8sSvc = include "installation.k8sServiceFromHost" $oidcHost -}}
+{{- end -}}
+{{- $telemetryNs := "" -}}
+{{- $kernelNs := "" -}}
+{{- $metricsHost := "" -}}
+{{- $metricsPort := 0 -}}
+{{- $metricsK8sSvc := "" -}}
+{{- if $hasCore -}}
+  {{- $kernelNs = include "installation.serviceNamespace" (dict "name" "installation.core.kernel.service" "value" $inst.core.kernel.service) -}}
+  {{- $telemetryNs = include "installation.serviceNamespace" (dict "name" "installation.core.telemetry.service" "value" $inst.core.telemetry.service) -}}
+  {{- $metricsHost = include "installation.urlHost" (dict "name" "installation.core.metricsQuery" "value" $inst.core.metricsQuery) -}}
+  {{- $metricsPort = int (include "installation.urlPort" (dict "name" "installation.core.metricsQuery" "value" $inst.core.metricsQuery)) -}}
+  {{- $metricsK8sSvc = include "installation.k8sServiceFromHost" $metricsHost -}}
+{{- end -}}
+{{- $dnsMatchNames := list -}}
+{{- if empty $gitK8sSvc -}}
+  {{- $dnsMatchNames = append $dnsMatchNames $gitHost -}}
+{{- end -}}
+{{- if empty (include "installation.k8sServiceFromHost" $identityIssuerHost) -}}
+  {{- $dnsMatchNames = append $dnsMatchNames $identityIssuerHost -}}
+{{- end -}}
+{{- if empty (include "installation.k8sServiceFromHost" $identityAdminHost) -}}
+  {{- $dnsMatchNames = append $dnsMatchNames $identityAdminHost -}}
+{{- end -}}
+{{- if and (not (empty $oidcHost)) (empty $oidcK8sSvc) -}}
+  {{- $dnsMatchNames = append $dnsMatchNames $oidcHost -}}
+{{- end -}}
+{{- if and $hasCore (empty $metricsK8sSvc) -}}
+  {{- $dnsMatchNames = append $dnsMatchNames $metricsHost -}}
+{{- end -}}
+{{- $dnsMatchNames = uniq $dnsMatchNames | sortAlpha -}}
+{{- $hasWebhookIngress := gt (len $webhookFrom) 0 -}}
+{{- $hasMetricsIngress := or $hasCore (gt (len $metricsFrom) 0) -}}
+{{- $hasAnyIngress := or $hasWebhookIngress $hasMetricsIngress -}}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: workspace-controller-default-deny
+  namespace: {{ $ctrlNs | quote }}
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+    app.kubernetes.io/component: workspace-controller
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "installation.effectiveControllerSelectorYaml" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: workspace-controller-allow
+  namespace: {{ $ctrlNs | quote }}
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+    app.kubernetes.io/component: workspace-controller
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "installation.effectiveControllerSelectorYaml" . | nindent 6 }}
+  policyTypes:
+    {{- if $hasAnyIngress }}
+    - Ingress
+    {{- end }}
+    - Egress
+  {{- if $hasAnyIngress }}
+  ingress:
+    {{- if $hasWebhookIngress }}
+    # Inbound Git webhooks from explicit peers only (HMAC-SHA256 authenticated; WS8a).
+    - ports:
+        - protocol: TCP
+          port: {{ $webhookPort }}
+      from:
+        {{- toYaml $webhookFrom | nindent 8 }}
+    {{- end }}
+    {{- if $hasMetricsIngress }}
+    # Prometheus scrape on /metrics from explicit peers only (kubelet probes use host-local path).
+    - ports:
+        - protocol: TCP
+          port: {{ $probesPort }}
+      from:
+        {{- if $hasCore }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $telemetryNs | quote }}
+        {{- end }}
+        {{- with $metricsFrom }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    {{- end }}
+  {{- end }}
+  egress:
+    # Host DNS egress is NEVER opened at L4 here; it lives exclusively in CiliumNetworkPolicy below (SPEC.md §5.2, U8).
+    {{- if eq $apiServerEgress "cidrs" }}
+    # Host Kubernetes API server via explicit CIDR blocks on TCP apiServerPort.
+    - to:
+        {{- range $cidr := $apiServerCidrs }}
+        - ipBlock:
+            cidr: {{ $cidr | quote }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ int (include "installation.validatePort" (dict "name" "installation.host.apiServerPort" "value" $inst.host.apiServerPort)) }}
+    {{- end }}
+    # Stream virtual control planes on API port 8443 TCP (WS6 JWKS discovery & WS7 virtual RBAC).
+    - to:
+        - namespaceSelector:
+            matchExpressions:
+              - key: {{ printf "%s/stream" $labelPrefix | quote }}
+                operator: Exists
+          podSelector:
+            matchLabels:
+              app: vcluster
+            matchExpressions:
+              - key: vcluster.loft.sh/managed-by
+                operator: DoesNotExist
+      ports:
+        - protocol: TCP
+          port: 8443
+    # Identity service (`installation.identity`: in-cluster service+podSelector XOR external egressCidrs; WS6, WS8a).
+    - to:
+        {{- if eq $identityMode "service" }}
+        {{- $identityNs := include "installation.serviceNamespace" (dict "name" "installation.identity.service" "value" $inst.identity.service) }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $identityNs | quote }}
+          podSelector:
+            matchLabels:
+              {{- include "installation.effectiveIdentitySelectorYaml" . | nindent 14 }}
+        {{- else }}
+        {{- range $cidr := $inst.identity.egressCidrs }}
+        - ipBlock:
+            cidr: {{ $cidr | quote }}
+        {{- end }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ $identityPort }}
+    {{- if gt (len $gitEgress) 0 }}
+    # Optional explicit standard NetworkPolicy peers for Git API (`installation.git.apiUrl`).
+    - to:
+        {{- toYaml $gitEgress | nindent 8 }}
+      ports:
+        - protocol: TCP
+          port: {{ $gitPort }}
+    {{- end }}
+    {{- if $hasCore }}
+    # Core kernel Client API (`installation.core.kernel`, SPIFFE X.509-SVID mTLS; WS8a/WS8b/WS8c).
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $kernelNs | quote }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $inst.core.kernel.podSelector | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ int (include "installation.validatePort" (dict "name" "installation.core.kernel.port" "value" $inst.core.kernel.port)) }}
+    # Core OTLP telemetry collector (`installation.core.telemetry`; WS4a).
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $telemetryNs | quote }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $inst.core.telemetry.podSelector | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ int (include "installation.validatePort" (dict "name" "installation.core.telemetry.port" "value" $inst.core.telemetry.port)) }}
+    {{- if gt (len $metricsQueryEgress) 0 }}
+    # Optional explicit standard NetworkPolicy peers for `installation.core.metricsQuery`.
+    - to:
+        {{- toYaml $metricsQueryEgress | nindent 8 }}
+      ports:
+        - protocol: TCP
+          port: {{ $metricsPort }}
+    {{- end }}
+    {{- end }}
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: workspace-controller-cni-egress
+  namespace: {{ $ctrlNs | quote }}
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+    app.kubernetes.io/component: workspace-controller
+spec:
+  endpointSelector:
+    matchLabels:
+      {{- include "installation.effectiveControllerSelectorYaml" . | nindent 6 }}
+  egress:
+    # Exclusive DNS egress with L7 inspection for cluster-local Services, identity, Git API, and (when core present) external core.metricsQuery.
+    - toEndpoints:
+        - matchLabels:
+            "k8s:io.kubernetes.pod.namespace": {{ $dnsNs | quote }}
+            {{- range $k := (keys $dnsSel | sortAlpha) }}
+            {{ printf "k8s:%s" $k | quote }}: {{ index $dnsSel $k | quote }}
+            {{- end }}
+      toPorts:
+        - ports:
+            - port: {{ printf "%d" $dnsPort | quote }}
+              protocol: UDP
+            - port: {{ printf "%d" $dnsPort | quote }}
+              protocol: TCP
+          rules:
+            dns:
+              - matchPattern: "*.svc"
+              - matchPattern: "*.svc.*"
+              {{- range $host := $dnsMatchNames }}
+              - matchName: {{ $host | quote }}
+              {{- end }}
+    # Git API egress (`installation.git.apiUrl`; WS8a).
+    {{- if not (empty $gitK8sSvc) }}
+    {{- $gitSvcParts := splitList "/" $gitK8sSvc }}
+    - toServices:
+        - k8sService:
+            namespace: {{ index $gitSvcParts 0 | quote }}
+            serviceName: {{ index $gitSvcParts 1 | quote }}
+      toPorts:
+        - ports:
+            - port: {{ printf "%d" $gitPort | quote }}
+              protocol: TCP
+    {{- else }}
+    - toFQDNs:
+        - matchName: {{ $gitHost | quote }}
+      toPorts:
+        - ports:
+            - port: {{ printf "%d" $gitPort | quote }}
+              protocol: TCP
+    {{- end }}
+    {{- if not (empty $oidcHost) }}
+    # Explicit OIDC token endpoint override (`controller.oidcTokenEndpoint`; WS8a).
+    {{- if not (empty $oidcK8sSvc) }}
+    {{- $oidcSvcParts := splitList "/" $oidcK8sSvc }}
+    - toServices:
+        - k8sService:
+            namespace: {{ index $oidcSvcParts 0 | quote }}
+            serviceName: {{ index $oidcSvcParts 1 | quote }}
+      toPorts:
+        - ports:
+            - port: {{ printf "%d" $oidcPort | quote }}
+              protocol: TCP
+    {{- else if or (ne $oidcHost $gitHost) (ne $oidcPort $gitPort) }}
+    - toFQDNs:
+        - matchName: {{ $oidcHost | quote }}
+      toPorts:
+        - ports:
+            - port: {{ printf "%d" $oidcPort | quote }}
+              protocol: TCP
+    {{- end }}
+    {{- end }}
+    {{- if eq $apiServerEgress "cniEntity" }}
+    # Host Kubernetes API server via Cilium entity selector (`installation.host.apiServerEgress: cniEntity`).
+    - toEntities:
+        - kube-apiserver
+    {{- end }}
+    {{- if $hasCore }}
+    # Metrics query endpoint (`installation.core.metricsQuery`; WS8c hourly metering).
+    {{- if not (empty $metricsK8sSvc) }}
+    {{- $metricsSvcParts := splitList "/" $metricsK8sSvc }}
+    - toServices:
+        - k8sService:
+            namespace: {{ index $metricsSvcParts 0 | quote }}
+            serviceName: {{ index $metricsSvcParts 1 | quote }}
+      toPorts:
+        - ports:
+            - port: {{ printf "%d" $metricsPort | quote }}
+              protocol: TCP
+    {{- else }}
+    - toFQDNs:
+        - matchName: {{ $metricsHost | quote }}
+      toPorts:
+        - ports:
+            - port: {{ printf "%d" $metricsPort | quote }}
+              protocol: TCP
+    {{- end }}
+    {{- end }}

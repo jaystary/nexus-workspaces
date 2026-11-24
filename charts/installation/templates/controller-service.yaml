@@ -1,0 +1,46 @@
+{{- /*
+Feature: WS-INST-1
+ClusterIP Service exposing the workspace-controller inbound Git webhook listener and Prometheus
+/metrics (+ /healthz, /readyz) endpoint in `installation.controller.namespace`.
+
+Readiness routing note (controller/README.md): Kubernetes Service endpoint membership follows
+`/readyz`. When the active leader degrades `/readyz` on a persistent WS8c metering 401/403
+configuration error, standby replicas (replicas >= 2) remain Ready and continue receiving
+inbound Git webhooks through this Service while the degraded leader is flagged immediately.
+*/ -}}
+{{- $inst := .Values.installation -}}
+{{- $ctrlVals := .Values.controller | default dict -}}
+{{- $ctrlNs := required "installation.controller.namespace is required" $inst.controller.namespace -}}
+{{- include "installation.validateDnsLabel" (dict "name" "installation.controller.namespace" "value" $ctrlNs) -}}
+{{- $portsCfg := $ctrlVals.ports | default dict -}}
+{{- $webhookPort := int (include "installation.validatePort" (dict "name" "controller.ports.webhook" "value" ($portsCfg.webhook | default 8080))) -}}
+{{- $probesPort := int (include "installation.validatePort" (dict "name" "controller.ports.probes" "value" ($portsCfg.probes | default 8081))) -}}
+{{- if eq $webhookPort $probesPort -}}
+  {{- fail (printf "controller.ports.webhook and controller.ports.probes must be distinct (both %d)" $webhookPort) -}}
+{{- end -}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: workspace-controller
+  namespace: {{ $ctrlNs | quote }}
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+    app.kubernetes.io/component: workspace-controller
+  annotations:
+    prometheus.io/scrape: "true"
+    prometheus.io/path: "/metrics"
+    prometheus.io/port: {{ printf "%d" $probesPort | quote }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "installation.effectiveControllerSelectorYaml" . | nindent 4 }}
+  ports:
+    - name: webhook
+      protocol: TCP
+      port: {{ $webhookPort }}
+      targetPort: webhook
+    - name: metrics
+      protocol: TCP
+      port: {{ $probesPort }}
+      targetPort: probes

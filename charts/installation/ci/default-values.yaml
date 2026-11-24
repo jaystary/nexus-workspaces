@@ -1,0 +1,7 @@
+# Feature: WS-INST-1
+# Synthetic CI overlay supplying a non-zero test image digest for `make check-helm` (`helm lint`
+# and `helm template` on `charts/installation`). Real deployments MUST supply their built OCI
+# image digests via `-f` or `--set` (empty and all-zero digests fail closed).
+controller:
+  image:
+    digest: "sha256:1111111111111111111111111111111111111111111111111111111111111111"

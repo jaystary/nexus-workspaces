@@ -217,3 +217,379 @@ true
 {{- end -}}
 [{{ join ", " $items }}]
 {{- end -}}
+
+{{/*
+Feature: WS-INST-1
+Fail-closed validation, Helm map-merge stripping, image digest pinning, and URL/SPIFFE
+helpers for the workspace-controller Deployment, Service, RBAC, NetworkPolicies, and ClusterSPIFFEID.
+*/}}
+{{- define "installation.validatePort" -}}
+{{- $name := .name -}}
+{{- $raw := .value -}}
+{{- if or (kindIs "invalid" $raw) (kindIs "bool" $raw) (kindIs "string" $raw) (kindIs "map" $raw) (kindIs "slice" $raw) -}}
+  {{- fail (printf "%s must be an integer TCP/UDP port between 1 and 65535, got %v (%T)" $name $raw $raw) -}}
+{{- end -}}
+{{- $port := int64 $raw -}}
+{{- if or (ne (float64 $port) (float64 $raw)) (lt $port 1) (gt $port 65535) -}}
+  {{- fail (printf "%s must be an integer port between 1 and 65535, got %v" $name $raw) -}}
+{{- end -}}
+{{- printf "%d" $port -}}
+{{- end -}}
+
+{{- define "installation.validateAbsPath" -}}
+{{- $name := .name -}}
+{{- $val := .value -}}
+{{- if or (not (kindIs "string" $val)) (empty $val) (not (hasPrefix "/" $val)) (contains ".." $val) (regexMatch "[[:space:]]" $val) -}}
+  {{- fail (printf "%s must be an absolute path without whitespace or '..' segments, got %q" $name $val) -}}
+{{- end -}}
+{{- $val -}}
+{{- end -}}
+
+{{- define "installation.validateLabelEntry" -}}
+{{- $field := .field -}}
+{{- $k := .key -}}
+{{- $v := .value -}}
+{{- if or (gt (len $k) 317) (not (regexMatch "^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*/)?[A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$" $k)) -}}
+  {{- fail (printf "%s contains invalid Kubernetes label key %q" $field $k) -}}
+{{- end -}}
+{{- if or (not (kindIs "string" $v)) (gt (len $v) 63) (not (regexMatch "^([A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?)?$" $v)) -}}
+  {{- fail (printf "%s[%q] contains invalid Kubernetes label value %q" $field $k $v) -}}
+{{- end -}}
+{{- end -}}
+
+{{- /*
+Returns "true" only when rendering the raw placeholder `values.yaml` without a real installation
+overlay (`name: default-installation` and `registry.url: oci://registry.example.invalid`).
+*/ -}}
+{{- define "installation.isDefaultPlaceholder" -}}
+{{- $inst := .Values.installation | default dict -}}
+{{- $reg := $inst.registry | default dict -}}
+{{- if and (eq (toString ($inst.name | default "")) "default-installation") (eq (toString ($reg.url | default "")) "oci://registry.example.invalid") -}}
+true
+{{- else -}}
+false
+{{- end -}}
+{{- end -}}
+
+{{- /*
+shortcut: Helm deep-merges default controller.podSelector from values.yaml into -f overlays;
+strip the untouched values.yaml default key when a real overlay provides another selector key
+(even when controller.namespace is "workspace-controller").
+*/ -}}
+{{- define "installation.effectiveControllerSelectorYaml" -}}
+{{- $ctrlNs := required "installation.controller.namespace is required" .Values.installation.controller.namespace -}}
+{{- include "installation.validateDnsLabel" (dict "name" "installation.controller.namespace" "value" $ctrlNs) -}}
+{{- $rawSel := required "installation.controller.podSelector is required" .Values.installation.controller.podSelector -}}
+{{- if not (kindIs "map" $rawSel) -}}
+  {{- fail "installation.controller.podSelector must be a map" -}}
+{{- end -}}
+{{- $isPlaceholder := eq (include "installation.isDefaultPlaceholder" .) "true" -}}
+{{- $stripDefault := and (not $isPlaceholder) (gt (len $rawSel) 1) -}}
+{{- $effective := dict -}}
+{{- range $k, $v := $rawSel -}}
+  {{- if and $stripDefault (eq $k "app.kubernetes.io/name") (eq (toString $v) "workspace-controller") -}}
+  {{- else -}}
+    {{- include "installation.validateLabelEntry" (dict "field" "installation.controller.podSelector" "key" $k "value" $v) -}}
+    {{- $_ := set $effective $k $v -}}
+  {{- end -}}
+{{- end -}}
+{{- if eq (len $effective) 0 -}}
+  {{- fail "installation.controller.podSelector must declare at least one label matcher" -}}
+{{- end -}}
+{{- range $idx, $k := (keys $effective | sortAlpha) -}}
+{{- if $idx }}
+{{ end -}}
+{{ $k | quote }}: {{ index $effective $k | quote }}
+{{- end -}}
+{{- end -}}
+
+{{- define "installation.controllerPodLabelsYaml" -}}
+{{- $base := fromYaml (include "installation.labels" .) -}}
+{{- $sel := fromYaml (include "installation.effectiveControllerSelectorYaml" .) -}}
+{{- $merged := merge (dict) $sel $base -}}
+{{- range $idx, $k := (keys $merged | sortAlpha) -}}
+{{- if $idx }}
+{{ end -}}
+{{ $k | quote }}: {{ index $merged $k | quote }}
+{{- end -}}
+{{- end -}}
+
+{{- /*
+shortcut: Helm deep-merges default host.dns.podSelector from values.yaml into -f overlays;
+strip the untouched values.yaml default key when a real overlay provides another selector key
+(even when host.dns.namespace is "kube-system").
+*/ -}}
+{{- define "installation.effectiveDnsSelectorYaml" -}}
+{{- $dnsNs := required "installation.host.dns.namespace is required" .Values.installation.host.dns.namespace -}}
+{{- include "installation.validateDnsLabel" (dict "name" "installation.host.dns.namespace" "value" $dnsNs) -}}
+{{- $rawSel := required "installation.host.dns.podSelector is required" .Values.installation.host.dns.podSelector -}}
+{{- if not (kindIs "map" $rawSel) -}}
+  {{- fail "installation.host.dns.podSelector must be a map" -}}
+{{- end -}}
+{{- $isPlaceholder := eq (include "installation.isDefaultPlaceholder" .) "true" -}}
+{{- $stripDefault := and (not $isPlaceholder) (gt (len $rawSel) 1) -}}
+{{- $effective := dict -}}
+{{- range $k, $v := $rawSel -}}
+  {{- if and $stripDefault (eq $k "k8s-app") (eq (toString $v) "kube-dns") -}}
+  {{- else -}}
+    {{- include "installation.validateLabelEntry" (dict "field" "installation.host.dns.podSelector" "key" $k "value" $v) -}}
+    {{- $_ := set $effective $k $v -}}
+  {{- end -}}
+{{- end -}}
+{{- if eq (len $effective) 0 -}}
+  {{- fail "installation.host.dns.podSelector must declare at least one label matcher" -}}
+{{- end -}}
+{{- range $idx, $k := (keys $effective | sortAlpha) -}}
+{{- if $idx }}
+{{ end -}}
+{{ $k | quote }}: {{ index $effective $k | quote }}
+{{- end -}}
+{{- end -}}
+
+{{- /*
+shortcut: Helm deep-merges default identity.service/podSelector from values.yaml into -f overlays;
+when an overlay sets identity.egressCidrs while leaving untouched values.yaml placeholders,
+resolve cleanly to "cidrs" mode, while still failing closed if any non-placeholder service or
+podSelector conflicts with egressCidrs.
+*/ -}}
+{{- define "installation.effectiveIdentityMode" -}}
+{{- $id := required "installation.identity is required" .Values.installation.identity -}}
+{{- $cidrs := $id.egressCidrs | default list -}}
+{{- $hasCidrs := gt (len $cidrs) 0 -}}
+{{- $svc := $id.service | default "" -}}
+{{- $sel := $id.podSelector | default dict -}}
+{{- if $hasCidrs -}}
+  {{- $nonDefaultSvc := and (not (empty $svc)) (ne $svc "id-system/idp-http") -}}
+  {{- $nonDefaultSel := false -}}
+  {{- range $k, $v := $sel -}}
+    {{- if not (and (eq $k "app.kubernetes.io/name") (eq (toString $v) "idp-core")) -}}
+      {{- $nonDefaultSel = true -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if or $nonDefaultSvc $nonDefaultSel -}}
+    {{- fail "installation.identity must specify either service+podSelector or egressCidrs, not both" -}}
+  {{- end -}}
+cidrs
+{{- else -}}
+  {{- if or (empty $svc) (empty $sel) -}}
+    {{- fail "installation.identity must specify either service+podSelector or egressCidrs" -}}
+  {{- end -}}
+service
+{{- end -}}
+{{- end -}}
+
+{{- define "installation.effectiveIdentitySelectorYaml" -}}
+{{- $id := required "installation.identity is required" .Values.installation.identity -}}
+{{- $svc := required "installation.identity.service is required" $id.service -}}
+{{- $rawSel := required "installation.identity.podSelector is required" $id.podSelector -}}
+{{- if not (kindIs "map" $rawSel) -}}
+  {{- fail "installation.identity.podSelector must be a map" -}}
+{{- end -}}
+{{- $isPlaceholder := eq (include "installation.isDefaultPlaceholder" .) "true" -}}
+{{- $stripDefault := and (not $isPlaceholder) (gt (len $rawSel) 1) -}}
+{{- $effective := dict -}}
+{{- range $k, $v := $rawSel -}}
+  {{- if and $stripDefault (eq $k "app.kubernetes.io/name") (eq (toString $v) "idp-core") -}}
+  {{- else -}}
+    {{- include "installation.validateLabelEntry" (dict "field" "installation.identity.podSelector" "key" $k "value" $v) -}}
+    {{- $_ := set $effective $k $v -}}
+  {{- end -}}
+{{- end -}}
+{{- if eq (len $effective) 0 -}}
+  {{- fail "installation.identity.podSelector must declare at least one label matcher" -}}
+{{- end -}}
+{{- range $idx, $k := (keys $effective | sortAlpha) -}}
+{{- if $idx }}
+{{ end -}}
+{{ $k | quote }}: {{ index $effective $k | quote }}
+{{- end -}}
+{{- end -}}
+
+{{- define "installation.serviceNamespace" -}}
+{{- $svc := .value -}}
+{{- $name := .name -}}
+{{- if or (not (kindIs "string" $svc)) (not (regexMatch "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?/[a-z]([a-z0-9-]{0,61}[a-z0-9])?$" $svc)) -}}
+  {{- fail (printf "%s must be a valid namespace/service coordinate, got %q" $name $svc) -}}
+{{- end -}}
+{{- index (splitList "/" $svc) 0 -}}
+{{- end -}}
+
+{{- define "installation.serviceUrl" -}}
+{{- $scheme := .scheme -}}
+{{- $svc := .service -}}
+{{- $port := include "installation.validatePort" (dict "name" (printf "%s.port" .name) "value" .port) -}}
+{{- if or (not (kindIs "string" $svc)) (not (regexMatch "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?/[a-z]([a-z0-9-]{0,61}[a-z0-9])?$" $svc)) -}}
+  {{- fail (printf "%s.service must be a valid namespace/service coordinate, got %q" .name $svc) -}}
+{{- end -}}
+{{- $parts := splitList "/" $svc -}}
+{{- printf "%s://%s.%s.svc:%s" $scheme (index $parts 1) (index $parts 0) $port -}}
+{{- end -}}
+
+{{- define "installation.urlHost" -}}
+{{- $url := .value -}}
+{{- $name := .name -}}
+{{- if or (not (kindIs "string" $url)) (empty $url) -}}
+  {{- fail (printf "%s must be a non-empty URL" $name) -}}
+{{- end -}}
+{{- $parsed := urlParse $url -}}
+{{- $hostname := get $parsed "hostname" -}}
+{{- if empty $hostname -}}
+  {{- fail (printf "cannot extract hostname from %s (%q)" $name $url) -}}
+{{- end -}}
+{{- $hostname -}}
+{{- end -}}
+
+{{- define "installation.urlPort" -}}
+{{- $url := .value -}}
+{{- $name := .name -}}
+{{- $parsed := urlParse $url -}}
+{{- $scheme := get $parsed "scheme" -}}
+{{- $host := get $parsed "host" -}}
+{{- $hostname := get $parsed "hostname" -}}
+{{- if empty $hostname -}}
+  {{- fail (printf "cannot extract host from %s (%q)" $name $url) -}}
+{{- end -}}
+{{- $rawPort := "" -}}
+{{- if ne $host $hostname -}}
+  {{- $rawPort = regexFind "[0-9]+$" $host -}}
+{{- end -}}
+{{- if not (empty $rawPort) -}}
+  {{- $p := int64 $rawPort -}}
+  {{- if or (lt $p 1) (gt $p 65535) -}}
+    {{- fail (printf "%s port out of range 1..=65535: %q" $name $rawPort) -}}
+  {{- end -}}
+  {{- printf "%d" $p -}}
+{{- else if eq $scheme "https" -}}
+443
+{{- else if eq $scheme "http" -}}
+80
+{{- else -}}
+  {{- fail (printf "%s must use http:// or https:// scheme, got %q" $name $url) -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "installation.k8sServiceFromHost" -}}
+{{- $host := trimSuffix "." . -}}
+{{- if regexMatch "^[a-z]([a-z0-9-]{0,61}[a-z0-9])?\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.svc(\\.[a-z0-9.-]+)?$" $host -}}
+{{- $parts := splitList "." $host -}}
+{{- printf "%s/%s" (index $parts 1) (index $parts 0) -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "installation.validateNetworkPolicyPeers" -}}
+{{- $field := .field -}}
+{{- $peers := .peers -}}
+{{- if not (kindIs "slice" $peers) -}}
+  {{- fail (printf "%s must be a list of NetworkPolicyPeer objects" $field) -}}
+{{- end -}}
+{{- range $idx, $peer := $peers -}}
+  {{- if or (not (kindIs "map" $peer)) (eq (len $peer) 0) -}}
+    {{- fail (printf "%s[%d] must be a non-empty NetworkPolicyPeer map (empty {} admits all traffic)" $field $idx) -}}
+  {{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "installation.resolvePinnedImage" -}}
+{{- $root := .root -}}
+{{- $field := .field -}}
+{{- $img := .img | default dict -}}
+{{- $defaultName := .defaultName -}}
+{{- $digest := $img.digest | default "" -}}
+{{- $zeroDigest := "sha256:0000000000000000000000000000000000000000000000000000000000000000" -}}
+{{- if or (not (kindIs "string" $digest)) (not (regexMatch "^sha256:[0-9a-f]{64}$" $digest)) (eq $digest $zeroDigest) -}}
+  {{- fail (printf "%s.digest must be a non-zero lowercase sha256:<64-hex> digest, got %q" $field $digest) -}}
+{{- end -}}
+{{- $repo := $img.repository | default "" -}}
+{{- if empty $repo -}}
+  {{- $regBase := include "installation.registryOciBase" $root -}}
+  {{- $repo = printf "%s/%s" (trimPrefix "oci://" $regBase) $defaultName -}}
+{{- else -}}
+  {{- if or (not (kindIs "string" $repo)) (contains "@" $repo) (contains "://" $repo) (contains "*" $repo) (regexMatch "[[:space:]]" $repo) -}}
+    {{- fail (printf "%s.repository must be a valid registry/path without scheme, digest, wildcard, or whitespace, got %q" $field $repo) -}}
+  {{- end -}}
+  {{- $lastSeg := last (splitList "/" $repo) -}}
+  {{- if contains ":" $lastSeg -}}
+    {{- fail (printf "%s.repository must not embed a tag (%q); set %s.tag separately" $field $repo $field) -}}
+  {{- end -}}
+{{- end -}}
+{{- $tag := $img.tag | default "" -}}
+{{- if not (empty $tag) -}}
+  {{- if or (not (kindIs "string" $tag)) (not (regexMatch "^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$" $tag)) -}}
+    {{- fail (printf "%s.tag contains invalid characters: %q" $field $tag) -}}
+  {{- end -}}
+  {{- printf "%s:%s@%s" $repo $tag $digest -}}
+{{- else -}}
+  {{- printf "%s@%s" $repo $digest -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "installation.controllerImage" -}}
+{{- $ctrl := .Values.controller | default dict -}}
+{{- include "installation.resolvePinnedImage" (dict "root" . "field" "controller.image" "img" ($ctrl.image | default dict) "defaultName" "workspace-controller") -}}
+{{- end -}}
+
+{{- define "installation.spiffeHelperImage" -}}
+{{- $ctrl := .Values.controller | default dict -}}
+{{- $spire := $ctrl.spire | default dict -}}
+{{- include "installation.resolvePinnedImage" (dict "root" . "field" "controller.spire.helperImage" "img" ($spire.helperImage | default dict) "defaultName" "spiffe-helper") -}}
+{{- end -}}
+
+{{- define "installation.controllerReplicas" -}}
+{{- $ctrl := .Values.controller | default dict -}}
+{{- if not (hasKey $ctrl "replicas") -}}
+  {{- fail "controller.replicas is required and must be an integer >= 1" -}}
+{{- end -}}
+{{- $raw := index $ctrl "replicas" -}}
+{{- if or (kindIs "invalid" $raw) (kindIs "bool" $raw) (kindIs "string" $raw) (kindIs "map" $raw) (kindIs "slice" $raw) -}}
+  {{- fail (printf "controller.replicas must be an integer >= 1, got %v (%T)" $raw $raw) -}}
+{{- end -}}
+{{- $reps := int64 $raw -}}
+{{- if or (ne (float64 $reps) (float64 $raw)) (lt $reps 1) -}}
+  {{- fail (printf "controller.replicas must be an integer >= 1, got %v" $raw) -}}
+{{- end -}}
+{{- printf "%d" $reps -}}
+{{- end -}}
+
+{{- define "installation.controllerLogLevel" -}}
+{{- $ctrl := .Values.controller | default dict -}}
+{{- $lvl := $ctrl.logLevel | default "info" -}}
+{{- if or (not (kindIs "string" $lvl)) (not (has $lvl (list "error" "warn" "info" "debug"))) -}}
+  {{- fail (printf "controller.logLevel must be one of error, warn, info, debug; got %q" $lvl) -}}
+{{- end -}}
+{{- $lvl -}}
+{{- end -}}
+
+{{- define "installation.validatedControllerSpiffeId" -}}
+{{- $core := required "installation.core is required" .Values.installation.core -}}
+{{- $td := toString (required "installation.core.trustDomain is required" $core.trustDomain) -}}
+{{- if not (regexMatch "^[a-z0-9](?:[a-z0-9._-]{0,253}[a-z0-9])?$" $td) -}}
+  {{- fail (printf "invalid installation.core.trustDomain %q" $td) -}}
+{{- end -}}
+{{- $cid := toString (required "installation.core.controllerSpiffeId is required" $core.controllerSpiffeId) -}}
+{{- $kid := toString (required "installation.core.kernelSpiffeId is required" $core.kernelSpiffeId) -}}
+{{- $prefix := printf "spiffe://%s/" $td -}}
+{{- if or (not (hasPrefix $prefix $cid)) (contains "*" $cid) (contains ".." $cid) (contains "?" $cid) (contains "#" $cid) -}}
+  {{- fail (printf "installation.core.controllerSpiffeId %q must lie under %s with no wildcards or '..'" $cid $prefix) -}}
+{{- end -}}
+{{- if hasPrefix (printf "%sstream/" $prefix) $cid -}}
+  {{- fail (printf "installation.core.controllerSpiffeId %q must not use reserved /stream/ path" $cid) -}}
+{{- end -}}
+{{- if eq $cid $kid -}}
+  {{- fail (printf "installation.core.controllerSpiffeId must be distinct from kernelSpiffeId (%q)" $cid) -}}
+{{- end -}}
+{{- $cid -}}
+{{- end -}}
+
+{{- define "installation.validatedKernelSpiffeId" -}}
+{{- $core := required "installation.core is required" .Values.installation.core -}}
+{{- $td := toString (required "installation.core.trustDomain is required" $core.trustDomain) -}}
+{{- $kid := toString (required "installation.core.kernelSpiffeId is required" $core.kernelSpiffeId) -}}
+{{- $prefix := printf "spiffe://%s/" $td -}}
+{{- if or (not (hasPrefix $prefix $kid)) (contains "*" $kid) (contains ".." $kid) (contains "?" $kid) (contains "#" $kid) -}}
+  {{- fail (printf "installation.core.kernelSpiffeId %q must lie under %s with no wildcards or '..'" $kid $prefix) -}}
+{{- end -}}
+{{- if hasPrefix (printf "%sstream/" $prefix) $kid -}}
+  {{- fail (printf "installation.core.kernelSpiffeId %q must not use reserved /stream/ path" $kid) -}}
+{{- end -}}
+{{- $kid -}}
+{{- end -}}

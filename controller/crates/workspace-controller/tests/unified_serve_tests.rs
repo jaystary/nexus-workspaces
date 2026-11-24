@@ -1015,6 +1015,14 @@ async fn production_in_cluster_leader_spawner_wires_exact_standalone_and_six_loo
     })
     .unwrap();
     assert!(standalone_subsystems.is_standalone());
+    assert!(
+        !standalone_subsystems
+            .lifecycle
+            .as_ref()
+            .unwrap()
+            .spire_enabled(),
+        "standalone mode must disable SPIRE ClusterSPIFFEID inspection to match standalone RBAC"
+    );
 
     let (sa_spawner_opt, sa_loops) =
         build_in_cluster_leader_spawner(client.clone(), &standalone_subsystems);
@@ -1162,4 +1170,207 @@ async fn early_child_exit_while_leader_cancels_siblings_and_respawns_on_next_ren
     assert_eq!(transient_active.load(Ordering::SeqCst), 0);
     assert_eq!(sibling.active(), 0);
     assert_eq!(store.current_holder(), None);
+}
+
+#[test]
+fn rendered_installation_helm_deployments_parse_cleanly_in_controller_config_and_subsystems() {
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    use workspace_controller::gate::GitTokenSourceConfig;
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .canonicalize()
+        .unwrap();
+    let chart_dir = repo_root.join("charts/installation");
+
+    // Helper: invoke `helm template` and extract `(namespace, env_map)` for container 0 of Deployment.
+    let render_env = |fixture_rel: &str,
+                      extra_sets: &[&str]|
+     -> (String, BTreeMap<String, String>) {
+        let fixture_path = repo_root.join(fixture_rel);
+        let mut helm_cmd = Command::new("helm");
+        helm_cmd
+            .arg("template")
+            .arg("rust-contract-check")
+            .arg(&chart_dir)
+            .arg("-f")
+            .arg(&fixture_path)
+            .arg("--set")
+            .arg("controller.image.digest=sha256:1111111111111111111111111111111111111111111111111111111111111111")
+            .arg("--set")
+            .arg("controller.spire.helperImage.digest=sha256:2222222222222222222222222222222222222222222222222222222222222222");
+        for kv in extra_sets {
+            helm_cmd.arg("--set").arg(kv);
+        }
+        let helm_out = helm_cmd.output().expect("helm CLI must be installed");
+        assert!(
+            helm_out.status.success(),
+            "helm template failed for {fixture_rel}:\n{}",
+            String::from_utf8_lossy(&helm_out.stderr)
+        );
+
+        let py_script = r#"
+import json, sys, yaml
+docs = [d for d in yaml.safe_load_all(sys.stdin.read()) if d]
+deps = [d for d in docs if d.get("kind") == "Deployment"]
+assert len(deps) == 1, f"expected 1 Deployment, found {len(deps)}"
+dep = deps[0]
+ns = dep["metadata"]["namespace"]
+c = dep["spec"]["template"]["spec"]["containers"][0]
+env = {}
+for item in c.get("env", []):
+    if "value" in item:
+        env[item["name"]] = str(item["value"])
+json.dump({"namespace": ns, "env": env}, sys.stdout)
+"#;
+        let mut py_child = Command::new("python3")
+            .arg("-c")
+            .arg(py_script)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("python3 must be installed");
+        {
+            use std::io::Write;
+            py_child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(&helm_out.stdout)
+                .unwrap();
+        }
+        let py_out = py_child.wait_with_output().unwrap();
+        assert!(
+            py_out.status.success(),
+            "python3 YAML parse failed:\n{}",
+            String::from_utf8_lossy(&py_out.stderr)
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&py_out.stdout).unwrap();
+        let ns = parsed["namespace"].as_str().unwrap().to_owned();
+        let mut map = BTreeMap::new();
+        for (k, v) in parsed["env"].as_object().unwrap() {
+            map.insert(k.clone(), v.as_str().unwrap().to_owned());
+        }
+        // Populate Downward API pod metadata supplied by kubelet at runtime.
+        map.insert("POD_NAME".to_owned(), "workspace-controller-0".to_owned());
+        map.insert("POD_NAMESPACE".to_owned(), ns.clone());
+        (ns, map)
+    };
+
+    // 1. Standalone fixture: parses cleanly, standalone=true, lifecycle.spire_enabled=false, zero kernel loops.
+    let (_sa_ns, sa_env) = render_env("fixtures/standalone/installation.yaml", &[]);
+    let sa_ctrl = ControllerConfig::from_yaml_and_env(None, |k| sa_env.get(k).cloned()).unwrap();
+    let sa_sub =
+        ServeSubsystemsConfig::from_controller_config_and_env(&sa_ctrl, |k| sa_env.get(k).cloned())
+            .unwrap();
+    assert!(sa_sub.is_standalone());
+    assert!(sa_sub.delivery.is_some());
+    assert!(sa_sub.identity.is_some());
+    assert!(sa_sub.rbac.is_some());
+    assert!(!sa_sub.lifecycle.as_ref().unwrap().spire_enabled());
+    assert!(sa_sub.git_gate.as_ref().unwrap().kernel_gate.is_none());
+    assert!(sa_sub.quiesce.is_none());
+    assert!(sa_sub.metering.is_none());
+
+    // 2. Kernel-integrated fixture (verbatim rendered env, including HTTPS metricsQuery).
+    let (_nw_ns, nw_env) = render_env("fixtures/nordwerk/installation.yaml", &[]);
+    let nw_ctrl = ControllerConfig::from_yaml_and_env(None, |k| nw_env.get(k).cloned()).unwrap();
+    let nw_sub =
+        ServeSubsystemsConfig::from_controller_config_and_env(&nw_ctrl, |k| nw_env.get(k).cloned())
+            .unwrap();
+    assert!(!nw_sub.is_standalone());
+    assert!(nw_sub.lifecycle.as_ref().unwrap().spire_enabled());
+    assert!(nw_sub.git_gate.as_ref().unwrap().kernel_gate.is_some());
+    assert!(nw_sub.quiesce.is_some());
+    let nw_metering = nw_sub.metering.as_ref().unwrap();
+    assert!(nw_metering.metrics_query_url().starts_with("https://"));
+
+    // 2b. Kernel-integrated fixture with custom CA bundles (git, identity/OIDC, metrics).
+    let (_nw_ca_ns, mut nw_ca_env) = render_env(
+        "fixtures/nordwerk/installation.yaml",
+        &[
+            "controller.caBundles.gitConfigMap=git-ca",
+            "controller.caBundles.identityConfigMap=idp-ca",
+            "controller.caBundles.metricsConfigMap=prom-ca",
+        ],
+    );
+    assert_eq!(
+        nw_ca_env
+            .get("WORKSPACE_CONTROLLER_GIT_CA_BUNDLE_FILE")
+            .map(String::as_str),
+        Some("/var/run/nexus/ca/git/ca.crt")
+    );
+    assert_eq!(
+        nw_ca_env
+            .get("WORKSPACE_CONTROLLER_IDENTITY_CA_BUNDLE_FILE")
+            .map(String::as_str),
+        Some("/var/run/nexus/ca/identity/ca.crt")
+    );
+    assert_eq!(
+        nw_ca_env
+            .get("WORKSPACE_CONTROLLER_OIDC_CA_BUNDLE_FILE")
+            .map(String::as_str),
+        Some("/var/run/nexus/ca/identity/ca.crt")
+    );
+    assert_eq!(
+        nw_ca_env
+            .get("WORKSPACE_CONTROLLER_METRICS_CA_BUNDLE_FILE")
+            .map(String::as_str),
+        Some("/var/run/nexus/ca/metrics/ca.crt")
+    );
+    // IdentityReconcilerConfig and ForgejoConfig eagerly read their CA bundle files; bind a
+    // readable PEM on the host while keeping OIDC and metrics paths verbatim to assert wiring.
+    let system_ca = Path::new("/etc/ssl/certs/ca-certificates.crt");
+    if system_ca.is_file() {
+        let ca_str = system_ca.display().to_string();
+        nw_ca_env.insert(
+            "WORKSPACE_CONTROLLER_GIT_CA_BUNDLE_FILE".to_owned(),
+            ca_str.clone(),
+        );
+        nw_ca_env.insert(
+            "WORKSPACE_CONTROLLER_IDENTITY_CA_BUNDLE_FILE".to_owned(),
+            ca_str,
+        );
+    } else {
+        nw_ca_env.remove("WORKSPACE_CONTROLLER_GIT_CA_BUNDLE_FILE");
+        nw_ca_env.remove("WORKSPACE_CONTROLLER_IDENTITY_CA_BUNDLE_FILE");
+    }
+    let nw_ca_ctrl =
+        ControllerConfig::from_yaml_and_env(None, |k| nw_ca_env.get(k).cloned()).unwrap();
+    let nw_ca_sub = ServeSubsystemsConfig::from_controller_config_and_env(&nw_ca_ctrl, |k| {
+        nw_ca_env.get(k).cloned()
+    })
+    .unwrap();
+    assert_eq!(
+        nw_ca_sub
+            .metering
+            .as_ref()
+            .unwrap()
+            .metrics_ca_bundle_path(),
+        Some(Path::new("/var/run/nexus/ca/metrics/ca.crt"))
+    );
+    match &nw_ca_sub.git_gate.as_ref().unwrap().token_source {
+        GitTokenSourceConfig::OidcClientAssertion { ca_bundle_path, .. } => {
+            assert_eq!(
+                ca_bundle_path.as_deref(),
+                Some(Path::new("/var/run/nexus/ca/identity/ca.crt"))
+            );
+        }
+        _ => panic!("expected OidcClientAssertion token source"),
+    }
+
+    // 3. Disjoint kernel-integrated fixture with in-cluster HTTP *.svc metricsQuery and CIDR apiserver/identity.
+    let (_sl_ns, sl_env) = render_env("fixtures/suedlicht/installation.yaml", &[]);
+    let sl_ctrl = ControllerConfig::from_yaml_and_env(None, |k| sl_env.get(k).cloned()).unwrap();
+    let sl_sub =
+        ServeSubsystemsConfig::from_controller_config_and_env(&sl_ctrl, |k| sl_env.get(k).cloned())
+            .unwrap();
+    assert!(!sl_sub.is_standalone());
+    assert!(sl_sub.lifecycle.as_ref().unwrap().spire_enabled());
+    assert!(sl_sub.git_gate.as_ref().unwrap().kernel_gate.is_some());
+    assert!(sl_sub.quiesce.is_some());
+    assert!(sl_sub.metering.is_some());
 }

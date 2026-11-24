@@ -21,6 +21,7 @@ use core::fmt;
 use core::future::Future;
 use core::str::FromStr;
 use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use k8s_openapi::api::core::v1::Namespace;
@@ -317,6 +318,7 @@ pub struct MeteringConfig {
     label_prefix: String,
     kernel_transport: KernelTransportConfig,
     metrics_query_url: String,
+    metrics_ca_bundle_path: Option<PathBuf>,
     usage_kinds: UsageKindsSpec,
     poll_interval: Duration,
     settle_delay: Duration,
@@ -415,12 +417,21 @@ impl MeteringConfig {
             label_prefix,
             kernel_transport,
             metrics_query_url,
+            metrics_ca_bundle_path: None,
             usage_kinds,
             poll_interval,
             settle_delay: Duration::from_secs(DEFAULT_METERING_SETTLE_DELAY_SECS),
             backfill_window_hours,
             max_pending_buckets,
         })
+    }
+
+    /// Configures a custom PEM CA trust bundle path used when `metrics_query_url` uses `https://`
+    /// (defaults to `/etc/ssl/certs/ca-certificates.crt` when `None`).
+    #[must_use]
+    pub fn with_metrics_ca_bundle_path(mut self, path: PathBuf) -> Self {
+        self.metrics_ca_bundle_path = Some(path);
+        self
     }
 
     /// Configures the post-hour settle delay (`0..=1800`s) waited before querying Prometheus for
@@ -621,7 +632,7 @@ impl MeteringConfig {
         )
         .map_err(client::map_config_transport_err)?;
 
-        let cfg = Self::new(
+        let mut cfg = Self::new(
             installation_name,
             factory_name,
             label_prefix,
@@ -633,6 +644,15 @@ impl MeteringConfig {
             max_pending,
         )?
         .with_settle_delay(Duration::from_secs(settle_secs))?;
+        if let Some(ca_path) = non_empty("WORKSPACE_CONTROLLER_METRICS_CA_BUNDLE_FILE") {
+            if ca_path.bytes().any(|b| b.is_ascii_control()) {
+                return Err(MeteringError::InvalidConfig {
+                    field: "metricsCaBundleFile",
+                    reason: "CA bundle path must not contain control characters",
+                });
+            }
+            cfg = cfg.with_metrics_ca_bundle_path(PathBuf::from(ca_path));
+        }
         Ok(Some(cfg))
     }
 
@@ -664,6 +684,11 @@ impl MeteringConfig {
     #[must_use]
     pub fn metrics_query_url(&self) -> &str {
         &self.metrics_query_url
+    }
+
+    #[must_use]
+    pub fn metrics_ca_bundle_path(&self) -> Option<&Path> {
+        self.metrics_ca_bundle_path.as_deref()
     }
 
     #[must_use]
@@ -1118,17 +1143,40 @@ mod tests {
                 .is_err()
         );
 
-        // Fail fast on https:// Prometheus endpoint before leader spawn (`M1`).
+        // Accept https:// Prometheus endpoint with optional custom CA bundle path.
         let mut https_prom = env.clone();
         https_prom.insert(
             "WORKSPACE_CONTROLLER_METRICS_QUERY_URL".to_owned(),
             "https://prom.internal:9090/api/v1/query".to_owned(),
         );
+        https_prom.insert(
+            "WORKSPACE_CONTROLLER_METRICS_CA_BUNDLE_FILE".to_owned(),
+            "/var/run/nexus/ca/metrics/ca.crt".to_owned(),
+        );
+        let https_cfg =
+            MeteringConfig::from_controller_config_and_env(&ctrl, |k| https_prom.get(k).cloned())
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            https_cfg.metrics_query_url(),
+            "https://prom.internal:9090/api/v1/query"
+        );
+        assert_eq!(
+            https_cfg.metrics_ca_bundle_path(),
+            Some(Path::new("/var/run/nexus/ca/metrics/ca.crt"))
+        );
+
+        // Fail fast on unsupported non-HTTP schemes (`M1`).
+        let mut grpc_prom = env.clone();
+        grpc_prom.insert(
+            "WORKSPACE_CONTROLLER_METRICS_QUERY_URL".to_owned(),
+            "grpc://prom.internal:9090/api/v1/query".to_owned(),
+        );
         assert!(matches!(
-            MeteringConfig::from_controller_config_and_env(&ctrl, |k| https_prom.get(k).cloned()),
+            MeteringConfig::from_controller_config_and_env(&ctrl, |k| grpc_prom.get(k).cloned()),
             Err(MeteringError::UnsupportedTransport {
                 field: "metricsQuery",
-                scheme: "https",
+                scheme: "grpc",
                 ..
             })
         ));

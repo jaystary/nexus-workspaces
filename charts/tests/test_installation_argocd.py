@@ -250,7 +250,16 @@ def render_chart(
     release_name: str = "installation-test",
     extra_args: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    cmd = ["helm", "template", release_name, str(CHART_DIR)]
+    cmd = [
+        "helm",
+        "template",
+        release_name,
+        str(CHART_DIR),
+        "--set",
+        "controller.image.digest=sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        "--set",
+        "controller.spire.helperImage.digest=sha256:2222222222222222222222222222222222222222222222222222222222222222",
+    ]
     if values_file is not None:
         cmd.extend(["-f", str(values_file)])
     if extra_args:
@@ -861,18 +870,27 @@ class InstallationArgoCDChartTests(unittest.TestCase):
 
     def test_default_values_schema_valid_and_helm_lint_clean(self) -> None:
         default_vals = yaml.safe_load((CHART_DIR / "values.yaml").read_text(encoding="utf-8"))
-        errors = list(self.installation_validator.iter_errors(default_vals))
+        installation_default_doc = {
+            "schema": default_vals["schema"],
+            "installation": default_vals["installation"],
+        }
+        errors = list(self.installation_validator.iter_errors(installation_default_doc))
         self.assertEqual(
             errors,
             [],
-            f"charts/installation/values.yaml must satisfy installation.schema.json: {[e.message for e in errors]}",
+            f"charts/installation/values.yaml installation block must satisfy installation.schema.json: {[e.message for e in errors]}",
         )
 
-        lint = subprocess.run(["helm", "lint", str(CHART_DIR)], capture_output=True, text=True, check=False)
+        lint = subprocess.run(
+            ["helm", "lint", str(CHART_DIR), "-f", str(CHART_DIR / "ci" / "default-values.yaml")],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
         self.assertEqual(lint.returncode, 0, f"helm lint failed:\n{lint.stderr}\n{lint.stdout}")
 
         docs = render_chart(None, release_name="pre-ci-check")
-        self.assertEqual(len(docs), 24)
+        self.assertEqual(len(docs), 37)
         appset = extract_manifest_by_kind(docs, "ApplicationSet")
         appproj = extract_manifest_by_kind(docs, "AppProject")
         self.assertEqual(list(self.appset_validator.iter_errors(appset)), [])
@@ -898,7 +916,7 @@ class InstallationArgoCDChartTests(unittest.TestCase):
                 "ring": 0,
             },
         }
-        app = render_generated_application(appset, default_vals, synthetic_stream, "sample-stream.yaml")
+        app = render_generated_application(appset, installation_default_doc, synthetic_stream, "sample-stream.yaml")
         vc_vals = app["spec"]["sources"][0]["helm"]["valuesObject"]
         self.assertEqual(list(self.vcluster_values_validator.iter_errors(vc_vals)), [])
         self.assertEqual(
@@ -921,8 +939,8 @@ class InstallationArgoCDChartTests(unittest.TestCase):
             with self.subTest(fixture=label):
                 self.assertEqual(
                     len(docs),
-                    24,
-                    f"{label}: expected ApplicationSet, AppProject, 2 PriorityClasses, 1 PLC, 9 VAPs, 9 VAPBindings, 1 PrometheusRule",
+                    39,
+                    f"{label}: expected ApplicationSet, AppProject, 2 PriorityClasses, 1 PLC, 9 VAPs, 9 VAPBindings, 1 PrometheusRule, and 15 kernel-integrated controller manifests",
                 )
                 self.assertEqual(
                     {d["kind"] for d in docs},
@@ -934,6 +952,18 @@ class InstallationArgoCDChartTests(unittest.TestCase):
                         "ValidatingAdmissionPolicy",
                         "ValidatingAdmissionPolicyBinding",
                         "PrometheusRule",
+                        "ConfigMap",
+                        "ServiceAccount",
+                        "Role",
+                        "RoleBinding",
+                        "ClusterRole",
+                        "ClusterRoleBinding",
+                        "Deployment",
+                        "PodDisruptionBudget",
+                        "Service",
+                        "NetworkPolicy",
+                        "CiliumNetworkPolicy",
+                        "ClusterSPIFFEID",
                     },
                 )
 
@@ -1004,9 +1034,28 @@ class InstallationArgoCDChartTests(unittest.TestCase):
         ):
             self.assertNotIn(forbidden_in_sl, sl_text)
 
+        core_policy_kinds = {
+            "ApplicationSet",
+            "AppProject",
+            "PriorityClass",
+            "PriorityLevelConfiguration",
+            "ValidatingAdmissionPolicy",
+            "ValidatingAdmissionPolicyBinding",
+            "PrometheusRule",
+        }
+        nw_core_text = yaml.safe_dump_all(
+            [d for d in self.nordwerk_manifests if d.get("kind") in core_policy_kinds],
+            sort_keys=True,
+            width=10_000,
+        )
+        sl_core_text = yaml.safe_dump_all(
+            [d for d in self.suedlicht_manifests if d.get("kind") in core_policy_kinds],
+            sort_keys=True,
+            width=10_000,
+        )
         self.assertEqual(
-            _canonicalize_for_w7(nw_text, self.nordwerk_doc["installation"]),
-            _canonicalize_for_w7(sl_text, self.suedlicht_doc["installation"]),
+            _canonicalize_for_w7(nw_core_text, self.nordwerk_doc["installation"]),
+            _canonicalize_for_w7(sl_core_text, self.suedlicht_doc["installation"]),
         )
 
     def test_w18_zentrale_swap_updates_delivery_and_registry_without_schema_change(self) -> None:
