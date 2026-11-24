@@ -6,6 +6,10 @@
 //! and zero model clients (`AGENTS.md` rule 4).
 
 #![forbid(unsafe_code)]
+#![allow(
+    unexpected_cfgs,
+    reason = "Kani verification harnesses are gated behind #[cfg(kani)] without editing Cargo.toml"
+)]
 
 pub mod check;
 pub mod cli;
@@ -23,3 +27,6 @@ pub mod quiesce;
 pub mod rbac;
 pub mod serve;
 pub mod telemetry;
+
+#[cfg(kani)]
+mod kani_proofs;

@@ -6,6 +6,10 @@
 //! dependencies so declaration parsing and validation remain deterministic and offline-testable.
 
 #![forbid(unsafe_code)]
+#![allow(
+    unexpected_cfgs,
+    reason = "Kani verification harnesses are gated behind #[cfg(kani)] without editing Cargo.toml"
+)]
 
 pub mod config;
 pub mod declarations;
@@ -15,6 +19,9 @@ pub mod quantities;
 pub mod strict_yaml;
 pub mod u18;
 pub mod validate;
+
+#[cfg(kani)]
+mod kani_proofs;
 
 /// Schema version shared by workspace layer declarations (`SPEC.md` section 4.1).
 pub const WORKSPACE_SCHEMA_VERSION: &str = "workspaces/v1";

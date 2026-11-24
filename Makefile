@@ -1,5 +1,5 @@
 # Feature: WS0b. Offline verification entry points for local work and CI.
-.PHONY: pre-ci check-rules check-tests check-helm check-rust deny deny-install helm-install
+.PHONY: pre-ci check-rules check-tests check-helm check-rust deny deny-install helm-install kani-proofs
 
 export DENY_VERSION = 0.20.2
 DENY_SHA256_X86_64 = 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
@@ -10,6 +10,7 @@ HELM_SHA256_X86_64 = 896cf63684a42a723d61c980369d6e588330927deb13676ca0d85006dd6
 HELM_SHA256_AARCH64 = 4c29e286b279d170fa048ddfc3e4e83dcd069ca9c52102766ba672d7149e694d
 HELM_INSTALL_DIR ?= $(HOME)/.local/bin
 CARGO_DENY_FLAGS ?=
+KANI_TIMEOUT ?= 300
 
 pre-ci: check-rules check-tests check-helm check-rust deny
 
@@ -123,3 +124,28 @@ helm-install:
 	tar -xzf "$$tmp/$$archive" -C "$$tmp"; \
 	mkdir -p "$(HELM_INSTALL_DIR)"; \
 	install -m 0755 "$$tmp/$$target/helm" "$(HELM_INSTALL_DIR)/helm"
+
+# Runs every bounded Kani safety proof harness individually under an explicit timeout guard.
+kani-proofs:
+	@set -eu; \
+	command -v cargo-kani >/dev/null 2>&1 || { printf 'error: cargo-kani is not installed; run kani-proofs where Kani is available\n' >&2; exit 1; }; \
+	command -v timeout >/dev/null 2>&1 || { printf 'error: timeout is not installed\n' >&2; exit 1; }; \
+	for harness in \
+		verify_ws4b_72_cell_transition_totality_and_forbidden_edges \
+		verify_ws4b_checked_quantities_and_dns_label_bounds; do \
+		printf '==> Kani [workspace-model] %s (timeout=%ss)\n' "$$harness" "$(KANI_TIMEOUT)"; \
+		timeout "$(KANI_TIMEOUT)" cargo kani --manifest-path controller/Cargo.toml -p workspace-model --harness "$$harness"; \
+	done; \
+	for harness in \
+		verify_ws7_grace_period_strict_clamp \
+		verify_ws7_virtual_rbac_scope_guard \
+		verify_ws7_synced_pod_cleanup_data_preservation \
+		verify_ws8b_fail_closed_k4_quiesce_gate_and_zero_stop \
+		verify_ws8c_checked_metering_bounds_and_accumulation \
+		verify_ws8c_ceiling_division_no_overflow_and_no_underbill \
+		verify_ws8c_w21_zero_price_payload_keys \
+		verify_ws8c_zero_eviction_bounded_backfill \
+		verify_ws8c_utc_hour_bucket_bounds; do \
+		printf '==> Kani [workspace-controller] %s (timeout=%ss)\n' "$$harness" "$(KANI_TIMEOUT)"; \
+		timeout "$(KANI_TIMEOUT)" cargo kani --manifest-path controller/Cargo.toml -p workspace-controller --harness "$$harness"; \
+	done
