@@ -1,6 +1,6 @@
 //! Typed errors and secret-redacting wrappers for `workspace-model`.
 //!
-//! Feature: WS4a
+//! Feature: WS4a, WS4b
 //!
 //! Error handling follows `nexus_v2/REPORT.md` section 3.10: every error is a typed value with a
 //! stable machine-readable code and an explicit error class (`Invalid` vs `Unavailable`), and
@@ -43,6 +43,7 @@ pub enum DnsLabelReason {
     TooLong { max: usize },
     InvalidCharacter,
     InvalidBoundary,
+    InvalidLeadingLetter,
 }
 
 impl fmt::Display for DnsLabelReason {
@@ -55,6 +56,9 @@ impl fmt::Display for DnsLabelReason {
             }
             Self::InvalidBoundary => {
                 f.write_str("must start and end with a lowercase ASCII letter or digit")
+            }
+            Self::InvalidLeadingLetter => {
+                f.write_str("must start with a lowercase ASCII letter (RFC 1035 label)")
             }
         }
     }
