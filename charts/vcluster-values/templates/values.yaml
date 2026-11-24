@@ -28,11 +28,24 @@
 {{- end -}}
 {{- $hasRewriteHosts := hasKey $ring.images "rewriteHosts" -}}
 {{- $rewriteHostsRef := index $ring.images "rewriteHosts" | default "" -}}
+{{- $detached := eq $stream.lifecycle "detached" -}}
+{{- $entryDomain := required "installation.entry.domain is required" $inst.entry.domain -}}
+{{- $entryHost := printf "%s.%s" $name $entryDomain -}}
+{{- $entryGw := required "installation.entry.gateway is required" $inst.entry.gateway -}}
+{{- $gwParts := splitList "/" (toString $entryGw) -}}
+{{- if or (ne (len $gwParts) 2) (empty (index $gwParts 0)) (empty (index $gwParts 1)) -}}
+{{- fail (printf "installation.entry.gateway must be namespace/name, got %q" $entryGw) -}}
+{{- end -}}
+{{- $gwNs := index $gwParts 0 -}}
+{{- $gwName := index $gwParts 1 -}}
 telemetry:
   enabled: false
 controlPlane:
   advanced:
     defaultImageRegistry: ""
+    serviceAccount:
+      enabled: true
+      name: {{ $release | quote }}
   distro:
     k8s:
       enabled: true
@@ -42,7 +55,8 @@ controlPlane:
       apiServer:
         enabled: true
         extraArgs:
-          - {{ printf "--service-account-issuer=https://sa.%s.%s" $name (required "installation.entry.domain is required" $inst.entry.domain) | quote }}
+          - {{ printf "--service-account-issuer=https://sa.%s.%s" $name $entryDomain | quote }}
+          - "--authentication-config=/etc/kubernetes/auth/authentication-config.yaml"
       securityContext:
         allowPrivilegeEscalation: false
         runAsNonRoot: true
@@ -67,6 +81,21 @@ controlPlane:
     database:
       embedded:
         enabled: true
+  proxy:
+    {{- if not $detached }}
+    extraSANs:
+      - {{ $entryHost | quote }}
+    {{- else }}
+    extraSANs: []
+    {{- end }}
+  tlsRoute:
+    enabled: {{ not $detached }}
+    {{- if not $detached }}
+    host: {{ $entryHost | quote }}
+    parentRefs:
+      - name: {{ $gwName | quote }}
+        namespace: {{ $gwNs | quote }}
+    {{- end }}
   coredns:
     enabled: false
     embedded: false
@@ -83,6 +112,15 @@ controlPlane:
         storageClass: {{ required "installation.storage.controlPlaneClass is required" $inst.storage.controlPlaneClass | quote }}
         accessModes:
           - ReadWriteOnce
+      addVolumes:
+        - name: oidc-auth
+          configMap:
+            name: {{ printf "%s-oidc-auth" $release | quote }}
+            defaultMode: 292
+      addVolumeMounts:
+        - name: oidc-auth
+          mountPath: /etc/kubernetes/auth
+          readOnly: true
     scheduling:
       priorityClassName: workspace-control-plane
       nodeSelector:

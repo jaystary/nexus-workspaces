@@ -568,13 +568,37 @@ def audit_boundary_manifests(
         by_kind_name[(kind, obj_name)] = doc
 
         sync_opts = (meta.get("annotations") or {}).get("argocd.argoproj.io/sync-options", "")
-        if kind == "Namespace":
+        api_version = str(doc.get("apiVersion", ""))
+        api_group = api_version.split("/", 1)[0] if "/" in api_version else ""
+        gk = (api_group, kind)
+        cluster_scoped_gks = {
+            ("", "Namespace"),
+            ("spire.spiffe.io", "ClusterSPIFFEID"),
+            ("karpenter.sh", "NodePool"),
+            ("flowcontrol.apiserver.k8s.io", "FlowSchema"),
+        }
+        delivery_scoped_gks = {
+            ("argoproj.io", "AppProject"),
+            ("argoproj.io", "Application"),
+        }
+        if gk == ("", "Namespace"):
             if obj_name != ns:
                 violations.append(f"W1_NAMESPACE_NAME: expected {ns!r}, found {obj_name!r}")
+            if obj_ns is not None:
+                violations.append(f"W1_OBJECT_NAMESPACE {kind}/{obj_name}: expected None, found {obj_ns!r}")
             if "Prune=false" not in sync_opts or "Delete=false" not in sync_opts:
                 violations.append(f"W37_NAMESPACE_PRUNE_PROTECT: missing Prune=false,Delete=false on {obj_name}")
         else:
-            if obj_ns != ns:
+            if gk in cluster_scoped_gks:
+                if obj_ns is not None:
+                    violations.append(f"W1_OBJECT_NAMESPACE {kind}/{obj_name}: expected None, found {obj_ns!r}")
+            elif gk in delivery_scoped_gks:
+                expected_del_ns = inst["delivery"]["namespace"]
+                if obj_ns != expected_del_ns:
+                    violations.append(
+                        f"W1_OBJECT_NAMESPACE {kind}/{obj_name}: expected {expected_del_ns!r}, found {obj_ns!r}"
+                    )
+            elif obj_ns != ns:
                 violations.append(f"W1_OBJECT_NAMESPACE {kind}/{obj_name}: expected {ns!r}, found {obj_ns!r}")
             if "Prune=false" in str(sync_opts) or "Delete=false" in str(sync_opts):
                 violations.append(
@@ -591,9 +615,19 @@ def audit_boundary_manifests(
         ("ResourceQuota", "storage-objects-quota"),
         ("LimitRange", "workload-defaults"),
         ("ConfigMap", "coredns"),
+        ("ConfigMap", f"{release}-oidc-auth"),
         ("Deployment", "coredns"),
         ("Service", svc_name),
     }
+    if lifecycle != "detached":
+        expected_objects.add(("ClusterSPIFFEID", f"workspace-stream-{name}"))
+        expected_objects.add(("AppProject", ns))
+        expected_objects.add(("ConfigMap", f"workspace-gateway-{name}"))
+        expected_objects.add(("FlowSchema", f"workspace-syncer-{name}"))
+        if stream["pool"] == "own":
+            expected_objects.add(("NodePool", f"workspace-own-{name}"))
+    if lifecycle in ("active", "draining") and stream.get("delivery"):
+        expected_objects.add(("Application", f"stream-{name}-root"))
     expected_objects.update(("NetworkPolicy", n) for n in expected_std_nps)
     expected_objects.update(("CiliumNetworkPolicy", n) for n in expected_cilium_nps)
     if stream["access"] == "admin" and lifecycle != "detached":

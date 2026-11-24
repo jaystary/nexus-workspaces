@@ -85,7 +85,7 @@ jobs:
           fi
           cargo deny --version
 
-      - name: Install pinned helm
+      - name: Install pinned Helm
         run: |
           set -eu
           if ! helm version --short 2>/dev/null | grep -q '^v3\.22\.1+'; then

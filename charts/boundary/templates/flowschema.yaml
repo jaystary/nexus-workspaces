@@ -1,0 +1,43 @@
+{{- /* Feature: WS3b */ -}}
+{{- /* SPEC.md sections 4.4 (item 3), 4.6, 5.6, and W28: per-Stream syncer APF FlowSchema targeting workspace-syncers. */ -}}
+{{- include "boundary.requireInputs" . -}}
+{{- $name := required "stream.name is required" .Values.stream.name -}}
+{{- $ns := include "boundary.namespace" . -}}
+{{- $release := include "boundary.releaseName" . -}}
+{{- $lifecycle := include "boundary.lifecycle" . -}}
+{{- if ne $lifecycle "detached" }}
+apiVersion: flowcontrol.apiserver.k8s.io/v1
+kind: FlowSchema
+metadata:
+  name: {{ printf "workspace-syncer-%s" $name | quote }}
+  labels:
+    {{- include "boundary.commonLabels" . | nindent 4 }}
+spec:
+  # Below system/leader-election FlowSchemas and ahead of built-in service-accounts (9000) (Vorschlag).
+  matchingPrecedence: 5000
+  priorityLevelConfiguration:
+    name: workspace-syncers
+  distinguisherMethod:
+    type: ByUser
+  rules:
+    - subjects:
+        - kind: ServiceAccount
+          serviceAccount:
+            name: {{ $release | quote }}
+            namespace: {{ $ns | quote }}
+      resourceRules:
+        - verbs:
+            - "*"
+          apiGroups:
+            - "*"
+          resources:
+            - "*"
+          namespaces:
+            - "*"
+          clusterScope: true
+      nonResourceRules:
+        - verbs:
+            - "*"
+          nonResourceURLs:
+            - "*"
+{{- end }}
