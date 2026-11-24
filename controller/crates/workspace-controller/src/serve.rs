@@ -890,6 +890,9 @@ where
                     may_still_hold_lease = false;
                     last_renewed_at = None;
                     stop_leader_task(&mut active_leader_task, WORKER_STEPDOWN_TIMEOUT).await;
+                    // Clear leader-scoped metering auth readiness degradation when stepping down
+                    // to standby so RollingUpdate Deployments never deadlock on a standby replica.
+                    probe_state.clear_metering_auth_config_error();
                     tracing::warn!(
                         event = "leader_lost",
                         namespace = %config.namespace,
@@ -914,6 +917,7 @@ where
                     is_leader = false;
                     last_renewed_at = None;
                     stop_leader_task(&mut active_leader_task, WORKER_STEPDOWN_TIMEOUT).await;
+                    probe_state.clear_metering_auth_config_error();
                 }
                 probe_state.set_ready(true, false);
                 tracing::warn!(
@@ -930,6 +934,7 @@ where
                     is_leader = false;
                     last_renewed_at = None;
                     stop_leader_task(&mut active_leader_task, WORKER_STEPDOWN_TIMEOUT).await;
+                    probe_state.clear_metering_auth_config_error();
                     tracing::warn!(
                         event = "leader_stepped_down",
                         reason = "renew_deadline_or_rejection",

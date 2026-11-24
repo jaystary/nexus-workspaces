@@ -189,8 +189,12 @@ where
     /// Attaches the controller's shared [`ProbeState`] so persistent HTTP `401` credential/config
     /// refusals degrade `/readyz` to `503` and increment `/metrics` immediately while keeping
     /// completed UTC hours buffered for replay.
+    ///
+    /// Synchronizes local `auth_config_healthy` from `probe_state` so a newly spawned leader
+    /// reconciler always clears any prior degraded probe state on its first successful flush.
     #[must_use]
     pub fn with_probe_state(mut self, probe_state: ProbeState) -> Self {
+        self.auth_config_healthy = probe_state.is_metering_auth_healthy();
         self.probe_state = Some(probe_state);
         self
     }
@@ -223,12 +227,16 @@ where
     }
 
     fn clear_auth_config_error(&mut self) {
-        if !self.auth_config_healthy {
+        let probe_was_unhealthy = self
+            .probe_state
+            .as_ref()
+            .is_some_and(|p| !p.is_metering_auth_healthy());
+        if let Some(ref probes) = self.probe_state {
+            probes.clear_metering_auth_config_error();
+        }
+        if !self.auth_config_healthy || probe_was_unhealthy {
             self.auth_config_healthy = true;
             self.last_auth_config_error = None;
-            if let Some(ref probes) = self.probe_state {
-                probes.clear_metering_auth_config_error();
-            }
             tracing::info!(
                 event = "metering_auth_config_recovered",
                 task_id = LOCAL_OPERATIONAL_TASK_LABEL,
@@ -836,7 +844,11 @@ where
                         self.clear_auth_config_error();
                     }
                     if err.class() == ErrorClass::Unavailable
-                        || matches!(err, MeteringError::AuthConfigError { .. })
+                        || matches!(
+                            err,
+                            MeteringError::AuthConfigError { .. }
+                                | MeteringError::KernelInvalidResponse { .. }
+                        )
                     {
                         circuit.kernel_unavailable = true;
                     }
@@ -932,7 +944,12 @@ where
             );
             return StreamMeteringOutcome::Deferred { error_code };
         }
-        if err.class() == ErrorClass::Unavailable {
+        // Keep completed UTC hours buffered on transient errors AND on malformed/unrecognized 200
+        // responses (e.g., proxy HTML page or mismatched receipt key), because the kernel may never
+        // have committed the hour and idempotent replay under the exact same key is safe.
+        if err.class() == ErrorClass::Unavailable
+            || matches!(err, MeteringError::KernelInvalidResponse { .. })
+        {
             self.pending.record_deferred_attempt(key, updated_payload);
             let attempts = self.pending.get(key).map_or(1, |e| e.attempts);
             span.set_attribute(KeyValue::new("workspace.outcome", "deferred"));

@@ -3305,7 +3305,14 @@ async fn test_401_workload_chain_keeps_hour_buffered_and_replays_after_recovery(
     let client = make_kernel_client(&cfg);
     let clock = TestClock::at_iso("2026-11-23T15:02:00Z");
 
-    let mut reconciler = MeteringReconciler::new(cfg, discovery, metrics, client, clock).unwrap();
+    let cfg_for_respawn = cfg.clone();
+    let discovery_for_respawn = discovery.clone();
+    let metrics_for_respawn = metrics.clone();
+    let client_for_respawn = client.clone();
+    let clock_for_respawn = TestClock::at_iso("2026-11-23T16:02:00Z");
+
+    let mut reconciler =
+        MeteringReconciler::new(cfg, discovery, metrics.clone(), client, clock).unwrap();
 
     // Wire a live ProbeServer + ProbeState so we verify both Prometheus `/metrics` and `/readyz`!
     let probe_state = workspace_controller::probes::ProbeState::new();
@@ -3402,6 +3409,58 @@ async fn test_401_workload_chain_keeps_hour_buffered_and_replays_after_recovery(
     )
     .unwrap();
 
+    // 4. Leader respawn recovery: if a prior reconciler leaves shared `ProbeState` degraded
+    //    (`503`), a freshly constructed reconciler sharing that `ProbeState` initializes from it
+    //    and restores `/readyz` to `200 OK` on its first successful flush!
+    let bucket_respawn = UtcHourBucket::new(2026, 11, 23, 15).unwrap();
+    metrics.set(
+        "kern",
+        "2026-11-23T15Z",
+        StreamHostMetrics {
+            pods: vec![PodMetricSample {
+                pod_name: "vc-kern-0".to_owned(),
+                task_label: Some("betrieb".to_owned()),
+                ownership: PodOwnership::LayerOwned,
+                cpu_millicore_seconds: 1_100,
+                memory_mib_seconds: 500,
+            }],
+            pvcs: Vec::new(),
+            own_pool_nodes: Vec::new(),
+        },
+    );
+    kernel_srv.set_forced_append_response(Some((
+        "401 Unauthorized",
+        r#"{"refused":"workload-chain"}"#,
+    )));
+    let _ = reconciler.reconcile_hour(bucket_respawn).await.unwrap();
+    assert!(!probe_state.is_metering_auth_healthy());
+    assert!(
+        http_get("/readyz")
+            .await
+            .starts_with("HTTP/1.1 503 Service Unavailable")
+    );
+
+    let mut respawned = MeteringReconciler::new(
+        cfg_for_respawn,
+        discovery_for_respawn,
+        metrics_for_respawn,
+        client_for_respawn,
+        clock_for_respawn,
+    )
+    .unwrap()
+    .with_probe_state(probe_state.clone());
+    assert!(!respawned.auth_config_healthy());
+
+    kernel_srv.set_forced_append_response(None);
+    let rep_respawned = respawned.reconcile_hour(bucket_respawn).await.unwrap();
+    assert_eq!(rep_respawned.accepted, 1);
+    assert!(respawned.auth_config_healthy());
+    assert!(probe_state.is_metering_auth_healthy());
+    assert!(http_get("/readyz").await.starts_with("HTTP/1.1 200 OK"));
+    let prom_respawned = http_get("/metrics").await;
+    assert!(prom_respawned.contains("workspace_metering_auth_config_error_total 3\n"));
+    assert!(prom_respawned.contains("workspace_metering_auth_config_healthy 1\n"));
+
     let _ = probe_stop_tx.send(true);
     probe_srv.join(Duration::from_secs(1)).await;
     kernel_srv.shutdown().await;
@@ -3451,7 +3510,8 @@ async fn test_unknown_400_404_and_307_keep_hour_buffered_while_known_rejections_
     let mut reconciler = MeteringReconciler::new(cfg, discovery, metrics, client, clock).unwrap();
 
     // Point 2: `400 node-call-unknown` (live `9bc016e` before `#138` merges), `400 journal-stale`,
-    // proxy `404`, and redirect `307` MUST ALL keep the completed UTC hour buffered!
+    // `400 usage-overflow`, proxy `404`, redirect `307`, malformed `200 OK` proxy HTML, and
+    // `200 OK` receipt-key mismatch MUST ALL keep the completed UTC hour buffered!
     let buffered_cases = [
         (
             "400 Bad Request",
@@ -3461,8 +3521,17 @@ async fn test_unknown_400_404_and_307_keep_hour_buffered_while_known_rejections_
             "400 Bad Request",
             r#"{"code":"journal-stale","class":"invalid"}"#,
         ),
+        (
+            "400 Bad Request",
+            r#"{"code":"usage-overflow","class":"invalid"}"#,
+        ),
         ("404 Not Found", "not found"),
         ("307 Temporary Redirect", ""),
+        ("200 OK", "<html>proxy captive page</html>"),
+        (
+            "200 OK",
+            r#"{"chain":"betrieb/kern","chain_seq":1,"key":"wrong-receipt-key"}"#,
+        ),
     ];
     for (idx, (status, body)) in buffered_cases.iter().enumerate() {
         kernel_srv.set_forced_append_response(Some((status, body)));

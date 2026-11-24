@@ -32,9 +32,11 @@ use workspace_controller::git::{
     WebhookSecretSet, WebhookServer, WebhookServerConfig, compute_webhook_hmac_header,
 };
 use workspace_controller::leader::{LeaseStore, LeaseStoreError};
+use workspace_controller::probes::ProbeState;
 use workspace_controller::serve::{
     LeaderTaskSpawner, LeaderWorker, ServeSubsystemsConfig, build_in_cluster_leader_spawner,
     compose_leader_spawners, leader_spawner_from_worker, run_serve_with_store_and_leader_task,
+    run_serve_with_store_leader_and_probes,
 };
 use workspace_model::config::ControllerConfig;
 
@@ -809,8 +811,10 @@ async fn full_six_loop_serve_boots_steps_down_reacquires_and_drains_cleanly() {
     let (bound_tx, bound_rx) = oneshot::channel();
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let store_clone = store.clone();
+    let probe_state = ProbeState::new();
+    let probe_for_serve = probe_state.clone();
     let serve_task = tokio::spawn(async move {
-        run_serve_with_store_and_leader_task(
+        run_serve_with_store_leader_and_probes(
             config,
             store_clone,
             async move {
@@ -818,6 +822,7 @@ async fn full_six_loop_serve_boots_steps_down_reacquires_and_drains_cleanly() {
             },
             Some(bound_tx),
             leader_spawner,
+            probe_for_serve,
         )
         .await
     });
@@ -836,7 +841,18 @@ async fn full_six_loop_serve_boots_steps_down_reacquires_and_drains_cleanly() {
     assert_eq!(rz1_status, 200);
     assert!(rz1_body.contains("\"leader\":true"), "body={rz1_body}");
 
-    // 2. Leadership preemption steps down cleanly: all 6 loops stop with 0 dangling tasks.
+    // 1b. Simulate a persistent metering `401` config error while leading: `/readyz` degrades to 503.
+    probe_state.record_metering_auth_config_error();
+    let (rz_deg_status, rz_deg_body) = http_get_status_and_body(probe_addr, "/readyz").await;
+    assert_eq!(rz_deg_status, 503);
+    assert!(
+        rz_deg_body.contains("metering-auth-config-error"),
+        "body={rz_deg_body}"
+    );
+
+    // 2. Leadership preemption steps down cleanly: all 6 loops stop with 0 dangling tasks, AND
+    //    standby `/readyz` clears the leader-scoped metering auth degradation so RollingUpdate
+    //    never deadlocks while `/metrics` preserves the cumulative error counter.
     store.hijack_holder("other-replica-1");
     assert!(
         wait_until(Duration::from_secs(4), || {
@@ -850,6 +866,10 @@ async fn full_six_loop_serve_boots_steps_down_reacquires_and_drains_cleanly() {
     let (rz2_status, rz2_body) = http_get_status_and_body(probe_addr, "/readyz").await;
     assert_eq!(rz2_status, 200);
     assert!(rz2_body.contains("\"leader\":false"), "body={rz2_body}");
+    let (m2_status, m2_body) = http_get_status_and_body(probe_addr, "/metrics").await;
+    assert_eq!(m2_status, 200);
+    assert!(m2_body.contains("workspace_metering_auth_config_error_total 1\n"));
+    assert!(m2_body.contains("workspace_metering_auth_config_healthy 1\n"));
 
     // 3. Once the competing Lease holder releases, all 6 leader loops restart cleanly.
     store.release_holder();

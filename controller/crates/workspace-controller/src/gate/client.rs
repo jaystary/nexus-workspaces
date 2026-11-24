@@ -594,9 +594,9 @@ impl CodeGateResponse {
     ///   the response alone without reading the record back via `/v1/records`).
     /// - `HttpKernelGateClient::evaluate_code_gate` additionally enforces
     ///   `parsed.key == request.canonical_request_key(caller_subject)` so a stored receipt for
-    ///   change A cannot be replayed for change B.
-    /// - `open`, `class`, and `results` are protected in transit only by the authenticated TLS 1.3
-    ///   SPIFFE mTLS channel (`core.kernelSpiffeId`).
+    ///   change A cannot be replayed unchanged as the answer to change B.
+    /// - `key`, `open`, `class`, and `results` are protected in transit only by the authenticated
+    ///   TLS 1.3 SPIFFE mTLS channel (`core.kernelSpiffeId`).
     pub fn verify_signature(
         &self,
         key_list: &CellKeyList,
@@ -1311,8 +1311,10 @@ impl KernelGateClient for HttpKernelGateClient {
         })?;
         parsed.validate()?;
 
-        // Bind the receipt cryptographically to this exact request + caller subject so a stored
-        // open receipt for change A can never be replayed as the answer to change B.
+        // Bind the receipt key to this exact request + caller subject so a stored open receipt
+        // for change A cannot be replayed unchanged as the answer to change B (like `open`,
+        // `class`, and `results`, `parsed.key` is protected in transit by the authenticated TLS
+        // 1.3 SPIFFE mTLS channel while `digest`/`sig` verify the Cell `gate` key signature).
         if parsed.key != expected_key {
             return Err(KernelGateError::ReceiptKeyMismatch);
         }
