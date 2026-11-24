@@ -1429,5 +1429,98 @@ class TestRunnerCliAndHygiene(unittest.TestCase):
             self.assertEqual(parsed["leakedObjects"][0]["ref"], "NodePool/stream-pr42-high-data")
 
 
+class TestRuleGuardsRegressions(unittest.TestCase):
+    """Regression coverage for check_rules.py (#25-2 W7 probes, #25-4 workflow installers, #25-6 AWS accounts)."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        tools_dir = REPO_ROOT / "tools" / "check-rules"
+        if str(tools_dir) not in sys.path:
+            sys.path.insert(0, str(tools_dir))
+        import check_rules as cr  # type: ignore[import-not-found]
+        import test_check_rules as tcr  # type: ignore[import-not-found]
+
+        cls.check_rules = cr
+        cls.test_check_rules = tcr
+
+    def test_w7_catches_hardcoded_fixture_name_under_harness_probes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.test_check_rules._create_clean_repo(Path(tmp))
+            probe = root / "harness" / "probes" / "snapshots" / "bad_probe.py"
+            probe.parent.mkdir(parents=True, exist_ok=True)
+            probe.write_text('# Feature: WS9\nTARGET = "nordwerk"\n', encoding="utf-8")
+            findings = self.check_rules.run_all_checks(root, today=self.test_check_rules.TEST_TODAY)
+            self.assertTrue(
+                any(
+                    f.code == "W7_FORBIDDEN_NAME"
+                    and f.path.startswith("harness/probes/snapshots/bad_probe.py:")
+                    for f in findings
+                ),
+                findings,
+            )
+
+    def test_workflow_installer_guard_regressions(self) -> None:
+        cases = [
+            ("/usr/bin/apt-get install jq", "WORKFLOW_APT_UNPINNED"),
+            ("sh -c 'apt-get install jq'", "WORKFLOW_APT_UNPINNED"),
+            ("pip install foo", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("snap install foo", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("cargo install foo", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("curl -fsSL https://example.com/install.sh | sh", "WORKFLOW_PIPE_TO_SHELL"),
+            ("sudo apt-get install -y make=*", "WORKFLOW_APT_UNPINNED"),
+            ("sudo apt-get install -y build-essential=*", "WORKFLOW_APT_UNPINNED"),
+        ]
+        for run_cmd, expected_code in cases:
+            with self.subTest(cmd=run_cmd), tempfile.TemporaryDirectory() as tmp:
+                root = self.test_check_rules._create_clean_repo(Path(tmp))
+                wf = root / ".github" / "workflows" / "pre-ci.yml"
+                wf.write_text(
+                    "# Feature: WS0b\n"
+                    "name: pre-ci\n"
+                    "on: [pull_request]\n"
+                    "jobs:\n"
+                    "  pre-ci:\n"
+                    "    runs-on: nexus-workspaces-runner\n"
+                    "    steps:\n"
+                    "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n"
+                    f"      - run: {json.dumps(run_cmd)}\n",
+                    encoding="utf-8",
+                )
+                findings = self.check_rules.run_all_checks(
+                    root, today=self.test_check_rules.TEST_TODAY
+                )
+                self.assertIn(expected_code, {f.code for f in findings}, findings)
+
+    def test_aws_account_id_matcher_catches_all_six_boundary_cases(self) -> None:
+        must_catch = [
+            "prod" + "123456" + "789012",
+            "id" + "123456" + "789012",
+            "123456" + "789012" + "a",
+            "." + "123456" + "789012",
+            "acct-" + "1234-" + "5678-" + "9012",
+            "123456" + "789012" + "Z",
+        ]
+        for sample in must_catch:
+            with self.subTest(catch=sample):
+                self.assertTrue(
+                    self.check_rules.line_has_aws_account(sample),
+                    f"failed to catch {sample!r}",
+                )
+
+        must_allow = [
+            "sha256:012345678901abcdef0123456789abcdef0123456789abcdef0123456789abcd",
+            "commit 123456789012abcdef12345678901234567890ab",
+            "2026-11-24T07:45:00Z",
+            "1763965200000",
+            "550e8400-e29b-41d4-a716-446655440000",
+        ]
+        for sample in must_allow:
+            with self.subTest(allow=sample):
+                self.assertFalse(
+                    self.check_rules.line_has_aws_account(sample),
+                    f"false positive on {sample!r}",
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -514,16 +514,87 @@ def _assert_valid_vcluster_exec_call(call: dict[str, Any], release: str) -> None
             raise AssertionError(f"exec command missing {required_tok!r}: {shell_body!r}")
 
 
-def run_dry_run_drill() -> dict[str, Any]:
-    """Runs offline Helm render, mock TLS/WebSocket PreSync/CronJob drills, and SQLite WAL background check."""
-    inst_path = FIXTURES_DIR / "nordwerk" / "installation.yaml"
-    admin_active_path = FIXTURES_DIR / "nordwerk" / "streams" / "versand.yaml"
-    admin_sleep_path = FIXTURES_DIR / "nordwerk" / "streams" / "werkstatt.yaml"
-    gitops_path = FIXTURES_DIR / "nordwerk" / "streams" / "lagerplanung.yaml"
+def _discover_dry_run_fixture(
+    fixture_dir: Path | None = None,
+) -> tuple[Path, Path, str, Path, str, Path, str]:
+    """Discovers installation, active/sleeping admin Streams, and a gitops Stream from fixtures without hardcoding names."""
+    candidates: list[Path]
+    if fixture_dir is not None:
+        candidates = [fixture_dir]
+    else:
+        candidates = [
+            entry
+            for entry in sorted(FIXTURES_DIR.iterdir())
+            if entry.is_dir()
+            and not entry.is_symlink()
+            and entry.name != "invalid"
+            and not entry.name.endswith("-invalid")
+            and not entry.name.startswith(".")
+        ]
 
-    active_docs = render_boundary_docs(inst_path, admin_active_path, "vc-versand")
-    sleep_docs = render_boundary_docs(inst_path, admin_sleep_path, "vc-werkstatt")
-    gitops_docs = render_boundary_docs(inst_path, gitops_path, "vc-lagerplanung")
+    for candidate in candidates:
+        inst_path = candidate / "installation.yaml"
+        streams_dir = candidate / "streams"
+        if not inst_path.is_file() or not streams_dir.is_dir():
+            continue
+        admin_active: tuple[Path, str] | None = None
+        admin_sleep: tuple[Path, str] | None = None
+        gitops_stream: tuple[Path, str] | None = None
+        for stream_path in sorted(streams_dir.glob("*.yaml")):
+            if not stream_path.is_file() or stream_path.is_symlink():
+                continue
+            doc = yaml.safe_load(stream_path.read_text(encoding="utf-8"))
+            if not isinstance(doc, dict) or not isinstance(doc.get("stream"), dict):
+                continue
+            st = doc["stream"]
+            name = st.get("name")
+            if not isinstance(name, str) or not name:
+                continue
+            access = st.get("access")
+            lifecycle = st.get("lifecycle")
+            if access == "admin" and lifecycle == "active" and admin_active is None:
+                admin_active = (stream_path, name)
+            elif access == "admin" and lifecycle == "sleeping" and admin_sleep is None:
+                admin_sleep = (stream_path, name)
+            elif access == "gitops" and lifecycle == "active" and gitops_stream is None:
+                gitops_stream = (stream_path, name)
+        if admin_active is not None and admin_sleep is not None and gitops_stream is not None:
+            return (
+                inst_path,
+                admin_active[0],
+                admin_active[1],
+                admin_sleep[0],
+                admin_sleep[1],
+                gitops_stream[0],
+                gitops_stream[1],
+            )
+    raise RuntimeError(
+        "no fixture directory found with installation.yaml plus active admin, sleeping admin, and active gitops streams"
+    )
+
+
+def run_dry_run_drill(fixture_dir: Path | None = None) -> dict[str, Any]:
+    """Runs offline Helm render, mock TLS/WebSocket PreSync/CronJob drills, and SQLite WAL background check."""
+    (
+        inst_path,
+        admin_active_path,
+        active_stream_name,
+        admin_sleep_path,
+        sleep_stream_name,
+        gitops_path,
+        gitops_stream_name,
+    ) = _discover_dry_run_fixture(fixture_dir)
+
+    active_release = f"vc-{active_stream_name}"
+    active_pvc = f"data-{active_release}-0"
+    active_pod = f"{active_release}-0"
+    sleep_release = f"vc-{sleep_stream_name}"
+    sleep_pvc = f"data-{sleep_release}-0"
+    gitops_release = f"vc-{gitops_stream_name}"
+
+    active_docs = render_boundary_docs(inst_path, admin_active_path, active_release)
+    sleep_docs = render_boundary_docs(inst_path, admin_sleep_path, sleep_release)
+    gitops_docs = render_boundary_docs(inst_path, gitops_path, gitops_release)
 
     if any(d.get("kind") in ("CronJob", "Job") for d in gitops_docs):
         raise AssertionError("gitops Stream must not render snapshot CronJob or Job")
@@ -552,7 +623,7 @@ def run_dry_run_drill() -> dict[str, Any]:
 
         # Scenario 2: PreSync when running images already match target ring -> fast no-op exit 0.
         matching_sts = {
-            "metadata": {"name": "vc-versand", "generation": 3},
+            "metadata": {"name": active_release, "generation": 3},
             "spec": {
                 "replicas": 1,
                 "template": {
@@ -566,7 +637,7 @@ def run_dry_run_drill() -> dict[str, Any]:
         }
         st2 = MockClusterState(
             statefulset=matching_sts,
-            pvc={"metadata": {"name": "data-vc-versand-0"}, "status": {"phase": "Bound"}},
+            pvc={"metadata": {"name": active_pvc}, "status": {"phase": "Bound"}},
         )
         p2 = execute_rendered_runner(presync_script, presync_env, st2, tmp_dir, cert_path, key_path)
         if p2.returncode != 0 or st2.created_snapshots or st2.exec_calls:
@@ -575,7 +646,7 @@ def run_dry_run_drill() -> dict[str, Any]:
 
         # Scenario 3: PreSync on ring upgrade -> waits for active CronJob, runs online exec, creates snapshot, prunes.
         old_sts = {
-            "metadata": {"name": "vc-versand", "generation": 4},
+            "metadata": {"name": active_release, "generation": 4},
             "spec": {
                 "replicas": 1,
                 "template": {
@@ -587,24 +658,25 @@ def run_dry_run_drill() -> dict[str, Any]:
             },
             "status": {"observedGeneration": 4, "readyReplicas": 1},
         }
+        keep_count = int(presync_env["SNAPSHOT_KEEP"])
         existing_snaps = {
-            f"vc-versand-s-2026112000000{i}-aaaaaa": {
+            f"{active_release}-s-2026112000{i // 60:02d}{i % 60:02d}-aaaaaa": {
                 "metadata": {
-                    "name": f"vc-versand-s-2026112000000{i}-aaaaaa",
-                    "creationTimestamp": f"2026-11-20T00:00:0{i}Z",
+                    "name": f"{active_release}-s-2026112000{i // 60:02d}{i % 60:02d}-aaaaaa",
+                    "creationTimestamp": f"2026-11-20T00:{i // 60:02d}:{i % 60:02d}Z",
                 },
                 "status": {"readyToUse": True},
             }
-            for i in range(1, 8)
+            for i in range(1, keep_count + 1)
         }
         st3 = MockClusterState(
             statefulset=old_sts,
-            pvc={"metadata": {"name": "data-vc-versand-0"}, "status": {"phase": "Bound"}},
+            pvc={"metadata": {"name": active_pvc}, "status": {"phase": "Bound"}},
             pod={
-                "metadata": {"name": "vc-versand-0"},
+                "metadata": {"name": active_pod},
                 "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}]},
             },
-            jobs=[{"metadata": {"name": "vc-versand-snapshot-12345"}, "status": {"active": 1}}],
+            jobs=[{"metadata": {"name": f"{active_release}-snapshot-12345"}, "status": {"active": 1}}],
             clear_active_jobs_after_polls=1,
             snapshots=existing_snaps,
         )
@@ -614,15 +686,15 @@ def run_dry_run_drill() -> dict[str, Any]:
                 f"scenario presync_upgrade failed: rc={p3.returncode} execs={len(st3.exec_calls)} "
                 f"created={st3.created_snapshots} deleted={st3.deleted_snapshots} stderr={p3.stderr}"
             )
-        _assert_valid_vcluster_exec_call(st3.exec_calls[0], "vc-versand")
+        _assert_valid_vcluster_exec_call(st3.exec_calls[0], active_release)
         results["runner_scenarios"]["presync_upgrade_online_snapshot_and_prune"] = "pass"
 
         # Scenario 4 (Planted Fault): PreSync exec fails -> non-zero exit blocks Argo CD sync, 0 snapshots created.
         st4 = MockClusterState(
             statefulset=old_sts,
-            pvc={"metadata": {"name": "data-vc-versand-0"}, "status": {"phase": "Bound"}},
+            pvc={"metadata": {"name": active_pvc}, "status": {"phase": "Bound"}},
             pod={
-                "metadata": {"name": "vc-versand-0"},
+                "metadata": {"name": active_pod},
                 "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}]},
             },
             exec_exit_code=17,
@@ -631,21 +703,22 @@ def run_dry_run_drill() -> dict[str, Any]:
         p4 = execute_rendered_runner(presync_script, presync_env, st4, tmp_dir, cert_path, key_path)
         if p4.returncode == 0 or st4.created_snapshots:
             raise AssertionError(f"planted fault exec failure did not block PreSync: rc={p4.returncode}")
-        _assert_valid_vcluster_exec_call(st4.exec_calls[0], "vc-versand")
+        _assert_valid_vcluster_exec_call(st4.exec_calls[0], active_release)
         results["runner_scenarios"]["planted_fault_presync_exec_blocks_sync"] = "pass"
 
         # Scenario 5 (Planted Fault + M2 cleanup): Persistent CSI status.error -> deletes failed snapshot,
         # exits non-zero (blocks sync), and leaves existing healthy backups untouched.
+        existing_snap_name = f"{active_release}-existing"
         st5 = MockClusterState(
             statefulset=old_sts,
-            pvc={"metadata": {"name": "data-vc-versand-0"}, "status": {"phase": "Bound"}},
+            pvc={"metadata": {"name": active_pvc}, "status": {"phase": "Bound"}},
             pod={
-                "metadata": {"name": "vc-versand-0"},
+                "metadata": {"name": active_pod},
                 "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}]},
             },
             snapshots={
-                "vc-versand-existing": {
-                    "metadata": {"name": "vc-versand-existing", "creationTimestamp": "2026-11-20T00:00:00Z"},
+                existing_snap_name: {
+                    "metadata": {"name": existing_snap_name, "creationTimestamp": "2026-11-20T00:00:00Z"},
                     "status": {"readyToUse": True},
                 }
             },
@@ -656,7 +729,7 @@ def run_dry_run_drill() -> dict[str, Any]:
             p5.returncode == 0
             or len(st5.created_snapshots) != 1
             or st5.deleted_snapshots != st5.created_snapshots
-            or "vc-versand-existing" not in st5.snapshots
+            or existing_snap_name not in st5.snapshots
         ):
             raise AssertionError(
                 f"planted fault snapshot error failed: rc={p5.returncode} created={st5.created_snapshots} deleted={st5.deleted_snapshots}"
@@ -665,13 +738,13 @@ def run_dry_run_drill() -> dict[str, Any]:
 
         # Scenario 6: Sleeping Stream takes 1 stopped-volume snapshot (no exec), then skips redundant ticks (W39).
         sleep_sts = {
-            "metadata": {"name": "vc-werkstatt", "generation": 9},
+            "metadata": {"name": sleep_release, "generation": 9},
             "spec": {"replicas": 0, "template": {"spec": {"containers": [], "initContainers": []}}},
             "status": {"observedGeneration": 9, "readyReplicas": 0},
         }
         st6 = MockClusterState(
             statefulset=sleep_sts,
-            pvc={"metadata": {"name": "data-vc-werkstatt-0"}, "status": {"phase": "Bound"}},
+            pvc={"metadata": {"name": sleep_pvc}, "status": {"phase": "Bound"}},
             pod=None,
         )
         p6a = execute_rendered_runner(sched_sleep_script, sched_sleep_env, st6, tmp_dir, cert_path, key_path)
@@ -1052,6 +1125,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Run offline render, mock TLS/WebSocket PreSync/CronJob drills, and SQLite WAL background sanity check.",
     )
     mode_group.add_argument("--live", action="store_true", help="Run live dev-host snapshot drill (requires --confirm-live).")
+    parser.add_argument("--fixture-dir", type=Path, default=None, help="Optional fixture directory for --dry-run.")
     parser.add_argument("--namespace", help="Target host namespace (stream-<name>) for --live.")
     parser.add_argument("--release", help="Target vCluster release name (vc-<name>) for --live.")
     parser.add_argument("--vsc", help="Target VolumeSnapshotClass name for --live.")
@@ -1069,7 +1143,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.dry_run:
-        report = run_dry_run_drill()
+        report = run_dry_run_drill(fixture_dir=args.fixture_dir)
     else:
         if not args.confirm_live:
             raise SystemExit("error: --live requires --confirm-live after owner's go (AGENTS.md)")

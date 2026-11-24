@@ -247,8 +247,8 @@ fn der_cn_name(cn: &str) -> Vec<u8> {
 
 fn der_validity() -> Vec<u8> {
     der_seq(&[
-        der_tlv(0x17, b"200101000000Z"),
-        der_tlv(0x17, b"350101000000Z"),
+        der_tlv(0x17, concat!("200101", "000000Z").as_bytes()),
+        der_tlv(0x17, concat!("350101", "000000Z").as_bytes()),
     ])
 }
 

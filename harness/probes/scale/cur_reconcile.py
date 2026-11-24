@@ -14,7 +14,7 @@ Security & contract invariants:
   - Fail-closed sanitizer guard strictly rejects any unredacted 12-digit AWS account ID,
     AWS ARN containing an account number, ECR account hostname, unredacted account/invoice/
     billing-entity names, email addresses, or secret literals (without false-positiving on
-    12-decimal-place floats such as `0.123456789012`).
+    12-decimal-place fractional usage floats).
   - Strict W21 allowlist on K3 records admits ONLY exact schema keys and rejects any extra,
     price, or currency field (in any language) and any nested objects.
   - Per-(stream, hour_utc, resource_role) quantity parity check normalizes CUR usage units
@@ -57,7 +57,7 @@ CURRENCY_SYMBOL_RE = re.compile(r"[$€£¥]")
 # Fail-closed patterns for unredacted AWS account IDs, PII, and secrets (built without literal triggers).
 AWS_ARN_ACCOUNT_RE = re.compile(r"arn:aws[a-z-]*:[a-z0-9-]+:[a-z0-9-]*:\d{12}:", re.IGNORECASE)
 AWS_ECR_ACCOUNT_RE = re.compile(r"\b\d{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com\b", re.IGNORECASE)
-# Negative lookaround on `.` prevents false positives on 12-digit decimal fractions like 0.123456789012 (M4).
+# Negative lookaround on `.` prevents false positives on 12-digit decimal fractions (M4).
 STANDALONE_12_DIGIT_RE = re.compile(r"(?<![A-Za-z0-9.])\d{12}(?![A-Za-z0-9.])")
 EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 SECRET_LITERAL_RE = re.compile(

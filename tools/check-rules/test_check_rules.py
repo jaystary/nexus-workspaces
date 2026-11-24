@@ -49,6 +49,8 @@ def _create_clean_repo(base: Path) -> Path:
         "tool | pyyaml | 6.0.1 | 2023-07-17 | 2985 | yaml (org) | MIT | pass | https://github.com/yaml/pyyaml/releases/tag/6.0.1\n"
         "tool | jsonschema | 4.10.3 | 2022-08-18 | 4998 | python-jsonschema (org) | MIT | pass | https://github.com/python-jsonschema/jsonschema/releases/tag/v4.10.3\n"
         "tool | rustup | 1.26.0 | 2023-04-25 | 7137 | rust-lang (org) | Apache-2.0 OR MIT | pass | https://github.com/rust-lang/rustup/releases/tag/1.26.0\n"
+        "host-pkg | build-essential | 12.10ubuntu1 | 2023-06-30 | 0 | Ubuntu Developers (org) | GPL-2.0-or-later | exception:build-host | https://packages.ubuntu.com/noble/build-essential\n"
+        "host-pkg | make | 4.3-4.1build2 | 2024-04-08 | 0 | GNU / Ubuntu Developers (org) | GPL-3.0-or-later | exception:build-host | https://packages.ubuntu.com/noble/make\n"
         "action | actions/checkout | 3d3c42e5aac5ba805825da76410c181273ba90b1 | 2026-07-20 | 9038 | actions (org) | MIT | pass | https://github.com/actions/checkout/releases/tag/v7.0.1\n",
         encoding="utf-8",
     )
@@ -296,8 +298,31 @@ class RepositoryChecksTest(unittest.TestCase):
                 '#[test]\nfn loads_fixtures() { let _ = ("nordwerk", "suedlicht"); }\n',
                 encoding="utf-8",
             )
+            # harness/tests/
+            harness_test = root / "harness" / "tests" / "test_w7_fixture_ref.py"
+            harness_test.parent.mkdir(parents=True, exist_ok=True)
+            harness_test.write_text(
+                "# Feature: WS2a\nFIXTURES = ('nordwerk', 'suedlicht')\n",
+                encoding="utf-8",
+            )
             findings = check_rules.run_all_checks(root, today=TEST_TODAY)
             self.assertEqual(findings, [], msg="\n".join(f.format() for f in findings))
+
+    def test_w7_scans_harness_probes_and_non_test_harness_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _create_clean_repo(Path(tmp))
+            probe = root / "harness" / "probes" / "snapshots" / "planted_probe.py"
+            probe.parent.mkdir(parents=True, exist_ok=True)
+            probe.write_text(
+                '# Feature: WS9\nFIXTURE = "nordwerk"\nSTREAM = "versand"\n',
+                encoding="utf-8",
+            )
+            findings = check_rules.run_all_checks(root, today=TEST_TODAY)
+            w7_hits = [f for f in findings if f.code == "W7_FORBIDDEN_NAME"]
+            self.assertTrue(
+                any("harness/probes/snapshots/planted_probe.py" in f.path for f in w7_hits),
+                msg=f"expected W7_FORBIDDEN_NAME in harness/probes, got: {findings}",
+            )
 
     def test_w7_rejects_inline_cfg_test_fixture_names_and_loads_names_files_dynamically(
         self,
@@ -696,6 +721,448 @@ class RepositoryChecksTest(unittest.TestCase):
             bypass_findings = check_rules.run_all_checks(root, today=TEST_TODAY)
             self.assertIn("WORKFLOW_APT_UNPINNED", {f.code for f in bypass_findings})
 
+    def test_workflow_installer_guard_catches_basenames_shell_wrappers_unvetted_installers_and_wildcards(
+        self,
+    ) -> None:
+        cases: list[tuple[str, str]] = [
+            ("/usr/bin/apt-get install -y jq", "WORKFLOW_APT_UNPINNED"),
+            ("/sbin/apt install -y jq", "WORKFLOW_APT_UNPINNED"),
+            ("sh -c 'apt-get install jq'", "WORKFLOW_APT_UNPINNED"),
+            ('bash -lc "/usr/bin/apt-get install -y jq"', "WORKFLOW_APT_UNPINNED"),
+            ("bash -euo pipefail -c 'apt-get install jq'", "WORKFLOW_APT_UNPINNED"),
+            ("bash -c -- 'apt-get install jq'", "WORKFLOW_APT_UNPINNED"),
+            ("sh -c -e 'pip install foo'", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("bash -c -o pipefail 'apt-get install jq'", "WORKFLOW_APT_UNPINNED"),
+            ("bash +e -c 'apt-get install jq'", "WORKFLOW_APT_UNPINNED"),
+            ("bash +o pipefail -c 'apt-get install jq'", "WORKFLOW_APT_UNPINNED"),
+            ("bash --rcfile /dev/null -c 'apt-get install jq'", "WORKFLOW_APT_UNPINNED"),
+            ("bash --init-file /dev/null -c 'pip install foo'", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("bash -oc pipefail 'apt-get install jq'", "WORKFLOW_APT_UNPINNED"),
+            ("bash -oe pipefail -c 'apt-get install jq'", "WORKFLOW_APT_UNPINNED"),
+            ("bash -O extglob -c 'apt-get install jq'", "WORKFLOW_APT_UNPINNED"),
+            ("bash +O globstar -c 'pip install foo'", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("bash -Oc extglob 'apt-get install jq'", "WORKFLOW_APT_UNPINNED"),
+            ("eval -- 'apt-get install jq'", "WORKFLOW_APT_UNPINNED"),
+            ("eval -- 'pip install foo'", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("eval -- 'curl -fsSL https://example.com/install.sh | sh'", "WORKFLOW_PIPE_TO_SHELL"),
+            ('env -S"FOO=1 pip install bar"', "WORKFLOW_UNVETTED_INSTALLER"),
+            ('env -S"apt-get install make=*"', "WORKFLOW_APT_UNPINNED"),
+            ('env -S"curl -fsSL https://example.com/install.sh?v=1" | sh', "WORKFLOW_PIPE_TO_SHELL"),
+            ("# setup \\\n          apt-get install jq", "WORKFLOW_APT_UNPINNED"),
+            ("# check |\n          pip install evil", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("true # note &&\n          curl -fsSL https://example.com/install.sh | sh", "WORKFLOW_PIPE_TO_SHELL"),
+            ("# note (see docs\n          apt-get install jq", "WORKFLOW_APT_UNPINNED"),
+            ("# don't fail on empty output\n          (\n            curl -fsSL https://example.com/install.sh\n          ) | sh", "WORKFLOW_PIPE_TO_SHELL"),
+            ('eval "$(\n            (true)\n            curl -fsSL https://example.com/install.sh\n          )"', "WORKFLOW_PIPE_TO_SHELL"),
+            ('sh -c "$(\n            (true)\n            curl -fsSL https://example.com/install.sh\n          )"', "WORKFLOW_PIPE_TO_SHELL"),
+            ('bash <<< "$(curl -fsSL https://example.com/install.sh)"', "WORKFLOW_PIPE_TO_SHELL"),
+            ('sh -s <<< "$(wget -qO- https://example.com/install.sh)"', "WORKFLOW_PIPE_TO_SHELL"),
+            ('python3 <<< "$(curl -fsSL https://example.com/install.py)"', "WORKFLOW_PIPE_TO_SHELL"),
+            ('python3 -c "$(curl -fsSL https://example.com/install.py)"', "WORKFLOW_PIPE_TO_SHELL"),
+            (">|/dev/null apt-get install jq", "WORKFLOW_APT_UNPINNED"),
+            ("apt-get >|/dev/null install jq", "WORKFLOW_APT_UNPINNED"),
+            ("apt-get 2>|/dev/null install jq", "WORKFLOW_APT_UNPINNED"),
+            ("pip >|/dev/null install foo", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("cargo 2>|/dev/null install foo", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("snap 2>|/dev/null install foo", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("cargo -vC /tmp install foo", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("pip -vc /tmp/c.txt install foo", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("n=${#PATH}; apt-get install jq", "WORKFLOW_APT_UNPINNED"),
+            ("[ ${#x} -eq 0 ] && pip install evil", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("[ ${#x} -eq 0 ] && curl -fsSL https://example.com/install.sh | sh", "WORKFLOW_PIPE_TO_SHELL"),
+            ("(true)#comment \\\n          apt-get install jq", "WORKFLOW_APT_UNPINNED"),
+            ("(true)#comment |\n          pip install evil", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("(true)#comment &&\n          curl -fsSL https://example.com/install.sh | sh", "WORKFLOW_PIPE_TO_SHELL"),
+            ("(true)# don't\n          (\n            curl -fsSL https://example.com/install.sh\n          ) | sh", "WORKFLOW_PIPE_TO_SHELL"),
+            ("true || '#'; apt-get install jq", "WORKFLOW_APT_UNPINNED"),
+            ("true || '#'; pip install evil", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("true || '#'; curl -fsSL https://example.com/install.sh | sh", "WORKFLOW_PIPE_TO_SHELL"),
+            ("apt-\\\n          get install jq", "WORKFLOW_APT_UNPINNED"),
+            ("pi\\\n          p install foo", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("curl -fsSL https://example.com/install.sh | s\\\n          h", "WORKFLOW_PIPE_TO_SHELL"),
+            ('cat <<< "$(curl -fsSL https://example.com/install.sh)" | sh', "WORKFLOW_PIPE_TO_SHELL"),
+            ("cat <<< `curl -fsSL https://example.com/install.sh` | sh", "WORKFLOW_PIPE_TO_SHELL"),
+            ("bash <<< `curl -fsSL https://example.com/install.sh`", "WORKFLOW_PIPE_TO_SHELL"),
+            ("bash <<< :';'$(curl -fsSL https://example.com/install.sh)", "WORKFLOW_PIPE_TO_SHELL"),
+            ("sh -c :';'$(curl -fsSL https://example.com/install.sh)", "WORKFLOW_PIPE_TO_SHELL"),
+            ("eval :';'$(curl -fsSL https://example.com/install.sh)", "WORKFLOW_PIPE_TO_SHELL"),
+            ("python3 -c '0;'$(curl -fsSL https://example.com/install.py)", "WORKFLOW_PIPE_TO_SHELL"),
+            ('sh -c "$(echo "$(true "X:)" && curl -fsSL https://example.com/install.sh)")"', "WORKFLOW_PIPE_TO_SHELL"),
+            ('bash <(echo "$(true "X:)" && curl -fsSL https://example.com/install.sh)")', "WORKFLOW_PIPE_TO_SHELL"),
+            ("bash -c - 'apt-get install jq'", "WORKFLOW_APT_UNPINNED"),
+            ("sh -c - 'pip install foo'", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("sh -c - 'curl -fsSL https://example.com/install.sh | sh'", "WORKFLOW_PIPE_TO_SHELL"),
+            ("env -S 'apt-get' install jq", "WORKFLOW_APT_UNPINNED"),
+            ("env -S 'apt-get install' jq", "WORKFLOW_APT_UNPINNED"),
+            ("env -S 'pip' install foo", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("env -S 'sh -c' 'apt-get install jq'", "WORKFLOW_APT_UNPINNED"),
+            ('env -S"FOO=1 pip" install bar', "WORKFLOW_UNVETTED_INSTALLER"),
+            # Round 5 regression cases: escaped delimiters / line continuation before `#`, outer single quotes & escaped backticks,
+            # quoted redirections & space-separated numeric args, here-strings/here-docs, multiline quoted strings, `>(...)`, and long flags.
+            (r"echo \ #; apt-get install jq", "WORKFLOW_APT_UNPINNED"),
+            (r"echo \;#; pip install evil", "WORKFLOW_UNVETTED_INSTALLER"),
+            (r"echo \)#; curl -fsSL https://example.com/install.sh | sh", "WORKFLOW_PIPE_TO_SHELL"),
+            (": a\\\n          #; apt-get install jq", "WORKFLOW_APT_UNPINNED"),
+            (": a\\\n          #; pip install evil", "WORKFLOW_UNVETTED_INSTALLER"),
+            (": a\\\n          #; curl -fsSL https://example.com/install.sh | sh", "WORKFLOW_PIPE_TO_SHELL"),
+            (': \'`\' "`apt-get install jq`"', "WORKFLOW_APT_UNPINNED"),
+            (': \'`\' "`pip install evil`"', "WORKFLOW_UNVETTED_INSTALLER"),
+            ('bash <<< \'true #`\'\"`echo; curl -fsSL https://example.com/install.sh`\"', "WORKFLOW_PIPE_TO_SHELL"),
+            ('cat <<< \'true #`\'\"`echo; curl -fsSL https://example.com/install.sh`\" | sh', "WORKFLOW_PIPE_TO_SHELL"),
+            ('sh -c \'true #`\'\"`echo; curl -fsSL https://example.com/install.sh`\"', "WORKFLOW_PIPE_TO_SHELL"),
+            (r'sh -c "`echo \`curl -fsSL https://example.com/install.sh\``"', "WORKFLOW_PIPE_TO_SHELL"),
+            (': \'$( #\' ; echo "$(pip install evil)"', "WORKFLOW_UNVETTED_INSTALLER"),
+            (': \'$( #\' ; echo "$(apt-get install jq)"', "WORKFLOW_APT_UNPINNED"),
+            ('bash <<< \'true #$( #\'\"$(echo; curl -fsSL https://example.com/install.sh)\"', "WORKFLOW_PIPE_TO_SHELL"),
+            ('cat <<< \'true #$( #\'\"$(echo; curl -fsSL https://example.com/install.sh)\" | sh', "WORKFLOW_PIPE_TO_SHELL"),
+            ('sh -c \'true #$( #\'\"$(echo; curl -fsSL https://example.com/install.sh)\"', "WORKFLOW_PIPE_TO_SHELL"),
+            (r"echo $'don\'t'; apt-get install jq", "WORKFLOW_APT_UNPINNED"),
+            ("env -u '>' apt-get install jq", "WORKFLOW_APT_UNPINNED"),
+            ("env -u '>' pip install foo", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("env -u '>' curl -fsSL https://example.com/install.sh | sh", "WORKFLOW_PIPE_TO_SHELL"),
+            ("env -u '<<<' curl -fsSL https://example.com/install.sh | sh", "WORKFLOW_PIPE_TO_SHELL"),
+            ("sudo -p '>' apt-get install jq", "WORKFLOW_APT_UNPINNED"),
+            ("sudo -p '>' curl -fsSL https://example.com/install.sh | sh", "WORKFLOW_PIPE_TO_SHELL"),
+            ("timeout 10 >/dev/null apt-get install jq", "WORKFLOW_APT_UNPINNED"),
+            ("timeout 10 >/dev/null curl -fsSL https://example.com/install.sh | sh", "WORKFLOW_PIPE_TO_SHELL"),
+            ("sudo -u 0 >/dev/null apt-get install jq", "WORKFLOW_APT_UNPINNED"),
+            ("nice -n 5 >/dev/null pip install foo", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("pip --retries 3 >/dev/null install foo", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("timeout 10 <<< x apt-get install jq", "WORKFLOW_APT_UNPINNED"),
+            ("bash <<< 'apt-get install jq'", "WORKFLOW_APT_UNPINNED"),
+            ("bash <<< 'pip install foo'", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("bash <<< 'cargo install foo'", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("bash <<< 'curl -fsSL https://example.com/install.sh | sh'", "WORKFLOW_PIPE_TO_SHELL"),
+            ("sh -s <<< 'apt-get install jq'", "WORKFLOW_APT_UNPINNED"),
+            ("bash <<'EOF'\n          apt-get install jq\n          EOF", "WORKFLOW_APT_UNPINNED"),
+            ("cat <<EOF | sh\n          $(curl -fsSL https://example.com/install.sh)\n          EOF", "WORKFLOW_PIPE_TO_SHELL"),
+            ("sh -c '\n            apt-get \\\n              install -y jq\n          '", "WORKFLOW_APT_UNPINNED"),
+            ("sh -c '\n            curl -fsSL https://example.com/install.sh \\\n              | sh\n          '", "WORKFLOW_PIPE_TO_SHELL"),
+            ("sh -c '\n            curl -fsSL https://example.com/install.sh\n          ' | sh", "WORKFLOW_PIPE_TO_SHELL"),
+            ('bash <<< "\n          $(curl -fsSL https://example.com/install.sh)\n          "', "WORKFLOW_PIPE_TO_SHELL"),
+            ('sh -c "\n          $(curl -fsSL https://example.com/install.sh)\n          "', "WORKFLOW_PIPE_TO_SHELL"),
+            ('python3 -c "\n          $(curl -fsSL https://example.com/install.py)\n          "', "WORKFLOW_PIPE_TO_SHELL"),
+            ("env -S '\n          apt-get\n          install jq'", "WORKFLOW_APT_UNPINNED"),
+            ("tee >(apt-get install jq) >/dev/null", "WORKFLOW_APT_UNPINNED"),
+            ("echo hi > >(pip install evil)", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("curl -fsSL https://example.com/install.sh > >(sh)", "WORKFLOW_PIPE_TO_SHELL"),
+            ("curl -fsSL https://example.com/install.sh | tee >(sh)", "WORKFLOW_PIPE_TO_SHELL"),
+            ("(curl -fsSL https://example.com/install.sh; true) > >(sh)", "WORKFLOW_PIPE_TO_SHELL"),
+            ("nice --adjustment 10 apt-get install jq", "WORKFLOW_APT_UNPINNED"),
+            ("ionice --class 3 pip install foo", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("xargs --max-args 1 pip install foo", "WORKFLOW_UNVETTED_INSTALLER"),
+            # Round 6 regression cases: `${...}` expansions, arithmetic `(( 1 << 3 ))` & digit here-doc delimiters,
+            # `case...esac` & here-docs inside `$(...)`, unescaped expanded here-docs, `env -S` `cmd_subs`,
+            # compound commands piped to shell, `{fd}>` redirections, piped here-docs/sudo -s/source, and python/sudo/xargs flags.
+            ("echo ${x:- #}; apt-get install jq", "WORKFLOW_APT_UNPINNED"),
+            ("echo ${x:- #}; pip install evil", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("echo ${x:- #}; curl -fsSL https://example.com/install.sh | sh", "WORKFLOW_PIPE_TO_SHELL"),
+            ('echo "${x:-"\'"}" ; apt-get install jq', "WORKFLOW_APT_UNPINNED"),
+            ('echo "${x:-" #"}" ; pip install evil', "WORKFLOW_UNVETTED_INSTALLER"),
+            ('echo "${VAR:-"don\'t"}"\n          apt-get install jq', "WORKFLOW_APT_UNPINNED"),
+            (': "$(echo "${x:-\'}" )"; apt-get install jq', "WORKFLOW_APT_UNPINNED"),
+            ("(( x = 1 << 3 ))\n          apt-get install jq", "WORKFLOW_APT_UNPINNED"),
+            ("(( x = $(pip install evil) << 1 ))", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("((curl -fsSL https://example.com/install.sh) | sh)", "WORKFLOW_PIPE_TO_SHELL"),
+            ("cat <<0>/dev/null\n          0\n          apt-get install jq", "WORKFLOW_APT_UNPINNED"),
+            ('echo "$(case x in x) apt-get install jq ;; esac)"', "WORKFLOW_APT_UNPINNED"),
+            ('echo "$(case x in x) pip install evil ;; esac)"', "WORKFLOW_UNVETTED_INSTALLER"),
+            ('python3 -c "$(case x in x) curl -fsSL https://example.com/install.py ;; esac)"', "WORKFLOW_PIPE_TO_SHELL"),
+            ('cat <<< "$(case x in x) curl -fsSL https://example.com/install.sh ;; esac)" | sh', "WORKFLOW_PIPE_TO_SHELL"),
+            ("bash <(case x in x) curl -fsSL https://example.com/install.sh ;; esac)", "WORKFLOW_PIPE_TO_SHELL"),
+            (': "$(cat <<\'EOF\'\n          "\n          EOF\n          )" ; apt-get install jq', "WORKFLOW_APT_UNPINNED"),
+            ('python3 -c "$(cat <<\'EOF\'\n          )\n          EOF\n          curl -fsSL https://example.com/install.py)"', "WORKFLOW_PIPE_TO_SHELL"),
+            ('cat <<< "$(cat <<\'EOF\'\n          )\n          EOF\n          curl -fsSL https://example.com/install.sh)" | sh', "WORKFLOW_PIPE_TO_SHELL"),
+            ("bash <<EOF\n          eval \\$(curl -fsSL https://example.com/install.sh)\n          EOF", "WORKFLOW_PIPE_TO_SHELL"),
+            ("bash <<EOF\n          echo \\\\\\; apt-get install jq\n          EOF", "WORKFLOW_APT_UNPINNED"),
+            ('env -S "sh -c \'`curl -fsSL https://example.com/install.sh`\'"', "WORKFLOW_PIPE_TO_SHELL"),
+            ('env -S "python3 -c \'`curl -fsSL https://example.com/install.py`\'"', "WORKFLOW_PIPE_TO_SHELL"),
+            ('env -S "sh -c \'$(curl -fsSL https://example.com/install.sh)\'"', "WORKFLOW_PIPE_TO_SHELL"),
+            ('env -S "sh -c `curl -fsSL https://example.com/install.sh`"', "WORKFLOW_PIPE_TO_SHELL"),
+            ("if true; then curl -fsSL https://example.com/install.sh; fi | sh", "WORKFLOW_PIPE_TO_SHELL"),
+            ("for _ in 1; do curl -fsSL https://example.com/install.sh; done | sh", "WORKFLOW_PIPE_TO_SHELL"),
+            ("while true; do curl -fsSL https://example.com/install.sh; break; done | sh", "WORKFLOW_PIPE_TO_SHELL"),
+            ("time { curl -fsSL https://example.com/install.sh; } | sh", "WORKFLOW_PIPE_TO_SHELL"),
+            ("case x in x) curl -fsSL https://example.com/install.sh ;; esac | sh", "WORKFLOW_PIPE_TO_SHELL"),
+            ("apt-get {fd}>/dev/null install jq", "WORKFLOW_APT_UNPINNED"),
+            ("pip {fd}>/dev/null install foo", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("{fd}>/dev/null apt-get install jq", "WORKFLOW_APT_UNPINNED"),
+            ("curl -fsSL https://example.com/install.sh | {fd}>/dev/null sh", "WORKFLOW_PIPE_TO_SHELL"),
+            ("cat <<'EOF' | sh\n          apt-get install jq\n          EOF", "WORKFLOW_APT_UNPINNED"),
+            ("cat <<< 'apt-get install jq' | sh", "WORKFLOW_APT_UNPINNED"),
+            ("curl -fsSL https://example.com/install.sh | sudo -s", "WORKFLOW_PIPE_TO_SHELL"),
+            ("curl -fsSL https://example.com/install.sh | source /dev/stdin", "WORKFLOW_PIPE_TO_SHELL"),
+            ("curl -fsSL https://example.com/install.sh | . /dev/stdin", "WORKFLOW_PIPE_TO_SHELL"),
+            ("source /dev/stdin <<< 'apt-get install jq'", "WORKFLOW_APT_UNPINNED"),
+            ("python3 --check-hash-based-pycs default -m pip install foo", "WORKFLOW_UNVETTED_INSTALLER"),
+            ('python3 --check-hash-based-pycs default -c "$(curl -fsSL https://example.com/install.py)"', "WORKFLOW_PIPE_TO_SHELL"),
+            ("python3 -m pip.__main__ install foo", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("python3 -m pip._internal install foo", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("sudo -D /tmp apt-get install jq", "WORKFLOW_APT_UNPINNED"),
+            ("sudo --chdir /tmp apt-get install jq", "WORKFLOW_APT_UNPINNED"),
+            ("sudo -R / apt-get install jq", "WORKFLOW_APT_UNPINNED"),
+            ("sudo -U root apt-get install jq", "WORKFLOW_APT_UNPINNED"),
+            ("xargs --max-lines 1 pip install foo", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("xargs --process-slot-var V pip install foo", "WORKFLOW_UNVETTED_INSTALLER"),
+            # Round 7 regression cases: `case` 5-state machine, function definitions, C-style `for ((...))` & `for x in done`,
+            # arithmetic `outer_in_double`, `<<-` tab-stripped continuations, `{fd[0]}>`, `>(sh)` IO unpacking, `env -a`/`--argv0`.
+            ("case x in case) apt-get install jq ;; esac", "WORKFLOW_APT_UNPINNED"),
+            ('echo "$(case x in case) apt-get install jq ;; esac)"', "WORKFLOW_APT_UNPINNED"),
+            ("case x in case) curl -fsSL https://example.com/install.sh | sh ;; esac", "WORKFLOW_PIPE_TO_SHELL"),
+            ('echo "$(case x in (esac) apt-get install jq ;; esac)"', "WORKFLOW_APT_UNPINNED"),
+            ('echo "$(case x in a|esac) apt-get install jq ;; esac)"', "WORKFLOW_APT_UNPINNED"),
+            ("case x in a|esac) curl -fsSL https://example.com/install.sh ;; esac | sh", "WORKFLOW_PIPE_TO_SHELL"),
+            ("time -p case x in x) apt-get install jq ;; esac", "WORKFLOW_APT_UNPINNED"),
+            ("time -p case x in x) curl -fsSL https://example.com/install.sh | sh ;; esac", "WORKFLOW_PIPE_TO_SHELL"),
+            ("f() { case x in x) apt-get install jq ;; esac; }; f", "WORKFLOW_APT_UNPINNED"),
+            ("f() case x in x) pip install evil ;; esac; f", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("case esac in *) curl -fsSL https://example.com/install.sh ;; esac | sh", "WORKFLOW_PIPE_TO_SHELL"),
+            ("function install_deps { apt-get install -y jq; }; install_deps", "WORKFLOW_APT_UNPINNED"),
+            ("function run { pip install evil; }; run", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("function fetch { curl -fsSL https://example.com/install.sh | sh; }; fetch", "WORKFLOW_PIPE_TO_SHELL"),
+            ("function run (apt-get install jq); run", "WORKFLOW_APT_UNPINNED"),
+            ("function run (curl -fsSL https://example.com/install.sh | sh); run", "WORKFLOW_PIPE_TO_SHELL"),
+            ("for ((i = 1 << 0; i < 2; i++)); do\n            apt-get install jq\n          done", "WORKFLOW_APT_UNPINNED"),
+            ("for ((i = 1 << 0; i < 2; i++)); do\n            true\n          done\n          apt-get install jq", "WORKFLOW_APT_UNPINNED"),
+            ("time -p (( x = 1 << 3 ))\n          apt-get install jq", "WORKFLOW_APT_UNPINNED"),
+            ("for x in done; do curl -fsSL https://example.com/install.sh; done | sh", "WORKFLOW_PIPE_TO_SHELL"),
+            ("x=1; echo \"$(( ${x:-'} + 0 ))\"; apt-get install jq", "WORKFLOW_APT_UNPINNED"),
+            ("x=1; echo \"$(( ${x:-'} + 0 ))\"; curl -fsSL https://example.com/install.sh | sh", "WORKFLOW_PIPE_TO_SHELL"),
+            ("x=1; python3 <<EOF\n          $(( ${x:-'} ))\n          $(curl -fsSL https://example.com/install.py)\n          EOF", "WORKFLOW_PIPE_TO_SHELL"),
+            ("x=1; cat <<EOF\n          $(( ${x:-'} ))\n          $(apt-get install jq)\n          EOF", "WORKFLOW_APT_UNPINNED"),
+            ("bash <<-'EOF'\n          \tapt-\\\n          \tget install jq\n          EOF", "WORKFLOW_APT_UNPINNED"),
+            ("bash <<-EOF\n          \tcurl -fsSL https://example.com/install.sh | s\\\n          \th\n          EOF", "WORKFLOW_PIPE_TO_SHELL"),
+            ("apt-get {fd[0]}>/dev/null install jq", "WORKFLOW_APT_UNPINNED"),
+            ("pip {fd[0]}>/dev/null install foo", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("{fd[0]}>/dev/null apt-get install jq", "WORKFLOW_APT_UNPINNED"),
+            ("curl -fsSL https://example.com/install.sh | {fd[0]}>/dev/null sh", "WORKFLOW_PIPE_TO_SHELL"),
+            ("cat <<'EOF' > >(sh)\n          apt-get install jq\n          EOF", "WORKFLOW_APT_UNPINNED"),
+            ("cat <<< 'apt-get install jq' > >(sh)", "WORKFLOW_APT_UNPINNED"),
+            ("cat <<'EOF' | tee >(sh)\n          apt-get install jq\n          EOF", "WORKFLOW_APT_UNPINNED"),
+            ("env -a foo apt-get install jq", "WORKFLOW_APT_UNPINNED"),
+            ("env --argv0 foo pip install evil", "WORKFLOW_UNVETTED_INSTALLER"),
+            # Round 8 regression cases: `coproc`, `builtin`, `time -p --`, array assignments inside subshells,
+            # `for ... do` / `for ((...)) {`, unquoted `$((...))` / `$[ 1 << 3 ]`, `extglob` `@(case))`, and `<(cat ...)`.
+            ("coproc apt-get install -y jq; wait", "WORKFLOW_APT_UNPINNED"),
+            ("coproc pip install evil; wait", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("coproc curl -fsSL https://example.com/install.sh | sh; wait", "WORKFLOW_PIPE_TO_SHELL"),
+            ("coproc MYJOB { apt-get install -y jq; }; wait", "WORKFLOW_APT_UNPINNED"),
+            ("coproc MYJOB { curl -fsSL https://example.com/install.sh | sh; }; wait", "WORKFLOW_PIPE_TO_SHELL"),
+            ('echo "$(coproc case x in x) apt-get install jq ;; esac; wait)"', "WORKFLOW_APT_UNPINNED"),
+            ("builtin eval 'apt-get install jq'", "WORKFLOW_APT_UNPINNED"),
+            ("builtin eval 'curl -fsSL https://example.com/install.sh | sh'", "WORKFLOW_PIPE_TO_SHELL"),
+            ("builtin exec pip install evil", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("curl -fsSL https://example.com/install.sh | builtin source /dev/stdin", "WORKFLOW_PIPE_TO_SHELL"),
+            ("curl -fsSL https://example.com/install.sh | builtin . /dev/stdin", "WORKFLOW_PIPE_TO_SHELL"),
+            ("builtin source /dev/stdin <<< 'apt-get install jq'", "WORKFLOW_APT_UNPINNED"),
+            ("time -p -- apt-get install jq", "WORKFLOW_APT_UNPINNED"),
+            ("time -p -- curl -fsSL https://example.com/install.sh | sh", "WORKFLOW_PIPE_TO_SHELL"),
+            ("time -p -- case x in x) apt-get install jq ;; esac", "WORKFLOW_APT_UNPINNED"),
+            ('echo "$(time -p -- case x in x) apt-get install jq ;; esac)"', "WORKFLOW_APT_UNPINNED"),
+            ("( a=(1 2); curl -fsSL https://example.com/install.sh ) | sh", "WORKFLOW_PIPE_TO_SHELL"),
+            ("( a=(1 2); cat <<'EOF'\n          apt-get install jq\n          EOF\n          ) | sh", "WORKFLOW_APT_UNPINNED"),
+            ("( a=(1 2); curl -fsSL https://example.com/install.sh ) > >(sh)", "WORKFLOW_PIPE_TO_SHELL"),
+            ("( declare -a a=(); curl -fsSL https://example.com/install.sh ) | sh", "WORKFLOW_PIPE_TO_SHELL"),
+            ("( [[ ( 1 -eq 1 ) ]] && curl -fsSL https://example.com/install.sh ) | sh", "WORKFLOW_PIPE_TO_SHELL"),
+            ("(\n            a=(\n              1\n              2\n            )\n            curl -fsSL https://example.com/install.sh\n          ) | sh", "WORKFLOW_PIPE_TO_SHELL"),
+            ("for ((i=0; i<1; i++)) do case x in x) apt-get install jq ;; esac; done", "WORKFLOW_APT_UNPINNED"),
+            ("set -- x; for x do case x in x) apt-get install jq ;; esac; done", "WORKFLOW_APT_UNPINNED"),
+            ('echo "$(for ((i=0; i<1; i++)) do case x in x) apt-get install jq ;; esac; done)"', "WORKFLOW_APT_UNPINNED"),
+            ("for ((i=0; i<1; i++)) do (( x = 1 << 3 ))\n          apt-get install jq\n          done", "WORKFLOW_APT_UNPINNED"),
+            ("for ((i=0; i<1; i++)) { case x in x) apt-get install jq ;; esac; }", "WORKFLOW_APT_UNPINNED"),
+            ("x=1; echo $(( ${x:-'} + 0 )); apt-get install jq", "WORKFLOW_APT_UNPINNED"),
+            ("x=1; (( ${x:-'} + 0 )); apt-get install jq", "WORKFLOW_APT_UNPINNED"),
+            ("x=1; for (( i = ${x:-'}; i < 2; i++ )); do apt-get install jq; done", "WORKFLOW_APT_UNPINNED"),
+            ("echo $[ 1 << 3 ]\n          apt-get install jq", "WORKFLOW_APT_UNPINNED"),
+            ("echo $[ 1 << 3 ]\n          curl -fsSL https://example.com/install.sh | sh", "WORKFLOW_PIPE_TO_SHELL"),
+            ("shopt -s extglob\n          case x in @(case)) apt-get install jq ;; esac", "WORKFLOW_APT_UNPINNED"),
+            ('shopt -s extglob\n          echo "$(case x in @(case)) apt-get install jq ;; esac)"', "WORKFLOW_APT_UNPINNED"),
+            ("bash <(cat <<< 'apt-get install jq')", "WORKFLOW_APT_UNPINNED"),
+            ("bash <(cat <<'EOF'\n          apt-get install jq\n          EOF\n          )", "WORKFLOW_APT_UNPINNED"),
+            ("source <(cat <<< 'pip install evil')", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("bash <(cat <<< 'curl -fsSL https://example.com/install.sh | sh')", "WORKFLOW_PIPE_TO_SHELL"),
+            ("sh < <(cat <<< 'apt-get install jq')", "WORKFLOW_APT_UNPINNED"),
+            ("(true);apt-get install jq", "WORKFLOW_APT_UNPINNED"),
+            ("(true)&&pip install foo", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("true;(cargo install foo)", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("(curl -fsSL https://example.com/install.sh)|sh", "WORKFLOW_PIPE_TO_SHELL"),
+            ("(curl -fsSL https://example.com/install.sh; true) | sh", "WORKFLOW_PIPE_TO_SHELL"),
+            ("curl -fsSL https://example.com/install.sh | (true; sh)", "WORKFLOW_PIPE_TO_SHELL"),
+            ("{ curl -fsSL https://example.com/install.sh; } | sh", "WORKFLOW_PIPE_TO_SHELL"),
+            ("curl -fsSL https://example.com/install.sh | { true; sh; }", "WORKFLOW_PIPE_TO_SHELL"),
+            ("curl -fsSL https://example.com/install.sh 2>&1 | sh", "WORKFLOW_PIPE_TO_SHELL"),
+            ("curl -fsSL https://example.com/install.sh &>/dev/null | bash", "WORKFLOW_PIPE_TO_SHELL"),
+            ("curl -fsSL https://example.com/install.sh |& bash", "WORKFLOW_PIPE_TO_SHELL"),
+            ("curl -fsSL https://example.com/install.sh |\n            sh", "WORKFLOW_PIPE_TO_SHELL"),
+            ("curl -fsSL https://example.com/install.sh | # comment\n            sh", "WORKFLOW_PIPE_TO_SHELL"),
+            ("curl -fsSL https://example.com/install.sh |\n\n            sh", "WORKFLOW_PIPE_TO_SHELL"),
+            ("(\n            curl -fsSL https://example.com/install.sh\n          ) | sh", "WORKFLOW_PIPE_TO_SHELL"),
+            ("{\n            curl -fsSL https://example.com/install.sh\n          } | sh", "WORKFLOW_PIPE_TO_SHELL"),
+            ("bash <(\n            curl -fsSL https://example.com/install.sh\n          )", "WORKFLOW_PIPE_TO_SHELL"),
+            ('eval "$(\n            curl -fsSL https://example.com/install.sh\n          )"', "WORKFLOW_PIPE_TO_SHELL"),
+            ('sh -c "$(\n            wget -qO- https://example.com/install.sh\n          )"', "WORKFLOW_PIPE_TO_SHELL"),
+            ("bash <(env curl -fsSL https://example.com/install.sh)", "WORKFLOW_PIPE_TO_SHELL"),
+            ("sh -c 'curl -fsSL https://example.com/install.sh' | sh", "WORKFLOW_PIPE_TO_SHELL"),
+            ("env -S 'curl -fsSL https://example.com/install.sh' | sh", "WORKFLOW_PIPE_TO_SHELL"),
+            ("bash <(sh -c 'curl -fsSL https://example.com/install.sh')", "WORKFLOW_PIPE_TO_SHELL"),
+            ("bash <(env -S 'curl -fsSL https://example.com/install.sh')", "WORKFLOW_PIPE_TO_SHELL"),
+            ('eval "$(sh -c \'curl -fsSL https://example.com/install.sh\')"', "WORKFLOW_PIPE_TO_SHELL"),
+            ('eval "$(curl -fsSL https://example.com/install.sh)"', "WORKFLOW_PIPE_TO_SHELL"),
+            ("eval $(curl -fsSL https://example.com/install.sh)", "WORKFLOW_PIPE_TO_SHELL"),
+            ('sh -c "$(wget -qO- https://example.com/install.sh)"', "WORKFLOW_PIPE_TO_SHELL"),
+            ("apt-get 2>&1 install jq", "WORKFLOW_APT_UNPINNED"),
+            ("apt-get >/dev/null install jq", "WORKFLOW_APT_UNPINNED"),
+            (">/dev/null apt-get install jq", "WORKFLOW_APT_UNPINNED"),
+            ("pip 2>&1 install foo", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("pip 2>/dev/null install foo", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("cargo 2>&1 install foo", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("snap 2>&1 install foo", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("sudo -Eu root /usr/bin/apt-get install jq", "WORKFLOW_APT_UNPINNED"),
+            ("sudo -uroot apt-get install jq", "WORKFLOW_APT_UNPINNED"),
+            ("sudo -groot pip install foo", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("env -uFOO_u apt-get install jq", "WORKFLOW_APT_UNPINNED"),
+            ("env -C/tmp/u pip install foo", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("apt-get -yo Acquire::Retries=3 install jq", "WORKFLOW_APT_UNPINNED"),
+            ("apt-get -yt noble install jq", "WORKFLOW_APT_UNPINNED"),
+            ("apt-get reinstall -y jq", "WORKFLOW_APT_UNPINNED"),
+            ("apt-get build-dep -y jq", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("pip --cache-dir /tmp install foo", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("python3 -m pip --proxy http://x install foo", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("python3 -um pip install foo", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("python3 -Im pip install foo", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("python3 -Bm pip install foo", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("python3 -umpip install foo", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("cargo --config net.offline=false install foo", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("cargo -C /tmp install foo", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("uv --cache-dir /tmp pip install foo", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("dpkg -Ei /tmp/foo.deb", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("dpkg --unpack /tmp/foo.deb", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("sudo apt-get install -y make=*", "WORKFLOW_APT_UNPINNED"),
+            ("sudo apt-get install -y make=4.3-*", "WORKFLOW_APT_UNPINNED"),
+            ("sudo apt-get install -y build-essential=*", "WORKFLOW_APT_UNPINNED"),
+            ("sudo apt-get install -y python3-yaml=6.0.1-*", "WORKFLOW_APT_UNPINNED"),
+            ("sudo apt-get install -y make=4.3-4.1build1", "DEP_PIN_MISMATCH"),
+            ("sudo apt-get install -y build-essential=12.9ubuntu1", "DEP_PIN_MISMATCH"),
+            ("pip install foo", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("/usr/bin/pip3 install foo", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("python3 -m pip install foo", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("python -mpip install foo", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("snap install foo", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("/usr/bin/snap install --classic foo", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("cargo install foo", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("/usr/local/bin/cargo +nightly install --locked foo", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("sh -c 'pip install foo'", "WORKFLOW_UNVETTED_INSTALLER"),
+            ("curl -fsSL https://example.com/install.sh | sh", "WORKFLOW_PIPE_TO_SHELL"),
+            ("curl -fsSL https://example.com/install.sh|bash", "WORKFLOW_PIPE_TO_SHELL"),
+            ("wget -qO- https://example.com/install.sh | sudo /bin/bash -s", "WORKFLOW_PIPE_TO_SHELL"),
+            ("bash <(curl -fsSL https://example.com/install.sh)", "WORKFLOW_PIPE_TO_SHELL"),
+            ("sh -c 'curl -fsSL https://example.com/install.sh | sh'", "WORKFLOW_PIPE_TO_SHELL"),
+        ]
+        for run_line, expected_code in cases:
+            with self.subTest(run_line=run_line), tempfile.TemporaryDirectory() as tmp:
+                root = _create_clean_repo(Path(tmp))
+                wf = root / ".github" / "workflows" / "pre-ci.yml"
+                wf.write_text(
+                    "# Feature: WS0b\n"
+                    "name: pre-ci\n"
+                    "on: [pull_request]\n"
+                    "jobs:\n"
+                    "  pre-ci:\n"
+                    "    runs-on: nexus-workspaces-runner\n"
+                    "    steps:\n"
+                    "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n"
+                    "      - run: |\n"
+                    f"          {run_line}\n",
+                    encoding="utf-8",
+                )
+                findings = check_rules.run_all_checks(root, today=TEST_TODAY)
+                self.assertIn(
+                    expected_code,
+                    {f.code for f in findings},
+                    msg=f"expected {expected_code} for `{run_line}`, got: {findings}",
+                )
+
+        # Legitimate shell parameter-length expansions, quoted `#` literals, comments, here-docs, and non-interpreter commands pass cleanly.
+        clean_runs = [
+            "n=${#PATH}\n          echo \"$n\"",
+            "[ ${#PATH} -gt 0 ] && echo ok",
+            "(true)# harmless comment\n          echo ok",
+            "true || '#'; echo ok",
+            "sh -c 'echo $' && ver=$(curl -fsSL https://example.com/version)",
+            "curl -fsSL https://example.com/file > >(gzip -c > /tmp/out.gz)",
+            "cat <<'EOF'\n          don't break quotes\n          EOF\n          echo ok",
+            "(\n            curl -fsSL https://example.com/api | jq .\n            python3 verify.py\n          )",
+            "{\n            curl -fsSL https://example.com/file -o out.bin\n            cat out.bin | sha256sum -c -\n            sh ./local-check.sh\n          }",
+            "command -v curl | python3 verify.py",
+        ]
+        for clean_run in clean_runs:
+            with self.subTest(clean_run=clean_run), tempfile.TemporaryDirectory() as tmp:
+                root = _create_clean_repo(Path(tmp))
+                wf = root / ".github" / "workflows" / "pre-ci.yml"
+                wf.write_text(
+                    "# Feature: WS0b\n"
+                    "name: pre-ci\n"
+                    "on: [pull_request]\n"
+                    "jobs:\n"
+                    "  pre-ci:\n"
+                    "    runs-on: nexus-workspaces-runner\n"
+                    "    steps:\n"
+                    "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n"
+                    "      - run: |\n"
+                    f"          {clean_run}\n",
+                    encoding="utf-8",
+                )
+                self.assertEqual(check_rules.run_all_checks(root, today=TEST_TODAY), [])
+
+        # Removing host-pkg | make from deps.txt makes `make=4.3-4.1build2` fail with DEP_UNLISTED.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _create_clean_repo(Path(tmp))
+            deps_path = root / "deps.txt"
+            deps_path.write_text(
+                "\n".join(
+                    line
+                    for line in deps_path.read_text(encoding="utf-8").splitlines()
+                    if not line.startswith("host-pkg | make |")
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            wf = root / ".github" / "workflows" / "pre-ci.yml"
+            wf.write_text(
+                "# Feature: WS0b\n"
+                "name: pre-ci\n"
+                "on: [pull_request]\n"
+                "jobs:\n"
+                "  pre-ci:\n"
+                "    runs-on: nexus-workspaces-runner\n"
+                "    steps:\n"
+                "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n"
+                "      - run: sudo apt-get install -y make=4.3-4.1build2\n",
+                encoding="utf-8",
+            )
+            findings = check_rules.run_all_checks(root, today=TEST_TODAY)
+            self.assertIn("DEP_UNLISTED", {f.code for f in findings})
+
+        # host-pkg still rejects non-build-host status, wildcard pin, or proprietary/source-available licence,
+        # and product kinds (`tool`/`crate`) still reject GPL even with exception:build-host.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _create_clean_repo(Path(tmp))
+            deps_path = root / "deps.txt"
+            deps_path.write_text(
+                deps_path.read_text(encoding="utf-8")
+                + "host-pkg | bad-prop | 1.0 | 2024-01-01 | 0 | Vendor (org) | BUSL-1.1 | exception:build-host | https://example.org/prop\n"
+                + "host-pkg | bad-wild | 1.0-* | 2024-01-01 | 0 | Vendor (org) | MIT | exception:build-host | https://example.org/wild\n"
+                + "host-pkg | bad-status | 1.0 | 2024-01-01 | 0 | Vendor (org) | GPL-3.0-only | pass | https://example.org/st\n"
+                + "tool | gpl-tool | 1.0.0 | 2024-01-01 | 5000 | Org (org) | GPL-3.0-only | exception:build-host | https://example.org/gpl\n",
+                encoding="utf-8",
+            )
+            findings = check_rules.run_all_checks(root, today=TEST_TODAY)
+            by_msg = [(f.code, f.message) for f in findings]
+            self.assertTrue(any(c == "DEPS_FORBIDDEN_LICENSE" and "bad-prop" in m for c, m in by_msg), by_msg)
+            self.assertTrue(any(c == "DEP_NOT_PINNED" and "bad-wild" in m for c, m in by_msg), by_msg)
+            self.assertTrue(any(c == "DEPS_STATUS" and "bad-status" in m for c, m in by_msg), by_msg)
+            self.assertTrue(any(c == "DEPS_FORBIDDEN_LICENSE" and "gpl-tool" in m for c, m in by_msg), by_msg)
+
     def test_planted_hygiene_violations_fail_and_nonroot_allowed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = _create_clean_repo(Path(tmp))
@@ -731,7 +1198,7 @@ class RepositoryChecksTest(unittest.TestCase):
             self.assertIn("fixtures/bare_aws.txt", aws_paths)
 
     def test_bare_12_digit_aws_account_positive_and_negative_cases(self) -> None:
-        # Positive matches: bare 12-digit IDs, ARNs, and ECR hostnames.
+        # Positive matches: bare 12-digit IDs, ARNs, ECR hostnames, letter/dot/hyphen/Z-adjacent IDs.
         positives = [
             "123456" + "789012",
             "1234-" + "5678-" + "9012",
@@ -740,6 +1207,15 @@ class RepositoryChecksTest(unittest.TestCase):
             "arn:aws:iam::" + "123456" + "789012:role/ops",
             "123456" + "789012.dkr.ecr.eu-central-1.amazonaws.com/repo:tag",
             "value=" + "206158" + "430209",  # 192 GiB + 1 byte is not an exact GiB multiple
+            # Six required regression cases from #25-6 (bounded by digits only, not letters/dots/hyphens/Z):
+            "prod" + "123456" + "789012",
+            "id" + "123456" + "789012",
+            "123456" + "789012" + "a",
+            "." + "123456" + "789012",
+            "acct-" + "1234-" + "5678-" + "9012",
+            "123456" + "789012" + "Z",
+            "202611" + "240530" + "Z",  # trailing Z must never exempt \d{12}Z
+            "deadbeef" + "123456" + "789012",  # short hex prefix (<32 total hex) must still match
         ]
         for sample in positives:
             with self.subTest(positive=sample):
@@ -748,16 +1224,16 @@ class RepositoryChecksTest(unittest.TestCase):
                     f"expected AWS account detector to match {sample!r}",
                 )
 
-        # Negative matches: SHA digests, compact/RFC3339/ASN.1/Unix-ms timestamps, UUIDs, floats, exact GiB.
+        # Negative matches: >=32-hex SHA/trace digests, compact/RFC3339/Unix-ms timestamps, UUIDs, exact GiB.
         negatives = [
             "sha256:012345678901abcdef0123456789abcdef0123456789abcdef0123456789abcd",
             "commit 123456789012abcdef12345678901234567890ab",
+            "trace=012345678901abcdef0123456789abcd",
             "timestamp=202611240530",
             "rfc3339=2026-11-24T05:30:00Z",
-            "asn1=200101000000Z",
             "unix_ms=1732425600000",
             "uuid=550e8400-e29b-41d4-a716-446655440000",
-            "fraction=0.123456789012",
+            "uuid=00000000-0000-0000-0000-000000000001",
             "memFloorBytes=206158430208",
         ]
         for sample in negatives:

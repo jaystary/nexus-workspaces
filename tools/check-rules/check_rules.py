@@ -34,7 +34,7 @@ REQUIRED_CLIPPY_DENY: tuple[str, ...] = (
 )
 
 VALID_DEP_KINDS: frozenset[str] = frozenset(
-    {"toolchain", "tool", "action", "crate", "chart", "image"}
+    {"toolchain", "tool", "host-pkg", "action", "crate", "chart", "image"}
 )
 
 # Rejects copyleft, source-available (SSPL, BUSL, non-SPDX BSL-1.1, Elastic), and proprietary
@@ -43,6 +43,13 @@ FORBIDDEN_LICENSE_RE = re.compile(
     r"(?<![A-Za-z0-9])(?:A?GPL|LGPL|SSPL|BSL-1\.1|BUSL|ELASTIC|MPL|CDDL|EPL|PROPRIETARY|COMMERCIAL|SOURCE-AVAILABLE)(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
+# Build-host OS utilities (`host-pkg` + `exception:build-host`) are never bundled into product artifacts,
+# so OS GNU/GPL build tools are permitted while still forbidding proprietary and source-available licences.
+FORBIDDEN_HOST_PKG_LICENSE_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:SSPL|BSL-1\.1|BUSL|ELASTIC|PROPRIETARY|COMMERCIAL|SOURCE-AVAILABLE)(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+HOST_PKG_REQUIRED_STATUS = "exception:build-host"
 
 # Legacy platform names prohibited outside fixtures/tests in addition to every fixtures/*/names.txt entry.
 W7_LEGACY_FORBIDDEN_NAMES: tuple[str, ...] = (
@@ -57,8 +64,175 @@ APT_TOOL_DEP_MAP: dict[str, str] = {
     "python3-jsonschema": "jsonschema",
     "rustup": "rustup",
 }
-# Build-host GNU compiler/make utilities (never bundled into product artifacts; not subject to permissive deps.txt gate).
-APT_BUILD_HOST_EXEMPT_PKGS: frozenset[str] = frozenset({"build-essential", "make"})
+EXACT_DEB_VERSION_RE = re.compile(r"^(?:[0-9]+:)?[0-9][0-9A-Za-z.+:~-]*$")
+SHELL_C_WRAPPERS: frozenset[str] = frozenset({"sh", "bash", "dash", "zsh", "ash", "ksh"})
+SHELL_WRAPPERS: frozenset[str] = SHELL_C_WRAPPERS | {"source", "."}
+DOWNLOADER_CMDS: frozenset[str] = frozenset({"curl", "wget", "fetch"})
+PIPE_INTERPRETER_RE = re.compile(
+    r"^(?:sh|bash|dash|zsh|ash|ksh|source|\.|perl|ruby|python(?:\d+(?:\.\d+)*)?)$"
+)
+PIP_CMD_RE = re.compile(r"^pip(?:\d+(?:\.\d+)*)?$")
+PYTHON_CMD_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?$")
+APT_CMDS: frozenset[str] = frozenset({"apt", "apt-get", "aptitude"})
+APT_VALUE_FLAGS: frozenset[str] = frozenset(
+    {
+        "-o",
+        "--option",
+        "-t",
+        "--target-release",
+        "--default-release",
+        "-c",
+        "--config-file",
+        "-a",
+        "--host-architecture",
+        "-C",
+    }
+)
+APT_VALUE_SHORT_CHARS: frozenset[str] = frozenset({"o", "t", "c", "a", "C"})
+SHELL_KEYWORDS: frozenset[str] = frozenset(
+    {"if", "then", "else", "elif", "do", "while", "until", "!", "{", "}", "time"}
+)
+COMPOUND_SEP_KEYWORDS: frozenset[str] = frozenset({"then", "else", "elif", "do"})
+SUDO_VALUE_FLAGS: frozenset[str] = frozenset(
+    {
+        "-u",
+        "--user",
+        "-g",
+        "--group",
+        "-C",
+        "--close-from",
+        "-D",
+        "--chdir",
+        "-h",
+        "--host",
+        "-p",
+        "--prompt",
+        "-r",
+        "--role",
+        "-R",
+        "--chroot",
+        "-t",
+        "--type",
+        "-T",
+        "--command-timeout",
+        "-U",
+        "--other-user",
+    }
+)
+SUDO_VALUE_SHORT_CHARS: frozenset[str] = frozenset(
+    {"u", "g", "C", "D", "h", "p", "r", "R", "t", "T", "U"}
+)
+ENV_VALUE_FLAGS: frozenset[str] = frozenset(
+    {"-u", "--unset", "-C", "--chdir", "-a", "--argv0"}
+)
+ENV_VALUE_SHORT_CHARS: frozenset[str] = frozenset({"u", "C", "a"})
+NICE_VALUE_FLAGS: frozenset[str] = frozenset({"-n", "--adjustment"})
+NICE_VALUE_SHORT_CHARS: frozenset[str] = frozenset({"n"})
+IONICE_VALUE_FLAGS: frozenset[str] = frozenset(
+    {"-c", "--class", "-n", "--classdata", "-p", "-P", "-u"}
+)
+IONICE_VALUE_SHORT_CHARS: frozenset[str] = frozenset({"c", "n", "p", "P", "u"})
+EXEC_VALUE_FLAGS: frozenset[str] = frozenset({"-a"})
+EXEC_VALUE_SHORT_CHARS: frozenset[str] = frozenset({"a"})
+TIMEOUT_VALUE_FLAGS: frozenset[str] = frozenset({"-k", "--kill-after", "-s", "--signal"})
+TIMEOUT_VALUE_SHORT_CHARS: frozenset[str] = frozenset({"k", "s"})
+XARGS_VALUE_FLAGS: frozenset[str] = frozenset(
+    {
+        "-I",
+        "-L",
+        "-n",
+        "--max-args",
+        "-P",
+        "--max-procs",
+        "-d",
+        "--delimiter",
+        "-s",
+        "--max-chars",
+        "-a",
+        "--arg-file",
+        "-E",
+        "--process-slot-var",
+    }
+)
+XARGS_VALUE_SHORT_CHARS: frozenset[str] = frozenset({"I", "L", "n", "P", "d", "s", "a", "E"})
+PIP_GLOBAL_VALUE_FLAGS: frozenset[str] = frozenset(
+    {
+        "-c",
+        "--constraint",
+        "-r",
+        "--requirement",
+        "--proxy",
+        "--cache-dir",
+        "--log",
+        "--log-file",
+        "--timeout",
+        "--default-timeout",
+        "--retries",
+        "--python",
+        "--cert",
+        "--client-cert",
+        "--exists-action",
+        "--keyring-provider",
+        "--trusted-host",
+        "--use-feature",
+        "--use-deprecated",
+    }
+)
+PIP_GLOBAL_VALUE_SHORT_CHARS: frozenset[str] = frozenset({"c", "r"})
+CARGO_GLOBAL_VALUE_FLAGS: frozenset[str] = frozenset({"-C", "--config", "--color", "-Z"})
+CARGO_GLOBAL_VALUE_SHORT_CHARS: frozenset[str] = frozenset({"C", "Z"})
+UV_GLOBAL_VALUE_FLAGS: frozenset[str] = frozenset(
+    {
+        "--cache-dir",
+        "--directory",
+        "--config-file",
+        "--project",
+        "--python",
+        "--color",
+        "--allow-insecure-host",
+    }
+)
+SNAP_GLOBAL_VALUE_FLAGS: frozenset[str] = frozenset({"--color", "--unicode"})
+SHELL_OP_CHARS: frozenset[str] = frozenset("|&;()<>")
+SHELL_MULTI_CHAR_OPS: tuple[str, ...] = (
+    "<<<",
+    "<<-",
+    "&>>",
+    ";;&",
+    "||",
+    "&&",
+    "|&",
+    "&>",
+    ">|",
+    ">>",
+    "<<",
+    "<>",
+    ">&",
+    "<&",
+    ";;",
+    ";&",
+)
+SHELL_REDIR_OPS: frozenset[str] = frozenset(
+    {">", ">>", ">|", "<", "<>", ">&", "<&", "&>", "&>>", "<<", "<<-"}
+)
+BASH_FD_VAR_RE = re.compile(r"^\{[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]\s]+\])?\}$")
+ANSI_C_ESCAPES: dict[str, str] = {
+    "a": "\a",
+    "b": "\b",
+    "e": "\x1b",
+    "E": "\x1b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "v": "\v",
+    "\\": "\\",
+    "'": "'",
+    '"': '"',
+    "?": "?",
+}
+SHELL_VAR_PREFIX_RE = re.compile(r"^\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*[^}]*\})$")
+ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
 EXACT_CARGO_SEMVER_RE = re.compile(
     r"^=[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$"
@@ -146,9 +320,10 @@ AWS_ACCOUNT_RE = re.compile(
 UUID_RE = re.compile(
     r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
 )
-ASN1_UTCTIME_RE = re.compile(r"(?<![0-9A-Za-z])\d{12}Z(?![0-9A-Za-z])")
-BARE_12_DIGIT_RE = re.compile(r"(?<![0-9a-fA-F.])\d{12}(?![0-9a-fA-F])")
-DASHED_12_DIGIT_RE = re.compile(r"(?<![0-9a-fA-F-])\d{4}-\d{4}-\d{4}(?![0-9a-fA-F-])")
+# Exclude contiguous cryptographic/trace hex digests (>=32 hex chars) by run length rather than single neighbouring chars.
+HEX_DIGEST_RE = re.compile(r"(?<![0-9A-Za-z])(?:0[xX])?[0-9a-fA-F]{32,}(?![0-9A-Za-z])")
+BARE_12_DIGIT_RE = re.compile(r"(?<!\d)\d{12}(?!\d)")
+DASHED_12_DIGIT_RE = re.compile(r"(?<!\d)\d{4}-\d{4}-\d{4}(?!\d)")
 GIB_BYTES = 1024**3
 SECRET_LITERAL_RE = re.compile(
     r"-----BEGIN (?:[A-Z0-9 ]+ )?" + "PRIVATE" + r" KEY-----|"
@@ -269,6 +444,14 @@ def license_is_forbidden(expr: str) -> bool:
     if not branches:
         return True
     return all(FORBIDDEN_LICENSE_RE.search(branch) is not None for branch in branches)
+
+
+def host_pkg_license_is_forbidden(expr: str) -> bool:
+    """Returns True if a build-host OS package carries a proprietary or source-available licence."""
+    branches = _split_top_level_or(expr)
+    if not branches:
+        return True
+    return all(FORBIDDEN_HOST_PKG_LICENSE_RE.search(branch) is not None for branch in branches)
 
 
 def declared_feature_ids(root: Path) -> frozenset[str]:
@@ -443,6 +626,8 @@ def _is_w7_exempt_test_path(root: Path, path: Path) -> bool:
     if len(rel) >= 4 and rel[0] == "controller" and rel[1] == "crates":
         if rel[3] == "tests":
             return True
+    if len(rel) >= 2 and rel[0] == "harness" and rel[1] == "tests":
+        return True
     return False
 
 
@@ -563,14 +748,11 @@ def build_w7_forbidden_regex(names: frozenset[str]) -> re.Pattern[str]:
 
 def check_w7_universality(root: Path) -> list[Finding]:
     names, findings = load_w7_forbidden_names(root)
-    if not names:
-        return findings
     forbidden_re = build_w7_forbidden_regex(names)
     for sub in (
         root / "charts",
         root / "controller" / "crates",
-        root / "harness" / "matrix",
-        root / "harness" / "runner",
+        root / "harness",
     ):
         for path in iter_files(sub):
             if _is_w7_exempt_test_path(root, path):
@@ -677,31 +859,57 @@ def parse_deps_ledger(
             )
             stars = 0
 
-        if status != "pass" and not STATUS_EXCEPTION_RE.match(status):
-            findings.append(
-                Finding(
-                    "DEPS_STATUS",
-                    loc,
-                    f"status `{status}` must be `pass` or `exception:<ref>`",
+        if kind == "host-pkg":
+            if status != HOST_PKG_REQUIRED_STATUS:
+                findings.append(
+                    Finding(
+                        "DEPS_STATUS",
+                        loc,
+                        f"host-pkg `{name}` status `{status}` must be `{HOST_PKG_REQUIRED_STATUS}`",
+                    )
                 )
-            )
-        elif status == "pass" and stars < 1000:
-            findings.append(
-                Finding(
-                    "DEPS_LOW_STARS",
-                    loc,
-                    f"`{name}` has {stars} stars (< 1000) without an explicit `exception:<ref>` status",
+            if pin and not EXACT_DEB_VERSION_RE.fullmatch(pin):
+                findings.append(
+                    Finding(
+                        "DEP_NOT_PINNED",
+                        loc,
+                        f"host-pkg `{name}` pin `{pin}` must be an exact Debian package version",
+                    )
                 )
-            )
+            if host_pkg_license_is_forbidden(license_str):
+                findings.append(
+                    Finding(
+                        "DEPS_FORBIDDEN_LICENSE",
+                        loc,
+                        f"forbidden licence `{license_str}` for `{name}`",
+                    )
+                )
+        else:
+            if status != "pass" and not STATUS_EXCEPTION_RE.match(status):
+                findings.append(
+                    Finding(
+                        "DEPS_STATUS",
+                        loc,
+                        f"status `{status}` must be `pass` or `exception:<ref>`",
+                    )
+                )
+            elif status == "pass" and stars < 1000:
+                findings.append(
+                    Finding(
+                        "DEPS_LOW_STARS",
+                        loc,
+                        f"`{name}` has {stars} stars (< 1000) without an explicit `exception:<ref>` status",
+                    )
+                )
 
-        if license_is_forbidden(license_str):
-            findings.append(
-                Finding(
-                    "DEPS_FORBIDDEN_LICENSE",
-                    loc,
-                    f"forbidden licence `{license_str}` for `{name}`",
+            if license_is_forbidden(license_str):
+                findings.append(
+                    Finding(
+                        "DEPS_FORBIDDEN_LICENSE",
+                        loc,
+                        f"forbidden licence `{license_str}` for `{name}`",
+                    )
                 )
-            )
 
         if not source.startswith("https://"):
             findings.append(
@@ -1249,109 +1457,2272 @@ def _check_workflow_uses(
         )
 
 
-def _check_workflow_run_apt(
+def _short_flag_consumes_next(flag: str, value_chars: frozenset[str]) -> bool:
+    """Returns True iff `flag` is a short option cluster whose final char takes a separate next-token value."""
+    if not flag.startswith("-") or flag.startswith("--") or "=" in flag or len(flag) < 2:
+        return False
+    chars = flag[1:]
+    if any(ch in value_chars for ch in chars[:-1]):
+        # An earlier value-taking short flag in the cluster already consumed the rest of this token.
+        return False
+    return chars[-1] in value_chars
+
+
+@dataclass(frozen=True)
+class ShellToken:
+    text: str
+    kind: str  # "word" | "op" | "io_number" | "case_lparen" | "case_rparen"
+    quoted: bool = False
+    cmd_subs: tuple[str, ...] = ()
+    in_proc_subs: tuple[str, ...] = ()
+    out_proc_subs: tuple[str, ...] = ()
+    heredoc_body: str | None = None
+    heredoc_expand: bool = False
+
+
+@dataclass(frozen=True)
+class ShellStage:
+    tokens: tuple[ShellToken, ...]
+    sub_pipelines: tuple[ShellPipeline, ...] = ()
+
+
+@dataclass(frozen=True)
+class ShellPipeline:
+    stages: tuple[ShellStage, ...]
+
+
+def _unescape_heredoc_body(body: str) -> str:
+    """Applies POSIX unquoted here-doc unescaping (`\\\\`, `\\$`, `` \\` ``, and `\\\\\\r?\\n` continuations)."""
+    out: list[str] = []
+    i = 0
+    n = len(body)
+    while i < n:
+        ch = body[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = body[i + 1]
+            if nxt == "\n":
+                i += 2
+                continue
+            if body[i + 1 : i + 3] == "\r\n":
+                i += 3
+                continue
+            if nxt in {"$", "`", "\\"}:
+                out.append(nxt)
+                i += 2
+                continue
+            out.append("\\")
+            out.append(nxt)
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _scan_backtick_sub(script: str, start: int, *, in_double: bool) -> tuple[str, int]:
+    """Scans a POSIX backtick substitution body starting after opening `` ` ``, unescaping one level of `` \\` ``/`` \\\\ ``/`` \\$ ``."""
+    body: list[str] = []
+    j = start
+    n = len(script)
+    while j < n:
+        ch = script[j]
+        if ch == "\\" and j + 1 < n:
+            nxt = script[j + 1]
+            if nxt == "\n":
+                j += 2
+                continue
+            if script[j + 1 : j + 3] == "\r\n":
+                j += 3
+                continue
+            if nxt in {"$", "`", "\\"} or (in_double and nxt == '"'):
+                body.append(nxt)
+            else:
+                body.append("\\")
+                body.append(nxt)
+            j += 2
+            continue
+        if ch == "`":
+            return "".join(body), j + 1
+        body.append(ch)
+        j += 1
+    return "".join(body), j
+
+
+def _scan_arith_body(
+    script: str,
+    start: int,
+    *,
+    require_double_close: bool,
+    outer_in_double: bool = True,
+) -> tuple[str, int, list[str]] | None:
+    """Scans `$(( ... ))` or `(( ... ))` arithmetic content without treating `<<` as a here-doc, collecting inner `cmd_subs`."""
+    subs: list[str] = []
+    paren_depth = 0
+    in_single = False
+    in_double = False
+    j = start
+    n = len(script)
+    while j < n:
+        ch = script[j]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            j += 1
+            continue
+        if ch == "\\" and j + 1 < n:
+            if script[j + 1] == "\n":
+                j += 2
+                continue
+            if script[j + 1 : j + 3] == "\r\n":
+                j += 3
+                continue
+            j += 2
+            continue
+        if not outer_in_double and not in_double and script[j : j + 2] == "$'":
+            j += 2
+            while j < n:
+                if script[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if script[j] == "'":
+                    j += 1
+                    break
+                j += 1
+            continue
+        if not outer_in_double and not in_double and ch == "'":
+            in_single = True
+            j += 1
+            continue
+        if ch == '"':
+            in_double = not in_double
+            j += 1
+            continue
+        if script[j : j + 3] == "$((":
+            nested = _scan_arith_body(
+                script,
+                j + 3,
+                require_double_close=False,
+                outer_in_double=outer_in_double or in_double,
+            )
+            assert nested is not None
+            _, j, inner_subs = nested
+            subs.extend(inner_subs)
+            continue
+        if script[j : j + 2] == "$(":
+            _, body_end, next_j = _lex_shell_impl(script, j + 2, stop_on_rparen=True)
+            sub_raw = script[j + 2 : body_end].strip()
+            if sub_raw:
+                subs.append(sub_raw)
+            j = next_j
+            continue
+        if script[j : j + 2] == "${":
+            _, j, p_cmd, p_in, p_out = _scan_param_expansion(
+                script, j + 2, outer_in_double=outer_in_double or in_double
+            )
+            subs.extend(p_cmd)
+            subs.extend(p_in)
+            subs.extend(p_out)
+            continue
+        if ch == "`":
+            sub_body, j = _scan_backtick_sub(
+                script, j + 1, in_double=outer_in_double or in_double
+            )
+            if sub_body.strip():
+                subs.append(sub_body.strip())
+            continue
+        if not in_double:
+            if ch == "(":
+                paren_depth += 1
+                j += 1
+                continue
+            if ch == ")":
+                if paren_depth > 0:
+                    paren_depth -= 1
+                    j += 1
+                    continue
+                if j + 1 < n and script[j + 1] == ")":
+                    return script[start:j], j + 2, subs
+                if require_double_close:
+                    return None
+                j += 1
+                continue
+        j += 1
+    if require_double_close:
+        return None
+    return script[start:j], j, subs
+
+
+def _scan_bracket_arith(script: str, start: int) -> tuple[str, int, list[str]]:
+    """Scans legacy Bash `$[ ... ]` arithmetic expansion without treating `<<` as a here-doc."""
+    subs: list[str] = []
+    bracket_depth = 0
+    j = start
+    n = len(script)
+    while j < n:
+        ch = script[j]
+        if ch == "\\" and j + 1 < n:
+            j += 2
+            continue
+        if script[j : j + 3] == "$((":
+            arith = _scan_arith_body(script, j + 3, require_double_close=False)
+            assert arith is not None
+            _, j, a_subs = arith
+            subs.extend(a_subs)
+            continue
+        if script[j : j + 2] == "$(":
+            _, body_end, next_j = _lex_shell_impl(script, j + 2, stop_on_rparen=True)
+            sub_raw = script[j + 2 : body_end].strip()
+            if sub_raw:
+                subs.append(sub_raw)
+            j = next_j
+            continue
+        if script[j : j + 2] == "${":
+            _, j, p_cmd, p_in, p_out = _scan_param_expansion(script, j + 2, outer_in_double=True)
+            subs.extend(p_cmd)
+            subs.extend(p_in)
+            subs.extend(p_out)
+            continue
+        if ch == "`":
+            sub_body, j = _scan_backtick_sub(script, j + 1, in_double=True)
+            if sub_body.strip():
+                subs.append(sub_body.strip())
+            continue
+        if ch == "[":
+            bracket_depth += 1
+        elif ch == "]":
+            if bracket_depth == 0:
+                return script[start:j], j + 1, subs
+            bracket_depth -= 1
+        j += 1
+    return script[start:j], j, subs
+
+
+def _scan_param_expansion(
+    script: str,
+    start: int,
+    *,
+    outer_in_double: bool,
+) -> tuple[str, int, list[str], list[str], list[str]]:
+    """Scans a POSIX/Bash `${...}` parameter expansion (starting after `${`) honoring outer double-quote rules."""
+    cmd_subs: list[str] = []
+    in_proc_subs: list[str] = []
+    out_proc_subs: list[str] = []
+    inner_single = False
+    inner_double = False
+    j = start
+    n = len(script)
+    while j < n:
+        ch = script[j]
+        if inner_single:
+            if ch == "'":
+                inner_single = False
+            j += 1
+            continue
+        if ch == "\\" and j + 1 < n:
+            if script[j + 1] == "\n":
+                j += 2
+                continue
+            if script[j + 1 : j + 3] == "\r\n":
+                j += 3
+                continue
+            j += 2
+            continue
+        if not outer_in_double and not inner_double and script[j : j + 2] == "$'":
+            j += 2
+            while j < n:
+                if script[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if script[j] == "'":
+                    j += 1
+                    break
+                j += 1
+            continue
+        if not outer_in_double and not inner_double and ch == "'":
+            inner_single = True
+            j += 1
+            continue
+        if ch == '"':
+            inner_double = not inner_double
+            j += 1
+            continue
+        if script[j : j + 3] == "$((":
+            arith = _scan_arith_body(
+                script,
+                j + 3,
+                require_double_close=False,
+                outer_in_double=outer_in_double or inner_double,
+            )
+            assert arith is not None
+            _, j, a_subs = arith
+            cmd_subs.extend(a_subs)
+            continue
+        if script[j : j + 2] == "$(":
+            _, body_end, next_j = _lex_shell_impl(script, j + 2, stop_on_rparen=True)
+            sub_raw = script[j + 2 : body_end].strip()
+            if sub_raw:
+                cmd_subs.append(sub_raw)
+            j = next_j
+            continue
+        if script[j : j + 2] == "${":
+            _, j, p_cmd, p_in, p_out = _scan_param_expansion(
+                script, j + 2, outer_in_double=outer_in_double or inner_double
+            )
+            cmd_subs.extend(p_cmd)
+            in_proc_subs.extend(p_in)
+            out_proc_subs.extend(p_out)
+            continue
+        if ch == "`":
+            sub_body, j = _scan_backtick_sub(
+                script, j + 1, in_double=outer_in_double or inner_double
+            )
+            if sub_body.strip():
+                cmd_subs.append(sub_body.strip())
+            continue
+        if not outer_in_double and not inner_double and script[j : j + 2] in {"<(", ">("}:
+            opener = script[j : j + 2]
+            _, body_end, next_j = _lex_shell_impl(script, j + 2, stop_on_rparen=True)
+            sub_raw = script[j + 2 : body_end].strip()
+            if sub_raw:
+                if opener == "<(":
+                    in_proc_subs.append(sub_raw)
+                else:
+                    out_proc_subs.append(sub_raw)
+            j = next_j
+            continue
+        if not inner_double and ch == "}":
+            return script[start:j], j + 1, cmd_subs, in_proc_subs, out_proc_subs
+        j += 1
+    return script[start:j], j, cmd_subs, in_proc_subs, out_proc_subs
+
+
+def _extract_heredoc_cmd_subs(body: str) -> list[str]:
+    """Extracts `$(...)`, `$((...))`, `${...}`, and backtick substitutions from an unquoted POSIX here-doc body."""
+    subs: list[str] = []
+    i = 0
+    n = len(body)
+    while i < n:
+        ch = body[i]
+        if ch == "\\" and i + 1 < n:
+            if body[i + 1] == "\n":
+                i += 2
+                continue
+            if body[i + 1 : i + 3] == "\r\n":
+                i += 3
+                continue
+            if body[i + 1] in {"$", "`", "\\"}:
+                i += 2
+                continue
+            i += 1
+            continue
+        if body[i : i + 3] == "$((":
+            arith = _scan_arith_body(
+                body, i + 3, require_double_close=False, outer_in_double=True
+            )
+            assert arith is not None
+            _, i, a_subs = arith
+            subs.extend(a_subs)
+            continue
+        if body[i : i + 2] == "$(":
+            _, body_end, next_i = _lex_shell_impl(body, i + 2, stop_on_rparen=True)
+            sub_raw = body[i + 2 : body_end].strip()
+            if sub_raw:
+                subs.append(sub_raw)
+            i = next_i
+            continue
+        if body[i : i + 2] == "${":
+            _, i, p_cmd, p_in, p_out = _scan_param_expansion(body, i + 2, outer_in_double=True)
+            subs.extend(p_cmd)
+            subs.extend(p_in)
+            subs.extend(p_out)
+            continue
+        if ch == "`":
+            sub_body, i = _scan_backtick_sub(body, i + 1, in_double=False)
+            if sub_body.strip():
+                subs.append(sub_body.strip())
+            continue
+        i += 1
+    return subs
+
+
+def _lex_shell_impl(
+    script: str,
+    start: int = 0,
+    *,
+    stop_on_rparen: bool = False,
+) -> tuple[list[ShellToken], int, int]:
+    """Unified recursive quote-aware POSIX/Bash lexer supporting `${...}`, `((...))`, `case...esac`, and here-docs."""
+    tokens: list[ShellToken] = []
+    word_chars: list[str] = []
+    word_cmd_subs: list[str] = []
+    word_in_proc_subs: list[str] = []
+    word_out_proc_subs: list[str] = []
+    in_word = False
+    word_quoted = False
+    in_single = False
+    in_double = False
+    at_cmd_pos = True
+    after_time = False
+    after_coproc = False
+    for_state = ""  # "" | "expect_var" | "after_var" | "in_list"
+    expect_fn_name = False
+    just_flushed_cmd_name = False
+    in_fn_empty_parens = False
+    expect_redir_target = False
+    expect_heredoc_delim: tuple[int, bool] | None = None
+    pending_heredocs: list[tuple[int, str, bool, bool]] = []
+    paren_depth = 0
+    # Each entry is [state, paren_depth] where state in {"await_word", "await_in", "pattern_start", "pattern", "body"}.
+    case_stack: list[list[Any]] = []
+
+    def _active_case_state() -> str | None:
+        if case_stack and case_stack[-1][1] == paren_depth:
+            return case_stack[-1][0]
+        return None
+
+    def _flush_word(*, before_redir: bool = False) -> None:
+        nonlocal in_word, word_quoted, at_cmd_pos, after_time, after_coproc, for_state
+        nonlocal expect_fn_name, just_flushed_cmd_name, in_fn_empty_parens
+        nonlocal expect_redir_target, expect_heredoc_delim
+        if not in_word:
+            return
+        text = "".join(word_chars)
+        is_io_num = (
+            before_redir
+            and not expect_redir_target
+            and not word_quoted
+            and ((text.isascii() and text.isdigit()) or bool(BASH_FD_VAR_RE.match(text)))
+        )
+        kind = "io_number" if is_io_num else "word"
+        tokens.append(
+            ShellToken(
+                text=text,
+                kind=kind,
+                quoted=word_quoted,
+                cmd_subs=tuple(word_cmd_subs),
+                in_proc_subs=tuple(word_in_proc_subs),
+                out_proc_subs=tuple(word_out_proc_subs),
+            )
+        )
+        was_redir_target = expect_redir_target
+        in_fn_empty_parens = False
+        if kind == "word":
+            expect_redir_target = False
+            if expect_heredoc_delim is not None:
+                op_idx, strip_tabs = expect_heredoc_delim
+                pending_heredocs.append((op_idx, text, strip_tabs, word_quoted))
+                expect_heredoc_delim = None
+            elif not was_redir_target:
+                prev_after_time = after_time
+                prev_after_coproc = after_coproc
+                prev_for_state = for_state
+                prev_expect_fn_name = expect_fn_name
+                after_time = False
+                after_coproc = False
+                for_state = ""
+                expect_fn_name = False
+                just_flushed_cmd_name = False
+                c_state = _active_case_state()
+                if c_state == "await_word":
+                    case_stack[-1][0] = "await_in"
+                    at_cmd_pos = False
+                elif c_state == "await_in" and not word_quoted and text == "in":
+                    case_stack[-1][0] = "pattern_start"
+                    at_cmd_pos = False
+                elif c_state == "pattern_start":
+                    if not word_quoted and text == "esac":
+                        case_stack.pop()
+                    else:
+                        case_stack[-1][0] = "pattern"
+                    at_cmd_pos = False
+                elif c_state == "pattern":
+                    at_cmd_pos = False
+                elif (
+                    c_state == "body"
+                    and at_cmd_pos
+                    and not word_quoted
+                    and text == "esac"
+                ):
+                    case_stack.pop()
+                    at_cmd_pos = False
+                elif prev_for_state == "expect_var":
+                    for_state = "after_var"
+                    at_cmd_pos = False
+                elif prev_for_state == "after_var":
+                    if not word_quoted and text in {"do", "{"}:
+                        at_cmd_pos = True
+                    elif not word_quoted and text == "in":
+                        for_state = "in_list"
+                        at_cmd_pos = False
+                    else:
+                        at_cmd_pos = False
+                elif prev_for_state == "in_list":
+                    for_state = "in_list"
+                    at_cmd_pos = False
+                elif prev_expect_fn_name:
+                    at_cmd_pos = True
+                    just_flushed_cmd_name = True
+                elif prev_after_time and not word_quoted and text in {"-p", "--"}:
+                    after_time = text == "-p"
+                    at_cmd_pos = True
+                elif prev_after_coproc and not word_quoted and text not in SHELL_KEYWORDS and text not in {"case", "for", "select", "function"}:
+                    # `coproc NAME <compound>` or `coproc simple_cmd`: keep `at_cmd_pos = True` if NAME precedes a compound body.
+                    at_cmd_pos = True
+                elif at_cmd_pos and not word_quoted and text == "case":
+                    case_stack.append(["await_word", paren_depth])
+                    at_cmd_pos = False
+                elif at_cmd_pos and not word_quoted and text == "function":
+                    expect_fn_name = True
+                    at_cmd_pos = False
+                elif at_cmd_pos and not word_quoted and text in {"for", "select"}:
+                    for_state = "expect_var"
+                    at_cmd_pos = False
+                elif at_cmd_pos and not word_quoted and text == "time":
+                    after_time = True
+                    at_cmd_pos = True
+                elif at_cmd_pos and not word_quoted and text == "coproc":
+                    after_coproc = True
+                    at_cmd_pos = True
+                elif at_cmd_pos and (
+                    (not word_quoted and text in SHELL_KEYWORDS) or ENV_ASSIGN_RE.match(text)
+                ):
+                    at_cmd_pos = True
+                elif at_cmd_pos:
+                    just_flushed_cmd_name = True
+                    at_cmd_pos = False
+                else:
+                    at_cmd_pos = False
+        word_chars.clear()
+        word_cmd_subs.clear()
+        word_in_proc_subs.clear()
+        word_out_proc_subs.clear()
+        in_word = False
+        word_quoted = False
+
+    i = start
+    n = len(script)
+    while i < n:
+        ch = script[i]
+
+        # Single-quoted span: all characters literal until closing `'`.
+        if in_single:
+            if ch == "'":
+                in_single = False
+            else:
+                word_chars.append(ch)
+            i += 1
+            continue
+
+        # Double-quoted span: `\`, `$((...))`, `$(...)`, `${...}`, backticks expand; newlines stay in word.
+        if in_double:
+            if ch == "\\" and i + 1 < n:
+                nxt = script[i + 1]
+                if nxt == "\n":
+                    i += 2
+                    continue
+                if script[i + 1 : i + 3] == "\r\n":
+                    i += 3
+                    continue
+                if nxt in {"$", "`", '"', "\\"}:
+                    word_chars.append(nxt)
+                else:
+                    word_chars.append("\\")
+                    word_chars.append(nxt)
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+                i += 1
+                continue
+            if script[i : i + 3] == "$((":
+                arith = _scan_arith_body(
+                    script, i + 3, require_double_close=False, outer_in_double=True
+                )
+                assert arith is not None
+                a_body, i, a_subs = arith
+                word_chars.append(f"$(({a_body}))")
+                word_cmd_subs.extend(a_subs)
+                continue
+            if script[i : i + 2] == "$(":
+                _, body_end, next_i = _lex_shell_impl(script, i + 2, stop_on_rparen=True)
+                sub_body = script[i + 2 : body_end]
+                word_chars.append(f"$({sub_body})")
+                if sub_body.strip():
+                    word_cmd_subs.append(sub_body.strip())
+                i = next_i
+                continue
+            if script[i : i + 2] == "${":
+                p_raw, i, p_cmd, p_in, p_out = _scan_param_expansion(
+                    script, i + 2, outer_in_double=True
+                )
+                word_chars.append(f"${{{p_raw}}}")
+                word_cmd_subs.extend(p_cmd)
+                word_in_proc_subs.extend(p_in)
+                word_out_proc_subs.extend(p_out)
+                continue
+            if ch == "`":
+                sub_body, i = _scan_backtick_sub(script, i + 1, in_double=True)
+                word_chars.append(f"`{sub_body}`")
+                if sub_body.strip():
+                    word_cmd_subs.append(sub_body.strip())
+                continue
+            word_chars.append(ch)
+            i += 1
+            continue
+
+        # Unquoted POSIX `\\\r?\n` line continuation (deleted with no char; preserves `in_word` state).
+        if ch == "\\" and i + 1 < n:
+            if script[i + 1] == "\n":
+                i += 2
+                continue
+            if script[i + 1 : i + 3] == "\r\n":
+                i += 3
+                continue
+            in_word = True
+            word_quoted = True
+            word_chars.append(script[i + 1])
+            i += 2
+            continue
+
+        # Unquoted `#` comment starts ONLY at word start (`not in_word`).
+        if ch == "#" and not in_word:
+            while i < n and script[i] != "\n":
+                i += 1
+            continue
+
+        # Unquoted horizontal whitespace terminates the current word.
+        if ch in " \t" or (ch == "\r" and (i + 1 >= n or script[i + 1] != "\n")):
+            _flush_word()
+            i += 1
+            continue
+
+        # Unquoted newline: emits `"\n"` op and reads any queued here-doc bodies verbatim.
+        if ch == "\n" or (ch == "\r" and i + 1 < n and script[i + 1] == "\n"):
+            _flush_word()
+            expect_redir_target = False
+            expect_heredoc_delim = None
+            after_time = False
+            after_coproc = False
+            if for_state == "in_list":
+                for_state = ""
+            expect_fn_name = False
+            just_flushed_cmd_name = False
+            in_fn_empty_parens = False
+            c_state = _active_case_state()
+            at_cmd_pos = c_state is None or c_state == "body"
+            tokens.append(ShellToken("\n", "op"))
+            i += 2 if ch == "\r" else 1
+            if pending_heredocs:
+                for op_idx, delim, strip_tabs, delim_quoted in pending_heredocs:
+                    body_lines: list[str] = []
+                    while i < n:
+                        nl_pos = script.find("\n", i)
+                        if nl_pos == -1:
+                            raw_line = script[i:]
+                            i = n
+                        else:
+                            raw_line = script[i : nl_pos + 1]
+                            i = nl_pos + 1
+                        cmp_line = raw_line.rstrip("\r\n")
+                        if strip_tabs:
+                            cmp_line = cmp_line.lstrip("\t")
+                        if cmp_line == delim:
+                            break
+                        body_lines.append(raw_line.lstrip("\t") if strip_tabs else raw_line)
+                    orig = tokens[op_idx]
+                    tokens[op_idx] = ShellToken(
+                        text=orig.text,
+                        kind=orig.kind,
+                        heredoc_body="".join(body_lines),
+                        heredoc_expand=not delim_quoted,
+                    )
+                pending_heredocs.clear()
+            continue
+
+        # ANSI-C `$'...'` and locale `$"..."` quoting.
+        if script[i : i + 2] == "$'":
+            in_word = True
+            word_quoted = True
+            i += 2
+            while i < n:
+                if script[i] == "\\" and i + 1 < n:
+                    nxt = script[i + 1]
+                    word_chars.append(ANSI_C_ESCAPES.get(nxt, "\\" + nxt))
+                    i += 2
+                    continue
+                if script[i] == "'":
+                    i += 1
+                    break
+                word_chars.append(script[i])
+                i += 1
+            continue
+        if script[i : i + 2] == '$"':
+            in_word = True
+            word_quoted = True
+            in_double = True
+            i += 2
+            continue
+
+        # Quote openers.
+        if ch == "'":
+            in_word = True
+            word_quoted = True
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_word = True
+            word_quoted = True
+            in_double = True
+            i += 1
+            continue
+
+        # Arithmetic `$((...))` / `$[...]`, command substitution `$(...)`, parameter expansion `${...}`, and backticks.
+        if script[i : i + 3] == "$((":
+            in_word = True
+            arith = _scan_arith_body(script, i + 3, require_double_close=False)
+            assert arith is not None
+            a_body, i, a_subs = arith
+            word_chars.append(f"$(({a_body}))")
+            word_cmd_subs.extend(a_subs)
+            continue
+        if script[i : i + 2] == "$[":
+            in_word = True
+            b_body, i, b_subs = _scan_bracket_arith(script, i + 2)
+            word_chars.append(f"$[{b_body}]")
+            word_cmd_subs.extend(b_subs)
+            continue
+        if script[i : i + 2] == "$(":
+            in_word = True
+            _, body_end, next_i = _lex_shell_impl(script, i + 2, stop_on_rparen=True)
+            sub_body = script[i + 2 : body_end]
+            word_chars.append(f"$({sub_body})")
+            if sub_body.strip():
+                word_cmd_subs.append(sub_body.strip())
+            i = next_i
+            continue
+        if script[i : i + 2] == "${":
+            in_word = True
+            p_raw, i, p_cmd, p_in, p_out = _scan_param_expansion(
+                script, i + 2, outer_in_double=False
+            )
+            word_chars.append(f"${{{p_raw}}}")
+            word_cmd_subs.extend(p_cmd)
+            word_in_proc_subs.extend(p_in)
+            word_out_proc_subs.extend(p_out)
+            continue
+        if ch == "`":
+            in_word = True
+            sub_body, i = _scan_backtick_sub(script, i + 1, in_double=False)
+            word_chars.append(f"`{sub_body}`")
+            if sub_body.strip():
+                word_cmd_subs.append(sub_body.strip())
+            continue
+
+        # Bash arithmetic command `(( ... ))` at command position or after `for` (backtracks to nested subshell if not closed by `))`).
+        if not in_word and (at_cmd_pos or for_state == "expect_var") and script[i : i + 2] == "((":
+            arith = _scan_arith_body(script, i + 2, require_double_close=True)
+            if arith is not None:
+                a_body, i, a_subs = arith
+                tokens.append(ShellToken(f"(({a_body}))", "word", cmd_subs=tuple(a_subs)))
+                for_state = "after_var" if for_state == "expect_var" else ""
+                at_cmd_pos = False
+                after_time = False
+                after_coproc = False
+                expect_fn_name = False
+                just_flushed_cmd_name = False
+                in_fn_empty_parens = False
+                continue
+
+        # Multi-character shell operators (checked before `<(` / `>(` and single-char ops).
+        matched_multi = False
+        for op in SHELL_MULTI_CHAR_OPS:
+            if script.startswith(op, i):
+                is_redir = op == "<<<" or op in SHELL_REDIR_OPS
+                _flush_word(before_redir=op[0] in {"<", ">"})
+                op_idx = len(tokens)
+                tokens.append(ShellToken(op, "op"))
+                in_fn_empty_parens = False
+                if is_redir:
+                    expect_redir_target = True
+                    if op in {"<<", "<<-"}:
+                        expect_heredoc_delim = (op_idx, op == "<<-")
+                else:
+                    expect_redir_target = False
+                    expect_heredoc_delim = None
+                    after_time = False
+                    after_coproc = False
+                    for_state = ""
+                    expect_fn_name = False
+                    just_flushed_cmd_name = False
+                    if op in {";;", ";&", ";;&"} and _active_case_state() == "body":
+                        case_stack[-1][0] = "pattern_start"
+                        at_cmd_pos = False
+                    else:
+                        c_state = _active_case_state()
+                        at_cmd_pos = c_state is None or c_state == "body"
+                i += len(op)
+                matched_multi = True
+                break
+        if matched_multi:
+            continue
+
+        # Process substitutions `<(...)` and `>(...)` (word expansions, not control ops).
+        if script[i : i + 2] == "<(":
+            in_word = True
+            _, body_end, next_i = _lex_shell_impl(script, i + 2, stop_on_rparen=True)
+            sub_body = script[i + 2 : body_end]
+            word_chars.append(f"<({sub_body})")
+            if sub_body.strip():
+                word_in_proc_subs.append(sub_body.strip())
+            i = next_i
+            continue
+        if script[i : i + 2] == ">(":
+            in_word = True
+            _, body_end, next_i = _lex_shell_impl(script, i + 2, stop_on_rparen=True)
+            sub_body = script[i + 2 : body_end]
+            word_chars.append(f">({sub_body})")
+            if sub_body.strip():
+                word_out_proc_subs.append(sub_body.strip())
+            i = next_i
+            continue
+
+        # Single-character shell operators.
+        if ch in SHELL_OP_CHARS:
+            if ch == "(":
+                _flush_word()
+                expect_redir_target = False
+                after_time = False
+                after_coproc = False
+                for_state = ""
+                expect_fn_name = False
+                c_state = _active_case_state()
+                if c_state == "pattern_start":
+                    case_stack[-1][0] = "pattern"
+                    tokens.append(ShellToken("(", "case_lparen"))
+                    just_flushed_cmd_name = False
+                    in_fn_empty_parens = False
+                    at_cmd_pos = False
+                else:
+                    in_fn_empty_parens = just_flushed_cmd_name
+                    just_flushed_cmd_name = False
+                    paren_depth += 1
+                    tokens.append(ShellToken("(", "op"))
+                    at_cmd_pos = c_state != "pattern"
+                i += 1
+                continue
+            if ch == ")":
+                _flush_word()
+                expect_redir_target = False
+                after_time = False
+                after_coproc = False
+                for_state = ""
+                expect_fn_name = False
+                just_flushed_cmd_name = False
+                c_state = _active_case_state()
+                if c_state in {"pattern_start", "pattern"}:
+                    case_stack[-1][0] = "body"
+                    tokens.append(ShellToken(")", "case_rparen"))
+                    in_fn_empty_parens = False
+                    at_cmd_pos = True
+                    i += 1
+                    continue
+                if paren_depth == 0 and stop_on_rparen:
+                    return tokens, i, i + 1
+                if paren_depth > 0:
+                    paren_depth -= 1
+                while case_stack and case_stack[-1][1] > paren_depth:
+                    case_stack.pop()
+                tokens.append(ShellToken(")", "op"))
+                if in_fn_empty_parens:
+                    in_fn_empty_parens = False
+                    at_cmd_pos = True
+                else:
+                    at_cmd_pos = False
+                i += 1
+                continue
+            _flush_word(before_redir=ch in {"<", ">"})
+            tokens.append(ShellToken(ch, "op"))
+            in_fn_empty_parens = False
+            if ch in {"<", ">"}:
+                expect_redir_target = True
+            else:
+                expect_redir_target = False
+                expect_heredoc_delim = None
+                after_time = False
+                after_coproc = False
+                for_state = ""
+                expect_fn_name = False
+                just_flushed_cmd_name = False
+                c_state = _active_case_state()
+                if ch == "|" and c_state in {"pattern_start", "pattern"}:
+                    case_stack[-1][0] = "pattern"
+                    at_cmd_pos = False
+                else:
+                    at_cmd_pos = c_state is None or c_state == "body"
+            i += 1
+            continue
+
+        # Ordinary word character.
+        in_word = True
+        word_chars.append(ch)
+        i += 1
+
+    _flush_word()
+    return tokens, i, i
+
+
+def _lex_shell_script(script: str) -> list[ShellToken]:
+    """Quote-aware POSIX/Bash lexer preserving operators, `IO_NUMBER`s, substitutions, and here-doc bodies."""
+    tokens, _, _ = _lex_shell_impl(script, 0, stop_on_rparen=False)
+    return tokens
+
+
+def _extract_segment_io(
+    seg: list[ShellToken],
+) -> tuple[list[ShellToken], list[ShellToken], list[tuple[str, bool]]]:
+    """Separates command words from `<<<` here-strings, `<<`/`<<-` here-docs, and other redirections."""
+    cleaned: list[ShellToken] = []
+    herestrings: list[ShellToken] = []
+    heredocs: list[tuple[str, bool]] = []
+    i = 0
+    n = len(seg)
+    while i < n:
+        tok = seg[i]
+        if tok.kind == "op" and tok.text == "<<<":
+            if cleaned and cleaned[-1].kind == "io_number":
+                cleaned.pop()
+            if i + 1 < n and seg[i + 1].kind == "word":
+                herestrings.append(seg[i + 1])
+                i += 2
+            else:
+                i += 1
+            continue
+        if tok.kind == "op" and tok.text in SHELL_REDIR_OPS:
+            if cleaned and cleaned[-1].kind == "io_number":
+                cleaned.pop()
+            if tok.heredoc_body is not None:
+                heredocs.append((tok.heredoc_body, tok.heredoc_expand))
+            if i + 1 < n and seg[i + 1].kind == "word":
+                i += 2
+            else:
+                i += 1
+            continue
+        cleaned.append(tok)
+        i += 1
+    return cleaned, herestrings, heredocs
+
+
+def _is_unquoted_kw(tok: ShellToken, *words: str) -> bool:
+    return tok.kind == "word" and not tok.quoted and tok.text in words
+
+
+def _consume_trailing_redirs(tokens: list[ShellToken], pos: int) -> tuple[list[ShellToken], int]:
+    """Consumes redirection tokens immediately following a compound command (`(...) > >(sh)`, `{ ...; } <<< x`)."""
+    redirs: list[ShellToken] = []
+    n = len(tokens)
+    while pos < n:
+        tok = tokens[pos]
+        if tok.kind == "io_number" and pos + 1 < n and tokens[pos + 1].kind == "op" and (
+            tokens[pos + 1].text == "<<<" or tokens[pos + 1].text in SHELL_REDIR_OPS
+        ):
+            redirs.append(tok)
+            redirs.append(tokens[pos + 1])
+            pos += 2
+            if pos < n and tokens[pos].kind == "word":
+                redirs.append(tokens[pos])
+                pos += 1
+            continue
+        if tok.kind == "op" and (tok.text == "<<<" or tok.text in SHELL_REDIR_OPS):
+            redirs.append(tok)
+            pos += 1
+            if pos < n and tokens[pos].kind == "word":
+                redirs.append(tokens[pos])
+                pos += 1
+            continue
+        break
+    return redirs, pos
+
+
+def _parse_shell_stage(
+    tokens: list[ShellToken],
+    pos: int,
+    stop_keywords: frozenset[str],
+    *,
+    stop_on_rparen: bool,
+    stop_on_case_term: bool,
+) -> tuple[ShellStage | None, int]:
+    """Parses one pipeline stage (either a compound command with inner pipelines or a simple command)."""
+    n = len(tokens)
+    # Skip leading pipeline/command prefixes (`!`, `time [-p] [--]`, `coproc [NAME]`).
+    while pos < n:
+        if _is_unquoted_kw(tokens[pos], "!"):
+            pos += 1
+            continue
+        if _is_unquoted_kw(tokens[pos], "time"):
+            pos += 1
+            if pos < n and tokens[pos].kind == "word" and tokens[pos].text == "-p":
+                pos += 1
+            if pos < n and tokens[pos].kind == "word" and tokens[pos].text == "--":
+                pos += 1
+            continue
+        if _is_unquoted_kw(tokens[pos], "coproc"):
+            pos += 1
+            # `coproc NAME <compound>`: skip NAME when followed by a compound-command starter.
+            if (
+                pos + 1 < n
+                and tokens[pos].kind == "word"
+                and not _is_unquoted_kw(
+                    tokens[pos], "{", "if", "for", "while", "until", "select", "case"
+                )
+                and (
+                    (tokens[pos + 1].kind == "op" and tokens[pos + 1].text == "(")
+                    or _is_unquoted_kw(
+                        tokens[pos + 1], "{", "if", "for", "while", "until", "select", "case"
+                    )
+                )
+            ):
+                pos += 1
+            continue
+        break
+    if pos >= n:
+        return None, pos
+
+    tok = tokens[pos]
+    if stop_on_rparen and tok.kind == "op" and tok.text == ")":
+        return None, pos
+    if stop_on_case_term and tok.kind == "op" and tok.text in {";;", ";&", ";;&"}:
+        return None, pos
+    if stop_keywords and _is_unquoted_kw(tok, *stop_keywords):
+        return None, pos
+
+    # 0. Function definitions: `function <name> [()] <compound>` and `<name> () <compound>`.
+    if _is_unquoted_kw(tok, "function") and pos + 1 < n and tokens[pos + 1].kind == "word":
+        pos += 2
+        if (
+            pos + 1 < n
+            and tokens[pos].kind == "op"
+            and tokens[pos].text == "("
+            and tokens[pos + 1].kind == "op"
+            and tokens[pos + 1].text == ")"
+        ):
+            pos += 2
+        while pos < n and tokens[pos].kind == "op" and tokens[pos].text == "\n":
+            pos += 1
+        return _parse_shell_stage(
+            tokens,
+            pos,
+            stop_keywords,
+            stop_on_rparen=stop_on_rparen,
+            stop_on_case_term=stop_on_case_term,
+        )
+    if (
+        tok.kind == "word"
+        and pos + 2 < n
+        and tokens[pos + 1].kind == "op"
+        and tokens[pos + 1].text == "("
+        and tokens[pos + 2].kind == "op"
+        and tokens[pos + 2].text == ")"
+    ):
+        pos += 3
+        while pos < n and tokens[pos].kind == "op" and tokens[pos].text == "\n":
+            pos += 1
+        return _parse_shell_stage(
+            tokens,
+            pos,
+            stop_keywords,
+            stop_on_rparen=stop_on_rparen,
+            stop_on_case_term=stop_on_case_term,
+        )
+
+    # 1. Subshell `( ... )`.
+    if tok.kind == "op" and tok.text == "(":
+        sub_pipelines, pos = _parse_shell_list(
+            tokens, pos + 1, frozenset(), stop_on_rparen=True, stop_on_case_term=False
+        )
+        if pos < n and tokens[pos].kind == "op" and tokens[pos].text == ")":
+            pos += 1
+        redirs, pos = _consume_trailing_redirs(tokens, pos)
+        return ShellStage(tuple(redirs), tuple(sub_pipelines)), pos
+
+    # 2. Brace group `{ ...; }`.
+    if _is_unquoted_kw(tok, "{"):
+        sub_pipelines, pos = _parse_shell_list(
+            tokens, pos + 1, frozenset({"}"}), stop_on_rparen=False, stop_on_case_term=False
+        )
+        if pos < n and _is_unquoted_kw(tokens[pos], "}"):
+            pos += 1
+        redirs, pos = _consume_trailing_redirs(tokens, pos)
+        return ShellStage(tuple(redirs), tuple(sub_pipelines)), pos
+
+    # 3. `if ... then ... [elif ... then ...] [else ...] fi`.
+    if _is_unquoted_kw(tok, "if"):
+        sub_pipelines, pos = _parse_shell_list(
+            tokens, pos + 1, frozenset({"fi"}), stop_on_rparen=False, stop_on_case_term=False
+        )
+        if pos < n and _is_unquoted_kw(tokens[pos], "fi"):
+            pos += 1
+        redirs, pos = _consume_trailing_redirs(tokens, pos)
+        return ShellStage(tuple(redirs), tuple(sub_pipelines)), pos
+
+    # 4. `while` / `until` ... `do` ... `done`.
+    if _is_unquoted_kw(tok, "while", "until"):
+        sub_pipelines, pos = _parse_shell_list(
+            tokens, pos + 1, frozenset({"done"}), stop_on_rparen=False, stop_on_case_term=False
+        )
+        if pos < n and _is_unquoted_kw(tokens[pos], "done"):
+            pos += 1
+        redirs, pos = _consume_trailing_redirs(tokens, pos)
+        return ShellStage(tuple(redirs), tuple(sub_pipelines)), pos
+
+    # 5. `for` / `select` ... `do` ... `done` (or Bash `for ((...)) { ... }`).
+    if _is_unquoted_kw(tok, "for", "select"):
+        pos += 1
+        if pos < n and tokens[pos].kind == "word":
+            # Skip loop variable or C-style `((...))` arithmetic header token.
+            pos += 1
+        while pos < n and tokens[pos].kind == "op" and tokens[pos].text == "\n":
+            pos += 1
+        if pos < n and _is_unquoted_kw(tokens[pos], "in"):
+            pos += 1
+            while pos < n and not (
+                tokens[pos].kind == "op" and tokens[pos].text in {";", "\n"}
+            ):
+                pos += 1
+        while pos < n and tokens[pos].kind == "op" and tokens[pos].text in {";", "\n"}:
+            pos += 1
+        end_kw = "done"
+        if pos < n and _is_unquoted_kw(tokens[pos], "{"):
+            pos += 1
+            end_kw = "}"
+        elif pos < n and _is_unquoted_kw(tokens[pos], "do"):
+            pos += 1
+        sub_pipelines, pos = _parse_shell_list(
+            tokens, pos, frozenset({end_kw}), stop_on_rparen=False, stop_on_case_term=False
+        )
+        if pos < n and _is_unquoted_kw(tokens[pos], end_kw):
+            pos += 1
+        redirs, pos = _consume_trailing_redirs(tokens, pos)
+        return ShellStage(tuple(redirs), tuple(sub_pipelines)), pos
+
+    # 6. `case <word> in ... esac`.
+    if _is_unquoted_kw(tok, "case"):
+        pos += 1
+        if pos < n:
+            # Unconditionally consume the subject word (even if literally `in` or `esac`).
+            pos += 1
+        while pos < n and tokens[pos].kind == "op" and tokens[pos].text == "\n":
+            pos += 1
+        if pos < n and _is_unquoted_kw(tokens[pos], "in"):
+            pos += 1
+        arm_pipelines: list[ShellPipeline] = []
+        while pos < n:
+            while pos < n and tokens[pos].kind == "op" and tokens[pos].text == "\n":
+                pos += 1
+            if pos >= n or _is_unquoted_kw(tokens[pos], "esac"):
+                break
+            pat_start = pos
+            while (
+                pos < n
+                and tokens[pos].kind != "case_rparen"
+                and not (tokens[pos].kind == "op" and tokens[pos].text in {";;", ";&", ";;&"})
+            ):
+                pos += 1
+            if pos < n and tokens[pos].kind == "case_rparen":
+                pos += 1
+            elif pos >= n:
+                # Fail-safe if malformed/unlexed case lacks `case_rparen`: rewind rather than swallowing to EOF.
+                pos = pat_start
+                break
+            sub_p, pos = _parse_shell_list(
+                tokens, pos, frozenset({"esac"}), stop_on_rparen=False, stop_on_case_term=True
+            )
+            arm_pipelines.extend(sub_p)
+            if pos < n and tokens[pos].kind == "op" and tokens[pos].text in {";;", ";&", ";;&"}:
+                pos += 1
+        if pos < n and _is_unquoted_kw(tokens[pos], "esac"):
+            pos += 1
+        redirs, pos = _consume_trailing_redirs(tokens, pos)
+        return ShellStage(tuple(redirs), tuple(arm_pipelines)), pos
+
+    # 7. Simple command stage (preserves balanced inner `(...)` such as Bash array assignments `a=(1 2)`).
+    cmd_tokens: list[ShellToken] = []
+    inner_paren_depth = 0
+    while pos < n:
+        cur = tokens[pos]
+        if cur.kind == "op" and cur.text == "(":
+            inner_paren_depth += 1
+            cmd_tokens.append(cur)
+            pos += 1
+            continue
+        if cur.kind == "op" and cur.text == ")":
+            if inner_paren_depth > 0:
+                inner_paren_depth -= 1
+                cmd_tokens.append(cur)
+                pos += 1
+                continue
+            break
+        if inner_paren_depth == 0 and cur.kind == "op" and cur.text in {
+            "|",
+            "|&",
+            ";",
+            "&",
+            "&&",
+            "||",
+            "\n",
+            ";;",
+            ";&",
+            ";;&",
+        }:
+            break
+        if not cmd_tokens and stop_keywords and _is_unquoted_kw(cur, *stop_keywords):
+            break
+        cmd_tokens.append(cur)
+        pos += 1
+    if not cmd_tokens:
+        return None, pos
+    return ShellStage(tuple(cmd_tokens)), pos
+
+
+def _parse_shell_list(
+    tokens: list[ShellToken],
+    pos: int,
+    stop_keywords: frozenset[str],
+    *,
+    stop_on_rparen: bool,
+    stop_on_case_term: bool,
+) -> tuple[list[ShellPipeline], int]:
+    """Parses a list of pipelines separated by `;`, `&`, `&&`, `||`, `\\n`, and compound-clause keywords."""
+    pipelines: list[ShellPipeline] = []
+    n = len(tokens)
+    while pos < n:
+        # Skip list separators and compound-clause separator keywords (`then`/`else`/`elif`/`do`).
+        while pos < n and (
+            (tokens[pos].kind == "op" and tokens[pos].text in {"\n", ";", "&", "&&", "||"})
+            or _is_unquoted_kw(tokens[pos], *COMPOUND_SEP_KEYWORDS)
+        ):
+            pos += 1
+        if pos >= n:
+            break
+        if stop_on_rparen and tokens[pos].kind == "op" and tokens[pos].text == ")":
+            break
+        if stop_on_case_term and tokens[pos].kind == "op" and tokens[pos].text in {
+            ";;",
+            ";&",
+            ";;&",
+        }:
+            break
+        if stop_keywords and _is_unquoted_kw(tokens[pos], *stop_keywords):
+            break
+
+        stages: list[ShellStage] = []
+        start_pos = pos
+        while pos < n:
+            stage, next_pos = _parse_shell_stage(
+                tokens,
+                pos,
+                stop_keywords,
+                stop_on_rparen=stop_on_rparen,
+                stop_on_case_term=stop_on_case_term,
+            )
+            pos = next_pos
+            if stage is not None:
+                stages.append(stage)
+            if pos < n and tokens[pos].kind == "op" and tokens[pos].text in {"|", "|&"}:
+                pos += 1
+                while pos < n and tokens[pos].kind == "op" and tokens[pos].text == "\n":
+                    pos += 1
+                continue
+            break
+        if stages:
+            pipelines.append(ShellPipeline(tuple(stages)))
+        if pos == start_pos:
+            # Guarantee forward progress on malformed tokens (e.g., stray `)` or `;;`).
+            pos += 1
+    return pipelines, pos
+
+
+def _parse_shell_pipelines(tokens: list[ShellToken]) -> list[ShellPipeline]:
+    """Parses lexed shell tokens into structured `ShellPipeline`s preserving compound-command boundaries."""
+    pipelines, _ = _parse_shell_list(
+        tokens, 0, frozenset(), stop_on_rparen=False, stop_on_case_term=False
+    )
+    return pipelines
+
+
+def _unwrap_command_tokens(
+    tokens: list[ShellToken],
+    nested_scripts: list[str],
+) -> list[ShellToken]:
+    """Strips shell keywords, env assignments, variable prefixes, and wrappers (sudo/env/timeout/xargs/nice/ionice/exec/command)."""
+    tokens = list(tokens)
+    i = 0
+    n = len(tokens)
+    env_splices = 0
+    while i < n:
+        tok = tokens[i].text
+        if (
+            (not tokens[i].quoted and tok in SHELL_KEYWORDS)
+            or ENV_ASSIGN_RE.match(tok)
+            or SHELL_VAR_PREFIX_RE.match(tok)
+        ):
+            i += 1
+            continue
+        base = os.path.basename(tok)
+        if base == "sudo":
+            i += 1
+            saw_shell_flag = False
+            while i < n and tokens[i].text.startswith("-"):
+                flag = tokens[i].text
+                if flag == "--":
+                    i += 1
+                    break
+                if flag in {"-s", "--shell", "-i", "--login"}:
+                    saw_shell_flag = True
+                    i += 1
+                    continue
+                if ("=" not in flag and flag in SUDO_VALUE_FLAGS) or _short_flag_consumes_next(
+                    flag, SUDO_VALUE_SHORT_CHARS
+                ):
+                    if flag.startswith("-") and not flag.startswith("--"):
+                        prefix_chars = flag[1:-1]
+                        if any(ch in {"s", "i"} for ch in prefix_chars):
+                            saw_shell_flag = True
+                    i += 2
+                    continue
+                if flag.startswith("-") and not flag.startswith("--"):
+                    # Check combined short flags before any value-taking char that consumed its inline arg.
+                    for ch in flag[1:]:
+                        if ch in SUDO_VALUE_SHORT_CHARS:
+                            break
+                        if ch in {"s", "i"}:
+                            saw_shell_flag = True
+                i += 1
+            if saw_shell_flag:
+                if i >= n:
+                    return [ShellToken("sh", "word")]
+                rest = tokens[i:]
+                combined_subs = tuple(sub for t in rest for sub in t.cmd_subs)
+                return [
+                    ShellToken("sh", "word"),
+                    ShellToken("-c", "word"),
+                    ShellToken(" ".join(t.text for t in rest), "word", cmd_subs=combined_subs),
+                ]
+            continue
+        if base == "env":
+            i += 1
+            while i < n and (tokens[i].text.startswith("-") or ENV_ASSIGN_RE.match(tokens[i].text)):
+                flag = tokens[i].text
+                if flag == "--":
+                    i += 1
+                    break
+                split_val: str | None = None
+                src_tok: ShellToken | None = None
+                after_s = i + 1
+                if flag in {"-S", "--split-string"} or (
+                    _short_flag_consumes_next(flag, ENV_VALUE_SHORT_CHARS | {"S"})
+                    and flag[-1] == "S"
+                ):
+                    if i + 1 < n:
+                        src_tok = tokens[i + 1]
+                        split_val = src_tok.text
+                    after_s = i + 2
+                elif flag.startswith("--split-string="):
+                    src_tok = tokens[i]
+                    split_val = flag.split("=", 1)[1]
+                    after_s = i + 1
+                elif (
+                    flag.startswith("-")
+                    and not flag.startswith("--")
+                    and "S" in flag[1:]
+                    and "=" not in flag[1 : flag.index("S")]
+                    and not any(
+                        ch in ENV_VALUE_SHORT_CHARS for ch in flag[1 : flag.index("S")]
+                    )
+                ):
+                    src_tok = tokens[i]
+                    s_pos = flag.index("S")
+                    split_val = flag[s_pos + 1 :]
+                    after_s = i + 1
+
+                if split_val is not None:
+                    if any(ch in SHELL_OP_CHARS or ch == "`" for ch in split_val):
+                        nested_scripts.append(split_val)
+                    if env_splices < 8:
+                        env_splices += 1
+                        try:
+                            raw_parts = shlex.split(split_val)
+                        except ValueError:
+                            raw_parts = split_val.split()
+                        src_subs = src_tok.cmd_subs if src_tok is not None else ()
+                        spliced: list[ShellToken] = []
+                        matched_any_sub = False
+                        for part in raw_parts:
+                            part_subs = tuple(
+                                sub
+                                for sub in src_subs
+                                if sub in part or f"$({sub})" in part or f"`{sub}`" in part
+                            )
+                            if part_subs:
+                                matched_any_sub = True
+                            spliced.append(ShellToken(part, "word", cmd_subs=part_subs))
+                        if src_subs and not matched_any_sub and spliced:
+                            last = spliced[-1]
+                            spliced[-1] = ShellToken(last.text, last.kind, cmd_subs=src_subs)
+                        tokens = tokens[:i] + spliced + tokens[after_s:]
+                        n = len(tokens)
+                    else:
+                        i = after_s
+                    continue
+                if ("=" not in flag and flag in ENV_VALUE_FLAGS) or _short_flag_consumes_next(
+                    flag, ENV_VALUE_SHORT_CHARS
+                ):
+                    i += 2
+                else:
+                    i += 1
+            continue
+        if base in {"builtin", "coproc", "command", "exec", "nohup", "time", "nice", "ionice"}:
+            val_flags: frozenset[str] = frozenset()
+            val_short: frozenset[str] = frozenset()
+            if base == "nice":
+                val_flags, val_short = NICE_VALUE_FLAGS, NICE_VALUE_SHORT_CHARS
+            elif base == "ionice":
+                val_flags, val_short = IONICE_VALUE_FLAGS, IONICE_VALUE_SHORT_CHARS
+            elif base == "exec":
+                val_flags, val_short = EXEC_VALUE_FLAGS, EXEC_VALUE_SHORT_CHARS
+            i += 1
+            is_command_query = False
+            while i < n and tokens[i].text.startswith("-"):
+                flag = tokens[i].text
+                if flag == "--":
+                    i += 1
+                    break
+                if base == "command" and not flag.startswith("--") and any(
+                    ch in {"v", "V"} for ch in flag[1:]
+                ):
+                    is_command_query = True
+                if (val_flags and "=" not in flag and flag in val_flags) or (
+                    val_short and _short_flag_consumes_next(flag, val_short)
+                ):
+                    i += 2
+                else:
+                    i += 1
+            if is_command_query:
+                return []
+            continue
+        if base == "timeout":
+            i += 1
+            while i < n and tokens[i].text.startswith("-"):
+                flag = tokens[i].text
+                if flag == "--":
+                    i += 1
+                    break
+                if ("=" not in flag and flag in TIMEOUT_VALUE_FLAGS) or _short_flag_consumes_next(
+                    flag, TIMEOUT_VALUE_SHORT_CHARS
+                ):
+                    i += 2
+                else:
+                    i += 1
+            if i < n:
+                # Skip duration positional argument.
+                i += 1
+            continue
+        if base == "xargs":
+            i += 1
+            while i < n and tokens[i].text.startswith("-"):
+                flag = tokens[i].text
+                if flag == "--":
+                    i += 1
+                    break
+                if flag in {"-l", "--max-lines"} and i + 1 < n and tokens[i + 1].text.isdigit():
+                    i += 2
+                    continue
+                if ("=" not in flag and flag in XARGS_VALUE_FLAGS) or _short_flag_consumes_next(
+                    flag, XARGS_VALUE_SHORT_CHARS
+                ):
+                    i += 2
+                else:
+                    i += 1
+            continue
+        break
+    return tokens[i:]
+
+
+def _extract_shell_wrapper_scripts(
+    cmd_tokens: list[ShellToken],
+) -> tuple[bool, list[ShellToken], list[str]]:
+    """Extracts nested script tokens and text from POSIX `sh`/`bash` `-c` (handling `--rcfile`, `--init-file`, `-o`/`-O`, `-oc`, `+o`, `--`, `-`) and `eval`."""
+    if not cmd_tokens:
+        return False, [], []
+    base = os.path.basename(cmd_tokens[0].text)
+    if base == "eval":
+        eval_args = cmd_tokens[1:]
+        if eval_args and eval_args[0].text == "--":
+            eval_args = eval_args[1:]
+        body = " ".join(tok.text for tok in eval_args).strip()
+        return True, eval_args, ([body] if body else [])
+    if base not in SHELL_C_WRAPPERS:
+        return False, [], []
+    idx = 1
+    n = len(cmd_tokens)
+    saw_c = False
+    while idx < n:
+        tok = cmd_tokens[idx].text
+        if tok in {"--", "-"}:
+            idx += 1
+            break
+        if len(tok) < 2 or tok[0] not in {"-", "+"}:
+            break
+        if tok in {"-o", "+o", "-O", "+O", "--rcfile", "--init-file"}:
+            idx += 2
+            continue
+        if tok.startswith("--"):
+            idx += 1
+            continue
+        short = tok[1:]
+        if tok[0] == "-" and "c" in short:
+            saw_c = True
+        idx += 1 + short.count("o") + short.count("O")
+    if saw_c:
+        if idx < n:
+            return True, [cmd_tokens[idx]], [cmd_tokens[idx].text]
+        return True, [], []
+    return False, [], []
+
+
+def _extract_python_c_token(cmd_tokens: list[ShellToken]) -> ShellToken | None:
+    """Returns the inline script token when `python`/`python3` is invoked with `-c`."""
+    if not cmd_tokens or not PYTHON_CMD_RE.match(os.path.basename(cmd_tokens[0].text)):
+        return None
+    idx = 1
+    n = len(cmd_tokens)
+    while idx < n:
+        tok = cmd_tokens[idx].text
+        if tok in {"--", "-"} or not tok.startswith("-"):
+            return None
+        if tok == "--check-hash-based-pycs":
+            idx += 2
+            continue
+        if tok.startswith("--"):
+            idx += 1
+            continue
+        chars = tok[1:]
+        for pos, ch in enumerate(chars):
+            if ch in {"W", "X"}:
+                idx += 2 if pos == len(chars) - 1 else 1
+                break
+            if ch == "m":
+                return None
+            if ch == "c":
+                if pos == len(chars) - 1:
+                    return cmd_tokens[idx + 1] if idx + 1 < n else None
+                return cmd_tokens[idx]
+        else:
+            idx += 1
+    return None
+
+
+def _tokens_cmd_sub_downloader(tokens: list[ShellToken], *, _depth: int = 0) -> str | None:
+    """Returns the downloader basename if any token carries a command substitution invoking curl/wget/fetch."""
+    for tok in tokens:
+        for sub in tok.cmd_subs:
+            dl = _script_invokes_downloader(sub, _depth=_depth + 1)
+            if dl is not None:
+                return dl
+    return None
+
+
+def _segment_invokes_downloader(seg: list[ShellToken], *, _depth: int = 0) -> str | None:
+    """Returns the downloader basename if a simple segment invokes curl/wget/fetch directly or via wrappers/here-strings/here-docs/substitutions."""
+    if _depth > 8 or not seg:
+        return None
+    seg_clean, herestrings, heredocs = _extract_segment_io(seg)
+    inner_nested: list[str] = []
+    cmd = _unwrap_command_tokens(seg_clean, inner_nested)
+    if cmd:
+        base = os.path.basename(cmd[0].text)
+        if base in DOWNLOADER_CMDS:
+            return base
+        _is_wrapper, _wrapper_tokens, wrapper_scripts = _extract_shell_wrapper_scripts(cmd)
+        for ws in wrapper_scripts:
+            dl = _script_invokes_downloader(ws, _depth=_depth + 1)
+            if dl is not None:
+                return dl
+        if base in SHELL_WRAPPERS:
+            for hs in herestrings:
+                dl = _script_invokes_downloader(hs.text, _depth=_depth + 1)
+                if dl is not None:
+                    return dl
+            for body, expand in heredocs:
+                effective_body = _unescape_heredoc_body(body) if expand else body
+                dl = _script_invokes_downloader(effective_body, _depth=_depth + 1)
+                if dl is not None:
+                    return dl
+    for ns in inner_nested:
+        dl = _script_invokes_downloader(ns, _depth=_depth + 1)
+        if dl is not None:
+            return dl
+    for tok in seg:
+        for sub in (*tok.cmd_subs, *tok.in_proc_subs, *tok.out_proc_subs):
+            dl = _script_invokes_downloader(sub, _depth=_depth + 1)
+            if dl is not None:
+                return dl
+    for body, expand in heredocs:
+        if expand:
+            for sub in _extract_heredoc_cmd_subs(body):
+                dl = _script_invokes_downloader(sub, _depth=_depth + 1)
+                if dl is not None:
+                    return dl
+    return None
+
+
+def _stage_invokes_downloader(stage: ShellStage, *, _depth: int = 0) -> str | None:
+    """Returns the downloader basename if a simple or compound pipeline stage invokes curl/wget/fetch."""
+    if _depth > 8:
+        return None
+    if stage.tokens:
+        dl = _segment_invokes_downloader(list(stage.tokens), _depth=_depth + 1)
+        if dl is not None:
+            return dl
+    for sub_p in stage.sub_pipelines:
+        for sub_stage in sub_p.stages:
+            dl = _stage_invokes_downloader(sub_stage, _depth=_depth + 1)
+            if dl is not None:
+                return dl
+    return None
+
+
+def _script_invokes_downloader(script: str, *, _depth: int = 0) -> str | None:
+    """Recursively checks whether `script` invokes curl/wget/fetch directly or inside wrappers/substitutions."""
+    if _depth > 8:
+        return None
+    tokens = _lex_shell_script(script)
+    for pipeline in _parse_shell_pipelines(tokens):
+        for stage in pipeline.stages:
+            dl = _stage_invokes_downloader(stage, _depth=_depth + 1)
+            if dl is not None:
+                return dl
+    return None
+
+
+def _stage_invokes_interpreter(stage: ShellStage, *, _depth: int = 0) -> str | None:
+    """Returns the interpreter basename if a pipeline stage (simple or compound) invokes an interpreter or `>(interpreter)`."""
+    if _depth > 8:
+        return None
+    if stage.tokens:
+        seg_clean, _hs, _hd = _extract_segment_io(list(stage.tokens))
+        inner_nested: list[str] = []
+        cmd = _unwrap_command_tokens(seg_clean, inner_nested)
+        if cmd:
+            base = os.path.basename(cmd[0].text)
+            if PIPE_INTERPRETER_RE.match(base):
+                return base
+        for ns in inner_nested:
+            interp = _script_invokes_interpreter(ns, _depth=_depth + 1)
+            if interp is not None:
+                return interp
+        for tok in stage.tokens:
+            for psub in tok.out_proc_subs:
+                interp = _script_invokes_interpreter(psub, _depth=_depth + 1)
+                if interp is not None:
+                    return interp
+    for sub_p in stage.sub_pipelines:
+        for sub_stage in sub_p.stages:
+            interp = _stage_invokes_interpreter(sub_stage, _depth=_depth + 1)
+            if interp is not None:
+                return interp
+    return None
+
+
+def _script_invokes_interpreter(script: str, *, _depth: int = 0) -> str | None:
+    """Returns the interpreter basename if `script` invokes a shell/script interpreter directly or via wrappers/output process substitutions."""
+    if _depth > 8:
+        return None
+    tokens = _lex_shell_script(script)
+    for pipeline in _parse_shell_pipelines(tokens):
+        for stage in pipeline.stages:
+            interp = _stage_invokes_interpreter(stage, _depth=_depth + 1)
+            if interp is not None:
+                return interp
+    return None
+
+
+def _out_proc_subs_interpreter(out_proc_subs: list[str]) -> str | None:
+    """Returns the interpreter basename if any `>(...)` output process substitution invokes an interpreter."""
+    for psub in out_proc_subs:
+        interp = _script_invokes_interpreter(psub)
+        if interp is not None:
+            return interp
+    return None
+
+
+def _script_is_shell_wrapper(script: str, *, _depth: int = 0) -> bool:
+    """Returns True when `script` invokes a shell wrapper (`sh`/`bash`/`source`/`.`/`sudo -s`)."""
+    if _depth > 8:
+        return False
+    tokens = _lex_shell_script(script)
+    return any(
+        _stage_is_shell_wrapper(stage, _depth=_depth + 1)
+        for pipeline in _parse_shell_pipelines(tokens)
+        for stage in pipeline.stages
+    )
+
+
+def _stage_is_shell_wrapper(stage: ShellStage, *, _depth: int = 0) -> bool:
+    """Returns True when a stage invokes a shell wrapper (`sh`/`bash`/`source`/`.`/`sudo -s`) directly or via `>(...)`."""
+    if _depth > 8:
+        return False
+    if stage.tokens:
+        seg_clean, _hs, _hd = _extract_segment_io(list(stage.tokens))
+        cmd = _unwrap_command_tokens(seg_clean, [])
+        if cmd and os.path.basename(cmd[0].text) in SHELL_WRAPPERS:
+            return True
+        for tok in stage.tokens:
+            for psub in tok.out_proc_subs:
+                if _script_is_shell_wrapper(psub, _depth=_depth + 1):
+                    return True
+    return any(
+        _stage_is_shell_wrapper(sub_stage, _depth=_depth + 1)
+        for sub_p in stage.sub_pipelines
+        for sub_stage in sub_p.stages
+    )
+
+
+def _collect_stage_io_scripts(stage: ShellStage) -> list[str]:
+    """Collects here-string and here-doc bodies attached to a stage (e.g., `cat <<'EOF' | sh`, `cat <<< '...' | sh`)."""
+    scripts: list[str] = []
+    if stage.tokens:
+        _clean, herestrings, heredocs = _extract_segment_io(list(stage.tokens))
+        scripts.extend(tok.text for tok in herestrings)
+        scripts.extend(_unescape_heredoc_body(body) if expand else body for body, expand in heredocs)
+    for sub_p in stage.sub_pipelines:
+        for sub_stage in sub_p.stages:
+            scripts.extend(_collect_stage_io_scripts(sub_stage))
+    return scripts
+
+
+def _collect_script_io_scripts(script: str, *, _depth: int = 0) -> list[str]:
+    """Collects here-string and here-doc bodies from an input process substitution (`bash <(cat <<< '...')`)."""
+    if _depth > 4:
+        return []
+    scripts: list[str] = []
+    tokens = _lex_shell_script(script)
+    for pipeline in _parse_shell_pipelines(tokens):
+        for stage in pipeline.stages:
+            scripts.extend(_collect_stage_io_scripts(stage))
+    return scripts
+
+
+def _first_subcommand(
+    args: list[str],
+    value_flags: frozenset[str],
+    *,
+    value_short_chars: frozenset[str] = frozenset(),
+    skip_plus: bool = False,
+) -> tuple[str | None, int]:
+    """Returns the first non-option subcommand and its index after skipping global flags and value-flag arguments."""
+    idx = 0
+    n = len(args)
+    while idx < n:
+        tok = args[idx]
+        if tok == "--":
+            idx += 1
+            break
+        if skip_plus and tok.startswith("+"):
+            idx += 1
+            continue
+        if tok.startswith("-"):
+            if ("=" not in tok and tok in value_flags) or (
+                value_short_chars and _short_flag_consumes_next(tok, value_short_chars)
+            ):
+                idx += 2
+            else:
+                idx += 1
+            continue
+        return tok, idx
+    return (args[idx], idx) if idx < n else (None, idx)
+
+
+def _check_apt_install_tokens(
+    cmd_tokens: list[str],
+    w_rel: str,
+    tools_by_name: dict[str, DepEntry],
+    host_pkgs_by_name: dict[str, DepEntry],
+    findings: list[Finding],
+) -> None:
+    """Validates apt/apt-get/aptitude install/reinstall/build-dep packages against exact Debian pins and deps.txt."""
+    n = len(cmd_tokens)
+    j = 1
+    while j < n and cmd_tokens[j].startswith("-"):
+        tok = cmd_tokens[j]
+        if ("=" not in tok and tok in APT_VALUE_FLAGS) or _short_flag_consumes_next(
+            tok, APT_VALUE_SHORT_CHARS
+        ):
+            j += 2
+        else:
+            j += 1
+    if j >= n:
+        return
+    subcmd = cmd_tokens[j]
+    if subcmd == "build-dep":
+        findings.append(
+            Finding(
+                "WORKFLOW_UNVETTED_INSTALLER",
+                w_rel,
+                f"unpinned `{os.path.basename(cmd_tokens[0])} build-dep` is forbidden in workflows; pin exact packages in deps.txt",
+            )
+        )
+        return
+    if subcmd not in {"install", "reinstall"}:
+        return
+
+    k = j + 1
+    skip_next = False
+    while k < n:
+        arg = cmd_tokens[k]
+        if skip_next:
+            skip_next = False
+            k += 1
+            continue
+        if ("=" not in arg and arg in APT_VALUE_FLAGS) or _short_flag_consumes_next(
+            arg, APT_VALUE_SHORT_CHARS
+        ):
+            skip_next = True
+            k += 1
+            continue
+        if arg.startswith("-"):
+            k += 1
+            continue
+        if "=" not in arg or arg.startswith("=") or arg.endswith("="):
+            findings.append(
+                Finding(
+                    "WORKFLOW_APT_UNPINNED",
+                    w_rel,
+                    f"apt package `{arg}` must pin an exact version (`pkg=version`)",
+                )
+            )
+            k += 1
+            continue
+        pkg, deb_ver = arg.split("=", 1)
+        if not EXACT_DEB_VERSION_RE.fullmatch(deb_ver):
+            findings.append(
+                Finding(
+                    "WORKFLOW_APT_UNPINNED",
+                    w_rel,
+                    f"apt package `{arg}` version `{deb_ver}` must be an exact Debian version without wildcards",
+                )
+            )
+            k += 1
+            continue
+        dep_name = APT_TOOL_DEP_MAP.get(pkg)
+        if dep_name is not None:
+            upstream_ver = deb_ver.split(":", 1)[-1].split("-", 1)[0]
+            entry = tools_by_name.get(dep_name)
+            if entry is None:
+                findings.append(
+                    Finding(
+                        "DEP_UNLISTED",
+                        w_rel,
+                        f"workflow apt package `{pkg}` is missing `tool | {dep_name}` in deps.txt",
+                    )
+                )
+            elif entry.pin != upstream_ver:
+                findings.append(
+                    Finding(
+                        "DEP_PIN_MISMATCH",
+                        w_rel,
+                        f"workflow apt package `{arg}` upstream version `{upstream_ver}` differs from deps.txt `{dep_name}` pin `{entry.pin}`",
+                    )
+                )
+        elif pkg in host_pkgs_by_name:
+            host_entry = host_pkgs_by_name[pkg]
+            if host_entry.pin != deb_ver:
+                findings.append(
+                    Finding(
+                        "DEP_PIN_MISMATCH",
+                        w_rel,
+                        f"workflow apt package `{arg}` version `{deb_ver}` differs from deps.txt `host-pkg | {pkg}` pin `{host_entry.pin}`",
+                    )
+                )
+        else:
+            findings.append(
+                Finding(
+                    "DEP_UNLISTED",
+                    w_rel,
+                    f"workflow apt package `{pkg}` is not mapped to a deps.txt `tool` or `host-pkg` entry",
+                )
+            )
+        k += 1
+
+
+def _check_single_workflow_command(
+    cmd_tokens: list[str],
+    w_rel: str,
+    tools_by_name: dict[str, DepEntry],
+    host_pkgs_by_name: dict[str, DepEntry],
+    findings: list[Finding],
+) -> None:
+    if not cmd_tokens:
+        return
+    base = os.path.basename(cmd_tokens[0])
+
+    if base in APT_CMDS:
+        _check_apt_install_tokens(cmd_tokens, w_rel, tools_by_name, host_pkgs_by_name, findings)
+        return
+
+    if PIP_CMD_RE.match(base) or base == "pipx":
+        subcmd, _ = _first_subcommand(
+            cmd_tokens[1:],
+            PIP_GLOBAL_VALUE_FLAGS,
+            value_short_chars=PIP_GLOBAL_VALUE_SHORT_CHARS,
+        )
+        if subcmd == "install":
+            findings.append(
+                Finding(
+                    "WORKFLOW_UNVETTED_INSTALLER",
+                    w_rel,
+                    f"unvetted `{base} install` is forbidden in workflows; pin prerequisites in deps.txt",
+                )
+            )
+        return
+
+    if PYTHON_CMD_RE.match(base):
+        idx = 1
+        n = len(cmd_tokens)
+        while idx < n:
+            tok = cmd_tokens[idx]
+            if tok in {"--", "-"} or not tok.startswith("-"):
+                break
+            if tok == "--check-hash-based-pycs":
+                idx += 2
+                continue
+            if tok.startswith("--"):
+                idx += 1
+                continue
+            chars = tok[1:]
+            handled = False
+            for pos, ch in enumerate(chars):
+                if ch == "c":
+                    handled = True
+                    idx = n
+                    break
+                if ch in {"W", "X"}:
+                    handled = True
+                    idx += 2 if pos == len(chars) - 1 else 1
+                    break
+                if ch == "m":
+                    handled = True
+                    if pos == len(chars) - 1:
+                        mod = cmd_tokens[idx + 1] if idx + 1 < n else ""
+                        rest_idx = idx + 2
+                    else:
+                        mod = chars[pos + 1 :]
+                        rest_idx = idx + 1
+                    if mod in {"pip", "pipx"} or mod.startswith(("pip.", "pipx.")):
+                        subcmd, _ = _first_subcommand(
+                            cmd_tokens[rest_idx:],
+                            PIP_GLOBAL_VALUE_FLAGS,
+                            value_short_chars=PIP_GLOBAL_VALUE_SHORT_CHARS,
+                        )
+                        if subcmd == "install":
+                            findings.append(
+                                Finding(
+                                    "WORKFLOW_UNVETTED_INSTALLER",
+                                    w_rel,
+                                    f"unvetted `{base} -m {mod} install` is forbidden in workflows; pin prerequisites in deps.txt",
+                                )
+                            )
+                    idx = n
+                    break
+            if not handled:
+                idx += 1
+        return
+
+    if base == "uv":
+        first_sub, first_idx = _first_subcommand(cmd_tokens[1:], UV_GLOBAL_VALUE_FLAGS)
+        if first_sub in {"pip", "tool"}:
+            rest = cmd_tokens[1 + first_idx + 1 :]
+            second_sub, _ = _first_subcommand(
+                rest,
+                PIP_GLOBAL_VALUE_FLAGS | UV_GLOBAL_VALUE_FLAGS,
+                value_short_chars=PIP_GLOBAL_VALUE_SHORT_CHARS,
+            )
+            if second_sub == "install":
+                findings.append(
+                    Finding(
+                        "WORKFLOW_UNVETTED_INSTALLER",
+                        w_rel,
+                        f"unvetted `uv {first_sub} install` is forbidden in workflows; pin prerequisites in deps.txt",
+                    )
+                )
+        return
+
+    if base == "snap":
+        subcmd, _ = _first_subcommand(cmd_tokens[1:], SNAP_GLOBAL_VALUE_FLAGS)
+        if subcmd == "install":
+            findings.append(
+                Finding(
+                    "WORKFLOW_UNVETTED_INSTALLER",
+                    w_rel,
+                    "unvetted `snap install` is forbidden in workflows; pin prerequisites in deps.txt",
+                )
+            )
+        return
+
+    if base == "cargo":
+        subcmd, _ = _first_subcommand(
+            cmd_tokens[1:],
+            CARGO_GLOBAL_VALUE_FLAGS,
+            value_short_chars=CARGO_GLOBAL_VALUE_SHORT_CHARS,
+            skip_plus=True,
+        )
+        if subcmd in {"install", "binstall"}:
+            findings.append(
+                Finding(
+                    "WORKFLOW_UNVETTED_INSTALLER",
+                    w_rel,
+                    f"unvetted `cargo {subcmd}` is forbidden in workflows; install SHA-256 verified pinned binaries instead",
+                )
+            )
+        return
+
+    if base == "dpkg":
+        for tok in cmd_tokens[1:]:
+            if tok == "--":
+                break
+            if tok in {"-i", "--install", "--unpack"} or (
+                tok.startswith("-") and not tok.startswith("--") and "i" in tok[1:]
+            ):
+                findings.append(
+                    Finding(
+                        "WORKFLOW_UNVETTED_INSTALLER",
+                        w_rel,
+                        f"unvetted `dpkg {tok}` is forbidden in workflows; pin prerequisites in deps.txt",
+                    )
+                )
+                break
+
+
+def _check_shell_pipeline(
+    pipeline: ShellPipeline,
+    w_rel: str,
+    tools_by_name: dict[str, DepEntry],
+    host_pkgs_by_name: dict[str, DepEntry],
+    nested_scripts: list[str],
+    findings: list[Finding],
+) -> None:
+    has_pipe = len(pipeline.stages) >= 2
+    pipe_downloader_seen: str | None = None
+    pipe_flagged = False
+    upstream_io_scripts: list[str] = []
+
+    # 1. Check pipeline-level downloader -> interpreter (`|`/`|&`), same/compound-stage `> >(sh)`,
+    # and upstream here-doc/here-string piped into a downstream shell wrapper (`cat <<'EOF' | sh`).
+    for stage in pipeline.stages:
+        if has_pipe and not pipe_flagged and pipe_downloader_seen is not None:
+            interp = _stage_invokes_interpreter(stage)
+            if interp is not None:
+                findings.append(
+                    Finding(
+                        "WORKFLOW_PIPE_TO_SHELL",
+                        w_rel,
+                        f"piping `{pipe_downloader_seen}` output to `{interp}` is forbidden in workflows",
+                    )
+                )
+                pipe_flagged = True
+
+        if has_pipe and upstream_io_scripts and _stage_is_shell_wrapper(stage):
+            nested_scripts.extend(upstream_io_scripts)
+
+        stage_out_psubs = [psub for tok in stage.tokens for psub in tok.out_proc_subs]
+        if stage_out_psubs and any(_script_is_shell_wrapper(psub) for psub in stage_out_psubs):
+            nested_scripts.extend(_collect_stage_io_scripts(stage))
+        stage_dl = _stage_invokes_downloader(stage)
+        if stage_dl is not None:
+            if stage_out_psubs:
+                interp = _out_proc_subs_interpreter(stage_out_psubs)
+                if interp is not None:
+                    findings.append(
+                        Finding(
+                            "WORKFLOW_PIPE_TO_SHELL",
+                            w_rel,
+                            f"redirecting `{stage_dl}` output into process substitution `>({interp} ...)` is forbidden in workflows",
+                        )
+                    )
+            if has_pipe and pipe_downloader_seen is None:
+                pipe_downloader_seen = stage_dl
+
+        if has_pipe:
+            upstream_io_scripts.extend(_collect_stage_io_scripts(stage))
+
+    # 2. Recurse into compound-stage inner pipelines and inspect each stage's command/redirections.
+    for stage in pipeline.stages:
+        for sub_p in stage.sub_pipelines:
+            _check_shell_pipeline(
+                sub_p, w_rel, tools_by_name, host_pkgs_by_name, nested_scripts, findings
+            )
+
+        if not stage.tokens:
+            continue
+        seg_clean, herestrings, heredocs = _extract_segment_io(list(stage.tokens))
+        cmd = _unwrap_command_tokens(seg_clean, nested_scripts)
+
+        if not cmd:
+            if stage.sub_pipelines and (herestrings or heredocs):
+                interp = _stage_invokes_interpreter(stage)
+                if interp is not None:
+                    hs_dl = _tokens_cmd_sub_downloader(herestrings)
+                    if hs_dl is not None:
+                        findings.append(
+                            Finding(
+                                "WORKFLOW_PIPE_TO_SHELL",
+                                w_rel,
+                                f"feeding `{hs_dl}` output into `{interp}` via here-string (`<<<`) is forbidden in workflows",
+                            )
+                        )
+                    for body, expand in heredocs:
+                        if expand:
+                            for sub in _extract_heredoc_cmd_subs(body):
+                                hd_dl = _script_invokes_downloader(sub)
+                                if hd_dl is not None:
+                                    findings.append(
+                                        Finding(
+                                            "WORKFLOW_PIPE_TO_SHELL",
+                                            w_rel,
+                                            f"feeding `{hd_dl}` output into `{interp}` via here-doc (`<<`) is forbidden in workflows",
+                                        )
+                                    )
+                                    break
+                if _stage_is_shell_wrapper(stage):
+                    nested_scripts.extend(tok.text for tok in herestrings)
+                    nested_scripts.extend(
+                        _unescape_heredoc_body(body) if expand else body
+                        for body, expand in heredocs
+                    )
+            continue
+
+        base = os.path.basename(cmd[0].text)
+
+        if base in SHELL_WRAPPERS:
+            for tok in stage.tokens:
+                for psub in tok.in_proc_subs:
+                    nested_scripts.extend(_collect_script_io_scripts(psub))
+
+        if herestrings:
+            if PIPE_INTERPRETER_RE.match(base):
+                hs_dl = _tokens_cmd_sub_downloader(herestrings)
+                if hs_dl is not None:
+                    findings.append(
+                        Finding(
+                            "WORKFLOW_PIPE_TO_SHELL",
+                            w_rel,
+                            f"feeding `{hs_dl}` output into `{base}` via here-string (`<<<`) is forbidden in workflows",
+                        )
+                    )
+            if base in SHELL_WRAPPERS:
+                nested_scripts.extend(tok.text for tok in herestrings)
+
+        if heredocs:
+            if PIPE_INTERPRETER_RE.match(base):
+                for body, expand in heredocs:
+                    if expand:
+                        hd_dl: str | None = None
+                        for sub in _extract_heredoc_cmd_subs(body):
+                            hd_dl = _script_invokes_downloader(sub)
+                            if hd_dl is not None:
+                                break
+                        if hd_dl is not None:
+                            findings.append(
+                                Finding(
+                                    "WORKFLOW_PIPE_TO_SHELL",
+                                    w_rel,
+                                    f"feeding `{hd_dl}` output into `{base}` via here-doc (`<<`) is forbidden in workflows",
+                                )
+                            )
+                            break
+            if base in SHELL_WRAPPERS:
+                nested_scripts.extend(
+                    _unescape_heredoc_body(body) if expand else body
+                    for body, expand in heredocs
+                )
+
+        is_exec_wrapper, wrapper_tokens, wrapper_scripts = _extract_shell_wrapper_scripts(cmd)
+        if is_exec_wrapper:
+            wrapper_dl = _tokens_cmd_sub_downloader(wrapper_tokens)
+            if wrapper_dl is not None:
+                findings.append(
+                    Finding(
+                        "WORKFLOW_PIPE_TO_SHELL",
+                        w_rel,
+                        f"executing `{wrapper_dl}` command substitution via `{base}` is forbidden in workflows",
+                    )
+                )
+            nested_scripts.extend(wrapper_scripts)
+
+        py_c_tok = _extract_python_c_token(cmd)
+        if py_c_tok is not None:
+            py_dl = _tokens_cmd_sub_downloader([py_c_tok])
+            if py_dl is not None:
+                findings.append(
+                    Finding(
+                        "WORKFLOW_PIPE_TO_SHELL",
+                        w_rel,
+                        f"executing `{py_dl}` command substitution via `{base} -c` is forbidden in workflows",
+                    )
+                )
+
+        _check_single_workflow_command(
+            [tok.text for tok in cmd], w_rel, tools_by_name, host_pkgs_by_name, findings
+        )
+
+
+def _check_workflow_run_installers(
     run_script: Any,
     w_rel: str,
     tools_by_name: dict[str, DepEntry],
+    host_pkgs_by_name: dict[str, DepEntry],
     findings: list[Finding],
+    *,
+    _depth: int = 0,
 ) -> None:
-    if not isinstance(run_script, str):
+    if not isinstance(run_script, str) or _depth > 8:
         return
-    joined = re.sub(r"\\\r?\n", " ", run_script)
-    for raw_line in joined.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        try:
-            tokens = shlex.split(line, comments=True)
-        except ValueError:
-            tokens = line.split()
-        idx = 0
-        n = len(tokens)
-        while idx < n:
-            tok = tokens[idx]
-            if tok in {"apt", "apt-get"} and idx + 1 < n:
-                j = idx + 1
-                apt_value_flags = {
-                    "-o",
-                    "--option",
-                    "-t",
-                    "--target-release",
-                    "--default-release",
-                    "-c",
-                    "--config-file",
-                    "-a",
-                    "--host-architecture",
-                    "-C",
-                }
-                while j < n and tokens[j].startswith("-"):
-                    if tokens[j] in apt_value_flags:
-                        j += 2
-                    else:
-                        j += 1
-                if j < n and tokens[j] == "install":
-                    k = j + 1
-                    skip_next = False
-                    while k < n:
-                        arg = tokens[k]
-                        if skip_next:
-                            skip_next = False
-                            k += 1
-                            continue
-                        if arg in {";", "&&", "||", "|", "&", ")"} or arg.startswith("#"):
-                            break
-                        if arg in apt_value_flags:
-                            skip_next = True
-                            k += 1
-                            continue
-                        if arg.startswith("-"):
-                            k += 1
-                            continue
-                        if "=" not in arg or arg.startswith("=") or arg.endswith("="):
-                            findings.append(
-                                Finding(
-                                    "WORKFLOW_APT_UNPINNED",
-                                    w_rel,
-                                    f"apt package `{arg}` must pin an exact version (`pkg=version`)",
-                                )
-                            )
-                        else:
-                            pkg, deb_ver = arg.split("=", 1)
-                            if pkg in APT_BUILD_HOST_EXEMPT_PKGS:
-                                k += 1
-                                continue
-                            dep_name = APT_TOOL_DEP_MAP.get(pkg)
-                            if dep_name is None:
-                                findings.append(
-                                    Finding(
-                                        "DEP_UNLISTED",
-                                        w_rel,
-                                        f"workflow apt package `{pkg}` is not mapped to a deps.txt entry",
-                                    )
-                                )
-                            else:
-                                upstream_ver = deb_ver.split(":", 1)[-1].split("-", 1)[0]
-                                entry = tools_by_name.get(dep_name)
-                                if entry is None:
-                                    findings.append(
-                                        Finding(
-                                            "DEP_UNLISTED",
-                                            w_rel,
-                                            f"workflow apt package `{pkg}` is missing `tool | {dep_name}` in deps.txt",
-                                        )
-                                    )
-                                elif entry.pin != upstream_ver:
-                                    findings.append(
-                                        Finding(
-                                            "DEP_PIN_MISMATCH",
-                                            w_rel,
-                                            f"workflow apt package `{arg}` upstream version `{upstream_ver}` differs from deps.txt `{dep_name}` pin `{entry.pin}`",
-                                        )
-                                    )
-                        k += 1
-                    idx = k
-                    continue
-            idx += 1
+    tokens = _lex_shell_script(run_script)
+    nested_scripts: list[str] = []
+
+    # 1. Inspect substitutions on all lexed tokens (including redirection targets, here-strings, and compound headers).
+    for tok in tokens:
+        nested_scripts.extend(tok.cmd_subs)
+        for psub in tok.in_proc_subs:
+            dl = _script_invokes_downloader(psub)
+            if dl is not None:
+                findings.append(
+                    Finding(
+                        "WORKFLOW_PIPE_TO_SHELL",
+                        w_rel,
+                        f"downloading and executing via process substitution (`<({dl} ...)`) is forbidden in workflows",
+                    )
+                )
+            nested_scripts.append(psub)
+        nested_scripts.extend(tok.out_proc_subs)
+        if tok.heredoc_body is not None and tok.heredoc_expand:
+            nested_scripts.extend(_extract_heredoc_cmd_subs(tok.heredoc_body))
+
+    # 2. Parse structured pipelines (preserving subshell/brace/compound boundaries) and inspect every pipeline.
+    for pipeline in _parse_shell_pipelines(tokens):
+        _check_shell_pipeline(
+            pipeline, w_rel, tools_by_name, host_pkgs_by_name, nested_scripts, findings
+        )
+
+    for nested in nested_scripts:
+        _check_workflow_run_installers(
+            nested,
+            w_rel,
+            tools_by_name,
+            host_pkgs_by_name,
+            findings,
+            _depth=_depth + 1,
+        )
 
 
 def check_workflows(root: Path, dep_entries: list[DepEntry]) -> list[Finding]:
@@ -1362,6 +3733,7 @@ def check_workflows(root: Path, dep_entries: list[DepEntry]) -> list[Finding]:
 
     actions_by_name = {e.name: e for e in dep_entries if e.kind == "action"}
     tools_by_name = {e.name: e for e in dep_entries if e.kind == "tool"}
+    host_pkgs_by_name = {e.name: e for e in dep_entries if e.kind == "host-pkg"}
 
     for wf_path in sorted(wf_dir.iterdir()):
         if not wf_path.is_file() or wf_path.suffix not in {".yml", ".yaml"}:
@@ -1389,7 +3761,9 @@ def check_workflows(root: Path, dep_entries: list[DepEntry]) -> list[Finding]:
                 if not isinstance(step, dict):
                     continue
                 _check_workflow_uses(step.get("uses"), w_rel, actions_by_name, findings)
-                _check_workflow_run_apt(step.get("run"), w_rel, tools_by_name, findings)
+                _check_workflow_run_installers(
+                    step.get("run"), w_rel, tools_by_name, host_pkgs_by_name, findings
+                )
 
     return findings
 
@@ -1444,16 +3818,23 @@ def _is_exact_gib_bytes(digits: str) -> bool:
 
 
 def line_has_aws_account(line: str) -> bool:
-    """Matches ARN/ECR account numbers, bare 12-digit IDs, and dashed 4-4-4 IDs while avoiding hashes/timestamps/UUIDs."""
+    """Matches ARN/ECR account numbers, digit-bounded 12-digit IDs, and 4-4-4 IDs while excluding >=32-hex digests and UUIDs."""
     if AWS_ACCOUNT_RE.search(line):
         return True
-    scrubbed = UUID_RE.sub("", line)
-    scrubbed = ASN1_UTCTIME_RE.sub("", scrubbed)
+    scrubbed = UUID_RE.sub(" ", line)
+    scrubbed = HEX_DIGEST_RE.sub(" ", scrubbed)
     if DASHED_12_DIGIT_RE.search(scrubbed):
         return True
     for match in BARE_12_DIGIT_RE.finditer(scrubbed):
         digits = match.group(0)
-        if _is_compact_timestamp_12(digits) or _is_exact_gib_bytes(digits):
+        prev_ch = scrubbed[match.start() - 1] if match.start() > 0 else ""
+        next_ch = scrubbed[match.end()] if match.end() < len(scrubbed) else ""
+        if (
+            not prev_ch.isalnum()
+            and prev_ch != "."
+            and not next_ch.isalnum()
+            and (_is_compact_timestamp_12(digits) or _is_exact_gib_bytes(digits))
+        ):
             continue
         return True
     return False

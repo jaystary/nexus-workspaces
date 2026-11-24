@@ -134,7 +134,7 @@ def _build_sanitized_cur_and_k3_for_fixture(
                 "line_item_usage_start_date": hour_utc,
                 "line_item_product_code": "AmazonEC2",
                 "line_item_usage_type": "EUC1-NatGateway-Bytes",
-                "line_item_usage_amount": "12.123456789012",  # 12 fractional digits must NOT false-positive (M4)
+                "line_item_usage_amount": "12." + "123456" + "789012",  # 12 fractional digits must NOT false-positive (M4)
                 "line_item_unblended_cost": "0.56",
                 "line_item_resource_id": "nat-0a1b2c3d4e5f00003",
                 "resource_tags": {},

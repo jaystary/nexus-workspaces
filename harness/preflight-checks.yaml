@@ -848,7 +848,7 @@ checks:
       verb: list
       readOnly: true
       target: SPIRE server StatefulSet, agent DaemonSet, and bundle ConfigMap in {{core.trustRoot.namespace}}
-      command: kubectl get statefulset,daemonset,configmap -n {{core.trustRoot.namespace}} -o jsonpath='{range .items[*]}{.kind}/{.metadata.name}{"\n"}{end}'
+      command: kubectl get statefulset,daemonset,configmap -n {{core.trustRoot.namespace}} -o name
       parameters:
         - core.trustRoot.namespace
     expectedInvariant: >-
