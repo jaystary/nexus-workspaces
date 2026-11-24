@@ -1,0 +1,159 @@
+{{- /*
+Feature: WS10b
+Operational ceiling alerting rules covering all six metrics of SPEC.md §10.5 (W42, W41, W7):
+  1. Delivery controller memory usage and sync lag (installation.delivery.namespace)
+  2. Host kube-apiserver watch latency
+  3. Control-plane share of host capacity (stream-* namespaces / workspace-control-plane)
+  4. Free pod IP addresses per host subnet
+  5. Count of own node pools and share of their nodes below 50% utilization (installation.labelPrefix)
+  6. Active Stream count approaching installation ceiling
+
+All numeric thresholds and `for` windows below are starting values (Vorschlag) to be calibrated
+from empirical U14 load-ceiling measurements on a throwaway host cluster.
+*/ -}}
+{{- $labelPrefix := include "installation.validatedLabelPrefix" . -}}
+{{- $promLabelPrefix := regexReplaceAll "[^a-zA-Z0-9_]" $labelPrefix "_" -}}
+{{- $deliveryNs := required "installation.delivery.namespace is required" .Values.installation.delivery.namespace -}}
+{{- include "installation.validateDnsLabel" (dict "name" "installation.delivery.namespace" "value" $deliveryNs) -}}
+{{- $telemetrySvc := required "installation.core.telemetry.service is required" .Values.installation.core.telemetry.service -}}
+{{- if not (regexMatch "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?/[a-z]([a-z0-9-]{0,61}[a-z0-9])?$" $telemetrySvc) -}}
+  {{- fail (printf "installation.core.telemetry.service must be a valid namespace/service coordinate, got %q" $telemetrySvc) -}}
+{{- end -}}
+{{- $telemetryNs := index (splitList "/" $telemetrySvc) 0 -}}
+{{- include "installation.validateDnsLabel" (dict "name" "installation.core.telemetry.service namespace" "value" $telemetryNs) -}}
+{{- $cpPriorityClass := include "installation.controlPlanePriorityClassName" . -}}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: workspace-host-ceiling-alerts
+  namespace: {{ $telemetryNs | quote }}
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+    app.kubernetes.io/component: host-ceiling-alerts
+  annotations:
+    {{ printf "%s/spec-ref" $labelPrefix | quote }}: "SPEC.md §10.5 (W42)"
+    {{ printf "%s/threshold-status" $labelPrefix | quote }}: "Vorschlag (pending U14 throwaway-host measurement)"
+spec:
+  groups:
+    - name: workspace.host.ceilings
+      interval: 30s
+      rules:
+        - alert: WorkspaceDeliveryControllerMemoryHigh
+          expr: >-
+            (max by (namespace, pod, container) (container_memory_working_set_bytes{namespace={{ $deliveryNs | quote }},container!="",image!=""}) / on(namespace, pod, container) (max by (namespace, pod, container) (kube_pod_container_resource_limits{namespace={{ $deliveryNs | quote }},resource="memory"}) > 0)) > 0.80
+          for: 10m
+          labels:
+            ceiling_id: ceiling-1-delivery-controller
+            severity: warning
+            threshold: "0.80"
+          annotations:
+            summary: "Delivery controller memory utilization exceeds 80% ceiling (Vorschlag)"
+            description: "Delivery controller pod {{ "{{ $labels.pod }}" }} in namespace {{ "{{ $labels.namespace }}" }} reached {{ "{{ $value }}" }} of its memory limit, exceeding the 0.80 starting ceiling (Vorschlag; SPEC.md §10.5 ceiling 1)."
+            threshold: "0.80"
+            threshold_status: "Vorschlag (pending U14 measurement)"
+            spec_ref: "SPEC.md §10.5 (W42)"
+
+        - alert: WorkspaceDeliverySyncLagHigh
+          expr: >-
+            histogram_quantile(0.95, sum by (le, namespace) (rate(argocd_app_reconcile_bucket{namespace={{ $deliveryNs | quote }}}[5m]))) > 30
+          for: 10m
+          labels:
+            ceiling_id: ceiling-1-delivery-controller
+            severity: warning
+            threshold: "30"
+          annotations:
+            summary: "Delivery controller p95 sync lag exceeds 30s ceiling (Vorschlag)"
+            description: "Delivery controller in namespace {{ "{{ $labels.namespace }}" }} reported p95 reconciliation lag of {{ "{{ $value }}" }}s, exceeding the 30s starting ceiling (Vorschlag; SPEC.md §10.5 ceiling 1)."
+            threshold: "30"
+            threshold_status: "Vorschlag (pending U14 measurement)"
+            spec_ref: "SPEC.md §10.5 (W42)"
+
+        - alert: WorkspaceHostApiserverWatchLatencyHigh
+          expr: >-
+            histogram_quantile(0.99, sum by (le, resource) (rate(apiserver_watch_cache_read_wait_seconds_bucket[5m]))) > 0.5
+          for: 10m
+          labels:
+            ceiling_id: ceiling-2-host-apiserver-watch-latency
+            severity: warning
+            threshold: "0.5"
+          annotations:
+            summary: "Host kube-apiserver p99 watch latency exceeds 0.5s ceiling (Vorschlag)"
+            description: "Host kube-apiserver watch cache read-wait p99 latency for resource {{ "{{ $labels.resource }}" }} reached {{ "{{ $value }}" }}s, exceeding the 0.5s starting ceiling (Vorschlag; SPEC.md §10.5 ceiling 2)."
+            threshold: "0.5"
+            threshold_status: "Vorschlag (pending U14 measurement)"
+            spec_ref: "SPEC.md §10.5 (W42)"
+
+        - alert: WorkspaceControlPlaneCapacityShareHigh
+          expr: >-
+            (sum by (resource) (max by (namespace, pod, container, resource) (kube_pod_container_resource_requests{namespace=~"stream-.*",resource=~"cpu|memory"}) * on(namespace, pod) group_left() max by (namespace, pod) (kube_pod_info{namespace=~"stream-.*",priority_class={{ $cpPriorityClass | quote }}})) / on(resource) clamp_min(sum by (resource) (max by (node, resource) (kube_node_status_allocatable{resource=~"cpu|memory"})), 1)) > 0.20
+          for: 15m
+          labels:
+            ceiling_id: ceiling-3-control-plane-capacity-share
+            severity: warning
+            threshold: "0.20"
+          annotations:
+            summary: "Stream control planes exceed 20% of allocatable host capacity (Vorschlag)"
+            description: "Stream control-plane pods ({{ $cpPriorityClass }}) consume {{ "{{ $value }}" }} of allocatable host {{ "{{ $labels.resource }}" }} capacity, exceeding the 0.20 starting ceiling (Vorschlag; SPEC.md §10.5 ceiling 3)."
+            threshold: "0.20"
+            threshold_status: "Vorschlag (pending U14 measurement)"
+            spec_ref: "SPEC.md §10.5 (W42)"
+
+        - alert: WorkspaceHostSubnetFreePodIpsLow
+          expr: >-
+            min by (subnet_id) (aws_vpc_subnet_available_ip_addresses) < 256
+          for: 10m
+          labels:
+            ceiling_id: ceiling-4-host-subnet-free-pod-ips
+            severity: warning
+            threshold: "256"
+          annotations:
+            summary: "Host subnet free pod IP addresses fell below 256 (Vorschlag)"
+            description: "Host subnet {{ "{{ $labels.subnet_id }}" }} has {{ "{{ $value }}" }} available pod IP addresses, below the 256 starting ceiling (Vorschlag; SPEC.md §10.5 ceiling 4)."
+            threshold: "256"
+            threshold_status: "Vorschlag (pending U14 measurement)"
+            spec_ref: "SPEC.md §10.5 (W42)"
+
+        - alert: WorkspaceOwnNodePoolsCountHigh
+          expr: >-
+            count(max by (namespace) (kube_namespace_labels{namespace=~"stream-.*",label_{{ $promLabelPrefix }}_pool="own",label_{{ $promLabelPrefix }}_lifecycle=~"active|draining|sleeping"})) > 20
+          for: 15m
+          labels:
+            ceiling_id: ceiling-5-own-node-pools
+            severity: warning
+            threshold: "20"
+          annotations:
+            summary: "Count of own Stream node pools exceeds 20 ceiling (Vorschlag)"
+            description: "Installation carries {{ "{{ $value }}" }} active/draining/sleeping Streams with dedicated own node pools, exceeding the 20 starting ceiling (Vorschlag; SPEC.md §10.5 ceiling 5)."
+            threshold: "20"
+            threshold_status: "Vorschlag (pending U14 measurement)"
+            spec_ref: "SPEC.md §10.5 (W42)"
+
+        - alert: WorkspaceOwnNodePoolsUnderutilized
+          expr: >-
+            (count((max by (node) ((sum by (node, resource) (max by (namespace, pod, container, resource) (kube_pod_container_resource_requests{resource=~"cpu|memory"}) * on(namespace, pod) group_left(node) max by (namespace, pod, node) (kube_pod_info{node!=""})) / on(node, resource) clamp_min(max by (node, resource) (kube_node_status_allocatable{resource=~"cpu|memory"}), 1)) or on(node) (0 * max by (node) (kube_node_labels{label_{{ $promLabelPrefix }}_stream!="",label_karpenter_sh_nodepool=~"stream-.*"}))) < 0.50) and on(node) max by (node) (kube_node_labels{label_{{ $promLabelPrefix }}_stream!="",label_karpenter_sh_nodepool=~"stream-.*"})) / clamp_min(count(max by (node) (kube_node_labels{label_{{ $promLabelPrefix }}_stream!="",label_karpenter_sh_nodepool=~"stream-.*"})), 1)) > 0.50
+          for: 30m
+          labels:
+            ceiling_id: ceiling-5-own-node-pools
+            severity: warning
+            threshold: "0.50"
+          annotations:
+            summary: "More than 50% of own-pool nodes are below 50% utilization (Vorschlag)"
+            description: "Share of own-pool nodes below 50% CPU and memory request utilization reached {{ "{{ $value }}" }}, exceeding the 0.50 starting ceiling (Vorschlag; SPEC.md §10.5 ceiling 5)."
+            threshold: "0.50"
+            threshold_status: "Vorschlag (pending U14 measurement)"
+            spec_ref: "SPEC.md §10.5 (W42)"
+
+        - alert: WorkspaceActiveStreamsCeilingNear
+          expr: >-
+            count(max by (namespace) (kube_namespace_labels{namespace=~"stream-.*",label_{{ $promLabelPrefix }}_stream!="",label_{{ $promLabelPrefix }}_lifecycle=~"active|draining"})) >= 20
+          for: 15m
+          labels:
+            ceiling_id: ceiling-6-active-streams
+            severity: warning
+            threshold: "20"
+          annotations:
+            summary: "Active Stream count reached installation ceiling of 20 (Vorschlag)"
+            description: "Installation is running {{ "{{ $value }}" }} active/draining Streams, reaching the 20 starting ceiling where a second installation must be planned (Vorschlag; SPEC.md §10.5 ceiling 6)."
+            threshold: "20"
+            threshold_status: "Vorschlag (pending U14 measurement)"
+            spec_ref: "SPEC.md §10.5 (W42)"
