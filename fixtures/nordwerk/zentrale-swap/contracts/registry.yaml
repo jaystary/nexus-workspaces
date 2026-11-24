@@ -1,0 +1,18 @@
+contract: workspaces.zentrale.registry/v1
+provider: distribution
+url: oci://oci.alt-reg.nordwerk.example.org/mirror
+ociDistributionVersion: v2
+transport:
+  tlsRequired: true
+  baseApiPath: /v2/
+pullPolicy:
+  pullByDigestRequired: true
+  mutableTagOnlyPullAllowed: false
+  reachableFromStreamWorkloads: false
+  reachableFromHostNodes: true
+  chartsMirroredAsOci: true
+  imagesMirroredByDigest: true
+isolation:
+  perStreamPrivateImageIsolation: false
+licenseGate:
+  openSourcePermissiveOnly: true

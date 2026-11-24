@@ -1,0 +1,5 @@
+# Invalid counter-example: duplicate Stream name in tombstones
+schema: workspaces/v1
+tombstones:
+- alt-archiv
+- alt-archiv

@@ -1,0 +1,228 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.workspace.example.org/v1/contracts/registry.schema.json",
+  "title": "Zentrale OCI Registry Service Contract",
+  "description": "Strict Draft 2020-12 contract schema for the replaceable Zentrale OCI registry mirror (SPEC.md section 7.4, W18, W26, W32).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract",
+    "provider",
+    "url",
+    "ociDistributionVersion",
+    "transport",
+    "pullPolicy",
+    "isolation",
+    "licenseGate"
+  ],
+  "properties": {
+    "contract": {
+      "type": "string",
+      "const": "workspaces.zentrale.registry/v1"
+    },
+    "provider": {
+      "$ref": "#/$defs/providerName"
+    },
+    "url": {
+      "$ref": "#/$defs/httpsOrOciUrl"
+    },
+    "ociDistributionVersion": {
+      "type": "string",
+      "const": "v2"
+    },
+    "transport": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "tlsRequired",
+        "baseApiPath"
+      ],
+      "properties": {
+        "tlsRequired": {
+          "type": "boolean",
+          "const": true
+        },
+        "baseApiPath": {
+          "type": "string",
+          "const": "/v2/"
+        }
+      }
+    },
+    "pullPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "pullByDigestRequired",
+        "mutableTagOnlyPullAllowed",
+        "reachableFromStreamWorkloads",
+        "reachableFromHostNodes",
+        "chartsMirroredAsOci",
+        "imagesMirroredByDigest"
+      ],
+      "properties": {
+        "pullByDigestRequired": {
+          "type": "boolean",
+          "const": true
+        },
+        "mutableTagOnlyPullAllowed": {
+          "type": "boolean",
+          "const": false
+        },
+        "reachableFromStreamWorkloads": {
+          "type": "boolean",
+          "const": false
+        },
+        "reachableFromHostNodes": {
+          "type": "boolean",
+          "const": true
+        },
+        "chartsMirroredAsOci": {
+          "type": "boolean",
+          "const": true
+        },
+        "imagesMirroredByDigest": {
+          "type": "boolean",
+          "const": true
+        }
+      }
+    },
+    "isolation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "perStreamPrivateImageIsolation"
+      ],
+      "properties": {
+        "perStreamPrivateImageIsolation": {
+          "type": "boolean",
+          "description": "Known limit of v1 (SPEC.md section 7.4): registry is readable by every host node of the installation."
+        }
+      }
+    },
+    "licenseGate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "openSourcePermissiveOnly"
+      ],
+      "properties": {
+        "openSourcePermissiveOnly": {
+          "type": "boolean",
+          "const": true
+        }
+      }
+    },
+    "samplePayloads": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "manifestDescriptor": {
+          "$ref": "#/$defs/ociManifestDescriptor"
+        },
+        "pullRequest": {
+          "$ref": "#/$defs/ociPullRequest"
+        },
+        "pinnedImage": {
+          "$ref": "#/$defs/pinnedImageRef"
+        },
+        "pinnedChart": {
+          "$ref": "#/$defs/ociChartRef"
+        }
+      }
+    }
+  },
+  "$defs": {
+    "providerName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 32,
+      "pattern": "^[a-z][a-z0-9-]{0,31}$"
+    },
+    "httpsOrOciUrl": {
+      "type": "string",
+      "minLength": 7,
+      "maxLength": 2048,
+      "pattern": "^(?:https|oci)://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*(?::(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(?:/[A-Za-z0-9._~:@!$&'()*+,;=%/-]*)?$"
+    },
+    "sha256Digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "pinnedImageRef": {
+      "type": "string",
+      "minLength": 75,
+      "maxLength": 1024,
+      "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*(?::(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(?:/[a-z0-9]+(?:(?:[._]|__|[-]+)[a-z0-9]+)*)+(?::[A-Za-z0-9_][A-Za-z0-9._-]{0,127})?@sha256:[0-9a-f]{64}$"
+    },
+    "ociChartRef": {
+      "type": "string",
+      "minLength": 84,
+      "maxLength": 1024,
+      "pattern": "^oci://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*(?::(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(?:/[a-z0-9]+(?:(?:[._]|__|[-]+)[a-z0-9]+)*)+:(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z.-]+)?@sha256:[0-9a-f]{64}$"
+    },
+    "ociManifestDescriptor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mediaType",
+        "digest",
+        "size"
+      ],
+      "properties": {
+        "mediaType": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^application/vnd\\.[A-Za-z0-9.+_-]+$"
+        },
+        "digest": {
+          "$ref": "#/$defs/sha256Digest"
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "artifactType": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        }
+      }
+    },
+    "ociPullRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "repository",
+        "reference",
+        "acceptedMediaTypes",
+        "caller"
+      ],
+      "properties": {
+        "repository": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^[a-z0-9]+(?:(?:[._]|__|[-]+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:[._]|__|[-]+)[a-z0-9]+)*)*$"
+        },
+        "reference": {
+          "$ref": "#/$defs/sha256Digest"
+        },
+        "acceptedMediaTypes": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          }
+        },
+        "caller": {
+          "type": "string",
+          "const": "host-node"
+        }
+      }
+    }
+  }
+}

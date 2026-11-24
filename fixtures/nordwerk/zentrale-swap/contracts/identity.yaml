@@ -1,0 +1,60 @@
+contract: workspaces.zentrale.identity/v1
+provider: zitadel-oidc
+discovery:
+  issuer: https://sso.alt-id.nordwerk.example.org/oidc
+  jwksUri: https://sso.alt-id.nordwerk.example.org/oidc/keys
+  tokenEndpoint: https://sso.alt-id.nordwerk.example.org/oidc/token
+  authorizationEndpoint: https://sso.alt-id.nordwerk.example.org/oidc/authorize
+  supportedSigningAlgorithms:
+    - EdDSA
+    - ES256
+  tokenEndpointAuthMethods:
+    - private_key_jwt
+humanTokens:
+  separateAudienceTokens: true
+  maxLifetimeSeconds: 600
+  workspace:
+    audiencePrefix: stream-
+    requiredClaims:
+      - iss
+      - aud
+      - sub
+      - exp
+      - roles_paths
+    groupClaim: roles_paths
+    groupScheme: /tenants/{factory}/{stream}/{role}
+  kernel:
+    audience: nordwerk-kernel-api
+    requiredClaims:
+      - iss
+      - aud
+      - sub
+      - exp
+      - nbf
+      - roles
+      - human
+workloadClientAssertion:
+  clientAssertionType: urn:ietf:params:oauth:client-assertion-type:jwt-bearer
+  tokenProxyPath: /idp/token-exchange
+  staticClientSecretAllowed: false
+  issuerPerStreamBoundToClients: true
+  maxLifetimeSeconds: 300
+adminJwksApi:
+  baseUrl: https://sso.alt-id.nordwerk.example.org/api/admin/v2
+  authMethod: rfc7523_client_assertion
+  staticSecretAllowed: false
+  jwksSourcePath: /openid/v1/jwks
+  syncIntervalSeconds: 1800
+  operations:
+    register:
+      method: POST
+      pathTemplate: /issuers
+    rotate:
+      method: PATCH
+      pathTemplate: /issuers/{stream}/jwks
+    remove:
+      method: DELETE
+      pathTemplate: /issuers/{stream}
+keySetRotation:
+  dualKeyOverlapRequired: true
+  zeroDowntimeReload: true

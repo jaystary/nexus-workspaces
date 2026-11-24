@@ -1,0 +1,5 @@
+# Invalid counter-example: unsupported schema version
+schema: workspaces/v2
+tombstones:
+- alt-archiv
+- frueh-probe

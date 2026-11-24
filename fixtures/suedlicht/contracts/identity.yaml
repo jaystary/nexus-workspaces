@@ -1,0 +1,129 @@
+contract: workspaces.zentrale.identity/v1
+provider: dex-broker
+discovery:
+  issuer: https://auth.suedlicht.example.net/oauth2
+  jwksUri: https://auth.suedlicht.example.net/oauth2/keys
+  tokenEndpoint: https://auth.suedlicht.example.net/oauth2/token
+  authorizationEndpoint: https://auth.suedlicht.example.net/oauth2/auth
+  supportedSigningAlgorithms:
+    - EdDSA
+    - PS256
+  tokenEndpointAuthMethods:
+    - private_key_jwt
+humanTokens:
+  separateAudienceTokens: true
+  maxLifetimeSeconds: 900
+  workspace:
+    audiencePrefix: stream-
+    requiredClaims:
+      - iss
+      - aud
+      - sub
+      - exp
+      - entitlements
+    groupClaim: entitlements
+    groupScheme: /org/{factory}/ws/{stream}/role/{role}
+  kernel:
+    audience: suedlicht-core-edge
+    requiredClaims:
+      - iss
+      - aud
+      - sub
+      - exp
+      - nbf
+      - roles
+      - human
+workloadClientAssertion:
+  clientAssertionType: urn:ietf:params:oauth:client-assertion-type:jwt-bearer
+  tokenProxyPath: /auth/assert-token
+  staticClientSecretAllowed: false
+  issuerPerStreamBoundToClients: true
+  maxLifetimeSeconds: 600
+adminJwksApi:
+  baseUrl: https://auth.suedlicht.example.net/manage/v1
+  authMethod: rfc7523_client_assertion
+  staticSecretAllowed: false
+  jwksSourcePath: /openid/v1/jwks
+  syncIntervalSeconds: 3600
+  operations:
+    register:
+      method: POST
+      pathTemplate: /trusted-issuers
+    rotate:
+      method: PUT
+      pathTemplate: /trusted-issuers/{stream}
+    remove:
+      method: DELETE
+      pathTemplate: /trusted-issuers/{stream}
+keySetRotation:
+  dualKeyOverlapRequired: true
+  zeroDowntimeReload: true
+samplePayloads:
+  oidcDiscovery:
+    issuer: https://auth.suedlicht.example.net/oauth2
+    jwks_uri: https://auth.suedlicht.example.net/oauth2/keys
+    token_endpoint: https://auth.suedlicht.example.net/oauth2/token
+    authorization_endpoint: https://auth.suedlicht.example.net/oauth2/auth
+    response_types_supported:
+      - code
+    subject_types_supported:
+      - public
+      - pairwise
+    id_token_signing_alg_values_supported:
+      - EdDSA
+      - PS256
+    token_endpoint_auth_methods_supported:
+      - private_key_jwt
+  publicJwks:
+    keys:
+      - kty: OKP
+        kid: sl-harbor-ops-2026-11
+        use: sig
+        alg: EdDSA
+        crv: Ed25519
+        x: 11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo
+      - kty: RSA
+        kid: sl-harbor-ops-rsa-2026-11
+        use: sig
+        alg: PS256
+        n: 0vx7agoebGcQSuuPiLJXZptN9nndrQmbXEps2aiAFbWhM78LhWx4cbbfAAtVT86zwu1RK7aPFFxuhDR1L6tSoc_BJECPebWKRXjBZCiFV4n3oknjhMstn64tZ_2W-5JsGY4Hc5n9yBXArwl93lqt7_RN5w6Cf0h4QyQ5v-65YGjQR0_FDW2QvzqY368QQMicAtaSqzs8KJZgnYb9c7d0zgdAZHzu6qMQvRL5hajrn1n91CbOpbISD08qNLyrdkt-bFTWhAI4vMQFh6WeZu0fM4lFd2NcRwr3XPksINHaQ-G_xBniIqbw0Ls1jF44-csFCur-kEgU8awapJzKnqDKgw
+        e: AQAB
+  workspaceHumanToken:
+    iss: https://auth.suedlicht.example.net/oauth2
+    aud: stream-harbor-ops
+    sub: urn:suedlicht:member:0042
+    exp: 1795479300
+    nbf: 1795478400
+    groups:
+      - /org/suedlicht/ws/harbor-ops/role/gitops
+  kernelHumanToken:
+    iss: https://auth.suedlicht.example.net/oauth2
+    aud: suedlicht-core-edge
+    sub: urn:suedlicht:member:0042
+    exp: 1795479300
+    nbf: 1795478400
+    roles:
+      - release-approver
+    human: katrin-holz
+  workloadAssertion:
+    iss: https://sa.harbor-ops.clusters.suedlicht.example.net
+    sub: stream-harbor-ops-sa
+    aud:
+      - https://auth.suedlicht.example.net/oauth2/token
+    jti: sl-assert-20261123-0042
+    exp: 1795479000
+    iat: 1795478400
+    nbf: 1795478400
+  jwksRegistration:
+    stream: harbor-ops
+    issuer: https://sa.harbor-ops.clusters.suedlicht.example.net
+    allowedClientIds:
+      - stream-harbor-ops-sa
+    jwks:
+      keys:
+        - kty: OKP
+          kid: sl-harbor-ops-2026-11
+          use: sig
+          alg: EdDSA
+          crv: Ed25519
+          x: 11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo

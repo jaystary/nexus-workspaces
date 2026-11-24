@@ -1,0 +1,755 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.workspace.example.org/v1/contracts/git.schema.json",
+  "title": "Zentrale Git Service Contract",
+  "description": "Strict Draft 2020-12 contract schema for the replaceable Zentrale Git service (SPEC.md section 7.2, K6, U24, W18) and shared code-change fact payload contract for the kernel code fact port.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract",
+    "provider",
+    "remoteScheme",
+    "apiUrl",
+    "declarationRepo",
+    "auth",
+    "webhook",
+    "commitStatus",
+    "endpoints"
+  ],
+  "properties": {
+    "contract": {
+      "type": "string",
+      "const": "workspaces.zentrale.git/v1"
+    },
+    "provider": {
+      "$ref": "#/$defs/providerName"
+    },
+    "remoteScheme": {
+      "type": "string",
+      "const": "https"
+    },
+    "apiUrl": {
+      "$ref": "#/$defs/httpsUrl"
+    },
+    "declarationRepo": {
+      "$ref": "#/$defs/httpsUrl"
+    },
+    "auth": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "humanLogin",
+        "controllerAuth",
+        "kernelFactReaderAuth",
+        "staticTokenAllowed"
+      ],
+      "properties": {
+        "humanLogin": {
+          "type": "string",
+          "const": "oidc"
+        },
+        "controllerAuth": {
+          "type": "string",
+          "const": "oidc_token"
+        },
+        "kernelFactReaderAuth": {
+          "type": "string",
+          "const": "oidc_token"
+        },
+        "staticTokenAllowed": {
+          "type": "boolean",
+          "const": false
+        }
+      }
+    },
+    "webhook": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "events",
+        "signatureAlgorithm",
+        "signatureHeader",
+        "secretRotationDays",
+        "dualSecretOverlapSupported",
+        "triggerOnlyReadFromGit"
+      ],
+      "properties": {
+        "events": {
+          "type": "array",
+          "minItems": 3,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": [
+              "push",
+              "pull_request",
+              "pull_request_base_update"
+            ]
+          },
+          "allOf": [
+            {
+              "contains": {
+                "const": "push"
+              }
+            },
+            {
+              "contains": {
+                "const": "pull_request"
+              }
+            },
+            {
+              "contains": {
+                "const": "pull_request_base_update"
+              }
+            }
+          ]
+        },
+        "signatureAlgorithm": {
+          "type": "string",
+          "const": "hmac-sha256"
+        },
+        "signatureHeader": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[A-Za-z][A-Za-z0-9-]{0,63}$"
+        },
+        "secretRotationDays": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 90
+        },
+        "dualSecretOverlapSupported": {
+          "type": "boolean",
+          "const": true
+        },
+        "triggerOnlyReadFromGit": {
+          "type": "boolean",
+          "const": true
+        }
+      }
+    },
+    "commitStatus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "statusContext",
+        "checkSuffix",
+        "gateSuffix",
+        "branchProtectionEnforced",
+        "authorIdentityExposed",
+        "checkPublisher",
+        "recomputeOnPushAndBaseChange"
+      ],
+      "properties": {
+        "statusContext": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 63,
+          "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$"
+        },
+        "checkSuffix": {
+          "type": "string",
+          "const": "check"
+        },
+        "gateSuffix": {
+          "type": "string",
+          "const": "gate"
+        },
+        "branchProtectionEnforced": {
+          "type": "boolean",
+          "const": true
+        },
+        "authorIdentityExposed": {
+          "type": "boolean",
+          "const": true,
+          "description": "Kernel fact reader verifies commit-status author/origin so unprivileged committers cannot forge <statusContext>/check."
+        },
+        "checkPublisher": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Authorized OIDC identity against which the kernel code fact reader verifies <statusContext>/check commit statuses (SPEC.md section 7.2, K6).",
+          "required": [
+            "issuer",
+            "subject"
+          ],
+          "properties": {
+            "issuer": {
+              "$ref": "#/$defs/httpsUrl"
+            },
+            "subject": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            }
+          }
+        },
+        "recomputeOnPushAndBaseChange": {
+          "type": "boolean",
+          "const": true
+        }
+      }
+    },
+    "endpoints": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "getPullRequest",
+        "listChangedFiles",
+        "listReviews",
+        "listCommits",
+        "listCommitStatuses",
+        "createCommitStatus"
+      ],
+      "properties": {
+        "getPullRequest": {
+          "$ref": "#/$defs/getEndpoint"
+        },
+        "listChangedFiles": {
+          "$ref": "#/$defs/getEndpoint"
+        },
+        "listReviews": {
+          "$ref": "#/$defs/getEndpoint"
+        },
+        "listCommits": {
+          "$ref": "#/$defs/getEndpoint"
+        },
+        "listCommitStatuses": {
+          "$ref": "#/$defs/getEndpoint"
+        },
+        "createCommitStatus": {
+          "$ref": "#/$defs/postEndpoint"
+        }
+      }
+    },
+    "samplePayloads": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "webhookEvent": {
+          "$ref": "#/$defs/webhookPayload"
+        },
+        "commitStatusWrite": {
+          "$ref": "#/$defs/commitStatusWrite"
+        },
+        "commitStatusRead": {
+          "$ref": "#/$defs/commitStatusRead"
+        },
+        "pullRequestFacts": {
+          "$ref": "#/$defs/pullRequestFacts"
+        }
+      }
+    }
+  },
+  "$defs": {
+    "providerName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 32,
+      "pattern": "^[a-z][a-z0-9-]{0,31}$"
+    },
+    "httpsUrl": {
+      "type": "string",
+      "minLength": 9,
+      "maxLength": 2048,
+      "pattern": "^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*(?::(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(?:/[A-Za-z0-9._~:@!$&'()*+,;=%/-]*)?$"
+    },
+    "httpsTargetUrl": {
+      "type": "string",
+      "minLength": 9,
+      "maxLength": 2048,
+      "pattern": "^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*(?::(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(?:/[A-Za-z0-9._~:@!$&'()*+,;=%/-]*)?(?:\\?[A-Za-z0-9._~:@!$&'()*+,;=%/?-]*)?(?:#[A-Za-z0-9._~:@!$&'()*+,;=%/?-]*)?$"
+    },
+    "gitSha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "rfc3339Utc": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\\.[0-9]{1,9})?Z$"
+    },
+    "relativeRepoFilePath": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "pattern": "^(?:[A-Za-z0-9_][A-Za-z0-9._-]*|\\.[A-Za-z0-9_-][A-Za-z0-9._-]*)(?:/(?:[A-Za-z0-9_][A-Za-z0-9._-]*|\\.[A-Za-z0-9_-][A-Za-z0-9._-]*))*$"
+    },
+    "getEndpoint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "method",
+        "pathTemplate"
+      ],
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "GET"
+        },
+        "pathTemplate": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 512,
+          "pattern": "^/[A-Za-z0-9._~/{}-]+$"
+        }
+      }
+    },
+    "postEndpoint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "method",
+        "pathTemplate"
+      ],
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "POST"
+        },
+        "pathTemplate": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 512,
+          "pattern": "^/[A-Za-z0-9._~/{}-]+$"
+        }
+      }
+    },
+    "webhookPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "event",
+        "deliveryId",
+        "repository",
+        "baseBranch",
+        "baseCommit",
+        "headCommit",
+        "signature"
+      ],
+      "properties": {
+        "event": {
+          "type": "string",
+          "enum": [
+            "push",
+            "pull_request",
+            "pull_request_base_update"
+          ]
+        },
+        "deliveryId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "repository": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "fullName",
+            "cloneUrl"
+          ],
+          "properties": {
+            "fullName": {
+              "type": "string",
+              "minLength": 3,
+              "maxLength": 256,
+              "pattern": "^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$"
+            },
+            "cloneUrl": {
+              "$ref": "#/$defs/httpsUrl"
+            }
+          }
+        },
+        "pullRequestNumber": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "baseBranch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "baseCommit": {
+          "$ref": "#/$defs/gitSha"
+        },
+        "headCommit": {
+          "$ref": "#/$defs/gitSha"
+        },
+        "signature": {
+          "type": "string",
+          "pattern": "^sha256=[0-9a-f]{64}$"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "event": {
+                "enum": [
+                  "pull_request",
+                  "pull_request_base_update"
+                ]
+              }
+            },
+            "required": [
+              "event"
+            ]
+          },
+          "then": {
+            "required": [
+              "pullRequestNumber"
+            ]
+          }
+        }
+      ]
+    },
+    "commitStatusWrite": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "context",
+        "state",
+        "description"
+      ],
+      "properties": {
+        "context": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 128,
+          "pattern": "^[a-z0-9](?:[a-z0-9._/-]{1,126}[a-z0-9])$"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "pending",
+            "success",
+            "failure",
+            "error"
+          ]
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "targetUrl": {
+          "$ref": "#/$defs/httpsTargetUrl"
+        }
+      }
+    },
+    "commitStatusRead": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "context",
+        "state",
+        "commitSha",
+        "description",
+        "author",
+        "updatedAt"
+      ],
+      "properties": {
+        "context": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 128,
+          "pattern": "^[a-z0-9](?:[a-z0-9._/-]{1,126}[a-z0-9])$"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "pending",
+            "success",
+            "failure",
+            "error"
+          ]
+        },
+        "commitSha": {
+          "$ref": "#/$defs/gitSha"
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "targetUrl": {
+          "$ref": "#/$defs/httpsTargetUrl"
+        },
+        "author": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "subject",
+            "login",
+            "issuer"
+          ],
+          "properties": {
+            "subject": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            },
+            "login": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "issuer": {
+              "$ref": "#/$defs/httpsUrl"
+            }
+          }
+        },
+        "updatedAt": {
+          "$ref": "#/$defs/rfc3339Utc"
+        }
+      }
+    },
+    "pullRequestApproval": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "subject",
+        "login",
+        "state",
+        "commitSha",
+        "submittedAt"
+      ],
+      "properties": {
+        "subject": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "login": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "approved",
+            "changes_requested",
+            "commented",
+            "dismissed"
+          ]
+        },
+        "commitSha": {
+          "$ref": "#/$defs/gitSha"
+        },
+        "submittedAt": {
+          "$ref": "#/$defs/rfc3339Utc"
+        }
+      }
+    },
+    "gitActor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "subject",
+        "login"
+      ],
+      "properties": {
+        "subject": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "login": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      }
+    },
+    "commitSignature": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "commitSha",
+        "author",
+        "verified",
+        "format",
+        "reason"
+      ],
+      "properties": {
+        "commitSha": {
+          "$ref": "#/$defs/gitSha"
+        },
+        "author": {
+          "$ref": "#/$defs/gitActor"
+        },
+        "verified": {
+          "type": "boolean"
+        },
+        "format": {
+          "type": "string",
+          "enum": [
+            "openpgp",
+            "ssh",
+            "x509",
+            "none"
+          ]
+        },
+        "signer": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "keyFingerprint": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 128
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "verified": {
+                "const": true
+              }
+            },
+            "required": [
+              "verified"
+            ]
+          },
+          "then": {
+            "required": [
+              "signer",
+              "keyFingerprint"
+            ],
+            "properties": {
+              "format": {
+                "enum": [
+                  "openpgp",
+                  "ssh",
+                  "x509"
+                ]
+              }
+            }
+          }
+        }
+      ]
+    },
+    "changedPath": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "status"
+      ],
+      "properties": {
+        "path": {
+          "$ref": "#/$defs/relativeRepoFilePath"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "added",
+            "modified",
+            "removed",
+            "renamed"
+          ]
+        },
+        "previousPath": {
+          "$ref": "#/$defs/relativeRepoFilePath"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "renamed"
+              }
+            },
+            "required": [
+              "status"
+            ]
+          },
+          "then": {
+            "required": [
+              "previousPath"
+            ]
+          }
+        }
+      ]
+    },
+    "pullRequestFacts": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Normalized adapter projection of pull-request facts read by the kernel code fact port (SPEC.md section 7.2, K6).",
+      "required": [
+        "repository",
+        "pullRequestNumber",
+        "author",
+        "baseBranch",
+        "baseCommit",
+        "headCommit",
+        "changedPaths",
+        "approvals",
+        "commitSignatures",
+        "statuses",
+        "fetchedAt"
+      ],
+      "properties": {
+        "repository": {
+          "$ref": "#/$defs/httpsUrl"
+        },
+        "pullRequestNumber": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "author": {
+          "$ref": "#/$defs/gitActor"
+        },
+        "baseBranch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "baseCommit": {
+          "$ref": "#/$defs/gitSha"
+        },
+        "headCommit": {
+          "$ref": "#/$defs/gitSha"
+        },
+        "changedPaths": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/changedPath"
+          }
+        },
+        "approvals": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/pullRequestApproval"
+          }
+        },
+        "commitSignatures": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/commitSignature"
+          }
+        },
+        "statuses": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/commitStatusRead"
+          }
+        },
+        "fetchedAt": {
+          "$ref": "#/$defs/rfc3339Utc"
+        }
+      }
+    }
+  }
+}

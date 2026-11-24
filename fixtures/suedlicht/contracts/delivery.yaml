@@ -1,0 +1,94 @@
+contract: workspaces.zentrale.delivery/v1
+provider: flux-gitops
+clusterRegistration:
+  namespace: deploy-ctrl
+  secretNamePrefix: sl-cluster-
+  secretTypeLabel:
+    key: sl.example.net/secret-role
+    value: virtual-cluster
+  serverUrlTemplate: https://vc-{stream}.stream-{stream}.svc:443
+  kubeconfigSourceSecretTemplate: vc-{stream}-access
+  renewIntervalSeconds: 600
+  removedWhenSleepingOrDetached: true
+hostProject:
+  scopedToDeclarationRepoAndRegistry: true
+  allowedClusterKinds:
+    - Namespace
+    - NodePool
+    - FlowSchema
+    - ClusterRole
+    - ClusterRoleBinding
+    - ClusterSPIFFEID
+  allowedNamespaceKinds:
+    - CiliumNetworkPolicy
+    - TLSRoute
+    - AppProject
+    - Application
+  allowedNamespacePatterns:
+    - stream-*
+    - deploy-ctrl
+    - egress-hub
+streamProject:
+  onePerStream: true
+  admitsOnlyStreamAndCatalogSources: true
+  admitsOnlyOwnVirtualClusterDestination: true
+  removedWhenDetached: true
+generator:
+  kind: matrix_multi_source
+  installationFile: installation.yaml
+  streamsGlob: streams/*.yaml
+  distinctPathParamPrefixes: true
+  typedValueRendering: true
+  sourcesPerStream: 2
+deletionSafety:
+  preserveResourcesOnApplicationDeletion: true
+  cascadingFinalizerAbsent: true
+  namespacePruneDisabled: true
+  namespaceDeleteDisabled: true
+preSyncHook:
+  supported: true
+  blocksSyncOnFailure: true
+  phaseName: PreSync
+samplePayloads:
+  clusterRegistration:
+    stream: harbor-ops
+    secretName: sl-cluster-harbor-ops
+    server: https://vc-harbor-ops.stream-harbor-ops.svc:443
+    labels:
+      sl.example.net/secret-role: virtual-cluster
+    tlsClientConfig:
+      insecure: false
+      caData: c2wtc3ludGhldGljLWNh
+      certData: c2wtc3ludGhldGljLWNlcnQ=
+      keyData: c2wtc3ludGhldGljLWtleQ==
+  streamProject:
+    stream: harbor-ops
+    sourceRepos:
+      - https://code.suedlicht.example.net/suedlicht/harbor-ops.git
+      - oci://mirror.suedlicht.example.net/catalog-charts
+    destinations:
+      - server: https://vc-harbor-ops.stream-harbor-ops.svc:443
+        namespace: "*"
+  application:
+    stream: harbor-ops
+    project: suedlicht-host
+    finalizers: []
+    preserveResourcesOnDeletion: true
+    sources:
+      - repoUrl: oci://mirror.suedlicht.example.net/library/charts
+        chart: vcluster
+        targetRevision: 0.38.0
+      - repoUrl: oci://mirror.suedlicht.example.net/library/charts
+        chart: boundary
+        targetRevision: 0.2.0
+    destination:
+      server: https://kubernetes.default.svc
+      namespace: stream-harbor-ops
+    syncPolicy:
+      prune: true
+      selfHeal: true
+  preSyncHook:
+    phase: PreSync
+    failurePolicy: fail_sync
+    serviceAccountName: admin-snap-sa
+    targetStream: beacon-lab

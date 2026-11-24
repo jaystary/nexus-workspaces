@@ -1,0 +1,34 @@
+# Invalid counter-example: extra top-level property on registry contract
+contract: workspaces.zentrale.registry/v1
+provider: zot
+url: https://registry.nordwerk.example.org
+ociDistributionVersion: v2
+transport:
+  tlsRequired: true
+  baseApiPath: /v2/
+pullPolicy:
+  pullByDigestRequired: true
+  mutableTagOnlyPullAllowed: false
+  reachableFromStreamWorkloads: false
+  reachableFromHostNodes: true
+  chartsMirroredAsOci: true
+  imagesMirroredByDigest: true
+isolation:
+  perStreamPrivateImageIsolation: false
+licenseGate:
+  openSourcePermissiveOnly: true
+samplePayloads:
+  manifestDescriptor:
+    mediaType: application/vnd.oci.image.index.v1+json
+    digest: sha256:3333333333333333333333333333333333333333333333333333333333333333
+    size: 2048
+  pullRequest:
+    repository: mirror/loft-sh/vcluster-oss
+    reference: sha256:3333333333333333333333333333333333333333333333333333333333333333
+    acceptedMediaTypes:
+    - application/vnd.oci.image.manifest.v1+json
+    - application/vnd.oci.image.index.v1+json
+    caller: host-node
+  pinnedImage: registry.nordwerk.example.org/mirror/loft-sh/vcluster-oss:0.37.7@sha256:3333333333333333333333333333333333333333333333333333333333333333
+  pinnedChart: oci://registry.nordwerk.example.org/charts/vcluster:0.37.7@sha256:1111111111111111111111111111111111111111111111111111111111111111
+extraField: true

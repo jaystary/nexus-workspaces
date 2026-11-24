@@ -1,0 +1,24 @@
+schema: workspaces/v1
+stream:
+  name: lagerplanung
+  lifecycle: active
+  size: small
+  pool: shared
+  runtime: default
+  access: gitops
+  usesKernel: true
+  dataClass: normal
+  modelTokensPerDay: 2000000
+  delivery:
+    repo: https://git.nordwerk.example.org/nordwerk/lagerplanung.git
+    path: deploy
+    revision: main
+  offers:
+    - namespace: lager
+      service: lager-api
+      port: 8080
+  reaches:
+    - stream: versand
+      service: status-feed
+      port: 8443
+  ring: 1
