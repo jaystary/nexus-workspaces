@@ -30,6 +30,7 @@ Cluster-wide CEL ValidatingAdmissionPolicies and ValidatingAdmissionPolicyBindin
 {{- $runtimeLabelKey := printf "%s/runtime" $prefix -}}
 {{- $usesKernelLabelKey := printf "%s/uses-kernel" $prefix -}}
 {{- $taskLabelKey := printf "%s/task" $prefix -}}
+{{- $componentLabelKey := printf "%s/component" $prefix -}}
 {{- $deletionApprovedLabelKey := printf "%s/deletion-approved" $prefix -}}
 
 {{- $cpNodeSelectorCel := include "installation.nodeSelectorCelCondition" (dict "name" "installation.pools.controlPlane.nodeSelector" "selector" .Values.installation.pools.controlPlane.nodeSelector "labelPrefix" $prefix "mapExpr" "variables.nodeSelector") -}}
@@ -493,6 +494,9 @@ spec:
       reason: Forbidden
     - expression: "!variables.hasMarker || !has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.hostPath) && (!has(v.csi) || (has(v.csi.driver) && v.csi.driver == \"csi.spiffe.io\" && has(v.csi.readOnly) && v.csi.readOnly == true && !has(v.csi.nodePublishSecretRef))) && (has(v.configMap) || has(v.downwardAPI) || has(v.emptyDir) || has(v.ephemeral) || has(v.persistentVolumeClaim) || has(v.projected) || has(v.secret) || has(v.csi)))"
       message: "A8 pod security: synced pods may mount only restricted volume types and read-only csi.spiffe.io CSI volumes."
+      reason: Forbidden
+    - expression: {{ printf "!variables.hasMarker || ((!(\"app.kubernetes.io/name\" in object.metadata.labels) || object.metadata.labels[\"app.kubernetes.io/name\"] != \"coredns\") && !(%s in object.metadata.labels))" ($componentLabelKey | toJson) | quote }}
+      message: "A8 pod security: synced pods must not spoof layer-owned CoreDNS selector labels."
       reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1

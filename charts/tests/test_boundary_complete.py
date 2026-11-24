@@ -44,15 +44,15 @@ SCI_NOTATION_RE = re.compile(r"\b\d+(?:\.\d+)?[eE][+-]?\d+\b")
 
 EXPECTED_CLAIM_VALIDATION_RULES: list[dict[str, str]] = [
     {
-        "expression": "'exp' in claims && 'iat' in claims && claims.exp - claims.iat <= 900",
+        "expression": "has(claims.exp) && has(claims.iat) && int(claims.exp) >= int(claims.iat) && int(claims.exp) - int(claims.iat) <= 900",
         "message": "OIDC token must carry exp and iat within the 15-minute maximum lifetime",
     },
     {
-        "expression": "'sub' in claims && size(string(claims.sub)) > 0",
+        "expression": "has(claims.sub) && type(claims.sub) == string && claims.sub.trim().size() > 0",
         "message": "OIDC token must carry a non-empty sub claim",
     },
     {
-        "expression": "!('human' in claims) || claims.human == true",
+        "expression": "!has(claims.human) || claims.human == true",
         "message": "Non-human tokens are not permitted on a Stream virtual API server",
     },
 ]
@@ -2005,11 +2005,14 @@ class BoundaryCompleteTests(unittest.TestCase):
             cm["data"][OIDC_CONFIG_FILE] = yaml.safe_dump(cfg, sort_keys=False)
             self.assertTrue(any("D19_KERNEL_AUDIENCE_REUSED" in m for m in _audit_b(mutated, lp_stream)))
 
-        with self.subTest(fault="weaken OIDC lifetime 900->9000, drop iat, or bypass human rule"):
+        with self.subTest(fault="weaken OIDC lifetime 900->9000, allow iat>exp, drop iat, regress to in-operator, allow blank sub, or bypass human rule"):
             for expr_idx, weakened in (
-                (0, "'exp' in claims && 'iat' in claims && claims.exp - claims.iat <= 9000"),
-                (0, "'exp' in claims && (!('iat' in claims) || claims.exp - claims.iat <= 900)"),
-                (2, "!('human' in claims) || true"),
+                (0, "has(claims.exp) && has(claims.iat) && int(claims.exp) >= int(claims.iat) && int(claims.exp) - int(claims.iat) <= 9000"),
+                (0, "has(claims.exp) && has(claims.iat) && int(claims.exp) - int(claims.iat) <= 900"),
+                (0, "has(claims.exp) && (!has(claims.iat) || int(claims.exp) - int(claims.iat) <= 900)"),
+                (0, "'exp' in claims && 'iat' in claims && claims.exp - claims.iat <= 900"),
+                (1, "has(claims.sub) && size(string(claims.sub)) > 0"),
+                (2, "!has(claims.human) || true"),
             ):
                 mutated = copy.deepcopy(lp_b)
                 cm = next(d for d in mutated if d["metadata"]["name"] == "vc-lagerplanung-oidc-auth")

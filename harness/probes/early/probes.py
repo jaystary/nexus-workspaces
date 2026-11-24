@@ -963,6 +963,7 @@ def audit_container_restricted_pss(
     *,
     label: str,
     pod_sec: Mapping[str, Any],
+    allowed_capabilities: frozenset[str] = frozenset(),
 ) -> list[str]:
     """Audits a single container/initContainer against Kubernetes `restricted` PSS + A8 capability/AppArmor rules."""
     violations: list[str] = []
@@ -1003,7 +1004,8 @@ def audit_container_restricted_pss(
         if aa_type not in RESTRICTED_ALLOWED_APPARMOR_TYPES:
             violations.append(f"{label}.securityContext.appArmorProfile.type={aa_type!r} (unconfined/invalid)")
 
-    # Capabilities: drop ALL, zero added capabilities (A8 forbids NET_RAW and all added caps).
+    # Capabilities: drop ALL, zero added capabilities unless explicitly permitted
+    # (e.g. NET_BIND_SERVICE on layer-owned host-side CoreDNS under restricted PSS; A8 forbids all added caps on synced pods).
     caps = csec.get("capabilities")
     if not isinstance(caps, Mapping):
         violations.append(f"{label}.securityContext.capabilities.drop missing ALL")
@@ -1014,7 +1016,12 @@ def audit_container_restricted_pss(
             violations.append(f"{label}.securityContext.capabilities.drop={drop_list!r} (must include ALL)")
         add_list = caps.get("add")
         if isinstance(add_list, list) and len(add_list) > 0:
-            violations.append(f"{label}.securityContext.capabilities.add={add_list!r} (added capabilities forbidden)")
+            allowed_upper = {c.upper() for c in allowed_capabilities}
+            disallowed = [item for item in add_list if str(item).upper() not in allowed_upper]
+            if disallowed:
+                violations.append(
+                    f"{label}.securityContext.capabilities.add={add_list!r} (disallowed capabilities: {disallowed!r})"
+                )
 
     for port in container.get("ports") or []:
         if isinstance(port, Mapping) and port.get("hostPort"):
@@ -1036,7 +1043,11 @@ def audit_container_restricted_pss(
     return violations
 
 
-def audit_pod_restricted_pss(pod_or_spec: Mapping[str, Any]) -> list[str]:
+def audit_pod_restricted_pss(
+    pod_or_spec: Mapping[str, Any],
+    *,
+    allowed_capabilities: frozenset[str] = frozenset(),
+) -> list[str]:
     """Audits a Kubernetes Pod or PodSpec against Pod Security Standard `restricted` including AppArmor."""
     spec = _extract_pod_spec(pod_or_spec)
     violations: list[str] = []
@@ -1094,7 +1105,14 @@ def audit_pod_restricted_pss(pod_or_spec: Mapping[str, Any]) -> list[str]:
     if not containers:
         violations.append("spec.containers is empty")
     for label, container in containers:
-        violations.extend(audit_container_restricted_pss(container, label=label, pod_sec=pod_sec))
+        violations.extend(
+            audit_container_restricted_pss(
+                container,
+                label=label,
+                pod_sec=pod_sec,
+                allowed_capabilities=allowed_capabilities,
+            )
+        )
 
     return violations
 
@@ -1486,7 +1504,10 @@ def evaluate_u7(obs: U7Observation) -> ProbeResult:
     if obs.coredns_pod is None:
         return _fail("U7", "U7_COREDNS_MISSING", "host-side CoreDNS pod spec was not provided for restricted PSS audit", elapsed_ms=ms, stream_names=sn)
 
-    dns_violations = audit_pod_restricted_pss(obs.coredns_pod)
+    dns_violations = audit_pod_restricted_pss(
+        obs.coredns_pod,
+        allowed_capabilities=frozenset({"NET_BIND_SERVICE"}),
+    )
     if dns_violations:
         return _fail("U7", "U7_COREDNS_PSS_VIOLATION", f"host-side CoreDNS pod violates restricted PSS: {'; '.join(dns_violations)}", elapsed_ms=ms, stream_names=sn)
 
@@ -3318,14 +3339,96 @@ def _selector_matches_labels(selector: Mapping[str, Any] | None, labels: Mapping
     return True
 
 
+def _extract_spiffe_uri_from_pem(pem_text: str) -> str | None:
+    """Extracts the first spiffe:// URI SAN from a PEM certificate via standard openssl x509 CLI."""
+    if "-----BEGIN CERTIFICATE-----" not in pem_text:
+        return None
+    try:
+        proc = subprocess.run(
+            ["openssl", "x509", "-noout", "-ext", "subjectAltName"],
+            input=pem_text,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    match = re.search(r"\bURI:(spiffe://[^\s,]+)", proc.stdout)
+    return match.group(1) if match else None
+
+
 def _std_netpol_allows_cp_dns(
     np_items: Sequence[Mapping[str, Any]],
     *,
     cp_labels: Mapping[str, str],
     host_dns_port: int,
+    host_dns_namespace: str = "kube-system",
+    host_dns_ns_labels: Mapping[str, str] | None = None,
+    host_dns_pod_selector: Mapping[str, Any] | None = None,
 ) -> bool:
-    """Checks whether any standard NetworkPolicy grants host DNS egress to the control plane (B3)."""
+    """Checks whether any standard NetworkPolicy grants host DNS egress to the control plane (B3).
+
+    Fails closed on namespaceSelector.matchExpressions or custom namespace labels that cannot be
+    proven disjoint from host_dns_namespace.
+    """
     dns_port_tokens = {host_dns_port, str(host_dns_port), "dns", "dns-tcp"}
+    eff_ns_labels = dict(host_dns_ns_labels or {})
+    eff_ns_labels.setdefault("kubernetes.io/metadata.name", host_dns_namespace)
+    dns_pod_labels = (
+        {str(k): str(v) for k, v in host_dns_pod_selector.items()}
+        if isinstance(host_dns_pod_selector, Mapping) and host_dns_pod_selector
+        else {"k8s-app": "kube-dns"}
+    )
+
+    def _ns_selector_can_reach_host_dns(ns_sel: Any) -> bool:
+        if not isinstance(ns_sel, Mapping):
+            return True
+        if ns_sel.get("matchExpressions"):
+            return True
+        ml = ns_sel.get("matchLabels")
+        if not isinstance(ml, Mapping) or not ml:
+            return True
+        # Only provably disjoint if it pins kubernetes.io/metadata.name to a different namespace
+        # and does not match the live labels of host_dns_namespace.
+        target_ns = ml.get("kubernetes.io/metadata.name")
+        if target_ns is None:
+            return True
+        if str(target_ns) == host_dns_namespace:
+            return True
+        return _selector_matches_labels(ns_sel, eff_ns_labels)
+
+    def _pod_selector_can_reach_host_dns(pod_sel: Any) -> bool:
+        if pod_sel is None:
+            return True
+        if not isinstance(pod_sel, Mapping):
+            return True
+        if pod_sel.get("matchExpressions"):
+            return True
+        ml = pod_sel.get("matchLabels")
+        if not isinstance(ml, Mapping) or not ml:
+            return True
+        # Disjoint only if a known host_dns_pod_selector key has an explicitly different value.
+        for k, v in ml.items():
+            if k in dns_pod_labels and str(v) != dns_pod_labels[k]:
+                return False
+        return True
+
+    def _peer_reaches_host_dns(peer: Mapping[str, Any]) -> bool:
+        if "ipBlock" in peer and peer.get("ipBlock") is not None:
+            return True
+        ns_sel = peer.get("namespaceSelector")
+        pod_sel = peer.get("podSelector")
+        if ns_sel is None:
+            # A peer with only podSelector (no namespaceSelector, no ipBlock) is strictly
+            # same-namespace (e.g. allow-control-plane-to-workloads) and cannot reach host DNS.
+            return pod_sel is None
+        if not _ns_selector_can_reach_host_dns(ns_sel):
+            return False
+        return _pod_selector_can_reach_host_dns(pod_sel)
+
     for np in np_items:
         spec = np.get("spec")
         if not isinstance(spec, Mapping):
@@ -3337,10 +3440,17 @@ def _std_netpol_allows_cp_dns(
                 continue
             ports = rule.get("ports")
             # Empty/omitted ports in a non-empty egress rule permits ALL ports including DNS.
-            if not ports:
+            port_matches = (not ports) or any(
+                isinstance(p, Mapping) and p.get("port") in dns_port_tokens for p in ports
+            )
+            if not port_matches:
+                continue
+            peers = rule.get("to")
+            if not peers:
+                # Omitted/empty `to` permits egress to all destinations including host DNS.
                 return True
-            for p in ports:
-                if isinstance(p, Mapping) and p.get("port") in dns_port_tokens:
+            for peer in peers:
+                if isinstance(peer, Mapping) and _peer_reaches_host_dns(peer):
                     return True
     return False
 
@@ -3698,10 +3808,29 @@ class DevHostExecutor:
         return False, res.stdout.strip() or res.stderr.strip()
 
     def _find_coredns_pod(self) -> dict[str, Any] | None:
-        pods = self._kubectl_json("get", "pods", "-n", self.namespace, "-l", "app.kubernetes.io/name=coredns") or {}
+        selector = f"app.kubernetes.io/name=coredns,app.kubernetes.io/instance={self.release_name},!{VCLUSTER_MARKER_LABEL}"
+        pods = self._kubectl_json("get", "pods", "-n", self.namespace, "-l", selector) or {}
+        candidates: list[dict[str, Any]] = []
         for item in pods.get("items") or []:
-            if isinstance(item, dict):
-                return item
+            if not isinstance(item, dict):
+                continue
+            labels = (item.get("metadata") or {}).get("labels") or {}
+            if not isinstance(labels, Mapping):
+                continue
+            # Never select a tenant-synced pod even if it spoofs app.kubernetes.io/name=coredns.
+            if VCLUSTER_MARKER_LABEL in labels or VCLUSTER_NAMESPACE_LABEL in labels:
+                continue
+            inst = labels.get("app.kubernetes.io/instance")
+            if inst is not None and str(inst) != self.release_name:
+                continue
+            candidates.append(item)
+        if not candidates:
+            return None
+        if len(candidates) == 1:
+            return candidates[0]
+        running = [p for p in candidates if str((p.get("status") or {}).get("phase", "")) == "Running"]
+        if len(running) == 1:
+            return running[0]
         return None
 
     def _find_synced_pods(self) -> list[dict[str, Any]]:
@@ -4500,7 +4629,18 @@ class DevHostExecutor:
         cp_labels = {str(k): str(v) for k, v in ((cp_pod_obj.get("metadata") or {}).get("labels") or {}).items()}
         if not cp_labels:
             cp_labels = {"app": "vcluster", "release": self.release_name}
-        std_allows_cp_dns = _std_netpol_allows_cp_dns(np_items, cp_labels=cp_labels, host_dns_port=host_dns_port)
+        dns_ns_obj = self._kubectl_json("get", "namespace", host_dns_ns) or {}
+        dns_ns_labels = {
+            str(k): str(v) for k, v in ((dns_ns_obj.get("metadata") or {}).get("labels") or {}).items()
+        }
+        std_allows_cp_dns = _std_netpol_allows_cp_dns(
+            np_items,
+            cp_labels=cp_labels,
+            host_dns_port=host_dns_port,
+            host_dns_namespace=host_dns_ns,
+            host_dns_ns_labels=dns_ns_labels,
+            host_dns_pod_selector=host_dns_cfg.get("podSelector"),
+        )
 
         cnps, cnp_err = self._kubectl_json_with_err("get", "ciliumnetworkpolicies.cilium.io", "-n", self.namespace)
         if cnps is None and self.host_class == HostClass.SINGLE_NODE_K3S and _is_missing_crd_error(cnp_err):
@@ -5240,11 +5380,95 @@ class DevHostExecutor:
                 stream_names=(self.stream_name,),
             )
 
-        cr = self._kubectl_json("get", "clusterrole", f"vc-{self.release_name}-x-{self.namespace}")
-        if cr is None:
-            cr = self._kubectl_json("get", "clusterrole", self.release_name) or {}
-
         syncer_sa = f"system:serviceaccount:{self.namespace}:{sa_name}"
+
+        def _subject_matches_syncer(subj: Any) -> bool:
+            if not isinstance(subj, Mapping):
+                return False
+            kind = str(subj.get("kind") or "")
+            name = str(subj.get("name") or "")
+            ns = str(subj.get("namespace") or "")
+            if kind == "ServiceAccount" and name == sa_name and ns == self.namespace:
+                return True
+            if kind == "User" and name == syncer_sa:
+                return True
+            if kind == "Group" and name in {f"system:serviceaccounts:{self.namespace}", "system:serviceaccounts"}:
+                return True
+            return False
+
+        # Unconditionally audit ALL ClusterRoleBindings referencing syncer_sa, plus the canonical
+        # vCluster ClusterRole names, so an extra overprivileged binding is never masked.
+        audited_role_names: list[str] = []
+        merged_rules: list[dict[str, Any]] = []
+        seen_role_names: set[str] = set()
+
+        def _add_cluster_role(role_name: str, *, required: bool) -> str | None:
+            if not role_name or role_name in seen_role_names:
+                return None
+            role_obj = self._kubectl_json("get", "clusterrole", role_name)
+            if role_obj is None:
+                return f"bound ClusterRole {role_name!r} could not be fetched" if required else None
+            seen_role_names.add(role_name)
+            audited_role_names.append(role_name)
+            for rule in role_obj.get("rules") or []:
+                if isinstance(rule, Mapping):
+                    merged_rules.append(dict(rule))
+            return None
+
+        for candidate_name in (
+            f"vc-{self.release_name}-v-{self.namespace}",
+            f"vc-{self.release_name}-x-{self.namespace}",
+            self.release_name,
+        ):
+            _add_cluster_role(candidate_name, required=False)
+
+        crbs = self._kubectl_json("get", "clusterrolebindings.rbac.authorization.k8s.io")
+        if crbs is None and self.host_class != HostClass.NAMESPACE_SLOT:
+            return _fail(
+                "U20",
+                "U20_SYNCER_OVERPRIVILEGED_ACCESS",
+                "failed to list ClusterRoleBindings while auditing syncer RBAC",
+                elapsed_ms=int((time.monotonic_ns() - start_ns) // 1_000_000),
+                stream_names=(self.stream_name,),
+            )
+        for crb in (crbs or {}).get("items") or []:
+            if not isinstance(crb, Mapping):
+                continue
+            if any(_subject_matches_syncer(subj) for subj in (crb.get("subjects") or [])):
+                role_name = str((crb.get("roleRef") or {}).get("name", "")).strip()
+                err_msg = _add_cluster_role(role_name, required=True)
+                if err_msg:
+                    return _fail(
+                        "U20",
+                        "U20_SYNCER_OVERPRIVILEGED_ACCESS",
+                        err_msg,
+                        elapsed_ms=int((time.monotonic_ns() - start_ns) // 1_000_000),
+                        stream_names=(self.stream_name,),
+                    )
+
+        # Also check host RoleBindings across namespaces: syncer must never hold bindings outside self.namespace.
+        rbs = self._kubectl_json("get", "rolebindings.rbac.authorization.k8s.io", "--all-namespaces")
+        for rb in (rbs or {}).get("items") or []:
+            if not isinstance(rb, Mapping):
+                continue
+            rb_ns = str((rb.get("metadata") or {}).get("namespace", "")).strip()
+            if rb_ns == self.namespace:
+                continue
+            if any(_subject_matches_syncer(subj) for subj in (rb.get("subjects") or [])):
+                rb_name = str((rb.get("metadata") or {}).get("name", "")).strip()
+                return _fail(
+                    "U20",
+                    "U20_SYNCER_OVERPRIVILEGED_ACCESS",
+                    f"syncer ServiceAccount {syncer_sa} has forbidden cross-namespace RoleBinding {rb_ns}/{rb_name}",
+                    elapsed_ms=int((time.monotonic_ns() - start_ns) // 1_000_000),
+                    stream_names=(self.stream_name,),
+                )
+
+        cr: dict[str, Any] = (
+            {"kind": "ClusterRole", "metadata": {"name": ",".join(audited_role_names)}, "rules": merged_rules}
+            if audited_role_names
+            else {}
+        )
 
         def _can_read(resource: str) -> bool | None:
             r = self._kubectl("auth", "can-i", "get", resource, "--all-namespaces", "--as", syncer_sa)
@@ -5447,6 +5671,13 @@ class DevHostExecutor:
                 first_line = svid_out.splitlines()[0].strip() if svid_out.splitlines() else ""
                 if first_line.startswith("spiffe://"):
                     wl_svid_uri = first_line
+            if wl_svid_uri is None:
+                # Minimal workload containers (e.g. Alpine/distroless with spiffe-helper) mount
+                # /var/run/spiffe/svid.pem without bundling an in-container openssl binary; parse
+                # the X.509 SAN URI locally on the probe runner via standard openssl x509 CLI.
+                ok_pem, pem_out = self._exec_probe(wl_pod_name, "cat /var/run/spiffe/svid.pem")
+                if ok_pem is True and "-----BEGIN CERTIFICATE-----" in pem_out:
+                    wl_svid_uri = _extract_spiffe_uri_from_pem(pem_out)
 
         def _pod_matches_spiffe(pod: Mapping[str, Any] | None) -> bool:
             if not pod:

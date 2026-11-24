@@ -1582,6 +1582,9 @@ class InstallationPoliciesTests(unittest.TestCase):
                     resource="pods/ephemeralcontainers",
                     op="UPDATE",
                 )
+                # CoreDNS Service selector spoofing bypasses
+                a8_case(lambda p: p["metadata"]["labels"].update({"app.kubernetes.io/name": "coredns"}))
+                a8_case(lambda p: p["metadata"]["labels"].update({f"{prefix}/component": "coredns"}))
 
             # --- Delivery Secret guard bypasses (including M4 server-URL hijack checks) ---
             with self.subTest(env=env_name, rule="DELIVERY_SECRET"):
