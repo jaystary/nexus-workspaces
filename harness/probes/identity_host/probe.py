@@ -4,13 +4,16 @@
 Against a cluster-admin host that runs the base composition, described by a host file, it sets
 up its own realm in the base's Keycloak, two real vCluster Streams and the controller with only
 its identity loop, then shows registration by the controller, a workload's exchange, the
-cross-Stream refusal, key rotation with overlap, sleep, detach, the reuse rule in real time and
-the controller's own admin and Git exchanges. The Keycloak admin password reaches only the admin
-pod, through its Secret reference. Everything the probe creates carries its marker label and is
-removed by `down`, which lists what is left; `--plant-fault` builds the controller with assertion
-reuse switched off, a product fault the run must catch.
+cross-Stream refusal, a workload's TokenRequest for its own service account, key rotation in
+three steps, sleep, detach, the reuse rule in real time and the controller's own admin and Git
+exchanges. The Keycloak admin password reaches only the admin pod, through its Secret reference.
+Everything the probe creates carries its marker label and is removed by `down`, which tries every
+step and lists what is left and what failed; a SIGTERM or SIGHUP runs the teardown too.
+`--plant-fault reuse-off` builds the controller with assertion reuse switched off, and
+`--plant-fault two-step-rotation` publishes the new signing key and signs with it in one step;
+each is a fault the run must catch.
 
-    python3 -m harness.probes.identity_host.probe run --host-file <file> [--evidence <file>] [--plant-fault]
+    python3 -m harness.probes.identity_host.probe run --host-file <file> [--evidence <file>] [--plant-fault <fault>]
 """
 
 from __future__ import annotations
@@ -25,6 +28,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -59,6 +63,10 @@ ADMIN_SCOPE = "kc-admin-api"
 SETTLE_SECONDS = 120
 REUSE_ON = '("supportsClientAssertionReuse", "true".to_owned()),'
 REUSE_OFF = '("supportsClientAssertionReuse", "false".to_owned()),'
+FAULTS = ("reuse-off", "two-step-rotation")
+TOKEN_FILE = "/var/run/secrets/tokens/token"
+# Keycloak 26.8.2's refusal of an assertion older than `fedClientAssertionMaxExp`.
+AGE_REFUSAL = "Token was issued too far in the past to be used now"
 
 
 class ProbeError(RuntimeError):
@@ -78,20 +86,28 @@ class Host:
         "labelPrefix",
         "entryDomain",
         "realm",
-        "identityNamespace",
+        "keycloak",
         "controllerImage",
         "controllerIdp",
         "resyncSeconds",
         "reuse",
     }
 
+    KEYCLOAK_KEYS = {"namespace", "service", "port", "statefulSet", "adminUser", "adminSecret", "caConfigMap"}
+
     def __init__(self, path: Path) -> None:
         doc = yaml.safe_load(path.read_text(encoding="utf-8"))
-        if not isinstance(doc, dict) or doc.get("schema") != "identity-host-probe/v1":
-            raise ProbeError(f"{path}: expected `schema: identity-host-probe/v1`")
+        if not isinstance(doc, dict) or doc.get("schema") != "identity-host-probe/v2":
+            raise ProbeError(f"{path}: expected `schema: identity-host-probe/v2`")
         unknown = set(doc) - self.KEYS
         if unknown:
             raise ProbeError(f"{path}: unknown keys {sorted(unknown)}")
+        try:
+            self._read(doc, path)
+        except (KeyError, TypeError, ValueError) as err:
+            raise ProbeError(f"{path}: missing or malformed {err!s}") from err
+
+    def _read(self, doc: dict[str, Any], path: Path) -> None:
         label = re.compile(r"^[a-z](?:[-a-z0-9]{0,18}[a-z0-9])?$")
         self.prefix = str(doc["prefix"])
         self.streams = [str(s) for s in doc["streams"]]
@@ -103,14 +119,22 @@ class Host:
         self.label_prefix = str(doc["labelPrefix"])
         self.entry_domain = str(doc["entryDomain"])
         self.realm = str(doc["realm"])
-        self.ns_kc = str(doc["identityNamespace"])
+        kc = doc["keycloak"]
+        if set(kc) != self.KEYCLOAK_KEYS:
+            raise ProbeError(f"{path}: `keycloak` needs exactly {sorted(self.KEYCLOAK_KEYS)}")
+        self.ns_kc = str(kc["namespace"])
+        self.kc_service = str(kc["service"])
+        self.kc_port = int(kc["port"])
+        self.kc_statefulset = str(kc["statefulSet"])
+        self.kc_admin_user = str(kc["adminUser"])
+        self.kc_admin_secret = (str(kc["adminSecret"]["name"]), str(kc["adminSecret"]["key"]))
+        self.kc_ca = (str(kc["caConfigMap"]["name"]), str(kc["caConfigMap"]["key"]))
         self.controller_image = str(doc["controllerImage"])
         self.controller_idp = str(doc.get("controllerIdp", "kubernetes"))
         if self.controller_idp not in ("kubernetes", "oidc-static"):
             raise ProbeError(f"{path}: `controllerIdp` must be `kubernetes` or `oidc-static`")
         self.resync_seconds = int(doc["resyncSeconds"])
         self.repeat_after = int(doc["reuse"]["repeatAfterSeconds"])
-        self.refresh_wait = int(doc["reuse"]["refreshWaitSeconds"])
 
     @property
     def admin_pod(self) -> str:
@@ -122,11 +146,11 @@ class Host:
 
     @property
     def kc_host(self) -> str:
-        return f"keycloak.{self.ns_kc}.svc.cluster.local"
+        return f"{self.kc_service}.{self.ns_kc}.svc.cluster.local"
 
     @property
     def kc_url(self) -> str:
-        return f"https://{self.kc_host}:8443"
+        return f"https://{self.kc_host}:{self.kc_port}"
 
     @property
     def issuer(self) -> str:
@@ -152,17 +176,29 @@ class Host:
 
 
 def run(argv: list[str], *, stdin: str | bytes | None = None, timeout: int = 300, pass_fds: tuple[int, ...] = (), check: bool = True, env: Mapping[str, str] | None = None) -> str:
-    res = subprocess.run(
-        argv,
-        input=stdin.encode() if isinstance(stdin, str) else stdin,
-        capture_output=True,
-        timeout=timeout,
-        pass_fds=pass_fds,
-        env={**os.environ, **(env or {})},
-    )
+    try:
+        res = subprocess.run(
+            argv,
+            input=stdin.encode() if isinstance(stdin, str) else stdin,
+            capture_output=True,
+            timeout=timeout,
+            pass_fds=pass_fds,
+            env={**os.environ, **(env or {})},
+        )
+    except subprocess.TimeoutExpired as err:
+        raise ProbeError(f"`{' '.join(argv[:4])} ...` timed out after {timeout} s") from err
     if check and res.returncode != 0:
         raise ProbeError(f"`{' '.join(argv[:4])} ...` exited {res.returncode}: {res.stderr.decode(errors='replace').strip()[-600:]}")
     return res.stdout.decode(errors="replace")
+
+
+def stop(proc: subprocess.Popen[Any]) -> None:
+    proc.terminate()
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
 
 
 def kubectl(*args: str, stdin: str | None = None, check: bool = True, timeout: int = 300) -> str:
@@ -237,9 +273,10 @@ def wait_for(what: str, check: Callable[[], Any], timeout: int, every: float = 5
 
 
 class Probe:
-    def __init__(self, host: Host, plant_fault: bool = False) -> None:
+    def __init__(self, host: Host, fault: str | None = None) -> None:
         self.h = host
-        self.plant_fault = plant_fault
+        self.fault = fault
+        self.controller_logs: list[str] = []
         self.python_image = deps_image("docker.io/library/python")
         self.evidence: list[dict[str, Any]] = []
         self.ca_pem = b""
@@ -259,7 +296,7 @@ class Probe:
 
     def keycloak_warnings(self) -> list[str]:
         """Keycloak's last warnings and errors (its log holds no password or token)."""
-        out = kubectl("logs", "statefulset/keycloak", "-n", self.h.ns_kc, "--since=15m", check=False)
+        out = kubectl("logs", f"statefulset/{self.h.kc_statefulset}", "-n", self.h.ns_kc, "--since=15m", check=False)
         return [line[:400] for line in out.splitlines() if " WARN " in line or " ERROR " in line][-15:]
 
     # ---- names and labels
@@ -284,11 +321,17 @@ class Probe:
 
     # ---- the base's Keycloak, administered from a pod that holds the password only by reference
 
-    def up_admin(self) -> None:
+    def read_keycloak(self) -> None:
+        """The base Keycloak's CA and Service address, named by the host file."""
         h = self.h
-        self.ca_pem = kubectl("get", "configmap", "identity-ca", "-n", h.ns_kc, "-o", "jsonpath={.data.ca\\.pem}").encode()
+        name, key = h.kc_ca
+        self.ca_pem = kubectl("get", "configmap", name, "-n", h.ns_kc, "-o", "jsonpath={.data." + key.replace(".", "\\.") + "}").encode()
+        self.kc_ip = kubectl("get", "svc", h.kc_service, "-n", h.ns_kc, "-o", "jsonpath={.spec.clusterIP}").strip()
+
+    def up_admin(self) -> None:
+        self.read_keycloak()
         apply([self.admin_pod()])
-        kubectl("wait", "--for=condition=Ready", f"pod/{h.admin_pod}", "-n", h.ns_kc, "--timeout=180s", timeout=200)
+        kubectl("wait", "--for=condition=Ready", f"pod/{self.h.admin_pod}", "-n", self.h.ns_kc, "--timeout=180s", timeout=200)
 
     def admin_pod(self) -> dict[str, Any]:
         return {
@@ -304,9 +347,9 @@ class Probe:
                     "command": ["python3", "-c", "import time\nwhile True: time.sleep(3600)"],
                     "env": [
                         {"name": "KC_URL", "value": self.h.kc_url},
-                        {"name": "KC_ADMIN_USER", "value": "admin"},
-                        {"name": "KC_ADMIN_PASSWORD", "valueFrom": {"secretKeyRef": {"name": "keycloak-credentials", "key": "KC_BOOTSTRAP_ADMIN_PASSWORD"}}},
-                        {"name": "CA_PEM", "valueFrom": {"configMapKeyRef": {"name": "identity-ca", "key": "ca.pem"}}},
+                        {"name": "KC_ADMIN_USER", "value": self.h.kc_admin_user},
+                        {"name": "KC_ADMIN_PASSWORD", "valueFrom": {"secretKeyRef": {"name": self.h.kc_admin_secret[0], "key": self.h.kc_admin_secret[1]}}},
+                        {"name": "CA_PEM", "valueFrom": {"configMapKeyRef": {"name": self.h.kc_ca[0], "key": self.h.kc_ca[1]}}},
                     ],
                     "securityContext": {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True, "capabilities": {"drop": ["ALL"]}},
                     "resources": {"requests": {"cpu": "10m", "memory": "32Mi"}, "limits": {"cpu": "200m", "memory": "128Mi"}},
@@ -316,10 +359,13 @@ class Probe:
 
     def admin(self, op: str, cfg: Mapping[str, Any]) -> dict[str, Any]:
         script = (HERE / "kc_admin.py").read_text(encoding="utf-8")
-        res = subprocess.run(
-            ["kubectl", "exec", "-n", self.h.ns_kc, self.h.admin_pod, "--", "python3", "-c", script, op, json.dumps(cfg)],
-            capture_output=True, timeout=180,
-        )
+        try:
+            res = subprocess.run(
+                ["kubectl", "exec", "-n", self.h.ns_kc, self.h.admin_pod, "--", "python3", "-c", script, op, json.dumps(cfg)],
+                capture_output=True, timeout=180,
+            )
+        except subprocess.TimeoutExpired as err:
+            raise ProbeError(f"admin {op}: timed out after 180 s") from err
         if res.returncode != 0:
             raise ProbeError(f"admin {op}: {res.stderr.decode(errors='replace').strip()[-600:]}")
         return json.loads(res.stdout.decode().strip().splitlines()[-1])
@@ -398,8 +444,7 @@ class Probe:
 
             yield vk
         finally:
-            proc.terminate()
-            proc.wait(timeout=10)
+            stop(proc)
 
     def virtual_kids(self, stream: str) -> list[str]:
         with self.virtual(stream) as vk:
@@ -409,6 +454,17 @@ class Probe:
         """A token of the workload's service account from the virtual TokenRequest API."""
         with self.virtual(stream) as vk:
             return vk("create", "token", WORKLOAD_SA, "-n", "default", "--audience", self.h.issuer, "--duration", f"{TOKEN_SECONDS}s").strip()
+
+    @staticmethod
+    def token_request_role() -> list[dict[str, Any]]:
+        """The namespaced Role, inside the virtual cluster, that lets the workload request a token
+        for its own service account and no other (SPEC.md section 5.7)."""
+        rbac = "rbac.authorization.k8s.io/v1"
+        meta = {"name": "workload-token-request", "namespace": "default"}
+        return [
+            {"apiVersion": rbac, "kind": "Role", "metadata": meta, "rules": [{"apiGroups": [""], "resources": ["serviceaccounts/token"], "resourceNames": [WORKLOAD_SA], "verbs": ["create"]}]},
+            {"apiVersion": rbac, "kind": "RoleBinding", "metadata": meta, "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": meta["name"]}, "subjects": [{"kind": "ServiceAccount", "name": WORKLOAD_SA, "namespace": "default"}]},
+        ]
 
     def workload_docs(self, name: str, mode: str, cfg: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
         args = ["python3", "-c", (HERE / "workload.py").read_text(encoding="utf-8"), mode]
@@ -422,7 +478,9 @@ class Probe:
                 "metadata": {"name": name, "namespace": "default"},
                 "spec": {
                     "serviceAccountName": WORKLOAD_SA,
-                    "automountServiceAccountToken": False,
+                    # The standard in-cluster credential, with which the workload asks its own
+                    # Stream API for a fresh token.
+                    "automountServiceAccountToken": True,
                     "restartPolicy": "Never",
                     "securityContext": {"runAsNonRoot": True, "runAsUser": 10001, "seccompProfile": {"type": "RuntimeDefault"}},
                     "containers": [{
@@ -447,9 +505,16 @@ class Probe:
         """Runs one exchange inside the Stream's synced pod; a minted token goes in on stdin."""
         conf = {"tokenUrl": self.h.token_url, "clientId": client_id, **cfg}
         if token is None:
-            conf["tokenFile"] = "/var/run/secrets/tokens/token"
+            conf["tokenFile"] = TOKEN_FILE
+        return self.workload_run(stream, pod, "exchange", conf, stdin=token or "")
+
+    def token_request_in(self, stream: str, pod: str) -> dict[str, Any]:
+        """The workload's TokenRequest for its own service account, from its own Stream API."""
+        return self.workload_run(stream, pod, "tokenrequest", {"audience": self.h.issuer, "expirationSeconds": TOKEN_SECONDS})
+
+    def workload_run(self, stream: str, pod: str, mode: str, conf: Mapping[str, Any], stdin: str = "") -> dict[str, Any]:
         script = (HERE / "workload.py").read_text(encoding="utf-8")
-        out = run(["kubectl", "exec", "-i", "-n", Host.stream_ns(stream), self.host_pod(stream, pod), "-c", "main", "--", "python3", "-c", script, "exchange", json.dumps(conf)], stdin=token or "", timeout=120)
+        out = run(["kubectl", "exec", "-i", "-n", Host.stream_ns(stream), self.host_pod(stream, pod), "-c", "main", "--", "python3", "-c", script, mode, json.dumps(conf)], stdin=stdin, timeout=120)
         return json.loads(out.strip().splitlines()[-1])
 
     # ---- controller
@@ -459,7 +524,7 @@ class Probe:
             return self.h.controller_image
         tag = f"{self.h.prefix}-probe/workspace-controller:{secrets.token_hex(4)}"
         ctl = REPO_ROOT / "controller"
-        if self.plant_fault:
+        if self.fault == "reuse-off":
             ctl = self.tmp / "controller"
             shutil.copytree(REPO_ROOT / "controller", ctl, ignore=shutil.ignore_patterns("target"))
             src = ctl / "crates/workspace-controller/src/identity/keycloak.rs"
@@ -470,9 +535,13 @@ class Probe:
         tar = subprocess.Popen(["tar", "--exclude=./crates/*/target", "-C", str(ctl), "-cf", "-", "Containerfile", "Cargo.toml", "Cargo.lock", "crates"], stdout=subprocess.PIPE)
         assert tar.stdout is not None
         buildkit = "1" if subprocess.run(["docker", "buildx", "version"], capture_output=True).returncode == 0 else "0"
-        res = subprocess.run(["docker", "build", "-q", "-f", "Containerfile", "-t", tag, "-"], stdin=tar.stdout, capture_output=True, timeout=3600, env={**os.environ, "DOCKER_BUILDKIT": buildkit})
-        tar.stdout.close()
-        tar.wait()
+        try:
+            res = subprocess.run(["docker", "build", "-q", "-f", "Containerfile", "-t", tag, "-"], stdin=tar.stdout, capture_output=True, timeout=3600, env={**os.environ, "DOCKER_BUILDKIT": buildkit})
+        except subprocess.TimeoutExpired as err:
+            raise ProbeError("controller image build timed out after 3600 s") from err
+        finally:
+            tar.stdout.close()
+            stop(tar)
         if res.returncode != 0:
             raise ProbeError(f"controller image build failed: {res.stderr.decode(errors='replace')[-800:]}")
         self.built_tag = tag
@@ -481,6 +550,7 @@ class Probe:
         kubectl("rollout", "status", "deployment/registry", "-n", ns, "--timeout=180s", timeout=200)
         node_port = kubectl("get", "svc", "registry", "-n", ns, "-o", "jsonpath={.spec.ports[0].nodePort}").strip()
         proc = subprocess.Popen(["kubectl", "port-forward", "-n", ns, "svc/registry", ":5000"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        push = ""
         try:
             m = re.search(r"127\.0\.0\.1:(\d+)", proc.stdout.readline() if proc.stdout else "")
             if not m:
@@ -489,10 +559,10 @@ class Probe:
             run(["docker", "tag", tag, push])
             run(["docker", "push", push], timeout=600)
             digest = json.loads(run(["docker", "image", "inspect", push, "--format", "{{json .RepoDigests}}"]))
-            run(["docker", "rmi", push], check=False)
         finally:
-            proc.terminate()
-            proc.wait(timeout=10)
+            if push:
+                run(["docker", "rmi", push], check=False)
+            stop(proc)
         sha = next(d.split("@", 1)[1] for d in digest if d.startswith("127.0.0.1:"))
         return f"localhost:{node_port}/{self.h.prefix}/workspace-controller@{sha}"
 
@@ -535,7 +605,7 @@ class Probe:
         docs: list[dict[str, Any]] = [
             {"apiVersion": "v1", "kind": "ServiceAccount", "metadata": {"name": CONTROLLER_SA, "namespace": ns, "labels": self.marker()}},
             {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "identity-ca", "namespace": ns, "labels": self.marker()}, "data": {"ca.crt": self.ca_pem.decode()}},
-            {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRole", "metadata": {"name": name, "labels": self.marker()}, "rules": [{"apiGroups": [""], "resources": ["namespaces"], "verbs": ["get", "list", "watch"]}]},
+            {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRole", "metadata": {"name": name, "labels": self.marker()}, "rules": [{"apiGroups": [""], "resources": ["namespaces", "pods"], "verbs": ["get", "list", "watch"]}]},
             {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRoleBinding", "metadata": {"name": name, "labels": self.marker()}, "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": name}, "subjects": [{"kind": "ServiceAccount", "name": CONTROLLER_SA, "namespace": ns}]},
             {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role", "metadata": {"name": "identity-controller-lease", "namespace": ns, "labels": self.marker()}, "rules": [{"apiGroups": ["coordination.k8s.io"], "resources": ["leases"], "verbs": ["get", "list", "watch", "create", "update", "patch"]}]},
             {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBinding", "metadata": {"name": "identity-controller-lease", "namespace": ns, "labels": self.marker()}, "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "identity-controller-lease"}, "subjects": [{"kind": "ServiceAccount", "name": CONTROLLER_SA, "namespace": ns}]},
@@ -543,7 +613,7 @@ class Probe:
         for s in h.streams:
             sns = Host.stream_ns(s)
             docs += [
-                {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role", "metadata": {"name": "identity-controller-access", "namespace": sns, "labels": self.marker()}, "rules": [{"apiGroups": [""], "resources": ["secrets"], "resourceNames": [f"vc-{s}-access"], "verbs": ["get", "watch"]}, {"apiGroups": [""], "resources": ["pods"], "verbs": ["get", "list", "watch"]}]},
+                {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role", "metadata": {"name": "identity-controller-access", "namespace": sns, "labels": self.marker()}, "rules": [{"apiGroups": [""], "resources": ["secrets"], "resourceNames": [f"vc-{s}-access"], "verbs": ["get", "watch"]}]},
                 {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBinding", "metadata": {"name": "identity-controller-access", "namespace": sns, "labels": self.marker()}, "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "identity-controller-access"}, "subjects": [{"kind": "ServiceAccount", "name": CONTROLLER_SA, "namespace": ns}]},
             ]
         sel = {"app.kubernetes.io/name": "workspace-controller"}
@@ -626,7 +696,7 @@ class Probe:
         }
 
     def controller_exchange(self, scope: str | None) -> dict[str, Any]:
-        conf = {"tokenUrl": self.h.token_url, "clientId": CONTROLLER_CLIENT_ID, "tokenFile": "/var/run/secrets/tokens/token", "adminProbeUrl": f"{self.h.kc_url}/admin/realms/{self.h.realm}/clients?max=1"}
+        conf = {"tokenUrl": self.h.token_url, "clientId": CONTROLLER_CLIENT_ID, "tokenFile": TOKEN_FILE, "adminProbeUrl": f"{self.h.kc_url}/admin/realms/{self.h.realm}/clients?max=1"}
         if scope:
             conf["scope"] = scope
         script = (HERE / "workload.py").read_text(encoding="utf-8")
@@ -639,7 +709,6 @@ class Probe:
         h = self.h
         apply([self.namespace_doc(h.ns_ctrl)] + ([self.namespace_doc(Host.stream_ns(s), s) for s in h.streams] if streams else []))
         self.up_admin()
-        self.kc_ip = kubectl("get", "svc", "keycloak", "-n", h.ns_kc, "-o", "jsonpath={.spec.clusterIP}").strip()
         setup = self.setup_realm()
         self.record("realm and controller client set up (SPEC.md 7.1)", setup.pop("ok"), **setup)
         if not streams:
@@ -661,34 +730,51 @@ class Probe:
         apply(self.controller_docs(image))
         kubectl("rollout", "status", "deployment/workspace-controller", "-n", h.ns_ctrl, "--timeout=240s", timeout=260)
         kubectl("wait", "--for=condition=Ready", "pod/controller-identity-check", "-n", h.ns_ctrl, "--timeout=180s", timeout=200)
-        self.record("controller running with only its identity loop", True, image=image, plantedFault=self.plant_fault)
+        self.record("controller running with only its identity loop", True, image=image, plantedFault=self.fault)
 
     def down(self) -> dict[str, Any]:
+        """Tries every teardown step, whatever failed before, and reports what is left and every
+        step that failed."""
         h = self.h
         names = [h.ns_ctrl] + [Host.stream_ns(s) for s in h.streams]
-        try:
+        sel = f"{MARKER_KEY}={MARKER_VALUE}"
+        errors: list[str] = []
+
+        def attempt(what: str, step: Callable[[], Any], default: Any = None) -> Any:
+            try:
+                return step()
+            except (ProbeError, subprocess.TimeoutExpired, OSError, ValueError, KeyError) as err:
+                errors.append(f"{what}: {str(err)[:400]}")
+                return default
+
+        def drop_realm() -> bool:
             self.up_admin()
-            realm_gone = self.admin("drop", {"realm": h.realm})["realmGone"]
-        except ProbeError as err:
-            print(json.dumps({"step": "realm removal", "ok": False, "error": str(err)}), flush=True)
-            realm_gone = False
-        kubectl("delete", "pod", h.admin_pod, "-n", h.ns_kc, "--ignore-not-found", "--wait=true", check=False, timeout=120)
-        for ns in names:
+            return bool(self.admin("drop", {"realm": h.realm})["realmGone"])
+
+        def drop_namespace(ns: str) -> None:
             labels = kubectl("get", "ns", ns, "-o", "jsonpath={.metadata.labels}", check=False).strip()
             if labels and MARKER_VALUE in labels:
-                kubectl("delete", "ns", ns, "--wait=false", check=False)
-        kubectl("delete", "clusterrole,clusterrolebinding", "-l", f"{MARKER_KEY}={MARKER_VALUE}", "--wait=false", check=False)
-        wait_for("probe namespaces gone", lambda: not kubectl("get", "ns", "-l", f"{MARKER_KEY}={MARKER_VALUE}", "-o", "name", check=False).strip(), 600, 10)
-        pvs = [pv["metadata"]["name"] for pv in kubectl_json("get", "pv")["items"] if (pv["spec"].get("claimRef") or {}).get("namespace") in names]
+                kubectl("delete", "ns", ns, "--wait=false")
+
+        def claimed_pvs() -> list[str]:
+            return [pv["metadata"]["name"] for pv in kubectl_json("get", "pv")["items"] if (pv["spec"].get("claimRef") or {}).get("namespace") in names]
+
+        realm_gone = attempt("realm removal", drop_realm, False)
+        attempt("admin pod removal", lambda: kubectl("delete", "pod", h.admin_pod, "-n", h.ns_kc, "--ignore-not-found", "--wait=true", timeout=120))
+        for ns in names:
+            attempt(f"namespace {ns} removal", lambda ns=ns: drop_namespace(ns))
+        attempt("cluster-scoped removal", lambda: kubectl("delete", "clusterrole,clusterrolebinding", "-l", sel, "--ignore-not-found", "--wait=false"))
+        attempt("namespaces gone", lambda: wait_for("probe namespaces gone", lambda: not kubectl("get", "ns", "-l", sel, "-o", "name").strip(), 600, 10))
         left = {
-            "namespaces": kubectl("get", "ns", "-l", f"{MARKER_KEY}={MARKER_VALUE}", "-o", "name", check=False).split(),
-            "clusterScoped": kubectl("get", "clusterrole,clusterrolebinding", "-l", f"{MARKER_KEY}={MARKER_VALUE}", "-o", "name", check=False).split(),
-            "persistentVolumes": pvs,
+            "namespaces": attempt("list namespaces", lambda: kubectl("get", "ns", "-l", sel, "-o", "name").split(), ["unknown"]),
+            "clusterScoped": attempt("list cluster-scoped", lambda: kubectl("get", "clusterrole,clusterrolebinding", "-l", sel, "-o", "name").split(), ["unknown"]),
+            "persistentVolumes": attempt("list volumes", claimed_pvs, ["unknown"]),
             "realm": [] if realm_gone else [h.realm],
-            "identityNamespace": kubectl("get", "all,configmap,secret", "-n", h.ns_kc, "-l", f"{MARKER_KEY}={MARKER_VALUE}", "-o", "name", check=False).split(),
+            "identityNamespace": attempt("list identity namespace", lambda: kubectl("get", "all,configmap,secret", "-n", h.ns_kc, "-l", sel, "-o", "name").split(), ["unknown"]),
         }
         if getattr(self, "built_tag", None):
-            run(["docker", "rmi", self.built_tag], check=False)
+            attempt("built image removal", lambda: run(["docker", "rmi", self.built_tag]))
+        left["failedSteps"] = errors
         print(json.dumps({"step": "teardown", "left": left}, sort_keys=True), flush=True)
         return left
 
@@ -699,16 +785,44 @@ class Probe:
         adm = self.controller_exchange(ADMIN_SCOPE)
         self.record(
             "controller identity: token without the admin scope carries no admin rights, the scoped one does",
-            git["status"] == 200 and ADMIN_SCOPE not in (git["access"]["scope"] or "").split() and not git["access"]["realmManagementRoles"] and git["adminApiStatus"] == 401
+            git["assertionSha"] == adm["assertionSha"]
+            and git["status"] == 200 and ADMIN_SCOPE not in (git["access"]["scope"] or "").split() and not git["access"]["realmManagementRoles"] and git["adminApiStatus"] == 401
             and adm["status"] == 200 and adm["adminApiStatus"] == 200 and set(adm["access"]["realmManagementRoles"]) >= {"manage-clients", "manage-identity-providers"},
             git=git, admin=adm, provider=h.controller_idp,
         )
 
+    def registered_kids(self, stream: str, kids: list[str]) -> dict[str, Any] | None:
+        """Keycloak's entry for the Stream once it holds exactly `kids`."""
+        e = self.admin("state", {"realm": self.h.realm, "aliases": [Host.client_id(stream)]})["streams"][Host.client_id(stream)]
+        return e if e["idp"] and e["idp"]["kids"] == kids else None
+
+    def removed(self, stream: str) -> dict[str, Any] | None:
+        e = self.admin("state", {"realm": self.h.realm, "aliases": [Host.client_id(stream)]})["streams"][Host.client_id(stream)]
+        return e if not e["idp"] and not e["client"] else None
+
+    @staticmethod
+    def age(result: Mapping[str, Any]) -> int:
+        """Age of the presented assertion at the exchange, in seconds."""
+        return int(result.get("at", 0)) - int((result.get("assertion") or {}).get("iat") or 0)
+
+    @contextlib.contextmanager
+    def controller_held(self) -> Iterator[None]:
+        """Stops the controller for the duration, so nothing is registered in between; its log so
+        far is kept for the run's summary."""
+        ns = self.h.ns_ctrl
+        self.controller_logs.append(kubectl("logs", "deployment/workspace-controller", "-n", ns, "--tail=-1", check=False))
+        kubectl("scale", "deployment/workspace-controller", "-n", ns, "--replicas=0")
+        wait_for("controller stopped", lambda: not kubectl("get", "pods", "-n", ns, "-l", "app.kubernetes.io/name=workspace-controller", "-o", "name", check=False).strip(), 180, 2)
+        try:
+            yield
+        finally:
+            kubectl("scale", "deployment/workspace-controller", "-n", ns, "--replicas=1")
+            kubectl("rollout", "status", "deployment/workspace-controller", "-n", ns, "--timeout=240s", timeout=260)
+
     def prove(self, streams: bool = True) -> None:
         h = self.h
         if not self.ca_pem:
-            self.ca_pem = kubectl("get", "configmap", "identity-ca", "-n", h.ns_kc, "-o", "jsonpath={.data.ca\\.pem}").encode()
-            self.kc_ip = kubectl("get", "svc", "keycloak", "-n", h.ns_kc, "-o", "jsonpath={.spec.clusterIP}").strip()
+            self.read_keycloak()
         if not streams:
             self.prove_controller_identity()
             return
@@ -731,16 +845,18 @@ class Probe:
         ok = all(st[Host.client_id(s)]["client"] == {"authenticator": "federated-jwt", "issuerAlias": Host.client_id(s), "subject": "system:serviceaccount:default:workload"} for s in h.streams)
         self.record("controller registered each Stream's issuer and key set", ok, virtualKids=kids, keycloak=st)
 
-        # 2. Workloads inside the virtual clusters; the reuse pod in the second Stream starts now.
+        # 2. Workloads inside the virtual clusters. The second Stream holds the Role that lets its
+        # workload request a token for its own service account; its reuse pod starts now.
         for s in h.streams:
             with self.virtual(s) as vk:
                 vk("apply", "-f", "-", stdin=yaml.safe_dump_all(self.workload_docs("workload", "idle")))
         with self.virtual(b) as vk:
             reuse_cfg = {
-                "tokenUrl": h.token_url, "clientId": Host.client_id(b), "tokenFile": "/var/run/secrets/tokens/token",
-                "repeatAfterSeconds": h.repeat_after, "refreshWaitSeconds": h.refresh_wait,
+                "tokenUrl": h.token_url, "clientId": Host.client_id(b), "tokenFile": TOKEN_FILE,
+                "repeatAfterSeconds": h.repeat_after, "maxAgeSeconds": TOKEN_SECONDS,
+                "audience": h.issuer, "expirationSeconds": TOKEN_SECONDS,
             }
-            vk("apply", "-f", "-", stdin=yaml.safe_dump_all(self.workload_docs("reuse", "reuse", reuse_cfg)[-1:]))
+            vk("apply", "-f", "-", stdin=yaml.safe_dump_all(self.token_request_role() + self.workload_docs("reuse", "reuse", reuse_cfg)[-1:]))
         for s, pod in ((a, "workload"), (b, "workload"), (b, "reuse")):
             wait_for(f"{pod} in {s} running", lambda s=s, pod=pod: kubectl("get", "pod", self.host_pod(s, pod), "-n", Host.stream_ns(s), "-o", "jsonpath={.status.phase}", check=False).strip() == "Running", 300)
         own = self.exchange_in(a, "workload", Host.client_id(a))
@@ -754,36 +870,37 @@ class Probe:
         own_b = self.exchange_in(b, "workload", Host.client_id(b))
         self.record("second Stream's workload accepted as its own client", own_b["status"] == 200, result=own_b)
 
-        # 2b. The reuse rule inside the token's age: the long-running pod presents its token twice.
+        # 2a. TokenRequest for the own service account: the namespaced Role allows it, nothing else.
+        tr_a, tr_b = self.token_request_in(a, "workload"), self.token_request_in(b, "workload")
+        fresh_claims = tr_b.get("token") or {}
+        self.record(
+            "TokenRequest for the own service account: refused without the Role (403), issued with it for the issuer and 600 s",
+            tr_a["status"] == 403 and tr_b["status"] == 201 and fresh_claims.get("aud") == [h.issuer]
+            and fresh_claims.get("iss") == h.stream_issuer(b) and fresh_claims.get("sub") == f"system:serviceaccount:default:{WORKLOAD_SA}"
+            and fresh_claims.get("exp", 0) - fresh_claims.get("iat", 0) == TOKEN_SECONDS,
+            withoutRole=tr_a, withRole=tr_b,
+        )
+
+        # 2b. The reuse rule inside the token's age: the long-running pod presents its mounted token twice.
         def reuse_log(until: str) -> list[dict[str, Any]] | None:
             out = kubectl("logs", self.host_pod(b, "reuse"), "-n", Host.stream_ns(b), "-c", "main", check=False)
             lines = [json.loads(x) for x in out.splitlines() if x.startswith("{")]
             return lines if any(x["event"] == until or x.get("step") == until for x in lines) else None
 
-        log = wait_for("the reuse pod's second exchange", lambda: reuse_log("same token again"), h.repeat_after + 300, 10)
+        log = wait_for("the reuse pod's second exchange", lambda: reuse_log("mounted again"), h.repeat_after + 300, 10)
         ex = {x["step"]: x for x in log if x["event"] == "exchange"}
+        m1, m2 = ex.get("mounted", {}), ex.get("mounted again", {})
         self.record(
-            "reuse: the same projected token accepted twice within its age",
-            ex.get("first", {}).get("status") == 200 and ex.get("same token again", {}).get("status") == 200,
+            "reuse: the same mounted token accepted twice within its age",
+            m1.get("status") == 200 and m2.get("status") == 200 and m1.get("assertionSha") == m2.get("assertionSha") and self.age(m2) < TOKEN_SECONDS,
             log=log,
         )
 
         # 3. The controller's own identity: Git exchange without, admin exchange with the scope.
         self.prove_controller_identity()
 
-        # 4. Rotation of the first Stream's signing key with overlap.
-        old = self.mint(a)
-        self.rotate(a, "overlap")
-        two = self.virtual_kids(a)
-        st = wait_for("rotation overlap registered", lambda: (lambda e: e if e["idp"] and e["idp"]["kids"] == two else None)(self.admin("state", {"realm": h.realm, "aliases": [Host.client_id(a)]})["streams"][Host.client_id(a)]), settle)
-        new = self.mint(a)
-        r_old, r_new = self.exchange_in(a, "workload", Host.client_id(a), old), self.exchange_in(a, "workload", Host.client_id(a), new)
-        self.record("overlap: both keys registered, old and new tokens accepted", len(two) == 2 and set(kids[a]) < set(two) and r_old["status"] == 200 and r_new["status"] == 200, kids=two, old=r_old, new=r_new)
-        self.rotate(a, "retire")
-        one = self.virtual_kids(a)
-        wait_for("retired key removed", lambda: (lambda e: e if e["idp"] and e["idp"]["kids"] == one else None)(self.admin("state", {"realm": h.realm, "aliases": [Host.client_id(a)]})["streams"][Host.client_id(a)]), settle)
-        r_old, r_new = self.exchange_in(a, "workload", Host.client_id(a), old), self.exchange_in(a, "workload", Host.client_id(a), new)
-        self.record("retired: old key gone, old token refused, new token accepted", len(one) == 1 and one[0] not in kids[a] and r_old["status"] in (400, 401) and r_new["status"] == 200, kids=one, old=r_old, new=r_new)
+        # 4. Rotation of the first Stream's signing key (SPEC.md section 7.1).
+        one = self.rotation(a, kids[a])
 
         # 5. Sleep keeps the registration; 6. detach removes both objects.
         fresh = self.mint(a)
@@ -794,24 +911,34 @@ class Probe:
         r = self.exchange_in(a, "workload", Host.client_id(a), fresh)
         self.record("sleeping: registration kept, token accepted while the control plane is down", bool(st["idp"] and st["client"] and st["idp"]["kids"] == one) and r["status"] == 200, keycloak=st, result=r)
         self.set_lifecycle(a, "detached")
-        st = wait_for("detach removed both objects", lambda: (lambda e: e if not e["idp"] and not e["client"] else None)(self.admin("state", {"realm": h.realm, "aliases": [Host.client_id(a)]})["streams"][Host.client_id(a)]), settle)
+        st = wait_for("detach removed both objects", lambda: self.removed(a), settle)
         r = self.exchange_in(a, "workload", Host.client_id(a), fresh)
-        self.record("detached: provider and client removed, token refused", r["status"] in (400, 401), keycloak=st, result=r)
+        self.record("detached: provider and client removed, a token within its age refused (401)", r["status"] == 401 and self.age(r) < TOKEN_SECONDS - 5, keycloak=st, result=r)
 
-        # 7. The reuse rule after the token's refresh, if the pod's token is refreshed in the wait.
-        log = wait_for("the reuse pod's run", lambda: reuse_log("done"), h.repeat_after + h.refresh_wait + 300, 15)
+        # 7. Past Keycloak's age the mounted token is refused; a fresh token from TokenRequest is
+        # accepted, accepted again within its age and refused past it.
+        log = wait_for("the reuse pod's run", lambda: reuse_log("done"), 2 * (TOKEN_SECONDS + h.repeat_after) + 300, 15)
         ex = {x["step"]: x for x in log if x["event"] == "exchange"}
-        refreshed = next((x for x in log if x["event"] == "refreshed"), None)
+        mounted, past = ex.get("mounted", {}), ex.get("mounted past the age", {})
         self.record(
-            "reuse: after the refresh the new token is accepted" if refreshed else "reuse: the token was not refreshed within the wait",
-            ex.get("refreshed token", {}).get("status") == 200 if refreshed else True,
-            refreshed=refreshed is not None, log=log,
+            "reuse: the mounted token, issued for ten years by vCluster 0.37.7 and never refreshed, is refused past the age of 600 s",
+            past.get("status") == 400 and past.get("reason") == AGE_REFUSAL and past.get("assertionSha") == mounted.get("assertionSha") and self.age(past) > TOKEN_SECONDS,
+            mountedLifetimeSeconds=(mounted.get("assertion") or {}).get("exp", 0) - (mounted.get("assertion") or {}).get("iat", 0), result=past,
+        )
+        tr = next((x for x in log if x["event"] == "token request"), {})
+        f1, f2, f3 = (ex.get(k, {}) for k in ("fresh", "fresh again", "fresh past the age"))
+        self.record(
+            "reuse: a fresh token from TokenRequest is accepted, accepted again within its age and refused past it",
+            tr.get("status") == 201 and f1.get("status") == 200 and f2.get("status") == 200
+            and f1.get("assertionSha") == f2.get("assertionSha") == f3.get("assertionSha") and f1.get("assertionSha") != mounted.get("assertionSha")
+            and self.age(f2) < TOKEN_SECONDS and f3.get("status") == 400 and bool(f3.get("reason")) and self.age(f3) > TOKEN_SECONDS,
+            tokenRequest=tr, fresh=f1, freshAgain=f2, freshPastTheAge=f3,
         )
 
         # 8. The controller's log over the whole run, and its last word on the second Stream.
         self.set_lifecycle(b, "detached")
-        wait_for("second Stream detached", lambda: (lambda e: e if not e["idp"] and not e["client"] else None)(self.admin("state", {"realm": h.realm, "aliases": [Host.client_id(b)]})["streams"][Host.client_id(b)]), settle)
-        logs = kubectl("logs", "deployment/workspace-controller", "-n", h.ns_ctrl, "--tail=-1")
+        wait_for("second Stream detached", lambda: self.removed(b), settle)
+        logs = "\n".join(self.controller_logs + [kubectl("logs", "deployment/workspace-controller", "-n", h.ns_ctrl, "--tail=-1")])
         events: dict[str, int] = {}
         errors = []
         for line in logs.splitlines():
@@ -825,42 +952,97 @@ class Probe:
                 errors.append({k: rec.get("fields", rec).get(k) for k in ("event", "error_code", "detail", "stream")})
         self.record("controller log over the run", True, events=events, warningsAndErrors=errors[:20])
 
-    def rotate(self, stream: str, phase: str) -> None:
-        """Rotates the Stream's signing key. `overlap`: the API server signs with a new key and
-        verifies the old and the new one (a mounted Secret and two extra API-server flags);
-        `retire`: the new key becomes the control plane's only key in `vc-<name>-certs`. Each
-        phase restarts the control plane; the private keys travel only through stdin."""
+    def rotation(self, stream: str, before: list[str]) -> list[str]:
+        """Rotates the Stream's signing key and returns the key ids left. Right after each step a
+        token is minted and exchanged, before any registration: none may be refused. 1, publish:
+        the new key is verified beside the old one, signing stays with the old; the controller's
+        re-read puts both into Keycloak. 2, switch: signing moves to the new key, with the
+        controller stopped. 3, retire: the new key is the only one. The planted fault publishes
+        and switches in one step, so its token is refused."""
+        h = self.h
+        cid = Host.client_id(stream)
+        settle = SETTLE_SECONDS
+        if self.fault == "two-step-rotation":
+            old_token = self.mint(stream)
+            with self.controller_held():
+                self.rotate(stream, "publish-and-switch")
+                r = self.exchange_in(stream, "workload", cid, self.mint(stream))
+            two = self.virtual_kids(stream)
+            self.record("rotation in two steps: publish and switch at once, a token signed right after is accepted", r["status"] == 200, kids=two, result=r)
+        else:
+            self.rotate(stream, "publish")
+            old_token = self.mint(stream)
+            r = self.exchange_in(stream, "workload", cid, old_token)
+            two = self.virtual_kids(stream)
+            self.record(
+                "rotation 1, publish: the new key verified beside the old one, a token signed right after with the old key is accepted",
+                len(two) == 2 and set(before) < set(two) and r["kid"] == before[0] and r["status"] == 200,
+                kids=two, result=r,
+            )
+            st = wait_for("both keys registered", lambda: self.registered_kids(stream, two), settle)
+            self.record("rotation 1: the identity service holds both keys, by the controller's re-read", True, keycloak=st)
+            with self.controller_held():
+                self.rotate(stream, "switch")
+                r = self.exchange_in(stream, "workload", cid, self.mint(stream))
+            new_kid = next(k for k in two if k not in before)
+            self.record(
+                "rotation 2, switch: signing moves to the new key, a token signed right after is accepted with the controller stopped",
+                self.virtual_kids(stream) == two and r["kid"] == new_kid and r["status"] == 200,
+                result=r,
+            )
+        new_kid = next(k for k in two if k not in before)
+        self.rotate(stream, "retire")
+        r = self.exchange_in(stream, "workload", cid, self.mint(stream))
+        one = self.virtual_kids(stream)
+        self.record("rotation 3, retire: the new key is the only one, a token signed right after is accepted", one == [new_kid] and r["kid"] == new_kid and r["status"] == 200, kids=one, result=r)
+        st = wait_for("retired key removed", lambda: self.registered_kids(stream, one), settle)
+        r = self.exchange_in(stream, "workload", cid, old_token)
+        self.record(
+            "retired: the old key is gone from the identity service, a token it signed is refused within its age (401)",
+            r["kid"] == before[0] and r["status"] == 401 and self.age(r) < TOKEN_SECONDS - 5,
+            keycloak=st, result=r,
+        )
+        return one
+
+    def rotate(self, stream: str, step: str) -> None:
+        """One step of a signing-key rotation; each restarts the control plane, and the private
+        keys travel only through stdin. `publish`: a mounted Secret holds the new key, and the API
+        server verifies the old and the new public key while it signs with the old one;
+        `switch`: it signs with the new key; `publish-and-switch`: both at once (the planted
+        fault); `retire`: the new key becomes the only key in `vc-<name>-certs`."""
         ns = Host.stream_ns(stream)
-        if phase == "overlap":
+        if step in ("publish", "publish-and-switch"):
             old_pub = base64.b64decode(kubectl("get", "secret", f"vc-{stream}-certs", "-n", ns, "-o", "jsonpath={.data.sa\\.pub}"))
             self.next_key = self.make_sa_key()
             key, pub = self.next_key
             create_secret(ns, self.sa_next_secret, {"sa.key": key, "verify.pub": old_pub + pub})
-            self.helm_vcluster(stream, self.vcluster_values(stream, "active", self.sa_next_values))
-        else:
+        if step == "retire":
             key, pub = self.next_key
             patch = {"data": {"sa.key": base64.b64encode(key).decode(), "sa.pub": base64.b64encode(pub).decode()}}
             kubectl("patch", "secret", f"vc-{stream}-certs", "-n", ns, "--type=merge", "--patch-file=/dev/stdin", stdin=json.dumps(patch))
             self.helm_vcluster(stream, self.vcluster_values(stream, "active"))
+        else:
+            sign_new = step != "publish"
+            self.helm_vcluster(stream, self.vcluster_values(stream, "active", lambda v: self.sa_next_values(v, sign_new)))
         kubectl("rollout", "status", f"statefulset/vc-{stream}", "-n", ns, "--timeout=420s", timeout=440)
         self.wait_control_plane(stream)
-        if phase == "retire":
+        if step == "retire":
             kubectl("delete", "secret", self.sa_next_secret, "-n", ns)
 
     @property
     def sa_next_secret(self) -> str:
         return f"{self.h.prefix}-sa-next"
 
-    def sa_next_values(self, values: dict[str, Any]) -> None:
+    def sa_next_values(self, values: dict[str, Any], sign_new: bool) -> None:
+        """vCluster 0.37.7 replaces its own flag of the same name with each of these."""
         cp = values.setdefault("controlPlane", {})
         persistence = cp.setdefault("statefulSet", {}).setdefault("persistence", {})
         persistence.setdefault("addVolumes", []).append({"name": "sa-next", "secret": {"secretName": self.sa_next_secret}})
         persistence.setdefault("addVolumeMounts", []).append({"name": "sa-next", "mountPath": "/etc/sa-next", "readOnly": True})
         api = cp.setdefault("distro", {}).setdefault("k8s", {}).setdefault("apiServer", {})
-        api.setdefault("extraArgs", []).extend([
-            "--service-account-key-file=/etc/sa-next/verify.pub",
-            "--service-account-signing-key-file=/etc/sa-next/sa.key",
-        ])
+        api.setdefault("extraArgs", []).append("--service-account-key-file=/etc/sa-next/verify.pub")
+        if sign_new:
+            api["extraArgs"].append("--service-account-signing-key-file=/etc/sa-next/sa.key")
 
     def set_lifecycle(self, stream: str, lifecycle: str) -> None:
         self.helm_vcluster(stream, self.vcluster_values(stream, lifecycle))
@@ -873,19 +1055,29 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--host-file", type=Path, required=True)
     parser.add_argument("--evidence", type=Path)
     parser.add_argument("--no-streams", action="store_true", help="only the realm and the controller's identity, no Stream namespaces")
-    parser.add_argument("--plant-fault", action="store_true", help="build the controller with assertion reuse off; the run must fail")
+    parser.add_argument("--plant-fault", choices=FAULTS, help="a fault the run must catch: the controller with assertion reuse off, or a rotation in two steps")
     args = parser.parse_args(argv)
-    probe = Probe(Host(args.host_file), plant_fault=args.plant_fault)
+    probe = Probe(Host(args.host_file), fault=args.plant_fault)
     failed = False
+
+    def terminated(signum: int, _frame: Any) -> None:
+        raise ProbeError(f"terminated by signal {signum}")
+
+    stops = (signal.SIGTERM, signal.SIGHUP)
+    for sig in stops:
+        signal.signal(sig, terminated)
     try:
         if args.phase in ("up", "run"):
             probe.up(streams=not args.no_streams)
         if args.phase in ("prove", "run"):
             probe.prove(streams=not args.no_streams)
-    except ProbeError as err:
+    except (ProbeError, subprocess.TimeoutExpired) as err:
         failed = True
         print(json.dumps({"step": "failure", "ok": False, "error": str(err)}), flush=True)
     finally:
+        # The teardown runs to its end once it has started.
+        for sig in stops:
+            signal.signal(sig, signal.SIG_IGN)
         if args.phase in ("down", "run"):
             left = probe.down()
             failed = failed or any(left.values())

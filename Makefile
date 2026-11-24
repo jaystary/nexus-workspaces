@@ -295,12 +295,14 @@ kani-proofs:
 	done
 
 # Feature: WS6. Host proof of the identity adapter (issue #17, U5) against the cluster-admin host in
-# KUBECONFIG, described by IDENTITY_HOST_FILE: own Keycloak, two vCluster Streams and the controller,
-# torn down at the end (outside pre-ci; harness/probes/identity_host/).
+# KUBECONFIG, described by IDENTITY_HOST_FILE: its own realm in the base's Keycloak, two vCluster
+# Streams and the controller, torn down at the end (outside pre-ci; harness/probes/identity_host/).
+# IDENTITY_HOST_FAULT (`reuse-off` or `two-step-rotation`) plants a fault the run must catch.
 IDENTITY_HOST_FILE ?= harness/probes/identity_host/host.example.yaml
 IDENTITY_HOST_EVIDENCE ?=
+IDENTITY_HOST_FAULT ?=
 probe-identity-host:
-	python3 -m harness.probes.identity_host.probe run --host-file "$(IDENTITY_HOST_FILE)" $(if $(IDENTITY_HOST_EVIDENCE),--evidence "$(IDENTITY_HOST_EVIDENCE)")
+	python3 -m harness.probes.identity_host.probe run --host-file "$(IDENTITY_HOST_FILE)" $(if $(IDENTITY_HOST_EVIDENCE),--evidence "$(IDENTITY_HOST_EVIDENCE)") $(if $(IDENTITY_HOST_FAULT),--plant-fault "$(IDENTITY_HOST_FAULT)")
 
 # Feature: WS-INST-1. Builds the reproducible non-root distroless `workspace-controller` OCI archive
 # using Docker BuildKit with SOURCE_DATE_EPOCH and rewrite-timestamp=true. Kept strictly outside

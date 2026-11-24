@@ -2,16 +2,29 @@
 # The cluster comes from KUBECONFIG (cluster-admin) and runs the base composition
 # (`make throwaway-base-up`). Every namespace the probe creates is named from `prefix` and
 # `streams`; a Stream's host namespace is `stream-<name>` (SPEC.md section 4.4).
-schema: identity-host-probe/v1
+schema: identity-host-probe/v2
 prefix: id
 streams: [id-a, id-b]
 labelPrefix: id.probe.example.invalid
 entryDomain: streams.id.example.invalid
 # The probe's own realm in the base's Keycloak, removed by `down`.
 realm: id-probe
-# Namespace of the base's Keycloak, its `keycloak-credentials` Secret and `identity-ca` ConfigMap.
+# The base's Keycloak: its namespace, Service and HTTPS port, its StatefulSet (whose log the probe
+# reads on a failure), its bootstrap admin user and the Secret key holding that user's password
+# (read only by the probe's admin pod, by reference), and the ConfigMap key of its CA.
 # Keycloak's `kubernetes` provider needs its pod to mount its own service-account token.
-identityNamespace: id-sys
+keycloak:
+  namespace: id-sys
+  service: keycloak
+  port: 8443
+  statefulSet: keycloak
+  adminUser: admin
+  adminSecret:
+    name: keycloak-credentials
+    key: KC_BOOTSTRAP_ADMIN_PASSWORD
+  caConfigMap:
+    name: identity-ca
+    key: ca.pem
 # `build` builds controller/Containerfile and serves the image from a registry in the probe's
 # namespace on a NodePort, pulled by the node as localhost:<port>; otherwise a digest-pinned ref.
 controllerImage: build
@@ -21,6 +34,6 @@ controllerIdp: kubernetes
 # Full identity resync of the probe's controller: the installation default, so every re-read the
 # probe waits for comes from the access-change trigger.
 resyncSeconds: 3600
+# Seconds between two presentations of the same token inside Keycloak's age of 600 s.
 reuse:
   repeatAfterSeconds: 60
-  refreshWaitSeconds: 900
