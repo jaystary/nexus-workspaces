@@ -1313,6 +1313,14 @@ class DualPlaneE2eRunner:
         cfg = self.config
         title = KERNEL_PHASES[9][1]
         missing = container_runtime_missing()
+        if missing and cfg.require_container_runtime:
+            return PhaseResult(
+                phase_id="Phase-F",
+                title=title,
+                status="FAIL",
+                elapsed_ms=0,
+                checks=(CheckRecord("container_runtime_available", False, f"{missing} (runtime required)"),),
+            )
         if missing:
             self._log(f"Phase-F skipped: {missing}")
             return PhaseResult(phase_id="Phase-F", title=title, status="SKIPPED", elapsed_ms=0, detail=missing)
@@ -3174,10 +3182,12 @@ class DualPlaneE2eRunner:
                 )
 
         ok_all = all(p.status in ("PASS", "SKIPPED") for p in phases) and (teardown_diff is not None and teardown_diff.ok)
+        skipped = any(p.status == "SKIPPED" for p in phases)
         return TrackReport(
             track_id="kernel-integrated",
             title="Kernel-Integrated Workspace (native nexus_v2 SPIFFE mTLS)",
-            status="PASS" if ok_all else "FAIL",
+            # A skipped phase is its own result, never a pass.
+            status=("SKIPPED" if skipped else "PASS") if ok_all else "FAIL",
             elapsed_ms=int((time.monotonic_ns() - t_track) // 1_000_000),
             phases=tuple(phases),
             teardown=teardown_diff,

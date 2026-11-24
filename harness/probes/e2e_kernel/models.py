@@ -238,6 +238,7 @@ class E2eConfig:
     report_out: Path | None = None
     dry_run: bool = False
     require_e2e_namespace_prefix: bool = False
+    require_container_runtime: bool = False
     timeout_seconds: int = 240
     factory_name: str = "kestrel"
     label_prefix: str = "e2e.kestrel.example.org"
@@ -399,7 +400,7 @@ class TrackReport:
 
     track_id: str
     title: str
-    status: str  # PASS | FAIL | DRY_RUN
+    status: str  # PASS | FAIL | DRY_RUN | SKIPPED
     elapsed_ms: int
     phases: tuple[PhaseResult, ...] = ()
     teardown: TeardownDiff | None = None
@@ -428,7 +429,7 @@ class DualPlaneE2eReport:
     namespace: str
     pinned_kernel_commit: str
     pinned_vcluster_version: str
-    status: str  # PASS | FAIL | DRY_RUN
+    status: str  # PASS | FAIL | DRY_RUN | SKIPPED
     elapsed_ms: int
     tracks: tuple[TrackReport, ...]
     kernel_pin: KernelPinMeasurement | None = None
@@ -447,7 +448,8 @@ class DualPlaneE2eReport:
         if dry_run:
             overall = "DRY_RUN" if tracks and all(t.status in {"DRY_RUN", "PASS"} for t in tracks) else "FAIL"
         else:
-            overall = "PASS" if tracks and all(t.status == "PASS" for t in tracks) else "FAIL"
+            statuses = {t.status for t in tracks}
+            overall = "FAIL" if not tracks or not statuses <= {"PASS", "SKIPPED"} else ("SKIPPED" if "SKIPPED" in statuses else "PASS")
         commit = (kernel_pin.pinned_commit if kernel_pin and kernel_pin.pinned_commit else "") or PINNED_KERNEL_COMMIT
         return cls(
             schema="workspaces-e2e/v1",
@@ -510,6 +512,8 @@ class DualPlaneE2eReport:
                             lines.append(f"        FAIL {chk.name}: {chk.detail}")
                     if phase.detail:
                         lines.append(f"        DETAIL: {phase.detail}")
+                elif phase.status == "SKIPPED":
+                    lines.append(f"        SKIPPED: {phase.detail}")
             if track.teardown is not None:
                 td = track.teardown
                 lines.append(

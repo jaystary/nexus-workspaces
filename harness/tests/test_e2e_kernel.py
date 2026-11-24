@@ -10,7 +10,9 @@ import http.client
 import json
 from pathlib import Path
 import tempfile
+from typing import Any
 import unittest
+from unittest import mock
 from urllib.parse import urlencode
 
 import jsonschema
@@ -31,9 +33,11 @@ from harness.probes.e2e_kernel.mocks import (
     MockPullRequest,
 )
 from harness.probes.e2e_kernel.models import (
+    DualPlaneE2eReport,
     E2eConfig,
     PINNED_KERNEL_COMMIT,
     ProcessEntry,
+    TrackReport,
     compute_teardown_diff,
     measure_and_verify_kernel_pin,
     process_matches_binary,
@@ -392,6 +396,33 @@ class TestE2eKernelOffline(unittest.TestCase):
         finally:
             forge.stop()
             prom.stop()
+
+    def test_missing_container_runtime_is_a_visible_skip_or_a_failure_when_required(self) -> None:
+        reason = "no container runtime: `docker` is not on PATH"
+        unused: dict[str, Any] = dict(
+            tmp=Path("."), suffix="", pki=None, ctrl_env={}, kubeconfig=Path("."), controller_bin=Path("."),
+            kernel_node_bin=Path("."), key_stand_in_bin=Path("."), base_decl={}, kn_stream="", changed={},
+        )
+        with mock.patch("harness.probes.e2e_kernel.runner.container_runtime_missing", return_value=reason):
+            local = DualPlaneE2eRunner(E2eConfig(namespace="e2e-dry", dry_run=True))._run_real_forgejo_phase(**unused)
+            required = DualPlaneE2eRunner(
+                E2eConfig(namespace="e2e-dry", dry_run=True, require_container_runtime=True)
+            )._run_real_forgejo_phase(**unused)
+        self.assertEqual((local.status, local.detail), ("SKIPPED", reason))
+        self.assertEqual(required.status, "FAIL")
+        self.assertEqual([(c.name, c.passed) for c in required.checks], [("container_runtime_available", False)])
+
+        # A skip is its own result: never PASS, with its reason in the summary; a failure still wins.
+        passed = TrackReport(track_id="standalone", title="s", status="PASS", elapsed_ms=0)
+        skipped = TrackReport(track_id="kernel-integrated", title="k", status="SKIPPED", elapsed_ms=0, phases=(local,))
+        report = DualPlaneE2eReport.build(mode="dual", dry_run=False, namespace="e2e-x", elapsed_ms=0, tracks=[passed, skipped])
+        self.assertEqual(report.status, "SKIPPED")
+        self.assertIn(f"SKIPPED: {reason}", report.format_summary())
+        failed = TrackReport(track_id="standalone", title="s", status="FAIL", elapsed_ms=0)
+        self.assertEqual(
+            DualPlaneE2eReport.build(mode="dual", dry_run=False, namespace="e2e-x", elapsed_ms=0, tracks=[failed, skipped]).status,
+            "FAIL",
+        )
 
     def test_mock_forgejo_pages_lists_like_forgejo(self) -> None:
         # Reference: Forgejo 17.0.1 run with `MAX_RESPONSE_ITEMS=2`, so pages are cut below `limit`.

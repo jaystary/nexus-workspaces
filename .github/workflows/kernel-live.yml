@@ -185,6 +185,7 @@ jobs:
             command -v kubectl >/dev/null
             command -v vcluster >/dev/null
             command -v helm >/dev/null
+            docker info --format '{{.ServerVersion}}' >/dev/null
           fi
 
       - name: Run live SPIFFE mTLS kernel wire verification (all 5 controller calls)
@@ -195,6 +196,7 @@ jobs:
         env:
           E2E_NAMESPACE: ${{ inputs.sandbox_namespace }}
           E2E_REQUIRE_PREFIX: "1"
+          E2E_REQUIRE_CONTAINER_RUNTIME: "1"
         run: |
           set -eu
           make e2e-sandbox

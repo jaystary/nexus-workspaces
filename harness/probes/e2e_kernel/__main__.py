@@ -82,6 +82,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Require --namespace to match ^e2e-[a-z0-9]([-a-z0-9]{0,57}[a-z0-9])?$ (enforced in CI).",
     )
     parser.add_argument(
+        "--require-container-runtime",
+        action="store_true",
+        help="Fail Phase F (real Forgejo) instead of skipping it when no container runtime answers (make e2e-sandbox and CI).",
+    )
+    parser.add_argument(
         "--report-out",
         type=Path,
         default=None,
@@ -122,6 +127,7 @@ def main(argv: list[str] | None = None) -> int:
         report_out=args.report_out,
         dry_run=args.dry_run,
         require_e2e_namespace_prefix=args.require_e2e_namespace_prefix,
+        require_container_runtime=args.require_container_runtime,
         timeout_seconds=args.timeout_seconds,
     )
 
@@ -140,7 +146,8 @@ def main(argv: list[str] | None = None) -> int:
         print(report.to_json(), end="")
     else:
         print(report.format_summary())
-    return 0 if report.status in {"PASS", "DRY_RUN"} else 1
+    # A skip is not a pass: exit 3 tells it apart from a failure (1).
+    return {"PASS": 0, "DRY_RUN": 0, "SKIPPED": 3}.get(report.status, 1)
 
 
 if __name__ == "__main__":
