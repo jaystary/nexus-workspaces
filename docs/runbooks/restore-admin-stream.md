@@ -7,7 +7,7 @@
 > - Never scale `StatefulSet/vc-<stream>` by hand while delivery is reconciling it. Always transition the Stream's declaration (`streams/<stream>.yaml`) through Git to `lifecycle: sleeping` first so delivery sets `replicas: 0` cleanly and the controller removes synced workload pods and the delivery cluster registration.
 > - Host-cluster PVC replacement and one-shot `/vcluster restore` execution use break-glass host administrator access granted per incident (`D16`); record every manual command on the incident issue.
 > - Because `installation.storage.controlPlaneClass` uses `reclaimPolicy: Retain`, deleting the old PVC `data-vc-<stream>-0` preserves its underlying PersistentVolume (`PV`) and cloud disk until you explicitly clean it up after verification.
-> - Runtime behavior of `/vcluster snapshot`, `/vcluster restore`, `--new-vcluster`, and EBS CSI cross-AZ hydration below is derived from `loft-sh/vcluster` `v0.37.7` source and Kubernetes CSI documentation and remains *(unverified; U16)* until proven by `harness/probes/snapshots/snapshot_drill.py --live` on the dev host.
+> - Runtime behavior of `/vcluster snapshot`, `/vcluster restore`, `--new-vcluster`, and EBS CSI cross-AZ hydration below is derived from `loft-sh/vcluster` `v0.37.7` source and Kubernetes CSI documentation and remains *(unverified; U16)* until proven by `python3 harness/probes/snapshots/snapshot_drill.py --live-host` on the throwaway host; `--live-namespace <ns>` runs the same restore path in a namespace-scoped sandbox without the snapshot API (section 8).
 
 ## 0. Placeholders
 
@@ -268,7 +268,7 @@ kubectl -n "${NS}" delete job "${RELEASE}-post-restore-snap"
 
 ## 6. Cross-Zone Restore (Availability Zone Loss, `SPEC.md` §10.1, `U16`)
 
-EBS snapshots are stored regionally (independent of any single Availability Zone), while `storage.controlPlaneClass` uses `volumeBindingMode: WaitForFirstConsumer` *(cross-zone hydration unverified; U16)*.
+EBS snapshots are stored regionally (independent of any single Availability Zone), while `storage.controlPlaneClass` uses `volumeBindingMode: WaitForFirstConsumer` *(cross-zone hydration unverified; U16)*. A cross-zone restore needs a host with more than one zone: the throwaway host has one node and one zone, so neither drill mode shows it, and it stays an open `U16` item until it runs on such a host.
 
 1. Follow Steps 1–3 above while the failed AZ is cordoned/drained (or add `topology.kubernetes.io/zone: <healthy-zone>` to the Case A restore Pod's `nodeSelector` in Step 4 so the replacement PVC binds in the desired healthy zone).
 2. Confirm the newly hydrated PV bound in the healthy Availability Zone:
@@ -324,3 +324,19 @@ echo "Source cloud snapshot handle: ${CLOUD_SNAP_ID}"
 ### Source cleanup
 
 10. After verifying the target Stream is healthy, transition the source Stream to `lifecycle: detached`, wait for delivery and the controller to prune all cluster-scoped/cross-namespace objects and registrations, and execute the Class 3 deletion PR adding `${STREAM}` to the source installation's `tombstones.yaml` with the owner's go (`SPEC.md` §4.6). The name remains tombstoned in the source installation; old kernel journals remain read-only in the source kernel.
+
+---
+
+## 8. Throwaway Host and Drill (`WS9`)
+
+The throwaway host has only `local-path` storage. `make throwaway-snapshots-up` (after `make throwaway-base-up`) adds the upstream VolumeSnapshot CRDs, the snapshot controller and the `csi-driver-host-path` plugin (`deploy/throwaway-snapshots`), with the StorageClass `csi-hostpath-retain` (`Retain`) and the VolumeSnapshotClass `csi-hostpath-snapclass` (`Delete`) for `storage.controlPlaneClass` and `storage.volumeSnapshotClass`. `make throwaway-snapshots-down` refuses while a volume or snapshot of the driver still exists.
+
+- The hostpath driver takes a snapshot as a tar of the volume directory while the control plane keeps writing. For an `online-vcluster-kv` snapshot only the staged archive in it is consistent, so Case A (Step 4) is required; never wake from such a snapshot without the restore Pod.
+- The drill runs the steps of this runbook with one command and verifies the restored virtual API state (sentinel objects intact, the write sequence restored as a gap-free prefix that holds every write acknowledged before the backup started and none started after it ended):
+
+```bash
+# Namespace-scoped sandbox without the snapshot API (no CSI snapshot, no Argo CD hook):
+python3 harness/probes/snapshots/snapshot_drill.py --live-namespace <sandbox-namespace>
+# Throwaway host with the add-on and Argo CD (first sync, scheduled and PreSync snapshots, planted failing hook, restore):
+python3 harness/probes/snapshots/snapshot_drill.py --live-host
+```
