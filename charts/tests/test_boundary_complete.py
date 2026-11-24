@@ -1162,7 +1162,7 @@ class BoundaryCompleteTests(unittest.TestCase):
                     seen_root_app_states.add(any(d["kind"] == "Application" for d in b_docs))
 
         self.assertEqual(pair_count, 15)
-        self.assertEqual(seen_auth_api_versions, {"apiserver.config.k8s.io/v1", "apiserver.config.k8s.io/v1beta1"})
+        self.assertEqual(seen_auth_api_versions, {"apiserver.config.k8s.io/v1"})
         self.assertEqual(seen_hosted_allowed, {True, False})
         self.assertEqual(seen_root_app_states, {True, False})
         self.assertEqual(
@@ -1329,14 +1329,14 @@ class BoundaryCompleteTests(unittest.TestCase):
     def test_w40_ring_pin_switch_updates_control_plane_and_oidc_api_version_deterministically(self) -> None:
         inst_doc = yaml.safe_load((FIXTURES_DIR / "suedlicht" / "installation.yaml").read_text(encoding="utf-8"))
         stream_r0 = yaml.safe_load((FIXTURES_DIR / "suedlicht" / "streams" / "harbor-ops.yaml").read_text(encoding="utf-8"))
-        stream_r0["stream"]["ring"] = 0  # k8s 1.34.1 -> apiserver.config.k8s.io/v1
+        stream_r0["stream"]["ring"] = 0  # k8s 1.36.6 -> apiserver.config.k8s.io/v1
         stream_r1 = copy.deepcopy(stream_r0)
-        stream_r1["stream"]["ring"] = 1  # k8s 1.33.5 -> apiserver.config.k8s.io/v1beta1
+        stream_r1["stream"]["ring"] = 1  # k8s 1.34.13 -> apiserver.config.k8s.io/v1
 
         _, b0, _, v0 = self._render_from_dicts(inst_doc, stream_r0)
         _, b1, _, v1 = self._render_from_dicts(inst_doc, stream_r1)
-        self.assertIn("1.34.1@", v0["controlPlane"]["distro"]["k8s"]["image"]["tag"])
-        self.assertIn("1.33.5@", v1["controlPlane"]["distro"]["k8s"]["image"]["tag"])
+        self.assertIn("1.36.6@", v0["controlPlane"]["distro"]["k8s"]["image"]["tag"])
+        self.assertIn("1.34.13@", v1["controlPlane"]["distro"]["k8s"]["image"]["tag"])
         self.assertNotEqual(v0["controlPlane"]["distro"]["k8s"]["image"], v1["controlPlane"]["distro"]["k8s"]["image"])
 
         auth0 = yaml.safe_load(
@@ -1346,7 +1346,20 @@ class BoundaryCompleteTests(unittest.TestCase):
             next(d for d in b1 if d["metadata"]["name"] == "vc-harbor-ops-oidc-auth")["data"][OIDC_CONFIG_FILE]
         )
         self.assertEqual(auth0["apiVersion"], "apiserver.config.k8s.io/v1")
-        self.assertEqual(auth1["apiVersion"], "apiserver.config.k8s.io/v1beta1")
+        self.assertEqual(auth1["apiVersion"], "apiserver.config.k8s.io/v1")
+
+        # Also prove the k8s < 1.34 -> apiserver.config.k8s.io/v1beta1 branch on a synthetic legacy ring.
+        legacy_inst = copy.deepcopy(inst_doc)
+        legacy_inst["installation"]["rings"]["1"]["kubernetesVersion"] = "1.33.5"
+        legacy_inst["installation"]["rings"]["1"]["images"]["kubernetes"] = (
+            "mirror.suedlicht.example.net/library/kubernetes:1.33.5@sha256:" + "f" * 64
+        )
+        _, b_legacy, _, v_legacy = self._render_from_dicts(legacy_inst, stream_r1)
+        self.assertIn("1.33.5@", v_legacy["controlPlane"]["distro"]["k8s"]["image"]["tag"])
+        auth_legacy = yaml.safe_load(
+            next(d for d in b_legacy if d["metadata"]["name"] == "vc-harbor-ops-oidc-auth")["data"][OIDC_CONFIG_FILE]
+        )
+        self.assertEqual(auth_legacy["apiVersion"], "apiserver.config.k8s.io/v1beta1")
 
     def test_detached_own_pool_stream_with_delivery_omits_every_cluster_and_cross_ns_object(self) -> None:
         """Proves A-09 on a worst-case Stream (pool: own, runtime: sandboxed, delivery set, lifecycle: detached)."""
@@ -1762,13 +1775,34 @@ class BoundaryCompleteTests(unittest.TestCase):
             self.assertTrue(any("W19_APPPROJECT_HOST_DEST_FORBIDDEN" in m for m in v), v)
 
         # 7. OIDC apiVersion skew (B1), kernel audience reuse (D19), weakened CEL lifetime/iat/human rules (M1/M6).
-        with self.subTest(fault="wrong OIDC apiVersion v1 on k8s 1.33 ring"):
+        with self.subTest(fault="wrong OIDC apiVersion v1beta1 on k8s 1.35 ring"):
+            mutated = copy.deepcopy(lp_b)
+            cm = next(d for d in mutated if d["metadata"]["name"] == "vc-lagerplanung-oidc-auth")
+            cfg = yaml.safe_load(cm["data"][OIDC_CONFIG_FILE])
+            cfg["apiVersion"] = "apiserver.config.k8s.io/v1beta1"
+            cm["data"][OIDC_CONFIG_FILE] = yaml.safe_dump(cfg, sort_keys=False)
+            self.assertTrue(any("OIDC_API_VERSION_SKEW" in m for m in _audit_b(mutated, lp_stream)))
+
+        with self.subTest(fault="wrong OIDC apiVersion v1 on synthetic k8s 1.33 ring"):
+            legacy_nw = copy.deepcopy(nw_inst)
+            legacy_nw["rings"][str(lp_stream["ring"])]["kubernetesVersion"] = "1.33.4"
             mutated = copy.deepcopy(lp_b)
             cm = next(d for d in mutated if d["metadata"]["name"] == "vc-lagerplanung-oidc-auth")
             cfg = yaml.safe_load(cm["data"][OIDC_CONFIG_FILE])
             cfg["apiVersion"] = "apiserver.config.k8s.io/v1"
             cm["data"][OIDC_CONFIG_FILE] = yaml.safe_dump(cfg, sort_keys=False)
-            self.assertTrue(any("OIDC_API_VERSION_SKEW" in m for m in _audit_b(mutated, lp_stream)))
+            self.assertTrue(
+                any(
+                    "OIDC_API_VERSION_SKEW" in m
+                    for m in audit_complete_boundary_objects(
+                        mutated,
+                        legacy_nw,
+                        lp_stream,
+                        appproject_validator=self.appproject_validator,
+                        app_validator=self.app_validator,
+                    )
+                )
+            )
 
         with self.subTest(fault="reuse kernel audience in OIDC config"):
             mutated = copy.deepcopy(lp_b)
