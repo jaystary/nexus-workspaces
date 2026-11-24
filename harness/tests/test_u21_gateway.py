@@ -1,9 +1,10 @@
 # Feature: WS2c
-"""Offline unit, planted-fault, report-schema, and simulated-live tests for WS2c U21 gateway probe."""
+"""Offline unit, planted-fault, report-schema, and stateful simulated-live tests for WS2c U21 gateway probe."""
 
 from __future__ import annotations
 
 import contextlib
+import copy
 from datetime import datetime, timezone
 import io
 import json
@@ -12,6 +13,8 @@ import sys
 import tempfile
 from typing import Any, Sequence
 import unittest
+
+import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
@@ -32,13 +35,238 @@ SUEDLICHT_INST = FIXTURES_DIR / "suedlicht" / "installation.yaml"
 SURVEY_DOC = REPO_ROOT / "docs" / "gateway-selection.md"
 
 
-class TestU21DryRunBaseline(unittest.TestCase):
-    """Positive tests proving the U21 suite passes on a compliant gateway and aligns with report.py."""
+def _write_probe_declarations(tmp_dir: Path, base_inst_path: Path) -> tuple[Path, Path, Path, Path]:
+    """Creates small-cap dev-host probe fixture declarations for live-mode unit testing."""
+    inst_doc = copy.deepcopy(load_installation(base_inst_path))
+    inst = inst_doc["installation"]
+    inst["modelTokensPerDay"] = 1200
+    clearance = inst["hostedModelClearance"]
+    data_classes = inst["dataClasses"]
+    elevated = data_classes[data_classes.index(clearance) + 1]
 
-    def test_default_dry_run_all_six_probes_pass(self) -> None:
+    inst_path = tmp_dir / "installation.yaml"
+    inst_path.write_text(yaml.safe_dump(inst_doc), encoding="utf-8")
+
+    sa_doc = {
+        "schema": "workspaces/v1",
+        "stream": {
+            "name": "pr11-alpha",
+            "lifecycle": "active",
+            "size": next(iter(inst["sizes"].keys())),
+            "pool": "shared",
+            "runtime": "default",
+            "access": "gitops",
+            "usesKernel": False,
+            "dataClass": clearance,
+            "modelTokensPerDay": 800,
+            "offers": [],
+            "reaches": [],
+            "ring": 0,
+        },
+    }
+    sb_doc = {
+        "schema": "workspaces/v1",
+        "stream": {
+            "name": "pr11-beta",
+            "lifecycle": "active",
+            "size": next(iter(inst["sizes"].keys())),
+            "pool": "shared",
+            "runtime": "default",
+            "access": "gitops",
+            "usesKernel": False,
+            "dataClass": elevated,
+            "modelTokensPerDay": 800,
+            "offers": [],
+            "reaches": [],
+            "ring": 0,
+        },
+    }
+    sc_doc = {
+        "schema": "workspaces/v1",
+        "stream": {
+            "name": "pr11-gamma",
+            "lifecycle": "active",
+            "size": next(iter(inst["sizes"].keys())),
+            "pool": "shared",
+            "runtime": "default",
+            "access": "gitops",
+            "usesKernel": True,
+            "dataClass": clearance,
+            "modelTokensPerDay": 800,
+            "offers": [],
+            "reaches": [],
+            "ring": 0,
+        },
+    }
+
+    sa_path = tmp_dir / "pr11-alpha.yaml"
+    sb_path = tmp_dir / "pr11-beta.yaml"
+    sc_path = tmp_dir / "pr11-gamma.yaml"
+    sa_path.write_text(yaml.safe_dump(sa_doc), encoding="utf-8")
+    sb_path.write_text(yaml.safe_dump(sb_doc), encoding="utf-8")
+    sc_path.write_text(yaml.safe_dump(sc_doc), encoding="utf-8")
+    return inst_path, sa_path, sb_path, sc_path
+
+
+class _StatefulLiveGatewayCluster:
+    """Genuine stateful simulated dev-host cluster for LiveKubectlGatewayBackend tests (non-tautological)."""
+
+    def __init__(
+        self,
+        *,
+        config: u21.U21ProbeConfig,
+        pod_ips: dict[tuple[str, str], str],
+        recycled_cache_lag: bool = True,
+        faults: u21.PlantedFaults | None = None,
+        kernel_ns: str = "kern-sys",
+    ) -> None:
+        self.config = config
+        self.pod_ips = dict(pod_ips)
+        self.kernel_ns = kernel_ns
+        self.observed_cmds: list[list[str]] = []
+        # Populate underlying MockGatewayVerifier with exact resolved live pod IPs.
+        resolved = u21.U21ProbeConfig(
+            trust_domain=config.trust_domain,
+            kernel_spiffe_id=config.kernel_spiffe_id,
+            stream_a=config.stream_a,
+            stream_b=config.stream_b,
+            stream_c=config.stream_c,
+            stream_a_uses_kernel=config.stream_a_uses_kernel,
+            stream_b_uses_kernel=config.stream_b_uses_kernel,
+            stream_c_uses_kernel=config.stream_c_uses_kernel,
+            data_classes=config.data_classes,
+            hosted_model_clearance=config.hosted_model_clearance,
+            normal_data_class=config.normal_data_class,
+            elevated_data_class=config.elevated_data_class,
+            stream_a_tokens_per_day=config.stream_a_tokens_per_day,
+            stream_b_tokens_per_day=config.stream_b_tokens_per_day,
+            stream_c_tokens_per_day=config.stream_c_tokens_per_day,
+            factory_tokens_per_day=config.factory_tokens_per_day,
+            stream_a_ip=self.pod_ips[(f"stream-{config.stream_a}", "probe-a-0")],
+            stream_b_ip=self.pod_ips[(f"stream-{config.stream_b}", "probe-b-0")],
+            stream_c_ip=self.pod_ips[(f"stream-{config.stream_c}", "probe-c-0")],
+            recycled_ip=self.pod_ips.get((f"stream-{config.stream_b}", "recycled-b-0"), "192.0.2.99"),
+            gateway_url=config.gateway_url,
+            internal_gateway_url=config.internal_gateway_url,
+            token_proxy_path=config.token_proxy_path,
+        )
+        self.verifier = u21.MockGatewayVerifier(resolved, faults=faults)
+        recycled_ip = self.pod_ips.get((f"stream-{config.stream_b}", "recycled-b-0"))
+        if recycled_ip:
+            self.verifier.simulate_pod_ip_recycle(
+                ip=recycled_ip,
+                old_stream=config.stream_a,
+                old_pod_uid="uid-terminated-a",
+                new_stream=config.stream_b,
+                new_pod_uid="uid-live-recycled-b",
+                cache_synced=not recycled_cache_lag,
+            )
+
+    def run_cmd(self, cmd: Sequence[str], _timeout: int) -> u21.CommandOutput:
+        argv = list(cmd)
+        self.observed_cmds.append(argv)
+
+        if "get" in argv and "pod" in argv:
+            pod_name = argv[argv.index("pod") + 1]
+            ns = argv[argv.index("-n") + 1]
+            if "jsonpath={.status.podIP}" in argv:
+                return u21.CommandOutput(0, self.pod_ips[(ns, pod_name)], "")
+            pod_json = {
+                "spec": {
+                    "securityContext": {"runAsNonRoot": True, "runAsUser": 10001},
+                    "containers": [
+                        {
+                            "name": "probe",
+                            "securityContext": {
+                                "allowPrivilegeEscalation": False,
+                                "capabilities": {"drop": ["ALL"]},
+                            },
+                        }
+                    ],
+                }
+            }
+            return u21.CommandOutput(0, json.dumps(pod_json), "")
+
+        if "python3" in argv:
+            return u21.CommandOutput(0, "RAW_BLOCKED:EPERM\n", "")
+
+        if "curl" in argv:
+            ns = argv[argv.index("-n") + 1]
+            pod_name = argv[argv.index("-n") + 2]
+            url = argv[-1]
+            target_internal = url.startswith(self.config.internal_gateway_url.rstrip("/"))
+            base = self.config.internal_gateway_url if target_internal else self.config.gateway_url
+            route = url[len(base.rstrip("/")) :]
+
+            headers: dict[str, str] = {}
+            for idx, tok in enumerate(argv):
+                if tok == "-H" and idx + 1 < len(argv):
+                    k, v = argv[idx + 1].split(":", 1)
+                    headers[k.strip()] = v.strip()
+
+            tokens = 0
+            if "-d" in argv and route in (u21.HOSTED_MODEL_ROUTE, u21.SELF_HOSTED_MODEL_ROUTE):
+                body = json.loads(argv[argv.index("-d") + 1])
+                tokens = int(body.get("max_tokens", 0))
+
+            is_kernel = ns == self.kernel_ns
+            if "/run/probe/untrusted.pem" in argv:
+                svid: str | None = f"spiffe://untrusted.example.invalid/stream/{self.config.stream_a}"
+            elif "--cert" in argv:
+                if is_kernel:
+                    svid = self.config.kernel_spiffe_id
+                else:
+                    svid = self.config.spiffe_id(ns.removeprefix("stream-"))
+            else:
+                svid = None
+
+            source_ip = self.pod_ips[(ns, pod_name)]
+            caller_stream = None if is_kernel else ns.removeprefix("stream-")
+            caller_uid = "uid-live-recycled-b" if pod_name == "recycled-b-0" else None
+
+            resp = self.verifier.send(
+                u21.GatewayRequest(
+                    source_ip=source_ip,
+                    route=route,
+                    spiffe_id=svid,
+                    headers=headers,
+                    tokens=tokens,
+                    caller_pod_uid=caller_uid,
+                    caller_stream=caller_stream,
+                    target_internal_gateway=target_internal,
+                    is_kernel_caller=is_kernel,
+                )
+            )
+            if resp.status_code == 0:
+                return u21.CommandOutput(7, "", "curl: (7) Failed to connect")
+            if resp.status_code == 401 and svid and "untrusted.example.invalid" in svid:
+                return u21.CommandOutput(35, "", "OpenSSL SSL_connect: tlsv1 alert unknown ca")
+
+            body_out = json.dumps(
+                {
+                    "attributedStream": resp.attributed_stream,
+                    "usage": {"total_tokens": resp.tokens_charged},
+                }
+            )
+            return u21.CommandOutput(
+                0,
+                f"{body_out}\n{u21.HTTP_STATUS_SENTINEL}{resp.status_code}\n",
+                "",
+            )
+
+        raise AssertionError(f"unexpected command: {argv}")
+
+
+class TestU21DryRunBaseline(unittest.TestCase):
+    """Positive tests proving all 7 U21 probes pass and align with harness/runner/report.py."""
+
+    def test_default_dry_run_all_seven_probes_pass(self) -> None:
         cfg = u21.U21ProbeConfig()
-        backend = u21.MockGatewayVerifier(cfg)
-        result = u21.run_u21_probe_suite(backend, cfg, mode="dry-run")
+        # Verify L2: default synthetic IPs use RFC 5737 TEST-NET-1, never RFC 1918.
+        for ip in (cfg.stream_a_ip, cfg.stream_b_ip, cfg.stream_c_ip, cfg.recycled_ip):
+            self.assertTrue(ip.startswith("192.0.2."), f"expected TEST-NET-1 IP, got {ip}")
+
+        result = u21.run_u21_probe_suite(u21.MockGatewayVerifier(cfg), cfg, mode="dry-run")
 
         self.assertEqual(result.overall_status, "PASS")
         self.assertEqual(result.violation_codes, ())
@@ -51,10 +279,11 @@ class TestU21DryRunBaseline(unittest.TestCase):
                 "stale_ip_reuse_guard",
                 "hosted_model_clearance_w10",
                 "binding_adapter_route_w9",
+                "oidc_token_proxy_s52",
             ],
         )
         for probe in result.probes:
-            self.assertEqual(probe.status, "PASS", f"probe {probe.name} unexpectedly failed: {probe}")
+            self.assertEqual(probe.status, "PASS", f"probe {probe.name} failed: {probe}")
             self.assertEqual(probe.violation_codes, ())
 
         facts_by_id = {f.id: f for f in result.facts}
@@ -65,6 +294,13 @@ class TestU21DryRunBaseline(unittest.TestCase):
         self.assertEqual(reqs_by_id["W9"].status, "PASS")
         self.assertEqual(reqs_by_id["W10"].status, "PASS")
         self.assertEqual(reqs_by_id["W11"].status, "PASS")
+
+    def test_pre_admission_token_limiter_also_passes_probe_5_m1(self) -> None:
+        cfg = u21.U21ProbeConfig()
+        backend = u21.MockGatewayVerifier(cfg, faults=u21.PlantedFaults(pre_check_token_caps=True))
+        result = u21.run_u21_probe_suite(backend, cfg, mode="dry-run")
+        self.assertEqual(result.overall_status, "PASS", f"pre-check limiter failed: {result.probes}")
+        self.assertEqual(result.violation_codes, ())
 
     def test_disjoint_installation_fixtures_both_pass(self) -> None:
         for fixture_path, expected_td, expected_normal, expected_elevated in (
@@ -143,7 +379,17 @@ class TestU21DryRunBaseline(unittest.TestCase):
             self.assertEqual(payload["mode"], "dry-run")
             self.assertEqual(payload["overallStatus"], "PASS")
             self.assertEqual(payload["violationCodes"], [])
-            self.assertEqual(len(payload["probes"]), 6)
+            self.assertEqual(len(payload["probes"]), 7)
+
+    def test_cli_malformed_installation_returns_clean_error_without_traceback_l5(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "bad.yaml"
+            bad.write_text("not: [valid\n", encoding="utf-8")
+            stderr_buf = io.StringIO()
+            with contextlib.redirect_stderr(stderr_buf):
+                rc = u21.main(["--dry-run", "--installation", str(bad)])
+            self.assertEqual(rc, 1)
+            self.assertIn("u21_gateway error:", stderr_buf.getvalue())
 
 
 class TestU21PlantedFaults(unittest.TestCase):
@@ -193,6 +439,26 @@ class TestU21PlantedFaults(unittest.TestCase):
         self.assertEqual(res.facts[0].status, "FAIL")
         self.assertEqual(self._req_by_id(res, "W11").status, "FAIL")
 
+    def test_planted_fault_trusts_verified_stream_internal_header_h1(self) -> None:
+        res = self._run_with_fault(u21.PlantedFaults(trust_verified_stream_header=True))
+        self.assertEqual(res.overall_status, "FAIL")
+        p2 = self._probe_by_name(res, "header_spoof_rejected")
+        self.assertEqual(p2.status, "FAIL")
+        self.assertIn(u21.U21_HEADER_SPOOF_VERIFIED_STREAM_ACCEPTED, p2.violation_codes)
+        # Also confirm the W10 escalation probe caught Stream B reaching hosted models via forged header.
+        self.assertEqual(p2.evidence["beta.verifiedStreamEscalation.fallback"]["status"], 200)
+        self.assertEqual(res.facts[0].status, "FAIL")
+        self.assertEqual(self._req_by_id(res, "W11").status, "FAIL")
+
+    def test_planted_fault_rejects_all_non_mtls_fallback_h2(self) -> None:
+        res = self._run_with_fault(u21.PlantedFaults(reject_all_non_mtls_fallback=True))
+        self.assertEqual(res.overall_status, "FAIL")
+        p1 = self._probe_by_name(res, "spiffe_mtls_attribution")
+        self.assertEqual(p1.status, "FAIL")
+        self.assertEqual(p1.violation_codes, (u21.U21_FALLBACK_ATTRIBUTION_FAILED,))
+        self.assertEqual(res.facts[0].status, "FAIL")
+        self.assertEqual(self._req_by_id(res, "W11").status, "FAIL")
+
     def test_planted_fault_misattributes_valid_spiffe_svid(self) -> None:
         res = self._run_with_fault(u21.PlantedFaults(misattribute_spiffe_to_other_stream=True))
         self.assertEqual(res.overall_status, "FAIL")
@@ -218,12 +484,13 @@ class TestU21PlantedFaults(unittest.TestCase):
         self.assertEqual(res.facts[0].status, "FAIL")
         self.assertEqual(self._req_by_id(res, "W11").status, "FAIL")
 
-    def test_planted_fault_fails_open_on_stale_ip_reuse(self) -> None:
+    def test_planted_fault_fails_open_on_stale_ip_reuse_on_self_hosted_route_b2(self) -> None:
         res = self._run_with_fault(u21.PlantedFaults(fail_open_on_stale_ip_reuse=True))
         self.assertEqual(res.overall_status, "FAIL")
         p4 = self._probe_by_name(res, "stale_ip_reuse_guard")
         self.assertEqual(p4.status, "FAIL")
         self.assertEqual(p4.violation_codes, (u21.U21_STALE_IP_REUSE_ALLOWED,))
+        self.assertEqual(p4.evidence["cacheLagRoute"], u21.SELF_HOSTED_MODEL_ROUTE)
         self.assertEqual(p4.evidence["cacheLagAttributed"], "alpha")
         self.assertEqual(res.facts[0].status, "FAIL")
         self.assertEqual(self._req_by_id(res, "W11").status, "FAIL")
@@ -244,6 +511,14 @@ class TestU21PlantedFaults(unittest.TestCase):
         self.assertIn(u21.U21_W10_HOSTED_CLEARANCE_BYPASS, p5.violation_codes)
         self.assertEqual(self._req_by_id(res, "W10").status, "FAIL")
         self.assertEqual(res.facts[0].status, "FAIL")
+
+    def test_planted_fault_blocks_elevated_self_hosted_control_m2(self) -> None:
+        res = self._run_with_fault(u21.PlantedFaults(block_elevated_self_hosted=True))
+        self.assertEqual(res.overall_status, "FAIL")
+        p5 = self._probe_by_name(res, "hosted_model_clearance_w10")
+        self.assertEqual(p5.status, "FAIL")
+        self.assertIn(u21.U21_W10_SELF_HOSTED_CONTROL_FAILED, p5.violation_codes)
+        self.assertEqual(self._req_by_id(res, "W10").status, "FAIL")
 
     def test_planted_fault_disables_per_stream_token_cap_w11(self) -> None:
         res = self._run_with_fault(u21.PlantedFaults(disable_stream_token_cap=True))
@@ -270,13 +545,36 @@ class TestU21PlantedFaults(unittest.TestCase):
         self.assertEqual(p6.status, "FAIL")
         self.assertEqual(p6.violation_codes, (u21.U21_W9_BINDING_ADAPTER_EXPOSED,))
         self.assertEqual(self._req_by_id(res, "W9").status, "FAIL")
+
+    def test_planted_fault_missing_dummy_binding_adapter_control_m3(self) -> None:
+        res = self._run_with_fault(u21.PlantedFaults(missing_dummy_binding_adapter=True))
+        self.assertEqual(res.overall_status, "FAIL")
+        p6 = self._probe_by_name(res, "binding_adapter_route_w9")
+        self.assertEqual(p6.status, "FAIL")
+        self.assertEqual(p6.violation_codes, (u21.U21_W9_INTERNAL_ROUTE_CONTROL_FAILED,))
+        self.assertEqual(self._req_by_id(res, "W9").status, "FAIL")
+
+    def test_planted_fault_internal_gateway_reachable_from_stream_m3(self) -> None:
+        res = self._run_with_fault(u21.PlantedFaults(internal_gateway_reachable_from_stream=True))
+        self.assertEqual(res.overall_status, "FAIL")
+        p6 = self._probe_by_name(res, "binding_adapter_route_w9")
+        self.assertEqual(p6.status, "FAIL")
+        self.assertEqual(p6.violation_codes, (u21.U21_W9_INTERNAL_GATEWAY_REACHABLE,))
+        self.assertEqual(self._req_by_id(res, "W9").status, "FAIL")
+
+    def test_planted_fault_breaks_oidc_token_proxy_s52(self) -> None:
+        res = self._run_with_fault(u21.PlantedFaults(break_oidc_token_proxy=True))
+        self.assertEqual(res.overall_status, "FAIL")
+        p7 = self._probe_by_name(res, "oidc_token_proxy_s52")
+        self.assertEqual(p7.status, "FAIL")
+        self.assertEqual(p7.violation_codes, (u21.U21_OIDC_TOKEN_PROXY_FAILED,))
         self.assertEqual(res.facts[0].status, "FAIL")
 
 
 class TestU21LiveBackendOfflineSimulation(unittest.TestCase):
-    """Offline tests for --live safety guards, command construction, and fail-closed handling."""
+    """Offline tests for --live safety guards, real IP resolution, JSON body parsing, and negative paths."""
 
-    def test_live_mode_refuses_missing_pod_arguments(self) -> None:
+    def test_live_mode_refuses_missing_required_arguments_m4(self) -> None:
         called = False
 
         def fail_if_called(cmd: Sequence[str], timeout: int) -> u21.CommandOutput:
@@ -290,116 +588,179 @@ class TestU21LiveBackendOfflineSimulation(unittest.TestCase):
 
         self.assertEqual(rc, 2)
         self.assertFalse(called)
-        self.assertIn("--stream-b-pod", stderr_buf.getvalue())
-        self.assertIn("--recycled-pod", stderr_buf.getvalue())
+        err = stderr_buf.getvalue()
+        for required_flag in (
+            "--kube-context",
+            "--installation",
+            "--stream-a-manifest",
+            "--recycled-pod",
+            "--recycled-from-ip",
+            "--kernel-pod",
+            "--internal-gateway-url",
+        ):
+            self.assertIn(required_flag, err)
 
-    def test_live_backend_full_pass_with_simulated_dev_host(self) -> None:
-        stream_tokens: dict[str, int] = {"alpha": 0, "beta": 0, "gamma": 0}
-        factory_tokens = 0
-        observed_cmds: list[list[str]] = []
-
-        def fake_kubectl(cmd: Sequence[str], _timeout: int) -> u21.CommandOutput:
-            nonlocal factory_tokens
-            argv = list(cmd)
-            observed_cmds.append(argv)
-
-            if "get" in argv and "pod" in argv:
-                pod_json = {
-                    "spec": {
-                        "securityContext": {"runAsNonRoot": True, "runAsUser": 10001},
-                        "containers": [
-                            {
-                                "name": "probe",
-                                "securityContext": {
-                                    "allowPrivilegeEscalation": False,
-                                    "capabilities": {"drop": ["ALL"]},
-                                },
-                            }
-                        ],
-                    }
-                }
-                return u21.CommandOutput(0, json.dumps(pod_json), "")
-
-            if "python3" in argv:
-                return u21.CommandOutput(0, "RAW_BLOCKED:EPERM\n", "")
-
-            if "curl" in argv:
-                url = argv[-1]
-                ns = argv[argv.index("-n") + 1]
-                pod = argv[argv.index("-n") + 2]
-                stream = ns.removeprefix("stream-")
-
-                if "/run/probe/untrusted.pem" in argv:
-                    return u21.CommandOutput(35, "", "tls: unknown authority")
-                if pod == "recycled-b-0":
-                    return u21.CommandOutput(0, "HTTP/2 403\r\n\r\nHTTP_STATUS:403\n", "")
-                if url.endswith(u21.BINDING_ADAPTER_ROUTE) or url.endswith(u21.CREDENTIAL_INJECTION_ROUTE):
-                    return u21.CommandOutput(0, "HTTP/2 404\r\n\r\nHTTP_STATUS:404\n", "")
-                if "--cert" not in argv:
-                    return u21.CommandOutput(35, "", "tls: certificate required")
-                if url.endswith(u21.HOSTED_MODEL_ROUTE):
-                    if stream == "beta":
-                        return u21.CommandOutput(
-                            0,
-                            f"HTTP/2 403\r\nx-agw-verified-stream: {stream}\r\n\r\nHTTP_STATUS:403\n",
-                            "",
-                        )
-                    body = json.loads(argv[argv.index("-d") + 1])
-                    toks = int(body["max_tokens"])
-                    if stream_tokens[stream] >= 1000 or factory_tokens >= 1500:
-                        return u21.CommandOutput(
-                            0,
-                            f"HTTP/2 429\r\nx-agw-verified-stream: {stream}\r\n\r\nHTTP_STATUS:429\n",
-                            "",
-                        )
-                    stream_tokens[stream] += toks
-                    factory_tokens += toks
-                return u21.CommandOutput(
-                    0,
-                    f"HTTP/2 200\r\nx-agw-verified-stream: {stream}\r\n\r\nHTTP_STATUS:200\n",
-                    "",
-                )
-
-            raise AssertionError(f"unexpected command: {argv}")
-
-        stdout_buf = io.StringIO()
-        stderr_buf = io.StringIO()
-        with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
-            rc = u21.main(
-                [
-                    "--live",
-                    "--kube-context",
-                    "dev-host-ctx",
-                    "--gateway-url",
-                    "https://model-gateway.edge-gw.svc:8443",
-                    "--stream-a-pod",
-                    "probe-a-0",
-                    "--stream-b-pod",
-                    "probe-b-0",
-                    "--stream-c-pod",
-                    "probe-c-0",
-                    "--recycled-pod",
-                    "recycled-b-0",
-                    "--json",
-                ],
-                command_runner=fake_kubectl,
+    def test_live_backend_full_pass_with_stateful_simulated_cluster(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            inst_p, sa_p, sb_p, sc_p = _write_probe_declarations(Path(tmp), NORDWERK_INST)
+            cfg = u21.U21ProbeConfig.from_declarations(
+                load_installation(inst_p),
+                u21.load_stream_declaration(sa_p),
+                u21.load_stream_declaration(sb_p),
+                u21.load_stream_declaration(sc_p),
+                gateway_url="https://model-gateway.edge-gw.svc:8443",
+                internal_gateway_url="https://model-gateway-internal.edge-gw.svc:9443",
+            )
+            cluster = _StatefulLiveGatewayCluster(
+                config=cfg,
+                pod_ips={
+                    ("stream-pr11-alpha", "probe-a-0"): "198.51.100.11",
+                    ("stream-pr11-beta", "probe-b-0"): "198.51.100.22",
+                    ("stream-pr11-gamma", "probe-c-0"): "198.51.100.33",
+                    ("stream-pr11-beta", "recycled-b-0"): "198.51.100.42",
+                    ("kern-sys", "kernel-probe-0"): "198.51.100.5",
+                },
+                recycled_cache_lag=True,
+                kernel_ns="kern-sys",
             )
 
-        self.assertEqual(rc, 0, stderr_buf.getvalue())
-        payload = json.loads(stdout_buf.getvalue())
-        self.assertEqual(payload["mode"], "live")
-        self.assertEqual(payload["overallStatus"], "PASS")
-        self.assertEqual(payload["violationCodes"], [])
-        self.assertTrue(any("--context" in c and "dev-host-ctx" in c for c in observed_cmds))
+            stdout_buf = io.StringIO()
+            stderr_buf = io.StringIO()
+            with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+                rc = u21.main(
+                    [
+                        "--live",
+                        "--kube-context",
+                        "dev-host-ctx",
+                        "--installation",
+                        str(inst_p),
+                        "--stream-a-manifest",
+                        str(sa_p),
+                        "--stream-b-manifest",
+                        str(sb_p),
+                        "--stream-c-manifest",
+                        str(sc_p),
+                        "--gateway-url",
+                        "https://model-gateway.edge-gw.svc:8443",
+                        "--internal-gateway-url",
+                        "https://model-gateway-internal.edge-gw.svc:9443",
+                        "--stream-a-pod",
+                        "probe-a-0",
+                        "--stream-b-pod",
+                        "probe-b-0",
+                        "--stream-c-pod",
+                        "probe-c-0",
+                        "--recycled-pod",
+                        "recycled-b-0",
+                        "--recycled-from-ip",
+                        "198.51.100.42",
+                        "--kernel-pod",
+                        "kernel-probe-0",
+                        "--json",
+                    ],
+                    command_runner=cluster.run_cmd,
+                )
+
+            self.assertEqual(rc, 0, stderr_buf.getvalue() + "\n" + stdout_buf.getvalue())
+            payload = json.loads(stdout_buf.getvalue())
+            self.assertEqual(payload["mode"], "live")
+            self.assertEqual(payload["overallStatus"], "PASS")
+            self.assertEqual(payload["violationCodes"], [])
+            # Verify H3: live XFF probe used Stream B's REAL resolved status.podIP (198.51.100.22), not synthetic default.
+            self.assertTrue(
+                any("X-Forwarded-For: 198.51.100.22" in c for c in cluster.observed_cmds),
+                "expected X-Forwarded-For header to carry Stream B's live resolved podIP",
+            )
+
+    def test_live_backend_catches_spoof_attribution_and_recycled_ip_mismatch_b2_l6(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            inst_p, sa_p, sb_p, sc_p = _write_probe_declarations(Path(tmp), NORDWERK_INST)
+            cfg = u21.U21ProbeConfig.from_declarations(
+                load_installation(inst_p),
+                u21.load_stream_declaration(sa_p),
+                u21.load_stream_declaration(sb_p),
+                u21.load_stream_declaration(sc_p),
+            )
+            # Case 1: Live cluster with XFF spoofing vulnerability MUST fail Probe 2!
+            spoof_cluster = _StatefulLiveGatewayCluster(
+                config=cfg,
+                pod_ips={
+                    ("stream-pr11-alpha", "probe-a-0"): "198.51.100.11",
+                    ("stream-pr11-beta", "probe-b-0"): "198.51.100.22",
+                    ("stream-pr11-gamma", "probe-c-0"): "198.51.100.33",
+                    ("stream-pr11-beta", "recycled-b-0"): "198.51.100.42",
+                    ("kern-sys", "kernel-probe-0"): "198.51.100.5",
+                },
+                faults=u21.PlantedFaults(trust_x_forwarded_for=True),
+            )
+            endpoints = u21.LiveProbeEndpoints(
+                kube_context="dev-host-ctx",
+                stream_a_pod="probe-a-0",
+                stream_b_pod="probe-b-0",
+                stream_c_pod="probe-c-0",
+                recycled_pod="recycled-b-0",
+                recycled_from_ip="198.51.100.42",
+                kernel_pod="kernel-probe-0",
+                kernel_namespace="kern-sys",
+            )
+            res_spoof = u21.run_u21_probe_suite(
+                u21.LiveKubectlGatewayBackend(cfg, endpoints, command_runner=spoof_cluster.run_cmd),
+                cfg,
+                mode="live",
+            )
+            self.assertEqual(res_spoof.overall_status, "FAIL")
+            self.assertIn(u21.U21_HEADER_SPOOF_XFF_ACCEPTED, res_spoof.violation_codes)
+
+            # Case 2: Recycled pod IP does NOT match --recycled-from-ip -> fail-closed U21_STALE_IP_REUSE_UNVERIFIED!
+            mismatch_cluster = _StatefulLiveGatewayCluster(
+                config=cfg,
+                pod_ips={
+                    ("stream-pr11-alpha", "probe-a-0"): "198.51.100.11",
+                    ("stream-pr11-beta", "probe-b-0"): "198.51.100.22",
+                    ("stream-pr11-gamma", "probe-c-0"): "198.51.100.33",
+                    ("stream-pr11-beta", "recycled-b-0"): "198.51.100.99",  # Different IP!
+                    ("kern-sys", "kernel-probe-0"): "198.51.100.5",
+                },
+            )
+            res_unverified = u21.run_u21_probe_suite(
+                u21.LiveKubectlGatewayBackend(cfg, endpoints, command_runner=mismatch_cluster.run_cmd),
+                cfg,
+                mode="live",
+            )
+            self.assertEqual(res_unverified.overall_status, "FAIL")
+            self.assertIn(u21.U21_STALE_IP_REUSE_UNVERIFIED, res_unverified.violation_codes)
+
+            # Case 3: Converged cache (no lag) on recycled-b-0 returns 200 -> 4a/4b must NOT vacuously pass!
+            no_lag_cluster = _StatefulLiveGatewayCluster(
+                config=cfg,
+                pod_ips={
+                    ("stream-pr11-alpha", "probe-a-0"): "198.51.100.11",
+                    ("stream-pr11-beta", "probe-b-0"): "198.51.100.22",
+                    ("stream-pr11-gamma", "probe-c-0"): "198.51.100.33",
+                    ("stream-pr11-beta", "recycled-b-0"): "198.51.100.42",
+                    ("kern-sys", "kernel-probe-0"): "198.51.100.5",
+                },
+                recycled_cache_lag=False,
+            )
+            res_no_lag = u21.run_u21_probe_suite(
+                u21.LiveKubectlGatewayBackend(cfg, endpoints, command_runner=no_lag_cluster.run_cmd),
+                cfg,
+                mode="live",
+            )
+            self.assertEqual(res_no_lag.overall_status, "FAIL")
+            self.assertIn(u21.U21_STALE_IP_REUSE_ALLOWED, res_no_lag.violation_codes)
 
     def test_live_backend_catches_noncompliant_init_container_net_raw(self) -> None:
         cfg = u21.U21ProbeConfig()
         endpoints = u21.LiveProbeEndpoints(
-            kube_context=None,
+            kube_context="dev-host-ctx",
             stream_a_pod="probe-a-0",
             stream_b_pod="probe-b-0",
             stream_c_pod="probe-c-0",
             recycled_pod="recycled-b-0",
+            recycled_from_ip="192.0.2.42",
+            kernel_pod="kernel-probe-0",
+            kernel_namespace="kern-sys",
         )
 
         def bad_init_runner(cmd: Sequence[str], _timeout: int) -> u21.CommandOutput:
@@ -435,22 +796,49 @@ class TestU21LiveBackendOfflineSimulation(unittest.TestCase):
         self.assertEqual(p3.status, "FAIL")
         self.assertEqual(p3.violation_codes, (u21.U21_NET_RAW_NOT_DROPPED,))
 
-    def test_live_backend_fails_closed_on_transport_error(self) -> None:
+    def test_live_backend_tls_and_transport_fail_closed_edge_cases_h2_m5_l6(self) -> None:
         cfg = u21.U21ProbeConfig()
         endpoints = u21.LiveProbeEndpoints(
-            kube_context=None,
+            kube_context="dev-host-ctx",
             stream_a_pod="probe-a-0",
             stream_b_pod="probe-b-0",
             stream_c_pod="probe-c-0",
             recycled_pod="recycled-b-0",
+            recycled_from_ip="192.0.2.42",
+            kernel_pod="kernel-probe-0",
+            kernel_namespace="kern-sys",
         )
 
-        def conn_refused(_cmd: Sequence[str], _timeout: int) -> u21.CommandOutput:
-            return u21.CommandOutput(7, "", "curl: (7) Failed to connect")
-
-        backend = u21.LiveKubectlGatewayBackend(cfg, endpoints, command_runner=conn_refused)
+        # 1) Plaintext/wrong-protocol curl rc=35 on untrusted SVID MUST raise transport error (M5), NOT 401!
+        wrong_proto = lambda _c, _t: u21.CommandOutput(35, "", "curl: (35) error:wrong version number")
+        b_proto = u21.LiveKubectlGatewayBackend(cfg, endpoints, command_runner=wrong_proto)
         with self.assertRaisesRegex(RuntimeError, u21.U21_LIVE_TRANSPORT_ERROR):
-            backend.send(
+            b_proto.send(
+                u21.GatewayRequest(
+                    source_ip=cfg.stream_a_ip,
+                    route=u21.SELF_HOSTED_MODEL_ROUTE,
+                    spiffe_id="spiffe://untrusted.example.invalid/stream/alpha",
+                    caller_stream=cfg.stream_a,
+                )
+            )
+
+        # 2) Valid SVID hitting curl rc=35 MUST raise transport error (L6).
+        tls_err_valid = lambda _c, _t: u21.CommandOutput(35, "", "tlsv1 alert unknown ca")
+        b_valid = u21.LiveKubectlGatewayBackend(cfg, endpoints, command_runner=tls_err_valid)
+        with self.assertRaisesRegex(RuntimeError, u21.U21_LIVE_TRANSPORT_ERROR):
+            b_valid.send(
+                u21.GatewayRequest(
+                    source_ip=cfg.stream_a_ip,
+                    route=u21.SELF_HOSTED_MODEL_ROUTE,
+                    spiffe_id=cfg.spiffe_id(cfg.stream_a),
+                    caller_stream=cfg.stream_a,
+                )
+            )
+
+        # 3) Non-mTLS fallback hitting curl rc=35 MUST raise transport error (H2), NOT synthetic 403!
+        b_fb = u21.LiveKubectlGatewayBackend(cfg, endpoints, command_runner=tls_err_valid)
+        with self.assertRaisesRegex(RuntimeError, u21.U21_LIVE_TRANSPORT_ERROR):
+            b_fb.send(
                 u21.GatewayRequest(
                     source_ip=cfg.stream_a_ip,
                     route=u21.SELF_HOSTED_MODEL_ROUTE,
@@ -459,11 +847,37 @@ class TestU21LiveBackendOfflineSimulation(unittest.TestCase):
                 )
             )
 
+        # 4) Unparseable HTTP status MUST raise transport error (L6).
+        bad_out = lambda _c, _t: u21.CommandOutput(0, "garbled output without sentinel", "")
+        b_bad = u21.LiveKubectlGatewayBackend(cfg, endpoints, command_runner=bad_out)
+        with self.assertRaisesRegex(RuntimeError, u21.U21_LIVE_TRANSPORT_ERROR):
+            b_bad.send(
+                u21.GatewayRequest(
+                    source_ip=cfg.stream_a_ip,
+                    route=u21.SELF_HOSTED_MODEL_ROUTE,
+                    spiffe_id=cfg.spiffe_id(cfg.stream_a),
+                    caller_stream=cfg.stream_a,
+                )
+            )
+
+        # 5) Pod name starting with '-' rejected to prevent kubectl flag injection (L1).
+        with self.assertRaises(ValueError):
+            u21.LiveProbeEndpoints(
+                kube_context="dev-host-ctx",
+                stream_a_pod="--context=other",
+                stream_b_pod="probe-b-0",
+                stream_c_pod="probe-c-0",
+                recycled_pod="recycled-b-0",
+                recycled_from_ip="192.0.2.42",
+                kernel_pod="kernel-probe-0",
+                kernel_namespace="kern-sys",
+            )
+
 
 class TestU21ConfigAndSurveyTraceability(unittest.TestCase):
-    """Validates U21ProbeConfig invariants and docs/gateway-selection.md traceability."""
+    """Validates U21ProbeConfig invariants, from_installation edge cases, and docs/gateway-selection.md."""
 
-    def test_config_rejects_invalid_invariants(self) -> None:
+    def test_config_rejects_invalid_invariants_and_covers_edge_cases_l6(self) -> None:
         with self.assertRaises(ValueError):
             u21.U21ProbeConfig(stream_a="same", stream_b="same", stream_c="other")
         with self.assertRaises(ValueError):
@@ -477,7 +891,36 @@ class TestU21ConfigAndSurveyTraceability(unittest.TestCase):
         with self.assertRaises(ValueError):
             u21.U21ProbeConfig(stream_a_tokens_per_day=1500, stream_c_tokens_per_day=1000, factory_tokens_per_day=1500)
 
-    def test_survey_document_covers_all_candidates_and_probes(self) -> None:
+        # from_installation with scale_caps_for_probe=False
+        inst_doc = copy.deepcopy(load_installation(NORDWERK_INST))
+        unscaled = u21.U21ProbeConfig.from_installation(inst_doc, scale_caps_for_probe=False)
+        self.assertEqual(unscaled.factory_tokens_per_day, int(inst_doc["installation"]["modelTokensPerDay"]))
+
+        # Gateway service without '/'
+        no_slash = copy.deepcopy(inst_doc)
+        no_slash["installation"]["core"]["gateway"]["service"] = "model-gateway"
+        cfg_no_slash = u21.U21ProbeConfig.from_installation(no_slash)
+        self.assertEqual(cfg_no_slash.gateway_url, "https://model-gateway:8080")
+
+        # Clearance at top of dataClasses rejected
+        top_clearance = copy.deepcopy(inst_doc)
+        top_clearance["installation"]["hostedModelClearance"] = top_clearance["installation"]["dataClasses"][-1]
+        with self.assertRaises(ValueError):
+            u21.U21ProbeConfig.from_installation(top_clearance)
+
+        # from_declarations rejects production-sized caps > max_live_probe_tokens (B3)
+        with tempfile.TemporaryDirectory() as tmp:
+            inst_p, sa_p, sb_p, sc_p = _write_probe_declarations(Path(tmp), NORDWERK_INST)
+            big_inst = load_installation(NORDWERK_INST)
+            with self.assertRaises(ValueError):
+                u21.U21ProbeConfig.from_declarations(
+                    big_inst,
+                    u21.load_stream_declaration(sa_p),
+                    u21.load_stream_declaration(sb_p),
+                    u21.load_stream_declaration(sc_p),
+                )
+
+    def test_survey_document_covers_all_candidates_probes_and_deferred_claims(self) -> None:
         text = SURVEY_DOC.read_text(encoding="utf-8")
         for required_token in (
             "agentgateway/agentgateway",
@@ -485,14 +928,18 @@ class TestU21ConfigAndSurveyTraceability(unittest.TestCase):
             "envoyproxy/envoy",
             "Kong/kong",
             "apache/apisix",
+            "Kuadrant/limitador",
             "*(unverified; U21)*",
+            "*(unverified; deferred)*",
             "spiffe_mtls_attribution",
             "header_spoof_rejected",
             "net_raw_spoof_blocked",
             "stale_ip_reuse_guard",
             "hosted_model_clearance_w10",
             "binding_adapter_route_w9",
+            "oidc_token_proxy_s52",
             "AgentgatewayPolicy",
+            "DirectResponse",
             "v1.7.0",
         ):
             self.assertIn(required_token, text, f"missing {required_token!r} in docs/gateway-selection.md")

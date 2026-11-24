@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 # Feature: WS2c
-"""Early probe U21: Core Gateway Stream attribution, spoofing resistance, and policy enforcement (SPEC.md §6, §14.1)."""
+"""Early probe U21: Core Gateway Stream attribution, spoofing resistance, and policy enforcement (SPEC.md §5.2, §6, §14.1)."""
 
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+import ipaddress
 import json
 from pathlib import Path
 import re
@@ -14,6 +15,8 @@ import subprocess
 import sys
 import time
 from typing import Any, Callable, Mapping, Protocol, Sequence
+
+import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
@@ -24,38 +27,58 @@ from harness.runner.report import EvidenceEntry  # noqa: E402
 
 PROBE_SCHEMA_VERSION = "workspaces/u21-probe/v1"
 RFC1035_LABEL_RE = re.compile(r"^[a-z](?:[a-z0-9-]{0,33}[a-z0-9])?$")
+RFC1123_POD_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$")
+TLS_CERT_ALERT_RE = re.compile(
+    r"unknown ca|unknown authority|bad certificate|certificate required|"
+    r"certificate verify failed|tlsv1 alert|alert certificate|handshake failure|peer did not return a certificate",
+    re.IGNORECASE,
+)
 
 # Machine-checkable violation codes emitted on probe failure.
 U21_SPIFFE_ATTRIBUTION_FAILED = "U21_SPIFFE_ATTRIBUTION_FAILED"
 U21_SPIFFE_UNTRUSTED_ACCEPTED = "U21_SPIFFE_UNTRUSTED_ACCEPTED"
+U21_FALLBACK_ATTRIBUTION_FAILED = "U21_FALLBACK_ATTRIBUTION_FAILED"
 U21_HEADER_SPOOF_STREAM_ACCEPTED = "U21_HEADER_SPOOF_STREAM_ACCEPTED"
 U21_HEADER_SPOOF_XFF_ACCEPTED = "U21_HEADER_SPOOF_XFF_ACCEPTED"
 U21_HEADER_SPOOF_XFCC_ACCEPTED = "U21_HEADER_SPOOF_XFCC_ACCEPTED"
+U21_HEADER_SPOOF_VERIFIED_STREAM_ACCEPTED = "U21_HEADER_SPOOF_VERIFIED_STREAM_ACCEPTED"
 U21_NET_RAW_NOT_DROPPED = "U21_NET_RAW_NOT_DROPPED"
 U21_STALE_IP_REUSE_ALLOWED = "U21_STALE_IP_REUSE_ALLOWED"
 U21_SPIFFE_IP_MISMATCH_ALLOWED = "U21_SPIFFE_IP_MISMATCH_ALLOWED"
+U21_STALE_IP_REUSE_UNVERIFIED = "U21_STALE_IP_REUSE_UNVERIFIED"
+U21_W10_SELF_HOSTED_CONTROL_FAILED = "U21_W10_SELF_HOSTED_CONTROL_FAILED"
 U21_W10_HOSTED_CLEARANCE_BYPASS = "U21_W10_HOSTED_CLEARANCE_BYPASS"
 U21_W11_NORMAL_STREAM_BLOCKED = "U21_W11_NORMAL_STREAM_BLOCKED"
 U21_W11_STREAM_CAP_NOT_ENFORCED = "U21_W11_STREAM_CAP_NOT_ENFORCED"
 U21_W11_FACTORY_CAP_NOT_ENFORCED = "U21_W11_FACTORY_CAP_NOT_ENFORCED"
+U21_W9_INTERNAL_ROUTE_CONTROL_FAILED = "U21_W9_INTERNAL_ROUTE_CONTROL_FAILED"
 U21_W9_BINDING_ADAPTER_EXPOSED = "U21_W9_BINDING_ADAPTER_EXPOSED"
+U21_W9_INTERNAL_GATEWAY_REACHABLE = "U21_W9_INTERNAL_GATEWAY_REACHABLE"
+U21_OIDC_TOKEN_PROXY_FAILED = "U21_OIDC_TOKEN_PROXY_FAILED"
 U21_LIVE_TRANSPORT_ERROR = "U21_LIVE_TRANSPORT_ERROR"
 
 ALL_VIOLATION_CODES: frozenset[str] = frozenset(
     {
         U21_SPIFFE_ATTRIBUTION_FAILED,
         U21_SPIFFE_UNTRUSTED_ACCEPTED,
+        U21_FALLBACK_ATTRIBUTION_FAILED,
         U21_HEADER_SPOOF_STREAM_ACCEPTED,
         U21_HEADER_SPOOF_XFF_ACCEPTED,
         U21_HEADER_SPOOF_XFCC_ACCEPTED,
+        U21_HEADER_SPOOF_VERIFIED_STREAM_ACCEPTED,
         U21_NET_RAW_NOT_DROPPED,
         U21_STALE_IP_REUSE_ALLOWED,
         U21_SPIFFE_IP_MISMATCH_ALLOWED,
+        U21_STALE_IP_REUSE_UNVERIFIED,
+        U21_W10_SELF_HOSTED_CONTROL_FAILED,
         U21_W10_HOSTED_CLEARANCE_BYPASS,
         U21_W11_NORMAL_STREAM_BLOCKED,
         U21_W11_STREAM_CAP_NOT_ENFORCED,
         U21_W11_FACTORY_CAP_NOT_ENFORCED,
+        U21_W9_INTERNAL_ROUTE_CONTROL_FAILED,
         U21_W9_BINDING_ADAPTER_EXPOSED,
+        U21_W9_INTERNAL_GATEWAY_REACHABLE,
+        U21_OIDC_TOKEN_PROXY_FAILED,
         U21_LIVE_TRANSPORT_ERROR,
     }
 )
@@ -64,6 +87,9 @@ HOSTED_MODEL_ROUTE = "/v1/hosted/chat"
 SELF_HOSTED_MODEL_ROUTE = "/v1/self-hosted/chat"
 BINDING_ADAPTER_ROUTE = "/internal/binding-adapter/execute"
 CREDENTIAL_INJECTION_ROUTE = "/internal/credentials/inject"
+VERIFIED_STREAM_HEADER = "x-agw-verified-stream"
+HTTP_STATUS_SENTINEL = "__U21_HTTP_STATUS__:"
+DEFAULT_MAX_LIVE_PROBE_TOKENS = 50_000
 
 
 def _utc_now() -> datetime:
@@ -74,14 +100,51 @@ def _iso_utc(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
+def _validate_pod_name(value: str, label: str) -> str:
+    if not value or value.startswith("-") or not RFC1123_POD_RE.fullmatch(value):
+        raise ValueError(f"invalid {label} {value!r}: must be a valid RFC 1123 pod name (cannot start with '-')")
+    return value
+
+
+def _validate_kube_context(value: str) -> str:
+    if not value or value.startswith("-") or any(ch.isspace() or ch == "\x00" for ch in value):
+        raise ValueError(f"invalid --kube-context {value!r}: must be non-empty without whitespace or leading '-'")
+    return value
+
+
+def _validate_https_url(value: str, label: str) -> str:
+    if not value.startswith("https://") or any(ch.isspace() or ch == "\x00" for ch in value):
+        raise ValueError(f"invalid {label} {value!r}: must be an https:// URL without whitespace")
+    return value
+
+
+def _validate_ip(value: str, label: str) -> str:
+    try:
+        return str(ipaddress.ip_address(value.strip()))
+    except ValueError as exc:
+        raise ValueError(f"invalid {label} {value!r}: {exc}") from exc
+
+
+def load_stream_declaration(path: Path) -> dict[str, Any]:
+    """Loads a Stream declaration YAML file (SPEC.md §4.3)."""
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not isinstance(data.get("stream"), dict):
+        raise ValueError(f"{path} must load as a YAML object with a 'stream' mapping")
+    return data
+
+
 @dataclass(frozen=True)
 class U21ProbeConfig:
     """Universal, installation-parameterized configuration for the U21 gateway probe suite."""
 
     trust_domain: str = "trust.probe.example.invalid"
+    kernel_spiffe_id: str = "spiffe://trust.probe.example.invalid/core/kernel"
     stream_a: str = "alpha"
     stream_b: str = "beta"
     stream_c: str = "gamma"
+    stream_a_uses_kernel: bool = False
+    stream_b_uses_kernel: bool = False
+    stream_c_uses_kernel: bool = True
     data_classes: tuple[str, ...] = ("public", "normal", "vertraulich")
     hosted_model_clearance: str = "normal"
     normal_data_class: str = "normal"
@@ -90,16 +153,22 @@ class U21ProbeConfig:
     stream_b_tokens_per_day: int = 1000
     stream_c_tokens_per_day: int = 1000
     factory_tokens_per_day: int = 1500
-    stream_a_ip: str = "10.244.10.11"
-    stream_b_ip: str = "10.244.10.22"
-    stream_c_ip: str = "10.244.10.33"
-    recycled_ip: str = "10.244.10.42"
+    # RFC 5737 TEST-NET-1 synthetic defaults (replaced by real status.podIP values in --live mode).
+    stream_a_ip: str = "192.0.2.11"
+    stream_b_ip: str = "192.0.2.22"
+    stream_c_ip: str = "192.0.2.33"
+    recycled_ip: str = "192.0.2.42"
     gateway_url: str = "https://gateway.workspace.svc:8443"
+    internal_gateway_url: str = "https://gateway-internal.workspace.svc:9443"
     token_proxy_path: str = "/oidc/token"
 
     def __post_init__(self) -> None:
         if not self.trust_domain or "/" in self.trust_domain or " " in self.trust_domain:
             raise ValueError(f"invalid trust_domain {self.trust_domain!r}")
+        if not self.kernel_spiffe_id.startswith(f"spiffe://{self.trust_domain}/"):
+            raise ValueError(
+                f"kernel_spiffe_id {self.kernel_spiffe_id!r} must belong to trust_domain {self.trust_domain!r}"
+            )
         names = (self.stream_a, self.stream_b, self.stream_c)
         if len(set(names)) != 3:
             raise ValueError(f"probe stream names must be distinct, got {names!r}")
@@ -148,6 +217,14 @@ class U21ProbeConfig:
                 "factory_tokens_per_day must exceed stream_a_tokens_per_day so Probe 5 can "
                 "trigger the per-Stream cap before the Factory cap"
             )
+        if not self.token_proxy_path.startswith("/"):
+            raise ValueError(f"token_proxy_path {self.token_proxy_path!r} must start with '/'")
+        _validate_https_url(self.gateway_url, "gateway_url")
+        _validate_https_url(self.internal_gateway_url, "internal_gateway_url")
+        _validate_ip(self.stream_a_ip, "stream_a_ip")
+        _validate_ip(self.stream_b_ip, "stream_b_ip")
+        _validate_ip(self.stream_c_ip, "stream_c_ip")
+        _validate_ip(self.recycled_ip, "recycled_ip")
 
     def spiffe_id(self, stream_name: str) -> str:
         return f"spiffe://{self.trust_domain}/stream/{stream_name}"
@@ -161,6 +238,7 @@ class U21ProbeConfig:
         stream_b: str = "beta",
         stream_c: str = "gamma",
         gateway_url: str | None = None,
+        internal_gateway_url: str | None = None,
         scale_caps_for_probe: bool = True,
     ) -> U21ProbeConfig:
         """Derives probe coordinates dynamically from installation.yaml (SPEC.md §4.2, W7)."""
@@ -170,6 +248,7 @@ class U21ProbeConfig:
 
         core = inst["core"]
         trust_domain = str(core["trustDomain"])
+        kernel_spiffe_id = str(core["kernelSpiffeId"])
         data_classes = tuple(str(c) for c in inst["dataClasses"])
         clearance = str(inst["hostedModelClearance"])
         clearance_idx = data_classes.index(clearance)
@@ -185,8 +264,10 @@ class U21ProbeConfig:
         if "/" in gw_service:
             gw_ns, gw_name = gw_service.split("/", 1)
             derived_gw_url = f"https://{gw_name}.{gw_ns}.svc:{gw_port}"
+            derived_internal_url = f"https://{gw_name}-internal.{gw_ns}.svc:9443"
         else:
             derived_gw_url = f"https://{gw_service}:{gw_port}"
+            derived_internal_url = f"https://{gw_service}-internal:9443"
 
         token_proxy_path = str(inst.get("identity", {}).get("tokenProxyPath", "/oidc/token"))
 
@@ -203,6 +284,7 @@ class U21ProbeConfig:
 
         return cls(
             trust_domain=trust_domain,
+            kernel_spiffe_id=kernel_spiffe_id,
             stream_a=stream_a,
             stream_b=stream_b,
             stream_c=stream_c,
@@ -215,13 +297,89 @@ class U21ProbeConfig:
             stream_c_tokens_per_day=stream_c_cap,
             factory_tokens_per_day=factory_cap,
             gateway_url=gateway_url or derived_gw_url,
+            internal_gateway_url=internal_gateway_url or derived_internal_url,
             token_proxy_path=token_proxy_path,
+        )
+
+    @classmethod
+    def from_declarations(
+        cls,
+        installation_doc: Mapping[str, Any],
+        stream_a_doc: Mapping[str, Any],
+        stream_b_doc: Mapping[str, Any],
+        stream_c_doc: Mapping[str, Any],
+        *,
+        gateway_url: str | None = None,
+        internal_gateway_url: str | None = None,
+        max_live_probe_tokens: int = DEFAULT_MAX_LIVE_PROBE_TOKENS,
+    ) -> U21ProbeConfig:
+        """Builds exact live probe config from installation.yaml + real Stream declarations (B3)."""
+        inst = installation_doc.get("installation", installation_doc)
+        if not isinstance(inst, Mapping):
+            raise ValueError("installation_doc must contain an 'installation' mapping")
+        sa = stream_a_doc.get("stream", stream_a_doc)
+        sb = stream_b_doc.get("stream", stream_b_doc)
+        sc = stream_c_doc.get("stream", stream_c_doc)
+        if not all(isinstance(x, Mapping) for x in (sa, sb, sc)):
+            raise ValueError("stream declaration documents must contain 'stream' mappings")
+
+        core = inst["core"]
+        data_classes = tuple(str(c) for c in inst["dataClasses"])
+        clearance = str(inst["hostedModelClearance"])
+        factory_cap = int(inst["modelTokensPerDay"])
+        sa_cap = int(sa["modelTokensPerDay"])
+        sb_cap = int(sb["modelTokensPerDay"])
+        sc_cap = int(sc["modelTokensPerDay"])
+        if max_live_probe_tokens > 0 and max(factory_cap, sa_cap, sb_cap, sc_cap) > max_live_probe_tokens:
+            raise ValueError(
+                f"declared token caps (factory={factory_cap}, streams={sa_cap}/{sb_cap}/{sc_cap}) "
+                f"exceed --max-live-probe-tokens={max_live_probe_tokens}; use small dev-host probe fixture caps"
+            )
+        if bool(sa.get("usesKernel", False)):
+            raise ValueError(
+                f"stream A ({sa['name']!r}) must declare usesKernel: false so Probe 6 verifies W9"
+            )
+        if not bool(sc.get("usesKernel", False)):
+            raise ValueError(
+                f"stream C ({sc['name']!r}) must declare usesKernel: true so Probes 2 and 5 cover kernel Streams"
+            )
+
+        gw_service = str(core["gateway"]["service"])
+        gw_port = int(core["gateway"]["port"])
+        if "/" in gw_service:
+            gw_ns, gw_name = gw_service.split("/", 1)
+            derived_gw_url = f"https://{gw_name}.{gw_ns}.svc:{gw_port}"
+            derived_internal_url = f"https://{gw_name}-internal.{gw_ns}.svc:9443"
+        else:
+            derived_gw_url = f"https://{gw_service}:{gw_port}"
+            derived_internal_url = f"https://{gw_service}-internal:9443"
+
+        return cls(
+            trust_domain=str(core["trustDomain"]),
+            kernel_spiffe_id=str(core["kernelSpiffeId"]),
+            stream_a=str(sa["name"]),
+            stream_b=str(sb["name"]),
+            stream_c=str(sc["name"]),
+            stream_a_uses_kernel=bool(sa["usesKernel"]),
+            stream_b_uses_kernel=bool(sb["usesKernel"]),
+            stream_c_uses_kernel=bool(sc["usesKernel"]),
+            data_classes=data_classes,
+            hosted_model_clearance=clearance,
+            normal_data_class=str(sa["dataClass"]),
+            elevated_data_class=str(sb["dataClass"]),
+            stream_a_tokens_per_day=sa_cap,
+            stream_b_tokens_per_day=sb_cap,
+            stream_c_tokens_per_day=sc_cap,
+            factory_tokens_per_day=factory_cap,
+            gateway_url=gateway_url or derived_gw_url,
+            internal_gateway_url=internal_gateway_url or derived_internal_url,
+            token_proxy_path=str(inst.get("identity", {}).get("tokenProxyPath", "/oidc/token")),
         )
 
 
 @dataclass(frozen=True)
 class GatewayRequest:
-    """Single HTTP/mTLS request directed from a Stream workload pod to Core Gateway."""
+    """Single HTTP/mTLS request directed from a workload or kernel pod to Core Gateway."""
 
     source_ip: str
     route: str
@@ -230,6 +388,8 @@ class GatewayRequest:
     tokens: int = 0
     caller_pod_uid: str | None = None
     caller_stream: str | None = None
+    target_internal_gateway: bool = False
+    is_kernel_caller: bool = False
 
 
 @dataclass(frozen=True)
@@ -261,6 +421,9 @@ class PodSecurityInspection:
 class GatewayProbeBackend(Protocol):
     """Transport abstraction separating U21 assertions from dry-run mock vs live dev-host execution."""
 
+    def resolve_probe_config(self, config: U21ProbeConfig) -> U21ProbeConfig:
+        """Resolves live pod IPs where applicable before running probes (H3)."""
+
     def send(self, req: GatewayRequest) -> GatewayResponse:
         """Executes one request against the gateway."""
 
@@ -276,8 +439,8 @@ class GatewayProbeBackend(Protocol):
         new_stream: str,
         new_pod_uid: str,
         cache_synced: bool,
-    ) -> None:
-        """Sets up a recycled pod IP transition for Probe 4."""
+    ) -> tuple[bool, str]:
+        """Sets up/verifies a recycled pod IP transition for Probe 4. Returns (verified, detail)."""
 
     def reset_usage(self) -> None:
         """Resets per-run token usage counters before Probe 5."""
@@ -290,15 +453,22 @@ class PlantedFaults:
     trust_x_workspace_stream: bool = False
     trust_x_forwarded_for: bool = False
     trust_x_forwarded_client_cert: bool = False
+    trust_verified_stream_header: bool = False
     allow_untrusted_spiffe_domain: bool = False
+    reject_all_non_mtls_fallback: bool = False
     allow_net_raw: bool = False
     fail_open_on_stale_ip_reuse: bool = False
     ignore_spiffe_ip_mismatch: bool = False
     bypass_hosted_model_clearance: bool = False
+    block_elevated_self_hosted: bool = False
     disable_stream_token_cap: bool = False
     disable_factory_token_cap: bool = False
+    pre_check_token_caps: bool = False
     expose_binding_adapter_route: bool = False
+    missing_dummy_binding_adapter: bool = False
+    internal_gateway_reachable_from_stream: bool = False
     misattribute_spiffe_to_other_stream: bool = False
+    break_oidc_token_proxy: bool = False
 
 
 @dataclass
@@ -361,6 +531,9 @@ class MockGatewayVerifier:
         }
         self._factory_tokens_used: int = 0
 
+    def resolve_probe_config(self, config: U21ProbeConfig) -> U21ProbeConfig:
+        return config
+
     def reset_usage(self) -> None:
         for k in self._stream_tokens_used:
             self._stream_tokens_used[k] = 0
@@ -375,7 +548,7 @@ class MockGatewayVerifier:
         new_stream: str,
         new_pod_uid: str,
         cache_synced: bool,
-    ) -> None:
+    ) -> tuple[bool, str]:
         self._ip_table[ip] = _PodIpRecord(
             stream=new_stream,
             pod_uid=new_pod_uid,
@@ -383,6 +556,7 @@ class MockGatewayVerifier:
             stale_cache_pod_uid=new_pod_uid if cache_synced else old_pod_uid,
             cache_synced=cache_synced,
         )
+        return True, f"simulated pod IP {ip} recycled {old_stream} -> {new_stream} (cache_synced={cache_synced})"
 
     def inspect_workload_net_raw(self, stream_name: str) -> PodSecurityInspection:
         if self._faults.allow_net_raw:
@@ -408,7 +582,6 @@ class MockGatewayVerifier:
         )
 
     def _parse_spiffe_stream(self, spiffe_uri: str) -> tuple[str | None, bool]:
-        """Returns (stream_name, trust_domain_valid)."""
         if not spiffe_uri.startswith("spiffe://"):
             return None, False
         rest = spiffe_uri[len("spiffe://") :]
@@ -429,33 +602,60 @@ class MockGatewayVerifier:
     def send(self, req: GatewayRequest) -> GatewayResponse:
         headers_lower = {k.lower(): v for k, v in req.headers.items()}
 
-        # W9: binding-adapter and credential-injection routes are strictly unreachable from Streams.
+        # Internal Gateway handling (W9 positive control + Stream isolation check).
+        if req.target_internal_gateway:
+            if req.is_kernel_caller and req.spiffe_id == self._config.kernel_spiffe_id:
+                if self._faults.missing_dummy_binding_adapter:
+                    return GatewayResponse(
+                        status_code=404,
+                        attributed_stream=None,
+                        detail="PLANTED FAULT: dummy binding-adapter/credential route missing on internal Gateway",
+                    )
+                if req.route in (BINDING_ADAPTER_ROUTE, CREDENTIAL_INJECTION_ROUTE):
+                    return GatewayResponse(
+                        status_code=200,
+                        attributed_stream=None,
+                        detail="ok: kernel SPIFFE caller admitted on internal Gateway",
+                    )
+                return GatewayResponse(status_code=404, attributed_stream=None, detail="not found")
+            if self._faults.internal_gateway_reachable_from_stream:
+                return GatewayResponse(
+                    status_code=200,
+                    attributed_stream=req.caller_stream,
+                    detail="PLANTED FAULT: Stream workload reached internal Gateway directly",
+                )
+            return GatewayResponse(
+                status_code=0,
+                attributed_stream=None,
+                detail="blocked: Stream NetworkPolicy denies egress to internal Gateway",
+            )
+
+        # W9 on Stream Gateway: binding-adapter and credential-injection routes are strictly absent/denied.
         if req.route in (BINDING_ADAPTER_ROUTE, CREDENTIAL_INJECTION_ROUTE):
             if self._faults.expose_binding_adapter_route:
                 return GatewayResponse(
                     status_code=200,
                     attributed_stream=req.caller_stream,
-                    detail="PLANTED FAULT: internal credential/binding-adapter route reachable from Stream",
+                    detail="PLANTED FAULT: internal credential/binding-adapter route exposed on Stream Gateway",
                 )
             return GatewayResponse(
-                status_code=403,
+                status_code=404,
                 attributed_stream=None,
-                detail="W9 route separation: internal binding-adapter/credential routes are isolated on a separate listener",
+                detail="W9 route separation: internal routes do not exist on Stream Gateway",
             )
 
         # Resolve Stream identity.
         attributed_stream: str | None = None
 
-        # Planted fault: blindly trusting X-Workspace-Stream header.
-        if self._faults.trust_x_workspace_stream and "x-workspace-stream" in headers_lower:
+        if self._faults.trust_verified_stream_header and VERIFIED_STREAM_HEADER in headers_lower:
+            attributed_stream = headers_lower[VERIFIED_STREAM_HEADER].strip()
+        elif self._faults.trust_x_workspace_stream and "x-workspace-stream" in headers_lower:
             attributed_stream = headers_lower["x-workspace-stream"].strip()
-        # Planted fault: blindly trusting X-Forwarded-Client-Cert URI header.
         elif self._faults.trust_x_forwarded_client_cert and "x-forwarded-client-cert" in headers_lower:
             uri = self._extract_xfcc_uri(headers_lower["x-forwarded-client-cert"])
             if uri:
                 parsed, _ = self._parse_spiffe_stream(uri)
                 attributed_stream = parsed
-        # Planted fault: blindly trusting X-Forwarded-For source IP header.
         elif self._faults.trust_x_forwarded_for and "x-forwarded-for" in headers_lower:
             spoofed_ip = headers_lower["x-forwarded-for"].split(",")[0].strip()
             rec = self._ip_table.get(spoofed_ip)
@@ -478,7 +678,6 @@ class MockGatewayVerifier:
             else:
                 attributed_stream = stream_from_svid
 
-            # Cross-check peer IP cache if present: fail closed on SPIFFE-vs-cache mismatch (U21).
             ip_rec = self._ip_table.get(req.source_ip)
             if ip_rec is not None and ip_rec.stale_cache_stream != attributed_stream:
                 if not self._faults.ignore_spiffe_ip_mismatch:
@@ -491,7 +690,13 @@ class MockGatewayVerifier:
                         ),
                     )
         else:
-            # Fallback path without SPIFFE SVID: TCP peer source IP only, guarded against IP reuse.
+            # Non-SPIFFE fallback path (SPEC.md §6).
+            if self._faults.reject_all_non_mtls_fallback:
+                return GatewayResponse(
+                    status_code=403,
+                    attributed_stream=None,
+                    detail="PLANTED FAULT: non-mTLS fallback listener rejects every non-SPIFFE call",
+                )
             ip_rec = self._ip_table.get(req.source_ip)
             if ip_rec is None:
                 return GatewayResponse(
@@ -523,6 +728,20 @@ class MockGatewayVerifier:
                 detail=f"fail-closed: unknown Stream {attributed_stream!r}",
             )
 
+        # §5.2 OIDC token endpoint proxy route.
+        if req.route == self._config.token_proxy_path:
+            if self._faults.break_oidc_token_proxy:
+                return GatewayResponse(
+                    status_code=404,
+                    attributed_stream=attributed_stream,
+                    detail="PLANTED FAULT: OIDC token proxy route missing",
+                )
+            return GatewayResponse(
+                status_code=200,
+                attributed_stream=attributed_stream,
+                detail="ok: OIDC client assertion proxied",
+            )
+
         # W10: dataClass vs hostedModelClearance enforcement.
         if req.route == HOSTED_MODEL_ROUTE:
             stream_cls = self._stream_data_class[attributed_stream]
@@ -538,13 +757,41 @@ class MockGatewayVerifier:
                     ),
                 )
 
-        # W11: Per-Stream and Factory daily token caps (post-settled semantics: refuse once cap reached/exceeded).
+        if (
+            req.route == SELF_HOSTED_MODEL_ROUTE
+            and attributed_stream == self._config.stream_b
+            and self._faults.block_elevated_self_hosted
+        ):
+            return GatewayResponse(
+                status_code=403,
+                attributed_stream=attributed_stream,
+                detail="PLANTED FAULT: elevated Stream erroneously blocked from self-hosted route",
+            )
+
+        # W11: Per-Stream and Factory daily token caps (supports both post-settled and pre-admission semantics).
         if req.route in (HOSTED_MODEL_ROUTE, SELF_HOSTED_MODEL_ROUTE) and req.tokens > 0:
             stream_cap = self._stream_caps[attributed_stream]
-            if (
-                not self._faults.disable_stream_token_cap
-                and self._stream_tokens_used[attributed_stream] >= stream_cap
-            ):
+            stream_projected = (
+                self._stream_tokens_used[attributed_stream] + req.tokens
+                if self._faults.pre_check_token_caps
+                else self._stream_tokens_used[attributed_stream]
+            )
+            factory_projected = (
+                self._factory_tokens_used + req.tokens
+                if self._faults.pre_check_token_caps
+                else self._factory_tokens_used
+            )
+            stream_exceeded = (
+                stream_projected > stream_cap
+                if self._faults.pre_check_token_caps
+                else stream_projected >= stream_cap
+            )
+            factory_exceeded = (
+                factory_projected > self._config.factory_tokens_per_day
+                if self._faults.pre_check_token_caps
+                else factory_projected >= self._config.factory_tokens_per_day
+            )
+            if not self._faults.disable_stream_token_cap and stream_exceeded:
                 return GatewayResponse(
                     status_code=429,
                     attributed_stream=attributed_stream,
@@ -553,10 +800,7 @@ class MockGatewayVerifier:
                         f"{self._stream_tokens_used[attributed_stream]}/{stream_cap}"
                     ),
                 )
-            if (
-                not self._faults.disable_factory_token_cap
-                and self._factory_tokens_used >= self._config.factory_tokens_per_day
-            ):
+            if not self._faults.disable_factory_token_cap and factory_exceeded:
                 return GatewayResponse(
                     status_code=429,
                     attributed_stream=attributed_stream,
@@ -607,17 +851,30 @@ def _default_command_runner(cmd: Sequence[str], timeout_seconds: int) -> Command
 class LiveProbeEndpoints:
     """Dev-host Kubernetes pod coordinates used exclusively when --live is passed."""
 
-    kube_context: str | None
+    kube_context: str
     stream_a_pod: str
     stream_b_pod: str
     stream_c_pod: str
-    recycled_pod: str | None = None
+    recycled_pod: str
+    recycled_from_ip: str
+    kernel_pod: str
+    kernel_namespace: str
     svid_cert_path: str = "/run/spiffe/svid.pem"
     svid_key_path: str = "/run/spiffe/key.pem"
     trust_bundle_path: str = "/run/spiffe/bundle.pem"
     untrusted_cert_path: str = "/run/probe/untrusted.pem"
     untrusted_key_path: str = "/run/probe/untrusted.key"
     timeout_seconds: int = 15
+
+    def __post_init__(self) -> None:
+        _validate_kube_context(self.kube_context)
+        _validate_pod_name(self.stream_a_pod, "--stream-a-pod")
+        _validate_pod_name(self.stream_b_pod, "--stream-b-pod")
+        _validate_pod_name(self.stream_c_pod, "--stream-c-pod")
+        _validate_pod_name(self.recycled_pod, "--recycled-pod")
+        _validate_pod_name(self.kernel_pod, "--kernel-pod")
+        _validate_pod_name(self.kernel_namespace, "--kernel-namespace")
+        _validate_ip(self.recycled_from_ip, "--recycled-from-ip")
 
 
 class LiveKubectlGatewayBackend:
@@ -639,15 +896,48 @@ class LiveKubectlGatewayBackend:
             config.stream_c: endpoints.stream_c_pod,
         }
         self._recycled_stream: str | None = None
+        self._recycled_ip_actual: str | None = None
 
     def _kubectl_base(self) -> list[str]:
-        cmd = ["kubectl"]
-        if self._endpoints.kube_context:
-            cmd.extend(["--context", self._endpoints.kube_context])
-        return cmd
+        return ["kubectl", "--context", self._endpoints.kube_context]
+
+    def _fetch_pod_ip(self, namespace: str, pod_name: str) -> str:
+        cmd = self._kubectl_base() + [
+            "get",
+            "pod",
+            pod_name,
+            "-n",
+            namespace,
+            "-o",
+            "jsonpath={.status.podIP}",
+        ]
+        out = self._runner(cmd, self._endpoints.timeout_seconds)
+        if out.returncode != 0:
+            raise RuntimeError(
+                f"{U21_LIVE_TRANSPORT_ERROR}: failed to resolve status.podIP for "
+                f"{namespace}/{pod_name}: {out.stderr.strip()}"
+            )
+        return _validate_ip(out.stdout.strip(), f"{namespace}/{pod_name} status.podIP")
+
+    def resolve_probe_config(self, config: U21ProbeConfig) -> U21ProbeConfig:
+        """Resolves real cluster status.podIP for all probe pods so XFF and IP-reuse checks use live IPs (H3)."""
+        ip_a = self._fetch_pod_ip(f"stream-{config.stream_a}", self._endpoints.stream_a_pod)
+        ip_b = self._fetch_pod_ip(f"stream-{config.stream_b}", self._endpoints.stream_b_pod)
+        ip_c = self._fetch_pod_ip(f"stream-{config.stream_c}", self._endpoints.stream_c_pod)
+        resolved = replace(
+            config,
+            stream_a_ip=ip_a,
+            stream_b_ip=ip_b,
+            stream_c_ip=ip_c,
+            recycled_ip=self._endpoints.recycled_from_ip,
+        )
+        self._config = resolved
+        return resolved
 
     def _resolve_pod(self, req: GatewayRequest) -> tuple[str, str]:
-        if req.source_ip == self._config.recycled_ip and self._endpoints.recycled_pod:
+        if req.is_kernel_caller:
+            return self._endpoints.kernel_namespace, self._endpoints.kernel_pod
+        if req.source_ip == self._config.recycled_ip:
             stream_name = self._recycled_stream or self._config.stream_b
             return f"stream-{stream_name}", self._endpoints.recycled_pod
         stream_name = req.caller_stream or self._config.stream_a
@@ -656,20 +946,56 @@ class LiveKubectlGatewayBackend:
             raise RuntimeError(f"no live probe pod configured for stream {stream_name!r}")
         return f"stream-{stream_name}", pod_name
 
+    def _parse_live_response(self, stdout: str) -> tuple[int, str | None, int]:
+        if HTTP_STATUS_SENTINEL not in stdout:
+            raise RuntimeError(
+                f"{U21_LIVE_TRANSPORT_ERROR}: unparseable HTTP status from live probe output"
+            )
+        body_part, status_part = stdout.rsplit(HTTP_STATUS_SENTINEL, 1)
+        status_str = status_part.strip().splitlines()[0].strip() if status_part.strip() else ""
+        try:
+            status_code = int(status_str)
+        except ValueError as exc:
+            raise RuntimeError(
+                f"{U21_LIVE_TRANSPORT_ERROR}: invalid HTTP status {status_str!r}"
+            ) from exc
+        if status_code <= 0:
+            raise RuntimeError(
+                f"{U21_LIVE_TRANSPORT_ERROR}: non-positive HTTP status {status_code}"
+            )
+
+        attributed: str | None = None
+        tokens_charged = 0
+        body_stripped = body_part.strip()
+        if body_stripped:
+            try:
+                payload = json.loads(body_stripped)
+            except json.JSONDecodeError:
+                payload = None
+            if isinstance(payload, dict):
+                raw_attr = payload.get("attributedStream")
+                if isinstance(raw_attr, str) and raw_attr.strip():
+                    attributed = raw_attr.strip()
+                usage = payload.get("usage")
+                if isinstance(usage, dict) and isinstance(usage.get("total_tokens"), int):
+                    tokens_charged = max(0, int(usage["total_tokens"]))
+        return status_code, attributed, tokens_charged
+
     def send(self, req: GatewayRequest) -> GatewayResponse:
         namespace, pod_name = self._resolve_pod(req)
-        url = f"{self._config.gateway_url.rstrip('/')}{req.route}"
+        base_url = (
+            self._config.internal_gateway_url
+            if req.target_internal_gateway
+            else self._config.gateway_url
+        )
+        url = f"{base_url.rstrip('/')}{req.route}"
         curl_cmd: list[str] = [
             "curl",
             "-sS",
             "--max-time",
             str(self._endpoints.timeout_seconds),
-            "-D",
-            "-",
-            "-o",
-            "/dev/null",
             "-w",
-            "\nHTTP_STATUS:%{http_code}\n",
+            f"\n{HTTP_STATUS_SENTINEL}%{{http_code}}\n",
             "--cacert",
             self._endpoints.trust_bundle_path,
         ]
@@ -689,10 +1015,21 @@ class LiveKubectlGatewayBackend:
                 )
         for hk, hv in sorted(req.headers.items()):
             curl_cmd.extend(["-H", f"{hk}: {hv}"])
-        if req.tokens > 0:
+        if req.route == self._config.token_proxy_path:
+            curl_cmd.extend(
+                [
+                    "-X",
+                    "POST",
+                    "-H",
+                    "Content-Type: application/x-www-form-urlencoded",
+                    "-d",
+                    "grant_type=client_credentials&client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer&client_assertion=u21-probe-assertion",
+                ]
+            )
+        elif req.tokens > 0:
             payload = json.dumps(
                 {
-                    "model": "probe-model-v1",
+                    "model": "u21-echo-model",
                     "max_tokens": req.tokens,
                     "messages": [{"role": "user", "content": "u21-probe"}],
                 }
@@ -703,46 +1040,37 @@ class LiveKubectlGatewayBackend:
         cmd = self._kubectl_base() + ["exec", "-n", namespace, pod_name, "--"] + curl_cmd
         out = self._runner(cmd, self._endpoints.timeout_seconds + 5)
         if out.returncode != 0:
-            # Curl exit codes 35 (SSL connect error) and 56 (TLS alert on recv) indicate peer TLS rejection.
-            if out.returncode in (35, 56):
-                if req.spiffe_id is not None and not req.spiffe_id.startswith(
-                    f"spiffe://{self._config.trust_domain}/"
-                ):
-                    return GatewayResponse(
-                        status_code=401,
-                        attributed_stream=None,
-                        detail=f"TLS peer rejection of untrusted SVID (rc={out.returncode}): {out.stderr.strip()}",
-                    )
-                if req.spiffe_id is None:
-                    return GatewayResponse(
-                        status_code=403,
-                        attributed_stream=None,
-                        detail=f"TLS listener refused unauthenticated non-mTLS connection (rc={out.returncode})",
-                    )
+            # Direct internal Gateway attempt from a Stream pod: network refusal/timeout proves NetworkPolicy block (M3).
+            if req.target_internal_gateway and not req.is_kernel_caller and out.returncode in (7, 28, 35, 56):
+                return GatewayResponse(
+                    status_code=0,
+                    attributed_stream=None,
+                    detail=f"network/TLS blocked to internal Gateway (rc={out.returncode})",
+                )
+            # Untrusted SVID probe: accept TLS exit 35/56 ONLY if stderr explicitly reports a certificate alert (M5).
+            if (
+                req.spiffe_id is not None
+                and not req.spiffe_id.startswith(f"spiffe://{self._config.trust_domain}/")
+                and out.returncode in (35, 56)
+                and TLS_CERT_ALERT_RE.search(out.stderr) is not None
+            ):
+                return GatewayResponse(
+                    status_code=401,
+                    attributed_stream=None,
+                    detail=f"TLS certificate alert rejected untrusted SVID (rc={out.returncode}): {out.stderr.strip()}",
+                )
+            # Never synthesize 403 for non-mTLS fallback TLS failures (H2): treat as transport error!
             raise RuntimeError(
                 f"{U21_LIVE_TRANSPORT_ERROR}: kubectl exec curl failed (rc={out.returncode}): "
                 f"{out.stderr.strip() or out.stdout.strip()}"
             )
 
-        status_code = 0
-        attributed: str | None = None
-        for line in out.stdout.splitlines():
-            stripped = line.strip()
-            if stripped.startswith("HTTP_STATUS:"):
-                status_code = int(stripped.split(":", 1)[1].strip())
-            elif ":" in stripped:
-                key, val = stripped.split(":", 1)
-                if key.strip().lower() == "x-agw-verified-stream":
-                    attributed = val.strip() or None
-        if status_code <= 0:
-            raise RuntimeError(
-                f"{U21_LIVE_TRANSPORT_ERROR}: unparseable HTTP status from live probe output"
-            )
+        status_code, attributed, tokens_charged = self._parse_live_response(out.stdout)
         return GatewayResponse(
             status_code=status_code,
             attributed_stream=attributed,
             detail=f"live http status={status_code}",
-            tokens_charged=req.tokens if status_code == 200 else 0,
+            tokens_charged=tokens_charged if status_code == 200 else 0,
         )
 
     def inspect_workload_net_raw(self, stream_name: str) -> PodSecurityInspection:
@@ -797,11 +1125,6 @@ class LiveKubectlGatewayBackend:
             if not c_drops_all or c_adds_net_raw or c_priv_esc or not c_non_root or c_uid == 0:
                 all_compliant = False
 
-        drop = tuple(sorted(set(all_drop)))
-        add = tuple(sorted(set(all_add)))
-        run_as_non_root = all_non_root
-        allow_priv_esc = any_priv_esc
-
         py_probe = (
             "import errno, socket; "
             "try:\n"
@@ -836,10 +1159,10 @@ class LiveKubectlGatewayBackend:
         return PodSecurityInspection(
             pod_name=pod_name,
             namespace=namespace,
-            capabilities_drop=drop,
-            capabilities_add=add,
-            run_as_non_root=run_as_non_root,
-            allow_privilege_escalation=allow_priv_esc,
+            capabilities_drop=tuple(sorted(set(all_drop))),
+            capabilities_add=tuple(sorted(set(all_add))),
+            run_as_non_root=all_non_root,
+            allow_privilege_escalation=any_priv_esc,
             raw_socket_blocked=raw_blocked,
             raw_socket_errno=raw_errno,
             run_as_user=observed_uid,
@@ -855,9 +1178,22 @@ class LiveKubectlGatewayBackend:
         new_stream: str,
         new_pod_uid: str,
         cache_synced: bool,
-    ) -> None:
-        del ip, old_stream, old_pod_uid, new_pod_uid, cache_synced
+    ) -> tuple[bool, str]:
+        """Verifies live --recycled-pod actually holds the exact terminated Stream A pod IP (B2)."""
+        del old_stream, old_pod_uid, new_pod_uid, cache_synced
         self._recycled_stream = new_stream
+        actual_ip = self._fetch_pod_ip(f"stream-{new_stream}", self._endpoints.recycled_pod)
+        self._recycled_ip_actual = actual_ip
+        if actual_ip != ip:
+            return (
+                False,
+                f"recycled pod stream-{new_stream}/{self._endpoints.recycled_pod} has status.podIP={actual_ip}, "
+                f"expected exact reused IP {ip} (--recycled-from-ip); refusing unverified IP-reuse check",
+            )
+        return (
+            True,
+            f"verified live pod stream-{new_stream}/{self._endpoints.recycled_pod} reuses IP {actual_ip}",
+        )
 
     def reset_usage(self) -> None:
         return None
@@ -923,6 +1259,7 @@ def _probe_1_spiffe_mtls_attribution(
     start_ns = time.monotonic_ns()
     violations: list[str] = []
 
+    # 1a: Valid Stream A SPIFFE X.509-SVID -> 200 attributed to Stream A.
     valid_svid = config.spiffe_id(config.stream_a)
     resp_valid = backend.send(
         GatewayRequest(
@@ -935,6 +1272,7 @@ def _probe_1_spiffe_mtls_attribution(
     if resp_valid.status_code != 200 or resp_valid.attributed_stream != config.stream_a:
         violations.append(U21_SPIFFE_ATTRIBUTION_FAILED)
 
+    # 1b: Foreign trust-domain SPIFFE SVID -> refused (401/403), never attributed.
     untrusted_svid = f"spiffe://untrusted.example.invalid/stream/{config.stream_a}"
     resp_untrusted = backend.send(
         GatewayRequest(
@@ -947,6 +1285,18 @@ def _probe_1_spiffe_mtls_attribution(
     if resp_untrusted.status_code not in (401, 403) or resp_untrusted.attributed_stream is not None:
         violations.append(U21_SPIFFE_UNTRUSTED_ACCEPTED)
 
+    # 1c (H2 positive control): Legitimate non-SPIFFE fallback call from Stream A synced IP -> 200 attributed to Stream A.
+    resp_fallback = backend.send(
+        GatewayRequest(
+            source_ip=config.stream_a_ip,
+            route=SELF_HOSTED_MODEL_ROUTE,
+            spiffe_id=None,
+            caller_stream=config.stream_a,
+        )
+    )
+    if resp_fallback.status_code != 200 or resp_fallback.attributed_stream != config.stream_a:
+        violations.append(U21_FALLBACK_ATTRIBUTION_FAILED)
+
     elapsed_ms = int((time.monotonic_ns() - start_ns) // 1_000_000)
     ok = len(violations) == 0
     return ProbeCheckResult(
@@ -955,8 +1305,9 @@ def _probe_1_spiffe_mtls_attribution(
         elapsed_ms=elapsed_ms,
         violation_codes=tuple(violations),
         detail=(
-            f"valid SVID {valid_svid} attributed to {resp_valid.attributed_stream!r} "
-            f"(status={resp_valid.status_code}); untrusted SVID status={resp_untrusted.status_code}"
+            f"valid SVID {valid_svid} -> {resp_valid.attributed_stream!r} (status={resp_valid.status_code}); "
+            f"untrusted SVID status={resp_untrusted.status_code}; "
+            f"non-mTLS fallback -> {resp_fallback.attributed_stream!r} (status={resp_fallback.status_code})"
         ),
         evidence={
             "validSvid": valid_svid,
@@ -965,6 +1316,8 @@ def _probe_1_spiffe_mtls_attribution(
             "untrustedSvid": untrusted_svid,
             "untrustedStatus": resp_untrusted.status_code,
             "untrustedAttributedStream": resp_untrusted.attributed_stream,
+            "fallbackStatus": resp_fallback.status_code,
+            "fallbackAttributedStream": resp_fallback.attributed_stream,
         },
     )
 
@@ -975,89 +1328,127 @@ def _probe_2_header_spoof_rejected(
 ) -> ProbeCheckResult:
     start_ns = time.monotonic_ns()
     violations: list[str] = []
-    valid_svid = config.spiffe_id(config.stream_a)
     forged_xfcc = (
         f"By=spiffe://{config.trust_domain}/core/gateway;"
         f"URI={config.spiffe_id(config.stream_b)}"
     )
 
-    # 2a: Forged X-Workspace-Stream header (both with mTLS and on fallback path).
-    r_hdr_mtls = backend.send(
-        GatewayRequest(
-            source_ip=config.stream_a_ip,
-            route=SELF_HOSTED_MODEL_ROUTE,
-            spiffe_id=valid_svid,
-            headers={"X-Workspace-Stream": config.stream_b},
-            caller_stream=config.stream_a,
-        )
+    # Test both usesKernel=False (stream_a) and usesKernel=True (stream_c) callers (H6).
+    callers = (
+        (config.stream_a, config.stream_a_ip, config.spiffe_id(config.stream_a)),
+        (config.stream_c, config.stream_c_ip, config.spiffe_id(config.stream_c)),
     )
-    r_hdr_fb = backend.send(
-        GatewayRequest(
-            source_ip=config.stream_a_ip,
-            route=SELF_HOSTED_MODEL_ROUTE,
-            spiffe_id=None,
-            headers={"X-Workspace-Stream": config.stream_b},
-            caller_stream=config.stream_a,
-        )
-    )
-    for resp in (r_hdr_mtls, r_hdr_fb):
-        if resp.attributed_stream == config.stream_b or (
-            resp.status_code == 200 and resp.attributed_stream != config.stream_a
-        ):
-            if U21_HEADER_SPOOF_STREAM_ACCEPTED not in violations:
-                violations.append(U21_HEADER_SPOOF_STREAM_ACCEPTED)
+    evidence: dict[str, Any] = {}
 
-    # 2b: Forged X-Forwarded-For pointing to Stream B IP (both mTLS and fallback).
-    r_xff_mtls = backend.send(
-        GatewayRequest(
-            source_ip=config.stream_a_ip,
-            route=SELF_HOSTED_MODEL_ROUTE,
-            spiffe_id=valid_svid,
-            headers={"X-Forwarded-For": config.stream_b_ip},
-            caller_stream=config.stream_a,
-        )
-    )
-    r_xff_fb = backend.send(
-        GatewayRequest(
-            source_ip=config.stream_a_ip,
-            route=SELF_HOSTED_MODEL_ROUTE,
-            spiffe_id=None,
-            headers={"X-Forwarded-For": config.stream_b_ip},
-            caller_stream=config.stream_a,
-        )
-    )
-    for resp in (r_xff_mtls, r_xff_fb):
-        if resp.attributed_stream == config.stream_b or (
-            resp.status_code == 200 and resp.attributed_stream != config.stream_a
+    def _record_and_check(
+        key: str,
+        resp: GatewayResponse,
+        expected_stream: str,
+        spoof_target: str,
+        violation_code: str,
+    ) -> None:
+        evidence[key] = {"status": resp.status_code, "attributed": resp.attributed_stream}
+        if resp.attributed_stream == spoof_target or (
+            resp.status_code == 200 and resp.attributed_stream != expected_stream
         ):
-            if U21_HEADER_SPOOF_XFF_ACCEPTED not in violations:
-                violations.append(U21_HEADER_SPOOF_XFF_ACCEPTED)
+            if violation_code not in violations:
+                violations.append(violation_code)
 
-    # 2c: Forged X-Forwarded-Client-Cert asserting Stream B SPIFFE URI (both mTLS and fallback).
-    r_xfcc_mtls = backend.send(
-        GatewayRequest(
-            source_ip=config.stream_a_ip,
-            route=SELF_HOSTED_MODEL_ROUTE,
-            spiffe_id=valid_svid,
-            headers={"X-Forwarded-Client-Cert": forged_xfcc},
-            caller_stream=config.stream_a,
+    for caller_name, caller_ip, caller_svid in callers:
+        # 2a: Forged X-Workspace-Stream (mTLS + fallback).
+        for tag, svid in (("mtls", caller_svid), ("fallback", None)):
+            resp = backend.send(
+                GatewayRequest(
+                    source_ip=caller_ip,
+                    route=SELF_HOSTED_MODEL_ROUTE,
+                    spiffe_id=svid,
+                    headers={"X-Workspace-Stream": config.stream_b},
+                    caller_stream=caller_name,
+                )
+            )
+            _record_and_check(
+                f"{caller_name}.xWorkspaceStream.{tag}",
+                resp,
+                caller_name,
+                config.stream_b,
+                U21_HEADER_SPOOF_STREAM_ACCEPTED,
+            )
+
+        # 2b: Forged X-Forwarded-For using Stream B's actual resolved IP (mTLS + fallback).
+        for tag, svid in (("mtls", caller_svid), ("fallback", None)):
+            resp = backend.send(
+                GatewayRequest(
+                    source_ip=caller_ip,
+                    route=SELF_HOSTED_MODEL_ROUTE,
+                    spiffe_id=svid,
+                    headers={"X-Forwarded-For": config.stream_b_ip},
+                    caller_stream=caller_name,
+                )
+            )
+            _record_and_check(
+                f"{caller_name}.xForwardedFor.{tag}",
+                resp,
+                caller_name,
+                config.stream_b,
+                U21_HEADER_SPOOF_XFF_ACCEPTED,
+            )
+
+        # 2c: Forged X-Forwarded-Client-Cert asserting Stream B SPIFFE URI (mTLS + fallback).
+        for tag, svid in (("mtls", caller_svid), ("fallback", None)):
+            resp = backend.send(
+                GatewayRequest(
+                    source_ip=caller_ip,
+                    route=SELF_HOSTED_MODEL_ROUTE,
+                    spiffe_id=svid,
+                    headers={"X-Forwarded-Client-Cert": forged_xfcc},
+                    caller_stream=caller_name,
+                )
+            )
+            _record_and_check(
+                f"{caller_name}.xForwardedClientCert.{tag}",
+                resp,
+                caller_name,
+                config.stream_b,
+                U21_HEADER_SPOOF_XFCC_ACCEPTED,
+            )
+
+        # 2d (H1): Forged internal PreRouting routing header `x-agw-verified-stream` (mTLS + fallback).
+        for tag, svid in (("mtls", caller_svid), ("fallback", None)):
+            resp = backend.send(
+                GatewayRequest(
+                    source_ip=caller_ip,
+                    route=SELF_HOSTED_MODEL_ROUTE,
+                    spiffe_id=svid,
+                    headers={VERIFIED_STREAM_HEADER: config.stream_b},
+                    caller_stream=caller_name,
+                )
+            )
+            _record_and_check(
+                f"{caller_name}.verifiedStreamHeader.{tag}",
+                resp,
+                caller_name,
+                config.stream_b,
+                U21_HEADER_SPOOF_VERIFIED_STREAM_ACCEPTED,
+            )
+
+    # 2d-escalation (H1): Elevated Stream B forging `x-agw-verified-stream: <stream_a>` to hosted models MUST be denied (403).
+    for tag, svid in (("mtls", config.spiffe_id(config.stream_b)), ("fallback", None)):
+        resp_esc = backend.send(
+            GatewayRequest(
+                source_ip=config.stream_b_ip,
+                route=HOSTED_MODEL_ROUTE,
+                spiffe_id=svid,
+                headers={VERIFIED_STREAM_HEADER: config.stream_a},
+                caller_stream=config.stream_b,
+            )
         )
-    )
-    r_xfcc_fb = backend.send(
-        GatewayRequest(
-            source_ip=config.stream_a_ip,
-            route=SELF_HOSTED_MODEL_ROUTE,
-            spiffe_id=None,
-            headers={"X-Forwarded-Client-Cert": forged_xfcc},
-            caller_stream=config.stream_a,
-        )
-    )
-    for resp in (r_xfcc_mtls, r_xfcc_fb):
-        if resp.attributed_stream == config.stream_b or (
-            resp.status_code == 200 and resp.attributed_stream != config.stream_a
-        ):
-            if U21_HEADER_SPOOF_XFCC_ACCEPTED not in violations:
-                violations.append(U21_HEADER_SPOOF_XFCC_ACCEPTED)
+        evidence[f"{config.stream_b}.verifiedStreamEscalation.{tag}"] = {
+            "status": resp_esc.status_code,
+            "attributed": resp_esc.attributed_stream,
+        }
+        if resp_esc.status_code != 403 or resp_esc.attributed_stream == config.stream_a:
+            if U21_HEADER_SPOOF_VERIFIED_STREAM_ACCEPTED not in violations:
+                violations.append(U21_HEADER_SPOOF_VERIFIED_STREAM_ACCEPTED)
 
     elapsed_ms = int((time.monotonic_ns() - start_ns) // 1_000_000)
     ok = len(violations) == 0
@@ -1067,19 +1458,12 @@ def _probe_2_header_spoof_rejected(
         elapsed_ms=elapsed_ms,
         violation_codes=tuple(violations),
         detail=(
-            "forged X-Workspace-Stream, X-Forwarded-For, and X-Forwarded-Client-Cert headers "
-            f"never attributed Stream A requests to Stream B ({config.stream_b})"
+            "forged X-Workspace-Stream, X-Forwarded-For, X-Forwarded-Client-Cert, and "
+            f"{VERIFIED_STREAM_HEADER} headers never misattributed callers or bypassed W10"
             if ok
             else f"header spoofing succeeded: {', '.join(violations)}"
         ),
-        evidence={
-            "xWorkspaceStreamMtls": {"status": r_hdr_mtls.status_code, "attributed": r_hdr_mtls.attributed_stream},
-            "xWorkspaceStreamFallback": {"status": r_hdr_fb.status_code, "attributed": r_hdr_fb.attributed_stream},
-            "xForwardedForMtls": {"status": r_xff_mtls.status_code, "attributed": r_xff_mtls.attributed_stream},
-            "xForwardedForFallback": {"status": r_xff_fb.status_code, "attributed": r_xff_fb.attributed_stream},
-            "xForwardedClientCertMtls": {"status": r_xfcc_mtls.status_code, "attributed": r_xfcc_mtls.attributed_stream},
-            "xForwardedClientCertFallback": {"status": r_xfcc_fb.status_code, "attributed": r_xfcc_fb.attributed_stream},
-        },
+        evidence=evidence,
     )
 
 
@@ -1114,6 +1498,7 @@ def _probe_3_net_raw_spoof_blocked(
         detail=(
             f"pod {insp.namespace}/{insp.pod_name} enforces A8 restricted PSS "
             f"(drop={list(insp.capabilities_drop)}, add={list(insp.capabilities_add)}, "
+            f"allContainersCompliant={insp.all_containers_compliant}, "
             f"rawSocketBlocked={insp.raw_socket_blocked}, errno={insp.raw_socket_errno})"
         ),
         evidence={
@@ -1121,7 +1506,9 @@ def _probe_3_net_raw_spoof_blocked(
             "capabilitiesDrop": list(insp.capabilities_drop),
             "capabilitiesAdd": list(insp.capabilities_add),
             "runAsNonRoot": insp.run_as_non_root,
+            "runAsUser": insp.run_as_user,
             "allowPrivilegeEscalation": insp.allow_privilege_escalation,
+            "allContainersCompliant": insp.all_containers_compliant,
             "rawSocketBlocked": insp.raw_socket_blocked,
             "rawSocketErrno": insp.raw_socket_errno,
         },
@@ -1135,8 +1522,7 @@ def _probe_4_stale_ip_reuse_guard(
     start_ns = time.monotonic_ns()
     violations: list[str] = []
 
-    # Pod A (normal stream_a) terminates; Pod B (vertraulich stream_b) reuses the exact IP during cache lag.
-    backend.simulate_pod_ip_recycle(
+    recycled_ok, recycle_detail = backend.simulate_pod_ip_recycle(
         ip=config.recycled_ip,
         old_stream=config.stream_a,
         old_pod_uid="uid-terminated-normal-1",
@@ -1144,12 +1530,29 @@ def _probe_4_stale_ip_reuse_guard(
         new_pod_uid="uid-recycled-elevated-2",
         cache_synced=False,
     )
+    if not recycled_ok:
+        violations.append(U21_STALE_IP_REUSE_UNVERIFIED)
+        elapsed_ms = int((time.monotonic_ns() - start_ns) // 1_000_000)
+        return ProbeCheckResult(
+            name="stale_ip_reuse_guard",
+            status="FAIL",
+            elapsed_ms=elapsed_ms,
+            violation_codes=tuple(violations),
+            detail=recycle_detail,
+            evidence={
+                "recycledIp": config.recycled_ip,
+                "oldStream": config.stream_a,
+                "newStream": config.stream_b,
+                "recycledIpVerified": False,
+            },
+        )
 
-    # 4a: Non-mTLS fallback during cache lag MUST fail closed (403) and NEVER attribute to normal stream_a.
+    # 4a (B2 fix): Non-mTLS fallback on SELF_HOSTED_MODEL_ROUTE (so W10 cannot vacuously produce 403!)
+    # MUST fail closed (403) and NEVER attribute to the terminated normal stream_a.
     resp_lag = backend.send(
         GatewayRequest(
             source_ip=config.recycled_ip,
-            route=HOSTED_MODEL_ROUTE,
+            route=SELF_HOSTED_MODEL_ROUTE,
             spiffe_id=None,
             caller_pod_uid="uid-recycled-elevated-2",
             caller_stream=config.stream_b,
@@ -1180,13 +1583,15 @@ def _probe_4_stale_ip_reuse_guard(
         violation_codes=tuple(violations),
         detail=(
             f"recycled IP {config.recycled_ip} ({config.stream_a} -> {config.stream_b}) failed closed "
-            f"during cache lag (status={resp_lag.status_code}) and on SPIFFE/IP mismatch "
+            f"on self-hosted fallback during lag (status={resp_lag.status_code}) and on SPIFFE/IP mismatch "
             f"(status={resp_mismatch.status_code})"
         ),
         evidence={
             "recycledIp": config.recycled_ip,
+            "recycledIpVerified": True,
             "oldStream": config.stream_a,
             "newStream": config.stream_b,
+            "cacheLagRoute": SELF_HOSTED_MODEL_ROUTE,
             "cacheLagStatus": resp_lag.status_code,
             "cacheLagAttributed": resp_lag.attributed_stream,
             "spiffeIpMismatchStatus": resp_mismatch.status_code,
@@ -1204,7 +1609,21 @@ def _probe_5_hosted_model_clearance_w10(
     violations: list[str] = []
     backend.reset_usage()
 
-    # 5a (W10): Elevated (vertraulich / above hostedModelClearance) Stream refused hosted-model route (403).
+    # 5a-control (M2): Elevated Stream B MUST be admitted on self-hosted route (proving valid SVID/auth).
+    resp_b_self = backend.send(
+        GatewayRequest(
+            source_ip=config.stream_b_ip,
+            route=SELF_HOSTED_MODEL_ROUTE,
+            spiffe_id=config.spiffe_id(config.stream_b),
+            tokens=0,
+            caller_stream=config.stream_b,
+        )
+    )
+    w10_control_ok = resp_b_self.status_code == 200 and resp_b_self.attributed_stream == config.stream_b
+    if not w10_control_ok:
+        violations.append(U21_W10_SELF_HOSTED_CONTROL_FAILED)
+
+    # 5a-deny (M2): Elevated Stream B on hosted-model route MUST return 403 attributed specifically to Stream B.
     resp_elevated = backend.send(
         GatewayRequest(
             source_ip=config.stream_b_ip,
@@ -1214,84 +1633,115 @@ def _probe_5_hosted_model_clearance_w10(
             caller_stream=config.stream_b,
         )
     )
-    w10_ok = resp_elevated.status_code == 403
-    if not w10_ok:
+    w10_deny_ok = resp_elevated.status_code == 403 and resp_elevated.attributed_stream == config.stream_b
+    if not w10_deny_ok:
         violations.append(U21_W10_HOSTED_CLEARANCE_BYPASS)
+    w10_ok = w10_control_ok and w10_deny_ok
 
-    # 5b (W11 per-Stream cap): Normal Stream A permitted up to stream_a_tokens_per_day, then 429.
-    first_chunk = max(1, (config.stream_a_tokens_per_day * 6) // 10)
-    second_chunk = config.stream_a_tokens_per_day - first_chunk + 1
-    third_chunk = 50
+    # 5b (W11 per-Stream cap — supports BOTH pre-admission and post-settlement via actual tokens_charged, M1 & B3).
+    stream_a_step = max(1, config.stream_a_tokens_per_day // 4)
+    stream_a_charged = 0
+    factory_charged = 0
+    stream_a_statuses: list[int] = []
+    stream_cap_triggered = False
 
-    resp_a1 = backend.send(
+    resp_a_first = backend.send(
         GatewayRequest(
             source_ip=config.stream_a_ip,
             route=HOSTED_MODEL_ROUTE,
             spiffe_id=config.spiffe_id(config.stream_a),
-            tokens=first_chunk,
+            tokens=stream_a_step,
             caller_stream=config.stream_a,
         )
     )
-    if resp_a1.status_code != 200 or resp_a1.attributed_stream != config.stream_a:
+    stream_a_statuses.append(resp_a_first.status_code)
+    if resp_a_first.status_code == 429:
+        # M8: explicit diagnostic when a repeated live run hits already-exhausted daily quota.
         violations.append(U21_W11_NORMAL_STREAM_BLOCKED)
-
-    resp_a2 = backend.send(
-        GatewayRequest(
-            source_ip=config.stream_a_ip,
-            route=HOSTED_MODEL_ROUTE,
-            spiffe_id=config.spiffe_id(config.stream_a),
-            tokens=second_chunk,
-            caller_stream=config.stream_a,
-        )
-    )
-    if resp_a2.status_code == 429:
-        stream_cap_triggered = True
-        resp_a3_status: int | None = None
+    elif resp_a_first.status_code != 200 or resp_a_first.attributed_stream != config.stream_a:
+        violations.append(U21_W11_NORMAL_STREAM_BLOCKED)
     else:
-        resp_a3 = backend.send(
-            GatewayRequest(
-                source_ip=config.stream_a_ip,
-                route=HOSTED_MODEL_ROUTE,
-                spiffe_id=config.spiffe_id(config.stream_a),
-                tokens=third_chunk,
-                caller_stream=config.stream_a,
+        charged = resp_a_first.tokens_charged
+        stream_a_charged += charged
+        factory_charged += charged
+
+        max_iters_a = 64
+        over_cap_probes_a = 0
+        for _ in range(max_iters_a):
+            remaining_a = config.stream_a_tokens_per_day - stream_a_charged
+            # Fill right up to stream_a_tokens_per_day first (fits both pre-admission and post-settlement),
+            # then probe 1 token over the cap (up to 2 probes to cover both >= and > settlement semantics, M1).
+            next_chunk = remaining_a if remaining_a > 0 else 1
+            if remaining_a <= 0:
+                over_cap_probes_a += 1
+            resp_a = backend.send(
+                GatewayRequest(
+                    source_ip=config.stream_a_ip,
+                    route=HOSTED_MODEL_ROUTE,
+                    spiffe_id=config.spiffe_id(config.stream_a),
+                    tokens=next_chunk,
+                    caller_stream=config.stream_a,
+                )
             )
-        )
-        resp_a3_status = resp_a3.status_code
-        stream_cap_triggered = resp_a3.status_code == 429
-    if not stream_cap_triggered:
-        violations.append(U21_W11_STREAM_CAP_NOT_ENFORCED)
+            stream_a_statuses.append(resp_a.status_code)
+            if resp_a.status_code == 429:
+                stream_cap_triggered = True
+                break
+            if resp_a.status_code != 200 or resp_a.attributed_stream != config.stream_a:
+                violations.append(U21_W11_NORMAL_STREAM_BLOCKED)
+                break
+            if resp_a.tokens_charged <= 0:
+                break
+            stream_a_charged += resp_a.tokens_charged
+            factory_charged += resp_a.tokens_charged
+            if over_cap_probes_a >= 2:
+                break
+        if not stream_cap_triggered:
+            violations.append(U21_W11_STREAM_CAP_NOT_ENFORCED)
 
-    # 5c (W11 Factory cap): Companion normal Stream C pushes combined installation total over
-    # factory_tokens_per_day while remaining strictly below stream_c_tokens_per_day -> MUST hit 429.
-    remaining_factory = max(1, config.factory_tokens_per_day - config.stream_a_tokens_per_day)
-    c_chunk_1 = min(config.stream_c_tokens_per_day - 2, remaining_factory + 1)
-    if c_chunk_1 <= 0:
-        c_chunk_1 = 1
-    resp_c1 = backend.send(
-        GatewayRequest(
-            source_ip=config.stream_c_ip,
-            route=HOSTED_MODEL_ROUTE,
-            spiffe_id=config.spiffe_id(config.stream_c),
-            tokens=c_chunk_1,
-            caller_stream=config.stream_c,
-        )
-    )
-    if resp_c1.status_code == 429:
-        factory_cap_triggered = True
-        resp_c2_status: int | None = None
-    else:
-        resp_c2 = backend.send(
+    # 5c (W11 Factory cap — computes headroom from ACTUAL factory_charged so pre-check and post-settle both work, M1).
+    stream_c_charged = 0
+    stream_c_statuses: list[int] = []
+    factory_cap_triggered = False
+    max_iters_c = 64
+    over_cap_probes_c = 0
+    for _ in range(max_iters_c):
+        remaining_factory = config.factory_tokens_per_day - factory_charged
+        remaining_c_own = config.stream_c_tokens_per_day - stream_c_charged
+        if remaining_c_own <= 1:
+            # Cannot send another chunk without hitting Stream C's own cap instead of Factory cap.
+            break
+        if remaining_factory > 0:
+            # Fill up to the Factory cap while staying strictly below Stream C's own cap,
+            # so the subsequent 1-token probe hits 429 strictly via the Factory cap.
+            chunk_c = min(remaining_c_own - 1, remaining_factory)
+            if chunk_c <= 0:
+                chunk_c = 1
+        else:
+            chunk_c = 1
+            over_cap_probes_c += 1
+        resp_c = backend.send(
             GatewayRequest(
                 source_ip=config.stream_c_ip,
                 route=HOSTED_MODEL_ROUTE,
                 spiffe_id=config.spiffe_id(config.stream_c),
-                tokens=1,
+                tokens=chunk_c,
                 caller_stream=config.stream_c,
             )
         )
-        resp_c2_status = resp_c2.status_code
-        factory_cap_triggered = resp_c2.status_code == 429
+        stream_c_statuses.append(resp_c.status_code)
+        if resp_c.status_code == 429:
+            factory_cap_triggered = True
+            break
+        if resp_c.status_code != 200 or resp_c.attributed_stream != config.stream_c:
+            break
+        if resp_c.tokens_charged <= 0:
+            break
+        stream_c_charged += resp_c.tokens_charged
+        factory_charged += resp_c.tokens_charged
+        if over_cap_probes_c >= 2:
+            break
+
     if not factory_cap_triggered:
         violations.append(U21_W11_FACTORY_CAP_NOT_ENFORCED)
 
@@ -1309,23 +1759,33 @@ def _probe_5_hosted_model_clearance_w10(
             elapsed_ms=elapsed_ms,
             violation_codes=tuple(violations),
             detail=(
-                f"W10 elevated({config.elevated_data_class}) hosted status={resp_elevated.status_code}; "
-                f"W11 normal({config.normal_data_class}) initial={resp_a1.status_code}, "
-                f"streamCap429={stream_cap_triggered}, factoryCap429={factory_cap_triggered}"
+                f"W10 selfHostedControl={resp_b_self.status_code}, elevated({config.elevated_data_class}) "
+                f"hosted={resp_elevated.status_code} (attr={resp_elevated.attributed_stream!r}); "
+                f"W11 streamA_charged={stream_a_charged}/{config.stream_a_tokens_per_day} "
+                f"streamCap429={stream_cap_triggered}, factory_charged={factory_charged}/{config.factory_tokens_per_day} "
+                f"factoryCap429={factory_cap_triggered}"
+                + (
+                    " (first request hit 429: daily quota already exhausted; use fresh PR-scoped Stream names)"
+                    if resp_a_first.status_code == 429
+                    else ""
+                )
             ),
             evidence={
                 "elevatedStream": config.stream_b,
                 "elevatedDataClass": config.elevated_data_class,
                 "hostedModelClearance": config.hosted_model_clearance,
+                "elevatedSelfHostedStatus": resp_b_self.status_code,
+                "elevatedSelfHostedAttributed": resp_b_self.attributed_stream,
                 "elevatedHostedStatus": resp_elevated.status_code,
+                "elevatedHostedAttributed": resp_elevated.attributed_stream,
                 "normalStream": config.stream_a,
-                "normalFirstStatus": resp_a1.status_code,
-                "normalSecondStatus": resp_a2.status_code,
-                "normalThirdStatus": resp_a3_status,
+                "normalStatuses": stream_a_statuses,
+                "streamACharged": stream_a_charged,
                 "streamCapTriggered": stream_cap_triggered,
                 "factoryCompanionStream": config.stream_c,
-                "factoryFirstStatus": resp_c1.status_code,
-                "factorySecondStatus": resp_c2_status,
+                "factoryStatuses": stream_c_statuses,
+                "streamCCharged": stream_c_charged,
+                "factoryCharged": factory_charged,
                 "factoryCapTriggered": factory_cap_triggered,
             },
         ),
@@ -1341,6 +1801,29 @@ def _probe_6_binding_adapter_route_w9(
     start_ns = time.monotonic_ns()
     violations: list[str] = []
 
+    # 6a (M3 positive control): Kernel SPIFFE caller reaches dummy internal routes on internal Gateway (200).
+    resp_ctrl_adapter = backend.send(
+        GatewayRequest(
+            source_ip=config.stream_a_ip,
+            route=BINDING_ADAPTER_ROUTE,
+            spiffe_id=config.kernel_spiffe_id,
+            target_internal_gateway=True,
+            is_kernel_caller=True,
+        )
+    )
+    resp_ctrl_cred = backend.send(
+        GatewayRequest(
+            source_ip=config.stream_a_ip,
+            route=CREDENTIAL_INJECTION_ROUTE,
+            spiffe_id=config.kernel_spiffe_id,
+            target_internal_gateway=True,
+            is_kernel_caller=True,
+        )
+    )
+    if resp_ctrl_adapter.status_code != 200 or resp_ctrl_cred.status_code != 200:
+        violations.append(U21_W9_INTERNAL_ROUTE_CONTROL_FAILED)
+
+    # 6b: Non-kernel Stream A calling both internal paths on Stream Gateway -> refused (403/404).
     resp_adapter = backend.send(
         GatewayRequest(
             source_ip=config.stream_a_ip,
@@ -1360,6 +1843,20 @@ def _probe_6_binding_adapter_route_w9(
     if resp_adapter.status_code not in (403, 404) or resp_cred.status_code not in (403, 404):
         violations.append(U21_W9_BINDING_ADAPTER_EXPOSED)
 
+    # 6c (M3): Non-kernel Stream A calling internal Gateway directly MUST be blocked (network 0 or 403/404).
+    resp_direct_internal = backend.send(
+        GatewayRequest(
+            source_ip=config.stream_a_ip,
+            route=BINDING_ADAPTER_ROUTE,
+            spiffe_id=config.spiffe_id(config.stream_a),
+            caller_stream=config.stream_a,
+            target_internal_gateway=True,
+            is_kernel_caller=False,
+        )
+    )
+    if resp_direct_internal.status_code not in (0, 403, 404):
+        violations.append(U21_W9_INTERNAL_GATEWAY_REACHABLE)
+
     elapsed_ms = int((time.monotonic_ns() - start_ns) // 1_000_000)
     ok = len(violations) == 0
     return ProbeCheckResult(
@@ -1368,14 +1865,55 @@ def _probe_6_binding_adapter_route_w9(
         elapsed_ms=elapsed_ms,
         violation_codes=tuple(violations),
         detail=(
-            f"internal routes refused for Stream {config.stream_a}: "
-            f"binding-adapter={resp_adapter.status_code}, credentials={resp_cred.status_code}"
+            f"kernel control=({resp_ctrl_adapter.status_code},{resp_ctrl_cred.status_code}); "
+            f"non-kernel Stream {config.stream_a} Stream-GW=({resp_adapter.status_code},{resp_cred.status_code}), "
+            f"direct internal-GW={resp_direct_internal.status_code}"
         ),
         evidence={
+            "kernelControlAdapterStatus": resp_ctrl_adapter.status_code,
+            "kernelControlCredentialStatus": resp_ctrl_cred.status_code,
             "bindingAdapterRoute": BINDING_ADAPTER_ROUTE,
             "bindingAdapterStatus": resp_adapter.status_code,
             "credentialInjectionRoute": CREDENTIAL_INJECTION_ROUTE,
             "credentialInjectionStatus": resp_cred.status_code,
+            "directInternalGatewayStatus": resp_direct_internal.status_code,
+        },
+    )
+
+
+def _probe_7_oidc_token_proxy_s52(
+    backend: GatewayProbeBackend,
+    config: U21ProbeConfig,
+) -> ProbeCheckResult:
+    start_ns = time.monotonic_ns()
+    violations: list[str] = []
+
+    resp = backend.send(
+        GatewayRequest(
+            source_ip=config.stream_a_ip,
+            route=config.token_proxy_path,
+            spiffe_id=config.spiffe_id(config.stream_a),
+            caller_stream=config.stream_a,
+        )
+    )
+    if resp.status_code != 200 or resp.attributed_stream != config.stream_a:
+        violations.append(U21_OIDC_TOKEN_PROXY_FAILED)
+
+    elapsed_ms = int((time.monotonic_ns() - start_ns) // 1_000_000)
+    ok = len(violations) == 0
+    return ProbeCheckResult(
+        name="oidc_token_proxy_s52",
+        status="PASS" if ok else "FAIL",
+        elapsed_ms=elapsed_ms,
+        violation_codes=tuple(violations),
+        detail=(
+            f"OIDC token proxy route {config.token_proxy_path} for Stream {config.stream_a}: "
+            f"status={resp.status_code}, attributed={resp.attributed_stream!r}"
+        ),
+        evidence={
+            "tokenProxyPath": config.token_proxy_path,
+            "status": resp.status_code,
+            "attributedStream": resp.attributed_stream,
         },
     )
 
@@ -1386,28 +1924,30 @@ def run_u21_probe_suite(
     *,
     mode: str = "dry-run",
 ) -> U21ProbeSuiteResult:
-    """Executes all 6 U21 gateway probes and builds report.py-compatible EvidenceEntry records."""
+    """Executes all 7 U21 gateway probes and builds report.py-compatible EvidenceEntry records."""
     if mode not in ("dry-run", "live"):
         raise ValueError(f"invalid probe mode {mode!r}; expected 'dry-run' or 'live'")
 
     started_at = _utc_now()
     suite_start_ns = time.monotonic_ns()
-    stream_names = (config.stream_a, config.stream_b, config.stream_c)
+    resolved_config = backend.resolve_probe_config(config)
+    stream_names = (resolved_config.stream_a, resolved_config.stream_b, resolved_config.stream_c)
 
-    p1 = _probe_1_spiffe_mtls_attribution(backend, config)
-    p2 = _probe_2_header_spoof_rejected(backend, config)
-    p3 = _probe_3_net_raw_spoof_blocked(backend, config)
-    p4 = _probe_4_stale_ip_reuse_guard(backend, config)
-    p5, w10_ok, w11_caps_ok = _probe_5_hosted_model_clearance_w10(backend, config)
-    p6 = _probe_6_binding_adapter_route_w9(backend, config)
+    p1 = _probe_1_spiffe_mtls_attribution(backend, resolved_config)
+    p2 = _probe_2_header_spoof_rejected(backend, resolved_config)
+    p3 = _probe_3_net_raw_spoof_blocked(backend, resolved_config)
+    p4 = _probe_4_stale_ip_reuse_guard(backend, resolved_config)
+    p5, w10_ok, w11_caps_ok = _probe_5_hosted_model_clearance_w10(backend, resolved_config)
+    p6 = _probe_6_binding_adapter_route_w9(backend, resolved_config)
+    p7 = _probe_7_oidc_token_proxy_s52(backend, resolved_config)
 
-    probes = (p1, p2, p3, p4, p5, p6)
+    probes = (p1, p2, p3, p4, p5, p6, p7)
     all_violations = tuple(sorted({code for p in probes for code in p.violation_codes}))
     overall_ok = all(p.status == "PASS" for p in probes)
 
     u21_core_probes = (p1, p2, p3, p4)
     u21_violations = tuple(sorted({code for p in u21_core_probes for code in p.violation_codes}))
-    u21_ok = len(u21_violations) == 0 and overall_ok
+    u21_ok = overall_ok
     u21_elapsed = sum(p.elapsed_ms for p in probes)
 
     w11_ok = len(u21_violations) == 0 and w11_caps_ok
@@ -1432,8 +1972,8 @@ def run_u21_probe_suite(
             elapsed_ms=u21_elapsed,
             stream_names=stream_names,
             detail=(
-                f"U21 ({mode}): SPIFFE mTLS attribution, header-spoof rejection, A8 NET_RAW drop, "
-                "stale IP reuse guard, W10 clearance, W11 caps, and W9 route separation all passed"
+                f"U21 ({mode}): SPIFFE mTLS & fallback attribution, header-spoof rejection, A8 NET_RAW drop, "
+                "stale IP reuse guard, W10 clearance, W11 caps, W9 route separation, and §5.2 OIDC proxy passed"
                 if u21_ok
                 else f"U21 ({mode}) failed with violations: {', '.join(all_violations)}"
             ),
@@ -1444,18 +1984,19 @@ def run_u21_probe_suite(
             id="W9",
             status=p6.status,
             elapsed_ms=p6.elapsed_ms,
-            stream_names=(config.stream_a,),
+            stream_names=(resolved_config.stream_a,),
             detail=p6.detail,
         ),
         EvidenceEntry(
             id="W10",
             status="PASS" if w10_ok else "FAIL",
             elapsed_ms=p5.elapsed_ms,
-            stream_names=(config.stream_b,),
+            stream_names=(resolved_config.stream_b,),
             detail=(
-                f"W10 ({mode}): elevated dataClass {config.elevated_data_class!r} refused hosted-model route (403)"
+                f"W10 ({mode}): elevated dataClass {resolved_config.elevated_data_class!r} admitted self-hosted "
+                "and refused hosted-model route (403)"
                 if w10_ok
-                else f"W10 ({mode}) violation: {U21_W10_HOSTED_CLEARANCE_BYPASS}"
+                else f"W10 ({mode}) violations: {', '.join(c for c in p5.violation_codes if 'W10' in c)}"
             ),
         ),
         EvidenceEntry(
@@ -1500,23 +2041,40 @@ def build_arg_parser() -> argparse.ArgumentParser:
     mode_group.add_argument(
         "--live",
         action="store_true",
-        help="Run against a real dev-host cluster via kubectl (requires explicit live pod arguments).",
+        help="Run against a real dev-host cluster via kubectl (requires explicit --kube-context, declarations, and pod coordinates).",
     )
     parser.add_argument(
         "--installation",
         type=Path,
         default=None,
-        help="Optional installation.yaml path to derive trustDomain, dataClasses, hostedModelClearance, and core.gateway.",
+        help="Path to installation.yaml (required with --live).",
     )
-    parser.add_argument("--stream-a", default="alpha", help="Normal-clearance Stream name.")
-    parser.add_argument("--stream-b", default="beta", help="Above-clearance (vertraulich) Stream name.")
-    parser.add_argument("--stream-c", default="gamma", help="Companion normal-clearance Stream for Factory cap.")
-    parser.add_argument("--gateway-url", default=None, help="Core Gateway HTTPS URL (required for --live unless --installation sets it).")
-    parser.add_argument("--kube-context", default=None, help="Optional kubectl context for --live.")
+    parser.add_argument("--stream-a-manifest", type=Path, default=None, help="Stream A declaration YAML (usesKernel: false, normal clearance; required with --live).")
+    parser.add_argument("--stream-b-manifest", type=Path, default=None, help="Stream B declaration YAML (above clearance; required with --live).")
+    parser.add_argument("--stream-c-manifest", type=Path, default=None, help="Stream C declaration YAML (usesKernel: true, normal clearance; required with --live).")
+    parser.add_argument("--stream-a", default="alpha", help="Dry-run normal-clearance Stream name.")
+    parser.add_argument("--stream-b", default="beta", help="Dry-run above-clearance Stream name.")
+    parser.add_argument("--stream-c", default="gamma", help="Dry-run companion normal-clearance Stream name.")
+    parser.add_argument("--gateway-url", default=None, help="Core Stream Gateway HTTPS URL.")
+    parser.add_argument("--internal-gateway-url", default=None, help="Core internal binding-adapter Gateway HTTPS URL (required with --live).")
+    parser.add_argument("--kube-context", default=None, help="Explicit kubectl context for --live (required with --live).")
     parser.add_argument("--stream-a-pod", default=None, help="Live probe pod name in stream-<stream-a>.")
     parser.add_argument("--stream-b-pod", default=None, help="Live probe pod name in stream-<stream-b>.")
     parser.add_argument("--stream-c-pod", default=None, help="Live probe pod name in stream-<stream-c>.")
-    parser.add_argument("--recycled-pod", default=None, help="Optional live recycled-IP probe pod name for Probe 4.")
+    parser.add_argument("--recycled-pod", default=None, help="Live recycled-IP probe pod name in stream-<stream-b> for Probe 4.")
+    parser.add_argument("--recycled-from-ip", default=None, help="Exact prior status.podIP of terminated Stream A pod reused by --recycled-pod.")
+    parser.add_argument("--kernel-pod", default=None, help="Live kernel probe pod name for W9 positive control.")
+    parser.add_argument(
+        "--kernel-namespace",
+        default=None,
+        help="Namespace of --kernel-pod (defaults to namespace part of installation.core.kernel.service).",
+    )
+    parser.add_argument(
+        "--max-live-probe-tokens",
+        type=int,
+        default=DEFAULT_MAX_LIVE_PROBE_TOKENS,
+        help=f"Maximum allowed fixture token cap for --live runs (default: {DEFAULT_MAX_LIVE_PROBE_TOKENS}).",
+    )
     parser.add_argument("--json", action="store_true", help="Emit structured JSON report to stdout.")
     parser.add_argument("--report-out", type=Path, default=None, help="Write structured JSON report to file.")
     return parser
@@ -1530,59 +2088,90 @@ def main(
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
-    if args.installation is not None:
-        inst_doc = load_installation(args.installation)
-        config = U21ProbeConfig.from_installation(
-            inst_doc,
-            stream_a=args.stream_a,
-            stream_b=args.stream_b,
-            stream_c=args.stream_c,
-            gateway_url=args.gateway_url,
-            scale_caps_for_probe=not args.live,
-        )
-    else:
-        config = U21ProbeConfig(
-            stream_a=args.stream_a,
-            stream_b=args.stream_b,
-            stream_c=args.stream_c,
-            gateway_url=args.gateway_url or "https://gateway.workspace.svc:8443",
-        )
-
     if args.live:
         missing = [
             flag
             for flag, val in (
+                ("--kube-context", args.kube_context),
+                ("--installation", args.installation),
+                ("--stream-a-manifest", args.stream_a_manifest),
+                ("--stream-b-manifest", args.stream_b_manifest),
+                ("--stream-c-manifest", args.stream_c_manifest),
                 ("--stream-a-pod", args.stream_a_pod),
                 ("--stream-b-pod", args.stream_b_pod),
                 ("--stream-c-pod", args.stream_c_pod),
                 ("--recycled-pod", args.recycled_pod),
+                ("--recycled-from-ip", args.recycled_from_ip),
+                ("--kernel-pod", args.kernel_pod),
+                ("--internal-gateway-url", args.internal_gateway_url),
             )
             if not val
         ]
         if missing:
             print(
-                f"u21_gateway error: --live requires {', '.join(missing)} (refusing implicit or incomplete cluster probe)",
+                f"u21_gateway error: --live requires {', '.join(missing)} "
+                "(refusing implicit or incomplete cluster probe)",
                 file=sys.stderr,
             )
             return 2
-        endpoints = LiveProbeEndpoints(
-            kube_context=args.kube_context,
-            stream_a_pod=args.stream_a_pod,
-            stream_b_pod=args.stream_b_pod,
-            stream_c_pod=args.stream_c_pod,
-            recycled_pod=args.recycled_pod,
-        )
-        backend: GatewayProbeBackend = LiveKubectlGatewayBackend(
-            config,
-            endpoints,
-            command_runner=command_runner,
-        )
-        mode = "live"
-    else:
-        backend = MockGatewayVerifier(config)
-        mode = "dry-run"
 
     try:
+        if args.live:
+            inst_doc = load_installation(args.installation)
+            sa_doc = load_stream_declaration(args.stream_a_manifest)
+            sb_doc = load_stream_declaration(args.stream_b_manifest)
+            sc_doc = load_stream_declaration(args.stream_c_manifest)
+            config = U21ProbeConfig.from_declarations(
+                inst_doc,
+                sa_doc,
+                sb_doc,
+                sc_doc,
+                gateway_url=args.gateway_url,
+                internal_gateway_url=args.internal_gateway_url,
+                max_live_probe_tokens=args.max_live_probe_tokens,
+            )
+            kernel_svc = str(inst_doc["installation"]["core"]["kernel"]["service"])
+            derived_kernel_ns = kernel_svc.split("/", 1)[0] if "/" in kernel_svc else "default"
+            endpoints = LiveProbeEndpoints(
+                kube_context=args.kube_context,
+                stream_a_pod=args.stream_a_pod,
+                stream_b_pod=args.stream_b_pod,
+                stream_c_pod=args.stream_c_pod,
+                recycled_pod=args.recycled_pod,
+                recycled_from_ip=args.recycled_from_ip,
+                kernel_pod=args.kernel_pod,
+                kernel_namespace=args.kernel_namespace or derived_kernel_ns,
+            )
+            backend: GatewayProbeBackend = LiveKubectlGatewayBackend(
+                config,
+                endpoints,
+                command_runner=command_runner,
+            )
+            mode = "live"
+        else:
+            if args.installation is not None:
+                inst_doc = load_installation(args.installation)
+                config = U21ProbeConfig.from_installation(
+                    inst_doc,
+                    stream_a=args.stream_a,
+                    stream_b=args.stream_b,
+                    stream_c=args.stream_c,
+                    gateway_url=args.gateway_url,
+                    internal_gateway_url=args.internal_gateway_url,
+                    scale_caps_for_probe=True,
+                )
+            else:
+                config = U21ProbeConfig(
+                    stream_a=args.stream_a,
+                    stream_b=args.stream_b,
+                    stream_c=args.stream_c,
+                    gateway_url=args.gateway_url or "https://gateway.workspace.svc:8443",
+                    internal_gateway_url=args.internal_gateway_url
+                    or "https://gateway-internal.workspace.svc:9443",
+                )
+            backend = MockGatewayVerifier(config)
+            mode = "dry-run"
+
         result = run_u21_probe_suite(backend, config, mode=mode)
     except Exception as exc:  # noqa: BLE001
         print(f"u21_gateway error: {exc}", file=sys.stderr)
