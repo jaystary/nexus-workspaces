@@ -14,8 +14,9 @@ from typing import Any, Mapping, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_KERNEL_PIN_PATH = REPO_ROOT / "fixtures" / "kernel-contract" / "kernel-pin.json"
-PINNED_KERNEL_COMMIT = "1f316013a3f1f4fe7a1b770642802fa58a96535a"
-PINNED_KERNEL_SHORT = "1f31601"
+DEFAULT_KERNEL_HANDOVER_ROOT = Path("/opt/nexus-kernel")
+PINNED_KERNEL_COMMIT = "b19812433afc21b5b7b46a80906d3fd7694a706a"
+PINNED_KERNEL_SHORT = "b1981243"
 PINNED_VCLUSTER_VERSION = "0.37.7"
 
 VALID_MODES: frozenset[str] = frozenset({"dual", "standalone", "kernel"})
@@ -48,6 +49,7 @@ def load_kernel_pin(pin_path: Path | None = None) -> dict[str, Any]:
         ("openapi.sha256", oa.get("sha256")),
         ("openapi.subset_sha256", oa.get("subset_sha256")),
         ("binaries.kernel_node_sha256", bins.get("kernel_node_sha256")),
+        ("binaries.kernel_worker_sha256", bins.get("kernel_worker_sha256")),
         ("binaries.key_stand_in_sha256", bins.get("key_stand_in_sha256")),
     ):
         if not isinstance(val, str) or not HEX64_RE.fullmatch(val):
@@ -61,6 +63,7 @@ class KernelPinMeasurement:
 
     pinned_commit: str
     kernel_node_sha256: str = ""
+    kernel_worker_sha256: str = ""
     key_stand_in_sha256: str = ""
     openapi_sha256: str = ""
     subset_sha256: str = ""
@@ -71,6 +74,7 @@ class KernelPinMeasurement:
         return {
             "pinnedCommit": self.pinned_commit,
             "kernelNodeSha256": self.kernel_node_sha256,
+            "kernelWorkerSha256": self.kernel_worker_sha256,
             "keyStandInSha256": self.key_stand_in_sha256,
             "openapiSha256": self.openapi_sha256,
             "subsetSha256": self.subset_sha256,
@@ -83,9 +87,12 @@ def measure_and_verify_kernel_pin(
     *,
     pin_path: Path | None = None,
     kernel_node_bin: Path | None = None,
+    kernel_worker_bin: Path | None = None,
     key_stand_in_bin: Path | None = None,
     openapi_json: Path | None = None,
     require_binaries: bool = False,
+    require_worker: bool = False,
+    require_openapi: bool = False,
 ) -> KernelPinMeasurement:
     """Measures real SHA-256 digests of kernel artifacts against `kernel-pin.json` (fail-closed)."""
     target = pin_path or DEFAULT_KERNEL_PIN_PATH
@@ -121,6 +128,7 @@ def measure_and_verify_kernel_pin(
             errors.append(f"openapi.subset_sha256 mismatch: expected {oa['subset_sha256']}, got {subset_sha}")
 
     kn_sha = ""
+    kw_sha = ""
     ks_sha = ""
     oa_sha = ""
 
@@ -133,6 +141,16 @@ def measure_and_verify_kernel_pin(
                 errors.append(f"kernel_node_sha256 mismatch: expected {bins['kernel_node_sha256']}, got {kn_sha}")
     elif require_binaries:
         errors.append("kernel_node_bin not provided")
+
+    if kernel_worker_bin is not None:
+        if not kernel_worker_bin.is_file():
+            errors.append("kernel_worker_bin does not exist")
+        else:
+            kw_sha = sha256_file(kernel_worker_bin)
+            if kw_sha != bins["kernel_worker_sha256"]:
+                errors.append(f"kernel_worker_sha256 mismatch: expected {bins['kernel_worker_sha256']}, got {kw_sha}")
+    elif require_worker:
+        errors.append("kernel_worker_bin not provided")
 
     if key_stand_in_bin is not None:
         if not key_stand_in_bin.is_file():
@@ -151,16 +169,56 @@ def measure_and_verify_kernel_pin(
             oa_sha = sha256_file(openapi_json)
             if oa_sha != oa["sha256"]:
                 errors.append(f"openapi.sha256 mismatch: expected {oa['sha256']}, got {oa_sha}")
+    elif require_openapi:
+        errors.append("openapi_json not provided")
 
     return KernelPinMeasurement(
         pinned_commit=commit,
         kernel_node_sha256=kn_sha,
+        kernel_worker_sha256=kw_sha,
         key_stand_in_sha256=ks_sha,
         openapi_sha256=oa_sha,
         subset_sha256=subset_sha,
         verified=len(errors) == 0,
         errors=tuple(errors),
     )
+
+
+def resolve_kernel_artifacts(
+    config: E2eConfig,
+    *,
+    allow_default_handover_dir: bool = True,
+) -> tuple[Path | None, Path | None, Path | None, Path | None, Path | None]:
+    """Resolves (handover_dir, kernel_node, key_stand_in, kernel_worker, openapi_json) from config and kernel-pin.json."""
+    handover_dir: Path | None = config.kernel_handover_dir
+    if handover_dir is None and allow_default_handover_dir and config.kernel_node_bin is None and config.key_stand_in_bin is None:
+        try:
+            pin = load_kernel_pin(config.kernel_pin_path)
+            root = Path(str((pin.get("binaries") or {}).get("handover_root") or DEFAULT_KERNEL_HANDOVER_ROOT))
+            commit = str(pin["commit"])
+        except Exception:  # noqa: BLE001
+            root = DEFAULT_KERNEL_HANDOVER_ROOT
+            commit = PINNED_KERNEL_COMMIT
+        candidate = root / commit
+        if candidate.is_dir():
+            handover_dir = candidate
+
+    kn = config.kernel_node_bin or (handover_dir / "kernel-node" if handover_dir is not None else None)
+    ks = config.key_stand_in_bin or (handover_dir / "key-stand-in" if handover_dir is not None else None)
+
+    kw = config.kernel_worker_bin
+    if kw is None and handover_dir is not None:
+        kw = handover_dir / "kernel-worker"
+    elif kw is None and kn is not None and (kn.parent / "kernel-worker").is_file():
+        kw = kn.parent / "kernel-worker"
+
+    oa = config.openapi_json
+    if oa is None and handover_dir is not None:
+        oa = handover_dir / "openapi.json"
+    elif oa is None and kn is not None and (kn.parent / "openapi.json").is_file():
+        oa = kn.parent / "openapi.json"
+
+    return handover_dir, kn, ks, kw, oa
 
 
 @dataclass(frozen=True)
@@ -171,7 +229,9 @@ class E2eConfig:
     namespace: str = ""
     kube_context: str | None = None
     controller_bin: Path | None = None
+    kernel_handover_dir: Path | None = None
     kernel_node_bin: Path | None = None
+    kernel_worker_bin: Path | None = None
     key_stand_in_bin: Path | None = None
     openapi_json: Path | None = None
     kernel_pin_path: Path | None = None
@@ -422,11 +482,13 @@ class DualPlaneE2eReport:
         return json.dumps(self.to_dict(), indent=2, sort_keys=False) + "\n"
 
     def format_summary(self) -> str:
-        pin_info = f"kernel_pin={self.pinned_kernel_commit[:7]}"
+        pin_info = f"kernel_pin={self.pinned_kernel_commit[:8]}"
         if self.kernel_pin is not None:
             pin_info += f" verified={self.kernel_pin.verified}"
             if self.kernel_pin.kernel_node_sha256:
                 pin_info += f" node_sha={self.kernel_pin.kernel_node_sha256[:12]}"
+            if self.kernel_pin.kernel_worker_sha256:
+                pin_info += f" worker_sha={self.kernel_pin.kernel_worker_sha256[:12]}"
             if self.kernel_pin.key_stand_in_sha256:
                 pin_info += f" standin_sha={self.kernel_pin.key_stand_in_sha256[:12]}"
         lines = [

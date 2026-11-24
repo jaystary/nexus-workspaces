@@ -75,13 +75,34 @@ check-rust:
 
 # Live binary integration verification of ALL 5 controller kernel calls (`gate`, `usage-append`,
 # `stream-open`, `stream-quiesce`, `stream-resume`) over real TLS 1.3 SPIFFE X.509-SVID mTLS
-# against compiled `nexus_v2@1f31601` `kernel-node` and `key-stand-in` binaries (kept outside
-# `pre-ci` so `pre-ci` stays strictly offline per AGENTS.md; verifies `NEXUS_V2_OPENAPI_JSON`
-# SHA-256 against `fixtures/kernel-contract/kernel-pin.json` when set).
+# against handed-over `nexus_v2@b1981243` binaries (defaults to `/opt/nexus-kernel/<pinned_commit>`
+# when present, or explicit `KERNEL_HANDOVER_DIR` / `NEXUS_LIVE_*` paths; kept outside `pre-ci` so
+# `pre-ci` stays strictly offline per AGENTS.md; verifies all binary and `openapi.json` SHA-256
+# digests against `fixtures/kernel-contract/kernel-pin.json` fail-closed before execution).
+KERNEL_HANDOVER_DIR ?=
+export KERNEL_HANDOVER_DIR
 verify-kernel-live:
 	@set -eu; \
+	hdir="$${KERNEL_HANDOVER_DIR:-}"; \
+	if [ -n "$$hdir" ] && [ ! -d "$$hdir" ]; then \
+		printf 'error: KERNEL_HANDOVER_DIR does not exist: %s\n' "$$hdir" >&2; \
+		exit 1; \
+	fi; \
+	if [ -z "$$hdir" ] && [ -z "$${NEXUS_LIVE_KERNEL_NODE_BIN:-}" ] && [ -z "$${NEXUS_LIVE_KEY_STAND_IN_BIN:-}" ]; then \
+		candidate=$$(python3 -c 'import json, pathlib; p = json.loads(pathlib.Path("fixtures/kernel-contract/kernel-pin.json").read_text(encoding="utf-8")); print(pathlib.Path((p.get("binaries") or {}).get("handover_root", "/opt/nexus-kernel")) / p["commit"])'); \
+		if [ -d "$$candidate" ]; then \
+			hdir="$$candidate"; \
+		fi; \
+	fi; \
+	if [ -n "$$hdir" ]; then \
+		export KERNEL_HANDOVER_DIR="$$hdir"; \
+		export NEXUS_LIVE_KERNEL_NODE_BIN="$${NEXUS_LIVE_KERNEL_NODE_BIN:-$$hdir/kernel-node}"; \
+		export NEXUS_LIVE_KERNEL_WORKER_BIN="$${NEXUS_LIVE_KERNEL_WORKER_BIN:-$$hdir/kernel-worker}"; \
+		export NEXUS_LIVE_KEY_STAND_IN_BIN="$${NEXUS_LIVE_KEY_STAND_IN_BIN:-$$hdir/key-stand-in}"; \
+		export NEXUS_V2_OPENAPI_JSON="$${NEXUS_V2_OPENAPI_JSON:-$$hdir/openapi.json}"; \
+	fi; \
 	if [ -z "$${NEXUS_LIVE_KERNEL_NODE_BIN:-}" ] || [ -z "$${NEXUS_LIVE_KEY_STAND_IN_BIN:-}" ]; then \
-		printf 'error: set NEXUS_LIVE_KERNEL_NODE_BIN and NEXUS_LIVE_KEY_STAND_IN_BIN (and optional NEXUS_V2_OPENAPI_JSON)\n' >&2; \
+		printf 'error: set KERNEL_HANDOVER_DIR (or NEXUS_LIVE_KERNEL_NODE_BIN and NEXUS_LIVE_KEY_STAND_IN_BIN)\n' >&2; \
 		exit 1; \
 	fi; \
 	cargo test --manifest-path controller/Cargo.toml --test kernel_wire_contract live_kernel_node_gate_end_to_end -- --ignored --nocapture
@@ -118,8 +139,14 @@ e2e-sandbox:
 		fi; \
 	fi; \
 	set -- --mode "$${E2E_MODE:-dual}" --namespace "$$ns"; \
+	if [ -n "$${KERNEL_HANDOVER_DIR:-}" ]; then \
+		set -- "$$@" --kernel-handover-dir "$$KERNEL_HANDOVER_DIR"; \
+	fi; \
 	if [ -n "$${NEXUS_LIVE_KERNEL_NODE_BIN:-}" ]; then \
 		set -- "$$@" --kernel-node-bin "$$NEXUS_LIVE_KERNEL_NODE_BIN"; \
+	fi; \
+	if [ -n "$${NEXUS_LIVE_KERNEL_WORKER_BIN:-}" ]; then \
+		set -- "$$@" --kernel-worker-bin "$$NEXUS_LIVE_KERNEL_WORKER_BIN"; \
 	fi; \
 	if [ -n "$${NEXUS_LIVE_KEY_STAND_IN_BIN:-}" ]; then \
 		set -- "$$@" --key-stand-in-bin "$$NEXUS_LIVE_KEY_STAND_IN_BIN"; \

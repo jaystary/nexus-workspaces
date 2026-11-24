@@ -4,16 +4,28 @@ name: kernel-live
 on:
   workflow_dispatch:
     inputs:
+      kernel_handover_dir:
+        description: "Optional path on runner to handed-over kernel build directory (defaults to /opt/nexus-kernel/<pinned_commit> when binary inputs are omitted)"
+        required: false
+        default: ""
+        type: string
       kernel_node_bin:
-        description: "Path on runner to pre-built nexus_v2 kernel-node binary"
-        required: true
+        description: "Optional explicit path on runner to pre-built nexus_v2 kernel-node binary"
+        required: false
+        default: ""
+        type: string
+      kernel_worker_bin:
+        description: "Optional explicit path on runner to pre-built nexus_v2 kernel-worker binary"
+        required: false
+        default: ""
         type: string
       key_stand_in_bin:
-        description: "Path on runner to pre-built nexus_v2 key-stand-in binary"
-        required: true
+        description: "Optional explicit path on runner to pre-built nexus_v2 key-stand-in binary"
+        required: false
+        default: ""
         type: string
       openapi_json:
-        description: "Optional path on runner to nexus_v2 kernel-node/openapi.json for pin hash check"
+        description: "Optional path on runner to nexus_v2 openapi.json for pin hash check"
         required: false
         default: ""
         type: string
@@ -29,11 +41,21 @@ on:
         type: string
   workflow_call:
     inputs:
+      kernel_handover_dir:
+        required: false
+        default: ""
+        type: string
       kernel_node_bin:
-        required: true
+        required: false
+        default: ""
+        type: string
+      kernel_worker_bin:
+        required: false
+        default: ""
         type: string
       key_stand_in_bin:
-        required: true
+        required: false
+        default: ""
         type: string
       openapi_json:
         required: false
@@ -61,7 +83,9 @@ jobs:
     timeout-minutes: 45
     env:
       CARGO_BUILD_JOBS: "2"
+      KERNEL_HANDOVER_DIR: ${{ inputs.kernel_handover_dir }}
       NEXUS_LIVE_KERNEL_NODE_BIN: ${{ inputs.kernel_node_bin }}
+      NEXUS_LIVE_KERNEL_WORKER_BIN: ${{ inputs.kernel_worker_bin }}
       NEXUS_LIVE_KEY_STAND_IN_BIN: ${{ inputs.key_stand_in_bin }}
       NEXUS_V2_OPENAPI_JSON: ${{ inputs.openapi_json }}
     steps:
@@ -80,30 +104,60 @@ jobs:
           command -v cargo >/dev/null
           rustc --version
           python3 --version
-          test -x "$NEXUS_LIVE_KERNEL_NODE_BIN"
-          test -x "$NEXUS_LIVE_KEY_STAND_IN_BIN"
-          if [ -n "${NEXUS_V2_OPENAPI_JSON:-}" ]; then
-            test -r "$NEXUS_V2_OPENAPI_JSON"
-          fi
           python3 -c '
           import hashlib, json, os, pathlib, re, sys
           pin = json.loads(pathlib.Path("fixtures/kernel-contract/kernel-pin.json").read_text(encoding="utf-8"))
+          bins = pin["binaries"]
+          hdir = os.environ.get("KERNEL_HANDOVER_DIR", "").strip()
+          kn = os.environ.get("NEXUS_LIVE_KERNEL_NODE_BIN", "").strip()
+          kw = os.environ.get("NEXUS_LIVE_KERNEL_WORKER_BIN", "").strip()
+          ks = os.environ.get("NEXUS_LIVE_KEY_STAND_IN_BIN", "").strip()
+          oa = os.environ.get("NEXUS_V2_OPENAPI_JSON", "").strip()
+          if not hdir and not kn and not ks:
+              root = bins.get("handover_root") or "/opt/nexus-kernel"
+              hdir = str(pathlib.Path(root) / pin["commit"])
+          if hdir:
+              hp = pathlib.Path(hdir)
+              if not hp.is_dir():
+                  sys.exit(f"KERNEL_HANDOVER_DIR does not exist: {hdir}")
+              kn = kn or str(hp / "kernel-node")
+              kw = kw or str(hp / "kernel-worker")
+              ks = ks or str(hp / "key-stand-in")
+              oa = oa or str(hp / "openapi.json")
+          else:
+              if not kn or not ks:
+                  sys.exit("provide kernel_handover_dir or both kernel_node_bin and key_stand_in_bin")
+              kn_parent = pathlib.Path(kn).parent
+              if not kw and (kn_parent / "kernel-worker").is_file():
+                  kw = str(kn_parent / "kernel-worker")
+              if not oa and (kn_parent / "openapi.json").is_file():
+                  oa = str(kn_parent / "openapi.json")
           def sha(p: str) -> str:
               h = hashlib.sha256()
               with open(p, "rb") as fh:
                   for chunk in iter(lambda: fh.read(65536), b""):
                       h.update(chunk)
               return h.hexdigest()
-          for env_key, pin_key in (
-              ("NEXUS_LIVE_KERNEL_NODE_BIN", "kernel_node_sha256"),
-              ("NEXUS_LIVE_KEY_STAND_IN_BIN", "key_stand_in_sha256"),
+          for label, p, pin_key in (
+              ("NEXUS_LIVE_KERNEL_NODE_BIN", kn, "kernel_node_sha256"),
+              ("NEXUS_LIVE_KEY_STAND_IN_BIN", ks, "key_stand_in_sha256"),
           ):
-              actual = sha(os.environ[env_key])
-              expected = pin["binaries"][pin_key]
+              if not (os.path.isfile(p) and os.access(p, os.X_OK)):
+                  sys.exit(f"{label} is not an executable file: {p}")
+              actual = sha(p)
+              expected = bins[pin_key]
               if actual != expected:
-                  sys.exit(f"{env_key} SHA-256 mismatch: expected {expected}, got {actual}")
-          oa = os.environ.get("NEXUS_V2_OPENAPI_JSON", "")
+                  sys.exit(f"{label} SHA-256 mismatch: expected {expected}, got {actual}")
+          if kw:
+              if not (os.path.isfile(kw) and os.access(kw, os.X_OK)):
+                  sys.exit(f"NEXUS_LIVE_KERNEL_WORKER_BIN is not an executable file: {kw}")
+              actual_kw = sha(kw)
+              expected_kw = bins["kernel_worker_sha256"]
+              if actual_kw != expected_kw:
+                  sys.exit(f"NEXUS_LIVE_KERNEL_WORKER_BIN SHA-256 mismatch: expected {expected_kw}, got {actual_kw}")
           if oa:
+              if not (os.path.isfile(oa) and os.access(oa, os.R_OK)):
+                  sys.exit(f"NEXUS_V2_OPENAPI_JSON is not readable: {oa}")
               actual_oa = sha(oa)
               expected_oa = pin["openapi"]["sha256"]
               if actual_oa != expected_oa:
@@ -113,6 +167,19 @@ jobs:
               if not re.fullmatch(r"e2e-[a-z0-9]([-a-z0-9]{0,57}[a-z0-9])?", ns):
                   sys.exit(f"invalid sandbox_namespace (must match ^e2e-[a-z0-9]([-a-z0-9]{{0,57}}[a-z0-9])?$): {ns!r}")
               import cryptography, jsonschema, yaml  # noqa: F401
+          gh_env = os.environ.get("GITHUB_ENV", "")
+          if gh_env:
+              with open(gh_env, "a", encoding="utf-8") as fh:
+                  for k, v in (
+                      ("KERNEL_HANDOVER_DIR", hdir),
+                      ("NEXUS_LIVE_KERNEL_NODE_BIN", kn),
+                      ("NEXUS_LIVE_KERNEL_WORKER_BIN", kw),
+                      ("NEXUS_LIVE_KEY_STAND_IN_BIN", ks),
+                      ("NEXUS_V2_OPENAPI_JSON", oa),
+                  ):
+                      if "\n" in v or "\r" in v:
+                          sys.exit(f"illegal newline in resolved env {k}")
+                      fh.write(f"{k}={v}\n")
           '
           if [ "${RUN_E2E_SANDBOX:-false}" = "true" ]; then
             command -v kubectl >/dev/null

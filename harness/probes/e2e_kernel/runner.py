@@ -53,6 +53,7 @@ from harness.probes.e2e_kernel.models import (
     compute_teardown_diff,
     measure_and_verify_kernel_pin,
     process_matches_binary,
+    resolve_kernel_artifacts,
 )
 from harness.probes.e2e_kernel.pki import (
     EphemeralE2ePki,
@@ -394,14 +395,24 @@ class DualPlaneE2eRunner:
             "workspace-controller binary not found; build with `cargo build --manifest-path controller/Cargo.toml --bin workspace-controller --locked` or pass --controller-bin"
         )
 
-    def _resolve_kernel_bins(self) -> tuple[Path, Path]:
-        kn = self.config.kernel_node_bin
-        ks = self.config.key_stand_in_bin
+    def _resolve_kernel_artifacts(self) -> tuple[Path | None, Path, Path, Path | None, Path | None]:
+        handover_dir, kn, ks, kw, oa = resolve_kernel_artifacts(
+            self.config,
+            allow_default_handover_dir=True,
+        )
+        if self.config.kernel_handover_dir is not None and not self.config.kernel_handover_dir.is_dir():
+            raise FileNotFoundError(
+                f"kernel handover directory not found: {self.config.kernel_handover_dir}"
+            )
         if kn is None or not kn.is_file():
-            raise FileNotFoundError(f"kernel-node binary required for kernel track (got {kn})")
+            raise FileNotFoundError(
+                f"kernel-node binary required for kernel track (got {kn}; pass --kernel-handover-dir or --kernel-node-bin)"
+            )
         if ks is None or not ks.is_file():
-            raise FileNotFoundError(f"key-stand-in binary required for kernel track (got {ks})")
-        return kn, ks
+            raise FileNotFoundError(
+                f"key-stand-in binary required for kernel track (got {ks}; pass --kernel-handover-dir or --key-stand-in-bin)"
+            )
+        return handover_dir, kn, ks, kw, oa
 
     def _build_dry_run_report(self) -> DualPlaneE2eReport:
         """Offline dry-run validation of pin digests, schemas, fixtures, charts, CEL VAPs, and node input."""
@@ -414,12 +425,20 @@ class DualPlaneE2eRunner:
         ns = cfg.namespace or "e2e-dry-run"
         tracks: list[TrackReport] = []
 
+        # Dry-run stays strictly offline unless --kernel-handover-dir or explicit artifact paths were passed.
+        handover_dir, kn_bin, ks_bin, kw_bin, oa_json = resolve_kernel_artifacts(
+            cfg,
+            allow_default_handover_dir=False,
+        )
         pin_measurement = measure_and_verify_kernel_pin(
             pin_path=cfg.kernel_pin_path,
-            kernel_node_bin=cfg.kernel_node_bin,
-            key_stand_in_bin=cfg.key_stand_in_bin,
-            openapi_json=cfg.openapi_json,
-            require_binaries=False,
+            kernel_node_bin=kn_bin,
+            kernel_worker_bin=kw_bin,
+            key_stand_in_bin=ks_bin,
+            openapi_json=oa_json,
+            require_binaries=handover_dir is not None,
+            require_worker=handover_dir is not None,
+            require_openapi=handover_dir is not None,
         )
 
         # Load Draft 2020-12 schemas and pinned ring defaults once for real offline validation.
@@ -1275,16 +1294,24 @@ class DualPlaneE2eRunner:
         chart_ver = str(self.ring_defaults["vclusterChart"]["version"])
 
         controller_bin = self._resolve_controller_bin()
-        kernel_node_bin, key_stand_in_bin = self._resolve_kernel_bins()
-        self._log(f"=== Track 2 (Kernel-Integrated): stream={kn_stream} sibling={sb_stream} ns={cfg.namespace} ===")
+        handover_dir, kernel_node_bin, key_stand_in_bin, kernel_worker_bin, openapi_json = (
+            self._resolve_kernel_artifacts()
+        )
+        self._log(
+            f"=== Track 2 (Kernel-Integrated): stream={kn_stream} sibling={sb_stream} ns={cfg.namespace} "
+            f"handover_dir={handover_dir or 'explicit-bins'} ==="
+        )
 
-        # Measure and verify kernel-node, key-stand-in, and optional openapi.json SHA-256 against kernel-pin.json BEFORE execution.
+        # Measure and verify kernel-node, kernel-worker, key-stand-in, and openapi.json SHA-256 against kernel-pin.json BEFORE execution.
         pin_measurement = measure_and_verify_kernel_pin(
             pin_path=cfg.kernel_pin_path,
             kernel_node_bin=kernel_node_bin,
+            kernel_worker_bin=kernel_worker_bin,
             key_stand_in_bin=key_stand_in_bin,
-            openapi_json=cfg.openapi_json,
+            openapi_json=openapi_json,
             require_binaries=True,
+            require_worker=handover_dir is not None,
+            require_openapi=handover_dir is not None,
         )
         self._last_kernel_pin = pin_measurement
 
@@ -1310,7 +1337,7 @@ class DualPlaneE2eRunner:
                     CheckRecord(
                         "kernel_binary_and_openapi_pin_sha256_match",
                         False,
-                        f"commit={pin_measurement.pinned_commit[:7]} errs={list(pin_measurement.errors)}",
+                        f"commit={pin_measurement.pinned_commit[:8]} errs={list(pin_measurement.errors)}",
                     ),
                 ),
             )
@@ -1425,7 +1452,13 @@ class DualPlaneE2eRunner:
                     CheckRecord(
                         "kernel_binary_and_openapi_pin_sha256_match",
                         pin_measurement.verified,
-                        f"commit={pin_measurement.pinned_commit[:7]} node_sha={pin_measurement.kernel_node_sha256[:12]} standin_sha={pin_measurement.key_stand_in_sha256[:12]} openapi_sha={pin_measurement.openapi_sha256[:12] or 'omitted'}",
+                        (
+                            f"commit={pin_measurement.pinned_commit[:8]} "
+                            f"node_sha={pin_measurement.kernel_node_sha256[:12]} "
+                            f"worker_sha={pin_measurement.kernel_worker_sha256[:12] or 'omitted'} "
+                            f"standin_sha={pin_measurement.key_stand_in_sha256[:12]} "
+                            f"openapi_sha={pin_measurement.openapi_sha256[:12] or 'omitted'}"
+                        ),
                     ),
                     CheckRecord(
                         "baseline_k8s_snapshot",

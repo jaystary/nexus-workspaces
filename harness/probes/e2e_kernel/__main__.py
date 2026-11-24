@@ -16,7 +16,7 @@ from harness.probes.e2e_kernel.runner import DualPlaneE2eRunner
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="e2e-kernel",
-        description="Run dual-plane live E2E verification (Standalone + Kernel-Integrated nexus_v2@1f31601).",
+        description="Run dual-plane live E2E verification (Standalone + Kernel-Integrated nexus_v2@b1981243).",
     )
     parser.add_argument(
         "--mode",
@@ -41,16 +41,28 @@ def build_parser() -> argparse.ArgumentParser:
         help="Path to compiled workspace-controller binary.",
     )
     parser.add_argument(
+        "--kernel-handover-dir",
+        type=Path,
+        default=None,
+        help="Path to handed-over kernel build directory (defaults to /opt/nexus-kernel/<pinned_commit> when present).",
+    )
+    parser.add_argument(
         "--kernel-node-bin",
         type=Path,
         default=None,
-        help="Path to compiled nexus_v2@1f31601 kernel-node binary.",
+        help="Path to compiled nexus_v2 kernel-node binary.",
+    )
+    parser.add_argument(
+        "--kernel-worker-bin",
+        type=Path,
+        default=None,
+        help="Optional path to compiled nexus_v2 kernel-worker binary verified against kernel-pin.json.",
     )
     parser.add_argument(
         "--key-stand-in-bin",
         type=Path,
         default=None,
-        help="Path to compiled nexus_v2@1f31601 key-stand-in binary.",
+        help="Path to compiled nexus_v2 key-stand-in binary.",
     )
     parser.add_argument(
         "--openapi-json",
@@ -101,7 +113,9 @@ def main(argv: list[str] | None = None) -> int:
         namespace=args.namespace,
         kube_context=args.kube_context,
         controller_bin=args.controller_bin,
+        kernel_handover_dir=args.kernel_handover_dir,
         kernel_node_bin=args.kernel_node_bin,
+        kernel_worker_bin=args.kernel_worker_bin,
         key_stand_in_bin=args.key_stand_in_bin,
         openapi_json=args.openapi_json,
         kernel_pin_path=args.kernel_pin,

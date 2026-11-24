@@ -37,6 +37,7 @@ from harness.probes.e2e_kernel.models import (
     compute_teardown_diff,
     measure_and_verify_kernel_pin,
     process_matches_binary,
+    resolve_kernel_artifacts,
 )
 from harness.probes.e2e_kernel.pki import (
     canonical_gate_request_key,
@@ -141,22 +142,67 @@ class TestE2eKernelOffline(unittest.TestCase):
         with self.assertRaises(ValueError):
             E2eConfig(mode="unknown", dry_run=True).validate()
 
-    def test_kernel_pin_measurement_fails_closed_on_binary_hash_mismatch(self) -> None:
+    def test_kernel_pin_measurement_fails_closed_on_binary_hash_mismatch_and_supports_handover_dir(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ws-e2e-binpin-") as tmpdir:
             tmp = Path(tmpdir)
             fake_node = tmp / "kernel-node"
+            fake_worker = tmp / "kernel-worker"
             fake_standin = tmp / "key-stand-in"
+            fake_oa = tmp / "openapi.json"
             fake_node.write_bytes(b"not-the-real-kernel-node")
+            fake_worker.write_bytes(b"not-the-real-kernel-worker")
             fake_standin.write_bytes(b"not-the-real-key-stand-in")
+            fake_oa.write_bytes(b'{"openapi":"3.1.0"}')
+
             m = measure_and_verify_kernel_pin(
                 kernel_node_bin=fake_node,
+                kernel_worker_bin=fake_worker,
                 key_stand_in_bin=fake_standin,
+                openapi_json=fake_oa,
                 require_binaries=True,
+                require_worker=True,
+                require_openapi=True,
             )
             self.assertFalse(m.verified)
             self.assertTrue(any("kernel_node_sha256 mismatch" in e for e in m.errors))
+            self.assertTrue(any("kernel_worker_sha256 mismatch" in e for e in m.errors))
             self.assertTrue(any("key_stand_in_sha256 mismatch" in e for e in m.errors))
+            self.assertTrue(any("openapi.sha256 mismatch" in e for e in m.errors))
             self.assertEqual(m.kernel_node_sha256, hashlib.sha256(b"not-the-real-kernel-node").hexdigest())
+            self.assertEqual(m.kernel_worker_sha256, hashlib.sha256(b"not-the-real-kernel-worker").hexdigest())
+
+            # Synthetic handover directory + matching custom pin passes cleanly.
+            orig = json.loads((REPO_ROOT / "fixtures" / "kernel-contract" / "kernel-pin.json").read_text(encoding="utf-8"))
+            orig["binaries"]["kernel_node_sha256"] = hashlib.sha256(fake_node.read_bytes()).hexdigest()
+            orig["binaries"]["kernel_worker_sha256"] = hashlib.sha256(fake_worker.read_bytes()).hexdigest()
+            orig["binaries"]["key_stand_in_sha256"] = hashlib.sha256(fake_standin.read_bytes()).hexdigest()
+            orig["openapi"]["sha256"] = hashlib.sha256(fake_oa.read_bytes()).hexdigest()
+            custom_pin = tmp / "handover-pin.json"
+            custom_pin.write_text(json.dumps(orig), encoding="utf-8")
+
+            cfg = E2eConfig(
+                mode="kernel",
+                namespace="e2e-handover",
+                dry_run=True,
+                kernel_handover_dir=tmp,
+                kernel_pin_path=custom_pin,
+            )
+            hdir, kn, ks, kw, oa = resolve_kernel_artifacts(cfg, allow_default_handover_dir=False)
+            self.assertEqual(hdir, tmp)
+            self.assertEqual((kn, ks, kw, oa), (fake_node, fake_standin, fake_worker, fake_oa))
+            ok_report = DualPlaneE2eRunner(cfg).run()
+            self.assertEqual(ok_report.status, "DRY_RUN", ok_report.format_summary())
+            assert ok_report.kernel_pin is not None
+            self.assertTrue(ok_report.kernel_pin.verified)
+            self.assertEqual(ok_report.kernel_pin.kernel_worker_sha256, orig["binaries"]["kernel_worker_sha256"])
+            self.assertIn("worker_sha=", ok_report.format_summary())
+
+            # Mutating kernel-worker after pinning fails closed in dry-run too.
+            fake_worker.write_bytes(b"tampered-worker")
+            bad_report = DualPlaneE2eRunner(cfg).run()
+            self.assertEqual(bad_report.status, "FAIL")
+            assert bad_report.kernel_pin is not None
+            self.assertTrue(any("kernel_worker_sha256 mismatch" in e for e in bad_report.kernel_pin.errors))
 
     def test_synthetic_declarations_satisfy_draft_2020_12_schemas(self) -> None:
         inst_schema = json.loads((REPO_ROOT / "schemas" / "installation.schema.json").read_text(encoding="utf-8"))

@@ -518,7 +518,7 @@ impl EphemeralSpiffePki {
 }
 
 // ---------------------------------------------------------------------------
-// Test 1: Pinned `nexus_v2` `1f31601` `openapi.json` + all 5 controller calls
+// Test 1: Pinned `nexus_v2` `b1981243` `openapi.json` + all 5 controller calls
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -527,15 +527,29 @@ fn kernel_pin_and_gate_openapi_subset_match_serialized_dtos() {
     let pin: Value = serde_json::from_str(&pin_raw).unwrap();
     assert_eq!(
         pin["commit"].as_str(),
-        Some("1f316013a3f1f4fe7a1b770642802fa58a96535a")
+        Some("b19812433afc21b5b7b46a80906d3fd7694a706a")
     );
-    assert_eq!(pin["short_commit"].as_str(), Some("1f31601"));
-    assert_eq!(pin["pr"].as_u64(), Some(161));
+    assert_eq!(pin["short_commit"].as_str(), Some("b1981243"));
+    assert_eq!(pin["pr"].as_u64(), Some(179));
     assert_eq!(pin["openapi"]["routes_count"].as_u64(), Some(41));
     assert_eq!(
         pin["openapi"]["sha256"].as_str(),
         Some("d9e7023b6b1cf1c438c59f5e21c2bce76cb9bab0a47bac80f6239475af2b2727")
     );
+    for bin_key in [
+        "kernel_node_sha256",
+        "kernel_worker_sha256",
+        "key_stand_in_sha256",
+    ] {
+        let hex = pin["binaries"][bin_key]
+            .as_str()
+            .expect("binary SHA-256 digest must be pinned in kernel-pin.json");
+        assert_eq!(hex.len(), 64, "{bin_key} must be 64 lowercase hex chars");
+        assert!(
+            hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "{bin_key} must be lowercase hex"
+        );
+    }
     assert!(pin["decided_layer_wires"]["k3_usage_append"]["stream_tasks_endpoint"].is_null());
     assert_eq!(
         pin["decided_layer_wires"]["k3_usage_append"]["idempotency_key_format"].as_str(),
@@ -1866,21 +1880,102 @@ async fn spawn_mock_https_forge(
 }
 
 #[tokio::test]
-#[ignore = "requires live compiled nexus_v2@1f31601 binaries via NEXUS_LIVE_KERNEL_NODE_BIN and NEXUS_LIVE_KEY_STAND_IN_BIN"]
+#[ignore = "requires live compiled nexus_v2@b1981243 binaries via KERNEL_HANDOVER_DIR or NEXUS_LIVE_KERNEL_NODE_BIN and NEXUS_LIVE_KEY_STAND_IN_BIN"]
 async fn live_kernel_node_gate_end_to_end() {
+    let pin_raw = fs::read_to_string(kernel_contract_dir().join("kernel-pin.json")).unwrap();
+    let pin: Value = serde_json::from_str(&pin_raw).unwrap();
+    let handover_dir = std::env::var("KERNEL_HANDOVER_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            let root = pin["binaries"]["handover_root"]
+                .as_str()
+                .unwrap_or("/opt/nexus-kernel");
+            let commit = pin["commit"].as_str().unwrap_or("");
+            let candidate = PathBuf::from(root).join(commit);
+            candidate.is_dir().then_some(candidate)
+        });
+
     let kernel_node_bin = std::env::var("NEXUS_LIVE_KERNEL_NODE_BIN")
-        .expect("set NEXUS_LIVE_KERNEL_NODE_BIN to compiled kernel-node binary");
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            handover_dir
+                .as_ref()
+                .map(|d| d.join("kernel-node").to_string_lossy().into_owned())
+        })
+        .expect(
+            "set KERNEL_HANDOVER_DIR or NEXUS_LIVE_KERNEL_NODE_BIN to compiled kernel-node binary",
+        );
     let key_stand_in_bin = std::env::var("NEXUS_LIVE_KEY_STAND_IN_BIN")
-        .expect("set NEXUS_LIVE_KEY_STAND_IN_BIN to compiled key-stand-in binary");
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            handover_dir
+                .as_ref()
+                .map(|d| d.join("key-stand-in").to_string_lossy().into_owned())
+        })
+        .expect(
+            "set KERNEL_HANDOVER_DIR or NEXUS_LIVE_KEY_STAND_IN_BIN to compiled key-stand-in binary",
+        );
+    let kernel_worker_bin = std::env::var("NEXUS_LIVE_KERNEL_WORKER_BIN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            handover_dir.as_ref().and_then(|d| {
+                let p = d.join("kernel-worker");
+                p.is_file().then(|| p.to_string_lossy().into_owned())
+            })
+        });
+    let openapi_json = std::env::var("NEXUS_V2_OPENAPI_JSON")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            handover_dir.as_ref().and_then(|d| {
+                let p = d.join("openapi.json");
+                p.is_file().then(|| p.to_string_lossy().into_owned())
+            })
+        });
 
     let tmp = TempDirGuard::new("ws-int-2-live-kernel-mtls");
 
-    // 0. Verify upstream `openapi.json` SHA-256 against `fixtures/kernel-contract/kernel-pin.json`
-    //    when `NEXUS_V2_OPENAPI_JSON` is provided (e.g. via `make verify-kernel-live`).
-    if let Ok(oa_path) = std::env::var("NEXUS_V2_OPENAPI_JSON") {
-        let pin_raw = fs::read_to_string(kernel_contract_dir().join("kernel-pin.json")).unwrap();
-        let pin: Value = serde_json::from_str(&pin_raw).unwrap();
-        let upstream_bytes = fs::read(&oa_path).expect("failed to read NEXUS_V2_OPENAPI_JSON");
+    // 0. Verify binary and `openapi.json` SHA-256 digests fail-closed against `kernel-pin.json`.
+    for (label, path, pin_key) in [
+        (
+            "kernel-node",
+            kernel_node_bin.as_str(),
+            "kernel_node_sha256",
+        ),
+        (
+            "key-stand-in",
+            key_stand_in_bin.as_str(),
+            "key_stand_in_sha256",
+        ),
+    ] {
+        let bytes =
+            fs::read(path).unwrap_or_else(|e| panic!("failed to read {label} ({path}): {e}"));
+        let got_sha = encode_lowercase_hex(digest::digest(&digest::SHA256, &bytes).as_ref());
+        assert_eq!(
+            pin["binaries"][pin_key].as_str(),
+            Some(got_sha.as_str()),
+            "{label} binary SHA-256 drifted from kernel-pin.json"
+        );
+        println!("LIVE_BINARY_SHA256_MATCH binary={label} sha256={got_sha}");
+    }
+    if let Some(worker_path) = kernel_worker_bin.as_deref() {
+        let bytes = fs::read(worker_path)
+            .unwrap_or_else(|e| panic!("failed to read kernel-worker ({worker_path}): {e}"));
+        let got_sha = encode_lowercase_hex(digest::digest(&digest::SHA256, &bytes).as_ref());
+        assert_eq!(
+            pin["binaries"]["kernel_worker_sha256"].as_str(),
+            Some(got_sha.as_str()),
+            "kernel-worker binary SHA-256 drifted from kernel-pin.json"
+        );
+        println!("LIVE_BINARY_SHA256_MATCH binary=kernel-worker sha256={got_sha}");
+    }
+    if let Some(oa_path) = openapi_json.as_deref() {
+        let upstream_bytes = fs::read(oa_path).expect("failed to read NEXUS_V2_OPENAPI_JSON");
         let got_sha =
             encode_lowercase_hex(digest::digest(&digest::SHA256, &upstream_bytes).as_ref());
         assert_eq!(
