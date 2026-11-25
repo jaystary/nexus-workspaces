@@ -133,8 +133,74 @@ pub fn validate_declaration_pr(
     check_enterprise_and_kernel_slots(base, head, &mut findings);
     check_binding_adapters_slots(base, head, &mut findings);
     check_board_items(head, &mut findings);
+    check_applications(head, &mut findings);
     sort_findings(&mut findings);
     findings
+}
+
+/// Applications (`SPEC.md` §§4.2, 4.3, 5.9): `entry.appDomain` keeps apart from `entry.domain`, and an
+/// application role names a group of its own Stream only, under any `identity.groupScheme`.
+fn check_applications(head: &DeclarationSet, findings: &mut Vec<ValidationFinding>) {
+    let Some(head_inst) = head.installation.as_ref() else {
+        return;
+    };
+    let inst = &head_inst.doc.installation;
+    if let Some(app_domain) = inst.entry.app_domain.as_deref() {
+        let domain = inst.entry.domain.as_str();
+        // Equal, parent or child: a Stream's application host would meet its API host or the connect page's.
+        if app_domain == domain
+            || app_domain.ends_with(&format!(".{domain}"))
+            || domain.ends_with(&format!(".{app_domain}"))
+        {
+            push_head(
+                findings,
+                head_inst,
+                "/installation/entry/appDomain",
+                "app-domain-overlaps-entry-domain",
+                "schema",
+                format!(
+                    "`installation.entry.appDomain` `{app_domain}` must be neither `entry.domain` `{domain}` nor a parent or child of it"
+                ),
+            );
+        }
+    }
+    let group = |stream: &str, role: &str| {
+        inst.identity
+            .group_scheme
+            .replace("{factory}", &inst.factory)
+            .replace("{stream}", stream)
+            .replace("{role}", role)
+    };
+    // A Stream's people come through its three access groups and its application roles.
+    for entry in &head.streams {
+        let s = &entry.loaded.doc.stream;
+        for other in &head.streams {
+            let o = &other.loaded.doc.stream;
+            if o.name == s.name {
+                continue;
+            }
+            for role in &s.application_roles {
+                let g = group(&s.name, role);
+                let collides = ["admin", "gitops", "lead"]
+                    .into_iter()
+                    .chain(o.application_roles.iter().map(String::as_str))
+                    .any(|r| group(&o.name, r) == g);
+                if collides {
+                    push_head(
+                        findings,
+                        &entry.loaded,
+                        "/stream/applicationRoles",
+                        "application-role-group-collision",
+                        "schema",
+                        format!(
+                            "application role `{role}` of Stream `{}` renders group `{g}`, which is also a group of Stream `{}` under `identity.groupScheme`",
+                            s.name, o.name
+                        ),
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// `boardItem` is required on head only, so the one pull request that adds it to existing
@@ -297,6 +363,13 @@ fn check_names_and_tombstones(head: &DeclarationSet, findings: &mut Vec<Validati
         .filter(|entry| entry.loaded.doc.stream.uses_kernel)
         .map(|entry| entry.loaded.doc.stream.name.as_str())
         .collect();
+    // SPEC.md §5.9: Streams with `stream-<name>-apps` (applications declared).
+    let apps_names: BTreeSet<&str> = head
+        .streams
+        .iter()
+        .filter(|entry| !entry.loaded.doc.stream.applications.is_empty())
+        .map(|entry| entry.loaded.doc.stream.name.as_str())
+        .collect();
     let controller_client_id = head
         .installation
         .as_ref()
@@ -339,13 +412,30 @@ fn check_names_and_tombstones(head: &DeclarationSet, findings: &mut Vec<Validati
                 ),
             );
         }
+        if let Some(base_name) = name.strip_suffix("-apps")
+            && (apps_names.contains(base_name) || head_tombstones.contains(base_name))
+        {
+            push_head(
+                findings,
+                &entry.loaded,
+                "/stream/name",
+                "stream-apps-client-id-collision",
+                "W15",
+                format!(
+                    "Stream name `{name}` collides with the application login client ID `stream-{base_name}-apps` of Stream `{base_name}` (`SPEC.md` §§5.7, 5.9)"
+                ),
+            );
+        }
         let workload_id = format!("stream-{name}");
         let login_id = format!("stream-{name}-login");
         let kernel_id = format!("stream-{name}-kernel");
+        let apps_id = format!("stream-{name}-apps");
+        let has_apps = !entry.loaded.doc.stream.applications.is_empty();
         if let Some(ctrl_id) = controller_client_id
             && (ctrl_id == workload_id
                 || ctrl_id == login_id
-                || (has_core && entry.loaded.doc.stream.uses_kernel && ctrl_id == kernel_id))
+                || (has_core && entry.loaded.doc.stream.uses_kernel && ctrl_id == kernel_id)
+                || (has_apps && ctrl_id == apps_id))
         {
             push_head(
                 findings,
@@ -359,7 +449,10 @@ fn check_names_and_tombstones(head: &DeclarationSet, findings: &mut Vec<Validati
             );
         }
         if let Some(conn_id) = connect_client_id
-            && (conn_id == workload_id || conn_id == login_id || conn_id == kernel_id)
+            && (conn_id == workload_id
+                || conn_id == login_id
+                || conn_id == kernel_id
+                || conn_id == apps_id)
         {
             push_head(
                 findings,
@@ -768,6 +861,22 @@ fn check_rings_and_u18(
                 format!(
                     "`access: admin` Stream `{}` runs on ring `{}`, which declares no `images.snapshot` for its snapshot jobs (`W39`)",
                     hs.name, hs.ring
+                ),
+            );
+        }
+
+        // An application is opened at `<stream>.<entry.appDomain>` (SPEC.md section 5.9): without the
+        // domain the boundary chart has no host to route.
+        if !hs.applications.is_empty() && head_inst.doc.installation.entry.app_domain.is_none() {
+            push_head(
+                findings,
+                &h_entry.loaded,
+                "/stream/applications",
+                "applications-without-app-domain",
+                "schema",
+                format!(
+                    "Stream `{}` declares applications, but `installation.entry.appDomain` is not set",
+                    hs.name
                 ),
             );
         }
@@ -1540,9 +1649,11 @@ fn check_installation_consistency_and_w31(
                 let workload_id = format!("stream-{tomb_name}");
                 let login_id = format!("stream-{tomb_name}-login");
                 let kernel_id = format!("stream-{tomb_name}-kernel");
+                let apps_id = format!("stream-{tomb_name}-apps");
                 if connect.client_id == workload_id
                     || connect.client_id == login_id
                     || connect.client_id == kernel_id
+                    || connect.client_id == apps_id
                 {
                     push_head(
                         findings,

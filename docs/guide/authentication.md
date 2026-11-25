@@ -28,6 +28,8 @@ Membership is one group per Stream, named by `identity.groupScheme`. With `/{fac
 - `/nordwerk/alpha/admin` if the Stream has `access: admin`. Members are cluster administrators of the virtual cluster.
 - `/nordwerk/alpha/gitops` if the Stream has `access: gitops`. Members get the read-only rules of Kubernetes' `view` role, which leave out Secrets; changes go through Git.
 
+The installation base writes the three groups of every Stream (`admin`, `gitops`, `lead`): of the Streams its manifest pre-declares, and of every Stream whose namespace delivery renders, so a Stream declared by pull request gets them at the next apply of its identity unit; a Stream's groups go only once it is off that list and its namespace is gone. The controller writes no group. Only the group that `access` names is bound inside. The lead group may read its Stream's groups and their members in the identity service and has no right inside the Stream. A realm administrator decides who is in which group (`SPEC.md` §5.7).
+
 For each awake Stream, the controller creates and reconciles a public PKCE (`S256`) login client `stream-<stream>-login` with redirect URIs from `installation.identity.loginRedirectUris` (default `http://localhost:8000` and `http://localhost:18000`), `fullScopeAllowed: false`, a 900 s token lifespan, and three protocol mappers emitting `aud: stream-<stream>`, full group paths in `identity.groupClaim`, and `human: true`. A kubeconfig using the `kubectl oidc-login` plugin looks like this:
 
 ```yaml
@@ -157,5 +159,6 @@ The Stream declaration has no field for a second key yet. The host proof applies
 | A workload's exchange through `core.gateway` | open: the gateway route is still being chosen |
 | People logging in to a Stream's API | live, PKCE S256 login on Keycloak 26.8.2 (`stream-<stream>-login`) + vCluster `AuthenticationConfiguration` (`issuer.certificateAuthority`) verified on the throwaway host |
 | A Stream's group bound to its role inside | written by the controller and tested offline |
+| A person in the access group gets a kubeconfig from the connect page and lists the Stream's namespaces; a person outside gets 404 for it and 403 at the Stream's API | a step of `make probe-identity-host`, not yet run on a host |
 | The kernel's second token for people | the boundary chart checks that the two audiences differ; not proven live here |
 | The SPIFFE identity per Stream | rendered by the boundary chart and tested offline; not proven live |

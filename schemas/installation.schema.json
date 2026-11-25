@@ -460,6 +460,10 @@
             },
             "domain": {
               "$ref": "#/$defs/entryDomain"
+            },
+            "appDomain": {
+              "$ref": "#/$defs/entryDomain",
+              "description": "Optional domain under which a Stream's applications are opened at https://<stream>.<appDomain> (SPEC.md section 5.9); without it check refuses every declared application."
             }
           }
         },
@@ -769,7 +773,7 @@
               "minLength": 1,
               "maxLength": 128,
               "pattern": "^[A-Za-z0-9._:@/-]+$",
-              "description": "Dedicated OIDC client ID at installation.identity.issuer used by oauth2-proxy (distinct from controller.identityClientId and stream-<name>[-login])."
+              "description": "Dedicated OIDC client ID at installation.identity.issuer used by oauth2-proxy (distinct from controller.identityClientId and stream-<name>[-login|-kernel|-apps])."
             },
             "hostname": {
               "$ref": "#/$defs/qualifiedDnsName",

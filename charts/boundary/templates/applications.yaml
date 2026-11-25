@@ -1,0 +1,468 @@
+{{- /* Feature: WS-UX-2 */ -}}
+{{- /* SPEC.md sections 4.4 (item 8), 5.2 and 5.9: the login proxy, route and network rules of a Stream's applications. */ -}}
+{{- include "boundary.requireInputs" . -}}
+{{- $inst := .Values.installation -}}
+{{- $stream := .Values.stream -}}
+{{- $apps := index $stream "applications" | default list -}}
+{{- $lifecycle := include "boundary.lifecycle" . -}}
+{{- if and (gt (len $apps) 0) (ne $lifecycle "detached") -}}
+{{- $ns := include "boundary.namespace" . -}}
+{{- $release := include "boundary.releaseName" . -}}
+{{- $prefix := include "boundary.labelPrefix" . -}}
+{{- $replicas := include "boundary.replicas" . -}}
+{{- $appDomain := required "installation.entry.appDomain is required when stream.applications is declared" (index $inst.entry "appDomain") -}}
+{{- $host := printf "%s.%s" $stream.name $appDomain -}}
+{{- $roles := index $stream "applicationRoles" | default list -}}
+{{- /* `required` lets `[]` through; without a role the proxy would admit every person of the realm. */ -}}
+{{- if empty $roles -}}
+{{- fail "stream.applicationRoles must be non-empty when stream.applications is declared" -}}
+{{- end -}}
+{{- $ringKey := toString (required "stream.ring is required" $stream.ring) -}}
+{{- $ring := index $inst.rings $ringKey -}}
+{{- if not $ring -}}
+{{- fail (printf "stream.ring %q not found in installation.rings" $ringKey) -}}
+{{- end -}}
+{{- /* One pin for every oauth2-proxy of the installation: the installation chart's connect.proxy.image (SPEC.md section 5.9). */ -}}
+{{- $proxyImage := required "loginProxyImage is required when stream.applications is declared (set by the installation chart)" .Values.loginProxyImage -}}
+{{- $shellImage := required (printf "installation.rings[%s].images.vcluster is required" $ringKey) $ring.images.vcluster -}}
+{{- range $img := list $proxyImage $shellImage -}}
+{{- if not (regexMatch "@sha256:[0-9a-f]{64}$" (toString $img)) -}}
+{{- fail (printf "image ref %q must include an immutable @sha256:<64-hex> digest" $img) -}}
+{{- end -}}
+{{- end -}}
+{{- $issuer := required "installation.identity.issuer is required" $inst.identity.issuer -}}
+{{- $groupClaim := required "installation.identity.groupClaim is required" $inst.identity.groupClaim -}}
+{{- $groupScheme := required "installation.identity.groupScheme is required" $inst.identity.groupScheme -}}
+{{- $factory := required "installation.factory is required" $inst.factory -}}
+{{- $hasCa := not (empty (index $inst.identity "certificateAuthority")) -}}
+{{- $proxyPort := 4180 -}}
+{{- $identityHost := include "boundary.identityHost" . -}}
+{{- $dnsNames := list $identityHost -}}
+{{- range $suffix := list (printf "%s.svc.cluster.local" $ns) "svc.cluster.local" "cluster.local" -}}
+  {{- $expanded := printf "%s.%s" $identityHost $suffix -}}
+  {{- if le (len $expanded) 253 -}}
+    {{- $dnsNames = append $dnsNames $expanded -}}
+  {{- end -}}
+{{- end -}}
+{{- $services := dict -}}
+{{- $paths := dict -}}
+{{- range $app := $apps -}}
+  {{- include "boundary.validateDnsLabel" (dict "name" "stream.applications[].namespace" "value" $app.namespace) -}}
+  {{- if not (regexMatch "^[a-z]([a-z0-9-]{0,57}[a-z0-9])?$" (toString $app.service)) -}}
+    {{- fail (printf "stream.applications[].service %q must be an RFC 1035 label of 1..=59 characters" $app.service) -}}
+  {{- end -}}
+  {{- if not (regexMatch "^/([A-Za-z0-9_~-][A-Za-z0-9._~-]*/)*$" (toString $app.path)) -}}
+    {{- fail (printf "stream.applications[].path %q must start and end with / and hold only URL-safe segments" $app.path) -}}
+  {{- end -}}
+  {{- if hasPrefix "/oauth2/" $app.path -}}
+    {{- fail (printf "stream.applications[].path %q must not be under /oauth2/, which the login proxy serves" $app.path) -}}
+  {{- end -}}
+  {{- if or (hasKey $services $app.service) (hasKey $paths $app.path) -}}
+    {{- fail (printf "stream.applications[] repeats service %q or path %q" $app.service $app.path) -}}
+  {{- end -}}
+  {{- $_ := set $services $app.service true -}}
+  {{- $_ := set $paths $app.path true -}}
+  {{- /* The proxy's own objects are `apps-login*`, so `app-<service>` and `allow-app-<service>` never meet them. */ -}}
+  {{- $dnsNames = append $dnsNames (printf "app-%s.%s.svc.cluster.local" $app.service $ns) -}}
+{{- end -}}
+{{- $proxyLabels := dict "app.kubernetes.io/name" "apps-login" "app.kubernetes.io/instance" $release (printf "%s/component" $prefix) "apps-login" -}}
+{{- if $hasCa }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: apps-login-ca
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/name: apps-login
+data:
+  ca.crt: |
+    {{- trim (index $inst.identity "certificateAuthority" | replace "\r\n" "\n") | nindent 4 }}
+{{- end }}
+---
+# The Stream's login proxy (SPEC.md section 5.9): oauth2-proxy against identity.issuer with the public
+# client stream-<name>-apps, one upstream per declared application, and a cookie key drawn at each start.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: apps-login
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" . | nindent 4 }}
+    {{- toYaml $proxyLabels | nindent 4 }}
+spec:
+  replicas: {{ $replicas }}
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- toYaml $proxyLabels | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "boundary.commonLabels" . | nindent 8 }}
+        {{- toYaml $proxyLabels | nindent 8 }}
+        {{ $prefix }}/task: betrieb
+    spec:
+      {{- $cpTolerations := include "boundary.controlPlaneTolerationsYaml" . }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      priorityClassName: workspace-control-plane
+      nodeSelector:
+        {{- toYaml $inst.pools.controlPlane.nodeSelector | nindent 8 }}
+      {{- if $cpTolerations }}
+      tolerations:
+        {{- $cpTolerations | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        # No cookie key is stored anywhere: 32 random bytes per start, so a restart ends every session.
+        - name: cookie-key
+          image: {{ $shellImage | quote }}
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -c
+            # oauth2-proxy decodes the key as unpadded URL-safe base64 (pkg/encryption SecretBytes).
+            - umask 077 && head -c 32 /dev/urandom | base64 | tr -d '\n=' | tr '+/' '-_' > /var/run/apps-login/cookie-secret
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: 25m
+              memory: 64Mi
+              ephemeral-storage: 16Mi
+            limits:
+              cpu: 25m
+              memory: 64Mi
+              ephemeral-storage: 16Mi
+          volumeMounts:
+            - name: cookie-key
+              mountPath: /var/run/apps-login
+      containers:
+        - name: oauth2-proxy
+          image: {{ $proxyImage | quote }}
+          imagePullPolicy: IfNotPresent
+          args:
+            - --provider=oidc
+            - {{ printf "--oidc-issuer-url=%s" $issuer | quote }}
+            - {{ printf "--client-id=stream-%s-apps" $stream.name | quote }}
+            # stream-<name>-apps is public: oauth2-proxy refuses an empty secret, Keycloak ignores this one.
+            - --client-secret=public-client
+            - --cookie-secret-file=/var/run/apps-login/cookie-secret
+            - {{ printf "--redirect-url=https://%s/oauth2/callback" $host | quote }}
+            - --oidc-email-claim=sub
+            - {{ printf "--oidc-groups-claim=%s" $groupClaim | quote }}
+            {{- range $role := $roles }}
+            - {{ printf "--allowed-group=%s" ($groupScheme | replace "{factory}" $factory | replace "{stream}" $stream.name | replace "{role}" $role) | quote }}
+            {{- end }}
+            - --scope=openid
+            - --email-domain=*
+            - --code-challenge-method=S256
+            - --insecure-oidc-skip-nonce=false
+            # The proxy sets X-Forwarded-User, -Email, -Groups, -Preferred-Username and -Access-Token and
+            # replaces any client copy of them; every other request header is the client's (SPEC.md section 5.9).
+            - --pass-user-headers=true
+            - --skip-auth-strip-headers=true
+            - --pass-basic-auth=false
+            - --pass-access-token=true
+            - --pass-authorization-header=false
+            - --set-xauthrequest=false
+            - --reverse-proxy=true
+            - --skip-provider-button=true
+            - --cookie-name=__Host-ws_app
+            - --cookie-path=/
+            - --cookie-secure=true
+            - --cookie-httponly=true
+            - --cookie-samesite=lax
+            - --cookie-csrf-per-request=true
+            - --cookie-csrf-per-request-limit=5
+            - --cookie-csrf-expire=5m
+            - --cookie-expire=15m
+            - {{ printf "--http-address=0.0.0.0:%d" $proxyPort | quote }}
+            - --ping-path=/oauth2/ping
+            - --ready-path=/oauth2/ready
+            {{- range $app := $apps }}
+            - {{ printf "--upstream=http://app-%s.%s.svc.cluster.local.:%d%s" $app.service $ns (int $app.port) $app.path | quote }}
+            {{- end }}
+            {{- if $hasCa }}
+            - --provider-ca-file=/var/run/apps-login/ca/ca.crt
+            - --use-system-trust-store=false
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ $proxyPort }}
+              protocol: TCP
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          # Vorschlag: out of sizes[size].controlPlane like host-side CoreDNS (SPEC.md section 5.1).
+          resources:
+            requests:
+              cpu: 25m
+              memory: 64Mi
+              ephemeral-storage: 16Mi
+            limits:
+              cpu: 25m
+              memory: 64Mi
+              ephemeral-storage: 16Mi
+          livenessProbe:
+            httpGet:
+              path: /oauth2/ping
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /oauth2/ready
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
+          volumeMounts:
+            - name: cookie-key
+              mountPath: /var/run/apps-login
+              readOnly: true
+            {{- if $hasCa }}
+            - name: identity-ca
+              mountPath: /var/run/apps-login/ca
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: cookie-key
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        {{- if $hasCa }}
+        - name: identity-ca
+          configMap:
+            name: apps-login-ca
+        {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: apps-login
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/name: apps-login
+spec:
+  type: ClusterIP
+  selector:
+    {{- toYaml $proxyLabels | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ $proxyPort }}
+      targetPort: http
+      protocol: TCP
+---
+# One rule for the login proxy's own paths and exactly one rule per declared application (SPEC.md section 5.9).
+{{- $entryGw := required "installation.entry.gateway is required" $inst.entry.gateway }}
+{{- $gwParts := splitList "/" (toString $entryGw) }}
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: apps-login
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/name: apps-login
+spec:
+  parentRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      namespace: {{ index $gwParts 0 | quote }}
+      name: {{ index $gwParts 1 | quote }}
+  hostnames:
+    - {{ $host | quote }}
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /oauth2/
+      backendRefs:
+        - name: apps-login
+          port: {{ $proxyPort }}
+    {{- range $app := $apps }}
+    - matches:
+        - path:
+            type: PathPrefix
+            value: {{ $app.path | quote }}
+      backendRefs:
+        - name: apps-login
+          port: {{ $proxyPort }}
+    {{- end }}
+---
+# Entry data plane -> login proxy port only.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-apps-login-ingress
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- toYaml $proxyLabels | nindent 6 }}
+    matchExpressions:
+      - key: vcluster.loft.sh/managed-by
+        operator: DoesNotExist
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $inst.entry.dataPlaneNamespace | quote }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $inst.entry.podSelector | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ $proxyPort }}
+---
+# Login proxy -> identity service (as the control plane) and each declared application's port.
+# Host DNS for the proxy is never opened here; it lives exclusively in the CNI policy below (U8).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-apps-login-egress
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- toYaml $proxyLabels | nindent 6 }}
+    matchExpressions:
+      - key: vcluster.loft.sh/managed-by
+        operator: DoesNotExist
+  policyTypes:
+    - Egress
+  egress:
+    {{- if not (empty $inst.identity.service) }}
+    {{- $identityNs := include "boundary.serviceNamespace" $inst.identity.service }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $identityNs | quote }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $inst.identity.podSelector | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ $inst.identity.port }}
+    {{- else }}
+    - to:
+        {{- range $cidr := $inst.identity.egressCidrs }}
+        - ipBlock:
+            cidr: {{ $cidr | quote }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ $inst.identity.port }}
+    {{- end }}
+    {{- range $app := $apps }}
+    - to:
+        - podSelector:
+            matchLabels:
+              vcluster.loft.sh/managed-by: {{ $release | quote }}
+              vcluster.loft.sh/namespace: {{ $app.namespace | quote }}
+      ports:
+        - protocol: TCP
+          port: {{ $app.port }}
+    {{- end }}
+---
+# Login proxy hostname-scoped DNS to host.dns: identity.issuer (with its search expansions) and the
+# absolute names of the application Services, exact matchName only (U8).
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: allow-apps-login-cni-egress
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" . | nindent 4 }}
+spec:
+  endpointSelector:
+    matchLabels:
+      {{- toYaml $proxyLabels | nindent 6 }}
+    matchExpressions:
+      - key: vcluster.loft.sh/managed-by
+        operator: DoesNotExist
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            "k8s:io.kubernetes.pod.namespace": {{ $inst.host.dns.namespace | quote }}
+            {{- range $k := keys $inst.host.dns.podSelector | sortAlpha }}
+            {{ printf "k8s:%s" $k | quote }}: {{ index $inst.host.dns.podSelector $k | quote }}
+            {{- end }}
+      toPorts:
+        - ports:
+            - port: {{ $inst.host.dns.port | toString | quote }}
+              protocol: UDP
+            - port: {{ $inst.host.dns.port | toString | quote }}
+              protocol: TCP
+          rules:
+            dns:
+              {{- range $name := uniq $dnsNames }}
+              - matchName: {{ $name | quote }}
+              {{- end }}
+{{- range $app := $apps }}
+---
+# The one network rule of application {{ $app.service }}: login proxy -> its pods, on its port only.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ printf "allow-app-%s" $app.service | quote }}
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" $ | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      vcluster.loft.sh/managed-by: {{ $release | quote }}
+      vcluster.loft.sh/namespace: {{ $app.namespace | quote }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- toYaml $proxyLabels | nindent 14 }}
+            matchExpressions:
+              - key: vcluster.loft.sh/managed-by
+                operator: DoesNotExist
+      ports:
+        - protocol: TCP
+          port: {{ $app.port }}
+{{- end }}
+{{- end -}}

@@ -1,12 +1,19 @@
-# Feature: WS6
+# Feature: WS6, WS-UX-2
 """Host proof of the identity adapter (issue #17, U5 on the host; SPEC.md sections 5.7, 7.1).
 
 Against a cluster-admin host that runs the base composition, described by a host file, it sets
-up its own realm in the base's Keycloak, two real vCluster Streams and the controller with only
+up its own realm in the base's Keycloak, two real vCluster Streams and the controller with
 its identity loop, then shows registration by the controller, a workload's exchange, the
 cross-Stream refusal, a workload's TokenRequest for its own service account, key rotation in
 three steps, sleep, detach, the reuse rule in real time and the controller's own admin and Git
-exchanges. The Keycloak admin password reaches only the admin pod, through its Secret reference.
+exchanges. A person's way in (SPEC.md sections 5.7, 5.8): a synthetic user in the first Stream's
+access group gets a kubeconfig from the connect page and lists the Stream's namespaces, one outside
+gets 404 for that kubeconfig and 403 at the Stream's API; for this the controller also runs its
+RBAC loop and connect page behind oauth2-proxy, and the probe stands in for the installation base
+with the Streams' groups and the connect page's client. A Stream's application login client
+(SPEC.md section 5.9, U32): created on the namespace's `applications` label, a person's browser
+login through it, removed with the label. The Keycloak admin password reaches only the admin
+pod, through its Secret reference.
 Everything the probe creates carries its marker label and is removed by `down`, which tries every
 step and lists what is left and what failed; a SIGTERM or SIGHUP runs the teardown too.
 `--plant-fault reuse-off` builds the controller with assertion reuse switched off, and
@@ -43,6 +50,8 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from harness.probes.early.probes import (  # noqa: E402
+    BOUNDARY_CHART_DIR,
+    _build_chart_render_values,
     _rewrite_kubeconfig_for_port_forward,
     load_ring_defaults,
     render_sandbox_boundary_coredns,
@@ -67,6 +76,15 @@ FAULTS = ("reuse-off", "two-step-rotation")
 TOKEN_FILE = "/var/run/secrets/tokens/token"
 # Keycloak 26.8.2's refusal of an assertion older than `fedClientAssertionMaxExp`.
 AGE_REFUSAL = "Token was issued too far in the past to be used now"
+# A person's way in: the layer's defaults (SPEC.md sections 4.2, 5.7, 5.8).
+GROUP_SCHEME = "/{factory}/{stream}/{role}"
+GROUP_CLAIM = "groups"
+CONNECT_CLIENT_ID = "workspace-connect"
+CONNECT_SECRET = "workspace-connect-oauth2"
+CONNECT_PORT = 8082
+CONNECT_PROXY_PORT = 4180
+LOGIN_REDIRECT = "http://localhost:8000"
+PERSON_POD = "person"
 
 
 class ProbeError(RuntimeError):
@@ -160,8 +178,26 @@ class Host:
     def token_url(self) -> str:
         return f"{self.issuer}/protocol/openid-connect/token"
 
+    @property
+    def app_domain(self) -> str:
+        """`installation.entry.appDomain` of the probe (SPEC.md section 5.9), derived from `entryDomain`."""
+        return f"apps.{self.entry_domain}"
+
     def stream_issuer(self, stream: str) -> str:
         return f"https://sa.{stream}.{self.entry_domain}"
+
+    @property
+    def installation(self) -> str:
+        # Installation and Factory share the name: an installation holds one Factory (SPEC.md section 8.2).
+        return f"{self.prefix}-probe"
+
+    def access(self, stream: str) -> str:
+        """The first Stream is `admin`, the second `gitops`."""
+        return "admin" if stream == self.streams[0] else "gitops"
+
+    @property
+    def connect_url(self) -> str:
+        return f"http://workspace-connect.{self.ns_ctrl}.svc.cluster.local:{CONNECT_PROXY_PORT}"
 
     @staticmethod
     def stream_ns(stream: str) -> str:
@@ -309,6 +345,8 @@ class Probe:
         if stream:
             labels[f"{self.h.label_prefix}/stream"] = stream
             labels[f"{self.h.label_prefix}/lifecycle"] = lifecycle
+            labels[f"{self.h.label_prefix}/installation"] = self.h.installation
+            labels[f"{self.h.label_prefix}/access"] = self.h.access(stream)
         return {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": name, "labels": labels}}
 
     # ---- keys, generated in memory (openssl through pipes)
@@ -357,12 +395,14 @@ class Probe:
             },
         }
 
-    def admin(self, op: str, cfg: Mapping[str, Any]) -> dict[str, Any]:
+    def admin(self, op: str, cfg: Mapping[str, Any], *, secret: bool = False) -> dict[str, Any]:
+        """`secret` passes `cfg` through stdin instead of the command line."""
         script = (HERE / "kc_admin.py").read_text(encoding="utf-8")
+        arg, stdin = ("-", json.dumps(cfg).encode()) if secret else (json.dumps(cfg), None)
         try:
             res = subprocess.run(
-                ["kubectl", "exec", "-n", self.h.ns_kc, self.h.admin_pod, "--", "python3", "-c", script, op, json.dumps(cfg)],
-                capture_output=True, timeout=180,
+                ["kubectl", "exec", *(["-i"] if secret else []), "-n", self.h.ns_kc, self.h.admin_pod, "--", "python3", "-c", script, op, arg],
+                input=stdin, capture_output=True, timeout=180,
             )
         except subprocess.TimeoutExpired as err:
             raise ProbeError(f"admin {op}: timed out after 180 s") from err
@@ -410,12 +450,29 @@ class Probe:
         return dest
 
     def vcluster_values(self, stream: str, lifecycle: str, extra: Callable[[dict[str, Any]], None] | None = None) -> Path:
-        _, values = render_sandbox_vcluster_values(stream_name=stream, namespace=Host.stream_ns(stream), lifecycle=lifecycle, entry_domain=self.h.entry_domain)
+        raw, values = render_sandbox_vcluster_values(stream_name=stream, namespace=Host.stream_ns(stream), lifecycle=lifecycle, entry_domain=self.h.entry_domain)
+        # People log in: keep the chart's authentication configuration, which the sandbox drops, over oidc_auth_doc's ConfigMap.
+        raw_p, p = raw["controlPlane"]["statefulSet"]["persistence"], values["controlPlane"]["statefulSet"]["persistence"]
+        for key in ("addVolumes", "addVolumeMounts"):
+            p.setdefault(key, []).extend(v for v in raw_p.get(key) or [] if v.get("name") == "oidc-auth")
+        api = values["controlPlane"]["distro"]["k8s"]["apiServer"]
+        api["extraArgs"] += [a for a in raw["controlPlane"]["distro"]["k8s"]["apiServer"]["extraArgs"] if a.startswith("--authentication-config=")]
         if extra:
             extra(values)
         path = self.tmp / f"values-{stream}-{lifecycle}-{secrets.token_hex(3)}.yaml"
         path.write_text(yaml.safe_dump(values, sort_keys=False), encoding="utf-8")
         return path
+
+    def oidc_auth_doc(self, stream: str) -> dict[str, Any]:
+        """The boundary chart's authentication configuration of the Stream, trusting the probe's realm."""
+        vals = _build_chart_render_values(stream_name=stream, lifecycle="active", ring_defaults=load_ring_defaults(), enable_rewrite_hosts=False, entry_domain=self.h.entry_domain)
+        vals["installation"]["identity"].update(issuer=self.h.issuer, groupClaim=GROUP_CLAIM, certificateAuthority=self.ca_pem.decode())
+        path = self.tmp / f"boundary-{stream}.yaml"
+        path.write_text(yaml.safe_dump(vals, sort_keys=False), encoding="utf-8")
+        out = run(["helm", "template", f"vc-{stream}", str(BOUNDARY_CHART_DIR), "-s", "templates/oidc-auth.yaml", "-f", str(path)], timeout=60)
+        doc = next(d for d in yaml.safe_load_all(out) if isinstance(d, dict) and d.get("kind") == "ConfigMap")
+        doc["metadata"].setdefault("labels", {}).update(self.marker())
+        return doc
 
     def helm_vcluster(self, stream: str, values: Path) -> None:
         run(["helm", "upgrade", "--install", f"vc-{stream}", str(self.vcluster_chart()), "-n", Host.stream_ns(stream), "-f", str(values)], timeout=300)
@@ -618,12 +675,17 @@ class Probe:
             ]
         sel = {"app.kubernetes.io/name": "workspace-controller"}
         env = {
-            "WORKSPACE_CONTROLLER_INSTALLATION_NAME": f"{h.prefix}-probe",
-            "WORKSPACE_CONTROLLER_FACTORY_NAME": f"{h.prefix}-probe",
+            "WORKSPACE_CONTROLLER_INSTALLATION_NAME": h.installation,
+            "WORKSPACE_CONTROLLER_FACTORY_NAME": h.installation,
+            "WORKSPACE_CONTROLLER_GROUP_SCHEME": GROUP_SCHEME,
+            "WORKSPACE_CONTROLLER_CONNECT_LISTEN_ADDR": f"127.0.0.1:{CONNECT_PORT}",
+            "WORKSPACE_CONTROLLER_CONNECT_HOSTNAME": f"connect.{h.entry_domain}",
+            "WORKSPACE_CONTROLLER_GIT_DECLARATION_REPO": f"https://git.{h.entry_domain}/probe/declarations.git",
             "WORKSPACE_CONTROLLER_LABEL_PREFIX": h.label_prefix,
             "WORKSPACE_CONTROLLER_PROBE_ADDR": "0.0.0.0:8081",
             "WORKSPACE_CONTROLLER_LOG_LEVEL": "info",
             "WORKSPACE_CONTROLLER_ENTRY_DOMAIN": h.entry_domain,
+            "WORKSPACE_CONTROLLER_APP_DOMAIN": h.app_domain,
             "WORKSPACE_CONTROLLER_IDENTITY_ADMIN_URL": f"{h.kc_url}/admin/realms/{h.realm}",
             "WORKSPACE_CONTROLLER_IDENTITY_ISSUER": h.issuer,
             "WORKSPACE_CONTROLLER_IDENTITY_CLIENT_ID": CONTROLLER_CLIENT_ID,
@@ -660,17 +722,75 @@ class Probe:
                                 {"name": "oidc-sa-token", "mountPath": "/var/run/secrets/tokens", "readOnly": True},
                                 {"name": "identity-ca", "mountPath": "/var/run/nexus/ca/identity", "readOnly": True},
                             ],
-                        }],
+                        }, self.connect_proxy()],
                         "volumes": [
                             {"name": "oidc-sa-token", "projected": {"sources": [{"serviceAccountToken": {"audience": h.issuer, "expirationSeconds": TOKEN_SECONDS, "path": "controller-jwt"}}]}},
                             {"name": "identity-ca", "configMap": {"name": "identity-ca"}},
+                            {"name": "oauth2-secrets", "secret": {"secretName": CONNECT_SECRET, "defaultMode": 288}},
                         ],
                     },
                 },
             },
         })
+        docs.append({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {"name": "workspace-connect", "namespace": ns, "labels": self.marker()},
+            "spec": {"selector": sel, "ports": [{"name": "connect-proxy", "port": CONNECT_PROXY_PORT, "targetPort": CONNECT_PROXY_PORT}]},
+        })
         docs.append(self.git_path_pod())
+        docs.append(self.person_pod())
         return docs
+
+    def connect_proxy(self) -> dict[str, Any]:
+        """The chart's oauth2-proxy sidecar of the connect page (charts/installation, controller-deployment.yaml)."""
+        h = self.h
+        args = [
+            "--provider=oidc", f"--oidc-issuer-url={h.issuer}", f"--client-id={CONNECT_CLIENT_ID}",
+            "--client-secret-file=/var/run/oauth2-proxy/secrets/client-secret", "--cookie-secret-file=/var/run/oauth2-proxy/secrets/cookie-secret",
+            f"--redirect-url=https://connect.{h.entry_domain}/oauth2/callback", "--oidc-email-claim=sub", f"--oidc-groups-claim={GROUP_CLAIM}",
+            "--scope=openid profile email", "--email-domain=*", "--code-challenge-method=S256", "--insecure-oidc-skip-nonce=false",
+            "--pass-user-headers=true", "--skip-auth-strip-headers=true", "--pass-basic-auth=false", "--pass-access-token=false",
+            "--pass-authorization-header=false", "--set-xauthrequest=false", "--session-cookie-minimal=true", "--proxy-websockets=false",
+            "--disable-keep-alives=true", "--reverse-proxy=true", "--skip-provider-button=true", "--cookie-name=__Host-ws_connect",
+            "--cookie-path=/", "--cookie-secure=true", "--cookie-httponly=true", "--cookie-samesite=lax", "--cookie-csrf-per-request=true",
+            "--cookie-csrf-per-request-limit=5", "--cookie-csrf-expire=5m", "--cookie-expire=15m", f"--http-address=0.0.0.0:{CONNECT_PROXY_PORT}",
+            "--ping-path=/ping", "--ready-path=/ready", f"--upstream=http://127.0.0.1:{CONNECT_PORT}",
+            "--provider-ca-file=/var/run/oauth2-proxy/ca/identity/ca.crt", "--use-system-trust-store=false",
+        ]
+        return {
+            "name": "oauth2-proxy",
+            "image": deps_image("quay.io/oauth2-proxy/oauth2-proxy"),
+            "args": args,
+            "ports": [{"name": "connect-proxy", "containerPort": CONNECT_PROXY_PORT}],
+            "readinessProbe": {"httpGet": {"path": "/ready", "port": "connect-proxy"}},
+            "securityContext": {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True, "capabilities": {"drop": ["ALL"]}},
+            "resources": {"requests": {"cpu": "10m", "memory": "32Mi"}, "limits": {"cpu": "200m", "memory": "128Mi"}},
+            "volumeMounts": [
+                {"name": "oauth2-secrets", "mountPath": "/var/run/oauth2-proxy/secrets", "readOnly": True},
+                {"name": "identity-ca", "mountPath": "/var/run/oauth2-proxy/ca/identity", "readOnly": True},
+            ],
+        }
+
+    def person_pod(self) -> dict[str, Any]:
+        """Where the probe's synthetic people sign in from: no service-account token, only the realm's CA."""
+        return {
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": PERSON_POD, "namespace": self.h.ns_ctrl, "labels": self.marker()},
+            "spec": {
+                "automountServiceAccountToken": False,
+                "securityContext": {"runAsNonRoot": True, "runAsUser": 10001, "seccompProfile": {"type": "RuntimeDefault"}},
+                "containers": [{
+                    "name": "main",
+                    "image": self.python_image,
+                    "command": ["python3", "-c", "import time\nwhile True: time.sleep(3600)"],
+                    "env": [{"name": "CA_PEM", "value": self.ca_pem.decode()}],
+                    "securityContext": {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True, "capabilities": {"drop": ["ALL"]}},
+                    "resources": {"requests": {"cpu": "10m", "memory": "32Mi"}, "limits": {"cpu": "200m", "memory": "128Mi"}},
+                }],
+            },
+        }
 
     def git_path_pod(self) -> dict[str, Any]:
         """A pod of the controller's service account: the Git side of the controller's identity."""
@@ -719,6 +839,7 @@ class Probe:
             kubectl("wait", "--for=condition=Ready", "pod/controller-identity-check", "-n", h.ns_ctrl, "--timeout=180s", timeout=200)
             return
         for s in h.streams:
+            apply([self.oidc_auth_doc(s)])
             self.helm_vcluster(s, self.vcluster_values(s, "active"))
             # The boundary chart's host DNS Service, whose address the syncer gives synced pods.
             _, dns = render_sandbox_boundary_coredns(stream_name=s, namespace=Host.stream_ns(s))
@@ -727,10 +848,12 @@ class Probe:
         for s in h.streams:
             self.wait_control_plane(s)
         image = self.controller_image_ref()
+        # The connect page's client secret and oauth2-proxy's 32-byte cookie secret, never shown.
+        create_secret(h.ns_ctrl, CONNECT_SECRET, {"client-secret": secrets.token_urlsafe(32).encode(), "cookie-secret": secrets.token_hex(16).encode()})
         apply(self.controller_docs(image))
         kubectl("rollout", "status", "deployment/workspace-controller", "-n", h.ns_ctrl, "--timeout=240s", timeout=260)
-        kubectl("wait", "--for=condition=Ready", "pod/controller-identity-check", "-n", h.ns_ctrl, "--timeout=180s", timeout=200)
-        self.record("controller running with only its identity loop", True, image=image, plantedFault=self.fault)
+        kubectl("wait", "--for=condition=Ready", "pod/controller-identity-check", f"pod/{PERSON_POD}", "-n", h.ns_ctrl, "--timeout=180s", timeout=200)
+        self.record("controller running with its identity and RBAC loops and its connect page", True, image=image, plantedFault=self.fault)
 
     def down(self) -> dict[str, Any]:
         """Tries every teardown step, whatever failed before, and reports what is left and every
@@ -791,6 +914,59 @@ class Probe:
             git=git, admin=adm, provider=h.controller_idp,
         )
 
+    def prove_people(self) -> None:
+        """A person's way in (SPEC.md sections 5.7, 5.8). The probe stands in for the installation
+        base: it takes the Streams from the namespaces of this installation and makes their groups,
+        the connect page's client and two synthetic users, one in the first Stream's access group."""
+        h = self.h
+        a, lp = h.streams[0], h.label_prefix
+        streams = sorted(ns["metadata"]["labels"][f"{lp}/stream"] for ns in kubectl_json("get", "ns", "-l", f"{lp}/installation={h.installation},{lp}/stream")["items"])
+        member, outsider = f"{h.prefix}-member", f"{h.prefix}-outsider"
+        passwords = {p: secrets.token_urlsafe(24) for p in (member, outsider)}
+        group = f"/{h.installation}/{a}/{h.access(a)}"
+        made = self.admin("people", {
+            "realm": h.realm, "factory": h.installation, "streams": streams, "groupClaim": GROUP_CLAIM,
+            "connect": {
+                "clientId": CONNECT_CLIENT_ID,
+                "secret": base64.b64decode(kubectl("get", "secret", CONNECT_SECRET, "-n", h.ns_ctrl, "-o", "jsonpath={.data.client-secret}")).decode(),
+                "redirectUri": f"https://connect.{h.entry_domain}/oauth2/callback",
+            },
+            "people": [{"name": member, "password": passwords[member], "groups": [group]}, {"name": outsider, "password": passwords[outsider], "groups": []}],
+        }, secret=True)
+        access = yaml.safe_load(base64.b64decode(kubectl("get", "secret", f"vc-{a}-access", "-n", Host.stream_ns(a), "-o", "jsonpath={.data.config}")))
+        cfg = {
+            "connectUrl": h.connect_url, "issuer": h.issuer, "stream": a, "loginRedirect": LOGIN_REDIRECT,
+            "apiUrl": f"https://vc-{a}.{Host.stream_ns(a)}.svc:443",
+            "streamCa": base64.b64decode(access["clusters"][0]["cluster"]["certificate-authority-data"]).decode(),
+        }
+        script = (HERE / "person.py").read_text(encoding="utf-8")
+
+        def person(name: str) -> dict[str, Any]:
+            out = run(["kubectl", "exec", "-i", "-n", h.ns_ctrl, PERSON_POD, "--", "python3", "-c", script, json.dumps({**cfg, "user": name})], stdin=passwords[name], timeout=120)
+            return json.loads(out.strip().splitlines()[-1])
+
+        def audience(r: Mapping[str, Any]) -> list[str]:
+            aud = r["token"]["aud"]
+            return aud if isinstance(aud, list) else [aud]
+
+        # The controller binds the group `access` names once the Stream is ready; before that the member gets 403 too.
+        inside = wait_for(f"{member} lists namespaces in {a}", lambda: (r := person(member))["namespaces"]["status"] == 200 and r, SETTLE_SECONDS, 10)
+        c = inside["connect"]
+        self.record(
+            "a person in the Stream's access group gets a kubeconfig from the connect page and lists the Stream's namespaces",
+            c["page"] == 200 and c["pageNamesStream"] and c["kubeconfig"] == 200 and c["attachment"]
+            and c["kubeconfigLoginClient"] and c["kubeconfigIssuer"] and c["kubeconfigNoToken"]
+            and group in (inside["token"]["groups"] or []) and f"stream-{a}" in audience(inside) and "default" in inside["namespaces"]["names"],
+            groupsMade=made["groups"], members=made["members"], result=inside,
+        )
+        outside = person(outsider)
+        self.record(
+            "a person outside the group gets 404 for the Stream's kubeconfig at the connect page and 403 at the Stream's API",
+            outside["connect"]["callback"] == 302 and outside["connect"]["page"] == 200 and outside["connect"]["kubeconfig"] == 404 and not outside["token"]["groups"]
+            and f"stream-{a}" in audience(outside) and outside["namespaces"]["status"] == 403,
+            result=outside,
+        )
+
     def registered_kids(self, stream: str, kids: list[str]) -> dict[str, Any] | None:
         """Keycloak's entry for the Stream once it holds exactly `kids`."""
         e = self.admin("state", {"realm": self.h.realm, "aliases": [Host.client_id(stream)]})["streams"][Host.client_id(stream)]
@@ -844,6 +1020,13 @@ class Probe:
         st = wait_for("the controller's registration of both Streams", registered, settle)
         ok = all(st[Host.client_id(s)]["client"] == {"authenticator": "federated-jwt", "issuerAlias": Host.client_id(s), "subject": "system:serviceaccount:default:workload"} for s in h.streams)
         self.record("controller registered each Stream's issuer and key set", ok, virtualKids=kids, keycloak=st)
+
+        # 1a. A person's way in, through the login client the controller just registered.
+        self.prove_people()
+
+        # 1b. Applications (SPEC.md section 5.9, U32): the namespace label makes the controller
+        # create `stream-<b>-apps`; a person logs in through it and its removal removes the client.
+        self.prove_applications(b)
 
         # 2. Workloads inside the virtual clusters. The second Stream holds the Role that lets its
         # workload request a token for its own service account; its reuse pod starts now.
@@ -951,6 +1134,44 @@ class Probe:
             if str(rec.get("level", "")).upper() in ("ERROR", "WARN"):
                 errors.append({k: rec.get("fields", rec).get(k) for k in ("event", "error_code", "detail", "stream")})
         self.record("controller log over the run", True, events=events, warningsAndErrors=errors[:20])
+
+    def prove_applications(self, stream: str) -> None:
+        h = self.h
+        client_id = f"{Host.client_id(stream)}-apps"
+        redirect = f"https://{stream}.{h.app_domain}/oauth2/callback"
+        # The group `prove_people` made for this Stream's access mode, the application's one role.
+        group = f"/{h.installation}/{stream}/{h.access(stream)}"
+
+        def apps_client() -> dict[str, Any] | None:
+            return self.admin("apps_state", {"realm": h.realm, "clientId": client_id})["client"]
+
+        kubectl("label", "ns", Host.stream_ns(stream), f"{h.label_prefix}/applications=true", "--overwrite")
+        client = wait_for(f"the controller's {client_id}", apps_client, SETTLE_SECONDS)
+        self.record(
+            "applications: the controller created the public PKCE client with only the Stream's callback",
+            client == {
+                "publicClient": True, "standardFlowEnabled": True, "directAccessGrantsEnabled": False,
+                "redirectUris": [redirect], "role": "app-login", "pkceMethod": "S256",
+                "mappers": ["app-groups", "app-human"],
+            },
+            client=client,
+        )
+        login = self.admin("person_login", {
+            "realm": h.realm, "clientId": client_id, "redirectUri": redirect, "group": group,
+            "groupClaim": GROUP_CLAIM, "username": f"{h.prefix}-person-{secrets.token_hex(3)}",
+        })
+        claims = login.get("claims") or {}
+        self.record(
+            "applications: a person logs in through the client with the proxy's fixed non-secret value; the ID token names the person's group, the access token no group, human, 900 s, and no Stream audience",
+            login.get("ok") is True and login.get("tokenStatus") == 200 and claims.get("azp") == client_id
+            and group in (claims.get("idTokenGroups") or []) and claims.get("groups") is None
+            and claims.get("human") is True and claims.get("lifetime") == 900
+            and Host.client_id(stream) not in claims.get("aud", []),
+            result=login,
+        )
+        kubectl("label", "ns", Host.stream_ns(stream), f"{h.label_prefix}/applications-")
+        wait_for(f"{client_id} removed with the declaration", lambda: apps_client() is None, SETTLE_SECONDS)
+        self.record("applications: removing the declaration removed the client", apps_client() is None)
 
     def rotation(self, stream: str, before: list[str]) -> list[str]:
         """Rotates the Stream's signing key and returns the key ids left. Right after each step a

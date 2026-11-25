@@ -1,4 +1,4 @@
-# Feature: WS6
+# Feature: WS6, WS-UX-2
 """Keycloak admin steps of the identity host probe; runs inside the probe's admin pod.
 
 The admin password reaches this script only through the pod's environment (a Secret of the
@@ -202,6 +202,116 @@ def state(cfg):
     return {"ok": True, "streams": out}
 
 
+def apps_state(cfg):
+    """Reports the application login client `stream-<name>-apps` (SPEC.md section 5.9), or None."""
+    tok = admin_token()
+    base = f"/admin/realms/{cfg['realm']}"
+    uuid = client_uuid(tok, cfg["realm"], cfg["clientId"])
+    if not uuid:
+        return {"ok": True, "client": None}
+    status, client = call("GET", f"{base}/clients/{uuid}", tok)
+    need(status, (200,), f"read client {cfg['clientId']}", client)
+    st_m, mappers = call("GET", f"{base}/clients/{uuid}/protocol-mappers/models", tok)
+    need(st_m, (200,), f"read mappers {cfg['clientId']}", mappers)
+    attrs = client.get("attributes") or {}
+    return {"ok": True, "client": {
+        "publicClient": client.get("publicClient"),
+        "standardFlowEnabled": client.get("standardFlowEnabled"),
+        "directAccessGrantsEnabled": client.get("directAccessGrantsEnabled"),
+        "redirectUris": sorted(client.get("redirectUris") or []),
+        "role": attrs.get("workspace.client-role"),
+        "pkceMethod": attrs.get("pkce.code.challenge.method"),
+        "mappers": sorted(m.get("name", "") for m in (mappers or [])),
+    }}
+
+
+class _Keep(urllib.request.HTTPRedirectHandler):
+    """Stops at every redirect so the probe reads the `Location` (the callback host never resolves)."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def person_login(cfg):
+    """A person of `group` logs in through `clientId` as a browser does (authorization code, PKCE
+    S256) and the probe reads the claims of the access token; the person is removed afterwards.
+    The token request carries the login proxy's fixed `client_secret=public-client` (SPEC.md 5.9)."""
+    import base64
+    import hashlib
+    import html
+    import http.cookiejar
+    import re
+    import secrets
+
+    tok = admin_token()
+    realm = cfg["realm"]
+    base = f"/admin/realms/{realm}"
+    parent_id = None
+    for name in cfg["group"].strip("/").split("/"):
+        parent_id = group(tok, base, parent_id, name)
+    username = cfg["username"]
+    password = secrets.token_urlsafe(24)
+    status, value = call("POST", f"{base}/users", tok, {
+        "username": username, "enabled": True, "emailVerified": True,
+        "firstName": "Probe", "lastName": "Person", "email": f"{username}@example.invalid",
+        "credentials": [{"type": "password", "value": password, "temporary": False}],
+    })
+    need(status, (201,), "create person", value)
+    status, users = call("GET", f"{base}/users?username={urllib.parse.quote(username)}&exact=true", tok)
+    user_id = users[0]["id"]
+    try:
+        status, value = call("PUT", f"{base}/users/{user_id}/groups/{parent_id}", tok)
+        need(status, (204,), "person joins group", value)
+        verifier = secrets.token_urlsafe(48)
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+        opener = urllib.request.build_opener(
+            urllib.request.HTTPSHandler(context=CTX),
+            urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()),
+            _Keep(),
+        )
+        auth = f"{BASE}/realms/{realm}/protocol/openid-connect/auth?" + urllib.parse.urlencode({
+            "client_id": cfg["clientId"], "redirect_uri": cfg["redirectUri"], "response_type": "code",
+            "scope": "openid", "state": secrets.token_hex(8), "nonce": secrets.token_hex(8),
+            "code_challenge": challenge, "code_challenge_method": "S256",
+        })
+        with opener.open(auth, timeout=30) as resp:
+            page = resp.read().decode(errors="replace")
+        action = re.search(r'<form[^>]*id="kc-form-login"[^>]*action="([^"]+)"', page)
+        if not action:
+            return {"ok": False, "step": "login form", "detail": page[:300]}
+        try:
+            opener.open(urllib.request.Request(
+                html.unescape(action.group(1)),
+                data=urllib.parse.urlencode({"username": username, "password": password}).encode(),
+                method="POST",
+            ), timeout=30)
+            return {"ok": False, "step": "login did not redirect to the callback"}
+        except urllib.error.HTTPError as err:
+            location = err.headers.get("Location", "")
+        if not location.startswith(cfg["redirectUri"]):
+            return {"ok": False, "step": "callback", "location": location.split("?")[0]}
+        code = urllib.parse.parse_qs(urllib.parse.urlparse(location).query)["code"][0]
+        status, value = call("POST", f"/realms/{realm}/protocol/openid-connect/token", form={
+            "grant_type": "authorization_code", "client_id": cfg["clientId"], "client_secret": "public-client",
+            "code": code, "code_verifier": verifier, "redirect_uri": cfg["redirectUri"],
+        })
+        if status != 200:
+            return {"ok": True, "tokenStatus": status, "error": (value or {}).get("error") if isinstance(value, dict) else None}
+        def claims_of(jwt):
+            payload = jwt.split(".")[1]
+            return json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+
+        claims, id_claims = claims_of(value["access_token"]), claims_of(value["id_token"])
+        aud = claims.get("aud")
+        return {"ok": True, "tokenStatus": status, "claims": {
+            "azp": claims.get("azp"), "aud": aud if isinstance(aud, list) else ([aud] if aud else []),
+            "groups": claims.get(cfg["groupClaim"]), "idTokenGroups": id_claims.get(cfg["groupClaim"]),
+            "human": claims.get("human"), "lifetime": claims.get("exp", 0) - claims.get("iat", 0),
+        }}
+    finally:
+        call("DELETE", f"{base}/users/{user_id}", tok)
+
+
 def drop(cfg):
     """Deletes the probe's realm and reports whether it is gone."""
     tok = admin_token()
@@ -211,6 +321,70 @@ def drop(cfg):
     return {"ok": status == 404, "realmGone": status == 404}
 
 
+def group(tok, base, parent_id, name):
+    """The id of the group `name` under `parent_id` (the realm's top level when None), made if absent."""
+    path = f"{base}/groups/{parent_id}/children" if parent_id else f"{base}/groups"
+
+    def find():
+        status, found = call("GET", f"{path}?max=1000&briefRepresentation=true", tok)
+        need(status, (200,), f"list groups under {parent_id or 'the realm'}", found)
+        return next((g["id"] for g in found if g.get("name") == name), None)
+
+    gid = find()
+    if gid:
+        return gid
+    status, value = call("POST", path, tok, {"name": name})
+    need(status, (201,), f"create group {name}", value)
+    return find()
+
+
+def people(cfg):
+    """Stands in for the installation base (SPEC.md section 5.7): the groups of each Stream, the
+    connect page's client with its group mapper, and synthetic users with their groups. The
+    passwords and the client secret come in `cfg`, read from stdin."""
+    tok = admin_token()
+    base = f"/admin/realms/{cfg['realm']}"
+    factory_id = group(tok, base, None, cfg["factory"])
+    groups = {}
+    for stream in cfg["streams"]:
+        stream_id = group(tok, base, factory_id, stream)
+        for role in ("admin", "gitops", "lead"):
+            groups[f"/{cfg['factory']}/{stream}/{role}"] = group(tok, base, stream_id, role)
+    conn = cfg["connect"]
+    status, value = call("POST", f"{base}/clients", tok, {
+        "clientId": conn["clientId"], "enabled": True, "publicClient": False, "secret": conn["secret"],
+        "standardFlowEnabled": True, "implicitFlowEnabled": False, "directAccessGrantsEnabled": False,
+        "serviceAccountsEnabled": False, "fullScopeAllowed": False, "redirectUris": [conn["redirectUri"]],
+        "attributes": {"pkce.code.challenge.method": "S256"},
+        "protocolMappers": [{
+            "name": "groups", "protocol": "openid-connect", "protocolMapper": "oidc-group-membership-mapper",
+            "config": {"claim.name": cfg["groupClaim"], "full.path": "true", "id.token.claim": "true",
+                       "access.token.claim": "false", "userinfo.token.claim": "true"},
+        }],
+    })
+    need(status, (201, 409), "create connect client", value)
+    members = {}
+    for person in cfg["people"]:
+        # A complete, verified profile keeps Keycloak from asking for one after the password.
+        status, _ = call("POST", f"{base}/users", tok, {
+            "username": person["name"], "enabled": True, "firstName": "Synthetic", "lastName": person["name"],
+            "email": f"{person['name']}@example.invalid", "emailVerified": True,
+        })
+        need(status, (201, 409), f"create user {person['name']}")
+        status, found = call("GET", f"{base}/users?username={urllib.parse.quote(person['name'])}&exact=true", tok)
+        need(status, (200,), f"find user {person['name']}")
+        uid = found[0]["id"]
+        status, _ = call("PUT", f"{base}/users/{uid}/reset-password", tok, {"type": "password", "value": person["password"], "temporary": False})
+        need(status, (204,), f"set the password of {person['name']}")
+        for path in person["groups"]:
+            status, value = call("PUT", f"{base}/users/{uid}/groups/{groups[path]}", tok)
+            need(status, (204,), f"put {person['name']} into {path}", value)
+        members[person["name"]] = person["groups"]
+    return {"ok": True, "groups": sorted(groups), "members": members}
+
+
 if __name__ == "__main__":
-    op, arg = sys.argv[1], json.loads(sys.argv[2])
-    print(json.dumps({"setup": setup, "state": state, "drop": drop}[op](arg), sort_keys=True))
+    # `-` reads the argument from stdin, so a password never shows in a process list.
+    op, arg = sys.argv[1], json.loads(sys.stdin.read() if sys.argv[2] == "-" else sys.argv[2])
+    ops = {"setup": setup, "state": state, "people": people, "apps_state": apps_state, "person_login": person_login, "drop": drop}
+    print(json.dumps(ops[op](arg), sort_keys=True))

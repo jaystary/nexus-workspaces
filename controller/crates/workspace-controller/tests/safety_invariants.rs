@@ -874,6 +874,8 @@ fn make_stream_spec(name: &str, lifecycle: Lifecycle, uses_kernel: bool) -> Stre
         delivery: None,
         offers: Vec::new(),
         reaches: Vec::new(),
+        applications: Vec::new(),
+        application_roles: Vec::new(),
         ring: 0,
         board_item: Some(1),
     }

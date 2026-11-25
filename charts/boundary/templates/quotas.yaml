@@ -11,11 +11,20 @@
 {{- $wl := $size.workloads -}}
 {{- $totalStorage := include "boundary.sumByteQuantities" (dict "a" $cp.storage "b" $wl.storage) -}}
 {{- $totalClaims := add (int $wl.claims) 1 -}}
+{{- /* The login proxy of declared applications adds one pod and exactly its 25m / 64Mi (SPEC.md sections 5.1, 5.9). */ -}}
+{{- $cpPods := 4 -}}
+{{- $cpCpu := $cp.cpu | toString -}}
+{{- $cpMemory := $cp.memory | toString -}}
+{{- if and (gt (len (index .Values.stream "applications" | default list)) 0) (ne .Values.stream.lifecycle "detached") -}}
+{{- $cpPods = 5 -}}
+{{- $cpCpu = include "boundary.sumCpuQuantities" (dict "a" $cp.cpu "b" "25m") -}}
+{{- $cpMemory = include "boundary.sumByteQuantities" (dict "a" $cp.memory "b" "64Mi") -}}
+{{- end -}}
 ---
 # Quota 1 (SPEC.md section 5.1): control plane, host-side CoreDNS, and snapshot jobs.
 # Kubernetes IsResourceQuotaScopeValidForResource permits only cpu, memory, and pods under
 # PriorityClass scopes; limits equal requests (Vorschlag); pod cap 4 covers control plane,
-# CoreDNS, CronJob, and PreSync Job.
+# CoreDNS, CronJob, and PreSync Job, and 5 adds the applications' login proxy with its 25m / 64Mi.
 apiVersion: v1
 kind: ResourceQuota
 metadata:
@@ -31,11 +40,11 @@ spec:
         values:
           - workspace-control-plane
   hard:
-    requests.cpu: {{ $cp.cpu | toString | quote }}
-    limits.cpu: {{ $cp.cpu | toString | quote }}
-    requests.memory: {{ $cp.memory | toString | quote }}
-    limits.memory: {{ $cp.memory | toString | quote }}
-    pods: "4"
+    requests.cpu: {{ $cpCpu | quote }}
+    limits.cpu: {{ $cpCpu | quote }}
+    requests.memory: {{ $cpMemory | quote }}
+    limits.memory: {{ $cpMemory | quote }}
+    pods: {{ $cpPods | quote }}
 ---
 # Quota 2 (SPEC.md section 5.1): synced workload pods (NotIn also matches pods without a PriorityClass).
 # Limits equal requests (Vorschlag).

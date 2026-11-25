@@ -11,7 +11,8 @@ installation.core.gateway.service is also admitted (deduplicated against
 delivery.namespace) for per-Stream gateway policy objects rendered in part 3;
 when installation.core.adapters is present, adapter-* destinations, adapterChart
 sourceRepos, and policy/PodDisruptionBudget are also admitted; standalone
-installations omit all core and adapter namespaces.
+installations omit all core and adapter namespaces. HTTPRoute is also admitted
+when installation.entry.appDomain is set (Stream applications, SPEC.md §5.9).
 */ -}}
 {{- $deliveryNs := required "installation.delivery.namespace is required" .Values.installation.delivery.namespace -}}
 {{- $ctrlNs := required "installation.controller.namespace is required" .Values.installation.controller.namespace -}}
@@ -114,9 +115,12 @@ spec:
       kind: VolumeSnapshot
     - group: gateway.networking.k8s.io
       kind: TLSRoute
-    {{- if $hasCore }}
+    {{- /* HTTPRoute: the kernel gateway's per-Stream route, or a Stream applications' route (SPEC.md section 5.9). */ -}}
+    {{- if or $hasCore (index .Values.installation.entry "appDomain") }}
     - group: gateway.networking.k8s.io
       kind: HTTPRoute
+    {{- end }}
+    {{- if $hasCore }}
     - group: agentgateway.dev
       kind: AgentgatewayPolicy
     {{- end }}

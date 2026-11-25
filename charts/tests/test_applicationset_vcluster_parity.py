@@ -386,6 +386,35 @@ class ApplicationSetVClusterParityTests(unittest.TestCase):
                 )
                 self.assertEqual(vc_vals["sync"]["toHost"]["pods"]["rewriteHosts"], {"enabled": False})
 
+        # 5. Declared applications (SPEC.md section 5.9): one toHost entry `app-<service>` per application
+        #    after the offers, with and without offers, in the ApplicationSet exactly as in the chart.
+        apps = [
+            {"namespace": "lager", "service": "lager-ui", "port": 8081, "path": "/"},
+            {"namespace": "lager", "service": "lager-bff", "port": 8082, "path": "/api/"},
+        ]
+        for label, keep_offers in (("apps-with-offers", True), ("apps-only", False)):
+            apps_stream = copy.deepcopy(nw_base_stream)
+            apps_stream["stream"]["applications"] = copy.deepcopy(apps)
+            apps_stream["stream"]["applicationRoles"] = ["planung"]
+            if not keep_offers:
+                apps_stream["stream"]["offers"] = []
+            with self.subTest(applications=label):
+                vc_vals = self._assert_exact_parity(
+                    case_label=label,
+                    appset=nw_appset,
+                    inst_doc=nw_inst,
+                    stream_doc=apps_stream,
+                    stream_filename="lagerplanung.yaml",
+                    run_boundary_audit=False,
+                )
+                self.assertEqual(
+                    vc_vals["networking"]["replicateServices"]["toHost"][-2:],
+                    [
+                        {"from": "lager/lager-ui", "to": "app-lager-ui"},
+                        {"from": "lager/lager-bff", "to": "app-lager-bff"},
+                    ],
+                )
+
         with self.subTest(ring="float-1.0"):
             float_stream = copy.deepcopy(nw_base_stream)
             float_stream["stream"]["ring"] = 1.0
@@ -548,6 +577,57 @@ class ApplicationSetVClusterParityTests(unittest.TestCase):
                             bad_violations,
                             f"{label}/{fault_label}: removing security block must violate restricted PSS",
                         )
+
+    def test_smallest_size_holds_every_control_plane_pod_with_applications(self) -> None:
+        # SPEC.md sections 5.1 and 5.9: on size `small`, the admin Stream's control plane, CoreDNS, both
+        # snapshot pods and the applications' login proxy all fit quota 1, which grows by the proxy only.
+        inst_doc = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "installation.yaml").read_text(encoding="utf-8"))
+        inst_doc["installation"]["entry"]["appDomain"] = "apps.nordwerk.example.org"
+        stream_doc = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "streams" / "versand.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(stream_doc["stream"]["access"], "admin")
+        stream_doc["stream"]["size"] = "small"
+        stream_doc["stream"]["applications"] = [{"namespace": "versand", "service": "versand-ui", "port": 8081, "path": "/"}]
+        stream_doc["stream"]["applicationRoles"] = ["planung"]
+        appset = render_appset_from_inst_dict(inst_doc, "par-quota-apps")
+        app = INSTALL.render_generated_application(appset, inst_doc, stream_doc, "versand.yaml")
+        vc = app["spec"]["sources"][0]["helm"]["valuesObject"]
+        bd_vals = app["spec"]["sources"][1]["helm"]["valuesObject"]
+        # The one oauth2-proxy pin: the installation chart's connect.proxy.image.
+        self.assertRegex(bd_vals["loginProxyImage"], r"/oauth2-proxy/oauth2-proxy:v7\.15\.6@sha256:[0-9a-f]{64}$")
+        with tempfile.TemporaryDirectory(prefix="ws-quota-apps-") as qtmp:
+            bd_vf = Path(qtmp) / "bd.yaml"
+            bd_vf.write_text(yaml.safe_dump(bd_vals, sort_keys=False), encoding="utf-8")
+            _, bd_docs = BOUNDARY.render_boundary([bd_vf], release_name="boundary-versand")
+
+        def pod(kind: str, name: str | None = None) -> dict[str, Any]:
+            d = next(d for d in bd_docs if d["kind"] == kind and (name is None or d["metadata"]["name"] == name))
+            spec = d["spec"]["jobTemplate"]["spec"] if kind == "CronJob" else d["spec"]
+            return spec["template"]["spec"]
+
+        vc_pod = {
+            "initContainers": [{"resources": vc["controlPlane"]["distro"]["k8s"]["resources"]}],
+            "containers": [{"resources": vc["controlPlane"]["statefulSet"]["resources"]}],
+        }
+        specs = [vc_pod, pod("Deployment", "coredns"), pod("CronJob"), pod("Job"), pod("Deployment", "apps-login")]
+        hard = next(d for d in bd_docs if d["kind"] == "ResourceQuota" and d["metadata"]["name"] == "control-plane-quota")["spec"]["hard"]
+        small = inst_doc["installation"]["sizes"]["small"]["controlPlane"]
+        self.assertEqual(int(hard["pods"]), len(specs))
+        self.assertEqual(
+            BOUNDARY_COMPLETE._parse_cpu_milli(str(hard["limits.cpu"])),
+            BOUNDARY_COMPLETE._parse_cpu_milli(str(small["cpu"])) + 25,
+        )
+        self.assertEqual(
+            BOUNDARY._parse_byte_quantity(str(hard["limits.memory"])),
+            BOUNDARY._parse_byte_quantity(str(small["memory"])) + 64 * 1024 * 1024,
+        )
+        for section, index in (("requests", 0), ("limits", 1)):
+            totals = [_effective_pod_resources(s)[index] for s in specs]
+            self.assertLessEqual(
+                sum(t["cpu"] for t in totals), BOUNDARY_COMPLETE._parse_cpu_milli(str(hard[f"{section}.cpu"])), section
+            )
+            self.assertLessEqual(
+                sum(t["memory"] for t in totals), BOUNDARY._parse_byte_quantity(str(hard[f"{section}.memory"])), section
+            )
 
     def test_planted_drift_and_invalid_enums_fail_closed(self) -> None:
         nw_inst = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "installation.yaml").read_text(encoding="utf-8"))

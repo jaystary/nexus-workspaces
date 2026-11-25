@@ -224,6 +224,8 @@ connect:
       repository: ""
       tag: "v7.15.6"
       # Pinned multi-arch OCI index digest for quay.io/oauth2-proxy/oauth2-proxy:v7.15.6 (deps.txt).
+      # The installation's one oauth2-proxy pin: also each Stream's application login proxy
+      # (`loginProxyImage`, SPEC.md section 5.9), whether or not `installation.connect` is set.
       digest: "sha256:c3415e8660af553f5e18f5d90db050614c02493c0ac6260ac59442f6d9b12048"
       pullPolicy: IfNotPresent
     # Bounded browser session cookie lifetime (15m matching the 900s human token ceiling; Vorschlag).

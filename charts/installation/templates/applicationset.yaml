@@ -473,13 +473,18 @@ spec:
                     - from: {{ printf "stream-%s/offer-%s" .stream .service | quote }}
                       to: {{ printf "workspace/%s-%s" .stream .service | quote }}
                     {{- end }}
-                  {{- if eq (len .stream.offers) 0 }}
+                  {{- $apps := index .stream "applications" | default list }}
+                  {{- if and (eq (len .stream.offers) 0) (eq (len $apps) 0) }}
                   toHost: []
                   {{- else }}
                   toHost:
                     {{- range .stream.offers }}
                     - from: {{ printf "%s/%s" .namespace .service | quote }}
                       to: {{ printf "offer-%s" .service | quote }}
+                    {{- end }}
+                    {{- range $app := $apps }}
+                    - from: {{ printf "%s/%s" $app.namespace $app.service | quote }}
+                      to: {{ printf "app-%s" $app.service | quote }}
                     {{- end }}
                   {{- end }}
               policies:
@@ -505,3 +510,7 @@ spec:
             valuesObject:
               installation: {{- .installation | toYaml | nindent 12 }}
               stream: {{- .stream | toYaml | nindent 12 }}`}}
+{{- /* The one oauth2-proxy pin of the installation also serves each Stream's application login proxy (SPEC.md section 5.9). */ -}}
+{{- if index .Values.installation.entry "appDomain" }}
+              loginProxyImage: {{ include "installation.connectProxyImage" . | quote }}
+{{- end }}

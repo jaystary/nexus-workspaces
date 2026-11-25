@@ -285,11 +285,16 @@ networking:
       - from: {{ printf "stream-%s/offer-%s" $reach.stream $reach.service | quote }}
         to: {{ printf "workspace/%s-%s" $reach.stream $reach.service | quote }}
       {{- end }}
-    {{- if gt (len ($stream.offers | default list)) 0 }}
+    {{- $apps := index $stream "applications" | default list }}
+    {{- if or ($stream.offers | default list) $apps }}
     toHost:
-      {{- range $offer := $stream.offers }}
+      {{- range $offer := ($stream.offers | default list) }}
       - from: {{ printf "%s/%s" $offer.namespace $offer.service | quote }}
         to: {{ printf "offer-%s" $offer.service | quote }}
+      {{- end }}
+      {{- range $app := $apps }}
+      - from: {{ printf "%s/%s" $app.namespace $app.service | quote }}
+        to: {{ printf "app-%s" $app.service | quote }}
       {{- end }}
     {{- else }}
     toHost: []

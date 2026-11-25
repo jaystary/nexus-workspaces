@@ -382,6 +382,10 @@ class InstallationControllerChartTests(unittest.TestCase):
             inst["identity"].get("workloadSubject"),
         )
         self.assertEqual(envs["WORKSPACE_CONTROLLER_ENTRY_DOMAIN"]["value"], inst["entry"]["domain"])
+        self.assertEqual(
+            envs.get("WORKSPACE_CONTROLLER_APP_DOMAIN", {}).get("value"),
+            inst["entry"].get("appDomain"),
+        )
         self.assertEqual(envs["WORKSPACE_CONTROLLER_IDENTITY_CLIENT_ID"]["value"], inst["controller"]["identityClientId"])
         self.assertEqual(envs["WORKSPACE_CONTROLLER_IDENTITY_RESYNC_SECS"]["value"], "3600")
         self.assertEqual(envs["WORKSPACE_CONTROLLER_GIT_API_URL"]["value"], inst["git"]["apiUrl"])

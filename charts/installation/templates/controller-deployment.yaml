@@ -509,6 +509,10 @@ spec:
               value: {{ $identityIssuer | quote }}
             - name: WORKSPACE_CONTROLLER_ENTRY_DOMAIN
               value: {{ $entryDomain | quote }}
+            {{- with (index $inst.entry "appDomain") }}
+            - name: WORKSPACE_CONTROLLER_APP_DOMAIN
+              value: {{ . | quote }}
+            {{- end }}
             - name: WORKSPACE_CONTROLLER_IDENTITY_CLIENT_ID
               value: {{ $identityClientId | quote }}
             - name: WORKSPACE_CONTROLLER_IDENTITY_RESYNC_SECS
