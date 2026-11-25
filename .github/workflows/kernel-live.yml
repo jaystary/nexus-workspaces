@@ -149,21 +149,27 @@ jobs:
               if not (os.path.isfile(p) and os.access(p, os.X_OK)):
                   sys.exit(f"{label} is not an executable file: {p}")
               actual = sha(p)
-              expected = bins[pin_key]
+              expected = bins.get(pin_key)
+              if not expected:
+                  sys.exit(f"{label} bare-binary SHA-256 ({pin_key}) is not pinned for commit {pin['commit']} (image-only pin)")
               if actual != expected:
                   sys.exit(f"{label} SHA-256 mismatch: expected {expected}, got {actual}")
           if kw:
               if not (os.path.isfile(kw) and os.access(kw, os.X_OK)):
                   sys.exit(f"NEXUS_LIVE_KERNEL_WORKER_BIN is not an executable file: {kw}")
               actual_kw = sha(kw)
-              expected_kw = bins["kernel_worker_sha256"]
+              expected_kw = bins.get("kernel_worker_sha256")
+              if not expected_kw:
+                  sys.exit(f"NEXUS_LIVE_KERNEL_WORKER_BIN bare-binary SHA-256 is not pinned for commit {pin['commit']} (image-only pin)")
               if actual_kw != expected_kw:
                   sys.exit(f"NEXUS_LIVE_KERNEL_WORKER_BIN SHA-256 mismatch: expected {expected_kw}, got {actual_kw}")
           if dl:
               if not (os.path.isfile(dl) and os.access(dl, os.X_OK)):
                   sys.exit(f"NEXUS_LIVE_DECL_BIN is not an executable file: {dl}")
               actual_dl = sha(dl)
-              expected_dl = bins["decl_sha256"]
+              expected_dl = bins.get("decl_sha256")
+              if not expected_dl:
+                  sys.exit(f"NEXUS_LIVE_DECL_BIN bare-binary SHA-256 is not pinned for commit {pin['commit']} (image-only pin)")
               if actual_dl != expected_dl:
                   sys.exit(f"NEXUS_LIVE_DECL_BIN SHA-256 mismatch: expected {expected_dl}, got {actual_dl}")
           if oa:

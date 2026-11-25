@@ -15,8 +15,8 @@ from typing import Any, Mapping, Sequence
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_KERNEL_PIN_PATH = REPO_ROOT / "fixtures" / "kernel-contract" / "kernel-pin.json"
 DEFAULT_KERNEL_HANDOVER_ROOT = Path("/opt/nexus-kernel")
-PINNED_KERNEL_COMMIT = "c39c41cb4911a1ecfc1ada62daeffb4370871fdd"
-PINNED_KERNEL_SHORT = "c39c41cb"
+PINNED_KERNEL_COMMIT = "60f28c5c4b04dd9a89e27edf3c68471c289cec51"
+PINNED_KERNEL_SHORT = "60f28c5c"
 PINNED_VCLUSTER_VERSION = "0.38.0"
 
 VALID_MODES: frozenset[str] = frozenset({"dual", "standalone", "kernel"})
@@ -49,13 +49,17 @@ def load_kernel_pin(pin_path: Path | None = None) -> dict[str, Any]:
     for label, val in (
         ("openapi.sha256", oa.get("sha256")),
         ("openapi.subset_sha256", oa.get("subset_sha256")),
+    ):
+        if not isinstance(val, str) or not HEX64_RE.fullmatch(val):
+            raise ValueError(f"kernel pin {label} must be 64 lowercase hex chars, got {val!r}")
+    for label, val in (
         ("binaries.kernel_node_sha256", bins.get("kernel_node_sha256")),
         ("binaries.kernel_worker_sha256", bins.get("kernel_worker_sha256")),
         ("binaries.key_stand_in_sha256", bins.get("key_stand_in_sha256")),
         ("binaries.decl_sha256", bins.get("decl_sha256")),
     ):
-        if not isinstance(val, str) or not HEX64_RE.fullmatch(val):
-            raise ValueError(f"kernel pin {label} must be 64 lowercase hex chars, got {val!r}")
+        if val is not None and (not isinstance(val, str) or not HEX64_RE.fullmatch(val)):
+            raise ValueError(f"kernel pin {label} must be 64 lowercase hex chars or null, got {val!r}")
     img_digest = bins.get("image_manifest_digest")
     if not isinstance(img_digest, str) or not SHA256_REF_RE.fullmatch(img_digest):
         raise ValueError(f"kernel pin binaries.image_manifest_digest must match sha256:<64-hex>, got {img_digest!r}")
@@ -149,8 +153,11 @@ def measure_and_verify_kernel_pin(
             errors.append("kernel_node_bin does not exist")
         else:
             kn_sha = sha256_file(kernel_node_bin)
-            if kn_sha != bins["kernel_node_sha256"]:
-                errors.append(f"kernel_node_sha256 mismatch: expected {bins['kernel_node_sha256']}, got {kn_sha}")
+            expected_kn = bins.get("kernel_node_sha256")
+            if expected_kn is None:
+                errors.append(f"kernel_node_sha256 not pinned for commit {commit} (image-only pin)")
+            elif kn_sha != expected_kn:
+                errors.append(f"kernel_node_sha256 mismatch: expected {expected_kn}, got {kn_sha}")
     elif require_binaries:
         errors.append("kernel_node_bin not provided")
 
@@ -159,8 +166,11 @@ def measure_and_verify_kernel_pin(
             errors.append("kernel_worker_bin does not exist")
         else:
             kw_sha = sha256_file(kernel_worker_bin)
-            if kw_sha != bins["kernel_worker_sha256"]:
-                errors.append(f"kernel_worker_sha256 mismatch: expected {bins['kernel_worker_sha256']}, got {kw_sha}")
+            expected_kw = bins.get("kernel_worker_sha256")
+            if expected_kw is None:
+                errors.append(f"kernel_worker_sha256 not pinned for commit {commit} (image-only pin)")
+            elif kw_sha != expected_kw:
+                errors.append(f"kernel_worker_sha256 mismatch: expected {expected_kw}, got {kw_sha}")
     elif require_worker:
         errors.append("kernel_worker_bin not provided")
 
@@ -169,8 +179,11 @@ def measure_and_verify_kernel_pin(
             errors.append("key_stand_in_bin does not exist")
         else:
             ks_sha = sha256_file(key_stand_in_bin)
-            if ks_sha != bins["key_stand_in_sha256"]:
-                errors.append(f"key_stand_in_sha256 mismatch: expected {bins['key_stand_in_sha256']}, got {ks_sha}")
+            expected_ks = bins.get("key_stand_in_sha256")
+            if expected_ks is None:
+                errors.append(f"key_stand_in_sha256 not pinned for commit {commit} (image-only pin)")
+            elif ks_sha != expected_ks:
+                errors.append(f"key_stand_in_sha256 mismatch: expected {expected_ks}, got {ks_sha}")
     elif require_binaries:
         errors.append("key_stand_in_bin not provided")
 

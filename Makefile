@@ -1,5 +1,5 @@
 # Feature: WS0b, WS-INST-1, WS-INST-3, WS-INST-4. Offline verification entry points for local work and CI.
-.PHONY: pre-ci check-rules check-tests check-helm check-rust deny deny-install helm-install verify-kernel-live verify-identity-live probe-identity-host e2e-sandbox kani-proofs controller-image throwaway-base-up throwaway-base-down throwaway-core-up throwaway-core-down throwaway-snapshots-up throwaway-snapshots-down throwaway-gateway-up throwaway-gateway-down
+.PHONY: pre-ci check-rules check-tests check-helm check-rust deny deny-install helm-install verify-kernel-live verify-identity-live probe-identity-host e2e-sandbox kani-proofs controller-image throwaway-base-up throwaway-base-down throwaway-core-up throwaway-core-down throwaway-snapshots-up throwaway-snapshots-down throwaway-gateway-up throwaway-gateway-down throwaway-acceptance-up throwaway-acceptance-down
 
 export DENY_VERSION = 0.20.2
 DENY_SHA256_X86_64 = 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
@@ -77,7 +77,7 @@ check-rust:
 
 # Live binary integration verification of ALL 5 controller kernel calls (`gate`, `usage-append`,
 # `stream-open`, `stream-quiesce`, `stream-resume`) over real TLS 1.3 SPIFFE X.509-SVID mTLS
-# against handed-over `nexus_v2@c39c41cb` binaries (defaults to `/opt/nexus-kernel/<pinned_commit>`
+# against handed-over `nexus_v2` binaries pinned in `fixtures/kernel-contract/kernel-pin.json` (defaults to `/opt/nexus-kernel/<pinned_commit>`
 # when present, or explicit `KERNEL_HANDOVER_DIR` / `NEXUS_LIVE_*` paths; kept outside `pre-ci` so
 # `pre-ci` stays strictly offline per AGENTS.md; verifies all binary and `openapi.json` SHA-256
 # digests against `fixtures/kernel-contract/kernel-pin.json` fail-closed before execution).
@@ -340,18 +340,77 @@ throwaway-base-up:
 throwaway-base-down:
 	bash deploy/throwaway-host/scripts/down.sh
 
-# Feature: WS-INST-4. Declarative throwaway-host core (nexus_v2 kernel/deploy + key-stand-in) and
-# workspace-controller (charts/installation) bring-up and teardown (strictly outside offline pre-ci).
+# Feature: WS-INST-4, WS-ENT-2. Declarative throwaway-host core (W2 two-layer Argo CD
+# Application/kernel + key-stand-in) and workspace-controller (charts/installation) bring-up and
+# teardown (strictly outside offline pre-ci).
 THROWAWAY_CORE_RELEASE ?= nexus-core
 THROWAWAY_CORE_NS ?= ws-core
 THROWAWAY_CTRL_NS ?= ws-ctrl
+THROWAWAY_FACTORY ?= throwaway
+THROWAWAY_INSTALLATION_NAME ?= throwaway-host
+THROWAWAY_TRUST_DOMAIN ?=
+THROWAWAY_KERNEL_PATH ?=
+THROWAWAY_LABEL_PREFIX ?=
+THROWAWAY_ENTRY_DOMAIN ?=
+THROWAWAY_REALM ?=
+THROWAWAY_DECLARATION_REPO ?=
+THROWAWAY_DECLARATION_REVISION ?= main
+THROWAWAY_DATA_CLASSES ?=
+THROWAWAY_STORAGE_CLASS ?=
+THROWAWAY_SNAPSHOT_CLASS ?=
+THROWAWAY_OPERATOR_SUBJECT ?= operator
+THROWAWAY_OPERATOR_CAPABILITIES ?=
+THROWAWAY_OPERATOR_TASKS ?=
+THROWAWAY_ADAPTERS ?=
+THROWAWAY_ADAPTER_SPIFFE_HELPER_IMAGE ?=
+THROWAWAY_GATE_CLASSES_JSON ?=
+THROWAWAY_ENABLE_VIEWS_KEY ?= 0
+THROWAWAY_FORGE_TOKEN_FILE ?=
+THROWAWAY_CONTROLLER_GIT_TOKEN_FILE ?=
+THROWAWAY_ARGOCD_GIT_TOKEN_FILE ?=
+THROWAWAY_ARGOCD_GIT_USERNAME ?=
+THROWAWAY_VALUES_OBJECT_OUT ?=
+THROWAWAY_WITH_SNAPSHOTS ?=
+THROWAWAY_WITH_GATEWAY ?=
+THROWAWAY_TEARDOWN_BASE ?=
 KERNEL_CHART_DIR ?=
+KERNEL_CHART_DIGEST ?=
+ADAPTER_CHART_DIGEST ?=
 CONTROLLER_IMAGE_DIGEST ?=
 KEY_STAND_IN_DIGEST ?=
 export THROWAWAY_CORE_RELEASE
 export THROWAWAY_CORE_NS
 export THROWAWAY_CTRL_NS
+export THROWAWAY_FACTORY
+export THROWAWAY_INSTALLATION_NAME
+export THROWAWAY_TRUST_DOMAIN
+export THROWAWAY_KERNEL_PATH
+export THROWAWAY_LABEL_PREFIX
+export THROWAWAY_ENTRY_DOMAIN
+export THROWAWAY_REALM
+export THROWAWAY_DECLARATION_REPO
+export THROWAWAY_DECLARATION_REVISION
+export THROWAWAY_DATA_CLASSES
+export THROWAWAY_STORAGE_CLASS
+export THROWAWAY_SNAPSHOT_CLASS
+export THROWAWAY_OPERATOR_SUBJECT
+export THROWAWAY_OPERATOR_CAPABILITIES
+export THROWAWAY_OPERATOR_TASKS
+export THROWAWAY_ADAPTERS
+export THROWAWAY_ADAPTER_SPIFFE_HELPER_IMAGE
+export THROWAWAY_GATE_CLASSES_JSON
+export THROWAWAY_ENABLE_VIEWS_KEY
+export THROWAWAY_FORGE_TOKEN_FILE
+export THROWAWAY_CONTROLLER_GIT_TOKEN_FILE
+export THROWAWAY_ARGOCD_GIT_TOKEN_FILE
+export THROWAWAY_ARGOCD_GIT_USERNAME
+export THROWAWAY_VALUES_OBJECT_OUT
+export THROWAWAY_WITH_SNAPSHOTS
+export THROWAWAY_WITH_GATEWAY
+export THROWAWAY_TEARDOWN_BASE
 export KERNEL_CHART_DIR
+export KERNEL_CHART_DIGEST
+export ADAPTER_CHART_DIGEST
 export CONTROLLER_IMAGE_DIGEST
 export KEY_STAND_IN_DIGEST
 throwaway-core-up:
@@ -359,6 +418,15 @@ throwaway-core-up:
 
 throwaway-core-down:
 	bash deploy/throwaway-host/scripts/core-down.sh
+
+# Feature: WS-INST-4, WS9, WS2c, WS-ENT-2. One-command reproducible acceptance bring-up and reverse
+# teardown on the throwaway host (base + CSI snapshots + gateway + W2 Argo CD Application/kernel +
+# workspace-controller; strictly outside offline pre-ci).
+throwaway-acceptance-up:
+	bash deploy/throwaway-host/scripts/acceptance-up.sh
+
+throwaway-acceptance-down:
+	bash deploy/throwaway-host/scripts/acceptance-down.sh
 
 # Feature: WS9. Snapshot-capable CSI add-on for the throwaway host (after throwaway-base-up; single node only).
 throwaway-snapshots-up:

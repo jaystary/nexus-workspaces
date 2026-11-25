@@ -1,11 +1,24 @@
-# Feature: WS-INST-4
-# Third validated installation example for `nexus_v2` `kernel/deploy/` (validated against
-# `values.schema.json` and live-tested on a single-node throwaway host with SPIRE `spire.helper`,
-# TLS `verify-full` PostgreSQL, Keycloak >= 26.6 JWKS, and Forgejo 17.0.1).
+# Feature: WS-INST-4, WS-ENT-1, WS-ENT-2
+# Installation-owned Layer-2 Helm valuesObject for `nexus_v2` `kernel/deploy/` (pinned at commit
+# `60f28c5c4b04dd9a89e27edf3c68471c289cec51` (chart `0.2.0`) in `fixtures/kernel-contract/kernel-pin.json`,
+# validated against `fixtures/kernel-contract/kernel-values.schema.json`).
+#
+# W2 two-layer GitOps contract (`SPEC.md` §8.4):
+#   - Layer 1 (lower precedence): `$declaration/kernel/enterprise.generated.yaml` from the
+#     declaration repository owns enterprise `declarations.*` (`authority`, `calls`, `capabilities`,
+#     `rule_sets`, `flow`, `bindings`, `adapters`, `duties`, `views`) and `streams.reads`.
+#   - Layer 2 (this file, overlaid as `Application/kernel` `valuesObject`): owns installation
+#     coordinates, defence-in-depth pins (`input`, `imagePullPolicy`, `shutdown`, `edgeKeys`,
+#     `signer`, `secrets`, `objectStore`, `telemetry`, `serviceAccount`), `forge.declarations`,
+#     `declarations.{gate, keys, publish}`, top-level `installationCalls`, `callers`, and `egress`
+#     (including sole throwaway-host `egress.adapters` per `SPEC.md` §8.5).
+#   - Placeholder Layer-1 keys (`streams`, `declarations.authority`, `declarations.calls`) are
+#     intentionally omitted here so Layer 2 never clobbers Layer 1 during Argo CD sync.
 #
 # Zero secrets, private keys, host IPv4 literals, or fixture installation names are committed here.
 # At live install time, `deploy/throwaway-host/scripts/core-up.sh` overlays the live `key-stand-in`
-# public key + canonical digest (`declarations.keys`) and ephemeral DB/CA/root Secrets & ConfigMaps.
+# public key + canonical digest (`declarations.keys`), parameterized Factory/trust-domain/operator
+# coordinates, and ephemeral DB/CA/root Secrets & ConfigMaps into Argo CD `Application/kernel`.
 installation:
   trustDomain: throwaway.example.invalid
   factory: throwaway
@@ -23,19 +36,16 @@ forge:
   name: forgejo.git-sys.svc.cluster.local
   repositories:
     - throwaway/declarations
+  declarations: throwaway/declarations
   roots: kern-forge-roots
-streams:
-  reads:
-    - demo-cap
 signer:
   endpoint: key-stand-in.ws-core.svc.cluster.local:8080
+  region: ""
+  serviceKey: ""
   key: node-1
 declarations:
-  authority:
-    capabilities: []
-    rows: []
   gate:
-    digest: sha256:252e7bd00fef247da6da84233402a289e056100383c9cc9b59a5fcb3558c30f9
+    digest: sha256:e783291dda8229382994a97a9b69da727c50a00a7450d10bfdeb9cc6bef3401f
     rules:
       classes:
         adapters/*/adapter.yaml: 3
@@ -47,15 +57,23 @@ declarations:
         kernel/enterprise.generated.yaml: 2
         tombstones.yaml: 3
       names:
+        evidenz.befugnis.grant: int
+        evidenz.befugnis.principle: int
         evidenz.code.approved: int
       required:
+        authority:
+          - authority-no-grant
         code:
-          - workspace-reviewed
+          - code-peer-approvals
       rules:
         - gilt: 'art == "code"'
-          meldung: at least one peer approval is required
-          name: workspace-reviewed
-          regel: evidenz.code.approved >= 1
+          meldung: class 3 changes require at least two non-author approvals; class 0-2 changes require at least one
+          name: code-peer-approvals
+          regel: evidenz.code.approved >= 1 && (klasse < 3 || evidenz.code.approved >= 2)
+        - gilt: 'art == "authority"'
+          meldung: authority grant and principle violation counts must be zero
+          name: authority-no-grant
+          regel: evidenz.befugnis.grant == 0 && evidenz.befugnis.principle == 0
   # Placeholder public key matching the kernel chart's `harbor.yaml`/`orchard.yaml` examples so
   # offline schema/template validation passes; replaced ephemerally at install time by `core-up.sh`
   # with the live public key emitted by `key-stand-in`.
@@ -68,14 +86,73 @@ declarations:
           public: 22d10810db610559ff9bb65c36c44244832d024d996ed2fc1a11e34a68618add
           kinds: [gate, checkpoint, report]
           from: "1970-01-01T00:00:00Z"
-  calls: []
-# Pinned `nexus_v2` `c39c41cb` handover multi-arch OCI index digest (matching
+  publish:
+    chain: authority/blobs
+    task: betrieb/authority
+    max: 786423
+# Installation-owned operator & governance rights (`nexus_v2@60f28c5c` chart `0.2.0`, N13i, W2 `SPEC.md` §8.4).
+# Parameterized at install time by `render-core.py` (factory, operator subject, capability reads,
+# and standing capability Tasks `c-<capability>`). Never writes `declarations.calls`.
+installationCalls:
+  - subject: operator
+    call: archive
+    capability: ""
+    object_type: ""
+  - subject: operator
+    call: checkpoint
+    capability: ""
+    object_type: ""
+  - subject: operator
+    call: checkpoint-proof
+    capability: ""
+    object_type: ""
+  - subject: operator
+    call: mode
+    capability: ""
+    object_type: throwaway
+  - subject: operator
+    call: set-mode
+    capability: ""
+    object_type: throwaway
+  - subject: operator
+    call: stream-open
+    capability: ""
+    object_type: throwaway
+  - subject: operator
+    call: flows
+    capability: ""
+    object_type: throwaway
+  - subject: operator
+    call: holds
+    capability: ""
+    object_type: throwaway
+  - subject: operator
+    call: signals
+    capability: ""
+    object_type: throwaway
+  - subject: operator
+    call: budget
+    capability: ""
+    object_type: throwaway
+    tasks:
+      - betrieb/{stream}
+  - subject: operator
+    call: budgets
+    capability: ""
+    object_type: throwaway
+    tasks:
+      - betrieb/{stream}
+# Pinned `nexus_v2` `60f28c5c` (`0.2.0-60f28c5`) multi-arch OCI index digest (matching
 # `fixtures/kernel-contract/kernel-pin.json`) pulled through the throwaway host's read-only
 # pull-through proxy (`localhost:30500` -> HTTPS verified `oci-registry`).
-image: localhost:30500/nexus/kernel-node@sha256:34a1f9463bcacc5d69c1fd96a485ff731919d6e1142f9e50948dde52e94ace6f
+image: localhost:30500/nexus/kernel-node@sha256:c22e2b918bfffa9f087630df6f3c4c1cb92ca2a355ec7524b3a33205fab2b8f2
 imagePullPolicy: IfNotPresent
+input: ""
 replicas: 2
 port: 8443
+shutdown:
+  preStopSeconds: 5
+  drainMs: 20000
 resources:
   requests:
     cpu: 50m
@@ -83,6 +160,7 @@ resources:
   limits:
     cpu: 500m
     memory: 256Mi
+serviceAccount: ""
 migration:
   role: kern_node
   deadlineSeconds: 300
@@ -91,16 +169,27 @@ secrets:
   migration: kern-migration-db
   svid: ""
   databaseCa: kern-db-ca
+  objectStore: ""
+  forgeToken: ""
+  viewsKey: ""
 # Live SPIRE X.509-SVID delivery via `spiffe-helper` 0.12.3 (pinned in `deps.txt`; digest-only form
 # required by `kernel/deploy/values.schema.json`).
 spire:
   helper: ghcr.io/spiffe/spiffe-helper@sha256:58f28329f6be32ab5a80248931845157d858f0aebdf7e462217a43f019e3452f
   driver: csi.spiffe.io
   socket: spire-agent.sock
+objectStore:
+  bucket: ""
+  endpoint: ""
+  region: ""
+  roots: ""
 edgeKeys:
   url: https://keycloak.id-sys.svc.cluster.local:8443/realms/throwaway/protocol/openid-connect/certs
+  otherOrigin: false
   roots: kern-identity-roots
   everyMs: 60000
+telemetry:
+  endpoint: ""
 callers:
   - namespaceSelector:
       matchLabels:
@@ -108,6 +197,12 @@ callers:
     podSelector:
       matchLabels:
         app.kubernetes.io/name: workspace-controller
+  - namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: ws-core
+    podSelector:
+      matchLabels:
+        gateway.networking.k8s.io/gateway-name: model-gateway
   - namespaceSelector:
       matchLabels:
         ws.throwaway.example.invalid/uses-kernel: "true"

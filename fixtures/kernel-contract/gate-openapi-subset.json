@@ -84,6 +84,25 @@
         },
         "required": true
       },
+      "Publish": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "properties": {
+                "bytes": {
+                  "description": "The blob in standard base64 with padding (RFC 4648 section 4); once decoded at most `publish.max` bytes of the node input. Its digest is the SHA-256 of these bytes.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "bytes"
+              ],
+              "type": "object"
+            }
+          }
+        },
+        "required": true
+      },
       "Stream": {
         "content": {
           "application/json": {
@@ -135,6 +154,24 @@
       }
     },
     "responses": {
+      "Digest": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "properties": {
+                "digest": {
+                  "$ref": "#/components/schemas/Reference"
+                }
+              },
+              "required": [
+                "digest"
+              ],
+              "type": "object"
+            }
+          }
+        },
+        "description": "Accepted, with its digest: the manifest of `link`, the blob of `publish`."
+      },
       "Invalid": {
         "content": {
           "application/json": {
@@ -576,7 +613,36 @@
             "$ref": "#/components/responses/Unavailable"
           }
         },
-        "summary": "Gate for the kinds `code`, `pointer`, `authority` and `pin` (N13b): one signed `aenderung.entschieden`, whether the Gate opened or closed. `action` and `edge` are run steps, refused with `call-run-step`. N51d: for kind `code` the body names the pull request (`repository`, `pull_request`, `base_sha`, `head_sha`); the facts come from the forge, never from `evidence`, and a fact not read closes the change with its cause in `results`."
+        "summary": "Gate for the kinds `code`, `pointer`, `authority` and `pin` (N13b): one signed `aenderung.entschieden`, whether the Gate opened or closed. N37b: a new pointer change that releases a version of the unit it names, or restricts new starts to one, where a question released at `decides` reaches an effect is refused before the Gate with `decision-effect-path`, nothing stored. `action` and `edge` are run steps, refused with `call-run-step`. N51d: for kind `code` the body names the pull request (`repository`, `pull_request`, `base_sha`, `head_sha`); the facts come from the forge, never from `evidence`, and a fact not read closes the change with its cause in `results`. N13i: kind `authority` names a pull request of the node's `authority_repository` beside `before` and `after`; its author and approvers are the forge's, never the body's or the caller's, the request's blocks `code` and `befugnis` are ignored while its other blocks count as for any kind, and a change judged without the block `befugnis` closes with its cause in `results`."
+      }
+    },
+    "/v1/publish": {
+      "post": {
+        "operationId": "publish",
+        "requestBody": {
+          "$ref": "#/components/requestBodies/Publish"
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Digest"
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unverified"
+          },
+          "403": {
+            "$ref": "#/components/responses/Refused"
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "summary": "Publish: a blob stored by its content, answered with its digest (N58a); refused without the right `publish` (`publish-denied`) or above the limit of the node input (`publish-too-large`), with nothing stored."
       }
     },
     "/v1/stream-open": {

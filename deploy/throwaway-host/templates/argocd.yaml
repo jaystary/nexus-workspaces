@@ -465,6 +465,8 @@ spec:
               value: /helm-working-dir
             - name: HELM_DATA_HOME
               value: /helm-working-dir
+            - name: SSL_CERT_DIR
+              value: /etc/ssl/certs:/app/config/tls
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

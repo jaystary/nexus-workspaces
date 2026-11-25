@@ -46,7 +46,15 @@
         }
       }
     },
-    "needed": {"allOf": [{"$ref": "#/definitions/rules"}, {"minItems": 1}]}
+    "needed": {"allOf": [{"$ref": "#/definitions/rules"}, {"minItems": 1}]},
+    "quantities": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "cpu": {"type": ["string", "number"]},
+        "memory": {"type": ["string", "integer"]}
+      }
+    }
   },
   "properties": {
     "installation": {
@@ -70,6 +78,7 @@
         "endpoint": {"$ref": "#/definitions/endpoint"},
         "name": {"type": "string"},
         "repositories": {"type": "array", "items": {"type": "string", "pattern": "^[^/\\s]+/[^/\\s]+$"}},
+        "declarations": {"$comment": "Feature: N13i. The repository of the authority declarations, one of repositories.", "type": "string"},
         "roots": {"$ref": "#/definitions/name"}
       }
     },
@@ -90,8 +99,28 @@
       }
     },
     "declarations": {
+      "$comment": "Feature: N56c. Exactly the members of the node input the installation brings (crates/kernel-node/src/config.rs), no other: templates/_input.tpl copies these only and renders every other member itself (svid among them, where it mounts the SVID); `installed` and `speculate` an installation does not set, the node keeps its default; the node checks their content at load.",
       "type": "object",
+      "additionalProperties": false,
       "properties": {
+        "adapters": {"type": "object"},
+        "authority": {"type": "object"},
+        "bindings": {"type": "array"},
+        "capabilities": {"type": "array"},
+        "duties": {"type": "object"},
+        "flow": {"type": "object"},
+        "four_eyes": {"type": "array"},
+        "gate": {"type": "object"},
+        "heal": {"type": "object"},
+        "inbound": {"type": "object"},
+        "new_runs": {"type": "object"},
+        "obligations": {"type": "object"},
+        "principles": {"type": "object"},
+        "questions": {"type": "object"},
+        "rule_sets": {"type": "array"},
+        "tables": {"type": "object"},
+        "views": {"type": "array"},
+        "windows": {"type": "object"},
         "keys": {"type": "object"},
         "calls": {"type": "array", "items": {"type": "object"}},
         "publish": {
@@ -109,10 +138,19 @@
     },
     "image": {"$ref": "#/definitions/image"},
     "imagePullPolicy": {"enum": ["IfNotPresent", "Never"]},
+    "installationCalls": {"$comment": "Feature: N13i. The installation's own rights, checked where the input is rendered.", "type": "array", "items": {"type": "object"}},
     "input": {"type": "string"},
     "replicas": {"type": "integer", "minimum": 1},
     "port": {"type": "integer", "minimum": 1024, "maximum": 65535},
-    "resources": {"type": "object"},
+    "resources": {
+      "$comment": "Feature: N56b. Requests and limits of cpu and memory, nothing else.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "requests": {"$ref": "#/definitions/quantities"},
+        "limits": {"$ref": "#/definitions/quantities"}
+      }
+    },
     "shutdown": {
       "type": "object",
       "additionalProperties": false,
@@ -141,7 +179,8 @@
         "svid": {"$ref": "#/definitions/name"},
         "databaseCa": {"$ref": "#/definitions/name"},
         "objectStore": {"$ref": "#/definitions/name"},
-        "forgeToken": {"$ref": "#/definitions/name"}
+        "forgeToken": {"$ref": "#/definitions/name"},
+        "viewsKey": {"$ref": "#/definitions/name"}
       }
     },
     "spire": {
@@ -199,6 +238,10 @@
     }
   },
   "if": {"properties": {"input": {"const": ""}}},
+  "else": {
+    "$comment": "#215: an input given as a file stands beside no Factory of the values, so a values file merged under an installation's own does not put its input in place of the rendered one.",
+    "properties": {"installation": {"properties": {"trustDomain": {"const": ""}, "factory": {"const": ""}}}}
+  },
   "then": {
     "required": ["installation", "signer", "declarations"],
     "properties": {
@@ -248,7 +291,8 @@
         ]
       },
       "declarations": {
-        "required": ["keys"],
+        "$comment": "Feature: N13i. publish: the controller's right of publish needs it.",
+        "required": ["keys", "publish"],
         "properties": {"keys": {"required": ["digest", "list"]}}
       }
     }

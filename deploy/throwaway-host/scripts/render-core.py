@@ -1,0 +1,889 @@
+#!/usr/bin/env python3
+# Feature: WS-INST-4, WS-ENT-1, WS-ENT-2
+"""Deterministic renderer for throwaway-host W2 Argo CD Application/kernel and installation overlays.
+
+Reads the committed throwaway templates (`kernel-values.yaml`, `installation-kernel.yaml`,
+`controller-values.yaml`), validates all parameterized Factory/trust-domain/operator/adapter inputs
+fail-closed against `nexus_v2` (`60f28c5c`, chart `0.2.0`) and `workspaces/v1` rules, and writes:
+  1. `kernel-application.yaml`: multi-source Argo CD `Application/kernel` (Source 0 declaration repo
+     `$declaration/kernel/enterprise.generated.yaml` beneath Source 1 OCI `nexus-kernel` chart
+     `valuesObject`, matching `SPEC.md` §8.4 and E2E Property 6).
+  2. `kernel-values-object.yaml`: exported standalone Layer-2 `valuesObject` (zero secrets; consumed
+     by E2E Property 6 `checksum/input` recomputation and offline `bind` check 9).
+  3. `installation-overlay.yaml`: parameterized `installation` + `controller` overlay for
+     `charts/installation`.
+  4. `key-list.json`: canonical CellKeyList JSON for `ws-ctrl/nexus-cell-key-list`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import hashlib
+import ipaddress
+import json
+from pathlib import Path
+import re
+import sys
+from typing import Any, Mapping, Sequence
+
+import yaml
+
+DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?$")
+FACTORY_RE = re.compile(r"^[a-z0-9](?:[-a-z0-9]{0,28}[a-z0-9])?$")
+ADAPTER_NAME_RE = re.compile(r"^[a-z](?:[-a-z0-9]{0,43}[a-z0-9])?$")
+DNS_SUBDOMAIN_RE = re.compile(
+    r"^[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?)*$"
+)
+QUALIFIED_DNS_RE = re.compile(
+    r"^[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?)+$"
+)
+REALM_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+REPO_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
+SPIFFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+SHA256_REF_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+ZERO_SHA256_REF = "sha256:" + ("0" * 64)
+K8S_NAME_RE = re.compile(r"^[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?$")
+CAPABILITY_RE = re.compile(r"^[a-z0-9](?:[-a-z0-9_.]*[a-z0-9])?$")
+DATA_CLASS_RE = re.compile(r"^[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?$")
+OPERATOR_TASK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
+PINNED_IMAGE_REF_RE = re.compile(
+    r"^[a-z0-9](?:[-a-z0-9._]*[a-z0-9])?(?::[0-9]+)?(?:/[a-z0-9](?:[-a-z0-9._]*[a-z0-9])?)+(?::[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$"
+)
+
+STREAM_PATTERN_PLACEHOLDER = "{stream}"
+
+# Call shapes matching `nexus_v2@60f28c5c` `kernel/crates/kernel-node/src/config.rs:623-725`.
+CELL_CALLS = frozenset({"archive", "checkpoint", "checkpoint-proof", "publish"})
+FACTORY_CALLS = frozenset(
+    {
+        "flows",
+        "holds",
+        "lease-check",
+        "lease-release",
+        "lease-renew",
+        "lease-take",
+        "mode",
+        "set-mode",
+        "signals",
+        "stream-open",
+        "stream-quiesce",
+        "stream-resume",
+    }
+)
+FACTORY_TASK_CALLS = frozenset({"budget", "budgets", "usage-append"})
+CAPABILITY_CALLS = frozenset(
+    {
+        "authorize",
+        "fold",
+        "fork",
+        "link",
+        "pause",
+        "project",
+        "records",
+        "release-history",
+        "resume",
+        "unused",
+        "withdraw",
+    }
+)
+CAP_XOR_FACTORY_CALLS = frozenset({"lift", "stop"})
+DECISION_OBJ_CALLS = frozenset({"decision-ask", "decision-calibrate", "decision-label"})
+GATE_KINDS = frozenset({"code", "pointer", "authority", "pin"})
+STREAM_ADMITTED_CALLS = frozenset(
+    {
+        "budget",
+        "budgets",
+        "flows",
+        "fold",
+        "lift",
+        "project",
+        "records",
+        "replay-export",
+        "signals",
+        "stop",
+        "stream-open",
+        "stream-quiesce",
+        "stream-resume",
+        "usage-append",
+    }
+)
+
+# D21 + W2 + W1 minimum Risk Class floors (`SPEC.md` §§8.4, 8.5).
+REQUIRED_GATE_CLASS_FLOORS: dict[str, int] = {
+    "installation.yaml": 3,
+    "tombstones.yaml": 3,
+    "enterprise/*": 3,
+    "kernel/enterprise.generated.yaml": 2,
+    "adapters/*/adapter.yaml": 3,
+    "adapters/*/binding.json": 2,
+    "adapters/*/keys.json": 2,
+}
+
+# Layer-1 enterprise keys that Layer-2 `valuesObject` MUST NEVER set (`SPEC.md` §8.4).
+FORBIDDEN_LAYER2_TOP_KEYS = frozenset({"streams"})
+FORBIDDEN_LAYER2_DECL_KEYS = frozenset(
+    {
+        "authority",
+        "calls",
+        "capabilities",
+        "rule_sets",
+        "flow",
+        "bindings",
+        "adapters",
+        "duties",
+        "views",
+        "principles",
+    }
+)
+
+
+def canonical_json_bytes(obj: Any) -> bytes:
+    """RFC 8785 compatible canonical JSON for ASCII/BMP structures (sorted keys, zero whitespace)."""
+    return json.dumps(obj, separators=(",", ":"), sort_keys=True, ensure_ascii=False).encode("utf-8")
+
+
+def canonical_sha256(obj: Any) -> str:
+    return "sha256:" + hashlib.sha256(canonical_json_bytes(obj)).hexdigest()
+
+
+def _validate_spiffe_path(name: str, path: str) -> str:
+    if not path or path.startswith("stream/") or path == "stream":
+        raise ValueError(f"{name} must be a non-empty SPIFFE path outside stream/, got {path!r}")
+    for seg in path.split("/"):
+        if seg in {"", ".", ".."} or not SPIFFE_SEGMENT_RE.fullmatch(seg):
+            raise ValueError(f"{name} contains invalid SPIFFE path segment {seg!r} in {path!r}")
+    return path
+
+
+def _parse_csv(raw: str) -> list[str]:
+    out: list[str] = []
+    for item in raw.split(","):
+        tok = item.strip()
+        if tok and tok not in out:
+            out.append(tok)
+    return out
+
+
+def parse_adapters_spec(raw: str) -> list[tuple[str, int]]:
+    """Parses `name:port[,name:port...]` into validated unique `(name, port)` tuples."""
+    adapters: list[tuple[str, int]] = []
+    seen_names: set[str] = set()
+    for entry in _parse_csv(raw):
+        if ":" not in entry:
+            raise ValueError(f"invalid adapter entry {entry!r}: expected <name>:<port>")
+        name, port_raw = entry.rsplit(":", 1)
+        name = name.strip()
+        if not ADAPTER_NAME_RE.fullmatch(name):
+            raise ValueError(
+                f"invalid adapter name {name!r}: must match RFC 1035 lowercase label (1..=45 chars, leading letter)"
+            )
+        if name in seen_names:
+            raise ValueError(f"duplicate adapter name {name!r}")
+        try:
+            port = int(port_raw.strip())
+        except ValueError as exc:
+            raise ValueError(f"invalid adapter port in {entry!r}") from exc
+        if not (1024 <= port <= 65535):
+            raise ValueError(f"adapter port out of range (1024..=65535) in {entry!r}")
+        seen_names.add(name)
+        adapters.append((name, port))
+    return adapters
+
+
+def build_egress_adapter_rules(
+    adapters: Sequence[tuple[str, int]],
+    *,
+    label_prefix: str,
+    installation_name: str,
+) -> list[dict[str, Any]]:
+    """Builds canonical W1 `egress.adapters` NetworkPolicy rules (`SPEC.md` §8.5)."""
+    rules: list[dict[str, Any]] = []
+    for name, port in adapters:
+        rules.append(
+            {
+                "to": [
+                    {
+                        "namespaceSelector": {
+                            "matchLabels": {
+                                "kubernetes.io/metadata.name": f"adapter-{name}",
+                                f"{label_prefix}/installation": installation_name,
+                                f"{label_prefix}/adapter": name,
+                            }
+                        },
+                        "podSelector": {
+                            "matchLabels": {
+                                "app.kubernetes.io/name": "binding-adapter",
+                                "app.kubernetes.io/instance": name,
+                                f"{label_prefix}/adapter": name,
+                            }
+                        },
+                    }
+                ],
+                "ports": [{"port": port, "protocol": "TCP"}],
+            }
+        )
+    return rules
+
+
+def validate_installation_call(
+    entry: Mapping[str, Any],
+    *,
+    factory: str,
+    trust_domain: str,
+    controller_spiffe_id: str,
+) -> None:
+    """Validates one `installationCalls` entry against `nexus_v2@60f28c5c` `config.rs` and `_input.tpl`."""
+    if not isinstance(entry, Mapping):
+        raise ValueError(f"installationCalls entry must be a mapping, got {type(entry).__name__}")
+    subj = entry.get("subject")
+    call = entry.get("call")
+    cap = entry.get("capability")
+    obj = entry.get("object_type")
+    for field_name, val in (
+        ("subject", subj),
+        ("call", call),
+        ("capability", cap),
+        ("object_type", obj),
+    ):
+        if not isinstance(val, str):
+            raise ValueError(f"installationCalls.{field_name} must be a string, got {val!r}")
+    if not subj:
+        raise ValueError("installationCalls.subject must be non-empty")
+    if subj == controller_spiffe_id:
+        raise ValueError(f"installationCalls must not name controller SPIFFE ID {controller_spiffe_id!r}")
+
+    stream_pattern = f"spiffe://{trust_domain}/stream/{STREAM_PATTERN_PLACEHOLDER}"
+    stream_prefix = f"spiffe://{trust_domain}/stream/"
+    if STREAM_PATTERN_PLACEHOLDER in subj:
+        if subj != stream_pattern:
+            raise ValueError(
+                f"installationCalls subject {subj!r} binds {{stream}} outside {stream_pattern!r}"
+            )
+        if call not in STREAM_ADMITTED_CALLS:
+            raise ValueError(
+                f"installationCalls subject {subj!r} cannot bind Stream for call {call!r}"
+            )
+    elif subj.startswith(stream_prefix) and call not in STREAM_ADMITTED_CALLS:
+        raise ValueError(
+            f"installationCalls subject {subj!r} cannot grant Cell/Factory call {call!r} to a Stream"
+        )
+    elif any(ch in subj for ch in ("{", "}", "*")):
+        raise ValueError(f"installationCalls subject {subj!r} contains disallowed placeholder/wildcard")
+
+    asks = call in FACTORY_TASK_CALLS or call in DECISION_OBJ_CALLS or call == "decision-cut"
+    expected_keys = {"subject", "call", "capability", "object_type"} | ({"tasks"} if asks else set())
+    if set(entry.keys()) != expected_keys:
+        raise ValueError(
+            f"installationCalls ({call}) keys must equal {sorted(expected_keys)}, got {sorted(entry.keys())}"
+        )
+
+    if call in CELL_CALLS:
+        fits = (cap == "") and (obj == "")
+    elif call in FACTORY_CALLS or call in FACTORY_TASK_CALLS:
+        fits = (cap == "") and (obj == factory)
+    elif call == "gate":
+        fits = (cap == "") and (obj in GATE_KINDS)
+    elif call in CAPABILITY_CALLS or call == "decision-cut":
+        fits = (cap != "") and (obj == "")
+    elif call in CAP_XOR_FACTORY_CALLS:
+        fits = (bool(cap) != bool(obj)) and (not obj or obj == factory)
+    elif call == "replay-export":
+        fits = (cap != "") and (obj == factory)
+    elif call in DECISION_OBJ_CALLS:
+        fits = (cap == "") and (obj != "")
+    elif call == "deliver":
+        fits = (cap != "") and (obj != "")
+    elif call == "inbound":
+        fits = (cap == "") and (obj != "")
+    else:
+        raise ValueError(f"installationCalls: unsupported call {call!r}")
+    if not fits:
+        raise ValueError(
+            f"installationCalls ({call}) has invalid capability={cap!r} / object_type={obj!r} for factory={factory!r}"
+        )
+
+    if asks:
+        tasks = entry.get("tasks")
+        if not isinstance(tasks, list) or not tasks:
+            raise ValueError(f"installationCalls ({call}) requires a non-empty tasks list")
+        streamed = call in FACTORY_TASK_CALLS
+        for task in tasks:
+            if not isinstance(task, str) or not task:
+                raise ValueError(f"installationCalls ({call}) contains empty/non-string task {task!r}")
+            rest = task.replace(STREAM_PATTERN_PLACEHOLDER, "", 1) if streamed else task
+            if "{" in rest or "}" in rest:
+                raise ValueError(f"installationCalls ({call}) task {task!r} has invalid placeholder")
+
+
+def build_operator_installation_calls(
+    *,
+    operator_subject: str,
+    factory: str,
+    trust_domain: str,
+    controller_spiffe_id: str,
+    capabilities: Sequence[str] = (),
+    extra_tasks: Sequence[str] = (),
+) -> list[dict[str, Any]]:
+    """Builds the acceptance operator `installationCalls` list for E2E Stages 1–4 (`E2E.md` §2)."""
+    tasks: list[str] = ["betrieb/{stream}"]
+    for cap in capabilities:
+        if not CAPABILITY_RE.fullmatch(cap):
+            raise ValueError(f"invalid operator capability name: {cap!r}")
+        standing = f"c-{cap}"
+        if standing not in tasks:
+            tasks.append(standing)
+    for task in extra_tasks:
+        t = task.strip()
+        if not t:
+            continue
+        if not OPERATOR_TASK_RE.fullmatch(t):
+            raise ValueError(f"invalid operator budget task: {task!r}")
+        if t not in tasks:
+            tasks.append(t)
+
+    entries: list[dict[str, Any]] = [
+        {"subject": operator_subject, "call": "archive", "capability": "", "object_type": ""},
+        {"subject": operator_subject, "call": "checkpoint", "capability": "", "object_type": ""},
+        {
+            "subject": operator_subject,
+            "call": "checkpoint-proof",
+            "capability": "",
+            "object_type": "",
+        },
+        {"subject": operator_subject, "call": "mode", "capability": "", "object_type": factory},
+        {"subject": operator_subject, "call": "set-mode", "capability": "", "object_type": factory},
+        {
+            "subject": operator_subject,
+            "call": "stream-open",
+            "capability": "",
+            "object_type": factory,
+        },
+        {"subject": operator_subject, "call": "flows", "capability": "", "object_type": factory},
+        {"subject": operator_subject, "call": "holds", "capability": "", "object_type": factory},
+        {"subject": operator_subject, "call": "signals", "capability": "", "object_type": factory},
+        {
+            "subject": operator_subject,
+            "call": "budget",
+            "capability": "",
+            "object_type": factory,
+            "tasks": list(tasks),
+        },
+        {
+            "subject": operator_subject,
+            "call": "budgets",
+            "capability": "",
+            "object_type": factory,
+            "tasks": list(tasks),
+        },
+    ]
+    for cap in capabilities:
+        for read_call in ("project", "fold", "records", "release-history"):
+            entries.append(
+                {
+                    "subject": operator_subject,
+                    "call": read_call,
+                    "capability": cap,
+                    "object_type": "",
+                }
+            )
+
+    seen: set[bytes] = set()
+    for entry in entries:
+        validate_installation_call(
+            entry,
+            factory=factory,
+            trust_domain=trust_domain,
+            controller_spiffe_id=controller_spiffe_id,
+        )
+        key = canonical_json_bytes(entry)
+        if key in seen:
+            raise ValueError(f"duplicate installationCalls entry: {entry!r}")
+        seen.add(key)
+    return entries
+
+
+def build_core_artifacts(
+    *,
+    base_kernel_values: Mapping[str, Any],
+    base_installation_doc: Mapping[str, Any],
+    pub_hex: str,
+    chart_digest: str,
+    controller_digest: str,
+    factory: str = "throwaway",
+    installation_name: str = "throwaway-host",
+    trust_domain: str = "throwaway.example.invalid",
+    kernel_path: str = "",
+    label_prefix: str = "",
+    entry_domain: str = "",
+    realm: str = "",
+    declaration_repo: str = "",
+    declaration_revision: str = "main",
+    core_release: str = "nexus-core",
+    ns_core: str = "ws-core",
+    ns_ctrl: str = "ws-ctrl",
+    ns_reg: str = "registry-sys",
+    ns_git: str = "git-sys",
+    ns_id: str = "id-sys",
+    ns_delivery: str = "argocd-sys",
+    pull_proxy_nodeport: int = 30500,
+    operator_subject: str = "operator",
+    operator_capabilities: Sequence[str] = (),
+    operator_tasks: Sequence[str] = (),
+    adapters: Sequence[tuple[str, int]] = (),
+    adapter_chart_digest: str = "",
+    adapter_spiffe_helper_image: str = "",
+    data_classes: Sequence[str] = (),
+    storage_class: str = "",
+    snapshot_class: str = "",
+    views_key_secret: str = "",
+    forge_token_secret: str = "",
+    controller_git_token_secret: str = "",
+    extra_gate_classes: Mapping[str, int] | None = None,
+    has_cilium_crd: bool = True,
+    api_ep_ip: str = "",
+    api_svc_ip: str = "",
+    api_ep_port: int = 0,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], bytes]:
+    """Builds `(application_doc, values_object, installation_overlay, canonical_key_list_bytes)`."""
+    if not FACTORY_RE.fullmatch(factory):
+        raise ValueError(f"factory must be a single DNS label (<= 30 chars, no '.' or '/'), got {factory!r}")
+    if not DNS_LABEL_RE.fullmatch(installation_name):
+        raise ValueError(f"installation_name must be a DNS label, got {installation_name!r}")
+    if not DNS_SUBDOMAIN_RE.fullmatch(trust_domain) or len(trust_domain) > 253:
+        raise ValueError(f"trust_domain must be a valid DNS subdomain, got {trust_domain!r}")
+    eff_label_prefix = label_prefix or f"ws.{trust_domain}"
+    if not QUALIFIED_DNS_RE.fullmatch(eff_label_prefix) or len(eff_label_prefix) > 253:
+        raise ValueError(f"label_prefix must be a qualified DNS subdomain containing a dot, got {eff_label_prefix!r}")
+    eff_entry_domain = entry_domain or f"streams.{trust_domain}"
+    if not QUALIFIED_DNS_RE.fullmatch(eff_entry_domain) or len(eff_entry_domain) > 214:
+        raise ValueError(
+            f"entry_domain must be a qualified DNS subdomain (<= 214 chars, containing a dot), got {eff_entry_domain!r}"
+        )
+    eff_realm = realm or factory
+    if not REALM_RE.fullmatch(eff_realm):
+        raise ValueError(f"realm contains invalid characters: {eff_realm!r}")
+    eff_decl_repo = declaration_repo or f"{factory}/declarations"
+    repo_parts = eff_decl_repo.split("/")
+    if (
+        len(repo_parts) != 2
+        or any(not REPO_SEGMENT_RE.fullmatch(p) or p in {".", ".."} or ".." in p for p in repo_parts)
+        or repo_parts[1].endswith(".git")
+    ):
+        raise ValueError(
+            f"declaration_repo must match <owner>/<name> without .git suffix or path traversal, got {eff_decl_repo!r}"
+        )
+    if not declaration_revision or any(ch.isspace() for ch in declaration_revision):
+        raise ValueError(f"declaration_revision must be non-empty without whitespace, got {declaration_revision!r}")
+    if not HEX64_RE.fullmatch(pub_hex):
+        raise ValueError(f"key-stand-in public key must be 64 lowercase hex chars, got {pub_hex!r}")
+    if not SHA256_REF_RE.fullmatch(chart_digest) or chart_digest == ZERO_SHA256_REF:
+        raise ValueError(f"chart_digest must match non-zero sha256:<64-hex>, got {chart_digest!r}")
+    if not SHA256_REF_RE.fullmatch(controller_digest) or controller_digest == ZERO_SHA256_REF:
+        raise ValueError(f"controller_digest must match non-zero sha256:<64-hex>, got {controller_digest!r}")
+    if not (30000 <= pull_proxy_nodeport <= 32767):
+        raise ValueError(f"pull_proxy_nodeport must be in 30000..=32767, got {pull_proxy_nodeport}")
+
+    for sec_label, sec_name in (
+        ("views_key_secret", views_key_secret),
+        ("forge_token_secret", forge_token_secret),
+        ("controller_git_token_secret", controller_git_token_secret),
+    ):
+        if sec_name and (len(sec_name) > 253 or not K8S_NAME_RE.fullmatch(sec_name)):
+            raise ValueError(f"{sec_label} must be a valid Kubernetes Secret name, got {sec_name!r}")
+
+    kv: dict[str, Any] = copy.deepcopy(dict(base_kernel_values))
+    for bad_top in FORBIDDEN_LAYER2_TOP_KEYS:
+        if bad_top in kv:
+            raise ValueError(f"base kernel-values.yaml must omit Layer-1 key {bad_top!r}")
+    base_decl = kv.get("declarations") or {}
+    for bad_decl in FORBIDDEN_LAYER2_DECL_KEYS:
+        if bad_decl in base_decl:
+            raise ValueError(f"base kernel-values.yaml must omit Layer-1 key declarations.{bad_decl}")
+
+    ctrl_path = _validate_spiffe_path("installation.controller", str(kv["installation"]["controller"]))
+    eff_kern_path = kernel_path or str(kv["installation"]["kernel"])
+    kern_path = _validate_spiffe_path("installation.kernel", eff_kern_path)
+    if ctrl_path == kern_path:
+        raise ValueError("installation.controller and installation.kernel must be distinct")
+    ctrl_spiffe = f"spiffe://{trust_domain}/{ctrl_path}"
+    kern_spiffe = f"spiffe://{trust_domain}/{kern_path}"
+
+    issuer = f"https://keycloak.{ns_id}.svc.cluster.local:8443/realms/{eff_realm}"
+    kv["installation"]["trustDomain"] = trust_domain
+    kv["installation"]["factory"] = factory
+    kv["installation"]["kernel"] = kern_path
+    kv["installation"]["issuer"] = issuer
+
+    kv["edgeKeys"]["url"] = f"{issuer}/protocol/openid-connect/certs"
+    kv["edgeKeys"]["otherOrigin"] = False
+
+    kv["forge"]["endpoint"] = f"forgejo.{ns_git}.svc.cluster.local:443"
+    kv["forge"]["name"] = f"forgejo.{ns_git}.svc.cluster.local"
+    kv["forge"]["repositories"] = [eff_decl_repo]
+    kv["forge"]["declarations"] = eff_decl_repo
+
+    # Defence-in-depth Layer-2 pins (`SPEC.md` §8.4).
+    kv["input"] = ""
+    kv["imagePullPolicy"] = "IfNotPresent"
+    kv["signer"]["region"] = ""
+    kv["signer"]["serviceKey"] = ""
+    kv["secrets"]["viewsKey"] = views_key_secret
+    kv["secrets"]["forgeToken"] = forge_token_secret
+
+    img_digest = str(kv["image"]).split("@", 1)[1]
+    kv["image"] = f"localhost:{pull_proxy_nodeport}/nexus/kernel-node@{img_digest}"
+
+    key_list = {
+        "keys": [
+            {
+                "from": "1970-01-01T00:00:00Z",
+                "id": "node-1",
+                "kinds": ["gate", "checkpoint", "report"],
+                "public": pub_hex,
+                "scheme": "ed25519",
+            }
+        ]
+    }
+    key_list_canon = canonical_json_bytes(key_list)
+    kv["declarations"]["keys"] = {
+        "digest": "sha256:" + hashlib.sha256(key_list_canon).hexdigest(),
+        "list": key_list,
+    }
+
+    gate_rules = kv["declarations"]["gate"]["rules"]
+    gate_classes = gate_rules.setdefault("classes", {})
+    if extra_gate_classes:
+        for obj_key, cls_val in extra_gate_classes.items():
+            if not isinstance(obj_key, str) or not obj_key:
+                raise ValueError(f"extra gate class key must be non-empty string, got {obj_key!r}")
+            if isinstance(cls_val, bool) or not isinstance(cls_val, int) or not (0 <= cls_val <= 3):
+                raise ValueError(f"extra gate class for {obj_key!r} must be integer 0..=3, got {cls_val!r}")
+            floor = REQUIRED_GATE_CLASS_FLOORS.get(obj_key)
+            if floor is not None and cls_val < floor:
+                raise ValueError(f"gate class for {obj_key!r} ({cls_val}) violates D21/W2/W1 floor >= {floor}")
+            gate_classes[obj_key] = cls_val
+    for req_key, floor in REQUIRED_GATE_CLASS_FLOORS.items():
+        if gate_classes.get(req_key, -1) < floor:
+            raise ValueError(f"declarations.gate.rules.classes[{req_key!r}] must be >= {floor}")
+    kv["declarations"]["gate"]["digest"] = canonical_sha256(gate_rules)
+
+    kv["installationCalls"] = build_operator_installation_calls(
+        operator_subject=operator_subject,
+        factory=factory,
+        trust_domain=trust_domain,
+        controller_spiffe_id=ctrl_spiffe,
+        capabilities=operator_capabilities,
+        extra_tasks=operator_tasks,
+    )
+
+    kv["callers"] = [
+        {
+            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": ns_ctrl}},
+            "podSelector": {"matchLabels": {"app.kubernetes.io/name": "workspace-controller"}},
+        },
+        {
+            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": ns_core}},
+            "podSelector": {"matchLabels": {"gateway.networking.k8s.io/gateway-name": "model-gateway"}},
+        },
+        {
+            "namespaceSelector": {"matchLabels": {f"{eff_label_prefix}/uses-kernel": "true"}},
+            "podSelector": {
+                "matchExpressions": [{"key": "vcluster.loft.sh/managed-by", "operator": "Exists"}]
+            },
+        },
+    ]
+
+    kv["egress"]["adapters"] = build_egress_adapter_rules(
+        adapters,
+        label_prefix=eff_label_prefix,
+        installation_name=installation_name,
+    )
+
+    # Multi-source Argo CD Application/kernel matching `SPEC.md` §8.4 and `nexus_iac` W2 contract.
+    app_doc: dict[str, Any] = {
+        "apiVersion": "argoproj.io/v1alpha1",
+        "kind": "Application",
+        "metadata": {
+            "name": "kernel",
+            "namespace": ns_delivery,
+            "labels": {"app.kubernetes.io/part-of": "throwaway-core"},
+            "finalizers": ["resources-finalizer.argocd.argoproj.io"],
+        },
+        "spec": {
+            "project": "default",
+            "sources": [
+                {
+                    "repoURL": f"https://forgejo.{ns_git}.svc.cluster.local:443/{eff_decl_repo}.git",
+                    "targetRevision": declaration_revision,
+                    "ref": "declaration",
+                },
+                {
+                    "repoURL": f"oci://oci-registry.{ns_reg}.svc.cluster.local:5000/charts/nexus-kernel",
+                    "targetRevision": chart_digest,
+                    "path": ".",
+                    "helm": {
+                        "releaseName": core_release,
+                        "ignoreMissingValueFiles": True,
+                        "valueFiles": ["$declaration/kernel/enterprise.generated.yaml"],
+                        "valuesObject": copy.deepcopy(kv),
+                    },
+                },
+            ],
+            "destination": {
+                "server": "https://kubernetes.default.svc",
+                "namespace": ns_core,
+            },
+            "syncPolicy": {
+                "automated": {"prune": False, "selfHeal": True},
+                "syncOptions": ["ServerSideApply=true"],
+                "retry": {
+                    "limit": 5,
+                    "backoff": {"duration": "15s", "factor": 2, "maxDuration": "3m"},
+                },
+            },
+        },
+    }
+
+    # Build complete parameterized `installation` document (deep-copied from base so replacing
+    # `labelPrefix` never leaves stale `ws.throwaway.example.invalid/*` keys in `pools.*.nodeSelector`)
+    # paired with `controller` image/secret overrides for `charts/installation`.
+    rendered_inst: dict[str, Any] = copy.deepcopy(dict(base_installation_doc.get("installation") or {}))
+    rendered_inst["name"] = installation_name
+    rendered_inst["factory"] = factory
+    rendered_inst["labelPrefix"] = eff_label_prefix
+    rendered_inst.setdefault("identity", {})
+    rendered_inst["identity"]["issuer"] = issuer
+    rendered_inst["identity"]["adminUrl"] = (
+        f"https://keycloak.{ns_id}.svc.cluster.local:8443/admin/realms/{eff_realm}"
+    )
+    rendered_inst.setdefault("git", {})
+    rendered_inst["git"]["declarationRepo"] = (
+        f"https://forgejo.{ns_git}.svc.cluster.local:443/{eff_decl_repo}.git"
+    )
+    rendered_inst["git"]["apiUrl"] = f"https://forgejo.{ns_git}.svc.cluster.local:443/api/v1"
+    rendered_inst.setdefault("core", {})
+    rendered_inst["core"].setdefault("kernel", {})
+    rendered_inst["core"]["kernel"]["service"] = f"{ns_core}/{core_release}-node"
+    rendered_inst["core"].setdefault("gateway", {})
+    rendered_inst["core"]["gateway"]["identityTokenPath"] = (
+        f"/realms/{eff_realm}/protocol/openid-connect/token"
+    )
+    rendered_inst["core"]["trustDomain"] = trust_domain
+    rendered_inst["core"]["kernelSpiffeId"] = kern_spiffe
+    rendered_inst["core"]["controllerSpiffeId"] = ctrl_spiffe
+
+    if adapters:
+        if (
+            not SHA256_REF_RE.fullmatch(adapter_chart_digest)
+            or adapter_chart_digest == ZERO_SHA256_REF
+        ):
+            raise ValueError(
+                "adapter_chart_digest must be a real non-zero sha256:<64-hex> digest whenever adapters are declared "
+                f"(got {adapter_chart_digest!r})"
+            )
+        reg_url = str((rendered_inst.get("registry") or {}).get("url") or "")
+        reg_host = reg_url.removeprefix("oci://").rstrip("/")
+        if adapter_spiffe_helper_image:
+            if not PINNED_IMAGE_REF_RE.fullmatch(adapter_spiffe_helper_image) or adapter_spiffe_helper_image.endswith(
+                f"@{ZERO_SHA256_REF}"
+            ):
+                raise ValueError(
+                    f"adapter_spiffe_helper_image must be a non-zero @sha256: pinned image ref, got {adapter_spiffe_helper_image!r}"
+                )
+            if not adapter_spiffe_helper_image.startswith(f"{reg_host}/"):
+                raise ValueError(
+                    f"adapter_spiffe_helper_image {adapter_spiffe_helper_image!r} must mirror under {reg_host}/ (W31)"
+                )
+            eff_adapter_helper = adapter_spiffe_helper_image
+        else:
+            helper_ref = str((base_kernel_values.get("spire") or {}).get("helper") or "")
+            helper_digest = helper_ref.split("@", 1)[1] if "@" in helper_ref else ""
+            if not SHA256_REF_RE.fullmatch(helper_digest) or helper_digest == ZERO_SHA256_REF:
+                raise ValueError(
+                    f"base kernel-values.yaml spire.helper must carry non-zero @sha256: digest, got {helper_ref!r}"
+                )
+            eff_adapter_helper = f"{reg_host}/mirror/spiffe/spiffe-helper:0.12.3@{helper_digest}"
+        rendered_inst["core"]["adapters"] = {
+            "adapterChart": f"oci://{reg_host}/charts/adapter:0.1.0@{adapter_chart_digest}",
+            "spiffeHelperImage": eff_adapter_helper,
+            "podSecurityVersion": "v1.35",
+            "declared": [{"name": name, "port": port} for name, port in adapters],
+            "nodeSelector": {f"{eff_label_prefix}/adapter-pool": "true"},
+        }
+
+    rendered_inst.setdefault("entry", {})
+    rendered_inst["entry"]["domain"] = eff_entry_domain
+    rendered_inst.setdefault("pools", {})
+    rendered_inst["pools"].setdefault("controlPlane", {})
+    rendered_inst["pools"]["controlPlane"]["nodeSelector"] = {f"{eff_label_prefix}/cp-pool": "true"}
+    rendered_inst["pools"].setdefault("shared", {})
+    rendered_inst["pools"]["shared"]["nodeSelector"] = {f"{eff_label_prefix}/shared-pool": "true"}
+
+    if data_classes:
+        validated_dc: list[str] = []
+        for dc in data_classes:
+            if not DATA_CLASS_RE.fullmatch(dc):
+                raise ValueError(f"invalid dataClass name: {dc!r}")
+            if dc not in validated_dc:
+                validated_dc.append(dc)
+        clearance = str(rendered_inst.get("hostedModelClearance", "normal"))
+        if clearance not in validated_dc:
+            raise ValueError(
+                f"hostedModelClearance {clearance!r} must be present in dataClasses {validated_dc!r}"
+            )
+        rendered_inst["dataClasses"] = validated_dc
+
+    if storage_class:
+        if not K8S_NAME_RE.fullmatch(storage_class):
+            raise ValueError(f"invalid storageClassName: {storage_class!r}")
+        rendered_inst.setdefault("storage", {})["controlPlaneClass"] = storage_class
+    if snapshot_class:
+        if not K8S_NAME_RE.fullmatch(snapshot_class):
+            raise ValueError(f"invalid volumeSnapshotClassName: {snapshot_class!r}")
+        rendered_inst.setdefault("storage", {})["volumeSnapshotClass"] = snapshot_class
+
+    if not has_cilium_crd:
+        if not (1 <= api_ep_port <= 65535):
+            raise ValueError(f"kubernetes API endpoint port out of range: {api_ep_port}")
+        cidrs: list[str] = []
+        for raw_ip in (api_ep_ip, api_svc_ip):
+            if not raw_ip:
+                continue
+            addr = ipaddress.ip_address(raw_ip)
+            cidr = f"{addr}/32" if addr.version == 4 else f"{addr}/128"
+            if cidr not in cidrs:
+                cidrs.append(cidr)
+        if not cidrs:
+            raise ValueError("could not determine kubernetes API server IP for Flannel overlay")
+        rendered_inst.setdefault("host", {})
+        rendered_inst["host"]["apiServerEgress"] = "cidrs"
+        rendered_inst["host"]["apiServerCidrs"] = cidrs
+        rendered_inst["host"]["apiServerPort"] = api_ep_port
+
+    ctrl_overlay: dict[str, Any] = {
+        "image": {
+            "repository": f"localhost:{pull_proxy_nodeport}/nexus/workspace-controller",
+            "digest": controller_digest,
+        }
+    }
+    if controller_git_token_secret:
+        ctrl_overlay["gitTokenSecret"] = {"name": controller_git_token_secret, "key": "token"}
+
+    full_inst_overlay = {
+        "schema": str(base_installation_doc.get("schema") or "workspaces/v1"),
+        "installation": rendered_inst,
+        "controller": ctrl_overlay,
+    }
+    return app_doc, kv, full_inst_overlay, key_list_canon
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Render throwaway-host W2 Argo CD Application/kernel and installation overlay."
+    )
+    parser.add_argument("--kernel-values", required=True, type=Path)
+    parser.add_argument("--installation-file", required=True, type=Path)
+    parser.add_argument("--signer-json", required=True)
+    parser.add_argument("--chart-digest", required=True)
+    parser.add_argument("--controller-digest", required=True)
+    parser.add_argument("--factory", default="throwaway")
+    parser.add_argument("--installation-name", default="throwaway-host")
+    parser.add_argument("--trust-domain", default="throwaway.example.invalid")
+    parser.add_argument("--kernel-path", default="")
+    parser.add_argument("--label-prefix", default="")
+    parser.add_argument("--entry-domain", default="")
+    parser.add_argument("--realm", default="")
+    parser.add_argument("--declaration-repo", default="")
+    parser.add_argument("--declaration-revision", default="main")
+    parser.add_argument("--core-release", default="nexus-core")
+    parser.add_argument("--ns-core", default="ws-core")
+    parser.add_argument("--ns-ctrl", default="ws-ctrl")
+    parser.add_argument("--ns-reg", default="registry-sys")
+    parser.add_argument("--ns-git", default="git-sys")
+    parser.add_argument("--ns-id", default="id-sys")
+    parser.add_argument("--ns-delivery", default="argocd-sys")
+    parser.add_argument("--pull-proxy-nodeport", type=int, default=30500)
+    parser.add_argument("--operator-subject", default="operator")
+    parser.add_argument("--operator-capabilities", default="")
+    parser.add_argument("--operator-tasks", default="")
+    parser.add_argument("--adapters", default="")
+    parser.add_argument("--adapter-chart-digest", default="")
+    parser.add_argument("--adapter-spiffe-helper-image", default="")
+    parser.add_argument("--data-classes", default="")
+    parser.add_argument("--storage-class", default="")
+    parser.add_argument("--snapshot-class", default="")
+    parser.add_argument("--views-key-secret", default="")
+    parser.add_argument("--forge-token-secret", default="")
+    parser.add_argument("--controller-git-token-secret", default="")
+    parser.add_argument("--extra-gate-classes-json", default="")
+    parser.add_argument("--has-cilium-crd", action="store_true")
+    parser.add_argument("--api-ep-ip", default="")
+    parser.add_argument("--api-svc-ip", default="")
+    parser.add_argument("--api-ep-port", type=int, default=0)
+    parser.add_argument("--out-application", required=True, type=Path)
+    parser.add_argument("--out-values-object", required=True, type=Path)
+    parser.add_argument("--out-installation-overlay", required=True, type=Path)
+    parser.add_argument("--out-key-list", required=True, type=Path)
+    args = parser.parse_args(argv)
+
+    signer_info = json.loads(args.signer_json)
+    pub_hex = str(signer_info["keys"][0]["public"])
+    base_kv = yaml.safe_load(args.kernel_values.read_text(encoding="utf-8"))
+    base_inst = yaml.safe_load(args.installation_file.read_text(encoding="utf-8"))
+    extra_gate = json.loads(args.extra_gate_classes_json) if args.extra_gate_classes_json.strip() else None
+
+    app_doc, values_obj, inst_overlay, key_list_bytes = build_core_artifacts(
+        base_kernel_values=base_kv,
+        base_installation_doc=base_inst,
+        pub_hex=pub_hex,
+        chart_digest=args.chart_digest,
+        controller_digest=args.controller_digest,
+        factory=args.factory,
+        installation_name=args.installation_name,
+        trust_domain=args.trust_domain,
+        kernel_path=args.kernel_path,
+        label_prefix=args.label_prefix,
+        entry_domain=args.entry_domain,
+        realm=args.realm,
+        declaration_repo=args.declaration_repo,
+        declaration_revision=args.declaration_revision,
+        core_release=args.core_release,
+        ns_core=args.ns_core,
+        ns_ctrl=args.ns_ctrl,
+        ns_reg=args.ns_reg,
+        ns_git=args.ns_git,
+        ns_id=args.ns_id,
+        ns_delivery=args.ns_delivery,
+        pull_proxy_nodeport=args.pull_proxy_nodeport,
+        operator_subject=args.operator_subject,
+        operator_capabilities=_parse_csv(args.operator_capabilities),
+        operator_tasks=_parse_csv(args.operator_tasks),
+        adapters=parse_adapters_spec(args.adapters),
+        adapter_chart_digest=args.adapter_chart_digest,
+        adapter_spiffe_helper_image=args.adapter_spiffe_helper_image,
+        data_classes=_parse_csv(args.data_classes),
+        storage_class=args.storage_class,
+        snapshot_class=args.snapshot_class,
+        views_key_secret=args.views_key_secret,
+        forge_token_secret=args.forge_token_secret,
+        controller_git_token_secret=args.controller_git_token_secret,
+        extra_gate_classes=extra_gate,
+        has_cilium_crd=args.has_cilium_crd,
+        api_ep_ip=args.api_ep_ip,
+        api_svc_ip=args.api_svc_ip,
+        api_ep_port=args.api_ep_port,
+    )
+
+    args.out_application.write_text(yaml.safe_dump(app_doc, sort_keys=False), encoding="utf-8")
+    args.out_values_object.write_text(yaml.safe_dump(values_obj, sort_keys=False), encoding="utf-8")
+    args.out_installation_overlay.write_text(
+        yaml.safe_dump(inst_overlay, sort_keys=False), encoding="utf-8"
+    )
+    args.out_key_list.write_bytes(key_list_bytes)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

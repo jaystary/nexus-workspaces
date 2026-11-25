@@ -1,9 +1,9 @@
 {
   "schema": "nexus-workspaces/kernel-contract-pin/v1",
   "repository": "jaystary/nexus_v2",
-  "commit": "c39c41cb4911a1ecfc1ada62daeffb4370871fdd",
-  "short_commit": "c39c41cb",
-  "pr": 186,
+  "commit": "60f28c5c4b04dd9a89e27edf3c68471c289cec51",
+  "short_commit": "60f28c5c",
+  "pr": 219,
   "merged_prs_included": [
     143,
     157,
@@ -17,29 +17,42 @@
     182,
     184,
     186,
-    191
+    191,
+    196,
+    198,
+    199,
+    200,
+    205,
+    209,
+    212,
+    213,
+    214,
+    218,
+    219
   ],
   "openapi": {
     "source_path": "kernel/crates/kernel-node/openapi.json",
     "version": "3.1.0",
-    "routes_count": 43,
-    "sha256": "cc6e302bb27bcc0c9a085f31e6957505cf2c3fd7482d81cc361e3c99819444b1",
+    "routes_count": 46,
+    "sha256": "99e88918c3c4baa587c9b433db7a15429e7d5b1b72a6dae2ea88e0fcb59cb2e4",
     "subset_path": "fixtures/kernel-contract/gate-openapi-subset.json",
-    "subset_sha256": "7b462f57bdef545a3583ebc31d2d83caf692ad406683add01a93c9d790a10b27"
+    "subset_sha256": "69de4b545326b81fdaae20ad45f99b28f56db43d3806c8b6bd05041ae0da0d10"
   },
   "binaries": {
     "handover_root": "/opt/nexus-kernel",
-    "kernel_node_sha256": "9c2e01ab47fbc4168e17efa3386b3533d1a31886110420d29e4f939815490a27",
-    "kernel_worker_sha256": "9e3bb4d538c0155c53c7fe7101a315e2eac5eb96fd9b4bd472512f4397757a32",
-    "key_stand_in_sha256": "d11e0ae9353b96ae197f01e7552edafaf2a4ba93af9a3aaecbdb5b6b04e284b1",
-    "decl_sha256": "599c980bd304b6da0e752418867dd21a7fda88945c68d5d1939f0dc8f7ae2740",
+    "binary_handover_status": "image-only-pending-bare-binary-handover",
+    "kernel_node_sha256": null,
+    "kernel_worker_sha256": null,
+    "key_stand_in_sha256": null,
+    "decl_sha256": null,
     "image_handover_root": "/opt/nexus-kernel-image",
-    "image_manifest_digest": "sha256:34a1f9463bcacc5d69c1fd96a485ff731919d6e1142f9e50948dde52e94ace6f",
+    "image_tag": "0.2.0-60f28c5",
+    "image_manifest_digest": "sha256:c22e2b918bfffa9f087630df6f3c4c1cb92ca2a355ec7524b3a33205fab2b8f2",
     "image_platform_digests": {
-      "linux/amd64": "sha256:d723431b207b812988da8069401c0597fd4bbda242e3527269a059988de44943",
-      "linux/arm64": "sha256:468a44901cdf4889eeabe60244100f61e954b09ec89b5321f997778c64aeddad"
+      "linux/amd64": "sha256:ba5a81139ddcefba80c9255d2916a76d4136c16a2d827ccbde03aaa4a34f280c",
+      "linux/arm64": "sha256:d71d7f45bf8d960d674a1bc17711852a19853b1e01092ce6bc519062d659d102"
     },
-    "profile": "linux-x86_64-handover"
+    "profile": "multi-arch-oci-image-handover"
   },
   "decided_layer_wires": {
     "k2_spiffe_mtls": {
@@ -172,6 +185,46 @@
       "repository_format": "<owner>/<name> (exact casing preserved verbatim)",
       "sha_format": "lowercase hex (40 or 64 chars)",
       "evidence_post_merge": "ignored for kind code; facts fetched from forge into evidenz.code"
+    },
+    "n13h_n13i_authority_gate": {
+      "kernel_pr": 213,
+      "status": "merged_on_main",
+      "routes": [
+        "POST /v1/publish",
+        "POST /v1/gate"
+      ],
+      "kind": "authority",
+      "chart_members": [
+        "forge.declarations",
+        "declarations.publish",
+        "installationCalls"
+      ],
+      "role_spelling": "group:/<factory>/<stream>/<role>",
+      "controller_built_in_rights_count": 7
+    },
+    "n21a_views": {
+      "kernel_pr": 212,
+      "status": "merged_on_main",
+      "route": "POST /v1/views",
+      "chart_secret": "secrets.viewsKey",
+      "secret_key": "key",
+      "mount_path": "/var/run/nexus/views-key/key",
+      "encoding": "64-lowercase-hex"
+    },
+    "n38a_n12a_context_duties": {
+      "kernel_pr": 218,
+      "status": "merged_on_main",
+      "declarations_members": [
+        "duties",
+        "views",
+        "authority.accounts[].person"
+      ]
     }
+  },
+  "chart": {
+    "source_path": "kernel/deploy",
+    "version": "0.2.0",
+    "values_schema_path": "fixtures/kernel-contract/kernel-values.schema.json",
+    "values_schema_sha256": "69e3c92eba8005122a3539603a344070b0f489ee79e1ef34c9b42b858fd70a7f"
   }
 }

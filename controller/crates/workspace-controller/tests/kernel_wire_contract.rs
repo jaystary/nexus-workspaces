@@ -90,7 +90,7 @@ impl Drop for ChildGuard {
 }
 
 // ---------------------------------------------------------------------------
-// Test 1: Pinned `nexus_v2` `c39c41cb` `openapi.json` + all 5 controller calls
+// Test 1: Pinned `nexus_v2` `60f28c5c` (chart `0.2.0`) `openapi.json` + controller calls
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -99,14 +99,24 @@ fn kernel_pin_and_gate_openapi_subset_match_serialized_dtos() {
     let pin: Value = serde_json::from_str(&pin_raw).unwrap();
     assert_eq!(
         pin["commit"].as_str(),
-        Some("c39c41cb4911a1ecfc1ada62daeffb4370871fdd")
+        Some("60f28c5c4b04dd9a89e27edf3c68471c289cec51")
     );
-    assert_eq!(pin["short_commit"].as_str(), Some("c39c41cb"));
-    assert_eq!(pin["pr"].as_u64(), Some(186));
-    assert_eq!(pin["openapi"]["routes_count"].as_u64(), Some(43));
+    assert_eq!(pin["short_commit"].as_str(), Some("60f28c5c"));
+    assert_eq!(pin["pr"].as_u64(), Some(219));
+    assert_eq!(pin["chart"]["version"].as_str(), Some("0.2.0"));
+    assert_eq!(pin["openapi"]["routes_count"].as_u64(), Some(46));
     assert_eq!(
         pin["openapi"]["sha256"].as_str(),
-        Some("cc6e302bb27bcc0c9a085f31e6957505cf2c3fd7482d81cc361e3c99819444b1")
+        Some("99e88918c3c4baa587c9b433db7a15429e7d5b1b72a6dae2ea88e0fcb59cb2e4")
+    );
+    let values_schema_bytes =
+        fs::read(kernel_contract_dir().join("kernel-values.schema.json")).unwrap();
+    let computed_schema_sha =
+        encode_lowercase_hex(digest::digest(&digest::SHA256, &values_schema_bytes).as_ref());
+    assert_eq!(
+        pin["chart"]["values_schema_sha256"].as_str(),
+        Some(computed_schema_sha.as_str()),
+        "kernel-pin.json chart.values_schema_sha256 must match fixtures/kernel-contract/kernel-values.schema.json"
     );
     for bin_key in [
         "kernel_node_sha256",
@@ -114,14 +124,20 @@ fn kernel_pin_and_gate_openapi_subset_match_serialized_dtos() {
         "key_stand_in_sha256",
         "decl_sha256",
     ] {
-        let hex = pin["binaries"][bin_key]
-            .as_str()
-            .expect("binary SHA-256 digest must be pinned in kernel-pin.json");
-        assert_eq!(hex.len(), 64, "{bin_key} must be 64 lowercase hex chars");
-        assert!(
-            hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
-            "{bin_key} must be lowercase hex"
-        );
+        // Image-only handovers pin bare binary SHA-256 digests as `null` (fail-closed in live
+        // binary runners); when present they must be 64 lowercase hex chars.
+        if let Some(hex) = pin["binaries"][bin_key].as_str() {
+            assert_eq!(hex.len(), 64, "{bin_key} must be 64 lowercase hex chars");
+            assert!(
+                hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                "{bin_key} must be lowercase hex"
+            );
+        } else {
+            assert!(
+                pin["binaries"][bin_key].is_null(),
+                "{bin_key} must be 64 lowercase hex chars or null"
+            );
+        }
     }
     let img_digest = pin["binaries"]["image_manifest_digest"]
         .as_str()
@@ -139,16 +155,16 @@ fn kernel_pin_and_gate_openapi_subset_match_serialized_dtos() {
     assert_sha256_ref("image_manifest_digest", img_digest);
     assert_eq!(
         img_digest,
-        "sha256:34a1f9463bcacc5d69c1fd96a485ff731919d6e1142f9e50948dde52e94ace6f"
+        "sha256:c22e2b918bfffa9f087630df6f3c4c1cb92ca2a355ec7524b3a33205fab2b8f2"
     );
     for (plat, expected_digest) in [
         (
             "linux/amd64",
-            "sha256:d723431b207b812988da8069401c0597fd4bbda242e3527269a059988de44943",
+            "sha256:ba5a81139ddcefba80c9255d2916a76d4136c16a2d827ccbde03aaa4a34f280c",
         ),
         (
             "linux/arm64",
-            "sha256:468a44901cdf4889eeabe60244100f61e954b09ec89b5321f997778c64aeddad",
+            "sha256:d71d7f45bf8d960d674a1bc17711852a19853b1e01092ce6bc519062d659d102",
         ),
     ] {
         let plat_digest = pin["binaries"]["image_platform_digests"][plat]
@@ -177,6 +193,15 @@ fn kernel_pin_and_gate_openapi_subset_match_serialized_dtos() {
         pin["decided_layer_wires"]["k3_usage_append"]["idempotency_key_format"].as_str(),
         Some("host-usage.<factory>.<stream>.<YYYY-MM-DDTHH>Z")
     );
+    assert_eq!(
+        pin["decided_layer_wires"]["n13h_n13i_authority_gate"]["controller_built_in_rights_count"]
+            .as_u64(),
+        Some(7)
+    );
+    assert_eq!(
+        pin["decided_layer_wires"]["n21a_views"]["chart_secret"].as_str(),
+        Some("secrets.viewsKey")
+    );
 
     let subset_path = kernel_contract_dir().join("gate-openapi-subset.json");
     let oa_bytes = fs::read(&subset_path).unwrap();
@@ -191,6 +216,7 @@ fn kernel_pin_and_gate_openapi_subset_match_serialized_dtos() {
     assert_eq!(oa["openapi"].as_str(), Some("3.1.0"));
     for (path, method, op_id) in [
         ("/v1/gate", "post", "gate"),
+        ("/v1/publish", "post", "publish"),
         ("/v1/usage-append", "post", "usage-append"),
         ("/v1/stream-open", "post", "stream-open"),
         ("/v1/stream-quiesce", "post", "stream-quiesce"),
@@ -1569,7 +1595,7 @@ async fn spawn_mock_https_forge(
 }
 
 #[tokio::test]
-#[ignore = "requires live compiled nexus_v2@c39c41cb binaries via KERNEL_HANDOVER_DIR or NEXUS_LIVE_KERNEL_NODE_BIN and NEXUS_LIVE_KEY_STAND_IN_BIN"]
+#[ignore = "requires live compiled nexus_v2@60f28c5c binaries via KERNEL_HANDOVER_DIR or NEXUS_LIVE_KERNEL_NODE_BIN and NEXUS_LIVE_KEY_STAND_IN_BIN"]
 async fn live_kernel_node_gate_end_to_end() {
     let pin_raw = fs::read_to_string(kernel_contract_dir().join("kernel-pin.json")).unwrap();
     let pin: Value = serde_json::from_str(&pin_raw).unwrap();
@@ -1653,9 +1679,13 @@ async fn live_kernel_node_gate_end_to_end() {
         let bytes =
             fs::read(path).unwrap_or_else(|e| panic!("failed to read {label} ({path}): {e}"));
         let got_sha = encode_lowercase_hex(digest::digest(&digest::SHA256, &bytes).as_ref());
+        let expected_sha = pin["binaries"][pin_key].as_str().unwrap_or_else(|| {
+            panic!(
+                "kernel-pin.json binaries.{pin_key} is null (image-only pin; bare-binary handover required to run live binary test)"
+            )
+        });
         assert_eq!(
-            pin["binaries"][pin_key].as_str(),
-            Some(got_sha.as_str()),
+            expected_sha, got_sha,
             "{label} binary SHA-256 drifted from kernel-pin.json"
         );
         println!("LIVE_BINARY_SHA256_MATCH binary={label} sha256={got_sha}");
@@ -1664,9 +1694,15 @@ async fn live_kernel_node_gate_end_to_end() {
         let bytes = fs::read(worker_path)
             .unwrap_or_else(|e| panic!("failed to read kernel-worker ({worker_path}): {e}"));
         let got_sha = encode_lowercase_hex(digest::digest(&digest::SHA256, &bytes).as_ref());
+        let expected_sha = pin["binaries"]["kernel_worker_sha256"]
+            .as_str()
+            .unwrap_or_else(|| {
+                panic!(
+                    "kernel-pin.json binaries.kernel_worker_sha256 is null (image-only pin; bare-binary handover required)"
+                )
+            });
         assert_eq!(
-            pin["binaries"]["kernel_worker_sha256"].as_str(),
-            Some(got_sha.as_str()),
+            expected_sha, got_sha,
             "kernel-worker binary SHA-256 drifted from kernel-pin.json"
         );
         println!("LIVE_BINARY_SHA256_MATCH binary=kernel-worker sha256={got_sha}");
@@ -1675,9 +1711,13 @@ async fn live_kernel_node_gate_end_to_end() {
         let bytes = fs::read(decl_path)
             .unwrap_or_else(|e| panic!("failed to read decl ({decl_path}): {e}"));
         let got_sha = encode_lowercase_hex(digest::digest(&digest::SHA256, &bytes).as_ref());
+        let expected_sha = pin["binaries"]["decl_sha256"].as_str().unwrap_or_else(|| {
+            panic!(
+                "kernel-pin.json binaries.decl_sha256 is null (image-only pin; bare-binary handover required)"
+            )
+        });
         assert_eq!(
-            pin["binaries"]["decl_sha256"].as_str(),
-            Some(got_sha.as_str()),
+            expected_sha, got_sha,
             "decl binary SHA-256 drifted from kernel-pin.json"
         );
         println!("LIVE_BINARY_SHA256_MATCH binary=decl sha256={got_sha}");
