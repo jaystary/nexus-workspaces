@@ -726,7 +726,10 @@ where
                 }) => findings.push(finding(
                     "board-item-not-found",
                     "W44",
-                    format!("`boardItem` {} is no issue of `{}`", read.item, board.repo),
+                    format!(
+                        "`boardItem` {} is no issue of `{}` (or the controller's account cannot read it, B7)",
+                        read.item, board.repo
+                    ),
                 )),
                 Some(issue) => {
                     let has = |label: &str| issue.labels.iter().any(|l| l == label);
@@ -772,6 +775,7 @@ where
         check_report.findings.push(finding);
         check_report.status = CheckStatus::Failed;
         span.set_attribute(KeyValue::new("workspace.error_code", "board-unreachable"));
+        let (trace_id, span_id) = span_ids(&*span);
         tracing::warn!(
             event = "pr_gate_board_unreachable",
             task_id = LOCAL_OPERATIONAL_TASK_LABEL,
@@ -780,6 +784,8 @@ where
             error_code = err.code(),
             error_class = err.class().as_str(),
             detail = %err,
+            trace_id = %trace_id,
+            span_id = %span_id,
         );
         let mut writes = vec![CommitStatusWrite::new(
             &check_context,
@@ -818,7 +824,8 @@ where
             decision: None,
             authority_decision: None,
             published_authority_digest: None,
-            kernel_error_code: Some("board-unreachable"),
+            // The kernel was never asked; the code tells a kernel-gated caller why `gate` is `error`.
+            kernel_error_code: (!self.is_standalone()).then_some("board-unreachable"),
         })
     }
 

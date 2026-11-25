@@ -160,7 +160,20 @@ API_EP_IP=$(kubectl get endpoints kubernetes -n default -o jsonpath='{.subsets[0
 
 Write `installation.yaml` (omitting `installation.core` for Standalone mode, setting `controller.namespace: ws-ctrl-standalone`, `storage.controlPlaneClass: local-path-retain`, `delivery.namespace: argocd-sys`, `identity.issuer: https://keycloak.id-sys.svc.cluster.local:8443/realms/master`, `git.apiUrl: https://forgejo.git-sys.svc.cluster.local/api/v1`, `registry.url: https://oci-registry.registry-sys.svc.cluster.local:5000`, `pools.controlPlane.nodeSelector: { ws.throwaway.example.invalid/cp-pool: "true" }`, `pools.shared.nodeSelector: { ws.throwaway.example.invalid/shared-pool: "true" }`, and `rings["0"]` pinned to `vcluster 0.38.0` + `kubernetes 1.36.6` + `coredns 1.15.0` from `deps.txt`).
 
-Write `stream.yaml` conforming to `schemas/stream.schema.json` for a Standalone Stream:
+Every Stream names the epic or task it serves on the installation's board (`boardItem`, SPEC.md section 4.3); without `installation.board` the board is the declarations repository itself. Create the label `kind/task` and one issue carrying it there before any Stream file names it, and keep the issue's number:
+
+```sh
+kubectl -n git-sys get configmap git-ca -o jsonpath='{.data.ca\.pem}' > git-ca.pem
+kubectl -n git-sys port-forward svc/forgejo 13443:443 &
+FJ_PID=$!
+FJ="https://forgejo.git-sys.svc.cluster.local:13443/api/v1/repos/throwaway/declarations"
+FJ_CURL="curl -sSf --cacert git-ca.pem --resolve forgejo.git-sys.svc.cluster.local:13443:127.0.0.1 -u baseadmin:$ADMIN_PW -H Content-Type:application/json"
+LABEL_ID=$($FJ_CURL -X POST "$FJ/labels" -d '{"name":"kind/task","color":"#0075ca"}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+BOARD_ITEM=$($FJ_CURL -X POST "$FJ/issues" -d "{\"title\":\"Sandbox Stream\",\"labels\":[$LABEL_ID]}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["number"])')
+kill "$FJ_PID"
+```
+
+Write `stream.yaml` conforming to `schemas/stream.schema.json` for a Standalone Stream, with `boardItem` set to `$BOARD_ITEM` (`1` on a fresh repository):
 
 ```yaml
 schema: workspaces/v1

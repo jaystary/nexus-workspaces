@@ -262,6 +262,13 @@ class RealForgejo:
         for user in writers:
             self._must(204, "PUT", f"/repos/{repo_slug}/collaborators/{user}", {"permission": "write"}, user=self.admin_user)
 
+    def create_board_issue(self, *, user: str, label: str = "kind/task") -> int:
+        """Creates `label` and one open issue carrying it in `repo_slug`, the board by default
+        (SPEC.md sections 4.2, 4.3), and returns the issue's number for the Streams' `boardItem`."""
+        made = self._must(201, "POST", f"/repos/{self.repo_slug}/labels", {"name": label, "color": "#0075ca"}, user=user)
+        issue = self._must(201, "POST", f"/repos/{self.repo_slug}/issues", {"title": "e2e board task", "labels": [int(made["id"])]}, user=user)
+        return int(issue["number"])
+
     def oauth_access_token(self, user: str) -> str:
         """A Forgejo-issued OAuth2 access token of `user` (an RS256 JWT with `iat`/`exp`, 900 s), from the
         authorization-code flow a browser would run: own application, sign-in, grant, code exchange."""

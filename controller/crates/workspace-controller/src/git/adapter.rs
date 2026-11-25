@@ -1110,15 +1110,9 @@ pub fn parse_repo_owner_and_name(declaration_repo: &str) -> Result<(String, Stri
     let owner = segments[0];
     let repo_raw = segments[1];
     let repo = repo_raw.strip_suffix(".git").unwrap_or(repo_raw);
-    let is_safe_segment = |s: &str| {
-        !s.is_empty()
-            && s.len() <= 128
-            && s != "."
-            && s != ".."
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-    };
-    if !is_safe_segment(owner) || !is_safe_segment(repo) {
+    if !workspace_model::quantities::is_repo_segment(owner)
+        || !workspace_model::quantities::is_repo_segment(repo)
+    {
         return Err(GitError::InvalidUrl {
             field: "declarationRepo",
             reason: "repository owner/name contains forbidden characters",

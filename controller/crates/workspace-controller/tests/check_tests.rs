@@ -2151,4 +2151,31 @@ fn board_item_form_w43_and_w48_offline_without_a_forge() {
         );
         assert_refused(&pr.run(), code, "schema");
     }
+    // A leading dot is admitted, as for `git.declarationRepo`; exactly `.` is not.
+    for (board, ok) in [
+        ("{repo: .planung/.tafel}", true),
+        ("{repo: planung/.}", false),
+    ] {
+        let pr = PrFixture::from_vocab("standalone");
+        pr.replace_in_head(
+            "installation.yaml",
+            "  labelPrefix:",
+            &format!("  board: {board}\n  labelPrefix:"),
+        );
+        assert_eq!(pr.run().is_ok(), ok, "{board}");
+    }
+    // Equal effective labels (here the epic label set to the default task label) can never pass
+    // W45, so `check` refuses them on `/installation/board`.
+    for board in [
+        "{epicLabel: kind/task}",
+        "{epicLabel: typ/x, taskLabel: typ/x}",
+    ] {
+        let pr = PrFixture::from_vocab("standalone");
+        pr.replace_in_head(
+            "installation.yaml",
+            "  labelPrefix:",
+            &format!("  board: {board}\n  labelPrefix:"),
+        );
+        assert_refused(&pr.run(), "board-labels-equal", "W56");
+    }
 }

@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 import hashlib
 import http.server
 import json
+import re
 from pathlib import Path
 import ssl
 import threading
@@ -235,6 +236,12 @@ class MockForgejoServer:
         qs = parse_qs(parsed.query)
         with self._lock:
             self._requests.append((method, raw_target))
+
+        # Board rule (SPEC.md section 4.3): every board item is an open task, whichever repository
+        # `installation.board.repo` (default: `git.declarationRepo`'s owner/name) names.
+        if method == "GET" and re.fullmatch(r"/api/v1/repos/[^/]+/[^/]+/issues/[0-9]+", path):
+            issue = {"state": "open", "labels": [{"name": "kind/task"}], "pull_request": None}
+            return 200, "application/json", json.dumps(issue).encode("utf-8"), {}
 
         repo_prefix = f"/api/v1/repos/{self.repo_slug}"
         if not path.startswith(repo_prefix):

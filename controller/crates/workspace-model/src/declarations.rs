@@ -14,8 +14,8 @@ use serde_json::{Map, Value};
 use crate::WORKSPACE_SCHEMA_VERSION;
 use crate::domain::{AccessMode, Lifecycle, PoolKind, RuntimeKind};
 use crate::quantities::{
-    CpuMillicores, ExactBytes, K8sVersion, MAX_CONTROL_PLANE_TOLERATIONS, MAX_LOGIN_REDIRECT_URIS,
-    MAX_SAFE_MODEL_TOKENS, MAX_SANDBOXED_INSTANCE_FAMILIES, UrlSchemeKind,
+    CpuMillicores, ExactBytes, K8sVersion, MAX_BOARD_ITEM, MAX_CONTROL_PLANE_TOLERATIONS,
+    MAX_LOGIN_REDIRECT_URIS, MAX_SAFE_MODEL_TOKENS, MAX_SANDBOXED_INSTANCE_FAMILIES, UrlSchemeKind,
     has_non_zero_sha256_digest, is_adapter_name, is_board_label, is_board_repo, is_cidr,
     is_connect_rights_file, is_dns_label, is_dns_subdomain, is_ec2_instance_family,
     is_entry_domain, is_factory_name, is_git_revision, is_group_claim, is_group_scheme,
@@ -1187,7 +1187,7 @@ fn validate_stream_spec(
 
     let board_item = match obj.get("boardItem") {
         Some(_) => ctx
-            .require_u64_range(obj, "/stream", "boardItem", 1, MAX_SAFE_MODEL_TOKENS)
+            .require_u64_range(obj, "/stream", "boardItem", 1, MAX_BOARD_ITEM)
             .map(Some),
         None => Some(None),
     };
@@ -1640,6 +1640,21 @@ fn validate_board(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<BoardSpec> 
         "must be 1..=64 printable ASCII characters without leading or trailing space";
     let epic_label = optional("epicLabel", is_board_label, label_reason);
     let task_label = optional("taskLabel", is_board_label, label_reason);
+    // With one label for both kinds no issue carries exactly one of them, so every read would refuse.
+    let effective = |set: &Option<Option<String>>, default: &str| match set {
+        Some(Some(label)) => label.clone(),
+        _ => default.to_owned(),
+    };
+    if effective(&epic_label, DEFAULT_BOARD_EPIC_LABEL)
+        == effective(&task_label, DEFAULT_BOARD_TASK_LABEL)
+    {
+        ctx.err_val(
+            p,
+            "board-labels-equal",
+            "W56",
+            "`installation.board.epicLabel` and `taskLabel` must differ (defaults `kind/epic`, `kind/task`)",
+        );
+    }
     Some(BoardSpec {
         repo: repo?,
         epic_label: epic_label?,

@@ -375,6 +375,17 @@ def _stop_process(proc: subprocess.Popen[Any] | None, *, sig: int = signal.SIGTE
     return proc.returncode
 
 
+def _with_board_item(files: Mapping[str, str], board_item: int) -> dict[str, str]:
+    """`files` with every Stream file's `boardItem` set to `board_item` (an issue of a real forge)."""
+    out = dict(files)
+    for path, text in files.items():
+        if path.startswith("streams/"):
+            doc = yaml.safe_load(text)
+            doc["stream"]["boardItem"] = board_item
+            out[path] = yaml.safe_dump(doc, sort_keys=False)
+    return out
+
+
 class DualPlaneE2eRunner:
     """Executes Track 1 (Standalone) and Track 2 (Kernel-Integrated 9 phases) end-to-end."""
 
@@ -1353,6 +1364,10 @@ class DualPlaneE2eRunner:
             version = forge.start()
             forge.seed(repo_slug=cfg.repo_slug, writers=(author, reviewer, controller_user, ci_user))
             forge.register_signing_key(author)
+            # The board item must exist before any Stream file names it (SPEC.md section 4.3).
+            board_item = forge.create_board_issue(user=FORGE_ADMIN_USER)
+            base_decl = _with_board_item(base_decl, board_item)
+            changed = _with_board_item(changed, board_item)
             forge.push(branch="main", files=base_decl, user=author)
             protect_status, _ = forge.api(
                 "POST",

@@ -59,7 +59,7 @@ The board is the repository whose issues Streams name in `boardItem`. `board` is
     taskLabel: kind/task           # default kind/task
 ```
 
-The controller reads the issue with its Git credential (either mode), so that account needs read on the board repository's issues (a token: scope `read:issue`). A change of `board` makes the next check read every Stream's item again.
+The controller reads the issue with its Git credential (either mode), so that account needs read on the board repository's issues (a token: scope `read:issue`). A change of `board` makes the next check read every Stream's item again. The two labels must differ; `check` refuses equal ones (`board-labels-equal`).
 
 ## Delivery
 

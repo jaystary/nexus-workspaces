@@ -2499,6 +2499,8 @@ class SchemaSuiteTest(unittest.TestCase):
             {},
             {"repo": "planung/tafel"},
             {"repo": "org_a/board.v2", "epicLabel": "typ/epos", "taskLabel": "Typ: Aufgabe"},
+            # A leading dot is admitted, as for `git.declarationRepo` (SPEC.md section 4.2).
+            {"repo": ".planung/.tafel"},
         ):
             doc = copy.deepcopy(inst_doc)
             doc["installation"]["board"] = good
@@ -2509,6 +2511,8 @@ class SchemaSuiteTest(unittest.TestCase):
             ("repo-one-segment", {"repo": "tafel"}),
             ("repo-three-segments", {"repo": "a/b/c"}),
             ("repo-dot-dot", {"repo": "../tafel"}),
+            ("repo-dot", {"repo": "planung/."}),
+            ("repo-segment-129-chars", {"repo": "planung/" + "t" * 129}),
             ("repo-url", {"repo": "https://git.example.org/planung/tafel"}),
             ("label-empty", {"epicLabel": ""}),
             ("label-leading-space", {"taskLabel": " kind/task"}),

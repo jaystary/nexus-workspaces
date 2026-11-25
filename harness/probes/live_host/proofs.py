@@ -52,7 +52,10 @@ def _stream_files(stack: Stack, lifecycle: str) -> dict[str, str]:
     h = stack.host
     files = dict(stack.base_decl)
     files[f"streams/{h.stream}.yaml"] = yaml.safe_dump(
-        build_synthetic_stream_doc(stream_name=h.stream, lifecycle=lifecycle, size="medium", uses_kernel=True), sort_keys=False
+        build_synthetic_stream_doc(
+            stream_name=h.stream, lifecycle=lifecycle, size="medium", uses_kernel=True, board_item=stack.board_item
+        ),
+        sort_keys=False,
     )
     return files
 

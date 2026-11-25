@@ -1126,7 +1126,10 @@ fn handle_mock_forgejo_request(
         ("GET", ["issues", num_str]) => {
             guard.issue_reads.push(path.to_owned());
             if let Some(code) = guard.issue_fault_status {
+                // 200 here is an answer without `state`, the body of no issue.
                 let line = match code {
+                    200 => "200 OK",
+                    302 => "302 Found",
                     401 => "401 Unauthorized",
                     403 => "403 Forbidden",
                     _ => "503 Service Unavailable",
@@ -3846,6 +3849,24 @@ async fn board_rule_w43_to_w46_w56_w57_against_a_fake_forge() {
     case.git_srv
         .set_issue(22, Some(mock_issue("open", &["kind/task"], false)));
 
+    // W56: only `repo` set replaces the repository and keeps the default labels, so both Streams'
+    // `kind/task` items on the new board pass.
+    let reads_before = case.git_srv.issue_reads().len();
+    let (pr, _) = case.pr(&[(
+        "installation.yaml",
+        "  labelPrefix:",
+        "  board: {repo: planung/tafel}\n  labelPrefix:",
+    )]);
+    let out = pipeline.evaluate_pull_request(pr).await.unwrap();
+    assert!(out.check_report.is_ok(), "{:?}", out.check_report.findings);
+    assert_eq!(
+        case.git_srv.issue_reads()[reads_before..],
+        [
+            "/api/v1/repos/planung/tafel/issues/22".to_owned(),
+            "/api/v1/repos/planung/tafel/issues/23".to_owned()
+        ]
+    );
+
     // W56 and W57: a change of `installation.board` reads every Stream against head's board, and
     // set values replace the defaults (repository and both labels).
     let board = "  board: {repo: planung/tafel, epicLabel: typ/epos, taskLabel: typ/aufgabe}\n  labelPrefix:";
@@ -3905,14 +3926,15 @@ async fn board_rule_w47_unreachable_board_is_error_never_success() {
         },
     );
 
-    for fault in ["503", "401", "403", "timeout"] {
+    // 200 is an answer with an unexpected body, 302 a redirect the client does not follow.
+    for fault in ["503", "401", "403", "302", "200", "timeout"] {
         match fault {
             "timeout" => case.git_srv.set_issue_hang(true),
             code => case.git_srv.set_issue_fault(Some(code.parse().unwrap())),
         }
         let out = standalone.evaluate_pull_request(pr).await.unwrap();
         assert_eq!(out.gate_status, CommitStatusState::Error, "{fault}");
-        assert_eq!(out.kernel_error_code, Some("board-unreachable"));
+        assert_eq!(out.kernel_error_code, None, "{fault}");
         assert!(
             finding_codes(&out).contains(&"board-unreachable"),
             "{fault}"
@@ -3924,6 +3946,7 @@ async fn board_rule_w47_unreachable_board_is_error_never_success() {
 
         let out = gated.evaluate_pull_request(pr).await.unwrap();
         assert_eq!(out.gate_status, CommitStatusState::Error, "{fault}");
+        assert_eq!(out.kernel_error_code, Some("board-unreachable"), "{fault}");
         assert_eq!(
             case.states(&sha, "meridian-ws/check").last().unwrap(),
             "error"
@@ -3939,7 +3962,17 @@ async fn board_rule_w47_unreachable_board_is_error_never_success() {
     for context in ["meridian-ws/check", "meridian-ws/gate"] {
         assert!(!case.states(&sha, context).iter().any(|s| s == "success"));
     }
-    // The next event re-evaluates; with the board back the standalone check passes.
+    // The next event re-evaluates; with the board back the kernel-gated check passes and the Gate
+    // gives this kernel's own result (its timeout), no longer the board's.
+    let out = gated.evaluate_pull_request(pr).await.unwrap();
+    assert!(out.check_report.is_ok(), "{:?}", out.check_report.findings);
+    assert_eq!(
+        case.states(&sha, "meridian-ws/check").last().unwrap(),
+        "success"
+    );
+    assert_ne!(out.kernel_error_code, Some("board-unreachable"));
+    assert!(out.kernel_error_code.is_some());
+    // And so does the standalone check.
     let out = standalone.evaluate_pull_request(pr).await.unwrap();
     assert!(out.check_report.is_ok(), "{:?}", out.check_report.findings);
     assert_eq!(
