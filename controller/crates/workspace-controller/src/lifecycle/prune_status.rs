@@ -10,8 +10,9 @@
 //!
 //! This module performs strictly read-only inspection and fails closed: `ready_for_deletion` is
 //! `true` ONLY when `lifecycle == Lifecycle::Detached`, `remaining_objects` is empty, AND
-//! `unverified_checks` is empty (any unconfigured category — such as gateway settings before part
-//! 3 or identity issuer registration before `WS6` — is explicitly recorded in `unverified_checks`
+//! `unverified_checks` is empty (any unconfigured category — such as gateway settings in
+//! kernel-integrated mode without a configured gateway namespace, or identity issuer registration
+//! when no live `WS6` identity checker is attached — is explicitly recorded in `unverified_checks`
 //! and forces `ready_for_deletion: false`).
 
 use core::future::Future;
@@ -33,11 +34,20 @@ use crate::lifecycle::cleanup::{
     classify_lifecycle_kube_error, span_ids,
 };
 
-/// Unverified check marker emitted when declarative gateway settings API is not yet wired (Part 3).
+/// Unverified check marker emitted in kernel-integrated mode when no declarative gateway settings
+/// resource descriptors (`WORKSPACE_CONTROLLER_GATEWAY_NAMESPACE`) are configured.
 pub const UNVERIFIED_CHECK_GATEWAY_SETTINGS: &str = "gateway-settings";
 
-/// Unverified check marker emitted when identity-service issuer check is not yet wired (`WS6`).
+/// Unverified check marker emitted when no live `WS6` identity-service issuer checker is attached.
 pub const UNVERIFIED_CHECK_IDENTITY_REGISTRATION: &str = "identity-issuer-registration";
+
+/// Argo CD cascading deletion finalizer forbidden on the ApplicationSet parent `Application`
+/// (`preserveResourcesOnDeletion: true`, `SPEC.md` §4.6, `W37`).
+const ARGOCD_RESOURCES_FINALIZER: &str = "resources-finalizer.argocd.argoproj.io";
+
+/// Host cluster API destination server targeted by the ApplicationSet parent `Application`
+/// (`charts/installation/templates/applicationset.yaml`).
+const IN_CLUSTER_KUBE_SERVER: &str = "https://kubernetes.default.svc";
 
 /// Deterministic identifier for a remaining cluster-scoped, cross-namespace, or external object
 /// blocking deletion of a `detached` Stream (`SPEC.md` §4.6, `W36`).
@@ -316,6 +326,127 @@ impl KubeDetachedPruneInspector {
 
         Ok(found.into_iter().collect())
     }
+
+    /// Returns `true` iff `obj` in `delivery.namespace` matches the ApplicationSet-managed parent
+    /// Stream `Application` (`charts/installation/templates/applicationset.yaml`):
+    /// - `metadata.name == stream-<name>`,
+    /// - carries this installation's `<labelPrefix>/installation` label,
+    /// - carries ZERO `resources-finalizer.argocd.argoproj.io` cascading finalizer (`W37`),
+    /// - targets the host cluster (`spec.destination.server == "https://kubernetes.default.svc"`,
+    ///   `spec.destination.namespace == stream-<name>`), and
+    /// - belongs to a non-empty host `AppProject` distinct from the Stream's own `stream-<name>`.
+    ///
+    /// Any other `Application` — including `stream-<name>-root`, any `Application` targeting the
+    /// virtual cluster, any foreign-installation `Application`, or a parent `Application` carrying
+    /// a cascading deletion finalizer — fails closed and blocks deletion.
+    fn is_applicationset_parent_app(&self, obj: &DynamicObject, stream_ns: &str) -> bool {
+        if obj.metadata.name.as_deref() != Some(stream_ns) {
+            return false;
+        }
+        if obj
+            .metadata
+            .finalizers
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .any(|f| f == ARGOCD_RESOURCES_FINALIZER)
+        {
+            return false;
+        }
+        let inst_label_matches = obj
+            .metadata
+            .labels
+            .as_ref()
+            .and_then(|labels| labels.get(&self.config.installation_label_key()))
+            .map(String::as_str)
+            == Some(self.config.installation_name().as_str());
+        if !inst_label_matches {
+            return false;
+        }
+        let Some(spec) = obj.data.get("spec").and_then(serde_json::Value::as_object) else {
+            return false;
+        };
+        let project_ok = spec
+            .get("project")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|p| !p.is_empty() && p != stream_ns);
+        let dest = spec
+            .get("destination")
+            .and_then(serde_json::Value::as_object);
+        let server_ok = dest
+            .and_then(|d| d.get("server"))
+            .and_then(serde_json::Value::as_str)
+            == Some(IN_CLUSTER_KUBE_SERVER);
+        let namespace_ok = dest
+            .and_then(|d| d.get("namespace"))
+            .and_then(serde_json::Value::as_str)
+            == Some(stream_ns);
+        project_ok && server_ok && namespace_ok
+    }
+
+    async fn list_remaining_delivery_applications(
+        &self,
+        delivery_ns: &str,
+        stream_selector: &str,
+        stream_ns: &str,
+        root_app_name: &str,
+    ) -> Result<Vec<ObjectRef>, LifecycleError> {
+        let app_gvk = GroupVersionKind::gvk("argoproj.io", "v1alpha1", "Application");
+        let mut ar = ApiResource::from_gvk(&app_gvk);
+        ar.plural = "applications".to_owned();
+        let api: Api<DynamicObject> = Api::namespaced_with(self.client.clone(), delivery_ns, &ar);
+        let mut found = BTreeSet::new();
+
+        match api
+            .list(&ListParams::default().labels(stream_selector))
+            .await
+        {
+            Ok(list) => {
+                for obj in list.items {
+                    if self.is_applicationset_parent_app(&obj, stream_ns) {
+                        continue;
+                    }
+                    if let Some(name) = obj.metadata.name {
+                        found.insert(ObjectRef::namespaced("Application", delivery_ns, name));
+                    }
+                }
+            }
+            Err(kube::Error::Api(status))
+                if status.is_not_found() && self.config.allow_missing_crds() =>
+            {
+                return Ok(Vec::new());
+            }
+            Err(err) => {
+                return Err(classify_lifecycle_kube_error(
+                    "list_delivery_applications",
+                    &err,
+                ));
+            }
+        }
+
+        // Direct deterministic lookup for the boundary-rendered delivery root Application so an
+        // unlabelled `stream-<name>-root` is never silently missed.
+        match api.get_opt(root_app_name).await {
+            Ok(Some(obj)) => {
+                let obj_name = obj
+                    .metadata
+                    .name
+                    .unwrap_or_else(|| root_app_name.to_owned());
+                found.insert(ObjectRef::namespaced("Application", delivery_ns, obj_name));
+            }
+            Ok(None) => {}
+            Err(kube::Error::Api(status))
+                if status.is_not_found() && self.config.allow_missing_crds() => {}
+            Err(err) => {
+                return Err(classify_lifecycle_kube_error(
+                    "list_delivery_applications",
+                    &err,
+                ));
+            }
+        }
+
+        Ok(found.into_iter().collect())
+    }
 }
 
 impl DetachedPruneInspector for KubeDetachedPruneInspector {
@@ -525,20 +656,22 @@ impl DetachedPruneInspector for KubeDetachedPruneInspector {
             unverified.insert(UNVERIFIED_CHECK_GATEWAY_SETTINGS.to_owned());
         }
 
-        // 7. Delivery Application & AppProject in `delivery.namespace` (`SPEC.md` §5.6 item 3).
+        // 7. Delivery Application & AppProject in `delivery.namespace` (`SPEC.md` §§4.6, 5.6 item 3).
         //    Note: `delivery.namespace` cluster Secrets (`workspace-cluster-<name>`) are NOT read
         //    here because §5.6 item (3) intentionally omits `get`/`list` on Secrets in
         //    `delivery.namespace`; their absence is verified by the deletion runbook (§4.6).
+        //    The ApplicationSet-managed parent `Application` (`stream-<name>`) remains alive while
+        //    `streams/<name>.yaml` exists and is removed by Delivery only AFTER the tombstone PR
+        //    merges (§4.6: "Delivery then removes the Application and keeps its resources"), so it
+        //    is excluded here while the delivery root `Application` (`stream-<name>-root`) and any
+        //    stray Stream-labeled `Application` continue to block deletion.
         let delivery_ns = self.config.delivery_namespace().as_str();
-        let app_gvk = GroupVersionKind::gvk("argoproj.io", "v1alpha1", "Application");
         for obj in self
-            .list_dynamic_namespaced(
-                &app_gvk,
-                "applications",
+            .list_remaining_delivery_applications(
                 delivery_ns,
-                &[&stream_selector],
-                &[root_app_name.as_str(), stream_ns.as_str()],
-                "list_delivery_applications",
+                &stream_selector,
+                &stream_ns,
+                &root_app_name,
             )
             .await?
         {
@@ -561,7 +694,7 @@ impl DetachedPruneInspector for KubeDetachedPruneInspector {
         }
 
         // 8. External identity-service issuer registration (`SPEC.md` §4.6, `WS6`): fail closed
-        //    via `unverified_checks` until WS6 wires the live identity-service check.
+        //    via `unverified_checks` whenever no live identity-service checker is attached.
         if let Some(ref checker) = self.identity_checker {
             if let Some(obj) = checker(stream.clone()).await? {
                 remaining.insert(obj);

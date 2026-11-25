@@ -75,8 +75,9 @@ use crate::git::webhook::{
 };
 use crate::kernel_transport::{KernelTransportConfig, KernelTransportError, MAX_CANONICAL_INT};
 use crate::lifecycle::{
-    DetachedPruneInspector, DetachedPruneReporter, KubeDetachedPruneInspector,
-    KubeLifecycleStreamDiscovery, LifecycleConfig, LifecycleStreamDiscovery,
+    DetachedPruneInspector, DetachedPruneReporter, IdentityPruneCheckFn,
+    KubeDetachedPruneInspector, KubeLifecycleStreamDiscovery, LifecycleConfig,
+    LifecycleStreamDiscovery,
 };
 use crate::quiesce::{
     HttpKernelQuiesceClient, KernelQuiesceClient, QuiesceAck, QuiesceConfig, QuiesceError,
@@ -2221,10 +2222,12 @@ impl GitGateRuntimeConfig {
 /// [`MtlsHttpKernelGateClient`] (lazy-loading + hot-reloading TLS 1.3 SPIFFE X.509-SVID mTLS from
 /// CSI disk mounts via [`KernelTransportConfig`] with mandatory Cell `KeyList` verification;
 /// omitted in standalone mode), and composite [`LivePreGateHook`] uniting `WS7` detached prune
-/// verification and `WS8b` K4 `stream-open` quiesce verification.
+/// verification (with optional live `WS6` [`IdentityPruneCheckFn`], failing closed when absent)
+/// and `WS8b` K4 `stream-open` quiesce verification.
 pub async fn start_git_gate_webhook_server(
     config: GitGateRuntimeConfig,
     kube_prune_context: Option<(kube::Client, LifecycleConfig)>,
+    identity_checker: Option<IdentityPruneCheckFn>,
     quiesce_context: Option<QuiesceConfig>,
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<WebhookServer, PipelineError> {
@@ -2287,6 +2290,7 @@ pub async fn start_git_gate_webhook_server(
                 kernel_client,
                 config.validation_options,
                 kube_prune_context,
+                identity_checker,
                 effective_quiesce,
                 shutdown_rx,
             )
@@ -2302,6 +2306,7 @@ pub async fn start_git_gate_webhook_server(
                 kernel_client,
                 config.validation_options,
                 kube_prune_context,
+                identity_checker,
                 effective_quiesce,
                 shutdown_rx,
             )
@@ -2321,6 +2326,7 @@ async fn start_with_hook<G>(
     kernel_client: Option<MtlsHttpKernelGateClient>,
     validation_options: ValidationOptions,
     kube_prune_context: Option<(kube::Client, LifecycleConfig)>,
+    identity_checker: Option<IdentityPruneCheckFn>,
     quiesce_context: Option<QuiesceConfig>,
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<WebhookServer, PipelineError>
@@ -2329,7 +2335,10 @@ where
 {
     let prune_reporter = kube_prune_context.map(|(client, lifecycle_cfg)| {
         let discovery = KubeLifecycleStreamDiscovery::new(client.clone(), lifecycle_cfg.clone());
-        let inspector = KubeDetachedPruneInspector::new(client, lifecycle_cfg);
+        let mut inspector = KubeDetachedPruneInspector::new(client, lifecycle_cfg);
+        if let Some(checker) = identity_checker {
+            inspector = inspector.with_identity_checker(checker);
+        }
         DetachedPruneReporter::new(discovery, inspector)
     });
     let quiesce_verifier = match quiesce_context {

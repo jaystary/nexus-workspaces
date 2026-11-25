@@ -37,6 +37,22 @@ pub use prune_status::{
 
 /// Spawns the leader-scoped lifecycle pod-cleanup and detached prune-status reconciler loop.
 ///
+/// Leaves external identity-service detached-prune verification unwired (failing closed via
+/// [`UNVERIFIED_CHECK_IDENTITY_REGISTRATION`]); prefer
+/// [`spawn_kube_lifecycle_reconciler_with_identity_checker`] when `WS6` identity configuration is
+/// present.
+#[must_use]
+pub fn spawn_kube_lifecycle_reconciler(
+    client: kube::Client,
+    config: LifecycleConfig,
+    shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    spawn_kube_lifecycle_reconciler_with_identity_checker(client, config, None, shutdown_rx)
+}
+
+/// Spawns the leader-scoped lifecycle pod-cleanup and detached prune-status reconciler loop with an
+/// optional read-only `WS6` identity-service issuer registration checker (`SPEC.md` §§4.6, 5.7).
+///
 /// - Runs pod cleanup with bounded exponential backoff (`requeue_delay * 2^stall`, capped at
 ///   `resync_interval`) when waiting on active control-plane pods, terminating pods, or errors,
 ///   resetting to `requeue_delay` whenever pods are actually removed.
@@ -44,14 +60,19 @@ pub use prune_status::{
 ///   pod-cleanup requeue timer) and logs any top-level discovery failure.
 /// - Exits cleanly as soon as `shutdown_rx` signals `true` or closes.
 #[must_use]
-pub fn spawn_kube_lifecycle_reconciler(
+pub fn spawn_kube_lifecycle_reconciler_with_identity_checker(
     client: kube::Client,
     config: LifecycleConfig,
+    identity_checker: Option<IdentityPruneCheckFn>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     let discovery = KubeLifecycleStreamDiscovery::new(client.clone(), config.clone());
     let cleanup_store = KubeHostCleanupStore::new(client.clone());
-    let prune_inspector = KubeDetachedPruneInspector::new(client, config.clone());
+    let identity_prune_check_enabled = identity_checker.is_some();
+    let mut prune_inspector = KubeDetachedPruneInspector::new(client, config.clone());
+    if let Some(checker) = identity_checker {
+        prune_inspector = prune_inspector.with_identity_checker(checker);
+    }
 
     let resync_interval = config.resync_interval();
     let requeue_delay = config.requeue_delay();
@@ -64,6 +85,7 @@ pub fn spawn_kube_lifecycle_reconciler(
         grace_period_secs = config.pod_grace_period_secs(),
         resync_secs = resync_interval.as_secs(),
         requeue_secs = requeue_delay.as_secs(),
+        identity_prune_check_enabled = identity_prune_check_enabled,
     );
 
     let cleanup = PodCleanupReconciler::new(config, discovery.clone(), cleanup_store);
