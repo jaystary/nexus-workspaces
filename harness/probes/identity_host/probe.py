@@ -954,7 +954,7 @@ class Probe:
         outside = person(outsider)
         self.record(
             "a person outside the group gets 404 for the Stream's kubeconfig at the connect page and 403 at the Stream's API",
-            outside["connect"]["kubeconfig"] == 404 and not outside["token"]["groups"]
+            outside["connect"]["callback"] == 302 and outside["connect"]["page"] == 200 and outside["connect"]["kubeconfig"] == 404 and not outside["token"]["groups"]
             and f"stream-{a}" in audience(outside) and outside["namespaces"]["status"] == 403,
             result=outside,
         )
