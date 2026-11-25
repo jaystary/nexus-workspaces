@@ -358,6 +358,14 @@ fn valid_nordwerk_kernel_generated_yaml() -> &'static str {
             record: "rec-1"
             subject: "group:/nordwerk/versand/stewards"
             until: "2027-01-01"
+          - from: "2026-01-01"
+            record: "rec-1"
+            subject: "/nordwerk/versand/stewards"
+            until: "2027-01-01"
+          - from: "2026-01-01"
+            record: "rec-1"
+            subject: "bearbeitung:vertragsfrist"
+            until: "2027-01-01"
         person: "Alice Example"
       - forge: "bob-forge"
         id: "sub-bob-002"
@@ -365,6 +373,14 @@ fn valid_nordwerk_kernel_generated_yaml() -> &'static str {
           - from: "2026-01-01"
             record: "rec-2"
             subject: "group:/nordwerk/werkstatt/auditor"
+            until: "2027-01-01"
+          - from: "2026-01-01"
+            record: "rec-2"
+            subject: "/nordwerk/werkstatt/auditor"
+            until: "2027-01-01"
+          - from: "2026-01-01"
+            record: "rec-2"
+            subject: "beteiligte:vertragsverantwortung-lesen@fachbereich-betrieb"
             until: "2027-01-01"
     capabilities:
       - id: "vertragsfrist"
@@ -459,22 +475,54 @@ fn valid_nordwerk_kernel_generated_yaml() -> &'static str {
       capability: ""
       object_type: "nordwerk"
       subject: "group:/nordwerk/versand/stewards"
+    - call: "budgets"
+      capability: ""
+      object_type: "nordwerk"
+      subject: "group:/nordwerk/versand/stewards"
+      tasks:
+        - "c-vertragsfrist"
+    - call: "project"
+      capability: "vertragsfrist"
+      object_type: ""
+      subject: "bearbeitung:vertragsfrist"
+    - call: "records"
+      capability: "vertragsfrist"
+      object_type: ""
+      subject: "beteiligte:vertragsverantwortung-lesen@fachbereich-betrieb"
+    - call: "holds"
+      capability: ""
+      object_type: "nordwerk"
+      subject: "bearbeitung:vertragsfrist"
   capabilities:
     - name: "vertragsfrist"
       version: "7.0.0"
       attempts: 3
       carrier: "dispatch/1"
+      consent:
+        roles:
+          - "/nordwerk/versand/stewards"
+        window: 3600000
       declaration:
         states:
           review:
             enum:
               - null
               - "approved"
+          entscheidung:
+            kind: "ask"
+            roles:
+              - "/nordwerk/werkstatt/auditor"
       table:
         instruction: null
         runData: null
         next:
           - is: null
+        states:
+          entscheidung:
+            instruction:
+              kind: "ask"
+              roles:
+                - "/nordwerk/werkstatt/auditor"
   flow:
     chain: "einstufung/{factory}/{id}"
     classes:
@@ -484,10 +532,36 @@ fn valid_nordwerk_kernel_generated_yaml() -> &'static str {
       - "streng-vertraulich"
     model: "normal"
     types: {}
+  four_eyes:
+    - "vertragsfrist"
   rule_sets:
     - name: "vertragsfrist"
       version: "1.0.0"
       verlaengerungsdauer: null
+  tables:
+    "ex:Leistungsvereinbarung":
+      table: "bestand.leistungsvereinbarung"
+      columns:
+        einheit: "text"
+        fall: "text"
+      context:
+        lauf_einheit: "text"
+        lauf_fall: "text"
+        lauf_person: "text"
+        person: "text"
+  views:
+    - view: "runs"
+      over: "run"
+      fields:
+        - "chain"
+        - "capability"
+        - "version"
+        - "stream"
+        - "began"
+        - "end"
+      filters:
+        - "capability"
+        - "end"
 streams:
   reads:
     - "vertragsfrist"
@@ -536,6 +610,10 @@ fn valid_suedlicht_kernel_generated_yaml() -> &'static str {
             record: "r-sl-1"
             subject: "group:/org/suedlicht/ws/harbor-ops/role/operator"
             until: "2027-06-01"
+          - from: "2026-06-01"
+            record: "r-sl-1"
+            subject: "/org/suedlicht/ws/harbor-ops/role/operator"
+            until: "2027-06-01"
     capabilities:
       - id: "dispatch-check"
         run: "group:/org/suedlicht/ws/harbor-ops/role/operator"
@@ -573,10 +651,20 @@ fn valid_suedlicht_kernel_generated_yaml() -> &'static str {
       capability: ""
       object_type: "suedlicht"
       subject: "group:/org/suedlicht/ws/harbor-ops/role/operator"
+    - call: "budgets"
+      capability: ""
+      object_type: "suedlicht"
+      subject: "group:/org/suedlicht/ws/harbor-ops/role/operator"
+      tasks:
+        - "c-dispatch-check"
   capabilities:
     - name: "dispatch-check"
       version: "1.0.0"
       carrier: "dispatch/1"
+      consent:
+        roles:
+          - "/org/suedlicht/ws/harbor-ops/role/operator"
+        window: 3600000
       table:
         runData: null
   flow:
@@ -821,7 +909,9 @@ fn kernel_values_schema_driven_forbidden_keys_and_publish_ceiling_stay_in_lockst
     for extra in [
         "gate",
         "svid",
+        "views_key",
         "principles",
+        "duties",
         "keys",
         "publish",
         "chains",
@@ -839,9 +929,8 @@ fn kernel_values_schema_driven_forbidden_keys_and_publish_ceiling_stay_in_lockst
         "obligations",
         "heal",
         "speculate",
+        "inbound",
         "windows",
-        "four_eyes",
-        "tables",
         "questions",
         "installed",
         "new_runs",
@@ -1556,7 +1645,7 @@ fn capabilities_flow_calls_adapters_and_cross_file_stream_guards_fail_closed() {
         ("archive", "", ""),
         ("set-mode", "", "nordwerk"),
         ("budget", "", "nordwerk"),
-        ("budgets", "", "nordwerk"),
+        ("unknown-factory-call", "", "nordwerk"),
         ("link", "c1", ""),
         ("release-propose", "", "pointer"),
         ("lift", "c1", ""),
@@ -1588,7 +1677,15 @@ fn capabilities_flow_calls_adapters_and_cross_file_stream_guards_fail_closed() {
                 "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  calls:\n    - subject: \"group:/nordwerk/versand/stewards\"\n      call: \"{call}\"\n      capability: \"{cap}\"\n      object_type: \"{ot}\"\n"
             ),
         );
-        assert_has_code(&fx.run_with_webhook_parity(), "kernel-call-forbidden");
+        let rep = fx.run_with_webhook_parity();
+        assert_has_code(&rep, "kernel-call-forbidden");
+        assert!(
+            rep.findings
+                .iter()
+                .any(|f| f.code == "kernel-call-forbidden" && f.message.contains(call)),
+            "expected `kernel-call-forbidden` finding naming `{call}`, got {:?}",
+            rep.findings
+        );
     }
 
     // 4. Adapter SPIFFE path/ID & trust-domain checks.
@@ -1772,4 +1869,590 @@ fn authority_gate_request_omits_author_preserves_repo_casing_and_matches_kernel_
     });
     let expected = sha256_prefixed_hex(&canonical_json_bytes(&manual).unwrap());
     assert_eq!(key, expected);
+}
+
+// ---------------------------------------------------------------------------
+// Test 8: `#115` — Stage-1 `harbor` generated shape (`nexus-enterprise@601e3afb`),
+// `budgets` + capability `tasks`, and two-spelling role guards (`SPEC.md` §8.4)
+// ---------------------------------------------------------------------------
+
+fn build_harbor_stage1_fixture(with_adapter_slot: bool) -> W2Fixture {
+    let root = temp_dir("ws-ent-2-harbor-115");
+    let base = root.join("base");
+    let head = root.join("head");
+    fs::create_dir_all(&base).unwrap();
+    fs::create_dir_all(&head).unwrap();
+    let fx = W2Fixture { root, base, head };
+
+    let nordwerk_inst =
+        fs::read_to_string(fixtures_dir().join("nordwerk/installation.yaml")).unwrap();
+    let harbor_inst_base = nordwerk_inst
+        .replace("nordwerk", "harbor")
+        .replace("trust.harbor.example.org", "harbor.example")
+        .replace("stream: versand", "stream: unternehmen")
+        .replace(
+            "    - streng-vertraulich\n",
+            "    - streng-vertraulich\n    - besonders\n",
+        );
+    let adapter_block = "    adapters:\n      adapterChart: \"oci://registry.harbor.example.org/charts/adapter:0.1.0@sha256:1111111111111111111111111111111111111111111111111111111111111111\"\n      spiffeHelperImage: \"registry.harbor.example.org/mirror/spiffe/spiffe-helper:0.12.3@sha256:2222222222222222222222222222222222222222222222222222222222222222\"\n      podSecurityVersion: \"v1.36\"\n      nodeSelector:\n        nw.example.org/pool: core-adapters\n      declared:\n        - name: bestand-adapter\n          port: 8443\n";
+    let harbor_inst_head = if with_adapter_slot {
+        inject_core_adapters_block(&harbor_inst_base, adapter_block)
+    } else {
+        harbor_inst_base.clone()
+    };
+    let harbor_stream = fs::read_to_string(fixtures_dir().join("nordwerk/streams/versand.yaml"))
+        .unwrap()
+        .replace("name: versand", "name: unternehmen");
+    let harbor_tombstones = "schema: workspaces/v1\ntombstones:\n  - alt-lager\n";
+    let harbor_enterprise_base = r#"schema: enterprise/v1
+enterprise:
+  capabilities:
+    vertragsfrist: {stream: unternehmen}
+    leistungsanfrage: {stream: unternehmen}
+  roles:
+    leistungsmanagement: {stream: unternehmen}
+    vertragsverantwortung: {stream: unternehmen}
+    factory-lead: {stream: unternehmen}
+    lead: {stream: unternehmen}
+    mitglied: {stream: unternehmen}
+    prozessverantwortliche: {stream: unternehmen}
+  accounts:
+    - id: e4b7c1d2-5a3f-4c8e-9b6d-2f1a0c7e3b58
+      memberships:
+        - {role: leistungsmanagement, from: "2026-11-01", until: "2027-10-31", record: E-0}
+        - {role: mitglied, from: "2026-11-01", until: "2027-10-31", record: E-0}
+    - id: a9d3f6e0-1b2c-4d7a-8e5f-6c0b4a2d9e17
+      memberships:
+        - {role: vertragsverantwortung, from: "2026-11-01", until: "2027-10-31", record: E-0}
+        - {role: mitglied, from: "2026-11-01", until: "2027-10-31", record: E-0}
+    - id: c2e8a4b6-7d1f-4a3c-b9e0-5f6d2c8a1b43
+      memberships:
+        - {role: lead, from: "2026-11-01", until: "2027-10-31", record: E-0}
+  longestTerm: 365
+"#;
+
+    fx.write_base("installation.yaml", &harbor_inst_base);
+    fx.write_base("streams/unternehmen.yaml", &harbor_stream);
+    fx.write_base("tombstones.yaml", harbor_tombstones);
+
+    fx.write_head("installation.yaml", &harbor_inst_head);
+    fx.write_head("streams/unternehmen.yaml", &harbor_stream);
+    fx.write_head("tombstones.yaml", harbor_tombstones);
+
+    if with_adapter_slot {
+        let harbor_adapter = r#"schema: workspaces/v1
+adapter:
+  name: bestand-adapter
+  kind: reference-pg
+  lifecycle: active
+  image: "registry.harbor.example.org/mirror/nexus/reference-adapter:0.1.0@sha256:3333333333333333333333333333333333333333333333333333333333333333"
+  port: 8443
+  replicas: 1
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+      ephemeralStorage: 64Mi
+    limits:
+      cpu: 250m
+      memory: 256Mi
+      ephemeralStorage: 256Mi
+  schema: bestand
+  databaseImage: "registry.harbor.example.org/mirror/library/postgres:17.5-alpine@sha256:4444444444444444444444444444444444444444444444444444444444444444"
+  databaseTarget:
+    service: adapter-bestand-adapter/postgres
+    port: 5432
+  databaseSecret:
+    name: bestand-adapter-db
+    key: dsn
+    passwordKey: password
+  databaseTlsSecret:
+    name: bestand-adapter-db-tls
+  databaseCaConfigMap:
+    name: bestand-adapter-db-ca
+    key: ca.pem
+"#;
+        let harbor_binding_json = r#"{"name":"leistungsanfrage-bestand","system":"leistungsanfrage","level":0,"backends":[{"level":0,"adapter":"bestand-adapter"}],"types":[{"type":"ex:Leistungsvereinbarung","class":2,"read":true}],"failure":{"timeout":2000,"retry":{"max":1}},"contract":"sha256:0000000000000000000000000000000000000000000000000000000000000000"}"#;
+        let harbor_keys_json = r#"{"keys":[{"id":"node-1","scheme":"ed25519","public":"22d10810db610559ff9bb65c36c44244832d024d996ed2fc1a11e34a68618add","kinds":["gate","checkpoint","report"],"from":"1970-01-01T00:00:00Z"}]}"#;
+        fx.write_head("adapters/bestand-adapter/adapter.yaml", harbor_adapter);
+        fx.write_head("adapters/bestand-adapter/binding.json", harbor_binding_json);
+        fx.write_head("adapters/bestand-adapter/keys.json", harbor_keys_json);
+        fx.write_head(
+            "enterprise/nexus-enterprise.yaml",
+            &format!(
+                "{harbor_enterprise_base}  adapters:\n    bestand-adapter: {{at: \"adapter.adapter-bestand-adapter.svc:8443\", path: adapter/bestand-adapter}}\n"
+            ),
+        );
+    } else {
+        fx.write_head("enterprise/nexus-enterprise.yaml", harbor_enterprise_base);
+    }
+    fx
+}
+
+fn harbor_stage1_kernel_generated_yaml() -> &'static str {
+    r#"declarations:
+  adapters:
+    bestand-adapter:
+      at: "adapter.adapter-bestand-adapter.svc:8443"
+      id: "spiffe://harbor.example/adapter/bestand-adapter"
+  authority:
+    accounts:
+      - id: "e4b7c1d2-5a3f-4c8e-9b6d-2f1a0c7e3b58"
+        memberships:
+          - {from: "2026-11-01", record: "E-0", subject: "/harbor/unternehmen/leistungsmanagement", until: "2027-10-31"}
+          - {from: "2026-11-01", record: "E-0", subject: "/harbor/unternehmen/mitglied", until: "2027-10-31"}
+          - {from: "2026-11-01", record: "E-0", subject: "bearbeitung:leistungsanfrage", until: "2027-10-31"}
+          - {from: "2026-11-01", record: "E-0", subject: "bearbeitung:vertragsfrist", until: "2027-10-31"}
+          - {from: "2026-11-01", record: "E-0", subject: "group:/harbor/unternehmen/mitglied", until: "2027-10-31"}
+      - id: "a9d3f6e0-1b2c-4d7a-8e5f-6c0b4a2d9e17"
+        memberships:
+          - {from: "2026-11-01", record: "E-0", subject: "/harbor/unternehmen/mitglied", until: "2027-10-31"}
+          - {from: "2026-11-01", record: "E-0", subject: "/harbor/unternehmen/vertragsverantwortung", until: "2027-10-31"}
+          - {from: "2026-11-01", record: "E-0", subject: "beteiligte:vertragsverantwortung", until: "2027-10-31"}
+          - {from: "2026-11-01", record: "E-0", subject: "beteiligte:vertragsverantwortung-lesen@fachbereich-betrieb", until: "2027-10-31"}
+          - {from: "2026-11-01", record: "E-0", subject: "group:/harbor/unternehmen/mitglied", until: "2027-10-31"}
+      - id: "c2e8a4b6-7d1f-4a3c-b9e0-5f6d2c8a1b43"
+        memberships:
+          - {from: "2026-11-01", record: "E-0", subject: "/harbor/unternehmen/lead", until: "2027-10-31"}
+          - {from: "2026-11-01", record: "E-0", subject: "group:/harbor/unternehmen/lead", until: "2027-10-31"}
+    capabilities:
+      - id: "leistungsanfrage"
+        run: "capability:leistungsanfrage"
+        edges: []
+        accepts: [{from: "vertragsfrist", action: "read", object_type: "ex:Leistungsvereinbarung"}]
+        results: []
+        class: 0
+        class_bound: 2
+      - id: "vertragsfrist"
+        run: "capability:vertragsfrist"
+        edges: [{to: "leistungsanfrage", state: "eintragen"}]
+        accepts: []
+        results: []
+        class: 2
+        class_bound: 2
+    groups:
+      - {group: "group:/harbor/unternehmen/leistungsmanagement", subject: "bearbeitung:leistungsanfrage"}
+      - {group: "group:/harbor/unternehmen/leistungsmanagement", subject: "bearbeitung:vertragsfrist"}
+      - {group: "group:/harbor/unternehmen/vertragsverantwortung", subject: "beteiligte:vertragsverantwortung"}
+      - {group: "group:/harbor/unternehmen/vertragsverantwortung", subject: "beteiligte:vertragsverantwortung-lesen@fachbereich-betrieb"}
+    limits: []
+    longest_term: 365
+    rows:
+      - {action: "StartCapability", capability: "vertragsfrist", class: 0, kind: "start", object_type: "ex:Ausfuehrung", row_rule: "", state: "start", subject: "bearbeitung:vertragsfrist", way: "passage"}
+      - {action: "AnswerHold", capability: "vertragsfrist", class: 0, kind: "answer", object_type: "ex:Hold", row_rule: "", state: "entscheidung", subject: "beteiligte:vertragsverantwortung", way: "passage"}
+      - {action: "read", capability: "vertragsfrist", class: 2, object_type: "ex:Leistungsvereinbarung", row_rule: "row.einheit in [\"fachbereich-betrieb\"]", state: "", subject: "beteiligte:vertragsverantwortung-lesen@fachbereich-betrieb", way: "passage"}
+  bindings:
+    - name: "leistungsanfrage-bestand"
+      system: "leistungsanfrage"
+      level: 0
+      backends: [{level: 0, adapter: "bestand-adapter"}]
+      types: [{type: "ex:Leistungsvereinbarung", class: 2, read: true}]
+      failure: {timeout: 2000, retry: {max: 1}}
+      contract: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+  calls:
+    - {call: "project", capability: "vertragsfrist", object_type: "", subject: "bearbeitung:vertragsfrist"}
+    - {call: "records", capability: "vertragsfrist", object_type: "", subject: "bearbeitung:vertragsfrist"}
+    - {call: "holds", capability: "", object_type: "harbor", subject: "bearbeitung:vertragsfrist"}
+    - {call: "project", capability: "vertragsfrist", object_type: "", subject: "beteiligte:vertragsverantwortung"}
+    - {call: "records", capability: "vertragsfrist", object_type: "", subject: "beteiligte:vertragsverantwortung-lesen@fachbereich-betrieb"}
+    - {call: "holds", capability: "", object_type: "harbor", subject: "beteiligte:vertragsverantwortung"}
+    - {call: "budgets", capability: "", object_type: "harbor", subject: "group:/harbor/unternehmen/factory-lead", tasks: ["c-leistungsanfrage", "c-vertragsfrist"]}
+    - {call: "budgets", capability: "", object_type: "harbor", subject: "group:/harbor/unternehmen/lead", tasks: ["c-leistungsanfrage", "c-vertragsfrist"]}
+    - {call: "holds", capability: "", object_type: "harbor", subject: "group:/harbor/unternehmen/lead"}
+    - {call: "signals", capability: "", object_type: "harbor", subject: "group:/harbor/unternehmen/lead"}
+    - {call: "stream-open", capability: "", object_type: "harbor", subject: "group:/harbor/unternehmen/lead"}
+    - {call: "mode", capability: "", object_type: "harbor", subject: "group:/harbor/unternehmen/lead"}
+  capabilities:
+    - name: "leistungsanfrage"
+      version: "7.0.0"
+      attempts: 3
+      carrier: "dispatch/1"
+      consent: {roles: [], window: 3600000}
+      declaration: {states: {verlaengert: {kind: "end"}}}
+      table: {states: {verlaengert: {instruction: null}}}
+    - name: "vertragsfrist"
+      version: "7.0.0"
+      attempts: 3
+      carrier: "dispatch/1"
+      consent: {roles: ["/harbor/unternehmen/leistungsmanagement"], window: 3600000}
+      declaration:
+        states:
+          entscheidung: {kind: "ask", roles: ["/harbor/unternehmen/vertragsverantwortung"]}
+      table:
+        states:
+          entscheidung:
+            instruction: {kind: "ask", roles: ["/harbor/unternehmen/vertragsverantwortung"]}
+  flow:
+    bindings: {leistungsanfrage-bestand: "vertraulich"}
+    chain: "einstufung/{factory}/{id}"
+    classes: ["public", "normal", "vertraulich", "streng-vertraulich", "besonders"]
+    model: "normal"
+    types: {"ex:Leistungsvereinbarung": {class: "vertraulich", person: false}}
+  four_eyes: ["vertragsfrist"]
+  rule_sets:
+    - {name: "de/vertragsfrist/frist", version: "2.0.0", verlaengerungsdauer: null}
+  tables:
+    "ex:Leistungsvereinbarung":
+      table: "bestand.leistungsvereinbarung"
+      columns: {einheit: "text", fall: "text"}
+      context: {lauf_einheit: "text", lauf_fall: "text", lauf_person: "text", person: "text"}
+  views:
+    - view: "runs"
+      over: "run"
+      fields: ["chain", "capability", "version", "stream", "began", "end"]
+      filters: ["capability", "end"]
+streams:
+  reads: []
+"#
+}
+
+#[test]
+fn stage1_harbor_generated_shape_budgets_and_two_spelling_role_split_verified() {
+    // 1. Exact stage-1 `harbor` generated file from `nexus-enterprise@601e3afb` (minus chart-owned
+    //    `declarations.svid` removed in `nexus-enterprise#37`) passes offline + webhook lockstep.
+    let fx_ok = build_harbor_stage1_fixture(true);
+    fx_ok.write_head(
+        KERNEL_GENERATED_REPO_PATH,
+        harbor_stage1_kernel_generated_yaml(),
+    );
+    let rep_ok = fx_ok.run_with_webhook_parity();
+    assert!(
+        rep_ok.is_ok(),
+        "stage-1 harbor generated file must pass check: {:?}",
+        rep_ok.findings
+    );
+
+    // 2. `declarations.svid` MUST remain strictly refused (`kernel-generated-forbidden-key`).
+    let fx_svid = build_harbor_stage1_fixture(true);
+    fx_svid.write_head(
+        KERNEL_GENERATED_REPO_PATH,
+        &harbor_stage1_kernel_generated_yaml().replace(
+            "  four_eyes:",
+            "  svid: \"/var/run/nexus/svid\"\n  four_eyes:",
+        ),
+    );
+    assert_has_code(
+        &fx_svid.run_with_webhook_parity(),
+        "kernel-generated-forbidden-key",
+    );
+
+    // 3. `budgets` guards: missing `tasks`, empty `tasks`, non-capability `tasks` (`betrieb`,
+    //    `betrieb/{stream}`), capability-scoped `budgets`, and `bearbeitung:` subject on `budgets`
+    //    are ALL refused fail-closed; singular `budget` with `tasks` is refused naming `budget`.
+    for (call_yaml, expected_code, must_mention) in [
+        (
+            "    - {call: \"budgets\", capability: \"\", object_type: \"harbor\", subject: \"group:/harbor/unternehmen/lead\"}\n",
+            "schema-missing-field",
+            None,
+        ),
+        (
+            "    - {call: \"budgets\", capability: \"\", object_type: \"harbor\", subject: \"group:/harbor/unternehmen/lead\", tasks: []}\n",
+            "schema-empty-collection",
+            None,
+        ),
+        (
+            "    - {call: \"budgets\", capability: \"\", object_type: \"harbor\", subject: \"group:/harbor/unternehmen/lead\", tasks: [\"betrieb\"]}\n",
+            "kernel-call-invalid-task",
+            None,
+        ),
+        (
+            "    - {call: \"budgets\", capability: \"\", object_type: \"harbor\", subject: \"group:/harbor/unternehmen/lead\", tasks: [\"betrieb/{stream}\"]}\n",
+            "kernel-call-invalid-task",
+            None,
+        ),
+        (
+            "    - {call: \"budgets\", capability: \"vertragsfrist\", object_type: \"\", subject: \"group:/harbor/unternehmen/lead\", tasks: [\"c-vertragsfrist\"]}\n",
+            "kernel-call-forbidden",
+            Some("budgets"),
+        ),
+        (
+            "    - {call: \"budgets\", capability: \"\", object_type: \"harbor\", subject: \"bearbeitung:vertragsfrist\", tasks: [\"c-vertragsfrist\"]}\n",
+            "kernel-call-invalid-subject",
+            None,
+        ),
+        (
+            "    - {call: \"budget\", capability: \"\", object_type: \"harbor\", subject: \"group:/harbor/unternehmen/lead\", tasks: [\"c-vertragsfrist\"]}\n",
+            "kernel-call-forbidden",
+            Some("budget"),
+        ),
+        (
+            "    - {call: \"set-mode\", capability: \"\", object_type: \"harbor\", subject: \"group:/harbor/unternehmen/lead\"}\n",
+            "kernel-call-forbidden",
+            Some("set-mode"),
+        ),
+        (
+            "    - {call: \"unknown-factory-call\", capability: \"\", object_type: \"harbor\", subject: \"group:/harbor/unternehmen/lead\"}\n",
+            "kernel-call-forbidden",
+            Some("unknown-factory-call"),
+        ),
+        // Bare path subject and disallowed row-subject call in `declarations.calls`.
+        (
+            "    - {call: \"holds\", capability: \"\", object_type: \"harbor\", subject: \"/harbor/unternehmen/lead\"}\n",
+            "kernel-call-invalid-subject",
+            None,
+        ),
+        (
+            "    - {call: \"fold\", capability: \"vertragsfrist\", object_type: \"\", subject: \"bearbeitung:vertragsfrist\"}\n",
+            "kernel-call-invalid-subject",
+            None,
+        ),
+        (
+            "    - {call: \"signals\", capability: \"\", object_type: \"harbor\", subject: \"beteiligte:vertragsverantwortung\"}\n",
+            "kernel-call-invalid-subject",
+            None,
+        ),
+        (
+            "    - {call: \"holds\", capability: \"\", object_type: \"other\", subject: \"bearbeitung:vertragsfrist\"}\n",
+            "kernel-call-foreign-factory",
+            None,
+        ),
+        (
+            "    - {call: \"budgets\", capability: \"vertragsfrist\", object_type: \"harbor\", subject: \"group:/harbor/unternehmen/lead\", tasks: [\"c-vertragsfrist\"]}\n",
+            "kernel-call-forbidden",
+            Some("budgets"),
+        ),
+        (
+            "    - {call: \"budgets\", capability: \"\", object_type: \"harbor\", subject: \"group:/harbor/unternehmen/lead\", tasks: [\"c-{stream}\"]}\n",
+            "kernel-call-invalid-task",
+            None,
+        ),
+        (
+            "    - {call: \"budgets\", capability: \"\", object_type: \"harbor\", subject: \"group:/harbor/unternehmen/lead\", tasks: [\"c-vertragsfrist\", \"c-vertragsfrist\"]}\n",
+            "schema-invalid-format",
+            None,
+        ),
+        (
+            "    - {capability: \"\", object_type: \"harbor\", subject: \"group:/harbor/unternehmen/lead\", tasks: [\"c-vertragsfrist\"]}\n",
+            "kernel-call-forbidden-field",
+            None,
+        ),
+    ] {
+        let fx = build_harbor_stage1_fixture(false);
+        fx.write_head(
+            KERNEL_GENERATED_REPO_PATH,
+            &format!(
+                "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  calls:\n{call_yaml}"
+            ),
+        );
+        let rep = fx.run_with_webhook_parity();
+        assert_has_code(&rep, expected_code);
+        if let Some(needle) = must_mention {
+            assert!(
+                rep.findings
+                    .iter()
+                    .any(|f| f.code == expected_code && f.message.contains(needle)),
+                "expected `{expected_code}` finding mentioning `{needle}`, got {:?}",
+                rep.findings
+            );
+        }
+    }
+
+    // 4. Invalid subjects in `authority.accounts[].memberships[]` (foreign factory, unknown /
+    //    tombstoned stream, malformed path, bare role, `spiffe://`) are refused fail-closed.
+    for (bad_subj, expected_code) in [
+        (
+            "/other/unternehmen/lead",
+            "authority-membership-foreign-factory",
+        ),
+        (
+            "group:/other/unternehmen/lead",
+            "authority-membership-foreign-factory",
+        ),
+        ("/harbor/ghost/lead", "authority-membership-unknown-stream"),
+        (
+            "/harbor/alt-lager/lead",
+            "authority-membership-unknown-stream",
+        ),
+        ("/only/two", "authority-membership-invalid-subject"),
+        (
+            "vertragsverantwortung",
+            "authority-membership-invalid-subject",
+        ),
+        (
+            "spiffe://harbor.example/stream/unternehmen",
+            "authority-spiffe-subject-forbidden",
+        ),
+    ] {
+        let fx = build_harbor_stage1_fixture(false);
+        fx.write_head(
+            KERNEL_GENERATED_REPO_PATH,
+            &format!(
+                "declarations:\n  authority:\n    capabilities: []\n    rows: []\n    accounts:\n      - id: \"sub-1\"\n        memberships:\n          - {{from: \"2026-11-01\", until: \"2027-10-31\", record: \"E-0\", subject: \"{bad_subj}\"}}\n"
+            ),
+        );
+        assert_has_code(&fx.run_with_webhook_parity(), expected_code);
+    }
+
+    // 5. Invalid roles in `capabilities[].consent.roles[]` and `ask` `roles[]` (both `declaration`
+    //    and `table` instruction): `group:` prefix, foreign factory, unknown/tombstoned stream,
+    //    bare role, and `spiffe://` are ALL refused fail-closed.
+    for (cap_yaml, expected_code) in [
+        (
+            "    - name: vertragsfrist\n      carrier: \"dispatch/1\"\n      consent: {roles: [\"group:/harbor/unternehmen/leistungsmanagement\"], window: 3600000}\n",
+            "kernel-capability-invalid-role",
+        ),
+        (
+            "    - name: vertragsfrist\n      carrier: \"dispatch/1\"\n      consent: {roles: [\"/other/unternehmen/leistungsmanagement\"], window: 3600000}\n",
+            "kernel-capability-foreign-factory",
+        ),
+        (
+            "    - name: vertragsfrist\n      carrier: \"dispatch/1\"\n      consent: {roles: [\"/harbor/alt-lager/leistungsmanagement\"], window: 3600000}\n",
+            "kernel-capability-unknown-stream",
+        ),
+        (
+            "    - name: vertragsfrist\n      carrier: \"dispatch/1\"\n      consent: {roles: [\"spiffe://harbor.example/stream/unternehmen\"], window: 3600000}\n",
+            "kernel-capability-spiffe-role-forbidden",
+        ),
+        (
+            "    - name: vertragsfrist\n      carrier: \"dispatch/1\"\n      declaration: {states: {entscheidung: {kind: \"ask\", roles: [\"vertragsverantwortung\"]}}}\n",
+            "kernel-capability-invalid-role",
+        ),
+        (
+            "    - name: vertragsfrist\n      carrier: \"dispatch/1\"\n      table: {states: {entscheidung: {instruction: {kind: \"ask\", roles: [\"group:/harbor/unternehmen/vertragsverantwortung\"]}}}}\n",
+            "kernel-capability-invalid-role",
+        ),
+        (
+            "    - name: vertragsfrist\n      carrier: \"dispatch/1\"\n      table: {states: {entscheidung: {instruction: {kind: \"ask\", roles: [\"/harbor/ghost/vertragsverantwortung\"]}}}}\n",
+            "kernel-capability-unknown-stream",
+        ),
+    ] {
+        let fx = build_harbor_stage1_fixture(false);
+        fx.write_head(
+            KERNEL_GENERATED_REPO_PATH,
+            &format!(
+                "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  capabilities:\n{cap_yaml}"
+            ),
+        );
+        assert_has_code(&fx.run_with_webhook_parity(), expected_code);
+    }
+
+    // 6. Deep YAML `null`s and kernel-contract shape violations in `views`, `four_eyes`, `tables`,
+    //    `capabilities[]` `ask`/`consent`, and leading-slashless `groupScheme` are refused.
+    for (doc, expected_code) in [
+        (
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  views:\n    - {view: \"runs\", over: \"run\", fields: [\"chain\"], filters: null}\n",
+            "kernel-generated-null-forbidden",
+        ),
+        (
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  four_eyes:\n    - null\n",
+            "kernel-generated-null-forbidden",
+        ),
+        (
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  tables:\n    \"ex:Leistungsvereinbarung\":\n      table: \"bestand.leistungsvereinbarung\"\n      columns: {fall: null}\n      context: {person: \"text\"}\n",
+            "kernel-generated-null-forbidden",
+        ),
+        (
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  views:\n    - {view: \"runs\", over: \"accounts\", fields: [\"chain\"]}\n",
+            "schema-invalid-const",
+        ),
+        (
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  views:\n    - {view: \"runs\", over: \"run\", fields: [\"chain\", \"chain\"]}\n",
+            "schema-invalid-format",
+        ),
+        (
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  views:\n    - {view: \"runs\", over: \"run\", fields: [\"unknown\"]}\n",
+            "schema-invalid-format",
+        ),
+        (
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  views:\n    - {view: \"runs\", over: \"run\", fields: [\"chain\"], filters: [\"end\", \"end\"]}\n",
+            "schema-invalid-format",
+        ),
+        (
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  views:\n    - {view: \"runs\", over: \"run\", fields: [\"chain\"]}\n    - {view: \"runs\", over: \"run\", fields: [\"began\"]}\n",
+            "schema-invalid-format",
+        ),
+        (
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  views:\n    - {view: \"runs\", over: \"run\", fields: [\"chain\"], extra: \"x\"}\n",
+            "schema-unknown-field",
+        ),
+        (
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  tables:\n    \"ex:Leistungsvereinbarung\":\n      table: \"bestand.leistungsvereinbarung\"\n      columns: {fall: \"text\"}\n",
+            "schema-missing-field",
+        ),
+        (
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  tables:\n    \"ex:Leistungsvereinbarung\":\n      table: \"bestand.leistungsvereinbarung\"\n      columns: {}\n      context: {person: \"text\"}\n",
+            "schema-empty-collection",
+        ),
+        (
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  tables:\n    \"ex:Leistungsvereinbarung\":\n      table: \"bestand.leistungsvereinbarung\"\n      columns: {fall: \"text\"}\n      context: {}\n",
+            "schema-empty-collection",
+        ),
+        (
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  tables:\n    \"ex:Leistungsvereinbarung\":\n      table: \"unqualified\"\n      columns: {fall: \"text\"}\n      context: {person: \"text\"}\n",
+            "schema-invalid-format",
+        ),
+        (
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  tables:\n    \"ex:Leistungsvereinbarung\":\n      table: \"bestand.leistungsvereinbarung\"\n      columns: {fall: \"int\"}\n      context: {person: \"text\"}\n",
+            "schema-invalid-format",
+        ),
+        (
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  tables:\n    \"ex:Leistungsvereinbarung\":\n      table: \"bestand.leistungsvereinbarung\"\n      columns: {fall: \"text\"}\n      context: {person: \"bigint\"}\n",
+            "schema-invalid-const",
+        ),
+        (
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  capabilities:\n    - name: vertragsfrist\n      carrier: \"dispatch/1\"\n      consent: null\n",
+            "schema-invalid-type",
+        ),
+        (
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  capabilities:\n    - name: vertragsfrist\n      carrier: \"dispatch/1\"\n      declaration: {states: {entscheidung: {kind: \"ask\"}}}\n",
+            "schema-missing-field",
+        ),
+        (
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  capabilities:\n    - name: vertragsfrist\n      carrier: \"dispatch/1\"\n      declaration: {states: {entscheidung: {kind: \"ask\", roles: []}}}\n",
+            "schema-empty-collection",
+        ),
+        (
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  capabilities:\n    - name: vertragsfrist\n      carrier: \"dispatch/1\"\n      declaration: {states: {entscheidung: {kind: \"ask\", roles: [\"/harbor/unternehmen/lead\", \"/harbor/unternehmen/lead\"]}}}\n",
+            "schema-invalid-format",
+        ),
+        (
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  capabilities:\n    - name: vertragsfrist\n      carrier: \"dispatch/1\"\n      consent: {roles: [null], window: 3600000}\n",
+            "schema-invalid-type",
+        ),
+        (
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n    accounts:\n      - id: \"sub-1\"\n        memberships:\n          - {from: \"2026-11-01\", until: \"2027-10-31\", record: \"E-0\", subject: \"group:group:/harbor/unternehmen/lead\"}\n",
+            "authority-membership-invalid-subject",
+        ),
+    ] {
+        let fx = build_harbor_stage1_fixture(false);
+        fx.write_head(KERNEL_GENERATED_REPO_PATH, doc);
+        assert_has_code(&fx.run_with_webhook_parity(), expected_code);
+    }
+
+    // 7. Leading-slashless `groupScheme` (`{factory}/{stream}/{role}`): valid path and `group:`
+    //    memberships pass, while `GROUP:...` in consent/memberships is refused directly.
+    let fx_slashless = build_harbor_stage1_fixture(false);
+    for side_file in [
+        fx_slashless.base.join("installation.yaml"),
+        fx_slashless.head.join("installation.yaml"),
+    ] {
+        let text = fs::read_to_string(&side_file).unwrap();
+        fs::write(
+            &side_file,
+            text.replace(
+                "groupScheme: /{factory}/{stream}/{role}",
+                "groupScheme: \"{factory}/{stream}/{role}\"",
+            ),
+        )
+        .unwrap();
+    }
+    fx_slashless.write_head(
+        KERNEL_GENERATED_REPO_PATH,
+        "declarations:\n  authority:\n    capabilities: []\n    rows: []\n    accounts:\n      - id: \"sub-1\"\n        memberships:\n          - {from: \"2026-11-01\", until: \"2027-10-31\", record: \"E-0\", subject: \"harbor/unternehmen/lead\"}\n          - {from: \"2026-11-01\", until: \"2027-10-31\", record: \"E-0\", subject: \"group:harbor/unternehmen/lead\"}\n  capabilities:\n    - name: vertragsfrist\n      carrier: \"dispatch/1\"\n      consent: {roles: [\"harbor/unternehmen/lead\"], window: 3600000}\n",
+    );
+    let rep_slashless = fx_slashless.run_with_webhook_parity();
+    assert!(
+        rep_slashless.is_ok(),
+        "leading-slashless groupScheme must pass valid two-spelling roles: {:?}",
+        rep_slashless.findings
+    );
+
+    fx_slashless.write_head(
+        KERNEL_GENERATED_REPO_PATH,
+        "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  capabilities:\n    - name: vertragsfrist\n      carrier: \"dispatch/1\"\n      consent: {roles: [\"GROUP:harbor/unternehmen/lead\"], window: 3600000}\n",
+    );
+    assert_has_code(
+        &fx_slashless.run_with_webhook_parity(),
+        "kernel-capability-invalid-role",
+    );
 }

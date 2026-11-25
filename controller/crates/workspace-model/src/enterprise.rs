@@ -56,6 +56,9 @@ pub const ALLOWED_KERNEL_GENERATED_DECLARATION_KEYS: &[&str] = &[
     "calls",
     "bindings",
     "adapters",
+    "views",
+    "four_eyes",
+    "tables",
 ];
 
 /// Allowed top-level keys inside `declarations.authority` (`nexus_v2` `kernel-load/src/authority.rs`).
@@ -83,7 +86,17 @@ pub const ALLOWED_CAPABILITY_CALLS: &[&str] = &[
 
 /// Allowed Factory-scoped enterprise calls in `declarations.calls` (`capability == ""`,
 /// `object_type == installation.factory`, `SPEC.md` §8.4).
-pub const ALLOWED_FACTORY_CALLS: &[&str] = &["holds", "signals", "stream-open", "mode"];
+pub const ALLOWED_FACTORY_CALLS: &[&str] = &["holds", "signals", "stream-open", "mode", "budgets"];
+
+/// Capability-scoped calls admitted for lowered authority row-read subjects
+/// (`bearbeitung:<capability>`, `beteiligte:<name>[@<unit>]`) in `declarations.calls`
+/// (`SPEC.md` §8.4).
+pub const ALLOWED_ROW_CAPABILITY_CALLS: &[&str] = &["project", "records"];
+
+/// Factory-scoped calls admitted for lowered authority row-read subjects
+/// (`bearbeitung:<capability>`, `beteiligte:<name>[@<unit>]`) in `declarations.calls`
+/// (`SPEC.md` §8.4).
+pub const ALLOWED_ROW_FACTORY_CALLS: &[&str] = &["holds"];
 
 /// Validated `enterprise/<enterprise>.yaml` installation binding (`SPEC.md` §8.4).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,6 +148,22 @@ pub struct KernelBindingEntry {
     pub canonical_bytes: Option<Vec<u8>>,
 }
 
+/// One `declarations.authority.accounts[].memberships[].subject` entry extracted for cross-file
+/// two-spelling role validation (`SPEC.md` §8.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KernelAuthorityMembershipSubject {
+    pub pointer: String,
+    pub subject: String,
+}
+
+/// One path-spelled token role inside `declarations.capabilities[]` (`consent.roles[]` or `ask`
+/// `roles[]` in `declaration.states.*` / `table.states.*.instruction`) (`SPEC.md` §8.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KernelCapabilityTokenRole {
+    pub pointer: String,
+    pub role: String,
+}
+
 /// Validated `kernel/enterprise.generated.yaml` Helm values overlay (`SPEC.md` §8.4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KernelGeneratedFile {
@@ -142,6 +171,8 @@ pub struct KernelGeneratedFile {
     pub authority_value: Value,
     /// Exact RFC 8785 canonical JSON bytes of `declarations.authority`.
     pub authority_canonical_bytes: Vec<u8>,
+    pub authority_membership_subjects: Vec<KernelAuthorityMembershipSubject>,
+    pub capability_token_roles: Vec<KernelCapabilityTokenRole>,
     pub flow: Option<KernelFlowSpec>,
     pub calls: Vec<KernelCallSpec>,
     pub adapters: BTreeMap<String, KernelAdapterSpec>,
@@ -304,19 +335,55 @@ pub fn is_valid_calendar_date(raw: &str) -> bool {
     (1..=max_day).contains(&day)
 }
 
-/// Parses a `group:<path>` role subject against `installation.identity.groupScheme` and extracts
-/// `(factory, stream, role)` (`SPEC.md` §8.4, `nexus_v2#206`, `W7`).
-///
-/// Supports any schema-valid `installation.identity.groupScheme` containing `{factory}`,
-/// `{stream}`, and `{role}` exactly once (with or without a leading `/`, and with arbitrary
-/// literal path segments or separators).
+/// Returns `true` if `value` begins with the `group:` role prefix (case-insensitive).
 #[must_use]
-pub fn match_group_subject_against_scheme<'a>(
-    subject: &'a str,
+pub fn has_group_prefix_ci(value: &str) -> bool {
+    value.len() >= 6 && value.as_bytes()[..6].eq_ignore_ascii_case(b"group:")
+}
+
+/// Validates a lowered authority processing or participant subject (`bearbeitung:<capability>` or
+/// `beteiligte:<name>[@<unit>]`) emitted by `bind` in `declarations.authority` and
+/// `declarations.calls` (`row_calls`, `SPEC.md` §8.4).
+#[must_use]
+pub fn is_valid_authority_row_subject(raw: &str) -> bool {
+    if let Some(cap) = raw.strip_prefix("bearbeitung:") {
+        return validate_rfc1035_label(cap, MAX_DNS_LABEL_LEN).is_ok();
+    }
+    if let Some(rest) = raw.strip_prefix("beteiligte:") {
+        return match rest.split_once('@') {
+            Some((name, unit)) => {
+                validate_rfc1035_label(name, MAX_DNS_LABEL_LEN).is_ok()
+                    && validate_rfc1035_label(unit, MAX_DNS_LABEL_LEN).is_ok()
+            }
+            None => validate_rfc1035_label(rest, MAX_DNS_LABEL_LEN).is_ok(),
+        };
+    }
+    false
+}
+
+/// Validates a capability budget Task name (`c-<capability>`) admitted on `budgets` in
+/// `declarations.calls[]` (`SPEC.md` §8.4). Refuses standing installation/Stream Tasks (`betrieb`,
+/// `betrieb/{stream}`) and template placeholders.
+#[must_use]
+pub fn is_valid_capability_budget_task(raw: &str) -> bool {
+    let Some(cap) = raw.strip_prefix("c-") else {
+        return false;
+    };
+    validate_rfc1035_label(cap, MAX_DNS_LABEL_LEN).is_ok()
+}
+
+/// Parses a bare role path (`<groupScheme>`, e.g. `/<factory>/<stream>/<role>`, matching what W5
+/// token exchange emits in JWT `roles`) against `installation.identity.groupScheme` and extracts
+/// `(factory, stream, role)` (`SPEC.md` §8.4, `W7`).
+///
+/// Refuses the `group:` prefix and supports any schema-valid `installation.identity.groupScheme`
+/// containing `{factory}`, `{stream}`, and `{role}` exactly once.
+#[must_use]
+pub fn match_role_path_against_scheme<'a>(
+    role_path: &'a str,
     group_scheme: &str,
 ) -> Option<(&'a str, &'a str, &'a str)> {
-    let group_path = subject.strip_prefix("group:")?;
-    if group_path.is_empty() {
+    if role_path.is_empty() || has_group_prefix_ci(role_path) {
         return None;
     }
 
@@ -343,7 +410,7 @@ pub fn match_group_subject_against_scheme<'a>(
         return None;
     }
 
-    let after0 = group_path.strip_prefix(lit0)?;
+    let after0 = role_path.strip_prefix(lit0)?;
     let inner = after0.strip_suffix(lit3)?;
     let (v0, rest) = inner.split_once(lit1)?;
     let (v1, v2) = rest.split_once(lit2)?;
@@ -360,6 +427,21 @@ pub fn match_group_subject_against_scheme<'a>(
     out[k1] = v1;
     out[k2] = v2;
     Some((out[0], out[1], out[2]))
+}
+
+/// Parses a `group:<path>` role subject against `installation.identity.groupScheme` and extracts
+/// `(factory, stream, role)` (`SPEC.md` §8.4, `nexus_v2#206`, `W7`).
+///
+/// Supports any schema-valid `installation.identity.groupScheme` containing `{factory}`,
+/// `{stream}`, and `{role}` exactly once (with or without a leading `/`, and with arbitrary
+/// literal path segments or separators).
+#[must_use]
+pub fn match_group_subject_against_scheme<'a>(
+    subject: &'a str,
+    group_scheme: &str,
+) -> Option<(&'a str, &'a str, &'a str)> {
+    let group_path = subject.strip_prefix("group:")?;
+    match_role_path_against_scheme(group_path, group_scheme)
 }
 
 struct EnterpriseValidatorCtx<'a> {
@@ -1062,21 +1144,31 @@ fn validate_enterprise_stream_map(
 ///
 /// Enforces:
 /// - Strict top-level (`declarations`, optional `streams.reads`) and `declarations` allow-lists
-///   refusing all chart/infrastructure/installation keys (`input`, `installationCalls`,
-///   `declarations.gate`, `declarations.svid`, `declarations.principles`, `declarations.keys`,
-///   `declarations.publish`, etc.).
+///   (`authority`, `capabilities`, `rule_sets`, `flow`, `calls`, `bindings`, `adapters`, `views`,
+///   `four_eyes`, `tables`), refusing all chart/infrastructure/installation and unemitted keys
+///   (`input`, `installationCalls`, `declarations.gate`, `declarations.svid`,
+///   `declarations.views_key`, `declarations.principles`, `declarations.duties`,
+///   `declarations.keys`, `declarations.publish`, etc.).
 /// - Exact YAML `null` rule (`SPEC.md` §8.4): deeply forbidden in `declarations.authority`,
-///   `declarations.flow`, `declarations.adapters`, `declarations.calls`, `streams`, on all
-///   top-level and direct child keys, and as bare `null` list elements; admitted strictly inside
-///   carried list-element payloads of `declarations.rule_sets[]`, `declarations.capabilities[]`,
-///   and `declarations.bindings[]`.
+///   `declarations.flow`, `declarations.adapters`, `declarations.calls`, `declarations.views`,
+///   `declarations.four_eyes`, `declarations.tables`, `streams`, on all top-level and direct
+///   child keys, and as bare `null` list elements; admitted strictly inside carried list-element
+///   payloads of `declarations.rule_sets[]`, `declarations.capabilities[]`, and
+///   `declarations.bindings[]`.
 /// - `declarations.authority` explicit `capabilities` and `rows` arrays, case-insensitive
 ///   `spiffe://` exclusion across all subject fields, unique non-empty optional `accounts[].forge`,
+///   extracted `accounts[].memberships[].subject` entries for cross-file two-spelling validation,
 ///   exact RFC 8785 canonical JSON serializability, and `<= 786,423` bytes cap on `head`.
-/// - `declarations.capabilities[]`: `carrier == "dispatch/1"` and no `module` key.
-/// - `declarations.calls[]`: exact 4-field shape (`subject`, `call`, `capability`, `object_type`,
-///   zero `tasks`), `group:` subject (zero `spiffe://`), strict enterprise call allow-list.
+/// - `declarations.capabilities[]`: `carrier == "dispatch/1"`, no `module` key, and path-spelled
+///   `<groupScheme>` roles on `consent.roles[]` and `ask` `roles[]` (refusing `group:` and
+///   `spiffe://`).
+/// - `declarations.calls[]`: exact 4-field shape (`subject`, `call`, `capability`, `object_type`)
+///   — plus required non-empty capability `tasks: ["c-<capability>", ...]` strictly on `budgets` —
+///   `group:<groupScheme>` role subjects (or `bearbeitung:`/`beteiligte:` strictly for `project`,
+///   `records`, `holds`), zero `spiffe://` or bare paths, and strict enterprise call allow-list.
 /// - `declarations.adapters.*`: `at` (`host:port`) and `id` (`spiffe://...` outside `stream/`).
+/// - `declarations.views[]`, `declarations.four_eyes[]`, `declarations.tables`: strict kernel-load
+///   shape parity (`nexus_v2` `view.rs`, `row.rs`, `config.rs`).
 #[must_use]
 pub fn validate_kernel_generated_value(
     value: &Value,
@@ -1176,14 +1268,22 @@ pub fn validate_kernel_generated_value(
 
     // 1. Required `declarations.authority`.
     let mut parsed_authority: Option<(Value, Vec<u8>)> = None;
+    let mut authority_membership_subjects = Vec::new();
     if let Some(auth_val) = ctx.require_field(decl_obj, "/declarations", "authority")
         && !auth_val.is_null()
     {
-        parsed_authority = validate_authority_section(&mut ctx, auth_val, side);
+        parsed_authority = validate_authority_section(
+            &mut ctx,
+            auth_val,
+            side,
+            &mut authority_membership_subjects,
+        );
     }
 
     // 2. Optional `declarations.capabilities[]`: non-null objects, `carrier == "dispatch/1"`,
-    //    NO `module` key; carried JSON `null`s inside element payloads are preserved verbatim.
+    //    NO `module` key; carried JSON `null`s inside element payloads are preserved verbatim;
+    //    `consent.roles[]` and `ask` `roles[]` use the path spelling (`<groupScheme>`).
+    let mut capability_token_roles = Vec::new();
     if let Some(caps_val) = decl_obj.get("capabilities")
         && !caps_val.is_null()
     {
@@ -1224,6 +1324,12 @@ pub fn validate_kernel_generated_value(
                             "`declarations.capabilities[].carrier` must equal `dispatch/1` (`SPEC.md` §8.4)",
                         ),
                     }
+                    collect_capability_token_roles(
+                        &mut ctx,
+                        cap_obj,
+                        &ip,
+                        &mut capability_token_roles,
+                    );
                 }
             }
             None => ctx.err_val(
@@ -1350,8 +1456,10 @@ pub fn validate_kernel_generated_value(
     }
 
     // 5. Optional `declarations.calls[]`: deeply zero `null`s, exact 4-field shape (`subject`,
-    //    `call`, `capability`, `object_type`, zero `tasks`), `group:` subject only (zero
-    //    `spiffe://`), strict enterprise call allow-list.
+    //    `call`, `capability`, `object_type`) — plus required non-empty capability `tasks`
+    //    strictly for `budgets` — `group:` subjects (or `bearbeitung:`/`beteiligte:` row-read
+    //    subjects strictly for `project`/`records`/`holds`), zero `spiffe://`, strict enterprise
+    //    call allow-list.
     let mut calls = Vec::new();
     if let Some(calls_val) = decl_obj.get("calls")
         && !calls_val.is_null()
@@ -1365,10 +1473,16 @@ pub fn validate_kernel_generated_value(
                     let Some(c_obj) = ctx.require_object(item, &ip) else {
                         continue;
                     };
+                    let is_budgets = c_obj.get("call").and_then(Value::as_str) == Some("budgets");
+                    let allowed_call_fields: &[&str] = if is_budgets {
+                        &["subject", "call", "capability", "object_type", "tasks"]
+                    } else {
+                        &["subject", "call", "capability", "object_type"]
+                    };
                     ctx.check_closed_keys(
                         c_obj,
                         &ip,
-                        &["subject", "call", "capability", "object_type"],
+                        allowed_call_fields,
                         "kernel-call-forbidden-field",
                         "W6",
                     );
@@ -1379,24 +1493,12 @@ pub fn validate_kernel_generated_value(
                     let object_type =
                         require_string_allow_empty(&mut ctx, c_obj, &ip, "object_type");
 
-                    if let Some(ref subj) = subject {
-                        if contains_spiffe_scheme_ci(subj) {
-                            ctx.err_val(
-                                &join_pointer(&ip, "subject"),
-                                "kernel-call-spiffe-subject-forbidden",
-                                "W6",
-                                "`declarations.calls[].subject` must not be a `spiffe://` subject; only `group:` role subjects are admitted (`SPEC.md` §8.4)",
-                            );
-                        } else if !subj.starts_with("group:") || subj.len() <= "group:".len() {
-                            ctx.err_val(
-                                &join_pointer(&ip, "subject"),
-                                "kernel-call-invalid-subject",
-                                "W6",
-                                "`declarations.calls[].subject` must use the canonical `group:<groupScheme>` role spelling (`SPEC.md` §8.4, `nexus_v2#206`)",
-                            );
-                        }
+                    if is_budgets {
+                        validate_budgets_call_tasks(&mut ctx, c_obj, &ip);
                     }
 
+                    let mut call_allowed = false;
+                    let mut row_call_allowed = false;
                     if let (Some(call_str), Some(cap_str), Some(ot_str)) = (
                         call.as_deref(),
                         capability.as_deref(),
@@ -1404,9 +1506,12 @@ pub fn validate_kernel_generated_value(
                     ) {
                         let cap_scoped = !cap_str.is_empty() && ot_str.is_empty();
                         let factory_scoped = cap_str.is_empty() && !ot_str.is_empty();
-                        let allowed = (cap_scoped && ALLOWED_CAPABILITY_CALLS.contains(&call_str))
+                        call_allowed = (cap_scoped && ALLOWED_CAPABILITY_CALLS.contains(&call_str))
                             || (factory_scoped && ALLOWED_FACTORY_CALLS.contains(&call_str));
-                        if !allowed {
+                        row_call_allowed = (cap_scoped
+                            && ALLOWED_ROW_CAPABILITY_CALLS.contains(&call_str))
+                            || (factory_scoped && ALLOWED_ROW_FACTORY_CALLS.contains(&call_str));
+                        if !call_allowed {
                             ctx.err_val(
                                 &join_pointer(&ip, "call"),
                                 "kernel-call-forbidden",
@@ -1414,6 +1519,35 @@ pub fn validate_kernel_generated_value(
                                 format!(
                                     "call `{call_str}` (capability=`{cap_str}`, object_type=`{ot_str}`) is forbidden in `declarations.calls` (`SPEC.md` §8.4)"
                                 ),
+                            );
+                        }
+                    }
+
+                    if let Some(ref subj) = subject {
+                        if contains_spiffe_scheme_ci(subj) {
+                            ctx.err_val(
+                                &join_pointer(&ip, "subject"),
+                                "kernel-call-spiffe-subject-forbidden",
+                                "W6",
+                                "`declarations.calls[].subject` must not be a `spiffe://` subject; only `group:` role subjects (or `bearbeitung:`/`beteiligte:` row-read subjects for `project`/`records`/`holds`) are admitted (`SPEC.md` §8.4)",
+                            );
+                        } else if subj.starts_with("group:") && subj.len() > "group:".len() {
+                            // Cross-file `validate.rs` checks exact `group:<groupScheme>`, factory, Stream, and role.
+                        } else if is_valid_authority_row_subject(subj) {
+                            if call_allowed && !row_call_allowed {
+                                ctx.err_val(
+                                    &join_pointer(&ip, "subject"),
+                                    "kernel-call-invalid-subject",
+                                    "W6",
+                                    "`bearbeitung:` and `beteiligte:` subjects in `declarations.calls` are admitted only for `project`, `records`, and `holds` (`SPEC.md` §8.4)",
+                                );
+                            }
+                        } else {
+                            ctx.err_val(
+                                &join_pointer(&ip, "subject"),
+                                "kernel-call-invalid-subject",
+                                "W6",
+                                "`declarations.calls[].subject` must use `group:<groupScheme>` (or `bearbeitung:`/`beteiligte:` for `project`/`records`/`holds`) (`SPEC.md` §8.4)",
                             );
                         }
                     }
@@ -1499,6 +1633,27 @@ pub fn validate_kernel_generated_value(
         }
     }
 
+    // 7. Optional `declarations.views[]`: deeply zero `null`s (`nexus_v2` `N21a`).
+    if let Some(views_val) = decl_obj.get("views")
+        && !views_val.is_null()
+    {
+        validate_views_section(&mut ctx, views_val);
+    }
+
+    // 8. Optional `declarations.four_eyes[]`: deeply zero `null`s, capability names (`nexus_v2` `N12a`).
+    if let Some(fe_val) = decl_obj.get("four_eyes")
+        && !fe_val.is_null()
+    {
+        validate_four_eyes_section(&mut ctx, fe_val);
+    }
+
+    // 9. Optional `declarations.tables`: deeply zero `null`s, row-rule table declarations (`nexus_v2` `N39`).
+    if let Some(tables_val) = decl_obj.get("tables")
+        && !tables_val.is_null()
+    {
+        validate_tables_section(&mut ctx, tables_val);
+    }
+
     if ctx.findings.is_empty()
         && let Some((authority_value, authority_canonical_bytes)) = parsed_authority
     {
@@ -1506,6 +1661,8 @@ pub fn validate_kernel_generated_value(
             Some(KernelGeneratedFile {
                 authority_value,
                 authority_canonical_bytes,
+                authority_membership_subjects,
+                capability_token_roles,
                 flow,
                 calls,
                 adapters,
@@ -1553,10 +1710,503 @@ fn require_string_allow_empty(
     }
 }
 
+fn validate_budgets_call_tasks(
+    ctx: &mut EnterpriseValidatorCtx<'_>,
+    c_obj: &Map<String, Value>,
+    call_ptr: &str,
+) {
+    let Some(tasks_val) = ctx.require_field(c_obj, call_ptr, "tasks") else {
+        return;
+    };
+    let tasks_ptr = join_pointer(call_ptr, "tasks");
+    match tasks_val.as_array() {
+        Some(items) if !items.is_empty() => {
+            let mut seen = BTreeSet::new();
+            for (t_idx, item) in items.iter().enumerate() {
+                let tp = join_index(&tasks_ptr, t_idx);
+                if let Some(task) = ctx.as_trimmed_non_empty_string(item, &tp) {
+                    if !is_valid_capability_budget_task(&task) {
+                        ctx.err_val(
+                            &tp,
+                            "kernel-call-invalid-task",
+                            "W6",
+                            format!(
+                                "`declarations.calls[].tasks` entry `{task}` for `budgets` must name a capability Task `c-<capability>` (`SPEC.md` §8.4)"
+                            ),
+                        );
+                    } else if !seen.insert(task.clone()) {
+                        ctx.err_val(
+                            &tp,
+                            "schema-invalid-format",
+                            "schema",
+                            format!(
+                                "duplicate `declarations.calls[].tasks` entry `{task}` (`SPEC.md` §8.4)"
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+        Some(_) => ctx.err_val(
+            &tasks_ptr,
+            "schema-empty-collection",
+            "schema",
+            "`declarations.calls[].tasks` for `budgets` must contain at least one capability Task (`SPEC.md` §8.4)",
+        ),
+        None => ctx.err_val(
+            &tasks_ptr,
+            "schema-invalid-type",
+            "schema",
+            "`declarations.calls[].tasks` must be a YAML sequence",
+        ),
+    }
+}
+
+fn collect_capability_token_roles(
+    ctx: &mut EnterpriseValidatorCtx<'_>,
+    cap_obj: &Map<String, Value>,
+    cap_ptr: &str,
+    out: &mut Vec<KernelCapabilityTokenRole>,
+) {
+    if let Some(consent_val) = cap_obj.get("consent") {
+        let consent_ptr = join_pointer(cap_ptr, "consent");
+        if let Some(consent_obj) = ctx.require_object(consent_val, &consent_ptr)
+            && let Some(roles_val) = consent_obj.get("roles")
+        {
+            collect_token_role_list(
+                ctx,
+                roles_val,
+                &join_pointer(&consent_ptr, "roles"),
+                true,
+                out,
+            );
+        }
+    }
+
+    if let Some(states_obj) = cap_obj
+        .get("declaration")
+        .and_then(Value::as_object)
+        .and_then(|d| d.get("states"))
+        .and_then(Value::as_object)
+    {
+        let states_ptr = join_pointer(&join_pointer(cap_ptr, "declaration"), "states");
+        for (state_name, state_val) in states_obj {
+            if let Some(state_obj) = state_val.as_object()
+                && state_obj.get("kind").and_then(Value::as_str) == Some("ask")
+            {
+                let st_ptr = join_pointer(&states_ptr, state_name);
+                if let Some(roles_val) = ctx.require_field(state_obj, &st_ptr, "roles") {
+                    collect_token_role_list(
+                        ctx,
+                        roles_val,
+                        &join_pointer(&st_ptr, "roles"),
+                        false,
+                        out,
+                    );
+                }
+            }
+        }
+    }
+
+    if let Some(states_obj) = cap_obj
+        .get("table")
+        .and_then(Value::as_object)
+        .and_then(|t| t.get("states"))
+        .and_then(Value::as_object)
+    {
+        let states_ptr = join_pointer(&join_pointer(cap_ptr, "table"), "states");
+        for (state_name, state_val) in states_obj {
+            if let Some(inst_obj) = state_val
+                .as_object()
+                .and_then(|s| s.get("instruction"))
+                .and_then(Value::as_object)
+                && inst_obj.get("kind").and_then(Value::as_str) == Some("ask")
+            {
+                let inst_ptr = join_pointer(&join_pointer(&states_ptr, state_name), "instruction");
+                if let Some(roles_val) = ctx.require_field(inst_obj, &inst_ptr, "roles") {
+                    collect_token_role_list(
+                        ctx,
+                        roles_val,
+                        &join_pointer(&inst_ptr, "roles"),
+                        false,
+                        out,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn collect_token_role_list(
+    ctx: &mut EnterpriseValidatorCtx<'_>,
+    val: &Value,
+    ptr: &str,
+    allow_empty: bool,
+    out: &mut Vec<KernelCapabilityTokenRole>,
+) {
+    match val.as_array() {
+        Some(items) => {
+            if !allow_empty && items.is_empty() {
+                ctx.err_val(
+                    ptr,
+                    "schema-empty-collection",
+                    "schema",
+                    format!(
+                        "`{}` must contain at least one role path (`SPEC.md` §8.4)",
+                        display_ptr(ptr)
+                    ),
+                );
+                return;
+            }
+            let mut seen = BTreeSet::new();
+            for (idx, item) in items.iter().enumerate() {
+                let rp = join_index(ptr, idx);
+                let Some(role) = ctx.as_trimmed_non_empty_string(item, &rp) else {
+                    continue;
+                };
+                if contains_spiffe_scheme_ci(&role) {
+                    ctx.err_val(
+                        &rp,
+                        "kernel-capability-spiffe-role-forbidden",
+                        "W6",
+                        format!(
+                            "`{}` must not carry a `spiffe://` subject (`SPEC.md` §8.4)",
+                            display_ptr(&rp)
+                        ),
+                    );
+                } else if has_group_prefix_ci(&role) {
+                    ctx.err_val(
+                        &rp,
+                        "kernel-capability-invalid-role",
+                        "W6",
+                        format!(
+                            "`{}` must use the path spelling `<groupScheme>` without `group:` (`SPEC.md` §8.4)",
+                            display_ptr(&rp)
+                        ),
+                    );
+                } else if !seen.insert(role.clone()) {
+                    ctx.err_val(
+                        &rp,
+                        "schema-invalid-format",
+                        "schema",
+                        format!("duplicate role `{role}` at `{}`", display_ptr(&rp)),
+                    );
+                } else {
+                    out.push(KernelCapabilityTokenRole { pointer: rp, role });
+                }
+            }
+        }
+        None => ctx.err_val(
+            ptr,
+            "schema-invalid-type",
+            "schema",
+            format!("`{}` must be a YAML sequence", display_ptr(ptr)),
+        ),
+    }
+}
+
+const ALLOWED_VIEW_FIELDS: &[&str] = &["chain", "capability", "version", "stream", "began", "end"];
+const ALLOWED_VIEW_FILTERS: &[&str] = &["capability", "end"];
+const ALLOWED_TABLE_COLUMN_TYPES: &[&str] = &["text", "bigint", "timestamptz"];
+const ALLOWED_TABLE_CONTEXT_TYPES: &[&str] = &[
+    "bool",
+    "text",
+    "bigint",
+    "timestamptz",
+    "text[]",
+    "bigint[]",
+    "timestamptz[]",
+];
+const KERNEL_TEXT_CONTEXT_KEYS: &[&str] = &["person", "lauf_person", "lauf_fall", "lauf_einheit"];
+
+fn is_valid_qualified_table_name(raw: &str) -> bool {
+    let Some((schema, table)) = raw.split_once('.') else {
+        return false;
+    };
+    !schema.is_empty()
+        && !table.is_empty()
+        && !table.contains('.')
+        && !raw
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+}
+
+fn is_trimmed_non_empty_printable(raw: &str) -> bool {
+    !raw.is_empty() && raw == raw.trim() && !raw.bytes().any(|b| b.is_ascii_control())
+}
+
+fn validate_views_section(ctx: &mut EnterpriseValidatorCtx<'_>, views_val: &Value) {
+    let ptr = "/declarations/views";
+    ctx.check_no_deep_null(views_val, ptr);
+    let Some(items) = views_val.as_array() else {
+        ctx.err_val(
+            ptr,
+            "schema-invalid-type",
+            "schema",
+            "`/declarations/views` must be a YAML sequence",
+        );
+        return;
+    };
+    let mut seen_views = BTreeSet::new();
+    for (idx, item) in items.iter().enumerate() {
+        let ip = join_index(ptr, idx);
+        let Some(v_obj) = ctx.require_object(item, &ip) else {
+            continue;
+        };
+        ctx.check_closed_keys(
+            v_obj,
+            &ip,
+            &["view", "over", "fields", "filters"],
+            "schema-unknown-field",
+            "schema",
+        );
+        if let Some(name) = ctx.require_trimmed_non_empty_string(v_obj, &ip, "view")
+            && !seen_views.insert(name.clone())
+        {
+            ctx.err_val(
+                &join_pointer(&ip, "view"),
+                "schema-invalid-format",
+                "schema",
+                format!("duplicate view name `{name}` in `/declarations/views`"),
+            );
+        }
+        if let Some(over) = ctx.require_trimmed_non_empty_string(v_obj, &ip, "over")
+            && over != "run"
+        {
+            ctx.err_val(
+                &join_pointer(&ip, "over"),
+                "schema-invalid-const",
+                "schema",
+                format!(
+                    "`{}` must equal `run` (`nexus_v2` `N21a`)",
+                    join_pointer(&ip, "over")
+                ),
+            );
+        }
+        if let Some(fields_val) = ctx.require_field(v_obj, &ip, "fields") {
+            let fp = join_pointer(&ip, "fields");
+            match fields_val.as_array() {
+                Some(f_items) if !f_items.is_empty() => {
+                    let mut seen_fields = BTreeSet::new();
+                    for (f_idx, f_item) in f_items.iter().enumerate() {
+                        let fip = join_index(&fp, f_idx);
+                        if let Some(field) = ctx.as_trimmed_non_empty_string(f_item, &fip) {
+                            if !ALLOWED_VIEW_FIELDS.contains(&field.as_str()) {
+                                ctx.err_val(
+                                    &fip,
+                                    "schema-invalid-format",
+                                    "schema",
+                                    format!("unsupported view field `{field}` at `{fip}` (`nexus_v2` `N21a`)"),
+                                );
+                            } else if !seen_fields.insert(field.clone()) {
+                                ctx.err_val(
+                                    &fip,
+                                    "schema-invalid-format",
+                                    "schema",
+                                    format!("duplicate view field `{field}` at `{fip}`"),
+                                );
+                            }
+                        }
+                    }
+                }
+                Some(_) => ctx.err_val(
+                    &fp,
+                    "schema-empty-collection",
+                    "schema",
+                    format!("`{}` must contain at least one field", display_ptr(&fp)),
+                ),
+                None => ctx.err_val(
+                    &fp,
+                    "schema-invalid-type",
+                    "schema",
+                    format!("`{}` must be a YAML sequence", display_ptr(&fp)),
+                ),
+            }
+        }
+        if let Some(filters_val) = v_obj.get("filters") {
+            let fp = join_pointer(&ip, "filters");
+            match filters_val.as_array() {
+                Some(f_items) => {
+                    let mut seen_filters = BTreeSet::new();
+                    for (f_idx, f_item) in f_items.iter().enumerate() {
+                        let fip = join_index(&fp, f_idx);
+                        if let Some(filter) = ctx.as_trimmed_non_empty_string(f_item, &fip) {
+                            if !ALLOWED_VIEW_FILTERS.contains(&filter.as_str()) {
+                                ctx.err_val(
+                                    &fip,
+                                    "schema-invalid-format",
+                                    "schema",
+                                    format!("unsupported view filter `{filter}` at `{fip}` (`nexus_v2` `N21a`)"),
+                                );
+                            } else if !seen_filters.insert(filter.clone()) {
+                                ctx.err_val(
+                                    &fip,
+                                    "schema-invalid-format",
+                                    "schema",
+                                    format!("duplicate view filter `{filter}` at `{fip}`"),
+                                );
+                            }
+                        }
+                    }
+                }
+                None => ctx.err_val(
+                    &fp,
+                    "schema-invalid-type",
+                    "schema",
+                    format!("`{}` must be a YAML sequence", display_ptr(&fp)),
+                ),
+            }
+        }
+    }
+}
+
+fn validate_four_eyes_section(ctx: &mut EnterpriseValidatorCtx<'_>, fe_val: &Value) {
+    let ptr = "/declarations/four_eyes";
+    ctx.check_no_deep_null(fe_val, ptr);
+    let Some(items) = fe_val.as_array() else {
+        ctx.err_val(
+            ptr,
+            "schema-invalid-type",
+            "schema",
+            "`/declarations/four_eyes` must be a YAML sequence",
+        );
+        return;
+    };
+    for (idx, item) in items.iter().enumerate() {
+        let _ = ctx.as_trimmed_non_empty_string(item, &join_index(ptr, idx));
+    }
+}
+
+fn validate_tables_section(ctx: &mut EnterpriseValidatorCtx<'_>, tables_val: &Value) {
+    let ptr = "/declarations/tables";
+    ctx.check_no_deep_null(tables_val, ptr);
+    let Some(tables_map) = ctx.require_object(tables_val, ptr) else {
+        return;
+    };
+    for (obj_type, entry_val) in tables_map {
+        let ep = join_pointer(ptr, obj_type);
+        if !is_trimmed_non_empty_printable(obj_type) {
+            ctx.err_key(
+                &ep,
+                "schema-invalid-format",
+                "schema",
+                "`/declarations/tables` keys must be non-empty printable object types",
+            );
+        }
+        let Some(entry_obj) = ctx.require_object(entry_val, &ep) else {
+            continue;
+        };
+        ctx.check_closed_keys(
+            entry_obj,
+            &ep,
+            &["table", "columns", "context"],
+            "schema-unknown-field",
+            "schema",
+        );
+        if let Some(table_name) = ctx.require_trimmed_non_empty_string(entry_obj, &ep, "table")
+            && !is_valid_qualified_table_name(&table_name)
+        {
+            ctx.err_val(
+                &join_pointer(&ep, "table"),
+                "schema-invalid-format",
+                "schema",
+                format!(
+                    "`{}` must be a qualified `<schema>.<table>` name (`nexus_v2` `row.rs`)",
+                    join_pointer(&ep, "table")
+                ),
+            );
+        }
+        if let Some(cols_val) = ctx.require_field(entry_obj, &ep, "columns") {
+            let cp = join_pointer(&ep, "columns");
+            if let Some(cols_map) = ctx.require_object(cols_val, &cp) {
+                if cols_map.is_empty() {
+                    ctx.err_val(
+                        &cp,
+                        "schema-empty-collection",
+                        "schema",
+                        format!("`{cp}` must declare at least one column"),
+                    );
+                }
+                for (col, ty_val) in cols_map {
+                    let col_ptr = join_pointer(&cp, col);
+                    if !is_trimmed_non_empty_printable(col) {
+                        ctx.err_key(
+                            &col_ptr,
+                            "schema-invalid-format",
+                            "schema",
+                            "table column name must be a non-empty printable string",
+                        );
+                    }
+                    if let Some(ty) = ctx.as_trimmed_non_empty_string(ty_val, &col_ptr)
+                        && !ALLOWED_TABLE_COLUMN_TYPES.contains(&ty.as_str())
+                    {
+                        ctx.err_val(
+                            &col_ptr,
+                            "schema-invalid-format",
+                            "schema",
+                            format!(
+                                "unsupported table column type `{ty}` at `{col_ptr}` (`nexus_v2` `row.rs`)"
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(ctx_val) = ctx.require_field(entry_obj, &ep, "context") {
+            let xp = join_pointer(&ep, "context");
+            if let Some(ctx_map) = ctx.require_object(ctx_val, &xp) {
+                if ctx_map.is_empty() {
+                    ctx.err_val(
+                        &xp,
+                        "schema-empty-collection",
+                        "schema",
+                        format!(
+                            "`{xp}` must declare at least one context key (`nexus_v2` `row.rs`)"
+                        ),
+                    );
+                }
+                for (k, ty_val) in ctx_map {
+                    let k_ptr = join_pointer(&xp, k);
+                    if !is_trimmed_non_empty_printable(k) {
+                        ctx.err_key(
+                            &k_ptr,
+                            "schema-invalid-format",
+                            "schema",
+                            "table context key must be a non-empty printable string",
+                        );
+                    }
+                    if let Some(ty) = ctx.as_trimmed_non_empty_string(ty_val, &k_ptr) {
+                        if !ALLOWED_TABLE_CONTEXT_TYPES.contains(&ty.as_str()) {
+                            ctx.err_val(
+                                &k_ptr,
+                                "schema-invalid-format",
+                                "schema",
+                                format!(
+                                    "unsupported table context type `{ty}` at `{k_ptr}` (`nexus_v2` `row.rs`)"
+                                ),
+                            );
+                        } else if KERNEL_TEXT_CONTEXT_KEYS.contains(&k.as_str()) && ty != "text" {
+                            ctx.err_val(
+                                &k_ptr,
+                                "schema-invalid-const",
+                                "schema",
+                                format!(
+                                    "kernel-filled context key `{k}` at `{k_ptr}` must have type `text` (`nexus_v2` `N38a`)"
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn validate_authority_section(
     ctx: &mut EnterpriseValidatorCtx<'_>,
     auth_val: &Value,
     side: TreeSide,
+    membership_subjects: &mut Vec<KernelAuthorityMembershipSubject>,
 ) -> Option<(Value, Vec<u8>)> {
     let ptr = "/declarations/authority";
     ctx.check_no_deep_null(auth_val, ptr);
@@ -1680,8 +2330,33 @@ fn validate_authority_section(
                             Some(m_items) => {
                                 for (m_idx, m_item) in m_items.iter().enumerate() {
                                     let mip = join_index(&mp, m_idx);
-                                    if let Some(m_obj) = ctx.require_object(m_item, &mip) {
-                                        check_subject_field_no_spiffe(ctx, m_obj, &mip, "subject");
+                                    if let Some(m_obj) = ctx.require_object(m_item, &mip)
+                                        && let Some(subj_val) =
+                                            ctx.require_field(m_obj, &mip, "subject")
+                                    {
+                                        let subj_ptr = join_pointer(&mip, "subject");
+                                        if let Some(subj_str) =
+                                            ctx.as_trimmed_non_empty_string(subj_val, &subj_ptr)
+                                        {
+                                            if contains_spiffe_scheme_ci(&subj_str) {
+                                                ctx.err_val(
+                                                    &subj_ptr,
+                                                    "authority-spiffe-subject-forbidden",
+                                                    "W6",
+                                                    format!(
+                                                        "`{}` must not carry a `spiffe://` subject (`SPEC.md` §8.4)",
+                                                        display_ptr(&subj_ptr)
+                                                    ),
+                                                );
+                                            } else {
+                                                membership_subjects.push(
+                                                    KernelAuthorityMembershipSubject {
+                                                        pointer: subj_ptr,
+                                                        subject: subj_str,
+                                                    },
+                                                );
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1898,6 +2573,46 @@ mod tests {
             ),
             None
         );
+        assert_eq!(
+            match_role_path_against_scheme("/acme/billing/stewards", "/{factory}/{stream}/{role}"),
+            Some(("acme", "billing", "stewards"))
+        );
+        assert_eq!(
+            match_role_path_against_scheme(
+                "/org/delta/ws/alpha-ops/role/lead",
+                "/org/{factory}/ws/{stream}/role/{role}"
+            ),
+            Some(("delta", "alpha-ops", "lead"))
+        );
+        assert_eq!(
+            match_role_path_against_scheme(
+                "group:/acme/billing/stewards",
+                "/{factory}/{stream}/{role}"
+            ),
+            None
+        );
+        assert_eq!(
+            match_role_path_against_scheme("group:a/b/c", "{factory}/{stream}/{role}"),
+            None
+        );
+
+        assert!(is_valid_authority_row_subject("bearbeitung:vertragsfrist"));
+        assert!(is_valid_authority_row_subject(
+            "beteiligte:vertragsverantwortung"
+        ));
+        assert!(is_valid_authority_row_subject(
+            "beteiligte:vertragsverantwortung-lesen@fachbereich-betrieb"
+        ));
+        assert!(!is_valid_authority_row_subject("bearbeitung:"));
+        assert!(!is_valid_authority_row_subject("beteiligte:foo@bar@baz"));
+        assert!(!is_valid_authority_row_subject("/acme/billing/stewards"));
+
+        assert!(is_valid_capability_budget_task("c-vertragsfrist"));
+        assert!(is_valid_capability_budget_task("c-dispatch-check"));
+        assert!(!is_valid_capability_budget_task("betrieb"));
+        assert!(!is_valid_capability_budget_task("betrieb/{stream}"));
+        assert!(!is_valid_capability_budget_task("c-{stream}"));
+        assert!(!is_valid_capability_budget_task("c-"));
     }
 
     #[test]
