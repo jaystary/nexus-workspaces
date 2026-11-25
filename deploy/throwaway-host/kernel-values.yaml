@@ -6,7 +6,8 @@
 # W2 two-layer GitOps contract (`SPEC.md` §8.4):
 #   - Layer 1 (lower precedence): `$declaration/kernel/enterprise.generated.yaml` from the
 #     declaration repository owns enterprise `declarations.*` (`authority`, `calls`, `capabilities`,
-#     `rule_sets`, `flow`, `bindings`, `adapters`, `duties`, `views`) and `streams.reads`.
+#     `new_runs`, `rule_sets`, `flow`, `four_eyes`, `tables`, `bindings`, `adapters`, `duties`,
+#     `views`) and `streams.reads`.
 #   - Layer 2 (this file, overlaid as `Application/kernel` `valuesObject`): owns installation
 #     coordinates, defence-in-depth pins (`input`, `imagePullPolicy`, `shutdown`, `edgeKeys`,
 #     `signer`, `secrets`, `objectStore`, `telemetry`, `serviceAccount`), `forge.declarations`,
@@ -32,7 +33,7 @@ installation:
     host-storage: gib-h
     host-node: node-s
 forge:
-  endpoint: forgejo.git-sys.svc.cluster.local:443
+  endpoint: forgejo.git-sys.svc.cluster.local:3000
   name: forgejo.git-sys.svc.cluster.local
   repositories:
     - throwaway/declarations

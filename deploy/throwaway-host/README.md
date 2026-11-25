@@ -29,9 +29,10 @@ Zero TLS private keys, passwords, Forgejo tokens, host IPv4 addresses, or real i
 4. **Core & Controller (`deploy/throwaway-host/scripts/core-up.sh`):**
    - Packages and pushes the pinned `nexus_v2` `kernel/deploy` Helm chart (`0.2.0`, commit `60f28c5c`, `fixtures/kernel-contract/kernel-pin.json`) into `registry-sys/oci-registry` as a CNCF OCI Helm chart artifact via `deploy/throwaway-host/scripts/oci-push.py push-chart`.
    - Renders a declarative **W2 multi-source Argo CD `Application/kernel`** (`deploy/throwaway-host/scripts/render-core.py`) matching `SPEC.md` §8.4:
-     - **Source 0 (`ref: declaration`):** `https://forgejo.git-sys.svc.cluster.local:443/<THROWAWAY_DECLARATION_REPO>.git` at `THROWAWAY_DECLARATION_REVISION` (default `main`).
+     - **Source 0 (`ref: declaration`):** `https://forgejo.git-sys.svc.cluster.local:3000/<THROWAWAY_DECLARATION_REPO>.git` at `THROWAWAY_DECLARATION_REVISION` (default `main`). Forgejo is addressed on port `3000` (matching Forgejo's pod `containerPort: 3000`) so `charts/installation`'s `NetworkPolicy/workspace-controller-allow` natively opens post-DNAT TCP `3000` egress to `git-sys`.
      - **Source 1 (chart):** `oci://oci-registry.registry-sys.svc.cluster.local:5000/charts/nexus-kernel` pinned to the immutable OCI chart digest (`sha256:...`), layering `$declaration/kernel/enterprise.generated.yaml` (`ignoreMissingValueFiles: true`) **beneath** Layer-2 installation `valuesObject`.
    - Deploys `key-stand-in`, the single-node read-only pull-through proxy (`oci-pull-proxy` on NodePort `30500`), `Application/kernel` (`ws-core`), and `charts/installation` (`2x workspace-controller` in `ws-ctrl`).
+   - Automatically configures the Forgejo declaration repository webhook (`http://workspace-controller.ws-ctrl.svc.cluster.local:8080/webhooks/git`, reading the live HMAC secret from `Secret/ws-ctrl/git-webhook-hmac` key `current`) and branch protection on `THROWAWAY_DECLARATION_REVISION` (`<statusContext>/check`, `<statusContext>/gate`, `block_on_outdated_branch: true`) via `deploy/throwaway-host/scripts/configure-forgejo-repo.py` whenever a Forgejo token file (`THROWAWAY_FORGEJO_ADMIN_TOKEN_FILE` or `THROWAWAY_CONTROLLER_GIT_TOKEN_FILE`) is supplied.
    - Merging a declaration PR that updates `kernel/enterprise.generated.yaml` automatically reconciles `Application/kernel`, updates `checksum/input`, and rolls `nexus-core-node` without any imperative `helm upgrade`.
 
 ---
@@ -85,6 +86,26 @@ Zero TLS private keys, passwords, Forgejo tokens, host IPv4 addresses, or real i
    kill "$PF_PID" 2>/dev/null || true
    ```
 3. Create the target Keycloak realm (`THROWAWAY_REALM`) and Forgejo declarations repository (`THROWAWAY_DECLARATION_REPO`, with an initial commit on `main`) in Keycloak and Forgejo.
+4. Provide a separate Forgejo repository-admin token file via `THROWAWAY_FORGEJO_ADMIN_TOKEN_FILE` (distinct from `THROWAWAY_CONTROLLER_GIT_TOKEN_FILE` so the controller identity is never a repo admin) so `core-up.sh` / `acceptance-up.sh` automatically registers the controller webhook (`http://workspace-controller.ws-ctrl.svc.cluster.local:8080/webhooks/git`, events `pull_request`, `pull_request_review`, `pull_request_approved`, `pull_request_rejected`, `pull_request_sync`, `push`) and branch protection on `main` (`apply_to_admins: true`, `enable_push: false`, `enable_status_check: true`, `status_check_contexts: ["workspace/check", "workspace/gate"]`, `block_on_outdated_branch: true`, `block_on_official_review_requests: false`). If `THROWAWAY_CONFIGURE_FORGEJO_HOOKS=0` was used or no admin token file was passed at bring-up (which prints a warning and skips step `[8/8]`), configure them idempotently afterwards with:
+   ```sh
+   kubectl -n git-sys get configmap git-ca -o jsonpath='{.data.ca\.pem}' > /tmp/git-ca.pem
+   (umask 077 && kubectl -n ws-ctrl get secret git-webhook-hmac -o jsonpath='{.data.current}' | base64 -d > /tmp/webhook-hmac)
+   kubectl -n git-sys port-forward svc/forgejo 13000:3000 >/dev/null 2>&1 &
+   PF_PID=$!
+   python3 deploy/throwaway-host/scripts/configure-forgejo-repo.py \
+     --repo "${THROWAWAY_DECLARATION_REPO:-throwaway/declarations}" \
+     --branch "${THROWAWAY_DECLARATION_REVISION:-main}" \
+     --webhook-url "http://workspace-controller.ws-ctrl.svc.cluster.local:8080/webhooks/git" \
+     --webhook-secret-file /tmp/webhook-hmac \
+     --token-file /path/to/forgejo-admin.token \
+     --status-context "${THROWAWAY_GIT_STATUS_CONTEXT:-workspace}" \
+     --connect-host 127.0.0.1 --connect-port 13000 \
+     --sni-host forgejo.git-sys.svc.cluster.local \
+     --host-header forgejo.git-sys.svc.cluster.local:3000 \
+     --ca-file /tmp/git-ca.pem
+   kill "$PF_PID" 2>/dev/null || true
+   rm -f /tmp/webhook-hmac /tmp/git-ca.pem
+   ```
 
 ---
 
@@ -115,6 +136,8 @@ THROWAWAY_DATA_CLASSES=public,normal,vertraulich,streng-vertraulich,besonders \
 THROWAWAY_OPERATOR_SUBJECT=operator \
 THROWAWAY_OPERATOR_CAPABILITIES=vertragsfrist,leistungsanfrage \
 THROWAWAY_ADAPTERS=bestand-adapter:8443 \
+THROWAWAY_GATE_RULES_FILE=/path/to/build/gate.json \
+THROWAWAY_FORGEJO_ADMIN_TOKEN_FILE=/path/to/forgejo-admin.token \
 THROWAWAY_WITH_SNAPSHOTS=1 \
 THROWAWAY_WITH_GATEWAY=1 \
 THROWAWAY_ENABLE_VIEWS_KEY=1 \
@@ -149,7 +172,8 @@ KEY_STAND_IN_DIGEST="$SIGNER_DIGEST" \
 | `THROWAWAY_OPERATOR_TASKS` | `""` | Additional comma-separated budget tasks granted to operator `budget`/`budgets` |
 | `THROWAWAY_ADAPTERS` | `""` | Comma-separated `<name>:<port>` W1 binding adapters written consistently to `egress.adapters` and `core.adapters.declared` |
 | `THROWAWAY_ADAPTER_SPIFFE_HELPER_IMAGE` | *(mirrored under `registry.url`)* | Optional override for `core.adapters.spiffeHelperImage` (must match `installation.registry.url` authority and non-zero `@sha256:`) |
-| `THROWAWAY_GATE_CLASSES_JSON` | `""` | Optional JSON object adding extra `declarations.gate.rules.classes` (cannot weaken D21/W2/W1 floors) |
+| `THROWAWAY_GATE_RULES_FILE` | `""` | Optional JSON/YAML additions file (`{rules, required, names, nullable?, classes}` or `build/gate.json` / `gate/regel.json`) merging enterprise Gate additions (`enterprise-freigabe`, capability `classes`) into `declarations.gate` and recomputing canonical `declarations.gate.digest` (refuses any rule name already in the installation bundle, any class below D21/W2/W1 floors, fact type conflicts, and built-in nullable weakening; on AWS `nexus_iac`, merge the same additions into `spec.core.gate` in the installation manifest) |
+| `THROWAWAY_GATE_CLASSES_JSON` | `""` | Optional JSON object adding extra `declarations.gate.rules.classes` (e.g. `{"vertragsfrist":2,"leistungsanfrage":2}`; cannot weaken D21/W2/W1 floors; on AWS `nexus_iac`, set under `spec.core.gate` in the installation manifest) |
 | `THROWAWAY_WITH_SNAPSHOTS` | `1` (`acceptance-up`), `0` (`core-up`) | Install `deploy/throwaway-snapshots` and wire `csi-hostpath-retain` / `csi-hostpath-snapclass` (Property 14) |
 | `THROWAWAY_WITH_GATEWAY` | `1` (`acceptance-up`) | Install `deploy/throwaway-gateway` (`agentgateway` `v1.7.0` + `ratelimit` + Valkey) |
 | `THROWAWAY_STORAGE_CLASS` | `local-path-retain` (or `csi-hostpath-retain` with snapshots) | Control-plane PVC `StorageClass` |
@@ -157,9 +181,12 @@ KEY_STAND_IN_DIGEST="$SIGNER_DIGEST" \
 | `THROWAWAY_ENABLE_VIEWS_KEY` | `0` | Generate ephemeral `ws-core/kern-views-key` Secret (key `key`, 64-char hex) and wire `secrets.viewsKey` |
 | `THROWAWAY_FORGE_TOKEN_FILE` | `""` | Optional file containing Forgejo API token for `ws-core/forge-token` (`secrets.forgeToken`) |
 | `THROWAWAY_CONTROLLER_GIT_TOKEN_FILE` | `""` | Optional file containing Forgejo API token for `ws-ctrl/git-api-token` |
+| `THROWAWAY_FORGEJO_ADMIN_TOKEN_FILE` | `""` | Separate Forgejo repo-admin token file (never falls back to `THROWAWAY_CONTROLLER_GIT_TOKEN_FILE`) used by `core-up.sh` to recreate the repository webhook and `apply_to_admins: true` branch protection on `THROWAWAY_DECLARATION_REVISION`; omitted prints a loud warning and skips step `[8/8]` unless `THROWAWAY_CONFIGURE_FORGEJO_HOOKS=1` |
+| `THROWAWAY_CONFIGURE_FORGEJO_HOOKS` | `auto` (`1` when `THROWAWAY_FORGEJO_ADMIN_TOKEN_FILE` is provided and preflight enabled) | Set `0` to skip automatic Forgejo webhook and branch-protection setup in `core-up.sh`, or `1` to fail closed if `THROWAWAY_FORGEJO_ADMIN_TOKEN_FILE` is unset |
+| `THROWAWAY_GIT_STATUS_CONTEXT` | `workspace` | Commit status context prefix enforced in Forgejo branch protection (`<context>/check`, `<context>/gate`) |
 | `THROWAWAY_ARGOCD_GIT_TOKEN_FILE` | *(falls back to `THROWAWAY_CONTROLLER_GIT_TOKEN_FILE`)* | Optional Forgejo token file for private declaration repos (`argocd-sys/repo-declarations` Secret) |
 | `THROWAWAY_ARGOCD_GIT_USERNAME` | `git` | Username paired with `THROWAWAY_ARGOCD_GIT_TOKEN_FILE` for Argo CD repository credentials |
-| `THROWAWAY_VALUES_OBJECT_OUT` | `""` | Export exact Layer-2 `valuesObject` YAML outside the declaration repo for `bind` check 9 & E2E Property 6 |
+| `THROWAWAY_VALUES_OBJECT_OUT` | `""` | Export exact Layer-2 `valuesObject` YAML (strict double-quoted YAML compatible with `decl`) outside the declaration repo for `bind` check 9 & E2E Property 6 |
 
 ---
 

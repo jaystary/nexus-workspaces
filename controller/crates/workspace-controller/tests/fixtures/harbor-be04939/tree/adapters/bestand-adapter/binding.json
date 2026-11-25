@@ -1,0 +1,1 @@
+{"backends":[{"adapter":"bestand-adapter","level":0}],"contract":"sha256:0000000000000000000000000000000000000000000000000000000000000000","failure":{"retry":{"max":1},"timeout":2000},"level":0,"name":"leistungsanfrage-bestand","system":"leistungsanfrage","types":[{"class":2,"read":true,"type":"ex:Leistungsvereinbarung"}]}

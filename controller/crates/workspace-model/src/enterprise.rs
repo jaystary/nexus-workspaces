@@ -51,6 +51,7 @@ pub const ALLOWED_KERNEL_GENERATED_TOP_LEVEL_KEYS: &[&str] = &["declarations", "
 pub const ALLOWED_KERNEL_GENERATED_DECLARATION_KEYS: &[&str] = &[
     "authority",
     "capabilities",
+    "new_runs",
     "rule_sets",
     "flow",
     "calls",
@@ -95,8 +96,8 @@ pub const ALLOWED_ROW_CAPABILITY_CALLS: &[&str] = &["project", "records"];
 
 /// Factory-scoped calls admitted for lowered authority row-read subjects
 /// (`bearbeitung:<capability>`, `beteiligte:<name>[@<unit>]`) in `declarations.calls`
-/// (`SPEC.md` §8.4).
-pub const ALLOWED_ROW_FACTORY_CALLS: &[&str] = &["holds"];
+/// (`SPEC.md` §8.4, `nexus_v2#217`).
+pub const ALLOWED_ROW_FACTORY_CALLS: &[&str] = &["holds", "signals"];
 
 /// Validated `enterprise/<enterprise>.yaml` installation binding (`SPEC.md` §8.4).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1195,17 +1196,17 @@ fn validate_enterprise_stream_map(
 ///
 /// Enforces:
 /// - Strict top-level (`declarations`, optional `streams.reads`) and `declarations` allow-lists
-///   (`authority`, `capabilities`, `rule_sets`, `flow`, `calls`, `bindings`, `adapters`, `views`,
-///   `four_eyes`, `tables`), refusing all chart/infrastructure/installation and unemitted keys
-///   (`input`, `installationCalls`, `declarations.gate`, `declarations.svid`,
+///   (`authority`, `capabilities`, `new_runs`, `rule_sets`, `flow`, `calls`, `bindings`,
+///   `adapters`, `views`, `four_eyes`, `tables`), refusing all chart/infrastructure/installation
+///   and unemitted keys (`input`, `installationCalls`, `declarations.gate`, `declarations.svid`,
 ///   `declarations.views_key`, `declarations.principles`, `declarations.duties`,
 ///   `declarations.keys`, `declarations.publish`, etc.).
 /// - Exact YAML `null` rule (`SPEC.md` §8.4): deeply forbidden in `declarations.authority`,
-///   `declarations.flow`, `declarations.adapters`, `declarations.calls`, `declarations.views`,
-///   `declarations.four_eyes`, `declarations.tables`, `streams`, on all top-level and direct
-///   child keys, and as bare `null` list elements; admitted strictly inside carried list-element
-///   payloads of `declarations.rule_sets[]`, `declarations.capabilities[]`, and
-///   `declarations.bindings[]`.
+///   `declarations.new_runs`, `declarations.flow`, `declarations.adapters`, `declarations.calls`,
+///   `declarations.views`, `declarations.four_eyes`, `declarations.tables`, `streams`, on all
+///   top-level and direct child keys, and as bare `null` list elements; admitted strictly inside
+///   carried list-element payloads of `declarations.rule_sets[]`, `declarations.capabilities[]`,
+///   and `declarations.bindings[]`.
 /// - `declarations.authority` explicit `capabilities` and `rows` arrays, case-insensitive
 ///   `spiffe://` exclusion across all subject fields, unique non-empty optional `accounts[].forge`,
 ///   extracted `accounts[].memberships[].subject` entries for cross-file two-spelling validation,
@@ -1213,10 +1214,15 @@ fn validate_enterprise_stream_map(
 /// - `declarations.capabilities[]`: `carrier == "dispatch/1"`, no `module` key, and path-spelled
 ///   `<groupScheme>` roles on `consent.roles[]` and `ask` `roles[]` (refusing `group:` and
 ///   `spiffe://`).
+/// - `declarations.new_runs`: deeply zero `null`s, YAML mapping `{ <capability>: <version> }` of
+///   trimmed non-empty printable strings where every entry matches a `(name, version)` declared in
+///   `declarations.capabilities[]`, and every capability declaring `> 1` distinct versions is named
+///   (`nexus_v2` `N40b`, `config.rs:1114-1127`).
 /// - `declarations.calls[]`: exact 4-field shape (`subject`, `call`, `capability`, `object_type`)
 ///   — plus required non-empty capability `tasks: ["c-<capability>", ...]` strictly on `budgets` —
 ///   `group:<groupScheme>` role subjects (or `bearbeitung:`/`beteiligte:` strictly for `project`,
-///   `records`, `holds`), zero `spiffe://` or bare paths, and strict enterprise call allow-list.
+///   `records`, `holds`, `signals`), zero `spiffe://` or bare paths, and strict enterprise call
+///   allow-list.
 /// - `declarations.adapters.*`: `at` (`host:port`) and `id` (`spiffe://...` outside `stream/`).
 /// - `declarations.views[]`, `declarations.four_eyes[]`, `declarations.tables`: strict kernel-load
 ///   shape parity (`nexus_v2` `view.rs`, `row.rs`, `config.rs`).
@@ -1337,6 +1343,9 @@ pub fn validate_kernel_generated_value(
     //    NO `module` key; carried JSON `null`s inside element payloads are preserved verbatim;
     //    `consent.roles[]` and `ask` `roles[]` use the path spelling (`<groupScheme>`).
     let mut capability_token_roles = Vec::new();
+    let mut declared_cap_versions: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut declared_cap_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut caps_missing_version: BTreeMap<String, String> = BTreeMap::new();
     if let Some(caps_val) = decl_obj.get("capabilities")
         && !caps_val.is_null()
     {
@@ -1360,6 +1369,33 @@ pub fn validate_kernel_generated_value(
                     let Some(cap_obj) = ctx.require_object(item, &ip) else {
                         continue;
                     };
+                    let cap_name = ctx.require_trimmed_non_empty_string(cap_obj, &ip, "name");
+                    let cap_version = cap_obj.get("version").and_then(|v| {
+                        ctx.as_trimmed_non_empty_string(v, &join_pointer(&ip, "version"))
+                    });
+                    if let Some(ref name) = cap_name {
+                        *declared_cap_counts.entry(name.clone()).or_insert(0) += 1;
+                        if let Some(ref version) = cap_version {
+                            if !declared_cap_versions
+                                .entry(name.clone())
+                                .or_default()
+                                .insert(version.clone())
+                            {
+                                ctx.err_val(
+                                    &join_pointer(&ip, "version"),
+                                    "kernel-capability-duplicate-version",
+                                    "W6",
+                                    format!(
+                                        "duplicate capability version `{name}` `{version}` in `declarations.capabilities[]` (`SPEC.md` §8.4, `nexus_v2` `N40b`)"
+                                    ),
+                                );
+                            }
+                        } else if !cap_obj.contains_key("version") {
+                            caps_missing_version
+                                .entry(name.clone())
+                                .or_insert_with(|| ip.clone());
+                        }
+                    }
                     if cap_obj.contains_key("module") {
                         ctx.err_key(
                             &join_pointer(&ip, "module"),
@@ -1384,6 +1420,21 @@ pub fn validate_kernel_generated_value(
                         &mut capability_token_roles,
                     );
                 }
+                for (name, count) in &declared_cap_counts {
+                    if *count > 1
+                        && let Some(missing_ptr) = caps_missing_version.get(name)
+                    {
+                        ctx.err_key(
+                            missing_ptr,
+                            "schema-missing-field",
+                            "schema",
+                            format!(
+                                "missing required property `version` at `{}` for multi-entry capability `{name}`",
+                                display_ptr(missing_ptr)
+                            ),
+                        );
+                    }
+                }
             }
             None => ctx.err_val(
                 ptr,
@@ -1393,6 +1444,11 @@ pub fn validate_kernel_generated_value(
             ),
         }
     }
+
+    // 2b. Optional `declarations.new_runs`: deeply zero `null`s, mapping `{ <cap>: <version> }`
+    //     whose entries match declared `(name, version)` pairs in `declarations.capabilities[]`,
+    //     and required for every capability declaring `> 1` distinct versions (`nexus_v2` `N40b`).
+    validate_new_runs_section(&mut ctx, decl_obj, &declared_cap_versions);
 
     // 3. Optional `declarations.rule_sets[]` and `declarations.bindings[]`: list of non-null
     //    objects (carried payload `null`s inside each object are admitted).
@@ -1511,8 +1567,8 @@ pub fn validate_kernel_generated_value(
     // 5. Optional `declarations.calls[]`: deeply zero `null`s, exact 4-field shape (`subject`,
     //    `call`, `capability`, `object_type`) — plus required non-empty capability `tasks`
     //    strictly for `budgets` — `group:` subjects (or `bearbeitung:`/`beteiligte:` row-read
-    //    subjects strictly for `project`/`records`/`holds`), zero `spiffe://`, strict enterprise
-    //    call allow-list.
+    //    subjects strictly for `project`/`records`/`holds`/`signals`), zero `spiffe://`, strict
+    //    enterprise call allow-list.
     let mut calls = Vec::new();
     if let Some(calls_val) = decl_obj.get("calls")
         && !calls_val.is_null()
@@ -1582,7 +1638,7 @@ pub fn validate_kernel_generated_value(
                                 &join_pointer(&ip, "subject"),
                                 "kernel-call-spiffe-subject-forbidden",
                                 "W6",
-                                "`declarations.calls[].subject` must not be a `spiffe://` subject; only `group:` role subjects (or `bearbeitung:`/`beteiligte:` row-read subjects for `project`/`records`/`holds`) are admitted (`SPEC.md` §8.4)",
+                                "`declarations.calls[].subject` must not be a `spiffe://` subject; only `group:` role subjects (or `bearbeitung:`/`beteiligte:` row-read subjects for `project`/`records`/`holds`/`signals`) are admitted (`SPEC.md` §8.4)",
                             );
                         } else if subj.starts_with("group:") && subj.len() > "group:".len() {
                             // Cross-file `validate.rs` checks exact `group:<groupScheme>`, factory, Stream, and role.
@@ -1592,7 +1648,7 @@ pub fn validate_kernel_generated_value(
                                     &join_pointer(&ip, "subject"),
                                     "kernel-call-invalid-subject",
                                     "W6",
-                                    "`bearbeitung:` and `beteiligte:` subjects in `declarations.calls` are admitted only for `project`, `records`, and `holds` (`SPEC.md` §8.4)",
+                                    "`bearbeitung:` and `beteiligte:` subjects in `declarations.calls` are admitted only for `project`, `records`, `holds`, and `signals` (`SPEC.md` §8.4)",
                                 );
                             }
                         } else {
@@ -1600,7 +1656,7 @@ pub fn validate_kernel_generated_value(
                                 &join_pointer(&ip, "subject"),
                                 "kernel-call-invalid-subject",
                                 "W6",
-                                "`declarations.calls[].subject` must use `group:<groupScheme>` (or `bearbeitung:`/`beteiligte:` for `project`/`records`/`holds`) (`SPEC.md` §8.4)",
+                                "`declarations.calls[].subject` must use `group:<groupScheme>` (or `bearbeitung:`/`beteiligte:` for `project`/`records`/`holds`/`signals`) (`SPEC.md` §8.4)",
                             );
                         }
                     }
@@ -1987,6 +2043,83 @@ fn is_valid_qualified_table_name(raw: &str) -> bool {
 
 fn is_trimmed_non_empty_printable(raw: &str) -> bool {
     !raw.is_empty() && raw == raw.trim() && !raw.bytes().any(|b| b.is_ascii_control())
+}
+
+fn validate_new_runs_section(
+    ctx: &mut EnterpriseValidatorCtx<'_>,
+    decl_obj: &Map<String, Value>,
+    declared_cap_versions: &BTreeMap<String, BTreeSet<String>>,
+) {
+    let ptr = "/declarations/new_runs";
+    let mut mentioned_caps = BTreeSet::new();
+    let mut has_new_runs_key = false;
+
+    if let Some(nr_val) = decl_obj.get("new_runs") {
+        has_new_runs_key = true;
+        if !nr_val.is_null() {
+            ctx.check_no_deep_null(nr_val, ptr);
+            if let Some(nr_map) = ctx.require_object(nr_val, ptr) {
+                for (cap, ver_val) in nr_map {
+                    let ep = join_pointer(ptr, cap);
+                    let key_ok = if is_trimmed_non_empty_printable(cap) {
+                        true
+                    } else {
+                        ctx.err_key(
+                            &ep,
+                            "schema-invalid-format",
+                            "schema",
+                            "`/declarations/new_runs` keys must be non-empty printable capability names with no leading or trailing whitespace",
+                        );
+                        false
+                    };
+                    let ver = ctx.as_trimmed_non_empty_string(ver_val, &ep);
+                    if key_ok {
+                        mentioned_caps.insert(cap.as_str());
+                        if let Some(ver_str) = ver {
+                            match declared_cap_versions.get(cap) {
+                                None => ctx.err_val(
+                                    &ep,
+                                    "kernel-new-runs-unknown-capability",
+                                    "W6",
+                                    format!(
+                                        "`declarations.new_runs.{cap}` references capability `{cap}` not declared in `declarations.capabilities[]` (`SPEC.md` §8.4, `nexus_v2` `N40b`)"
+                                    ),
+                                ),
+                                Some(versions) if !versions.contains(&ver_str) => ctx.err_val(
+                                    &ep,
+                                    "kernel-new-runs-unknown-version",
+                                    "W6",
+                                    format!(
+                                        "`declarations.new_runs.{cap}` selects version `{ver_str}` not declared for capability `{cap}` in `declarations.capabilities[]` (`SPEC.md` §8.4, `nexus_v2` `N40b`)"
+                                    ),
+                                ),
+                                Some(_) => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for (cap, versions) in declared_cap_versions {
+        if versions.len() > 1 && !mentioned_caps.contains(cap.as_str()) {
+            let err_ptr = if has_new_runs_key {
+                ptr
+            } else {
+                "/declarations/capabilities"
+            };
+            ctx.err_val(
+                err_ptr,
+                "kernel-new-runs-missing-capability",
+                "W6",
+                format!(
+                    "capability `{cap}` declares {} distinct versions in `declarations.capabilities[]` and must be named in `declarations.new_runs` (`SPEC.md` §8.4, `nexus_v2` `N40b`)",
+                    versions.len()
+                ),
+            );
+        }
+    }
 }
 
 fn validate_views_section(ctx: &mut EnterpriseValidatorCtx<'_>, views_val: &Value) {

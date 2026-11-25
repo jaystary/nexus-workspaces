@@ -1,0 +1,3932 @@
+{
+ "declarations": {
+  "adapters": {
+   "bestand-adapter": {
+    "at": "adapter.adapter-bestand-adapter.svc:8443",
+    "id": "spiffe://harbor.example/adapter/bestand-adapter"
+   }
+  },
+  "authority": {
+   "accounts": [
+    {
+     "id": "a9d3f6e0-1b2c-4d7a-8e5f-6c0b4a2d9e17",
+     "memberships": [
+      {
+       "from": "2026-11-01",
+       "record": "E-0",
+       "subject": "/harbor/unternehmen/mitglied",
+       "until": "2027-10-31"
+      },
+      {
+       "from": "2026-11-01",
+       "record": "E-0",
+       "subject": "/harbor/unternehmen/vertragsverantwortung",
+       "until": "2027-10-31"
+      },
+      {
+       "from": "2026-11-01",
+       "record": "E-0",
+       "subject": "beteiligte:vertragsverantwortung",
+       "until": "2027-10-31"
+      },
+      {
+       "from": "2026-11-01",
+       "record": "E-0",
+       "subject": "beteiligte:vertragsverantwortung-lesen@fachbereich-betrieb",
+       "until": "2027-10-31"
+      },
+      {
+       "from": "2026-11-01",
+       "record": "E-0",
+       "subject": "group:/harbor/unternehmen/mitglied",
+       "until": "2027-10-31"
+      }
+     ]
+    },
+    {
+     "id": "b8c1e5d9-3f7a-4b2e-9d6c-1a4f8e2b7c50",
+     "memberships": [
+      {
+       "from": "2026-11-01",
+       "record": "E-0",
+       "subject": "/harbor/unternehmen/leistungsmanagement",
+       "until": "2027-10-31"
+      },
+      {
+       "from": "2026-11-01",
+       "record": "E-0",
+       "subject": "/harbor/unternehmen/mitglied",
+       "until": "2027-10-31"
+      },
+      {
+       "from": "2026-11-01",
+       "record": "E-0",
+       "subject": "bearbeitung:leistungsanfrage",
+       "until": "2027-10-31"
+      },
+      {
+       "from": "2026-11-01",
+       "record": "E-0",
+       "subject": "bearbeitung:vertragsfrist",
+       "until": "2027-10-31"
+      },
+      {
+       "from": "2026-11-01",
+       "record": "E-0",
+       "subject": "group:/harbor/unternehmen/mitglied",
+       "until": "2027-10-31"
+      }
+     ]
+    },
+    {
+     "id": "c2e8a4b6-7d1f-4a3c-b9e0-5f6d2c8a1b43",
+     "memberships": [
+      {
+       "from": "2026-11-01",
+       "record": "E-0",
+       "subject": "/harbor/unternehmen/lead",
+       "until": "2027-10-31"
+      },
+      {
+       "from": "2026-11-01",
+       "record": "E-0",
+       "subject": "group:/harbor/unternehmen/lead",
+       "until": "2027-10-31"
+      }
+     ]
+    },
+    {
+     "id": "e4b7c1d2-5a3f-4c8e-9b6d-2f1a0c7e3b58",
+     "memberships": [
+      {
+       "from": "2026-11-01",
+       "record": "E-0",
+       "subject": "/harbor/unternehmen/leistungsmanagement",
+       "until": "2027-10-31"
+      },
+      {
+       "from": "2026-11-01",
+       "record": "E-0",
+       "subject": "/harbor/unternehmen/mitglied",
+       "until": "2027-10-31"
+      },
+      {
+       "from": "2026-11-01",
+       "record": "E-0",
+       "subject": "bearbeitung:leistungsanfrage",
+       "until": "2027-10-31"
+      },
+      {
+       "from": "2026-11-01",
+       "record": "E-0",
+       "subject": "bearbeitung:vertragsfrist",
+       "until": "2027-10-31"
+      },
+      {
+       "from": "2026-11-01",
+       "record": "E-0",
+       "subject": "group:/harbor/unternehmen/mitglied",
+       "until": "2027-10-31"
+      }
+     ]
+    },
+    {
+     "id": "f6a2c8e4-9b3d-4e1f-8c7a-0d5b2e6f9a31",
+     "memberships": [
+      {
+       "from": "2026-11-01",
+       "record": "E-0",
+       "subject": "/harbor/unternehmen/mitglied",
+       "until": "2027-10-31"
+      },
+      {
+       "from": "2026-11-01",
+       "record": "E-0",
+       "subject": "group:/harbor/unternehmen/mitglied",
+       "until": "2027-10-31"
+      },
+      {
+       "from": "2027-02-01",
+       "record": "E-0",
+       "subject": "/harbor/unternehmen/vertragsverantwortung",
+       "until": "2027-10-31"
+      },
+      {
+       "from": "2027-02-01",
+       "record": "E-0",
+       "subject": "beteiligte:vertragsverantwortung",
+       "until": "2027-10-31"
+      },
+      {
+       "from": "2027-02-01",
+       "record": "E-0",
+       "subject": "beteiligte:vertragsverantwortung-lesen@fachbereich-betrieb",
+       "until": "2027-10-31"
+      }
+     ]
+    }
+   ],
+   "capabilities": [
+    {
+     "accepts": [],
+     "class": 2,
+     "class_bound": 2,
+     "edges": [
+      {
+       "state": "eintragen",
+       "to": "leistungsanfrage"
+      }
+     ],
+     "id": "vertragsfrist",
+     "results": [],
+     "run": "capability:vertragsfrist"
+    },
+    {
+     "accepts": [
+      {
+       "action": "read",
+       "from": "vertragsfrist",
+       "object_type": "ex:Leistungsvereinbarung"
+      }
+     ],
+     "class": 0,
+     "class_bound": 2,
+     "edges": [],
+     "id": "leistungsanfrage",
+     "results": [],
+     "run": "capability:leistungsanfrage"
+    }
+   ],
+   "groups": [
+    {
+     "group": "group:/harbor/unternehmen/leistungsmanagement",
+     "subject": "bearbeitung:leistungsanfrage"
+    },
+    {
+     "group": "group:/harbor/unternehmen/leistungsmanagement",
+     "subject": "bearbeitung:vertragsfrist"
+    },
+    {
+     "group": "group:/harbor/unternehmen/vertragsverantwortung",
+     "subject": "beteiligte:vertragsverantwortung"
+    },
+    {
+     "group": "group:/harbor/unternehmen/vertragsverantwortung",
+     "subject": "beteiligte:vertragsverantwortung-lesen@fachbereich-betrieb"
+    }
+   ],
+   "limits": [],
+   "longest_term": 365,
+   "rows": [
+    {
+     "action": "AnswerHold",
+     "capability": "vertragsfrist",
+     "class": 2,
+     "kind": "answer",
+     "object_type": "unbekannt",
+     "row_rule": "",
+     "state": "entscheidung",
+     "subject": "beteiligte:vertragsverantwortung",
+     "way": "passage"
+    },
+    {
+     "action": "StartCapability",
+     "capability": "leistungsanfrage",
+     "class": 2,
+     "kind": "start",
+     "object_type": "unbekannt",
+     "row_rule": "",
+     "state": "start",
+     "subject": "bearbeitung:leistungsanfrage",
+     "way": "passage"
+    },
+    {
+     "action": "StartCapability",
+     "capability": "vertragsfrist",
+     "class": 2,
+     "kind": "start",
+     "object_type": "unbekannt",
+     "row_rule": "",
+     "state": "start",
+     "subject": "bearbeitung:vertragsfrist",
+     "way": "passage"
+    },
+    {
+     "action": "StartCapability",
+     "capability": "vertragsfrist",
+     "class": 2,
+     "kind": "start",
+     "object_type": "unbekannt",
+     "row_rule": "",
+     "state": "start",
+     "subject": "beteiligte:vertragsverantwortung",
+     "way": "passage"
+    },
+    {
+     "action": "StartCapability",
+     "capability": "vertragsfrist",
+     "class": 2,
+     "kind": "start",
+     "object_type": "unbekannt",
+     "row_rule": "",
+     "state": "start",
+     "subject": "beteiligte:vertragsverantwortung-lesen@fachbereich-betrieb",
+     "way": "passage"
+    },
+    {
+     "action": "read",
+     "capability": "leistungsanfrage",
+     "class": 2,
+     "object_type": "ex:Leistungsvereinbarung",
+     "row_rule": "(ctx.lauf_fall != null || ctx.lauf_einheit != null) && ctx.lauf_person == null && (ctx.lauf_fall == null || (ctx.lauf_fall != null && row.fall == ctx.lauf_fall)) && (ctx.lauf_einheit == null || (ctx.lauf_einheit != null && row.einheit == ctx.lauf_einheit))",
+     "state": "",
+     "subject": "bearbeitung:leistungsanfrage",
+     "way": "passage"
+    },
+    {
+     "action": "read",
+     "capability": "vertragsfrist",
+     "class": 2,
+     "object_type": "ex:Leistungsvereinbarung",
+     "row_rule": "(ctx.lauf_fall != null || ctx.lauf_einheit != null) && ctx.lauf_person == null && (ctx.lauf_fall == null || (ctx.lauf_fall != null && row.fall == ctx.lauf_fall)) && (ctx.lauf_einheit == null || (ctx.lauf_einheit != null && row.einheit == ctx.lauf_einheit))",
+     "state": "liest",
+     "subject": "capability:vertragsfrist",
+     "way": "passage"
+    },
+    {
+     "action": "read",
+     "capability": "vertragsfrist",
+     "class": 2,
+     "object_type": "ex:Leistungsvereinbarung",
+     "row_rule": "(ctx.lauf_fall != null || ctx.lauf_einheit != null) && ctx.lauf_person == null && (ctx.lauf_fall == null || (ctx.lauf_fall != null && row.fall == ctx.lauf_fall)) && (ctx.lauf_einheit == null || (ctx.lauf_einheit != null && row.einheit == ctx.lauf_einheit))",
+     "state": "liest-erneut",
+     "subject": "capability:vertragsfrist",
+     "way": "passage"
+    },
+    {
+     "action": "read",
+     "capability": "vertragsfrist",
+     "class": 2,
+     "object_type": "ex:Leistungsvereinbarung",
+     "row_rule": "row.einheit in [\"fachbereich-betrieb\"]",
+     "state": "",
+     "subject": "beteiligte:vertragsverantwortung-lesen@fachbereich-betrieb",
+     "way": "passage"
+    },
+    {
+     "action": "use",
+     "capability": "vertragsfrist",
+     "class": 2,
+     "object_type": "leistungsanfrage",
+     "row_rule": "",
+     "state": "eintragen",
+     "subject": "bearbeitung:vertragsfrist",
+     "way": "passage"
+    },
+    {
+     "action": "use",
+     "capability": "vertragsfrist",
+     "class": 2,
+     "object_type": "leistungsanfrage",
+     "row_rule": "",
+     "state": "eintragen",
+     "subject": "capability:vertragsfrist",
+     "way": "passage"
+    }
+   ]
+  },
+  "bindings": [
+   {
+    "backends": [
+     {
+      "adapter": "bestand-adapter",
+      "level": 0
+     }
+    ],
+    "contract": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+    "failure": {
+     "retry": {
+      "max": 1
+     },
+     "timeout": 2000
+    },
+    "level": 0,
+    "name": "leistungsanfrage-bestand",
+    "system": "leistungsanfrage",
+    "types": [
+     {
+      "class": 2,
+      "read": true,
+      "type": "ex:Leistungsvereinbarung"
+     }
+    ]
+   }
+  ],
+  "calls": [
+   {
+    "call": "budgets",
+    "capability": "",
+    "object_type": "harbor",
+    "subject": "group:/harbor/unternehmen/engineer",
+    "tasks": [
+     "c-leistungsanfrage",
+     "c-vertragsfrist"
+    ]
+   },
+   {
+    "call": "budgets",
+    "capability": "",
+    "object_type": "harbor",
+    "subject": "group:/harbor/unternehmen/fachbereich",
+    "tasks": [
+     "c-leistungsanfrage",
+     "c-vertragsfrist"
+    ]
+   },
+   {
+    "call": "budgets",
+    "capability": "",
+    "object_type": "harbor",
+    "subject": "group:/harbor/unternehmen/factory-lead",
+    "tasks": [
+     "c-leistungsanfrage",
+     "c-vertragsfrist"
+    ]
+   },
+   {
+    "call": "budgets",
+    "capability": "",
+    "object_type": "harbor",
+    "subject": "group:/harbor/unternehmen/governance",
+    "tasks": [
+     "c-leistungsanfrage",
+     "c-vertragsfrist"
+    ]
+   },
+   {
+    "call": "budgets",
+    "capability": "",
+    "object_type": "harbor",
+    "subject": "group:/harbor/unternehmen/lead",
+    "tasks": [
+     "c-leistungsanfrage",
+     "c-vertragsfrist"
+    ]
+   },
+   {
+    "call": "budgets",
+    "capability": "",
+    "object_type": "harbor",
+    "subject": "group:/harbor/unternehmen/mitglied",
+    "tasks": [
+     "c-leistungsanfrage",
+     "c-vertragsfrist"
+    ]
+   },
+   {
+    "call": "fold",
+    "capability": "leistungsanfrage",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/engineer"
+   },
+   {
+    "call": "fold",
+    "capability": "leistungsanfrage",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/fachbereich"
+   },
+   {
+    "call": "fold",
+    "capability": "leistungsanfrage",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/gate-owner"
+   },
+   {
+    "call": "fold",
+    "capability": "leistungsanfrage",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/governance"
+   },
+   {
+    "call": "fold",
+    "capability": "leistungsanfrage",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/incident-lead"
+   },
+   {
+    "call": "fold",
+    "capability": "leistungsanfrage",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/lead"
+   },
+   {
+    "call": "fold",
+    "capability": "leistungsanfrage",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/prozessverantwortliche"
+   },
+   {
+    "call": "fold",
+    "capability": "vertragsfrist",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/engineer"
+   },
+   {
+    "call": "fold",
+    "capability": "vertragsfrist",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/fachbereich"
+   },
+   {
+    "call": "fold",
+    "capability": "vertragsfrist",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/gate-owner"
+   },
+   {
+    "call": "fold",
+    "capability": "vertragsfrist",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/governance"
+   },
+   {
+    "call": "fold",
+    "capability": "vertragsfrist",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/incident-lead"
+   },
+   {
+    "call": "fold",
+    "capability": "vertragsfrist",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/lead"
+   },
+   {
+    "call": "fold",
+    "capability": "vertragsfrist",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/prozessverantwortliche"
+   },
+   {
+    "call": "holds",
+    "capability": "",
+    "object_type": "harbor",
+    "subject": "bearbeitung:leistungsanfrage"
+   },
+   {
+    "call": "holds",
+    "capability": "",
+    "object_type": "harbor",
+    "subject": "bearbeitung:vertragsfrist"
+   },
+   {
+    "call": "holds",
+    "capability": "",
+    "object_type": "harbor",
+    "subject": "beteiligte:vertragsverantwortung"
+   },
+   {
+    "call": "holds",
+    "capability": "",
+    "object_type": "harbor",
+    "subject": "beteiligte:vertragsverantwortung-lesen@fachbereich-betrieb"
+   },
+   {
+    "call": "holds",
+    "capability": "",
+    "object_type": "harbor",
+    "subject": "group:/harbor/unternehmen/engineer"
+   },
+   {
+    "call": "holds",
+    "capability": "",
+    "object_type": "harbor",
+    "subject": "group:/harbor/unternehmen/fachbereich"
+   },
+   {
+    "call": "holds",
+    "capability": "",
+    "object_type": "harbor",
+    "subject": "group:/harbor/unternehmen/factory-lead"
+   },
+   {
+    "call": "holds",
+    "capability": "",
+    "object_type": "harbor",
+    "subject": "group:/harbor/unternehmen/governance"
+   },
+   {
+    "call": "holds",
+    "capability": "",
+    "object_type": "harbor",
+    "subject": "group:/harbor/unternehmen/lead"
+   },
+   {
+    "call": "mode",
+    "capability": "",
+    "object_type": "harbor",
+    "subject": "group:/harbor/unternehmen/engineer"
+   },
+   {
+    "call": "mode",
+    "capability": "",
+    "object_type": "harbor",
+    "subject": "group:/harbor/unternehmen/fachbereich"
+   },
+   {
+    "call": "mode",
+    "capability": "",
+    "object_type": "harbor",
+    "subject": "group:/harbor/unternehmen/factory-lead"
+   },
+   {
+    "call": "mode",
+    "capability": "",
+    "object_type": "harbor",
+    "subject": "group:/harbor/unternehmen/gate-owner"
+   },
+   {
+    "call": "mode",
+    "capability": "",
+    "object_type": "harbor",
+    "subject": "group:/harbor/unternehmen/governance"
+   },
+   {
+    "call": "mode",
+    "capability": "",
+    "object_type": "harbor",
+    "subject": "group:/harbor/unternehmen/incident-lead"
+   },
+   {
+    "call": "mode",
+    "capability": "",
+    "object_type": "harbor",
+    "subject": "group:/harbor/unternehmen/lead"
+   },
+   {
+    "call": "mode",
+    "capability": "",
+    "object_type": "harbor",
+    "subject": "group:/harbor/unternehmen/mitglied"
+   },
+   {
+    "call": "mode",
+    "capability": "",
+    "object_type": "harbor",
+    "subject": "group:/harbor/unternehmen/stewards"
+   },
+   {
+    "call": "pause",
+    "capability": "leistungsanfrage",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/engineer"
+   },
+   {
+    "call": "pause",
+    "capability": "leistungsanfrage",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/lead"
+   },
+   {
+    "call": "pause",
+    "capability": "vertragsfrist",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/engineer"
+   },
+   {
+    "call": "pause",
+    "capability": "vertragsfrist",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/lead"
+   },
+   {
+    "call": "project",
+    "capability": "leistungsanfrage",
+    "object_type": "",
+    "subject": "bearbeitung:leistungsanfrage"
+   },
+   {
+    "call": "project",
+    "capability": "leistungsanfrage",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/engineer"
+   },
+   {
+    "call": "project",
+    "capability": "leistungsanfrage",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/fachbereich"
+   },
+   {
+    "call": "project",
+    "capability": "leistungsanfrage",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/gate-owner"
+   },
+   {
+    "call": "project",
+    "capability": "leistungsanfrage",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/governance"
+   },
+   {
+    "call": "project",
+    "capability": "leistungsanfrage",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/incident-lead"
+   },
+   {
+    "call": "project",
+    "capability": "leistungsanfrage",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/lead"
+   },
+   {
+    "call": "project",
+    "capability": "leistungsanfrage",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/prozessverantwortliche"
+   },
+   {
+    "call": "project",
+    "capability": "vertragsfrist",
+    "object_type": "",
+    "subject": "bearbeitung:vertragsfrist"
+   },
+   {
+    "call": "project",
+    "capability": "vertragsfrist",
+    "object_type": "",
+    "subject": "beteiligte:vertragsverantwortung"
+   },
+   {
+    "call": "project",
+    "capability": "vertragsfrist",
+    "object_type": "",
+    "subject": "beteiligte:vertragsverantwortung-lesen@fachbereich-betrieb"
+   },
+   {
+    "call": "project",
+    "capability": "vertragsfrist",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/engineer"
+   },
+   {
+    "call": "project",
+    "capability": "vertragsfrist",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/fachbereich"
+   },
+   {
+    "call": "project",
+    "capability": "vertragsfrist",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/gate-owner"
+   },
+   {
+    "call": "project",
+    "capability": "vertragsfrist",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/governance"
+   },
+   {
+    "call": "project",
+    "capability": "vertragsfrist",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/incident-lead"
+   },
+   {
+    "call": "project",
+    "capability": "vertragsfrist",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/lead"
+   },
+   {
+    "call": "project",
+    "capability": "vertragsfrist",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/prozessverantwortliche"
+   },
+   {
+    "call": "records",
+    "capability": "leistungsanfrage",
+    "object_type": "",
+    "subject": "bearbeitung:leistungsanfrage"
+   },
+   {
+    "call": "records",
+    "capability": "leistungsanfrage",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/engineer"
+   },
+   {
+    "call": "records",
+    "capability": "leistungsanfrage",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/fachbereich"
+   },
+   {
+    "call": "records",
+    "capability": "leistungsanfrage",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/gate-owner"
+   },
+   {
+    "call": "records",
+    "capability": "leistungsanfrage",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/governance"
+   },
+   {
+    "call": "records",
+    "capability": "leistungsanfrage",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/incident-lead"
+   },
+   {
+    "call": "records",
+    "capability": "leistungsanfrage",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/lead"
+   },
+   {
+    "call": "records",
+    "capability": "leistungsanfrage",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/prozessverantwortliche"
+   },
+   {
+    "call": "records",
+    "capability": "vertragsfrist",
+    "object_type": "",
+    "subject": "bearbeitung:vertragsfrist"
+   },
+   {
+    "call": "records",
+    "capability": "vertragsfrist",
+    "object_type": "",
+    "subject": "beteiligte:vertragsverantwortung"
+   },
+   {
+    "call": "records",
+    "capability": "vertragsfrist",
+    "object_type": "",
+    "subject": "beteiligte:vertragsverantwortung-lesen@fachbereich-betrieb"
+   },
+   {
+    "call": "records",
+    "capability": "vertragsfrist",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/engineer"
+   },
+   {
+    "call": "records",
+    "capability": "vertragsfrist",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/fachbereich"
+   },
+   {
+    "call": "records",
+    "capability": "vertragsfrist",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/gate-owner"
+   },
+   {
+    "call": "records",
+    "capability": "vertragsfrist",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/governance"
+   },
+   {
+    "call": "records",
+    "capability": "vertragsfrist",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/incident-lead"
+   },
+   {
+    "call": "records",
+    "capability": "vertragsfrist",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/lead"
+   },
+   {
+    "call": "records",
+    "capability": "vertragsfrist",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/prozessverantwortliche"
+   },
+   {
+    "call": "release-history",
+    "capability": "leistungsanfrage",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/engineer"
+   },
+   {
+    "call": "release-history",
+    "capability": "leistungsanfrage",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/fachbereich"
+   },
+   {
+    "call": "release-history",
+    "capability": "leistungsanfrage",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/gate-owner"
+   },
+   {
+    "call": "release-history",
+    "capability": "leistungsanfrage",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/governance"
+   },
+   {
+    "call": "release-history",
+    "capability": "leistungsanfrage",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/incident-lead"
+   },
+   {
+    "call": "release-history",
+    "capability": "leistungsanfrage",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/lead"
+   },
+   {
+    "call": "release-history",
+    "capability": "leistungsanfrage",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/prozessverantwortliche"
+   },
+   {
+    "call": "release-history",
+    "capability": "vertragsfrist",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/engineer"
+   },
+   {
+    "call": "release-history",
+    "capability": "vertragsfrist",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/fachbereich"
+   },
+   {
+    "call": "release-history",
+    "capability": "vertragsfrist",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/gate-owner"
+   },
+   {
+    "call": "release-history",
+    "capability": "vertragsfrist",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/governance"
+   },
+   {
+    "call": "release-history",
+    "capability": "vertragsfrist",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/incident-lead"
+   },
+   {
+    "call": "release-history",
+    "capability": "vertragsfrist",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/lead"
+   },
+   {
+    "call": "release-history",
+    "capability": "vertragsfrist",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/prozessverantwortliche"
+   },
+   {
+    "call": "resume",
+    "capability": "leistungsanfrage",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/engineer"
+   },
+   {
+    "call": "resume",
+    "capability": "leistungsanfrage",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/lead"
+   },
+   {
+    "call": "resume",
+    "capability": "vertragsfrist",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/engineer"
+   },
+   {
+    "call": "resume",
+    "capability": "vertragsfrist",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/lead"
+   },
+   {
+    "call": "signals",
+    "capability": "",
+    "object_type": "harbor",
+    "subject": "bearbeitung:leistungsanfrage"
+   },
+   {
+    "call": "signals",
+    "capability": "",
+    "object_type": "harbor",
+    "subject": "bearbeitung:vertragsfrist"
+   },
+   {
+    "call": "signals",
+    "capability": "",
+    "object_type": "harbor",
+    "subject": "beteiligte:vertragsverantwortung"
+   },
+   {
+    "call": "signals",
+    "capability": "",
+    "object_type": "harbor",
+    "subject": "beteiligte:vertragsverantwortung-lesen@fachbereich-betrieb"
+   },
+   {
+    "call": "signals",
+    "capability": "",
+    "object_type": "harbor",
+    "subject": "group:/harbor/unternehmen/engineer"
+   },
+   {
+    "call": "signals",
+    "capability": "",
+    "object_type": "harbor",
+    "subject": "group:/harbor/unternehmen/fachbereich"
+   },
+   {
+    "call": "signals",
+    "capability": "",
+    "object_type": "harbor",
+    "subject": "group:/harbor/unternehmen/gate-owner"
+   },
+   {
+    "call": "signals",
+    "capability": "",
+    "object_type": "harbor",
+    "subject": "group:/harbor/unternehmen/governance"
+   },
+   {
+    "call": "signals",
+    "capability": "",
+    "object_type": "harbor",
+    "subject": "group:/harbor/unternehmen/incident-lead"
+   },
+   {
+    "call": "signals",
+    "capability": "",
+    "object_type": "harbor",
+    "subject": "group:/harbor/unternehmen/lead"
+   },
+   {
+    "call": "signals",
+    "capability": "",
+    "object_type": "harbor",
+    "subject": "group:/harbor/unternehmen/prozessverantwortliche"
+   },
+   {
+    "call": "stop",
+    "capability": "leistungsanfrage",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/engineer"
+   },
+   {
+    "call": "stop",
+    "capability": "leistungsanfrage",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/gate-owner"
+   },
+   {
+    "call": "stop",
+    "capability": "leistungsanfrage",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/incident-lead"
+   },
+   {
+    "call": "stop",
+    "capability": "leistungsanfrage",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/lead"
+   },
+   {
+    "call": "stop",
+    "capability": "vertragsfrist",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/engineer"
+   },
+   {
+    "call": "stop",
+    "capability": "vertragsfrist",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/gate-owner"
+   },
+   {
+    "call": "stop",
+    "capability": "vertragsfrist",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/incident-lead"
+   },
+   {
+    "call": "stop",
+    "capability": "vertragsfrist",
+    "object_type": "",
+    "subject": "group:/harbor/unternehmen/lead"
+   },
+   {
+    "call": "stream-open",
+    "capability": "",
+    "object_type": "harbor",
+    "subject": "group:/harbor/unternehmen/engineer"
+   },
+   {
+    "call": "stream-open",
+    "capability": "",
+    "object_type": "harbor",
+    "subject": "group:/harbor/unternehmen/fachbereich"
+   },
+   {
+    "call": "stream-open",
+    "capability": "",
+    "object_type": "harbor",
+    "subject": "group:/harbor/unternehmen/factory-lead"
+   },
+   {
+    "call": "stream-open",
+    "capability": "",
+    "object_type": "harbor",
+    "subject": "group:/harbor/unternehmen/gate-owner"
+   },
+   {
+    "call": "stream-open",
+    "capability": "",
+    "object_type": "harbor",
+    "subject": "group:/harbor/unternehmen/governance"
+   },
+   {
+    "call": "stream-open",
+    "capability": "",
+    "object_type": "harbor",
+    "subject": "group:/harbor/unternehmen/incident-lead"
+   },
+   {
+    "call": "stream-open",
+    "capability": "",
+    "object_type": "harbor",
+    "subject": "group:/harbor/unternehmen/lead"
+   },
+   {
+    "call": "stream-open",
+    "capability": "",
+    "object_type": "harbor",
+    "subject": "group:/harbor/unternehmen/mitglied"
+   },
+   {
+    "call": "stream-open",
+    "capability": "",
+    "object_type": "harbor",
+    "subject": "group:/harbor/unternehmen/stewards"
+   }
+  ],
+  "capabilities": [
+   {
+    "attempts": 3,
+    "carrier": "dispatch/1",
+    "consent": {
+     "roles": [],
+     "window": 3600000
+    },
+    "declaration": {
+     "calls_per_run": 200,
+     "contract": "decide/v1",
+     "objects": [],
+     "output": true,
+     "rule_tables": [],
+     "run_data": {
+      "additionalProperties": false,
+      "description": "The start input as it came.",
+      "properties": {
+       "eingabe": {
+        "type": "object"
+       }
+      },
+      "required": [
+       "eingabe"
+      ],
+      "type": "object"
+     },
+     "run_data_bytes": 65536,
+     "states": {
+      "verlaengert": {
+       "kind": "end"
+      }
+     },
+     "stock": [],
+     "transitions": [
+      [
+       "start",
+       "started",
+       "",
+       "verlaengert"
+      ]
+     ]
+    },
+    "name": "leistungsanfrage",
+    "table": {
+     "start": [
+      {
+       "event": "started",
+       "to": "verlaengert"
+      }
+     ],
+     "states": {
+      "verlaengert": {
+       "instruction": {
+        "kind": "done",
+        "result": {
+         "eingabe": {
+          "$": "/event/input"
+         },
+         "ergebnis": "verlaengert"
+        }
+       },
+       "next": [],
+       "runData": {
+        "eingabe": {
+         "$": "/event/input"
+        }
+       }
+      }
+     }
+    },
+    "version": "7.0.0"
+   },
+   {
+    "attempts": 3,
+    "carrier": "dispatch/1",
+    "consent": {
+     "roles": [],
+     "window": 3600000
+    },
+    "declaration": {
+     "calls_per_run": 200,
+     "contract": "decide/v1",
+     "objects": [],
+     "output": {
+      "additionalProperties": false,
+      "description": "The result, which names the version that ended the run; so its declaration differs from 7.0.0's, as the node requires of two versions side by side (N40b).",
+      "properties": {
+       "eingabe": {
+        "type": "object"
+       },
+       "ergebnis": {
+        "enum": [
+         "verlaengert"
+        ],
+        "type": "string"
+       },
+       "fassung": {
+        "enum": [
+         "7.1.0"
+        ],
+        "type": "string"
+       }
+      },
+      "required": [
+       "ergebnis",
+       "fassung",
+       "eingabe"
+      ],
+      "type": "object"
+     },
+     "rule_tables": [],
+     "run_data": {
+      "additionalProperties": false,
+      "description": "The start input as it came.",
+      "properties": {
+       "eingabe": {
+        "type": "object"
+       }
+      },
+      "required": [
+       "eingabe"
+      ],
+      "type": "object"
+     },
+     "run_data_bytes": 65536,
+     "states": {
+      "verlaengert": {
+       "kind": "end"
+      }
+     },
+     "stock": [],
+     "transitions": [
+      [
+       "start",
+       "started",
+       "",
+       "verlaengert"
+      ]
+     ]
+    },
+    "name": "leistungsanfrage",
+    "table": {
+     "start": [
+      {
+       "event": "started",
+       "to": "verlaengert"
+      }
+     ],
+     "states": {
+      "verlaengert": {
+       "instruction": {
+        "kind": "done",
+        "result": {
+         "eingabe": {
+          "$": "/event/input"
+         },
+         "ergebnis": "verlaengert",
+         "fassung": "7.1.0"
+        }
+       },
+       "next": [],
+       "runData": {
+        "eingabe": {
+         "$": "/event/input"
+        }
+       }
+      }
+     }
+    },
+    "version": "7.1.0"
+   },
+   {
+    "attempts": 3,
+    "carrier": "dispatch/1",
+    "consent": {
+     "roles": [
+      "/harbor/unternehmen/leistungsmanagement"
+     ],
+     "window": 3600000
+    },
+    "declaration": {
+     "calls_per_run": 200,
+     "contract": "decide/v1",
+     "objects": [
+      {
+       "states": [
+        "liest",
+        "liest-erneut"
+       ],
+       "type": "ex:Leistungsvereinbarung"
+      }
+     ],
+     "output": {
+      "additionalProperties": false,
+      "description": "(Vorschlag) Die Entscheidung über eine Vereinbarung mit Stichtag und der gelesenen Revision.",
+      "properties": {
+       "entscheidung": {
+        "description": "Die Option der Antwort; null, wenn niemand antwortete. Nie eine Person.",
+        "enum": [
+         "verlaengern",
+         "kuendigen",
+         "nichts",
+         null
+        ],
+        "type": [
+         "string",
+         "null"
+        ]
+       },
+       "ergebnis": {
+        "description": "Das erklärte Ende, in dem der Lauf steht; gekuendigt, verlaengert, veraltet und nicht-eingetragen nennen das Ende von leistungsanfrage.",
+        "enum": [
+         "gekuendigt",
+         "verlaengert",
+         "unveraendert",
+         "ausgelaufen",
+         "frist-verpasst",
+         "veraltet",
+         "verweigert",
+         "abgelehnt",
+         "nicht-eingetragen"
+        ],
+        "type": "string"
+       },
+       "kuendigungsstichtag": {
+        "description": "Letzter Tag, an dem eine Kündigung zugehen muss; null vor der Auswertung von de/vertragsfrist/frist.",
+        "type": [
+         "string",
+         "null"
+        ]
+       },
+       "leistungsvereinbarung": {
+        "description": "Schlüssel der Leistungsvereinbarung im Bestand von leistungsanfrage.",
+        "type": "string"
+       },
+       "revision": {
+        "description": "Revision der zuletzt gelesenen Vereinbarung; null, wenn nie gelesen.",
+        "type": [
+         "string",
+         "null"
+        ]
+       }
+      },
+      "required": [
+       "ergebnis",
+       "leistungsvereinbarung",
+       "revision",
+       "kuendigungsstichtag",
+       "entscheidung"
+      ],
+      "type": "object"
+     },
+     "rule_tables": [
+      {
+       "digest": "sha256:c983b4a1538352f1a395d61361ba54b1c555dec1f999f8d965bc3984c83908bc",
+       "name": "de/vertragsfrist/frist",
+       "version": "2.0.0"
+      },
+      {
+       "digest": "sha256:fdd549c8552239ba73b81a859e7130bdb570489ba6123a0a71b544aa1da1144c",
+       "name": "betrieb/vertragsfrist/erinnerung",
+       "version": "2.0.0"
+      },
+      {
+       "digest": "sha256:fdd549c8552239ba73b81a859e7130bdb570489ba6123a0a71b544aa1da1144c",
+       "name": "betrieb/vertragsfrist/holdfrist",
+       "version": "2.0.0"
+      },
+      {
+       "digest": "sha256:fdd549c8552239ba73b81a859e7130bdb570489ba6123a0a71b544aa1da1144c",
+       "name": "betrieb/vertragsfrist/eintrag",
+       "version": "2.0.0"
+      }
+     ],
+     "run_data": {
+      "additionalProperties": false,
+      "description": "(Vorschlag) Was der Lauf von Aufruf zu Aufruf trägt, jeder Wert eine Kopie aus der Anfrage: die Eingabe, die gelesene Revision und die Vertragsdaten, das Ergebnis von de/vertragsfrist/frist mit seinem Kündigungsstichtag und die Entscheidung. Jedes Feld steht ab dem ersten Zustand, null, solange es keinen Wert hat.",
+      "properties": {
+       "entscheidung": {
+        "description": "Die Option der Antwort; null davor. Nie eine Person.",
+        "enum": [
+         "verlaengern",
+         "kuendigen",
+         "nichts",
+         null
+        ],
+        "type": [
+         "string",
+         "null"
+        ]
+       },
+       "frist": {
+        "additionalProperties": false,
+        "description": "Das Ergebnis von de/vertragsfrist/frist (Hauptversion 2), unverändert; null vor der ersten Auswertung.",
+        "properties": {
+         "kuendigungsstichtag": {
+          "description": "Letzter Tag, an dem eine Kündigung zugehen muss.",
+          "type": "string"
+         },
+         "verlaengertesEnde": {
+          "description": "Ende der Laufzeit nach einer Verlängerung um die Verlängerungsdauer.",
+          "type": "string"
+         },
+         "wirksamkeitstermin": {
+          "description": "Termin, zu dem eine Kündigung wirkt.",
+          "type": "string"
+         }
+        },
+        "required": [
+         "wirksamkeitstermin",
+         "kuendigungsstichtag"
+        ],
+        "type": [
+         "object",
+         "null"
+        ]
+       },
+       "kuendigungsstichtag": {
+        "description": "Der Kündigungsstichtag aus frist, für das Ergebnis des Laufs; null vor der Auswertung.",
+        "type": [
+         "string",
+         "null"
+        ]
+       },
+       "leistungsvereinbarung": {
+        "description": "Schlüssel der Leistungsvereinbarung im Bestand von leistungsanfrage.",
+        "type": "string"
+       },
+       "revision": {
+        "description": "Revision der zuletzt gelesenen Vereinbarung, der Zähler, den leistungsanfrage verlangt; null vor dem ersten Lesen.",
+        "type": [
+         "string",
+         "null"
+        ]
+       },
+       "vertragsdaten": {
+        "additionalProperties": false,
+        "description": "Die gelesenen Fristfelder der Vereinbarung, ungeprüft: de/vertragsfrist/frist prüft sie, und eine ungültige Vereinbarung hält den Lauf dort (evaluate-invalid-facts); null vor dem ersten Lesen.",
+        "properties": {
+         "autoVerlaengerung": {
+          "description": "Ob der Vertrag sich ohne Kündigung verlängert."
+         },
+         "kuendigungsfrist": {
+          "description": "Frist, mit der vor dem Termin gekündigt werden muss."
+         },
+         "laufzeitEnde": {
+          "description": "Letzter Tag der Laufzeit des Vertrags."
+         },
+         "stichtagRegel": {
+          "description": "Zu welchem Termin gekündigt werden kann: beliebig, monatsende oder quartalsende."
+         },
+         "verlaengerungsdauer": {
+          "description": "Um wie viel sich der Vertrag verlängert; null ohne automatische Verlängerung."
+         }
+        },
+        "required": [
+         "laufzeitEnde",
+         "kuendigungsfrist",
+         "stichtagRegel",
+         "autoVerlaengerung",
+         "verlaengerungsdauer"
+        ],
+        "type": [
+         "object",
+         "null"
+        ]
+       },
+       "vorlaufTage": {
+        "description": "Tage vor dem Kündigungsstichtag, an denen gefragt wird.",
+        "maximum": 60,
+        "minimum": 5,
+        "type": "integer"
+       }
+      },
+      "required": [
+       "leistungsvereinbarung",
+       "vorlaufTage",
+       "revision",
+       "vertragsdaten",
+       "frist",
+       "kuendigungsstichtag",
+       "entscheidung"
+      ],
+      "type": "object"
+     },
+     "run_data_bytes": 65536,
+     "states": {
+      "abgelehnt": {
+       "kind": "end"
+      },
+      "ausgelaufen": {
+       "kind": "end"
+      },
+      "eintragen": {
+       "edge": "leistungsanfrage",
+       "kind": "use"
+      },
+      "entscheidung": {
+       "kind": "ask",
+       "roles": [
+        "/harbor/unternehmen/vertragsverantwortung"
+       ]
+      },
+      "frist-verpasst": {
+       "kind": "end"
+      },
+      "gekuendigt": {
+       "kind": "end"
+      },
+      "liest": {
+       "kind": "read"
+      },
+      "liest-erneut": {
+       "kind": "read"
+      },
+      "nicht-eingetragen": {
+       "kind": "end"
+      },
+      "prueft-eintrag": {
+       "kind": "evaluate"
+      },
+      "prueft-erinnerung": {
+       "kind": "evaluate"
+      },
+      "prueft-frist": {
+       "kind": "evaluate"
+      },
+      "prueft-frist-ohne-verlaengerung": {
+       "kind": "evaluate"
+      },
+      "prueft-hold": {
+       "kind": "evaluate"
+      },
+      "unveraendert": {
+       "kind": "end"
+      },
+      "veraltet": {
+       "kind": "end"
+      },
+      "verlaengert": {
+       "kind": "end"
+      },
+      "verweigert": {
+       "kind": "end"
+      },
+      "wartet": {
+       "kind": "wait"
+      }
+     },
+     "stock": [],
+     "transitions": [
+      [
+       "start",
+       "started",
+       "",
+       "liest"
+      ],
+      [
+       "liest",
+       "read-done",
+       "",
+       "prueft-frist"
+      ],
+      [
+       "liest",
+       "read-done",
+       "",
+       "prueft-frist-ohne-verlaengerung"
+      ],
+      [
+       "liest",
+       "read-missing",
+       "",
+       "abgelehnt"
+      ],
+      [
+       "liest-erneut",
+       "read-done",
+       "",
+       "prueft-frist"
+      ],
+      [
+       "liest-erneut",
+       "read-done",
+       "",
+       "prueft-frist-ohne-verlaengerung"
+      ],
+      [
+       "liest-erneut",
+       "read-missing",
+       "",
+       "abgelehnt"
+      ],
+      [
+       "prueft-frist",
+       "evaluated",
+       "",
+       "prueft-erinnerung"
+      ],
+      [
+       "prueft-frist",
+       "no-rule",
+       "",
+       "abgelehnt"
+      ],
+      [
+       "prueft-frist-ohne-verlaengerung",
+       "evaluated",
+       "",
+       "prueft-erinnerung"
+      ],
+      [
+       "prueft-frist-ohne-verlaengerung",
+       "no-rule",
+       "",
+       "abgelehnt"
+      ],
+      [
+       "prueft-erinnerung",
+       "evaluated",
+       "",
+       "wartet"
+      ],
+      [
+       "prueft-erinnerung",
+       "evaluated",
+       "",
+       "prueft-hold"
+      ],
+      [
+       "prueft-erinnerung",
+       "evaluated",
+       "",
+       "frist-verpasst"
+      ],
+      [
+       "prueft-erinnerung",
+       "evaluated",
+       "",
+       "ausgelaufen"
+      ],
+      [
+       "prueft-erinnerung",
+       "no-rule",
+       "",
+       "abgelehnt"
+      ],
+      [
+       "prueft-hold",
+       "evaluated",
+       "",
+       "entscheidung"
+      ],
+      [
+       "prueft-hold",
+       "no-rule",
+       "",
+       "abgelehnt"
+      ],
+      [
+       "wartet",
+       "timer-fired",
+       "",
+       "liest-erneut"
+      ],
+      [
+       "entscheidung",
+       "answered",
+       "verlaengern",
+       "prueft-eintrag"
+      ],
+      [
+       "entscheidung",
+       "answered",
+       "kuendigen",
+       "prueft-eintrag"
+      ],
+      [
+       "entscheidung",
+       "answered",
+       "nichts",
+       "unveraendert"
+      ],
+      [
+       "entscheidung",
+       "deadline-passed",
+       "",
+       "frist-verpasst"
+      ],
+      [
+       "prueft-eintrag",
+       "evaluated",
+       "",
+       "eintragen"
+      ],
+      [
+       "prueft-eintrag",
+       "evaluated",
+       "",
+       "abgelehnt"
+      ],
+      [
+       "prueft-eintrag",
+       "no-rule",
+       "",
+       "abgelehnt"
+      ],
+      [
+       "eintragen",
+       "use-done",
+       "gekuendigt",
+       "gekuendigt"
+      ],
+      [
+       "eintragen",
+       "use-done",
+       "verlaengert",
+       "verlaengert"
+      ],
+      [
+       "eintragen",
+       "use-done",
+       "veraltet",
+       "veraltet"
+      ],
+      [
+       "eintragen",
+       "use-done",
+       "verweigert",
+       "verweigert"
+      ],
+      [
+       "eintragen",
+       "use-done",
+       "abgelehnt",
+       "abgelehnt"
+      ],
+      [
+       "eintragen",
+       "use-done",
+       "nicht-ausfuehrbar",
+       "nicht-eingetragen"
+      ],
+      [
+       "eintragen",
+       "use-done",
+       "vereinbart",
+       "nicht-eingetragen"
+      ],
+      [
+       "eintragen",
+       "use-done",
+       "ohne-einigung",
+       "nicht-eingetragen"
+      ],
+      [
+       "eintragen",
+       "use-done",
+       "frist-verpasst",
+       "frist-verpasst"
+      ],
+      [
+       "eintragen",
+       "use-done",
+       "abgebrochen",
+       "nicht-eingetragen"
+      ],
+      [
+       "eintragen",
+       "use-done",
+       "gestoppt",
+       "nicht-eingetragen"
+      ],
+      [
+       "eintragen",
+       "refused",
+       "",
+       "verweigert"
+      ],
+      [
+       "eintragen",
+       "deadline-passed",
+       "",
+       "frist-verpasst"
+      ]
+     ]
+    },
+    "name": "vertragsfrist",
+    "table": {
+     "start": [
+      {
+       "event": "started",
+       "to": "liest"
+      }
+     ],
+     "states": {
+      "abgelehnt": {
+       "instruction": {
+        "kind": "done",
+        "result": {
+         "entscheidung": {
+          "$": "/runData/entscheidung"
+         },
+         "ergebnis": "abgelehnt",
+         "kuendigungsstichtag": {
+          "$": "/runData/kuendigungsstichtag"
+         },
+         "leistungsvereinbarung": {
+          "$": "/runData/leistungsvereinbarung"
+         },
+         "revision": {
+          "$": "/runData/revision"
+         }
+        }
+       },
+       "next": []
+      },
+      "ausgelaufen": {
+       "instruction": {
+        "kind": "done",
+        "result": {
+         "entscheidung": {
+          "$": "/runData/entscheidung"
+         },
+         "ergebnis": "ausgelaufen",
+         "kuendigungsstichtag": {
+          "$": "/runData/kuendigungsstichtag"
+         },
+         "leistungsvereinbarung": {
+          "$": "/runData/leistungsvereinbarung"
+         },
+         "revision": {
+          "$": "/runData/revision"
+         }
+        }
+       },
+       "next": []
+      },
+      "eintragen": {
+       "instruction": {
+        "capability": "leistungsanfrage",
+        "deadline": {
+         "$": "/event/result/bis"
+        },
+        "input": {
+         "frist": {
+          "bis": {
+           "$": "/event/result/bis"
+          },
+          "entscheidung": {
+           "$": "/runData/entscheidung"
+          },
+          "laufzeitEnde": {
+           "$": "/event/result/laufzeitEnde"
+          },
+          "revision": {
+           "$": "/runData/revision"
+          },
+          "vereinbarung": {
+           "$": "/runData/leistungsvereinbarung"
+          }
+         }
+        },
+        "kind": "use"
+       },
+       "next": [
+        {
+         "at": "/event/end",
+         "event": "use-done",
+         "is": "gekuendigt",
+         "to": "gekuendigt"
+        },
+        {
+         "at": "/event/end",
+         "event": "use-done",
+         "is": "verlaengert",
+         "to": "verlaengert"
+        },
+        {
+         "at": "/event/end",
+         "event": "use-done",
+         "is": "veraltet",
+         "to": "veraltet"
+        },
+        {
+         "at": "/event/end",
+         "event": "use-done",
+         "is": "verweigert",
+         "to": "verweigert"
+        },
+        {
+         "at": "/event/end",
+         "event": "use-done",
+         "is": "abgelehnt",
+         "to": "abgelehnt"
+        },
+        {
+         "at": "/event/end",
+         "event": "use-done",
+         "is": "nicht-ausfuehrbar",
+         "to": "nicht-eingetragen"
+        },
+        {
+         "at": "/event/end",
+         "event": "use-done",
+         "is": "vereinbart",
+         "to": "nicht-eingetragen"
+        },
+        {
+         "at": "/event/end",
+         "event": "use-done",
+         "is": "ohne-einigung",
+         "to": "nicht-eingetragen"
+        },
+        {
+         "at": "/event/end",
+         "event": "use-done",
+         "is": "frist-verpasst",
+         "to": "frist-verpasst"
+        },
+        {
+         "at": "/event/end",
+         "event": "use-done",
+         "is": "abgebrochen",
+         "to": "nicht-eingetragen"
+        },
+        {
+         "at": "/event/end",
+         "event": "use-done",
+         "is": "gestoppt",
+         "to": "nicht-eingetragen"
+        },
+        {
+         "event": "refused",
+         "to": "verweigert"
+        },
+        {
+         "event": "deadline-passed",
+         "to": "frist-verpasst"
+        }
+       ]
+      },
+      "entscheidung": {
+       "instruction": {
+        "deadline": {
+         "$": "/event/result/fragefrist"
+        },
+        "kind": "ask",
+        "options": [
+         {
+          "text": "verlängern",
+          "value": "verlaengern"
+         },
+         {
+          "text": "kündigen",
+          "value": "kuendigen"
+         },
+         {
+          "text": "nichts tun",
+          "value": "nichts"
+         }
+        ],
+        "question": "entscheidung",
+        "revision": {
+         "$": "/runData/revision"
+        },
+        "roles": [
+         "/harbor/unternehmen/vertragsverantwortung"
+        ],
+        "shows": [
+         "/runData/leistungsvereinbarung",
+         "/runData/kuendigungsstichtag",
+         "/runData/revision",
+         "/runData/vertragsdaten",
+         "/runData/frist"
+        ],
+        "text": "Verlängern, kündigen oder nichts tun? Die Kündigung muss bis zum angezeigten Kündigungsstichtag zugehen. Verlängern und Kündigen übergibt der Lauf an leistungsanfrage, sobald ein Mitglied der Vertragsverantwortung einwilligt; leistungsanfrage trägt es in die Vereinbarung ein."
+       },
+       "next": [
+        {
+         "at": "/event/option",
+         "event": "answered",
+         "is": "verlaengern",
+         "to": "prueft-eintrag"
+        },
+        {
+         "at": "/event/option",
+         "event": "answered",
+         "is": "kuendigen",
+         "to": "prueft-eintrag"
+        },
+        {
+         "at": "/event/option",
+         "event": "answered",
+         "is": "nichts",
+         "to": "unveraendert"
+        },
+        {
+         "event": "deadline-passed",
+         "to": "frist-verpasst"
+        }
+       ]
+      },
+      "frist-verpasst": {
+       "instruction": {
+        "kind": "done",
+        "result": {
+         "entscheidung": {
+          "$": "/runData/entscheidung"
+         },
+         "ergebnis": "frist-verpasst",
+         "kuendigungsstichtag": {
+          "$": "/runData/kuendigungsstichtag"
+         },
+         "leistungsvereinbarung": {
+          "$": "/runData/leistungsvereinbarung"
+         },
+         "revision": {
+          "$": "/runData/revision"
+         }
+        }
+       },
+       "next": []
+      },
+      "gekuendigt": {
+       "instruction": {
+        "kind": "done",
+        "result": {
+         "entscheidung": {
+          "$": "/runData/entscheidung"
+         },
+         "ergebnis": "gekuendigt",
+         "kuendigungsstichtag": {
+          "$": "/runData/kuendigungsstichtag"
+         },
+         "leistungsvereinbarung": {
+          "$": "/runData/leistungsvereinbarung"
+         },
+         "revision": {
+          "$": "/runData/revision"
+         }
+        }
+       },
+       "next": []
+      },
+      "liest": {
+       "instruction": {
+        "kind": "read",
+        "name": {
+         "$": "/event/input/leistungsvereinbarung"
+        },
+        "objectType": "ex:Leistungsvereinbarung"
+       },
+       "next": [
+        {
+         "at": "/event/record/autoVerlaengerung",
+         "event": "read-done",
+         "is": true,
+         "to": "prueft-frist"
+        },
+        {
+         "at": "/event/record/autoVerlaengerung",
+         "event": "read-done",
+         "is": false,
+         "to": "prueft-frist-ohne-verlaengerung"
+        },
+        {
+         "event": "read-missing",
+         "to": "abgelehnt"
+        }
+       ],
+       "runData": {
+        "entscheidung": null,
+        "frist": null,
+        "kuendigungsstichtag": null,
+        "leistungsvereinbarung": {
+         "$": "/event/input/leistungsvereinbarung"
+        },
+        "revision": null,
+        "vertragsdaten": null,
+        "vorlaufTage": {
+         "$": "/event/input/vorlaufTage"
+        }
+       }
+      },
+      "liest-erneut": {
+       "instruction": {
+        "kind": "read",
+        "name": {
+         "$": "/runData/leistungsvereinbarung"
+        },
+        "objectType": "ex:Leistungsvereinbarung"
+       },
+       "next": [
+        {
+         "at": "/event/record/autoVerlaengerung",
+         "event": "read-done",
+         "is": true,
+         "to": "prueft-frist"
+        },
+        {
+         "at": "/event/record/autoVerlaengerung",
+         "event": "read-done",
+         "is": false,
+         "to": "prueft-frist-ohne-verlaengerung"
+        },
+        {
+         "event": "read-missing",
+         "to": "abgelehnt"
+        }
+       ]
+      },
+      "nicht-eingetragen": {
+       "instruction": {
+        "kind": "done",
+        "result": {
+         "entscheidung": {
+          "$": "/runData/entscheidung"
+         },
+         "ergebnis": "nicht-eingetragen",
+         "kuendigungsstichtag": {
+          "$": "/runData/kuendigungsstichtag"
+         },
+         "leistungsvereinbarung": {
+          "$": "/runData/leistungsvereinbarung"
+         },
+         "revision": {
+          "$": "/runData/revision"
+         }
+        }
+       },
+       "next": []
+      },
+      "prueft-eintrag": {
+       "instruction": {
+        "facts": {
+         "autoVerlaengerung": {
+          "$": "/runData/vertragsdaten/autoVerlaengerung"
+         },
+         "entscheidung": {
+          "$": "/event/option"
+         },
+         "frist": {
+          "$": "/runData/frist"
+         },
+         "jetzt": {
+          "$": "/now"
+         }
+        },
+        "kind": "evaluate",
+        "major": 2,
+        "table": "betrieb/vertragsfrist/eintrag"
+       },
+       "next": [
+        {
+         "at": "/event/result/eintragbar",
+         "event": "evaluated",
+         "is": true,
+         "to": "eintragen"
+        },
+        {
+         "at": "/event/result/eintragbar",
+         "event": "evaluated",
+         "is": false,
+         "to": "abgelehnt"
+        },
+        {
+         "event": "no-rule",
+         "to": "abgelehnt"
+        }
+       ],
+       "runData": {
+        "entscheidung": {
+         "$": "/event/option"
+        },
+        "frist": {
+         "$": "/runData/frist"
+        },
+        "kuendigungsstichtag": {
+         "$": "/runData/kuendigungsstichtag"
+        },
+        "leistungsvereinbarung": {
+         "$": "/runData/leistungsvereinbarung"
+        },
+        "revision": {
+         "$": "/runData/revision"
+        },
+        "vertragsdaten": {
+         "$": "/runData/vertragsdaten"
+        },
+        "vorlaufTage": {
+         "$": "/runData/vorlaufTage"
+        }
+       }
+      },
+      "prueft-erinnerung": {
+       "instruction": {
+        "facts": {
+         "autoVerlaengerung": {
+          "$": "/runData/vertragsdaten/autoVerlaengerung"
+         },
+         "jetzt": {
+          "$": "/now"
+         },
+         "kuendigungsstichtag": {
+          "$": "/event/result/kuendigungsstichtag"
+         },
+         "laufzeitEnde": {
+          "$": "/runData/vertragsdaten/laufzeitEnde"
+         },
+         "vorlaufTage": {
+          "$": "/runData/vorlaufTage"
+         }
+        },
+        "kind": "evaluate",
+        "major": 2,
+        "table": "betrieb/vertragsfrist/erinnerung"
+       },
+       "next": [
+        {
+         "at": "/event/result/schritt",
+         "event": "evaluated",
+         "is": "warten",
+         "to": "wartet"
+        },
+        {
+         "at": "/event/result/schritt",
+         "event": "evaluated",
+         "is": "fragen",
+         "to": "prueft-hold"
+        },
+        {
+         "at": "/event/result/schritt",
+         "event": "evaluated",
+         "is": "verpasst",
+         "to": "frist-verpasst"
+        },
+        {
+         "at": "/event/result/schritt",
+         "event": "evaluated",
+         "is": "ausgelaufen",
+         "to": "ausgelaufen"
+        },
+        {
+         "event": "no-rule",
+         "to": "abgelehnt"
+        }
+       ],
+       "runData": {
+        "entscheidung": null,
+        "frist": {
+         "$": "/event/result"
+        },
+        "kuendigungsstichtag": {
+         "$": "/event/result/kuendigungsstichtag"
+        },
+        "leistungsvereinbarung": {
+         "$": "/runData/leistungsvereinbarung"
+        },
+        "revision": {
+         "$": "/runData/revision"
+        },
+        "vertragsdaten": {
+         "$": "/runData/vertragsdaten"
+        },
+        "vorlaufTage": {
+         "$": "/runData/vorlaufTage"
+        }
+       }
+      },
+      "prueft-frist": {
+       "instruction": {
+        "facts": {
+         "autoVerlaengerung": {
+          "$": "/event/record/autoVerlaengerung"
+         },
+         "kuendigungsfrist": {
+          "$": "/event/record/kuendigungsfrist"
+         },
+         "laufzeitEnde": {
+          "$": "/event/record/laufzeitEnde"
+         },
+         "stichtagRegel": {
+          "$": "/event/record/stichtagRegel"
+         },
+         "verlaengerungsdauer": {
+          "$": "/event/record/verlaengerungsdauer"
+         }
+        },
+        "kind": "evaluate",
+        "major": 2,
+        "table": "de/vertragsfrist/frist"
+       },
+       "next": [
+        {
+         "event": "evaluated",
+         "to": "prueft-erinnerung"
+        },
+        {
+         "event": "no-rule",
+         "to": "abgelehnt"
+        }
+       ],
+       "runData": {
+        "entscheidung": null,
+        "frist": null,
+        "kuendigungsstichtag": null,
+        "leistungsvereinbarung": {
+         "$": "/runData/leistungsvereinbarung"
+        },
+        "revision": {
+         "$": "/event/revision"
+        },
+        "vertragsdaten": {
+         "autoVerlaengerung": {
+          "$": "/event/record/autoVerlaengerung"
+         },
+         "kuendigungsfrist": {
+          "$": "/event/record/kuendigungsfrist"
+         },
+         "laufzeitEnde": {
+          "$": "/event/record/laufzeitEnde"
+         },
+         "stichtagRegel": {
+          "$": "/event/record/stichtagRegel"
+         },
+         "verlaengerungsdauer": {
+          "$": "/event/record/verlaengerungsdauer"
+         }
+        },
+        "vorlaufTage": {
+         "$": "/runData/vorlaufTage"
+        }
+       }
+      },
+      "prueft-frist-ohne-verlaengerung": {
+       "instruction": {
+        "facts": {
+         "autoVerlaengerung": {
+          "$": "/event/record/autoVerlaengerung"
+         },
+         "kuendigungsfrist": {
+          "$": "/event/record/kuendigungsfrist"
+         },
+         "laufzeitEnde": {
+          "$": "/event/record/laufzeitEnde"
+         },
+         "stichtagRegel": {
+          "$": "/event/record/stichtagRegel"
+         },
+         "verlaengerungsdauer": null
+        },
+        "kind": "evaluate",
+        "major": 2,
+        "table": "de/vertragsfrist/frist"
+       },
+       "next": [
+        {
+         "event": "evaluated",
+         "to": "prueft-erinnerung"
+        },
+        {
+         "event": "no-rule",
+         "to": "abgelehnt"
+        }
+       ],
+       "runData": {
+        "entscheidung": null,
+        "frist": null,
+        "kuendigungsstichtag": null,
+        "leistungsvereinbarung": {
+         "$": "/runData/leistungsvereinbarung"
+        },
+        "revision": {
+         "$": "/event/revision"
+        },
+        "vertragsdaten": {
+         "autoVerlaengerung": {
+          "$": "/event/record/autoVerlaengerung"
+         },
+         "kuendigungsfrist": {
+          "$": "/event/record/kuendigungsfrist"
+         },
+         "laufzeitEnde": {
+          "$": "/event/record/laufzeitEnde"
+         },
+         "stichtagRegel": {
+          "$": "/event/record/stichtagRegel"
+         },
+         "verlaengerungsdauer": null
+        },
+        "vorlaufTage": {
+         "$": "/runData/vorlaufTage"
+        }
+       }
+      },
+      "prueft-hold": {
+       "instruction": {
+        "facts": {
+         "jetzt": {
+          "$": "/now"
+         },
+         "kuendigungsstichtag": {
+          "$": "/runData/kuendigungsstichtag"
+         }
+        },
+        "kind": "evaluate",
+        "major": 2,
+        "table": "betrieb/vertragsfrist/holdfrist"
+       },
+       "next": [
+        {
+         "event": "evaluated",
+         "to": "entscheidung"
+        },
+        {
+         "event": "no-rule",
+         "to": "abgelehnt"
+        }
+       ]
+      },
+      "unveraendert": {
+       "instruction": {
+        "kind": "done",
+        "result": {
+         "entscheidung": {
+          "$": "/event/option"
+         },
+         "ergebnis": "unveraendert",
+         "kuendigungsstichtag": {
+          "$": "/runData/kuendigungsstichtag"
+         },
+         "leistungsvereinbarung": {
+          "$": "/runData/leistungsvereinbarung"
+         },
+         "revision": {
+          "$": "/runData/revision"
+         }
+        }
+       },
+       "next": []
+      },
+      "veraltet": {
+       "instruction": {
+        "kind": "done",
+        "result": {
+         "entscheidung": {
+          "$": "/runData/entscheidung"
+         },
+         "ergebnis": "veraltet",
+         "kuendigungsstichtag": {
+          "$": "/runData/kuendigungsstichtag"
+         },
+         "leistungsvereinbarung": {
+          "$": "/runData/leistungsvereinbarung"
+         },
+         "revision": {
+          "$": "/runData/revision"
+         }
+        }
+       },
+       "next": []
+      },
+      "verlaengert": {
+       "instruction": {
+        "kind": "done",
+        "result": {
+         "entscheidung": {
+          "$": "/runData/entscheidung"
+         },
+         "ergebnis": "verlaengert",
+         "kuendigungsstichtag": {
+          "$": "/runData/kuendigungsstichtag"
+         },
+         "leistungsvereinbarung": {
+          "$": "/runData/leistungsvereinbarung"
+         },
+         "revision": {
+          "$": "/runData/revision"
+         }
+        }
+       },
+       "next": []
+      },
+      "verweigert": {
+       "instruction": {
+        "kind": "done",
+        "result": {
+         "entscheidung": {
+          "$": "/runData/entscheidung"
+         },
+         "ergebnis": "verweigert",
+         "kuendigungsstichtag": {
+          "$": "/runData/kuendigungsstichtag"
+         },
+         "leistungsvereinbarung": {
+          "$": "/runData/leistungsvereinbarung"
+         },
+         "revision": {
+          "$": "/runData/revision"
+         }
+        }
+       },
+       "next": []
+      },
+      "wartet": {
+       "instruction": {
+        "kind": "wait-until",
+        "time": {
+         "$": "/event/result/weckzeit"
+        }
+       },
+       "next": [
+        {
+         "event": "timer-fired",
+         "to": "liest-erneut"
+        }
+       ]
+      }
+     }
+    },
+    "version": "7.0.0"
+   }
+  ],
+  "flow": {
+   "bindings": {
+    "leistungsanfrage-bestand": "normal"
+   },
+   "chain": "einstufung/{factory}/{id}",
+   "classes": [
+    "public",
+    "normal",
+    "vertraulich",
+    "streng-vertraulich",
+    "besonders"
+   ],
+   "model": "normal",
+   "types": {
+    "ex:Kalkulationsperson": {
+     "class": "vertraulich",
+     "person": true
+    },
+    "ex:Kunde": {
+     "class": "normal",
+     "person": false
+    },
+    "ex:Leistungsvereinbarung": {
+     "class": "normal",
+     "person": false
+    }
+   }
+  },
+  "four_eyes": [
+   "vertragsfrist"
+  ],
+  "new_runs": {
+   "leistungsanfrage": "7.1.0"
+  },
+  "rule_sets": [
+   {
+    "faelle": [
+     {
+      "eingaben": {
+       "autoVerlaengerung": true,
+       "jetzt": "2026-06-01T08:00:00Z",
+       "kuendigungsstichtag": "2026-09-30",
+       "laufzeitEnde": "2026-12-31",
+       "vorlaufTage": 30
+      },
+      "erwartet": {
+       "ausgang": "ergebnis",
+       "ergebnis": {
+        "erinnerung": "2026-08-31",
+        "heute": "2026-06-01",
+        "schritt": "warten",
+        "wecktag": "2026-08-31",
+        "weckzeit": "2026-08-30T22:00:00Z"
+       },
+       "regeln": [
+        "R-HEUTE-ERINNERUNG",
+        "R-ERINNERUNG",
+        "R-WARTEN",
+        "R-WECKTAG",
+        "R-WECKZEIT"
+       ]
+      },
+      "fall": "E01",
+      "tabelle": "erinnerung",
+      "warum": "LV-0001, reminder ahead: the run waits until the start of 31 August in Berlin"
+     },
+     {
+      "eingaben": {
+       "autoVerlaengerung": true,
+       "jetzt": "2026-08-30T22:00:00Z",
+       "kuendigungsstichtag": "2026-09-30",
+       "laufzeitEnde": "2026-12-31",
+       "vorlaufTage": 30
+      },
+      "erwartet": {
+       "ausgang": "ergebnis",
+       "ergebnis": {
+        "erinnerung": "2026-08-31",
+        "heute": "2026-08-31",
+        "schritt": "fragen"
+       },
+       "regeln": [
+        "R-HEUTE-ERINNERUNG",
+        "R-ERINNERUNG",
+        "R-FRAGEN"
+       ]
+      },
+      "fall": "E02",
+      "tabelle": "erinnerung",
+      "warum": "LV-0019, midnight in Berlin starts the reminder day: the run asks, no timer"
+     },
+     {
+      "eingaben": {
+       "autoVerlaengerung": true,
+       "jetzt": "2026-11-12T09:00:00Z",
+       "kuendigungsstichtag": "2040-09-30",
+       "laufzeitEnde": "2040-12-31",
+       "vorlaufTage": 30
+      },
+      "erwartet": {
+       "ausgang": "ergebnis",
+       "ergebnis": {
+        "erinnerung": "2040-08-31",
+        "heute": "2026-11-12",
+        "schritt": "warten",
+        "wecktag": "2030-11-12",
+        "weckzeit": "2030-11-11T23:00:00Z"
+       },
+       "regeln": [
+        "R-HEUTE-ERINNERUNG",
+        "R-ERINNERUNG",
+        "R-WARTEN",
+        "R-WECKTAG",
+        "R-WECKZEIT"
+       ]
+      },
+      "fall": "E03",
+      "tabelle": "erinnerung",
+      "warum": "LV-0036, reminder more than four years ahead: the wait is capped, in winter time"
+     },
+     {
+      "eingaben": {
+       "autoVerlaengerung": true,
+       "jetzt": "2026-09-30T21:59:59Z",
+       "kuendigungsstichtag": "2026-09-30",
+       "laufzeitEnde": "2026-12-31",
+       "vorlaufTage": 30
+      },
+      "erwartet": {
+       "ausgang": "ergebnis",
+       "ergebnis": {
+        "erinnerung": "2026-08-31",
+        "heute": "2026-09-30",
+        "schritt": "fragen"
+       },
+       "regeln": [
+        "R-HEUTE-ERINNERUNG",
+        "R-ERINNERUNG",
+        "R-FRAGEN"
+       ]
+      },
+      "fall": "E04",
+      "tabelle": "erinnerung",
+      "warum": "LV-0016, the last second of the deadline day in Berlin (23:59:59 summer time): still asked"
+     },
+     {
+      "eingaben": {
+       "autoVerlaengerung": true,
+       "jetzt": "2026-09-30T22:00:00Z",
+       "kuendigungsstichtag": "2026-09-30",
+       "laufzeitEnde": "2026-12-31",
+       "vorlaufTage": 30
+      },
+      "erwartet": {
+       "ausgang": "ergebnis",
+       "ergebnis": {
+        "erinnerung": "2026-08-31",
+        "heute": "2026-10-01",
+        "schritt": "verpasst"
+       },
+       "regeln": [
+        "R-HEUTE-ERINNERUNG",
+        "R-ERINNERUNG",
+        "R-VERPASST"
+       ]
+      },
+      "fall": "E05",
+      "tabelle": "erinnerung",
+      "warum": "LV-0018, midnight in Berlin, still 30 September in UTC: the deadline is missed"
+     },
+     {
+      "eingaben": {
+       "autoVerlaengerung": false,
+       "jetzt": "2026-11-12T09:00:00Z",
+       "kuendigungsstichtag": "2026-09-30",
+       "laufzeitEnde": "2026-10-31",
+       "vorlaufTage": 30
+      },
+      "erwartet": {
+       "ausgang": "ergebnis",
+       "ergebnis": {
+        "erinnerung": "2026-08-31",
+        "heute": "2026-11-12",
+        "schritt": "ausgelaufen"
+       },
+       "regeln": [
+        "R-HEUTE-ERINNERUNG",
+        "R-ERINNERUNG",
+        "R-AUSGELAUFEN"
+       ]
+      },
+      "fall": "E06",
+      "tabelle": "erinnerung",
+      "warum": "LV-0023, no auto renewal, term already over"
+     },
+     {
+      "eingaben": {
+       "jetzt": "2026-08-31T08:00:00Z",
+       "kuendigungsstichtag": "2026-09-30"
+      },
+      "erwartet": {
+       "ausgang": "ergebnis",
+       "ergebnis": {
+        "fragefrist": "2026-09-28T22:00:00Z",
+        "heute": "2026-08-31",
+        "holdFrist": "2026-09-28"
+       },
+       "regeln": [
+        "R-HEUTE-HOLDFRIST",
+        "R-HOLDFRIST",
+        "R-FRAGEFRIST"
+       ]
+      },
+      "fall": "H01",
+      "tabelle": "holdfrist",
+      "warum": "LV-0001, two days before the deadline, ending with that day in Berlin"
+     },
+     {
+      "eingaben": {
+       "jetzt": "2026-09-30T08:00:00Z",
+       "kuendigungsstichtag": "2026-09-30"
+      },
+      "erwartet": {
+       "ausgang": "ergebnis",
+       "ergebnis": {
+        "fragefrist": "2026-09-30T22:00:00Z",
+        "heute": "2026-09-30",
+        "holdFrist": "2026-09-30"
+       },
+       "regeln": [
+        "R-HEUTE-HOLDFRIST",
+        "R-HOLDFRIST",
+        "R-FRAGEFRIST"
+       ]
+      },
+      "fall": "H02",
+      "tabelle": "holdfrist",
+      "warum": "LV-0016, deadline today: the question is due at the end of today"
+     },
+     {
+      "eingaben": {
+       "jetzt": "2026-11-12T09:00:00Z",
+       "kuendigungsstichtag": "2026-11-30"
+      },
+      "erwartet": {
+       "ausgang": "ergebnis",
+       "ergebnis": {
+        "fragefrist": "2026-11-28T23:00:00Z",
+        "heute": "2026-11-12",
+        "holdFrist": "2026-11-28"
+       },
+       "regeln": [
+        "R-HEUTE-HOLDFRIST",
+        "R-HOLDFRIST",
+        "R-FRAGEFRIST"
+       ]
+      },
+      "fall": "H03",
+      "tabelle": "holdfrist",
+      "warum": "LV-0015, the end of the day in winter time"
+     },
+     {
+      "eingaben": {
+       "jetzt": "2026-09-30T22:00:00Z",
+       "kuendigungsstichtag": "2026-09-30"
+      },
+      "erwartet": {
+       "ausgang": "ergebnis",
+       "ergebnis": {
+        "fragefrist": "2026-09-30T22:00:00Z",
+        "heute": "2026-10-01",
+        "holdFrist": "2026-09-30"
+       },
+       "regeln": [
+        "R-HEUTE-HOLDFRIST",
+        "R-HOLDFRIST",
+        "R-FRAGEFRIST"
+       ]
+      },
+      "fall": "H04",
+      "tabelle": "holdfrist",
+      "warum": "LV-0016, midnight passed after the deadline day was found open: the question ends with that day, already over"
+     },
+     {
+      "eingaben": {
+       "autoVerlaengerung": true,
+       "entscheidung": "kuendigen",
+       "frist": {
+        "kuendigungsstichtag": "2026-09-30",
+        "verlaengertesEnde": "2027-12-31",
+        "wirksamkeitstermin": "2026-12-31"
+       },
+       "jetzt": "2026-09-01T08:00:00Z"
+      },
+      "erwartet": {
+       "ausgang": "ergebnis",
+       "ergebnis": {
+        "bis": "2026-09-08T22:00:00Z",
+        "bisTag": "2026-09-08",
+        "eintragbar": true,
+        "heute": "2026-09-01",
+        "laufzeitEnde": "2026-12-31"
+       },
+       "regeln": [
+        "R-HEUTE-EINTRAG",
+        "R-EINTRAGBAR",
+        "R-ENDE-KUENDIGEN",
+        "R-BIS-TAG",
+        "R-BIS"
+       ]
+      },
+      "fall": "N01",
+      "tabelle": "eintrag",
+      "warum": "LV-0001, notice given a week ahead: it ends on the effective day, entered within seven days"
+     },
+     {
+      "eingaben": {
+       "autoVerlaengerung": true,
+       "entscheidung": "verlaengern",
+       "frist": {
+        "kuendigungsstichtag": "2026-09-30",
+        "verlaengertesEnde": "2027-12-31",
+        "wirksamkeitstermin": "2026-12-31"
+       },
+       "jetzt": "2026-09-27T08:00:00Z"
+      },
+      "erwartet": {
+       "ausgang": "ergebnis",
+       "ergebnis": {
+        "bis": "2026-09-30T22:00:00Z",
+        "bisTag": "2026-09-30",
+        "eintragbar": true,
+        "heute": "2026-09-27",
+        "laufzeitEnde": "2027-12-31"
+       },
+       "regeln": [
+        "R-HEUTE-EINTRAG",
+        "R-EINTRAGBAR",
+        "R-ENDE-VERLAENGERN",
+        "R-BIS-TAG",
+        "R-BIS"
+       ]
+      },
+      "fall": "N02",
+      "tabelle": "eintrag",
+      "warum": "LV-0001, renewal three days before the deadline: entered by the end of the deadline day"
+     },
+     {
+      "eingaben": {
+       "autoVerlaengerung": true,
+       "entscheidung": "verlaengern",
+       "frist": {
+        "kuendigungsstichtag": "2026-09-30",
+        "wirksamkeitstermin": "2026-12-31"
+       },
+       "jetzt": "2026-09-27T08:00:00Z"
+      },
+      "erwartet": {
+       "ausgang": "tatsachen-ungueltig",
+       "feld": "$"
+      },
+      "fall": "N04",
+      "tabelle": "eintrag",
+      "warum": "LV-0035, auto renewal but the frist result has no renewed end: invalid input, not a failed rule"
+     },
+     {
+      "eingaben": {
+       "autoVerlaengerung": false,
+       "entscheidung": "kuendigen",
+       "frist": {
+        "kuendigungsstichtag": "2026-12-31",
+        "wirksamkeitstermin": "2027-03-31"
+       },
+       "jetzt": "2026-10-20T08:00:00Z"
+      },
+      "erwartet": {
+       "ausgang": "ergebnis",
+       "ergebnis": {
+        "bis": "2026-10-27T23:00:00Z",
+        "bisTag": "2026-10-27",
+        "eintragbar": true,
+        "heute": "2026-10-20",
+        "laufzeitEnde": "2027-03-31"
+       },
+       "regeln": [
+        "R-HEUTE-EINTRAG",
+        "R-EINTRAGBAR",
+        "R-ENDE-KUENDIGEN",
+        "R-BIS-TAG",
+        "R-BIS"
+       ]
+      },
+      "fall": "N05",
+      "tabelle": "eintrag",
+      "warum": "LV-0037, seven days across the end of summer time: the deadline is midnight in winter time"
+     },
+     {
+      "eingaben": {
+       "autoVerlaengerung": true,
+       "entscheidung": "kuendigen",
+       "frist": {
+        "kuendigungsstichtag": "2026-09-30",
+        "verlaengertesEnde": "2027-12-31",
+        "wirksamkeitstermin": "2026-12-31"
+       },
+       "jetzt": "2026-09-23T08:00:00Z"
+      },
+      "erwartet": {
+       "ausgang": "ergebnis",
+       "ergebnis": {
+        "bis": "2026-09-30T22:00:00Z",
+        "bisTag": "2026-09-30",
+        "eintragbar": true,
+        "heute": "2026-09-23",
+        "laufzeitEnde": "2026-12-31"
+       },
+       "regeln": [
+        "R-HEUTE-EINTRAG",
+        "R-EINTRAGBAR",
+        "R-ENDE-KUENDIGEN",
+        "R-BIS-TAG",
+        "R-BIS"
+       ]
+      },
+      "fall": "N06",
+      "tabelle": "eintrag",
+      "warum": "LV-0016, seven days end on the deadline day itself"
+     },
+     {
+      "eingaben": {
+       "autoVerlaengerung": false,
+       "entscheidung": "verlaengern",
+       "frist": {
+        "kuendigungsstichtag": "2027-03-31",
+        "wirksamkeitstermin": "2027-06-30"
+       },
+       "jetzt": "2026-11-12T09:00:00Z"
+      },
+      "erwartet": {
+       "ausgang": "ergebnis",
+       "ergebnis": {
+        "bis": "2026-11-19T23:00:00Z",
+        "bisTag": "2026-11-19",
+        "eintragbar": false,
+        "heute": "2026-11-12"
+       },
+       "regeln": [
+        "R-HEUTE-EINTRAG",
+        "R-EINTRAGBAR",
+        "R-BIS-TAG",
+        "R-BIS"
+       ]
+      },
+      "fall": "N03",
+      "tabelle": "eintrag",
+      "warum": "LV-0034, renewal of a contract without auto renewal: no renewal period, nothing to enter"
+     }
+    ],
+    "geprueft": false,
+    "gueltigAb": "2025-12-31",
+    "hinweis": "Version 1.0.0 für einen Lauf, dessen Werte Kopien aus der Anfrage sind: Jede Tabelle nimmt den Zeitpunkt der Auswertung (jetzt) und bestimmt den Tag selbst in der Zeitzone des Regelwerks. Sie gibt zurück, was der Worker von vertragsfrist 6.0.0 daraus rechnete: ob der Lauf wartet, fragt oder endet, weil der Kündigungsstichtag verpasst oder der Vertrag ausgelaufen ist (in de/vertragsfrist 1.0.0 die lage), den Zeitpunkt des Weckens, das Ende der Frage und, in der neuen Tabelle eintrag, was der Lauf nach der Antwort an leistungsanfrage übergibt. Ein Tag wird nur mit einem Tag verglichen; ein Zeitpunkt ist der Beginn eines Tages. Hauptversion 2 und gültig ab dem 31. Dezember 2025 wie de/vertragsfrist 2.0.0 (Vorschlag). Nicht rechtlich geprüft.",
+    "regelwerk": "betrieb/vertragsfrist",
+    "schicht": "betrieb",
+    "tabellen": [
+     {
+      "eingaben": {
+       "additionalProperties": false,
+       "properties": {
+        "autoVerlaengerung": {
+         "type": "boolean"
+        },
+        "jetzt": {
+         "format": "date-time",
+         "type": "string"
+        },
+        "kuendigungsstichtag": {
+         "format": "date",
+         "type": "string"
+        },
+        "laufzeitEnde": {
+         "format": "date",
+         "type": "string"
+        },
+        "vorlaufTage": {
+         "maximum": 60,
+         "minimum": 5,
+         "type": "integer"
+        }
+       },
+       "required": [
+        "kuendigungsstichtag",
+        "vorlaufTage",
+        "laufzeitEnde",
+        "autoVerlaengerung",
+        "jetzt"
+       ],
+       "type": "object"
+      },
+      "ergebnis": {
+       "additionalProperties": false,
+       "properties": {
+        "erinnerung": {
+         "format": "date",
+         "type": "string"
+        },
+        "heute": {
+         "format": "date",
+         "type": "string"
+        },
+        "schritt": {
+         "description": "warten bis zur Erinnerung, jetzt fragen, oder enden: Stichtag verpasst, Vertrag ausgelaufen",
+         "enum": [
+          "warten",
+          "fragen",
+          "verpasst",
+          "ausgelaufen"
+         ]
+        },
+        "wecktag": {
+         "description": "Tag, an dem der Lauf wieder liest",
+         "format": "date",
+         "type": "string"
+        },
+        "weckzeit": {
+         "description": "Beginn des Wecktags",
+         "format": "date-time",
+         "type": "string"
+        }
+       },
+       "required": [
+        "heute",
+        "erinnerung",
+        "schritt"
+       ],
+       "type": "object"
+      },
+      "herkunft": {
+       "autoVerlaengerung": "ex:Leistungsvereinbarung.autoVerlaengerung",
+       "jetzt": "jetzt",
+       "kuendigungsstichtag": "regel:de/vertragsfrist/frist.kuendigungsstichtag",
+       "laufzeitEnde": "ex:Leistungsvereinbarung.laufzeitEnde",
+       "vorlaufTage": "start"
+      },
+      "name": "erinnerung",
+      "regeln": [
+       {
+        "dann": "datum.tagVon(jetzt)",
+        "fundstelle": "Tag der Auswertung in der Zeitzone des Vertrags, bisher vom Worker von vertragsfrist 6.0.0 aus now bestimmt",
+        "id": "R-HEUTE-ERINNERUNG",
+        "liest": [
+         "jetzt"
+        ],
+        "setzt": "heute"
+       },
+       {
+        "dann": "datum.plusTage(kuendigungsstichtag, -vorlaufTage)",
+        "fundstelle": "Vorgabe des Betriebs, Regel R-ERINNERUNG von frist-berechnen.yaml",
+        "id": "R-ERINNERUNG",
+        "liest": [
+         "kuendigungsstichtag",
+         "vorlaufTage"
+        ],
+        "setzt": "erinnerung"
+       },
+       {
+        "dann": "\"ausgelaufen\"",
+        "fundstelle": "Entscheidungsregel R-AUSGELAUFEN von frist-berechnen.yaml, bis de/vertragsfrist 1.0.0 dort als lage",
+        "id": "R-AUSGELAUFEN",
+        "liest": [
+         "autoVerlaengerung",
+         "heute",
+         "laufzeitEnde"
+        ],
+        "setzt": "schritt",
+        "wenn": "laufzeitEnde < heute && !autoVerlaengerung"
+       },
+       {
+        "dann": "\"verpasst\"",
+        "fundstelle": "Entscheidungsregel R-VERPASST von frist-berechnen.yaml, bis de/vertragsfrist 1.0.0 dort als lage",
+        "id": "R-VERPASST",
+        "liest": [
+         "heute",
+         "kuendigungsstichtag"
+        ],
+        "setzt": "schritt",
+        "wenn": "kuendigungsstichtag < heute"
+       },
+       {
+        "dann": "\"warten\"",
+        "fundstelle": "Ablauf des Workers von vertragsfrist 6.0.0, Erinnerung nach heute",
+        "id": "R-WARTEN",
+        "liest": [
+         "erinnerung",
+         "heute"
+        ],
+        "setzt": "schritt",
+        "wenn": "erinnerung > heute"
+       },
+       {
+        "dann": "\"fragen\"",
+        "fundstelle": "Ablauf des Workers von vertragsfrist 6.0.0, Erinnerung heute oder vorbei, der Stichtag nicht vorbei",
+        "id": "R-FRAGEN",
+        "liest": [
+         "erinnerung",
+         "heute"
+        ],
+        "setzt": "schritt",
+        "wenn": "erinnerung <= heute"
+       },
+       {
+        "dann": "erinnerung < datum.plusTage(datum.fristendeMonate(heute, 48), 1) ? erinnerung : datum.plusTage(datum.fristendeMonate(heute, 48), 1)",
+        "fundstelle": "Ablauf des Workers von vertragsfrist 6.0.0, höchstens vier Jahre warten, danach neu lesen",
+        "id": "R-WECKTAG",
+        "liest": [
+         "erinnerung",
+         "heute",
+         "schritt"
+        ],
+        "setzt": "wecktag",
+        "wenn": "schritt == \"warten\""
+       },
+       {
+        "dann": "datum.tagesbeginn(wecktag)",
+        "fundstelle": "Ablauf des Workers von vertragsfrist 6.0.0, geweckt zu Beginn des Wecktags",
+        "id": "R-WECKZEIT",
+        "liest": [
+         "wecktag"
+        ],
+        "setzt": "weckzeit"
+       }
+      ],
+      "stichtag": "jetzt"
+     },
+     {
+      "eingaben": {
+       "additionalProperties": false,
+       "properties": {
+        "jetzt": {
+         "format": "date-time",
+         "type": "string"
+        },
+        "kuendigungsstichtag": {
+         "format": "date",
+         "type": "string"
+        }
+       },
+       "required": [
+        "kuendigungsstichtag",
+        "jetzt"
+       ],
+       "type": "object"
+      },
+      "ergebnis": {
+       "additionalProperties": false,
+       "properties": {
+        "fragefrist": {
+         "description": "Ende des Tages holdFrist, ab dem die Frage verfällt",
+         "format": "date-time",
+         "type": "string"
+        },
+        "heute": {
+         "format": "date",
+         "type": "string"
+        },
+        "holdFrist": {
+         "format": "date",
+         "type": "string"
+        }
+       },
+       "required": [
+        "heute",
+        "holdFrist",
+        "fragefrist"
+       ],
+       "type": "object"
+      },
+      "herkunft": {
+       "jetzt": "jetzt",
+       "kuendigungsstichtag": "regel:de/vertragsfrist/frist.kuendigungsstichtag"
+      },
+      "name": "holdfrist",
+      "regeln": [
+       {
+        "dann": "datum.tagVon(jetzt)",
+        "fundstelle": "Tag der Auswertung in der Zeitzone des Vertrags, bisher vom Worker von vertragsfrist 6.0.0 aus now bestimmt",
+        "id": "R-HEUTE-HOLDFRIST",
+        "liest": [
+         "jetzt"
+        ],
+        "setzt": "heute"
+       },
+       {
+        "dann": "datum.plusTage(kuendigungsstichtag, -2) > heute ? datum.plusTage(kuendigungsstichtag, -2) : (heute < kuendigungsstichtag ? heute : kuendigungsstichtag)",
+        "fundstelle": "Vorgabe des Betriebs, Regel R-HOLDFRIST von frist-berechnen.yaml, höchstens der Kündigungsstichtag, auch wenn zwischen zwei Auswertungen Mitternacht lag",
+        "id": "R-HOLDFRIST",
+        "liest": [
+         "heute",
+         "kuendigungsstichtag"
+        ],
+        "setzt": "holdFrist"
+       },
+       {
+        "dann": "datum.tagesbeginn(datum.plusTage(holdFrist, 1))",
+        "fundstelle": "Ablauf des Workers von vertragsfrist 6.0.0, die Frage gilt bis zum Ende des Tages holdFrist",
+        "id": "R-FRAGEFRIST",
+        "liest": [
+         "holdFrist"
+        ],
+        "setzt": "fragefrist"
+       }
+      ],
+      "stichtag": "jetzt"
+     },
+     {
+      "eingaben": {
+       "additionalProperties": false,
+       "oneOf": [
+        {
+         "properties": {
+          "autoVerlaengerung": {
+           "const": true
+          },
+          "frist": {
+           "required": [
+            "verlaengertesEnde"
+           ]
+          }
+         }
+        },
+        {
+         "properties": {
+          "autoVerlaengerung": {
+           "const": false
+          }
+         }
+        }
+       ],
+       "properties": {
+        "autoVerlaengerung": {
+         "type": "boolean"
+        },
+        "entscheidung": {
+         "enum": [
+          "verlaengern",
+          "kuendigen"
+         ]
+        },
+        "frist": {
+         "description": "das Ergebnis von de/vertragsfrist/frist (Hauptversion 2)",
+         "properties": {
+          "kuendigungsstichtag": {
+           "format": "date",
+           "type": "string"
+          },
+          "verlaengertesEnde": {
+           "format": "date",
+           "type": "string"
+          },
+          "wirksamkeitstermin": {
+           "format": "date",
+           "type": "string"
+          }
+         },
+         "required": [
+          "wirksamkeitstermin",
+          "kuendigungsstichtag"
+         ],
+         "type": "object"
+        },
+        "jetzt": {
+         "format": "date-time",
+         "type": "string"
+        }
+       },
+       "required": [
+        "jetzt",
+        "entscheidung",
+        "autoVerlaengerung",
+        "frist"
+       ],
+       "type": "object"
+      },
+      "ergebnis": {
+       "additionalProperties": false,
+       "properties": {
+        "bis": {
+         "description": "Ende des Tages bisTag, bis zu dem leistungsanfrage einträgt",
+         "format": "date-time",
+         "type": "string"
+        },
+        "bisTag": {
+         "format": "date",
+         "type": "string"
+        },
+        "eintragbar": {
+         "description": "ob leistungsanfrage ein Laufzeitende eintragen kann: bei einer Kündigung, oder bei einer Verlängerung mit automatischer Verlängerung",
+         "type": "boolean"
+        },
+        "heute": {
+         "format": "date",
+         "type": "string"
+        },
+        "laufzeitEnde": {
+         "description": "das Laufzeitende, das leistungsanfrage einträgt; fehlt, wenn nicht eintragbar",
+         "format": "date",
+         "type": "string"
+        }
+       },
+       "required": [
+        "heute",
+        "eintragbar",
+        "bisTag",
+        "bis"
+       ],
+       "type": "object"
+      },
+      "herkunft": {
+       "autoVerlaengerung": "ex:Leistungsvereinbarung.autoVerlaengerung",
+       "entscheidung": "antwort",
+       "frist": "regel:de/vertragsfrist/frist",
+       "jetzt": "jetzt"
+      },
+      "name": "eintrag",
+      "regeln": [
+       {
+        "dann": "datum.tagVon(jetzt)",
+        "fundstelle": "Tag der Auswertung in der Zeitzone des Vertrags, bisher vom Worker von vertragsfrist 6.0.0 aus now bestimmt",
+        "id": "R-HEUTE-EINTRAG",
+        "liest": [
+         "jetzt"
+        ],
+        "setzt": "heute"
+       },
+       {
+        "dann": "entscheidung == \"kuendigen\" || autoVerlaengerung",
+        "fundstelle": "Ablauf des Workers von vertragsfrist 6.0.0, verlängert wird nur ein Vertrag mit Verlängerungsdauer; als Ergebnis, damit jede Eingabe eine Antwort hat (Pflicht luecke)",
+        "id": "R-EINTRAGBAR",
+        "liest": [
+         "entscheidung",
+         "autoVerlaengerung"
+        ],
+        "setzt": "eintragbar"
+       },
+       {
+        "dann": "frist.wirksamkeitstermin",
+        "fundstelle": "Ablauf des Workers von vertragsfrist 6.0.0, eine Kündigung endet zum Wirksamkeitstermin",
+        "id": "R-ENDE-KUENDIGEN",
+        "liest": [
+         "entscheidung",
+         "frist"
+        ],
+        "setzt": "laufzeitEnde",
+        "wenn": "entscheidung == \"kuendigen\""
+       },
+       {
+        "dann": "frist.verlaengertesEnde",
+        "fundstelle": "Ablauf des Workers von vertragsfrist 6.0.0, verlängert wird nur um eine Verlängerungsdauer",
+        "id": "R-ENDE-VERLAENGERN",
+        "liest": [
+         "autoVerlaengerung",
+         "entscheidung",
+         "frist"
+        ],
+        "setzt": "laufzeitEnde",
+        "wenn": "entscheidung == \"verlaengern\" && autoVerlaengerung"
+       },
+       {
+        "dann": "datum.plusTage(heute, 7) < frist.kuendigungsstichtag ? datum.plusTage(heute, 7) : frist.kuendigungsstichtag",
+        "fundstelle": "Ablauf des Workers von vertragsfrist 6.0.0, sieben Tage für den Eintrag, höchstens bis zum Kündigungsstichtag",
+        "id": "R-BIS-TAG",
+        "liest": [
+         "frist",
+         "heute"
+        ],
+        "setzt": "bisTag"
+       },
+       {
+        "dann": "datum.tagesbeginn(datum.plusTage(bisTag, 1))",
+        "fundstelle": "Ablauf des Workers von vertragsfrist 6.0.0, eine Frist endet mit ihrem Tag",
+        "id": "R-BIS",
+        "liest": [
+         "bisTag"
+        ],
+        "setzt": "bis"
+       }
+      ],
+      "stichtag": "jetzt"
+     }
+    ],
+    "version": "2.0.0",
+    "zeitzone": "Europe/Berlin"
+   },
+   {
+    "faelle": [
+     {
+      "eingaben": {
+       "autoVerlaengerung": true,
+       "kuendigungsfrist": {
+        "einheit": "monate",
+        "wert": 3
+       },
+       "laufzeitEnde": "2026-12-31",
+       "stichtagRegel": "beliebig",
+       "verlaengerungsdauer": {
+        "einheit": "monate",
+        "wert": 12
+       }
+      },
+      "erwartet": {
+       "ausgang": "ergebnis",
+       "ergebnis": {
+        "kuendigungsstichtag": "2026-09-30",
+        "verlaengertesEnde": "2027-12-31",
+        "wirksamkeitstermin": "2026-12-31"
+       },
+       "regeln": [
+        "R-LAUFZEITENDE",
+        "R-FRIST-MONATE",
+        "R-VERLAENGERT-ENDE"
+       ]
+      },
+      "fall": "F01",
+      "tabelle": "frist",
+      "warum": "LV-0001, standard: 3 months to 31.12, renewal by 12 months"
+     },
+     {
+      "eingaben": {
+       "autoVerlaengerung": true,
+       "kuendigungsfrist": {
+        "einheit": "wochen",
+        "wert": 6
+       },
+       "laufzeitEnde": "2027-11-15",
+       "stichtagRegel": "quartalsende",
+       "verlaengerungsdauer": {
+        "einheit": "monate",
+        "wert": 12
+       }
+      },
+      "erwartet": {
+       "ausgang": "ergebnis",
+       "ergebnis": {
+        "kuendigungsstichtag": "2027-08-19",
+        "verlaengertesEnde": "2028-11-15",
+        "wirksamkeitstermin": "2027-09-30"
+       },
+       "regeln": [
+        "R-TERMIN",
+        "R-FRIST-TAGE",
+        "R-VERLAENGERT-ENDE"
+       ]
+      },
+      "fall": "F02",
+      "tabelle": "frist",
+      "warum": "LV-0013, quarter end, term ends mid-quarter: effect moves back to 30 September"
+     },
+     {
+      "eingaben": {
+       "autoVerlaengerung": false,
+       "kuendigungsfrist": {
+        "einheit": "monate",
+        "wert": 1
+       },
+       "laufzeitEnde": "2026-10-31",
+       "stichtagRegel": "beliebig",
+       "verlaengerungsdauer": null
+      },
+      "erwartet": {
+       "ausgang": "ergebnis",
+       "ergebnis": {
+        "kuendigungsstichtag": "2026-09-30",
+        "wirksamkeitstermin": "2026-10-31"
+       },
+       "regeln": [
+        "R-LAUFZEITENDE",
+        "R-FRIST-MONATE"
+       ]
+      },
+      "fall": "F05",
+      "tabelle": "frist",
+      "warum": "LV-0023, no auto renewal, term already over: erinnerung says ausgelaufen"
+     },
+     {
+      "eingaben": {
+       "autoVerlaengerung": true,
+       "kuendigungsfrist": {
+        "einheit": "tage",
+        "wert": 30
+       },
+       "laufzeitEnde": "2027-02-02",
+       "stichtagRegel": "beliebig",
+       "verlaengerungsdauer": {
+        "einheit": "monate",
+        "wert": 12
+       }
+      },
+      "erwartet": {
+       "ausgang": "ergebnis",
+       "belegt": [
+        "R-KEIN-AUFSCHUB"
+       ],
+       "ergebnis": {
+        "kuendigungsstichtag": "2027-01-03",
+        "verlaengertesEnde": "2028-02-02",
+        "wirksamkeitstermin": "2027-02-02"
+       },
+       "regeln": [
+        "R-LAUFZEITENDE",
+        "R-FRIST-TAGE",
+        "R-VERLAENGERT-ENDE"
+       ]
+      },
+      "fall": "F06",
+      "tabelle": "frist",
+      "warum": "LV-0029, deadline falls on a Sunday (3 January 2027) and stays there, R-KEIN-AUFSCHUB"
+     },
+     {
+      "eingaben": {
+       "autoVerlaengerung": false,
+       "kuendigungsfrist": {
+        "einheit": "monate",
+        "wert": 1
+       },
+       "laufzeitEnde": "2025-10-31",
+       "stichtagRegel": "beliebig",
+       "verlaengerungsdauer": null
+      },
+      "erwartet": {
+       "ausgang": "ergebnis",
+       "ergebnis": {
+        "kuendigungsstichtag": "2025-09-30",
+        "wirksamkeitstermin": "2025-10-31"
+       },
+       "regeln": [
+        "R-LAUFZEITENDE",
+        "R-FRIST-MONATE"
+       ]
+      },
+      "fall": "F08",
+      "tabelle": "frist",
+      "warum": "LV-0024, a term that ended before version 1.0.0 began: major 2 applies on its last day too"
+     },
+     {
+      "eingaben": {
+       "autoVerlaengerung": false,
+       "kuendigungsfrist": {
+        "einheit": "tage",
+        "wert": 3660
+       },
+       "laufzeitEnde": "2040-12-31",
+       "stichtagRegel": "beliebig",
+       "verlaengerungsdauer": null
+      },
+      "erwartet": {
+       "ausgang": "ergebnis",
+       "ergebnis": {
+        "kuendigungsstichtag": "2030-12-24",
+        "wirksamkeitstermin": "2040-12-31"
+       },
+       "regeln": [
+        "R-LAUFZEITENDE",
+        "R-FRIST-TAGE"
+       ]
+      },
+      "fall": "F10",
+      "tabelle": "frist",
+      "warum": "LV-0033, a period of 3660 days, the most the table takes"
+     },
+     {
+      "eingaben": {
+       "autoVerlaengerung": false,
+       "kuendigungsfrist": {
+        "einheit": "tage",
+        "wert": 3661
+       },
+       "laufzeitEnde": "2040-12-31",
+       "stichtagRegel": "beliebig",
+       "verlaengerungsdauer": null
+      },
+      "erwartet": {
+       "ausgang": "tatsachen-ungueltig",
+       "feld": "kuendigungsfrist.wert"
+      },
+      "fall": "F11",
+      "tabelle": "frist",
+      "warum": "LV-0034, a period of 3661 days, one above the bound"
+     },
+     {
+      "eingaben": {
+       "autoVerlaengerung": false,
+       "kuendigungsfrist": {
+        "einheit": "monate",
+        "wert": 3
+       },
+       "laufzeitEnde": "2026-12-31",
+       "stichtagRegel": "beliebig",
+       "verlaengerungsdauer": null
+      },
+      "erwartet": {
+       "ausgang": "ergebnis",
+       "ergebnis": {
+        "kuendigungsstichtag": "2026-09-30",
+        "wirksamkeitstermin": "2026-12-31"
+       },
+       "regeln": [
+        "R-LAUFZEITENDE",
+        "R-FRIST-MONATE"
+       ]
+      },
+      "fall": "F09",
+      "tabelle": "frist",
+      "warum": "LV-0022, without auto renewal: no renewed end; erinnerung says verpasst"
+     },
+     {
+      "eingaben": {
+       "autoVerlaengerung": true,
+       "kuendigungsfrist": {
+        "einheit": "monate",
+        "wert": 3
+       },
+       "laufzeitEnde": "2026-12-31",
+       "stichtagRegel": "beliebig",
+       "verlaengerungsdauer": null
+      },
+      "erwartet": {
+       "ausgang": "tatsachen-ungueltig",
+       "feld": "$"
+      },
+      "fall": "F07",
+      "tabelle": "frist",
+      "warum": "LV-0032, auto renewal without a renewal period"
+     }
+    ],
+    "geprueft": false,
+    "gueltigAb": "1900-01-01",
+    "hinweis": "Version 1.0.0 für einen Lauf, dessen Werte Kopien aus der Anfrage sind: Die Tabelle rechnet nur Termin, Kündigungsstichtag und das Laufzeitende einer Verlängerung, ohne den Tag der Auswertung; ihr Stichtag ist das Laufzeitende (Vorschlag): es gilt die Version, die am Ende der Laufzeit gilt. Ob der Stichtag offen oder verpasst ist oder der Vertrag ausgelaufen, braucht den Tag in der Zeitzone und entscheidet betrieb/vertragsfrist/erinnerung: mit dem Tag und den Kalenderregeln in einer Tabelle, auch nur über einen Zeitpunkt als Stichtag, beantwortet cvc5 die Pflichten tote-regel nicht (Prüfung 8). Hauptversion 2, weil die Versionen einer Hauptversion dasselbe Stichtagsfeld in derselben Form haben; gültig ab dem 1. Januar 1900, dem ersten Tag, den die Pflichten rechnen, damit auch ein Vertrag, dessen Laufzeit vor Version 1.0.0 endete, eine Version findet (Vorschlag). Die Fristen sind auf 3660 Einheiten begrenzt, gleich welcher Einheit: eine größere ist tatsachen-ungueltig und hält den Lauf in der Auswertung. Nicht rechtlich geprüft.",
+    "regelwerk": "de/vertragsfrist",
+    "schicht": "gesetz",
+    "tabellen": [
+     {
+      "eingaben": {
+       "additionalProperties": false,
+       "oneOf": [
+        {
+         "properties": {
+          "autoVerlaengerung": {
+           "const": true
+          }
+         },
+         "required": [
+          "verlaengerungsdauer"
+         ]
+        },
+        {
+         "properties": {
+          "autoVerlaengerung": {
+           "const": false
+          }
+         }
+        }
+       ],
+       "properties": {
+        "autoVerlaengerung": {
+         "type": "boolean"
+        },
+        "kuendigungsfrist": {
+         "additionalProperties": false,
+         "properties": {
+          "einheit": {
+           "enum": [
+            "tage",
+            "wochen",
+            "monate"
+           ]
+          },
+          "wert": {
+           "description": "höchstens 3660 Einheiten (Vorschlag), damit beide Solver die Pflichten entscheiden",
+           "maximum": 3660,
+           "minimum": 1,
+           "type": "integer"
+          }
+         },
+         "required": [
+          "wert",
+          "einheit"
+         ],
+         "type": "object"
+        },
+        "laufzeitEnde": {
+         "description": "letzter Tag der Laufzeit, einschließlich",
+         "format": "date",
+         "type": "string"
+        },
+        "stichtagRegel": {
+         "enum": [
+          "beliebig",
+          "monatsende",
+          "quartalsende"
+         ]
+        },
+        "verlaengerungsdauer": {
+         "additionalProperties": false,
+         "properties": {
+          "einheit": {
+           "enum": [
+            "tage",
+            "wochen",
+            "monate"
+           ]
+          },
+          "wert": {
+           "description": "höchstens 3660 Einheiten (Vorschlag), damit beide Solver die Pflichten entscheiden",
+           "maximum": 3660,
+           "minimum": 1,
+           "type": "integer"
+          }
+         },
+         "required": [
+          "wert",
+          "einheit"
+         ],
+         "type": "object"
+        }
+       },
+       "required": [
+        "laufzeitEnde",
+        "kuendigungsfrist",
+        "stichtagRegel",
+        "autoVerlaengerung"
+       ],
+       "type": "object"
+      },
+      "ergebnis": {
+       "additionalProperties": false,
+       "properties": {
+        "kuendigungsstichtag": {
+         "description": "letzter Tag, an dem die Kündigung zugehen muss",
+         "format": "date",
+         "type": "string"
+        },
+        "verlaengertesEnde": {
+         "description": "Laufzeitende nach einer Verlängerung um die Verlängerungsdauer",
+         "format": "date",
+         "type": "string"
+        },
+        "wirksamkeitstermin": {
+         "description": "Tag, an dem die Kündigung wirkt",
+         "format": "date",
+         "type": "string"
+        }
+       },
+       "required": [
+        "wirksamkeitstermin",
+        "kuendigungsstichtag"
+       ],
+       "type": "object"
+      },
+      "feststellungen": [
+       {
+        "fundstelle": "§ 193 BGB auf Kündigungsfristen nicht angewandt, laut Werkstatt herrschende Meinung, ungeprüft",
+        "id": "R-KEIN-AUFSCHUB",
+        "text": "Ein Wochenende oder Feiertag verschiebt den Kündigungsstichtag nicht."
+       }
+      ],
+      "herkunft": {
+       "autoVerlaengerung": "ex:Leistungsvereinbarung.autoVerlaengerung",
+       "kuendigungsfrist": "ex:Leistungsvereinbarung.kuendigungsfrist",
+       "laufzeitEnde": "ex:Leistungsvereinbarung.laufzeitEnde",
+       "stichtagRegel": "ex:Leistungsvereinbarung.stichtagRegel",
+       "verlaengerungsdauer": "ex:Leistungsvereinbarung.verlaengerungsdauer"
+      },
+      "name": "frist",
+      "regeln": [
+       {
+        "dann": "datum.periodenende(laufzeitEnde, stichtagRegel)",
+        "fundstelle": "Annahme der Werkstatt, Kündigung nur zum Monats- oder Quartalsende vorsichtig gelesen (frist-berechnen.yaml), ungeprüft",
+        "id": "R-TERMIN",
+        "liest": [
+         "laufzeitEnde",
+         "stichtagRegel"
+        ],
+        "setzt": "wirksamkeitstermin",
+        "wenn": "stichtagRegel != \"beliebig\" && datum.periodenende(laufzeitEnde, stichtagRegel) != laufzeitEnde"
+       },
+       {
+        "dann": "laufzeitEnde",
+        "fundstelle": "laufzeitEnde ist der letzte Tag der Laufzeit, einschließlich (frist-berechnen.yaml)",
+        "id": "R-LAUFZEITENDE",
+        "liest": [
+         "laufzeitEnde"
+        ],
+        "setzt": "wirksamkeitstermin"
+       },
+       {
+        "dann": "datum.plusTage(wirksamkeitstermin, kuendigungsfrist.einheit == \"wochen\" ? -7 * kuendigungsfrist.wert : -kuendigungsfrist.wert)",
+        "fundstelle": "§ 187 Abs. 1 BGB, Rückrechnung in Kalendertagen (frist-berechnen.yaml)",
+        "id": "R-FRIST-TAGE",
+        "liest": [
+         "kuendigungsfrist",
+         "wirksamkeitstermin"
+        ],
+        "setzt": "kuendigungsstichtag",
+        "wenn": "kuendigungsfrist.einheit in [\"tage\", \"wochen\"]"
+       },
+       {
+        "dann": "datum.fristbeginnMonate(wirksamkeitstermin, kuendigungsfrist.wert)",
+        "fundstelle": "§ 187 Abs. 1 und § 188 Abs. 2 und 3 BGB, Rückrechnung (frist-berechnen.yaml)",
+        "id": "R-FRIST-MONATE",
+        "liest": [
+         "kuendigungsfrist",
+         "wirksamkeitstermin"
+        ],
+        "setzt": "kuendigungsstichtag",
+        "wenn": "kuendigungsfrist.einheit == \"monate\""
+       },
+       {
+        "dann": "verlaengerungsdauer.einheit == \"monate\" ? datum.fristendeMonate(datum.plusTage(laufzeitEnde, 1), verlaengerungsdauer.wert) : datum.plusTage(laufzeitEnde, verlaengerungsdauer.einheit == \"wochen\" ? 7 * verlaengerungsdauer.wert : verlaengerungsdauer.wert)",
+        "fundstelle": "§ 187 Abs. 2 und § 188 Abs. 2 und 3 BGB (frist-berechnen.yaml)",
+        "id": "R-VERLAENGERT-ENDE",
+        "liest": [
+         "autoVerlaengerung",
+         "laufzeitEnde",
+         "verlaengerungsdauer"
+        ],
+        "setzt": "verlaengertesEnde",
+        "wenn": "autoVerlaengerung"
+       }
+      ],
+      "stichtag": "laufzeitEnde"
+     }
+    ],
+    "version": "2.0.0",
+    "zeitzone": "Europe/Berlin"
+   }
+  ],
+  "tables": {
+   "ex:Leistungsvereinbarung": {
+    "columns": {
+     "einheit": "text",
+     "fall": "text"
+    },
+    "context": {
+     "lauf_einheit": "text",
+     "lauf_fall": "text",
+     "lauf_person": "text",
+     "person": "text"
+    },
+    "table": "bestand.leistungsvereinbarung"
+   }
+  },
+  "views": [
+   {
+    "fields": [
+     "chain",
+     "capability",
+     "version",
+     "stream",
+     "began",
+     "end"
+    ],
+    "filters": [
+     "capability",
+     "end"
+    ],
+    "over": "run",
+    "view": "runs"
+   }
+  ]
+ },
+ "streams": {
+  "reads": []
+ }
+}

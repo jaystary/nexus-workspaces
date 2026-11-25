@@ -53,6 +53,14 @@ if [ -n "${KERNEL_CHART_DIR:-}" ] && [ ! -f "${KERNEL_CHART_DIR}/Chart.yaml" ]; 
   printf 'error: KERNEL_CHART_DIR=%q does not contain Chart.yaml\n' "$KERNEL_CHART_DIR" >&2
   exit 1
 fi
+if [ -n "${THROWAWAY_GATE_RULES_FILE:-}" ] && [ ! -s "${THROWAWAY_GATE_RULES_FILE}" ]; then
+  printf 'error: THROWAWAY_GATE_RULES_FILE=%q is missing or empty\n' "$THROWAWAY_GATE_RULES_FILE" >&2
+  exit 1
+fi
+if [ -n "${THROWAWAY_FORGEJO_ADMIN_TOKEN_FILE:-}" ] && [ ! -s "${THROWAWAY_FORGEJO_ADMIN_TOKEN_FILE}" ]; then
+  printf 'error: THROWAWAY_FORGEJO_ADMIN_TOKEN_FILE=%q is missing or empty\n' "$THROWAWAY_FORGEJO_ADMIN_TOKEN_FILE" >&2
+  exit 1
+fi
 
 if [ "$WITH_SNAPSHOTS" = "1" ] || [ "$WITH_SNAPSHOTS" = "true" ]; then
   export THROWAWAY_STORAGE_CLASS="${THROWAWAY_STORAGE_CLASS:-csi-hostpath-retain}"

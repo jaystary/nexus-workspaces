@@ -1,0 +1,14 @@
+schema: workspaces/v1
+stream:
+  name: unternehmen
+  lifecycle: active
+  ring: 0
+  size: small
+  pool: shared
+  runtime: default
+  dataClass: normal
+  usesKernel: true
+  modelTokensPerDay: 1000000
+  access: gitops
+  offers: []
+  reaches: []

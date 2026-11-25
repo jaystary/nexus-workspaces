@@ -1,0 +1,46 @@
+# Invented. The installation binding (SPEC.md section 4.3): the Stream of each capability and role.
+schema: enterprise/v1
+enterprise:
+  capabilities:
+    vertragsfrist: {stream: unternehmen}
+    leistungsanfrage: {stream: unternehmen}
+  roles:
+    leistungsmanagement: {stream: unternehmen}
+    vertragsverantwortung: {stream: unternehmen}
+    factory-lead: {stream: unternehmen}
+    gate-owner: {stream: unternehmen}
+    stewards: {stream: unternehmen}
+    incident-lead: {stream: unternehmen}
+    mitglied: {stream: unternehmen}
+    governance: {stream: unternehmen}
+    prozessverantwortliche: {stream: unternehmen}
+    lead: {stream: unternehmen}
+    engineer: {stream: unternehmen}
+    fachbereich: {stream: unternehmen}
+  # Invented people: each id stands for the subject the identity service issues; nobody holds both the group that
+  # starts vertragsfrist and the one that answers it (separation of duties, which the kernel's load refuses).
+  # b8c1e5d9 consents for the processing to a run another member started (four eyes); f6a2c8e4 answers only from
+  # 2027-02-01: a role its token names is no role of it before (proposal: both, the proofs of #35).
+  accounts:
+  - id: e4b7c1d2-5a3f-4c8e-9b6d-2f1a0c7e3b58
+    memberships:
+    - {role: leistungsmanagement, from: "2026-11-01", until: "2027-10-31", record: E-0}
+    - {role: mitglied, from: "2026-11-01", until: "2027-10-31", record: E-0}
+  - id: a9d3f6e0-1b2c-4d7a-8e5f-6c0b4a2d9e17
+    memberships:
+    - {role: vertragsverantwortung, from: "2026-11-01", until: "2027-10-31", record: E-0}
+    - {role: mitglied, from: "2026-11-01", until: "2027-10-31", record: E-0}
+  - id: c2e8a4b6-7d1f-4a3c-b9e0-5f6d2c8a1b43
+    memberships:
+    - {role: lead, from: "2026-11-01", until: "2027-10-31", record: E-0}
+  - id: b8c1e5d9-3f7a-4b2e-9d6c-1a4f8e2b7c50
+    memberships:
+    - {role: leistungsmanagement, from: "2026-11-01", until: "2027-10-31", record: E-0}
+    - {role: mitglied, from: "2026-11-01", until: "2027-10-31", record: E-0}
+  - id: f6a2c8e4-9b3d-4e1f-8c7a-0d5b2e6f9a31
+    memberships:
+    - {role: vertragsverantwortung, from: "2027-02-01", until: "2027-10-31", record: E-0}
+    - {role: mitglied, from: "2026-11-01", until: "2027-10-31", record: E-0}
+  longestTerm: 365
+  adapters:
+    bestand-adapter: {at: "adapter.adapter-bestand-adapter.svc:8443", path: adapter/bestand-adapter}

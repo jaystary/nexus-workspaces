@@ -2022,7 +2022,8 @@ fn check_enterprise_and_kernel_for_side(
                 );
             } else if is_valid_authority_row_subject(&call.subject) {
                 // `enterprise.rs` already restricts `bearbeitung:` / `beteiligte:` call subjects to
-                // `project`, `records`, and `holds`; Factory-scoped `object_type` is checked below.
+                // `project`, `records`, `holds`, and `signals`; Factory-scoped `object_type` is
+                // checked below.
             } else {
                 match match_group_subject_against_scheme(&call.subject, &inst.identity.group_scheme)
                 {

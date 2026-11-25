@@ -172,6 +172,10 @@ def _load_render_core_module() -> Any:
     return _load_script_module("throwaway_render_core", SCRIPTS_DIR / "render-core.py")
 
 
+def _load_configure_forgejo_module() -> Any:
+    return _load_script_module("throwaway_configure_forgejo", SCRIPTS_DIR / "configure-forgejo-repo.py")
+
+
 class _FakeRegistryClient:
     """In-memory stand-in matching RegistryClient's push_blob / push_manifest interface."""
 
@@ -771,7 +775,7 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
         self.assertEqual(
             sources_def[0],
             {
-                "repoURL": "https://forgejo.git-sys.svc.cluster.local:443/throwaway/declarations.git",
+                "repoURL": "https://forgejo.git-sys.svc.cluster.local:3000/throwaway/declarations.git",
                 "targetRevision": "main",
                 "ref": "declaration",
             },
@@ -830,7 +834,7 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
         self.assertEqual(list(self.argocd_app_validator.iter_errors(app_harbor)), [])
         self.assertEqual(
             app_harbor["spec"]["sources"][0]["repoURL"],
-            "https://forgejo.git-sys.svc.cluster.local:443/harbor/declarations.git",
+            "https://forgejo.git-sys.svc.cluster.local:3000/harbor/declarations.git",
         )
         self.assertEqual(vals_harbor["installation"]["factory"], "harbor")
         self.assertEqual(vals_harbor["installation"]["trustDomain"], "harbor.example")
@@ -1040,8 +1044,40 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
             )
             self.assertEqual(
                 overlay_harbor["installation"]["git"]["declarationRepo"],
-                "https://forgejo.git-sys.svc.cluster.local:443/harbor/declarations.git",
+                "https://forgejo.git-sys.svc.cluster.local:3000/harbor/declarations.git",
             )
+            self.assertEqual(
+                overlay_harbor["installation"]["git"]["apiUrl"],
+                "https://forgejo.git-sys.svc.cluster.local:3000/api/v1",
+            )
+            # Defect 2: NetworkPolicy/workspace-controller-allow opens post-DNAT TCP 3000 egress
+            # to git-sys/forgejo (matching Forgejo containerPort 3000).
+            ctrl_allow = by_kn[("NetworkPolicy", "workspace-controller-allow")]
+            git_egress_ports = [
+                p.get("port")
+                for rule in (ctrl_allow.get("spec") or {}).get("egress") or []
+                for peer in rule.get("to") or []
+                if ((peer.get("namespaceSelector") or {}).get("matchLabels") or {}).get(
+                    "kubernetes.io/metadata.name"
+                )
+                == "git-sys"
+                and ((peer.get("podSelector") or {}).get("matchLabels") or {}).get(
+                    "app.kubernetes.io/name"
+                )
+                == "forgejo"
+                for p in rule.get("ports") or []
+            ]
+            self.assertEqual(git_egress_ports, [3000])
+            ctrl_cni = by_kn[("CiliumNetworkPolicy", "workspace-controller-cni-egress")]
+            cni_git_ports = [
+                p.get("port")
+                for rule in (ctrl_cni.get("spec") or {}).get("egress") or []
+                for svc in rule.get("toServices") or []
+                if (svc.get("k8sService") or {}) == {"namespace": "git-sys", "serviceName": "forgejo"}
+                for tp in rule.get("toPorts") or []
+                for p in tp.get("ports") or []
+            ]
+            self.assertEqual(cni_git_ports, ["3000"])
 
             # Verify every cluster-scoped object rendered by charts/installation (including W1 A9
             # adapter policies/bindings and PriorityClass) is explicitly deleted by core-down.sh!
@@ -1441,19 +1477,29 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
             )
 
         with tempfile.TemporaryDirectory() as td:
-            for py_script in (SCRIPTS_DIR / "oci-push.py", SCRIPTS_DIR / "render-core.py"):
+            for py_script in (
+                SCRIPTS_DIR / "oci-push.py",
+                SCRIPTS_DIR / "render-core.py",
+                SCRIPTS_DIR / "configure-forgejo-repo.py",
+            ):
                 py_compile.compile(
                     str(py_script),
                     cfile=str(Path(td) / (py_script.stem + ".pyc")),
                     doraise=True,
                 )
 
-        # Verify core-up.sh registry proxy image matches deps.txt pin and uses declarative
-        # Argo CD Application/kernel (zero imperative `helm upgrade --install` of the kernel).
+        # Verify core-up.sh registry proxy image matches deps.txt pin, checks /var/lib/gitea (not
+        # /data), uses Forgejo port 3000, wires gate rules + Forgejo webhook/branch protection, and
+        # uses declarative Argo CD Application/kernel (zero imperative `helm upgrade --install`).
         up_text = (SCRIPTS_DIR / "core-up.sh").read_text(encoding="utf-8")
         expected_reg_img = "docker.io/library/registry:" + self.deps_pins["docker.io/library/registry"]
         self.assertIn(expected_reg_img, up_text)
         self.assertIn("render-core.py", up_text)
+        self.assertIn("configure-forgejo-repo.py", up_text)
+        self.assertIn("--extra-gate-rules-file", up_text)
+        self.assertIn("/var/lib/gitea/git/repositories/", up_text)
+        self.assertNotIn("/data/git/repositories/", up_text)
+        self.assertIn("forgejo.${NS_GIT}.svc.cluster.local:3000/", up_text)
         self.assertIn("push-chart", up_text)
         self.assertIn("kernel-application.yaml", up_text)
         self.assertNotIn("helm upgrade --install", up_text)
@@ -1654,6 +1700,7 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
             SCRIPTS_DIR / "acceptance-down.sh",
             SCRIPTS_DIR / "oci-push.py",
             SCRIPTS_DIR / "render-core.py",
+            SCRIPTS_DIR / "configure-forgejo-repo.py",
             REPO_ROOT / "docs" / "walkthrough.md",
             REPO_ROOT / "docs" / "guide" / "with-the-kernel.md",
             MAKEFILE,
@@ -1793,6 +1840,370 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
                         expected_digest="sha256:" + "0" * 64,
                     ),
                 )
+
+    def test_strict_yaml_export_quotes_ambiguous_scalars_without_aliases(self) -> None:
+        render_mod = _load_render_core_module()
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            rc = render_mod.main(
+                [
+                    "--kernel-values",
+                    str(DEPLOY_DIR / "kernel-values.yaml"),
+                    "--installation-file",
+                    str(DEPLOY_DIR / "installation-kernel.yaml"),
+                    "--signer-json",
+                    json.dumps({"keys": [{"public": "0851cfc1" * 8}]}),
+                    "--chart-digest",
+                    TEST_CHART_DIGEST,
+                    "--controller-digest",
+                    TEST_CTRL_DIGEST,
+                    "--factory",
+                    "harbor",
+                    "--installation-name",
+                    "harbor-host",
+                    "--trust-domain",
+                    "harbor.example",
+                    "--has-cilium-crd",
+                    "--out-application",
+                    str(out_dir / "app.yaml"),
+                    "--out-values-object",
+                    str(out_dir / "vals.yaml"),
+                    "--out-installation-overlay",
+                    str(out_dir / "inst.yaml"),
+                    "--out-key-list",
+                    str(out_dir / "keys.json"),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            vals_raw = (out_dir / "vals.yaml").read_text(encoding="utf-8")
+            inst_raw = (out_dir / "inst.yaml").read_text(encoding="utf-8")
+            # Ambiguous hex/digest/version scalars MUST be double-quoted and alias-free (`decl`).
+            self.assertIn(f'public: "{"0851cfc1" * 8}"', vals_raw)
+            self.assertIn('digest: "sha256:', vals_raw)
+            self.assertIn('kubernetesVersion: "1.36.6"', inst_raw)
+            self.assertIn('kubernetesVersion: "1.35.10"', inst_raw)
+            self.assertIn(f'digest: "{TEST_CTRL_DIGEST}"', inst_raw)
+            for raw in (vals_raw, inst_raw):
+                self.assertNotIn("&id", raw)
+                self.assertNotIn("*id", raw)
+            # Additional ambiguous scalars (`0851cfc1`, `123456`, `0.2.0`) round-trip as str.
+            sample = render_mod.dump_strict_yaml(
+                {"hex": "0851cfc1", "digits": "123456", "ver": "0.2.0", "digest": TEST_CHART_DIGEST}
+            )
+            self.assertIn('hex: "0851cfc1"', sample)
+            self.assertIn('digits: "123456"', sample)
+            self.assertIn('ver: "0.2.0"', sample)
+            parsed = yaml.load(sample, Loader=_UniqueKeySafeLoader)
+            self.assertEqual(
+                {k: type(v) for k, v in parsed.items()},
+                {"hex": str, "digits": str, "ver": str, "digest": str},
+            )
+            # Rendered strict YAML values and installation overlay still parse cleanly under helm.
+            vals_doc = yaml.load(vals_raw, Loader=_UniqueKeySafeLoader)
+            inst_doc = yaml.load(inst_raw, Loader=_UniqueKeySafeLoader)
+            self.assertIsInstance(inst_doc["installation"]["rings"]["0"]["kubernetesVersion"], str)
+            self.assertIsInstance(vals_doc["declarations"]["keys"]["list"]["keys"][0]["public"], str)
+            proc = subprocess.run(
+                [
+                    "helm",
+                    "template",
+                    "strict-inst",
+                    str(CHARTS_DIR / "installation"),
+                    "-f",
+                    str(DEPLOY_DIR / "controller-values.yaml"),
+                    "-f",
+                    str(out_dir / "inst.yaml"),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0)
+
+    def test_extra_gate_rules_file_merges_enterprise_rule_classes_and_fails_closed(self) -> None:
+        render_mod = _load_render_core_module()
+        enterprise_rule = {
+            "name": "enterprise-freigabe",
+            "gilt": 'art == "code"',
+            "regel": '!(\"kernel/enterprise.generated.yaml\" in evidenz.code.paths || \"bff/rights.json\" in evidenz.code.paths) || evidenz.code.approved >= 1',
+            "meldung": "a change of a file bind writes needs one approval by a person other than its author",
+        }
+        regel_doc = {
+            "rules": [enterprise_rule],
+            "required": {"code": ["enterprise-freigabe"]},
+            "names": {"evidenz.code.approved": "int", "evidenz.code.paths": "texts"},
+            "cases": [{"name": "ignored-test-case", "open": True}],
+        }
+        inner_bundle = {
+            "rules": [enterprise_rule],
+            "required": {"code": ["enterprise-freigabe"]},
+            "names": {"evidenz.code.approved": "int", "evidenz.code.paths": "texts"},
+            "classes": {"leistungsanfrage": 2, "vertragsfrist": 2},
+        }
+        build_gate_doc = {
+            "digest": _canonical_sha256(inner_bundle),
+            "rules": inner_bundle,
+        }
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            regel_path = td_path / "regel.json"
+            regel_path.write_text(json.dumps(regel_doc), encoding="utf-8")
+            loaded_regel = render_mod.load_extra_gate_rules(regel_path)
+            self.assertNotIn("cases", loaded_regel)
+
+            gate_json_path = td_path / "gate.json"
+            gate_json_path.write_text(json.dumps(build_gate_doc), encoding="utf-8")
+            loaded_bundle = render_mod.load_extra_gate_rules(gate_json_path)
+
+            _, vals, overlay_ctx, _ = render_mod.build_core_artifacts(
+                base_kernel_values=self.kernel_vals,
+                base_installation_doc=self.inst_doc,
+                pub_hex=TEST_PUB_HEX,
+                chart_digest=TEST_CHART_DIGEST,
+                controller_digest=TEST_CTRL_DIGEST,
+                factory="harbor",
+                git_status_context="custom-ws",
+                extra_gate_rules=loaded_bundle,
+            )
+            self.assertEqual(overlay_ctx["installation"]["git"]["statusContext"], "custom-ws")
+            merged_rules = vals["declarations"]["gate"]["rules"]
+            self.assertEqual(
+                vals["declarations"]["gate"]["digest"],
+                _canonical_sha256(merged_rules),
+            )
+            self.assertIn(enterprise_rule, merged_rules["rules"])
+            # Deterministic key order matching kernel-values.yaml (never PYTHONHASHSEED-dependent).
+            added_rule = next(r for r in merged_rules["rules"] if r["name"] == "enterprise-freigabe")
+            self.assertEqual(list(added_rule.keys()), ["gilt", "meldung", "name", "regel"])
+            rule_names = [r["name"] for r in merged_rules["rules"]]
+            self.assertIn("code-peer-approvals", rule_names)
+            self.assertIn("authority-no-grant", rule_names)
+            self.assertEqual(
+                merged_rules["required"]["code"],
+                ["code-peer-approvals", "enterprise-freigabe"],
+            )
+            self.assertEqual(merged_rules["required"]["authority"], ["authority-no-grant"])
+            self.assertEqual(merged_rules["names"]["evidenz.code.paths"], "texts")
+            self.assertEqual(merged_rules["classes"]["vertragsfrist"], 2)
+            self.assertEqual(merged_rules["classes"]["leistungsanfrage"], 2)
+            self.assertEqual(merged_rules["classes"]["installation.yaml"], 3)
+            self.assertEqual(merged_rules["classes"]["enterprise/*"], 3)
+
+            # Tampered build/gate.json digest fails closed.
+            bad_bundle_path = td_path / "bad-gate.json"
+            bad_bundle_path.write_text(
+                json.dumps({"digest": ZERO_DIGEST, "rules": inner_bundle}), encoding="utf-8"
+            )
+            with self.assertRaisesRegex(ValueError, "digest"):
+                render_mod.load_extra_gate_rules(bad_bundle_path)
+
+        # Conflicting names type, unknown fact type, conflicting rule body, weakened floor, and nullable built-in fail closed.
+        for bad_extra, err_pat in (
+            ({"names": {"evidenz.code.approved": "text"}}, "type conflict"),
+            ({"names": {"evidenz.code.custom": "string"}}, "type must be one of"),
+            (
+                {
+                    "rules": [
+                        {
+                            "name": "code-peer-approvals",
+                            "gilt": 'art == "code"',
+                            "regel": "true",
+                            "meldung": "weakened",
+                        }
+                    ]
+                },
+                "already exists in installation Gate bundle",
+            ),
+            (
+                {
+                    "rules": [
+                        dict(self.kernel_vals["declarations"]["gate"]["rules"]["rules"][0])
+                    ]
+                },
+                "already exists in installation Gate bundle",
+            ),
+            ({"classes": {"installation.yaml": 1}}, "violates D21/W2/W1 floor"),
+            ({"nullable": ["evidenz.code.approved"]}, "built-in Gate fact"),
+            ({"required": {"code": ["nonexistent-rule"]}}, "undeclared rule"),
+        ):
+            with self.assertRaisesRegex(ValueError, err_pat):
+                render_mod.build_core_artifacts(
+                    base_kernel_values=self.kernel_vals,
+                    base_installation_doc=self.inst_doc,
+                    pub_hex=TEST_PUB_HEX,
+                    chart_digest=TEST_CHART_DIGEST,
+                    controller_digest=TEST_CTRL_DIGEST,
+                    extra_gate_rules=bad_extra,
+                )
+
+    def test_configure_forgejo_repo_payloads_and_idempotent_reconcile(self) -> None:
+        cfg_mod = _load_configure_forgejo_module()
+        webhook_url = "http://workspace-controller.ws-ctrl.svc.cluster.local:8080/webhooks/git"
+        hook_payload = cfg_mod.build_webhook_payload(webhook_url=webhook_url, secret="s3cr3t")
+        self.assertEqual(hook_payload["type"], "forgejo")
+        self.assertIs(hook_payload["active"], True)
+        self.assertEqual(
+            hook_payload["events"],
+            [
+                "pull_request",
+                "pull_request_review",
+                "pull_request_approved",
+                "pull_request_rejected",
+                "pull_request_sync",
+                "push",
+            ],
+        )
+        # Malformed token with embedded newline fails closed without interpolating the raw token.
+        with self.assertRaises(ValueError) as ctx_err:
+            cfg_mod._validate_inputs(
+                repo_slug="harbor/declarations",
+                branch="main",
+                webhook_url=webhook_url,
+                status_context="workspace",
+                secret="s3cr3t",
+                token="SECRET-TOKEN-LINE1\nLINE2",
+            )
+        self.assertNotIn("SECRET-TOKEN", str(ctx_err.exception))
+        self.assertEqual(
+            hook_payload["config"],
+            {"url": webhook_url, "content_type": "json", "secret": "s3cr3t"},
+        )
+        bp_payload = cfg_mod.build_branch_protection_payload(branch="main", status_context="workspace")
+        self.assertEqual(
+            bp_payload,
+            {
+                "rule_name": "main",
+                "apply_to_admins": True,
+                "enable_push": False,
+                "enable_push_whitelist": False,
+                "push_whitelist_usernames": [],
+                "push_whitelist_teams": [],
+                "push_whitelist_deploy_keys": False,
+                "enable_merge_whitelist": False,
+                "merge_whitelist_usernames": [],
+                "merge_whitelist_teams": [],
+                "enable_status_check": True,
+                "status_check_contexts": ["workspace/check", "workspace/gate"],
+                "required_approvals": 0,
+                "enable_approvals_whitelist": False,
+                "approvals_whitelist_username": [],
+                "approvals_whitelist_teams": [],
+                "block_on_rejected_reviews": False,
+                "block_on_official_review_requests": False,
+                "block_on_outdated_branch": True,
+                "dismiss_stale_approvals": False,
+                "ignore_stale_approvals": False,
+                "require_signed_commits": False,
+                "protected_file_patterns": "",
+                "unprotected_file_patterns": "",
+            },
+        )
+
+        class _FakeForgejoApi:
+            def __init__(self) -> None:
+                self.hooks: list[dict[str, Any]] = []
+                self.bps: list[dict[str, Any]] = []
+                self.calls: list[tuple[str, str]] = []
+                self._next_hook_id = 0
+
+            def request(
+                self, method: str, path: str, body: dict[str, Any] | None = None
+            ) -> tuple[int, Any]:
+                self.calls.append((method, path))
+                if path.endswith("/hooks"):
+                    if method == "GET":
+                        return 200, [json.loads(json.dumps(h)) for h in self.hooks]
+                    if method == "POST" and body is not None:
+                        self._next_hook_id += 1
+                        rec = json.loads(json.dumps(body))
+                        rec["id"] = self._next_hook_id
+                        self.hooks.append(rec)
+                        return 201, rec
+                if "/hooks/" in path:
+                    hid = int(path.rsplit("/", 1)[1])
+                    if method == "DELETE":
+                        for idx, h in enumerate(self.hooks):
+                            if h["id"] == hid:
+                                self.hooks.pop(idx)
+                                return 204, None
+                    if method == "PATCH" and body is not None:
+                        # Real Forgejo PATCH /hooks/{id} only updates url and content_type
+                        # inside config and ignores config.secret.
+                        for h in self.hooks:
+                            if h["id"] == hid:
+                                for k, v in body.items():
+                                    if k == "config" and isinstance(v, dict):
+                                        cfg = dict(h.get("config") or {})
+                                        for allowed in ("url", "content_type"):
+                                            if allowed in v:
+                                                cfg[allowed] = v[allowed]
+                                        h["config"] = cfg
+                                    else:
+                                        h[k] = v
+                                return 200, h
+                if path.endswith("/branch_protections"):
+                    if method == "GET":
+                        return 200, [json.loads(json.dumps(bp)) for bp in self.bps]
+                    if method == "POST" and body is not None:
+                        self.bps.append(json.loads(json.dumps(body)))
+                        return 201, body
+                if "/branch_protections/" in path:
+                    name = urllib.parse.unquote(path.rsplit("/", 1)[1])
+                    if method == "DELETE":
+                        for idx, bp in enumerate(self.bps):
+                            if bp["rule_name"] == name:
+                                self.bps.pop(idx)
+                                return 204, None
+                    if method == "PATCH" and body is not None:
+                        for bp in self.bps:
+                            if bp["rule_name"] == name:
+                                bp.update(body)
+                                return 200, bp
+                return 404, None
+
+        api = _FakeForgejoApi()
+        self.assertEqual(
+            cfg_mod.reconcile_webhook(api, repo_slug="harbor/declarations", webhook_url=webhook_url, secret="k1"),
+            "created",
+        )
+        self.assertEqual(
+            cfg_mod.reconcile_webhook(api, repo_slug="harbor/declarations", webhook_url=webhook_url, secret="k2"),
+            "recreated",
+        )
+        self.assertEqual(len(api.hooks), 1)
+        self.assertEqual(api.hooks[0]["config"]["secret"], "k2")
+        self.assertIn(("DELETE", "/api/v1/repos/harbor/declarations/hooks/1"), api.calls)
+        self.assertFalse(any(m == "PATCH" and "/hooks/" in p for m, p in api.calls))
+
+        self.assertEqual(
+            cfg_mod.reconcile_branch_protection(
+                api, repo_slug="harbor/declarations", branch="main", status_context="workspace"
+            ),
+            "created",
+        )
+        # Seed stale/unsafe settings on the existing rule and verify recreate clears them completely.
+        api.bps[0]["apply_to_admins"] = False
+        api.bps[0]["enable_merge_whitelist"] = True
+        api.bps[0]["merge_whitelist_usernames"] = ["controller-bot"]
+        self.assertEqual(
+            cfg_mod.reconcile_branch_protection(
+                api, repo_slug="harbor/declarations", branch="main", status_context="workspace"
+            ),
+            "recreated",
+        )
+        self.assertEqual(len(api.bps), 1)
+        self.assertTrue(api.bps[0]["apply_to_admins"])
+        self.assertFalse(api.bps[0]["enable_merge_whitelist"])
+        self.assertEqual(api.bps[0]["merge_whitelist_usernames"], [])
+        self.assertIn(("DELETE", "/api/v1/repos/harbor/declarations/branch_protections/main"), api.calls)
+
+        # core-up.sh must never default FORGEJO_ADMIN_TOKEN_FILE to CONTROLLER_GIT_TOKEN_FILE.
+        core_up_text = (REPO_ROOT / "deploy" / "throwaway-host" / "scripts" / "core-up.sh").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn('FORGEJO_ADMIN_TOKEN_FILE="${THROWAWAY_FORGEJO_ADMIN_TOKEN_FILE:-}"', core_up_text)
+        self.assertNotIn("FORGEJO_ADMIN_TOKEN_FILE=\"${THROWAWAY_FORGEJO_ADMIN_TOKEN_FILE:-${CONTROLLER_GIT_TOKEN_FILE}}\"", core_up_text)
+        self.assertIn("WARNING: [8/8] Skipping Forgejo webhook and branch protection", core_up_text)
 
 
 if __name__ == "__main__":

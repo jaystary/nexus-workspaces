@@ -22,8 +22,8 @@ installation:
     groupClaim: groups
     groupScheme: /{factory}/{stream}/{role}
   git:
-    declarationRepo: https://forgejo.git-sys.svc.cluster.local:443/throwaway/declarations.git
-    apiUrl: https://forgejo.git-sys.svc.cluster.local:443/api/v1
+    declarationRepo: https://forgejo.git-sys.svc.cluster.local:3000/throwaway/declarations.git
+    apiUrl: https://forgejo.git-sys.svc.cluster.local:3000/api/v1
     provider: forgejo
     statusContext: workspace
   delivery:
