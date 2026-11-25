@@ -528,12 +528,25 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
         self.assertEqual(gate_classes.get("adapters/*/keys.json"), 2)
         rule_by_name = {r["name"]: r for r in kv["declarations"]["gate"]["rules"]["rules"]}
         self.assertIn("code-peer-approvals", rule_by_name)
-        self.assertIn("authority-no-grant", rule_by_name)
-        self.assertIn("evidenz.befugnis.grant == 0", rule_by_name["authority-no-grant"]["regel"])
-        self.assertIn("evidenz.befugnis.principle == 0", rule_by_name["authority-no-grant"]["regel"])
+        # Issue #119: a grant (the first delivery onto the empty bootstrap) passes with two
+        # non-author approvals; a principle violation never passes.
         self.assertEqual(
-            kv["declarations"]["gate"]["rules"]["names"].get("evidenz.befugnis.principle"), "int"
+            rule_by_name.get("authority-grant-four-eyes"),
+            {
+                "gilt": 'art == "authority"',
+                "meldung": "a principle violation never passes; a change that grants rows requires at least two non-author approvals",
+                "name": "authority-grant-four-eyes",
+                "regel": "evidenz.befugnis.principle == 0 && (evidenz.befugnis.grant == 0 || evidenz.code.approved >= 2)",
+            },
         )
+        self.assertNotIn("authority-no-grant", rule_by_name)
+        self.assertEqual(
+            kv["declarations"]["gate"]["rules"]["required"]["authority"], ["authority-grant-four-eyes"]
+        )
+        gate_names = kv["declarations"]["gate"]["rules"]["names"]
+        for fact in ("evidenz.befugnis.grant", "evidenz.befugnis.principle", "evidenz.code.approved"):
+            self.assertEqual(gate_names.get(fact), "int", fact)
+        self.assertNotIn("nullable", kv["declarations"]["gate"]["rules"])
         self.assertEqual(
             kv["declarations"]["keys"]["digest"],
             _canonical_sha256(kv["declarations"]["keys"]["list"]),
@@ -1977,12 +1990,12 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
             self.assertEqual(list(added_rule.keys()), ["gilt", "meldung", "name", "regel"])
             rule_names = [r["name"] for r in merged_rules["rules"]]
             self.assertIn("code-peer-approvals", rule_names)
-            self.assertIn("authority-no-grant", rule_names)
+            self.assertIn("authority-grant-four-eyes", rule_names)
             self.assertEqual(
                 merged_rules["required"]["code"],
                 ["code-peer-approvals", "enterprise-freigabe"],
             )
-            self.assertEqual(merged_rules["required"]["authority"], ["authority-no-grant"])
+            self.assertEqual(merged_rules["required"]["authority"], ["authority-grant-four-eyes"])
             self.assertEqual(merged_rules["names"]["evidenz.code.paths"], "texts")
             self.assertEqual(merged_rules["classes"]["vertragsfrist"], 2)
             self.assertEqual(merged_rules["classes"]["leistungsanfrage"], 2)
@@ -2022,6 +2035,20 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
                 },
                 "already exists in installation Gate bundle",
             ),
+            (
+                {
+                    "rules": [
+                        {
+                            "name": "authority-grant-four-eyes",
+                            "gilt": 'art == "authority"',
+                            "regel": "true",
+                            "meldung": "weakened",
+                        }
+                    ]
+                },
+                "already exists in installation Gate bundle",
+            ),
+            ({"nullable": ["evidenz.befugnis.grant"]}, "built-in Gate fact"),
             ({"classes": {"installation.yaml": 1}}, "violates D21/W2/W1 floor"),
             ({"nullable": ["evidenz.code.approved"]}, "built-in Gate fact"),
             ({"required": {"code": ["nonexistent-rule"]}}, "undeclared rule"),

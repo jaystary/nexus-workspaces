@@ -1,0 +1,30 @@
+# Feature: WS-ENT-2
+# Cases of the installation's authority rule `authority-grant-four-eyes` (issue #119, `SPEC.md` §8.4)
+# for the throw-away host run, against the live `kernel-node` with the bundle of
+# `deploy/throwaway-host/kernel-values.yaml`. Each case is one pull request on the declaration
+# repository; `approvals` are official Forgejo reviews `APPROVED` at the head, by login.
+# `declarations` names what the head's `kernel/enterprise.generated.yaml` does against `main`.
+# Expected: the controller's `<statusContext>/gate` and the results of the kernel's `kind: authority`
+# record (`aenderung.entschieden`); `kind: code` must be open for the gate status to be success.
+author: autorin
+cases:
+  - name: first delivery, two approvals of others
+    declarations: first delivery onto the empty bootstrap (grants rows)
+    approvals: [pruefer-a, pruefer-b]
+    authority: {open: true, authority-grant-four-eyes: erfuellt}
+  - name: first delivery, one approval
+    declarations: first delivery onto the empty bootstrap (grants rows)
+    approvals: [pruefer-a]
+    authority: {open: false, authority-grant-four-eyes: verletzt}
+  - name: first delivery, two approvals, one the author's
+    declarations: first delivery onto the empty bootstrap (grants rows)
+    approvals: [autorin, pruefer-a]
+    authority: {open: false, authority-grant-four-eyes: verletzt}
+  - name: principle violation, two approvals
+    declarations: a temporary membership whose principle no approver signs (principle > 0)
+    approvals: [pruefer-a, pruefer-b]
+    authority: {open: false, authority-grant-four-eyes: verletzt}
+  - name: grants nothing, the approvals the code Gate asks
+    declarations: after the first delivery, removes one row (grant 0)
+    approvals: [pruefer-a]
+    authority: {open: true, authority-grant-four-eyes: erfuellt}
