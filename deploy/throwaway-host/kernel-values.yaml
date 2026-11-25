@@ -46,7 +46,7 @@ signer:
   key: node-1
 declarations:
   gate:
-    digest: sha256:e783291dda8229382994a97a9b69da727c50a00a7450d10bfdeb9cc6bef3401f
+    digest: sha256:105423a907c6b0860db4e8e58e4a345f11a526e33be95a2ed3480381e2d90cba
     rules:
       classes:
         adapters/*/adapter.yaml: 3
@@ -63,7 +63,7 @@ declarations:
         evidenz.code.approved: int
       required:
         authority:
-          - authority-no-grant
+          - authority-grant-four-eyes
         code:
           - code-peer-approvals
       rules:
@@ -71,10 +71,12 @@ declarations:
           meldung: class 3 changes require at least two non-author approvals; class 0-2 changes require at least one
           name: code-peer-approvals
           regel: evidenz.code.approved >= 1 && (klasse < 3 || evidenz.code.approved >= 2)
+        # A grant nobody holds yet (the first delivery onto the empty bootstrap, a new capability)
+        # passes with two non-author approvals, the bar of a class 3 file; a principle violation never.
         - gilt: 'art == "authority"'
-          meldung: authority grant and principle violation counts must be zero
-          name: authority-no-grant
-          regel: evidenz.befugnis.grant == 0 && evidenz.befugnis.principle == 0
+          meldung: a principle violation never passes; a change that grants rows requires at least two non-author approvals
+          name: authority-grant-four-eyes
+          regel: evidenz.befugnis.principle == 0 && (evidenz.befugnis.grant == 0 || evidenz.code.approved >= 2)
   # Placeholder public key matching the kernel chart's `harbor.yaml`/`orchard.yaml` examples so
   # offline schema/template validation passes; replaced ephemerally at install time by `core-up.sh`
   # with the live public key emitted by `key-stand-in`.
