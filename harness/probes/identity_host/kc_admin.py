@@ -211,6 +211,69 @@ def drop(cfg):
     return {"ok": status == 404, "realmGone": status == 404}
 
 
+def group(tok, base, parent_id, name):
+    """The id of the group `name` under `parent_id` (the realm's top level when None), made if absent."""
+    path = f"{base}/groups/{parent_id}/children" if parent_id else f"{base}/groups"
+
+    def find():
+        status, found = call("GET", f"{path}?max=1000&briefRepresentation=true", tok)
+        need(status, (200,), f"list groups under {parent_id or 'the realm'}", found)
+        return next((g["id"] for g in found if g.get("name") == name), None)
+
+    gid = find()
+    if gid:
+        return gid
+    status, value = call("POST", path, tok, {"name": name})
+    need(status, (201,), f"create group {name}", value)
+    return find()
+
+
+def people(cfg):
+    """Stands in for the installation base (SPEC.md section 5.7): the groups of each Stream, the
+    connect page's client with its group mapper, and synthetic users with their groups. The
+    passwords and the client secret come in `cfg`, read from stdin."""
+    tok = admin_token()
+    base = f"/admin/realms/{cfg['realm']}"
+    factory_id = group(tok, base, None, cfg["factory"])
+    groups = {}
+    for stream in cfg["streams"]:
+        stream_id = group(tok, base, factory_id, stream)
+        for role in ("admin", "gitops", "lead"):
+            groups[f"/{cfg['factory']}/{stream}/{role}"] = group(tok, base, stream_id, role)
+    conn = cfg["connect"]
+    status, value = call("POST", f"{base}/clients", tok, {
+        "clientId": conn["clientId"], "enabled": True, "publicClient": False, "secret": conn["secret"],
+        "standardFlowEnabled": True, "implicitFlowEnabled": False, "directAccessGrantsEnabled": False,
+        "serviceAccountsEnabled": False, "fullScopeAllowed": False, "redirectUris": [conn["redirectUri"]],
+        "attributes": {"pkce.code.challenge.method": "S256"},
+        "protocolMappers": [{
+            "name": "groups", "protocol": "openid-connect", "protocolMapper": "oidc-group-membership-mapper",
+            "config": {"claim.name": cfg["groupClaim"], "full.path": "true", "id.token.claim": "true",
+                       "access.token.claim": "false", "userinfo.token.claim": "true"},
+        }],
+    })
+    need(status, (201, 409), "create connect client", value)
+    members = {}
+    for person in cfg["people"]:
+        # A complete, verified profile keeps Keycloak from asking for one after the password.
+        status, _ = call("POST", f"{base}/users", tok, {
+            "username": person["name"], "enabled": True, "firstName": "Synthetic", "lastName": person["name"],
+            "email": f"{person['name']}@example.invalid", "emailVerified": True,
+        })
+        need(status, (201, 409), f"create user {person['name']}")
+        status, found = call("GET", f"{base}/users?username={urllib.parse.quote(person['name'])}&exact=true", tok)
+        need(status, (200,), f"find user {person['name']}")
+        uid = found[0]["id"]
+        status, _ = call("PUT", f"{base}/users/{uid}/reset-password", tok, {"type": "password", "value": person["password"], "temporary": False})
+        need(status, (204,), f"set the password of {person['name']}")
+        for path in person["groups"]:
+            status, value = call("PUT", f"{base}/users/{uid}/groups/{groups[path]}", tok)
+            need(status, (204,), f"put {person['name']} into {path}", value)
+        members[person["name"]] = person["groups"]
+    return {"ok": True, "groups": sorted(groups), "members": members}
+
+
 if __name__ == "__main__":
-    op, arg = sys.argv[1], json.loads(sys.argv[2])
-    print(json.dumps({"setup": setup, "state": state, "drop": drop}[op](arg), sort_keys=True))
+    # `-` reads the argument from stdin, so a password never shows in a process list.
+    op, arg = sys.argv[1], json.loads(sys.stdin.read() if sys.argv[2] == "-" else sys.argv[2])
+    print(json.dumps({"setup": setup, "state": state, "people": people, "drop": drop}[op](arg), sort_keys=True))
