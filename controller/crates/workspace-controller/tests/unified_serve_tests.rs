@@ -441,6 +441,16 @@ fn subsystems_config_supports_standalone_zero_kernel_and_full_six_loops_and_fail
     assert!(standalone.has_leader_reconcilers());
     assert!(standalone.delivery.is_some());
     assert!(standalone.identity.is_some());
+    assert_eq!(
+        standalone
+            .identity
+            .as_ref()
+            .unwrap()
+            .keycloak()
+            .kernel_audience,
+        None,
+        "standalone mode must leave kernel_audience unset"
+    );
     assert!(standalone.rbac.is_some());
     assert!(standalone.lifecycle.is_some());
     assert!(standalone.git_gate.is_some());
@@ -632,6 +642,14 @@ fn subsystems_config_supports_standalone_zero_kernel_and_full_six_loops_and_fail
         "https://kernel.core-ns.svc:8443",
     );
     full_env.insert(
+        "WORKSPACE_CONTROLLER_KERNEL_AUDIENCE",
+        "meridian-kernel-api",
+    );
+    full_env.insert(
+        "WORKSPACE_CONTROLLER_IDENTITY_KERNEL_EXCHANGE_SUBJECT",
+        "system:serviceaccount:app:bff-exchange",
+    );
+    full_env.insert(
         "WORKSPACE_CONTROLLER_METRICS_QUERY_URL",
         "http://127.0.0.1:9090/api/v1/query",
     );
@@ -645,6 +663,23 @@ fn subsystems_config_supports_standalone_zero_kernel_and_full_six_loops_and_fail
     })
     .unwrap();
     assert!(!full.is_standalone());
+    assert_eq!(
+        full.identity
+            .as_ref()
+            .unwrap()
+            .keycloak()
+            .kernel_audience
+            .as_deref(),
+        Some("meridian-kernel-api")
+    );
+    assert_eq!(
+        full.identity
+            .as_ref()
+            .unwrap()
+            .keycloak()
+            .kernel_exchange_subject,
+        "system:serviceaccount:app:bff-exchange"
+    );
     assert_eq!(
         full.enabled_subsystem_names(),
         vec![
@@ -668,6 +703,19 @@ fn subsystems_config_supports_standalone_zero_kernel_and_full_six_loops_and_fail
         })
         .is_err(),
         "kernel Gate without WORKSPACE_CONTROLLER_KERNEL_KEY_LIST_FILE must fail closed"
+    );
+
+    // 4a2. Missing WORKSPACE_CONTROLLER_KERNEL_AUDIENCE in kernel-enabled mode with identity
+    //      enabled MUST fail closed (prevents deleting existing stream-*-kernel clients!).
+    let mut missing_kernel_aud = full_env.clone();
+    missing_kernel_aud.remove("WORKSPACE_CONTROLLER_KERNEL_AUDIENCE");
+    missing_kernel_aud.remove("WORKSPACE_CONTROLLER_IDENTITY_KERNEL_EXCHANGE_SUBJECT");
+    assert!(
+        ServeSubsystemsConfig::from_controller_config_and_env(&ctrl, |k| {
+            missing_kernel_aud.get(k).map(|v| (*v).to_owned())
+        })
+        .is_err(),
+        "kernel mode with identity enabled but missing WORKSPACE_CONTROLLER_KERNEL_AUDIENCE must fail closed"
     );
 
     // 4b. Retired Bearer/auth-mode env vars fail closed across WS8a/WS8b/WS8c even when all five
@@ -718,6 +766,20 @@ fn subsystems_config_supports_standalone_zero_kernel_and_full_six_loops_and_fail
             &[(
                 "WORKSPACE_CONTROLLER_SPIFFE_SVID_CERT_FILE",
                 "/var/run/spire/svid.pem",
+            )],
+        ),
+        (
+            "kernel_audience_without_kernel_loops",
+            &[(
+                "WORKSPACE_CONTROLLER_KERNEL_AUDIENCE",
+                "meridian-kernel-api",
+            )],
+        ),
+        (
+            "kernel_exchange_subject_without_kernel_loops",
+            &[(
+                "WORKSPACE_CONTROLLER_IDENTITY_KERNEL_EXCHANGE_SUBJECT",
+                "system:serviceaccount:app:bff-exchange",
             )],
         ),
         (
@@ -1125,6 +1187,7 @@ async fn production_in_cluster_leader_spawner_wires_exact_standalone_and_six_loo
     let full_subsystems = ServeSubsystemsConfig::from_controller_config_and_env(&ctrl, |k| {
         match k {
             "WORKSPACE_CONTROLLER_KERNEL_URL" => Some(kernel_url.clone()),
+            "WORKSPACE_CONTROLLER_KERNEL_AUDIENCE" => Some("meridian-kernel-api".to_owned()),
             "WORKSPACE_CONTROLLER_SPIFFE_SVID_CERT_FILE" => Some("/var/run/spire/svid.pem".to_owned()),
             "WORKSPACE_CONTROLLER_SPIFFE_SVID_KEY_FILE" => Some("/var/run/spire/key.pem".to_owned()),
             "WORKSPACE_CONTROLLER_SPIFFE_TRUST_BUNDLE_FILE" => {
@@ -1350,6 +1413,10 @@ json.dump({"namespace": ns, "env": env}, sys.stdout)
     assert!(sa_sub.is_standalone());
     assert!(sa_sub.delivery.is_some());
     assert!(sa_sub.identity.is_some());
+    assert_eq!(
+        sa_sub.identity.as_ref().unwrap().keycloak().kernel_audience,
+        None
+    );
     assert!(sa_sub.rbac.is_some());
     assert!(!sa_sub.lifecycle.as_ref().unwrap().spire_enabled());
     assert!(sa_sub.git_gate.as_ref().unwrap().kernel_gate.is_none());
@@ -1363,6 +1430,16 @@ json.dump({"namespace": ns, "env": env}, sys.stdout)
         ServeSubsystemsConfig::from_controller_config_and_env(&nw_ctrl, |k| nw_env.get(k).cloned())
             .unwrap();
     assert!(!nw_sub.is_standalone());
+    assert_eq!(
+        nw_sub
+            .identity
+            .as_ref()
+            .unwrap()
+            .keycloak()
+            .kernel_audience
+            .as_deref(),
+        Some("nordwerk-kernel-api")
+    );
     assert!(nw_sub.lifecycle.as_ref().unwrap().spire_enabled());
     assert!(nw_sub.git_gate.as_ref().unwrap().kernel_gate.is_some());
     assert!(nw_sub.quiesce.is_some());

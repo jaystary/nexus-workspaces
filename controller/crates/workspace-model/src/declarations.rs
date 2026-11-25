@@ -186,6 +186,9 @@ pub struct IdentitySpec {
     pub group_scheme: String,
     /// The one virtual service account whose token a Stream's client accepts (`None`: default).
     pub workload_subject: Option<String>,
+    /// The one virtual service account whose token a Stream's RFC 8693 human token-exchange client
+    /// (`stream-<name>-kernel`, `W5`) accepts (`None`: default `system:serviceaccount:default:kernel-exchange`).
+    pub kernel_exchange_subject: Option<String>,
     /// Optional inline PEM-encoded X.509 CA certificate bundle for private-CA issuers.
     pub certificate_authority: Option<String>,
     /// Optional OAuth 2.0 redirect URIs for per-Stream public PKCE login clients (`None`: default
@@ -1482,6 +1485,34 @@ fn validate_installation_spec(
         "must be a qualified DNS name containing at least one dot (3..=253)",
     );
 
+    if let (Some(ident), Some(core_opt)) = (&identity, &core) {
+        if core_opt.is_none() && ident.kernel_exchange_subject.is_some() {
+            ctx.err_key(
+                "/installation/identity/kernelExchangeSubject",
+                "identity-kernel-exchange-subject-without-core",
+                "W5",
+                "`/installation/identity/kernelExchangeSubject` is only permitted when `installation.core` is present",
+            );
+        } else if core_opt.is_some() {
+            let eff_wl = ident
+                .workload_subject
+                .as_deref()
+                .unwrap_or("system:serviceaccount:default:workload");
+            let eff_ke = ident
+                .kernel_exchange_subject
+                .as_deref()
+                .unwrap_or("system:serviceaccount:default:kernel-exchange");
+            if eff_wl == eff_ke {
+                ctx.err_val(
+                    "/installation/identity/kernelExchangeSubject",
+                    "identity-kernel-exchange-subject-collision",
+                    "W5",
+                    "effective `installation.identity.kernelExchangeSubject` must differ from `installation.identity.workloadSubject` so Keycloak federated-jwt lookup stays unambiguous",
+                );
+            }
+        }
+    }
+
     Some(InstallationSpec {
         name: name?,
         factory: factory?,
@@ -1537,6 +1568,7 @@ fn validate_identity(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<Identity
             "groupClaim",
             "groupScheme",
             "workloadSubject",
+            "kernelExchangeSubject",
             "certificateAuthority",
             "loginRedirectUris",
         ],
@@ -1588,6 +1620,20 @@ fn validate_identity(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<Identity
             obj,
             p,
             "workloadSubject",
+            is_workload_subject,
+            "schema",
+            "must be `system:serviceaccount:<namespace>:<name>` outside `kube-system`",
+        )
+        .map(Some)
+    } else {
+        Some(None)
+    };
+
+    let kernel_exchange_subject = if obj.contains_key("kernelExchangeSubject") {
+        ctx.require_formatted_string(
+            obj,
+            p,
+            "kernelExchangeSubject",
             is_workload_subject,
             "schema",
             "must be `system:serviceaccount:<namespace>:<name>` outside `kube-system`",
@@ -1704,6 +1750,7 @@ fn validate_identity(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<Identity
         group_claim: group_claim?,
         group_scheme: group_scheme?,
         workload_subject: workload_subject?,
+        kernel_exchange_subject: kernel_exchange_subject?,
         certificate_authority: certificate_authority?,
         login_redirect_uris: login_redirect_uris?,
     })
@@ -2156,14 +2203,28 @@ fn validate_core(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<CoreSpec> {
     let telemetry = ctx
         .require_field(obj, p, "telemetry")
         .and_then(|v| validate_core_endpoint(ctx, v, "/installation/core/telemetry"));
-    let kernel_audience = ctx.require_formatted_string(
-        obj,
-        p,
-        "kernelAudience",
-        is_kernel_audience,
-        "schema",
-        "must match allowed audience syntax (1..=256)",
-    );
+    let kernel_audience = ctx
+        .require_formatted_string(
+            obj,
+            p,
+            "kernelAudience",
+            is_kernel_audience,
+            "schema",
+            "must match allowed audience syntax (1..=256)",
+        )
+        .and_then(|aud| {
+            if aud.starts_with("stream-") {
+                ctx.err_val(
+                    &join_pointer(p, "kernelAudience"),
+                    "schema-d19-kernel-audience-stream-prefix",
+                    "D19",
+                    "`/installation/core/kernelAudience` must never start with `stream-` (`D19`)",
+                );
+                None
+            } else {
+                Some(aud)
+            }
+        });
     let trust_domain = ctx.require_formatted_string(
         obj,
         p,

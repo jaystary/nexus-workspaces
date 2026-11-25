@@ -222,6 +222,8 @@ OIDC Bearer JWT exchange once #92 lands.
   {{- include "installation.validateDnsSubdomain" (dict "name" "controller.caBundles.metricsConfigMap" "value" $metricsCaCm) -}}
 {{- end -}}
 {{- $kernelUrl := "" -}}
+{{- $kernelAudience := "" -}}
+{{- $kernelExchangeSubject := "" -}}
 {{- $telemetryUrl := "" -}}
 {{- $gatewayNs := "" -}}
 {{- $ctrlSpiffeId := "" -}}
@@ -240,8 +242,32 @@ OIDC Bearer JWT exchange once #92 lands.
 {{- $keyListCm := "" -}}
 {{- $keyListKey := "" -}}
 {{- $keyListMount := "" -}}
+{{- if and (not $hasCore) (hasKey $inst.identity "kernelExchangeSubject") -}}
+  {{- fail "installation.identity.kernelExchangeSubject is only permitted when installation.core is present" -}}
+{{- end -}}
 {{- if $hasCore -}}
   {{- $kernelUrl = include "installation.serviceUrl" (dict "name" "installation.core.kernel" "scheme" "https" "service" $inst.core.kernel.service "port" $inst.core.kernel.port) -}}
+  {{- $rawKernelAud := required "installation.core.kernelAudience is required" $inst.core.kernelAudience -}}
+  {{- if or (not (kindIs "string" $rawKernelAud)) (not (regexMatch "^[A-Za-z0-9._:@/-]{1,256}$" $rawKernelAud)) -}}
+    {{- fail (printf "installation.core.kernelAudience must match ^[A-Za-z0-9._:@/-]{1,256}$, got %q" $rawKernelAud) -}}
+  {{- end -}}
+  {{- if hasPrefix "stream-" $rawKernelAud -}}
+    {{- fail (printf "D19 violation: installation.core.kernelAudience %q must never start with stream-" $rawKernelAud) -}}
+  {{- end -}}
+  {{- $kernelAudience = $rawKernelAud -}}
+  {{- $effectiveWorkloadSub := $inst.identity.workloadSubject | default "system:serviceaccount:default:workload" -}}
+  {{- $effectiveKernelExchangeSub := "system:serviceaccount:default:kernel-exchange" -}}
+  {{- if hasKey $inst.identity "kernelExchangeSubject" -}}
+    {{- $rawKeSub := index $inst.identity "kernelExchangeSubject" -}}
+    {{- if or (not (kindIs "string" $rawKeSub)) (empty $rawKeSub) (gt (len $rawKeSub) 339) (hasPrefix "system:serviceaccount:kube-system:" $rawKeSub) (not (regexMatch "^system:serviceaccount:[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?:[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?)*$" $rawKeSub)) -}}
+      {{- fail (printf "installation.identity.kernelExchangeSubject must be system:serviceaccount:<namespace>:<name> outside kube-system, got %v" $rawKeSub) -}}
+    {{- end -}}
+    {{- $kernelExchangeSubject = $rawKeSub -}}
+    {{- $effectiveKernelExchangeSub = $rawKeSub -}}
+  {{- end -}}
+  {{- if eq $effectiveWorkloadSub $effectiveKernelExchangeSub -}}
+    {{- fail (printf "installation.identity.kernelExchangeSubject (%q) must differ from effective installation.identity.workloadSubject (%q)" $effectiveKernelExchangeSub $effectiveWorkloadSub) -}}
+  {{- end -}}
   {{- $telemetryUrl = include "installation.serviceUrl" (dict "name" "installation.core.telemetry" "scheme" "http" "service" $inst.core.telemetry.service "port" $inst.core.telemetry.port) -}}
   {{- $gatewayNs = include "installation.serviceNamespace" (dict "name" "installation.core.gateway.service" "value" $inst.core.gateway.service) -}}
   {{- $ctrlSpiffeId = include "installation.validatedControllerSpiffeId" . -}}
@@ -494,6 +520,12 @@ spec:
               value: {{ $kernelUrl | quote }}
             - name: WORKSPACE_CONTROLLER_KERNEL_URL
               value: {{ $kernelUrl | quote }}
+            - name: WORKSPACE_CONTROLLER_KERNEL_AUDIENCE
+              value: {{ $kernelAudience | quote }}
+            {{- if not (empty $kernelExchangeSubject) }}
+            - name: WORKSPACE_CONTROLLER_IDENTITY_KERNEL_EXCHANGE_SUBJECT
+              value: {{ $kernelExchangeSubject | quote }}
+            {{- end }}
             - name: WORKSPACE_CONTROLLER_KERNEL_KEY_LIST_FILE
               value: {{ printf "%s/key-list.json" (trimSuffix "/" $keyListMount) | quote }}
             - name: WORKSPACE_CONTROLLER_SPIFFE_SVID_CERT_FILE
