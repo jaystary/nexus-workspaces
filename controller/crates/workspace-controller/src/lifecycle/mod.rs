@@ -29,10 +29,10 @@ pub use cleanup::{
     verify_controller_rbac_spec_w37, verify_rbac_rules_w37,
 };
 pub use prune_status::{
-    DetachedPruneInspection, DetachedPruneInspector, DetachedPruneReport, DetachedPruneReporter,
-    GatewayResourceDescriptor, IdentityPruneCheckFn, KubeDetachedPruneInspector, ObjectRef,
-    UNVERIFIED_CHECK_GATEWAY_SETTINGS, UNVERIFIED_CHECK_IDENTITY_REGISTRATION,
-    agentgateway_stream_resources,
+    AdapterPruneReport, DetachedPruneInspection, DetachedPruneInspector, DetachedPruneReport,
+    DetachedPruneReporter, GatewayResourceDescriptor, IdentityPruneCheckFn,
+    KubeDetachedPruneInspector, ObjectRef, UNVERIFIED_CHECK_GATEWAY_SETTINGS,
+    UNVERIFIED_CHECK_IDENTITY_REGISTRATION, agentgateway_stream_resources,
 };
 
 /// Spawns the leader-scoped lifecycle pod-cleanup and detached prune-status reconciler loop.

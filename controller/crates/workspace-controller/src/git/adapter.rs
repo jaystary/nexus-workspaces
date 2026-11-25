@@ -412,15 +412,25 @@ impl TreeFileEntry {
     }
 }
 
+/// Direct child entry under `adapters/` plus its direct child entries when it is a directory
+/// (`SPEC.md` §8.5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdapterDirSnapshot {
+    pub entry: TreeFileEntry,
+    pub children: Vec<TreeFileEntry>,
+}
+
 /// Authoritative declaration tree read directly from Git for one commit (`base` or `head`).
 ///
-/// Mirrors the directory semantics of `workspace-controller check` (`WS4b`, `SPEC.md` §4.1):
-/// preserves symlinks, `.yml` files, dotfiles inside `streams/`, subdirectories, oversized files,
-/// and invalid UTF-8 entries so PR Gate evaluation has 1-to-1 parity with offline `check`.
+/// Mirrors the directory semantics of `workspace-controller check` (`WS4b`, `WS-ENT-2`, `WS-ENT-1`,
+/// `SPEC.md` §§4.1, 8.4, 8.5): preserves symlinks, `.yml` files, dotfiles, subdirectories,
+/// oversized files, and invalid UTF-8 entries so PR Gate evaluation has 1-to-1 parity with offline
+/// `check`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeclarationTreeSnapshot {
     /// Direct children of repository root (e.g. `installation.yaml`, `tombstones.yaml`, `streams`,
-    /// `enterprise`, `kernel`, plus any unknown root entry caught fail-closed by `SPEC.md` §8.4).
+    /// `enterprise`, `kernel`, `adapters`, plus any unknown root entry caught fail-closed by
+    /// `SPEC.md` §§4.1, 8.4, 8.5).
     pub root_entries: Vec<TreeFileEntry>,
     /// Direct children of `streams/` (e.g. `<name>.yaml`).
     pub streams_entries: Vec<TreeFileEntry>,
@@ -428,6 +438,9 @@ pub struct DeclarationTreeSnapshot {
     pub enterprise_entries: Vec<TreeFileEntry>,
     /// Direct children of `kernel/` (strictly `enterprise.generated.yaml`, `SPEC.md` §8.4).
     pub kernel_entries: Vec<TreeFileEntry>,
+    /// Direct children of `adapters/` (`<adapter>/` subdirectories and their direct children,
+    /// `SPEC.md` §8.5).
+    pub adapters_entries: Vec<AdapterDirSnapshot>,
 }
 
 impl DeclarationTreeSnapshot {
@@ -458,6 +471,7 @@ impl DeclarationTreeSnapshot {
             streams_entries,
             enterprise_entries: Vec::new(),
             kernel_entries: Vec::new(),
+            adapters_entries: Vec::new(),
         }
     }
 
@@ -489,6 +503,49 @@ impl DeclarationTreeSnapshot {
         }
         self.kernel_entries
             .push(TreeFileEntry::regular_utf8(file_name, body));
+        self
+    }
+
+    /// Attaches regular UTF-8 files under `adapters/<adapter_name>/` (ensuring `adapters` exists at
+    /// root, `SPEC.md` §8.5).
+    #[must_use]
+    pub fn with_adapter_files(
+        mut self,
+        adapter_name: impl Into<String>,
+        files: impl IntoIterator<Item = (String, String)>,
+    ) -> Self {
+        let adapter_name = adapter_name.into();
+        if !self.root_entries.iter().any(|e| e.name == "adapters") {
+            self.root_entries.push(TreeFileEntry::directory("adapters"));
+        }
+        let children: Vec<TreeFileEntry> = files
+            .into_iter()
+            .map(|(fname, body)| {
+                if fname == workspace_model::adapter::ADAPTER_KEYS_FILENAME
+                    && body.len() as u64 > workspace_model::adapter::MAX_ADAPTER_KEYS_FILE_BYTES
+                {
+                    TreeFileEntry {
+                        name: fname,
+                        kind: TreeEntryKind::File,
+                        content: TreeEntryContent::TooLarge,
+                    }
+                } else {
+                    TreeFileEntry::regular_utf8(fname, body)
+                }
+            })
+            .collect();
+        if let Some(existing) = self
+            .adapters_entries
+            .iter_mut()
+            .find(|a| a.entry.name == adapter_name)
+        {
+            existing.children.extend(children);
+        } else {
+            self.adapters_entries.push(AdapterDirSnapshot {
+                entry: TreeFileEntry::directory(adapter_name),
+                children,
+            });
+        }
         self
     }
 }

@@ -1,0 +1,22 @@
+{{- /* Feature: WS-ENT-1 */ -}}
+{{- /* Dedicated host Namespace adapter-<name> with pinned restricted PSS and zero stream label (SPEC.md section 8.5). */ -}}
+{{- include "adapter.requireInputs" . -}}
+{{- $ns := include "adapter.namespace" . -}}
+{{- $prefix := .Values.installation.labelPrefix -}}
+{{- $psaVer := .Values.installation.core.adapters.podSecurityVersion -}}
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ $ns | quote }}
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+  labels:
+    {{- include "adapter.commonLabels" . | nindent 4 }}
+    {{ printf "%s/adapter-kind" $prefix | quote }}: {{ .Values.adapter.kind | quote }}
+    {{ printf "%s/role" $prefix | quote }}: binding-adapter
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: {{ $psaVer | quote }}
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/audit-version: {{ $psaVer | quote }}
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/warn-version: {{ $psaVer | quote }}

@@ -1,0 +1,46 @@
+{{- /* Feature: WS-ENT-1 */ -}}
+{{- /* ClusterIP Services for Service/adapter and in-namespace Service/<dbService> (SPEC.md section 8.5). */ -}}
+{{- include "adapter.requireInputs" . -}}
+{{- $ns := include "adapter.namespace" . -}}
+{{- $ad := .Values.adapter -}}
+{{- $prefix := .Values.installation.labelPrefix -}}
+{{- $dbSvc := include "adapter.dbServiceName" . -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: adapter
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "adapter.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: binding-adapter
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: binding-adapter
+    app.kubernetes.io/instance: {{ $ad.name | quote }}
+    {{ printf "%s/adapter" $prefix | quote }}: {{ $ad.name | quote }}
+  ports:
+    - name: adapter
+      port: {{ int64 $ad.port }}
+      targetPort: {{ int64 $ad.port }}
+      protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $dbSvc | quote }}
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "adapter.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: reference-pg-db
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: reference-pg-db
+    app.kubernetes.io/instance: {{ $ad.name | quote }}
+    {{ printf "%s/adapter" $prefix | quote }}: {{ $ad.name | quote }}
+  ports:
+    - name: postgres
+      port: {{ int64 $ad.databaseTarget.port }}
+      targetPort: {{ int64 $ad.databaseTarget.port }}
+      protocol: TCP

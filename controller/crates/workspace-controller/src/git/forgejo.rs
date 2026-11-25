@@ -9,12 +9,13 @@
 //!   opted in for local offline tests.
 //! - Authenticates every request with a short-lived non-static bearer token from [`TokenProvider`]
 //!   (zero static PATs, `U24`) and rejects tokens containing control characters.
-//! - Uses up to four non-recursive Git tree fetches (root tree plus `streams/`, `enterprise/`,
-//!   and `kernel/` subtrees) so large unrelated directories never trigger Forgejo tree truncation,
-//!   and deduplicates identical blobs between `base` and `head` by blob SHA.
-//! - Enforces strict response byte limits (1 MiB per declaration YAML file, 4 MiB per tree/PR API
-//!   response), fails closed on truncated trees or pagination-cap overflow, and never logs bearer
-//!   tokens, assertions, or `Authorization` headers.
+//! - Uses non-recursive Git tree fetches (root tree plus `streams/`, `enterprise/`, `kernel/`,
+//!   `adapters/`, and direct `adapters/<adapter>/` subtrees) so large unrelated directories never
+//!   trigger Forgejo tree truncation, and deduplicates identical blobs between `base` and `head`
+//!   by `(blob SHA, byte limit)`.
+//! - Enforces strict response byte limits (1 MiB per declaration YAML/binding file, 256 KiB per
+//!   adapter `keys.json`, 4 MiB per tree/PR API response), fails closed on truncated trees or
+//!   pagination-cap overflow, and never logs bearer tokens, assertions, or `Authorization` headers.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -25,7 +26,12 @@ use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
+use workspace_model::adapter::{
+    ADAPTER_BINDING_FILENAME, ADAPTER_KEYS_FILENAME, ADAPTER_YAML_FILENAME,
+    MAX_ADAPTER_KEYS_FILE_BYTES,
+};
 use workspace_model::error::Redacted;
+use workspace_model::quantities::is_adapter_name;
 
 use crate::check::MAX_DECLARATION_FILE_BYTES;
 use crate::gate::mtls::{
@@ -33,9 +39,9 @@ use crate::gate::mtls::{
     http1_roundtrip_plain, http1_roundtrip_tls,
 };
 use crate::git::adapter::{
-    CommitStatusWrite, DeclarationTreeSnapshot, FileTokenProvider, GitAdapter, GitError, GitSha,
-    ParsedHttpUrl, PullRequestMetadata, StatusContext, TokenProvider, TreeEntryContent,
-    TreeEntryKind, TreeFileEntry, parse_repo_owner_and_name,
+    AdapterDirSnapshot, CommitStatusWrite, DeclarationTreeSnapshot, FileTokenProvider, GitAdapter,
+    GitError, GitSha, ParsedHttpUrl, PullRequestMetadata, StatusContext, TokenProvider,
+    TreeEntryContent, TreeEntryKind, TreeFileEntry, parse_repo_owner_and_name,
 };
 
 /// Default outbound Git API HTTP timeout.
@@ -279,7 +285,7 @@ impl<T: TokenProvider> ForgejoGitAdapter<T> {
     async fn fetch_declaration_tree(
         &self,
         commit_sha: &GitSha,
-        blob_cache: &mut BTreeMap<String, TreeEntryContent>,
+        blob_cache: &mut BTreeMap<(String, u64), TreeEntryContent>,
     ) -> Result<DeclarationTreeSnapshot, GitError> {
         if commit_sha.is_null_sha() {
             return Ok(DeclarationTreeSnapshot::default());
@@ -287,17 +293,19 @@ impl<T: TokenProvider> ForgejoGitAdapter<T> {
 
         // Non-recursive root tree fetch so unrelated large directories cannot trigger truncation.
         // Unconditionally records every non-dot root entry so standalone and kernel-enabled modes
-        // both enforce exact root hygiene (`SPEC.md` §§4.1, 8.4).
+        // both enforce exact root hygiene (`SPEC.md` §§4.1, 8.4, 8.5).
         let root_items = self.fetch_single_level_tree(commit_sha.as_str()).await?;
 
         let mut root_entries = Vec::new();
         let mut streams_entries = Vec::new();
         let mut enterprise_entries = Vec::new();
         let mut kernel_entries = Vec::new();
+        let mut adapters_entries = Vec::new();
         let mut seen_root_names = BTreeSet::new();
         let mut streams_tree_sha: Option<GitSha> = None;
         let mut enterprise_tree_sha: Option<GitSha> = None;
         let mut kernel_tree_sha: Option<GitSha> = None;
+        let mut adapters_tree_sha: Option<GitSha> = None;
 
         for item in root_items {
             validate_tree_entry_name(&item.path)?;
@@ -329,6 +337,7 @@ impl<T: TokenProvider> ForgejoGitAdapter<T> {
                                 commit_sha,
                                 &item.path,
                                 item.sha.as_deref(),
+                                MAX_DECLARATION_FILE_BYTES,
                                 blob_cache,
                             )
                             .await?;
@@ -381,10 +390,24 @@ impl<T: TokenProvider> ForgejoGitAdapter<T> {
                         kernel_tree_sha = Some(GitSha::parse(raw_sha, "kernel.tree.sha")?);
                     }
                 }
+                "adapters" => {
+                    root_entries.push(TreeFileEntry {
+                        name: "adapters".to_owned(),
+                        kind,
+                        content: TreeEntryContent::None,
+                    });
+                    if kind == TreeEntryKind::Directory {
+                        let raw_sha = item.sha.as_deref().ok_or(GitError::MalformedResponse {
+                            operation: "get_git_tree",
+                            reason: "adapters directory tree entry missing SHA",
+                        })?;
+                        adapters_tree_sha = Some(GitSha::parse(raw_sha, "adapters.tree.sha")?);
+                    }
+                }
                 _ => {
                     // Record every unknown root entry (including `installation.yml`,
-                    // `tombstones.yml`, `adapters/`, `bff/`, `sources.json`, symlinks,
-                    // submodules) so validation refuses it fail-closed (`SPEC.md` §§4.1, 8.4).
+                    // `tombstones.yml`, `bff/`, `sources.json`, symlinks, submodules) so
+                    // validation refuses it fail-closed (`SPEC.md` §§4.1, 8.4, 8.5).
                     root_entries.push(TreeFileEntry {
                         name: item.path,
                         kind,
@@ -394,7 +417,8 @@ impl<T: TokenProvider> ForgejoGitAdapter<T> {
             }
         }
 
-        // Non-recursive direct-child tree fetches for `streams/`, `enterprise/`, and `kernel/`.
+        // Non-recursive direct-child tree fetches for `streams/`, `enterprise/`, `kernel/`, and
+        // `adapters/` (+ direct `adapters/<adapter>/` subtrees).
         if let Some(sub_sha) = streams_tree_sha {
             let stream_items = self.fetch_single_level_tree(sub_sha.as_str()).await?;
             let mut seen_stream_names = BTreeSet::new();
@@ -429,6 +453,7 @@ impl<T: TokenProvider> ForgejoGitAdapter<T> {
                             commit_sha,
                             &full_repo_path,
                             item.sha.as_deref(),
+                            MAX_DECLARATION_FILE_BYTES,
                             blob_cache,
                         )
                         .await?;
@@ -482,6 +507,7 @@ impl<T: TokenProvider> ForgejoGitAdapter<T> {
                             commit_sha,
                             &full_repo_path,
                             item.sha.as_deref(),
+                            MAX_DECLARATION_FILE_BYTES,
                             blob_cache,
                         )
                         .await?;
@@ -524,6 +550,7 @@ impl<T: TokenProvider> ForgejoGitAdapter<T> {
                             commit_sha,
                             &full_repo_path,
                             item.sha.as_deref(),
+                            MAX_DECLARATION_FILE_BYTES,
                             blob_cache,
                         )
                         .await?;
@@ -536,11 +563,102 @@ impl<T: TokenProvider> ForgejoGitAdapter<T> {
             }
         }
 
+        if let Some(sub_sha) = adapters_tree_sha {
+            let adapter_items = self.fetch_single_level_tree(sub_sha.as_str()).await?;
+            let mut seen_adapter_names = BTreeSet::new();
+            for item in adapter_items {
+                validate_tree_entry_name(&item.path)?;
+                if !seen_adapter_names.insert(item.path.clone()) {
+                    continue;
+                }
+                let kind = classify_git_tree_kind(item.mode.as_deref(), item.entry_type.as_deref());
+                let dir_entry = TreeFileEntry {
+                    name: item.path.clone(),
+                    kind,
+                    content: TreeEntryContent::None,
+                };
+                let mut children = Vec::new();
+                if kind == TreeEntryKind::Directory
+                    && !item.path.starts_with('.')
+                    && is_adapter_name(&item.path)
+                {
+                    let raw_sha = item.sha.as_deref().ok_or(GitError::MalformedResponse {
+                        operation: "get_git_tree",
+                        reason: "adapter subdirectory tree entry missing SHA",
+                    })?;
+                    let dir_sha = GitSha::parse(raw_sha, "adapters.subdir.tree.sha")?;
+                    let child_items = self.fetch_single_level_tree(dir_sha.as_str()).await?;
+                    let mut seen_child_names = BTreeSet::new();
+                    for child in child_items {
+                        validate_tree_entry_name(&child.path)?;
+                        if !seen_child_names.insert(child.path.clone()) {
+                            continue;
+                        }
+                        let child_kind = classify_git_tree_kind(
+                            child.mode.as_deref(),
+                            child.entry_type.as_deref(),
+                        );
+                        if child_kind != TreeEntryKind::File {
+                            children.push(TreeFileEntry {
+                                name: child.path,
+                                kind: child_kind,
+                                content: TreeEntryContent::None,
+                            });
+                            continue;
+                        }
+                        let max_bytes = match child.path.as_str() {
+                            ADAPTER_YAML_FILENAME | ADAPTER_BINDING_FILENAME => {
+                                Some(MAX_DECLARATION_FILE_BYTES)
+                            }
+                            ADAPTER_KEYS_FILENAME => Some(MAX_ADAPTER_KEYS_FILE_BYTES),
+                            _ => None,
+                        };
+                        let Some(limit) = max_bytes else {
+                            children.push(TreeFileEntry {
+                                name: child.path,
+                                kind: TreeEntryKind::File,
+                                content: TreeEntryContent::None,
+                            });
+                            continue;
+                        };
+                        if child.size.is_some_and(|sz| sz > limit) {
+                            children.push(TreeFileEntry {
+                                name: child.path,
+                                kind: TreeEntryKind::File,
+                                content: TreeEntryContent::TooLarge,
+                            });
+                        } else {
+                            let full_repo_path = format!("adapters/{}/{}", item.path, child.path);
+                            let content = self
+                                .fetch_cached_raw_file(
+                                    commit_sha,
+                                    &full_repo_path,
+                                    child.sha.as_deref(),
+                                    limit,
+                                    blob_cache,
+                                )
+                                .await?;
+                            children.push(TreeFileEntry {
+                                name: child.path,
+                                kind: TreeEntryKind::File,
+                                content,
+                            });
+                        }
+                    }
+                }
+                adapters_entries.push(AdapterDirSnapshot {
+                    entry: dir_entry,
+                    children,
+                });
+            }
+        }
+
         Ok(DeclarationTreeSnapshot {
             root_entries,
             streams_entries,
             enterprise_entries,
             kernel_entries,
+            adapters_entries,
         })
     }
 
@@ -549,20 +667,23 @@ impl<T: TokenProvider> ForgejoGitAdapter<T> {
         commit_sha: &GitSha,
         repo_path: &str,
         blob_sha: Option<&str>,
-        blob_cache: &mut BTreeMap<String, TreeEntryContent>,
+        max_bytes: u64,
+        blob_cache: &mut BTreeMap<(String, u64), TreeEntryContent>,
     ) -> Result<TreeEntryContent, GitError> {
-        let valid_blob_key = blob_sha.and_then(|s| GitSha::parse(s, "blob.sha").ok());
+        let valid_blob_key = blob_sha
+            .and_then(|s| GitSha::parse(s, "blob.sha").ok())
+            .map(|sha| (sha.as_str().to_owned(), max_bytes));
         if let Some(ref key) = valid_blob_key
-            && let Some(cached) = blob_cache.get(key.as_str())
+            && let Some(cached) = blob_cache.get(key)
         {
             return Ok(cached.clone());
         }
 
         let content = self
-            .fetch_raw_declaration_file(commit_sha, repo_path)
+            .fetch_raw_declaration_file(commit_sha, repo_path, max_bytes)
             .await?;
         if let Some(key) = valid_blob_key {
-            blob_cache.insert(key.as_str().to_owned(), content.clone());
+            blob_cache.insert(key, content.clone());
         }
         Ok(content)
     }
@@ -625,6 +746,7 @@ impl<T: TokenProvider> ForgejoGitAdapter<T> {
         &self,
         sha: &GitSha,
         repo_path: &str,
+        max_bytes: u64,
     ) -> Result<TreeEntryContent, GitError> {
         let encoded_path = percent_encode_repo_path(repo_path);
         let raw_url_path = format!(
@@ -633,9 +755,9 @@ impl<T: TokenProvider> ForgejoGitAdapter<T> {
             self.config.repo,
             sha.as_str()
         );
-        let max_bytes = usize::try_from(MAX_DECLARATION_FILE_BYTES).unwrap_or(1024 * 1024);
+        let max_bytes_usize = usize::try_from(max_bytes).unwrap_or(1024 * 1024);
         match self
-            .send_request("get_raw_file", "GET", &raw_url_path, None, max_bytes)
+            .send_request("get_raw_file", "GET", &raw_url_path, None, max_bytes_usize)
             .await
         {
             Ok(resp) if resp.status_code == 200 => match String::from_utf8(resp.body) {

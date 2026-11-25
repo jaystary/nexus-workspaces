@@ -1,12 +1,13 @@
-//! Offline `check` subcommand (`SPEC.md` §§4.1–4.3, 4.6, 5.7, 8.4, 10.3, 12, 14 part 4; `WS4a`, `WS4b`, `WS-ENT-2`).
+//! Offline `check` subcommand (`SPEC.md` §§4.1–4.3, 4.6, 5.7, 8.4, 8.5, 10.3, 12, 14 part 4; `WS4a`, `WS4b`, `WS-ENT-2`, `WS-ENT-1`).
 //!
-//! Feature: WS4a, WS4b, WS-ENT-2
+//! Feature: WS4a, WS4b, WS-ENT-2, WS-ENT-1
 //!
 //! Runs completely offline with zero Kubernetes client, async runtime, or network I/O. Validates
 //! strict-YAML syntax (`D20`), Draft 2020-12 schema invariants (`WS1b`), W2 enterprise/kernel
-//! values slot guards (`SPEC.md` §8.4), and all single-file, cross-Stream, and base-vs-head PR
-//! diff rules (`W2`, `W6`, `W10`, `W15`, `W21`, `W31`, `W34`, `W35`, `W36`, `W38`, `W40`, `U18`),
-//! emitting deterministic JSON or sanitized text reports.
+//! values slot guards (`SPEC.md` §8.4), W1 binding-adapter runtime declarations (`SPEC.md` §8.5),
+//! and all single-file, cross-Stream, and base-vs-head PR diff rules (`W2`, `W6`, `W10`, `W15`,
+//! `W21`, `W31`, `W34`, `W35`, `W36`, `W38`, `W40`, `U18`), emitting deterministic JSON or
+//! sanitized text reports.
 
 use core::fmt;
 use std::fs::{self, File};
@@ -15,7 +16,13 @@ use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
+use ed25519_dalek::VerifyingKey as DalekVerifyingKey;
 use serde::{Deserialize, Serialize};
+use workspace_model::adapter::{
+    ADAPTER_BINDING_FILENAME, ADAPTER_KEYS_FILENAME, ADAPTER_YAML_FILENAME, AdapterKeysFile,
+    MAX_ADAPTER_KEYS_FILE_BYTES, validate_adapter_binding_json, validate_adapter_keys_json,
+    validate_adapter_yaml_value,
+};
 use workspace_model::declarations::{
     validate_installation_value, validate_stream_value, validate_tombstones_value,
 };
@@ -23,11 +30,11 @@ use workspace_model::enterprise::{
     KERNEL_GENERATED_FILENAME, validate_enterprise_binding_value, validate_kernel_generated_value,
 };
 use workspace_model::error::ModelError;
-use workspace_model::quantities::parse_k8s_minor;
+use workspace_model::quantities::{is_adapter_name, parse_k8s_minor};
 use workspace_model::strict_yaml::{SpanMap, parse_strict_yaml_with_spans};
 use workspace_model::u18::U18Matrix;
 use workspace_model::validate::{
-    DeclarationSet, LoadedDoc, StreamEntry, ValidationOptions, sort_findings,
+    DeclarationSet, LoadedAdapterSlot, LoadedDoc, StreamEntry, ValidationOptions, sort_findings,
     validate_declaration_pr,
 };
 
@@ -252,6 +259,7 @@ fn load_tree(
                 "tombstones.yaml" => set.has_tombstones_file = true,
                 "enterprise" => set.has_enterprise_entries = true,
                 "kernel" => set.has_kernel_entries = true,
+                "adapters" => set.has_adapters_entries = true,
                 _ => set.has_unknown_root_entries = true,
             }
             findings.push(CheckFinding::new(
@@ -387,6 +395,22 @@ fn load_tree(
                 }
                 load_kernel_dir(&path, side, &mut set, &mut checked, findings)?;
             }
+            "adapters" => {
+                set.has_adapters_entries = true;
+                if !file_type.is_dir() {
+                    findings.push(CheckFinding::new(
+                        "unexpected-adapters-entry",
+                        side,
+                        "adapters",
+                        1,
+                        1,
+                        "W6",
+                        "`adapters` must be a directory containing `<adapter>/adapter.yaml` subdirectories (`SPEC.md` §8.5)",
+                    ));
+                    continue;
+                }
+                load_adapters_dir(&path, side, &mut set, &mut checked, findings)?;
+            }
             _ => {
                 set.has_unknown_root_entries = true;
                 findings.push(CheckFinding::new(
@@ -397,7 +421,7 @@ fn load_tree(
                     1,
                     "W6",
                     format!(
-                        "unexpected root entry `{name}`; declaration repository admits only `installation.yaml`, `tombstones.yaml`, `streams/`, and (when `installation.core` is present) `enterprise/` and `kernel/` (`SPEC.md` §§4.1, 8.4)"
+                        "unexpected root entry `{name}`; declaration repository admits only `installation.yaml`, `tombstones.yaml`, `streams/`, and (when `installation.core` is present) `enterprise/`, `kernel/`, and (when `installation.core.adapters` is present) `adapters/` (`SPEC.md` §§4.1, 8.4, 8.5)"
                     ),
                 ));
             }
@@ -637,6 +661,359 @@ fn load_kernel_dir(
     }
 
     Ok(())
+}
+
+/// Cryptographically verifies every decoded Ed25519 public key in an adapter `keys.json` using
+/// `ed25519_dalek::VerifyingKey::from_bytes` + `!is_weak()` (`SPEC.md` §8.5, shared between
+/// offline `check` and webhook `PrGatePipeline`).
+pub fn verify_adapter_keys_ed25519(
+    keys: &AdapterKeysFile,
+    file_path: &str,
+    side: TreeSide,
+    findings: &mut Vec<CheckFinding>,
+) -> bool {
+    let mut all_ok = true;
+    for (idx, entry) in keys.keys.iter().enumerate() {
+        let valid = DalekVerifyingKey::from_bytes(&entry.public)
+            .ok()
+            .is_some_and(|vk| !vk.is_weak());
+        if !valid {
+            all_ok = false;
+            findings.push(CheckFinding::new(
+                "adapter-keys-weak-public-key",
+                side,
+                file_path,
+                1,
+                1,
+                "W6",
+                format!(
+                    "keys.json `keys[{idx}].public` is not a valid non-weak Ed25519 verifying key (`SPEC.md` §8.5)"
+                ),
+            ));
+        }
+    }
+    all_ok
+}
+
+fn load_adapters_dir(
+    adapters_dir: &Path,
+    side: TreeSide,
+    set: &mut DeclarationSet,
+    checked: &mut usize,
+    findings: &mut Vec<CheckFinding>,
+) -> Result<(), ControllerError> {
+    let entries = fs::read_dir(adapters_dir).map_err(|_| ControllerError::Io {
+        context: "listing adapters declaration directory",
+    })?;
+    let mut children = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|_| ControllerError::Io {
+            context: "reading adapters directory entry",
+        })?;
+        let file_name = entry.file_name();
+        let path = entry.path();
+        let file_type = entry.file_type().map_err(|_| ControllerError::Io {
+            context: "reading adapters entry file type",
+        })?;
+        children.push((file_name, path, file_type));
+    }
+    children.sort_by(|a, b| a.0.cmp(&b.0));
+
+    if children.is_empty() {
+        findings.push(CheckFinding::new(
+            "empty-adapters-directory",
+            side,
+            "adapters",
+            1,
+            1,
+            "W6",
+            "`adapters/` must not be empty; omit the directory when no binding adapters are declared (`SPEC.md` §8.5)",
+        ));
+        return Ok(());
+    }
+
+    for (os_name, path, file_type) in children {
+        let name = os_name.to_string_lossy();
+        let rel = format!("adapters/{name}");
+        if file_type.is_symlink() {
+            findings.push(CheckFinding::new(
+                "declaration-symlink-forbidden",
+                side,
+                rel,
+                1,
+                1,
+                "D20",
+                "symlinks are forbidden inside declaration trees",
+            ));
+            continue;
+        }
+        if name.starts_with('.') {
+            findings.push(CheckFinding::new(
+                "unexpected-adapters-entry",
+                side,
+                rel,
+                1,
+                1,
+                "W6",
+                "dot-prefixed entries are forbidden inside `adapters/` (`SPEC.md` §8.5)",
+            ));
+            continue;
+        }
+        if !file_type.is_dir() {
+            findings.push(CheckFinding::new(
+                "unexpected-adapters-entry",
+                side,
+                rel,
+                1,
+                1,
+                "W6",
+                "`adapters/` admits only direct `<adapter>` subdirectories (`SPEC.md` §8.5)",
+            ));
+            continue;
+        }
+        if !is_adapter_name(name.as_ref()) {
+            findings.push(CheckFinding::new(
+                "invalid-adapter-directory-name",
+                side,
+                rel,
+                1,
+                1,
+                "W2",
+                format!(
+                    "`adapters/{name}` must be a 1..=45 character RFC 1035 DNS label (`SPEC.md` §8.5)"
+                ),
+            ));
+            continue;
+        }
+
+        let adapter_name = name.into_owned();
+        set.present_adapter_dirs.insert(adapter_name.clone());
+        let slot = load_single_adapter_dir(&path, &adapter_name, side, checked, findings)?;
+        set.adapters.insert(adapter_name, slot);
+    }
+
+    Ok(())
+}
+
+fn load_single_adapter_dir(
+    dir: &Path,
+    adapter_name: &str,
+    side: TreeSide,
+    checked: &mut usize,
+    findings: &mut Vec<CheckFinding>,
+) -> Result<LoadedAdapterSlot, ControllerError> {
+    let entries = fs::read_dir(dir).map_err(|_| ControllerError::Io {
+        context: "listing binding-adapter directory",
+    })?;
+    let mut children = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|_| ControllerError::Io {
+            context: "reading binding-adapter directory entry",
+        })?;
+        let file_name = entry.file_name();
+        let path = entry.path();
+        let file_type = entry.file_type().map_err(|_| ControllerError::Io {
+            context: "reading binding-adapter entry file type",
+        })?;
+        children.push((file_name, path, file_type));
+    }
+    children.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut slot = LoadedAdapterSlot::default();
+    for (os_name, path, file_type) in children {
+        let fname = os_name.to_string_lossy();
+        let rel = format!("adapters/{adapter_name}/{fname}");
+        if file_type.is_symlink() {
+            findings.push(CheckFinding::new(
+                "declaration-symlink-forbidden",
+                side,
+                rel,
+                1,
+                1,
+                "D20",
+                "symlinks are forbidden inside declaration trees",
+            ));
+            continue;
+        }
+        if fname.starts_with('.') {
+            findings.push(CheckFinding::new(
+                "unexpected-adapter-entry",
+                side,
+                rel,
+                1,
+                1,
+                "W6",
+                "dot-prefixed entries are forbidden inside `adapters/<adapter>/` (`SPEC.md` §8.5)",
+            ));
+            continue;
+        }
+        if !file_type.is_file() {
+            findings.push(CheckFinding::new(
+                "unexpected-adapter-entry",
+                side,
+                rel,
+                1,
+                1,
+                "W6",
+                "`adapters/<adapter>/` admits only direct regular files (`adapter.yaml`, optional paired `binding.json` and `keys.json`), not subdirectories or special files (`SPEC.md` §8.5)",
+            ));
+            continue;
+        }
+        match fname.as_ref() {
+            ADAPTER_YAML_FILENAME => {
+                slot.has_adapter_yaml = true;
+                if let Some((value, spans)) =
+                    read_and_parse_strict(&path, &rel, side, checked, findings)
+                {
+                    let (doc, schema_findings) =
+                        validate_adapter_yaml_value(adapter_name, &value, &spans, &rel, side);
+                    findings.extend(schema_findings);
+                    if let Some(doc) = doc {
+                        slot.adapter_yaml = Some(LoadedDoc {
+                            path: rel,
+                            doc,
+                            spans,
+                        });
+                    }
+                }
+            }
+            ADAPTER_BINDING_FILENAME => {
+                slot.has_binding_json = true;
+                if let Some(raw) = read_bounded_adapter_json(
+                    &path,
+                    &rel,
+                    MAX_DECLARATION_FILE_BYTES,
+                    side,
+                    checked,
+                    findings,
+                ) {
+                    let (doc, bind_findings) =
+                        validate_adapter_binding_json(adapter_name, raw.as_bytes(), &rel, side);
+                    findings.extend(bind_findings);
+                    slot.binding_json = doc;
+                }
+            }
+            ADAPTER_KEYS_FILENAME => {
+                slot.has_keys_json = true;
+                if let Some(raw) = read_bounded_adapter_json(
+                    &path,
+                    &rel,
+                    MAX_ADAPTER_KEYS_FILE_BYTES,
+                    side,
+                    checked,
+                    findings,
+                ) {
+                    let (doc, key_findings) =
+                        validate_adapter_keys_json(raw.as_bytes(), &rel, side);
+                    findings.extend(key_findings);
+                    if let Some(keys_doc) = doc
+                        && verify_adapter_keys_ed25519(&keys_doc, &rel, side, findings)
+                    {
+                        slot.keys_json = Some(keys_doc);
+                    }
+                }
+            }
+            _ => {
+                findings.push(CheckFinding::new(
+                    "unexpected-adapter-entry",
+                    side,
+                    rel,
+                    1,
+                    1,
+                    "W6",
+                    "`adapters/<adapter>/` admits only `adapter.yaml`, `binding.json`, and `keys.json` (`SPEC.md` §8.5)",
+                ));
+            }
+        }
+    }
+
+    if !slot.has_adapter_yaml {
+        findings.push(CheckFinding::new(
+            "missing-adapter-yaml",
+            side,
+            format!("adapters/{adapter_name}/{ADAPTER_YAML_FILENAME}"),
+            1,
+            1,
+            "W6",
+            format!(
+                "`adapters/{adapter_name}/` is missing required `{ADAPTER_YAML_FILENAME}` (`SPEC.md` §8.5)"
+            ),
+        ));
+    }
+    if slot.has_binding_json != slot.has_keys_json {
+        let missing = if slot.has_binding_json {
+            ADAPTER_KEYS_FILENAME
+        } else {
+            ADAPTER_BINDING_FILENAME
+        };
+        findings.push(CheckFinding::new(
+            "unpaired-adapter-bind-files",
+            side,
+            format!("adapters/{adapter_name}/{missing}"),
+            1,
+            1,
+            "W6",
+            format!(
+                "`adapters/{adapter_name}/{ADAPTER_BINDING_FILENAME}` and `{ADAPTER_KEYS_FILENAME}` must either both be present or both be omitted (`SPEC.md` §8.5)"
+            ),
+        ));
+    }
+
+    Ok(slot)
+}
+
+fn read_bounded_adapter_json(
+    path: &Path,
+    rel: &str,
+    max_bytes: u64,
+    side: TreeSide,
+    checked: &mut usize,
+    findings: &mut Vec<CheckFinding>,
+) -> Option<String> {
+    match read_bounded_regular_file(path, max_bytes, true) {
+        Ok(text) => {
+            *checked = checked.saturating_add(1);
+            Some(text)
+        }
+        Err(BoundedReadError::Symlink) => {
+            findings.push(CheckFinding::new(
+                "declaration-symlink-forbidden",
+                side,
+                rel,
+                1,
+                1,
+                "D20",
+                "symlinks are forbidden inside declaration trees",
+            ));
+            None
+        }
+        Err(BoundedReadError::TooLarge) => {
+            findings.push(CheckFinding::new(
+                "declaration-too-large",
+                side,
+                rel,
+                1,
+                1,
+                "W6",
+                format!("declaration file exceeds maximum size of {max_bytes} bytes"),
+            ));
+            None
+        }
+        Err(
+            BoundedReadError::NotRegularFile | BoundedReadError::NotFound | BoundedReadError::Io(_),
+        ) => {
+            findings.push(CheckFinding::new(
+                "declaration-unreadable",
+                side,
+                rel,
+                1,
+                1,
+                "D20",
+                "failed to read UTF-8 declaration file",
+            ));
+            None
+        }
+    }
 }
 
 fn load_streams_dir(

@@ -90,6 +90,7 @@ fn load_standalone_snapshot() -> DeclarationTreeSnapshot {
         streams_entries,
         enterprise_entries: Vec::new(),
         kernel_entries: Vec::new(),
+        adapters_entries: Vec::new(),
     }
 }
 

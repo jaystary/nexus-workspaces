@@ -1,8 +1,9 @@
 {{- /*
-Feature: WS3a
-Cluster-scoped PriorityClasses separating Stream control planes (higher priority)
-from synced Stream workload pods (lower priority) (SPEC.md §§4.4, 5.1, 5.5 A3; W6, W22, W23).
-Priority integer values (1000000 and 100000) are starting values (Vorschlag),
+Feature: WS3a, WS-ENT-1
+Cluster-scoped PriorityClasses separating Stream control planes (higher priority),
+isolated binding adapters (when installation.core.adapters is declared), and synced
+Stream workload pods (lower priority) (SPEC.md §§4.4, 5.1, 5.5 A3/A9, 8.5; W6, W22, W23).
+Priority integer values (1000000, 500000, and 100000) are starting values (Vorschlag),
 strictly ordered and below system-cluster-critical (2000000000).
 */ -}}
 apiVersion: scheduling.k8s.io/v1
@@ -26,3 +27,16 @@ value: 100000
 globalDefault: false
 preemptionPolicy: PreemptLowerPriority
 description: "Priority class for synced Stream workload pods (value 100000 Vorschlag, strictly below workspace-control-plane)."
+{{- if eq (include "installation.hasAdapters" .) "true" }}
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: {{ include "installation.adapterPriorityClassName" . | quote }}
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+value: 500000
+globalDefault: false
+preemptionPolicy: PreemptLowerPriority
+description: "Priority class for isolated W1 binding-adapter pods (value 500000 Vorschlag, above workspace-workload and below workspace-control-plane)."
+{{- end }}

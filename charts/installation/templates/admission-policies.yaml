@@ -1,5 +1,5 @@
 {{- /*
-Feature: WS3a
+Feature: WS3a, WS-ENT-1
 Cluster-wide CEL ValidatingAdmissionPolicies and ValidatingAdmissionPolicyBindings:
   - A1 Placement allow-list by pool & spec.nodeName guard (SPEC.md §§5.4, 5.5; W5, W22)
   - A2 RuntimeClass enforcement by Stream runtime & pool (SPEC.md §§5.4, 5.5; W5, W22)
@@ -576,3 +576,191 @@ spec:
     namespaceSelector:
       matchLabels:
         kubernetes.io/metadata.name: {{ $deliveryNs | quote }}
+{{- if eq (include "installation.hasAdapters" .) "true" }}
+{{- $adapterLabelKey := printf "%s/adapter" $prefix }}
+{{- $adapterKindLabelKey := printf "%s/adapter-kind" $prefix }}
+{{- $adapterPc := include "installation.adapterPriorityClassName" . }}
+{{- $adapterNodeSelectorCel := include "installation.adapterNodeSelectorCelCondition" . }}
+{{- $regImagePrefix := printf "%s/" (include "installation.registryHostAndPath" .) }}
+{{- $zeroDigestSuffix := "@sha256:0000000000000000000000000000000000000000000000000000000000000000" }}
+---
+{{/* =========================================================================
+    A9 (1/3): Binding-adapter namespace guard (SPEC.md §§5.5 A9, 8.5)
+   ========================================================================= */ -}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: workspace-admission-a9-adapter-namespaces
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchExpressions:
+        - key: {{ $adapterLabelKey | quote }}
+          operator: Exists
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["namespaces"]
+  validations:
+    - expression: {{ printf "request.operation == \"DELETE\" ? (oldObject != null && has(oldObject.metadata.labels) && %s in oldObject.metadata.labels && oldObject.metadata.labels[%s] == \"true\") : (object != null && has(object.metadata.labels) && %s in object.metadata.labels && object.metadata.labels[%s].matches(\"^[a-z]([a-z0-9-]{0,43}[a-z0-9])?$\") && object.metadata.name == \"adapter-\" + object.metadata.labels[%s] && %s in object.metadata.labels && object.metadata.labels[%s] in [\"gateway\", \"reference-pg\"] && !(%s in object.metadata.labels))" ($deletionApprovedLabelKey | toJson) ($deletionApprovedLabelKey | toJson) ($adapterLabelKey | toJson) ($adapterLabelKey | toJson) ($adapterLabelKey | toJson) ($adapterKindLabelKey | toJson) ($adapterKindLabelKey | toJson) ($streamLabelKey | toJson) | quote }}
+      message: "A9 adapter namespaces: adapter namespace must match adapter-<name>, carry a valid adapter-kind (gateway or reference-pg), carry no stream label, and require deletion-approved=true on DELETE."
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: workspace-admission-a9-adapter-namespaces
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+spec:
+  policyName: workspace-admission-a9-adapter-namespaces
+  validationActions:
+    - Deny
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+        - key: {{ $adapterLabelKey | quote }}
+          operator: Exists
+---
+{{/* =========================================================================
+    A9 (2/3): Binding-adapter pod & ephemeralContainers isolation (SPEC.md §§5.5 A9, 8.5)
+   ========================================================================= */ -}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: workspace-admission-a9-adapter-pods
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchExpressions:
+        - key: {{ $adapterLabelKey | quote }}
+          operator: Exists
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods", "pods/ephemeralcontainers"]
+  variables:
+    - name: nsLabels
+      expression: "has(namespaceObject.metadata.labels) ? namespaceObject.metadata.labels : {}"
+    - name: adapterName
+      expression: {{ printf "(%s in variables.nsLabels) ? variables.nsLabels[%s] : \"\"" ($adapterLabelKey | toJson) ($adapterLabelKey | toJson) | quote }}
+    - name: adapterKind
+      expression: {{ printf "(%s in variables.nsLabels) ? variables.nsLabels[%s] : \"\"" ($adapterKindLabelKey | toJson) ($adapterKindLabelKey | toJson) | quote }}
+    - name: nodeSelector
+      expression: "has(object.spec.nodeSelector) ? object.spec.nodeSelector : {}"
+    - name: podLabels
+      expression: "has(object.metadata.labels) ? object.metadata.labels : {}"
+    - name: sa
+      expression: "(has(object.spec.serviceAccountName) && object.spec.serviceAccountName != \"\") ? object.spec.serviceAccountName : \"\""
+    - name: containers
+      expression: "has(object.spec.containers) ? object.spec.containers : []"
+    - name: initContainers
+      expression: "has(object.spec.initContainers) ? object.spec.initContainers : []"
+    - name: stdContainers
+      expression: "variables.containers + variables.initContainers"
+    - name: ephContainers
+      expression: "has(object.spec.ephemeralContainers) ? object.spec.ephemeralContainers : []"
+    - name: volumes
+      expression: "has(object.spec.volumes) ? object.spec.volumes : []"
+    - name: podRunAsNonRoot
+      expression: "has(object.spec.securityContext) && has(object.spec.securityContext.runAsNonRoot) && object.spec.securityContext.runAsNonRoot == true"
+    - name: podSeccompValid
+      expression: "has(object.spec.securityContext) && has(object.spec.securityContext.seccompProfile) && has(object.spec.securityContext.seccompProfile.type) && object.spec.securityContext.seccompProfile.type in [\"RuntimeDefault\", \"Localhost\"]"
+  validations:
+    - expression: {{ printf "variables.adapterName != \"\" && namespaceObject.metadata.name == \"adapter-\" + variables.adapterName && variables.adapterKind in [\"gateway\", \"reference-pg\"] && !(%s in variables.nsLabels)" ($streamLabelKey | toJson) | quote }}
+      message: "A9 adapter pods: namespace must be a valid adapter-<name> namespace carrying adapter-kind and no stream label."
+      reason: Forbidden
+    - expression: {{ printf "(%s) && ((!has(object.spec.nodeName) || object.spec.nodeName == \"\") || (request.operation == \"UPDATE\" && oldObject != null && has(oldObject.spec.nodeName) && oldObject.spec.nodeName != \"\" && object.spec.nodeName == oldObject.spec.nodeName))" $adapterNodeSelectorCel | quote }}
+      message: "A9 adapter pods: pod must match installation.core.adapters.nodeSelector and must not set or mutate spec.nodeName."
+      reason: Forbidden
+    - expression: {{ printf "has(object.spec.priorityClassName) && object.spec.priorityClassName == %s && %s in variables.podLabels && variables.podLabels[%s] == \"betrieb\" && %s in variables.podLabels && variables.podLabels[%s] == variables.adapterName && has(object.spec.automountServiceAccountToken) && object.spec.automountServiceAccountToken == false && has(object.spec.enableServiceLinks) && object.spec.enableServiceLinks == false" ($adapterPc | toJson) ($taskLabelKey | toJson) ($taskLabelKey | toJson) ($adapterLabelKey | toJson) ($adapterLabelKey | toJson) | quote }}
+      message: "A9 adapter pods: pod must use workspace-binding-adapter priorityClassName, task=betrieb, matching adapter label, automountServiceAccountToken=false, and enableServiceLinks=false."
+      reason: Forbidden
+    - expression: "(!has(object.spec.hostNetwork) || !object.spec.hostNetwork) && (!has(object.spec.hostPID) || !object.spec.hostPID) && (!has(object.spec.hostIPC) || !object.spec.hostIPC) && (!has(object.spec.shareProcessNamespace) || !object.spec.shareProcessNamespace) && variables.stdContainers.all(c, !has(c.ports) || c.ports.all(p, !has(p.hostPort) || p.hostPort == 0)) && variables.ephContainers.all(c, !has(c.ports) || c.ports.all(p, !has(p.hostPort) || p.hostPort == 0))"
+      message: "A9 adapter pods: hostNetwork, hostPID, hostIPC, shareProcessNamespace, and hostPort bindings are forbidden."
+      reason: Forbidden
+    - expression: "(!has(object.spec.securityContext) || !has(object.spec.securityContext.windowsOptions) || !has(object.spec.securityContext.windowsOptions.hostProcess) || !object.spec.securityContext.windowsOptions.hostProcess) && variables.stdContainers.all(c, (!has(c.securityContext) || !has(c.securityContext.privileged) || !c.securityContext.privileged) && has(c.securityContext) && has(c.securityContext.allowPrivilegeEscalation) && c.securityContext.allowPrivilegeEscalation == false && has(c.securityContext.readOnlyRootFilesystem) && c.securityContext.readOnlyRootFilesystem == true && has(c.securityContext.capabilities) && has(c.securityContext.capabilities.drop) && \"ALL\" in c.securityContext.capabilities.drop && (!has(c.securityContext.capabilities.add) || size(c.securityContext.capabilities.add) == 0) && (!has(c.securityContext.windowsOptions) || !has(c.securityContext.windowsOptions.hostProcess) || !c.securityContext.windowsOptions.hostProcess)) && variables.ephContainers.all(c, (!has(c.securityContext) || !has(c.securityContext.privileged) || !c.securityContext.privileged) && has(c.securityContext) && has(c.securityContext.allowPrivilegeEscalation) && c.securityContext.allowPrivilegeEscalation == false && has(c.securityContext.readOnlyRootFilesystem) && c.securityContext.readOnlyRootFilesystem == true && has(c.securityContext.capabilities) && has(c.securityContext.capabilities.drop) && \"ALL\" in c.securityContext.capabilities.drop && (!has(c.securityContext.capabilities.add) || size(c.securityContext.capabilities.add) == 0) && (!has(c.securityContext.windowsOptions) || !has(c.securityContext.windowsOptions.hostProcess) || !c.securityContext.windowsOptions.hostProcess))"
+      message: "A9 adapter pods: all containers, initContainers, and ephemeralContainers must enforce readOnlyRootFilesystem=true, allowPrivilegeEscalation=false, non-privileged, and drop ALL capabilities with zero added capabilities."
+      reason: Forbidden
+    - expression: "(!has(object.spec.securityContext) || !has(object.spec.securityContext.runAsNonRoot) || object.spec.securityContext.runAsNonRoot == true) && (!has(object.spec.securityContext) || !has(object.spec.securityContext.runAsUser) || object.spec.securityContext.runAsUser != 0) && (!has(object.spec.securityContext) || !has(object.spec.securityContext.seccompProfile) || variables.podSeccompValid) && variables.stdContainers.all(c, ((has(c.securityContext) && has(c.securityContext.runAsNonRoot)) ? c.securityContext.runAsNonRoot == true : variables.podRunAsNonRoot) && (!has(c.securityContext) || !has(c.securityContext.runAsUser) || c.securityContext.runAsUser != 0) && ((has(c.securityContext) && has(c.securityContext.seccompProfile)) ? (has(c.securityContext.seccompProfile.type) && c.securityContext.seccompProfile.type in [\"RuntimeDefault\", \"Localhost\"]) : variables.podSeccompValid)) && variables.ephContainers.all(c, ((has(c.securityContext) && has(c.securityContext.runAsNonRoot)) ? c.securityContext.runAsNonRoot == true : variables.podRunAsNonRoot) && (!has(c.securityContext) || !has(c.securityContext.runAsUser) || c.securityContext.runAsUser != 0) && ((has(c.securityContext) && has(c.securityContext.seccompProfile)) ? (has(c.securityContext.seccompProfile.type) && c.securityContext.seccompProfile.type in [\"RuntimeDefault\", \"Localhost\"]) : variables.podSeccompValid))"
+      message: "A9 adapter pods: pods must run non-root (runAsNonRoot=true, runAsUser!=0) with RuntimeDefault or Localhost seccompProfile."
+      reason: Forbidden
+    - expression: "(!has(object.spec.securityContext) || !has(object.spec.securityContext.sysctls) || object.spec.securityContext.sysctls.all(s, s.name in [\"kernel.shm_rmid_forced\", \"net.ipv4.ip_local_port_range\", \"net.ipv4.ip_unprivileged_port_start\", \"net.ipv4.tcp_syncookies\", \"net.ipv4.ping_group_range\", \"net.ipv4.ip_local_reserved_ports\", \"net.ipv4.tcp_keepalive_time\", \"net.ipv4.tcp_fin_timeout\", \"net.ipv4.tcp_keepalive_intvl\", \"net.ipv4.tcp_keepalive_probes\", \"net.ipv4.tcp_rmem\", \"net.ipv4.tcp_wmem\"])) && (!has(object.spec.securityContext) || !has(object.spec.securityContext.seLinuxOptions) || ((!has(object.spec.securityContext.seLinuxOptions.type) || object.spec.securityContext.seLinuxOptions.type in [\"\", \"container_t\", \"container_init_t\", \"container_kvm_t\"]) && (!has(object.spec.securityContext.seLinuxOptions.user) || object.spec.securityContext.seLinuxOptions.user == \"\") && (!has(object.spec.securityContext.seLinuxOptions.role) || object.spec.securityContext.seLinuxOptions.role == \"\"))) && (!has(object.spec.securityContext) || !has(object.spec.securityContext.appArmorProfile) || (has(object.spec.securityContext.appArmorProfile.type) && object.spec.securityContext.appArmorProfile.type in [\"RuntimeDefault\", \"Localhost\"])) && (!has(object.metadata.annotations) || object.metadata.annotations.all(k, !k.startsWith(\"container.apparmor.security.beta.kubernetes.io/\") || object.metadata.annotations[k] == \"runtime/default\" || object.metadata.annotations[k].startsWith(\"localhost/\"))) && variables.stdContainers.all(c, (!has(c.securityContext) || !has(c.securityContext.procMount) || c.securityContext.procMount == \"\" || c.securityContext.procMount == \"Default\") && (!has(c.securityContext) || !has(c.securityContext.seLinuxOptions) || ((!has(c.securityContext.seLinuxOptions.type) || c.securityContext.seLinuxOptions.type in [\"\", \"container_t\", \"container_init_t\", \"container_kvm_t\"]) && (!has(c.securityContext.seLinuxOptions.user) || c.securityContext.seLinuxOptions.user == \"\") && (!has(c.securityContext.seLinuxOptions.role) || c.securityContext.seLinuxOptions.role == \"\"))) && (!has(c.securityContext) || !has(c.securityContext.appArmorProfile) || (has(c.securityContext.appArmorProfile.type) && c.securityContext.appArmorProfile.type in [\"RuntimeDefault\", \"Localhost\"]))) && variables.ephContainers.all(c, (!has(c.securityContext) || !has(c.securityContext.procMount) || c.securityContext.procMount == \"\" || c.securityContext.procMount == \"Default\") && (!has(c.securityContext) || !has(c.securityContext.seLinuxOptions) || ((!has(c.securityContext.seLinuxOptions.type) || c.securityContext.seLinuxOptions.type in [\"\", \"container_t\", \"container_init_t\", \"container_kvm_t\"]) && (!has(c.securityContext.seLinuxOptions.user) || c.securityContext.seLinuxOptions.user == \"\") && (!has(c.securityContext.seLinuxOptions.role) || c.securityContext.seLinuxOptions.role == \"\"))) && (!has(c.securityContext) || !has(c.securityContext.appArmorProfile) || (has(c.securityContext.appArmorProfile.type) && c.securityContext.appArmorProfile.type in [\"RuntimeDefault\", \"Localhost\"])))"
+      message: "A9 adapter pods: pods must comply with restricted sysctls, procMount, SELinux, and AppArmor constraints."
+      reason: Forbidden
+    - expression: {{ printf "variables.stdContainers.all(c, has(c.image) && c.image.startsWith(%s) && c.image.matches(\"^.*@sha256:[0-9a-f]{64}$\") && !c.image.endsWith(%s)) && variables.ephContainers.all(c, has(c.image) && c.image.startsWith(%s) && c.image.matches(\"^.*@sha256:[0-9a-f]{64}$\") && !c.image.endsWith(%s))" ($regImagePrefix | toJson) ($zeroDigestSuffix | toJson) ($regImagePrefix | toJson) ($zeroDigestSuffix | toJson) | quote }}
+      message: "A9 adapter pods: every container, initContainer, and ephemeralContainer image must start with installation registry prefix and pin a non-zero @sha256 digest."
+      reason: Forbidden
+    - expression: "(variables.sa == \"binding-adapter\" && variables.volumes.all(v, !has(v.hostPath) && !has(v.secret) && !has(v.persistentVolumeClaim) && (has(v.configMap) || has(v.emptyDir) || (has(v.csi) && has(v.csi.driver) && v.csi.driver == \"csi.spiffe.io\" && has(v.csi.readOnly) && v.csi.readOnly == true && !has(v.csi.nodePublishSecretRef)))) && variables.initContainers.all(c, !has(c.volumeMounts) || c.volumeMounts.all(m, !variables.volumes.exists(v, v.name == m.name && has(v.csi)) || (has(m.readOnly) && m.readOnly == true))) && variables.containers.all(c, !has(c.volumeMounts) || c.volumeMounts.all(m, !variables.volumes.exists(v, v.name == m.name && has(v.csi)))) && variables.ephContainers.all(c, !has(c.volumeMounts) || c.volumeMounts.all(m, !variables.volumes.exists(v, v.name == m.name && has(v.csi)))) && (variables.adapterKind != \"gateway\" || (variables.stdContainers.all(c, (!has(c.envFrom) || c.envFrom.all(ef, !has(ef.secretRef))) && (!has(c.env) || c.env.all(e, !has(e.valueFrom) || !has(e.valueFrom.secretKeyRef)))) && variables.ephContainers.all(c, (!has(c.envFrom) || c.envFrom.all(ef, !has(ef.secretRef))) && (!has(c.env) || c.env.all(e, !has(e.valueFrom) || !has(e.valueFrom.secretKeyRef))))))) || (variables.sa == \"reference-pg-db\" && variables.adapterKind == \"reference-pg\" && variables.volumes.all(v, !has(v.hostPath) && !has(v.csi) && !has(v.persistentVolumeClaim) && (has(v.configMap) || has(v.emptyDir) || has(v.secret))) && variables.initContainers.all(c, !has(c.volumeMounts) || c.volumeMounts.all(m, !variables.volumes.exists(v, v.name == m.name && has(v.secret)) || (has(m.readOnly) && m.readOnly == true))) && variables.containers.all(c, !has(c.volumeMounts) || c.volumeMounts.all(m, !variables.volumes.exists(v, v.name == m.name && has(v.secret)))) && variables.ephContainers.all(c, !has(c.volumeMounts) || c.volumeMounts.all(m, !variables.volumes.exists(v, v.name == m.name && has(v.secret)))))"
+      message: "A9 adapter pods: serviceAccountName, volume allow-lists, CSI/Secret mount confinement, and gateway Secret-env prohibition violated."
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: workspace-admission-a9-adapter-pods
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+spec:
+  policyName: workspace-admission-a9-adapter-pods
+  validationActions:
+    - Deny
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+        - key: {{ $adapterLabelKey | quote }}
+          operator: Exists
+---
+{{/* =========================================================================
+    A9 (3/3): Binding-adapter Service restrictions (SPEC.md §§5.5 A9, 8.5)
+   ========================================================================= */ -}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: workspace-admission-a9-adapter-services
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchExpressions:
+        - key: {{ $adapterLabelKey | quote }}
+          operator: Exists
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["services"]
+  validations:
+    - expression: "!has(object.spec.externalIPs) || size(object.spec.externalIPs) == 0"
+      message: "A9 adapter services: Services in adapter namespaces must not set spec.externalIPs."
+      reason: Forbidden
+    - expression: "(!has(object.spec.type) || object.spec.type == \"\" || object.spec.type == \"ClusterIP\") && (!has(object.spec.externalName) || object.spec.externalName == \"\")"
+      message: "A9 adapter services: Services in adapter namespaces must be type ClusterIP (ExternalName, LoadBalancer, and NodePort are forbidden)."
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: workspace-admission-a9-adapter-services
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+spec:
+  policyName: workspace-admission-a9-adapter-services
+  validationActions:
+    - Deny
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+        - key: {{ $adapterLabelKey | quote }}
+          operator: Exists
+{{- end }}

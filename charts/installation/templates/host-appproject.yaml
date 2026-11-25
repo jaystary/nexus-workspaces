@@ -1,7 +1,7 @@
 {{- /*
-Feature: WS1d, WS3b
+Feature: WS1d, WS3b, WS-ENT-1
 Host-level Argo CD AppProject bounding the workspace ApplicationSet's allowed
-sources, destinations, and Kubernetes resource kinds (SPEC.md §§4.4, 7.3; W19).
+sources, destinations, and Kubernetes resource kinds (SPEC.md §§4.4, 7.3, 8.5; W19).
 Note: Argo CD namespaceResourceWhitelist applies across all allowed destinations;
 protecting Argo CD's own Secrets in delivery.namespace relies additionally on
 the delivery.namespace Secret-guard ValidatingAdmissionPolicy rendered in WS3a
@@ -9,18 +9,25 @@ the delivery.namespace Secret-guard ValidatingAdmissionPolicy rendered in WS3a
 When installation.core is present, the gateway namespace extracted from
 installation.core.gateway.service is also admitted (deduplicated against
 delivery.namespace) for per-Stream gateway policy objects rendered in part 3;
-standalone installations omit all core namespaces.
+when installation.core.adapters is present, adapter-* destinations, adapterChart
+sourceRepos, and policy/PodDisruptionBudget are also admitted; standalone
+installations omit all core and adapter namespaces.
 */ -}}
 {{- $deliveryNs := required "installation.delivery.namespace is required" .Values.installation.delivery.namespace -}}
 {{- $ctrlNs := required "installation.controller.namespace is required" .Values.installation.controller.namespace -}}
 {{- $cniKind := required "installation.host.cniPolicyKind is required" .Values.installation.host.cniPolicyKind -}}
 {{- $cniGroup := include "installation.cniPolicyGroup" . -}}
+{{- include "installation.validateNoAdapterSystemNamespaces" . -}}
 {{- $hasCore := eq (include "installation.hasCore" .) "true" -}}
+{{- $hasAdapters := eq (include "installation.hasAdapters" .) "true" -}}
 {{- $gatewayNs := "" -}}
 {{- if $hasCore -}}
   {{- $gatewayNs = include "installation.serviceNamespace" (dict "name" "installation.core.gateway.service" "value" .Values.installation.core.gateway.service) -}}
   {{- if hasPrefix "stream-" $gatewayNs -}}
     {{- fail (printf "installation.core.gateway.service namespace %q must not use reserved stream-* prefix" $gatewayNs) -}}
+  {{- end -}}
+  {{- if hasPrefix "adapter-" $gatewayNs -}}
+    {{- fail (printf "installation.core.gateway.service namespace %q must not use reserved adapter-* prefix (SPEC.md section 8.5)" $gatewayNs) -}}
   {{- end -}}
   {{- if has $gatewayNs (list "kube-system" "kube-public" "kube-node-lease" "default") -}}
     {{- fail (printf "installation.core.gateway.service namespace %q must not target reserved Kubernetes system namespace" $gatewayNs) -}}
@@ -45,6 +52,10 @@ spec:
   destinations:
     - server: https://kubernetes.default.svc
       namespace: "stream-*"
+    {{- if $hasAdapters }}
+    - server: https://kubernetes.default.svc
+      namespace: "adapter-*"
+    {{- end }}
     - server: https://kubernetes.default.svc
       namespace: {{ $deliveryNs | quote }}
     {{- if and $hasCore (ne $gatewayNs $deliveryNs) }}
@@ -91,6 +102,10 @@ spec:
       kind: NetworkPolicy
     - group: {{ $cniGroup | quote }}
       kind: {{ $cniKind | quote }}
+    {{- if $hasAdapters }}
+    - group: policy
+      kind: PodDisruptionBudget
+    {{- end }}
     - group: rbac.authorization.k8s.io
       kind: Role
     - group: rbac.authorization.k8s.io

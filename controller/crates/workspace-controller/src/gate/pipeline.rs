@@ -1,6 +1,6 @@
-//! Feature: WS8a, WS-ENT-2
+//! Feature: WS8a, WS-ENT-2, WS-ENT-1
 //!
-//! Deterministic pull-request Gate pipeline (`SPEC.md` §§4.6, 5.6, 7.2, 8.1–8.4, 11, `W35`,
+//! Deterministic pull-request Gate pipeline (`SPEC.md` §§4.6, 5.6, 7.2, 8.1–8.5, 11, `W35`,
 //! Invariant 4).
 //!
 //! Flow on every authenticated webhook trigger (and on `Application/kernel` `Synced`+`Healthy`
@@ -49,6 +49,12 @@ use std::time::Duration;
 use opentelemetry::trace::{Span, SpanKind, Tracer};
 use opentelemetry::{KeyValue, global};
 use workspace_model::LOCAL_OPERATIONAL_TASK_LABEL;
+use workspace_model::adapter::{
+    ADAPTER_BINDING_FILENAME, ADAPTER_BINDING_GATE_OBJECT_KEY, ADAPTER_KEYS_FILENAME,
+    ADAPTER_KEYS_GATE_OBJECT_KEY, ADAPTER_YAML_FILENAME, ADAPTER_YAML_GATE_OBJECT_KEY,
+    MAX_ADAPTER_KEYS_FILE_BYTES, validate_adapter_binding_json, validate_adapter_keys_json,
+    validate_adapter_yaml_value,
+};
 use workspace_model::canonical::EMPTY_BOOTSTRAP_AUTHORITY_CANONICAL;
 use workspace_model::config::ControllerConfig;
 use workspace_model::declarations::{
@@ -61,14 +67,16 @@ use workspace_model::enterprise::{
     validate_enterprise_binding_value, validate_kernel_generated_value,
 };
 use workspace_model::error::{ErrorClass, ModelError};
-use workspace_model::quantities::parse_k8s_minor;
+use workspace_model::quantities::{is_adapter_name, parse_k8s_minor};
 use workspace_model::strict_yaml::{SpanMap, parse_strict_yaml_with_spans};
 use workspace_model::validate::{
-    DeclarationSet, LoadedDoc, StreamEntry, ValidationOptions, sort_findings,
+    DeclarationSet, LoadedAdapterSlot, LoadedDoc, StreamEntry, ValidationOptions, sort_findings,
     validate_declaration_pr,
 };
 
-use crate::check::{CheckReport, CheckStatus, MAX_DECLARATION_FILE_BYTES};
+use crate::check::{
+    CheckReport, CheckStatus, MAX_DECLARATION_FILE_BYTES, verify_adapter_keys_ed25519,
+};
 use crate::gate::client::{
     AuthorityChangeBody, AuthorityGateRequest, CellKeyList, CodeChangeBody, CodeGateRequest,
     CodeGateResponse, DEFAULT_KERNEL_GATE_TIMEOUT, KernelGateClient, KernelGateError,
@@ -161,25 +169,28 @@ impl fmt::Display for PipelineError {
 
 impl core::error::Error for PipelineError {}
 
-/// Live pre-gate checks required by the PR's base-vs-head declaration diff (`SPEC.md` §4.6).
+/// Live pre-gate checks required by the PR's base-vs-head declaration diff (`SPEC.md` §§4.6, 8.5).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PreGateTransitionRequirements {
     /// Streams removed between `base` and `head` requiring verified `detached` prune completion
     /// (`WS7` `DetachedPruneReporter`, `W36`).
     pub deleted_streams: Vec<StreamName>,
+    /// Binding adapters present on `base` and removed on `head` requiring verified absence of
+    /// `ClusterSPIFFEID/workspace-adapter-<name>` and all pods in `adapter-<name>` (`SPEC.md` §8.5).
+    pub deleted_adapters: Vec<String>,
     /// `usesKernel: true` Streams leaving `draining` to `sleeping` or `detached` requiring K4
     /// `stream-open` confirmation (`quiesced == true` and zero open runs/holds/timers; `WS8b`, `W34`).
     pub quiesce_required_streams: Vec<StreamName>,
-    /// True whenever `base` or `head` declares `installation.core` or any Stream sets
-    /// `usesKernel: true`. Standalone controllers (without kernel Gate configured) fail closed on
-    /// PRs where `requires_kernel == true`.
+    /// True whenever `base` or `head` declares `installation.core`, `adapters/`, or any Stream
+    /// sets `usesKernel: true`. Standalone controllers (without kernel Gate configured) fail closed
+    /// on PRs where `requires_kernel == true`.
     pub requires_kernel: bool,
 }
 
-/// Pluggable read-only live pre-gate hook invoked before kernel `POST /v1/gate` (`SPEC.md` §4.6).
+/// Pluggable read-only live pre-gate hook invoked before kernel `POST /v1/gate` (`SPEC.md` §§4.6, 8.5).
 ///
 /// Implementations MUST fail closed (returning `Ok(false)` or `Err(...)`) whenever any required
-/// Stream is not verified ready or live state cannot be queried.
+/// Stream or binding adapter is not verified ready or live state cannot be queried.
 pub trait PreGateHook: Send + Sync {
     /// Verifies that every Stream in `deleted_streams` is `detached` and has zero remaining
     /// cluster-scoped, cross-namespace, or external registrations (`WS7`, `W36`).
@@ -187,6 +198,17 @@ pub trait PreGateHook: Send + Sync {
         &self,
         deleted_streams: &[StreamName],
     ) -> impl Future<Output = Result<bool, String>> + Send;
+
+    /// Verifies that every binding adapter in `deleted_adapters` has zero remaining
+    /// `ClusterSPIFFEID/workspace-adapter-<name>` and zero pods in `adapter-<name>` (`SPEC.md` §8.5).
+    /// Defaults to failing closed whenever `deleted_adapters` is non-empty.
+    fn check_adapter_prune(
+        &self,
+        deleted_adapters: &[String],
+    ) -> impl Future<Output = Result<bool, String>> + Send {
+        let empty = deleted_adapters.is_empty();
+        async move { Ok(empty) }
+    }
 
     /// Verifies that every Stream in `quiesce_required_streams` has `quiesced == true` and zero
     /// open runs, holds, and timers via kernel K4 `stream-open` (`WS8b`, `W34`).
@@ -389,6 +411,23 @@ where
         Ok(true)
     }
 
+    async fn check_adapter_prune(&self, deleted_adapters: &[String]) -> Result<bool, String> {
+        if deleted_adapters.is_empty() {
+            return Ok(true);
+        }
+        let Some(ref reporter) = self.prune_reporter else {
+            return Ok(false);
+        };
+        for adapter in deleted_adapters {
+            match reporter.report_adapter_deletion(adapter).await {
+                Ok(report) if report.ready_for_deletion => {}
+                Ok(_) => return Ok(false),
+                Err(err) => return Err(err.code().to_owned()),
+            }
+        }
+        Ok(true)
+    }
+
     async fn check_quiesce_ready(
         &self,
         quiesce_required_streams: &[StreamName],
@@ -446,6 +485,7 @@ pub struct PrGateOutcome {
     pub head_sha: GitSha,
     pub check_report: CheckReport,
     pub detached_prune_ready: bool,
+    pub adapter_prune_ready: bool,
     pub quiesce_ready: bool,
     pub gate_open: bool,
     pub gate_status: CommitStatusState,
@@ -797,6 +837,7 @@ where
                 head_sha: meta.head_sha,
                 check_report,
                 detached_prune_ready: false,
+                adapter_prune_ready: false,
                 quiesce_ready: false,
                 gate_open: false,
                 gate_status: CommitStatusState::Failure,
@@ -905,6 +946,7 @@ where
                     head_sha: meta.head_sha,
                     check_report,
                     detached_prune_ready: false,
+                    adapter_prune_ready: false,
                     quiesce_ready: false,
                     gate_open: false,
                     gate_status: CommitStatusState::Error,
@@ -1068,6 +1110,7 @@ where
                 head_sha: meta.head_sha,
                 check_report,
                 detached_prune_ready,
+                adapter_prune_ready: true,
                 quiesce_ready,
                 gate_open,
                 gate_status,
@@ -1106,7 +1149,7 @@ where
             });
         }
 
-        // 7. Evaluate pluggable live pre-gate hooks (detached prune + K4 quiesce) — strictly fail closed.
+        // 7. Evaluate pluggable live pre-gate hooks (detached prune + adapter deletion prune + K4 quiesce) — strictly fail closed.
         let (detached_prune_ready, prune_block_reason) =
             if transition_reqs.deleted_streams.is_empty() {
                 (true, None)
@@ -1129,6 +1172,36 @@ where
                     ),
                 }
             };
+
+        let (adapter_prune_ready, adapter_prune_block_reason) = if transition_reqs
+            .deleted_adapters
+            .is_empty()
+        {
+            (true, None)
+        } else if !check_passed {
+            (false, Some("declaration check failed".to_owned()))
+        } else {
+            match self
+                    .pre_gate_hook
+                    .check_adapter_prune(&transition_reqs.deleted_adapters)
+                    .await
+                {
+                    Ok(true) => (true, None),
+                    Ok(false) => (
+                        false,
+                        Some(
+                            "binding adapter deletion verification not complete (ClusterSPIFFEID or pods still present)"
+                                .to_owned(),
+                        ),
+                    ),
+                    Err(code) => (
+                        false,
+                        Some(format!(
+                            "binding adapter deletion verifier unavailable ({code})"
+                        )),
+                    ),
+                }
+        };
 
         let (quiesce_ready, quiesce_block_reason) =
             if transition_reqs.quiesce_required_streams.is_empty() {
@@ -1156,8 +1229,8 @@ where
         // 8. Call kernel Gate (`kind: "code"` — plus `POST /v1/publish` + `kind: "authority"`
         //    whenever canonical `declarations.authority` changed between `base` and `head`) over
         //    SPIFFE mTLS ONLY when check & pre-gate checks pass, and compute fail-closed
-        //    `<statusContext>/gate` status (`SPEC.md` §§8.1–8.4).
-        let pre_gate_ok = detached_prune_ready && quiesce_ready;
+        //    `<statusContext>/gate` status (`SPEC.md` §§8.1–8.5).
+        let pre_gate_ok = detached_prune_ready && adapter_prune_ready && quiesce_ready;
 
         let (
             mut gate_open,
@@ -1184,6 +1257,19 @@ where
             let reason = prune_block_reason
                 .as_deref()
                 .unwrap_or("detached prune check not ready");
+            (
+                false,
+                CommitStatusState::Failure,
+                format!("Gate closed (fail closed): {reason}"),
+                None,
+                None,
+                None,
+                None,
+            )
+        } else if !adapter_prune_ready {
+            let reason = adapter_prune_block_reason
+                .as_deref()
+                .unwrap_or("binding adapter deletion prune check not ready");
             (
                 false,
                 CommitStatusState::Failure,
@@ -1559,6 +1645,7 @@ where
             check_passed = check_passed,
             findings_count = check_report.findings.len(),
             detached_prune_ready = detached_prune_ready,
+            adapter_prune_ready = adapter_prune_ready,
             quiesce_ready = quiesce_ready,
             gate_open = gate_open,
             gate_status = gate_status.as_str(),
@@ -1576,6 +1663,7 @@ where
             head_sha: meta.head_sha,
             check_report,
             detached_prune_ready,
+            adapter_prune_ready,
             quiesce_ready,
             gate_open,
             gate_status,
@@ -1823,8 +1911,10 @@ fn snapshot_file_map(
 ) -> BTreeMap<String, (&TreeEntryKind, &TreeEntryContent)> {
     let mut map = BTreeMap::new();
     for entry in &tree.root_entries {
-        if matches!(entry.name.as_str(), "streams" | "enterprise" | "kernel")
-            && entry.kind == TreeEntryKind::Directory
+        if matches!(
+            entry.name.as_str(),
+            "streams" | "enterprise" | "kernel" | "adapters"
+        ) && entry.kind == TreeEntryKind::Directory
         {
             continue;
         }
@@ -1847,6 +1937,21 @@ fn snapshot_file_map(
             format!("kernel/{}", entry.name),
             (&entry.kind, &entry.content),
         );
+    }
+    for dir in &tree.adapters_entries {
+        if dir.entry.kind != TreeEntryKind::Directory {
+            map.insert(
+                format!("adapters/{}", dir.entry.name),
+                (&dir.entry.kind, &dir.entry.content),
+            );
+            continue;
+        }
+        for child in &dir.children {
+            map.insert(
+                format!("adapters/{}/{}", dir.entry.name, child.name),
+                (&child.kind, &child.content),
+            );
+        }
     }
     map
 }
@@ -1873,6 +1978,24 @@ fn compute_changed_declaration_paths(
                 // SPEC.md §8.4: emit literal `"enterprise/*"` ONLY (never concrete
                 // `"enterprise/<name>.yaml"`) so Gate bundles never depend on enterprise names.
                 changed.insert(ENTERPRISE_GATE_OBJECT_KEY.to_owned());
+            } else if let Some(rest) = path.strip_prefix("adapters/") {
+                // SPEC.md §8.5: emit fixed literals `"adapters/*/adapter.yaml"`,
+                // `"adapters/*/binding.json"`, and `"adapters/*/keys.json"` (never concrete
+                // `<adapter>` names) so Gate bundles stay installation-agnostic.
+                match rest.split_once('/') {
+                    Some((name, ADAPTER_YAML_FILENAME)) if !name.is_empty() => {
+                        changed.insert(ADAPTER_YAML_GATE_OBJECT_KEY.to_owned());
+                    }
+                    Some((name, ADAPTER_BINDING_FILENAME)) if !name.is_empty() => {
+                        changed.insert(ADAPTER_BINDING_GATE_OBJECT_KEY.to_owned());
+                    }
+                    Some((name, ADAPTER_KEYS_FILENAME)) if !name.is_empty() => {
+                        changed.insert(ADAPTER_KEYS_GATE_OBJECT_KEY.to_owned());
+                    }
+                    _ => {
+                        changed.insert(path);
+                    }
+                }
             } else {
                 changed.insert(path);
             }
@@ -1896,6 +2019,7 @@ fn load_snapshot_tree(
     let mut has_valid_streams_dir = false;
     let mut has_valid_enterprise_dir = false;
     let mut has_valid_kernel_dir = false;
+    let mut has_valid_adapters_dir = false;
 
     for entry in root_sorted {
         let name = entry.name.as_str();
@@ -1908,6 +2032,10 @@ fn load_snapshot_tree(
                 "tombstones.yaml" => set.has_tombstones_file = true,
                 "enterprise" => set.has_enterprise_entries = true,
                 "kernel" => set.has_kernel_entries = true,
+                "adapters" => {
+                    set.has_adapters_entries = true;
+                    raw_mentions_kernel = true;
+                }
                 _ => set.has_unknown_root_entries = true,
             }
             findings.push(ValidationFinding::new(
@@ -2058,6 +2186,23 @@ fn load_snapshot_tree(
                 }
                 has_valid_kernel_dir = true;
             }
+            "adapters" => {
+                set.has_adapters_entries = true;
+                raw_mentions_kernel = true;
+                if entry.kind != TreeEntryKind::Directory {
+                    findings.push(ValidationFinding::new(
+                        "unexpected-adapters-entry",
+                        side,
+                        "adapters",
+                        1,
+                        1,
+                        "W6",
+                        "`adapters` must be a directory containing `<adapter>/adapter.yaml` subdirectories (`SPEC.md` §8.5)",
+                    ));
+                    continue;
+                }
+                has_valid_adapters_dir = true;
+            }
             _ => {
                 set.has_unknown_root_entries = true;
                 findings.push(ValidationFinding::new(
@@ -2068,7 +2213,7 @@ fn load_snapshot_tree(
                     1,
                     "W6",
                     format!(
-                        "unexpected root entry `{name}`; declaration repository admits only `installation.yaml`, `tombstones.yaml`, `streams/`, and (when `installation.core` is present) `enterprise/` and `kernel/` (`SPEC.md` §§4.1, 8.4)"
+                        "unexpected root entry `{name}`; declaration repository admits only `installation.yaml`, `tombstones.yaml`, `streams/`, and (when `installation.core` is present) `enterprise/`, `kernel/`, and (when `installation.core.adapters` is present) `adapters/` (`SPEC.md` §§4.1, 8.4, 8.5)"
                     ),
                 ));
             }
@@ -2080,6 +2225,10 @@ fn load_snapshot_tree(
     }
     if !tree.kernel_entries.is_empty() {
         set.has_kernel_entries = true;
+    }
+    if !tree.adapters_entries.is_empty() {
+        set.has_adapters_entries = true;
+        raw_mentions_kernel = true;
     }
 
     if has_valid_streams_dir || !tree.streams_entries.is_empty() {
@@ -2363,7 +2512,296 @@ fn load_snapshot_tree(
         }
     }
 
+    if has_valid_adapters_dir || !tree.adapters_entries.is_empty() {
+        let mut adapters_sorted: Vec<&crate::git::adapter::AdapterDirSnapshot> =
+            tree.adapters_entries.iter().collect();
+        adapters_sorted.sort_by(|a, b| a.entry.name.cmp(&b.entry.name));
+
+        if adapters_sorted.is_empty() {
+            findings.push(ValidationFinding::new(
+                "empty-adapters-directory",
+                side,
+                "adapters",
+                1,
+                1,
+                "W6",
+                "`adapters/` must not be empty; omit the directory when no binding adapters are declared (`SPEC.md` §8.5)",
+            ));
+        } else {
+            for dir_snap in adapters_sorted {
+                let name = dir_snap.entry.name.as_str();
+                let rel = format!("adapters/{name}");
+                if dir_snap.entry.kind == TreeEntryKind::Symlink {
+                    findings.push(ValidationFinding::new(
+                        "declaration-symlink-forbidden",
+                        side,
+                        rel,
+                        1,
+                        1,
+                        "D20",
+                        "symlinks are forbidden inside declaration trees",
+                    ));
+                    continue;
+                }
+                if name.starts_with('.') {
+                    findings.push(ValidationFinding::new(
+                        "unexpected-adapters-entry",
+                        side,
+                        rel,
+                        1,
+                        1,
+                        "W6",
+                        "dot-prefixed entries are forbidden inside `adapters/` (`SPEC.md` §8.5)",
+                    ));
+                    continue;
+                }
+                if dir_snap.entry.kind != TreeEntryKind::Directory {
+                    findings.push(ValidationFinding::new(
+                        "unexpected-adapters-entry",
+                        side,
+                        rel,
+                        1,
+                        1,
+                        "W6",
+                        "`adapters/` admits only direct `<adapter>` subdirectories (`SPEC.md` §8.5)",
+                    ));
+                    continue;
+                }
+                if !is_adapter_name(name) {
+                    findings.push(ValidationFinding::new(
+                        "invalid-adapter-directory-name",
+                        side,
+                        rel,
+                        1,
+                        1,
+                        "W2",
+                        format!(
+                            "`adapters/{name}` must be a 1..=45 character RFC 1035 DNS label (`SPEC.md` §8.5)"
+                        ),
+                    ));
+                    continue;
+                }
+
+                let adapter_name = name.to_owned();
+                set.present_adapter_dirs.insert(adapter_name.clone());
+
+                let mut children_sorted: Vec<&TreeFileEntry> = dir_snap.children.iter().collect();
+                children_sorted.sort_by(|a, b| a.name.cmp(&b.name));
+
+                let mut slot = LoadedAdapterSlot::default();
+                for child in children_sorted {
+                    let fname = child.name.as_str();
+                    let child_rel = format!("adapters/{adapter_name}/{fname}");
+                    if child.kind == TreeEntryKind::Symlink {
+                        findings.push(ValidationFinding::new(
+                            "declaration-symlink-forbidden",
+                            side,
+                            child_rel,
+                            1,
+                            1,
+                            "D20",
+                            "symlinks are forbidden inside declaration trees",
+                        ));
+                        continue;
+                    }
+                    if fname.starts_with('.') {
+                        findings.push(ValidationFinding::new(
+                            "unexpected-adapter-entry",
+                            side,
+                            child_rel,
+                            1,
+                            1,
+                            "W6",
+                            "dot-prefixed entries are forbidden inside `adapters/<adapter>/` (`SPEC.md` §8.5)",
+                        ));
+                        continue;
+                    }
+                    if child.kind != TreeEntryKind::File {
+                        findings.push(ValidationFinding::new(
+                            "unexpected-adapter-entry",
+                            side,
+                            child_rel,
+                            1,
+                            1,
+                            "W6",
+                            "`adapters/<adapter>/` admits only direct regular files (`adapter.yaml`, optional paired `binding.json` and `keys.json`), not subdirectories or special files (`SPEC.md` §8.5)",
+                        ));
+                        continue;
+                    }
+                    match fname {
+                        ADAPTER_YAML_FILENAME => {
+                            slot.has_adapter_yaml = true;
+                            if let Some((value, spans)) = parse_entry_strict(
+                                &child.content,
+                                &child_rel,
+                                side,
+                                &mut checked,
+                                findings,
+                            ) {
+                                let (doc, schema_findings) = validate_adapter_yaml_value(
+                                    &adapter_name,
+                                    &value,
+                                    &spans,
+                                    &child_rel,
+                                    side,
+                                );
+                                findings.extend(schema_findings);
+                                if let Some(doc) = doc {
+                                    slot.adapter_yaml = Some(LoadedDoc {
+                                        path: child_rel,
+                                        doc,
+                                        spans,
+                                    });
+                                }
+                            }
+                        }
+                        ADAPTER_BINDING_FILENAME => {
+                            slot.has_binding_json = true;
+                            if let Some(raw) = read_adapter_json_entry(
+                                &child.content,
+                                &child_rel,
+                                MAX_DECLARATION_FILE_BYTES,
+                                side,
+                                &mut checked,
+                                findings,
+                            ) {
+                                let (doc, bind_findings) = validate_adapter_binding_json(
+                                    &adapter_name,
+                                    raw.as_bytes(),
+                                    &child_rel,
+                                    side,
+                                );
+                                findings.extend(bind_findings);
+                                slot.binding_json = doc;
+                            }
+                        }
+                        ADAPTER_KEYS_FILENAME => {
+                            slot.has_keys_json = true;
+                            if let Some(raw) = read_adapter_json_entry(
+                                &child.content,
+                                &child_rel,
+                                MAX_ADAPTER_KEYS_FILE_BYTES,
+                                side,
+                                &mut checked,
+                                findings,
+                            ) {
+                                let (doc, key_findings) =
+                                    validate_adapter_keys_json(raw.as_bytes(), &child_rel, side);
+                                findings.extend(key_findings);
+                                if let Some(keys_doc) = doc
+                                    && verify_adapter_keys_ed25519(
+                                        &keys_doc, &child_rel, side, findings,
+                                    )
+                                {
+                                    slot.keys_json = Some(keys_doc);
+                                }
+                            }
+                        }
+                        _ => {
+                            findings.push(ValidationFinding::new(
+                                "unexpected-adapter-entry",
+                                side,
+                                child_rel,
+                                1,
+                                1,
+                                "W6",
+                                "`adapters/<adapter>/` admits only `adapter.yaml`, `binding.json`, and `keys.json` (`SPEC.md` §8.5)",
+                            ));
+                        }
+                    }
+                }
+
+                if !slot.has_adapter_yaml {
+                    findings.push(ValidationFinding::new(
+                        "missing-adapter-yaml",
+                        side,
+                        format!("adapters/{adapter_name}/{ADAPTER_YAML_FILENAME}"),
+                        1,
+                        1,
+                        "W6",
+                        format!(
+                            "`adapters/{adapter_name}/` is missing required `{ADAPTER_YAML_FILENAME}` (`SPEC.md` §8.5)"
+                        ),
+                    ));
+                }
+                if slot.has_binding_json != slot.has_keys_json {
+                    let missing = if slot.has_binding_json {
+                        ADAPTER_KEYS_FILENAME
+                    } else {
+                        ADAPTER_BINDING_FILENAME
+                    };
+                    findings.push(ValidationFinding::new(
+                        "unpaired-adapter-bind-files",
+                        side,
+                        format!("adapters/{adapter_name}/{missing}"),
+                        1,
+                        1,
+                        "W6",
+                        format!(
+                            "`adapters/{adapter_name}/{ADAPTER_BINDING_FILENAME}` and `{ADAPTER_KEYS_FILENAME}` must either both be present or both be omitted (`SPEC.md` §8.5)"
+                        ),
+                    ));
+                }
+
+                set.adapters.insert(adapter_name, slot);
+            }
+        }
+    }
+
     (set, checked, raw_mentions_kernel)
+}
+
+fn read_adapter_json_entry<'a>(
+    content: &'a TreeEntryContent,
+    rel: &str,
+    max_bytes: u64,
+    side: TreeSide,
+    checked: &mut usize,
+    findings: &mut Vec<ValidationFinding>,
+) -> Option<&'a str> {
+    match content {
+        TreeEntryContent::Utf8(s) => {
+            if s.len() as u64 > max_bytes {
+                findings.push(ValidationFinding::new(
+                    "declaration-too-large",
+                    side,
+                    rel,
+                    1,
+                    1,
+                    "W6",
+                    format!("declaration file exceeds maximum size of {max_bytes} bytes"),
+                ));
+                None
+            } else {
+                *checked = checked.saturating_add(1);
+                Some(s.as_str())
+            }
+        }
+        TreeEntryContent::TooLarge => {
+            findings.push(ValidationFinding::new(
+                "declaration-too-large",
+                side,
+                rel,
+                1,
+                1,
+                "W6",
+                format!("declaration file exceeds maximum size of {max_bytes} bytes"),
+            ));
+            None
+        }
+        TreeEntryContent::InvalidUtf8 | TreeEntryContent::None => {
+            findings.push(ValidationFinding::new(
+                "declaration-unreadable",
+                side,
+                rel,
+                1,
+                1,
+                "D20",
+                "failed to read UTF-8 declaration file",
+            ));
+            None
+        }
+    }
 }
 
 fn parse_entry_strict(
@@ -2486,7 +2924,22 @@ fn compute_transition_requirements(
         deleted.insert(stream_name);
     }
 
+    let mut deleted_adapters = BTreeSet::new();
+    let base_adapter_names: BTreeSet<&str> = base
+        .present_adapter_dirs
+        .iter()
+        .map(String::as_str)
+        .chain(base.adapters.keys().map(String::as_str))
+        .collect();
+    for adapter in base_adapter_names {
+        if !head.present_adapter_dirs.contains(adapter) && !head.adapters.contains_key(adapter) {
+            deleted_adapters.insert(adapter.to_owned());
+        }
+    }
+
     let requires_kernel = raw_mentions_kernel
+        || base.has_adapters_entries
+        || head.has_adapters_entries
         || base
             .installation
             .as_ref()
@@ -2500,6 +2953,7 @@ fn compute_transition_requirements(
 
     PreGateTransitionRequirements {
         deleted_streams: deleted.into_iter().collect(),
+        deleted_adapters: deleted_adapters.into_iter().collect(),
         quiesce_required_streams: quiesce_needed.into_iter().collect(),
         requires_kernel,
     }

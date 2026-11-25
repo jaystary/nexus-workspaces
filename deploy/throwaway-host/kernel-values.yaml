@@ -35,11 +35,16 @@ declarations:
     capabilities: []
     rows: []
   gate:
-    digest: sha256:84a6e8c55851e22af49fe36e9c6658c7abc536f42edd36b4349b0019922bc58e
+    digest: sha256:252e7bd00fef247da6da84233402a289e056100383c9cc9b59a5fcb3558c30f9
     rules:
       classes:
+        adapters/*/adapter.yaml: 3
+        adapters/*/binding.json: 2
+        adapters/*/keys.json: 2
         docs/readme.md: 0
+        enterprise/*: 3
         installation.yaml: 3
+        kernel/enterprise.generated.yaml: 2
         tombstones.yaml: 3
       names:
         evidenz.code.approved: int

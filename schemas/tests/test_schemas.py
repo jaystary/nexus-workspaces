@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Feature: WS1b
+# Feature: WS1b, WS-ENT-1
 """Schema meta-validation, fixture verification, W7/W18/W21 proofs, and weakening tests."""
 
 from __future__ import annotations
@@ -27,6 +27,7 @@ EXPECTED_SCHEMAS: frozenset[str] = frozenset(
         "installation.schema.json",
         "stream.schema.json",
         "tombstones.schema.json",
+        "adapter.schema.json",
         "contracts/identity.schema.json",
         "contracts/git.schema.json",
         "contracts/delivery.schema.json",
@@ -2152,6 +2153,233 @@ class SchemaSuiteTest(unittest.TestCase):
             [(e.validator, tuple(e.absolute_path)) for e in shared_errs],
             [("additionalProperties", ("installation", "pools", "shared"))],
         )
+
+    def test_w1_core_adapters_and_adapter_schema_positive_and_negative_matrices(self) -> None:
+        """W1 (WS-ENT-1, SPEC.md §8.5): positive & negative matrices across two disjoint vocabularies
+        (`nordwerk` and `suedlicht`) plus proof that `kind: gateway` is refused fail-closed in #104
+        and standalone fixtures remain valid unchanged."""
+        inst_validator = self.validators["installation.schema.json"]
+        adapter_validator = self.validators["adapter.schema.json"]
+
+        # 1. Standalone fixtures remain valid unchanged (`core` omitted).
+        for fixture_name in ("standalone",):
+            sa_inst = load_yaml(FIXTURES_DIR / fixture_name / "installation.yaml")
+            self.assertNotIn("core", sa_inst["installation"])
+            self.assertEqual(list(inst_validator.iter_errors(sa_inst)), [])
+
+        # 2. Positive matrices across two disjoint vocabularies (`nordwerk` and `suedlicht`, W7).
+        valid_core_adapters = {
+            "nordwerk": {
+                "adapterChart": "oci://registry.nordwerk.example.org/charts/adapter:0.1.0@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+                "spiffeHelperImage": "registry.nordwerk.example.org/mirror/spiffe/spiffe-helper:0.12.3@sha256:2222222222222222222222222222222222222222222222222222222222222222",
+                "podSecurityVersion": "v1.36",
+                "nodeSelector": {"nw.example.org/pool": "core-adapters"},
+                "tolerations": [
+                    {
+                        "key": "nw.example.org/dedicated",
+                        "operator": "Equal",
+                        "value": "adapters",
+                        "effect": "NoSchedule",
+                    }
+                ],
+                "declared": [{"name": "bestand-pg", "port": 8443}],
+                "credentialGateway": {
+                    "service": "cred-gw/adapter-cred-gw",
+                    "port": 9443,
+                    "podSelector": {"app.kubernetes.io/name": "adapter-cred-gw"},
+                    "gatewayName": "adapter-cred-gw",
+                    "spiffeId": "spiffe://trust.nordwerk.example.org/core/cred-gw",
+                },
+            },
+            "suedlicht": {
+                "adapterChart": "oci://mirror.suedlicht.example.net/library/charts/adapter:0.2.0@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "spiffeHelperImage": "mirror.suedlicht.example.net/library/spiffe-helper:0.12.3@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "podSecurityVersion": "v1.35",
+                "nodeSelector": {"sl.example.net/tier": "adapter-nodes"},
+                "declared": [],
+            },
+        }
+        for vocab, adapters_cfg in valid_core_adapters.items():
+            with self.subTest(vocab=vocab, kind="installation.core.adapters"):
+                doc = load_yaml(FIXTURES_DIR / vocab / "installation.yaml")
+                doc["installation"]["core"]["adapters"] = copy.deepcopy(adapters_cfg)
+                self.assertEqual(list(inst_validator.iter_errors(doc)), [])
+
+        # 3. Negative matrix for `installation.core.adapters`.
+        nw_base = load_yaml(FIXTURES_DIR / "nordwerk" / "installation.yaml")
+        nw_base["installation"]["core"]["adapters"] = copy.deepcopy(valid_core_adapters["nordwerk"])
+        bad_core_adapter_mutations: list[tuple[str, Any]] = [
+            ("explicit-null", lambda d: d["installation"]["core"].__setitem__("adapters", None)),
+            ("empty-object", lambda d: d["installation"]["core"].__setitem__("adapters", {})),
+            ("unknown-field", lambda d: d["installation"]["core"]["adapters"].__setitem__("extra", 1)),
+            (
+                "chart-no-digest",
+                lambda d: d["installation"]["core"]["adapters"].__setitem__(
+                    "adapterChart", "oci://registry.nordwerk.example.org/charts/adapter:0.1.0"
+                ),
+            ),
+            (
+                "chart-zero-digest",
+                lambda d: d["installation"]["core"]["adapters"].__setitem__(
+                    "adapterChart",
+                    "oci://registry.nordwerk.example.org/charts/adapter:0.1.0@sha256:" + "0" * 64,
+                ),
+            ),
+            (
+                "helper-zero-digest",
+                lambda d: d["installation"]["core"]["adapters"].__setitem__(
+                    "spiffeHelperImage",
+                    "registry.nordwerk.example.org/mirror/spiffe/spiffe-helper:0.12.3@sha256:" + "0" * 64,
+                ),
+            ),
+            (
+                "bad-pss-version-no-v",
+                lambda d: d["installation"]["core"]["adapters"].__setitem__("podSecurityVersion", "1.36"),
+            ),
+            (
+                "bad-pss-version-latest",
+                lambda d: d["installation"]["core"]["adapters"].__setitem__("podSecurityVersion", "latest"),
+            ),
+            (
+                "bad-pss-version-v1.28",
+                lambda d: d["installation"]["core"]["adapters"].__setitem__("podSecurityVersion", "v1.28"),
+            ),
+            (
+                "empty-node-selector",
+                lambda d: d["installation"]["core"]["adapters"].__setitem__("nodeSelector", {}),
+            ),
+            (
+                "declared-missing",
+                lambda d: d["installation"]["core"]["adapters"].pop("declared"),
+            ),
+            (
+                "declared-name-46-chars",
+                lambda d: d["installation"]["core"]["adapters"].__setitem__(
+                    "declared", [{"name": "a" * 46, "port": 8443}]
+                ),
+            ),
+            (
+                "declared-port-privileged",
+                lambda d: d["installation"]["core"]["adapters"].__setitem__(
+                    "declared", [{"name": "bestand-pg", "port": 443}]
+                ),
+            ),
+            (
+                "declared-duplicate",
+                lambda d: d["installation"]["core"]["adapters"].__setitem__(
+                    "declared",
+                    [{"name": "bestand-pg", "port": 8443}, {"name": "bestand-pg", "port": 8443}],
+                ),
+            ),
+            (
+                "cred-gw-bad-spiffe",
+                lambda d: d["installation"]["core"]["adapters"]["credentialGateway"].__setitem__(
+                    "spiffeId", "https://not-spiffe.example"
+                ),
+            ),
+            (
+                "cred-gw-extra-field",
+                lambda d: d["installation"]["core"]["adapters"]["credentialGateway"].__setitem__(
+                    "extra", "bad"
+                ),
+            ),
+        ]
+        for label, mutate in bad_core_adapter_mutations:
+            with self.subTest(bad_core_adapters=label):
+                doc = copy.deepcopy(nw_base)
+                mutate(doc)
+                errs = list(inst_validator.iter_errors(doc))
+                self.assertTrue(errs, f"expected installation.schema.json to reject core.adapters case `{label}`")
+
+        # 4. Positive matrix for `adapter.schema.json` across two disjoint vocabularies.
+        valid_adapters = {
+            "nordwerk": {
+                "schema": "workspaces/v1",
+                "adapter": {
+                    "name": "bestand-pg",
+                    "kind": "reference-pg",
+                    "lifecycle": "active",
+                    "image": "registry.nordwerk.example.org/mirror/nexus/reference-adapter:0.1.0@sha256:3333333333333333333333333333333333333333333333333333333333333333",
+                    "port": 8443,
+                    "replicas": 2,
+                    "runAsUser": 65532,
+                    "resources": {
+                        "requests": {"cpu": "50m", "memory": "64Mi", "ephemeralStorage": "32Mi"},
+                        "limits": {"cpu": "250m", "memory": "256Mi", "ephemeralStorage": "128Mi"},
+                    },
+                    "schema": "bestand_state",
+                    "databaseImage": "registry.nordwerk.example.org/mirror/library/postgres:17.5-alpine@sha256:4444444444444444444444444444444444444444444444444444444444444444",
+                    "databaseTarget": {"service": "adapter-bestand-pg/postgres", "port": 5432},
+                    "databaseSecret": {"name": "bestand-pg-creds", "key": "url", "passwordKey": "password"},
+                    "databaseTlsSecret": {"name": "bestand-pg-tls"},
+                    "databaseCaConfigMap": {"name": "bestand-pg-ca", "key": "ca.crt"},
+                },
+            },
+            "suedlicht": {
+                "schema": "workspaces/v1",
+                "adapter": {
+                    "name": "a" * 45,
+                    "kind": "reference-pg",
+                    "lifecycle": "disabled",
+                    "image": "mirror.suedlicht.example.net/library/reference-adapter:0.1.0@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                    "port": 1024,
+                    "replicas": 1,
+                    "resources": {
+                        "requests": {"cpu": "100m", "memory": "128Mi", "ephemeralStorage": "64Mi"},
+                        "limits": {"cpu": "500m", "memory": "512Mi", "ephemeralStorage": "256Mi"},
+                    },
+                    "schema": "ledger_v1",
+                    "databaseImage": "mirror.suedlicht.example.net/library/postgres:17.5-alpine@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+                    "databaseTarget": {"service": f"adapter-{'a' * 45}/db", "port": 65535},
+                    "databaseSecret": {"name": "ledger-db-sec", "key": "dsn", "passwordKey": "pw"},
+                    "databaseTlsSecret": {"name": "ledger-db-tls"},
+                    "databaseCaConfigMap": {"name": "ledger-db-ca", "key": "root.pem"},
+                },
+            },
+        }
+        for vocab, ad_doc in valid_adapters.items():
+            with self.subTest(vocab=vocab, kind="adapter.schema.json"):
+                self.assertEqual(list(adapter_validator.iter_errors(ad_doc)), [])
+
+        # 5. Negative matrix for `adapter.schema.json` (including `kind: gateway` refused fail-closed in #104!).
+        ad_base = valid_adapters["nordwerk"]
+        bad_adapter_mutations: list[tuple[str, Any]] = [
+            ("kind-gateway-refused-in-104", lambda d: d["adapter"].__setitem__("kind", "gateway")),
+            ("kind-unknown", lambda d: d["adapter"].__setitem__("kind", "custom")),
+            ("bad-schema", lambda d: d.__setitem__("schema", "workspaces/v2")),
+            ("extra-top-level", lambda d: d.__setitem__("extra", {})),
+            ("extra-adapter-field", lambda d: d["adapter"].__setitem__("extra", 1)),
+            ("name-46-chars", lambda d: d["adapter"].__setitem__("name", "a" * 46)),
+            ("name-leading-digit", lambda d: d["adapter"].__setitem__("name", "1bad")),
+            ("bad-lifecycle", lambda d: d["adapter"].__setitem__("lifecycle", "sleeping")),
+            ("port-below-1024", lambda d: d["adapter"].__setitem__("port", 80)),
+            ("port-above-65535", lambda d: d["adapter"].__setitem__("port", 65536)),
+            ("replicas-zero", lambda d: d["adapter"].__setitem__("replicas", 0)),
+            ("replicas-over-4", lambda d: d["adapter"].__setitem__("replicas", 5)),
+            ("runAsUser-root", lambda d: d["adapter"].__setitem__("runAsUser", 0)),
+            ("image-zero-digest", lambda d: d["adapter"].__setitem__("image", "registry.nordwerk.example.org/img:1@sha256:" + "0" * 64)),
+            ("db-image-zero-digest", lambda d: d["adapter"].__setitem__("databaseImage", "registry.nordwerk.example.org/pg:17@sha256:" + "0" * 64)),
+            ("missing-schema", lambda d: d["adapter"].pop("schema")),
+            ("bad-pg-schema-hyphen", lambda d: d["adapter"].__setitem__("schema", "bad-schema")),
+            ("missing-databaseImage", lambda d: d["adapter"].pop("databaseImage")),
+            ("missing-databaseTarget", lambda d: d["adapter"].pop("databaseTarget")),
+            ("db-target-service-adapter-collision", lambda d: d["adapter"]["databaseTarget"].__setitem__("service", "adapter-bestand-pg/adapter")),
+            ("db-target-port-privileged", lambda d: d["adapter"]["databaseTarget"].__setitem__("port", 543)),
+            ("missing-databaseSecret", lambda d: d["adapter"].pop("databaseSecret")),
+            ("missing-databaseSecret-passwordKey", lambda d: d["adapter"]["databaseSecret"].pop("passwordKey")),
+            ("missing-databaseTlsSecret", lambda d: d["adapter"].pop("databaseTlsSecret")),
+            ("missing-databaseCaConfigMap", lambda d: d["adapter"].pop("databaseCaConfigMap")),
+            ("ca-cm-adapter-config-collision", lambda d: d["adapter"]["databaseCaConfigMap"].__setitem__("name", "adapter-config")),
+            ("ca-cm-spiffe-helper-collision", lambda d: d["adapter"]["databaseCaConfigMap"].__setitem__("name", "adapter-spiffe-helper")),
+            ("ca-cm-ref-pg-init-collision", lambda d: d["adapter"]["databaseCaConfigMap"].__setitem__("name", "reference-pg-init")),
+            ("ca-cm-kube-root-ca-collision", lambda d: d["adapter"]["databaseCaConfigMap"].__setitem__("name", "kube-root-ca.crt")),
+        ]
+        for label, mutate in bad_adapter_mutations:
+            with self.subTest(bad_adapter=label):
+                doc = copy.deepcopy(ad_base)
+                mutate(doc)
+                errs = list(adapter_validator.iter_errors(doc))
+                self.assertTrue(errs, f"expected adapter.schema.json to reject case `{label}`")
 
 
 if __name__ == "__main__":

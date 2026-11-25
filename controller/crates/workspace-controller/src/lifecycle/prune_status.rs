@@ -19,6 +19,7 @@ use core::future::Future;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use k8s_openapi::api::core::v1::Pod;
 use k8s_openapi::api::flowcontrol::v1::FlowSchema;
 use k8s_openapi::api::rbac::v1::{ClusterRole, ClusterRoleBinding};
 use kube::Api;
@@ -26,8 +27,9 @@ use kube::api::{ApiResource, DynamicObject, GroupVersionKind, ListParams};
 use opentelemetry::trace::{Span, SpanKind, Tracer};
 use opentelemetry::{KeyValue, global};
 use serde::{Deserialize, Serialize};
-use workspace_model::LOCAL_OPERATIONAL_TASK_LABEL;
 use workspace_model::domain::{Lifecycle, StreamName};
+use workspace_model::quantities::is_adapter_name;
+use workspace_model::{ADAPTER_NAMESPACE_PREFIX, LOCAL_OPERATIONAL_TASK_LABEL};
 
 use crate::lifecycle::cleanup::{
     LifecycleConfig, LifecycleError, LifecycleStreamDiscovery, LifecycleStreamSnapshot,
@@ -109,6 +111,19 @@ pub struct DetachedPruneReport {
     pub unverified_checks: Vec<String>,
 }
 
+/// Deterministic read-only prune readiness report for a binding-adapter deletion PR
+/// (`SPEC.md` §8.5, `WS-ENT-1`).
+///
+/// `ready_for_deletion` is `true` ONLY when `ClusterSPIFFEID/workspace-adapter-<name>` AND every
+/// `Pod` in `adapter-<name>` (`binding-adapter` and `reference-pg-db`) are absent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdapterPruneReport {
+    pub adapter: String,
+    pub ready_for_deletion: bool,
+    pub remaining_objects: Vec<ObjectRef>,
+}
+
 /// Optional custom-resource descriptor for declarative gateway settings inspected during detached
 /// prune verification (`SPEC.md` §§4.4 item 6, 4.6; `WS2c`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,7 +173,8 @@ pub type IdentityPruneCheckFn = Arc<
 >;
 
 /// Strictly read-only inspection boundary for remaining cluster-scoped, cross-namespace, and
-/// external objects of a `detached` Stream (`SPEC.md` §§4.6, 5.6).
+/// external objects of a `detached` Stream (`SPEC.md` §§4.6, 5.6) or a `disabled` binding adapter
+/// being deleted (`SPEC.md` §8.5).
 pub trait DetachedPruneInspector: Send + Sync {
     /// Inspects every §4.6 cluster-scoped, cross-namespace, and external object category belonging
     /// to `stream`. Implementations must never mutate or delete any object and must report any
@@ -167,6 +183,26 @@ pub trait DetachedPruneInspector: Send + Sync {
         &self,
         stream: &StreamName,
     ) -> impl Future<Output = Result<DetachedPruneInspection, LifecycleError>> + Send;
+
+    /// Inspects whether binding adapter `adapter` is ready for deletion (`SPEC.md` §8.5):
+    /// `ClusterSPIFFEID/workspace-adapter-<adapter>` and all pods in `adapter-<adapter>` must
+    /// already be absent. Defaults to failing closed (`ready_for_deletion: false`).
+    fn inspect_adapter(
+        &self,
+        adapter: &str,
+    ) -> impl Future<Output = Result<AdapterPruneReport, LifecycleError>> + Send {
+        let adapter = adapter.to_owned();
+        async move {
+            Ok(AdapterPruneReport {
+                adapter: adapter.clone(),
+                ready_for_deletion: false,
+                remaining_objects: vec![ObjectRef::cluster(
+                    "AdapterPruneUnverified",
+                    format!("{ADAPTER_NAMESPACE_PREFIX}{adapter}"),
+                )],
+            })
+        }
+    }
 }
 
 /// Production read-only [`DetachedPruneInspector`] backed by `kube::Client` (`SPEC.md` §5.6 items
@@ -708,6 +744,69 @@ impl DetachedPruneInspector for KubeDetachedPruneInspector {
             unverified_checks: unverified.into_iter().collect(),
         })
     }
+
+    async fn inspect_adapter(&self, adapter: &str) -> Result<AdapterPruneReport, LifecycleError> {
+        let adapter_ns = format!("{ADAPTER_NAMESPACE_PREFIX}{adapter}");
+        if !is_adapter_name(adapter) {
+            return Err(LifecycleError::ScopeViolation {
+                namespace: adapter_ns,
+                reason: "invalid binding-adapter name",
+            });
+        }
+        let spiffe_name = format!("workspace-adapter-{adapter}");
+        if !self.config.spire_enabled() {
+            return Ok(AdapterPruneReport {
+                adapter: adapter.to_owned(),
+                ready_for_deletion: false,
+                remaining_objects: vec![ObjectRef::cluster("ClusterSPIFFEID", spiffe_name)],
+            });
+        }
+
+        let mut remaining = BTreeSet::new();
+
+        // 1. ClusterSPIFFEID/workspace-adapter-<adapter> (plus any <labelPrefix>/adapter=<adapter>).
+        let adapter_selector = format!("{}/adapter={adapter}", self.config.label_prefix());
+        let spiffe_gvk = GroupVersionKind::gvk("spire.spiffe.io", "v1alpha1", "ClusterSPIFFEID");
+        for obj in self
+            .list_dynamic_cluster(
+                &spiffe_gvk,
+                "clusterspiffeids",
+                &adapter_selector,
+                &[spiffe_name.as_str()],
+                "list_adapter_clusterspiffeids",
+            )
+            .await?
+        {
+            remaining.insert(obj);
+        }
+
+        // 2. All Pods inside `adapter-<adapter>` (`binding-adapter` and `reference-pg-db`).
+        //    Reuses the controller's existing read-only ClusterRole (zero new RBAC verbs).
+        let pods: Api<Pod> = Api::namespaced(self.client.clone(), &adapter_ns);
+        match pods.list(&ListParams::default()).await {
+            Ok(list) => {
+                for pod in list.items {
+                    let pod_name = pod
+                        .metadata
+                        .name
+                        .unwrap_or_else(|| "<unnamed-pod>".to_owned());
+                    remaining.insert(ObjectRef::namespaced("Pod", &adapter_ns, pod_name));
+                }
+            }
+            Err(kube::Error::Api(status)) if status.is_not_found() => {}
+            Err(err) => {
+                return Err(classify_lifecycle_kube_error("list_adapter_pods", &err));
+            }
+        }
+
+        let remaining_objects: Vec<ObjectRef> = remaining.into_iter().collect();
+        let ready_for_deletion = remaining_objects.is_empty();
+        Ok(AdapterPruneReport {
+            adapter: adapter.to_owned(),
+            ready_for_deletion,
+            remaining_objects,
+        })
+    }
 }
 
 /// Read-only reporter producing deterministic [`DetachedPruneReport`] values for `detached`
@@ -867,5 +966,67 @@ where
         }
 
         Ok((reports, errors))
+    }
+
+    /// Read-only binding-adapter deletion readiness check (`SPEC.md` §8.5, `WS-ENT-1`).
+    ///
+    /// Fails closed whenever `ClusterSPIFFEID/workspace-adapter-<adapter>` or any `Pod` in
+    /// `adapter-<adapter>` remains, or when Kubernetes API inspection fails.
+    pub async fn report_adapter_deletion(
+        &self,
+        adapter: &str,
+    ) -> Result<AdapterPruneReport, LifecycleError> {
+        let tracer = global::tracer("workspace-controller");
+        let mut span = tracer
+            .span_builder("lifecycle.adapter_prune_status")
+            .with_kind(SpanKind::Internal)
+            .with_attributes(vec![
+                KeyValue::new("workspace.task_id", LOCAL_OPERATIONAL_TASK_LABEL),
+                KeyValue::new("workspace.adapter", adapter.to_owned()),
+            ])
+            .start(&tracer);
+        let (trace_id, span_id) = span_ids(&span);
+
+        let report = match self.inspector.inspect_adapter(adapter).await {
+            Ok(rep) => rep,
+            Err(err) => {
+                span.set_attribute(KeyValue::new("workspace.error_code", err.code()));
+                tracing::error!(
+                    event = "adapter_prune_status_failed",
+                    task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                    adapter = adapter,
+                    error_code = err.code(),
+                    error_class = err.class().as_str(),
+                    detail = %err,
+                    trace_id = %trace_id,
+                    span_id = %span_id,
+                );
+                span.end();
+                return Err(err);
+            }
+        };
+
+        span.set_attribute(KeyValue::new(
+            "workspace.prune.ready_for_deletion",
+            report.ready_for_deletion,
+        ));
+        span.set_attribute(KeyValue::new(
+            "workspace.prune.remaining_count",
+            i64::try_from(report.remaining_objects.len()).unwrap_or(i64::MAX),
+        ));
+        let remaining_json =
+            serde_json::to_string(&report.remaining_objects).unwrap_or_else(|_| "[]".to_owned());
+        tracing::info!(
+            event = "adapter_prune_status",
+            task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+            adapter = %report.adapter,
+            ready_for_deletion = report.ready_for_deletion,
+            remaining_count = report.remaining_objects.len(),
+            remaining_objects = %remaining_json,
+            trace_id = %trace_id,
+            span_id = %span_id,
+        );
+        span.end();
+        Ok(report)
     }
 }

@@ -37,7 +37,7 @@ use workspace_controller::gate::{
     sha256_prefixed_hex, validate_declaration_trees,
 };
 use workspace_controller::git::{
-    DeclarationTreeSnapshot, TreeEntryContent, TreeEntryKind, TreeFileEntry,
+    AdapterDirSnapshot, DeclarationTreeSnapshot, TreeEntryContent, TreeEntryKind, TreeFileEntry,
 };
 use workspace_model::canonical::{
     CanonicalJsonError, EMPTY_BOOTSTRAP_AUTHORITY_CANONICAL, MAX_CANONICAL_AUTHORITY_BYTES,
@@ -216,6 +216,32 @@ fn snapshot_from_dir(dir: &Path) -> DeclarationTreeSnapshot {
         }
         if meta.file_type().is_dir() {
             snap.root_entries.push(TreeFileEntry::directory(&name));
+            if name == "adapters" {
+                let mut sub: Vec<_> = fs::read_dir(&path).unwrap().map(|e| e.unwrap()).collect();
+                sub.sort_by_key(|e| e.file_name());
+                for sub_e in sub {
+                    let sub_name = sub_e.file_name().to_string_lossy().into_owned();
+                    let sub_path = sub_e.path();
+                    let entry = dir_entry_to_tree_entry(&sub_path, sub_name);
+                    let mut ad_children = Vec::new();
+                    if entry.kind == TreeEntryKind::Directory {
+                        let mut grand: Vec<_> = fs::read_dir(&sub_path)
+                            .unwrap()
+                            .map(|e| e.unwrap())
+                            .collect();
+                        grand.sort_by_key(|e| e.file_name());
+                        for g in grand {
+                            let g_name = g.file_name().to_string_lossy().into_owned();
+                            ad_children.push(dir_entry_to_tree_entry(&g.path(), g_name));
+                        }
+                    }
+                    snap.adapters_entries.push(AdapterDirSnapshot {
+                        entry,
+                        children: ad_children,
+                    });
+                }
+                continue;
+            }
             let target_vec = match name.as_str() {
                 "streams" => Some(&mut snap.streams_entries),
                 "enterprise" => Some(&mut snap.enterprise_entries),
@@ -284,8 +310,36 @@ enterprise:
     - "sub-emergency-001"
   adapters:
     registry-adapter:
-      at: "adapter.versand.svc:8443"
-      path: "adapters/registry-adapter"
+      at: "adapter.adapter-registry-adapter.svc:8443"
+      path: "adapter/registry-adapter"
+"#
+}
+
+fn valid_nordwerk_enterprise_yaml_no_adapters() -> &'static str {
+    r#"schema: enterprise/v1
+enterprise:
+  capabilities:
+    vertragsfrist:
+      stream: versand
+  roles:
+    stewards:
+      stream: versand
+    auditor:
+      stream: werkstatt
+  accounts:
+    - id: "sub-alice-001"
+      forge: "alice-forge"
+      person: "Alice Example"
+      memberships:
+        - role: stewards
+          from: "2026-01-01"
+          until: "2027-01-01"
+          record: "E-101"
+  longestTerm: 365
+  principles:
+    principles: []
+  emergency:
+    - "sub-emergency-001"
 "#
 }
 
@@ -293,8 +347,8 @@ fn valid_nordwerk_kernel_generated_yaml() -> &'static str {
     r#"declarations:
   adapters:
     registry-adapter:
-      at: "adapter.versand.svc:8443"
-      id: "spiffe://trust.nordwerk.example.org/adapters/registry-adapter"
+      at: "adapter.adapter-registry-adapter.svc:8443"
+      id: "spiffe://trust.nordwerk.example.org/adapter/registry-adapter"
   authority:
     accounts:
       - forge: "alice-forge"
@@ -339,13 +393,27 @@ fn valid_nordwerk_kernel_generated_yaml() -> &'static str {
         way: "direct"
   bindings:
     - name: "registry-binding"
-      acts:
-        - name: "write-contract"
-          input:
-            type: "object"
-            properties:
-              optionalNote:
-                default: null
+      system: "registry-system"
+      level: 0
+      backends:
+        - level: 0
+          adapter: "registry-adapter"
+      types:
+        - type: "contract"
+          class: 0
+          acts:
+            - action: "write-contract"
+              idempotency: "natural-key"
+              input:
+                type: "object"
+                properties:
+                  optionalNote:
+                    default: null
+      failure:
+        timeout: 5000
+        retry:
+          max: 0
+      contract: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
   calls:
     - call: "project"
       capability: "vertragsfrist"
@@ -448,8 +516,8 @@ enterprise:
   longestTerm: 365
   adapters:
     ledger-adapter:
-      at: "ledger.ops.svc:9443"
-      path: "adapters/ledger-adapter"
+      at: "adapter.adapter-ledger-adapter.svc:9443"
+      path: "adapter/ledger-adapter"
 "#
 }
 
@@ -457,8 +525,8 @@ fn valid_suedlicht_kernel_generated_yaml() -> &'static str {
     r#"declarations:
   adapters:
     ledger-adapter:
-      at: "ledger.ops.svc:9443"
-      id: "spiffe://spiffe.suedlicht.example.net/adapters/ledger-adapter"
+      at: "adapter.adapter-ledger-adapter.svc:9443"
+      id: "spiffe://spiffe.suedlicht.example.net/adapter/ledger-adapter"
   authority:
     accounts:
       - forge: "carol-scm"
@@ -480,6 +548,22 @@ fn valid_suedlicht_kernel_generated_yaml() -> &'static str {
         state: "ready"
         subject: "group:/org/suedlicht/ws/harbor-ops/role/operator"
         way: "direct"
+  bindings:
+    - name: "ledger-binding"
+      system: "ledger-system"
+      level: 0
+      backends:
+        - level: 0
+          adapter: "ledger-adapter"
+      types:
+        - type: "order"
+          class: 0
+          read: true
+      failure:
+        timeout: 3000
+        retry:
+          max: 1
+      contract: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
   calls:
     - call: "project"
       capability: "dispatch-check"
@@ -784,9 +868,68 @@ fn kernel_values_schema_driven_forbidden_keys_and_publish_ceiling_stay_in_lockst
 // Test 3: Positive matrix across BOTH disjoint vocabularies (`nordwerk` + `suedlicht`, W7)
 // ---------------------------------------------------------------------------
 
+fn inject_core_adapters_block(inst_yaml: &str, block: &str) -> String {
+    let needle = "\n  entry:\n";
+    assert!(
+        inst_yaml.contains(needle),
+        "expected `  entry:` anchor in installation.yaml"
+    );
+    inst_yaml.replacen(needle, &format!("\n{block}  entry:\n"), 1)
+}
+
+fn enable_w1_adapter_on_head(fx: &W2Fixture, vocab: &str, active: bool) {
+    let inst = fs::read_to_string(fx.head.join("installation.yaml")).unwrap();
+    let lifecycle = if active { "active" } else { "disabled" };
+    let keys_json = r#"{"keys":[{"id":"node-1","scheme":"ed25519","public":"22d10810db610559ff9bb65c36c44244832d024d996ed2fc1a11e34a68618add","kinds":["gate","checkpoint"],"from":"1970-01-01T00:00:00Z"}]}"#;
+    match vocab {
+        "nordwerk" => {
+            let block = "    adapters:\n      adapterChart: \"oci://registry.nordwerk.example.org/charts/adapter:0.1.0@sha256:1111111111111111111111111111111111111111111111111111111111111111\"\n      spiffeHelperImage: \"registry.nordwerk.example.org/mirror/spiffe/spiffe-helper:0.12.3@sha256:2222222222222222222222222222222222222222222222222222222222222222\"\n      podSecurityVersion: \"v1.36\"\n      nodeSelector:\n        nw.example.org/pool: core-adapters\n      declared:\n        - name: registry-adapter\n          port: 8443\n";
+            fx.write_head(
+                "installation.yaml",
+                &inject_core_adapters_block(&inst, block),
+            );
+            fx.write_head(
+                "adapters/registry-adapter/adapter.yaml",
+                &format!(
+                    "schema: workspaces/v1\nadapter:\n  name: registry-adapter\n  kind: reference-pg\n  lifecycle: {lifecycle}\n  image: \"registry.nordwerk.example.org/mirror/nexus/reference-adapter:0.1.0@sha256:3333333333333333333333333333333333333333333333333333333333333333\"\n  port: 8443\n  replicas: 1\n  resources:\n    requests:\n      cpu: 50m\n      memory: 64Mi\n      ephemeralStorage: 32Mi\n    limits:\n      cpu: 250m\n      memory: 256Mi\n      ephemeralStorage: 128Mi\n  schema: registry_state\n  databaseImage: \"registry.nordwerk.example.org/mirror/library/postgres:17.5-alpine@sha256:4444444444444444444444444444444444444444444444444444444444444444\"\n  databaseTarget:\n    service: adapter-registry-adapter/postgres\n    port: 5432\n  databaseSecret:\n    name: registry-pg-creds\n    key: url\n    passwordKey: password\n  databaseTlsSecret:\n    name: registry-pg-tls\n  databaseCaConfigMap:\n    name: registry-pg-ca\n    key: ca.crt\n"
+                ),
+            );
+            if active {
+                fx.write_head(
+                    "adapters/registry-adapter/binding.json",
+                    r#"{"name":"registry-binding","system":"registry-system","level":0,"backends":[{"level":0,"adapter":"registry-adapter"}],"types":[{"type":"contract","class":0,"acts":[{"action":"write-contract","idempotency":"natural-key","input":{"type":"object","properties":{"optionalNote":{"default":null}}}}]}],"failure":{"timeout":5000,"retry":{"max":0}},"contract":"sha256:0000000000000000000000000000000000000000000000000000000000000000"}"#,
+                );
+                fx.write_head("adapters/registry-adapter/keys.json", keys_json);
+            }
+        }
+        "suedlicht" => {
+            let block = "    adapters:\n      adapterChart: \"oci://mirror.suedlicht.example.net/library/charts/adapter:0.1.0@sha256:1111111111111111111111111111111111111111111111111111111111111111\"\n      spiffeHelperImage: \"mirror.suedlicht.example.net/library/spiffe-helper:0.12.3@sha256:2222222222222222222222222222222222222222222222222222222222222222\"\n      podSecurityVersion: \"v1.36\"\n      nodeSelector:\n        sl.example.net/tier: core-adapters\n      declared:\n        - name: ledger-adapter\n          port: 9443\n";
+            fx.write_head(
+                "installation.yaml",
+                &inject_core_adapters_block(&inst, block),
+            );
+            fx.write_head(
+                "adapters/ledger-adapter/adapter.yaml",
+                &format!(
+                    "schema: workspaces/v1\nadapter:\n  name: ledger-adapter\n  kind: reference-pg\n  lifecycle: {lifecycle}\n  image: \"mirror.suedlicht.example.net/library/reference-adapter:0.1.0@sha256:3333333333333333333333333333333333333333333333333333333333333333\"\n  port: 9443\n  replicas: 1\n  resources:\n    requests:\n      cpu: 50m\n      memory: 64Mi\n      ephemeralStorage: 32Mi\n    limits:\n      cpu: 250m\n      memory: 256Mi\n      ephemeralStorage: 128Mi\n  schema: ledger_state\n  databaseImage: \"mirror.suedlicht.example.net/library/postgres:17.5-alpine@sha256:4444444444444444444444444444444444444444444444444444444444444444\"\n  databaseTarget:\n    service: adapter-ledger-adapter/postgres\n    port: 5432\n  databaseSecret:\n    name: ledger-pg-creds\n    key: url\n    passwordKey: password\n  databaseTlsSecret:\n    name: ledger-pg-tls\n  databaseCaConfigMap:\n    name: ledger-pg-ca\n    key: ca.crt\n"
+                ),
+            );
+            if active {
+                fx.write_head(
+                    "adapters/ledger-adapter/binding.json",
+                    r#"{"name":"ledger-binding","system":"ledger-system","level":0,"backends":[{"level":0,"adapter":"ledger-adapter"}],"types":[{"type":"order","class":0,"read":true}],"failure":{"timeout":3000,"retry":{"max":1}},"contract":"sha256:0000000000000000000000000000000000000000000000000000000000000000"}"#,
+                );
+                fx.write_head("adapters/ledger-adapter/keys.json", keys_json);
+            }
+        }
+        other => panic!("unexpected vocab `{other}`"),
+    }
+}
+
 #[test]
 fn valid_enterprise_and_kernel_generated_slots_admit_across_disjoint_vocabularies() {
-    // 1. Pre-`bind` state: `enterprise/<enterprise>.yaml` alone without `kernel/` -> ADMITTED.
+    // 1. Pre-`bind` state: `enterprise/<enterprise>.yaml` alone without `kernel/` (with matching
+    //    disabled W1 adapter slot for its declared adapter) -> ADMITTED.
     for (vocab, ent_path, ent_yaml) in [
         (
             "nordwerk",
@@ -800,6 +943,7 @@ fn valid_enterprise_and_kernel_generated_slots_admit_across_disjoint_vocabularie
         ),
     ] {
         let fx = W2Fixture::from_vocab(vocab);
+        enable_w1_adapter_on_head(&fx, vocab, false);
         fx.write_head(ent_path, ent_yaml);
         let report = fx.run_with_webhook_parity();
         assert!(
@@ -810,7 +954,7 @@ fn valid_enterprise_and_kernel_generated_slots_admit_across_disjoint_vocabularie
     }
 
     // 2. Full state with carried `null`s in `rule_sets[]`, `capabilities[]`, `bindings[]` + unique
-    //    `accounts[].forge` + installation-specific `groupScheme` -> ADMITTED.
+    //    `accounts[].forge` + installation-specific `groupScheme` + W1 active adapter -> ADMITTED.
     for (vocab, ent_path, ent_yaml, kern_yaml) in [
         (
             "nordwerk",
@@ -826,6 +970,7 @@ fn valid_enterprise_and_kernel_generated_slots_admit_across_disjoint_vocabularie
         ),
     ] {
         let fx = W2Fixture::from_vocab(vocab);
+        enable_w1_adapter_on_head(&fx, vocab, true);
         fx.write_head(ent_path, ent_yaml);
         fx.write_head(KERNEL_GENERATED_REPO_PATH, kern_yaml);
         let report = fx.run_with_webhook_parity();
@@ -836,7 +981,7 @@ fn valid_enterprise_and_kernel_generated_slots_admit_across_disjoint_vocabularie
         );
     }
 
-    // 3. Adding `installation.core` together with `enterprise/` + `kernel/` in one PR -> ADMITTED.
+    // 3. Adding `installation.core` together with `enterprise/` + `kernel/` + `adapters/` in one PR -> ADMITTED.
     let fx = W2Fixture::from_vocab("standalone");
     // Copy full nordwerk tree onto head (adds `installation.core` + streams + enterprise + kernel).
     let _ = fs::remove_dir_all(&fx.head);
@@ -848,6 +993,7 @@ fn valid_enterprise_and_kernel_generated_slots_admit_across_disjoint_vocabularie
     let _ = fs::remove_file(fx.head.join("streams/abrechnung.yaml"));
     let _ = fs::remove_file(fx.head.join("streams/lagerplanung.yaml"));
     let _ = fs::remove_file(fx.head.join("streams/pruefstand.yaml"));
+    enable_w1_adapter_on_head(&fx, "nordwerk", true);
     fx.write_head(
         "enterprise/nordwerk-ent.yaml",
         valid_nordwerk_enterprise_yaml(),
@@ -859,7 +1005,7 @@ fn valid_enterprise_and_kernel_generated_slots_admit_across_disjoint_vocabularie
     let report = fx.run_with_webhook_parity();
     assert!(
         report.is_ok(),
-        "adding core + enterprise + kernel on head must pass: {:?}",
+        "adding core + enterprise + kernel + adapters on head must pass: {:?}",
         report.findings
     );
 }
@@ -922,11 +1068,18 @@ fn standalone_mode_and_root_hygiene_refuse_enterprise_kernel_and_unknown_entries
     assert_has_code(&rep_bad_base, "missing-installation-file");
     assert_has_code(&rep_bad_base, "enterprise-slot-requires-core");
 
-    // 4. Unknown root entries (`adapters/`, `bff/`, `sources.json`, `README.md`) refused on BOTH
-    //    standalone and kernel-enabled installations!
-    for vocab in ["standalone", "nordwerk"] {
+    // 4. Unknown root entries (`bff/`, `sources.json`, `README.md`) refused on BOTH standalone and
+    //    kernel-enabled installations; `adapters/` is refused fail-closed without `core` /
+    //    `core.adapters` (`SPEC.md` §8.5).
+    for (vocab, expected_adapter_code) in [
+        ("standalone", "adapters-slot-requires-core"),
+        ("nordwerk", "adapters-slot-requires-core-adapters"),
+    ] {
+        let fx_ad = W2Fixture::from_vocab(vocab);
+        fx_ad.write_head("adapters/bestand/binding.json", "{}\n");
+        assert_has_code(&fx_ad.run_with_webhook_parity(), expected_adapter_code);
+
         for (rel, content) in [
-            ("adapters/bestand/binding.json", "{}\n"),
             ("bff/rights.json", "{}\n"),
             ("sources.json", "{}\n"),
             ("README.md", "# stray\n"),
@@ -1238,7 +1391,7 @@ fn yaml_null_rules_spiffe_exclusion_unique_forge_and_authority_size_ceiling_enfo
     let fx_exact = W2Fixture::from_vocab("nordwerk");
     fx_exact.write_head(
         "enterprise/nordwerk-ent.yaml",
-        valid_nordwerk_enterprise_yaml(),
+        valid_nordwerk_enterprise_yaml_no_adapters(),
     );
     fx_exact.write_head(
         KERNEL_GENERATED_REPO_PATH,

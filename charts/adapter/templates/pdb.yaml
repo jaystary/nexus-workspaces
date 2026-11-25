@@ -1,0 +1,23 @@
+{{- /* Feature: WS-ENT-1 */ -}}
+{{- /* PodDisruptionBudget rendered strictly when lifecycle is active and replicas >= 2 (SPEC.md section 8.5). */ -}}
+{{- include "adapter.requireInputs" . -}}
+{{- if and (eq .Values.adapter.lifecycle "active") (ge (int64 .Values.adapter.replicas) 2) }}
+{{- $ns := include "adapter.namespace" . -}}
+{{- $ad := .Values.adapter -}}
+{{- $prefix := .Values.installation.labelPrefix -}}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: binding-adapter
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "adapter.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: binding-adapter
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: binding-adapter
+      app.kubernetes.io/instance: {{ $ad.name | quote }}
+      {{ printf "%s/adapter" $prefix | quote }}: {{ $ad.name | quote }}
+{{- end }}

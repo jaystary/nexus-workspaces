@@ -1,6 +1,6 @@
 //! Pure declaration and runtime configuration model for the workspace controller.
 //!
-//! Feature: WS4a, WS4b, WS-ENT-2
+//! Feature: WS4a, WS4b, WS-ENT-2, WS-ENT-1
 //!
 //! This crate is intentionally free of Kubernetes client, async runtime, and network I/O
 //! dependencies so declaration parsing and validation remain deterministic and offline-testable.
@@ -14,6 +14,7 @@
     reason = "Kani verification harnesses are gated behind #[cfg(kani)] without editing Cargo.toml"
 )]
 
+pub mod adapter;
 pub mod canonical;
 pub mod config;
 pub mod declarations;
@@ -38,6 +39,12 @@ pub const WORKSPACE_SCHEMA_VERSION: &str = "workspaces/v1";
 /// `controller-revision-hash` limit.
 pub const MAX_STREAM_NAME_LEN: usize = 35;
 
+/// Maximum length of a binding adapter name (`SPEC.md` section 8.5, W1).
+///
+/// `adapter-<name>` stays `<= 53` bytes and `ClusterSPIFFEID` `workspace-adapter-<name>` stays
+/// within Kubernetes's 63-byte label limit.
+pub const MAX_ADAPTER_NAME_LEN: usize = 45;
+
 /// Maximum length of an offered Service name (`SPEC.md` section 4.3).
 ///
 /// `offer-` (6 bytes) plus 57 bytes fills Kubernetes's 63-byte DNS label limit.
@@ -51,6 +58,9 @@ pub const MAX_DNS_LABEL_LEN: usize = 63;
 
 /// Prefix prepended to a Stream name to form its host namespace (`SPEC.md` section 2).
 pub const STREAM_NAMESPACE_PREFIX: &str = "stream-";
+
+/// Prefix prepended to a binding adapter name to form its host namespace (`SPEC.md` section 8.5).
+pub const ADAPTER_NAMESPACE_PREFIX: &str = "adapter-";
 
 /// Prefix prepended to a Stream name to form its vCluster release name (`SPEC.md` section 4.4).
 pub const VCLUSTER_RELEASE_PREFIX: &str = "vc-";

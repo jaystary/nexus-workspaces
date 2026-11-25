@@ -1,0 +1,454 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "charts/adapter Helm Values Schema",
+  "description": "Fail-closed Helm values schema for charts/adapter (SPEC.md section 8.5, W1 / WS-ENT-1). Enforces kind: reference-pg only, level == 0 for reference-pg, and non-privileged ports.",
+  "type": "object",
+  "required": [
+    "installation",
+    "adapter"
+  ],
+  "properties": {
+    "installation": {
+      "type": "object",
+      "required": [
+        "name",
+        "labelPrefix",
+        "registry",
+        "host",
+        "core"
+      ],
+      "properties": {
+        "core": {
+          "type": "object",
+          "required": [
+            "kernel",
+            "trustDomain",
+            "kernelSpiffeId",
+            "adapters"
+          ],
+          "properties": {
+            "adapters": {
+              "type": "object",
+              "required": [
+                "adapterChart",
+                "spiffeHelperImage",
+                "podSecurityVersion",
+                "nodeSelector"
+              ],
+              "properties": {
+                "podSecurityVersion": {
+                  "type": "string",
+                  "pattern": "^v1\\.(?:29|[3-9][0-9])$"
+                },
+                "nodeSelector": {
+                  "type": "object",
+                  "minProperties": 1,
+                  "additionalProperties": {
+                    "type": "string"
+                  }
+                },
+                "tolerations": {
+                  "type": "array",
+                  "maxItems": 8,
+                  "uniqueItems": true,
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "key",
+                      "operator",
+                      "effect"
+                    ],
+                    "properties": {
+                      "key": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 317,
+                        "pattern": "^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*/)?[A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$"
+                      },
+                      "operator": {
+                        "type": "string",
+                        "enum": [
+                          "Equal",
+                          "Exists"
+                        ]
+                      },
+                      "value": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 63,
+                        "pattern": "^[A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$"
+                      },
+                      "effect": {
+                        "type": "string",
+                        "enum": [
+                          "NoSchedule",
+                          "PreferNoSchedule",
+                          "NoExecute"
+                        ]
+                      }
+                    },
+                    "oneOf": [
+                      {
+                        "properties": {
+                          "operator": {
+                            "const": "Equal"
+                          }
+                        },
+                        "required": [
+                          "value"
+                        ]
+                      },
+                      {
+                        "properties": {
+                          "operator": {
+                            "const": "Exists"
+                          }
+                        },
+                        "not": {
+                          "required": [
+                            "value"
+                          ]
+                        }
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "adapter": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "lifecycle",
+        "kind",
+        "image",
+        "port",
+        "replicas",
+        "resources",
+        "schema",
+        "databaseImage",
+        "databaseTarget",
+        "databaseSecret",
+        "databaseTlsSecret",
+        "databaseCaConfigMap"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 45,
+          "pattern": "^[a-z](?:[a-z0-9-]{0,43}[a-z0-9])?$"
+        },
+        "lifecycle": {
+          "type": "string",
+          "enum": [
+            "active",
+            "disabled"
+          ]
+        },
+        "kind": {
+          "type": "string",
+          "const": "reference-pg"
+        },
+        "image": {
+          "type": "string",
+          "minLength": 75,
+          "pattern": "@sha256:[0-9a-f]{64}$",
+          "not": {
+            "pattern": "@sha256:0{64}$"
+          }
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1024,
+          "maximum": 65535
+        },
+        "replicas": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4
+        },
+        "runAsUser": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "resources": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "requests",
+            "limits"
+          ],
+          "properties": {
+            "requests": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "cpu",
+                "memory",
+                "ephemeralStorage"
+              ],
+              "properties": {
+                "cpu": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "memory": {
+                  "type": "string",
+                  "minLength": 2
+                },
+                "ephemeralStorage": {
+                  "type": "string",
+                  "minLength": 2
+                }
+              }
+            },
+            "limits": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "cpu",
+                "memory",
+                "ephemeralStorage"
+              ],
+              "properties": {
+                "cpu": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "memory": {
+                  "type": "string",
+                  "minLength": 2
+                },
+                "ephemeralStorage": {
+                  "type": "string",
+                  "minLength": 2
+                }
+              }
+            }
+          }
+        },
+        "schema": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 63,
+          "pattern": "^[a-z_][a-z0-9_]{0,62}$"
+        },
+        "databaseImage": {
+          "type": "string",
+          "minLength": 75,
+          "pattern": "@sha256:[0-9a-f]{64}$",
+          "not": {
+            "pattern": "@sha256:0{64}$"
+          }
+        },
+        "databaseTarget": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "service",
+            "port"
+          ],
+          "properties": {
+            "service": {
+              "type": "string",
+              "pattern": "^adapter-[a-z](?:[a-z0-9-]{0,43}[a-z0-9])?/[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$",
+              "not": {
+                "pattern": "/adapter$"
+              }
+            },
+            "port": {
+              "type": "integer",
+              "minimum": 1024,
+              "maximum": 65535
+            }
+          }
+        },
+        "databaseSecret": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "key",
+            "passwordKey"
+          ],
+          "properties": {
+            "name": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 253
+            },
+            "key": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 253,
+              "pattern": "^[A-Za-z0-9._-]+$",
+              "not": {
+                "enum": [
+                  ".",
+                  ".."
+                ]
+              }
+            },
+            "passwordKey": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 253,
+              "pattern": "^[A-Za-z0-9._-]+$",
+              "not": {
+                "enum": [
+                  ".",
+                  ".."
+                ]
+              }
+            }
+          }
+        },
+        "databaseTlsSecret": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name"
+          ],
+          "properties": {
+            "name": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 253
+            }
+          }
+        },
+        "databaseCaConfigMap": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "key"
+          ],
+          "properties": {
+            "name": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 253,
+              "not": {
+                "enum": [
+                  "adapter-config",
+                  "adapter-spiffe-helper",
+                  "reference-pg-init",
+                  "kube-root-ca.crt"
+                ]
+              }
+            },
+            "key": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 253,
+              "pattern": "^[A-Za-z0-9._-]+$",
+              "not": {
+                "enum": [
+                  ".",
+                  ".."
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "name": {
+      "type": "string"
+    },
+    "system": {
+      "type": "string"
+    },
+    "level": {
+      "type": "integer",
+      "minimum": -1,
+      "maximum": 3
+    },
+    "backends": {
+      "type": "array"
+    },
+    "types": {
+      "type": "array"
+    },
+    "failure": {
+      "type": "object"
+    },
+    "contract": {
+      "type": "string"
+    },
+    "keys": {
+      "type": "array"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "adapter": {
+            "properties": {
+              "lifecycle": {
+                "const": "active"
+              }
+            },
+            "required": [
+              "lifecycle"
+            ]
+          }
+        },
+        "required": [
+          "adapter"
+        ]
+      },
+      "then": {
+        "properties": {
+          "level": {
+            "const": 0
+          },
+          "name": {
+            "minLength": 1
+          },
+          "system": {
+            "minLength": 1
+          },
+          "backends": {
+            "minItems": 1
+          },
+          "types": {
+            "minItems": 1
+          },
+          "keys": {
+            "minItems": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "name": {
+            "minLength": 1
+          }
+        },
+        "required": [
+          "name"
+        ]
+      },
+      "then": {
+        "properties": {
+          "level": {
+            "const": 0
+          }
+        }
+      }
+    }
+  ]
+}
