@@ -26,12 +26,18 @@ use crate::error::ControllerError;
 use crate::gate::{
     GitGateRuntimeConfig, PipelineError, start_git_gate_webhook_server, stop_webhook_server,
 };
-use crate::identity::{IdentityError, IdentityRuntimeConfig, spawn_kube_identity_reconciler};
+use crate::identity::{
+    IdentityError, IdentityRuntimeConfig, build_keycloak_identity_prune_checker,
+    spawn_kube_identity_reconciler,
+};
 use crate::kernel_transport::{
     KernelTransportConfig, KernelTransportError, RETIRED_KERNEL_BEARER_ENVS,
 };
 use crate::leader::{KubeLeaseStore, LeaseElector, LeaseStepOutcome, LeaseStore};
-use crate::lifecycle::{LifecycleConfig, LifecycleError, spawn_kube_lifecycle_reconciler};
+use crate::lifecycle::{
+    IdentityPruneCheckFn, LifecycleConfig, LifecycleError,
+    spawn_kube_lifecycle_reconciler_with_identity_checker,
+};
 use crate::logging::{active_span_id, active_trace_id};
 use crate::metering::{MeteringConfig, MeteringError, spawn_kube_metering_reconciler_with_probes};
 use crate::probes::{ProbeServer, ProbeState};
@@ -590,6 +596,15 @@ pub fn build_in_cluster_leader_spawner_with_probes(
     subsystems: &ServeSubsystemsConfig,
     probe_state: Option<ProbeState>,
 ) -> (Option<LeaderTaskSpawner>, Vec<&'static str>) {
+    build_in_cluster_leader_spawner_inner(client, subsystems, probe_state, None)
+}
+
+fn build_in_cluster_leader_spawner_inner(
+    client: kube::Client,
+    subsystems: &ServeSubsystemsConfig,
+    probe_state: Option<ProbeState>,
+    prebuilt_identity_checker: Option<IdentityPruneCheckFn>,
+) -> (Option<LeaderTaskSpawner>, Vec<&'static str>) {
     let mut spawners: Vec<LeaderTaskSpawner> = Vec::new();
     let mut wired_loops: Vec<&'static str> = Vec::new();
 
@@ -648,10 +663,32 @@ pub fn build_in_cluster_leader_spawner_with_probes(
     if let Some(lifecycle_cfg) = subsystems.lifecycle.clone() {
         wired_loops.push("lifecycle");
         let client_for_lifecycle = client.clone();
+        let identity_cfg_for_lifecycle = subsystems.identity.clone();
+        let prebuilt_checker = prebuilt_identity_checker;
         spawners.push(Box::new(move |stop_rx| {
-            spawn_kube_lifecycle_reconciler(
+            let identity_checker = if let Some(checker) = prebuilt_checker.clone() {
+                Some(checker)
+            } else if let Some(ref identity_cfg) = identity_cfg_for_lifecycle {
+                match build_keycloak_identity_prune_checker(identity_cfg) {
+                    Ok(checker) => Some(checker),
+                    Err(err) => {
+                        tracing::error!(
+                            event = "lifecycle_identity_prune_checker_init_failed",
+                            task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                            error_code = err.code(),
+                            error_class = err.class().as_str(),
+                            detail = %err,
+                        );
+                        return tokio::spawn(async {});
+                    }
+                }
+            } else {
+                None
+            };
+            spawn_kube_lifecycle_reconciler_with_identity_checker(
                 client_for_lifecycle.clone(),
                 lifecycle_cfg.clone(),
+                identity_checker,
                 stop_rx,
             )
         }));
@@ -755,15 +792,34 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
     };
 
     let probe_state = ProbeState::new();
+    // Eagerly construct the Keycloak identity prune checker whenever `subsystems.identity` is
+    // enabled so misconfigured identity endpoints/CA bundles fail startup closed immediately
+    // (even before leader election or the first tombstone PR) and both Gate and the lifecycle
+    // reconciler share one singleflight-cached adapter.
+    let identity_prune_checker = match subsystems.identity.as_ref() {
+        Some(identity_cfg) => Some(build_keycloak_identity_prune_checker(identity_cfg).map_err(
+            |err| {
+                tracing::error!(
+                    event = "identity_prune_checker_init_failed",
+                    error_code = err.code(),
+                    error_class = err.class().as_str(),
+                    detail = %err,
+                );
+                ControllerError::RuntimeInitFailed
+            },
+        )?),
+        None => None,
+    };
     let kube_prune_context = subsystems
         .lifecycle
         .as_ref()
         .map(|cfg| (client.clone(), cfg.clone()));
     let quiesce_context_for_gate = subsystems.quiesce.clone();
-    let (leader_spawner, _) = build_in_cluster_leader_spawner_with_probes(
+    let (leader_spawner, _) = build_in_cluster_leader_spawner_inner(
         client.clone(),
         &subsystems,
         Some(probe_state.clone()),
+        identity_prune_checker.clone(),
     );
     let webhook_handle = match subsystems.git_gate {
         Some(cfg) => {
@@ -771,6 +827,7 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
             let server = start_git_gate_webhook_server(
                 cfg,
                 kube_prune_context,
+                identity_prune_checker,
                 quiesce_context_for_gate,
                 stop_rx,
             )

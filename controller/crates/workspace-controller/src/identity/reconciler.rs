@@ -48,6 +48,7 @@ use crate::identity::keycloak::{
     DEFAULT_SA_TOKEN_PATH, KeycloakAdapterConfig, KeycloakIdentityAdapter,
 };
 use crate::identity::{IdentityError, StreamSaIssuer, validate_entry_domain};
+use crate::lifecycle::{IdentityPruneCheckFn, LifecycleError, ObjectRef};
 use crate::logging::{active_span_id, active_trace_id};
 use crate::serve::LeaderWorker;
 
@@ -1371,6 +1372,66 @@ impl IdentityRuntimeConfig {
     pub const fn trigger_buffer(&self) -> usize {
         self.trigger_buffer
     }
+}
+
+/// Maps an [`IdentityError`] into [`LifecycleError::IdentityCheckFailed`], preserving its
+/// [`ErrorClass`] (`Invalid` vs `Unavailable`) and optional HTTP status code without embedding any
+/// secrets, bearer tokens, or raw response bodies.
+fn identity_error_to_lifecycle_error(err: &IdentityError) -> LifecycleError {
+    let status_code = match err {
+        IdentityError::VirtualAccessSecretUnavailable { status_code, .. }
+        | IdentityError::VirtualJwksFetchFailed { status_code, .. }
+        | IdentityError::TokenExchangeFailed { status_code, .. }
+        | IdentityError::AdminApiFailed { status_code, .. }
+        | IdentityError::StreamInventoryFailed { status_code } => *status_code,
+        IdentityError::InvalidConfig { .. }
+        | IdentityError::PrivateKeyMaterialRejected { .. }
+        | IdentityError::InvalidJwks { .. }
+        | IdentityError::InsecureTlsConfig { .. }
+        | IdentityError::ResponseTooLarge { .. }
+        | IdentityError::VirtualAccessSecretInvalid { .. }
+        | IdentityError::ProjectedTokenUnavailable { .. }
+        | IdentityError::OwnershipConflict { .. }
+        | IdentityError::SerializationFailed { .. } => None,
+    };
+    LifecycleError::IdentityCheckFailed {
+        code: err.code(),
+        class: err.class(),
+        status_code,
+    }
+}
+
+/// Builds a read-only [`IdentityPruneCheckFn`] backed by [`KeycloakIdentityAdapter`] for `WS7`
+/// detached-prune verification (`SPEC.md` §§4.6, 5.7, 7.1, 10.4; `W16`, `W36`).
+///
+/// Validates `config` and constructs the verified TLS Keycloak client eagerly so invalid identity
+/// configuration fails closed at startup. On each inspection, checks all three owned Keycloak
+/// registrations (`stream-<name>` IdP, `stream-<name>` workload client, and `stream-<name>-login`
+/// PKCE login client) for `https://sa.<stream>.<entry.domain>`:
+/// - returns `Ok(Some(ObjectRef::cluster("IdentityRegistration", client_id)))` when any owned
+///   registration is still present;
+/// - returns `Ok(None)` when all owned registrations are absent (including when another
+///   installation's issuer owns same-named objects in a shared realm per §10.4);
+/// - returns `Err(LifecycleError::IdentityCheckFailed { .. })` on any identity-service error,
+///   failing closed with the underlying `ErrorClass` preserved and zero secrets in error text.
+pub fn build_keycloak_identity_prune_checker(
+    config: &IdentityRuntimeConfig,
+) -> Result<IdentityPruneCheckFn, IdentityError> {
+    let adapter = Arc::new(KeycloakIdentityAdapter::new(config.keycloak().clone())?);
+    let entry_domain = Arc::<str>::from(config.reconciler().entry_domain.as_str());
+    Ok(Arc::new(move |stream: StreamName| {
+        let adapter = Arc::clone(&adapter);
+        let entry_domain = Arc::clone(&entry_domain);
+        Box::pin(async move {
+            let issuer = StreamSaIssuer::for_stream(&stream, &entry_domain)
+                .map_err(|err| identity_error_to_lifecycle_error(&err))?;
+            let remaining_id = adapter
+                .find_remaining_stream_registration(&stream, &issuer)
+                .await
+                .map_err(|err| identity_error_to_lifecycle_error(&err))?;
+            Ok(remaining_id.map(|id| ObjectRef::cluster("IdentityRegistration", id)))
+        })
+    }))
 }
 
 /// Spawns the leader-scoped Kubernetes `WS6` identity JWKS reconciler task.

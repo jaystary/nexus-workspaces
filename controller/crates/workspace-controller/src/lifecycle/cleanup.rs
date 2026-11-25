@@ -96,6 +96,11 @@ pub enum LifecycleError {
         operation: &'static str,
         status_code: Option<u16>,
     },
+    IdentityCheckFailed {
+        code: &'static str,
+        class: workspace_model::error::ErrorClass,
+        status_code: Option<u16>,
+    },
 }
 
 impl LifecycleError {
@@ -109,6 +114,7 @@ impl LifecycleError {
             Self::ForbiddenRbacVerb { .. } => "lifecycle-w37-forbidden-rbac-verb",
             Self::StoreRejected { .. } => "lifecycle-store-rejected",
             Self::StoreUnavailable { .. } => "lifecycle-store-unavailable",
+            Self::IdentityCheckFailed { .. } => "lifecycle-identity-check-failed",
         }
     }
 
@@ -122,6 +128,7 @@ impl LifecycleError {
             | Self::ForbiddenRbacVerb { .. }
             | Self::StoreRejected { .. } => workspace_model::error::ErrorClass::Invalid,
             Self::StoreUnavailable { .. } => workspace_model::error::ErrorClass::Unavailable,
+            Self::IdentityCheckFailed { class, .. } => *class,
         }
     }
 }
@@ -172,6 +179,19 @@ impl fmt::Display for LifecycleError {
                 f,
                 "Kubernetes lifecycle store operation `{operation}` unavailable"
             ),
+            Self::IdentityCheckFailed {
+                code,
+                status_code: Some(status),
+                ..
+            } => write!(
+                f,
+                "identity-service detached prune check failed (`{code}`, HTTP {status})"
+            ),
+            Self::IdentityCheckFailed {
+                code,
+                status_code: None,
+                ..
+            } => write!(f, "identity-service detached prune check failed (`{code}`)"),
         }
     }
 }

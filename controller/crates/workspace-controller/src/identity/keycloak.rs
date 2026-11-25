@@ -361,6 +361,7 @@ pub struct KeycloakIdentityAdapter {
     request_timeout: Duration,
     token_refresh_margin: Duration,
     token_cache: Mutex<Option<CachedAdminToken>>,
+    token_refresh_lock: tokio::sync::Mutex<()>,
 }
 
 impl fmt::Debug for KeycloakIdentityAdapter {
@@ -444,6 +445,7 @@ impl KeycloakIdentityAdapter {
             request_timeout: config.request_timeout,
             token_refresh_margin: config.token_refresh_margin,
             token_cache: Mutex::new(None),
+            token_refresh_lock: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -467,6 +469,18 @@ impl KeycloakIdentityAdapter {
         }
     }
 
+    /// Clears the cached admin bearer token ONLY if it still equals `rejected_token`, preventing a
+    /// stale concurrent `401` from evicting a fresh token already refreshed by another task.
+    fn invalidate_cached_token_if_matches(&self, rejected_token: &str) {
+        if let Ok(mut guard) = self.token_cache.lock()
+            && guard
+                .as_ref()
+                .is_some_and(|cached| cached.access_token.expose() == rejected_token)
+        {
+            *guard = None;
+        }
+    }
+
     async fn read_projected_sa_jwt(&self) -> Result<Redacted<String>, IdentityError> {
         let path = self.sa_token_path.clone();
         let raw = tokio::task::spawn_blocking(move || read_bounded_token_file(&path))
@@ -485,6 +499,18 @@ impl KeycloakIdentityAdapter {
         if let Ok(guard) = self.token_cache.lock()
             && let Some(ref cached) = *guard
             && cached.expires_at > now
+        {
+            return Ok(cached.access_token.clone());
+        }
+
+        // Singleflight token exchange across concurrent callers (webhook Gate handlers + periodic
+        // lifecycle reconciler) so simultaneous cache misses never stampede or overwrite a newer
+        // token with an older response.
+        let _refresh_guard = self.token_refresh_lock.lock().await;
+        let now_after_lock = Instant::now();
+        if let Ok(guard) = self.token_cache.lock()
+            && let Some(ref cached) = *guard
+            && cached.expires_at > now_after_lock
         {
             return Ok(cached.access_token.clone());
         }
@@ -632,7 +658,7 @@ impl KeycloakIdentityAdapter {
             .await?;
 
             if status == http::StatusCode::UNAUTHORIZED && !attempted_refresh {
-                self.invalidate_cached_token();
+                self.invalidate_cached_token_if_matches(token.expose());
                 attempted_refresh = true;
                 continue;
             }
@@ -1045,6 +1071,90 @@ impl KeycloakIdentityAdapter {
             login_client,
         })
     }
+
+    /// Read-only probe inspecting all three Keycloak objects belonging to `stream` (`stream-<name>`
+    /// IdP, `stream-<name>` workload client, and `stream-<name>-login` PKCE login client) for
+    /// `issuer`.
+    ///
+    /// - Returns `Ok(Some(id))` naming the remaining owned registration (`stream-<name>` if the
+    ///   IdP or workload client remains, or `stream-<name>-login` if only the login client
+    ///   remains).
+    /// - Returns `Ok(None)` when all three are absent or belong cleanly to a different
+    ///   installation's issuer in a shared realm (`SPEC.md` §10.4).
+    /// - Fails closed with [`IdentityError::OwnershipConflict`] if any of the three objects still
+    ///   carries *this* installation's `issuer` while its ownership markers drifted/were stripped
+    ///   (matching `delete_stream_client_jwks` so Gate never passes a tombstone PR while our
+    ///   issuer remains live in Keycloak).
+    pub async fn find_remaining_stream_registration(
+        &self,
+        stream: &StreamName,
+        issuer: &StreamSaIssuer,
+    ) -> Result<Option<String>, IdentityError> {
+        let workload_name = self.stream_client_id(stream);
+        let login_name = self.stream_login_client_id(stream);
+
+        let idp_owned = match self.find_idp(&workload_name).await? {
+            Some(obj) => match verify_idp_ownership(&obj, stream, issuer) {
+                Ok(()) => true,
+                Err(err) => {
+                    let obj_issuer = obj
+                        .get("config")
+                        .and_then(Value::as_object)
+                        .and_then(|c| c.get("issuer"))
+                        .and_then(Value::as_str);
+                    if obj_issuer == Some(issuer.as_str()) {
+                        return Err(err);
+                    }
+                    false
+                }
+            },
+            None => false,
+        };
+
+        let workload_owned = match self.find_client_by_id(&workload_name).await? {
+            Some(obj) => match verify_workload_client_ownership(&obj, stream, issuer) {
+                Ok(()) => true,
+                Err(err) => {
+                    let obj_issuer = obj
+                        .get("attributes")
+                        .and_then(Value::as_object)
+                        .and_then(|a| a.get(ATTR_WORKSPACE_ISSUER))
+                        .and_then(Value::as_str);
+                    if obj_issuer == Some(issuer.as_str()) {
+                        return Err(err);
+                    }
+                    false
+                }
+            },
+            None => false,
+        };
+
+        let login_owned = match self.find_client_by_id(&login_name).await? {
+            Some(obj) => match verify_login_client_ownership(&obj, stream, issuer) {
+                Ok(()) => true,
+                Err(err) => {
+                    let obj_issuer = obj
+                        .get("attributes")
+                        .and_then(Value::as_object)
+                        .and_then(|a| a.get(ATTR_WORKSPACE_ISSUER))
+                        .and_then(Value::as_str);
+                    if obj_issuer == Some(issuer.as_str()) {
+                        return Err(err);
+                    }
+                    false
+                }
+            },
+            None => false,
+        };
+
+        if idp_owned || workload_owned {
+            Ok(Some(workload_name))
+        } else if login_owned {
+            Ok(Some(login_name))
+        } else {
+            Ok(None)
+        }
+    }
 }
 
 struct OwnedStreamRegistration {
@@ -1303,21 +1413,9 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
         stream: &StreamName,
         issuer: &StreamSaIssuer,
     ) -> Result<bool, IdentityError> {
-        let workload_name = self.stream_client_id(stream);
-        let login_name = self.stream_login_client_id(stream);
-        let idp_owned = self
-            .find_idp(&workload_name)
-            .await?
-            .is_some_and(|obj| verify_idp_ownership(&obj, stream, issuer).is_ok());
-        let workload_owned = self
-            .find_client_by_id(&workload_name)
-            .await?
-            .is_some_and(|obj| verify_workload_client_ownership(&obj, stream, issuer).is_ok());
-        let login_owned = self
-            .find_client_by_id(&login_name)
-            .await?
-            .is_some_and(|obj| verify_login_client_ownership(&obj, stream, issuer).is_ok());
-        Ok(idp_owned || workload_owned || login_owned)
+        self.find_remaining_stream_registration(stream, issuer)
+            .await
+            .map(|found| found.is_some())
     }
 }
 
