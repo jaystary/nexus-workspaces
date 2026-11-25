@@ -20,24 +20,98 @@
 {{- if not $size -}}
 {{- fail (printf "stream.size %q not found in installation.sizes" $sizeName) -}}
 {{- end -}}
-{{- if eq $pool "own" -}}
-  {{- $provisioner := required "installation.pools.own.provisioner is required" $inst.pools.own.provisioner -}}
-  {{- if ne $provisioner "karpenter" -}}
-    {{- fail (printf "unsupported installation.pools.own.provisioner %q (v1 supports karpenter only)" $provisioner) -}}
+{{- $sandboxedInstanceFamilies := list -}}
+{{- $sandboxedNestedVirt := false -}}
+{{- $ownPool := dict -}}
+{{- if hasKey $inst "pools" -}}
+  {{- if not (kindIs "map" $inst.pools) -}}
+    {{- fail "installation.pools must be a map" -}}
   {{- end -}}
-  {{- $defaultNodeClass := required "installation.pools.own.nodeClass is required" $inst.pools.own.nodeClass -}}
-  {{- $sandboxedNodeClass := required "installation.pools.own.sandboxedNodeClass is required" $inst.pools.own.sandboxedNodeClass -}}
+  {{- if hasKey $inst.pools "own" -}}
+    {{- if not (kindIs "map" $inst.pools.own) -}}
+      {{- fail "installation.pools.own must be a map" -}}
+    {{- end -}}
+    {{- $ownPool = $inst.pools.own -}}
+    {{- range $ownKey, $_ := $ownPool -}}
+      {{- if not (has $ownKey (list "provisioner" "nodeClass" "sandboxedNodeClass" "sandboxedInstanceFamilies" "sandboxedNestedVirtualization")) -}}
+        {{- fail (printf "unexpected property installation.pools.own.%s" $ownKey) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- $provisionerCheck := required "installation.pools.own.provisioner is required" $ownPool.provisioner -}}
+    {{- if ne $provisionerCheck "karpenter" -}}
+      {{- fail (printf "unsupported installation.pools.own.provisioner %q (v1 supports karpenter only)" $provisionerCheck) -}}
+    {{- end -}}
+    {{- $defaultNodeClassCheck := required "installation.pools.own.nodeClass is required" $ownPool.nodeClass -}}
+    {{- include "boundary.validateDnsSubdomain" (dict "name" "installation.pools.own.nodeClass" "value" $defaultNodeClassCheck) -}}
+    {{- $sandboxedNodeClassCheck := required "installation.pools.own.sandboxedNodeClass is required" $ownPool.sandboxedNodeClass -}}
+    {{- include "boundary.validateDnsSubdomain" (dict "name" "installation.pools.own.sandboxedNodeClass" "value" $sandboxedNodeClassCheck) -}}
+    {{- if hasKey $ownPool "sandboxedInstanceFamilies" -}}
+      {{- $rawFamilies := index $ownPool "sandboxedInstanceFamilies" -}}
+      {{- if not (kindIs "slice" $rawFamilies) -}}
+        {{- fail "installation.pools.own.sandboxedInstanceFamilies must be a list of 1..=16 EC2 instance family names when present" -}}
+      {{- end -}}
+      {{- if or (lt (len $rawFamilies) 1) (gt (len $rawFamilies) 16) -}}
+        {{- fail "installation.pools.own.sandboxedInstanceFamilies must be a list of 1..=16 EC2 instance family names when present" -}}
+      {{- end -}}
+      {{- $seenFamilies := dict -}}
+      {{- range $idx, $fam := $rawFamilies -}}
+        {{- if not (kindIs "string" $fam) -}}
+          {{- fail (printf "installation.pools.own.sandboxedInstanceFamilies[%d] must be a string" $idx) -}}
+        {{- end -}}
+        {{- if not (regexMatch "^[a-z][a-z0-9]{1,15}$" $fam) -}}
+          {{- fail (printf "installation.pools.own.sandboxedInstanceFamilies[%d] must match ^[a-z][a-z0-9]{1,15}$, got %q" $idx $fam) -}}
+        {{- end -}}
+        {{- if hasKey $seenFamilies $fam -}}
+          {{- fail (printf "installation.pools.own.sandboxedInstanceFamilies contains duplicate entry %q" $fam) -}}
+        {{- end -}}
+        {{- $_ := set $seenFamilies $fam true -}}
+        {{- $sandboxedInstanceFamilies = append $sandboxedInstanceFamilies $fam -}}
+      {{- end -}}
+    {{- end -}}
+    {{- if hasKey $ownPool "sandboxedNestedVirtualization" -}}
+      {{- $rawNestedVirt := index $ownPool "sandboxedNestedVirtualization" -}}
+      {{- if not (kindIs "bool" $rawNestedVirt) -}}
+        {{- fail (printf "installation.pools.own.sandboxedNestedVirtualization must be a boolean when present, got %v (%T)" $rawNestedVirt $rawNestedVirt) -}}
+      {{- end -}}
+      {{- $sandboxedNestedVirt = $rawNestedVirt -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- if eq $pool "own" -}}
+  {{- if empty $ownPool -}}
+    {{- fail "installation.pools.own is required when stream.pool is own" -}}
+  {{- end -}}
+  {{- $defaultNodeClass := $ownPool.nodeClass -}}
+  {{- $sandboxedNodeClass := $ownPool.sandboxedNodeClass -}}
   {{- $isSandboxed := eq $runtime "sandboxed" -}}
   {{- $nodeClass := ternary $sandboxedNodeClass $defaultNodeClass $isSandboxed -}}
-  {{- $sandboxedRuntime := "" -}}
   {{- if $isSandboxed -}}
-    {{- $sandboxedRuntime = required "installation.runtimes.sandboxed is required" $inst.runtimes.sandboxed -}}
+    {{- if not (hasKey $inst "runtimes") -}}
+      {{- fail "installation.runtimes is required when stream.runtime is sandboxed" -}}
+    {{- end -}}
+    {{- if not (kindIs "map" $inst.runtimes) -}}
+      {{- fail "installation.runtimes must be a map when stream.runtime is sandboxed" -}}
+    {{- end -}}
+    {{- $sandboxedRuntime := required "installation.runtimes.sandboxed is required" $inst.runtimes.sandboxed -}}
+    {{- include "boundary.validateDnsSubdomain" (dict "name" "installation.runtimes.sandboxed" "value" $sandboxedRuntime) -}}
   {{- end -}}
-  {{- /* Karpenter limits cap total node capacity (not pod requests). Use 2x workloads with a 4 CPU / 8Gi default floor
-         and a 96 CPU / 192Gi bare-metal floor for sandboxed pools (Vorschlag; shortcut: replace with explicit
-         installation.pools.own.limits / sandboxedRequirements once U15 measures exact metal instance types). */ -}}
-  {{- $cpuFloorMilli := ternary 96000 4000 $isSandboxed -}}
-  {{- $memFloorBytes := ternary 206158430208 8589934592 $isSandboxed -}}
+  {{- /* Karpenter limits cap total node capacity (not pod requests), and Karpenter's scheduler filters out
+         any instance type whose capacity exceeds spec.limits. Use 2x workloads with a 4 CPU / 8Gi floor for
+         default pools, a 4 CPU / 16Gi floor for nested-virtualization sandboxed pools (fitting 4 GiB/vCPU
+         nested-virt instances such as m7i.xlarge and 2 vCPU / 16 GiB r7i.large), and a 96 CPU / 192Gi floor
+         for bare-metal sandboxed pools (Vorschlag; shortcut: replace with explicit installation.pools.own.limits
+         once U15 measures exact bare-metal and nested-virtualization instance types). */ -}}
+  {{- $cpuFloorMilli := 4000 -}}
+  {{- $memFloorBytes := 8589934592 -}}
+  {{- if $isSandboxed -}}
+    {{- if $sandboxedNestedVirt -}}
+      {{- $cpuFloorMilli = 4000 -}}
+      {{- $memFloorBytes = 17179869184 -}}
+    {{- else -}}
+      {{- $cpuFloorMilli = 96000 -}}
+      {{- $memFloorBytes = 206158430208 -}}
+    {{- end -}}
+  {{- end -}}
   {{- $cpuLimit := include "boundary.scaleCpuWithFloor" (dict "qty" $size.workloads.cpu "mult" 2 "floorMilli" $cpuFloorMilli) -}}
   {{- $memLimit := include "boundary.scaleByteWithFloor" (dict "qty" $size.workloads.memory "mult" 2 "floorBytes" $memFloorBytes) -}}
   {{- if ne $lifecycle "detached" }}
@@ -49,7 +123,7 @@ metadata:
     {{- include "boundary.commonLabels" . | nindent 4 }}
     {{ $prefix }}/installation: {{ $instName | quote }}
 spec:
-  # Capacity ceiling derived from 2x sizes[stream.size].workloads with kubelet/binpacking (default) or bare-metal (sandboxed) floor (Vorschlag).
+  # Capacity ceiling derived from 2x sizes[stream.size].workloads with kubelet/binpacking (default or nested-virt sandboxed) or bare-metal (sandboxed) floor (Vorschlag).
   limits:
     cpu: {{ $cpuLimit | quote }}
     memory: {{ $memLimit | quote }}
@@ -60,8 +134,8 @@ spec:
         {{ $prefix }}/stream: {{ $name | quote }}
         {{ $prefix }}/installation: {{ $instName | quote }}
         {{- if $isSandboxed }}
-        # Matches the sandboxed RuntimeClass scheduling.nodeSelector (shortcut: promote to installation.pools.own.sandboxedNodeLabels once U15 fixes node labels).
-        {{ $prefix }}/runtime: {{ $sandboxedRuntime | quote }}
+        # Matches namespace.yaml and the host sandboxed RuntimeClass scheduling.nodeSelector.
+        {{ $prefix }}/runtime: "sandboxed"
         {{- end }}
     spec:
       nodeClassRef:
@@ -87,6 +161,14 @@ spec:
           operator: In
           values:
             - on-demand
+        {{- if and $isSandboxed (gt (len $sandboxedInstanceFamilies) 0) }}
+        - key: karpenter.k8s.aws/instance-family
+          operator: In
+          values:
+            {{- range $fam := $sandboxedInstanceFamilies }}
+            - {{ $fam | quote }}
+            {{- end }}
+        {{- end }}
       # Periodic node rotation interval (Vorschlag).
       expireAfter: 720h
   disruption:

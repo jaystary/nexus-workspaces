@@ -557,11 +557,22 @@ def _parse_cpu_milli(qty: str) -> int:
     return round(float(s) * 1000)
 
 
-def _expected_nodepool_limits(size_wl: dict[str, Any], is_sandboxed: bool) -> dict[str, str]:
-    cpu_milli = max(_parse_cpu_milli(str(size_wl["cpu"])) * 2, 96000 if is_sandboxed else 4000)
+def _expected_nodepool_limits(
+    size_wl: dict[str, Any], is_sandboxed: bool, *, nested_virtualization: bool = False
+) -> dict[str, str]:
+    if is_sandboxed:
+        cpu_floor_milli = 4000 if nested_virtualization else 96000
+        mem_floor_gib = 16 if nested_virtualization else 192
+    else:
+        cpu_floor_milli = 4000
+        mem_floor_gib = 8
+    cpu_milli = max(_parse_cpu_milli(str(size_wl["cpu"])) * 2, cpu_floor_milli)
     cpu_str = str(cpu_milli // 1000) if cpu_milli % 1000 == 0 else f"{cpu_milli}m"
 
-    mem_bytes = max(BOUNDARY._parse_byte_quantity(str(size_wl["memory"])) * 2, (192 if is_sandboxed else 8) * 1024**3)
+    mem_bytes = max(
+        BOUNDARY._parse_byte_quantity(str(size_wl["memory"])) * 2,
+        mem_floor_gib * 1024**3,
+    )
     if mem_bytes % 1024**4 == 0:
         mem_str = f"{mem_bytes // 1024**4}Ti"
     elif mem_bytes % 1024**3 == 0:
@@ -1148,8 +1159,12 @@ def audit_complete_boundary_objects(
                 violations.append("W22_NODEPOOL_NAMESPACED: NodePool must be cluster-scoped")
             np_spec = np_obj.get("spec", {})
             is_sandboxed = stream["runtime"] == "sandboxed"
+            own_pool = inst["pools"]["own"]
+            nested_virt = own_pool.get("sandboxedNestedVirtualization", False) is True
             size_wl = inst["sizes"][stream["size"]]["workloads"]
-            expected_limits = _expected_nodepool_limits(size_wl, is_sandboxed)
+            expected_limits = _expected_nodepool_limits(
+                size_wl, is_sandboxed, nested_virtualization=nested_virt
+            )
             if np_spec.get("limits") != expected_limits:
                 violations.append(
                     f"W22_NODEPOOL_LIMITS: expected {expected_limits!r}, found {np_spec.get('limits')!r}"
@@ -1161,12 +1176,12 @@ def audit_complete_boundary_objects(
                 f"{prefix}/installation": inst["name"],
             }
             if is_sandboxed:
-                expected_node_labels[f"{prefix}/runtime"] = inst["runtimes"]["sandboxed"]
+                expected_node_labels[f"{prefix}/runtime"] = "sandboxed"
             if t_labels != expected_node_labels:
                 violations.append(f"U13_U15_NODEPOOL_LABELS: expected {expected_node_labels!r}, found {t_labels!r}")
             t_spec = np_spec.get("template", {}).get("spec", {})
             expected_nc = (
-                inst["pools"]["own"]["sandboxedNodeClass"] if is_sandboxed else inst["pools"]["own"]["nodeClass"]
+                own_pool["sandboxedNodeClass"] if is_sandboxed else own_pool["nodeClass"]
             )
             if t_spec.get("nodeClassRef") != {
                 "group": "karpenter.k8s.aws",
@@ -1186,6 +1201,15 @@ def audit_complete_boundary_objects(
                 {"key": "kubernetes.io/arch", "operator": "In", "values": ["amd64"]},
                 {"key": "karpenter.sh/capacity-type", "operator": "In", "values": ["on-demand"]},
             ]
+            sandboxed_families = own_pool.get("sandboxedInstanceFamilies")
+            if is_sandboxed and sandboxed_families:
+                expected_reqs.append(
+                    {
+                        "key": "karpenter.k8s.aws/instance-family",
+                        "operator": "In",
+                        "values": list(sandboxed_families),
+                    }
+                )
             if reqs != expected_reqs:
                 violations.append(f"W22_NODEPOOL_REQUIREMENTS: expected {expected_reqs!r}, found {reqs!r}")
             if np_spec.get("disruption", {}).get("consolidationPolicy") != "WhenEmpty":
@@ -2296,6 +2320,15 @@ class BoundaryCompleteTests(unittest.TestCase):
             self.assertTrue(any("W22_NODEPOOL_REQUIREMENTS" in m for m in v), v)
             self.assertTrue(any("U10_NODEPOOL_CONSOLIDATION" in m for m in v), v)
 
+        with self.subTest(fault="runtime label set to RuntimeClass name instead of 'sandboxed'"):
+            mutated = copy.deepcopy(vs_b)
+            np_obj = next(d for d in mutated if d["kind"] == "NodePool")
+            np_obj["spec"]["template"]["metadata"]["labels"][f"{nw_inst['labelPrefix']}/runtime"] = nw_inst[
+                "runtimes"
+            ]["sandboxed"]
+            v = _audit_b(mutated, vs_stream)
+            self.assertTrue(any("U13_U15_NODEPOOL_LABELS" in m for m in v), v)
+
         # 6. Per-Stream AppProject host destination and wildcard repo (W19).
         with self.subTest(fault="host destination and wildcard repo in AppProject"):
             mutated = copy.deepcopy(lp_b)
@@ -2619,6 +2652,373 @@ class BoundaryCompleteTests(unittest.TestCase):
                         BOUNDARY.render_boundary([tmp_inst, ca_dir / "streams" / "quarz.yaml"])
                 finally:
                     tmp_inst.unlink(missing_ok=True)
+
+    def test_sandboxed_nodepool_label_families_and_nested_virtualization_floor(self) -> None:
+        """Verifies <prefix>/runtime: sandboxed label, optional sandboxedInstanceFamilies, and nested-virt floor."""
+
+        def _render_pair(inst_doc: dict[str, Any], stream_doc: dict[str, Any]) -> list[dict[str, Any]]:
+            with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False, encoding="utf-8") as f_i:
+                yaml.safe_dump(inst_doc, f_i, sort_keys=False)
+                p_i = Path(f_i.name)
+            with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False, encoding="utf-8") as f_s:
+                yaml.safe_dump(stream_doc, f_s, sort_keys=False)
+                p_s = Path(f_s.name)
+            try:
+                _, docs = BOUNDARY.render_boundary([p_i, p_s])
+                return docs
+            finally:
+                p_i.unlink(missing_ok=True)
+                p_s.unlink(missing_ok=True)
+
+        # Cover both kernel-integrated (nordwerk) and standalone (no core, usesKernel: false).
+        for vocab, sandboxed_stream_file, default_own_stream_file, bigger_size, bigger_expected in (
+            ("nordwerk", "versand.yaml", "werkstatt.yaml", "large", {"cpu": "64", "memory": "128Gi"}),
+            ("standalone", "atelier.yaml", "studio.yaml", "medium", {"cpu": "16", "memory": "32Gi"}),
+        ):
+            base_inst = yaml.safe_load((FIXTURES_DIR / vocab / "installation.yaml").read_text(encoding="utf-8"))
+            sb_stream = yaml.safe_load(
+                (FIXTURES_DIR / vocab / "streams" / sandboxed_stream_file).read_text(encoding="utf-8")
+            )
+            sb_stream["stream"]["pool"] = "own"
+            sb_stream["stream"]["runtime"] = "sandboxed"
+            sb_stream["stream"]["lifecycle"] = "active"
+            sb_stream["stream"]["size"] = "small"
+
+            def_stream = yaml.safe_load(
+                (FIXTURES_DIR / vocab / "streams" / default_own_stream_file).read_text(encoding="utf-8")
+            )
+            def_stream["stream"]["pool"] = "own"
+            def_stream["stream"]["runtime"] = "default"
+            def_stream["stream"]["lifecycle"] = "active"
+            def_stream["stream"]["size"] = "small"
+
+            prefix = base_inst["installation"]["labelPrefix"]
+
+            # 1. Default omitted optional fields -> bare-metal 96/192Gi floor, 3 requirements, runtime: "sandboxed".
+            with self.subTest(vocab=vocab, case="omitted-bare-metal-default"):
+                docs = _render_pair(base_inst, sb_stream)
+                violations = audit_complete_boundary_objects(
+                    docs,
+                    base_inst["installation"],
+                    sb_stream["stream"],
+                    appproject_validator=self.appproject_validator,
+                    app_validator=self.app_validator,
+                )
+                self.assertEqual(violations, [], violations)
+                np_obj = next(d for d in docs if d["kind"] == "NodePool")
+                ns_obj = next(d for d in docs if d["kind"] == "Namespace")
+                self.assertEqual(np_obj["spec"]["limits"], {"cpu": "96", "memory": "192Gi"})
+                self.assertEqual(
+                    np_obj["spec"]["template"]["metadata"]["labels"][f"{prefix}/runtime"],
+                    "sandboxed",
+                )
+                self.assertEqual(
+                    np_obj["spec"]["template"]["metadata"]["labels"][f"{prefix}/runtime"],
+                    ns_obj["metadata"]["labels"][f"{prefix}/runtime"],
+                )
+                self.assertEqual(len(np_obj["spec"]["template"]["spec"]["requirements"]), 3)
+
+            # 2. Nested-virt + sandboxedInstanceFamilies: ["m7i"] -> 4/16Gi floor on small (fits m7i.xlarge),
+            #    bigger sizes scale 2x above floor, karpenter.k8s.aws/instance-family on sandboxed own NodePool ONLY.
+            with self.subTest(vocab=vocab, case="nested-virt-with-families"):
+                nv_inst = copy.deepcopy(base_inst)
+                nv_inst["installation"]["pools"]["own"]["sandboxedInstanceFamilies"] = ["m7i"]
+                nv_inst["installation"]["pools"]["own"]["sandboxedNestedVirtualization"] = True
+
+                docs_small = _render_pair(nv_inst, sb_stream)
+                violations = audit_complete_boundary_objects(
+                    docs_small,
+                    nv_inst["installation"],
+                    sb_stream["stream"],
+                    appproject_validator=self.appproject_validator,
+                    app_validator=self.app_validator,
+                )
+                self.assertEqual(violations, [], violations)
+                np_small = next(d for d in docs_small if d["kind"] == "NodePool")
+                self.assertEqual(np_small["spec"]["limits"], {"cpu": "4", "memory": "16Gi"})
+                self.assertEqual(
+                    np_small["spec"]["template"]["metadata"]["labels"][f"{prefix}/runtime"],
+                    "sandboxed",
+                )
+                self.assertIn(
+                    {"key": "karpenter.k8s.aws/instance-family", "operator": "In", "values": ["m7i"]},
+                    np_small["spec"]["template"]["spec"]["requirements"],
+                )
+
+                # Planted faults on nested-virt + families NodePool must be caught by auditor.
+                bad_limits = copy.deepcopy(docs_small)
+                next(d for d in bad_limits if d["kind"] == "NodePool")["spec"]["limits"] = {
+                    "cpu": "96",
+                    "memory": "192Gi",
+                }
+                self.assertTrue(
+                    any(
+                        "W22_NODEPOOL_LIMITS" in m
+                        for m in audit_complete_boundary_objects(
+                            bad_limits,
+                            nv_inst["installation"],
+                            sb_stream["stream"],
+                            appproject_validator=self.appproject_validator,
+                            app_validator=self.app_validator,
+                        )
+                    )
+                )
+                bad_runtime_lbl = copy.deepcopy(docs_small)
+                next(d for d in bad_runtime_lbl if d["kind"] == "NodePool")["spec"]["template"]["metadata"][
+                    "labels"
+                ][f"{prefix}/runtime"] = nv_inst["installation"]["runtimes"]["sandboxed"]
+                self.assertTrue(
+                    any(
+                        "U13_U15_NODEPOOL_LABELS" in m
+                        for m in audit_complete_boundary_objects(
+                            bad_runtime_lbl,
+                            nv_inst["installation"],
+                            sb_stream["stream"],
+                            appproject_validator=self.appproject_validator,
+                            app_validator=self.app_validator,
+                        )
+                    )
+                )
+                dropped_fam = copy.deepcopy(docs_small)
+                np_drop = next(d for d in dropped_fam if d["kind"] == "NodePool")
+                np_drop["spec"]["template"]["spec"]["requirements"] = [
+                    r
+                    for r in np_drop["spec"]["template"]["spec"]["requirements"]
+                    if r["key"] != "karpenter.k8s.aws/instance-family"
+                ]
+                self.assertTrue(
+                    any(
+                        "W22_NODEPOOL_REQUIREMENTS" in m
+                        for m in audit_complete_boundary_objects(
+                            dropped_fam,
+                            nv_inst["installation"],
+                            sb_stream["stream"],
+                            appproject_validator=self.appproject_validator,
+                            app_validator=self.app_validator,
+                        )
+                    )
+                )
+
+                # Bigger size (2x workloads > nested-virt 4/16Gi floor and < bare-metal 96/192Gi floor).
+                sb_bigger = copy.deepcopy(sb_stream)
+                sb_bigger["stream"]["size"] = bigger_size
+                docs_bigger = _render_pair(nv_inst, sb_bigger)
+                np_bigger = next(d for d in docs_bigger if d["kind"] == "NodePool")
+                self.assertEqual(np_bigger["spec"]["limits"], bigger_expected)
+
+                # Default-runtime own Stream on the same installation MUST NOT get instance-family or runtime label,
+                # and keeps the default 4/8Gi floor.
+                docs_def = _render_pair(nv_inst, def_stream)
+                violations_def = audit_complete_boundary_objects(
+                    docs_def,
+                    nv_inst["installation"],
+                    def_stream["stream"],
+                    appproject_validator=self.appproject_validator,
+                    app_validator=self.app_validator,
+                )
+                self.assertEqual(violations_def, [], violations_def)
+                np_def = next(d for d in docs_def if d["kind"] == "NodePool")
+                self.assertEqual(np_def["spec"]["limits"], {"cpu": "4", "memory": "8Gi"})
+                self.assertNotIn(f"{prefix}/runtime", np_def["spec"]["template"]["metadata"]["labels"])
+                self.assertFalse(
+                    any(
+                        r["key"] == "karpenter.k8s.aws/instance-family"
+                        for r in np_def["spec"]["template"]["spec"]["requirements"]
+                    )
+                )
+
+                # Planted fault: leaking instance-family onto a default-runtime NodePool must be caught.
+                leaked_def = copy.deepcopy(docs_def)
+                next(d for d in leaked_def if d["kind"] == "NodePool")["spec"]["template"]["spec"][
+                    "requirements"
+                ].append({"key": "karpenter.k8s.aws/instance-family", "operator": "In", "values": ["m7i"]})
+                self.assertTrue(
+                    any(
+                        "W22_NODEPOOL_REQUIREMENTS" in m
+                        for m in audit_complete_boundary_objects(
+                            leaked_def,
+                            nv_inst["installation"],
+                            def_stream["stream"],
+                            appproject_validator=self.appproject_validator,
+                            app_validator=self.app_validator,
+                        )
+                    )
+                )
+
+                # Shared pool and detached own pool still omit NodePool.
+                sb_shared = copy.deepcopy(sb_stream)
+                sb_shared["stream"]["pool"] = "shared"
+                self.assertEqual([d for d in _render_pair(nv_inst, sb_shared) if d["kind"] == "NodePool"], [])
+
+                sb_detached = copy.deepcopy(sb_stream)
+                sb_detached["stream"]["lifecycle"] = "detached"
+                self.assertEqual([d for d in _render_pair(nv_inst, sb_detached) if d["kind"] == "NodePool"], [])
+
+            # 3. Multiple families (including exact 16-family max boundary) with sandboxedNestedVirtualization: false
+            #    -> bare-metal 96/192Gi floor + families.
+            with self.subTest(vocab=vocab, case="bare-metal-explicit-false-with-multiple-families"):
+                bm_inst = copy.deepcopy(base_inst)
+                bm_inst["installation"]["pools"]["own"]["sandboxedInstanceFamilies"] = ["m7i", "c7i"]
+                bm_inst["installation"]["pools"]["own"]["sandboxedNestedVirtualization"] = False
+                docs_bm = _render_pair(bm_inst, sb_stream)
+                violations_bm = audit_complete_boundary_objects(
+                    docs_bm,
+                    bm_inst["installation"],
+                    sb_stream["stream"],
+                    appproject_validator=self.appproject_validator,
+                    app_validator=self.app_validator,
+                )
+                self.assertEqual(violations_bm, [], violations_bm)
+                np_bm = next(d for d in docs_bm if d["kind"] == "NodePool")
+                self.assertEqual(np_bm["spec"]["limits"], {"cpu": "96", "memory": "192Gi"})
+                self.assertIn(
+                    {"key": "karpenter.k8s.aws/instance-family", "operator": "In", "values": ["m7i", "c7i"]},
+                    np_bm["spec"]["template"]["spec"]["requirements"],
+                )
+                # Planted fault: giving nested-virt 4/16Gi floor when sandboxedNestedVirtualization is false.
+                bad_bm_limits = copy.deepcopy(docs_bm)
+                next(d for d in bad_bm_limits if d["kind"] == "NodePool")["spec"]["limits"] = {
+                    "cpu": "4",
+                    "memory": "16Gi",
+                }
+                self.assertTrue(
+                    any(
+                        "W22_NODEPOOL_LIMITS" in m
+                        for m in audit_complete_boundary_objects(
+                            bad_bm_limits,
+                            bm_inst["installation"],
+                            sb_stream["stream"],
+                            appproject_validator=self.appproject_validator,
+                            app_validator=self.app_validator,
+                        )
+                    )
+                )
+
+            # 4. sandboxedNestedVirtualization: true without sandboxedInstanceFamilies -> 4/16Gi floor, 3 requirements.
+            with self.subTest(vocab=vocab, case="nested-virt-without-families"):
+                nv_only_inst = copy.deepcopy(base_inst)
+                nv_only_inst["installation"]["pools"]["own"]["sandboxedNestedVirtualization"] = True
+                docs_nv_only = _render_pair(nv_only_inst, sb_stream)
+                violations_nv_only = audit_complete_boundary_objects(
+                    docs_nv_only,
+                    nv_only_inst["installation"],
+                    sb_stream["stream"],
+                    appproject_validator=self.appproject_validator,
+                    app_validator=self.app_validator,
+                )
+                self.assertEqual(violations_nv_only, [], violations_nv_only)
+                np_nv_only = next(d for d in docs_nv_only if d["kind"] == "NodePool")
+                self.assertEqual(np_nv_only["spec"]["limits"], {"cpu": "4", "memory": "16Gi"})
+                self.assertEqual(len(np_nv_only["spec"]["template"]["spec"]["requirements"]), 3)
+
+        # 4b. Exact 16-family boundary and fractional/millicore/Mi/over-bare-metal workload scaling through Helm.
+        nw_inst = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "installation.yaml").read_text(encoding="utf-8"))
+        nw_own_sb = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "streams" / "versand.yaml").read_text(encoding="utf-8"))
+        nw_own_sb["stream"]["pool"] = "own"
+        nw_own_sb["stream"]["runtime"] = "sandboxed"
+        nw_own_sb["stream"]["lifecycle"] = "active"
+
+        sixteen_families = [
+            "m5", "m6i", "m6a", "m7i", "m7a", "c5", "c6i", "c6a",
+            "c7i", "c7a", "r5", "r6i", "r6a", "r7i", "i3en", "a123456789012345",
+        ]
+        inst_16 = copy.deepcopy(nw_inst)
+        inst_16["installation"]["pools"]["own"]["sandboxedInstanceFamilies"] = sixteen_families
+        inst_16["installation"]["pools"]["own"]["sandboxedNestedVirtualization"] = True
+        docs_16 = _render_pair(inst_16, nw_own_sb)
+        np_16 = next(d for d in docs_16 if d["kind"] == "NodePool")
+        self.assertIn(
+            {"key": "karpenter.k8s.aws/instance-family", "operator": "In", "values": sixteen_families},
+            np_16["spec"]["template"]["spec"]["requirements"],
+        )
+
+        for label, wl_cpu, wl_mem, nested, exp_cpu, exp_mem in (
+            ("millicore-clamped-nv", "500m", "512Mi", True, "4", "16Gi"),
+            ("millicore-above-nv-floor", "2500m", "9Gi", True, "5", "18Gi"),
+            ("millicore-clamped-bm", "2500m", "9Gi", False, "96", "192Gi"),
+            ("above-bm-floor", "64", "128Gi", False, "128", "256Gi"),
+        ):
+            with self.subTest(scaling=label):
+                inst_sc = copy.deepcopy(nw_inst)
+                inst_sc["installation"]["sizes"]["small"]["workloads"]["cpu"] = wl_cpu
+                inst_sc["installation"]["sizes"]["small"]["workloads"]["memory"] = wl_mem
+                inst_sc["installation"]["pools"]["own"]["sandboxedNestedVirtualization"] = nested
+                st_sc = copy.deepcopy(nw_own_sb)
+                st_sc["stream"]["size"] = "small"
+                docs_sc = _render_pair(inst_sc, st_sc)
+                np_sc = next(d for d in docs_sc if d["kind"] == "NodePool")
+                self.assertEqual(np_sc["spec"]["limits"], {"cpu": exp_cpu, "memory": exp_mem})
+
+        # 5. Fail-closed validation in charts/boundary for malformed pools.own fields (including on pool=shared!).
+        nw_shared = yaml.safe_load(
+            (FIXTURES_DIR / "nordwerk" / "streams" / "lagerplanung.yaml").read_text(encoding="utf-8")
+        )
+        nw_detached = yaml.safe_load(
+            (FIXTURES_DIR / "nordwerk" / "streams" / "pruefstand.yaml").read_text(encoding="utf-8")
+        )
+        bad_own_cases: list[tuple[str, dict[str, Any]]] = [
+            ("empty-families", {"sandboxedInstanceFamilies": []}),
+            ("over-16-families", {"sandboxedInstanceFamilies": [f"m{i}i" for i in range(17)]}),
+            ("duplicate-families", {"sandboxedInstanceFamilies": ["m7i", "m7i"]}),
+            ("full-instance-type", {"sandboxedInstanceFamilies": ["m7i.xlarge"]}),
+            ("uppercase-family", {"sandboxedInstanceFamilies": ["M7i"]}),
+            ("single-char-family", {"sandboxedInstanceFamilies": ["m"]}),
+            ("leading-digit-family", {"sandboxedInstanceFamilies": ["7i"]}),
+            ("hyphen-family", {"sandboxedInstanceFamilies": ["m7i-flex"]}),
+            ("17-char-family", {"sandboxedInstanceFamilies": ["a1234567890123456"]}),
+            ("newline-family", {"sandboxedInstanceFamilies": ["m7i\n"]}),
+            ("non-string-family", {"sandboxedInstanceFamilies": [123]}),
+            ("null-element-family", {"sandboxedInstanceFamilies": [None]}),
+            ("empty-element-family", {"sandboxedInstanceFamilies": [""]}),
+            ("bool-element-family", {"sandboxedInstanceFamilies": [True]}),
+            ("string-families", {"sandboxedInstanceFamilies": "m7i"}),
+            ("null-families", {"sandboxedInstanceFamilies": None}),
+            ("string-nested-virt", {"sandboxedNestedVirtualization": "true"}),
+            ("int-nested-virt", {"sandboxedNestedVirtualization": 1}),
+            ("null-nested-virt", {"sandboxedNestedVirtualization": None}),
+            ("unknown-own-key", {"sandboxedInstanceFamily": ["m7i"]}),
+        ]
+        for label, extra in bad_own_cases:
+            for stream_label, stream_doc in (
+                ("own-sandboxed", nw_own_sb),
+                ("shared-default", nw_shared),
+                ("detached-own", nw_detached),
+            ):
+                with self.subTest(bad_own=label, stream=stream_label):
+                    mutated = copy.deepcopy(nw_inst)
+                    mutated["installation"]["pools"]["own"].update(extra)
+                    with self.assertRaises(
+                        AssertionError,
+                        msg=f"expected boundary render failure for {label} on {stream_label}",
+                    ):
+                        _render_pair(mutated, stream_doc)
+
+        # 6. Structural fail-closed cases: missing/null/non-map pools, pools.own, or runtimes.
+        def _mutate_inst(mutator: Any) -> dict[str, Any]:
+            m = copy.deepcopy(nw_inst)
+            mutator(m["installation"])
+            return m
+
+        structural_cases: list[tuple[str, dict[str, Any], dict[str, Any]]] = [
+            ("pools-null-own", _mutate_inst(lambda i: i.__setitem__("pools", None)), nw_own_sb),
+            ("pools-non-map-own", _mutate_inst(lambda i: i.__setitem__("pools", "bad")), nw_own_sb),
+            ("pools-own-null-own", _mutate_inst(lambda i: i["pools"].__setitem__("own", None)), nw_own_sb),
+            ("pools-own-non-map-shared", _mutate_inst(lambda i: i["pools"].__setitem__("own", "bad")), nw_shared),
+            ("pools-own-empty-shared", _mutate_inst(lambda i: i["pools"].__setitem__("own", {})), nw_shared),
+            ("pools-own-empty-own", _mutate_inst(lambda i: i["pools"].__setitem__("own", {})), nw_own_sb),
+            ("runtimes-missing-sandboxed", _mutate_inst(lambda i: i.pop("runtimes")), nw_own_sb),
+            ("runtimes-null-sandboxed", _mutate_inst(lambda i: i.__setitem__("runtimes", None)), nw_own_sb),
+            ("runtimes-non-map-sandboxed", _mutate_inst(lambda i: i.__setitem__("runtimes", "kata")), nw_own_sb),
+            (
+                "runtimes-sandboxed-bad-dns",
+                _mutate_inst(lambda i: i["runtimes"].__setitem__("sandboxed", "BAD_RT!")),
+                nw_own_sb,
+            ),
+        ]
+        for label, bad_inst_doc, stream_doc in structural_cases:
+            with self.subTest(structural_bad=label):
+                with self.assertRaises(AssertionError, msg=f"expected boundary render failure for {label}"):
+                    _render_pair(bad_inst_doc, stream_doc)
 
 
 if __name__ == "__main__":
