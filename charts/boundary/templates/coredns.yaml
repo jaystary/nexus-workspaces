@@ -75,10 +75,15 @@ spec:
         {{ $prefix }}/component: coredns
         {{ $prefix }}/task: betrieb
     spec:
+      {{- $cpTolerations := include "boundary.controlPlaneTolerationsYaml" . }}
       automountServiceAccountToken: false
       priorityClassName: workspace-control-plane
       nodeSelector:
         {{- toYaml .Values.installation.pools.controlPlane.nodeSelector | nindent 8 }}
+      {{- if $cpTolerations }}
+      tolerations:
+        {{- $cpTolerations | nindent 8 }}
+      {{- end }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532

@@ -922,6 +922,7 @@ def build_restore_pod_manifest(
     k8s_image: str,
     target_zone: str | None = None,
     move_from: str | None = None,
+    cp_tolerations: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Builds the restricted-PSS one-shot /vcluster restore Pod manifest matching docs/runbooks/restore-admin-stream.md.
 
@@ -936,26 +937,16 @@ def build_restore_pod_manifest(
         selector["topology.kubernetes.io/zone"] = target_zone
     script = RESTORE_SCRIPT + (" --new-vcluster" if move_from else "")
     expected_source = move_from or f"{installation}/{stream}"
-    return {
-        "apiVersion": "v1",
-        "kind": "Pod",
-        "metadata": {
-            "name": f"{release}-restore",
-            "namespace": namespace,
-            "labels": {
-                "app.kubernetes.io/part-of": "workspace-boundary",
-                "app.kubernetes.io/name": "control-plane-snapshot",
-                "app.kubernetes.io/instance": release,
-                "app.kubernetes.io/component": "manual-restore",
-                f"{label_prefix}/stream": stream,
-                f"{label_prefix}/task": "betrieb",
-            },
-        },
-        "spec": {
-            "restartPolicy": "Never",
-            "automountServiceAccountToken": False,
-            "priorityClassName": "workspace-control-plane",
-            "nodeSelector": selector,
+    pod_spec: dict[str, Any] = {
+        "restartPolicy": "Never",
+        "automountServiceAccountToken": False,
+        "priorityClassName": "workspace-control-plane",
+        "nodeSelector": selector,
+    }
+    if cp_tolerations:
+        pod_spec["tolerations"] = [dict(t) for t in cp_tolerations]
+    pod_spec.update(
+        {
             "securityContext": {
                 "runAsNonRoot": True,
                 "runAsUser": 12345,
@@ -1019,7 +1010,24 @@ def build_restore_pod_manifest(
                 {"name": "vcluster-config", "secret": {"secretName": f"vc-config-{release}"}},
                 {"name": "tmp", "emptyDir": {}},
             ],
+        }
+    )
+    return {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+            "name": f"{release}-restore",
+            "namespace": namespace,
+            "labels": {
+                "app.kubernetes.io/part-of": "workspace-boundary",
+                "app.kubernetes.io/name": "control-plane-snapshot",
+                "app.kubernetes.io/instance": release,
+                "app.kubernetes.io/component": "manual-restore",
+                f"{label_prefix}/stream": stream,
+                f"{label_prefix}/task": "betrieb",
+            },
         },
+        "spec": pod_spec,
     }
 
 

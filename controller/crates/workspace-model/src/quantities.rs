@@ -24,6 +24,9 @@ pub const MAX_LOGIN_REDIRECT_URIS: usize = 16;
 /// Maximum number of entries in `installation.pools.own.sandboxedInstanceFamilies` (`installation.schema.json`).
 pub const MAX_SANDBOXED_INSTANCE_FAMILIES: usize = 16;
 
+/// Maximum number of entries in `installation.pools.controlPlane.tolerations` (`installation.schema.json`).
+pub const MAX_CONTROL_PLANE_TOLERATIONS: usize = 8;
+
 /// Exact positive CPU quantity in integer millicores (`SPEC.md` §4.2, `installation.schema.json`).
 ///
 /// `shortcut: CPU and byte quantities are bounded to u128 rather than arbitrary-precision
@@ -1412,6 +1415,12 @@ pub fn is_k8s_label_key(raw: &str) -> bool {
 #[must_use]
 pub fn is_k8s_label_value(raw: &str) -> bool {
     raw.is_empty() || is_k8s_label_segment(raw)
+}
+
+/// Validates a non-empty Kubernetes taint/toleration value (`^[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$`).
+#[must_use]
+pub fn is_k8s_taint_value(raw: &str) -> bool {
+    is_k8s_label_segment(raw)
 }
 
 fn is_k8s_label_segment(raw: &str) -> bool {

@@ -3020,6 +3020,253 @@ class BoundaryCompleteTests(unittest.TestCase):
                 with self.assertRaises(AssertionError, msg=f"expected boundary render failure for {label}"):
                     _render_pair(bad_inst_doc, stream_doc)
 
+    def test_pools_controlplane_tolerations_every_cp_pod_vcluster_chart_and_fail_closed(self) -> None:
+        snapshots_mod = _load_module("nexus_ws3b_snapshots_cp_tol", REPO_ROOT / "charts" / "tests" / "test_snapshots.py")
+
+        nw_inst = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "installation.yaml").read_text(encoding="utf-8"))
+        sa_inst = yaml.safe_load((FIXTURES_DIR / "standalone" / "installation.yaml").read_text(encoding="utf-8"))
+        cp_tols = [
+            {
+                "key": "fabrik.example.org/pool",
+                "operator": "Equal",
+                "value": "steuerung",
+                "effect": "NoSchedule",
+            },
+            {
+                "key": "node-role.kubernetes.io/control-plane",
+                "operator": "Exists",
+                "effect": "NoSchedule",
+            },
+        ]
+
+        # 1. Existing fixtures without pools.controlPlane.tolerations emit NO tolerations on ANY CP pod or vCluster values.
+        sa_atelier_admin = yaml.safe_load((FIXTURES_DIR / "standalone" / "streams" / "atelier.yaml").read_text(encoding="utf-8"))
+        sa_atelier_admin["stream"]["access"] = "admin"
+        sa_atelier_admin["stream"].pop("delivery", None)
+        baseline_cases = (
+            ("nordwerk-shared-gitops", nw_inst, yaml.safe_load((FIXTURES_DIR / "nordwerk" / "streams" / "lagerplanung.yaml").read_text(encoding="utf-8"))),
+            ("nordwerk-own-admin", nw_inst, yaml.safe_load((FIXTURES_DIR / "nordwerk" / "streams" / "versand.yaml").read_text(encoding="utf-8"))),
+            ("standalone-shared-gitops", sa_inst, yaml.safe_load((FIXTURES_DIR / "standalone" / "streams" / "atelier.yaml").read_text(encoding="utf-8"))),
+            ("standalone-shared-admin", sa_inst, sa_atelier_admin),
+            ("standalone-own-gitops", sa_inst, yaml.safe_load((FIXTURES_DIR / "standalone" / "streams" / "studio.yaml").read_text(encoding="utf-8"))),
+        )
+        for label, inst_doc, stream_doc in baseline_cases:
+            with self.subTest(omitted=label):
+                _, b_docs, _, v_vals = self._render_from_dicts(inst_doc, stream_doc)
+                self.assertEqual(BOUNDARY.audit_boundary_manifests(b_docs, inst_doc["installation"], stream_doc["stream"], self.compliance), [])
+                self.assertEqual(
+                    audit_complete_vcluster_values(
+                        v_vals,
+                        inst_doc["installation"],
+                        stream_doc["stream"],
+                        vcluster_values_validator=self.vcluster_values_validator,
+                        compliance=self.compliance,
+                    ),
+                    [],
+                )
+                self.assertEqual(
+                    snapshots_mod.audit_snapshot_manifests(b_docs, inst_doc["installation"], stream_doc["stream"], self.compliance),
+                    [],
+                )
+                coredns = next(d for d in b_docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "coredns")
+                self.assertNotIn("tolerations", coredns["spec"]["template"]["spec"])
+                self.assertNotIn("tolerations", v_vals["controlPlane"]["statefulSet"]["scheduling"])
+                if stream_doc["stream"]["access"] == "admin" and stream_doc["stream"]["lifecycle"] != "detached":
+                    cron = next(d for d in b_docs if d["kind"] == "CronJob")
+                    presync = next(d for d in b_docs if d["kind"] == "Job")
+                    self.assertNotIn("tolerations", cron["spec"]["jobTemplate"]["spec"]["template"]["spec"])
+                    self.assertNotIn("tolerations", presync["spec"]["template"]["spec"])
+
+        # 2. Configured pools.controlPlane.tolerations lands on EVERY control-plane pod template
+        #    (vCluster StatefulSet values, CoreDNS Deployment, Snapshot CronJob, PreSync Job)
+        #    across Kernel-Integrated & Standalone, shared & own, active/admin & gitops & detached,
+        #    and NEVER leaks onto workload pods or NodePools.
+        configured_cases = (
+            ("nordwerk-shared-gitops", nw_inst, yaml.safe_load((FIXTURES_DIR / "nordwerk" / "streams" / "lagerplanung.yaml").read_text(encoding="utf-8"))),
+            ("nordwerk-own-admin-sandboxed", nw_inst, yaml.safe_load((FIXTURES_DIR / "nordwerk" / "streams" / "versand.yaml").read_text(encoding="utf-8"))),
+            ("nordwerk-own-sleeping-gitops", nw_inst, yaml.safe_load((FIXTURES_DIR / "nordwerk" / "streams" / "werkstatt.yaml").read_text(encoding="utf-8"))),
+            ("nordwerk-detached", nw_inst, yaml.safe_load((FIXTURES_DIR / "nordwerk" / "streams" / "pruefstand.yaml").read_text(encoding="utf-8"))),
+            ("standalone-shared-gitops", sa_inst, yaml.safe_load((FIXTURES_DIR / "standalone" / "streams" / "atelier.yaml").read_text(encoding="utf-8"))),
+            ("standalone-shared-admin", sa_inst, sa_atelier_admin),
+            ("standalone-own-gitops", sa_inst, yaml.safe_load((FIXTURES_DIR / "standalone" / "streams" / "studio.yaml").read_text(encoding="utf-8"))),
+        )
+        for label, base_inst_doc, stream_doc in configured_cases:
+            inst_doc = copy.deepcopy(base_inst_doc)
+            inst_doc["installation"]["pools"]["controlPlane"]["tolerations"] = copy.deepcopy(cp_tols)
+            inst = inst_doc["installation"]
+            stream = stream_doc["stream"]
+            with self.subTest(configured=label):
+                _, b_docs, _, v_vals = self._render_from_dicts(inst_doc, stream_doc)
+                self.assertEqual(BOUNDARY.audit_boundary_manifests(b_docs, inst, stream, self.compliance), [])
+                self.assertEqual(
+                    audit_complete_boundary_objects(
+                        b_docs,
+                        inst,
+                        stream,
+                        appproject_validator=self.appproject_validator,
+                        app_validator=self.app_validator,
+                    ),
+                    [],
+                )
+                self.assertEqual(
+                    audit_complete_vcluster_values(
+                        v_vals,
+                        inst,
+                        stream,
+                        vcluster_values_validator=self.vcluster_values_validator,
+                        compliance=self.compliance,
+                    ),
+                    [],
+                )
+                self.assertEqual(snapshots_mod.audit_snapshot_manifests(b_docs, inst, stream, self.compliance), [])
+
+                coredns = next(d for d in b_docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "coredns")
+                self.assertEqual(coredns["spec"]["template"]["spec"]["tolerations"], cp_tols)
+                self.assertEqual(v_vals["controlPlane"]["statefulSet"]["scheduling"]["tolerations"], cp_tols)
+
+                if stream["access"] == "admin" and stream["lifecycle"] != "detached":
+                    cron = next(d for d in b_docs if d["kind"] == "CronJob")
+                    presync = next(d for d in b_docs if d["kind"] == "Job")
+                    self.assertEqual(cron["spec"]["jobTemplate"]["spec"]["template"]["spec"]["tolerations"], cp_tols)
+                    self.assertEqual(presync["spec"]["template"]["spec"]["tolerations"], cp_tols)
+
+                # Workload isolation: enforceTolerations and Karpenter NodePool MUST NEVER carry CP tolerations.
+                expected_wl_tols = (
+                    [f"{inst['labelPrefix']}/pool={stream['name']}:NoSchedule"] if stream["pool"] == "own" else []
+                )
+                self.assertEqual(v_vals["sync"]["toHost"]["pods"]["enforceTolerations"], expected_wl_tols)
+                np_obj = next((d for d in b_docs if d["kind"] == "NodePool"), None)
+                if np_obj is not None:
+                    self.assertEqual(
+                        np_obj["spec"]["template"]["spec"]["taints"],
+                        [{"key": f"{inst['labelPrefix']}/pool", "value": stream["name"], "effect": "NoSchedule"}],
+                    )
+
+        # 3. Planted faults: dropping tolerations when configured or injecting them when omitted must fail auditors.
+        nw_tol_inst = copy.deepcopy(nw_inst)
+        nw_tol_inst["installation"]["pools"]["controlPlane"]["tolerations"] = copy.deepcopy(cp_tols)
+        nw_admin_stream = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "streams" / "versand.yaml").read_text(encoding="utf-8"))
+        _, b_tol, _, v_tol = self._render_from_dicts(nw_tol_inst, nw_admin_stream)
+        _, b_plain, _, v_plain = self._render_from_dicts(nw_inst, nw_admin_stream)
+
+        dropped_cd = copy.deepcopy(b_tol)
+        next(d for d in dropped_cd if d["kind"] == "Deployment" and d["metadata"]["name"] == "coredns")["spec"]["template"]["spec"].pop("tolerations")
+        self.assertTrue(
+            any("U10_COREDNS_TOLERATIONS" in m for m in BOUNDARY.audit_boundary_manifests(dropped_cd, nw_tol_inst["installation"], nw_admin_stream["stream"], self.compliance))
+        )
+        dropped_cron = copy.deepcopy(b_tol)
+        next(d for d in dropped_cron if d["kind"] == "CronJob")["spec"]["jobTemplate"]["spec"]["template"]["spec"].pop("tolerations")
+        self.assertTrue(
+            any("U10_SNAP_TOLERATIONS" in m for m in snapshots_mod.audit_snapshot_manifests(dropped_cron, nw_tol_inst["installation"], nw_admin_stream["stream"], self.compliance))
+        )
+        dropped_presync = copy.deepcopy(b_tol)
+        next(d for d in dropped_presync if d["kind"] == "Job")["spec"]["template"]["spec"].pop("tolerations")
+        self.assertTrue(
+            any("U10_SNAP_TOLERATIONS" in m for m in snapshots_mod.audit_snapshot_manifests(dropped_presync, nw_tol_inst["installation"], nw_admin_stream["stream"], self.compliance))
+        )
+        dropped_vc = copy.deepcopy(v_tol)
+        dropped_vc["controlPlane"]["statefulSet"]["scheduling"].pop("tolerations")
+        self.assertTrue(
+            any("U10_CP_TOLERATIONS" in m for m in BOUNDARY.audit_rendered_vcluster_values(dropped_vc, nw_tol_inst["installation"], nw_admin_stream["stream"], self.compliance))
+        )
+        injected_cd = copy.deepcopy(b_plain)
+        next(d for d in injected_cd if d["kind"] == "Deployment" and d["metadata"]["name"] == "coredns")["spec"]["template"]["spec"]["tolerations"] = cp_tols
+        self.assertTrue(
+            any("U10_COREDNS_UNEXPECTED_TOLERATIONS" in m for m in BOUNDARY.audit_boundary_manifests(injected_cd, nw_inst["installation"], nw_admin_stream["stream"], self.compliance))
+        )
+        injected_vc = copy.deepcopy(v_plain)
+        injected_vc["controlPlane"]["statefulSet"]["scheduling"]["tolerations"] = cp_tols
+        self.assertTrue(
+            any("U10_CP_UNEXPECTED_TOLERATIONS" in m for m in BOUNDARY.audit_rendered_vcluster_values(injected_vc, nw_inst["installation"], nw_admin_stream["stream"], self.compliance))
+        )
+
+        # 4. Real pinned vCluster chart render proof when VCLUSTER_CHART_ARCHIVE is present.
+        if self.vcluster_archive is not None:
+            for label, vals_obj, expected in (
+                ("configured", v_tol, cp_tols),
+                ("omitted", v_plain, None),
+            ):
+                with self.subTest(real_vcluster_chart=label):
+                    with tempfile.TemporaryDirectory() as tmp:
+                        vp = Path(tmp) / "values.yaml"
+                        vp.write_text(yaml.safe_dump(vals_obj, sort_keys=False), encoding="utf-8")
+                        proc = subprocess.run(
+                            [
+                                "helm",
+                                "template",
+                                "vc-versand",
+                                str(self.vcluster_archive),
+                                "-n",
+                                "stream-versand",
+                                "-f",
+                                str(vp),
+                            ],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        self.assertEqual(proc.returncode, 0, proc.stderr)
+                        vc_docs = [d for d in yaml.safe_load_all(proc.stdout) if d is not None]
+                        sts = next(d for d in vc_docs if d["kind"] == "StatefulSet")
+                        sts_spec = sts["spec"]["template"]["spec"]
+                        if expected is not None:
+                            self.assertEqual(sts_spec.get("tolerations"), expected)
+                        else:
+                            self.assertNotIn("tolerations", sts_spec)
+
+        # 5. Fail-closed validation in BOTH charts/boundary and charts/vcluster-values across lifecycles.
+        nw_gitops = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "streams" / "lagerplanung.yaml").read_text(encoding="utf-8"))
+        nw_detached = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "streams" / "pruefstand.yaml").read_text(encoding="utf-8"))
+        bad_cp_cases: list[tuple[str, dict[str, Any]]] = [
+            ("empty-tolerations", {"tolerations": []}),
+            (
+                "over-8-tolerations",
+                {
+                    "tolerations": [
+                        {"key": f"k{i}", "operator": "Equal", "value": f"v{i}", "effect": "NoSchedule"}
+                        for i in range(9)
+                    ]
+                },
+            ),
+            (
+                "duplicate-tolerations",
+                {
+                    "tolerations": [
+                        {"key": "pool", "operator": "Equal", "value": "cp", "effect": "NoSchedule"},
+                        {"effect": "NoSchedule", "value": "cp", "operator": "Equal", "key": "pool"},
+                    ]
+                },
+            ),
+            ("missing-key", {"tolerations": [{"operator": "Exists", "effect": "NoSchedule"}]}),
+            ("empty-key", {"tolerations": [{"key": "", "operator": "Exists", "effect": "NoSchedule"}]}),
+            ("exists-with-value", {"tolerations": [{"key": "pool", "operator": "Exists", "value": "cp", "effect": "NoSchedule"}]}),
+            ("equal-missing-value", {"tolerations": [{"key": "pool", "operator": "Equal", "effect": "NoSchedule"}]}),
+            ("invalid-effect", {"tolerations": [{"key": "pool", "operator": "Exists", "effect": "Evict"}]}),
+            ("unknown-tol-field", {"tolerations": [{"key": "pool", "operator": "Exists", "effect": "NoExecute", "tolerationSeconds": 30}]}),
+            ("null-tolerations", {"tolerations": None}),
+            ("string-tolerations", {"tolerations": "pool=cp:NoSchedule"}),
+            ("unknown-cp-key", {"taints": []}),
+        ]
+        for label, extra in bad_cp_cases:
+            for stream_label, stream_doc in (
+                ("active-admin", nw_admin_stream),
+                ("active-gitops", nw_gitops),
+                ("detached", nw_detached),
+            ):
+                with self.subTest(bad_cp=label, stream=stream_label):
+                    mutated = copy.deepcopy(nw_inst)
+                    mutated["installation"]["pools"]["controlPlane"].update(extra)
+                    with tempfile.TemporaryDirectory() as tmp:
+                        tmp_dir = Path(tmp)
+                        inst_p = tmp_dir / "installation.yaml"
+                        stream_p = tmp_dir / "stream.yaml"
+                        inst_p.write_text(yaml.safe_dump(mutated, sort_keys=False), encoding="utf-8")
+                        stream_p.write_text(yaml.safe_dump(stream_doc, sort_keys=False), encoding="utf-8")
+                        with self.assertRaises(AssertionError, msg=f"charts/boundary must fail closed for {label} ({stream_label})"):
+                            BOUNDARY.render_boundary([inst_p, stream_p], release_name=f"vc-{stream_doc['stream']['name']}")
+                        with self.assertRaises(AssertionError, msg=f"charts/vcluster-values must fail closed for {label} ({stream_label})"):
+                            BOUNDARY.render_vcluster_values([inst_p, stream_p], release_name=f"vc-{stream_doc['stream']['name']}")
+
 
 if __name__ == "__main__":
     unittest.main()

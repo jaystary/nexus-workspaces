@@ -26,6 +26,8 @@ export CP_STORAGE_CLASS="<installation.storage.controlPlaneClass>"
 export CP_STORAGE_SIZE="<installation.sizes.<size>.controlPlane.storage>"
 # The whole pools.controlPlane.nodeSelector map as JSON, every key of it, e.g. '{"pool":"cp","kubernetes.io/arch":"arm64"}':
 export CP_NODE_SELECTOR='<pools.controlPlane.nodeSelector as JSON>'
+# Optional pools.controlPlane.tolerations list as JSON, or '[]' when omitted:
+export CP_TOLERATIONS='[]'
 export VCLUSTER_IMAGE="<installation.rings.<ring>.images.vcluster>"
 export K8S_IMAGE="<installation.rings.<ring>.images.kubernetes>"
 # Only for a cross-installation move (section 9): the source <installation>/<stream>; empty otherwise.
@@ -180,6 +182,7 @@ spec:
   automountServiceAccountToken: false
   priorityClassName: workspace-control-plane
   nodeSelector: ${CP_NODE_SELECTOR}
+  tolerations: ${CP_TOLERATIONS}
   securityContext:
     runAsNonRoot: true
     runAsUser: 12345

@@ -231,6 +231,16 @@ def _audit_snapshot_pod_template(
         violations.append(f"A3_PRIORITY_CLASS {context}: must use workspace-control-plane")
     if pspec.get("nodeSelector") != inst["pools"]["controlPlane"]["nodeSelector"]:
         violations.append(f"A1_NODE_SELECTOR {context}: must use pools.controlPlane.nodeSelector")
+    expected_cp_tols = inst["pools"]["controlPlane"].get("tolerations")
+    if expected_cp_tols:
+        if pspec.get("tolerations") != expected_cp_tols:
+            violations.append(
+                f"U10_SNAP_TOLERATIONS {context}: expected {expected_cp_tols!r}, found {pspec.get('tolerations')!r}"
+            )
+    elif "tolerations" in pspec:
+        violations.append(
+            f"U10_SNAP_UNEXPECTED_TOLERATIONS {context}: expected omitted tolerations, found {pspec.get('tolerations')!r}"
+        )
     if "nodeName" in pspec:
         violations.append(f"A1_NODE_NAME {context}: pod must not set spec.nodeName")
 
@@ -1222,8 +1232,17 @@ class AdminSnapshotTests(unittest.TestCase):
         pod = DRILL.build_restore_pod_manifest(**common, target_zone="eu-central-1b")
         self.assertEqual(pod["spec"]["priorityClassName"], "workspace-control-plane")
         self.assertEqual(pod["spec"]["nodeSelector"]["topology.kubernetes.io/zone"], "eu-central-1b")
+        self.assertNotIn("tolerations", pod["spec"])
         self.assertNotIn("vcluster.loft.sh/managed-by", pod["metadata"]["labels"])
         self.assertEqual(pod["spec"]["containers"][0]["securityContext"]["capabilities"]["drop"], ["ALL"])
+        cp_tols = [
+            {"key": "pool.example.invalid/tier", "operator": "Equal", "value": "cp", "effect": "NoSchedule"},
+            {"key": "node-role.kubernetes.io/control-plane", "operator": "Exists", "effect": "NoSchedule"},
+        ]
+        pod_with_tols = DRILL.build_restore_pod_manifest(**common, cp_tolerations=cp_tols)
+        self.assertEqual(pod_with_tols["spec"]["tolerations"], cp_tols)
+        pod_empty_tols = DRILL.build_restore_pod_manifest(**common, cp_tolerations=[])
+        self.assertNotIn("tolerations", pod_empty_tols["spec"])
         moved = DRILL.build_restore_pod_manifest(**common, move_from="other-inst/sample")
         for manifest, source, cmd_end in ((pod, "sample-inst/sample", "exec /vcluster restore"), (moved, "other-inst/sample", "exec /vcluster restore --new-vcluster")):
             c = manifest["spec"]["containers"][0]

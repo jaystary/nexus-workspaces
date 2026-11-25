@@ -71,3 +71,94 @@ registry: {{ $registry | quote }}
 repository: {{ $repo | quote }}
 tag: {{ printf "%s@%s" $tag $digest | quote }}
 {{- end -}}
+
+{{/* Validates installation.pools.controlPlane (closed keys + optional 1..=8 unique tolerations) and renders YAML list entries when present. */}}
+{{- define "vclusterValues.controlPlaneTolerationsYaml" -}}
+{{- $inst := .Values.installation -}}
+{{- if or (not (hasKey $inst "pools")) (not (kindIs "map" $inst.pools)) -}}
+  {{- fail "installation.pools must be a map" -}}
+{{- end -}}
+{{- if or (not (hasKey $inst.pools "controlPlane")) (not (kindIs "map" $inst.pools.controlPlane)) -}}
+  {{- fail "installation.pools.controlPlane must be a map" -}}
+{{- end -}}
+{{- $cp := $inst.pools.controlPlane -}}
+{{- range $cpKey, $_ := $cp -}}
+  {{- if and (ne $cpKey "nodeSelector") (ne $cpKey "tolerations") -}}
+    {{- fail (printf "unexpected property installation.pools.controlPlane.%s" $cpKey) -}}
+  {{- end -}}
+{{- end -}}
+{{- if hasKey $cp "tolerations" -}}
+  {{- $raw := index $cp "tolerations" -}}
+  {{- if not (kindIs "slice" $raw) -}}
+    {{- fail "installation.pools.controlPlane.tolerations must be a list of 1..=8 toleration objects when present" -}}
+  {{- end -}}
+  {{- if or (lt (len $raw) 1) (gt (len $raw) 8) -}}
+    {{- fail "installation.pools.controlPlane.tolerations must contain between 1 and 8 entries when present" -}}
+  {{- end -}}
+  {{- $seen := dict -}}
+  {{- $lines := list -}}
+  {{- range $idx, $tol := $raw -}}
+    {{- if not (kindIs "map" $tol) -}}
+      {{- fail (printf "installation.pools.controlPlane.tolerations[%d] must be a mapping" $idx) -}}
+    {{- end -}}
+    {{- range $tk, $_ := $tol -}}
+      {{- if not (has $tk (list "key" "operator" "value" "effect")) -}}
+        {{- fail (printf "unexpected property installation.pools.controlPlane.tolerations[%d].%s" $idx $tk) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- if not (hasKey $tol "key") -}}
+      {{- fail (printf "installation.pools.controlPlane.tolerations[%d].key is required" $idx) -}}
+    {{- end -}}
+    {{- $tKey := index $tol "key" -}}
+    {{- if or (not (kindIs "string" $tKey)) (lt (len $tKey) 1) (gt (len $tKey) 317) (not (regexMatch "^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*/)?[A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$" $tKey)) -}}
+      {{- fail (printf "installation.pools.controlPlane.tolerations[%d].key must be a non-empty valid Kubernetes taint key, got %v" $idx $tKey) -}}
+    {{- end -}}
+    {{- $keyParts := splitList "/" $tKey -}}
+    {{- if and (eq (len $keyParts) 2) (gt (len (index $keyParts 0)) 253) -}}
+      {{- fail (printf "installation.pools.controlPlane.tolerations[%d].key prefix exceeds 253 characters" $idx) -}}
+    {{- end -}}
+    {{- if not (hasKey $tol "operator") -}}
+      {{- fail (printf "installation.pools.controlPlane.tolerations[%d].operator is required" $idx) -}}
+    {{- end -}}
+    {{- $tOp := index $tol "operator" -}}
+    {{- if or (not (kindIs "string" $tOp)) (not (has $tOp (list "Equal" "Exists"))) -}}
+      {{- fail (printf "installation.pools.controlPlane.tolerations[%d].operator must be Equal or Exists, got %v" $idx $tOp) -}}
+    {{- end -}}
+    {{- if not (hasKey $tol "effect") -}}
+      {{- fail (printf "installation.pools.controlPlane.tolerations[%d].effect is required" $idx) -}}
+    {{- end -}}
+    {{- $tEff := index $tol "effect" -}}
+    {{- if or (not (kindIs "string" $tEff)) (not (has $tEff (list "NoSchedule" "PreferNoSchedule" "NoExecute"))) -}}
+      {{- fail (printf "installation.pools.controlPlane.tolerations[%d].effect must be NoSchedule, PreferNoSchedule, or NoExecute, got %v" $idx $tEff) -}}
+    {{- end -}}
+    {{- $hasVal := false -}}
+    {{- $tVal := "" -}}
+    {{- if eq $tOp "Equal" -}}
+      {{- if not (hasKey $tol "value") -}}
+        {{- fail (printf "installation.pools.controlPlane.tolerations[%d].value is required when operator is Equal" $idx) -}}
+      {{- end -}}
+      {{- $tVal = index $tol "value" -}}
+      {{- if or (not (kindIs "string" $tVal)) (lt (len $tVal) 1) (gt (len $tVal) 63) (not (regexMatch "^[A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$" $tVal)) -}}
+        {{- fail (printf "installation.pools.controlPlane.tolerations[%d].value must be a non-empty valid Kubernetes taint value, got %v" $idx $tVal) -}}
+      {{- end -}}
+      {{- $hasVal = true -}}
+    {{- else -}}
+      {{- if hasKey $tol "value" -}}
+        {{- fail (printf "installation.pools.controlPlane.tolerations[%d].value must be omitted when operator is Exists" $idx) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- $dedupKey := toJson $tol -}}
+    {{- if hasKey $seen $dedupKey -}}
+      {{- fail (printf "installation.pools.controlPlane.tolerations[%d] duplicates an earlier toleration entry" $idx) -}}
+    {{- end -}}
+    {{- $_ := set $seen $dedupKey true -}}
+    {{- $lines = append $lines (printf "- key: %s" ($tKey | quote)) -}}
+    {{- $lines = append $lines (printf "  operator: %s" ($tOp | quote)) -}}
+    {{- if $hasVal -}}
+      {{- $lines = append $lines (printf "  value: %s" ($tVal | quote)) -}}
+    {{- end -}}
+    {{- $lines = append $lines (printf "  effect: %s" ($tEff | quote)) -}}
+  {{- end -}}
+  {{- join "\n" $lines -}}
+{{- end -}}
+{{- end -}}

@@ -421,12 +421,15 @@ fn u18_matrix_matches_charts_pins_vcluster_ring_defaults_and_enforces_host_minor
 
 fn expected_schema_code_for_invalid_fixture(category: &str, fname: &str) -> &'static str {
     match (category, fname) {
-        // installation (49)
+        // installation (58)
         ("installation", "extra-top-level-property.yaml")
         | ("installation", "extra-installation-property.yaml")
         | ("installation", "task-budget-field.yaml")
         | ("installation", "price-field-in-usage-kinds.yaml")
-        | ("installation", "gateway-extra-property.yaml") => "schema-unknown-field",
+        | ("installation", "gateway-extra-property.yaml")
+        | ("installation", "pools-controlplane-tolerations-unknown-field.yaml") => {
+            "schema-unknown-field"
+        }
         ("installation", "bad-schema-version.yaml")
         | ("installation", "invalid-cni-policy-kind.yaml")
         | ("installation", "invalid-provisioner.yaml")
@@ -450,11 +453,13 @@ fn expected_schema_code_for_invalid_fixture(category: &str, fname: &str) -> &'st
         | ("installation", "declassification-stream-36-chars.yaml")
         | ("installation", "entry-domain-over-214-chars.yaml")
         | ("installation", "gateway-bad-hosted-backend.yaml")
-        | ("installation", "pools-own-sandboxed-families-invalid-name.yaml") => {
+        | ("installation", "pools-own-sandboxed-families-invalid-name.yaml")
+        | ("installation", "pools-controlplane-tolerations-empty-key.yaml") => {
             "schema-invalid-format"
         }
         ("installation", "identity-login-redirect-duplicate.yaml")
-        | ("installation", "pools-own-sandboxed-families-duplicate.yaml") => {
+        | ("installation", "pools-own-sandboxed-families-duplicate.yaml")
+        | ("installation", "pools-controlplane-tolerations-duplicate.yaml") => {
             "schema-duplicate-item"
         }
         ("installation", "identity-both-incluster-and-cidrs.yaml")
@@ -464,19 +469,33 @@ fn expected_schema_code_for_invalid_fixture(category: &str, fname: &str) -> &'st
         }
         ("installation", "host-cidrs-mode-empty-cidrs.yaml")
         | ("installation", "empty-pod-selector.yaml")
-        | ("installation", "pools-own-sandboxed-families-empty.yaml") => "schema-empty-collection",
+        | ("installation", "pools-own-sandboxed-families-empty.yaml")
+        | ("installation", "pools-controlplane-tolerations-empty.yaml") => {
+            "schema-empty-collection"
+        }
         ("installation", "host-cidrs-mode-missing-cidrs.yaml")
         | ("installation", "host-cidrs-mode-missing-port.yaml")
         | ("installation", "host-missing-cni-policy-kind.yaml")
         | ("installation", "missing-coredns-image.yaml")
-        | ("installation", "gateway-missing-token-limit-service.yaml") => "schema-missing-field",
+        | ("installation", "gateway-missing-token-limit-service.yaml")
+        | ("installation", "pools-controlplane-tolerations-missing-key.yaml")
+        | ("installation", "pools-controlplane-tolerations-equal-missing-value.yaml") => {
+            "schema-missing-field"
+        }
         ("installation", "host-cnientity-with-cidrs.yaml")
         | ("installation", "host-cnientity-with-port.yaml") => "schema-host-egress-invalid",
         ("installation", "negative-model-tokens.yaml")
         | ("installation", "zero-snapshot-interval.yaml")
         | ("installation", "gateway-token-limit-service-bad-port.yaml")
-        | ("installation", "pools-own-sandboxed-families-over-16.yaml") => "schema-out-of-range",
+        | ("installation", "pools-own-sandboxed-families-over-16.yaml")
+        | ("installation", "pools-controlplane-tolerations-over-8.yaml") => "schema-out-of-range",
         ("installation", "pools-own-sandboxed-nested-virt-string.yaml") => "schema-invalid-type",
+        ("installation", "pools-controlplane-tolerations-invalid-effect.yaml") => {
+            "schema-invalid-enum"
+        }
+        ("installation", "pools-controlplane-tolerations-exists-with-value.yaml") => {
+            "schema-toleration-invalid"
+        }
         // stream (31)
         ("stream", "extra-top-level-property.yaml")
         | ("stream", "extra-stream-property.yaml")
@@ -521,10 +540,10 @@ fn expected_schema_code_for_invalid_fixture(category: &str, fname: &str) -> &'st
 }
 
 #[test]
-fn exact_schema_parity_rejects_all_86_invalid_declaration_fixtures() {
+fn exact_schema_parity_rejects_all_95_invalid_declaration_fixtures() {
     let invalid_root = fixtures_dir().join("invalid");
     let categories = [
-        ("installation", 49usize),
+        ("installation", 58usize),
         ("stream", 31usize),
         ("tombstones", 6usize),
     ];
@@ -633,7 +652,7 @@ fn exact_schema_parity_rejects_all_86_invalid_declaration_fixtures() {
             assert_eq!(report.status, CheckStatus::Failed);
         }
     }
-    assert_eq!(total_checked, 86);
+    assert_eq!(total_checked, 95);
 
     // 3. Positive schema boundary corpus (exact max lengths and boundary values must pass).
     let pr_boundary = PrFixture::from_vocab("nordwerk");
@@ -1872,4 +1891,219 @@ fn pools_own_sandboxed_families_and_nested_virtualization_validate_and_fail_clos
     let rep_17_bad = pr_17_bad.run();
     assert_refused(&rep_17_bad, "schema-out-of-range", "schema");
     assert_refused(&rep_17_bad, "schema-invalid-format", "schema");
+}
+
+#[test]
+fn pools_controlplane_tolerations_validate_and_fail_closed() {
+    use workspace_model::declarations::{K8sToleration, TolerationEffect, TolerationOperator};
+
+    // 1. Both kernel-integrated (nordwerk) and standalone (no core) installations default to empty
+    //    tolerations when omitted and parse valid Equal/Exists tolerations cleanly.
+    for (vocab, anchor) in [
+        ("nordwerk", "        nw.example.org/pool: control-plane\n"),
+        (
+            "standalone",
+            "        meridian.example.org/pool: control-plane\n",
+        ),
+    ] {
+        let base_raw =
+            fs::read_to_string(fixtures_dir().join(vocab).join("installation.yaml")).unwrap();
+        let (val_default, spans_default) = parse_strict_yaml_with_spans(&base_raw).unwrap();
+        let (doc_default, findings_default) = validate_installation_value(
+            &val_default,
+            &spans_default,
+            "installation.yaml",
+            TreeSide::Head,
+        );
+        assert!(findings_default.is_empty(), "{findings_default:?}");
+        assert!(
+            doc_default
+                .unwrap()
+                .installation
+                .pools
+                .control_plane
+                .tolerations
+                .is_empty()
+        );
+
+        let pr_valid = PrFixture::from_vocab(vocab);
+        pr_valid.replace_in_head(
+            "installation.yaml",
+            anchor,
+            &format!(
+                "{anchor}      tolerations:\n        - key: fabrik.example.org/pool\n          operator: Equal\n          value: steuerung\n          effect: NoSchedule\n        - key: node-role.kubernetes.io/control-plane\n          operator: Exists\n          effect: PreferNoSchedule\n        - key: dedicated\n          operator: Equal\n          value: cp-1\n          effect: NoExecute\n"
+            ),
+        );
+        let rep = pr_valid.run();
+        assert!(
+            rep.is_ok(),
+            "{vocab} with valid controlPlane tolerations failed: {:?}",
+            rep.findings
+        );
+
+        let head_raw = fs::read_to_string(pr_valid.head.join("installation.yaml")).unwrap();
+        let (val_tols, spans_tols) = parse_strict_yaml_with_spans(&head_raw).unwrap();
+        let (doc_tols, findings_tols) = validate_installation_value(
+            &val_tols,
+            &spans_tols,
+            "installation.yaml",
+            TreeSide::Head,
+        );
+        assert!(findings_tols.is_empty(), "{findings_tols:?}");
+        assert_eq!(
+            doc_tols
+                .unwrap()
+                .installation
+                .pools
+                .control_plane
+                .tolerations,
+            vec![
+                K8sToleration {
+                    key: "fabrik.example.org/pool".to_owned(),
+                    operator: TolerationOperator::Equal,
+                    value: Some("steuerung".to_owned()),
+                    effect: TolerationEffect::NoSchedule,
+                },
+                K8sToleration {
+                    key: "node-role.kubernetes.io/control-plane".to_owned(),
+                    operator: TolerationOperator::Exists,
+                    value: None,
+                    effect: TolerationEffect::PreferNoSchedule,
+                },
+                K8sToleration {
+                    key: "dedicated".to_owned(),
+                    operator: TolerationOperator::Equal,
+                    value: Some("cp-1".to_owned()),
+                    effect: TolerationEffect::NoExecute,
+                },
+            ]
+        );
+    }
+
+    // 1b. Exact 8-entry maximum passes cleanly.
+    let anchor = "        nw.example.org/pool: control-plane\n";
+    let mut eight_block = String::from("      tolerations:\n");
+    for i in 0..8 {
+        eight_block.push_str(&format!(
+            "        - key: taint.example.org/k{i}\n          operator: Exists\n          effect: NoSchedule\n"
+        ));
+    }
+    let pr_8 = PrFixture::from_vocab("nordwerk");
+    pr_8.replace_in_head(
+        "installation.yaml",
+        anchor,
+        &format!("{anchor}{eight_block}"),
+    );
+    let rep_8 = pr_8.run();
+    assert!(
+        rep_8.is_ok(),
+        "exact 8 tolerations failed: {:?}",
+        rep_8.findings
+    );
+
+    // 2. Fail-closed boundary rejections with exact codes and source line/col spans.
+    let overlong_prefix_key = format!(
+        "{}.{}.{}.{}.{}.example.org/pool",
+        "a".repeat(50),
+        "b".repeat(50),
+        "c".repeat(50),
+        "d".repeat(50),
+        "e".repeat(50),
+    );
+    let overlong_prefix_yaml = format!(
+        "      tolerations:\n        - key: {overlong_prefix_key}\n          operator: Exists\n          effect: NoSchedule\n"
+    );
+    for (extra, expected_code) in [
+        ("      tolerations: []\n", "schema-empty-collection"),
+        ("      tolerations: null\n", "schema-invalid-type"),
+        ("      tolerations: bad\n", "schema-invalid-type"),
+        ("      tolerations: [\"bad\"]\n", "schema-invalid-type"),
+        (
+            "      tolerations:\n        - key: \"\"\n          operator: Exists\n          effect: NoSchedule\n",
+            "schema-invalid-format",
+        ),
+        (
+            "      tolerations:\n        - operator: Exists\n          effect: NoSchedule\n",
+            "schema-missing-field",
+        ),
+        (
+            "      tolerations:\n        - key: \"*\"\n          operator: Exists\n          effect: NoSchedule\n",
+            "schema-invalid-format",
+        ),
+        (overlong_prefix_yaml.as_str(), "schema-invalid-format"),
+        (
+            "      tolerations:\n        - key: fabrik.example.org/pool\n          operator: In\n          effect: NoSchedule\n",
+            "schema-invalid-enum",
+        ),
+        (
+            "      tolerations:\n        - key: fabrik.example.org/pool\n          effect: NoSchedule\n",
+            "schema-missing-field",
+        ),
+        (
+            "      tolerations:\n        - key: fabrik.example.org/pool\n          operator: Exists\n          effect: EvictNow\n",
+            "schema-invalid-enum",
+        ),
+        (
+            "      tolerations:\n        - key: fabrik.example.org/pool\n          operator: Exists\n",
+            "schema-missing-field",
+        ),
+        (
+            "      tolerations:\n        - key: fabrik.example.org/pool\n          operator: Equal\n          effect: NoSchedule\n",
+            "schema-missing-field",
+        ),
+        (
+            "      tolerations:\n        - key: fabrik.example.org/pool\n          operator: Equal\n          value: \"\"\n          effect: NoSchedule\n",
+            "schema-invalid-format",
+        ),
+        (
+            "      tolerations:\n        - key: fabrik.example.org/pool\n          operator: Equal\n          value: -bad\n          effect: NoSchedule\n",
+            "schema-invalid-format",
+        ),
+        (
+            "      tolerations:\n        - key: fabrik.example.org/pool\n          operator: Equal\n          value: 42\n          effect: NoSchedule\n",
+            "schema-invalid-type",
+        ),
+        (
+            "      tolerations:\n        - key: fabrik.example.org/pool\n          operator: Exists\n          value: steuerung\n          effect: NoSchedule\n",
+            "schema-toleration-invalid",
+        ),
+        (
+            "      tolerations:\n        - key: fabrik.example.org/pool\n          operator: Exists\n          effect: NoSchedule\n        - key: fabrik.example.org/pool\n          operator: Exists\n          effect: NoSchedule\n",
+            "schema-duplicate-item",
+        ),
+        (
+            "      tolerations:\n        - key: fabrik.example.org/pool\n          operator: Equal\n          value: steuerung\n          effect: NoExecute\n          tolerationSeconds: 30\n",
+            "schema-unknown-field",
+        ),
+        ("      toleration: []\n", "schema-unknown-field"),
+    ] {
+        let pr_bad = PrFixture::from_vocab("nordwerk");
+        pr_bad.replace_in_head("installation.yaml", anchor, &format!("{anchor}{extra}"));
+        let rep_bad = pr_bad.run();
+        assert_refused(&rep_bad, expected_code, "schema");
+        assert!(
+            rep_bad
+                .findings
+                .iter()
+                .all(|f| f.line >= 170 && f.column >= 1),
+            "expected accurate line/col span for {extra:?}, got {:?}",
+            rep_bad.findings
+        );
+    }
+
+    // 3. 9 entries with an invalid 9th entry reports both `schema-out-of-range` and `schema-invalid-enum`.
+    let mut nine_bad = String::from("      tolerations:\n");
+    for i in 0..8 {
+        nine_bad.push_str(&format!(
+            "        - key: taint.example.org/k{i}\n          operator: Exists\n          effect: NoSchedule\n"
+        ));
+    }
+    nine_bad.push_str(
+        "        - key: taint.example.org/k8\n          operator: Exists\n          effect: BadEffect\n",
+    );
+    let pr_9_bad = PrFixture::from_vocab("nordwerk");
+    pr_9_bad.replace_in_head("installation.yaml", anchor, &format!("{anchor}{nine_bad}"));
+    let rep_9_bad = pr_9_bad.run();
+    assert_refused(&rep_9_bad, "schema-out-of-range", "schema");
+    assert_refused(&rep_9_bad, "schema-invalid-enum", "schema");
 }
