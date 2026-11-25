@@ -129,9 +129,14 @@ controlPlane:
           mountPath: /etc/kubernetes/auth
           readOnly: true
     scheduling:
+      {{- $cpTolerations := include "vclusterValues.controlPlaneTolerationsYaml" . }}
       priorityClassName: workspace-control-plane
       nodeSelector:
         {{- toYaml $inst.pools.controlPlane.nodeSelector | nindent 8 }}
+      {{- if $cpTolerations }}
+      tolerations:
+        {{- $cpTolerations | nindent 8 }}
+      {{- end }}
     pods:
       labels:
         {{ $prefix }}/stream: {{ $name | quote }}

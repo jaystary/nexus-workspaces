@@ -83,6 +83,7 @@
 {{- fail (printf "snapshot image ref %q must include an immutable @sha256:<64-hex> digest" $snapshotImage) -}}
 {{- end -}}
 {{- $cpNodeSelector := required "installation.pools.controlPlane.nodeSelector is required" $inst.pools.controlPlane.nodeSelector -}}
+{{- $cpTolerations := include "boundary.controlPlaneTolerationsYaml" . -}}
 {{- $runnerScript := `
 import base64
 from datetime import datetime, timezone
@@ -820,6 +821,10 @@ spec:
           priorityClassName: workspace-control-plane
           nodeSelector:
             {{- toYaml $cpNodeSelector | nindent 12 }}
+          {{- if $cpTolerations }}
+          tolerations:
+            {{- $cpTolerations | nindent 12 }}
+          {{- end }}
           securityContext:
             runAsNonRoot: true
             runAsUser: 65532
@@ -1036,6 +1041,10 @@ spec:
       priorityClassName: workspace-control-plane
       nodeSelector:
         {{- toYaml $cpNodeSelector | nindent 8 }}
+      {{- if $cpTolerations }}
+      tolerations:
+        {{- $cpTolerations | nindent 8 }}
+      {{- end }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532

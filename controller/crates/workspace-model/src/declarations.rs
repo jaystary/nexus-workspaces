@@ -14,15 +14,16 @@ use serde_json::{Map, Value};
 use crate::WORKSPACE_SCHEMA_VERSION;
 use crate::domain::{AccessMode, Lifecycle, PoolKind, RuntimeKind};
 use crate::quantities::{
-    CpuMillicores, ExactBytes, K8sVersion, MAX_LOGIN_REDIRECT_URIS, MAX_SAFE_MODEL_TOKENS,
-    MAX_SANDBOXED_INSTANCE_FAMILIES, UrlSchemeKind, is_cidr, is_dns_label, is_dns_subdomain,
-    is_ec2_instance_family, is_entry_domain, is_factory_name, is_git_revision, is_group_claim,
-    is_group_scheme, is_identity_client_id, is_k8s_label_key, is_k8s_label_value,
-    is_kernel_audience, is_login_redirect_uri, is_namespaced_dns_label, is_namespaced_service_name,
-    is_namespaced_subdomain, is_oci_chart_ref, is_offer_service_name, is_pinned_image_ref,
-    is_provider_name, is_qualified_dns_name, is_relative_repo_path, is_rfc1035_service_name,
-    is_spiffe_id, is_status_context, is_stream_name, is_trust_domain, is_url_path,
-    is_usage_kind_name, is_valid_url, is_workload_subject, parse_pem_ca_bundle, parse_ring_key,
+    CpuMillicores, ExactBytes, K8sVersion, MAX_CONTROL_PLANE_TOLERATIONS, MAX_LOGIN_REDIRECT_URIS,
+    MAX_SAFE_MODEL_TOKENS, MAX_SANDBOXED_INSTANCE_FAMILIES, UrlSchemeKind, is_cidr, is_dns_label,
+    is_dns_subdomain, is_ec2_instance_family, is_entry_domain, is_factory_name, is_git_revision,
+    is_group_claim, is_group_scheme, is_identity_client_id, is_k8s_label_key, is_k8s_label_value,
+    is_k8s_taint_value, is_kernel_audience, is_login_redirect_uri, is_namespaced_dns_label,
+    is_namespaced_service_name, is_namespaced_subdomain, is_oci_chart_ref, is_offer_service_name,
+    is_pinned_image_ref, is_provider_name, is_qualified_dns_name, is_relative_repo_path,
+    is_rfc1035_service_name, is_spiffe_id, is_status_context, is_stream_name, is_trust_domain,
+    is_url_path, is_usage_kind_name, is_valid_url, is_workload_subject, parse_pem_ca_bundle,
+    parse_ring_key,
 };
 use crate::strict_yaml::{SpanMap, join_index, join_pointer};
 
@@ -374,6 +375,39 @@ pub struct SizeClass {
     pub workloads: WorkloadsQuota,
 }
 
+/// Kubernetes toleration operator (`SPEC.md` §4.2, `installation.schema.json` `$defs/k8sToleration`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum TolerationOperator {
+    Equal,
+    Exists,
+}
+
+/// Kubernetes taint effect (`SPEC.md` §4.2, `installation.schema.json` `$defs/k8sToleration`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum TolerationEffect {
+    NoSchedule,
+    PreferNoSchedule,
+    NoExecute,
+}
+
+/// Validated Kubernetes toleration entry for `installation.pools.controlPlane.tolerations`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct K8sToleration {
+    pub key: String,
+    pub operator: TolerationOperator,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    pub effect: TolerationEffect,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlPlanePoolSpec {
+    pub node_selector: BTreeMap<String, String>,
+    /// Optional non-empty list of 1..=8 unique Kubernetes tolerations applied exclusively to
+    /// layer-owned control-plane pods (never synced workload pods); empty when omitted.
+    pub tolerations: Vec<K8sToleration>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeSelectorPool {
     pub node_selector: BTreeMap<String, String>,
@@ -395,7 +429,7 @@ pub struct OwnPoolSpec {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolsSpec {
-    pub control_plane: NodeSelectorPool,
+    pub control_plane: ControlPlanePoolSpec,
     pub shared: NodeSelectorPool,
     pub own: OwnPoolSpec,
 }
@@ -2692,6 +2726,175 @@ fn validate_size_class(
     })
 }
 
+fn validate_control_plane_tolerations(
+    ctx: &mut ValidatorCtx<'_>,
+    val: &Value,
+    pointer: &str,
+) -> Option<Vec<K8sToleration>> {
+    let Some(arr) = val.as_array() else {
+        ctx.err_val(
+            pointer,
+            "schema-invalid-type",
+            "schema",
+            format!(
+                "`{pointer}` must be a list of 1..={MAX_CONTROL_PLANE_TOLERATIONS} tolerations"
+            ),
+        );
+        return None;
+    };
+    if arr.is_empty() {
+        ctx.err_val(
+            pointer,
+            "schema-empty-collection",
+            "schema",
+            format!("`{pointer}` must contain at least one toleration when present"),
+        );
+        return None;
+    }
+    let mut ok = true;
+    if arr.len() > MAX_CONTROL_PLANE_TOLERATIONS {
+        ctx.err_val(
+            pointer,
+            "schema-out-of-range",
+            "schema",
+            format!("`{pointer}` may contain at most {MAX_CONTROL_PLANE_TOLERATIONS} tolerations"),
+        );
+        ok = false;
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    let mut seen = BTreeSet::new();
+    for (idx, item) in arr.iter().enumerate() {
+        let ip = join_index(pointer, idx);
+        let Some(obj) = ctx.require_object(item, &ip) else {
+            ok = false;
+            continue;
+        };
+        let findings_before = ctx.findings.len();
+        ctx.check_closed_keys(obj, &ip, &["key", "operator", "value", "effect"]);
+        if ctx.findings.len() > findings_before {
+            ok = false;
+        }
+        let key = ctx.require_formatted_string(
+            obj,
+            &ip,
+            "key",
+            is_k8s_label_key,
+            "schema",
+            "must be a non-empty valid Kubernetes taint key (1..=317)",
+        );
+        let operator = ctx.require_string(obj, &ip, "operator").and_then(|s| {
+            let op_ptr = join_pointer(&ip, "operator");
+            match s.as_str() {
+                "Equal" => Some(TolerationOperator::Equal),
+                "Exists" => Some(TolerationOperator::Exists),
+                _ => {
+                    ctx.err_val(
+                        &op_ptr,
+                        "schema-invalid-enum",
+                        "schema",
+                        format!("`{op_ptr}` must be `Equal` or `Exists`"),
+                    );
+                    None
+                }
+            }
+        });
+        let effect = ctx.require_string(obj, &ip, "effect").and_then(|s| {
+            let eff_ptr = join_pointer(&ip, "effect");
+            match s.as_str() {
+                "NoSchedule" => Some(TolerationEffect::NoSchedule),
+                "PreferNoSchedule" => Some(TolerationEffect::PreferNoSchedule),
+                "NoExecute" => Some(TolerationEffect::NoExecute),
+                _ => {
+                    ctx.err_val(
+                        &eff_ptr,
+                        "schema-invalid-enum",
+                        "schema",
+                        format!(
+                            "`{eff_ptr}` must be `NoSchedule`, `PreferNoSchedule`, or `NoExecute`"
+                        ),
+                    );
+                    None
+                }
+            }
+        });
+        let has_value = obj.contains_key("value");
+        let parsed_value = match obj.get("value") {
+            Some(v) => {
+                let val_ptr = join_pointer(&ip, "value");
+                match ctx.as_string(v, &val_ptr) {
+                    Some(s) if is_k8s_taint_value(&s) => Some(Some(s)),
+                    Some(_) => {
+                        ctx.err_val(
+                            &val_ptr,
+                            "schema-invalid-format",
+                            "schema",
+                            format!(
+                                "`{val_ptr}` must be a non-empty valid Kubernetes taint value (1..=63)"
+                            ),
+                        );
+                        None
+                    }
+                    None => None,
+                }
+            }
+            None => Some(None),
+        };
+
+        let mut op_val_ok = true;
+        if let Some(op) = operator {
+            match op {
+                TolerationOperator::Equal if !has_value => {
+                    ctx.err_key(
+                        &ip,
+                        "schema-missing-field",
+                        "schema",
+                        format!(
+                            "missing required property `value` at `{ip}` when `operator` is `Equal`"
+                        ),
+                    );
+                    op_val_ok = false;
+                }
+                TolerationOperator::Exists if has_value => {
+                    let val_ptr = join_pointer(&ip, "value");
+                    ctx.err_val(
+                        &val_ptr,
+                        "schema-toleration-invalid",
+                        "schema",
+                        format!("`{val_ptr}` must be omitted when `operator` is `Exists`"),
+                    );
+                    op_val_ok = false;
+                }
+                _ => {}
+            }
+        }
+
+        if let (Some(key), Some(operator), Some(effect), Some(value), true) =
+            (key, operator, effect, parsed_value, op_val_ok)
+        {
+            let entry = K8sToleration {
+                key,
+                operator,
+                value,
+                effect,
+            };
+            if !seen.insert(entry.clone()) {
+                ctx.err_val(
+                    &ip,
+                    "schema-duplicate-item",
+                    "schema",
+                    format!("duplicate controlPlane toleration entry at `{ip}`"),
+                );
+                ok = false;
+            } else {
+                out.push(entry);
+            }
+        } else {
+            ok = false;
+        }
+    }
+    if ok { Some(out) } else { None }
+}
+
 fn validate_pools(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<PoolsSpec> {
     let p = "/installation/pools";
     let obj = ctx.require_object(val, p)?;
@@ -2699,9 +2902,18 @@ fn validate_pools(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<PoolsSpec> 
     let control_plane = ctx.require_field(obj, p, "controlPlane").and_then(|v| {
         let cp = "/installation/pools/controlPlane";
         let cobj = ctx.require_object(v, cp)?;
-        ctx.check_closed_keys(cobj, cp, &["nodeSelector"]);
-        let node_selector = ctx.require_k8s_label_map(cobj, cp, "nodeSelector")?;
-        Some(NodeSelectorPool { node_selector })
+        ctx.check_closed_keys(cobj, cp, &["nodeSelector", "tolerations"]);
+        let node_selector = ctx.require_k8s_label_map(cobj, cp, "nodeSelector");
+        let tolerations = match cobj.get("tolerations") {
+            Some(tv) => {
+                validate_control_plane_tolerations(ctx, tv, &join_pointer(cp, "tolerations"))
+            }
+            None => Some(Vec::new()),
+        };
+        Some(ControlPlanePoolSpec {
+            node_selector: node_selector?,
+            tolerations: tolerations?,
+        })
     });
     let shared = ctx.require_field(obj, p, "shared").and_then(|v| {
         let sp = "/installation/pools/shared";

@@ -608,11 +608,41 @@ def audit_template_missing_keys(template_text: str, params: dict[str, Any]) -> l
         without_strings = GO_TEMPLATE_STRING_RE.sub(" ", body)
 
         if without_strings.startswith("range "):
-            target = without_strings[len("range ") :].strip().lstrip(".")
-            range_stack.append(target)
-            ok, _ = _resolve_strict_key_path(params, target)
-            if not ok:
-                missing.append(f"MISSING_KEY .{target}")
+            enclosing_range = next((r for r in reversed(range_stack) if r), "")
+            range_expr = without_strings[len("range ") :].strip()
+            if ":=" in range_expr:
+                range_expr = range_expr.split(":=", 1)[1].strip()
+            if range_expr.startswith("."):
+                target = range_expr.lstrip(".")
+                range_stack.append(target)
+                ok, _ = _resolve_strict_key_path(params, target)
+                if not ok:
+                    missing.append(f"MISSING_KEY .{target}")
+            else:
+                for dot_match in GO_TEMPLATE_DOT_PATH_RE.finditer(range_expr):
+                    path = dot_match.group(1)
+                    if enclosing_range == "<local-range>":
+                        missing.append(f"MISSING_KEY <local-range>.{path}")
+                    elif enclosing_range:
+                        ok_arr, items = _resolve_strict_key_path(params, enclosing_range)
+                        if not ok_arr or not isinstance(items, list):
+                            missing.append(f"MISSING_KEY .{enclosing_range}")
+                        else:
+                            for idx, item in enumerate(items):
+                                ok_item, _ = _resolve_strict_key_path(item, path)
+                                if not ok_item:
+                                    missing.append(f"MISSING_KEY .{enclosing_range}[{idx}].{path}")
+                    else:
+                        ok, _ = _resolve_strict_key_path(params, path)
+                        if not ok:
+                            missing.append(f"MISSING_KEY .{path}")
+                for var_match in GO_TEMPLATE_VAR_PATH_RE.finditer(range_expr):
+                    var_name, path = var_match.group(1), var_match.group(2)
+                    if var_name in var_contexts:
+                        ok, _ = _resolve_strict_key_path(var_contexts[var_name], path)
+                        if not ok:
+                            missing.append(f"MISSING_KEY {var_name}.{path}")
+                range_stack.append("<local-range>")
             continue
         if without_strings.startswith(("if ", "with ")):
             range_stack.append("")
@@ -625,7 +655,9 @@ def audit_template_missing_keys(template_text: str, params: dict[str, Any]) -> l
 
         for dot_match in GO_TEMPLATE_DOT_PATH_RE.finditer(without_strings):
             path = dot_match.group(1)
-            if active_range:
+            if active_range == "<local-range>":
+                missing.append(f"MISSING_KEY <local-range>.{path}")
+            elif active_range:
                 ok_arr, items = _resolve_strict_key_path(params, active_range)
                 if not ok_arr or not isinstance(items, list):
                     missing.append(f"MISSING_KEY .{active_range}")
@@ -1888,6 +1920,198 @@ class InstallationArgoCDChartTests(unittest.TestCase):
             boundary_vals["installation"]["pools"]["own"]["sandboxedNestedVirtualization"],
             True,
         )
+
+    def test_pools_controlplane_tolerations_rendering_isolation_and_fail_closed(self) -> None:
+        vc_schema_path = REPO_ROOT / "charts" / "tests" / "schemas" / "vcluster-v0.38.0-values.schema.json"
+        vc_validator = jsonschema.Draft202012Validator(json.loads(vc_schema_path.read_text(encoding="utf-8")))
+        vcluster_values_chart = REPO_ROOT / "charts" / "vcluster-values"
+
+        standalone_inst_path = FIXTURES_DIR / "standalone" / "installation.yaml"
+        standalone_inst_doc = yaml.safe_load(standalone_inst_path.read_text(encoding="utf-8"))
+        standalone_manifests = render_chart(standalone_inst_path, release_name="sa-cp-tols")
+
+        # 1. Existing fixtures without pools.controlPlane.tolerations emit NO tolerations key.
+        omitted_cases = (
+            ("nordwerk", self.nordwerk_doc, self.nordwerk_manifests, FIXTURES_DIR / "nordwerk" / "streams" / "lagerplanung.yaml"),
+            ("suedlicht", self.suedlicht_doc, self.suedlicht_manifests, FIXTURES_DIR / "suedlicht" / "streams" / "harbor-ops.yaml"),
+            ("standalone", standalone_inst_doc, standalone_manifests, FIXTURES_DIR / "standalone" / "streams" / "atelier.yaml"),
+        )
+        for label, inst_doc, manifests, stream_path in omitted_cases:
+            with self.subTest(omitted=label):
+                appset = extract_manifest_by_kind(manifests, "ApplicationSet")
+                stream_doc = yaml.safe_load(stream_path.read_text(encoding="utf-8"))
+                app = render_generated_application(appset, inst_doc, stream_doc, stream_path.name)
+                self.assertEqual(list(self.app_validator.iter_errors(app)), [])
+                vc_vals = app["spec"]["sources"][0]["helm"]["valuesObject"]
+                self.assertEqual(list(vc_validator.iter_errors(vc_vals)), [])
+                self.assertNotIn("tolerations", vc_vals["controlPlane"]["statefulSet"]["scheduling"])
+                bd_vals = app["spec"]["sources"][1]["helm"]["valuesObject"]
+                self.assertNotIn("tolerations", bd_vals["installation"]["pools"]["controlPlane"])
+
+        # 2. Configured pools.controlPlane.tolerations (Equal + Exists across all three effects)
+        #    renders identically across ApplicationSet templatePatch and charts/vcluster-values,
+        #    passes official vCluster v0.38.0 schema, and NEVER leaks onto workload pods.
+        configured_tols = [
+            {
+                "key": "fabrik.example.org/pool",
+                "operator": "Equal",
+                "value": "steuerung",
+                "effect": "NoSchedule",
+            },
+            {
+                "key": "node-role.kubernetes.io/control-plane",
+                "operator": "Exists",
+                "effect": "PreferNoSchedule",
+            },
+            {
+                "key": "dedicated-cp",
+                "operator": "Equal",
+                "value": "true",
+                "effect": "NoExecute",
+            },
+        ]
+        configured_cases = (
+            ("nordwerk-shared", self.nordwerk_doc, FIXTURES_DIR / "nordwerk" / "streams" / "lagerplanung.yaml"),
+            ("nordwerk-own", self.nordwerk_doc, FIXTURES_DIR / "nordwerk" / "streams" / "versand.yaml"),
+            ("standalone-shared", standalone_inst_doc, FIXTURES_DIR / "standalone" / "streams" / "atelier.yaml"),
+            ("standalone-own", standalone_inst_doc, FIXTURES_DIR / "standalone" / "streams" / "studio.yaml"),
+        )
+        for label, base_inst_doc, stream_path in configured_cases:
+            with self.subTest(configured=label):
+                inst_doc = copy.deepcopy(base_inst_doc)
+                inst_doc["installation"]["pools"]["controlPlane"]["tolerations"] = copy.deepcopy(configured_tols)
+                stream_doc = yaml.safe_load(stream_path.read_text(encoding="utf-8"))
+                stream = stream_doc["stream"]
+                prefix = inst_doc["installation"]["labelPrefix"]
+
+                with tempfile.TemporaryDirectory() as tmp:
+                    tmp_dir = Path(tmp)
+                    inst_p = tmp_dir / "installation.yaml"
+                    stream_p = tmp_dir / "stream.yaml"
+                    inst_p.write_text(yaml.safe_dump(inst_doc, sort_keys=False), encoding="utf-8")
+                    stream_p.write_text(yaml.safe_dump(stream_doc, sort_keys=False), encoding="utf-8")
+
+                    manifests = render_chart(inst_p, release_name=f"cp-tol-{label}")
+                    appset = extract_manifest_by_kind(manifests, "ApplicationSet")
+                    app = render_generated_application(appset, inst_doc, stream_doc, stream_path.name)
+                    self.assertEqual(list(self.app_validator.iter_errors(app)), [])
+
+                    vc_vals = app["spec"]["sources"][0]["helm"]["valuesObject"]
+                    self.assertEqual(list(vc_validator.iter_errors(vc_vals)), [])
+                    self.assertEqual(
+                        vc_vals["controlPlane"]["statefulSet"]["scheduling"]["tolerations"],
+                        configured_tols,
+                    )
+
+                    # Critical security invariant: workload pods MUST NEVER inherit controlPlane tolerations.
+                    expected_workload_tols = (
+                        [f"{prefix}/pool={stream['name']}:NoSchedule"] if stream["pool"] == "own" else []
+                    )
+                    self.assertEqual(vc_vals["sync"]["toHost"]["pods"]["enforceTolerations"], expected_workload_tols)
+                    for wl_tol in vc_vals["sync"]["toHost"]["pods"]["enforceTolerations"]:
+                        self.assertNotIn("steuerung", wl_tol)
+                        self.assertNotIn("control-plane", wl_tol)
+                        self.assertNotIn("dedicated-cp", wl_tol)
+                    expected_wl_sel = (
+                        {f"{prefix}/pool": stream["name"]}
+                        if stream["pool"] == "own"
+                        else inst_doc["installation"]["pools"]["shared"]["nodeSelector"]
+                    )
+                    self.assertEqual(vc_vals["sync"]["fromHost"]["nodes"]["selector"]["labels"], expected_wl_sel)
+
+                    # Boundary source receives pools.controlPlane.tolerations intact.
+                    bd_vals = app["spec"]["sources"][1]["helm"]["valuesObject"]
+                    self.assertEqual(
+                        bd_vals["installation"]["pools"]["controlPlane"]["tolerations"],
+                        configured_tols,
+                    )
+
+                    # Exact parity with standalone charts/vcluster-values rendering.
+                    proc = subprocess.run(
+                        [
+                            "helm",
+                            "template",
+                            f"vc-{stream['name']}",
+                            str(vcluster_values_chart),
+                            "-f",
+                            str(inst_p),
+                            "-f",
+                            str(stream_p),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    direct_vc_vals = yaml.safe_load(proc.stdout)
+                    self.assertEqual(
+                        vc_vals["controlPlane"]["statefulSet"]["scheduling"],
+                        direct_vc_vals["controlPlane"]["statefulSet"]["scheduling"],
+                    )
+
+        # 3. Fail-closed validation in BOTH helm template (charts/installation) AND ApplicationSet templatePatch.
+        appset_nw = extract_manifest_by_kind(self.nordwerk_manifests, "ApplicationSet")
+        lager_path = FIXTURES_DIR / "nordwerk" / "streams" / "lagerplanung.yaml"
+        lager_doc = yaml.safe_load(lager_path.read_text(encoding="utf-8"))
+        long_prefix_key = f"{'a' * 63}.{'b' * 63}.{'c' * 63}.{'d' * 63}/k"  # 255-char DNS prefix > 253
+        bad_cp_cases: list[tuple[str, dict[str, Any]]] = [
+            ("empty-list", {"tolerations": []}),
+            (
+                "over-8-entries",
+                {
+                    "tolerations": [
+                        {"key": f"k{i}", "operator": "Equal", "value": f"v{i}", "effect": "NoSchedule"}
+                        for i in range(9)
+                    ]
+                },
+            ),
+            (
+                "duplicate-entry",
+                {
+                    "tolerations": [
+                        {"key": "pool", "operator": "Equal", "value": "cp", "effect": "NoSchedule"},
+                        {"effect": "NoSchedule", "value": "cp", "operator": "Equal", "key": "pool"},
+                    ]
+                },
+            ),
+            ("missing-key", {"tolerations": [{"operator": "Exists", "effect": "NoSchedule"}]}),
+            ("empty-key", {"tolerations": [{"key": "", "operator": "Exists", "effect": "NoSchedule"}]}),
+            ("invalid-key", {"tolerations": [{"key": "BAD_PREFIX/key", "operator": "Exists", "effect": "NoSchedule"}]}),
+            ("overlong-key-prefix", {"tolerations": [{"key": long_prefix_key, "operator": "Exists", "effect": "NoSchedule"}]}),
+            ("newline-key", {"tolerations": [{"key": "pool\n", "operator": "Exists", "effect": "NoSchedule"}]}),
+            ("missing-operator", {"tolerations": [{"key": "pool", "effect": "NoSchedule"}]}),
+            ("invalid-operator", {"tolerations": [{"key": "pool", "operator": "In", "effect": "NoSchedule"}]}),
+            ("missing-effect", {"tolerations": [{"key": "pool", "operator": "Exists"}]}),
+            ("invalid-effect", {"tolerations": [{"key": "pool", "operator": "Exists", "effect": "Evict"}]}),
+            ("equal-missing-value", {"tolerations": [{"key": "pool", "operator": "Equal", "effect": "NoSchedule"}]}),
+            ("equal-empty-value", {"tolerations": [{"key": "pool", "operator": "Equal", "value": "", "effect": "NoSchedule"}]}),
+            ("equal-bad-value", {"tolerations": [{"key": "pool", "operator": "Equal", "value": "-bad", "effect": "NoSchedule"}]}),
+            ("exists-with-value", {"tolerations": [{"key": "pool", "operator": "Exists", "value": "cp", "effect": "NoSchedule"}]}),
+            (
+                "unknown-tol-field",
+                {"tolerations": [{"key": "pool", "operator": "Exists", "effect": "NoExecute", "tolerationSeconds": 30}]},
+            ),
+            ("null-tolerations", {"tolerations": None}),
+            ("string-tolerations", {"tolerations": "pool=cp:NoSchedule"}),
+            ("non-map-item", {"tolerations": ["pool=cp:NoSchedule"]}),
+            ("unknown-cp-key", {"taints": []}),
+        ]
+        for label, extra in bad_cp_cases:
+            with self.subTest(bad_cp=label):
+                bad_doc = copy.deepcopy(self.nordwerk_doc)
+                bad_doc["installation"]["pools"]["controlPlane"].update(extra)
+                # 3a. Helm chart render fails closed.
+                with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False, encoding="utf-8") as handle:
+                    yaml.safe_dump(bad_doc, handle, sort_keys=False)
+                    tmp_path = Path(handle.name)
+                try:
+                    with self.assertRaises(RuntimeError, msg=f"charts/installation must reject {label}"):
+                        render_chart(tmp_path, release_name=f"bad-cp-{label}")
+                finally:
+                    tmp_path.unlink(missing_ok=True)
+                # 3b. ApplicationSet templatePatch fails closed on Git-loaded installation.yaml.
+                with self.assertRaises(RuntimeError, msg=f"templatePatch must reject {label}"):
+                    render_generated_application(appset_nw, bad_doc, lager_doc, lager_path.name)
 
 
 if __name__ == "__main__":

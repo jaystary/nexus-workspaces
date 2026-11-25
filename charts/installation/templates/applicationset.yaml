@@ -10,6 +10,7 @@ format <labelPrefix>/pool=<stream>:NoSchedule, and revision HEAD.
 {{- $deliveryNs := required "installation.delivery.namespace is required" .Values.installation.delivery.namespace -}}
 {{- $declRepo := required "installation.git.declarationRepo is required" .Values.installation.git.declarationRepo -}}
 {{- $revision := include "installation.declarationRevision" . -}}
+{{- $_ := include "installation.validateControlPlanePool" . -}}
 apiVersion: argoproj.io/v1alpha1
 kind: ApplicationSet
 metadata:
@@ -86,6 +87,81 @@ spec:
     {{- end -}}
     {{- if and .stream.usesKernel (not $hasCore) -}}
       {{- fail (printf "stream %q declares usesKernel: true but installation.core is absent" .stream.name) -}}
+    {{- end -}}
+    {{- $cpPool := .installation.pools.controlPlane -}}
+    {{- if ne (printf "%T" $cpPool) "map[string]interface {}" -}}
+      {{- fail "installation.pools.controlPlane must be a map" -}}
+    {{- end -}}
+    {{- range $cpKey, $_ := $cpPool -}}
+      {{- if and (ne $cpKey "nodeSelector") (ne $cpKey "tolerations") -}}
+        {{- fail (printf "unexpected property installation.pools.controlPlane.%s" $cpKey) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- $hasCpTolerations := false -}}
+    {{- $cpTols := list -}}
+    {{- if hasKey $cpPool "tolerations" -}}
+      {{- $rawTols := index $cpPool "tolerations" -}}
+      {{- if ne (printf "%T" $rawTols) "[]interface {}" -}}
+        {{- fail "installation.pools.controlPlane.tolerations must be a list of 1..=8 toleration objects when present" -}}
+      {{- end -}}
+      {{- if or (lt (len $rawTols) 1) (gt (len $rawTols) 8) -}}
+        {{- fail "installation.pools.controlPlane.tolerations must contain between 1 and 8 entries when present" -}}
+      {{- end -}}
+      {{- range $idx, $tol := $rawTols -}}
+        {{- if ne (printf "%T" $tol) "map[string]interface {}" -}}
+          {{- fail (printf "installation.pools.controlPlane.tolerations[%d] must be a mapping" $idx) -}}
+        {{- end -}}
+        {{- range $tk, $_ := $tol -}}
+          {{- if and (ne $tk "key") (ne $tk "operator") (ne $tk "value") (ne $tk "effect") -}}
+            {{- fail (printf "unexpected property installation.pools.controlPlane.tolerations[%d].%s" $idx $tk) -}}
+          {{- end -}}
+        {{- end -}}
+        {{- if not (hasKey $tol "key") -}}
+          {{- fail (printf "installation.pools.controlPlane.tolerations[%d].key is required" $idx) -}}
+        {{- end -}}
+        {{- $tKey := index $tol "key" -}}
+        {{- if or (ne (printf "%T" $tKey) "string") (lt (len $tKey) 1) (gt (len $tKey) 317) (not (regexMatch "^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*/)?[A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$" $tKey)) -}}
+          {{- fail (printf "installation.pools.controlPlane.tolerations[%d].key must be a non-empty valid Kubernetes taint key, got %v" $idx $tKey) -}}
+        {{- end -}}
+        {{- $tKeyParts := splitList "/" $tKey -}}
+        {{- if and (eq (len $tKeyParts) 2) (gt (len (index $tKeyParts 0)) 253) -}}
+          {{- fail (printf "installation.pools.controlPlane.tolerations[%d].key prefix exceeds 253 characters" $idx) -}}
+        {{- end -}}
+        {{- if not (hasKey $tol "operator") -}}
+          {{- fail (printf "installation.pools.controlPlane.tolerations[%d].operator is required" $idx) -}}
+        {{- end -}}
+        {{- $tOp := index $tol "operator" -}}
+        {{- if or (ne (printf "%T" $tOp) "string") (and (ne $tOp "Equal") (ne $tOp "Exists")) -}}
+          {{- fail (printf "installation.pools.controlPlane.tolerations[%d].operator must be Equal or Exists, got %v" $idx $tOp) -}}
+        {{- end -}}
+        {{- if not (hasKey $tol "effect") -}}
+          {{- fail (printf "installation.pools.controlPlane.tolerations[%d].effect is required" $idx) -}}
+        {{- end -}}
+        {{- $tEff := index $tol "effect" -}}
+        {{- if or (ne (printf "%T" $tEff) "string") (and (ne $tEff "NoSchedule") (ne $tEff "PreferNoSchedule") (ne $tEff "NoExecute")) -}}
+          {{- fail (printf "installation.pools.controlPlane.tolerations[%d].effect must be NoSchedule, PreferNoSchedule, or NoExecute, got %v" $idx $tEff) -}}
+        {{- end -}}
+        {{- if eq $tOp "Equal" -}}
+          {{- if not (hasKey $tol "value") -}}
+            {{- fail (printf "installation.pools.controlPlane.tolerations[%d].value is required when operator is Equal" $idx) -}}
+          {{- end -}}
+          {{- $tVal := index $tol "value" -}}
+          {{- if or (ne (printf "%T" $tVal) "string") (lt (len $tVal) 1) (gt (len $tVal) 63) (not (regexMatch "^[A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$" $tVal)) -}}
+            {{- fail (printf "installation.pools.controlPlane.tolerations[%d].value must be a non-empty valid Kubernetes taint value, got %v" $idx $tVal) -}}
+          {{- end -}}
+        {{- else -}}
+          {{- if hasKey $tol "value" -}}
+            {{- fail (printf "installation.pools.controlPlane.tolerations[%d].value must be omitted when operator is Exists" $idx) -}}
+          {{- end -}}
+        {{- end -}}
+        {{- range $prevIdx, $prevTol := $rawTols -}}
+          {{- if and (lt $prevIdx $idx) (eq (toJson $prevTol) (toJson $tol)) -}}
+            {{- fail (printf "installation.pools.controlPlane.tolerations[%d] duplicates entry [%d]" $idx $prevIdx) -}}
+          {{- end -}}
+        {{- end -}}
+      {{- end -}}
+      {{- $hasCpTolerations = true -}}
+      {{- $cpTols = $rawTols -}}
     {{- end -}}
     {{- if not (regexMatch "^oci://.+:[^:/]+@sha256:[0-9a-f]{64}$" $ring.vclusterChart) -}}
       {{- fail (printf "ring %s vclusterChart must be oci://<repo>:<tag>@sha256:<64-hex>, got %q" $ringKey $ring.vclusterChart) -}}
@@ -174,6 +250,17 @@ spec:
                   scheduling:
                     priorityClassName: workspace-control-plane
                     nodeSelector: {{- .installation.pools.controlPlane.nodeSelector | toYaml | nindent 18 }}
+                    {{- if $hasCpTolerations }}
+                    tolerations:
+                      {{- range $tol := $cpTols }}
+                      - key: {{ index $tol "key" | quote }}
+                        operator: {{ index $tol "operator" | quote }}
+                        {{- if hasKey $tol "value" }}
+                        value: {{ index $tol "value" | quote }}
+                        {{- end }}
+                        effect: {{ index $tol "effect" | quote }}
+                      {{- end }}
+                    {{- end }}
                   resources:
                     requests:
                       cpu: {{ $size.controlPlane.cpu | quote }}

@@ -604,6 +604,16 @@
               "properties": {
                 "nodeSelector": {
                   "$ref": "#/$defs/k8sLabelMap"
+                },
+                "tolerations": {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 8,
+                  "uniqueItems": true,
+                  "description": "Optional list of 1..=8 unique Kubernetes tolerations applied exclusively to layer-owned control-plane pods (vCluster StatefulSet, host-side CoreDNS Deployment, and admin snapshot CronJob/PreSync Job) so they schedule onto tainted pools.controlPlane nodes. Never applied to synced workload pods.",
+                  "items": {
+                    "$ref": "#/$defs/k8sToleration"
+                  }
                 }
               }
             },
@@ -879,6 +889,90 @@
       "minLength": 2,
       "maxLength": 32,
       "pattern": "^(?:[1-9][0-9]*(?:\\.[0-9]+)?|0\\.0*[1-9][0-9]*)(?:Ki|Mi|Gi|Ti|Pi|Ei|k|M|G|T|P|E)$"
+    },
+    "k8sLabelKey": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 317,
+      "pattern": "^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*/)?[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$"
+    },
+    "k8sToleration": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "key",
+        "operator",
+        "effect"
+      ],
+      "properties": {
+        "key": {
+          "$ref": "#/$defs/k8sLabelKey",
+          "not": {
+            "pattern": "^[^/]{254,}/"
+          },
+          "description": "Non-empty Kubernetes taint key (explicitly forbids catch-all wildcard tolerations with empty or omitted key)."
+        },
+        "operator": {
+          "type": "string",
+          "enum": [
+            "Equal",
+            "Exists"
+          ]
+        },
+        "value": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 63,
+          "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$",
+          "description": "Required non-empty Kubernetes taint value when operator is Equal; forbidden when operator is Exists."
+        },
+        "effect": {
+          "type": "string",
+          "enum": [
+            "NoSchedule",
+            "PreferNoSchedule",
+            "NoExecute"
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "operator": {
+                "const": "Equal"
+              }
+            },
+            "required": [
+              "operator"
+            ]
+          },
+          "then": {
+            "required": [
+              "value"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "operator": {
+                "const": "Exists"
+              }
+            },
+            "required": [
+              "operator"
+            ]
+          },
+          "then": {
+            "not": {
+              "required": [
+                "value"
+              ]
+            }
+          }
+        }
+      ]
     },
     "k8sLabelMap": {
       "type": "object",

@@ -820,6 +820,16 @@ def audit_boundary_manifests(
             violations.append("W23_COREDNS_PRIORITY: CoreDNS must use workspace-control-plane PriorityClass")
         if pspec.get("nodeSelector") != inst["pools"]["controlPlane"]["nodeSelector"]:
             violations.append("U10_COREDNS_NODE_SELECTOR: CoreDNS must run on pools.controlPlane.nodeSelector")
+        expected_cp_tols = inst["pools"]["controlPlane"].get("tolerations")
+        if expected_cp_tols:
+            if pspec.get("tolerations") != expected_cp_tols:
+                violations.append(
+                    f"U10_COREDNS_TOLERATIONS: expected {expected_cp_tols!r}, found {pspec.get('tolerations')!r}"
+                )
+        elif "tolerations" in pspec:
+            violations.append(
+                f"U10_COREDNS_UNEXPECTED_TOLERATIONS: expected omitted tolerations, found {pspec.get('tolerations')!r}"
+            )
         containers = pspec.get("containers", [])
         if len(containers) != 1:
             violations.append(f"U9_COREDNS_CONTAINERS: expected 1 container, found {len(containers)}")
@@ -1004,6 +1014,16 @@ def audit_rendered_vcluster_values(
         violations.append("W23_CP_PRIORITY_CLASS")
     if sched.get("nodeSelector") != inst["pools"]["controlPlane"]["nodeSelector"]:
         violations.append("U10_CP_NODE_SELECTOR")
+    expected_cp_tols = inst["pools"]["controlPlane"].get("tolerations")
+    if expected_cp_tols:
+        if sched.get("tolerations") != expected_cp_tols:
+            violations.append(
+                f"U10_CP_TOLERATIONS: expected {expected_cp_tols!r}, found {sched.get('tolerations')!r}"
+            )
+    elif "tolerations" in sched:
+        violations.append(
+            f"U10_CP_UNEXPECTED_TOLERATIONS: expected omitted tolerations, found {sched.get('tolerations')!r}"
+        )
     pod_labels = sts.get("pods", {}).get("labels", {})
     if pod_labels.get(f"{prefix}/stream") != name or pod_labels.get(f"{prefix}/task") != "betrieb":
         violations.append(f"W12_CP_POD_LABELS: {pod_labels!r}")

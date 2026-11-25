@@ -356,7 +356,7 @@ def extract_vocabulary(fixture_dir: Path) -> set[str]:
 # Every invalid counter-example fixture is mapped to:
 #   relative_path_under_fixtures_invalid -> (schema_rel, expected_keywords_set, expected_instance_path)
 INVALID_FIXTURE_EXPECTATIONS: dict[str, tuple[str, set[str], tuple[Any, ...]]] = {
-    # installation (49)
+    # installation (58)
     "installation/extra-top-level-property.yaml": (
         "installation.schema.json",
         {"additionalProperties"},
@@ -536,6 +536,51 @@ INVALID_FIXTURE_EXPECTATIONS: dict[str, tuple[str, set[str], tuple[Any, ...]]] =
         "installation.schema.json",
         {"type"},
         ("installation", "pools", "own", "sandboxedNestedVirtualization"),
+    ),
+    "installation/pools-controlplane-tolerations-empty.yaml": (
+        "installation.schema.json",
+        {"minItems"},
+        ("installation", "pools", "controlPlane", "tolerations"),
+    ),
+    "installation/pools-controlplane-tolerations-over-8.yaml": (
+        "installation.schema.json",
+        {"maxItems"},
+        ("installation", "pools", "controlPlane", "tolerations"),
+    ),
+    "installation/pools-controlplane-tolerations-duplicate.yaml": (
+        "installation.schema.json",
+        {"uniqueItems"},
+        ("installation", "pools", "controlPlane", "tolerations"),
+    ),
+    "installation/pools-controlplane-tolerations-empty-key.yaml": (
+        "installation.schema.json",
+        {"minLength", "pattern"},
+        ("installation", "pools", "controlPlane", "tolerations", 0, "key"),
+    ),
+    "installation/pools-controlplane-tolerations-missing-key.yaml": (
+        "installation.schema.json",
+        {"required"},
+        ("installation", "pools", "controlPlane", "tolerations", 0),
+    ),
+    "installation/pools-controlplane-tolerations-exists-with-value.yaml": (
+        "installation.schema.json",
+        {"not"},
+        ("installation", "pools", "controlPlane", "tolerations", 0),
+    ),
+    "installation/pools-controlplane-tolerations-equal-missing-value.yaml": (
+        "installation.schema.json",
+        {"required"},
+        ("installation", "pools", "controlPlane", "tolerations", 0),
+    ),
+    "installation/pools-controlplane-tolerations-invalid-effect.yaml": (
+        "installation.schema.json",
+        {"enum"},
+        ("installation", "pools", "controlPlane", "tolerations", 0, "effect"),
+    ),
+    "installation/pools-controlplane-tolerations-unknown-field.yaml": (
+        "installation.schema.json",
+        {"additionalProperties"},
+        ("installation", "pools", "controlPlane", "tolerations", 0),
     ),
     "installation/negative-model-tokens.yaml": (
         "installation.schema.json",
@@ -1438,6 +1483,7 @@ class SchemaSuiteTest(unittest.TestCase):
                 FIXTURES_DIR / "invalid/installation/price-field-in-usage-kinds.yaml",
                 FIXTURES_DIR / "invalid/installation/invalid-ring-key.yaml",
                 FIXTURES_DIR / "invalid/installation/gateway-extra-property.yaml",
+                FIXTURES_DIR / "invalid/installation/pools-controlplane-tolerations-unknown-field.yaml",
             ],
             "stream.schema.json": [
                 FIXTURES_DIR / "invalid/stream/extra-top-level-property.yaml",
@@ -1656,6 +1702,63 @@ class SchemaSuiteTest(unittest.TestCase):
                 "sandboxedNestedVirtualization"
             ].pop("type"),
         )
+        _mutate_and_verify(
+            "drop_controlPlane_tolerations_minItems",
+            "installation.schema.json",
+            "installation/pools-controlplane-tolerations-empty.yaml",
+            lambda s: s["properties"]["installation"]["properties"]["pools"]["properties"]["controlPlane"][
+                "properties"
+            ]["tolerations"].pop("minItems"),
+        )
+        _mutate_and_verify(
+            "drop_controlPlane_tolerations_maxItems",
+            "installation.schema.json",
+            "installation/pools-controlplane-tolerations-over-8.yaml",
+            lambda s: s["properties"]["installation"]["properties"]["pools"]["properties"]["controlPlane"][
+                "properties"
+            ]["tolerations"].pop("maxItems"),
+        )
+        _mutate_and_verify(
+            "drop_controlPlane_tolerations_uniqueItems",
+            "installation.schema.json",
+            "installation/pools-controlplane-tolerations-duplicate.yaml",
+            lambda s: s["properties"]["installation"]["properties"]["pools"]["properties"]["controlPlane"][
+                "properties"
+            ]["tolerations"].pop("uniqueItems"),
+        )
+        _mutate_and_verify(
+            "drop_k8sToleration_key_required",
+            "installation.schema.json",
+            "installation/pools-controlplane-tolerations-missing-key.yaml",
+            lambda s: s["$defs"]["k8sToleration"]["required"].remove("key"),
+        )
+        def _relax_k8s_label_key(s: dict[str, Any]) -> None:
+            s["$defs"]["k8sLabelKey"].pop("minLength")
+            s["$defs"]["k8sLabelKey"].pop("pattern")
+        _mutate_and_verify(
+            "relax_k8sLabelKey_empty_guard",
+            "installation.schema.json",
+            "installation/pools-controlplane-tolerations-empty-key.yaml",
+            _relax_k8s_label_key,
+        )
+        _mutate_and_verify(
+            "drop_k8sToleration_equal_requires_value",
+            "installation.schema.json",
+            "installation/pools-controlplane-tolerations-equal-missing-value.yaml",
+            lambda s: s["$defs"]["k8sToleration"]["allOf"].pop(0),
+        )
+        _mutate_and_verify(
+            "drop_k8sToleration_exists_forbids_value",
+            "installation.schema.json",
+            "installation/pools-controlplane-tolerations-exists-with-value.yaml",
+            lambda s: s["$defs"]["k8sToleration"]["allOf"].pop(1),
+        )
+        _mutate_and_verify(
+            "drop_k8sToleration_effect_enum",
+            "installation.schema.json",
+            "installation/pools-controlplane-tolerations-invalid-effect.yaml",
+            lambda s: s["$defs"]["k8sToleration"]["properties"]["effect"].pop("enum"),
+        )
 
     def test_standalone_installation_without_core_validates_and_rejects_null_or_partial_core(self) -> None:
         standalone_dir = FIXTURES_DIR / "standalone"
@@ -1853,6 +1956,141 @@ class SchemaSuiteTest(unittest.TestCase):
                 mutated["installation"]["pools"]["own"]["sandboxedNestedVirtualization"] = bad_nested
                 errs = list(self.validators["installation.schema.json"].iter_errors(mutated))
                 self.assertTrue(errs, f"expected rejection for sandboxedNestedVirtualization={label}")
+
+    def test_pools_controlplane_tolerations_boundaries(self) -> None:
+        # Both kernel-integrated (nordwerk) and standalone (without core) installations accept
+        # omitted or valid 1..=8 pools.controlPlane.tolerations.
+        for fixture_name in ("nordwerk", "standalone"):
+            base_doc = load_yaml(FIXTURES_DIR / fixture_name / "installation.yaml")
+            self.assertNotIn("tolerations", base_doc["installation"]["pools"]["controlPlane"])
+
+            with self.subTest(fixture=fixture_name, case="equal-and-exists-all-effects"):
+                valid = copy.deepcopy(base_doc)
+                valid["installation"]["pools"]["controlPlane"]["tolerations"] = [
+                    {
+                        "key": "fabrik.example.org/pool",
+                        "operator": "Equal",
+                        "value": "steuerung",
+                        "effect": "NoSchedule",
+                    },
+                    {
+                        "key": "node-role.kubernetes.io/control-plane",
+                        "operator": "Exists",
+                        "effect": "PreferNoSchedule",
+                    },
+                    {
+                        "key": "dedicated",
+                        "operator": "Equal",
+                        "value": "cp_node-1.a",
+                        "effect": "NoExecute",
+                    },
+                ]
+                self.assertEqual(
+                    list(self.validators["installation.schema.json"].iter_errors(valid)),
+                    [],
+                )
+
+            with self.subTest(fixture=fixture_name, case="exact-8-tolerations"):
+                valid_8 = copy.deepcopy(base_doc)
+                valid_8["installation"]["pools"]["controlPlane"]["tolerations"] = [
+                    {
+                        "key": f"taint.example.org/slot-{i}",
+                        "operator": "Equal" if i % 2 == 0 else "Exists",
+                        **({"value": f"v{i}"} if i % 2 == 0 else {}),
+                        "effect": ("NoSchedule", "PreferNoSchedule", "NoExecute")[i % 3],
+                    }
+                    for i in range(8)
+                ]
+                self.assertEqual(
+                    list(self.validators["installation.schema.json"].iter_errors(valid_8)),
+                    [],
+                )
+
+        nw_doc = load_yaml(FIXTURES_DIR / "nordwerk" / "installation.yaml")
+        for label, bad_tols in (
+            ("empty-list", []),
+            (
+                "over-8",
+                [
+                    {"key": f"taint.example.org/k{i}", "operator": "Exists", "effect": "NoSchedule"}
+                    for i in range(9)
+                ],
+            ),
+            (
+                "duplicate",
+                [
+                    {"key": "fabrik.example.org/pool", "operator": "Equal", "value": "steuerung", "effect": "NoSchedule"},
+                    {"key": "fabrik.example.org/pool", "operator": "Equal", "value": "steuerung", "effect": "NoSchedule"},
+                ],
+            ),
+            ("missing-key", [{"operator": "Exists", "effect": "NoSchedule"}]),
+            ("empty-key", [{"key": "", "operator": "Exists", "effect": "NoSchedule"}]),
+            ("wildcard-key", [{"key": "*", "operator": "Exists", "effect": "NoSchedule"}]),
+            ("uppercase-prefix-key", [{"key": "Bad.Example.Org/pool", "operator": "Exists", "effect": "NoSchedule"}]),
+            (
+                "overlong-dns-prefix-254-chars",
+                [{"key": f"{'a' * 63}.{'b' * 63}.{'c' * 63}.{'d' * 62}/k", "operator": "Exists", "effect": "NoSchedule"}],
+            ),
+            ("trailing-newline-key", [{"key": "fabrik.example.org/pool\n", "operator": "Exists", "effect": "NoSchedule"}]),
+            ("missing-operator", [{"key": "fabrik.example.org/pool", "effect": "NoSchedule"}]),
+            ("invalid-operator", [{"key": "fabrik.example.org/pool", "operator": "In", "effect": "NoSchedule"}]),
+            ("missing-effect", [{"key": "fabrik.example.org/pool", "operator": "Exists"}]),
+            ("empty-effect", [{"key": "fabrik.example.org/pool", "operator": "Exists", "effect": ""}]),
+            ("invalid-effect", [{"key": "fabrik.example.org/pool", "operator": "Exists", "effect": "Evict"}]),
+            ("equal-missing-value", [{"key": "fabrik.example.org/pool", "operator": "Equal", "effect": "NoSchedule"}]),
+            ("equal-empty-value", [{"key": "fabrik.example.org/pool", "operator": "Equal", "value": "", "effect": "NoSchedule"}]),
+            ("equal-bad-value", [{"key": "fabrik.example.org/pool", "operator": "Equal", "value": "-bad", "effect": "NoSchedule"}]),
+            ("equal-trailing-nl-value", [{"key": "fabrik.example.org/pool", "operator": "Equal", "value": "steuerung\n", "effect": "NoSchedule"}]),
+            ("exists-with-value", [{"key": "fabrik.example.org/pool", "operator": "Exists", "value": "steuerung", "effect": "NoSchedule"}]),
+            ("exists-with-empty-value", [{"key": "fabrik.example.org/pool", "operator": "Exists", "value": "", "effect": "NoSchedule"}]),
+            ("exists-with-null-value", [{"key": "fabrik.example.org/pool", "operator": "Exists", "value": None, "effect": "NoSchedule"}]),
+            (
+                "unknown-field-tolerationSeconds",
+                [
+                    {
+                        "key": "fabrik.example.org/pool",
+                        "operator": "Equal",
+                        "value": "steuerung",
+                        "effect": "NoExecute",
+                        "tolerationSeconds": 60,
+                    }
+                ],
+            ),
+            ("non-array", {"key": "fabrik.example.org/pool", "operator": "Exists", "effect": "NoSchedule"}),
+            ("explicit-null", None),
+        ):
+            with self.subTest(bad_tolerations=label):
+                mutated = copy.deepcopy(nw_doc)
+                mutated["installation"]["pools"]["controlPlane"]["tolerations"] = bad_tols
+                errs = list(self.validators["installation.schema.json"].iter_errors(mutated))
+                self.assertTrue(errs, f"expected rejection for pools.controlPlane.tolerations={label}")
+
+        # pools.shared must STILL forbid tolerations (control-plane tolerations never apply to shared workload pool).
+        # Also prove exact 253-char DNS prefix is accepted while 254-char DNS prefix is rejected ONLY because of k8sLabelKey.not.
+        valid_253 = copy.deepcopy(nw_doc)
+        valid_253["installation"]["pools"]["controlPlane"]["tolerations"] = [
+            {"key": f"{'a' * 63}.{'b' * 63}.{'c' * 63}.{'d' * 61}/k", "operator": "Exists", "effect": "NoSchedule"}
+        ]
+        self.assertEqual(list(self.validators["installation.schema.json"].iter_errors(valid_253)), [])
+        overlong_254 = copy.deepcopy(nw_doc)
+        overlong_254["installation"]["pools"]["controlPlane"]["tolerations"] = [
+            {"key": f"{'a' * 63}.{'b' * 63}.{'c' * 63}.{'d' * 62}/k", "operator": "Exists", "effect": "NoSchedule"}
+        ]
+        weakened_prefix_schema = copy.deepcopy(self.schemas["installation.schema.json"])
+        weakened_prefix_schema["$defs"]["k8sToleration"]["properties"]["key"].pop("not")
+        self.assertEqual(
+            list(Ecma262Draft202012Validator(weakened_prefix_schema).iter_errors(overlong_254)),
+            [],
+        )
+        shared_bad = copy.deepcopy(nw_doc)
+        shared_bad["installation"]["pools"]["shared"]["tolerations"] = [
+            {"key": "fabrik.example.org/pool", "operator": "Equal", "value": "steuerung", "effect": "NoSchedule"}
+        ]
+        shared_errs = list(self.validators["installation.schema.json"].iter_errors(shared_bad))
+        self.assertEqual(
+            [(e.validator, tuple(e.absolute_path)) for e in shared_errs],
+            [("additionalProperties", ("installation", "pools", "shared"))],
+        )
 
 
 if __name__ == "__main__":
