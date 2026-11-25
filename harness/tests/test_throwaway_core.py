@@ -2073,11 +2073,29 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
             bp_payload,
             {
                 "rule_name": "main",
+                "apply_to_admins": True,
                 "enable_push": False,
+                "enable_push_whitelist": False,
+                "push_whitelist_usernames": [],
+                "push_whitelist_teams": [],
+                "push_whitelist_deploy_keys": False,
+                "enable_merge_whitelist": False,
+                "merge_whitelist_usernames": [],
+                "merge_whitelist_teams": [],
                 "enable_status_check": True,
                 "status_check_contexts": ["workspace/check", "workspace/gate"],
-                "block_on_outdated_branch": True,
+                "required_approvals": 0,
+                "enable_approvals_whitelist": False,
+                "approvals_whitelist_username": [],
+                "approvals_whitelist_teams": [],
+                "block_on_rejected_reviews": False,
                 "block_on_official_review_requests": False,
+                "block_on_outdated_branch": True,
+                "dismiss_stale_approvals": False,
+                "ignore_stale_approvals": False,
+                "require_signed_commits": False,
+                "protected_file_patterns": "",
+                "unprotected_file_patterns": "",
             },
         )
 
@@ -2086,6 +2104,7 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
                 self.hooks: list[dict[str, Any]] = []
                 self.bps: list[dict[str, Any]] = []
                 self.calls: list[tuple[str, str]] = []
+                self._next_hook_id = 0
 
             def request(
                 self, method: str, path: str, body: dict[str, Any] | None = None
@@ -2093,29 +2112,53 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
                 self.calls.append((method, path))
                 if path.endswith("/hooks"):
                     if method == "GET":
-                        return 200, list(self.hooks)
+                        return 200, [json.loads(json.dumps(h)) for h in self.hooks]
                     if method == "POST" and body is not None:
-                        rec = dict(body, id=len(self.hooks) + 1)
+                        self._next_hook_id += 1
+                        rec = json.loads(json.dumps(body))
+                        rec["id"] = self._next_hook_id
                         self.hooks.append(rec)
                         return 201, rec
-                if "/hooks/" in path and method == "PATCH" and body is not None:
+                if "/hooks/" in path:
                     hid = int(path.rsplit("/", 1)[1])
-                    for h in self.hooks:
-                        if h["id"] == hid:
-                            h.update(body)
-                            return 200, h
+                    if method == "DELETE":
+                        for idx, h in enumerate(self.hooks):
+                            if h["id"] == hid:
+                                self.hooks.pop(idx)
+                                return 204, None
+                    if method == "PATCH" and body is not None:
+                        # Real Forgejo PATCH /hooks/{id} only updates url and content_type
+                        # inside config and ignores config.secret.
+                        for h in self.hooks:
+                            if h["id"] == hid:
+                                for k, v in body.items():
+                                    if k == "config" and isinstance(v, dict):
+                                        cfg = dict(h.get("config") or {})
+                                        for allowed in ("url", "content_type"):
+                                            if allowed in v:
+                                                cfg[allowed] = v[allowed]
+                                        h["config"] = cfg
+                                    else:
+                                        h[k] = v
+                                return 200, h
                 if path.endswith("/branch_protections"):
                     if method == "GET":
-                        return 200, list(self.bps)
+                        return 200, [json.loads(json.dumps(bp)) for bp in self.bps]
                     if method == "POST" and body is not None:
-                        self.bps.append(dict(body))
+                        self.bps.append(json.loads(json.dumps(body)))
                         return 201, body
-                if "/branch_protections/" in path and method == "PATCH" and body is not None:
+                if "/branch_protections/" in path:
                     name = urllib.parse.unquote(path.rsplit("/", 1)[1])
-                    for bp in self.bps:
-                        if bp["rule_name"] == name:
-                            bp.update(body)
-                            return 200, bp
+                    if method == "DELETE":
+                        for idx, bp in enumerate(self.bps):
+                            if bp["rule_name"] == name:
+                                self.bps.pop(idx)
+                                return 204, None
+                    if method == "PATCH" and body is not None:
+                        for bp in self.bps:
+                            if bp["rule_name"] == name:
+                                bp.update(body)
+                                return 200, bp
                 return 404, None
 
         api = _FakeForgejoApi()
@@ -2125,10 +2168,12 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
         )
         self.assertEqual(
             cfg_mod.reconcile_webhook(api, repo_slug="harbor/declarations", webhook_url=webhook_url, secret="k2"),
-            "updated",
+            "recreated",
         )
         self.assertEqual(len(api.hooks), 1)
         self.assertEqual(api.hooks[0]["config"]["secret"], "k2")
+        self.assertIn(("DELETE", "/api/v1/repos/harbor/declarations/hooks/1"), api.calls)
+        self.assertFalse(any(m == "PATCH" and "/hooks/" in p for m, p in api.calls))
 
         self.assertEqual(
             cfg_mod.reconcile_branch_protection(
@@ -2136,13 +2181,29 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
             ),
             "created",
         )
+        # Seed stale/unsafe settings on the existing rule and verify recreate clears them completely.
+        api.bps[0]["apply_to_admins"] = False
+        api.bps[0]["enable_merge_whitelist"] = True
+        api.bps[0]["merge_whitelist_usernames"] = ["controller-bot"]
         self.assertEqual(
             cfg_mod.reconcile_branch_protection(
                 api, repo_slug="harbor/declarations", branch="main", status_context="workspace"
             ),
-            "updated",
+            "recreated",
         )
         self.assertEqual(len(api.bps), 1)
+        self.assertTrue(api.bps[0]["apply_to_admins"])
+        self.assertFalse(api.bps[0]["enable_merge_whitelist"])
+        self.assertEqual(api.bps[0]["merge_whitelist_usernames"], [])
+        self.assertIn(("DELETE", "/api/v1/repos/harbor/declarations/branch_protections/main"), api.calls)
+
+        # core-up.sh must never default FORGEJO_ADMIN_TOKEN_FILE to CONTROLLER_GIT_TOKEN_FILE.
+        core_up_text = (REPO_ROOT / "deploy" / "throwaway-host" / "scripts" / "core-up.sh").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn('FORGEJO_ADMIN_TOKEN_FILE="${THROWAWAY_FORGEJO_ADMIN_TOKEN_FILE:-}"', core_up_text)
+        self.assertNotIn("FORGEJO_ADMIN_TOKEN_FILE=\"${THROWAWAY_FORGEJO_ADMIN_TOKEN_FILE:-${CONTROLLER_GIT_TOKEN_FILE}}\"", core_up_text)
+        self.assertIn("WARNING: [8/8] Skipping Forgejo webhook and branch protection", core_up_text)
 
 
 if __name__ == "__main__":

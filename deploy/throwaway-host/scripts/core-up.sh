@@ -57,7 +57,9 @@ SNAPSHOT_CLASS="${THROWAWAY_SNAPSHOT_CLASS:-}"
 ENABLE_VIEWS_KEY="${THROWAWAY_ENABLE_VIEWS_KEY:-0}"
 FORGE_TOKEN_FILE="${THROWAWAY_FORGE_TOKEN_FILE:-}"
 CONTROLLER_GIT_TOKEN_FILE="${THROWAWAY_CONTROLLER_GIT_TOKEN_FILE:-}"
-FORGEJO_ADMIN_TOKEN_FILE="${THROWAWAY_FORGEJO_ADMIN_TOKEN_FILE:-${CONTROLLER_GIT_TOKEN_FILE}}"
+# Never default to CONTROLLER_GIT_TOKEN_FILE: the controller identity must not be a repo admin
+# that could bypass branch protection or delete the rule.
+FORGEJO_ADMIN_TOKEN_FILE="${THROWAWAY_FORGEJO_ADMIN_TOKEN_FILE:-}"
 CONFIGURE_FORGEJO_HOOKS="${THROWAWAY_CONFIGURE_FORGEJO_HOOKS:-auto}"
 GIT_STATUS_CONTEXT="${THROWAWAY_GIT_STATUS_CONTEXT:-workspace}"
 ARGOCD_GIT_TOKEN_FILE="${THROWAWAY_ARGOCD_GIT_TOKEN_FILE:-${CONTROLLER_GIT_TOKEN_FILE}}"
@@ -872,7 +874,7 @@ PY
   kill "$PF_PID" >/dev/null 2>&1 || true
   PF_PID=""
 else
-  printf '==> [8/8] Skipping Forgejo webhook and branch protection (provide THROWAWAY_FORGEJO_ADMIN_TOKEN_FILE or THROWAWAY_CONTROLLER_GIT_TOKEN_FILE, or run deploy/throwaway-host/scripts/configure-forgejo-repo.py manually)\n'
+  printf 'WARNING: [8/8] Skipping Forgejo webhook and branch protection; provide a separate THROWAWAY_FORGEJO_ADMIN_TOKEN_FILE (never the controller git token) or run deploy/throwaway-host/scripts/configure-forgejo-repo.py manually\n' >&2
 fi
 
 printf '==> Throwaway core (%s, Application/kernel Synced+Healthy for factory=%s) and workspace-controller (%s) are Ready.\n' \

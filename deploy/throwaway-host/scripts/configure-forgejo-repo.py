@@ -190,17 +190,35 @@ def build_webhook_payload(
 def build_branch_protection_payload(
     *, branch: str, status_context: str
 ) -> dict[str, Any]:
-    """Builds the Forgejo branch protection rule payload enforcing check + gate + up-to-date branch."""
+    """Builds the complete Forgejo branch protection rule payload enforcing check + gate + up-to-date branch (including admins)."""
     return {
         "rule_name": branch,
+        "apply_to_admins": True,
         "enable_push": False,
+        "enable_push_whitelist": False,
+        "push_whitelist_usernames": [],
+        "push_whitelist_teams": [],
+        "push_whitelist_deploy_keys": False,
+        "enable_merge_whitelist": False,
+        "merge_whitelist_usernames": [],
+        "merge_whitelist_teams": [],
         "enable_status_check": True,
         "status_check_contexts": [
             f"{status_context}/check",
             f"{status_context}/gate",
         ],
-        "block_on_outdated_branch": True,
+        "required_approvals": 0,
+        "enable_approvals_whitelist": False,
+        "approvals_whitelist_username": [],
+        "approvals_whitelist_teams": [],
+        "block_on_rejected_reviews": False,
         "block_on_official_review_requests": False,
+        "block_on_outdated_branch": True,
+        "dismiss_stale_approvals": False,
+        "ignore_stale_approvals": False,
+        "require_signed_commits": False,
+        "protected_file_patterns": "",
+        "unprotected_file_patterns": "",
     }
 
 
@@ -212,13 +230,17 @@ def reconcile_webhook(
     secret: str,
     events: Sequence[str] = DEFAULT_WEBHOOK_EVENTS,
 ) -> str:
-    """Idempotently creates or updates the Forgejo repository webhook targeting `webhook_url`."""
+    """Idempotently creates or recreates the Forgejo repository webhook targeting `webhook_url`.
+
+    Forgejo's `PATCH /hooks/{id}` only updates `url` and `content_type` inside `config` and ignores
+    `config.secret`, so any existing match is deleted and recreated to guarantee secret updates take effect.
+    """
     hooks_path = f"/api/v1/repos/{repo_slug}/hooks"
     status, existing = api.request("GET", hooks_path)
     if status != 200 or not isinstance(existing, list):
         raise RuntimeError(f"GET {hooks_path} failed with HTTP {status}")
 
-    matched_id: int | None = None
+    matched_ids: list[int] = []
     for hook in existing:
         if not isinstance(hook, dict):
             continue
@@ -226,21 +248,13 @@ def reconcile_webhook(
         if existing_url == webhook_url:
             hook_id = hook.get("id")
             if isinstance(hook_id, int) and not isinstance(hook_id, bool):
-                matched_id = hook_id
-                break
+                matched_ids.append(hook_id)
 
-    if matched_id is not None:
-        patch_path = f"{hooks_path}/{matched_id}"
-        p_status, _ = api.request(
-            "PATCH",
-            patch_path,
-            build_webhook_payload(
-                webhook_url=webhook_url, secret=secret, events=events, for_patch=True
-            ),
-        )
-        if p_status not in (200, 201):
-            raise RuntimeError(f"PATCH {patch_path} failed with HTTP {p_status}")
-        return "updated"
+    for hook_id in matched_ids:
+        del_path = f"{hooks_path}/{hook_id}"
+        d_status, _ = api.request("DELETE", del_path)
+        if d_status not in (200, 204):
+            raise RuntimeError(f"DELETE {del_path} failed with HTTP {d_status}")
 
     c_status, _ = api.request(
         "POST",
@@ -251,7 +265,7 @@ def reconcile_webhook(
     )
     if c_status not in (200, 201):
         raise RuntimeError(f"POST {hooks_path} failed with HTTP {c_status}")
-    return "created"
+    return "recreated" if matched_ids else "created"
 
 
 def reconcile_branch_protection(
@@ -261,7 +275,11 @@ def reconcile_branch_protection(
     branch: str,
     status_context: str,
 ) -> str:
-    """Idempotently creates or updates Forgejo branch protection on `branch`."""
+    """Idempotently creates or recreates Forgejo branch protection on `branch`.
+
+    Deletes and recreates any existing rule for `branch` so stale fields (such as
+    `enable_merge_whitelist` or `apply_to_admins: false`) cannot survive across re-runs.
+    """
     bp_path = f"/api/v1/repos/{repo_slug}/branch_protections"
     status, existing = api.request("GET", bp_path)
     if status != 200 or not isinstance(existing, list):
@@ -276,18 +294,17 @@ def reconcile_branch_protection(
             matched_rule = rule_name
             break
 
-    payload = build_branch_protection_payload(branch=branch, status_context=status_context)
     if matched_rule is not None:
-        patch_path = f"{bp_path}/{urllib.parse.quote(matched_rule, safe='')}"
-        p_status, _ = api.request("PATCH", patch_path, payload)
-        if p_status not in (200, 201):
-            raise RuntimeError(f"PATCH {patch_path} failed with HTTP {p_status}")
-        return "updated"
+        del_path = f"{bp_path}/{urllib.parse.quote(matched_rule, safe='')}"
+        d_status, _ = api.request("DELETE", del_path)
+        if d_status not in (200, 204):
+            raise RuntimeError(f"DELETE {del_path} failed with HTTP {d_status}")
 
+    payload = build_branch_protection_payload(branch=branch, status_context=status_context)
     c_status, _ = api.request("POST", bp_path, payload)
     if c_status not in (200, 201):
         raise RuntimeError(f"POST {bp_path} failed with HTTP {c_status}")
-    return "created"
+    return "recreated" if matched_rule is not None else "created"
 
 
 def _read_secret_file(path: Path, label: str) -> str:
