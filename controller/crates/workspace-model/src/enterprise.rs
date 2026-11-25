@@ -148,6 +148,29 @@ pub struct KernelBindingEntry {
     pub canonical_bytes: Option<Vec<u8>>,
 }
 
+/// Context distinguishing `declarations.authority.{rows,groups,limits}` subject positions for
+/// cross-file role-scheme validation (`SPEC.md` §8.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthoritySubjectContext {
+    /// `declarations.authority.rows[].subject`
+    Row,
+    /// `declarations.authority.groups[].subject`
+    GroupMember,
+    /// `declarations.authority.groups[].group`
+    GroupTarget,
+    /// `declarations.authority.limits[].subject`
+    Limit,
+}
+
+/// One `declarations.authority.{rows,groups,limits}` subject extracted for cross-file validation
+/// (`SPEC.md` §8.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KernelAuthoritySubject {
+    pub pointer: String,
+    pub subject: String,
+    pub kind: AuthoritySubjectContext,
+}
+
 /// One `declarations.authority.accounts[].memberships[].subject` entry extracted for cross-file
 /// two-spelling role validation (`SPEC.md` §8.4).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -171,6 +194,7 @@ pub struct KernelGeneratedFile {
     pub authority_value: Value,
     /// Exact RFC 8785 canonical JSON bytes of `declarations.authority`.
     pub authority_canonical_bytes: Vec<u8>,
+    pub authority_subjects: Vec<KernelAuthoritySubject>,
     pub authority_membership_subjects: Vec<KernelAuthorityMembershipSubject>,
     pub capability_token_roles: Vec<KernelCapabilityTokenRole>,
     pub flow: Option<KernelFlowSpec>,
@@ -359,6 +383,33 @@ pub fn is_valid_authority_row_subject(raw: &str) -> bool {
         };
     }
     false
+}
+
+/// Validates a non-group lowered authority subject (`bearbeitung:<capability>`,
+/// `beteiligte:<name>[@<unit>]`, `capability:<capability>`, or `person:<capability>`) emitted by
+/// `bind`/`lower` in `declarations.authority.rows[].subject` and `limits[].subject` (`SPEC.md` §8.4).
+#[must_use]
+pub fn is_valid_authority_entity_subject(raw: &str) -> bool {
+    if is_valid_authority_row_subject(raw) {
+        return true;
+    }
+    if let Some(cap) = raw
+        .strip_prefix("capability:")
+        .or_else(|| raw.strip_prefix("person:"))
+    {
+        return validate_rfc1035_label(cap, MAX_DNS_LABEL_LEN).is_ok();
+    }
+    false
+}
+
+/// Validates a kernel `k:Name` identifier (`nexus_v2` `vocabulary/kernel.ttl`:
+/// `^[A-Za-z0-9._:/@+-]{1,200}$`).
+#[must_use]
+pub fn is_valid_kernel_name(raw: &str) -> bool {
+    (1..=200).contains(&raw.len())
+        && raw.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'@' | b'+' | b'-')
+        })
 }
 
 /// Validates a capability budget Task name (`c-<capability>`) admitted on `budgets` in
@@ -1268,6 +1319,7 @@ pub fn validate_kernel_generated_value(
 
     // 1. Required `declarations.authority`.
     let mut parsed_authority: Option<(Value, Vec<u8>)> = None;
+    let mut authority_subjects = Vec::new();
     let mut authority_membership_subjects = Vec::new();
     if let Some(auth_val) = ctx.require_field(decl_obj, "/declarations", "authority")
         && !auth_val.is_null()
@@ -1276,6 +1328,7 @@ pub fn validate_kernel_generated_value(
             &mut ctx,
             auth_val,
             side,
+            &mut authority_subjects,
             &mut authority_membership_subjects,
         );
     }
@@ -1661,6 +1714,7 @@ pub fn validate_kernel_generated_value(
             Some(KernelGeneratedFile {
                 authority_value,
                 authority_canonical_bytes,
+                authority_subjects,
                 authority_membership_subjects,
                 capability_token_roles,
                 flow,
@@ -1960,15 +2014,26 @@ fn validate_views_section(ctx: &mut EnterpriseValidatorCtx<'_>, views_val: &Valu
             "schema-unknown-field",
             "schema",
         );
-        if let Some(name) = ctx.require_trimmed_non_empty_string(v_obj, &ip, "view")
-            && !seen_views.insert(name.clone())
-        {
-            ctx.err_val(
-                &join_pointer(&ip, "view"),
-                "schema-invalid-format",
-                "schema",
-                format!("duplicate view name `{name}` in `/declarations/views`"),
-            );
+        if let Some(name) = ctx.require_trimmed_non_empty_string(v_obj, &ip, "view") {
+            let vp = join_pointer(&ip, "view");
+            if !is_valid_kernel_name(&name) {
+                ctx.err_val(
+                    &vp,
+                    "schema-invalid-format",
+                    "schema",
+                    format!(
+                        "`{}` value `{name}` must match kernel `k:Name` (`^[A-Za-z0-9._:/@+-]{{1,200}}$`, `nexus_v2` `N21a`)",
+                        display_ptr(&vp)
+                    ),
+                );
+            } else if !seen_views.insert(name.clone()) {
+                ctx.err_val(
+                    &vp,
+                    "schema-invalid-format",
+                    "schema",
+                    format!("duplicate view name `{name}` in `/declarations/views`"),
+                );
+            }
         }
         if let Some(over) = ctx.require_trimmed_non_empty_string(v_obj, &ip, "over")
             && over != "run"
@@ -2206,6 +2271,7 @@ fn validate_authority_section(
     ctx: &mut EnterpriseValidatorCtx<'_>,
     auth_val: &Value,
     side: TreeSide,
+    authority_subjects: &mut Vec<KernelAuthoritySubject>,
     membership_subjects: &mut Vec<KernelAuthorityMembershipSubject>,
 ) -> Option<(Value, Vec<u8>)> {
     let ptr = "/declarations/authority";
@@ -2249,7 +2315,14 @@ fn validate_authority_section(
                 for (idx, item) in items.iter().enumerate() {
                     let ip = join_index(rows_ptr, idx);
                     if let Some(obj) = ctx.require_object(item, &ip) {
-                        check_subject_field_no_spiffe(ctx, obj, &ip, "subject");
+                        collect_authority_subject(
+                            ctx,
+                            obj,
+                            &ip,
+                            "subject",
+                            AuthoritySubjectContext::Row,
+                            authority_subjects,
+                        );
                     }
                 }
             }
@@ -2386,8 +2459,22 @@ fn validate_authority_section(
                 for (idx, item) in items.iter().enumerate() {
                     let ip = join_index(gp, idx);
                     if let Some(obj) = ctx.require_object(item, &ip) {
-                        check_subject_field_no_spiffe(ctx, obj, &ip, "subject");
-                        check_subject_field_no_spiffe(ctx, obj, &ip, "group");
+                        collect_authority_subject(
+                            ctx,
+                            obj,
+                            &ip,
+                            "subject",
+                            AuthoritySubjectContext::GroupMember,
+                            authority_subjects,
+                        );
+                        collect_authority_subject(
+                            ctx,
+                            obj,
+                            &ip,
+                            "group",
+                            AuthoritySubjectContext::GroupTarget,
+                            authority_subjects,
+                        );
                     }
                 }
             }
@@ -2407,7 +2494,14 @@ fn validate_authority_section(
                 for (idx, item) in items.iter().enumerate() {
                     let ip = join_index(lp, idx);
                     if let Some(obj) = ctx.require_object(item, &ip) {
-                        check_subject_field_no_spiffe(ctx, obj, &ip, "subject");
+                        collect_authority_subject(
+                            ctx,
+                            obj,
+                            &ip,
+                            "subject",
+                            AuthoritySubjectContext::Limit,
+                            authority_subjects,
+                        );
                     }
                 }
             }
@@ -2483,6 +2577,39 @@ fn validate_authority_section(
                 ),
             );
             None
+        }
+    }
+}
+
+fn collect_authority_subject(
+    ctx: &mut EnterpriseValidatorCtx<'_>,
+    obj: &Map<String, Value>,
+    parent_ptr: &str,
+    field: &str,
+    kind: AuthoritySubjectContext,
+    out: &mut Vec<KernelAuthoritySubject>,
+) {
+    let Some(val) = ctx.require_field(obj, parent_ptr, field) else {
+        return;
+    };
+    let ptr = join_pointer(parent_ptr, field);
+    if let Some(subj) = ctx.as_trimmed_non_empty_string(val, &ptr) {
+        if contains_spiffe_scheme_ci(&subj) {
+            ctx.err_val(
+                &ptr,
+                "authority-spiffe-subject-forbidden",
+                "W6",
+                format!(
+                    "`{}` must not carry a `spiffe://` subject (`SPEC.md` §8.4)",
+                    display_ptr(&ptr)
+                ),
+            );
+        } else {
+            out.push(KernelAuthoritySubject {
+                pointer: ptr,
+                subject: subj,
+                kind,
+            });
         }
     }
 }

@@ -18,9 +18,9 @@ use crate::declarations::{
 };
 use crate::domain::{AccessMode, Lifecycle, PoolKind, validate_rfc1035_label};
 use crate::enterprise::{
-    EnterpriseBindingFile, KERNEL_GENERATED_REPO_PATH, KernelGeneratedFile,
-    is_valid_authority_row_subject, match_group_subject_against_scheme,
-    match_role_path_against_scheme,
+    AuthoritySubjectContext, EnterpriseBindingFile, KERNEL_GENERATED_REPO_PATH,
+    KernelGeneratedFile, is_valid_authority_entity_subject, is_valid_authority_row_subject,
+    match_group_subject_against_scheme, match_role_path_against_scheme,
 };
 use crate::quantities::{
     CpuMillicores, ExactBytes, is_ipv4_literal_host, oci_chart_authority, oci_chart_repo_path,
@@ -2099,6 +2099,167 @@ fn check_enterprise_and_kernel_for_side(
                         call.object_type, inst.factory
                     ),
                 );
+            }
+        }
+
+        for subj in &kgen_doc.doc.authority_subjects {
+            match subj.kind {
+                AuthoritySubjectContext::Row | AuthoritySubjectContext::Limit => {
+                    if is_valid_authority_entity_subject(&subj.subject) {
+                        continue;
+                    }
+                    let (field_label, invalid_code, foreign_code, stream_code, role_code) =
+                        if matches!(subj.kind, AuthoritySubjectContext::Row) {
+                            (
+                                "declarations.authority.rows[].subject",
+                                "authority-row-invalid-subject",
+                                "authority-row-foreign-factory",
+                                "authority-row-unknown-stream",
+                                "authority-row-invalid-role",
+                            )
+                        } else {
+                            (
+                                "declarations.authority.limits[].subject",
+                                "authority-limit-invalid-subject",
+                                "authority-limit-foreign-factory",
+                                "authority-limit-unknown-stream",
+                                "authority-limit-invalid-role",
+                            )
+                        };
+                    match match_group_subject_against_scheme(
+                        &subj.subject,
+                        &inst.identity.group_scheme,
+                    ) {
+                        None => push_side(
+                            findings,
+                            side,
+                            kgen_doc,
+                            &subj.pointer,
+                            invalid_code,
+                            "W6",
+                            format!(
+                                "`{field_label}` must match `group:{}` or `bearbeitung:`/`beteiligte:`/`capability:`/`person:` (bare path spelling forbidden, `SPEC.md` §8.4)",
+                                inst.identity.group_scheme
+                            ),
+                        ),
+                        Some((factory, stream, role)) => {
+                            if factory != inst.factory {
+                                push_side(
+                                    findings,
+                                    side,
+                                    kgen_doc,
+                                    &subj.pointer,
+                                    foreign_code,
+                                    "W31",
+                                    format!(
+                                        "`{field_label}` factory `{factory}` must equal `installation.factory` (`{}`) (`SPEC.md` §8.4)",
+                                        inst.factory
+                                    ),
+                                );
+                            }
+                            if tombstones.contains(stream) || !stream_map.contains_key(stream) {
+                                push_side(
+                                    findings,
+                                    side,
+                                    kgen_doc,
+                                    &subj.pointer,
+                                    stream_code,
+                                    "W6",
+                                    format!(
+                                        "`{field_label}` references undeclared or tombstoned Stream `{stream}` (`SPEC.md` §8.4)"
+                                    ),
+                                );
+                            }
+                            if validate_rfc1035_label(role, MAX_DNS_LABEL_LEN).is_err() {
+                                push_side(
+                                    findings,
+                                    side,
+                                    kgen_doc,
+                                    &subj.pointer,
+                                    role_code,
+                                    "W6",
+                                    format!(
+                                        "`{field_label}` role `{role}` must be a lowercase RFC 1035 DNS label (`SPEC.md` §8.4)"
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+                AuthoritySubjectContext::GroupMember => {
+                    if !is_valid_authority_row_subject(&subj.subject) {
+                        push_side(
+                            findings,
+                            side,
+                            kgen_doc,
+                            &subj.pointer,
+                            "authority-group-invalid-subject",
+                            "W6",
+                            "`declarations.authority.groups[].subject` must be `bearbeitung:<capability>` or `beteiligte:<name>[@<unit>]` (`SPEC.md` §8.4)",
+                        );
+                    }
+                }
+                AuthoritySubjectContext::GroupTarget => {
+                    match match_group_subject_against_scheme(
+                        &subj.subject,
+                        &inst.identity.group_scheme,
+                    ) {
+                        None => push_side(
+                            findings,
+                            side,
+                            kgen_doc,
+                            &subj.pointer,
+                            "authority-group-invalid-target",
+                            "W6",
+                            format!(
+                                "`declarations.authority.groups[].group` must match `group:{}` (bare path spelling forbidden, `SPEC.md` §8.4)",
+                                inst.identity.group_scheme
+                            ),
+                        ),
+                        Some((factory, stream, role)) => {
+                            if factory != inst.factory {
+                                push_side(
+                                    findings,
+                                    side,
+                                    kgen_doc,
+                                    &subj.pointer,
+                                    "authority-group-foreign-factory",
+                                    "W31",
+                                    format!(
+                                        "`declarations.authority.groups[].group` factory `{factory}` must equal `installation.factory` (`{}`) (`SPEC.md` §8.4)",
+                                        inst.factory
+                                    ),
+                                );
+                            }
+                            if tombstones.contains(stream) || !stream_map.contains_key(stream) {
+                                push_side(
+                                    findings,
+                                    side,
+                                    kgen_doc,
+                                    &subj.pointer,
+                                    "authority-group-unknown-stream",
+                                    "W6",
+                                    format!(
+                                        "`declarations.authority.groups[].group` references undeclared or tombstoned Stream `{stream}` (`SPEC.md` §8.4)"
+                                    ),
+                                );
+                            }
+                            if validate_rfc1035_label(role, MAX_DNS_LABEL_LEN).is_err() {
+                                push_side(
+                                    findings,
+                                    side,
+                                    kgen_doc,
+                                    &subj.pointer,
+                                    "authority-group-invalid-role",
+                                    "W6",
+                                    format!(
+                                        "`declarations.authority.groups[].group` role `{role}` must be a lowercase RFC 1035 DNS label (`SPEC.md` §8.4)"
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
 
