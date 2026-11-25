@@ -953,8 +953,8 @@ class DualPlaneE2eRunner:
                 forge.register_commit_tree(sha_bad, head_bad_files)
                 from harness.probes.e2e_kernel.mocks import MockPullRequest
 
-                forge.register_pr(MockPullRequest(number=51, base_ref="main", base_sha=sha_base, head_sha=sha_ok))
-                forge.register_pr(MockPullRequest(number=52, base_ref="main", base_sha=sha_base, head_sha=sha_bad))
+                forge.register_pr(MockPullRequest(number=51, base_ref="main", base_sha=sha_base, head_sha=sha_ok, merge_base=sha_base))
+                forge.register_pr(MockPullRequest(number=52, base_ref="main", base_sha=sha_base, head_sha=sha_bad, merge_base=sha_base))
 
                 git_jwt = sa_pki.sign_oidc_jwt(sub="ws-controller-sa", audience="forgejo")
                 git_jwt_path = tmp / "git-oidc.jwt"
@@ -2040,6 +2040,7 @@ class DualPlaneE2eRunner:
                         commits=[{"sha": head_sha, "commit": {"verification": {"verified": True}}}],
                         files=[{"filename": changed_file}],
                         extra_statuses=[{"context": "ci", "status": "success"}],
+                        merge_base=sha_base,
                     )
 
                 forge.register_pr(_approved_pr(101, sha_c2, f"streams/{kn_stream}.yaml", approvals=1))
@@ -2798,6 +2799,7 @@ class DualPlaneE2eRunner:
                     commits=[{"sha": sha_sleeping, "commit": {"verification": {"verified": True}}}],
                     files=[{"filename": f"streams/{kn_stream}.yaml"}],
                     extra_statuses=[{"context": "ci", "status": "success"}],
+                    merge_base=sha_draining,
                 )
                 forge.register_pr(pr104)
 

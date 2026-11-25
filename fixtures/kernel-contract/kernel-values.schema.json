@@ -1,0 +1,260 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$comment": "Feature: N56b. Every value of the chart (values.yaml), no other: images by digest only, Secrets by name only. With `input`, `installation`, `signer` and `declarations` are not read and need nothing (`if`); the SVID is a Secret's or SPIRE's, one of the two (`oneOf`). The paths of the controller and the node and the rights of the declarations are checked where the input is rendered (templates/_input.tpl).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["forge", "streams", "image", "migration", "secrets", "spire", "edgeKeys", "callers", "egress"],
+  "definitions": {
+    "name": {"type": "string", "pattern": "^$|^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$", "maxLength": 253},
+    "required-name": {"type": "string", "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$", "maxLength": 253},
+    "subdomain": {"type": "string", "pattern": "^$|^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$", "maxLength": 253},
+    "image": {"type": "string", "pattern": "^[a-z0-9]([-a-z0-9._]*[a-z0-9])?(:[0-9]+)?(/[a-z0-9]([-a-z0-9._]*[a-z0-9])?)*@sha256:[0-9a-f]{64}$"},
+    "endpoint": {"type": "string", "pattern": "^$|^[a-z0-9]([-a-z0-9.]*[a-z0-9])?:[0-9]{1,5}$"},
+    "peer": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "podSelector": {"type": "object"},
+        "namespaceSelector": {"type": "object"},
+        "ipBlock": {"type": "object"}
+      }
+    },
+    "rules": {
+      "$comment": "NetworkPolicy egress rules, each to its peers and on its ports only.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["to", "ports"],
+        "properties": {
+          "to": {"type": "array", "minItems": 1, "items": {"$ref": "#/definitions/peer"}},
+          "ports": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["port"],
+              "properties": {
+                "port": {"type": ["integer", "string"]},
+                "endPort": {"type": "integer"},
+                "protocol": {"enum": ["TCP", "UDP", "SCTP"]}
+              }
+            }
+          }
+        }
+      }
+    },
+    "needed": {"allOf": [{"$ref": "#/definitions/rules"}, {"minItems": 1}]}
+  },
+  "properties": {
+    "installation": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "trustDomain": {"type": "string"},
+        "factory": {"type": "string"},
+        "controller": {"type": "string"},
+        "kernel": {"type": "string"},
+        "issuer": {"type": "string"},
+        "audience": {"type": "string"},
+        "usageKinds": {"type": "object", "additionalProperties": {"type": "string", "minLength": 1}}
+      }
+    },
+    "forge": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["endpoint", "name", "repositories", "roots"],
+      "properties": {
+        "endpoint": {"$ref": "#/definitions/endpoint"},
+        "name": {"type": "string"},
+        "repositories": {"type": "array", "items": {"type": "string", "pattern": "^[^/\\s]+/[^/\\s]+$"}},
+        "roots": {"$ref": "#/definitions/name"}
+      }
+    },
+    "streams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reads"],
+      "properties": {"reads": {"type": "array", "items": {"type": "string", "minLength": 1}}}
+    },
+    "signer": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "endpoint": {"type": "string"},
+        "key": {"type": "string"},
+        "region": {"type": "string"},
+        "serviceKey": {"type": "string"}
+      }
+    },
+    "declarations": {
+      "type": "object",
+      "properties": {
+        "keys": {"type": "object"},
+        "calls": {"type": "array", "items": {"type": "object"}},
+        "publish": {
+          "$comment": "Feature: N58a. The publish chain, its Task and the largest blob (kernel/README.md, N58a); the node checks the rest at load.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["chain", "task", "max"],
+          "properties": {
+            "chain": {"type": "string", "minLength": 1},
+            "task": {"type": "string", "minLength": 1},
+            "max": {"type": "integer", "minimum": 1, "maximum": 786423}
+          }
+        }
+      }
+    },
+    "image": {"$ref": "#/definitions/image"},
+    "imagePullPolicy": {"enum": ["IfNotPresent", "Never"]},
+    "input": {"type": "string"},
+    "replicas": {"type": "integer", "minimum": 1},
+    "port": {"type": "integer", "minimum": 1024, "maximum": 65535},
+    "resources": {"type": "object"},
+    "shutdown": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["preStopSeconds", "drainMs"],
+      "properties": {
+        "preStopSeconds": {"type": "integer", "minimum": 0},
+        "drainMs": {"type": "integer", "minimum": 1}
+      }
+    },
+    "migration": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["role", "deadlineSeconds"],
+      "properties": {
+        "role": {"type": "string", "minLength": 1, "maxLength": 63},
+        "deadlineSeconds": {"type": "integer", "minimum": 1}
+      }
+    },
+    "secrets": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["database", "migration", "svid"],
+      "properties": {
+        "database": {"$ref": "#/definitions/required-name"},
+        "migration": {"$ref": "#/definitions/required-name"},
+        "svid": {"$ref": "#/definitions/name"},
+        "databaseCa": {"$ref": "#/definitions/name"},
+        "objectStore": {"$ref": "#/definitions/name"},
+        "forgeToken": {"$ref": "#/definitions/name"}
+      }
+    },
+    "spire": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["helper", "driver", "socket"],
+      "properties": {
+        "helper": {"anyOf": [{"const": ""}, {"$ref": "#/definitions/image"}]},
+        "driver": {"$ref": "#/definitions/required-name"},
+        "socket": {"type": "string", "pattern": "^[A-Za-z0-9._-]+$"}
+      }
+    },
+    "serviceAccount": {"$ref": "#/definitions/subdomain"},
+    "objectStore": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "bucket": {"type": "string"},
+        "endpoint": {"type": "string", "pattern": "^$|^https://[^\\s/]+$|^http://(127\\.0\\.0\\.1|localhost)(:[0-9]+)?$"},
+        "region": {"type": "string"},
+        "roots": {"$ref": "#/definitions/name"}
+      }
+    },
+    "edgeKeys": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["url", "roots", "everyMs"],
+      "properties": {
+        "url": {"type": "string", "pattern": "^https://[^\\s@]+$"},
+        "otherOrigin": {"type": "boolean"},
+        "roots": {"$ref": "#/definitions/required-name"},
+        "everyMs": {"type": "integer", "minimum": 1}
+      }
+    },
+    "telemetry": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {"endpoint": {"type": "string", "pattern": "^$|^http://[^\\s]+$"}}
+    },
+    "callers": {"type": "array", "items": {"$ref": "#/definitions/peer"}},
+    "egress": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["database", "dns", "forge", "issuer", "keyService", "objectStore", "collector", "adapters"],
+      "properties": {
+        "database": {"$ref": "#/definitions/needed"},
+        "dns": {"$ref": "#/definitions/needed"},
+        "forge": {"$ref": "#/definitions/rules"},
+        "issuer": {"$ref": "#/definitions/needed"},
+        "keyService": {"$ref": "#/definitions/needed"},
+        "objectStore": {"$ref": "#/definitions/rules"},
+        "collector": {"$ref": "#/definitions/rules"},
+        "adapters": {"$ref": "#/definitions/rules"}
+      }
+    }
+  },
+  "if": {"properties": {"input": {"const": ""}}},
+  "then": {
+    "required": ["installation", "signer", "declarations"],
+    "properties": {
+      "installation": {
+        "required": ["trustDomain", "factory", "controller", "kernel", "issuer", "audience", "usageKinds"],
+        "properties": {
+          "trustDomain": {"$ref": "#/definitions/required-name"},
+          "factory": {
+            "$comment": "No `.`: the layer's usage key host-usage.<factory>.<stream>.<hour>Z reads one way.",
+            "type": "string",
+            "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+          },
+          "controller": {"type": "string", "minLength": 1},
+          "kernel": {"type": "string", "minLength": 1},
+          "issuer": {"type": "string", "pattern": "^https://[^\\s]+$"},
+          "audience": {"type": "string", "minLength": 1}
+        }
+      },
+      "signer": {
+        "required": ["key"],
+        "properties": {
+          "key": {
+            "$comment": "Feature: N59a. An example key of key-stand-in, which anyone can derive from its id, signs for no installation.",
+            "type": "string",
+            "minLength": 1,
+            "not": {"pattern": "^example-"}
+          }
+        },
+        "$comment": "Feature: N60. The stand-in at `endpoint`, or the key management service itself in `region` with `serviceKey`: one of the two, never a mix.",
+        "oneOf": [
+          {
+            "required": ["endpoint"],
+            "properties": {
+              "endpoint": {"type": "string", "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?:[0-9]{1,5}$"},
+              "region": {"const": ""},
+              "serviceKey": {"const": ""}
+            }
+          },
+          {
+            "required": ["region", "serviceKey"],
+            "properties": {
+              "endpoint": {"const": ""},
+              "region": {"type": "string", "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"},
+              "serviceKey": {"type": "string", "maxLength": 2048, "pattern": "^[!-~]+$"}
+            }
+          }
+        ]
+      },
+      "declarations": {
+        "required": ["keys"],
+        "properties": {"keys": {"required": ["digest", "list"]}}
+      }
+    }
+  },
+  "oneOf": [
+    {"properties": {"secrets": {"properties": {"svid": {"minLength": 1}}}, "spire": {"properties": {"helper": {"const": ""}}}}},
+    {"properties": {"secrets": {"properties": {"svid": {"const": ""}}}, "spire": {"properties": {"helper": {"minLength": 1}}}}}
+  ]
+}

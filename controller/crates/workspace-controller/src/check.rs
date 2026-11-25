@@ -1,11 +1,12 @@
-//! Offline `check` subcommand (`SPEC.md` §§4.1–4.3, 4.6, 5.7, 10.3, 12, 14 part 4; `WS4a`, `WS4b`).
+//! Offline `check` subcommand (`SPEC.md` §§4.1–4.3, 4.6, 5.7, 8.4, 10.3, 12, 14 part 4; `WS4a`, `WS4b`, `WS-ENT-2`).
 //!
-//! Feature: WS4a, WS4b
+//! Feature: WS4a, WS4b, WS-ENT-2
 //!
 //! Runs completely offline with zero Kubernetes client, async runtime, or network I/O. Validates
-//! strict-YAML syntax (`D20`), Draft 2020-12 schema invariants (`WS1b`), and all single-file,
-//! cross-Stream, and base-vs-head PR diff rules (`W2`, `W10`, `W15`, `W21`, `W31`, `W34`, `W35`,
-//! `W36`, `W38`, `W40`, `U18`), emitting deterministic JSON or sanitized text reports.
+//! strict-YAML syntax (`D20`), Draft 2020-12 schema invariants (`WS1b`), W2 enterprise/kernel
+//! values slot guards (`SPEC.md` §8.4), and all single-file, cross-Stream, and base-vs-head PR
+//! diff rules (`W2`, `W6`, `W10`, `W15`, `W21`, `W31`, `W34`, `W35`, `W36`, `W38`, `W40`, `U18`),
+//! emitting deterministic JSON or sanitized text reports.
 
 use core::fmt;
 use std::fs::{self, File};
@@ -17,6 +18,9 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use workspace_model::declarations::{
     validate_installation_value, validate_stream_value, validate_tombstones_value,
+};
+use workspace_model::enterprise::{
+    KERNEL_GENERATED_FILENAME, validate_enterprise_binding_value, validate_kernel_generated_value,
 };
 use workspace_model::error::ModelError;
 use workspace_model::quantities::parse_k8s_minor;
@@ -243,10 +247,12 @@ fn load_tree(
             continue;
         }
         if file_type.is_symlink() {
-            if name == "installation.yaml" {
-                set.has_installation_file = true;
-            } else if name == "tombstones.yaml" {
-                set.has_tombstones_file = true;
+            match name.as_ref() {
+                "installation.yaml" => set.has_installation_file = true,
+                "tombstones.yaml" => set.has_tombstones_file = true,
+                "enterprise" => set.has_enterprise_entries = true,
+                "kernel" => set.has_kernel_entries = true,
+                _ => set.has_unknown_root_entries = true,
             }
             findings.push(CheckFinding::new(
                 "declaration-symlink-forbidden",
@@ -320,6 +326,7 @@ fn load_tree(
                 }
             }
             "installation.yml" | "tombstones.yml" => {
+                set.has_unknown_root_entries = true;
                 findings.push(CheckFinding::new(
                     "unexpected-declaration-file",
                     side,
@@ -334,6 +341,7 @@ fn load_tree(
             }
             "streams" => {
                 if !file_type.is_dir() {
+                    set.has_unknown_root_entries = true;
                     findings.push(CheckFinding::new(
                         "unexpected-declaration-file",
                         side,
@@ -347,14 +355,288 @@ fn load_tree(
                 }
                 load_streams_dir(&path, side, &mut set, &mut checked, findings)?;
             }
+            "enterprise" => {
+                set.has_enterprise_entries = true;
+                if !file_type.is_dir() {
+                    findings.push(CheckFinding::new(
+                        "unexpected-enterprise-entry",
+                        side,
+                        "enterprise",
+                        1,
+                        1,
+                        "W6",
+                        "`enterprise` must be a directory containing at most one `<enterprise>.yaml` file (`SPEC.md` §8.4)",
+                    ));
+                    continue;
+                }
+                load_enterprise_dir(&path, side, &mut set, &mut checked, findings)?;
+            }
+            "kernel" => {
+                set.has_kernel_entries = true;
+                if !file_type.is_dir() {
+                    findings.push(CheckFinding::new(
+                        "unexpected-kernel-entry",
+                        side,
+                        "kernel",
+                        1,
+                        1,
+                        "W6",
+                        "`kernel` must be a directory containing strictly `kernel/enterprise.generated.yaml` (`SPEC.md` §8.4)",
+                    ));
+                    continue;
+                }
+                load_kernel_dir(&path, side, &mut set, &mut checked, findings)?;
+            }
             _ => {
-                // Non-declaration files or sibling directories (e.g. README.md, contracts/) are
-                // outside the declaration set defined in SPEC.md §4.1.
+                set.has_unknown_root_entries = true;
+                findings.push(CheckFinding::new(
+                    "unexpected-root-entry",
+                    side,
+                    name.as_ref(),
+                    1,
+                    1,
+                    "W6",
+                    format!(
+                        "unexpected root entry `{name}`; declaration repository admits only `installation.yaml`, `tombstones.yaml`, `streams/`, and (when `installation.core` is present) `enterprise/` and `kernel/` (`SPEC.md` §§4.1, 8.4)"
+                    ),
+                ));
             }
         }
     }
 
     Ok((set, checked))
+}
+
+fn load_enterprise_dir(
+    enterprise_dir: &Path,
+    side: TreeSide,
+    set: &mut DeclarationSet,
+    checked: &mut usize,
+    findings: &mut Vec<CheckFinding>,
+) -> Result<(), ControllerError> {
+    let entries = fs::read_dir(enterprise_dir).map_err(|_| ControllerError::Io {
+        context: "listing enterprise declaration directory",
+    })?;
+    let mut children = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|_| ControllerError::Io {
+            context: "reading enterprise directory entry",
+        })?;
+        let file_name = entry.file_name();
+        let path = entry.path();
+        let file_type = entry.file_type().map_err(|_| ControllerError::Io {
+            context: "reading enterprise entry file type",
+        })?;
+        children.push((file_name, path, file_type));
+    }
+    children.sort_by(|a, b| a.0.cmp(&b.0));
+
+    if children.is_empty() {
+        findings.push(CheckFinding::new(
+            "empty-enterprise-directory",
+            side,
+            "enterprise",
+            1,
+            1,
+            "W6",
+            "`enterprise/` must not be empty; omit the directory until an `enterprise/<enterprise>.yaml` binding is declared (`SPEC.md` §8.4)",
+        ));
+        return Ok(());
+    }
+
+    let mut yaml_files_seen = 0usize;
+    for (os_name, path, file_type) in children {
+        let name = os_name.to_string_lossy();
+        let rel = format!("enterprise/{name}");
+        if file_type.is_symlink() {
+            findings.push(CheckFinding::new(
+                "declaration-symlink-forbidden",
+                side,
+                rel,
+                1,
+                1,
+                "D20",
+                "symlinks are forbidden inside declaration trees",
+            ));
+            continue;
+        }
+        if name.starts_with('.') {
+            findings.push(CheckFinding::new(
+                "invalid-enterprise-filename",
+                side,
+                rel,
+                1,
+                1,
+                "W6",
+                "dot-prefixed entries are forbidden inside `enterprise/` (`SPEC.md` §8.4)",
+            ));
+            continue;
+        }
+        if file_type.is_dir() || !file_type.is_file() {
+            findings.push(CheckFinding::new(
+                "unexpected-enterprise-entry",
+                side,
+                rel,
+                1,
+                1,
+                "W6",
+                "`enterprise/` admits only a direct regular `<enterprise>.yaml` file, not subdirectories or special files (`SPEC.md` §8.4)",
+            ));
+            continue;
+        }
+        let Some(stem) = name.strip_suffix(".yaml") else {
+            findings.push(CheckFinding::new(
+                "invalid-enterprise-filename",
+                side,
+                rel,
+                1,
+                1,
+                "W6",
+                "files in `enterprise/` must use the `.yaml` extension (`SPEC.md` §8.4)",
+            ));
+            continue;
+        };
+
+        yaml_files_seen = yaml_files_seen.saturating_add(1);
+        if yaml_files_seen > 1 {
+            findings.push(CheckFinding::new(
+                "multiple-enterprise-files",
+                side,
+                rel,
+                1,
+                1,
+                "W6",
+                "at most one `enterprise/<enterprise>.yaml` file is admitted (`SPEC.md` §8.4)",
+            ));
+            continue;
+        }
+
+        if let Some((value, spans)) = read_and_parse_strict(&path, &rel, side, checked, findings) {
+            let (doc, schema_findings) =
+                validate_enterprise_binding_value(stem, &value, &spans, &rel, side);
+            findings.extend(schema_findings);
+            if let Some(doc) = doc {
+                set.enterprise = Some(LoadedDoc {
+                    path: rel,
+                    doc,
+                    spans,
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn load_kernel_dir(
+    kernel_dir: &Path,
+    side: TreeSide,
+    set: &mut DeclarationSet,
+    checked: &mut usize,
+    findings: &mut Vec<CheckFinding>,
+) -> Result<(), ControllerError> {
+    let entries = fs::read_dir(kernel_dir).map_err(|_| ControllerError::Io {
+        context: "listing kernel declaration directory",
+    })?;
+    let mut children = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|_| ControllerError::Io {
+            context: "reading kernel directory entry",
+        })?;
+        let file_name = entry.file_name();
+        let path = entry.path();
+        let file_type = entry.file_type().map_err(|_| ControllerError::Io {
+            context: "reading kernel entry file type",
+        })?;
+        children.push((file_name, path, file_type));
+    }
+    children.sort_by(|a, b| a.0.cmp(&b.0));
+
+    if children.is_empty() {
+        findings.push(CheckFinding::new(
+            "empty-kernel-directory",
+            side,
+            "kernel",
+            1,
+            1,
+            "W6",
+            "`kernel/` must not be empty; omit the directory until `kernel/enterprise.generated.yaml` is declared (`SPEC.md` §8.4)",
+        ));
+        return Ok(());
+    }
+
+    for (os_name, path, file_type) in children {
+        let name = os_name.to_string_lossy();
+        let rel = format!("kernel/{name}");
+        if file_type.is_symlink() {
+            findings.push(CheckFinding::new(
+                "declaration-symlink-forbidden",
+                side,
+                rel,
+                1,
+                1,
+                "D20",
+                "symlinks are forbidden inside declaration trees",
+            ));
+            continue;
+        }
+        if name.starts_with('.') {
+            findings.push(CheckFinding::new(
+                "unexpected-kernel-entry",
+                side,
+                rel,
+                1,
+                1,
+                "W6",
+                "dot-prefixed entries are forbidden inside `kernel/` (`SPEC.md` §8.4)",
+            ));
+            continue;
+        }
+        if file_type.is_dir() || !file_type.is_file() {
+            findings.push(CheckFinding::new(
+                "unexpected-kernel-entry",
+                side,
+                rel,
+                1,
+                1,
+                "W6",
+                "`kernel/` admits strictly the regular file `kernel/enterprise.generated.yaml` (`SPEC.md` §8.4)",
+            ));
+            continue;
+        }
+        if name.as_ref() != KERNEL_GENERATED_FILENAME {
+            let msg = if name.as_ref() == "values.yaml" {
+                "`kernel/values.yaml` is forbidden in the declaration repository; only `kernel/enterprise.generated.yaml` is admitted (`SPEC.md` §8.4, `W6`)"
+            } else {
+                "`kernel/` admits strictly `kernel/enterprise.generated.yaml` (`SPEC.md` §8.4, `W6`)"
+            };
+            findings.push(CheckFinding::new(
+                "unexpected-kernel-entry",
+                side,
+                rel,
+                1,
+                1,
+                "W6",
+                msg,
+            ));
+            continue;
+        }
+
+        if let Some((value, spans)) = read_and_parse_strict(&path, &rel, side, checked, findings) {
+            let (doc, schema_findings) =
+                validate_kernel_generated_value(&value, &spans, &rel, side);
+            findings.extend(schema_findings);
+            if let Some(doc) = doc {
+                set.kernel_generated = Some(LoadedDoc {
+                    path: rel,
+                    doc,
+                    spans,
+                });
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn load_streams_dir(

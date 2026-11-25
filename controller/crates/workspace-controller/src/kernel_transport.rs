@@ -58,13 +58,10 @@ pub const MAX_KERNEL_RESPONSE_BYTES: usize = 1 << 20;
 pub const MAX_CANONICAL_INT: u64 = 9_007_199_254_740_991;
 
 /// Minimum signed integer permitted by `nexus_v2` `kernel-core::Int` (`-2^53`).
-pub const MIN_CANONICAL_SIGNED_INT: i64 = -(1_i64 << 53);
+pub const MIN_CANONICAL_SIGNED_INT: i64 = workspace_model::canonical::MIN_CANONICAL_SIGNED_INT;
 
 /// Maximum signed integer permitted by `nexus_v2` `kernel-core::Int` (`2^53`).
-pub const MAX_CANONICAL_SIGNED_INT: i64 = 1_i64 << 53;
-
-/// Maximum recursion depth for RFC 8785 canonical JSON encoding (matches `kernel-core::canonical`).
-const MAX_CANONICAL_DEPTH: usize = 128;
+pub const MAX_CANONICAL_SIGNED_INT: i64 = workspace_model::canonical::MAX_CANONICAL_SIGNED_INT;
 
 /// Maximum length of sanitized error snippets extracted from peer responses.
 const MAX_WIRE_SNIPPET_LEN: usize = 128;
@@ -675,87 +672,7 @@ pub fn current_traceparent() -> Option<String> {
 /// - Bounded recursion depth (128).
 /// - Exact RFC 8785 string escapes (`\"`, `\\`, `\b`, `\t`, `\n`, `\f`, `\r`, `\u00xx`).
 pub fn canonical_json_bytes(value: &serde_json::Value) -> Result<Vec<u8>, &'static str> {
-    let mut out = String::new();
-    write_canonical_value(value, 0, &mut out)?;
-    Ok(out.into_bytes())
-}
-
-fn write_canonical_value(
-    value: &serde_json::Value,
-    depth: usize,
-    out: &mut String,
-) -> Result<(), &'static str> {
-    if depth > MAX_CANONICAL_DEPTH {
-        return Err("JSON nesting exceeds maximum canonical depth");
-    }
-    match value {
-        serde_json::Value::Null => out.push_str("null"),
-        serde_json::Value::Bool(true) => out.push_str("true"),
-        serde_json::Value::Bool(false) => out.push_str("false"),
-        serde_json::Value::Number(num) => {
-            if let Some(i) = num.as_i64() {
-                if !(MIN_CANONICAL_SIGNED_INT..=MAX_CANONICAL_SIGNED_INT).contains(&i) {
-                    return Err("JSON integer outside RFC 8785 ±2^53 range");
-                }
-                out.push_str(&i.to_string());
-            } else if let Some(u) = num.as_u64() {
-                let max_u64 = u64::try_from(MAX_CANONICAL_SIGNED_INT).unwrap_or(1_u64 << 53);
-                if u > max_u64 {
-                    return Err("JSON integer outside RFC 8785 ±2^53 range");
-                }
-                out.push_str(&u.to_string());
-            } else {
-                return Err("floating-point JSON numbers are forbidden by nexus_v2 canonical JSON");
-            }
-        }
-        serde_json::Value::String(s) => write_canonical_string(s, out),
-        serde_json::Value::Array(items) => {
-            out.push('[');
-            for (idx, item) in items.iter().enumerate() {
-                if idx > 0 {
-                    out.push(',');
-                }
-                write_canonical_value(item, depth + 1, out)?;
-            }
-            out.push(']');
-        }
-        serde_json::Value::Object(map) => {
-            let mut sorted: Vec<(&String, &serde_json::Value)> = map.iter().collect();
-            sorted.sort_unstable_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
-            out.push('{');
-            for (idx, (k, v)) in sorted.into_iter().enumerate() {
-                if idx > 0 {
-                    out.push(',');
-                }
-                write_canonical_string(k, out);
-                out.push(':');
-                write_canonical_value(v, depth + 1, out)?;
-            }
-            out.push('}');
-        }
-    }
-    Ok(())
-}
-
-fn write_canonical_string(s: &str, out: &mut String) {
-    use core::fmt::Write as _;
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{8}' => out.push_str("\\b"),
-            '\t' => out.push_str("\\t"),
-            '\n' => out.push_str("\\n"),
-            '\u{c}' => out.push_str("\\f"),
-            '\r' => out.push_str("\\r"),
-            '\0'..='\u{1f}' => {
-                let _ = write!(out, "\\u{:04x}", u32::from(c));
-            }
-            _ => out.push(c),
-        }
-    }
-    out.push('"');
+    workspace_model::canonical::canonical_json_bytes(value).map_err(|err| err.reason())
 }
 
 /// Encodes raw bytes as strict lowercase hexadecimal (matching `nexus_v2` `kernel-keys`).

@@ -9,9 +9,9 @@
 //!   opted in for local offline tests.
 //! - Authenticates every request with a short-lived non-static bearer token from [`TokenProvider`]
 //!   (zero static PATs, `U24`) and rejects tokens containing control characters.
-//! - Uses two non-recursive Git tree fetches (root tree + `streams` subtree) so large unrelated
-//!   repository directories never trigger Forgejo tree truncation, and deduplicates identical
-//!   blobs between `base` and `head` by blob SHA.
+//! - Uses up to four non-recursive Git tree fetches (root tree plus `streams/`, `enterprise/`,
+//!   and `kernel/` subtrees) so large unrelated directories never trigger Forgejo tree truncation,
+//!   and deduplicates identical blobs between `base` and `head` by blob SHA.
 //! - Enforces strict response byte limits (1 MiB per declaration YAML file, 4 MiB per tree/PR API
 //!   response), fails closed on truncated trees or pagination-cap overflow, and never logs bearer
 //!   tokens, assertions, or `Authorization` headers.
@@ -262,7 +262,11 @@ impl<T: TokenProvider> ForgejoGitAdapter<T> {
                 operation: "get_git_tree",
                 reason: "invalid JSON in Git tree response",
             })?;
-        if parsed.truncated.unwrap_or(false) {
+        if parsed.truncated.unwrap_or(false)
+            || parsed
+                .total_count
+                .is_some_and(|total| total > parsed.tree.len())
+        {
             return Err(GitError::MalformedResponse {
                 operation: "get_git_tree",
                 reason: "Git tree response truncated; refusing incomplete declaration validation",
@@ -282,21 +286,31 @@ impl<T: TokenProvider> ForgejoGitAdapter<T> {
         }
 
         // Non-recursive root tree fetch so unrelated large directories cannot trigger truncation.
+        // Unconditionally records every non-dot root entry so standalone and kernel-enabled modes
+        // both enforce exact root hygiene (`SPEC.md` §§4.1, 8.4).
         let root_items = self.fetch_single_level_tree(commit_sha.as_str()).await?;
 
         let mut root_entries = Vec::new();
         let mut streams_entries = Vec::new();
+        let mut enterprise_entries = Vec::new();
+        let mut kernel_entries = Vec::new();
         let mut seen_root_names = BTreeSet::new();
         let mut streams_tree_sha: Option<GitSha> = None;
+        let mut enterprise_tree_sha: Option<GitSha> = None;
+        let mut kernel_tree_sha: Option<GitSha> = None;
 
         for item in root_items {
             validate_tree_entry_name(&item.path)?;
+            if !seen_root_names.insert(item.path.clone()) {
+                continue;
+            }
+            if item.path.starts_with('.') {
+                continue;
+            }
             let kind = classify_git_tree_kind(item.mode.as_deref(), item.entry_type.as_deref());
 
             match item.path.as_str() {
-                "installation.yaml" | "tombstones.yaml"
-                    if seen_root_names.insert(item.path.clone()) =>
-                {
+                "installation.yaml" | "tombstones.yaml" => {
                     if kind != TreeEntryKind::File {
                         root_entries.push(TreeFileEntry {
                             name: item.path,
@@ -325,16 +339,7 @@ impl<T: TokenProvider> ForgejoGitAdapter<T> {
                         });
                     }
                 }
-                "installation.yml" | "tombstones.yml"
-                    if seen_root_names.insert(item.path.clone()) =>
-                {
-                    root_entries.push(TreeFileEntry {
-                        name: item.path,
-                        kind,
-                        content: TreeEntryContent::None,
-                    });
-                }
-                "streams" if seen_root_names.insert("streams".to_owned()) => {
+                "streams" => {
                     root_entries.push(TreeFileEntry {
                         name: "streams".to_owned(),
                         kind,
@@ -348,11 +353,48 @@ impl<T: TokenProvider> ForgejoGitAdapter<T> {
                         streams_tree_sha = Some(GitSha::parse(raw_sha, "streams.tree.sha")?);
                     }
                 }
-                _ => {}
+                "enterprise" => {
+                    root_entries.push(TreeFileEntry {
+                        name: "enterprise".to_owned(),
+                        kind,
+                        content: TreeEntryContent::None,
+                    });
+                    if kind == TreeEntryKind::Directory {
+                        let raw_sha = item.sha.as_deref().ok_or(GitError::MalformedResponse {
+                            operation: "get_git_tree",
+                            reason: "enterprise directory tree entry missing SHA",
+                        })?;
+                        enterprise_tree_sha = Some(GitSha::parse(raw_sha, "enterprise.tree.sha")?);
+                    }
+                }
+                "kernel" => {
+                    root_entries.push(TreeFileEntry {
+                        name: "kernel".to_owned(),
+                        kind,
+                        content: TreeEntryContent::None,
+                    });
+                    if kind == TreeEntryKind::Directory {
+                        let raw_sha = item.sha.as_deref().ok_or(GitError::MalformedResponse {
+                            operation: "get_git_tree",
+                            reason: "kernel directory tree entry missing SHA",
+                        })?;
+                        kernel_tree_sha = Some(GitSha::parse(raw_sha, "kernel.tree.sha")?);
+                    }
+                }
+                _ => {
+                    // Record every unknown root entry (including `installation.yml`,
+                    // `tombstones.yml`, `adapters/`, `bff/`, `sources.json`, symlinks,
+                    // submodules) so validation refuses it fail-closed (`SPEC.md` §§4.1, 8.4).
+                    root_entries.push(TreeFileEntry {
+                        name: item.path,
+                        kind,
+                        content: TreeEntryContent::None,
+                    });
+                }
             }
         }
 
-        // Second non-recursive tree fetch: direct children of `streams/` only.
+        // Non-recursive direct-child tree fetches for `streams/`, `enterprise/`, and `kernel/`.
         if let Some(sub_sha) = streams_tree_sha {
             let stream_items = self.fetch_single_level_tree(sub_sha.as_str()).await?;
             let mut seen_stream_names = BTreeSet::new();
@@ -399,9 +441,106 @@ impl<T: TokenProvider> ForgejoGitAdapter<T> {
             }
         }
 
+        if let Some(sub_sha) = enterprise_tree_sha {
+            let ent_items = self.fetch_single_level_tree(sub_sha.as_str()).await?;
+            let mut seen_ent_names = BTreeSet::new();
+            let mut regular_yaml_fetched = 0usize;
+            for item in ent_items {
+                validate_tree_entry_name(&item.path)?;
+                if !seen_ent_names.insert(item.path.clone()) {
+                    continue;
+                }
+                let kind = classify_git_tree_kind(item.mode.as_deref(), item.entry_type.as_deref());
+                if kind != TreeEntryKind::File
+                    || item.path.starts_with('.')
+                    || !item.path.ends_with(".yaml")
+                {
+                    enterprise_entries.push(TreeFileEntry {
+                        name: item.path,
+                        kind,
+                        content: TreeEntryContent::None,
+                    });
+                } else if regular_yaml_fetched >= 1 {
+                    // Only 0..=1 enterprise YAML is admitted; record extras without wasting blob reads.
+                    enterprise_entries.push(TreeFileEntry {
+                        name: item.path,
+                        kind: TreeEntryKind::File,
+                        content: TreeEntryContent::None,
+                    });
+                } else if item.size.is_some_and(|sz| sz > MAX_DECLARATION_FILE_BYTES) {
+                    regular_yaml_fetched += 1;
+                    enterprise_entries.push(TreeFileEntry {
+                        name: item.path,
+                        kind: TreeEntryKind::File,
+                        content: TreeEntryContent::TooLarge,
+                    });
+                } else {
+                    regular_yaml_fetched += 1;
+                    let full_repo_path = format!("enterprise/{}", item.path);
+                    let content = self
+                        .fetch_cached_raw_file(
+                            commit_sha,
+                            &full_repo_path,
+                            item.sha.as_deref(),
+                            blob_cache,
+                        )
+                        .await?;
+                    enterprise_entries.push(TreeFileEntry {
+                        name: item.path,
+                        kind: TreeEntryKind::File,
+                        content,
+                    });
+                }
+            }
+        }
+
+        if let Some(sub_sha) = kernel_tree_sha {
+            let kern_items = self.fetch_single_level_tree(sub_sha.as_str()).await?;
+            let mut seen_kern_names = BTreeSet::new();
+            for item in kern_items {
+                validate_tree_entry_name(&item.path)?;
+                if !seen_kern_names.insert(item.path.clone()) {
+                    continue;
+                }
+                let kind = classify_git_tree_kind(item.mode.as_deref(), item.entry_type.as_deref());
+                if kind != TreeEntryKind::File
+                    || item.path != workspace_model::enterprise::KERNEL_GENERATED_FILENAME
+                {
+                    kernel_entries.push(TreeFileEntry {
+                        name: item.path,
+                        kind,
+                        content: TreeEntryContent::None,
+                    });
+                } else if item.size.is_some_and(|sz| sz > MAX_DECLARATION_FILE_BYTES) {
+                    kernel_entries.push(TreeFileEntry {
+                        name: item.path,
+                        kind: TreeEntryKind::File,
+                        content: TreeEntryContent::TooLarge,
+                    });
+                } else {
+                    let full_repo_path = format!("kernel/{}", item.path);
+                    let content = self
+                        .fetch_cached_raw_file(
+                            commit_sha,
+                            &full_repo_path,
+                            item.sha.as_deref(),
+                            blob_cache,
+                        )
+                        .await?;
+                    kernel_entries.push(TreeFileEntry {
+                        name: item.path,
+                        kind: TreeEntryKind::File,
+                        content,
+                    });
+                }
+            }
+        }
+
         Ok(DeclarationTreeSnapshot {
             root_entries,
             streams_entries,
+            enterprise_entries,
+            kernel_entries,
         })
     }
 
@@ -426,6 +565,60 @@ impl<T: TokenProvider> ForgejoGitAdapter<T> {
             blob_cache.insert(key.as_str().to_owned(), content.clone());
         }
         Ok(content)
+    }
+
+    async fn list_open_pull_requests_filtered(
+        &self,
+        base_branch: Option<&str>,
+    ) -> Result<Vec<u64>, GitError> {
+        let mut matching = BTreeSet::new();
+        let mut exhausted = false;
+        // Paginate until the server returns an empty page so server-side MAX_RESPONSE_ITEMS caps
+        // below OPEN_PR_PAGE_LIMIT never truncate open PR lists. Fail closed if MAX_OPEN_PR_PAGES
+        // is reached with non-empty pages still arriving.
+        for page in 1..=MAX_OPEN_PR_PAGES {
+            let path = format!(
+                "/repos/{}/{}/pulls?state=open&limit={OPEN_PR_PAGE_LIMIT}&page={page}",
+                self.config.owner, self.config.repo
+            );
+            let resp = self
+                .send_request(
+                    "list_open_pulls",
+                    "GET",
+                    &path,
+                    None,
+                    MAX_GIT_JSON_RESPONSE_BYTES,
+                )
+                .await?;
+            if resp.status_code != 200 {
+                return Err(GitError::HttpStatus {
+                    operation: "list_open_pulls",
+                    status_code: resp.status_code,
+                });
+            }
+            let items: Vec<ForgejoPullRequestListItem> = serde_json::from_slice(&resp.body)
+                .map_err(|_| GitError::MalformedResponse {
+                    operation: "list_open_pulls",
+                    reason: "invalid JSON array in open pull requests response",
+                })?;
+            if items.is_empty() {
+                exhausted = true;
+                break;
+            }
+            for item in items {
+                if item.number >= 1 && base_branch.is_none_or(|branch| item.base.git_ref == branch)
+                {
+                    matching.insert(item.number);
+                }
+            }
+        }
+        if !exhausted {
+            return Err(GitError::MalformedResponse {
+                operation: "list_open_pulls",
+                reason: "open pull request listing exceeded pagination cap; failing closed",
+            });
+        }
+        Ok(matching.into_iter().collect())
     }
 
     async fn fetch_raw_declaration_file(
@@ -581,54 +774,12 @@ impl<T: TokenProvider> GitAdapter for ForgejoGitAdapter<T> {
                 reason: "base branch must be non-empty printable UTF-8",
             });
         }
+        self.list_open_pull_requests_filtered(Some(base_branch))
+            .await
+    }
 
-        let mut matching = BTreeSet::new();
-        let mut exhausted = false;
-        // Paginate until the server returns an empty page so server-side MAX_RESPONSE_ITEMS caps
-        // below OPEN_PR_PAGE_LIMIT never truncate open PR lists. Fail closed if MAX_OPEN_PR_PAGES
-        // is reached with non-empty pages still arriving.
-        for page in 1..=MAX_OPEN_PR_PAGES {
-            let path = format!(
-                "/repos/{}/{}/pulls?state=open&limit={OPEN_PR_PAGE_LIMIT}&page={page}",
-                self.config.owner, self.config.repo
-            );
-            let resp = self
-                .send_request(
-                    "list_open_pulls",
-                    "GET",
-                    &path,
-                    None,
-                    MAX_GIT_JSON_RESPONSE_BYTES,
-                )
-                .await?;
-            if resp.status_code != 200 {
-                return Err(GitError::HttpStatus {
-                    operation: "list_open_pulls",
-                    status_code: resp.status_code,
-                });
-            }
-            let items: Vec<ForgejoPullRequestListItem> = serde_json::from_slice(&resp.body)
-                .map_err(|_| GitError::MalformedResponse {
-                    operation: "list_open_pulls",
-                    reason: "invalid JSON array in open pull requests response",
-                })?;
-            if items.is_empty() {
-                exhausted = true;
-                break;
-            }
-            for item in items {
-                if item.number >= 1 && item.base.git_ref == base_branch {
-                    matching.insert(item.number);
-                }
-            }
-        }
-        if !exhausted {
-            return Err(GitError::MalformedResponse {
-                operation: "list_open_pulls",
-                reason: "open pull request listing exceeded pagination cap; failing closed",
-            });
-        }
-        Ok(matching.into_iter().collect())
+    async fn list_all_open_pull_requests(&self) -> Result<Vec<u64>, GitError> {
+        self.list_open_pull_requests_filtered(None).await
     }
 
     async fn publish_commit_status(
@@ -879,6 +1030,7 @@ struct ForgejoGitRefNameOnly {
 struct ForgejoGitTreeResponse {
     tree: Vec<ForgejoGitTreeEntry>,
     truncated: Option<bool>,
+    total_count: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]

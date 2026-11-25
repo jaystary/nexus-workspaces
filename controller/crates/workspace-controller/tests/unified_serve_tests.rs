@@ -88,6 +88,8 @@ fn load_standalone_snapshot() -> DeclarationTreeSnapshot {
             },
         ],
         streams_entries,
+        enterprise_entries: Vec::new(),
+        kernel_entries: Vec::new(),
     }
 }
 
@@ -280,6 +282,10 @@ impl GitAdapter for InMemoryStandaloneGit {
         &self,
         _base_branch: &str,
     ) -> Result<Vec<u64>, GitError> {
+        Ok(vec![1])
+    }
+
+    async fn list_all_open_pull_requests(&self) -> Result<Vec<u64>, GitError> {
         Ok(vec![1])
     }
 

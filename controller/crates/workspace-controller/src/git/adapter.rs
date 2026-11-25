@@ -419,10 +419,15 @@ impl TreeFileEntry {
 /// and invalid UTF-8 entries so PR Gate evaluation has 1-to-1 parity with offline `check`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeclarationTreeSnapshot {
-    /// Direct children of repository root (e.g. `installation.yaml`, `tombstones.yaml`, `streams`).
+    /// Direct children of repository root (e.g. `installation.yaml`, `tombstones.yaml`, `streams`,
+    /// `enterprise`, `kernel`, plus any unknown root entry caught fail-closed by `SPEC.md` §8.4).
     pub root_entries: Vec<TreeFileEntry>,
     /// Direct children of `streams/` (e.g. `<name>.yaml`).
     pub streams_entries: Vec<TreeFileEntry>,
+    /// Direct children of `enterprise/` (at most one `<enterprise>.yaml`, `SPEC.md` §8.4).
+    pub enterprise_entries: Vec<TreeFileEntry>,
+    /// Direct children of `kernel/` (strictly `enterprise.generated.yaml`, `SPEC.md` §8.4).
+    pub kernel_entries: Vec<TreeFileEntry>,
 }
 
 impl DeclarationTreeSnapshot {
@@ -451,7 +456,40 @@ impl DeclarationTreeSnapshot {
         Self {
             root_entries,
             streams_entries,
+            enterprise_entries: Vec::new(),
+            kernel_entries: Vec::new(),
         }
+    }
+
+    /// Attaches a regular UTF-8 `enterprise/<file_name>` entry (ensuring `enterprise` exists at root).
+    #[must_use]
+    pub fn with_enterprise_file(
+        mut self,
+        file_name: impl Into<String>,
+        body: impl Into<String>,
+    ) -> Self {
+        if !self.root_entries.iter().any(|e| e.name == "enterprise") {
+            self.root_entries
+                .push(TreeFileEntry::directory("enterprise"));
+        }
+        self.enterprise_entries
+            .push(TreeFileEntry::regular_utf8(file_name, body));
+        self
+    }
+
+    /// Attaches a regular UTF-8 `kernel/<file_name>` entry (ensuring `kernel` exists at root).
+    #[must_use]
+    pub fn with_kernel_file(
+        mut self,
+        file_name: impl Into<String>,
+        body: impl Into<String>,
+    ) -> Self {
+        if !self.root_entries.iter().any(|e| e.name == "kernel") {
+            self.root_entries.push(TreeFileEntry::directory("kernel"));
+        }
+        self.kernel_entries
+            .push(TreeFileEntry::regular_utf8(file_name, body));
+        self
     }
 }
 
@@ -782,6 +820,13 @@ pub trait GitAdapter: Send + Sync {
     fn list_open_pull_requests_for_base(
         &self,
         base_branch: &str,
+    ) -> impl Future<Output = Result<Vec<u64>, GitError>> + Send;
+
+    /// Lists all open pull request numbers against `git.declarationRepo` regardless of base branch
+    /// (used by the `Application/kernel` sync watcher to clear transient `gate-authority-behind`
+    /// refusals with a fresh `time`, `SPEC.md` §8.4).
+    fn list_all_open_pull_requests(
+        &self,
     ) -> impl Future<Output = Result<Vec<u64>, GitError>> + Send;
 
     /// Publishes `<statusContext>/check` or `<statusContext>/gate` on commit `sha`.

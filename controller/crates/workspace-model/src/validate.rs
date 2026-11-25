@@ -1,10 +1,10 @@
-//! Deterministic cross-file and PR-diff declaration validator (`SPEC.md` §§4.1–4.3, 4.6, 5.7, 10.3, 12).
+//! Deterministic cross-file and PR-diff declaration validator (`SPEC.md` §§4.1–4.3, 4.6, 5.7, 8.4, 10.3, 12).
 //!
-//! Feature: WS4b
+//! Feature: WS4b, WS-ENT-2
 //!
 //! Pure offline validation over `base` and `head` declaration snapshots with zero Kubernetes,
-//! filesystem, or network dependencies. Enforces `W2`, `W10`, `W15`, `W31`, `W34`, `W35`, `W36`,
-//! `W38`, `W40`, and `U18`.
+//! filesystem, or network dependencies. Enforces `W2`, `W6`, `W10`, `W15`, `W31`, `W34`, `W35`,
+//! `W36`, `W38`, `W40`, and `U18`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -13,7 +13,11 @@ use crate::declarations::{
     CANONICAL_STORAGE_USAGE_UNIT, IdentityTarget, InstallationFile, StreamFile, TombstonesFile,
     TreeSide, ValidationFinding,
 };
-use crate::domain::{AccessMode, Lifecycle};
+use crate::domain::{AccessMode, Lifecycle, validate_rfc1035_label};
+use crate::enterprise::{
+    EnterpriseBindingFile, KERNEL_GENERATED_REPO_PATH, KernelGeneratedFile,
+    match_group_subject_against_scheme,
+};
 use crate::quantities::{
     CpuMillicores, ExactBytes, is_ipv4_literal_host, oci_chart_authority, oci_chart_repo_path,
     oci_chart_version, pinned_image_authority, pinned_image_repo_path, pinned_image_tag,
@@ -50,6 +54,14 @@ pub struct DeclarationSet {
     /// preventing broken files from triggering false-positive Stream deletion findings.
     pub present_stream_stems: BTreeSet<String>,
     pub streams: Vec<StreamEntry>,
+    /// True whenever an `enterprise` root entry (directory, file, or symlink) exists on this side.
+    pub has_enterprise_entries: bool,
+    pub enterprise: Option<LoadedDoc<EnterpriseBindingFile>>,
+    /// True whenever a `kernel` root entry (directory, file, or symlink) exists on this side.
+    pub has_kernel_entries: bool,
+    pub kernel_generated: Option<LoadedDoc<KernelGeneratedFile>>,
+    /// True whenever an unknown root file or directory exists on this side (`SPEC.md` §§4.1, 8.4).
+    pub has_unknown_root_entries: bool,
 }
 
 impl DeclarationSet {
@@ -60,6 +72,11 @@ impl DeclarationSet {
             && !self.has_tombstones_file
             && self.present_stream_stems.is_empty()
             && self.streams.is_empty()
+            && !self.has_enterprise_entries
+            && self.enterprise.is_none()
+            && !self.has_kernel_entries
+            && self.kernel_generated.is_none()
+            && !self.has_unknown_root_entries
     }
 }
 
@@ -88,6 +105,7 @@ pub fn validate_declaration_pr(
     check_capacity_sum(head, &mut findings);
     check_stream_refs_offers_and_reaches(head, &mut findings);
     check_installation_consistency_and_w31(head, &mut findings);
+    check_enterprise_and_kernel_slots(base, head, &mut findings);
     sort_findings(&mut findings);
     findings
 }
@@ -1508,6 +1526,360 @@ fn check_installation_consistency_and_w31(
     }
 }
 
+fn push_side<T>(
+    findings: &mut Vec<ValidationFinding>,
+    side: TreeSide,
+    doc: &LoadedDoc<T>,
+    pointer: &str,
+    code: &str,
+    rule_ref: &str,
+    message: impl Into<String>,
+) {
+    let (line, column) = doc.spans.value_span(pointer);
+    findings.push(ValidationFinding::new(
+        code, side, &doc.path, line, column, rule_ref, message,
+    ));
+}
+
+fn check_enterprise_and_kernel_slots(
+    base: &DeclarationSet,
+    head: &DeclarationSet,
+    findings: &mut Vec<ValidationFinding>,
+) {
+    if !base.is_empty_bootstrap() {
+        check_enterprise_and_kernel_for_side(base, TreeSide::Base, findings);
+    }
+    check_enterprise_and_kernel_for_side(head, TreeSide::Head, findings);
+}
+
+fn check_enterprise_and_kernel_for_side(
+    set: &DeclarationSet,
+    side: TreeSide,
+    findings: &mut Vec<ValidationFinding>,
+) {
+    let core = set
+        .installation
+        .as_ref()
+        .and_then(|i| i.doc.installation.core.as_ref());
+
+    if set.has_enterprise_entries && core.is_none() {
+        let path = set
+            .enterprise
+            .as_ref()
+            .map_or("enterprise", |e| e.path.as_str());
+        findings.push(ValidationFinding::new(
+            "enterprise-slot-requires-core",
+            side,
+            path,
+            1,
+            1,
+            "W6",
+            "`enterprise/` is forbidden when `installation.core` is absent or `installation.yaml` is missing/invalid (`SPEC.md` §§7.2, 8.4)",
+        ));
+    }
+    if set.has_kernel_entries && core.is_none() {
+        let path = set
+            .kernel_generated
+            .as_ref()
+            .map_or("kernel", |k| k.path.as_str());
+        findings.push(ValidationFinding::new(
+            "kernel-slot-requires-core",
+            side,
+            path,
+            1,
+            1,
+            "W6",
+            "`kernel/` is forbidden when `installation.core` is absent or `installation.yaml` is missing/invalid (`SPEC.md` §§7.2, 8.4)",
+        ));
+    }
+    let (Some(inst_doc), Some(core)) = (set.installation.as_ref(), core) else {
+        return;
+    };
+    if set.has_kernel_entries && !set.has_enterprise_entries {
+        let path = set
+            .kernel_generated
+            .as_ref()
+            .map_or(KERNEL_GENERATED_REPO_PATH, |k| k.path.as_str());
+        findings.push(ValidationFinding::new(
+            "kernel-generated-requires-enterprise",
+            side,
+            path,
+            1,
+            1,
+            "W6",
+            "`kernel/enterprise.generated.yaml` is admitted only when `enterprise/<enterprise>.yaml` is also present (`SPEC.md` §8.4)",
+        ));
+    }
+    let inst = &inst_doc.doc.installation;
+
+    let stream_map: BTreeMap<&str, &StreamEntry> = set
+        .streams
+        .iter()
+        .map(|e| (e.loaded.doc.stream.name.as_str(), e))
+        .collect();
+    let tombstones: BTreeSet<&str> = set
+        .tombstones
+        .as_ref()
+        .map(|t| t.doc.tombstones.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+
+    if let Some(ent_doc) = set.enterprise.as_ref() {
+        for (cap_name, target_stream) in &ent_doc.doc.capabilities {
+            let ptr = join_pointer(
+                &join_pointer("/enterprise/capabilities", cap_name),
+                "stream",
+            );
+            if tombstones.contains(target_stream.as_str()) {
+                push_side(
+                    findings,
+                    side,
+                    ent_doc,
+                    &ptr,
+                    "enterprise-capability-tombstoned-stream",
+                    "W6",
+                    format!(
+                        "`enterprise.capabilities.{cap_name}.stream` references tombstoned Stream `{target_stream}` (`SPEC.md` §8.4)"
+                    ),
+                );
+            } else {
+                match stream_map.get(target_stream.as_str()) {
+                    None => push_side(
+                        findings,
+                        side,
+                        ent_doc,
+                        &ptr,
+                        "enterprise-capability-unknown-stream",
+                        "W6",
+                        format!(
+                            "`enterprise.capabilities.{cap_name}.stream` references undeclared Stream `{target_stream}` (`SPEC.md` §8.4)"
+                        ),
+                    ),
+                    Some(se) if !se.loaded.doc.stream.uses_kernel => push_side(
+                        findings,
+                        side,
+                        ent_doc,
+                        &ptr,
+                        "enterprise-capability-stream-without-kernel",
+                        "W6",
+                        format!(
+                            "`enterprise.capabilities.{cap_name}.stream` references Stream `{target_stream}` which does not declare `usesKernel: true` (`SPEC.md` §8.4)"
+                        ),
+                    ),
+                    Some(_) => {}
+                }
+            }
+        }
+
+        for (role_name, target_stream) in &ent_doc.doc.roles {
+            let ptr = join_pointer(&join_pointer("/enterprise/roles", role_name), "stream");
+            if tombstones.contains(target_stream.as_str()) {
+                push_side(
+                    findings,
+                    side,
+                    ent_doc,
+                    &ptr,
+                    "enterprise-role-tombstoned-stream",
+                    "W6",
+                    format!(
+                        "`enterprise.roles.{role_name}.stream` references tombstoned Stream `{target_stream}` (`SPEC.md` §8.4)"
+                    ),
+                );
+            } else if !stream_map.contains_key(target_stream.as_str()) {
+                push_side(
+                    findings,
+                    side,
+                    ent_doc,
+                    &ptr,
+                    "enterprise-role-unknown-stream",
+                    "W6",
+                    format!(
+                        "`enterprise.roles.{role_name}.stream` references undeclared Stream `{target_stream}` (`SPEC.md` §8.4)"
+                    ),
+                );
+            }
+        }
+
+        for (adapter_name, adapter) in &ent_doc.doc.adapters {
+            if let Some(ref rel_path) = adapter.path {
+                let full_id = format!("spiffe://{}/{rel_path}", core.trust_domain);
+                if full_id == core.controller_spiffe_id || full_id == core.kernel_spiffe_id {
+                    let ptr =
+                        join_pointer(&join_pointer("/enterprise/adapters", adapter_name), "path");
+                    push_side(
+                        findings,
+                        side,
+                        ent_doc,
+                        &ptr,
+                        "enterprise-adapter-reserved-spiffe-path",
+                        "W6",
+                        format!(
+                            "`enterprise.adapters.{adapter_name}.path` resolves to a reserved controller/kernel SPIFFE ID (`SPEC.md` §8.4)"
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    if let Some(kgen_doc) = set.kernel_generated.as_ref() {
+        if let Some(ref flow) = kgen_doc.doc.flow {
+            if flow.model != inst.hosted_model_clearance {
+                push_side(
+                    findings,
+                    side,
+                    kgen_doc,
+                    "/declarations/flow/model",
+                    "kernel-flow-model-mismatch",
+                    "W6",
+                    format!(
+                        "`declarations.flow.model` (`{}`) must equal `installation.hostedModelClearance` (`{}`) (`SPEC.md` §8.4)",
+                        flow.model, inst.hosted_model_clearance
+                    ),
+                );
+            }
+            if flow.classes != inst.data_classes {
+                push_side(
+                    findings,
+                    side,
+                    kgen_doc,
+                    "/declarations/flow/classes",
+                    "kernel-flow-classes-mismatch",
+                    "W6",
+                    "`declarations.flow.classes` must match `installation.dataClasses` in exact order (`SPEC.md` §8.4)",
+                );
+            }
+        }
+
+        for call in &kgen_doc.doc.calls {
+            let entry_ptr = join_index("/declarations/calls", call.index);
+            let subj_ptr = join_pointer(&entry_ptr, "subject");
+            // `enterprise.rs` already emits `kernel-call-spiffe-subject-forbidden` for any
+            // `spiffe://` subject; avoid emitting a duplicate finding on the same pointer.
+            if crate::enterprise::contains_spiffe_scheme_ci(&call.subject) {
+                continue;
+            }
+            if call.subject == core.controller_spiffe_id || call.subject == core.kernel_spiffe_id {
+                push_side(
+                    findings,
+                    side,
+                    kgen_doc,
+                    &subj_ptr,
+                    "kernel-call-spiffe-subject-forbidden",
+                    "W6",
+                    "`declarations.calls[].subject` must not name controller or kernel SPIFFE IDs (`SPEC.md` §8.4)",
+                );
+            } else {
+                match match_group_subject_against_scheme(&call.subject, &inst.identity.group_scheme)
+                {
+                    None => push_side(
+                        findings,
+                        side,
+                        kgen_doc,
+                        &subj_ptr,
+                        "kernel-call-invalid-subject",
+                        "W6",
+                        format!(
+                            "`declarations.calls[].subject` must match `group:{}` (`SPEC.md` §8.4, `nexus_v2#206`)",
+                            inst.identity.group_scheme
+                        ),
+                    ),
+                    Some((factory, stream, role)) => {
+                        if factory != inst.factory {
+                            push_side(
+                                findings,
+                                side,
+                                kgen_doc,
+                                &subj_ptr,
+                                "kernel-call-foreign-factory",
+                                "W31",
+                                format!(
+                                    "`declarations.calls[].subject` factory `{factory}` must equal `installation.factory` (`{}`) (`SPEC.md` §8.4)",
+                                    inst.factory
+                                ),
+                            );
+                        }
+                        if tombstones.contains(stream) || !stream_map.contains_key(stream) {
+                            push_side(
+                                findings,
+                                side,
+                                kgen_doc,
+                                &subj_ptr,
+                                "kernel-call-unknown-stream",
+                                "W6",
+                                format!(
+                                    "`declarations.calls[].subject` references undeclared or tombstoned Stream `{stream}` (`SPEC.md` §8.4)"
+                                ),
+                            );
+                        }
+                        if validate_rfc1035_label(role, MAX_DNS_LABEL_LEN).is_err() {
+                            push_side(
+                                findings,
+                                side,
+                                kgen_doc,
+                                &subj_ptr,
+                                "kernel-call-invalid-role",
+                                "W6",
+                                format!(
+                                    "`declarations.calls[].subject` role `{role}` must be a lowercase RFC 1035 DNS label (`SPEC.md` §8.4)"
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+
+            if call.capability.is_empty()
+                && !call.object_type.is_empty()
+                && call.object_type != inst.factory
+            {
+                push_side(
+                    findings,
+                    side,
+                    kgen_doc,
+                    &join_pointer(&entry_ptr, "object_type"),
+                    "kernel-call-foreign-factory",
+                    "W31",
+                    format!(
+                        "Factory-scoped `declarations.calls[].object_type` (`{}`) must equal `installation.factory` (`{}`) (`SPEC.md` §8.4)",
+                        call.object_type, inst.factory
+                    ),
+                );
+            }
+        }
+
+        for (adapter_name, adapter) in &kgen_doc.doc.adapters {
+            let id_ptr = join_pointer(&join_pointer("/declarations/adapters", adapter_name), "id");
+            if spiffe_trust_domain(&adapter.id) != Some(core.trust_domain.as_str()) {
+                push_side(
+                    findings,
+                    side,
+                    kgen_doc,
+                    &id_ptr,
+                    "kernel-adapter-foreign-trust-domain",
+                    "W31",
+                    format!(
+                        "`declarations.adapters.{adapter_name}.id` must lie under `spiffe://{}/` (`SPEC.md` §8.4)",
+                        core.trust_domain
+                    ),
+                );
+            }
+            if adapter.id == core.controller_spiffe_id || adapter.id == core.kernel_spiffe_id {
+                push_side(
+                    findings,
+                    side,
+                    kgen_doc,
+                    &id_ptr,
+                    "kernel-adapter-reserved-spiffe-id",
+                    "W6",
+                    format!(
+                        "`declarations.adapters.{adapter_name}.id` must be distinct from controller and kernel SPIFFE IDs (`SPEC.md` §8.4)"
+                    ),
+                );
+            }
+        }
+    }
+}
+
 fn namespace_prefix(namespaced: &str) -> &str {
     namespaced.split('/').next().unwrap_or("")
 }
@@ -1715,6 +2087,7 @@ installation:
             }),
             present_stream_stems: BTreeSet::new(),
             streams: Vec::new(),
+            ..DeclarationSet::default()
         };
 
         for &(name, lc, acc, uses_k, size, ring) in streams {
