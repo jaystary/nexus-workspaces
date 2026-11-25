@@ -58,8 +58,9 @@ use workspace_controller::identity::keycloak::{
     WORKSPACE_CONTROLLER_OWNER,
 };
 use workspace_controller::identity::{
-    ATTR_WORKSPACE_CLIENT_ROLE, CLIENT_ROLE_HUMAN_LOGIN, IdentityReconcilerConfig,
-    IdentityRuntimeConfig, KeycloakAdapterConfig, build_keycloak_identity_prune_checker,
+    ATTR_WORKSPACE_CLIENT_ROLE, CLIENT_ROLE_HUMAN_LOGIN, CLIENT_ROLE_KERNEL_EXCHANGE,
+    IdentityReconcilerConfig, IdentityRuntimeConfig, KeycloakAdapterConfig,
+    build_keycloak_identity_prune_checker,
 };
 use workspace_controller::kernel_transport::{KernelTransportConfig, encode_lowercase_hex};
 use workspace_controller::lifecycle::{
@@ -843,6 +844,44 @@ impl MockKeycloakServer {
                     ATTR_WORKSPACE_ISSUER: issuer,
                     ATTR_WORKSPACE_MANAGED_BY: WORKSPACE_CONTROLLER_OWNER,
                     ATTR_WORKSPACE_CLIENT_ROLE: CLIENT_ROLE_HUMAN_LOGIN
+                }
+            }),
+        );
+    }
+
+    fn insert_owned_kernel_exchange_client(&self, stream: &str, issuer: &str) {
+        let client_id = format!("stream-{stream}-kernel");
+        self.state.lock().unwrap().clients.insert(
+            client_id.clone(),
+            json!({
+                "id": format!("kc-kernel-{stream}"),
+                "clientId": client_id,
+                "enabled": true,
+                "publicClient": false,
+                "attributes": {
+                    ATTR_WORKSPACE_STREAM: stream,
+                    ATTR_WORKSPACE_ISSUER: issuer,
+                    ATTR_WORKSPACE_MANAGED_BY: WORKSPACE_CONTROLLER_OWNER,
+                    ATTR_WORKSPACE_CLIENT_ROLE: CLIENT_ROLE_KERNEL_EXCHANGE
+                }
+            }),
+        );
+    }
+
+    fn insert_drifted_kernel_exchange_client(&self, stream: &str, issuer: &str) {
+        let client_id = format!("stream-{stream}-kernel");
+        self.state.lock().unwrap().clients.insert(
+            client_id.clone(),
+            json!({
+                "id": format!("kc-kernel-drift-{stream}"),
+                "clientId": client_id,
+                "enabled": true,
+                "publicClient": false,
+                "attributes": {
+                    ATTR_WORKSPACE_STREAM: stream,
+                    ATTR_WORKSPACE_ISSUER: issuer,
+                    ATTR_WORKSPACE_MANAGED_BY: WORKSPACE_CONTROLLER_OWNER
+                    // `workspace.client-role` stripped
                 }
             }),
         );
@@ -2159,6 +2198,27 @@ async fn keycloak_identity_prune_checker_checks_all_three_registrations_cross_in
         )]
     );
 
+    // 3a. Only `-kernel` RFC 8693 token-exchange client exists (W5) -> blocks deletion with
+    //     distinct `-kernel` identifier!
+    kc.clear_registrations();
+    kc.insert_owned_kernel_exchange_client("atelier", own_issuer);
+    assert_eq!(
+        checker(stream.clone()).await.unwrap(),
+        Some(ObjectRef::cluster(
+            "IdentityRegistration",
+            "stream-atelier-kernel"
+        ))
+    );
+    let rep_kernel = reporter.report_stream(&stream).await.unwrap().unwrap();
+    assert!(!rep_kernel.ready_for_deletion);
+    assert_eq!(
+        rep_kernel.remaining_objects,
+        vec![ObjectRef::cluster(
+            "IdentityRegistration",
+            "stream-atelier-kernel"
+        )]
+    );
+
     // 3b. Drifted/tampered ownership markers on THIS installation's live issuer (M1) MUST fail
     //     closed with `ErrorClass::Invalid` (`identity-ownership-conflict`), NEVER return `Ok(None)`!
     kc.clear_registrations();
@@ -2193,13 +2253,24 @@ async fn keycloak_identity_prune_checker_checks_all_three_registrations_cross_in
             .contains("identity-ownership-conflict")
     );
 
-    // 4. Cross-installation realm sharing (SPEC.md §10.4): another installation's issuer owns all 3
+    kc.clear_registrations();
+    kc.insert_drifted_kernel_exchange_client("atelier", own_issuer);
+    let drift_kernel_err = checker(stream.clone()).await.unwrap_err();
+    assert_eq!(drift_kernel_err.class(), ErrorClass::Invalid);
+    assert!(
+        drift_kernel_err
+            .to_string()
+            .contains("identity-ownership-conflict")
+    );
+
+    // 4. Cross-installation realm sharing (SPEC.md §10.4): another installation's issuer owns all 4
     //    same-named objects in the shared realm -> MUST return Ok(None) and ready_for_deletion: true!
     kc.clear_registrations();
     let foreign_issuer = "https://sa.atelier.streams.other-install.example.org";
     kc.insert_owned_idp("atelier", foreign_issuer);
     kc.insert_owned_workload_client("atelier", foreign_issuer);
     kc.insert_owned_login_client("atelier", foreign_issuer);
+    kc.insert_owned_kernel_exchange_client("atelier", foreign_issuer);
     assert_eq!(checker(stream.clone()).await.unwrap(), None);
     let rep_foreign = reporter.report_stream(&stream).await.unwrap().unwrap();
     assert!(rep_foreign.ready_for_deletion);
@@ -2688,6 +2759,7 @@ async fn e2e_kernel_integrated_detach_to_tombstone_through_real_webhook_server_a
     kc.insert_owned_idp("abrechnung", own_issuer);
     kc.insert_owned_workload_client("abrechnung", own_issuer);
     kc.insert_owned_login_client("abrechnung", own_issuer);
+    kc.insert_owned_kernel_exchange_client("abrechnung", own_issuer);
 
     // `fixtures/nordwerk/streams/abrechnung.yaml` starts in `draining` (`usesKernel: true`, no incoming reaches).
     let base_draining = load_fixture_commit_files("nordwerk");
@@ -2844,6 +2916,49 @@ async fn e2e_kernel_integrated_detach_to_tombstone_through_real_webhook_server_a
             .contains("detached Stream prune verification not complete"),
         "unexpected description: {}",
         gate_blocked.description
+    );
+
+    // Step 2b (W5): Remove IdP, workload client, and login client while leaving ONLY the
+    // `stream-abrechnung-kernel` token-exchange client -> Tombstone PR MUST STILL fail closed
+    // BEFORE calling kernel Gate!
+    kc.clear_registrations();
+    kc.insert_owned_kernel_exchange_client("abrechnung", own_issuer);
+    let sha_tomb_kc_kernel_only = "abababababababababababababababababababab";
+    let kern_only_tree = git_srv
+        .state
+        .lock()
+        .unwrap()
+        .raw_files
+        .get(sha_tomb_ready)
+        .unwrap()
+        .clone();
+    git_srv.insert_commit_tree(sha_tomb_kc_kernel_only, kern_only_tree);
+    git_srv.insert_pr(21, "main", sha_detached, sha_tomb_kc_kernel_only);
+    let (code, body) = post_signed_webhook(
+        wh_addr,
+        &webhook_secret,
+        br#"{"event":"pull_request","deliveryId":"kern-2b","pullRequestNumber":21}"#,
+    )
+    .await;
+    assert_eq!(
+        code, 200,
+        "kernel-client-only tombstone blocked response: {body}"
+    );
+    assert_eq!(
+        kernel.gate_request_count(),
+        1,
+        "kernel Gate must NOT be called while stream-abrechnung-kernel remains"
+    );
+    let gate_blocked_kernel_client = git_srv
+        .latest_status_for(sha_tomb_kc_kernel_only, "workspace/gate")
+        .unwrap();
+    assert_eq!(gate_blocked_kernel_client.state, "failure");
+    assert!(
+        gate_blocked_kernel_client
+            .description
+            .contains("detached Stream prune verification not complete"),
+        "unexpected description: {}",
+        gate_blocked_kernel_client.description
     );
 
     // Step 3: Keycloak registration is removed while `Application/stream-abrechnung` STILL exists

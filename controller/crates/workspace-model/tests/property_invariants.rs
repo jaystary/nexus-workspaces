@@ -731,3 +731,214 @@ fn property_stream_and_offer_names_always_fit_kubernetes_63_byte_labels() {
     }
     assert!(OfferServiceName::parse(&"s".repeat(MAX_OFFER_SERVICE_NAME_LEN + 1)).is_err());
 }
+
+#[test]
+fn validates_optional_kernel_exchange_subject_and_rejects_standalone_or_collision() {
+    let parse_inst = |yaml: &str| {
+        let (val, spans) =
+            workspace_model::strict_yaml::parse_strict_yaml_with_spans(yaml).unwrap();
+        workspace_model::declarations::validate_installation_value(
+            &val,
+            &spans,
+            "installation.yaml",
+            workspace_model::declarations::TreeSide::Head,
+        )
+    };
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .unwrap()
+        .to_path_buf();
+    let nw_raw = std::fs::read_to_string(root.join("fixtures/nordwerk/installation.yaml")).unwrap();
+    let sa_raw =
+        std::fs::read_to_string(root.join("fixtures/standalone/installation.yaml")).unwrap();
+
+    // Valid custom distinct kernelExchangeSubject in kernel-enabled installation.
+    let valid_custom = nw_raw.replacen(
+        "workloadSubject: system:serviceaccount:default:workload",
+        "workloadSubject: system:serviceaccount:default:workload\n    kernelExchangeSubject: system:serviceaccount:app:bff",
+        1,
+    );
+    let (parsed, findings) = parse_inst(&valid_custom);
+    assert!(findings.is_empty(), "unexpected findings: {findings:?}");
+    assert_eq!(
+        parsed
+            .and_then(|i| i.installation.identity.kernel_exchange_subject)
+            .as_deref(),
+        Some("system:serviceaccount:app:bff")
+    );
+
+    // Standalone installation MUST reject kernelExchangeSubject.
+    let bad_standalone = sa_raw.replacen(
+        "groupScheme: /{factory}/{stream}/{role}",
+        "groupScheme: /{factory}/{stream}/{role}\n    kernelExchangeSubject: system:serviceaccount:app:bff",
+        1,
+    );
+    let (_, sa_findings) = parse_inst(&bad_standalone);
+    assert!(
+        sa_findings
+            .iter()
+            .any(|f| f.code == "identity-kernel-exchange-subject-without-core"),
+        "expected standalone rejection, got: {sa_findings:?}"
+    );
+
+    // Colliding explicit workloadSubject == kernelExchangeSubject MUST fail closed.
+    let colliding = nw_raw.replacen(
+        "workloadSubject: system:serviceaccount:default:workload",
+        "workloadSubject: system:serviceaccount:default:workload\n    kernelExchangeSubject: system:serviceaccount:default:workload",
+        1,
+    );
+    let (_, col_findings) = parse_inst(&colliding);
+    assert!(
+        col_findings
+            .iter()
+            .any(|f| f.code == "identity-kernel-exchange-subject-collision"),
+        "expected collision rejection, got: {col_findings:?}"
+    );
+
+    // Colliding workloadSubject with default kernelExchangeSubject MUST fail closed.
+    let default_colliding = nw_raw.replacen(
+        "workloadSubject: system:serviceaccount:default:workload",
+        "workloadSubject: system:serviceaccount:default:kernel-exchange",
+        1,
+    );
+    let (_, def_findings) = parse_inst(&default_colliding);
+    assert!(
+        def_findings
+            .iter()
+            .any(|f| f.code == "identity-kernel-exchange-subject-collision"),
+        "expected default collision rejection, got: {def_findings:?}"
+    );
+
+    // D19: installation.core.kernelAudience starting with `stream-` MUST fail closed.
+    let bad_aud = nw_raw.replacen(
+        "kernelAudience: nordwerk-kernel-api",
+        "kernelAudience: stream-versand",
+        1,
+    );
+    let (_, aud_findings) = parse_inst(&bad_aud);
+    assert!(
+        aud_findings
+            .iter()
+            .any(|f| f.code == "schema-d19-kernel-audience-stream-prefix"),
+        "expected D19 stream- prefix rejection, got: {aud_findings:?}"
+    );
+
+    // W5 PR check: Stream `<base>-kernel` colliding with `usesKernel: true` `<base>` (active or
+    // tombstoned) AND `controller.identityClientId` colliding with `stream-<name>-kernel` MUST
+    // fail closed!
+    let base_tree = build_declaration_set(
+        &["legacy"],
+        &[("versand", Lifecycle::Active, AccessMode::Gitops, true)],
+    );
+    let head_collision = build_declaration_set(
+        &["legacy"],
+        &[
+            ("versand", Lifecycle::Active, AccessMode::Gitops, true),
+            (
+                "versand-kernel",
+                Lifecycle::Active,
+                AccessMode::Gitops,
+                false,
+            ),
+        ],
+    );
+    let report =
+        validate_declaration_pr(&base_tree, &head_collision, &ValidationOptions::default());
+    assert!(
+        report
+            .iter()
+            .any(|f| f.code == "stream-kernel-client-id-collision"),
+        "expected stream-kernel-client-id-collision for active usesKernel base, got: {report:?}"
+    );
+
+    // Tombstoned `<base>` MUST also block `<base>-kernel` in kernel-enabled installations.
+    let head_tombstone_collision = build_declaration_set(
+        &["legacy"],
+        &[
+            ("versand", Lifecycle::Active, AccessMode::Gitops, true),
+            (
+                "legacy-kernel",
+                Lifecycle::Active,
+                AccessMode::Gitops,
+                false,
+            ),
+        ],
+    );
+    let tomb_report = validate_declaration_pr(
+        &base_tree,
+        &head_tombstone_collision,
+        &ValidationOptions::default(),
+    );
+    assert!(
+        tomb_report
+            .iter()
+            .any(|f| f.code == "stream-kernel-client-id-collision"),
+        "expected stream-kernel-client-id-collision for tombstoned base, got: {tomb_report:?}"
+    );
+
+    // `usesKernel: false` `<base>` does NOT own `stream-<base>-kernel`, so `<base>-kernel` is allowed.
+    let base_no_kernel = build_declaration_set(
+        &[],
+        &[("versand", Lifecycle::Active, AccessMode::Gitops, false)],
+    );
+    let head_no_kernel = build_declaration_set(
+        &[],
+        &[
+            ("versand", Lifecycle::Active, AccessMode::Gitops, false),
+            (
+                "versand-kernel",
+                Lifecycle::Active,
+                AccessMode::Gitops,
+                false,
+            ),
+        ],
+    );
+    let ok_report = validate_declaration_pr(
+        &base_no_kernel,
+        &head_no_kernel,
+        &ValidationOptions::default(),
+    );
+    assert!(
+        !ok_report
+            .iter()
+            .any(|f| f.code == "stream-kernel-client-id-collision"),
+        "usesKernel:false base must NOT collide with <base>-kernel: {ok_report:?}"
+    );
+
+    // `controller.identityClientId == stream-<name>-kernel` MUST fail closed.
+    let mut head_ctrl_collision = base_tree.clone();
+    let ctrl_inst_raw = fixture_installation_yaml().replacen(
+        "identityClientId: ctrl-client",
+        "identityClientId: stream-versand-kernel",
+        1,
+    );
+    let (ctrl_inst_val, ctrl_inst_spans) = parse_strict_yaml_with_spans(&ctrl_inst_raw).unwrap();
+    let (ctrl_inst_doc, ctrl_inst_findings) = validate_installation_value(
+        &ctrl_inst_val,
+        &ctrl_inst_spans,
+        "installation.yaml",
+        TreeSide::Head,
+    );
+    assert!(
+        ctrl_inst_findings.is_empty(),
+        "installation with stream-versand-kernel controller id must parse: {ctrl_inst_findings:?}"
+    );
+    head_ctrl_collision.installation = Some(LoadedDoc {
+        path: "installation.yaml".to_owned(),
+        doc: ctrl_inst_doc.unwrap(),
+        spans: ctrl_inst_spans,
+    });
+    let ctrl_report = validate_declaration_pr(
+        &base_tree,
+        &head_ctrl_collision,
+        &ValidationOptions::default(),
+    );
+    assert!(
+        ctrl_report
+            .iter()
+            .any(|f| f.code == "controller-client-id-collision"),
+        "expected controller-client-id-collision for stream-versand-kernel, got: {ctrl_report:?}"
+    );
+}

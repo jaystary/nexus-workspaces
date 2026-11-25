@@ -22,7 +22,8 @@ use workspace_model::declarations::InstallationSpec;
 use workspace_model::domain::StreamName;
 use workspace_model::error::Redacted;
 use workspace_model::quantities::{
-    MAX_LOGIN_REDIRECT_URIS, is_group_claim, is_login_redirect_uri, parse_pem_ca_bundle_with_limit,
+    MAX_LOGIN_REDIRECT_URIS, is_group_claim, is_kernel_audience, is_login_redirect_uri,
+    parse_pem_ca_bundle_with_limit,
 };
 
 use crate::identity::adapter::{
@@ -83,6 +84,15 @@ pub const ATTR_JWT_CREDENTIAL_SUB: &str = "jwt.credential.sub";
 /// exact subject per `federated-jwt` client (`installation.identity.workloadSubject`).
 pub const STREAM_WORKLOAD_SUBJECT: &str = "system:serviceaccount:default:workload";
 
+/// Default subject of the virtual service account whose token a Stream's RFC 8693 human
+/// token-exchange client (`stream-<name>-kernel`, `W5`) accepts *(Vorschlag)*.
+///
+/// Strictly distinct from [`STREAM_WORKLOAD_SUBJECT`] because Keycloak 26.8.2's
+/// `DefaultClientAssertionStrategy` / `DefaultAlternativeLookupProvider` resolves `federated-jwt`
+/// clients uniquely by `(jwt.credential.issuer, jwt.credential.sub)` and returns `401` if two
+/// enabled clients in the same realm share the same pair.
+pub const STREAM_KERNEL_EXCHANGE_SUBJECT: &str = "system:serviceaccount:default:kernel-exchange";
+
 /// Keycloak identity provider type that accepts a static key set (`useJwksUrl=false`), so the
 /// identity service needs no network path to a virtual API server (`SPEC.md` §5.7).
 pub const IDP_PROVIDER_ID: &str = "oidc";
@@ -113,6 +123,10 @@ pub const ATTR_WORKSPACE_CLIENT_ROLE: &str = "workspace.client-role";
 /// (`stream-<name>-login`, `SPEC.md` §§5.7, 7.1, `D19`, `W15`).
 pub const CLIENT_ROLE_HUMAN_LOGIN: &str = "human-login";
 
+/// Value of [`ATTR_WORKSPACE_CLIENT_ROLE`] on a Stream's confidential RFC 8693 human
+/// token-exchange client (`stream-<name>-kernel`, `SPEC.md` §§5.7, 7.1, `D19`, `W5`).
+pub const CLIENT_ROLE_KERNEL_EXCHANGE: &str = "kernel-token-exchange";
+
 /// Keycloak client attribute enforcing PKCE code challenge method (`S256`).
 pub const ATTR_PKCE_CODE_CHALLENGE_METHOD: &str = "pkce.code.challenge.method";
 
@@ -124,6 +138,33 @@ pub const ATTR_ACCESS_TOKEN_LIFESPAN: &str = "access.token.lifespan";
 
 /// Maximum human workspace token lifetime in seconds (`900 s` = 15 minutes, `SPEC.md` §7.1).
 pub const LOGIN_ACCESS_TOKEN_LIFESPAN_SECS: &str = "900";
+
+/// Short-lived kernel edge access-token lifetime in seconds on `stream-<name>-kernel`
+/// (`300 s` = 5 minutes, bounded within `SPEC.md` §7.1's 900 s ceiling, *(Vorschlag)*).
+pub const KERNEL_EXCHANGE_ACCESS_TOKEN_LIFESPAN_SECS: &str = "300";
+
+/// Keycloak 26.2+ client attribute enabling Standard Token Exchange (RFC 8693 V2).
+pub const ATTR_STANDARD_TOKEN_EXCHANGE_ENABLED: &str = "standard.token.exchange.enabled";
+
+/// Keycloak 26 client attribute controlling whether Standard Token Exchange may issue refresh
+/// tokens (`"NO"` disables refresh-token issuance on exchanged kernel tokens).
+pub const ATTR_STANDARD_TOKEN_EXCHANGE_REFRESH_ENABLED: &str =
+    "standard.token.exchange.enableRefreshRequestedTokenType";
+
+/// Keycloak 26 client attribute controlling whether exchanged tokens may outlive `subject_token.exp`
+/// (`"false"` caps exchanged token `exp` at `subject_token.exp`).
+pub const ATTR_STANDARD_TOKEN_EXCHANGE_ALLOW_EXPIRATION_AFTER_SUBJECT: &str =
+    "standard.token.exchange.allowTokenExpirationAfterSubjectTokenExpiration";
+
+/// Keycloak client attribute controlling whether refresh tokens are enabled at all for the client.
+pub const ATTR_USE_REFRESH_TOKENS: &str = "use.refresh.tokens";
+
+/// RFC 8693 OAuth 2.0 Token Exchange grant type URI.
+pub const RFC8693_TOKEN_EXCHANGE_GRANT_TYPE: &str =
+    "urn:ietf:params:oauth:grant-type:token-exchange";
+
+/// RFC 8693 access-token type URI used for both `subject_token_type` and `requested_token_type`.
+pub const RFC8693_ACCESS_TOKEN_TYPE: &str = "urn:ietf:params:oauth:token-type:access_token";
 
 /// Default OIDC group claim name (`installation.identity.groupClaim`).
 pub const DEFAULT_GROUP_CLAIM: &str = "groups";
@@ -142,18 +183,46 @@ pub const MAPPER_STREAM_GROUPS: &str = "stream-groups";
 /// Protocol mapper name emitting boolean `human: true` on human login tokens.
 pub const MAPPER_STREAM_HUMAN: &str = "stream-human";
 
-/// Sole Keycloak default client scope permitted on `stream-<name>-login` (`basic` emits the
-/// standard `sub` claim in Keycloak 25+/26 while blocking realm-default `roles`, `web-origins`,
-/// `kc-admin-api`, or custom kernel audience scopes from leaking under D19).
+/// Protocol mapper name on `stream-<name>-kernel` emitting `aud: <core.kernelAudience>` onto
+/// exchanged access tokens (`D19`, `W5`).
+pub const MAPPER_KERNEL_AUDIENCE: &str = "kernel-audience";
+
+/// Protocol mapper name on `stream-<name>-kernel` emitting full group paths under `roles` onto
+/// exchanged access tokens (`W5`, `nexus_v2` `edge.rs`).
+pub const MAPPER_KERNEL_ROLES: &str = "kernel-roles";
+
+/// Protocol mapper name on `stream-<name>-kernel` emitting boolean `human: true` onto exchanged
+/// access tokens (`W5`, `nexus_v2` `edge.rs`).
+pub const MAPPER_KERNEL_HUMAN: &str = "kernel-human";
+
+/// Sole Keycloak default client scope permitted on `stream-<name>-login` and
+/// `stream-<name>-kernel` (`basic` emits the standard `sub` claim in Keycloak 25+/26 while
+/// blocking realm-default `roles`, `web-origins`, `kc-admin-api`, or custom audience scopes from
+/// leaking under D19).
 pub const LOGIN_DEFAULT_CLIENT_SCOPE: &str = "basic";
 
+/// Keycloak client attribute enabling lightweight access tokens (which strips non-lightweight
+/// protocol mappers such as `kernel-audience`, `kernel-roles`, and `kernel-human`; must stay
+/// `"false"` on `stream-<name>-kernel`).
+pub const ATTR_USE_LIGHTWEIGHT_ACCESS_TOKEN: &str = "client.use.lightweight.access.token.enabled";
+
 /// Keycloak client attributes enabling alternative OAuth 2.0 grant flows (RFC 8628 Device Grant,
-/// CIBA, RFC 8693 Standard Token Exchange) that must remain disabled on controller-managed clients
-/// so PKCE `S256` and `redirectUris` cannot be bypassed.
-const FORBIDDEN_GRANT_ATTRS: [&str; 3] = [
+/// CIBA, RFC 8693 Standard Token Exchange, RFC 7523 JWT Authorization Grant) that must remain
+/// disabled on `stream-<name>` and `stream-<name>-login` so PKCE `S256`, `redirectUris`, and D19
+/// isolation cannot be bypassed.
+const FORBIDDEN_GRANT_ATTRS: [&str; 4] = [
     "oauth2.device.authorization.grant.enabled",
     "oidc.ciba.grant.enabled",
-    "standard.token.exchange.enabled",
+    ATTR_STANDARD_TOKEN_EXCHANGE_ENABLED,
+    "oauth2.jwt.authorization.grant.enabled",
+];
+
+/// Non-token-exchange alternative OAuth grant attributes that must remain disabled on
+/// `stream-<name>-kernel` (where only `standard.token.exchange.enabled` is `"true"`).
+const FORBIDDEN_KERNEL_EXCHANGE_GRANT_ATTRS: [&str; 3] = [
+    "oauth2.device.authorization.grant.enabled",
+    "oidc.ciba.grant.enabled",
+    "oauth2.jwt.authorization.grant.enabled",
 ];
 
 /// Top-level client URL fields that must remain empty/absent on controller-managed clients so
@@ -179,12 +248,20 @@ pub struct KeycloakAdapterConfig {
     /// The one virtual service-account subject each Stream's client accepts
     /// (`installation.identity.workloadSubject`).
     pub workload_subject: String,
+    /// The one virtual service-account subject each Stream's RFC 8693 human token-exchange client
+    /// (`stream-<name>-kernel`, `W5`) accepts (`installation.identity.kernelExchangeSubject`),
+    /// required to differ from `workload_subject` when `kernel_audience` is configured.
+    pub kernel_exchange_subject: String,
     /// OIDC claim name carrying group paths (`installation.identity.groupClaim`), mapped onto each
     /// Stream's public PKCE login client (`stream-<name>-login`).
     pub group_claim: String,
     /// OAuth 2.0 redirect URIs configured on each Stream's public PKCE login client
     /// (`installation.identity.loginRedirectUris`, defaulting to [`DEFAULT_LOGIN_REDIRECT_URIS`]).
     pub login_redirect_uris: Vec<String>,
+    /// Optional kernel Client API edge audience (`installation.core.kernelAudience`, `D19`, `W5`).
+    /// `None` in standalone mode (`installation.core` omitted), preventing creation of any
+    /// `stream-<name>-kernel` token-exchange client.
+    pub kernel_audience: Option<String>,
     /// Optional custom PEM CA bundle for verifying TLS certificates on `admin_url` and
     /// `token_endpoint` (`None` uses the OS platform trust store; TLS verification is never
     /// disabled).
@@ -211,11 +288,13 @@ impl KeycloakAdapterConfig {
             sa_token_path: PathBuf::from(DEFAULT_SA_TOKEN_PATH),
             client_id_template: StreamClientIdTemplate::default(),
             workload_subject: STREAM_WORKLOAD_SUBJECT.to_owned(),
+            kernel_exchange_subject: STREAM_KERNEL_EXCHANGE_SUBJECT.to_owned(),
             group_claim: DEFAULT_GROUP_CLAIM.to_owned(),
             login_redirect_uris: DEFAULT_LOGIN_REDIRECT_URIS
                 .iter()
                 .map(|uri| (*uri).to_owned())
                 .collect(),
+            kernel_audience: None,
             ca_cert_pem: None,
             request_timeout: DEFAULT_KEYCLOAK_REQUEST_TIMEOUT,
             token_refresh_margin: DEFAULT_TOKEN_REFRESH_MARGIN,
@@ -251,23 +330,35 @@ impl KeycloakAdapterConfig {
         if let Some(ref subject) = spec.identity.workload_subject {
             cfg.workload_subject.clone_from(subject);
         }
+        if let Some(ref subject) = spec.identity.kernel_exchange_subject {
+            cfg.kernel_exchange_subject.clone_from(subject);
+        }
         if let Some(ref uris) = spec.identity.login_redirect_uris {
             cfg.login_redirect_uris.clone_from(uris);
         }
         if let Some(ref ca_pem) = spec.identity.certificate_authority {
             cfg.ca_cert_pem = Some(ca_pem.as_bytes().to_vec());
         }
+        cfg.kernel_audience = spec.core.as_ref().map(|core| core.kernel_audience.clone());
         cfg
     }
 
     /// Synchronously validates every configuration field (client ID, timeouts, SA token path,
-    /// group claim, login redirect URIs, HTTPS endpoints, and optional PEM CA bundle) without
-    /// requiring an active Tokio runtime.
+    /// group claim, login redirect URIs, optional kernel audience, HTTPS endpoints, and optional
+    /// PEM CA bundle) without requiring an active Tokio runtime.
     pub fn validate(&self) -> Result<(), IdentityError> {
         validate_client_id(&self.controller_client_id, "controllerClientId")?;
         validate_workload_subject(&self.workload_subject)?;
+        validate_kernel_exchange_subject(&self.kernel_exchange_subject)?;
         validate_group_claim(&self.group_claim)?;
         validate_login_redirect_uris(&self.login_redirect_uris)?;
+        validate_optional_kernel_audience(self.kernel_audience.as_deref())?;
+        if self.kernel_audience.is_some() && self.kernel_exchange_subject == self.workload_subject {
+            return Err(IdentityError::InvalidConfig {
+                field: "kernelExchangeSubject",
+                reason: "must differ from workloadSubject so Keycloak federated-jwt lookup stays unambiguous",
+            });
+        }
         if self.request_timeout.is_zero() {
             return Err(IdentityError::InvalidConfig {
                 field: "requestTimeout",
@@ -317,8 +408,10 @@ impl fmt::Debug for KeycloakAdapterConfig {
             .field("sa_token_path", &self.sa_token_path)
             .field("client_id_template", &self.client_id_template)
             .field("workload_subject", &self.workload_subject)
+            .field("kernel_exchange_subject", &self.kernel_exchange_subject)
             .field("group_claim", &self.group_claim)
             .field("login_redirect_uris", &self.login_redirect_uris)
+            .field("kernel_audience", &self.kernel_audience)
             .field("has_custom_ca", &self.ca_cert_pem.is_some())
             .field("request_timeout", &self.request_timeout)
             .finish()
@@ -356,8 +449,10 @@ pub struct KeycloakIdentityAdapter {
     sa_token_path: PathBuf,
     client_id_template: StreamClientIdTemplate,
     workload_subject: String,
+    kernel_exchange_subject: String,
     group_claim: String,
     login_redirect_uris: Vec<String>,
+    kernel_audience: Option<String>,
     request_timeout: Duration,
     token_refresh_margin: Duration,
     token_cache: Mutex<Option<CachedAdminToken>>,
@@ -383,8 +478,18 @@ impl KeycloakIdentityAdapter {
     pub fn new(config: KeycloakAdapterConfig) -> Result<Self, IdentityError> {
         validate_client_id(&config.controller_client_id, "controllerClientId")?;
         validate_workload_subject(&config.workload_subject)?;
+        validate_kernel_exchange_subject(&config.kernel_exchange_subject)?;
         validate_group_claim(&config.group_claim)?;
         validate_login_redirect_uris(&config.login_redirect_uris)?;
+        validate_optional_kernel_audience(config.kernel_audience.as_deref())?;
+        if config.kernel_audience.is_some()
+            && config.kernel_exchange_subject == config.workload_subject
+        {
+            return Err(IdentityError::InvalidConfig {
+                field: "kernelExchangeSubject",
+                reason: "must differ from workloadSubject so Keycloak federated-jwt lookup stays unambiguous",
+            });
+        }
 
         if config.request_timeout.is_zero() {
             return Err(IdentityError::InvalidConfig {
@@ -440,8 +545,10 @@ impl KeycloakIdentityAdapter {
             sa_token_path: config.sa_token_path,
             client_id_template: config.client_id_template,
             workload_subject: config.workload_subject,
+            kernel_exchange_subject: config.kernel_exchange_subject,
             group_claim: config.group_claim,
             login_redirect_uris: config.login_redirect_uris,
+            kernel_audience: config.kernel_audience,
             request_timeout: config.request_timeout,
             token_refresh_margin: config.token_refresh_margin,
             token_cache: Mutex::new(None),
@@ -460,6 +567,13 @@ impl KeycloakIdentityAdapter {
     #[must_use]
     pub fn stream_login_client_id(&self, stream: &StreamName) -> String {
         self.client_id_template.render_login(stream)
+    }
+
+    /// Renders the Keycloak confidential RFC 8693 human token-exchange `clientId`
+    /// (`stream-<name>-kernel`) bound exclusively to `stream` (`W5`, `D19`).
+    #[must_use]
+    pub fn stream_kernel_exchange_client_id(&self, stream: &StreamName) -> String {
+        self.client_id_template.render_kernel_exchange(stream)
     }
 
     /// Clears the in-memory short-lived admin bearer token cache.
@@ -1036,19 +1150,25 @@ impl KeycloakIdentityAdapter {
         Ok(changed)
     }
 
-    /// Reads the Stream's identity provider, workload client, and human PKCE login client,
-    /// refusing ANY of them when it is not owned by workspace-controller for this exact
-    /// `(stream, issuer)` pair and expected client role (prevents hijacking unmanaged objects,
-    /// prevents `stream-<name>` vs `stream-<other>-login` collisions, and isolates installations
+    /// Reads the Stream's identity provider, workload client, public PKCE human login client, and
+    /// confidential RFC 8693 kernel token-exchange client, refusing ANY of them when it is not
+    /// owned by workspace-controller for this exact `(stream, issuer)` pair and expected client
+    /// role (prevents hijacking unmanaged objects, prevents `stream-<name>` vs
+    /// `stream-<other>-login` / `stream-<other>-kernel` collisions, and isolates installations
     /// sharing a realm during §10.4 Stream moves).
     async fn find_owned_registration(
         &self,
         workload_name: &str,
         login_name: &str,
+        kernel_exchange_name: &str,
         stream: &StreamName,
         issuer: &StreamSaIssuer,
+        want_kernel_exchange: bool,
     ) -> Result<OwnedStreamRegistration, IdentityError> {
-        if workload_name == self.controller_client_id || login_name == self.controller_client_id {
+        if workload_name == self.controller_client_id
+            || login_name == self.controller_client_id
+            || kernel_exchange_name == self.controller_client_id
+        {
             return Err(IdentityError::OwnershipConflict {
                 stream: stream.as_str().to_owned(),
             });
@@ -1056,6 +1176,7 @@ impl KeycloakIdentityAdapter {
         let idp = self.find_idp(workload_name).await?;
         let workload_client = self.find_client_by_id(workload_name).await?;
         let login_client = self.find_client_by_id(login_name).await?;
+        let mut kernel_exchange_client = self.find_client_by_id(kernel_exchange_name).await?;
         if let Some(ref obj) = idp {
             verify_idp_ownership(obj, stream, issuer)?;
         }
@@ -1065,23 +1186,50 @@ impl KeycloakIdentityAdapter {
         if let Some(ref obj) = login_client {
             verify_login_client_ownership(obj, stream, issuer)?;
         }
+        if let Some(ref obj) = kernel_exchange_client {
+            match verify_kernel_exchange_client_ownership(obj, stream, issuer) {
+                Ok(()) => {}
+                Err(err) => {
+                    // When this Stream does NOT require a `-kernel` exchange client (standalone
+                    // mode, `usesKernel: false`, or detach cleanup), do not collide with a
+                    // controller-managed sibling Stream whose own name happens to be
+                    // `<stream>-kernel` (whose workload client carries its own stream/issuer and
+                    // no `workspace.client-role`). All unmanaged, tampered, or same-Stream foreign
+                    // objects still fail closed.
+                    let is_sibling_workload = !want_kernel_exchange
+                        && is_controller_owned_sibling_workload(
+                            obj,
+                            stream,
+                            issuer,
+                            kernel_exchange_name,
+                            &self.client_id_template,
+                        );
+                    if is_sibling_workload {
+                        kernel_exchange_client = None;
+                    } else {
+                        return Err(err);
+                    }
+                }
+            }
+        }
         Ok(OwnedStreamRegistration {
             idp,
             workload_client,
             login_client,
+            kernel_exchange_client,
         })
     }
 
-    /// Read-only probe inspecting all three Keycloak objects belonging to `stream` (`stream-<name>`
-    /// IdP, `stream-<name>` workload client, and `stream-<name>-login` PKCE login client) for
-    /// `issuer`.
+    /// Read-only probe inspecting all four Keycloak objects belonging to `stream` (`stream-<name>`
+    /// IdP, `stream-<name>` workload client, `stream-<name>-login` PKCE login client, and
+    /// `stream-<name>-kernel` RFC 8693 kernel token-exchange client) for `issuer`.
     ///
     /// - Returns `Ok(Some(id))` naming the remaining owned registration (`stream-<name>` if the
-    ///   IdP or workload client remains, or `stream-<name>-login` if only the login client
-    ///   remains).
-    /// - Returns `Ok(None)` when all three are absent or belong cleanly to a different
+    ///   IdP or workload client remains, `stream-<name>-login` if only the login client remains,
+    ///   or `stream-<name>-kernel` if only the kernel token-exchange client remains).
+    /// - Returns `Ok(None)` when all four are absent or belong cleanly to a different
     ///   installation's issuer in a shared realm (`SPEC.md` §10.4).
-    /// - Fails closed with [`IdentityError::OwnershipConflict`] if any of the three objects still
+    /// - Fails closed with [`IdentityError::OwnershipConflict`] if any of the four objects still
     ///   carries *this* installation's `issuer` while its ownership markers drifted/were stripped
     ///   (matching `delete_stream_client_jwks` so Gate never passes a tombstone PR while our
     ///   issuer remains live in Keycloak).
@@ -1092,6 +1240,7 @@ impl KeycloakIdentityAdapter {
     ) -> Result<Option<String>, IdentityError> {
         let workload_name = self.stream_client_id(stream);
         let login_name = self.stream_login_client_id(stream);
+        let kernel_exchange_name = self.stream_kernel_exchange_client_id(stream);
 
         let idp_owned = match self.find_idp(&workload_name).await? {
             Some(obj) => match verify_idp_ownership(&obj, stream, issuer) {
@@ -1147,10 +1296,30 @@ impl KeycloakIdentityAdapter {
             None => false,
         };
 
+        let kernel_exchange_owned = match self.find_client_by_id(&kernel_exchange_name).await? {
+            Some(obj) => match verify_kernel_exchange_client_ownership(&obj, stream, issuer) {
+                Ok(()) => true,
+                Err(err) => {
+                    let obj_issuer = obj
+                        .get("attributes")
+                        .and_then(Value::as_object)
+                        .and_then(|a| a.get(ATTR_WORKSPACE_ISSUER))
+                        .and_then(Value::as_str);
+                    if obj_issuer == Some(issuer.as_str()) {
+                        return Err(err);
+                    }
+                    false
+                }
+            },
+            None => false,
+        };
+
         if idp_owned || workload_owned {
             Ok(Some(workload_name))
         } else if login_owned {
             Ok(Some(login_name))
+        } else if kernel_exchange_owned {
+            Ok(Some(kernel_exchange_name))
         } else {
             Ok(None)
         }
@@ -1161,6 +1330,7 @@ struct OwnedStreamRegistration {
     idp: Option<Map<String, Value>>,
     workload_client: Option<Map<String, Value>>,
     login_client: Option<Map<String, Value>>,
+    kernel_exchange_client: Option<Map<String, Value>>,
 }
 
 impl IdentityAdapter for KeycloakIdentityAdapter {
@@ -1169,23 +1339,36 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
         stream: &StreamName,
         issuer: &StreamSaIssuer,
         jwks: &PublicJwks,
+        uses_kernel: bool,
     ) -> Result<UpsertOutcome, IdentityError> {
         // One base name per Stream: the workload client id is also the alias of its identity
-        // provider, and `<workload>-login` is its paired public PKCE human login client.
+        // provider, `<workload>-login` is its paired public PKCE human login client, and
+        // `<workload>-kernel` is its conditional RFC 8693 human token-exchange client (`W5`).
         let workload_name = self.stream_client_id(stream);
         let login_name = self.stream_login_client_id(stream);
+        let kernel_exchange_name = self.stream_kernel_exchange_client_id(stream);
+        let desired_kernel_audience = uses_kernel
+            .then_some(())
+            .and(self.kernel_audience.as_deref());
         // Defense in depth: re-serialize canonical validated public JWKS.
         let canonical_jwks = jwks.to_canonical_json()?;
         let reg = self
-            .find_owned_registration(&workload_name, &login_name, stream, issuer)
+            .find_owned_registration(
+                &workload_name,
+                &login_name,
+                &kernel_exchange_name,
+                stream,
+                issuer,
+                desired_kernel_audience.is_some(),
+            )
             .await?;
 
         // shortcut: the Keycloak Admin REST API exposes no optimistic-concurrency ETag, and an
-        // upsert across IdP + workload client + login client/mappers can outlast `serve.rs`
-        // `WORKER_STEPDOWN_TIMEOUT` (2 s), so a step-down can abort it between writes. Each write
-        // is idempotent and the next pass re-reads all objects, so an aborted upsert or delete is
-        // resumed and two leaders writing at once converge to the same state; replace with ETags
-        // if Keycloak offers them.
+        // upsert across IdP + workload client + login client + kernel exchange client/mappers can
+        // outlast `serve.rs` `WORKER_STEPDOWN_TIMEOUT` (2 s), so a step-down can abort it between
+        // writes. Each write is idempotent and the next pass re-reads all objects, so an aborted
+        // upsert or delete is resumed and two leaders writing at once converge to the same state;
+        // replace with ETags if Keycloak offers them.
         let idp_outcome = match reg.idp {
             None => {
                 let mut obj = Map::new();
@@ -1357,15 +1540,150 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
             }
         };
 
-        Ok(match (idp_outcome, workload_outcome, login_outcome) {
-            (UpsertOutcome::Created, _, _)
-            | (_, UpsertOutcome::Created, _)
-            | (_, _, UpsertOutcome::Created) => UpsertOutcome::Created,
-            (UpsertOutcome::Updated, _, _)
-            | (_, UpsertOutcome::Updated, _)
-            | (_, _, UpsertOutcome::Updated) => UpsertOutcome::Updated,
-            _ => UpsertOutcome::Unchanged,
-        })
+        let kernel_exchange_outcome = match (desired_kernel_audience, reg.kernel_exchange_client) {
+            (Some(kernel_aud), None) => {
+                let desired_ke_mappers = desired_kernel_exchange_protocol_mappers(kernel_aud);
+                let mut obj = Map::new();
+                apply_managed_kernel_exchange_client_fields(
+                    &mut obj,
+                    &kernel_exchange_name,
+                    &workload_name,
+                    &self.kernel_exchange_subject,
+                    stream,
+                    issuer,
+                );
+                obj.insert(
+                    "defaultClientScopes".to_owned(),
+                    Value::Array(vec![Value::String(LOGIN_DEFAULT_CLIENT_SCOPE.to_owned())]),
+                );
+                obj.insert("optionalClientScopes".to_owned(), Value::Array(Vec::new()));
+                obj.insert(
+                    "protocolMappers".to_owned(),
+                    Value::Array(
+                        desired_ke_mappers
+                            .iter()
+                            .map(|m| Value::Object(m.to_json_map()))
+                            .collect(),
+                    ),
+                );
+                let path = format!("{}/clients", self.admin_base_path);
+                self.write_admin_object(
+                    http::Method::POST,
+                    &path,
+                    obj,
+                    "create_kernel_exchange_client",
+                )
+                .await?;
+                UpsertOutcome::Created
+            }
+            (Some(kernel_aud), Some(mut obj)) => {
+                let desired_ke_mappers = desired_kernel_exchange_protocol_mappers(kernel_aud);
+                let fields_match = kernel_exchange_client_matches_desired(
+                    &obj,
+                    &kernel_exchange_name,
+                    &workload_name,
+                    &self.kernel_exchange_subject,
+                    stream,
+                    issuer,
+                );
+                let scopes_match_from_list = login_client_scopes_match_desired(&obj);
+                let mappers_match = if let Some(arr) =
+                    obj.get("protocolMappers").and_then(Value::as_array)
+                {
+                    protocol_mappers_match_desired(arr, &desired_ke_mappers)
+                } else {
+                    let internal_id =
+                        extract_safe_client_uuid(&obj, "list_kernel_exchange_protocol_mappers")?;
+                    let fetched = self.list_client_protocol_mappers(&internal_id).await?;
+                    let fetched_values: Vec<Value> =
+                        fetched.into_iter().map(Value::Object).collect();
+                    protocol_mappers_match_desired(&fetched_values, &desired_ke_mappers)
+                };
+
+                if fields_match && mappers_match && scopes_match_from_list == Some(true) {
+                    UpsertOutcome::Unchanged
+                } else {
+                    let internal_id =
+                        extract_safe_client_uuid(&obj, "update_kernel_exchange_client")?;
+                    let mut mutated = false;
+                    if !fields_match {
+                        apply_managed_kernel_exchange_client_fields(
+                            &mut obj,
+                            &kernel_exchange_name,
+                            &workload_name,
+                            &self.kernel_exchange_subject,
+                            stream,
+                            issuer,
+                        );
+                        obj.remove("protocolMappers");
+                        obj.remove("defaultClientScopes");
+                        obj.remove("optionalClientScopes");
+                        let path = format!(
+                            "{}/clients/{}",
+                            self.admin_base_path,
+                            percent_encode_component(&internal_id),
+                        );
+                        self.write_admin_object(
+                            http::Method::PUT,
+                            &path,
+                            obj,
+                            "update_kernel_exchange_client",
+                        )
+                        .await?;
+                        mutated = true;
+                    }
+                    if !mappers_match {
+                        self.reconcile_login_protocol_mappers(&internal_id, &desired_ke_mappers)
+                            .await?;
+                        mutated = true;
+                    }
+                    if scopes_match_from_list != Some(true)
+                        && self.reconcile_login_client_scopes(&internal_id).await?
+                    {
+                        mutated = true;
+                    }
+                    if mutated {
+                        UpsertOutcome::Updated
+                    } else {
+                        UpsertOutcome::Unchanged
+                    }
+                }
+            }
+            (None, Some(obj)) => {
+                // Stream switched `usesKernel: true -> false` (or installation dropped `core`):
+                // cleanly remove the owned token-exchange client while preserving `stream-<name>`
+                // and `stream-<name>-login`.
+                let internal_id = extract_safe_client_uuid(&obj, "delete_kernel_exchange_client")?;
+                let path = format!(
+                    "{}/clients/{}",
+                    self.admin_base_path,
+                    percent_encode_component(&internal_id),
+                );
+                self.delete_admin_object(&path, "delete_kernel_exchange_client")
+                    .await?;
+                UpsertOutcome::Updated
+            }
+            (None, None) => UpsertOutcome::Unchanged,
+        };
+
+        Ok(
+            match (
+                idp_outcome,
+                workload_outcome,
+                login_outcome,
+                kernel_exchange_outcome,
+            ) {
+                (UpsertOutcome::Created, _, _, _)
+                | (_, UpsertOutcome::Created, _, _)
+                | (_, _, UpsertOutcome::Created, _)
+                | (_, _, _, UpsertOutcome::Created) => UpsertOutcome::Created,
+                (UpsertOutcome::Updated, _, _, _)
+                | (_, UpsertOutcome::Updated, _, _)
+                | (_, _, UpsertOutcome::Updated, _)
+                | (_, _, _, UpsertOutcome::Updated) => UpsertOutcome::Updated,
+                _ => UpsertOutcome::Unchanged,
+            },
+        )
     }
 
     async fn delete_stream_client_jwks(
@@ -1375,13 +1693,26 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
     ) -> Result<DeleteOutcome, IdentityError> {
         let workload_name = self.stream_client_id(stream);
         let login_name = self.stream_login_client_id(stream);
+        let kernel_exchange_name = self.stream_kernel_exchange_client_id(stream);
         let reg = self
-            .find_owned_registration(&workload_name, &login_name, stream, issuer)
+            .find_owned_registration(
+                &workload_name,
+                &login_name,
+                &kernel_exchange_name,
+                stream,
+                issuer,
+                false,
+            )
             .await?;
-        if reg.idp.is_none() && reg.workload_client.is_none() && reg.login_client.is_none() {
+        if reg.idp.is_none()
+            && reg.workload_client.is_none()
+            && reg.login_client.is_none()
+            && reg.kernel_exchange_client.is_none()
+        {
             return Ok(DeleteOutcome::NotFound);
         }
-        // Clients first: without them neither workload assertions nor human logins are accepted.
+        // Clients first: without them neither workload assertions, human logins, nor kernel token
+        // exchanges are accepted.
         if let Some(obj) = reg.workload_client {
             let internal_id = extract_safe_client_uuid(&obj, "delete_client")?;
             let path = format!(
@@ -1399,6 +1730,16 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
                 percent_encode_component(&internal_id),
             );
             self.delete_admin_object(&path, "delete_login_client")
+                .await?;
+        }
+        if let Some(obj) = reg.kernel_exchange_client {
+            let internal_id = extract_safe_client_uuid(&obj, "delete_kernel_exchange_client")?;
+            let path = format!(
+                "{}/clients/{}",
+                self.admin_base_path,
+                percent_encode_component(&internal_id),
+            );
+            self.delete_admin_object(&path, "delete_kernel_exchange_client")
                 .await?;
         }
         if reg.idp.is_some() {
@@ -1618,6 +1959,162 @@ fn desired_login_protocol_mappers(
     ]
 }
 
+/// Top-level fields and `attributes` of a Stream's confidential RFC 8693 human token-exchange
+/// client representation (`stream-<name>-kernel`, `SPEC.md` §§5.7, 7.1, `D19`, `W5`).
+type KernelExchangeClientFields = ([(&'static str, Value); 12], [(&'static str, String); 9]);
+
+/// Desired top-level fields and `attributes` of a Stream's confidential RFC 8693 human
+/// token-exchange client (`stream-<name>-kernel`, `SPEC.md` §§5.7, 7.1, `D19`, `W5`).
+fn desired_kernel_exchange_client_fields(
+    kernel_client_id: &str,
+    idp_alias: &str,
+    subject: &str,
+    stream: &StreamName,
+    issuer: &StreamSaIssuer,
+) -> KernelExchangeClientFields {
+    (
+        [
+            ("clientId", Value::String(kernel_client_id.to_owned())),
+            ("protocol", Value::String("openid-connect".to_owned())),
+            ("enabled", Value::Bool(true)),
+            ("publicClient", Value::Bool(false)),
+            ("standardFlowEnabled", Value::Bool(false)),
+            ("implicitFlowEnabled", Value::Bool(false)),
+            ("directAccessGrantsEnabled", Value::Bool(false)),
+            // CRITICAL: `serviceAccountsEnabled: false` ensures `grant_type=client_credentials`
+            // can never mint a `human: true` kernel token without a human `subject_token`.
+            ("serviceAccountsEnabled", Value::Bool(false)),
+            ("bearerOnly", Value::Bool(false)),
+            ("consentRequired", Value::Bool(false)),
+            ("fullScopeAllowed", Value::Bool(false)),
+            (
+                "clientAuthenticatorType",
+                Value::String(FEDERATED_JWT_AUTHENTICATOR.to_owned()),
+            ),
+        ],
+        [
+            (ATTR_JWT_CREDENTIAL_ISSUER, idp_alias.to_owned()),
+            (ATTR_JWT_CREDENTIAL_SUB, subject.to_owned()),
+            (ATTR_STANDARD_TOKEN_EXCHANGE_ENABLED, "true".to_owned()),
+            (ATTR_USE_REFRESH_TOKENS, "false".to_owned()),
+            (
+                ATTR_ACCESS_TOKEN_LIFESPAN,
+                KERNEL_EXCHANGE_ACCESS_TOKEN_LIFESPAN_SECS.to_owned(),
+            ),
+            (
+                ATTR_WORKSPACE_MANAGED_BY,
+                WORKSPACE_CONTROLLER_OWNER.to_owned(),
+            ),
+            (ATTR_WORKSPACE_STREAM, stream.as_str().to_owned()),
+            (ATTR_WORKSPACE_ISSUER, issuer.as_str().to_owned()),
+            (
+                ATTR_WORKSPACE_CLIENT_ROLE,
+                CLIENT_ROLE_KERNEL_EXCHANGE.to_owned(),
+            ),
+        ],
+    )
+}
+
+/// Desired three protocol mappers for `stream-<name>-kernel` (`D19`, `W5`, `SPEC.md` §§5.7, 7.1):
+/// 1. `kernel-audience`: maps `aud: <core.kernelAudience>` onto exchanged access tokens (never
+///    `stream-<name>`, and never `included.client.audience`).
+/// 2. `kernel-roles`: maps full group paths into `roles` on exchanged access tokens (matching
+///    `nexus_v2` `edge.rs`).
+/// 3. `kernel-human`: emits JSON boolean `human: true` on exchanged access tokens (matching
+///    `nexus_v2` `edge.rs`).
+fn desired_kernel_exchange_protocol_mappers(kernel_audience: &str) -> [DesiredProtocolMapper; 3] {
+    [
+        DesiredProtocolMapper {
+            name: MAPPER_KERNEL_AUDIENCE,
+            protocol: "openid-connect",
+            protocol_mapper: "oidc-audience-mapper",
+            config: vec![
+                ("included.custom.audience", kernel_audience.to_owned()),
+                ("id.token.claim", "false".to_owned()),
+                ("access.token.claim", "true".to_owned()),
+                ("lightweight.claim", "false".to_owned()),
+            ],
+        },
+        DesiredProtocolMapper {
+            name: MAPPER_KERNEL_ROLES,
+            protocol: "openid-connect",
+            protocol_mapper: "oidc-group-membership-mapper",
+            config: vec![
+                ("claim.name", "roles".to_owned()),
+                ("full.path", "true".to_owned()),
+                ("id.token.claim", "false".to_owned()),
+                ("access.token.claim", "true".to_owned()),
+                ("userinfo.token.claim", "false".to_owned()),
+            ],
+        },
+        DesiredProtocolMapper {
+            name: MAPPER_KERNEL_HUMAN,
+            protocol: "openid-connect",
+            protocol_mapper: "oidc-hardcoded-claim-mapper",
+            config: vec![
+                ("claim.name", "human".to_owned()),
+                ("claim.value", "true".to_owned()),
+                ("jsonType.label", "boolean".to_owned()),
+                ("id.token.claim", "false".to_owned()),
+                ("access.token.claim", "true".to_owned()),
+                ("userinfo.token.claim", "false".to_owned()),
+            ],
+        },
+    ]
+}
+
+fn apply_managed_kernel_exchange_client_fields(
+    obj: &mut Map<String, Value>,
+    kernel_client_id: &str,
+    idp_alias: &str,
+    subject: &str,
+    stream: &StreamName,
+    issuer: &StreamSaIssuer,
+) {
+    // Keycloak returns a generated `secret` on every confidential client and refuses it while the
+    // authenticator is `federated-jwt` (U5); never send it back (SPEC.md §5.7, W5, W16).
+    obj.remove("secret");
+    let (fields, attributes) =
+        desired_kernel_exchange_client_fields(kernel_client_id, idp_alias, subject, stream, issuer);
+    for (key, value) in fields {
+        obj.insert(key.to_owned(), value);
+    }
+    // Reset authorizationServicesEnabled explicitly so disabling serviceAccountsEnabled on drift
+    // repair is never rejected by Keycloak (`400`: authorization services require service accounts).
+    obj.insert(
+        "authorizationServicesEnabled".to_owned(),
+        Value::Bool(false),
+    );
+    obj.insert("redirectUris".to_owned(), Value::Array(Vec::new()));
+    obj.insert("webOrigins".to_owned(), Value::Array(Vec::new()));
+    for url_key in EMPTY_CLIENT_URL_FIELDS {
+        obj.insert(url_key.to_owned(), Value::String(String::new()));
+    }
+    let mut attrs = match obj.remove("attributes") {
+        Some(Value::Object(existing)) => existing,
+        _ => Map::new(),
+    };
+    for (key, value) in attributes {
+        attrs.insert(key.to_owned(), Value::String(value));
+    }
+    attrs.insert(
+        ATTR_STANDARD_TOKEN_EXCHANGE_REFRESH_ENABLED.to_owned(),
+        Value::String("NO".to_owned()),
+    );
+    attrs.insert(
+        ATTR_STANDARD_TOKEN_EXCHANGE_ALLOW_EXPIRATION_AFTER_SUBJECT.to_owned(),
+        Value::String("false".to_owned()),
+    );
+    attrs.insert(
+        ATTR_USE_LIGHTWEIGHT_ACCESS_TOKEN.to_owned(),
+        Value::String("false".to_owned()),
+    );
+    for grant_attr in FORBIDDEN_KERNEL_EXCHANGE_GRANT_ATTRS {
+        attrs.insert(grant_attr.to_owned(), Value::String("false".to_owned()));
+    }
+    obj.insert("attributes".to_owned(), Value::Object(attrs));
+}
+
 fn apply_managed_login_client_fields(
     obj: &mut Map<String, Value>,
     login_client_id: &str,
@@ -1750,7 +2247,7 @@ fn verify_workload_client_ownership(
     if attrs
         .and_then(|a| a.get(ATTR_WORKSPACE_CLIENT_ROLE))
         .and_then(Value::as_str)
-        == Some(CLIENT_ROLE_HUMAN_LOGIN)
+        .is_some_and(|role| !role.is_empty())
     {
         return Err(IdentityError::OwnershipConflict {
             stream: stream.as_str().to_owned(),
@@ -1778,6 +2275,49 @@ fn verify_login_client_ownership(
     Ok(())
 }
 
+fn verify_kernel_exchange_client_ownership(
+    obj: &Map<String, Value>,
+    stream: &StreamName,
+    issuer: &StreamSaIssuer,
+) -> Result<(), IdentityError> {
+    let attrs = obj.get("attributes").and_then(Value::as_object);
+    verify_markers(attrs, ATTR_WORKSPACE_ISSUER, stream, issuer)?;
+    if attrs
+        .and_then(|a| a.get(ATTR_WORKSPACE_CLIENT_ROLE))
+        .and_then(Value::as_str)
+        != Some(CLIENT_ROLE_KERNEL_EXCHANGE)
+    {
+        return Err(IdentityError::OwnershipConflict {
+            stream: stream.as_str().to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Returns `true` iff `obj` is a controller-owned workload client belonging to a different sibling
+/// Stream (e.g., Stream `alpha-kernel`'s own workload client `stream-alpha-kernel` inspected while
+/// Stream `alpha` has `usesKernel: false` or is detaching).
+fn is_controller_owned_sibling_workload(
+    obj: &Map<String, Value>,
+    stream: &StreamName,
+    issuer: &StreamSaIssuer,
+    kernel_exchange_name: &str,
+    template: &StreamClientIdTemplate,
+) -> bool {
+    let Some(attrs) = obj.get("attributes").and_then(Value::as_object) else {
+        return false;
+    };
+    let get = |key: &str| attrs.get(key).and_then(Value::as_str);
+    get(ATTR_WORKSPACE_MANAGED_BY) == Some(WORKSPACE_CONTROLLER_OWNER)
+        && get(ATTR_WORKSPACE_STREAM).is_some_and(|s| {
+            s != stream.as_str()
+                && StreamName::parse(s)
+                    .is_ok_and(|sib| template.render(&sib) == kernel_exchange_name)
+        })
+        && get(ATTR_WORKSPACE_ISSUER).is_some_and(|i| i != issuer.as_str())
+        && get(ATTR_WORKSPACE_CLIENT_ROLE).is_none_or(str::is_empty)
+}
+
 fn verify_idp_ownership(
     obj: &Map<String, Value>,
     stream: &StreamName,
@@ -1795,6 +2335,80 @@ fn forbidden_grants_disabled(attrs: Option<&Map<String, Value>>) -> bool {
             Some(Value::String(v)) => v == "false",
             Some(_) => false,
         })
+}
+
+fn forbidden_kernel_exchange_grants_disabled(attrs: Option<&Map<String, Value>>) -> bool {
+    FORBIDDEN_KERNEL_EXCHANGE_GRANT_ATTRS
+        .iter()
+        .all(|key| match attrs.and_then(|a| a.get(*key)) {
+            None | Some(Value::Null) => true,
+            Some(Value::String(v)) => v == "false",
+            Some(_) => false,
+        })
+}
+
+fn optional_empty_string_array(obj: &Map<String, Value>, key: &str) -> bool {
+    match obj.get(key) {
+        None | Some(Value::Null) => true,
+        Some(Value::Array(arr)) => arr.is_empty(),
+        Some(_) => false,
+    }
+}
+
+fn kernel_exchange_client_matches_desired(
+    obj: &Map<String, Value>,
+    kernel_client_id: &str,
+    idp_alias: &str,
+    subject: &str,
+    stream: &StreamName,
+    issuer: &StreamSaIssuer,
+) -> bool {
+    let (fields, attributes) =
+        desired_kernel_exchange_client_fields(kernel_client_id, idp_alias, subject, stream, issuer);
+    let attrs = obj.get("attributes").and_then(Value::as_object);
+    if !fields
+        .iter()
+        .all(|(key, value)| obj.get(*key) == Some(value))
+    {
+        return false;
+    }
+    if !attributes.iter().all(|(key, value)| {
+        attrs.and_then(|a| a.get(*key)).and_then(Value::as_str) == Some(value.as_str())
+    }) {
+        return false;
+    }
+    // Keycloak 26.8.2 (`OIDCAdvancedConfigWrapper`) treats null/absent refresh mode as `NO` and
+    // null/absent expiration-after-subject as `false`; any other value triggers drift repair.
+    let refresh_disabled =
+        match attrs.and_then(|a| a.get(ATTR_STANDARD_TOKEN_EXCHANGE_REFRESH_ENABLED)) {
+            None | Some(Value::Null) => true,
+            Some(Value::String(v)) => v == "NO",
+            Some(_) => false,
+        };
+    let expiration_capped = match attrs
+        .and_then(|a| a.get(ATTR_STANDARD_TOKEN_EXCHANGE_ALLOW_EXPIRATION_AFTER_SUBJECT))
+    {
+        None | Some(Value::Null) => true,
+        Some(Value::String(v)) => v == "false",
+        Some(_) => false,
+    };
+    let lightweight_disabled = match attrs.and_then(|a| a.get(ATTR_USE_LIGHTWEIGHT_ACCESS_TOKEN)) {
+        None | Some(Value::Null) => true,
+        Some(Value::String(v)) => v == "false",
+        Some(_) => false,
+    };
+    let authz_services_disabled = matches!(
+        obj.get("authorizationServicesEnabled"),
+        None | Some(Value::Null) | Some(Value::Bool(false))
+    );
+    refresh_disabled
+        && expiration_capped
+        && lightweight_disabled
+        && authz_services_disabled
+        && forbidden_kernel_exchange_grants_disabled(attrs)
+        && client_urls_empty(obj)
+        && optional_empty_string_array(obj, "redirectUris")
+        && optional_empty_string_array(obj, "webOrigins")
 }
 
 fn client_urls_empty(obj: &Map<String, Value>) -> bool {
@@ -1892,8 +2506,9 @@ fn single_protocol_mapper_matches(
         return false;
     }
     // D19 guard: never allow an injected `included.client.audience` alongside custom audience
-    // (reject both non-empty strings and unexpected non-string JSON types).
-    if desired.name == MAPPER_STREAM_AUDIENCE {
+    // (reject both non-empty strings and unexpected non-string JSON types) on either login or
+    // kernel exchange audience mappers.
+    if desired.name == MAPPER_STREAM_AUDIENCE || desired.name == MAPPER_KERNEL_AUDIENCE {
         match cfg.get("included.client.audience") {
             None | Some(Value::Null) => {}
             Some(Value::String(v)) if v.is_empty() => {}
@@ -2110,6 +2725,36 @@ fn validate_workload_subject(value: &str) -> Result<(), IdentityError> {
             reason: "must be system:serviceaccount:<namespace>:<name> outside kube-system",
         })
     }
+}
+
+fn validate_kernel_exchange_subject(value: &str) -> Result<(), IdentityError> {
+    if workspace_model::quantities::is_workload_subject(value) {
+        Ok(())
+    } else {
+        Err(IdentityError::InvalidConfig {
+            field: "kernelExchangeSubject",
+            reason: "must be system:serviceaccount:<namespace>:<name> outside kube-system",
+        })
+    }
+}
+
+fn validate_optional_kernel_audience(value: Option<&str>) -> Result<(), IdentityError> {
+    let Some(aud) = value else {
+        return Ok(());
+    };
+    if !is_kernel_audience(aud) {
+        return Err(IdentityError::InvalidConfig {
+            field: "kernelAudience",
+            reason: "must match allowed kernel audience syntax (1..=256 characters of [A-Za-z0-9._:@/-])",
+        });
+    }
+    if aud.starts_with("stream-") {
+        return Err(IdentityError::InvalidConfig {
+            field: "kernelAudience",
+            reason: "D19 violation: kernelAudience must never start with `stream-`",
+        });
+    }
+    Ok(())
 }
 
 fn validate_group_claim(value: &str) -> Result<(), IdentityError> {
@@ -2484,6 +3129,66 @@ AiBxrNxUCO3Glx6iPwD/3li9HoZ+R75Y24Ijm/G+HCBhoQ==
                 .code(),
             "identity-config-invalid"
         );
+    }
+
+    #[test]
+    fn validates_kernel_audience_and_exchange_subject_fail_closed() {
+        let base = || {
+            KeycloakAdapterConfig::from_installation(
+                "https://id.example.org/admin/realms/demo",
+                "https://id.example.org/realms/demo",
+                "workspace-controller",
+            )
+        };
+
+        // Default standalone: kernel_audience is None, distinct default kernel_exchange_subject.
+        let standalone = base();
+        assert_eq!(standalone.kernel_audience, None);
+        assert_eq!(
+            standalone.kernel_exchange_subject,
+            STREAM_KERNEL_EXCHANGE_SUBJECT
+        );
+        assert_ne!(
+            standalone.kernel_exchange_subject,
+            standalone.workload_subject
+        );
+        assert!(standalone.validate().is_ok());
+
+        // Valid kernel audience and custom distinct exchange subject pass.
+        let mut ok_cfg = base();
+        ok_cfg.kernel_audience = Some("demo-kernel-api".to_owned());
+        ok_cfg.kernel_exchange_subject = "system:serviceaccount:app:bff".to_owned();
+        assert!(ok_cfg.validate().is_ok());
+
+        // D19 & syntax rejections on kernelAudience.
+        for bad_aud in [
+            "",
+            "stream-alpha",
+            "kernel api",
+            "kernel\napi",
+            &"k".repeat(257),
+        ] {
+            let mut cfg = base();
+            cfg.kernel_audience = Some(bad_aud.to_owned());
+            assert!(
+                cfg.validate().is_err(),
+                "kernelAudience={bad_aud:?} must fail closed"
+            );
+            assert!(KeycloakIdentityAdapter::new(cfg).is_err());
+        }
+
+        // kube-system kernelExchangeSubject rejected even in standalone.
+        let mut bad_sub = base();
+        bad_sub.kernel_exchange_subject = "system:serviceaccount:kube-system:coredns".to_owned();
+        assert!(bad_sub.validate().is_err());
+
+        // Collision between workloadSubject and kernelExchangeSubject when kernel_audience is set
+        // MUST fail closed so Keycloak 26.8.2 federated-jwt lookup stays unambiguous.
+        let mut colliding = base();
+        colliding.kernel_audience = Some("demo-kernel-api".to_owned());
+        colliding.kernel_exchange_subject = colliding.workload_subject.clone();
+        assert!(colliding.validate().is_err());
+        assert!(KeycloakIdentityAdapter::new(colliding).is_err());
     }
 
     #[test]

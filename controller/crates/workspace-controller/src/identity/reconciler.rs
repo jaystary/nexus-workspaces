@@ -126,20 +126,33 @@ impl IdentityReconcilerConfig {
 pub struct StreamIdentityTarget {
     pub stream: StreamName,
     pub lifecycle: Lifecycle,
+    /// Whether the Stream declares `usesKernel: true` (`<labelPrefix>/uses-kernel: "true"`).
+    /// Controls conditional reconciliation of the `stream-<name>-kernel` RFC 8693 human
+    /// token-exchange client (`W5`, `D19`) when `installation.core` is present.
+    pub uses_kernel: bool,
     /// Optional opaque revision of `vc-<name>-access` (e.g. Secret `resourceVersion`) observed on
     /// wake or control-plane restart.
     pub access_revision: Option<String>,
 }
 
 impl StreamIdentityTarget {
-    /// Constructs a target without a Secret revision token.
+    /// Constructs a target without a Secret revision token (`uses_kernel = false` by default so
+    /// standalone callers never reconcile kernel token-exchange clients accidentally).
     #[must_use]
     pub const fn new(stream: StreamName, lifecycle: Lifecycle) -> Self {
         Self {
             stream,
             lifecycle,
+            uses_kernel: false,
             access_revision: None,
         }
+    }
+
+    /// Sets whether the Stream declares `usesKernel: true`.
+    #[must_use]
+    pub const fn with_uses_kernel(mut self, uses_kernel: bool) -> Self {
+        self.uses_kernel = uses_kernel;
+        self
     }
 
     /// Attaches the observed `vc-<name>-access` Secret revision.
@@ -182,11 +195,12 @@ pub struct KubeStreamNamespaceSource {
     api: Api<Namespace>,
     stream_label_key: String,
     lifecycle_label_key: String,
+    uses_kernel_label_key: String,
 }
 
 impl KubeStreamNamespaceSource {
-    /// Creates a namespace inventory reader using `<label_prefix>/stream` and
-    /// `<label_prefix>/lifecycle` (`SPEC.md` §4.4 item 1).
+    /// Creates a namespace inventory reader using `<label_prefix>/stream`,
+    /// `<label_prefix>/lifecycle`, and `<label_prefix>/uses-kernel` (`SPEC.md` §4.4 item 1).
     pub fn new(host_client: kube::Client, label_prefix: &str) -> Result<Self, IdentityError> {
         validate_entry_domain(label_prefix).map_err(|_| IdentityError::InvalidConfig {
             field: "labelPrefix",
@@ -197,6 +211,7 @@ impl KubeStreamNamespaceSource {
             client: host_client,
             stream_label_key: format!("{label_prefix}/stream"),
             lifecycle_label_key: format!("{label_prefix}/lifecycle"),
+            uses_kernel_label_key: format!("{label_prefix}/uses-kernel"),
         })
     }
 }
@@ -206,6 +221,7 @@ impl fmt::Debug for KubeStreamNamespaceSource {
         f.debug_struct("KubeStreamNamespaceSource")
             .field("stream_label_key", &self.stream_label_key)
             .field("lifecycle_label_key", &self.lifecycle_label_key)
+            .field("uses_kernel_label_key", &self.uses_kernel_label_key)
             .finish()
     }
 }
@@ -305,7 +321,22 @@ impl StreamIdentitySource for KubeStreamNamespaceSource {
                 );
                 continue;
             };
-            targets.push(StreamIdentityTarget::new(stream, lifecycle));
+            let uses_kernel = match labels.get(&self.uses_kernel_label_key).map(String::as_str) {
+                Some("true") => true,
+                Some("false") | None => false,
+                Some(_) => {
+                    tracing::warn!(
+                        event = "identity_stream_namespace_skipped",
+                        task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                        reason = "invalid_uses_kernel_label",
+                        namespace = %ns_name,
+                        stream = %stream,
+                    );
+                    continue;
+                }
+            };
+            targets
+                .push(StreamIdentityTarget::new(stream, lifecycle).with_uses_kernel(uses_kernel));
         }
 
         targets.sort_by(|a, b| a.stream.cmp(&b.stream));
@@ -474,8 +505,8 @@ pub enum IdentityTrigger {
 /// revisions *(Vorschlag)*.
 pub const DEFAULT_ACCESS_POLL_INTERVAL: Duration = Duration::from_secs(10);
 
-/// Last observation per Stream: its lifecycle and access revision.
-pub type AccessSeen = BTreeMap<StreamName, (Lifecycle, Option<String>)>;
+/// Last observation per Stream: its lifecycle, `usesKernel` flag, and access revision.
+pub type AccessSeen = BTreeMap<StreamName, (Lifecycle, bool, Option<String>)>;
 
 /// The first observation of every Stream, sending nothing: taken before the reconciler's initial
 /// full pass, so a change after it is sent and no Stream is reconciled twice at start.
@@ -563,7 +594,7 @@ async fn send_changed_streams<S: StreamIdentitySource>(
             Lifecycle::Sleeping | Lifecycle::Detached => None,
         };
         target.access_revision.clone_from(&revision);
-        let observation = (target.lifecycle, revision);
+        let observation = (target.lifecycle, target.uses_kernel, revision);
         if seen.get(&target.stream) != Some(&observation) {
             triggers.push(IdentityTrigger::Stream(target.clone()));
         }
@@ -650,6 +681,7 @@ where
                 KeyValue::new("workspace.task_id", LOCAL_OPERATIONAL_TASK_LABEL),
                 KeyValue::new("workspace.stream", target.stream.as_str().to_owned()),
                 KeyValue::new("workspace.lifecycle", target.lifecycle.as_str()),
+                KeyValue::new("workspace.uses_kernel", target.uses_kernel),
             ])
             .start(&tracer);
         let cx = Context::current_with_span(span);
@@ -721,7 +753,7 @@ where
                 let key_count = jwks.keys().len();
                 let upsert = self
                     .adapter
-                    .upsert_stream_client_jwks(&target.stream, &issuer, &jwks)
+                    .upsert_stream_client_jwks(&target.stream, &issuer, &jwks, target.uses_kernel)
                     .await?;
                 let action = match upsert {
                     UpsertOutcome::Created => ReconcileAction::Created,
@@ -1265,6 +1297,12 @@ impl IdentityRuntimeConfig {
             keycloak.workload_subject = subject;
         }
 
+        let explicit_kernel_exchange_subject =
+            non_empty("WORKSPACE_CONTROLLER_IDENTITY_KERNEL_EXCHANGE_SUBJECT");
+        if let Some(ref subject) = explicit_kernel_exchange_subject {
+            keycloak.kernel_exchange_subject.clone_from(subject);
+        }
+
         if let Some(group_claim) = non_empty("WORKSPACE_CONTROLLER_IDENTITY_GROUP_CLAIM") {
             keycloak.group_claim = group_claim;
         }
@@ -1283,6 +1321,15 @@ impl IdentityRuntimeConfig {
 
         if let Some(tpl_raw) = non_empty("WORKSPACE_CONTROLLER_IDENTITY_CLIENT_ID_TEMPLATE") {
             keycloak.client_id_template = StreamClientIdTemplate::parse(&tpl_raw)?;
+        }
+
+        if let Some(kernel_audience) = non_empty("WORKSPACE_CONTROLLER_KERNEL_AUDIENCE") {
+            keycloak.kernel_audience = Some(kernel_audience);
+        } else if explicit_kernel_exchange_subject.is_some() {
+            return Err(IdentityError::InvalidConfig {
+                field: "kernelExchangeSubject",
+                reason: "WORKSPACE_CONTROLLER_IDENTITY_KERNEL_EXCHANGE_SUBJECT requires WORKSPACE_CONTROLLER_KERNEL_AUDIENCE",
+            });
         }
 
         if let Some(ca_path) = non_empty("WORKSPACE_CONTROLLER_IDENTITY_CA_BUNDLE_FILE") {

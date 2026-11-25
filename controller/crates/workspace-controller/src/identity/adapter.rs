@@ -22,6 +22,14 @@ pub const DEFAULT_STREAM_CLIENT_ID_TEMPLATE: &str = "stream-{stream}";
 /// client identifier (`stream-<name>-login`, `SPEC.md` §§5.7, 7.1, `D19`, `W15`).
 pub const LOGIN_CLIENT_SUFFIX: &str = "-login";
 
+/// Suffix appended to a Stream's workload client identifier to derive its confidential RFC 8693
+/// human token-exchange client identifier for `<core.kernelAudience>` (`stream-<name>-kernel`,
+/// `SPEC.md` §§5.7, 7.1, `D19`, `W5`).
+pub const KERNEL_EXCHANGE_CLIENT_SUFFIX: &str = "-kernel";
+
+/// Longest per-Stream client suffix reserved by `workspace-controller` (`-kernel` = 7 bytes > `-login` = 6 bytes).
+const MAX_RESERVED_CLIENT_SUFFIX_LEN: usize = KERNEL_EXCHANGE_CLIENT_SUFFIX.len();
+
 /// Validated template mapping a [`StreamName`] to a Stream-exclusive client identifier (`W7`, `W16`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamClientIdTemplate(String);
@@ -63,14 +71,15 @@ impl StreamClientIdTemplate {
                 reason: "static characters must be ASCII alphanumeric or one of '.', '_', '-', ':'",
             });
         }
-        // Verify even a 35-char Stream name stays within the 128-char contract limit for both the
-        // workload client (`stream-<name>`) and its paired login client (`stream-<name>-login`).
-        if stripped.len() + workspace_model::MAX_STREAM_NAME_LEN + LOGIN_CLIENT_SUFFIX.len()
+        // Verify even a 35-char Stream name stays within the 128-char contract limit across the
+        // workload client (`stream-<name>`), login client (`stream-<name>-login`), and kernel
+        // token-exchange client (`stream-<name>-kernel`).
+        if stripped.len() + workspace_model::MAX_STREAM_NAME_LEN + MAX_RESERVED_CLIENT_SUFFIX_LEN
             > MAX_CLIENT_ID_LEN
         {
             return Err(IdentityError::InvalidConfig {
                 field: "clientIdTemplate",
-                reason: "rendered client id (or paired -login client id) may exceed 128 characters for a 35-character Stream name",
+                reason: "rendered client id (or paired -login/-kernel client id) may exceed 128 characters for a 35-character Stream name",
             });
         }
         Ok(Self(raw.to_owned()))
@@ -86,6 +95,13 @@ impl StreamClientIdTemplate {
     #[must_use]
     pub fn render_login(&self, stream: &StreamName) -> String {
         format!("{}{LOGIN_CLIENT_SUFFIX}", self.render(stream))
+    }
+
+    /// Renders the paired confidential RFC 8693 human token-exchange client identifier
+    /// (`<workload>-kernel`) for `stream` (`W5`, `D19`).
+    #[must_use]
+    pub fn render_kernel_exchange(&self, stream: &StreamName) -> String {
+        format!("{}{KERNEL_EXCHANGE_CLIENT_SUFFIX}", self.render(stream))
     }
 
     /// Borrows the raw template string.
@@ -127,16 +143,22 @@ pub enum DeleteOutcome {
 /// implementation of this trait; declaration schemas and reconciliation logic stay unchanged.
 pub trait IdentityAdapter: Send + Sync {
     /// Registers or rotates the Stream's static public JWKS bound **exclusively** to that Stream's
-    /// client and unique issuer `https://sa.<stream>.<entry.domain>` (`W16`).
+    /// clients and unique issuer `https://sa.<stream>.<entry.domain>` (`W16`), reconciling the
+    /// workload client (`stream-<name>`), virtual-API PKCE login client (`stream-<name>-login`),
+    /// and — exclusively when `uses_kernel` is `true` and the installation defines
+    /// `core.kernelAudience` (`W5`, `D19`) — the dedicated RFC 8693 human token-exchange client
+    /// (`stream-<name>-kernel`, removing any owned stale `-kernel` client when `uses_kernel` is
+    /// `false` or in standalone mode).
     ///
-    /// Implementations must be idempotent: when the already-registered JWKS and issuer match,
-    /// return [`UpsertOutcome::Unchanged`] without issuing mutating admin writes. Existing clients
-    /// not owned by this controller for `(stream, issuer)` must be refused fail-closed.
+    /// Implementations must be idempotent: when the already-registered JWKS, issuer, and clients
+    /// match, return [`UpsertOutcome::Unchanged`] without issuing mutating admin writes. Existing
+    /// clients not owned by this controller for `(stream, issuer)` must be refused fail-closed.
     fn upsert_stream_client_jwks(
         &self,
         stream: &StreamName,
         issuer: &StreamSaIssuer,
         jwks: &PublicJwks,
+        uses_kernel: bool,
     ) -> impl Future<Output = Result<UpsertOutcome, IdentityError>> + Send;
 
     /// Removes the Stream's identity registration cleanly (`detached` lifecycle, `SPEC.md` §4.6),

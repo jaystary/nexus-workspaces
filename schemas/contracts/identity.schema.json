@@ -235,6 +235,66 @@
                   }
                 }
               ]
+            },
+            "tokenExchange": {
+              "type": "object",
+              "additionalProperties": false,
+              "description": "Dedicated per-Stream RFC 8693 standard token-exchange client contract (W5, D19, SPEC.md sections 5.7 and 7.1): strictly separate from stream-<name>-login, reconciled only when installation.core is present and stream.usesKernel is true, authenticating via the Stream's per-Stream RFC 7523 client assertion with zero static client secrets.",
+              "required": [
+                "grantType",
+                "subjectTokenType",
+                "requestedTokenType",
+                "clientIdSuffix",
+                "separateFromLoginClient",
+                "staticClientSecretAllowed",
+                "serviceAccountGrantAllowed",
+                "refreshTokenAllowed",
+                "allowExpirationAfterSubject",
+                "maxLifetimeSeconds"
+              ],
+              "properties": {
+                "grantType": {
+                  "type": "string",
+                  "const": "urn:ietf:params:oauth:grant-type:token-exchange"
+                },
+                "subjectTokenType": {
+                  "type": "string",
+                  "const": "urn:ietf:params:oauth:token-type:access_token"
+                },
+                "requestedTokenType": {
+                  "type": "string",
+                  "const": "urn:ietf:params:oauth:token-type:access_token"
+                },
+                "clientIdSuffix": {
+                  "type": "string",
+                  "const": "-kernel"
+                },
+                "separateFromLoginClient": {
+                  "type": "boolean",
+                  "const": true
+                },
+                "staticClientSecretAllowed": {
+                  "type": "boolean",
+                  "const": false
+                },
+                "serviceAccountGrantAllowed": {
+                  "type": "boolean",
+                  "const": false
+                },
+                "refreshTokenAllowed": {
+                  "type": "boolean",
+                  "const": false
+                },
+                "allowExpirationAfterSubject": {
+                  "type": "boolean",
+                  "const": false
+                },
+                "maxLifetimeSeconds": {
+                  "type": "integer",
+                  "minimum": 60,
+                  "maximum": 300
+                }
+              }
             }
           }
         }
@@ -797,7 +857,7 @@
           "items": {
             "type": "string",
             "minLength": 1,
-            "maxLength": 128
+            "maxLength": 256
           }
         },
         "human": {

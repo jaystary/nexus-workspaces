@@ -1364,6 +1364,67 @@ class SchemaSuiteTest(unittest.TestCase):
             {("oneOf", ("human",))},
         )
 
+        # W5: optional installation.identity.kernelExchangeSubject validates like workloadSubject,
+        # is forbidden in standalone mode (installation.core omitted), and core.kernelAudience
+        # forbids stream-* prefix (D19).
+        nw_inst = load_yaml(FIXTURES_DIR / "nordwerk" / "installation.yaml")
+        valid_ke = copy.deepcopy(nw_inst)
+        valid_ke["installation"]["identity"]["kernelExchangeSubject"] = "system:serviceaccount:app:bff"
+        self.assertEqual(list(self.validators["installation.schema.json"].iter_errors(valid_ke)), [])
+        for bad_label, bad_sub, expected_v in (
+            ("kube-system", "system:serviceaccount:kube-system:coredns", "not"),
+            ("bad-format", "not-a-service-account", "pattern"),
+        ):
+            with self.subTest(kernel_exchange_subject=bad_label):
+                bad_ke = copy.deepcopy(nw_inst)
+                bad_ke["installation"]["identity"]["kernelExchangeSubject"] = bad_sub
+                errs = list(self.validators["installation.schema.json"].iter_errors(bad_ke))
+                self.assertEqual(
+                    {(e.validator, tuple(e.absolute_path)) for e in errs},
+                    {(expected_v, ("installation", "identity", "kernelExchangeSubject"))},
+                )
+        sa_inst = load_yaml(FIXTURES_DIR / "standalone" / "installation.yaml")
+        sa_ke = copy.deepcopy(sa_inst)
+        sa_ke["installation"]["identity"]["kernelExchangeSubject"] = "system:serviceaccount:app:bff"
+        sa_ke_errs = list(self.validators["installation.schema.json"].iter_errors(sa_ke))
+        self.assertEqual(
+            {(e.validator, tuple(e.absolute_path)) for e in sa_ke_errs},
+            {("not", ("installation", "identity"))},
+        )
+        d19_aud = copy.deepcopy(nw_inst)
+        d19_aud["installation"]["core"]["kernelAudience"] = "stream-versand"
+        d19_errs = list(self.validators["installation.schema.json"].iter_errors(d19_aud))
+        self.assertEqual(
+            {(e.validator, tuple(e.absolute_path)) for e in d19_errs},
+            {("not", ("installation", "core", "kernelAudience"))},
+        )
+
+        # W5: humanTokens.kernel.tokenExchange contract rejects weakened security invariants.
+        nw_full = load_yaml(FIXTURES_DIR / "nordwerk" / "contracts" / "identity.yaml")
+        self.assertEqual(list(self.validators["contracts/identity.schema.json"].iter_errors(nw_full)), [])
+        w5_faults: tuple[tuple[str, Any, str], ...] = (
+            ("grantType", "client_credentials", "const"),
+            ("subjectTokenType", "urn:ietf:params:oauth:token-type:id_token", "const"),
+            ("requestedTokenType", "urn:ietf:params:oauth:token-type:refresh_token", "const"),
+            ("clientIdSuffix", "-login", "const"),
+            ("separateFromLoginClient", False, "const"),
+            ("staticClientSecretAllowed", True, "const"),
+            ("serviceAccountGrantAllowed", True, "const"),
+            ("refreshTokenAllowed", True, "const"),
+            ("allowExpirationAfterSubject", True, "const"),
+            ("maxLifetimeSeconds", 301, "maximum"),
+            ("maxLifetimeSeconds", 30, "minimum"),
+        )
+        for field, bad_val, expected_validator in w5_faults:
+            with self.subTest(w5_fault=field, value=bad_val):
+                mutated = copy.deepcopy(nw_full)
+                mutated["humanTokens"]["kernel"]["tokenExchange"][field] = bad_val
+                errs = list(self.validators["contracts/identity.schema.json"].iter_errors(mutated))
+                self.assertEqual(
+                    {(e.validator, tuple(e.absolute_path)) for e in errs},
+                    {(expected_validator, ("humanTokens", "kernel", "tokenExchange", field))},
+                )
+
         # Discovery must include private_key_jwt for RFC 7523 assertions.
         bad_disc = copy.deepcopy(nw_id["oidcDiscovery"])
         bad_disc["token_endpoint_auth_methods_supported"] = ["client_secret_basic"]

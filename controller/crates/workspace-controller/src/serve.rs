@@ -367,6 +367,8 @@ impl ServeSubsystemsConfig {
             const KERNEL_OR_SPIFFE_ENVS: &[&str] = &[
                 "WORKSPACE_CONTROLLER_KERNEL_API_URL",
                 "WORKSPACE_CONTROLLER_KERNEL_URL",
+                "WORKSPACE_CONTROLLER_KERNEL_AUDIENCE",
+                "WORKSPACE_CONTROLLER_IDENTITY_KERNEL_EXCHANGE_SUBJECT",
                 "WORKSPACE_CONTROLLER_KERNEL_KEY_LIST_FILE",
                 "WORKSPACE_CONTROLLER_KERNEL_TIMEOUT_SECS",
                 "WORKSPACE_CONTROLLER_SPIFFE_SVID_CERT_FILE",
@@ -386,6 +388,14 @@ impl ServeSubsystemsConfig {
                     reason: "partial kernel or SPIFFE mTLS environment variables are set without a complete kernel subsystem configuration; refusing silent standalone degradation",
                 }));
             }
+        } else if identity
+            .as_ref()
+            .is_some_and(|id| id.keycloak().kernel_audience.is_none())
+        {
+            return Err(ControllerError::Model(ModelError::ConfigInvalid {
+                field: "kernelAudience",
+                reason: "WORKSPACE_CONTROLLER_KERNEL_AUDIENCE must be configured whenever kernel subsystems and identity reconciliation are both enabled",
+            }));
         }
 
         if quiesce.is_none() && !is_explicit_false("WORKSPACE_CONTROLLER_QUIESCE_ENABLED") {

@@ -140,6 +140,15 @@
               },
               "pattern": "^system:serviceaccount:[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?:[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?)*$"
             },
+            "kernelExchangeSubject": {
+              "type": "string",
+              "maxLength": 339,
+              "description": "Optional virtual service account whose token a Stream's RFC 8693 human token-exchange client (stream-<name>-kernel, W5) accepts when installation.core is present; default system:serviceaccount:default:kernel-exchange (Vorschlag). Exact subject, never in kube-system, and must differ from effective workloadSubject.",
+              "not": {
+                "pattern": "^system:serviceaccount:kube-system:"
+              },
+              "pattern": "^system:serviceaccount:[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?:[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?)*$"
+            },
             "certificateAuthority": {
               "type": "string",
               "minLength": 1,
@@ -317,7 +326,10 @@
               "type": "string",
               "minLength": 1,
               "maxLength": 256,
-              "pattern": "^[A-Za-z0-9._:@/-]+$"
+              "pattern": "^[A-Za-z0-9._:@/-]+$",
+              "not": {
+                "pattern": "^stream-"
+              }
             },
             "trustDomain": {
               "type": "string",
@@ -743,7 +755,29 @@
         "labelPrefix": {
           "$ref": "#/$defs/qualifiedDnsName"
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "not": {
+              "required": [
+                "core"
+              ]
+            }
+          },
+          "then": {
+            "properties": {
+              "identity": {
+                "not": {
+                  "required": [
+                    "kernelExchangeSubject"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      ]
     }
   },
   "$defs": {

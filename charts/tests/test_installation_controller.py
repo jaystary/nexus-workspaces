@@ -610,6 +610,9 @@ class InstallationControllerChartTests(unittest.TestCase):
                 self.assertEqual(envs["WORKSPACE_CONTROLLER_KERNEL_API_URL"]["value"], expected_kernel_url)
                 self.assertEqual(envs["WORKSPACE_CONTROLLER_KERNEL_URL"]["value"], expected_kernel_url)
                 self.assertEqual(
+                    envs["WORKSPACE_CONTROLLER_KERNEL_AUDIENCE"]["value"], core["kernelAudience"]
+                )
+                self.assertEqual(
                     envs["WORKSPACE_CONTROLLER_KERNEL_KEY_LIST_FILE"]["value"],
                     "/var/run/nexus/kernel-keys/key-list.json",
                 )
@@ -1178,6 +1181,7 @@ class InstallationControllerChartTests(unittest.TestCase):
         beta["installation"]["core"]["gateway"]["service"] = "gw-solaris/gw-svc"
         beta["installation"]["core"]["telemetry"]["service"] = "obs-solaris/obs-svc"
         beta["installation"]["core"]["telemetry"]["podSelector"] = {"ws.solaris.example.net/app": "obs-pod"}
+        beta["installation"]["core"]["kernelAudience"] = "solaris-core-aud"
         beta["installation"]["core"]["trustDomain"] = "trust.solaris.example.net"
         beta["installation"]["core"]["kernelSpiffeId"] = "spiffe://trust.solaris.example.net/core/k"
         beta["installation"]["core"]["controllerSpiffeId"] = "spiffe://trust.solaris.example.net/core/ctrl"
@@ -1238,6 +1242,7 @@ class InstallationControllerChartTests(unittest.TestCase):
                 ("ws.alpha.example.org/app", "<APP_SEL_KEY>"),
                 ("ws.alpha.example.org", "<LABEL_PREFIX>"),
                 ("nordwerk-ws-controller", "<IDP_CLIENT>"),
+                ("nordwerk-kernel-api", "<KERNEL_AUD>"),
                 ("nordwerk-eu", "<INST_NAME>"),
                 ("ws-controller-sa", "<CTRL_SA>"),
                 ("git-hook-hmac", "<WEBHOOK_SECRET>"),
@@ -1284,6 +1289,7 @@ class InstallationControllerChartTests(unittest.TestCase):
                 ("ws.solaris.example.net/role", "<CTRL_SEL_KEY>"),
                 ("ws.solaris.example.net/app", "<APP_SEL_KEY>"),
                 ("ws.solaris.example.net", "<LABEL_PREFIX>"),
+                ("solaris-core-aud", "<KERNEL_AUD>"),
                 ("solaris-client", "<IDP_CLIENT>"),
                 ("solaris-us", "<INST_NAME>"),
                 ("solaris-ws", "<STATUS_CTX>"),
@@ -1949,6 +1955,59 @@ class InstallationControllerChartTests(unittest.TestCase):
             with self.subTest(yaml_fault=label):
                 mutated = copy.deepcopy(self.standalone_doc)
                 mutated["controller"] = {"gitTokenSecret": gts_val}
+                with self.assertRaises(RuntimeError, msg=f"expected fail-closed render for {label}"):
+                    render_mutated(mutated)
+
+        # W5 / D19: kernelAudience and kernelExchangeSubject in controller-deployment.yaml.
+        for label, bad_aud in (
+            ("d19-stream-prefix", "stream-versand"),
+            ("whitespace-in-audience", "bad audience"),
+            ("overlong-audience", "a" * 257),
+        ):
+            with self.subTest(kernel_audience_fault=label):
+                mutated = copy.deepcopy(self.nordwerk_doc)
+                mutated["installation"]["core"]["kernelAudience"] = bad_aud
+                with self.assertRaises(RuntimeError, msg=f"expected fail-closed render for {label}"):
+                    render_mutated(mutated)
+
+        # Valid distinct kernelExchangeSubject renders WORKSPACE_CONTROLLER_IDENTITY_KERNEL_EXCHANGE_SUBJECT.
+        custom_ke = copy.deepcopy(self.nordwerk_doc)
+        custom_ke["installation"]["identity"]["kernelExchangeSubject"] = "system:serviceaccount:app:bff"
+        ke_docs = render_mutated(custom_ke)
+        ke_dep = one_by_kind(ke_docs, "Deployment")
+        ke_envs = env_map(ke_dep["spec"]["template"]["spec"]["containers"][0])
+        self.assertEqual(
+            ke_envs["WORKSPACE_CONTROLLER_IDENTITY_KERNEL_EXCHANGE_SUBJECT"]["value"],
+            "system:serviceaccount:app:bff",
+        )
+
+        # Standalone mode rejects kernelExchangeSubject (including falsy empty/false values);
+        # kernel mode rejects falsy, kube-system, or workloadSubject collision.
+        for label, bad_sa_val in (
+            ("standalone-valid-sub", "system:serviceaccount:app:bff"),
+            ("standalone-empty-sub", ""),
+            ("standalone-bool-false", False),
+        ):
+            with self.subTest(standalone_kernel_exchange_subject=label):
+                standalone_ke = copy.deepcopy(self.standalone_doc)
+                standalone_ke["installation"]["identity"]["kernelExchangeSubject"] = bad_sa_val
+                with self.assertRaises(RuntimeError, msg=f"standalone mode must reject {label}"):
+                    render_mutated(standalone_ke)
+
+        for label, wl_sub, ke_sub in (
+            ("empty-kernel-exchange-sub", "system:serviceaccount:default:workload", ""),
+            ("bool-false-kernel-exchange-sub", "system:serviceaccount:default:workload", False),
+            ("kube-system-kernel-exchange-sub", "system:serviceaccount:default:workload", "system:serviceaccount:kube-system:coredns"),
+            ("explicit-subject-collision", "system:serviceaccount:default:workload", "system:serviceaccount:default:workload"),
+            ("default-subject-collision", "system:serviceaccount:default:kernel-exchange", None),
+        ):
+            with self.subTest(kernel_exchange_subject_fault=label):
+                mutated = copy.deepcopy(self.nordwerk_doc)
+                mutated["installation"]["identity"]["workloadSubject"] = wl_sub
+                if ke_sub is not None:
+                    mutated["installation"]["identity"]["kernelExchangeSubject"] = ke_sub
+                else:
+                    mutated["installation"]["identity"].pop("kernelExchangeSubject", None)
                 with self.assertRaises(RuntimeError, msg=f"expected fail-closed render for {label}"):
                     render_mutated(mutated)
 

@@ -33,6 +33,17 @@ humanTokens:
       - nbf
       - roles
       - human
+    tokenExchange:
+      grantType: urn:ietf:params:oauth:grant-type:token-exchange
+      subjectTokenType: urn:ietf:params:oauth:token-type:access_token
+      requestedTokenType: urn:ietf:params:oauth:token-type:access_token
+      clientIdSuffix: -kernel
+      separateFromLoginClient: true
+      staticClientSecretAllowed: false
+      serviceAccountGrantAllowed: false
+      refreshTokenAllowed: false
+      allowExpirationAfterSubject: false
+      maxLifetimeSeconds: 300
 workloadClientAssertion:
   clientAssertionType: urn:ietf:params:oauth:client-assertion-type:jwt-bearer
   tokenProxyPath: /auth/assert-token

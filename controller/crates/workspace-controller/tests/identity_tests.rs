@@ -50,16 +50,21 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tracing_subscriber::fmt::MakeWriter;
 use workspace_controller::identity::keycloak::{ADMIN_API_SCOPE, STREAM_WORKLOAD_SUBJECT};
 use workspace_controller::identity::{
-    ATTR_ACCESS_TOKEN_LIFESPAN, ATTR_PKCE_CODE_CHALLENGE_METHOD, ATTR_WORKSPACE_CLIENT_ROLE,
-    CLIENT_ROLE_HUMAN_LOGIN, DEFAULT_GROUP_CLAIM, DEFAULT_LOGIN_REDIRECT_URIS, IdentityAdapter,
-    IdentityError, IdentityLeaderWorker, IdentityReconciler, IdentityReconcilerConfig,
-    IdentityTrigger, KeycloakAdapterConfig, KeycloakIdentityAdapter,
+    ATTR_ACCESS_TOKEN_LIFESPAN, ATTR_PKCE_CODE_CHALLENGE_METHOD,
+    ATTR_STANDARD_TOKEN_EXCHANGE_ALLOW_EXPIRATION_AFTER_SUBJECT,
+    ATTR_STANDARD_TOKEN_EXCHANGE_ENABLED, ATTR_STANDARD_TOKEN_EXCHANGE_REFRESH_ENABLED,
+    ATTR_USE_LIGHTWEIGHT_ACCESS_TOKEN, ATTR_USE_REFRESH_TOKENS, ATTR_WORKSPACE_CLIENT_ROLE,
+    CLIENT_ROLE_HUMAN_LOGIN, CLIENT_ROLE_KERNEL_EXCHANGE, DEFAULT_GROUP_CLAIM,
+    DEFAULT_LOGIN_REDIRECT_URIS, IdentityAdapter, IdentityError, IdentityLeaderWorker,
+    IdentityReconciler, IdentityReconcilerConfig, IdentityTrigger,
+    KERNEL_EXCHANGE_ACCESS_TOKEN_LIFESPAN_SECS, KeycloakAdapterConfig, KeycloakIdentityAdapter,
     LOGIN_ACCESS_TOKEN_LIFESPAN_SECS, LOGIN_DEFAULT_CLIENT_SCOPE, LOGIN_PKCE_METHOD,
-    MAPPER_STREAM_AUDIENCE, MAPPER_STREAM_GROUPS, MAPPER_STREAM_HUMAN, PublicJwks,
-    RFC7523_JWT_BEARER_ASSERTION_TYPE, ReconcileAction, StreamClientIdTemplate,
-    StreamIdentitySource, StreamIdentityTarget, StreamSaIssuer, UpsertOutcome,
-    VirtualClusterTlsPolicy, VirtualJwksFetcher, fetch_jwks_from_kubeconfig_yaml, seed_access,
-    send_access_changes,
+    MAPPER_KERNEL_AUDIENCE, MAPPER_KERNEL_HUMAN, MAPPER_KERNEL_ROLES, MAPPER_STREAM_AUDIENCE,
+    MAPPER_STREAM_GROUPS, MAPPER_STREAM_HUMAN, PublicJwks, RFC7523_JWT_BEARER_ASSERTION_TYPE,
+    RFC8693_ACCESS_TOKEN_TYPE, RFC8693_TOKEN_EXCHANGE_GRANT_TYPE, ReconcileAction,
+    STREAM_KERNEL_EXCHANGE_SUBJECT, StreamClientIdTemplate, StreamIdentitySource,
+    StreamIdentityTarget, StreamSaIssuer, UpsertOutcome, VirtualClusterTlsPolicy,
+    VirtualJwksFetcher, fetch_jwks_from_kubeconfig_yaml, seed_access, send_access_changes,
 };
 use workspace_controller::leader::{LeaseStore, LeaseStoreError};
 use workspace_controller::logging::build_json_subscriber;
@@ -663,6 +668,7 @@ struct MockKeycloakState {
     realm_issuer_url: String,
     controller_client_id: String,
     controller_public_jwks: PublicJwks,
+    realm_signing_key: TestRsaKeypair,
     expected_controller_issuer: String,
     /// When `true`, injects the planted fault from Issue #17: the token endpoint takes the client
     /// from the `client_id` parameter and accepts a signature by ANY registered identity provider
@@ -711,6 +717,10 @@ impl MockKeycloakServer {
             realm_issuer_url,
             controller_client_id: controller_client_id.into(),
             controller_public_jwks,
+            realm_signing_key: TestRsaKeypair::from_prime_offsets(
+                "mock-realm-rs256",
+                KEY_PAIR_CONTROLLER,
+            ),
             expected_controller_issuer: expected_controller_issuer.into(),
             global_issuer_fault,
             force_next_admin_401: false,
@@ -825,6 +835,89 @@ impl MockKeycloakServer {
             url_encode(RFC7523_JWT_BEARER_ASSERTION_TYPE),
             url_encode(jwt),
         );
+        raw_http_post(
+            self.addr,
+            &token_path,
+            "application/x-www-form-urlencoded",
+            &body,
+        )
+        .await
+    }
+
+    fn mint_realm_human_token(
+        &self,
+        sub: &str,
+        azp: &str,
+        aud: &[&str],
+        groups: &[&str],
+        ttl_secs: u64,
+    ) -> String {
+        let st = self.state.lock().unwrap();
+        let now = unix_now_secs();
+        let aud_val = if aud.len() == 1 {
+            Value::String(aud[0].to_owned())
+        } else {
+            Value::Array(aud.iter().map(|a| Value::String((*a).to_owned())).collect())
+        };
+        st.realm_signing_key.sign_rs256_jwt(&json!({
+            "iss": st.realm_issuer_url,
+            "sub": sub,
+            "azp": azp,
+            "aud": aud_val,
+            "groups": groups,
+            "iat": now,
+            "nbf": now,
+            "exp": now + ttl_secs,
+        }))
+    }
+
+    fn verify_realm_token(&self, token: &str) -> Value {
+        let st = self.state.lock().unwrap();
+        let parts: Vec<&str> = token.split('.').collect();
+        assert_eq!(parts.len(), 3, "expected compact 3-part JWT");
+        let signing_input = format!("{}.{}", parts[0], parts[1]);
+        let jwk = st.realm_signing_key.public_jwk_value();
+        assert!(
+            verify_rs256_against_public_jwk(
+                &signing_input,
+                parts[2],
+                jwk["n"].as_str().unwrap(),
+                jwk["e"].as_str().unwrap(),
+            ),
+            "exchanged token RS256 signature must verify against realm public key"
+        );
+        decode_jwt_part(token, 1).unwrap()
+    }
+
+    async fn present_token_exchange(
+        &self,
+        client_id: &str,
+        client_assertion: &str,
+        subject_token: &str,
+        audience: Option<&str>,
+        requested_token_type: Option<&str>,
+    ) -> (u16, String) {
+        let token_path = {
+            let realm = self.state.lock().unwrap().realm.clone();
+            format!("/realms/{realm}/protocol/openid-connect/token")
+        };
+        let mut body = format!(
+            "grant_type={}&client_id={}&client_assertion_type={}&client_assertion={}&subject_token={}&subject_token_type={}",
+            url_encode(RFC8693_TOKEN_EXCHANGE_GRANT_TYPE),
+            url_encode(client_id),
+            url_encode(RFC7523_JWT_BEARER_ASSERTION_TYPE),
+            url_encode(client_assertion),
+            url_encode(subject_token),
+            url_encode(RFC8693_ACCESS_TOKEN_TYPE),
+        );
+        if let Some(aud) = audience {
+            body.push_str("&audience=");
+            body.push_str(&url_encode(aud));
+        }
+        if let Some(rtt) = requested_token_type {
+            body.push_str("&requested_token_type=");
+            body.push_str(&url_encode(rtt));
+        }
         raw_http_post(
             self.addr,
             &token_path,
@@ -969,9 +1062,12 @@ fn route_mock_keycloak(
             st.metrics.saw_client_secret_param = true;
             return invalid_client_credentials();
         }
-        if form.get("grant_type").map(String::as_str) != Some("client_credentials")
-            || form.get("client_assertion_type").map(String::as_str)
-                != Some(RFC7523_JWT_BEARER_ASSERTION_TYPE)
+        let grant_type = form.get("grant_type").map(String::as_str);
+        if !matches!(
+            grant_type,
+            Some("client_credentials") | Some(RFC8693_TOKEN_EXCHANGE_GRANT_TYPE)
+        ) || form.get("client_assertion_type").map(String::as_str)
+            != Some(RFC7523_JWT_BEARER_ASSERTION_TYPE)
         {
             return (
                 "400 Bad Request",
@@ -992,6 +1088,12 @@ fn route_mock_keycloak(
         // subject (Keycloak `kubernetes` identity provider: reuse permitted, at most 3600 s old
         // *(unverified)*, SPEC.md §14.1 U5).
         if iss == st.expected_controller_issuer {
+            if grant_type != Some("client_credentials") {
+                return (
+                    "400 Bad Request",
+                    json!({"error": "unsupported_grant_type"}).to_string(),
+                );
+            }
             if sub != CONTROLLER_SA_SUBJECT {
                 return invalid_client_credentials();
             }
@@ -1025,7 +1127,9 @@ fn route_mock_keycloak(
             );
         }
 
-        // Workload: identity provider by issuer, then client by (alias, subject).
+        // Workload / token-exchange client: identity provider by issuer, then unique client by
+        // (alias, subject) mirroring Keycloak 26.8.2 `DefaultAlternativeLookupProvider` (which
+        // throws `Multiple clients matches attributes` -> 401 when >1 enabled clients match).
         let idp = st
             .idps
             .values()
@@ -1048,16 +1152,19 @@ fn route_mock_keycloak(
         } else {
             idp.as_ref().and_then(|p| {
                 let alias = p.get("alias").and_then(Value::as_str)?;
-                st.clients
-                    .values()
-                    .find(|c| {
-                        let attrs = c.get("attributes").and_then(Value::as_object);
-                        let attr = |k: &str| attrs.and_then(|a| a.get(k)).and_then(Value::as_str);
-                        c.get("enabled").and_then(Value::as_bool) == Some(true)
-                            && attr("jwt.credential.issuer") == Some(alias)
-                            && attr("jwt.credential.sub") == Some(sub)
-                    })
-                    .cloned()
+                let mut matches = st.clients.values().filter(|c| {
+                    let attrs = c.get("attributes").and_then(Value::as_object);
+                    let attr = |k: &str| attrs.and_then(|a| a.get(k)).and_then(Value::as_str);
+                    c.get("enabled").and_then(Value::as_bool) == Some(true)
+                        && attr("jwt.credential.issuer") == Some(alias)
+                        && attr("jwt.credential.sub") == Some(sub)
+                });
+                let first = matches.next()?;
+                if matches.next().is_some() {
+                    // Mirrors Keycloak 26.8.2 `DefaultAlternativeLookupProvider`: >1 matches -> 401!
+                    return None;
+                }
+                Some(first.clone())
             })
         };
         let (Some(idp), Some(client)) = (idp, client) else {
@@ -1106,6 +1213,9 @@ fn route_mock_keycloak(
         ) {
             st.metrics.workload_assertions_rejected += 1;
             return refusal;
+        }
+        if grant_type == Some(RFC8693_TOKEN_EXCHANGE_GRANT_TYPE) {
+            return handle_mock_standard_token_exchange(&st, &client, &found_client_id, &form);
         }
         let grant_refusal = if client.get("publicClient").and_then(Value::as_bool) != Some(false) {
             Some("Public client not allowed to retrieve service account")
@@ -1331,6 +1441,263 @@ const MOCK_REALM_SCOPES: [(&str, &str); 5] = [
     ("kc-scope-admin", "kc-admin-api"),
     ("kc-scope-offline", "offline_access"),
 ];
+
+/// Faithfully mirrors Keycloak 26.8.2 `StandardTokenExchangeProvider` + `TokenManager`
+/// `restrictRequestedAudience` + `capExpirationBySubjectToken` + configured protocol mappers.
+fn handle_mock_standard_token_exchange(
+    st: &MockKeycloakState,
+    client: &Map<String, Value>,
+    client_id: &str,
+    form: &BTreeMap<String, String>,
+) -> (&'static str, String) {
+    for forbidden in ["requested_subject", "requested_issuer", "subject_issuer"] {
+        if form.contains_key(forbidden) {
+            return (
+                "400 Bad Request",
+                json!({"error": "unsupported_grant_type", "error_description": format!("Parameter '{forbidden}' is not supported for standard token exchange")})
+                    .to_string(),
+            );
+        }
+    }
+    let attrs = client.get("attributes").and_then(Value::as_object);
+    let attr = |k: &str| attrs.and_then(|a| a.get(k)).and_then(Value::as_str);
+    if client.get("publicClient").and_then(Value::as_bool) != Some(false) {
+        return (
+            "400 Bad Request",
+            json!({"error": "invalid_client", "error_description": "Public client is not allowed to exchange token"})
+                .to_string(),
+        );
+    }
+    if attr(ATTR_STANDARD_TOKEN_EXCHANGE_ENABLED) != Some("true") {
+        return (
+            "400 Bad Request",
+            json!({"error": "unsupported_grant_type", "error_description": "Standard token exchange is not enabled for the requested client"})
+                .to_string(),
+        );
+    }
+    let Some(subject_token) = form.get("subject_token") else {
+        return (
+            "400 Bad Request",
+            json!({"error": "invalid_request", "error_description": "Parameter 'subject_token' required for standard token exchange"})
+                .to_string(),
+        );
+    };
+    if form.get("subject_token_type").map(String::as_str) != Some(RFC8693_ACCESS_TOKEN_TYPE) {
+        return (
+            "400 Bad Request",
+            json!({"error": "invalid_request", "error_description": "Invalid subject token type"})
+                .to_string(),
+        );
+    }
+    let requested_token_type = form
+        .get("requested_token_type")
+        .map(String::as_str)
+        .unwrap_or(RFC8693_ACCESS_TOKEN_TYPE);
+    let use_refresh = attr(ATTR_USE_REFRESH_TOKENS) != Some("false");
+    let te_refresh_allowed = matches!(
+        attr(ATTR_STANDARD_TOKEN_EXCHANGE_REFRESH_ENABLED),
+        Some("SAME_SESSION" | "SAME_SESSION_OR_TRANSIENT")
+    );
+    if requested_token_type != RFC8693_ACCESS_TOKEN_TYPE
+        && !(requested_token_type == "urn:ietf:params:oauth:token-type:refresh_token"
+            && use_refresh
+            && te_refresh_allowed)
+    {
+        return (
+            "400 Bad Request",
+            json!({"error": "invalid_request", "error_description": "requested_token_type unsupported"})
+                .to_string(),
+        );
+    }
+
+    // Verify subject_token signature and issuer against mock realm signing key.
+    let parts: Vec<&str> = subject_token.split('.').collect();
+    if parts.len() != 3 {
+        return (
+            "400 Bad Request",
+            json!({"error": "invalid_request", "error_description": "Invalid token"}).to_string(),
+        );
+    }
+    let jwk = st.realm_signing_key.public_jwk_value();
+    let signing_input = format!("{}.{}", parts[0], parts[1]);
+    if !verify_rs256_against_public_jwk(
+        &signing_input,
+        parts[2],
+        jwk["n"].as_str().unwrap_or(""),
+        jwk["e"].as_str().unwrap_or(""),
+    ) {
+        return (
+            "400 Bad Request",
+            json!({"error": "invalid_request", "error_description": "Invalid token"}).to_string(),
+        );
+    }
+    let Some(sub_claims) = decode_jwt_part(subject_token, 1) else {
+        return (
+            "400 Bad Request",
+            json!({"error": "invalid_request", "error_description": "Invalid token"}).to_string(),
+        );
+    };
+    let now = unix_now_secs();
+    let sub_exp = sub_claims.get("exp").and_then(Value::as_u64).unwrap_or(0);
+    if sub_claims.get("iss").and_then(Value::as_str) != Some(st.realm_issuer_url.as_str())
+        || sub_exp <= now
+    {
+        return (
+            "400 Bad Request",
+            json!({"error": "invalid_request", "error_description": "Invalid token"}).to_string(),
+        );
+    }
+
+    // `StandardTokenExchangeProvider.validateAudience`: requester must either be the token holder
+    // (`azp == client_id`) or appear in `subject_token.aud`.
+    let token_holder = sub_claims.get("azp").and_then(Value::as_str).unwrap_or("");
+    let sub_aud_has_client = match sub_claims.get("aud") {
+        Some(Value::String(s)) => s == client_id,
+        Some(Value::Array(arr)) => arr.iter().any(|v| v.as_str() == Some(client_id)),
+        _ => false,
+    };
+    if token_holder != client_id && !sub_aud_has_client {
+        return (
+            "403 Forbidden",
+            json!({"error": "access_denied", "error_description": "Client is not within the token audience"})
+                .to_string(),
+        );
+    }
+
+    let mut out_claims = Map::new();
+    out_claims.insert("iss".to_owned(), Value::String(st.realm_issuer_url.clone()));
+    out_claims.insert("azp".to_owned(), Value::String(client_id.to_owned()));
+    out_claims.insert("iat".to_owned(), Value::from(now));
+    out_claims.insert("nbf".to_owned(), Value::from(now));
+    let has_basic = client
+        .get("defaultClientScopes")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("basic")));
+    if has_basic && let Some(sub) = sub_claims.get("sub").and_then(Value::as_str) {
+        out_claims.insert("sub".to_owned(), Value::String(sub.to_owned()));
+    }
+
+    // Apply client's protocolMappers onto the exchanged access token.
+    let mut audiences: Vec<String> = Vec::new();
+    if let Some(mappers) = client.get("protocolMappers").and_then(Value::as_array) {
+        for mapper in mappers {
+            let Some(m) = mapper.as_object() else {
+                continue;
+            };
+            let Some(cfg) = m.get("config").and_then(Value::as_object) else {
+                continue;
+            };
+            if cfg.get("access.token.claim").and_then(Value::as_str) != Some("true") {
+                continue;
+            }
+            match m.get("protocolMapper").and_then(Value::as_str) {
+                Some("oidc-audience-mapper") => {
+                    if let Some(c_aud) = cfg
+                        .get("included.client.audience")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        audiences.push(c_aud.to_owned());
+                    } else if let Some(custom) = cfg
+                        .get("included.custom.audience")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        audiences.push(custom.to_owned());
+                    }
+                }
+                Some("oidc-group-membership-mapper") => {
+                    if let Some(claim_name) = cfg.get("claim.name").and_then(Value::as_str) {
+                        let groups = sub_claims
+                            .get("groups")
+                            .cloned()
+                            .unwrap_or_else(|| Value::Array(Vec::new()));
+                        out_claims.insert(claim_name.to_owned(), groups);
+                    }
+                }
+                Some("oidc-hardcoded-claim-mapper") => {
+                    if let (Some(claim_name), Some(claim_val)) = (
+                        cfg.get("claim.name").and_then(Value::as_str),
+                        cfg.get("claim.value").and_then(Value::as_str),
+                    ) {
+                        let json_val = match cfg.get("jsonType.label").and_then(Value::as_str) {
+                            Some("boolean") => Value::Bool(claim_val == "true"),
+                            _ => Value::String(claim_val.to_owned()),
+                        };
+                        out_claims.insert(claim_name.to_owned(), json_val);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // `AbstractTokenExchangeProvider.getTargetAudienceClients()` + `TokenManager.restrictRequestedAudience`
+    // + `StandardTokenExchangeProvider.checkRequestedAudiences`: any explicit `audience` form
+    // parameter MUST resolve to an enabled realm client (`400 invalid_client` if absent/disabled)
+    // AND remain present in the access token's `aud` claim after protocol mappers run!
+    if let Some(req_aud) = form.get("audience").filter(|s| !s.is_empty()) {
+        let Some(target_client) = st
+            .clients
+            .values()
+            .find(|c| c.get("clientId").and_then(Value::as_str) == Some(req_aud.as_str()))
+        else {
+            return (
+                "400 Bad Request",
+                json!({"error": "invalid_client", "error_description": "Audience not found"})
+                    .to_string(),
+            );
+        };
+        if target_client.get("enabled").and_then(Value::as_bool) != Some(true) {
+            return (
+                "400 Bad Request",
+                json!({"error": "invalid_client", "error_description": "Client disabled"})
+                    .to_string(),
+            );
+        }
+        audiences.retain(|a| a == req_aud);
+        if !audiences.iter().any(|a| a == req_aud) {
+            return (
+                "400 Bad Request",
+                json!({"error": "invalid_request", "error_description": format!("Requested audience not available: {req_aud}")})
+                    .to_string(),
+            );
+        }
+    }
+    if audiences.len() == 1 {
+        out_claims.insert("aud".to_owned(), Value::String(audiences[0].clone()));
+    } else if !audiences.is_empty() {
+        out_claims.insert(
+            "aud".to_owned(),
+            Value::Array(audiences.into_iter().map(Value::String).collect()),
+        );
+    }
+
+    let lifespan: u64 = attr(ATTR_ACCESS_TOKEN_LIFESPAN)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(300);
+    let mut exp = now + lifespan;
+    let allow_after_subject =
+        attr(ATTR_STANDARD_TOKEN_EXCHANGE_ALLOW_EXPIRATION_AFTER_SUBJECT) == Some("true");
+    if !allow_after_subject && exp > sub_exp {
+        exp = sub_exp;
+    }
+    out_claims.insert("exp".to_owned(), Value::from(exp));
+
+    let access_token = st
+        .realm_signing_key
+        .sign_rs256_jwt(&Value::Object(out_claims));
+    (
+        "200 OK",
+        json!({
+            "access_token": access_token,
+            "token_type": "Bearer",
+            "issued_token_type": RFC8693_ACCESS_TOKEN_TYPE,
+            "expires_in": exp.saturating_sub(now),
+        })
+        .to_string(),
+    )
+}
 
 fn scope_id_for_name(name: &str) -> String {
     MOCK_REALM_SCOPES
@@ -4158,6 +4525,838 @@ async fn human_login_client_reconciles_pkce_mappers_repairs_drift_and_enforces_d
     let _ = fs::remove_dir_all(sa_path.parent().unwrap());
 }
 
+#[tokio::test]
+async fn reconciles_kernel_token_exchange_client_repairs_drift_enforces_d19_and_removes_on_transition_or_detach()
+ {
+    let ctrl_key = TestRsaKeypair::from_prime_offsets("ctrl-w5", KEY_PAIR_CONTROLLER);
+    let key_a = TestRsaKeypair::from_prime_offsets("w5-alpha-k1", KEY_PAIR_STREAM_A_V1);
+    let key_b = TestRsaKeypair::from_prime_offsets("w5-beta-k1", KEY_PAIR_STREAM_B_V1);
+    let host_issuer = "https://kubernetes.default.svc.cluster.local";
+    let entry_domain = "streams.nordwerk.example.org";
+    let kernel_audience = "nordwerk-kernel-api";
+
+    let server = MockKeycloakServer::start(
+        "nordwerk-w5",
+        "workspace-controller-w5",
+        &ctrl_key,
+        host_issuer,
+        false,
+    )
+    .await;
+    let ctrl_jwt =
+        make_controller_sa_jwt(&ctrl_key, host_issuer, &server.realm_issuer(), "w5-0001");
+    let sa_path = write_temp_sa_token("ws6-w5-exchange", &ctrl_jwt);
+
+    let alpha = StreamName::parse("alpha").unwrap();
+    let beta = StreamName::parse("beta").unwrap();
+    let alpha_kernel_sibling = StreamName::parse("alpha-kernel").unwrap();
+    let alpha_issuer = StreamSaIssuer::for_stream(&alpha, entry_domain).unwrap();
+    let beta_issuer = StreamSaIssuer::for_stream(&beta, entry_domain).unwrap();
+
+    let fetcher = MapJwksFetcher::default();
+    fetcher.set_keys("alpha", &[&key_a]);
+    fetcher.set_keys("beta", &[&key_b]);
+    fetcher.set_keys("alpha-kernel", &[&key_b]);
+    fetcher.set_keys("unmanaged", &[&key_a]);
+    fetcher.set_keys("foreign", &[&key_a]);
+
+    let find_mapper = |client: &Map<String, Value>, name: &str| -> Value {
+        client["protocolMappers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing mapper {name}"))
+    };
+    let make_stream_assertion = |key: &TestRsaKeypair, stream: &StreamName, sub: &str| -> String {
+        let issuer = StreamSaIssuer::for_stream(stream, entry_domain).unwrap();
+        let now = unix_now_secs();
+        key.sign_rs256_jwt(&json!({
+            "iss": issuer.as_str(),
+            "sub": sub,
+            "aud": server.realm_issuer(),
+            "jti": format!("w5-{}-{now}", stream.as_str()),
+            "iat": now,
+            "nbf": now,
+            "exp": now + 600,
+        }))
+    };
+
+    // 1. Standalone mode (`kernel_audience: None`): NEVER creates `stream-<name>-kernel` even if
+    //    `uses_kernel: true` is passed, AND sibling Streams `alpha` and `alpha-kernel` coexist
+    //    cleanly with zero false ownership conflict!
+    let standalone_adapter = KeycloakIdentityAdapter::new(
+        server.adapter_config(sa_path.clone(), StreamClientIdTemplate::default()),
+    )
+    .unwrap();
+    let standalone_rec = IdentityReconciler::new(
+        IdentityReconcilerConfig::new(entry_domain).unwrap(),
+        fetcher.clone(),
+        standalone_adapter,
+    );
+    assert_eq!(
+        standalone_rec
+            .reconcile_stream(&StreamIdentityTarget::new(
+                alpha_kernel_sibling.clone(),
+                Lifecycle::Active
+            ))
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Created
+    );
+    assert_eq!(
+        standalone_rec
+            .reconcile_stream(
+                &StreamIdentityTarget::new(alpha.clone(), Lifecycle::Active).with_uses_kernel(true)
+            )
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Created
+    );
+    // `stream-alpha-kernel` remains the sibling Stream's workload client (no `kernel-token-exchange`).
+    assert_eq!(
+        server
+            .get_client_by_client_id("stream-alpha-kernel")
+            .unwrap()["attributes"]["workspace.stream"],
+        "alpha-kernel"
+    );
+    // Detaching `alpha` in standalone mode MUST NOT touch sibling `alpha-kernel`!
+    assert_eq!(
+        standalone_rec
+            .reconcile_stream(&StreamIdentityTarget::new(
+                alpha.clone(),
+                Lifecycle::Detached
+            ))
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Deleted
+    );
+    assert!(
+        server
+            .get_client_by_client_id("stream-alpha-kernel")
+            .is_some()
+    );
+    // Clean up sibling before kernel-enabled tests.
+    assert_eq!(
+        standalone_rec
+            .reconcile_stream(&StreamIdentityTarget::new(
+                alpha_kernel_sibling.clone(),
+                Lifecycle::Detached
+            ))
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Deleted
+    );
+    assert!(
+        server
+            .get_client_by_client_id("stream-alpha-kernel")
+            .is_none()
+    );
+
+    // 2. Kernel-enabled mode (`kernel_audience: Some("nordwerk-kernel-api")`):
+    //    - `usesKernel: false` Stream (`beta`) NEVER gets `stream-beta-kernel`.
+    //    - `usesKernel: true` Stream (`alpha`) gets `stream-alpha`, `stream-alpha-login`, AND
+    //      `stream-alpha-kernel`!
+    let mut kern_cfg = server.adapter_config(sa_path.clone(), StreamClientIdTemplate::default());
+    kern_cfg.kernel_audience = Some(kernel_audience.to_owned());
+    let kern_adapter = KeycloakIdentityAdapter::new(kern_cfg).unwrap();
+    let reconciler = IdentityReconciler::new(
+        IdentityReconcilerConfig::new(entry_domain).unwrap(),
+        fetcher.clone(),
+        kern_adapter,
+    );
+
+    let beta_non_kernel = StreamIdentityTarget::new(beta.clone(), Lifecycle::Active);
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&beta_non_kernel)
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Created
+    );
+    assert!(server.get_client_by_client_id("stream-beta").is_some());
+    assert!(
+        server
+            .get_client_by_client_id("stream-beta-login")
+            .is_some()
+    );
+    assert!(
+        server
+            .get_client_by_client_id("stream-beta-kernel")
+            .is_none(),
+        "usesKernel: false Stream must never create stream-<name>-kernel"
+    );
+
+    let alpha_kernel_target =
+        StreamIdentityTarget::new(alpha.clone(), Lifecycle::Active).with_uses_kernel(true);
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&alpha_kernel_target)
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Created
+    );
+    // Idempotent second pass with zero writes.
+    let m_before = server.metrics();
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&alpha_kernel_target)
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Unchanged
+    );
+    let m_after = server.metrics();
+    assert_eq!(m_after.admin_updates, m_before.admin_updates);
+    assert_eq!(m_after.mapper_updates, m_before.mapper_updates);
+    assert_eq!(m_after.scope_adds, m_before.scope_adds);
+    assert!(!m_after.saw_secret_field_in_client_write);
+
+    // 3. Assert exact configuration of `stream-alpha-kernel` AND strict D19 isolation of
+    //    `stream-alpha-login`!
+    let ke_client = server
+        .get_client_by_client_id("stream-alpha-kernel")
+        .expect("stream-alpha-kernel must exist");
+    assert_eq!(ke_client["enabled"], Value::Bool(true));
+    assert_eq!(ke_client["publicClient"], Value::Bool(false));
+    assert_eq!(ke_client["serviceAccountsEnabled"], Value::Bool(false));
+    assert_eq!(ke_client["standardFlowEnabled"], Value::Bool(false));
+    assert_eq!(ke_client["implicitFlowEnabled"], Value::Bool(false));
+    assert_eq!(ke_client["directAccessGrantsEnabled"], Value::Bool(false));
+    assert_eq!(ke_client["bearerOnly"], Value::Bool(false));
+    assert_eq!(ke_client["consentRequired"], Value::Bool(false));
+    assert_eq!(ke_client["fullScopeAllowed"], Value::Bool(false));
+    assert_eq!(ke_client["clientAuthenticatorType"], "federated-jwt");
+    assert_eq!(ke_client["redirectUris"], json!([]));
+    assert_eq!(ke_client["webOrigins"], json!([]));
+    assert_eq!(
+        ke_client["defaultClientScopes"],
+        json!([LOGIN_DEFAULT_CLIENT_SCOPE])
+    );
+    assert_eq!(ke_client["optionalClientScopes"], json!([]));
+    assert_eq!(
+        ke_client["attributes"]["jwt.credential.issuer"],
+        "stream-alpha"
+    );
+    assert_eq!(
+        ke_client["attributes"]["jwt.credential.sub"],
+        STREAM_KERNEL_EXCHANGE_SUBJECT
+    );
+    assert_eq!(
+        ke_client["attributes"][ATTR_STANDARD_TOKEN_EXCHANGE_ENABLED],
+        "true"
+    );
+    assert_eq!(
+        ke_client["attributes"][ATTR_STANDARD_TOKEN_EXCHANGE_REFRESH_ENABLED],
+        "NO"
+    );
+    assert_eq!(
+        ke_client["attributes"][ATTR_STANDARD_TOKEN_EXCHANGE_ALLOW_EXPIRATION_AFTER_SUBJECT],
+        "false"
+    );
+    assert_eq!(ke_client["attributes"][ATTR_USE_REFRESH_TOKENS], "false");
+    assert_eq!(
+        ke_client["attributes"][ATTR_ACCESS_TOKEN_LIFESPAN],
+        KERNEL_EXCHANGE_ACCESS_TOKEN_LIFESPAN_SECS
+    );
+    assert_eq!(
+        ke_client["attributes"]["oauth2.device.authorization.grant.enabled"],
+        "false"
+    );
+    assert_eq!(ke_client["attributes"]["oidc.ciba.grant.enabled"], "false");
+    assert_eq!(
+        ke_client["attributes"]["oauth2.jwt.authorization.grant.enabled"],
+        "false"
+    );
+    assert_eq!(
+        ke_client["attributes"][ATTR_USE_LIGHTWEIGHT_ACCESS_TOKEN],
+        "false"
+    );
+    assert_eq!(
+        ke_client["authorizationServicesEnabled"],
+        Value::Bool(false)
+    );
+    assert_eq!(
+        ke_client["attributes"][ATTR_WORKSPACE_CLIENT_ROLE],
+        CLIENT_ROLE_KERNEL_EXCHANGE
+    );
+    assert_eq!(ke_client["attributes"]["workspace.stream"], "alpha");
+    assert_eq!(
+        ke_client["attributes"]["workspace.issuer"],
+        alpha_issuer.as_str()
+    );
+    assert_eq!(ke_client["protocolMappers"].as_array().unwrap().len(), 3);
+    let m_kaud = find_mapper(&ke_client, MAPPER_KERNEL_AUDIENCE);
+    assert_eq!(m_kaud["protocolMapper"], "oidc-audience-mapper");
+    assert_eq!(
+        m_kaud["config"]["included.custom.audience"],
+        kernel_audience
+    );
+    assert_eq!(m_kaud["config"]["access.token.claim"], "true");
+    assert_eq!(m_kaud["config"]["id.token.claim"], "false");
+    assert!(m_kaud["config"]["included.client.audience"].is_null());
+    let m_kroles = find_mapper(&ke_client, MAPPER_KERNEL_ROLES);
+    assert_eq!(m_kroles["protocolMapper"], "oidc-group-membership-mapper");
+    assert_eq!(m_kroles["config"]["claim.name"], "roles");
+    assert_eq!(m_kroles["config"]["full.path"], "true");
+    assert_eq!(m_kroles["config"]["access.token.claim"], "true");
+    let m_khuman = find_mapper(&ke_client, MAPPER_KERNEL_HUMAN);
+    assert_eq!(m_khuman["protocolMapper"], "oidc-hardcoded-claim-mapper");
+    assert_eq!(m_khuman["config"]["claim.name"], "human");
+    assert_eq!(m_khuman["config"]["claim.value"], "true");
+    assert_eq!(m_khuman["config"]["jsonType.label"], "boolean");
+    assert_eq!(m_khuman["config"]["access.token.claim"], "true");
+
+    // D19 ISOLATION INVARIANT on `stream-alpha-login`: carries NEITHER `roles` NOR
+    // `<core.kernelAudience>`, and keeps `standard.token.exchange.enabled == "false"`!
+    let login_client = server
+        .get_client_by_client_id("stream-alpha-login")
+        .expect("stream-alpha-login must exist");
+    assert_eq!(
+        login_client["attributes"][ATTR_STANDARD_TOKEN_EXCHANGE_ENABLED],
+        "false"
+    );
+    assert_eq!(
+        login_client["defaultClientScopes"],
+        json!([LOGIN_DEFAULT_CLIENT_SCOPE])
+    );
+    assert_eq!(login_client["optionalClientScopes"], json!([]));
+    assert_eq!(login_client["protocolMappers"].as_array().unwrap().len(), 3);
+    let login_aud = find_mapper(&login_client, MAPPER_STREAM_AUDIENCE);
+    assert_eq!(
+        login_aud["config"]["included.custom.audience"],
+        "stream-alpha"
+    );
+    assert_ne!(
+        login_aud["config"]["included.custom.audience"],
+        kernel_audience
+    );
+    assert!(
+        login_client["protocolMappers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["config"]["claim.name"] != "roles"
+                && m["config"]["included.custom.audience"] != kernel_audience),
+        "D19: stream-alpha-login must never carry roles claim or kernelAudience"
+    );
+
+    // 4. End-to-end cryptographic RS256 exchange proofs (mirroring real Keycloak 26.8.2):
+    //    4a. `stream-alpha` workload assertion STILL succeeds (`200 OK`) alongside
+    //        `stream-alpha-kernel` (zero `Multiple clients matches attributes` collision!).
+    let wl_jwt = make_stream_assertion(&key_a, &alpha, STREAM_WORKLOAD_SUBJECT);
+    let (status, body) = server
+        .present_workload_assertion("stream-alpha", &wl_jwt)
+        .await;
+    assert_eq!(status, 200, "workload client must stay unaffected: {body}");
+
+    //    4b. `grant_type=client_credentials` against `stream-alpha-kernel` is REFUSED `401`
+    //        because `serviceAccountsEnabled: false`!
+    let ke_jwt = make_stream_assertion(&key_a, &alpha, STREAM_KERNEL_EXCHANGE_SUBJECT);
+    let (status, body) = server
+        .present_workload_assertion("stream-alpha-kernel", &ke_jwt)
+        .await;
+    assert_eq!(
+        status, 401,
+        "stream-alpha-kernel must refuse client_credentials (no forging human:true): {body}"
+    );
+
+    //    4c. `grant_type=token-exchange` against `stream-alpha` workload client is REFUSED `400`.
+    let human_subject_token = server.mint_realm_human_token(
+        "acct-human-001",
+        "alpha-bff-web",
+        &["stream-alpha-kernel"],
+        &["/nordwerk/alpha/pruefer", "/nordwerk/alpha/betreiber"],
+        90, // shorter than 300s lifespan to prove expiration capping!
+    );
+    let (status, body) = server
+        .present_token_exchange(
+            "stream-alpha",
+            &wl_jwt,
+            &human_subject_token,
+            Some(kernel_audience),
+            None,
+        )
+        .await;
+    assert_eq!(
+        status, 400,
+        "workload client stream-alpha must refuse RFC 8693 token exchange: {body}"
+    );
+
+    //    4d. Valid RFC 8693 exchange on `stream-alpha-kernel`:
+    //        - Without an enabled `<core.kernelAudience>` realm client, omitting `audience` STILL
+    //          succeeds via `kernel-audience`, whereas passing `audience=<core.kernelAudience>`
+    //          fails `400 Audience not found` (matching Keycloak 26.8.2 `getTargetAudienceClients`).
+    //        - Once the installation's `bearerOnly: true` target client `<core.kernelAudience>`
+    //          exists and is enabled, BOTH omitted `audience` AND `audience=<core.kernelAudience>`
+    //          succeed, yielding RS256 access tokens matching `nexus_v2` `edge.rs` (`aud`,
+    //          unchanged `sub`, JSON bool `human: true`, `roles`, capped `exp <= subject_token.exp`)!
+    let (status_no_target_client, _) = server
+        .present_token_exchange(
+            "stream-alpha-kernel",
+            &ke_jwt,
+            &human_subject_token,
+            Some(kernel_audience),
+            None,
+        )
+        .await;
+    assert_eq!(
+        status_no_target_client, 400,
+        "Keycloak 26.8.2 requires an enabled realm client for explicit audience=<kernelAudience>"
+    );
+    // Register enabled bearerOnly realm client `<core.kernelAudience>` plus another enabled client
+    // `other-service-aud` (to prove `checkRequestedAudiences` refuses wrong target audiences too).
+    for (uuid, cid) in [
+        ("kc-target-kernel-aud", kernel_audience),
+        ("kc-target-other-aud", "other-service-aud"),
+    ] {
+        let mut target_obj = Map::new();
+        target_obj.insert("id".to_owned(), Value::String(uuid.to_owned()));
+        target_obj.insert("clientId".to_owned(), Value::String(cid.to_owned()));
+        target_obj.insert("enabled".to_owned(), Value::Bool(true));
+        target_obj.insert("publicClient".to_owned(), Value::Bool(false));
+        target_obj.insert("bearerOnly".to_owned(), Value::Bool(true));
+        server.insert_preexisting_client(uuid, target_obj);
+    }
+    let sub_claims = decode_jwt_part(&human_subject_token, 1).unwrap();
+    let sub_exp = sub_claims["exp"].as_u64().unwrap();
+    for requested_aud in [None, Some(kernel_audience)] {
+        let (status, body) = server
+            .present_token_exchange(
+                "stream-alpha-kernel",
+                &ke_jwt,
+                &human_subject_token,
+                requested_aud,
+                None,
+            )
+            .await;
+        assert_eq!(
+            status, 200,
+            "token exchange (aud={requested_aud:?}): {body}"
+        );
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["issued_token_type"], RFC8693_ACCESS_TOKEN_TYPE);
+        let exchanged_claims = server.verify_realm_token(parsed["access_token"].as_str().unwrap());
+        assert_eq!(exchanged_claims["iss"], server.realm_issuer());
+        assert_eq!(exchanged_claims["aud"], kernel_audience);
+        assert_eq!(exchanged_claims["sub"], "acct-human-001");
+        assert_eq!(exchanged_claims["human"], Value::Bool(true));
+        assert_eq!(
+            exchanged_claims["roles"],
+            json!(["/nordwerk/alpha/pruefer", "/nordwerk/alpha/betreiber"])
+        );
+        let exchanged_exp = exchanged_claims["exp"].as_u64().unwrap();
+        assert!(
+            exchanged_exp <= sub_exp,
+            "exchanged exp ({exchanged_exp}) must not outlive subject_token exp ({sub_exp})"
+        );
+    }
+
+    //    4e. Negative exchange guards:
+    //        - wrong `audience` -> `400`
+    //        - `requested_token_type=refresh_token` -> `400`
+    //        - `stream-alpha-login` token (`aud: stream-alpha`) -> `403` (D19!)
+    //        - cross-Stream assertion (`beta` asserting as `stream-alpha-kernel`) -> `401`
+    let (status, _) = server
+        .present_token_exchange(
+            "stream-alpha-kernel",
+            &ke_jwt,
+            &human_subject_token,
+            Some("other-service-aud"),
+            None,
+        )
+        .await;
+    assert_eq!(status, 400);
+    let (status, _) = server
+        .present_token_exchange(
+            "stream-alpha-kernel",
+            &ke_jwt,
+            &human_subject_token,
+            Some(kernel_audience),
+            Some("urn:ietf:params:oauth:token-type:refresh_token"),
+        )
+        .await;
+    assert_eq!(status, 400);
+    let virtual_api_login_token = server.mint_realm_human_token(
+        "acct-human-001",
+        "stream-alpha-login",
+        &["stream-alpha"],
+        &["/nordwerk/alpha/pruefer"],
+        900,
+    );
+    let (status, body) = server
+        .present_token_exchange(
+            "stream-alpha-kernel",
+            &ke_jwt,
+            &virtual_api_login_token,
+            Some(kernel_audience),
+            None,
+        )
+        .await;
+    assert_eq!(
+        status, 403,
+        "D19: stream-alpha-login token must be refused by stream-alpha-kernel exchange: {body}"
+    );
+    let beta_ke_jwt = make_stream_assertion(&key_b, &beta, STREAM_KERNEL_EXCHANGE_SUBJECT);
+    let (status, _) = server
+        .present_token_exchange(
+            "stream-alpha-kernel",
+            &beta_ke_jwt,
+            &human_subject_token,
+            Some(kernel_audience),
+            None,
+        )
+        .await;
+    assert!(status == 400 || status == 401);
+
+    // 5. Comprehensive drift repair on `stream-alpha-kernel` (fields, attributes, mappers, scopes,
+    //    AND omitted list-response fallback).
+    server.mutate_client_by_client_id("stream-alpha-kernel", |c| {
+        c.insert("serviceAccountsEnabled".to_owned(), Value::Bool(true));
+        c.insert("authorizationServicesEnabled".to_owned(), Value::Bool(true));
+        c.insert("fullScopeAllowed".to_owned(), Value::Bool(true));
+        c.insert(
+            "redirectUris".to_owned(),
+            json!(["https://evil.example.invalid/cb"]),
+        );
+        c.insert("webOrigins".to_owned(), json!(["*"]));
+        let attrs = c["attributes"].as_object_mut().unwrap();
+        attrs.insert(
+            ATTR_STANDARD_TOKEN_EXCHANGE_ENABLED.to_owned(),
+            Value::String("false".to_owned()),
+        );
+        attrs.insert(
+            ATTR_STANDARD_TOKEN_EXCHANGE_REFRESH_ENABLED.to_owned(),
+            Value::String("SAME_SESSION".to_owned()),
+        );
+        attrs.insert(
+            ATTR_STANDARD_TOKEN_EXCHANGE_ALLOW_EXPIRATION_AFTER_SUBJECT.to_owned(),
+            Value::String("true".to_owned()),
+        );
+        attrs.insert(
+            ATTR_USE_REFRESH_TOKENS.to_owned(),
+            Value::String("true".to_owned()),
+        );
+        attrs.insert(
+            ATTR_ACCESS_TOKEN_LIFESPAN.to_owned(),
+            Value::String("3600".to_owned()),
+        );
+        attrs.insert(
+            "oauth2.jwt.authorization.grant.enabled".to_owned(),
+            Value::String("true".to_owned()),
+        );
+        attrs.insert(
+            ATTR_USE_LIGHTWEIGHT_ACCESS_TOKEN.to_owned(),
+            Value::String("true".to_owned()),
+        );
+        c.insert(
+            "defaultClientScopes".to_owned(),
+            json!(["basic", "roles", "kc-admin-api"]),
+        );
+        c.insert("optionalClientScopes".to_owned(), json!(["offline_access"]));
+        let mappers = c["protocolMappers"].as_array_mut().unwrap();
+        // Tamper kernel-audience (wrong custom aud + injected client aud), flip kernel-human,
+        // drop kernel-roles, add rogue mapper.
+        mappers.retain(|m| m["name"] != MAPPER_KERNEL_ROLES);
+        for m in mappers.iter_mut() {
+            if m["name"] == MAPPER_KERNEL_AUDIENCE {
+                m["config"]["included.custom.audience"] = Value::String("wrong-aud".to_owned());
+                m["config"]["included.client.audience"] =
+                    Value::String("realm-management".to_owned());
+            } else if m["name"] == MAPPER_KERNEL_HUMAN {
+                m["config"]["claim.value"] = Value::String("false".to_owned());
+                m["config"]["jsonType.label"] = Value::String("String".to_owned());
+            }
+        }
+        mappers.push(json!({
+            "id": "rogue-ke-mapper",
+            "name": "rogue-extra",
+            "protocol": "openid-connect",
+            "protocolMapper": "oidc-hardcoded-claim-mapper",
+            "consentRequired": false,
+            "config": {"claim.name": "admin", "claim.value": "true", "access.token.claim": "true"}
+        }));
+    });
+    server.state.lock().unwrap().omit_mappers_in_client_list = true;
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&alpha_kernel_target)
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Updated
+    );
+    server.state.lock().unwrap().omit_mappers_in_client_list = false;
+    let repaired = server
+        .get_client_by_client_id("stream-alpha-kernel")
+        .unwrap();
+    assert_eq!(repaired["serviceAccountsEnabled"], Value::Bool(false));
+    assert_eq!(repaired["authorizationServicesEnabled"], Value::Bool(false));
+    assert_eq!(repaired["fullScopeAllowed"], Value::Bool(false));
+    assert_eq!(repaired["redirectUris"], json!([]));
+    assert_eq!(repaired["webOrigins"], json!([]));
+    assert_eq!(
+        repaired["attributes"][ATTR_STANDARD_TOKEN_EXCHANGE_ENABLED],
+        "true"
+    );
+    assert_eq!(
+        repaired["attributes"][ATTR_STANDARD_TOKEN_EXCHANGE_REFRESH_ENABLED],
+        "NO"
+    );
+    assert_eq!(
+        repaired["attributes"][ATTR_STANDARD_TOKEN_EXCHANGE_ALLOW_EXPIRATION_AFTER_SUBJECT],
+        "false"
+    );
+    assert_eq!(repaired["attributes"][ATTR_USE_REFRESH_TOKENS], "false");
+    assert_eq!(
+        repaired["attributes"][ATTR_ACCESS_TOKEN_LIFESPAN],
+        KERNEL_EXCHANGE_ACCESS_TOKEN_LIFESPAN_SECS
+    );
+    assert_eq!(
+        repaired["attributes"]["oauth2.jwt.authorization.grant.enabled"],
+        "false"
+    );
+    assert_eq!(
+        repaired["attributes"][ATTR_USE_LIGHTWEIGHT_ACCESS_TOKEN],
+        "false"
+    );
+    assert_eq!(
+        repaired["defaultClientScopes"],
+        json!([LOGIN_DEFAULT_CLIENT_SCOPE])
+    );
+    assert_eq!(repaired["optionalClientScopes"], json!([]));
+    assert_eq!(repaired["protocolMappers"].as_array().unwrap().len(), 3);
+    let rep_aud = find_mapper(&repaired, MAPPER_KERNEL_AUDIENCE);
+    assert_eq!(
+        rep_aud["config"]["included.custom.audience"],
+        kernel_audience
+    );
+    assert!(rep_aud["config"]["included.client.audience"].is_null());
+    let rep_human = find_mapper(&repaired, MAPPER_KERNEL_HUMAN);
+    assert_eq!(rep_human["config"]["claim.value"], "true");
+    assert_eq!(rep_human["config"]["jsonType.label"], "boolean");
+    let rep_roles = find_mapper(&repaired, MAPPER_KERNEL_ROLES);
+    assert_eq!(rep_roles["config"]["claim.name"], "roles");
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&alpha_kernel_target)
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Unchanged
+    );
+
+    // 6. Stream-name collision protection: while `alpha` owns `stream-alpha-kernel`, reconciling
+    //    a Stream named `alpha-kernel` MUST fail closed on both upsert and detach!
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&StreamIdentityTarget::new(
+                alpha_kernel_sibling.clone(),
+                Lifecycle::Active
+            ))
+            .await
+            .unwrap_err()
+            .code(),
+        "identity-ownership-conflict"
+    );
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&StreamIdentityTarget::new(
+                alpha_kernel_sibling,
+                Lifecycle::Detached
+            ))
+            .await
+            .unwrap_err()
+            .code(),
+        "identity-ownership-conflict"
+    );
+    assert_eq!(
+        server
+            .get_client_by_client_id("stream-alpha-kernel")
+            .unwrap()["attributes"]["workspace.stream"],
+        "alpha"
+    );
+
+    // 7. Unmanaged pre-existing `stream-unmanaged-kernel` fails closed on upsert (both usesKernel
+    //    true and false) and delete with zero writes!
+    let mut manual_ke = Map::new();
+    manual_ke.insert("id".to_owned(), Value::String("manual-ke-uuid".to_owned()));
+    manual_ke.insert(
+        "clientId".to_owned(),
+        Value::String("stream-unmanaged-kernel".to_owned()),
+    );
+    manual_ke.insert("publicClient".to_owned(), Value::Bool(false));
+    server.insert_preexisting_client("manual-ke-uuid", manual_ke);
+    let unmanaged = StreamName::parse("unmanaged").unwrap();
+    for target in [
+        StreamIdentityTarget::new(unmanaged.clone(), Lifecycle::Active).with_uses_kernel(true),
+        StreamIdentityTarget::new(unmanaged.clone(), Lifecycle::Active).with_uses_kernel(false),
+        StreamIdentityTarget::new(unmanaged, Lifecycle::Detached),
+    ] {
+        assert_eq!(
+            reconciler
+                .reconcile_stream(&target)
+                .await
+                .unwrap_err()
+                .code(),
+            "identity-ownership-conflict"
+        );
+    }
+    assert!(server.get_client_by_client_id("stream-unmanaged").is_none());
+
+    // 8. Event-driven wake (`send_access_changes`): flipping `uses_kernel` emits
+    //    `IdentityTrigger::Stream(target)` immediately!
+    let alpha_non_kernel_target =
+        StreamIdentityTarget::new(alpha.clone(), Lifecycle::Active).with_uses_kernel(false);
+    let wake_source = StaticStreamSource::default();
+    wake_source.set(vec![
+        alpha_kernel_target.clone().with_access_revision("rv-1"),
+    ]);
+    let seen = seed_access(&wake_source).await;
+    let (tx, mut rx) = mpsc::channel(8);
+    let (cancel_tx, mut cancel_rx) = watch::channel(false);
+    let poller = tokio::spawn({
+        let src = wake_source.clone();
+        async move {
+            send_access_changes(&src, &tx, Duration::from_millis(20), seen, &mut cancel_rx).await;
+        }
+    });
+    let flipped = alpha_non_kernel_target.clone().with_access_revision("rv-1");
+    wake_source.set(vec![flipped.clone()]);
+    assert_eq!(
+        next_trigger(&mut rx).await,
+        Some(IdentityTrigger::Stream(flipped)),
+        "usesKernel flip must trigger immediate identity reconciliation"
+    );
+    let _ = cancel_tx.send(true);
+    let _ = poller.await;
+
+    // 9. Transitions: `sleeping` preserves `stream-alpha-kernel`; `usesKernel: true -> false`
+    //    removes `stream-alpha-kernel` cleanly while preserving `stream-alpha` and
+    //    `stream-alpha-login`; re-enabling recreates it; partial-delete + `detached` removes all!
+    assert_eq!(
+        reconciler
+            .reconcile_stream(
+                &StreamIdentityTarget::new(alpha.clone(), Lifecycle::Sleeping)
+                    .with_uses_kernel(true)
+            )
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::PreservedSleeping
+    );
+    assert!(
+        server
+            .get_client_by_client_id("stream-alpha-kernel")
+            .is_some()
+    );
+
+    // `usesKernel: true -> false` removes `stream-alpha-kernel` cleanly.
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&alpha_non_kernel_target)
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Updated
+    );
+    assert!(
+        server
+            .get_client_by_client_id("stream-alpha-kernel")
+            .is_none()
+    );
+    assert!(server.get_client_by_client_id("stream-alpha").is_some());
+    assert!(
+        server
+            .get_client_by_client_id("stream-alpha-login")
+            .is_some()
+    );
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&alpha_non_kernel_target)
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Unchanged
+    );
+
+    // Re-enable `usesKernel: true` -> recreates `stream-alpha-kernel`, then simulate partial
+    // delete leaving ONLY `stream-alpha-kernel` and verify `find_remaining_stream_registration`,
+    // `has_stream_client_jwks`, and `detached` teardown!
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&alpha_kernel_target)
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Created
+    );
+    {
+        let mut st = server.state.lock().unwrap();
+        st.idps.remove("stream-alpha");
+        st.clients.retain(|_, c| {
+            let cid = c.get("clientId").and_then(Value::as_str);
+            cid != Some("stream-alpha") && cid != Some("stream-alpha-login")
+        });
+    }
+    assert_eq!(
+        reconciler
+            .adapter()
+            .find_remaining_stream_registration(&alpha, &alpha_issuer)
+            .await
+            .unwrap(),
+        Some("stream-alpha-kernel".to_owned())
+    );
+    assert!(
+        reconciler
+            .adapter()
+            .has_stream_client_jwks(&alpha, &alpha_issuer)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&StreamIdentityTarget::new(
+                alpha.clone(),
+                Lifecycle::Detached
+            ))
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Deleted
+    );
+    assert_eq!(
+        reconciler
+            .adapter()
+            .find_remaining_stream_registration(&alpha, &alpha_issuer)
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(
+        server
+            .get_client_by_client_id("stream-alpha-kernel")
+            .is_none()
+    );
+    assert!(
+        reconciler
+            .adapter()
+            .has_stream_client_jwks(&beta, &beta_issuer)
+            .await
+            .unwrap(),
+        "detaching alpha must leave beta intact"
+    );
+
+    let _ = fs::remove_dir_all(sa_path.parent().unwrap());
+}
+
 // ============================================================================
 // Opt-In Live vCluster `/openid/v1/jwks` Sandbox Verifier (U4)
 // ============================================================================
@@ -4207,14 +5406,14 @@ async fn live_vcluster_jwks_sandbox_verifier() {
     let issuer = StreamSaIssuer::for_stream(&stream, "streams.sandbox.example.org").unwrap();
     assert_eq!(
         adapter
-            .upsert_stream_client_jwks(&stream, &issuer, &jwks)
+            .upsert_stream_client_jwks(&stream, &issuer, &jwks, false)
             .await
             .unwrap(),
         UpsertOutcome::Created
     );
     assert_eq!(
         adapter
-            .upsert_stream_client_jwks(&stream, &issuer, &jwks)
+            .upsert_stream_client_jwks(&stream, &issuer, &jwks, false)
             .await
             .unwrap(),
         UpsertOutcome::Unchanged
@@ -4482,6 +5681,8 @@ async fn keycloak_live_registers_rotates_removes_and_refuses_foreign_assertions(
     )
     .allow_loopback_http_for_tests();
     cfg.sa_token_path = sa_path.clone();
+    let kernel_audience = "werkhof-kernel-api";
+    cfg.kernel_audience = Some(kernel_audience.to_owned());
     let adapter = KeycloakIdentityAdapter::new(cfg).unwrap();
     let alpha = StreamName::parse("alpha").unwrap();
     let beta = StreamName::parse("beta").unwrap();
@@ -4552,7 +5753,9 @@ async fn keycloak_live_registers_rotates_removes_and_refuses_foreign_assertions(
         adapter,
     );
     let reconcile = |stream: &StreamName, lifecycle: Lifecycle| {
-        let target = StreamIdentityTarget::new(stream.clone(), lifecycle);
+        let uses_kernel = stream.as_str() == "alpha";
+        let target =
+            StreamIdentityTarget::new(stream.clone(), lifecycle).with_uses_kernel(uses_kernel);
         let reconciler = &reconciler;
         async move { reconciler.reconcile_stream(&target).await.unwrap().action }
     };
@@ -4669,6 +5872,324 @@ async fn keycloak_live_registers_rotates_removes_and_refuses_foreign_assertions(
             .any(|m| m["name"] == MAPPER_STREAM_AUDIENCE
                 && m["config"]["included.custom.audience"] == "stream-alpha"
                 && m["config"]["id.token.claim"] == "true")
+    );
+
+    // W5 live Keycloak 26.8.2 verification: `stream-alpha-kernel` exists for `usesKernel: true`
+    // (`alpha`), is absent for `usesKernel: false` (`beta`), refuses `client_credentials` (401),
+    // executes real RFC 8693 Standard Token Exchange yielding `aud: <kernel_audience>`, unchanged
+    // `sub`, `roles`, and boolean `human: true`, and refuses a `stream-alpha-login` token (403).
+    let (_, beta_ke_clients) = kc
+        .admin(
+            http::Method::GET,
+            "/clients?clientId=stream-beta-kernel",
+            &admin,
+            None,
+        )
+        .await;
+    assert!(
+        beta_ke_clients.as_array().unwrap().is_empty(),
+        "usesKernel: false Stream beta must not create stream-beta-kernel"
+    );
+    let (_, alpha_ke_clients) = kc
+        .admin(
+            http::Method::GET,
+            "/clients?clientId=stream-alpha-kernel",
+            &admin,
+            None,
+        )
+        .await;
+    let alpha_ke = &alpha_ke_clients[0];
+    assert_eq!(alpha_ke["publicClient"], Value::Bool(false));
+    assert_eq!(alpha_ke["serviceAccountsEnabled"], Value::Bool(false));
+    assert_eq!(alpha_ke["clientAuthenticatorType"], "federated-jwt");
+    assert_eq!(
+        alpha_ke["attributes"][ATTR_STANDARD_TOKEN_EXCHANGE_ENABLED],
+        "true"
+    );
+    assert_eq!(
+        alpha_ke["attributes"]["jwt.credential.sub"],
+        STREAM_KERNEL_EXCHANGE_SUBJECT
+    );
+    // Register a target realm client named `<kernel_audience>`, a synthetic human user in group
+    // `/werkhof/alpha/pruefer`, and a BFF direct-grant test client emitting `aud: stream-alpha-kernel`
+    // so real Keycloak 26.8.2 executes the full RFC 8693 token exchange end-to-end.
+    let (status, body) = kc
+        .admin(
+            post.clone(),
+            "/clients",
+            &admin,
+            Some(json!({
+                "clientId": kernel_audience,
+                "enabled": true,
+                "publicClient": false,
+                "bearerOnly": true,
+            })),
+        )
+        .await;
+    assert_eq!(status, 201, "create kernel audience client: {body}");
+    let (status, body) = kc
+        .admin(
+            post.clone(),
+            "/clients",
+            &admin,
+            Some(json!({
+                "clientId": "alpha-bff-test",
+                "enabled": true,
+                "publicClient": true,
+                "directAccessGrantsEnabled": true,
+                "protocolMappers": [{
+                    "name": "bff-exchange-aud",
+                    "protocol": "openid-connect",
+                    "protocolMapper": "oidc-audience-mapper",
+                    "consentRequired": false,
+                    "config": {
+                        "included.client.audience": "stream-alpha-kernel",
+                        "access.token.claim": "true",
+                        "id.token.claim": "false",
+                    }
+                }]
+            })),
+        )
+        .await;
+    assert_eq!(status, 201, "create bff test client: {body}");
+    let (status, body) = kc
+        .admin(
+            post.clone(),
+            "/clients",
+            &admin,
+            Some(json!({
+                "clientId": "alpha-vapi-login-test",
+                "enabled": true,
+                "publicClient": true,
+                "directAccessGrantsEnabled": true,
+                "defaultClientScopes": ["basic"],
+                "optionalClientScopes": [],
+                "protocolMappers": [{
+                    "name": "vapi-only-aud",
+                    "protocol": "openid-connect",
+                    "protocolMapper": "oidc-audience-mapper",
+                    "consentRequired": false,
+                    "config": {
+                        "included.custom.audience": "stream-alpha",
+                        "access.token.claim": "true",
+                        "id.token.claim": "false",
+                    }
+                }]
+            })),
+        )
+        .await;
+    assert_eq!(status, 201, "create vapi login test client: {body}");
+    let (status, body) = kc
+        .admin(
+            post.clone(),
+            "/groups",
+            &admin,
+            Some(json!({"name": "werkhof"})),
+        )
+        .await;
+    assert_eq!(status, 201, "create root group: {body}");
+    let (_, groups) = kc.admin(http::Method::GET, "/groups", &admin, None).await;
+    let root_gid = groups
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["name"] == "werkhof")
+        .expect("werkhof group must exist")["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (status, body) = kc
+        .admin(
+            post.clone(),
+            &format!("/groups/{root_gid}/children"),
+            &admin,
+            Some(json!({"name": "alpha"})),
+        )
+        .await;
+    assert_eq!(status, 201, "create alpha subgroup: {body}");
+    let alpha_gid = body["id"].as_str().unwrap().to_owned();
+    let (status, body) = kc
+        .admin(
+            post.clone(),
+            &format!("/groups/{alpha_gid}/children"),
+            &admin,
+            Some(json!({"name": "pruefer"})),
+        )
+        .await;
+    assert_eq!(status, 201, "create pruefer subgroup: {body}");
+    let role_gid = body["id"].as_str().unwrap().to_owned();
+    let (status, body) = kc
+        .admin(
+            post.clone(),
+            "/users",
+            &admin,
+            Some(json!({
+                "username": "human-alpha-1",
+                "firstName": "Test",
+                "lastName": "Human",
+                "email": "human-alpha-1@werkhof.example.invalid",
+                "enabled": true,
+                "emailVerified": true,
+                "credentials": [{"type": "password", "value": "synthetic-test-pass-1", "temporary": false}],
+            })),
+        )
+        .await;
+    assert_eq!(status, 201, "create human user: {body}");
+    let (_, users) = kc
+        .admin(
+            http::Method::GET,
+            "/users?username=human-alpha-1",
+            &admin,
+            None,
+        )
+        .await;
+    let human_sub = users[0]["id"].as_str().unwrap().to_owned();
+    let (status, _) = kc
+        .admin(
+            http::Method::PUT,
+            &format!("/users/{human_sub}/groups/{role_gid}"),
+            &admin,
+            None,
+        )
+        .await;
+    assert_eq!(status, 204);
+    let (status, bff_tok) = kc
+        .token(
+            realm,
+            &[
+                ("grant_type", "password"),
+                ("client_id", "alpha-bff-test"),
+                ("username", "human-alpha-1"),
+                ("password", "synthetic-test-pass-1"),
+            ],
+        )
+        .await;
+    assert_eq!(status, 200, "bff password grant failed: {bff_tok}");
+    let subject_tok = bff_tok["access_token"].as_str().unwrap().to_owned();
+    let subject_exp = decode_jwt_part(&subject_tok, 1).unwrap()["exp"]
+        .as_u64()
+        .unwrap();
+    let (status, vapi_tok) = kc
+        .token(
+            realm,
+            &[
+                ("grant_type", "password"),
+                ("client_id", "alpha-vapi-login-test"),
+                ("username", "human-alpha-1"),
+                ("password", "synthetic-test-pass-1"),
+            ],
+        )
+        .await;
+    assert_eq!(status, 200, "vapi password grant failed: {vapi_tok}");
+    let vapi_subject_tok = vapi_tok["access_token"].as_str().unwrap().to_owned();
+
+    let now_ke = unix_now_secs();
+    let ke_assertion = key_a1.sign_rs256_jwt(&json!({
+        "iss": alpha_issuer.as_str(),
+        "sub": STREAM_KERNEL_EXCHANGE_SUBJECT,
+        "aud": realm_issuer,
+        "jti": format!("live-ke-{now_ke}"),
+        "iat": now_ke,
+        "nbf": now_ke,
+        "exp": now_ke + 600,
+    }));
+    // `client_credentials` MUST be refused on `stream-alpha-kernel` (`serviceAccountsEnabled: false`).
+    let (status, _) = kc
+        .present_assertion("stream-alpha-kernel", &ke_assertion)
+        .await;
+    assert_eq!(status, 401);
+    // Real Keycloak 26.8.2 RFC 8693 standard token exchange yields `aud`, `sub`, `roles`, `human: true`,
+    // with `exp` capped at `subject_token.exp`.
+    let (status, exchanged) = kc
+        .token(
+            realm,
+            &[
+                ("grant_type", RFC8693_TOKEN_EXCHANGE_GRANT_TYPE),
+                ("client_id", "stream-alpha-kernel"),
+                ("client_assertion_type", RFC7523_JWT_BEARER_ASSERTION_TYPE),
+                ("client_assertion", &ke_assertion),
+                ("subject_token", &subject_tok),
+                ("subject_token_type", RFC8693_ACCESS_TOKEN_TYPE),
+                ("audience", kernel_audience),
+            ],
+        )
+        .await;
+    assert_eq!(status, 200, "live RFC 8693 exchange failed: {exchanged}");
+    let ex_claims = decode_jwt_part(exchanged["access_token"].as_str().unwrap(), 1).unwrap();
+    assert_eq!(ex_claims["sub"], human_sub);
+    assert_eq!(ex_claims["aud"], kernel_audience);
+    assert_eq!(ex_claims["human"], Value::Bool(true));
+    assert_eq!(ex_claims["roles"], json!(["/werkhof/alpha/pruefer"]));
+    assert!(
+        ex_claims["exp"].as_u64().unwrap() <= subject_exp,
+        "exchanged token exp must not outlive subject_token exp"
+    );
+    // Live negative checks: D19 token without `stream-alpha-kernel` in `aud` -> 403; refresh token
+    // request -> 400.
+    let (status, vapi_refused) = kc
+        .token(
+            realm,
+            &[
+                ("grant_type", RFC8693_TOKEN_EXCHANGE_GRANT_TYPE),
+                ("client_id", "stream-alpha-kernel"),
+                ("client_assertion_type", RFC7523_JWT_BEARER_ASSERTION_TYPE),
+                ("client_assertion", &ke_assertion),
+                ("subject_token", &vapi_subject_tok),
+                ("subject_token_type", RFC8693_ACCESS_TOKEN_TYPE),
+                ("audience", kernel_audience),
+            ],
+        )
+        .await;
+    assert_eq!(
+        status, 403,
+        "D19: virtual-API-scoped token must be refused by live Keycloak exchange: {vapi_refused}"
+    );
+    let (status, refresh_refused) = kc
+        .token(
+            realm,
+            &[
+                ("grant_type", RFC8693_TOKEN_EXCHANGE_GRANT_TYPE),
+                ("client_id", "stream-alpha-kernel"),
+                ("client_assertion_type", RFC7523_JWT_BEARER_ASSERTION_TYPE),
+                ("client_assertion", &ke_assertion),
+                ("subject_token", &subject_tok),
+                ("subject_token_type", RFC8693_ACCESS_TOKEN_TYPE),
+                (
+                    "requested_token_type",
+                    "urn:ietf:params:oauth:token-type:refresh_token",
+                ),
+                ("audience", kernel_audience),
+            ],
+        )
+        .await;
+    assert_eq!(
+        status, 400,
+        "refresh_token exchange must be refused on stream-alpha-kernel: {refresh_refused}"
+    );
+    // Live `usesKernel: true -> false` removes `stream-alpha-kernel`, then `true` recreates it.
+    assert_eq!(
+        reconciler
+            .reconcile_stream(
+                &StreamIdentityTarget::new(alpha.clone(), Lifecycle::Active)
+                    .with_uses_kernel(false)
+            )
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Updated
+    );
+    let (_, after_drop_ke) = kc
+        .admin(
+            http::Method::GET,
+            "/clients?clientId=stream-alpha-kernel",
+            &admin,
+            None,
+        )
+        .await;
+    assert!(after_drop_ke.as_array().unwrap().is_empty());
+    assert_eq!(
+        reconcile(&alpha, Lifecycle::Active).await,
+        ReconcileAction::Created
     );
 
     let mint = |key: &TestRsaKeypair, stream: &StreamName| {
@@ -4879,6 +6400,18 @@ async fn keycloak_live_registers_rotates_removes_and_refuses_foreign_assertions(
     assert!(
         remaining_login.as_array().unwrap().is_empty(),
         "detached Stream must also delete stream-alpha-login"
+    );
+    let (_, remaining_ke) = kc
+        .admin(
+            http::Method::GET,
+            "/clients?clientId=stream-alpha-kernel",
+            &admin,
+            None,
+        )
+        .await;
+    assert!(
+        remaining_ke.as_array().unwrap().is_empty(),
+        "detached Stream must also delete stream-alpha-kernel"
     );
     assert_eq!(
         kc.present_assertion("stream-alpha", &mint(&key_a2, &alpha))

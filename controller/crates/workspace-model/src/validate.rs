@@ -239,9 +239,20 @@ fn check_names_and_tombstones(head: &DeclarationSet, findings: &mut Vec<Validati
         }
     }
 
-    // W15 / D19: prevent OIDC client-ID collisions between `<stream>`'s public PKCE login client
-    // (`stream-<stream>-login`) and another Stream named `<stream>-login` (active or tombstoned),
-    // as well as collisions with `installation.controller.identityClientId`.
+    // W15 / W5 / D19: prevent OIDC client-ID collisions between `<stream>`'s public PKCE login
+    // client (`stream-<stream>-login`) or kernel token-exchange client (`stream-<stream>-kernel`)
+    // and another Stream named `<stream>-login` / `<stream>-kernel` (active or tombstoned), as
+    // well as collisions with `installation.controller.identityClientId`.
+    let has_core = head
+        .installation
+        .as_ref()
+        .is_some_and(|inst| inst.doc.installation.core.is_some());
+    let uses_kernel_names: BTreeSet<&str> = head
+        .streams
+        .iter()
+        .filter(|entry| entry.loaded.doc.stream.uses_kernel)
+        .map(|entry| entry.loaded.doc.stream.name.as_str())
+        .collect();
     let controller_client_id = head
         .installation
         .as_ref()
@@ -262,10 +273,29 @@ fn check_names_and_tombstones(head: &DeclarationSet, findings: &mut Vec<Validati
                 ),
             );
         }
+        if has_core
+            && let Some(base_name) = name.strip_suffix("-kernel")
+            && (uses_kernel_names.contains(base_name) || head_tombstones.contains(base_name))
+        {
+            push_head(
+                findings,
+                &entry.loaded,
+                "/stream/name",
+                "stream-kernel-client-id-collision",
+                "W5",
+                format!(
+                    "Stream name `{name}` collides with the kernel token-exchange client ID `stream-{base_name}-kernel` of Stream `{base_name}` (`SPEC.md` §5.7)"
+                ),
+            );
+        }
         if let Some(ctrl_id) = controller_client_id {
             let workload_id = format!("stream-{name}");
             let login_id = format!("stream-{name}-login");
-            if ctrl_id == workload_id || ctrl_id == login_id {
+            let kernel_id = format!("stream-{name}-kernel");
+            if ctrl_id == workload_id
+                || ctrl_id == login_id
+                || (has_core && entry.loaded.doc.stream.uses_kernel && ctrl_id == kernel_id)
+            {
                 push_head(
                     findings,
                     &entry.loaded,
