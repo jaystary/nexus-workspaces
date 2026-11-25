@@ -15,14 +15,14 @@ use crate::WORKSPACE_SCHEMA_VERSION;
 use crate::domain::{AccessMode, Lifecycle, PoolKind, RuntimeKind};
 use crate::quantities::{
     CpuMillicores, ExactBytes, K8sVersion, MAX_LOGIN_REDIRECT_URIS, MAX_SAFE_MODEL_TOKENS,
-    UrlSchemeKind, is_cidr, is_dns_label, is_dns_subdomain, is_entry_domain, is_factory_name,
-    is_git_revision, is_group_claim, is_group_scheme, is_identity_client_id, is_k8s_label_key,
-    is_k8s_label_value, is_kernel_audience, is_login_redirect_uri, is_namespaced_dns_label,
-    is_namespaced_service_name, is_namespaced_subdomain, is_oci_chart_ref, is_offer_service_name,
-    is_pinned_image_ref, is_provider_name, is_qualified_dns_name, is_relative_repo_path,
-    is_rfc1035_service_name, is_spiffe_id, is_status_context, is_stream_name, is_trust_domain,
-    is_url_path, is_usage_kind_name, is_valid_url, is_workload_subject, parse_pem_ca_bundle,
-    parse_ring_key,
+    MAX_SANDBOXED_INSTANCE_FAMILIES, UrlSchemeKind, is_cidr, is_dns_label, is_dns_subdomain,
+    is_ec2_instance_family, is_entry_domain, is_factory_name, is_git_revision, is_group_claim,
+    is_group_scheme, is_identity_client_id, is_k8s_label_key, is_k8s_label_value,
+    is_kernel_audience, is_login_redirect_uri, is_namespaced_dns_label, is_namespaced_service_name,
+    is_namespaced_subdomain, is_oci_chart_ref, is_offer_service_name, is_pinned_image_ref,
+    is_provider_name, is_qualified_dns_name, is_relative_repo_path, is_rfc1035_service_name,
+    is_spiffe_id, is_status_context, is_stream_name, is_trust_domain, is_url_path,
+    is_usage_kind_name, is_valid_url, is_workload_subject, parse_pem_ca_bundle, parse_ring_key,
 };
 use crate::strict_yaml::{SpanMap, join_index, join_pointer};
 
@@ -384,6 +384,13 @@ pub struct OwnPoolSpec {
     pub provisioner: String,
     pub node_class: String,
     pub sandboxed_node_class: String,
+    /// Optional non-empty list of 1..=16 unique lowercase EC2 instance family names rendered as a
+    /// `karpenter.k8s.aws/instance-family` `In` requirement on `runtime: sandboxed` own `NodePool`s.
+    pub sandboxed_instance_families: Option<Vec<String>>,
+    /// When `true`, `runtime: sandboxed` own `NodePool`s use the nested-virtualization capacity
+    /// floor (`4 CPU / 16Gi`) instead of the bare-metal floor (`96 CPU / 192Gi`); defaults to
+    /// `false` when omitted.
+    pub sandboxed_nested_virtualization: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2709,7 +2716,13 @@ fn validate_pools(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<PoolsSpec> 
         ctx.check_closed_keys(
             oobj,
             op,
-            &["provisioner", "nodeClass", "sandboxedNodeClass"],
+            &[
+                "provisioner",
+                "nodeClass",
+                "sandboxedNodeClass",
+                "sandboxedInstanceFamilies",
+                "sandboxedNestedVirtualization",
+            ],
         );
         let provisioner = ctx.require_const_string(oobj, op, "provisioner", "karpenter");
         let node_class = ctx.require_formatted_string(
@@ -2728,10 +2741,58 @@ fn validate_pools(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<PoolsSpec> 
             "schema",
             "must be a valid DNS subdomain (1..=253)",
         );
+        let sandboxed_instance_families = match oobj.get("sandboxedInstanceFamilies") {
+            Some(v) => {
+                let ptr = join_pointer(op, "sandboxedInstanceFamilies");
+                let too_many = v
+                    .as_array()
+                    .is_some_and(|arr| arr.len() > MAX_SANDBOXED_INSTANCE_FAMILIES);
+                if too_many {
+                    ctx.err_val(
+                        &ptr,
+                        "schema-out-of-range",
+                        "schema",
+                        format!(
+                            "`{ptr}` may contain at most {MAX_SANDBOXED_INSTANCE_FAMILIES} EC2 instance families"
+                        ),
+                    );
+                }
+                let items = ctx.validate_unique_string_array(
+                    v,
+                    &ptr,
+                    1,
+                    is_ec2_instance_family,
+                    "schema",
+                    "must be a 2..=16 character lowercase EC2 instance family name (`^[a-z][a-z0-9]{1,15}$`)",
+                );
+                if too_many { None } else { items.map(Some) }
+            }
+            None => Some(None),
+        };
+        let sandboxed_nested_virtualization = match oobj.get("sandboxedNestedVirtualization") {
+            Some(v) => {
+                let ptr = join_pointer(op, "sandboxedNestedVirtualization");
+                match v.as_bool() {
+                    Some(b) => Some(b),
+                    None => {
+                        ctx.err_val(
+                            &ptr,
+                            "schema-invalid-type",
+                            "schema",
+                            format!("`{ptr}` must be a boolean"),
+                        );
+                        None
+                    }
+                }
+            }
+            None => Some(false),
+        };
         Some(OwnPoolSpec {
             provisioner: provisioner?,
             node_class: node_class?,
             sandboxed_node_class: sandboxed_node_class?,
+            sandboxed_instance_families: sandboxed_instance_families?,
+            sandboxed_nested_virtualization: sandboxed_nested_virtualization?,
         })
     });
     Some(PoolsSpec {

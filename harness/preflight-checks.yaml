@@ -509,9 +509,11 @@ checks:
     expectedInvariant: >-
       Both EC2NodeClass objects named in installation.yaml (pools.own.nodeClass for
       default runtime and pools.own.sandboxedNodeClass for bare-metal or
-      virtualization-capable Kata nodes) report Ready=True and apply KMS root-volume
+      nested-virtualization Kata nodes) report Ready=True and apply KMS root-volume
       encryption, IMDSv2 hop limit 1, kubelet podPidsLimit (4096 Vorschlag), and
-      cost-allocation tags.
+      cost-allocation tags. When pools.own.sandboxedNestedVirtualization is true,
+      sandboxedNodeClass provisions KVM nested-virtualization nodes matching any
+      declared pools.own.sandboxedInstanceFamilies.
     failureMode:
       severity: blocker
       blocks:
@@ -552,10 +554,13 @@ checks:
     expectedInvariant: >-
       The sandboxed RuntimeClass declared in installation.yaml (Kata Containers
       with Cloud Hypervisor kata-clh-runtime-rs, Vorschlag) exists with a scheduling
-      nodeSelector targeting virtualization-capable host nodes (bare-metal or KVM
-      enabled), explicit pod overhead reservations, guest seccomp enabled
-      (disable_guest_seccomp = false), and a Ready Kata DaemonSet on matching nodes
-      (U15 unverified until live micro-VM probe succeeds).
+      nodeSelector targeting virtualization-capable host nodes carrying
+      <labelPrefix>/runtime: "sandboxed" (matching Namespace and runtime: sandboxed
+      own NodePool template labels; bare-metal or KVM nested-virtualization enabled),
+      explicit pod overhead reservations, guest seccomp enabled
+      (disable_guest_seccomp = false), and a Ready Kata DaemonSet targeting
+      <labelPrefix>/runtime: "sandboxed" nodes (U15 unverified until live micro-VM
+      probe succeeds).
     failureMode:
       severity: blocker
       blocks:

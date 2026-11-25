@@ -21,6 +21,9 @@ pub const MAX_CA_BUNDLE_BYTES: usize = 65_536;
 /// Maximum number of entries in `installation.identity.loginRedirectUris` (`installation.schema.json`).
 pub const MAX_LOGIN_REDIRECT_URIS: usize = 16;
 
+/// Maximum number of entries in `installation.pools.own.sandboxedInstanceFamilies` (`installation.schema.json`).
+pub const MAX_SANDBOXED_INSTANCE_FAMILIES: usize = 16;
+
 /// Exact positive CPU quantity in integer millicores (`SPEC.md` §4.2, `installation.schema.json`).
 ///
 /// `shortcut: CPU and byte quantities are bounded to u128 rather than arbitrary-precision
@@ -442,6 +445,18 @@ pub fn is_provider_name(raw: &str) -> bool {
         && bytes[1..]
             .iter()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+/// Validates an EC2 instance family name (`installation.pools.own.sandboxedInstanceFamilies`,
+/// `^[a-z][a-z0-9]{1,15}$`).
+#[must_use]
+pub fn is_ec2_instance_family(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    (2..=16).contains(&bytes.len())
+        && bytes[0].is_ascii_lowercase()
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
 }
 
 /// Validates `git.statusContext` (`^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$`).
@@ -1962,6 +1977,48 @@ AiBxrNxUCO3Glx6iPwD/3li9HoZ+R75Y24Ijm/G+HCBhoQ==
             assert!(
                 !is_login_redirect_uri(bad),
                 "expected invalid redirect URI: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn ec2_instance_family_enforces_exact_schema_bounds() {
+        for good in [
+            "m5",
+            "c5",
+            "t3",
+            "m7i",
+            "c7i",
+            "r7i",
+            "i3en",
+            "m6idn",
+            "hpc7a",
+            "a123456789012345",
+        ] {
+            assert!(
+                is_ec2_instance_family(good),
+                "expected valid EC2 instance family: {good}"
+            );
+        }
+
+        for bad in [
+            "",
+            "m",
+            "a1234567890123456",
+            "M7i",
+            "7i",
+            "m7i.xlarge",
+            "m7i.metal-24xl",
+            "m7i-flex",
+            "m7i_a",
+            "m7i\n",
+            " m7i",
+            "m7i ",
+            "m7i/x",
+        ] {
+            assert!(
+                !is_ec2_instance_family(bad),
+                "expected invalid EC2 instance family: {bad:?}"
             );
         }
     }

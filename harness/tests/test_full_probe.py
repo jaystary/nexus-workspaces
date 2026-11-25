@@ -1363,6 +1363,8 @@ class TestZeroNotImplementedAndLiveBackends(unittest.TestCase):
         vap_ga: bool = True,
         apf_ga: bool = True,
         eks_class: bool = False,
+        eks_instance_type: str = "m7i.metal-24xl",
+        eks_sandboxed_runtime_label: str | None = None,
         gateway_crd_present: bool = False,
         plant_fault: str | None = None,
         oidc_token_provider: Any = None,
@@ -1628,6 +1630,13 @@ class TestZeroNotImplementedAndLiveBackends(unittest.TestCase):
                         state["nodepool_selectors"].append(args[args.index("-l") + 1])
                         return _cp(argv, 0, {"items": []})
                     if eks_class:
+                        node_a_labels: dict[str, str] = {
+                            "topology.kubernetes.io/zone": "eu-central-1a",
+                            "node.kubernetes.io/instance-type": eks_instance_type,
+                            "karpenter.k8s.aws/ec2nodeclass": inst["pools"]["own"]["sandboxedNodeClass"],
+                        }
+                        if eks_sandboxed_runtime_label is not None:
+                            node_a_labels[f"{prefix}/runtime"] = eks_sandboxed_runtime_label
                         return _cp(
                             argv,
                             0,
@@ -1636,11 +1645,7 @@ class TestZeroNotImplementedAndLiveBackends(unittest.TestCase):
                                     {
                                         "metadata": {
                                             "name": "node-az-a",
-                                            "labels": {
-                                                "topology.kubernetes.io/zone": "eu-central-1a",
-                                                "node.kubernetes.io/instance-type": "m7i.metal-24xl",
-                                                "karpenter.k8s.aws/ec2nodeclass": inst["pools"]["own"]["sandboxedNodeClass"],
-                                            },
+                                            "labels": node_a_labels,
                                         },
                                         "status": {"nodeInfo": {"kernelVersion": "6.12.10-host"}},
                                     },
@@ -1661,17 +1666,20 @@ class TestZeroNotImplementedAndLiveBackends(unittest.TestCase):
                     )
 
                 if res == "node" and name:
+                    single_node_labels: dict[str, str] = {
+                        "topology.kubernetes.io/zone": "eu-central-1a",
+                        "node.kubernetes.io/instance-type": eks_instance_type,
+                        "karpenter.k8s.aws/ec2nodeclass": inst["pools"]["own"]["sandboxedNodeClass"],
+                    }
+                    if eks_sandboxed_runtime_label is not None:
+                        single_node_labels[f"{prefix}/runtime"] = eks_sandboxed_runtime_label
                     return _cp(
                         argv,
                         0,
                         {
                             "metadata": {
                                 "name": name,
-                                "labels": {
-                                    "topology.kubernetes.io/zone": "eu-central-1a",
-                                    "node.kubernetes.io/instance-type": "m7i.metal-24xl",
-                                    "karpenter.k8s.aws/ec2nodeclass": inst["pools"]["own"]["sandboxedNodeClass"],
-                                },
+                                "labels": single_node_labels,
                             },
                             "status": {"nodeInfo": {"kernelVersion": "6.12.10-host"}},
                         },
@@ -2481,6 +2489,45 @@ class TestZeroNotImplementedAndLiveBackends(unittest.TestCase):
         )
         self.assertFalse(u15_fault.ok)
         self.assertIn("kernel/runtime separation", u15_fault.detail)
+
+        # Nested-virtualization EKS host (m7i.xlarge + <labelPrefix>/runtime: "sandboxed") passes U15 when
+        # installation.pools.own.sandboxedNestedVirtualization is true, and fails closed on missing label,
+        # wrong instance family, or when sandboxedNestedVirtualization is false/omitted.
+        nv_inst = copy.deepcopy(self.nordwerk)
+        nv_inst["installation"]["pools"]["own"]["sandboxedInstanceFamilies"] = ["m7i"]
+        nv_inst["installation"]["pools"]["own"]["sandboxedNestedVirtualization"] = True
+        nv_backend_ok = self._build_live_probe_backend(
+            eks_class=True,
+            eks_instance_type="m7i.xlarge",
+            eks_sandboxed_runtime_label="sandboxed",
+        )
+        u15_nv_ok = probe_u15_sandboxed_kata_microvm(self.plan_nw, nv_inst, nv_backend_ok)
+        self.assertTrue(u15_nv_ok.ok, msg=u15_nv_ok.detail)
+
+        # Bare-metal installation (sandboxedNestedVirtualization omitted) must still reject non-.metal m7i.xlarge.
+        u15_bm_rejects_nv = probe_u15_sandboxed_kata_microvm(self.plan_nw, self.nordwerk, nv_backend_ok)
+        self.assertFalse(u15_bm_rejects_nv.ok)
+        self.assertEqual(u15_bm_rejects_nv.outcome, OUTCOME_NEEDS_EKS_HOST)
+
+        # Missing <labelPrefix>/runtime: "sandboxed" label on m7i.xlarge is rejected even with nested virt enabled.
+        nv_backend_no_lbl = self._build_live_probe_backend(
+            eks_class=True,
+            eks_instance_type="m7i.xlarge",
+            eks_sandboxed_runtime_label=None,
+        )
+        u15_nv_no_lbl = probe_u15_sandboxed_kata_microvm(self.plan_nw, nv_inst, nv_backend_no_lbl)
+        self.assertFalse(u15_nv_no_lbl.ok)
+        self.assertEqual(u15_nv_no_lbl.outcome, OUTCOME_NEEDS_EKS_HOST)
+
+        # Disallowed instance family (c7i.xlarge when sandboxedInstanceFamilies: ["m7i"]) fails own-pool check.
+        nv_backend_wrong_fam = self._build_live_probe_backend(
+            eks_class=True,
+            eks_instance_type="c7i.xlarge",
+            eks_sandboxed_runtime_label="sandboxed",
+        )
+        u15_nv_wrong_fam = probe_u15_sandboxed_kata_microvm(self.plan_nw, nv_inst, nv_backend_wrong_fam)
+        self.assertFalse(u15_nv_wrong_fam.ok)
+        self.assertIn("non-virtualization-capable", u15_nv_wrong_fam.detail)
 
         u16_eks = probe_u16_snapshot_restore_cross_zone(self.plan_nw, self.nordwerk, eks_backend)
         self.assertTrue(u16_eks.ok, msg=u16_eks.detail)

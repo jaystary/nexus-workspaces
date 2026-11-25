@@ -5,7 +5,7 @@
 //! Covers:
 //! - Positive fixtures across both disjoint invented vocabularies (`nordwerk` and `suedlicht`, `W7`),
 //!   Zentrale swap (`W18`), initial bootstrap PRs, and valid lifecycle/ring/access transitions.
-//! - 100% parity against all 81 invalid declaration counter-examples in
+//! - 100% parity against all 86 invalid declaration counter-examples in
 //!   `fixtures/invalid/{installation,stream,tombstones}/`.
 //! - Live parity with `charts/pins/vcluster-ring-defaults.yaml` (`U18`).
 //! - Strict-YAML refusals (`name: no`, duplicate key, anchor, alias, merge key, multi-doc, directive)
@@ -421,7 +421,7 @@ fn u18_matrix_matches_charts_pins_vcluster_ring_defaults_and_enforces_host_minor
 
 fn expected_schema_code_for_invalid_fixture(category: &str, fname: &str) -> &'static str {
     match (category, fname) {
-        // installation (44)
+        // installation (49)
         ("installation", "extra-top-level-property.yaml")
         | ("installation", "extra-installation-property.yaml")
         | ("installation", "task-budget-field.yaml")
@@ -449,15 +449,22 @@ fn expected_schema_code_for_invalid_fixture(category: &str, fname: &str) -> &'st
         | ("installation", "bad-spiffe-id.yaml")
         | ("installation", "declassification-stream-36-chars.yaml")
         | ("installation", "entry-domain-over-214-chars.yaml")
-        | ("installation", "gateway-bad-hosted-backend.yaml") => "schema-invalid-format",
-        ("installation", "identity-login-redirect-duplicate.yaml") => "schema-duplicate-item",
+        | ("installation", "gateway-bad-hosted-backend.yaml")
+        | ("installation", "pools-own-sandboxed-families-invalid-name.yaml") => {
+            "schema-invalid-format"
+        }
+        ("installation", "identity-login-redirect-duplicate.yaml")
+        | ("installation", "pools-own-sandboxed-families-duplicate.yaml") => {
+            "schema-duplicate-item"
+        }
         ("installation", "identity-both-incluster-and-cidrs.yaml")
         | ("installation", "identity-neither-incluster-nor-cidrs.yaml")
         | ("installation", "identity-service-without-podselector.yaml") => {
             "schema-identity-target-invalid"
         }
         ("installation", "host-cidrs-mode-empty-cidrs.yaml")
-        | ("installation", "empty-pod-selector.yaml") => "schema-empty-collection",
+        | ("installation", "empty-pod-selector.yaml")
+        | ("installation", "pools-own-sandboxed-families-empty.yaml") => "schema-empty-collection",
         ("installation", "host-cidrs-mode-missing-cidrs.yaml")
         | ("installation", "host-cidrs-mode-missing-port.yaml")
         | ("installation", "host-missing-cni-policy-kind.yaml")
@@ -467,7 +474,9 @@ fn expected_schema_code_for_invalid_fixture(category: &str, fname: &str) -> &'st
         | ("installation", "host-cnientity-with-port.yaml") => "schema-host-egress-invalid",
         ("installation", "negative-model-tokens.yaml")
         | ("installation", "zero-snapshot-interval.yaml")
-        | ("installation", "gateway-token-limit-service-bad-port.yaml") => "schema-out-of-range",
+        | ("installation", "gateway-token-limit-service-bad-port.yaml")
+        | ("installation", "pools-own-sandboxed-families-over-16.yaml") => "schema-out-of-range",
+        ("installation", "pools-own-sandboxed-nested-virt-string.yaml") => "schema-invalid-type",
         // stream (31)
         ("stream", "extra-top-level-property.yaml")
         | ("stream", "extra-stream-property.yaml")
@@ -512,10 +521,10 @@ fn expected_schema_code_for_invalid_fixture(category: &str, fname: &str) -> &'st
 }
 
 #[test]
-fn exact_schema_parity_rejects_all_81_invalid_declaration_fixtures() {
+fn exact_schema_parity_rejects_all_86_invalid_declaration_fixtures() {
     let invalid_root = fixtures_dir().join("invalid");
     let categories = [
-        ("installation", 44usize),
+        ("installation", 49usize),
         ("stream", 31usize),
         ("tombstones", 6usize),
     ];
@@ -624,7 +633,7 @@ fn exact_schema_parity_rejects_all_81_invalid_declaration_fixtures() {
             assert_eq!(report.status, CheckStatus::Failed);
         }
     }
-    assert_eq!(total_checked, 81);
+    assert_eq!(total_checked, 86);
 
     // 3. Positive schema boundary corpus (exact max lengths and boundary values must pass).
     let pr_boundary = PrFixture::from_vocab("nordwerk");
@@ -1684,4 +1693,183 @@ fn private_ca_and_login_redirect_uris_pass_valid_fixture_and_fail_closed_on_malf
             "W15",
         );
     }
+}
+
+#[test]
+fn pools_own_sandboxed_families_and_nested_virtualization_validate_and_fail_closed() {
+    // 1. Both kernel-integrated (nordwerk) and standalone (no core) installations parse omitted
+    //    defaults (`sandboxed_instance_families: None`, `sandboxed_nested_virtualization: false`)
+    //    and explicit values cleanly.
+    for (vocab, anchor) in [
+        ("nordwerk", "      sandboxedNodeClass: nw-ec2-kata\n"),
+        (
+            "standalone",
+            "      sandboxedNodeClass: meridian-ec2-kata\n",
+        ),
+    ] {
+        let base_raw =
+            fs::read_to_string(fixtures_dir().join(vocab).join("installation.yaml")).unwrap();
+        let (val_default, spans_default) = parse_strict_yaml_with_spans(&base_raw).unwrap();
+        let (doc_default, findings_default) = validate_installation_value(
+            &val_default,
+            &spans_default,
+            "installation.yaml",
+            TreeSide::Head,
+        );
+        assert!(findings_default.is_empty(), "{findings_default:?}");
+        let own_default = &doc_default.unwrap().installation.pools.own;
+        assert_eq!(own_default.sandboxed_instance_families, None);
+        assert!(!own_default.sandboxed_nested_virtualization);
+
+        let pr_valid = PrFixture::from_vocab(vocab);
+        pr_valid.replace_in_head(
+            "installation.yaml",
+            anchor,
+            &format!(
+                "{anchor}      sandboxedInstanceFamilies:\n        - m7i\n        - c7i\n      sandboxedNestedVirtualization: true\n"
+            ),
+        );
+        let rep = pr_valid.run();
+        assert!(
+            rep.is_ok(),
+            "{vocab} with valid families + nested virt failed: {:?}",
+            rep.findings
+        );
+
+        let head_raw = fs::read_to_string(pr_valid.head.join("installation.yaml")).unwrap();
+        let (val_nv, spans_nv) = parse_strict_yaml_with_spans(&head_raw).unwrap();
+        let (doc_nv, findings_nv) =
+            validate_installation_value(&val_nv, &spans_nv, "installation.yaml", TreeSide::Head);
+        assert!(findings_nv.is_empty(), "{findings_nv:?}");
+        let own_nv = &doc_nv.unwrap().installation.pools.own;
+        assert_eq!(
+            own_nv.sandboxed_instance_families,
+            Some(vec!["m7i".to_owned(), "c7i".to_owned()])
+        );
+        assert!(own_nv.sandboxed_nested_virtualization);
+    }
+
+    // 1b. Exact 16-family maximum + explicit `sandboxedNestedVirtualization: false` passes cleanly.
+    let pr_16_false = PrFixture::from_vocab("nordwerk");
+    let anchor = "      sandboxedNodeClass: nw-ec2-kata\n";
+    pr_16_false.replace_in_head(
+        "installation.yaml",
+        anchor,
+        &format!(
+            "{anchor}      sandboxedInstanceFamilies: [m5, m6i, m6a, m7i, m7a, c5, c6i, c6a, c7i, c7a, r5, r6i, r6a, r7i, i3en, a123456789012345]\n      sandboxedNestedVirtualization: false\n"
+        ),
+    );
+    let rep_16 = pr_16_false.run();
+    assert!(
+        rep_16.is_ok(),
+        "exact 16 families + false nested virt failed: {:?}",
+        rep_16.findings
+    );
+    let raw_16 = fs::read_to_string(pr_16_false.head.join("installation.yaml")).unwrap();
+    let (val_16, spans_16) = parse_strict_yaml_with_spans(&raw_16).unwrap();
+    let (doc_16, findings_16) =
+        validate_installation_value(&val_16, &spans_16, "installation.yaml", TreeSide::Head);
+    assert!(findings_16.is_empty(), "{findings_16:?}");
+    let own_16 = &doc_16.unwrap().installation.pools.own;
+    assert_eq!(
+        own_16.sandboxed_instance_families.as_ref().unwrap().len(),
+        16
+    );
+    assert!(!own_16.sandboxed_nested_virtualization);
+
+    // 2. Fail-closed boundary rejections on invalid family names, empty/duplicate/over-16 arrays,
+    //    non-string items, trailing newlines, non-boolean nested-virt, and unknown own-pool keys,
+    //    asserting exact finding codes and non-zero source (line, column) spans.
+    for (extra, expected_code) in [
+        (
+            "      sandboxedInstanceFamilies: []\n",
+            "schema-empty-collection",
+        ),
+        (
+            "      sandboxedInstanceFamilies: [m7i, m7i]\n",
+            "schema-duplicate-item",
+        ),
+        (
+            "      sandboxedInstanceFamilies: [m]\n",
+            "schema-invalid-format",
+        ),
+        (
+            "      sandboxedInstanceFamilies: [7i]\n",
+            "schema-invalid-format",
+        ),
+        (
+            "      sandboxedInstanceFamilies: [a1234567890123456]\n",
+            "schema-invalid-format",
+        ),
+        (
+            "      sandboxedInstanceFamilies: [M7i]\n",
+            "schema-invalid-format",
+        ),
+        (
+            "      sandboxedInstanceFamilies: [m7i.xlarge]\n",
+            "schema-invalid-format",
+        ),
+        (
+            "      sandboxedInstanceFamilies: [m7i-flex]\n",
+            "schema-invalid-format",
+        ),
+        (
+            "      sandboxedInstanceFamilies: [\"m7i\\n\"]\n",
+            "schema-invalid-format",
+        ),
+        (
+            "      sandboxedInstanceFamilies: [123]\n",
+            "schema-invalid-type",
+        ),
+        (
+            "      sandboxedInstanceFamilies: m7i\n",
+            "schema-invalid-type",
+        ),
+        (
+            "      sandboxedInstanceFamilies: null\n",
+            "schema-invalid-type",
+        ),
+        (
+            "      sandboxedNestedVirtualization: \"true\"\n",
+            "schema-invalid-type",
+        ),
+        (
+            "      sandboxedNestedVirtualization: 1\n",
+            "schema-invalid-type",
+        ),
+        (
+            "      sandboxedNestedVirtualization: null\n",
+            "schema-invalid-type",
+        ),
+        (
+            "      sandboxedInstanceFamily: [m7i]\n",
+            "schema-unknown-field",
+        ),
+    ] {
+        let pr_bad = PrFixture::from_vocab("nordwerk");
+        pr_bad.replace_in_head("installation.yaml", anchor, &format!("{anchor}{extra}"));
+        let rep_bad = pr_bad.run();
+        assert_refused(&rep_bad, expected_code, "schema");
+        assert!(
+            rep_bad
+                .findings
+                .iter()
+                .all(|f| f.line >= 180 && f.column >= 1),
+            "expected accurate line/col span for {extra:?}, got {:?}",
+            rep_bad.findings
+        );
+    }
+
+    // 3. 17 valid families with an invalid 17th entry reports both `schema-out-of-range` and `schema-invalid-format`.
+    let pr_17_bad = PrFixture::from_vocab("nordwerk");
+    pr_17_bad.replace_in_head(
+        "installation.yaml",
+        anchor,
+        &format!(
+            "{anchor}      sandboxedInstanceFamilies: [m5, m6i, m6a, m7i, m7a, c5, c6i, c6a, c7i, c7a, r5, r6i, r6a, r7i, r7a, i4i, M7I]\n"
+        ),
+    );
+    let rep_17_bad = pr_17_bad.run();
+    assert_refused(&rep_17_bad, "schema-out-of-range", "schema");
+    assert_refused(&rep_17_bad, "schema-invalid-format", "schema");
 }

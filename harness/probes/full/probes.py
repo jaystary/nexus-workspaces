@@ -955,7 +955,10 @@ def probe_u15_sandboxed_kata_microvm(
     start_ns = time.monotonic_ns()
     inst = installation_doc["installation"]
     expected_runtime = str(inst["runtimes"]["sandboxed"])
-    expected_own_node_class = str(inst["pools"]["own"]["sandboxedNodeClass"])
+    own_pool = inst["pools"]["own"]
+    expected_own_node_class = str(own_pool["sandboxedNodeClass"])
+    label_prefix = str(inst["labelPrefix"])
+    nested_virt = own_pool.get("sandboxedNestedVirtualization", False) is True
 
     shared_stream = _find_stream(
         plan,
@@ -974,13 +977,19 @@ def probe_u15_sandboxed_kata_microvm(
     evidence: dict[str, Any] = {
         "expectedRuntimeClass": expected_runtime,
         "expectedOwnSandboxedNodeClass": expected_own_node_class,
+        "sandboxedNestedVirtualization": nested_virt,
         "pools": {},
     }
 
     try:
         cap_check = getattr(backend, "check_sandboxed_host_capability", None)
         if callable(cap_check):
-            cap_check(expected_runtime, expected_own_node_class)
+            cap_check(
+                expected_runtime,
+                expected_own_node_class,
+                label_prefix=label_prefix,
+                nested_virtualization=nested_virt,
+            )
 
         if not backend.runtime_class_exists(expected_runtime):
             errors.append(f"host RuntimeClass {expected_runtime!r} is not installed")
@@ -5167,10 +5176,41 @@ class LiveProbeBackend:
     # U15 live primitives (Kata / Karpenter — explicit needs_eks_class_host on k3s)
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _is_node_sandboxed_virt_capable(
+        node_labels: Mapping[str, Any],
+        *,
+        label_prefix: str | None = None,
+        nested_virtualization: bool = False,
+        allowed_families: Sequence[str] | None = None,
+    ) -> bool:
+        instance_type = str(node_labels.get("node.kubernetes.io/instance-type", ""))
+        is_metal = bool(re.search(r"\.metal(?:-|$)", instance_type))
+        if allowed_families:
+            family_label = str(node_labels.get("karpenter.k8s.aws/instance-family", ""))
+            type_family = instance_type.split(".", 1)[0] if "." in instance_type else ""
+            if family_label:
+                if family_label not in allowed_families:
+                    return False
+                if type_family and type_family not in allowed_families:
+                    return False
+            elif not type_family or type_family not in allowed_families:
+                return False
+        if is_metal:
+            return True
+        if not nested_virtualization or not label_prefix:
+            return False
+        return bool(instance_type) and str(node_labels.get(f"{label_prefix}/runtime", "")) == "sandboxed"
+
     def check_sandboxed_host_capability(
-        self, expected_runtime: str, expected_own_node_class: str
+        self,
+        expected_runtime: str,
+        expected_own_node_class: str,
+        *,
+        label_prefix: str | None = None,
+        nested_virtualization: bool = False,
     ) -> None:
-        """Raises HostCapabilityRequiredError(needs_eks_class_host) when Karpenter or bare-metal nodes are absent."""
+        """Raises HostCapabilityRequiredError(needs_eks_class_host) when Karpenter or virtualization-capable nodes are absent."""
         has_rc = self.runtime_class_exists(expected_runtime)
         has_karpenter = self._has_karpenter_crd()
         nodes = self._list_host_nodes()
@@ -5182,16 +5222,29 @@ class LiveProbeBackend:
                 str(((n.get("metadata") or {}).get("labels") or {}).get("node.kubernetes.io/instance-type", "")),
             )
         )
-        if (not has_karpenter) or (metal_count == 0):
+        capable_count = sum(
+            1
+            for n in nodes
+            if self._is_node_sandboxed_virt_capable(
+                (n.get("metadata") or {}).get("labels") or {},
+                label_prefix=label_prefix,
+                nested_virtualization=nested_virtualization,
+            )
+        )
+        if (not has_karpenter) or (capable_count == 0):
+            mode_desc = "bare-metal or KVM nested-virtualization" if nested_virtualization else "bare-metal"
             raise HostCapabilityRequiredError(
                 OUTCOME_NEEDS_EKS_HOST,
                 f"host lacks EKS-class Kata/Karpenter infrastructure (karpenterPresent={has_karpenter}, "
-                f"bareMetalNodeCount={metal_count}, runtimeClassPresent={has_rc}, "
-                f"nodeClass={expected_own_node_class!r}); U15 requires an EKS-class bare-metal host",
+                f"bareMetalNodeCount={metal_count}, sandboxedCapableNodeCount={capable_count}, "
+                f"runtimeClassPresent={has_rc}, nodeClass={expected_own_node_class!r}); "
+                f"U15 requires an EKS-class {mode_desc} host",
                 evidence={
                     "runtimeClassPresent": has_rc,
                     "karpenterPresent": has_karpenter,
                     "bareMetalNodeCount": metal_count,
+                    "sandboxedCapableNodeCount": capable_count,
+                    "nestedVirtualization": nested_virtualization,
                     "hostNodeCount": len(nodes),
                 },
             )
@@ -5203,9 +5256,19 @@ class LiveProbeBackend:
     def run_sandboxed_workload_probe(
         self, stream: MatrixStreamFixture, installation_doc: Mapping[str, Any]
     ) -> SandboxedPodObservation:
-        expected_runtime = str(installation_doc["installation"]["runtimes"]["sandboxed"])
-        expected_nc = str(installation_doc["installation"]["pools"]["own"]["sandboxedNodeClass"])
-        self.check_sandboxed_host_capability(expected_runtime, expected_nc)
+        inst = installation_doc["installation"]
+        own_pool = inst["pools"]["own"]
+        expected_runtime = str(inst["runtimes"]["sandboxed"])
+        expected_nc = str(own_pool["sandboxedNodeClass"])
+        label_prefix = str(inst["labelPrefix"])
+        nested_virt = own_pool.get("sandboxedNestedVirtualization", False) is True
+        allowed_families = tuple(str(f) for f in (own_pool.get("sandboxedInstanceFamilies") or ()))
+        self.check_sandboxed_host_capability(
+            expected_runtime,
+            expected_nc,
+            label_prefix=label_prefix,
+            nested_virtualization=nested_virt,
+        )
 
         listing = self._kubectl_json(
             [
@@ -5236,6 +5299,7 @@ class LiveProbeBackend:
         pod_name = str((pod.get("metadata") or {}).get("name", ""))
         spec = pod.get("spec") or {}
         node_name = str(spec.get("nodeName", ""))
+        pool_kind = str(stream.declaration["stream"]["pool"])
         host_kernel = ""
         node_class: str | None = None
         virt_capable = False
@@ -5245,11 +5309,11 @@ class LiveProbeBackend:
             node_info = (node_obj.get("status") or {}).get("nodeInfo") or {}
             host_kernel = str(node_info.get("kernelVersion", ""))
             node_class = node_labels.get("karpenter.k8s.aws/ec2nodeclass")  # (unverified)
-            virt_capable = bool(
-                re.search(
-                    r"\.metal(?:-|$)",
-                    str(node_labels.get("node.kubernetes.io/instance-type", "")),
-                )
+            virt_capable = self._is_node_sandboxed_virt_capable(
+                node_labels,
+                label_prefix=label_prefix,
+                nested_virtualization=nested_virt,
+                allowed_families=allowed_families if (pool_kind == "own" and allowed_families) else None,
             )  # (unverified)
 
         # Measure real guest kernel version inside running sandboxed pod (targeting explicit container -c).

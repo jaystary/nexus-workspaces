@@ -356,7 +356,7 @@ def extract_vocabulary(fixture_dir: Path) -> set[str]:
 # Every invalid counter-example fixture is mapped to:
 #   relative_path_under_fixtures_invalid -> (schema_rel, expected_keywords_set, expected_instance_path)
 INVALID_FIXTURE_EXPECTATIONS: dict[str, tuple[str, set[str], tuple[Any, ...]]] = {
-    # installation (37)
+    # installation (49)
     "installation/extra-top-level-property.yaml": (
         "installation.schema.json",
         {"additionalProperties"},
@@ -511,6 +511,31 @@ INVALID_FIXTURE_EXPECTATIONS: dict[str, tuple[str, set[str], tuple[Any, ...]]] =
         "installation.schema.json",
         {"const"},
         ("installation", "pools", "own", "provisioner"),
+    ),
+    "installation/pools-own-sandboxed-families-empty.yaml": (
+        "installation.schema.json",
+        {"minItems"},
+        ("installation", "pools", "own", "sandboxedInstanceFamilies"),
+    ),
+    "installation/pools-own-sandboxed-families-invalid-name.yaml": (
+        "installation.schema.json",
+        {"pattern"},
+        ("installation", "pools", "own", "sandboxedInstanceFamilies", 0),
+    ),
+    "installation/pools-own-sandboxed-families-duplicate.yaml": (
+        "installation.schema.json",
+        {"uniqueItems"},
+        ("installation", "pools", "own", "sandboxedInstanceFamilies"),
+    ),
+    "installation/pools-own-sandboxed-families-over-16.yaml": (
+        "installation.schema.json",
+        {"maxItems"},
+        ("installation", "pools", "own", "sandboxedInstanceFamilies"),
+    ),
+    "installation/pools-own-sandboxed-nested-virt-string.yaml": (
+        "installation.schema.json",
+        {"type"},
+        ("installation", "pools", "own", "sandboxedNestedVirtualization"),
     ),
     "installation/negative-model-tokens.yaml": (
         "installation.schema.json",
@@ -1593,6 +1618,44 @@ class SchemaSuiteTest(unittest.TestCase):
                 "const"
             ),
         )
+        _mutate_and_verify(
+            "drop_sandboxedInstanceFamilies_minItems",
+            "installation.schema.json",
+            "installation/pools-own-sandboxed-families-empty.yaml",
+            lambda s: s["properties"]["installation"]["properties"]["pools"]["properties"]["own"]["properties"][
+                "sandboxedInstanceFamilies"
+            ].pop("minItems"),
+        )
+        _mutate_and_verify(
+            "drop_sandboxedInstanceFamilies_maxItems",
+            "installation.schema.json",
+            "installation/pools-own-sandboxed-families-over-16.yaml",
+            lambda s: s["properties"]["installation"]["properties"]["pools"]["properties"]["own"]["properties"][
+                "sandboxedInstanceFamilies"
+            ].pop("maxItems"),
+        )
+        _mutate_and_verify(
+            "drop_sandboxedInstanceFamilies_uniqueItems",
+            "installation.schema.json",
+            "installation/pools-own-sandboxed-families-duplicate.yaml",
+            lambda s: s["properties"]["installation"]["properties"]["pools"]["properties"]["own"]["properties"][
+                "sandboxedInstanceFamilies"
+            ].pop("uniqueItems"),
+        )
+        _mutate_and_verify(
+            "drop_ec2InstanceFamily_pattern",
+            "installation.schema.json",
+            "installation/pools-own-sandboxed-families-invalid-name.yaml",
+            lambda s: s["$defs"]["ec2InstanceFamily"].pop("pattern"),
+        )
+        _mutate_and_verify(
+            "drop_sandboxedNestedVirtualization_type",
+            "installation.schema.json",
+            "installation/pools-own-sandboxed-nested-virt-string.yaml",
+            lambda s: s["properties"]["installation"]["properties"]["pools"]["properties"]["own"]["properties"][
+                "sandboxedNestedVirtualization"
+            ].pop("type"),
+        )
 
     def test_standalone_installation_without_core_validates_and_rejects_null_or_partial_core(self) -> None:
         standalone_dir = FIXTURES_DIR / "standalone"
@@ -1711,6 +1774,85 @@ class SchemaSuiteTest(unittest.TestCase):
                 mutated["installation"]["identity"]["loginRedirectUris"] = bad_uris
                 errs = list(self.validators["installation.schema.json"].iter_errors(mutated))
                 self.assertTrue(errs, f"expected rejection for {label}")
+
+    def test_pools_own_sandboxed_families_and_nested_virtualization_boundaries(self) -> None:
+        # Both kernel-integrated (nordwerk) and standalone (without core) installations accept
+        # optional pools.own.sandboxedInstanceFamilies and sandboxedNestedVirtualization.
+        for fixture_name in ("nordwerk", "standalone"):
+            base_doc = load_yaml(FIXTURES_DIR / fixture_name / "installation.yaml")
+            self.assertNotIn("sandboxedInstanceFamilies", base_doc["installation"]["pools"]["own"])
+            self.assertNotIn("sandboxedNestedVirtualization", base_doc["installation"]["pools"]["own"])
+
+            with self.subTest(fixture=fixture_name, case="nested-virt-single-family"):
+                valid = copy.deepcopy(base_doc)
+                valid["installation"]["pools"]["own"]["sandboxedInstanceFamilies"] = ["m7i"]
+                valid["installation"]["pools"]["own"]["sandboxedNestedVirtualization"] = True
+                self.assertEqual(
+                    list(self.validators["installation.schema.json"].iter_errors(valid)),
+                    [],
+                )
+
+            with self.subTest(fixture=fixture_name, case="exact-16-families-and-length-bounds"):
+                valid_bounds = copy.deepcopy(base_doc)
+                valid_bounds["installation"]["pools"]["own"]["sandboxedInstanceFamilies"] = [
+                    "m5",
+                    "m6i",
+                    "m6a",
+                    "m7i",
+                    "m7a",
+                    "c5",
+                    "c6i",
+                    "c6a",
+                    "c7i",
+                    "c7a",
+                    "r5",
+                    "r6i",
+                    "r6a",
+                    "r7i",
+                    "i3en",
+                    "a123456789012345",  # exactly 16 chars
+                ]
+                valid_bounds["installation"]["pools"]["own"]["sandboxedNestedVirtualization"] = False
+                self.assertEqual(
+                    list(self.validators["installation.schema.json"].iter_errors(valid_bounds)),
+                    [],
+                )
+
+        nw_doc = load_yaml(FIXTURES_DIR / "nordwerk" / "installation.yaml")
+        for label, bad_families in (
+            ("empty-list", []),
+            ("over-16", [f"m{i}i" for i in range(17)]),
+            ("duplicate", ["m7i", "m7i"]),
+            ("full-instance-type", ["m7i.xlarge"]),
+            ("single-char", ["m"]),
+            ("17-chars", ["a1234567890123456"]),
+            ("uppercase", ["M7i"]),
+            ("leading-digit", ["7i"]),
+            ("hyphen", ["m7i-flex"]),
+            ("underscore", ["m7i_a"]),
+            ("trailing-newline", ["m7i\n"]),
+            ("non-string-item", [7]),
+            ("non-array-string", "m7i"),
+            ("explicit-null", None),
+        ):
+            with self.subTest(bad_families=label):
+                mutated = copy.deepcopy(nw_doc)
+                mutated["installation"]["pools"]["own"]["sandboxedInstanceFamilies"] = bad_families
+                errs = list(self.validators["installation.schema.json"].iter_errors(mutated))
+                self.assertTrue(errs, f"expected rejection for sandboxedInstanceFamilies={label}")
+
+        for label, bad_nested in (
+            ("string-true", "true"),
+            ("string-false", "false"),
+            ("integer-one", 1),
+            ("explicit-null", None),
+            ("list", [True]),
+        ):
+            with self.subTest(bad_nested=label):
+                mutated = copy.deepcopy(nw_doc)
+                mutated["installation"]["pools"]["own"]["sandboxedNestedVirtualization"] = bad_nested
+                errs = list(self.validators["installation.schema.json"].iter_errors(mutated))
+                self.assertTrue(errs, f"expected rejection for sandboxedNestedVirtualization={label}")
 
 
 if __name__ == "__main__":

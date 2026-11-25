@@ -1869,6 +1869,26 @@ class InstallationArgoCDChartTests(unittest.TestCase):
                 finally:
                     tmp_path.unlink(missing_ok=True)
 
+    def test_applicationset_preserves_pools_own_sandboxed_fields_to_boundary_source(self) -> None:
+        appset = extract_manifest_by_kind(self.nordwerk_manifests, "ApplicationSet")
+        nv_inst_doc = copy.deepcopy(self.nordwerk_doc)
+        nv_inst_doc["installation"]["pools"]["own"]["sandboxedInstanceFamilies"] = ["m7i", "c7i"]
+        nv_inst_doc["installation"]["pools"]["own"]["sandboxedNestedVirtualization"] = True
+        versand_path = FIXTURES_DIR / "nordwerk" / "streams" / "versand.yaml"
+        versand_doc = yaml.safe_load(versand_path.read_text(encoding="utf-8"))
+
+        app = render_generated_application(appset, nv_inst_doc, versand_doc, versand_path.name)
+        self.assertEqual(list(self.app_validator.iter_errors(app)), [])
+        boundary_vals = app["spec"]["sources"][1]["helm"]["valuesObject"]
+        self.assertEqual(
+            boundary_vals["installation"]["pools"]["own"]["sandboxedInstanceFamilies"],
+            ["m7i", "c7i"],
+        )
+        self.assertIs(
+            boundary_vals["installation"]["pools"]["own"]["sandboxedNestedVirtualization"],
+            True,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
