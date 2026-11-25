@@ -213,7 +213,10 @@ impl fmt::Debug for KubeStreamNamespaceSource {
 /// `<Secret resourceVersion>/<uid>:<ready>:<restarts>,...` over the control-plane pods, sorted;
 /// `None` without the Secret. A restarted control plane, whether a new pod or a container
 /// restarted in place, may serve a new key set while the Secret stays the same.
-fn access_observation(secret_revision: Option<&str>, control_plane: &[&Pod]) -> Option<String> {
+pub(crate) fn access_observation(
+    secret_revision: Option<&str>,
+    control_plane: &[&Pod],
+) -> Option<String> {
     let secret_revision = secret_revision?;
     let mut pods: Vec<String> = control_plane
         .iter()

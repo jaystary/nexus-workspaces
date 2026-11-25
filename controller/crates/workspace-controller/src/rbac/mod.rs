@@ -24,13 +24,15 @@ pub use client_guard::{
     extract_virtual_credentials_from_secret, parse_virtual_kubeconfig_yaml, validate_virtual_scope,
 };
 pub use reconciler::{
-    DEFAULT_RBAC_RESYNC_SECS, KubeRbacStreamDiscovery, KubeSourceAccessSecretReader,
-    MAX_GROUP_SCHEME_LEN, MAX_RBAC_RESYNC_SECS, MIN_RBAC_RESYNC_SECS, RbacObjectAction,
-    RbacStreamDiscovery, RbacStreamSnapshot, SourceAccessSecretReader, VirtualRbacConfig,
-    VirtualRbacOutcome, VirtualRbacPassReport, VirtualRbacReconciler,
+    DEFAULT_RBAC_ACCESS_POLL_INTERVAL, DEFAULT_RBAC_INITIAL_RETRY_BACKOFF,
+    DEFAULT_RBAC_MAX_RETRY_BACKOFF, DEFAULT_RBAC_RESYNC_SECS, DEFAULT_RBAC_TRIGGER_BUFFER,
+    KubeRbacStreamDiscovery, KubeSourceAccessSecretReader, MAX_GROUP_SCHEME_LEN,
+    MAX_RBAC_RESYNC_SECS, MIN_RBAC_RESYNC_SECS, RbacAccessSeen, RbacObjectAction,
+    RbacStreamDiscovery, RbacStreamSnapshot, RbacTrigger, SourceAccessSecretReader,
+    VirtualRbacConfig, VirtualRbacOutcome, VirtualRbacPassReport, VirtualRbacReconciler,
     build_workspace_members_cluster_role, build_workspace_members_cluster_role_binding,
-    parse_rbac_stream_namespace, validate_group_scheme, workspace_members_policy_rules,
-    workspace_members_role_ref,
+    parse_rbac_stream_namespace, seed_rbac_access, send_rbac_access_changes, validate_group_scheme,
+    workspace_members_policy_rules, workspace_members_role_ref,
 };
 
 /// Spawns the leader-scoped Kubernetes virtual RBAC reconciler task.
@@ -53,6 +55,7 @@ pub fn spawn_kube_virtual_rbac_reconciler(
         installation = %config.installation_name(),
         factory = %config.factory_name(),
         resync_secs = config.resync_interval().as_secs(),
+        access_poll_secs = config.access_poll_interval().as_secs(),
     );
 
     let reconciler = VirtualRbacReconciler::new(config, discovery, secret_reader, factory);

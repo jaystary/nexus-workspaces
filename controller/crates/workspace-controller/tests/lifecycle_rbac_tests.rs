@@ -53,13 +53,14 @@ use workspace_controller::logging::build_json_subscriber;
 use workspace_controller::rbac::{
     CLUSTER_ROLE_BINDING_KIND, CLUSTER_ROLE_KIND, DEFAULT_RBAC_RESYNC_SECS, GROUP_SUBJECT_KIND,
     KUBECONFIG_SECRET_KEY, KubeVirtualClientFactory, RBAC_API_GROUP, RbacError, RbacObjectAction,
-    RbacStreamDiscovery, RbacStreamSnapshot, ServerUrlPolicy, SourceAccessSecretReader,
-    VIRTUAL_RBAC_FIELD_MANAGER, VirtualClientFactory, VirtualClusterCredentials,
-    VirtualClusterRbacStore, VirtualRbacConfig, VirtualRbacGuard, VirtualRbacOutcome,
-    VirtualRbacReconciler, WORKSPACE_MEMBERS_OBJECT_NAME, build_workspace_members_cluster_role,
-    build_workspace_members_cluster_role_binding, extract_virtual_credentials_from_secret,
-    parse_rbac_stream_namespace, parse_virtual_kubeconfig_yaml, workspace_members_policy_rules,
-    workspace_members_role_ref,
+    RbacStreamDiscovery, RbacStreamSnapshot, RbacTrigger, ServerUrlPolicy,
+    SourceAccessSecretReader, VIRTUAL_RBAC_FIELD_MANAGER, VirtualClientFactory,
+    VirtualClusterCredentials, VirtualClusterRbacStore, VirtualRbacConfig, VirtualRbacGuard,
+    VirtualRbacOutcome, VirtualRbacReconciler, WORKSPACE_MEMBERS_OBJECT_NAME,
+    build_workspace_members_cluster_role, build_workspace_members_cluster_role_binding,
+    extract_virtual_credentials_from_secret, parse_rbac_stream_namespace,
+    parse_virtual_kubeconfig_yaml, seed_rbac_access, send_rbac_access_changes,
+    workspace_members_policy_rules, workspace_members_role_ref,
 };
 use workspace_model::config::{ControllerConfig, LogLevel};
 use workspace_model::domain::{AccessMode, DnsLabel, Lifecycle, StreamName};
@@ -320,12 +321,25 @@ impl VirtualClusterRbacStore for FakeVirtualRbacStore {
     }
 }
 
+type ConnectBarrier = (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+
 #[derive(Clone, Default)]
 struct FakeHostForRbac {
     streams: Arc<Mutex<BTreeMap<StreamName, RbacStreamSnapshot>>>,
     secrets: Arc<Mutex<BTreeMap<(String, String), Secret>>>,
+    control_plane_states: Arc<Mutex<BTreeMap<StreamName, String>>>,
+    observe_errors: Arc<Mutex<BTreeMap<StreamName, RbacError>>>,
+    list_errors: Arc<Mutex<std::collections::VecDeque<Option<RbacError>>>>,
+    secret_read_errors: Arc<Mutex<BTreeMap<StreamName, (usize, RbacError)>>>,
+    connect_errors: Arc<Mutex<BTreeMap<StreamName, (usize, RbacError)>>>,
     virtual_stores: Arc<Mutex<BTreeMap<StreamName, FakeVirtualRbacStore>>>,
+    list_calls: Arc<Mutex<usize>>,
+    observe_calls: Arc<Mutex<usize>>,
     connect_calls: Arc<Mutex<usize>>,
+    per_stream_connect_calls: Arc<Mutex<BTreeMap<StreamName, usize>>>,
+    /// Optional barrier pair `(entered_tx, release_rx)` for testing mid-flight cancellation in
+    /// `connect`.
+    connect_barrier: Arc<Mutex<Option<ConnectBarrier>>>,
 }
 
 impl FakeHostForRbac {
@@ -341,13 +355,79 @@ impl FakeHostForRbac {
         stream
     }
 
+    fn remove_stream(&self, stream: &StreamName) {
+        self.streams.lock().unwrap().remove(stream);
+    }
+
     fn put_access_secret(&self, stream: &StreamName, yaml: &str) {
+        self.put_access_secret_with_rv(stream, yaml, "1");
+    }
+
+    fn put_access_secret_with_rv(&self, stream: &StreamName, yaml: &str, rv: &str) {
         let ns = stream.namespace();
         let secret_name = VirtualRbacConfig::source_access_secret_name(stream);
-        self.secrets.lock().unwrap().insert(
-            (ns.clone(), secret_name),
-            make_access_secret(&ns, stream.as_str(), yaml),
-        );
+        let mut secret = make_access_secret(&ns, stream.as_str(), yaml);
+        secret.metadata.resource_version = Some(rv.to_owned());
+        self.secrets
+            .lock()
+            .unwrap()
+            .insert((ns, secret_name), secret);
+    }
+
+    fn set_control_plane_state(&self, stream: &StreamName, state: &str) {
+        self.control_plane_states
+            .lock()
+            .unwrap()
+            .insert(stream.clone(), state.to_owned());
+    }
+
+    fn set_observe_error(&self, stream: &StreamName, err: Option<RbacError>) {
+        let mut map = self.observe_errors.lock().unwrap();
+        match err {
+            Some(e) => {
+                map.insert(stream.clone(), e);
+            }
+            None => {
+                map.remove(stream);
+            }
+        }
+    }
+
+    fn push_list_outcome(&self, err: Option<RbacError>) {
+        self.list_errors.lock().unwrap().push_back(err);
+    }
+
+    fn set_secret_read_failures(&self, stream: &StreamName, count: usize, err: RbacError) {
+        let mut map = self.secret_read_errors.lock().unwrap();
+        if count == 0 {
+            map.remove(stream);
+        } else {
+            map.insert(stream.clone(), (count, err));
+        }
+    }
+
+    fn set_connect_failures(&self, stream: &StreamName, count: usize, err: RbacError) {
+        let mut map = self.connect_errors.lock().unwrap();
+        if count == 0 {
+            map.remove(stream);
+        } else {
+            map.insert(stream.clone(), (count, err));
+        }
+    }
+
+    fn set_connect_barrier(
+        &self,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    ) {
+        *self.connect_barrier.lock().unwrap() = Some((entered, release));
+    }
+
+    fn clear_virtual_store(&self, stream: &StreamName) {
+        self.virtual_stores
+            .lock()
+            .unwrap()
+            .insert(stream.clone(), FakeVirtualRbacStore::default());
     }
 
     fn virtual_store(&self, stream: &StreamName) -> FakeVirtualRbacStore {
@@ -359,13 +439,34 @@ impl FakeHostForRbac {
             .clone()
     }
 
+    fn list_calls(&self) -> usize {
+        *self.list_calls.lock().unwrap()
+    }
+
+    fn observe_calls(&self) -> usize {
+        *self.observe_calls.lock().unwrap()
+    }
+
     fn connect_calls(&self) -> usize {
         *self.connect_calls.lock().unwrap()
+    }
+
+    fn connect_calls_for(&self, stream: &StreamName) -> usize {
+        self.per_stream_connect_calls
+            .lock()
+            .unwrap()
+            .get(stream)
+            .copied()
+            .unwrap_or(0)
     }
 }
 
 impl RbacStreamDiscovery for FakeHostForRbac {
     async fn list_streams(&self) -> Result<Vec<RbacStreamSnapshot>, RbacError> {
+        *self.list_calls.lock().unwrap() += 1;
+        if let Some(Some(err)) = self.list_errors.lock().unwrap().pop_front() {
+            return Err(err);
+        }
         Ok(self.streams.lock().unwrap().values().cloned().collect())
     }
 
@@ -375,6 +476,36 @@ impl RbacStreamDiscovery for FakeHostForRbac {
     ) -> Result<Option<RbacStreamSnapshot>, RbacError> {
         Ok(self.streams.lock().unwrap().get(stream).cloned())
     }
+
+    async fn observe_access(
+        &self,
+        snapshots: &[RbacStreamSnapshot],
+    ) -> BTreeMap<StreamName, Result<Option<String>, RbacError>> {
+        *self.observe_calls.lock().unwrap() += 1;
+        let secrets = self.secrets.lock().unwrap();
+        let cp_states = self.control_plane_states.lock().unwrap();
+        let errs = self.observe_errors.lock().unwrap();
+        let mut out = BTreeMap::new();
+        for snap in snapshots {
+            if !matches!(snap.lifecycle, Lifecycle::Active | Lifecycle::Draining) {
+                continue;
+            }
+            if let Some(err) = errs.get(&snap.name) {
+                out.insert(snap.name.clone(), Err(err.clone()));
+                continue;
+            }
+            let secret_name = VirtualRbacConfig::source_access_secret_name(&snap.name);
+            let rev = secrets
+                .get(&(snap.namespace.clone(), secret_name))
+                .and_then(|s| s.metadata.resource_version.as_deref())
+                .map(|rv| {
+                    let cp = cp_states.get(&snap.name).map_or("", String::as_str);
+                    format!("{rv}/{cp}")
+                });
+            out.insert(snap.name.clone(), Ok(rev));
+        }
+        out
+    }
 }
 
 impl SourceAccessSecretReader for FakeHostForRbac {
@@ -383,6 +514,27 @@ impl SourceAccessSecretReader for FakeHostForRbac {
         source_namespace: &str,
         secret_name: &str,
     ) -> Result<Option<Secret>, RbacError> {
+        if let Some(raw_stream) = source_namespace.strip_prefix("stream-")
+            && let Ok(stream) = StreamName::parse(raw_stream)
+        {
+            let maybe_err = {
+                let mut errs = self.secret_read_errors.lock().unwrap();
+                if let Some((remaining, err)) = errs.get_mut(&stream) {
+                    let err_cloned = err.clone();
+                    if *remaining <= 1 {
+                        errs.remove(&stream);
+                    } else if *remaining != usize::MAX {
+                        *remaining -= 1;
+                    }
+                    Some(err_cloned)
+                } else {
+                    None
+                }
+            };
+            if let Some(err) = maybe_err {
+                return Err(err);
+            }
+        }
         Ok(self
             .secrets
             .lock()
@@ -400,6 +552,34 @@ impl VirtualClientFactory for FakeHostForRbac {
         creds: &VirtualClusterCredentials,
     ) -> Result<VirtualRbacGuard<Self::Store>, RbacError> {
         *self.connect_calls.lock().unwrap() += 1;
+        *self
+            .per_stream_connect_calls
+            .lock()
+            .unwrap()
+            .entry(creds.stream.clone())
+            .or_default() += 1;
+        let barrier = self.connect_barrier.lock().unwrap().clone();
+        if let Some((entered, release)) = barrier {
+            entered.notify_waiters();
+            release.notified().await;
+        }
+        let maybe_err = {
+            let mut errs = self.connect_errors.lock().unwrap();
+            if let Some((remaining, err)) = errs.get_mut(&creds.stream) {
+                let err_cloned = err.clone();
+                if *remaining <= 1 {
+                    errs.remove(&creds.stream);
+                } else if *remaining != usize::MAX {
+                    *remaining -= 1;
+                }
+                Some(err_cloned)
+            } else {
+                None
+            }
+        };
+        if let Some(err) = maybe_err {
+            return Err(err);
+        }
         let store = self.virtual_store(&creds.stream);
         Ok(VirtualRbacGuard::new(store))
     }
@@ -1310,6 +1490,962 @@ fn rbac_namespace_parser_requires_access_label_and_fails_closed() {
             .code(),
         "rbac-config-invalid"
     );
+}
+
+async fn wait_until_rbac<F: Fn() -> bool>(timeout: Duration, pred: F) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    while tokio::time::Instant::now() < deadline {
+        if pred() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    pred()
+}
+
+#[tokio::test]
+async fn rbac_reconciles_new_stream_immediately_when_virtual_access_becomes_available() {
+    // Planted-fault resync interval: 300 s (5 minutes). If reconciliation still waited for the
+    // periodic `rbac_resync_complete` tick, this test would fail within 3 seconds.
+    let cfg = make_rbac_config(
+        "kestrel-inst",
+        "kestrel-fac",
+        "ws.kestrel.example",
+        "/{factory}/{stream}/{role}",
+    )
+    .with_access_poll_interval(Duration::from_millis(20))
+    .unwrap()
+    .with_retry_backoff(Duration::from_millis(20), Duration::from_millis(80))
+    .unwrap();
+
+    let host = FakeHostForRbac::default();
+    let reconciler = VirtualRbacReconciler::new(cfg, host.clone(), host.clone(), host.clone());
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let loop_task = tokio::spawn(reconciler.run(shutdown_rx));
+
+    // Synchronize deterministically on startup seed + startup full pass (`list_calls >= 2`).
+    assert!(
+        wait_until_rbac(Duration::from_secs(3), || host.list_calls() >= 2).await,
+        "startup seed and initial full pass must complete"
+    );
+
+    // Phase 1: Stream Namespace appears while per-Stream RBAC has not synced yet (`403` on
+    // `observe_access`, matching the live `identity-virtual-access-unavailable` window).
+    let stream = host.set_stream("harbor", Lifecycle::Active, AccessMode::Admin);
+    host.set_observe_error(
+        &stream,
+        Some(RbacError::StoreRejected {
+            operation: "observe_source_access_secret",
+            status_code: 403,
+            reason: "Forbidden".to_owned(),
+        }),
+    );
+    let obs_phase1 = host.observe_calls();
+    assert!(
+        wait_until_rbac(Duration::from_secs(3), || host.observe_calls()
+            >= obs_phase1 + 3)
+        .await
+    );
+    assert_eq!(host.connect_calls_for(&stream), 0);
+    assert!(
+        host.virtual_store(&stream)
+            .get_binding_raw(WORKSPACE_MEMBERS_OBJECT_NAME)
+            .is_none()
+    );
+
+    // Phase 2: Per-Stream RBAC syncs so Secret metadata is readable as absent (`Ok(None)` ->
+    // `WaitingForAccessSecret`).
+    host.set_observe_error(&stream, None);
+    let obs_phase2 = host.observe_calls();
+    assert!(
+        wait_until_rbac(Duration::from_secs(3), || host.observe_calls()
+            >= obs_phase2 + 2)
+        .await
+    );
+    assert_eq!(host.connect_calls_for(&stream), 0);
+
+    // Phase 3: `vc-harbor-access` Secret is exported while the virtual API server is still
+    // starting (`StoreUnavailable`, pod NotReady).
+    host.set_connect_failures(
+        &stream,
+        usize::MAX,
+        RbacError::StoreUnavailable {
+            operation: "connect",
+            status_code: Some(503),
+        },
+    );
+    host.set_control_plane_state(&stream, "uid-cp-1:false:0");
+    host.put_access_secret_with_rv(
+        &stream,
+        &make_mtls_kubeconfig("harbor", CA_V1_B64, CERT_V1_B64, KEY_V1_B64),
+        "10",
+    );
+    assert!(
+        wait_until_rbac(Duration::from_secs(3), || {
+            host.connect_calls_for(&stream) >= 1
+        })
+        .await,
+        "reconciler must attempt connection promptly once vc-<name>-access appears"
+    );
+    assert!(
+        host.virtual_store(&stream)
+            .get_binding_raw(WORKSPACE_MEMBERS_OBJECT_NAME)
+            .is_none()
+    );
+
+    // Phase 4: Control-plane pod becomes Ready and virtual API server starts serving.
+    host.set_connect_failures(
+        &stream,
+        0,
+        RbacError::StoreUnavailable {
+            operation: "connect",
+            status_code: None,
+        },
+    );
+    host.set_control_plane_state(&stream, "uid-cp-1:true:0");
+    let obs_after_ready = host.observe_calls();
+
+    assert!(
+        wait_until_rbac(Duration::from_secs(3), || {
+            let store = host.virtual_store(&stream);
+            store.get_role_raw(WORKSPACE_MEMBERS_OBJECT_NAME).is_some()
+                && store
+                    .get_binding_raw(WORKSPACE_MEMBERS_OBJECT_NAME)
+                    .is_some()
+        })
+        .await,
+        "virtual RBAC must be reconciled immediately when virtual access becomes ready (not waiting 300s)"
+    );
+
+    let vstore = host.virtual_store(&stream);
+    let role = vstore.get_role_raw(WORKSPACE_MEMBERS_OBJECT_NAME).unwrap();
+    assert_eq!(
+        role.rules,
+        Some(workspace_members_policy_rules(AccessMode::Admin))
+    );
+    let binding = vstore
+        .get_binding_raw(WORKSPACE_MEMBERS_OBJECT_NAME)
+        .unwrap();
+    assert_eq!(binding.role_ref, workspace_members_role_ref());
+    assert_eq!(
+        binding.subjects,
+        Some(vec![Subject {
+            api_group: Some(RBAC_API_GROUP.to_owned()),
+            kind: GROUP_SUBJECT_KIND.to_owned(),
+            name: "/kestrel-fac/harbor/admin".to_owned(),
+            namespace: None,
+        }])
+    );
+
+    // Wait deterministically for 3+ post-ready polls so the poller has observed `uid-cp-1:true:0`
+    // and `run_loop` has drained any queued trigger, then prove steady state incurs zero extra
+    // virtual-cluster connections across 6+ further polls.
+    assert!(
+        wait_until_rbac(Duration::from_secs(3), || {
+            host.observe_calls() >= obs_after_ready + 3
+        })
+        .await
+    );
+    let connects_settled = host.connect_calls_for(&stream);
+    let obs_steady = host.observe_calls();
+    assert!(
+        wait_until_rbac(Duration::from_secs(3), || {
+            host.observe_calls() >= obs_steady + 6
+        })
+        .await
+    );
+    assert_eq!(
+        host.connect_calls_for(&stream),
+        connects_settled,
+        "healthy reconciled Stream must not incur extra virtual-cluster connections between resyncs"
+    );
+
+    shutdown_tx.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), loop_task)
+        .await
+        .expect("reconciler must shut down cleanly")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn rbac_retries_transient_host_403_on_access_secret_and_startup_list_failure() {
+    // Part A: EKS multi-apiserver RBAC propagation race.
+    // `observe_access` succeeds on replica #1 and records `seen[harbor] = Some("10/u1:true:0")`,
+    // then `get_source_access_secret` hits replica #2 and gets `403 Forbidden` twice. Bounded
+    // retry must reconcile `harbor` within seconds (NOT 300 s), while a virtual-cluster `403`
+    // (`apply_virtual_cluster_role`) remains strictly non-retryable.
+    let cfg = make_rbac_config(
+        "kestrel-inst",
+        "kestrel-fac",
+        "ws.kestrel.example",
+        "/{factory}/{stream}/{role}",
+    )
+    .with_access_poll_interval(Duration::from_millis(20))
+    .unwrap()
+    .with_retry_backoff(Duration::from_millis(20), Duration::from_millis(80))
+    .unwrap();
+
+    let host = FakeHostForRbac::default();
+    let harbor = host.set_stream("harbor", Lifecycle::Active, AccessMode::Admin);
+    host.set_control_plane_state(&harbor, "u1:true:0");
+    host.put_access_secret_with_rv(
+        &harbor,
+        &make_mtls_kubeconfig("harbor", CA_V1_B64, CERT_V1_B64, KEY_V1_B64),
+        "10",
+    );
+    host.set_secret_read_failures(
+        &harbor,
+        2,
+        RbacError::StoreRejected {
+            operation: "get_source_access_secret",
+            status_code: 403,
+            reason: "Forbidden".to_owned(),
+        },
+    );
+
+    // Second Stream whose *virtual* cluster rejects with 403 (`StoreRejected` on virtual write):
+    // must NOT spin-retry.
+    let v_denied = host.set_stream("vdenied", Lifecycle::Active, AccessMode::Admin);
+    host.set_control_plane_state(&v_denied, "u2:true:0");
+    host.put_access_secret_with_rv(
+        &v_denied,
+        &make_mtls_kubeconfig("vdenied", CA_V1_B64, CERT_V1_B64, KEY_V1_B64),
+        "10",
+    );
+    host.set_connect_failures(
+        &v_denied,
+        usize::MAX,
+        RbacError::StoreRejected {
+            operation: "apply_virtual_cluster_role",
+            status_code: 403,
+            reason: "Forbidden".to_owned(),
+        },
+    );
+
+    let reconciler =
+        VirtualRbacReconciler::new(cfg.clone(), host.clone(), host.clone(), host.clone());
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let loop_task = tokio::spawn(reconciler.run(shutdown_rx));
+
+    assert!(
+        wait_until_rbac(Duration::from_secs(3), || {
+            host.virtual_store(&harbor)
+                .get_binding_raw(WORKSPACE_MEMBERS_OBJECT_NAME)
+                .is_some()
+        })
+        .await,
+        "transient host 403 on get_source_access_secret must retry and converge well before 300 s"
+    );
+    let obs_after = host.observe_calls();
+    assert!(
+        wait_until_rbac(Duration::from_secs(3), || host.observe_calls()
+            >= obs_after + 5)
+        .await
+    );
+    assert_eq!(
+        host.connect_calls_for(&v_denied),
+        1,
+        "virtual-cluster 403 StoreRejected must remain strictly non-retryable"
+    );
+
+    shutdown_tx.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), loop_task)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Part B: Startup `list_streams()` fails transiently *after* `seed_rbac_access` already
+    // populated `seen` with pre-existing Streams. `pending_full_resync` must retry the full pass
+    // on bounded backoff instead of stranding pre-existing Streams for 300 s.
+    let host_b = FakeHostForRbac::default();
+    let beacon = host_b.set_stream("beacon", Lifecycle::Active, AccessMode::Gitops);
+    host_b.set_control_plane_state(&beacon, "u3:true:0");
+    host_b.put_access_secret_with_rv(
+        &beacon,
+        &make_mtls_kubeconfig("beacon", CA_V1_B64, CERT_V1_B64, KEY_V1_B64),
+        "1",
+    );
+    // Call 1 (`seed_rbac_access`): succeeds -> `seen` already holds `beacon`, so poller sends no trigger!
+    host_b.push_list_outcome(None);
+    // Call 2 & 3 (initial `run_cancellable_full_pass` + first retry): transient 503 list failures.
+    host_b.push_list_outcome(Some(RbacError::StoreUnavailable {
+        operation: "list_stream_namespaces",
+        status_code: Some(503),
+    }));
+    host_b.push_list_outcome(Some(RbacError::StoreUnavailable {
+        operation: "list_stream_namespaces",
+        status_code: Some(503),
+    }));
+
+    let reconciler_b =
+        VirtualRbacReconciler::new(cfg, host_b.clone(), host_b.clone(), host_b.clone());
+    let (stop_tx_b, stop_rx_b) = tokio::sync::watch::channel(false);
+    let task_b = tokio::spawn(reconciler_b.run(stop_rx_b));
+
+    assert!(
+        wait_until_rbac(Duration::from_secs(3), || {
+            host_b
+                .virtual_store(&beacon)
+                .get_binding_raw(WORKSPACE_MEMBERS_OBJECT_NAME)
+                .is_some()
+        })
+        .await,
+        "failed startup full-pass list_streams must retry with bounded backoff rather than waiting 300 s"
+    );
+
+    stop_tx_b.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), task_b)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn rbac_reconciles_immediately_on_access_change_wake_pod_restart_and_suppresses_not_ready_flap()
+ {
+    let cfg = make_rbac_config(
+        "kestrel-inst",
+        "kestrel-fac",
+        "ws.kestrel.example",
+        "/{factory}/{stream}/{role}",
+    )
+    .with_access_poll_interval(Duration::from_millis(20))
+    .unwrap()
+    .with_retry_backoff(Duration::from_millis(20), Duration::from_millis(80))
+    .unwrap();
+
+    let host = FakeHostForRbac::default();
+    let stream = host.set_stream("harbor", Lifecycle::Active, AccessMode::Gitops);
+    host.set_control_plane_state(&stream, "uid-cp-1:true:0");
+    host.put_access_secret_with_rv(
+        &stream,
+        &make_mtls_kubeconfig("harbor", CA_V1_B64, CERT_V1_B64, KEY_V1_B64),
+        "10",
+    );
+
+    let reconciler = VirtualRbacReconciler::new(cfg, host.clone(), host.clone(), host.clone());
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let loop_task = tokio::spawn(reconciler.run(shutdown_rx));
+
+    assert!(
+        wait_until_rbac(Duration::from_secs(3), || {
+            host.virtual_store(&stream)
+                .get_binding_raw(WORKSPACE_MEMBERS_OBJECT_NAME)
+                .is_some()
+        })
+        .await
+    );
+
+    // 1. Access-mode upgrade `gitops -> admin` updates virtual RBAC promptly (not waiting 300 s).
+    host.set_stream("harbor", Lifecycle::Active, AccessMode::Admin);
+    assert!(
+        wait_until_rbac(Duration::from_secs(3), || {
+            host.virtual_store(&stream)
+                .get_binding_raw(WORKSPACE_MEMBERS_OBJECT_NAME)
+                .and_then(|b| b.subjects)
+                .is_some_and(|subs| subs.iter().any(|s| s.name == "/kestrel-fac/harbor/admin"))
+        })
+        .await,
+        "access label change must reconcile virtual RBAC immediately"
+    );
+
+    // 2. Sleep stops connections; wake with wiped virtual store and brief unavailability repairs immediately.
+    host.set_stream("harbor", Lifecycle::Sleeping, AccessMode::Admin);
+    let lists_sleep = host.list_calls();
+    assert!(
+        wait_until_rbac(Duration::from_secs(3), || host.list_calls()
+            >= lists_sleep + 3)
+        .await
+    );
+    let connects_while_sleeping = host.connect_calls_for(&stream);
+    assert!(
+        wait_until_rbac(Duration::from_secs(3), || host.list_calls()
+            >= lists_sleep + 8)
+        .await
+    );
+    assert_eq!(host.connect_calls_for(&stream), connects_while_sleeping);
+
+    host.clear_virtual_store(&stream);
+    host.set_connect_failures(
+        &stream,
+        2,
+        RbacError::StoreUnavailable {
+            operation: "connect",
+            status_code: Some(503),
+        },
+    );
+    host.set_stream("harbor", Lifecycle::Active, AccessMode::Admin);
+    assert!(
+        wait_until_rbac(Duration::from_secs(3), || {
+            host.virtual_store(&stream)
+                .get_binding_raw(WORKSPACE_MEMBERS_OBJECT_NAME)
+                .is_some()
+        })
+        .await,
+        "waking Stream must reconcile virtual RBAC promptly after transient API startup failures"
+    );
+
+    // 3. Control-plane pod restart while Ready (same Secret RV, incremented restarts) triggers immediate repair.
+    host.clear_virtual_store(&stream);
+    host.set_control_plane_state(&stream, "uid-cp-1:true:1");
+    assert!(
+        wait_until_rbac(Duration::from_secs(3), || {
+            host.virtual_store(&stream)
+                .get_binding_raw(WORKSPACE_MEMBERS_OBJECT_NAME)
+                .is_some()
+        })
+        .await,
+        "control-plane pod restart must trigger immediate virtual RBAC reconciliation"
+    );
+
+    // 4. Readiness-flapping / crash-looping `Ready=False` pod must NOT trigger doomed reconnects
+    // while Secret RV stays unchanged.
+    let obs_before_flap = host.observe_calls();
+    assert!(
+        wait_until_rbac(Duration::from_secs(3), || {
+            host.observe_calls() >= obs_before_flap + 2
+        })
+        .await
+    );
+    let connects_before_flap = host.connect_calls_for(&stream);
+    host.set_connect_failures(
+        &stream,
+        usize::MAX,
+        RbacError::StoreUnavailable {
+            operation: "connect",
+            status_code: Some(503),
+        },
+    );
+    for restart in 2..=6 {
+        let obs_step = host.observe_calls();
+        host.set_control_plane_state(&stream, &format!("uid-cp-1:false:{restart}"));
+        assert!(
+            wait_until_rbac(Duration::from_secs(3), || {
+                host.observe_calls() >= obs_step + 2
+            })
+            .await
+        );
+    }
+    assert_eq!(
+        host.connect_calls_for(&stream),
+        connects_before_flap,
+        "Ready=True -> Ready=False and Ready=False crash-loop transitions must not trigger doomed reconnects"
+    );
+
+    shutdown_tx.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), loop_task)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn rbac_clears_pending_retries_when_stream_sleeps_detaches_or_disappears() {
+    let cfg = make_rbac_config(
+        "kestrel-inst",
+        "kestrel-fac",
+        "ws.kestrel.example",
+        "/{factory}/{stream}/{role}",
+    )
+    .with_access_poll_interval(Duration::from_millis(20))
+    .unwrap()
+    .with_retry_backoff(Duration::from_millis(25), Duration::from_millis(80))
+    .unwrap();
+
+    let host = FakeHostForRbac::default();
+    let unavailable_err = || RbacError::StoreUnavailable {
+        operation: "connect",
+        status_code: Some(503),
+    };
+
+    let s_sleep = host.set_stream("sleepy", Lifecycle::Active, AccessMode::Admin);
+    let s_detach = host.set_stream("detaching", Lifecycle::Active, AccessMode::Admin);
+    let s_gone = host.set_stream("leaving", Lifecycle::Active, AccessMode::Admin);
+    let s_invalid = host.set_stream("drifted", Lifecycle::Active, AccessMode::Gitops);
+    let s_broken = host.set_stream("broken", Lifecycle::Active, AccessMode::Admin);
+
+    for s in [&s_sleep, &s_detach, &s_gone, &s_broken] {
+        host.put_access_secret_with_rv(
+            s,
+            &make_mtls_kubeconfig(s.as_str(), CA_V1_B64, CERT_V1_B64, KEY_V1_B64),
+            "1",
+        );
+        host.set_control_plane_state(s, "uid-1:true:0");
+        host.set_connect_failures(s, usize::MAX, unavailable_err());
+    }
+    // Non-retryable `ErrorClass::Invalid` (`ImmutableRoleRefDrift`): must never spin-retry.
+    host.put_access_secret_with_rv(
+        &s_invalid,
+        &make_mtls_kubeconfig("drifted", CA_V1_B64, CERT_V1_B64, KEY_V1_B64),
+        "1",
+    );
+    host.set_control_plane_state(&s_invalid, "uid-1:true:0");
+    host.virtual_store(&s_invalid)
+        .put_binding_raw(ClusterRoleBinding {
+            metadata: ObjectMeta {
+                name: Some(WORKSPACE_MEMBERS_OBJECT_NAME.to_owned()),
+                ..ObjectMeta::default()
+            },
+            role_ref: RoleRef {
+                api_group: RBAC_API_GROUP.to_owned(),
+                kind: CLUSTER_ROLE_KIND.to_owned(),
+                name: "cluster-admin".to_owned(),
+            },
+            subjects: None,
+        });
+
+    let reconciler = VirtualRbacReconciler::new(cfg, host.clone(), host.clone(), host.clone());
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let loop_task = tokio::spawn(reconciler.run(shutdown_rx));
+
+    // Wait until all unavailable Streams have retried at least 3 times (backoff saturated at 80 ms).
+    assert!(
+        wait_until_rbac(Duration::from_secs(3), || {
+            [&s_sleep, &s_detach, &s_gone, &s_broken]
+                .iter()
+                .all(|s| host.connect_calls_for(s) >= 3)
+        })
+        .await,
+        "unavailable awake Streams must enter bounded retry loop"
+    );
+
+    // Transition sleepy -> Sleeping, detaching -> Detached, leaving -> removed.
+    host.set_stream("sleepy", Lifecycle::Sleeping, AccessMode::Admin);
+    host.set_stream("detaching", Lifecycle::Detached, AccessMode::Admin);
+    host.remove_stream(&s_gone);
+
+    // Wait deterministically for 4+ polls so triggers have fired and drained.
+    let lists_after_change = host.list_calls();
+    assert!(
+        wait_until_rbac(Duration::from_secs(3), || {
+            host.list_calls() >= lists_after_change + 4
+        })
+        .await
+    );
+    let sleep_after = host.connect_calls_for(&s_sleep);
+    let detach_after = host.connect_calls_for(&s_detach);
+    let gone_after = host.connect_calls_for(&s_gone);
+    let broken_before = host.connect_calls_for(&s_broken);
+
+    // Wait until `broken` completes 3 more retries (proving the retry loop is still running),
+    // verifying sleeping/detached/gone/invalid incur ZERO connects while `broken` stays bounded.
+    let window_start = tokio::time::Instant::now();
+    assert!(
+        wait_until_rbac(Duration::from_secs(3), || {
+            host.connect_calls_for(&s_broken) >= broken_before + 3
+        })
+        .await,
+        "broken awake Stream must continue bounded retries"
+    );
+    let elapsed = window_start.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(120),
+        "3 retries at 80 ms backoff cap must not busy-loop (elapsed {elapsed:?})"
+    );
+    assert_eq!(
+        host.connect_calls_for(&s_sleep),
+        sleep_after,
+        "sleeping Stream must clear pending retries"
+    );
+    assert_eq!(
+        host.connect_calls_for(&s_detach),
+        detach_after,
+        "detached Stream must clear pending retries"
+    );
+    assert_eq!(
+        host.connect_calls_for(&s_gone),
+        gone_after,
+        "removed Stream must clear pending retries"
+    );
+    assert_eq!(
+        host.connect_calls_for(&s_invalid),
+        1,
+        "non-retryable ErrorClass::Invalid failure must not spin-retry"
+    );
+
+    shutdown_tx.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), loop_task)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Zero post-shutdown retries.
+    let broken_stopped = host.connect_calls_for(&s_broken);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(host.connect_calls_for(&s_broken), broken_stopped);
+}
+
+#[tokio::test]
+async fn rbac_trigger_bypasses_long_backoff_resets_backoff_and_poller_handles_observation_errors() {
+    // Part A: Explicit `RbacTrigger::Stream` runs immediately even when backoff grew large,
+    // and resets backoff to `initial` (25 ms) if that trigger hits one more transient failure.
+    let cfg = make_rbac_config(
+        "kestrel-inst",
+        "kestrel-fac",
+        "ws.kestrel.example",
+        "/{factory}/{stream}/{role}",
+    )
+    .with_retry_backoff(Duration::from_millis(25), Duration::from_secs(30))
+    .unwrap();
+
+    let host = FakeHostForRbac::default();
+    let stream = host.set_stream("harbor", Lifecycle::Active, AccessMode::Admin);
+    host.put_access_secret_with_rv(
+        &stream,
+        &make_mtls_kubeconfig("harbor", CA_V1_B64, CERT_V1_B64, KEY_V1_B64),
+        "1",
+    );
+    host.set_connect_failures(
+        &stream,
+        usize::MAX,
+        RbacError::StoreUnavailable {
+            operation: "connect",
+            status_code: Some(503),
+        },
+    );
+
+    let reconciler = Arc::new(VirtualRbacReconciler::new(
+        cfg,
+        host.clone(),
+        host.clone(),
+        host.clone(),
+    ));
+    let (trigger_tx, mut trigger_rx) = tokio::sync::mpsc::channel(8);
+    let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+    let loop_task = tokio::spawn({
+        let reconciler = Arc::clone(&reconciler);
+        async move { reconciler.run_loop(&mut trigger_rx, &mut cancel_rx).await }
+    });
+
+    // Wait for 7 attempts: 0 ms, +25 ms, +50 ms, +100 ms, +200 ms, +400 ms, +800 ms (~1.575 s
+    // total); the 7th failure schedules the next timer retry at +1.6 s (far beyond our 900 ms
+    // bound below).
+    assert!(
+        wait_until_rbac(Duration::from_secs(4), || {
+            host.connect_calls_for(&stream) >= 7
+        })
+        .await
+    );
+
+    // Script 1 more transient failure before success, then fire an explicit access trigger.
+    // Because the trigger bypasses the 1.6 s wait AND resets backoff to 25 ms, reconciliation
+    // completes well under 900 ms (typically ~30 ms).
+    host.set_connect_failures(
+        &stream,
+        1,
+        RbacError::StoreUnavailable {
+            operation: "connect",
+            status_code: Some(503),
+        },
+    );
+    let start = tokio::time::Instant::now();
+    trigger_tx
+        .send(RbacTrigger::Stream(stream.clone()))
+        .await
+        .unwrap();
+    assert!(
+        wait_until_rbac(Duration::from_millis(900), || {
+            host.virtual_store(&stream)
+                .get_binding_raw(WORKSPACE_MEMBERS_OBJECT_NAME)
+                .is_some()
+        })
+        .await,
+        "explicit RbacTrigger::Stream must run immediately and reset backoff (elapsed {:?})",
+        start.elapsed()
+    );
+
+    cancel_tx.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), loop_task)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Part B: Direct contract check of `seed_rbac_access` + `send_rbac_access_changes`:
+    // unchanged seeded Stream emits nothing; observation error preserves prior state;
+    // Ready->NotReady emits nothing; NotReady->Ready and secret rotation emit once;
+    // removal emits Gone once.
+    let poller_host = FakeHostForRbac::default();
+    let alpha = poller_host.set_stream("alpha", Lifecycle::Active, AccessMode::Gitops);
+    poller_host.put_access_secret_with_rv(
+        &alpha,
+        &make_mtls_kubeconfig("alpha", CA_V1_B64, CERT_V1_B64, KEY_V1_B64),
+        "1",
+    );
+    poller_host.set_control_plane_state(&alpha, "u1:true:0");
+
+    let seen = seed_rbac_access(&poller_host).await;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let (p_cancel_tx, mut p_cancel_rx) = tokio::sync::watch::channel(false);
+    let poller = tokio::spawn({
+        let poller_host = poller_host.clone();
+        async move {
+            send_rbac_access_changes(
+                &poller_host,
+                &tx,
+                Duration::from_millis(20),
+                seen,
+                &mut p_cancel_rx,
+            )
+            .await;
+        }
+    });
+
+    // Unchanged seeded Stream emits nothing across 3+ polls.
+    let obs0 = poller_host.observe_calls();
+    assert!(
+        wait_until_rbac(Duration::from_secs(2), || poller_host.observe_calls()
+            >= obs0 + 3)
+        .await
+    );
+    assert!(rx.try_recv().is_err());
+
+    // Observation error preserves prior state and emits nothing.
+    poller_host.set_observe_error(
+        &alpha,
+        Some(RbacError::StoreUnavailable {
+            operation: "observe_source_access_secret",
+            status_code: Some(503),
+        }),
+    );
+    let obs1 = poller_host.observe_calls();
+    assert!(
+        wait_until_rbac(Duration::from_secs(2), || poller_host.observe_calls()
+            >= obs1 + 3)
+        .await
+    );
+    assert!(rx.try_recv().is_err());
+
+    // Rotate secret while failing, then recover -> emits single Stream trigger.
+    poller_host.put_access_secret_with_rv(
+        &alpha,
+        &make_mtls_kubeconfig("alpha", CA_V1_B64, CERT_V1_B64, KEY_V1_B64),
+        "2",
+    );
+    poller_host.set_observe_error(&alpha, None);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap(),
+        Some(RbacTrigger::Stream(alpha.clone()))
+    );
+
+    // Ready=True -> Ready=False emits nothing; Ready=False -> Ready=True emits once.
+    let obs2 = poller_host.observe_calls();
+    poller_host.set_control_plane_state(&alpha, "u1:false:0");
+    assert!(
+        wait_until_rbac(Duration::from_secs(2), || poller_host.observe_calls()
+            >= obs2 + 3)
+        .await
+    );
+    assert!(rx.try_recv().is_err());
+
+    poller_host.set_control_plane_state(&alpha, "u1:true:0");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap(),
+        Some(RbacTrigger::Stream(alpha.clone()))
+    );
+
+    // Removal emits `Gone` exactly once.
+    poller_host.remove_stream(&alpha);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap(),
+        Some(RbacTrigger::Gone(alpha))
+    );
+    let lists_gone = poller_host.list_calls();
+    assert!(
+        wait_until_rbac(Duration::from_secs(2), || {
+            poller_host.list_calls() >= lists_gone + 3
+        })
+        .await
+    );
+    assert!(rx.try_recv().is_err(), "Gone must be emitted only once");
+
+    p_cancel_tx.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), poller)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn rbac_shutdown_cancels_inflight_work_handles_spurious_watch_full_channel_and_stepdown() {
+    let cfg = make_rbac_config(
+        "kestrel-inst",
+        "kestrel-fac",
+        "ws.kestrel.example",
+        "/{factory}/{stream}/{role}",
+    )
+    .with_access_poll_interval(Duration::from_millis(20))
+    .unwrap()
+    .with_retry_backoff(Duration::from_millis(20), Duration::from_millis(80))
+    .unwrap();
+
+    // A. Mid-flight cancellation inside `connect` exits promptly with zero virtual-cluster writes.
+    let host_a = FakeHostForRbac::default();
+    let stream_a = host_a.set_stream("harbor", Lifecycle::Active, AccessMode::Admin);
+    host_a.set_control_plane_state(&stream_a, "u1:true:0");
+    host_a.put_access_secret_with_rv(
+        &stream_a,
+        &make_mtls_kubeconfig("harbor", CA_V1_B64, CERT_V1_B64, KEY_V1_B64),
+        "1",
+    );
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    host_a.set_connect_barrier(Arc::clone(&entered), Arc::clone(&release));
+
+    let rec_a =
+        VirtualRbacReconciler::new(cfg.clone(), host_a.clone(), host_a.clone(), host_a.clone());
+    let (stop_tx_a, stop_rx_a) = tokio::sync::watch::channel(false);
+    let entered_wait = entered.notified();
+    let task_a = tokio::spawn(rec_a.run(stop_rx_a));
+    tokio::time::timeout(Duration::from_secs(2), entered_wait)
+        .await
+        .expect("reconciler must enter connect()");
+
+    stop_tx_a.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), task_a)
+        .await
+        .expect("mid-flight connect must cancel well within step-down budget")
+        .unwrap();
+    assert_eq!(
+        host_a.virtual_store(&stream_a).role_apply_calls(),
+        0,
+        "cancelled reconcile must perform zero writes"
+    );
+    assert_eq!(host_a.virtual_store(&stream_a).binding_apply_calls(), 0);
+
+    // B. Spurious `send(false)` must NOT stop the reconciler, while dropping the sender MUST stop it.
+    let host_b = FakeHostForRbac::default();
+    let rec_b =
+        VirtualRbacReconciler::new(cfg.clone(), host_b.clone(), host_b.clone(), host_b.clone());
+    let (stop_tx_b, stop_rx_b) = tokio::sync::watch::channel(false);
+    let task_b = tokio::spawn(rec_b.run(stop_rx_b));
+
+    stop_tx_b.send(false).unwrap();
+    stop_tx_b.send(false).unwrap();
+    let stream_b = host_b.set_stream("beacon", Lifecycle::Active, AccessMode::Admin);
+    host_b.set_control_plane_state(&stream_b, "u2:true:0");
+    host_b.put_access_secret_with_rv(
+        &stream_b,
+        &make_mtls_kubeconfig("beacon", CA_V1_B64, CERT_V1_B64, KEY_V1_B64),
+        "1",
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while host_b
+        .virtual_store(&stream_b)
+        .get_binding_raw(WORKSPACE_MEMBERS_OBJECT_NAME)
+        .is_none()
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "spurious false notification must not stop reconciliation"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    drop(stop_tx_b);
+    tokio::time::timeout(Duration::from_secs(1), task_b)
+        .await
+        .expect("dropped shutdown sender must stop reconciler cleanly")
+        .unwrap();
+
+    // C. Full trigger channel (> 64 Streams simultaneously added while `run_loop` is blocked in
+    // `connect`) must still shut down cleanly without deadlocking `tokio::join!`.
+    let host_c = FakeHostForRbac::default();
+    let rec_c =
+        VirtualRbacReconciler::new(cfg.clone(), host_c.clone(), host_c.clone(), host_c.clone());
+    let (stop_tx_c, stop_rx_c) = tokio::sync::watch::channel(false);
+    let task_c = tokio::spawn(rec_c.run(stop_rx_c));
+
+    let entered_c = Arc::new(tokio::sync::Notify::new());
+    let release_c = Arc::new(tokio::sync::Notify::new());
+    let entered_c_wait = entered_c.notified();
+    host_c.set_connect_barrier(Arc::clone(&entered_c), Arc::clone(&release_c));
+
+    // Seed 72 Streams (> DEFAULT_RBAC_TRIGGER_BUFFER = 64) after startup so the poller fills the
+    // channel and blocks in `trigger_tx.send(...).await` while `run_loop` is blocked in `connect`.
+    for i in 0..72 {
+        let name = format!("s{i:02}");
+        let s = host_c.set_stream(&name, Lifecycle::Active, AccessMode::Admin);
+        host_c.set_control_plane_state(&s, "u:true:0");
+        host_c.put_access_secret_with_rv(
+            &s,
+            &make_mtls_kubeconfig(&name, CA_V1_B64, CERT_V1_B64, KEY_V1_B64),
+            "1",
+        );
+    }
+    tokio::time::timeout(Duration::from_secs(2), entered_c_wait)
+        .await
+        .expect("run_loop must enter connect() on first of 72 streams");
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    stop_tx_c.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), task_c)
+        .await
+        .expect("shutdown with full trigger buffer must never deadlock")
+        .unwrap();
+
+    // D. Leader step-down -> re-acquire cycle starts cleanly and reconciles new Streams promptly.
+    let host_d = FakeHostForRbac::default();
+    let s1 = host_d.set_stream("harbor", Lifecycle::Active, AccessMode::Gitops);
+    host_d.set_control_plane_state(&s1, "u1:true:0");
+    host_d.put_access_secret_with_rv(
+        &s1,
+        &make_mtls_kubeconfig("harbor", CA_V1_B64, CERT_V1_B64, KEY_V1_B64),
+        "1",
+    );
+
+    let (term1_tx, term1_rx) = tokio::sync::watch::channel(false);
+    let term1 = tokio::spawn(
+        VirtualRbacReconciler::new(cfg.clone(), host_d.clone(), host_d.clone(), host_d.clone())
+            .run(term1_rx),
+    );
+    let deadline_d1 = tokio::time::Instant::now() + Duration::from_secs(2);
+    while host_d
+        .virtual_store(&s1)
+        .get_binding_raw(WORKSPACE_MEMBERS_OBJECT_NAME)
+        .is_none()
+    {
+        assert!(tokio::time::Instant::now() < deadline_d1);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    term1_tx.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), term1)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Term 2 acquires leadership and reconciles a newly created Stream immediately.
+    let (term2_tx, term2_rx) = tokio::sync::watch::channel(false);
+    let term2 = tokio::spawn(
+        VirtualRbacReconciler::new(cfg, host_d.clone(), host_d.clone(), host_d.clone())
+            .run(term2_rx),
+    );
+    let s2 = host_d.set_stream("beacon", Lifecycle::Active, AccessMode::Admin);
+    host_d.set_control_plane_state(&s2, "u2:true:0");
+    host_d.put_access_secret_with_rv(
+        &s2,
+        &make_mtls_kubeconfig("beacon", CA_V1_B64, CERT_V1_B64, KEY_V1_B64),
+        "1",
+    );
+    let deadline_d2 = tokio::time::Instant::now() + Duration::from_secs(2);
+    while host_d
+        .virtual_store(&s2)
+        .get_binding_raw(WORKSPACE_MEMBERS_OBJECT_NAME)
+        .is_none()
+    {
+        assert!(tokio::time::Instant::now() < deadline_d2);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    term2_tx.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), term2)
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 // ===========================================================================
