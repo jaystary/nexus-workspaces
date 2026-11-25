@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Feature: WS-INST-4
+# Feature: WS-INST-4, WS-ENT-1
 """Offline validation, schema compliance, Helm rendering, and hygiene tests for throwaway core/controller."""
 
 from __future__ import annotations
@@ -327,6 +327,12 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
             _canonical_sha256(kv["declarations"]["gate"]["rules"]),
             "declarations.gate.digest must equal canonical SHA-256 of declarations.gate.rules",
         )
+        gate_classes = kv["declarations"]["gate"]["rules"]["classes"]
+        self.assertEqual(gate_classes.get("enterprise/*"), 3)
+        self.assertEqual(gate_classes.get("kernel/enterprise.generated.yaml"), 2)
+        self.assertEqual(gate_classes.get("adapters/*/adapter.yaml"), 3)
+        self.assertEqual(gate_classes.get("adapters/*/binding.json"), 2)
+        self.assertEqual(gate_classes.get("adapters/*/keys.json"), 2)
         self.assertEqual(
             kv["declarations"]["keys"]["digest"],
             _canonical_sha256(kv["declarations"]["keys"]["list"]),
@@ -408,6 +414,99 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
         )
         ws_usage = {v["name"]: v["unit"] for v in ws_core["usageKinds"].values()}
         self.assertEqual(ws_usage, kv_inst["usageKinds"])
+
+        # W1 (SPEC.md §8.5): exact {name, port} set parity between throwaway kernel-values.yaml
+        # egress.adapters (sole throwaway-host writer) and installation-kernel.yaml core.adapters.declared.
+        def _extract_kernel_egress_adapters(
+            egress_rules: list[dict[str, Any]], label_prefix: str, inst_name: str
+        ) -> set[tuple[str, int]]:
+            extracted: set[tuple[str, int]] = set()
+            for rule in egress_rules:
+                peers = rule.get("to") or []
+                ports = rule.get("ports") or []
+                if len(peers) != 1 or len(ports) != 1:
+                    raise AssertionError(
+                        f"egress.adapters rule must declare exactly one peer and one TCP port: {rule!r}"
+                    )
+                peer = peers[0]
+                ns_labels = (peer.get("namespaceSelector") or {}).get("matchLabels") or {}
+                pod_labels = (peer.get("podSelector") or {}).get("matchLabels") or {}
+                port_entry = ports[0]
+                if port_entry.get("protocol", "TCP") != "TCP":
+                    raise AssertionError(f"egress.adapters port must be TCP: {port_entry!r}")
+                port = port_entry.get("port")
+                adapter_name = ns_labels.get(f"{label_prefix}/adapter")
+                expected_ns = f"adapter-{adapter_name}" if adapter_name else ""
+                if (
+                    not adapter_name
+                    or ns_labels.get("kubernetes.io/metadata.name") != expected_ns
+                    or ns_labels.get(f"{label_prefix}/installation") != inst_name
+                    or pod_labels.get("app.kubernetes.io/name") != "binding-adapter"
+                    or pod_labels.get("app.kubernetes.io/instance") != adapter_name
+                    or pod_labels.get(f"{label_prefix}/adapter") != adapter_name
+                    or not isinstance(port, int)
+                    or not (1024 <= port <= 65535)
+                ):
+                    raise AssertionError(
+                        f"egress.adapters rule does not match W1 canonical selector/port contract: {rule!r}"
+                    )
+                pair = (adapter_name, port)
+                if pair in extracted:
+                    raise AssertionError(f"duplicate egress.adapters entry: {pair!r}")
+                extracted.add(pair)
+            return extracted
+
+        def _extract_declared_adapters(core_cfg: dict[str, Any]) -> set[tuple[str, int]]:
+            adapters_cfg = core_cfg.get("adapters")
+            if not adapters_cfg:
+                return set()
+            return {(d["name"], d["port"]) for d in adapters_cfg.get("declared") or []}
+
+        label_prefix = ws_inst["labelPrefix"]
+        inst_name = ws_inst["name"]
+        kernel_adapters = _extract_kernel_egress_adapters(
+            self.kernel_vals["egress"].get("adapters") or [], label_prefix, inst_name
+        )
+        declared_adapters = _extract_declared_adapters(ws_core)
+        self.assertEqual(
+            kernel_adapters,
+            declared_adapters,
+            "deploy/throwaway-host/kernel-values.yaml egress.adapters must match installation-kernel.yaml core.adapters.declared",
+        )
+
+        # Positive synthetic W1 adapter pair + planted-fault mismatch must fail parity check.
+        synthetic_egress = [
+            {
+                "to": [
+                    {
+                        "namespaceSelector": {
+                            "matchLabels": {
+                                "kubernetes.io/metadata.name": "adapter-sample-pg",
+                                f"{label_prefix}/installation": inst_name,
+                                f"{label_prefix}/adapter": "sample-pg",
+                            }
+                        },
+                        "podSelector": {
+                            "matchLabels": {
+                                "app.kubernetes.io/name": "binding-adapter",
+                                "app.kubernetes.io/instance": "sample-pg",
+                                f"{label_prefix}/adapter": "sample-pg",
+                            }
+                        },
+                    }
+                ],
+                "ports": [{"port": 9443, "protocol": "TCP"}],
+            }
+        ]
+        self.assertEqual(
+            _extract_kernel_egress_adapters(synthetic_egress, label_prefix, inst_name),
+            {("sample-pg", 9443)},
+        )
+        self.assertNotEqual(
+            _extract_kernel_egress_adapters(synthetic_egress, label_prefix, inst_name),
+            declared_adapters,
+            "planted egress.adapters entry without matching core.adapters.declared must be detected",
+        )
 
         # W31: every ring image authority must match installation.registry.url authority.
         reg_authority = urllib.parse.urlsplit(ws_inst["registry"]["url"]).netloc

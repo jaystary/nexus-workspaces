@@ -1,0 +1,84 @@
+{{- /* Feature: WS-ENT-1 */ -}}
+{{- /* Native-sidecar and reference-pg-db aware ResourceQuota + LimitRange (SPEC.md section 8.5). */ -}}
+{{- include "adapter.requireInputs" . -}}
+{{- $ns := include "adapter.namespace" . -}}
+{{- $ad := .Values.adapter -}}
+{{- $active := eq $ad.lifecycle "active" -}}
+{{- $reps := int64 $ad.replicas -}}
+
+{{- /* Fixed chart resource pins: spiffe-helper (10m/32Mi/16Mi req, 100m/64Mi/32Mi lim), reference-pg-db (50m/128Mi/256Mi req, 500m/512Mi/1Gi lim). */ -}}
+{{- $helperReqCpu := int64 10 -}}
+{{- $helperLimCpu := int64 100 -}}
+{{- $helperReqMem := int64 33554432 -}}
+{{- $helperLimMem := int64 67108864 -}}
+{{- $helperLimEph := int64 33554432 -}}
+{{- $dbReqCpu := int64 50 -}}
+{{- $dbLimCpu := int64 500 -}}
+{{- $dbReqMem := int64 134217728 -}}
+{{- $dbLimMem := int64 536870912 -}}
+{{- $dbLimEph := int64 1073741824 -}}
+
+{{- $adReqCpu := int64 (include "adapter.cpuToMilli" (dict "field" "adapter.resources.requests.cpu" "value" $ad.resources.requests.cpu)) -}}
+{{- $adLimCpu := int64 (include "adapter.cpuToMilli" (dict "field" "adapter.resources.limits.cpu" "value" $ad.resources.limits.cpu)) -}}
+{{- $adReqMem := int64 (include "adapter.bytesToInt" (dict "field" "adapter.resources.requests.memory" "value" $ad.resources.requests.memory)) -}}
+{{- $adLimMem := int64 (include "adapter.bytesToInt" (dict "field" "adapter.resources.limits.memory" "value" $ad.resources.limits.memory)) -}}
+{{- $adLimEph := int64 (include "adapter.bytesToInt" (dict "field" "adapter.resources.limits.ephemeralStorage" "value" $ad.resources.limits.ephemeralStorage)) -}}
+
+{{- /* K8s 1.29+ native sidecar peak per pod: max(adapter, svid-first) + svid. */ -}}
+{{- $podReqCpu := add (max $adReqCpu $helperReqCpu) $helperReqCpu -}}
+{{- $podLimCpu := add (max $adLimCpu $helperLimCpu) $helperLimCpu -}}
+{{- $podReqMem := add (max $adReqMem $helperReqMem) $helperReqMem -}}
+{{- $podLimMem := add (max $adLimMem $helperLimMem) $helperLimMem -}}
+
+{{- $surgePods := add $reps 1 -}}
+{{- $totalReqCpu := add (mul $surgePods $podReqCpu) $dbReqCpu -}}
+{{- $totalLimCpu := add (mul $surgePods $podLimCpu) $dbLimCpu -}}
+{{- $totalReqMem := add (mul $surgePods $podReqMem) $dbReqMem -}}
+{{- $totalLimMem := add (mul $surgePods $podLimMem) $dbLimMem -}}
+
+{{- $podMaxEph := max (add $adLimEph $helperLimEph) $dbLimEph -}}
+{{- $ctrMaxEph := max $adLimEph $dbLimEph -}}
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: adapter-quota
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "adapter.commonLabels" . | nindent 4 }}
+spec:
+  hard:
+    {{- if $active }}
+    pods: {{ printf "%d" (add $reps 2) | quote }}
+    requests.cpu: {{ printf "%dm" $totalReqCpu | quote }}
+    limits.cpu: {{ printf "%dm" $totalLimCpu | quote }}
+    requests.memory: {{ include "adapter.formatBytes" $totalReqMem | quote }}
+    limits.memory: {{ include "adapter.formatBytes" $totalLimMem | quote }}
+    {{- else }}
+    pods: "0"
+    requests.cpu: "0"
+    limits.cpu: "0"
+    requests.memory: "0"
+    limits.memory: "0"
+    {{- end }}
+    persistentvolumeclaims: "0"
+    services: "2"
+    services.loadbalancers: "0"
+    services.nodeports: "0"
+    configmaps: "6"
+    secrets: "2"
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: adapter-limits
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "adapter.commonLabels" . | nindent 4 }}
+spec:
+  limits:
+    - type: Pod
+      max:
+        ephemeral-storage: {{ include "adapter.formatBytes" $podMaxEph | quote }}
+    - type: Container
+      max:
+        ephemeral-storage: {{ include "adapter.formatBytes" $ctrMaxEph | quote }}

@@ -1,6 +1,6 @@
 //! Exact resource quantities, numeric Kubernetes semver, and schema-equivalent string validators.
 //!
-//! Feature: WS4b
+//! Feature: WS4b, WS-ENT-1
 //!
 //! All resource calculations use checked integer arithmetic (`u128`) with zero floating-point
 //! conversions so capacity sums never suffer precision drift or silent wrap-around.
@@ -9,7 +9,8 @@ use core::fmt;
 
 use crate::domain::{validate_dns_label, validate_rfc1035_label};
 use crate::{
-    MAX_DNS_LABEL_LEN, MAX_FACTORY_NAME_LEN, MAX_OFFER_SERVICE_NAME_LEN, MAX_STREAM_NAME_LEN,
+    MAX_ADAPTER_NAME_LEN, MAX_DNS_LABEL_LEN, MAX_FACTORY_NAME_LEN, MAX_OFFER_SERVICE_NAME_LEN,
+    MAX_STREAM_NAME_LEN,
 };
 
 /// Maximum safe integer allowed by the Draft 2020-12 schemas for `modelTokensPerDay` (`2^53 - 1`).
@@ -1555,6 +1556,58 @@ pub fn repo_matches_registry_prefix(repo_path: &str, registry_prefix: &str) -> b
     repo_path
         .strip_prefix(registry_prefix)
         .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Returns `true` when `raw` ends with a non-zero `@sha256:<64-lower-hex>` digest (`SPEC.md` §8.5).
+#[must_use]
+pub fn has_non_zero_sha256_digest(raw: &str) -> bool {
+    let Some((_, digest)) = raw.split_once("@sha256:") else {
+        return false;
+    };
+    is_hex64(digest) && digest.bytes().any(|b| b != b'0')
+}
+
+/// Validates a W1 binding adapter name (RFC 1035 DNS label, 1..=45 characters, `SPEC.md` §8.5).
+#[must_use]
+pub fn is_adapter_name(raw: &str) -> bool {
+    validate_rfc1035_label(raw, MAX_ADAPTER_NAME_LEN).is_ok()
+}
+
+/// Validates a pinned Kubernetes Pod Security Admission version (`^v1\.(?:29|[3-9][0-9])$`,
+/// matching Kubernetes `>= 1.29` for native sidecars with no leading zeros, `SPEC.md` §8.5).
+#[must_use]
+pub fn is_pod_security_version(raw: &str) -> bool {
+    let Some(rest) = raw.strip_prefix("v1.") else {
+        return false;
+    };
+    let b = rest.as_bytes();
+    if b.len() != 2 || !b[0].is_ascii_digit() || !b[1].is_ascii_digit() {
+        return false;
+    }
+    let minor = (b[0] - b'0') * 10 + (b[1] - b'0');
+    minor >= 29
+}
+
+/// Validates a PostgreSQL schema identifier (`^[a-z_][a-z0-9_]{0,62}$`, `SPEC.md` §8.5).
+#[must_use]
+pub fn is_pg_schema_name(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    if b.is_empty() || b.len() > 63 {
+        return false;
+    }
+    (b[0].is_ascii_lowercase() || b[0] == b'_')
+        && b.iter()
+            .all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+}
+
+/// Validates a Kubernetes Secret / ConfigMap key (`1..=253`, `^[A-Za-z0-9._-]+$`, not `.` or `..`).
+#[must_use]
+pub fn is_k8s_secret_key(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > 253 || raw == "." || raw == ".." {
+        return false;
+    }
+    raw.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 fn is_hex64(s: &str) -> bool {

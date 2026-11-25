@@ -1,6 +1,6 @@
-//! Typed declaration models and Draft 2020-12 schema-equivalent validators (`SPEC.md` §§4.1–4.3).
+//! Typed declaration models and Draft 2020-12 schema-equivalent validators (`SPEC.md` §§4.1–4.3, 8.5).
 //!
-//! Feature: WS4b
+//! Feature: WS4b, WS-ENT-1
 //!
 //! Enforces 1-to-1 parity with `schemas/{installation,stream,tombstones}.schema.json` using pure
 //! Rust validation with zero external schema-engine crates, attaching exact 1-based `(line, col)`
@@ -15,15 +15,16 @@ use crate::WORKSPACE_SCHEMA_VERSION;
 use crate::domain::{AccessMode, Lifecycle, PoolKind, RuntimeKind};
 use crate::quantities::{
     CpuMillicores, ExactBytes, K8sVersion, MAX_CONTROL_PLANE_TOLERATIONS, MAX_LOGIN_REDIRECT_URIS,
-    MAX_SAFE_MODEL_TOKENS, MAX_SANDBOXED_INSTANCE_FAMILIES, UrlSchemeKind, is_cidr, is_dns_label,
-    is_dns_subdomain, is_ec2_instance_family, is_entry_domain, is_factory_name, is_git_revision,
-    is_group_claim, is_group_scheme, is_identity_client_id, is_k8s_label_key, is_k8s_label_value,
+    MAX_SAFE_MODEL_TOKENS, MAX_SANDBOXED_INSTANCE_FAMILIES, UrlSchemeKind,
+    has_non_zero_sha256_digest, is_adapter_name, is_cidr, is_dns_label, is_dns_subdomain,
+    is_ec2_instance_family, is_entry_domain, is_factory_name, is_git_revision, is_group_claim,
+    is_group_scheme, is_identity_client_id, is_k8s_label_key, is_k8s_label_value,
     is_k8s_taint_value, is_kernel_audience, is_login_redirect_uri, is_namespaced_dns_label,
     is_namespaced_service_name, is_namespaced_subdomain, is_oci_chart_ref, is_offer_service_name,
-    is_pinned_image_ref, is_provider_name, is_qualified_dns_name, is_relative_repo_path,
-    is_rfc1035_service_name, is_spiffe_id, is_status_context, is_stream_name, is_trust_domain,
-    is_url_path, is_usage_kind_name, is_valid_url, is_workload_subject, parse_pem_ca_bundle,
-    parse_ring_key,
+    is_pinned_image_ref, is_pod_security_version, is_provider_name, is_qualified_dns_name,
+    is_relative_repo_path, is_rfc1035_service_name, is_spiffe_id, is_status_context,
+    is_stream_name, is_trust_domain, is_url_path, is_usage_kind_name, is_valid_url,
+    is_workload_subject, parse_pem_ca_bundle, parse_ring_key,
 };
 use crate::strict_yaml::{SpanMap, join_index, join_pointer};
 
@@ -287,6 +288,32 @@ pub struct UsageKindsSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclaredAdapterSpec {
+    pub name: String,
+    pub port: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CredentialGatewaySpec {
+    pub service: String,
+    pub port: u16,
+    pub pod_selector: BTreeMap<String, String>,
+    pub gateway_name: String,
+    pub spiffe_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreAdaptersSpec {
+    pub adapter_chart: String,
+    pub spiffe_helper_image: String,
+    pub pod_security_version: String,
+    pub declared: Vec<DeclaredAdapterSpec>,
+    pub credential_gateway: Option<CredentialGatewaySpec>,
+    pub node_selector: BTreeMap<String, String>,
+    pub tolerations: Vec<K8sToleration>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoreSpec {
     pub kernel: CoreServiceEndpoint,
     pub gateway: CoreGatewayEndpoint,
@@ -298,6 +325,7 @@ pub struct CoreSpec {
     pub spiffe_trust_bundle_config_map: String,
     pub metrics_query: String,
     pub usage_kinds: UsageKindsSpec,
+    pub adapters: Option<CoreAdaptersSpec>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2175,6 +2203,217 @@ fn validate_usage_kind(
     })
 }
 
+fn validate_core_adapters(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<CoreAdaptersSpec> {
+    let p = "/installation/core/adapters";
+    let obj = ctx.require_object(val, p)?;
+    ctx.check_closed_keys(
+        obj,
+        p,
+        &[
+            "adapterChart",
+            "spiffeHelperImage",
+            "podSecurityVersion",
+            "declared",
+            "credentialGateway",
+            "nodeSelector",
+            "tolerations",
+        ],
+    );
+    let adapter_chart = ctx.require_formatted_string(
+        obj,
+        p,
+        "adapterChart",
+        |s| is_oci_chart_ref(s) && has_non_zero_sha256_digest(s),
+        "W31",
+        "must be an oci:// chart reference pinned by explicit semver and non-zero @sha256 digest",
+    );
+    let spiffe_helper_image = ctx.require_formatted_string(
+        obj,
+        p,
+        "spiffeHelperImage",
+        |s| is_pinned_image_ref(s) && has_non_zero_sha256_digest(s),
+        "W31",
+        "must be a pinned OCI image reference with non-zero @sha256 digest",
+    );
+    let pod_security_version = ctx.require_formatted_string(
+        obj,
+        p,
+        "podSecurityVersion",
+        is_pod_security_version,
+        "schema",
+        "must match `^v1\\.(?:29|[3-9][0-9])$` (`SPEC.md` §8.5)",
+    );
+
+    let declared = ctx.require_field(obj, p, "declared").and_then(|v| {
+        let dp = "/installation/core/adapters/declared";
+        let Some(arr) = v.as_array() else {
+            ctx.err_val(
+                dp,
+                "schema-invalid-type",
+                "schema",
+                "`/installation/core/adapters/declared` must be a list",
+            );
+            return None;
+        };
+        let mut out = Vec::with_capacity(arr.len());
+        let mut seen = BTreeSet::new();
+        let mut ok = true;
+        for (idx, item) in arr.iter().enumerate() {
+            let ip = join_index(dp, idx);
+            let Some(item_obj) = ctx.require_object(item, &ip) else {
+                ok = false;
+                continue;
+            };
+            let before = ctx.findings.len();
+            ctx.check_closed_keys(item_obj, &ip, &["name", "port"]);
+            if ctx.findings.len() > before {
+                ok = false;
+            }
+            let name = ctx.require_formatted_string(
+                item_obj,
+                &ip,
+                "name",
+                is_adapter_name,
+                "W2",
+                "must be a 1..=45 character RFC 1035 adapter name (`SPEC.md` §8.5)",
+            );
+            let port = ctx
+                .require_u64_range(item_obj, &ip, "port", 1024, 65535)
+                .and_then(|n| u16::try_from(n).ok());
+            match (name, port) {
+                (Some(n), Some(pt)) => {
+                    if !seen.insert(n.clone()) {
+                        ctx.err_val(
+                            &join_pointer(&ip, "name"),
+                            "schema-duplicate-item",
+                            "W38",
+                            format!("duplicate declared adapter `{n}` in `installation.core.adapters.declared`"),
+                        );
+                        ok = false;
+                    } else {
+                        out.push(DeclaredAdapterSpec { name: n, port: pt });
+                    }
+                }
+                _ => ok = false,
+            }
+        }
+        if ok { Some(out) } else { None }
+    });
+
+    let mut opt_ok = true;
+    let credential_gateway = match obj.get("credentialGateway") {
+        Some(v) => {
+            let cgw_p = "/installation/core/adapters/credentialGateway";
+            let parsed = validate_credential_gateway(ctx, v, cgw_p);
+            if parsed.is_none() {
+                opt_ok = false;
+            }
+            parsed
+        }
+        None => None,
+    };
+
+    let node_selector = ctx.require_k8s_label_map(obj, p, "nodeSelector");
+
+    let tolerations = match obj.get("tolerations") {
+        Some(v) => {
+            match validate_control_plane_tolerations(
+                ctx,
+                v,
+                "/installation/core/adapters/tolerations",
+            ) {
+                Some(tols) => tols,
+                None => {
+                    opt_ok = false;
+                    Vec::new()
+                }
+            }
+        }
+        None => Vec::new(),
+    };
+
+    if !opt_ok {
+        return None;
+    }
+
+    Some(CoreAdaptersSpec {
+        adapter_chart: adapter_chart?,
+        spiffe_helper_image: spiffe_helper_image?,
+        pod_security_version: pod_security_version?,
+        declared: declared?,
+        credential_gateway,
+        node_selector: node_selector?,
+        tolerations,
+    })
+}
+
+fn validate_credential_gateway(
+    ctx: &mut ValidatorCtx<'_>,
+    val: &Value,
+    pointer: &str,
+) -> Option<CredentialGatewaySpec> {
+    let obj = ctx.require_object(val, pointer)?;
+    ctx.check_closed_keys(
+        obj,
+        pointer,
+        &["service", "port", "podSelector", "gatewayName", "spiffeId"],
+    );
+    let service = ctx.require_formatted_string(
+        obj,
+        pointer,
+        "service",
+        is_namespaced_service_name,
+        "schema",
+        "must be `<namespace>/<rfc1035-service>`",
+    );
+    let port = ctx.require_port(obj, pointer, "port");
+    let pod_selector = ctx.require_k8s_label_map(obj, pointer, "podSelector");
+    let gateway_name = ctx.require_formatted_string(
+        obj,
+        pointer,
+        "gatewayName",
+        is_rfc1035_service_name,
+        "schema",
+        "must be an RFC 1035 label (1..=63)",
+    );
+    let mut opt_ok = true;
+    let spiffe_id = match obj.get("spiffeId") {
+        Some(v) => {
+            let ptr = join_pointer(pointer, "spiffeId");
+            match ctx.as_string(v, &ptr) {
+                Some(s) if is_spiffe_id(&s) => Some(s),
+                Some(_) => {
+                    ctx.err_val(
+                        &ptr,
+                        "schema-invalid-format",
+                        "W31",
+                        format!(
+                            "`{ptr}` must be a valid SPIFFE ID (`spiffe://<trustDomain>/<path>`)"
+                        ),
+                    );
+                    opt_ok = false;
+                    None
+                }
+                None => {
+                    opt_ok = false;
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+    if !opt_ok {
+        return None;
+    }
+    Some(CredentialGatewaySpec {
+        service: service?,
+        port: port?,
+        pod_selector: pod_selector?,
+        gateway_name: gateway_name?,
+        spiffe_id,
+    })
+}
+
 fn validate_core(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<CoreSpec> {
     let p = "/installation/core";
     let obj = ctx.require_object(val, p)?;
@@ -2192,6 +2431,7 @@ fn validate_core(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<CoreSpec> {
             "spiffeTrustBundleConfigMap",
             "metricsQuery",
             "usageKinds",
+            "adapters",
         ],
     );
     let kernel = ctx
@@ -2309,6 +2549,21 @@ fn validate_core(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<CoreSpec> {
         })
     });
 
+    let mut adapters_ok = true;
+    let adapters = match obj.get("adapters") {
+        Some(v) => {
+            let parsed = validate_core_adapters(ctx, v);
+            if parsed.is_none() {
+                adapters_ok = false;
+            }
+            parsed
+        }
+        None => None,
+    };
+    if !adapters_ok {
+        return None;
+    }
+
     Some(CoreSpec {
         kernel: kernel?,
         gateway: gateway?,
@@ -2320,6 +2575,7 @@ fn validate_core(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<CoreSpec> {
         spiffe_trust_bundle_config_map: spiffe_trust_bundle_config_map?,
         metrics_query: metrics_query?,
         usage_kinds: usage_kinds?,
+        adapters,
     })
 }
 

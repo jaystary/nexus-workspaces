@@ -1,0 +1,18 @@
+# Feature: WS-ENT-1
+# Both `installation` and `adapter` MUST be supplied via `-f` or Argo CD `valuesObject` (chart fails
+# closed if empty). Empty defaults ensure Helm deep-merge never leaks placeholder selectors into
+# caller-supplied declarations. CI lint/template uses `ci/*-values.yaml`.
+schema: workspaces/v1
+installation: {}
+adapter: {}
+
+# Explicit sentinels for optional binding.json and keys.json valueFiles (SPEC.md section 8.5).
+# Templates validate numeric fields explicitly (never Sprig `empty`/`required` on 0-admitting fields).
+name: ""
+system: ""
+level: -1
+backends: []
+types: []
+failure: {}
+contract: ""
+keys: []

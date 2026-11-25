@@ -1,6 +1,6 @@
-//! Deterministic cross-file and PR-diff declaration validator (`SPEC.md` §§4.1–4.3, 4.6, 5.7, 8.4, 10.3, 12).
+//! Deterministic cross-file and PR-diff declaration validator (`SPEC.md` §§4.1–4.3, 4.6, 5.7, 8.4, 8.5, 10.3, 12).
 //!
-//! Feature: WS4b, WS-ENT-2
+//! Feature: WS4b, WS-ENT-2, WS-ENT-1
 //!
 //! Pure offline validation over `base` and `head` declaration snapshots with zero Kubernetes,
 //! filesystem, or network dependencies. Enforces `W2`, `W6`, `W10`, `W15`, `W31`, `W34`, `W35`,
@@ -8,12 +8,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::adapter::{
+    AdapterBindingFile, AdapterFile, AdapterKeysFile, AdapterKind, AdapterLifecycle,
+};
 use crate::declarations::{
     CANONICAL_CPU_USAGE_UNIT, CANONICAL_MEMORY_USAGE_UNIT, CANONICAL_OWN_NODE_USAGE_UNIT,
     CANONICAL_STORAGE_USAGE_UNIT, IdentityTarget, InstallationFile, StreamFile, TombstonesFile,
     TreeSide, ValidationFinding,
 };
-use crate::domain::{AccessMode, Lifecycle, validate_rfc1035_label};
+use crate::domain::{AccessMode, Lifecycle, PoolKind, validate_rfc1035_label};
 use crate::enterprise::{
     EnterpriseBindingFile, KERNEL_GENERATED_REPO_PATH, KernelGeneratedFile,
     match_group_subject_against_scheme,
@@ -26,7 +29,7 @@ use crate::quantities::{
 };
 use crate::strict_yaml::{SpanMap, join_index, join_pointer};
 use crate::u18::U18Matrix;
-use crate::{MAX_DNS_LABEL_LEN, STREAM_NAMESPACE_PREFIX};
+use crate::{ADAPTER_NAMESPACE_PREFIX, MAX_DNS_LABEL_LEN, STREAM_NAMESPACE_PREFIX};
 
 /// Validated declaration document paired with its relative path and YAML [`SpanMap`].
 #[derive(Debug, Clone)]
@@ -41,6 +44,17 @@ pub struct LoadedDoc<T> {
 pub struct StreamEntry {
     pub file_stem: String,
     pub loaded: LoadedDoc<StreamFile>,
+}
+
+/// Loaded files for one `adapters/<adapter>/` slot (`SPEC.md` §8.5).
+#[derive(Debug, Clone, Default)]
+pub struct LoadedAdapterSlot {
+    pub has_adapter_yaml: bool,
+    pub adapter_yaml: Option<LoadedDoc<AdapterFile>>,
+    pub has_binding_json: bool,
+    pub binding_json: Option<AdapterBindingFile>,
+    pub has_keys_json: bool,
+    pub keys_json: Option<AdapterKeysFile>,
 }
 
 /// Full parsed declaration set for one side (`base` or `head`) of a pull request.
@@ -60,6 +74,13 @@ pub struct DeclarationSet {
     /// True whenever a `kernel` root entry (directory, file, or symlink) exists on this side.
     pub has_kernel_entries: bool,
     pub kernel_generated: Option<LoadedDoc<KernelGeneratedFile>>,
+    /// True whenever an `adapters` root entry (directory, file, or symlink) exists on this side.
+    pub has_adapters_entries: bool,
+    /// Every direct `<adapter>` directory name physically present under `adapters/` (even if files
+    /// failed to parse), preventing false-positive deletion or bootstrap detection.
+    pub present_adapter_dirs: BTreeSet<String>,
+    /// Loaded W1 binding-adapter slots keyed by directory name (`adapters/<name>/`).
+    pub adapters: BTreeMap<String, LoadedAdapterSlot>,
     /// True whenever an unknown root file or directory exists on this side (`SPEC.md` §§4.1, 8.4).
     pub has_unknown_root_entries: bool,
 }
@@ -76,6 +97,9 @@ impl DeclarationSet {
             && self.enterprise.is_none()
             && !self.has_kernel_entries
             && self.kernel_generated.is_none()
+            && !self.has_adapters_entries
+            && self.present_adapter_dirs.is_empty()
+            && self.adapters.is_empty()
             && !self.has_unknown_root_entries
     }
 }
@@ -106,6 +130,7 @@ pub fn validate_declaration_pr(
     check_stream_refs_offers_and_reaches(head, &mut findings);
     check_installation_consistency_and_w31(head, &mut findings);
     check_enterprise_and_kernel_slots(base, head, &mut findings);
+    check_binding_adapters_slots(base, head, &mut findings);
     sort_findings(&mut findings);
     findings
 }
@@ -1191,6 +1216,19 @@ fn check_installation_consistency_and_w31(
                     format!("`{label}` must not use the reserved `/stream/` SPIFFE path prefix"),
                 );
             }
+            if spiffe_path(spiffe_id).is_some_and(|p| p == "/adapter" || p.starts_with("/adapter/"))
+            {
+                push_head(
+                    findings,
+                    head_inst,
+                    ptr,
+                    "spiffe-adapter-prefix-forbidden",
+                    "W31",
+                    format!(
+                        "`{label}` must not use the reserved `/adapter` or `/adapter/` SPIFFE path prefix (`SPEC.md` §8.5)"
+                    ),
+                );
+            }
         }
         if core.kernel_spiffe_id == core.controller_spiffe_id {
             push_head(
@@ -1536,6 +1574,14 @@ fn check_installation_consistency_and_w31(
             "/installation/core/spiffeTrustBundleConfigMap",
             namespace_prefix(&core.spiffe_trust_bundle_config_map),
         ));
+        if let Some(ref adapters) = core.adapters
+            && let Some(ref cgw) = adapters.credential_gateway
+        {
+            system_namespaces.push((
+                "/installation/core/adapters/credentialGateway/service",
+                namespace_prefix(&cgw.service),
+            ));
+        }
     }
     if let IdentityTarget::InCluster { service, .. } = &inst.identity.target {
         system_namespaces.push(("/installation/identity/service", namespace_prefix(service)));
@@ -1550,6 +1596,18 @@ fn check_installation_consistency_and_w31(
                 "W31",
                 format!(
                     "installation namespace `{ns}` at `{ptr}` collides with the reserved `{STREAM_NAMESPACE_PREFIX}*` Stream namespace prefix (`W31`)"
+                ),
+            );
+        }
+        if ns.starts_with(ADAPTER_NAMESPACE_PREFIX) {
+            push_head(
+                findings,
+                head_inst,
+                ptr,
+                "reserved-adapter-namespace-collision",
+                "W31",
+                format!(
+                    "installation namespace `{ns}` at `{ptr}` collides with the reserved `{ADAPTER_NAMESPACE_PREFIX}*` binding-adapter namespace prefix (`SPEC.md` §8.5)"
                 ),
             );
         }
@@ -1905,6 +1963,883 @@ fn check_enterprise_and_kernel_for_side(
                         "`declarations.adapters.{adapter_name}.id` must be distinct from controller and kernel SPIFFE IDs (`SPEC.md` §8.4)"
                     ),
                 );
+            }
+        }
+    }
+}
+
+fn selectors_overlap_subset_or_superset(
+    a: &BTreeMap<String, String>,
+    b: &BTreeMap<String, String>,
+) -> bool {
+    let a_sub_b = a.iter().all(|(k, v)| b.get(k) == Some(v));
+    let b_sub_a = b.iter().all(|(k, v)| a.get(k) == Some(v));
+    a_sub_b || b_sub_a
+}
+
+fn check_binding_adapters_slots(
+    base: &DeclarationSet,
+    head: &DeclarationSet,
+    findings: &mut Vec<ValidationFinding>,
+) {
+    if !base.is_empty_bootstrap() {
+        check_binding_adapters_for_side(base, TreeSide::Base, findings);
+    }
+    check_binding_adapters_for_side(head, TreeSide::Head, findings);
+
+    // Base-vs-head deletion rule (`SPEC.md` §8.5): deleting `adapters/<name>/` is refused unless
+    // `adapter.yaml` was `disabled` at merge `base` AND `<name>` is absent from
+    // `enterprise.adapters` and `declarations.adapters` on `head`.
+    if !base.is_empty_bootstrap() {
+        let mut base_names: BTreeSet<&str> = base
+            .present_adapter_dirs
+            .iter()
+            .map(String::as_str)
+            .collect();
+        for name in base.adapters.keys() {
+            base_names.insert(name.as_str());
+        }
+        for name in base_names {
+            if head.present_adapter_dirs.contains(name) || head.adapters.contains_key(name) {
+                continue;
+            }
+            let was_disabled_at_base = base
+                .adapters
+                .get(name)
+                .and_then(|s| s.adapter_yaml.as_ref())
+                .is_some_and(|doc| doc.doc.adapter.lifecycle == AdapterLifecycle::Disabled);
+            if !was_disabled_at_base {
+                findings.push(ValidationFinding::new(
+                    "adapter-delete-requires-disabled-base",
+                    TreeSide::Head,
+                    format!("adapters/{name}/adapter.yaml"),
+                    1,
+                    1,
+                    "W36",
+                    format!(
+                        "binding adapter `{name}` cannot be deleted unless `adapters/{name}/adapter.yaml` has `lifecycle: disabled` on merge `base` (`SPEC.md` §8.5)"
+                    ),
+                ));
+            }
+            if let Some(ent) = head.enterprise.as_ref()
+                && ent.doc.adapters.contains_key(name)
+            {
+                push_head(
+                    findings,
+                    ent,
+                    &join_pointer("/enterprise/adapters", name),
+                    "adapter-delete-still-referenced-enterprise",
+                    "W38",
+                    format!(
+                        "binding adapter `{name}` cannot be deleted while still referenced in `enterprise.adapters.{name}` (`SPEC.md` §8.5)"
+                    ),
+                );
+            }
+            if let Some(kgen) = head.kernel_generated.as_ref()
+                && kgen.doc.adapters.contains_key(name)
+            {
+                push_head(
+                    findings,
+                    kgen,
+                    &join_pointer("/declarations/adapters", name),
+                    "adapter-delete-still-referenced-kernel",
+                    "W38",
+                    format!(
+                        "binding adapter `{name}` cannot be deleted while still referenced in `declarations.adapters.{name}` (`SPEC.md` §8.5)"
+                    ),
+                );
+            }
+        }
+    }
+}
+
+fn check_binding_adapters_for_side(
+    set: &DeclarationSet,
+    side: TreeSide,
+    findings: &mut Vec<ValidationFinding>,
+) {
+    let core = set
+        .installation
+        .as_ref()
+        .and_then(|i| i.doc.installation.core.as_ref());
+    let core_adapters = core.and_then(|c| c.adapters.as_ref());
+
+    if set.has_adapters_entries && core_adapters.is_none() {
+        let (code, msg) = if core.is_none() {
+            (
+                "adapters-slot-requires-core",
+                "`adapters/` is forbidden when `installation.core` is absent (standalone mode) or invalid (`SPEC.md` §8.5)",
+            )
+        } else {
+            (
+                "adapters-slot-requires-core-adapters",
+                "`adapters/` is forbidden when `installation.core.adapters` is absent or invalid (`SPEC.md` §8.5)",
+            )
+        };
+        findings.push(ValidationFinding::new(
+            code, side, "adapters", 1, 1, "W6", msg,
+        ));
+    }
+
+    if core_adapters.is_none() {
+        if let Some(ent) = set.enterprise.as_ref() {
+            for name in ent.doc.adapters.keys() {
+                push_side(
+                    findings,
+                    side,
+                    ent,
+                    &join_pointer("/enterprise/adapters", name),
+                    "enterprise-adapter-requires-core-adapters",
+                    "W6",
+                    format!(
+                        "`enterprise.adapters.{name}` requires `installation.core.adapters` (`SPEC.md` §8.5)"
+                    ),
+                );
+            }
+        }
+        if let Some(kgen) = set.kernel_generated.as_ref() {
+            for name in kgen.doc.adapters.keys() {
+                push_side(
+                    findings,
+                    side,
+                    kgen,
+                    &join_pointer("/declarations/adapters", name),
+                    "kernel-adapter-requires-core-adapters",
+                    "W6",
+                    format!(
+                        "`declarations.adapters.{name}` requires `installation.core.adapters` (`SPEC.md` §8.5)"
+                    ),
+                );
+            }
+        }
+        return;
+    }
+
+    let (Some(inst_doc), Some(core), Some(core_adapters)) =
+        (set.installation.as_ref(), core, core_adapters)
+    else {
+        return;
+    };
+    let inst = &inst_doc.doc.installation;
+
+    // 1. Validate `installation.core.adapters` registry mirroring, nodeSelector disjointness, and
+    //    optional `credentialGateway` isolation (`SPEC.md` §8.5).
+    if let Some(reg_auth) = url_authority(&inst.registry.url) {
+        let reg_prefix = url_path_prefix(&inst.registry.url);
+        let chart_ok = oci_chart_authority(&core_adapters.adapter_chart) == Some(reg_auth)
+            && oci_chart_repo_path(&core_adapters.adapter_chart)
+                .is_some_and(|repo| repo_matches_registry_prefix(repo, reg_prefix));
+        if !chart_ok {
+            push_side(
+                findings,
+                side,
+                inst_doc,
+                "/installation/core/adapters/adapterChart",
+                "adapter-registry-host-mismatch",
+                "W31",
+                format!(
+                    "`installation.core.adapters.adapterChart` must be mirrored under `installation.registry.url` (`{}`) (`SPEC.md` §8.5)",
+                    inst.registry.url
+                ),
+            );
+        }
+        let helper_ok = pinned_image_authority(&core_adapters.spiffe_helper_image)
+            == Some(reg_auth)
+            && pinned_image_repo_path(&core_adapters.spiffe_helper_image)
+                .is_some_and(|repo| repo_matches_registry_prefix(repo, reg_prefix));
+        if !helper_ok {
+            push_side(
+                findings,
+                side,
+                inst_doc,
+                "/installation/core/adapters/spiffeHelperImage",
+                "adapter-registry-host-mismatch",
+                "W31",
+                format!(
+                    "`installation.core.adapters.spiffeHelperImage` must be mirrored under `installation.registry.url` (`{}`) (`SPEC.md` §8.5)",
+                    inst.registry.url
+                ),
+            );
+        }
+    }
+
+    if selectors_overlap_subset_or_superset(
+        &core_adapters.node_selector,
+        &inst.pools.shared.node_selector,
+    ) {
+        push_side(
+            findings,
+            side,
+            inst_doc,
+            "/installation/core/adapters/nodeSelector",
+            "adapter-node-selector-overlaps-shared-pool",
+            "W6",
+            "`installation.core.adapters.nodeSelector` must be disjoint from `installation.pools.shared.nodeSelector` (neither equal, subset, nor superset; `SPEC.md` §8.5)",
+        );
+    }
+    if selectors_overlap_subset_or_superset(
+        &core_adapters.node_selector,
+        &inst.pools.control_plane.node_selector,
+    ) {
+        push_side(
+            findings,
+            side,
+            inst_doc,
+            "/installation/core/adapters/nodeSelector",
+            "adapter-node-selector-overlaps-control-plane-pool",
+            "W6",
+            "`installation.core.adapters.nodeSelector` must be disjoint from `installation.pools.controlPlane.nodeSelector` (neither equal, subset, nor superset; `SPEC.md` §8.5)",
+        );
+    }
+
+    let pool_label_key = format!("{}/pool", inst.label_prefix);
+    if let Some(adapter_pool_val) = core_adapters.node_selector.get(&pool_label_key) {
+        if inst.pools.shared.node_selector.get(&pool_label_key) == Some(adapter_pool_val) {
+            push_side(
+                findings,
+                side,
+                inst_doc,
+                "/installation/core/adapters/nodeSelector",
+                "adapter-node-selector-pool-collision",
+                "W6",
+                format!(
+                    "`installation.core.adapters.nodeSelector[\"{pool_label_key}\"]` must not equal `installation.pools.shared.nodeSelector`'s value (`SPEC.md` §8.5)"
+                ),
+            );
+        }
+        if inst.pools.control_plane.node_selector.get(&pool_label_key) == Some(adapter_pool_val) {
+            push_side(
+                findings,
+                side,
+                inst_doc,
+                "/installation/core/adapters/nodeSelector",
+                "adapter-node-selector-pool-collision",
+                "W6",
+                format!(
+                    "`installation.core.adapters.nodeSelector[\"{pool_label_key}\"]` must not equal `installation.pools.controlPlane.nodeSelector`'s value (`SPEC.md` §8.5)"
+                ),
+            );
+        }
+        if let Some(tombs) = set.tombstones.as_ref()
+            && tombs.doc.tombstones.iter().any(|t| t == adapter_pool_val)
+        {
+            push_side(
+                findings,
+                side,
+                inst_doc,
+                "/installation/core/adapters/nodeSelector",
+                "adapter-node-selector-tombstoned-stream-collision",
+                "W6",
+                format!(
+                    "`installation.core.adapters.nodeSelector[\"{pool_label_key}\"]` (`{adapter_pool_val}`) collides with a tombstoned Stream name (`SPEC.md` §8.5)"
+                ),
+            );
+        }
+        for stream_entry in &set.streams {
+            let s = &stream_entry.loaded.doc.stream;
+            if s.name == *adapter_pool_val {
+                let code = if s.pool == PoolKind::Own {
+                    "stream-own-pool-collides-with-adapter-pool"
+                } else {
+                    "adapter-node-selector-stream-collision"
+                };
+                push_side(
+                    findings,
+                    side,
+                    &stream_entry.loaded,
+                    "/stream/name",
+                    code,
+                    "W6",
+                    format!(
+                        "Stream `{}` collides with `installation.core.adapters.nodeSelector[\"{pool_label_key}\"]` (`SPEC.md` §8.5)",
+                        s.name
+                    ),
+                );
+            }
+        }
+    }
+
+    if let Some(ref cgw) = core_adapters.credential_gateway {
+        let cgw_p = "/installation/core/adapters/credentialGateway";
+        if cgw.gateway_name == core.gateway.gateway_name {
+            push_side(
+                findings,
+                side,
+                inst_doc,
+                &join_pointer(cgw_p, "gatewayName"),
+                "credential-gateway-name-collision",
+                "W9",
+                "`credentialGateway.gatewayName` must be distinct from `installation.core.gateway.gatewayName` (`SPEC.md` §8.5)",
+            );
+        }
+        if cgw.service == core.gateway.service {
+            push_side(
+                findings,
+                side,
+                inst_doc,
+                &join_pointer(cgw_p, "service"),
+                "credential-gateway-service-collision",
+                "W9",
+                "`credentialGateway.service` must be distinct from `installation.core.gateway.service` (`SPEC.md` §8.5)",
+            );
+        }
+        let cgw_ns = namespace_prefix(&cgw.service);
+        let core_gw_ns = namespace_prefix(&core.gateway.service);
+        if cgw_ns == core_gw_ns {
+            let has_conflicting_key = cgw
+                .pod_selector
+                .iter()
+                .any(|(k, v)| core.gateway.pod_selector.get(k).is_some_and(|cv| cv != v));
+            if !has_conflicting_key {
+                push_side(
+                    findings,
+                    side,
+                    inst_doc,
+                    &join_pointer(cgw_p, "podSelector"),
+                    "credential-gateway-pod-selector-not-disjoint",
+                    "W9",
+                    "`credentialGateway.podSelector` must share a conflicting label key with `installation.core.gateway.podSelector` when sharing a namespace (`SPEC.md` §8.5)",
+                );
+            }
+        }
+        let mut forbidden_ns: BTreeSet<&str> = BTreeSet::from([
+            "default",
+            inst.controller.namespace.as_str(),
+            inst.delivery.namespace.as_str(),
+            namespace_prefix(&inst.entry.gateway),
+            inst.entry.data_plane_namespace.as_str(),
+            inst.host.dns.namespace.as_str(),
+            namespace_prefix(&core.kernel.service),
+            namespace_prefix(&core.telemetry.service),
+            namespace_prefix(&core.spiffe_trust_bundle_config_map),
+        ]);
+        if let IdentityTarget::InCluster { ref service, .. } = inst.identity.target {
+            forbidden_ns.insert(namespace_prefix(service));
+        }
+        if cgw_ns.starts_with(STREAM_NAMESPACE_PREFIX)
+            || cgw_ns.starts_with(ADAPTER_NAMESPACE_PREFIX)
+            || cgw_ns.starts_with("kube-")
+            || forbidden_ns.contains(cgw_ns)
+        {
+            push_side(
+                findings,
+                side,
+                inst_doc,
+                &join_pointer(cgw_p, "service"),
+                "credential-gateway-forbidden-namespace",
+                "W9",
+                format!(
+                    "`credentialGateway.service` namespace `{cgw_ns}` targets a forbidden system/stream/adapter namespace (`SPEC.md` §8.5)"
+                ),
+            );
+        }
+        if let Some(ref sid) = cgw.spiffe_id {
+            let sid_ptr = join_pointer(cgw_p, "spiffeId");
+            if spiffe_trust_domain(sid) != Some(core.trust_domain.as_str()) {
+                push_side(
+                    findings,
+                    side,
+                    inst_doc,
+                    &sid_ptr,
+                    "credential-gateway-foreign-spiffe-id",
+                    "W31",
+                    format!(
+                        "`credentialGateway.spiffeId` must lie under `spiffe://{}/` (`SPEC.md` §8.5)",
+                        core.trust_domain
+                    ),
+                );
+            }
+            if spiffe_path(sid).is_some_and(|p| {
+                p == "/stream"
+                    || p.starts_with("/stream/")
+                    || p == "/adapter"
+                    || p.starts_with("/adapter/")
+            }) || sid == &core.kernel_spiffe_id
+                || sid == &core.controller_spiffe_id
+            {
+                push_side(
+                    findings,
+                    side,
+                    inst_doc,
+                    &sid_ptr,
+                    "credential-gateway-reserved-spiffe-id",
+                    "W31",
+                    "`credentialGateway.spiffeId` must not use `/stream`, `/adapter`, `kernelSpiffeId`, or `controllerSpiffeId` (`SPEC.md` §8.5)",
+                );
+            }
+        }
+    }
+
+    // 2. Exact 1-to-1 `{name, port}` parity between `installation.core.adapters.declared[]` and
+    //    `adapters/<name>/adapter.yaml` (`SPEC.md` §8.5, `W38`).
+    let mut declared_map: BTreeMap<&str, (usize, u16)> = BTreeMap::new();
+    for (idx, decl) in core_adapters.declared.iter().enumerate() {
+        declared_map.insert(decl.name.as_str(), (idx, decl.port));
+    }
+
+    for (idx, decl) in core_adapters.declared.iter().enumerate() {
+        let dp = join_index("/installation/core/adapters/declared", idx);
+        match set.adapters.get(&decl.name) {
+            None => {
+                if !set.present_adapter_dirs.contains(&decl.name) {
+                    push_side(
+                        findings,
+                        side,
+                        inst_doc,
+                        &dp,
+                        "declared-adapter-missing-declaration",
+                        "W38",
+                        format!(
+                            "`installation.core.adapters.declared[{idx}]` declares adapter `{}` but `adapters/{}/adapter.yaml` is missing (`SPEC.md` §8.5)",
+                            decl.name, decl.name
+                        ),
+                    );
+                }
+            }
+            Some(slot) => {
+                if let Some(ref ad_doc) = slot.adapter_yaml
+                    && ad_doc.doc.adapter.port != decl.port
+                {
+                    push_side(
+                        findings,
+                        side,
+                        ad_doc,
+                        "/adapter/port",
+                        "adapter-declared-port-mismatch",
+                        "W38",
+                        format!(
+                            "`adapters/{}/adapter.yaml` port {} disagrees with `installation.core.adapters.declared` port {} (`SPEC.md` §8.5)",
+                            decl.name, ad_doc.doc.adapter.port, decl.port
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    // 3. Per-adapter slot validation (registry mirroring, active requires binding+keys,
+    //    `kind: reference-pg` requires `level == 0`, declared[] membership).
+    let reg_auth_opt = url_authority(&inst.registry.url);
+    let reg_prefix = url_path_prefix(&inst.registry.url);
+
+    for (name, slot) in &set.adapters {
+        if !declared_map.contains_key(name.as_str()) {
+            if let Some(ref ad_doc) = slot.adapter_yaml {
+                push_side(
+                    findings,
+                    side,
+                    ad_doc,
+                    "/adapter/name",
+                    "adapter-missing-from-installation-declared",
+                    "W38",
+                    format!(
+                        "`adapters/{name}/adapter.yaml` is absent from `installation.core.adapters.declared` (`SPEC.md` §8.5)"
+                    ),
+                );
+            } else {
+                findings.push(ValidationFinding::new(
+                    "adapter-missing-from-installation-declared",
+                    side,
+                    format!("adapters/{name}/adapter.yaml"),
+                    1,
+                    1,
+                    "W38",
+                    format!(
+                        "`adapters/{name}/` is absent from `installation.core.adapters.declared` (`SPEC.md` §8.5)"
+                    ),
+                ));
+            }
+        }
+
+        if let Some(ref ad_doc) = slot.adapter_yaml {
+            let ad = &ad_doc.doc.adapter;
+            if let Some(reg_auth) = reg_auth_opt {
+                let img_ok = pinned_image_authority(&ad.image) == Some(reg_auth)
+                    && pinned_image_repo_path(&ad.image)
+                        .is_some_and(|repo| repo_matches_registry_prefix(repo, reg_prefix));
+                if !img_ok {
+                    push_side(
+                        findings,
+                        side,
+                        ad_doc,
+                        "/adapter/image",
+                        "adapter-registry-host-mismatch",
+                        "W31",
+                        format!(
+                            "`adapters/{name}/adapter.yaml` `adapter.image` must be mirrored under `installation.registry.url` (`{}`) (`SPEC.md` §8.5)",
+                            inst.registry.url
+                        ),
+                    );
+                }
+                let db_img_ok = pinned_image_authority(&ad.database_image) == Some(reg_auth)
+                    && pinned_image_repo_path(&ad.database_image)
+                        .is_some_and(|repo| repo_matches_registry_prefix(repo, reg_prefix));
+                if !db_img_ok {
+                    push_side(
+                        findings,
+                        side,
+                        ad_doc,
+                        "/adapter/databaseImage",
+                        "adapter-registry-host-mismatch",
+                        "W31",
+                        format!(
+                            "`adapters/{name}/adapter.yaml` `adapter.databaseImage` must be mirrored under `installation.registry.url` (`{}`) (`SPEC.md` §8.5)",
+                            inst.registry.url
+                        ),
+                    );
+                }
+            }
+
+            if ad.lifecycle == AdapterLifecycle::Active {
+                if !slot.has_binding_json {
+                    push_side(
+                        findings,
+                        side,
+                        ad_doc,
+                        "/adapter/lifecycle",
+                        "active-adapter-missing-binding-json",
+                        "W38",
+                        format!(
+                            "`adapters/{name}/adapter.yaml` has `lifecycle: active` but `adapters/{name}/binding.json` is missing (`SPEC.md` §8.5)"
+                        ),
+                    );
+                }
+                if !slot.has_keys_json {
+                    push_side(
+                        findings,
+                        side,
+                        ad_doc,
+                        "/adapter/lifecycle",
+                        "active-adapter-missing-keys-json",
+                        "W38",
+                        format!(
+                            "`adapters/{name}/adapter.yaml` has `lifecycle: active` but `adapters/{name}/keys.json` is missing (`SPEC.md` §8.5)"
+                        ),
+                    );
+                }
+            }
+
+            if ad.kind == AdapterKind::ReferencePg
+                && let Some(ref b_doc) = slot.binding_json
+                && b_doc.level != 0
+            {
+                findings.push(ValidationFinding::new(
+                    "reference-pg-requires-level-zero",
+                    side,
+                    format!("adapters/{name}/binding.json"),
+                    1,
+                    1,
+                    "W6",
+                    format!(
+                        "`kind: reference-pg` requires `binding.json` `level == 0`, got `level: {}` (`level >= 1` requires `kind: gateway`; `SPEC.md` §8.5)",
+                        b_doc.level
+                    ),
+                ));
+            }
+        }
+    }
+
+    // 4. Forward parity: `enterprise.adapters.<n>` -> `adapters/<n>/adapter.yaml` (`at` and `path`).
+    if let Some(ent_doc) = set.enterprise.as_ref() {
+        for (name, ent_ad) in &ent_doc.doc.adapters {
+            let base_ptr = join_pointer("/enterprise/adapters", name);
+            let Some(ad_doc) = set.adapters.get(name).and_then(|s| s.adapter_yaml.as_ref()) else {
+                push_side(
+                    findings,
+                    side,
+                    ent_doc,
+                    &base_ptr,
+                    "enterprise-adapter-missing-slot",
+                    "W38",
+                    format!(
+                        "`enterprise.adapters.{name}` has no matching `adapters/{name}/adapter.yaml` declaration (`SPEC.md` §8.5)"
+                    ),
+                );
+                continue;
+            };
+            let port = ad_doc.doc.adapter.port;
+            let short_at = format!("adapter.adapter-{name}.svc:{port}");
+            let fqdn_at = format!("adapter.adapter-{name}.svc.cluster.local:{port}");
+            match ent_ad.at.as_deref() {
+                Some(at) if at == short_at || at == fqdn_at => {}
+                _ => push_side(
+                    findings,
+                    side,
+                    ent_doc,
+                    &join_pointer(&base_ptr, "at"),
+                    "enterprise-adapter-at-mismatch",
+                    "W38",
+                    format!(
+                        "`enterprise.adapters.{name}.at` must equal `{short_at}` (or `{fqdn_at}`) (`SPEC.md` §8.5)"
+                    ),
+                ),
+            }
+            let expected_path = format!("adapter/{name}");
+            match ent_ad.path.as_deref() {
+                Some(p) if p == expected_path => {}
+                _ => push_side(
+                    findings,
+                    side,
+                    ent_doc,
+                    &join_pointer(&base_ptr, "path"),
+                    "enterprise-adapter-path-mismatch",
+                    "W38",
+                    format!(
+                        "`enterprise.adapters.{name}.path` must equal `{expected_path}` (`SPEC.md` §8.5)"
+                    ),
+                ),
+            }
+        }
+    }
+
+    // 5. Forward parity: `declarations.adapters.<n>` -> `adapters/<n>/*` and `declarations.bindings[]`.
+    if let Some(kgen_doc) = set.kernel_generated.as_ref() {
+        for (name, k_ad) in &kgen_doc.doc.adapters {
+            let base_ptr = join_pointer("/declarations/adapters", name);
+            let Some(slot) = set.adapters.get(name) else {
+                push_side(
+                    findings,
+                    side,
+                    kgen_doc,
+                    &base_ptr,
+                    "kernel-adapter-missing-slot",
+                    "W38",
+                    format!(
+                        "`declarations.adapters.{name}` has no matching `adapters/{name}/adapter.yaml` declaration (`SPEC.md` §8.5)"
+                    ),
+                );
+                continue;
+            };
+            let Some(ref ad_doc) = slot.adapter_yaml else {
+                push_side(
+                    findings,
+                    side,
+                    kgen_doc,
+                    &base_ptr,
+                    "kernel-adapter-missing-slot",
+                    "W38",
+                    format!(
+                        "`declarations.adapters.{name}` has no valid `adapters/{name}/adapter.yaml` declaration (`SPEC.md` §8.5)"
+                    ),
+                );
+                continue;
+            };
+            let port = ad_doc.doc.adapter.port;
+            let short_at = format!("adapter.adapter-{name}.svc:{port}");
+            let fqdn_at = format!("adapter.adapter-{name}.svc.cluster.local:{port}");
+            if k_ad.at != short_at && k_ad.at != fqdn_at {
+                push_side(
+                    findings,
+                    side,
+                    kgen_doc,
+                    &join_pointer(&base_ptr, "at"),
+                    "kernel-adapter-at-mismatch",
+                    "W38",
+                    format!(
+                        "`declarations.adapters.{name}.at` (`{}`) must equal `{short_at}` (or `{fqdn_at}`) (`SPEC.md` §8.5)",
+                        k_ad.at
+                    ),
+                );
+            }
+            if let Some(ent_doc) = set.enterprise.as_ref()
+                && let Some(ent_ad) = ent_doc.doc.adapters.get(name)
+                && let Some(ref ent_at) = ent_ad.at
+                && ent_at != &k_ad.at
+            {
+                push_side(
+                    findings,
+                    side,
+                    kgen_doc,
+                    &join_pointer(&base_ptr, "at"),
+                    "kernel-enterprise-adapter-at-mismatch",
+                    "W38",
+                    format!(
+                        "`declarations.adapters.{name}.at` (`{}`) must equal `enterprise.adapters.{name}.at` (`{ent_at}`) (`SPEC.md` §8.5)",
+                        k_ad.at
+                    ),
+                );
+            }
+            let expected_id = format!("spiffe://{}/adapter/{name}", core.trust_domain);
+            if k_ad.id != expected_id {
+                push_side(
+                    findings,
+                    side,
+                    kgen_doc,
+                    &join_pointer(&base_ptr, "id"),
+                    "kernel-adapter-id-mismatch",
+                    "W38",
+                    format!(
+                        "`declarations.adapters.{name}.id` (`{}`) must equal `{expected_id}` (`SPEC.md` §8.5)",
+                        k_ad.id
+                    ),
+                );
+            }
+            if !slot.has_binding_json {
+                push_side(
+                    findings,
+                    side,
+                    kgen_doc,
+                    &base_ptr,
+                    "kernel-adapter-missing-binding-json",
+                    "W38",
+                    format!(
+                        "`declarations.adapters.{name}` requires `adapters/{name}/binding.json` (`SPEC.md` §8.5)"
+                    ),
+                );
+            }
+            if !slot.has_keys_json {
+                push_side(
+                    findings,
+                    side,
+                    kgen_doc,
+                    &base_ptr,
+                    "kernel-adapter-missing-keys-json",
+                    "W38",
+                    format!(
+                        "`declarations.adapters.{name}` requires `adapters/{name}/keys.json` (`SPEC.md` §8.5)"
+                    ),
+                );
+            }
+
+            // Require a `declarations.bindings[]` entry naming `name` in `backends[].adapter` whose
+            // canonical JSON equals `adapters/<name>/binding.json` byte-for-byte.
+            if let Some(ref b_doc) = slot.binding_json {
+                let matching: Vec<_> = kgen_doc
+                    .doc
+                    .bindings
+                    .iter()
+                    .filter(|kb| kb.backend_adapters.iter().any(|a| a == name))
+                    .collect();
+                if matching.is_empty() {
+                    push_side(
+                        findings,
+                        side,
+                        kgen_doc,
+                        "/declarations/bindings",
+                        "kernel-bindings-missing-adapter-entry",
+                        "W38",
+                        format!(
+                            "`declarations.adapters.{name}` requires a matching `SystemBinding` in `declarations.bindings[]` naming `{name}` in `backends[].adapter` (`SPEC.md` §8.5)"
+                        ),
+                    );
+                } else if !matching.iter().any(|kb| {
+                    kb.canonical_bytes.as_deref() == Some(b_doc.canonical_bytes.as_slice())
+                }) {
+                    push_side(
+                        findings,
+                        side,
+                        kgen_doc,
+                        "/declarations/bindings",
+                        "kernel-binding-json-parity-mismatch",
+                        "W38",
+                        format!(
+                            "`declarations.bindings[]` entry for adapter `{name}` disagrees with `adapters/{name}/binding.json` canonical JSON (`SPEC.md` §8.5)"
+                        ),
+                    );
+                }
+            }
+        }
+
+        // Also enforce canonical JSON parity and `level == 0` for `kind: reference-pg` on EVERY
+        // `declarations.bindings[]` entry naming an adapter in `backends[].adapter` or matching
+        // `binding.json.name` (`SPEC.md` §8.5 line 607).
+        for kb in &kgen_doc.doc.bindings {
+            let bp = join_index("/declarations/bindings", kb.index);
+            for (name, slot) in &set.adapters {
+                let names_adapter = kb.backend_adapters.iter().any(|a| a == name);
+                let matches_binding_name = slot
+                    .binding_json
+                    .as_ref()
+                    .is_some_and(|b| kb.name.as_deref() == Some(b.name.as_str()));
+                if !names_adapter && !matches_binding_name {
+                    continue;
+                }
+                if let Some(ref ad_doc) = slot.adapter_yaml
+                    && ad_doc.doc.adapter.kind == AdapterKind::ReferencePg
+                    && kb.level != Some(0)
+                {
+                    push_side(
+                        findings,
+                        side,
+                        kgen_doc,
+                        &join_pointer(&bp, "level"),
+                        "reference-pg-requires-level-zero",
+                        "W6",
+                        format!(
+                            "`declarations.bindings[{}]` targets `kind: reference-pg` adapter `{name}` and requires `level == 0` (`SPEC.md` §8.5)",
+                            kb.index
+                        ),
+                    );
+                }
+                if let Some(ref b_doc) = slot.binding_json
+                    && kb.canonical_bytes.as_deref() != Some(b_doc.canonical_bytes.as_slice())
+                {
+                    push_side(
+                        findings,
+                        side,
+                        kgen_doc,
+                        &bp,
+                        "kernel-binding-json-parity-mismatch",
+                        "W38",
+                        format!(
+                            "`declarations.bindings[{}]` canonical JSON disagrees with `adapters/{name}/binding.json` (`SPEC.md` §8.5)",
+                            kb.index
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    // 6. Reverse parity (`adapters/<n>/*` -> `declarations.adapters` and `enterprise.adapters`):
+    //    Whenever `enterprise/` or `kernel/` is present on that side, every `adapters/<n>/`
+    //    carrying `binding.json` or `keys.json` OR having `lifecycle: active` MUST appear in BOTH
+    //    `declarations.adapters.<n>` and `enterprise.adapters.<n>` (`SPEC.md` §8.5).
+    if set.has_enterprise_entries || set.has_kernel_entries {
+        for (name, slot) in &set.adapters {
+            let is_active = slot
+                .adapter_yaml
+                .as_ref()
+                .is_some_and(|doc| doc.doc.adapter.lifecycle == AdapterLifecycle::Active);
+            let has_bind_files = slot.has_binding_json || slot.has_keys_json;
+            if !is_active && !has_bind_files {
+                continue;
+            }
+            let in_enterprise = set
+                .enterprise
+                .as_ref()
+                .is_some_and(|e| e.doc.adapters.contains_key(name));
+            if !in_enterprise {
+                let path = format!("adapters/{name}/adapter.yaml");
+                findings.push(ValidationFinding::new(
+                    "adapter-missing-from-enterprise-adapters",
+                    side,
+                    path,
+                    1,
+                    1,
+                    "W38",
+                    format!(
+                        "`adapters/{name}/` (active or carrying binding/keys JSON) must be declared in `enterprise.adapters.{name}` when `enterprise/` or `kernel/` is present (`SPEC.md` §8.5)"
+                    ),
+                ));
+            }
+            let in_kernel = set
+                .kernel_generated
+                .as_ref()
+                .is_some_and(|k| k.doc.adapters.contains_key(name));
+            if !in_kernel {
+                let path = format!("adapters/{name}/adapter.yaml");
+                findings.push(ValidationFinding::new(
+                    "adapter-missing-from-kernel-adapters",
+                    side,
+                    path,
+                    1,
+                    1,
+                    "W38",
+                    format!(
+                        "`adapters/{name}/` (active or carrying binding/keys JSON) must be declared in `kernel/enterprise.generated.yaml` `declarations.adapters.{name}` when `enterprise/` or `kernel/` is present (`SPEC.md` §8.5)"
+                    ),
+                ));
             }
         }
     }

@@ -1,0 +1,28 @@
+{{- /* Feature: WS-ENT-1 */ -}}
+{{- /* Active-only ClusterSPIFFEID scoped strictly to binding-adapter SA and pods (never reference-pg-db). */ -}}
+{{- include "adapter.requireInputs" . -}}
+{{- if eq .Values.adapter.lifecycle "active" }}
+{{- $ns := include "adapter.namespace" . -}}
+{{- $ad := .Values.adapter -}}
+{{- $prefix := .Values.installation.labelPrefix -}}
+apiVersion: spire.spiffe.io/v1alpha1
+kind: ClusterSPIFFEID
+metadata:
+  name: {{ printf "workspace-adapter-%s" $ad.name | quote }}
+  labels:
+    {{- include "adapter.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: binding-adapter
+spec:
+  spiffeIDTemplate: {{ include "adapter.spiffeId" . | quote }}
+  workloadSelectorTemplates:
+    - "k8s:sa:binding-adapter"
+  namespaceSelector:
+    matchLabels:
+      kubernetes.io/metadata.name: {{ $ns | quote }}
+      {{ printf "%s/adapter" $prefix | quote }}: {{ $ad.name | quote }}
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: binding-adapter
+      app.kubernetes.io/instance: {{ $ad.name | quote }}
+      {{ printf "%s/adapter" $prefix | quote }}: {{ $ad.name | quote }}
+{{- end }}

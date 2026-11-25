@@ -1,7 +1,7 @@
 //! Typed models and validators for W2 enterprise binding (`enterprise/<enterprise>.yaml`) and
-//! generated kernel values (`kernel/enterprise.generated.yaml`) (`SPEC.md` §8.4).
+//! generated kernel values (`kernel/enterprise.generated.yaml`) (`SPEC.md` §§8.4, 8.5).
 //!
-//! Feature: WS-ENT-2
+//! Feature: WS-ENT-2, WS-ENT-1
 //!
 //! Enforces strict single-writer separation (`W6`), universality (`W7`), exact YAML `null`
 //! preservation vs Helm `coalesceTables` prohibition, `spiffe://` subject exclusion, unique
@@ -125,6 +125,16 @@ pub struct EnterpriseAdapterSpec {
     pub path: Option<String>,
 }
 
+/// One `declarations.bindings[]` entry parsed for W1 parity and `level == 0` checks (`SPEC.md` §8.5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KernelBindingEntry {
+    pub index: usize,
+    pub name: Option<String>,
+    pub level: Option<u8>,
+    pub backend_adapters: Vec<String>,
+    pub canonical_bytes: Option<Vec<u8>>,
+}
+
 /// Validated `kernel/enterprise.generated.yaml` Helm values overlay (`SPEC.md` §8.4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KernelGeneratedFile {
@@ -135,6 +145,7 @@ pub struct KernelGeneratedFile {
     pub flow: Option<KernelFlowSpec>,
     pub calls: Vec<KernelCallSpec>,
     pub adapters: BTreeMap<String, KernelAdapterSpec>,
+    pub bindings: Vec<KernelBindingEntry>,
     pub streams_reads: Option<Vec<String>>,
 }
 
@@ -1226,6 +1237,7 @@ pub fn validate_kernel_generated_value(
 
     // 3. Optional `declarations.rule_sets[]` and `declarations.bindings[]`: list of non-null
     //    objects (carried payload `null`s inside each object are admitted).
+    let mut bindings = Vec::new();
     for list_field in ["rule_sets", "bindings"] {
         if let Some(list_val) = decl_obj.get(list_field)
             && !list_val.is_null()
@@ -1245,8 +1257,36 @@ pub fn validate_kernel_generated_value(
                                     display_ptr(&ip)
                                 ),
                             );
-                        } else {
-                            let _ = ctx.require_object(item, &ip);
+                        } else if let Some(b_obj) = ctx.require_object(item, &ip)
+                            && list_field == "bindings"
+                        {
+                            let name = b_obj.get("name").and_then(Value::as_str).map(str::to_owned);
+                            let level = b_obj
+                                .get("level")
+                                .and_then(Value::as_u64)
+                                .and_then(|n| u8::try_from(n).ok());
+                            let backend_adapters = b_obj
+                                .get("backends")
+                                .and_then(Value::as_array)
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|b| {
+                                            b.as_object()
+                                                .and_then(|o| o.get("adapter"))
+                                                .and_then(Value::as_str)
+                                                .map(str::to_owned)
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let canonical_bytes = canonical_json_bytes(item).ok();
+                            bindings.push(KernelBindingEntry {
+                                index: idx,
+                                name,
+                                level,
+                                backend_adapters,
+                                canonical_bytes,
+                            });
                         }
                     }
                 }
@@ -1469,6 +1509,7 @@ pub fn validate_kernel_generated_value(
                 flow,
                 calls,
                 adapters,
+                bindings,
                 streams_reads,
             }),
             ctx.findings,

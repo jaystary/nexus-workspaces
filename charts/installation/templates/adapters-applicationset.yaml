@@ -1,0 +1,248 @@
+{{- /*
+Feature: WS-ENT-1
+Argo CD ApplicationSet joining installation.yaml and per-adapter adapter.yaml declarations via a
+Matrix of two Git files generators (`installationFile` + `adapterFile`), `goTemplate: true`,
+`missingkey=error`, `preserveResourcesOnDeletion: true`, and multi-source
+`Application/adapter-<name>` rendering (`SPEC.md` section 8.5, W6, U26). Rendered strictly when
+`installation.core` and `installation.core.adapters` are both present; completely omitted in
+standalone mode.
+*/ -}}
+{{- if eq (include "installation.hasAdapters" .) "true" }}
+{{- $deliveryNs := required "installation.delivery.namespace is required" .Values.installation.delivery.namespace -}}
+{{- $declRepo := required "installation.git.declarationRepo is required" .Values.installation.git.declarationRepo -}}
+{{- $revision := include "installation.declarationRevision" . -}}
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: {{ include "installation.adaptersApplicationSetName" . | quote }}
+  namespace: {{ $deliveryNs | quote }}
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+spec:
+  goTemplate: true
+  goTemplateOptions:
+    - missingkey=error
+  syncPolicy:
+    preserveResourcesOnDeletion: true
+  generators:
+    - matrix:
+        generators:
+          - git:
+              repoURL: {{ $declRepo | quote }}
+              revision: {{ $revision | quote }}
+              pathParamPrefix: installationFile
+              files:
+                - path: installation.yaml
+          - git:
+              repoURL: {{ $declRepo | quote }}
+              revision: {{ $revision | quote }}
+              pathParamPrefix: adapterFile
+              files:
+                - path: "adapters/*/adapter.yaml"
+  template:
+    metadata:
+      name: {{`'adapter-{{ .adapter.name }}'`}}
+      namespace: {{ $deliveryNs | quote }}
+      labels:
+        {{`'{{ .installation.labelPrefix }}/installation': '{{ .installation.name }}'`}}
+        {{`'{{ .installation.labelPrefix }}/adapter': '{{ .adapter.name }}'`}}
+        app.kubernetes.io/part-of: workspace-layer
+    spec:
+      project: {{ include "installation.hostProjectName" . | quote }}
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: {{`'adapter-{{ .adapter.name }}'`}}
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+  templatePatch: |
+{{`    {{- if ne .adapterFile.path.filename "adapter.yaml" -}}
+      {{- fail (printf "adapter file %q must be named adapter.yaml" .adapterFile.path.filename) -}}
+    {{- end -}}
+    {{- if not (regexMatch "^[a-z]([a-z0-9-]{0,43}[a-z0-9])?$" .adapter.name) -}}
+      {{- fail (printf "invalid adapter.name %q (must be a 1..=45 char RFC 1035 label)" .adapter.name) -}}
+    {{- end -}}
+    {{- if ne .adapterFile.path.basename .adapter.name -}}
+      {{- fail (printf "adapter directory %q does not match adapter.name %q" .adapterFile.path.basename .adapter.name) -}}
+    {{- end -}}
+    {{- if ne .adapterFile.path.path (printf "adapters/%s" .adapter.name) -}}
+      {{- fail (printf "adapter path %q must equal adapters/%s" .adapterFile.path.path .adapter.name) -}}
+    {{- end -}}
+    {{- if and (ne .adapter.lifecycle "active") (ne .adapter.lifecycle "disabled") -}}
+      {{- fail (printf "invalid adapter.lifecycle %q (expected active or disabled)" .adapter.lifecycle) -}}
+    {{- end -}}
+    {{- if ne .adapter.kind "reference-pg" -}}
+      {{- fail (printf "adapter.kind %q is refused fail-closed in W1 (#104): only kind: reference-pg is implemented" .adapter.kind) -}}
+    {{- end -}}
+    {{- if not (hasKey .installation "core") -}}
+      {{- fail "installation.core is required for workspace-adapters" -}}
+    {{- end -}}
+    {{- $coreVal := index .installation "core" -}}
+    {{- if or (eq $coreVal nil) (ne (printf "%T" $coreVal) "map[string]interface {}") (not (hasKey $coreVal "adapters")) -}}
+      {{- fail "installation.core.adapters is required for workspace-adapters" -}}
+    {{- end -}}
+    {{- $coreAdapters := index $coreVal "adapters" -}}
+    {{- if or (eq $coreAdapters nil) (ne (printf "%T" $coreAdapters) "map[string]interface {}") -}}
+      {{- fail "installation.core.adapters must be a non-empty map" -}}
+    {{- end -}}
+    {{- $chartRef := index $coreAdapters "adapterChart" -}}
+    {{- if not (regexMatch "^oci://.+:[^:/]+@sha256:[0-9a-f]{64}$" $chartRef) -}}
+      {{- fail (printf "installation.core.adapters.adapterChart must be oci://<repo>:<ver>@sha256:<64-hex>, got %q" $chartRef) -}}
+    {{- end -}}
+    {{- $chartDigest := regexReplaceAll "^.*@(sha256:[0-9a-f]{64})$" $chartRef "$1" -}}
+    {{- if eq $chartDigest "sha256:0000000000000000000000000000000000000000000000000000000000000000" -}}
+      {{- fail "installation.core.adapters.adapterChart digest must be non-zero" -}}
+    {{- end -}}
+    {{- $chartRepoURL := regexReplaceAll ":[^:/]+@sha256:[0-9a-f]{64}$" $chartRef "" -}}
+    {{- $runAsUser := 65532 -}}
+    {{- if hasKey .adapter "runAsUser" -}}
+      {{- $rawUid := index .adapter "runAsUser" -}}
+      {{- if ne $rawUid nil -}}
+        {{- $runAsUser = int $rawUid -}}
+      {{- end -}}
+    {{- end -}}
+    {{- $adapterTols := list -}}
+    {{- if hasKey $coreAdapters "tolerations" -}}
+      {{- $rawTols := index $coreAdapters "tolerations" -}}
+      {{- if ne (printf "%T" $rawTols) "[]interface {}" -}}
+        {{- fail "installation.core.adapters.tolerations must be a list of 1..=8 toleration objects when present" -}}
+      {{- end -}}
+      {{- if or (lt (len $rawTols) 1) (gt (len $rawTols) 8) -}}
+        {{- fail "installation.core.adapters.tolerations must contain between 1 and 8 entries when present" -}}
+      {{- end -}}
+      {{- range $idx, $tol := $rawTols -}}
+        {{- if ne (printf "%T" $tol) "map[string]interface {}" -}}
+          {{- fail (printf "installation.core.adapters.tolerations[%d] must be a mapping" $idx) -}}
+        {{- end -}}
+        {{- range $tk, $_ := $tol -}}
+          {{- if and (ne $tk "key") (ne $tk "operator") (ne $tk "value") (ne $tk "effect") -}}
+            {{- fail (printf "unexpected property installation.core.adapters.tolerations[%d].%s" $idx $tk) -}}
+          {{- end -}}
+        {{- end -}}
+        {{- if not (hasKey $tol "key") -}}
+          {{- fail (printf "installation.core.adapters.tolerations[%d].key is required" $idx) -}}
+        {{- end -}}
+        {{- $tKey := index $tol "key" -}}
+        {{- if or (ne (printf "%T" $tKey) "string") (lt (len $tKey) 1) (gt (len $tKey) 317) (not (regexMatch "^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*/)?[A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$" $tKey)) -}}
+          {{- fail (printf "installation.core.adapters.tolerations[%d].key must be a non-empty valid Kubernetes taint key, got %v" $idx $tKey) -}}
+        {{- end -}}
+        {{- $tKeyParts := splitList "/" $tKey -}}
+        {{- if and (eq (len $tKeyParts) 2) (gt (len (index $tKeyParts 0)) 253) -}}
+          {{- fail (printf "installation.core.adapters.tolerations[%d].key prefix exceeds 253 characters" $idx) -}}
+        {{- end -}}
+        {{- if not (hasKey $tol "operator") -}}
+          {{- fail (printf "installation.core.adapters.tolerations[%d].operator is required" $idx) -}}
+        {{- end -}}
+        {{- $tOp := index $tol "operator" -}}
+        {{- if or (ne (printf "%T" $tOp) "string") (and (ne $tOp "Equal") (ne $tOp "Exists")) -}}
+          {{- fail (printf "installation.core.adapters.tolerations[%d].operator must be Equal or Exists, got %v" $idx $tOp) -}}
+        {{- end -}}
+        {{- if not (hasKey $tol "effect") -}}
+          {{- fail (printf "installation.core.adapters.tolerations[%d].effect is required" $idx) -}}
+        {{- end -}}
+        {{- $tEff := index $tol "effect" -}}
+        {{- if or (ne (printf "%T" $tEff) "string") (and (ne $tEff "NoSchedule") (ne $tEff "PreferNoSchedule") (ne $tEff "NoExecute")) -}}
+          {{- fail (printf "installation.core.adapters.tolerations[%d].effect must be NoSchedule, PreferNoSchedule, or NoExecute, got %v" $idx $tEff) -}}
+        {{- end -}}
+        {{- if eq $tOp "Equal" -}}
+          {{- if not (hasKey $tol "value") -}}
+            {{- fail (printf "installation.core.adapters.tolerations[%d].value is required when operator is Equal" $idx) -}}
+          {{- end -}}
+          {{- $tVal := index $tol "value" -}}
+          {{- if or (ne (printf "%T" $tVal) "string") (lt (len $tVal) 1) (gt (len $tVal) 63) (not (regexMatch "^[A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$" $tVal)) -}}
+            {{- fail (printf "installation.core.adapters.tolerations[%d].value must be a non-empty valid Kubernetes taint value, got %v" $idx $tVal) -}}
+          {{- end -}}
+        {{- else -}}
+          {{- if hasKey $tol "value" -}}
+            {{- fail (printf "installation.core.adapters.tolerations[%d].value must be omitted when operator is Exists" $idx) -}}
+          {{- end -}}
+        {{- end -}}
+        {{- range $prevIdx, $prevTol := $rawTols -}}
+          {{- if and (lt $prevIdx $idx) (eq (toJson $prevTol) (toJson $tol)) -}}
+            {{- fail (printf "installation.core.adapters.tolerations[%d] duplicates entry [%d]" $idx $prevIdx) -}}
+          {{- end -}}
+        {{- end -}}
+      {{- end -}}
+      {{- $adapterTols = $rawTols -}}
+    {{- end -}}
+    spec:
+      sources:
+        - repoURL: {{ .installation.git.declarationRepo | quote }}
+          targetRevision: HEAD
+          ref: declaration
+        - repoURL: {{ $chartRepoURL | quote }}
+          path: .
+          targetRevision: {{ $chartDigest | quote }}
+          helm:
+            releaseName: {{ printf "adapter-%s" .adapter.name | quote }}
+            ignoreMissingValueFiles: true
+            valueFiles:
+              - {{ printf "$declaration/adapters/%s/binding.json" .adapter.name | quote }}
+              - {{ printf "$declaration/adapters/%s/keys.json" .adapter.name | quote }}
+            valuesObject:
+              installation:
+                name: {{ .installation.name | quote }}
+                factory: {{ .installation.factory | quote }}
+                labelPrefix: {{ .installation.labelPrefix | quote }}
+                registry:
+                  url: {{ .installation.registry.url | quote }}
+                host:
+                  cniPolicyKind: {{ .installation.host.cniPolicyKind | quote }}
+                  dns:
+                    namespace: {{ .installation.host.dns.namespace | quote }}
+                    podSelector: {{- .installation.host.dns.podSelector | toYaml | nindent 18 }}
+                    port: {{ int .installation.host.dns.port }}
+                pools:
+                  controlPlane:
+                    nodeSelector: {{- .installation.pools.controlPlane.nodeSelector | toYaml | nindent 18 }}
+                  shared:
+                    nodeSelector: {{- .installation.pools.shared.nodeSelector | toYaml | nindent 18 }}
+                core:
+                  kernel:
+                    service: {{ .installation.core.kernel.service | quote }}
+                    port: {{ int .installation.core.kernel.port }}
+                    podSelector: {{- .installation.core.kernel.podSelector | toYaml | nindent 18 }}
+                  trustDomain: {{ .installation.core.trustDomain | quote }}
+                  kernelSpiffeId: {{ .installation.core.kernelSpiffeId | quote }}
+                  controllerSpiffeId: {{ .installation.core.controllerSpiffeId | quote }}
+                  adapters:
+                    adapterChart: {{ $chartRef | quote }}
+                    spiffeHelperImage: {{ $coreAdapters.spiffeHelperImage | quote }}
+                    podSecurityVersion: {{ $coreAdapters.podSecurityVersion | quote }}
+                    declared: {{- $coreAdapters.declared | toYaml | nindent 18 }}
+                    nodeSelector: {{- $coreAdapters.nodeSelector | toYaml | nindent 18 }}
+                    tolerations: {{- $adapterTols | toYaml | nindent 18 }}
+              adapter:
+                name: {{ .adapter.name | quote }}
+                lifecycle: {{ .adapter.lifecycle | quote }}
+                kind: {{ .adapter.kind | quote }}
+                image: {{ .adapter.image | quote }}
+                port: {{ int .adapter.port }}
+                replicas: {{ int .adapter.replicas }}
+                runAsUser: {{ $runAsUser }}
+                resources:
+                  requests:
+                    cpu: {{ .adapter.resources.requests.cpu | quote }}
+                    memory: {{ .adapter.resources.requests.memory | quote }}
+                    ephemeralStorage: {{ .adapter.resources.requests.ephemeralStorage | quote }}
+                  limits:
+                    cpu: {{ .adapter.resources.limits.cpu | quote }}
+                    memory: {{ .adapter.resources.limits.memory | quote }}
+                    ephemeralStorage: {{ .adapter.resources.limits.ephemeralStorage | quote }}
+                schema: {{ .adapter.schema | quote }}
+                databaseImage: {{ .adapter.databaseImage | quote }}
+                databaseTarget:
+                  service: {{ .adapter.databaseTarget.service | quote }}
+                  port: {{ int .adapter.databaseTarget.port }}
+                databaseSecret:
+                  name: {{ .adapter.databaseSecret.name | quote }}
+                  key: {{ .adapter.databaseSecret.key | quote }}
+                  passwordKey: {{ .adapter.databaseSecret.passwordKey | quote }}
+                databaseTlsSecret:
+                  name: {{ .adapter.databaseTlsSecret.name | quote }}
+                databaseCaConfigMap:
+                  name: {{ .adapter.databaseCaConfigMap.name | quote }}
+                  key: {{ .adapter.databaseCaConfigMap.key | quote }}
+`}}
+{{- end }}

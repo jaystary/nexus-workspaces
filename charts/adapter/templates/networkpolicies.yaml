@@ -1,0 +1,162 @@
+{{- /* Feature: WS-ENT-1 */ -}}
+{{- /* Fail-closed NetworkPolicies and CiliumNetworkPolicy L7 DNS boundary for adapter-<name> (SPEC.md section 8.5). */ -}}
+{{- include "adapter.requireInputs" . -}}
+{{- $ns := include "adapter.namespace" . -}}
+{{- $inst := .Values.installation -}}
+{{- $ad := .Values.adapter -}}
+{{- $prefix := $inst.labelPrefix -}}
+{{- $kernelNs := index (splitList "/" $inst.core.kernel.service) 0 -}}
+{{- $dbSvc := include "adapter.dbServiceName" . -}}
+{{- $dbFqdn := printf "%s.%s.svc.cluster.local" $dbSvc $ns -}}
+{{- $dbShortSvc := printf "%s.%s.svc" $dbSvc $ns -}}
+{{- $rawDnsNames := list
+  $dbFqdn
+  (printf "%s.%s.svc.cluster.local" $dbFqdn $ns)
+  (printf "%s.svc.cluster.local" $dbFqdn)
+  (printf "%s.cluster.local" $dbFqdn)
+  (printf "%s.%s.svc.cluster.local" $dbShortSvc $ns)
+  (printf "%s.svc.cluster.local" $dbShortSvc)
+-}}
+{{- $dnsMatchNames := list -}}
+{{- range $cand := $rawDnsNames -}}
+  {{- if le (len $cand) 253 -}}
+    {{- $dnsMatchNames = append $dnsMatchNames $cand -}}
+  {{- end -}}
+{{- end -}}
+{{- $dnsMatchNames = uniq $dnsMatchNames -}}
+# 0. Default deny-all ingress and egress for every pod in adapter-<name> (always rendered, including disabled).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "adapter.commonLabels" . | nindent 4 }}
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+{{- if eq $ad.lifecycle "active" }}
+---
+# 1. binding-adapter ingress solely from core.kernel on single declared TCP adapter.port.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-kernel-ingress
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "adapter.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: binding-adapter
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: binding-adapter
+      app.kubernetes.io/instance: {{ $ad.name | quote }}
+      {{ printf "%s/adapter" $prefix | quote }}: {{ $ad.name | quote }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $kernelNs | quote }}
+          podSelector:
+            matchLabels:
+              {{- range $k := keys $inst.core.kernel.podSelector | sortAlpha }}
+              {{ $k | quote }}: {{ index $inst.core.kernel.podSelector $k | quote }}
+              {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ int64 $ad.port }}
+---
+# 2. binding-adapter egress solely to same-namespace reference-pg-db on single TCP databaseTarget.port (zero cross-namespace egress, zero L4 DNS).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-adapter-egress
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "adapter.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: binding-adapter
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: binding-adapter
+      app.kubernetes.io/instance: {{ $ad.name | quote }}
+      {{ printf "%s/adapter" $prefix | quote }}: {{ $ad.name | quote }}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: reference-pg-db
+              app.kubernetes.io/instance: {{ $ad.name | quote }}
+              {{ printf "%s/adapter" $prefix | quote }}: {{ $ad.name | quote }}
+      ports:
+        - protocol: TCP
+          port: {{ int64 $ad.databaseTarget.port }}
+---
+# 3. reference-pg-db ingress solely from same-namespace binding-adapter on single TCP databaseTarget.port (zero egress rules).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-reference-pg-ingress
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "adapter.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: reference-pg-db
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: reference-pg-db
+      app.kubernetes.io/instance: {{ $ad.name | quote }}
+      {{ printf "%s/adapter" $prefix | quote }}: {{ $ad.name | quote }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: binding-adapter
+              app.kubernetes.io/instance: {{ $ad.name | quote }}
+              {{ printf "%s/adapter" $prefix | quote }}: {{ $ad.name | quote }}
+      ports:
+        - protocol: TCP
+          port: {{ int64 $ad.databaseTarget.port }}
+---
+# 4. CiliumNetworkPolicy L7 DNS exact matchName rules (zero bare .svc, zero wildcards) for in-namespace DB Service only.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: allow-adapter-dns
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "adapter.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: binding-adapter
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: binding-adapter
+      app.kubernetes.io/instance: {{ $ad.name | quote }}
+      {{ printf "%s/adapter" $prefix | quote }}: {{ $ad.name | quote }}
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            "k8s:io.kubernetes.pod.namespace": {{ $inst.host.dns.namespace | quote }}
+            {{- range $k := keys $inst.host.dns.podSelector | sortAlpha }}
+            {{ printf "k8s:%s" $k | quote }}: {{ index $inst.host.dns.podSelector $k | quote }}
+            {{- end }}
+      toPorts:
+        - ports:
+            - port: {{ printf "%d" (int64 $inst.host.dns.port) | quote }}
+              protocol: UDP
+            - port: {{ printf "%d" (int64 $inst.host.dns.port) | quote }}
+              protocol: TCP
+          rules:
+            dns:
+              {{- range $name := $dnsMatchNames }}
+              - matchName: {{ $name | quote }}
+              {{- end }}
+{{- end }}
