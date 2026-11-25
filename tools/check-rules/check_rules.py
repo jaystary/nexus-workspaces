@@ -5079,6 +5079,162 @@ def check_hygiene(root: Path) -> list[Finding]:
     return findings
 
 
+TESTING_DOC_REL = Path("docs/guide/testing.md")
+MAKEFILE_TARGET_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)\s*:(?![=])")
+# Non-checking targets of Makefile (toolchain installs and throwaway-host lifecycle).
+EXCLUDED_MAKE_TARGETS = frozenset({
+    "deny-install",
+    "helm-install",
+    "throwaway-base-up",
+    "throwaway-base-down",
+    "throwaway-core-up",
+    "throwaway-core-down",
+    "throwaway-acceptance-up",
+    "throwaway-acceptance-down",
+    "throwaway-snapshots-up",
+    "throwaway-snapshots-down",
+    "throwaway-gateway-up",
+    "throwaway-gateway-down",
+})
+
+
+def _backtick_spans(cell: str) -> list[str]:
+    return re.findall(r"`([^`]+)`", cell)
+
+
+def check_testing_doc(root: Path) -> list[Finding]:
+    """Ensures docs/guide/testing.md covers CI jobs, Makefile targets, and harness/probes modules."""
+    doc_path = root / TESTING_DOC_REL
+    doc_rel = TESTING_DOC_REL.as_posix()
+    if not doc_path.is_file() or doc_path.is_symlink():
+        return [Finding("TESTING_DOC_MISSING", doc_rel, "testing documentation file is missing")]
+
+    text = doc_path.read_text(encoding="utf-8")
+    in_table = False
+    where_col: int | None = None
+    cmd_col: int | None = None
+    job_col: int | None = None
+    where_paths: set[str] = set()
+    table_jobs: set[str] = set()
+    make_refs: set[str] = set()
+    tables_found = 0
+
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("|"):
+            in_table = False
+            where_col = cmd_col = job_col = None
+            continue
+        cols = [c.strip() for c in stripped.strip("|").split("|")]
+        if not in_table:
+            if "Command" in cols and "CI job" in cols:
+                in_table = True
+                tables_found += 1
+                where_col = cols.index("Where") if "Where" in cols else None
+                cmd_col = cols.index("Command")
+                job_col = cols.index("CI job")
+            continue
+        if all(c and set(c) <= {"-", ":"} for c in cols):
+            continue
+        if where_col is not None and where_col < len(cols):
+            for span in _backtick_spans(cols[where_col]):
+                norm = span.strip().rstrip("/")
+                if norm:
+                    where_paths.add(norm)
+                    if "/" in norm:
+                        where_paths.add(Path(norm).parent.as_posix())
+        if cmd_col is not None and cmd_col < len(cols):
+            for m in re.finditer(r"\bmake\s+([A-Za-z0-9._-]+)", cols[cmd_col]):
+                make_refs.add(m.group(1))
+        if job_col is not None and job_col < len(cols):
+            for span in _backtick_spans(cols[job_col]):
+                if re.fullmatch(r"[A-Za-z0-9_-]+", span):
+                    table_jobs.add(span)
+
+    findings: list[Finding] = []
+    if tables_found == 0:
+        return [
+            Finding(
+                "TESTING_DOC_NO_TABLE",
+                doc_rel,
+                "missing method table with `Command` and `CI job` columns",
+            )
+        ]
+
+    wf_dir = root / ".github" / "workflows"
+    if wf_dir.is_dir():
+        for wf in sorted(wf_dir.iterdir()):
+            if not wf.is_file() or wf.suffix not in {".yml", ".yaml"}:
+                continue
+            wf_rel = relpath(root, wf)
+            try:
+                data = yaml.safe_load(wf.read_text(encoding="utf-8"))
+            except Exception as exc:  # noqa: BLE001
+                findings.append(
+                    Finding("TESTING_DOC_WORKFLOW_INVALID", wf_rel, f"failed to parse workflow YAML: {exc}")
+                )
+                continue
+            jobs = data.get("jobs") if isinstance(data, dict) else None
+            if not isinstance(jobs, dict) or not jobs:
+                findings.append(
+                    Finding("TESTING_DOC_WORKFLOW_INVALID", wf_rel, "workflow YAML has no `jobs` mapping")
+                )
+                continue
+            for job_id in sorted(jobs):
+                if isinstance(job_id, str) and job_id not in table_jobs:
+                    findings.append(
+                        Finding(
+                            "TESTING_DOC_MISSING_CI_JOB",
+                            doc_rel,
+                            f"method table omits CI job `{job_id}` from `{wf_rel}`",
+                        )
+                    )
+
+    makefile_path = root / "Makefile"
+    if makefile_path.is_file():
+        all_targets: set[str] = set()
+        for line in makefile_path.read_text(encoding="utf-8").splitlines():
+            m = MAKEFILE_TARGET_RE.match(line)
+            if m:
+                all_targets.add(m.group(1))
+        for target in sorted(all_targets - EXCLUDED_MAKE_TARGETS):
+            if target not in make_refs:
+                findings.append(
+                    Finding(
+                        "TESTING_DOC_MISSING_TARGET",
+                        doc_rel,
+                        f"method table omits `make {target}` in `Command`",
+                    )
+                )
+        for ref in sorted(make_refs):
+            if ref not in all_targets:
+                findings.append(
+                    Finding(
+                        "TESTING_DOC_UNKNOWN_TARGET",
+                        doc_rel,
+                        f"method table references unknown Makefile target `make {ref}`",
+                    )
+                )
+
+    probes_dir = root / "harness" / "probes"
+    if probes_dir.is_dir():
+        for entry in sorted(probes_dir.iterdir()):
+            if entry.name.startswith((".", "_")):
+                continue
+            if entry.is_dir() or entry.suffix == ".py":
+                probe_rel = relpath(root, entry)
+                if probe_rel not in where_paths:
+                    findings.append(
+                        Finding(
+                            "TESTING_DOC_MISSING_PROBE",
+                            doc_rel,
+                            f"method table omits probe module `{probe_rel}` in `Where`",
+                        )
+                    )
+
+    return findings
+
+
 def run_all_checks(root: Path, today: date | None = None) -> list[Finding]:
     check_date = today or datetime.now(timezone.utc).date()
     dep_entries, findings = parse_deps_ledger(root, check_date)
@@ -5091,6 +5247,7 @@ def run_all_checks(root: Path, today: date | None = None) -> list[Finding]:
     findings.extend(check_workflows(root, dep_entries))
     findings.extend(check_host_service_scope(root, dep_entries))
     findings.extend(check_json_schemas(root))
+    findings.extend(check_testing_doc(root))
     findings.extend(check_hygiene(root))
     return sorted(findings, key=lambda f: (f.path, f.code, f.message))
 

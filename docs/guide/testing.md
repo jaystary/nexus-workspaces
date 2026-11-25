@@ -1,0 +1,128 @@
+# How the layer is tested
+
+This document explains how `nexus-workspaces` is checked, what each method can and cannot prove, where it runs, and what remains unproven. The harness internals stay in [`harness/README.md`](../../harness/README.md); requirement and proof matrices stay in [`SPEC.md`](../../SPEC.md).
+
+Nothing runs on a developer's laptop. `make pre-ci` and the manual `kernel-live` workflow (`verify-kernel-live`, with optional `e2e-sandbox`) run on the CI runner `nexus-workspaces-runner`, manual slot runs (`harness/README.md`) run on the build server, live host probes run on a throwaway host, and cloud probes run on AWS from `nexus_iac`.
+
+## Two kinds of proof
+
+This file groups checks into offline checks (kept offline by [`AGENTS.md`](../../AGENTS.md) and the `Makefile`) and live runs, using the claim levels of the kernel's `REPORT.md` sections 4.1 to 4.3 (`proved`, `checked on the code within bounds`, `decided`, `tested`):
+
+- **Offline checks (`make pre-ci`):** tested on cases and static rules against declarations, schemas, Helm renders and controller unit/integration logic, plus bounded model checking on compiled Rust (`make kani-proofs`, checked on the code within bounds, not yet wired in CI). By `AGENTS.md` (no cluster or cloud access without the owner's word) and `Makefile`, `make pre-ci` performs no cluster or cloud calls.
+- **Live runs:** tested on cases against real k3s, vCluster, Keycloak, Forgejo, SPIRE, Prometheus and pinned `nexus_v2` handover binaries. Live runs show that the assembled components work on the tested scenario and commit; they do not prove arbitrary schedules or untested configurations.
+
+## Where each runs
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│ CI runner pod: nexus-workspaces-runner (4 GiB limit)                    │
+│   make pre-ci (check-rules, check-tests, check-helm, check-rust, deny)  │
+│   kernel-live.yml: verify-kernel-live (manual / workflow_call)          │
+│     make verify-kernel-live (all 5 controller calls over SPIFFE mTLS)   │
+│     optional make e2e-sandbox (k3s + vCluster in e2e-* ns)              │
+└─────────────────────────────────────────────────────────────────────────┘
+
+┌─────────────────────────────────────────────────────────────────────────┐
+│ Build server (manual slot runs, harness/README.md)                      │
+│   make e2e-sandbox          (k3s + vCluster in agent1..4 slot ns)       │
+└────────────────────────────────────┬────────────────────────────────────┘
+                                     │
+                                     ▼
+┌─────────────────────────────────────────────────────────────────────────┐
+│ Throwaway host (single-node k3s: make throwaway-*-up / *-down)          │
+│   identity_host, live_host, early/full probes, W41 outage drill,        │
+│   snapshot drill, admission penetration, scale, U26 binding adapter     │
+│   evidence: docs/probe-results/                                         │
+└────────────────────────────────────┬────────────────────────────────────┘
+                                     │ preflight + restore runbook
+                                     ▼
+┌─────────────────────────────────────────────────────────────────────────┐
+│ AWS probe (driven by nexus_iac SPEC 9, coordinator + owner approval)    │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+## Offline checks
+
+Fixtures under `fixtures/` separate valid declarations (`nordwerk`, `suedlicht`, `standalone`, plus `private-ca` and `kernel-contract`) from negative counter-examples (`invalid`, `standalone-invalid`, `snapshot-image-invalid`) that schemas, charts and `workspace-controller check` must refuse.
+
+| Method | Claim | Where | Command | CI job | Runs on |
+|---|---|---|---|---|---|
+| Rule guard + planted violations | Tested: feature ids, universality (W7), pins and 7-day ages, action SHAs, hygiene, test-doc coverage | `tools/check-rules` | `make check-rules` (in `make pre-ci`) | `pre-ci` | `nexus-workspaces-runner` |
+| Schema tests | Tested: Draft 2020-12 schemas valid; valid fixtures pass and invalid fixtures are refused | `schemas/tests`, `fixtures/` | `make check-tests` (in `make pre-ci`) | `pre-ci` | `nexus-workspaces-runner` |
+| Chart render tests | Tested: rendered objects for boundary, admission, Argo CD, supply chain, vCluster values schema | `charts/tests` | `make check-tests` (in `make pre-ci`) | `pre-ci` | `nexus-workspaces-runner` |
+| Helm lint and template | Tested: every chart lints and templates with its `ci/*-values.yaml` | `charts/*` | `make check-helm` (in `make pre-ci`) | `pre-ci` | `nexus-workspaces-runner` |
+| Harness unit tests | Tested: preflight, runner and probe logic against mocks (including mock Forgejo paging) | `harness/tests` | `make check-tests` (in `make pre-ci`) | `pre-ci` | `nexus-workspaces-runner` |
+| Controller tests | Tested: reconcile, Gate pipeline, identity, metering, quiesce, kernel wire contract (live tests `#[ignore]`) | `controller/crates/*/tests` and unit tests | `make check-rust` (in `make pre-ci`) | `pre-ci` | `nexus-workspaces-runner` |
+| Supply chain | Tested: RustSec advisories, licences, sources, bans | `deny.toml` | `make deny` (in `make pre-ci`) | `pre-ci` | `nexus-workspaces-runner` |
+| Bounded model check (Kani) | Checked on the code within bounds: bounded invariants of model and controller | `controller/crates/*/src/kani_proofs.rs` | `make kani-proofs` | none | host with Kani installed |
+
+## Live runs
+
+Live runs need more than the repository: handed-over kernel binaries pinned in `fixtures/kernel-contract/kernel-pin.json`, a dedicated sandbox namespace (`e2e-*` in CI, `agent1..4` on build-server slots), a container runtime, or a throwaway host approved by the owner (`AGENTS.md`). Written probe evidence lives under [`docs/probe-results/`](../probe-results/).
+
+| Method | Claim | Where | Command | CI job | Runs on |
+|---|---|---|---|---|---|
+| Kernel wire, live | Tested: all 5 controller calls and refusals over SPIFFE mTLS against pinned kernel binaries | `controller/crates/workspace-controller/tests/kernel_wire_contract.rs` | `make verify-kernel-live` | `verify-kernel-live` (manual or `workflow_call` in `kernel-live.yml`) | `nexus-workspaces-runner` (with handover dir) |
+| Dual-plane e2e | Tested: standalone track and 9-phase kernel track, Phase F Gate on real Forgejo | `harness/probes/e2e_kernel` | `make e2e-sandbox` | `verify-kernel-live` (with `run_e2e_sandbox: true`) | `nexus-workspaces-runner` (`e2e-*` ns) or build-server slot (`agent1..4` ns) |
+| Identity, live | Tested: Keycloak register, rotate, remove, foreign assertion refused | `controller/crates/workspace-controller/tests/identity_tests.rs` | `make verify-identity-live` | none | throwaway Keycloak container |
+| Identity host probe | Tested: own Keycloak realm, two Streams, planted faults (`reuse-off`, `two-step-rotation`) caught | `harness/probes/identity_host` | `make probe-identity-host` | none | throwaway host |
+| Live host probe (WS8a–c) | Tested: Gate via webhook, quiesce cycle with open Hold, metering, planted faults caught | `harness/probes/live_host` | `python3 -m harness.probes.live_host --host <file>` | none | throwaway host |
+| Early and full probes, outage drill, teardown audit | Tested: SPEC 14.1 empirical checks, W41 4-service outage drill, zero-leak teardown | `harness/probes/early`, `harness/probes/full` | `python3 -m harness.probes.early.cli`, `python3 -m harness.probes.full.cli` | none | throwaway host |
+| Snapshot drill | Tested: snapshot and restore of an `admin` Stream | `harness/probes/snapshots` | `python3 harness/probes/snapshots/snapshot_drill.py` | none | throwaway host |
+| Admission penetration | Tested: CEL policies A1–A8 and delivery Secret guard against bypass attempts | `harness/probes/boundary` | `python3 harness/probes/boundary/admission_penetration.py` | none | throwaway host |
+| Load ceiling | Tested: U14 incremental Stream load ceilings and alert evaluation | `harness/probes/scale` | `python3 harness/probes/scale/scale_harness.py` | none | throwaway host |
+| Binding adapter probe (U26) | Tested: isolated `reference-pg` adapter SPIFFE-mTLS and egress denial (dry-run or live) | `harness/probes/adapters` | `python3 -m harness.probes.adapters.u26_binding_adapter` | none | throwaway host (or offline dry-run) |
+| Live WS2a/WS5/WS7 runner | Tested: opt-in live k3s + vCluster verification for WS2a, WS5 and WS7 | `harness/probes/live_ws2a_ws5_ws7.py` | `python3 harness/probes/live_ws2a_ws5_ws7.py` | none | throwaway host |
+| Host preflight | Tested: read-only check that a host cluster meets prerequisites | `harness/preflight.py`, `harness/preflight-checks.yaml` | `python3 harness/preflight.py` | none | any host, read-only |
+| Controller image build | Built (reproducibility not verified): single distroless OCI archive built with `SOURCE_DATE_EPOCH` and `rewrite-timestamp=true`; nothing compares two builds | `controller/Containerfile` | `make controller-image` | none | build host with BuildKit |
+
+To count current tests, charts, Kani harnesses, and preflight checks from the repository root:
+
+```sh
+grep -rn '^    def test_' tools/check-rules/ | wc -l
+grep -rn 'def test_' schemas/tests/ | wc -l
+grep -rn 'def test_' charts/tests/ | wc -l
+find charts -mindepth 2 -maxdepth 2 -name Chart.yaml | wc -l
+grep -rn 'def test_' harness/tests/ | wc -l
+grep -rohE '#\[[a-z0-9_:]*test[^]]*\]' controller/crates | wc -l
+grep -rn '#\[ignore' controller/crates | grep -v '//' | wc -l
+grep -rn '#\[kani::proof\]' controller/crates | wc -l
+grep -c '^  - id:' harness/preflight-checks.yaml
+```
+
+## The path of a change
+
+```
+pull request opened
+  ├──► pre-ci (check-rules, check-tests, check-helm, check-rust, deny)
+  │      └──► review by non-author ──► coordinator merges to main
+  │
+  ├──► [kernel pin bump]  ──► kernel-live (manual / workflow_call)
+  │                             └──► verify-kernel-live (+ optional e2e-sandbox)
+  │
+  ├──► [host-level change] ──► owner's word ──► live probe on throwaway host
+  │                                               └──► docs/probe-results/*.md
+  │
+  └─── - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - ┐
+       : per-PR Stream matrix on a dev host (SPEC 13): specified, not wired :
+       └ - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -┘
+```
+
+## Requirement ids to proofs
+
+Requirements in [`SPEC.md` section 12](../../SPEC.md#12-requirements) carry `U`, `W` and `H` ids, and [`SPEC.md` sections 8.4 and 8.5](../../SPEC.md#84-enterprise-kernel-values-slot-and-authority-gate-w2) carry the proof plans for offline (`M`/`C`) and host (`H`) proofs. This guide links those tables instead of copying them.
+
+## What this does not prove
+
+- **Per-PR Stream matrix (`SPEC.md` section 13):** `harness/runner` exists for per-PR `pr<n>-<fixture>` rollouts under Lease `workspace-dev-host`, but no workflow in `.github/workflows/` runs it; `pre-ci` is offline only.
+- **Kani harnesses not in CI:** `make kani-proofs` (`controller/crates/*/src/kani_proofs.rs`) runs in no workflow in `.github/workflows/`.
+- **Manual live probes and unpinned evidence:** every live run is manual (`kernel-live.yml` is `workflow_dispatch`/`workflow_call` only; all other probes have no workflow), and probe results in `docs/probe-results/` are Markdown records, not automated checks tied to the current commit.
+- **Unverified specification items:** [`SPEC.md` section 15](../../SPEC.md#15-not-in-scope-and-not-checked) keeps AWS/EKS-only items, `W2` (`U25`), `W1` (`U26`) and `WS-UX-1` (`U27`) as *(unverified)*.
+- **Single-build controller image:** `make controller-image` builds once and does not compare two builds for byte reproducibility.
+- **Runner host unspecified:** `.github/workflows/pre-ci.yml` and `.github/workflows/kernel-live.yml` target `nexus-workspaces-runner` (4 GiB pod limit), and the repository does not record which host runs that pod.
+- **No branch protection on `main`:** waiting on green `pre-ci` and independent review is a coordinator rule, not enforced by GitHub.
+
+## Kept in step
+
+- `tools/check-rules/check_rules.py` (run by `make check-rules` inside `make pre-ci`) parses the method tables in this file and fails if any workflow YAML in `.github/workflows/` cannot be parsed, if any CI job is missing from `CI job`, if any `Makefile` target outside its explicit non-checking exclude list is missing as `make <target>` from `Command`, if any `make <target>` named in `Command` does not exist in `Makefile`, or if any module under `harness/probes/` is missing from `Where`.
+- Requirement-to-proof matrices stay only in [`SPEC.md`](../../SPEC.md).

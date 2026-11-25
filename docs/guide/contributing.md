@@ -18,6 +18,8 @@
 
 ## Make targets
 
+See [`testing.md`](testing.md) for every offline check, live probe, CI job and gap.
+
 ```sh
 make pre-ci                  # rule checks, chart rendering, Rust and Python tests (offline)
 make e2e-sandbox             # the end-to-end suite in a sandbox namespace of a cluster

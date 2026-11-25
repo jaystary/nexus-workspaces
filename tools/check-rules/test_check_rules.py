@@ -28,6 +28,8 @@ def _create_clean_repo(base: Path) -> Path:
     shutil.copy2(REPO_ROOT / "deny.toml", base / "deny.toml")
     shutil.copy2(REPO_ROOT / "Makefile", base / "Makefile")
     shutil.copy2(REPO_ROOT / "SPEC.md", base / "SPEC.md")
+    (base / "docs" / "guide").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(REPO_ROOT / "docs" / "guide" / "testing.md", base / "docs" / "guide" / "testing.md")
     deny_ver: str | None = None
     helm_ver: str | None = None
     for line in (REPO_ROOT / "Makefile").read_text(encoding="utf-8").splitlines():
@@ -1236,7 +1238,7 @@ class RepositoryChecksTest(unittest.TestCase):
                 f'# Feature: WS-INST-3\nimages:\n  forgejo: "{forgejo_ref}"\n',
                 encoding="utf-8",
             )
-            harness_probe = root / "harness" / "probes" / "forgejo.py"
+            harness_probe = root / "harness" / "probes" / "e2e_kernel" / "forgejo.py"
             harness_probe.parent.mkdir(parents=True, exist_ok=True)
             harness_probe.write_text(
                 f'# Feature: WS8a\nIMAGE = "{forgejo_ref}"\n',
@@ -2166,6 +2168,56 @@ class RepositoryChecksTest(unittest.TestCase):
                 ["make", "check-helm"], cwd=root, capture_output=True, text=True, check=False
             )
             self.assertNotEqual(bad_proc.returncode, 0)
+
+    def test_testing_doc_matches_repo_and_fails_with_ci_job_removed(self) -> None:
+        self.assertEqual(check_rules.check_testing_doc(REPO_ROOT), [])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _create_clean_repo(Path(tmp))
+            shutil.copy2(
+                REPO_ROOT / ".github" / "workflows" / "kernel-live.yml",
+                root / ".github" / "workflows" / "kernel-live.yml",
+            )
+            self.assertEqual(check_rules.check_testing_doc(root), [])
+            doc = root / "docs" / "guide" / "testing.md"
+            # Job name still present in Command (`make verify-kernel-live`) and prose, removed from CI job cell.
+            doc.write_text(
+                doc.read_text(encoding="utf-8").replace("| `verify-kernel-live` (", "| `omitted-job` ("),
+                encoding="utf-8",
+            )
+            findings = check_rules.check_testing_doc(root)
+            self.assertIn("TESTING_DOC_MISSING_CI_JOB", {f.code for f in findings})
+
+    def test_testing_doc_fails_with_target_omitted_elsewhere_named_or_unknown(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _create_clean_repo(Path(tmp))
+            doc = root / "docs" / "guide" / "testing.md"
+            original = doc.read_text(encoding="utf-8")
+            # Target word still appears in prose/Command without `make kani-proofs`: must fail.
+            doc.write_text(original.replace("`make kani-proofs`", "`scripts/kani-proofs.sh`"), encoding="utf-8")
+            findings = check_rules.check_testing_doc(root)
+            self.assertIn("TESTING_DOC_MISSING_TARGET", {f.code for f in findings})
+
+            doc.write_text(
+                original.replace("`make kani-proofs`", "`make kani-proofs`, `make ghost-target`"),
+                encoding="utf-8",
+            )
+            findings_unknown = check_rules.check_testing_doc(root)
+            self.assertIn("TESTING_DOC_UNKNOWN_TARGET", {f.code for f in findings_unknown})
+
+    def test_testing_doc_fails_on_unparseable_workflow_and_missing_probe(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _create_clean_repo(Path(tmp))
+            bad_wf = root / ".github" / "workflows" / "broken.yml"
+            bad_wf.write_text("jobs: [unclosed\n", encoding="utf-8")
+            findings = check_rules.check_testing_doc(root)
+            self.assertIn("TESTING_DOC_WORKFLOW_INVALID", {f.code for f in findings})
+            bad_wf.unlink()
+
+            probe_dir = root / "harness" / "probes" / "unlisted_probe"
+            probe_dir.mkdir(parents=True, exist_ok=True)
+            (probe_dir / "__init__.py").write_text("# Feature: WS0b\n", encoding="utf-8")
+            findings_probe = check_rules.check_testing_doc(root)
+            self.assertIn("TESTING_DOC_MISSING_PROBE", {f.code for f in findings_probe})
 
 
 if __name__ == "__main__":

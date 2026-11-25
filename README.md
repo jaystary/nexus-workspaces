@@ -65,6 +65,7 @@ On a single-node test cluster you provide, `make throwaway-base-up` puts the sha
 | connect Streams to the kernel | [`with-the-kernel.md`](docs/guide/with-the-kernel.md) |
 | sleep, wake, snapshot, restore, upgrade, rotate keys, debug | [`operations.md`](docs/guide/operations.md) |
 | check that a host cluster is ready | [`docs/host-prerequisites.md`](docs/host-prerequisites.md) |
+| see how the layer is tested | [`testing.md`](docs/guide/testing.md) |
 | work on this repository | [`contributing.md`](docs/guide/contributing.md) |
 
 ## With and without the kernel
