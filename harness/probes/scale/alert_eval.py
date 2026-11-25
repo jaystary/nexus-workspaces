@@ -8,9 +8,9 @@ scaling ceilings of `SPEC.md` §10.5 plus the `absent()` telemetry-signal guard,
 evaluates every alerting rule against product-faithful synthetic Prometheus time-series
 to prove that each alarm fires when breached and stays silent when healthy.
 
-shortcut: Uses a deterministic offline PromQL subset evaluator (without `rate()` window-edge
-extrapolation) so CI has zero unapproved external binary dependencies; replace or pair with
-pinned `promtool test rules` once Prometheus is admitted through the maintenance gate.
+shortcut: Uses a deterministic offline PromQL subset evaluator (without `rate()`/`increase()`
+window-edge extrapolation) so CI has zero unapproved external binary dependencies; replace or pair
+with pinned `promtool test rules` once Prometheus is admitted through the maintenance gate.
 """
 
 from __future__ import annotations
@@ -39,8 +39,9 @@ REQUIRED_CEILINGS: dict[str, tuple[str, ...]] = {
     "ceiling-3-control-plane-capacity-share": (
         "WorkspaceControlPlaneCapacityShareHigh",
     ),
-    "ceiling-4-host-subnet-free-pod-ips": (
-        "WorkspaceHostSubnetFreePodIpsLow",
+    "ceiling-4-host-node-pod-ips": (
+        "WorkspaceHostNodePodIpUtilizationHigh",
+        "WorkspaceHostPodIpExhausted",
     ),
     "ceiling-5-own-node-pools": (
         "WorkspaceOwnNodePoolsCountHigh",
@@ -82,7 +83,7 @@ PROM_DURATION_RE = re.compile(
 PROM_ALERT_NAME_RE = re.compile(r"^[A-Z][A-Za-z0-9_]+$")
 
 _AGGREGATORS: frozenset[str] = frozenset({"sum", "min", "max", "avg", "count"})
-_FUNCTIONS: frozenset[str] = frozenset({"rate", "histogram_quantile", "clamp_min", "clamp_max", "absent"})
+_FUNCTIONS: frozenset[str] = frozenset({"rate", "increase", "histogram_quantile", "clamp_min", "clamp_max", "absent"})
 _COMPARISON_OPS: frozenset[str] = frozenset({"==", "!=", "<=", ">=", "<", ">"})
 
 _DURATION_MULTIPLIERS: tuple[tuple[int, float], ...] = (
@@ -550,22 +551,80 @@ def _eval_arith(op: str, lhs: float, rhs: float) -> float:
     raise PromQLEvalError(f"unsupported arithmetic operator {op!r}")
 
 
+def _iter_ast_nodes(node: tuple[Any, ...]) -> list[tuple[Any, ...]]:
+    """Returns every AST node in pre-order for semantic rule inspection."""
+    nodes: list[tuple[Any, ...]] = [node]
+    kind = node[0]
+    if kind == "unary":
+        nodes.extend(_iter_ast_nodes(node[2]))
+    elif kind == "call":
+        for arg in node[2]:
+            nodes.extend(_iter_ast_nodes(arg))
+    elif kind == "aggr":
+        nodes.extend(_iter_ast_nodes(node[4]))
+    elif kind == "binop":
+        nodes.extend(_iter_ast_nodes(node[3]))
+        nodes.extend(_iter_ast_nodes(node[4]))
+    return nodes
+
+
+def _selector_metric_name(node: tuple[Any, ...]) -> str | None:
+    if node[0] not in {"vector", "matrix"}:
+        return None
+    if node[1] is not None:
+        return str(node[1])
+    for key, op, val in node[2]:
+        if key == "__name__" and op == "=":
+            return str(val)
+    return None
+
+
+def _selector_has_nonempty_node_matcher(node: tuple[Any, ...]) -> bool:
+    if node[0] not in {"vector", "matrix"}:
+        return False
+    return any(key == "node" and op == "!=" and val == "" for key, op, val in node[2])
+
+
+def _counter_increase(ordered: list[tuple[float, float]]) -> float:
+    """Computes total counter increase across ordered samples, accounting for counter resets."""
+    if any(curr[0] <= prev[0] for prev, curr in zip(ordered, ordered[1:])):
+        raise PromQLEvalError("duplicate timestamps in range vector")
+    inc = 0.0
+    for prev, curr in zip(ordered, ordered[1:]):
+        if math.isnan(prev[1]) or math.isnan(curr[1]):
+            return math.nan
+        if curr[1] >= prev[1]:
+            inc += curr[1] - prev[1]
+        else:
+            inc += curr[1]
+    return inc
+
+
 def _eval_rate(range_series: list[tuple[dict[str, str], list[tuple[float, float]]]]) -> list[Sample]:
     out: list[Sample] = []
     for labels, pts in range_series:
         ordered = sorted(pts, key=lambda p: p[0])
         if len(ordered) < 2:
             continue
+        inc = _counter_increase(ordered)
         dt = ordered[-1][0] - ordered[0][0]
         if dt <= 0:
             continue
-        inc = 0.0
-        for prev, curr in zip(ordered, ordered[1:]):
-            if curr[1] >= prev[1]:
-                inc += curr[1] - prev[1]
-            else:
-                inc += curr[1]
         out.append(Sample(labels={k: v for k, v in labels.items() if k != "__name__"}, value=inc / dt))
+    return out
+
+
+def _eval_increase(range_series: list[tuple[dict[str, str], list[tuple[float, float]]]]) -> list[Sample]:
+    out: list[Sample] = []
+    for labels, pts in range_series:
+        ordered = sorted(pts, key=lambda p: p[0])
+        if len(ordered) < 2:
+            continue
+        inc = _counter_increase(ordered)
+        dt = ordered[-1][0] - ordered[0][0]
+        if dt <= 0:
+            continue
+        out.append(Sample(labels={k: v for k, v in labels.items() if k != "__name__"}, value=inc))
     return out
 
 
@@ -693,7 +752,8 @@ def _eval_node(node: tuple[Any, ...], dataset: list[TimeSeries], eval_time: floa
         for ts in dataset:
             if not _matches(ts, metric_name, matchers):
                 continue
-            pts = [pt for pt in ts.samples if window_start <= pt[0] <= eval_time]
+            # Matches Prometheus 3.x half-open range-selector semantics: (eval_time - range, eval_time].
+            pts = [pt for pt in ts.samples if window_start < pt[0] <= eval_time]
             if pts:
                 labels = {"__name__": ts.metric, **ts.labels}
                 out_range.append((labels, pts))
@@ -709,13 +769,13 @@ def _eval_node(node: tuple[Any, ...], dataset: list[TimeSeries], eval_time: floa
             if vec:
                 return []
             return [Sample(labels=_absent_labels_from_ast(args[0]), value=1.0)]
-        if fn_name == "rate":
+        if fn_name in {"rate", "increase"}:
             if len(args) != 1:
-                raise PromQLEvalError("rate() requires exactly 1 range-vector argument")
+                raise PromQLEvalError(f"{fn_name}() requires exactly 1 range-vector argument")
             arg_val = _eval_node(args[0], dataset, eval_time)
             if not (isinstance(arg_val, tuple) and arg_val[0] == "range_result"):
-                raise PromQLEvalError("rate() argument must be a range vector")
-            return _eval_rate(arg_val[1])
+                raise PromQLEvalError(f"{fn_name}() argument must be a range vector")
+            return _eval_rate(arg_val[1]) if fn_name == "rate" else _eval_increase(arg_val[1])
         if fn_name == "histogram_quantile":
             if len(args) != 2:
                 raise PromQLEvalError("histogram_quantile() requires 2 arguments")
@@ -1016,11 +1076,12 @@ def validate_prometheus_rule(
         rules_by_name[alert_name] = rule
 
         for_dur = rule.get("for")
+        for_seconds: float | None = None
         if not isinstance(for_dur, str):
             violations.append(f"RULE_{alert_name}_FOR: missing string 'for' duration")
         else:
             try:
-                parse_prom_duration_seconds(for_dur)
+                for_seconds = parse_prom_duration_seconds(for_dur)
             except PromQLSyntaxError as exc:
                 violations.append(f"RULE_{alert_name}_FOR: {exc}")
 
@@ -1095,6 +1156,94 @@ def validate_prometheus_rule(
                     f"B1_UNREACHABLE_ARGOCD_BUCKET: threshold {expr_threshold} >= 16s max finite bucket of argocd_app_reconcile"
                 )
 
+        # Ceiling 4 AST invariants: awscni_aws_api_error_count counts all EC2 API errors and must never be alerted on.
+        ast_nodes = _iter_ast_nodes(ast)
+        selectors = [n for n in ast_nodes if n[0] in {"vector", "matrix"}]
+        for sel in selectors:
+            mname = _selector_metric_name(sel)
+            if mname == "awscni_aws_api_error_count" or any(
+                k == "__name__" and "awscni_aws_api_error_count" in v for k, _op, v in sel[2]
+            ):
+                violations.append(
+                    f"CEILING4_FORBIDDEN_ERROR_COUNTER_{alert_name}: awscni_aws_api_error_count must not appear in alert expr"
+                )
+        if alert_name == SIGNAL_HEALTH_ALERT_NAME:
+            absent_awscni_metrics: set[str] = set()
+            for node in ast_nodes:
+                if node[0] == "call" and node[1] == "absent" and len(node[2]) == 1:
+                    arg = node[2][0]
+                    mname = _selector_metric_name(arg)
+                    if mname in {
+                        "awscni_assigned_ip_addresses",
+                        "awscni_ip_max",
+                        "awscni_no_available_ip_addresses",
+                    } and _selector_has_nonempty_node_matcher(arg):
+                        absent_awscni_metrics.add(mname)
+            for req_metric in (
+                "awscni_assigned_ip_addresses",
+                "awscni_ip_max",
+                "awscni_no_available_ip_addresses",
+            ):
+                if req_metric not in absent_awscni_metrics:
+                    violations.append(
+                        f"CEILING4_SIGNAL_GUARD_MISSING: {SIGNAL_HEALTH_ALERT_NAME} must check absent({req_metric}{{node!=\"\"}})"
+                    )
+        if alert_name in REQUIRED_CEILINGS["ceiling-4-host-node-pod-ips"]:
+            ann_text = " ".join(
+                str(annotations.get(k, "")) for k in ("description", "runbook") if isinstance(annotations.get(k), str)
+            )
+            for diag_tok in (
+                "awscni_aws_api_error_count",
+                "InsufficientCidrBlocks",
+                "InsufficientFreeAddressesInSubnet",
+            ):
+                if diag_tok not in ann_text:
+                    violations.append(
+                        f"CEILING4_DIAGNOSTIC_ANNOTATION_{alert_name}: annotations must reference {diag_tok}"
+                    )
+        if alert_name == "WorkspaceHostNodePodIpUtilizationHigh":
+            util_metrics = {
+                _selector_metric_name(sel)
+                for sel in selectors
+                if _selector_has_nonempty_node_matcher(sel)
+            }
+            for req_metric in ("awscni_assigned_ip_addresses", "awscni_ip_max"):
+                if req_metric not in util_metrics:
+                    violations.append(
+                        f"CEILING4_UTIL_EXPR: WorkspaceHostNodePodIpUtilizationHigh must select {req_metric}{{node!=\"\"}}"
+                    )
+            has_clamp_min = any(n[0] == "call" and n[1] == "clamp_min" for n in ast_nodes)
+            has_by_node = any(n[0] == "aggr" and n[2] == "by" and "node" in n[3] for n in ast_nodes)
+            if not has_clamp_min:
+                violations.append("CEILING4_UTIL_EXPR: WorkspaceHostNodePodIpUtilizationHigh must guard denominator with clamp_min()")
+            if not has_by_node:
+                violations.append("CEILING4_UTIL_EXPR: WorkspaceHostNodePodIpUtilizationHigh must aggregate by (node)")
+        if alert_name == "WorkspaceHostPodIpExhausted":
+            has_increase_awscni = any(
+                n[0] == "call"
+                and n[1] == "increase"
+                and len(n[2]) == 1
+                and n[2][0][0] == "matrix"
+                and _selector_metric_name(n[2][0]) == "awscni_no_available_ip_addresses"
+                and _selector_has_nonempty_node_matcher(n[2][0])
+                for n in ast_nodes
+            )
+            has_by_node = any(n[0] == "aggr" and n[2] == "by" and "node" in n[3] for n in ast_nodes)
+            if not has_increase_awscni:
+                violations.append(
+                    'CEILING4_EXHAUST_EXPR: WorkspaceHostPodIpExhausted must use increase(awscni_no_available_ip_addresses{node!=""}[...])'
+                )
+            if not has_by_node:
+                violations.append("CEILING4_EXHAUST_EXPR: WorkspaceHostPodIpExhausted must aggregate by (node)")
+            if labels.get("severity") != "critical":
+                violations.append(
+                    f"CEILING4_EXHAUST_SEVERITY: WorkspaceHostPodIpExhausted must have severity 'critical', found {labels.get('severity')!r}"
+                )
+            if for_seconds is not None and for_seconds > 120.0:
+                violations.append(
+                    f"CEILING4_EXHAUST_FOR: reactive WorkspaceHostPodIpExhausted must use a short 'for' window (<= 2m), found {for_dur!r}"
+                )
+
         # Installation-parameter scoping checks (W7, M6, H2)
         if alert_name in REQUIRED_CEILINGS["ceiling-1-delivery-controller"] or alert_name == SIGNAL_HEALTH_ALERT_NAME:
             if f'namespace="{expected_del_ns}"' not in expr:
@@ -1145,7 +1294,7 @@ def _histogram_series(
     base_labels: dict[str, str],
     bucket_counts: list[tuple[str, float]],
     *,
-    t0: float = 700.0,
+    t0: float = 730.0,
     t1: float = 1000.0,
 ) -> list[TimeSeries]:
     series: list[TimeSeries] = []
@@ -1163,7 +1312,7 @@ def build_healthy_dataset(installation: dict[str, Any], *, eval_time: float = 10
     lbl_stream = f"label_{prom_prefix}_stream"
     lbl_pool = f"label_{prom_prefix}_pool"
     lbl_life = f"label_{prom_prefix}_lifecycle"
-    t0 = eval_time - 300.0
+    t0 = eval_time - 270.0
 
     ds: list[TimeSeries] = []
 
@@ -1313,9 +1462,24 @@ def build_healthy_dataset(installation: dict[str, Any], *, eval_time: float = 10
                 )
             )
 
-    # Ceiling 4: host subnet free pod IPs (healthy >= 256)
-    ds.append(TimeSeries("aws_vpc_subnet_available_ip_addresses", {"subnet_id": "subnet-az-a"}, ((eval_time, 1024.0),)))
-    ds.append(TimeSeries("aws_vpc_subnet_available_ip_addresses", {"subnet_id": "subnet-az-b"}, ((eval_time, 940.0),)))
+    # Ceiling 4: native AWS VPC CNI (aws-node :61678/metrics, relabelled __meta_kubernetes_pod_node_name -> node).
+    # Uses secondary-IP / MAX_ENI-capped ENI IP ceilings (awscni_ip_max=58 on host nodes, 29 on own nodes) —
+    # under ENABLE_PREFIX_DELEGATION=true, awscni_ip_max exceeds kubelet maxPods and WorkspaceHostPodIpExhausted
+    # is the active trigger (SPEC.md §10.5). Healthy per-node utilization <= 0.80 and zero exhaustion failures over 5m.
+    for idx in range(1, 5):
+        node_name = f"host-node-{idx}"
+        ds.append(TimeSeries("awscni_ip_max", {"node": node_name}, ((eval_time, 58.0),)))
+        ds.append(TimeSeries("awscni_assigned_ip_addresses", {"node": node_name}, ((eval_time, 23.0),)))
+        ds.append(
+            TimeSeries("awscni_no_available_ip_addresses", {"node": node_name}, ((t0, 0.0), (eval_time, 0.0)))
+        )
+    for idx in range(1, 5):
+        node_name = f"own-node-{idx}"
+        ds.append(TimeSeries("awscni_ip_max", {"node": node_name}, ((eval_time, 29.0),)))
+        ds.append(TimeSeries("awscni_assigned_ip_addresses", {"node": node_name}, ((eval_time, 14.0),)))
+        ds.append(
+            TimeSeries("awscni_no_available_ip_addresses", {"node": node_name}, ((t0, 0.0), (eval_time, 0.0)))
+        )
 
     # Ceiling 5b: 4 own-pool nodes carrying exact WS3b NodePool labels (workspace-own-<stream> + <prefix>/pool=<stream>)
     own_node_specs = [
@@ -1385,11 +1549,11 @@ def build_breach_dataset(
     lbl_stream = f"label_{prom_prefix}_stream"
     lbl_pool = f"label_{prom_prefix}_pool"
     lbl_life = f"label_{prom_prefix}_lifecycle"
-    t0 = eval_time - 300.0
+    t0 = eval_time - 270.0
 
     if target_alert == SIGNAL_HEALTH_ALERT_NAME:
-        # Simulate missing EC2 DescribeSubnets exporter -> ONLY WorkspaceHostCeilingMetricsAbsent fires!
-        return [ts for ts in ds if ts.metric != "aws_vpc_subnet_available_ip_addresses"]
+        # Simulate broken aws-node :61678/metrics scrape -> ONLY WorkspaceHostCeilingMetricsAbsent fires!
+        return [ts for ts in ds if ts.metric != "awscni_assigned_ip_addresses"]
 
     if target_alert == "WorkspaceDeliveryControllerMemoryHigh":
         ds = [
@@ -1474,13 +1638,26 @@ def build_breach_dataset(
         )
         return ds
 
-    if target_alert == "WorkspaceHostSubnetFreePodIpsLow":
+    if target_alert == "WorkspaceHostNodePodIpUtilizationHigh":
         ds = [
             ts
             for ts in ds
-            if not (ts.metric == "aws_vpc_subnet_available_ip_addresses" and ts.labels.get("subnet_id") == "subnet-az-b")
+            if not (ts.metric == "awscni_assigned_ip_addresses" and ts.labels.get("node") == "host-node-2")
         ]
-        ds.append(TimeSeries("aws_vpc_subnet_available_ip_addresses", {"subnet_id": "subnet-az-b"}, ((eval_time, 180.0),)))
+        # 51 / 58 = 0.8793 > 0.80 on host-node-2 while awscni_no_available_ip_addresses stays 0.
+        ds.append(TimeSeries("awscni_assigned_ip_addresses", {"node": "host-node-2"}, ((eval_time, 51.0),)))
+        return ds
+
+    if target_alert == "WorkspaceHostPodIpExhausted":
+        ds = [
+            ts
+            for ts in ds
+            if not (ts.metric == "awscni_no_available_ip_addresses" and ts.labels.get("node") == "host-node-3")
+        ]
+        # Models prefix-delegation /28 fragmentation: utilization stays 23/58 (39.7%) while pod IP assignment fails.
+        ds.append(
+            TimeSeries("awscni_no_available_ip_addresses", {"node": "host-node-3"}, ((t0, 0.0), (eval_time, 3.0)))
+        )
         return ds
 
     if target_alert == "WorkspaceOwnNodePoolsCountHigh":
@@ -1626,6 +1803,70 @@ def evaluate_seeded_alerts(
                 passed=(not healthy_fired and breach_fired and not spurious),
             )
         )
+
+    # Extra semantic edge-case proofs for Ceiling 4 & absent() guard so CLI `--rules` catches
+    # subtle PromQL regressions (e.g. `and` instead of `or` in absent(), missing `> 0` ip_max guard,
+    # missing `node!=""` guard, or counter-reset false positives).
+    if SIGNAL_HEALTH_ALERT_NAME in parsed_asts:
+        sig_ast = parsed_asts[SIGNAL_HEALTH_ALERT_NAME]
+        for awscni_metric in (
+            "awscni_assigned_ip_addresses",
+            "awscni_ip_max",
+            "awscni_no_available_ip_addresses",
+        ):
+            ds_drop = [ts for ts in healthy_ds if ts.metric != awscni_metric]
+            if not evaluate_promql(sig_ast, ds_drop, eval_time=eval_time):
+                violations.append(
+                    f"CEILING4_SIGNAL_GUARD_INCOMPLETE: {SIGNAL_HEALTH_ALERT_NAME} failed to fire when {awscni_metric} is absent"
+                )
+            ds_unlabelled = [
+                TimeSeries(ts.metric, {}, ts.samples) if ts.metric == awscni_metric else ts for ts in healthy_ds
+            ]
+            if not evaluate_promql(sig_ast, ds_unlabelled, eval_time=eval_time):
+                violations.append(
+                    f"CEILING4_SIGNAL_GUARD_UNLABELLED: {SIGNAL_HEALTH_ALERT_NAME} failed to fire when {awscni_metric} lacks node label"
+                )
+
+    if "WorkspaceHostNodePodIpUtilizationHigh" in parsed_asts:
+        util_ast = parsed_asts["WorkspaceHostNodePodIpUtilizationHigh"]
+        ds_zero_max = [
+            TimeSeries("awscni_assigned_ip_addresses", {"node": "edge-node"}, ((eval_time, 10.0),)),
+            TimeSeries("awscni_ip_max", {"node": "edge-node"}, ((eval_time, 0.0),)),
+        ]
+        if evaluate_promql(util_ast, ds_zero_max, eval_time=eval_time):
+            violations.append(
+                "CEILING4_ZERO_IP_MAX_FALSE_POSITIVE: WorkspaceHostNodePodIpUtilizationHigh fired when awscni_ip_max == 0"
+            )
+        ds_unlabelled_util = [
+            TimeSeries("awscni_assigned_ip_addresses", {}, ((eval_time, 55.0),)),
+            TimeSeries("awscni_ip_max", {}, ((eval_time, 58.0),)),
+        ]
+        if evaluate_promql(util_ast, ds_unlabelled_util, eval_time=eval_time):
+            violations.append(
+                "CEILING4_UTIL_UNLABELLED_MATCH: WorkspaceHostNodePodIpUtilizationHigh matched series without node label"
+            )
+
+    if "WorkspaceHostPodIpExhausted" in parsed_asts:
+        exh_ast = parsed_asts["WorkspaceHostPodIpExhausted"]
+        t0 = eval_time - 270.0
+        ds_reset_zero = [
+            TimeSeries(
+                "awscni_no_available_ip_addresses",
+                {"node": "edge-node"},
+                ((t0, 5.0), (eval_time - 150.0, 5.0), (eval_time - 60.0, 0.0), (eval_time, 0.0)),
+            )
+        ]
+        if evaluate_promql(exh_ast, ds_reset_zero, eval_time=eval_time):
+            violations.append(
+                "CEILING4_EXHAUST_RESET_FALSE_POSITIVE: WorkspaceHostPodIpExhausted fired on clean counter reset to 0"
+            )
+        ds_unlabelled_exh = [
+            TimeSeries("awscni_no_available_ip_addresses", {}, ((t0, 0.0), (eval_time, 3.0)))
+        ]
+        if evaluate_promql(exh_ast, ds_unlabelled_exh, eval_time=eval_time):
+            violations.append(
+                "CEILING4_EXHAUST_UNLABELLED_MATCH: WorkspaceHostPodIpExhausted matched series without node label"
+            )
 
     ceilings_covered = tuple(
         sorted(

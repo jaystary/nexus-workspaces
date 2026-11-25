@@ -9,7 +9,7 @@ metrics plus vCluster control-plane CPU/memory and SQLite write latency (U14):
   1. Delivery controller memory ratio and p95 reconciliation duration (Argo CD 16s bucket cap)
   2. Host kube-apiserver watch cache p99 read-wait latency
   3. Control-plane share of allocatable host CPU and memory capacity
-  4. Minimum free VPC subnet pod IP addresses
+  4. Host node VPC CNI pod-IP utilization and pod-IP exhaustion failures (aws-node :61678/metrics)
   5. Count of `own` node pools and share of their nodes below 50% utilization
   6. Active Stream count and wake/sync convergence latency
   +  Per-size-class vCluster control-plane CPU/memory and SQLite write latency (U14)
@@ -61,7 +61,8 @@ DEFAULT_CEILING_THRESHOLDS: dict[str, float] = {
     "delivery_sync_lag_p95_seconds_max": 8.0,  # strictly below Argo CD's 16s top finite bucket
     "host_apiserver_watch_latency_p99_seconds_max": 0.5,
     "control_plane_capacity_share_max": 0.20,
-    "host_subnet_free_pod_ips_min": 256.0,
+    "host_node_pod_ip_utilization_max": 0.80,
+    "host_pod_ip_exhaustion_5m_max": 0.0,
     "own_node_pools_count_max": 20.0,
     "own_node_pools_underutilized_share_max": 0.50,
     "active_streams_ceiling": 20.0,
@@ -76,7 +77,14 @@ ALERT_TO_QUERY_AND_THRESHOLD: dict[str, tuple[str, str]] = {
         "host_apiserver_watch_latency_p99_seconds_max",
     ),
     "WorkspaceControlPlaneCapacityShareHigh": ("control_plane_capacity_share", "control_plane_capacity_share_max"),
-    "WorkspaceHostSubnetFreePodIpsLow": ("host_subnet_free_pod_ips_min", "host_subnet_free_pod_ips_min"),
+    "WorkspaceHostNodePodIpUtilizationHigh": (
+        "host_node_pod_ip_utilization",
+        "host_node_pod_ip_utilization_max",
+    ),
+    "WorkspaceHostPodIpExhausted": (
+        "host_pod_ip_exhaustion_5m",
+        "host_pod_ip_exhaustion_5m_max",
+    ),
     "WorkspaceOwnNodePoolsCountHigh": ("own_node_pools_count", "own_node_pools_count_max"),
     "WorkspaceOwnNodePoolsUnderutilized": (
         "own_node_pools_underutilized_share",
@@ -191,7 +199,8 @@ class StepMeasurement:
     host_apiserver_watch_latency_p99_seconds: float
     control_plane_cpu_share: float
     control_plane_memory_share: float
-    host_subnet_free_pod_ips_min: int
+    host_node_pod_ip_utilization_max: float
+    host_pod_ip_exhaustion_failures_5m: float
     own_node_pools_count: int
     own_node_pools_underutilized_share: float
     wake_convergence_p95_seconds: float
@@ -360,7 +369,13 @@ def build_metric_queries(
             '* on(namespace, pod) group_left() max by (namespace, pod) (kube_pod_info{namespace=~"stream-.*",priority_class="workspace-control-plane"})) '
             '/ on(resource) clamp_min(sum by (resource) (max by (node, resource) (kube_node_status_allocatable{resource=~"cpu|memory"})), 1))'
         ),
-        "host_subnet_free_pod_ips_min": "min by (subnet_id) (aws_vpc_subnet_available_ip_addresses)",
+        "host_node_pod_ip_utilization": (
+            '(max by (node) (awscni_assigned_ip_addresses{node!=""}) '
+            '/ on(node) clamp_min((max by (node) (awscni_ip_max{node!=""}) > 0), 1))'
+        ),
+        "host_pod_ip_exhaustion_5m": (
+            'sum by (node) (increase(awscni_no_available_ip_addresses{node!=""}[5m]))'
+        ),
         "own_node_pools_count": (
             f'count(max by (namespace) (kube_namespace_labels{{namespace=~"stream-.*",label_{prom_prefix}_pool="own",label_{prom_prefix}_lifecycle=~"active|draining|sleeping"}}))'
         ),
@@ -465,8 +480,10 @@ def evaluate_step_saturation_breaches(
         breaches.append("ceiling-2-host-apiserver-watch-latency")
     if max(m.control_plane_cpu_share, m.control_plane_memory_share) > t["control_plane_capacity_share_max"]:
         breaches.append("ceiling-3-control-plane-capacity-share")
-    if m.host_subnet_free_pod_ips_min < t["host_subnet_free_pod_ips_min"]:
-        breaches.append("ceiling-4-host-subnet-free-pod-ips")
+    if m.host_node_pod_ip_utilization_max > t["host_node_pod_ip_utilization_max"]:
+        breaches.append("ceiling-4-host-node-pod-ips:utilization")
+    if m.host_pod_ip_exhaustion_failures_5m > t["host_pod_ip_exhaustion_5m_max"]:
+        breaches.append("ceiling-4-host-node-pod-ips:exhausted")
     if m.own_node_pools_underutilized_share > t["own_node_pools_underutilized_share_max"]:
         breaches.append("ceiling-5-own-node-pools:underutilized")
     return tuple(sorted(breaches))
@@ -577,8 +594,8 @@ def render_markdown_report(report: ScaleRunReport) -> str:
         [
             "## Planned / Measured Scaling Steps (`SPEC.md` §10.5 & `U14`)",
             "",
-            "| Active Streams | Delivery Mem Ratio | Delivery Sync p95 (s) | Host API Watch p99 (s) | CP CPU Share | CP Mem Share | Min Free Subnet IPs | Own Pools | Own Nodes <50% | Wake p95 (s) | Saturation Breaches |",
-            "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
+            "| Active Streams | Delivery Mem Ratio | Delivery Sync p95 (s) | Host API Watch p99 (s) | CP CPU Share | CP Mem Share | Max Node Pod IP Util | Pod IP Exhaustion (5m) | Own Pools | Own Nodes <50% | Wake p95 (s) | Saturation Breaches |",
+            "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
         ]
     )
 
@@ -586,18 +603,24 @@ def render_markdown_report(report: ScaleRunReport) -> str:
         per_step_sat = report.analysis.per_step_saturation_breaches if report.analysis else {}
         for m in report.measurements:
             b_list = ", ".join(per_step_sat.get(m.active_streams, ())) or "none"
+            exh_str = (
+                f"{m.host_pod_ip_exhaustion_failures_5m:.6g}"
+                if 0.0 < m.host_pod_ip_exhaustion_failures_5m < 0.01
+                else f"{m.host_pod_ip_exhaustion_failures_5m:.2f}"
+            )
             lines.append(
                 f"| {m.active_streams} | {m.delivery_memory_ratio:.3f} | {m.delivery_sync_lag_p95_seconds:.2f} | "
                 f"{m.host_apiserver_watch_latency_p99_seconds:.3f} | {m.control_plane_cpu_share:.3f} | "
-                f"{m.control_plane_memory_share:.3f} | {m.host_subnet_free_pod_ips_min} | "
-                f"{m.own_node_pools_count} | {m.own_node_pools_underutilized_share:.3f} | "
+                f"{m.control_plane_memory_share:.3f} | {m.host_node_pod_ip_utilization_max:.3f} | "
+                f"{exh_str} | {m.own_node_pools_count} | "
+                f"{m.own_node_pools_underutilized_share:.3f} | "
                 f"{m.wake_convergence_p95_seconds:.2f} | {b_list} |"
             )
     else:
         for plan in report.step_plans:
             lines.append(
                 f"| {plan.step_active_streams} | _pending_ | _pending_ | _pending_ | _pending_ | _pending_ | "
-                f"_pending_ | {plan.total_own_pools} (planned) | _pending_ | _pending_ | _dry-run_ |"
+                f"_pending_ | _pending_ | {plan.total_own_pools} (planned) | _pending_ | _pending_ | _dry-run_ |"
             )
 
     lines.extend(
@@ -762,14 +785,6 @@ def collect_step_measurement_from_prometheus(
             raise MissingMetricError(f"required metric {name!r} returned non-finite value")
         return max(vals)
 
-    def _require_min(name: str, promql: str) -> float:
-        vals = [v for _, v in query_fn(promql)]
-        if not vals:
-            raise MissingMetricError(f"required metric {name!r} returned empty Prometheus vector")
-        if any(math.isnan(v) or math.isinf(v) for v in vals):
-            raise MissingMetricError(f"required metric {name!r} returned non-finite value")
-        return min(vals)
-
     delivery_mem = _require_max("delivery_memory_ratio", q["delivery_memory_ratio"])
     delivery_lag = _require_max("delivery_sync_lag_p95_seconds", q["delivery_sync_lag_p95_seconds"])
     api_watch = _require_max("host_apiserver_watch_latency_p99_seconds", q["host_apiserver_watch_latency_p99_seconds"])
@@ -782,7 +797,8 @@ def collect_step_measurement_from_prometheus(
     cp_cpu_share = max(cpu_shares)
     cp_mem_share = max(mem_shares)
 
-    free_ips_min = int(round(_require_min("host_subnet_free_pod_ips_min", q["host_subnet_free_pod_ips_min"])))
+    node_pod_ip_util = _require_max("host_node_pod_ip_utilization", q["host_node_pod_ip_utilization"])
+    pod_ip_exhaustion_5m = _require_max("host_pod_ip_exhaustion_5m", q["host_pod_ip_exhaustion_5m"])
     observed_active = int(round(_require_max("active_streams_count", q["active_streams_count"])))
     if observed_active <= 0:
         raise MissingMetricError(f"observed active_streams_count must be > 0, got {observed_active}")
@@ -837,7 +853,8 @@ def collect_step_measurement_from_prometheus(
         host_apiserver_watch_latency_p99_seconds=round(api_watch, 4),
         control_plane_cpu_share=round(cp_cpu_share, 4),
         control_plane_memory_share=round(cp_mem_share, 4),
-        host_subnet_free_pod_ips_min=free_ips_min,
+        host_node_pod_ip_utilization_max=round(node_pod_ip_util, 4),
+        host_pod_ip_exhaustion_failures_5m=float(pod_ip_exhaustion_5m),
         own_node_pools_count=own_pools,
         own_node_pools_underutilized_share=round(own_underutil, 4),
         wake_convergence_p95_seconds=round(compute_percentile(wake_convergence_seconds, 95.0), 3),

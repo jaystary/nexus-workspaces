@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Feature: WS10b
-"""Offline PrometheusRule schema, W7/W18/W42 seeded threshold firing, full 8-rule boundary,
+"""Offline PrometheusRule schema, W7/W18/W42 seeded threshold firing, full 9-rule boundary,
 absent-signal guard, limit-less delivery fallback, and planted-fault tests for
 charts/installation/templates/alerts.yaml.
 """
@@ -302,13 +302,15 @@ class InstallationAlertsChartTests(unittest.TestCase):
         self.assertEqual(len(fired_fallback), 1)
         self.assertAlmostEqual(fired_fallback[0].value, 0.875, places=4)
 
-        # H3: Dropping ANY ONE of the 6 core telemetry metrics fires WorkspaceHostCeilingMetricsAbsent!
+        # H3: Dropping ANY ONE of the 8 core telemetry signals fires WorkspaceHostCeilingMetricsAbsent!
         for dropped_metric in (
             "container_memory_working_set_bytes",
             "argocd_app_reconcile_bucket",
             "apiserver_watch_cache_read_wait_seconds_bucket",
             "kube_node_status_allocatable",
-            "aws_vpc_subnet_available_ip_addresses",
+            "awscni_assigned_ip_addresses",
+            "awscni_ip_max",
+            "awscni_no_available_ip_addresses",
             "kube_namespace_labels",
         ):
             with self.subTest(missing_signal=dropped_metric):
@@ -316,7 +318,25 @@ class InstallationAlertsChartTests(unittest.TestCase):
                 res = ALERT_EVAL.evaluate_promql(rules["WorkspaceHostCeilingMetricsAbsent"]["expr"], ds_missing)
                 self.assertTrue(res, f"WorkspaceHostCeilingMetricsAbsent failed to fire when {dropped_metric} is absent")
 
-    def test_exact_threshold_boundaries_for_all_eight_threshold_rules(self) -> None:
+        # Dropping the relabelled `node` label from any awscni_* metric MUST also trigger WorkspaceHostCeilingMetricsAbsent
+        # so missing __meta_kubernetes_pod_node_name -> node scrape relabeling cannot silently aggregate across nodes.
+        for unlabelled_metric in (
+            "awscni_assigned_ip_addresses",
+            "awscni_ip_max",
+            "awscni_no_available_ip_addresses",
+        ):
+            with self.subTest(missing_node_label=unlabelled_metric):
+                ds_no_node = [
+                    ALERT_EVAL.TimeSeries(ts.metric, {}, ts.samples) if ts.metric == unlabelled_metric else ts
+                    for ts in ALERT_EVAL.build_healthy_dataset(inst)
+                ]
+                res = ALERT_EVAL.evaluate_promql(rules["WorkspaceHostCeilingMetricsAbsent"]["expr"], ds_no_node)
+                self.assertTrue(
+                    res,
+                    f"WorkspaceHostCeilingMetricsAbsent failed to fire when {unlabelled_metric} lacks node label",
+                )
+
+    def test_exact_threshold_boundaries_for_all_nine_threshold_rules(self) -> None:
         inst = self.nordwerk_doc["installation"]
         rules = {r["alert"]: r for r in self.nordwerk_rule["spec"]["groups"][0]["rules"]}
         prom_prefix = ALERT_EVAL.sanitize_prom_label_prefix(inst["labelPrefix"])
@@ -401,11 +421,58 @@ class InstallationAlertsChartTests(unittest.TestCase):
         self.assertEqual(len(fired_mem), 1)
         self.assertEqual(fired_mem[0].labels.get("resource"), "memory")
 
-        # 4. Subnet free pod IPs: exact 256 silent vs 255 fires
-        for ip_count, should_fire in ((256.0, False), (255.0, True)):
-            ds_ip = [ALERT_EVAL.TimeSeries("aws_vpc_subnet_available_ip_addresses", {"subnet_id": "s1"}, ((1000.0, ip_count),))]
-            res = ALERT_EVAL.evaluate_promql(rules["WorkspaceHostSubnetFreePodIpsLow"]["expr"], ds_ip)
-            self.assertEqual(bool(res), should_fire, f"free_ips={ip_count}")
+        # 4a. Host node VPC CNI ENI pod-IP utilization: exact 0.80 (40/50) silent vs 41/50 fires; zero/missing ip_max safe.
+        for assigned, ip_max, should_fire in (
+            (40.0, 50.0, False),
+            (41.0, 50.0, True),
+            (0.0, 0.0, False),
+            (10.0, 0.0, False),
+        ):
+            ds_ip = [
+                ALERT_EVAL.TimeSeries("awscni_assigned_ip_addresses", {"node": "n1"}, ((1000.0, assigned),)),
+                ALERT_EVAL.TimeSeries("awscni_ip_max", {"node": "n1"}, ((1000.0, ip_max),)),
+            ]
+            res = ALERT_EVAL.evaluate_promql(rules["WorkspaceHostNodePodIpUtilizationHigh"]["expr"], ds_ip)
+            self.assertEqual(bool(res), should_fire, f"assigned={assigned}, ip_max={ip_max}")
+            if should_fire:
+                self.assertEqual(res[0].labels, {"node": "n1"})
+                self.assertAlmostEqual(res[0].value, assigned / ip_max, places=6)
+
+        # Missing awscni_ip_max on a node evaluates cleanly to empty (no division by zero or crash).
+        ds_missing_max = [ALERT_EVAL.TimeSeries("awscni_assigned_ip_addresses", {"node": "n1"}, ((1000.0, 50.0),))]
+        self.assertEqual(
+            ALERT_EVAL.evaluate_promql(rules["WorkspaceHostNodePodIpUtilizationHigh"]["expr"], ds_missing_max),
+            [],
+        )
+
+        # 4b. Host node VPC CNI pod IP exhaustion: flat 0 or flat non-zero or reset-to-zero silent vs any increase > 0 fires.
+        exhaust_rule = rules["WorkspaceHostPodIpExhausted"]
+        self.assertEqual(exhaust_rule["labels"]["severity"], "critical")
+        self.assertEqual(exhaust_rule["for"], "1m")
+        for samples, should_fire, expected_val in (
+            (((730.0, 0.0), (1000.0, 0.0)), False, None),
+            (((730.0, 5.0), (1000.0, 5.0)), False, None),
+            (((730.0, 5.0), (850.0, 5.0), (920.0, 0.0), (1000.0, 0.0)), False, None),
+            (((730.0, 0.0), (1000.0, 1.0)), True, 1.0),
+            (((730.0, 5.0), (850.0, 5.0), (920.0, 0.0), (1000.0, 2.0)), True, 2.0),
+        ):
+            ds_exh = [ALERT_EVAL.TimeSeries("awscni_no_available_ip_addresses", {"node": "n1"}, samples)]
+            res = ALERT_EVAL.evaluate_promql(exhaust_rule["expr"], ds_exh, eval_time=1000.0)
+            self.assertEqual(bool(res), should_fire, f"exhaust_samples={samples}")
+            if should_fire:
+                assert expected_val is not None
+                self.assertEqual(res[0].labels, {"node": "n1"})
+                self.assertAlmostEqual(res[0].value, expected_val, places=6)
+
+        # Ceiling 4 diagnostic contract: awscni_aws_api_error_count MUST NOT appear in any alert expr,
+        # and MUST appear with InsufficientCidrBlocks / InsufficientFreeAddressesInSubnet in Ceiling 4 annotations.
+        for r_name, r_obj in rules.items():
+            self.assertNotIn("awscni_aws_api_error_count", r_obj["expr"], f"{r_name} must not alert on awscni_aws_api_error_count")
+        for c4_name in ("WorkspaceHostNodePodIpUtilizationHigh", "WorkspaceHostPodIpExhausted"):
+            ann_blob = " ".join(rules[c4_name]["annotations"].values())
+            self.assertIn("awscni_aws_api_error_count", ann_blob)
+            self.assertIn("InsufficientCidrBlocks", ann_blob)
+            self.assertIn("InsufficientFreeAddressesInSubnet", ann_blob)
 
         # 5a. Own node pools count: exact 20 silent vs 21 fires
         for pool_count, should_fire in ((20, False), (21, True)):
@@ -510,16 +577,83 @@ class InstallationAlertsChartTests(unittest.TestCase):
         self.assertTrue(any("B1_UNREACHABLE_ARGOCD_BUCKET" in v for v in report_b1.violations))
         self.assertTrue(any("W42_BREACH_NOT_DETECTED_WorkspaceDeliverySyncLagHigh" in v for v in report_b1.violations))
 
-        # Unreachable subnet IP threshold (< 0) with matching metadata still caught by seeded breach test.
-        mutated_b = copy.deepcopy(self.nordwerk_rule)
-        for rule in mutated_b["spec"]["groups"][0]["rules"]:
-            if rule["alert"] == "WorkspaceHostSubnetFreePodIpsLow":
-                rule["expr"] = rule["expr"].replace("< 256", "< 0")
-                rule["labels"]["threshold"] = "0"
-                rule["annotations"]["threshold"] = "0"
-        report_b = ALERT_EVAL.evaluate_seeded_alerts(mutated_b, inst)
-        self.assertFalse(report_b.passed)
-        self.assertTrue(any("W42_BREACH_NOT_DETECTED_WorkspaceHostSubnetFreePodIpsLow" in v for v in report_b.violations))
+        # Unreachable Ceiling 4 utilization threshold (> 1.50) with matching metadata caught by seeded breach test.
+        mutated_u = copy.deepcopy(self.nordwerk_rule)
+        for rule in mutated_u["spec"]["groups"][0]["rules"]:
+            if rule["alert"] == "WorkspaceHostNodePodIpUtilizationHigh":
+                rule["expr"] = rule["expr"].replace("> 0.80", "> 1.50")
+                rule["labels"]["threshold"] = "1.50"
+                rule["annotations"]["threshold"] = "1.50"
+        report_u = ALERT_EVAL.evaluate_seeded_alerts(mutated_u, inst)
+        self.assertFalse(report_u.passed)
+        self.assertTrue(
+            any("W42_BREACH_NOT_DETECTED_WorkspaceHostNodePodIpUtilizationHigh" in v for v in report_u.violations)
+        )
+
+        # Unreachable Ceiling 4 exhaustion threshold (> 100) caught by seeded breach test.
+        mutated_e = copy.deepcopy(self.nordwerk_rule)
+        for rule in mutated_e["spec"]["groups"][0]["rules"]:
+            if rule["alert"] == "WorkspaceHostPodIpExhausted":
+                rule["expr"] = rule["expr"].replace("> 0", "> 100")
+                rule["labels"]["threshold"] = "100"
+                rule["annotations"]["threshold"] = "100"
+        report_e = ALERT_EVAL.evaluate_seeded_alerts(mutated_e, inst)
+        self.assertFalse(report_e.passed)
+        self.assertTrue(
+            any("W42_BREACH_NOT_DETECTED_WorkspaceHostPodIpExhausted" in v for v in report_e.violations)
+        )
+
+        # Planted fault: using awscni_aws_api_error_count in an alert expression MUST be refused.
+        mutated_api_err = copy.deepcopy(self.nordwerk_rule)
+        for rule in mutated_api_err["spec"]["groups"][0]["rules"]:
+            if rule["alert"] == "WorkspaceHostPodIpExhausted":
+                rule["expr"] = 'sum by (node) (increase(awscni_aws_api_error_count{node!=""}[5m])) > 0'
+        report_api_err = ALERT_EVAL.evaluate_seeded_alerts(mutated_api_err, inst)
+        self.assertFalse(report_api_err.passed)
+        self.assertTrue(
+            any("CEILING4_FORBIDDEN_ERROR_COUNTER_WorkspaceHostPodIpExhausted" in v for v in report_api_err.violations)
+        )
+
+        # Planted fault: omitting diagnostic runbook/description references on Ceiling 4 alerts MUST be refused.
+        mutated_diag = copy.deepcopy(self.nordwerk_rule)
+        for rule in mutated_diag["spec"]["groups"][0]["rules"]:
+            if rule["alert"] == "WorkspaceHostPodIpExhausted":
+                rule["annotations"]["description"] = "Pod IP exhausted without diagnostic hint."
+                rule["annotations"].pop("runbook", None)
+        report_diag = ALERT_EVAL.evaluate_seeded_alerts(mutated_diag, inst)
+        self.assertFalse(report_diag.passed)
+        self.assertTrue(
+            any("CEILING4_DIAGNOSTIC_ANNOTATION_WorkspaceHostPodIpExhausted" in v for v in report_diag.violations)
+        )
+
+        # Planted fault (M3): `and` instead of `or` in absent() guard across awscni_* MUST be caught.
+        mutated_and = copy.deepcopy(self.nordwerk_rule)
+        for rule in mutated_and["spec"]["groups"][0]["rules"]:
+            if rule["alert"] == ALERT_EVAL.SIGNAL_HEALTH_ALERT_NAME:
+                rule["expr"] = rule["expr"].replace(
+                    'or absent(awscni_ip_max{node!=""}) or absent(awscni_no_available_ip_addresses{node!=""})',
+                    'or (absent(awscni_ip_max{node!=""}) and absent(awscni_no_available_ip_addresses{node!=""}))',
+                )
+        report_and = ALERT_EVAL.evaluate_seeded_alerts(mutated_and, inst)
+        self.assertFalse(report_and.passed)
+        self.assertTrue(any("CEILING4_SIGNAL_GUARD_INCOMPLETE" in v for v in report_and.violations))
+
+        # Planted fault (M3): stripping `node!=""`, removing `> 0` inside clamp_min, or downgrading severity/for MUST fail.
+        mutated_weak = copy.deepcopy(self.nordwerk_rule)
+        for rule in mutated_weak["spec"]["groups"][0]["rules"]:
+            if rule["alert"] == "WorkspaceHostNodePodIpUtilizationHigh":
+                rule["expr"] = "(max by (node) (awscni_assigned_ip_addresses) / on(node) clamp_min(max by (node) (awscni_ip_max), 1)) > 0.80"
+            if rule["alert"] == "WorkspaceHostPodIpExhausted":
+                rule["expr"] = "sum by (node) (increase(awscni_no_available_ip_addresses[5m])) > 0"
+                rule["labels"]["severity"] = "warning"
+                rule["for"] = "1h"
+        report_weak = ALERT_EVAL.evaluate_seeded_alerts(mutated_weak, inst)
+        self.assertFalse(report_weak.passed)
+        self.assertTrue(any("CEILING4_UTIL_EXPR" in v for v in report_weak.violations))
+        self.assertTrue(any("CEILING4_ZERO_IP_MAX_FALSE_POSITIVE" in v for v in report_weak.violations))
+        self.assertTrue(any("CEILING4_EXHAUST_EXPR" in v for v in report_weak.violations))
+        self.assertTrue(any("CEILING4_EXHAUST_SEVERITY" in v for v in report_weak.violations))
+        self.assertTrue(any("CEILING4_EXHAUST_FOR" in v for v in report_weak.violations))
 
     def test_planted_fault_inverted_comparator_or_syntax_error_or_wrong_ns_fails(self) -> None:
         inst = self.nordwerk_doc["installation"]

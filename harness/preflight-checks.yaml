@@ -330,11 +330,11 @@ checks:
       command: kubectl get daemonset -n kube-system -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.status.numberReady}{"/"}{.status.desiredNumberScheduled}{"\n"}{end}'
       parameters: []
     expectedInvariant: >-
-      Host CNI DaemonSet (e.g. aws-node with enableNetworkPolicy=true and enforcing
-      mode standard/strict, or Cilium with policy enforcement active) is Ready on
-      100% of nodes; this readback verifies CNI agent readiness while live
-      data-plane denial of default-deny ingress/egress NetworkPolicies is
-      confirmed in early probe U8.
+      Host CNI DaemonSet (on AWS EKS, Cilium in AWS VPC CNI chaining mode with
+      aws-node retained for ENI/IPAM and :61678/metrics so W42 Ceiling 4 stays
+      observable) is Ready on 100% of nodes with policy enforcement active; this
+      readback verifies CNI agent readiness while live data-plane denial of
+      default-deny ingress/egress NetworkPolicies is confirmed in early probe U8.
     failureMode:
       severity: blocker
       blocks:
@@ -1088,19 +1088,23 @@ checks:
     expectedInvariant: >-
       Metrics alerting backend serves loaded, non-errored alert rules covering
       all six SPEC.md §10.5 host ceilings (delivery controller memory/sync lag,
-      host API server watch latency, control-plane capacity share, free subnet
-      pod IP count, own node pool count and share of nodes under 50% utilized,
-      and active Stream count) without depending on Zentrale services.
+      host API server watch latency, control-plane capacity share, host node
+      VPC CNI ENI pod-IP utilization and pod-IP exhaustion scraped from chained
+      aws-node :61678/metrics with __meta_kubernetes_pod_node_name -> node
+      relabeling, own node pool count and share of nodes under 50% utilized, and
+      active Stream count) without depending on Zentrale services.
     failureMode:
       severity: high
       blocks:
         - outage-resilience
       symptom: >-
-        Host cluster approaches subnet IP, watch latency, or delivery saturation
-        silently without firing W42 ceiling alarms.
+        Host cluster approaches node pod-IP utilization/exhaustion, watch
+        latency, or delivery saturation silently without firing W42 ceiling
+        alarms.
       remediation: >-
-        Configure Prometheus/Mimir recording and alerting rules for all six
-        SPEC.md §10.5 metrics in factory-iac.
+        Configure Prometheus/Mimir scrape of aws-node :61678/metrics
+        (relabeling __meta_kubernetes_pod_node_name -> node) and alerting rules
+        for all six SPEC.md §10.5 metrics in factory-iac.
     remediationOwner: factory-iac
     vorschlag: true
 
