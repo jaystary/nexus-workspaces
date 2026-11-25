@@ -1,6 +1,6 @@
 //! In-cluster controller runtime (`workspace-controller serve`).
 //!
-//! Feature: WS4a, WS5, WS6, WS7, WS8a, WS8b, WS8c
+//! Feature: WS4a, WS5, WS6, WS7, WS8a, WS8b, WS8c, WS-UX-1
 //!
 //! Coordinates structured JSON stderr logging, direct OpenTelemetry spans (with Mode C graceful
 //! degradation), `/healthz` and `/readyz` HTTP probes, optional HMAC-authenticated Git webhook /
@@ -23,6 +23,7 @@ use workspace_model::config::ControllerConfig;
 use workspace_model::domain::DnsLabel;
 use workspace_model::error::{ErrorClass, ModelError};
 
+use crate::connect::{ConnectConfig, ConnectError, start_kube_connect_server, stop_connect_server};
 use crate::delivery::{DeliveryConfig, DeliveryError, spawn_kube_delivery_reconciler};
 use crate::error::ControllerError;
 use crate::gate::{
@@ -150,6 +151,7 @@ pub struct ServeSubsystemsConfig {
     pub git_gate: Option<GitGateRuntimeConfig>,
     pub quiesce: Option<QuiesceConfig>,
     pub metering: Option<MeteringConfig>,
+    pub connect: Option<ConnectConfig>,
 }
 
 impl ServeSubsystemsConfig {
@@ -330,6 +332,25 @@ impl ServeSubsystemsConfig {
                 }
             })?;
 
+        let connect =
+            ConnectConfig::from_controller_config_and_env(config, &env_lookup).map_err(|err| {
+                tracing::error!(
+                    event = "connect_config_invalid",
+                    error_code = err.code(),
+                    error_class = err.class().as_str(),
+                    detail = %err,
+                );
+                match err {
+                    ConnectError::InvalidConfig { field, reason } => {
+                        ControllerError::Model(ModelError::ConfigInvalid { field, reason })
+                    }
+                    _ => ControllerError::Model(ModelError::ConfigInvalid {
+                        field: "connect",
+                        reason: "invalid connect page configuration",
+                    }),
+                }
+            })?;
+
         // Fail closed at startup when Git/Gate kernel mode contradicts WS8b quiesce or WS8c
         // metering kernel settings so mismatched standalone/kernel deployments never silently drop
         // K4 verification or strand PRs in error state.
@@ -459,6 +480,7 @@ impl ServeSubsystemsConfig {
             git_gate,
             quiesce,
             metering,
+            connect,
         })
     }
 
@@ -513,6 +535,9 @@ impl ServeSubsystemsConfig {
         }
         if self.metering.is_some() {
             names.push("metering");
+        }
+        if self.connect.is_some() {
+            names.push("connect");
         }
         names
     }
@@ -786,6 +811,7 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
             .is_some_and(|g| g.kernel_gate.is_some()),
         quiesce = subsystems.quiesce.is_some(),
         metering = subsystems.metering.is_some(),
+        connect = subsystems.connect.is_some(),
     );
 
     let client = tokio::select! {
@@ -893,10 +919,33 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
         None => None,
     };
 
+    let connect_handle = match subsystems.connect {
+        Some(cfg) => {
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let server = start_kube_connect_server(client.clone(), cfg, stop_rx)
+                .await
+                .map_err(|err| {
+                    tracing::error!(
+                        event = "connect_server_init_failed",
+                        error_code = err.code(),
+                        error_class = err.class().as_str(),
+                        detail = %err,
+                    );
+                    ControllerError::RuntimeInitFailed
+                })?;
+            Some((stop_tx, server))
+        }
+        None => None,
+    };
+
     let webhook_stop_on_signal = webhook_handle.as_ref().map(|(tx, _)| tx.clone());
+    let connect_stop_on_signal = connect_handle.as_ref().map(|(tx, _)| tx.clone());
     let combined_shutdown = async move {
         shutdown_fut.await;
         if let Some(tx) = webhook_stop_on_signal {
+            let _ = tx.send(true);
+        }
+        if let Some(tx) = connect_stop_on_signal {
             let _ = tx.send(true);
         }
     };
@@ -911,6 +960,7 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
         probe_state,
     )
     .await;
+    stop_connect_server(connect_handle, Duration::from_secs(2)).await;
     stop_webhook_server(webhook_handle, Duration::from_secs(2)).await;
     serve_result
 }

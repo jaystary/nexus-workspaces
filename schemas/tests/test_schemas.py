@@ -2381,6 +2381,96 @@ class SchemaSuiteTest(unittest.TestCase):
                 errs = list(adapter_validator.iter_errors(doc))
                 self.assertTrue(errs, f"expected adapter.schema.json to reject case `{label}`")
 
+    def test_connect_section_boundaries_standalone_and_kernel(self) -> None:
+        # Optional `installation.connect` works identically in standalone (`core` omitted) and kernel modes,
+        # while existing fixtures omitting `connect` stay untouched and valid.
+        for fixture_name in ("standalone", "nordwerk"):
+            base_doc = load_yaml(FIXTURES_DIR / fixture_name / "installation.yaml")
+            self.assertNotIn("connect", base_doc["installation"])
+
+            with self.subTest(fixture=fixture_name, case="minimal-client-id"):
+                valid_min = copy.deepcopy(base_doc)
+                valid_min["installation"]["connect"] = {"clientId": "workspace-connect"}
+                self.assertEqual(
+                    list(self.validators["installation.schema.json"].iter_errors(valid_min)),
+                    [],
+                )
+
+            with self.subTest(fixture=fixture_name, case="full-fields"):
+                valid_full = copy.deepcopy(base_doc)
+                domain = base_doc["installation"]["entry"]["domain"]
+                valid_full["installation"]["connect"] = {
+                    "clientId": "workspace-connect-01",
+                    "hostname": f"portal.{domain}",
+                    "entryPort": 8443,
+                    "identityGroupUrlTemplate": "https://idp.example.org/groups/{factory}/{stream}?role={role}#g={group}",
+                }
+                if fixture_name == "nordwerk":
+                    valid_full["installation"]["connect"]["rightsFile"] = "enterprise/nordwerk.yaml"
+                self.assertEqual(
+                    list(self.validators["installation.schema.json"].iter_errors(valid_full)),
+                    [],
+                )
+
+        sa_doc = load_yaml(FIXTURES_DIR / "standalone" / "installation.yaml")
+        for label, bad_connect in (
+            ("explicit-null", None),
+            ("empty-object", {}),
+            ("missing-client-id", {"hostname": "connect.streams.meridian.example.org"}),
+            ("empty-client-id", {"clientId": ""}),
+            ("client-id-with-space", {"clientId": "bad client"}),
+            ("unknown-key", {"clientId": "workspace-connect", "extra": True}),
+            ("client-secret-inline", {"clientId": "workspace-connect", "clientSecret": "nope"}),
+            ("hostname-single-label", {"clientId": "workspace-connect", "hostname": "connect"}),
+            ("hostname-uppercase", {"clientId": "workspace-connect", "hostname": "Connect.example.org"}),
+            ("entry-port-zero", {"clientId": "workspace-connect", "entryPort": 0}),
+            ("entry-port-65536", {"clientId": "workspace-connect", "entryPort": 65536}),
+            ("entry-port-string", {"clientId": "workspace-connect", "entryPort": "443"}),
+            ("rights-file-streams", {"clientId": "workspace-connect", "rightsFile": "streams/alpha.yaml"}),
+            ("rights-file-traversal", {"clientId": "workspace-connect", "rightsFile": "enterprise/../secret.yaml"}),
+            ("rights-file-uppercase", {"clientId": "workspace-connect", "rightsFile": "enterprise/Nordwerk.yaml"}),
+            (
+                "group-url-http",
+                {
+                    "clientId": "workspace-connect",
+                    "identityGroupUrlTemplate": "http://idp.example.org/groups/{stream}",
+                },
+            ),
+            (
+                "group-url-javascript",
+                {
+                    "clientId": "workspace-connect",
+                    "identityGroupUrlTemplate": "javascript:alert(1)",
+                },
+            ),
+            (
+                "group-url-userinfo",
+                {
+                    "clientId": "workspace-connect",
+                    "identityGroupUrlTemplate": "https://user:pass@idp.example.org/groups/{stream}",
+                },
+            ),
+            (
+                "group-url-whitespace",
+                {
+                    "clientId": "workspace-connect",
+                    "identityGroupUrlTemplate": "https://idp.example.org/groups/ {stream}",
+                },
+            ),
+            (
+                "group-url-single-quote",
+                {
+                    "clientId": "workspace-connect",
+                    "identityGroupUrlTemplate": "https://idp.example.org/groups/'{stream}'",
+                },
+            ),
+        ):
+            with self.subTest(bad_connect=label):
+                mutated = copy.deepcopy(sa_doc)
+                mutated["installation"]["connect"] = bad_connect
+                errs = list(self.validators["installation.schema.json"].iter_errors(mutated))
+                self.assertTrue(errs, f"expected rejection for installation.connect={label}")
+
 
 if __name__ == "__main__":
     unittest.main()

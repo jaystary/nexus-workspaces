@@ -2113,6 +2113,7 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
+ "percent-encoding",
  "rustls",
  "serde",
  "serde_json",

@@ -756,6 +756,39 @@
             }
           }
         },
+        "connect": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Optional self-service Stream connect page behind installation.entry (SPEC.md section 5.8, WS-UX-1). Omitted by default with zero drift in standalone or kernel-integrated installations.",
+          "required": [
+            "clientId"
+          ],
+          "properties": {
+            "clientId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9._:@/-]+$",
+              "description": "Dedicated OIDC client ID at installation.identity.issuer used by oauth2-proxy (distinct from controller.identityClientId and stream-<name>[-login])."
+            },
+            "hostname": {
+              "$ref": "#/$defs/qualifiedDnsName",
+              "description": "Optional DNS hostname behind installation.entry.gateway serving the connect page (defaults to connect.<entry.domain>; must equal <dnsLabel>.<entry.domain>)."
+            },
+            "entryPort": {
+              "$ref": "#/$defs/portNumber",
+              "description": "Optional external HTTPS port of installation.entry embedded in downloaded kubeconfigs (defaults to 443)."
+            },
+            "rightsFile": {
+              "$ref": "#/$defs/connectRightsFile",
+              "description": "Optional declaration-repository relative path (enterprise/<enterprise>.yaml) linked at main for usesKernel: true Streams' role rights and memberships (standalone/usesKernel: false Streams link directly to streams/<stream>.yaml)."
+            },
+            "identityGroupUrlTemplate": {
+              "$ref": "#/$defs/identityGroupUrlTemplate",
+              "description": "Optional https:// URL template (placeholders {factory}, {stream}, {role}, {group}) overriding the per-Stream identity-service group link for non-Keycloak IdPs (W18)."
+            }
+          }
+        },
         "labelPrefix": {
           "$ref": "#/$defs/qualifiedDnsName"
         }
@@ -1007,6 +1040,18 @@
       "minLength": 9,
       "maxLength": 2048,
       "pattern": "^(?:https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*|http://(?:localhost|127\\.0\\.0\\.1|\\[::1\\]))(?::(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(?:/(?:(?:[A-Za-z0-9_~:+-][A-Za-z0-9._~:+-]*|\\.[A-Za-z0-9_~:+-][A-Za-z0-9._~:+-]*|\\.\\.[A-Za-z0-9._~:+-]+)(?:/(?:[A-Za-z0-9_~:+-][A-Za-z0-9._~:+-]*|\\.[A-Za-z0-9_~:+-][A-Za-z0-9._~:+-]*|\\.\\.[A-Za-z0-9._~:+-]+))*/?)?)?$"
+    },
+    "connectRightsFile": {
+      "type": "string",
+      "minLength": 17,
+      "maxLength": 79,
+      "pattern": "^enterprise/[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?\\.yaml$"
+    },
+    "identityGroupUrlTemplate": {
+      "type": "string",
+      "minLength": 9,
+      "maxLength": 2048,
+      "pattern": "^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*(?::(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(?:/(?:[A-Za-z0-9._~:@!$&()*+,;=%/-]|\\{(?:factory|stream|role|group)\\})*)?(?:\\?(?:[A-Za-z0-9._~:@!$&()*+,;=%/?-]|\\{(?:factory|stream|role|group)\\})*)?(?:#(?:[A-Za-z0-9._~:@!$&()*+,;=%/?-]|\\{(?:factory|stream|role|group)\\})*)?$"
     },
     "urlPath": {
       "type": "string",

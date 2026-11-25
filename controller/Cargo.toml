@@ -18,6 +18,7 @@ kube = { version = "=5.1.0", default-features = false, features = ["client", "co
 opentelemetry = { version = "=0.33.1", default-features = false, features = ["trace"] }
 opentelemetry-otlp = { version = "=0.33.1", default-features = false, features = ["trace", "http-proto", "hyper-client"] }
 opentelemetry_sdk = { version = "=0.33.1", default-features = false, features = ["trace", "rt-tokio", "experimental_trace_batch_span_processor_with_async_runtime"] }
+percent-encoding = { version = "=2.3.2", default-features = false, features = ["alloc"] }
 rustls = { version = "=0.23.46", default-features = false, features = ["aws_lc_rs", "std"] }
 saphyr-parser = { version = "=0.3.4", default-features = false }
 serde = { version = "=1.0.229", default-features = false, features = ["std", "derive"] }

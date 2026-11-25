@@ -206,3 +206,43 @@ controller:
     metricsIngressFrom: []
     gitEgress: []
     metricsQueryEgress: []
+
+# Feature: WS-UX-1
+# Chart-level deployment settings for the optional self-service Stream connect page (SPEC.md §5.8).
+# Completely inert when `installation.connect` is omitted (zero extra manifests, zero drift).
+# When enabled, `oauth2-proxy` runs as a `PodSecurity: restricted` sidecar container inside
+# `Deployment/workspace-controller` (sharing replicas, PDB, scheduling, and identity egress), while
+# `workspace-controller` binds its connect listener strictly to pod loopback `127.0.0.1:<controllerPort>`.
+connect:
+  # Loopback-only internal read-only connect HTTP listener port on `workspace-controller` (`127.0.0.1:<controllerPort>`).
+  controllerPort: 8082
+  # Listening HTTP port on the co-located `oauth2-proxy` sidecar container behind `installation.entry.gateway`.
+  proxyPort: 4180
+  proxy:
+    image:
+      # Defaults to `<installation.registry.url host/path>/oauth2-proxy/oauth2-proxy` when empty.
+      repository: ""
+      tag: "v7.15.6"
+      # Pinned multi-arch OCI index digest for quay.io/oauth2-proxy/oauth2-proxy:v7.15.6 (deps.txt).
+      digest: "sha256:c3415e8660af553f5e18f5d90db050614c02493c0ac6260ac59442f6d9b12048"
+      pullPolicy: IfNotPresent
+    # Bounded browser session cookie lifetime (15m matching the 900s human token ceiling; Vorschlag).
+    cookieExpire: "15m"
+    # Optional Gateway listener sectionName on `installation.entry.gateway` for HTTPRoute/workspace-connect.
+    gatewaySectionName: ""
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+        ephemeral-storage: 32Mi
+      limits:
+        cpu: 250m
+        memory: 256Mi
+        ephemeral-storage: 64Mi
+  # Kubernetes Secret in `installation.controller.namespace` holding oauth2-proxy's OIDC
+  # `client-secret` and 32-byte `cookie-secret` (mounted read-only ONLY on the oauth2-proxy sidecar,
+  # mode 0440; zero secret literals).
+  credentialsSecret:
+    name: workspace-connect-oauth2
+    clientSecretKey: client-secret
+    cookieSecretKey: cookie-secret

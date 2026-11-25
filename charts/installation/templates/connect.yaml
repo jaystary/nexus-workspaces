@@ -1,0 +1,80 @@
+{{- /*
+Feature: WS-UX-1
+Optional self-service Stream connect page routing behind `installation.entry.gateway` (SPEC.md §5.8):
+  - `Service/workspace-connect` (`ClusterIP`) selecting `Deployment/workspace-controller` pods and
+    targeting the co-located `oauth2-proxy` sidecar port (`connect-proxy`, default `4180`)
+  - `HTTPRoute/workspace-connect` attaching `<connect.hostname>` (default `connect.<entry.domain>`)
+    to `installation.entry.gateway`
+`oauth2-proxy` runs as a `PodSecurity: restricted` sidecar inside `Deployment/workspace-controller`
+forwarding solely over pod loopback (`http://127.0.0.1:<connect.controllerPort>`) and sharing the
+controller pod's least-privilege `installation.identity` egress and `CiliumNetworkPolicy` L7 DNS
+rules (one trust boundary, zero separate proxy Deployment or PDB).
+Completely omitted when `installation.connect` is absent (zero standalone or kernel drift).
+*/ -}}
+{{- $hasConnect := eq (include "installation.hasConnect" .) "true" -}}
+{{- if $hasConnect -}}
+{{- include "installation.validateConnectChartValues" . -}}
+{{- $inst := .Values.installation -}}
+{{- $connVals := .Values.connect | default dict -}}
+{{- $proxyCfg := $connVals.proxy | default dict -}}
+{{- $ctrlNs := required "installation.controller.namespace is required" $inst.controller.namespace -}}
+{{- include "installation.validateDnsLabel" (dict "name" "installation.controller.namespace" "value" $ctrlNs) -}}
+{{- $proxyPort := int (include "installation.connectProxyPort" .) -}}
+{{- $connectHost := include "installation.connectHostname" . -}}
+{{- $gwSectionName := $proxyCfg.gatewaySectionName | default "" -}}
+{{- $entryGw := required "installation.entry.gateway is required" $inst.entry.gateway -}}
+{{- $gwParts := splitList "/" (toString $entryGw) -}}
+{{- if or (ne (len $gwParts) 2) (empty (index $gwParts 0)) (empty (index $gwParts 1)) -}}
+  {{- fail (printf "installation.entry.gateway must be namespace/name, got %q" $entryGw) -}}
+{{- end -}}
+{{- $entryGwNs := index $gwParts 0 -}}
+{{- $entryGwName := index $gwParts 1 -}}
+{{- include "installation.validateDnsLabel" (dict "name" "installation.entry.gateway namespace" "value" $entryGwNs) -}}
+{{- include "installation.validateDnsLabel" (dict "name" "installation.entry.gateway name" "value" $entryGwName) -}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: workspace-connect
+  namespace: {{ $ctrlNs | quote }}
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+    app.kubernetes.io/component: workspace-controller
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "installation.effectiveControllerSelectorYaml" . | nindent 4 }}
+  ports:
+    - name: http
+      protocol: TCP
+      port: {{ $proxyPort }}
+      targetPort: connect-proxy
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: workspace-connect
+  namespace: {{ $ctrlNs | quote }}
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+    app.kubernetes.io/component: workspace-controller
+spec:
+  parentRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: {{ $entryGwName | quote }}
+      namespace: {{ $entryGwNs | quote }}
+      {{- if not (empty $gwSectionName) }}
+      sectionName: {{ $gwSectionName | quote }}
+      {{- end }}
+  hostnames:
+    - {{ $connectHost | quote }}
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      backendRefs:
+        - name: workspace-connect
+          port: {{ $proxyPort }}
+{{- end -}}

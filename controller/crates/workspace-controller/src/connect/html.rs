@@ -1,0 +1,673 @@
+//! Strictly escaped, zero-JavaScript, zero-external-CDN HTML5 renderer for the read-only Stream
+//! connect page (`SPEC.md` §5.8, `WS-UX-1`).
+//!
+//! Feature: WS-UX-1
+//!
+//! Renders ONLY the Streams authorized by the caller's verified groups, with:
+//! - Stream name, lifecycle state, access tier, entry host, and access group path,
+//! - Copy-ready `kubectl` connect command (one-click `user-select: all`, zero JavaScript),
+//! - Downloadable `kubelogin` kubeconfig link (`/kubeconfig/<stream>`),
+//! - Owner's 2026-11-25 two read-only links per Stream:
+//!   (a) Identity group link (Keycloak realm groups console), and
+//!   (b) Rights file link (`main` branch of `git.declarationRepo`).
+//!
+//! Lists zero members and joins nothing (`nexus-enterprise#14`). Styled strictly with the dark v3
+//! design tokens, chip forms, and button forms copied from Werkbank (`nexus-enterprise`).
+
+use workspace_model::domain::{AccessMode, Lifecycle};
+
+use crate::connect::links::{RightsFileLink, validate_safe_https_link};
+
+/// View model for one authorized Stream row rendered on the connect page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamConnectCard {
+    pub name: String,
+    pub lifecycle: Lifecycle,
+    pub access: AccessMode,
+    pub uses_kernel: bool,
+    pub entry_host: String,
+    pub server_url: String,
+    pub login_client_id: String,
+    pub access_group: String,
+    pub connect_command: String,
+    pub kubeconfig_filename: String,
+    pub kubeconfig_path: String,
+    pub identity_group_url: Option<String>,
+    pub rights_file_link: Option<RightsFileLink>,
+}
+
+/// Top-level page view model rendered into self-contained HTML5.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectPageView {
+    pub installation_name: String,
+    pub factory_name: String,
+    pub connect_hostname: String,
+    pub identity_issuer: String,
+    pub caller_display_name: String,
+    pub has_custom_identity_ca: bool,
+    pub streams: Vec<StreamConnectCard>,
+}
+
+/// Strict Content-Security-Policy blocking scripts, external assets, frames, forms, and base overrides.
+pub const CONNECT_HTML_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+/// Escapes all HTML special characters (`&`, `<`, `>`, `"`, `'`) for safe element and attribute
+/// interpolation.
+#[must_use]
+pub fn escape_html(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Renders the self-contained dark-v3 HTML5 Stream connect page.
+#[must_use]
+pub fn render_connect_page_html(view: &ConnectPageView) -> String {
+    let inst = escape_html(&view.installation_name);
+    let factory = escape_html(&view.factory_name);
+    let host = escape_html(&view.connect_hostname);
+    let issuer = escape_html(&view.identity_issuer);
+    let caller = escape_html(&view.caller_display_name);
+    let count = view.streams.len();
+
+    let mut html = String::with_capacity(6144 + count * 1536);
+    html.push_str(
+        "<!DOCTYPE html>\n<html lang=\"en\" data-theme=\"dark\">\n<head>\n<meta charset=\"utf-8\">\n",
+    );
+    html.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n");
+    html.push_str("<title>");
+    html.push_str(&inst);
+    html.push_str(" &middot; Connect</title>\n<style>\n");
+    html.push_str(CONNECT_PAGE_CSS);
+    html.push_str("\n</style>\n</head>\n<body>\n");
+
+    html.push_str("<header class=\"topbar\">\n<div class=\"wrap topbar-inner\">\n<div class=\"topbar-title\">\n");
+    html.push_str("<h1>");
+    html.push_str(&inst);
+    html.push_str(" <span class=\"muted-sep\">&middot;</span> Connect</h1>\n");
+    html.push_str("<p class=\"subtitle\">Factory <code>");
+    html.push_str(&factory);
+    html.push_str("</code> &middot; Short-lived per-Stream OIDC tokens (&le; 900 s, PKCE S256) via <code>kubectl oidc-login</code>. Zero static tokens or private keys.</p>\n");
+    html.push_str("</div>\n<div class=\"user-pill\">\n");
+    html.push_str("<span class=\"user-label\">Signed in</span>\n");
+    html.push_str("<span class=\"user-name\">");
+    html.push_str(&caller);
+    html.push_str("</span>\n");
+    html.push_str("</div>\n</div>\n</header>\n");
+
+    html.push_str("<main class=\"wrap\">\n");
+    html.push_str("<section class=\"mb-karte quickstart\" aria-label=\"How to connect\">\n");
+    html.push_str("<div class=\"qs-title\">How to connect</div>\n");
+    html.push_str("<ol class=\"qs-steps\">\n");
+    html.push_str("<li>Download a Stream's kubeconfig below (contains only the public virtual cluster CA and <code>kubectl oidc-login</code> exec settings).</li>\n");
+    html.push_str("<li>Click the connect command to select it and run it in your terminal (requires <code>kubectl</code> and <code>int128/kubelogin</code>).</li>\n");
+    html.push_str("<li>Complete browser sign-in once per Stream client (<code>stream-&lt;name&gt;-login</code>); subsequent commands renew tokens automatically.</li>\n");
+    html.push_str("</ol>\n");
+    html.push_str("<div class=\"qs-meta\">");
+    html.push_str("<span><strong>Host:</strong> <code class=\"fx-code\">");
+    html.push_str(&host);
+    html.push_str("</code></span>");
+    html.push_str("<span><strong>Issuer:</strong> <code class=\"fx-code\">");
+    html.push_str(&issuer);
+    html.push_str("</code></span>");
+    if view.has_custom_identity_ca {
+        html.push_str("<span><strong>Private Issuer CA:</strong> embedded in kubeconfig</span>");
+    }
+    html.push_str("</div>\n</section>\n");
+
+    html.push_str(
+        "<div class=\"section-head\">\n<h2>Accessible Streams</h2>\n<span class=\"fx-chip fx-num\">",
+    );
+    html.push_str(&count.to_string());
+    if count == 1 {
+        html.push_str(" Stream");
+    } else {
+        html.push_str(" Streams");
+    }
+    html.push_str("</span>\n</div>\n");
+
+    if view.streams.is_empty() {
+        html.push_str("<section class=\"empty-state\">\n");
+        html.push_str("<h3>No accessible Streams</h3>\n");
+        html.push_str("<p>Your signed-in groups do not currently grant access to any non-detached Stream in Factory <code class=\"fx-code\">");
+        html.push_str(&factory);
+        html.push_str("</code>. Ask a Stream lead or administrator to add you to the Stream's group in the identity service.</p>\n");
+        html.push_str("</section>\n");
+    } else {
+        html.push_str("<div class=\"stream-grid\">\n");
+        for card in &view.streams {
+            render_stream_card(&mut html, card);
+        }
+        html.push_str("</div>\n");
+    }
+
+    html.push_str("</main>\n");
+    html.push_str("<footer class=\"wrap footer\">\n");
+    html.push_str("Read-only connect endpoint &middot; Shows only Streams granted by your verified groups &middot; Lists no members and serves no tokens or private keys.\n");
+    html.push_str("</footer>\n</body>\n</html>\n");
+    html
+}
+
+fn render_stream_card(html: &mut String, card: &StreamConnectCard) {
+    let name = escape_html(&card.name);
+    let entry_host = escape_html(&card.entry_host);
+    let server_url = escape_html(&card.server_url);
+    let client_id = escape_html(&card.login_client_id);
+    let group = escape_html(&card.access_group);
+    let cmd = escape_html(&card.connect_command);
+    let filename = escape_html(&card.kubeconfig_filename);
+    let state_tone = match card.lifecycle {
+        Lifecycle::Active => Some("accent"),
+        Lifecycle::Draining => Some("attention"),
+        Lifecycle::Sleeping | Lifecycle::Detached => None,
+    };
+    let state_text = card.lifecycle.as_str();
+    let access_text = card.access.as_str();
+    let access_desc = match card.access {
+        AccessMode::Admin => "cluster-admin inside virtual cluster",
+        AccessMode::Gitops => "read-only view inside virtual cluster (changes via Git)",
+    };
+
+    html.push_str("<article class=\"mb-karte stream-card\" data-stream=\"");
+    html.push_str(&name);
+    html.push_str("\">\n<div class=\"card-head\">\n<div class=\"stream-title-row\">\n");
+    html.push_str("<h3 class=\"stream-name\">");
+    html.push_str(&name);
+    html.push_str("</h3>\n");
+    if let Some(tone) = state_tone {
+        html.push_str("<span class=\"fx-chip\" data-tone=\"");
+        html.push_str(tone);
+        html.push_str("\">");
+    } else {
+        html.push_str("<span class=\"fx-chip\">");
+    }
+    html.push_str(state_text);
+    html.push_str("</span>\n<span class=\"fx-chip\" title=\"");
+    html.push_str(access_desc);
+    html.push_str("\">");
+    html.push_str(access_text);
+    html.push_str("</span>\n");
+    if card.uses_kernel {
+        html.push_str("<span class=\"fx-chip\">kernel</span>\n");
+    } else {
+        html.push_str("<span class=\"fx-chip\">standalone</span>\n");
+    }
+    html.push_str("</div>\n");
+
+    if is_safe_relative_kubeconfig_path(&card.kubeconfig_path) {
+        html.push_str("<a class=\"fx-btn\" data-variant=\"primary\" href=\"");
+        html.push_str(&escape_html(&card.kubeconfig_path));
+        html.push_str("\" download=\"");
+        html.push_str(&filename);
+        html.push_str("\">Download kubeconfig</a>\n");
+    }
+    html.push_str("</div>\n");
+
+    if card.lifecycle == Lifecycle::Sleeping {
+        html.push_str("<div class=\"notice notice-sleep\">This Stream is currently <strong>sleeping</strong> (virtual control plane scaled to 0). Waking happens only through a declaration pull request.</div>\n");
+    } else if card.lifecycle == Lifecycle::Draining {
+        html.push_str("<div class=\"notice notice-drain\">This Stream is currently <strong>draining</strong>; existing work is finishing before sleep or detach.</div>\n");
+    }
+
+    html.push_str("<dl class=\"meta-grid\">\n");
+    html.push_str("<div><dt>Entry host</dt><dd><code class=\"fx-code\">");
+    html.push_str(&entry_host);
+    html.push_str("</code></dd></div>\n");
+    html.push_str("<div><dt>API endpoint</dt><dd><code class=\"fx-code\">");
+    html.push_str(&server_url);
+    html.push_str("</code></dd></div>\n");
+    html.push_str("<div><dt>OIDC client</dt><dd><code class=\"fx-code\">");
+    html.push_str(&client_id);
+    html.push_str("</code></dd></div>\n");
+    html.push_str("<div><dt>Access group</dt><dd><code class=\"fx-code\">");
+    html.push_str(&group);
+    html.push_str("</code></dd></div>\n");
+    html.push_str("</dl>\n");
+
+    html.push_str("<div class=\"cmd-block\">\n<div class=\"cmd-label\">Copy-ready connect command <span class=\"cmd-hint\">(click command to select)</span></div>\n");
+    html.push_str("<pre class=\"cmd\"><code class=\"fx-code\">");
+    html.push_str(&cmd);
+    html.push_str("</code></pre>\n</div>\n");
+
+    html.push_str("<div class=\"links-row\" aria-label=\"Permissions and rights links\">\n");
+    if let Some(ref id_url) = card.identity_group_url
+        && let Some(safe_url) = validate_safe_https_link(id_url)
+    {
+        html.push_str("<a class=\"ar-beleg\" href=\"");
+        html.push_str(&escape_html(&safe_url));
+        html.push_str("\" target=\"_blank\" rel=\"noopener noreferrer\">");
+        html.push_str("<span class=\"link-tag\">Identity group</span>");
+        html.push_str("<span>Open group in identity service (<code class=\"fx-code\">");
+        html.push_str(&group);
+        html.push_str("</code>) &nearr;</span></a>\n");
+    }
+    if let Some(ref rf) = card.rights_file_link
+        && let Some(safe_url) = validate_safe_https_link(&rf.url)
+    {
+        html.push_str("<a class=\"ar-beleg\" href=\"");
+        html.push_str(&escape_html(&safe_url));
+        html.push_str("\" target=\"_blank\" rel=\"noopener noreferrer\">");
+        html.push_str("<span class=\"link-tag\">Rights file</span>");
+        html.push_str("<span>View <code class=\"fx-code\">");
+        html.push_str(&escape_html(&rf.repo_path));
+        html.push_str("</code> at <code class=\"fx-code\">main</code> &nearr;</span></a>\n");
+    }
+    html.push_str("</div>\n</article>\n");
+}
+
+fn is_safe_relative_kubeconfig_path(path: &str) -> bool {
+    let Some(stream_part) = path.strip_prefix("/kubeconfig/") else {
+        return false;
+    };
+    !stream_part.is_empty()
+        && stream_part
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+const CONNECT_PAGE_CSS: &str = r#"/* Dark v3 tokens, chips, and buttons from jaystary/nexus-enterprise@9cbaae07f54916ce223f2faef158813235ab5bfc: apps/werkbank/src/theme/{tokens.css,base.css,werkbank.css}. */
+:root {
+  --db-adaptive-bg-basic-level-1-default: #121212;
+  --db-adaptive-bg-basic-level-2-default: #181818;
+  --db-adaptive-bg-basic-level-3-default: #202020;
+  --db-adaptive-bg-basic-transparent-hovered: rgba(255, 255, 255, .04);
+  --db-adaptive-on-bg-basic-emphasis-100-default: #FAFAFA;
+  --db-adaptive-on-bg-basic-emphasis-90-default: #E4E4E4;
+  --db-adaptive-on-bg-basic-emphasis-80-default: #BDBDBD;
+  --db-adaptive-on-bg-basic-emphasis-70-default: #9E9E9E;
+  --db-adaptive-on-bg-basic-emphasis-60-default: #5C5C5C;
+  --db-adaptive-on-bg-basic-emphasis-50-default: #2A2A2A;
+  --db-adaptive-on-bg-basic-emphasis-40-default: #222222;
+  --fx-accent: #3FA9A1;
+  --fx-accent-soft: rgba(63, 169, 161, .14);
+  --fx-on-accent: #06110F;
+  --fx-link: #9CDCD6;
+  --fx-attention: #FF8A3D;
+  --fx-attention-soft: rgba(255, 138, 61, .13);
+  --fx-critical: #F25563;
+  --fx-critical-soft: rgba(242, 85, 99, .13);
+  --fx-font: "Inter", ui-sans-serif, system-ui, sans-serif;
+  --fx-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --fx-radius: 10px;
+  --fx-radius-sm: 8px;
+  color-scheme: dark;
+  box-sizing: border-box;
+}
+*, *::before, *::after { box-sizing: inherit; }
+body {
+  margin: 0;
+  background: var(--db-adaptive-bg-basic-level-1-default);
+  color: var(--db-adaptive-on-bg-basic-emphasis-100-default);
+  font-family: var(--fx-font);
+  font-size: 16px;
+  line-height: 1.5;
+  font-optical-sizing: auto;
+  letter-spacing: -.005em;
+  -webkit-font-smoothing: antialiased;
+  font-feature-settings: "cv11";
+}
+a { color: var(--fx-link); text-underline-offset: 3px; }
+code, pre, .fx-code { font-family: var(--fx-mono); font-size: 13.5px; }
+:focus-visible { outline: 2px solid var(--fx-accent); outline-offset: 2px; border-radius: 6px; }
+.fx-num { font-variant-numeric: tabular-nums; }
+.wrap {
+  max-width: 1020px;
+  margin: 0 auto;
+  padding: 0 28px;
+}
+.topbar {
+  background: var(--db-adaptive-bg-basic-level-2-default);
+  border-bottom: 1px solid var(--db-adaptive-on-bg-basic-emphasis-50-default);
+  padding: 20px 0 18px;
+}
+.topbar-inner {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 20px;
+  flex-wrap: wrap;
+}
+.topbar-title { flex: 1 1 520px; min-width: 0; }
+.topbar h1 {
+  margin: 0;
+  font-size: 24px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  line-height: 1.2;
+}
+.muted-sep { color: var(--db-adaptive-on-bg-basic-emphasis-60-default); font-weight: 400; }
+.subtitle {
+  margin: 8px 0 0;
+  font-size: 14.5px;
+  color: var(--db-adaptive-on-bg-basic-emphasis-80-default);
+}
+.subtitle code {
+  background: var(--db-adaptive-bg-basic-level-3-default);
+  border: 1px solid var(--db-adaptive-on-bg-basic-emphasis-40-default);
+  padding: 1px 6px;
+  border-radius: 5px;
+  color: var(--db-adaptive-on-bg-basic-emphasis-90-default);
+}
+.user-pill {
+  background: var(--db-adaptive-bg-basic-level-1-default);
+  border: 1px solid var(--db-adaptive-on-bg-basic-emphasis-50-default);
+  border-radius: var(--fx-radius-sm);
+  padding: 8px 14px;
+  text-align: right;
+  min-width: 168px;
+}
+.user-label {
+  display: block;
+  font-size: 12px;
+  color: var(--db-adaptive-on-bg-basic-emphasis-70-default);
+}
+.user-name {
+  font-size: 15px;
+  font-weight: 500;
+  color: var(--db-adaptive-on-bg-basic-emphasis-100-default);
+}
+main.wrap { padding-top: 22px; padding-bottom: 32px; }
+.mb-karte {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 18px 20px;
+  border-radius: var(--fx-radius);
+  border: 1px solid var(--db-adaptive-on-bg-basic-emphasis-50-default);
+  background: var(--db-adaptive-bg-basic-level-2-default);
+}
+.quickstart { margin-bottom: 24px; gap: 10px; }
+.qs-title {
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--db-adaptive-on-bg-basic-emphasis-80-default);
+}
+.qs-steps {
+  margin: 0;
+  padding-left: 20px;
+  font-size: 15px;
+  color: var(--db-adaptive-on-bg-basic-emphasis-90-default);
+}
+.qs-steps li { margin: 4px 0; }
+.qs-steps code {
+  background: var(--db-adaptive-bg-basic-level-3-default);
+  border: 1px solid var(--db-adaptive-on-bg-basic-emphasis-40-default);
+  padding: 1px 6px;
+  border-radius: 5px;
+  color: var(--db-adaptive-on-bg-basic-emphasis-100-default);
+}
+.qs-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 20px;
+  padding-top: 10px;
+  border-top: 1px solid var(--db-adaptive-on-bg-basic-emphasis-40-default);
+  font-size: 13.5px;
+  color: var(--db-adaptive-on-bg-basic-emphasis-80-default);
+}
+.qs-meta strong { font-weight: 500; color: var(--db-adaptive-on-bg-basic-emphasis-70-default); }
+.qs-meta code { color: var(--db-adaptive-on-bg-basic-emphasis-100-default); }
+.section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+.section-head h2 {
+  margin: 0;
+  font-size: 19px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+.stream-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.stream-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.stream-name {
+  margin: 0 4px 0 0;
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+}
+.fx-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid var(--db-adaptive-on-bg-basic-emphasis-50-default);
+  font-size: 14px;
+  font-weight: 500;
+  white-space: nowrap;
+  color: var(--db-adaptive-on-bg-basic-emphasis-90-default);
+}
+.fx-chip[data-tone="attention"] {
+  color: var(--db-adaptive-on-bg-basic-emphasis-100-default);
+  background: var(--fx-attention-soft);
+  border-color: transparent;
+}
+.fx-chip[data-tone="accent"] {
+  color: var(--fx-accent);
+  background: var(--fx-accent-soft);
+  border-color: transparent;
+}
+.fx-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 40px;
+  padding: 0 16px;
+  border-radius: var(--fx-radius-sm);
+  border: 1px solid var(--db-adaptive-on-bg-basic-emphasis-50-default);
+  background: var(--db-adaptive-bg-basic-level-1-default);
+  color: var(--db-adaptive-on-bg-basic-emphasis-100-default);
+  font-size: 15.5px;
+  font-weight: 500;
+  cursor: pointer;
+  text-decoration: none;
+  white-space: nowrap;
+}
+.fx-btn:hover { border-color: var(--db-adaptive-on-bg-basic-emphasis-70-default); }
+.fx-btn[data-variant="primary"] {
+  background: var(--fx-accent);
+  border-color: var(--fx-accent);
+  color: var(--fx-on-accent);
+}
+.fx-btn[data-variant="primary"]:hover {
+  border-color: var(--fx-link);
+}
+.notice {
+  font-size: 14.5px;
+  padding: 10px 14px;
+  border-radius: var(--fx-radius-sm);
+  color: var(--db-adaptive-on-bg-basic-emphasis-90-default);
+}
+.notice strong { font-weight: 600; color: var(--db-adaptive-on-bg-basic-emphasis-100-default); }
+.notice-sleep {
+  border: 1px dashed var(--db-adaptive-on-bg-basic-emphasis-60-default);
+  background: var(--db-adaptive-bg-basic-level-1-default);
+}
+.notice-drain {
+  border: 1px solid var(--db-adaptive-on-bg-basic-emphasis-50-default);
+  border-left: 3px solid var(--fx-attention);
+  background: var(--db-adaptive-bg-basic-level-3-default);
+}
+.meta-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+  gap: 12px 24px;
+  margin: 0;
+  padding: 12px 16px;
+  background: var(--db-adaptive-bg-basic-level-1-default);
+  border: 1px solid var(--db-adaptive-on-bg-basic-emphasis-40-default);
+  border-radius: var(--fx-radius-sm);
+}
+.meta-grid dt {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--db-adaptive-on-bg-basic-emphasis-70-default);
+  margin-bottom: 2px;
+}
+.meta-grid dd {
+  margin: 0;
+  font-size: 14px;
+  color: var(--db-adaptive-on-bg-basic-emphasis-100-default);
+  overflow-wrap: anywhere;
+}
+.cmd-block { display: flex; flex-direction: column; gap: 6px; }
+.cmd-label {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--db-adaptive-on-bg-basic-emphasis-80-default);
+}
+.cmd-hint { font-weight: 400; color: var(--db-adaptive-on-bg-basic-emphasis-70-default); }
+pre.cmd {
+  margin: 0;
+  background: var(--db-adaptive-bg-basic-level-1-default);
+  border: 1px solid var(--db-adaptive-on-bg-basic-emphasis-50-default);
+  color: var(--db-adaptive-on-bg-basic-emphasis-100-default);
+  padding: 12px 14px;
+  border-radius: var(--fx-radius-sm);
+  overflow-x: auto;
+  line-height: 1.45;
+  user-select: all;
+  -webkit-user-select: all;
+}
+.links-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--db-adaptive-on-bg-basic-emphasis-40-default);
+}
+.ar-beleg {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  min-height: 32px;
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--db-adaptive-on-bg-basic-emphasis-50-default);
+  background: var(--db-adaptive-bg-basic-level-1-default);
+  color: var(--fx-link);
+  text-decoration: none;
+  font-size: 14px;
+}
+.ar-beleg:hover {
+  border-color: var(--fx-accent);
+  color: var(--fx-accent);
+  background: var(--fx-accent-soft);
+}
+.link-tag {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--db-adaptive-on-bg-basic-emphasis-80-default);
+  background: var(--db-adaptive-bg-basic-level-3-default);
+  padding: 1px 7px;
+  border-radius: 4px;
+}
+.ar-beleg code { font-size: 12.5px; color: inherit; }
+.empty-state {
+  background: var(--db-adaptive-bg-basic-level-2-default);
+  border: 1px dashed var(--db-adaptive-on-bg-basic-emphasis-60-default);
+  border-radius: var(--fx-radius);
+  padding: 36px 24px;
+  text-align: center;
+}
+.empty-state h3 { margin: 0 0 8px; font-size: 18px; font-weight: 600; }
+.empty-state p {
+  margin: 0;
+  font-size: 15px;
+  color: var(--db-adaptive-on-bg-basic-emphasis-80-default);
+}
+.footer {
+  padding-top: 4px;
+  padding-bottom: 28px;
+  font-size: 13px;
+  color: var(--db-adaptive-on-bg-basic-emphasis-70-default);
+  text-align: center;
+}"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escapes_html_xss_payloads_and_renders_dark_v3_copy() {
+        let view = ConnectPageView {
+            installation_name: "kestrel-eu".to_owned(),
+            factory_name: "kestrel".to_owned(),
+            connect_hostname: "connect.streams.kestrel.example.org".to_owned(),
+            identity_issuer: "https://id.kestrel.example.org/realms/kestrel".to_owned(),
+            caller_display_name: "<script>alert('xss')</script>\"&".to_owned(),
+            has_custom_identity_ca: false,
+            streams: vec![StreamConnectCard {
+                name: "orchard".to_owned(),
+                lifecycle: Lifecycle::Active,
+                access: AccessMode::Gitops,
+                uses_kernel: false,
+                entry_host: "orchard.streams.kestrel.example.org".to_owned(),
+                server_url: "https://orchard.streams.kestrel.example.org".to_owned(),
+                login_client_id: "stream-orchard-login".to_owned(),
+                access_group: "/kestrel/orchard/gitops".to_owned(),
+                connect_command: "kubectl --kubeconfig ./nexus-orchard.kubeconfig get namespaces"
+                    .to_owned(),
+                kubeconfig_filename: "nexus-orchard.kubeconfig".to_owned(),
+                kubeconfig_path: "/kubeconfig/orchard".to_owned(),
+                identity_group_url: Some("javascript:alert(1)".to_owned()),
+                rights_file_link: Some(RightsFileLink {
+                    repo_path: "streams/orchard.yaml".to_owned(),
+                    url: "https://git.kestrel.example.org/kestrel/declarations/src/branch/main/streams/orchard.yaml".to_owned(),
+                }),
+            }],
+        };
+
+        let html = render_connect_page_html(&view);
+        assert!(!html.contains("<script>"));
+        assert!(html.contains("&lt;script&gt;alert(&#39;xss&#39;)&lt;/script&gt;&quot;&amp;"));
+        // Unsafe javascript: URL is dropped structurally by validate_safe_https_link.
+        assert!(!html.contains("javascript:"));
+        assert!(html.contains("<title>kestrel-eu &middot; Connect</title>"));
+        assert!(html.contains("href=\"/kubeconfig/orchard\""));
+        assert!(html.contains("streams/orchard.yaml"));
+        assert!(html.contains("<dt>OIDC client</dt>"));
+        // Internal labels removed per owner/coordinator design review.
+        assert!(!html.contains("(D19)"));
+        assert!(!html.contains("Workspace Layer"));
+        assert!(!html.contains("Kubeconfig CA pending"));
+        // Dark v3 Werkbank tokens present, zero animations or external font requests.
+        assert!(html.contains("--db-adaptive-bg-basic-level-1-default: #121212;"));
+        assert!(html.contains("--fx-accent: #3FA9A1;"));
+        assert!(!html.contains("@font-face"));
+        assert!(!html.contains("@keyframes"));
+        assert!(!html.contains("transition:"));
+        assert!(!html.contains("animation:"));
+    }
+}
