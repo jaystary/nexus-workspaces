@@ -12,4 +12,4 @@ Facts that `SPEC.md` section 9 relies on, read in the products' documentation on
 | A StorageClass parameter `tagSpecification_<n>` tags each provisioned volume and may use `.PVCNamespace`, `.PVCName` and `.PVName`, which needs `--extra-create-metadata` on the external provisioner. | aws-ebs-csi-driver, `docs/tagging.md`, <https://github.com/kubernetes-sigs/aws-ebs-csi-driver/blob/master/docs/tagging.md> |
 | A CUR 2.0 export refreshes at least once a day; after a billing period ends AWS may update it within the first two weeks. | AWS Data Exports, "Understanding export delivery", <https://docs.aws.amazon.com/cur/latest/userguide/dataexports-export-delivery.html> |
 
-Not read: Forgejo's issue API answer and its scoped exclusive labels (U28, U29), and whether the EBS CSI driver's snapshot class takes a namespace template (U30).
+Not read: Forgejo's issue API answer and its scoped exclusive labels (U28, U29), whether the EBS CSI driver's snapshot class takes a namespace template (U30), and whether a data-transfer line of an instance carries the instance's tags (U31).
