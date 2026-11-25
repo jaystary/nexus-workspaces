@@ -35,6 +35,14 @@ spec:
   service:
     spec:
       type: ClusterIP
+  deployment:
+    spec:
+      template:
+        spec:
+          securityContext:
+            runAsNonRoot: true
+            seccompProfile:
+              type: RuntimeDefault
   spiffe:
     enabled: true
     source:

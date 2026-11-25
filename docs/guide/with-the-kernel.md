@@ -65,36 +65,37 @@ Push the kernel image and package the controller and `key-stand-in` into images 
 
 ```sh
 COMMIT=$(python3 -c 'import json; print(json.load(open("fixtures/kernel-contract/kernel-pin.json"))["commit"])')
+IMG_DIGEST=$(python3 -c 'import json; print(json.load(open("fixtures/kernel-contract/kernel-pin.json"))["binaries"]["image_manifest_digest"])')
 KERNEL_TAR=/opt/nexus-kernel-image/$COMMIT/kernel.tar
 kubectl -n registry-sys get configmap registry-ca -o jsonpath='{.data.ca\.pem}' > reg-ca.pem
 kubectl -n registry-sys port-forward svc/oci-registry 15000:5000 >/dev/null 2>&1 &
 REG_PF=$!
 python3 deploy/throwaway-host/scripts/oci-push.py --ca-file reg-ca.pem push-archive \
   --archive "$KERNEL_TAR" --repo nexus/kernel-node --tag "${COMMIT:0:8}" \
-  --expected-digest sha256:34a1f9463bcacc5d69c1fd96a485ff731919d6e1142f9e50948dde52e94ace6f
+  --expected-digest "$IMG_DIGEST"
 CTRL_DIGEST=$(python3 deploy/throwaway-host/scripts/oci-push.py --ca-file reg-ca.pem package-binary \
   --base-archive "$KERNEL_TAR" --binary controller/target/release/workspace-controller \
   --dest /usr/local/bin/workspace-controller --cmd serve --repo nexus/workspace-controller --tag 0.1.0)
 SIGNER_DIGEST=$(python3 deploy/throwaway-host/scripts/oci-push.py --ca-file reg-ca.pem package-binary \
-  --base-archive "$KERNEL_TAR" --binary /opt/nexus-kernel/$COMMIT/key-stand-in \
+  --base-archive "$KERNEL_TAR" --binary /path/to/key-stand-in \
   --dest /usr/local/bin/key-stand-in \
-  --expected-bin-sha256 d11e0ae9353b96ae197f01e7552edafaf2a4ba93af9a3aaecbdb5b6b04e284b1 \
   --repo nexus/key-stand-in --tag "${COMMIT:0:8}")
 kill "$REG_PF"
 ```
 
-The two `sha256:` values are the archive digest and the `key-stand-in` checksum from the pin file. Then bring up the kernel and the controller. `KERNEL_CHART_DIR` is the kernel chart in your `nexus_v2` checkout; `CONTROLLER_IMAGE_DIGEST` and `KEY_STAND_IN_DIGEST` are the two digests just printed:
+`IMG_DIGEST` comes directly from `fixtures/kernel-contract/kernel-pin.json`. Then bring up the kernel (synced declaratively via multi-source Argo CD `Application/kernel`) and the controller. `KERNEL_CHART_DIR` is the kernel chart in your `nexus_v2` checkout; `CONTROLLER_IMAGE_DIGEST` and `KEY_STAND_IN_DIGEST` are the two digests just printed:
 
 ```sh
 KERNEL_CHART_DIR=/path/to/nexus_v2/kernel/deploy \
 CONTROLLER_IMAGE_DIGEST="$CTRL_DIGEST" \
 KEY_STAND_IN_DIGEST="$SIGNER_DIGEST" \
   make throwaway-core-up
+kubectl -n argocd-sys get application kernel
 kubectl -n ws-core get pods
 kubectl -n ws-ctrl get pods,lease
 ```
 
-This deploys the kernel into `ws-core`, a pull-through proxy on node port 30500 (the node pulls `localhost:30500/nexus/...` from it), and the controller into `ws-ctrl`, using [`../../deploy/throwaway-host/installation-kernel.yaml`](../../deploy/throwaway-host/installation-kernel.yaml). A Stream then comes up with steps 5 to 7 of `first-stream.md`, rendered with that file and [`../../deploy/throwaway-host/stream-kernel.yaml`](../../deploy/throwaway-host/stream-kernel.yaml) instead of the example files, plus `throwaway-images.yaml` and your `host-overlay.yaml`; its pods need the Task label. `make throwaway-core-down` removes the kernel and the controller and keeps the base.
+This pushes the kernel chart to the in-cluster OCI registry, reconciles `Application/kernel` in `argocd-sys` (layering `$declaration/kernel/enterprise.generated.yaml` beneath installation `valuesObject`) into `ws-core`, runs a pull-through proxy on node port 30500 (the node pulls `localhost:30500/nexus/...` from it), and deploys the controller into `ws-ctrl`, using [`../../deploy/throwaway-host/installation-kernel.yaml`](../../deploy/throwaway-host/installation-kernel.yaml). To bring up the complete four-layer acceptance stack (base, `throwaway-snapshots` CSI, `throwaway-gateway`, and core/controller — parameterized for `throwaway` or `harbor`), run `make throwaway-acceptance-up` as documented in [`../../deploy/throwaway-host/README.md`](../../deploy/throwaway-host/README.md). A Stream then comes up with steps 5 to 7 of `first-stream.md`, rendered with that file and [`../../deploy/throwaway-host/stream-kernel.yaml`](../../deploy/throwaway-host/stream-kernel.yaml) instead of the example files, plus `throwaway-images.yaml` and your `host-overlay.yaml`; its pods need the Task label. `make throwaway-core-down` removes the kernel and the controller and keeps the base.
 
 Two checks need no test host: `make verify-kernel-live` runs the controller's five kernel calls against the pinned kernel binaries, and `make e2e-sandbox` runs both tracks, with and without the kernel, in a sandbox namespace of an existing cluster.
 

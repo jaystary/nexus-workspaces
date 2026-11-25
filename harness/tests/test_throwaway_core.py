@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Feature: WS-INST-4, WS-ENT-1
+# Feature: WS-INST-4, WS-ENT-1, WS-ENT-2
 """Offline validation, schema compliance, Helm rendering, and hygiene tests for throwaway core/controller."""
 
 from __future__ import annotations
@@ -22,17 +22,21 @@ from typing import Any
 import unittest
 import urllib.parse
 
-from jsonschema import Draft202012Validator
+from jsonschema import Draft7Validator, Draft202012Validator
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEPLOY_DIR = REPO_ROOT / "deploy" / "throwaway-host"
 SCRIPTS_DIR = DEPLOY_DIR / "scripts"
+SNAPSHOTS_SCRIPTS_DIR = REPO_ROOT / "deploy" / "throwaway-snapshots" / "scripts"
+GATEWAY_SCRIPTS_DIR = REPO_ROOT / "deploy" / "throwaway-gateway" / "scripts"
 SCHEMAS_DIR = REPO_ROOT / "schemas"
 CHARTS_DIR = REPO_ROOT / "charts"
+ARGOCD_APP_SCHEMA = CHARTS_DIR / "tests" / "schemas" / "argocd-application-v1alpha1.openapi.json"
 DEPS_FILE = REPO_ROOT / "deps.txt"
 MAKEFILE = REPO_ROOT / "Makefile"
 KERNEL_PIN_FILE = REPO_ROOT / "fixtures" / "kernel-contract" / "kernel-pin.json"
+KERNEL_VALUES_SCHEMA_FILE = REPO_ROOT / "fixtures" / "kernel-contract" / "kernel-values.schema.json"
 
 # Exact `definitions.image` regex from `nexus_v2` `kernel/deploy/values.schema.json` (digest-only, no tag).
 KERNEL_SCHEMA_IMAGE_RE = re.compile(
@@ -44,6 +48,20 @@ KERNEL_SCHEMA_NAME_RE = re.compile(r"^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$")
 HOME_PATH_RE = re.compile(r"(?:/Users/|/home/)[A-Za-z0-9._-]+")
 ZERO_DIGEST = "sha256:" + ("0" * 64)
 TEST_CTRL_DIGEST = "sha256:" + ("1" * 64)
+TEST_CHART_DIGEST = "sha256:" + ("2" * 64)
+TEST_ADAPTER_CHART_DIGEST = "sha256:" + ("3" * 64)
+TEST_PUB_HEX = "ab" * 32
+
+# Minimal Layer-0 defaults supplied by `nexus_v2@60f28c5c` `kernel/deploy/values.yaml` for keys
+# deliberately omitted from Layer-2 `deploy/throwaway-host/kernel-values.yaml`.
+KERNEL_CHART_LAYER0_DEFAULTS: dict[str, Any] = {
+    "streams": {"reads": []},
+    "declarations": {
+        "authority": {"capabilities": [], "rows": []},
+        "calls": [],
+    },
+    "installationCalls": [],
+}
 
 
 class _UniqueKeySafeLoader(yaml.SafeLoader):
@@ -79,6 +97,17 @@ def _load_yaml(path: Path) -> Any:
 def _canonical_sha256(obj: Any) -> str:
     raw = json.dumps(obj, separators=(",", ":"), sort_keys=True).encode("utf-8")
     return "sha256:" + hashlib.sha256(raw).hexdigest()
+
+
+def _helm_coalesce_tables(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
+    """Emulates Helm `coalesceTables`: recursive map merge, verbatim list replacement, overlay wins."""
+    merged = copy.deepcopy(base)
+    for key, val in overlay.items():
+        if isinstance(val, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _helm_coalesce_tables(merged[key], val)
+        else:
+            merged[key] = copy.deepcopy(val)
+    return merged
 
 
 def _parse_deps_pins() -> dict[str, str]:
@@ -122,18 +151,25 @@ def _validate_kernel_values_constraints(kv: dict[str, Any]) -> list[str]:
     return errs
 
 
-def _load_oci_push_module() -> Any:
-    oci_push_path = SCRIPTS_DIR / "oci-push.py"
+def _load_script_module(name: str, path: Path) -> Any:
     prev_no_bytecode = sys.dont_write_bytecode
     sys.dont_write_bytecode = True
     try:
-        spec = importlib.util.spec_from_file_location("throwaway_oci_push", oci_push_path)
+        spec = importlib.util.spec_from_file_location(name, path)
         assert spec is not None and spec.loader is not None
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         return mod
     finally:
         sys.dont_write_bytecode = prev_no_bytecode
+
+
+def _load_oci_push_module() -> Any:
+    return _load_script_module("throwaway_oci_push", SCRIPTS_DIR / "oci-push.py")
+
+
+def _load_render_core_module() -> Any:
+    return _load_script_module("throwaway_render_core", SCRIPTS_DIR / "render-core.py")
 
 
 class _FakeRegistryClient:
@@ -215,6 +251,79 @@ def _write_synthetic_oci_tar(path: Path, *, corrupt_manifest: bool = False) -> s
     return man_dig
 
 
+def _write_synthetic_helm_chart_tgz(
+    path: Path,
+    *,
+    include_chart_yaml: bool = True,
+    chart_name: str = "nexus-kernel",
+    mtime: int = 1700000000,
+) -> None:
+    with tarfile.open(path, "w:gz") as tf:
+        if include_chart_yaml:
+            chart_yaml = (
+                "apiVersion: v2\n"
+                f"name: {chart_name}\n"
+                "version: 0.1.0\n"
+                "description: synthetic kernel chart\n"
+            ).encode("utf-8")
+            ti = tarfile.TarInfo(f"{chart_name}/Chart.yaml")
+            ti.size = len(chart_yaml)
+            ti.mtime = mtime
+            tf.addfile(ti, io.BytesIO(chart_yaml))
+        vals = b"replicas: 2\n"
+        ti_v = tarfile.TarInfo(f"{chart_name}/values.yaml")
+        ti_v.size = len(vals)
+        ti_v.mtime = mtime
+        tf.addfile(ti_v, io.BytesIO(vals))
+
+
+def _extract_kernel_egress_adapters(
+    egress_rules: list[dict[str, Any]], label_prefix: str, inst_name: str
+) -> set[tuple[str, int]]:
+    extracted: set[tuple[str, int]] = set()
+    for rule in egress_rules:
+        peers = rule.get("to") or []
+        ports = rule.get("ports") or []
+        if len(peers) != 1 or len(ports) != 1:
+            raise AssertionError(
+                f"egress.adapters rule must declare exactly one peer and one TCP port: {rule!r}"
+            )
+        peer = peers[0]
+        ns_labels = (peer.get("namespaceSelector") or {}).get("matchLabels") or {}
+        pod_labels = (peer.get("podSelector") or {}).get("matchLabels") or {}
+        port_entry = ports[0]
+        if port_entry.get("protocol", "TCP") != "TCP":
+            raise AssertionError(f"egress.adapters port must be TCP: {port_entry!r}")
+        port = port_entry.get("port")
+        adapter_name = ns_labels.get(f"{label_prefix}/adapter")
+        expected_ns = f"adapter-{adapter_name}" if adapter_name else ""
+        if (
+            not adapter_name
+            or ns_labels.get("kubernetes.io/metadata.name") != expected_ns
+            or ns_labels.get(f"{label_prefix}/installation") != inst_name
+            or pod_labels.get("app.kubernetes.io/name") != "binding-adapter"
+            or pod_labels.get("app.kubernetes.io/instance") != adapter_name
+            or pod_labels.get(f"{label_prefix}/adapter") != adapter_name
+            or not isinstance(port, int)
+            or not (1024 <= port <= 65535)
+        ):
+            raise AssertionError(
+                f"egress.adapters rule does not match W1 canonical selector/port contract: {rule!r}"
+            )
+        pair = (adapter_name, port)
+        if pair in extracted:
+            raise AssertionError(f"duplicate egress.adapters entry: {pair!r}")
+        extracted.add(pair)
+    return extracted
+
+
+def _extract_declared_adapters(core_cfg: dict[str, Any]) -> set[tuple[str, int]]:
+    adapters_cfg = core_cfg.get("adapters")
+    if not adapters_cfg:
+        return set()
+    return {(d["name"], d["port"]) for d in adapters_cfg.get("declared") or []}
+
+
 class ThrowawayCoreAndControllerTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -227,15 +336,38 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
         cls.stream_stand = _load_yaml(DEPLOY_DIR / "stream-standalone.yaml")
         cls.deps_pins = _parse_deps_pins()
         cls.kernel_pin = json.loads(KERNEL_PIN_FILE.read_text(encoding="utf-8"))
+        cls.kernel_values_schema = json.loads(
+            KERNEL_VALUES_SCHEMA_FILE.read_text(encoding="utf-8")
+        )
+        cls.kernel_values_validator = Draft7Validator(cls.kernel_values_schema)
+        cls.argocd_app_validator = Draft7Validator(
+            json.loads(ARGOCD_APP_SCHEMA.read_text(encoding="utf-8"))
+        )
 
     def test_kernel_values_satisfies_nexus_v2_schema_and_contract(self) -> None:
         kv = self.kernel_vals
+        # Vendored values.schema.json checksum matches kernel-pin.json (`60f28c5c`, chart `0.2.0`).
+        schema_sha = hashlib.sha256(KERNEL_VALUES_SCHEMA_FILE.read_bytes()).hexdigest()
+        self.assertEqual(
+            schema_sha,
+            self.kernel_pin["chart"]["values_schema_sha256"],
+            "fixtures/kernel-contract/kernel-values.schema.json SHA-256 drifted from kernel-pin.json",
+        )
+        self.assertEqual(self.kernel_pin["short_commit"], "60f28c5c")
+        self.assertEqual(
+            self.kernel_pin["commit"], "60f28c5c4b04dd9a89e27edf3c68471c289cec51"
+        )
+        self.assertEqual(self.kernel_pin["chart"]["version"], "0.2.0")
+
+        # Layer-2 `kernel-values.yaml` omits Layer-1 enterprise keys (`streams`,
+        # `declarations.authority`, `declarations.calls`) so Argo CD valuesObject never
+        # clobbers `$declaration/kernel/enterprise.generated.yaml` (W2 / SPEC.md §8.4).
         allowed_top = {
             "installation",
             "forge",
-            "streams",
             "signer",
             "declarations",
+            "installationCalls",
             "image",
             "imagePullPolicy",
             "input",
@@ -243,6 +375,7 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
             "port",
             "resources",
             "shutdown",
+            "serviceAccount",
             "migration",
             "secrets",
             "spire",
@@ -255,10 +388,14 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
         required_top = {
             "installation",
             "forge",
-            "streams",
             "signer",
             "declarations",
+            "installationCalls",
             "image",
+            "imagePullPolicy",
+            "input",
+            "shutdown",
+            "serviceAccount",
             "migration",
             "secrets",
             "spire",
@@ -268,11 +405,51 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
         }
         self.assertTrue(required_top.issubset(kv.keys()))
         self.assertTrue(set(kv.keys()).issubset(allowed_top))
+        self.assertNotIn("streams", kv, "Layer-2 kernel-values.yaml must omit Layer-1 streams")
+        self.assertNotIn(
+            "authority",
+            kv["declarations"],
+            "Layer-2 kernel-values.yaml must omit Layer-1 declarations.authority",
+        )
+        self.assertNotIn(
+            "calls",
+            kv["declarations"],
+            "Layer-2 kernel-values.yaml must omit Layer-1 declarations.calls",
+        )
+        self.assertNotIn(
+            "svid",
+            kv["declarations"],
+            "chart renders declarations.svid itself (nexus_v2@60f28c5c)",
+        )
+
+        # Defence-in-depth pins (W2 / SPEC.md §8.4).
+        self.assertEqual(kv["input"], "")
+        self.assertEqual(kv["imagePullPolicy"], "IfNotPresent")
+        self.assertEqual(kv["serviceAccount"], "")
+        self.assertIs(kv["edgeKeys"]["otherOrigin"], False)
+        self.assertEqual(kv["secrets"]["viewsKey"], "")
+        self.assertIn("preStopSeconds", kv["shutdown"])
+        self.assertIn("drainMs", kv["shutdown"])
+
+        # Validate effective values (Layer-0 chart defaults + Layer-2 kernel-values.yaml)
+        # directly against the vendored `nexus_v2@60f28c5c` `values.schema.json`.
+        effective = _helm_coalesce_tables(KERNEL_CHART_LAYER0_DEFAULTS, kv)
+        schema_errors = list(self.kernel_values_validator.iter_errors(effective))
+        self.assertEqual(
+            schema_errors,
+            [],
+            "merged kernel-values.yaml failed nexus_v2@60f28c5c values.schema.json: "
+            + "; ".join(e.message for e in schema_errors),
+        )
 
         # Image and spire.helper must match kernel/deploy/values.schema.json digest-only regex.
         self.assertRegex(kv["image"], KERNEL_SCHEMA_IMAGE_RE)
         self.assertNotIn(ZERO_DIGEST, kv["image"])
         expected_kernel_digest = self.kernel_pin["binaries"]["image_manifest_digest"]
+        self.assertEqual(
+            expected_kernel_digest,
+            "sha256:c22e2b918bfffa9f087630df6f3c4c1cb92ca2a355ec7524b3a33205fab2b8f2",
+        )
         self.assertEqual(
             kv["image"].split("@", 1)[1],
             expected_kernel_digest,
@@ -319,25 +496,75 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
         self.assertRegex(kv["edgeKeys"]["roots"], KERNEL_SCHEMA_NAME_RE)
         self.assertGreaterEqual(kv["edgeKeys"]["everyMs"], 1)
 
-        # Signer & forge endpoints + canonical SHA-256 declaration digests.
+        # Signer & forge endpoints + `forge.declarations` + `declarations.publish`.
         self.assertRegex(kv["signer"]["endpoint"], KERNEL_SCHEMA_ENDPOINT_RE)
         self.assertRegex(kv["forge"]["endpoint"], KERNEL_SCHEMA_ENDPOINT_RE)
+        self.assertEqual(kv["forge"]["declarations"], "throwaway/declarations")
+        self.assertIn(kv["forge"]["declarations"], kv["forge"]["repositories"])
+
+        pub = kv["declarations"]["publish"]
+        self.assertEqual(pub["chain"], "authority/blobs")
+        self.assertEqual(pub["task"], "betrieb/authority")
+        self.assertGreaterEqual(pub["max"], 1)
+        self.assertLessEqual(pub["max"], 786423)
+
+        # Canonical SHA-256 declaration digests + D21/W2/W1 gate classes and authority rule.
         self.assertEqual(
             kv["declarations"]["gate"]["digest"],
             _canonical_sha256(kv["declarations"]["gate"]["rules"]),
             "declarations.gate.digest must equal canonical SHA-256 of declarations.gate.rules",
         )
         gate_classes = kv["declarations"]["gate"]["rules"]["classes"]
+        self.assertEqual(gate_classes.get("installation.yaml"), 3)
+        self.assertEqual(gate_classes.get("tombstones.yaml"), 3)
         self.assertEqual(gate_classes.get("enterprise/*"), 3)
         self.assertEqual(gate_classes.get("kernel/enterprise.generated.yaml"), 2)
         self.assertEqual(gate_classes.get("adapters/*/adapter.yaml"), 3)
         self.assertEqual(gate_classes.get("adapters/*/binding.json"), 2)
         self.assertEqual(gate_classes.get("adapters/*/keys.json"), 2)
+        rule_by_name = {r["name"]: r for r in kv["declarations"]["gate"]["rules"]["rules"]}
+        self.assertIn("code-peer-approvals", rule_by_name)
+        self.assertIn("authority-no-grant", rule_by_name)
+        self.assertIn("evidenz.befugnis.grant == 0", rule_by_name["authority-no-grant"]["regel"])
+        self.assertIn("evidenz.befugnis.principle == 0", rule_by_name["authority-no-grant"]["regel"])
+        self.assertEqual(
+            kv["declarations"]["gate"]["rules"]["names"].get("evidenz.befugnis.principle"), "int"
+        )
         self.assertEqual(
             kv["declarations"]["keys"]["digest"],
             _canonical_sha256(kv["declarations"]["keys"]["list"]),
             "declarations.keys.digest must equal canonical SHA-256 of declarations.keys.list",
         )
+
+        # Operator `installationCalls` covers E2E acceptance governance/budget/inspection calls
+        # without naming the controller subject.
+        controller_spiffe = f"spiffe://{inst['trustDomain']}/{inst['controller']}"
+        op_calls = {entry["call"] for entry in kv["installationCalls"]}
+        for required_op_call in (
+            "checkpoint",
+            "checkpoint-proof",
+            "archive",
+            "budget",
+            "budgets",
+            "mode",
+            "set-mode",
+            "stream-open",
+            "flows",
+            "holds",
+            "signals",
+        ):
+            self.assertIn(
+                required_op_call,
+                op_calls,
+                f"kernel-values.yaml installationCalls missing required operator call {required_op_call!r}",
+            )
+        for entry in kv["installationCalls"]:
+            self.assertNotEqual(entry["subject"], controller_spiffe)
+            if entry["call"] in {"budget", "budgets"}:
+                self.assertTrue(
+                    entry.get("tasks"),
+                    f"installationCalls {entry['call']} must declare non-empty tasks",
+                )
 
         # Required egress peer groups and post-DNAT Forgejo port coverage (3000 + 443).
         egress = kv["egress"]
@@ -346,11 +573,12 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
         forge_ports = {p["port"] for rule in egress["forge"] for p in rule["ports"]}
         self.assertTrue({3000, 443}.issubset(forge_ports))
 
-        # Callers allow both workspace-controller and synced workload pods in kernel-integrated Streams.
+        # Callers allow workspace-controller, Core Gateway, and synced workload pods in kernel Streams.
         caller_labels = [
             ((c.get("namespaceSelector") or {}).get("matchLabels") or {}) for c in kv["callers"]
         ]
         self.assertIn({"kubernetes.io/metadata.name": "ws-ctrl"}, caller_labels)
+        self.assertIn({"kubernetes.io/metadata.name": "ws-core"}, caller_labels)
         self.assertIn({"ws.throwaway.example.invalid/uses-kernel": "true"}, caller_labels)
         stream_caller = next(
             c
@@ -368,11 +596,12 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
         # Positive constraint check + planted-fault negative checks on values.schema.json rules.
         self.assertEqual(_validate_kernel_values_constraints(kv), [])
 
-        bad_oneof = copy.deepcopy(kv)
+        bad_oneof = copy.deepcopy(effective)
         bad_oneof["secrets"]["svid"] = "duplicate-svid-secret"
         self.assertTrue(
             any("oneOf" in e for e in _validate_kernel_values_constraints(bad_oneof))
         )
+        self.assertTrue(list(self.kernel_values_validator.iter_errors(bad_oneof)))
 
         bad_origin = copy.deepcopy(kv)
         bad_origin["edgeKeys"]["url"] = "https://other.id-sys.svc.cluster.local:8443/certs"
@@ -380,10 +609,48 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
             any("origin" in e for e in _validate_kernel_values_constraints(bad_origin))
         )
 
-        bad_egress = copy.deepcopy(kv)
+        bad_egress = copy.deepcopy(effective)
         bad_egress["egress"]["database"] = []
         self.assertTrue(
             any("egress.database" in e for e in _validate_kernel_values_constraints(bad_egress))
+        )
+        self.assertTrue(list(self.kernel_values_validator.iter_errors(bad_egress)))
+
+        bad_publish_max = copy.deepcopy(effective)
+        bad_publish_max["declarations"]["publish"]["max"] = 786424
+        self.assertTrue(
+            list(self.kernel_values_validator.iter_errors(bad_publish_max)),
+            "values.schema.json must reject declarations.publish.max > 786423",
+        )
+
+        bad_extra_top = copy.deepcopy(effective)
+        bad_extra_top["unexpectedKey"] = True
+        self.assertTrue(
+            list(self.kernel_values_validator.iter_errors(bad_extra_top)),
+            "values.schema.json must reject unknown top-level keys",
+        )
+
+        # Chart 0.2.0 (nexus_v2#219) closed declarations, closed resources, and input-vs-factory guards.
+        for forbidden_decl_member in ("installed", "speculate", "svid", "unknownMember"):
+            bad_decl = copy.deepcopy(effective)
+            bad_decl["declarations"][forbidden_decl_member] = {}
+            self.assertTrue(
+                list(self.kernel_values_validator.iter_errors(bad_decl)),
+                f"chart 0.2.0 values.schema.json must reject declarations.{forbidden_decl_member}",
+            )
+
+        bad_resources = copy.deepcopy(effective)
+        bad_resources["resources"]["requests"]["ephemeral-storage"] = "1Gi"
+        self.assertTrue(
+            list(self.kernel_values_validator.iter_errors(bad_resources)),
+            "chart 0.2.0 values.schema.json must reject non-cpu/memory resources keys",
+        )
+
+        bad_input_beside_factory = copy.deepcopy(effective)
+        bad_input_beside_factory["input"] = "custom-input-configmap"
+        self.assertTrue(
+            list(self.kernel_values_validator.iter_errors(bad_input_beside_factory)),
+            "chart 0.2.0 values.schema.json must reject non-empty input beside installation.trustDomain/factory",
         )
 
     def test_installation_and_stream_declarations_match_schemas_and_core(self) -> None:
@@ -417,51 +684,6 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
 
         # W1 (SPEC.md §8.5): exact {name, port} set parity between throwaway kernel-values.yaml
         # egress.adapters (sole throwaway-host writer) and installation-kernel.yaml core.adapters.declared.
-        def _extract_kernel_egress_adapters(
-            egress_rules: list[dict[str, Any]], label_prefix: str, inst_name: str
-        ) -> set[tuple[str, int]]:
-            extracted: set[tuple[str, int]] = set()
-            for rule in egress_rules:
-                peers = rule.get("to") or []
-                ports = rule.get("ports") or []
-                if len(peers) != 1 or len(ports) != 1:
-                    raise AssertionError(
-                        f"egress.adapters rule must declare exactly one peer and one TCP port: {rule!r}"
-                    )
-                peer = peers[0]
-                ns_labels = (peer.get("namespaceSelector") or {}).get("matchLabels") or {}
-                pod_labels = (peer.get("podSelector") or {}).get("matchLabels") or {}
-                port_entry = ports[0]
-                if port_entry.get("protocol", "TCP") != "TCP":
-                    raise AssertionError(f"egress.adapters port must be TCP: {port_entry!r}")
-                port = port_entry.get("port")
-                adapter_name = ns_labels.get(f"{label_prefix}/adapter")
-                expected_ns = f"adapter-{adapter_name}" if adapter_name else ""
-                if (
-                    not adapter_name
-                    or ns_labels.get("kubernetes.io/metadata.name") != expected_ns
-                    or ns_labels.get(f"{label_prefix}/installation") != inst_name
-                    or pod_labels.get("app.kubernetes.io/name") != "binding-adapter"
-                    or pod_labels.get("app.kubernetes.io/instance") != adapter_name
-                    or pod_labels.get(f"{label_prefix}/adapter") != adapter_name
-                    or not isinstance(port, int)
-                    or not (1024 <= port <= 65535)
-                ):
-                    raise AssertionError(
-                        f"egress.adapters rule does not match W1 canonical selector/port contract: {rule!r}"
-                    )
-                pair = (adapter_name, port)
-                if pair in extracted:
-                    raise AssertionError(f"duplicate egress.adapters entry: {pair!r}")
-                extracted.add(pair)
-            return extracted
-
-        def _extract_declared_adapters(core_cfg: dict[str, Any]) -> set[tuple[str, int]]:
-            adapters_cfg = core_cfg.get("adapters")
-            if not adapters_cfg:
-                return set()
-            return {(d["name"], d["port"]) for d in adapters_cfg.get("declared") or []}
-
         label_prefix = ws_inst["labelPrefix"]
         inst_name = ws_inst["name"]
         kernel_adapters = _extract_kernel_egress_adapters(
@@ -522,6 +744,563 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
         ctrl_helper = self.ctrl_vals["controller"]["spire"]["helperImage"]
         self.assertEqual(ctrl_helper["tag"], helper_tag)
         self.assertEqual(ctrl_helper["digest"], helper_digest)
+
+    def test_render_core_w2_application_precedence_harbor_and_snapshots(self) -> None:
+        render_mod = _load_render_core_module()
+        inst_schema = json.loads((SCHEMAS_DIR / "installation.schema.json").read_text(encoding="utf-8"))
+
+        # 1. Default throwaway coordinates render cleanly and match Argo CD v3.6.1 CRD schema.
+        app_def, vals_def, overlay_def, key_list_def = render_mod.build_core_artifacts(
+            base_kernel_values=self.kernel_vals,
+            base_installation_doc=self.inst_doc,
+            pub_hex=TEST_PUB_HEX,
+            chart_digest=TEST_CHART_DIGEST,
+            controller_digest=TEST_CTRL_DIGEST,
+            has_cilium_crd=True,
+        )
+        self.assertEqual(list(self.argocd_app_validator.iter_errors(app_def)), [])
+        self.assertEqual(app_def["metadata"]["name"], "kernel")
+        self.assertEqual(app_def["metadata"]["namespace"], "argocd-sys")
+        self.assertEqual(app_def["spec"]["destination"]["namespace"], "ws-core")
+        self.assertEqual(
+            app_def["spec"]["syncPolicy"]["automated"],
+            {"prune": False, "selfHeal": True},
+        )
+        sources_def = app_def["spec"]["sources"]
+        self.assertEqual(len(sources_def), 2)
+        self.assertEqual(
+            sources_def[0],
+            {
+                "repoURL": "https://forgejo.git-sys.svc.cluster.local:443/throwaway/declarations.git",
+                "targetRevision": "main",
+                "ref": "declaration",
+            },
+        )
+        self.assertEqual(
+            sources_def[1]["repoURL"],
+            "oci://oci-registry.registry-sys.svc.cluster.local:5000/charts/nexus-kernel",
+        )
+        self.assertEqual(sources_def[1]["targetRevision"], TEST_CHART_DIGEST)
+        self.assertEqual(sources_def[1]["path"], ".")
+        self.assertEqual(
+            sources_def[1]["helm"]["valueFiles"],
+            ["$declaration/kernel/enterprise.generated.yaml"],
+        )
+        self.assertIs(sources_def[1]["helm"]["ignoreMissingValueFiles"], True)
+        self.assertEqual(sources_def[1]["helm"]["valuesObject"], vals_def)
+        self.assertEqual(
+            vals_def["declarations"]["keys"]["digest"],
+            "sha256:" + hashlib.sha256(key_list_def).hexdigest(),
+        )
+        self.assertEqual(overlay_def["installation"]["factory"], "throwaway")
+
+        # 2. Full `harbor` E2E Stages 1-4 coordinates (snapshots Property 14, operator rights,
+        # W1 binding adapter, optional viewsKey/forgeToken/controllerGitToken, Flannel CIDRs).
+        app_harbor, vals_harbor, overlay_harbor, _ = render_mod.build_core_artifacts(
+            base_kernel_values=self.kernel_vals,
+            base_installation_doc=self.inst_doc,
+            pub_hex=TEST_PUB_HEX,
+            chart_digest=TEST_CHART_DIGEST,
+            controller_digest=TEST_CTRL_DIGEST,
+            factory="harbor",
+            installation_name="harbor-host",
+            trust_domain="harbor.example",
+            label_prefix="workspaces.harbor.example",
+            entry_domain="streams.harbor.example",
+            realm="harbor",
+            declaration_repo="harbor/declarations",
+            declaration_revision="main",
+            operator_subject="operator",
+            operator_capabilities=("vertragsfrist", "leistungsanfrage"),
+            operator_tasks=("betrieb/kai-ops",),
+            adapters=(("bestand-adapter", 8443),),
+            adapter_chart_digest=TEST_ADAPTER_CHART_DIGEST,
+            data_classes=("public", "normal", "vertraulich", "streng-vertraulich", "besonders"),
+            storage_class="csi-hostpath-retain",
+            snapshot_class="csi-hostpath-snapclass",
+            views_key_secret="kern-views-key",
+            forge_token_secret="forge-token",
+            controller_git_token_secret="git-api-token",
+            extra_gate_classes={"capabilities/vertragsfrist": 2},
+            has_cilium_crd=False,
+            api_ep_ip="127.0.0.1",
+            api_svc_ip="127.0.0.1",
+            api_ep_port=6443,
+        )
+        self.assertEqual(list(self.argocd_app_validator.iter_errors(app_harbor)), [])
+        self.assertEqual(
+            app_harbor["spec"]["sources"][0]["repoURL"],
+            "https://forgejo.git-sys.svc.cluster.local:443/harbor/declarations.git",
+        )
+        self.assertEqual(vals_harbor["installation"]["factory"], "harbor")
+        self.assertEqual(vals_harbor["installation"]["trustDomain"], "harbor.example")
+        self.assertEqual(
+            vals_harbor["installation"]["issuer"],
+            "https://keycloak.id-sys.svc.cluster.local:8443/realms/harbor",
+        )
+        self.assertEqual(
+            vals_harbor["edgeKeys"]["url"],
+            "https://keycloak.id-sys.svc.cluster.local:8443/realms/harbor/protocol/openid-connect/certs",
+        )
+        self.assertEqual(vals_harbor["forge"]["declarations"], "harbor/declarations")
+        self.assertEqual(vals_harbor["forge"]["repositories"], ["harbor/declarations"])
+        self.assertEqual(vals_harbor["secrets"]["viewsKey"], "kern-views-key")
+        self.assertEqual(vals_harbor["secrets"]["forgeToken"], "forge-token")
+        self.assertEqual(
+            vals_harbor["declarations"]["gate"]["rules"]["classes"]["capabilities/vertragsfrist"],
+            2,
+        )
+        self.assertEqual(
+            vals_harbor["declarations"]["gate"]["digest"],
+            _canonical_sha256(vals_harbor["declarations"]["gate"]["rules"]),
+        )
+        self.assertEqual(
+            vals_harbor["callers"][-1]["namespaceSelector"]["matchLabels"],
+            {"workspaces.harbor.example/uses-kernel": "true"},
+        )
+
+        # Operator installationCalls covers capability reads + standing budget tasks for harbor.
+        budget_entry = next(
+            e for e in vals_harbor["installationCalls"] if e["call"] == "budget"
+        )
+        self.assertEqual(budget_entry["object_type"], "harbor")
+        self.assertEqual(
+            budget_entry["tasks"],
+            ["betrieb/{stream}", "c-vertragsfrist", "c-leistungsanfrage", "betrieb/kai-ops"],
+        )
+        cap_reads = {
+            (e["call"], e["capability"])
+            for e in vals_harbor["installationCalls"]
+            if e["call"] in {"project", "fold", "records", "release-history"}
+        }
+        self.assertEqual(
+            cap_reads,
+            {
+                (c, cap)
+                for cap in ("vertragsfrist", "leistungsanfrage")
+                for c in ("project", "fold", "records", "release-history")
+            },
+        )
+
+        # W1 adapter parity across Layer-2 egress.adapters and installation overlay.
+        self.assertEqual(
+            _extract_kernel_egress_adapters(
+                vals_harbor["egress"]["adapters"],
+                "workspaces.harbor.example",
+                "harbor-host",
+            ),
+            {("bestand-adapter", 8443)},
+        )
+        self.assertEqual(
+            _extract_declared_adapters(overlay_harbor["installation"]["core"]),
+            {("bestand-adapter", 8443)},
+        )
+
+        # 3. Simulate Helm Layer-0 <- Layer-1 (enterprise.generated.yaml with planted hostile
+        # infra overrides) <- Layer-2 (valuesObject) and prove W2 precedence + schema validity!
+        synthetic_layer1: dict[str, Any] = {
+            # Enterprise-owned Layer-1 members that MUST survive merge:
+            "streams": {"reads": ["vertragsfrist", "leistungsanfrage"]},
+            "declarations": {
+                "authority": {
+                    "capabilities": [
+                        {"name": "vertragsfrist", "run": "group:/harbor/kai-ops/sachbearbeitung"}
+                    ],
+                    "rows": [],
+                },
+                "calls": [
+                    {
+                        "subject": "group:/harbor/kai-ops/sachbearbeitung",
+                        "call": "project",
+                        "capability": "vertragsfrist",
+                        "object_type": "",
+                    }
+                ],
+                "flow": {
+                    "model": "normal",
+                    "classes": ["public", "normal", "vertraulich", "streng-vertraulich", "besonders"],
+                },
+                "adapters": {
+                    "bestand-adapter": {
+                        "at": "adapter.adapter-bestand-adapter.svc:8443",
+                        "id": "spiffe://harbor.example/adapter/bestand-adapter",
+                    }
+                },
+                # Planted hostile infra overrides inside Layer-1 that Layer-2 MUST overwrite:
+                "gate": {"digest": ZERO_DIGEST, "rules": {"classes": {"installation.yaml": 0}, "rules": []}},
+                "publish": {"chain": "evil/blobs", "task": "evil/task", "max": 1},
+                "keys": {"digest": ZERO_DIGEST, "list": {"keys": []}},
+            },
+            # Planted hostile top-level overrides inside Layer-1 that Layer-2 MUST overwrite:
+            "input": "evil-input-override",
+            "image": "evil.example.invalid/kernel@" + ZERO_DIGEST,
+            "edgeKeys": {"otherOrigin": True},
+            "installationCalls": [],
+        }
+        merged_01 = _helm_coalesce_tables(KERNEL_CHART_LAYER0_DEFAULTS, synthetic_layer1)
+        merged_012 = _helm_coalesce_tables(merged_01, vals_harbor)
+
+        # Enterprise Layer-1 keys survived intact:
+        self.assertEqual(merged_012["streams"], {"reads": ["vertragsfrist", "leistungsanfrage"]})
+        self.assertEqual(
+            merged_012["declarations"]["authority"],
+            synthetic_layer1["declarations"]["authority"],
+        )
+        self.assertEqual(
+            merged_012["declarations"]["calls"],
+            synthetic_layer1["declarations"]["calls"],
+        )
+        self.assertEqual(
+            merged_012["declarations"]["flow"],
+            synthetic_layer1["declarations"]["flow"],
+        )
+        self.assertEqual(
+            merged_012["declarations"]["adapters"],
+            synthetic_layer1["declarations"]["adapters"],
+        )
+        # Layer-2 valuesObject overwrote EVERY planted hostile override:
+        self.assertEqual(merged_012["input"], "")
+        self.assertEqual(merged_012["image"], vals_harbor["image"])
+        self.assertIs(merged_012["edgeKeys"]["otherOrigin"], False)
+        self.assertEqual(merged_012["installationCalls"], vals_harbor["installationCalls"])
+        self.assertEqual(merged_012["declarations"]["gate"], vals_harbor["declarations"]["gate"])
+        self.assertEqual(merged_012["declarations"]["publish"], vals_harbor["declarations"]["publish"])
+        self.assertEqual(merged_012["declarations"]["keys"], vals_harbor["declarations"]["keys"])
+        # Effective merged document is 100% valid against nexus_v2@60f28c5c values.schema.json:
+        self.assertEqual(list(self.kernel_values_validator.iter_errors(merged_012)), [])
+
+        # 4. Self-contained rendered harbor installation passes installation.schema.json with zero
+        # stale default pool selector labels, AND renders charts/installation and charts/boundary
+        # (both kernel + standalone!) with CSI snapshot StorageClass / VolumeSnapshotClass wired.
+        harbor_inst_only = {
+            "schema": overlay_harbor["schema"],
+            "installation": overlay_harbor["installation"],
+        }
+        Draft202012Validator(inst_schema).validate(harbor_inst_only)
+        self.assertEqual(
+            overlay_harbor["installation"]["pools"]["controlPlane"]["nodeSelector"],
+            {"workspaces.harbor.example/cp-pool": "true"},
+        )
+        self.assertEqual(
+            overlay_harbor["installation"]["pools"]["shared"]["nodeSelector"],
+            {"workspaces.harbor.example/shared-pool": "true"},
+        )
+        self.assertEqual(
+            overlay_harbor["installation"]["core"]["adapters"]["nodeSelector"],
+            {"workspaces.harbor.example/adapter-pool": "true"},
+        )
+        self.assertEqual(
+            overlay_harbor["installation"]["storage"]["controlPlaneClass"],
+            "csi-hostpath-retain",
+        )
+        self.assertEqual(
+            overlay_harbor["installation"]["storage"]["volumeSnapshotClass"],
+            "csi-hostpath-snapclass",
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            overlay_path = Path(td) / "harbor-overlay.yaml"
+            overlay_path.write_text(
+                yaml.safe_dump(overlay_harbor, sort_keys=False), encoding="utf-8"
+            )
+            inst_proc = subprocess.run(
+                [
+                    "helm",
+                    "template",
+                    "harbor-inst",
+                    str(CHARTS_DIR / "installation"),
+                    "-f",
+                    str(DEPLOY_DIR / "controller-values.yaml"),
+                    "-f",
+                    str(overlay_path),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            inst_docs = [
+                d
+                for d in yaml.load_all(inst_proc.stdout, Loader=_UniqueKeySafeLoader)
+                if isinstance(d, dict)
+            ]
+            by_kn = {(d.get("kind"), (d.get("metadata") or {}).get("name")): d for d in inst_docs}
+            self.assertEqual(
+                by_kn[("ClusterSPIFFEID", "workspace-controller")]["spec"]["spiffeIDTemplate"],
+                "spiffe://harbor.example/core/workspace-controller",
+            )
+            self.assertIn(("ApplicationSet", "workspace-adapters"), by_kn)
+            self.assertIn(("PriorityClass", "workspace-binding-adapter"), by_kn)
+            self.assertNotIn(
+                ZERO_DIGEST, overlay_harbor["installation"]["core"]["adapters"]["adapterChart"]
+            )
+            self.assertTrue(
+                overlay_harbor["installation"]["core"]["adapters"]["adapterChart"].endswith(
+                    f"@{TEST_ADAPTER_CHART_DIGEST}"
+                )
+            )
+            self.assertEqual(
+                overlay_harbor["installation"]["git"]["declarationRepo"],
+                "https://forgejo.git-sys.svc.cluster.local:443/harbor/declarations.git",
+            )
+
+            # Verify every cluster-scoped object rendered by charts/installation (including W1 A9
+            # adapter policies/bindings and PriorityClass) is explicitly deleted by core-down.sh!
+            down_text = (SCRIPTS_DIR / "core-down.sh").read_text(encoding="utf-8")
+            cluster_kinds = {
+                "ValidatingAdmissionPolicy",
+                "ValidatingAdmissionPolicyBinding",
+                "PriorityClass",
+                "PriorityLevelConfiguration",
+                "ClusterRole",
+                "ClusterRoleBinding",
+                "ClusterSPIFFEID",
+            }
+            for doc in inst_docs:
+                if doc.get("kind") in cluster_kinds:
+                    obj_name = (doc.get("metadata") or {}).get("name", "")
+                    self.assertIn(
+                        obj_name,
+                        down_text,
+                        f"core-down.sh must clean up cluster-scoped {doc['kind']}/{obj_name}",
+                    )
+
+            # Verify custom kernel_path propagates consistently to valuesObject and installation overlay.
+            _, vals_kpath, overlay_kpath, _ = render_mod.build_core_artifacts(
+                base_kernel_values=self.kernel_vals,
+                base_installation_doc=self.inst_doc,
+                pub_hex=TEST_PUB_HEX,
+                chart_digest=TEST_CHART_DIGEST,
+                controller_digest=TEST_CTRL_DIGEST,
+                trust_domain="harbor.example",
+                kernel_path="core/custom-kernel",
+            )
+            self.assertEqual(vals_kpath["installation"]["kernel"], "core/custom-kernel")
+            self.assertEqual(
+                overlay_kpath["installation"]["core"]["kernelSpiffeId"],
+                "spiffe://harbor.example/core/custom-kernel",
+            )
+
+            # Verify render-core.py CLI main() writes all 4 expected files cleanly.
+            cli_dir = Path(td) / "cli-out"
+            cli_dir.mkdir()
+            rc = render_mod.main(
+                [
+                    "--kernel-values",
+                    str(DEPLOY_DIR / "kernel-values.yaml"),
+                    "--installation-file",
+                    str(DEPLOY_DIR / "installation-kernel.yaml"),
+                    "--signer-json",
+                    json.dumps({"keys": [{"public": TEST_PUB_HEX}]}),
+                    "--chart-digest",
+                    TEST_CHART_DIGEST,
+                    "--controller-digest",
+                    TEST_CTRL_DIGEST,
+                    "--factory",
+                    "harbor",
+                    "--installation-name",
+                    "harbor-host",
+                    "--trust-domain",
+                    "harbor.example",
+                    "--adapters",
+                    "bestand-adapter:8443",
+                    "--adapter-chart-digest",
+                    TEST_ADAPTER_CHART_DIGEST,
+                    "--has-cilium-crd",
+                    "--out-application",
+                    str(cli_dir / "app.yaml"),
+                    "--out-values-object",
+                    str(cli_dir / "vals.yaml"),
+                    "--out-installation-overlay",
+                    str(cli_dir / "inst.yaml"),
+                    "--out-key-list",
+                    str(cli_dir / "keys.json"),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            for fname in ("app.yaml", "vals.yaml", "inst.yaml", "keys.json"):
+                self.assertTrue((cli_dir / fname).is_file())
+
+            for stream_file, expected_uses_kernel in (
+                ("stream-kernel.yaml", "true"),
+                ("stream-standalone.yaml", "false"),
+            ):
+                b_proc = subprocess.run(
+                    [
+                        "helm",
+                        "template",
+                        "harbor-stream",
+                        str(CHARTS_DIR / "boundary"),
+                        "-f",
+                        str(overlay_path),
+                        "-f",
+                        str(DEPLOY_DIR / stream_file),
+                    ],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                b_docs = [
+                    d
+                    for d in yaml.load_all(b_proc.stdout, Loader=_UniqueKeySafeLoader)
+                    if isinstance(d, dict)
+                ]
+                ns_doc = next(d for d in b_docs if d.get("kind") == "Namespace")
+                self.assertEqual(
+                    ns_doc["metadata"]["labels"]["workspaces.harbor.example/installation"],
+                    "harbor-host",
+                )
+                self.assertEqual(
+                    ns_doc["metadata"]["labels"]["workspaces.harbor.example/uses-kernel"],
+                    expected_uses_kernel,
+                )
+
+        # 5. Negative fail-closed tests on render-core.py invariants.
+        with self.assertRaisesRegex(ValueError, "must not name controller SPIFFE ID"):
+            render_mod.validate_installation_call(
+                {
+                    "subject": "spiffe://harbor.example/core/workspace-controller",
+                    "call": "checkpoint",
+                    "capability": "",
+                    "object_type": "",
+                },
+                factory="harbor",
+                trust_domain="harbor.example",
+                controller_spiffe_id="spiffe://harbor.example/core/workspace-controller",
+            )
+        with self.assertRaisesRegex(ValueError, "keys must equal"):
+            render_mod.validate_installation_call(
+                {
+                    "subject": "operator",
+                    "call": "budget",
+                    "capability": "",
+                    "object_type": "harbor",
+                },
+                factory="harbor",
+                trust_domain="harbor.example",
+                controller_spiffe_id="spiffe://harbor.example/core/workspace-controller",
+            )
+        with self.assertRaisesRegex(ValueError, "requires a non-empty tasks list"):
+            render_mod.validate_installation_call(
+                {
+                    "subject": "operator",
+                    "call": "budget",
+                    "capability": "",
+                    "object_type": "harbor",
+                    "tasks": [],
+                },
+                factory="harbor",
+                trust_domain="harbor.example",
+                controller_spiffe_id="spiffe://harbor.example/core/workspace-controller",
+            )
+        with self.assertRaisesRegex(ValueError, "stream|placeholder"):
+            render_mod.validate_installation_call(
+                {
+                    "subject": "operator/{stream}",
+                    "call": "mode",
+                    "capability": "",
+                    "object_type": "harbor",
+                },
+                factory="harbor",
+                trust_domain="harbor.example",
+                controller_spiffe_id="spiffe://harbor.example/core/workspace-controller",
+            )
+        with self.assertRaisesRegex(ValueError, "violates D21/W2/W1 floor"):
+            render_mod.build_core_artifacts(
+                base_kernel_values=self.kernel_vals,
+                base_installation_doc=self.inst_doc,
+                pub_hex=TEST_PUB_HEX,
+                chart_digest=TEST_CHART_DIGEST,
+                controller_digest=TEST_CTRL_DIGEST,
+                extra_gate_classes={"installation.yaml": 1},
+            )
+        with self.assertRaisesRegex(ValueError, "single DNS label"):
+            render_mod.build_core_artifacts(
+                base_kernel_values=self.kernel_vals,
+                base_installation_doc=self.inst_doc,
+                pub_hex=TEST_PUB_HEX,
+                chart_digest=TEST_CHART_DIGEST,
+                controller_digest=TEST_CTRL_DIGEST,
+                factory="harbor.bad",
+            )
+        bad_base = copy.deepcopy(self.kernel_vals)
+        bad_base["streams"] = {"reads": []}
+        with self.assertRaisesRegex(ValueError, "omit Layer-1 key 'streams'"):
+            render_mod.build_core_artifacts(
+                base_kernel_values=bad_base,
+                base_installation_doc=self.inst_doc,
+                pub_hex=TEST_PUB_HEX,
+                chart_digest=TEST_CHART_DIGEST,
+                controller_digest=TEST_CTRL_DIGEST,
+            )
+        # Missing/zero adapter_chart_digest must fail closed whenever adapters are declared.
+        with self.assertRaisesRegex(ValueError, "adapter_chart_digest"):
+            render_mod.build_core_artifacts(
+                base_kernel_values=self.kernel_vals,
+                base_installation_doc=self.inst_doc,
+                pub_hex=TEST_PUB_HEX,
+                chart_digest=TEST_CHART_DIGEST,
+                controller_digest=TEST_CTRL_DIGEST,
+                adapters=(("bestand-adapter", 8443),),
+                adapter_chart_digest="",
+            )
+        with self.assertRaisesRegex(ValueError, "adapter_chart_digest"):
+            render_mod.build_core_artifacts(
+                base_kernel_values=self.kernel_vals,
+                base_installation_doc=self.inst_doc,
+                pub_hex=TEST_PUB_HEX,
+                chart_digest=TEST_CHART_DIGEST,
+                controller_digest=TEST_CTRL_DIGEST,
+                adapters=(("bestand-adapter", 8443),),
+                adapter_chart_digest=ZERO_DIGEST,
+            )
+        # Strict schema-aligned validation bounds (MEDIUM-4).
+        with self.assertRaisesRegex(ValueError, "factory"):
+            render_mod.build_core_artifacts(
+                base_kernel_values=self.kernel_vals,
+                base_installation_doc=self.inst_doc,
+                pub_hex=TEST_PUB_HEX,
+                chart_digest=TEST_CHART_DIGEST,
+                controller_digest=TEST_CTRL_DIGEST,
+                factory="a" * 31,
+            )
+        with self.assertRaisesRegex(ValueError, "invalid adapter name"):
+            render_mod.parse_adapters_spec("1bad:8443")
+        with self.assertRaisesRegex(ValueError, "invalid dataClass"):
+            render_mod.build_core_artifacts(
+                base_kernel_values=self.kernel_vals,
+                base_installation_doc=self.inst_doc,
+                pub_hex=TEST_PUB_HEX,
+                chart_digest=TEST_CHART_DIGEST,
+                controller_digest=TEST_CTRL_DIGEST,
+                data_classes=("normal", "bad_underscore"),
+            )
+        with self.assertRaisesRegex(ValueError, "label_prefix"):
+            render_mod.build_core_artifacts(
+                base_kernel_values=self.kernel_vals,
+                base_installation_doc=self.inst_doc,
+                pub_hex=TEST_PUB_HEX,
+                chart_digest=TEST_CHART_DIGEST,
+                controller_digest=TEST_CTRL_DIGEST,
+                label_prefix="nodot",
+            )
+        with self.assertRaisesRegex(ValueError, "declaration_repo"):
+            render_mod.build_core_artifacts(
+                base_kernel_values=self.kernel_vals,
+                base_installation_doc=self.inst_doc,
+                pub_hex=TEST_PUB_HEX,
+                chart_digest=TEST_CHART_DIGEST,
+                controller_digest=TEST_CTRL_DIGEST,
+                declaration_repo="harbor/declarations.git",
+            )
+        with self.assertRaisesRegex(ValueError, "invalid operator budget task"):
+            render_mod.build_core_artifacts(
+                base_kernel_values=self.kernel_vals,
+                base_installation_doc=self.inst_doc,
+                pub_hex=TEST_PUB_HEX,
+                chart_digest=TEST_CHART_DIGEST,
+                controller_digest=TEST_CTRL_DIGEST,
+                operator_tasks=("bad task with space",),
+            )
 
     def test_charts_installation_and_boundary_render_cleanly_for_throwaway_files(self) -> None:
         proc = subprocess.run(
@@ -640,28 +1419,62 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
             self.assertEqual(vc_proc.returncode, 0)
 
     def test_scripts_syntax_oci_helper_and_makefile_targets(self) -> None:
-        for script in ("core-up.sh", "core-down.sh"):
+        for script_path in (
+            SCRIPTS_DIR / "up.sh",
+            SCRIPTS_DIR / "down.sh",
+            SCRIPTS_DIR / "core-up.sh",
+            SCRIPTS_DIR / "core-down.sh",
+            SCRIPTS_DIR / "acceptance-up.sh",
+            SCRIPTS_DIR / "acceptance-down.sh",
+            SNAPSHOTS_SCRIPTS_DIR / "up.sh",
+            SNAPSHOTS_SCRIPTS_DIR / "down.sh",
+            GATEWAY_SCRIPTS_DIR / "up.sh",
+            GATEWAY_SCRIPTS_DIR / "down.sh",
+        ):
             proc = subprocess.run(
-                ["bash", "-n", str(SCRIPTS_DIR / script)],
+                ["bash", "-n", str(script_path)],
                 capture_output=True,
                 text=True,
             )
-            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
-
-        oci_push_path = SCRIPTS_DIR / "oci-push.py"
-        with tempfile.TemporaryDirectory() as td:
-            py_compile.compile(
-                str(oci_push_path),
-                cfile=str(Path(td) / "oci_push.pyc"),
-                doraise=True,
+            self.assertEqual(
+                proc.returncode, 0, msg=f"{script_path.relative_to(REPO_ROOT)}: {proc.stderr}"
             )
 
-        # Verify core-up.sh registry proxy image matches deps.txt pin.
+        with tempfile.TemporaryDirectory() as td:
+            for py_script in (SCRIPTS_DIR / "oci-push.py", SCRIPTS_DIR / "render-core.py"):
+                py_compile.compile(
+                    str(py_script),
+                    cfile=str(Path(td) / (py_script.stem + ".pyc")),
+                    doraise=True,
+                )
+
+        # Verify core-up.sh registry proxy image matches deps.txt pin and uses declarative
+        # Argo CD Application/kernel (zero imperative `helm upgrade --install` of the kernel).
         up_text = (SCRIPTS_DIR / "core-up.sh").read_text(encoding="utf-8")
         expected_reg_img = "docker.io/library/registry:" + self.deps_pins["docker.io/library/registry"]
         self.assertIn(expected_reg_img, up_text)
+        self.assertIn("render-core.py", up_text)
+        self.assertIn("push-chart", up_text)
+        self.assertIn("kernel-application.yaml", up_text)
+        self.assertNotIn("helm upgrade --install", up_text)
 
-        # Verify oci-push.py deterministic layer builder, push-archive, and package-binary fail-closed paths.
+        # Verify acceptance-up.sh wires base + throwaway-snapshots (Property 14) + gateway + core.
+        acc_up_text = (SCRIPTS_DIR / "acceptance-up.sh").read_text(encoding="utf-8")
+        self.assertIn("throwaway-snapshots/scripts/up.sh", acc_up_text)
+        self.assertIn("throwaway-gateway/scripts/up.sh", acc_up_text)
+        self.assertIn("csi-hostpath-retain", acc_up_text)
+        self.assertIn("csi-hostpath-snapclass", acc_up_text)
+
+        # Verify acceptance-down.sh runs gateway teardown before core-down.sh (preserving ws-core
+        # Helm secret for cluster-scoped gateway cleanup) and snapshots teardown after core-down.sh.
+        acc_down_text = (SCRIPTS_DIR / "acceptance-down.sh").read_text(encoding="utf-8")
+        idx_gw = acc_down_text.index('bash "${REPO_ROOT}/deploy/throwaway-gateway/scripts/down.sh"')
+        idx_core = acc_down_text.index('bash "${SCRIPT_DIR}/core-down.sh"')
+        idx_snap = acc_down_text.index('bash "${REPO_ROOT}/deploy/throwaway-snapshots/scripts/down.sh"')
+        self.assertLess(idx_gw, idx_core)
+        self.assertLess(idx_core, idx_snap)
+
+        # Verify oci-push.py deterministic layer builder, push-archive, package-binary, and push-chart.
         mod = _load_oci_push_module()
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
@@ -739,17 +1552,110 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
                     ),
                 )
 
-        # Verify zero developer home paths in all WS-INST-4 throwaway artifacts and docs.
+            # cmd_push_chart publishes deterministic CNCF OCI Helm chart manifest, verifies
+            # expected_digest BEFORE mutating registry, and enforces Chart.yaml name == repo basename.
+            chart_tgz_a = td_path / "nexus-kernel-0.1.0-a.tgz"
+            chart_tgz_b = td_path / "nexus-kernel-0.1.0-b.tgz"
+            _write_synthetic_helm_chart_tgz(chart_tgz_a, include_chart_yaml=True, mtime=1700000001)
+            _write_synthetic_helm_chart_tgz(chart_tgz_b, include_chart_yaml=True, mtime=1700009999)
+            chart_client_a = _FakeRegistryClient()
+            chart_client_b = _FakeRegistryClient()
+            mod.cmd_push_chart(
+                chart_client_a,
+                argparse.Namespace(
+                    archive=chart_tgz_a,
+                    repo="charts/nexus-kernel",
+                    tag="0.1.0",
+                    expected_digest="",
+                ),
+            )
+            mod.cmd_push_chart(
+                chart_client_b,
+                argparse.Namespace(
+                    archive=chart_tgz_b,
+                    repo="charts/nexus-kernel",
+                    tag="0.1.0",
+                    expected_digest="",
+                ),
+            )
+            self.assertIn(("charts/nexus-kernel", "0.1.0"), chart_client_a.manifests)
+            mt, raw_man_a = chart_client_a.manifests[("charts/nexus-kernel", "0.1.0")]
+            _, raw_man_b = chart_client_b.manifests[("charts/nexus-kernel", "0.1.0")]
+            self.assertEqual(mt, "application/vnd.oci.image.manifest.v1+json")
+            dig_a = "sha256:" + hashlib.sha256(raw_man_a).hexdigest()
+            dig_b = "sha256:" + hashlib.sha256(raw_man_b).hexdigest()
+            self.assertRegex(dig_a, r"^sha256:[0-9a-f]{64}$")
+            self.assertEqual(
+                dig_a, dig_b, "push-chart must canonicalize .tgz deterministically across mtimes"
+            )
+            parsed_man = json.loads(raw_man_a.decode("utf-8"))
+            self.assertEqual(
+                parsed_man["config"]["mediaType"], "application/vnd.cncf.helm.config.v1+json"
+            )
+            self.assertEqual(
+                parsed_man["layers"][0]["mediaType"],
+                "application/vnd.cncf.helm.chart.content.v1.tar+gzip",
+            )
+
+            # Wrong expected_digest must fail BEFORE uploading any blob or manifest.
+            mismatch_client = _FakeRegistryClient()
+            with self.assertRaisesRegex(RuntimeError, "aborted before upload"):
+                mod.cmd_push_chart(
+                    mismatch_client,
+                    argparse.Namespace(
+                        archive=chart_tgz_a,
+                        repo="charts/nexus-kernel",
+                        tag="0.1.0",
+                        expected_digest=ZERO_DIGEST,
+                    ),
+                )
+            self.assertEqual(mismatch_client.blobs, {})
+            self.assertEqual(mismatch_client.manifests, {})
+
+            # Mismatched Chart.yaml name vs OCI repo basename must fail closed (Argo CD #28779).
+            wrong_name_tgz = td_path / "wrong-name.tgz"
+            _write_synthetic_helm_chart_tgz(wrong_name_tgz, chart_name="kern")
+            with self.assertRaisesRegex(RuntimeError, "OCI repo basename"):
+                mod.cmd_push_chart(
+                    _FakeRegistryClient(),
+                    argparse.Namespace(
+                        archive=wrong_name_tgz,
+                        repo="charts/nexus-kernel",
+                        tag="0.1.0",
+                        expected_digest="",
+                    ),
+                )
+
+            bad_chart_tgz = td_path / "bad-chart.tgz"
+            _write_synthetic_helm_chart_tgz(bad_chart_tgz, include_chart_yaml=False)
+            with self.assertRaisesRegex(RuntimeError, "Chart.yaml"):
+                mod.cmd_push_chart(
+                    _FakeRegistryClient(),
+                    argparse.Namespace(
+                        archive=bad_chart_tgz,
+                        repo="charts/nexus-kernel",
+                        tag="0.1.0",
+                        expected_digest="",
+                    ),
+                )
+
+        # Verify zero developer home paths in all WS-INST-4 / WS-ENT-2 throwaway artifacts and docs.
         for path in (
+            DEPLOY_DIR / "README.md",
             DEPLOY_DIR / "kernel-values.yaml",
             DEPLOY_DIR / "installation-kernel.yaml",
             DEPLOY_DIR / "controller-values.yaml",
             DEPLOY_DIR / "stream-kernel.yaml",
             DEPLOY_DIR / "stream-standalone.yaml",
+            SCRIPTS_DIR / "up.sh",
             SCRIPTS_DIR / "core-up.sh",
             SCRIPTS_DIR / "core-down.sh",
+            SCRIPTS_DIR / "acceptance-up.sh",
+            SCRIPTS_DIR / "acceptance-down.sh",
             SCRIPTS_DIR / "oci-push.py",
+            SCRIPTS_DIR / "render-core.py",
             REPO_ROOT / "docs" / "walkthrough.md",
+            REPO_ROOT / "docs" / "guide" / "with-the-kernel.md",
             MAKEFILE,
         ):
             text = path.read_text(encoding="utf-8")
@@ -761,8 +1667,19 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
         mk = MAKEFILE.read_text(encoding="utf-8")
         self.assertIn("throwaway-core-up:", mk)
         self.assertIn("throwaway-core-down:", mk)
+        self.assertIn("throwaway-acceptance-up:", mk)
+        self.assertIn("throwaway-acceptance-down:", mk)
         self.assertIn("deploy/throwaway-host/scripts/core-up.sh", mk)
         self.assertIn("deploy/throwaway-host/scripts/core-down.sh", mk)
+        self.assertIn("deploy/throwaway-host/scripts/acceptance-up.sh", mk)
+        self.assertIn("deploy/throwaway-host/scripts/acceptance-down.sh", mk)
+        # Makefile must NOT pre-populate THROWAWAY_TRUST_DOMAIN so standalone THROWAWAY_VALUES_FILE
+        # overrides in make throwaway-base-up / throwaway-gateway-up are never clobbered.
+        self.assertRegex(mk, r"(?m)^THROWAWAY_TRUST_DOMAIN\s*\?=\s*$")
+        # argocd-repo-server must export SSL_CERT_DIR including /app/config/tls for private OCI CAs.
+        argo_tpl = (DEPLOY_DIR / "templates" / "argocd.yaml").read_text(encoding="utf-8")
+        self.assertIn("SSL_CERT_DIR", argo_tpl)
+        self.assertIn("/app/config/tls", argo_tpl)
 
     def test_oci_push_handles_multi_arch_oci_image_index(self) -> None:
         mod = _load_oci_push_module()
@@ -854,14 +1771,14 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
                 argparse.Namespace(
                     archive=tar_path,
                     repo="nexus/kernel-node",
-                    tag="c39c41cb",
+                    tag="60f28c5c",
                     expected_digest=img_idx_dig,
                 ),
             )
             self.assertIn(("nexus/kernel-node", amd_dig), fake_rc.manifests)
             self.assertIn(("nexus/kernel-node", arm_dig), fake_rc.manifests)
-            self.assertIn(("nexus/kernel-node", "c39c41cb"), fake_rc.manifests)
-            top_mt, top_raw = fake_rc.manifests[("nexus/kernel-node", "c39c41cb")]
+            self.assertIn(("nexus/kernel-node", "60f28c5c"), fake_rc.manifests)
+            top_mt, top_raw = fake_rc.manifests[("nexus/kernel-node", "60f28c5c")]
             self.assertEqual(top_mt, "application/vnd.oci.image.index.v1+json")
             self.assertEqual("sha256:" + hashlib.sha256(top_raw).hexdigest(), img_idx_dig)
 
@@ -872,7 +1789,7 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
                     argparse.Namespace(
                         archive=tar_path,
                         repo="nexus/kernel-node",
-                        tag="c39c41cb",
+                        tag="60f28c5c",
                         expected_digest="sha256:" + "0" * 64,
                     ),
                 )

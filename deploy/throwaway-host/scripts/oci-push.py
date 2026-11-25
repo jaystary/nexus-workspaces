@@ -2,7 +2,7 @@
 # Feature: WS-INST-4
 """Stdlib-only OCI Distribution v2 pusher and distroless binary packager for throwaway hosts.
 
-Supports two subcommands:
+Supports three subcommands:
   1. `push-archive`: Verifies an OCI layout `.tar` archive (such as the handed-over
      `nexus_v2` `kernel.tar`), pushes every blob over verified HTTPS to an OCI Distribution v2
      registry, and asserts the registry returns the exact expected manifest digest.
@@ -10,6 +10,9 @@ Supports two subcommands:
      or `key-stand-in`) into a deterministic, non-root (`65532:65532`) OCI image built on the
      pinned `gcr.io/distroless/cc-debian13:nonroot` base layers carried in the verified kernel OCI
      archive, and pushes it to the registry without requiring a Docker daemon.
+  3. `push-chart`: Pushes a packaged Helm chart `.tgz` archive (such as `nexus-kernel-0.1.0.tgz`)
+     as a standard CNCF OCI Helm chart artifact over verified HTTPS (`--ca-file`) and prints the
+     exact immutable OCI manifest digest for Argo CD `oci://` pinning.
 """
 
 from __future__ import annotations
@@ -331,6 +334,110 @@ def cmd_package_binary(client: RegistryClient, args: argparse.Namespace) -> None
     print(pushed)
 
 
+def _canonicalize_chart_tgz(tgz_bytes: bytes, archive_path: Path) -> tuple[bytes, dict[str, Any]]:
+    """Re-packs a Helm chart .tgz deterministically (sorted paths, mtime=0, uid/gid=0) and parses Chart.yaml."""
+    import yaml  # noqa: PLC0415
+
+    entries: list[tuple[tarfile.TarInfo, bytes]] = []
+    chart_meta: dict[str, Any] | None = None
+    chart_yaml_count = 0
+    with tarfile.open(fileobj=io.BytesIO(tgz_bytes), mode="r:gz") as src:
+        members = sorted(src.getmembers(), key=lambda m: m.name)
+        for m in members:
+            if m.name.startswith("/") or ".." in Path(m.name).parts:
+                raise RuntimeError(f"unsafe tar entry {m.name!r} in chart archive {archive_path}")
+            if m.issym() or m.islnk() or m.isdev():
+                raise RuntimeError(f"unsupported special tar entry {m.name!r} in chart archive {archive_path}")
+            if not (m.isfile() or m.isdir()):
+                continue
+            payload = b""
+            if m.isfile():
+                extracted = src.extractfile(m)
+                if extracted is None:
+                    raise RuntimeError(f"failed to read {m.name!r} from {archive_path}")
+                payload = extracted.read()
+                parts = Path(m.name).parts
+                if len(parts) == 2 and parts[1] == "Chart.yaml":
+                    chart_yaml_count += 1
+                    parsed = yaml.safe_load(payload.decode("utf-8"))
+                    if not isinstance(parsed, dict):
+                        raise RuntimeError("Chart.yaml must be a YAML mapping")
+                    chart_meta = parsed
+            ti = tarfile.TarInfo(name=m.name)
+            ti.type = tarfile.DIRTYPE if m.isdir() else tarfile.REGTYPE
+            ti.size = 0 if m.isdir() else len(payload)
+            ti.mode = 0o755 if m.isdir() else (0o755 if (m.mode & 0o111) else 0o644)
+            ti.mtime = 0
+            ti.uid = 0
+            ti.gid = 0
+            ti.uname = ""
+            ti.gname = ""
+            entries.append((ti, payload))
+
+    if chart_yaml_count != 1 or chart_meta is None:
+        raise RuntimeError(
+            f"chart archive {archive_path} must contain exactly one <chart>/Chart.yaml (found {chart_yaml_count})"
+        )
+
+    out_buf = io.BytesIO()
+    with gzip.GzipFile(filename="", mode="wb", fileobj=out_buf, mtime=0, compresslevel=9) as gz:
+        with tarfile.open(fileobj=gz, mode="w", format=tarfile.USTAR_FORMAT) as dst:
+            for ti, payload in entries:
+                dst.addfile(ti, io.BytesIO(payload) if ti.isfile() else None)
+    return out_buf.getvalue(), chart_meta
+
+
+def cmd_push_chart(client: RegistryClient, args: argparse.Namespace) -> None:
+    archive_path = Path(args.archive)
+    canon_tgz, chart_meta = _canonicalize_chart_tgz(archive_path.read_bytes(), archive_path)
+    chart_name = str(chart_meta.get("name") or "").strip()
+    chart_version = str(chart_meta.get("version") or "").strip()
+    if not chart_name or not chart_version:
+        raise RuntimeError("Chart.yaml must declare non-empty name and version")
+    repo_basename = args.repo.rstrip("/").rsplit("/", 1)[-1]
+    if repo_basename != chart_name:
+        raise RuntimeError(
+            f"OCI repo basename {repo_basename!r} must equal Chart.yaml name {chart_name!r} "
+            "(Argo CD OCI Helm extraction requires matching chart directory name)"
+        )
+
+    cfg_bytes = json.dumps(chart_meta, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    cfg_digest = "sha256:" + hashlib.sha256(cfg_bytes).hexdigest()
+    layer_digest = "sha256:" + hashlib.sha256(canon_tgz).hexdigest()
+    manifest = {
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": {
+            "mediaType": "application/vnd.cncf.helm.config.v1+json",
+            "digest": cfg_digest,
+            "size": len(cfg_bytes),
+        },
+        "layers": [
+            {
+                "mediaType": "application/vnd.cncf.helm.chart.content.v1.tar+gzip",
+                "digest": layer_digest,
+                "size": len(canon_tgz),
+            }
+        ],
+    }
+    man_bytes = json.dumps(manifest, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    computed_digest = "sha256:" + hashlib.sha256(man_bytes).hexdigest()
+    if args.expected_digest and computed_digest != args.expected_digest:
+        raise RuntimeError(
+            f"chart manifest digest {computed_digest} != expected {args.expected_digest} (aborted before upload)"
+        )
+
+    client.push_blob(args.repo, cfg_digest, cfg_bytes)
+    client.push_blob(args.repo, layer_digest, canon_tgz)
+    tag = args.tag or chart_version
+    pushed = client.push_manifest(
+        args.repo, tag, "application/vnd.oci.image.manifest.v1+json", man_bytes
+    )
+    if pushed != computed_digest:
+        raise RuntimeError(f"registry returned chart digest {pushed} != computed {computed_digest}")
+    print(pushed)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Push OCI images to throwaway oci-registry.")
     parser.add_argument("--connect-host", default="127.0.0.1")
@@ -357,6 +464,12 @@ def main() -> int:
     p_bin.add_argument("--arch", default="amd64")
     p_bin.add_argument("--expected-bin-sha256", default="")
 
+    p_chart = sub.add_parser("push-chart")
+    p_chart.add_argument("--archive", required=True, type=Path)
+    p_chart.add_argument("--repo", required=True)
+    p_chart.add_argument("--tag", default="")
+    p_chart.add_argument("--expected-digest", default="")
+
     args = parser.parse_args()
     client = RegistryClient(
         connect_host=args.connect_host,
@@ -369,6 +482,8 @@ def main() -> int:
         cmd_push_archive(client, args)
     elif args.subcmd == "package-binary":
         cmd_package_binary(client, args)
+    elif args.subcmd == "push-chart":
+        cmd_push_chart(client, args)
     return 0
 
 

@@ -11,6 +11,8 @@ NS="${THROWAWAY_NS_GATEWAY:-ws-core}"
 ID_NS="${THROWAWAY_NS_IDENTITY:-id-sys}"
 GW_NAME="${THROWAWAY_GATEWAY_NAME:-model-gateway}"
 INT_GW_NAME="${THROWAWAY_INTERNAL_GATEWAY_NAME:-model-gateway-internal}"
+TRUST_DOMAIN="${THROWAWAY_TRUST_DOMAIN:-}"
+KERNEL_PATH="${THROWAWAY_KERNEL_PATH:-core/kernel}"
 WAIT_TIMEOUT="${THROWAWAY_WAIT_TIMEOUT:-300s}"
 CRD_MARK="app.kubernetes.io/managed-by=throwaway-gateway"
 
@@ -65,6 +67,12 @@ helm_args=(
   --set "gatewayName=${GW_NAME}"
   --set "internalGatewayName=${INT_GW_NAME}"
 )
+if [ -n "$TRUST_DOMAIN" ]; then
+  helm_args+=(
+    --set "trustDomain=${TRUST_DOMAIN}"
+    --set "kernelSpiffeId=spiffe://${TRUST_DOMAIN}/${KERNEL_PATH}"
+  )
+fi
 if [ -n "${THROWAWAY_GATEWAY_VALUES_FILE:-}" ]; then
   helm_args+=(--values "$THROWAWAY_GATEWAY_VALUES_FILE")
 fi

@@ -170,15 +170,38 @@ class TestE2eKernelOffline(unittest.TestCase):
                 require_openapi=True,
             )
             self.assertFalse(m.verified)
-            self.assertTrue(any("kernel_node_sha256 mismatch" in e for e in m.errors))
-            self.assertTrue(any("kernel_worker_sha256 mismatch" in e for e in m.errors))
-            self.assertTrue(any("key_stand_in_sha256 mismatch" in e for e in m.errors))
+            self.assertTrue(any("kernel_node_sha256" in e for e in m.errors))
+            self.assertTrue(any("kernel_worker_sha256" in e for e in m.errors))
+            self.assertTrue(any("key_stand_in_sha256" in e for e in m.errors))
             self.assertTrue(any("openapi.sha256 mismatch" in e for e in m.errors))
             self.assertEqual(m.kernel_node_sha256, hashlib.sha256(b"not-the-real-kernel-node").hexdigest())
             self.assertEqual(m.kernel_worker_sha256, hashlib.sha256(b"not-the-real-kernel-worker").hexdigest())
 
-            # Synthetic handover directory + matching custom pin passes cleanly.
+            # Explicit bare-binary pin with different hashes fails closed specifically on mismatch.
             orig = json.loads((REPO_ROOT / "fixtures" / "kernel-contract" / "kernel-pin.json").read_text(encoding="utf-8"))
+            mismatch_doc = json.loads(json.dumps(orig))
+            mismatch_doc["binaries"]["kernel_node_sha256"] = "a" * 64
+            mismatch_doc["binaries"]["kernel_worker_sha256"] = "b" * 64
+            mismatch_doc["binaries"]["key_stand_in_sha256"] = "c" * 64
+            mismatch_pin = tmp / "mismatch-pin.json"
+            mismatch_pin.write_text(json.dumps(mismatch_doc), encoding="utf-8")
+            m_bad = measure_and_verify_kernel_pin(
+                pin_path=mismatch_pin,
+                kernel_node_bin=fake_node,
+                kernel_worker_bin=fake_worker,
+                key_stand_in_bin=fake_standin,
+                openapi_json=fake_oa,
+                require_binaries=True,
+                require_worker=True,
+                require_openapi=True,
+            )
+            self.assertFalse(m_bad.verified)
+            self.assertTrue(any("kernel_node_sha256 mismatch" in e for e in m_bad.errors))
+            self.assertTrue(any("kernel_worker_sha256 mismatch" in e for e in m_bad.errors))
+            self.assertTrue(any("key_stand_in_sha256 mismatch" in e for e in m_bad.errors))
+            self.assertTrue(any("openapi.sha256 mismatch" in e for e in m_bad.errors))
+
+            # Synthetic handover directory + matching custom pin passes cleanly.
             orig["binaries"]["kernel_node_sha256"] = hashlib.sha256(fake_node.read_bytes()).hexdigest()
             orig["binaries"]["kernel_worker_sha256"] = hashlib.sha256(fake_worker.read_bytes()).hexdigest()
             orig["binaries"]["key_stand_in_sha256"] = hashlib.sha256(fake_standin.read_bytes()).hexdigest()
@@ -540,7 +563,7 @@ class TestE2eKernelOffline(unittest.TestCase):
             self.assertEqual(([s["context"] for s in statuses], pages), (["ci-0", "ci-1", "ci-2"], 2))
             status_ids = [s.get("id") for s in statuses]
             self.assertTrue(all(isinstance(i, int) and i >= 1 for i in status_ids), f"status ids invalid: {status_ids}")
-            self.assertEqual(len(set(status_ids)), len(status_ids), "paged status ids must be unique for c39c41cb")
+            self.assertEqual(len(set(status_ids)), len(status_ids), "paged status ids must be unique for pinned kernel")
 
             # A page shorter than `limit` is not the end; the total says more follows.
             total, first = get("/pulls/7/reviews?page=1&limit=50")

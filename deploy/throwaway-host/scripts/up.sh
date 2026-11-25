@@ -10,6 +10,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CHART_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 RELEASE_NAME="${THROWAWAY_RELEASE_NAME:-throwaway-base}"
 VALUES_FILE="${THROWAWAY_VALUES_FILE:-}"
+TRUST_DOMAIN="${THROWAWAY_TRUST_DOMAIN:-}"
 WAIT_TIMEOUT="${THROWAWAY_WAIT_TIMEOUT:-300s}"
 RETAIN_SC="${THROWAWAY_RETAIN_SC:-local-path-retain}"
 
@@ -197,6 +198,14 @@ if ! kubectl -n "$NS_SPIRE" get configmap spire-bundle >/dev/null 2>&1; then
 fi
 
 printf '==> [4/5] Installing/upgrading throwaway-host-base Helm chart\n'
+if [ -n "$TRUST_DOMAIN" ] && kubectl -n "$NS_SPIRE" get configmap spire-server >/dev/null 2>&1; then
+  EXISTING_TD="$(kubectl -n "$NS_SPIRE" get configmap spire-server -o jsonpath='{.data.server\.conf}' 2>/dev/null | sed -n 's/.*trust_domain[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
+  if [ -n "$EXISTING_TD" ] && [ "$EXISTING_TD" != "$TRUST_DOMAIN" ]; then
+    printf 'error: %s/spire-server is already initialized for trustDomain=%q (requested %q); tear down base first with THROWAWAY_TEARDOWN_BASE=1 make throwaway-acceptance-down or make throwaway-base-down\n' \
+      "$NS_SPIRE" "$EXISTING_TD" "$TRUST_DOMAIN" >&2
+    exit 1
+  fi
+fi
 HELM_ARGS=(
   upgrade --install "$RELEASE_NAME" "$CHART_DIR"
   --namespace "$NS_REG"
@@ -209,6 +218,9 @@ HELM_ARGS=(
   --set "namespaces.delivery=${NS_DELIVERY}"
   --set "namespaces.observability=${NS_OBS}"
 )
+if [ -n "$TRUST_DOMAIN" ]; then
+  HELM_ARGS+=(--set "trustDomain=${TRUST_DOMAIN}")
+fi
 if [ -n "$VALUES_FILE" ]; then
   HELM_ARGS+=(-f "$VALUES_FILE")
 fi

@@ -1,11 +1,17 @@
 #!/usr/bin/env bash
-# Feature: WS-INST-4
-# Idempotent bring-up for the throwaway-host core (nexus_v2 kernel/deploy + key-stand-in +
-# read-only throwaway NodePort pull-through proxy) and workspace-controller (charts/installation)
-# on top of a running throwaway-host-base stack (deploy/throwaway-host/scripts/up.sh).
+# Feature: WS-INST-4, WS-ENT-1, WS-ENT-2
+# Idempotent bring-up for the throwaway-host core (declarative W2 two-layer Argo CD
+# Application/kernel syncing `$declaration/kernel/enterprise.generated.yaml` beneath installation
+# `valuesObject`, `key-stand-in`, and read-only pull-through proxy) and `workspace-controller`
+# (`charts/installation`) on top of a running `throwaway-host-base` stack.
+#
+# Parameterized cleanly via environment variables so both default `throwaway` and E2E acceptance
+# coordinates (e.g. `harbor` / `harbor.example`) work without editing committed files, while
+# keeping the standalone (`usesKernel: false`) throwaway path untouched.
 #
 # Zero secrets, private keys, or host IPs are committed to Git: all DB URLs, CA bundles,
-# webhook HMAC keys, and key-stand-in Cell KeyLists are derived ephemerally at apply time.
+# webhook HMAC keys, optional views/forge tokens, and key-stand-in Cell KeyLists are derived
+# ephemerally at apply time.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -25,7 +31,38 @@ NS_SPIRE="${THROWAWAY_NS_SPIRE:-spire-sys}"
 NS_DELIVERY="${THROWAWAY_NS_DELIVERY:-argocd-sys}"
 NS_OBS="${THROWAWAY_NS_OBSERVABILITY:-obs-sys}"
 
+FACTORY="${THROWAWAY_FACTORY:-throwaway}"
+INSTALLATION_NAME="${THROWAWAY_INSTALLATION_NAME:-throwaway-host}"
+TRUST_DOMAIN="${THROWAWAY_TRUST_DOMAIN:-throwaway.example.invalid}"
+LABEL_PREFIX="${THROWAWAY_LABEL_PREFIX:-ws.${TRUST_DOMAIN}}"
+ENTRY_DOMAIN="${THROWAWAY_ENTRY_DOMAIN:-streams.${TRUST_DOMAIN}}"
+REALM="${THROWAWAY_REALM:-${FACTORY}}"
+DECLARATION_REPO="${THROWAWAY_DECLARATION_REPO:-${FACTORY}/declarations}"
+DECLARATION_REVISION="${THROWAWAY_DECLARATION_REVISION:-main}"
+KERNEL_PATH="${THROWAWAY_KERNEL_PATH:-core/kernel}"
+
+OPERATOR_SUBJECT="${THROWAWAY_OPERATOR_SUBJECT:-operator}"
+OPERATOR_CAPABILITIES="${THROWAWAY_OPERATOR_CAPABILITIES:-}"
+OPERATOR_TASKS="${THROWAWAY_OPERATOR_TASKS:-}"
+ADAPTERS_SPEC="${THROWAWAY_ADAPTERS:-}"
+ADAPTER_CHART_DIGEST="${ADAPTER_CHART_DIGEST:-}"
+ADAPTER_SPIFFE_HELPER_IMAGE="${THROWAWAY_ADAPTER_SPIFFE_HELPER_IMAGE:-}"
+DATA_CLASSES="${THROWAWAY_DATA_CLASSES:-}"
+EXTRA_GATE_CLASSES_JSON="${THROWAWAY_GATE_CLASSES_JSON:-}"
+
+WITH_SNAPSHOTS="${THROWAWAY_WITH_SNAPSHOTS:-0}"
+STORAGE_CLASS="${THROWAWAY_STORAGE_CLASS:-}"
+SNAPSHOT_CLASS="${THROWAWAY_SNAPSHOT_CLASS:-}"
+ENABLE_VIEWS_KEY="${THROWAWAY_ENABLE_VIEWS_KEY:-0}"
+FORGE_TOKEN_FILE="${THROWAWAY_FORGE_TOKEN_FILE:-}"
+CONTROLLER_GIT_TOKEN_FILE="${THROWAWAY_CONTROLLER_GIT_TOKEN_FILE:-}"
+ARGOCD_GIT_TOKEN_FILE="${THROWAWAY_ARGOCD_GIT_TOKEN_FILE:-${CONTROLLER_GIT_TOKEN_FILE}}"
+ARGOCD_GIT_USERNAME="${THROWAWAY_ARGOCD_GIT_USERNAME:-git}"
+SKIP_REPO_PREFLIGHT="${THROWAWAY_SKIP_REPO_PREFLIGHT:-0}"
+VALUES_OBJECT_OUT="${THROWAWAY_VALUES_OBJECT_OUT:-}"
+
 KERNEL_CHART_DIR="${KERNEL_CHART_DIR:-}"
+KERNEL_CHART_DIGEST="${KERNEL_CHART_DIGEST:-}"
 CTRL_DIGEST="${CONTROLLER_IMAGE_DIGEST:-}"
 SIGNER_DIGEST="${KEY_STAND_IN_DIGEST:-}"
 PULL_PROXY_NODEPORT="${THROWAWAY_PULL_PROXY_NODEPORT:-30500}"
@@ -44,11 +81,6 @@ if [ -z "${KUBECONFIG:-}" ] && [ ! -f "${HOME}/.kube/config" ]; then
   exit 1
 fi
 
-if [ -z "$KERNEL_CHART_DIR" ] || [ ! -f "${KERNEL_CHART_DIR}/Chart.yaml" ]; then
-  printf 'error: set KERNEL_CHART_DIR to a checkout of nexus_v2 kernel/deploy/ (Chart.yaml not found)\n' >&2
-  exit 1
-fi
-
 validate_digest() {
   local name="$1"
   local val="$2"
@@ -61,6 +93,21 @@ validate_digest() {
 validate_digest "CONTROLLER_IMAGE_DIGEST" "$CTRL_DIGEST"
 validate_digest "KEY_STAND_IN_DIGEST" "$SIGNER_DIGEST"
 
+if [ -n "$KERNEL_CHART_DIGEST" ]; then
+  validate_digest "KERNEL_CHART_DIGEST" "$KERNEL_CHART_DIGEST"
+fi
+if [ -n "$ADAPTER_CHART_DIGEST" ]; then
+  validate_digest "ADAPTER_CHART_DIGEST" "$ADAPTER_CHART_DIGEST"
+fi
+if [ -z "$KERNEL_CHART_DIR" ] && [ -z "$KERNEL_CHART_DIGEST" ]; then
+  printf 'error: set KERNEL_CHART_DIR (checkout of nexus_v2 kernel/deploy/) or pre-pushed KERNEL_CHART_DIGEST\n' >&2
+  exit 1
+fi
+if [ -n "$KERNEL_CHART_DIR" ] && [ ! -f "${KERNEL_CHART_DIR}/Chart.yaml" ]; then
+  printf 'error: KERNEL_CHART_DIR=%q does not contain Chart.yaml\n' "$KERNEL_CHART_DIR" >&2
+  exit 1
+fi
+
 if [ "$NS_CORE" != "ws-core" ] || [ "$NS_CTRL" != "ws-ctrl" ] \
   || [ "$NS_REG" != "registry-sys" ] || [ "$NS_DB" != "db-sys" ] \
   || [ "$NS_GIT" != "git-sys" ] || [ "$NS_ID" != "id-sys" ] \
@@ -71,19 +118,32 @@ if [ "$NS_CORE" != "ws-core" ] || [ "$NS_CTRL" != "ws-ctrl" ] \
 fi
 
 TMPDIR_CORE="$(mktemp -d)"
-trap 'rm -rf "$TMPDIR_CORE"' EXIT
+PF_PID=""
+cleanup() {
+  if [ -n "$PF_PID" ]; then
+    kill "$PF_PID" >/dev/null 2>&1 || true
+  fi
+  rm -rf "$TMPDIR_CORE"
+}
+trap cleanup EXIT
 chmod 0700 "$TMPDIR_CORE"
 
-printf '==> [1/6] Verifying base composition prerequisites and labelling single-node pools\n'
+printf '==> [1/7] Verifying base composition prerequisites, optional CSI snapshots, and node pool labels\n'
 for ns in "$NS_REG" "$NS_DB" "$NS_SPIRE" "$NS_GIT" "$NS_ID" "$NS_DELIVERY" "$NS_OBS"; do
   kubectl get namespace "$ns" >/dev/null
 done
+if [ "$WITH_SNAPSHOTS" = "1" ] || [ "$WITH_SNAPSHOTS" = "true" ]; then
+  bash "${REPO_ROOT}/deploy/throwaway-snapshots/scripts/up.sh"
+  STORAGE_CLASS="${STORAGE_CLASS:-csi-hostpath-retain}"
+  SNAPSHOT_CLASS="${SNAPSHOT_CLASS:-csi-hostpath-snapclass}"
+fi
 NODE_NAME="$(kubectl get nodes -o jsonpath='{.items[0].metadata.name}')"
 kubectl label node "$NODE_NAME" \
-  ws.throwaway.example.invalid/cp-pool=true \
-  ws.throwaway.example.invalid/shared-pool=true --overwrite >/dev/null
+  "${LABEL_PREFIX}/cp-pool=true" \
+  "${LABEL_PREFIX}/shared-pool=true" \
+  "${LABEL_PREFIX}/adapter-pool=true" --overwrite >/dev/null
 
-printf '==> [2/6] Preparing %s namespace, read-only pull-through proxy, and ephemeral DB/CA/root objects\n' "$NS_CORE"
+printf '==> [2/7] Preparing %s namespace, read-only pull-through proxy, and ephemeral DB/CA/root objects\n' "$NS_CORE"
 kubectl create namespace "$NS_CORE" --dry-run=client -o yaml | kubectl apply -f -
 kubectl label namespace "$NS_CORE" \
   pod-security.kubernetes.io/enforce=restricted \
@@ -136,6 +196,33 @@ kubectl -n "$NS_CORE" create configmap kern-identity-roots \
 kubectl -n "$NS_CORE" create configmap registry-ca \
   --from-file=ca.pem="${TMPDIR_CORE}/reg-ca.pem" \
   --dry-run=client -o yaml | kubectl apply -f -
+
+VIEWS_KEY_SECRET=""
+if [ "$ENABLE_VIEWS_KEY" = "1" ] || [ "$ENABLE_VIEWS_KEY" = "true" ]; then
+  VIEWS_KEY_SECRET="kern-views-key"
+  if ! kubectl -n "$NS_CORE" get secret "$VIEWS_KEY_SECRET" >/dev/null 2>&1; then
+    openssl rand -hex 32 | tr -d '\n' > "${TMPDIR_CORE}/views-key"
+    kubectl -n "$NS_CORE" create secret generic "$VIEWS_KEY_SECRET" \
+      --from-file=key="${TMPDIR_CORE}/views-key"
+  fi
+fi
+
+FORGE_TOKEN_SECRET=""
+if [ -n "$FORGE_TOKEN_FILE" ]; then
+  if [ ! -s "$FORGE_TOKEN_FILE" ]; then
+    printf 'error: THROWAWAY_FORGE_TOKEN_FILE=%q is missing or empty\n' "$FORGE_TOKEN_FILE" >&2
+    exit 1
+  fi
+  tr -d '\r\n' < "$FORGE_TOKEN_FILE" > "${TMPDIR_CORE}/forge-token"
+  if [ ! -s "${TMPDIR_CORE}/forge-token" ]; then
+    printf 'error: THROWAWAY_FORGE_TOKEN_FILE=%q contains only whitespace\n' "$FORGE_TOKEN_FILE" >&2
+    exit 1
+  fi
+  FORGE_TOKEN_SECRET="forge-token"
+  kubectl -n "$NS_CORE" create secret generic "$FORGE_TOKEN_SECRET" \
+    --from-file=token="${TMPDIR_CORE}/forge-token" \
+    --dry-run=client -o yaml | kubectl apply -f -
+fi
 
 # Non-root read-only throwaway NodePort pull-through proxy (single-node throwaway host only;
 # never expose unauthenticated NodePorts on multi-homed production nodes). Stock k3s containerd
@@ -276,7 +363,82 @@ spec:
 EOF
 kubectl -n "$NS_CORE" rollout status deploy/oci-pull-proxy --timeout="$WAIT_TIMEOUT"
 
-printf '==> [3/6] Deploying ClusterSPIFFEID/nexus-kernel and throwaway key-stand-in signer\n'
+printf '==> [3/7] Packaging and pushing OCI charts (nexus-kernel%s) into in-cluster registry\n' \
+  "$([ -n "$ADAPTERS_SPEC" ] && printf ' + adapter' || true)"
+NEED_REGISTRY_PF=0
+if [ -n "$KERNEL_CHART_DIR" ]; then
+  NEED_REGISTRY_PF=1
+fi
+if [ -n "$ADAPTERS_SPEC" ] && [ -z "$ADAPTER_CHART_DIGEST" ]; then
+  NEED_REGISTRY_PF=1
+fi
+if [ "$NEED_REGISTRY_PF" -eq 1 ]; then
+  mkdir -p "${TMPDIR_CORE}/charts"
+  PF_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+  kubectl -n "$NS_REG" port-forward svc/oci-registry "${PF_PORT}:5000" >"${TMPDIR_CORE}/pf-reg.log" 2>&1 &
+  PF_PID="$!"
+  python3 - "$PF_PORT" <<'PY'
+import socket, sys, time
+port = int(sys.argv[1])
+deadline = time.monotonic() + 30.0
+while time.monotonic() < deadline:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=1.0):
+            sys.exit(0)
+    except OSError:
+        time.sleep(0.25)
+raise SystemExit("error: port-forward to oci-registry did not become ready")
+PY
+
+  if [ -n "$KERNEL_CHART_DIR" ]; then
+    mkdir -p "${TMPDIR_CORE}/charts/kernel"
+    TZ=UTC helm package "$KERNEL_CHART_DIR" --destination "${TMPDIR_CORE}/charts/kernel" >/dev/null
+    CHART_TGZ="$(find "${TMPDIR_CORE}/charts/kernel" -maxdepth 1 -type f -name '*.tgz' | head -n 1)"
+    if [ -z "$CHART_TGZ" ] || [ ! -f "$CHART_TGZ" ]; then
+      printf 'error: helm package did not produce a .tgz chart archive from %s\n' "$KERNEL_CHART_DIR" >&2
+      exit 1
+    fi
+    PUSHED_CHART_DIGEST="$(python3 "${SCRIPT_DIR}/oci-push.py" \
+      --connect-port "$PF_PORT" \
+      --sni-host "oci-registry.${NS_REG}.svc.cluster.local" \
+      --host-header "oci-registry.${NS_REG}.svc.cluster.local:5000" \
+      --ca-file "${TMPDIR_CORE}/reg-ca.pem" \
+      push-chart \
+      --archive "$CHART_TGZ" \
+      --repo "charts/nexus-kernel" \
+      --expected-digest "$KERNEL_CHART_DIGEST")"
+    KERNEL_CHART_DIGEST="$PUSHED_CHART_DIGEST"
+  fi
+
+  if [ -n "$ADAPTERS_SPEC" ] && [ -z "$ADAPTER_CHART_DIGEST" ]; then
+    mkdir -p "${TMPDIR_CORE}/charts/adapter"
+    TZ=UTC helm package "${REPO_ROOT}/charts/adapter" --destination "${TMPDIR_CORE}/charts/adapter" >/dev/null
+    ADAPTER_TGZ="$(find "${TMPDIR_CORE}/charts/adapter" -maxdepth 1 -type f -name '*.tgz' | head -n 1)"
+    if [ -z "$ADAPTER_TGZ" ] || [ ! -f "$ADAPTER_TGZ" ]; then
+      printf 'error: helm package did not produce a .tgz chart archive from charts/adapter\n' >&2
+      exit 1
+    fi
+    ADAPTER_CHART_DIGEST="$(python3 "${SCRIPT_DIR}/oci-push.py" \
+      --connect-port "$PF_PORT" \
+      --sni-host "oci-registry.${NS_REG}.svc.cluster.local" \
+      --host-header "oci-registry.${NS_REG}.svc.cluster.local:5000" \
+      --ca-file "${TMPDIR_CORE}/reg-ca.pem" \
+      push-chart \
+      --archive "$ADAPTER_TGZ" \
+      --repo "charts/adapter")"
+  fi
+
+  kill "$PF_PID" >/dev/null 2>&1 || true
+  PF_PID=""
+fi
+validate_digest "KERNEL_CHART_DIGEST" "$KERNEL_CHART_DIGEST"
+printf '    nexus-kernel chart pinned at oci://oci-registry.%s.svc.cluster.local:5000/charts/nexus-kernel@%s\n' "$NS_REG" "$KERNEL_CHART_DIGEST"
+if [ -n "$ADAPTERS_SPEC" ]; then
+  validate_digest "ADAPTER_CHART_DIGEST" "$ADAPTER_CHART_DIGEST"
+  printf '    adapter chart pinned at oci://oci-registry.%s.svc.cluster.local:5000/charts/adapter@%s\n' "$NS_REG" "$ADAPTER_CHART_DIGEST"
+fi
+
+printf '==> [4/7] Deploying ClusterSPIFFEID/nexus-kernel and throwaway key-stand-in signer\n'
 cat <<EOF | kubectl apply -f -
 apiVersion: spire.spiffe.io/v1alpha1
 kind: ClusterSPIFFEID
@@ -285,7 +447,7 @@ metadata:
   labels:
     app.kubernetes.io/part-of: throwaway-core
 spec:
-  spiffeIDTemplate: "spiffe://throwaway.example.invalid/core/kernel"
+  spiffeIDTemplate: "spiffe://${TRUST_DOMAIN}/${KERNEL_PATH}"
   namespaceSelector:
     matchLabels:
       kubernetes.io/metadata.name: "${NS_CORE}"
@@ -405,45 +567,144 @@ if [ -z "$SIGNER_JSON" ]; then
   printf 'error: key-stand-in did not emit its public-key declaration JSON\n' >&2
   exit 1
 fi
-python3 - "$SIGNER_JSON" "${TMPDIR_CORE}/live-keys-overlay.yaml" "${TMPDIR_CORE}/key-list.json" "${DEPLOY_DIR}/kernel-values.yaml" "$PULL_PROXY_NODEPORT" <<'PY'
-import hashlib, json, re, sys, yaml
-info = json.loads(sys.argv[1])
-pub_hex = info["keys"][0]["public"]
-if not isinstance(pub_hex, str) or not re.fullmatch(r"[0-9a-f]{64}", pub_hex):
-    raise SystemExit(f"error: key-stand-in emitted invalid Ed25519 public key: {pub_hex!r}")
-key_list = {
-    "keys": [
-        {
-            "from": "1970-01-01T00:00:00Z",
-            "id": "node-1",
-            "kinds": ["gate", "checkpoint", "report"],
-            "public": pub_hex,
-            "scheme": "ed25519",
-        }
-    ]
-}
-canon = json.dumps(key_list, separators=(",", ":"), sort_keys=True).encode("utf-8")
-digest = "sha256:" + hashlib.sha256(canon).hexdigest()
-overlay = {"declarations": {"keys": {"digest": digest, "list": key_list}}}
-node_port = sys.argv[5]
-if node_port != "30500":
-    base_vals = yaml.safe_load(open(sys.argv[4], encoding="utf-8"))
-    img_digest = base_vals["image"].split("@", 1)[1]
-    overlay["image"] = f"localhost:{node_port}/nexus/kernel-node@{img_digest}"
-with open(sys.argv[2], "w", encoding="utf-8") as fh:
-    yaml.safe_dump(overlay, fh, sort_keys=False)
-with open(sys.argv[3], "wb") as fh:
-    fh.write(canon)
-PY
 
-printf '==> [4/6] Installing/upgrading nexus_v2 kernel/deploy (%s) in %s with spire.helper\n' "$CORE_RELEASE" "$NS_CORE"
-helm upgrade --install "$CORE_RELEASE" "$KERNEL_CHART_DIR" \
-  --namespace "$NS_CORE" \
-  -f "${DEPLOY_DIR}/kernel-values.yaml" \
-  -f "${TMPDIR_CORE}/live-keys-overlay.yaml" \
-  --wait --timeout "$WAIT_TIMEOUT"
+API_SVC_IP="$(kubectl get svc kubernetes -n default -o jsonpath='{.spec.clusterIP}')"
+API_EP_IP="$(kubectl get endpoints kubernetes -n default -o jsonpath='{.subsets[0].addresses[0].ip}')"
+API_EP_PORT="$(kubectl get endpoints kubernetes -n default -o jsonpath='{.subsets[0].ports[0].port}')"
 
-printf '==> [5/6] Preparing %s namespace and deploying charts/installation (2x workspace-controller)\n' "$NS_CTRL"
+HAS_CILIUM_CRD=0
+if kubectl get crd ciliumnetworkpolicies.cilium.io >/dev/null 2>&1; then
+  HAS_CILIUM_CRD=1
+fi
+HAS_GATEWAY_CRD=0
+if kubectl get crd agentgatewaypolicies.agentgateway.dev >/dev/null 2>&1 \
+  && kubectl get crd httproutes.gateway.networking.k8s.io >/dev/null 2>&1; then
+  HAS_GATEWAY_CRD=1
+fi
+
+CTRL_GIT_TOKEN_SECRET=""
+if [ -n "$CONTROLLER_GIT_TOKEN_FILE" ]; then
+  if [ ! -s "$CONTROLLER_GIT_TOKEN_FILE" ]; then
+    printf 'error: THROWAWAY_CONTROLLER_GIT_TOKEN_FILE=%q is missing or empty\n' "$CONTROLLER_GIT_TOKEN_FILE" >&2
+    exit 1
+  fi
+  tr -d '\r\n' < "$CONTROLLER_GIT_TOKEN_FILE" > "${TMPDIR_CORE}/ctrl-git-token"
+  if [ ! -s "${TMPDIR_CORE}/ctrl-git-token" ]; then
+    printf 'error: THROWAWAY_CONTROLLER_GIT_TOKEN_FILE=%q contains only whitespace\n' "$CONTROLLER_GIT_TOKEN_FILE" >&2
+    exit 1
+  fi
+  CTRL_GIT_TOKEN_SECRET="git-api-token"
+fi
+
+if [ -n "$ARGOCD_GIT_TOKEN_FILE" ]; then
+  if [ ! -s "$ARGOCD_GIT_TOKEN_FILE" ]; then
+    printf 'error: THROWAWAY_ARGOCD_GIT_TOKEN_FILE=%q is missing or empty\n' "$ARGOCD_GIT_TOKEN_FILE" >&2
+    exit 1
+  fi
+  tr -d '\r\n' < "$ARGOCD_GIT_TOKEN_FILE" > "${TMPDIR_CORE}/argocd-git-token"
+  if [ ! -s "${TMPDIR_CORE}/argocd-git-token" ]; then
+    printf 'error: THROWAWAY_ARGOCD_GIT_TOKEN_FILE=%q contains only whitespace\n' "$ARGOCD_GIT_TOKEN_FILE" >&2
+    exit 1
+  fi
+  kubectl -n "$NS_DELIVERY" create secret generic repo-declarations \
+    --from-literal=type=git \
+    --from-literal="url=https://forgejo.${NS_GIT}.svc.cluster.local:443/${DECLARATION_REPO}.git" \
+    --from-literal="username=${ARGOCD_GIT_USERNAME}" \
+    --from-file=password="${TMPDIR_CORE}/argocd-git-token" \
+    --dry-run=client -o yaml | kubectl apply -f -
+  kubectl -n "$NS_DELIVERY" label secret repo-declarations \
+    "argocd.argoproj.io/secret-type=repository" \
+    "app.kubernetes.io/part-of=throwaway-core" --overwrite >/dev/null
+fi
+
+if [ "$SKIP_REPO_PREFLIGHT" != "1" ] && [ "$SKIP_REPO_PREFLIGHT" != "true" ]; then
+  DECL_REPO_LOWER="$(printf '%s' "$DECLARATION_REPO" | tr '[:upper:]' '[:lower:]')"
+  if ! kubectl -n "$NS_GIT" exec forgejo-0 -- test -d "/data/git/repositories/${DECL_REPO_LOWER}.git" >/dev/null 2>&1; then
+    printf 'error: Forgejo declaration repository %s does not exist in %s/forgejo-0 yet; create it with an initial commit on %s before running core-up.sh (or set THROWAWAY_SKIP_REPO_PREFLIGHT=1)\n' \
+      "$DECLARATION_REPO" "$NS_GIT" "$DECLARATION_REVISION" >&2
+    exit 1
+  fi
+fi
+
+RENDER_ARGS=(
+  --kernel-values "${DEPLOY_DIR}/kernel-values.yaml"
+  --installation-file "${DEPLOY_DIR}/installation-kernel.yaml"
+  --signer-json "$SIGNER_JSON"
+  --chart-digest "$KERNEL_CHART_DIGEST"
+  --controller-digest "$CTRL_DIGEST"
+  --factory "$FACTORY"
+  --installation-name "$INSTALLATION_NAME"
+  --trust-domain "$TRUST_DOMAIN"
+  --kernel-path "$KERNEL_PATH"
+  --label-prefix "$LABEL_PREFIX"
+  --entry-domain "$ENTRY_DOMAIN"
+  --realm "$REALM"
+  --declaration-repo "$DECLARATION_REPO"
+  --declaration-revision "$DECLARATION_REVISION"
+  --core-release "$CORE_RELEASE"
+  --ns-core "$NS_CORE"
+  --ns-ctrl "$NS_CTRL"
+  --ns-reg "$NS_REG"
+  --ns-git "$NS_GIT"
+  --ns-id "$NS_ID"
+  --ns-delivery "$NS_DELIVERY"
+  --pull-proxy-nodeport "$PULL_PROXY_NODEPORT"
+  --operator-subject "$OPERATOR_SUBJECT"
+  --operator-capabilities "$OPERATOR_CAPABILITIES"
+  --operator-tasks "$OPERATOR_TASKS"
+  --adapters "$ADAPTERS_SPEC"
+  --adapter-chart-digest "$ADAPTER_CHART_DIGEST"
+  --adapter-spiffe-helper-image "$ADAPTER_SPIFFE_HELPER_IMAGE"
+  --data-classes "$DATA_CLASSES"
+  --storage-class "$STORAGE_CLASS"
+  --snapshot-class "$SNAPSHOT_CLASS"
+  --views-key-secret "$VIEWS_KEY_SECRET"
+  --forge-token-secret "$FORGE_TOKEN_SECRET"
+  --controller-git-token-secret "$CTRL_GIT_TOKEN_SECRET"
+  --extra-gate-classes-json "$EXTRA_GATE_CLASSES_JSON"
+  --api-ep-ip "$API_EP_IP"
+  --api-svc-ip "$API_SVC_IP"
+  --api-ep-port "${API_EP_PORT:-6443}"
+  --out-application "${TMPDIR_CORE}/kernel-application.yaml"
+  --out-values-object "${TMPDIR_CORE}/kernel-values-object.yaml"
+  --out-installation-overlay "${TMPDIR_CORE}/live-host-overlay.yaml"
+  --out-key-list "${TMPDIR_CORE}/key-list.json"
+)
+if [ "$HAS_CILIUM_CRD" -eq 1 ]; then
+  RENDER_ARGS+=(--has-cilium-crd)
+fi
+python3 "${SCRIPT_DIR}/render-core.py" "${RENDER_ARGS[@]}"
+
+if [ -n "$VALUES_OBJECT_OUT" ]; then
+  cp "${TMPDIR_CORE}/kernel-values-object.yaml" "$VALUES_OBJECT_OUT"
+  chmod 0644 "$VALUES_OBJECT_OUT"
+fi
+
+printf '==> [5/7] Applying declarative multi-source Argo CD Application/kernel in %s and awaiting Synced+Healthy\n' "$NS_DELIVERY"
+kubectl apply -f "${TMPDIR_CORE}/kernel-application.yaml"
+
+# Wait for Argo CD Application/kernel to reach Synced + Healthy (reconciling Layer-1
+# $declaration/kernel/enterprise.generated.yaml beneath Layer-2 valuesObject) and node rollout.
+SYNC_DEADLINE_SECS="${THROWAWAY_SYNC_WAIT_SECONDS:-240}"
+SYNC_OK=0
+for _ in $(seq 1 "$(( (SYNC_DEADLINE_SECS + 2) / 3 ))"); do
+  APP_SYNC="$(kubectl -n "$NS_DELIVERY" get application kernel -o jsonpath='{.status.sync.status}' 2>/dev/null || true)"
+  APP_HEALTH="$(kubectl -n "$NS_DELIVERY" get application kernel -o jsonpath='{.status.health.status}' 2>/dev/null || true)"
+  if [ "$APP_SYNC" = "Synced" ] && [ "$APP_HEALTH" = "Healthy" ]; then
+    SYNC_OK=1
+    break
+  fi
+  sleep 3
+done
+if [ "$SYNC_OK" -ne 1 ]; then
+  printf 'error: Argo CD Application/kernel in %s did not reach Synced+Healthy within %ss (sync=%s health=%s)\n' \
+    "$NS_DELIVERY" "$SYNC_DEADLINE_SECS" "${APP_SYNC:-unknown}" "${APP_HEALTH:-unknown}" >&2
+  kubectl -n "$NS_DELIVERY" get application kernel -o yaml >&2 || true
+  exit 1
+fi
+kubectl -n "$NS_CORE" rollout status "deploy/${CORE_RELEASE}-node" --timeout="$WAIT_TIMEOUT"
+
+printf '==> [6/7] Preparing %s namespace and deploying charts/installation (2x workspace-controller)\n' "$NS_CTRL"
 kubectl create namespace "$NS_CTRL" --dry-run=client -o yaml | kubectl apply -f -
 kubectl label namespace "$NS_CTRL" \
   pod-security.kubernetes.io/enforce=restricted \
@@ -452,8 +713,14 @@ kubectl label namespace "$NS_CTRL" \
   --overwrite >/dev/null
 
 if ! kubectl -n "$NS_CTRL" get secret git-webhook-hmac >/dev/null 2>&1; then
+  openssl rand -hex 32 | tr -d '\n' > "${TMPDIR_CORE}/git-webhook-hmac"
   kubectl -n "$NS_CTRL" create secret generic git-webhook-hmac \
-    --from-literal="current=$(openssl rand -hex 32)"
+    --from-file=current="${TMPDIR_CORE}/git-webhook-hmac"
+fi
+if [ -n "$CTRL_GIT_TOKEN_SECRET" ]; then
+  kubectl -n "$NS_CTRL" create secret generic "$CTRL_GIT_TOKEN_SECRET" \
+    --from-file=token="${TMPDIR_CORE}/ctrl-git-token" \
+    --dry-run=client -o yaml | kubectl apply -f -
 fi
 kubectl -n "$NS_CTRL" create configmap nexus-cell-key-list \
   --from-file=key-list.json="${TMPDIR_CORE}/key-list.json" \
@@ -467,63 +734,10 @@ kubectl -n "$NS_CTRL" create configmap identity-ca \
   --from-file=ca.pem="${TMPDIR_CORE}/id-ca.pem" \
   --dry-run=client -o yaml | kubectl apply -f -
 
-API_SVC_IP="$(kubectl get svc kubernetes -n default -o jsonpath='{.spec.clusterIP}')"
-API_EP_IP="$(kubectl get endpoints kubernetes -n default -o jsonpath='{.subsets[0].addresses[0].ip}')"
-API_EP_PORT="$(kubectl get endpoints kubernetes -n default -o jsonpath='{.subsets[0].ports[0].port}')"
-
-HAS_CILIUM_CRD=0
-if kubectl get crd ciliumnetworkpolicies.cilium.io >/dev/null 2>&1; then
-  HAS_CILIUM_CRD=1
-fi
-
-python3 - "$API_EP_IP" "$API_SVC_IP" "$API_EP_PORT" "$PULL_PROXY_NODEPORT" "$CTRL_DIGEST" "$HAS_CILIUM_CRD" "${TMPDIR_CORE}/live-host-overlay.yaml" <<'PY'
-import ipaddress, sys, yaml
-ep_ip, svc_ip, port_raw, node_port, ctrl_digest, has_cilium, out_path = sys.argv[1:]
-overlay = {
-    "controller": {
-        "image": {
-            "repository": f"localhost:{node_port}/nexus/workspace-controller",
-            "digest": ctrl_digest,
-        }
-    }
-}
-if has_cilium != "1":
-    try:
-        port = int(port_raw)
-    except ValueError as exc:
-        raise SystemExit(f"error: invalid kubernetes API endpoint port {port_raw!r}") from exc
-    if not (1 <= port <= 65535):
-        raise SystemExit(f"error: kubernetes API endpoint port out of range: {port}")
-    cidrs = []
-    for raw_ip in (ep_ip, svc_ip):
-        if not raw_ip:
-            continue
-        addr = ipaddress.ip_address(raw_ip)
-        cidr = f"{addr}/32" if addr.version == 4 else f"{addr}/128"
-        if cidr not in cidrs:
-            cidrs.append(cidr)
-    if not cidrs:
-        raise SystemExit("error: could not determine kubernetes API server IP")
-    overlay["installation"] = {
-        "host": {
-            "apiServerEgress": "cidrs",
-            "apiServerCidrs": cidrs,
-            "apiServerPort": port,
-        }
-    }
-with open(out_path, "w", encoding="utf-8") as fh:
-    yaml.safe_dump(overlay, fh, sort_keys=False)
-PY
-
 if [ "$HAS_CILIUM_CRD" -eq 1 ]; then
   # Cilium CRD present: preserve full CiliumNetworkPolicy L7 DNS enforcement (U8) and remove any
   # Flannel-only fallback NetworkPolicy.
   kubectl -n "$NS_CTRL" delete networkpolicy throwaway-controller-dns --ignore-not-found >/dev/null 2>&1 || true
-  helm template throwaway-inst "${REPO_ROOT}/charts/installation" \
-    -f "${DEPLOY_DIR}/installation-kernel.yaml" \
-    -f "${DEPLOY_DIR}/controller-values.yaml" \
-    -f "${TMPDIR_CORE}/live-host-overlay.yaml" \
-    | kubectl apply -f -
 else
   # Flannel-only throwaway DNS egress fallback (CiliumNetworkPolicy handles L7 DNS on Cilium).
   cat <<EOF | kubectl -n "$NS_CTRL" apply -f -
@@ -552,15 +766,27 @@ spec:
         - protocol: TCP
           port: 53
 EOF
-
-  helm template throwaway-inst "${REPO_ROOT}/charts/installation" \
-    -f "${DEPLOY_DIR}/installation-kernel.yaml" \
-    -f "${DEPLOY_DIR}/controller-values.yaml" \
-    -f "${TMPDIR_CORE}/live-host-overlay.yaml" \
-    | python3 -c 'import sys, yaml; docs=[d for d in yaml.safe_load_all(sys.stdin) if isinstance(d, dict) and d.get("kind")!="CiliumNetworkPolicy"]; yaml.safe_dump_all(docs, sys.stdout, sort_keys=False)' \
-    | kubectl apply -f -
 fi
 
-printf '==> [6/6] Waiting for 2x workspace-controller rollout in %s\n' "$NS_CTRL"
+if [ "$HAS_GATEWAY_CRD" -eq 0 ]; then
+  printf '    notice: agentgateway/HTTPRoute CRDs absent; skipping gateway policy manifests (run make throwaway-gateway-up for Core Gateway)\n'
+fi
+helm template throwaway-inst "${REPO_ROOT}/charts/installation" \
+  -f "${DEPLOY_DIR}/controller-values.yaml" \
+  -f "${TMPDIR_CORE}/live-host-overlay.yaml" \
+  | python3 -c '
+import sys, yaml
+skip = set()
+if sys.argv[1] == "0":
+    skip.add("CiliumNetworkPolicy")
+if sys.argv[2] == "0":
+    skip.update({"AgentgatewayPolicy", "HTTPRoute"})
+docs = [d for d in yaml.safe_load_all(sys.stdin) if isinstance(d, dict) and d.get("kind") not in skip]
+yaml.safe_dump_all(docs, sys.stdout, sort_keys=False)
+' "$HAS_CILIUM_CRD" "$HAS_GATEWAY_CRD" \
+  | kubectl apply -f -
+
+printf '==> [7/7] Waiting for 2x workspace-controller rollout in %s\n' "$NS_CTRL"
 kubectl -n "$NS_CTRL" rollout status deploy/workspace-controller --timeout="$WAIT_TIMEOUT"
-printf '==> Throwaway core (%s) and workspace-controller (%s) are Ready.\n' "$NS_CORE" "$NS_CTRL"
+printf '==> Throwaway core (%s, Application/kernel Synced+Healthy for factory=%s) and workspace-controller (%s) are Ready.\n' \
+  "$NS_CORE" "$FACTORY" "$NS_CTRL"

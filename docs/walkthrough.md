@@ -274,42 +274,43 @@ PF_PID=$!
 
 ---
 
-## Part 3: Kernel-Integrated Core + Controller Path (`usesKernel: true`, `WS-INST-4`)
+## Part 3: Kernel-Integrated Core + Controller Path (`usesKernel: true`, `WS-INST-4`, `WS-ENT-2`)
 
-<!-- Feature: WS-INST-4 -->
+<!-- Feature: WS-INST-4, WS-ENT-2 -->
 
-This section connects the running `throwaway-host-base` stack (Part 1) to `nexus_v2`'s `kernel/deploy/` Helm chart (pinned in `fixtures/kernel-contract/kernel-pin.json` at `c39c41cb`, chart/values unchanged from `0a816560`), `key-stand-in`, and `charts/installation` (`2x workspace-controller` in kernel-integrated `spiffe-helper` mode), and verifies full pod-to-pod TLS 1.3 SPIFFE X.509-SVID mTLS end-to-end.
+This section connects the running `throwaway-host-base` stack (Part 1) to `nexus_v2`'s `kernel/deploy/` Helm chart (pinned in `fixtures/kernel-contract/kernel-pin.json` at `60f28c5c`, PR `#219`, chart `0.2.0`), `key-stand-in`, and `charts/installation` (`2x workspace-controller` in kernel-integrated `spiffe-helper` mode) via a declarative **W2 multi-source Argo CD `Application/kernel`** (`SPEC.md` §8.4), and verifies full pod-to-pod TLS 1.3 SPIFFE X.509-SVID mTLS end-to-end. For the full four-layer acceptance bring-up (`base` + `throwaway-snapshots` CSI for Property 14 + `throwaway-gateway` + `core`) and `harbor` Factory parameterization reference, see [`deploy/throwaway-host/README.md`](../deploy/throwaway-host/README.md).
 
 ### 3.1 In-Cluster Image Push & Pull-Through Proxy Workflow
 
 On a single-node throwaway k3s host without node-level `/etc/rancher/k3s/registries.yaml` edits:
 
 1. `oci-registry.registry-sys.svc.cluster.local:5000` remains the authoritative, PVC-backed, HTTPS TLS-verified OCI Distribution v2 registry (`registry-sys/registry-ca`).
-2. `deploy/throwaway-host/scripts/oci-push.py` pushes the handed-over `nexus_v2` multi-arch OCI archive (`kernel.tar`, preserving exact index digest `sha256:34a1f9463bcacc5d69c1fd96a485ff731919d6e1142f9e50948dde52e94ace6f`) and packages/pushes `workspace-controller` and `key-stand-in` on the pinned `gcr.io/distroless/cc-debian13:nonroot` base layers over verified HTTPS via `kubectl port-forward`:
+2. `deploy/throwaway-host/scripts/oci-push.py` pushes the handed-over `nexus_v2` multi-arch OCI archive (`kernel.tar`, preserving exact index digest `sha256:c22e2b918bfffa9f087630df6f3c4c1cb92ca2a355ec7524b3a33205fab2b8f2`), packages/pushes `workspace-controller` and `key-stand-in` on the pinned `gcr.io/distroless/cc-debian13:nonroot` base layers over verified HTTPS via `kubectl port-forward`, and packages/pushes `nexus_v2`'s `kernel/deploy` Helm chart (`push-chart`) so Argo CD pulls it by immutable OCI digest:
    ```sh
+   COMMIT=$(python3 -c 'import json; print(json.load(open("fixtures/kernel-contract/kernel-pin.json"))["commit"])')
+   IMG_DIGEST=$(python3 -c 'import json; print(json.load(open("fixtures/kernel-contract/kernel-pin.json"))["binaries"]["image_manifest_digest"])')
    kubectl -n registry-sys get configmap registry-ca -o jsonpath='{.data.ca\.pem}' > /tmp/reg-ca.pem
    kubectl -n registry-sys port-forward svc/oci-registry 15000:5000 >/tmp/pf-reg.log 2>&1 &
    PF_PID=$!
 
    # 1. Push handed-over nexus_v2 kernel.tar preserving exact multi-arch OCI index digest:
    python3 deploy/throwaway-host/scripts/oci-push.py --ca-file /tmp/reg-ca.pem push-archive \
-     --archive /opt/nexus-kernel-image/c39c41cb4911a1ecfc1ada62daeffb4370871fdd/kernel.tar \
-     --repo nexus/kernel-node --tag c39c41cb \
-     --expected-digest sha256:34a1f9463bcacc5d69c1fd96a485ff731919d6e1142f9e50948dde52e94ace6f
+     --archive "/opt/nexus-kernel-image/${COMMIT}/kernel.tar" \
+     --repo nexus/kernel-node --tag "${COMMIT:0:8}" \
+     --expected-digest "$IMG_DIGEST"
 
    # 2. Package & push non-root (65532:65532) distroless workspace-controller & key-stand-in:
    CTRL_DIGEST=$(python3 deploy/throwaway-host/scripts/oci-push.py --ca-file /tmp/reg-ca.pem package-binary \
-     --base-archive /opt/nexus-kernel-image/c39c41cb4911a1ecfc1ada62daeffb4370871fdd/kernel.tar \
+     --base-archive "/opt/nexus-kernel-image/${COMMIT}/kernel.tar" \
      --binary controller/target/release/workspace-controller \
      --dest /usr/local/bin/workspace-controller --cmd serve \
      --repo nexus/workspace-controller --tag 0.1.0)
 
    SIGNER_DIGEST=$(python3 deploy/throwaway-host/scripts/oci-push.py --ca-file /tmp/reg-ca.pem package-binary \
-     --base-archive /opt/nexus-kernel-image/c39c41cb4911a1ecfc1ada62daeffb4370871fdd/kernel.tar \
-     --binary /opt/nexus-kernel/c39c41cb4911a1ecfc1ada62daeffb4370871fdd/key-stand-in \
+     --base-archive "/opt/nexus-kernel-image/${COMMIT}/kernel.tar" \
+     --binary /path/to/key-stand-in \
      --dest /usr/local/bin/key-stand-in \
-     --expected-bin-sha256 d11e0ae9353b96ae197f01e7552edafaf2a4ba93af9a3aaecbdb5b6b04e284b1 \
-     --repo nexus/key-stand-in --tag c39c41cb)
+     --repo nexus/key-stand-in --tag "${COMMIT:0:8}")
 
    kill "$PF_PID" 2>/dev/null || true
    ```
@@ -319,17 +320,19 @@ On a single-node throwaway k3s host without node-level `/etc/rancher/k3s/registr
 
 | File | Purpose |
 |---|---|
-| `deploy/throwaway-host/kernel-values.yaml` | Third validated installation example for `nexus_v2` `kernel/deploy/` (strictly schema-valid against `values.schema.json`; `spire.helper` digest-only `spiffe-helper:0.12.3`; `secrets.databaseCa: kern-db-ca`; distinct `kern-migration-db`/`kern-node-db` Secrets; `edgeKeys.url` on `installation.issuer` origin; canonical `usageKinds`; zero committed secrets, IPv4 literals, or fixture names) |
+| `deploy/throwaway-host/kernel-values.yaml` | Layer-2 installation `valuesObject` template for `nexus_v2@60f28c5c` `kernel/deploy/` `0.2.0` (strictly schema-valid against `fixtures/kernel-contract/kernel-values.schema.json` when layered over chart defaults; omits Layer-1 enterprise keys `streams`, `declarations.authority`, `declarations.calls`; pins `spire.helper`, `secrets.databaseCa: kern-db-ca`, `secrets.viewsKey: ""`, `forge.declarations`, `declarations.publish`, D21+W2+W1 `declarations.gate`, operator `installationCalls`, and sole throwaway-host `egress.adapters`; zero committed secrets, IPv4 literals, or fixture names) |
 | `deploy/throwaway-host/installation-kernel.yaml` | Schema-valid `workspaces/v1` kernel-integrated installation declaration (`installation.core` wired to `ws-core/nexus-core-node:8443`, `obs-sys/prometheus:9090`, `spire-sys/spire-bundle`, and canonical `host-cpu`/`host-memory`/`host-storage`/`host-node` units) |
 | `deploy/throwaway-host/controller-values.yaml` | `charts/installation` Helm overlay (`controller.replicas: 2`, `spire.mode: spiffe-helper` pinned to `spiffe-helper:0.12.3`, custom `git-ca`/`identity-ca` bundles, explicit NetworkPolicy peers) |
 | `deploy/throwaway-host/stream-kernel.yaml` | Schema-valid `workspaces/v1` declaration for a Kernel-Integrated Stream (`kern01`, `usesKernel: true`) |
 | `deploy/throwaway-host/stream-standalone.yaml` | Schema-valid `workspaces/v1` declaration for a Standalone parity Stream (`stand01`, `usesKernel: false`) |
+| `deploy/throwaway-host/scripts/render-core.py` | Deterministic pure-Python renderer emitting W2 multi-source Argo CD `Application/kernel`, Layer-2 `valuesObject`, parameterized installation overlay (default `throwaway` or `harbor` E2E coordinates), and `key-list.json` |
+| `deploy/throwaway-host/README.md` | Single reproducible acceptance bring-up and teardown reference (`make throwaway-acceptance-up`, `harbor` coordinates, Property 14 CSI snapshots, Property 6 `valuesObject` export) |
 
 Note on PostgreSQL TLS URLs (`nexus_v2` `N52a`): `kernel-node` refuses any `ssl*` query parameters inside `NEXUS_NODE_DATABASE` and enables `verify-full` strictly via `secrets.databaseCa` (`NEXUS_NODE_DATABASE_CA=/etc/nexus/database/ca.pem`). `core-up.sh` therefore writes bare `postgresql://<role>:<pw>@postgres.db-sys.svc.cluster.local:5432/kern` URLs into `ws-core/kern-migration-db` and `ws-core/kern-node-db` and copies `db-sys/db-ca` (`ca.pem`) into `ws-core/kern-db-ca`.
 
 ### 3.3 Bring Up Core (`ws-core`) and Controller (`ws-ctrl`)
 
-Ensure the Keycloak `throwaway` realm (`https://keycloak.id-sys.svc.cluster.local:8443/realms/throwaway`) and public Forgejo declarations repo (`throwaway/declarations`) exist on the base stack, then run:
+Ensure the Keycloak realm (`throwaway` by default, or `THROWAWAY_REALM`) and Forgejo declarations repo (`throwaway/declarations` by default, or `THROWAWAY_DECLARATION_REPO`) exist on the base stack, then run either `make throwaway-core-up` (core + controller on an existing base) or `make throwaway-acceptance-up` (all four layers including `throwaway-snapshots` CSI and `throwaway-gateway`):
 
 ```sh
 export KUBECONFIG=/path/to/throwaway-host.kubeconfig
@@ -339,9 +342,10 @@ KEY_STAND_IN_DIGEST="$SIGNER_DIGEST" \
   make throwaway-core-up
 ```
 
-Verify core and controller readiness (all containers under Pod Security `restricted` with `0` restarts):
+Verify declarative `Application/kernel` sync and core/controller readiness (all containers under Pod Security `restricted` with `0` restarts):
 
 ```sh
+kubectl -n argocd-sys get application kernel
 kubectl -n ws-core get pods,jobs,svc,networkpolicy
 kubectl -n ws-ctrl get pods,svc,pdb,lease,networkpolicy
 kubectl get clusterspiffeid
@@ -349,9 +353,10 @@ kubectl get validatingadmissionpolicies
 ```
 
 Expected steady-state status:
+- `argocd-sys`: `Application/kernel` (`Synced` + `Healthy`), syncing `$declaration/kernel/enterprise.generated.yaml` (`ignoreMissingValueFiles: true`) beneath Layer-2 `valuesObject` so declaration PR merges automatically roll `nexus-core-node` and update `checksum/input`.
 - `ws-core`: `job/nexus-core-migrate` (`Complete 1/1`), `2/2` `nexus-core-node` pods (`3/3 Running`: `node` + `svid` sidecar + `edge-keys` sidecar after `svid-first` and `edge-keys-first` succeed), `1/1` `key-stand-in`, `1/1` `oci-pull-proxy`.
 - `ws-ctrl`: `2/2` `workspace-controller` pods (`2/2 Running`: `workspace-controller` + `spiffe-helper`), active `Lease/workspace-controller-leader`, `/healthz` (`{"status":"ok"}`, HTTP 200), `/readyz` (`{"status":"ready","leader":true}`, HTTP 200).
-- SPIRE SVIDs: `nexus-core-node` serves `URI:spiffe://throwaway.example.invalid/core/kernel` (verified to hot-reload cleanly at the 30-minute SPIRE renewal mark with `0` restarts); `workspace-controller` receives `URI:spiffe://throwaway.example.invalid/core/workspace-controller`.
+- SPIRE SVIDs: `nexus-core-node` serves `URI:spiffe://throwaway.example.invalid/core/kernel` (or `spiffe://<THROWAWAY_TRUST_DOMAIN>/core/kernel`, verified to hot-reload cleanly at the 30-minute SPIRE renewal mark with `0` restarts); `workspace-controller` receives `URI:spiffe://throwaway.example.invalid/core/workspace-controller`.
 
 ### 3.4 Deploy Live Kernel-Integrated (`stream-kern01`) and Standalone (`stream-stand01`) Streams
 
