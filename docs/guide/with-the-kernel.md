@@ -101,7 +101,7 @@ Two checks need no test host: `make verify-kernel-live` runs the controller's fi
 
 ## Not built yet
 
-No model gateway product is chosen. So the Task budget handed to the model gateway as a grant per step, the daily token caps and the data-class check are declared but nothing enforces them; `installation-kernel.yaml` names a model gateway Service that the test host does not run.
+The core gateway is `agentgateway` `v1.7.0` (`SPEC.md` D22, [`../gateway-selection.md`](../gateway-selection.md)). On the test host it runs only after `make throwaway-gateway-up`; without it the Task budget handed to the gateway as a grant per step, the daily token caps and the data-class check are declared but nothing enforces them, and `installation-kernel.yaml` names a gateway Service that is not there.
 
 ## Reference
 
