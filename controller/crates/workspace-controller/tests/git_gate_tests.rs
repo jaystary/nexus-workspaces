@@ -2556,6 +2556,20 @@ impl KernelGateClient for FixedErrorKernelClient {
     ) -> Result<CodeGateResponse, KernelGateError> {
         Err(self.error.clone())
     }
+
+    async fn publish_blob(
+        &self,
+        _raw_bytes: &[u8],
+    ) -> Result<workspace_controller::gate::PublishResponse, KernelGateError> {
+        Err(self.error.clone())
+    }
+
+    async fn evaluate_authority_gate(
+        &self,
+        _request: &workspace_controller::gate::AuthorityGateRequest,
+    ) -> Result<CodeGateResponse, KernelGateError> {
+        Err(self.error.clone())
+    }
 }
 
 struct PlantedFailOpenKernelClient {
@@ -2590,6 +2604,20 @@ impl KernelGateClient for PlantedFailOpenKernelClient {
             }),
             Err(err) => Err(err),
         }
+    }
+
+    async fn publish_blob(
+        &self,
+        raw_bytes: &[u8],
+    ) -> Result<workspace_controller::gate::PublishResponse, KernelGateError> {
+        self.inner.publish_blob(raw_bytes).await
+    }
+
+    async fn evaluate_authority_gate(
+        &self,
+        request: &workspace_controller::gate::AuthorityGateRequest,
+    ) -> Result<CodeGateResponse, KernelGateError> {
+        self.inner.evaluate_authority_gate(request).await
     }
 }
 

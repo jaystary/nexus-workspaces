@@ -1,6 +1,6 @@
 //! Pure declaration and runtime configuration model for the workspace controller.
 //!
-//! Feature: WS4a, WS4b
+//! Feature: WS4a, WS4b, WS-ENT-2
 //!
 //! This crate is intentionally free of Kubernetes client, async runtime, and network I/O
 //! dependencies so declaration parsing and validation remain deterministic and offline-testable.
@@ -14,9 +14,11 @@
     reason = "Kani verification harnesses are gated behind #[cfg(kani)] without editing Cargo.toml"
 )]
 
+pub mod canonical;
 pub mod config;
 pub mod declarations;
 pub mod domain;
+pub mod enterprise;
 pub mod error;
 pub mod quantities;
 pub mod strict_yaml;

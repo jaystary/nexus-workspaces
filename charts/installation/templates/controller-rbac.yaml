@@ -104,11 +104,21 @@ metadata:
     {{- include "installation.labels" . | nindent 4 }}
     app.kubernetes.io/component: workspace-controller
 rules:
-  # Feature: WS7 — read-only detached-prune verification of per-Stream delivery objects (SPEC.md §5.6 item 3).
+  # Feature: WS7, WS-ENT-2 — read-only detached-prune verification of per-Stream delivery objects
+  # and watching `Application/kernel` sync completion in kernel-enabled installations (SPEC.md §§5.6 item 3, 8.4).
   - apiGroups:
       - argoproj.io
     resources:
       - applications
+    verbs:
+      - get
+      - list
+      {{- if $hasCore }}
+      - watch
+      {{- end }}
+  - apiGroups:
+      - argoproj.io
+    resources:
       - appprojects
     verbs:
       - get

@@ -1,32 +1,39 @@
-//! Feature: WS8a
+//! Feature: WS8a, WS-ENT-2
 //!
-//! Deterministic pull-request Gate pipeline (`SPEC.md` §§4.6, 7.2, 8.1–8.3, 11, `W35`, Invariant 4).
+//! Deterministic pull-request Gate pipeline (`SPEC.md` §§4.6, 5.6, 7.2, 8.1–8.4, 11, `W35`,
+//! Invariant 4).
 //!
-//! Flow on every authenticated webhook trigger:
+//! Flow on every authenticated webhook trigger (and on `Application/kernel` `Synced`+`Healthy`
+//! transitions in kernel-enabled installations):
 //! 1. Acquire a per-PR async serialization mutex so concurrent webhooks for the same PR cannot
 //!    interleave out of order.
-//! 2. Fetch authoritative PR metadata (`base_sha`, `head_sha`, `base_branch`, optional `merge_base`)
+//! 2. Fetch authoritative PR metadata (`base_sha`, `head_sha`, `base_branch`, `merge_base`)
 //!    directly from Git via [`GitAdapter`] (never trusting webhook body SHAs or file lists).
 //! 3. Immediately post `<git.statusContext>/gate = pending` on `head_sha` so no stale green status
 //!    can survive any subsequent Git, check, kernel, or shutdown failure.
-//! 4. If `merge_base` is reported and `!= base_sha`, fail closed (`failure`: branch out of date
-//!    with base; rebase/update required) so stale branches cannot bypass cross-Stream `W38` rules.
+//! 4. Fail closed (`pr-branch-out-of-date`) whenever `merge_base` is absent/empty OR
+//!    `merge_base != base_sha` (`SPEC.md` §8.4), preventing stale-branch bypass of cross-Stream
+//!    `W38` rules and unjudged behind-base `declarations.authority` merges.
 //! 5. Fetch authoritative `base` and `head` declaration trees directly from Git; on any fetch
 //!    error, make a best-effort post of `<git.statusContext>/gate = error` and fail closed.
-//! 6. Run the deterministic `WS4b` declaration validator (`workspace_model::validate`) over `base`
-//!    and `head` with 1-to-1 parity to offline `workspace-controller check`.
+//! 6. Run the deterministic `WS4b` + `WS-ENT-2` declaration validator (`workspace_model::validate`)
+//!    over `base` and `head` with 1-to-1 parity to offline `workspace-controller check`.
 //! 7. Publish `<git.statusContext>/check` (`success` iff 0 findings, else `failure`).
 //! 8. Run pluggable read-only pre-gate live hooks (`WS7` detached-prune check on Stream deletion
 //!    and `WS8b` K4 `stream-open` quiesce check on `draining -> sleeping/detached`, both failing
 //!    closed when unverified or unconfigured).
-//! 9. Call [`KernelGateClient::evaluate_code_gate`] (`POST /v1/gate`, `kind: "code"`) over SPIFFE
-//!    X.509 mTLS ONLY when `check` and pre-gate checks pass.
+//! 9. Call [`KernelGateClient::evaluate_code_gate`] (`POST /v1/gate`, `kind: "code"`) — and when
+//!    canonical `declarations.authority` changed between `base` and `head`, also call
+//!    [`KernelGateClient::publish_blob`] (`POST /v1/publish`, verifying `response.digest == after`)
+//!    followed by [`KernelGateClient::evaluate_authority_gate`] (`POST /v1/gate`,
+//!    `kind: "authority"`, zero `author` field) — over SPIFFE X.509 mTLS ONLY when `check` and
+//!    pre-gate checks pass, using a strictly monotonic fresh `time` on every evaluation.
 //! 10. Before posting `<git.statusContext>/gate = success`, re-read PR metadata from Git to verify
 //!     neither `base_sha` nor `head_sha` moved during evaluation; if either changed, refuse to
 //!     post `success` and leave `pending`.
 //! 11. Publish `<git.statusContext>/gate` as `success` **IFF** `check_passed &&
-//!     detached_prune_ready && quiesce_ready && gate_response.open == true && shas_unchanged`;
-//!     otherwise fail closed (`failure` / `error` / `pending`).
+//!     detached_prune_ready && quiesce_ready && code_open && authority_open_if_changed &&
+//!     shas_unchanged`; otherwise fail closed (`failure` / `error` / `pending`).
 //!
 //! Zero model calls anywhere on this path (`W35`, §11).
 
@@ -35,18 +42,24 @@ use core::future::Future;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use opentelemetry::trace::{Span, SpanKind, Tracer};
 use opentelemetry::{KeyValue, global};
 use workspace_model::LOCAL_OPERATIONAL_TASK_LABEL;
+use workspace_model::canonical::EMPTY_BOOTSTRAP_AUTHORITY_CANONICAL;
 use workspace_model::config::ControllerConfig;
 use workspace_model::declarations::{
     TreeSide, ValidationFinding, validate_installation_value, validate_stream_value,
     validate_tombstones_value,
 };
-use workspace_model::domain::{Lifecycle, StreamName};
+use workspace_model::domain::{DnsLabel, Lifecycle, StreamName};
+use workspace_model::enterprise::{
+    ENTERPRISE_GATE_OBJECT_KEY, KERNEL_GENERATED_FILENAME, KERNEL_GENERATED_REPO_PATH,
+    validate_enterprise_binding_value, validate_kernel_generated_value,
+};
 use workspace_model::error::{ErrorClass, ModelError};
 use workspace_model::quantities::parse_k8s_minor;
 use workspace_model::strict_yaml::{SpanMap, parse_strict_yaml_with_spans};
@@ -57,9 +70,11 @@ use workspace_model::validate::{
 
 use crate::check::{CheckReport, CheckStatus, MAX_DECLARATION_FILE_BYTES};
 use crate::gate::client::{
-    CellKeyList, CodeChangeBody, CodeGateRequest, CodeGateResponse, DEFAULT_KERNEL_GATE_TIMEOUT,
-    KernelGateClient, KernelGateError, MtlsHttpKernelGateClient,
+    AuthorityChangeBody, AuthorityGateRequest, CellKeyList, CodeChangeBody, CodeGateRequest,
+    CodeGateResponse, DEFAULT_KERNEL_GATE_TIMEOUT, KernelGateClient, KernelGateError,
+    MtlsHttpKernelGateClient, PublishResponse, sha256_prefixed_hex,
 };
+use crate::gate::kernel_watch::{LeaderCheckFn, spawn_kernel_application_watcher_with_leader};
 use crate::gate::mtls::MtlsError;
 use crate::git::adapter::{
     CommitStatusState, CommitStatusWrite, DeclarationTreeSnapshot, GitAdapter, GitError, GitSha,
@@ -406,6 +421,21 @@ impl KernelGateClient for StandaloneNoKernel {
             detail: "standalone mode has no kernel Gate client configured",
         })
     }
+
+    async fn publish_blob(&self, _raw_bytes: &[u8]) -> Result<PublishResponse, KernelGateError> {
+        Err(KernelGateError::Transport {
+            detail: "standalone mode has no kernel publish client configured",
+        })
+    }
+
+    async fn evaluate_authority_gate(
+        &self,
+        _request: &AuthorityGateRequest,
+    ) -> Result<CodeGateResponse, KernelGateError> {
+        Err(KernelGateError::Transport {
+            detail: "standalone mode has no kernel authority Gate client configured",
+        })
+    }
 }
 
 /// Complete deterministic outcome of evaluating one pull request through [`PrGatePipeline`].
@@ -420,10 +450,12 @@ pub struct PrGateOutcome {
     pub gate_open: bool,
     pub gate_status: CommitStatusState,
     pub decision: Option<CodeGateResponse>,
+    pub authority_decision: Option<CodeGateResponse>,
+    pub published_authority_digest: Option<String>,
     pub kernel_error_code: Option<&'static str>,
 }
 
-/// End-to-end pull-request Gate evaluation pipeline (`SPEC.md` §§4.6, 7.2, 8.1–8.3, `W35`).
+/// End-to-end pull-request Gate evaluation pipeline (`SPEC.md` §§4.6, 7.2, 8.1–8.4, `W35`).
 ///
 /// Serializes evaluations per PR number so concurrent triggers cannot overwrite newer decisions
 /// with stale results, clears stale green statuses via `pending` before tree/check/kernel work,
@@ -439,6 +471,7 @@ pub struct PrGatePipeline<G, K, H = FailClosedPreGateHook> {
     pre_gate_hook: H,
     validation_options: ValidationOptions,
     pr_locks: Mutex<BTreeMap<u64, Arc<tokio::sync::Mutex<()>>>>,
+    last_eval_time_ms: AtomicU64,
 }
 
 impl<G, K> PrGatePipeline<G, K, FailClosedPreGateHook>
@@ -456,6 +489,7 @@ where
             pre_gate_hook: FailClosedPreGateHook,
             validation_options: ValidationOptions::default(),
             pr_locks: Mutex::new(BTreeMap::new()),
+            last_eval_time_ms: AtomicU64::new(0),
         }
     }
 }
@@ -476,6 +510,7 @@ where
             pre_gate_hook,
             validation_options,
             pr_locks: Mutex::new(BTreeMap::new()),
+            last_eval_time_ms: AtomicU64::new(0),
         }
     }
 }
@@ -501,6 +536,29 @@ where
             pre_gate_hook,
             validation_options,
             pr_locks: Mutex::new(BTreeMap::new()),
+            last_eval_time_ms: AtomicU64::new(0),
+        }
+    }
+
+    /// Returns a strictly monotonic Unix-millisecond timestamp within `0..=2^53-1` so consecutive
+    /// retries (e.g. after `Application/kernel` sync recovery from `gate-authority-behind`) always
+    /// compute a fresh kernel Gate request key (`SPEC.md` §8.4).
+    fn next_eval_time_ms(&self) -> u64 {
+        let now = u64::try_from(k8s_openapi::jiff::Timestamp::now().as_millisecond())
+            .unwrap_or(0)
+            .min(MAX_CANONICAL_INT);
+        let mut prev = self.last_eval_time_ms.load(Ordering::Relaxed);
+        loop {
+            let next = now.max(prev.saturating_add(1)).min(MAX_CANONICAL_INT);
+            match self.last_eval_time_ms.compare_exchange_weak(
+                prev,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return next,
+                Err(actual) => prev = actual,
+            }
         }
     }
 
@@ -652,11 +710,15 @@ where
             });
         }
 
-        // 3. Fail closed when `merge_base` is reported and lags behind `base.sha` (H2): an
-        //    out-of-date PR branch cannot safely be validated against the current base tip.
-        if let Some(ref mb) = meta.merge_base
-            && mb != &meta.base_sha
-        {
+        // 3. Fail closed whenever `merge_base` is absent/empty OR lags behind `base.sha`
+        //    (`SPEC.md` §8.4, H2): eliminates fail-open races while Forgejo recomputes mergeability
+        //    after a base push and prevents unjudged behind-base `declarations.authority` merges.
+        if meta.merge_base.as_ref() != Some(&meta.base_sha) {
+            let reason_detail = if meta.merge_base.is_none() {
+                "pull request branch `merge_base` is absent or empty; waiting for up-to-date merge base (rebase/update required)"
+            } else {
+                "pull request branch is out of date with base branch (`merge_base` != `base.sha`); update or rebase required"
+            };
             let stale_finding = ValidationFinding::new(
                 "pr-branch-out-of-date",
                 TreeSide::Head,
@@ -664,7 +726,7 @@ where
                 1,
                 1,
                 "W38",
-                "pull request branch is out of date with base branch (`merge_base` != `base.sha`); update or rebase required",
+                reason_detail,
             );
             let check_report = CheckReport {
                 status: CheckStatus::Failed,
@@ -694,7 +756,7 @@ where
                 let gate_write = CommitStatusWrite::new(
                     &gate_context,
                     CommitStatusState::Failure,
-                    "Gate closed: pull request branch is out of date with base; rebase/update required",
+                    "Gate closed (pr-branch-out-of-date): pull request branch is out of date with base or merge_base unavailable; rebase/update required",
                     None,
                 );
                 if let Err(err) = self
@@ -724,7 +786,7 @@ where
                 gate_open = false,
                 gate_status = "failure",
                 decision_id = "",
-                reason_code = "branch_out_of_date",
+                reason_code = "pr-branch-out-of-date",
                 trace_id = %trace_id,
                 span_id = %span_id,
             );
@@ -739,6 +801,8 @@ where
                 gate_open: false,
                 gate_status: CommitStatusState::Failure,
                 decision: None,
+                authority_decision: None,
+                published_authority_digest: None,
                 kernel_error_code: None,
             });
         }
@@ -845,6 +909,8 @@ where
                     gate_open: false,
                     gate_status: CommitStatusState::Error,
                     decision: None,
+                    authority_decision: None,
+                    published_authority_digest: None,
                     kernel_error_code: Some(err_code),
                 });
             }
@@ -910,14 +976,16 @@ where
             if gate_open {
                 match self.git.fetch_pull_request_metadata(pr_number).await {
                     Ok(fresh)
-                        if fresh.base_sha == meta.base_sha && fresh.head_sha == meta.head_sha => {}
+                        if fresh.base_sha == meta.base_sha
+                            && fresh.head_sha == meta.head_sha
+                            && fresh.merge_base.as_ref() == Some(&fresh.base_sha) => {}
                     Ok(_) => {
                         gate_open = false;
                         gate_status = CommitStatusState::Pending;
                         final_check_write = CommitStatusWrite::new(
                             &check_context,
                             CommitStatusState::Pending,
-                            "Pull request base or head changed during evaluation; re-evaluation required",
+                            "Pull request base, head, or merge_base changed during evaluation; re-evaluation required",
                             None,
                         );
                     }
@@ -1004,6 +1072,8 @@ where
                 gate_open,
                 gate_status,
                 decision: None,
+                authority_decision: None,
+                published_authority_digest: None,
                 kernel_error_code: None,
             });
         };
@@ -1083,118 +1153,328 @@ where
                 }
             };
 
-        // 8. Call kernel Gate (kind: code) over SPIFFE mTLS ONLY when check & pre-gate checks pass,
-        //    and compute fail-closed `<statusContext>/gate` status.
+        // 8. Call kernel Gate (`kind: "code"` — plus `POST /v1/publish` + `kind: "authority"`
+        //    whenever canonical `declarations.authority` changed between `base` and `head`) over
+        //    SPIFFE mTLS ONLY when check & pre-gate checks pass, and compute fail-closed
+        //    `<statusContext>/gate` status (`SPEC.md` §§8.1–8.4).
         let pre_gate_ok = detached_prune_ready && quiesce_ready;
 
-        let (mut gate_open, mut gate_status, mut gate_description, decision, kernel_error_code) =
-            if !check_passed {
-                (
-                    false,
-                    CommitStatusState::Failure,
-                    format!(
-                        "Gate closed: declaration check failed with {} finding(s)",
-                        check_report.findings.len()
-                    ),
-                    None,
-                    None,
-                )
-            } else if !detached_prune_ready {
-                let reason = prune_block_reason
-                    .as_deref()
-                    .unwrap_or("detached prune check not ready");
-                (
-                    false,
-                    CommitStatusState::Failure,
-                    format!("Gate closed (fail closed): {reason}"),
-                    None,
-                    None,
-                )
-            } else if !quiesce_ready {
-                let reason = quiesce_block_reason
-                    .as_deref()
-                    .unwrap_or("Stream quiesce check not ready");
-                (
-                    false,
-                    CommitStatusState::Failure,
-                    format!("Gate closed (fail closed): {reason}"),
-                    None,
-                    None,
-                )
-            } else if let Some(ctx) = gate_ctx {
-                let eval_time_ms =
-                    u64::try_from(k8s_openapi::jiff::Timestamp::now().as_millisecond())
-                        .unwrap_or(0)
-                        .min(MAX_CANONICAL_INT);
-                match CodeChangeBody::from_declaration_repo(
-                    &meta.repository,
-                    meta.pr_number,
-                    meta.base_sha.as_str(),
-                    meta.head_sha.as_str(),
-                ) {
-                    Ok(body) => {
-                        let request = CodeGateRequest::new(
-                            ctx.factory,
-                            ctx.stream,
-                            ctx.task,
-                            ctx.objects,
-                            body,
-                            eval_time_ms,
-                        );
-                        match kernel.evaluate_code_gate(&request).await {
-                            Ok(resp) => {
-                                let is_open = check_passed && pre_gate_ok && resp.open;
+        let (
+            mut gate_open,
+            mut gate_status,
+            mut gate_description,
+            decision,
+            authority_decision,
+            published_authority_digest,
+            kernel_error_code,
+        ) = if !check_passed {
+            (
+                false,
+                CommitStatusState::Failure,
+                format!(
+                    "Gate closed: declaration check failed with {} finding(s)",
+                    check_report.findings.len()
+                ),
+                None,
+                None,
+                None,
+                None,
+            )
+        } else if !detached_prune_ready {
+            let reason = prune_block_reason
+                .as_deref()
+                .unwrap_or("detached prune check not ready");
+            (
+                false,
+                CommitStatusState::Failure,
+                format!("Gate closed (fail closed): {reason}"),
+                None,
+                None,
+                None,
+                None,
+            )
+        } else if !quiesce_ready {
+            let reason = quiesce_block_reason
+                .as_deref()
+                .unwrap_or("Stream quiesce check not ready");
+            (
+                false,
+                CommitStatusState::Failure,
+                format!("Gate closed (fail closed): {reason}"),
+                None,
+                None,
+                None,
+                None,
+            )
+        } else if let Some(ctx) = gate_ctx {
+            let eval_time_ms = self.next_eval_time_ms();
+            match CodeChangeBody::from_declaration_repo(
+                &meta.repository,
+                meta.pr_number,
+                meta.base_sha.as_str(),
+                meta.head_sha.as_str(),
+            ) {
+                Ok(body) => {
+                    let request = CodeGateRequest::new(
+                        ctx.factory.clone(),
+                        ctx.stream,
+                        ctx.task,
+                        ctx.objects,
+                        body,
+                        eval_time_ms,
+                    );
+                    match kernel.evaluate_code_gate(&request).await {
+                        Ok(code_resp) => {
+                            if !code_resp.open {
+                                // Fail fast when `kind: "code"` already closed: do not invoke
+                                // `POST /v1/publish` or `kind: "authority"` on unapproved / closed
+                                // PRs, preventing unapproved-PR blob-store and journal write
+                                // amplification (`SPEC.md` §8.4, `W35`).
+                                let desc = format!(
+                                    "Gate closed: {} (decision {}, risk class {})",
+                                    code_resp.detailed_reason(),
+                                    code_resp.decision_id(),
+                                    code_resp.risk_class()
+                                );
+                                (
+                                    false,
+                                    CommitStatusState::Failure,
+                                    desc,
+                                    Some(code_resp),
+                                    None,
+                                    None,
+                                    None,
+                                )
+                            } else if let Some(auth_change) = ctx.authority_change {
+                                // Authority changed and `kind: "code"` opened: publish canonical
+                                // head authority bytes first (`POST /v1/publish`), verify
+                                // `digest == after` fail-closed, then evaluate `kind: "authority"`
+                                // with zero `author` field (`SPEC.md` §8.4).
+                                match kernel.publish_blob(&auth_change.head_canonical_bytes).await {
+                                    Ok(pub_resp) if pub_resp.digest == auth_change.after_digest => {
+                                        let published_digest = Some(pub_resp.digest);
+                                        match AuthorityChangeBody::from_declaration_repo(
+                                            auth_change.before_digest,
+                                            auth_change.after_digest,
+                                            &meta.repository,
+                                            meta.pr_number,
+                                            meta.base_sha.as_str(),
+                                            meta.head_sha.as_str(),
+                                        ) {
+                                            Ok(auth_body) => {
+                                                let auth_req = AuthorityGateRequest::new(
+                                                    ctx.factory,
+                                                    ctx.installation_name,
+                                                    LOCAL_OPERATIONAL_TASK_LABEL,
+                                                    vec![KERNEL_GENERATED_REPO_PATH.to_owned()],
+                                                    auth_body,
+                                                    eval_time_ms,
+                                                );
+                                                match kernel
+                                                    .evaluate_authority_gate(&auth_req)
+                                                    .await
+                                                {
+                                                    Ok(auth_resp) => {
+                                                        let is_open = check_passed
+                                                            && pre_gate_ok
+                                                            && code_resp.open
+                                                            && auth_resp.open;
+                                                        if is_open {
+                                                            let desc = format!(
+                                                                "Gate open (code {}, risk class {}; authority {}, risk class {})",
+                                                                code_resp.decision_id(),
+                                                                code_resp.risk_class(),
+                                                                auth_resp.decision_id(),
+                                                                auth_resp.risk_class()
+                                                            );
+                                                            (
+                                                                true,
+                                                                CommitStatusState::Success,
+                                                                desc,
+                                                                Some(code_resp),
+                                                                Some(auth_resp),
+                                                                published_digest,
+                                                                None,
+                                                            )
+                                                        } else {
+                                                            let desc = format!(
+                                                                "Authority gate closed: {} (decision {}, risk class {})",
+                                                                auth_resp.detailed_reason(),
+                                                                auth_resp.decision_id(),
+                                                                auth_resp.risk_class()
+                                                            );
+                                                            (
+                                                                false,
+                                                                CommitStatusState::Failure,
+                                                                desc,
+                                                                Some(code_resp),
+                                                                Some(auth_resp),
+                                                                published_digest,
+                                                                None,
+                                                            )
+                                                        }
+                                                    }
+                                                    Err(err) => {
+                                                        let code = err.code();
+                                                        let desc = format_kernel_error_desc(
+                                                            "Authority gate unavailable (fail closed)",
+                                                            &err,
+                                                        );
+                                                        (
+                                                            false,
+                                                            CommitStatusState::Error,
+                                                            desc,
+                                                            Some(code_resp),
+                                                            None,
+                                                            published_digest,
+                                                            Some(code),
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                            Err(err) => {
+                                                let code = err.code();
+                                                let desc = format_kernel_error_desc(
+                                                    "Authority gate unavailable (fail closed)",
+                                                    &err,
+                                                );
+                                                (
+                                                    false,
+                                                    CommitStatusState::Error,
+                                                    desc,
+                                                    Some(code_resp),
+                                                    None,
+                                                    published_digest,
+                                                    Some(code),
+                                                )
+                                            }
+                                        }
+                                    }
+                                    Ok(pub_resp) => {
+                                        let code = "kernel-publish-digest-mismatch";
+                                        let desc = format!(
+                                            "Authority publish failed (fail closed): {code} (expected {}, got {})",
+                                            auth_change.after_digest, pub_resp.digest
+                                        );
+                                        (
+                                            false,
+                                            CommitStatusState::Error,
+                                            desc,
+                                            Some(code_resp),
+                                            None,
+                                            None,
+                                            Some(code),
+                                        )
+                                    }
+                                    Err(err) => {
+                                        let code = err.code();
+                                        let desc = format_kernel_error_desc(
+                                            "Authority publish failed (fail closed)",
+                                            &err,
+                                        );
+                                        (
+                                            false,
+                                            CommitStatusState::Error,
+                                            desc,
+                                            Some(code_resp),
+                                            None,
+                                            None,
+                                            Some(code),
+                                        )
+                                    }
+                                }
+                            } else {
+                                let is_open = check_passed && pre_gate_ok && code_resp.open;
                                 if is_open {
                                     let desc = format!(
                                         "Gate open (decision {}, risk class {})",
-                                        resp.decision_id(),
-                                        resp.risk_class()
+                                        code_resp.decision_id(),
+                                        code_resp.risk_class()
                                     );
-                                    (true, CommitStatusState::Success, desc, Some(resp), None)
+                                    (
+                                        true,
+                                        CommitStatusState::Success,
+                                        desc,
+                                        Some(code_resp),
+                                        None,
+                                        None,
+                                        None,
+                                    )
                                 } else {
                                     let desc = format!(
                                         "Gate closed: {} (decision {}, risk class {})",
-                                        resp.reason_code(),
-                                        resp.decision_id(),
-                                        resp.risk_class()
+                                        code_resp.detailed_reason(),
+                                        code_resp.decision_id(),
+                                        code_resp.risk_class()
                                     );
-                                    (false, CommitStatusState::Failure, desc, Some(resp), None)
+                                    (
+                                        false,
+                                        CommitStatusState::Failure,
+                                        desc,
+                                        Some(code_resp),
+                                        None,
+                                        None,
+                                        None,
+                                    )
                                 }
                             }
-                            Err(err) => {
-                                let code = err.code();
-                                let desc = format!("Gate unavailable (fail closed): {code}");
-                                (false, CommitStatusState::Error, desc, None, Some(code))
-                            }
+                        }
+                        Err(err) => {
+                            let code = err.code();
+                            let desc =
+                                format_kernel_error_desc("Gate unavailable (fail closed)", &err);
+                            (
+                                false,
+                                CommitStatusState::Error,
+                                desc,
+                                None,
+                                None,
+                                None,
+                                Some(code),
+                            )
                         }
                     }
-                    Err(err) => {
-                        let code = err.code();
-                        let desc = format!("Gate unavailable (fail closed): {code}");
-                        (false, CommitStatusState::Error, desc, None, Some(code))
-                    }
                 }
-            } else {
-                (
-                    false,
-                    CommitStatusState::Error,
-                    "Gate unavailable (fail closed): missing installation metadata".to_owned(),
-                    None,
-                    Some("gate-missing-installation-context"),
-                )
-            };
+                Err(err) => {
+                    let code = err.code();
+                    let desc = format_kernel_error_desc("Gate unavailable (fail closed)", &err);
+                    (
+                        false,
+                        CommitStatusState::Error,
+                        desc,
+                        None,
+                        None,
+                        None,
+                        Some(code),
+                    )
+                }
+            }
+        } else {
+            (
+                false,
+                CommitStatusState::Error,
+                "Gate unavailable (fail closed): missing installation metadata".to_owned(),
+                None,
+                None,
+                None,
+                Some("gate-missing-installation-context"),
+            )
+        };
 
-        // 9. Before publishing `success`, re-verify PR `base_sha` and `head_sha` have not moved
-        //    during evaluation (closes cross-replica and base-push races, H1).
+        // 9. Before publishing `success`, re-verify PR `base_sha`, `head_sha`, and `merge_base`
+        //    have not moved during evaluation (closes cross-replica, base-push, and mergeability
+        //    races, H1, `SPEC.md` §8.4).
         if gate_open {
             match self.git.fetch_pull_request_metadata(pr_number).await {
-                Ok(fresh) if fresh.base_sha == meta.base_sha && fresh.head_sha == meta.head_sha => {
-                }
+                Ok(fresh)
+                    if fresh.base_sha == meta.base_sha
+                        && fresh.head_sha == meta.head_sha
+                        && fresh.merge_base.as_ref() == Some(&fresh.base_sha) => {}
                 Ok(_) => {
                     gate_open = false;
                     gate_status = CommitStatusState::Pending;
                     gate_description =
-                        "Pull request base or head changed during evaluation; re-evaluation required"
+                        "Pull request base, head, or merge_base changed during evaluation; re-evaluation required"
                             .to_owned();
                 }
                 Err(err) => {
@@ -1233,8 +1513,16 @@ where
         }
 
         let decision_id_str = decision.as_ref().map(|d| d.decision_id()).unwrap_or("");
+        let authority_decision_id_str = authority_decision
+            .as_ref()
+            .map(|d| d.decision_id())
+            .unwrap_or("");
         let reason_code_str = if !gate_open && gate_status == CommitStatusState::Pending {
             "pr_changed_during_evaluation"
+        } else if let Some(ref auth) = authority_decision
+            && !auth.open
+        {
+            auth.reason_code()
         } else {
             decision
                 .as_ref()
@@ -1255,6 +1543,12 @@ where
                 decision_id_str.to_owned(),
             ));
         }
+        if !authority_decision_id_str.is_empty() {
+            span.set_attribute(KeyValue::new(
+                "workspace.authority_decision_id",
+                authority_decision_id_str.to_owned(),
+            ));
+        }
 
         tracing::info!(
             event = "pr_gate_evaluated",
@@ -1269,6 +1563,7 @@ where
             gate_open = gate_open,
             gate_status = gate_status.as_str(),
             decision_id = decision_id_str,
+            authority_decision_id = authority_decision_id_str,
             reason_code = reason_code_str,
             trace_id = %trace_id,
             span_id = %span_id,
@@ -1285,6 +1580,8 @@ where
             gate_open,
             gate_status,
             decision,
+            authority_decision,
+            published_authority_digest,
             kernel_error_code,
         })
     }
@@ -1305,6 +1602,31 @@ where
             results.push(self.evaluate_pull_request(pr_number).await);
         }
         Ok(results)
+    }
+
+    /// Re-evaluates all open pull requests against `git.declarationRepo` with a fresh `time`
+    /// (invoked by the `Application/kernel` watcher on any transition into `Synced` + `Healthy`,
+    /// `SPEC.md` §8.4).
+    pub async fn recompute_all_open_pull_requests(
+        &self,
+    ) -> Result<Vec<Result<PrGateOutcome, PipelineError>>, PipelineError> {
+        let open_prs = self
+            .git
+            .list_all_open_pull_requests()
+            .await
+            .map_err(PipelineError::GitFetch)?;
+        let mut results = Vec::with_capacity(open_prs.len());
+        for pr_number in open_prs {
+            results.push(self.evaluate_pull_request(pr_number).await);
+        }
+        Ok(results)
+    }
+}
+
+fn format_kernel_error_desc(prefix: &str, err: &KernelGateError) -> String {
+    match err.wire_code() {
+        Some(wire) => format!("{prefix}: {} ({wire})", err.code()),
+        None => format!("{prefix}: {}", err.code()),
     }
 }
 
@@ -1341,14 +1663,26 @@ where
     }
 }
 
+/// Canonical `declarations.authority` diff payload triggering `POST /v1/publish` and
+/// `POST /v1/gate` (`kind: "authority"`) (`SPEC.md` §8.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AuthorityChangeContext {
+    before_digest: String,
+    after_digest: String,
+    head_canonical_bytes: Vec<u8>,
+}
+
 /// Deterministic `POST /v1/gate` context extracted from authoritative `base` and `head`
-/// declaration trees (`factory`, `stream`, `task`, and changed declaration `objects`).
+/// declaration trees (`factory`, `installation_name`, `stream`, `task`, changed declaration
+/// `objects`, and optional canonical `declarations.authority` diff).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct GateChangeContext {
     factory: String,
+    installation_name: String,
     stream: String,
     task: String,
     objects: Vec<String>,
+    authority_change: Option<AuthorityChangeContext>,
 }
 
 /// Validates authoritative `base` and `head` [`DeclarationTreeSnapshot`] trees using the exact
@@ -1429,14 +1763,58 @@ fn compute_gate_change_context(
             let standing = s.standing_task();
             (s.as_str().to_owned(), standing)
         }
-        None => (installation_name, LOCAL_OPERATIONAL_TASK_LABEL.to_owned()),
+        None => (
+            installation_name.clone(),
+            LOCAL_OPERATIONAL_TASK_LABEL.to_owned(),
+        ),
+    };
+
+    // Detect canonical `declarations.authority` change between `base` and `head` (`SPEC.md` §8.4).
+    // Absent `kernel/enterprise.generated.yaml` on either side uses the chart bootstrap default
+    // `{"capabilities":[],"rows":[]}`. Check whenever EITHER side has `installation.core` so a PR
+    // removing `installation.core` together with `enterprise/` and `kernel/` still judges the
+    // authority transition back to empty bootstrap.
+    let has_core_on_base = base_set
+        .installation
+        .as_ref()
+        .is_some_and(|i| i.doc.installation.core.is_some());
+    let has_core_on_head = head_set
+        .installation
+        .as_ref()
+        .is_some_and(|i| i.doc.installation.core.is_some());
+    let authority_change = if has_core_on_base || has_core_on_head {
+        let base_authority = base_set
+            .kernel_generated
+            .as_ref()
+            .map_or(EMPTY_BOOTSTRAP_AUTHORITY_CANONICAL, |k| {
+                k.doc.authority_canonical_bytes.as_slice()
+            });
+        let head_authority = head_set
+            .kernel_generated
+            .as_ref()
+            .map_or(EMPTY_BOOTSTRAP_AUTHORITY_CANONICAL, |k| {
+                k.doc.authority_canonical_bytes.as_slice()
+            });
+        if base_authority != head_authority {
+            Some(AuthorityChangeContext {
+                before_digest: sha256_prefixed_hex(base_authority),
+                after_digest: sha256_prefixed_hex(head_authority),
+                head_canonical_bytes: head_authority.to_vec(),
+            })
+        } else {
+            None
+        }
+    } else {
+        None
     };
 
     Some(GateChangeContext {
         factory,
+        installation_name,
         stream,
         task,
         objects,
+        authority_change,
     })
 }
 
@@ -1445,7 +1823,9 @@ fn snapshot_file_map(
 ) -> BTreeMap<String, (&TreeEntryKind, &TreeEntryContent)> {
     let mut map = BTreeMap::new();
     for entry in &tree.root_entries {
-        if entry.name == "streams" && entry.kind == TreeEntryKind::Directory {
+        if matches!(entry.name.as_str(), "streams" | "enterprise" | "kernel")
+            && entry.kind == TreeEntryKind::Directory
+        {
             continue;
         }
         map.insert(entry.name.clone(), (&entry.kind, &entry.content));
@@ -1453,6 +1833,18 @@ fn snapshot_file_map(
     for entry in &tree.streams_entries {
         map.insert(
             format!("streams/{}", entry.name),
+            (&entry.kind, &entry.content),
+        );
+    }
+    for entry in &tree.enterprise_entries {
+        map.insert(
+            format!("enterprise/{}", entry.name),
+            (&entry.kind, &entry.content),
+        );
+    }
+    for entry in &tree.kernel_entries {
+        map.insert(
+            format!("kernel/{}", entry.name),
             (&entry.kind, &entry.content),
         );
     }
@@ -1474,13 +1866,19 @@ fn compute_changed_declaration_paths(
         all_paths.insert(k.clone());
     }
 
-    let mut changed = Vec::new();
+    let mut changed = BTreeSet::new();
     for path in all_paths {
         if base_map.get(&path) != head_map.get(&path) {
-            changed.push(path);
+            if path.starts_with("enterprise/") {
+                // SPEC.md §8.4: emit literal `"enterprise/*"` ONLY (never concrete
+                // `"enterprise/<name>.yaml"`) so Gate bundles never depend on enterprise names.
+                changed.insert(ENTERPRISE_GATE_OBJECT_KEY.to_owned());
+            } else {
+                changed.insert(path);
+            }
         }
     }
-    changed
+    changed.into_iter().collect()
 }
 
 fn load_snapshot_tree(
@@ -1496,6 +1894,8 @@ fn load_snapshot_tree(
     root_sorted.sort_by(|a, b| a.name.cmp(&b.name));
 
     let mut has_valid_streams_dir = false;
+    let mut has_valid_enterprise_dir = false;
+    let mut has_valid_kernel_dir = false;
 
     for entry in root_sorted {
         let name = entry.name.as_str();
@@ -1503,10 +1903,12 @@ fn load_snapshot_tree(
             continue;
         }
         if entry.kind == TreeEntryKind::Symlink {
-            if name == "installation.yaml" {
-                set.has_installation_file = true;
-            } else if name == "tombstones.yaml" {
-                set.has_tombstones_file = true;
+            match name {
+                "installation.yaml" => set.has_installation_file = true,
+                "tombstones.yaml" => set.has_tombstones_file = true,
+                "enterprise" => set.has_enterprise_entries = true,
+                "kernel" => set.has_kernel_entries = true,
+                _ => set.has_unknown_root_entries = true,
             }
             findings.push(ValidationFinding::new(
                 "declaration-symlink-forbidden",
@@ -1595,6 +1997,7 @@ fn load_snapshot_tree(
                 }
             }
             "installation.yml" | "tombstones.yml" => {
+                set.has_unknown_root_entries = true;
                 findings.push(ValidationFinding::new(
                     "unexpected-declaration-file",
                     side,
@@ -1609,6 +2012,7 @@ fn load_snapshot_tree(
             }
             "streams" => {
                 if entry.kind != TreeEntryKind::Directory {
+                    set.has_unknown_root_entries = true;
                     findings.push(ValidationFinding::new(
                         "unexpected-declaration-file",
                         side,
@@ -1622,8 +2026,60 @@ fn load_snapshot_tree(
                 }
                 has_valid_streams_dir = true;
             }
-            _ => {}
+            "enterprise" => {
+                set.has_enterprise_entries = true;
+                if entry.kind != TreeEntryKind::Directory {
+                    findings.push(ValidationFinding::new(
+                        "unexpected-enterprise-entry",
+                        side,
+                        "enterprise",
+                        1,
+                        1,
+                        "W6",
+                        "`enterprise` must be a directory containing at most one `<enterprise>.yaml` file (`SPEC.md` §8.4)",
+                    ));
+                    continue;
+                }
+                has_valid_enterprise_dir = true;
+            }
+            "kernel" => {
+                set.has_kernel_entries = true;
+                if entry.kind != TreeEntryKind::Directory {
+                    findings.push(ValidationFinding::new(
+                        "unexpected-kernel-entry",
+                        side,
+                        "kernel",
+                        1,
+                        1,
+                        "W6",
+                        "`kernel` must be a directory containing strictly `kernel/enterprise.generated.yaml` (`SPEC.md` §8.4)",
+                    ));
+                    continue;
+                }
+                has_valid_kernel_dir = true;
+            }
+            _ => {
+                set.has_unknown_root_entries = true;
+                findings.push(ValidationFinding::new(
+                    "unexpected-root-entry",
+                    side,
+                    name,
+                    1,
+                    1,
+                    "W6",
+                    format!(
+                        "unexpected root entry `{name}`; declaration repository admits only `installation.yaml`, `tombstones.yaml`, `streams/`, and (when `installation.core` is present) `enterprise/` and `kernel/` (`SPEC.md` §§4.1, 8.4)"
+                    ),
+                ));
+            }
         }
+    }
+
+    if !tree.enterprise_entries.is_empty() {
+        set.has_enterprise_entries = true;
+    }
+    if !tree.kernel_entries.is_empty() {
+        set.has_kernel_entries = true;
     }
 
     if has_valid_streams_dir || !tree.streams_entries.is_empty() {
@@ -1715,6 +2171,193 @@ fn load_snapshot_tree(
                             spans,
                         },
                     });
+                }
+            }
+        }
+    }
+
+    if has_valid_enterprise_dir || !tree.enterprise_entries.is_empty() {
+        let mut ent_sorted: Vec<&TreeFileEntry> = tree.enterprise_entries.iter().collect();
+        ent_sorted.sort_by(|a, b| a.name.cmp(&b.name));
+
+        if ent_sorted.is_empty() {
+            findings.push(ValidationFinding::new(
+                "empty-enterprise-directory",
+                side,
+                "enterprise",
+                1,
+                1,
+                "W6",
+                "`enterprise/` must not be empty; omit the directory until an `enterprise/<enterprise>.yaml` binding is declared (`SPEC.md` §8.4)",
+            ));
+        } else {
+            let mut yaml_files_seen = 0usize;
+            for entry in ent_sorted {
+                let name = entry.name.as_str();
+                let rel = format!("enterprise/{name}");
+                if entry.kind == TreeEntryKind::Symlink {
+                    findings.push(ValidationFinding::new(
+                        "declaration-symlink-forbidden",
+                        side,
+                        rel,
+                        1,
+                        1,
+                        "D20",
+                        "symlinks are forbidden inside declaration trees",
+                    ));
+                    continue;
+                }
+                if name.starts_with('.') {
+                    findings.push(ValidationFinding::new(
+                        "invalid-enterprise-filename",
+                        side,
+                        rel,
+                        1,
+                        1,
+                        "W6",
+                        "dot-prefixed entries are forbidden inside `enterprise/` (`SPEC.md` §8.4)",
+                    ));
+                    continue;
+                }
+                if entry.kind != TreeEntryKind::File {
+                    findings.push(ValidationFinding::new(
+                        "unexpected-enterprise-entry",
+                        side,
+                        rel,
+                        1,
+                        1,
+                        "W6",
+                        "`enterprise/` admits only a direct regular `<enterprise>.yaml` file, not subdirectories or submodules (`SPEC.md` §8.4)",
+                    ));
+                    continue;
+                }
+                let Some(stem) = name.strip_suffix(".yaml") else {
+                    findings.push(ValidationFinding::new(
+                        "invalid-enterprise-filename",
+                        side,
+                        rel,
+                        1,
+                        1,
+                        "W6",
+                        "files in `enterprise/` must use the `.yaml` extension (`SPEC.md` §8.4)",
+                    ));
+                    continue;
+                };
+                yaml_files_seen = yaml_files_seen.saturating_add(1);
+                if yaml_files_seen > 1 {
+                    findings.push(ValidationFinding::new(
+                        "multiple-enterprise-files",
+                        side,
+                        rel,
+                        1,
+                        1,
+                        "W6",
+                        "at most one `enterprise/<enterprise>.yaml` file is admitted (`SPEC.md` §8.4)",
+                    ));
+                    continue;
+                }
+                if let Some((value, spans)) =
+                    parse_entry_strict(&entry.content, &rel, side, &mut checked, findings)
+                {
+                    let (doc, schema_findings) =
+                        validate_enterprise_binding_value(stem, &value, &spans, &rel, side);
+                    findings.extend(schema_findings);
+                    if let Some(doc) = doc {
+                        set.enterprise = Some(LoadedDoc {
+                            path: rel,
+                            doc,
+                            spans,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    if has_valid_kernel_dir || !tree.kernel_entries.is_empty() {
+        let mut kern_sorted: Vec<&TreeFileEntry> = tree.kernel_entries.iter().collect();
+        kern_sorted.sort_by(|a, b| a.name.cmp(&b.name));
+
+        if kern_sorted.is_empty() {
+            findings.push(ValidationFinding::new(
+                "empty-kernel-directory",
+                side,
+                "kernel",
+                1,
+                1,
+                "W6",
+                "`kernel/` must not be empty; omit the directory until `kernel/enterprise.generated.yaml` is declared (`SPEC.md` §8.4)",
+            ));
+        } else {
+            for entry in kern_sorted {
+                let name = entry.name.as_str();
+                let rel = format!("kernel/{name}");
+                if entry.kind == TreeEntryKind::Symlink {
+                    findings.push(ValidationFinding::new(
+                        "declaration-symlink-forbidden",
+                        side,
+                        rel,
+                        1,
+                        1,
+                        "D20",
+                        "symlinks are forbidden inside declaration trees",
+                    ));
+                    continue;
+                }
+                if name.starts_with('.') {
+                    findings.push(ValidationFinding::new(
+                        "unexpected-kernel-entry",
+                        side,
+                        rel,
+                        1,
+                        1,
+                        "W6",
+                        "dot-prefixed entries are forbidden inside `kernel/` (`SPEC.md` §8.4)",
+                    ));
+                    continue;
+                }
+                if entry.kind != TreeEntryKind::File {
+                    findings.push(ValidationFinding::new(
+                        "unexpected-kernel-entry",
+                        side,
+                        rel,
+                        1,
+                        1,
+                        "W6",
+                        "`kernel/` admits strictly the regular file `kernel/enterprise.generated.yaml` (`SPEC.md` §8.4)",
+                    ));
+                    continue;
+                }
+                if name != KERNEL_GENERATED_FILENAME {
+                    let msg = if name == "values.yaml" {
+                        "`kernel/values.yaml` is forbidden in the declaration repository; only `kernel/enterprise.generated.yaml` is admitted (`SPEC.md` §8.4, `W6`)"
+                    } else {
+                        "`kernel/` admits strictly `kernel/enterprise.generated.yaml` (`SPEC.md` §8.4, `W6`)"
+                    };
+                    findings.push(ValidationFinding::new(
+                        "unexpected-kernel-entry",
+                        side,
+                        rel,
+                        1,
+                        1,
+                        "W6",
+                        msg,
+                    ));
+                    continue;
+                }
+                if let Some((value, spans)) =
+                    parse_entry_strict(&entry.content, &rel, side, &mut checked, findings)
+                {
+                    let (doc, schema_findings) =
+                        validate_kernel_generated_value(&value, &spans, &rel, side);
+                    findings.extend(schema_findings);
+                    if let Some(doc) = doc {
+                        set.kernel_generated = Some(LoadedDoc {
+                            path: rel,
+                            doc,
+                            spans,
+                        });
+                    }
                 }
             }
         }
@@ -2231,6 +2874,59 @@ pub async fn start_git_gate_webhook_server(
     quiesce_context: Option<QuiesceConfig>,
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<WebhookServer, PipelineError> {
+    let kernel_watch_context = kube_prune_context
+        .as_ref()
+        .map(|(client, cfg)| (client.clone(), cfg.delivery_namespace().clone()));
+    start_git_gate_webhook_server_with_kernel_watch(
+        config,
+        kube_prune_context,
+        kernel_watch_context,
+        identity_checker,
+        quiesce_context,
+        shutdown_rx,
+    )
+    .await
+}
+
+/// Spawns the production `WS8a`/`WS-ENT-2` Git webhook server together with the optional
+/// `Application/kernel` watcher in `delivery.namespace` (strictly kernel-enabled installations;
+/// never spawned in standalone mode, `SPEC.md` §§5.6, 8.4).
+pub async fn start_git_gate_webhook_server_with_kernel_watch(
+    config: GitGateRuntimeConfig,
+    kube_prune_context: Option<(kube::Client, LifecycleConfig)>,
+    kernel_watch_context: Option<(kube::Client, DnsLabel)>,
+    identity_checker: Option<IdentityPruneCheckFn>,
+    quiesce_context: Option<QuiesceConfig>,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> Result<WebhookServer, PipelineError> {
+    start_git_gate_webhook_server_with_kernel_watch_and_leader(
+        config,
+        kube_prune_context,
+        kernel_watch_context,
+        None,
+        identity_checker,
+        quiesce_context,
+        shutdown_rx,
+    )
+    .await
+}
+
+/// Spawns the production `WS8a`/`WS-ENT-2` Git webhook server together with a leadership-gated
+/// `Application/kernel` watcher in `delivery.namespace` (strictly kernel-enabled installations;
+/// never spawned in standalone mode, `SPEC.md` §§5.6, 8.4).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "public runtime entrypoint wires distinct validated optional subsystem contexts"
+)]
+pub async fn start_git_gate_webhook_server_with_kernel_watch_and_leader(
+    config: GitGateRuntimeConfig,
+    kube_prune_context: Option<(kube::Client, LifecycleConfig)>,
+    kernel_watch_context: Option<(kube::Client, DnsLabel)>,
+    kernel_watch_leader_check: Option<LeaderCheckFn>,
+    identity_checker: Option<IdentityPruneCheckFn>,
+    quiesce_context: Option<QuiesceConfig>,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> Result<WebhookServer, PipelineError> {
     let kernel_client = match config.kernel_gate {
         Some(kernel_cfg) => {
             let key_list =
@@ -2258,6 +2954,11 @@ pub async fn start_git_gate_webhook_server(
 
     let effective_quiesce = if kernel_client.is_some() {
         quiesce_context
+    } else {
+        None
+    };
+    let effective_kernel_watch = if kernel_client.is_some() {
+        kernel_watch_context
     } else {
         None
     };
@@ -2290,6 +2991,8 @@ pub async fn start_git_gate_webhook_server(
                 kernel_client,
                 config.validation_options,
                 kube_prune_context,
+                effective_kernel_watch,
+                kernel_watch_leader_check,
                 identity_checker,
                 effective_quiesce,
                 shutdown_rx,
@@ -2306,6 +3009,8 @@ pub async fn start_git_gate_webhook_server(
                 kernel_client,
                 config.validation_options,
                 kube_prune_context,
+                effective_kernel_watch,
+                kernel_watch_leader_check,
                 identity_checker,
                 effective_quiesce,
                 shutdown_rx,
@@ -2326,6 +3031,8 @@ async fn start_with_hook<G>(
     kernel_client: Option<MtlsHttpKernelGateClient>,
     validation_options: ValidationOptions,
     kube_prune_context: Option<(kube::Client, LifecycleConfig)>,
+    kernel_watch_context: Option<(kube::Client, DnsLabel)>,
+    kernel_watch_leader_check: Option<LeaderCheckFn>,
     identity_checker: Option<IdentityPruneCheckFn>,
     quiesce_context: Option<QuiesceConfig>,
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
@@ -2367,7 +3074,27 @@ where
                 hook,
                 validation_options,
             ));
-            start_with_secrets(webhook_cfg, secret_source, pipeline, shutdown_rx).await
+            let mut server = start_with_secrets(
+                webhook_cfg,
+                secret_source,
+                Arc::clone(&pipeline),
+                shutdown_rx.clone(),
+            )
+            .await?;
+            if let Some((kube_client, delivery_ns)) = kernel_watch_context {
+                // Spawn `Application/kernel` watcher only after webhook listener binds cleanly
+                // and attach its handle to `WebhookServer` so `stop_webhook_server` drains/aborts
+                // it cleanly on shutdown (`SPEC.md` §§5.6, 8.4).
+                let watcher = spawn_kernel_application_watcher_with_leader(
+                    kube_client,
+                    delivery_ns,
+                    pipeline,
+                    kernel_watch_leader_check,
+                    shutdown_rx,
+                );
+                server = server.with_background_task(watcher);
+            }
+            Ok(server)
         }
         None => {
             let pipeline = Arc::new(PrGatePipeline::new_standalone(

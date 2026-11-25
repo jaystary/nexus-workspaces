@@ -12,6 +12,7 @@
 use core::future::Future;
 use std::env;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use k8s_openapi::jiff::Timestamp;
@@ -19,12 +20,14 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 use workspace_model::LOCAL_OPERATIONAL_TASK_LABEL;
 use workspace_model::config::ControllerConfig;
+use workspace_model::domain::DnsLabel;
 use workspace_model::error::{ErrorClass, ModelError};
 
 use crate::delivery::{DeliveryConfig, DeliveryError, spawn_kube_delivery_reconciler};
 use crate::error::ControllerError;
 use crate::gate::{
-    GitGateRuntimeConfig, PipelineError, start_git_gate_webhook_server, stop_webhook_server,
+    GitGateRuntimeConfig, PipelineError,
+    start_git_gate_webhook_server_with_kernel_watch_and_leader, stop_webhook_server,
 };
 use crate::identity::{
     IdentityError, IdentityRuntimeConfig, build_keycloak_identity_prune_checker,
@@ -814,6 +817,36 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
         .lifecycle
         .as_ref()
         .map(|cfg| (client.clone(), cfg.clone()));
+    let kernel_watch_context = subsystems
+        .lifecycle
+        .as_ref()
+        .map(|cfg| cfg.delivery_namespace().clone())
+        .or_else(|| {
+            subsystems
+                .delivery
+                .as_ref()
+                .map(|cfg| cfg.delivery_namespace().clone())
+        })
+        .or_else(|| {
+            env::var("WORKSPACE_CONTROLLER_DELIVERY_NAMESPACE")
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+                .and_then(|v| DnsLabel::parse(&v, "deliveryNamespace").ok())
+        })
+        .map(|delivery_ns| (client.clone(), delivery_ns));
+    if subsystems
+        .git_gate
+        .as_ref()
+        .is_some_and(|g| g.kernel_gate.is_some())
+        && kernel_watch_context.is_none()
+    {
+        tracing::warn!(
+            event = "kernel_app_watch_disabled_missing_delivery_namespace",
+            task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+            "kernel Gate is enabled but delivery.namespace is unavailable; automatic Application/kernel gate-authority-behind recovery watcher is disabled",
+        );
+    }
     let quiesce_context_for_gate = subsystems.quiesce.clone();
     let (leader_spawner, _) = build_in_cluster_leader_spawner_inner(
         client.clone(),
@@ -824,9 +857,13 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
     let webhook_handle = match subsystems.git_gate {
         Some(cfg) => {
             let (stop_tx, stop_rx) = watch::channel(false);
-            let server = start_git_gate_webhook_server(
+            let probe_for_watch = probe_state.clone();
+            let leader_check = Arc::new(move || probe_for_watch.is_leader());
+            let server = start_git_gate_webhook_server_with_kernel_watch_and_leader(
                 cfg,
                 kube_prune_context,
+                kernel_watch_context,
+                Some(leader_check),
                 identity_prune_checker,
                 quiesce_context_for_gate,
                 stop_rx,

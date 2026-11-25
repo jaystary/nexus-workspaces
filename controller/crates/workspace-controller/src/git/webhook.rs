@@ -620,6 +620,7 @@ impl WebhookServerConfig {
 pub struct WebhookServer {
     local_addr: SocketAddr,
     task: JoinHandle<()>,
+    background_tasks: Vec<JoinHandle<()>>,
 }
 
 impl WebhookServer {
@@ -706,7 +707,19 @@ impl WebhookServer {
             );
         });
 
-        Ok(Self { local_addr, task })
+        Ok(Self {
+            local_addr,
+            task,
+            background_tasks: Vec::new(),
+        })
+    }
+
+    /// Attaches a companion background task (such as the `Application/kernel` watcher) so
+    /// [`Self::join`] drains and aborts it cleanly on shutdown alongside the accept loop.
+    #[must_use]
+    pub fn with_background_task(mut self, handle: JoinHandle<()>) -> Self {
+        self.background_tasks.push(handle);
+        self
     }
 
     /// Returns the actual bound socket address (useful when binding `:0` in tests).
@@ -715,11 +728,20 @@ impl WebhookServer {
         self.local_addr
     }
 
-    /// Awaits termination of the accept loop within `timeout`.
+    /// Awaits termination of the accept loop and all attached background tasks within `timeout`.
     pub async fn join(self, timeout: Duration) {
+        let deadline = tokio::time::Instant::now() + timeout;
         let mut handle = self.task;
-        if tokio::time::timeout(timeout, &mut handle).await.is_err() {
+        if tokio::time::timeout_at(deadline, &mut handle)
+            .await
+            .is_err()
+        {
             handle.abort();
+        }
+        for mut bg in self.background_tasks {
+            if tokio::time::timeout_at(deadline, &mut bg).await.is_err() {
+                bg.abort();
+            }
         }
     }
 }

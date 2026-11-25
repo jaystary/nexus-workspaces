@@ -229,6 +229,7 @@ fn build_declaration_set(
         }),
         present_stream_stems: BTreeSet::new(),
         streams: Vec::new(),
+        ..DeclarationSet::default()
     };
 
     for &(name, lc, acc, uses_k) in streams {

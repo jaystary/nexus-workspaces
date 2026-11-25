@@ -1,18 +1,29 @@
-//! Feature: WS8a
+//! Feature: WS8a, WS-ENT-2
 //!
-//! Pull-request kernel Gate (`kind: "code"`) client, file-reloading SPIFFE X.509 mTLS loader, and
-//! fail-closed PR Gate evaluation pipeline (`SPEC.md` §§4.6, 7.2, 8.1–8.3, 10.2, 11; `K2`, `K6`,
-//! `K7`, `W35`, `W41`).
+//! Pull-request kernel Gate (`kind: "code"` and `kind: "authority"`), authority blob publish
+//! (`POST /v1/publish`), `Application/kernel` sync watcher, file-reloading SPIFFE X.509 mTLS
+//! loader, and fail-closed PR Gate evaluation pipeline (`SPEC.md` §§4.6, 5.6, 7.2, 8.1–8.4, 10.2,
+//! 11; `K2`, `K6`, `K7`, `W35`, `W41`).
 
 pub mod client;
+pub mod kernel_watch;
 pub mod mtls;
 pub mod pipeline;
 
 pub use client::{
-    CellKeyEntry, CellKeyKind, CellKeyList, CodeChangeBody, CodeGateRequest, CodeGateResponse,
-    DEFAULT_KERNEL_GATE_TIMEOUT, GATE_ENDPOINT_PATH, GATE_KIND_CODE, GATE_ROUTE_NAME,
-    GateRuleResult, HttpKernelGateClient, KernelGateClient, KernelGateError,
-    MAX_KERNEL_GATE_RESPONSE_BYTES, MtlsHttpKernelGateClient,
+    AuthorityChangeBody, AuthorityGateRequest, CellKeyEntry, CellKeyKind, CellKeyList,
+    CodeChangeBody, CodeGateRequest, CodeGateResponse, DEFAULT_KERNEL_GATE_TIMEOUT,
+    GATE_ENDPOINT_PATH, GATE_KIND_AUTHORITY, GATE_KIND_CODE, GATE_ROUTE_NAME, GateRuleResult,
+    HttpKernelGateClient, KernelGateClient, KernelGateError, MAX_KERNEL_GATE_RESPONSE_BYTES,
+    MtlsHttpKernelGateClient, PUBLISH_ENDPOINT_PATH, PUBLISH_ROUTE_NAME, PublishRequest,
+    PublishResponse, encode_standard_base64, sha256_prefixed_hex,
+};
+pub use kernel_watch::{
+    KERNEL_APPLICATION_NAME, KernelAppObservation, KernelAppSyncTracker, LeaderCheckFn,
+    observe_kernel_application, spawn_kernel_application_watcher,
+    spawn_kernel_application_watcher_with_callback,
+    spawn_kernel_application_watcher_with_callback_and_leader,
+    spawn_kernel_application_watcher_with_leader,
 };
 pub use mtls::{
     AsyncTlsClientStream, AsyncTlsServerStream, Http1Error, Http1Response,
@@ -25,6 +36,8 @@ pub use pipeline::{
     DisabledQuiesceClient, FailClosedPreGateHook, GitGateRuntimeConfig, GitTokenSourceConfig,
     KernelGateEndpointConfig, LivePreGateHook, PipelineError, PrGateOutcome, PrGatePipeline,
     PreGateHook, PreGateTransitionRequirements, QuiescePreGateVerifier, StandaloneNoKernel,
-    WebhookSecretSourceConfig, start_git_gate_webhook_server, stop_webhook_server,
+    WebhookSecretSourceConfig, start_git_gate_webhook_server,
+    start_git_gate_webhook_server_with_kernel_watch,
+    start_git_gate_webhook_server_with_kernel_watch_and_leader, stop_webhook_server,
     validate_declaration_trees,
 };

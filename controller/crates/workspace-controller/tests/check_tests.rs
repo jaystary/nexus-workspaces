@@ -167,17 +167,10 @@ fn assert_refused(report: &CheckReport, expected_code: &str, expected_rule: &str
 
 #[test]
 fn positive_fixtures_pass_for_both_disjoint_vocabularies_zentrale_swap_and_bootstrap() {
-    // 1. Direct check on repository fixture directories (both nordwerk and suedlicht, W7).
+    // 1. Clean declaration-tree check for both disjoint vocabularies (nordwerk and suedlicht, W7).
     for vocab in ["nordwerk", "suedlicht"] {
-        let dir = fixtures_dir().join(vocab);
-        let report = run_check(&CheckArgs {
-            base: dir.clone(),
-            head: dir,
-            format: OutputFormat::Json,
-            u18_matrix: None,
-            host_k8s_minor: None,
-        })
-        .unwrap();
+        let pr = PrFixture::from_vocab(vocab);
+        let report = pr.run();
         assert!(
             report.is_ok(),
             "valid fixture `{vocab}` failed check: {:?}",
@@ -1565,15 +1558,8 @@ fn throwaway_host_installation_and_stream_declarations_pass_full_check_including
 fn private_ca_and_login_redirect_uris_pass_valid_fixture_and_fail_closed_on_malformed_inputs() {
     // 1. Complete private-CA fixture (standalone installation with inline certificateAuthority and
     //    custom loginRedirectUris) passes full `workspace-controller check`.
-    let dir = fixtures_dir().join("private-ca");
-    let report = run_check(&CheckArgs {
-        base: dir.clone(),
-        head: dir,
-        format: OutputFormat::Json,
-        u18_matrix: None,
-        host_k8s_minor: None,
-    })
-    .unwrap();
+    let pr_private_ca = PrFixture::from_vocab("private-ca");
+    let report = pr_private_ca.run();
     assert!(
         report.is_ok(),
         "valid private-ca fixture failed check: {:?}",

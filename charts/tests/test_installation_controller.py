@@ -456,6 +456,17 @@ class InstallationControllerChartTests(unittest.TestCase):
         self.assertEqual(len(del_secret_rules), 1)
         self.assertEqual(set(del_secret_rules[0]["verbs"]), {"create", "patch", "delete"})
         self.assertTrue(set(del_secret_rules[0]["verbs"]).isdisjoint({"get", "list", "watch"}))
+        del_app_rules = [
+            r for r in del_role["rules"] if "argoproj.io" in r["apiGroups"] and "applications" in r["resources"]
+        ]
+        self.assertEqual(len(del_app_rules), 1)
+        expected_app_verbs = {"get", "list", "watch"} if "core" in inst else {"get", "list"}
+        self.assertEqual(set(del_app_rules[0]["verbs"]), expected_app_verbs)
+        del_proj_rules = [
+            r for r in del_role["rules"] if "argoproj.io" in r["apiGroups"] and "appprojects" in r["resources"]
+        ]
+        self.assertEqual(len(del_proj_rules), 1)
+        self.assertEqual(set(del_proj_rules[0]["verbs"]), {"get", "list"})
 
         # ClusterRole: strictly read-only (`get`, `list`, `watch`), ZERO secrets, ZERO delete/write (W37)
         for rule in cr["rules"]:

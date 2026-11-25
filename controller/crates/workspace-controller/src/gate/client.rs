@@ -1,15 +1,17 @@
-//! Feature: WS8a
+//! Feature: WS8a, WS-ENT-2
 //!
-//! Pull-request `Gate` (`kind: "code"`) kernel client aligned to merged `nexus_v2` `POST /v1/gate`
-//! (`openapi.json` pinned in `fixtures/kernel-contract/kernel-pin.json`), backed by the shared
+//! Pull-request `Gate` (`kind: "code"` and `kind: "authority"`) and authority blob publishing
+//! (`POST /v1/publish`) kernel client aligned to `nexus_v2` (`openapi.json` pinned in
+//! `fixtures/kernel-contract/kernel-pin.json` plus `nexus_v2#206`/`#207`), backed by the shared
 //! TLS 1.3 SPIFFE X.509-SVID mTLS [`HttpKernelTransport`] with mandatory receipt request-key
 //! binding (`parsed.key == request.canonical_request_key(caller)`) and mandatory strict Ed25519
-//! Cell `KeyList` signature verification (`SPEC.md` §§8.1–8.3; `K2`, `K6`, `K7`, `W35`).
+//! Cell `KeyList` signature verification (`SPEC.md` §§8.1–8.4; `K2`, `K6`, `K7`, `W35`).
 //!
-//! Request `body` identifies ONLY the change (`repository`, `pull_request`, `base_sha`, `head_sha`)
-//! preserving exact repository casing so `nexus_v2#140` (`N51d`) matches its configured forge
-//! allowlist and reads approvals, signatures, changed paths, and check statuses directly from Git
-//! without taking caller-claimed `evidence` from the request.
+//! Request `body` identifies ONLY the change (`repository`, `pull_request`, `base_sha`, `head_sha`,
+//! plus `before`/`after` canonical authority digests on `kind: "authority"`, with zero `author`
+//! field) preserving exact repository casing so `nexus_v2` matches its configured forge allowlist
+//! and reads approvals, signatures, changed paths, and check statuses directly from Git without
+//! taking caller-claimed `evidence` from the request.
 
 use core::fmt;
 use core::future::Future;
@@ -24,6 +26,7 @@ use aws_lc_rs::digest;
 use ed25519_dalek::{Signature as DalekSignature, VerifyingKey as DalekVerifyingKey};
 use k8s_openapi::jiff::Timestamp;
 use serde::{Deserialize, Serialize};
+use workspace_model::canonical::MAX_CANONICAL_AUTHORITY_BYTES;
 use workspace_model::error::ErrorClass;
 
 use crate::gate::mtls::{MtlsError, ReloadingSpiffeClientConfig};
@@ -31,17 +34,26 @@ use crate::kernel_transport::{
     HttpKernelTransport, KernelErrorEnvelope, KernelTransport, KernelTransportConfig,
     KernelTransportError, KernelWireRequest, MAX_CANONICAL_INT, MAX_KERNEL_RESPONSE_BYTES,
     canonical_json_bytes, classify_kernel_refusal, decode_lowercase_hex, encode_lowercase_hex,
-    parse_kernel_error_envelope,
+    parse_kernel_error_envelope, sanitize_wire_snippet,
 };
 
 /// Fixed change kind for declaration repository pull requests (`SPEC.md` §8.1).
 pub const GATE_KIND_CODE: &str = "code";
 
+/// Fixed change kind for `declarations.authority` pull requests (`SPEC.md` §8.4, `nexus_v2#207`).
+pub const GATE_KIND_AUTHORITY: &str = "authority";
+
 /// Kernel Client API route segment for Gate evaluation (`POST /v1/gate`).
 pub const GATE_ROUTE_NAME: &str = "gate";
 
-/// Kernel Client API route path for Gate evaluation (`SPEC.md` §§8.1, 8.3).
+/// Kernel Client API route path for Gate evaluation (`SPEC.md` §§8.1, 8.3, 8.4).
 pub const GATE_ENDPOINT_PATH: &str = "/v1/gate";
+
+/// Kernel Client API route segment for content-addressed blob publishing (`POST /v1/publish`).
+pub const PUBLISH_ROUTE_NAME: &str = "publish";
+
+/// Kernel Client API route path for content-addressed blob publishing (`SPEC.md` §8.4, `N58a`).
+pub const PUBLISH_ENDPOINT_PATH: &str = "/v1/publish";
 
 /// Default kernel Gate HTTP request timeout.
 pub const DEFAULT_KERNEL_GATE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -304,6 +316,312 @@ impl CodeGateRequest {
     }
 }
 
+/// Computes `sha256:<64-lowercase-hex>` over raw bytes (`SPEC.md` §8.4).
+#[must_use]
+pub fn sha256_prefixed_hex(bytes: &[u8]) -> String {
+    let d = digest::digest(&digest::SHA256, bytes);
+    format!("sha256:{}", encode_lowercase_hex(d.as_ref()))
+}
+
+/// Encodes `input` into standard padded RFC 4648 base64 (`POST /v1/publish` `bytes` wire format,
+/// `SPEC.md` §8.4, `N58a`).
+#[must_use]
+pub fn encode_standard_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let (chunks, remainder) = input.as_chunks::<3>();
+    for chunk in chunks {
+        let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
+        out.push(char::from(TABLE[((n >> 18) & 0x3f) as usize]));
+        out.push(char::from(TABLE[((n >> 12) & 0x3f) as usize]));
+        out.push(char::from(TABLE[((n >> 6) & 0x3f) as usize]));
+        out.push(char::from(TABLE[(n & 0x3f) as usize]));
+    }
+    match remainder {
+        [] => {}
+        [a] => {
+            let n = u32::from(*a) << 16;
+            out.push(char::from(TABLE[((n >> 18) & 0x3f) as usize]));
+            out.push(char::from(TABLE[((n >> 12) & 0x3f) as usize]));
+            out.push('=');
+            out.push('=');
+        }
+        [a, b] => {
+            let n = (u32::from(*a) << 16) | (u32::from(*b) << 8);
+            out.push(char::from(TABLE[((n >> 18) & 0x3f) as usize]));
+            out.push(char::from(TABLE[((n >> 12) & 0x3f) as usize]));
+            out.push(char::from(TABLE[((n >> 6) & 0x3f) as usize]));
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Request payload submitted to `POST /v1/publish` (`SPEC.md` §8.4, `nexus_v2` `N58a`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublishRequest {
+    /// Standard padded RFC 4648 base64 of the canonical `declarations.authority` JSON bytes.
+    pub bytes: String,
+}
+
+/// Response payload returned by `POST /v1/publish` (`200 OK`, `SPEC.md` §8.4, `nexus_v2` `N58a`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublishResponse {
+    /// Content digest `sha256:<64-lowercase-hex>` verified by the caller against the local digest.
+    pub digest: String,
+}
+
+impl PublishResponse {
+    /// Validates `sha256:<64-lowercase-hex>` syntax fail-closed.
+    pub fn validate(&self) -> Result<(), KernelGateError> {
+        if !is_valid_sha256_prefixed(&self.digest) {
+            return Err(KernelGateError::MalformedResponse {
+                reason: "publish response `digest` must match `sha256:<64-lowercase-hex>`",
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Change identification payload carried inside `POST /v1/gate` with `kind: "authority"`
+/// (`SPEC.md` §8.4, `nexus_v2#207`).
+///
+/// Carries strictly `{before, after, repository, pull_request, base_sha, head_sha}` — intentionally
+/// ZERO `author` field because `kernel-node` derives `author` and `merger` exclusively from forge
+/// pull-request facts mapped via `accounts[].forge`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthorityChangeBody {
+    pub before: String,
+    pub after: String,
+    pub repository: String,
+    pub pull_request: u64,
+    pub base_sha: String,
+    pub head_sha: String,
+}
+
+impl AuthorityChangeBody {
+    /// Constructs and validates an [`AuthorityChangeBody`] normalizing the declaration repo slug
+    /// with exact character casing preserved verbatim.
+    pub fn from_declaration_repo(
+        before: impl Into<String>,
+        after: impl Into<String>,
+        declaration_repo: &str,
+        pull_request: u64,
+        base_sha: impl Into<String>,
+        head_sha: impl Into<String>,
+    ) -> Result<Self, KernelGateError> {
+        let repository = normalize_repository_slug(declaration_repo)?;
+        let body = Self {
+            before: before.into(),
+            after: after.into(),
+            repository,
+            pull_request,
+            base_sha: base_sha.into(),
+            head_sha: head_sha.into(),
+        };
+        body.validate()?;
+        Ok(body)
+    }
+
+    /// Validates exact `SPEC.md` §8.4 and `nexus_v2#207` `authority` body invariants.
+    pub fn validate(&self) -> Result<(), KernelGateError> {
+        if !is_valid_sha256_prefixed(&self.before) {
+            return Err(KernelGateError::InvalidConfig {
+                field: "body.before",
+                reason: "before must match `sha256:<64-lowercase-hex>`",
+            });
+        }
+        if !is_valid_sha256_prefixed(&self.after) {
+            return Err(KernelGateError::InvalidConfig {
+                field: "body.after",
+                reason: "after must match `sha256:<64-lowercase-hex>`",
+            });
+        }
+        if !is_valid_repository_slug(&self.repository) {
+            return Err(KernelGateError::InvalidConfig {
+                field: "body.repository",
+                reason: "must have exact `<owner>/<name>` slug form without scheme or `.git` suffix",
+            });
+        }
+        if self.pull_request == 0 || self.pull_request > MAX_CANONICAL_INT {
+            return Err(KernelGateError::InvalidConfig {
+                field: "body.pull_request",
+                reason: "pull_request must be in 1..=2^53-1",
+            });
+        }
+        if !is_valid_commit_sha_hex(&self.base_sha) {
+            return Err(KernelGateError::InvalidConfig {
+                field: "body.base_sha",
+                reason: "base_sha must be 40 or 64 lowercase hexadecimal characters",
+            });
+        }
+        if !is_valid_commit_sha_hex(&self.head_sha) {
+            return Err(KernelGateError::InvalidConfig {
+                field: "body.head_sha",
+                reason: "head_sha must be 40 or 64 lowercase hexadecimal characters",
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Request payload submitted to `POST /v1/gate` with `kind: "authority"` (`SPEC.md` §8.4,
+/// `nexus_v2#207`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthorityGateRequest {
+    pub kind: String,
+    pub factory: String,
+    pub stream: String,
+    pub task: String,
+    pub objects: Vec<String>,
+    pub body: AuthorityChangeBody,
+    pub time: u64,
+}
+
+impl AuthorityGateRequest {
+    /// Builds a strictly change-only `kind: "authority"` Gate request payload (`SPEC.md` §8.4).
+    #[must_use]
+    pub fn new(
+        factory: impl Into<String>,
+        stream: impl Into<String>,
+        task: impl Into<String>,
+        objects: Vec<String>,
+        body: AuthorityChangeBody,
+        time: u64,
+    ) -> Self {
+        Self {
+            kind: GATE_KIND_AUTHORITY.to_owned(),
+            factory: factory.into(),
+            stream: stream.into(),
+            task: task.into(),
+            objects,
+            body,
+            time,
+        }
+    }
+
+    /// Validates all `POST /v1/gate` (`kind: "authority"`) wire constraints before sending.
+    pub fn validate(&self) -> Result<(), KernelGateError> {
+        if self.kind != GATE_KIND_AUTHORITY {
+            return Err(KernelGateError::InvalidConfig {
+                field: "kind",
+                reason: "authority Gate requests must use kind `authority`",
+            });
+        }
+        if self.factory.contains('.') || !is_valid_segment(&self.factory) {
+            return Err(KernelGateError::InvalidConfig {
+                field: "factory",
+                reason: "must be a non-empty single path segment without `/` or `.`",
+            });
+        }
+        if self.stream.contains('.') || !is_valid_segment(&self.stream) {
+            return Err(KernelGateError::InvalidConfig {
+                field: "stream",
+                reason: "must be a non-empty single path segment without `/` or `.`",
+            });
+        }
+        if self.task.is_empty()
+            || self.task.len() > MAX_WIRE_IDENT_LEN
+            || self.task.bytes().any(|b| b.is_ascii_control())
+        {
+            return Err(KernelGateError::InvalidConfig {
+                field: "task",
+                reason: "must be non-empty without ASCII control characters",
+            });
+        }
+        if self.time > MAX_CANONICAL_INT {
+            return Err(KernelGateError::InvalidConfig {
+                field: "time",
+                reason: "millisecond timestamp exceeds RFC 8785 safe integer bound (2^53 - 1)",
+            });
+        }
+        self.body.validate()?;
+        if self.objects.is_empty() {
+            return Err(KernelGateError::InvalidConfig {
+                field: "objects",
+                reason: "authority Gate request must specify at least one object path",
+            });
+        }
+        for obj in &self.objects {
+            if obj.is_empty() || obj.bytes().any(|b| b.is_ascii_control()) {
+                return Err(KernelGateError::InvalidConfig {
+                    field: "objects",
+                    reason: "object path must be non-empty without control characters",
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Computes the exact evidence-chain request `key` (`sha256:<64-lower-hex>`) derived by
+    /// `nexus_v2` `kernel-shell::gate::key_of` from the authenticated `caller` subject plus the
+    /// canonicalized request fields (`body`, `caller`, `evidence: {}`, `factory`, `kind`,
+    /// `objects`, `stream`, `task`, `time`).
+    pub fn canonical_request_key(&self, caller: &str) -> Result<String, KernelGateError> {
+        self.validate()?;
+        if caller.trim().is_empty() || caller.bytes().any(|b| b.is_ascii_control()) {
+            return Err(KernelGateError::InvalidConfig {
+                field: "caller",
+                reason: "caller subject must be non-empty without control characters",
+            });
+        }
+        let body_val =
+            serde_json::to_value(&self.body).map_err(|_| KernelGateError::InvalidConfig {
+                field: "body",
+                reason: "failed to encode AuthorityChangeBody",
+            })?;
+        let mut map = serde_json::Map::with_capacity(9);
+        map.insert("body".to_owned(), body_val);
+        map.insert(
+            "caller".to_owned(),
+            serde_json::Value::String(caller.to_owned()),
+        );
+        map.insert(
+            "evidence".to_owned(),
+            serde_json::Value::Object(serde_json::Map::new()),
+        );
+        map.insert(
+            "factory".to_owned(),
+            serde_json::Value::String(self.factory.clone()),
+        );
+        map.insert(
+            "kind".to_owned(),
+            serde_json::Value::String(self.kind.clone()),
+        );
+        map.insert(
+            "objects".to_owned(),
+            serde_json::Value::Array(
+                self.objects
+                    .iter()
+                    .map(|o| serde_json::Value::String(o.clone()))
+                    .collect(),
+            ),
+        );
+        map.insert(
+            "stream".to_owned(),
+            serde_json::Value::String(self.stream.clone()),
+        );
+        map.insert(
+            "task".to_owned(),
+            serde_json::Value::String(self.task.clone()),
+        );
+        map.insert("time".to_owned(), serde_json::Value::from(self.time));
+
+        let canonical = canonical_json_bytes(&serde_json::Value::Object(map)).map_err(|_| {
+            KernelGateError::InvalidConfig {
+                field: "request",
+                reason: "request contains non-canonical JSON values",
+            }
+        })?;
+        Ok(sha256_prefixed_hex(&canonical))
+    }
+}
+
 /// Single CEL rule outcome returned in live `nexus_v2` `POST /v1/gate` `results[]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GateRuleResult {
@@ -461,21 +779,78 @@ impl CodeGateResponse {
         self.class
     }
 
+    /// Selects the primary refusal/decision finding from `results[]`, prioritizing `nexus_v2`'s
+    /// kernel system refusal entries appended at the end of `results[]` (`rule` `"befugnis"` /
+    /// `"code"`, or typed refusal messages such as `gate-authority-behind`,
+    /// `gate-authority-unpublished`, `gate-authority-invalid`, `gate-facts-moved`) before falling
+    /// back to the first generic `outcome == "verletzt"` bundle rule (`SPEC.md` §8.4, `nexus_v2#207`).
+    fn select_primary_finding(&self) -> Option<&GateRuleResult> {
+        if let Some(system_refusal) = self.results.iter().rfind(|r| {
+            if r.outcome != "verletzt" {
+                return false;
+            }
+            let msg = r.message.trim();
+            matches!(r.rule.as_str(), "befugnis" | "code")
+                || is_kernel_system_refusal_code(msg)
+                || is_kernel_system_refusal_code(r.rule.trim())
+        }) {
+            return Some(system_refusal);
+        }
+        if let Some(violated) = self.results.iter().find(|r| r.outcome == "verletzt") {
+            return Some(violated);
+        }
+        if !self.open {
+            return self.results.first();
+        }
+        None
+    }
+
     /// Concise, UTF-8-bounded deterministic summary reason derived from `results[]` for Git commit
     /// statuses and structured logs (bounded to `MAX_GATE_REASON_BYTES` so descriptions stay well
     /// below Forgejo's `MAX_STATUS_DESCRIPTION_BYTES`).
     #[must_use]
     pub fn reason_code(&self) -> &str {
-        if let Some(violated) = self.results.iter().find(|r| r.outcome == "verletzt") {
-            let raw = if !violated.message.trim().is_empty() {
-                violated.message.as_str()
+        if let Some(primary) = self.select_primary_finding() {
+            let raw = if !primary.message.trim().is_empty() {
+                primary.message.as_str()
             } else {
-                violated.rule.as_str()
+                primary.rule.as_str()
             };
             return truncate_utf8_bytes(raw, MAX_GATE_REASON_BYTES);
         }
         if self.open { "open" } else { "gate_closed" }
     }
+
+    /// Detailed UTF-8-bounded reason preserving both the rule/typed refusal identifier (e.g.
+    /// `gate-authority-behind`, `gate-authority-unpublished`, `gate-authority-invalid`,
+    /// `gate-facts-moved`) and any explanatory message for `<statusContext>/gate` descriptions.
+    #[must_use]
+    pub fn detailed_reason(&self) -> String {
+        if let Some(primary) = self.select_primary_finding() {
+            let msg = primary.message.trim();
+            let combined = if msg.is_empty() {
+                primary.rule.clone()
+            } else if msg.contains(&primary.rule) {
+                msg.to_owned()
+            } else {
+                format!("{}: {msg}", primary.rule)
+            };
+            return truncate_utf8_bytes(&combined, MAX_GATE_REASON_BYTES).to_owned();
+        }
+        if self.open {
+            "open".to_owned()
+        } else {
+            "gate_closed".to_owned()
+        }
+    }
+}
+
+fn is_kernel_system_refusal_code(code: &str) -> bool {
+    code.starts_with("gate-authority-")
+        || code.starts_with("gate-facts-")
+        || code.starts_with("gate-code-")
+        || code == "gate-nothing-required"
+        || code.starts_with("facts-")
 }
 
 /// Authorized key usage kinds matching `nexus_v2` `kernel-keys::Kind`.
@@ -822,6 +1197,11 @@ pub enum KernelGateError {
     SignatureInvalid {
         reason: &'static str,
     },
+    /// `POST /v1/publish` returned a `digest` that does not equal `sha256(canonical_bytes)` (`SPEC.md` §8.4).
+    PublishDigestMismatch {
+        expected: String,
+        actual: String,
+    },
 }
 
 impl KernelGateError {
@@ -841,6 +1221,23 @@ impl KernelGateError {
             Self::MalformedResponse { .. } => "kernel-gate-malformed-response",
             Self::ReceiptKeyMismatch => "kernel-gate-receipt-key-mismatch",
             Self::SignatureInvalid { .. } => "kernel-gate-signature-invalid",
+            Self::PublishDigestMismatch { .. } => "kernel-publish-digest-mismatch",
+        }
+    }
+
+    /// Optional sanitized wire-level kernel refusal or typed failure code (e.g.
+    /// `gate-authority-behind`, `gate-authority-unpublished`, `gate-authority-invalid`,
+    /// `gate-facts-moved`, `publish-denied`) surfaced in commit status descriptions (`SPEC.md` §8.4).
+    #[must_use]
+    pub fn wire_code(&self) -> Option<String> {
+        match self {
+            Self::Refused { refused, .. } if !refused.trim().is_empty() => {
+                Some(sanitize_wire_snippet(refused))
+            }
+            Self::KernelFailure { code, .. } if !code.trim().is_empty() => {
+                Some(sanitize_wire_snippet(code))
+            }
+            _ => None,
         }
     }
 
@@ -851,7 +1248,8 @@ impl KernelGateError {
             Self::InvalidConfig { .. }
             | Self::AuthModeConflict
             | Self::ReceiptKeyMismatch
-            | Self::SignatureInvalid { .. } => ErrorClass::Invalid,
+            | Self::SignatureInvalid { .. }
+            | Self::PublishDigestMismatch { .. } => ErrorClass::Invalid,
             Self::Refused {
                 status_code,
                 refused,
@@ -963,18 +1361,40 @@ impl fmt::Display for KernelGateError {
             Self::SignatureInvalid { reason } => {
                 write!(f, "kernel Gate receipt signature invalid: {reason}")
             }
+            Self::PublishDigestMismatch { expected, actual } => {
+                write!(
+                    f,
+                    "kernel publish response digest mismatch (expected `{expected}`, got `{actual}`)"
+                )
+            }
         }
     }
 }
 
 impl core::error::Error for KernelGateError {}
 
-/// Read-only kernel pull-request Gate client boundary (`SPEC.md` §§8.1–8.3, `K2`, `K6`, `K7`).
+/// Kernel pull-request Gate & authority blob publish client boundary (`SPEC.md` §§8.1–8.4, `K2`,
+/// `K6`, `K7`, `W35`).
 pub trait KernelGateClient: Send + Sync {
     /// Submits a `Gate` (`kind: "code"`) evaluation request to `POST /v1/gate`.
     fn evaluate_code_gate(
         &self,
         request: &CodeGateRequest,
+    ) -> impl Future<Output = Result<CodeGateResponse, KernelGateError>> + Send;
+
+    /// Publishes canonical `declarations.authority` JSON bytes via `POST /v1/publish` (`N58a`,
+    /// single named write exception to `W35` per `SPEC.md` §8.4) and verifies
+    /// `response.digest == sha256(raw_bytes)` fail-closed.
+    fn publish_blob(
+        &self,
+        raw_bytes: &[u8],
+    ) -> impl Future<Output = Result<PublishResponse, KernelGateError>> + Send;
+
+    /// Submits a `Gate` (`kind: "authority"`) evaluation request to `POST /v1/gate` (`SPEC.md` §8.4,
+    /// `nexus_v2#207`).
+    fn evaluate_authority_gate(
+        &self,
+        request: &AuthorityGateRequest,
     ) -> impl Future<Output = Result<CodeGateResponse, KernelGateError>> + Send;
 }
 
@@ -1072,39 +1492,18 @@ impl HttpKernelGateClient {
     }
 }
 
-impl KernelGateClient for HttpKernelGateClient {
-    async fn evaluate_code_gate(
+impl HttpKernelGateClient {
+    async fn post_and_verify_gate(
         &self,
-        request: &CodeGateRequest,
+        body: Vec<u8>,
+        expected_key: &str,
+        request_time_ms: u64,
     ) -> Result<CodeGateResponse, KernelGateError> {
-        request.validate()?;
-        let expected_key = request.canonical_request_key(&self.caller_subject)?;
-
-        let body = serde_json::to_vec(request).map_err(|_| KernelGateError::MalformedResponse {
-            reason: "failed to serialize CodeGateRequest JSON",
-        })?;
         let wire_req = KernelWireRequest::new(GATE_ROUTE_NAME, body)?;
         let response = self.transport.post_v1(wire_req).await?;
 
         if response.status != 200 {
-            return Err(
-                match parse_kernel_error_envelope(response.status, &response.body) {
-                    KernelErrorEnvelope::Refused { refused } => KernelGateError::Refused {
-                        status_code: response.status,
-                        refused,
-                    },
-                    KernelErrorEnvelope::Failure { code, class } => {
-                        KernelGateError::KernelFailure {
-                            status_code: response.status,
-                            code,
-                            class,
-                        }
-                    }
-                    KernelErrorEnvelope::Opaque { status, .. } => KernelGateError::HttpStatus {
-                        status_code: status,
-                    },
-                },
-            );
+            return Err(map_non_200_kernel_error(response.status, &response.body));
         }
 
         let parsed: CodeGateResponse = serde_json::from_slice(&response.body).map_err(|_| {
@@ -1123,10 +1522,103 @@ impl KernelGateClient for HttpKernelGateClient {
         }
 
         // Unconditionally verify the Ed25519 journal record signature against the Cell KeyList.
-        let _ = parsed.verify_signature(&self.key_list, request.time)?;
+        let _ = parsed.verify_signature(&self.key_list, request_time_ms)?;
 
         Ok(parsed)
     }
+}
+
+fn map_non_200_kernel_error(status: u16, body: &[u8]) -> KernelGateError {
+    match parse_kernel_error_envelope(status, body) {
+        KernelErrorEnvelope::Refused { refused } => KernelGateError::Refused {
+            status_code: status,
+            refused,
+        },
+        KernelErrorEnvelope::Failure { code, class } => KernelGateError::KernelFailure {
+            status_code: status,
+            code,
+            class,
+        },
+        KernelErrorEnvelope::Opaque { status, .. } => KernelGateError::HttpStatus {
+            status_code: status,
+        },
+    }
+}
+
+impl KernelGateClient for HttpKernelGateClient {
+    async fn evaluate_code_gate(
+        &self,
+        request: &CodeGateRequest,
+    ) -> Result<CodeGateResponse, KernelGateError> {
+        request.validate()?;
+        let expected_key = request.canonical_request_key(&self.caller_subject)?;
+
+        let body = serde_json::to_vec(request).map_err(|_| KernelGateError::MalformedResponse {
+            reason: "failed to serialize CodeGateRequest JSON",
+        })?;
+        self.post_and_verify_gate(body, &expected_key, request.time)
+            .await
+    }
+
+    async fn publish_blob(&self, raw_bytes: &[u8]) -> Result<PublishResponse, KernelGateError> {
+        if raw_bytes.len() > MAX_CANONICAL_AUTHORITY_BYTES {
+            return Err(KernelGateError::InvalidConfig {
+                field: "publish.bytes",
+                reason: "canonical authority JSON exceeds 786,423 byte publish ceiling (SPEC.md §8.4)",
+            });
+        }
+        let expected_digest = sha256_prefixed_hex(raw_bytes);
+        let payload = PublishRequest {
+            bytes: encode_standard_base64(raw_bytes),
+        };
+        let body =
+            serde_json::to_vec(&payload).map_err(|_| KernelGateError::MalformedResponse {
+                reason: "failed to serialize PublishRequest JSON",
+            })?;
+        let wire_req = KernelWireRequest::new(PUBLISH_ROUTE_NAME, body)?;
+        let response = self.transport.post_v1(wire_req).await?;
+
+        if response.status != 200 {
+            return Err(map_non_200_kernel_error(response.status, &response.body));
+        }
+
+        let parsed: PublishResponse = serde_json::from_slice(&response.body).map_err(|_| {
+            KernelGateError::MalformedResponse {
+                reason: "kernel publish response body is not valid PublishResponse JSON",
+            }
+        })?;
+        parsed.validate()?;
+        if parsed.digest != expected_digest {
+            return Err(KernelGateError::PublishDigestMismatch {
+                expected: expected_digest,
+                actual: parsed.digest,
+            });
+        }
+        Ok(parsed)
+    }
+
+    async fn evaluate_authority_gate(
+        &self,
+        request: &AuthorityGateRequest,
+    ) -> Result<CodeGateResponse, KernelGateError> {
+        request.validate()?;
+        let expected_key = request.canonical_request_key(&self.caller_subject)?;
+
+        let body = serde_json::to_vec(request).map_err(|_| KernelGateError::MalformedResponse {
+            reason: "failed to serialize AuthorityGateRequest JSON",
+        })?;
+        self.post_and_verify_gate(body, &expected_key, request.time)
+            .await
+    }
+}
+
+fn is_valid_sha256_prefixed(raw: &str) -> bool {
+    raw.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
 }
 
 fn validate_caller_subject(raw: &str) -> Result<(), KernelGateError> {
@@ -1501,5 +1993,45 @@ mod tests {
         )
         .unwrap();
         assert_eq!(body.repository, "Acme-Org/Cluster.Declarations");
+    }
+
+    #[test]
+    fn reason_and_detailed_reason_prioritize_appended_kernel_system_refusal_over_bundle_cel() {
+        // Real `nexus_v2#207` `kernel-shell/src/gate.rs` evaluates bundle CEL rules first (which
+        // fail when `evidenz.befugnis` is absent) and appends the kernel system refusal at the end
+        // of `results[]`. Both `reason_code()` and `detailed_reason()` must surface the root-cause
+        // kernel refusal rather than letting `results[0]` swallow it.
+        let resp = CodeGateResponse {
+            open: false,
+            class: 2,
+            results: vec![
+                GateRuleResult {
+                    rule: "authority-no-escalation".to_owned(),
+                    outcome: "verletzt".to_owned(),
+                    message: "evidenz.befugnis missing".to_owned(),
+                },
+                GateRuleResult {
+                    rule: "authority-approved".to_owned(),
+                    outcome: "verletzt".to_owned(),
+                    message: "requires merger".to_owned(),
+                },
+                GateRuleResult {
+                    rule: "befugnis".to_owned(),
+                    outcome: "verletzt".to_owned(),
+                    message: "gate-authority-behind".to_owned(),
+                },
+            ],
+            chain: "evidenz/factory-a".to_owned(),
+            chain_seq: 9,
+            key: format!("sha256:{}", "a".repeat(64)),
+            digest: format!("sha256:{}", "b".repeat(64)),
+            sig: "c".repeat(128),
+        };
+        assert_eq!(resp.reason_code(), "gate-authority-behind");
+        assert!(
+            resp.detailed_reason().contains("gate-authority-behind"),
+            "detailed_reason must surface `gate-authority-behind`, got `{}`",
+            resp.detailed_reason()
+        );
     }
 }
