@@ -1263,7 +1263,13 @@ class InstallationArgoCDChartTests(unittest.TestCase):
                     # 7. Assert every leaf of Source 1 vCluster values (SPEC.md §§4.4, 4.6, 5.2, 5.4, W20, W24, W32).
                     self.assertIs(vc_vals["telemetry"]["enabled"], False)
                     cp = vc_vals["controlPlane"]
-                    self.assertEqual(cp["advanced"], {"defaultImageRegistry": ""})
+                    self.assertEqual(
+                        cp["advanced"],
+                        {
+                            "defaultImageRegistry": "",
+                            "serviceAccount": {"enabled": True, "name": f"vc-{stream_name}"},
+                        },
+                    )
                     self.assertEqual(cp["backingStore"], {"database": {"embedded": {"enabled": True}}})
                     self.assertEqual(cp["coredns"], {"enabled": False, "embedded": False})
 
@@ -1275,6 +1281,14 @@ class InstallationArgoCDChartTests(unittest.TestCase):
                         "https://kubernetes.default.svc,"
                         "https://kubernetes.default"
                     )
+                    expected_container_sc = {
+                        "allowPrivilegeEscalation": False,
+                        "runAsNonRoot": True,
+                        "runAsUser": 12345,
+                        "runAsGroup": 12345,
+                        "capabilities": {"drop": ["ALL"]},
+                        "seccompProfile": {"type": "RuntimeDefault"},
+                    }
                     self.assertEqual(
                         cp["distro"]["k8s"],
                         {
@@ -1282,11 +1296,17 @@ class InstallationArgoCDChartTests(unittest.TestCase):
                             "version": "",
                             "image": {"registry": k8s_reg, "repository": k8s_repo, "tag": k8s_tag},
                             "apiServer": {
+                                "enabled": True,
                                 "extraArgs": [
                                     f"--service-account-issuer={sa_issuer}",
                                     expected_audiences,
                                     "--authentication-config=/etc/kubernetes/auth/authentication-config.yaml",
-                                ]
+                                ],
+                            },
+                            "securityContext": expected_container_sc,
+                            "resources": {
+                                "requests": {"cpu": "40m", "memory": "64Mi", "ephemeral-storage": "256Mi"},
+                                "limits": {"cpu": "100m", "memory": "256Mi", "ephemeral-storage": "512Mi"},
                             },
                         },
                     )
@@ -1297,7 +1317,13 @@ class InstallationArgoCDChartTests(unittest.TestCase):
                     replicas = ss["highAvailability"]["replicas"]
                     self.assertIs(type(replicas), int)
                     self.assertEqual(replicas, 1 if awake else 0)
-                    self.assertEqual(ss["pods"]["labels"], {f"{inst['labelPrefix']}/task": "betrieb"})
+                    self.assertEqual(
+                        ss["pods"]["labels"],
+                        {
+                            f"{inst['labelPrefix']}/stream": stream_name,
+                            f"{inst['labelPrefix']}/task": "betrieb",
+                        },
+                    )
                     self.assertEqual(
                         ss["scheduling"],
                         {
@@ -1305,12 +1331,26 @@ class InstallationArgoCDChartTests(unittest.TestCase):
                             "nodeSelector": inst["pools"]["controlPlane"]["nodeSelector"],
                         },
                     )
-                    expected_cp_res = {
-                        "cpu": size["controlPlane"]["cpu"],
-                        "memory": size["controlPlane"]["memory"],
-                        "ephemeral-storage": size["controlPlane"]["ephemeralStorage"],
-                    }
-                    self.assertEqual(ss["resources"], {"requests": expected_cp_res, "limits": expected_cp_res})
+                    self.assertEqual(
+                        ss["security"],
+                        {
+                            "podSecurityContext": {
+                                "runAsNonRoot": True,
+                                "runAsUser": 12345,
+                                "runAsGroup": 12345,
+                                "fsGroup": 12345,
+                                "seccompProfile": {"type": "RuntimeDefault"},
+                            },
+                            "containerSecurityContext": expected_container_sc,
+                        },
+                    )
+                    self.assertEqual(
+                        ss["resources"],
+                        {
+                            "requests": {"cpu": "200m", "memory": "256Mi", "ephemeral-storage": "512Mi"},
+                            "limits": {"cpu": "300m", "memory": "768Mi", "ephemeral-storage": "1Gi"},
+                        },
+                    )
                     self.assertEqual(
                         ss["persistence"],
                         {
@@ -1319,6 +1359,7 @@ class InstallationArgoCDChartTests(unittest.TestCase):
                                 "retentionPolicy": "Retain",
                                 "size": size["controlPlane"]["storage"],
                                 "storageClass": inst["storage"]["controlPlaneClass"],
+                                "accessModes": ["ReadWriteOnce"],
                             },
                             "addVolumes": [
                                 {
@@ -1360,9 +1401,16 @@ class InstallationArgoCDChartTests(unittest.TestCase):
                     self.assertEqual(
                         vc_vals["exportKubeConfig"]["additionalSecrets"],
                         [
-                            {"name": f"vc-{stream_name}-access", "server": expected_server},
+                            {
+                                "name": f"vc-{stream_name}-access",
+                                "namespace": f"stream-{stream_name}",
+                                "context": f"vc-{stream_name}",
+                                "server": expected_server,
+                            },
                             {
                                 "name": f"vc-{stream_name}-coredns",
+                                "namespace": f"stream-{stream_name}",
+                                "context": f"vc-{stream_name}-coredns",
                                 "server": expected_server,
                                 "serviceAccount": {
                                     "name": "coredns",
@@ -1375,10 +1423,16 @@ class InstallationArgoCDChartTests(unittest.TestCase):
 
                     to_host = vc_vals["sync"]["toHost"]
                     self.assertEqual(to_host["services"], {"enabled": True})
+                    self.assertEqual(to_host["endpoints"], {"enabled": True})
+                    self.assertEqual(to_host["endpointSlices"], {"enabled": True})
                     self.assertEqual(to_host["persistentVolumeClaims"], {"enabled": True})
                     self.assertEqual(to_host["configMaps"], {"enabled": True, "all": False})
                     self.assertEqual(to_host["secrets"], {"enabled": True, "all": False})
                     self.assertEqual(to_host["networkPolicies"], {"enabled": False})
+                    self.assertEqual(to_host["ingresses"], {"enabled": False})
+                    self.assertEqual(to_host["priorityClasses"], {"enabled": False})
+                    self.assertEqual(to_host["storageClasses"], {"enabled": False})
+                    self.assertEqual(to_host["persistentVolumes"], {"enabled": False})
 
                     to_pods = to_host["pods"]
                     self.assertIs(to_pods["enabled"], True)
@@ -1397,8 +1451,12 @@ class InstallationArgoCDChartTests(unittest.TestCase):
                     self.assertEqual(
                         vc_vals["sync"]["fromHost"],
                         {
-                            "nodes": {"enabled": False, "selector": {"labels": expected_node_labels}},
+                            "nodes": {"enabled": False, "selector": {"all": False, "labels": expected_node_labels}},
                             "runtimeClasses": {"enabled": True},
+                            "storageClasses": {"enabled": False},
+                            "csiDrivers": {"enabled": False},
+                            "csiNodes": {"enabled": False},
+                            "csiStorageCapacities": {"enabled": False},
                         },
                     )
 
@@ -1410,7 +1468,11 @@ class InstallationArgoCDChartTests(unittest.TestCase):
                             {
                                 "enabled": True,
                                 "initContainer": {
-                                    "image": {"registry": rw_reg, "repository": rw_repo, "tag": rw_tag}
+                                    "image": {"registry": rw_reg, "repository": rw_repo, "tag": rw_tag},
+                                    "resources": {
+                                        "requests": {"cpu": "30m", "memory": "64Mi", "ephemeral-storage": "64Mi"},
+                                        "limits": {"cpu": "30m", "memory": "64Mi", "ephemeral-storage": "64Mi"},
+                                    },
                                 },
                             },
                         )
@@ -1420,10 +1482,6 @@ class InstallationArgoCDChartTests(unittest.TestCase):
                     self.assertEqual(vc_vals["networking"]["advanced"], {"fallbackHostCluster": False})
                     from_host_list = vc_vals["networking"]["replicateServices"]["fromHost"]
                     expected_from_host = [
-                        {
-                            "from": f"stream-{stream_name}/kube-dns-x-kube-system-x-vc-{stream_name}",
-                            "to": "kube-system/kube-dns",
-                        },
                         {"from": inst["core"]["gateway"]["service"], "to": "workspace/gateway"},
                         {"from": inst["core"]["telemetry"]["service"], "to": "workspace/telemetry"},
                     ]
@@ -1431,6 +1489,12 @@ class InstallationArgoCDChartTests(unittest.TestCase):
                         expected_from_host.append(
                             {"from": inst["core"]["kernel"]["service"], "to": "workspace/kernel"}
                         )
+                    expected_from_host.append(
+                        {
+                            "from": f"stream-{stream_name}/kube-dns-x-kube-system-x-vc-{stream_name}",
+                            "to": "kube-system/kube-dns",
+                        }
+                    )
                     for reach in stream["reaches"]:
                         expected_from_host.append(
                             {
@@ -1459,7 +1523,8 @@ class InstallationArgoCDChartTests(unittest.TestCase):
                     self.assertEqual(
                         vc_vals["rbac"],
                         {
-                            "clusterRole": {"enabled": not detached},
+                            "role": {"enabled": True},
+                            "clusterRole": {"enabled": False if detached else "auto"},
                             "enableVolumeSnapshotRules": {"enabled": False},
                         },
                     )

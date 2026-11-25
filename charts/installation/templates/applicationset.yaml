@@ -4,8 +4,9 @@ Argo CD ApplicationSet joining installation.yaml and streams/*.yaml via a
 Matrix of two Git files generators with distinct pathParamPrefix values,
 goTemplate + missingkey=error, templatePatch multi-source rendering, and
 preserveResourcesOnDeletion (SPEC.md §§4.1, 4.4, 4.6, 7.3; W1, W19, W37; U11, U17).
-Defaults marked (Vorschlag): control-plane limits equal requests, own-pool label/taint
-format <labelPrefix>/pool=<stream>:NoSchedule, and revision HEAD.
+Defaults marked (Vorschlag): bounded control-plane and initContainer resources
+fitting inside control-plane-quota, own-pool label/taint format
+<labelPrefix>/pool=<stream>:NoSchedule, and revision HEAD.
 */ -}}
 {{- $deliveryNs := required "installation.delivery.namespace is required" .Values.installation.delivery.namespace -}}
 {{- $declRepo := required "installation.git.declarationRepo is required" .Values.installation.git.declarationRepo -}}
@@ -60,11 +61,22 @@ spec:
 {{`    {{- if ne .streamFile.path.filename (printf "%s.yaml" .stream.name) -}}
       {{- fail (printf "stream file %q does not match stream.name %q (W2)" .streamFile.path.filename .stream.name) -}}
     {{- end -}}
+    {{- if and (ne .stream.lifecycle "active") (ne .stream.lifecycle "draining") (ne .stream.lifecycle "sleeping") (ne .stream.lifecycle "detached") -}}
+      {{- fail (printf "invalid stream.lifecycle %q (expected active, draining, sleeping, or detached)" .stream.lifecycle) -}}
+    {{- end -}}
+    {{- if and (ne .stream.pool "shared") (ne .stream.pool "own") -}}
+      {{- fail (printf "invalid stream.pool %q (expected shared or own)" .stream.pool) -}}
+    {{- end -}}
+    {{- if and (ne .stream.runtime "default") (ne .stream.runtime "sandboxed") -}}
+      {{- fail (printf "invalid stream.runtime %q (expected default or sandboxed)" .stream.runtime) -}}
+    {{- end -}}
     {{- $ringKey := printf "%d" (int .stream.ring) -}}
     {{- $ring := index .installation.rings $ringKey -}}
     {{- $size := index .installation.sizes .stream.size -}}
     {{- $awake := or (eq .stream.lifecycle "active") (eq .stream.lifecycle "draining") -}}
     {{- $detached := eq .stream.lifecycle "detached" -}}
+    {{- $ns := printf "stream-%s" .stream.name -}}
+    {{- $release := printf "vc-%s" .stream.name -}}
     {{- $hasCore := false -}}
     {{- if hasKey .installation "core" -}}
       {{- $coreVal := index .installation "core" -}}
@@ -185,16 +197,19 @@ spec:
     {{- $k8sImg := splitn "/" 2 $ring.images.kubernetes -}}
     {{- $k8sRepo := regexReplaceAll ":[^:/]+@sha256:[0-9a-f]{64}$" $k8sImg._1 "" -}}
     {{- $k8sTag := regexReplaceAll "^.*:([^:/]+@sha256:[0-9a-f]{64})$" $k8sImg._1 "$1" -}}
-    {{- $hasRewriteHosts := and (hasKey $ring.images "rewriteHosts") (ne (index $ring.images "rewriteHosts") "") -}}
+    {{- $hasRewriteHosts := and (hasKey $ring.images "rewriteHosts") (ne (index $ring.images "rewriteHosts") nil) (ne (index $ring.images "rewriteHosts") "") -}}
     {{- if $hasRewriteHosts -}}
       {{- if not (regexMatch "^[^/]+/.+:[^:/]+@sha256:[0-9a-f]{64}$" (index $ring.images "rewriteHosts")) -}}
         {{- fail (printf "ring %s images.rewriteHosts must include :tag@sha256:<64-hex> for vCluster chart image formatting, got %q" $ringKey (index $ring.images "rewriteHosts")) -}}
       {{- end -}}
     {{- end -}}
     {{- $gwParts := splitList "/" .installation.entry.gateway -}}
+    {{- if or (ne (len $gwParts) 2) (eq (index $gwParts 0) "") (eq (index $gwParts 1) "") -}}
+      {{- fail (printf "installation.entry.gateway must be namespace/name, got %q" .installation.entry.gateway) -}}
+    {{- end -}}
     {{- $entryHost := printf "%s.%s" .stream.name .installation.entry.domain -}}
     {{- $saIssuer := printf "https://sa.%s.%s" .stream.name .installation.entry.domain -}}
-    {{- $internalHost := printf "vc-%s.stream-%s.svc" .stream.name .stream.name -}}
+    {{- $internalHost := printf "%s.%s.svc" $release $ns -}}
     {{- $serverUrl := printf "https://%s:443" $internalHost -}}
     spec:
       sources:
@@ -202,13 +217,16 @@ spec:
           path: .
           targetRevision: {{ $vclusterDigest | quote }}
           helm:
-            releaseName: {{ printf "vc-%s" .stream.name | quote }}
+            releaseName: {{ $release | quote }}
             valuesObject:
               telemetry:
                 enabled: false
               controlPlane:
                 advanced:
                   defaultImageRegistry: ""
+                  serviceAccount:
+                    enabled: true
+                    name: {{ $release | quote }}
                 distro:
                   k8s:
                     enabled: true
@@ -218,10 +236,30 @@ spec:
                       repository: {{ $k8sRepo | quote }}
                       tag: {{ $k8sTag | quote }}
                     apiServer:
+                      enabled: true
                       extraArgs:
                         - {{ printf "--service-account-issuer=%s" $saIssuer | quote }}
                         - {{ printf "--api-audiences=%s,https://kubernetes.default.svc.cluster.local,https://kubernetes.default.svc,https://kubernetes.default" $saIssuer | quote }}
                         - "--authentication-config=/etc/kubernetes/auth/authentication-config.yaml"
+                    securityContext:
+                      allowPrivilegeEscalation: false
+                      runAsNonRoot: true
+                      runAsUser: 12345
+                      runAsGroup: 12345
+                      capabilities:
+                        drop:
+                          - ALL
+                      seccompProfile:
+                        type: RuntimeDefault
+                    resources:
+                      requests:
+                        cpu: 40m
+                        memory: 64Mi
+                        ephemeral-storage: 256Mi
+                      limits:
+                        cpu: 100m
+                        memory: 256Mi
+                        ephemeral-storage: 512Mi
                 backingStore:
                   database:
                     embedded:
@@ -234,6 +272,14 @@ spec:
                   {{- else }}
                   extraSANs: []
                   {{- end }}
+                tlsRoute:
+                  enabled: {{ not $detached }}
+                  {{- if not $detached }}
+                  host: {{ $entryHost | quote }}
+                  parentRefs:
+                    - name: {{ index $gwParts 1 | quote }}
+                      namespace: {{ index $gwParts 0 | quote }}
+                  {{- end }}
                 coredns:
                   enabled: false
                   embedded: false
@@ -244,9 +290,23 @@ spec:
                     tag: {{ $vcTag | quote }}
                   highAvailability:
                     replicas: {{ if $awake }}1{{ else }}0{{ end }}
-                  pods:
-                    labels:
-                      {{ printf "%s/task" .installation.labelPrefix | quote }}: betrieb
+                  persistence:
+                    volumeClaim:
+                      enabled: true
+                      retentionPolicy: Retain
+                      size: {{ $size.controlPlane.storage | toString | quote }}
+                      storageClass: {{ .installation.storage.controlPlaneClass | quote }}
+                      accessModes:
+                        - ReadWriteOnce
+                    addVolumes:
+                      - name: oidc-auth
+                        configMap:
+                          name: {{ printf "%s-oidc-auth" $release | quote }}
+                          defaultMode: 292
+                    addVolumeMounts:
+                      - name: oidc-auth
+                        mountPath: /etc/kubernetes/auth
+                        readOnly: true
                   scheduling:
                     priorityClassName: workspace-control-plane
                     nodeSelector: {{- .installation.pools.controlPlane.nodeSelector | toYaml | nindent 18 }}
@@ -261,43 +321,46 @@ spec:
                         effect: {{ index $tol "effect" | quote }}
                       {{- end }}
                     {{- end }}
+                  pods:
+                    labels:
+                      {{ printf "%s/stream" .installation.labelPrefix | quote }}: {{ .stream.name | quote }}
+                      {{ printf "%s/task" .installation.labelPrefix | quote }}: betrieb
+                  security:
+                    podSecurityContext:
+                      runAsNonRoot: true
+                      runAsUser: 12345
+                      runAsGroup: 12345
+                      fsGroup: 12345
+                      seccompProfile:
+                        type: RuntimeDefault
+                    containerSecurityContext:
+                      allowPrivilegeEscalation: false
+                      runAsNonRoot: true
+                      runAsUser: 12345
+                      runAsGroup: 12345
+                      capabilities:
+                        drop:
+                          - ALL
+                      seccompProfile:
+                        type: RuntimeDefault
                   resources:
                     requests:
-                      cpu: {{ $size.controlPlane.cpu | quote }}
-                      memory: {{ $size.controlPlane.memory | quote }}
-                      ephemeral-storage: {{ $size.controlPlane.ephemeralStorage | quote }}
+                      cpu: 200m
+                      memory: 256Mi
+                      ephemeral-storage: 512Mi
                     limits:
-                      cpu: {{ $size.controlPlane.cpu | quote }}
-                      memory: {{ $size.controlPlane.memory | quote }}
-                      ephemeral-storage: {{ $size.controlPlane.ephemeralStorage | quote }}
-                  persistence:
-                    volumeClaim:
-                      enabled: true
-                      retentionPolicy: Retain
-                      size: {{ $size.controlPlane.storage | quote }}
-                      storageClass: {{ .installation.storage.controlPlaneClass | quote }}
-                    addVolumes:
-                      - name: oidc-auth
-                        configMap:
-                          name: {{ printf "vc-%s-oidc-auth" .stream.name | quote }}
-                          defaultMode: 292
-                    addVolumeMounts:
-                      - name: oidc-auth
-                        mountPath: /etc/kubernetes/auth
-                        readOnly: true
-                tlsRoute:
-                  enabled: {{ not $detached }}
-                  {{- if not $detached }}
-                  host: {{ $entryHost | quote }}
-                  parentRefs:
-                    - name: {{ index $gwParts 1 | quote }}
-                      namespace: {{ index $gwParts 0 | quote }}
-                  {{- end }}
+                      cpu: 300m
+                      memory: 768Mi
+                      ephemeral-storage: 1Gi
               exportKubeConfig:
                 additionalSecrets:
-                  - name: {{ printf "vc-%s-access" .stream.name | quote }}
+                  - name: {{ printf "%s-access" $release | quote }}
+                    namespace: {{ $ns | quote }}
+                    context: {{ $release | quote }}
                     server: {{ $serverUrl | quote }}
-                  - name: {{ printf "vc-%s-coredns" .stream.name | quote }}
+                  - name: {{ printf "%s-coredns" $release | quote }}
+                    namespace: {{ $ns | quote }}
+                    context: {{ printf "%s-coredns" $release | quote }}
                     server: {{ $serverUrl | quote }}
                     serviceAccount:
                       name: coredns
@@ -330,11 +393,24 @@ spec:
                           registry: {{ $rwImg._0 | quote }}
                           repository: {{ $rwRepo | quote }}
                           tag: {{ $rwTag | quote }}
+                        resources:
+                          requests:
+                            cpu: 30m
+                            memory: 64Mi
+                            ephemeral-storage: 64Mi
+                          limits:
+                            cpu: 30m
+                            memory: 64Mi
+                            ephemeral-storage: 64Mi
                     {{- else }}
                     rewriteHosts:
                       enabled: false
                     {{- end }}
                   services:
+                    enabled: true
+                  endpoints:
+                    enabled: true
+                  endpointSlices:
                     enabled: true
                   persistentVolumeClaims:
                     enabled: true
@@ -346,10 +422,19 @@ spec:
                     all: false
                   networkPolicies:
                     enabled: false
+                  ingresses:
+                    enabled: false
+                  priorityClasses:
+                    enabled: false
+                  storageClasses:
+                    enabled: false
+                  persistentVolumes:
+                    enabled: false
                 fromHost:
                   nodes:
                     enabled: false
                     selector:
+                      all: false
                       labels:
                         {{- if eq .stream.pool "own" }}
                         {{ printf "%s/pool" .installation.labelPrefix | quote }}: {{ .stream.name | quote }}
@@ -358,13 +443,19 @@ spec:
                         {{- end }}
                   runtimeClasses:
                     enabled: true
+                  storageClasses:
+                    enabled: false
+                  csiDrivers:
+                    enabled: false
+                  csiNodes:
+                    enabled: false
+                  csiStorageCapacities:
+                    enabled: false
               networking:
                 advanced:
                   fallbackHostCluster: false
                 replicateServices:
                   fromHost:
-                    - from: {{ printf "stream-%s/kube-dns-x-kube-system-x-vc-%s" .stream.name .stream.name | quote }}
-                      to: kube-system/kube-dns
                     {{- if $hasCore }}
                     {{- $core := index .installation "core" }}
                     - from: {{ $core.gateway.service | quote }}
@@ -376,6 +467,8 @@ spec:
                       to: workspace/kernel
                     {{- end }}
                     {{- end }}
+                    - from: {{ printf "%s/kube-dns-x-kube-system-x-%s" $ns $release | quote }}
+                      to: kube-system/kube-dns
                     {{- range .stream.reaches }}
                     - from: {{ printf "stream-%s/offer-%s" .stream .service | quote }}
                       to: {{ printf "workspace/%s-%s" .stream .service | quote }}
@@ -398,8 +491,10 @@ spec:
                 networkPolicy:
                   enabled: false
               rbac:
+                role:
+                  enabled: true
                 clusterRole:
-                  enabled: {{ not $detached }}
+                  enabled: {{ if $detached }}false{{ else }}"auto"{{ end }}
                 enableVolumeSnapshotRules:
                   enabled: false
         - repoURL: {{ $boundaryRepoURL | quote }}
