@@ -96,8 +96,8 @@ Set `SNAP_NAME` and check that it is ready, of a known mode, and of this Stream 
 
 ```bash
 export SNAP_NAME="<selected-volumesnapshot-name>"
-export SNAP_MODE="$(kubectl -n "${NS}" get volumesnapshot "${SNAP_NAME}" -o "jsonpath={.metadata.annotations['${LABEL_PREFIX}/snapshot-mode']}")"
-origin="$(kubectl -n "${NS}" get volumesnapshot "${SNAP_NAME}" -o "jsonpath={.metadata.labels['${LABEL_PREFIX}/installation']}/{.metadata.labels['${LABEL_PREFIX}/stream']}")"
+export SNAP_MODE="$(kubectl -n "${NS}" get volumesnapshot "${SNAP_NAME}" -o "jsonpath={.metadata.annotations['${LABEL_PREFIX//./\\.}/snapshot-mode']}")"
+origin="$(kubectl -n "${NS}" get volumesnapshot "${SNAP_NAME}" -o "jsonpath={.metadata.labels['${LABEL_PREFIX//./\\.}/installation']}/{.metadata.labels['${LABEL_PREFIX//./\\.}/stream']}")"
 test "$(kubectl -n "${NS}" get volumesnapshot "${SNAP_NAME}" -o jsonpath='{.status.readyToUse}')" = true \
   || echo "STOP: ${SNAP_NAME} is not readyToUse"
 case "${SNAP_MODE}" in online-vcluster-kv|stopped-volume) ;; *) echo "STOP: ${SNAP_NAME} has no known snapshot-mode ('${SNAP_MODE}')" ;; esac
