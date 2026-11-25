@@ -15,23 +15,27 @@
 use core::fmt;
 use core::future::Future;
 use core::str::FromStr;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use k8s_openapi::api::core::v1::{Namespace, Secret};
+use futures_util::future::join_all;
+use k8s_openapi::api::core::v1::{Namespace, Pod, Secret};
 use k8s_openapi::api::rbac::v1::{ClusterRole, ClusterRoleBinding, PolicyRule, RoleRef, Subject};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube::Api;
 use kube::api::ListParams;
 use opentelemetry::trace::{Span, SpanKind, Tracer};
 use opentelemetry::{KeyValue, global};
-use tokio::sync::watch;
-use tokio::time::MissedTickBehavior;
+use tokio::sync::{mpsc, watch};
+use tokio::time::{Instant, MissedTickBehavior};
 use workspace_model::config::ControllerConfig;
 use workspace_model::domain::{AccessMode, DnsLabel, Lifecycle, StreamName};
+use workspace_model::error::ErrorClass;
 use workspace_model::{LOCAL_OPERATIONAL_TASK_LABEL, MAX_FACTORY_NAME_LEN};
 
 use crate::delivery::adapter::validate_dns_subdomain;
+use crate::identity::reconciler::access_observation;
+use crate::lifecycle::VCLUSTER_MANAGED_BY_LABEL_KEY;
 use crate::rbac::client_guard::{
     CLUSTER_ROLE_KIND, GROUP_SUBJECT_KIND, RBAC_API_GROUP, RbacError, ServerUrlPolicy,
     VIRTUAL_RBAC_FIELD_MANAGER, VirtualClientFactory, VirtualClusterRbacStore, VirtualRbacGuard,
@@ -48,6 +52,28 @@ pub const MIN_RBAC_RESYNC_SECS: u64 = 30;
 /// Maximum permitted periodic resync interval in seconds *(Vorschlag)*.
 pub const MAX_RBAC_RESYNC_SECS: u64 = 3_600;
 
+/// Interval at which [`send_rbac_access_changes`] polls Stream lifecycle, access-mode,
+/// `vc-<name>-access` Secret metadata, and control-plane pod state *(Vorschlag)*.
+pub const DEFAULT_RBAC_ACCESS_POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Initial per-Stream retry backoff when an awake Stream's `vc-<name>-access` Secret is still
+/// absent or its virtual API server is still starting (`ErrorClass::Unavailable`) *(Vorschlag)*.
+pub const DEFAULT_RBAC_INITIAL_RETRY_BACKOFF: Duration = Duration::from_secs(2);
+
+/// Maximum per-Stream retry backoff for consecutive retryable virtual RBAC failures
+/// *(Vorschlag)*.
+pub const DEFAULT_RBAC_MAX_RETRY_BACKOFF: Duration = Duration::from_secs(60);
+
+/// Default bounded capacity of the virtual RBAC event trigger channel *(Vorschlag)*.
+pub const DEFAULT_RBAC_TRIGGER_BUFFER: usize = 64;
+
+/// Operation label for reading a Stream's host `vc-<name>-access` Secret.
+const OP_GET_SOURCE_ACCESS_SECRET: &str = "get_source_access_secret";
+
+/// Upper bound applied to poll and retry-backoff configuration durations so `Instant` arithmetic
+/// cannot overflow.
+const MAX_RBAC_TUNING_DURATION: Duration = Duration::from_secs(MAX_RBAC_RESYNC_SECS);
+
 /// Maximum permitted `groupScheme` string length (`schemas/installation.schema.json`).
 pub const MAX_GROUP_SCHEME_LEN: usize = 256;
 
@@ -61,6 +87,9 @@ pub struct VirtualRbacConfig {
     label_prefix: String,
     group_scheme: String,
     resync_interval: Duration,
+    access_poll_interval: Duration,
+    initial_retry_backoff: Duration,
+    max_retry_backoff: Duration,
     server_url_policy: ServerUrlPolicy,
 }
 
@@ -109,8 +138,41 @@ impl VirtualRbacConfig {
             label_prefix,
             group_scheme,
             resync_interval,
+            access_poll_interval: DEFAULT_RBAC_ACCESS_POLL_INTERVAL,
+            initial_retry_backoff: DEFAULT_RBAC_INITIAL_RETRY_BACKOFF,
+            max_retry_backoff: DEFAULT_RBAC_MAX_RETRY_BACKOFF,
             server_url_policy: ServerUrlPolicy::InClusterStream,
         })
+    }
+
+    /// Overrides the access-change polling interval (must be > 0 and <= 3600 s).
+    pub fn with_access_poll_interval(mut self, interval: Duration) -> Result<Self, RbacError> {
+        if interval.is_zero() || interval > MAX_RBAC_TUNING_DURATION {
+            return Err(RbacError::InvalidConfig {
+                field: "accessPollInterval",
+                reason: "must be greater than zero and at most 3600 seconds",
+            });
+        }
+        self.access_poll_interval = interval;
+        Ok(self)
+    }
+
+    /// Overrides the bounded exponential retry backoff for pending virtual-access readiness and
+    /// `ErrorClass::Unavailable` errors (must satisfy `0 < initial <= max <= 3600 s`).
+    pub fn with_retry_backoff(
+        mut self,
+        initial: Duration,
+        max: Duration,
+    ) -> Result<Self, RbacError> {
+        if initial.is_zero() || max < initial || max > MAX_RBAC_TUNING_DURATION {
+            return Err(RbacError::InvalidConfig {
+                field: "retryBackoff",
+                reason: "initial backoff must be > 0 and max backoff must be in initial..=3600s",
+            });
+        }
+        self.initial_retry_backoff = initial;
+        self.max_retry_backoff = max;
+        Ok(self)
     }
 
     /// Overrides the virtual API server URL verification policy (production defaults to
@@ -229,6 +291,24 @@ impl VirtualRbacConfig {
     #[must_use]
     pub const fn resync_interval(&self) -> Duration {
         self.resync_interval
+    }
+
+    /// Access-change polling interval (`send_rbac_access_changes`).
+    #[must_use]
+    pub const fn access_poll_interval(&self) -> Duration {
+        self.access_poll_interval
+    }
+
+    /// Initial exponential retry delay for pending virtual access / transient unavailability.
+    #[must_use]
+    pub const fn initial_retry_backoff(&self) -> Duration {
+        self.initial_retry_backoff
+    }
+
+    /// Maximum exponential retry delay for consecutive retryable virtual RBAC failures.
+    #[must_use]
+    pub const fn max_retry_backoff(&self) -> Duration {
+        self.max_retry_backoff
     }
 
     /// Virtual API server URL verification policy.
@@ -570,6 +650,23 @@ pub trait RbacStreamDiscovery: Send + Sync {
         &self,
         stream: &StreamName,
     ) -> impl Future<Output = Result<Option<RbacStreamSnapshot>, RbacError>> + Send;
+
+    /// Observes the virtual-access revision (`vc-<name>-access` Secret metadata + control-plane
+    /// pod readiness/restart state) for each awake Stream in `snapshots` for change detection
+    /// ([`send_rbac_access_changes`]): `Ok(None)` while its access Secret is absent. A Stream
+    /// mapped to an error, or omitted, was not observed in this poll and retains its previous
+    /// observation.
+    fn observe_access(
+        &self,
+        snapshots: &[RbacStreamSnapshot],
+    ) -> impl Future<Output = BTreeMap<StreamName, Result<Option<String>, RbacError>>> + Send {
+        let observed = snapshots
+            .iter()
+            .filter(|s| matches!(s.lifecycle, Lifecycle::Active | Lifecycle::Draining))
+            .map(|s| (s.name.clone(), Ok(None)))
+            .collect();
+        async move { observed }
+    }
 }
 
 /// Read-only reader for a Stream's exported virtual kubeconfig Secret (`vc-<name>-access`) in
@@ -590,6 +687,7 @@ pub trait SourceAccessSecretReader: Send + Sync {
 /// is missing or invalid rather than guessing `admin` or silently downgrading.
 #[derive(Clone)]
 pub struct KubeRbacStreamDiscovery {
+    client: kube::Client,
     namespaces: Api<Namespace>,
     config: VirtualRbacConfig,
 }
@@ -599,10 +697,26 @@ impl KubeRbacStreamDiscovery {
     #[must_use]
     pub fn new(client: kube::Client, config: VirtualRbacConfig) -> Self {
         Self {
-            namespaces: Api::all(client),
+            namespaces: Api::all(client.clone()),
+            client,
             config,
         }
     }
+}
+
+fn stream_control_plane_pods<'a>(stream: &StreamName, pods: &'a [Pod]) -> Vec<&'a Pod> {
+    let namespace = stream.namespace();
+    let release = stream.vcluster_release();
+    pods.iter()
+        .filter(|pod| {
+            pod.metadata.namespace.as_deref() == Some(namespace.as_str())
+                && pod.metadata.labels.as_ref().is_some_and(|labels| {
+                    labels.get("app").is_some_and(|app| app == "vcluster")
+                        && !labels.contains_key(VCLUSTER_MANAGED_BY_LABEL_KEY)
+                        && labels.get("release").is_some_and(|r| *r == release)
+                })
+        })
+        .collect()
 }
 
 impl RbacStreamDiscovery for KubeRbacStreamDiscovery {
@@ -640,6 +754,71 @@ impl RbacStreamDiscovery for KubeRbacStreamDiscovery {
             .and_then(|ns| parse_rbac_stream_namespace(&self.config, ns))
             .filter(|snap| snap.name == *stream))
     }
+
+    /// One cluster-wide list of vCluster control-plane pods (excluding synced tenant pods), then
+    /// a metadata-only read of each awake Stream's `vc-<name>-access` Secret (the sole Secret
+    /// granted by per-Stream RBAC, by name).
+    async fn observe_access(
+        &self,
+        snapshots: &[RbacStreamSnapshot],
+    ) -> BTreeMap<StreamName, Result<Option<String>, RbacError>> {
+        let awake: Vec<&StreamName> = snapshots
+            .iter()
+            .filter(|s| matches!(s.lifecycle, Lifecycle::Active | Lifecycle::Draining))
+            .map(|s| &s.name)
+            .collect();
+        if awake.is_empty() {
+            return BTreeMap::new();
+        }
+        let selector = format!("app=vcluster,!{VCLUSTER_MANAGED_BY_LABEL_KEY}");
+        let control_planes = ListParams::default().labels(&selector);
+        let pods = match Api::<Pod>::all(self.client.clone())
+            .list(&control_planes)
+            .await
+        {
+            Ok(list) => list.items,
+            Err(err) => {
+                let err = classify_rbac_kube_error("list_control_plane_pods", &err);
+                tracing::warn!(
+                    event = "rbac_control_plane_pod_list_failed",
+                    task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                    error_code = err.code(),
+                    error_class = err.class().as_str(),
+                    detail = %err,
+                );
+                // Omit all awake Streams so each preserves its previous observation and is
+                // retried on the next poll without emitting N duplicate warnings.
+                return BTreeMap::new();
+            }
+        };
+        let reads = awake.into_iter().map(|stream| {
+            let secrets: Api<Secret> = Api::namespaced(self.client.clone(), &stream.namespace());
+            let name = VirtualRbacConfig::source_access_secret_name(stream);
+            async move { (stream, secrets.get_metadata_opt(&name).await) }
+        });
+        join_all(reads)
+            .await
+            .into_iter()
+            .map(|(stream, secret)| {
+                let observed = match secret {
+                    Ok(secret) => {
+                        let own = stream_control_plane_pods(stream, &pods);
+                        Ok(access_observation(
+                            secret
+                                .and_then(|meta| meta.metadata.resource_version)
+                                .as_deref(),
+                            &own,
+                        ))
+                    }
+                    Err(err) => Err(classify_rbac_kube_error(
+                        "observe_source_access_secret",
+                        &err,
+                    )),
+                };
+                (stream.clone(), observed)
+            })
+            .collect()
+    }
 }
 
 /// Production read-only [`SourceAccessSecretReader`] backed by namespaced `Api<Secret>::get_opt`.
@@ -665,7 +844,7 @@ impl SourceAccessSecretReader for KubeSourceAccessSecretReader {
         let api: Api<Secret> = Api::namespaced(self.client.clone(), source_namespace);
         api.get_opt(secret_name)
             .await
-            .map_err(|err| classify_rbac_kube_error("get_source_access_secret", &err))
+            .map_err(|err| classify_rbac_kube_error(OP_GET_SOURCE_ACCESS_SECRET, &err))
     }
 }
 
@@ -820,6 +999,234 @@ pub enum VirtualRbacOutcome {
 pub struct VirtualRbacPassReport {
     pub outcomes: Vec<VirtualRbacOutcome>,
     pub errors: Vec<(StreamName, RbacError)>,
+}
+
+/// Event-driven trigger sent into [`VirtualRbacReconciler::run_loop`] when a Stream's lifecycle,
+/// declared access mode, exported `vc-<name>-access` Secret, or control-plane pod state changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RbacTrigger {
+    /// Reconcile a single Stream immediately (and reset any pending retry backoff).
+    Stream(StreamName),
+    /// Reconcile every Stream reported by [`RbacStreamDiscovery`].
+    FullResync,
+    /// The Stream is no longer listed: drop its pending retries.
+    Gone(StreamName),
+}
+
+/// Last observation per Stream: lifecycle, declared access mode, and virtual-access revision.
+pub type RbacAccessSeen = BTreeMap<StreamName, (Lifecycle, AccessMode, Option<String>)>;
+
+/// Initial observation of every Stream, sending nothing: taken before the reconciler's startup
+/// full pass so changes after startup are delivered immediately without reconciling healthy
+/// Streams twice at boot.
+pub async fn seed_rbac_access<D: RbacStreamDiscovery>(discovery: &D) -> RbacAccessSeen {
+    let mut seen = RbacAccessSeen::new();
+    send_changed_rbac_streams(discovery, None, &mut seen).await;
+    seen
+}
+
+/// Polls every `poll_interval` from `seen` onward and sends an [`RbacTrigger::Stream`] for every
+/// Stream whose lifecycle, access mode, or virtual-access observation (`vc-<name>-access` Secret
+/// metadata and control-plane pod readiness/restarts) differs from the previous poll, and an
+/// [`RbacTrigger::Gone`] when a previously seen Stream disappears.
+///
+/// A Stream whose observation read fails (e.g. `403` before per-Stream RBAC finishes syncing or a
+/// transient API error) keeps its previous observation (or stays unseen if new) and is retried on
+/// the next poll, so virtual RBAC is written as soon as the Stream's virtual access becomes
+/// available instead of waiting for the next 5-minute periodic resync (`SPEC.md` §5.7). Returns
+/// cleanly when `cancel_rx` signals `true` or closes, or when the trigger receiver is dropped.
+// shortcut: one cluster-wide control-plane pod list and one Secret metadata GET per awake Stream
+// and poll; replace with watches when the Stream count makes that load visible on the host API.
+pub async fn send_rbac_access_changes<D: RbacStreamDiscovery>(
+    discovery: &D,
+    trigger_tx: &mpsc::Sender<RbacTrigger>,
+    poll_interval: Duration,
+    mut seen: RbacAccessSeen,
+    cancel_rx: &mut watch::Receiver<bool>,
+) {
+    if *cancel_rx.borrow() {
+        return;
+    }
+    let poll_interval = if poll_interval.is_zero() {
+        DEFAULT_RBAC_ACCESS_POLL_INTERVAL
+    } else {
+        poll_interval.min(MAX_RBAC_TUNING_DURATION)
+    };
+    let start = Instant::now()
+        .checked_add(poll_interval)
+        .unwrap_or_else(Instant::now);
+    let mut ticker = tokio::time::interval_at(start, poll_interval);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        let open = tokio::select! {
+            biased;
+            () = wait_for_cancel(cancel_rx) => false,
+            open = async {
+                ticker.tick().await;
+                send_changed_rbac_streams(discovery, Some(trigger_tx), &mut seen).await
+            } => open,
+        };
+        if !open {
+            return;
+        }
+    }
+}
+
+/// Splits an `access_observation` token (`"<secret_rv>/<uid>:<ready>:<restarts>,..."`) into the
+/// Secret `resourceVersion` and whether at least one control-plane pod is currently `Ready=True`.
+fn parse_access_revision(revision: &str) -> (&str, bool) {
+    let (secret_rv, pods) = revision.split_once('/').unwrap_or((revision, ""));
+    let any_ready = pods.split(',').any(|entry| {
+        let mut parts = entry.split(':');
+        let _uid = parts.next();
+        parts.next() == Some("true")
+    });
+    (secret_rv, any_ready)
+}
+
+/// Decides whether an observation transition for a Stream warrants sending an immediate
+/// [`RbacTrigger::Stream`] (and resetting any pending retry backoff).
+///
+/// Triggers on:
+/// - newly discovered Streams (`previous == None`),
+/// - any `lifecycle` or `access` label change,
+/// - `vc-<name>-access` Secret creation (`None -> Some`) or `resourceVersion` rotation,
+/// - control-plane pod state changes where at least one control-plane pod is `Ready=True`
+///   (becoming Ready, new Ready pod, or Ready pod restart).
+///
+/// Suppresses immediate reconnect triggers when ONLY control-plane pod state changed while zero
+/// pods are `Ready=True` (e.g., `Ready=True -> Ready=False` flapping or `Ready=False` crash loops)
+/// or when the Secret disappeared (`Some -> None`), updating `seen` cleanly without resetting
+/// bounded `pending_retries` backoff.
+fn should_trigger_on_observation_change(
+    previous: Option<&(Lifecycle, AccessMode, Option<String>)>,
+    current: &(Lifecycle, AccessMode, Option<String>),
+) -> bool {
+    let Some(prev) = previous else {
+        return true;
+    };
+    if prev == current {
+        return false;
+    }
+    if prev.0 != current.0 || prev.1 != current.1 {
+        return true;
+    }
+    match (prev.2.as_deref(), current.2.as_deref()) {
+        (None, Some(_)) => true,
+        (Some(_), None) | (None, None) => false,
+        (Some(prev_rev), Some(cur_rev)) => {
+            let (prev_secret_rv, _) = parse_access_revision(prev_rev);
+            let (cur_secret_rv, cur_any_ready) = parse_access_revision(cur_rev);
+            prev_secret_rv != cur_secret_rv || cur_any_ready
+        }
+    }
+}
+
+/// One poll; with `trigger_tx` `None` it only records. Returns `false` once the receiver is gone.
+async fn send_changed_rbac_streams<D: RbacStreamDiscovery>(
+    discovery: &D,
+    trigger_tx: Option<&mpsc::Sender<RbacTrigger>>,
+    seen: &mut RbacAccessSeen,
+) -> bool {
+    let snapshots = match discovery.list_streams().await {
+        Ok(snapshots) => snapshots,
+        Err(err) => {
+            tracing::warn!(
+                event = "rbac_access_poll_failed",
+                task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                error_code = err.code(),
+                error_class = err.class().as_str(),
+                detail = %err,
+            );
+            return true;
+        }
+    };
+    let mut observed = discovery.observe_access(&snapshots).await;
+    let listed: BTreeSet<StreamName> = snapshots.iter().map(|s| s.name.clone()).collect();
+    let mut triggers = Vec::new();
+    let mut next = RbacAccessSeen::new();
+    for snapshot in snapshots {
+        let revision = match snapshot.lifecycle {
+            Lifecycle::Active | Lifecycle::Draining => match observed.remove(&snapshot.name) {
+                Some(Ok(revision)) => revision,
+                failed => {
+                    if let Some(Err(err)) = failed {
+                        tracing::warn!(
+                            event = "rbac_access_observation_failed",
+                            task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                            stream = %snapshot.name,
+                            error_code = err.code(),
+                            error_class = err.class().as_str(),
+                            detail = %err,
+                        );
+                    }
+                    // Not observed in this poll: preserve prior observation and retry on next poll.
+                    if let Some(previous) = seen.get(&snapshot.name) {
+                        next.insert(snapshot.name, previous.clone());
+                    }
+                    continue;
+                }
+            },
+            Lifecycle::Sleeping | Lifecycle::Detached => None,
+        };
+        let observation = (snapshot.lifecycle, snapshot.access, revision);
+        if should_trigger_on_observation_change(seen.get(&snapshot.name), &observation) {
+            triggers.push(RbacTrigger::Stream(snapshot.name.clone()));
+        }
+        next.insert(snapshot.name, observation);
+    }
+    triggers.extend(
+        seen.keys()
+            .filter(|stream| !listed.contains(*stream))
+            .cloned()
+            .map(RbacTrigger::Gone),
+    );
+    *seen = next;
+    if let Some(tx) = trigger_tx {
+        for trigger in triggers {
+            if tx.send(trigger).await.is_err() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[derive(Debug, Clone)]
+struct PendingRetry {
+    next_at: Instant,
+    backoff: Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FullPassStatus {
+    Completed,
+    ListFailed,
+    Cancelled,
+}
+
+impl<D, R, F> VirtualRbacReconciler<D, R, F>
+where
+    D: RbacStreamDiscovery,
+    R: SourceAccessSecretReader,
+    F: VirtualClientFactory,
+{
+    fn schedule_full_resync_retry(&self, pending_full_resync: &mut Option<PendingRetry>) {
+        let next_backoff = match pending_full_resync {
+            Some(prev) => prev
+                .backoff
+                .saturating_mul(2)
+                .min(self.config.max_retry_backoff()),
+            None => self.config.initial_retry_backoff(),
+        };
+        let next_at = Instant::now()
+            .checked_add(next_backoff)
+            .unwrap_or_else(Instant::now);
+        *pending_full_resync = Some(PendingRetry {
+            next_at,
+            backoff: next_backoff,
+        });
+    }
 }
 
 /// Virtual `workspace-members` RBAC reconciler (`SPEC.md` §5.7, `W8`, `W15`).
@@ -1072,47 +1479,165 @@ where
         Ok(report)
     }
 
-    /// Runs the periodic virtual RBAC reconciliation loop until `shutdown` signals `true` or
-    /// closes.
-    pub async fn run(self, mut shutdown: watch::Receiver<bool>) {
+    /// Runs the event-driven + bounded-backoff retry + periodic resync reconciliation loop until
+    /// `shutdown` signals `true` or closes (on `SIGTERM` or leadership step-down).
+    pub async fn run_loop(
+        &self,
+        trigger_rx: &mut mpsc::Receiver<RbacTrigger>,
+        shutdown: &mut watch::Receiver<bool>,
+    ) {
         if *shutdown.borrow() {
+            tracing::info!(
+                event = "rbac_reconciler_stopped",
+                task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+            );
             return;
         }
 
-        tokio::select! {
-            biased;
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    return;
-                }
+        let mut pending_retries = BTreeMap::<StreamName, PendingRetry>::new();
+        let mut pending_full_resync: Option<PendingRetry> = None;
+
+        match self
+            .run_cancellable_full_pass(&mut pending_retries, shutdown)
+            .await
+        {
+            FullPassStatus::Completed => {}
+            FullPassStatus::ListFailed => {
+                self.schedule_full_resync_retry(&mut pending_full_resync);
             }
-            _ = self.reconcile_all() => {}
+            FullPassStatus::Cancelled => {
+                tracing::info!(
+                    event = "rbac_reconciler_stopped",
+                    task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                );
+                return;
+            }
         }
 
-        let mut ticker = tokio::time::interval(self.config.resync_interval());
+        let resync_start = Instant::now()
+            .checked_add(self.config.resync_interval())
+            .unwrap_or_else(Instant::now);
+        let mut ticker = tokio::time::interval_at(resync_start, self.config.resync_interval());
         ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        ticker.tick().await;
+
+        let mut triggers_open = true;
 
         loop {
             if *shutdown.borrow() {
                 break;
             }
+
+            let next_retry = next_retry_deadline(&pending_retries, pending_full_resync.as_ref());
+
             tokio::select! {
                 biased;
-                changed = shutdown.changed() => {
-                    if changed.is_err() || *shutdown.borrow() {
+                () = wait_for_cancel(shutdown) => {
+                    break;
+                }
+                maybe_trigger = trigger_rx.recv(), if triggers_open => {
+                    match maybe_trigger {
+                        Some(RbacTrigger::Stream(stream)) => {
+                            if !self
+                                .reconcile_one_cancellable(
+                                    &stream,
+                                    true,
+                                    &mut pending_retries,
+                                    shutdown,
+                                )
+                                .await
+                            {
+                                break;
+                            }
+                        }
+                        Some(RbacTrigger::Gone(stream)) => {
+                            pending_retries.remove(&stream);
+                            tracing::info!(
+                                event = "virtual_rbac_stream_gone",
+                                task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                                stream = %stream,
+                            );
+                        }
+                        Some(RbacTrigger::FullResync) => {
+                            match self
+                                .run_cancellable_full_pass(&mut pending_retries, shutdown)
+                                .await
+                            {
+                                FullPassStatus::Completed => {
+                                    pending_full_resync = None;
+                                }
+                                FullPassStatus::ListFailed => {
+                                    self.schedule_full_resync_retry(&mut pending_full_resync);
+                                }
+                                FullPassStatus::Cancelled => {
+                                    break;
+                                }
+                            }
+                        }
+                        None => {
+                            triggers_open = false;
+                        }
+                    }
+                }
+                () = sleep_until_optional(next_retry), if next_retry.is_some() => {
+                    let now = Instant::now();
+                    if pending_full_resync
+                        .as_ref()
+                        .is_some_and(|entry| entry.next_at <= now)
+                    {
+                        match self
+                            .run_cancellable_full_pass(&mut pending_retries, shutdown)
+                            .await
+                        {
+                            FullPassStatus::Completed => {
+                                pending_full_resync = None;
+                                continue;
+                            }
+                            FullPassStatus::ListFailed => {
+                                self.schedule_full_resync_retry(&mut pending_full_resync);
+                            }
+                            FullPassStatus::Cancelled => {
+                                break;
+                            }
+                        }
+                    }
+                    let due: Vec<StreamName> = pending_retries
+                        .iter()
+                        .filter(|(_, entry)| entry.next_at <= now)
+                        .map(|(stream, _)| stream.clone())
+                        .collect();
+                    let mut cancelled = false;
+                    for stream in due {
+                        if !self
+                            .reconcile_one_cancellable(
+                                &stream,
+                                false,
+                                &mut pending_retries,
+                                shutdown,
+                            )
+                            .await
+                        {
+                            cancelled = true;
+                            break;
+                        }
+                    }
+                    if cancelled {
                         break;
                     }
                 }
                 _ = ticker.tick() => {
-                    tokio::select! {
-                        biased;
-                        changed = shutdown.changed() => {
-                            if changed.is_err() || *shutdown.borrow() {
-                                break;
-                            }
+                    match self
+                        .run_cancellable_full_pass(&mut pending_retries, shutdown)
+                        .await
+                    {
+                        FullPassStatus::Completed => {
+                            pending_full_resync = None;
                         }
-                        _ = self.reconcile_all() => {}
+                        FullPassStatus::ListFailed => {
+                            self.schedule_full_resync_retry(&mut pending_full_resync);
+                        }
+                        FullPassStatus::Cancelled => {
+                            break;
+                        }
                     }
                 }
             }
@@ -1122,6 +1647,255 @@ where
             event = "rbac_reconciler_stopped",
             task_id = LOCAL_OPERATIONAL_TASK_LABEL,
         );
+    }
+
+    /// Runs the full production virtual RBAC reconciler: seeds initial access observations, polls
+    /// Stream/Secret/control-plane changes via [`send_rbac_access_changes`], and reconciles
+    /// event-driven triggers, bounded retries, and periodic full resyncs until `shutdown` signals
+    /// `true` or closes.
+    pub async fn run(self, mut shutdown: watch::Receiver<bool>) {
+        if *shutdown.borrow() {
+            tracing::info!(
+                event = "rbac_reconciler_stopped",
+                task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+            );
+            return;
+        }
+
+        let mut poll_shutdown = shutdown.clone();
+        let seen = tokio::select! {
+            biased;
+            () = wait_for_cancel(&mut poll_shutdown) => {
+                tracing::info!(
+                    event = "rbac_reconciler_stopped",
+                    task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                );
+                return;
+            }
+            seen = seed_rbac_access(&self.discovery) => seen,
+        };
+
+        let (trigger_tx, mut trigger_rx) = mpsc::channel(DEFAULT_RBAC_TRIGGER_BUFFER);
+        let discovery = &self.discovery;
+        let poll_interval = self.config.access_poll_interval();
+        let reconciler = &self;
+
+        tokio::join!(
+            async {
+                send_rbac_access_changes(
+                    discovery,
+                    &trigger_tx,
+                    poll_interval,
+                    seen,
+                    &mut poll_shutdown,
+                )
+                .await;
+                drop(trigger_tx);
+            },
+            async {
+                reconciler.run_loop(&mut trigger_rx, &mut shutdown).await;
+                drop(trigger_rx);
+            },
+        );
+    }
+
+    async fn reconcile_one_cancellable(
+        &self,
+        stream: &StreamName,
+        reset_backoff: bool,
+        pending_retries: &mut BTreeMap<StreamName, PendingRetry>,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> bool {
+        if *shutdown.borrow() {
+            return false;
+        }
+        tokio::select! {
+            biased;
+            () = wait_for_cancel(shutdown) => false,
+            res = self.reconcile_stream(stream) => {
+                self.update_retry_schedule(stream, &res, reset_backoff, pending_retries);
+                true
+            }
+        }
+    }
+
+    fn update_retry_schedule(
+        &self,
+        stream: &StreamName,
+        result: &Result<VirtualRbacOutcome, RbacError>,
+        reset_backoff: bool,
+        pending_retries: &mut BTreeMap<StreamName, PendingRetry>,
+    ) {
+        let should_retry = match result {
+            Ok(
+                VirtualRbacOutcome::Reconciled { .. }
+                | VirtualRbacOutcome::SkippedNotAwake { .. }
+                | VirtualRbacOutcome::StreamAbsent { .. },
+            ) => false,
+            Ok(VirtualRbacOutcome::WaitingForAccessSecret { .. }) => true,
+            // On multi-apiserver host clusters (e.g. EKS), reading `vc-<name>-access` can
+            // transiently return 403 right after per-Stream RoleBinding creation while RBAC
+            // caches propagate across apiserver replicas; retry with bounded backoff while
+            // keeping virtual-cluster 403/422 and policy rejections strictly non-retryable.
+            Err(RbacError::StoreRejected {
+                operation: OP_GET_SOURCE_ACCESS_SECRET,
+                status_code: 403,
+                ..
+            }) => true,
+            Err(err) => err.class() == ErrorClass::Unavailable,
+        };
+
+        if !should_retry {
+            pending_retries.remove(stream);
+            return;
+        }
+
+        let next_backoff = if reset_backoff {
+            self.config.initial_retry_backoff()
+        } else {
+            match pending_retries.get(stream) {
+                Some(prev) => prev
+                    .backoff
+                    .saturating_mul(2)
+                    .min(self.config.max_retry_backoff()),
+                None => self.config.initial_retry_backoff(),
+            }
+        };
+        let next_at = Instant::now()
+            .checked_add(next_backoff)
+            .unwrap_or_else(Instant::now);
+        pending_retries.insert(
+            stream.clone(),
+            PendingRetry {
+                next_at,
+                backoff: next_backoff,
+            },
+        );
+    }
+
+    async fn run_cancellable_full_pass(
+        &self,
+        pending_retries: &mut BTreeMap<StreamName, PendingRetry>,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> FullPassStatus {
+        let tracer = global::tracer("workspace-controller");
+        let mut span = tracer
+            .span_builder("rbac.reconcile_all")
+            .with_kind(SpanKind::Internal)
+            .with_attributes(vec![KeyValue::new(
+                "workspace.task_id",
+                LOCAL_OPERATIONAL_TASK_LABEL,
+            )])
+            .start(&tracer);
+        let (trace_id, span_id) = span_ids(&span);
+
+        let streams = tokio::select! {
+            biased;
+            () = wait_for_cancel(shutdown) => {
+                span.end();
+                return FullPassStatus::Cancelled;
+            }
+            res = self.discovery.list_streams() => match res {
+                Ok(list) => list,
+                Err(err) => {
+                    span.set_attribute(KeyValue::new("workspace.error_code", err.code()));
+                    tracing::error!(
+                        event = "rbac_resync_list_failed",
+                        task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                        error_code = err.code(),
+                        error_class = err.class().as_str(),
+                        detail = %err,
+                        trace_id = %trace_id,
+                        span_id = %span_id,
+                    );
+                    span.end();
+                    return FullPassStatus::ListFailed;
+                }
+            }
+        };
+
+        let listed: BTreeSet<&StreamName> = streams.iter().map(|s| &s.name).collect();
+        pending_retries.retain(|stream, _| listed.contains(stream));
+
+        let mut streams_processed = 0usize;
+        let mut error_count = 0usize;
+
+        for snapshot in &streams {
+            if *shutdown.borrow() {
+                span.end();
+                return FullPassStatus::Cancelled;
+            }
+            let mut stream_span = tracer
+                .span_builder("rbac.reconcile_stream")
+                .with_kind(SpanKind::Internal)
+                .with_attributes(vec![
+                    KeyValue::new("workspace.task_id", LOCAL_OPERATIONAL_TASK_LABEL),
+                    KeyValue::new("workspace.stream", snapshot.name.as_str().to_owned()),
+                ])
+                .start(&tracer);
+            let (st_trace, st_span) = span_ids(&stream_span);
+            let outcome_opt = tokio::select! {
+                biased;
+                () = wait_for_cancel(shutdown) => None,
+                res = self.reconcile_snapshot(snapshot) => Some(res),
+            };
+            let Some(res) = outcome_opt else {
+                stream_span.end();
+                span.end();
+                return FullPassStatus::Cancelled;
+            };
+            log_rbac_outcome(&snapshot.name, &res, &mut stream_span, &st_trace, &st_span);
+            stream_span.end();
+            self.update_retry_schedule(&snapshot.name, &res, false, pending_retries);
+
+            match res {
+                Ok(_) => streams_processed += 1,
+                Err(_) => error_count += 1,
+            }
+        }
+
+        tracing::info!(
+            event = "rbac_resync_complete",
+            task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+            streams_processed = streams_processed,
+            error_count = error_count,
+            trace_id = %trace_id,
+            span_id = %span_id,
+        );
+        span.end();
+        FullPassStatus::Completed
+    }
+}
+
+/// Resolves ONLY when `cancel_rx` holds `true` or its sender has been dropped, never returning
+/// early on a spurious `false` notification.
+async fn wait_for_cancel(cancel_rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *cancel_rx.borrow() {
+            return;
+        }
+        if cancel_rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+fn next_retry_deadline(
+    pending: &BTreeMap<StreamName, PendingRetry>,
+    full_resync: Option<&PendingRetry>,
+) -> Option<Instant> {
+    pending
+        .values()
+        .map(|entry| entry.next_at)
+        .chain(full_resync.map(|entry| entry.next_at))
+        .min()
+}
+
+async fn sleep_until_optional(deadline: Option<Instant>) {
+    if let Some(at) = deadline {
+        tokio::time::sleep_until(at).await;
+    } else {
+        core::future::pending::<()>().await;
     }
 }
 
@@ -1286,5 +2060,206 @@ mod tests {
             Some(&["*".to_owned()][..])
         );
         assert_eq!(rules[1].verbs, vec!["*".to_owned()]);
+    }
+
+    #[test]
+    fn rbac_config_validates_access_poll_interval_and_retry_backoff() {
+        let cfg = VirtualRbacConfig::new(
+            DnsLabel::parse("inst-a", "installationName").unwrap(),
+            DnsLabel::parse("fac-a", "factory").unwrap(),
+            "ws.example.org",
+            "/{factory}/{stream}/{role}",
+            Duration::from_secs(DEFAULT_RBAC_RESYNC_SECS),
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.access_poll_interval(),
+            DEFAULT_RBAC_ACCESS_POLL_INTERVAL
+        );
+        assert_eq!(
+            cfg.initial_retry_backoff(),
+            DEFAULT_RBAC_INITIAL_RETRY_BACKOFF
+        );
+        assert_eq!(cfg.max_retry_backoff(), DEFAULT_RBAC_MAX_RETRY_BACKOFF);
+
+        assert_eq!(
+            cfg.clone()
+                .with_access_poll_interval(Duration::ZERO)
+                .unwrap_err()
+                .code(),
+            "rbac-config-invalid"
+        );
+        assert_eq!(
+            cfg.clone()
+                .with_access_poll_interval(Duration::from_secs(MAX_RBAC_RESYNC_SECS + 1))
+                .unwrap_err()
+                .code(),
+            "rbac-config-invalid"
+        );
+        assert_eq!(
+            cfg.clone()
+                .with_retry_backoff(Duration::ZERO, Duration::from_secs(1))
+                .unwrap_err()
+                .code(),
+            "rbac-config-invalid"
+        );
+        assert_eq!(
+            cfg.clone()
+                .with_retry_backoff(Duration::from_secs(5), Duration::from_secs(2))
+                .unwrap_err()
+                .code(),
+            "rbac-config-invalid"
+        );
+        assert_eq!(
+            cfg.clone()
+                .with_retry_backoff(
+                    Duration::from_secs(1),
+                    Duration::from_secs(MAX_RBAC_RESYNC_SECS + 1)
+                )
+                .unwrap_err()
+                .code(),
+            "rbac-config-invalid"
+        );
+
+        let tuned = cfg
+            .with_access_poll_interval(Duration::from_millis(50))
+            .unwrap()
+            .with_retry_backoff(Duration::from_millis(25), Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(tuned.access_poll_interval(), Duration::from_millis(50));
+        assert_eq!(tuned.initial_retry_backoff(), Duration::from_millis(25));
+        assert_eq!(tuned.max_retry_backoff(), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn control_plane_pod_filter_excludes_synced_workload_pods() {
+        let stream = StreamName::parse("alpha").unwrap();
+        let cp_pod = Pod {
+            metadata: ObjectMeta {
+                name: Some("vc-alpha-0".to_owned()),
+                namespace: Some("stream-alpha".to_owned()),
+                uid: Some("uid-cp".to_owned()),
+                labels: Some(BTreeMap::from([
+                    ("app".to_owned(), "vcluster".to_owned()),
+                    ("release".to_owned(), "vc-alpha".to_owned()),
+                ])),
+                ..ObjectMeta::default()
+            },
+            ..Pod::default()
+        };
+        let wrong_app_pod = Pod {
+            metadata: ObjectMeta {
+                name: Some("coredns-0".to_owned()),
+                namespace: Some("stream-alpha".to_owned()),
+                uid: Some("uid-coredns".to_owned()),
+                labels: Some(BTreeMap::from([
+                    ("app".to_owned(), "coredns".to_owned()),
+                    ("release".to_owned(), "vc-alpha".to_owned()),
+                ])),
+                ..ObjectMeta::default()
+            },
+            ..Pod::default()
+        };
+        let spoofed_synced_pod = Pod {
+            metadata: ObjectMeta {
+                name: Some("tenant-pod-x-default-x-vc-alpha".to_owned()),
+                namespace: Some("stream-alpha".to_owned()),
+                uid: Some("uid-synced".to_owned()),
+                labels: Some(BTreeMap::from([
+                    ("app".to_owned(), "vcluster".to_owned()),
+                    ("release".to_owned(), "vc-alpha".to_owned()),
+                    (
+                        VCLUSTER_MANAGED_BY_LABEL_KEY.to_owned(),
+                        "vc-alpha".to_owned(),
+                    ),
+                ])),
+                ..ObjectMeta::default()
+            },
+            ..Pod::default()
+        };
+        let other_stream_pod = Pod {
+            metadata: ObjectMeta {
+                name: Some("vc-beta-0".to_owned()),
+                namespace: Some("stream-beta".to_owned()),
+                uid: Some("uid-other".to_owned()),
+                labels: Some(BTreeMap::from([
+                    ("app".to_owned(), "vcluster".to_owned()),
+                    ("release".to_owned(), "vc-beta".to_owned()),
+                ])),
+                ..ObjectMeta::default()
+            },
+            ..Pod::default()
+        };
+
+        let pods = vec![cp_pod, wrong_app_pod, spoofed_synced_pod, other_stream_pod];
+        let matched = stream_control_plane_pods(&stream, &pods);
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].metadata.uid.as_deref(), Some("uid-cp"));
+    }
+
+    #[test]
+    fn observation_trigger_suppresses_not_ready_flapping_but_fires_on_ready_and_secret_changes() {
+        let obs =
+            |lifecycle, access, rev: Option<&str>| (lifecycle, access, rev.map(ToOwned::to_owned));
+        let active_none = obs(Lifecycle::Active, AccessMode::Admin, None);
+        let not_ready_0 = obs(Lifecycle::Active, AccessMode::Admin, Some("10/u1:false:0"));
+        let not_ready_1 = obs(Lifecycle::Active, AccessMode::Admin, Some("10/u1:false:1"));
+        let ready_0 = obs(Lifecycle::Active, AccessMode::Admin, Some("10/u1:true:0"));
+        let ready_1 = obs(Lifecycle::Active, AccessMode::Admin, Some("10/u1:true:1"));
+        let rotated_not_ready = obs(Lifecycle::Active, AccessMode::Admin, Some("11/u1:false:1"));
+        let sleeping = obs(Lifecycle::Sleeping, AccessMode::Admin, None);
+        let gitops_ready = obs(Lifecycle::Active, AccessMode::Gitops, Some("10/u1:true:0"));
+
+        // New Stream discovered -> trigger.
+        assert!(should_trigger_on_observation_change(None, &active_none));
+        // Unchanged -> no trigger.
+        assert!(!should_trigger_on_observation_change(
+            Some(&ready_0),
+            &ready_0
+        ));
+        // Secret appears -> trigger even before pod is Ready.
+        assert!(should_trigger_on_observation_change(
+            Some(&active_none),
+            &not_ready_0
+        ));
+        // Crash-loop while Ready=False -> suppress trigger so backoff saturates.
+        assert!(!should_trigger_on_observation_change(
+            Some(&not_ready_0),
+            &not_ready_1
+        ));
+        // Ready=True -> Ready=False flap -> suppress doomed reconnect.
+        assert!(!should_trigger_on_observation_change(
+            Some(&ready_0),
+            &not_ready_0
+        ));
+        // Secret disappears -> suppress trigger (update seen; next creation triggers).
+        assert!(!should_trigger_on_observation_change(
+            Some(&ready_0),
+            &active_none
+        ));
+        // Pod becomes Ready -> trigger immediately.
+        assert!(should_trigger_on_observation_change(
+            Some(&not_ready_1),
+            &ready_0
+        ));
+        // Ready pod restarts in place -> trigger immediately.
+        assert!(should_trigger_on_observation_change(
+            Some(&ready_0),
+            &ready_1
+        ));
+        // Secret resourceVersion rotates -> trigger immediately even if pod NotReady.
+        assert!(should_trigger_on_observation_change(
+            Some(&not_ready_1),
+            &rotated_not_ready
+        ));
+        // Lifecycle or access change -> trigger immediately.
+        assert!(should_trigger_on_observation_change(
+            Some(&ready_0),
+            &sleeping
+        ));
+        assert!(should_trigger_on_observation_change(
+            Some(&gitops_ready),
+            &ready_0
+        ));
     }
 }
