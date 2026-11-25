@@ -6516,6 +6516,15 @@ async fn app_login_client_created_repaired_removed_and_foreign_refused() {
             MAPPER_APP_KERNEL_EXCHANGE_AUDIENCE.to_owned(),
         ])
     );
+    let groups_mapper = apps["protocolMappers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == MAPPER_APP_GROUPS)
+        .unwrap()
+        .clone();
+    assert_eq!(groups_mapper["config"]["id.token.claim"], "true");
+    assert_eq!(groups_mapper["config"]["access.token.claim"], "false");
     let aud_mapper = apps["protocolMappers"]
         .as_array()
         .unwrap()

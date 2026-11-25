@@ -2219,21 +2219,21 @@ NORDWERK_PREFIX = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "installation.yaml
     "installation"
 ]["labelPrefix"]
 APP_PROXY_LABELS = {
-    "app.kubernetes.io/name": "app-login",
+    "app.kubernetes.io/name": "apps-login",
     "app.kubernetes.io/instance": "vc-lagerplanung",
-    f"{NORDWERK_PREFIX}/component": "app-login",
+    f"{NORDWERK_PREFIX}/component": "apps-login",
 }
 
 
 def _app_objects(apps: list[dict[str, Any]]) -> set[tuple[str, str]]:
     """The objects section 5.9 adds for `apps` (no CA ConfigMap: nordwerk declares no private CA)."""
     objs = {
-        ("Deployment", "app-login"),
-        ("Service", "app-login"),
-        ("HTTPRoute", "app-login"),
-        ("NetworkPolicy", "allow-app-login-ingress"),
-        ("NetworkPolicy", "allow-app-login-egress"),
-        ("CiliumNetworkPolicy", "allow-app-login-cni-egress"),
+        ("Deployment", "apps-login"),
+        ("Service", "apps-login"),
+        ("HTTPRoute", "apps-login"),
+        ("NetworkPolicy", "allow-apps-login-ingress"),
+        ("NetworkPolicy", "allow-apps-login-egress"),
+        ("CiliumNetworkPolicy", "allow-apps-login-cni-egress"),
     }
     objs.update(("NetworkPolicy", f"allow-app-{a['service']}") for a in apps)
     return objs if apps else set()
@@ -2303,8 +2303,6 @@ class ApplicationsRenderTests(unittest.TestCase):
     def _docs(self, apps: list[dict[str, Any]], lifecycle: str = "active") -> tuple[dict[str, Any], dict[str, Any]]:
         inst_doc = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "installation.yaml").read_text(encoding="utf-8"))
         inst_doc["installation"]["entry"]["appDomain"] = APP_DOMAIN
-        for ring in inst_doc["installation"]["rings"].values():
-            ring["images"]["oauth2Proxy"] = OAUTH2_PROXY_IMAGE
         stream_doc = yaml.safe_load(
             (FIXTURES_DIR / "nordwerk" / "streams" / "lagerplanung.yaml").read_text(encoding="utf-8")
         )
@@ -2314,13 +2312,18 @@ class ApplicationsRenderTests(unittest.TestCase):
             stream_doc["stream"]["applicationRoles"] = ["planung"]
         return inst_doc, stream_doc
 
-    def _render(self, inst_doc: dict[str, Any], stream_doc: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    def _render(
+        self, inst_doc: dict[str, Any], stream_doc: dict[str, Any], proxy_image: str | None = OAUTH2_PROXY_IMAGE
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """`proxy_image` stands in for the installation chart's `loginProxyImage` (set with `entry.appDomain`)."""
         with tempfile.TemporaryDirectory() as tmp:
             inst_p = Path(tmp) / "installation.yaml"
             stream_p = Path(tmp) / "stream.yaml"
+            proxy_p = Path(tmp) / "proxy.yaml"
             inst_p.write_text(yaml.safe_dump(inst_doc, sort_keys=False), encoding="utf-8")
             stream_p.write_text(yaml.safe_dump(stream_doc, sort_keys=False), encoding="utf-8")
-            _, docs = render_boundary([inst_p, stream_p], release_name="vc-lagerplanung")
+            proxy_p.write_text(yaml.safe_dump({"loginProxyImage": proxy_image} if proxy_image else {}), encoding="utf-8")
+            _, docs = render_boundary([inst_p, stream_p, proxy_p], release_name="vc-lagerplanung")
             _, vals = render_vcluster_values([inst_p, stream_p], release_name="vc-lagerplanung")
         return docs, vals
 
@@ -2360,9 +2363,18 @@ class ApplicationsRenderTests(unittest.TestCase):
                     got[("Namespace", "stream-lagerplanung")]["metadata"]["labels"][f"{NORDWERK_PREFIX}/applications"],
                     "true",
                 )
-                self.assertEqual(got[("ResourceQuota", "control-plane-quota")]["spec"]["hard"]["pods"], "5")
+                # Quota 1 grows by exactly the proxy: one pod, 25m and 64Mi (SPEC.md section 5.1).
+                base_hard = base[("ResourceQuota", "control-plane-quota")]["spec"]["hard"]
+                hard = got[("ResourceQuota", "control-plane-quota")]["spec"]["hard"]
+                self.assertEqual(hard["pods"], "5")
+                for kind in ("requests", "limits"):
+                    self.assertEqual(_cpu_milli(hard[f"{kind}.cpu"]), _cpu_milli(base_hard[f"{kind}.cpu"]) + 25)
+                    self.assertEqual(
+                        _parse_byte_quantity(hard[f"{kind}.memory"]),
+                        _parse_byte_quantity(base_hard[f"{kind}.memory"]) + 64 * 1024 * 1024,
+                    )
 
-                route = got[("HTTPRoute", "app-login")]["spec"]
+                route = got[("HTTPRoute", "apps-login")]["spec"]
                 self.assertEqual(route["hostnames"], [f"lagerplanung.{APP_DOMAIN}"])
                 gw_ns, gw_name = inst["entry"]["gateway"].split("/")
                 self.assertEqual(
@@ -2374,7 +2386,7 @@ class ApplicationsRenderTests(unittest.TestCase):
                     ["/oauth2/"] + [a["path"] for a in apps],
                 )
                 for rule in route["rules"]:
-                    self.assertEqual(rule["backendRefs"], [{"name": "app-login", "port": 4180}])
+                    self.assertEqual(rule["backendRefs"], [{"name": "apps-login", "port": 4180}])
 
                 for app in apps:
                     self.assertEqual(
@@ -2405,7 +2417,7 @@ class ApplicationsRenderTests(unittest.TestCase):
                         },
                     )
 
-                dep = got[("Deployment", "app-login")]["spec"]
+                dep = got[("Deployment", "apps-login")]["spec"]
                 self.assertEqual(dep["replicas"], 1)
                 pod = dep["template"]["spec"]
                 labels = dep["template"]["metadata"]["labels"]
@@ -2422,6 +2434,11 @@ class ApplicationsRenderTests(unittest.TestCase):
                 self.assertIn(f"--redirect-url=https://lagerplanung.{APP_DOMAIN}/oauth2/callback", args)
                 self.assertIn("--allowed-group=/nordwerk/lagerplanung/planung", args)
                 self.assertIn("--pass-access-token=true", args)
+                # The proxy's identity headers overwrite any client copy (SPEC.md section 5.9).
+                self.assertIn("--pass-user-headers=true", args)
+                self.assertIn("--skip-auth-strip-headers=true", args)
+                # oauth2-proxy decodes the cookie key as unpadded URL-safe base64 only.
+                self.assertIn("tr -d '\\n=' | tr '+/' '-_'", pod["initContainers"][0]["command"][-1])
                 self.assertEqual(
                     [a for a in args if a.startswith("--upstream=")],
                     [
@@ -2430,7 +2447,7 @@ class ApplicationsRenderTests(unittest.TestCase):
                     ],
                 )
                 # No stored secret anywhere in the proxy.
-                blob = yaml.safe_dump(got[("Deployment", "app-login")])
+                blob = yaml.safe_dump(got[("Deployment", "apps-login")])
                 self.assertNotIn("secretKeyRef", blob)
                 self.assertNotIn("secretName", blob)
 
@@ -2447,14 +2464,12 @@ class ApplicationsRenderTests(unittest.TestCase):
         none, none_vals = self._render_apps([])
         inst_doc, stream_doc = self._docs([])
         inst_doc["installation"]["entry"].pop("appDomain")
-        for ring in inst_doc["installation"]["rings"].values():
-            ring["images"].pop("oauth2Proxy")
-        base_docs, base_vals = self._render(inst_doc, stream_doc)
+        base_docs, base_vals = self._render(inst_doc, stream_doc, proxy_image=None)
         two_k, one_k = self._by_key(two), self._by_key(one)
         self.assertEqual(set(two_k) - set(one_k), {("NetworkPolicy", "allow-app-lager-bff")})
         self.assertNotIn(
             "/api/",
-            [r["matches"][0]["path"]["value"] for r in one_k[("HTTPRoute", "app-login")]["spec"]["rules"]],
+            [r["matches"][0]["path"]["value"] for r in one_k[("HTTPRoute", "apps-login")]["spec"]["rules"]],
         )
         one_blob = yaml.safe_dump_all(one)
         self.assertNotIn("lager-bff", one_blob)
@@ -2479,12 +2494,12 @@ class ApplicationsRenderTests(unittest.TestCase):
             "extra egress port from the proxy": lambda d: d["spec"]["egress"][-1]["ports"].append(
                 {"protocol": "TCP", "port": 9090}
             )
-            if d["metadata"]["name"] == "allow-app-login-egress"
+            if d["metadata"]["name"] == "allow-apps-login-egress"
             else None,
             "entry admitted to the proxy on another port": lambda d: d["spec"]["ingress"][0]["ports"].append(
                 {"protocol": "TCP", "port": 8081}
             )
-            if d["metadata"]["name"] == "allow-app-login-ingress"
+            if d["metadata"]["name"] == "allow-apps-login-ingress"
             else None,
         }
         for label, plant in plants.items():
@@ -2507,19 +2522,24 @@ class ApplicationsRenderTests(unittest.TestCase):
 
     def test_applications_follow_lifecycle_and_fail_closed(self) -> None:
         sleeping, _ = self._render_apps([APP_UI], lifecycle="sleeping")
-        self.assertEqual(self._by_key(sleeping)[("Deployment", "app-login")]["spec"]["replicas"], 0)
+        self.assertEqual(self._by_key(sleeping)[("Deployment", "apps-login")]["spec"]["replicas"], 0)
         detached, _ = self._render_apps([APP_UI], lifecycle="detached")
         self.assertEqual(set(self._by_key(detached)) & _app_objects([APP_UI]), set())
 
-        def must_fail(mutate: Any, needle: str) -> None:
+        def must_fail(mutate: Any, needle: str, proxy_image: str | None = OAUTH2_PROXY_IMAGE) -> None:
             inst_doc, stream_doc = self._docs([APP_UI])
             mutate(inst_doc["installation"], stream_doc["stream"])
             with self.assertRaises(AssertionError) as ctx:
-                self._render(inst_doc, stream_doc)
+                self._render(inst_doc, stream_doc, proxy_image)
             self.assertIn(needle, str(ctx.exception))
 
         must_fail(lambda i, s: i["entry"].pop("appDomain"), "appDomain")
-        must_fail(lambda i, s: i["rings"]["1"]["images"].pop("oauth2Proxy"), "oauth2Proxy")
+        must_fail(lambda i, s: None, "loginProxyImage", proxy_image=None)
+        # `required` lets `[]` through; an empty list would admit every person of the realm.
+        must_fail(lambda i, s: s.update(applicationRoles=[]), "applicationRoles must be non-empty")
+        must_fail(lambda i, s: s["applications"][0].update(path="/../"), "URL-safe segments")
+        must_fail(lambda i, s: s["applications"][0].update(path="/a//"), "URL-safe segments")
+        must_fail(lambda i, s: s["applications"].append(dict(APP_BFF, path="/")), "repeats")
         must_fail(lambda i, s: s["applications"][0].update(path="/oauth2/x/"), "/oauth2/")
         must_fail(lambda i, s: s["applications"].append(dict(APP_UI, port=8090, path="/b/")), "repeats")
         must_fail(lambda i, s: s.pop("applicationRoles"), "applicationRoles")
@@ -2529,12 +2549,40 @@ class ApplicationsRenderTests(unittest.TestCase):
             ("path under /oauth2/", lambda s: s["applications"][0].update(path="/oauth2/x/")),
             ("path without trailing slash", lambda s: s["applications"][0].update(path="/api")),
             ("applications without roles", lambda s: s.pop("applicationRoles")),
+            ("roles without applications", lambda s: s.pop("applications")),
             ("empty applications", lambda s: s.update(applications=[])),
+            ("empty roles", lambda s: s.update(applicationRoles=[])),
+            ("duplicate role", lambda s: s.update(applicationRoles=["planung", "planung"])),
+            ("path segment `..`", lambda s: s["applications"][0].update(path="/../")),
+            ("path segment starting with `.`", lambda s: s["applications"][0].update(path="/.well-known/")),
+            ("empty path segment", lambda s: s["applications"][0].update(path="/a//")),
+            ("percent-encoded path", lambda s: s["applications"][0].update(path="/a%2e/")),
         ):
             with self.subTest(schema=label):
                 _, stream_doc = self._docs([APP_UI])
                 mutate(stream_doc["stream"])
                 self.assertNotEqual(list(self.stream_validator.iter_errors(stream_doc)), [], label)
+
+    def test_applications_service_names_never_meet_the_proxys_objects(self) -> None:
+        # The proxy's own objects are `apps-login*`; services named after them keep every name unique.
+        apps = [
+            dict(APP_UI, service=svc, port=8081 + i, path=f"/{svc}/")
+            for i, svc in enumerate(("login", "login-ingress", "login-egress", "login-cni-egress", "login-ca"))
+        ]
+        docs, vals = self._render_apps(apps)
+        keys = [(d["kind"], d["metadata"]["name"]) for d in docs]
+        self.assertEqual(len(keys), len(set(keys)), sorted(k for k in keys if keys.count(k) > 1))
+        self.assertEqual(set(self._by_key(docs)) - set(self._by_key(self._render_apps([])[0])), _app_objects(apps))
+        self.assertEqual(
+            [r["backendRefs"] for r in self._by_key(docs)[("HTTPRoute", "apps-login")]["spec"]["rules"]],
+            [[{"name": "apps-login", "port": 4180}]] * (len(apps) + 1),
+        )
+        rendered_services = {n for k, n in keys if k == "Service"}
+        self.assertEqual(rendered_services & {t["to"] for t in vals["networking"]["replicateServices"]["toHost"]}, set())
+
+
+def _cpu_milli(qty: str) -> int:
+    return int(qty[:-1]) if qty.endswith("m") else round(float(qty) * 1000)
 
 
 if __name__ == "__main__":

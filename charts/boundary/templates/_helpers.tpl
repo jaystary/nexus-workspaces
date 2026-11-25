@@ -230,6 +230,25 @@ app.kubernetes.io/managed-by: {{ .Release.Service | quote }}
 {{- $clean -}}
 {{- end -}}
 
+{{/* Sums two Kubernetes CPU quantities (e.g., 500m + 25m -> 525m, 1 + 25m -> 1025m). */}}
+{{- define "boundary.sumCpuQuantities" -}}
+{{- $total := int64 0 -}}
+{{- range $raw := list (toString .a) (toString .b) -}}
+  {{- if regexMatch "^[0-9]+m$" $raw -}}
+    {{- $total = add $total (int64 (trimSuffix "m" $raw)) -}}
+  {{- else if regexMatch "^[0-9]+(?:\\.[0-9]{1,3})?$" $raw -}}
+    {{- $total = add $total (int64 (round (mulf (float64 $raw) 1000.0) 0)) -}}
+  {{- else -}}
+    {{- fail (printf "unsupported CPU quantity %q" $raw) -}}
+  {{- end -}}
+{{- end -}}
+{{- if eq (mod $total 1000) 0 -}}
+{{- printf "%d" (div $total 1000) -}}
+{{- else -}}
+{{- printf "%dm" $total -}}
+{{- end -}}
+{{- end -}}
+
 {{/* Sums two Kubernetes byte quantities (e.g., 5Gi + 20Gi -> 25Gi, 500Mi + 2Gi -> 2548Mi). */}}
 {{- define "boundary.sumByteQuantities" -}}
 {{- $a := toString .a -}}

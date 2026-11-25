@@ -1162,9 +1162,10 @@ class Probe:
         })
         claims = login.get("claims") or {}
         self.record(
-            "applications: a person logs in through the client with the proxy's fixed secret; the token names the person's group, human, 900 s, and no Stream or kernel audience",
+            "applications: a person logs in through the client with the proxy's fixed non-secret value; the ID token names the person's group, the access token no group, human, 900 s, and no Stream audience",
             login.get("ok") is True and login.get("tokenStatus") == 200 and claims.get("azp") == client_id
-            and group in (claims.get("groups") or []) and claims.get("human") is True and claims.get("lifetime") == 900
+            and group in (claims.get("idTokenGroups") or []) and claims.get("groups") is None
+            and claims.get("human") is True and claims.get("lifetime") == 900
             and Host.client_id(stream) not in claims.get("aud", []),
             result=login,
         )

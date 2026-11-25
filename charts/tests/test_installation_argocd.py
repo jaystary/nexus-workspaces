@@ -537,11 +537,11 @@ def audit_host_appproject(
     cni_group = CNI_KIND_TO_GROUP.get(cni_kind)
     if cni_group is None:
         violations.append(f"W19_UNKNOWN_CNI_KIND: {cni_kind!r}")
-    core_gateway_wl: set[tuple[str, str]] = (
-        {("gateway.networking.k8s.io", "HTTPRoute"), ("agentgateway.dev", "AgentgatewayPolicy")}
-        if isinstance(installation.get("core"), dict)
-        else set()
-    )
+    has_core = isinstance(installation.get("core"), dict)
+    core_gateway_wl: set[tuple[str, str]] = {("agentgateway.dev", "AgentgatewayPolicy")} if has_core else set()
+    # HTTPRoute: the kernel gateway's route, or a Stream applications' route (SPEC.md section 5.9).
+    if has_core or (installation.get("entry") or {}).get("appDomain"):
+        core_gateway_wl.add(("gateway.networking.k8s.io", "HTTPRoute"))
     expected_ns_wl = BASE_NAMESPACE_WHITELIST | ({(cni_group, cni_kind)} if cni_group else set()) | core_gateway_wl
     if not isinstance(ns_wl, list) or not ns_wl:
         violations.append("W19_NAMESPACE_WHITELIST_EMPTY: namespaceResourceWhitelist must be non-empty")
@@ -1922,6 +1922,30 @@ class InstallationArgoCDChartTests(unittest.TestCase):
                 {"server": IN_CLUSTER_SERVER, "namespace": del_ns},
             ],
         )
+
+    def test_host_appproject_admits_httproute_for_applications_in_standalone_mode(self) -> None:
+        # SPEC.md section 5.9: a Stream's applications route is an HTTPRoute, so `entry.appDomain`
+        # admits the kind without `installation.core`; the kernel's AgentgatewayPolicy stays out.
+        doc = yaml.safe_load((FIXTURES_DIR / "standalone" / "installation.yaml").read_text(encoding="utf-8"))
+        self.assertNotIn("core", doc["installation"])
+        route = {"group": "gateway.networking.k8s.io", "kind": "HTTPRoute"}
+        policy = {"group": "agentgateway.dev", "kind": "AgentgatewayPolicy"}
+        for app_domain, admitted in ((None, False), (f"apps.{doc['installation']['entry']['domain']}", True)):
+            with self.subTest(appDomain=app_domain):
+                inst = copy.deepcopy(doc)
+                if app_domain:
+                    inst["installation"]["entry"]["appDomain"] = app_domain
+                with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False, encoding="utf-8") as handle:
+                    yaml.safe_dump(inst, handle, sort_keys=False)
+                    tmp_path = Path(handle.name)
+                try:
+                    appproj = extract_manifest_by_kind(render_chart(tmp_path, release_name="sa-apps"), "AppProject")
+                finally:
+                    tmp_path.unlink(missing_ok=True)
+                wl = appproj["spec"]["namespaceResourceWhitelist"]
+                self.assertEqual(audit_host_appproject(appproj, inst["installation"]), [])
+                self.assertEqual(route in wl, admitted)
+                self.assertNotIn(policy, wl)
 
     def test_host_appproject_gateway_destination_negative_and_planted_faults(self) -> None:
         # 1. Dropping core.gateway namespace from kernel-integrated AppProject fails W19 audit.

@@ -418,7 +418,6 @@ pub struct RingImages {
     pub coredns: String,
     pub rewrite_hosts: Option<String>,
     pub snapshot: Option<String>,
-    pub oauth2_proxy: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3323,7 +3322,6 @@ fn validate_ring_pin(ctx: &mut ValidatorCtx<'_>, val: &Value, pointer: &str) -> 
                 "coredns",
                 "rewriteHosts",
                 "snapshot",
-                "oauth2Proxy",
             ],
         );
         let vcluster = ctx.require_formatted_string(
@@ -3372,14 +3370,12 @@ fn validate_ring_pin(ctx: &mut ValidatorCtx<'_>, val: &Value, pointer: &str) -> 
         };
         let rewrite_hosts = optional_pinned("rewriteHosts")?;
         let snapshot = optional_pinned("snapshot")?;
-        let oauth2_proxy = optional_pinned("oauth2Proxy")?;
         Some(RingImages {
             vcluster: vcluster?,
             kubernetes: kubernetes?,
             coredns: coredns?,
             rewrite_hosts,
             snapshot,
-            oauth2_proxy,
         })
     });
 

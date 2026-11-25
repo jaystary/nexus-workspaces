@@ -2151,8 +2151,10 @@ fn desired_app_protocol_mappers(
             config: vec![
                 ("claim.name", group_claim.to_owned()),
                 ("full.path", "true".to_owned()),
+                // oauth2-proxy takes `--allowed-group` from the ID token; the access token goes to the
+                // application and stays free of the person's other groups (SPEC.md section 5.9).
                 ("id.token.claim", "true".to_owned()),
-                ("access.token.claim", "true".to_owned()),
+                ("access.token.claim", "false".to_owned()),
                 ("userinfo.token.claim", "true".to_owned()),
             ],
         },

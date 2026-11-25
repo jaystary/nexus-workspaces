@@ -2180,62 +2180,74 @@ fn board_item_form_w43_and_w48_offline_without_a_forge() {
     }
 }
 
-/// `SPEC.md` sections 4.3 and 5.9 (`#122`): applications need `entry.appDomain` and the ring's
-/// `images.oauth2Proxy`, and malformed declarations are refused.
+/// `SPEC.md` sections 4.2, 4.3 and 5.9 (`#122`): applications need `entry.appDomain`, malformed
+/// declarations are refused, and neither a client ID, a domain nor a group meets another one.
 #[test]
-fn applications_need_app_domain_and_proxy_image_and_malformed_declarations_are_refused() {
+fn applications_need_app_domain_and_malformed_or_colliding_declarations_are_refused() {
     const APPS: &str = "  applications:\n    - namespace: lager\n      service: lager-ui\n      port: 8081\n      path: /\n  applicationRoles:\n    - planung\n  ring: 1\n";
-    const PROXY: &str = "        oauth2Proxy: registry.nordwerk.example.org/mirror/oauth2-proxy/oauth2-proxy:v7.15.6@sha256:c3415e8660af553f5e18f5d90db050614c02493c0ac6260ac59442f6d9b12048\n        rewriteHosts:";
-    let codes = |rep: &CheckReport| -> Vec<String> {
+    const DOMAIN: &str = "    domain: streams.nordwerk.example.org\n";
+    let with_app_domain = |app_domain: &str| format!("{DOMAIN}    appDomain: {app_domain}\n");
+    let ours = |rep: &CheckReport| -> Vec<String> {
         rep.findings
             .iter()
             .filter(|f| f.path == "streams/lagerplanung.yaml" || f.path == "installation.yaml")
             .map(|f| f.code.clone())
             .collect()
     };
+    let apps_pr = || {
+        let pr = PrFixture::from_vocab("nordwerk");
+        pr.replace_in_head("streams/lagerplanung.yaml", "  ring: 1\n", APPS);
+        pr
+    };
 
-    // Without appDomain and without the ring's proxy image: both refused.
-    let pr = PrFixture::from_vocab("nordwerk");
-    pr.replace_in_head("streams/lagerplanung.yaml", "  ring: 1\n", APPS);
-    let rep = pr.run();
-    assert_refused(&rep, "applications-without-app-domain", "schema");
-    assert_refused(
-        &rep,
-        "applications-ring-without-oauth2-proxy-image",
-        "schema",
-    );
+    // Without appDomain: refused.
+    let pr = apps_pr();
+    assert_refused(&pr.run(), "applications-without-app-domain", "schema");
 
-    // With both: neither finding, and the Stream file itself is clean.
+    // With it: the Stream and the installation are clean.
     pr.replace_in_head(
         "installation.yaml",
-        "    domain: streams.nordwerk.example.org\n",
-        "    domain: streams.nordwerk.example.org\n    appDomain: apps.nordwerk.example.org\n",
+        DOMAIN,
+        &with_app_domain("apps.nordwerk.example.org"),
     );
-    pr.replace_in_head("installation.yaml", "        rewriteHosts:", PROXY);
     let rep = pr.run();
-    let found = codes(&rep);
-    assert!(
-        !found
-            .iter()
-            .any(|c| c.starts_with("applications-") || c.starts_with("schema-")),
-        "{rep:?}"
-    );
+    assert!(ours(&rep).is_empty(), "{rep:?}");
+
+    // appDomain equal to, a child of, or a parent of entry.domain.
+    for app_domain in [
+        "streams.nordwerk.example.org",
+        "apps.streams.nordwerk.example.org",
+        "nordwerk.example.org",
+    ] {
+        let pr = apps_pr();
+        pr.replace_in_head("installation.yaml", DOMAIN, &with_app_domain(app_domain));
+        assert_refused(&pr.run(), "app-domain-overlaps-entry-domain", "schema");
+    }
 
     // Malformed declarations.
+    let second = |path: &str, service: &str| {
+        format!(
+            "      path: /\n    - namespace: lager\n      service: {service}\n      port: 8082\n      path: {path}\n"
+        )
+    };
     for (label, apps, code) in [
-        (
-            "path under /oauth2/",
-            APPS.replace("path: /\n", "path: /oauth2/x/\n"),
-            "schema-invalid-format",
-        ),
-        (
-            "path without trailing slash",
-            APPS.replace("path: /\n", "path: /api\n"),
-            "schema-invalid-format",
-        ),
+        ("path under /oauth2/", APPS.replace("path: /\n", "path: /oauth2/x/\n"), "schema-invalid-format"),
+        ("path without trailing slash", APPS.replace("path: /\n", "path: /api\n"), "schema-invalid-format"),
+        ("path segment `..`", APPS.replace("path: /\n", "path: /../\n"), "schema-invalid-format"),
+        ("path segment starting with `.`", APPS.replace("path: /\n", "path: /.well-known/\n"), "schema-invalid-format"),
+        ("empty path segment", APPS.replace("path: /\n", "path: /a//\n"), "schema-invalid-format"),
+        ("percent-encoded path", APPS.replace("path: /\n", "path: /a%2e/\n"), "schema-invalid-format"),
         (
             "applications without applicationRoles",
             APPS.replace("  applicationRoles:\n    - planung\n", ""),
+            "schema-missing-field",
+        ),
+        (
+            "applicationRoles without applications",
+            APPS.replace(
+                "  applications:\n    - namespace: lager\n      service: lager-ui\n      port: 8081\n      path: /\n",
+                "",
+            ),
             "schema-missing-field",
         ),
         (
@@ -2244,13 +2256,12 @@ fn applications_need_app_domain_and_proxy_image_and_malformed_declarations_are_r
             "schema-empty-collection",
         ),
         (
-            "duplicate service",
-            APPS.replace(
-                "      path: /\n",
-                "      path: /\n    - namespace: lager\n      service: lager-ui\n      port: 8082\n      path: /api/\n",
-            ),
-            "schema-duplicate-item",
+            "duplicate role",
+            APPS.replace("    - planung\n", "    - planung\n    - planung\n"),
+            "schema-invalid-format",
         ),
+        ("duplicate service", APPS.replace("      path: /\n", &second("/api/", "lager-ui")), "schema-duplicate-item"),
+        ("duplicate path", APPS.replace("      path: /\n", &second("/", "lager-bff")), "schema-duplicate-item"),
     ] {
         let pr = PrFixture::from_vocab("nordwerk");
         pr.replace_in_head("streams/lagerplanung.yaml", "  ring: 1\n", &apps);
@@ -2262,5 +2273,102 @@ fn applications_need_app_domain_and_proxy_image_and_malformed_declarations_are_r
             "{label}: expected {code}, got {:?}",
             rep.findings
         );
+    }
+
+    // `stream-<name>-apps` (W15): a Stream named `<name>-apps` beside a Stream with applications or a
+    // tombstoned `<name>`; the controller's and the connect page's client IDs.
+    let pr = apps_pr();
+    let lager = fs::read_to_string(pr.head.join("streams/lagerplanung.yaml")).unwrap();
+    fs::write(
+        pr.head.join("streams/lagerplanung-apps.yaml"),
+        lager
+            .replace("name: lagerplanung", "name: lagerplanung-apps")
+            .replace(APPS, "  ring: 1\n"),
+    )
+    .unwrap();
+    assert_refused(&pr.run(), "stream-apps-client-id-collision", "W15");
+
+    // Without applications on `lagerplanung`, the name `lagerplanung-apps` is free.
+    let pr = PrFixture::from_vocab("nordwerk");
+    fs::write(
+        pr.head.join("streams/lagerplanung-apps.yaml"),
+        lager
+            .replace("name: lagerplanung", "name: lagerplanung-apps")
+            .replace(APPS, "  ring: 1\n"),
+    )
+    .unwrap();
+    assert!(
+        !pr.run()
+            .findings
+            .iter()
+            .any(|f| f.code == "stream-apps-client-id-collision"),
+        "a Stream without applications holds no -apps client"
+    );
+
+    let pr = PrFixture::from_vocab("nordwerk");
+    fs::write(
+        pr.head.join("streams/alt-archiv-apps.yaml"),
+        lager
+            .replace("name: lagerplanung", "name: alt-archiv-apps")
+            .replace(APPS, "  ring: 1\n"),
+    )
+    .unwrap();
+    assert_refused(&pr.run(), "stream-apps-client-id-collision", "W15");
+
+    let pr = apps_pr();
+    pr.replace_in_head(
+        "installation.yaml",
+        "identityClientId: nordwerk-ws-controller",
+        "identityClientId: stream-lagerplanung-apps",
+    );
+    assert_refused(&pr.run(), "controller-client-id-collision", "W15");
+
+    for client_id in ["stream-lagerplanung-apps", "stream-alt-archiv-apps"] {
+        let pr = PrFixture::from_vocab("nordwerk");
+        let inst = fs::read_to_string(pr.head.join("installation.yaml")).unwrap();
+        fs::write(
+            pr.head.join("installation.yaml"),
+            format!("{inst}\n  connect:\n    clientId: {client_id}\n"),
+        )
+        .unwrap();
+        assert_refused(&pr.run(), "connect-client-id-collision", "W15");
+    }
+
+    // A flat group scheme lets role `b-dev` of Stream `a` render the group of role `dev` of Stream
+    // `a-b`; here role `x-lead` of `lagerplanung` meets `lead` of `lagerplanung-x`. The default
+    // scheme keeps them apart.
+    for (scheme, refused) in [
+        ("\"{factory}-{stream}-{role}\"", true),
+        ("/{factory}/{stream}/{role}", false),
+    ] {
+        let pr = apps_pr();
+        pr.replace_in_head(
+            "installation.yaml",
+            "groupScheme: /{factory}/{stream}/{role}",
+            &format!("groupScheme: {scheme}"),
+        );
+        pr.replace_in_head(
+            "streams/lagerplanung.yaml",
+            "    - planung\n",
+            "    - x-lead\n",
+        );
+        fs::write(
+            pr.head.join("streams/lagerplanung-x.yaml"),
+            lager
+                .replace("name: lagerplanung", "name: lagerplanung-x")
+                .replace(APPS, "  ring: 1\n"),
+        )
+        .unwrap();
+        let rep = pr.run();
+        assert_eq!(
+            rep.findings
+                .iter()
+                .any(|f| f.code == "application-role-group-collision"),
+            refused,
+            "{scheme}: {rep:?}"
+        );
+        if refused {
+            assert_refused(&rep, "application-role-group-collision", "schema");
+        }
     }
 }

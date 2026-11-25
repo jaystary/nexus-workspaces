@@ -12,13 +12,18 @@
 {{- $replicas := include "boundary.replicas" . -}}
 {{- $appDomain := required "installation.entry.appDomain is required when stream.applications is declared" (index $inst.entry "appDomain") -}}
 {{- $host := printf "%s.%s" $stream.name $appDomain -}}
-{{- $roles := required "stream.applicationRoles is required when stream.applications is declared" (index $stream "applicationRoles") -}}
+{{- $roles := index $stream "applicationRoles" | default list -}}
+{{- /* `required` lets `[]` through; without a role the proxy would admit every person of the realm. */ -}}
+{{- if empty $roles -}}
+{{- fail "stream.applicationRoles must be non-empty when stream.applications is declared" -}}
+{{- end -}}
 {{- $ringKey := toString (required "stream.ring is required" $stream.ring) -}}
 {{- $ring := index $inst.rings $ringKey -}}
 {{- if not $ring -}}
 {{- fail (printf "stream.ring %q not found in installation.rings" $ringKey) -}}
 {{- end -}}
-{{- $proxyImage := required (printf "installation.rings[%s].images.oauth2Proxy is required when stream.applications is declared" $ringKey) (index $ring.images "oauth2Proxy") -}}
+{{- /* One pin for every oauth2-proxy of the installation: the installation chart's connect.proxy.image (SPEC.md section 5.9). */ -}}
+{{- $proxyImage := required "loginProxyImage is required when stream.applications is declared (set by the installation chart)" .Values.loginProxyImage -}}
 {{- $shellImage := required (printf "installation.rings[%s].images.vcluster is required" $ringKey) $ring.images.vcluster -}}
 {{- range $img := list $proxyImage $shellImage -}}
 {{- if not (regexMatch "@sha256:[0-9a-f]{64}$" (toString $img)) -}}
@@ -57,19 +62,20 @@
   {{- end -}}
   {{- $_ := set $services $app.service true -}}
   {{- $_ := set $paths $app.path true -}}
+  {{- /* The proxy's own objects are `apps-login*`, so `app-<service>` and `allow-app-<service>` never meet them. */ -}}
   {{- $dnsNames = append $dnsNames (printf "app-%s.%s.svc.cluster.local" $app.service $ns) -}}
 {{- end -}}
-{{- $proxyLabels := dict "app.kubernetes.io/name" "app-login" "app.kubernetes.io/instance" $release (printf "%s/component" $prefix) "app-login" -}}
+{{- $proxyLabels := dict "app.kubernetes.io/name" "apps-login" "app.kubernetes.io/instance" $release (printf "%s/component" $prefix) "apps-login" -}}
 {{- if $hasCa }}
 ---
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: app-login-ca
+  name: apps-login-ca
   namespace: {{ $ns | quote }}
   labels:
     {{- include "boundary.commonLabels" . | nindent 4 }}
-    app.kubernetes.io/name: app-login
+    app.kubernetes.io/name: apps-login
 data:
   ca.crt: |
     {{- trim (index $inst.identity "certificateAuthority" | replace "\r\n" "\n") | nindent 4 }}
@@ -80,7 +86,7 @@ data:
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: app-login
+  name: apps-login
   namespace: {{ $ns | quote }}
   labels:
     {{- include "boundary.commonLabels" . | nindent 4 }}
@@ -124,7 +130,8 @@ spec:
           command:
             - /bin/sh
             - -c
-            - umask 077 && head -c 32 /dev/urandom | base64 | tr -d '\n' > /var/run/app-login/cookie-secret
+            # oauth2-proxy decodes the key as unpadded URL-safe base64 (pkg/encryption SecretBytes).
+            - umask 077 && head -c 32 /dev/urandom | base64 | tr -d '\n=' | tr '+/' '-_' > /var/run/apps-login/cookie-secret
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -147,7 +154,7 @@ spec:
               ephemeral-storage: 16Mi
           volumeMounts:
             - name: cookie-key
-              mountPath: /var/run/app-login
+              mountPath: /var/run/apps-login
       containers:
         - name: oauth2-proxy
           image: {{ $proxyImage | quote }}
@@ -158,7 +165,7 @@ spec:
             - {{ printf "--client-id=stream-%s-apps" $stream.name | quote }}
             # stream-<name>-apps is public: oauth2-proxy refuses an empty secret, Keycloak ignores this one.
             - --client-secret=public-client
-            - --cookie-secret-file=/var/run/app-login/cookie-secret
+            - --cookie-secret-file=/var/run/apps-login/cookie-secret
             - {{ printf "--redirect-url=https://%s/oauth2/callback" $host | quote }}
             - --oidc-email-claim=sub
             - {{ printf "--oidc-groups-claim=%s" $groupClaim | quote }}
@@ -169,7 +176,9 @@ spec:
             - --email-domain=*
             - --code-challenge-method=S256
             - --insecure-oidc-skip-nonce=false
-            - --pass-user-headers=false
+            # The proxy sets X-Forwarded-User, -Email, -Groups, -Preferred-Username and -Access-Token and
+            # replaces any client copy of them; every other request header is the client's (SPEC.md section 5.9).
+            - --pass-user-headers=true
             - --skip-auth-strip-headers=true
             - --pass-basic-auth=false
             - --pass-access-token=true
@@ -193,7 +202,7 @@ spec:
             - {{ printf "--upstream=http://app-%s.%s.svc.cluster.local.:%d%s" $app.service $ns (int $app.port) $app.path | quote }}
             {{- end }}
             {{- if $hasCa }}
-            - --provider-ca-file=/var/run/app-login/ca/ca.crt
+            - --provider-ca-file=/var/run/apps-login/ca/ca.crt
             - --use-system-trust-store=false
             {{- end }}
           ports:
@@ -239,11 +248,11 @@ spec:
             failureThreshold: 3
           volumeMounts:
             - name: cookie-key
-              mountPath: /var/run/app-login
+              mountPath: /var/run/apps-login
               readOnly: true
             {{- if $hasCa }}
             - name: identity-ca
-              mountPath: /var/run/app-login/ca
+              mountPath: /var/run/apps-login/ca
               readOnly: true
             {{- end }}
       volumes:
@@ -254,17 +263,17 @@ spec:
         {{- if $hasCa }}
         - name: identity-ca
           configMap:
-            name: app-login-ca
+            name: apps-login-ca
         {{- end }}
 ---
 apiVersion: v1
 kind: Service
 metadata:
-  name: app-login
+  name: apps-login
   namespace: {{ $ns | quote }}
   labels:
     {{- include "boundary.commonLabels" . | nindent 4 }}
-    app.kubernetes.io/name: app-login
+    app.kubernetes.io/name: apps-login
 spec:
   type: ClusterIP
   selector:
@@ -281,11 +290,11 @@ spec:
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
-  name: app-login
+  name: apps-login
   namespace: {{ $ns | quote }}
   labels:
     {{- include "boundary.commonLabels" . | nindent 4 }}
-    app.kubernetes.io/name: app-login
+    app.kubernetes.io/name: apps-login
 spec:
   parentRefs:
     - group: gateway.networking.k8s.io
@@ -300,7 +309,7 @@ spec:
             type: PathPrefix
             value: /oauth2/
       backendRefs:
-        - name: app-login
+        - name: apps-login
           port: {{ $proxyPort }}
     {{- range $app := $apps }}
     - matches:
@@ -308,7 +317,7 @@ spec:
             type: PathPrefix
             value: {{ $app.path | quote }}
       backendRefs:
-        - name: app-login
+        - name: apps-login
           port: {{ $proxyPort }}
     {{- end }}
 ---
@@ -316,7 +325,7 @@ spec:
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: allow-app-login-ingress
+  name: allow-apps-login-ingress
   namespace: {{ $ns | quote }}
   labels:
     {{- include "boundary.commonLabels" . | nindent 4 }}
@@ -346,7 +355,7 @@ spec:
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: allow-app-login-egress
+  name: allow-apps-login-egress
   namespace: {{ $ns | quote }}
   labels:
     {{- include "boundary.commonLabels" . | nindent 4 }}
@@ -398,7 +407,7 @@ spec:
 apiVersion: cilium.io/v2
 kind: CiliumNetworkPolicy
 metadata:
-  name: allow-app-login-cni-egress
+  name: allow-apps-login-cni-egress
   namespace: {{ $ns | quote }}
   labels:
     {{- include "boundary.commonLabels" . | nindent 4 }}
