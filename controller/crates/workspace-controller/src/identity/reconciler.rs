@@ -130,6 +130,9 @@ pub struct StreamIdentityTarget {
     /// Controls conditional reconciliation of the `stream-<name>-kernel` RFC 8693 human
     /// token-exchange client (`W5`, `D19`) when `installation.core` is present.
     pub uses_kernel: bool,
+    /// Whether the Stream declares `applications` (`<labelPrefix>/applications: "true"`), which
+    /// controls the `stream-<name>-apps` application login client (`SPEC.md` §5.9).
+    pub applications: bool,
     /// Optional opaque revision of `vc-<name>-access` (e.g. Secret `resourceVersion`) observed on
     /// wake or control-plane restart.
     pub access_revision: Option<String>,
@@ -144,6 +147,7 @@ impl StreamIdentityTarget {
             stream,
             lifecycle,
             uses_kernel: false,
+            applications: false,
             access_revision: None,
         }
     }
@@ -152,6 +156,13 @@ impl StreamIdentityTarget {
     #[must_use]
     pub const fn with_uses_kernel(mut self, uses_kernel: bool) -> Self {
         self.uses_kernel = uses_kernel;
+        self
+    }
+
+    /// Sets whether the Stream declares `applications`.
+    #[must_use]
+    pub const fn with_applications(mut self, applications: bool) -> Self {
+        self.applications = applications;
         self
     }
 
@@ -196,6 +207,7 @@ pub struct KubeStreamNamespaceSource {
     stream_label_key: String,
     lifecycle_label_key: String,
     uses_kernel_label_key: String,
+    applications_label_key: String,
 }
 
 impl KubeStreamNamespaceSource {
@@ -212,6 +224,7 @@ impl KubeStreamNamespaceSource {
             stream_label_key: format!("{label_prefix}/stream"),
             lifecycle_label_key: format!("{label_prefix}/lifecycle"),
             uses_kernel_label_key: format!("{label_prefix}/uses-kernel"),
+            applications_label_key: format!("{label_prefix}/applications"),
         })
     }
 }
@@ -222,6 +235,7 @@ impl fmt::Debug for KubeStreamNamespaceSource {
             .field("stream_label_key", &self.stream_label_key)
             .field("lifecycle_label_key", &self.lifecycle_label_key)
             .field("uses_kernel_label_key", &self.uses_kernel_label_key)
+            .field("applications_label_key", &self.applications_label_key)
             .finish()
     }
 }
@@ -335,8 +349,25 @@ impl StreamIdentitySource for KubeStreamNamespaceSource {
                     continue;
                 }
             };
-            targets
-                .push(StreamIdentityTarget::new(stream, lifecycle).with_uses_kernel(uses_kernel));
+            let applications = match labels.get(&self.applications_label_key).map(String::as_str) {
+                Some("true") => true,
+                Some("false") | None => false,
+                Some(_) => {
+                    tracing::warn!(
+                        event = "identity_stream_namespace_skipped",
+                        task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                        reason = "invalid_applications_label",
+                        namespace = %ns_name,
+                        stream = %stream,
+                    );
+                    continue;
+                }
+            };
+            targets.push(
+                StreamIdentityTarget::new(stream, lifecycle)
+                    .with_uses_kernel(uses_kernel)
+                    .with_applications(applications),
+            );
         }
 
         targets.sort_by(|a, b| a.stream.cmp(&b.stream));
@@ -505,8 +536,9 @@ pub enum IdentityTrigger {
 /// revisions *(Vorschlag)*.
 pub const DEFAULT_ACCESS_POLL_INTERVAL: Duration = Duration::from_secs(10);
 
-/// Last observation per Stream: its lifecycle, `usesKernel` flag, and access revision.
-pub type AccessSeen = BTreeMap<StreamName, (Lifecycle, bool, Option<String>)>;
+/// Last observation per Stream: its lifecycle, `usesKernel` flag, `applications` flag, and
+/// access revision.
+pub type AccessSeen = BTreeMap<StreamName, (Lifecycle, bool, bool, Option<String>)>;
 
 /// The first observation of every Stream, sending nothing: taken before the reconciler's initial
 /// full pass, so a change after it is sent and no Stream is reconciled twice at start.
@@ -594,7 +626,12 @@ async fn send_changed_streams<S: StreamIdentitySource>(
             Lifecycle::Sleeping | Lifecycle::Detached => None,
         };
         target.access_revision.clone_from(&revision);
-        let observation = (target.lifecycle, target.uses_kernel, revision);
+        let observation = (
+            target.lifecycle,
+            target.uses_kernel,
+            target.applications,
+            revision,
+        );
         if seen.get(&target.stream) != Some(&observation) {
             triggers.push(IdentityTrigger::Stream(target.clone()));
         }
@@ -753,7 +790,13 @@ where
                 let key_count = jwks.keys().len();
                 let upsert = self
                     .adapter
-                    .upsert_stream_client_jwks(&target.stream, &issuer, &jwks, target.uses_kernel)
+                    .upsert_stream_client_jwks(
+                        &target.stream,
+                        &issuer,
+                        &jwks,
+                        target.uses_kernel,
+                        target.applications,
+                    )
                     .await?;
                 let action = match upsert {
                     UpsertOutcome::Created => ReconcileAction::Created,
@@ -1322,6 +1365,8 @@ impl IdentityRuntimeConfig {
         if let Some(tpl_raw) = non_empty("WORKSPACE_CONTROLLER_IDENTITY_CLIENT_ID_TEMPLATE") {
             keycloak.client_id_template = StreamClientIdTemplate::parse(&tpl_raw)?;
         }
+
+        keycloak.app_domain = non_empty("WORKSPACE_CONTROLLER_APP_DOMAIN");
 
         if let Some(kernel_audience) = non_empty("WORKSPACE_CONTROLLER_KERNEL_AUDIENCE") {
             keycloak.kernel_audience = Some(kernel_audience);

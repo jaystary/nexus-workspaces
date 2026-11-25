@@ -155,6 +155,45 @@
             }
           }
         },
+        "applications": {
+          "type": "array",
+          "minItems": 1,
+          "description": "Optional applications inside the Stream that a person opens in a browser at https://<name>.<installation.entry.appDomain><path>, behind the Stream's login proxy (SPEC.md section 5.9). Present together with applicationRoles.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "namespace",
+              "service",
+              "port",
+              "path"
+            ],
+            "properties": {
+              "namespace": {
+                "$ref": "#/$defs/dnsLabel"
+              },
+              "service": {
+                "$ref": "#/$defs/applicationServiceName"
+              },
+              "port": {
+                "$ref": "#/$defs/portNumber",
+                "description": "The Service's port, which must equal its target container port."
+              },
+              "path": {
+                "$ref": "#/$defs/applicationPath"
+              }
+            }
+          }
+        },
+        "applicationRoles": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "description": "Roles of this Stream whose groups (identity.groupScheme with this Stream's name) may open its applications (SPEC.md section 5.9). Present together with applications.",
+          "items": {
+            "$ref": "#/$defs/dnsLabel"
+          }
+        },
         "ring": {
           "type": "integer",
           "minimum": 0
@@ -165,6 +204,14 @@
           "maximum": 9007199254740991,
           "description": "Number of the one epic or task (an issue of installation.board.repo) the Stream's cost is referred to (SPEC.md sections 4.3 and 9, D24). Optional in this schema so a base without it is admitted; workspace-controller check requires it on head (stream-board-item-missing)."
         }
+      },
+      "dependentRequired": {
+        "applications": [
+          "applicationRoles"
+        ],
+        "applicationRoles": [
+          "applications"
+        ]
       }
     }
   },
@@ -203,6 +250,21 @@
       "minLength": 1,
       "maxLength": 512,
       "pattern": "^(?:\\.|(?:[A-Za-z0-9_][A-Za-z0-9._-]*|\\.[A-Za-z0-9_-][A-Za-z0-9._-]*)(?:/(?:[A-Za-z0-9_][A-Za-z0-9._-]*|\\.[A-Za-z0-9_-][A-Za-z0-9._-]*))*)$"
+    },
+    "applicationServiceName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 59,
+      "pattern": "^[a-z](?:[a-z0-9-]{0,57}[a-z0-9])?$"
+    },
+    "applicationPath": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^/(?:[A-Za-z0-9_~-][A-Za-z0-9._~-]*/)*$",
+      "not": {
+        "pattern": "^/oauth2/"
+      }
     }
   }
 }

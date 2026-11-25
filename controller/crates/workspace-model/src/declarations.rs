@@ -11,8 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::WORKSPACE_SCHEMA_VERSION;
-use crate::domain::{AccessMode, Lifecycle, PoolKind, RuntimeKind};
+use crate::domain::{AccessMode, Lifecycle, PoolKind, RuntimeKind, validate_rfc1035_label};
 use crate::quantities::{
     CpuMillicores, ExactBytes, K8sVersion, MAX_BOARD_ITEM, MAX_CONTROL_PLANE_TOLERATIONS,
     MAX_LOGIN_REDIRECT_URIS, MAX_SAFE_MODEL_TOKENS, MAX_SANDBOXED_INSTANCE_FAMILIES, UrlSchemeKind,
@@ -28,6 +27,7 @@ use crate::quantities::{
     is_workload_subject, parse_pem_ca_bundle, parse_ring_key,
 };
 use crate::strict_yaml::{SpanMap, join_index, join_pointer};
+use crate::{MAX_APPLICATION_SERVICE_NAME_LEN, WORKSPACE_SCHEMA_VERSION};
 
 /// Which declaration tree produced a finding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -100,6 +100,10 @@ pub struct StreamSpec {
     pub delivery: Option<StreamDeliverySpec>,
     pub offers: Vec<OfferSpec>,
     pub reaches: Vec<ReachSpec>,
+    /// Applications opened in a browser (`SPEC.md` §5.9); empty when absent.
+    pub applications: Vec<ApplicationSpec>,
+    /// Roles whose groups may open the applications; empty exactly when `applications` is.
+    pub application_roles: Vec<String>,
     pub ring: u64,
     /// Issue number of the one epic or task on the board (`SPEC.md` §4.3, D24); required on head
     /// by `check`, admitted absent on base.
@@ -121,6 +125,15 @@ pub struct OfferSpec {
     pub service: String,
     pub port: u16,
     pub output_data_class: Option<String>,
+}
+
+/// Validated `stream.applications[]` item (`SPEC.md` §§4.3, 5.9).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApplicationSpec {
+    pub namespace: String,
+    pub service: String,
+    pub port: u16,
+    pub path: String,
 }
 
 /// Validated `stream.reaches[]` item.
@@ -367,6 +380,7 @@ pub struct EntrySpec {
     pub data_plane_namespace: String,
     pub pod_selector: BTreeMap<String, String>,
     pub domain: String,
+    pub app_domain: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -404,6 +418,7 @@ pub struct RingImages {
     pub coredns: String,
     pub rewrite_hosts: Option<String>,
     pub snapshot: Option<String>,
+    pub oauth2_proxy: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1055,7 +1070,7 @@ fn validate_stream_spec(
     ctx: &mut ValidatorCtx<'_>,
     obj: &Map<String, Value>,
 ) -> Option<StreamSpec> {
-    const STREAM_KEYS: [&str; 14] = [
+    const STREAM_KEYS: [&str; 16] = [
         "name",
         "lifecycle",
         "size",
@@ -1068,6 +1083,8 @@ fn validate_stream_spec(
         "delivery",
         "offers",
         "reaches",
+        "applications",
+        "applicationRoles",
         "ring",
         "boardItem",
     ];
@@ -1183,6 +1200,8 @@ fn validate_stream_spec(
         .require_field(obj, "/stream", "reaches")
         .and_then(|v| validate_reaches(ctx, v));
 
+    let applications = validate_applications(ctx, obj);
+
     let ring = ctx.require_u64_range(obj, "/stream", "ring", 0, u64::MAX);
 
     let board_item = match obj.get("boardItem") {
@@ -1192,6 +1211,7 @@ fn validate_stream_spec(
         None => Some(None),
     };
 
+    let (applications, application_roles) = applications?;
     Some(StreamSpec {
         name: name?,
         lifecycle: lifecycle?,
@@ -1205,9 +1225,188 @@ fn validate_stream_spec(
         delivery,
         offers: offers?,
         reaches: reaches?,
+        applications,
+        application_roles,
         ring: ring?,
         board_item: board_item?,
     })
+}
+
+/// Validates `stream.applications` and `stream.applicationRoles` (`SPEC.md` §§4.3, 5.9): both absent, or both
+/// non-empty, with unique `service`, `path` and role.
+fn validate_applications(
+    ctx: &mut ValidatorCtx<'_>,
+    obj: &Map<String, Value>,
+) -> Option<(Vec<ApplicationSpec>, Vec<String>)> {
+    let apps_val = obj.get("applications");
+    let roles_val = obj.get("applicationRoles");
+    if apps_val.is_some() != roles_val.is_some() {
+        let present = if apps_val.is_some() {
+            "/stream/applications"
+        } else {
+            "/stream/applicationRoles"
+        };
+        ctx.err_key(
+            present,
+            "schema-missing-field",
+            "schema",
+            "`/stream/applications` and `/stream/applicationRoles` are declared together or not at all",
+        );
+        return None;
+    }
+    let (Some(apps_val), Some(roles_val)) = (apps_val, roles_val) else {
+        return Some((Vec::new(), Vec::new()));
+    };
+    let mut ok = true;
+    let ptr = "/stream/applications";
+    let mut apps = Vec::new();
+    match apps_val.as_array() {
+        Some(arr) if !arr.is_empty() => {
+            let mut services = BTreeSet::new();
+            let mut paths = BTreeSet::new();
+            for (idx, item) in arr.iter().enumerate() {
+                let item_ptr = join_index(ptr, idx);
+                let Some(o) = ctx.require_object(item, &item_ptr) else {
+                    ok = false;
+                    continue;
+                };
+                ctx.check_closed_keys(o, &item_ptr, &["namespace", "service", "port", "path"]);
+                let namespace = ctx.require_formatted_string(
+                    o,
+                    &item_ptr,
+                    "namespace",
+                    is_dns_label,
+                    "schema",
+                    "must be a valid DNS label (1..=63)",
+                );
+                let service = ctx.require_formatted_string(
+                    o,
+                    &item_ptr,
+                    "service",
+                    |s| validate_rfc1035_label(s, MAX_APPLICATION_SERVICE_NAME_LEN).is_ok(),
+                    "schema",
+                    "must be a 1..=59 character RFC 1035 label starting with [a-z]",
+                );
+                let port = ctx.require_port(o, &item_ptr, "port");
+                let path = ctx.require_formatted_string(
+                    o,
+                    &item_ptr,
+                    "path",
+                    is_application_path,
+                    "schema",
+                    "must start and end with `/`, hold only URL-safe segments without `.`/`..`, and not start with `/oauth2/`",
+                );
+                if let (Some(namespace), Some(service), Some(port), Some(path)) =
+                    (namespace, service, port, path)
+                {
+                    if !services.insert(service.clone()) {
+                        ctx.err_val(
+                            &join_pointer(&item_ptr, "service"),
+                            "schema-duplicate-item",
+                            "schema",
+                            format!("duplicate application service `{service}`"),
+                        );
+                        ok = false;
+                    }
+                    if !paths.insert(path.clone()) {
+                        ctx.err_val(
+                            &join_pointer(&item_ptr, "path"),
+                            "schema-duplicate-item",
+                            "schema",
+                            format!("duplicate application path `{path}`"),
+                        );
+                        ok = false;
+                    }
+                    apps.push(ApplicationSpec {
+                        namespace,
+                        service,
+                        port,
+                        path,
+                    });
+                } else {
+                    ok = false;
+                }
+            }
+        }
+        Some(_) => {
+            ctx.err_val(
+                ptr,
+                "schema-empty-collection",
+                "schema",
+                "`/stream/applications` must contain at least 1 item(s)",
+            );
+            ok = false;
+        }
+        None => {
+            ctx.err_val(
+                ptr,
+                "schema-invalid-type",
+                "schema",
+                "`/stream/applications` must be a list",
+            );
+            ok = false;
+        }
+    }
+    let rptr = "/stream/applicationRoles";
+    let mut roles = Vec::new();
+    match roles_val.as_array() {
+        Some(arr) if !arr.is_empty() => {
+            for (idx, item) in arr.iter().enumerate() {
+                let item_ptr = join_index(rptr, idx);
+                match item.as_str() {
+                    Some(r) if is_dns_label(r) && !roles.iter().any(|x: &String| x == r) => {
+                        roles.push(r.to_owned());
+                    }
+                    _ => {
+                        ctx.err_val(
+                            &item_ptr,
+                            "schema-invalid-format",
+                            "schema",
+                            format!("`{item_ptr}` must be a unique DNS label"),
+                        );
+                        ok = false;
+                    }
+                }
+            }
+        }
+        Some(_) => {
+            ctx.err_val(
+                rptr,
+                "schema-empty-collection",
+                "schema",
+                "`/stream/applicationRoles` must contain at least 1 item(s)",
+            );
+            ok = false;
+        }
+        None => {
+            ctx.err_val(
+                rptr,
+                "schema-invalid-type",
+                "schema",
+                "`/stream/applicationRoles` must be a list",
+            );
+            ok = false;
+        }
+    }
+    if ok { Some((apps, roles)) } else { None }
+}
+
+/// `stream.applications[].path`: `/`-delimited URL-safe segments, never `.` or `..`, never under `/oauth2/`.
+fn is_application_path(s: &str) -> bool {
+    if s == "/" {
+        return true;
+    }
+    s.len() <= 256
+        && s.starts_with('/')
+        && s.ends_with('/')
+        && !s.starts_with("/oauth2/")
+        && s[1..s.len() - 1].split('/').all(|seg| {
+            !seg.is_empty()
+                && !seg.starts_with('.')
+                && seg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-'))
+        })
 }
 
 fn validate_stream_delivery(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<StreamDeliverySpec> {
@@ -2797,7 +2996,13 @@ fn validate_entry(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<EntrySpec> 
     ctx.check_closed_keys(
         obj,
         p,
-        &["gateway", "dataPlaneNamespace", "podSelector", "domain"],
+        &[
+            "gateway",
+            "dataPlaneNamespace",
+            "podSelector",
+            "domain",
+            "appDomain",
+        ],
     );
     let gateway = ctx.require_formatted_string(
         obj,
@@ -2824,11 +3029,31 @@ fn validate_entry(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<EntrySpec> 
         "schema",
         "must be a qualified DNS domain bounded at 214 characters",
     );
+    let app_domain = match obj.get("appDomain") {
+        Some(v) => {
+            let ap = join_pointer(p, "appDomain");
+            match ctx.as_string(v, &ap) {
+                Some(s) if is_entry_domain(&s) => Some(s),
+                Some(_) => {
+                    ctx.err_val(
+                        &ap,
+                        "schema-invalid-format",
+                        "schema",
+                        format!("`{ap}` must be a qualified DNS domain bounded at 214 characters"),
+                    );
+                    return None;
+                }
+                None => return None,
+            }
+        }
+        None => None,
+    };
     Some(EntrySpec {
         gateway: gateway?,
         data_plane_namespace: data_plane_namespace?,
         pod_selector: pod_selector?,
         domain: domain?,
+        app_domain,
     })
 }
 
@@ -3092,7 +3317,14 @@ fn validate_ring_pin(ctx: &mut ValidatorCtx<'_>, val: &Value, pointer: &str) -> 
         ctx.check_closed_keys(
             iobj,
             &ip,
-            &["vcluster", "kubernetes", "coredns", "rewriteHosts", "snapshot"],
+            &[
+                "vcluster",
+                "kubernetes",
+                "coredns",
+                "rewriteHosts",
+                "snapshot",
+                "oauth2Proxy",
+            ],
         );
         let vcluster = ctx.require_formatted_string(
             iobj,
@@ -3140,12 +3372,14 @@ fn validate_ring_pin(ctx: &mut ValidatorCtx<'_>, val: &Value, pointer: &str) -> 
         };
         let rewrite_hosts = optional_pinned("rewriteHosts")?;
         let snapshot = optional_pinned("snapshot")?;
+        let oauth2_proxy = optional_pinned("oauth2Proxy")?;
         Some(RingImages {
             vcluster: vcluster?,
             kubernetes: kubernetes?,
             coredns: coredns?,
             rewrite_hosts,
             snapshot,
+            oauth2_proxy,
         })
     });
 

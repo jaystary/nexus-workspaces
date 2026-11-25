@@ -460,6 +460,10 @@
             },
             "domain": {
               "$ref": "#/$defs/entryDomain"
+            },
+            "appDomain": {
+              "$ref": "#/$defs/entryDomain",
+              "description": "Optional domain under which a Stream's applications are opened at https://<stream>.<appDomain> (SPEC.md section 5.9); without it check refuses every declared application."
             }
           }
         },
@@ -1384,6 +1388,10 @@
             },
             "snapshot": {
               "$ref": "#/$defs/pinnedImageRef"
+            },
+            "oauth2Proxy": {
+              "$ref": "#/$defs/pinnedImageRef",
+              "description": "Optional oauth2-proxy image of a Stream's application login proxy; required by check for every ring that carries a Stream with applications (SPEC.md section 5.9)."
             }
           }
         }

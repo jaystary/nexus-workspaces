@@ -1,4 +1,4 @@
-# Feature: WS6
+# Feature: WS6, WS-UX-2
 """Host proof of the identity adapter (issue #17, U5 on the host; SPEC.md sections 5.7, 7.1).
 
 Against a cluster-admin host that runs the base composition, described by a host file, it sets
@@ -10,8 +10,10 @@ exchanges. A person's way in (SPEC.md sections 5.7, 5.8): a synthetic user in th
 access group gets a kubeconfig from the connect page and lists the Stream's namespaces, one outside
 gets 404 for that kubeconfig and 403 at the Stream's API; for this the controller also runs its
 RBAC loop and connect page behind oauth2-proxy, and the probe stands in for the installation base
-with the Streams' groups and the connect page's client. The Keycloak admin password reaches only
-the admin pod, through its Secret reference.
+with the Streams' groups and the connect page's client. A Stream's application login client
+(SPEC.md section 5.9, U32): created on the namespace's `applications` label, a person's browser
+login through it, removed with the label. The Keycloak admin password reaches only the admin
+pod, through its Secret reference.
 Everything the probe creates carries its marker label and is removed by `down`, which tries every
 step and lists what is left and what failed; a SIGTERM or SIGHUP runs the teardown too.
 `--plant-fault reuse-off` builds the controller with assertion reuse switched off, and
@@ -175,6 +177,11 @@ class Host:
     @property
     def token_url(self) -> str:
         return f"{self.issuer}/protocol/openid-connect/token"
+
+    @property
+    def app_domain(self) -> str:
+        """`installation.entry.appDomain` of the probe (SPEC.md section 5.9), derived from `entryDomain`."""
+        return f"apps.{self.entry_domain}"
 
     def stream_issuer(self, stream: str) -> str:
         return f"https://sa.{stream}.{self.entry_domain}"
@@ -678,6 +685,7 @@ class Probe:
             "WORKSPACE_CONTROLLER_PROBE_ADDR": "0.0.0.0:8081",
             "WORKSPACE_CONTROLLER_LOG_LEVEL": "info",
             "WORKSPACE_CONTROLLER_ENTRY_DOMAIN": h.entry_domain,
+            "WORKSPACE_CONTROLLER_APP_DOMAIN": h.app_domain,
             "WORKSPACE_CONTROLLER_IDENTITY_ADMIN_URL": f"{h.kc_url}/admin/realms/{h.realm}",
             "WORKSPACE_CONTROLLER_IDENTITY_ISSUER": h.issuer,
             "WORKSPACE_CONTROLLER_IDENTITY_CLIENT_ID": CONTROLLER_CLIENT_ID,
@@ -1016,6 +1024,10 @@ class Probe:
         # 1a. A person's way in, through the login client the controller just registered.
         self.prove_people()
 
+        # 1b. Applications (SPEC.md section 5.9, U32): the namespace label makes the controller
+        # create `stream-<b>-apps`; a person logs in through it and its removal removes the client.
+        self.prove_applications(b)
+
         # 2. Workloads inside the virtual clusters. The second Stream holds the Role that lets its
         # workload request a token for its own service account; its reuse pod starts now.
         for s in h.streams:
@@ -1122,6 +1134,43 @@ class Probe:
             if str(rec.get("level", "")).upper() in ("ERROR", "WARN"):
                 errors.append({k: rec.get("fields", rec).get(k) for k in ("event", "error_code", "detail", "stream")})
         self.record("controller log over the run", True, events=events, warningsAndErrors=errors[:20])
+
+    def prove_applications(self, stream: str) -> None:
+        h = self.h
+        client_id = f"{Host.client_id(stream)}-apps"
+        redirect = f"https://{stream}.{h.app_domain}/oauth2/callback"
+        # The group `prove_people` made for this Stream's access mode, the application's one role.
+        group = f"/{h.installation}/{stream}/{h.access(stream)}"
+
+        def apps_client() -> dict[str, Any] | None:
+            return self.admin("apps_state", {"realm": h.realm, "clientId": client_id})["client"]
+
+        kubectl("label", "ns", Host.stream_ns(stream), f"{h.label_prefix}/applications=true", "--overwrite")
+        client = wait_for(f"the controller's {client_id}", apps_client, SETTLE_SECONDS)
+        self.record(
+            "applications: the controller created the public PKCE client with only the Stream's callback",
+            client == {
+                "publicClient": True, "standardFlowEnabled": True, "directAccessGrantsEnabled": False,
+                "redirectUris": [redirect], "role": "app-login", "pkceMethod": "S256",
+                "mappers": ["app-groups", "app-human"],
+            },
+            client=client,
+        )
+        login = self.admin("person_login", {
+            "realm": h.realm, "clientId": client_id, "redirectUri": redirect, "group": group,
+            "groupClaim": GROUP_CLAIM, "username": f"{h.prefix}-person-{secrets.token_hex(3)}",
+        })
+        claims = login.get("claims") or {}
+        self.record(
+            "applications: a person logs in through the client with the proxy's fixed secret; the token names the person's group, human, 900 s, and no Stream or kernel audience",
+            login.get("ok") is True and login.get("tokenStatus") == 200 and claims.get("azp") == client_id
+            and group in (claims.get("groups") or []) and claims.get("human") is True and claims.get("lifetime") == 900
+            and Host.client_id(stream) not in claims.get("aud", []),
+            result=login,
+        )
+        kubectl("label", "ns", Host.stream_ns(stream), f"{h.label_prefix}/applications-")
+        wait_for(f"{client_id} removed with the declaration", lambda: apps_client() is None, SETTLE_SECONDS)
+        self.record("applications: removing the declaration removed the client", apps_client() is None)
 
     def rotation(self, stream: str, before: list[str]) -> list[str]:
         """Rotates the Stream's signing key and returns the key ids left. Right after each step a

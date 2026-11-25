@@ -54,11 +54,12 @@ use workspace_controller::identity::{
     ATTR_STANDARD_TOKEN_EXCHANGE_ALLOW_EXPIRATION_AFTER_SUBJECT,
     ATTR_STANDARD_TOKEN_EXCHANGE_ENABLED, ATTR_STANDARD_TOKEN_EXCHANGE_REFRESH_ENABLED,
     ATTR_USE_LIGHTWEIGHT_ACCESS_TOKEN, ATTR_USE_REFRESH_TOKENS, ATTR_WORKSPACE_CLIENT_ROLE,
-    CLIENT_ROLE_HUMAN_LOGIN, CLIENT_ROLE_KERNEL_EXCHANGE, DEFAULT_GROUP_CLAIM,
-    DEFAULT_LOGIN_REDIRECT_URIS, IdentityAdapter, IdentityError, IdentityLeaderWorker,
-    IdentityReconciler, IdentityReconcilerConfig, IdentityTrigger,
+    CLIENT_ROLE_APP_LOGIN, CLIENT_ROLE_HUMAN_LOGIN, CLIENT_ROLE_KERNEL_EXCHANGE,
+    DEFAULT_GROUP_CLAIM, DEFAULT_LOGIN_REDIRECT_URIS, IdentityAdapter, IdentityError,
+    IdentityLeaderWorker, IdentityReconciler, IdentityReconcilerConfig, IdentityTrigger,
     KERNEL_EXCHANGE_ACCESS_TOKEN_LIFESPAN_SECS, KeycloakAdapterConfig, KeycloakIdentityAdapter,
     LOGIN_ACCESS_TOKEN_LIFESPAN_SECS, LOGIN_DEFAULT_CLIENT_SCOPE, LOGIN_PKCE_METHOD,
+    MAPPER_APP_GROUPS, MAPPER_APP_HUMAN, MAPPER_APP_KERNEL_EXCHANGE_AUDIENCE,
     MAPPER_KERNEL_AUDIENCE, MAPPER_KERNEL_HUMAN, MAPPER_KERNEL_ROLES, MAPPER_STREAM_AUDIENCE,
     MAPPER_STREAM_GROUPS, MAPPER_STREAM_HUMAN, PublicJwks, RFC7523_JWT_BEARER_ASSERTION_TYPE,
     RFC8693_ACCESS_TOKEN_TYPE, RFC8693_TOKEN_EXCHANGE_GRANT_TYPE, ReconcileAction,
@@ -5406,14 +5407,14 @@ async fn live_vcluster_jwks_sandbox_verifier() {
     let issuer = StreamSaIssuer::for_stream(&stream, "streams.sandbox.example.org").unwrap();
     assert_eq!(
         adapter
-            .upsert_stream_client_jwks(&stream, &issuer, &jwks, false)
+            .upsert_stream_client_jwks(&stream, &issuer, &jwks, false, false)
             .await
             .unwrap(),
         UpsertOutcome::Created
     );
     assert_eq!(
         adapter
-            .upsert_stream_client_jwks(&stream, &issuer, &jwks, false)
+            .upsert_stream_client_jwks(&stream, &issuer, &jwks, false, false)
             .await
             .unwrap(),
         UpsertOutcome::Unchanged
@@ -6425,5 +6426,336 @@ async fn keycloak_live_registers_rotates_removes_and_refuses_foreign_assertions(
     );
     assert_eq!(kc.present_assertion("stream-beta", &mint_b()).await.0, 200);
 
+    let _ = fs::remove_dir_all(sa_path.parent().unwrap());
+}
+
+/// `SPEC.md` §§5.7, 5.9 (`#122`): `stream-<name>-apps` exists exactly while the Stream declares
+/// applications, carries only `https://<stream>.<entry.appDomain>/oauth2/callback` and its mappers
+/// (`aud: stream-<name>-kernel` only while the kernel client exists), is repaired on drift,
+/// removed with the declaration or on detach, and a foreign client of that name is refused.
+#[tokio::test]
+async fn app_login_client_created_repaired_removed_and_foreign_refused() {
+    let ctrl_key = TestRsaKeypair::from_prime_offsets("ctrl-apps", KEY_PAIR_CONTROLLER);
+    let key_a = TestRsaKeypair::from_prime_offsets("apps-alpha-k1", KEY_PAIR_STREAM_A_V1);
+    let host_issuer = "https://kubernetes.default.svc.cluster.local";
+    let entry_domain = "streams.nordwerk.example.org";
+    let app_domain = "apps.nordwerk.example.org";
+
+    let server = MockKeycloakServer::start(
+        "nordwerk-apps",
+        "workspace-controller-apps",
+        &ctrl_key,
+        host_issuer,
+        false,
+    )
+    .await;
+    let ctrl_jwt =
+        make_controller_sa_jwt(&ctrl_key, host_issuer, &server.realm_issuer(), "apps-0001");
+    let sa_path = write_temp_sa_token("ws-ux2-apps", &ctrl_jwt);
+
+    let alpha = StreamName::parse("alpha").unwrap();
+    let fetcher = MapJwksFetcher::default();
+    fetcher.set_keys("alpha", &[&key_a]);
+    fetcher.set_keys("alpha-apps", &[&key_a]);
+    fetcher.set_keys("foreign", &[&key_a]);
+
+    let mut cfg = server.adapter_config(sa_path.clone(), StreamClientIdTemplate::default());
+    cfg.kernel_audience = Some("nordwerk-kernel-api".to_owned());
+    cfg.app_domain = Some(app_domain.to_owned());
+    let reconciler = IdentityReconciler::new(
+        IdentityReconcilerConfig::new(entry_domain).unwrap(),
+        fetcher.clone(),
+        KeycloakIdentityAdapter::new(cfg).unwrap(),
+    );
+    let reconcile = |target: StreamIdentityTarget| {
+        let reconciler = &reconciler;
+        async move { reconciler.reconcile_stream(&target).await }
+    };
+    let mapper_names = |client: &Map<String, Value>| -> BTreeSet<String> {
+        client["protocolMappers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    // 1. Without applications no `-apps` client exists.
+    reconcile(StreamIdentityTarget::new(alpha.clone(), Lifecycle::Active))
+        .await
+        .unwrap();
+    assert!(
+        server
+            .get_client_by_client_id("stream-alpha-apps")
+            .is_none()
+    );
+
+    // 2. Declared applications with the kernel: exactly the callback, public, three mappers.
+    let with_apps = || {
+        StreamIdentityTarget::new(alpha.clone(), Lifecycle::Active)
+            .with_uses_kernel(true)
+            .with_applications(true)
+    };
+    reconcile(with_apps()).await.unwrap();
+    let apps = server.get_client_by_client_id("stream-alpha-apps").unwrap();
+    assert_eq!(
+        apps["redirectUris"],
+        json!(["https://alpha.apps.nordwerk.example.org/oauth2/callback"])
+    );
+    assert_eq!(apps["publicClient"], true);
+    assert_eq!(apps["directAccessGrantsEnabled"], false);
+    assert_eq!(
+        apps["attributes"][ATTR_WORKSPACE_CLIENT_ROLE],
+        CLIENT_ROLE_APP_LOGIN
+    );
+    assert_eq!(
+        mapper_names(&apps),
+        BTreeSet::from([
+            MAPPER_APP_GROUPS.to_owned(),
+            MAPPER_APP_HUMAN.to_owned(),
+            MAPPER_APP_KERNEL_EXCHANGE_AUDIENCE.to_owned(),
+        ])
+    );
+    let aud_mapper = apps["protocolMappers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == MAPPER_APP_KERNEL_EXCHANGE_AUDIENCE)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        aud_mapper["config"]["included.custom.audience"],
+        "stream-alpha-kernel"
+    );
+    assert_eq!(aud_mapper["config"]["id.token.claim"], "false");
+    assert!(!server.metrics().saw_secret_field_in_client_write);
+
+    // Idempotent: a second pass writes nothing.
+    let before = server.metrics();
+    assert_eq!(
+        reconcile(with_apps()).await.unwrap().action,
+        ReconcileAction::Unchanged
+    );
+    let after = server.metrics();
+    assert_eq!(
+        (
+            after.admin_creates,
+            after.admin_updates,
+            after.mapper_creates
+        ),
+        (
+            before.admin_creates,
+            before.admin_updates,
+            before.mapper_creates
+        )
+    );
+
+    // 3. Drift (a widened redirect URI, a dropped mapper) is repaired.
+    server.mutate_client_by_client_id("stream-alpha-apps", |c| {
+        c.insert(
+            "redirectUris".to_owned(),
+            json!(["https://*.apps.nordwerk.example.org/*"]),
+        );
+        let mappers = c
+            .get_mut("protocolMappers")
+            .unwrap()
+            .as_array_mut()
+            .unwrap();
+        mappers.retain(|m| m["name"] != MAPPER_APP_HUMAN);
+    });
+    assert_eq!(
+        reconcile(with_apps()).await.unwrap().action,
+        ReconcileAction::Updated
+    );
+    let repaired = server.get_client_by_client_id("stream-alpha-apps").unwrap();
+    assert_eq!(
+        repaired["redirectUris"],
+        json!(["https://alpha.apps.nordwerk.example.org/oauth2/callback"])
+    );
+    assert!(mapper_names(&repaired).contains(MAPPER_APP_HUMAN));
+
+    // 4. Without the kernel the exchange audience goes away.
+    reconcile(StreamIdentityTarget::new(alpha.clone(), Lifecycle::Active).with_applications(true))
+        .await
+        .unwrap();
+    let no_kernel = server.get_client_by_client_id("stream-alpha-apps").unwrap();
+    assert!(!mapper_names(&no_kernel).contains(MAPPER_APP_KERNEL_EXCHANGE_AUDIENCE));
+
+    // 5. Sleeping keeps it; removing the applications removes only `-apps`.
+    reconcile(
+        StreamIdentityTarget::new(alpha.clone(), Lifecycle::Sleeping).with_applications(true),
+    )
+    .await
+    .unwrap();
+    assert!(
+        server
+            .get_client_by_client_id("stream-alpha-apps")
+            .is_some()
+    );
+    reconcile(StreamIdentityTarget::new(alpha.clone(), Lifecycle::Active))
+        .await
+        .unwrap();
+    assert!(
+        server
+            .get_client_by_client_id("stream-alpha-apps")
+            .is_none()
+    );
+    assert!(
+        server
+            .get_client_by_client_id("stream-alpha-login")
+            .is_some()
+    );
+
+    // 6. A sibling Stream `alpha-apps` keeps its workload client while `alpha` has no
+    //    applications, and detaching `alpha` leaves it alone.
+    let sibling = StreamName::parse("alpha-apps").unwrap();
+    reconcile(StreamIdentityTarget::new(
+        sibling.clone(),
+        Lifecycle::Active,
+    ))
+    .await
+    .unwrap();
+    reconcile(StreamIdentityTarget::new(alpha.clone(), Lifecycle::Active))
+        .await
+        .unwrap();
+    assert_eq!(
+        server.get_client_by_client_id("stream-alpha-apps").unwrap()["attributes"]["workspace.stream"],
+        "alpha-apps"
+    );
+    assert_eq!(
+        reconcile(with_apps()).await.unwrap_err().code(),
+        "identity-ownership-conflict",
+        "the sibling's workload client is never taken over as alpha's application client"
+    );
+    reconcile(StreamIdentityTarget::new(
+        alpha.clone(),
+        Lifecycle::Detached,
+    ))
+    .await
+    .unwrap();
+    assert!(
+        server
+            .get_client_by_client_id("stream-alpha-apps")
+            .is_some()
+    );
+    reconcile(StreamIdentityTarget::new(sibling, Lifecycle::Detached))
+        .await
+        .unwrap();
+
+    // 7. Detach removes `-apps` with the other clients.
+    reconcile(with_apps()).await.unwrap();
+    assert!(
+        server
+            .get_client_by_client_id("stream-alpha-apps")
+            .is_some()
+    );
+    assert_eq!(
+        reconcile(StreamIdentityTarget::new(
+            alpha.clone(),
+            Lifecycle::Detached
+        ))
+        .await
+        .unwrap()
+        .action,
+        ReconcileAction::Deleted
+    );
+    assert!(
+        server
+            .get_client_by_client_id("stream-alpha-apps")
+            .is_none()
+    );
+
+    // 8. A foreign `stream-foreign-apps` is refused with no write, on upsert and on detach.
+    let mut foreign = Map::new();
+    foreign.insert("id".to_owned(), json!("foreign-apps-uuid"));
+    foreign.insert("clientId".to_owned(), json!("stream-foreign-apps"));
+    foreign.insert("publicClient".to_owned(), json!(true));
+    server.insert_preexisting_client("foreign-apps-uuid", foreign);
+    let foreign_stream = StreamName::parse("foreign").unwrap();
+    let before = server.metrics();
+    assert_eq!(
+        reconcile(
+            StreamIdentityTarget::new(foreign_stream.clone(), Lifecycle::Active)
+                .with_applications(true)
+        )
+        .await
+        .unwrap_err()
+        .code(),
+        "identity-ownership-conflict"
+    );
+    assert_eq!(
+        reconcile(StreamIdentityTarget::new(
+            foreign_stream,
+            Lifecycle::Detached
+        ))
+        .await
+        .unwrap_err()
+        .code(),
+        "identity-ownership-conflict"
+    );
+    let after = server.metrics();
+    assert_eq!(
+        (after.admin_creates, after.admin_deletes, after.idp_creates),
+        (
+            before.admin_creates,
+            before.admin_deletes,
+            before.idp_creates
+        )
+    );
+    assert!(server.get_client_by_client_id("stream-foreign").is_none());
+
+    let _ = fs::remove_dir_all(sa_path.parent().unwrap());
+}
+
+/// An installation without `entry.appDomain` refuses to reconcile a Stream that declares
+/// applications instead of creating a client without a redirect URI (`SPEC.md` §5.9).
+#[tokio::test]
+async fn app_login_client_without_app_domain_fails_closed() {
+    let ctrl_key = TestRsaKeypair::from_prime_offsets("ctrl-apps-nd", KEY_PAIR_CONTROLLER);
+    let key_a = TestRsaKeypair::from_prime_offsets("apps-nd-k1", KEY_PAIR_STREAM_A_V1);
+    let host_issuer = "https://kubernetes.default.svc.cluster.local";
+    let server = MockKeycloakServer::start(
+        "nordwerk-apps-nd",
+        "workspace-controller-apps-nd",
+        &ctrl_key,
+        host_issuer,
+        false,
+    )
+    .await;
+    let ctrl_jwt =
+        make_controller_sa_jwt(&ctrl_key, host_issuer, &server.realm_issuer(), "apps-nd-1");
+    let sa_path = write_temp_sa_token("ws-ux2-apps-nd", &ctrl_jwt);
+    let fetcher = MapJwksFetcher::default();
+    fetcher.set_keys("alpha", &[&key_a]);
+    let reconciler = IdentityReconciler::new(
+        IdentityReconcilerConfig::new("streams.nordwerk.example.org").unwrap(),
+        fetcher,
+        KeycloakIdentityAdapter::new(
+            server.adapter_config(sa_path.clone(), StreamClientIdTemplate::default()),
+        )
+        .unwrap(),
+    );
+    let alpha = StreamName::parse("alpha").unwrap();
+    let err = reconciler
+        .reconcile_stream(
+            &StreamIdentityTarget::new(alpha, Lifecycle::Active).with_applications(true),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            IdentityError::InvalidConfig {
+                field: "appDomain",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert!(
+        server
+            .get_client_by_client_id("stream-alpha-apps")
+            .is_none()
+    );
     let _ = fs::remove_dir_all(sa_path.parent().unwrap());
 }

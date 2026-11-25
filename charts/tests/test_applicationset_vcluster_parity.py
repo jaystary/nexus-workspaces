@@ -386,6 +386,35 @@ class ApplicationSetVClusterParityTests(unittest.TestCase):
                 )
                 self.assertEqual(vc_vals["sync"]["toHost"]["pods"]["rewriteHosts"], {"enabled": False})
 
+        # 5. Declared applications (SPEC.md section 5.9): one toHost entry `app-<service>` per application
+        #    after the offers, with and without offers, in the ApplicationSet exactly as in the chart.
+        apps = [
+            {"namespace": "lager", "service": "lager-ui", "port": 8081, "path": "/"},
+            {"namespace": "lager", "service": "lager-bff", "port": 8082, "path": "/api/"},
+        ]
+        for label, keep_offers in (("apps-with-offers", True), ("apps-only", False)):
+            apps_stream = copy.deepcopy(nw_base_stream)
+            apps_stream["stream"]["applications"] = copy.deepcopy(apps)
+            apps_stream["stream"]["applicationRoles"] = ["planung"]
+            if not keep_offers:
+                apps_stream["stream"]["offers"] = []
+            with self.subTest(applications=label):
+                vc_vals = self._assert_exact_parity(
+                    case_label=label,
+                    appset=nw_appset,
+                    inst_doc=nw_inst,
+                    stream_doc=apps_stream,
+                    stream_filename="lagerplanung.yaml",
+                    run_boundary_audit=False,
+                )
+                self.assertEqual(
+                    vc_vals["networking"]["replicateServices"]["toHost"][-2:],
+                    [
+                        {"from": "lager/lager-ui", "to": "app-lager-ui"},
+                        {"from": "lager/lager-bff", "to": "app-lager-bff"},
+                    ],
+                )
+
         with self.subTest(ring="float-1.0"):
             float_stream = copy.deepcopy(nw_base_stream)
             float_stream["stream"]["ring"] = 1.0

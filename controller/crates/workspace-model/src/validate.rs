@@ -772,6 +772,37 @@ fn check_rings_and_u18(
             );
         }
 
+        // An application is opened at `<stream>.<entry.appDomain>` through a login proxy from the ring's
+        // `images.oauth2Proxy` (SPEC.md section 5.9): without either the boundary chart has nothing to render.
+        if !hs.applications.is_empty() {
+            if head_inst.doc.installation.entry.app_domain.is_none() {
+                push_head(
+                    findings,
+                    &h_entry.loaded,
+                    "/stream/applications",
+                    "applications-without-app-domain",
+                    "schema",
+                    format!(
+                        "Stream `{}` declares applications, but `installation.entry.appDomain` is not set",
+                        hs.name
+                    ),
+                );
+            }
+            if h_pin.images.oauth2_proxy.is_none() {
+                push_head(
+                    findings,
+                    &h_entry.loaded,
+                    "/stream/ring",
+                    "applications-ring-without-oauth2-proxy-image",
+                    "schema",
+                    format!(
+                        "Stream `{}` declares applications on ring `{}`, which declares no `images.oauth2Proxy`",
+                        hs.name, hs.ring
+                    ),
+                );
+            }
+        }
+
         if let (Some(base_inst), Some(b_entry)) = (
             base.installation.as_ref(),
             base_by_name.get(hs.name.as_str()),

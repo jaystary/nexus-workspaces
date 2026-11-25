@@ -2206,5 +2206,336 @@ class BoundaryAndVClusterValuesTests(unittest.TestCase):
         self.assertIn("1..=253 characters", str(ctx.exception))
 
 
+
+# Feature: WS-UX-2 (`#122`, SPEC.md section 5.9): applications opened in a browser.
+OAUTH2_PROXY_IMAGE = (
+    "registry.nordwerk.example.org/mirror/oauth2-proxy/oauth2-proxy:v7.15.6"
+    "@sha256:c3415e8660af553f5e18f5d90db050614c02493c0ac6260ac59442f6d9b12048"
+)
+APP_DOMAIN = "apps.nordwerk.example.org"
+APP_UI = {"namespace": "lager", "service": "lager-ui", "port": 8081, "path": "/"}
+APP_BFF = {"namespace": "lager", "service": "lager-bff", "port": 8082, "path": "/api/"}
+NORDWERK_PREFIX = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "installation.yaml").read_text(encoding="utf-8"))[
+    "installation"
+]["labelPrefix"]
+APP_PROXY_LABELS = {
+    "app.kubernetes.io/name": "app-login",
+    "app.kubernetes.io/instance": "vc-lagerplanung",
+    f"{NORDWERK_PREFIX}/component": "app-login",
+}
+
+
+def _app_objects(apps: list[dict[str, Any]]) -> set[tuple[str, str]]:
+    """The objects section 5.9 adds for `apps` (no CA ConfigMap: nordwerk declares no private CA)."""
+    objs = {
+        ("Deployment", "app-login"),
+        ("Service", "app-login"),
+        ("HTTPRoute", "app-login"),
+        ("NetworkPolicy", "allow-app-login-ingress"),
+        ("NetworkPolicy", "allow-app-login-egress"),
+        ("CiliumNetworkPolicy", "allow-app-login-cni-egress"),
+    }
+    objs.update(("NetworkPolicy", f"allow-app-{a['service']}") for a in apps)
+    return objs if apps else set()
+
+
+def _app_reach_violations(
+    docs: list[dict[str, Any]], inst: dict[str, Any], declared: dict[str, set[int]]
+) -> list[str]:
+    """Every NetworkPolicy path from the entry data plane or the login proxy to a Stream workload pod
+    must end at a declared `(namespace, port)`; the entry reaches only the proxy on 4180."""
+    violations: list[str] = []
+    entry_ns = inst["entry"]["dataPlaneNamespace"]
+    identity_port = inst["identity"]["port"]
+
+    def is_proxy_peer(peer: dict[str, Any]) -> bool:
+        return peer.get("podSelector", {}).get("matchLabels") == APP_PROXY_LABELS
+
+    def is_entry_peer(peer: dict[str, Any]) -> bool:
+        return peer.get("namespaceSelector", {}).get("matchLabels", {}).get("kubernetes.io/metadata.name") == entry_ns
+
+    for doc in docs:
+        if doc.get("kind") != "NetworkPolicy":
+            continue
+        name = doc["metadata"]["name"]
+        spec = doc.get("spec", {})
+        selected = spec.get("podSelector", {}).get("matchLabels", {})
+        workload_ns = selected.get("vcluster.loft.sh/namespace")
+        selects_workloads = "vcluster.loft.sh/managed-by" in selected
+        for rule in spec.get("ingress", []) or []:
+            peers = rule.get("from", [])
+            ports = {p.get("port") for p in rule.get("ports", []) or []}
+            if any(is_entry_peer(p) for p in peers):
+                if selected != APP_PROXY_LABELS and name != "allow-control-plane-ingress":
+                    violations.append(f"ENTRY_REACHES_BEYOND_PROXY {name}")
+                if selected == APP_PROXY_LABELS and ports != {4180}:
+                    violations.append(f"ENTRY_PROXY_PORTS {name}: {sorted(ports)}")
+            if selects_workloads and any(is_proxy_peer(p) for p in peers):
+                allowed = declared.get(str(workload_ns), set())
+                if not ports or not ports <= allowed:
+                    violations.append(f"PROXY_INGRESS_UNDECLARED_PORT {name}: {sorted(p for p in ports if p)}")
+        if selected == APP_PROXY_LABELS:
+            for rule in spec.get("egress", []) or []:
+                ports = {p.get("port") for p in rule.get("ports", []) or []}
+                for peer in rule.get("to", []):
+                    sel = peer.get("podSelector", {}).get("matchLabels", {})
+                    if "vcluster.loft.sh/namespace" in sel:
+                        allowed = declared.get(sel["vcluster.loft.sh/namespace"], set())
+                        if not ports or not ports <= allowed:
+                            violations.append(f"PROXY_EGRESS_UNDECLARED_PORT {name}: {sorted(p for p in ports if p)}")
+                    elif ports != {identity_port}:
+                        violations.append(f"PROXY_EGRESS_NOT_IDENTITY {name}: {sorted(p for p in ports if p)}")
+    return violations
+
+
+class ApplicationsRenderTests(unittest.TestCase):
+    """SPEC.md section 5.9 acceptance: one route rule and one network rule per declared application."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.inst_validator = jsonschema.Draft202012Validator(
+            json.loads((SCHEMAS_DIR / "installation.schema.json").read_text(encoding="utf-8"))
+        )
+        cls.stream_validator = jsonschema.Draft202012Validator(
+            json.loads((SCHEMAS_DIR / "stream.schema.json").read_text(encoding="utf-8"))
+        )
+
+    def _docs(self, apps: list[dict[str, Any]], lifecycle: str = "active") -> tuple[dict[str, Any], dict[str, Any]]:
+        inst_doc = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "installation.yaml").read_text(encoding="utf-8"))
+        inst_doc["installation"]["entry"]["appDomain"] = APP_DOMAIN
+        for ring in inst_doc["installation"]["rings"].values():
+            ring["images"]["oauth2Proxy"] = OAUTH2_PROXY_IMAGE
+        stream_doc = yaml.safe_load(
+            (FIXTURES_DIR / "nordwerk" / "streams" / "lagerplanung.yaml").read_text(encoding="utf-8")
+        )
+        stream_doc["stream"]["lifecycle"] = lifecycle
+        if apps:
+            stream_doc["stream"]["applications"] = copy.deepcopy(apps)
+            stream_doc["stream"]["applicationRoles"] = ["planung"]
+        return inst_doc, stream_doc
+
+    def _render(self, inst_doc: dict[str, Any], stream_doc: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        with tempfile.TemporaryDirectory() as tmp:
+            inst_p = Path(tmp) / "installation.yaml"
+            stream_p = Path(tmp) / "stream.yaml"
+            inst_p.write_text(yaml.safe_dump(inst_doc, sort_keys=False), encoding="utf-8")
+            stream_p.write_text(yaml.safe_dump(stream_doc, sort_keys=False), encoding="utf-8")
+            _, docs = render_boundary([inst_p, stream_p], release_name="vc-lagerplanung")
+            _, vals = render_vcluster_values([inst_p, stream_p], release_name="vc-lagerplanung")
+        return docs, vals
+
+    def _render_apps(self, apps: list[dict[str, Any]], lifecycle: str = "active") -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        inst_doc, stream_doc = self._docs(apps, lifecycle)
+        self.assertEqual([e.message for e in self.inst_validator.iter_errors(inst_doc)], [])
+        self.assertEqual([e.message for e in self.stream_validator.iter_errors(stream_doc)], [])
+        return self._render(inst_doc, stream_doc)
+
+    @staticmethod
+    def _by_key(docs: list[dict[str, Any]]) -> dict[tuple[str, str], dict[str, Any]]:
+        return {(d["kind"], d["metadata"]["name"]): d for d in docs}
+
+    def test_applications_one_route_rule_and_one_network_rule_per_application(self) -> None:
+        base_docs, base_vals = self._render_apps([])
+        base = self._by_key(base_docs)
+        inst = self._docs([])[0]["installation"]
+        # appDomain and the proxy image alone render nothing (default deny holds).
+        self.assertEqual(
+            audit_boundary_manifests(base_docs, inst, self._docs([])[1]["stream"], SUPPLY_CHAIN.load_ring_defaults()["ossCompliance"]),
+            [],
+        )
+        self.assertNotIn(f"{NORDWERK_PREFIX}/applications", base[("Namespace", "stream-lagerplanung")]["metadata"]["labels"])
+
+        for apps in ([APP_UI], [APP_UI, APP_BFF]):
+            with self.subTest(apps=[a["service"] for a in apps]):
+                docs, vals = self._render_apps(apps)
+                got = self._by_key(docs)
+                self.assertEqual(set(got) - set(base), _app_objects(apps))
+                self.assertEqual(set(base) - set(got), set())
+                # Everything else is unchanged but the namespace label and the control-plane pod cap.
+                for key, doc in base.items():
+                    if key in (("Namespace", "stream-lagerplanung"), ("ResourceQuota", "control-plane-quota")):
+                        continue
+                    self.assertEqual(got[key], doc, f"{key} changed")
+                self.assertEqual(
+                    got[("Namespace", "stream-lagerplanung")]["metadata"]["labels"][f"{NORDWERK_PREFIX}/applications"],
+                    "true",
+                )
+                self.assertEqual(got[("ResourceQuota", "control-plane-quota")]["spec"]["hard"]["pods"], "5")
+
+                route = got[("HTTPRoute", "app-login")]["spec"]
+                self.assertEqual(route["hostnames"], [f"lagerplanung.{APP_DOMAIN}"])
+                gw_ns, gw_name = inst["entry"]["gateway"].split("/")
+                self.assertEqual(
+                    route["parentRefs"],
+                    [{"group": "gateway.networking.k8s.io", "kind": "Gateway", "namespace": gw_ns, "name": gw_name}],
+                )
+                self.assertEqual(
+                    [r["matches"][0]["path"]["value"] for r in route["rules"]],
+                    ["/oauth2/"] + [a["path"] for a in apps],
+                )
+                for rule in route["rules"]:
+                    self.assertEqual(rule["backendRefs"], [{"name": "app-login", "port": 4180}])
+
+                for app in apps:
+                    self.assertEqual(
+                        got[("NetworkPolicy", f"allow-app-{app['service']}")]["spec"],
+                        {
+                            "podSelector": {
+                                "matchLabels": {
+                                    "vcluster.loft.sh/managed-by": "vc-lagerplanung",
+                                    "vcluster.loft.sh/namespace": app["namespace"],
+                                }
+                            },
+                            "policyTypes": ["Ingress"],
+                            "ingress": [
+                                {
+                                    "from": [
+                                        {
+                                            "podSelector": {
+                                                "matchLabels": APP_PROXY_LABELS,
+                                                "matchExpressions": [
+                                                    {"key": "vcluster.loft.sh/managed-by", "operator": "DoesNotExist"}
+                                                ],
+                                            }
+                                        }
+                                    ],
+                                    "ports": [{"protocol": "TCP", "port": app["port"]}],
+                                }
+                            ],
+                        },
+                    )
+
+                dep = got[("Deployment", "app-login")]["spec"]
+                self.assertEqual(dep["replicas"], 1)
+                pod = dep["template"]["spec"]
+                labels = dep["template"]["metadata"]["labels"]
+                self.assertEqual(labels[f"{NORDWERK_PREFIX}/task"], "betrieb")
+                self.assertFalse(any(k.startswith("vcluster.loft.sh/") for k in labels))
+                self.assertEqual(pod["priorityClassName"], "workspace-control-plane")
+                self.assertEqual(pod["nodeSelector"], inst["pools"]["controlPlane"]["nodeSelector"])
+                self.assertIs(pod["automountServiceAccountToken"], False)
+                ring = inst["rings"]["1"]
+                self.assertEqual([c["image"] for c in pod["initContainers"]], [ring["images"]["vcluster"]])
+                self.assertEqual([c["image"] for c in pod["containers"]], [OAUTH2_PROXY_IMAGE])
+                args = pod["containers"][0]["args"]
+                self.assertIn("--client-id=stream-lagerplanung-apps", args)
+                self.assertIn(f"--redirect-url=https://lagerplanung.{APP_DOMAIN}/oauth2/callback", args)
+                self.assertIn("--allowed-group=/nordwerk/lagerplanung/planung", args)
+                self.assertIn("--pass-access-token=true", args)
+                self.assertEqual(
+                    [a for a in args if a.startswith("--upstream=")],
+                    [
+                        f"--upstream=http://app-{a['service']}.stream-lagerplanung.svc.cluster.local.:{a['port']}{a['path']}"
+                        for a in apps
+                    ],
+                )
+                # No stored secret anywhere in the proxy.
+                blob = yaml.safe_dump(got[("Deployment", "app-login")])
+                self.assertNotIn("secretKeyRef", blob)
+                self.assertNotIn("secretName", blob)
+
+                to_host = vals["networking"]["replicateServices"]["toHost"]
+                self.assertEqual(
+                    to_host[len(to_host) - len(apps):],
+                    [{"from": f"{a['namespace']}/{a['service']}", "to": f"app-{a['service']}"} for a in apps],
+                )
+                self.assertEqual(_app_reach_violations(docs, inst, {"lager": {a["port"] for a in apps}}), [])
+
+    def test_applications_removal_removes_route_rule_and_network_rule(self) -> None:
+        two, _ = self._render_apps([APP_UI, APP_BFF])
+        one, _ = self._render_apps([APP_UI])
+        none, none_vals = self._render_apps([])
+        inst_doc, stream_doc = self._docs([])
+        inst_doc["installation"]["entry"].pop("appDomain")
+        for ring in inst_doc["installation"]["rings"].values():
+            ring["images"].pop("oauth2Proxy")
+        base_docs, base_vals = self._render(inst_doc, stream_doc)
+        two_k, one_k = self._by_key(two), self._by_key(one)
+        self.assertEqual(set(two_k) - set(one_k), {("NetworkPolicy", "allow-app-lager-bff")})
+        self.assertNotIn(
+            "/api/",
+            [r["matches"][0]["path"]["value"] for r in one_k[("HTTPRoute", "app-login")]["spec"]["rules"]],
+        )
+        one_blob = yaml.safe_dump_all(one)
+        self.assertNotIn("lager-bff", one_blob)
+        self.assertNotIn("8082", one_blob)
+        # Removing the last application removes every object of section 5.9: the render equals one
+        # of an installation that never declared applications.
+        self.assertEqual(none, base_docs)
+        self.assertEqual(none_vals, base_vals)
+
+    def test_applications_undeclared_port_stays_closed(self) -> None:
+        docs, _ = self._render_apps([APP_UI])
+        inst = self._docs([])[0]["installation"]
+        declared = {"lager": {8081}}
+        self.assertEqual(_app_reach_violations(docs, inst, declared), [])
+        # Planted faults: each widening of the declared path is refused by the same check.
+        plants = {
+            "extra port on the application rule": lambda d: d["spec"]["ingress"][0]["ports"].append(
+                {"protocol": "TCP", "port": 9090}
+            )
+            if d["metadata"]["name"] == "allow-app-lager-ui"
+            else None,
+            "extra egress port from the proxy": lambda d: d["spec"]["egress"][-1]["ports"].append(
+                {"protocol": "TCP", "port": 9090}
+            )
+            if d["metadata"]["name"] == "allow-app-login-egress"
+            else None,
+            "entry admitted to the proxy on another port": lambda d: d["spec"]["ingress"][0]["ports"].append(
+                {"protocol": "TCP", "port": 8081}
+            )
+            if d["metadata"]["name"] == "allow-app-login-ingress"
+            else None,
+        }
+        for label, plant in plants.items():
+            with self.subTest(plant=label):
+                mutated = copy.deepcopy(docs)
+                for d in mutated:
+                    if d.get("kind") == "NetworkPolicy":
+                        plant(d)
+                self.assertNotEqual(_app_reach_violations(mutated, inst, declared), [], label)
+        with self.subTest(plant="entry admitted to a workload pod"):
+            mutated = copy.deepcopy(docs)
+            rule = next(d for d in mutated if d["metadata"]["name"] == "allow-app-lager-ui")["spec"]["ingress"][0]
+            rule["from"].append(
+                {
+                    "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": inst["entry"]["dataPlaneNamespace"]}},
+                    "podSelector": {"matchLabels": inst["entry"]["podSelector"]},
+                }
+            )
+            self.assertNotEqual(_app_reach_violations(mutated, inst, declared), [])
+
+    def test_applications_follow_lifecycle_and_fail_closed(self) -> None:
+        sleeping, _ = self._render_apps([APP_UI], lifecycle="sleeping")
+        self.assertEqual(self._by_key(sleeping)[("Deployment", "app-login")]["spec"]["replicas"], 0)
+        detached, _ = self._render_apps([APP_UI], lifecycle="detached")
+        self.assertEqual(set(self._by_key(detached)) & _app_objects([APP_UI]), set())
+
+        def must_fail(mutate: Any, needle: str) -> None:
+            inst_doc, stream_doc = self._docs([APP_UI])
+            mutate(inst_doc["installation"], stream_doc["stream"])
+            with self.assertRaises(AssertionError) as ctx:
+                self._render(inst_doc, stream_doc)
+            self.assertIn(needle, str(ctx.exception))
+
+        must_fail(lambda i, s: i["entry"].pop("appDomain"), "appDomain")
+        must_fail(lambda i, s: i["rings"]["1"]["images"].pop("oauth2Proxy"), "oauth2Proxy")
+        must_fail(lambda i, s: s["applications"][0].update(path="/oauth2/x/"), "/oauth2/")
+        must_fail(lambda i, s: s["applications"].append(dict(APP_UI, port=8090, path="/b/")), "repeats")
+        must_fail(lambda i, s: s.pop("applicationRoles"), "applicationRoles")
+
+        # The schemas refuse the same declarations before any render.
+        for label, mutate in (
+            ("path under /oauth2/", lambda s: s["applications"][0].update(path="/oauth2/x/")),
+            ("path without trailing slash", lambda s: s["applications"][0].update(path="/api")),
+            ("applications without roles", lambda s: s.pop("applicationRoles")),
+            ("empty applications", lambda s: s.update(applications=[])),
+        ):
+            with self.subTest(schema=label):
+                _, stream_doc = self._docs([APP_UI])
+                mutate(stream_doc["stream"])
+                self.assertNotEqual(list(self.stream_validator.iter_errors(stream_doc)), [], label)
+
+
 if __name__ == "__main__":
     unittest.main()

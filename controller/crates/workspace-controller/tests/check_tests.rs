@@ -2179,3 +2179,88 @@ fn board_item_form_w43_and_w48_offline_without_a_forge() {
         assert_refused(&pr.run(), "board-labels-equal", "W56");
     }
 }
+
+/// `SPEC.md` sections 4.3 and 5.9 (`#122`): applications need `entry.appDomain` and the ring's
+/// `images.oauth2Proxy`, and malformed declarations are refused.
+#[test]
+fn applications_need_app_domain_and_proxy_image_and_malformed_declarations_are_refused() {
+    const APPS: &str = "  applications:\n    - namespace: lager\n      service: lager-ui\n      port: 8081\n      path: /\n  applicationRoles:\n    - planung\n  ring: 1\n";
+    const PROXY: &str = "        oauth2Proxy: registry.nordwerk.example.org/mirror/oauth2-proxy/oauth2-proxy:v7.15.6@sha256:c3415e8660af553f5e18f5d90db050614c02493c0ac6260ac59442f6d9b12048\n        rewriteHosts:";
+    let codes = |rep: &CheckReport| -> Vec<String> {
+        rep.findings
+            .iter()
+            .filter(|f| f.path == "streams/lagerplanung.yaml" || f.path == "installation.yaml")
+            .map(|f| f.code.clone())
+            .collect()
+    };
+
+    // Without appDomain and without the ring's proxy image: both refused.
+    let pr = PrFixture::from_vocab("nordwerk");
+    pr.replace_in_head("streams/lagerplanung.yaml", "  ring: 1\n", APPS);
+    let rep = pr.run();
+    assert_refused(&rep, "applications-without-app-domain", "schema");
+    assert_refused(
+        &rep,
+        "applications-ring-without-oauth2-proxy-image",
+        "schema",
+    );
+
+    // With both: neither finding, and the Stream file itself is clean.
+    pr.replace_in_head(
+        "installation.yaml",
+        "    domain: streams.nordwerk.example.org\n",
+        "    domain: streams.nordwerk.example.org\n    appDomain: apps.nordwerk.example.org\n",
+    );
+    pr.replace_in_head("installation.yaml", "        rewriteHosts:", PROXY);
+    let rep = pr.run();
+    let found = codes(&rep);
+    assert!(
+        !found
+            .iter()
+            .any(|c| c.starts_with("applications-") || c.starts_with("schema-")),
+        "{rep:?}"
+    );
+
+    // Malformed declarations.
+    for (label, apps, code) in [
+        (
+            "path under /oauth2/",
+            APPS.replace("path: /\n", "path: /oauth2/x/\n"),
+            "schema-invalid-format",
+        ),
+        (
+            "path without trailing slash",
+            APPS.replace("path: /\n", "path: /api\n"),
+            "schema-invalid-format",
+        ),
+        (
+            "applications without applicationRoles",
+            APPS.replace("  applicationRoles:\n    - planung\n", ""),
+            "schema-missing-field",
+        ),
+        (
+            "empty applicationRoles",
+            APPS.replace("  applicationRoles:\n    - planung\n", "  applicationRoles: []\n"),
+            "schema-empty-collection",
+        ),
+        (
+            "duplicate service",
+            APPS.replace(
+                "      path: /\n",
+                "      path: /\n    - namespace: lager\n      service: lager-ui\n      port: 8082\n      path: /api/\n",
+            ),
+            "schema-duplicate-item",
+        ),
+    ] {
+        let pr = PrFixture::from_vocab("nordwerk");
+        pr.replace_in_head("streams/lagerplanung.yaml", "  ring: 1\n", &apps);
+        let rep = pr.run();
+        assert!(
+            rep.findings
+                .iter()
+                .any(|f| f.code == code && f.path == "streams/lagerplanung.yaml"),
+            "{label}: expected {code}, got {:?}",
+            rep.findings
+        );
+    }
+}

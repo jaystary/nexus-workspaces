@@ -50,6 +50,11 @@ pub const MAX_ADAPTER_NAME_LEN: usize = 45;
 /// `offer-` (6 bytes) plus 57 bytes fills Kubernetes's 63-byte DNS label limit.
 pub const MAX_OFFER_SERVICE_NAME_LEN: usize = 57;
 
+/// Maximum length of an application's Service name (`SPEC.md` sections 4.3, 5.9).
+///
+/// `app-` (4 bytes) plus 59 bytes fills Kubernetes's 63-byte DNS label limit.
+pub const MAX_APPLICATION_SERVICE_NAME_LEN: usize = 59;
+
 /// Maximum length of a Factory name (`SPEC.md` section 4.2).
 pub const MAX_FACTORY_NAME_LEN: usize = 30;
 

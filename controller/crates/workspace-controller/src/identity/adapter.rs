@@ -27,6 +27,10 @@ pub const LOGIN_CLIENT_SUFFIX: &str = "-login";
 /// `SPEC.md` §§5.7, 7.1, `D19`, `W5`).
 pub const KERNEL_EXCHANGE_CLIENT_SUFFIX: &str = "-kernel";
 
+/// Suffix appended to a Stream's workload client identifier to derive its public PKCE application
+/// login client identifier (`stream-<name>-apps`, `SPEC.md` §§5.7, 5.9).
+pub const APPS_CLIENT_SUFFIX: &str = "-apps";
+
 /// Longest per-Stream client suffix reserved by `workspace-controller` (`-kernel` = 7 bytes > `-login` = 6 bytes).
 const MAX_RESERVED_CLIENT_SUFFIX_LEN: usize = KERNEL_EXCHANGE_CLIENT_SUFFIX.len();
 
@@ -104,6 +108,13 @@ impl StreamClientIdTemplate {
         format!("{}{KERNEL_EXCHANGE_CLIENT_SUFFIX}", self.render(stream))
     }
 
+    /// Renders the paired public PKCE application login client identifier (`<workload>-apps`) for
+    /// `stream` (`SPEC.md` §§5.7, 5.9).
+    #[must_use]
+    pub fn render_apps(&self, stream: &StreamName) -> String {
+        format!("{}{APPS_CLIENT_SUFFIX}", self.render(stream))
+    }
+
     /// Borrows the raw template string.
     #[must_use]
     pub fn as_str(&self) -> &str {
@@ -148,7 +159,9 @@ pub trait IdentityAdapter: Send + Sync {
     /// and — exclusively when `uses_kernel` is `true` and the installation defines
     /// `core.kernelAudience` (`W5`, `D19`) — the dedicated RFC 8693 human token-exchange client
     /// (`stream-<name>-kernel`, removing any owned stale `-kernel` client when `uses_kernel` is
-    /// `false` or in standalone mode).
+    /// `false` or in standalone mode), and — exclusively when `applications` is `true` — the public
+    /// PKCE application login client (`stream-<name>-apps`, `SPEC.md` §5.9, removing an owned
+    /// stale one otherwise).
     ///
     /// Implementations must be idempotent: when the already-registered JWKS, issuer, and clients
     /// match, return [`UpsertOutcome::Unchanged`] without issuing mutating admin writes. Existing
@@ -159,6 +172,7 @@ pub trait IdentityAdapter: Send + Sync {
         issuer: &StreamSaIssuer,
         jwks: &PublicJwks,
         uses_kernel: bool,
+        applications: bool,
     ) -> impl Future<Output = Result<UpsertOutcome, IdentityError>> + Send;
 
     /// Removes the Stream's identity registration cleanly (`detached` lifecycle, `SPEC.md` §4.6),

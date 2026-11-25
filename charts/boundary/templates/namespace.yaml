@@ -21,6 +21,9 @@ metadata:
     {{ $prefix }}/runtime: {{ .Values.stream.runtime | quote }}
     {{ $prefix }}/access: {{ $access | quote }}
     {{ $prefix }}/uses-kernel: {{ .Values.stream.usesKernel | toString | quote }}
+    {{- if gt (len (index .Values.stream "applications" | default list)) 0 }}
+    {{ $prefix }}/applications: "true"
+    {{- end }}
     pod-security.kubernetes.io/enforce: restricted
     pod-security.kubernetes.io/audit: restricted
     pod-security.kubernetes.io/warn: restricted
