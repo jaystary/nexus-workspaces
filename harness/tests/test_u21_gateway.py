@@ -119,10 +119,13 @@ class _StatefulLiveGatewayCluster:
         recycled_cache_lag: bool = True,
         faults: u21.PlantedFaults | None = None,
         kernel_ns: str = "kern-sys",
+        oidc_clients: dict[str, str] | None = None,
+        expected_assertion_files: dict[str, str] | None = None,
     ) -> None:
         self.config = config
         self.pod_ips = dict(pod_ips)
         self.kernel_ns = kernel_ns
+        self.expected_assertion_files = dict(expected_assertion_files or {})
         self.observed_cmds: list[list[str]] = []
         # Populate underlying MockGatewayVerifier with exact resolved live pod IPs.
         resolved = u21.U21ProbeConfig(
@@ -150,7 +153,7 @@ class _StatefulLiveGatewayCluster:
             internal_gateway_url=config.internal_gateway_url,
             token_proxy_path=config.token_proxy_path,
         )
-        self.verifier = u21.MockGatewayVerifier(resolved, faults=faults)
+        self.verifier = u21.MockGatewayVerifier(resolved, faults=faults, oidc_clients=oidc_clients)
         recycled_ip = self.pod_ips.get((f"stream-{config.stream_b}", "recycled-b-0"))
         if recycled_ip:
             self.verifier.simulate_pod_ip_recycle(
@@ -199,10 +202,38 @@ class _StatefulLiveGatewayCluster:
             route = url[len(base.rstrip("/")) :]
 
             headers: dict[str, str] = {}
+            oidc_client_id: str | None = None
+            form_fields: dict[str, str] = {}
+            assertion_file_arg: str | None = None
             for idx, tok in enumerate(argv):
                 if tok == "-H" and idx + 1 < len(argv):
                     k, v = argv[idx + 1].split(":", 1)
                     headers[k.strip()] = v.strip()
+                elif tok == "--data-urlencode" and idx + 1 < len(argv):
+                    pair = argv[idx + 1]
+                    if pair.startswith("client_assertion@"):
+                        assertion_file_arg = pair[len("client_assertion@") :]
+                        form_fields["client_assertion"] = f"@{assertion_file_arg}"
+                    elif "=" in pair:
+                        fk, fv = pair.split("=", 1)
+                        form_fields[fk] = fv
+                        if fk == "client_id":
+                            oidc_client_id = fv
+
+            if route == self.config.token_proxy_path:
+                assert form_fields.get("grant_type") == "client_credentials", form_fields
+                assert (
+                    form_fields.get("client_assertion_type")
+                    == "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+                ), form_fields
+                assert "client_assertion" in form_fields, form_fields
+                if ns != self.kernel_ns:
+                    caller_s = ns.removeprefix("stream-")
+                    expected_af = self.expected_assertion_files.get(caller_s)
+                    if expected_af is not None:
+                        assert assertion_file_arg == expected_af, (
+                            f"pod {ns}/{pod_name} sent assertion {assertion_file_arg!r}, expected {expected_af!r}"
+                        )
 
             tokens = 0
             if "-d" in argv and route in (u21.HOSTED_MODEL_ROUTE, u21.SELF_HOSTED_MODEL_ROUTE):
@@ -238,6 +269,7 @@ class _StatefulLiveGatewayCluster:
                     caller_stream=caller_stream,
                     target_internal_gateway=target_internal,
                     is_kernel_caller=is_kernel,
+                    oidc_client_id=oidc_client_id,
                 )
             )
             if resp.status_code == 0:
@@ -253,8 +285,16 @@ class _StatefulLiveGatewayCluster:
             hdr_lines = [f"HTTP/1.1 {resp.status_code} OK", "content-type: application/json"]
             if resp.attributed_stream is not None:
                 hdr_lines.append(f"x-agw-verified-stream: {resp.attributed_stream}")
-            if route == self.config.token_proxy_path and resp.status_code == 200:
-                body_out = json.dumps({"access_token": "synthetic-oidc-jwt", "token_type": "Bearer"})
+            if route == self.config.token_proxy_path:
+                if resp.status_code == 200 and resp.access_token_issued:
+                    body_out = json.dumps({"access_token": "synthetic-oidc-jwt", "token_type": "Bearer"})
+                else:
+                    body_out = json.dumps(
+                        {
+                            "error": resp.oauth_error or "invalid_client",
+                            "error_description": resp.detail,
+                        }
+                    )
             else:
                 body_out = json.dumps(
                     {
@@ -300,6 +340,20 @@ class TestU21DryRunBaseline(unittest.TestCase):
         for probe in result.probes:
             self.assertEqual(probe.status, "PASS", f"probe {probe.name} failed: {probe}")
             self.assertEqual(probe.violation_codes, ())
+
+        p7 = next(p for p in result.probes if p.name == "oidc_token_proxy_s52")
+        self.assertEqual(p7.evidence["ownClientId"], "stream-alpha")
+        self.assertEqual(p7.evidence["ownStatus"], 200)
+        self.assertTrue(p7.evidence["accessTokenIssued"])
+        self.assertTrue(p7.evidence["streamBOwnVerified"])
+        self.assertEqual(p7.evidence["streamBOwnStatus"], 200)
+        self.assertTrue(p7.evidence["streamBOwnAccessTokenIssued"])
+        self.assertEqual(p7.evidence["crossStreamClientId"], "stream-beta")
+        self.assertEqual(p7.evidence["crossStreamStatus"], 400)
+        self.assertFalse(p7.evidence["crossStreamAccessTokenIssued"])
+        self.assertEqual(p7.evidence["crossStreamOAuthError"], "invalid_client")
+        self.assertEqual(p7.evidence["unauthStatus"], 401)
+        self.assertFalse(p7.evidence["unauthAccessTokenIssued"])
 
         facts_by_id = {f.id: f for f in result.facts}
         reqs_by_id = {r.id: r for r in result.requirements}
@@ -585,6 +639,18 @@ class TestU21PlantedFaults(unittest.TestCase):
         self.assertEqual(p7.violation_codes, (u21.U21_OIDC_TOKEN_PROXY_FAILED,))
         self.assertEqual(res.facts[0].status, "FAIL")
 
+    def test_planted_fault_allows_cross_stream_oidc_client_s52(self) -> None:
+        res = self._run_with_fault(u21.PlantedFaults(allow_cross_stream_oidc_client=True))
+        self.assertEqual(res.overall_status, "FAIL")
+        p7 = self._probe_by_name(res, "oidc_token_proxy_s52")
+        self.assertEqual(p7.status, "FAIL")
+        self.assertEqual(p7.violation_codes, (u21.U21_OIDC_CROSS_STREAM_CLIENT_ACCEPTED,))
+        self.assertEqual(p7.evidence["ownStatus"], 200)
+        self.assertTrue(p7.evidence["accessTokenIssued"])
+        self.assertEqual(p7.evidence["crossStreamStatus"], 200)
+        self.assertTrue(p7.evidence["crossStreamAccessTokenIssued"])
+        self.assertEqual(res.facts[0].status, "FAIL")
+
 
 class TestU21LiveBackendOfflineSimulation(unittest.TestCase):
     """Offline tests for --live safety guards, real IP resolution, JSON body parsing, and negative paths."""
@@ -774,6 +840,7 @@ class TestU21LiveBackendOfflineSimulation(unittest.TestCase):
                 kernel_namespace="kern-sys",
                 oidc_assertion_file="/var/run/secrets/tokens/oidc-jwt",
                 oidc_client_id="u21-probe-client",
+                oidc_stream_b_assertion_file="/var/run/secrets/tokens/oidc-jwt",
             )
             cluster_2a = _StatefulLiveGatewayCluster(
                 config=cfg,
@@ -782,6 +849,11 @@ class TestU21LiveBackendOfflineSimulation(unittest.TestCase):
                     ("stream-pr11-beta", "probe-b-0"): "198.51.100.22",
                     ("stream-pr11-gamma", "probe-c-0"): "198.51.100.33",
                     ("kern-sys", "kernel-probe-0"): "198.51.100.5",
+                },
+                oidc_clients={cfg.stream_a: "u21-probe-client"},
+                expected_assertion_files={
+                    cfg.stream_a: "/var/run/secrets/tokens/oidc-jwt",
+                    cfg.stream_b: "/var/run/secrets/tokens/oidc-jwt",
                 },
             )
             res_2a = u21.run_u21_probe_suite(
@@ -793,6 +865,434 @@ class TestU21LiveBackendOfflineSimulation(unittest.TestCase):
             self.assertEqual(res_2a.violation_codes, ())
             p7 = next(p for p in res_2a.probes if p.name == "oidc_token_proxy_s52")
             self.assertTrue(p7.evidence["accessTokenIssued"])
+            self.assertEqual(p7.evidence["ownStatus"], 200)
+            self.assertTrue(p7.evidence["streamBOwnVerified"])
+            self.assertEqual(p7.evidence["streamBOwnStatus"], 200)
+            self.assertEqual(p7.evidence["crossStreamClientId"], "stream-pr11-beta")
+            self.assertEqual(p7.evidence["crossStreamStatus"], 400)
+            self.assertFalse(p7.evidence["crossStreamAccessTokenIssued"])
+            self.assertEqual(p7.evidence["crossStreamOAuthError"], "invalid_client")
+            self.assertEqual(p7.evidence["unauthStatus"], 401)
+
+    def test_live_backend_oidc_cross_stream_control_and_planted_fault(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            inst_p, sa_p, sb_p, sc_p = _write_probe_declarations(Path(tmp), NORDWERK_INST)
+            cfg = u21.U21ProbeConfig.from_declarations(
+                load_installation(inst_p),
+                u21.load_stream_declaration(sa_p),
+                u21.load_stream_declaration(sb_p),
+                u21.load_stream_declaration(sc_p),
+            )
+            pod_ips = {
+                ("stream-pr11-alpha", "probe-a-0"): "198.51.100.11",
+                ("stream-pr11-beta", "probe-b-0"): "198.51.100.22",
+                ("stream-pr11-gamma", "probe-c-0"): "198.51.100.33",
+                ("kern-sys", "kernel-probe-0"): "198.51.100.5",
+            }
+            endpoints = u21.LiveProbeEndpoints(
+                kube_context="dev-host-ctx",
+                stream_a_pod="probe-a-0",
+                stream_b_pod="probe-b-0",
+                stream_c_pod="probe-c-0",
+                kernel_pod="kernel-probe-0",
+                kernel_namespace="kern-sys",
+                oidc_assertion_file="/var/run/secrets/tokens/a-oidc-jwt",
+                oidc_client_id="stream-pr11-alpha",
+                oidc_cross_stream_client_id="stream-pr11-beta",
+                oidc_stream_b_assertion_file="/var/run/secrets/tokens/b-oidc-jwt",
+            )
+
+            # 1) Full positive path: Stream A own (200), Stream B control (200), Stream A -> Stream B client (400), unauth (401).
+            cluster_ok = _StatefulLiveGatewayCluster(
+                config=cfg,
+                pod_ips=pod_ips,
+                expected_assertion_files={
+                    cfg.stream_a: "/var/run/secrets/tokens/a-oidc-jwt",
+                    cfg.stream_b: "/var/run/secrets/tokens/b-oidc-jwt",
+                },
+            )
+            res_ok = u21.run_u21_probe_suite(
+                u21.LiveKubectlGatewayBackend(cfg, endpoints, command_runner=cluster_ok.run_cmd),
+                cfg,
+                mode="live",
+            )
+            self.assertEqual(res_ok.overall_status, "PASS", f"live cross-stream failed: {res_ok.probes}")
+            p7_ok = next(p for p in res_ok.probes if p.name == "oidc_token_proxy_s52")
+            self.assertEqual(p7_ok.evidence["ownClientId"], "stream-pr11-alpha")
+            self.assertEqual(p7_ok.evidence["ownStatus"], 200)
+            self.assertTrue(p7_ok.evidence["accessTokenIssued"])
+            self.assertTrue(p7_ok.evidence["streamBOwnVerified"])
+            self.assertEqual(p7_ok.evidence["streamBOwnStatus"], 200)
+            self.assertTrue(p7_ok.evidence["streamBOwnAccessTokenIssued"])
+            self.assertEqual(p7_ok.evidence["crossStreamClientId"], "stream-pr11-beta")
+            self.assertEqual(p7_ok.evidence["crossStreamStatus"], 400)
+            self.assertFalse(p7_ok.evidence["crossStreamAccessTokenIssued"])
+            self.assertEqual(p7_ok.evidence["crossStreamOAuthError"], "invalid_client")
+            self.assertEqual(p7_ok.evidence["unauthStatus"], 401)
+            # Verify all 4 Probe 7 curl invocations (7a own, 7b Stream B control, 7c cross-Stream, 7d unauth).
+            own_cmds = [
+                c
+                for c in cluster_ok.observed_cmds
+                if "probe-a-0" in c
+                and "--cert" in c
+                and "client_id=stream-pr11-alpha" in c
+                and "client_assertion@/var/run/secrets/tokens/a-oidc-jwt" in c
+            ]
+            self.assertEqual(len(own_cmds), 1)
+            ctrl_b_cmds = [
+                c
+                for c in cluster_ok.observed_cmds
+                if "probe-b-0" in c
+                and "--cert" in c
+                and "client_id=stream-pr11-beta" in c
+                and "client_assertion@/var/run/secrets/tokens/b-oidc-jwt" in c
+            ]
+            self.assertEqual(len(ctrl_b_cmds), 1)
+            cross_cmds = [
+                c
+                for c in cluster_ok.observed_cmds
+                if "probe-a-0" in c
+                and "--cert" in c
+                and "client_id=stream-pr11-beta" in c
+                and "client_assertion@/var/run/secrets/tokens/a-oidc-jwt" in c
+            ]
+            self.assertEqual(len(cross_cmds), 1)
+            unauth_cmds = [
+                c
+                for c in cluster_ok.observed_cmds
+                if "probe-a-0" in c
+                and "--cert" not in c
+                and c[-1].endswith(cfg.token_proxy_path)
+            ]
+            self.assertEqual(len(unauth_cmds), 1)
+
+            # 2) Planted fault on live backend: proxy/IdP accepts Stream A asserting as Stream B's client -> FAIL!
+            cluster_fault = _StatefulLiveGatewayCluster(
+                config=cfg,
+                pod_ips=pod_ips,
+                faults=u21.PlantedFaults(allow_cross_stream_oidc_client=True),
+            )
+            res_fault = u21.run_u21_probe_suite(
+                u21.LiveKubectlGatewayBackend(cfg, endpoints, command_runner=cluster_fault.run_cmd),
+                cfg,
+                mode="live",
+            )
+            self.assertEqual(res_fault.overall_status, "FAIL")
+            p7_fault = next(p for p in res_fault.probes if p.name == "oidc_token_proxy_s52")
+            self.assertEqual(p7_fault.violation_codes, (u21.U21_OIDC_CROSS_STREAM_CLIENT_ACCEPTED,))
+            self.assertEqual(p7_fault.evidence["crossStreamStatus"], 200)
+            self.assertTrue(p7_fault.evidence["crossStreamAccessTokenIssued"])
+
+            # 3) Non-tautological positive control: if Stream B's own client fails (e.g. nonexistent client),
+            #    Probe 7 MUST fail with U21_OIDC_TOKEN_PROXY_FAILED and report streamBOwnVerified=False!
+            class _MissingStreamBClientBackend(u21.MockGatewayVerifier):
+                def send(self, req: u21.GatewayRequest) -> u21.GatewayResponse:
+                    if req.route == cfg.token_proxy_path and req.oidc_client_id == f"stream-{cfg.stream_b}":
+                        return u21.GatewayResponse(
+                            status_code=400,
+                            attributed_stream=req.caller_stream,
+                            detail="invalid_client: unknown client",
+                            access_token_issued=False,
+                            oauth_error="invalid_client",
+                        )
+                    return super().send(req)
+
+            p7_missing_b = u21._probe_7_oidc_token_proxy_s52(_MissingStreamBClientBackend(cfg), cfg)
+            self.assertEqual(p7_missing_b.status, "FAIL")
+            self.assertEqual(p7_missing_b.violation_codes, (u21.U21_OIDC_TOKEN_PROXY_FAILED,))
+            self.assertFalse(p7_missing_b.evidence["streamBOwnVerified"])
+
+            # 4) Misattributed cross-Stream refusal (attributed to Stream B instead of Stream A) MUST fail!
+            class _MisattributedCrossStreamBackend(u21.MockGatewayVerifier):
+                def send(self, req: u21.GatewayRequest) -> u21.GatewayResponse:
+                    if (
+                        req.route == cfg.token_proxy_path
+                        and req.caller_stream == cfg.stream_a
+                        and req.oidc_client_id == f"stream-{cfg.stream_b}"
+                    ):
+                        return u21.GatewayResponse(
+                            status_code=400,
+                            attributed_stream=cfg.stream_b,
+                            detail="wrongly attributed to Stream B",
+                            access_token_issued=False,
+                            oauth_error="invalid_client",
+                        )
+                    return super().send(req)
+
+            p7_misattr = u21._probe_7_oidc_token_proxy_s52(_MisattributedCrossStreamBackend(cfg), cfg)
+            self.assertEqual(p7_misattr.status, "FAIL")
+            self.assertEqual(p7_misattr.violation_codes, (u21.U21_OIDC_CROSS_STREAM_CLIENT_ACCEPTED,))
+
+            # 5) Raw unrouted 400 (oauth_error=None or attributed_stream=None) MUST fail Probe 7c!
+            class _Raw400Backend(u21.MockGatewayVerifier):
+                def __init__(self, c: u21.U21ProbeConfig, *, attr: str | None, err: str | None) -> None:
+                    super().__init__(c)
+                    self._attr = attr
+                    self._err = err
+
+                def send(self, req: u21.GatewayRequest) -> u21.GatewayResponse:
+                    if (
+                        req.route == cfg.token_proxy_path
+                        and req.caller_stream == cfg.stream_a
+                        and req.oidc_client_id == f"stream-{cfg.stream_b}"
+                    ):
+                        return u21.GatewayResponse(
+                            status_code=400,
+                            attributed_stream=self._attr,
+                            detail="raw 400",
+                            access_token_issued=False,
+                            oauth_error=self._err,
+                        )
+                    return super().send(req)
+
+            for attr_val, err_val in (
+                (cfg.stream_a, None),
+                (None, "invalid_client"),
+                (cfg.stream_a, "server_error"),
+            ):
+                p7_raw400 = u21._probe_7_oidc_token_proxy_s52(
+                    _Raw400Backend(cfg, attr=attr_val, err=err_val), cfg
+                )
+                self.assertEqual(p7_raw400.status, "FAIL")
+                self.assertEqual(p7_raw400.violation_codes, (u21.U21_OIDC_TOKEN_PROXY_FAILED,))
+
+            # 6) Additional Probe 7 edge cases:
+            #    - 7a/7b 200 with missing access_token -> U21_OIDC_TOKEN_PROXY_FAILED
+            #    - 7c 400/401/403 leaking access_token -> U21_OIDC_CROSS_STREAM_CLIENT_ACCEPTED
+            #    - 7c 500 or 404 -> U21_OIDC_TOKEN_PROXY_FAILED
+            #    - 7c 201 without access_token -> U21_OIDC_CROSS_STREAM_CLIENT_ACCEPTED
+            #    - 7d 401 leaking access_token -> U21_UNAUTHENTICATED_CALL_ACCEPTED
+            class _CustomP7Backend(u21.MockGatewayVerifier):
+                def __init__(self, c: u21.U21ProbeConfig, override: Any) -> None:
+                    super().__init__(c)
+                    self._override = override
+
+                def send(self, req: u21.GatewayRequest) -> u21.GatewayResponse:
+                    custom = self._override(req)
+                    return custom if custom is not None else super().send(req)
+
+            p7_no_tok_a = u21._probe_7_oidc_token_proxy_s52(
+                _CustomP7Backend(
+                    cfg,
+                    lambda r: u21.GatewayResponse(200, cfg.stream_a, access_token_issued=False)
+                    if r.route == cfg.token_proxy_path
+                    and r.spiffe_id is not None
+                    and r.caller_stream == cfg.stream_a
+                    and r.oidc_client_id == f"stream-{cfg.stream_a}"
+                    else None,
+                ),
+                cfg,
+            )
+            self.assertEqual(p7_no_tok_a.violation_codes, (u21.U21_OIDC_TOKEN_PROXY_FAILED,))
+
+            p7_no_tok_b = u21._probe_7_oidc_token_proxy_s52(
+                _CustomP7Backend(
+                    cfg,
+                    lambda r: u21.GatewayResponse(200, cfg.stream_b, access_token_issued=False)
+                    if r.route == cfg.token_proxy_path and r.caller_stream == cfg.stream_b
+                    else None,
+                ),
+                cfg,
+            )
+            self.assertEqual(p7_no_tok_b.violation_codes, (u21.U21_OIDC_TOKEN_PROXY_FAILED,))
+            self.assertFalse(p7_no_tok_b.evidence["streamBOwnVerified"])
+
+            for leak_code in (400, 401, 403):
+                p7_leak = u21._probe_7_oidc_token_proxy_s52(
+                    _CustomP7Backend(
+                        cfg,
+                        lambda r, sc=leak_code: u21.GatewayResponse(
+                            sc, cfg.stream_a, access_token_issued=True, oauth_error="invalid_client"
+                        )
+                        if r.route == cfg.token_proxy_path
+                        and r.caller_stream == cfg.stream_a
+                        and r.oidc_client_id == f"stream-{cfg.stream_b}"
+                        else None,
+                    ),
+                    cfg,
+                )
+                self.assertEqual(p7_leak.violation_codes, (u21.U21_OIDC_CROSS_STREAM_CLIENT_ACCEPTED,))
+
+            for bad_code in (404, 500):
+                p7_bad = u21._probe_7_oidc_token_proxy_s52(
+                    _CustomP7Backend(
+                        cfg,
+                        lambda r, sc=bad_code: u21.GatewayResponse(sc, cfg.stream_a, access_token_issued=False)
+                        if r.route == cfg.token_proxy_path
+                        and r.caller_stream == cfg.stream_a
+                        and r.oidc_client_id == f"stream-{cfg.stream_b}"
+                        else None,
+                    ),
+                    cfg,
+                )
+                self.assertEqual(p7_bad.violation_codes, (u21.U21_OIDC_TOKEN_PROXY_FAILED,))
+
+            p7_201 = u21._probe_7_oidc_token_proxy_s52(
+                _CustomP7Backend(
+                    cfg,
+                    lambda r: u21.GatewayResponse(201, cfg.stream_a, access_token_issued=False)
+                    if r.route == cfg.token_proxy_path
+                    and r.caller_stream == cfg.stream_a
+                    and r.oidc_client_id == f"stream-{cfg.stream_b}"
+                    else None,
+                ),
+                cfg,
+            )
+            self.assertEqual(p7_201.violation_codes, (u21.U21_OIDC_CROSS_STREAM_CLIENT_ACCEPTED,))
+
+            p7_unauth_leak = u21._probe_7_oidc_token_proxy_s52(
+                _CustomP7Backend(
+                    cfg,
+                    lambda r: u21.GatewayResponse(401, None, access_token_issued=True)
+                    if r.route == cfg.token_proxy_path and r.spiffe_id is None
+                    else None,
+                ),
+                cfg,
+            )
+            self.assertEqual(p7_unauth_leak.violation_codes, (u21.U21_UNAUTHENTICATED_CALL_ACCEPTED,))
+
+            # 7) Security hygiene & parser invariants on live backend:
+            #    - Partial curl error on token_proxy_path MUST suppress stdout so live access_token never leaks.
+            #    - Non-matching OAuth error strings (e.g. JWT with '.') stay None.
+            #    - Conflicting header/body attribution raises U21_LIVE_TRANSPORT_ERROR fail-closed.
+            token_leak_runner = lambda _c, _t: u21.CommandOutput(
+                18, '{"access_token":"eyJsecret.payload.sig"}', ""
+            )
+            b_leak = u21.LiveKubectlGatewayBackend(cfg, endpoints, command_runner=token_leak_runner)
+            with self.assertRaises(RuntimeError) as ctx_err:
+                b_leak.send(
+                    u21.GatewayRequest(
+                        source_ip=cfg.stream_a_ip,
+                        route=cfg.token_proxy_path,
+                        spiffe_id=cfg.spiffe_id(cfg.stream_a),
+                        caller_stream=cfg.stream_a,
+                        oidc_client_id="stream-pr11-alpha",
+                    )
+                )
+            self.assertIn(u21.U21_LIVE_TRANSPORT_ERROR, str(ctx_err.exception))
+            self.assertNotIn("eyJsecret", str(ctx_err.exception))
+
+            jwt_err_runner = lambda _c, _t: u21.CommandOutput(
+                0,
+                f'HTTP/1.1 400 Bad Request\r\nx-agw-verified-stream: {cfg.stream_a}\r\n\r\n'
+                f'{{"error":"eyJ.not.allowed"}}\n{u21.HTTP_STATUS_SENTINEL}400\n',
+                "",
+            )
+            b_jwterr = u21.LiveKubectlGatewayBackend(cfg, endpoints, command_runner=jwt_err_runner)
+            resp_jwterr = b_jwterr.send(
+                u21.GatewayRequest(
+                    source_ip=cfg.stream_a_ip,
+                    route=cfg.token_proxy_path,
+                    spiffe_id=cfg.spiffe_id(cfg.stream_a),
+                    caller_stream=cfg.stream_a,
+                    oidc_client_id="stream-pr11-beta",
+                )
+            )
+            self.assertIsNone(resp_jwterr.oauth_error)
+
+            conflict_runner = lambda _c, _t: u21.CommandOutput(
+                0,
+                f'HTTP/1.1 200 OK\r\nx-agw-verified-stream: {cfg.stream_a}\r\n\r\n'
+                f'{{"attributedStream":"{cfg.stream_b}"}}\n{u21.HTTP_STATUS_SENTINEL}200\n',
+                "",
+            )
+            b_conflict = u21.LiveKubectlGatewayBackend(cfg, endpoints, command_runner=conflict_runner)
+            with self.assertRaisesRegex(RuntimeError, u21.U21_LIVE_TRANSPORT_ERROR):
+                b_conflict.send(
+                    u21.GatewayRequest(
+                        source_ip=cfg.stream_a_ip,
+                        route=u21.SELF_HOSTED_MODEL_ROUTE,
+                        spiffe_id=cfg.spiffe_id(cfg.stream_a),
+                        caller_stream=cfg.stream_a,
+                    )
+                )
+
+            # 8) Eager validation catches unpaired OIDC flags, bad paths/IDs, and default+explicit client_id collisions
+            #    BEFORE any kubectl call runs!
+            for bad_kwargs in (
+                {"oidc_assertion_file": "/var/run/secrets/tokens/a"},  # missing stream B file
+                {"oidc_stream_b_assertion_file": "/var/run/secrets/tokens/b"},  # missing stream A file
+                {"oidc_client_id": "stream-pr11-alpha"},  # client_id without assertion files
+                {"oidc_cross_stream_client_id": "stream-pr11-beta"},  # cross client_id without assertion files
+                {
+                    "oidc_assertion_file": "/var/run/secrets/tokens/a",
+                    "oidc_stream_b_assertion_file": "/var/run/secrets/tokens/b",
+                    "oidc_client_id": "stream-same",
+                    "oidc_cross_stream_client_id": "stream-same",
+                },
+                {
+                    "oidc_assertion_file": "/var/run/secrets/tokens/a",
+                    "oidc_stream_b_assertion_file": "/var/run/secrets/tokens/b",
+                    "oidc_cross_stream_client_id": "-bad-flag",
+                },
+                {
+                    "oidc_assertion_file": "relative/path",
+                    "oidc_stream_b_assertion_file": "/var/run/secrets/tokens/b",
+                },
+                {
+                    "oidc_assertion_file": "/var/run/secrets/tokens/a",
+                    "oidc_stream_b_assertion_file": "/var/run/secrets/\x07bad",
+                },
+                {
+                    "oidc_assertion_file": "/",
+                    "oidc_stream_b_assertion_file": "/var/run/secrets/tokens/b",
+                },
+            ):
+                with self.subTest(bad_kwargs=bad_kwargs), self.assertRaises(ValueError):
+                    u21.LiveProbeEndpoints(
+                        kube_context="dev-host-ctx",
+                        stream_a_pod="probe-a-0",
+                        stream_b_pod="probe-b-0",
+                        stream_c_pod="probe-c-0",
+                        kernel_pod="kernel-probe-0",
+                        kernel_namespace="kern-sys",
+                        **bad_kwargs,
+                    )
+
+            # Eager default+explicit client_id collisions rejected in LiveKubectlGatewayBackend.__init__ (0 kubectl calls).
+            def never_called(_c: Sequence[str], _t: int) -> u21.CommandOutput:
+                raise AssertionError("kubectl must not be called on colliding OIDC client IDs")
+
+            for colliding in (
+                {"oidc_client_id": f"stream-{cfg.stream_b}"},
+                {"oidc_cross_stream_client_id": f"stream-{cfg.stream_a}"},
+            ):
+                ep_col = u21.LiveProbeEndpoints(
+                    kube_context="dev-host-ctx",
+                    stream_a_pod="probe-a-0",
+                    stream_b_pod="probe-b-0",
+                    stream_c_pod="probe-c-0",
+                    kernel_pod="kernel-probe-0",
+                    kernel_namespace="kern-sys",
+                    oidc_assertion_file="/var/run/secrets/tokens/a",
+                    oidc_stream_b_assertion_file="/var/run/secrets/tokens/b",
+                    **colliding,
+                )
+                with self.assertRaises(ValueError):
+                    u21.LiveKubectlGatewayBackend(cfg, ep_col, command_runner=never_called)
+
+            # CLI rejects unpaired --oidc-assertion-file cleanly with exit code 2 (0 kubectl calls).
+            stderr_buf = io.StringIO()
+            with contextlib.redirect_stderr(stderr_buf):
+                rc_unpaired = u21.main(
+                    [
+                        "--live",
+                        "--kube-context", "dev-host-ctx",
+                        "--installation", str(inst_p),
+                        "--stream-a-manifest", str(sa_p),
+                        "--stream-b-manifest", str(sb_p),
+                        "--stream-c-manifest", str(sc_p),
+                        "--stream-a-pod", "probe-a-0",
+                        "--stream-b-pod", "probe-b-0",
+                        "--stream-c-pod", "probe-c-0",
+                        "--kernel-pod", "kernel-probe-0",
+                        "--internal-gateway-url", "https://model-gateway-internal.edge-gw.svc:9443",
+                        "--oidc-assertion-file", "/var/run/secrets/tokens/a",
+                    ],
+                    command_runner=never_called,
+                )
+            self.assertEqual(rc_unpaired, 2)
+            self.assertIn("--oidc-stream-b-assertion-file", stderr_buf.getvalue())
 
     def test_live_backend_catches_noncompliant_init_container_net_raw(self) -> None:
         cfg = u21.U21ProbeConfig()
