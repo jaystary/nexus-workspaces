@@ -234,7 +234,7 @@ fn build_declaration_set(
 
     for &(name, lc, acc, uses_k) in streams {
         let yaml = format!(
-            "schema: workspaces/v1\nstream:\n  name: {name}\n  lifecycle: {lc}\n  size: small\n  pool: shared\n  runtime: default\n  access: {acc}\n  usesKernel: {uses_k}\n  dataClass: normal\n  modelTokensPerDay: 1000\n  offers: []\n  reaches: []\n  ring: 0\n"
+            "schema: workspaces/v1\nstream:\n  name: {name}\n  lifecycle: {lc}\n  size: small\n  pool: shared\n  runtime: default\n  access: {acc}\n  usesKernel: {uses_k}\n  dataClass: normal\n  modelTokensPerDay: 1000\n  offers: []\n  reaches: []\n  ring: 0\n  boardItem: 1\n"
         );
         let path = format!("streams/{name}.yaml");
         let (val, spans) = parse_strict_yaml_with_spans(&yaml).unwrap();

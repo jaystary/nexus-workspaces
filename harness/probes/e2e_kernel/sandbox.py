@@ -246,8 +246,12 @@ def build_synthetic_stream_doc(
     size: str = "small",
     uses_kernel: bool = False,
     access: str = "gitops",
+    board_item: int = 1,
 ) -> dict[str, Any]:
-    """Builds a valid schema-compliant synthetic Stream declaration (W7-clean)."""
+    """Builds a valid schema-compliant synthetic Stream declaration (W7-clean).
+
+    `board_item` is the Stream's `boardItem`; against a real forge pass the number of an issue that
+    exists there (`RealForgejo.create_board_issue`), the mock forges answer every number."""
     return {
         "schema": "workspaces/v1",
         "stream": {
@@ -263,6 +267,7 @@ def build_synthetic_stream_doc(
             "offers": [],
             "reaches": [],
             "ring": 0,
+            "boardItem": board_item,
         },
     }
 

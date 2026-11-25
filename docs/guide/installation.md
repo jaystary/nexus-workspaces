@@ -50,6 +50,17 @@ Exactly one of `service` with `podSelector`, or `egressCidrs`, is set: it opens 
     statusContext: workspace   # statuses <statusContext>/check and <statusContext>/gate
 ```
 
+The board is the repository whose issues Streams name in `boardItem`. `board` is optional; each field has a default:
+
+```yaml
+  board:
+    repo: throwaway/declarations   # default: owner/name of git.declarationRepo, any repository at git.apiUrl
+    epicLabel: kind/epic           # default kind/epic
+    taskLabel: kind/task           # default kind/task
+```
+
+The controller reads the issue with its Git credential (either mode), so that account needs read on the board repository's issues (a token: scope `read:issue`). A change of `board` makes the next check read every Stream's item again. The two labels must differ; `check` refuses equal ones (`board-labels-equal`).
+
 ## Delivery
 
 ```yaml

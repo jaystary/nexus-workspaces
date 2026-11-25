@@ -789,6 +789,14 @@ struct MockGitState {
     pulls_page_size: usize,
     /// Optional hook mutating `base_sha` of a PR after the Nth metadata read (for H1 race test).
     mutate_pr_base_after_reads: Option<(u64, usize, String)>,
+    /// Board issues by number (`SPEC.md` §4.3); an absent number answers 404.
+    issues: BTreeMap<u64, Value>,
+    /// Paths of every board issue read, in order (counts reads, shows the board repository).
+    issue_reads: Vec<String>,
+    /// Injected HTTP status for every board issue read.
+    issue_fault_status: Option<u16>,
+    /// When set, board issue reads never answer (client timeout).
+    issue_hang: bool,
 }
 
 struct MockForgejoServer {
@@ -802,9 +810,14 @@ impl MockForgejoServer {
     async fn start(expected_bearer_token: &str) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        // Every fixture board item (1..=40) is an open task unless a test says otherwise.
+        let issues = (1..=40)
+            .map(|n| (n, mock_issue("open", &["kind/task"], false)))
+            .collect();
         let state = Arc::new(Mutex::new(MockGitState {
             expected_bearer_token: expected_bearer_token.to_owned(),
             pulls_page_size: 50,
+            issues,
             ..MockGitState::default()
         }));
         let (stop_tx, mut stop_rx) = watch::channel(false);
@@ -826,6 +839,10 @@ impl MockForgejoServer {
                             let Ok((req_line, headers, body)) = read_plain_http_request(&mut tcp).await else {
                                 return;
                             };
+                            if req_line.contains("/issues/") && st.lock().unwrap().issue_hang {
+                                tokio::time::sleep(Duration::from_secs(30)).await;
+                                return;
+                            }
                             let (status_line, resp_body) =
                                 handle_mock_forgejo_request(&st, &req_line, &headers, &body);
                             let wire = format!(
@@ -962,6 +979,26 @@ impl MockForgejoServer {
             Some((pr_number, after_reads, new_base.to_owned()));
     }
 
+    fn set_issue(&self, number: u64, issue: Option<Value>) {
+        let mut guard = self.state.lock().unwrap();
+        match issue {
+            Some(v) => guard.issues.insert(number, v),
+            None => guard.issues.remove(&number),
+        };
+    }
+
+    fn set_issue_fault(&self, status: Option<u16>) {
+        self.state.lock().unwrap().issue_fault_status = status;
+    }
+
+    fn set_issue_hang(&self, hang: bool) {
+        self.state.lock().unwrap().issue_hang = hang;
+    }
+
+    fn issue_reads(&self) -> Vec<String> {
+        self.state.lock().unwrap().issue_reads.clone()
+    }
+
     fn statuses(&self) -> Vec<RecordedCommitStatus> {
         self.state.lock().unwrap().statuses.clone()
     }
@@ -1086,6 +1123,28 @@ fn handle_mock_forgejo_request(
             });
             ("200 OK", payload.to_string())
         }
+        ("GET", ["issues", num_str]) => {
+            guard.issue_reads.push(path.to_owned());
+            if let Some(code) = guard.issue_fault_status {
+                // 200 here is an answer without `state`, the body of no issue.
+                let line = match code {
+                    200 => "200 OK",
+                    302 => "302 Found",
+                    401 => "401 Unauthorized",
+                    403 => "403 Forbidden",
+                    _ => "503 Service Unavailable",
+                };
+                return (line, "{\"message\":\"injected issue fault\"}".to_owned());
+            }
+            match num_str
+                .parse::<u64>()
+                .ok()
+                .and_then(|n| guard.issues.get(&n))
+            {
+                Some(issue) => ("200 OK", issue.to_string()),
+                None => ("404 Not Found", "{}".to_owned()),
+            }
+        }
         ("GET", ["git", "trees", sha]) => {
             if let Some(code) = guard.tree_fault_status {
                 let line = if code == 500 {
@@ -1144,6 +1203,16 @@ fn handle_mock_forgejo_request(
         }
         _ => ("404 Not Found", "{}".to_owned()),
     }
+}
+
+/// A Forgejo issue answer with only the fields the board rule reads (U28).
+fn mock_issue(state: &str, labels: &[&str], pull_request: bool) -> Value {
+    let labels: Vec<Value> = labels.iter().map(|l| json!({ "name": l })).collect();
+    json!({
+        "state": state,
+        "labels": labels,
+        "pull_request": if pull_request { json!({ "merged": false }) } else { Value::Null },
+    })
 }
 
 async fn read_plain_http_request(
@@ -3592,4 +3661,394 @@ async fn git_token_file_provider_authenticates_opaque_forgejo_token_and_rejects_
     ));
 
     git_srv.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// WS-COST-1: the board rule in the pull-request pipeline (SPEC.md §4.3, W43–W47)
+// ---------------------------------------------------------------------------
+
+/// Builds one standalone PR per case against the `standalone` fixture on a fake forge.
+struct BoardCase {
+    git_srv: MockForgejoServer,
+    base_files: BTreeMap<String, String>,
+    next_pr: u64,
+}
+
+const BOARD_BASE_SHA: &str = "b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0";
+
+impl BoardCase {
+    async fn start(token: &str) -> Self {
+        let git_srv = MockForgejoServer::start(token).await;
+        let base_files = load_fixture_commit_files("standalone");
+        git_srv.insert_commit_tree(BOARD_BASE_SHA, base_files.clone());
+        Self {
+            git_srv,
+            base_files,
+            next_pr: 100,
+        }
+    }
+
+    fn adapter_cfg(&self, timeout: Duration) -> ForgejoConfig {
+        ForgejoConfig::new_with_options(
+            &self.git_srv.api_url(),
+            &self
+                .git_srv
+                .declaration_repo_url("meridian", "declarations"),
+            StatusContext::parse("meridian-ws").unwrap(),
+            None,
+            true,
+            timeout,
+        )
+        .unwrap()
+    }
+
+    /// Opens a PR whose head is the base with `edits` (`path`, `from`, `to`) applied; a missing
+    /// `from` panics so a stale fixture cannot silently weaken a case.
+    fn pr_with_base(&mut self, base_sha: &str, edits: &[(&str, &str, &str)]) -> (u64, String) {
+        let mut head = self.base_files.clone();
+        for (path, from, to) in edits {
+            let raw = head.get(*path).unwrap().clone();
+            assert!(raw.contains(from), "{path} lacks {from:?}");
+            head.insert((*path).to_owned(), raw.replacen(from, to, 1));
+        }
+        self.next_pr += 1;
+        let sha = format!("{:040x}", self.next_pr);
+        self.git_srv.insert_commit_tree(&sha, head);
+        self.git_srv.insert_pr(self.next_pr, "main", base_sha, &sha);
+        (self.next_pr, sha)
+    }
+
+    fn pr(&mut self, edits: &[(&str, &str, &str)]) -> (u64, String) {
+        self.pr_with_base(BOARD_BASE_SHA, edits)
+    }
+
+    fn states(&self, sha: &str, context: &str) -> Vec<String> {
+        self.git_srv
+            .statuses()
+            .into_iter()
+            .filter(|s| s.sha == sha && s.context == context)
+            .map(|s| s.state)
+            .collect()
+    }
+}
+
+fn finding_codes(outcome: &workspace_controller::gate::PrGateOutcome) -> Vec<&str> {
+    outcome
+        .check_report
+        .findings
+        .iter()
+        .map(|f| f.code.as_str())
+        .collect()
+}
+
+const ATELIER: &str = "streams/atelier.yaml";
+const ATELIER_ITEM: &str = "boardItem: 22";
+
+#[tokio::test(flavor = "current_thread")]
+async fn board_rule_w43_to_w46_w56_w57_against_a_fake_forge() {
+    let tmp = TempDirGuard::new("ws-cost-1-board");
+    let token = make_short_lived_test_jwt("meridian-controller", 600, "board");
+    let token_file = tmp.path().join("oidc.token");
+    fs::write(&token_file, &token).unwrap();
+    let mut case = BoardCase::start(&token).await;
+    let pipeline = PrGatePipeline::new_standalone(
+        ForgejoGitAdapter::new(
+            case.adapter_cfg(Duration::from_secs(5)),
+            FileTokenProvider::new(token_file),
+        ),
+        FailClosedPreGateHook,
+        Default::default(),
+    );
+    let default_repo_path = "/api/v1/repos/meridian/declarations/issues/";
+
+    // W43: head without `boardItem` fails with `stream-board-item-missing` and reads no board.
+    let (pr, sha) = case.pr(&[(ATELIER, "\n  boardItem: 22", "")]);
+    let out = pipeline.evaluate_pull_request(pr).await.unwrap();
+    assert_eq!(finding_codes(&out), ["stream-board-item-missing"]);
+    assert_eq!(
+        case.states(&sha, "meridian-ws/check").last().unwrap(),
+        "failure"
+    );
+    assert!(case.git_srv.issue_reads().is_empty());
+
+    // W43: the same Stream without `boardItem` on base and with it on head passes this rule.
+    let (_, base_without) = case.pr(&[(ATELIER, "\n  boardItem: 22", "")]);
+    let (pr, sha) = case.pr_with_base(&base_without, &[]);
+    let out = pipeline.evaluate_pull_request(pr).await.unwrap();
+    assert!(out.check_report.is_ok(), "{:?}", out.check_report.findings);
+    assert_eq!(
+        case.states(&sha, "meridian-ws/check").last().unwrap(),
+        "success"
+    );
+    // Defaults: the board is the declaration repository's own `owner/name` from its URL.
+    assert_eq!(
+        case.git_srv.issue_reads(),
+        [format!("{default_repo_path}22")]
+    );
+
+    // W44: 404 and a pull request's number both give `board-item-not-found`.
+    case.git_srv.set_issue(33, None);
+    case.git_srv
+        .set_issue(34, Some(mock_issue("open", &["kind/task"], true)));
+    for item in ["boardItem: 33", "boardItem: 34"] {
+        let (pr, sha) = case.pr(&[(ATELIER, ATELIER_ITEM, item)]);
+        let out = pipeline.evaluate_pull_request(pr).await.unwrap();
+        assert_eq!(finding_codes(&out), ["board-item-not-found"], "{item}");
+        assert_eq!(out.check_report.findings[0].path, ATELIER);
+        assert_eq!(
+            case.states(&sha, "meridian-ws/check").last().unwrap(),
+            "failure"
+        );
+    }
+
+    // W45: neither label or both refuse; exactly one of the default labels with `open` passes.
+    case.git_srv
+        .set_issue(35, Some(mock_issue("open", &["bug"], false)));
+    case.git_srv.set_issue(
+        36,
+        Some(mock_issue("open", &["kind/epic", "kind/task"], false)),
+    );
+    case.git_srv
+        .set_issue(37, Some(mock_issue("open", &["kind/epic", "bug"], false)));
+    for (item, expected) in [
+        ("boardItem: 35", vec!["board-item-not-epic-or-task"]),
+        ("boardItem: 36", vec!["board-item-not-epic-or-task"]),
+        ("boardItem: 37", vec![]),
+        ("boardItem: 38", vec![]),
+    ] {
+        let (pr, _) = case.pr(&[(ATELIER, ATELIER_ITEM, item)]);
+        let out = pipeline.evaluate_pull_request(pr).await.unwrap();
+        assert_eq!(finding_codes(&out), expected, "{item}");
+    }
+
+    // W46: a new reference to a closed issue fails with `board-item-closed`.
+    case.git_srv
+        .set_issue(39, Some(mock_issue("closed", &["kind/task"], false)));
+    let (pr, _) = case.pr(&[(ATELIER, ATELIER_ITEM, "boardItem: 39")]);
+    let out = pipeline.evaluate_pull_request(pr).await.unwrap();
+    assert_eq!(finding_codes(&out), ["board-item-closed"]);
+
+    // W46: a pull request that leaves the Stream file (and its since-closed item) unchanged
+    // makes no board read; changing another field of that Stream file reads it again and admits
+    // the kept closed item (Q1).
+    case.git_srv
+        .set_issue(22, Some(mock_issue("closed", &["kind/task"], false)));
+    let reads_before = case.git_srv.issue_reads().len();
+    let (pr, _) = case.pr(&[(
+        "installation.yaml",
+        "modelTokensPerDay: 5000000",
+        "modelTokensPerDay: 6000000",
+    )]);
+    let out = pipeline.evaluate_pull_request(pr).await.unwrap();
+    assert!(out.check_report.is_ok(), "{:?}", out.check_report.findings);
+    assert_eq!(case.git_srv.issue_reads().len(), reads_before);
+    let (pr, _) = case.pr(&[(ATELIER, "size: small", "size: medium")]);
+    let out = pipeline.evaluate_pull_request(pr).await.unwrap();
+    assert!(out.check_report.is_ok(), "{:?}", out.check_report.findings);
+    assert_eq!(case.git_srv.issue_reads().len(), reads_before + 1);
+    case.git_srv
+        .set_issue(22, Some(mock_issue("open", &["kind/task"], false)));
+
+    // W56: only `repo` set replaces the repository and keeps the default labels, so both Streams'
+    // `kind/task` items on the new board pass.
+    let reads_before = case.git_srv.issue_reads().len();
+    let (pr, _) = case.pr(&[(
+        "installation.yaml",
+        "  labelPrefix:",
+        "  board: {repo: planung/tafel}\n  labelPrefix:",
+    )]);
+    let out = pipeline.evaluate_pull_request(pr).await.unwrap();
+    assert!(out.check_report.is_ok(), "{:?}", out.check_report.findings);
+    assert_eq!(
+        case.git_srv.issue_reads()[reads_before..],
+        [
+            "/api/v1/repos/planung/tafel/issues/22".to_owned(),
+            "/api/v1/repos/planung/tafel/issues/23".to_owned()
+        ]
+    );
+
+    // W56 and W57: a change of `installation.board` reads every Stream against head's board, and
+    // set values replace the defaults (repository and both labels).
+    let board = "  board: {repo: planung/tafel, epicLabel: typ/epos, taskLabel: typ/aufgabe}\n  labelPrefix:";
+    let reads_before = case.git_srv.issue_reads().len();
+    let (pr, _) = case.pr(&[("installation.yaml", "  labelPrefix:", board)]);
+    let out = pipeline.evaluate_pull_request(pr).await.unwrap();
+    assert_eq!(
+        finding_codes(&out),
+        ["board-item-not-epic-or-task", "board-item-not-epic-or-task"]
+    );
+    assert_eq!(
+        case.git_srv.issue_reads()[reads_before..],
+        [
+            "/api/v1/repos/planung/tafel/issues/22".to_owned(),
+            "/api/v1/repos/planung/tafel/issues/23".to_owned()
+        ]
+    );
+    case.git_srv
+        .set_issue(22, Some(mock_issue("open", &["typ/aufgabe"], false)));
+    case.git_srv
+        .set_issue(23, Some(mock_issue("open", &["typ/epos"], false)));
+    let out = pipeline.evaluate_pull_request(pr).await.unwrap();
+    assert!(out.check_report.is_ok(), "{:?}", out.check_report.findings);
+    // Under a changed board a closed item counts as a new reference and is refused (W57, W46).
+    case.git_srv
+        .set_issue(23, Some(mock_issue("closed", &["typ/epos"], false)));
+    let out = pipeline.evaluate_pull_request(pr).await.unwrap();
+    assert_eq!(finding_codes(&out), ["board-item-closed"]);
+
+    case.git_srv.shutdown().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn board_rule_w47_unreachable_board_is_error_never_success() {
+    let tmp = TempDirGuard::new("ws-cost-1-board-w47");
+    let token = make_short_lived_test_jwt("meridian-controller", 600, "board-w47");
+    let token_file = tmp.path().join("oidc.token");
+    fs::write(&token_file, &token).unwrap();
+    let mut case = BoardCase::start(&token).await;
+    let (pr, sha) = case.pr(&[(ATELIER, ATELIER_ITEM, "boardItem: 24")]);
+
+    let standalone = PrGatePipeline::new_standalone(
+        ForgejoGitAdapter::new(
+            case.adapter_cfg(Duration::from_millis(500)),
+            FileTokenProvider::new(token_file.clone()),
+        ),
+        FailClosedPreGateHook,
+        Default::default(),
+    );
+    let gated = PrGatePipeline::new(
+        ForgejoGitAdapter::new(
+            case.adapter_cfg(Duration::from_millis(500)),
+            FileTokenProvider::new(token_file),
+        ),
+        FixedErrorKernelClient {
+            error: KernelGateError::Timeout,
+        },
+    );
+
+    // 200 is an answer with an unexpected body, 302 a redirect the client does not follow.
+    for fault in ["503", "401", "403", "302", "200", "timeout"] {
+        match fault {
+            "timeout" => case.git_srv.set_issue_hang(true),
+            code => case.git_srv.set_issue_fault(Some(code.parse().unwrap())),
+        }
+        let out = standalone.evaluate_pull_request(pr).await.unwrap();
+        assert_eq!(out.gate_status, CommitStatusState::Error, "{fault}");
+        assert_eq!(out.kernel_error_code, None, "{fault}");
+        assert!(
+            finding_codes(&out).contains(&"board-unreachable"),
+            "{fault}"
+        );
+        assert_eq!(
+            case.states(&sha, "meridian-ws/check").last().unwrap(),
+            "error"
+        );
+
+        let out = gated.evaluate_pull_request(pr).await.unwrap();
+        assert_eq!(out.gate_status, CommitStatusState::Error, "{fault}");
+        assert_eq!(out.kernel_error_code, Some("board-unreachable"), "{fault}");
+        assert_eq!(
+            case.states(&sha, "meridian-ws/check").last().unwrap(),
+            "error"
+        );
+        assert_eq!(
+            case.states(&sha, "meridian-ws/gate").last().unwrap(),
+            "error"
+        );
+        case.git_srv.set_issue_fault(None);
+        case.git_srv.set_issue_hang(false);
+    }
+    // While the forge failed, neither context was ever `success` for that head.
+    for context in ["meridian-ws/check", "meridian-ws/gate"] {
+        assert!(!case.states(&sha, context).iter().any(|s| s == "success"));
+    }
+    // The next event re-evaluates; with the board back the kernel-gated check passes and the Gate
+    // gives this kernel's own result (its timeout), no longer the board's.
+    let out = gated.evaluate_pull_request(pr).await.unwrap();
+    assert!(out.check_report.is_ok(), "{:?}", out.check_report.findings);
+    assert_eq!(
+        case.states(&sha, "meridian-ws/check").last().unwrap(),
+        "success"
+    );
+    assert_ne!(out.kernel_error_code, Some("board-unreachable"));
+    assert!(out.kernel_error_code.is_some());
+    // And so does the standalone check.
+    let out = standalone.evaluate_pull_request(pr).await.unwrap();
+    assert!(out.check_report.is_ok(), "{:?}", out.check_report.findings);
+    assert_eq!(
+        case.states(&sha, "meridian-ws/check").last().unwrap(),
+        "success"
+    );
+
+    case.git_srv.shutdown().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn board_issue_read_works_with_the_token_file_and_the_identity_service_token() {
+    let tmp = TempDirGuard::new("ws-cost-1-board-credentials");
+
+    // 1. Mounted token file (`WORKSPACE_CONTROLLER_GIT_TOKEN_FILE`, opaque Forgejo token).
+    let opaque = "0123456789abcdef0123456789abcdef01234567";
+    let token_path = tmp.path().join("git.token");
+    fs::write(&token_path, format!("{opaque}\n")).unwrap();
+    let case = BoardCase::start(opaque).await;
+    let adapter = ForgejoGitAdapter::new(
+        case.adapter_cfg(Duration::from_secs(5)),
+        GitTokenFileProvider::new(token_path),
+    );
+    let issue = workspace_controller::git::GitAdapter::fetch_board_issue(
+        &adapter,
+        "meridian/declarations",
+        22,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!issue.closed && !issue.is_pull_request);
+    assert_eq!(issue.labels, ["kind/task"]);
+    case.git_srv.shutdown().await;
+
+    // 2. Identity-service token (RFC 7523 client assertion, the documented default).
+    let exchanged = "short-lived-exchanged-jwt-board";
+    let sa_jwt_path = tmp.path().join("sa.jwt");
+    fs::write(
+        &sa_jwt_path,
+        make_short_lived_test_jwt("system:serviceaccount:ws:ctrl", 600, "board-sa"),
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let token_addr = listener.local_addr().unwrap();
+    let token_srv = tokio::spawn(async move {
+        let (mut tcp, _) = listener.accept().await.unwrap();
+        let _ = read_plain_http_request(&mut tcp).await.unwrap();
+        let body = format!(r#"{{"access_token":"{exchanged}","expires_in":300}}"#);
+        let wire = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        tcp.write_all(wire.as_bytes()).await.unwrap();
+    });
+    let case = BoardCase::start(exchanged).await;
+    case.git_srv.set_issue(22, None);
+    let provider = OidcClientAssertionTokenProvider::new(
+        &format!("http://127.0.0.1:{}/token", token_addr.port()),
+        "ctrl-oidc-client",
+        None,
+        sa_jwt_path,
+        None,
+        true,
+    )
+    .unwrap();
+    let adapter = ForgejoGitAdapter::new(case.adapter_cfg(Duration::from_secs(5)), provider);
+    let missing = workspace_controller::git::GitAdapter::fetch_board_issue(
+        &adapter,
+        "meridian/declarations",
+        22,
+    )
+    .await
+    .unwrap();
+    assert!(missing.is_none(), "404 is `Ok(None)`, not an error");
+    assert_eq!(case.git_srv.issue_reads().len(), 1);
+    token_srv.await.unwrap();
+    case.git_srv.shutdown().await;
 }

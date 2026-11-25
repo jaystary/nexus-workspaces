@@ -360,6 +360,8 @@ class Stack:
         self.vc: LiveVClusterHandle | None = None
         self.hmac = secrets.token_hex(16)
         self.base_decl: dict[str, str] = {}
+        # The board issue the probe's Stream names (`boardItem`), made on the forge in `_seed_forge`.
+        self.board_item = 0
         self.node_input: dict[str, Any] = {}
         self.forge_token = ""
         self.forge_admin_kept = ""
@@ -605,6 +607,8 @@ class Stack:
         # A personal access token for the author's pushes only; the controller signs in (`_controller`).
         forge.seed(repo_slug=self.repo_slug, writers=self.users, token_users=self.users[:1])
         forge.register_signing_key(self.users[0])
+        # The board item must exist before main names it (SPEC.md section 4.3).
+        self.board_item = forge.create_board_issue(user=self.forge_admin)
         self.inst_doc = build_synthetic_installation_doc(
             installation_name=self.host.installation,
             factory_name=self.host.factory,
@@ -621,7 +625,10 @@ class Stack:
             "installation.yaml": yaml.safe_dump(self.inst_doc, sort_keys=False),
             "tombstones.yaml": "schema: workspaces/v1\ntombstones: []\n",
             f"streams/{self.host.stream}.yaml": yaml.safe_dump(
-                build_synthetic_stream_doc(stream_name=self.host.stream, lifecycle="active", uses_kernel=True), sort_keys=False
+                build_synthetic_stream_doc(
+                    stream_name=self.host.stream, lifecycle="active", uses_kernel=True, board_item=self.board_item
+                ),
+                sort_keys=False,
             ),
         }
         forge.push(branch="main", files=self.base_decl, user=self.users[0])
@@ -779,7 +786,7 @@ class Stack:
         self.made.append(("namespace", sns))
         kubectl("label", "namespace", sns, *(f"{k}={v}" for k, v in labels.items()))
         ring = load_ring_defaults()
-        stream_doc = build_synthetic_stream_doc(stream_name=h.stream, lifecycle="active", uses_kernel=True)
+        stream_doc = build_synthetic_stream_doc(stream_name=h.stream, lifecycle="active", uses_kernel=True, board_item=self.board_item)
         _, adapted, boundary = render_vcluster_and_boundary_charts(installation_doc=self.inst_doc, stream_doc=stream_doc, namespace=sns, ring_defaults=ring)
         self.vc = LiveVClusterHandle(
             namespace=sns,

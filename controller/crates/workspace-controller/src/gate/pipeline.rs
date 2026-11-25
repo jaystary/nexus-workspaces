@@ -58,7 +58,8 @@ use workspace_model::adapter::{
 use workspace_model::canonical::EMPTY_BOOTSTRAP_AUTHORITY_CANONICAL;
 use workspace_model::config::ControllerConfig;
 use workspace_model::declarations::{
-    TreeSide, ValidationFinding, validate_installation_value, validate_stream_value,
+    DEFAULT_BOARD_EPIC_LABEL, DEFAULT_BOARD_TASK_LABEL, InstallationSpec, TreeSide,
+    ValidationFinding, validate_installation_value, validate_stream_value,
     validate_tombstones_value,
 };
 use workspace_model::domain::{DnsLabel, Lifecycle, StreamName};
@@ -85,8 +86,9 @@ use crate::gate::client::{
 use crate::gate::kernel_watch::{LeaderCheckFn, spawn_kernel_application_watcher_with_leader};
 use crate::gate::mtls::MtlsError;
 use crate::git::adapter::{
-    CommitStatusState, CommitStatusWrite, DeclarationTreeSnapshot, GitAdapter, GitError, GitSha,
-    GitTokenFileProvider, StatusContext, TreeEntryContent, TreeEntryKind, TreeFileEntry,
+    BoardIssue, CommitStatusState, CommitStatusWrite, DeclarationTreeSnapshot, GitAdapter,
+    GitError, GitSha, GitTokenFileProvider, PullRequestMetadata, StatusContext, TreeEntryContent,
+    TreeEntryKind, TreeFileEntry, parse_repo_owner_and_name,
 };
 use crate::git::forgejo::{
     DEFAULT_GIT_HTTP_TIMEOUT, ForgejoConfig, ForgejoGitAdapter, OidcClientAssertionTokenProvider,
@@ -185,6 +187,33 @@ pub struct PreGateTransitionRequirements {
     /// sets `usesKernel: true`. Standalone controllers (without kernel Gate configured) fail closed
     /// on PRs where `requires_kernel == true`.
     pub requires_kernel: bool,
+    /// Head `installation.board` with its defaults applied (`SPEC.md` §4.2); `None` when head
+    /// carries no valid `installation.yaml`.
+    pub board: Option<BoardTarget>,
+    /// Head Stream files whose board item is read in this pull request (`SPEC.md` §4.3): every
+    /// changed or new Stream file, and every Stream file when the effective board changed.
+    pub board_reads: Vec<BoardRead>,
+}
+
+/// The board the reads go to, defaults applied (`SPEC.md` §4.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoardTarget {
+    /// `owner/name` at `git.apiUrl`.
+    pub repo: String,
+    pub epic_label: String,
+    pub task_label: String,
+}
+
+/// One board read: the head Stream file, the position of its `boardItem`, and the number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoardRead {
+    pub path: String,
+    pub line: usize,
+    pub column: usize,
+    pub item: u64,
+    /// The reference is new or changed (`boardItem` or the board): only then is a closed issue
+    /// refused; a closed item kept by an otherwise changed Stream file is admitted (Q1).
+    pub reference_changed: bool,
 }
 
 /// Pluggable read-only live pre-gate hook invoked before kernel `POST /v1/gate` (`SPEC.md` §§4.6, 8.5).
@@ -651,6 +680,155 @@ where
         let _ = self.git.publish_commit_status(head_sha, &status).await;
     }
 
+    /// Reads every board item of `reqs.board_reads` once and returns the refusals (`W44`–`W46`);
+    /// any read that fails is returned as the `board-unreachable` finding with its error.
+    async fn read_board(
+        &self,
+        reqs: &PreGateTransitionRequirements,
+    ) -> Result<Vec<ValidationFinding>, Box<(ValidationFinding, GitError)>> {
+        let mut findings = Vec::new();
+        for read in &reqs.board_reads {
+            let finding = |code: &str, rule: &str, message: String| {
+                ValidationFinding::new(
+                    code,
+                    TreeSide::Head,
+                    &read.path,
+                    read.line,
+                    read.column,
+                    rule,
+                    message,
+                )
+            };
+            let as_unreachable = |err: GitError| {
+                let message = format!(
+                    "board item {} could not be read ({}); status stays `error` until the next event",
+                    read.item,
+                    err.code()
+                );
+                Box::new((finding("board-unreachable", "W47", message), err))
+            };
+            let Some(board) = &reqs.board else {
+                return Err(as_unreachable(GitError::InvalidConfig {
+                    field: "board",
+                    reason: "board repository cannot be derived from `git.declarationRepo`",
+                }));
+            };
+            let issue = self
+                .git
+                .fetch_board_issue(&board.repo, read.item)
+                .await
+                .map_err(as_unreachable)?;
+            match issue {
+                None
+                | Some(BoardIssue {
+                    is_pull_request: true,
+                    ..
+                }) => findings.push(finding(
+                    "board-item-not-found",
+                    "W44",
+                    format!(
+                        "`boardItem` {} is no issue of `{}` (or the controller's account cannot read it, B7)",
+                        read.item, board.repo
+                    ),
+                )),
+                Some(issue) => {
+                    let has = |label: &str| issue.labels.iter().any(|l| l == label);
+                    if has(&board.epic_label) == has(&board.task_label) {
+                        findings.push(finding(
+                            "board-item-not-epic-or-task",
+                            "W45",
+                            format!(
+                                "issue {} of `{}` must carry exactly one of `{}` and `{}`",
+                                read.item, board.repo, board.epic_label, board.task_label
+                            ),
+                        ));
+                    } else if issue.closed && read.reference_changed {
+                        findings.push(finding(
+                            "board-item-closed",
+                            "W46",
+                            format!("issue {} of `{}` is closed", read.item, board.repo),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(findings)
+    }
+
+    /// Publishes `<statusContext>/check = error` (and `<statusContext>/gate = error` with a
+    /// kernel) for an unreachable board; nothing retries (`SPEC.md` §4.3, `W47`).
+    async fn publish_board_unreachable(
+        &self,
+        meta: &PullRequestMetadata,
+        mut check_report: CheckReport,
+        unreachable: Box<(ValidationFinding, GitError)>,
+        span: &mut impl Span,
+    ) -> Result<PrGateOutcome, PipelineError> {
+        let (finding, err) = *unreachable;
+        let check_context = self.git.status_context().check_context();
+        let desc = format!(
+            "Declaration check error ({}): {}: {}",
+            finding.code,
+            finding.path,
+            err.code()
+        );
+        check_report.findings.push(finding);
+        check_report.status = CheckStatus::Failed;
+        span.set_attribute(KeyValue::new("workspace.error_code", "board-unreachable"));
+        let (trace_id, span_id) = span_ids(&*span);
+        tracing::warn!(
+            event = "pr_gate_board_unreachable",
+            task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+            pr_number = meta.pr_number,
+            head_sha = %meta.head_sha,
+            error_code = err.code(),
+            error_class = err.class().as_str(),
+            detail = %err,
+            trace_id = %trace_id,
+            span_id = %span_id,
+        );
+        let mut writes = vec![CommitStatusWrite::new(
+            &check_context,
+            CommitStatusState::Error,
+            &desc,
+            None,
+        )];
+        if !self.is_standalone() {
+            writes.push(CommitStatusWrite::new(
+                self.git.status_context().gate_context(),
+                CommitStatusState::Error,
+                "Gate unavailable (fail closed): board-unreachable",
+                None,
+            ));
+        }
+        for write in &writes {
+            if let Err(source) = self.git.publish_commit_status(&meta.head_sha, write).await {
+                span.end();
+                return Err(PipelineError::GitStatusWrite {
+                    context: write.context.clone(),
+                    source,
+                });
+            }
+        }
+        span.end();
+        Ok(PrGateOutcome {
+            pr_number: meta.pr_number,
+            base_sha: meta.base_sha.clone(),
+            head_sha: meta.head_sha.clone(),
+            check_report,
+            detached_prune_ready: false,
+            adapter_prune_ready: false,
+            quiesce_ready: false,
+            gate_open: false,
+            gate_status: CommitStatusState::Error,
+            decision: None,
+            authority_decision: None,
+            published_authority_digest: None,
+            // The kernel was never asked; the code tells a kernel-gated caller why `gate` is `error`.
+            kernel_error_code: (!self.is_standalone()).then_some("board-unreachable"),
+        })
+    }
+
     /// Evaluates pull request `pr_number` end to end, serializing per PR, clearing any stale green
     /// via `pending` first, verifying `merge_base` freshness, and publishing `<statusContext>/check`
     /// (plus `<statusContext>/gate` when kernel-gated) against the authoritative `head_sha` read
@@ -878,11 +1056,29 @@ where
         };
 
         // 5. Run deterministic WS4b declaration validation over authoritative base & head trees.
-        let (check_report, transition_reqs, gate_ctx) = validate_declaration_trees_with_context(
+        let (mut check_report, transition_reqs, gate_ctx) = validate_declaration_trees_with_context(
             &base_tree,
             &head_tree,
             &self.validation_options,
         );
+
+        // 5b. Board rule (`SPEC.md` §4.3): live, after the offline form passed. An unreachable
+        //     board is `error`, never `success`, and stays until the next event re-evaluates.
+        if check_report.is_ok() && !transition_reqs.board_reads.is_empty() {
+            match self.read_board(&transition_reqs).await {
+                Ok(board_findings) if board_findings.is_empty() => {}
+                Ok(board_findings) => {
+                    check_report.findings.extend(board_findings);
+                    sort_findings(&mut check_report.findings);
+                    check_report.status = CheckStatus::Failed;
+                }
+                Err(unreachable) => {
+                    return self
+                        .publish_board_unreachable(&meta, check_report, unreachable, &mut span)
+                        .await;
+                }
+            }
+        }
         let check_passed = check_report.is_ok();
 
         // Standalone branch: zero kernel calls; fails closed if declarations require a kernel,
@@ -1805,8 +2001,10 @@ fn validate_declaration_trees_with_context(
     findings.extend(cross_findings);
     sort_findings(&mut findings);
 
-    let transition_reqs =
+    let mut transition_reqs =
         compute_transition_requirements(&base_set, &head_set, base_raw_kernel || head_raw_kernel);
+    (transition_reqs.board, transition_reqs.board_reads) =
+        compute_board_reads(base, head, &base_set, &head_set);
     let gate_ctx = compute_gate_change_context(base, head, &base_set, &head_set);
     let status = if findings.is_empty() {
         CheckStatus::Ok
@@ -1821,6 +2019,72 @@ fn validate_declaration_trees_with_context(
         findings,
     };
     (report, transition_reqs, gate_ctx)
+}
+
+/// Applies the `installation.board` defaults (`SPEC.md` §4.2): `repo` from the declaration
+/// repository's own `owner/name`, the labels `kind/epic` and `kind/task`.
+fn board_target(inst: &InstallationSpec) -> Option<BoardTarget> {
+    let board = inst.board.clone().unwrap_or_default();
+    let repo = match board.repo {
+        Some(repo) => repo,
+        None => {
+            let (owner, name) = parse_repo_owner_and_name(&inst.git.declaration_repo).ok()?;
+            format!("{owner}/{name}")
+        }
+    };
+    Some(BoardTarget {
+        repo,
+        epic_label: board
+            .epic_label
+            .unwrap_or_else(|| DEFAULT_BOARD_EPIC_LABEL.to_owned()),
+        task_label: board
+            .task_label
+            .unwrap_or_else(|| DEFAULT_BOARD_TASK_LABEL.to_owned()),
+    })
+}
+
+/// Every changed or new head Stream file is read; a change of the effective board (its `repo` or
+/// labels, defaults applied) changes every Stream's reference, so then all head Stream files are
+/// read (`SPEC.md` §4.3, `W57`).
+fn compute_board_reads(
+    base_tree: &DeclarationTreeSnapshot,
+    head_tree: &DeclarationTreeSnapshot,
+    base_set: &DeclarationSet,
+    head_set: &DeclarationSet,
+) -> (Option<BoardTarget>, Vec<BoardRead>) {
+    let target_of = |set: &DeclarationSet| {
+        set.installation
+            .as_ref()
+            .and_then(|i| board_target(&i.doc.installation))
+    };
+    let head_board = target_of(head_set);
+    let board_changed = head_board != target_of(base_set);
+    let changed: BTreeSet<String> = compute_changed_declaration_paths(base_tree, head_tree)
+        .into_iter()
+        .collect();
+    let base_items: BTreeMap<&str, Option<u64>> = base_set
+        .streams
+        .iter()
+        .map(|e| (e.loaded.path.as_str(), e.loaded.doc.stream.board_item))
+        .collect();
+    let reads = head_set
+        .streams
+        .iter()
+        .filter(|e| board_changed || changed.contains(&e.loaded.path))
+        .filter_map(|e| {
+            let item = e.loaded.doc.stream.board_item?;
+            let (line, column) = e.loaded.spans.value_span("/stream/boardItem");
+            Some(BoardRead {
+                path: e.loaded.path.clone(),
+                line,
+                column,
+                item,
+                reference_changed: board_changed
+                    || base_items.get(e.loaded.path.as_str()) != Some(&Some(item)),
+            })
+        })
+        .collect();
+    (head_board, reads)
 }
 
 fn compute_gate_change_context(
@@ -2956,6 +3220,7 @@ fn compute_transition_requirements(
         deleted_adapters: deleted_adapters.into_iter().collect(),
         quiesce_required_streams: quiesce_needed.into_iter().collect(),
         requires_kernel,
+        ..PreGateTransitionRequirements::default()
     }
 }
 

@@ -789,6 +789,28 @@
             }
           }
         },
+        "board": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Optional board (SPEC.md section 4.2, D23): the repository at git.apiUrl whose issues Streams name in boardItem. Omitted fields take their defaults; the effective epicLabel and taskLabel must differ (check, not schema).",
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^(?:[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}|\\.[A-Za-z0-9_-][A-Za-z0-9_.-]{0,126}|\\.\\.[A-Za-z0-9_.-]{1,126})/(?:[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}|\\.[A-Za-z0-9_-][A-Za-z0-9_.-]{0,126}|\\.\\.[A-Za-z0-9_.-]{1,126})$",
+              "description": "owner/name of the board repository (each segment 1 to 128 of A-Z a-z 0-9 _ . -, not exactly . or .., the rule git.declarationRepo follows); defaults to the declaration repository's own owner/name from git.declarationRepo."
+            },
+            "epicLabel": {
+              "type": "string",
+              "pattern": "^[!-~](?:[ -~]{0,62}[!-~])?$",
+              "description": "Label marking an epic; defaults to kind/epic."
+            },
+            "taskLabel": {
+              "type": "string",
+              "pattern": "^[!-~](?:[ -~]{0,62}[!-~])?$",
+              "description": "Label marking a task; defaults to kind/task."
+            }
+          }
+        },
         "labelPrefix": {
           "$ref": "#/$defs/qualifiedDnsName"
         }

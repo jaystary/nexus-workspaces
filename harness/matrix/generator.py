@@ -630,6 +630,8 @@ def generate_matrix(
             "offers": offers,
             "reaches": reaches,
             "ring": ring,
+            # (Vorschlag) a synthetic board issue number; the offline check reads no board.
+            "boardItem": 1,
         }
         if spec.access == "gitops":
             stream_body["delivery"] = _build_fixture_delivery_repo(inst, stream_name)

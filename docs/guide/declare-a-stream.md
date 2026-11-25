@@ -25,6 +25,7 @@ stream:
       port: 8080              # the container port behind it
   reaches: []
   ring: 0
+  boardItem: 17               # the epic or task on the board this Stream's cost goes to
 ```
 
 ```yaml
@@ -50,6 +51,7 @@ stream:
       service: ledger-api
       port: 8080
   ring: 0
+  boardItem: 23
 ```
 
 Inside `reports`, the API is then reachable as the Service `ledger-ledger-api` in the namespace `workspace` of its virtual cluster: the layer copies every reached offer there as `<stream>-<service>` (and, with the `core` block, the model gateway, telemetry and kernel Services). This copying of offers has not yet been tried on a live host. Both files pass the check below together with the installation of [`examples/first-stream/`](examples/first-stream), once that installation's ring 0 also names a snapshot image (`images.snapshot`), because `ledger` is an `admin` Stream.
@@ -73,6 +75,7 @@ All fields are required except `delivery`. Unknown fields are refused.
 | `offers` | list of `{namespace, service, port, outputDataClass?}` | Services inside this Stream that other Streams may reach. `service` at most 57 characters, unique. |
 | `reaches` | list of `{stream, service, port}` | offers of other Streams this Stream uses. A path exists only when one `reaches` exactly what the other `offers`. |
 | `ring` | a ring (a numbered set of pinned versions, see [`concepts.md`](concepts.md#ring)) of `installation.rings` | which vCluster, Kubernetes and image versions the Stream runs; a move to a ring with a lower Kubernetes version is refused. |
+| `boardItem` | integer, 1 or more | the number of the one epic or task (an issue of the board, `installation.board`) the Stream's cost is referred to. Required. The offline `check` checks only the form; the controller reads the issue whenever the pull request changes the Stream file (or the board) and refuses a number that is no issue, a pull request, or an issue with neither or both board labels, and a closed issue when the number (or the board) is new or changed; an unreachable board leaves the check at `error` until the next event. |
 
 The declaration holds no budget, no price and no Factory: limits are the quotas and the token caps, and the Factory is set once in `installation.yaml`.
 

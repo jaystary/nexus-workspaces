@@ -298,6 +298,17 @@ impl GitAdapter for InMemoryStandaloneGit {
         Ok((self.base_tree.clone(), self.head_tree.clone()))
     }
 
+    async fn fetch_board_issue(
+        &self,
+        _repo: &str,
+        _number: u64,
+    ) -> Result<Option<workspace_controller::git::BoardIssue>, GitError> {
+        Ok(Some(workspace_controller::git::BoardIssue {
+            is_pull_request: false,
+            closed: false,
+            labels: vec!["kind/task".to_owned()],
+        }))
+    }
     async fn publish_commit_status(
         &self,
         _commit_sha: &GitSha,

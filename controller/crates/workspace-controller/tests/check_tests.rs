@@ -660,10 +660,10 @@ fn exact_schema_parity_rejects_all_95_invalid_declaration_fixtures() {
     );
     pr_boundary.replace_in_head("installation.yaml", "cpu: 500m", "cpu: \"0.50\"");
     let offering = format!(
-        "schema: workspaces/v1\nstream:\n  name: {max_stream}\n  lifecycle: active\n  size: small\n  pool: shared\n  runtime: default\n  access: gitops\n  usesKernel: false\n  dataClass: normal\n  modelTokensPerDay: 0\n  offers:\n    - namespace: ns-a\n      service: {max_offer_svc}\n      port: 65535\n    - namespace: ns-b\n      service: {fit_reach_svc}\n      port: 1\n  reaches: []\n  ring: 1\n"
+        "schema: workspaces/v1\nstream:\n  name: {max_stream}\n  lifecycle: active\n  size: small\n  pool: shared\n  runtime: default\n  access: gitops\n  usesKernel: false\n  dataClass: normal\n  modelTokensPerDay: 0\n  offers:\n    - namespace: ns-a\n      service: {max_offer_svc}\n      port: 65535\n    - namespace: ns-b\n      service: {fit_reach_svc}\n      port: 1\n  reaches: []\n  ring: 1\n  boardItem: 1\n"
     );
     let reaching = format!(
-        "schema: workspaces/v1\nstream:\n  name: consumer-a\n  lifecycle: sleeping\n  size: small\n  pool: shared\n  runtime: default\n  access: gitops\n  usesKernel: false\n  dataClass: normal\n  modelTokensPerDay: 4294967295\n  offers: []\n  reaches:\n    - stream: {max_stream}\n      service: {fit_reach_svc}\n      port: 1\n  ring: 1\n"
+        "schema: workspaces/v1\nstream:\n  name: consumer-a\n  lifecycle: sleeping\n  size: small\n  pool: shared\n  runtime: default\n  access: gitops\n  usesKernel: false\n  dataClass: normal\n  modelTokensPerDay: 4294967295\n  offers: []\n  reaches:\n    - stream: {max_stream}\n      service: {fit_reach_svc}\n      port: 1\n  ring: 1\n  boardItem: 1\n"
     );
     fs::write(
         pr_boundary.head.join(format!("streams/{max_stream}.yaml")),
@@ -2092,4 +2092,90 @@ fn pools_controlplane_tolerations_validate_and_fail_closed() {
     let rep_9_bad = pr_9_bad.run();
     assert_refused(&rep_9_bad, "schema-out-of-range", "schema");
     assert_refused(&rep_9_bad, "schema-invalid-enum", "schema");
+}
+
+#[test]
+fn board_item_form_w43_and_w48_offline_without_a_forge() {
+    // W48: a non-integer or zero `boardItem` is refused by schema; the offline check has no forge,
+    // so it reads no board (the number 999999 names no issue anywhere and still passes).
+    for (value, code, rule) in [
+        ("0", "schema-out-of-range", "schema"),
+        ("-3", "schema-out-of-range", "schema"),
+        ("\"17\"", "schema-invalid-type", "schema"),
+        ("1.5", "yaml-unsupported-number", "D20"),
+    ] {
+        let pr = PrFixture::from_vocab("standalone");
+        pr.replace_in_head(
+            "streams/atelier.yaml",
+            "boardItem: 22",
+            &format!("boardItem: {value}"),
+        );
+        assert_refused(&pr.run(), code, rule);
+    }
+    let pr = PrFixture::from_vocab("standalone");
+    pr.replace_in_head("streams/atelier.yaml", "boardItem: 22", "boardItem: 999999");
+    let (code, rep, _) = pr.run_cli(&[]);
+    assert_eq!(code, 0, "{rep:?}");
+
+    // W43: required on head (`stream-board-item-missing`), admitted absent on base.
+    let pr = PrFixture::from_vocab("standalone");
+    pr.replace_in_head("streams/atelier.yaml", "\n  boardItem: 22", "");
+    let (code, rep, _) = pr.run_cli(&[]);
+    assert_eq!(code, 1);
+    assert_refused(&rep, "stream-board-item-missing", "W43");
+    let pr = PrFixture::from_vocab("standalone");
+    pr.replace_in_base("streams/atelier.yaml", "\n  boardItem: 22", "");
+    assert!(pr.run().is_ok());
+
+    // `installation.board` form: defaults need no field, unknown keys and bad values are refused.
+    let pr = PrFixture::from_vocab("standalone");
+    pr.replace_in_head(
+        "installation.yaml",
+        "  labelPrefix:",
+        "  board: {repo: planung/tafel, epicLabel: typ/epos, taskLabel: typ/aufgabe}\n  labelPrefix:",
+    );
+    assert!(pr.run().is_ok());
+    for (board, code) in [
+        ("{repo: tafel}", "schema-invalid-format"),
+        ("{repo: ../tafel}", "schema-invalid-format"),
+        ("{epicLabel: \"\"}", "schema-invalid-format"),
+        ("{taskLabel: \" kind/task\"}", "schema-invalid-format"),
+        ("{owner: planung}", "schema-unknown-field"),
+        ("null", "schema-invalid-type"),
+    ] {
+        let pr = PrFixture::from_vocab("standalone");
+        pr.replace_in_head(
+            "installation.yaml",
+            "  labelPrefix:",
+            &format!("  board: {board}\n  labelPrefix:"),
+        );
+        assert_refused(&pr.run(), code, "schema");
+    }
+    // A leading dot is admitted, as for `git.declarationRepo`; exactly `.` is not.
+    for (board, ok) in [
+        ("{repo: .planung/.tafel}", true),
+        ("{repo: planung/.}", false),
+    ] {
+        let pr = PrFixture::from_vocab("standalone");
+        pr.replace_in_head(
+            "installation.yaml",
+            "  labelPrefix:",
+            &format!("  board: {board}\n  labelPrefix:"),
+        );
+        assert_eq!(pr.run().is_ok(), ok, "{board}");
+    }
+    // Equal effective labels (here the epic label set to the default task label) can never pass
+    // W45, so `check` refuses them on `/installation/board`.
+    for board in [
+        "{epicLabel: kind/task}",
+        "{epicLabel: typ/x, taskLabel: typ/x}",
+    ] {
+        let pr = PrFixture::from_vocab("standalone");
+        pr.replace_in_head(
+            "installation.yaml",
+            "  labelPrefix:",
+            &format!("  board: {board}\n  labelPrefix:"),
+        );
+        assert_refused(&pr.run(), "board-labels-equal", "W56");
+    }
 }

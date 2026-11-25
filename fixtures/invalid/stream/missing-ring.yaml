@@ -22,3 +22,4 @@ stream:
   - stream: versand
     service: status-feed
     port: 8443
+  boardItem: 17

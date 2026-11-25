@@ -8,7 +8,7 @@ pub mod forgejo;
 pub mod webhook;
 
 pub use adapter::{
-    AdapterDirSnapshot, CommitStatusState, CommitStatusWrite, DeclarationTreeSnapshot,
+    AdapterDirSnapshot, BoardIssue, CommitStatusState, CommitStatusWrite, DeclarationTreeSnapshot,
     FileTokenProvider, GitAdapter, GitError, GitSha, GitTokenFileProvider,
     MAX_SHORT_LIVED_JWT_TTL_SECS, MAX_STATUS_CONTEXT_LEN, MAX_STATUS_DESCRIPTION_BYTES,
     MAX_TOKEN_FILE_BYTES, ParsedHttpUrl, PullRequestMetadata, PullRequestSnapshot, StatusContext,

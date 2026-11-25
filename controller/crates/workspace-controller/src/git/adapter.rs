@@ -582,6 +582,16 @@ pub struct PullRequestSnapshot {
     pub head_tree: DeclarationTreeSnapshot,
 }
 
+/// The facts of a board issue the board rule uses (`SPEC.md` §4.3): never author, assignees or
+/// comments, so no person enters the cost statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoardIssue {
+    /// The number names a pull request, not an issue (Forgejo numbers both in one sequence).
+    pub is_pull_request: bool,
+    pub closed: bool,
+    pub labels: Vec<String>,
+}
+
 /// Outbound Git API bearer token source (`SPEC.md` §7.2, `U24`).
 ///
 /// The target contract (`schemas/contracts/git.schema.json`, `staticTokenAllowed: false`) uses
@@ -886,6 +896,15 @@ pub trait GitAdapter: Send + Sync {
         &self,
     ) -> impl Future<Output = Result<Vec<u64>, GitError>> + Send;
 
+    /// Reads issue `number` of the board repository `repo` (`owner/name` at `git.apiUrl`) for the
+    /// board rule (`SPEC.md` §4.3); `Ok(None)` when the forge answers 404. Every other failure is
+    /// an `Err`, which the pipeline reports as `board-unreachable`.
+    fn fetch_board_issue(
+        &self,
+        repo: &str,
+        number: u64,
+    ) -> impl Future<Output = Result<Option<BoardIssue>, GitError>> + Send;
+
     /// Publishes `<statusContext>/check` or `<statusContext>/gate` on commit `sha`.
     fn publish_commit_status(
         &self,
@@ -1091,15 +1110,9 @@ pub fn parse_repo_owner_and_name(declaration_repo: &str) -> Result<(String, Stri
     let owner = segments[0];
     let repo_raw = segments[1];
     let repo = repo_raw.strip_suffix(".git").unwrap_or(repo_raw);
-    let is_safe_segment = |s: &str| {
-        !s.is_empty()
-            && s.len() <= 128
-            && s != "."
-            && s != ".."
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-    };
-    if !is_safe_segment(owner) || !is_safe_segment(repo) {
+    if !workspace_model::quantities::is_repo_segment(owner)
+        || !workspace_model::quantities::is_repo_segment(repo)
+    {
         return Err(GitError::InvalidUrl {
             field: "declarationRepo",
             reason: "repository owner/name contains forbidden characters",

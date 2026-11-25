@@ -2471,6 +2471,59 @@ class SchemaSuiteTest(unittest.TestCase):
                 errs = list(self.validators["installation.schema.json"].iter_errors(mutated))
                 self.assertTrue(errs, f"expected rejection for installation.connect={label}")
 
+    def test_board_item_and_installation_board_ws_cost_1(self) -> None:
+        # Every valid fixture Stream carries `boardItem` (SPEC.md section 4.3, WS-COST-1).
+        for stream_path in sorted(FIXTURES_DIR.glob("*/streams/*.yaml")):
+            with self.subTest(stream=str(stream_path)):
+                self.assertIsInstance(load_yaml(stream_path)["stream"].get("boardItem"), int)
+
+        stream_doc = load_yaml(FIXTURES_DIR / "standalone" / "streams" / "atelier.yaml")
+        stream_validator = self.validators["stream.schema.json"]
+        absent = copy.deepcopy(stream_doc)
+        del absent["stream"]["boardItem"]
+        # Optional in the schema: a base without it is admitted; `check` requires it on head (W43).
+        self.assertEqual(list(stream_validator.iter_errors(absent)), [])
+        for good in (1, 9007199254740991):
+            doc = copy.deepcopy(stream_doc)
+            doc["stream"]["boardItem"] = good
+            self.assertEqual(list(stream_validator.iter_errors(doc)), [], good)
+        for bad in (0, -1, "17", 1.5, None, 9007199254740992):
+            with self.subTest(boardItem=bad):
+                doc = copy.deepcopy(stream_doc)
+                doc["stream"]["boardItem"] = bad
+                self.assertTrue(list(stream_validator.iter_errors(doc)), f"accepted boardItem={bad!r}")
+
+        inst_doc = load_yaml(FIXTURES_DIR / "standalone" / "installation.yaml")
+        inst_validator = self.validators["installation.schema.json"]
+        for good in (
+            {},
+            {"repo": "planung/tafel"},
+            {"repo": "org_a/board.v2", "epicLabel": "typ/epos", "taskLabel": "Typ: Aufgabe"},
+            # A leading dot is admitted, as for `git.declarationRepo` (SPEC.md section 4.2).
+            {"repo": ".planung/.tafel"},
+        ):
+            doc = copy.deepcopy(inst_doc)
+            doc["installation"]["board"] = good
+            self.assertEqual(list(inst_validator.iter_errors(doc)), [], good)
+        for label, bad in (
+            ("null", None),
+            ("unknown-key", {"owner": "planung"}),
+            ("repo-one-segment", {"repo": "tafel"}),
+            ("repo-three-segments", {"repo": "a/b/c"}),
+            ("repo-dot-dot", {"repo": "../tafel"}),
+            ("repo-dot", {"repo": "planung/."}),
+            ("repo-segment-129-chars", {"repo": "planung/" + "t" * 129}),
+            ("repo-url", {"repo": "https://git.example.org/planung/tafel"}),
+            ("label-empty", {"epicLabel": ""}),
+            ("label-leading-space", {"taskLabel": " kind/task"}),
+            ("label-65-chars", {"taskLabel": "k" * 65}),
+            ("label-non-string", {"epicLabel": 3}),
+        ):
+            with self.subTest(board=label):
+                doc = copy.deepcopy(inst_doc)
+                doc["installation"]["board"] = bad
+                self.assertTrue(list(inst_validator.iter_errors(doc)), f"accepted board {label}")
+
 
 if __name__ == "__main__":
     unittest.main()

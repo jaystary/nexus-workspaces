@@ -638,6 +638,7 @@ fn make_stream_spec(name: &str, lifecycle: Lifecycle, uses_kernel: bool) -> Stre
         offers: Vec::new(),
         reaches: Vec::new(),
         ring: 1,
+        board_item: Some(1),
     }
 }
 
@@ -1835,7 +1836,7 @@ installation:
 
     let parse_stream = |lc: &str| -> StreamEntry {
         let yaml = format!(
-            "schema: workspaces/v1\nstream:\n  name: harbor\n  lifecycle: {lc}\n  size: small\n  pool: shared\n  runtime: default\n  access: gitops\n  usesKernel: true\n  dataClass: normal\n  modelTokensPerDay: 1000\n  offers: []\n  reaches: []\n  ring: 0\n"
+            "schema: workspaces/v1\nstream:\n  name: harbor\n  lifecycle: {lc}\n  size: small\n  pool: shared\n  runtime: default\n  access: gitops\n  usesKernel: true\n  dataClass: normal\n  modelTokensPerDay: 1000\n  offers: []\n  reaches: []\n  ring: 0\n  boardItem: 1\n"
         );
         let (val, spans) = parse_strict_yaml_with_spans(&yaml).unwrap();
         let (doc, findings) =

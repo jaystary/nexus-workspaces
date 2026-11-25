@@ -19,3 +19,4 @@ stream:
       port: 9000
   reaches: []
   ring: 1
+  boardItem: 27

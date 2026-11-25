@@ -23,4 +23,5 @@ stream:
     service: status-feed
     port: 8443
   ring: 1
+  boardItem: 17
 extra: 1

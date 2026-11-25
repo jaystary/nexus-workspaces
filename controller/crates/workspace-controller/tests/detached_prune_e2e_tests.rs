@@ -1260,6 +1260,11 @@ fn handle_mock_forgejo(
     let rest = &segs[2..];
 
     match (method, rest) {
+        // Board rule (SPEC.md §4.3): every board item is an open task here.
+        ("GET", ["issues", _]) => (
+            "200 OK",
+            r#"{"state":"open","labels":[{"name":"kind/task"}],"pull_request":null}"#.to_owned(),
+        ),
         ("GET", ["pulls", num_str]) => {
             let Ok(num) = num_str.parse::<u64>() else {
                 return ("400 Bad Request", "{}".to_owned());

@@ -24,3 +24,4 @@ stream:
     port: 8443
   ring: 1
   taskBudget: 2500
+  boardItem: 17

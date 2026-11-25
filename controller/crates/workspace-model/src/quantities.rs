@@ -16,6 +16,9 @@ use crate::{
 /// Maximum safe integer allowed by the Draft 2020-12 schemas for `modelTokensPerDay` (`2^53 - 1`).
 pub const MAX_SAFE_MODEL_TOKENS: u64 = 9_007_199_254_740_991;
 
+/// Largest `stream.boardItem` (`SPEC.md` §4.3): an issue number, bounded by the schemas' largest safe integer.
+pub const MAX_BOARD_ITEM: u64 = 9_007_199_254_740_991;
+
 /// Maximum byte length of `installation.identity.certificateAuthority` (`installation.schema.json`).
 pub const MAX_CA_BUNDLE_BYTES: usize = 65_536;
 
@@ -824,6 +827,37 @@ pub fn is_connect_rights_file(raw: &str) -> bool {
         return false;
     };
     is_rfc1035_service_name(stem)
+}
+
+/// One segment of a repository's `owner/name` (`SPEC.md` §4.2): 1..=128 ASCII letters, digits,
+/// `_`, `.` and `-`, not exactly `.` or `..`. The same rule holds for `git.declarationRepo` and
+/// `installation.board.repo`, so the default board repository always passes it.
+#[must_use]
+pub fn is_repo_segment(s: &str) -> bool {
+    (1..=128).contains(&s.len())
+        && s != "."
+        && s != ".."
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))
+}
+
+/// Validates `installation.board.repo` (`SPEC.md` §4.2): `owner/name`, two segments of
+/// [`is_repo_segment`], neither of which can hold `/` or `%`, so it is safe in an API path.
+#[must_use]
+pub fn is_board_repo(raw: &str) -> bool {
+    raw.split_once('/')
+        .is_some_and(|(owner, name)| is_repo_segment(owner) && is_repo_segment(name))
+}
+
+/// Validates `installation.board.epicLabel` and `taskLabel` (`SPEC.md` §4.2): 1..=64 printable
+/// ASCII characters without leading or trailing space.
+#[must_use]
+pub fn is_board_label(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    (1..=64).contains(&b.len())
+        && b.iter().all(|c| (b' '..=b'~').contains(c))
+        && b[0] != b' '
+        && b[b.len() - 1] != b' '
 }
 
 /// Validates `installation.connect.identityGroupUrlTemplate` (`SPEC.md` §§4.2, 5.8, `W18`).
