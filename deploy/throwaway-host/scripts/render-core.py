@@ -48,6 +48,7 @@ K8S_NAME_RE = re.compile(r"^[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?$")
 CAPABILITY_RE = re.compile(r"^[a-z0-9](?:[-a-z0-9_.]*[a-z0-9])?$")
 DATA_CLASS_RE = re.compile(r"^[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?$")
 OPERATOR_TASK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
+STATUS_CONTEXT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,63}$")
 PINNED_IMAGE_REF_RE = re.compile(
     r"^[a-z0-9](?:[-a-z0-9._]*[a-z0-9])?(?::[0-9]+)?(?:/[a-z0-9](?:[-a-z0-9._]*[a-z0-9])?)+(?::[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$"
 )
@@ -128,8 +129,11 @@ FORBIDDEN_LAYER2_DECL_KEYS = frozenset(
         "authority",
         "calls",
         "capabilities",
+        "new_runs",
         "rule_sets",
         "flow",
+        "four_eyes",
+        "tables",
         "bindings",
         "adapters",
         "duties",
@@ -137,6 +141,260 @@ FORBIDDEN_LAYER2_DECL_KEYS = frozenset(
         "principles",
     }
 )
+
+# Built-in installation Gate rules read these facts non-nullably (`kernel-values.yaml`).
+BUILTIN_NON_NULLABLE_GATE_FACTS = frozenset(
+    {
+        "evidenz.code.approved",
+        "evidenz.befugnis.grant",
+        "evidenz.befugnis.principle",
+    }
+)
+ALLOWED_EXTRA_GATE_BUNDLE_KEYS = frozenset({"rules", "required", "names", "nullable", "classes"})
+REQUIRED_GATE_RULE_FIELDS_ORDER: tuple[str, ...] = ("gilt", "meldung", "name", "regel")
+REQUIRED_GATE_RULE_FIELDS = frozenset(REQUIRED_GATE_RULE_FIELDS_ORDER)
+ALLOWED_GATE_FACT_TYPES = frozenset({"bool", "int", "text", "ints", "texts"})
+
+
+class _UniqueKeySafeLoader(yaml.SafeLoader):
+    """Strict YAML loader that fails closed on duplicate mapping keys."""
+
+
+def _construct_unique_mapping(
+    loader: yaml.SafeLoader, node: yaml.nodes.MappingNode, deep: bool = False
+) -> dict[Any, Any]:
+    mapping: dict[Any, Any] = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        if key in mapping:
+            raise ValueError(f"duplicate YAML key {key!r}")
+        mapping[key] = loader.construct_object(value_node, deep=deep)
+    return mapping
+
+
+_UniqueKeySafeLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_unique_mapping
+)
+
+# Plain mapping keys accepted unambiguously by `nexus_v2` `decl` (`saphyr-parser`): ASCII
+# identifier characters that are never YAML 1.1/1.2 boolean, null, or float keywords.
+_SAFE_PLAIN_YAML_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
+_YAML_AMBIGUOUS_KEYWORDS = frozenset(
+    {"", "~", "null", "true", "false", "y", "n", "yes", "no", "on", "off", ".nan", ".inf", "+.inf", "-.inf"}
+)
+
+
+class _StrictYamlDumper(yaml.SafeDumper):
+    """YAML 1.2 dumper unambiguous under `nexus_v2` `decl` and `saphyr-parser`:
+    - Disables YAML anchors/aliases (`decl` refuses anchors/aliases).
+    - Double-quotes every scalar string value so versions (`1.36.6`), digests (`22d108...`,
+      `sha256:...`), hex strings, and keywords can never be misread as ambiguous scalars.
+    - Leaves safe identifier mapping keys plain while double-quoting any key that could be
+      ambiguous (numeric ring keys `"0"`, dotted/slashed keys, YAML keywords).
+    """
+
+    def ignore_aliases(self, data: Any) -> bool:
+        return True
+
+    def represent_mapping(
+        self, tag: str, mapping: Any, flow_style: bool | None = None
+    ) -> yaml.MappingNode:
+        value: list[tuple[yaml.Node, yaml.Node]] = []
+        node = yaml.MappingNode(tag, value, flow_style=flow_style)
+        if self.alias_key is not None:
+            self.represented_objects[self.alias_key] = node
+        best_style = True
+        items = mapping.items() if hasattr(mapping, "items") else list(mapping)
+        for item_key, item_value in items:
+            if isinstance(item_key, str):
+                key_style = (
+                    None
+                    if (
+                        _SAFE_PLAIN_YAML_KEY_RE.fullmatch(item_key)
+                        and item_key.lower() not in _YAML_AMBIGUOUS_KEYWORDS
+                    )
+                    else '"'
+                )
+                node_key = self.represent_scalar("tag:yaml.org,2002:str", item_key, style=key_style)
+            else:
+                node_key = self.represent_data(item_key)
+            node_value = self.represent_data(item_value)
+            if not (isinstance(node_key, yaml.ScalarNode) and not node_key.style):
+                best_style = False
+            if not (isinstance(node_value, yaml.ScalarNode) and not node_value.style):
+                best_style = False
+            value.append((node_key, node_value))
+        if flow_style is None:
+            node.flow_style = self.default_flow_style if self.default_flow_style is not None else best_style
+        return node
+
+
+def _represent_quoted_str(dumper: yaml.SafeDumper, data: str) -> yaml.ScalarNode:
+    return dumper.represent_scalar("tag:yaml.org,2002:str", data, style='"')
+
+
+_StrictYamlDumper.add_representer(str, _represent_quoted_str)
+
+
+def dump_strict_yaml(doc: Any) -> str:
+    """Serializes `doc` as strict, alias-free YAML with double-quoted string values (`decl`-safe)."""
+    return yaml.dump(
+        doc,
+        Dumper=_StrictYamlDumper,
+        sort_keys=False,
+        default_flow_style=False,
+        allow_unicode=True,
+        width=4096,
+    )
+
+
+def load_extra_gate_rules(path: Path) -> dict[str, Any]:
+    """Loads an enterprise Gate rules overlay (JSON or YAML: `build/gate.json` or `gate/regel.json`)."""
+    raw = path.read_text(encoding="utf-8")
+    if path.suffix.lower() == ".json":
+        doc = json.loads(raw)
+    else:
+        doc = yaml.load(raw, Loader=_UniqueKeySafeLoader)
+    if not isinstance(doc, Mapping):
+        raise ValueError(f"extra gate rules file {path} must contain a JSON/YAML object")
+    # Support `build/gate.json` wrapper `{digest, rules: {rules, required, names, classes, ...}}`.
+    if "digest" in doc and isinstance(doc.get("rules"), Mapping):
+        extra_keys = set(doc.keys()) - {"digest", "rules"}
+        if extra_keys:
+            raise ValueError(f"extra gate bundle {path} has unexpected top-level keys: {sorted(extra_keys)}")
+        digest = doc["digest"]
+        inner = dict(doc["rules"])
+        if not isinstance(digest, str) or digest != canonical_sha256(inner):
+            raise ValueError(f"extra gate bundle {path} digest does not match canonical SHA-256 of its rules")
+        return inner
+    # Support raw `gate/regel.json` (drops test-only `cases`) or direct overlay mapping.
+    out = {k: v for k, v in doc.items() if k != "cases"}
+    return out
+
+
+def merge_extra_gate_rules(gate_rules: dict[str, Any], extra: Mapping[str, Any]) -> None:
+    """Fail-closed merge of an enterprise Gate rules overlay into `declarations.gate.rules`."""
+    if not isinstance(extra, Mapping):
+        raise ValueError("extra_gate_rules must be a mapping")
+    unknown = set(extra.keys()) - ALLOWED_EXTRA_GATE_BUNDLE_KEYS
+    if unknown:
+        raise ValueError(f"extra_gate_rules has unsupported keys: {sorted(unknown)}")
+
+    base_non_nullable = frozenset(gate_rules.get("names") or {}) | BUILTIN_NON_NULLABLE_GATE_FACTS
+
+    # 1. Merge `rules`: list of `{name, gilt, regel, meldung}`, refusing conflicting same-name bodies.
+    rules_list: list[dict[str, Any]] = gate_rules.setdefault("rules", [])
+    existing_by_name: dict[str, dict[str, Any]] = {
+        str(r["name"]): r for r in rules_list if isinstance(r, dict) and "name" in r
+    }
+    if "rules" in extra:
+        extra_rules = extra["rules"]
+        if not isinstance(extra_rules, list):
+            raise ValueError("extra_gate_rules.rules must be a list")
+        for idx, item in enumerate(extra_rules):
+            if not isinstance(item, Mapping):
+                raise ValueError(f"extra_gate_rules.rules[{idx}] must be a mapping")
+            if set(item.keys()) != REQUIRED_GATE_RULE_FIELDS:
+                raise ValueError(
+                    f"extra_gate_rules.rules[{idx}] keys must equal {sorted(REQUIRED_GATE_RULE_FIELDS)}, got {sorted(item.keys())}"
+                )
+            norm_rule: dict[str, str] = {}
+            for field in REQUIRED_GATE_RULE_FIELDS_ORDER:
+                val = item[field]
+                if not isinstance(val, str) or not val.strip():
+                    raise ValueError(f"extra_gate_rules.rules[{idx}].{field} must be a non-empty string")
+                norm_rule[field] = val
+            name = norm_rule["name"]
+            if len(name.encode("utf-8")) > 200:
+                raise ValueError(f"extra_gate_rules.rules[{idx}].name exceeds 200 UTF-8 bytes")
+            if name in existing_by_name:
+                raise ValueError(
+                    f"extra_gate_rules rule {name!r} already exists in installation Gate bundle"
+                )
+            rules_list.append(norm_rule)
+            existing_by_name[name] = norm_rule
+
+    # 2. Union `required[kind]` preserving order and built-in required rules.
+    req_map: dict[str, list[str]] = gate_rules.setdefault("required", {})
+    if "required" in extra:
+        extra_req = extra["required"]
+        if not isinstance(extra_req, Mapping):
+            raise ValueError("extra_gate_rules.required must be a mapping")
+        for kind, names in extra_req.items():
+            if kind not in GATE_KINDS:
+                raise ValueError(f"extra_gate_rules.required has unsupported gate kind {kind!r}")
+            if not isinstance(names, list):
+                raise ValueError(f"extra_gate_rules.required.{kind} must be a list")
+            target = req_map.setdefault(kind, [])
+            for rule_name in names:
+                if not isinstance(rule_name, str) or not rule_name.strip():
+                    raise ValueError(f"extra_gate_rules.required.{kind} contains empty/non-string rule name")
+                if rule_name not in existing_by_name:
+                    raise ValueError(
+                        f"extra_gate_rules.required.{kind} references undeclared rule {rule_name!r}"
+                    )
+                if rule_name not in target:
+                    target.append(rule_name)
+
+    # 3. Merge `names` refusing unknown types and type conflicts for the same fact name.
+    names_map: dict[str, str] = gate_rules.setdefault("names", {})
+    if "names" in extra:
+        extra_names = extra["names"]
+        if not isinstance(extra_names, Mapping):
+            raise ValueError("extra_gate_rules.names must be a mapping")
+        for fact_name, fact_type in extra_names.items():
+            if not isinstance(fact_name, str) or not fact_name.strip():
+                raise ValueError(f"extra_gate_rules.names key must be a non-empty string, got {fact_name!r}")
+            if not isinstance(fact_type, str) or fact_type not in ALLOWED_GATE_FACT_TYPES:
+                raise ValueError(
+                    f"extra_gate_rules.names[{fact_name!r}] type must be one of {sorted(ALLOWED_GATE_FACT_TYPES)}, got {fact_type!r}"
+                )
+            prev_type = names_map.get(fact_name)
+            if prev_type is not None and prev_type != fact_type:
+                raise ValueError(
+                    f"extra_gate_rules.names[{fact_name!r}] type conflict: {fact_type!r} vs existing {prev_type!r}"
+                )
+            names_map[fact_name] = fact_type
+
+    # 4. Optional `nullable`: non-empty strings declared in merged `names`, never weakening built-in facts.
+    if "nullable" in extra:
+        extra_nullable = extra["nullable"]
+        if not isinstance(extra_nullable, list):
+            raise ValueError("extra_gate_rules.nullable must be a list")
+        if extra_nullable:
+            target_null: list[str] = gate_rules.setdefault("nullable", [])
+            for fact_name in extra_nullable:
+                if not isinstance(fact_name, str) or not fact_name.strip():
+                    raise ValueError("extra_gate_rules.nullable entries must be non-empty strings")
+                if fact_name in base_non_nullable:
+                    raise ValueError(
+                        f"extra_gate_rules.nullable cannot mark built-in Gate fact {fact_name!r} nullable"
+                    )
+                if fact_name not in names_map:
+                    raise ValueError(
+                        f"extra_gate_rules.nullable references undeclared fact {fact_name!r}"
+                    )
+                if fact_name not in target_null:
+                    target_null.append(fact_name)
+
+    # 5. Optional `classes`: enforce integer 0..=3 and D21/W2/W1 minimum floors.
+    if "classes" in extra:
+        extra_classes = extra["classes"]
+        if not isinstance(extra_classes, Mapping):
+            raise ValueError("extra_gate_rules.classes must be a mapping")
+        _merge_gate_classes(gate_rules.setdefault("classes", {}), extra_classes)
+
+
+def _merge_gate_classes(gate_classes: dict[str, int], extra_classes: Mapping[str, Any]) -> None:
+    for obj_key, cls_val in extra_classes.items():
+        if not isinstance(obj_key, str) or not obj_key:
+            raise ValueError(f"extra gate class key must be non-empty string, got {obj_key!r}")
+        if isinstance(cls_val, bool) or not isinstance(cls_val, int) or not (0 <= cls_val <= 3):
+            raise ValueError(f"extra gate class for {obj_key!r} must be integer 0..=3, got {cls_val!r}")
+        floor = REQUIRED_GATE_CLASS_FLOORS.get(obj_key)
+        if floor is not None and cls_val < floor:
+            raise ValueError(f"gate class for {obj_key!r} ({cls_val}) violates D21/W2/W1 floor >= {floor}")
+        gate_classes[obj_key] = cls_val
 
 
 def canonical_json_bytes(obj: Any) -> bytes:
@@ -420,6 +678,7 @@ def build_core_artifacts(
     realm: str = "",
     declaration_repo: str = "",
     declaration_revision: str = "main",
+    git_status_context: str = "workspace",
     core_release: str = "nexus-core",
     ns_core: str = "ws-core",
     ns_ctrl: str = "ws-ctrl",
@@ -440,6 +699,7 @@ def build_core_artifacts(
     views_key_secret: str = "",
     forge_token_secret: str = "",
     controller_git_token_secret: str = "",
+    extra_gate_rules: Mapping[str, Any] | None = None,
     extra_gate_classes: Mapping[str, int] | None = None,
     has_cilium_crd: bool = True,
     api_ep_ip: str = "",
@@ -476,6 +736,8 @@ def build_core_artifacts(
         )
     if not declaration_revision or any(ch.isspace() for ch in declaration_revision):
         raise ValueError(f"declaration_revision must be non-empty without whitespace, got {declaration_revision!r}")
+    if not STATUS_CONTEXT_RE.fullmatch(git_status_context):
+        raise ValueError(f"git_status_context contains invalid characters: {git_status_context!r}")
     if not HEX64_RE.fullmatch(pub_hex):
         raise ValueError(f"key-stand-in public key must be 64 lowercase hex chars, got {pub_hex!r}")
     if not SHA256_REF_RE.fullmatch(chart_digest) or chart_digest == ZERO_SHA256_REF:
@@ -519,7 +781,7 @@ def build_core_artifacts(
     kv["edgeKeys"]["url"] = f"{issuer}/protocol/openid-connect/certs"
     kv["edgeKeys"]["otherOrigin"] = False
 
-    kv["forge"]["endpoint"] = f"forgejo.{ns_git}.svc.cluster.local:443"
+    kv["forge"]["endpoint"] = f"forgejo.{ns_git}.svc.cluster.local:3000"
     kv["forge"]["name"] = f"forgejo.{ns_git}.svc.cluster.local"
     kv["forge"]["repositories"] = [eff_decl_repo]
     kv["forge"]["declarations"] = eff_decl_repo
@@ -553,17 +815,11 @@ def build_core_artifacts(
     }
 
     gate_rules = kv["declarations"]["gate"]["rules"]
+    if extra_gate_rules:
+        merge_extra_gate_rules(gate_rules, extra_gate_rules)
     gate_classes = gate_rules.setdefault("classes", {})
     if extra_gate_classes:
-        for obj_key, cls_val in extra_gate_classes.items():
-            if not isinstance(obj_key, str) or not obj_key:
-                raise ValueError(f"extra gate class key must be non-empty string, got {obj_key!r}")
-            if isinstance(cls_val, bool) or not isinstance(cls_val, int) or not (0 <= cls_val <= 3):
-                raise ValueError(f"extra gate class for {obj_key!r} must be integer 0..=3, got {cls_val!r}")
-            floor = REQUIRED_GATE_CLASS_FLOORS.get(obj_key)
-            if floor is not None and cls_val < floor:
-                raise ValueError(f"gate class for {obj_key!r} ({cls_val}) violates D21/W2/W1 floor >= {floor}")
-            gate_classes[obj_key] = cls_val
+        _merge_gate_classes(gate_classes, extra_gate_classes)
     for req_key, floor in REQUIRED_GATE_CLASS_FLOORS.items():
         if gate_classes.get(req_key, -1) < floor:
             raise ValueError(f"declarations.gate.rules.classes[{req_key!r}] must be >= {floor}")
@@ -615,7 +871,7 @@ def build_core_artifacts(
             "project": "default",
             "sources": [
                 {
-                    "repoURL": f"https://forgejo.{ns_git}.svc.cluster.local:443/{eff_decl_repo}.git",
+                    "repoURL": f"https://forgejo.{ns_git}.svc.cluster.local:3000/{eff_decl_repo}.git",
                     "targetRevision": declaration_revision,
                     "ref": "declaration",
                 },
@@ -660,9 +916,10 @@ def build_core_artifacts(
     )
     rendered_inst.setdefault("git", {})
     rendered_inst["git"]["declarationRepo"] = (
-        f"https://forgejo.{ns_git}.svc.cluster.local:443/{eff_decl_repo}.git"
+        f"https://forgejo.{ns_git}.svc.cluster.local:3000/{eff_decl_repo}.git"
     )
-    rendered_inst["git"]["apiUrl"] = f"https://forgejo.{ns_git}.svc.cluster.local:443/api/v1"
+    rendered_inst["git"]["apiUrl"] = f"https://forgejo.{ns_git}.svc.cluster.local:3000/api/v1"
+    rendered_inst["git"]["statusContext"] = git_status_context
     rendered_inst.setdefault("core", {})
     rendered_inst["core"].setdefault("kernel", {})
     rendered_inst["core"]["kernel"]["service"] = f"{ns_core}/{core_release}-node"
@@ -797,6 +1054,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--realm", default="")
     parser.add_argument("--declaration-repo", default="")
     parser.add_argument("--declaration-revision", default="main")
+    parser.add_argument("--git-status-context", default="workspace")
     parser.add_argument("--core-release", default="nexus-core")
     parser.add_argument("--ns-core", default="ws-core")
     parser.add_argument("--ns-ctrl", default="ws-ctrl")
@@ -817,6 +1075,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--views-key-secret", default="")
     parser.add_argument("--forge-token-secret", default="")
     parser.add_argument("--controller-git-token-secret", default="")
+    parser.add_argument("--extra-gate-rules-file", default="")
     parser.add_argument("--extra-gate-classes-json", default="")
     parser.add_argument("--has-cilium-crd", action="store_true")
     parser.add_argument("--api-ep-ip", default="")
@@ -832,6 +1091,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     pub_hex = str(signer_info["keys"][0]["public"])
     base_kv = yaml.safe_load(args.kernel_values.read_text(encoding="utf-8"))
     base_inst = yaml.safe_load(args.installation_file.read_text(encoding="utf-8"))
+    extra_gate_rules = (
+        load_extra_gate_rules(Path(args.extra_gate_rules_file))
+        if args.extra_gate_rules_file.strip()
+        else None
+    )
     extra_gate = json.loads(args.extra_gate_classes_json) if args.extra_gate_classes_json.strip() else None
 
     app_doc, values_obj, inst_overlay, key_list_bytes = build_core_artifacts(
@@ -849,6 +1113,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         realm=args.realm,
         declaration_repo=args.declaration_repo,
         declaration_revision=args.declaration_revision,
+        git_status_context=args.git_status_context,
         core_release=args.core_release,
         ns_core=args.ns_core,
         ns_ctrl=args.ns_ctrl,
@@ -869,6 +1134,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         views_key_secret=args.views_key_secret,
         forge_token_secret=args.forge_token_secret,
         controller_git_token_secret=args.controller_git_token_secret,
+        extra_gate_rules=extra_gate_rules,
         extra_gate_classes=extra_gate,
         has_cilium_crd=args.has_cilium_crd,
         api_ep_ip=args.api_ep_ip,
@@ -876,11 +1142,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         api_ep_port=args.api_ep_port,
     )
 
-    args.out_application.write_text(yaml.safe_dump(app_doc, sort_keys=False), encoding="utf-8")
-    args.out_values_object.write_text(yaml.safe_dump(values_obj, sort_keys=False), encoding="utf-8")
-    args.out_installation_overlay.write_text(
-        yaml.safe_dump(inst_overlay, sort_keys=False), encoding="utf-8"
-    )
+    args.out_application.write_text(dump_strict_yaml(app_doc), encoding="utf-8")
+    args.out_values_object.write_text(dump_strict_yaml(values_obj), encoding="utf-8")
+    args.out_installation_overlay.write_text(dump_strict_yaml(inst_overlay), encoding="utf-8")
     args.out_key_list.write_bytes(key_list_bytes)
     return 0
 

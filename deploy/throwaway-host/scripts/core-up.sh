@@ -48,6 +48,7 @@ ADAPTERS_SPEC="${THROWAWAY_ADAPTERS:-}"
 ADAPTER_CHART_DIGEST="${ADAPTER_CHART_DIGEST:-}"
 ADAPTER_SPIFFE_HELPER_IMAGE="${THROWAWAY_ADAPTER_SPIFFE_HELPER_IMAGE:-}"
 DATA_CLASSES="${THROWAWAY_DATA_CLASSES:-}"
+EXTRA_GATE_RULES_FILE="${THROWAWAY_GATE_RULES_FILE:-}"
 EXTRA_GATE_CLASSES_JSON="${THROWAWAY_GATE_CLASSES_JSON:-}"
 
 WITH_SNAPSHOTS="${THROWAWAY_WITH_SNAPSHOTS:-0}"
@@ -56,6 +57,9 @@ SNAPSHOT_CLASS="${THROWAWAY_SNAPSHOT_CLASS:-}"
 ENABLE_VIEWS_KEY="${THROWAWAY_ENABLE_VIEWS_KEY:-0}"
 FORGE_TOKEN_FILE="${THROWAWAY_FORGE_TOKEN_FILE:-}"
 CONTROLLER_GIT_TOKEN_FILE="${THROWAWAY_CONTROLLER_GIT_TOKEN_FILE:-}"
+FORGEJO_ADMIN_TOKEN_FILE="${THROWAWAY_FORGEJO_ADMIN_TOKEN_FILE:-${CONTROLLER_GIT_TOKEN_FILE}}"
+CONFIGURE_FORGEJO_HOOKS="${THROWAWAY_CONFIGURE_FORGEJO_HOOKS:-auto}"
+GIT_STATUS_CONTEXT="${THROWAWAY_GIT_STATUS_CONTEXT:-workspace}"
 ARGOCD_GIT_TOKEN_FILE="${THROWAWAY_ARGOCD_GIT_TOKEN_FILE:-${CONTROLLER_GIT_TOKEN_FILE}}"
 ARGOCD_GIT_USERNAME="${THROWAWAY_ARGOCD_GIT_USERNAME:-git}"
 SKIP_REPO_PREFLIGHT="${THROWAWAY_SKIP_REPO_PREFLIGHT:-0}"
@@ -107,6 +111,27 @@ if [ -n "$KERNEL_CHART_DIR" ] && [ ! -f "${KERNEL_CHART_DIR}/Chart.yaml" ]; then
   printf 'error: KERNEL_CHART_DIR=%q does not contain Chart.yaml\n' "$KERNEL_CHART_DIR" >&2
   exit 1
 fi
+if [ -n "$EXTRA_GATE_RULES_FILE" ] && [ ! -s "$EXTRA_GATE_RULES_FILE" ]; then
+  printf 'error: THROWAWAY_GATE_RULES_FILE=%q is missing or empty\n' "$EXTRA_GATE_RULES_FILE" >&2
+  exit 1
+fi
+case "$CONFIGURE_FORGEJO_HOOKS" in
+  auto|0|1|true|false) ;;
+  *)
+    printf 'error: THROWAWAY_CONFIGURE_FORGEJO_HOOKS must be auto, 0, 1, true, or false (got %q)\n' "$CONFIGURE_FORGEJO_HOOKS" >&2
+    exit 1
+    ;;
+esac
+if [ -n "${THROWAWAY_FORGEJO_ADMIN_TOKEN_FILE:-}" ] && [ ! -s "${THROWAWAY_FORGEJO_ADMIN_TOKEN_FILE}" ]; then
+  printf 'error: THROWAWAY_FORGEJO_ADMIN_TOKEN_FILE=%q is missing or empty\n' "${THROWAWAY_FORGEJO_ADMIN_TOKEN_FILE}" >&2
+  exit 1
+fi
+if [ "$CONFIGURE_FORGEJO_HOOKS" = "1" ] || [ "$CONFIGURE_FORGEJO_HOOKS" = "true" ]; then
+  if [ -z "$FORGEJO_ADMIN_TOKEN_FILE" ] || [ ! -s "$FORGEJO_ADMIN_TOKEN_FILE" ]; then
+    printf 'error: THROWAWAY_CONFIGURE_FORGEJO_HOOKS=1 requires THROWAWAY_FORGEJO_ADMIN_TOKEN_FILE or THROWAWAY_CONTROLLER_GIT_TOKEN_FILE\n' >&2
+    exit 1
+  fi
+fi
 
 if [ "$NS_CORE" != "ws-core" ] || [ "$NS_CTRL" != "ws-ctrl" ] \
   || [ "$NS_REG" != "registry-sys" ] || [ "$NS_DB" != "db-sys" ] \
@@ -128,7 +153,7 @@ cleanup() {
 trap cleanup EXIT
 chmod 0700 "$TMPDIR_CORE"
 
-printf '==> [1/7] Verifying base composition prerequisites, optional CSI snapshots, and node pool labels\n'
+printf '==> [1/8] Verifying base composition prerequisites, optional CSI snapshots, and node pool labels\n'
 for ns in "$NS_REG" "$NS_DB" "$NS_SPIRE" "$NS_GIT" "$NS_ID" "$NS_DELIVERY" "$NS_OBS"; do
   kubectl get namespace "$ns" >/dev/null
 done
@@ -143,7 +168,7 @@ kubectl label node "$NODE_NAME" \
   "${LABEL_PREFIX}/shared-pool=true" \
   "${LABEL_PREFIX}/adapter-pool=true" --overwrite >/dev/null
 
-printf '==> [2/7] Preparing %s namespace, read-only pull-through proxy, and ephemeral DB/CA/root objects\n' "$NS_CORE"
+printf '==> [2/8] Preparing %s namespace, read-only pull-through proxy, and ephemeral DB/CA/root objects\n' "$NS_CORE"
 kubectl create namespace "$NS_CORE" --dry-run=client -o yaml | kubectl apply -f -
 kubectl label namespace "$NS_CORE" \
   pod-security.kubernetes.io/enforce=restricted \
@@ -363,7 +388,7 @@ spec:
 EOF
 kubectl -n "$NS_CORE" rollout status deploy/oci-pull-proxy --timeout="$WAIT_TIMEOUT"
 
-printf '==> [3/7] Packaging and pushing OCI charts (nexus-kernel%s) into in-cluster registry\n' \
+printf '==> [3/8] Packaging and pushing OCI charts (nexus-kernel%s) into in-cluster registry\n' \
   "$([ -n "$ADAPTERS_SPEC" ] && printf ' + adapter' || true)"
 NEED_REGISTRY_PF=0
 if [ -n "$KERNEL_CHART_DIR" ]; then
@@ -438,7 +463,7 @@ if [ -n "$ADAPTERS_SPEC" ]; then
   printf '    adapter chart pinned at oci://oci-registry.%s.svc.cluster.local:5000/charts/adapter@%s\n' "$NS_REG" "$ADAPTER_CHART_DIGEST"
 fi
 
-printf '==> [4/7] Deploying ClusterSPIFFEID/nexus-kernel and throwaway key-stand-in signer\n'
+printf '==> [4/8] Deploying ClusterSPIFFEID/nexus-kernel and throwaway key-stand-in signer\n'
 cat <<EOF | kubectl apply -f -
 apiVersion: spire.spiffe.io/v1alpha1
 kind: ClusterSPIFFEID
@@ -608,7 +633,7 @@ if [ -n "$ARGOCD_GIT_TOKEN_FILE" ]; then
   fi
   kubectl -n "$NS_DELIVERY" create secret generic repo-declarations \
     --from-literal=type=git \
-    --from-literal="url=https://forgejo.${NS_GIT}.svc.cluster.local:443/${DECLARATION_REPO}.git" \
+    --from-literal="url=https://forgejo.${NS_GIT}.svc.cluster.local:3000/${DECLARATION_REPO}.git" \
     --from-literal="username=${ARGOCD_GIT_USERNAME}" \
     --from-file=password="${TMPDIR_CORE}/argocd-git-token" \
     --dry-run=client -o yaml | kubectl apply -f -
@@ -619,8 +644,8 @@ fi
 
 if [ "$SKIP_REPO_PREFLIGHT" != "1" ] && [ "$SKIP_REPO_PREFLIGHT" != "true" ]; then
   DECL_REPO_LOWER="$(printf '%s' "$DECLARATION_REPO" | tr '[:upper:]' '[:lower:]')"
-  if ! kubectl -n "$NS_GIT" exec forgejo-0 -- test -d "/data/git/repositories/${DECL_REPO_LOWER}.git" >/dev/null 2>&1; then
-    printf 'error: Forgejo declaration repository %s does not exist in %s/forgejo-0 yet; create it with an initial commit on %s before running core-up.sh (or set THROWAWAY_SKIP_REPO_PREFLIGHT=1)\n' \
+  if ! kubectl -n "$NS_GIT" exec forgejo-0 -- sh -c 'test -d "/var/lib/gitea/git/repositories/$1.git" || test -d "/var/lib/gitea/data/gitea-repositories/$1.git"' _ "$DECL_REPO_LOWER" >/dev/null 2>&1; then
+    printf 'error: Forgejo declaration repository %s does not exist under /var/lib/gitea in %s/forgejo-0 yet; create it with an initial commit on %s before running core-up.sh (or set THROWAWAY_SKIP_REPO_PREFLIGHT=1)\n' \
       "$DECLARATION_REPO" "$NS_GIT" "$DECLARATION_REVISION" >&2
     exit 1
   fi
@@ -641,6 +666,7 @@ RENDER_ARGS=(
   --realm "$REALM"
   --declaration-repo "$DECLARATION_REPO"
   --declaration-revision "$DECLARATION_REVISION"
+  --git-status-context "$GIT_STATUS_CONTEXT"
   --core-release "$CORE_RELEASE"
   --ns-core "$NS_CORE"
   --ns-ctrl "$NS_CTRL"
@@ -661,6 +687,7 @@ RENDER_ARGS=(
   --views-key-secret "$VIEWS_KEY_SECRET"
   --forge-token-secret "$FORGE_TOKEN_SECRET"
   --controller-git-token-secret "$CTRL_GIT_TOKEN_SECRET"
+  --extra-gate-rules-file "$EXTRA_GATE_RULES_FILE"
   --extra-gate-classes-json "$EXTRA_GATE_CLASSES_JSON"
   --api-ep-ip "$API_EP_IP"
   --api-svc-ip "$API_SVC_IP"
@@ -680,7 +707,7 @@ if [ -n "$VALUES_OBJECT_OUT" ]; then
   chmod 0644 "$VALUES_OBJECT_OUT"
 fi
 
-printf '==> [5/7] Applying declarative multi-source Argo CD Application/kernel in %s and awaiting Synced+Healthy\n' "$NS_DELIVERY"
+printf '==> [5/8] Applying declarative multi-source Argo CD Application/kernel in %s and awaiting Synced+Healthy\n' "$NS_DELIVERY"
 kubectl apply -f "${TMPDIR_CORE}/kernel-application.yaml"
 
 # Wait for Argo CD Application/kernel to reach Synced + Healthy (reconciling Layer-1
@@ -704,7 +731,7 @@ if [ "$SYNC_OK" -ne 1 ]; then
 fi
 kubectl -n "$NS_CORE" rollout status "deploy/${CORE_RELEASE}-node" --timeout="$WAIT_TIMEOUT"
 
-printf '==> [6/7] Preparing %s namespace and deploying charts/installation (2x workspace-controller)\n' "$NS_CTRL"
+printf '==> [6/8] Preparing %s namespace and deploying charts/installation (2x workspace-controller)\n' "$NS_CTRL"
 kubectl create namespace "$NS_CTRL" --dry-run=client -o yaml | kubectl apply -f -
 kubectl label namespace "$NS_CTRL" \
   pod-security.kubernetes.io/enforce=restricted \
@@ -786,7 +813,67 @@ yaml.safe_dump_all(docs, sys.stdout, sort_keys=False)
 ' "$HAS_CILIUM_CRD" "$HAS_GATEWAY_CRD" \
   | kubectl apply -f -
 
-printf '==> [7/7] Waiting for 2x workspace-controller rollout in %s\n' "$NS_CTRL"
+printf '==> [7/8] Waiting for 2x workspace-controller rollout in %s\n' "$NS_CTRL"
 kubectl -n "$NS_CTRL" rollout status deploy/workspace-controller --timeout="$WAIT_TIMEOUT"
+
+SHOULD_CONFIG_HOOKS=0
+if [ "$CONFIGURE_FORGEJO_HOOKS" = "0" ] || [ "$CONFIGURE_FORGEJO_HOOKS" = "false" ]; then
+  SHOULD_CONFIG_HOOKS=0
+elif [ "$CONFIGURE_FORGEJO_HOOKS" = "1" ] || [ "$CONFIGURE_FORGEJO_HOOKS" = "true" ]; then
+  SHOULD_CONFIG_HOOKS=1
+elif [ -n "$FORGEJO_ADMIN_TOKEN_FILE" ] && [ "$SKIP_REPO_PREFLIGHT" != "1" ] && [ "$SKIP_REPO_PREFLIGHT" != "true" ]; then
+  SHOULD_CONFIG_HOOKS=1
+fi
+
+if [ "$SHOULD_CONFIG_HOOKS" -eq 1 ]; then
+  printf '==> [8/8] Configuring Forgejo webhook and branch protection on %s (%s)\n' "$DECLARATION_REPO" "$DECLARATION_REVISION"
+  if [ ! -s "$FORGEJO_ADMIN_TOKEN_FILE" ]; then
+    printf 'error: Forgejo admin/repo token file %q is missing or empty\n' "$FORGEJO_ADMIN_TOKEN_FILE" >&2
+    exit 1
+  fi
+  umask 077
+  tr -d '\r\n' < "$FORGEJO_ADMIN_TOKEN_FILE" > "${TMPDIR_CORE}/forgejo-admin-token"
+  if [ ! -s "${TMPDIR_CORE}/forgejo-admin-token" ]; then
+    printf 'error: Forgejo admin/repo token file %q contains only whitespace\n' "$FORGEJO_ADMIN_TOKEN_FILE" >&2
+    exit 1
+  fi
+  kubectl -n "$NS_CTRL" get secret git-webhook-hmac -o jsonpath='{.data.current}' | base64 -d > "${TMPDIR_CORE}/live-webhook-hmac"
+  if [ ! -s "${TMPDIR_CORE}/live-webhook-hmac" ]; then
+    printf 'error: %s/git-webhook-hmac secret key `current` is empty\n' "$NS_CTRL" >&2
+    exit 1
+  fi
+  FG_PF_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+  kubectl -n "$NS_GIT" port-forward svc/forgejo "${FG_PF_PORT}:3000" >"${TMPDIR_CORE}/pf-forgejo.log" 2>&1 &
+  PF_PID="$!"
+  python3 - "$FG_PF_PORT" <<'PY'
+import socket, sys, time
+port = int(sys.argv[1])
+deadline = time.monotonic() + 30.0
+while time.monotonic() < deadline:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=1.0):
+            sys.exit(0)
+    except OSError:
+        time.sleep(0.25)
+raise SystemExit("error: port-forward to forgejo did not become ready")
+PY
+  python3 "${SCRIPT_DIR}/configure-forgejo-repo.py" \
+    --repo "$DECLARATION_REPO" \
+    --branch "$DECLARATION_REVISION" \
+    --webhook-url "http://workspace-controller.${NS_CTRL}.svc.cluster.local:8080/webhooks/git" \
+    --webhook-secret-file "${TMPDIR_CORE}/live-webhook-hmac" \
+    --token-file "${TMPDIR_CORE}/forgejo-admin-token" \
+    --status-context "$GIT_STATUS_CONTEXT" \
+    --connect-host 127.0.0.1 \
+    --connect-port "$FG_PF_PORT" \
+    --sni-host "forgejo.${NS_GIT}.svc.cluster.local" \
+    --host-header "forgejo.${NS_GIT}.svc.cluster.local:3000" \
+    --ca-file "${TMPDIR_CORE}/git-ca.pem"
+  kill "$PF_PID" >/dev/null 2>&1 || true
+  PF_PID=""
+else
+  printf '==> [8/8] Skipping Forgejo webhook and branch protection (provide THROWAWAY_FORGEJO_ADMIN_TOKEN_FILE or THROWAWAY_CONTROLLER_GIT_TOKEN_FILE, or run deploy/throwaway-host/scripts/configure-forgejo-repo.py manually)\n'
+fi
+
 printf '==> Throwaway core (%s, Application/kernel Synced+Healthy for factory=%s) and workspace-controller (%s) are Ready.\n' \
   "$NS_CORE" "$FACTORY" "$NS_CTRL"

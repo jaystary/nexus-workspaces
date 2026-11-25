@@ -1,0 +1,3 @@
+# Invented. Names of Streams that were deleted and are never given again.
+schema: workspaces/v1
+tombstones: [alt-lager]

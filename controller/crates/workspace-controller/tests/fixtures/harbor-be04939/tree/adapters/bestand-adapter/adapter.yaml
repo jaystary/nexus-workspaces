@@ -1,0 +1,21 @@
+# Invented. The installation's runtime declaration of the adapter bestand-adapter, in the form of the workspace layer's
+# schemas/adapter.schema.json at 46d2714 (its SPEC.md section 8.5); never written by bind, which writes binding.json and
+# keys.json beside it. Checked by hand against that schema (SPEC.md section 4.5).
+schema: workspaces/v1
+adapter:
+  name: bestand-adapter
+  lifecycle: active
+  kind: reference-pg
+  # (proposal) No image of the kernel's reference adapter is published yet: a stand-in digest until one is.
+  image: registry.harbor.example/adapters/reference-adapter@sha256:1111111111111111111111111111111111111111111111111111111111111111
+  port: 8443
+  replicas: 1
+  resources:
+    requests: {cpu: 50m, memory: 64Mi, ephemeralStorage: 64Mi}
+    limits: {cpu: 250m, memory: 256Mi, ephemeralStorage: 256Mi}
+  schema: bestand
+  databaseImage: registry.harbor.example/library/postgres@sha256:9ba53c7d41ea093baf5c1ba635ba5434c4f979880527d49bb7d9237d3193085b
+  databaseTarget: {service: adapter-bestand-adapter/postgres, port: 5432}
+  databaseSecret: {name: bestand-adapter-db, key: dsn, passwordKey: password}
+  databaseTlsSecret: {name: bestand-adapter-db-tls}
+  databaseCaConfigMap: {name: bestand-adapter-db-ca, key: ca.pem}

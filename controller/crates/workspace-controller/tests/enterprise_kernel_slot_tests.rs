@@ -933,7 +933,6 @@ fn kernel_values_schema_driven_forbidden_keys_and_publish_ceiling_stay_in_lockst
         "windows",
         "questions",
         "installed",
-        "new_runs",
     ] {
         forbidden_decl.insert(extra.to_owned());
     }
@@ -2058,9 +2057,11 @@ fn harbor_stage1_kernel_generated_yaml() -> &'static str {
     - {call: "project", capability: "vertragsfrist", object_type: "", subject: "bearbeitung:vertragsfrist"}
     - {call: "records", capability: "vertragsfrist", object_type: "", subject: "bearbeitung:vertragsfrist"}
     - {call: "holds", capability: "", object_type: "harbor", subject: "bearbeitung:vertragsfrist"}
+    - {call: "signals", capability: "", object_type: "harbor", subject: "bearbeitung:vertragsfrist"}
     - {call: "project", capability: "vertragsfrist", object_type: "", subject: "beteiligte:vertragsverantwortung"}
     - {call: "records", capability: "vertragsfrist", object_type: "", subject: "beteiligte:vertragsverantwortung-lesen@fachbereich-betrieb"}
     - {call: "holds", capability: "", object_type: "harbor", subject: "beteiligte:vertragsverantwortung"}
+    - {call: "signals", capability: "", object_type: "harbor", subject: "beteiligte:vertragsverantwortung"}
     - {call: "budgets", capability: "", object_type: "harbor", subject: "group:/harbor/unternehmen/factory-lead", tasks: ["c-leistungsanfrage", "c-vertragsfrist"]}
     - {call: "budgets", capability: "", object_type: "harbor", subject: "group:/harbor/unternehmen/lead", tasks: ["c-leistungsanfrage", "c-vertragsfrist"]}
     - {call: "holds", capability: "", object_type: "harbor", subject: "group:/harbor/unternehmen/lead"}
@@ -2203,9 +2204,24 @@ fn stage1_harbor_generated_shape_budgets_and_two_spelling_role_split_verified() 
             None,
         ),
         (
-            "    - {call: \"signals\", capability: \"\", object_type: \"harbor\", subject: \"beteiligte:vertragsverantwortung\"}\n",
+            "    - {call: \"mode\", capability: \"\", object_type: \"harbor\", subject: \"beteiligte:vertragsverantwortung\"}\n",
             "kernel-call-invalid-subject",
             None,
+        ),
+        (
+            "    - {call: \"stream-open\", capability: \"\", object_type: \"harbor\", subject: \"bearbeitung:vertragsfrist\"}\n",
+            "kernel-call-invalid-subject",
+            None,
+        ),
+        (
+            "    - {call: \"signals\", capability: \"\", object_type: \"other\", subject: \"beteiligte:vertragsverantwortung\"}\n",
+            "kernel-call-foreign-factory",
+            None,
+        ),
+        (
+            "    - {call: \"signals\", capability: \"vertragsfrist\", object_type: \"\", subject: \"bearbeitung:vertragsfrist\"}\n",
+            "kernel-call-forbidden",
+            Some("signals"),
         ),
         (
             "    - {call: \"holds\", capability: \"\", object_type: \"other\", subject: \"bearbeitung:vertragsfrist\"}\n",
@@ -2578,4 +2594,121 @@ fn stage1_harbor_generated_shape_budgets_and_two_spelling_role_split_verified() 
         &fx_slashless.run_with_webhook_parity(),
         "kernel-capability-invalid-role",
     );
+}
+
+#[test]
+fn real_harbor_bind_output_be04939_passes_and_new_runs_guards_fail_closed() {
+    // 1. Real `bind` output for `harbor` at `nexus-enterprise` `main` commit
+    //    `be04939992f7a400909ebdce46bd48821f8fc6e2` passes BOTH offline `run_check` and webhook
+    //    `validate_declaration_trees` parity with zero findings (empty bootstrap base -> head
+    //    AND steady-state base == head).
+    let fixture_tree =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/harbor-be04939/tree");
+    let empty_base = temp_dir("harbor-be04939-empty-base");
+    for (label, base_dir) in [("bootstrap", &empty_base), ("steady", &fixture_tree)] {
+        let offline = run_check(&CheckArgs {
+            base: base_dir.clone(),
+            head: fixture_tree.clone(),
+            format: OutputFormat::Json,
+            u18_matrix: None,
+            host_k8s_minor: None,
+        })
+        .unwrap();
+        let base_snap = snapshot_from_dir(base_dir);
+        let head_snap = snapshot_from_dir(&fixture_tree);
+        let (webhook, _) =
+            validate_declaration_trees(&base_snap, &head_snap, &ValidationOptions::default());
+        assert_eq!(
+            offline, webhook,
+            "offline/webhook parity diverged ({label})"
+        );
+        assert!(
+            offline.is_ok(),
+            "real harbor be04939 bind fixture must pass ({label}): {:?}",
+            offline.findings
+        );
+    }
+    let _ = fs::remove_dir_all(&empty_base);
+
+    // 2. Positive `declarations.new_runs`: valid multi-version capability and single-version
+    //    capability with matching declared version both pass offline + webhook parity.
+    let fx_ok = build_harbor_stage1_fixture(false);
+    fx_ok.write_head(
+        KERNEL_GENERATED_REPO_PATH,
+        "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  capabilities:\n    - {name: \"leistungsanfrage\", version: \"7.0.0\", carrier: \"dispatch/1\"}\n    - {name: \"leistungsanfrage\", version: \"7.1.0\", carrier: \"dispatch/1\"}\n    - {name: \"vertragsfrist\", version: \"7.0.0\", carrier: \"dispatch/1\"}\n  new_runs:\n    leistungsanfrage: \"7.1.0\"\n    vertragsfrist: \"7.0.0\"\n",
+    );
+    let rep_ok = fx_ok.run_with_webhook_parity();
+    assert!(
+        rep_ok.is_ok(),
+        "valid declarations.new_runs must pass: {:?}",
+        rep_ok.findings
+    );
+
+    // 3. Negative `declarations.new_runs` matrix matching `nexus_v2@60f28c5c` `config.rs:1114-1127`:
+    //    null, deep null, non-mapping, whitespace key/value, unknown capability, undeclared
+    //    version, and multi-version capability omitted from `new_runs` are all refused.
+    for (doc, expected_code) in [
+        (
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  new_runs: null\n",
+            "kernel-generated-null-forbidden",
+        ),
+        (
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  capabilities:\n    - {name: \"leistungsanfrage\", version: \"7.0.0\", carrier: \"dispatch/1\"}\n  new_runs:\n    leistungsanfrage: null\n",
+            "kernel-generated-null-forbidden",
+        ),
+        (
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  new_runs: [\"leistungsanfrage\"]\n",
+            "schema-invalid-type",
+        ),
+        (
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  capabilities:\n    - {name: \"leistungsanfrage\", version: \"7.0.0\", carrier: \"dispatch/1\"}\n  new_runs:\n    \" leistungsanfrage\": \"7.0.0\"\n",
+            "schema-invalid-format",
+        ),
+        (
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  capabilities:\n    - {name: \"leistungsanfrage\", version: \"7.0.0\", carrier: \"dispatch/1\"}\n  new_runs:\n    leistungsanfrage: \" 7.0.0 \"\n",
+            "schema-invalid-format",
+        ),
+        (
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  capabilities:\n    - {name: \"leistungsanfrage\", version: \"7.0.0\", carrier: \"dispatch/1\"}\n  new_runs:\n    unknown-cap: \"1.0.0\"\n",
+            "kernel-new-runs-unknown-capability",
+        ),
+        (
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  capabilities:\n    - {name: \"leistungsanfrage\", version: \"7.0.0\", carrier: \"dispatch/1\"}\n  new_runs:\n    leistungsanfrage: \"9.9.9\"\n",
+            "kernel-new-runs-unknown-version",
+        ),
+        (
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  capabilities:\n    - {name: \"leistungsanfrage\", version: \"7.0.0\", carrier: \"dispatch/1\"}\n    - {name: \"leistungsanfrage\", version: \"7.1.0\", carrier: \"dispatch/1\"}\n",
+            "kernel-new-runs-missing-capability",
+        ),
+        (
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  capabilities:\n    - {name: \"leistungsanfrage\", version: \"7.0.0\", carrier: \"dispatch/1\"}\n    - {name: \"leistungsanfrage\", version: \"7.1.0\", carrier: \"dispatch/1\"}\n  new_runs: {}\n",
+            "kernel-new-runs-missing-capability",
+        ),
+        (
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  capabilities:\n    - {name: \"leistungsanfrage\", version: \"7.0.0\", carrier: \"dispatch/1\"}\n    - {name: \"leistungsanfrage\", version: \"7.0.0\", carrier: \"dispatch/1\"}\n",
+            "kernel-capability-duplicate-version",
+        ),
+        (
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  capabilities:\n    - {name: \"leistungsanfrage\", version: 7, carrier: \"dispatch/1\"}\n",
+            "schema-invalid-type",
+        ),
+        (
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  capabilities:\n    - {carrier: \"dispatch/1\"}\n",
+            "schema-missing-field",
+        ),
+    ] {
+        let fx = build_harbor_stage1_fixture(false);
+        fx.write_head(KERNEL_GENERATED_REPO_PATH, doc);
+        assert_has_code(&fx.run_with_webhook_parity(), expected_code);
+    }
+
+    // Coexisting `new_runs: null` and multi-version capability surfaces BOTH diagnostics.
+    let fx_both = build_harbor_stage1_fixture(false);
+    fx_both.write_head(
+        KERNEL_GENERATED_REPO_PATH,
+        "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  capabilities:\n    - {name: \"leistungsanfrage\", version: \"7.0.0\", carrier: \"dispatch/1\"}\n    - {name: \"leistungsanfrage\", version: \"7.1.0\", carrier: \"dispatch/1\"}\n  new_runs: null\n",
+    );
+    let rep_both = fx_both.run_with_webhook_parity();
+    assert_has_code(&rep_both, "kernel-generated-null-forbidden");
+    assert_has_code(&rep_both, "kernel-new-runs-missing-capability");
 }
