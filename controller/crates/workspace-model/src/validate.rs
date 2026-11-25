@@ -282,6 +282,13 @@ fn check_names_and_tombstones(head: &DeclarationSet, findings: &mut Vec<Validati
         .installation
         .as_ref()
         .map(|inst| inst.doc.installation.controller.identity_client_id.as_str());
+    let connect_client_id = head.installation.as_ref().and_then(|inst| {
+        inst.doc
+            .installation
+            .connect
+            .as_ref()
+            .map(|c| c.client_id.as_str())
+    });
     for entry in &head.streams {
         let name = entry.loaded.doc.stream.name.as_str();
         if let Some(base_name) = name.strip_suffix("-login")
@@ -313,25 +320,38 @@ fn check_names_and_tombstones(head: &DeclarationSet, findings: &mut Vec<Validati
                 ),
             );
         }
-        if let Some(ctrl_id) = controller_client_id {
-            let workload_id = format!("stream-{name}");
-            let login_id = format!("stream-{name}-login");
-            let kernel_id = format!("stream-{name}-kernel");
-            if ctrl_id == workload_id
+        let workload_id = format!("stream-{name}");
+        let login_id = format!("stream-{name}-login");
+        let kernel_id = format!("stream-{name}-kernel");
+        if let Some(ctrl_id) = controller_client_id
+            && (ctrl_id == workload_id
                 || ctrl_id == login_id
-                || (has_core && entry.loaded.doc.stream.uses_kernel && ctrl_id == kernel_id)
-            {
-                push_head(
-                    findings,
-                    &entry.loaded,
-                    "/stream/name",
-                    "controller-client-id-collision",
-                    "W15",
-                    format!(
-                        "Stream `{name}` client ID (`{ctrl_id}`) collides with `installation.controller.identityClientId` (`SPEC.md` §5.7)"
-                    ),
-                );
-            }
+                || (has_core && entry.loaded.doc.stream.uses_kernel && ctrl_id == kernel_id))
+        {
+            push_head(
+                findings,
+                &entry.loaded,
+                "/stream/name",
+                "controller-client-id-collision",
+                "W15",
+                format!(
+                    "Stream `{name}` client ID (`{ctrl_id}`) collides with `installation.controller.identityClientId` (`SPEC.md` §5.7)"
+                ),
+            );
+        }
+        if let Some(conn_id) = connect_client_id
+            && (conn_id == workload_id || conn_id == login_id || conn_id == kernel_id)
+        {
+            push_head(
+                findings,
+                &entry.loaded,
+                "/stream/name",
+                "connect-client-id-collision",
+                "W15",
+                format!(
+                    "Stream `{name}` client ID (`{conn_id}`) collides with `installation.connect.clientId` (`SPEC.md` §5.8)"
+                ),
+            );
         }
     }
 }
@@ -1460,8 +1480,151 @@ fn check_installation_consistency_and_w31(
                 true,
             ));
         }
+        if let Some(ref connect) = inst.connect
+            && let Some(ref tpl) = connect.identity_group_url_template
+        {
+            list.push((
+                "/installation/connect/identityGroupUrlTemplate".to_owned(),
+                tpl.as_str(),
+                true,
+            ));
+        }
         list
     };
+
+    // WS-UX-1 / SPEC.md §5.8: cross-field validation for optional `installation.connect`.
+    if let Some(ref connect) = inst.connect {
+        if connect.client_id == inst.controller.identity_client_id {
+            push_head(
+                findings,
+                head_inst,
+                "/installation/connect/clientId",
+                "connect-client-id-collision",
+                "W15",
+                "`installation.connect.clientId` must be distinct from `installation.controller.identityClientId` (`SPEC.md` §5.8)",
+            );
+        }
+        if let Some(ref core) = inst.core
+            && connect.client_id == core.kernel_audience
+        {
+            push_head(
+                findings,
+                head_inst,
+                "/installation/connect/clientId",
+                "connect-client-id-collision",
+                "W15",
+                "`installation.connect.clientId` must be distinct from `installation.core.kernelAudience` (`D19`, `SPEC.md` §5.8)",
+            );
+        }
+        if let Some(ref tombs) = head.tombstones {
+            for tomb_name in &tombs.doc.tombstones {
+                let workload_id = format!("stream-{tomb_name}");
+                let login_id = format!("stream-{tomb_name}-login");
+                let kernel_id = format!("stream-{tomb_name}-kernel");
+                if connect.client_id == workload_id
+                    || connect.client_id == login_id
+                    || connect.client_id == kernel_id
+                {
+                    push_head(
+                        findings,
+                        head_inst,
+                        "/installation/connect/clientId",
+                        "connect-client-id-collision",
+                        "W15",
+                        format!(
+                            "`installation.connect.clientId` (`{}`) collides with tombstoned Stream `{tomb_name}` client ID (`SPEC.md` §5.8)",
+                            connect.client_id
+                        ),
+                    );
+                }
+            }
+        }
+        let suffix = format!(".{}", inst.entry.domain);
+        let connect_label: Option<&str> = match connect.hostname.as_deref() {
+            Some(host) => match host.strip_suffix(&suffix) {
+                Some(label)
+                    if !label.is_empty()
+                        && !label.contains('.')
+                        && crate::quantities::is_dns_label(label) =>
+                {
+                    Some(label)
+                }
+                _ => {
+                    push_head(
+                        findings,
+                        head_inst,
+                        "/installation/connect/hostname",
+                        "connect-hostname-outside-entry-domain",
+                        "W31",
+                        format!(
+                            "`installation.connect.hostname` (`{host}`) must be `<label>.{}` with a single RFC 1123 DNS label (`SPEC.md` §5.8)",
+                            inst.entry.domain
+                        ),
+                    );
+                    None
+                }
+            },
+            None => Some("connect"),
+        };
+        if let Some(label) = connect_label {
+            for entry in &head.streams {
+                if entry.loaded.doc.stream.name == label {
+                    push_head(
+                        findings,
+                        &entry.loaded,
+                        "/stream/name",
+                        "connect-hostname-stream-collision",
+                        "W31",
+                        format!(
+                            "Stream name `{label}` collides with connect hostname `{label}.{}` (`SPEC.md` §5.8)",
+                            inst.entry.domain
+                        ),
+                    );
+                }
+            }
+        }
+        if let Some(ref rights_file) = connect.rights_file {
+            if inst.core.is_none() {
+                push_head(
+                    findings,
+                    head_inst,
+                    "/installation/connect/rightsFile",
+                    "connect-rights-file-requires-core",
+                    "W20",
+                    "`installation.connect.rightsFile` referencing `enterprise/` requires `installation.core` (standalone installations link directly to `streams/<stream>.yaml`, `SPEC.md` §§4.1, 5.8)",
+                );
+            } else {
+                match head.enterprise.as_ref() {
+                    Some(ent) if ent.path != *rights_file => {
+                        push_head(
+                            findings,
+                            head_inst,
+                            "/installation/connect/rightsFile",
+                            "connect-rights-file-mismatch",
+                            "W38",
+                            format!(
+                                "`installation.connect.rightsFile` (`{rights_file}`) does not match declared enterprise file `{}` (`SPEC.md` §5.8)",
+                                ent.path
+                            ),
+                        );
+                    }
+                    None => {
+                        push_head(
+                            findings,
+                            head_inst,
+                            "/installation/connect/rightsFile",
+                            "connect-rights-file-missing",
+                            "W38",
+                            format!(
+                                "`installation.connect.rightsFile` (`{rights_file}`) references an enterprise file that is not present in the declaration repository (`SPEC.md` §5.8)"
+                            ),
+                        );
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+    }
 
     for (ptr, raw_url, check_host) in inst_urls {
         if url_has_path_traversal(raw_url) {

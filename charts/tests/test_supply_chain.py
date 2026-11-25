@@ -784,6 +784,7 @@ class SupplyChainAndW32Tests(unittest.TestCase):
             ("image", "ghcr.io/loft-sh/kubernetes:1.34"),
             ("image", "docker.io/coredns/coredns"),
             ("image", "mirror.gcr.io/library/alpine"),
+            ("image", "quay.io/oauth2-proxy/oauth2-proxy"),
         )
         for key in required_deps:
             with self.subTest(dep=key):

@@ -44,6 +44,8 @@ users:
           - --oidc-client-id=stream-alpha-login
 ```
 
+**Self-service Stream connect page (optional, `SPEC.md` §5.8).** When `installation.connect` is configured, `charts/installation` runs `oauth2-proxy` as a sidecar container inside `Deployment/workspace-controller` forwarding over pod loopback (`127.0.0.1`) to a strictly read-only connect listener on `workspace-controller` (default `https://connect.<entry.domain>`). After browser login, a person sees only the non-detached Streams their verified groups grant access to, with a copy-ready `kubectl` command, a downloadable zero-secret `kubectl oidc-login` kubeconfig targeting `stream-<stream>-login`, and read-only links to the Stream's group in the identity service and its rights file at `main` of `git.declarationRepo`. The page lists no members and never serves tokens, private keys, or client certificates.
+
 **With the kernel**, a person needs a second token from the same identity service, with `aud` set to `core.kernelAudience`, for the kernel's API. The boundary chart refuses to render a Stream whose audience equals the kernel's.
 
 ## Workloads at the identity service
@@ -119,6 +121,7 @@ In `installation.yaml`:
 | `identity.workloadSubject` | the one service account per Stream that may exchange |
 | `identity.certificateAuthority` | optional inline PEM X.509 CA bundle trusted by Stream virtual API servers and `workspace-controller` for private-CA issuers |
 | `identity.loginRedirectUris` | optional OAuth 2.0 redirect URIs (`https://` or loopback `http://`) for each Stream's `stream-<stream>-login` PKCE client |
+| `connect` | optional self-service Stream connect page behind `oauth2-proxy` (`clientId`, optional `hostname`, `entryPort`, `rightsFile`, `identityGroupUrlTemplate`; `SPEC.md` §5.8) |
 | `controller.identityClientId` | the controller's own client at the identity service |
 | `core.kernelAudience`, `core.trustDomain` | the kernel's token audience and the SPIFFE trust domain |
 

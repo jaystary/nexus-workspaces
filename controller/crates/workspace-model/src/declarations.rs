@@ -16,15 +16,16 @@ use crate::domain::{AccessMode, Lifecycle, PoolKind, RuntimeKind};
 use crate::quantities::{
     CpuMillicores, ExactBytes, K8sVersion, MAX_CONTROL_PLANE_TOLERATIONS, MAX_LOGIN_REDIRECT_URIS,
     MAX_SAFE_MODEL_TOKENS, MAX_SANDBOXED_INSTANCE_FAMILIES, UrlSchemeKind,
-    has_non_zero_sha256_digest, is_adapter_name, is_cidr, is_dns_label, is_dns_subdomain,
-    is_ec2_instance_family, is_entry_domain, is_factory_name, is_git_revision, is_group_claim,
-    is_group_scheme, is_identity_client_id, is_k8s_label_key, is_k8s_label_value,
-    is_k8s_taint_value, is_kernel_audience, is_login_redirect_uri, is_namespaced_dns_label,
-    is_namespaced_service_name, is_namespaced_subdomain, is_oci_chart_ref, is_offer_service_name,
-    is_pinned_image_ref, is_pod_security_version, is_provider_name, is_qualified_dns_name,
-    is_relative_repo_path, is_rfc1035_service_name, is_spiffe_id, is_status_context,
-    is_stream_name, is_trust_domain, is_url_path, is_usage_kind_name, is_valid_url,
-    is_workload_subject, parse_pem_ca_bundle, parse_ring_key,
+    has_non_zero_sha256_digest, is_adapter_name, is_cidr, is_connect_rights_file, is_dns_label,
+    is_dns_subdomain, is_ec2_instance_family, is_entry_domain, is_factory_name, is_git_revision,
+    is_group_claim, is_group_scheme, is_identity_client_id, is_identity_group_url_template,
+    is_k8s_label_key, is_k8s_label_value, is_k8s_taint_value, is_kernel_audience,
+    is_login_redirect_uri, is_namespaced_dns_label, is_namespaced_service_name,
+    is_namespaced_subdomain, is_oci_chart_ref, is_offer_service_name, is_pinned_image_ref,
+    is_pod_security_version, is_provider_name, is_qualified_dns_name, is_relative_repo_path,
+    is_rfc1035_service_name, is_spiffe_id, is_status_context, is_stream_name, is_trust_domain,
+    is_url_path, is_usage_kind_name, is_valid_url, is_workload_subject, parse_pem_ca_bundle,
+    parse_ring_key,
 };
 use crate::strict_yaml::{SpanMap, join_index, join_pointer};
 
@@ -158,7 +159,19 @@ pub struct InstallationSpec {
     pub hosted_model_clearance: String,
     pub declassifications: Vec<DeclassificationSpec>,
     pub snapshots: SnapshotsSpec,
+    /// Optional self-service Stream connect page configuration (`SPEC.md` §5.8, `WS-UX-1`).
+    pub connect: Option<ConnectSpec>,
     pub label_prefix: String,
+}
+
+/// Validated `installation.connect` block (`SPEC.md` §§4.2, 5.8, `WS-UX-1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectSpec {
+    pub client_id: String,
+    pub hostname: Option<String>,
+    pub entry_port: Option<u16>,
+    pub rights_file: Option<String>,
+    pub identity_group_url_template: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1391,7 +1404,7 @@ fn validate_installation_spec(
     ctx: &mut ValidatorCtx<'_>,
     obj: &Map<String, Value>,
 ) -> Option<InstallationSpec> {
-    const INST_KEYS: [&str; 22] = [
+    const INST_KEYS: [&str; 23] = [
         "name",
         "factory",
         "modelTokensPerDay",
@@ -1413,6 +1426,7 @@ fn validate_installation_spec(
         "hostedModelClearance",
         "declassifications",
         "snapshots",
+        "connect",
         "labelPrefix",
     ];
     let p = "/installation";
@@ -1504,6 +1518,10 @@ fn validate_installation_spec(
     let snapshots = ctx
         .require_field(obj, p, "snapshots")
         .and_then(|v| validate_snapshots(ctx, v));
+    let connect = match obj.get("connect") {
+        Some(v) => validate_connect(ctx, v).map(Some),
+        None => Some(None),
+    };
     let label_prefix = ctx.require_formatted_string(
         obj,
         p,
@@ -1563,7 +1581,125 @@ fn validate_installation_spec(
         hosted_model_clearance: hosted_model_clearance?,
         declassifications: declassifications?,
         snapshots: snapshots?,
+        connect: connect?,
         label_prefix: label_prefix?,
+    })
+}
+
+fn validate_connect(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<ConnectSpec> {
+    let p = "/installation/connect";
+    let obj = ctx.require_object(val, p)?;
+    ctx.check_closed_keys(
+        obj,
+        p,
+        &[
+            "clientId",
+            "hostname",
+            "entryPort",
+            "rightsFile",
+            "identityGroupUrlTemplate",
+        ],
+    );
+    let client_id = ctx.require_formatted_string(
+        obj,
+        p,
+        "clientId",
+        is_identity_client_id,
+        "schema",
+        "must match ^[A-Za-z0-9._:@/-]+$ (1..=128)",
+    );
+    let hostname = match obj.get("hostname") {
+        Some(v) => {
+            let ptr = join_pointer(p, "hostname");
+            match v.as_str() {
+                Some(s) if is_qualified_dns_name(s) => Some(Some(s.to_owned())),
+                Some(_) => {
+                    ctx.err_val(
+                        &ptr,
+                        "schema-invalid-format",
+                        "schema",
+                        "`/installation/connect/hostname` must be a qualified DNS name (3..=253)",
+                    );
+                    None
+                }
+                None => {
+                    ctx.err_val(
+                        &ptr,
+                        "schema-invalid-type",
+                        "schema",
+                        "`/installation/connect/hostname` must be a string",
+                    );
+                    None
+                }
+            }
+        }
+        None => Some(None),
+    };
+    let entry_port = match obj.get("entryPort") {
+        Some(_) => ctx.require_port(obj, p, "entryPort").map(Some),
+        None => Some(None),
+    };
+    let rights_file = match obj.get("rightsFile") {
+        Some(v) => {
+            let ptr = join_pointer(p, "rightsFile");
+            match v.as_str() {
+                Some(s) if is_connect_rights_file(s) => Some(Some(s.to_owned())),
+                Some(_) => {
+                    ctx.err_val(
+                        &ptr,
+                        "schema-invalid-format",
+                        "schema",
+                        "`/installation/connect/rightsFile` must match `enterprise/<enterprise>.yaml`",
+                    );
+                    None
+                }
+                None => {
+                    ctx.err_val(
+                        &ptr,
+                        "schema-invalid-type",
+                        "schema",
+                        "`/installation/connect/rightsFile` must be a string",
+                    );
+                    None
+                }
+            }
+        }
+        None => Some(None),
+    };
+    let identity_group_url_template = match obj.get("identityGroupUrlTemplate") {
+        Some(v) => {
+            let ptr = join_pointer(p, "identityGroupUrlTemplate");
+            match v.as_str() {
+                Some(s) if is_identity_group_url_template(s) => Some(Some(s.to_owned())),
+                Some(_) => {
+                    ctx.err_val(
+                        &ptr,
+                        "schema-invalid-format",
+                        "W18",
+                        "`/installation/connect/identityGroupUrlTemplate` must be a valid https:// URL template with optional {factory}, {stream}, {role}, {group} placeholders",
+                    );
+                    None
+                }
+                None => {
+                    ctx.err_val(
+                        &ptr,
+                        "schema-invalid-type",
+                        "schema",
+                        "`/installation/connect/identityGroupUrlTemplate` must be a string",
+                    );
+                    None
+                }
+            }
+        }
+        None => Some(None),
+    };
+
+    Some(ConnectSpec {
+        client_id: client_id?,
+        hostname: hostname?,
+        entry_port: entry_port?,
+        rights_file: rights_file?,
+        identity_group_url_template: identity_group_url_template?,
     })
 }
 

@@ -674,11 +674,12 @@ fn is_allowed_url_path_byte(b: u8) -> bool {
         )
 }
 
-/// Extracts the `host[:port]` authority from a validated `scheme://authority[/path]` URL.
+/// Extracts the `host[:port]` authority from a validated `scheme://authority[/path][?query][#fragment]` URL.
 #[must_use]
 pub fn url_authority(raw: &str) -> Option<&str> {
     let (_, rest) = raw.split_once("://")?;
-    let authority = rest.split('/').next().unwrap_or("");
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
     if authority.is_empty() {
         None
     } else {
@@ -722,12 +723,14 @@ pub fn is_ipv4_literal_host(host: &str) -> bool {
 /// percent-encoded `%2e`/`%2f`/`%5c` separator or dot tricks).
 #[must_use]
 pub fn url_has_path_traversal(raw: &str) -> bool {
-    let path = match raw.split_once("://") {
+    let before_frag = raw.split('#').next().unwrap_or(raw);
+    let before_query = before_frag.split('?').next().unwrap_or(before_frag);
+    let path = match before_query.split_once("://") {
         Some((_, rest)) => match rest.split_once('/') {
             Some((_, p)) => p,
             None => return false,
         },
-        None => raw,
+        None => before_query,
     };
     let lower = path.to_ascii_lowercase();
     if lower.contains("%2f") || lower.contains("%5c") || lower.contains('\\') {
@@ -807,6 +810,113 @@ pub fn is_login_redirect_uri(raw: &str) -> bool {
         }
     }
 
+    true
+}
+
+/// Validates `installation.connect.rightsFile` (`^enterprise/[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?\.yaml$`,
+/// `SPEC.md` §§4.2, 5.8, 8.4).
+#[must_use]
+pub fn is_connect_rights_file(raw: &str) -> bool {
+    let Some(rest) = raw.strip_prefix("enterprise/") else {
+        return false;
+    };
+    let Some(stem) = rest.strip_suffix(".yaml") else {
+        return false;
+    };
+    is_rfc1035_service_name(stem)
+}
+
+/// Validates `installation.connect.identityGroupUrlTemplate` (`SPEC.md` §§4.2, 5.8, `W18`).
+///
+/// Permits only `https://<valid-host>[:port][/path][?query][#fragment]` with optional `{factory}`,
+/// `{stream}`, `{role}`, and `{group}` placeholders in path/query/fragment; forbids userinfo,
+/// unknown placeholders, whitespace, and control characters.
+#[must_use]
+pub fn is_identity_group_url_template(raw: &str) -> bool {
+    if raw.len() < 9 || raw.len() > 2048 {
+        return false;
+    }
+    let Some(after_scheme) = raw.strip_prefix("https://") else {
+        return false;
+    };
+    let auth_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..auth_end];
+    if !is_valid_host_optional_port(authority) {
+        return false;
+    }
+    let tail = &after_scheme[auth_end..];
+    let (before_frag, fragment) = match tail.split_once('#') {
+        Some((p, f)) => (p, Some(f)),
+        None => (tail, None),
+    };
+    let (path, query) = match before_frag.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (before_frag, None),
+    };
+    if !path.is_empty() && (!path.starts_with('/') || !is_valid_group_url_segment(path, false)) {
+        return false;
+    }
+    if let Some(q) = query
+        && !is_valid_group_url_segment(q, true)
+    {
+        return false;
+    }
+    if let Some(frag) = fragment
+        && !is_valid_group_url_segment(frag, true)
+    {
+        return false;
+    }
+    true
+}
+
+fn is_valid_group_url_segment(seg: &str, allow_question: bool) -> bool {
+    let bytes = seg.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'{' {
+            let rest = &seg[i..];
+            if rest.starts_with("{factory}") {
+                i += "{factory}".len();
+            } else if rest.starts_with("{stream}") {
+                i += "{stream}".len();
+            } else if rest.starts_with("{role}") {
+                i += "{role}".len();
+            } else if rest.starts_with("{group}") {
+                i += "{group}".len();
+            } else {
+                return false;
+            }
+        } else if b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'.' | b'_'
+                    | b'~'
+                    | b':'
+                    | b'@'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+                    | b'%'
+                    | b'/'
+                    | b'-'
+            )
+            || (allow_question && b == b'?')
+        {
+            i += 1;
+        } else {
+            return false;
+        }
+    }
     true
 }
 
@@ -936,6 +1046,13 @@ fn contains_private_key_marker(raw: &str) -> bool {
         rest = after;
     }
     false
+}
+
+/// Decodes a standard RFC 4648 base64 string (ignoring ASCII whitespace) strictly, verifying
+/// canonical padding and non-zero trailing padding bits.
+pub fn decode_standard_base64(raw: &str) -> Result<Vec<u8>, &'static str> {
+    let clean: Vec<u8> = raw.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    decode_strict_base64(&clean)
 }
 
 fn decode_strict_base64(clean: &[u8]) -> Result<Vec<u8>, &'static str> {

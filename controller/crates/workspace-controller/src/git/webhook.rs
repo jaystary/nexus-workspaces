@@ -753,7 +753,18 @@ struct ParsedIncomingRequest {
     body: Vec<u8>,
 }
 
-enum ReadRequestError {
+/// Parsed HTTP/1.x request head produced by the shared bounded reader
+/// ([`read_bounded_http_request_head`]) used by both the webhook and connect listeners.
+pub(crate) struct ParsedHttpHead {
+    pub(crate) method: String,
+    pub(crate) path: String,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) content_length: Option<usize>,
+    pub(crate) is_chunked: bool,
+    pub(crate) leftover: Vec<u8>,
+}
+
+pub(crate) enum ReadRequestError {
     BadRequest(&'static str),
     HeaderTooLarge,
     PayloadTooLarge,
@@ -988,17 +999,22 @@ fn find_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a st
         .map(|(_, v)| v.as_str())
 }
 
-async fn read_bounded_http_request(
+/// Reads and strictly validates a bounded HTTP/1.x request head up to `max_header_bytes`.
+///
+/// Shared between the Git webhook server and the read-only connect server so HTTP framing,
+/// header-name (`tchar`), bare CR/LF, line-folding, and `Content-Length`/`Transfer-Encoding`
+/// smuggling defenses live in one place.
+pub(crate) async fn read_bounded_http_request_head(
     stream: &mut TcpStream,
-    max_body_bytes: usize,
-) -> Result<ParsedIncomingRequest, ReadRequestError> {
+    max_header_bytes: usize,
+) -> Result<ParsedHttpHead, ReadRequestError> {
     let mut buf = Vec::with_capacity(2048);
     let mut chunk = [0u8; 4096];
     let header_end = loop {
         if let Some(pos) = find_crlf_crlf(&buf) {
             break pos;
         }
-        if buf.len() >= MAX_WEBHOOK_HEADER_BYTES {
+        if buf.len() >= max_header_bytes {
             return Err(ReadRequestError::HeaderTooLarge);
         }
         let n = stream
@@ -1011,7 +1027,7 @@ async fn read_bounded_http_request(
         buf.extend_from_slice(&chunk[..n]);
     };
 
-    if header_end > MAX_WEBHOOK_HEADER_BYTES {
+    if header_end > max_header_bytes {
         return Err(ReadRequestError::HeaderTooLarge);
     }
 
@@ -1023,18 +1039,26 @@ async fn read_bounded_http_request(
     let request_line = lines
         .next()
         .ok_or(ReadRequestError::BadRequest("empty request line"))?;
-    let mut req_parts = request_line.split_whitespace();
+    if request_line.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(ReadRequestError::BadRequest(
+            "control byte in HTTP request line",
+        ));
+    }
+    let mut req_parts = request_line.split(' ');
     let method = req_parts
         .next()
-        .ok_or(ReadRequestError::BadRequest("missing HTTP method"))?
-        .to_owned();
+        .ok_or(ReadRequestError::BadRequest("missing HTTP method"))?;
     let target = req_parts
         .next()
         .ok_or(ReadRequestError::BadRequest("missing HTTP target"))?;
     let version = req_parts
         .next()
         .ok_or(ReadRequestError::BadRequest("missing HTTP version"))?;
-    if req_parts.next().is_some() || !matches!(version, "HTTP/1.1" | "HTTP/1.0") {
+    if req_parts.next().is_some()
+        || method.is_empty()
+        || !target.starts_with('/')
+        || !matches!(version, "HTTP/1.1" | "HTTP/1.0")
+    {
         return Err(ReadRequestError::BadRequest(
             "unsupported HTTP request line",
         ));
@@ -1047,23 +1071,29 @@ async fn read_bounded_http_request(
     let mut is_chunked = false;
 
     for line in lines {
+        if line.is_empty() {
+            continue;
+        }
         if line.starts_with([' ', '\t']) {
             return Err(ReadRequestError::BadRequest(
                 "obsolete line-folded header forbidden",
             ));
         }
-        let Some((name, value)) = line.split_once(':') else {
+        // Reject bare CR/LF and non-HTAB control bytes in header lines (RFC 9112 §2.2/§5.5).
+        if line.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+            return Err(ReadRequestError::BadRequest(
+                "control byte in HTTP header line",
+            ));
+        }
+        let Some((raw_name, value)) = line.split_once(':') else {
             return Err(ReadRequestError::BadRequest("malformed header line"));
         };
-        if name.is_empty()
-            || name
-                .bytes()
-                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
-        {
+        if raw_name.is_empty() || !raw_name.bytes().all(is_rfc9110_tchar) {
             return Err(ReadRequestError::BadRequest("invalid header name"));
         }
+        let name = raw_name.to_ascii_lowercase();
         let val_trimmed = value.trim();
-        if name.eq_ignore_ascii_case("content-length") {
+        if name == "content-length" {
             if val_trimmed.is_empty() || !val_trimmed.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(ReadRequestError::BadRequest("invalid Content-Length"));
             }
@@ -1076,7 +1106,7 @@ async fn read_bounded_http_request(
                 return Err(ReadRequestError::BadRequest("conflicting Content-Length"));
             }
             content_length = Some(parsed);
-        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+        } else if name == "transfer-encoding" {
             if val_trimmed.eq_ignore_ascii_case("chunked") {
                 is_chunked = true;
             } else {
@@ -1085,7 +1115,7 @@ async fn read_bounded_http_request(
                 ));
             }
         }
-        headers.push((name.to_owned(), val_trimmed.to_owned()));
+        headers.push((name, val_trimmed.to_owned()));
     }
 
     // Reject HTTP request smuggling ambiguity (RFC 9112 §6.3).
@@ -1096,19 +1126,56 @@ async fn read_bounded_http_request(
     }
 
     let leftover = buf[header_end + 4..].to_vec();
-    let body = if is_chunked {
-        read_chunked_body(stream, leftover, max_body_bytes).await?
+    Ok(ParsedHttpHead {
+        method: method.to_owned(),
+        path,
+        headers,
+        content_length,
+        is_chunked,
+        leftover,
+    })
+}
+
+fn is_rfc9110_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+async fn read_bounded_http_request(
+    stream: &mut TcpStream,
+    max_body_bytes: usize,
+) -> Result<ParsedIncomingRequest, ReadRequestError> {
+    let head = read_bounded_http_request_head(stream, MAX_WEBHOOK_HEADER_BYTES).await?;
+    let mut chunk = [0u8; 4096];
+    let body = if head.is_chunked {
+        read_chunked_body(stream, head.leftover, max_body_bytes).await?
     } else {
-        let expected_len = content_length.unwrap_or(0);
+        let expected_len = head.content_length.unwrap_or(0);
         if expected_len > max_body_bytes {
             return Err(ReadRequestError::PayloadTooLarge);
         }
-        if leftover.len() > expected_len {
+        if head.leftover.len() > expected_len {
             // Extra bytes past Content-Length: only slice exact expected_len.
-            leftover[..expected_len].to_vec()
+            head.leftover[..expected_len].to_vec()
         } else {
             let mut body = Vec::with_capacity(expected_len);
-            body.extend_from_slice(&leftover);
+            body.extend_from_slice(&head.leftover);
             while body.len() < expected_len {
                 let remaining = expected_len - body.len();
                 let to_read = remaining.min(chunk.len());
@@ -1126,9 +1193,9 @@ async fn read_bounded_http_request(
     };
 
     Ok(ParsedIncomingRequest {
-        method,
-        path,
-        headers,
+        method: head.method,
+        path: head.path,
+        headers: head.headers,
         body,
     })
 }

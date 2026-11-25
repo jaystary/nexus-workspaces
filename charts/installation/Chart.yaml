@@ -1,7 +1,7 @@
-# Feature: WS1d, WS3a, WS-INST-1, WS-ENT-1, WS-ENT-2, WS-ENT-5
+# Feature: WS1d, WS3a, WS-INST-1, WS-ENT-1, WS-ENT-2, WS-ENT-5, WS-UX-1
 apiVersion: v2
 name: installation
-description: Host-level workspace layer objects (host AppProject, ApplicationSet, CEL ValidatingAdmissionPolicies, PriorityClasses, syncer APF, alerts, and hardened workspace-controller Deployment/RBAC/Service/NetworkPolicy/SPIFFE).
+description: Host-level workspace layer objects (host AppProject, ApplicationSet, CEL ValidatingAdmissionPolicies, PriorityClasses, syncer APF, alerts, hardened workspace-controller Deployment/RBAC/Service/NetworkPolicy/SPIFFE, and optional oauth2-proxy connect page).
 type: application
-version: 0.1.4
+version: 0.1.5
 appVersion: "0.1.0"

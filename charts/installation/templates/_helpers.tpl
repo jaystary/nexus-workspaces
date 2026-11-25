@@ -1110,3 +1110,266 @@ true
 {{- end -}}
 {{- join " && " $clauses -}}
 {{- end -}}
+
+{{/*
+Feature: WS-UX-1
+Fail-closed validators and helpers for optional `installation.connect` (SPEC.md §5.8).
+Returns "false" with zero side effects when `installation.connect` is omitted.
+*/}}
+{{- define "installation.hasConnect" -}}
+{{- $inst := .Values.installation -}}
+{{- if not (hasKey $inst "connect") -}}
+false
+{{- else -}}
+  {{- $conn := index $inst "connect" -}}
+  {{- if or (not (kindIs "map" $conn)) (empty $conn) -}}
+    {{- fail "installation.connect must be omitted or a non-empty mapping" -}}
+  {{- end -}}
+  {{- range $k, $_ := $conn -}}
+    {{- if not (has $k (list "clientId" "hostname" "entryPort" "rightsFile" "identityGroupUrlTemplate")) -}}
+      {{- fail (printf "unexpected key %q in installation.connect" $k) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $cid := $conn.clientId | default "" -}}
+  {{- if or (not (kindIs "string" $cid)) (empty $cid) (gt (len $cid) 128) (not (regexMatch "^[A-Za-z0-9._:@/-]+$" $cid)) -}}
+    {{- fail (printf "installation.connect.clientId must match ^[A-Za-z0-9._:@/-]{1,128}$, got %q" $cid) -}}
+  {{- end -}}
+  {{- if eq $cid ($inst.controller.identityClientId | default "") -}}
+    {{- fail (printf "installation.connect.clientId (%q) must be distinct from installation.controller.identityClientId" $cid) -}}
+  {{- end -}}
+  {{- if and (eq (include "installation.hasCore" .) "true") (eq $cid ($inst.core.kernelAudience | default "")) -}}
+    {{- fail (printf "installation.connect.clientId (%q) must be distinct from installation.core.kernelAudience (D19)" $cid) -}}
+  {{- end -}}
+  {{- if hasKey $conn "hostname" -}}
+    {{- $h := index $conn "hostname" -}}
+    {{- $domain := required "installation.entry.domain is required" $inst.entry.domain -}}
+    {{- $suffix := printf ".%s" $domain -}}
+    {{- if or (not (kindIs "string" $h)) (gt (len $h) 253) (not (hasSuffix $suffix $h)) -}}
+      {{- fail (printf "installation.connect.hostname (%v) must be <dnsLabel>.%s" $h $domain) -}}
+    {{- end -}}
+    {{- $label := trimSuffix $suffix $h -}}
+    {{- include "installation.validateDnsLabel" (dict "name" "installation.connect.hostname label" "value" $label) -}}
+  {{- end -}}
+  {{- if hasKey $conn "entryPort" -}}
+    {{- $_ := include "installation.validatePort" (dict "name" "installation.connect.entryPort" "value" (index $conn "entryPort")) -}}
+  {{- end -}}
+  {{- if hasKey $conn "rightsFile" -}}
+    {{- $rf := index $conn "rightsFile" -}}
+    {{- if or (not (kindIs "string" $rf)) (not (regexMatch "^enterprise/[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?\\.yaml$" $rf)) -}}
+      {{- fail (printf "installation.connect.rightsFile must match enterprise/<enterprise>.yaml, got %v" $rf) -}}
+    {{- end -}}
+    {{- if ne (include "installation.hasCore" .) "true" -}}
+      {{- fail "installation.connect.rightsFile referencing enterprise/ requires installation.core (standalone links directly to streams/<stream>.yaml)" -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if hasKey $conn "identityGroupUrlTemplate" -}}
+    {{- $tpl := index $conn "identityGroupUrlTemplate" -}}
+    {{- if or (not (kindIs "string" $tpl)) (lt (len $tpl) 9) (gt (len $tpl) 2048) (not (regexMatch "^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*(?::(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(?:/(?:[A-Za-z0-9._~:@!$&()*+,;=%/-]|\\{(?:factory|stream|role|group)\\})*)?(?:\\?(?:[A-Za-z0-9._~:@!$&()*+,;=%/?-]|\\{(?:factory|stream|role|group)\\})*)?(?:#(?:[A-Za-z0-9._~:@!$&()*+,;=%/?-]|\\{(?:factory|stream|role|group)\\})*)?$" $tpl)) -}}
+      {{- fail (printf "installation.connect.identityGroupUrlTemplate must be a valid https:// URL template, got %v" $tpl) -}}
+    {{- end -}}
+    {{- $tplNoFrag := index (splitList "#" $tpl) 0 -}}
+    {{- $tplNoQuery := index (splitList "?" $tplNoFrag) 0 -}}
+    {{- $tplRest := trimPrefix "https://" $tplNoQuery -}}
+    {{- $tplAuth := index (splitList "/" $tplRest) 0 -}}
+    {{- $tplHost := index (splitList ":" $tplAuth) 0 -}}
+    {{- if gt (len $tplHost) 253 -}}
+      {{- fail (printf "installation.connect.identityGroupUrlTemplate host exceeds 253 characters: %q" $tplHost) -}}
+    {{- end -}}
+    {{- if regexMatch "^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$" $tplHost -}}
+      {{- fail (printf "installation.connect.identityGroupUrlTemplate must use a DNS hostname rather than a raw IPv4 literal: %q" $tplHost) -}}
+    {{- end -}}
+    {{- $tplLowerPath := lower $tplNoQuery -}}
+    {{- if or (contains "%2f" $tplLowerPath) (contains "%5c" $tplLowerPath) (contains "\\" $tplLowerPath) -}}
+      {{- fail (printf "installation.connect.identityGroupUrlTemplate must not contain encoded slashes: %q" $tpl) -}}
+    {{- end -}}
+    {{- range $seg := (slice (splitList "/" $tplRest) 1) -}}
+      {{- $normSeg := replace "%2e" "." (lower $seg) -}}
+      {{- if or (eq $normSeg ".") (eq $normSeg "..") -}}
+        {{- fail (printf "installation.connect.identityGroupUrlTemplate must not contain . or .. path traversal segments: %q" $tpl) -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{- define "installation.connectHostname" -}}
+{{- $inst := .Values.installation -}}
+{{- $conn := $inst.connect | default dict -}}
+{{- if hasKey $conn "hostname" -}}
+{{- index $conn "hostname" -}}
+{{- else -}}
+{{- printf "connect.%s" (required "installation.entry.domain is required" $inst.entry.domain) -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "installation.connectEntryPort" -}}
+{{- $conn := .Values.installation.connect | default dict -}}
+{{- if hasKey $conn "entryPort" -}}
+{{- include "installation.validatePort" (dict "name" "installation.connect.entryPort" "value" (index $conn "entryPort")) -}}
+{{- else -}}
+443
+{{- end -}}
+{{- end -}}
+
+{{- define "installation.connectControllerPort" -}}
+{{- $connVals := .Values.connect | default dict -}}
+{{- $rawPort := 8082 -}}
+{{- if hasKey $connVals "controllerPort" -}}
+  {{- $rawPort = index $connVals "controllerPort" -}}
+{{- end -}}
+{{- include "installation.validatePort" (dict "name" "connect.controllerPort" "value" $rawPort) -}}
+{{- end -}}
+
+{{- define "installation.connectProxyPort" -}}
+{{- $connVals := .Values.connect | default dict -}}
+{{- $rawPort := 4180 -}}
+{{- if hasKey $connVals "proxyPort" -}}
+  {{- $rawPort = index $connVals "proxyPort" -}}
+{{- end -}}
+{{- include "installation.validatePort" (dict "name" "connect.proxyPort" "value" $rawPort) -}}
+{{- end -}}
+
+{{- define "installation.connectProxyImage" -}}
+{{- $connVals := .Values.connect | default dict -}}
+{{- $proxyCfg := $connVals.proxy | default dict -}}
+{{- include "installation.resolvePinnedImage" (dict "root" . "field" "connect.proxy.image" "img" ($proxyCfg.image | default dict) "defaultName" "oauth2-proxy/oauth2-proxy") -}}
+{{- end -}}
+
+{{- /*
+Fail-closed validation for chart-level `connect.*` values when `installation.connect` is enabled.
+Enforces closed keys, mutual distinctness across all four controller-pod ports (`webhook`, `probes`,
+`connect.controllerPort`, `connect.proxyPort`), pinned proxy image & pull policy, bounded cookie
+lifetime (`60s..=24h`), optional gateway sectionName, and distinct credentials Secret & keys.
+*/ -}}
+{{- define "installation.validateConnectChartValues" -}}
+{{- $inst := .Values.installation -}}
+{{- $ctrlVals := .Values.controller | default dict -}}
+{{- $connVals := .Values.connect | default dict -}}
+{{- if not (kindIs "map" $connVals) -}}
+  {{- fail "connect must be a mapping" -}}
+{{- end -}}
+{{- range $ck, $_ := $connVals -}}
+  {{- if not (has $ck (list "controllerPort" "proxyPort" "proxy" "credentialsSecret")) -}}
+    {{- fail (printf "unexpected key %q in connect" $ck) -}}
+  {{- end -}}
+{{- end -}}
+{{- $proxyCfg := $connVals.proxy | default dict -}}
+{{- if not (kindIs "map" $proxyCfg) -}}
+  {{- fail "connect.proxy must be a mapping" -}}
+{{- end -}}
+{{- range $pk, $_ := $proxyCfg -}}
+  {{- if not (has $pk (list "image" "cookieExpire" "gatewaySectionName" "resources")) -}}
+    {{- fail (printf "unexpected key %q in connect.proxy" $pk) -}}
+  {{- end -}}
+{{- end -}}
+{{- $ctrlPorts := $ctrlVals.ports | default dict -}}
+{{- $webhookPort := int (include "installation.validatePort" (dict "name" "controller.ports.webhook" "value" ($ctrlPorts.webhook | default 8080))) -}}
+{{- $probesPort := int (include "installation.validatePort" (dict "name" "controller.ports.probes" "value" ($ctrlPorts.probes | default 8081))) -}}
+{{- $connectPort := int (include "installation.connectControllerPort" .) -}}
+{{- $proxyPort := int (include "installation.connectProxyPort" .) -}}
+{{- if or (eq $connectPort $webhookPort) (eq $connectPort $probesPort) -}}
+  {{- fail (printf "connect.controllerPort (%d) must be distinct from controller.ports.webhook (%d) and controller.ports.probes (%d)" $connectPort $webhookPort $probesPort) -}}
+{{- end -}}
+{{- if or (eq $proxyPort $webhookPort) (eq $proxyPort $probesPort) (eq $proxyPort $connectPort) -}}
+  {{- fail (printf "connect.proxyPort (%d) must be distinct from controller.ports.webhook (%d), controller.ports.probes (%d), and connect.controllerPort (%d)" $proxyPort $webhookPort $probesPort $connectPort) -}}
+{{- end -}}
+{{- $_ := include "installation.connectProxyImage" . -}}
+{{- $proxyImgCfg := $proxyCfg.image | default dict -}}
+{{- $proxyPullPolicy := $proxyImgCfg.pullPolicy | default "IfNotPresent" -}}
+{{- if not (has $proxyPullPolicy (list "IfNotPresent" "Always" "Never")) -}}
+  {{- fail (printf "connect.proxy.image.pullPolicy must be IfNotPresent, Always, or Never; got %q" $proxyPullPolicy) -}}
+{{- end -}}
+{{- $cookieExpire := "15m" -}}
+{{- if hasKey $proxyCfg "cookieExpire" -}}
+  {{- $cookieExpire = index $proxyCfg "cookieExpire" -}}
+{{- end -}}
+{{- if or (not (kindIs "string" $cookieExpire)) (not (regexMatch "^[1-9][0-9]*[smh]$" $cookieExpire)) -}}
+  {{- fail (printf "connect.proxy.cookieExpire must match ^[1-9][0-9]*[smh]$, got %v" $cookieExpire) -}}
+{{- end -}}
+{{- $ceLast := int (sub (len $cookieExpire) 1) -}}
+{{- $ceUnit := substr $ceLast (len $cookieExpire) $cookieExpire -}}
+{{- $ceNum := atoi (substr 0 $ceLast $cookieExpire) -}}
+{{- $ceSecs := $ceNum -}}
+{{- if eq $ceUnit "m" -}}{{- $ceSecs = mul $ceNum 60 -}}{{- else if eq $ceUnit "h" -}}{{- $ceSecs = mul $ceNum 3600 -}}{{- end -}}
+{{- if or (lt (int64 $ceSecs) (int64 60)) (gt (int64 $ceSecs) (int64 86400)) -}}
+  {{- fail (printf "connect.proxy.cookieExpire must be between 60s (1m) and 24h (86400s), got %q" $cookieExpire) -}}
+{{- end -}}
+{{- $gwSectionName := $proxyCfg.gatewaySectionName | default "" -}}
+{{- if not (empty $gwSectionName) -}}
+  {{- include "installation.validateDnsSubdomain" (dict "name" "connect.proxy.gatewaySectionName" "value" $gwSectionName) -}}
+{{- end -}}
+{{- $credCfg := $connVals.credentialsSecret | default dict -}}
+{{- if not (kindIs "map" $credCfg) -}}
+  {{- fail "connect.credentialsSecret must be a mapping" -}}
+{{- end -}}
+{{- range $ck, $_ := $credCfg -}}
+  {{- if not (has $ck (list "name" "clientSecretKey" "cookieSecretKey")) -}}
+    {{- fail (printf "unexpected key %q in connect.credentialsSecret" $ck) -}}
+  {{- end -}}
+{{- end -}}
+{{- $credSecretName := "" -}}
+{{- if hasKey $credCfg "name" -}}
+  {{- $credSecretName = index $credCfg "name" -}}
+{{- end -}}
+{{- if or (not (kindIs "string" $credSecretName)) (empty $credSecretName) -}}
+  {{- fail "connect.credentialsSecret.name is required when installation.connect is present" -}}
+{{- end -}}
+{{- include "installation.validateDnsSubdomain" (dict "name" "connect.credentialsSecret.name" "value" $credSecretName) -}}
+{{- $webhookSecret := required "installation.controller.webhookSecretName is required" $inst.controller.webhookSecretName -}}
+{{- if eq $credSecretName $webhookSecret -}}
+  {{- fail (printf "connect.credentialsSecret.name (%q) must be distinct from installation.controller.webhookSecretName" $credSecretName) -}}
+{{- end -}}
+{{- $gitTokenSecretName := (($ctrlVals.gitTokenSecret | default dict).name | default "") -}}
+{{- if and (not (empty $gitTokenSecretName)) (eq $credSecretName $gitTokenSecretName) -}}
+  {{- fail (printf "connect.credentialsSecret.name (%q) must be distinct from controller.gitTokenSecret.name" $credSecretName) -}}
+{{- end -}}
+{{- $clientSecretKey := "client-secret" -}}
+{{- if hasKey $credCfg "clientSecretKey" -}}
+  {{- $clientSecretKey = index $credCfg "clientSecretKey" -}}
+{{- end -}}
+{{- $cookieSecretKey := "cookie-secret" -}}
+{{- if hasKey $credCfg "cookieSecretKey" -}}
+  {{- $cookieSecretKey = index $credCfg "cookieSecretKey" -}}
+{{- end -}}
+{{- range $pair := list (dict "field" "clientSecretKey" "val" $clientSecretKey) (dict "field" "cookieSecretKey" "val" $cookieSecretKey) -}}
+  {{- $kv := $pair.val -}}
+  {{- if or (not (kindIs "string" $kv)) (empty $kv) (gt (len $kv) 253) (not (regexMatch "^[A-Za-z0-9._-]+$" $kv)) (contains ".." $kv) (eq $kv ".") -}}
+    {{- fail (printf "connect.credentialsSecret.%s must be a valid Kubernetes Secret key, got %v" $pair.field $kv) -}}
+  {{- end -}}
+{{- end -}}
+{{- if eq $clientSecretKey $cookieSecretKey -}}
+  {{- fail "connect.credentialsSecret.clientSecretKey and cookieSecretKey must be distinct" -}}
+{{- end -}}
+{{- end -}}
+
+{{- /*
+shortcut: Helm deep-merges default entry.podSelector from values.yaml into -f overlays;
+strip the untouched values.yaml placeholder key when a real overlay supplies another selector key.
+*/ -}}
+{{- define "installation.effectiveEntrySelectorYaml" -}}
+{{- $entryNs := required "installation.entry.dataPlaneNamespace is required" .Values.installation.entry.dataPlaneNamespace -}}
+{{- include "installation.validateDnsLabel" (dict "name" "installation.entry.dataPlaneNamespace" "value" $entryNs) -}}
+{{- $rawSel := required "installation.entry.podSelector is required" .Values.installation.entry.podSelector -}}
+{{- if not (kindIs "map" $rawSel) -}}
+  {{- fail "installation.entry.podSelector must be a map" -}}
+{{- end -}}
+{{- $isPlaceholder := eq (include "installation.isDefaultPlaceholder" .) "true" -}}
+{{- $stripDefault := and (not $isPlaceholder) (gt (len $rawSel) 1) -}}
+{{- $effective := dict -}}
+{{- range $k, $v := $rawSel -}}
+  {{- if and $stripDefault (eq $k "gateway.networking.k8s.io/gateway-name") (eq (toString $v) "stream-api-gw") -}}
+  {{- else -}}
+    {{- include "installation.validateLabelEntry" (dict "field" "installation.entry.podSelector" "key" $k "value" $v) -}}
+    {{- $_ := set $effective $k $v -}}
+  {{- end -}}
+{{- end -}}
+{{- if eq (len $effective) 0 -}}
+  {{- fail "installation.entry.podSelector must declare at least one label matcher" -}}
+{{- end -}}
+{{- range $idx, $k := (keys $effective | sortAlpha) -}}
+{{- if $idx }}
+{{ end -}}
+{{ $k | quote }}: {{ index $effective $k | quote }}
+{{- end -}}
+{{- end -}}

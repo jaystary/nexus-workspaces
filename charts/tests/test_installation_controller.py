@@ -2011,6 +2011,428 @@ class InstallationControllerChartTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError, msg=f"expected fail-closed render for {label}"):
                     render_mutated(mutated)
 
+    def test_chart_version_bumped_to_0_1_5_for_connect_page(self) -> None:
+        chart_meta = yaml.safe_load((CHART_DIR / "Chart.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(chart_meta["name"], "installation")
+        self.assertEqual(chart_meta["version"], "0.1.5")
+
+    def test_connect_omitted_renders_zero_connect_objects_and_zero_drift(self) -> None:
+        for label, docs in (
+            ("standalone", self.standalone_docs),
+            ("default", self.default_docs),
+            ("nordwerk", self.nordwerk_docs),
+            ("suedlicht", self.suedlicht_docs),
+        ):
+            with self.subTest(fixture=label):
+                for doc in docs:
+                    name = doc.get("metadata", {}).get("name", "")
+                    self.assertNotIn("connect", name, f"{label}: unexpected connect resource {name}")
+                dep = one_by_kind(docs, "Deployment")
+                containers = {c["name"]: c for c in dep["spec"]["template"]["spec"]["containers"]}
+                self.assertNotIn("oauth2-proxy", containers)
+                c = containers["workspace-controller"]
+                envs = env_map(c)
+                for env_name in envs:
+                    self.assertFalse(
+                        env_name.startswith("WORKSPACE_CONTROLLER_CONNECT_"),
+                        f"{label}: leaked connect env {env_name}",
+                    )
+                self.assertNotIn("WORKSPACE_CONTROLLER_GIT_PROVIDER", envs)
+                self.assertEqual([p["name"] for p in c["ports"]], ["webhook", "probes"])
+                vols = {v["name"] for v in dep["spec"]["template"]["spec"]["volumes"]}
+                self.assertNotIn("oauth2-secrets", vols)
+
+    def test_connect_enabled_renders_hardened_sidecar_route_policies_and_envs_in_standalone_and_kernel(self) -> None:
+        deps_entries, dep_findings = CHECK_RULES.parse_deps_ledger(REPO_ROOT, datetime.now(timezone.utc).date())
+        self.assertEqual(dep_findings, [])
+        oauth2_entry = next(
+            (e for e in deps_entries if e.kind == "image" and e.name == "quay.io/oauth2-proxy/oauth2-proxy"),
+            None,
+        )
+        self.assertIsNotNone(oauth2_entry, "deps.txt must pin quay.io/oauth2-proxy/oauth2-proxy")
+        expected_proxy_pin = oauth2_entry.pin
+
+        private_ca_doc = yaml.safe_load((FIXTURES_DIR / "private-ca" / "installation.yaml").read_text(encoding="utf-8"))
+
+        cases = (
+            ("standalone-default-host", self.standalone_doc, {"clientId": "workspace-connect"}, False, False),
+            (
+                "standalone-private-ca-custom-host",
+                private_ca_doc,
+                {
+                    "clientId": "workspace-connect-ca",
+                    "hostname": f"portal.{private_ca_doc['installation']['entry']['domain']}",
+                    "entryPort": 8443,
+                },
+                True,
+                False,
+            ),
+            (
+                "kernel-nordwerk-rights-file",
+                self.nordwerk_doc,
+                {
+                    "clientId": "workspace-connect-nw",
+                    "rightsFile": "enterprise/nordwerk.yaml",
+                },
+                False,
+                True,
+            ),
+            (
+                "kernel-suedlicht-egress-cidrs",
+                self.suedlicht_doc,
+                {
+                    "clientId": "workspace-connect-sl",
+                    "identityGroupUrlTemplate": "https://auth.suedlicht.example.net/groups/{factory}/{stream}",
+                },
+                False,
+                True,
+            ),
+        )
+
+        for label, base_doc, connect_cfg, has_inline_ca, has_core in cases:
+            with self.subTest(case=label):
+                mutated = copy.deepcopy(base_doc)
+                mutated["installation"]["connect"] = copy.deepcopy(connect_cfg)
+                inst = mutated["installation"]
+                ctrl_ns = inst["controller"]["namespace"]
+                expected_host = connect_cfg.get("hostname", f"connect.{inst['entry']['domain']}")
+
+                docs = render_mutated(mutated)
+
+                # 1. Single Deployment (`workspace-controller`, ZERO separate proxy Deployment or PDB).
+                deps = {d["metadata"]["name"]: d for d in by_kind(docs, "Deployment")}
+                self.assertEqual(set(deps.keys()), {"workspace-controller"})
+                pdbs = {p["metadata"]["name"]: p for p in by_kind(docs, "PodDisruptionBudget")}
+                self.assertEqual(set(pdbs.keys()), {"workspace-controller"})
+
+                ctrl_dep = deps["workspace-controller"]
+                pod_spec = ctrl_dep["spec"]["template"]["spec"]
+                containers = {c["name"]: c for c in pod_spec["containers"]}
+                expected_containers = (
+                    {"workspace-controller", "spiffe-helper", "oauth2-proxy"}
+                    if has_core
+                    else {"workspace-controller", "oauth2-proxy"}
+                )
+                self.assertEqual(set(containers.keys()), expected_containers)
+
+                ctrl_c = containers["workspace-controller"]
+                ctrl_envs = env_map(ctrl_c)
+                # Every rendered env var on controller MUST exist in Rust source!
+                self.assertEqual(sorted(set(ctrl_envs.keys()) - self.rust_env_vars), [])
+                # Connect listener MUST bind strictly to pod loopback 127.0.0.1:8082 and expose NO connect port!
+                self.assertEqual(ctrl_envs["WORKSPACE_CONTROLLER_CONNECT_LISTEN_ADDR"]["value"], "127.0.0.1:8082")
+                self.assertEqual(ctrl_envs["WORKSPACE_CONTROLLER_CONNECT_HOSTNAME"]["value"], expected_host)
+                self.assertEqual(
+                    ctrl_envs["WORKSPACE_CONTROLLER_CONNECT_ENTRY_PORT"]["value"],
+                    str(connect_cfg.get("entryPort", 443)),
+                )
+                self.assertEqual(ctrl_envs["WORKSPACE_CONTROLLER_GIT_PROVIDER"]["value"], inst["git"]["provider"])
+                if "rightsFile" in connect_cfg:
+                    self.assertEqual(
+                        ctrl_envs["WORKSPACE_CONTROLLER_CONNECT_RIGHTS_FILE"]["value"],
+                        connect_cfg["rightsFile"],
+                    )
+                else:
+                    self.assertNotIn("WORKSPACE_CONTROLLER_CONNECT_RIGHTS_FILE", ctrl_envs)
+                self.assertEqual([p["name"] for p in ctrl_c["ports"]], ["webhook", "probes"])
+                # Controller container MUST NOT mount oauth2-proxy's client/cookie secrets!
+                self.assertNotIn("oauth2-secrets", {vm["name"] for vm in ctrl_c["volumeMounts"]})
+
+                # Standalone vs kernel invariants preserved on controller Deployment.
+                if not has_core:
+                    self.assertEqual(by_kind(docs, "ClusterSPIFFEID"), [])
+                    for name in ctrl_envs:
+                        self.assertFalse(name.startswith("WORKSPACE_CONTROLLER_KERNEL_"))
+                        self.assertFalse(name.startswith("WORKSPACE_CONTROLLER_SPIFFE_"))
+
+                # Controller ServiceAccount gains ZERO new Secret/cluster permissions.
+                local_role = {r["metadata"]["name"]: r for r in by_kind(docs, "Role")}["workspace-controller-local"]
+                secret_rules = [r for r in local_role["rules"] if "secrets" in r["resources"]]
+                self.assertEqual(len(secret_rules), 1)
+                self.assertEqual(secret_rules[0]["resourceNames"], [inst["controller"]["webhookSecretName"]])
+
+                # 2. Hardened oauth2-proxy sidecar container inside Deployment/workspace-controller.
+                self.assertEqual(
+                    pod_spec["securityContext"],
+                    {
+                        "runAsNonRoot": True,
+                        "runAsUser": 65532,
+                        "runAsGroup": 65532,
+                        "fsGroup": 65532,
+                        "seccompProfile": {"type": "RuntimeDefault"},
+                    },
+                )
+                pc = containers["oauth2-proxy"]
+                reg_prefix = inst["registry"]["url"].split("://", 1)[1].rstrip("/")
+                self.assertEqual(pc["image"], f"{reg_prefix}/oauth2-proxy/oauth2-proxy:{expected_proxy_pin}")
+                self.assertRegex(pc["image"], IMAGE_WITH_DIGEST_RE)
+                self.assertEqual(
+                    pc["securityContext"],
+                    {
+                        "allowPrivilegeEscalation": False,
+                        "readOnlyRootFilesystem": True,
+                        "capabilities": {"drop": ["ALL"]},
+                    },
+                )
+                self.assertEqual(
+                    pc["ports"],
+                    [{"name": "connect-proxy", "containerPort": 4180, "protocol": "TCP"}],
+                )
+                args = pc["args"]
+                entry_port = connect_cfg.get("entryPort", 443)
+                expected_redirect = (
+                    f"https://{expected_host}/oauth2/callback"
+                    if entry_port == 443
+                    else f"https://{expected_host}:{entry_port}/oauth2/callback"
+                )
+                self.assertFalse(any(a.startswith("--user-id-claim=") for a in args))
+                for required_arg in (
+                    "--provider=oidc",
+                    f"--oidc-issuer-url={inst['identity']['issuer']}",
+                    f"--client-id={connect_cfg['clientId']}",
+                    "--client-secret-file=/var/run/oauth2-proxy/secrets/client-secret",
+                    "--cookie-secret-file=/var/run/oauth2-proxy/secrets/cookie-secret",
+                    f"--redirect-url={expected_redirect}",
+                    "--oidc-email-claim=sub",
+                    f"--oidc-groups-claim={inst['identity']['groupClaim']}",
+                    "--code-challenge-method=S256",
+                    "--insecure-oidc-skip-nonce=false",
+                    "--skip-auth-strip-headers=true",
+                    "--pass-user-headers=true",
+                    "--pass-basic-auth=false",
+                    "--pass-access-token=false",
+                    "--pass-authorization-header=false",
+                    "--session-cookie-minimal=true",
+                    "--proxy-websockets=false",
+                    "--disable-keep-alives=true",
+                    "--cookie-name=__Host-ws_connect",
+                    "--cookie-secure=true",
+                    "--cookie-httponly=true",
+                    "--cookie-samesite=lax",
+                    "--cookie-csrf-per-request=true",
+                    "--cookie-csrf-per-request-limit=5",
+                    "--reverse-proxy=true",
+                    "--http-address=0.0.0.0:4180",
+                    "--upstream=http://127.0.0.1:8082",
+                ):
+                    self.assertIn(required_arg, args, f"{label}: missing oauth2-proxy flag {required_arg}")
+                # Credentials mounted read-only mode 0440 (288) ONLY on oauth2-proxy sidecar.
+                pod_vols = {v["name"]: v for v in pod_spec["volumes"]}
+                self.assertEqual(pod_vols["oauth2-secrets"]["secret"]["defaultMode"], 288)
+                self.assertEqual(
+                    pod_vols["oauth2-secrets"]["secret"]["secretName"],
+                    "workspace-connect-oauth2",
+                )
+                self.assertIn("oauth2-secrets", {vm["name"] for vm in pc["volumeMounts"]})
+                if has_inline_ca:
+                    self.assertIn("--provider-ca-file=/var/run/oauth2-proxy/ca/identity/ca.crt", args)
+                    self.assertIn("--use-system-trust-store=false", args)
+                    self.assertIn("checksum/identity-ca", ctrl_dep["spec"]["template"]["metadata"]["annotations"])
+                    self.assertIn("identity-ca-bundle", pod_vols)
+                    self.assertIn("identity-ca-bundle", {vm["name"] for vm in pc["volumeMounts"]})
+                else:
+                    self.assertFalse(any(a.startswith("--provider-ca-file=") for a in args))
+
+                # 3. Services & HTTPRoute: controller Service has NO connect port; workspace-connect targets controller pods' connect-proxy port.
+                svcs = {s["metadata"]["name"]: s for s in by_kind(docs, "Service")}
+                self.assertEqual(set(svcs.keys()), {"workspace-controller", "workspace-connect"})
+                ctrl_svc_ports = {p["name"]: p for p in svcs["workspace-controller"]["spec"]["ports"]}
+                self.assertEqual(set(ctrl_svc_ports.keys()), {"webhook", "metrics"})
+                conn_svc = svcs["workspace-connect"]
+                self.assertEqual(
+                    conn_svc["spec"]["selector"],
+                    svcs["workspace-controller"]["spec"]["selector"],
+                )
+                self.assertEqual(
+                    conn_svc["spec"]["ports"],
+                    [{"name": "http", "protocol": "TCP", "port": 4180, "targetPort": "connect-proxy"}],
+                )
+
+                hrs = {h["metadata"]["name"]: h for h in by_kind(docs, "HTTPRoute")}
+                self.assertIn("workspace-connect", hrs)
+                conn_hr = hrs["workspace-connect"]
+                self.assertEqual(conn_hr["metadata"]["namespace"], ctrl_ns)
+                self.assertEqual(conn_hr["spec"]["hostnames"], [expected_host])
+                gw_ns, gw_name = inst["entry"]["gateway"].split("/", 1)
+                self.assertEqual(conn_hr["spec"]["parentRefs"][0]["name"], gw_name)
+                self.assertEqual(conn_hr["spec"]["parentRefs"][0]["namespace"], gw_ns)
+                self.assertEqual(conn_hr["spec"]["rules"][0]["backendRefs"][0]["name"], "workspace-connect")
+                self.assertEqual(conn_hr["spec"]["rules"][0]["backendRefs"][0]["port"], 4180)
+
+                # 4. Strict NetworkPolicies: NO separate proxy policies, NO :8082 ingress rule;
+                #    controller accepts :4180 ingress ONLY from installation.entry data-plane pods;
+                #    ZERO L4 DNS in standard NetworkPolicy; Cilium L7 DNS resolves identity.issuer.
+                nps = {np["metadata"]["name"]: np for np in by_kind(docs, "NetworkPolicy")}
+                self.assertEqual(
+                    set(nps.keys()),
+                    {
+                        "workspace-controller-default-deny",
+                        "workspace-controller-allow",
+                    },
+                )
+                ctrl_allow = nps["workspace-controller-allow"]
+                self.assertIn("Ingress", ctrl_allow["spec"]["policyTypes"])
+                # Port 8082 MUST NOT be opened in NetworkPolicy (loopback-only).
+                self.assertEqual(
+                    [r for r in ctrl_allow["spec"]["ingress"] if r.get("ports") == [{"protocol": "TCP", "port": 8082}]],
+                    [],
+                )
+                proxy_ing = [
+                    r for r in ctrl_allow["spec"]["ingress"] if r.get("ports") == [{"protocol": "TCP", "port": 4180}]
+                ]
+                self.assertEqual(len(proxy_ing), 1)
+                self.assertEqual(len(proxy_ing[0]["from"]), 1)
+                self.assertEqual(
+                    proxy_ing[0]["from"][0]["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"],
+                    inst["entry"]["dataPlaneNamespace"],
+                )
+                self.assertEqual(
+                    proxy_ing[0]["from"][0]["podSelector"]["matchLabels"],
+                    inst["entry"]["podSelector"],
+                )
+                # Zero L4 DNS on controller allow NetworkPolicy.
+                dns_port = inst["host"]["dns"]["port"]
+                for eg_rule in ctrl_allow["spec"]["egress"]:
+                    ports_set = {(p.get("protocol"), p.get("port")) for p in eg_rule.get("ports", [])}
+                    self.assertNotIn(("UDP", dns_port), ports_set)
+
+                # Single CiliumNetworkPolicy covers controller + sidecar DNS for identity.issuer cleanly.
+                cnps = {c["metadata"]["name"]: c for c in by_kind(docs, "CiliumNetworkPolicy")}
+                self.assertEqual(set(cnps.keys()), {"workspace-controller-cni-egress"})
+                ctrl_cnp = cnps["workspace-controller-cni-egress"]
+                ctrl_dns_rules = [
+                    entry
+                    for rule in ctrl_cnp["spec"]["egress"]
+                    for tp in rule.get("toPorts", [])
+                    for entry in tp.get("rules", {}).get("dns", [])
+                ]
+                compiled = cilium_compile_dns_rules(ctrl_dns_rules)
+                issuer_host = inst["identity"]["issuer"].split("://", 1)[1].split("/", 1)[0].split(":", 1)[0]
+                self.assertIsNotNone(compiled.search(f"{issuer_host}."))
+                self.assertIsNone(compiled.search("attacker.example.com."))
+
+    def test_connect_fail_closed_validation(self) -> None:
+        # 1. Invalid installation.connect values fail closed.
+        bad_inst_cases = (
+            ("null-connect", self.standalone_doc, None),
+            ("empty-connect", self.standalone_doc, {}),
+            ("unknown-key", self.standalone_doc, {"clientId": "workspace-connect", "extra": "x"}),
+            (
+                "clientid-collides-controller",
+                self.standalone_doc,
+                {"clientId": self.standalone_doc["installation"]["controller"]["identityClientId"]},
+            ),
+            (
+                "clientid-collides-kernel-audience",
+                self.nordwerk_doc,
+                {"clientId": self.nordwerk_doc["installation"]["core"]["kernelAudience"]},
+            ),
+            (
+                "hostname-outside-domain",
+                self.standalone_doc,
+                {"clientId": "workspace-connect", "hostname": "connect.other.example.org"},
+            ),
+            (
+                "hostname-multi-label-prefix",
+                self.standalone_doc,
+                {
+                    "clientId": "workspace-connect",
+                    "hostname": f"a.b.{self.standalone_doc['installation']['entry']['domain']}",
+                },
+            ),
+            (
+                "rights-file-in-standalone",
+                self.standalone_doc,
+                {"clientId": "workspace-connect", "rightsFile": "enterprise/meridian.yaml"},
+            ),
+            (
+                "rights-file-bad-path",
+                self.nordwerk_doc,
+                {"clientId": "workspace-connect", "rightsFile": "streams/alpha.yaml"},
+            ),
+            ("entry-port-zero", self.standalone_doc, {"clientId": "workspace-connect", "entryPort": 0}),
+            ("entry-port-overflow", self.standalone_doc, {"clientId": "workspace-connect", "entryPort": 70000}),
+            (
+                "group-url-http",
+                self.standalone_doc,
+                {
+                    "clientId": "workspace-connect",
+                    "identityGroupUrlTemplate": "http://id.example.org/groups/{stream}",
+                },
+            ),
+            (
+                "group-url-single-quote",
+                self.standalone_doc,
+                {
+                    "clientId": "workspace-connect",
+                    "identityGroupUrlTemplate": "https://id.example.org/groups/'{stream}'",
+                },
+            ),
+            (
+                "group-url-ipv4-literal",
+                self.standalone_doc,
+                {
+                    "clientId": "workspace-connect",
+                    "identityGroupUrlTemplate": "https://169.254.169.254/groups/{stream}",
+                },
+            ),
+            (
+                "group-url-traversal",
+                self.standalone_doc,
+                {
+                    "clientId": "workspace-connect",
+                    "identityGroupUrlTemplate": "https://id.example.org/groups/../admin",
+                },
+            ),
+        )
+        for label, base_doc, connect_val in bad_inst_cases:
+            with self.subTest(bad_inst_connect=label):
+                mutated = copy.deepcopy(base_doc)
+                mutated["installation"]["connect"] = connect_val
+                with self.assertRaises(RuntimeError, msg=f"expected fail-closed for {label}"):
+                    render_mutated(mutated)
+
+        # 2. Invalid chart `connect.*` values fail closed when installation.connect is enabled.
+        sa_with_connect = copy.deepcopy(self.standalone_doc)
+        sa_with_connect["installation"]["connect"] = {"clientId": "workspace-connect"}
+        webhook_secret = sa_with_connect["installation"]["controller"]["webhookSecretName"]
+        bad_chart_sets = (
+            ("creds-collides-webhook", [f"connect.credentialsSecret.name={webhook_secret}"]),
+            (
+                "creds-collides-git-token",
+                [
+                    "controller.gitTokenSecret.name=shared-secret",
+                    "connect.credentialsSecret.name=shared-secret",
+                ],
+            ),
+            ("creds-keys-identical", ["connect.credentialsSecret.cookieSecretKey=client-secret"]),
+            ("creds-key-empty", ["connect.credentialsSecret.clientSecretKey="]),
+            ("controller-port-zero", ["connect.controllerPort=0"]),
+            ("proxy-port-zero", ["connect.proxyPort=0"]),
+            ("controller-port-collides-webhook", ["connect.controllerPort=8080"]),
+            ("controller-port-collides-probes", ["connect.controllerPort=8081"]),
+            ("proxy-port-collides-webhook", ["connect.proxyPort=8080"]),
+            ("proxy-port-collides-probes", ["connect.proxyPort=8081"]),
+            ("proxy-port-collides-controller", ["connect.proxyPort=8082"]),
+            ("empty-proxy-digest", ["connect.proxy.image.digest="]),
+            ("bad-proxy-digest", ["connect.proxy.image.digest=sha256:short"]),
+            ("removed-connect-replicas-key", ["connect.replicas=2"]),
+            ("unknown-connect-chart-key", ["connect.unexpectedFlag=true"]),
+            ("unknown-connect-proxy-key", ["connect.proxy.unexpectedFlag=true"]),
+            ("cookie-expire-empty", ["connect.proxy.cookieExpire="]),
+            ("cookie-expire-zero", ["connect.proxy.cookieExpire=0m"]),
+            ("cookie-expire-too-short", ["connect.proxy.cookieExpire=30s"]),
+            ("cookie-expire-too-long", ["connect.proxy.cookieExpire=25h"]),
+            ("cookie-expire-bad", ["connect.proxy.cookieExpire=notaduration"]),
+        )
+        for label, set_args in bad_chart_sets:
+            with self.subTest(bad_chart_connect=label):
+                extra: list[str] = []
+                for arg in set_args:
+                    extra.extend(["--set", arg])
+                with self.assertRaises(RuntimeError, msg=f"expected fail-closed for {label}"):
+                    render_mutated(sa_with_connect, extra_args=extra)
+
 
 if __name__ == "__main__":
     unittest.main()

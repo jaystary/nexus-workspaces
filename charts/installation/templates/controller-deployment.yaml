@@ -11,6 +11,7 @@ ConfigMap mount, full WS8a/WS8b/WS8c SPIFFE mTLS and OTLP configuration) modes (
 {{- $inst := .Values.installation -}}
 {{- $ctrlVals := .Values.controller | default dict -}}
 {{- $hasCore := eq (include "installation.hasCore" .) "true" -}}
+{{- $hasConnect := eq (include "installation.hasConnect" .) "true" -}}
 {{- $ctrlNs := required "installation.controller.namespace is required" $inst.controller.namespace -}}
 {{- include "installation.validateDnsLabel" (dict "name" "installation.controller.namespace" "value" $ctrlNs) -}}
 {{- $ctrlSa := required "installation.controller.serviceAccount is required" $inst.controller.serviceAccount -}}
@@ -36,6 +37,46 @@ ConfigMap mount, full WS8a/WS8b/WS8c SPIFFE mTLS and OTLP configuration) modes (
 {{- $probesPort := int (include "installation.validatePort" (dict "name" "controller.ports.probes" "value" ($portsCfg.probes | default 8081))) -}}
 {{- if eq $webhookPort $probesPort -}}
   {{- fail (printf "controller.ports.webhook and controller.ports.probes must be distinct (both %d)" $webhookPort) -}}
+{{- end -}}
+{{- $connectPort := 0 -}}
+{{- $proxyPort := 0 -}}
+{{- $proxyImage := "" -}}
+{{- $proxyPullPolicy := "IfNotPresent" -}}
+{{- $cookieExpire := "15m" -}}
+{{- $proxyResources := dict -}}
+{{- $credSecretName := "" -}}
+{{- $clientSecretKey := "client-secret" -}}
+{{- $cookieSecretKey := "cookie-secret" -}}
+{{- $connectClientId := "" -}}
+{{- $connectRedirectUrl := "" -}}
+{{- if $hasConnect -}}
+  {{- include "installation.validateConnectChartValues" . -}}
+  {{- $connVals := .Values.connect | default dict -}}
+  {{- $proxyCfg := $connVals.proxy | default dict -}}
+  {{- $credCfg := $connVals.credentialsSecret | default dict -}}
+  {{- $connectPort = int (include "installation.connectControllerPort" .) -}}
+  {{- $proxyPort = int (include "installation.connectProxyPort" .) -}}
+  {{- $proxyImage = include "installation.connectProxyImage" . -}}
+  {{- $proxyImgCfg := $proxyCfg.image | default dict -}}
+  {{- $proxyPullPolicy = $proxyImgCfg.pullPolicy | default "IfNotPresent" -}}
+  {{- if hasKey $proxyCfg "cookieExpire" -}}
+    {{- $cookieExpire = index $proxyCfg "cookieExpire" -}}
+  {{- end -}}
+  {{- $proxyResources = $proxyCfg.resources | default dict -}}
+  {{- $credSecretName = index $credCfg "name" -}}
+  {{- if hasKey $credCfg "clientSecretKey" -}}
+    {{- $clientSecretKey = index $credCfg "clientSecretKey" -}}
+  {{- end -}}
+  {{- if hasKey $credCfg "cookieSecretKey" -}}
+    {{- $cookieSecretKey = index $credCfg "cookieSecretKey" -}}
+  {{- end -}}
+  {{- $connectClientId = required "installation.connect.clientId is required" $inst.connect.clientId -}}
+  {{- $connectHost := include "installation.connectHostname" . -}}
+  {{- $connectEntryPort := int (include "installation.connectEntryPort" .) -}}
+  {{- $connectRedirectUrl = printf "https://%s/oauth2/callback" $connectHost -}}
+  {{- if ne $connectEntryPort 443 -}}
+    {{- $connectRedirectUrl = printf "https://%s:%d/oauth2/callback" $connectHost $connectEntryPort -}}
+  {{- end -}}
 {{- end -}}
 {{- $logLevel := include "installation.controllerLogLevel" . -}}
 {{- $termGraceRaw := 30 -}}
@@ -499,6 +540,24 @@ spec:
               value: {{ $gitDeclRepo | quote }}
             - name: WORKSPACE_CONTROLLER_GIT_STATUS_CONTEXT
               value: {{ $gitStatusContext | quote }}
+            {{- if $hasConnect }}
+            - name: WORKSPACE_CONTROLLER_GIT_PROVIDER
+              value: {{ required "installation.git.provider is required" $inst.git.provider | quote }}
+            - name: WORKSPACE_CONTROLLER_CONNECT_LISTEN_ADDR
+              value: {{ printf "127.0.0.1:%d" $connectPort | quote }}
+            - name: WORKSPACE_CONTROLLER_CONNECT_HOSTNAME
+              value: {{ include "installation.connectHostname" . | quote }}
+            - name: WORKSPACE_CONTROLLER_CONNECT_ENTRY_PORT
+              value: {{ include "installation.connectEntryPort" . | quote }}
+            {{- with $inst.connect.rightsFile }}
+            - name: WORKSPACE_CONTROLLER_CONNECT_RIGHTS_FILE
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with $inst.connect.identityGroupUrlTemplate }}
+            - name: WORKSPACE_CONTROLLER_CONNECT_IDENTITY_GROUP_URL_TEMPLATE
+              value: {{ . | quote }}
+            {{- end }}
+            {{- end }}
             - name: OTEL_SERVICE_NAME
               value: workspace-controller
             {{- if not (empty $gitCaCm) }}
@@ -639,6 +698,91 @@ spec:
               mountPath: /etc/spiffe-helper
               readOnly: true
         {{- end }}
+        {{- if $hasConnect }}
+        - name: oauth2-proxy
+          image: {{ $proxyImage | quote }}
+          imagePullPolicy: {{ $proxyPullPolicy | quote }}
+          args:
+            - --provider=oidc
+            - {{ printf "--oidc-issuer-url=%s" $identityIssuer | quote }}
+            - {{ printf "--client-id=%s" $connectClientId | quote }}
+            - --client-secret-file=/var/run/oauth2-proxy/secrets/client-secret
+            - --cookie-secret-file=/var/run/oauth2-proxy/secrets/cookie-secret
+            - {{ printf "--redirect-url=%s" $connectRedirectUrl | quote }}
+            - --oidc-email-claim=sub
+            - {{ printf "--oidc-groups-claim=%s" $groupClaim | quote }}
+            - --scope=openid profile email
+            - --email-domain=*
+            - --code-challenge-method=S256
+            - --insecure-oidc-skip-nonce=false
+            - --pass-user-headers=true
+            - --skip-auth-strip-headers=true
+            - --pass-basic-auth=false
+            - --pass-access-token=false
+            - --pass-authorization-header=false
+            - --set-xauthrequest=false
+            - --session-cookie-minimal=true
+            - --proxy-websockets=false
+            - --disable-keep-alives=true
+            - --reverse-proxy=true
+            - --skip-provider-button=true
+            - --cookie-name=__Host-ws_connect
+            - --cookie-path=/
+            - --cookie-secure=true
+            - --cookie-httponly=true
+            - --cookie-samesite=lax
+            - --cookie-csrf-per-request=true
+            - --cookie-csrf-per-request-limit=5
+            - --cookie-csrf-expire=5m
+            - {{ printf "--cookie-expire=%s" $cookieExpire | quote }}
+            - {{ printf "--http-address=0.0.0.0:%d" $proxyPort | quote }}
+            - --ping-path=/ping
+            - --ready-path=/ready
+            - {{ printf "--upstream=http://127.0.0.1:%d" $connectPort | quote }}
+            {{- if not (empty $effectiveIdCaCm) }}
+            - --provider-ca-file=/var/run/oauth2-proxy/ca/identity/ca.crt
+            - --use-system-trust-store=false
+            {{- end }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          ports:
+            - name: connect-proxy
+              containerPort: {{ $proxyPort }}
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /ping
+              port: connect-proxy
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: connect-proxy
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
+          {{- with $proxyResources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: oauth2-secrets
+              mountPath: /var/run/oauth2-proxy/secrets
+              readOnly: true
+            {{- if not (empty $effectiveIdCaCm) }}
+            - name: identity-ca-bundle
+              mountPath: /var/run/oauth2-proxy/ca/identity
+              readOnly: true
+            {{- end }}
+        {{- end }}
       volumes:
         - name: webhook-secrets
           secret:
@@ -700,6 +844,18 @@ spec:
             items:
               - key: {{ $keyListKey | quote }}
                 path: key-list.json
+        {{- end }}
+        {{- if $hasConnect }}
+        - name: oauth2-secrets
+          secret:
+            secretName: {{ $credSecretName | quote }}
+            # 0440 (owner root + fsGroup 65532 read-only, zero world read; mounted ONLY on oauth2-proxy sidecar)
+            defaultMode: 288
+            items:
+              - key: {{ $clientSecretKey | quote }}
+                path: client-secret
+              - key: {{ $cookieSecretKey | quote }}
+                path: cookie-secret
         {{- end }}
 {{- if ge $replicas 2 }}
 ---

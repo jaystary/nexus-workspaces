@@ -28,6 +28,7 @@ CiliumNetworkPolicy for `workspace-controller` (SPEC.md §§5.2, 5.6):
 {{- $metricsQueryEgress := $npVals.metricsQueryEgress | default list -}}
 {{- include "installation.validateNetworkPolicyPeers" (dict "field" "controller.networkPolicy.metricsQueryEgress" "peers" $metricsQueryEgress) -}}
 {{- $hasCore := eq (include "installation.hasCore" .) "true" -}}
+{{- $hasConnect := eq (include "installation.hasConnect" .) "true" -}}
 {{- if and (not $hasCore) (gt (len $metricsQueryEgress) 0) -}}
   {{- fail "controller.networkPolicy.metricsQueryEgress may only be set when installation.core is present" -}}
 {{- end -}}
@@ -113,7 +114,7 @@ CiliumNetworkPolicy for `workspace-controller` (SPEC.md §§5.2, 5.6):
 {{- $dnsMatchNames = uniq $dnsMatchNames | sortAlpha -}}
 {{- $hasWebhookIngress := gt (len $webhookFrom) 0 -}}
 {{- $hasMetricsIngress := or $hasCore (gt (len $metricsFrom) 0) -}}
-{{- $hasAnyIngress := or $hasWebhookIngress $hasMetricsIngress -}}
+{{- $hasAnyIngress := or $hasWebhookIngress $hasMetricsIngress $hasConnect -}}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -172,6 +173,22 @@ spec:
         {{- with $metricsFrom }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
+    {{- end }}
+    {{- if $hasConnect }}
+    # Co-located oauth2-proxy sidecar port reachable EXCLUSIVELY from HTTPS-terminated installation.entry data-plane pods (SPEC.md §5.8, WS-UX-1).
+    # The upstream connect listener binds strictly to pod loopback 127.0.0.1:<connect.controllerPort> and is never opened in NetworkPolicy.
+    {{- $entryDataPlaneNs := required "installation.entry.dataPlaneNamespace is required" $inst.entry.dataPlaneNamespace }}
+    {{- include "installation.validateDnsLabel" (dict "name" "installation.entry.dataPlaneNamespace" "value" $entryDataPlaneNs) }}
+    - ports:
+        - protocol: TCP
+          port: {{ int (include "installation.connectProxyPort" .) }}
+      from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $entryDataPlaneNs | quote }}
+          podSelector:
+            matchLabels:
+              {{- include "installation.effectiveEntrySelectorYaml" . | nindent 14 }}
     {{- end }}
   {{- end }}
   egress:
