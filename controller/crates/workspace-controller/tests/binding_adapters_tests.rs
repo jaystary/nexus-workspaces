@@ -1070,6 +1070,17 @@ impl GitAdapter for RecordingGit {
     async fn list_all_open_pull_requests(&self) -> Result<Vec<u64>, GitError> {
         Ok(vec![])
     }
+    async fn fetch_board_issue(
+        &self,
+        _repo: &str,
+        _number: u64,
+    ) -> Result<Option<workspace_controller::git::BoardIssue>, GitError> {
+        Ok(Some(workspace_controller::git::BoardIssue {
+            is_pull_request: false,
+            closed: false,
+            labels: vec!["kind/task".to_owned()],
+        }))
+    }
     async fn publish_commit_status(
         &self,
         _sha: &GitSha,

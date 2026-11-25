@@ -177,6 +177,7 @@ stream:
   modelTokensPerDay: 1000000
   offers: []
   reaches: []
+  boardItem: 1
 ```
 
 ### 2.3 Install `charts/installation`

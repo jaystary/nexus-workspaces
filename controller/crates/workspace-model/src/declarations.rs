@@ -16,16 +16,16 @@ use crate::domain::{AccessMode, Lifecycle, PoolKind, RuntimeKind};
 use crate::quantities::{
     CpuMillicores, ExactBytes, K8sVersion, MAX_CONTROL_PLANE_TOLERATIONS, MAX_LOGIN_REDIRECT_URIS,
     MAX_SAFE_MODEL_TOKENS, MAX_SANDBOXED_INSTANCE_FAMILIES, UrlSchemeKind,
-    has_non_zero_sha256_digest, is_adapter_name, is_cidr, is_connect_rights_file, is_dns_label,
-    is_dns_subdomain, is_ec2_instance_family, is_entry_domain, is_factory_name, is_git_revision,
-    is_group_claim, is_group_scheme, is_identity_client_id, is_identity_group_url_template,
-    is_k8s_label_key, is_k8s_label_value, is_k8s_taint_value, is_kernel_audience,
-    is_login_redirect_uri, is_namespaced_dns_label, is_namespaced_service_name,
-    is_namespaced_subdomain, is_oci_chart_ref, is_offer_service_name, is_pinned_image_ref,
-    is_pod_security_version, is_provider_name, is_qualified_dns_name, is_relative_repo_path,
-    is_rfc1035_service_name, is_spiffe_id, is_status_context, is_stream_name, is_trust_domain,
-    is_url_path, is_usage_kind_name, is_valid_url, is_workload_subject, parse_pem_ca_bundle,
-    parse_ring_key,
+    has_non_zero_sha256_digest, is_adapter_name, is_board_label, is_board_repo, is_cidr,
+    is_connect_rights_file, is_dns_label, is_dns_subdomain, is_ec2_instance_family,
+    is_entry_domain, is_factory_name, is_git_revision, is_group_claim, is_group_scheme,
+    is_identity_client_id, is_identity_group_url_template, is_k8s_label_key, is_k8s_label_value,
+    is_k8s_taint_value, is_kernel_audience, is_login_redirect_uri, is_namespaced_dns_label,
+    is_namespaced_service_name, is_namespaced_subdomain, is_oci_chart_ref, is_offer_service_name,
+    is_pinned_image_ref, is_pod_security_version, is_provider_name, is_qualified_dns_name,
+    is_relative_repo_path, is_rfc1035_service_name, is_spiffe_id, is_status_context,
+    is_stream_name, is_trust_domain, is_url_path, is_usage_kind_name, is_valid_url,
+    is_workload_subject, parse_pem_ca_bundle, parse_ring_key,
 };
 use crate::strict_yaml::{SpanMap, join_index, join_pointer};
 
@@ -101,6 +101,9 @@ pub struct StreamSpec {
     pub offers: Vec<OfferSpec>,
     pub reaches: Vec<ReachSpec>,
     pub ring: u64,
+    /// Issue number of the one epic or task on the board (`SPEC.md` §4.3, D24); required on head
+    /// by `check`, admitted absent on base.
+    pub board_item: Option<u64>,
 }
 
 /// Validated `stream.delivery` block.
@@ -161,7 +164,24 @@ pub struct InstallationSpec {
     pub snapshots: SnapshotsSpec,
     /// Optional self-service Stream connect page configuration (`SPEC.md` §5.8, `WS-UX-1`).
     pub connect: Option<ConnectSpec>,
+    /// Optional board configuration (`SPEC.md` §4.2, D23); `None` means every default.
+    pub board: Option<BoardSpec>,
     pub label_prefix: String,
+}
+
+/// Default `installation.board.epicLabel` *(Vorschlag)* (`SPEC.md` §4.2).
+pub const DEFAULT_BOARD_EPIC_LABEL: &str = "kind/epic";
+/// Default `installation.board.taskLabel` *(Vorschlag)* (`SPEC.md` §4.2).
+pub const DEFAULT_BOARD_TASK_LABEL: &str = "kind/task";
+
+/// Validated `installation.board` block (`SPEC.md` §4.2, D23). `None` fields take their defaults:
+/// `repo` the declaration repository's own `owner/name`, the labels [`DEFAULT_BOARD_EPIC_LABEL`]
+/// and [`DEFAULT_BOARD_TASK_LABEL`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BoardSpec {
+    pub repo: Option<String>,
+    pub epic_label: Option<String>,
+    pub task_label: Option<String>,
 }
 
 /// Validated `installation.connect` block (`SPEC.md` §§4.2, 5.8, `WS-UX-1`).
@@ -1035,7 +1055,7 @@ fn validate_stream_spec(
     ctx: &mut ValidatorCtx<'_>,
     obj: &Map<String, Value>,
 ) -> Option<StreamSpec> {
-    const STREAM_KEYS: [&str; 13] = [
+    const STREAM_KEYS: [&str; 14] = [
         "name",
         "lifecycle",
         "size",
@@ -1049,6 +1069,7 @@ fn validate_stream_spec(
         "offers",
         "reaches",
         "ring",
+        "boardItem",
     ];
     ctx.check_closed_keys(obj, "/stream", &STREAM_KEYS);
 
@@ -1164,6 +1185,13 @@ fn validate_stream_spec(
 
     let ring = ctx.require_u64_range(obj, "/stream", "ring", 0, u64::MAX);
 
+    let board_item = match obj.get("boardItem") {
+        Some(_) => ctx
+            .require_u64_range(obj, "/stream", "boardItem", 1, MAX_SAFE_MODEL_TOKENS)
+            .map(Some),
+        None => Some(None),
+    };
+
     Some(StreamSpec {
         name: name?,
         lifecycle: lifecycle?,
@@ -1178,6 +1206,7 @@ fn validate_stream_spec(
         offers: offers?,
         reaches: reaches?,
         ring: ring?,
+        board_item: board_item?,
     })
 }
 
@@ -1404,7 +1433,7 @@ fn validate_installation_spec(
     ctx: &mut ValidatorCtx<'_>,
     obj: &Map<String, Value>,
 ) -> Option<InstallationSpec> {
-    const INST_KEYS: [&str; 23] = [
+    const INST_KEYS: [&str; 24] = [
         "name",
         "factory",
         "modelTokensPerDay",
@@ -1427,6 +1456,7 @@ fn validate_installation_spec(
         "declassifications",
         "snapshots",
         "connect",
+        "board",
         "labelPrefix",
     ];
     let p = "/installation";
@@ -1522,6 +1552,10 @@ fn validate_installation_spec(
         Some(v) => validate_connect(ctx, v).map(Some),
         None => Some(None),
     };
+    let board = match obj.get("board") {
+        Some(v) => validate_board(ctx, v).map(Some),
+        None => Some(None),
+    };
     let label_prefix = ctx.require_formatted_string(
         obj,
         p,
@@ -1582,7 +1616,34 @@ fn validate_installation_spec(
         declassifications: declassifications?,
         snapshots: snapshots?,
         connect: connect?,
+        board: board?,
         label_prefix: label_prefix?,
+    })
+}
+
+fn validate_board(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<BoardSpec> {
+    let p = "/installation/board";
+    let obj = ctx.require_object(val, p)?;
+    ctx.check_closed_keys(obj, p, &["repo", "epicLabel", "taskLabel"]);
+    let mut optional = |key: &str, predicate: fn(&str) -> bool, reason: &str| match obj.get(key) {
+        Some(_) => ctx
+            .require_formatted_string(obj, p, key, predicate, "schema", reason)
+            .map(Some),
+        None => Some(None),
+    };
+    let repo = optional(
+        "repo",
+        is_board_repo,
+        "must be `owner/name` of a repository",
+    );
+    let label_reason =
+        "must be 1..=64 printable ASCII characters without leading or trailing space";
+    let epic_label = optional("epicLabel", is_board_label, label_reason);
+    let task_label = optional("taskLabel", is_board_label, label_reason);
+    Some(BoardSpec {
+        repo: repo?,
+        epic_label: epic_label?,
+        task_label: task_label?,
     })
 }
 

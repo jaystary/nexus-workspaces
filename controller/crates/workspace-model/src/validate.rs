@@ -132,8 +132,26 @@ pub fn validate_declaration_pr(
     check_installation_consistency_and_w31(head, &mut findings);
     check_enterprise_and_kernel_slots(base, head, &mut findings);
     check_binding_adapters_slots(base, head, &mut findings);
+    check_board_items(head, &mut findings);
     sort_findings(&mut findings);
     findings
+}
+
+/// `boardItem` is required on head only, so the one pull request that adds it to existing
+/// Streams passes (`SPEC.md` §4.3, `W43`); whether the item exists is the pipeline's board read.
+fn check_board_items(head: &DeclarationSet, findings: &mut Vec<ValidationFinding>) {
+    for entry in &head.streams {
+        if entry.loaded.doc.stream.board_item.is_none() {
+            push_head(
+                findings,
+                &entry.loaded,
+                "/stream",
+                "stream-board-item-missing",
+                "W43",
+                "`stream.boardItem` is required: the number of the one epic or task the Stream's cost is referred to",
+            );
+        }
+    }
 }
 
 /// Deterministically sorts findings for reproducible JSON/text reports (`WS8a` contract).
@@ -3514,7 +3532,7 @@ installation:
 
         for &(name, lc, acc, uses_k, size, ring) in streams {
             let yaml = format!(
-                "schema: workspaces/v1\nstream:\n  name: {name}\n  lifecycle: {lc}\n  size: {size}\n  pool: shared\n  runtime: default\n  access: {acc}\n  usesKernel: {uses_k}\n  dataClass: normal\n  modelTokensPerDay: 1000\n  offers: []\n  reaches: []\n  ring: {ring}\n"
+                "schema: workspaces/v1\nstream:\n  name: {name}\n  lifecycle: {lc}\n  size: {size}\n  pool: shared\n  runtime: default\n  access: {acc}\n  usesKernel: {uses_k}\n  dataClass: normal\n  modelTokensPerDay: 1000\n  offers: []\n  reaches: []\n  ring: {ring}\n  boardItem: 1\n"
             );
             let path = format!("streams/{name}.yaml");
             let (val, spans) = parse_strict_yaml_with_spans(&yaml).unwrap();

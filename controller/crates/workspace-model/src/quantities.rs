@@ -826,6 +826,32 @@ pub fn is_connect_rights_file(raw: &str) -> bool {
     is_rfc1035_service_name(stem)
 }
 
+/// Validates `installation.board.repo` (`^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}$`,
+/// `SPEC.md` §4.2): `owner/name` of a repository at `git.apiUrl`, safe to place in an API path.
+#[must_use]
+pub fn is_board_repo(raw: &str) -> bool {
+    let segment = |s: &str| {
+        let b = s.as_bytes();
+        (1..=128).contains(&b.len())
+            && b[0] != b'.'
+            && b.iter()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))
+    };
+    raw.split_once('/')
+        .is_some_and(|(owner, name)| segment(owner) && segment(name))
+}
+
+/// Validates `installation.board.epicLabel` and `taskLabel` (`^[!-~](?:[ -~]{0,62}[!-~])?$`,
+/// `SPEC.md` §4.2): 1..=64 printable ASCII characters without leading or trailing space.
+#[must_use]
+pub fn is_board_label(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    (1..=64).contains(&b.len())
+        && b.iter().all(|c| (b' '..=b'~').contains(c))
+        && b[0] != b' '
+        && b[b.len() - 1] != b' '
+}
+
 /// Validates `installation.connect.identityGroupUrlTemplate` (`SPEC.md` §§4.2, 5.8, `W18`).
 ///
 /// Permits only `https://<valid-host>[:port][/path][?query][#fragment]` with optional `{factory}`,

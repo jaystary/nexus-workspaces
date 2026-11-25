@@ -582,6 +582,16 @@ pub struct PullRequestSnapshot {
     pub head_tree: DeclarationTreeSnapshot,
 }
 
+/// The facts of a board issue the board rule uses (`SPEC.md` §4.3): never author, assignees or
+/// comments, so no person enters the cost statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoardIssue {
+    /// The number names a pull request, not an issue (Forgejo numbers both in one sequence).
+    pub is_pull_request: bool,
+    pub closed: bool,
+    pub labels: Vec<String>,
+}
+
 /// Outbound Git API bearer token source (`SPEC.md` §7.2, `U24`).
 ///
 /// The target contract (`schemas/contracts/git.schema.json`, `staticTokenAllowed: false`) uses
@@ -885,6 +895,15 @@ pub trait GitAdapter: Send + Sync {
     fn list_all_open_pull_requests(
         &self,
     ) -> impl Future<Output = Result<Vec<u64>, GitError>> + Send;
+
+    /// Reads issue `number` of the board repository `repo` (`owner/name` at `git.apiUrl`) for the
+    /// board rule (`SPEC.md` §4.3); `Ok(None)` when the forge answers 404. Every other failure is
+    /// an `Err`, which the pipeline reports as `board-unreachable`.
+    fn fetch_board_issue(
+        &self,
+        repo: &str,
+        number: u64,
+    ) -> impl Future<Output = Result<Option<BoardIssue>, GitError>> + Send;
 
     /// Publishes `<statusContext>/check` or `<statusContext>/gate` on commit `sha`.
     fn publish_commit_status(

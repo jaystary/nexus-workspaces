@@ -263,6 +263,7 @@ def build_synthetic_stream_doc(
             "offers": [],
             "reaches": [],
             "ring": 0,
+            "boardItem": 1,
         },
     }
 

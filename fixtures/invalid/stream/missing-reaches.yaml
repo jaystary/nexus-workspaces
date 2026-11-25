@@ -19,3 +19,4 @@ stream:
     service: lager-api
     port: 8080
   ring: 1
+  boardItem: 17

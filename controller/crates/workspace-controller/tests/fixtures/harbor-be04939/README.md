@@ -27,4 +27,4 @@ byte-for-byte identical to `stage1-host` `82a11b9baf4bef49c184ee8dfe9cd6218ba50a
     the exact `harbor` factory, trust domain, issuer, `groupScheme`, `dataClasses`, and
     `hostedModelClearance`)
   - `tree/streams/unternehmen.yaml` (expands `fixtures/installations/harbor/streams/unternehmen.yaml`
-    into a full `workspaces/v1` active kernel-integrated Stream declaration)
+    into a full `workspaces/v1` active kernel-integrated Stream declaration, with `boardItem: 1` added for `WS-COST-1`)

@@ -31,7 +31,7 @@ use workspace_model::adapter::{
     MAX_ADAPTER_KEYS_FILE_BYTES,
 };
 use workspace_model::error::Redacted;
-use workspace_model::quantities::is_adapter_name;
+use workspace_model::quantities::{is_adapter_name, is_board_repo};
 
 use crate::check::MAX_DECLARATION_FILE_BYTES;
 use crate::gate::mtls::{
@@ -39,8 +39,8 @@ use crate::gate::mtls::{
     http1_roundtrip_plain, http1_roundtrip_tls,
 };
 use crate::git::adapter::{
-    AdapterDirSnapshot, CommitStatusWrite, DeclarationTreeSnapshot, FileTokenProvider, GitAdapter,
-    GitError, GitSha, ParsedHttpUrl, PullRequestMetadata, StatusContext, TokenProvider,
+    AdapterDirSnapshot, BoardIssue, CommitStatusWrite, DeclarationTreeSnapshot, FileTokenProvider,
+    GitAdapter, GitError, GitSha, ParsedHttpUrl, PullRequestMetadata, StatusContext, TokenProvider,
     TreeEntryContent, TreeEntryKind, TreeFileEntry, parse_repo_owner_and_name,
 };
 
@@ -904,6 +904,58 @@ impl<T: TokenProvider> GitAdapter for ForgejoGitAdapter<T> {
         self.list_open_pull_requests_filtered(None).await
     }
 
+    async fn fetch_board_issue(
+        &self,
+        repo: &str,
+        number: u64,
+    ) -> Result<Option<BoardIssue>, GitError> {
+        if !is_board_repo(repo) || number == 0 {
+            return Err(GitError::InvalidConfig {
+                field: "board",
+                reason: "board repository must be `owner/name` and the issue number >= 1",
+            });
+        }
+        let resp = self
+            .send_request(
+                "get_board_issue",
+                "GET",
+                &format!("/repos/{repo}/issues/{number}"),
+                None,
+                MAX_GIT_JSON_RESPONSE_BYTES,
+            )
+            .await?;
+        match resp.status_code {
+            200 => {}
+            404 => return Ok(None),
+            status_code => {
+                return Err(GitError::HttpStatus {
+                    operation: "get_board_issue",
+                    status_code,
+                });
+            }
+        }
+        let issue: ForgejoIssueResponse =
+            serde_json::from_slice(&resp.body).map_err(|_| GitError::MalformedResponse {
+                operation: "get_board_issue",
+                reason: "invalid JSON in issue response",
+            })?;
+        let closed = match issue.state.as_str() {
+            "open" => false,
+            "closed" => true,
+            _ => {
+                return Err(GitError::MalformedResponse {
+                    operation: "get_board_issue",
+                    reason: "issue `state` is neither `open` nor `closed`",
+                });
+            }
+        };
+        Ok(Some(BoardIssue {
+            is_pull_request: issue.pull_request.is_some(),
+            closed,
+            labels: issue.labels.into_iter().map(|l| l.name).collect(),
+        }))
+    }
+
     async fn publish_commit_status(
         &self,
         sha: &GitSha,
@@ -1122,6 +1174,22 @@ struct ForgejoPullRequestResponse {
     base: ForgejoGitRef,
     head: ForgejoHeadRef,
     merge_base: Option<String>,
+}
+
+/// The fields of `GET /repos/{owner}/{repo}/issues/{index}` the board rule reads (U28).
+#[derive(Debug, Deserialize)]
+struct ForgejoIssueResponse {
+    state: String,
+    #[serde(default)]
+    labels: Vec<ForgejoLabel>,
+    /// `null` for an issue, an object for a pull request.
+    #[serde(default)]
+    pull_request: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ForgejoLabel {
+    name: String,
 }
 
 #[derive(Debug, Deserialize)]

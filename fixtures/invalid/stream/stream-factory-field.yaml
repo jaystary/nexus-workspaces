@@ -24,3 +24,4 @@ stream:
     port: 8443
   ring: 1
   factory: nordwerk
+  boardItem: 17

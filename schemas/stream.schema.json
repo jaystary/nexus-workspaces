@@ -158,6 +158,12 @@
         "ring": {
           "type": "integer",
           "minimum": 0
+        },
+        "boardItem": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991,
+          "description": "Number of the one epic or task (an issue of installation.board.repo) the Stream's cost is referred to (SPEC.md sections 4.3 and 9, D24). Optional in this schema so a base without it is admitted; workspace-controller check requires it on head (stream-board-item-missing)."
         }
       }
     }
