@@ -9,7 +9,12 @@ never silently appear healthy:
      (Argo CD argocd_app_reconcile buckets {0.25,0.5,1,2,4,8,16}; threshold 8s strictly below 16s cap)
   2. Host kube-apiserver watch cache read-wait latency (unverified in U14 on pinned host Kubernetes)
   3. Control-plane share of host allocatable CPU and memory capacity (stream-* / workspace-control-plane)
-  4. Free pod IP addresses per host subnet (requires host telemetry EC2 DescribeSubnets exporter per WS0c, unverified in U14)
+  4. Host node VPC CNI ENI pod-IP utilization and pod-IP exhaustion from native aws-node :61678/metrics
+     (relabelled __meta_kubernetes_pod_node_name -> node; on EKS with CiliumNetworkPolicy, Cilium runs in
+     AWS VPC CNI chaining mode retaining aws-node; under ENABLE_PREFIX_DELEGATION=true, awscni_ip_max
+     reflects ENI prefix capacity and exceeds kubelet maxPods while subnet /28 fragmentation is not
+     pre-observable, so WorkspaceHostPodIpExhausted is the active reactive trigger — see SPEC.md §10.5,
+     unverified in U14)
   5. Count of own node pools and share of their nodes below 50% utilization
      (keyed to installation.labelPrefix and WS3b Karpenter NodePool name workspace-own-*)
   6. Active Stream count approaching installation ceiling
@@ -19,11 +24,13 @@ Prerequisites (WS0c core-host-ceiling-alerts):
     app.kubernetes.io/part-of=workspace-layer in the core.telemetry.service namespace.
   - kube-state-metrics enables --metric-labels-allowlist for namespaces and nodes covering
     <labelPrefix>/{stream,pool,lifecycle} and karpenter.sh/nodepool.
-  - Host telemetry runs an EC2 DescribeSubnets exporter emitting aws_vpc_subnet_available_ip_addresses.
+  - On AWS EKS, Cilium runs in AWS VPC CNI chaining mode (retaining aws-node for ENI/IPAM), and host
+    telemetry scrapes aws-node pods on :61678/metrics (awscni_assigned_ip_addresses, awscni_ip_max,
+    and awscni_no_available_ip_addresses) with __meta_kubernetes_pod_node_name -> node relabeling.
 
 shortcut: Starting thresholds and `for` windows below are universal chart constants (Vorschlag)
 to be calibrated from empirical U14 throwaway-host measurements; promote per-installation
-overrides (such as subnet free-IP floors) to installation.schema.json once U14 settles sizing.
+overrides (such as node pod-IP utilization ceilings) to installation.schema.json once U14 settles sizing.
 */ -}}
 {{- $labelPrefix := include "installation.validatedLabelPrefix" . -}}
 {{- $promLabelPrefix := regexReplaceAll "[^a-zA-Z0-9_]" $labelPrefix "_" -}}
@@ -93,7 +100,7 @@ spec:
       rules:
         - alert: WorkspaceHostCeilingMetricsAbsent
           expr: >-
-            (absent(container_memory_working_set_bytes{namespace={{ $deliveryNs | quote }}}) or absent(argocd_app_reconcile_bucket{namespace={{ $deliveryNs | quote }}}) or absent(apiserver_watch_cache_read_wait_seconds_bucket) or absent(kube_node_status_allocatable{resource="cpu"}) or absent(aws_vpc_subnet_available_ip_addresses) or absent(kube_namespace_labels{namespace=~"stream-.*",label_{{ $promLabelPrefix }}_lifecycle=~"active|draining|sleeping|detached"})) == 1
+            (absent(container_memory_working_set_bytes{namespace={{ $deliveryNs | quote }}}) or absent(argocd_app_reconcile_bucket{namespace={{ $deliveryNs | quote }}}) or absent(apiserver_watch_cache_read_wait_seconds_bucket) or absent(kube_node_status_allocatable{resource="cpu"}) or absent(awscni_assigned_ip_addresses{node!=""}) or absent(awscni_ip_max{node!=""}) or absent(awscni_no_available_ip_addresses{node!=""}) or absent(kube_namespace_labels{namespace=~"stream-.*",label_{{ $promLabelPrefix }}_lifecycle=~"active|draining|sleeping|detached"})) == 1
           for: 10m
           labels:
             ceiling_id: ceiling-0-telemetry-signal-health
@@ -101,7 +108,7 @@ spec:
             threshold: "1"
           annotations:
             summary: "One or more W42 host ceiling telemetry signals are absent (Vorschlag)"
-            description: "Required host ceiling telemetry metric is missing (check Prometheus scrape targets, kube-state-metrics --metric-labels-allowlist, and EC2 subnet IP exporter; SPEC.md §10.5, W42)."
+            description: "Required host ceiling telemetry metric is missing (check Prometheus scrape targets, kube-state-metrics --metric-labels-allowlist, and aws-node :61678/metrics scrape with __meta_kubernetes_pod_node_name -> node relabel; SPEC.md §10.5, W42)."
             threshold: "1"
             threshold_status: "Vorschlag (pending U14 measurement)"
             spec_ref: "SPEC.md §10.5 (W42)"
@@ -166,19 +173,36 @@ spec:
             threshold_status: "Vorschlag (pending U14 measurement)"
             spec_ref: "SPEC.md §10.5 (W42)"
 
-        - alert: WorkspaceHostSubnetFreePodIpsLow
+        - alert: WorkspaceHostNodePodIpUtilizationHigh
           expr: >-
-            min by (subnet_id) (aws_vpc_subnet_available_ip_addresses) < 256
+            (max by (node) (awscni_assigned_ip_addresses{node!=""}) / on(node) clamp_min((max by (node) (awscni_ip_max{node!=""}) > 0), 1)) > 0.80
           for: 10m
           labels:
-            ceiling_id: ceiling-4-host-subnet-free-pod-ips
+            ceiling_id: ceiling-4-host-node-pod-ips
             severity: warning
-            threshold: "256"
+            threshold: "0.80"
           annotations:
-            summary: "Host subnet free pod IP addresses fell below 256 (Vorschlag)"
-            description: "Host subnet {{ "{{ $labels.subnet_id }}" }} has {{ "{{ $value }}" }} available pod IP addresses, below the 256 starting ceiling (Vorschlag; requires host EC2 DescribeSubnets exporter per WS0c, unverified in U14; SPEC.md §10.5 ceiling 4)."
-            threshold: "256"
-            threshold_status: "Vorschlag (pending U14 measurement; unverified host EC2 subnet exporter)"
+            summary: "Host node VPC CNI pod IP utilization exceeds 80% ceiling (Vorschlag)"
+            description: "Host node {{ "{{ $labels.node }}" }} reached {{ "{{ $value }}" }} of its aws-node ENI IP capacity (awscni_assigned_ip_addresses / awscni_ip_max), exceeding the 0.80 starting ceiling (Vorschlag; early ENI saturation signal in secondary-IP or MAX_ENI-capped modes; under ENABLE_PREFIX_DELEGATION=true awscni_ip_max exceeds kubelet maxPods so WorkspaceHostPodIpExhausted is the active trigger; requires aws-node :61678/metrics scrape with __meta_kubernetes_pod_node_name -> node relabel; inspect awscni_aws_api_error_count for InsufficientCidrBlocks or InsufficientFreeAddressesInSubnet during subnet triage; unverified in U14; SPEC.md §10.5 ceiling 4)."
+            runbook: "Check aws-node IP/prefix headroom on {{ "{{ $labels.node }}" }} and inspect awscni_aws_api_error_count (error InsufficientCidrBlocks or InsufficientFreeAddressesInSubnet) to distinguish node IP-pool saturation from subnet /28 CIDR fragmentation."
+            threshold: "0.80"
+            threshold_status: "Vorschlag (pending U14 measurement; unverified aws-node scrape)"
+            spec_ref: "SPEC.md §10.5 (W42)"
+
+        - alert: WorkspaceHostPodIpExhausted
+          expr: >-
+            sum by (node) (increase(awscni_no_available_ip_addresses{node!=""}[5m])) > 0
+          for: 1m
+          labels:
+            ceiling_id: ceiling-4-host-node-pod-ips
+            severity: critical
+            threshold: "0"
+          annotations:
+            summary: "Host node exhausted VPC CNI pod IP addresses (Vorschlag)"
+            description: "Host node {{ "{{ $labels.node }}" }} recorded {{ "{{ $value }}" }} aws-node pod IP assignment failure(s) over 5m (increase(awscni_no_available_ip_addresses[5m]) > 0; Vorschlag; inspect awscni_aws_api_error_count for InsufficientCidrBlocks or InsufficientFreeAddressesInSubnet to diagnose subnet /28 prefix exhaustion or fragmentation; unverified in U14; SPEC.md §10.5 ceiling 4)."
+            runbook: "Inspect awscni_aws_api_error_count (error InsufficientCidrBlocks or InsufficientFreeAddressesInSubnet) alongside aws-node ipamd logs on {{ "{{ $labels.node }}" }} to separate subnet IP exhaustion from /28 CIDR fragmentation, and expand subnets or plan a second installation (SPEC.md §10.5)."
+            threshold: "0"
+            threshold_status: "Vorschlag (pending U14 measurement; unverified aws-node scrape)"
             spec_ref: "SPEC.md §10.5 (W42)"
 
         - alert: WorkspaceOwnNodePoolsCountHigh

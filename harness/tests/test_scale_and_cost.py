@@ -332,11 +332,11 @@ def _rows_to_flat_cur_csv(rows: list[dict[str, Any]], label_prefix: str) -> str:
 class AlertEvalEngineTests(unittest.TestCase):
     def test_rate_counter_reset_absent_and_many_to_many_error(self) -> None:
         ds = [
-            ALERT_EVAL.TimeSeries("my_counter_total", {"job": "a"}, ((700.0, 100.0), (850.0, 130.0), (1000.0, 20.0))),
+            ALERT_EVAL.TimeSeries("my_counter_total", {"job": "a"}, ((730.0, 100.0), (865.0, 130.0), (1000.0, 20.0))),
         ]
         res = ALERT_EVAL.evaluate_promql("rate(my_counter_total[5m])", ds, eval_time=1000.0)
         self.assertEqual(len(res), 1)
-        self.assertAlmostEqual(res[0].value, (30.0 + 20.0) / 300.0, places=6)
+        self.assertAlmostEqual(res[0].value, (30.0 + 20.0) / 270.0, places=6)
 
         # absent() fires on missing metric and stays silent on present metric
         absent_miss = ALERT_EVAL.evaluate_promql('absent(nonexistent_metric{env="x"})', ds)
@@ -353,6 +353,112 @@ class AlertEvalEngineTests(unittest.TestCase):
         ]
         with self.assertRaises(ALERT_EVAL.PromQLEvalError):
             ALERT_EVAL.evaluate_promql("lhs_metric / on(k) rhs_metric", dup_ds, eval_time=1000.0)
+
+    def test_increase_counter_reset_window_and_edge_semantics(self) -> None:
+        # Monotonic increase within half-open (700.0, 1000.0] [5m] window.
+        ds_mono = [
+            ALERT_EVAL.TimeSeries(
+                "awscni_no_available_ip_addresses",
+                {"node": "n1"},
+                ((730.0, 2.0), (865.0, 5.0), (1000.0, 9.0)),
+            )
+        ]
+        res_mono = ALERT_EVAL.evaluate_promql(
+            'sum by (node) (increase(awscni_no_available_ip_addresses{node!=""}[5m]))', ds_mono, eval_time=1000.0
+        )
+        self.assertEqual(len(res_mono), 1)
+        self.assertEqual(res_mono[0].labels, {"node": "n1"})
+        self.assertAlmostEqual(res_mono[0].value, 7.0, places=6)
+
+        # Counter reset with increments both before and after reset: (13 - 10) + 0 + (2 - 0) = 5.
+        ds_reset = [
+            ALERT_EVAL.TimeSeries(
+                "awscni_no_available_ip_addresses",
+                {"node": "n1"},
+                ((730.0, 10.0), (850.0, 13.0), (920.0, 0.0), (1000.0, 2.0)),
+            )
+        ]
+        res_reset = ALERT_EVAL.evaluate_promql(
+            "increase(awscni_no_available_ip_addresses[5m])", ds_reset, eval_time=1000.0
+        )
+        self.assertEqual(len(res_reset), 1)
+        self.assertAlmostEqual(res_reset[0].value, 5.0, places=6)
+
+        # Counter reset to 0 with zero subsequent increments (pod restart without failures) -> 0.0 (no false alarm).
+        ds_restart_clean = [
+            ALERT_EVAL.TimeSeries(
+                "awscni_no_available_ip_addresses",
+                {"node": "n1"},
+                ((730.0, 5.0), (850.0, 5.0), (920.0, 0.0), (1000.0, 0.0)),
+            )
+        ]
+        res_clean = ALERT_EVAL.evaluate_promql(
+            "increase(awscni_no_available_ip_addresses[5m])", ds_restart_clean, eval_time=1000.0
+        )
+        self.assertEqual(len(res_clean), 1)
+        self.assertAlmostEqual(res_clean[0].value, 0.0, places=6)
+
+        # Multiple resets in one window, including direct reset to non-zero: (12-10) + 1 + (4-1) + 0 + 3 = 9.
+        ds_multi = [
+            ALERT_EVAL.TimeSeries(
+                "awscni_no_available_ip_addresses",
+                {"node": "n1"},
+                ((730.0, 10.0), (800.0, 12.0), (850.0, 1.0), (900.0, 4.0), (950.0, 0.0), (1000.0, 3.0)),
+            )
+        ]
+        res_multi = ALERT_EVAL.evaluate_promql(
+            "increase(awscni_no_available_ip_addresses[5m])", ds_multi, eval_time=1000.0
+        )
+        self.assertEqual(len(res_multi), 1)
+        self.assertAlmostEqual(res_multi[0].value, 9.0, places=6)
+
+        # Prometheus 3.x half-open (T - d, T] boundary: sample at exact t == T - 300s (700.0) is excluded,
+        # so the pre-window jump 0 -> 5 before 730.0 does not count as an in-window increase.
+        ds_old = [
+            ALERT_EVAL.TimeSeries(
+                "awscni_no_available_ip_addresses",
+                {"node": "n1"},
+                ((500.0, 0.0), (700.0, 0.0), (730.0, 5.0), (1000.0, 5.0)),
+            )
+        ]
+        res_old = ALERT_EVAL.evaluate_promql(
+            "increase(awscni_no_available_ip_addresses[5m])", ds_old, eval_time=1000.0
+        )
+        self.assertEqual(len(res_old), 1)
+        self.assertAlmostEqual(res_old[0].value, 0.0, places=6)
+
+        # Only 1 sample strictly inside (700.0, 1000.0] (plus one excluded at exact 700.0) -> empty vector.
+        ds_boundary_single = [
+            ALERT_EVAL.TimeSeries(
+                "awscni_no_available_ip_addresses",
+                {"node": "n1"},
+                ((700.0, 0.0), (1000.0, 3.0)),
+            )
+        ]
+        self.assertEqual(
+            ALERT_EVAL.evaluate_promql("increase(awscni_no_available_ip_addresses[5m])", ds_boundary_single, eval_time=1000.0),
+            [],
+        )
+
+        # Single sample in window yields empty vector (matching Prometheus semantics).
+        ds_single = [ALERT_EVAL.TimeSeries("awscni_no_available_ip_addresses", {"node": "n1"}, ((1000.0, 3.0),))]
+        self.assertEqual(
+            ALERT_EVAL.evaluate_promql("increase(awscni_no_available_ip_addresses[5m])", ds_single, eval_time=1000.0),
+            [],
+        )
+
+        # Duplicate timestamps (identical endpoints or interior collision) fail closed rather than causing spurious resets.
+        for dup_samples in (
+            ((1000.0, 1.0), (1000.0, 2.0)),
+            ((730.0, 1.0), (850.0, 3.0), (850.0, 2.0), (1000.0, 3.0)),
+        ):
+            ds_dup = [ALERT_EVAL.TimeSeries("awscni_no_available_ip_addresses", {"node": "n1"}, dup_samples)]
+            with self.assertRaises(ALERT_EVAL.PromQLEvalError):
+                ALERT_EVAL.evaluate_promql("increase(awscni_no_available_ip_addresses[5m])", ds_dup, eval_time=1000.0)
+
+        # Non-range vector passed to increase() fails closed.
+        with self.assertRaises(ALERT_EVAL.PromQLEvalError):
+            ALERT_EVAL.evaluate_promql("increase(awscni_no_available_ip_addresses)", ds_mono, eval_time=1000.0)
 
     def test_alert_eval_cli_end_to_end(self) -> None:
         if shutil.which("helm") is None:
@@ -575,8 +681,10 @@ class ScaleHarnessTests(unittest.TestCase):
                 return [({"resource": "pods"}, 0.08 if n <= 25 else 0.25)]
             if "kube_node_status_allocatable" in promql and "workspace-control-plane" in promql:
                 return [({"resource": "cpu"}, 0.05 * (n / 10.0)), ({"resource": "memory"}, 0.05 * (n / 10.0))]
-            if "aws_vpc_subnet_available_ip_addresses" in promql:
-                return [({"subnet_id": "sub-a"}, 900.0), ({"subnet_id": "sub-b"}, 700.0 - n * 5)]
+            if "awscni_assigned_ip_addresses" in promql and "awscni_ip_max" in promql:
+                return [({"node": "node-a"}, 0.35), ({"node": "node-b"}, 0.20 + n * 0.015)]
+            if "awscni_no_available_ip_addresses" in promql:
+                return [({"node": "node-a"}, 0.0), ({"node": "node-b"}, 0.0)]
             if 'label_ws_nordwerk_example_org_pool="own"' in promql:
                 return [({}, float(n // 4))]
             if "label_karpenter_sh_nodepool" in promql:
@@ -616,6 +724,81 @@ class ScaleHarnessTests(unittest.TestCase):
         md = SCALE_HARNESS.render_markdown_report(report)
         self.assertNotIn("DRY-RUN TEMPLATE", md)
         self.assertIn("Safe active-Stream ceiling", md)
+        self.assertIn("Max Node Pod IP Util", md)
+        self.assertIn("Pod IP Exhaustion (5m)", md)
+
+        # Ceiling 4 saturation breaches: utilization > 0.80 and fractional/tiny exhaustion increase > 0.0 both detected,
+        # and isolated empty vectors for either Ceiling 4 query fail closed with MissingMetricError (L2).
+        base_step = report.measurements[0]
+        util_breach = SCALE_HARNESS.StepMeasurement(
+            active_streams=base_step.active_streams,
+            delivery_memory_ratio=0.40,
+            delivery_sync_lag_p95_seconds=2.0,
+            host_apiserver_watch_latency_p99_seconds=0.08,
+            control_plane_cpu_share=0.05,
+            control_plane_memory_share=0.05,
+            host_node_pod_ip_utilization_max=0.85,
+            host_pod_ip_exhaustion_failures_5m=0.0,
+            own_node_pools_count=2,
+            own_node_pools_underutilized_share=0.25,
+            wake_convergence_p95_seconds=4.0,
+            control_plane_by_size=base_step.control_plane_by_size,
+        )
+        self.assertEqual(
+            SCALE_HARNESS.evaluate_step_saturation_breaches(util_breach),
+            ("ceiling-4-host-node-pod-ips:utilization",),
+        )
+        exhaust_breach = SCALE_HARNESS.StepMeasurement(
+            active_streams=base_step.active_streams,
+            delivery_memory_ratio=0.40,
+            delivery_sync_lag_p95_seconds=2.0,
+            host_apiserver_watch_latency_p99_seconds=0.08,
+            control_plane_cpu_share=0.05,
+            control_plane_memory_share=0.05,
+            host_node_pod_ip_utilization_max=0.45,
+            host_pod_ip_exhaustion_failures_5m=1e-7,
+            own_node_pools_count=2,
+            own_node_pools_underutilized_share=0.25,
+            wake_convergence_p95_seconds=4.0,
+            control_plane_by_size=base_step.control_plane_by_size,
+        )
+        self.assertEqual(
+            SCALE_HARNESS.evaluate_step_saturation_breaches(exhaust_breach),
+            ("ceiling-4-host-node-pod-ips:exhausted",),
+        )
+        tiny_report = SCALE_HARNESS.ScaleRunReport(
+            mode="live-throwaway",
+            installation_name=report.installation_name,
+            factory=report.factory,
+            label_prefix=report.label_prefix,
+            delivery_namespace=report.delivery_namespace,
+            telemetry_namespace=report.telemetry_namespace,
+            metrics_query_url=report.metrics_query_url,
+            cluster_context=report.cluster_context,
+            spec_update_ready=True,
+            step_plans=report.step_plans[:1],
+            measurements=(exhaust_breach,),
+            analysis=SCALE_HARNESS.analyze_scale_measurements((exhaust_breach,)),
+        )
+        tiny_md = SCALE_HARNESS.render_markdown_report(tiny_report)
+        self.assertIn("1e-07", tiny_md)
+
+        step_counter["n"] = 10
+        plan_10 = report.step_plans[0]
+        for drop_token, expected_key in (
+            ("awscni_assigned_ip_addresses", "host_node_pod_ip_utilization"),
+            ("awscni_no_available_ip_addresses", "host_pod_ip_exhaustion_5m"),
+        ):
+            with self.subTest(missing_ceiling4_query=expected_key):
+                with self.assertRaises(SCALE_HARNESS.MissingMetricError) as ctx:
+                    SCALE_HARNESS.collect_step_measurement_from_prometheus(
+                        plan_10,
+                        list(plan_10.streams_to_add),
+                        query_fn=lambda q, tok=drop_token: [] if tok in q else fake_query(q),
+                        sqlite_latencies_ms_by_stream={s.name: [4.0] for s in plan_10.streams_to_add},
+                        wake_convergence_seconds=[4.0],
+                    )
+                self.assertIn(expected_key, str(ctx.exception))
 
 
 class CurReconcileTests(unittest.TestCase):
