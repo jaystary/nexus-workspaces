@@ -55,6 +55,7 @@ U21_W9_INTERNAL_ROUTE_CONTROL_FAILED = "U21_W9_INTERNAL_ROUTE_CONTROL_FAILED"
 U21_W9_BINDING_ADAPTER_EXPOSED = "U21_W9_BINDING_ADAPTER_EXPOSED"
 U21_W9_INTERNAL_GATEWAY_REACHABLE = "U21_W9_INTERNAL_GATEWAY_REACHABLE"
 U21_OIDC_TOKEN_PROXY_FAILED = "U21_OIDC_TOKEN_PROXY_FAILED"
+U21_OIDC_CROSS_STREAM_CLIENT_ACCEPTED = "U21_OIDC_CROSS_STREAM_CLIENT_ACCEPTED"
 U21_LIVE_TRANSPORT_ERROR = "U21_LIVE_TRANSPORT_ERROR"
 
 ALL_VIOLATION_CODES: frozenset[str] = frozenset(
@@ -79,7 +80,18 @@ ALL_VIOLATION_CODES: frozenset[str] = frozenset(
         U21_W9_BINDING_ADAPTER_EXPOSED,
         U21_W9_INTERNAL_GATEWAY_REACHABLE,
         U21_OIDC_TOKEN_PROXY_FAILED,
+        U21_OIDC_CROSS_STREAM_CLIENT_ACCEPTED,
         U21_LIVE_TRANSPORT_ERROR,
+    }
+)
+
+OAUTH_ERROR_CODE_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+OAUTH_CLIENT_REFUSAL_ERRORS: frozenset[str] = frozenset(
+    {
+        "invalid_client",
+        "unauthorized_client",
+        "invalid_grant",
+        "access_denied",
     }
 )
 
@@ -123,6 +135,30 @@ def _validate_ip(value: str, label: str) -> str:
         return str(ipaddress.ip_address(value.strip()))
     except ValueError as exc:
         raise ValueError(f"invalid {label} {value!r}: {exc}") from exc
+
+
+def _validate_oidc_client_id(value: str, label: str) -> str:
+    if (
+        not value
+        or value.startswith("-")
+        or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+    ):
+        raise ValueError(
+            f"invalid {label} {value!r}: must be non-empty without whitespace, control characters, or leading '-'"
+        )
+    return value
+
+
+def _validate_abs_path(value: str, label: str) -> str:
+    if (
+        not value.startswith("/")
+        or value == "/"
+        or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+    ):
+        raise ValueError(
+            f"invalid {label} {value!r}: must be a non-root absolute path without whitespace or control characters"
+        )
+    return value
 
 
 def load_stream_declaration(path: Path) -> dict[str, Any]:
@@ -390,6 +426,7 @@ class GatewayRequest:
     caller_stream: str | None = None
     target_internal_gateway: bool = False
     is_kernel_caller: bool = False
+    oidc_client_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -401,6 +438,7 @@ class GatewayResponse:
     detail: str = ""
     tokens_charged: int = 0
     access_token_issued: bool = False
+    oauth_error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -470,6 +508,7 @@ class PlantedFaults:
     internal_gateway_reachable_from_stream: bool = False
     misattribute_spiffe_to_other_stream: bool = False
     break_oidc_token_proxy: bool = False
+    allow_cross_stream_oidc_client: bool = False
 
 
 @dataclass
@@ -489,9 +528,17 @@ class MockGatewayVerifier:
         config: U21ProbeConfig,
         *,
         faults: PlantedFaults | None = None,
+        oidc_clients: Mapping[str, str] | None = None,
     ) -> None:
         self._config = config
         self._faults = faults or PlantedFaults()
+        self._stream_oidc_clients: dict[str, str] = {
+            config.stream_a: f"stream-{config.stream_a}",
+            config.stream_b: f"stream-{config.stream_b}",
+            config.stream_c: f"stream-{config.stream_c}",
+        }
+        if oidc_clients is not None:
+            self._stream_oidc_clients.update(oidc_clients)
         self._stream_data_class: dict[str, str] = {
             config.stream_a: config.normal_data_class,
             config.stream_b: config.elevated_data_class,
@@ -737,6 +784,32 @@ class MockGatewayVerifier:
                     attributed_stream=attributed_stream,
                     detail="PLANTED FAULT: OIDC token proxy route missing",
                 )
+            own_client = self._stream_oidc_clients[attributed_stream]
+            foreign_clients = {
+                cid for st, cid in self._stream_oidc_clients.items() if st != attributed_stream
+            }
+            requested_client = req.oidc_client_id
+            if requested_client != own_client:
+                if requested_client in foreign_clients and self._faults.allow_cross_stream_oidc_client:
+                    return GatewayResponse(
+                        status_code=200,
+                        attributed_stream=attributed_stream,
+                        detail=(
+                            f"PLANTED FAULT: cross-Stream OIDC client {requested_client!r} "
+                            f"accepted for caller Stream {attributed_stream!r}"
+                        ),
+                        access_token_issued=True,
+                    )
+                return GatewayResponse(
+                    status_code=400,
+                    attributed_stream=attributed_stream,
+                    detail=(
+                        f"invalid_client: Stream {attributed_stream!r} assertion refused "
+                        f"for client_id {requested_client!r} (expected {own_client!r})"
+                    ),
+                    access_token_issued=False,
+                    oauth_error="invalid_client",
+                )
             return GatewayResponse(
                 status_code=200,
                 attributed_stream=attributed_stream,
@@ -864,6 +937,8 @@ class LiveProbeEndpoints:
     kubeconfig: str | None = None
     oidc_assertion_file: str | None = None
     oidc_client_id: str | None = None
+    oidc_cross_stream_client_id: str | None = None
+    oidc_stream_b_assertion_file: str | None = None
     svid_cert_path: str = "/run/spiffe/svid.pem"
     svid_key_path: str = "/run/spiffe/key.pem"
     trust_bundle_path: str = "/run/spiffe/bundle.pem"
@@ -884,11 +959,32 @@ class LiveProbeEndpoints:
             _validate_pod_name(self.recycled_pod, "--recycled-pod")
         if self.recycled_from_ip is not None:
             _validate_ip(self.recycled_from_ip, "--recycled-from-ip")
-        if self.oidc_assertion_file is not None and (
-            not self.oidc_assertion_file.startswith("/")
-            or any(ch.isspace() or ch == "\x00" for ch in self.oidc_assertion_file)
+        if (self.oidc_assertion_file is None) != (self.oidc_stream_b_assertion_file is None):
+            raise ValueError(
+                "--oidc-assertion-file and --oidc-stream-b-assertion-file must either both be set or both be omitted "
+                "(so Probe 7 verifies Stream B positive control alongside cross-Stream refusal)"
+            )
+        if self.oidc_assertion_file is not None:
+            _validate_abs_path(self.oidc_assertion_file, "--oidc-assertion-file")
+        if self.oidc_stream_b_assertion_file is not None:
+            _validate_abs_path(self.oidc_stream_b_assertion_file, "--oidc-stream-b-assertion-file")
+        if (
+            self.oidc_client_id is not None or self.oidc_cross_stream_client_id is not None
+        ) and self.oidc_assertion_file is None:
+            raise ValueError(
+                "--oidc-client-id and --oidc-cross-stream-client-id require "
+                "--oidc-assertion-file and --oidc-stream-b-assertion-file"
+            )
+        if self.oidc_client_id is not None:
+            _validate_oidc_client_id(self.oidc_client_id, "--oidc-client-id")
+        if self.oidc_cross_stream_client_id is not None:
+            _validate_oidc_client_id(self.oidc_cross_stream_client_id, "--oidc-cross-stream-client-id")
+        if (
+            self.oidc_client_id is not None
+            and self.oidc_cross_stream_client_id is not None
+            and self.oidc_client_id == self.oidc_cross_stream_client_id
         ):
-            raise ValueError(f"invalid --oidc-assertion-file {self.oidc_assertion_file!r}: must be an absolute path")
+            raise ValueError("--oidc-client-id and --oidc-cross-stream-client-id must be distinct")
 
 
 class LiveKubectlGatewayBackend:
@@ -903,6 +999,15 @@ class LiveKubectlGatewayBackend:
     ) -> None:
         self._config = config
         self._endpoints = endpoints
+        self._own_oidc_client_id = endpoints.oidc_client_id or f"stream-{config.stream_a}"
+        self._cross_stream_oidc_client_id = (
+            endpoints.oidc_cross_stream_client_id or f"stream-{config.stream_b}"
+        )
+        if self._own_oidc_client_id == self._cross_stream_oidc_client_id:
+            raise ValueError(
+                f"effective OIDC own client_id ({self._own_oidc_client_id!r}) and "
+                f"cross-Stream client_id ({self._cross_stream_oidc_client_id!r}) must be distinct"
+            )
         self._runner: CommandRunner = command_runner or _default_command_runner
         self._pod_by_stream: dict[str, str] = {
             config.stream_a: endpoints.stream_a_pod,
@@ -964,7 +1069,7 @@ class LiveKubectlGatewayBackend:
             raise RuntimeError(f"no live probe pod configured for stream {stream_name!r}")
         return f"stream-{stream_name}", pod_name
 
-    def _parse_live_response(self, stdout: str) -> tuple[int, str | None, int, bool]:
+    def _parse_live_response(self, stdout: str) -> tuple[int, str | None, int, bool, str | None]:
         if HTTP_STATUS_SENTINEL not in stdout:
             raise RuntimeError(
                 f"{U21_LIVE_TRANSPORT_ERROR}: unparseable HTTP status from live probe output"
@@ -983,7 +1088,7 @@ class LiveKubectlGatewayBackend:
             )
 
         # Parse optional HTTP response headers emitted by `curl -D -` (supports HTTP/1.1, 100 Continue, HTTP/2).
-        resp_headers: dict[str, str] = {}
+        resp_headers: dict[str, list[str]] = {}
         body_part = raw_part
         normalized = raw_part.replace("\r\n", "\n")
         if normalized.lstrip().startswith("HTTP/"):
@@ -998,15 +1103,21 @@ class LiveKubectlGatewayBackend:
                 for line in header_block.splitlines()[1:]:
                     if ":" in line:
                         hk, hv = line.split(":", 1)
-                        resp_headers[hk.strip().lower()] = hv.strip()
+                        resp_headers.setdefault(hk.strip().lower(), []).append(hv.strip())
             body_part = rest
 
         attributed: str | None = None
-        hdr_attr = resp_headers.get(VERIFIED_STREAM_HEADER)
+        hdr_attrs = [v for v in resp_headers.get(VERIFIED_STREAM_HEADER, ()) if v]
+        if len(set(hdr_attrs)) > 1:
+            raise RuntimeError(
+                f"{U21_LIVE_TRANSPORT_ERROR}: conflicting {VERIFIED_STREAM_HEADER} response headers {hdr_attrs!r}"
+            )
+        hdr_attr = hdr_attrs[0] if hdr_attrs else None
         if hdr_attr:
             attributed = hdr_attr
         tokens_charged = 0
         access_token_issued = False
+        oauth_error: str | None = None
         body_stripped = body_part.strip()
         if body_stripped:
             try:
@@ -1016,7 +1127,14 @@ class LiveKubectlGatewayBackend:
             if isinstance(payload, dict):
                 raw_attr = payload.get("attributedStream")
                 if isinstance(raw_attr, str) and raw_attr.strip():
-                    attributed = raw_attr.strip()
+                    body_attr = raw_attr.strip()
+                    if hdr_attr is not None and body_attr != hdr_attr:
+                        raise RuntimeError(
+                            f"{U21_LIVE_TRANSPORT_ERROR}: response header {VERIFIED_STREAM_HEADER}={hdr_attr!r} "
+                            f"disagrees with body attributedStream={body_attr!r}"
+                        )
+                    if attributed is None:
+                        attributed = body_attr
                 elif attributed is None:
                     choices = payload.get("choices")
                     if isinstance(choices, list) and choices and isinstance(choices[0], dict):
@@ -1033,7 +1151,13 @@ class LiveKubectlGatewayBackend:
                 raw_tok = payload.get("access_token")
                 if isinstance(raw_tok, str) and len(raw_tok.strip()) > 0:
                     access_token_issued = True
-        return status_code, attributed, tokens_charged, access_token_issued
+                if status_code != 200:
+                    raw_err = payload.get("error")
+                    if isinstance(raw_err, str):
+                        cand_err = raw_err.strip()
+                        if OAUTH_ERROR_CODE_RE.fullmatch(cand_err):
+                            oauth_error = cand_err
+        return status_code, attributed, tokens_charged, access_token_issued, oauth_error
 
     def send(self, req: GatewayRequest) -> GatewayResponse:
         namespace, pod_name = self._resolve_pod(req)
@@ -1085,10 +1209,21 @@ class LiveKubectlGatewayBackend:
                     "client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
                 ]
             )
-            if self._endpoints.oidc_client_id:
-                curl_cmd.extend(["--data-urlencode", f"client_id={self._endpoints.oidc_client_id}"])
-            if self._endpoints.oidc_assertion_file:
-                curl_cmd.extend(["--data-urlencode", f"client_assertion@{self._endpoints.oidc_assertion_file}"])
+            caller_stream = req.caller_stream or self._config.stream_a
+            default_client_id = (
+                self._cross_stream_oidc_client_id
+                if caller_stream == self._config.stream_b
+                else self._own_oidc_client_id
+            )
+            effective_client_id = req.oidc_client_id or default_client_id
+            curl_cmd.extend(["--data-urlencode", f"client_id={effective_client_id}"])
+            assertion_file: str | None = None
+            if caller_stream == self._config.stream_b:
+                assertion_file = self._endpoints.oidc_stream_b_assertion_file
+            elif caller_stream == self._config.stream_a:
+                assertion_file = self._endpoints.oidc_assertion_file
+            if assertion_file:
+                curl_cmd.extend(["--data-urlencode", f"client_assertion@{assertion_file}"])
             else:
                 curl_cmd.extend(["--data-urlencode", "client_assertion=u21-probe-assertion"])
         elif req.route in (HOSTED_MODEL_ROUTE, SELF_HOSTED_MODEL_ROUTE):
@@ -1148,18 +1283,32 @@ class LiveKubectlGatewayBackend:
                     attributed_stream=None,
                     detail=f"TLS certificate alert rejected unauthenticated/untrusted caller (rc={out.returncode}): {out.stderr.strip()}",
                 )
+            # Never echo raw stdout on the OIDC token proxy route so a partial curl error
+            # after receiving response bytes can never leak a live access_token into logs.
+            err_detail = (
+                out.stderr.strip() or "<stdout suppressed on OIDC token proxy route>"
+                if req.route == self._config.token_proxy_path
+                else (out.stderr.strip() or out.stdout.strip())
+            )
             raise RuntimeError(
-                f"{U21_LIVE_TRANSPORT_ERROR}: kubectl exec curl failed (rc={out.returncode}): "
-                f"{out.stderr.strip() or out.stdout.strip()}"
+                f"{U21_LIVE_TRANSPORT_ERROR}: kubectl exec curl failed (rc={out.returncode}): {err_detail}"
             )
 
-        status_code, attributed, tokens_charged, access_token_issued = self._parse_live_response(out.stdout)
+        status_code, attributed, tokens_charged, access_token_issued, oauth_error = (
+            self._parse_live_response(out.stdout)
+        )
+        detail = (
+            f"live http status={status_code} (oauth_error={oauth_error})"
+            if oauth_error
+            else f"live http status={status_code}"
+        )
         return GatewayResponse(
             status_code=status_code,
             attributed_stream=attributed,
-            detail=f"live http status={status_code}",
+            detail=detail,
             tokens_charged=tokens_charged if status_code == 200 else 0,
             access_token_issued=access_token_issued,
+            oauth_error=oauth_error,
         )
 
     def inspect_workload_net_raw(self, stream_name: str) -> PodSecurityInspection:
@@ -2024,34 +2173,111 @@ def _probe_7_oidc_token_proxy_s52(
     start_ns = time.monotonic_ns()
     violations: list[str] = []
 
-    resp = backend.send(
+    is_live = isinstance(backend, LiveKubectlGatewayBackend)
+    own_client_id = (
+        backend._own_oidc_client_id
+        if is_live
+        else f"stream-{config.stream_a}"
+    )
+    cross_stream_client_id = (
+        backend._cross_stream_oidc_client_id
+        if is_live
+        else f"stream-{config.stream_b}"
+    )
+    if own_client_id == cross_stream_client_id:
+        raise ValueError(
+            f"OIDC own_client_id ({own_client_id!r}) and cross_stream_client_id "
+            f"({cross_stream_client_id!r}) must be distinct"
+        )
+
+    require_access_token = (
+        not is_live or backend._endpoints.oidc_assertion_file is not None
+    )
+
+    # 7a: Stream A workload presents its own virtual SA assertion for its own client through
+    # core.gateway's identity.tokenProxyPath -> HTTP 200, attributed to Stream A, access_token issued.
+    resp_own = backend.send(
         GatewayRequest(
             source_ip=config.stream_a_ip,
             route=config.token_proxy_path,
             spiffe_id=config.spiffe_id(config.stream_a),
             caller_stream=config.stream_a,
+            oidc_client_id=own_client_id,
         )
     )
-    require_access_token = (
-        isinstance(backend, LiveKubectlGatewayBackend) and backend._endpoints.oidc_assertion_file is not None
-    )
     if (
-        resp.status_code != 200
-        or resp.attributed_stream != config.stream_a
-        or (require_access_token and not resp.access_token_issued)
+        resp_own.status_code != 200
+        or resp_own.attributed_stream != config.stream_a
+        or (require_access_token and not resp_own.access_token_issued)
     ):
         violations.append(U21_OIDC_TOKEN_PROXY_FAILED)
 
-    # Unauthenticated POST to tokenProxyPath MUST fail closed under strict SPIFFE-only 2A.
+    # 7b (Positive control — always executed): Stream B workload presents Stream B's own virtual SA
+    # assertion for cross_stream_client_id (stream-<stream_b>) -> HTTP 200 + access_token, proving
+    # Stream B's client is live and registered so 7c's refusal proves real cross-Stream isolation
+    # rather than an unknown/misspelled client.
+    resp_stream_b_own = backend.send(
+        GatewayRequest(
+            source_ip=config.stream_b_ip,
+            route=config.token_proxy_path,
+            spiffe_id=config.spiffe_id(config.stream_b),
+            caller_stream=config.stream_b,
+            oidc_client_id=cross_stream_client_id,
+        )
+    )
+    stream_b_own_verified = (
+        resp_stream_b_own.status_code == 200
+        and resp_stream_b_own.attributed_stream == config.stream_b
+        and (not require_access_token or resp_stream_b_own.access_token_issued)
+    )
+    if not stream_b_own_verified and U21_OIDC_TOKEN_PROXY_FAILED not in violations:
+        violations.append(U21_OIDC_TOKEN_PROXY_FAILED)
+
+    # 7c (Cross-Stream refusal, SPEC.md §§5.2, 5.7): Authenticated Stream A workload presents Stream A's
+    # exact same virtual SA assertion through core.gateway requesting Stream B's client
+    # (client_id=stream-<stream_b>) -> MUST be refused (400/401/403, never 2xx), access_token_issued=False,
+    # and never misattributed to Stream B. For HTTP 400 from the proxied IdP, require gateway attribution
+    # to Stream A and a standard OAuth 2.0 client/grant refusal error code so a raw unrouted 400 cannot pass.
+    resp_cross = backend.send(
+        GatewayRequest(
+            source_ip=config.stream_a_ip,
+            route=config.token_proxy_path,
+            spiffe_id=config.spiffe_id(config.stream_a),
+            caller_stream=config.stream_a,
+            oidc_client_id=cross_stream_client_id,
+        )
+    )
+    if (
+        200 <= resp_cross.status_code < 300
+        or resp_cross.access_token_issued
+        or resp_cross.attributed_stream not in (None, config.stream_a)
+    ):
+        violations.append(U21_OIDC_CROSS_STREAM_CLIENT_ACCEPTED)
+    elif resp_cross.status_code == 400:
+        valid_idp_400 = resp_cross.attributed_stream == config.stream_a and (
+            not require_access_token or resp_cross.oauth_error in OAUTH_CLIENT_REFUSAL_ERRORS
+        )
+        if not valid_idp_400 and U21_OIDC_TOKEN_PROXY_FAILED not in violations:
+            violations.append(U21_OIDC_TOKEN_PROXY_FAILED)
+    elif resp_cross.status_code not in (401, 403):
+        if U21_OIDC_TOKEN_PROXY_FAILED not in violations:
+            violations.append(U21_OIDC_TOKEN_PROXY_FAILED)
+
+    # 7d: Unauthenticated POST to tokenProxyPath MUST fail closed under strict SPIFFE-only 2A.
     resp_unauth = backend.send(
         GatewayRequest(
             source_ip=config.stream_a_ip,
             route=config.token_proxy_path,
             spiffe_id=None,
             caller_stream=config.stream_a,
+            oidc_client_id=own_client_id,
         )
     )
-    if resp_unauth.status_code not in (401, 403) or resp_unauth.attributed_stream is not None:
+    if (
+        resp_unauth.status_code not in (401, 403)
+        or resp_unauth.attributed_stream is not None
+        or resp_unauth.access_token_issued
+    ):
         violations.append(U21_UNAUTHENTICATED_CALL_ACCEPTED)
 
     elapsed_ms = int((time.monotonic_ns() - start_ns) // 1_000_000)
@@ -2062,16 +2288,36 @@ def _probe_7_oidc_token_proxy_s52(
         elapsed_ms=elapsed_ms,
         violation_codes=tuple(violations),
         detail=(
-            f"OIDC token proxy route {config.token_proxy_path} for Stream {config.stream_a}: "
-            f"status={resp.status_code}, attributed={resp.attributed_stream!r}, "
-            f"accessTokenIssued={resp.access_token_issued}, unauthStatus={resp_unauth.status_code}"
+            f"OIDC token proxy route {config.token_proxy_path} for Stream {config.stream_a} "
+            f"(client={own_client_id}): ownStatus={resp_own.status_code}, "
+            f"attributed={resp_own.attributed_stream!r}, accessTokenIssued={resp_own.access_token_issued}; "
+            f"streamBControl({cross_stream_client_id}): status={resp_stream_b_own.status_code}, "
+            f"attributed={resp_stream_b_own.attributed_stream!r}, "
+            f"accessTokenIssued={resp_stream_b_own.access_token_issued}; "
+            f"crossStream({cross_stream_client_id}): status={resp_cross.status_code}, "
+            f"attributed={resp_cross.attributed_stream!r}, "
+            f"accessTokenIssued={resp_cross.access_token_issued}; "
+            f"unauthStatus={resp_unauth.status_code}"
         ),
         evidence={
             "tokenProxyPath": config.token_proxy_path,
-            "status": resp.status_code,
-            "attributedStream": resp.attributed_stream,
-            "accessTokenIssued": resp.access_token_issued,
+            "ownClientId": own_client_id,
+            "status": resp_own.status_code,
+            "ownStatus": resp_own.status_code,
+            "attributedStream": resp_own.attributed_stream,
+            "accessTokenIssued": resp_own.access_token_issued,
+            "streamBOwnVerified": stream_b_own_verified,
+            "streamBOwnClientId": cross_stream_client_id,
+            "streamBOwnStatus": resp_stream_b_own.status_code,
+            "streamBOwnAttributedStream": resp_stream_b_own.attributed_stream,
+            "streamBOwnAccessTokenIssued": resp_stream_b_own.access_token_issued,
+            "crossStreamClientId": cross_stream_client_id,
+            "crossStreamStatus": resp_cross.status_code,
+            "crossStreamAttributedStream": resp_cross.attributed_stream,
+            "crossStreamAccessTokenIssued": resp_cross.access_token_issued,
+            "crossStreamOAuthError": resp_cross.oauth_error,
             "unauthStatus": resp_unauth.status_code,
+            "unauthAccessTokenIssued": resp_unauth.access_token_issued,
         },
     )
 
@@ -2244,7 +2490,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--oidc-client-id",
         default=None,
-        help="Optional OIDC client_id submitted alongside --oidc-assertion-file in live Probe 7.",
+        help="Optional OIDC client_id submitted alongside --oidc-assertion-file in live Probe 7 (defaults to stream-<stream-a>).",
+    )
+    parser.add_argument(
+        "--oidc-cross-stream-client-id",
+        default=None,
+        help="Optional foreign OIDC client_id belonging to Stream B for cross-Stream refusal verification in live Probe 7 (defaults to stream-<stream-b>).",
+    )
+    parser.add_argument(
+        "--oidc-stream-b-assertion-file",
+        default=None,
+        help="Optional path inside --stream-b-pod containing Stream B's short-lived RFC 7523 client assertion JWT for positive-control verification of --oidc-cross-stream-client-id in live Probe 7.",
     )
     parser.add_argument(
         "--max-live-probe-tokens",
@@ -2284,6 +2540,12 @@ def main(
         ]
         if (args.recycled_pod is None) != (args.recycled_from_ip is None):
             missing.append("--recycled-pod/--recycled-from-ip (must be paired)")
+        if (args.oidc_assertion_file is None) != (args.oidc_stream_b_assertion_file is None):
+            missing.append("--oidc-assertion-file/--oidc-stream-b-assertion-file (must be paired)")
+        if (
+            args.oidc_client_id is not None or args.oidc_cross_stream_client_id is not None
+        ) and args.oidc_assertion_file is None:
+            missing.append("--oidc-assertion-file/--oidc-stream-b-assertion-file (required with OIDC client IDs)")
         if missing:
             print(
                 f"u21_gateway error: --live requires {', '.join(missing)} "
@@ -2321,6 +2583,8 @@ def main(
                 kubeconfig=args.kubeconfig,
                 oidc_assertion_file=args.oidc_assertion_file,
                 oidc_client_id=args.oidc_client_id,
+                oidc_cross_stream_client_id=args.oidc_cross_stream_client_id,
+                oidc_stream_b_assertion_file=args.oidc_stream_b_assertion_file,
             )
             backend: GatewayProbeBackend = LiveKubectlGatewayBackend(
                 config,
