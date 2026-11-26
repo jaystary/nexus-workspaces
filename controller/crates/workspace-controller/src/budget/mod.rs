@@ -1361,10 +1361,35 @@ where
                     continue;
                 }
                 match self.cluster.get_suspend_quota(&stream.name).await {
-                    Ok(Some(_)) => {
-                        if let Some(card) = self.status_cache.get(&stream.name) {
-                            preserved_cache.insert(stream.name.clone(), card);
-                        }
+                    Ok(Some(quota)) => {
+                        let card = match self.status_cache.get(&stream.name) {
+                            Some(mut existing) => {
+                                existing.state = BudgetState::Suspended;
+                                existing
+                            }
+                            None => {
+                                let board_item = stream
+                                    .board_item
+                                    .or_else(|| {
+                                        quota
+                                            .epic
+                                            .rsplit_once('#')
+                                            .and_then(|(_, num)| num.parse::<u64>().ok())
+                                    })
+                                    .unwrap_or(0);
+                                StreamBudgetCard {
+                                    board_item,
+                                    allocation_key: String::new(),
+                                    currency: BudgetCurrency::Eur,
+                                    month: quota.month,
+                                    monthly_budget_cents: quota.epic_cap_cents,
+                                    spent_cents: quota.epic_cap_cents,
+                                    provisional: true,
+                                    state: BudgetState::Suspended,
+                                }
+                            }
+                        };
+                        preserved_cache.insert(stream.name.clone(), card);
                     }
                     Ok(None) => {}
                     Err(err) => {

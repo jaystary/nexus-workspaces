@@ -1328,8 +1328,24 @@ where
                 is_leader = true;
                 may_still_hold_lease = true;
                 last_renewed_at = Some(now_mono);
+                if !ensure_leader_task_started(
+                    &mut active_leader_task,
+                    leader_spawner.as_ref(),
+                    &mut had_unclean_drain,
+                )
+                .await
+                {
+                    is_leader = false;
+                    probe_state.set_ready(false, false);
+                    tracing::error!(
+                        event = "leader_fenced_after_unclean_drain",
+                        namespace = %config.namespace,
+                        lease_name = %config.lease_name,
+                        error_code = "leader-unclean-drain-fenced",
+                    );
+                    break;
+                }
                 probe_state.set_ready(true, true);
-                ensure_leader_task_started(&mut active_leader_task, leader_spawner.as_ref());
                 telemetry.in_operation_span(
                     "leader_election.acquired",
                     Some(LOCAL_OPERATIONAL_TASK_LABEL),
@@ -1352,8 +1368,24 @@ where
                 is_leader = true;
                 may_still_hold_lease = true;
                 last_renewed_at = Some(now_mono);
+                if !ensure_leader_task_started(
+                    &mut active_leader_task,
+                    leader_spawner.as_ref(),
+                    &mut had_unclean_drain,
+                )
+                .await
+                {
+                    is_leader = false;
+                    probe_state.set_ready(false, false);
+                    tracing::error!(
+                        event = "leader_fenced_after_unclean_drain",
+                        namespace = %config.namespace,
+                        lease_name = %config.lease_name,
+                        error_code = "leader-unclean-drain-fenced",
+                    );
+                    break;
+                }
                 probe_state.set_ready(true, true);
-                ensure_leader_task_started(&mut active_leader_task, leader_spawner.as_ref());
                 tracing::debug!(
                     event = "leader_renewed",
                     namespace = %config.namespace,
@@ -1440,6 +1472,17 @@ where
                 }
             }
         };
+
+        if had_unclean_drain {
+            probe_state.set_ready(false, false);
+            tracing::error!(
+                event = "leader_fenced_after_unclean_drain",
+                namespace = %config.namespace,
+                lease_name = %config.lease_name,
+                error_code = "leader-unclean-drain-fenced",
+            );
+            break;
+        }
 
         tokio::select! {
             biased;
@@ -1539,26 +1582,52 @@ where
     Ok(())
 }
 
-fn ensure_leader_task_started(
+/// Ensures the leader task is running when no unclean drain has occurred. Awaits any finished
+/// handle to distinguish a clean early exit (`Ok(())`, safe to respawn) from a supervisor panic
+/// (`Err(JoinError)`, sets `*had_unclean_drain = true` and refuses to spawn a second worker set).
+async fn ensure_leader_task_started(
     active: &mut Option<(watch::Sender<bool>, JoinHandle<()>)>,
     spawner: Option<&LeaderTaskSpawner>,
-) {
+    had_unclean_drain: &mut bool,
+) -> bool {
+    if *had_unclean_drain {
+        return false;
+    }
     if let Some((_, handle)) = active.as_ref() {
         if !handle.is_finished() {
-            return;
+            return true;
         }
-        // Reap unexpectedly terminated task so leadership renewal self-heals via respawn.
-        let _ = active.take();
-        tracing::warn!(
-            event = "leader_task_exited_unexpectedly",
-            task_id = LOCAL_OPERATIONAL_TASK_LABEL,
-        );
+        if let Some((stop_tx, finished_handle)) = active.take() {
+            drop(stop_tx);
+            match finished_handle.await {
+                Ok(()) => {
+                    // Clean early termination: self-heal via respawn on renewal.
+                    tracing::warn!(
+                        event = "leader_task_exited_unexpectedly",
+                        task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                    );
+                }
+                Err(_) => {
+                    // Supervisor panicked (may have left unjoined inner children): fence this
+                    // process so it never spawns a duplicate worker set or voluntarily releases
+                    // the Lease before TTL expires (`#131`).
+                    *had_unclean_drain = true;
+                    tracing::error!(
+                        event = "leader_task_panicked",
+                        task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                        error_code = "leader-supervisor-panic",
+                    );
+                    return false;
+                }
+            }
+        }
     }
     if let Some(spawn_fn) = spawner {
         let (stop_tx, stop_rx) = watch::channel(false);
         let handle = spawn_fn(stop_rx);
         *active = Some((stop_tx, handle));
     }
+    true
 }
 
 /// Signals the active leader task to stop and returns `true` iff it drained cleanly (either

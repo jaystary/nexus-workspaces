@@ -478,6 +478,9 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
                 scan += 1;
             }
             let line_is_blank = scan == len || is_yaml_line_break(bytes[scan]);
+            // In YAML 1.2 block scalars, leading tabs after spaces are literal scalar content
+            // (establishing auto-detected indentation), NOT empty/blank lines.
+            let block_line_is_empty = i == len || is_yaml_line_break(bytes[i]);
             let line_is_comment = !line_is_blank && bytes[scan] == b'#';
             let is_doc_marker = indent == 0
                 && (bytes[line_start..].starts_with(b"---")
@@ -487,7 +490,7 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
                     .is_none_or(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'));
 
             if block_scalar != BlockScalarState::None {
-                let still_in_block = if line_is_blank {
+                let still_in_block = if block_line_is_empty {
                     true
                 } else if is_doc_marker {
                     false
@@ -814,7 +817,7 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
                             b' ' | b'\t' | b'\r' | b'\n' | b',' | b'[' | b']' | b'{' | b'}'
                         )
                     });
-                    if just_closed_quote || next_is_flow_sep {
+                    if just_closed_quote || after_closed_quote || next_is_flow_sep {
                         bump_flow_token(&mut flow_tokens, line, col)?;
                         at_node_start = true;
                     } else {
@@ -904,9 +907,10 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
             continue;
         }
 
-        // Block-context indicators (`:`, `-`, `?`, `---`) that open a new node position.
+        // Block-context indicators (`:`, `-`, `?`, `---`, `...`) that open a new node position.
         if b == b':'
             && (just_closed_quote
+                || after_closed_quote
                 || bytes
                     .get(i + 1)
                     .is_none_or(|nb| matches!(nb, b' ' | b'\t' | b'\r' | b'\n')))
@@ -946,7 +950,7 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
         }
         if !seen_non_ws_on_line
             && current_line_indent == 0
-            && bytes[i..].starts_with(b"---")
+            && (bytes[i..].starts_with(b"---") || bytes[i..].starts_with(b"..."))
             && bytes
                 .get(i + 3)
                 .is_none_or(|nb| matches!(nb, b' ' | b'\t' | b'\r' | b'\n'))
@@ -1055,8 +1059,15 @@ fn parse_block_scalar_header(rest: &[u8]) -> Option<Option<usize>> {
 }
 
 /// Rejects leading `%YAML` or `%TAG` directives so documents cannot request YAML 1.1 semantics
-/// or declare custom tag handles (handling leading UTF-8 BOM and `\r` / `\r\n` / `\n` uniformly).
+/// or declare custom tag handles (handling leading UTF-8 BOM, `\r` / `\r\n` / `\n`, reserved `%...`
+/// directives in the preamble, and ASCII-only whitespace so Unicode scalars like `\u{00A0}%YAML`
+/// are never misclassified as directives).
 fn reject_yaml_directives(input: &str) -> Result<(), ModelError> {
+    fn is_directive_name(line: &str, name: &str) -> bool {
+        line.strip_prefix(name)
+            .is_some_and(|tail| tail.is_empty() || matches!(tail.as_bytes()[0], b' ' | b'\t'))
+    }
+
     let mut rest = input.strip_prefix('\u{FEFF}').unwrap_or(input);
     let mut line_num = 1usize;
     while !rest.is_empty() {
@@ -1074,25 +1085,36 @@ fn reject_yaml_directives(input: &str) -> Result<(), ModelError> {
             }
             None => (rest, ""),
         };
-        let trimmed = raw_line.trim_start_matches('\u{FEFF}').trim_start();
-        if !trimmed.is_empty() && !trimmed.starts_with('#') {
-            if trimmed.starts_with("%YAML") || trimmed.starts_with("%TAG") {
-                let kind = if trimmed.starts_with("%TAG") {
-                    StrictYamlErrorKind::TagForbidden
-                } else {
-                    StrictYamlErrorKind::Syntax
-                };
+        let line_no_bom = raw_line.trim_start_matches('\u{FEFF}');
+        let trimmed_ascii = line_no_bom.trim_start_matches([' ', '\t']);
+        if trimmed_ascii.is_empty() || trimmed_ascii.starts_with('#') {
+            line_num = line_num.saturating_add(1);
+            rest = next_rest;
+            continue;
+        }
+        if line_no_bom.starts_with('%') {
+            if is_directive_name(line_no_bom, "%YAML") {
                 return Err(yaml_err(
-                    kind,
+                    StrictYamlErrorKind::Syntax,
                     line_num,
                     1,
                     "YAML directives (%YAML / %TAG) are forbidden in strict YAML",
                 ));
             }
-            break;
+            if is_directive_name(line_no_bom, "%TAG") {
+                return Err(yaml_err(
+                    StrictYamlErrorKind::TagForbidden,
+                    line_num,
+                    1,
+                    "YAML directives (%YAML / %TAG) are forbidden in strict YAML",
+                ));
+            }
+            // Reserved directives (e.g. `%FOO bar`) can precede `%YAML` / `%TAG` in the preamble.
+            line_num = line_num.saturating_add(1);
+            rest = next_rest;
+            continue;
         }
-        line_num = line_num.saturating_add(1);
-        rest = next_rest;
+        break;
     }
     Ok(())
 }
@@ -2024,6 +2046,11 @@ stream:
                 "compact-seq-map-plain-scalar-sibling",
                 format!("- k: hello\n  sib: {over_flow}"),
             ),
+            ("leading-doc-end-marker", format!("...\n{over_flow}")),
+            (
+                "leading-doc-end-marker-comment",
+                format!("... # trailing comment\n{over_flow}"),
+            ),
         ] {
             assert_eq!(
                 prescan_flow_limits(&payload).unwrap_err().code(),
@@ -2037,7 +2064,8 @@ stream:
             );
         }
 
-        // Directives after BOM or bare `\r` line breaks must still be caught cleanly.
+        // Directives after BOM, bare `\r` line breaks, or reserved `%FOO` preamble directives
+        // must still be caught cleanly (`M6`).
         assert_eq!(
             parse_strict_yaml("\u{FEFF}%YAML 1.1\n---\na: 1\n")
                 .unwrap_err()
@@ -2046,6 +2074,18 @@ stream:
         );
         assert_eq!(
             parse_strict_yaml("#x\r%TAG ! tag:example.org,2026:\r---\na: 1\n")
+                .unwrap_err()
+                .code(),
+            "yaml-tag-forbidden"
+        );
+        assert_eq!(
+            parse_strict_yaml("%FOO bar\n%YAML 1.1\n---\na: 1\n")
+                .unwrap_err()
+                .code(),
+            "yaml-syntax-error"
+        );
+        assert_eq!(
+            parse_strict_yaml("%FOO bar\n%TAG ! tag:example.org,2026:\n---\na: 1\n")
                 .unwrap_err()
                 .code(),
             "yaml-tag-forbidden"
@@ -2118,6 +2158,33 @@ stream:
         let root_plain = format!("hello\n{deep_brackets}\n");
         let parsed_root = parse_strict_yaml(&root_plain).unwrap();
         assert_eq!(parsed_root, json!(format!("hello {deep_brackets}")));
+
+        // Flow mapping with space between quoted key and `:` followed by adjacent quoted value
+        // (`{"k" :"[[[[..."}`) is valid YAML 1.2 (`M4`).
+        let flow_space_colon = format!("{{\"k\" :\"{deep_brackets}\"}}");
+        let parsed_flow = parse_strict_yaml(&flow_space_colon).unwrap();
+        assert_eq!(parsed_flow["k"], json!(deep_brackets));
+
+        // Block scalars (`|` and `>`) whose first content line has leading spaces + tab
+        // establish auto-detected indentation from that tab line (`M5`).
+        let tab_literal = format!("a: |\n  \t\n    next\n  {deep_brackets}\n");
+        let parsed_tab_lit = parse_strict_yaml(&tab_literal).unwrap();
+        assert_eq!(
+            parsed_tab_lit["a"],
+            json!(format!("\t\n  next\n{deep_brackets}\n"))
+        );
+        let tab_folded = format!("a: >\n  \t\n    next\n  {deep_brackets}\n");
+        let parsed_tab_fold = parse_strict_yaml(&tab_folded).unwrap();
+        assert!(
+            parsed_tab_fold["a"]
+                .as_str()
+                .unwrap()
+                .contains(&deep_brackets)
+        );
+
+        // Leading non-ASCII whitespace before `%YAML` is a valid plain scalar, NOT a directive (`M6`).
+        let nbsp_scalar = parse_strict_yaml("\u{00A0}%YAML\n").unwrap();
+        assert_eq!(nbsp_scalar, json!("\u{00A0}%YAML"));
     }
 
     #[test]

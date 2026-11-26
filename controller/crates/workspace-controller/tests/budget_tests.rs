@@ -3521,14 +3521,46 @@ async fn budgets_absent_cleanup_propagates_quota_delete_failure_and_recovers_on_
     );
 
     // 2b. Standby `refresh_status_cache_readonly` while `budgets.yaml` is absent and the
-    //     suspend quota still exists MUST preserve `alpha`'s cached Suspended card (SF2).
+    //     suspend quota still exists MUST upgrade a lagging `Ok` card to `Suspended` AND
+    //     synthesize a `Suspended` card on a cold standby cache (`SF1`/`SF2`).
+    let mut lagging_card = cache.get(&alpha).unwrap();
+    lagging_card.state = BudgetState::Ok;
+    cache.insert(alpha.clone(), lagging_card);
     let standby_preserved = rec.refresh_status_cache_readonly(now_nov26).await.unwrap();
     assert_eq!(standby_preserved, 1);
     assert_eq!(
         cache.get(&alpha).unwrap().state,
         BudgetState::Suspended,
-        "standby read-only refresh must keep card while suspend quota remains persisted"
+        "standby read-only refresh must force Suspended state while suspend quota remains persisted"
     );
+
+    let cold_cache = BudgetStatusCache::new();
+    let cold_rec = BudgetReconciler::new(
+        {
+            let mut c = test_budget_config();
+            c.required = false;
+            c
+        },
+        MockCluster {
+            state: Arc::clone(&cluster),
+        },
+        MockGit {
+            state: Arc::clone(&git),
+        },
+        MockQuiesce {
+            state: Arc::clone(&quiesce_state),
+        },
+        cold_cache.clone(),
+    );
+    let cold_count = cold_rec
+        .refresh_status_cache_readonly(now_nov26)
+        .await
+        .unwrap();
+    assert_eq!(cold_count, 1);
+    let synth = cold_cache.get(&alpha).unwrap();
+    assert_eq!(synth.state, BudgetState::Suspended);
+    assert_eq!(synth.board_item, 17);
+    assert_eq!(synth.monthly_budget_cents, 100_000);
 
     // 2c. Detached stream whose absence cleanup fails MUST also preserve its cached card (SF2).
     cluster.lock().unwrap().streams[0].lifecycle = Lifecycle::Detached;
