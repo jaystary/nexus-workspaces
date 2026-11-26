@@ -678,6 +678,10 @@ spec:
               value: {{ required "installation.core.gateway.tokenLimitService.domain is required" $rls.domain | quote }}
             - name: WORKSPACE_CONTROLLER_BUDGET_INSTALLATION_TOKENS_PER_DAY
               value: {{ printf "%d" $instTokens | quote }}
+            {{- if eq (include "installation.hasInternalGateway" .) "true" }}
+            - name: WORKSPACE_CONTROLLER_BUDGET_INTERNAL_GATEWAY_NAME
+              value: {{ index $inst.core.gateway "internalGatewayName" | quote }}
+            {{- end }}
             {{- end }}
             {{- end }}
           livenessProbe:

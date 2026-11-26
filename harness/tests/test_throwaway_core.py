@@ -547,6 +547,7 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
         self.assertEqual(gate_classes.get("adapters/*/adapter.yaml"), 3)
         self.assertEqual(gate_classes.get("adapters/*/binding.json"), 2)
         self.assertEqual(gate_classes.get("adapters/*/keys.json"), 2)
+        self.assertEqual(gate_classes.get("schedulers/*/scheduler.yaml"), 3)
         rule_by_name = {r["name"]: r for r in kv["declarations"]["gate"]["rules"]["rules"]}
         self.assertIn("code-peer-approvals", rule_by_name)
         # Issue #119: a grant (the first delivery onto the empty bootstrap) passes with two

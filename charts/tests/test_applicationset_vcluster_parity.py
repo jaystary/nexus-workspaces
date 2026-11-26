@@ -683,6 +683,107 @@ class ApplicationSetVClusterParityTests(unittest.TestCase):
                     INSTALL.render_generated_application(appset, mut_inst, mut_stream, "lagerplanung.yaml")
                 self.assertIn(expected, str(ctx.exception))
 
+    def test_push_broker_applicationset_vcluster_values_exact_parity_and_offer_refusal(self) -> None:
+        nw_inst = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "installation.yaml").read_text(encoding="utf-8"))
+        s_doc = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "streams" / "lagerplanung.yaml").read_text(encoding="utf-8"))
+        td = nw_inst["installation"]["core"]["trustDomain"]
+        pb_stream = copy.deepcopy(s_doc)
+        pb_stream["stream"].update(
+            {
+                "name": "dokument-leser",
+                "runtime": "sandboxed",
+                "pool": "own",
+                "usesKernel": False,
+                "modelTokensPerDay": 0,
+                "offers": [],
+                "reaches": [],
+                "pushBroker": {
+                    "zeroEgress": True,
+                    "ingressPort": 8443,
+                    "allowedCallerNamespace": "adapter-doc-broker",
+                    "allowedCallerPodSelector": {"app.kubernetes.io/name": "binding-adapter"},
+                    "allowedCallerSpiffeIds": [f"spiffe://{td}/adapter/doc-broker"],
+                },
+            }
+        )
+        appset = render_appset_from_inst_dict(nw_inst, "par-push-broker")
+        appset_vc = self._assert_exact_parity(
+            case_label="nordwerk/push-broker-dokument-leser",
+            appset=appset,
+            inst_doc=nw_inst,
+            stream_doc=pb_stream,
+            stream_filename="dokument-leser.yaml",
+            run_boundary_audit=False,
+        )
+        self.assertNotIn("configMaps", appset_vc["sync"]["fromHost"])
+        self.assertEqual(appset_vc["networking"]["replicateServices"]["toHost"], [])
+        self.assertEqual(
+            [r["to"] for r in appset_vc["networking"]["replicateServices"]["fromHost"]],
+            ["kube-system/kube-dns"],
+        )
+        # MF5: Push-broker delivers ConfigMap/push-broker-authz natively inside the virtual cluster's
+        # `default` namespace via vCluster v0.38.0 `experimental.deploy.vcluster.manifests` while
+        # keeping `sync.fromHost.configMaps` omitted (W29 zero cluster-wide host ConfigMap RBAC).
+        self.assertEqual(list(self.vcluster_values_validator.iter_errors(appset_vc)), [])
+        vc_manifest_str = appset_vc["experimental"]["deploy"]["vcluster"]["manifests"]
+        vc_authz_cm = yaml.safe_load(vc_manifest_str)
+        self.assertEqual(vc_authz_cm["kind"], "ConfigMap")
+        self.assertEqual(vc_authz_cm["metadata"]["name"], "push-broker-authz")
+        self.assertEqual(vc_authz_cm["metadata"]["namespace"], "default")
+        self.assertEqual(
+            json.loads(vc_authz_cm["data"]["allowed-caller-spiffe-ids.json"]),
+            [f"spiffe://{td}/adapter/doc-broker"],
+        )
+        self.assertEqual(
+            json.loads(vc_authz_cm["data"]["profile.json"]),
+            {
+                "allowedCallerNamespace": "adapter-doc-broker",
+                "allowedCallerSpiffeIds": [f"spiffe://{td}/adapter/doc-broker"],
+                "ingressPort": 8443,
+                "zeroEgress": True,
+            },
+        )
+
+        # MF6: explicit `pushBroker: null` MUST fail closed in ApplicationSet templatePatch
+        # (where Argo CD Git files generator preserves null keys; Helm CoalesceTables strips null
+        # keys before template execution while JSON Schema & workspace-controller reject null).
+        bad_null_pb = copy.deepcopy(pb_stream)
+        bad_null_pb["stream"]["pushBroker"] = None
+        with self.assertRaises(RuntimeError) as ctx_null:
+            INSTALL.render_generated_application(appset, nw_inst, bad_null_pb, "dokument-leser.yaml")
+        self.assertIn("must be a non-empty mapping", str(ctx_null.exception))
+
+        # MF6: malformed/empty/non-map pushBroker and every invalid pushBroker field MUST fail closed
+        # across BOTH ApplicationSet templatePatch AND charts/vcluster-values!
+        for bad_label, mut, expected_msg in (
+            ("offers", lambda d: d["stream"].__setitem__("offers", [{"namespace": "default", "service": "doc", "port": 8443}]), "forbids stream.offers"),
+            ("runtime-default", lambda d: d["stream"].__setitem__("runtime", "default"), 'requires stream.runtime == "sandboxed"'),
+            ("uses-kernel-true", lambda d: d["stream"].__setitem__("usesKernel", True), "requires stream.usesKernel == false"),
+            ("nonzero-tokens", lambda d: d["stream"].__setitem__("modelTokensPerDay", 500), "requires stream.modelTokensPerDay == 0"),
+            ("zero-egress-false", lambda d: d["stream"]["pushBroker"].__setitem__("zeroEgress", False), "pushBroker.zeroEgress must be true"),
+            ("pushbroker-empty", lambda d: d["stream"].__setitem__("pushBroker", {}), "must be a non-empty mapping"),
+            ("pushbroker-string", lambda d: d["stream"].__setitem__("pushBroker", "invalid"), "must be a non-empty mapping"),
+            ("pushbroker-list", lambda d: d["stream"].__setitem__("pushBroker", ["invalid"]), "must be a non-empty mapping"),
+            ("pushbroker-unknown-key", lambda d: d["stream"]["pushBroker"].__setitem__("extra", 1), "unexpected property"),
+            ("bad-port-zero", lambda d: d["stream"]["pushBroker"].__setitem__("ingressPort", 0), "ingressPort must be in 1..65535"),
+            ("bad-port-string", lambda d: d["stream"]["pushBroker"].__setitem__("ingressPort", "8443"), "ingressPort must be an integer"),
+            ("bad-caller-ns-stream", lambda d: d["stream"]["pushBroker"].__setitem__("allowedCallerNamespace", "stream-evil"), "must not start with stream-"),
+            ("bad-selector-cilium", lambda d: d["stream"]["pushBroker"].__setitem__("allowedCallerPodSelector", {"io.cilium.k8s.policy.cluster": "x"}), "forbids reserved Kubernetes/Cilium"),
+            ("bad-selector-k8s", lambda d: d["stream"]["pushBroker"].__setitem__("allowedCallerPodSelector", {"io.kubernetes.pod.namespace": "x"}), "forbids reserved Kubernetes/Cilium"),
+            ("bad-spiffe-stream-mixedcase", lambda d: d["stream"]["pushBroker"].__setitem__("allowedCallerSpiffeIds", [f"spiffe://{td}/StReAm/evil"]), "must not name a /stream/* identity"),
+            ("bad-spiffe-foreign-td", lambda d: d["stream"]["pushBroker"].__setitem__("allowedCallerSpiffeIds", ["spiffe://evil.example.net/adapter/x"]), "must lie under"),
+            ("bad-spiffe-duplicate", lambda d: d["stream"]["pushBroker"].__setitem__("allowedCallerSpiffeIds", [f"spiffe://{td}/adapter/a", f"spiffe://{td}/adapter/a"]), "duplicate"),
+        ):
+            with self.subTest(bad_pb=bad_label):
+                bad_pb = copy.deepcopy(pb_stream)
+                mut(bad_pb)
+                with self.assertRaises(RuntimeError) as ctx_as:
+                    INSTALL.render_generated_application(appset, nw_inst, bad_pb, "dokument-leser.yaml")
+                self.assertIn(expected_msg, str(ctx_as.exception))
+                with self.assertRaises((RuntimeError, AssertionError)) as ctx_vc:
+                    render_vcluster_values_from_dicts(nw_inst, bad_pb)
+                self.assertIn(expected_msg, str(ctx_vc.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

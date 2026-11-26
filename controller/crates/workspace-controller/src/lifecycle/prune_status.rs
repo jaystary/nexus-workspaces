@@ -1,6 +1,6 @@
 //! Read-only detached prune-status reporter (`SPEC.md` §§4.6, 5.6; `W36`).
 //!
-//! Feature: WS7
+//! Feature: WS7, WS-ENT-4
 //!
 //! Before a `detached` Stream's deletion pull request can pass Gate (`WS8a`/`WS8b`), every
 //! cluster-scoped, cross-namespace, and external object belonging to the Stream (`NodePool`,
@@ -660,27 +660,45 @@ impl DetachedPruneInspector for KubeDetachedPruneInspector {
         //    (`spire_enabled() == false`, no `installation.core`), no gateway exists to prune.
         if !self.gateway_resources.is_empty() {
             let gw_route_name = format!("workspace-stream-{}-models", stream.as_str());
+            let gw_internal_route_name = format!("workspace-internal-{}-models", stream.as_str());
             let gw_policy_name = format!("workspace-stream-{}", stream.as_str());
+            let gw_internal_policy_name = format!("workspace-internal-stream-{}", stream.as_str());
             let gw_hosted_deny_name = format!("workspace-{}-hosted-deny", stream.as_str());
+            let gw_internal_hosted_deny_name =
+                format!("workspace-internal-deny-{}", stream.as_str());
             let gw_budget_policy_name = format!("workspace-budget-stream-{}", stream.as_str());
+            let gw_internal_budget_policy_name =
+                format!("workspace-budget-internal-{}", stream.as_str());
             for gw in &self.gateway_resources {
                 let gw_gvk = GroupVersionKind::gvk(&gw.group, &gw.version, &gw.kind);
                 let candidate_names: Vec<&str> = match gw.kind.as_str() {
                     "HTTPRoute" => {
-                        vec![gw_route_name.as_str(), stream_ns.as_str(), stream.as_str()]
+                        vec![
+                            gw_route_name.as_str(),
+                            gw_internal_route_name.as_str(),
+                            stream_ns.as_str(),
+                            stream.as_str(),
+                        ]
                     }
                     "AgentgatewayPolicy" => vec![
                         gw_policy_name.as_str(),
+                        gw_internal_policy_name.as_str(),
                         gw_hosted_deny_name.as_str(),
+                        gw_internal_hosted_deny_name.as_str(),
                         gw_budget_policy_name.as_str(),
+                        gw_internal_budget_policy_name.as_str(),
                         stream_ns.as_str(),
                         stream.as_str(),
                     ],
                     _ => vec![
                         gw_route_name.as_str(),
+                        gw_internal_route_name.as_str(),
                         gw_policy_name.as_str(),
+                        gw_internal_policy_name.as_str(),
                         gw_hosted_deny_name.as_str(),
+                        gw_internal_hosted_deny_name.as_str(),
                         gw_budget_policy_name.as_str(),
+                        gw_internal_budget_policy_name.as_str(),
                         stream_ns.as_str(),
                         stream.as_str(),
                     ],

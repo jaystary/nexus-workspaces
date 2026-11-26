@@ -1,0 +1,182 @@
+{{- /*
+Feature: WS-ENT-3
+Argo CD ApplicationSet joining installation.yaml and per-scheduler schedulers/<name>/scheduler.yaml
+declarations via a Matrix of two Git files generators (`installationFile` + `schedulerFile`),
+`goTemplate: true`, `missingkey=error`, `preserveResourcesOnDeletion: false`, and `Application/scheduler-<name>`
+rendering (`SPEC.md` section 8.6, W6). Rendered strictly when `installation.core` and
+`installation.core.schedulerRuntime` are configured (staying present across the 2-step retire while
+`schedulers: []` prunes the last disabled scheduler cleanly); completely omitted with zero drift otherwise.
+*/ -}}
+{{- if eq (include "installation.hasSchedulerRuntime" .) "true" }}
+{{- $deliveryNs := required "installation.delivery.namespace is required" .Values.installation.delivery.namespace -}}
+{{- $declRepo := required "installation.git.declarationRepo is required" .Values.installation.git.declarationRepo -}}
+{{- $revision := include "installation.declarationRevision" . -}}
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: {{ include "installation.schedulersApplicationSetName" . | quote }}
+  namespace: {{ $deliveryNs | quote }}
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+spec:
+  goTemplate: true
+  goTemplateOptions:
+    - missingkey=error
+  syncPolicy:
+    preserveResourcesOnDeletion: false
+  generators:
+    - matrix:
+        generators:
+          - git:
+              repoURL: {{ $declRepo | quote }}
+              revision: {{ $revision | quote }}
+              pathParamPrefix: installationFile
+              files:
+                - path: installation.yaml
+          - git:
+              repoURL: {{ $declRepo | quote }}
+              revision: {{ $revision | quote }}
+              pathParamPrefix: schedulerFile
+              files:
+                - path: "schedulers/*/scheduler.yaml"
+  template:
+    metadata:
+      name: {{`'scheduler-{{ .scheduler.name }}'`}}
+      namespace: {{ $deliveryNs | quote }}
+      labels:
+        {{`'{{ .installation.labelPrefix }}/installation': '{{ .installation.name }}'`}}
+        {{`'{{ .installation.labelPrefix }}/scheduler': '{{ .scheduler.name }}'`}}
+        app.kubernetes.io/part-of: workspace-layer
+    spec:
+      project: {{ include "installation.hostProjectName" . | quote }}
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: {{`'scheduler-{{ .scheduler.name }}'`}}
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+  templatePatch: |
+{{`    {{- if ne .schedulerFile.path.filename "scheduler.yaml" -}}
+      {{- fail (printf "scheduler file %q must be named scheduler.yaml" .schedulerFile.path.filename) -}}
+    {{- end -}}
+    {{- if not (regexMatch "^[a-z]([a-z0-9-]{0,43}[a-z0-9])?$" .scheduler.name) -}}
+      {{- fail (printf "invalid scheduler.name %q (must be a 1..=45 char RFC 1035 label)" .scheduler.name) -}}
+    {{- end -}}
+    {{- if ne .schedulerFile.path.basename .scheduler.name -}}
+      {{- fail (printf "scheduler directory %q does not match scheduler.name %q" .schedulerFile.path.basename .scheduler.name) -}}
+    {{- end -}}
+    {{- if ne .schedulerFile.path.path (printf "schedulers/%s" .scheduler.name) -}}
+      {{- fail (printf "scheduler path %q must equal schedulers/%s" .schedulerFile.path.path .scheduler.name) -}}
+    {{- end -}}
+    {{- if not (hasKey .installation "core") -}}
+      {{- fail "installation.core is required for workspace-schedulers" -}}
+    {{- end -}}
+    {{- $coreVal := index .installation "core" -}}
+    {{- if or (eq $coreVal nil) (ne (printf "%T" $coreVal) "map[string]interface {}") (not (hasKey $coreVal "schedulerRuntime")) (not (hasKey $coreVal "schedulers")) -}}
+      {{- fail "installation.core.schedulerRuntime and installation.core.schedulers are required for workspace-schedulers" -}}
+    {{- end -}}
+    {{- $rt := index $coreVal "schedulerRuntime" -}}
+    {{- $chartRef := index $rt "schedulerChart" -}}
+    {{- if not (regexMatch "^oci://.+:[^:/]+@sha256:[0-9a-f]{64}$" $chartRef) -}}
+      {{- fail (printf "installation.core.schedulerRuntime.schedulerChart must be oci://<repo>:<ver>@sha256:<64-hex>, got %q" $chartRef) -}}
+    {{- end -}}
+    {{- $chartDigest := regexReplaceAll "^.*@(sha256:[0-9a-f]{64})$" $chartRef "$1" -}}
+    {{- if eq $chartDigest "sha256:0000000000000000000000000000000000000000000000000000000000000000" -}}
+      {{- fail "installation.core.schedulerRuntime.schedulerChart digest must be non-zero" -}}
+    {{- end -}}
+    {{- $chartRepoURL := regexReplaceAll ":[^:/]+@sha256:[0-9a-f]{64}$" $chartRef "" -}}
+    {{- $schedName := .scheduler.name -}}
+    {{- $declared := false -}}
+    {{- $declEntry := dict -}}
+    {{- range $entry := (index $coreVal "schedulers") -}}
+      {{- if eq (index $entry "name") $schedName -}}
+        {{- $declared = true -}}
+        {{- $declEntry = $entry -}}
+      {{- end -}}
+    {{- end -}}
+    {{- if not $declared -}}
+      {{- fail (printf "scheduler %q is not declared in installation.core.schedulers[]" .scheduler.name) -}}
+    {{- end -}}
+    {{- $lifecycle := "active" -}}
+    {{- if hasKey $declEntry "lifecycle" -}}
+      {{- $lifecycle = index $declEntry "lifecycle" -}}
+    {{- end -}}
+    {{- if and (ne $lifecycle "active") (ne $lifecycle "disabled") -}}
+      {{- fail (printf "invalid scheduler lifecycle %q (expected active or disabled)" $lifecycle) -}}
+    {{- end -}}
+    {{- $runAsUser := 65532 -}}
+    {{- if hasKey .scheduler "runAsUser" -}}
+      {{- $rawUid := index .scheduler "runAsUser" -}}
+      {{- if ne $rawUid nil -}}
+        {{- $runAsUser = int $rawUid -}}
+      {{- end -}}
+    {{- end -}}
+    {{- $intervalSeconds := 60 -}}
+    {{- if hasKey .scheduler "intervalSeconds" -}}
+      {{- $rawInt := index .scheduler "intervalSeconds" -}}
+      {{- if ne $rawInt nil -}}
+        {{- $intervalSeconds = int $rawInt -}}
+      {{- end -}}
+    {{- end -}}
+    {{- $schedTols := list -}}
+    {{- if hasKey $rt "tolerations" -}}
+      {{- $schedTols = index $rt "tolerations" -}}
+    {{- end -}}
+    spec:
+      sources:
+        - repoURL: {{ $chartRepoURL | quote }}
+          path: .
+          targetRevision: {{ $chartDigest | quote }}
+          helm:
+            releaseName: {{ .scheduler.name | quote }}
+            valuesObject:
+              schema: workspaces/v1
+              installation:
+                name: {{ .installation.name | quote }}
+                labelPrefix: {{ .installation.labelPrefix | quote }}
+                registry:
+                  url: {{ .installation.registry.url | quote }}
+                host:
+                  cniPolicyKind: {{ .installation.host.cniPolicyKind | quote }}
+                  dns:
+                    namespace: {{ .installation.host.dns.namespace | quote }}
+                    podSelector: {{- .installation.host.dns.podSelector | toYaml | nindent 18 }}
+                    port: {{ int .installation.host.dns.port }}
+                pools:
+                  controlPlane:
+                    nodeSelector: {{- .installation.pools.controlPlane.nodeSelector | toYaml | nindent 18 }}
+                  shared:
+                    nodeSelector: {{- .installation.pools.shared.nodeSelector | toYaml | nindent 18 }}
+                core:
+                  kernel:
+                    service: {{ .installation.core.kernel.service | quote }}
+                    port: {{ int .installation.core.kernel.port }}
+                    podSelector: {{- .installation.core.kernel.podSelector | toYaml | nindent 18 }}
+                  trustDomain: {{ .installation.core.trustDomain | quote }}
+                  kernelSpiffeId: {{ .installation.core.kernelSpiffeId | quote }}
+              scheduler:
+                name: {{ .scheduler.name | quote }}
+                lifecycle: {{ $lifecycle | quote }}
+                image: {{ .scheduler.image | quote }}
+                spiffeHelperImage: {{ $rt.spiffeHelperImage | quote }}
+                podSecurityVersion: {{ $rt.podSecurityVersion | quote }}
+                replicas: {{ int .scheduler.replicas }}
+                runAsUser: {{ $runAsUser }}
+                intervalSeconds: {{ $intervalSeconds }}
+                nodeSelector: {{- $rt.nodeSelector | toYaml | nindent 14 }}
+                tolerations: {{- $schedTols | toYaml | nindent 14 }}
+                bindings: {{- (index $declEntry "bindings") | toYaml | nindent 14 }}
+                startCapabilities: {{- (index $declEntry "startCapabilities") | toYaml | nindent 14 }}
+                adapters: {{- (index $declEntry "adapters") | toYaml | nindent 14 }}
+                resources:
+                  requests:
+                    cpu: {{ .scheduler.resources.requests.cpu | quote }}
+                    memory: {{ .scheduler.resources.requests.memory | quote }}
+                    ephemeralStorage: {{ .scheduler.resources.requests.ephemeralStorage | quote }}
+                  limits:
+                    cpu: {{ .scheduler.resources.limits.cpu | quote }}
+                    memory: {{ .scheduler.resources.limits.memory | quote }}
+                    ephemeralStorage: {{ .scheduler.resources.limits.ephemeralStorage | quote }}
+`}}
+{{- end }}

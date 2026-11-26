@@ -1,0 +1,30 @@
+{{- /* Feature: WS-ENT-3 */ -}}
+{{- /* Active-only ConfigMaps for spiffe-helper and scheduler runtime + Layer-2 kernel overlay (SPEC.md section 8.6). */ -}}
+{{- include "scheduler.requireInputs" . -}}
+{{- if eq .Values.scheduler.lifecycle "active" }}
+{{- $ns := include "scheduler.namespace" . -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: scheduler-spiffe-helper
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "scheduler.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: scheduler
+data:
+  helper.conf: |
+{{- include "scheduler.spiffeHelperConf" . | nindent 4 }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: scheduler-config
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "scheduler.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: scheduler
+data:
+  config.json: {{ include "scheduler.configJson" . | quote }}
+  installation-calls.json: {{ include "scheduler.installationCallsJson" . | quote }}
+  installation-authority.json: {{ include "scheduler.installationAuthorityJson" . | quote }}
+{{- end }}

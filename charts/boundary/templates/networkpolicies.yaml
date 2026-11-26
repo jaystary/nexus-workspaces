@@ -1,5 +1,5 @@
-{{- /* Feature: WS1c */ -}}
-{{- /* SPEC.md section 5.2 and W7/W20/W32/U8/U9/U19: default deny-all and explicit allow-list NetworkPolicies + CiliumNetworkPolicy. */ -}}
+{{- /* Feature: WS1c, WS-ENT-4 */ -}}
+{{- /* SPEC.md sections 5.2, 8.7 and W7/W20/W32/U8/U9/U19: default deny-all and explicit allow-list NetworkPolicies + CiliumNetworkPolicy (including optional zero-egress sandboxed push-broker isolation profile). */ -}}
 {{- include "boundary.requireInputs" . -}}
 {{- if eq (include "boundary.includeStream" .) "true" }}
 {{- $inst := .Values.installation -}}
@@ -51,6 +51,99 @@
 {{- if and (not $hasIdentityCidrs) (not (and $hasIdentityService $hasIdentityPodSelector)) -}}
 {{- fail "installation.identity must specify either service+podSelector or egressCidrs" -}}
 {{- end -}}
+{{- $isZeroEgressPushBroker := false -}}
+{{- $pushBroker := dict -}}
+{{- $pbCallerNs := "" -}}
+{{- $pbCallerSel := dict -}}
+{{- $pbIngressPort := int64 0 -}}
+{{- $pbSpiffeIds := list -}}
+{{- if hasKey $stream "pushBroker" -}}
+  {{- $rawPb := index $stream "pushBroker" -}}
+  {{- if or (not (kindIs "map" $rawPb)) (empty $rawPb) -}}
+    {{- fail "stream.pushBroker must be a non-empty mapping when present" -}}
+  {{- end -}}
+  {{- range $pbk, $_ := $rawPb -}}
+    {{- if not (has $pbk (list "zeroEgress" "ingressPort" "allowedCallerNamespace" "allowedCallerPodSelector" "allowedCallerSpiffeIds")) -}}
+      {{- fail (printf "stream.pushBroker contains unexpected property %q (SPEC.md section 8.7)" $pbk) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if ne (index $rawPb "zeroEgress") true -}}
+    {{- fail "stream.pushBroker.zeroEgress must be true" -}}
+  {{- end -}}
+  {{- if ne (toString ($stream.runtime | default "")) "sandboxed" -}}
+    {{- fail "stream.pushBroker zero-egress profile requires stream.runtime: sandboxed (SPEC.md section 8.7)" -}}
+  {{- end -}}
+  {{- if eq ($stream.usesKernel | default false) true -}}
+    {{- fail "stream.pushBroker zero-egress profile requires stream.usesKernel: false (SPEC.md section 8.7)" -}}
+  {{- end -}}
+  {{- if ne (int64 ($stream.modelTokensPerDay | default 0)) 0 -}}
+    {{- fail "stream.pushBroker zero-egress profile requires stream.modelTokensPerDay: 0 (SPEC.md section 8.7)" -}}
+  {{- end -}}
+  {{- if gt (len ($stream.offers | default list)) 0 -}}
+    {{- fail "stream.pushBroker zero-egress profile forbids stream.offers (SPEC.md section 8.7)" -}}
+  {{- end -}}
+  {{- if gt (len ($stream.reaches | default list)) 0 -}}
+    {{- fail "stream.pushBroker zero-egress profile forbids stream.reaches (SPEC.md section 8.7)" -}}
+  {{- end -}}
+  {{- if gt (len ($stream.applications | default list)) 0 -}}
+    {{- fail "stream.pushBroker zero-egress profile forbids stream.applications (SPEC.md section 8.7)" -}}
+  {{- end -}}
+  {{- $rawPort := index $rawPb "ingressPort" -}}
+  {{- if or (kindIs "invalid" $rawPort) (kindIs "bool" $rawPort) (kindIs "string" $rawPort) (kindIs "map" $rawPort) (kindIs "slice" $rawPort) -}}
+    {{- fail (printf "stream.pushBroker.ingressPort must be an integer in 1..65535, got %v" $rawPort) -}}
+  {{- end -}}
+  {{- $pbIngressPort = int64 $rawPort -}}
+  {{- if or (ne (float64 $pbIngressPort) (float64 $rawPort)) (lt $pbIngressPort 1) (gt $pbIngressPort 65535) -}}
+    {{- fail (printf "stream.pushBroker.ingressPort must be in 1..65535, got %v" $rawPort) -}}
+  {{- end -}}
+  {{- $pbCallerNs = required "stream.pushBroker.allowedCallerNamespace is required" (index $rawPb "allowedCallerNamespace") -}}
+  {{- include "boundary.validateDnsLabel" (dict "name" "stream.pushBroker.allowedCallerNamespace" "value" $pbCallerNs) -}}
+  {{- if hasPrefix "stream-" $pbCallerNs -}}
+    {{- fail (printf "stream.pushBroker.allowedCallerNamespace %q must not start with stream-" $pbCallerNs) -}}
+  {{- end -}}
+  {{- $pbCallerSel = required "stream.pushBroker.allowedCallerPodSelector is required" (index $rawPb "allowedCallerPodSelector") -}}
+  {{- if or (not (kindIs "map" $pbCallerSel)) (eq (len $pbCallerSel) 0) -}}
+    {{- fail "stream.pushBroker.allowedCallerPodSelector must be a non-empty label map" -}}
+  {{- end -}}
+  {{- range $k, $v := $pbCallerSel -}}
+    {{- if or (gt (len $k) 317) (not (regexMatch "^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*/)?[A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$" $k)) -}}
+      {{- fail (printf "stream.pushBroker.allowedCallerPodSelector contains invalid Kubernetes label key %q" $k) -}}
+    {{- end -}}
+    {{- if or (hasPrefix "io.kubernetes." $k) (hasPrefix "io.cilium." $k) -}}
+      {{- fail (printf "stream.pushBroker.allowedCallerPodSelector forbids reserved Kubernetes/Cilium identity key %q" $k) -}}
+    {{- end -}}
+    {{- if or (not (kindIs "string" $v)) (gt (len $v) 63) (not (regexMatch "^([A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?)?$" $v)) -}}
+      {{- fail (printf "stream.pushBroker.allowedCallerPodSelector[%q] contains invalid Kubernetes label value %q" $k $v) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $rawIds := required "stream.pushBroker.allowedCallerSpiffeIds is required" (index $rawPb "allowedCallerSpiffeIds") -}}
+  {{- if or (not (kindIs "slice" $rawIds)) (eq (len $rawIds) 0) (gt (len $rawIds) 16) -}}
+    {{- fail "stream.pushBroker.allowedCallerSpiffeIds must contain 1..=16 unique SPIFFE IDs" -}}
+  {{- end -}}
+  {{- $seenIds := dict -}}
+  {{- range $idx, $sid := $rawIds -}}
+    {{- if or (not (kindIs "string" $sid)) (not (regexMatch "^spiffe://[a-z0-9]([a-z0-9._-]{0,253}[a-z0-9])?(/[A-Za-z0-9._-]+)+$" $sid)) (regexMatch "/\\.{1,2}(/|$)" $sid) -}}
+      {{- fail (printf "stream.pushBroker.allowedCallerSpiffeIds[%d] must be a valid SPIFFE ID without dot segments, got %v" $idx $sid) -}}
+    {{- end -}}
+    {{- if $hasCore -}}
+      {{- $tdPrefix := printf "spiffe://%s/" $inst.core.trustDomain -}}
+      {{- if not (hasPrefix $tdPrefix $sid) -}}
+        {{- fail (printf "stream.pushBroker.allowedCallerSpiffeIds[%d] (%q) must lie under %s" $idx $sid $tdPrefix) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- if regexMatch "(?i)^spiffe://[^/]+/stream(/|$)" $sid -}}
+      {{- fail (printf "stream.pushBroker.allowedCallerSpiffeIds[%d] (%q) must not name a /stream/* identity" $idx $sid) -}}
+    {{- end -}}
+    {{- if hasKey $seenIds $sid -}}
+      {{- fail (printf "stream.pushBroker.allowedCallerSpiffeIds contains duplicate entry %q" $sid) -}}
+    {{- end -}}
+    {{- $_ := set $seenIds $sid true -}}
+    {{- $pbSpiffeIds = append $pbSpiffeIds $sid -}}
+  {{- end -}}
+  {{- $pbSpiffeIds = $pbSpiffeIds | sortAlpha -}}
+  {{- $pushBroker = $rawPb -}}
+  {{- $isZeroEgressPushBroker = true -}}
+{{- end -}}
 ---
 # 0. Default deny-all ingress and egress for every pod in stream-<name>.
 apiVersion: networking.k8s.io/v1
@@ -65,6 +158,77 @@ spec:
   policyTypes:
     - Ingress
     - Egress
+{{- if $isZeroEgressPushBroker }}
+---
+# 1. Zero-egress push-broker workload ingress strictly from authorized broker namespace/podSelector on single TCP ingressPort (SPEC.md section 8.7).
+# ZERO workload egress rules and ZERO workload DNS rules are rendered in this profile.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-push-broker-ingress
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: push-broker-isolation
+spec:
+  podSelector:
+    matchLabels:
+      vcluster.loft.sh/managed-by: {{ $release | quote }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $pbCallerNs | quote }}
+          podSelector:
+            matchLabels:
+              {{- range $k := keys $pbCallerSel | sortAlpha }}
+              {{ $k | quote }}: {{ index $pbCallerSel $k | quote }}
+              {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ printf "%d" $pbIngressPort }}
+---
+# 2. CiliumNetworkPolicy enforcing zero workload egress (empty egress list, zero DNS) and broker-only ingress (SPEC.md section 8.7).
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: allow-push-broker-isolation
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: push-broker-isolation
+spec:
+  endpointSelector:
+    matchLabels:
+      vcluster.loft.sh/managed-by: {{ $release | quote }}
+  ingress:
+    - fromEndpoints:
+        - matchLabels:
+            "k8s:io.kubernetes.pod.namespace": {{ $pbCallerNs | quote }}
+            {{- range $k := keys $pbCallerSel | sortAlpha }}
+            {{ printf "k8s:%s" $k | quote }}: {{ index $pbCallerSel $k | quote }}
+            {{- end }}
+      toPorts:
+        - ports:
+            - port: {{ printf "%d" $pbIngressPort | quote }}
+              protocol: TCP
+  egress: []
+---
+# 3. SPIFFE ID allowlist ConfigMap for zero-egress push-broker mTLS caller verification (SPEC.md section 8.7).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: push-broker-authz
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: push-broker-isolation
+data:
+  allowed-caller-spiffe-ids.json: {{ $pbSpiffeIds | toJson | quote }}
+  profile.json: {{ dict "zeroEgress" true "ingressPort" $pbIngressPort "allowedCallerNamespace" $pbCallerNs "allowedCallerSpiffeIds" $pbSpiffeIds | toJson | quote }}
+{{- else }}
 ---
 # 1. Workload pods <-> workload pods within the same Stream.
 apiVersion: networking.k8s.io/v1
@@ -118,6 +282,7 @@ spec:
       ports:
         - protocol: TCP
           port: 8443
+{{- end }}
 ---
 # 3a. Control plane -> same-Stream workload pods (webhooks and aggregated APIs, U19).
 apiVersion: networking.k8s.io/v1
@@ -142,6 +307,7 @@ spec:
         - podSelector:
             matchLabels:
               vcluster.loft.sh/managed-by: {{ $release | quote }}
+{{- if not $isZeroEgressPushBroker }}
 ---
 # 3b. Workload pods <- own control plane (webhooks and aggregated APIs, U19).
 apiVersion: networking.k8s.io/v1
@@ -166,6 +332,8 @@ spec:
             matchExpressions:
               - key: vcluster.loft.sh/managed-by
                 operator: DoesNotExist
+{{- end }}
+{{- if not $isZeroEgressPushBroker }}
 ---
 # 4a. Workload pods -> own host-side CoreDNS (port 1053 UDP/TCP only, U9, U19).
 apiVersion: networking.k8s.io/v1
@@ -224,6 +392,7 @@ spec:
           port: 1053
         - protocol: TCP
           port: 1053
+{{- end }}
 ---
 # 5. Host-side CoreDNS -> own control plane API port and host.dns (solely to resolve vc-<name>.stream-<name>.svc, U9).
 apiVersion: networking.k8s.io/v1
@@ -267,7 +436,7 @@ spec:
           port: {{ $inst.host.dns.port }}
         - protocol: TCP
           port: {{ $inst.host.dns.port }}
-{{- if $hasCore }}
+{{- if and $hasCore (not $isZeroEgressPushBroker) }}
 {{- $gatewayNs := include "boundary.serviceNamespace" $inst.core.gateway.service }}
 {{- $telemetryNs := include "boundary.serviceNamespace" $inst.core.telemetry.service }}
 ---
@@ -320,6 +489,7 @@ spec:
           port: {{ $inst.core.kernel.port }}
     {{- end }}
 {{- end }}
+{{- if not $isZeroEgressPushBroker }}
 {{- range $offer := ($stream.offers | default list) }}
 ---
 # 9a. Cross-Stream offer ingress narrowed to vcluster.loft.sh/namespace: {{ $offer.namespace }} (U3).
@@ -352,7 +522,8 @@ spec:
         - protocol: TCP
           port: {{ $offer.port }}
 {{- end }}
-{{- if gt (len ($stream.reaches | default list)) 0 }}
+{{- end }}
+{{- if and (not $isZeroEgressPushBroker) (gt (len ($stream.reaches | default list)) 0) }}
 ---
 # 9b. Cross-Stream reaches egress from workload pods to declared target Streams and ports.
 apiVersion: networking.k8s.io/v1
@@ -571,9 +742,11 @@ spec:
     - Ingress
   ingress:
     - from:
+        {{- if not $isZeroEgressPushBroker }}
         - podSelector:
             matchLabels:
               vcluster.loft.sh/managed-by: {{ $release | quote }}
+        {{- end }}
         - podSelector:
             matchLabels:
               app.kubernetes.io/name: coredns

@@ -106,6 +106,55 @@ spec:
       ports:
         - protocol: TCP
           port: {{ int64 $ad.port }}
+{{- $schedCallers := list -}}
+{{- if and (hasKey $inst.core "schedulers") (kindIs "slice" (index $inst.core "schedulers")) -}}
+  {{- range $sc := (index $inst.core "schedulers") -}}
+    {{- if and (kindIs "map" $sc) (eq (toString ($sc.lifecycle | default "active")) "active") (hasKey $sc "adapters") (kindIs "slice" $sc.adapters) -}}
+      {{- range $t := $sc.adapters -}}
+        {{- if and (kindIs "map" $t) (eq (toString $t.name) (toString $ad.name)) (eq (int64 $t.port) (int64 $ad.port)) -}}
+          {{- $schedCallers = append $schedCallers (toString $sc.name) -}}
+        {{- end -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- $schedCallers = uniq $schedCallers | sortAlpha -}}
+{{- if gt (len $schedCallers) 0 }}
+---
+# 1b. binding-adapter ingress from declared active non-stream schedulers targeting this adapter on TCP adapter.port (SPEC.md section 8.6).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-scheduler-ingress
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "adapter.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: binding-adapter
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: binding-adapter
+      app.kubernetes.io/instance: {{ $ad.name | quote }}
+      {{ printf "%s/adapter" $prefix | quote }}: {{ $ad.name | quote }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        {{- range $scName := $schedCallers }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ printf "scheduler-%s" $scName | quote }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: scheduler
+              app.kubernetes.io/instance: {{ $scName | quote }}
+              {{ printf "%s/installation" $prefix | quote }}: {{ $inst.name | quote }}
+              {{ printf "%s/scheduler" $prefix | quote }}: {{ $scName | quote }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ int64 $ad.port }}
+{{- end }}
 ---
 {{- if eq $kind "reference-pg" }}
 # 2. binding-adapter egress solely to same-namespace reference-pg-db on single TCP databaseTarget.port (zero cross-namespace egress, zero L4 DNS).

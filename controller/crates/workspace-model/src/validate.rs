@@ -1,6 +1,6 @@
-//! Deterministic cross-file and PR-diff declaration validator (`SPEC.md` §§4.1–4.3, 4.6, 5.7, 8.4, 8.5, 10.3, 12).
+//! Deterministic cross-file and PR-diff declaration validator (`SPEC.md` §§4.1–4.3, 4.6, 5.7, 8.4–8.7, 10.3, 12).
 //!
-//! Feature: WS4b, WS-ENT-2, WS-ENT-1, WS-COST-6
+//! Feature: WS4b, WS-ENT-2, WS-ENT-1, WS-ENT-3, WS-ENT-4, WS-COST-6
 //!
 //! Pure offline validation over `base` and `head` declaration snapshots with zero Kubernetes,
 //! filesystem, or network dependencies. Enforces `W2`, `W6`, `W10`, `W15`, `W31`, `W34`, `W35`,
@@ -17,7 +17,7 @@ use crate::declarations::{
     CANONICAL_STORAGE_USAGE_UNIT, IdentityTarget, InstallationFile, StreamFile, TombstonesFile,
     TreeSide, ValidationFinding,
 };
-use crate::domain::{AccessMode, Lifecycle, PoolKind, validate_rfc1035_label};
+use crate::domain::{AccessMode, Lifecycle, PoolKind, RuntimeKind, validate_rfc1035_label};
 use crate::enterprise::{
     AuthoritySubjectContext, EnterpriseBindingFile, KERNEL_GENERATED_REPO_PATH,
     KernelGeneratedFile, is_valid_authority_entity_subject, is_valid_authority_row_subject,
@@ -31,7 +31,10 @@ use crate::quantities::{
 };
 use crate::strict_yaml::{SpanMap, join_index, join_pointer};
 use crate::u18::U18Matrix;
-use crate::{ADAPTER_NAMESPACE_PREFIX, MAX_DNS_LABEL_LEN, STREAM_NAMESPACE_PREFIX};
+use crate::{
+    ADAPTER_NAMESPACE_PREFIX, MAX_DNS_LABEL_LEN, SCHEDULER_NAMESPACE_PREFIX,
+    STREAM_NAMESPACE_PREFIX,
+};
 
 /// Validated declaration document paired with its relative path and YAML [`SpanMap`].
 #[derive(Debug, Clone)]
@@ -57,6 +60,13 @@ pub struct LoadedAdapterSlot {
     pub binding_json: Option<AdapterBindingFile>,
     pub has_keys_json: bool,
     pub keys_json: Option<AdapterKeysFile>,
+}
+
+/// Loaded dedicated non-stream scheduler declaration slot under `schedulers/<name>/` (`SPEC.md` §8.6).
+#[derive(Debug, Clone, Default)]
+pub struct LoadedSchedulerSlot {
+    pub has_scheduler_yaml: bool,
+    pub scheduler_yaml: Option<LoadedDoc<crate::scheduler::SchedulerFile>>,
 }
 
 /// Full parsed declaration set for one side (`base` or `head`) of a pull request.
@@ -86,6 +96,12 @@ pub struct DeclarationSet {
     pub present_adapter_dirs: BTreeSet<String>,
     /// Loaded W1 binding-adapter slots keyed by directory name (`adapters/<name>/`).
     pub adapters: BTreeMap<String, LoadedAdapterSlot>,
+    /// True whenever a `schedulers` root entry (directory, file, or symlink) exists on this side (`SPEC.md` §8.6).
+    pub has_schedulers_entries: bool,
+    /// Every direct `<name>` directory physically present under `schedulers/` (even if files failed to parse).
+    pub present_scheduler_dirs: BTreeSet<String>,
+    /// Loaded dedicated non-stream scheduler slots keyed by directory name (`schedulers/<name>/`).
+    pub schedulers: BTreeMap<String, LoadedSchedulerSlot>,
     /// True whenever an unknown root file or directory exists on this side (`SPEC.md` §§4.1, 8.4).
     pub has_unknown_root_entries: bool,
 }
@@ -107,6 +123,9 @@ impl DeclarationSet {
             && !self.has_adapters_entries
             && self.present_adapter_dirs.is_empty()
             && self.adapters.is_empty()
+            && !self.has_schedulers_entries
+            && self.present_scheduler_dirs.is_empty()
+            && self.schedulers.is_empty()
             && !self.has_unknown_root_entries
     }
 }
@@ -138,6 +157,8 @@ pub fn validate_declaration_pr(
     check_installation_consistency_and_w31(head, &mut findings);
     check_enterprise_and_kernel_slots(base, head, &mut findings);
     check_binding_adapters_slots(base, head, &mut findings);
+    check_core_schedulers(base, head, &mut findings);
+    check_stream_push_broker(head, &mut findings);
     check_budgets(base, head, &mut findings);
     check_board_items(head, &mut findings);
     check_applications(head, &mut findings);
@@ -832,66 +853,65 @@ fn check_names_and_tombstones(head: &DeclarationSet, findings: &mut Vec<Validati
                 ),
             );
         }
+        let has_internal_gw = head
+            .installation
+            .as_ref()
+            .and_then(|i| i.doc.installation.core.as_ref())
+            .is_some_and(|c| c.gateway.internal_gateway_name.is_some());
         if has_core && let Some(inner) = name.strip_suffix("-hosted-deny") {
-            let colliding_stream = format!("stream-{inner}");
-            if seen_names.contains(colliding_stream.as_str())
-                || head_tombstones.contains(colliding_stream.as_str())
-            {
-                push_head(
-                    findings,
-                    &entry.loaded,
-                    "/stream/name",
-                    "stream-object-name-collision",
-                    "W6",
-                    format!(
-                        "Stream name `{name}` (`workspace-stream-{name}`) collides with `AgentgatewayPolicy/workspace-{colliding_stream}-hosted-deny` (`SPEC.md` §4.4)"
-                    ),
-                );
-            }
-            let colliding_budget_stream = format!("budget-stream-{inner}");
-            if seen_names.contains(colliding_budget_stream.as_str())
-                || head_tombstones.contains(colliding_budget_stream.as_str())
-            {
-                push_head(
-                    findings,
-                    &entry.loaded,
-                    "/stream/name",
-                    "stream-object-name-collision",
-                    "W6",
-                    format!(
-                        "Stream name `{name}` (`workspace-budget-stream-{name}`) collides with `AgentgatewayPolicy/workspace-{colliding_budget_stream}-hosted-deny` (`SPEC.md` §4.4)"
-                    ),
-                );
+            for (prefix, pol_prefix, needs_internal) in [
+                ("stream-", "workspace-stream-", false),
+                ("budget-stream-", "workspace-budget-stream-", false),
+                ("internal-stream-", "workspace-internal-stream-", true),
+                ("internal-deny-", "workspace-internal-deny-", true),
+                ("budget-internal-", "workspace-budget-internal-", true),
+            ] {
+                if needs_internal && !has_internal_gw {
+                    continue;
+                }
+                let colliding_stream = format!("{prefix}{inner}");
+                if seen_names.contains(colliding_stream.as_str())
+                    || head_tombstones.contains(colliding_stream.as_str())
+                {
+                    push_head(
+                        findings,
+                        &entry.loaded,
+                        "/stream/name",
+                        "stream-object-name-collision",
+                        "W6",
+                        format!(
+                            "Stream name `{name}` (`{pol_prefix}{name}`) collides with `AgentgatewayPolicy/workspace-{colliding_stream}-hosted-deny` (`SPEC.md` §4.4)"
+                        ),
+                    );
+                }
             }
         }
-        if has_core && let Some(inner) = name.strip_prefix("stream-") {
-            let colliding_deny = format!("{inner}-hosted-deny");
-            if head_tombstones.contains(colliding_deny.as_str()) {
-                push_head(
-                    findings,
-                    &entry.loaded,
-                    "/stream/name",
-                    "stream-object-name-collision",
-                    "W6",
-                    format!(
-                        "Stream name `{name}` (`workspace-{name}-hosted-deny`) collides with tombstoned Stream `{colliding_deny}` (`workspace-stream-{colliding_deny}`) (`SPEC.md` §4.4)"
-                    ),
-                );
-            }
-        }
-        if has_core && let Some(inner) = name.strip_prefix("budget-stream-") {
-            let colliding_deny = format!("{inner}-hosted-deny");
-            if head_tombstones.contains(colliding_deny.as_str()) {
-                push_head(
-                    findings,
-                    &entry.loaded,
-                    "/stream/name",
-                    "stream-object-name-collision",
-                    "W6",
-                    format!(
-                        "Stream name `{name}` (`workspace-{name}-hosted-deny`) collides with tombstoned Stream `{colliding_deny}` (`workspace-budget-stream-{colliding_deny}`) (`SPEC.md` §4.4)"
-                    ),
-                );
+        if has_core {
+            for (prefix, pol_prefix, needs_internal) in [
+                ("stream-", "workspace-stream-", false),
+                ("budget-stream-", "workspace-budget-stream-", false),
+                ("internal-stream-", "workspace-internal-stream-", true),
+                ("internal-deny-", "workspace-internal-deny-", true),
+                ("budget-internal-", "workspace-budget-internal-", true),
+            ] {
+                if needs_internal && !has_internal_gw {
+                    continue;
+                }
+                if let Some(inner) = name.strip_prefix(prefix) {
+                    let colliding_deny = format!("{inner}-hosted-deny");
+                    if head_tombstones.contains(colliding_deny.as_str()) {
+                        push_head(
+                            findings,
+                            &entry.loaded,
+                            "/stream/name",
+                            "stream-object-name-collision",
+                            "W6",
+                            format!(
+                                "Stream name `{name}` (`workspace-{name}-hosted-deny`) collides with tombstoned Stream `{colliding_deny}` (`{pol_prefix}{colliding_deny}`) (`SPEC.md` §4.4)"
+                            ),
+                        );
+                    }
+                }
             }
         }
         let workload_id = format!("stream-{name}");
@@ -1845,6 +1865,32 @@ fn check_installation_consistency_and_w31(
                     ),
                 );
             }
+            if spiffe_path(spiffe_id)
+                .is_some_and(|p| p == "/scheduler" || p.starts_with("/scheduler/"))
+            {
+                push_head(
+                    findings,
+                    head_inst,
+                    ptr,
+                    "spiffe-scheduler-prefix-forbidden",
+                    "W31",
+                    format!(
+                        "`{label}` must not use the reserved `/scheduler` or `/scheduler/` SPIFFE path prefix (`SPEC.md` §8.6)"
+                    ),
+                );
+            }
+        }
+        if let Some(ref internal_gw) = core.gateway.internal_gateway_name
+            && internal_gw == &core.gateway.gateway_name
+        {
+            push_head(
+                findings,
+                head_inst,
+                "/installation/core/gateway/internalGatewayName",
+                "internal-gateway-name-collision",
+                "W9",
+                "`installation.core.gateway.internalGatewayName` must be distinct from `installation.core.gateway.gatewayName` (`SPEC.md` §8.7)",
+            );
         }
         if core.kernel_spiffe_id == core.controller_spiffe_id {
             push_head(
@@ -2066,6 +2112,13 @@ fn check_installation_consistency_and_w31(
                     "/installation/core/gateway/identityTokenPath".to_owned(),
                     token_path.as_str(),
                     false,
+                ));
+            }
+            if let Some(ref collector) = core.gateway.internal_access_log_collector {
+                list.push((
+                    "/installation/core/gateway/internalAccessLogCollector".to_owned(),
+                    collector.as_str(),
+                    true,
                 ));
             }
         }
@@ -2377,6 +2430,546 @@ fn check_installation_consistency_and_w31(
                     "installation namespace `{ns}` at `{ptr}` collides with the reserved `{ADAPTER_NAMESPACE_PREFIX}*` binding-adapter namespace prefix (`SPEC.md` §8.5)"
                 ),
             );
+        }
+        if ns.starts_with(SCHEDULER_NAMESPACE_PREFIX) {
+            push_head(
+                findings,
+                head_inst,
+                ptr,
+                "reserved-scheduler-namespace-collision",
+                "W31",
+                format!(
+                    "installation namespace `{ns}` at `{ptr}` collides with the reserved `{SCHEDULER_NAMESPACE_PREFIX}*` scheduler namespace prefix (`SPEC.md` §8.6)"
+                ),
+            );
+        }
+    }
+}
+
+/// Validates optional `installation.core.schedulers[]` and `installation.core.schedulerRuntime`
+/// cross-file parity (`SPEC.md` §8.6).
+fn check_core_schedulers(
+    base: &DeclarationSet,
+    head: &DeclarationSet,
+    findings: &mut Vec<ValidationFinding>,
+) {
+    let head_core = head
+        .installation
+        .as_ref()
+        .and_then(|i| i.doc.installation.core.as_ref());
+
+    // Refuse `schedulers/` directory when `installation.core` or `installation.core.schedulers[]`
+    // is absent/empty (`SPEC.md` §8.6).
+    for (set, side) in [(base, TreeSide::Base), (head, TreeSide::Head)] {
+        if set.has_schedulers_entries {
+            let core = set
+                .installation
+                .as_ref()
+                .and_then(|i| i.doc.installation.core.as_ref());
+            if core.is_none() {
+                findings.push(ValidationFinding::new(
+                    "schedulers-slot-requires-core",
+                    side,
+                    "schedulers",
+                    1,
+                    1,
+                    "W6",
+                    "`schedulers/` is forbidden when `installation.core` is absent (standalone mode) or invalid (`SPEC.md` §8.6)",
+                ));
+            } else if core.is_some_and(|c| c.schedulers.is_empty()) {
+                findings.push(ValidationFinding::new(
+                    "schedulers-slot-requires-core-schedulers",
+                    side,
+                    "schedulers",
+                    1,
+                    1,
+                    "W6",
+                    "`schedulers/` is forbidden when `installation.core.schedulers[]` is absent or empty (`SPEC.md` §8.6)",
+                ));
+            }
+        }
+    }
+
+    // MF9: Removing a declared scheduler requires transitioning it from `active` to `disabled` in
+    // an earlier merge before deleting its entry from `installation.core.schedulers[]` or deleting
+    // `schedulers/<name>/scheduler.yaml`.
+    if !base.is_empty_bootstrap()
+        && let Some(base_inst) = base.installation.as_ref()
+        && let Some(base_core) = base_inst.doc.installation.core.as_ref()
+    {
+        let head_sched_names: BTreeSet<&str> = head_core
+            .map(|c| c.schedulers.iter().map(|s| s.name.as_str()).collect())
+            .unwrap_or_default();
+        for base_sched in &base_core.schedulers {
+            if base_sched.lifecycle == crate::scheduler::SchedulerLifecycle::Active
+                && !head_sched_names.contains(base_sched.name.as_str())
+            {
+                let (line, col) = head
+                    .installation
+                    .as_ref()
+                    .map_or((1, 1), |i| i.spans.value_span("/installation/core"));
+                findings.push(ValidationFinding::new(
+                    "active-scheduler-removal-requires-disabled",
+                    TreeSide::Head,
+                    "installation.yaml",
+                    line,
+                    col,
+                    "W38",
+                    format!(
+                        "active scheduler `{}` cannot be removed directly; transition its lifecycle to `disabled` in an earlier merge first (`SPEC.md` §8.6)",
+                        base_sched.name
+                    ),
+                ));
+            }
+        }
+        // MF7: Retaining `installation.core.schedulerRuntime` while removing the last disabled
+        // scheduler keeps `AppProject/workspace-host` (`scheduler-*` destination + `schedulerChart`
+        // sourceRepo), `PriorityClass/workspace-scheduler`, `ApplicationSet/workspace-schedulers`,
+        // and all 3 scheduler VAPs alive so Argo CD can prune `Application/scheduler-<last>`
+        // cleanly without orphaning resources or dropping admission guards. Require removing
+        // `schedulerRuntime` only AFTER `base.core.schedulers` is already empty (2-step retire).
+        if !base_core.schedulers.is_empty()
+            && head_core.is_none_or(|c| c.scheduler_runtime.is_none())
+        {
+            let (line, col) = head
+                .installation
+                .as_ref()
+                .map_or((1, 1), |i| i.spans.value_span("/installation/core"));
+            findings.push(ValidationFinding::new(
+                "scheduler-runtime-removal-requires-empty-schedulers",
+                TreeSide::Head,
+                "installation.yaml",
+                line,
+                col,
+                "W38",
+                "`installation.core.schedulerRuntime` cannot be removed while `base` still declares `installation.core.schedulers[]`; remove all disabled schedulers (`schedulers: []`) in an earlier merge first so Argo CD prunes scheduler resources under active AppProject and admission guards (`SPEC.md` §8.6)".to_owned(),
+            ));
+        }
+    }
+
+    let Some(head_inst) = head.installation.as_ref() else {
+        return;
+    };
+    let inst = &head_inst.doc.installation;
+    let Some(ref core) = inst.core else {
+        return;
+    };
+
+    if let Some(ref rt) = core.scheduler_runtime {
+        if let Some(reg_auth) = url_authority(&inst.registry.url) {
+            let reg_prefix = url_path_prefix(&inst.registry.url);
+            let chart_ok = oci_chart_authority(&rt.scheduler_chart) == Some(reg_auth)
+                && oci_chart_repo_path(&rt.scheduler_chart)
+                    .is_some_and(|repo| repo_matches_registry_prefix(repo, reg_prefix));
+            if !chart_ok {
+                push_head(
+                    findings,
+                    head_inst,
+                    "/installation/core/schedulerRuntime/schedulerChart",
+                    "scheduler-registry-host-mismatch",
+                    "W31",
+                    format!(
+                        "`installation.core.schedulerRuntime.schedulerChart` must be mirrored under `installation.registry.url` (`{}`) (`SPEC.md` §8.6)",
+                        inst.registry.url
+                    ),
+                );
+            }
+            let helper_ok = pinned_image_authority(&rt.spiffe_helper_image) == Some(reg_auth)
+                && pinned_image_repo_path(&rt.spiffe_helper_image)
+                    .is_some_and(|repo| repo_matches_registry_prefix(repo, reg_prefix));
+            if !helper_ok {
+                push_head(
+                    findings,
+                    head_inst,
+                    "/installation/core/schedulerRuntime/spiffeHelperImage",
+                    "scheduler-registry-host-mismatch",
+                    "W31",
+                    format!(
+                        "`installation.core.schedulerRuntime.spiffeHelperImage` must be mirrored under `installation.registry.url` (`{}`) (`SPEC.md` §8.6)",
+                        inst.registry.url
+                    ),
+                );
+            }
+        }
+        if selectors_overlap_subset_or_superset(&rt.node_selector, &inst.pools.shared.node_selector)
+        {
+            push_head(
+                findings,
+                head_inst,
+                "/installation/core/schedulerRuntime/nodeSelector",
+                "scheduler-node-selector-not-disjoint",
+                "W6",
+                "`installation.core.schedulerRuntime.nodeSelector` must be disjoint from `installation.pools.shared.nodeSelector` (neither equal, subset, nor superset; `SPEC.md` §8.6)".to_owned(),
+            );
+        }
+        if selectors_overlap_subset_or_superset(
+            &rt.node_selector,
+            &inst.pools.control_plane.node_selector,
+        ) {
+            push_head(
+                findings,
+                head_inst,
+                "/installation/core/schedulerRuntime/nodeSelector",
+                "scheduler-node-selector-not-disjoint",
+                "W6",
+                "`installation.core.schedulerRuntime.nodeSelector` must be disjoint from `installation.pools.controlPlane.nodeSelector` (neither equal, subset, nor superset; `SPEC.md` §8.6)".to_owned(),
+            );
+        }
+        let pool_label_key = format!("{}/pool", inst.label_prefix);
+        if let Some(sched_pool_val) = rt.node_selector.get(&pool_label_key) {
+            if inst.pools.shared.node_selector.get(&pool_label_key) == Some(sched_pool_val)
+                || inst.pools.control_plane.node_selector.get(&pool_label_key)
+                    == Some(sched_pool_val)
+            {
+                push_head(
+                    findings,
+                    head_inst,
+                    "/installation/core/schedulerRuntime/nodeSelector",
+                    "scheduler-node-selector-not-disjoint",
+                    "W6",
+                    format!(
+                        "`installation.core.schedulerRuntime.nodeSelector[\"{pool_label_key}\"]` must not equal `pools.shared` or `pools.controlPlane` pool value (`SPEC.md` §8.6)"
+                    ),
+                );
+            }
+            if let Some(tombs) = head.tombstones.as_ref()
+                && tombs.doc.tombstones.iter().any(|t| t == sched_pool_val)
+            {
+                push_head(
+                    findings,
+                    head_inst,
+                    "/installation/core/schedulerRuntime/nodeSelector",
+                    "scheduler-node-selector-not-disjoint",
+                    "W6",
+                    format!(
+                        "`installation.core.schedulerRuntime.nodeSelector[\"{pool_label_key}\"]` (`{sched_pool_val}`) collides with a tombstoned Stream name (`SPEC.md` §8.6)"
+                    ),
+                );
+            }
+            for se in &head.streams {
+                if se.loaded.doc.stream.name == *sched_pool_val {
+                    push_head(
+                        findings,
+                        head_inst,
+                        "/installation/core/schedulerRuntime/nodeSelector",
+                        "scheduler-node-selector-not-disjoint",
+                        "W6",
+                        format!(
+                            "`installation.core.schedulerRuntime.nodeSelector[\"{pool_label_key}\"]` (`{sched_pool_val}`) collides with declared Stream `{}` (`SPEC.md` §8.6)",
+                            se.loaded.doc.stream.name
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    if core.schedulers.is_empty() {
+        return;
+    }
+
+    if core.scheduler_runtime.is_none() {
+        push_head(
+            findings,
+            head_inst,
+            "/installation/core/schedulers",
+            "scheduler-runtime-required",
+            "W38",
+            "`installation.core.schedulerRuntime` is required when `installation.core.schedulers[]` is non-empty (`SPEC.md` §8.6)".to_owned(),
+        );
+    }
+
+    // Unconditionally enforce adapter parity even when `installation.core.adapters` is omitted
+    // (empty declared map -> fail closed on every target adapter).
+    let adapter_map: BTreeMap<&str, u16> = core
+        .adapters
+        .as_ref()
+        .map(|ads| {
+            ads.declared
+                .iter()
+                .map(|d| (d.name.as_str(), d.port))
+                .collect()
+        })
+        .unwrap_or_default();
+    let enterprise_caps: Option<&BTreeMap<String, String>> =
+        head.enterprise.as_ref().map(|e| &e.doc.capabilities);
+
+    let mut seen_names = BTreeSet::new();
+    for (idx, sched) in core.schedulers.iter().enumerate() {
+        let sp = join_index("/installation/core/schedulers", idx);
+        if !seen_names.insert(sched.name.as_str()) {
+            push_head(
+                findings,
+                head_inst,
+                &join_pointer(&sp, "name"),
+                "duplicate-scheduler-name",
+                "W38",
+                format!(
+                    "duplicate scheduler `{}` in `installation.core.schedulers[]` (`SPEC.md` §8.6)",
+                    sched.name
+                ),
+            );
+        }
+        for (a_idx, target) in sched.adapters.iter().enumerate() {
+            let ap = join_index(&join_pointer(&sp, "adapters"), a_idx);
+            match adapter_map.get(target.name.as_str()) {
+                None => push_head(
+                    findings,
+                    head_inst,
+                    &join_pointer(&ap, "name"),
+                    "scheduler-unknown-adapter",
+                    "W38",
+                    format!(
+                        "scheduler `{}` targets undeclared binding adapter `{}` not in `installation.core.adapters.declared` (`SPEC.md` §8.6)",
+                        sched.name, target.name
+                    ),
+                ),
+                Some(&declared_port) if declared_port != target.port => push_head(
+                    findings,
+                    head_inst,
+                    &join_pointer(&ap, "port"),
+                    "scheduler-adapter-port-mismatch",
+                    "W38",
+                    format!(
+                        "scheduler `{}` targets adapter `{}` on port {}, but `installation.core.adapters.declared` declares port {} (`SPEC.md` §8.6)",
+                        sched.name, target.name, target.port, declared_port
+                    ),
+                ),
+                Some(_) => {}
+            }
+        }
+        if let Some(caps) = enterprise_caps {
+            for (c_idx, cap) in sched.start_capabilities.iter().enumerate() {
+                if !caps.contains_key(cap.as_str()) {
+                    let cp = join_index(&join_pointer(&sp, "startCapabilities"), c_idx);
+                    push_head(
+                        findings,
+                        head_inst,
+                        &cp,
+                        "scheduler-unknown-capability",
+                        "W38",
+                        format!(
+                            "scheduler `{}` startCapability `{cap}` is not declared in `enterprise.capabilities` (`SPEC.md` §8.6)",
+                            sched.name
+                        ),
+                    );
+                }
+            }
+        }
+        // 1-to-1 parity with `schedulers/<name>/scheduler.yaml` (`SPEC.md` §8.6).
+        match head.schedulers.get(&sched.name) {
+            Some(slot) if slot.has_scheduler_yaml => {
+                if let Some(ref sdoc) = slot.scheduler_yaml
+                    && let Some(reg_auth) = url_authority(&inst.registry.url)
+                {
+                    let reg_prefix = url_path_prefix(&inst.registry.url);
+                    let img = &sdoc.doc.scheduler.image;
+                    let img_ok = pinned_image_authority(img) == Some(reg_auth)
+                        && pinned_image_repo_path(img)
+                            .is_some_and(|repo| repo_matches_registry_prefix(repo, reg_prefix));
+                    if !img_ok {
+                        push_head(
+                            findings,
+                            sdoc,
+                            "/scheduler/image",
+                            "scheduler-registry-host-mismatch",
+                            "W31",
+                            format!(
+                                "`schedulers/{}/scheduler.yaml` image `{img}` must be mirrored under `installation.registry.url` (`{}`) (`SPEC.md` §8.6)",
+                                sched.name, inst.registry.url
+                            ),
+                        );
+                    }
+                }
+            }
+            _ => {
+                push_head(
+                    findings,
+                    head_inst,
+                    &sp,
+                    "scheduler-yaml-missing",
+                    "W38",
+                    format!(
+                        "declared scheduler `{}` is missing `schedulers/{}/scheduler.yaml` (`SPEC.md` §8.6)",
+                        sched.name, sched.name
+                    ),
+                );
+            }
+        }
+    }
+
+    // Reverse parity: every `schedulers/<name>/` directory must be declared in `installation.core.schedulers[]`.
+    for dir_name in &head.present_scheduler_dirs {
+        if !seen_names.contains(dir_name.as_str()) {
+            findings.push(ValidationFinding::new(
+                "scheduler-yaml-undeclared",
+                TreeSide::Head,
+                format!("schedulers/{dir_name}/scheduler.yaml"),
+                1,
+                1,
+                "W38",
+                format!(
+                    "`schedulers/{dir_name}/` is not declared in `installation.core.schedulers[]` (`SPEC.md` §8.6)"
+                ),
+            ));
+        }
+    }
+
+    // Aggregate byte ceiling for `ConfigMap/workspace-scheduler-kernel-overlay` (`<= 512 KiB`,
+    // leaving >500 KiB headroom below Kubernetes' `1 MiB` ConfigMap/etcd limit; `SPEC.md` §8.6).
+    let overlay = crate::scheduler::render_scheduler_layer2_overlay(core);
+    if let Ok(serialized) = serde_json::to_string(&overlay)
+        && serialized.len() > crate::scheduler::MAX_SCHEDULER_KERNEL_OVERLAY_BYTES
+    {
+        push_head(
+            findings,
+            head_inst,
+            "/installation/core/schedulers",
+            "scheduler-kernel-overlay-too-large",
+            "W38",
+            format!(
+                "rendered `ConfigMap/workspace-scheduler-kernel-overlay` JSON payload ({} bytes) exceeds {}-byte ConfigMap safety ceiling (`SPEC.md` §8.6)",
+                serialized.len(),
+                crate::scheduler::MAX_SCHEDULER_KERNEL_OVERLAY_BYTES
+            ),
+        );
+    }
+}
+
+/// Validates optional `stream.pushBroker` zero-egress sandboxed isolation profile (`SPEC.md` §8.7).
+fn check_stream_push_broker(head: &DeclarationSet, findings: &mut Vec<ValidationFinding>) {
+    let trust_domain = head
+        .installation
+        .as_ref()
+        .and_then(|i| i.doc.installation.core.as_ref())
+        .map(|c| c.trust_domain.as_str());
+
+    for entry in &head.streams {
+        let s = &entry.loaded.doc.stream;
+        let Some(ref pb) = s.push_broker else {
+            continue;
+        };
+        if s.runtime != RuntimeKind::Sandboxed {
+            push_head(
+                findings,
+                &entry.loaded,
+                "/stream/runtime",
+                "push-broker-requires-sandboxed-runtime",
+                "W22",
+                format!(
+                    "Stream `{}` declares `pushBroker` zero-egress profile and must set `runtime: sandboxed` (`SPEC.md` §8.7)",
+                    s.name
+                ),
+            );
+        }
+        if s.uses_kernel {
+            push_head(
+                findings,
+                &entry.loaded,
+                "/stream/usesKernel",
+                "push-broker-forbids-kernel-egress",
+                "W26",
+                format!(
+                    "Stream `{}` declares `pushBroker` zero-egress profile and must set `usesKernel: false` (`SPEC.md` §8.7)",
+                    s.name
+                ),
+            );
+        }
+        if s.model_tokens_per_day != 0 {
+            push_head(
+                findings,
+                &entry.loaded,
+                "/stream/modelTokensPerDay",
+                "push-broker-requires-zero-model-tokens",
+                "W26",
+                format!(
+                    "Stream `{}` declares `pushBroker` zero-egress profile and must set `modelTokensPerDay: 0` (`SPEC.md` §8.7)",
+                    s.name
+                ),
+            );
+        }
+        if !s.offers.is_empty() {
+            push_head(
+                findings,
+                &entry.loaded,
+                "/stream/offers",
+                "push-broker-forbids-offers",
+                "W26",
+                format!(
+                    "Stream `{}` declares `pushBroker` zero-egress profile and must declare `offers: []` (cross-Stream offer ingress is forbidden; `SPEC.md` §8.7)",
+                    s.name
+                ),
+            );
+        }
+        if !s.reaches.is_empty() {
+            push_head(
+                findings,
+                &entry.loaded,
+                "/stream/reaches",
+                "push-broker-forbids-reaches",
+                "W26",
+                format!(
+                    "Stream `{}` declares `pushBroker` zero-egress profile and must declare `reaches: []` (`SPEC.md` §8.7)",
+                    s.name
+                ),
+            );
+        }
+        if !s.applications.is_empty() {
+            push_head(
+                findings,
+                &entry.loaded,
+                "/stream/applications",
+                "push-broker-forbids-applications",
+                "W26",
+                format!(
+                    "Stream `{}` declares `pushBroker` zero-egress profile and must not declare browser `applications` (`SPEC.md` §8.7)",
+                    s.name
+                ),
+            );
+        }
+        for key in pb.allowed_caller_pod_selector.keys() {
+            if key.starts_with("io.kubernetes.") || key.starts_with("io.cilium.") {
+                let kp = join_pointer("/stream/pushBroker/allowedCallerPodSelector", key);
+                push_head(
+                    findings,
+                    &entry.loaded,
+                    &kp,
+                    "push-broker-reserved-selector-key",
+                    "W26",
+                    format!(
+                        "`{kp}` forbids reserved Kubernetes/Cilium identity key `{key}` (`SPEC.md` §8.7)"
+                    ),
+                );
+            }
+        }
+        for (idx, spiffe_id) in pb.allowed_caller_spiffe_ids.iter().enumerate() {
+            let sid_ptr = join_index("/stream/pushBroker/allowedCallerSpiffeIds", idx);
+            if let Some(td) = trust_domain
+                && spiffe_trust_domain(spiffe_id) != Some(td)
+            {
+                push_head(
+                    findings,
+                    &entry.loaded,
+                    &sid_ptr,
+                    "push-broker-foreign-trust-domain",
+                    "W31",
+                    format!(
+                        "`{sid_ptr}` (`{spiffe_id}`) must lie under `installation.core.trustDomain` (`{td}`) (`SPEC.md` §8.7)"
+                    ),
+                );
+            }
+            if spiffe_path(spiffe_id).is_some_and(|p| p == "/stream" || p.starts_with("/stream/")) {
+                push_head(
+                    findings,
+                    &entry.loaded,
+                    &sid_ptr,
+                    "push-broker-stream-caller-spiffe-forbidden",
+                    "W31",
+                    format!(
+                        "`{sid_ptr}` (`{spiffe_id}`) must not name a Stream workload `/stream/*` SPIFFE ID (`SPEC.md` §8.7)"
+                    ),
+                );
+            }
         }
     }
 }
@@ -3468,6 +4061,8 @@ fn check_binding_adapters_for_side(
                     || p.starts_with("/stream/")
                     || p == "/adapter"
                     || p.starts_with("/adapter/")
+                    || p == "/scheduler"
+                    || p.starts_with("/scheduler/")
             }) || sid == &core.kernel_spiffe_id
                 || sid == &core.controller_spiffe_id
             {
@@ -3478,7 +4073,7 @@ fn check_binding_adapters_for_side(
                     &sid_ptr,
                     "credential-gateway-reserved-spiffe-id",
                     "W31",
-                    "`credentialGateway.spiffeId` must not use `/stream`, `/adapter`, `kernelSpiffeId`, or `controllerSpiffeId` (`SPEC.md` §8.5)",
+                    "`credentialGateway.spiffeId` must not use `/stream`, `/adapter`, `/scheduler`, `kernelSpiffeId`, or `controllerSpiffeId` (`SPEC.md` §§8.5, 8.6)",
                 );
             }
         }

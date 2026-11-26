@@ -430,6 +430,127 @@ spec:
                     enabled: false
                   persistentVolumes:
                     enabled: false
+                {{- $isPushBroker := hasKey .stream "pushBroker" }}
+                {{- $apps := index .stream "applications" | default list }}
+                {{- $pbIngressPort := 0 }}
+                {{- $pbCallerNs := "" }}
+                {{- $pbSpiffeIds := list }}
+                {{- if $isPushBroker }}
+                  {{- $pb := index .stream "pushBroker" }}
+                  {{- if or (eq $pb nil) (ne (printf "%T" $pb) "map[string]interface {}") (eq (len $pb) 0) }}
+                    {{- fail "stream.pushBroker must be a non-empty mapping when present (SPEC.md section 8.7)" }}
+                  {{- end }}
+                  {{- range $pbk, $_ := $pb }}
+                    {{- if not (or (eq $pbk "zeroEgress") (eq $pbk "ingressPort") (eq $pbk "allowedCallerNamespace") (eq $pbk "allowedCallerPodSelector") (eq $pbk "allowedCallerSpiffeIds")) }}
+                      {{- fail (printf "stream.pushBroker contains unexpected property %q (SPEC.md section 8.7)" $pbk) }}
+                    {{- end }}
+                  {{- end }}
+                  {{- if ne .stream.runtime "sandboxed" }}
+                    {{- fail "stream.pushBroker zero-egress profile requires stream.runtime == \"sandboxed\" (SPEC.md section 8.7)" }}
+                  {{- end }}
+                  {{- if .stream.usesKernel }}
+                    {{- fail "stream.pushBroker zero-egress profile requires stream.usesKernel == false (SPEC.md section 8.7)" }}
+                  {{- end }}
+                  {{- if not (hasKey $pb "zeroEgress") }}
+                    {{- fail "stream.pushBroker.zeroEgress must be true (SPEC.md section 8.7)" }}
+                  {{- end }}
+                  {{- $rawZe := index $pb "zeroEgress" }}
+                  {{- if or (ne (printf "%T" $rawZe) "bool") (ne $rawZe true) }}
+                    {{- fail "stream.pushBroker.zeroEgress must be true (SPEC.md section 8.7)" }}
+                  {{- end }}
+                  {{- if not (hasKey .stream "modelTokensPerDay") }}
+                    {{- fail "stream.pushBroker zero-egress profile requires stream.modelTokensPerDay == 0 (SPEC.md section 8.7)" }}
+                  {{- end }}
+                  {{- $rawPbTok := index .stream "modelTokensPerDay" }}
+                  {{- $pbTokType := printf "%T" $rawPbTok }}
+                  {{- if not (or (eq $pbTokType "int") (eq $pbTokType "int64") (eq $pbTokType "float64")) }}
+                    {{- fail "stream.pushBroker zero-egress profile requires stream.modelTokensPerDay == 0 (SPEC.md section 8.7)" }}
+                  {{- end }}
+                  {{- if or (ne (int $rawPbTok) 0) (ne (printf "%v" $rawPbTok) "0") }}
+                    {{- fail "stream.pushBroker zero-egress profile requires stream.modelTokensPerDay == 0 (SPEC.md section 8.7)" }}
+                  {{- end }}
+                  {{- if or (gt (len .stream.offers) 0) (gt (len .stream.reaches) 0) (gt (len $apps) 0) }}
+                    {{- fail "stream.pushBroker zero-egress profile forbids stream.offers, stream.reaches, and stream.applications (SPEC.md section 8.7)" }}
+                  {{- end }}
+                  {{- if not (hasKey $pb "ingressPort") }}
+                    {{- fail "stream.pushBroker.ingressPort is required (SPEC.md section 8.7)" }}
+                  {{- end }}
+                  {{- $rawPort := index $pb "ingressPort" }}
+                  {{- $portType := printf "%T" $rawPort }}
+                  {{- if not (or (eq $portType "int") (eq $portType "int64") (eq $portType "float64")) }}
+                    {{- fail (printf "stream.pushBroker.ingressPort must be an integer in 1..65535, got %v" $rawPort) }}
+                  {{- end }}
+                  {{- $pbIngressPort = int $rawPort }}
+                  {{- if or (lt $pbIngressPort 1) (gt $pbIngressPort 65535) (ne (printf "%v" $rawPort) (printf "%d" $pbIngressPort)) }}
+                    {{- fail (printf "stream.pushBroker.ingressPort must be in 1..65535, got %v" $rawPort) }}
+                  {{- end }}
+                  {{- if not (hasKey $pb "allowedCallerNamespace") }}
+                    {{- fail "stream.pushBroker.allowedCallerNamespace is required (SPEC.md section 8.7)" }}
+                  {{- end }}
+                  {{- $rawNs := index $pb "allowedCallerNamespace" }}
+                  {{- if or (ne (printf "%T" $rawNs) "string") (not (regexMatch "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$" $rawNs)) }}
+                    {{- fail (printf "stream.pushBroker.allowedCallerNamespace must be a valid DNS label (1..=63), got %v" $rawNs) }}
+                  {{- end }}
+                  {{- if regexMatch "^stream-" $rawNs }}
+                    {{- fail (printf "stream.pushBroker.allowedCallerNamespace %q must not start with stream-" $rawNs) }}
+                  {{- end }}
+                  {{- $pbCallerNs = $rawNs }}
+                  {{- if not (hasKey $pb "allowedCallerPodSelector") }}
+                    {{- fail "stream.pushBroker.allowedCallerPodSelector is required (SPEC.md section 8.7)" }}
+                  {{- end }}
+                  {{- $pbCallerSel := index $pb "allowedCallerPodSelector" }}
+                  {{- if or (eq $pbCallerSel nil) (ne (printf "%T" $pbCallerSel) "map[string]interface {}") (eq (len $pbCallerSel) 0) }}
+                    {{- fail "stream.pushBroker.allowedCallerPodSelector must be a non-empty label map" }}
+                  {{- end }}
+                  {{- range $k, $v := $pbCallerSel }}
+                    {{- if or (gt (len $k) 317) (not (regexMatch "^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*/)?[A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$" $k)) }}
+                      {{- fail (printf "stream.pushBroker.allowedCallerPodSelector contains invalid Kubernetes label key %q" $k) }}
+                    {{- end }}
+                    {{- if regexMatch "^io\\.(kubernetes|cilium)\\." $k }}
+                      {{- fail (printf "stream.pushBroker.allowedCallerPodSelector forbids reserved Kubernetes/Cilium identity key %q" $k) }}
+                    {{- end }}
+                    {{- if or (ne (printf "%T" $v) "string") (gt (len $v) 63) (not (regexMatch "^([A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?)?$" $v)) }}
+                      {{- fail (printf "stream.pushBroker.allowedCallerPodSelector[%q] contains invalid Kubernetes label value %v" $k $v) }}
+                    {{- end }}
+                  {{- end }}
+                  {{- if not (hasKey $pb "allowedCallerSpiffeIds") }}
+                    {{- fail "stream.pushBroker.allowedCallerSpiffeIds is required (SPEC.md section 8.7)" }}
+                  {{- end }}
+                  {{- $rawIds := index $pb "allowedCallerSpiffeIds" }}
+                  {{- if or (eq $rawIds nil) (ne (printf "%T" $rawIds) "[]interface {}") (eq (len $rawIds) 0) (gt (len $rawIds) 16) }}
+                    {{- fail "stream.pushBroker.allowedCallerSpiffeIds must contain 1..=16 unique SPIFFE IDs" }}
+                  {{- end }}
+                  {{- $coreTrustDomain := "" }}
+                  {{- if $hasCore }}
+                    {{- $pbCore := index .installation "core" }}
+                    {{- $coreTrustDomain = $pbCore.trustDomain }}
+                  {{- end }}
+                  {{- $idMapYaml := "" }}
+                  {{- range $idx, $sid := $rawIds }}
+                    {{- if or (ne (printf "%T" $sid) "string") (not (regexMatch "^spiffe://[a-z0-9]([a-z0-9._-]{0,253}[a-z0-9])?(/[A-Za-z0-9._-]+)+$" $sid)) (regexMatch "/\\.{1,2}(/|$)" $sid) }}
+                      {{- fail (printf "stream.pushBroker.allowedCallerSpiffeIds[%d] must be a valid SPIFFE ID without dot segments, got %v" $idx $sid) }}
+                    {{- end }}
+                    {{- if $hasCore }}
+                      {{- $tdPrefix := printf "spiffe://%s/" $coreTrustDomain }}
+                      {{- if eq (trimPrefix $tdPrefix $sid) $sid }}
+                        {{- fail (printf "stream.pushBroker.allowedCallerSpiffeIds[%d] (%q) must lie under %s" $idx $sid $tdPrefix) }}
+                      {{- end }}
+                    {{- end }}
+                    {{- if regexMatch "(?i)^spiffe://[^/]+/stream(/|$)" $sid }}
+                      {{- fail (printf "stream.pushBroker.allowedCallerSpiffeIds[%d] (%q) must not name a /stream/* identity" $idx $sid) }}
+                    {{- end }}
+                    {{- $idMapYaml = printf "%s%s: true\n" $idMapYaml ($sid | quote) }}
+                  {{- end }}
+                  {{- $idMap := fromYaml $idMapYaml }}
+                  {{- if ne (len $idMap) (len $rawIds) }}
+                    {{- fail "stream.pushBroker.allowedCallerSpiffeIds contains duplicate entries" }}
+                  {{- end }}
+                  {{- $sortedYaml := "" }}
+                  {{- range $k, $_ := $idMap }}
+                    {{- $sortedYaml = printf "%s- %s\n" $sortedYaml ($k | quote) }}
+                  {{- end }}
+                  {{- $pbSpiffeIds = fromYamlArray $sortedYaml }}
+                {{- end }}
                 fromHost:
                   nodes:
                     enabled: false
@@ -456,7 +577,7 @@ spec:
                   fallbackHostCluster: false
                 replicateServices:
                   fromHost:
-                    {{- if $hasCore }}
+                    {{- if and $hasCore (not $isPushBroker) }}
                     {{- $core := index .installation "core" }}
                     - from: {{ $core.gateway.service | quote }}
                       to: workspace/gateway
@@ -469,12 +590,13 @@ spec:
                     {{- end }}
                     - from: {{ printf "%s/kube-dns-x-kube-system-x-%s" $ns $release | quote }}
                       to: kube-system/kube-dns
+                    {{- if not $isPushBroker }}
                     {{- range .stream.reaches }}
                     - from: {{ printf "stream-%s/offer-%s" .stream .service | quote }}
                       to: {{ printf "workspace/%s-%s" .stream .service | quote }}
                     {{- end }}
-                  {{- $apps := index .stream "applications" | default list }}
-                  {{- if and (eq (len .stream.offers) 0) (eq (len $apps) 0) }}
+                    {{- end }}
+                  {{- if or $isPushBroker (and (eq (len .stream.offers) 0) (eq (len $apps) 0)) }}
                   toHost: []
                   {{- else }}
                   toHost:
@@ -502,6 +624,23 @@ spec:
                   enabled: {{ if $detached }}false{{ else }}"auto"{{ end }}
                 enableVolumeSnapshotRules:
                   enabled: false
+              {{- if $isPushBroker }}
+              experimental:
+                deploy:
+                  vcluster:
+                    manifests: |-
+                      apiVersion: v1
+                      kind: ConfigMap
+                      metadata:
+                        name: push-broker-authz
+                        namespace: default
+                        labels:
+                          app.kubernetes.io/managed-by: workspace-platform
+                          app.kubernetes.io/component: push-broker-isolation
+                      data:
+                        allowed-caller-spiffe-ids.json: {{ $pbSpiffeIds | toJson | quote }}
+                        profile.json: {{ dict "allowedCallerNamespace" $pbCallerNs "allowedCallerSpiffeIds" $pbSpiffeIds "ingressPort" $pbIngressPort "zeroEgress" true | toJson | quote }}
+              {{- end }}
         - repoURL: {{ $boundaryRepoURL | quote }}
           path: .
           targetRevision: {{ $boundaryDigest | quote }}

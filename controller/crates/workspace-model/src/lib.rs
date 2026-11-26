@@ -1,6 +1,6 @@
 //! Pure declaration and runtime configuration model for the workspace controller.
 //!
-//! Feature: WS4a, WS4b, WS-ENT-2, WS-ENT-1, WS-COST-6
+//! Feature: WS4a, WS4b, WS-ENT-2, WS-ENT-1, WS-ENT-3, WS-ENT-4, WS-COST-6
 //!
 //! This crate is intentionally free of Kubernetes client, async runtime, and network I/O
 //! dependencies so declaration parsing and validation remain deterministic and offline-testable.
@@ -23,6 +23,7 @@ pub mod domain;
 pub mod enterprise;
 pub mod error;
 pub mod quantities;
+pub mod scheduler;
 pub mod strict_yaml;
 pub mod u18;
 pub mod validate;
@@ -46,6 +47,19 @@ pub const MAX_STREAM_NAME_LEN: usize = 35;
 /// within Kubernetes's 63-byte label limit.
 pub const MAX_ADAPTER_NAME_LEN: usize = 45;
 
+/// Maximum length of a dedicated non-stream scheduler name (`SPEC.md` section 8.6).
+///
+/// `scheduler-<name>` stays `<= 55` bytes and `ClusterSPIFFEID` `workspace-scheduler-<name>`
+/// stays within Kubernetes's 63-byte label limit.
+pub const MAX_SCHEDULER_NAME_LEN: usize = 45;
+
+/// Default TCP port for the internal `kernel-mtls` Gateway listener (`SPEC.md` section 8.7).
+pub const DEFAULT_INTERNAL_GATEWAY_PORT: u16 = 9443;
+
+/// Maximum fail-closed request buffer cap (8 MiB) on the internal `kernel-mtls` Gateway listener
+/// (`SPEC.md` section 8.7).
+pub const MAX_INTERNAL_GATEWAY_REQUEST_BYTES: u64 = 8 * 1024 * 1024;
+
 /// Maximum length of an offered Service name (`SPEC.md` section 4.3).
 ///
 /// `offer-` (6 bytes) plus 57 bytes fills Kubernetes's 63-byte DNS label limit.
@@ -67,6 +81,10 @@ pub const STREAM_NAMESPACE_PREFIX: &str = "stream-";
 
 /// Prefix prepended to a binding adapter name to form its host namespace (`SPEC.md` section 8.5).
 pub const ADAPTER_NAMESPACE_PREFIX: &str = "adapter-";
+
+/// Prefix prepended to a dedicated non-stream scheduler name to form its host namespace
+/// (`SPEC.md` section 8.6).
+pub const SCHEDULER_NAMESPACE_PREFIX: &str = "scheduler-";
 
 /// Prefix prepended to a Stream name to form its vCluster release name (`SPEC.md` section 4.4).
 pub const VCLUSTER_RELEASE_PREFIX: &str = "vc-";

@@ -1,0 +1,52 @@
+{{- /*
+Feature: WS-ENT-3
+Deterministic installation-wide Layer-2 kernel values overlay (`installationCalls` +
+`installationAuthority.start[]`) aggregated from all `active` entries in
+`installation.core.schedulers[]` (`SPEC.md` section 8.6). Transitioning a scheduler to `disabled`
+immediately removes its entries on Argo CD sync (revoking kernel inbound + start authority), while
+Layer-1 `declarations.calls` and `declarations.authority` remain closed against `spiffe://`.
+Omitted completely with zero drift when `installation.core.schedulers[]` is absent or empty.
+*/ -}}
+{{- if eq (include "installation.hasSchedulers" .) "true" }}
+{{- $inst := .Values.installation -}}
+{{- $ctrlNs := required "installation.controller.namespace is required" $inst.controller.namespace -}}
+{{- $td := toString $inst.core.trustDomain -}}
+{{- $names := list -}}
+{{- $byName := dict -}}
+{{- range $sc := $inst.core.schedulers -}}
+  {{- if eq (toString ($sc.lifecycle | default "active")) "active" -}}
+    {{- $sname := toString $sc.name -}}
+    {{- $names = append $names $sname -}}
+    {{- $_ := set $byName $sname $sc -}}
+  {{- end -}}
+{{- end -}}
+{{- $names = uniq $names | sortAlpha -}}
+{{- $calls := list -}}
+{{- $starts := list -}}
+{{- range $sname := $names -}}
+  {{- $sc := index $byName $sname -}}
+  {{- $subject := printf "spiffe://%s/scheduler/%s" $td $sname -}}
+  {{- range $b := ($sc.bindings | sortAlpha | uniq) -}}
+    {{- $calls = append $calls (dict "subject" $subject "call" "inbound" "capability" "" "object_type" (toString $b)) -}}
+  {{- end -}}
+  {{- range $c := ($sc.startCapabilities | sortAlpha | uniq) -}}
+    {{- $starts = append $starts (dict "subject" $subject "capability" (toString $c)) -}}
+  {{- end -}}
+{{- end -}}
+{{- $authority := dict "start" $starts -}}
+{{- $overlay := dict "installationCalls" $calls "installationAuthority" $authority -}}
+{{- $overlayJson := $overlay | toJson -}}
+{{- if gt (len $overlayJson) 524288 -}}
+{{- fail (printf "workspace-scheduler-kernel-overlay kernel-values-overlay.json exceeds 524288-byte ConfigMap safety ceiling (%d bytes)" (len $overlayJson)) -}}
+{{- end -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: workspace-scheduler-kernel-overlay
+  namespace: {{ $ctrlNs | quote }}
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+    app.kubernetes.io/component: scheduler-kernel-overlay
+data:
+  kernel-values-overlay.json: {{ $overlayJson | quote }}
+{{- end }}

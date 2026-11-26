@@ -910,7 +910,7 @@ if sys.argv[1] == "0":
 docs = [d for d in yaml.safe_load_all(sys.stdin) if isinstance(d, dict) and d.get("kind") not in skip]
 yaml.safe_dump_all(docs, sys.stdout, sort_keys=False)
 ' "$HAS_GATEWAY_CRD" \
-  | kubectl apply -f -
+  | kubectl apply --server-side --force-conflicts -f -
 
 printf '==> [7/8] Waiting for 2x workspace-controller rollout in %s\n' "$NS_CTRL"
 kubectl -n "$NS_CTRL" rollout status deploy/workspace-controller --timeout="$WAIT_TIMEOUT"

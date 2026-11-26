@@ -48,7 +48,7 @@ signer:
   key: node-1
 declarations:
   gate:
-    digest: sha256:16bc00a429eed3f820e18e25a09ced0429c8390e6b3e4f3ba8a123c5440e4116
+    digest: sha256:358504bb109fb6a572f54898cce3db3e543ce01566cc78d70d788dacbdf30c42
     rules:
       classes:
         adapters/*/adapter.yaml: 3
@@ -59,6 +59,7 @@ declarations:
         enterprise/*: 3
         installation.yaml: 3
         kernel/enterprise.generated.yaml: 2
+        schedulers/*/scheduler.yaml: 3
         tombstones.yaml: 3
       names:
         evidenz.befugnis.grant: int

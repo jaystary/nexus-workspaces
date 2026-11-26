@@ -1,0 +1,64 @@
+# Feature: WS-ENT-3
+# Domain-neutral active CI fixture for `helm lint` / `helm template` and nested-mount verification.
+schema: workspaces/v1
+installation:
+  name: ci-inst
+  factory: ci-fac
+  labelPrefix: ws.ci.example.invalid
+  registry:
+    url: oci://registry.ci.example.invalid/mirror
+  host:
+    cniPolicyKind: CiliumNetworkPolicy
+    dns:
+      namespace: kube-system
+      podSelector:
+        k8s-app: kube-dns
+      port: 53
+  pools:
+    controlPlane:
+      nodeSelector:
+        ws.ci.example.invalid/pool: control-plane
+    shared:
+      nodeSelector:
+        ws.ci.example.invalid/pool: shared
+  core:
+    trustDomain: ci.example.invalid
+    kernelSpiffeId: spiffe://ci.example.invalid/core/nexus-kernel
+    controllerSpiffeId: spiffe://ci.example.invalid/controller/workspace-controller
+    kernel:
+      service: core/nexus-kernel
+      port: 8443
+      podSelector:
+        app.kubernetes.io/name: nexus-kernel
+    gateway:
+      service: core-gateway/model-gateway
+      port: 8443
+      podSelector:
+        app.kubernetes.io/name: model-gateway
+scheduler:
+  name: ci-ticker
+  lifecycle: active
+  image: registry.ci.example.invalid/mirror/scheduler-runner:1.0.0@sha256:1111111111111111111111111111111111111111111111111111111111111111
+  spiffeHelperImage: registry.ci.example.invalid/mirror/spiffe-helper:0.12.3@sha256:2222222222222222222222222222222222222222222222222222222222222222
+  podSecurityVersion: v1.35
+  replicas: 1
+  runAsUser: 65532
+  intervalSeconds: 60
+  nodeSelector:
+    ws.ci.example.invalid/pool: core
+  bindings:
+    - ci-state
+  startCapabilities:
+    - ci-deadline-check
+  adapters:
+    - name: ci-pg-adapter
+      port: 8443
+  resources:
+    requests:
+      cpu: 25m
+      memory: 64Mi
+      ephemeralStorage: 32Mi
+    limits:
+      cpu: 200m
+      memory: 128Mi
+      ephemeralStorage: 64Mi

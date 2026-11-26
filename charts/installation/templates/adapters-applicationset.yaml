@@ -432,6 +432,12 @@ spec:
                     {{- end }}
                     nodeSelector: {{- $coreAdapters.nodeSelector | toYaml | nindent 18 }}
                     tolerations: {{- $adapterTols | toYaml | nindent 18 }}
+                  {{- if hasKey .installation.core "schedulers" }}
+                  {{- $coreScheds := index .installation.core "schedulers" }}
+                  {{- if and (ne $coreScheds nil) (gt (len $coreScheds) 0) }}
+                  schedulers: {{- $coreScheds | toYaml | nindent 16 }}
+                  {{- end }}
+                  {{- end }}
               adapter:
                 name: {{ .adapter.name | quote }}
                 lifecycle: {{ .adapter.lifecycle | quote }}

@@ -31,18 +31,22 @@ use workspace_model::enterprise::{
     KERNEL_GENERATED_FILENAME, validate_enterprise_binding_value, validate_kernel_generated_value,
 };
 use workspace_model::error::ModelError;
-use workspace_model::quantities::{is_adapter_name, parse_k8s_minor};
+use workspace_model::quantities::{is_adapter_name, is_scheduler_name, parse_k8s_minor};
 use workspace_model::strict_yaml::{SpanMap, parse_strict_yaml_with_spans};
 use workspace_model::u18::U18Matrix;
 use workspace_model::validate::{
-    DeclarationSet, LoadedAdapterSlot, LoadedDoc, StreamEntry, ValidationOptions, sort_findings,
-    validate_declaration_pr,
+    DeclarationSet, LoadedAdapterSlot, LoadedDoc, LoadedSchedulerSlot, StreamEntry,
+    ValidationOptions, sort_findings, validate_declaration_pr,
 };
 
 pub use workspace_model::declarations::{TreeSide, ValidationFinding as CheckFinding};
 
-use crate::cli::{CheckArgs, OutputFormat};
+use crate::cli::{CheckArgs, OutputFormat, RenderSchedulerOverlayArgs};
 use crate::error::ControllerError;
+use workspace_model::scheduler::{
+    Layer2SchedulerKernelOverlay, SCHEDULER_YAML_FILENAME, render_scheduler_layer2_overlay,
+    validate_scheduler_yaml_value,
+};
 
 /// Maximum permitted size of a single hand-authored declaration YAML file (1 MiB).
 pub const MAX_DECLARATION_FILE_BYTES: u64 = 1024 * 1024;
@@ -152,6 +156,42 @@ pub fn run_check(args: &CheckArgs) -> Result<CheckReport, ControllerError> {
         head_files_checked,
         findings,
     })
+}
+
+/// Validates a declaration directory offline and deterministically renders the Layer-2
+/// `nexus-kernel` Helm values overlay (`installationCalls` + `installationAuthority.start[]`)
+/// from `installation.core.schedulers[]` (`SPEC.md` §8.6).
+///
+/// Fails closed (returning `Err(findings)` wrapped in `Ok(Err(report))`) if the declaration tree
+/// has any validation findings, and emits empty lists when `installation.core.schedulers[]` is
+/// omitted or every scheduler has `lifecycle: disabled` (revoking prior grants).
+pub fn run_render_scheduler_overlay(
+    args: &RenderSchedulerOverlayArgs,
+) -> Result<Result<Layer2SchedulerKernelOverlay, CheckReport>, ControllerError> {
+    ensure_dir(&args.head, "head")?;
+    let mut findings = Vec::new();
+    let (head_set, head_files_checked) = load_tree(&args.head, TreeSide::Head, &mut findings)?;
+    // Validate as a current-state snapshot (`base == head`) so valid checkouts carrying existing
+    // `draining` or `detached` Streams pass while all snapshot invariants are strictly enforced.
+    let cross_findings =
+        validate_declaration_pr(&head_set, &head_set, &ValidationOptions::default());
+    findings.extend(cross_findings);
+    sort_findings(&mut findings);
+    if !findings.is_empty() {
+        return Ok(Err(CheckReport {
+            status: CheckStatus::Failed,
+            base_files_checked: 0,
+            head_files_checked,
+            findings,
+        }));
+    }
+    let overlay = head_set
+        .installation
+        .as_ref()
+        .and_then(|i| i.doc.installation.core.as_ref())
+        .map(render_scheduler_layer2_overlay)
+        .unwrap_or_default();
+    Ok(Ok(overlay))
 }
 
 /// Serializes `report` in the requested format into `writer`.
@@ -269,6 +309,7 @@ fn load_tree(
                 "enterprise" => set.has_enterprise_entries = true,
                 "kernel" => set.has_kernel_entries = true,
                 "adapters" => set.has_adapters_entries = true,
+                "schedulers" => set.has_schedulers_entries = true,
                 _ => set.has_unknown_root_entries = true,
             }
             findings.push(CheckFinding::new(
@@ -449,6 +490,22 @@ fn load_tree(
                 }
                 load_adapters_dir(&path, side, &mut set, &mut checked, findings)?;
             }
+            "schedulers" => {
+                set.has_schedulers_entries = true;
+                if !file_type.is_dir() {
+                    findings.push(CheckFinding::new(
+                        "unexpected-schedulers-entry",
+                        side,
+                        "schedulers",
+                        1,
+                        1,
+                        "W6",
+                        "`schedulers` must be a directory containing `<scheduler>/scheduler.yaml` subdirectories (`SPEC.md` §8.6)",
+                    ));
+                    continue;
+                }
+                load_schedulers_dir(&path, side, &mut set, &mut checked, findings)?;
+            }
             _ => {
                 set.has_unknown_root_entries = true;
                 findings.push(CheckFinding::new(
@@ -459,7 +516,7 @@ fn load_tree(
                     1,
                     "W6",
                     format!(
-                        "unexpected root entry `{name}`; declaration repository admits only `installation.yaml`, `tombstones.yaml`, optional `budgets.yaml`, `streams/`, and (when `installation.core` is present) `enterprise/`, `kernel/`, and (when `installation.core.adapters` is present) `adapters/` (`SPEC.md` §§4.1, 8.4, 8.5, 9.8)"
+                        "unexpected root entry `{name}`; declaration repository admits only `installation.yaml`, `tombstones.yaml`, optional `budgets.yaml`, `streams/`, and (when `installation.core` is present) `enterprise/`, `kernel/`, `adapters/`, and `schedulers/` (`SPEC.md` §§4.1, 8.4, 8.5, 8.6, 9.8)"
                     ),
                 ));
             }
@@ -838,6 +895,214 @@ fn load_adapters_dir(
     }
 
     Ok(())
+}
+
+fn load_schedulers_dir(
+    schedulers_dir: &Path,
+    side: TreeSide,
+    set: &mut DeclarationSet,
+    checked: &mut usize,
+    findings: &mut Vec<CheckFinding>,
+) -> Result<(), ControllerError> {
+    let entries = fs::read_dir(schedulers_dir).map_err(|_| ControllerError::Io {
+        context: "listing schedulers declaration directory",
+    })?;
+    let mut children = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|_| ControllerError::Io {
+            context: "reading schedulers directory entry",
+        })?;
+        let file_name = entry.file_name();
+        let path = entry.path();
+        let file_type = entry.file_type().map_err(|_| ControllerError::Io {
+            context: "reading schedulers entry file type",
+        })?;
+        children.push((file_name, path, file_type));
+    }
+    children.sort_by(|a, b| a.0.cmp(&b.0));
+
+    if children.is_empty() {
+        findings.push(CheckFinding::new(
+            "empty-schedulers-directory",
+            side,
+            "schedulers",
+            1,
+            1,
+            "W6",
+            "`schedulers/` must not be empty; omit the directory when no dedicated schedulers are declared (`SPEC.md` §8.6)",
+        ));
+        return Ok(());
+    }
+
+    for (os_name, path, file_type) in children {
+        let name = os_name.to_string_lossy();
+        let rel = format!("schedulers/{name}");
+        if file_type.is_symlink() {
+            findings.push(CheckFinding::new(
+                "declaration-symlink-forbidden",
+                side,
+                rel,
+                1,
+                1,
+                "D20",
+                "symlinks are forbidden inside declaration trees",
+            ));
+            continue;
+        }
+        if name.starts_with('.') {
+            findings.push(CheckFinding::new(
+                "unexpected-schedulers-entry",
+                side,
+                rel,
+                1,
+                1,
+                "W6",
+                "dot-prefixed entries are forbidden inside `schedulers/` (`SPEC.md` §8.6)",
+            ));
+            continue;
+        }
+        if !file_type.is_dir() {
+            findings.push(CheckFinding::new(
+                "unexpected-schedulers-entry",
+                side,
+                rel,
+                1,
+                1,
+                "W6",
+                "`schedulers/` admits only direct `<scheduler>` subdirectories (`SPEC.md` §8.6)",
+            ));
+            continue;
+        }
+        if !is_scheduler_name(name.as_ref()) {
+            findings.push(CheckFinding::new(
+                "invalid-scheduler-directory-name",
+                side,
+                rel,
+                1,
+                1,
+                "W2",
+                format!(
+                    "`schedulers/{name}` must be a 1..=45 character RFC 1035 DNS label (`SPEC.md` §8.6)"
+                ),
+            ));
+            continue;
+        }
+
+        let scheduler_name = name.into_owned();
+        set.present_scheduler_dirs.insert(scheduler_name.clone());
+        let slot = load_single_scheduler_dir(&path, &scheduler_name, side, checked, findings)?;
+        set.schedulers.insert(scheduler_name, slot);
+    }
+
+    Ok(())
+}
+
+fn load_single_scheduler_dir(
+    dir: &Path,
+    scheduler_name: &str,
+    side: TreeSide,
+    checked: &mut usize,
+    findings: &mut Vec<CheckFinding>,
+) -> Result<LoadedSchedulerSlot, ControllerError> {
+    let entries = fs::read_dir(dir).map_err(|_| ControllerError::Io {
+        context: "listing scheduler directory",
+    })?;
+    let mut children = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|_| ControllerError::Io {
+            context: "reading scheduler directory entry",
+        })?;
+        let file_name = entry.file_name();
+        let path = entry.path();
+        let file_type = entry.file_type().map_err(|_| ControllerError::Io {
+            context: "reading scheduler entry file type",
+        })?;
+        children.push((file_name, path, file_type));
+    }
+    children.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut slot = LoadedSchedulerSlot::default();
+    for (os_name, path, file_type) in children {
+        let fname = os_name.to_string_lossy();
+        let rel = format!("schedulers/{scheduler_name}/{fname}");
+        if file_type.is_symlink() {
+            findings.push(CheckFinding::new(
+                "declaration-symlink-forbidden",
+                side,
+                rel,
+                1,
+                1,
+                "D20",
+                "symlinks are forbidden inside declaration trees",
+            ));
+            continue;
+        }
+        if fname.starts_with('.') {
+            findings.push(CheckFinding::new(
+                "unexpected-scheduler-entry",
+                side,
+                rel,
+                1,
+                1,
+                "W6",
+                "dot-prefixed entries are forbidden inside `schedulers/<scheduler>/` (`SPEC.md` §8.6)",
+            ));
+            continue;
+        }
+        if !file_type.is_file() {
+            findings.push(CheckFinding::new(
+                "unexpected-scheduler-entry",
+                side,
+                rel,
+                1,
+                1,
+                "W6",
+                "`schedulers/<scheduler>/` admits strictly the regular file `scheduler.yaml` (`SPEC.md` §8.6)",
+            ));
+            continue;
+        }
+        if fname.as_ref() != SCHEDULER_YAML_FILENAME {
+            findings.push(CheckFinding::new(
+                "unexpected-scheduler-entry",
+                side,
+                rel,
+                1,
+                1,
+                "W6",
+                "`schedulers/<scheduler>/` admits strictly `scheduler.yaml` (`SPEC.md` §8.6)",
+            ));
+            continue;
+        }
+        slot.has_scheduler_yaml = true;
+        if let Some((value, spans)) = read_and_parse_strict(&path, &rel, side, checked, findings) {
+            let (doc, schema_findings) =
+                validate_scheduler_yaml_value(scheduler_name, &value, &spans, &rel, side);
+            findings.extend(schema_findings);
+            if let Some(doc) = doc {
+                slot.scheduler_yaml = Some(LoadedDoc {
+                    path: rel,
+                    doc,
+                    spans,
+                });
+            }
+        }
+    }
+
+    if !slot.has_scheduler_yaml {
+        findings.push(CheckFinding::new(
+            "scheduler-yaml-missing",
+            side,
+            format!("schedulers/{scheduler_name}/{SCHEDULER_YAML_FILENAME}"),
+            1,
+            1,
+            "W38",
+            format!(
+                "`schedulers/{scheduler_name}/` is missing required `{SCHEDULER_YAML_FILENAME}` (`SPEC.md` §8.6)"
+            ),
+        ));
+    }
+
+    Ok(slot)
 }
 
 fn load_single_adapter_dir(

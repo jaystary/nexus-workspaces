@@ -1,6 +1,6 @@
-//! Typed declaration models and Draft 2020-12 schema-equivalent validators (`SPEC.md` §§4.1–4.3, 8.5).
+//! Typed declaration models and Draft 2020-12 schema-equivalent validators (`SPEC.md` §§4.1–4.3, 8.5–8.7).
 //!
-//! Feature: WS4b, WS-ENT-1
+//! Feature: WS4b, WS-ENT-1, WS-ENT-3, WS-ENT-4
 //!
 //! Enforces 1-to-1 parity with `schemas/{installation,stream,tombstones}.schema.json` using pure
 //! Rust validation with zero external schema-engine crates, attaching exact 1-based `(line, col)`
@@ -26,8 +26,14 @@ use crate::quantities::{
     is_stream_name, is_trust_domain, is_url_path, is_usage_kind_name, is_valid_url,
     is_workload_subject, parse_pem_ca_bundle, parse_ring_key,
 };
+use crate::scheduler::{
+    CoreSchedulerRuntimeSpec, CoreSchedulerSpec, SchedulerAdapterTarget, SchedulerLifecycle,
+};
 use crate::strict_yaml::{SpanMap, join_index, join_pointer};
-use crate::{MAX_APPLICATION_SERVICE_NAME_LEN, WORKSPACE_SCHEMA_VERSION};
+use crate::{
+    MAX_APPLICATION_SERVICE_NAME_LEN, MAX_INTERNAL_GATEWAY_REQUEST_BYTES, MAX_SCHEDULER_NAME_LEN,
+    WORKSPACE_SCHEMA_VERSION,
+};
 
 /// Which declaration tree produced a finding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -108,6 +114,18 @@ pub struct StreamSpec {
     /// Issue number of the one epic or task on the board (`SPEC.md` §4.3, D24); required on head
     /// by `check`, admitted absent on base.
     pub board_item: Option<u64>,
+    /// Optional zero-egress, ingress-only sandboxed push-broker isolation profile (`SPEC.md` §8.7).
+    pub push_broker: Option<PushBrokerSpec>,
+}
+
+/// Validated `stream.pushBroker` block (`SPEC.md` §8.7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushBrokerSpec {
+    pub zero_egress: bool,
+    pub ingress_port: u16,
+    pub allowed_caller_namespace: String,
+    pub allowed_caller_pod_selector: BTreeMap<String, String>,
+    pub allowed_caller_spiffe_ids: Vec<String>,
 }
 
 /// Validated `stream.delivery` block.
@@ -341,6 +359,10 @@ pub struct CoreGatewayEndpoint {
     pub token_limit_service: GatewayTokenLimitService,
     pub kernel_ext_auth: Option<GatewayServicePort>,
     pub kernel_ext_proc: Option<GatewayServicePort>,
+    pub internal_gateway_name: Option<String>,
+    pub internal_port: Option<u16>,
+    pub internal_max_request_bytes: Option<u64>,
+    pub internal_access_log_collector: Option<String>,
 }
 
 /// Exact canonical integer CPU usage unit emitted by `workspace-controller` (`SPEC.md` §9).
@@ -409,6 +431,8 @@ pub struct CoreSpec {
     pub metrics_query: String,
     pub usage_kinds: UsageKindsSpec,
     pub adapters: Option<CoreAdaptersSpec>,
+    pub scheduler_runtime: Option<CoreSchedulerRuntimeSpec>,
+    pub schedulers: Vec<CoreSchedulerSpec>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1106,7 +1130,7 @@ fn validate_stream_spec(
     ctx: &mut ValidatorCtx<'_>,
     obj: &Map<String, Value>,
 ) -> Option<StreamSpec> {
-    const STREAM_KEYS: [&str; 16] = [
+    const STREAM_KEYS: [&str; 17] = [
         "name",
         "lifecycle",
         "size",
@@ -1123,6 +1147,7 @@ fn validate_stream_spec(
         "applicationRoles",
         "ring",
         "boardItem",
+        "pushBroker",
     ];
     ctx.check_closed_keys(obj, "/stream", &STREAM_KEYS);
 
@@ -1247,6 +1272,11 @@ fn validate_stream_spec(
         None => Some(None),
     };
 
+    let push_broker = match obj.get("pushBroker") {
+        Some(v) => validate_push_broker(ctx, v).map(Some),
+        None => Some(None),
+    };
+
     let (applications, application_roles) = applications?;
     Some(StreamSpec {
         name: name?,
@@ -1265,6 +1295,89 @@ fn validate_stream_spec(
         application_roles,
         ring: ring?,
         board_item: board_item?,
+        push_broker: push_broker?,
+    })
+}
+
+fn validate_push_broker(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<PushBrokerSpec> {
+    let p = "/stream/pushBroker";
+    let obj = ctx.require_object(val, p)?;
+    ctx.check_closed_keys(
+        obj,
+        p,
+        &[
+            "zeroEgress",
+            "ingressPort",
+            "allowedCallerNamespace",
+            "allowedCallerPodSelector",
+            "allowedCallerSpiffeIds",
+        ],
+    );
+    let zero_egress = ctx.require_bool(obj, p, "zeroEgress").and_then(|b| {
+        if b {
+            Some(true)
+        } else {
+            ctx.err_val(
+                &join_pointer(p, "zeroEgress"),
+                "schema-invalid-const",
+                "schema",
+                "`/stream/pushBroker/zeroEgress` must equal `true`",
+            );
+            None
+        }
+    });
+    let ingress_port = ctx.require_port(obj, p, "ingressPort");
+    let allowed_caller_namespace = ctx
+        .require_formatted_string(
+            obj,
+            p,
+            "allowedCallerNamespace",
+            is_dns_label,
+            "schema",
+            "must be a valid DNS label (1..=63)",
+        )
+        .and_then(|ns| {
+            if ns.starts_with(crate::STREAM_NAMESPACE_PREFIX) {
+                ctx.err_val(
+                    &join_pointer(p, "allowedCallerNamespace"),
+                    "push-broker-forbids-stream-caller",
+                    "W31",
+                    "`/stream/pushBroker/allowedCallerNamespace` must not start with `stream-` (`SPEC.md` §8.7)",
+                );
+                None
+            } else {
+                Some(ns)
+            }
+        });
+    let allowed_caller_pod_selector = ctx.require_k8s_label_map(obj, p, "allowedCallerPodSelector");
+    let allowed_caller_spiffe_ids = ctx
+        .require_field(obj, p, "allowedCallerSpiffeIds")
+        .and_then(|v| {
+            let list = ctx.validate_unique_string_array(
+                v,
+                "/stream/pushBroker/allowedCallerSpiffeIds",
+                1,
+                is_spiffe_id,
+                "W31",
+                "must be a valid SPIFFE ID (`spiffe://<trustDomain>/<path>`)",
+            )?;
+            if list.len() > 16 {
+                ctx.err_val(
+                    "/stream/pushBroker/allowedCallerSpiffeIds",
+                    "schema-out-of-range",
+                    "schema",
+                    "`/stream/pushBroker/allowedCallerSpiffeIds` must contain at most 16 items",
+                );
+                return None;
+            }
+            Some(list)
+        });
+    Some(PushBrokerSpec {
+        zero_egress: zero_egress?,
+        ingress_port: ingress_port?,
+        allowed_caller_namespace: allowed_caller_namespace?,
+        allowed_caller_pod_selector: allowed_caller_pod_selector?,
+        allowed_caller_spiffe_ids: allowed_caller_spiffe_ids?,
     })
 }
 
@@ -1760,14 +1873,24 @@ fn validate_installation_spec(
         .require_field(obj, p, "runtimes")
         .and_then(|v| validate_runtimes(ctx, v));
     let data_classes = ctx.require_field(obj, p, "dataClasses").and_then(|v| {
-        ctx.validate_unique_string_array(
+        let items = ctx.validate_unique_string_array(
             v,
             "/installation/dataClasses",
             1,
             is_dns_label,
             "schema",
             "must be a valid DNS label (1..=63)",
-        )
+        )?;
+        if items.len() > 32 {
+            ctx.err_val(
+                "/installation/dataClasses",
+                "schema-out-of-range",
+                "schema",
+                "`/installation/dataClasses` must contain at most 32 items (within HTTPRoute 64-match ceiling)",
+            );
+            return None;
+        }
+        Some(items)
     });
     let hosted_model_clearance = ctx.require_formatted_string(
         obj,
@@ -2512,6 +2635,10 @@ fn validate_core_gateway(
             "tokenLimitService",
             "kernelExtAuth",
             "kernelExtProc",
+            "internalGatewayName",
+            "internalPort",
+            "internalMaxRequestBytes",
+            "internalAccessLogCollector",
         ],
     );
     let service = ctx.require_formatted_string(
@@ -2625,6 +2752,84 @@ fn validate_core_gateway(
         }
         None => None,
     };
+    let internal_gateway_name = match obj.get("internalGatewayName") {
+        Some(v) => {
+            let ptr = join_pointer(pointer, "internalGatewayName");
+            match ctx.as_string(v, &ptr) {
+                Some(s) if is_rfc1035_service_name(&s) => Some(s),
+                Some(_) => {
+                    ctx.err_val(
+                        &ptr,
+                        "schema-invalid-format",
+                        "schema",
+                        format!("`{}` must be an RFC 1035 label (1..=63)", display_ptr(&ptr)),
+                    );
+                    opt_ok = false;
+                    None
+                }
+                None => {
+                    opt_ok = false;
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+    let internal_port = match obj.get("internalPort") {
+        Some(v) => {
+            let ptr = join_pointer(pointer, "internalPort");
+            match ctx
+                .as_u64_range(v, &ptr, 1, 65535)
+                .and_then(|n| u16::try_from(n).ok())
+            {
+                Some(p) => Some(p),
+                None => {
+                    opt_ok = false;
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+    let internal_max_request_bytes = match obj.get("internalMaxRequestBytes") {
+        Some(v) => {
+            let ptr = join_pointer(pointer, "internalMaxRequestBytes");
+            match ctx.as_u64_range(v, &ptr, 1, MAX_INTERNAL_GATEWAY_REQUEST_BYTES) {
+                Some(n) => Some(n),
+                None => {
+                    opt_ok = false;
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+    let internal_access_log_collector = match obj.get("internalAccessLogCollector") {
+        Some(v) => {
+            let ptr = join_pointer(pointer, "internalAccessLogCollector");
+            match ctx.as_string(v, &ptr) {
+                Some(s) if is_valid_url(&s, UrlSchemeKind::HttpOrHttps) => Some(s),
+                Some(_) => {
+                    ctx.err_val(
+                        &ptr,
+                        "schema-invalid-format",
+                        "W31",
+                        format!(
+                            "`{}` must be a valid http:// or https:// URL",
+                            display_ptr(&ptr)
+                        ),
+                    );
+                    opt_ok = false;
+                    None
+                }
+                None => {
+                    opt_ok = false;
+                    None
+                }
+            }
+        }
+        None => None,
+    };
 
     if !opt_ok {
         return None;
@@ -2642,6 +2847,10 @@ fn validate_core_gateway(
         token_limit_service: token_limit_service?,
         kernel_ext_auth,
         kernel_ext_proc,
+        internal_gateway_name,
+        internal_port,
+        internal_max_request_bytes,
+        internal_access_log_collector,
     })
 }
 
@@ -2969,6 +3178,8 @@ fn validate_core(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<CoreSpec> {
             "metricsQuery",
             "usageKinds",
             "adapters",
+            "schedulerRuntime",
+            "schedulers",
         ],
     );
     let kernel = ctx
@@ -3097,7 +3308,38 @@ fn validate_core(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<CoreSpec> {
         }
         None => None,
     };
-    if !adapters_ok {
+    let mut scheduler_runtime_ok = true;
+    let scheduler_runtime = match obj.get("schedulerRuntime") {
+        Some(v) => {
+            let parsed = validate_core_scheduler_runtime(ctx, v);
+            if parsed.is_none() {
+                scheduler_runtime_ok = false;
+            }
+            parsed
+        }
+        None => None,
+    };
+    let mut schedulers_ok = true;
+    let schedulers = match obj.get("schedulers") {
+        Some(v) => match validate_core_schedulers(ctx, v) {
+            Some(list) => list,
+            None => {
+                schedulers_ok = false;
+                Vec::new()
+            }
+        },
+        None => Vec::new(),
+    };
+    if !schedulers.is_empty() && scheduler_runtime.is_none() && scheduler_runtime_ok {
+        ctx.err_val(
+            "/installation/core/schedulers",
+            "schema-missing-field",
+            "W38",
+            "`/installation/core/schedulerRuntime` is required whenever `/installation/core/schedulers` is non-empty (`SPEC.md` §8.6)",
+        );
+        scheduler_runtime_ok = false;
+    }
+    if !adapters_ok || !scheduler_runtime_ok || !schedulers_ok {
         return None;
     }
 
@@ -3113,7 +3355,291 @@ fn validate_core(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<CoreSpec> {
         metrics_query: metrics_query?,
         usage_kinds: usage_kinds?,
         adapters,
+        scheduler_runtime,
+        schedulers,
     })
+}
+
+fn validate_core_scheduler_runtime(
+    ctx: &mut ValidatorCtx<'_>,
+    val: &Value,
+) -> Option<CoreSchedulerRuntimeSpec> {
+    let p = "/installation/core/schedulerRuntime";
+    let obj = ctx.require_object(val, p)?;
+    ctx.check_closed_keys(
+        obj,
+        p,
+        &[
+            "schedulerChart",
+            "spiffeHelperImage",
+            "podSecurityVersion",
+            "nodeSelector",
+            "tolerations",
+        ],
+    );
+    let scheduler_chart = ctx.require_formatted_string(
+        obj,
+        p,
+        "schedulerChart",
+        |s| is_oci_chart_ref(s) && has_non_zero_sha256_digest(s),
+        "W31",
+        "must be an oci:// chart reference pinned by explicit semver and non-zero @sha256 digest",
+    );
+    let spiffe_helper_image = ctx.require_formatted_string(
+        obj,
+        p,
+        "spiffeHelperImage",
+        |s| is_pinned_image_ref(s) && has_non_zero_sha256_digest(s),
+        "W31",
+        "must be a pinned OCI image reference with non-zero @sha256 digest",
+    );
+    let pod_security_version = ctx.require_formatted_string(
+        obj,
+        p,
+        "podSecurityVersion",
+        is_pod_security_version,
+        "schema",
+        "must match `^v1\\.(?:29|[3-9][0-9])$` (`SPEC.md` §8.6)",
+    );
+    let node_selector = ctx.require_k8s_label_map(obj, p, "nodeSelector");
+    let mut opt_ok = true;
+    let tolerations = match obj.get("tolerations") {
+        Some(v) => {
+            match validate_control_plane_tolerations(
+                ctx,
+                v,
+                "/installation/core/schedulerRuntime/tolerations",
+            ) {
+                Some(tols) => tols,
+                None => {
+                    opt_ok = false;
+                    Vec::new()
+                }
+            }
+        }
+        None => Vec::new(),
+    };
+    if !opt_ok {
+        return None;
+    }
+    Some(CoreSchedulerRuntimeSpec {
+        scheduler_chart: scheduler_chart?,
+        spiffe_helper_image: spiffe_helper_image?,
+        pod_security_version: pod_security_version?,
+        node_selector: node_selector?,
+        tolerations,
+    })
+}
+
+fn validate_core_schedulers(
+    ctx: &mut ValidatorCtx<'_>,
+    val: &Value,
+) -> Option<Vec<CoreSchedulerSpec>> {
+    let p = "/installation/core/schedulers";
+    let Some(arr) = val.as_array() else {
+        ctx.err_val(
+            p,
+            "schema-invalid-type",
+            "schema",
+            "`/installation/core/schedulers` must be a list",
+        );
+        return None;
+    };
+    if arr.len() > 32 {
+        ctx.err_val(
+            p,
+            "schema-out-of-range",
+            "schema",
+            "`/installation/core/schedulers` must contain at most 32 items",
+        );
+        return None;
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    let mut seen_names = BTreeSet::new();
+    let mut ok = true;
+    for (idx, item) in arr.iter().enumerate() {
+        let ip = join_index(p, idx);
+        let Some(item_obj) = ctx.require_object(item, &ip) else {
+            ok = false;
+            continue;
+        };
+        let before = ctx.findings.len();
+        ctx.check_closed_keys(
+            item_obj,
+            &ip,
+            &[
+                "name",
+                "lifecycle",
+                "bindings",
+                "startCapabilities",
+                "adapters",
+            ],
+        );
+        if ctx.findings.len() > before {
+            ok = false;
+        }
+        let name = ctx.require_formatted_string(
+            item_obj,
+            &ip,
+            "name",
+            |s| validate_rfc1035_label(s, MAX_SCHEDULER_NAME_LEN).is_ok(),
+            "W2",
+            "must be a 1..=45 character RFC 1035 scheduler name (`SPEC.md` §8.6)",
+        );
+        let lifecycle = match item_obj.get("lifecycle") {
+            Some(v) => {
+                let lc_ptr = join_pointer(&ip, "lifecycle");
+                match ctx.as_string(v, &lc_ptr) {
+                    Some(s) => match s.parse::<SchedulerLifecycle>() {
+                        Ok(lc) => Some(lc),
+                        Err(_) => {
+                            ctx.err_val(
+                                &lc_ptr,
+                                "schema-invalid-enum",
+                                "schema",
+                                format!("`{lc_ptr}` must be `active` or `disabled`"),
+                            );
+                            None
+                        }
+                    },
+                    None => None,
+                }
+            }
+            None => Some(SchedulerLifecycle::Active),
+        };
+        let bindings = ctx.require_field(item_obj, &ip, "bindings").and_then(|v| {
+            let bp = join_pointer(&ip, "bindings");
+            let list = ctx.validate_unique_string_array(
+                v,
+                &bp,
+                1,
+                is_dns_label,
+                "schema",
+                "must be a valid DNS label (1..=63)",
+            )?;
+            if list.len() > 16 {
+                ctx.err_val(
+                    &bp,
+                    "schema-out-of-range",
+                    "schema",
+                    format!("`{bp}` must contain at most 16 items"),
+                );
+                return None;
+            }
+            Some(list)
+        });
+        let start_capabilities = ctx
+            .require_field(item_obj, &ip, "startCapabilities")
+            .and_then(|v| {
+                let cp = join_pointer(&ip, "startCapabilities");
+                let list = ctx.validate_unique_string_array(
+                    v,
+                    &cp,
+                    1,
+                    is_dns_label,
+                    "schema",
+                    "must be a valid DNS label (1..=63)",
+                )?;
+                if list.len() > 16 {
+                    ctx.err_val(
+                        &cp,
+                        "schema-out-of-range",
+                        "schema",
+                        format!("`{cp}` must contain at most 16 items"),
+                    );
+                    return None;
+                }
+                Some(list)
+            });
+        let adapters = ctx.require_field(item_obj, &ip, "adapters").and_then(|v| {
+            let ap = join_pointer(&ip, "adapters");
+            let Some(a_arr) = v.as_array() else {
+                ctx.err_val(
+                    &ap,
+                    "schema-invalid-type",
+                    "schema",
+                    format!("`{ap}` must be a list"),
+                );
+                return None;
+            };
+            if a_arr.is_empty() || a_arr.len() > 32 {
+                ctx.err_val(
+                    &ap,
+                    "schema-out-of-range",
+                    "schema",
+                    format!("`{ap}` must contain between 1 and 32 adapter target(s)"),
+                );
+                return None;
+            }
+            let mut targets = Vec::with_capacity(a_arr.len());
+            let mut seen_adapters = BTreeSet::new();
+            let mut a_ok = true;
+            for (a_idx, a_item) in a_arr.iter().enumerate() {
+                let aip = join_index(&ap, a_idx);
+                let Some(a_obj) = ctx.require_object(a_item, &aip) else {
+                    a_ok = false;
+                    continue;
+                };
+                let ab = ctx.findings.len();
+                ctx.check_closed_keys(a_obj, &aip, &["name", "port"]);
+                if ctx.findings.len() > ab {
+                    a_ok = false;
+                }
+                let a_name = ctx.require_formatted_string(
+                    a_obj,
+                    &aip,
+                    "name",
+                    is_adapter_name,
+                    "W2",
+                    "must be a 1..=45 character RFC 1035 adapter name",
+                );
+                let a_port = ctx
+                    .require_u64_range(a_obj, &aip, "port", 1024, 65535)
+                    .and_then(|n| u16::try_from(n).ok());
+                match (a_name, a_port) {
+                    (Some(an), Some(pt)) => {
+                        if !seen_adapters.insert(an.clone()) {
+                            ctx.err_val(
+                                &join_pointer(&aip, "name"),
+                                "schema-duplicate-item",
+                                "W38",
+                                format!("duplicate target adapter `{an}` at `{aip}`"),
+                            );
+                            a_ok = false;
+                        } else {
+                            targets.push(SchedulerAdapterTarget { name: an, port: pt });
+                        }
+                    }
+                    _ => a_ok = false,
+                }
+            }
+            if a_ok { Some(targets) } else { None }
+        });
+
+        match (name, lifecycle, bindings, start_capabilities, adapters) {
+            (Some(n), Some(lc), Some(b), Some(sc), Some(ad)) => {
+                if !seen_names.insert(n.clone()) {
+                    ctx.err_val(
+                        &join_pointer(&ip, "name"),
+                        "schema-duplicate-item",
+                        "W38",
+                        format!("duplicate scheduler `{n}` in `installation.core.schedulers`"),
+                    );
+                    ok = false;
+                } else {
+                    out.push(CoreSchedulerSpec {
+                        name: n,
+                        lifecycle: lc,
+                        bindings: b,
+                        start_capabilities: sc,
+                        adapters: ad,
+                    });
+                }
+            }
+            _ => ok = false,
+        }
+    }
+    if ok { Some(out) } else { None }
 }
 
 fn validate_entry(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<EntrySpec> {

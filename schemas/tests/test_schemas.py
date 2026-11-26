@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Feature: WS1b, WS-ENT-1
+# Feature: WS1b, WS-ENT-1, WS-ENT-3, WS-ENT-4
 """Schema meta-validation, fixture verification, W7/W18/W21 proofs, and weakening tests."""
 
 from __future__ import annotations
@@ -29,6 +29,7 @@ EXPECTED_SCHEMAS: frozenset[str] = frozenset(
         "tombstones.schema.json",
         "budgets.schema.json",
         "adapter.schema.json",
+        "scheduler.schema.json",
         "contracts/identity.schema.json",
         "contracts/git.schema.json",
         "contracts/delivery.schema.json",
@@ -2843,6 +2844,124 @@ class SchemaSuiteTest(unittest.TestCase):
                 doc = copy.deepcopy(valid_min)
                 mutate(doc)
                 self.assertTrue(list(budgets_validator.iter_errors(doc)), f"accepted budgets case {label}")
+
+    def test_phase3_schedulers_internal_gateway_and_push_broker_schemas(self) -> None:
+        inst_validator = Ecma262Draft202012Validator(load_json(SCHEMAS_DIR / "installation.schema.json"))
+        stream_validator = Ecma262Draft202012Validator(load_json(SCHEMAS_DIR / "stream.schema.json"))
+        inst_doc = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "installation.yaml").read_text(encoding="utf-8"))
+        stream_doc = yaml.safe_load(
+            (FIXTURES_DIR / "nordwerk" / "streams" / "lagerplanung.yaml").read_text(encoding="utf-8")
+        )
+
+        # Positive: installation.core.schedulers[], core.schedulerRuntime, and core.gateway.internal*
+        inst_ok = copy.deepcopy(inst_doc)
+        reg = inst_ok["installation"]["registry"]["url"].rstrip("/")
+        reg_host_path = reg.removeprefix("oci://").removeprefix("https://")
+        inst_ok["installation"]["core"]["schedulerRuntime"] = {
+            "schedulerChart": f"oci://{reg_host_path}/charts/scheduler:0.1.0@sha256:" + "a" * 64,
+            "spiffeHelperImage": f"{reg_host_path}/spiffe-helper:0.10.2@sha256:" + "b" * 64,
+            "podSecurityVersion": "v1.35",
+            "nodeSelector": {"node-role.nordwerk.example.org/pool": "core"},
+        }
+        inst_ok["installation"]["core"]["schedulers"] = [
+            {
+                "name": "schedule-ticker",
+                "lifecycle": "active",
+                "bindings": ["leistungsanfrage-bestand"],
+                "startCapabilities": ["fristen-pruefen"],
+                "adapters": [{"name": "schema-pg-adapter", "port": 8443}],
+            }
+        ]
+        inst_ok["installation"]["core"]["gateway"].update(
+            {
+                "internalGatewayName": "model-gateway-internal",
+                "internalPort": 9443,
+                "internalMaxRequestBytes": 8388608,
+                "internalAccessLogCollector": "http://otel-collector.obs-sys.svc.cluster.local:4321/v1/logs",
+            }
+        )
+        self.assertEqual(list(inst_validator.iter_errors(inst_ok)), [])
+
+        # Negative: missing schedulerRuntime, >32 dataClasses, buffer > 8 MiB, empty bindings, privileged adapter port < 1024, unknown field.
+        for label, mutate in (
+            ("missing-scheduler-runtime", lambda d: d["installation"]["core"].pop("schedulerRuntime")),
+            ("too-many-data-classes", lambda d: d["installation"].__setitem__("dataClasses", [f"cls-{i}" for i in range(33)])),
+            ("buffer-over-8mib", lambda d: d["installation"]["core"]["gateway"].__setitem__("internalMaxRequestBytes", 8388609)),
+            ("buffer-zero", lambda d: d["installation"]["core"]["gateway"].__setitem__("internalMaxRequestBytes", 0)),
+            ("empty-bindings", lambda d: d["installation"]["core"]["schedulers"][0].__setitem__("bindings", [])),
+            ("empty-caps", lambda d: d["installation"]["core"]["schedulers"][0].__setitem__("startCapabilities", [])),
+            ("adapter-port-80", lambda d: d["installation"]["core"]["schedulers"][0]["adapters"][0].__setitem__("port", 80)),
+            ("unknown-scheduler-key", lambda d: d["installation"]["core"]["schedulers"][0].__setitem__("extra", 1)),
+        ):
+            with self.subTest(bad_inst=label):
+                bad = copy.deepcopy(inst_ok)
+                mutate(bad)
+                self.assertTrue(list(inst_validator.iter_errors(bad)), f"accepted invalid case {label}")
+
+        # Positive: stream.pushBroker zero-egress sandboxed profile
+        pb_ok = copy.deepcopy(stream_doc)
+        pb_ok["stream"].update(
+            {
+                "name": "dokument-leser",
+                "runtime": "sandboxed",
+                "pool": "own",
+                "usesKernel": False,
+                "modelTokensPerDay": 0,
+                "offers": [],
+                "reaches": [],
+                "pushBroker": {
+                    "zeroEgress": True,
+                    "ingressPort": 8443,
+                    "allowedCallerNamespace": "adapter-doc-broker",
+                    "allowedCallerPodSelector": {"app.kubernetes.io/name": "binding-adapter"},
+                    "allowedCallerSpiffeIds": ["spiffe://nordwerk.example.org/adapter/doc-broker"],
+                },
+            }
+        )
+        self.assertEqual(list(stream_validator.iter_errors(pb_ok)), [])
+
+        # Negative: zeroEgress=false, stream-* caller namespace, reserved Cilium/K8s selector keys, empty spiffeIds, unknown key
+        for label, mutate in (
+            ("zero-egress-false", lambda d: d["stream"]["pushBroker"].__setitem__("zeroEgress", False)),
+            ("stream-caller-ns", lambda d: d["stream"]["pushBroker"].__setitem__("allowedCallerNamespace", "stream-foo")),
+            ("reserved-k8s-ns-key", lambda d: d["stream"]["pushBroker"].__setitem__("allowedCallerPodSelector", {"io.kubernetes.pod.namespace": "evil"})),
+            ("reserved-cilium-key", lambda d: d["stream"]["pushBroker"].__setitem__("allowedCallerPodSelector", {"io.cilium.k8s.policy.cluster": "evil"})),
+            ("empty-spiffe-ids", lambda d: d["stream"]["pushBroker"].__setitem__("allowedCallerSpiffeIds", [])),
+            ("unknown-pb-key", lambda d: d["stream"]["pushBroker"].__setitem__("extra", True)),
+        ):
+            with self.subTest(bad_pb=label):
+                bad = copy.deepcopy(pb_ok)
+                mutate(bad)
+                self.assertTrue(list(stream_validator.iter_errors(bad)), f"accepted invalid case {label}")
+
+        # Positive & negative: schemas/scheduler.schema.json (schedulers/<name>/scheduler.yaml)
+        sched_validator = Ecma262Draft202012Validator(load_json(SCHEMAS_DIR / "scheduler.schema.json"))
+        sched_ok = {
+            "schema": "workspaces/v1",
+            "scheduler": {
+                "name": "schedule-ticker",
+                "image": f"{reg_host_path}/scheduler-runner:1.0.0@sha256:" + "a" * 64,
+                "replicas": 1,
+                "runAsUser": 65532,
+                "intervalSeconds": 60,
+                "resources": {
+                    "requests": {"cpu": "25m", "memory": "64Mi", "ephemeralStorage": "32Mi"},
+                    "limits": {"cpu": "200m", "memory": "128Mi", "ephemeralStorage": "64Mi"},
+                },
+            },
+        }
+        self.assertEqual(list(sched_validator.iter_errors(sched_ok)), [])
+        for label, mutate in (
+            ("unpinned-image", lambda d: d["scheduler"].__setitem__("image", f"{reg_host_path}/scheduler-runner:1.0.0")),
+            ("replicas-3", lambda d: d["scheduler"].__setitem__("replicas", 3)),
+            ("uid-0", lambda d: d["scheduler"].__setitem__("runAsUser", 0)),
+            ("interval-1", lambda d: d["scheduler"].__setitem__("intervalSeconds", 1)),
+            ("unknown-key", lambda d: d["scheduler"].__setitem__("extra", 1)),
+        ):
+            with self.subTest(bad_sched_file=label):
+                bad = copy.deepcopy(sched_ok)
+                mutate(bad)
+                self.assertTrue(list(sched_validator.iter_errors(bad)), f"accepted invalid scheduler.yaml case {label}")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,154 @@
+{{- /* Feature: WS-ENT-3 */ -}}
+{{- /* Fail-closed NetworkPolicies and CiliumNetworkPolicy locked strictly to declared target adapters, core.kernel, and exact DNS (zero model-gateway egress, zero Stream egress, zero ingress; SPEC.md section 8.6). */ -}}
+{{- include "scheduler.requireInputs" . -}}
+{{- $ns := include "scheduler.namespace" . -}}
+{{- $inst := .Values.installation -}}
+{{- $sc := .Values.scheduler -}}
+{{- $prefix := $inst.labelPrefix -}}
+{{- $kernelParts := splitList "/" $inst.core.kernel.service -}}
+{{- $kernelNs := index $kernelParts 0 -}}
+{{- $kernelSvc := index $kernelParts 1 -}}
+{{- $kernelFqdn := printf "%s.%s.svc.cluster.local" $kernelSvc $kernelNs -}}
+{{- $kernelShort := printf "%s.%s.svc" $kernelSvc $kernelNs -}}
+{{- $rawDnsNames := list
+  $kernelFqdn
+  (printf "%s.%s.svc.cluster.local" $kernelFqdn $ns)
+  (printf "%s.svc.cluster.local" $kernelFqdn)
+  (printf "%s.cluster.local" $kernelFqdn)
+  (printf "%s.%s.svc.cluster.local" $kernelShort $ns)
+  (printf "%s.svc.cluster.local" $kernelShort)
+-}}
+{{- range $ad := $sc.adapters -}}
+  {{- $adNs := printf "adapter-%s" $ad.name -}}
+  {{- $adFqdn := printf "adapter.%s.svc.cluster.local" $adNs -}}
+  {{- $adShort := printf "adapter.%s.svc" $adNs -}}
+  {{- $rawDnsNames = append $rawDnsNames $adFqdn -}}
+  {{- $rawDnsNames = append $rawDnsNames (printf "%s.%s.svc.cluster.local" $adFqdn $ns) -}}
+  {{- $rawDnsNames = append $rawDnsNames (printf "%s.svc.cluster.local" $adFqdn) -}}
+  {{- $rawDnsNames = append $rawDnsNames (printf "%s.cluster.local" $adFqdn) -}}
+  {{- $rawDnsNames = append $rawDnsNames (printf "%s.%s.svc.cluster.local" $adShort $ns) -}}
+  {{- $rawDnsNames = append $rawDnsNames (printf "%s.svc.cluster.local" $adShort) -}}
+{{- end -}}
+{{- $dnsMatchNames := list -}}
+{{- range $cand := $rawDnsNames -}}
+  {{- if le (len $cand) 253 -}}
+    {{- $dnsMatchNames = append $dnsMatchNames $cand -}}
+  {{- end -}}
+{{- end -}}
+{{- $dnsMatchNames = uniq $dnsMatchNames | sortAlpha -}}
+# 0. Default deny-all ingress and egress for every pod in scheduler-<name> (always rendered, including disabled).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "scheduler.commonLabels" . | nindent 4 }}
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+{{- if eq $sc.lifecycle "active" }}
+---
+# 1. Scheduler TCP egress strictly to core.kernel and declared target binding adapters (zero model-gateway egress, zero Stream egress, zero L4 DNS).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-scheduler-egress
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "scheduler.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: scheduler
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: scheduler
+      app.kubernetes.io/instance: {{ $sc.name | quote }}
+      {{ printf "%s/scheduler" $prefix | quote }}: {{ $sc.name | quote }}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $kernelNs | quote }}
+          podSelector:
+            matchLabels:
+              {{- range $k := keys $inst.core.kernel.podSelector | sortAlpha }}
+              {{ $k | quote }}: {{ index $inst.core.kernel.podSelector $k | quote }}
+              {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ int64 $inst.core.kernel.port }}
+    {{- range $ad := $sc.adapters }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ printf "adapter-%s" $ad.name | quote }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: binding-adapter
+              app.kubernetes.io/instance: {{ $ad.name | quote }}
+              {{ printf "%s/adapter" $prefix | quote }}: {{ $ad.name | quote }}
+      ports:
+        - protocol: TCP
+          port: {{ int64 $ad.port }}
+    {{- end }}
+---
+# 2. CiliumNetworkPolicy locking scheduler egress strictly to core.kernel, declared target adapters, and exact L7 DNS matchName rules (zero model-gateway egress, zero wildcards).
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: allow-scheduler-egress
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "scheduler.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: scheduler
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: scheduler
+      app.kubernetes.io/instance: {{ $sc.name | quote }}
+      {{ printf "%s/scheduler" $prefix | quote }}: {{ $sc.name | quote }}
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            "k8s:io.kubernetes.pod.namespace": {{ $kernelNs | quote }}
+            {{- range $k := keys $inst.core.kernel.podSelector | sortAlpha }}
+            {{ printf "k8s:%s" $k | quote }}: {{ index $inst.core.kernel.podSelector $k | quote }}
+            {{- end }}
+      toPorts:
+        - ports:
+            - port: {{ printf "%d" (int64 $inst.core.kernel.port) | quote }}
+              protocol: TCP
+    {{- range $ad := $sc.adapters }}
+    - toEndpoints:
+        - matchLabels:
+            "k8s:io.kubernetes.pod.namespace": {{ printf "adapter-%s" $ad.name | quote }}
+            "k8s:app.kubernetes.io/name": binding-adapter
+            "k8s:app.kubernetes.io/instance": {{ $ad.name | quote }}
+            {{ printf "k8s:%s/adapter" $prefix | quote }}: {{ $ad.name | quote }}
+      toPorts:
+        - ports:
+            - port: {{ printf "%d" (int64 $ad.port) | quote }}
+              protocol: TCP
+    {{- end }}
+    - toEndpoints:
+        - matchLabels:
+            "k8s:io.kubernetes.pod.namespace": {{ $inst.host.dns.namespace | quote }}
+            {{- range $k := keys $inst.host.dns.podSelector | sortAlpha }}
+            {{ printf "k8s:%s" $k | quote }}: {{ index $inst.host.dns.podSelector $k | quote }}
+            {{- end }}
+      toPorts:
+        - ports:
+            - port: {{ printf "%d" (int64 $inst.host.dns.port) | quote }}
+              protocol: UDP
+            - port: {{ printf "%d" (int64 $inst.host.dns.port) | quote }}
+              protocol: TCP
+          rules:
+            dns:
+              {{- range $name := $dnsMatchNames }}
+              - matchName: {{ $name | quote }}
+              {{- end }}
+{{- end }}

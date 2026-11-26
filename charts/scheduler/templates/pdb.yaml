@@ -1,0 +1,23 @@
+{{- /* Feature: WS-ENT-3 */ -}}
+{{- /* Optional PodDisruptionBudget when active scheduler replicas >= 2 (SPEC.md section 8.6). */ -}}
+{{- include "scheduler.requireInputs" . -}}
+{{- if and (eq .Values.scheduler.lifecycle "active") (ge (int64 .Values.scheduler.replicas) 2) }}
+{{- $ns := include "scheduler.namespace" . -}}
+{{- $sc := .Values.scheduler -}}
+{{- $prefix := .Values.installation.labelPrefix -}}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: scheduler
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "scheduler.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: scheduler
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: scheduler
+      app.kubernetes.io/instance: {{ $sc.name | quote }}
+      {{ printf "%s/scheduler" $prefix | quote }}: {{ $sc.name | quote }}
+{{- end }}

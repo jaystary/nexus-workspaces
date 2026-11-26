@@ -1,0 +1,6 @@
+# Feature: WS-ENT-3
+# Both `installation` and `scheduler` MUST be supplied via `-f` or Argo CD `valuesObject` (chart fails
+# closed if empty). CI lint/template uses `ci/*-values.yaml`.
+schema: workspaces/v1
+installation: {}
+scheduler: {}

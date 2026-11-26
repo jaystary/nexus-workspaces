@@ -112,6 +112,11 @@ Version 1 supports CiliumNetworkPolicy only under D8/W32 (SPEC.md §§4.2, 5.2).
   {{- $adapterRepoURL := regexReplaceAll ":[^:/]+@sha256:[0-9a-f]{64}$" $adapterChartRef "" -}}
   {{- $chartRepos = append $chartRepos $adapterRepoURL -}}
 {{- end -}}
+{{- if eq (include "installation.hasSchedulerRuntime" .) "true" -}}
+  {{- $schedChartRef := .Values.installation.core.schedulerRuntime.schedulerChart -}}
+  {{- $schedRepoURL := regexReplaceAll ":[^:/]+@sha256:[0-9a-f]{64}$" $schedChartRef "" -}}
+  {{- $chartRepos = append $chartRepos $schedRepoURL -}}
+{{- end -}}
 {{- $chartRepos = uniq $chartRepos | sortAlpha -}}
 {{- if eq (len $chartRepos) 0 -}}
   {{- fail "installation.rings must declare at least one ring under installation.registry.url" -}}
@@ -175,6 +180,8 @@ PriorityClasses, syncer APF, and CEL ValidatingAdmissionPolicies.
 {{- define "installation.controlPlanePriorityClassName" -}}workspace-control-plane{{- end -}}
 
 {{- define "installation.adapterPriorityClassName" -}}workspace-binding-adapter{{- end -}}
+
+{{- define "installation.schedulerPriorityClassName" -}}workspace-scheduler{{- end -}}
 
 {{- define "installation.workloadPriorityClassName" -}}workspace-workload{{- end -}}
 
@@ -797,8 +804,8 @@ malformed `labelSelector` / `matchLabelKeys`.
   {{- fail (printf "installation.core.controllerSpiffeId %q must lie under %s with no wildcards or '..'" $cid $prefix) -}}
 {{- end -}}
 {{- $cidPath := trimPrefix $prefix $cid -}}
-{{- if or (eq $cidPath "stream") (hasPrefix "stream/" $cidPath) (eq $cidPath "adapter") (hasPrefix "adapter/" $cidPath) -}}
-  {{- fail (printf "installation.core.controllerSpiffeId %q must not use reserved /stream or /adapter path" $cid) -}}
+{{- if or (eq $cidPath "stream") (hasPrefix "stream/" $cidPath) (eq $cidPath "adapter") (hasPrefix "adapter/" $cidPath) (eq $cidPath "scheduler") (hasPrefix "scheduler/" $cidPath) -}}
+  {{- fail (printf "installation.core.controllerSpiffeId %q must not use reserved /stream, /adapter, or /scheduler path" $cid) -}}
 {{- end -}}
 {{- if eq $cid $kid -}}
   {{- fail (printf "installation.core.controllerSpiffeId must be distinct from kernelSpiffeId (%q)" $cid) -}}
@@ -811,12 +818,12 @@ malformed `labelSelector` / `matchLabelKeys`.
 {{- $td := toString (required "installation.core.trustDomain is required" $core.trustDomain) -}}
 {{- $kid := toString (required "installation.core.kernelSpiffeId is required" $core.kernelSpiffeId) -}}
 {{- $prefix := printf "spiffe://%s/" $td -}}
-{{- if or (not (hasPrefix $prefix $kid)) (contains "*" $kid) (contains ".." $kid) (contains "?" $kid) (contains "#" $kid) -}}
-  {{- fail (printf "installation.core.kernelSpiffeId %q must lie under %s with no wildcards or '..'" $kid $prefix) -}}
+{{- if or (not (hasPrefix $prefix $kid)) (not (regexMatch "^spiffe://[a-z0-9]([a-z0-9._-]{0,253}[a-z0-9])?(/[A-Za-z0-9._-]+)+$" $kid)) (contains "*" $kid) (contains ".." $kid) (contains "?" $kid) (contains "#" $kid) (regexMatch "/\\.{1,2}(/|$)" $kid) -}}
+  {{- fail (printf "installation.core.kernelSpiffeId %q must be a valid SPIFFE ID under %s with no wildcards or dot segments" $kid $prefix) -}}
 {{- end -}}
 {{- $kidPath := trimPrefix $prefix $kid -}}
-{{- if or (eq $kidPath "stream") (hasPrefix "stream/" $kidPath) (eq $kidPath "adapter") (hasPrefix "adapter/" $kidPath) -}}
-  {{- fail (printf "installation.core.kernelSpiffeId %q must not use reserved /stream or /adapter path" $kid) -}}
+{{- if or (eq $kidPath "stream") (hasPrefix "stream/" $kidPath) (eq $kidPath "adapter") (hasPrefix "adapter/" $kidPath) (eq $kidPath "scheduler") (hasPrefix "scheduler/" $kidPath) -}}
+  {{- fail (printf "installation.core.kernelSpiffeId %q must not use reserved /stream, /adapter, or /scheduler path" $kid) -}}
 {{- end -}}
 {{- $kid -}}
 {{- end -}}
@@ -1117,6 +1124,9 @@ Fail-closed helpers for W1 binding-adapter runtime placement (`installation.core
   {{- end -}}
   {{- if hasPrefix "adapter-" $ns -}}
     {{- fail (printf "%s namespace %q must not use reserved adapter-* prefix (SPEC.md section 8.5)" (index $item "field") $ns) -}}
+  {{- end -}}
+  {{- if hasPrefix "scheduler-" $ns -}}
+    {{- fail (printf "%s namespace %q must not use reserved scheduler-* prefix (SPEC.md section 8.6)" (index $item "field") $ns) -}}
   {{- end -}}
 {{- end -}}
 {{- end -}}
@@ -1647,6 +1657,325 @@ kosten
 {{- index $scm "name" -}}
 {{- else -}}
 workspace-epic-spend
+{{- end -}}
+{{- end -}}
+
+{{/*
+Feature: WS-ENT-3
+Fail-closed helper for optional `installation.core.schedulers[]` (SPEC.md section 8.6).
+Returns "false" with zero drift when omitted or empty.
+*/}}
+{{- define "installation.schedulersApplicationSetName" -}}
+workspace-schedulers
+{{- end -}}
+
+{{- define "installation.schedulerNodeSelectorCelCondition" -}}
+{{- $inst := .Values.installation -}}
+{{- $selector := $inst.core.schedulerRuntime.nodeSelector -}}
+{{- $mapExpr := "variables.nodeSelector" -}}
+{{- $sortedKeys := keys $selector | sortAlpha -}}
+{{- $clauses := list -}}
+{{- range $k := $sortedKeys -}}
+  {{- $v := index $selector $k -}}
+  {{- $clauses = append $clauses (printf "(%s in %s && %s[%s] == %s)" ($k | toJson) $mapExpr $mapExpr ($k | toJson) ($v | toJson)) -}}
+{{- end -}}
+{{- $labelPrefix := toString $inst.labelPrefix -}}
+{{- $poolKey := printf "%s/pool" $labelPrefix -}}
+{{- $placeholderPrefix := "workspace.example.invalid/" -}}
+{{- $rawSharedNs := $inst.pools.shared.nodeSelector -}}
+{{- $stripShared := or (ne $labelPrefix "workspace.example.invalid") (gt (len $rawSharedNs) 1) -}}
+{{- $sharedNs := dict -}}
+{{- range $k, $v := $rawSharedNs -}}
+  {{- if not (and $stripShared (hasPrefix $placeholderPrefix $k)) -}}
+    {{- $_ := set $sharedNs $k $v -}}
+  {{- end -}}
+{{- end -}}
+{{- $rawCpNs := $inst.pools.controlPlane.nodeSelector -}}
+{{- $stripCp := or (ne $labelPrefix "workspace.example.invalid") (gt (len $rawCpNs) 1) -}}
+{{- $cpNs := dict -}}
+{{- range $k, $v := $rawCpNs -}}
+  {{- if not (and $stripCp (hasPrefix $placeholderPrefix $k)) -}}
+    {{- $_ := set $cpNs $k $v -}}
+  {{- end -}}
+{{- end -}}
+{{- $antiChecks := list -}}
+{{- $hasPoolDoesNotExist := false -}}
+{{- if not (hasKey $selector $poolKey) -}}
+  {{- $antiChecks = append $antiChecks (printf "t.matchExpressions.exists(e, e.key == %s && e.operator == \"DoesNotExist\")" ($poolKey | toJson)) -}}
+  {{- $hasPoolDoesNotExist = true -}}
+{{- end -}}
+{{- $notInMap := dict -}}
+{{- range $poolNs := (list $sharedNs $cpNs) -}}
+  {{- $alreadyExcluded := false -}}
+  {{- range $k, $v := $poolNs -}}
+    {{- if and (hasKey $selector $k) (ne (toString (index $selector $k)) (toString $v)) -}}
+      {{- $alreadyExcluded = true -}}
+    {{- end -}}
+    {{- if and $hasPoolDoesNotExist (eq $k $poolKey) -}}
+      {{- $alreadyExcluded = true -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if not $alreadyExcluded -}}
+    {{- $pKeys := keys $poolNs | sortAlpha -}}
+    {{- $picked := false -}}
+    {{- range $k := $pKeys -}}
+      {{- if and (not $picked) (not (hasKey $selector $k)) -}}
+        {{- $cur := index $notInMap $k | default list -}}
+        {{- $cur = append $cur (toString (index $poolNs $k)) | uniq | sortAlpha -}}
+        {{- $_ := set $notInMap $k $cur -}}
+        {{- $picked = true -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- range $k := keys $notInMap | sortAlpha -}}
+  {{- $vals := index $notInMap $k -}}
+  {{- $valChecks := list -}}
+  {{- range $v := $vals -}}
+    {{- $valChecks = append $valChecks (printf "(%s in e.values)" ($v | toJson)) -}}
+  {{- end -}}
+  {{- $antiChecks = append $antiChecks (printf "t.matchExpressions.exists(e, e.key == %s && e.operator == \"NotIn\" && has(e.values) && %s)" ($k | toJson) (join " && " $valChecks)) -}}
+{{- end -}}
+{{- if gt (len $antiChecks) 0 -}}
+  {{- $clauses = append $clauses (printf "(has(object.spec.affinity) && has(object.spec.affinity.nodeAffinity) && has(object.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution) && has(object.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms) && size(object.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms) > 0 && object.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms.all(t, has(t.matchExpressions) && %s))" (join " && " $antiChecks)) -}}
+{{- end -}}
+{{- join " && " $clauses -}}
+{{- end -}}
+
+{{- define "installation.hasSchedulerRuntime" -}}
+{{- if ne (include "installation.hasCore" .) "true" -}}
+false
+{{- else -}}
+  {{- $core := .Values.installation.core -}}
+  {{- if not (hasKey $core "schedulerRuntime") -}}
+false
+  {{- else -}}
+    {{- $rt := index $core "schedulerRuntime" -}}
+    {{- if or (not (kindIs "map" $rt)) (empty $rt) -}}
+      {{- fail "installation.core.schedulerRuntime must be a non-empty mapping when present (SPEC.md section 8.6)" -}}
+    {{- end -}}
+    {{- $regOci := include "installation.registryOciBase" . -}}
+    {{- $regHostPath := include "installation.registryHostAndPath" . -}}
+    {{- $zeroDigest := "@sha256:0000000000000000000000000000000000000000000000000000000000000000" -}}
+    {{- $sChart := required "installation.core.schedulerRuntime.schedulerChart is required" $rt.schedulerChart -}}
+    {{- if or (not (kindIs "string" $sChart)) (not (regexMatch "^oci://.+:[^:/]+@sha256:[0-9a-f]{64}$" $sChart)) (hasSuffix $zeroDigest $sChart) (contains "*" $sChart) -}}
+      {{- fail (printf "installation.core.schedulerRuntime.schedulerChart must be a digest-pinned oci:// ref with non-zero sha256, got %q" $sChart) -}}
+    {{- end -}}
+    {{- $sChartRepo := regexReplaceAll ":[^:/]+@sha256:[0-9a-f]{64}$" $sChart "" -}}
+    {{- if not (hasPrefix (printf "%s/" $regOci) $sChartRepo) -}}
+      {{- fail (printf "installation.core.schedulerRuntime.schedulerChart (%q) must lie under installation.registry.url (%q)" $sChartRepo $regOci) -}}
+    {{- end -}}
+    {{- $sHelper := required "installation.core.schedulerRuntime.spiffeHelperImage is required" $rt.spiffeHelperImage -}}
+    {{- if or (not (kindIs "string" $sHelper)) (not (regexMatch "^.*@sha256:[0-9a-f]{64}$" $sHelper)) (hasSuffix $zeroDigest $sHelper) (not (hasPrefix (printf "%s/" $regHostPath) $sHelper)) -}}
+      {{- fail (printf "installation.core.schedulerRuntime.spiffeHelperImage (%q) must be digest-pinned under installation.registry.url (%q)" $sHelper $regHostPath) -}}
+    {{- end -}}
+    {{- $sPsa := required "installation.core.schedulerRuntime.podSecurityVersion is required" $rt.podSecurityVersion -}}
+    {{- if or (not (kindIs "string" $sPsa)) (not (regexMatch "^v1\\.(29|[3-9][0-9])$" $sPsa)) -}}
+      {{- fail (printf "installation.core.schedulerRuntime.podSecurityVersion must match ^v1\\.(29|[3-9][0-9])$, got %q" $sPsa) -}}
+    {{- end -}}
+    {{- $sNs := required "installation.core.schedulerRuntime.nodeSelector is required" $rt.nodeSelector -}}
+    {{- if or (not (kindIs "map" $sNs)) (eq (len $sNs) 0) -}}
+      {{- fail "installation.core.schedulerRuntime.nodeSelector must be a non-empty label map" -}}
+    {{- end -}}
+    {{- $labelPrefix := toString .Values.installation.labelPrefix -}}
+    {{- $placeholderPrefix := "workspace.example.invalid/" -}}
+    {{- $rawSharedNs := .Values.installation.pools.shared.nodeSelector -}}
+    {{- $stripShared := or (ne $labelPrefix "workspace.example.invalid") (gt (len $rawSharedNs) 1) -}}
+    {{- $sharedNs := dict -}}
+    {{- range $k, $v := $rawSharedNs -}}
+      {{- if not (and $stripShared (hasPrefix $placeholderPrefix $k)) -}}
+        {{- $_ := set $sharedNs $k $v -}}
+      {{- end -}}
+    {{- end -}}
+    {{- $rawCpNs := .Values.installation.pools.controlPlane.nodeSelector -}}
+    {{- $stripCp := or (ne $labelPrefix "workspace.example.invalid") (gt (len $rawCpNs) 1) -}}
+    {{- $cpNs := dict -}}
+    {{- range $k, $v := $rawCpNs -}}
+      {{- if not (and $stripCp (hasPrefix $placeholderPrefix $k)) -}}
+        {{- $_ := set $cpNs $k $v -}}
+      {{- end -}}
+    {{- end -}}
+    {{- $sharedSubS := true -}}
+    {{- range $k, $v := $sharedNs -}}
+      {{- if not (and (hasKey $sNs $k) (eq (toString (index $sNs $k)) (toString $v))) -}}
+        {{- $sharedSubS = false -}}
+      {{- end -}}
+    {{- end -}}
+    {{- $sSubShared := true -}}
+    {{- range $k, $v := $sNs -}}
+      {{- if not (and (hasKey $sharedNs $k) (eq (toString (index $sharedNs $k)) (toString $v))) -}}
+        {{- $sSubShared = false -}}
+      {{- end -}}
+    {{- end -}}
+    {{- if or $sharedSubS $sSubShared -}}
+      {{- fail "installation.core.schedulerRuntime.nodeSelector must be disjoint from installation.pools.shared.nodeSelector (neither equal, subset, nor superset; SPEC.md section 8.6)" -}}
+    {{- end -}}
+    {{- $cpSubS := true -}}
+    {{- range $k, $v := $cpNs -}}
+      {{- if not (and (hasKey $sNs $k) (eq (toString (index $sNs $k)) (toString $v))) -}}
+        {{- $cpSubS = false -}}
+      {{- end -}}
+    {{- end -}}
+    {{- $sSubCp := true -}}
+    {{- range $k, $v := $sNs -}}
+      {{- if not (and (hasKey $cpNs $k) (eq (toString (index $cpNs $k)) (toString $v))) -}}
+        {{- $sSubCp = false -}}
+      {{- end -}}
+    {{- end -}}
+    {{- if or $cpSubS $sSubCp -}}
+      {{- fail "installation.core.schedulerRuntime.nodeSelector must be disjoint from installation.pools.controlPlane.nodeSelector (neither equal, subset, nor superset; SPEC.md section 8.6)" -}}
+    {{- end -}}
+    {{- $schedPoolKey := printf "%s/pool" $labelPrefix -}}
+    {{- if hasKey $sNs $schedPoolKey -}}
+      {{- $sPoolVal := toString (index $sNs $schedPoolKey) -}}
+      {{- if and (hasKey $sharedNs $schedPoolKey) (eq (toString (index $sharedNs $schedPoolKey)) $sPoolVal) -}}
+        {{- fail (printf "installation.core.schedulerRuntime.nodeSelector[%q] must not equal installation.pools.shared.nodeSelector value (SPEC.md section 8.6)" $schedPoolKey) -}}
+      {{- end -}}
+      {{- if and (hasKey $cpNs $schedPoolKey) (eq (toString (index $cpNs $schedPoolKey)) $sPoolVal) -}}
+        {{- fail (printf "installation.core.schedulerRuntime.nodeSelector[%q] must not equal installation.pools.controlPlane.nodeSelector value (SPEC.md section 8.6)" $schedPoolKey) -}}
+      {{- end -}}
+    {{- end -}}
+true
+  {{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "installation.hasSchedulers" -}}
+{{- if ne (include "installation.hasCore" .) "true" -}}
+false
+{{- else -}}
+  {{- $core := .Values.installation.core -}}
+  {{- if not (hasKey $core "schedulers") -}}
+false
+  {{- else -}}
+    {{- $scheds := index $core "schedulers" -}}
+    {{- if not (kindIs "slice" $scheds) -}}
+      {{- fail "installation.core.schedulers must be a list when present" -}}
+    {{- end -}}
+    {{- if eq (len $scheds) 0 -}}
+false
+    {{- else -}}
+      {{- if ne (include "installation.hasSchedulerRuntime" .) "true" -}}
+        {{- fail "installation.core.schedulerRuntime is required when installation.core.schedulers is non-empty (SPEC.md section 8.6)" -}}
+      {{- end -}}
+      {{- $declaredAdapters := dict -}}
+      {{- if and (hasKey $core "adapters") (kindIs "map" (index $core "adapters")) (hasKey (index $core "adapters") "declared") (kindIs "slice" (index (index $core "adapters") "declared")) -}}
+        {{- range $da := (index (index $core "adapters") "declared") -}}
+          {{- if and (kindIs "map" $da) (hasKey $da "name") (hasKey $da "port") -}}
+            {{- $_ := set $declaredAdapters (toString $da.name) (int64 $da.port) -}}
+          {{- end -}}
+        {{- end -}}
+      {{- end -}}
+      {{- $seen := dict -}}
+      {{- range $idx, $sc := $scheds -}}
+        {{- if not (kindIs "map" $sc) -}}
+          {{- fail (printf "installation.core.schedulers[%d] must be a mapping" $idx) -}}
+        {{- end -}}
+        {{- $sname := required (printf "installation.core.schedulers[%d].name is required" $idx) $sc.name -}}
+        {{- if or (not (kindIs "string" $sname)) (not (regexMatch "^[a-z]([a-z0-9-]{0,43}[a-z0-9])?$" $sname)) -}}
+          {{- fail (printf "installation.core.schedulers[%d].name must be a 1..=45 char RFC 1035 label, got %q" $idx $sname) -}}
+        {{- end -}}
+        {{- if hasKey $seen $sname -}}
+          {{- fail (printf "installation.core.schedulers contains duplicate name %q" $sname) -}}
+        {{- end -}}
+        {{- $_ := set $seen $sname true -}}
+        {{- $lc := toString ($sc.lifecycle | default "active") -}}
+        {{- if not (has $lc (list "active" "disabled")) -}}
+          {{- fail (printf "installation.core.schedulers[%d].lifecycle must be active or disabled, got %q" $idx $lc) -}}
+        {{- end -}}
+        {{- $ads := required (printf "installation.core.schedulers[%d].adapters is required" $idx) $sc.adapters -}}
+        {{- if or (not (kindIs "slice" $ads)) (eq (len $ads) 0) -}}
+          {{- fail (printf "installation.core.schedulers[%d].adapters must be a non-empty list" $idx) -}}
+        {{- end -}}
+        {{- range $aIdx, $ad := $ads -}}
+          {{- $an := toString (required (printf "installation.core.schedulers[%d].adapters[%d].name is required" $idx $aIdx) $ad.name) -}}
+          {{- $ap := int64 (include "installation.validatePort" (dict "name" (printf "installation.core.schedulers[%d].adapters[%d].port" $idx $aIdx) "value" $ad.port)) -}}
+          {{- if not (hasKey $declaredAdapters $an) -}}
+            {{- fail (printf "installation.core.schedulers[%d].adapters[%d] targets undeclared adapter %q not in installation.core.adapters.declared (SPEC.md section 8.6)" $idx $aIdx $an) -}}
+          {{- end -}}
+          {{- if ne (int64 (index $declaredAdapters $an)) $ap -}}
+            {{- fail (printf "installation.core.schedulers[%d].adapters[%d] port %d mismatches declared port %d for adapter %q" $idx $aIdx $ap (int64 (index $declaredAdapters $an)) $an) -}}
+          {{- end -}}
+        {{- end -}}
+      {{- end -}}
+true
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Feature: WS-ENT-4
+Fail-closed helpers for optional `installation.core.gateway.internalGatewayName` (SPEC.md section 8.7).
+Returns "false" with zero drift when omitted.
+*/}}
+{{- define "installation.hasInternalGateway" -}}
+{{- if ne (include "installation.hasCore" .) "true" -}}
+false
+{{- else -}}
+  {{- $gw := .Values.installation.core.gateway -}}
+  {{- if or (not (kindIs "map" $gw)) (not (hasKey $gw "internalGatewayName")) (empty (index $gw "internalGatewayName")) -}}
+false
+  {{- else -}}
+    {{- $igw := toString (index $gw "internalGatewayName") -}}
+    {{- include "installation.validateRfc1035Label" (dict "name" "installation.core.gateway.internalGatewayName" "value" $igw) -}}
+    {{- if eq $igw (toString ($gw.gatewayName | default "")) -}}
+      {{- fail "installation.core.gateway.internalGatewayName must be distinct from installation.core.gateway.gatewayName" -}}
+    {{- end -}}
+    {{- if hasKey $gw "internalPort" -}}
+      {{- $_ := include "installation.validatePort" (dict "name" "installation.core.gateway.internalPort" "value" (index $gw "internalPort")) -}}
+    {{- end -}}
+    {{- if hasKey $gw "internalMaxRequestBytes" -}}
+      {{- $rawMax := index $gw "internalMaxRequestBytes" -}}
+      {{- if or (kindIs "invalid" $rawMax) (kindIs "bool" $rawMax) (kindIs "string" $rawMax) (kindIs "map" $rawMax) (kindIs "slice" $rawMax) -}}
+        {{- fail (printf "installation.core.gateway.internalMaxRequestBytes must be an integer in 1..=8388608, got %v" $rawMax) -}}
+      {{- end -}}
+      {{- $maxBytes := int64 $rawMax -}}
+      {{- if or (ne (float64 $maxBytes) (float64 $rawMax)) (lt $maxBytes 1) (gt $maxBytes 8388608) -}}
+        {{- fail (printf "installation.core.gateway.internalMaxRequestBytes must be in 1..=8388608 (<= 8 MiB), got %v" $rawMax) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- if hasKey $gw "internalAccessLogCollector" -}}
+      {{- $url := toString (index $gw "internalAccessLogCollector") -}}
+      {{- if not (regexMatch "^https?://[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*(:[0-9]{1,5})?(/[A-Za-z0-9._~:@!$&'()*+,;=%/-]*)?$" $url) -}}
+        {{- fail (printf "installation.core.gateway.internalAccessLogCollector must be a valid http:// or https:// URL, got %q" $url) -}}
+      {{- end -}}
+    {{- end -}}
+true
+  {{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "installation.internalGatewayMaxRequestBytes" -}}
+{{- $gw := .Values.installation.core.gateway | default dict -}}
+{{- if hasKey $gw "internalMaxRequestBytes" -}}
+{{- printf "%d" (int64 (index $gw "internalMaxRequestBytes")) -}}
+{{- else -}}
+8388608
+{{- end -}}
+{{- end -}}
+
+{{- define "installation.internalGatewayAccessLogOrigin" -}}
+{{- $gw := .Values.installation.core.gateway | default dict -}}
+{{- if and (hasKey $gw "internalAccessLogCollector") (not (empty (index $gw "internalAccessLogCollector"))) -}}
+{{- $raw := toString (index $gw "internalAccessLogCollector") -}}
+{{- regexReplaceAll "^(https?://[^/?#]+).*$" $raw "$1" -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "installation.internalGatewayAccessLogPath" -}}
+{{- $gw := .Values.installation.core.gateway | default dict -}}
+{{- if and (hasKey $gw "internalAccessLogCollector") (not (empty (index $gw "internalAccessLogCollector"))) -}}
+{{- $raw := toString (index $gw "internalAccessLogCollector") -}}
+{{- $origin := regexReplaceAll "^(https?://[^/?#]+).*$" $raw "$1" -}}
+{{- $tail := trimPrefix $origin $raw -}}
+{{- if and (not (empty $tail)) (ne $tail "/") -}}
+{{- $tail -}}
+{{- else -}}
+/v1/logs
+{{- end -}}
+{{- else -}}
+/v1/logs
 {{- end -}}
 {{- end -}}
 
