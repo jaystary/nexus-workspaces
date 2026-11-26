@@ -21,6 +21,32 @@ use crate::error::{ModelError, StrictYamlErrorKind};
 /// Maximum container nesting depth permitted in a declaration document.
 pub const MAX_YAML_NESTING_DEPTH: usize = 64;
 
+/// Maximum UTF-8 byte length permitted for any single YAML mapping key (`#152`).
+///
+/// Prevents memory amplification when RFC 6901 JSON pointers in [`SpanMap`] repeat ancestor keys
+/// across large sequences or nested objects.
+pub const MAX_YAML_KEY_BYTES: usize = 1024;
+
+/// Maximum total parsed YAML nodes (containers, mapping keys, and scalar values) permitted in a
+/// single strict-YAML document (`#152`).
+pub const MAX_YAML_NODES: usize = 100_000;
+
+/// Maximum unquoted flow-collection tokens permitted during the `O(n)` pre-scan before invoking
+/// `saphyr-parser` (`#152`).
+///
+/// Any valid strict-YAML document with at most `MAX_YAML_NODES` nodes emits at most 3 flow tokens
+/// per node plus the outer collection delimiters (`[[], [], ...]` is the tightest valid ratio), so
+/// `MAX_YAML_NODES * 3 + 2` never rejects a valid document while bounding `saphyr-parser`'s
+/// `flow_level > 0` token queue before heap allocation.
+const MAX_YAML_FLOW_TOKENS: usize = MAX_YAML_NODES * 3 + 2;
+
+/// Maximum cumulative UTF-8 byte budget for RFC 6901 JSON pointer strings stored in [`SpanMap`]
+/// across a single strict-YAML document (`#152`).
+///
+/// Caps worst-case pointer-table memory even under adversarial depth-64 x 1 KiB key nesting over
+/// flow sequences.
+pub const MAX_YAML_SPAN_BYTES: usize = 16 * 1024 * 1024;
+
 /// 1-based `(line, column)` source coordinates indexed by RFC 6901 JSON pointer.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SpanMap {
@@ -109,6 +135,7 @@ pub fn parse_strict_yaml(input: &str) -> Result<Value, ModelError> {
 /// recording 1-based `(line, column)` coordinates for every key and value path.
 pub fn parse_strict_yaml_with_spans(input: &str) -> Result<(Value, SpanMap), ModelError> {
     reject_yaml_directives(input)?;
+    prescan_flow_limits(input)?;
 
     let mut parser = Parser::new_from_str(input);
     let mut stack: Vec<Frame> = Vec::new();
@@ -116,6 +143,8 @@ pub fn parse_strict_yaml_with_spans(input: &str) -> Result<(Value, SpanMap), Mod
     let mut spans = SpanMap::default();
     let mut doc_count: usize = 0;
     let mut in_document = false;
+    let mut node_count: usize = 0;
+    let mut span_bytes: usize = 0;
 
     for item in &mut parser {
         let (event, span) = match item {
@@ -176,7 +205,10 @@ pub fn parse_strict_yaml_with_spans(input: &str) -> Result<(Value, SpanMap), Mod
             Event::SequenceStart(anchor_id, tag) => {
                 reject_anchor_and_tag(anchor_id, tag.is_some(), line, column)?;
                 ensure_not_mapping_key(&stack, line, column)?;
+                check_nesting_depth(&stack, line, column)?;
+                count_node(&mut node_count, line, column)?;
                 let child_path = next_value_path(&stack);
+                record_span_bytes(&mut span_bytes, child_path.len(), line, column)?;
                 spans
                     .values
                     .entry(child_path.clone())
@@ -216,7 +248,10 @@ pub fn parse_strict_yaml_with_spans(input: &str) -> Result<(Value, SpanMap), Mod
             Event::MappingStart(anchor_id, tag) => {
                 reject_anchor_and_tag(anchor_id, tag.is_some(), line, column)?;
                 ensure_not_mapping_key(&stack, line, column)?;
+                check_nesting_depth(&stack, line, column)?;
+                count_node(&mut node_count, line, column)?;
                 let child_path = next_value_path(&stack);
+                record_span_bytes(&mut span_bytes, child_path.len(), line, column)?;
                 spans
                     .values
                     .entry(child_path.clone())
@@ -279,12 +314,15 @@ pub fn parse_strict_yaml_with_spans(input: &str) -> Result<(Value, SpanMap), Mod
                         "scalar encountered outside YAML document",
                     ));
                 }
+                count_node(&mut node_count, line, column)?;
                 if is_expecting_mapping_key(&stack) {
                     let key = parse_mapping_key(&raw, style, line, column)?;
                     let key_path = set_pending_key(&mut stack, key, line, column)?;
+                    record_span_bytes(&mut span_bytes, key_path.len(), line, column)?;
                     spans.keys.insert(key_path, (line, column));
                 } else {
                     let val_path = next_value_path(&stack);
+                    record_span_bytes(&mut span_bytes, val_path.len(), line, column)?;
                     spans.values.insert(val_path, (line, column));
                     let value = parse_scalar_value(&raw, style, line, column)?;
                     attach_value(&mut stack, &mut root, value, line, column)?;
@@ -330,26 +368,778 @@ fn next_value_path(stack: &[Frame]) -> String {
     }
 }
 
-/// Rejects leading `%YAML` or `%TAG` directives so documents cannot request YAML 1.1 semantics
-/// or declare custom tag handles.
-fn reject_yaml_directives(input: &str) -> Result<(), ModelError> {
-    for (idx, raw_line) in input.lines().enumerate() {
-        let trimmed = raw_line.trim_start();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+/// `O(n)` zero-allocation pre-scan bounding unquoted flow-collection depth and token counts
+/// BEFORE invoking `saphyr-parser` (`#152`).
+///
+/// Pinned `saphyr-parser 0.3.4` disables simple-key expiry while `flow_level != 0`, which lets a
+/// large flow collection (e.g. a 4 MiB `[0,0,0,...]` or `["a" "a" ...]`) buffer millions of
+/// `Token` structs inside `VecDeque<Token>` before emitting the first `Event` to the parser loop.
+/// This scan tracks YAML 1.2 line breaks (`\n`, `\r`, `\r\n`), leading UTF-8 BOM (`\u{FEFF}`),
+/// block scalars (`|`/`>` with explicit or auto-detected content indentation), `#` comments,
+/// multi-line plain-scalar continuations, single/double-quoted strings, anchors/tags/aliases, and
+/// flow depth so valid documents up to `MAX_YAML_NODES` always pass while oversized flow
+/// collections fail closed in `O(1)` heap memory.
+fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum QuoteState {
+        None,
+        Single,
+        Double,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum BlockScalarState {
+        None,
+        /// Header parsed; waiting for the first non-blank content line (or applying explicit
+        /// `1..=9` indentation relative to `base_indent`).
+        Pending {
+            base_indent: isize,
+            explicit_indent: Option<usize>,
+        },
+        /// Content indentation locked; lines with `indent >= content_indent` (or blank lines)
+        /// stay inside the block scalar until dedent or a column-0 document marker (`---`/`...`).
+        Locked {
+            content_indent: usize,
+        },
+    }
+
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut i: usize = 0;
+    let mut line: usize = 1;
+    let mut col: usize = 1;
+
+    // Strip leading UTF-8 BOM (`\u{FEFF}`) so `\u{FEFF}[0,0,...]` starts at node boundary.
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        i = 3;
+    }
+
+    let mut quote = QuoteState::None;
+    let mut flow_depth: usize = 0;
+    let mut flow_containers: usize = 0;
+    let mut flow_commas: usize = 0;
+    let mut flow_quoted_scalars: usize = 0;
+    let mut flow_tokens: usize = 0;
+
+    let mut block_scalar = BlockScalarState::None;
+    // Parent block indentation of a preceding line ending in `:`, `-`, or `?` (without a value on
+    // the same line), used for standalone block scalars (`key:\n  |\n  [...]`) and multi-line plain
+    // scalars (`note:\n  hello\n  [...]`).
+    let mut last_block_header_indent: Option<isize> = None;
+    // When `Some(min_parent_indent)`, an active block-context plain scalar may continue onto
+    // subsequent non-comment lines indented strictly greater than `min_parent_indent`.
+    let mut plain_scalar_parent_indent: Option<isize> = None;
+
+    let mut at_line_start = true;
+    let mut in_directive_preamble = true;
+    let mut current_line_indent: usize = 0;
+    let mut active_block_indent: usize = 0;
+    let mut pending_key_indent: Option<usize> = None;
+    let mut seen_non_ws_on_line = false;
+    let mut line_ended_with_block_indicator = false;
+    let mut at_node_start = true;
+    let mut prev_was_ws_or_bof = true;
+    let mut just_closed_quote = false;
+    let mut after_closed_quote = false;
+
+    let bump_flow_token = |tokens: &mut usize, line: usize, col: usize| -> Result<(), ModelError> {
+        *tokens = tokens.saturating_add(1);
+        if *tokens > MAX_YAML_FLOW_TOKENS {
+            return Err(yaml_err(
+                StrictYamlErrorKind::NodeLimitExceeded,
+                line,
+                col,
+                format!("YAML document exceeds maximum node count of {MAX_YAML_NODES}"),
+            ));
+        }
+        Ok(())
+    };
+
+    while i < len {
+        // Handle start-of-line indentation, block-scalar body skipping, and plain-scalar
+        // continuation detection when outside quotes and outside flow collections.
+        if at_line_start && quote == QuoteState::None && flow_depth == 0 {
+            // Skip any UTF-8 BOM at start of line (YAML 1.2 allows BOM between documents).
+            if bytes[i..].starts_with(&[0xEF, 0xBB, 0xBF]) {
+                i += 3;
+            }
+            let line_start = i;
+            let mut indent = 0usize;
+            while i < len && bytes[i] == b' ' {
+                i += 1;
+                col += 1;
+                indent += 1;
+            }
+            current_line_indent = indent;
+            active_block_indent = indent;
+            pending_key_indent = None;
+
+            let mut scan = i;
+            while scan < len && matches!(bytes[scan], b' ' | b'\t') {
+                scan += 1;
+            }
+            let line_is_blank = scan == len || is_yaml_line_break(bytes[scan]);
+            // In YAML 1.2 block scalars, leading tabs after spaces are literal scalar content
+            // (establishing auto-detected indentation), NOT empty/blank lines.
+            let block_line_is_empty = i == len || is_yaml_line_break(bytes[i]);
+            let line_is_comment = !line_is_blank && bytes[scan] == b'#';
+            let is_doc_marker = indent == 0
+                && (bytes[line_start..].starts_with(b"---")
+                    || bytes[line_start..].starts_with(b"..."))
+                && bytes
+                    .get(line_start + 3)
+                    .is_none_or(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'));
+
+            if block_scalar != BlockScalarState::None {
+                let still_in_block = if block_line_is_empty {
+                    true
+                } else if is_doc_marker {
+                    false
+                } else {
+                    match block_scalar {
+                        BlockScalarState::Pending {
+                            base_indent,
+                            explicit_indent,
+                        } => {
+                            if let Some(d) = explicit_indent {
+                                let required = usize::try_from(base_indent.max(0)).unwrap_or(0) + d;
+                                if indent >= required {
+                                    block_scalar = BlockScalarState::Locked {
+                                        content_indent: required,
+                                    };
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                let min_required =
+                                    usize::try_from((base_indent + 1).max(0)).unwrap_or(0);
+                                if indent >= min_required {
+                                    block_scalar = BlockScalarState::Locked {
+                                        content_indent: indent,
+                                    };
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                        }
+                        BlockScalarState::Locked { content_indent } => indent >= content_indent,
+                        BlockScalarState::None => false,
+                    }
+                };
+                if still_in_block {
+                    skip_to_after_line_break(bytes, &mut i, &mut line, &mut col);
+                    continue;
+                }
+                block_scalar = BlockScalarState::None;
+                last_block_header_indent = None;
+                plain_scalar_parent_indent = None;
+            }
+
+            if line_is_blank {
+                // Blank lines preserve both `last_block_header_indent` and
+                // `plain_scalar_parent_indent` (YAML 1.2 folds blank lines inside plain scalars).
+                skip_to_after_line_break(bytes, &mut i, &mut line, &mut col);
+                continue;
+            }
+            if line_is_comment {
+                // A `#` comment terminates any multi-line plain scalar (YAML 1.2) while preserving
+                // a preceding `key:` header indent for a block scalar on a later line.
+                plain_scalar_parent_indent = None;
+                skip_to_after_line_break(bytes, &mut i, &mut line, &mut col);
+                continue;
+            }
+            if in_directive_preamble && indent == 0 && i < len && bytes[i] == b'%' {
+                // Skip reserved directive lines (`%FOO ...`) in the preamble before document
+                // content (`%YAML`/`%TAG` were already rejected by `reject_yaml_directives`).
+                skip_to_after_line_break(bytes, &mut i, &mut line, &mut col);
+                continue;
+            }
+            if !(is_doc_marker && bytes[line_start..].starts_with(b"...")) {
+                in_directive_preamble = false;
+            }
+
+            at_line_start = false;
+            seen_non_ws_on_line = false;
+            line_ended_with_block_indicator = false;
+            prev_was_ws_or_bof = true;
+            just_closed_quote = false;
+            after_closed_quote = false;
+
+            let continuing_plain = !is_doc_marker
+                && plain_scalar_parent_indent.is_some_and(|parent| (indent as isize) > parent);
+            if continuing_plain {
+                // Continuation of an active multi-line plain scalar: `[` / `{` at the start of
+                // this line are plain scalar text, not flow collections (unless a later `: ` opens
+                // a nested mapping value).
+                at_node_start = false;
+            } else {
+                plain_scalar_parent_indent = None;
+                if is_doc_marker
+                    || last_block_header_indent.is_some_and(|hdr| (indent as isize) <= hdr)
+                {
+                    last_block_header_indent = None;
+                }
+                at_node_start = true;
+            }
+            if i >= len {
+                break;
+            }
+        }
+
+        let b = bytes[i];
+
+        // Inside a single- or double-quoted scalar: only handle quotes, escapes, and line breaks.
+        match quote {
+            QuoteState::Single => {
+                if b == b'\'' {
+                    if i + 1 < len && bytes[i + 1] == b'\'' {
+                        i += 2;
+                        col += 2;
+                    } else {
+                        i += 1;
+                        col += 1;
+                        quote = QuoteState::None;
+                        just_closed_quote = true;
+                        after_closed_quote = true;
+                        prev_was_ws_or_bof = false;
+                        if flow_depth == 0 {
+                            // At block context, no plain scalar can follow a closing quote on the
+                            // same line, while Saphyr's scanner still enters `flow_level = 1` on a
+                            // malformed `"a" [0,0,...]`.
+                            at_node_start = true;
+                        }
+                    }
+                } else if is_yaml_line_break(b) {
+                    consume_yaml_line_break(bytes, &mut i, &mut line, &mut col);
+                } else {
+                    let ch_len = utf8_char_len(b);
+                    i = (i + ch_len).min(len);
+                    col += 1;
+                }
+                continue;
+            }
+            QuoteState::Double => {
+                if b == b'\\' {
+                    i += 1;
+                    col += 1;
+                    if i < len {
+                        if is_yaml_line_break(bytes[i]) {
+                            consume_yaml_line_break(bytes, &mut i, &mut line, &mut col);
+                        } else {
+                            let ch_len = utf8_char_len(bytes[i]);
+                            i = (i + ch_len).min(len);
+                            col += 1;
+                        }
+                    }
+                } else if b == b'"' {
+                    i += 1;
+                    col += 1;
+                    quote = QuoteState::None;
+                    just_closed_quote = true;
+                    after_closed_quote = true;
+                    prev_was_ws_or_bof = false;
+                    if flow_depth == 0 {
+                        at_node_start = true;
+                    }
+                } else if is_yaml_line_break(b) {
+                    consume_yaml_line_break(bytes, &mut i, &mut line, &mut col);
+                } else {
+                    let ch_len = utf8_char_len(b);
+                    i = (i + ch_len).min(len);
+                    col += 1;
+                }
+                continue;
+            }
+            QuoteState::None => {}
+        }
+
+        // Unquoted scanning: handle `\n`, `\r`, and `\r\n` uniformly.
+        if is_yaml_line_break(b) {
+            consume_yaml_line_break(bytes, &mut i, &mut line, &mut col);
+            at_line_start = true;
+            prev_was_ws_or_bof = true;
+            just_closed_quote = false;
+            if flow_depth == 0 && line_ended_with_block_indicator {
+                last_block_header_indent = Some(active_block_indent as isize);
+                plain_scalar_parent_indent = None;
+            }
             continue;
         }
-        if trimmed.starts_with("%YAML") || trimmed.starts_with("%TAG") {
-            let kind = if trimmed.starts_with("%TAG") {
-                StrictYamlErrorKind::TagForbidden
+        if matches!(b, b' ' | b'\t') {
+            i += 1;
+            col += 1;
+            prev_was_ws_or_bof = true;
+            just_closed_quote = false;
+            continue;
+        }
+
+        // Comment `#` starts only after whitespace or BOF (YAML 1.2) and ends at `\n` or `\r`.
+        if b == b'#' && prev_was_ws_or_bof {
+            if flow_depth == 0 {
+                plain_scalar_parent_indent = None;
+            }
+            while i < len && !is_yaml_line_break(bytes[i]) {
+                i += 1;
+            }
+            continue;
+        }
+
+        // Quoted scalar start at a valid node boundary (or immediately / whitespace-separated
+        // after a closed quote/collection inside flow context, where `saphyr-parser` buffers each
+        // quoted token before parser checks — never after whitespace mid-plain-scalar!).
+        if (b == b'\'' || b == b'"')
+            && (at_node_start || (flow_depth > 0 && (just_closed_quote || after_closed_quote)))
+        {
+            if flow_depth > 0 {
+                flow_quoted_scalars = flow_quoted_scalars.saturating_add(1);
+                if flow_quoted_scalars > MAX_YAML_NODES {
+                    return Err(yaml_err(
+                        StrictYamlErrorKind::NodeLimitExceeded,
+                        line,
+                        col,
+                        format!("YAML document exceeds maximum node count of {MAX_YAML_NODES}"),
+                    ));
+                }
+                bump_flow_token(&mut flow_tokens, line, col)?;
             } else {
-                StrictYamlErrorKind::Syntax
+                if at_node_start {
+                    pending_key_indent = Some(col.saturating_sub(1));
+                }
+                plain_scalar_parent_indent = None;
+                line_ended_with_block_indicator = false;
+            }
+            quote = if b == b'\'' {
+                QuoteState::Single
+            } else {
+                QuoteState::Double
             };
-            return Err(yaml_err(
-                kind,
-                idx.saturating_add(1),
-                1,
-                "YAML directives (%YAML / %TAG) are forbidden in strict YAML",
-            ));
+            i += 1;
+            col += 1;
+            seen_non_ws_on_line = true;
+            at_node_start = false;
+            prev_was_ws_or_bof = false;
+            just_closed_quote = false;
+            after_closed_quote = false;
+            continue;
+        }
+
+        // Block scalar header (`|` or `>`) at block-context node start.
+        if flow_depth == 0
+            && at_node_start
+            && matches!(b, b'|' | b'>')
+            && let Some(explicit_indent) = parse_block_scalar_header(&bytes[i + 1..])
+        {
+            let base_indent = if !seen_non_ws_on_line {
+                last_block_header_indent.unwrap_or(-1)
+            } else {
+                active_block_indent as isize
+            };
+            block_scalar = BlockScalarState::Pending {
+                base_indent,
+                explicit_indent,
+            };
+            plain_scalar_parent_indent = None;
+            line_ended_with_block_indicator = false;
+            skip_to_after_line_break(bytes, &mut i, &mut line, &mut col);
+            at_line_start = true;
+            prev_was_ws_or_bof = true;
+            just_closed_quote = false;
+            after_closed_quote = false;
+            continue;
+        }
+
+        // Flow collection opening (`[` or `{`).
+        if matches!(b, b'[' | b'{') && (flow_depth > 0 || at_node_start) {
+            if flow_depth == 0 && at_node_start {
+                pending_key_indent = Some(col.saturating_sub(1));
+            }
+            flow_depth = flow_depth.saturating_add(1);
+            if flow_depth > MAX_YAML_NESTING_DEPTH {
+                return Err(yaml_err(
+                    StrictYamlErrorKind::NestingLimitExceeded,
+                    line,
+                    col,
+                    format!("YAML nesting exceeds maximum depth of {MAX_YAML_NESTING_DEPTH}"),
+                ));
+            }
+            flow_containers = flow_containers.saturating_add(1);
+            if flow_containers > MAX_YAML_NODES {
+                return Err(yaml_err(
+                    StrictYamlErrorKind::NodeLimitExceeded,
+                    line,
+                    col,
+                    format!("YAML document exceeds maximum node count of {MAX_YAML_NODES}"),
+                ));
+            }
+            bump_flow_token(&mut flow_tokens, line, col)?;
+            i += 1;
+            col += 1;
+            seen_non_ws_on_line = true;
+            line_ended_with_block_indicator = false;
+            plain_scalar_parent_indent = None;
+            at_node_start = true;
+            prev_was_ws_or_bof = false;
+            just_closed_quote = false;
+            after_closed_quote = false;
+            continue;
+        }
+
+        if flow_depth > 0 {
+            match b {
+                b']' | b'}' => {
+                    bump_flow_token(&mut flow_tokens, line, col)?;
+                    flow_depth = flow_depth.saturating_sub(1);
+                    i += 1;
+                    col += 1;
+                    // When returning to `flow_depth == 0`, keep `at_node_start = true` so a
+                    // subsequent malformed flow collection (`[] [0,0,...]`) is still scanned.
+                    at_node_start = flow_depth == 0;
+                    prev_was_ws_or_bof = false;
+                    just_closed_quote = true;
+                    after_closed_quote = true;
+                    continue;
+                }
+                b',' => {
+                    flow_commas = flow_commas.saturating_add(1);
+                    if flow_commas >= MAX_YAML_NODES {
+                        return Err(yaml_err(
+                            StrictYamlErrorKind::NodeLimitExceeded,
+                            line,
+                            col,
+                            format!("YAML document exceeds maximum node count of {MAX_YAML_NODES}"),
+                        ));
+                    }
+                    bump_flow_token(&mut flow_tokens, line, col)?;
+                    i += 1;
+                    col += 1;
+                    at_node_start = true;
+                    prev_was_ws_or_bof = false;
+                    just_closed_quote = false;
+                    after_closed_quote = false;
+                    continue;
+                }
+                b':' => {
+                    let next_is_flow_sep = bytes.get(i + 1).is_none_or(|nb| {
+                        matches!(
+                            nb,
+                            b' ' | b'\t' | b'\r' | b'\n' | b',' | b'[' | b']' | b'{' | b'}'
+                        )
+                    });
+                    if just_closed_quote || after_closed_quote || next_is_flow_sep {
+                        bump_flow_token(&mut flow_tokens, line, col)?;
+                        at_node_start = true;
+                    } else {
+                        at_node_start = false;
+                    }
+                    i += 1;
+                    col += 1;
+                    prev_was_ws_or_bof = false;
+                    just_closed_quote = false;
+                    after_closed_quote = false;
+                    continue;
+                }
+                b'?' => {
+                    let next_is_flow_sep = bytes.get(i + 1).is_none_or(|nb| {
+                        matches!(
+                            nb,
+                            b' ' | b'\t' | b'\r' | b'\n' | b',' | b'[' | b']' | b'{' | b'}'
+                        )
+                    });
+                    if at_node_start && next_is_flow_sep {
+                        bump_flow_token(&mut flow_tokens, line, col)?;
+                        at_node_start = true;
+                    } else {
+                        at_node_start = false;
+                    }
+                    i += 1;
+                    col += 1;
+                    prev_was_ws_or_bof = false;
+                    just_closed_quote = false;
+                    after_closed_quote = false;
+                    continue;
+                }
+                b'&' | b'*' | b'!' if at_node_start => {
+                    bump_flow_token(&mut flow_tokens, line, col)?;
+                    i += 1;
+                    col += 1;
+                    while i < len
+                        && !matches!(
+                            bytes[i],
+                            b' ' | b'\t' | b'\r' | b'\n' | b',' | b'[' | b']' | b'{' | b'}'
+                        )
+                    {
+                        let ch_len = utf8_char_len(bytes[i]);
+                        i = (i + ch_len).min(len);
+                        col += 1;
+                    }
+                    at_node_start = true;
+                    prev_was_ws_or_bof = false;
+                    just_closed_quote = false;
+                    after_closed_quote = false;
+                    continue;
+                }
+                _ => {
+                    let ch_len = utf8_char_len(b);
+                    i = (i + ch_len).min(len);
+                    col += 1;
+                    at_node_start = false;
+                    prev_was_ws_or_bof = false;
+                    just_closed_quote = false;
+                    after_closed_quote = false;
+                    continue;
+                }
+            }
+        }
+
+        // Block-context anchor/alias/tag (`&a`, `*a`, `!t`): keep `at_node_start = true` so
+        // `&a [0,0,...]`, `!t [0,0,...]`, `*a [0,0,...]` enter flow scanning cleanly.
+        if at_node_start && matches!(b, b'&' | b'*' | b'!') {
+            i += 1;
+            col += 1;
+            while i < len
+                && !matches!(
+                    bytes[i],
+                    b' ' | b'\t' | b'\r' | b'\n' | b',' | b'[' | b']' | b'{' | b'}'
+                )
+            {
+                let ch_len = utf8_char_len(bytes[i]);
+                i = (i + ch_len).min(len);
+                col += 1;
+            }
+            seen_non_ws_on_line = true;
+            plain_scalar_parent_indent = None;
+            at_node_start = true;
+            prev_was_ws_or_bof = false;
+            just_closed_quote = false;
+            after_closed_quote = false;
+            continue;
+        }
+
+        // Block-context indicators (`:`, `-`, `?`, `---`, `...`) that open a new node position.
+        if b == b':'
+            && (just_closed_quote
+                || bytes
+                    .get(i + 1)
+                    .is_none_or(|nb| matches!(nb, b' ' | b'\t' | b'\r' | b'\n')))
+        {
+            if let Some(key_col) = pending_key_indent.take() {
+                active_block_indent = key_col;
+            }
+            i += 1;
+            col += 1;
+            seen_non_ws_on_line = true;
+            line_ended_with_block_indicator = true;
+            plain_scalar_parent_indent = None;
+            at_node_start = true;
+            prev_was_ws_or_bof = false;
+            just_closed_quote = false;
+            after_closed_quote = false;
+            continue;
+        }
+        if at_node_start
+            && matches!(b, b'-' | b'?')
+            && bytes
+                .get(i + 1)
+                .is_none_or(|nb| matches!(nb, b' ' | b'\t' | b'\r' | b'\n'))
+        {
+            active_block_indent = col.saturating_sub(1);
+            pending_key_indent = None;
+            i += 1;
+            col += 1;
+            seen_non_ws_on_line = true;
+            line_ended_with_block_indicator = true;
+            plain_scalar_parent_indent = None;
+            at_node_start = true;
+            prev_was_ws_or_bof = false;
+            just_closed_quote = false;
+            after_closed_quote = false;
+            continue;
+        }
+        if col == 1
+            && current_line_indent == 0
+            && (bytes[i..].starts_with(b"---") || bytes[i..].starts_with(b"..."))
+            && bytes
+                .get(i + 3)
+                .is_none_or(|nb| matches!(nb, b' ' | b'\t' | b'\r' | b'\n'))
+        {
+            if bytes[i..].starts_with(b"...") {
+                in_directive_preamble = true;
+            }
+            i += 3;
+            col += 3;
+            last_block_header_indent = None;
+            plain_scalar_parent_indent = None;
+            pending_key_indent = None;
+            at_node_start = true;
+            prev_was_ws_or_bof = false;
+            just_closed_quote = false;
+            after_closed_quote = false;
+            continue;
+        }
+
+        // Plain scalar character in block context.
+        if at_node_start {
+            pending_key_indent = Some(col.saturating_sub(1));
+            let parent = if !seen_non_ws_on_line {
+                last_block_header_indent.unwrap_or(-1)
+            } else {
+                active_block_indent as isize
+            };
+            plain_scalar_parent_indent = Some(parent);
+        }
+        let ch_len = utf8_char_len(b);
+        i = (i + ch_len).min(len);
+        col += 1;
+        seen_non_ws_on_line = true;
+        line_ended_with_block_indicator = false;
+        at_node_start = false;
+        prev_was_ws_or_bof = false;
+        just_closed_quote = false;
+        after_closed_quote = false;
+    }
+
+    Ok(())
+}
+
+fn is_yaml_line_break(b: u8) -> bool {
+    matches!(b, b'\n' | b'\r')
+}
+
+fn consume_yaml_line_break(bytes: &[u8], i: &mut usize, line: &mut usize, col: &mut usize) {
+    if *i < bytes.len() {
+        if bytes[*i] == b'\r' && *i + 1 < bytes.len() && bytes[*i + 1] == b'\n' {
+            *i += 2;
+        } else {
+            *i += 1;
+        }
+        *line += 1;
+        *col = 1;
+    }
+}
+
+fn skip_to_after_line_break(bytes: &[u8], i: &mut usize, line: &mut usize, col: &mut usize) {
+    while *i < bytes.len() && !is_yaml_line_break(bytes[*i]) {
+        *i += 1;
+    }
+    if *i < bytes.len() {
+        consume_yaml_line_break(bytes, i, line, col);
+    }
+}
+
+fn utf8_char_len(first_byte: u8) -> usize {
+    if first_byte < 0x80 {
+        1
+    } else if (first_byte & 0xE0) == 0xC0 {
+        2
+    } else if (first_byte & 0xF0) == 0xE0 {
+        3
+    } else {
+        4
+    }
+}
+
+/// Parses a YAML 1.2 block scalar header after `|` or `>` up to `\n`, `\r`, or EOF.
+/// Returns `Some(explicit_indent_1_to_9)` if valid, or `None` if not a block scalar header.
+fn parse_block_scalar_header(rest: &[u8]) -> Option<Option<usize>> {
+    let mut i = 0;
+    let mut saw_chomp = false;
+    let mut explicit_indent: Option<usize> = None;
+    while i < rest.len() {
+        let b = rest[i];
+        if matches!(b, b'+' | b'-') && !saw_chomp {
+            saw_chomp = true;
+            i += 1;
+        } else if (b'1'..=b'9').contains(&b) && explicit_indent.is_none() {
+            explicit_indent = Some((b - b'0') as usize);
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    let mut saw_ws = false;
+    while i < rest.len() && matches!(rest[i], b' ' | b'\t') {
+        saw_ws = true;
+        i += 1;
+    }
+    if i == rest.len() || is_yaml_line_break(rest[i]) || (rest[i] == b'#' && saw_ws) {
+        Some(explicit_indent)
+    } else {
+        None
+    }
+}
+
+/// Rejects leading `%YAML` or `%TAG` directives so documents cannot request YAML 1.1 semantics
+/// or declare custom tag handles (handling leading UTF-8 BOM, `\r` / `\r\n` / `\n`, reserved `%...`
+/// directives in the preamble, and ASCII-only whitespace so Unicode scalars like `\u{00A0}%YAML`
+/// are never misclassified as directives).
+fn reject_yaml_directives(input: &str) -> Result<(), ModelError> {
+    fn is_directive_name(line: &str, name: &str) -> bool {
+        line.strip_prefix(name)
+            .is_some_and(|tail| tail.is_empty() || matches!(tail.as_bytes()[0], b' ' | b'\t'))
+    }
+
+    let mut rest = input.strip_prefix('\u{FEFF}').unwrap_or(input);
+    let mut line_num = 1usize;
+    while !rest.is_empty() {
+        let (raw_line, next_rest) = match rest.find(['\n', '\r']) {
+            Some(pos) => {
+                let line = &rest[..pos];
+                let after = if rest.as_bytes()[pos] == b'\r'
+                    && rest.as_bytes().get(pos + 1) == Some(&b'\n')
+                {
+                    &rest[pos + 2..]
+                } else {
+                    &rest[pos + 1..]
+                };
+                (line, after)
+            }
+            None => (rest, ""),
+        };
+        let line_no_bom = raw_line.trim_start_matches('\u{FEFF}');
+        let trimmed_ascii = line_no_bom.trim_start_matches([' ', '\t']);
+        if trimmed_ascii.is_empty() || trimmed_ascii.starts_with('#') {
+            line_num = line_num.saturating_add(1);
+            rest = next_rest;
+            continue;
+        }
+        // Saphyr skips leading document-end markers (`...`) before parsing directives for the
+        // first document, so continue scanning past column-0 `...` lines (with optional ASCII
+        // whitespace and `#` comment).
+        if let Some(after_end) = line_no_bom.strip_prefix("...") {
+            let valid_doc_end = after_end.is_empty()
+                || (matches!(after_end.as_bytes()[0], b' ' | b'\t') && {
+                    let t = after_end.trim_start_matches([' ', '\t']);
+                    t.is_empty() || t.starts_with('#')
+                });
+            if valid_doc_end {
+                line_num = line_num.saturating_add(1);
+                rest = next_rest;
+                continue;
+            }
+        }
+        if line_no_bom.starts_with('%') {
+            if is_directive_name(line_no_bom, "%YAML") {
+                return Err(yaml_err(
+                    StrictYamlErrorKind::Syntax,
+                    line_num,
+                    1,
+                    "YAML directives (%YAML / %TAG) are forbidden in strict YAML",
+                ));
+            }
+            if is_directive_name(line_no_bom, "%TAG") {
+                return Err(yaml_err(
+                    StrictYamlErrorKind::TagForbidden,
+                    line_num,
+                    1,
+                    "YAML directives (%YAML / %TAG) are forbidden in strict YAML",
+                ));
+            }
+            // Reserved directives (e.g. `%FOO bar`) can precede `%YAML` / `%TAG` in the preamble.
+            line_num = line_num.saturating_add(1);
+            rest = next_rest;
+            continue;
         }
         break;
     }
@@ -421,12 +1211,7 @@ fn ensure_not_mapping_key(stack: &[Frame], line: usize, column: usize) -> Result
     Ok(())
 }
 
-fn push_frame(
-    stack: &mut Vec<Frame>,
-    frame: Frame,
-    line: usize,
-    column: usize,
-) -> Result<(), ModelError> {
+fn check_nesting_depth(stack: &[Frame], line: usize, column: usize) -> Result<(), ModelError> {
     if stack.len() >= MAX_YAML_NESTING_DEPTH {
         return Err(yaml_err(
             StrictYamlErrorKind::NestingLimitExceeded,
@@ -435,6 +1220,49 @@ fn push_frame(
             format!("YAML nesting exceeds maximum depth of {MAX_YAML_NESTING_DEPTH}"),
         ));
     }
+    Ok(())
+}
+
+fn count_node(node_count: &mut usize, line: usize, column: usize) -> Result<(), ModelError> {
+    *node_count = node_count.saturating_add(1);
+    if *node_count > MAX_YAML_NODES {
+        return Err(yaml_err(
+            StrictYamlErrorKind::NodeLimitExceeded,
+            line,
+            column,
+            format!("YAML document exceeds maximum node count of {MAX_YAML_NODES}"),
+        ));
+    }
+    Ok(())
+}
+
+fn record_span_bytes(
+    span_bytes: &mut usize,
+    added: usize,
+    line: usize,
+    column: usize,
+) -> Result<(), ModelError> {
+    *span_bytes = span_bytes.saturating_add(added);
+    if *span_bytes > MAX_YAML_SPAN_BYTES {
+        return Err(yaml_err(
+            StrictYamlErrorKind::SpanBytesLimitExceeded,
+            line,
+            column,
+            format!(
+                "YAML document exceeds maximum pointer span memory budget of {MAX_YAML_SPAN_BYTES} bytes"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn push_frame(
+    stack: &mut Vec<Frame>,
+    frame: Frame,
+    line: usize,
+    column: usize,
+) -> Result<(), ModelError> {
+    check_nesting_depth(stack, line, column)?;
     stack.push(frame);
     Ok(())
 }
@@ -452,12 +1280,11 @@ fn set_pending_key(
             pending_key,
         }) => {
             if entries.contains_key(&key) {
-                let safe_key: String = key.escape_debug().collect();
                 return Err(yaml_err(
                     StrictYamlErrorKind::DuplicateKey,
                     line,
                     column,
-                    format!("duplicate mapping key `{safe_key}`"),
+                    "duplicate mapping key",
                 ));
             }
             let key_path = join_pointer(path, &key);
@@ -522,6 +1349,14 @@ fn parse_mapping_key(
     line: usize,
     column: usize,
 ) -> Result<String, ModelError> {
+    if raw.len() > MAX_YAML_KEY_BYTES {
+        return Err(yaml_err(
+            StrictYamlErrorKind::KeyLengthLimitExceeded,
+            line,
+            column,
+            format!("YAML mapping key exceeds maximum length of {MAX_YAML_KEY_BYTES} bytes"),
+        ));
+    }
     if style != ScalarStyle::Plain {
         return Ok(raw.to_owned());
     }
@@ -978,9 +1813,13 @@ stream:
             "yaml-merge-key-forbidden"
         );
 
-        let dup = "name: alpha\nname: beta\n";
+        let dup = "secretKeyMarker: alpha\nsecretKeyMarker: beta\n";
         let dup_err = parse_strict_yaml(dup).unwrap_err();
         assert_eq!(dup_err.code(), "yaml-duplicate-key");
+        assert!(
+            !dup_err.to_string().contains("secretKeyMarker"),
+            "duplicate-key diagnostic must not echo raw key text: {dup_err}"
+        );
         assert!(matches!(
             dup_err,
             ModelError::StrictYaml {
@@ -1086,6 +1925,364 @@ stream:
         let deep = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
         let err = parse_strict_yaml(&deep).unwrap_err();
         assert_eq!(err.code(), "yaml-nesting-limit-exceeded");
+    }
+
+    #[test]
+    fn enforces_mapping_key_byte_ceiling_without_echoing_raw_key() {
+        // YAML 1.2 limits implicit single-line keys to 1024 chars including quotes; explicit
+        // `? <key>\n: <val>` keys have no scanner length cap and are the exact DoS vector (#152).
+        let exact_plain_key = "k".repeat(MAX_YAML_KEY_BYTES);
+        let ok_plain = format!("{exact_plain_key}: 1\n");
+        let parsed = parse_strict_yaml(&ok_plain).unwrap();
+        assert_eq!(parsed[&exact_plain_key], json!(1));
+
+        let ok_explicit_quoted = format!("? \"{exact_plain_key}\"\n: 2\n");
+        let parsed_quoted = parse_strict_yaml(&ok_explicit_quoted).unwrap();
+        assert_eq!(parsed_quoted[&exact_plain_key], json!(2));
+
+        let secret_marker = "SECRET_KEY_MARKER_DO_NOT_ECHO";
+        let over_key = format!(
+            "{secret_marker}{}",
+            "x".repeat(MAX_YAML_KEY_BYTES + 1 - secret_marker.len())
+        );
+        for payload in [
+            format!("? {over_key}\n: 1\n"),
+            format!("? \"{over_key}\"\n: [0, 1, 2]\n"),
+        ] {
+            let err = parse_strict_yaml(&payload).unwrap_err();
+            assert_eq!(err.code(), "yaml-key-length-limit-exceeded");
+            assert!(matches!(
+                err,
+                ModelError::StrictYaml {
+                    kind: StrictYamlErrorKind::KeyLengthLimitExceeded,
+                    line: 1,
+                    ..
+                }
+            ));
+            assert!(!err.to_string().contains(secret_marker));
+        }
+    }
+
+    #[test]
+    fn rejects_excessive_total_node_count_fail_closed() {
+        // Root sequence (1 node) + MAX_YAML_NODES scalar items = MAX_YAML_NODES + 1 total nodes.
+        let mut flow = String::with_capacity(MAX_YAML_NODES * 2 + 4);
+        flow.push('[');
+        for idx in 0..MAX_YAML_NODES {
+            if idx > 0 {
+                flow.push(',');
+            }
+            flow.push('0');
+        }
+        flow.push(']');
+
+        let err = parse_strict_yaml(&flow).unwrap_err();
+        assert_eq!(err.code(), "yaml-node-limit-exceeded");
+        assert!(matches!(
+            err,
+            ModelError::StrictYaml {
+                kind: StrictYamlErrorKind::NodeLimitExceeded,
+                ..
+            }
+        ));
+
+        // 4 MiB flow-collection payloads (~2M elements / uncomma'd quoted strings / colons) must
+        // fail closed in the `O(n)` pre-scan before `saphyr-parser` buffers tokens in `VecDeque`.
+        let mut huge_commas = String::with_capacity(4 * 1024 * 1024 + 4);
+        huge_commas.push('[');
+        for idx in 0..(2 * 1024 * 1024) {
+            if idx > 0 {
+                huge_commas.push(',');
+            }
+            huge_commas.push('0');
+        }
+        huge_commas.push(']');
+        assert_eq!(
+            parse_strict_yaml(&huge_commas).unwrap_err().code(),
+            "yaml-node-limit-exceeded"
+        );
+
+        let huge_quoted = format!("[{}]", "\"a\" ".repeat(MAX_YAML_NODES + 16));
+        assert_eq!(
+            parse_strict_yaml(&huge_quoted).unwrap_err().code(),
+            "yaml-node-limit-exceeded"
+        );
+
+        let huge_adjacent_quoted = format!("[{}]", "\"a\"".repeat(MAX_YAML_NODES + 16));
+        assert_eq!(
+            parse_strict_yaml(&huge_adjacent_quoted).unwrap_err().code(),
+            "yaml-node-limit-exceeded"
+        );
+
+        let huge_colons = format!("[{}]", ": ".repeat(MAX_YAML_FLOW_TOKENS + 16));
+        assert_eq!(
+            parse_strict_yaml(&huge_colons).unwrap_err().code(),
+            "yaml-node-limit-exceeded"
+        );
+
+        let huge_anchors = format!("[{}]", "&a ".repeat(MAX_YAML_FLOW_TOKENS + 16));
+        assert_eq!(
+            parse_strict_yaml(&huge_anchors).unwrap_err().code(),
+            "yaml-node-limit-exceeded"
+        );
+
+        // JSON-style quoted key without space after colon (`"k":[...]`) must also enter flow mode.
+        let json_style = format!("\"k\":[{}]", "0,".repeat(MAX_YAML_NODES + 8));
+        assert_eq!(
+            parse_strict_yaml(&json_style).unwrap_err().code(),
+            "yaml-node-limit-exceeded"
+        );
+
+        // Regression matrix for `#152` prescan bypass vectors: bare `\r` line breaks, BOM,
+        // block-context anchors/tags/aliases, post-`]`/`}`/quote flow openings, root block-scalar
+        // auto-indent dedent, flow plain-scalar apostrophes/quotes, compact sequence-mapping block
+        // scalar indents, and post-comment plain-scalar termination. Call `prescan_flow_limits`
+        // directly to prove O(n) pre-scan rejection BEFORE Saphyr sees the payload.
+        let over_flow = format!("[{}]", "0,".repeat(MAX_YAML_NODES + 8));
+        let over_flow_mid_plain_quote = format!("[a ' ,{}]", "0,".repeat(MAX_YAML_NODES + 8));
+        let over_flow_mid_plain_nl_quote = format!("[a\n' ,{}]", "0,".repeat(MAX_YAML_NODES + 8));
+        for (label, payload) in [
+            ("bare-cr-comment", format!("#x\r{over_flow}")),
+            ("bare-cr-block-header", format!("a: |\r{over_flow}")),
+            ("bom-prefix", format!("\u{FEFF}{over_flow}")),
+            ("block-anchor-space", format!("&a {over_flow}")),
+            ("block-tag-space", format!("!t {over_flow}")),
+            ("block-alias-space", format!("*a {over_flow}")),
+            ("post-empty-seq", format!("[] {over_flow}")),
+            ("post-empty-map", format!("{{}} {over_flow}")),
+            ("post-quoted-scalar", format!("\"a\" {over_flow}")),
+            ("root-block-scalar-dedent", format!("|\n  x\n{over_flow}")),
+            (
+                "comment-ends-plain-scalar",
+                format!("note: hello # comment\n  {over_flow}"),
+            ),
+            ("flow-plain-scalar-apostrophe", over_flow_mid_plain_quote),
+            (
+                "flow-plain-scalar-nl-apostrophe",
+                over_flow_mid_plain_nl_quote,
+            ),
+            (
+                "compact-seq-map-explicit-block-indent",
+                format!("- k: |2\n  sib: {over_flow}"),
+            ),
+            (
+                "compact-seq-quoted-map-explicit-block-indent",
+                format!("- \"k\": |2\n  sib: {over_flow}"),
+            ),
+            (
+                "compact-seq-map-plain-scalar-sibling",
+                format!("- k: hello\n  sib: {over_flow}"),
+            ),
+            ("leading-doc-end-marker", format!("...\n{over_flow}")),
+            (
+                "leading-doc-end-marker-comment",
+                format!("... # trailing comment\n{over_flow}"),
+            ),
+        ] {
+            assert_eq!(
+                prescan_flow_limits(&payload).unwrap_err().code(),
+                "yaml-node-limit-exceeded",
+                "prescan_flow_limits MUST reject `{label}` directly before Saphyr runs"
+            );
+            assert_eq!(
+                parse_strict_yaml(&payload).unwrap_err().code(),
+                "yaml-node-limit-exceeded",
+                "parse_strict_yaml MUST fail closed on `{label}` with yaml-node-limit-exceeded"
+            );
+        }
+
+        // Directives after BOM, bare `\r` line breaks, or reserved `%FOO` preamble directives
+        // must still be caught cleanly (`M6`).
+        assert_eq!(
+            parse_strict_yaml("\u{FEFF}%YAML 1.1\n---\na: 1\n")
+                .unwrap_err()
+                .code(),
+            "yaml-syntax-error"
+        );
+        assert_eq!(
+            parse_strict_yaml("#x\r%TAG ! tag:example.org,2026:\r---\na: 1\n")
+                .unwrap_err()
+                .code(),
+            "yaml-tag-forbidden"
+        );
+        assert_eq!(
+            parse_strict_yaml("%FOO bar\n%YAML 1.1\n---\na: 1\n")
+                .unwrap_err()
+                .code(),
+            "yaml-syntax-error"
+        );
+        assert_eq!(
+            parse_strict_yaml("%FOO bar\n%TAG ! tag:example.org,2026:\n---\na: 1\n")
+                .unwrap_err()
+                .code(),
+            "yaml-tag-forbidden"
+        );
+        // Leading `...` document-end markers before directives must still reject `%YAML`/`%TAG` (`M2`).
+        assert_eq!(
+            parse_strict_yaml("...\n%YAML 1.1\n---\na: 1\n")
+                .unwrap_err()
+                .code(),
+            "yaml-syntax-error"
+        );
+        assert_eq!(
+            parse_strict_yaml("... # end\n%TAG ! tag:example.org,2026:\n---\na: 1\n")
+                .unwrap_err()
+                .code(),
+            "yaml-tag-forbidden"
+        );
+        // Malformed block-context `"k" :[[[[...` reports syntax error (not nesting limit, `SF2`).
+        let block_bad_colon = format!("\"k\" :{}", "[".repeat(MAX_YAML_NESTING_DEPTH + 4));
+        assert_eq!(
+            parse_strict_yaml(&block_bad_colon).unwrap_err().code(),
+            "yaml-syntax-error"
+        );
+    }
+
+    #[test]
+    fn flow_prescan_has_zero_false_positives_on_block_scalars_and_plain_text() {
+        // A literal block scalar holding > MAX_YAML_NODES commas is ONE string scalar, not a flow
+        // collection, and plain scalars with apostrophes/brackets/colons must parse cleanly.
+        let mut big_flow_text = String::with_capacity(MAX_YAML_NODES * 2 + 2048);
+        big_flow_text.push('[');
+        for idx in 0..(MAX_YAML_NODES + 1024) {
+            if idx > 0 {
+                big_flow_text.push(',');
+            }
+            big_flow_text.push('0');
+        }
+        big_flow_text.push(']');
+
+        let payload = format!(
+            "reason: don't [panic] on https://example.org/a:b,c#frag\n\
+             pattern: ^[a-z0-9]+$\n\
+             cert: |\n  {big_flow_text}\n\
+             standalone_block:\n  |\n  {big_flow_text}\n\
+             explicit_indent: |2\n  {big_flow_text}\n\
+             after: ok\n"
+        );
+
+        let parsed = parse_strict_yaml(&payload).unwrap();
+        assert_eq!(
+            parsed["reason"],
+            json!("don't [panic] on https://example.org/a:b,c#frag")
+        );
+        assert_eq!(parsed["pattern"], json!("^[a-z0-9]+$"));
+        assert_eq!(parsed["after"], json!("ok"));
+        assert!(parsed["cert"].as_str().unwrap().starts_with("[0,0,0,"));
+        assert!(
+            parsed["standalone_block"]
+                .as_str()
+                .unwrap()
+                .starts_with("[0,0,0,")
+        );
+        assert!(
+            parsed["explicit_indent"]
+                .as_str()
+                .unwrap()
+                .starts_with("[0,0,0,")
+        );
+
+        // Multi-line plain scalar whose indented continuation starts with > MAX_YAML_NESTING_DEPTH
+        // `[` characters is valid YAML 1.2 plain text and must NOT falsely fail nesting checks.
+        let deep_brackets = "[".repeat(MAX_YAML_NESTING_DEPTH + 4);
+        let multiline_plain = format!(
+            "note: hello\n  {deep_brackets}\nnext:\n  world\n  {deep_brackets}\ntail: ok\n"
+        );
+        let parsed_plain = parse_strict_yaml(&multiline_plain).unwrap();
+        assert_eq!(
+            parsed_plain["note"],
+            json!(format!("hello {deep_brackets}"))
+        );
+        assert_eq!(
+            parsed_plain["next"],
+            json!(format!("world {deep_brackets}"))
+        );
+        assert_eq!(parsed_plain["tail"], json!("ok"));
+
+        // Root multi-line plain scalar with column-0 continuation (`hello\n[[[[...`) is valid
+        // YAML 1.2 plain text and must NOT falsely trigger `yaml-nesting-limit-exceeded`.
+        let root_plain = format!("hello\n{deep_brackets}\n");
+        let parsed_root = parse_strict_yaml(&root_plain).unwrap();
+        assert_eq!(parsed_root, json!(format!("hello {deep_brackets}")));
+
+        // Flow mapping with space between quoted key and `:` followed by adjacent quoted value
+        // (`{"k" :"[[[[..."}`) is valid YAML 1.2 (`M4`).
+        let flow_space_colon = format!("{{\"k\" :\"{deep_brackets}\"}}");
+        let parsed_flow = parse_strict_yaml(&flow_space_colon).unwrap();
+        assert_eq!(parsed_flow["k"], json!(deep_brackets));
+
+        // Block scalars (`|` and `>`) whose first content line has leading spaces + tab
+        // establish auto-detected indentation from that tab line (`M5`).
+        let tab_literal = format!("a: |\n  \t\n    next\n  {deep_brackets}\n");
+        let parsed_tab_lit = parse_strict_yaml(&tab_literal).unwrap();
+        assert_eq!(
+            parsed_tab_lit["a"],
+            json!(format!("\t\n  next\n{deep_brackets}\n"))
+        );
+        let tab_folded = format!("a: >\n  \t\n    next\n  {deep_brackets}\n");
+        let parsed_tab_fold = parse_strict_yaml(&tab_folded).unwrap();
+        assert!(
+            parsed_tab_fold["a"]
+                .as_str()
+                .unwrap()
+                .contains(&deep_brackets)
+        );
+
+        // Leading non-ASCII whitespace before `%YAML` is a valid plain scalar, NOT a directive (`M6`).
+        let nbsp_scalar = parse_strict_yaml("\u{00A0}%YAML\n").unwrap();
+        assert_eq!(nbsp_scalar, json!("\u{00A0}%YAML"));
+
+        // `--- ... [[[[...` is a valid root plain scalar after `---` (`M3a`).
+        let doc_start_dots = format!("--- ... {deep_brackets}\n");
+        let parsed_dots = parse_strict_yaml(&doc_start_dots).unwrap();
+        assert_eq!(parsed_dots, json!(format!("... {deep_brackets}")));
+
+        // Reserved directive argument carrying `: [[[[...` in preamble (including after `...`)
+        // must not trigger a false nesting rejection (`M3b`).
+        let reserved_preamble = format!("%TAG_x : {deep_brackets}\n---\na: 1\n");
+        let parsed_reserved = parse_strict_yaml(&reserved_preamble).unwrap();
+        assert_eq!(parsed_reserved["a"], json!(1));
+        let reserved_after_end = format!("...\n%TAG_x : {deep_brackets}\n---\na: 2\n");
+        let parsed_reserved_end = parse_strict_yaml(&reserved_after_end).unwrap();
+        assert_eq!(parsed_reserved_end["a"], json!(2));
+    }
+
+    #[test]
+    fn rejects_nested_key_span_memory_amplification_fail_closed() {
+        // Craft a valid-depth (32 < 64), valid-key-length (1000 <= MAX_YAML_KEY_BYTES, also within
+        // YAML 1.2's 1024-char implicit-key token limit) nested mapping prefix (~32 KiB per
+        // RFC 6901 pointer) over a short flow sequence (~600 items, far below MAX_YAML_NODES) so
+        // cumulative SpanMap pointer bytes exceed MAX_YAML_SPAN_BYTES.
+        let key_len = 1000usize;
+        let key = "a".repeat(key_len);
+        let levels = 32usize;
+        let items = (MAX_YAML_SPAN_BYTES / (levels * (key_len + 1))) + 32;
+        let mut yaml = String::with_capacity(levels * (key_len + 8) + items * 2 + 16);
+        for level in 0..levels {
+            yaml.push_str(&" ".repeat(level * 2));
+            yaml.push('"');
+            yaml.push_str(&key);
+            yaml.push_str("\":\n");
+        }
+        yaml.push_str(&" ".repeat(levels * 2));
+        yaml.push('[');
+        for idx in 0..items {
+            if idx > 0 {
+                yaml.push(',');
+            }
+            yaml.push('0');
+        }
+        yaml.push_str("]\n");
+
+        let err = parse_strict_yaml(&yaml).unwrap_err();
+        assert_eq!(err.code(), "yaml-span-bytes-limit-exceeded");
+        assert!(matches!(
+            err,
+            ModelError::StrictYaml {
+                kind: StrictYamlErrorKind::SpanBytesLimitExceeded,
+                ..
+            }
+        ));
     }
 
     #[test]

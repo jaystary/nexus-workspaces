@@ -594,6 +594,8 @@ async fn handle_mock_kernel_connection(
 #[derive(Clone, Default)]
 struct FakeStreamSource {
     streams: Arc<Mutex<BTreeMap<StreamName, QuiesceStreamSnapshot>>>,
+    budget_suspended: Arc<Mutex<std::collections::BTreeSet<StreamName>>>,
+    budget_check_error: Arc<Mutex<Option<QuiesceError>>>,
 }
 
 impl FakeStreamSource {
@@ -608,6 +610,19 @@ impl FakeStreamSource {
         self.streams.lock().unwrap().insert(stream.clone(), snap);
         stream
     }
+
+    fn set_budget_suspended(&self, stream: &StreamName, suspended: bool) {
+        let mut guard = self.budget_suspended.lock().unwrap();
+        if suspended {
+            guard.insert(stream.clone());
+        } else {
+            guard.remove(stream);
+        }
+    }
+
+    fn set_budget_check_error(&self, err: Option<QuiesceError>) {
+        *self.budget_check_error.lock().unwrap() = err;
+    }
 }
 
 impl QuiesceStreamSource for FakeStreamSource {
@@ -620,6 +635,13 @@ impl QuiesceStreamSource for FakeStreamSource {
         stream: &StreamName,
     ) -> Result<Option<QuiesceStreamSnapshot>, QuiesceError> {
         Ok(self.streams.lock().unwrap().get(stream).cloned())
+    }
+
+    async fn is_budget_suspended(&self, stream: &StreamName) -> Result<bool, QuiesceError> {
+        if let Some(err) = self.budget_check_error.lock().unwrap().clone() {
+            return Err(err);
+        }
+        Ok(self.budget_suspended.lock().unwrap().contains(stream))
     }
 }
 
@@ -2117,5 +2139,254 @@ async fn steady_state_resync_avoids_redundant_writes_and_heals_kernel_drift() {
     assert!(!kernel.stream_state("alder-fac", "harbor").quiesced);
     assert_eq!(kernel.call_counts().2, 2);
 
+    kernel.shutdown().await;
+}
+
+/// Regression proof (`#148`): while `BudgetReconciler` suspension is active for a `usesKernel: true`
+/// Stream whose declaration stays `lifecycle: active` (`W6`), `QuiesceReconciler` MUST suppress
+/// automatic `stream_resume` across periodic ticks (and across fresh reconciler restarts/failovers,
+/// plus fail-closed when suspension status cannot be read), then resume cleanly once budget
+/// suspension lifts.
+#[tokio::test]
+async fn budget_suspended_active_stream_stays_quiesced_across_ticks_until_lifted() {
+    let kernel = MockKernelServer::start().await;
+    let source = FakeStreamSource::default();
+    let cfg = make_quiesce_config("alder-inst", "alder-fac", "ws.alder.example", &kernel);
+    let reconciler = QuiesceReconciler::new(
+        cfg.clone(),
+        source.clone(),
+        kernel.client(Duration::from_secs(2)),
+    );
+
+    // 1. Active `usesKernel: true` Stream starts healthy and converges to steady-state Resumed.
+    let harbor = source.set("harbor", Lifecycle::Active, true);
+    let init = reconciler.reconcile_all().await.unwrap();
+    assert!(matches!(
+        init.outcomes.as_slice(),
+        [QuiesceStreamOutcome::Resumed { .. }]
+    ));
+    assert!(!kernel.stream_state("alder-fac", "harbor").quiesced);
+    assert_eq!(kernel.call_counts().2, 1);
+
+    let steady = reconciler.reconcile_all().await.unwrap();
+    assert!(matches!(
+        steady.outcomes.as_slice(),
+        [QuiesceStreamOutcome::ResumeHeld { .. }]
+    ));
+    assert_eq!(kernel.call_counts().2, 1);
+
+    // 2. BudgetReconciler suspends `harbor` while its declaration stays `lifecycle: active`:
+    //    `ResourceQuota/workspace-budget-suspend` is applied and `stream_quiesce` runs on kernel.
+    source.set_budget_suspended(&harbor, true);
+    let budget_client = kernel.client(Duration::from_secs(2));
+    budget_client
+        .stream_quiesce("alder-fac", "harbor")
+        .await
+        .unwrap();
+    assert!(kernel.stream_state("alder-fac", "harbor").quiesced);
+    let (status_q, begin_q) = kernel.call_begin("alder-fac", "harbor").await;
+    assert_eq!(status_q, 409);
+    assert!(
+        !begin_q.admitted,
+        "quiesced stream must reject new Begin while budget-suspended"
+    );
+
+    // 3. Multiple periodic `QuiesceReconciler` ticks MUST NOT call `stream_resume`.
+    let resumes_before = kernel.call_counts().2;
+    for _ in 0..3 {
+        let pass = reconciler.reconcile_all().await.unwrap();
+        assert!(!pass.needs_retry);
+        assert!(matches!(
+            pass.outcomes.as_slice(),
+            [QuiesceStreamOutcome::SkippedBudgetSuspended {
+                lifecycle: Lifecycle::Active,
+                ..
+            }]
+        ));
+        assert!(kernel.stream_state("alder-fac", "harbor").quiesced);
+    }
+    assert_eq!(
+        kernel.call_counts().2,
+        resumes_before,
+        "QuiesceReconciler must emit zero stream_resume calls while budget suspension is active"
+    );
+
+    // 4. Fresh `QuiesceReconciler` (simulating controller restart / leader failover before any
+    //    in-memory cache warms) still honors cluster budget suspension and never resumes.
+    let failover_reconciler =
+        QuiesceReconciler::new(cfg, source.clone(), kernel.client(Duration::from_secs(2)));
+    let failover_pass = failover_reconciler.reconcile_all().await.unwrap();
+    assert!(matches!(
+        failover_pass.outcomes.as_slice(),
+        [QuiesceStreamOutcome::SkippedBudgetSuspended { .. }]
+    ));
+    assert!(kernel.stream_state("alder-fac", "harbor").quiesced);
+    assert_eq!(kernel.call_counts().2, resumes_before);
+
+    // 5. Transient suspension-discovery error fails closed (needs_retry, zero stream_resume).
+    source.set_budget_check_error(Some(QuiesceError::DiscoveryUnavailable {
+        operation: "get_budget_suspend_quota",
+        status_code: Some(503),
+    }));
+    let err_pass = reconciler.reconcile_all().await.unwrap();
+    assert!(err_pass.needs_retry);
+    assert_eq!(err_pass.errors.len(), 1);
+    assert!(kernel.stream_state("alder-fac", "harbor").quiesced);
+    assert_eq!(kernel.call_counts().2, resumes_before);
+    source.set_budget_check_error(None);
+
+    // 6. Once budget suspension lifts, the next tick resumes `harbor` cleanly and re-admits Begin.
+    source.set_budget_suspended(&harbor, false);
+    let lifted = reconciler.reconcile_all().await.unwrap();
+    assert!(!lifted.needs_retry);
+    assert!(matches!(
+        lifted.outcomes.as_slice(),
+        [QuiesceStreamOutcome::Resumed {
+            lifecycle: Lifecycle::Active,
+            ..
+        }]
+    ));
+    assert!(!kernel.stream_state("alder-fac", "harbor").quiesced);
+    assert_eq!(kernel.call_counts().2, resumes_before + 1);
+    let (status_r, begin_r) = kernel.call_begin("alder-fac", "harbor").await;
+    assert_eq!(status_r, 200);
+    assert!(begin_r.admitted);
+
+    // Subsequent steady-state tick observes `ResumeHeld` with zero extra `stream_resume` writes.
+    let post_lift = reconciler.reconcile_all().await.unwrap();
+    assert!(matches!(
+        post_lift.outcomes.as_slice(),
+        [QuiesceStreamOutcome::ResumeHeld { .. }]
+    ));
+    assert_eq!(kernel.call_counts().2, resumes_before + 1);
+
+    kernel.shutdown().await;
+}
+
+/// Regression proof (`#148` M2): when `check_budget_suspend_quota == true`,
+/// `KubeQuiesceStreamSource::is_budget_suspended` checks durable
+/// `ResourceQuota/workspace-budget-suspend` directly rather than short-circuiting indefinitely on
+/// a stale positive `BudgetStatusCache` entry, and fails closed on K8s API errors.
+#[tokio::test]
+async fn kube_quiesce_stream_source_checks_durable_quota_authoritatively_over_stale_cache() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use workspace_controller::budget::{BudgetStatusCache, StreamBudgetCard};
+    use workspace_controller::quiesce::KubeQuiesceStreamSource;
+    use workspace_model::budgets::{BudgetCurrency, BudgetState};
+
+    let mode = Arc::new(Mutex::new(200_u16));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mode_srv = Arc::clone(&mode);
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let status_code = *mode_srv.lock().unwrap();
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut tmp = [0_u8; 1024];
+                loop {
+                    let Ok(n) = stream.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    req_buf.extend_from_slice(&tmp[..n]);
+                    if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let (status_line, body) = match status_code {
+                    200 => (
+                        "200 OK",
+                        r#"{"apiVersion":"v1","kind":"ResourceQuota","metadata":{"name":"workspace-budget-suspend","namespace":"stream-harbor"}}"#,
+                    ),
+                    404 => (
+                        "404 Not Found",
+                        r#"{"apiVersion":"v1","kind":"Status","status":"Failure","reason":"NotFound","code":404}"#,
+                    ),
+                    403 => (
+                        "403 Forbidden",
+                        r#"{"apiVersion":"v1","kind":"Status","status":"Failure","reason":"Forbidden","code":403}"#,
+                    ),
+                    _ => (
+                        "500 Internal Server Error",
+                        r#"{"apiVersion":"v1","kind":"Status","status":"Failure","reason":"InternalError","code":500}"#,
+                    ),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    let kernel = MockKernelServer::start().await;
+    let cfg = make_quiesce_config("alder-inst", "alder-fac", "ws.alder.example", &kernel);
+    let kube_cfg = kube::Config::new(format!("http://{addr}").parse().unwrap());
+    let kube_client = kube::Client::try_from(kube_cfg).unwrap();
+
+    // Seed a stale positive `Suspended` card in `BudgetStatusCache`.
+    let harbor = StreamName::parse("harbor").unwrap();
+    let stale_cache = BudgetStatusCache::new();
+    stale_cache.insert(
+        harbor.clone(),
+        StreamBudgetCard {
+            board_item: 17,
+            allocation_key: "ALLOC-17".to_owned(),
+            currency: Some(BudgetCurrency::Eur),
+            month: "2026-11".to_owned(),
+            monthly_budget_cents: Some(100_000),
+            spent_cents: Some(100_000),
+            provisional: true,
+            state: BudgetState::Suspended,
+        },
+    );
+
+    let source =
+        KubeQuiesceStreamSource::with_budget_suspension(kube_client, cfg, Some(stale_cache), true);
+
+    // 1. Quota present (200) -> suspended.
+    let res1 = tokio::time::timeout(Duration::from_secs(5), source.is_budget_suspended(&harbor))
+        .await
+        .expect("step 1 (200) timed out")
+        .unwrap();
+    assert!(res1);
+
+    // 2. Quota deleted (404) -> NOT suspended even though cache still holds stale `Suspended`!
+    *mode.lock().unwrap() = 404;
+    let res2 = tokio::time::timeout(Duration::from_secs(5), source.is_budget_suspended(&harbor))
+        .await
+        .expect("step 2 (404) timed out")
+        .unwrap();
+    assert!(
+        !res2,
+        "authoritative quota check must not get stuck on a stale positive BudgetStatusCache entry"
+    );
+
+    // 3. API errors (500 unavailable / 403 rejected) -> fail closed with Err.
+    *mode.lock().unwrap() = 500;
+    let res3 = tokio::time::timeout(Duration::from_secs(5), source.is_budget_suspended(&harbor))
+        .await
+        .expect("step 3 (500) timed out");
+    assert!(matches!(
+        res3,
+        Err(QuiesceError::DiscoveryUnavailable { .. })
+    ));
+
+    *mode.lock().unwrap() = 403;
+    let res4 = tokio::time::timeout(Duration::from_secs(5), source.is_budget_suspended(&harbor))
+        .await
+        .expect("step 4 (403) timed out");
+    assert!(matches!(res4, Err(QuiesceError::DiscoveryRejected { .. })));
+
+    server.abort();
     kernel.shutdown().await;
 }

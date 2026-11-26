@@ -24,20 +24,22 @@
 use core::future::Future;
 use core::str::FromStr;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use k8s_openapi::api::core::v1::Namespace;
+use k8s_openapi::api::core::v1::{Namespace, ResourceQuota};
 use kube::Api;
 use kube::api::ListParams;
 use opentelemetry::trace::{Span, SpanKind, Tracer};
 use opentelemetry::{KeyValue, global};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, mpsc, watch};
 use workspace_model::LOCAL_OPERATIONAL_TASK_LABEL;
+use workspace_model::budgets::BudgetState;
 use workspace_model::config::ControllerConfig;
 use workspace_model::domain::{DnsLabel, Lifecycle, StreamName};
 use workspace_model::quantities::{is_dns_subdomain, is_factory_name};
 
+use crate::budget::{BUDGET_SUSPEND_QUOTA_NAME, BudgetStatusCache};
 use crate::kernel_transport::KernelTransportConfig;
 use crate::quiesce::client::{
     DEFAULT_KERNEL_TIMEOUT_SECS, KernelQuiesceClient, MAX_KERNEL_TIMEOUT_SECS,
@@ -440,23 +442,56 @@ pub trait QuiesceStreamSource: Send + Sync {
         &self,
         stream: &StreamName,
     ) -> impl Future<Output = Result<Option<QuiesceStreamSnapshot>, QuiesceError>> + Send;
+
+    /// Returns `true` when `stream` is currently suspended by [`crate::budget::BudgetReconciler`],
+    /// preventing automatic `stream_resume` while budget suspension is active (`#148`,
+    /// `SPEC.md` §9.8).
+    ///
+    /// Returns `Err(...)` if suspension status cannot be verified so [`QuiesceReconciler`] fails
+    /// closed without issuing `stream_resume`.
+    fn is_budget_suspended(
+        &self,
+        _stream: &StreamName,
+    ) -> impl Future<Output = Result<bool, QuiesceError>> + Send {
+        async { Ok(false) }
+    }
 }
 
 /// Production read-only [`QuiesceStreamSource`] watching host `stream-*` [`Namespace`] labels
-/// (`<labelPrefix>/stream`, `<labelPrefix>/lifecycle`, `<labelPrefix>/uses-kernel`).
+/// (`<labelPrefix>/stream`, `<labelPrefix>/lifecycle`, `<labelPrefix>/uses-kernel`) and optional
+/// budget-suspension state (`BudgetStatusCache` + `ResourceQuota/workspace-budget-suspend`).
 #[derive(Clone)]
 pub struct KubeQuiesceStreamSource {
+    client: kube::Client,
     namespaces: Api<Namespace>,
     config: QuiesceConfig,
+    budget_status_cache: Option<BudgetStatusCache>,
+    check_budget_suspend_quota: bool,
 }
 
 impl KubeQuiesceStreamSource {
-    /// Creates a read-only `Namespace`-backed [`QuiesceStreamSource`].
+    /// Creates a read-only `Namespace`-backed [`QuiesceStreamSource`] without budget gating.
     #[must_use]
     pub fn new(client: kube::Client, config: QuiesceConfig) -> Self {
+        Self::with_budget_suspension(client, config, None, false)
+    }
+
+    /// Creates a read-only `Namespace`-backed [`QuiesceStreamSource`] that gates `stream_resume`
+    /// while `stream` is suspended in `budget_status_cache` or carries host
+    /// `ResourceQuota/workspace-budget-suspend` (`#148`, `SPEC.md` §9.8).
+    #[must_use]
+    pub fn with_budget_suspension(
+        client: kube::Client,
+        config: QuiesceConfig,
+        budget_status_cache: Option<BudgetStatusCache>,
+        check_budget_suspend_quota: bool,
+    ) -> Self {
         Self {
-            namespaces: Api::all(client),
+            namespaces: Api::all(client.clone()),
+            client,
             config,
+            budget_status_cache,
+            check_budget_suspend_quota,
         }
     }
 }
@@ -495,6 +530,23 @@ impl QuiesceStreamSource for KubeQuiesceStreamSource {
             .as_ref()
             .and_then(|ns| parse_quiesce_stream_namespace(&self.config, ns))
             .filter(|snap| snap.name == *stream))
+    }
+
+    async fn is_budget_suspended(&self, stream: &StreamName) -> Result<bool, QuiesceError> {
+        if self.check_budget_suspend_quota {
+            let quotas: Api<ResourceQuota> =
+                Api::namespaced(self.client.clone(), &stream.namespace());
+            let maybe_quota = quotas
+                .get_opt(BUDGET_SUSPEND_QUOTA_NAME)
+                .await
+                .map_err(|err| classify_discovery_kube_error("get_budget_suspend_quota", &err))?;
+            return Ok(maybe_quota.is_some());
+        }
+        Ok(self.budget_status_cache.as_ref().is_some_and(|cache| {
+            cache
+                .get(stream)
+                .is_some_and(|card| card.state == BudgetState::Suspended)
+        }))
     }
 }
 
@@ -637,6 +689,13 @@ pub enum QuiesceStreamOutcome {
         stream: StreamName,
         lifecycle: Lifecycle,
     },
+    /// Stream declaration remains `active` (`W6`) while suspended by
+    /// [`crate::budget::BudgetReconciler`]: automatic `stream_resume` is suppressed until budget
+    /// suspension lifts (`#148`, `SPEC.md` §9.8).
+    SkippedBudgetSuspended {
+        stream: StreamName,
+        lifecycle: Lifecycle,
+    },
     /// Confirmed `stream_quiesce(factory, stream)` (`quiesced == true`).
     Quiesced {
         stream: StreamName,
@@ -689,12 +748,55 @@ enum ConfirmedKernelState {
     Resumed,
 }
 
+/// Shared per-Stream asynchronous mutex registry serializing `BudgetReconciler` suspend/lift
+/// transitions (`apply_suspend_quota` + `stream_quiesce` and `stream_resume` +
+/// `delete_suspend_quota`) against `QuiesceReconciler::reconcile_active` (`is_budget_suspended` +
+/// `stream_resume`) within a leader process (`#148`, `SPEC.md` §9.8).
+#[derive(Debug, Clone, Default)]
+pub struct StreamQuiesceLocks {
+    locks: Arc<Mutex<BTreeMap<StreamName, Arc<AsyncMutex<()>>>>>,
+}
+
+impl StreamQuiesceLocks {
+    /// Creates an empty per-Stream lock registry.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Acquires exclusive access for `stream`'s quiesce/resume transition.
+    pub async fn lock_stream(&self, stream: &StreamName) -> OwnedMutexGuard<()> {
+        let stream_mutex = {
+            let mut map = self
+                .locks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Arc::clone(
+                map.entry(stream.clone())
+                    .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+            )
+        };
+        stream_mutex.lock_owned().await
+    }
+
+    /// Evicts idle entries for Streams no longer present while preserving any mutex currently held
+    /// or awaited (`Arc::strong_count > 1`) so concurrent holders are never split across two locks.
+    pub fn retain(&self, live: &BTreeSet<StreamName>) {
+        let mut map = self
+            .locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.retain(|name, mutex| live.contains(name) || Arc::strong_count(mutex) > 1);
+    }
+}
+
 /// `K5` merge/lifecycle kernel quiesce and resume reconciler (`SPEC.md` §§4.6, 8.1, 8.3 `K5`).
 pub struct QuiesceReconciler<S, C> {
     config: QuiesceConfig,
     source: S,
     client: C,
     confirmed: Mutex<BTreeMap<StreamName, ConfirmedKernelState>>,
+    stream_locks: Option<StreamQuiesceLocks>,
 }
 
 impl<S, C> QuiesceReconciler<S, C>
@@ -710,7 +812,17 @@ where
             source,
             client,
             confirmed: Mutex::new(BTreeMap::new()),
+            stream_locks: None,
         }
+    }
+
+    /// Attaches a shared [`StreamQuiesceLocks`] registry to serialize active `stream_resume`
+    /// transitions against concurrent [`crate::budget::BudgetReconciler`] suspend/lift operations
+    /// (`#148`, `SPEC.md` §9.8).
+    #[must_use]
+    pub fn with_stream_locks(mut self, stream_locks: StreamQuiesceLocks) -> Self {
+        self.stream_locks = Some(stream_locks);
+        self
     }
 
     /// Borrows the validated [`QuiesceConfig`].
@@ -892,6 +1004,29 @@ where
         })
     }
 
+    fn record_budget_suspended_skip<Sp: Span>(
+        &self,
+        factory: &str,
+        stream: &StreamName,
+        lifecycle: Lifecycle,
+        span: &mut Sp,
+    ) -> QuiesceStreamOutcome {
+        self.clear_confirmed(stream);
+        span.set_attribute(KeyValue::new("workspace.action", "skip_budget_suspended"));
+        tracing::info!(
+            event = "quiesce_reconcile_skipped_budget_suspended",
+            task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+            factory = factory,
+            stream = stream.as_str(),
+            lifecycle = lifecycle.as_str(),
+            action = "skip_budget_suspended",
+        );
+        QuiesceStreamOutcome::SkippedBudgetSuspended {
+            stream: stream.clone(),
+            lifecycle,
+        }
+    }
+
     async fn reconcile_active<Sp: Span>(
         &self,
         factory: &str,
@@ -899,6 +1034,22 @@ where
         lifecycle: Lifecycle,
         span: &mut Sp,
     ) -> Result<QuiesceStreamOutcome, QuiesceError> {
+        // Serialize per-Stream active-resume checks and kernel calls against concurrent
+        // `BudgetReconciler` suspend/lift transitions (`#148`, `SPEC.md` §9.8) so a cold-leader
+        // or transition-window `stream_resume` can never overtake `apply_suspend_quota` +
+        // `stream_quiesce`.
+        let _stream_guard = match &self.stream_locks {
+            Some(locks) => Some(locks.lock_stream(stream).await),
+            None => None,
+        };
+
+        // Gate auto-resume while epic budget suspension is active (`#148`, `SPEC.md` §9.8) so a
+        // `usesKernel: true` Stream staying `lifecycle: active` (`W6`) never oscillates between
+        // `BudgetReconciler::stream_quiesce` and `QuiesceReconciler::stream_resume`.
+        if self.source.is_budget_suspended(stream).await? {
+            return Ok(self.record_budget_suspended_skip(factory, stream, lifecycle, span));
+        }
+
         // Once confirmed resumed in this process, resync passes observe read-only `stream_open`
         // to avoid redundant journal writes while self-healing if quiesce ever reappears.
         let prev = self.get_confirmed(stream);
@@ -925,6 +1076,13 @@ where
                     lifecycle,
                     status,
                 });
+            }
+            // Re-check budget suspension after observing `status.quiesced == true`: because
+            // `BudgetReconciler::suspend_stream` applies `ResourceQuota/workspace-budget-suspend`
+            // strictly before calling `stream_quiesce`, any budget-triggered quiesce observed here
+            // is guaranteed visible on this re-check, eliminating the transition-window race.
+            if self.source.is_budget_suspended(stream).await? {
+                return Ok(self.record_budget_suspended_skip(factory, stream, lifecycle, span));
             }
             was_quiesced = true;
             self.clear_confirmed(stream);
@@ -1055,6 +1213,9 @@ where
         let snapshots = self.source.list_streams().await?;
         let live_names: BTreeSet<StreamName> = snapshots.iter().map(|s| s.name.clone()).collect();
         self.retain_confirmed(&live_names);
+        if let Some(ref locks) = self.stream_locks {
+            locks.retain(&live_names);
+        }
 
         let mut report = QuiescePassReport::default();
 

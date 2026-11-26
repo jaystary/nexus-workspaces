@@ -816,28 +816,8 @@ fi
 printf '==> [5/8] Applying declarative multi-source Argo CD Application/kernel in %s and awaiting Synced+Healthy\n' "$NS_DELIVERY"
 kubectl apply -f "${TMPDIR_CORE}/kernel-application.yaml"
 
-# Wait for Argo CD Application/kernel to reach Synced + Healthy (reconciling Layer-1
-# $declaration/kernel/enterprise.generated.yaml beneath Layer-2 valuesObject) and node rollout.
-SYNC_DEADLINE_SECS="${THROWAWAY_SYNC_WAIT_SECONDS:-240}"
-SYNC_OK=0
-for _ in $(seq 1 "$(( (SYNC_DEADLINE_SECS + 2) / 3 ))"); do
-  APP_SYNC="$(kubectl -n "$NS_DELIVERY" get application kernel -o jsonpath='{.status.sync.status}' 2>/dev/null || true)"
-  APP_HEALTH="$(kubectl -n "$NS_DELIVERY" get application kernel -o jsonpath='{.status.health.status}' 2>/dev/null || true)"
-  if [ "$APP_SYNC" = "Synced" ] && [ "$APP_HEALTH" = "Healthy" ]; then
-    SYNC_OK=1
-    break
-  fi
-  sleep 3
-done
-if [ "$SYNC_OK" -ne 1 ]; then
-  printf 'error: Argo CD Application/kernel in %s did not reach Synced+Healthy within %ss (sync=%s health=%s)\n' \
-    "$NS_DELIVERY" "$SYNC_DEADLINE_SECS" "${APP_SYNC:-unknown}" "${APP_HEALTH:-unknown}" >&2
-  kubectl -n "$NS_DELIVERY" get application kernel -o yaml >&2 || true
-  exit 1
-fi
-kubectl -n "$NS_CORE" rollout status "deploy/${CORE_RELEASE}-node" --timeout="$WAIT_TIMEOUT"
-
-# Prune superseded wasm-core/1 module ConfigMaps only after the new node Deployment rollout succeeds.
+# Extract expected wasm-core/1 module ConfigMap names before waiting so re-runs with changed
+# modules never prune against a stale Synced+Healthy status before the new Deployment spec lands.
 ACTIVE_MODULE_CMS="$(python3 - "${TMPDIR_CORE}/kernel-values-object.yaml" <<'PY'
 import sys, yaml
 doc = yaml.safe_load(open(sys.argv[1], encoding="utf-8")) or {}
@@ -845,10 +825,43 @@ for cm in (doc.get("modules") or {}).get("configMaps") or []:
     print(cm)
 PY
 )"
-EXISTING_MODULE_CMS="$(kubectl -n "$NS_CORE" get configmap -l "app.kubernetes.io/part-of=throwaway-core,app.kubernetes.io/component=wasm-modules" -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null || true)"
+
+# Wait for Argo CD Application/kernel to reach Synced + Healthy (reconciling Layer-1
+# $declaration/kernel/enterprise.generated.yaml beneath Layer-2 valuesObject), AND for
+# deploy/${CORE_RELEASE}-node to observe its latest generation with projected `modules` volume
+# sources matching ACTIVE_MODULE_CMS before rollout verification and ConfigMap pruning.
+SYNC_DEADLINE_SECS="${THROWAWAY_SYNC_WAIT_SECONDS:-240}"
+SYNC_OK=0
+DEPLOY_SPEC_OK=0
+for _ in $(seq 1 "$(( (SYNC_DEADLINE_SECS + 2) / 3 ))"); do
+  APP_SYNC="$(kubectl -n "$NS_DELIVERY" get application kernel -o jsonpath='{.status.sync.status}' 2>/dev/null || true)"
+  APP_HEALTH="$(kubectl -n "$NS_DELIVERY" get application kernel -o jsonpath='{.status.health.status}' 2>/dev/null || true)"
+  if [ "$APP_SYNC" = "Synced" ] && [ "$APP_HEALTH" = "Healthy" ]; then
+    DEPLOY_JSON="$(kubectl -n "$NS_CORE" get deploy "${CORE_RELEASE}-node" -o json 2>/dev/null || true)"
+    if [ -n "$DEPLOY_JSON" ] && python3 "${SCRIPT_DIR}/render-core.py" --check-deploy-modules "$ACTIVE_MODULE_CMS" <<< "$DEPLOY_JSON"; then
+      SYNC_OK=1
+      DEPLOY_SPEC_OK=1
+      break
+    fi
+  fi
+  sleep 3
+done
+if [ "$SYNC_OK" -ne 1 ] || [ "$DEPLOY_SPEC_OK" -ne 1 ]; then
+  printf 'error: Argo CD Application/kernel in %s or deploy/%s-node module projection did not converge within %ss (sync=%s health=%s deploy_spec_ok=%s)\n' \
+    "$NS_DELIVERY" "$CORE_RELEASE" "$SYNC_DEADLINE_SECS" "${APP_SYNC:-unknown}" "${APP_HEALTH:-unknown}" "$DEPLOY_SPEC_OK" >&2
+  kubectl -n "$NS_DELIVERY" get application kernel -o yaml >&2 || true
+  kubectl -n "$NS_CORE" get deploy "${CORE_RELEASE}-node" -o yaml >&2 || true
+  exit 1
+fi
+kubectl -n "$NS_CORE" rollout status "deploy/${CORE_RELEASE}-node" --timeout="$WAIT_TIMEOUT"
+
+# Prune superseded wasm-core/1 module ConfigMaps only after the new node Deployment rollout succeeds.
+EXISTING_MODULE_CMS="$(kubectl -n "$NS_CORE" get configmap \
+  -l "app.kubernetes.io/part-of=throwaway-core,app.kubernetes.io/component=wasm-modules,app.kubernetes.io/instance=${CORE_RELEASE}" \
+  -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null || true)"
 while IFS= read -r existing_cm; do
   [ -n "$existing_cm" ] || continue
-  if ! printf '%s\n' "$ACTIVE_MODULE_CMS" | grep -Fxq "$existing_cm"; then
+  if ! grep -Fxq -- "$existing_cm" <<< "$ACTIVE_MODULE_CMS"; then
     kubectl -n "$NS_CORE" delete configmap "$existing_cm" --ignore-not-found >/dev/null
   fi
 done <<< "$EXISTING_MODULE_CMS"

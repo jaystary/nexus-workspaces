@@ -23,7 +23,9 @@ use workspace_model::config::ControllerConfig;
 use workspace_model::domain::DnsLabel;
 use workspace_model::error::{ErrorClass, ModelError};
 
-use crate::budget::{BudgetConfig, BudgetError, BudgetStatusCache, spawn_kube_budget_reconciler};
+use crate::budget::{
+    BudgetConfig, BudgetError, BudgetStatusCache, spawn_kube_budget_reconciler_with_locks,
+};
 use crate::connect::{
     ConnectConfig, ConnectError, start_kube_connect_server_with_budget_cache, stop_connect_server,
 };
@@ -48,7 +50,9 @@ use crate::lifecycle::{
 use crate::logging::{active_span_id, active_trace_id};
 use crate::metering::{MeteringConfig, MeteringError, spawn_kube_metering_reconciler_with_probes};
 use crate::probes::{ProbeServer, ProbeState};
-use crate::quiesce::{QuiesceConfig, QuiesceError, spawn_kube_quiesce_reconciler};
+use crate::quiesce::{
+    QuiesceConfig, QuiesceError, StreamQuiesceLocks, spawn_kube_quiesce_reconciler_with_budget_gate,
+};
 use crate::rbac::{RbacError, VirtualRbacConfig, spawn_kube_virtual_rbac_reconciler};
 use crate::telemetry::TelemetryGuard;
 
@@ -90,28 +94,72 @@ pub fn compose_leader_spawners(spawners: Vec<LeaderTaskSpawner>) -> Option<Leade
         return None;
     }
     let spawners = std::sync::Arc::new(spawners);
-    Some(Box::new(move |stop_rx| {
+    Some(Box::new(move |mut stop_rx| {
         let spawners = std::sync::Arc::clone(&spawners);
         tokio::spawn(async move {
             struct AbortHandleOnDrop(JoinHandle<()>);
+            impl std::future::Future for AbortHandleOnDrop {
+                type Output = Result<(), tokio::task::JoinError>;
+                fn poll(
+                    mut self: std::pin::Pin<&mut Self>,
+                    cx: &mut std::task::Context<'_>,
+                ) -> std::task::Poll<Self::Output> {
+                    std::pin::Pin::new(&mut self.0).poll(cx)
+                }
+            }
             impl Drop for AbortHandleOnDrop {
                 fn drop(&mut self) {
                     self.0.abort();
                 }
             }
 
-            // JoinSet + AbortHandleOnDrop guarantees every spawned reconciler task is
-            // aborted if this supervisor is cancelled on shutdown/step-down or exits early.
-            let mut children = tokio::task::JoinSet::new();
-            for spawner in spawners.iter() {
-                let handle = spawner(stop_rx.clone());
-                children.spawn(async move {
-                    let mut guard = AbortHandleOnDrop(handle);
-                    (&mut guard.0).await
-                });
+            struct AbortAllOnDrop(Vec<tokio::task::AbortHandle>);
+            impl AbortAllOnDrop {
+                fn abort_all(&self) {
+                    for handle in &self.0 {
+                        handle.abort();
+                    }
+                }
+            }
+            impl Drop for AbortAllOnDrop {
+                fn drop(&mut self) {
+                    self.abort_all();
+                }
             }
 
-            while let Some(res) = children.join_next().await {
+            // JoinSet + AbortAllOnDrop + AbortHandleOnDrop-as-Future guarantees every spawned
+            // reconciler task is aborted even if a wrapper task is dropped before its first poll,
+            // a later spawner closure panics, or the supervisor is cancelled/exits early (`#131`).
+            let mut children = tokio::task::JoinSet::new();
+            let mut child_abort_handles = AbortAllOnDrop(Vec::with_capacity(spawners.len()));
+            for spawner in spawners.iter() {
+                let handle = spawner(stop_rx.clone());
+                child_abort_handles.0.push(handle.abort_handle());
+                children.spawn(AbortHandleOnDrop(handle));
+            }
+
+            loop {
+                let next_res = tokio::select! {
+                    biased;
+                    res = children.join_next() => res,
+                    changed = stop_rx.changed() => {
+                        match changed {
+                            Ok(()) => continue,
+                            Err(_) => {
+                                // `stop_tx` was dropped (forced timeout escalation in
+                                // `stop_leader_task`): abort every remaining inner child and await
+                                // all wrappers to completion before returning so zero child tasks
+                                // remain running across Lease release.
+                                child_abort_handles.abort_all();
+                                while children.join_next().await.is_some() {}
+                                break;
+                            }
+                        }
+                    }
+                };
+                let Some(res) = next_res else {
+                    break;
+                };
                 match res {
                     Ok(Ok(())) => {}
                     Ok(Err(err)) | Err(err) => {
@@ -124,13 +172,16 @@ pub fn compose_leader_spawners(spawners: Vec<LeaderTaskSpawner>) -> Option<Leade
                     }
                 }
                 if !*stop_rx.borrow() {
-                    // Unexpected child exit while still leader: dropping `children` aborts
-                    // siblings cleanly so `ensure_leader_task_started` respawns the full
-                    // leader task set on the next renewal tick.
+                    // Unexpected child exit while still leader: abort every sibling inner task
+                    // AND await all wrappers to completion before returning so zero siblings
+                    // remain running when `ensure_leader_task_started` respawns the leader set on
+                    // the next renewal tick (`#131`).
                     tracing::warn!(
                         event = "leader_child_exited_while_leader",
                         task_id = LOCAL_OPERATIONAL_TASK_LABEL,
                     );
+                    child_abort_handles.abort_all();
+                    while children.join_next().await.is_some() {}
                     break;
                 }
             }
@@ -774,13 +825,26 @@ fn build_in_cluster_leader_spawner_inner(
         }));
     }
 
+    let shared_stream_quiesce_locks =
+        (subsystems.quiesce.is_some() && subsystems.budget.is_some()).then(StreamQuiesceLocks::new);
+
     if let Some(quiesce_cfg) = subsystems.quiesce.clone() {
         wired_loops.push("quiesce");
         let client_for_quiesce = client.clone();
+        let budget_enabled = subsystems.budget.is_some();
+        let budget_cache_for_quiesce = budget_enabled.then(|| budget_status_cache.clone());
+        let locks_for_quiesce = shared_stream_quiesce_locks.clone();
         spawners.push(Box::new(move |stop_rx| {
             let client_cloned = client_for_quiesce.clone();
             let cfg = quiesce_cfg.clone();
-            match spawn_kube_quiesce_reconciler(client_cloned, cfg, stop_rx) {
+            match spawn_kube_quiesce_reconciler_with_budget_gate(
+                client_cloned,
+                cfg,
+                budget_cache_for_quiesce.clone(),
+                budget_enabled,
+                locks_for_quiesce.clone(),
+                stop_rx,
+            ) {
                 Ok(handle) => handle,
                 Err(err) => {
                     tracing::error!(
@@ -831,26 +895,30 @@ fn build_in_cluster_leader_spawner_inner(
         let client_for_budget = client;
         let quiesce_for_budget = subsystems.quiesce.clone();
         let cache_for_budget = budget_status_cache;
-        spawners.push(Box::new(move |stop_rx| match spawn_kube_budget_reconciler(
-            client_for_budget.clone(),
-            budget_cfg.clone(),
-            &git_gate_cfg,
-            quiesce_for_budget.as_ref(),
-            cache_for_budget.clone(),
-            stop_rx,
-        ) {
-            Ok(handle) => handle,
-            Err(err) => {
-                tracing::error!(
-                    event = "budget_reconciler_spawn_failed",
-                    task_id = LOCAL_OPERATIONAL_TASK_LABEL,
-                    error_code = err.code(),
-                    error_class = err.class().as_str(),
-                    detail = %err,
-                );
-                tokio::spawn(async {})
-            }
-        }));
+        let locks_for_budget = shared_stream_quiesce_locks;
+        spawners.push(Box::new(
+            move |stop_rx| match spawn_kube_budget_reconciler_with_locks(
+                client_for_budget.clone(),
+                budget_cfg.clone(),
+                &git_gate_cfg,
+                quiesce_for_budget.as_ref(),
+                cache_for_budget.clone(),
+                locks_for_budget.clone(),
+                stop_rx,
+            ) {
+                Ok(handle) => handle,
+                Err(err) => {
+                    tracing::error!(
+                        event = "budget_reconciler_spawn_failed",
+                        task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                        error_code = err.code(),
+                        error_class = err.class().as_str(),
+                        detail = %err,
+                    );
+                    tokio::spawn(async {})
+                }
+            },
+        ));
     }
 
     (compose_leader_spawners(spawners), wired_loops)
@@ -1221,6 +1289,7 @@ where
 
     let mut is_leader = false;
     let mut may_still_hold_lease = false;
+    let mut had_unclean_drain = false;
     let mut last_renewed_at: Option<Instant> = None;
     let mut active_leader_task: Option<(watch::Sender<bool>, JoinHandle<()>)> = None;
 
@@ -1259,8 +1328,24 @@ where
                 is_leader = true;
                 may_still_hold_lease = true;
                 last_renewed_at = Some(now_mono);
+                if !ensure_leader_task_started(
+                    &mut active_leader_task,
+                    leader_spawner.as_ref(),
+                    &mut had_unclean_drain,
+                )
+                .await
+                {
+                    is_leader = false;
+                    probe_state.set_ready(false, false);
+                    tracing::error!(
+                        event = "leader_fenced_after_unclean_drain",
+                        namespace = %config.namespace,
+                        lease_name = %config.lease_name,
+                        error_code = "leader-unclean-drain-fenced",
+                    );
+                    break;
+                }
                 probe_state.set_ready(true, true);
-                ensure_leader_task_started(&mut active_leader_task, leader_spawner.as_ref());
                 telemetry.in_operation_span(
                     "leader_election.acquired",
                     Some(LOCAL_OPERATIONAL_TASK_LABEL),
@@ -1283,8 +1368,24 @@ where
                 is_leader = true;
                 may_still_hold_lease = true;
                 last_renewed_at = Some(now_mono);
+                if !ensure_leader_task_started(
+                    &mut active_leader_task,
+                    leader_spawner.as_ref(),
+                    &mut had_unclean_drain,
+                )
+                .await
+                {
+                    is_leader = false;
+                    probe_state.set_ready(false, false);
+                    tracing::error!(
+                        event = "leader_fenced_after_unclean_drain",
+                        namespace = %config.namespace,
+                        lease_name = %config.lease_name,
+                        error_code = "leader-unclean-drain-fenced",
+                    );
+                    break;
+                }
                 probe_state.set_ready(true, true);
-                ensure_leader_task_started(&mut active_leader_task, leader_spawner.as_ref());
                 tracing::debug!(
                     event = "leader_renewed",
                     namespace = %config.namespace,
@@ -1297,7 +1398,10 @@ where
                     is_leader = false;
                     may_still_hold_lease = false;
                     last_renewed_at = None;
-                    stop_leader_task(&mut active_leader_task, WORKER_STEPDOWN_TIMEOUT).await;
+                    probe_state.set_ready(false, false);
+                    if !stop_leader_task(&mut active_leader_task, WORKER_STEPDOWN_TIMEOUT).await {
+                        had_unclean_drain = true;
+                    }
                     // Clear leader-scoped metering auth readiness degradation when stepping down
                     // to standby so RollingUpdate Deployments never deadlock on a standby replica.
                     probe_state.clear_metering_auth_config_error();
@@ -1316,18 +1420,25 @@ where
                     );
                 }
                 // Standby replica is healthy and connected to the API server: report ready with
-                // `leader: false` so RollingUpdate Deployments complete without deadlocking.
-                probe_state.set_ready(true, false);
+                // `leader: false` only when drain succeeded cleanly (`SF1`).
+                if !had_unclean_drain {
+                    probe_state.set_ready(true, false);
+                }
                 renew_interval
             }
             Ok(LeaseStepOutcome::Contended) => {
                 if is_leader {
                     is_leader = false;
                     last_renewed_at = None;
-                    stop_leader_task(&mut active_leader_task, WORKER_STEPDOWN_TIMEOUT).await;
+                    probe_state.set_ready(false, false);
+                    if !stop_leader_task(&mut active_leader_task, WORKER_STEPDOWN_TIMEOUT).await {
+                        had_unclean_drain = true;
+                    }
                     probe_state.clear_metering_auth_config_error();
                 }
-                probe_state.set_ready(true, false);
+                if !had_unclean_drain {
+                    probe_state.set_ready(true, false);
+                }
                 tracing::warn!(
                     event = "leader_contended",
                     namespace = %config.namespace,
@@ -1341,7 +1452,10 @@ where
                 if is_leader && (deadline_exceeded || err.class() == ErrorClass::Invalid) {
                     is_leader = false;
                     last_renewed_at = None;
-                    stop_leader_task(&mut active_leader_task, WORKER_STEPDOWN_TIMEOUT).await;
+                    probe_state.set_ready(false, false);
+                    if !stop_leader_task(&mut active_leader_task, WORKER_STEPDOWN_TIMEOUT).await {
+                        had_unclean_drain = true;
+                    }
                     probe_state.clear_metering_auth_config_error();
                     tracing::warn!(
                         event = "leader_stepped_down",
@@ -1365,6 +1479,17 @@ where
                 }
             }
         };
+
+        if had_unclean_drain {
+            probe_state.set_ready(false, false);
+            tracing::error!(
+                event = "leader_fenced_after_unclean_drain",
+                namespace = %config.namespace,
+                lease_name = %config.lease_name,
+                error_code = "leader-unclean-drain-fenced",
+            );
+            break;
+        }
 
         tokio::select! {
             biased;
@@ -1397,10 +1522,20 @@ where
 
     let drain_result = tokio::time::timeout(grace_budget, async {
         // Drain leader-scoped reconcilers BEFORE releasing the Lease so the next leader cannot
-        // overlap with an in-flight write.
-        stop_leader_task(&mut active_leader_task, task_budget).await;
+        // overlap with an in-flight write. If this or any prior stepdown drain failed uncleanly
+        // (`!leader_drained_cleanly || had_unclean_drain`), skip voluntary Lease release and let
+        // Lease TTL fence split-brain (`#131`).
+        let leader_drained_cleanly =
+            stop_leader_task(&mut active_leader_task, task_budget).await && !had_unclean_drain;
 
-        if may_still_hold_lease {
+        if may_still_hold_lease && !leader_drained_cleanly {
+            tracing::warn!(
+                event = "leader_release_skipped_unclean_drain",
+                namespace = %config.namespace,
+                lease_name = %config.lease_name,
+                error_code = "leader-drain-timeout",
+            );
+        } else if may_still_hold_lease {
             let release_result =
                 tokio::time::timeout(release_budget, elector.release(&store, Timestamp::now()))
                     .await;
@@ -1442,7 +1577,7 @@ where
     .await;
 
     if drain_result.is_err() {
-        stop_leader_task(&mut active_leader_task, Duration::from_millis(100)).await;
+        let _ = stop_leader_task(&mut active_leader_task, Duration::from_millis(100)).await;
         tracing::warn!(
             event = "shutdown_grace_exceeded",
             error_code = "shutdown-grace-timeout",
@@ -1451,41 +1586,87 @@ where
 
     probe_state.set_alive(false);
     tracing::info!(event = "shutdown_complete");
+    if had_unclean_drain {
+        return Err(ControllerError::LeaderUncleanDrainFenced);
+    }
     Ok(())
 }
 
-fn ensure_leader_task_started(
+/// Ensures the leader task is running when no unclean drain has occurred. Awaits any finished
+/// handle to distinguish a clean early exit (`Ok(())`, safe to respawn) from a supervisor panic
+/// (`Err(JoinError)`, sets `*had_unclean_drain = true` and refuses to spawn a second worker set).
+async fn ensure_leader_task_started(
     active: &mut Option<(watch::Sender<bool>, JoinHandle<()>)>,
     spawner: Option<&LeaderTaskSpawner>,
-) {
+    had_unclean_drain: &mut bool,
+) -> bool {
+    if *had_unclean_drain {
+        return false;
+    }
     if let Some((_, handle)) = active.as_ref() {
         if !handle.is_finished() {
-            return;
+            return true;
         }
-        // Reap unexpectedly terminated task so leadership renewal self-heals via respawn.
-        let _ = active.take();
-        tracing::warn!(
-            event = "leader_task_exited_unexpectedly",
-            task_id = LOCAL_OPERATIONAL_TASK_LABEL,
-        );
+        if let Some((stop_tx, finished_handle)) = active.take() {
+            drop(stop_tx);
+            match finished_handle.await {
+                Ok(()) => {
+                    // Clean early termination: self-heal via respawn on renewal.
+                    tracing::warn!(
+                        event = "leader_task_exited_unexpectedly",
+                        task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                    );
+                }
+                Err(_) => {
+                    // Supervisor panicked (may have left unjoined inner children): fence this
+                    // process so it never spawns a duplicate worker set or voluntarily releases
+                    // the Lease before TTL expires (`#131`).
+                    *had_unclean_drain = true;
+                    tracing::error!(
+                        event = "leader_task_panicked",
+                        task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                        error_code = "leader-supervisor-panic",
+                    );
+                    return false;
+                }
+            }
+        }
     }
     if let Some(spawn_fn) = spawner {
         let (stop_tx, stop_rx) = watch::channel(false);
         let handle = spawn_fn(stop_rx);
         *active = Some((stop_tx, handle));
     }
+    true
 }
 
+/// Signals the active leader task to stop and returns `true` iff it drained cleanly (either
+/// cooperatively within `budget` or via `stop_tx`-drop child drain within `force_drain_budget`).
+/// Returns `false` when forced abort fallback had to cancel the wrapper without awaiting inner
+/// child completion, signalling the caller to skip voluntary Lease release (`#131`).
 async fn stop_leader_task(
     active: &mut Option<(watch::Sender<bool>, JoinHandle<()>)>,
     budget: Duration,
-) {
+) -> bool {
     let Some((stop_tx, mut handle)) = active.take() else {
-        return;
+        return true;
     };
     let _ = stop_tx.send(true);
-    if tokio::time::timeout(budget, &mut handle).await.is_err() {
-        handle.abort();
-        let _ = handle.await;
+    match tokio::time::timeout(budget, &mut handle).await {
+        Ok(Ok(())) => return true,
+        Ok(Err(_)) => return false,
+        Err(_) => {}
     }
+    // Drop `stop_tx` so `compose_leader_spawners` aborts all remaining inner children and
+    // awaits their termination before leadership Lease release (`#131`).
+    drop(stop_tx);
+    let force_drain_budget = Duration::from_millis(200);
+    match tokio::time::timeout(force_drain_budget, &mut handle).await {
+        Ok(Ok(())) => return true,
+        Ok(Err(_)) => return false,
+        Err(_) => {}
+    }
+    handle.abort();
+    let _ = handle.await;
+    false
 }

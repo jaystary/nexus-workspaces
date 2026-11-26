@@ -35,6 +35,7 @@ pub enum ControllerError {
     LeaseOperationTimedOut {
         operation: &'static str,
     },
+    LeaderUncleanDrainFenced,
     RuntimeInitFailed,
 }
 
@@ -55,6 +56,7 @@ impl ControllerError {
             Self::LeaseOperationRejected { .. } => "lease-operation-rejected",
             Self::LeaseOperationFailed { .. } => "lease-operation-failed",
             Self::LeaseOperationTimedOut { .. } => "lease-operation-timed-out",
+            Self::LeaderUncleanDrainFenced => "leader-unclean-drain-fenced",
             Self::RuntimeInitFailed => "runtime-init-failed",
         }
     }
@@ -75,6 +77,7 @@ impl ControllerError {
             | Self::KubernetesConfigFailed
             | Self::LeaseOperationFailed { .. }
             | Self::LeaseOperationTimedOut { .. }
+            | Self::LeaderUncleanDrainFenced
             | Self::RuntimeInitFailed => ErrorClass::Unavailable,
         }
     }
@@ -131,6 +134,9 @@ impl fmt::Display for ControllerError {
             Self::LeaseOperationTimedOut { operation } => {
                 write!(f, "Kubernetes Lease operation `{operation}` timed out")
             }
+            Self::LeaderUncleanDrainFenced => f.write_str(
+                "leader worker drain did not complete cleanly; fenced without releasing Lease",
+            ),
             Self::RuntimeInitFailed => f.write_str("failed to initialize async controller runtime"),
         }
     }

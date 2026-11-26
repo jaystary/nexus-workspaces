@@ -160,10 +160,10 @@ impl core::error::Error for BudgetError {}
 pub struct StreamBudgetCard {
     pub board_item: u64,
     pub allocation_key: String,
-    pub currency: BudgetCurrency,
+    pub currency: Option<BudgetCurrency>,
     pub month: String,
-    pub monthly_budget_cents: u64,
-    pub spent_cents: u64,
+    pub monthly_budget_cents: Option<u64>,
+    pub spent_cents: Option<u64>,
     pub provisional: bool,
     pub state: BudgetState,
 }
@@ -173,10 +173,10 @@ impl From<&EpicBudgetEvaluation> for StreamBudgetCard {
         Self {
             board_item: eval.board_item,
             allocation_key: eval.allocation_key.clone(),
-            currency: eval.currency,
+            currency: Some(eval.currency),
             month: eval.month.clone(),
-            monthly_budget_cents: eval.monthly_budget_cents,
-            spent_cents: eval.spent_cents,
+            monthly_budget_cents: Some(eval.monthly_budget_cents),
+            spent_cents: Some(eval.spent_cents),
             provisional: eval.provisional,
             state: eval.state,
         }
@@ -1137,6 +1137,7 @@ pub struct BudgetReconciler<C, G, Q> {
     git: G,
     quiesce: Q,
     status_cache: BudgetStatusCache,
+    stream_locks: Option<crate::quiesce::StreamQuiesceLocks>,
 }
 
 impl<C, G, Q> BudgetReconciler<C, G, Q>
@@ -1159,7 +1160,17 @@ where
             git,
             quiesce,
             status_cache,
+            stream_locks: None,
         }
+    }
+
+    /// Attaches a shared [`crate::quiesce::StreamQuiesceLocks`] registry to serialize per-Stream
+    /// budget suspend/lift transitions against concurrent
+    /// [`crate::quiesce::QuiesceReconciler::reconcile_active`] ticks (`#148`, `SPEC.md` §9.8).
+    #[must_use]
+    pub fn with_stream_locks(mut self, stream_locks: crate::quiesce::StreamQuiesceLocks) -> Self {
+        self.stream_locks = Some(stream_locks);
+        self
     }
 
     /// Borrows the shared connect-page budget status cache.
@@ -1261,14 +1272,26 @@ where
         // lift must never resume it).
         persisted_record.budget_quiesced =
             record.budget_quiesced || (stream.uses_kernel && stream.lifecycle == Lifecycle::Active);
-        self.cluster
-            .apply_suspend_quota(&stream.name, &persisted_record)
-            .await?;
+
+        // Serialize durable `ResourceQuota/workspace-budget-suspend` creation + `stream_quiesce`
+        // against concurrent `QuiesceReconciler::reconcile_active` ticks (`#148`, `SPEC.md` §9.8).
+        {
+            let _stream_guard = match &self.stream_locks {
+                Some(locks) => Some(locks.lock_stream(&stream.name).await),
+                None => None,
+            };
+            self.cluster
+                .apply_suspend_quota(&stream.name, &persisted_record)
+                .await?;
+
+            if stream.uses_kernel {
+                self.quiesce
+                    .stream_quiesce(&self.config.factory_name, stream.name.as_str())
+                    .await?;
+            }
+        }
 
         let ready_to_delete_pods = if stream.uses_kernel {
-            self.quiesce
-                .stream_quiesce(&self.config.factory_name, stream.name.as_str())
-                .await?;
             self.quiesce
                 .stream_open_drained(&self.config.factory_name, stream.name.as_str())
                 .await?
@@ -1295,8 +1318,13 @@ where
         quota: &SuspendQuotaRecord,
         summary: &mut BudgetReconcileSummary,
     ) -> Result<(), BudgetError> {
-        // Lift prior suspension atomically: resume K5 ONLY when budget-enforcement owned the
-        // quiesce (`quota.budget_quiesced`) and the Stream is `active` (`SPEC.md` §9.8).
+        // Lift prior suspension atomically under the shared per-Stream lock: resume K5 ONLY when
+        // budget-enforcement owned the quiesce (`quota.budget_quiesced`) and the Stream is
+        // `active`, then delete the durable suspend quota (`#148`, `SPEC.md` §9.8).
+        let _stream_guard = match &self.stream_locks {
+            Some(locks) => Some(locks.lock_stream(&stream.name).await),
+            None => None,
+        };
         if quota.budget_quiesced && stream.uses_kernel && stream.lifecycle == Lifecycle::Active {
             self.quiesce
                 .stream_resume(&self.config.factory_name, stream.name.as_str())
@@ -1326,8 +1354,61 @@ where
                         .to_owned(),
                 });
             }
-            self.status_cache.replace_all(BTreeMap::new());
-            return Ok(0);
+            let streams = self.cluster.list_streams().await?;
+            let mut preserved_cache = BTreeMap::new();
+            for stream in &streams {
+                if stream.lifecycle == Lifecycle::Sleeping {
+                    continue;
+                }
+                match self.cluster.get_suspend_quota(&stream.name).await {
+                    Ok(Some(quota)) => {
+                        let card = match self.status_cache.get(&stream.name) {
+                            Some(mut existing) => {
+                                existing.state = BudgetState::Suspended;
+                                existing
+                            }
+                            None => {
+                                let board_item = stream
+                                    .board_item
+                                    .or_else(|| {
+                                        quota
+                                            .epic
+                                            .rsplit_once('#')
+                                            .and_then(|(_, num)| num.parse::<u64>().ok())
+                                    })
+                                    .unwrap_or(0);
+                                StreamBudgetCard {
+                                    board_item,
+                                    allocation_key: String::new(),
+                                    currency: None,
+                                    month: quota.month,
+                                    monthly_budget_cents: None,
+                                    spent_cents: None,
+                                    provisional: true,
+                                    state: BudgetState::Suspended,
+                                }
+                            }
+                        };
+                        preserved_cache.insert(stream.name.clone(), card);
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        if let Some(card) = self.status_cache.get(&stream.name) {
+                            preserved_cache.insert(stream.name.clone(), card);
+                        }
+                        tracing::warn!(
+                            event = "budget_readonly_absence_check_failed",
+                            task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                            stream = stream.name.as_str(),
+                            error_code = err.code(),
+                            detail = %err,
+                        );
+                    }
+                }
+            }
+            let preserved_count = preserved_cache.len();
+            self.status_cache.replace_all(preserved_cache);
+            return Ok(preserved_count);
         };
 
         let (parsed_val, spans) = parse_strict_yaml_with_spans(&raw_budgets).map_err(|err| {
@@ -1804,44 +1885,136 @@ where
             }
             let streams = self.cluster.list_streams().await?;
             let mut summary = BudgetReconcileSummary::default();
+            let mut preserved_cache = BTreeMap::new();
+            let mut first_err: Option<BudgetError> = None;
             for stream in &streams {
                 if stream.lifecycle == Lifecycle::Sleeping {
                     continue;
                 }
                 if stream.lifecycle == Lifecycle::Detached {
                     let mut cleaned = false;
-                    if self.config.gateway.is_some()
-                        && matches!(
-                            self.cluster
-                                .delete_gateway_budget_policy(&stream.name)
-                                .await,
-                            Ok(true)
-                        )
-                    {
-                        cleaned = true;
+                    let mut stream_failed = false;
+                    if self.config.gateway.is_some() {
+                        match self
+                            .cluster
+                            .delete_gateway_budget_policy(&stream.name)
+                            .await
+                        {
+                            Ok(true) => cleaned = true,
+                            Ok(false) => {}
+                            Err(err) => {
+                                stream_failed = true;
+                                summary.stream_errors = summary.stream_errors.saturating_add(1);
+                                tracing::warn!(
+                                    event = "budget_absence_cleanup_failed",
+                                    task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                                    stream = stream.name.as_str(),
+                                    stage = "delete_gateway_budget_policy",
+                                    error_code = err.code(),
+                                    detail = %err,
+                                );
+                                if first_err.is_none() {
+                                    first_err = Some(err);
+                                }
+                            }
+                        }
                     }
-                    if matches!(
-                        self.cluster.delete_suspend_quota(&stream.name).await,
-                        Ok(true)
-                    ) {
-                        cleaned = true;
+                    match self.cluster.delete_suspend_quota(&stream.name).await {
+                        Ok(true) => cleaned = true,
+                        Ok(false) => {}
+                        Err(err) => {
+                            stream_failed = true;
+                            summary.stream_errors = summary.stream_errors.saturating_add(1);
+                            tracing::warn!(
+                                event = "budget_absence_cleanup_failed",
+                                task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                                stream = stream.name.as_str(),
+                                stage = "delete_suspend_quota",
+                                error_code = err.code(),
+                                detail = %err,
+                            );
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                        }
                     }
-                    if cleaned {
+                    if stream_failed {
+                        if let Some(card) = self.status_cache.get(&stream.name) {
+                            preserved_cache.insert(stream.name.clone(), card);
+                        }
+                    } else if cleaned {
                         summary.detached_cleaned = summary.detached_cleaned.saturating_add(1);
                     }
                     continue;
                 }
-                if let Ok(Some(quota)) = self.cluster.get_suspend_quota(&stream.name).await {
-                    let _ = self.lift_suspension(stream, &quota, &mut summary).await;
+                let quota = match self.cluster.get_suspend_quota(&stream.name).await {
+                    Ok(q) => q,
+                    Err(err) => {
+                        summary.stream_errors = summary.stream_errors.saturating_add(1);
+                        if let Some(card) = self.status_cache.get(&stream.name) {
+                            preserved_cache.insert(stream.name.clone(), card);
+                        }
+                        tracing::warn!(
+                            event = "budget_absence_cleanup_failed",
+                            task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                            stream = stream.name.as_str(),
+                            stage = "get_suspend_quota",
+                            error_code = err.code(),
+                            detail = %err,
+                        );
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                        continue;
+                    }
+                };
+                if let Some(ref quota) = quota
+                    && let Err(err) = self.lift_suspension(stream, quota, &mut summary).await
+                {
+                    summary.stream_errors = summary.stream_errors.saturating_add(1);
+                    if let Some(card) = self.status_cache.get(&stream.name) {
+                        preserved_cache.insert(stream.name.clone(), card);
+                    }
+                    tracing::warn!(
+                        event = "budget_absence_cleanup_failed",
+                        task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                        stream = stream.name.as_str(),
+                        stage = "lift_suspension",
+                        error_code = err.code(),
+                        detail = %err,
+                    );
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                    continue;
                 }
-                if self.config.gateway.is_some() {
-                    let _ = self
+                if self.config.gateway.is_some()
+                    && let Err(err) = self
                         .cluster
                         .delete_gateway_budget_policy(&stream.name)
-                        .await;
+                        .await
+                {
+                    summary.stream_errors = summary.stream_errors.saturating_add(1);
+                    if let Some(card) = self.status_cache.get(&stream.name) {
+                        preserved_cache.insert(stream.name.clone(), card);
+                    }
+                    tracing::warn!(
+                        event = "budget_absence_cleanup_failed",
+                        task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                        stream = stream.name.as_str(),
+                        stage = "delete_gateway_budget_policy",
+                        error_code = err.code(),
+                        detail = %err,
+                    );
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
                 }
             }
-            self.status_cache.replace_all(BTreeMap::new());
+            self.status_cache.replace_all(preserved_cache);
+            if let Some(err) = first_err {
+                return Err(err);
+            }
             return Ok(summary);
         };
 
@@ -2377,6 +2550,29 @@ pub fn spawn_kube_budget_reconciler(
     git_gate_cfg: &crate::gate::GitGateRuntimeConfig,
     quiesce_cfg: Option<&QuiesceConfig>,
     status_cache: BudgetStatusCache,
+    stop_rx: watch::Receiver<bool>,
+) -> Result<JoinHandle<()>, BudgetError> {
+    spawn_kube_budget_reconciler_with_locks(
+        client,
+        budget_cfg,
+        git_gate_cfg,
+        quiesce_cfg,
+        status_cache,
+        None,
+        stop_rx,
+    )
+}
+
+/// Spawns the leader-gated in-cluster monthly epic budget reconciler loop with optional shared
+/// per-Stream [`crate::quiesce::StreamQuiesceLocks`] serialization against
+/// [`crate::quiesce::QuiesceReconciler`] (`#148`, `SPEC.md` §9.8).
+pub fn spawn_kube_budget_reconciler_with_locks(
+    client: kube::Client,
+    budget_cfg: BudgetConfig,
+    git_gate_cfg: &crate::gate::GitGateRuntimeConfig,
+    quiesce_cfg: Option<&QuiesceConfig>,
+    status_cache: BudgetStatusCache,
+    stream_locks: Option<crate::quiesce::StreamQuiesceLocks>,
     mut stop_rx: watch::Receiver<bool>,
 ) -> Result<JoinHandle<()>, BudgetError> {
     let forgejo_cfg = git_gate_cfg.forgejo.clone();
@@ -2404,25 +2600,31 @@ pub fn spawn_kube_budget_reconciler(
             let git_ops = GitAdapterBudgetOps::new(git);
             match maybe_quiesce_client {
                 Some(qclient) => {
-                    let rec = BudgetReconciler::new(
+                    let mut rec = BudgetReconciler::new(
                         budget_cfg,
                         cluster,
                         git_ops,
                         KernelClientBudgetQuiesceOps::new(qclient),
                         status_cache,
                     );
+                    if let Some(locks) = stream_locks {
+                        rec = rec.with_stream_locks(locks);
+                    }
                     Ok(tokio::spawn(async move {
                         run_budget_loop(rec, interval, &mut stop_rx).await;
                     }))
                 }
                 None => {
-                    let rec = BudgetReconciler::new(
+                    let mut rec = BudgetReconciler::new(
                         budget_cfg,
                         cluster,
                         git_ops,
                         StandaloneBudgetQuiesceOps,
                         status_cache,
                     );
+                    if let Some(locks) = stream_locks {
+                        rec = rec.with_stream_locks(locks);
+                    }
                     Ok(tokio::spawn(async move {
                         run_budget_loop(rec, interval, &mut stop_rx).await;
                     }))
@@ -2452,25 +2654,31 @@ pub fn spawn_kube_budget_reconciler(
             let git_ops = GitAdapterBudgetOps::new(git);
             match maybe_quiesce_client {
                 Some(qclient) => {
-                    let rec = BudgetReconciler::new(
+                    let mut rec = BudgetReconciler::new(
                         budget_cfg,
                         cluster,
                         git_ops,
                         KernelClientBudgetQuiesceOps::new(qclient),
                         status_cache,
                     );
+                    if let Some(locks) = stream_locks {
+                        rec = rec.with_stream_locks(locks);
+                    }
                     Ok(tokio::spawn(async move {
                         run_budget_loop(rec, interval, &mut stop_rx).await;
                     }))
                 }
                 None => {
-                    let rec = BudgetReconciler::new(
+                    let mut rec = BudgetReconciler::new(
                         budget_cfg,
                         cluster,
                         git_ops,
                         StandaloneBudgetQuiesceOps,
                         status_cache,
                     );
+                    if let Some(locks) = stream_locks {
+                        rec = rec.with_stream_locks(locks);
+                    }
                     Ok(tokio::spawn(async move {
                         run_budget_loop(rec, interval, &mut stop_rx).await;
                     }))

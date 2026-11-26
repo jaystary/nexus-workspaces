@@ -1302,6 +1302,7 @@ async fn ws8b_quiesce_reconciler_and_module_emits_zero_stop_actions() {
     // 3. Every exported wire route constant is strictly non-Stop.
     let assert_non_stop_outcome = |out: &QuiesceStreamOutcome| match out {
         QuiesceStreamOutcome::SkippedNonKernel { .. }
+        | QuiesceStreamOutcome::SkippedBudgetSuspended { .. }
         | QuiesceStreamOutcome::Quiesced { .. }
         | QuiesceStreamOutcome::Resumed { .. }
         | QuiesceStreamOutcome::QuiesceHeld { .. }

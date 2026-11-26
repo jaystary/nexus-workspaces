@@ -317,27 +317,40 @@ fn render_stream_card(html: &mut String, card: &StreamConnectCard) {
         html.push_str("<div class=\"notice notice-drain\">This Stream is currently <strong>draining</strong>; existing work is finishing before sleep or detach.</div>\n");
     }
     if let Some(ref b) = card.budget {
-        let spent_str = escape_html(&b.currency.format_cents(b.spent_cents));
-        let budget_str = escape_html(&b.currency.format_cents(b.monthly_budget_cents));
         let month_str = escape_html(&b.month);
+        let amounts = match (b.currency, b.spent_cents, b.monthly_budget_cents) {
+            (Some(cur), Some(spent), Some(cap)) => Some((
+                escape_html(&cur.format_cents(spent)),
+                escape_html(&cur.format_cents(cap)),
+            )),
+            _ => None,
+        };
         if b.state == BudgetState::Suspended {
             html.push_str("<div class=\"notice notice-budget-suspend\">This Stream is currently <strong>budget-suspended</strong> for <code class=\"fx-code\">");
             html.push_str(&month_str);
-            html.push_str("</code> (spent ");
-            html.push_str(&spent_str);
-            html.push_str(" of ");
-            html.push_str(&budget_str);
-            html.push_str("). Workload pods and model calls are paused until the monthly budget is raised via a four-eyes-approved pull request or the UTC calendar month resets.</div>\n");
+            if let Some((ref spent_str, ref budget_str)) = amounts {
+                html.push_str("</code> (spent ");
+                html.push_str(spent_str);
+                html.push_str(" of ");
+                html.push_str(budget_str);
+                html.push_str("). Workload pods and model calls are paused until the monthly budget is raised via a four-eyes-approved pull request or the UTC calendar month resets.</div>\n");
+            } else {
+                html.push_str("</code> (budget figures unavailable). Workload pods and model calls are paused until suspension is lifted.</div>\n");
+            }
         } else if b.state == BudgetState::ModelBlocked {
             html.push_str("<div class=\"notice notice-budget-warn\"><strong>Model calls paused</strong> for <code class=\"fx-code\">");
             html.push_str(&month_str);
-            html.push_str(
-                "</code>: unpriced or refused model calls were reported for this epic (spent ",
-            );
-            html.push_str(&spent_str);
-            html.push_str(" of ");
-            html.push_str(&budget_str);
-            html.push_str("). Non-model workload pods remain running while gateway model routes fail closed.</div>\n");
+            if let Some((ref spent_str, ref budget_str)) = amounts {
+                html.push_str(
+                    "</code>: unpriced or refused model calls were reported for this epic (spent ",
+                );
+                html.push_str(spent_str);
+                html.push_str(" of ");
+                html.push_str(budget_str);
+                html.push_str("). Non-model workload pods remain running while gateway model routes fail closed.</div>\n");
+            } else {
+                html.push_str("</code>: unpriced or refused model calls were reported for this epic. Non-model workload pods remain running while gateway model routes fail closed.</div>\n");
+            }
         } else if b.state == BudgetState::Stale {
             html.push_str("<div class=\"notice notice-budget-warn\"><strong>Budget data stale</strong> for <code class=\"fx-code\">");
             html.push_str(&month_str);
@@ -345,11 +358,17 @@ fn render_stream_card(html: &mut String, card: &StreamConnectCard) {
         } else if b.state == BudgetState::Warning {
             html.push_str("<div class=\"notice notice-budget-warn\"><strong>Budget warning</strong> for <code class=\"fx-code\">");
             html.push_str(&month_str);
-            html.push_str("</code>: month-to-date spend ");
-            html.push_str(&spent_str);
-            html.push_str(" of ");
-            html.push_str(&budget_str);
-            html.push_str(" has reached the warning threshold.</div>\n");
+            if let Some((ref spent_str, ref budget_str)) = amounts {
+                html.push_str("</code>: month-to-date spend ");
+                html.push_str(spent_str);
+                html.push_str(" of ");
+                html.push_str(budget_str);
+                html.push_str(" has reached the warning threshold.</div>\n");
+            } else {
+                html.push_str(
+                    "</code>: month-to-date spend has reached the warning threshold.</div>\n",
+                );
+            }
         }
     }
 
@@ -412,25 +431,36 @@ fn render_stream_card(html: &mut String, card: &StreamConnectCard) {
         html.push_str("</code></dd></div>\n");
     }
     if let Some(ref b) = card.budget {
-        let alloc = escape_html(&b.allocation_key);
-        let spent_str = escape_html(&b.currency.format_cents(b.spent_cents));
-        let budget_str = escape_html(&b.currency.format_cents(b.monthly_budget_cents));
         let month_str = escape_html(&b.month);
-        let prov = if b.provisional { " (provisional)" } else { "" };
-        html.push_str("<div><dt>Epic</dt><dd><code class=\"fx-code\">#");
-        html.push_str(&b.board_item.to_string());
-        html.push_str("</code></dd></div>\n");
-        html.push_str("<div><dt>Allocation key</dt><dd><code class=\"fx-code\">");
-        html.push_str(&alloc);
-        html.push_str("</code></dd></div>\n");
+        if b.board_item > 0 {
+            html.push_str("<div><dt>Epic</dt><dd><code class=\"fx-code\">#");
+            html.push_str(&b.board_item.to_string());
+            html.push_str("</code></dd></div>\n");
+        }
+        if !b.allocation_key.is_empty() {
+            let alloc = escape_html(&b.allocation_key);
+            html.push_str("<div><dt>Allocation key</dt><dd><code class=\"fx-code\">");
+            html.push_str(&alloc);
+            html.push_str("</code></dd></div>\n");
+        }
         html.push_str("<div><dt>Monthly budget (");
         html.push_str(&month_str);
-        html.push_str(")</dt><dd class=\"fx-num\"><code class=\"fx-code\">");
-        html.push_str(&spent_str);
-        html.push_str(" / ");
-        html.push_str(&budget_str);
-        html.push_str("</code>");
-        html.push_str(prov);
+        html.push_str(")</dt><dd class=\"fx-num\">");
+        if let (Some(cur), Some(spent), Some(cap)) =
+            (b.currency, b.spent_cents, b.monthly_budget_cents)
+        {
+            let spent_str = escape_html(&cur.format_cents(spent));
+            let budget_str = escape_html(&cur.format_cents(cap));
+            let prov = if b.provisional { " (provisional)" } else { "" };
+            html.push_str("<code class=\"fx-code\">");
+            html.push_str(&spent_str);
+            html.push_str(" / ");
+            html.push_str(&budget_str);
+            html.push_str("</code>");
+            html.push_str(prov);
+        } else {
+            html.push_str("Unavailable");
+        }
         html.push_str(" &middot; ");
         html.push_str(b.state.as_str());
         html.push_str("</dd></div>\n");
@@ -1079,10 +1109,10 @@ mod tests {
                     StreamBudgetCard {
                         board_item: 17,
                         allocation_key: "ALLOC-<script>17</script>".to_owned(),
-                        currency: BudgetCurrency::Eur,
+                        currency: Some(BudgetCurrency::Eur),
                         month: "2026-11".to_owned(),
-                        monthly_budget_cents: 100_000,
-                        spent_cents: 82_550,
+                        monthly_budget_cents: Some(100_000),
+                        spent_cents: Some(82_550),
                         provisional: true,
                         state: BudgetState::Warning,
                     },
@@ -1092,11 +1122,24 @@ mod tests {
                     StreamBudgetCard {
                         board_item: 19,
                         allocation_key: "ALLOC-19".to_owned(),
-                        currency: BudgetCurrency::Usd,
+                        currency: Some(BudgetCurrency::Usd),
                         month: "2026-11".to_owned(),
-                        monthly_budget_cents: 50_000,
-                        spent_cents: 50_000,
+                        monthly_budget_cents: Some(50_000),
+                        spent_cents: Some(50_000),
                         provisional: false,
+                        state: BudgetState::Suspended,
+                    },
+                ),
+                make_card(
+                    "cold-susp-stream",
+                    StreamBudgetCard {
+                        board_item: 23,
+                        allocation_key: String::new(),
+                        currency: None,
+                        month: "2026-11".to_owned(),
+                        monthly_budget_cents: None,
+                        spent_cents: None,
+                        provisional: true,
                         state: BudgetState::Suspended,
                     },
                 ),
@@ -1112,6 +1155,8 @@ mod tests {
         assert!(html.contains("EUR 825.50 / EUR 1000.00"));
         assert!(html.contains("(provisional)"));
         assert!(html.contains("USD 500.00 / USD 500.00"));
+        assert!(html.contains("budget figures unavailable"));
+        assert!(html.contains("Unavailable &middot; suspended"));
         assert!(html.contains(
             "<strong>budget-suspended</strong> for <code class=\"fx-code\">2026-11</code>"
         ));

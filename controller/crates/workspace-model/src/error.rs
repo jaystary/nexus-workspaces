@@ -80,6 +80,9 @@ pub enum StrictYamlErrorKind {
     AmbiguousScalar,
     UnsupportedNumber,
     NestingLimitExceeded,
+    KeyLengthLimitExceeded,
+    NodeLimitExceeded,
+    SpanBytesLimitExceeded,
 }
 
 impl StrictYamlErrorKind {
@@ -99,6 +102,9 @@ impl StrictYamlErrorKind {
             Self::AmbiguousScalar => "yaml-ambiguous-scalar",
             Self::UnsupportedNumber => "yaml-unsupported-number",
             Self::NestingLimitExceeded => "yaml-nesting-limit-exceeded",
+            Self::KeyLengthLimitExceeded => "yaml-key-length-limit-exceeded",
+            Self::NodeLimitExceeded => "yaml-node-limit-exceeded",
+            Self::SpanBytesLimitExceeded => "yaml-span-bytes-limit-exceeded",
         }
     }
 }

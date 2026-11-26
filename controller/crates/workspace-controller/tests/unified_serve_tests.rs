@@ -1104,6 +1104,16 @@ async fn full_six_loop_serve_boots_steps_down_reacquires_and_drains_cleanly() {
         || counts(&all_trackers),
     )
     .await;
+    // `serve.rs` clears leader-scoped metering readiness degradation and sets `leader: false`
+    // immediately after `stop_leader_task` returns; wait for that probe transition before calling
+    // `/readyz` so multi-threaded scheduling cannot observe the pre-stepdown 503.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while probe_state.is_leader() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("probe_state must transition to standby (leader=false) promptly after leader drain");
     let (rz2_status, rz2_body) = http_get_status_and_body(probe_addr, "/readyz").await;
     assert_eq!(rz2_status, 200);
     assert!(rz2_body.contains("\"leader\":false"), "body={rz2_body}");
@@ -1290,7 +1300,7 @@ async fn early_child_exit_while_leader_cancels_siblings_and_respawns_on_next_ren
              probeListenAddr: 127.0.0.1:0\n\
              leaseDurationSecs: 6\n\
              leaseRenewIntervalSecs: 1\n\
-             shutdownGraceSecs: 5\n",
+             shutdownGraceSecs: 10\n",
         ),
         |_| None,
     )
@@ -1312,7 +1322,7 @@ async fn early_child_exit_while_leader_cancels_siblings_and_respawns_on_next_ren
         if attempt == 0 {
             // Simulate a transient spawn failure: a task that exits early (N2). It exits only once
             // the first sibling runs; otherwise the supervisor may abort that sibling before its
-            // first poll and it never counts as started (the failure of #134).
+            // first poll and it never counts as started (the failure of #131/#134).
             let sibling = first_sibling.clone();
             tokio::spawn(async move {
                 wait_for(
@@ -1324,15 +1334,21 @@ async fn early_child_exit_while_leader_cancels_siblings_and_respawns_on_next_ren
             })
         } else {
             tokio::spawn(async move {
+                struct ActiveDropGuard(Arc<AtomicUsize>);
+                impl Drop for ActiveDropGuard {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::SeqCst);
+                        note_change();
+                    }
+                }
                 active.fetch_add(1, Ordering::SeqCst);
                 note_change();
+                let _active_guard = ActiveDropGuard(Arc::clone(&active));
                 while !*stop_rx.borrow() {
                     if stop_rx.changed().await.is_err() {
                         break;
                     }
                 }
-                active.fetch_sub(1, Ordering::SeqCst);
-                note_change();
             })
         }
     });
@@ -1922,4 +1938,512 @@ json.dump({"namespace": ns, "env": env}, sys.stdout)
         _ => panic!("private-ca: expected GitTokenSourceConfig::TokenFile"),
     }
     let _ = fs::remove_dir_all(&pc_gt_tmp_dir);
+}
+
+/// Regression proof for `#131` M4: `compose_leader_spawners` constructs `AbortHandleOnDrop`
+/// outside `children.spawn(async move ...)` and guards `child_abort_handles` with
+/// `AbortAllOnDrop`, so aborting an unpolled supervisor or hitting a panic in a later spawner
+/// closure never detaches an already-spawned inner child task.
+#[tokio::test]
+async fn compose_leader_spawners_aborts_inner_children_on_cancel_and_spawner_panic() {
+    // 1. Mid-loop spawner panic must immediately abort every previously spawned inner child.
+    let child_active = Arc::new(AtomicUsize::new(0));
+    let child_started = Arc::new(tokio::sync::Notify::new());
+    let active_for_child = Arc::clone(&child_active);
+    let started_for_child = Arc::clone(&child_started);
+    let first_spawner: LeaderTaskSpawner = Box::new(move |_stop_rx| {
+        let active = Arc::clone(&active_for_child);
+        let started = Arc::clone(&started_for_child);
+        tokio::spawn(async move {
+            struct ActiveDropGuard(Arc<AtomicUsize>);
+            impl Drop for ActiveDropGuard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
+                    note_change();
+                }
+            }
+            active.fetch_add(1, Ordering::SeqCst);
+            let _guard = ActiveDropGuard(active);
+            started.notify_one();
+            std::future::pending::<()>().await;
+        })
+    });
+    let panicking_spawner: LeaderTaskSpawner = Box::new(move |_stop_rx| {
+        panic!("simulated spawner panic after earlier child spawned");
+    });
+
+    let composed = compose_leader_spawners(vec![first_spawner, panicking_spawner]).unwrap();
+    let (_stop_tx, stop_rx) = watch::channel(false);
+    let sup_handle = composed(stop_rx);
+    let join_err = sup_handle
+        .await
+        .expect_err("panicking spawner must fail supervisor");
+    assert!(join_err.is_panic());
+    wait_for(
+        "first inner child must be aborted after second spawner panicked",
+        || child_active.load(Ordering::SeqCst) == 0,
+        || format!("child_active={}", child_active.load(Ordering::SeqCst)),
+    )
+    .await;
+
+    // 2. Non-vacuous unpolled-wrapper-drop proof: ensure inner child is actually spawned by
+    //    `compose_leader_spawners`, then abort the supervisor immediately before wrapper polling
+    //    completes; the inner child's captured drop guard MUST run (`dropped == true`).
+    let child_spawned = Arc::new(AtomicUsize::new(0));
+    let child_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let spawner_loop_ran = Arc::new(tokio::sync::Notify::new());
+
+    let spawned_for_1 = Arc::clone(&child_spawned);
+    let dropped_for_1 = Arc::clone(&child_dropped);
+    let stubborn_spawner: LeaderTaskSpawner = Box::new(move |_stop_rx| {
+        struct DropSignal(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+                note_change();
+            }
+        }
+        spawned_for_1.fetch_add(1, Ordering::SeqCst);
+        let signal = DropSignal(Arc::clone(&dropped_for_1));
+        tokio::spawn(async move {
+            let _keep_alive = signal;
+            std::future::pending::<()>().await;
+        })
+    });
+    let ran_for_2 = Arc::clone(&spawner_loop_ran);
+    let marker_spawner: LeaderTaskSpawner = Box::new(move |_stop_rx| {
+        ran_for_2.notify_one();
+        tokio::spawn(std::future::pending::<()>())
+    });
+
+    let composed_abort = compose_leader_spawners(vec![stubborn_spawner, marker_spawner]).unwrap();
+    let (_stop_tx2, stop_rx2) = watch::channel(false);
+    let sup_handle2 = composed_abort(stop_rx2);
+    // Wait until `stubborn_spawner` has definitely spawned its inner child and wrapped it in
+    // `AbortHandleOnDrop` (marker_spawner runs synchronously right after in the same loop).
+    spawner_loop_ran.notified().await;
+    assert_eq!(
+        child_spawned.load(Ordering::SeqCst),
+        1,
+        "stubborn_spawner must have actually spawned its inner child before abort"
+    );
+    sup_handle2.abort();
+    let _ = sup_handle2.await;
+    wait_for(
+        "inner child future must be aborted and dropped when supervisor is aborted",
+        || child_dropped.load(Ordering::SeqCst),
+        || format!("child_dropped={}", child_dropped.load(Ordering::SeqCst)),
+    )
+    .await;
+}
+
+/// Regression proof for `#131` SF3: when a stubborn leader child ignores `stop_rx` past the
+/// graceful drain budget, `stop_leader_task` drops `stop_tx` so `compose_leader_spawners` aborts
+/// AND awaits inner child termination BEFORE `elector.release(...)` releases the Lease.
+#[tokio::test]
+async fn forced_shutdown_drains_stubborn_child_before_releasing_lease() {
+    #[derive(Clone)]
+    struct ObservingLeaseStore {
+        inner: MemoryLeaseStore,
+        stubborn_active: Arc<AtomicUsize>,
+        active_at_release: Arc<Mutex<Option<usize>>>,
+    }
+
+    impl LeaseStore for ObservingLeaseStore {
+        async fn get_lease(&self, name: &str) -> Result<Option<Lease>, LeaseStoreError> {
+            self.inner.get_lease(name).await
+        }
+        async fn create_lease(&self, lease: &Lease) -> Result<Lease, LeaseStoreError> {
+            self.inner.create_lease(lease).await
+        }
+        async fn replace_lease(&self, name: &str, lease: &Lease) -> Result<Lease, LeaseStoreError> {
+            let is_release = lease
+                .spec
+                .as_ref()
+                .is_none_or(|spec| spec.holder_identity.is_none());
+            if is_release {
+                *self.active_at_release.lock().unwrap() =
+                    Some(self.stubborn_active.load(Ordering::SeqCst));
+            }
+            self.inner.replace_lease(name, lease).await
+        }
+    }
+
+    let stubborn_active = Arc::new(AtomicUsize::new(0));
+    let active_at_release = Arc::new(Mutex::new(None));
+    let store = ObservingLeaseStore {
+        inner: MemoryLeaseStore::default(),
+        stubborn_active: Arc::clone(&stubborn_active),
+        active_at_release: Arc::clone(&active_at_release),
+    };
+
+    let active_for_child = Arc::clone(&stubborn_active);
+    let stubborn_spawner: LeaderTaskSpawner = Box::new(move |_stop_rx| {
+        let active = Arc::clone(&active_for_child);
+        tokio::spawn(async move {
+            struct ActiveDropGuard(Arc<AtomicUsize>);
+            impl Drop for ActiveDropGuard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
+                    note_change();
+                }
+            }
+            active.fetch_add(1, Ordering::SeqCst);
+            note_change();
+            let _guard = ActiveDropGuard(active);
+            // Deliberately ignore `stop_rx` to force timeout escalation in `stop_leader_task`.
+            std::future::pending::<()>().await;
+        })
+    });
+
+    let config = ControllerConfig::from_yaml_and_env(
+        Some(
+            "namespace: meridian-ctrl\n\
+             holderIdentity: ctrl-sf3-0\n\
+             probeListenAddr: 127.0.0.1:0\n\
+             leaseDurationSecs: 6\n\
+             leaseRenewIntervalSecs: 1\n\
+             shutdownGraceSecs: 1\n",
+        ),
+        |_| None,
+    )
+    .unwrap();
+
+    let leader_spawner = compose_leader_spawners(vec![stubborn_spawner]);
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let store_clone = store.clone();
+    let serve_task = tokio::spawn(async move {
+        run_serve_with_store_and_leader_task(
+            config,
+            store_clone,
+            async move {
+                let _ = shutdown_rx.await;
+            },
+            None,
+            leader_spawner,
+        )
+        .await
+    });
+
+    wait_for(
+        "stubborn leader child must start",
+        || stubborn_active.load(Ordering::SeqCst) == 1,
+        || format!("stubborn_active={}", stubborn_active.load(Ordering::SeqCst)),
+    )
+    .await;
+
+    let _ = shutdown_tx.send(());
+    serve_task.await.unwrap().unwrap();
+    assert_eq!(
+        *active_at_release.lock().unwrap(),
+        Some(0),
+        "stubborn inner child must be aborted and drained BEFORE Lease release"
+    );
+    assert_eq!(store.inner.current_holder(), None);
+}
+
+/// Regression proof for `#131` M2: if a leader task ignores both `stop_rx = true` and `stop_tx`
+/// drop past `force_drain_budget`, `stop_leader_task` returns `false` and `serve.rs` MUST skip
+/// voluntary `elector.release(...)` (leaving the Lease held to expire by TTL) rather than risking
+/// split-brain with a still-running child task.
+#[tokio::test]
+async fn unclean_forced_drain_skips_voluntary_lease_release_to_fence_split_brain() {
+    let store = MemoryLeaseStore::default();
+    let started = Arc::new(AtomicUsize::new(0));
+    let started_for_task = Arc::clone(&started);
+
+    // Raw (uncomposed) spawner that ignores both `stop_rx = true` and `stop_tx` drop so
+    // `stop_leader_task` exhausts both `task_budget` and `force_drain_budget` and falls back to
+    // `handle.abort()` (`drained_cleanly == false`).
+    let uncooperative_spawner: LeaderTaskSpawner = Box::new(move |_stop_rx| {
+        let started = Arc::clone(&started_for_task);
+        tokio::spawn(async move {
+            started.fetch_add(1, Ordering::SeqCst);
+            note_change();
+            std::future::pending::<()>().await;
+        })
+    });
+
+    let config = ControllerConfig::from_yaml_and_env(
+        Some(
+            "namespace: meridian-ctrl\n\
+             holderIdentity: ctrl-m2-fence-0\n\
+             probeListenAddr: 127.0.0.1:0\n\
+             leaseDurationSecs: 6\n\
+             leaseRenewIntervalSecs: 1\n\
+             shutdownGraceSecs: 1\n",
+        ),
+        |_| None,
+    )
+    .unwrap();
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let store_clone = store.clone();
+    let serve_task = tokio::spawn(async move {
+        run_serve_with_store_and_leader_task(
+            config,
+            store_clone,
+            async move {
+                let _ = shutdown_rx.await;
+            },
+            None,
+            Some(uncooperative_spawner),
+        )
+        .await
+    });
+
+    wait_for(
+        "uncooperative leader task must start",
+        || started.load(Ordering::SeqCst) == 1,
+        || format!("started={}", started.load(Ordering::SeqCst)),
+    )
+    .await;
+
+    let _ = shutdown_tx.send(());
+    serve_task.await.unwrap().unwrap();
+    assert_eq!(
+        store.current_holder().as_deref(),
+        Some("ctrl-m2-fence-0"),
+        "voluntary Lease release MUST be skipped after unclean forced drain timeout"
+    );
+}
+
+/// Regression proof for `#131` M3: a leader supervisor task that panics during drain (`JoinError`)
+/// MUST be treated as an unclean drain so `serve.rs` skips voluntary Lease release rather than
+/// releasing the Lease while unjoined inner children may still be mutating cluster state.
+#[tokio::test]
+async fn panicking_leader_supervisor_skips_voluntary_lease_release_to_fence_split_brain() {
+    let store = MemoryLeaseStore::default();
+    let started = Arc::new(AtomicUsize::new(0));
+    let started_for_task = Arc::clone(&started);
+
+    let panicking_spawner: LeaderTaskSpawner = Box::new(move |mut stop_rx| {
+        let started = Arc::clone(&started_for_task);
+        tokio::spawn(async move {
+            started.fetch_add(1, Ordering::SeqCst);
+            note_change();
+            let _ = stop_rx.changed().await;
+            panic!("simulated supervisor panic during drain");
+        })
+    });
+
+    let config = ControllerConfig::from_yaml_and_env(
+        Some(
+            "namespace: meridian-ctrl\n\
+             holderIdentity: ctrl-m3-panic-0\n\
+             probeListenAddr: 127.0.0.1:0\n\
+             leaseDurationSecs: 6\n\
+             leaseRenewIntervalSecs: 1\n\
+             shutdownGraceSecs: 1\n",
+        ),
+        |_| None,
+    )
+    .unwrap();
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let store_clone = store.clone();
+    let serve_task = tokio::spawn(async move {
+        run_serve_with_store_and_leader_task(
+            config,
+            store_clone,
+            async move {
+                let _ = shutdown_rx.await;
+            },
+            None,
+            Some(panicking_spawner),
+        )
+        .await
+    });
+
+    wait_for(
+        "panicking leader task must start",
+        || started.load(Ordering::SeqCst) == 1,
+        || format!("started={}", started.load(Ordering::SeqCst)),
+    )
+    .await;
+
+    let _ = shutdown_tx.send(());
+    serve_task.await.unwrap().unwrap();
+    assert_eq!(
+        store.current_holder().as_deref(),
+        Some("ctrl-m3-panic-0"),
+        "voluntary Lease release MUST be skipped when leader supervisor panics on drain"
+    );
+}
+
+/// Regression proof for `#131` M1/M2: if a leader supervisor panics BEFORE renewal (potentially
+/// leaving unjoined inner children), the next renewal MUST await the finished handle, detect the
+/// `JoinError`, fence without respawning a second worker set, and exit without voluntarily
+/// releasing the Lease.
+#[tokio::test]
+async fn panicked_leader_supervisor_detected_on_renewal_fences_without_respawn_or_release() {
+    let store = MemoryLeaseStore::default();
+    let spawns = Arc::new(AtomicUsize::new(0));
+    let spawns_for_task = Arc::clone(&spawns);
+
+    let early_panic_spawner: LeaderTaskSpawner = Box::new(move |_stop_rx| {
+        let spawns = Arc::clone(&spawns_for_task);
+        tokio::spawn(async move {
+            spawns.fetch_add(1, Ordering::SeqCst);
+            note_change();
+            panic!("simulated supervisor panic before renewal");
+        })
+    });
+
+    let config = ControllerConfig::from_yaml_and_env(
+        Some(
+            "namespace: meridian-ctrl\n\
+             holderIdentity: ctrl-m1-renew-panic-0\n\
+             probeListenAddr: 127.0.0.1:0\n\
+             leaseDurationSecs: 6\n\
+             leaseRenewIntervalSecs: 1\n\
+             shutdownGraceSecs: 1\n",
+        ),
+        |_| None,
+    )
+    .unwrap();
+
+    let (_shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let store_clone = store.clone();
+    let serve_task = tokio::spawn(async move {
+        run_serve_with_store_and_leader_task(
+            config,
+            store_clone,
+            async move {
+                let _ = shutdown_rx.await;
+            },
+            None,
+            Some(early_panic_spawner),
+        )
+        .await
+    });
+
+    // Server MUST fence and exit with a typed error (`leader-unclean-drain-fenced`) on its own
+    // at the next renewal without waiting for external shutdown, without respawning a second
+    // worker set, and without releasing the Lease (`M1`/`M2`).
+    let fenced_err = tokio::time::timeout(Duration::from_secs(10), serve_task)
+        .await
+        .expect("serve loop must fence and exit after detecting panicked supervisor on renewal")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(fenced_err.code(), "leader-unclean-drain-fenced");
+    assert_eq!(
+        spawns.load(Ordering::SeqCst),
+        1,
+        "fenced controller MUST NOT spawn a second leader worker set after supervisor panic"
+    );
+    assert_eq!(
+        store.current_holder().as_deref(),
+        Some("ctrl-m1-renew-panic-0"),
+        "voluntary Lease release MUST be skipped after supervisor panic detected on renewal"
+    );
+}
+
+/// Regression proof for `#131` M2/M3/SF2: an unclean stepdown (`Contended` leaving
+/// `may_still_hold_lease = true` and clearing `active_leader_task`) MUST fence immediately without
+/// respawning a second worker set and MUST skip voluntary Lease release.
+#[tokio::test]
+async fn unclean_stepdown_then_shutdown_skips_voluntary_lease_release() {
+    #[derive(Clone)]
+    struct ContendOnRenewStore {
+        inner: MemoryLeaseStore,
+        contended_count: Arc<AtomicUsize>,
+        release_attempts: Arc<AtomicUsize>,
+    }
+
+    impl LeaseStore for ContendOnRenewStore {
+        async fn get_lease(&self, name: &str) -> Result<Option<Lease>, LeaseStoreError> {
+            self.inner.get_lease(name).await
+        }
+
+        async fn create_lease(&self, lease: &Lease) -> Result<Lease, LeaseStoreError> {
+            self.inner.create_lease(lease).await
+        }
+
+        async fn replace_lease(&self, name: &str, lease: &Lease) -> Result<Lease, LeaseStoreError> {
+            let is_release = lease
+                .spec
+                .as_ref()
+                .is_none_or(|spec| spec.holder_identity.is_none());
+            if is_release {
+                self.release_attempts.fetch_add(1, Ordering::SeqCst);
+                return self.inner.replace_lease(name, lease).await;
+            }
+            // Hold subsequent renewals contended so there is no timing window under load (`SF2`).
+            self.contended_count.fetch_add(1, Ordering::SeqCst);
+            Err(LeaseStoreError::Conflict)
+        }
+    }
+
+    let store = ContendOnRenewStore {
+        inner: MemoryLeaseStore::default(),
+        contended_count: Arc::new(AtomicUsize::new(0)),
+        release_attempts: Arc::new(AtomicUsize::new(0)),
+    };
+    let started = Arc::new(AtomicUsize::new(0));
+    let started_for_task = Arc::clone(&started);
+    let panicking_spawner: LeaderTaskSpawner = Box::new(move |mut stop_rx| {
+        let started = Arc::clone(&started_for_task);
+        tokio::spawn(async move {
+            started.fetch_add(1, Ordering::SeqCst);
+            note_change();
+            let _ = stop_rx.changed().await;
+            panic!("simulated unclean stepdown drain");
+        })
+    });
+
+    let config = ControllerConfig::from_yaml_and_env(
+        Some(
+            "namespace: meridian-ctrl\n\
+             holderIdentity: ctrl-m3-stepdown-0\n\
+             probeListenAddr: 127.0.0.1:0\n\
+             leaseDurationSecs: 6\n\
+             leaseRenewIntervalSecs: 1\n\
+             shutdownGraceSecs: 1\n",
+        ),
+        |_| None,
+    )
+    .unwrap();
+
+    let probe_state = ProbeState::new();
+    let probe_for_serve = probe_state.clone();
+    let (_shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let store_clone = store.clone();
+    let serve_task = tokio::spawn(async move {
+        run_serve_with_store_leader_and_probes(
+            config,
+            store_clone,
+            async move {
+                let _ = shutdown_rx.await;
+            },
+            None,
+            Some(panicking_spawner),
+            probe_for_serve,
+        )
+        .await
+    });
+
+    let fenced_err = tokio::time::timeout(Duration::from_secs(10), serve_task)
+        .await
+        .expect("serve loop must fence and exit after unclean stepdown")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(fenced_err.code(), "leader-unclean-drain-fenced");
+    assert_eq!(
+        started.load(Ordering::SeqCst),
+        1,
+        "fenced controller MUST NOT spawn a second leader worker set after unclean stepdown"
+    );
+    assert!(store.contended_count.load(Ordering::SeqCst) >= 1);
+    assert!(!probe_state.is_leader());
+    assert_eq!(
+        store.release_attempts.load(Ordering::SeqCst),
+        0,
+        "voluntary Lease release MUST be skipped after prior unclean stepdown"
+    );
+    assert_eq!(
+        store.inner.current_holder().as_deref(),
+        Some("ctrl-m3-stepdown-0"),
+        "Lease must remain held for TTL fencing after unclean stepdown"
+    );
 }

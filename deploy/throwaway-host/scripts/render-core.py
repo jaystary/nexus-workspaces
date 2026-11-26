@@ -171,7 +171,8 @@ MAX_MODULE_BASENAME_LEN = 128
 MODULE_CONFIGMAP_MAX_RAW_BYTES = 700 * 1024
 WASM_MAGIC = b"\x00asm"
 RFC3339_UTC_RE = re.compile(
-    r"^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})$"
+    r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z$",
+    re.ASCII,
 )
 
 
@@ -248,6 +249,7 @@ def build_module_configmaps(
                     "labels": {
                         "app.kubernetes.io/part-of": "throwaway-core",
                         "app.kubernetes.io/component": "wasm-modules",
+                        "app.kubernetes.io/instance": core_release,
                         "app.kubernetes.io/managed-by": "throwaway-core",
                     },
                 },
@@ -273,18 +275,84 @@ def _json_loads_unique(raw: str) -> Any:
     return json.loads(raw, object_pairs_hook=_no_dups)
 
 
-def _parse_rfc3339_timestamp(raw: Any, label: str) -> datetime:
-    """Validates and parses a strict RFC 3339 timestamp with explicit timezone offset."""
-    if not isinstance(raw, str) or not RFC3339_UTC_RE.fullmatch(raw):
-        raise ValueError(f"{label} must be a valid RFC 3339 timestamp, got {raw!r}")
-    norm = raw[:-1] + "+00:00" if raw[-1] in ("Z", "z") else raw
+def _parse_rfc3339_timestamp(raw: Any, label: str) -> tuple[datetime, int]:
+    """Validates and parses a strict UTC RFC 3339 timestamp truncated to millisecond precision,
+    matching pinned `nexus_v2` `kernel-core/src/functions.rs` `instant()`."""
+    if not isinstance(raw, str):
+        raise ValueError(f"{label} must be a strict UTC RFC 3339 timestamp (...Z), got {raw!r}")
+    match = RFC3339_UTC_RE.fullmatch(raw)
+    if not match:
+        raise ValueError(f"{label} must be a strict UTC RFC 3339 timestamp (...Z), got {raw!r}")
+    base_utc, frac = match.group(1), match.group(2)
     try:
-        dt = datetime.fromisoformat(norm)
+        dt = datetime.fromisoformat(base_utc + "+00:00")
     except ValueError as exc:
         raise ValueError(f"{label} is not a valid calendar RFC 3339 timestamp: {raw!r}") from exc
-    if dt.tzinfo is None:
-        raise ValueError(f"{label} must carry an explicit timezone offset: {raw!r}")
-    return dt
+    ms = int(frac[:3].ljust(3, "0")) if frac else 0
+    return (dt, ms)
+
+
+def deployment_modules_converged(dep: Mapping[str, Any], expected_cms: Sequence[str]) -> bool:
+    """Returns True iff Deployment `dep` observed its latest generation and its `modules` volume
+    matches `expected_cms` exactly (absent when empty; single `projected` volume whose sources are
+    strictly `configMap` names matching `expected_cms` in order when non-empty)."""
+    if not isinstance(dep, Mapping):
+        return False
+    meta = dep.get("metadata")
+    status = dep.get("status")
+    if not isinstance(meta, Mapping) or not isinstance(status, Mapping):
+        return False
+    meta_gen = meta.get("generation")
+    obs_gen = status.get("observedGeneration")
+    if isinstance(meta_gen, bool) or not isinstance(meta_gen, int) or meta_gen < 1:
+        return False
+    if isinstance(obs_gen, bool) or obs_gen != meta_gen:
+        return False
+
+    spec = dep.get("spec")
+    template = spec.get("template") if isinstance(spec, Mapping) else None
+    pod_spec = template.get("spec") if isinstance(template, Mapping) else None
+    if not isinstance(pod_spec, Mapping):
+        return False
+    vols = pod_spec.get("volumes")
+    if vols is None:
+        vols = []
+    if not isinstance(vols, list):
+        return False
+
+    module_vols = [v for v in vols if isinstance(v, Mapping) and v.get("name") == "modules"]
+    expected = list(expected_cms)
+    if not expected:
+        return len(module_vols) == 0
+
+    if len(module_vols) != 1:
+        return False
+    vol = module_vols[0]
+    if set(vol.keys()) != {"name", "projected"}:
+        return False
+    projected = vol.get("projected")
+    if not isinstance(projected, Mapping):
+        return False
+    sources = projected.get("sources")
+    if not isinstance(sources, list):
+        return False
+    actual: list[str] = []
+    for src in sources:
+        if not isinstance(src, Mapping) or set(src.keys()) != {"configMap"}:
+            return False
+        cm = src.get("configMap")
+        if not isinstance(cm, Mapping):
+            return False
+        if not set(cm.keys()) <= {"name", "optional"}:
+            return False
+        opt = cm.get("optional")
+        if opt is not None and opt is not False:
+            return False
+        cm_name = cm.get("name")
+        if not isinstance(cm_name, str) or not cm_name:
+            return False
+        actual.append(cm_name)
+    return actual == expected
 
 
 def _normalize_rule_release_key(item: Any, *, source_label: str) -> dict[str, Any]:
@@ -1281,6 +1349,21 @@ def build_core_artifacts(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    argv_list = list(sys.argv[1:] if argv is None else argv)
+    if argv_list and argv_list[0] == "--check-deploy-modules":
+        check_parser = argparse.ArgumentParser(
+            description="Exit 0 iff Deployment JSON on stdin has converged to expected module ConfigMaps."
+        )
+        check_parser.add_argument("--check-deploy-modules", action="store_true")
+        check_parser.add_argument("expected_cms", nargs="?", default="")
+        check_args = check_parser.parse_args(argv_list)
+        expected = [line for line in check_args.expected_cms.splitlines() if line]
+        try:
+            dep = json.loads(sys.stdin.read())
+        except (json.JSONDecodeError, ValueError):
+            return 1
+        return 0 if deployment_modules_converged(dep, expected) else 1
+
     parser = argparse.ArgumentParser(
         description="Render throwaway-host W2 Argo CD Application/kernel and installation overlay."
     )
