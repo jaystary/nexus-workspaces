@@ -171,7 +171,8 @@ MAX_MODULE_BASENAME_LEN = 128
 MODULE_CONFIGMAP_MAX_RAW_BYTES = 700 * 1024
 WASM_MAGIC = b"\x00asm"
 RFC3339_UTC_RE = re.compile(
-    r"^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})$"
+    r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z$",
+    re.ASCII,
 )
 
 
@@ -248,6 +249,7 @@ def build_module_configmaps(
                     "labels": {
                         "app.kubernetes.io/part-of": "throwaway-core",
                         "app.kubernetes.io/component": "wasm-modules",
+                        "app.kubernetes.io/instance": core_release,
                         "app.kubernetes.io/managed-by": "throwaway-core",
                     },
                 },
@@ -273,18 +275,20 @@ def _json_loads_unique(raw: str) -> Any:
     return json.loads(raw, object_pairs_hook=_no_dups)
 
 
-def _parse_rfc3339_timestamp(raw: Any, label: str) -> datetime:
-    """Validates and parses a strict RFC 3339 timestamp with explicit timezone offset."""
-    if not isinstance(raw, str) or not RFC3339_UTC_RE.fullmatch(raw):
-        raise ValueError(f"{label} must be a valid RFC 3339 timestamp, got {raw!r}")
-    norm = raw[:-1] + "+00:00" if raw[-1] in ("Z", "z") else raw
+def _parse_rfc3339_timestamp(raw: Any, label: str) -> tuple[datetime, int]:
+    """Validates and parses a strict UTC RFC 3339 timestamp matching kernel `instant()`."""
+    if not isinstance(raw, str):
+        raise ValueError(f"{label} must be a strict UTC RFC 3339 timestamp (...Z), got {raw!r}")
+    match = RFC3339_UTC_RE.fullmatch(raw)
+    if not match:
+        raise ValueError(f"{label} must be a strict UTC RFC 3339 timestamp (...Z), got {raw!r}")
+    base_utc, frac = match.group(1), match.group(2)
     try:
-        dt = datetime.fromisoformat(norm)
+        dt = datetime.fromisoformat(base_utc + "+00:00")
     except ValueError as exc:
         raise ValueError(f"{label} is not a valid calendar RFC 3339 timestamp: {raw!r}") from exc
-    if dt.tzinfo is None:
-        raise ValueError(f"{label} must carry an explicit timezone offset: {raw!r}")
-    return dt
+    nanos = int(frac.ljust(9, "0")) if frac else 0
+    return (dt, nanos)
 
 
 def _normalize_rule_release_key(item: Any, *, source_label: str) -> dict[str, Any]:

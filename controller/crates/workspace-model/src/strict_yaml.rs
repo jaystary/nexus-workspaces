@@ -21,6 +21,23 @@ use crate::error::{ModelError, StrictYamlErrorKind};
 /// Maximum container nesting depth permitted in a declaration document.
 pub const MAX_YAML_NESTING_DEPTH: usize = 64;
 
+/// Maximum UTF-8 byte length permitted for any single YAML mapping key (`#152`).
+///
+/// Prevents memory amplification when RFC 6901 JSON pointers in [`SpanMap`] repeat ancestor keys
+/// across large sequences or nested objects.
+pub const MAX_YAML_KEY_BYTES: usize = 1024;
+
+/// Maximum total parsed YAML nodes (containers, mapping keys, and scalar values) permitted in a
+/// single strict-YAML document (`#152`).
+pub const MAX_YAML_NODES: usize = 100_000;
+
+/// Maximum cumulative UTF-8 byte budget for RFC 6901 JSON pointer strings stored in [`SpanMap`]
+/// across a single strict-YAML document (`#152`).
+///
+/// Caps worst-case pointer-table memory even under adversarial depth-64 x 1 KiB key nesting over
+/// flow sequences.
+pub const MAX_YAML_SPAN_BYTES: usize = 16 * 1024 * 1024;
+
 /// 1-based `(line, column)` source coordinates indexed by RFC 6901 JSON pointer.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SpanMap {
@@ -116,6 +133,8 @@ pub fn parse_strict_yaml_with_spans(input: &str) -> Result<(Value, SpanMap), Mod
     let mut spans = SpanMap::default();
     let mut doc_count: usize = 0;
     let mut in_document = false;
+    let mut node_count: usize = 0;
+    let mut span_bytes: usize = 0;
 
     for item in &mut parser {
         let (event, span) = match item {
@@ -176,7 +195,10 @@ pub fn parse_strict_yaml_with_spans(input: &str) -> Result<(Value, SpanMap), Mod
             Event::SequenceStart(anchor_id, tag) => {
                 reject_anchor_and_tag(anchor_id, tag.is_some(), line, column)?;
                 ensure_not_mapping_key(&stack, line, column)?;
+                check_nesting_depth(&stack, line, column)?;
+                count_node(&mut node_count, line, column)?;
                 let child_path = next_value_path(&stack);
+                record_span_bytes(&mut span_bytes, child_path.len(), line, column)?;
                 spans
                     .values
                     .entry(child_path.clone())
@@ -216,7 +238,10 @@ pub fn parse_strict_yaml_with_spans(input: &str) -> Result<(Value, SpanMap), Mod
             Event::MappingStart(anchor_id, tag) => {
                 reject_anchor_and_tag(anchor_id, tag.is_some(), line, column)?;
                 ensure_not_mapping_key(&stack, line, column)?;
+                check_nesting_depth(&stack, line, column)?;
+                count_node(&mut node_count, line, column)?;
                 let child_path = next_value_path(&stack);
+                record_span_bytes(&mut span_bytes, child_path.len(), line, column)?;
                 spans
                     .values
                     .entry(child_path.clone())
@@ -279,12 +304,15 @@ pub fn parse_strict_yaml_with_spans(input: &str) -> Result<(Value, SpanMap), Mod
                         "scalar encountered outside YAML document",
                     ));
                 }
+                count_node(&mut node_count, line, column)?;
                 if is_expecting_mapping_key(&stack) {
                     let key = parse_mapping_key(&raw, style, line, column)?;
                     let key_path = set_pending_key(&mut stack, key, line, column)?;
+                    record_span_bytes(&mut span_bytes, key_path.len(), line, column)?;
                     spans.keys.insert(key_path, (line, column));
                 } else {
                     let val_path = next_value_path(&stack);
+                    record_span_bytes(&mut span_bytes, val_path.len(), line, column)?;
                     spans.values.insert(val_path, (line, column));
                     let value = parse_scalar_value(&raw, style, line, column)?;
                     attach_value(&mut stack, &mut root, value, line, column)?;
@@ -421,12 +449,7 @@ fn ensure_not_mapping_key(stack: &[Frame], line: usize, column: usize) -> Result
     Ok(())
 }
 
-fn push_frame(
-    stack: &mut Vec<Frame>,
-    frame: Frame,
-    line: usize,
-    column: usize,
-) -> Result<(), ModelError> {
+fn check_nesting_depth(stack: &[Frame], line: usize, column: usize) -> Result<(), ModelError> {
     if stack.len() >= MAX_YAML_NESTING_DEPTH {
         return Err(yaml_err(
             StrictYamlErrorKind::NestingLimitExceeded,
@@ -435,6 +458,49 @@ fn push_frame(
             format!("YAML nesting exceeds maximum depth of {MAX_YAML_NESTING_DEPTH}"),
         ));
     }
+    Ok(())
+}
+
+fn count_node(node_count: &mut usize, line: usize, column: usize) -> Result<(), ModelError> {
+    *node_count = node_count.saturating_add(1);
+    if *node_count > MAX_YAML_NODES {
+        return Err(yaml_err(
+            StrictYamlErrorKind::NodeLimitExceeded,
+            line,
+            column,
+            format!("YAML document exceeds maximum node count of {MAX_YAML_NODES}"),
+        ));
+    }
+    Ok(())
+}
+
+fn record_span_bytes(
+    span_bytes: &mut usize,
+    added: usize,
+    line: usize,
+    column: usize,
+) -> Result<(), ModelError> {
+    *span_bytes = span_bytes.saturating_add(added);
+    if *span_bytes > MAX_YAML_SPAN_BYTES {
+        return Err(yaml_err(
+            StrictYamlErrorKind::SpanBytesLimitExceeded,
+            line,
+            column,
+            format!(
+                "YAML document exceeds maximum pointer span memory budget of {MAX_YAML_SPAN_BYTES} bytes"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn push_frame(
+    stack: &mut Vec<Frame>,
+    frame: Frame,
+    line: usize,
+    column: usize,
+) -> Result<(), ModelError> {
+    check_nesting_depth(stack, line, column)?;
     stack.push(frame);
     Ok(())
 }
@@ -522,6 +588,14 @@ fn parse_mapping_key(
     line: usize,
     column: usize,
 ) -> Result<String, ModelError> {
+    if raw.len() > MAX_YAML_KEY_BYTES {
+        return Err(yaml_err(
+            StrictYamlErrorKind::KeyLengthLimitExceeded,
+            line,
+            column,
+            format!("YAML mapping key exceeds maximum length of {MAX_YAML_KEY_BYTES} bytes"),
+        ));
+    }
     if style != ScalarStyle::Plain {
         return Ok(raw.to_owned());
     }
@@ -1086,6 +1160,104 @@ stream:
         let deep = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
         let err = parse_strict_yaml(&deep).unwrap_err();
         assert_eq!(err.code(), "yaml-nesting-limit-exceeded");
+    }
+
+    #[test]
+    fn enforces_mapping_key_byte_ceiling_without_echoing_raw_key() {
+        // YAML 1.2 limits implicit single-line keys to 1024 chars including quotes; explicit
+        // `? <key>\n: <val>` keys have no scanner length cap and are the exact DoS vector (#152).
+        let exact_plain_key = "k".repeat(MAX_YAML_KEY_BYTES);
+        let ok_plain = format!("{exact_plain_key}: 1\n");
+        let parsed = parse_strict_yaml(&ok_plain).unwrap();
+        assert_eq!(parsed[&exact_plain_key], json!(1));
+
+        let ok_explicit_quoted = format!("? \"{exact_plain_key}\"\n: 2\n");
+        let parsed_quoted = parse_strict_yaml(&ok_explicit_quoted).unwrap();
+        assert_eq!(parsed_quoted[&exact_plain_key], json!(2));
+
+        let secret_marker = "SECRET_KEY_MARKER_DO_NOT_ECHO";
+        let over_key = format!(
+            "{secret_marker}{}",
+            "x".repeat(MAX_YAML_KEY_BYTES + 1 - secret_marker.len())
+        );
+        for payload in [
+            format!("? {over_key}\n: 1\n"),
+            format!("? \"{over_key}\"\n: [0, 1, 2]\n"),
+        ] {
+            let err = parse_strict_yaml(&payload).unwrap_err();
+            assert_eq!(err.code(), "yaml-key-length-limit-exceeded");
+            assert!(matches!(
+                err,
+                ModelError::StrictYaml {
+                    kind: StrictYamlErrorKind::KeyLengthLimitExceeded,
+                    line: 1,
+                    ..
+                }
+            ));
+            assert!(!err.to_string().contains(secret_marker));
+        }
+    }
+
+    #[test]
+    fn rejects_excessive_total_node_count_fail_closed() {
+        // Root sequence (1 node) + MAX_YAML_NODES scalar items = MAX_YAML_NODES + 1 total nodes.
+        let mut flow = String::with_capacity(MAX_YAML_NODES * 2 + 4);
+        flow.push('[');
+        for idx in 0..MAX_YAML_NODES {
+            if idx > 0 {
+                flow.push(',');
+            }
+            flow.push('0');
+        }
+        flow.push(']');
+
+        let err = parse_strict_yaml(&flow).unwrap_err();
+        assert_eq!(err.code(), "yaml-node-limit-exceeded");
+        assert!(matches!(
+            err,
+            ModelError::StrictYaml {
+                kind: StrictYamlErrorKind::NodeLimitExceeded,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn rejects_nested_key_span_memory_amplification_fail_closed() {
+        // Craft a valid-depth (32 < 64), valid-key-length (1000 <= MAX_YAML_KEY_BYTES, also within
+        // YAML 1.2's 1024-char implicit-key token limit) nested mapping prefix (~32 KiB per
+        // RFC 6901 pointer) over a short flow sequence (~600 items, far below MAX_YAML_NODES) so
+        // cumulative SpanMap pointer bytes exceed MAX_YAML_SPAN_BYTES.
+        let key_len = 1000usize;
+        let key = "a".repeat(key_len);
+        let levels = 32usize;
+        let items = (MAX_YAML_SPAN_BYTES / (levels * (key_len + 1))) + 32;
+        let mut yaml = String::with_capacity(levels * (key_len + 8) + items * 2 + 16);
+        for level in 0..levels {
+            yaml.push_str(&" ".repeat(level * 2));
+            yaml.push('"');
+            yaml.push_str(&key);
+            yaml.push_str("\":\n");
+        }
+        yaml.push_str(&" ".repeat(levels * 2));
+        yaml.push('[');
+        for idx in 0..items {
+            if idx > 0 {
+                yaml.push(',');
+            }
+            yaml.push('0');
+        }
+        yaml.push_str("]\n");
+
+        let err = parse_strict_yaml(&yaml).unwrap_err();
+        assert_eq!(err.code(), "yaml-span-bytes-limit-exceeded");
+        assert!(matches!(
+            err,
+            ModelError::StrictYaml {
+                kind: StrictYamlErrorKind::SpanBytesLimitExceeded,
+                ..
+            }
+        ));
     }
 
     #[test]

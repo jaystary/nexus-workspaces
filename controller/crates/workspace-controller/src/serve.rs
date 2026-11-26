@@ -48,7 +48,7 @@ use crate::lifecycle::{
 use crate::logging::{active_span_id, active_trace_id};
 use crate::metering::{MeteringConfig, MeteringError, spawn_kube_metering_reconciler_with_probes};
 use crate::probes::{ProbeServer, ProbeState};
-use crate::quiesce::{QuiesceConfig, QuiesceError, spawn_kube_quiesce_reconciler};
+use crate::quiesce::{QuiesceConfig, QuiesceError, spawn_kube_quiesce_reconciler_with_budget_gate};
 use crate::rbac::{RbacError, VirtualRbacConfig, spawn_kube_virtual_rbac_reconciler};
 use crate::telemetry::TelemetryGuard;
 
@@ -103,8 +103,10 @@ pub fn compose_leader_spawners(spawners: Vec<LeaderTaskSpawner>) -> Option<Leade
             // JoinSet + AbortHandleOnDrop guarantees every spawned reconciler task is
             // aborted if this supervisor is cancelled on shutdown/step-down or exits early.
             let mut children = tokio::task::JoinSet::new();
+            let mut child_abort_handles = Vec::with_capacity(spawners.len());
             for spawner in spawners.iter() {
                 let handle = spawner(stop_rx.clone());
+                child_abort_handles.push(handle.abort_handle());
                 children.spawn(async move {
                     let mut guard = AbortHandleOnDrop(handle);
                     (&mut guard.0).await
@@ -124,13 +126,18 @@ pub fn compose_leader_spawners(spawners: Vec<LeaderTaskSpawner>) -> Option<Leade
                     }
                 }
                 if !*stop_rx.borrow() {
-                    // Unexpected child exit while still leader: dropping `children` aborts
-                    // siblings cleanly so `ensure_leader_task_started` respawns the full
-                    // leader task set on the next renewal tick.
+                    // Unexpected child exit while still leader: abort every sibling inner task
+                    // AND await all wrappers to completion before returning so zero siblings
+                    // remain running when `ensure_leader_task_started` respawns the leader set on
+                    // the next renewal tick (`#131`).
                     tracing::warn!(
                         event = "leader_child_exited_while_leader",
                         task_id = LOCAL_OPERATIONAL_TASK_LABEL,
                     );
+                    for abort_handle in &child_abort_handles {
+                        abort_handle.abort();
+                    }
+                    while children.join_next().await.is_some() {}
                     break;
                 }
             }
@@ -777,10 +784,18 @@ fn build_in_cluster_leader_spawner_inner(
     if let Some(quiesce_cfg) = subsystems.quiesce.clone() {
         wired_loops.push("quiesce");
         let client_for_quiesce = client.clone();
+        let budget_enabled = subsystems.budget.is_some();
+        let budget_cache_for_quiesce = budget_enabled.then(|| budget_status_cache.clone());
         spawners.push(Box::new(move |stop_rx| {
             let client_cloned = client_for_quiesce.clone();
             let cfg = quiesce_cfg.clone();
-            match spawn_kube_quiesce_reconciler(client_cloned, cfg, stop_rx) {
+            match spawn_kube_quiesce_reconciler_with_budget_gate(
+                client_cloned,
+                cfg,
+                budget_cache_for_quiesce.clone(),
+                budget_enabled,
+                stop_rx,
+            ) {
                 Ok(handle) => handle,
                 Err(err) => {
                     tracing::error!(

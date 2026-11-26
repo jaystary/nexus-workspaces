@@ -594,6 +594,8 @@ async fn handle_mock_kernel_connection(
 #[derive(Clone, Default)]
 struct FakeStreamSource {
     streams: Arc<Mutex<BTreeMap<StreamName, QuiesceStreamSnapshot>>>,
+    budget_suspended: Arc<Mutex<std::collections::BTreeSet<StreamName>>>,
+    budget_check_error: Arc<Mutex<Option<QuiesceError>>>,
 }
 
 impl FakeStreamSource {
@@ -608,6 +610,19 @@ impl FakeStreamSource {
         self.streams.lock().unwrap().insert(stream.clone(), snap);
         stream
     }
+
+    fn set_budget_suspended(&self, stream: &StreamName, suspended: bool) {
+        let mut guard = self.budget_suspended.lock().unwrap();
+        if suspended {
+            guard.insert(stream.clone());
+        } else {
+            guard.remove(stream);
+        }
+    }
+
+    fn set_budget_check_error(&self, err: Option<QuiesceError>) {
+        *self.budget_check_error.lock().unwrap() = err;
+    }
 }
 
 impl QuiesceStreamSource for FakeStreamSource {
@@ -620,6 +635,13 @@ impl QuiesceStreamSource for FakeStreamSource {
         stream: &StreamName,
     ) -> Result<Option<QuiesceStreamSnapshot>, QuiesceError> {
         Ok(self.streams.lock().unwrap().get(stream).cloned())
+    }
+
+    async fn is_budget_suspended(&self, stream: &StreamName) -> Result<bool, QuiesceError> {
+        if let Some(err) = self.budget_check_error.lock().unwrap().clone() {
+            return Err(err);
+        }
+        Ok(self.budget_suspended.lock().unwrap().contains(stream))
     }
 }
 
@@ -2116,6 +2138,127 @@ async fn steady_state_resync_avoids_redundant_writes_and_heals_kernel_drift() {
     ));
     assert!(!kernel.stream_state("alder-fac", "harbor").quiesced);
     assert_eq!(kernel.call_counts().2, 2);
+
+    kernel.shutdown().await;
+}
+
+/// Regression proof (`#148`): while `BudgetReconciler` suspension is active for a `usesKernel: true`
+/// Stream whose declaration stays `lifecycle: active` (`W6`), `QuiesceReconciler` MUST suppress
+/// automatic `stream_resume` across periodic ticks (and across fresh reconciler restarts/failovers,
+/// plus fail-closed when suspension status cannot be read), then resume cleanly once budget
+/// suspension lifts.
+#[tokio::test]
+async fn budget_suspended_active_stream_stays_quiesced_across_ticks_until_lifted() {
+    let kernel = MockKernelServer::start().await;
+    let source = FakeStreamSource::default();
+    let cfg = make_quiesce_config("alder-inst", "alder-fac", "ws.alder.example", &kernel);
+    let reconciler = QuiesceReconciler::new(
+        cfg.clone(),
+        source.clone(),
+        kernel.client(Duration::from_secs(2)),
+    );
+
+    // 1. Active `usesKernel: true` Stream starts healthy and converges to steady-state Resumed.
+    let harbor = source.set("harbor", Lifecycle::Active, true);
+    let init = reconciler.reconcile_all().await.unwrap();
+    assert!(matches!(
+        init.outcomes.as_slice(),
+        [QuiesceStreamOutcome::Resumed { .. }]
+    ));
+    assert!(!kernel.stream_state("alder-fac", "harbor").quiesced);
+    assert_eq!(kernel.call_counts().2, 1);
+
+    let steady = reconciler.reconcile_all().await.unwrap();
+    assert!(matches!(
+        steady.outcomes.as_slice(),
+        [QuiesceStreamOutcome::ResumeHeld { .. }]
+    ));
+    assert_eq!(kernel.call_counts().2, 1);
+
+    // 2. BudgetReconciler suspends `harbor` while its declaration stays `lifecycle: active`:
+    //    `ResourceQuota/workspace-budget-suspend` is applied and `stream_quiesce` runs on kernel.
+    source.set_budget_suspended(&harbor, true);
+    let budget_client = kernel.client(Duration::from_secs(2));
+    budget_client
+        .stream_quiesce("alder-fac", "harbor")
+        .await
+        .unwrap();
+    assert!(kernel.stream_state("alder-fac", "harbor").quiesced);
+    let (status_q, begin_q) = kernel.call_begin("alder-fac", "harbor").await;
+    assert_eq!(status_q, 409);
+    assert!(
+        !begin_q.admitted,
+        "quiesced stream must reject new Begin while budget-suspended"
+    );
+
+    // 3. Multiple periodic `QuiesceReconciler` ticks MUST NOT call `stream_resume`.
+    let resumes_before = kernel.call_counts().2;
+    for _ in 0..3 {
+        let pass = reconciler.reconcile_all().await.unwrap();
+        assert!(!pass.needs_retry);
+        assert!(matches!(
+            pass.outcomes.as_slice(),
+            [QuiesceStreamOutcome::SkippedBudgetSuspended {
+                lifecycle: Lifecycle::Active,
+                ..
+            }]
+        ));
+        assert!(kernel.stream_state("alder-fac", "harbor").quiesced);
+    }
+    assert_eq!(
+        kernel.call_counts().2,
+        resumes_before,
+        "QuiesceReconciler must emit zero stream_resume calls while budget suspension is active"
+    );
+
+    // 4. Fresh `QuiesceReconciler` (simulating controller restart / leader failover before any
+    //    in-memory cache warms) still honors cluster budget suspension and never resumes.
+    let failover_reconciler =
+        QuiesceReconciler::new(cfg, source.clone(), kernel.client(Duration::from_secs(2)));
+    let failover_pass = failover_reconciler.reconcile_all().await.unwrap();
+    assert!(matches!(
+        failover_pass.outcomes.as_slice(),
+        [QuiesceStreamOutcome::SkippedBudgetSuspended { .. }]
+    ));
+    assert!(kernel.stream_state("alder-fac", "harbor").quiesced);
+    assert_eq!(kernel.call_counts().2, resumes_before);
+
+    // 5. Transient suspension-discovery error fails closed (needs_retry, zero stream_resume).
+    source.set_budget_check_error(Some(QuiesceError::DiscoveryUnavailable {
+        operation: "get_budget_suspend_quota",
+        status_code: Some(503),
+    }));
+    let err_pass = reconciler.reconcile_all().await.unwrap();
+    assert!(err_pass.needs_retry);
+    assert_eq!(err_pass.errors.len(), 1);
+    assert!(kernel.stream_state("alder-fac", "harbor").quiesced);
+    assert_eq!(kernel.call_counts().2, resumes_before);
+    source.set_budget_check_error(None);
+
+    // 6. Once budget suspension lifts, the next tick resumes `harbor` cleanly and re-admits Begin.
+    source.set_budget_suspended(&harbor, false);
+    let lifted = reconciler.reconcile_all().await.unwrap();
+    assert!(!lifted.needs_retry);
+    assert!(matches!(
+        lifted.outcomes.as_slice(),
+        [QuiesceStreamOutcome::Resumed {
+            lifecycle: Lifecycle::Active,
+            ..
+        }]
+    ));
+    assert!(!kernel.stream_state("alder-fac", "harbor").quiesced);
+    assert_eq!(kernel.call_counts().2, resumes_before + 1);
+    let (status_r, begin_r) = kernel.call_begin("alder-fac", "harbor").await;
+    assert_eq!(status_r, 200);
+    assert!(begin_r.admitted);
+
+    // Subsequent steady-state tick observes `ResumeHeld` with zero extra `stream_resume` writes.
+    let post_lift = reconciler.reconcile_all().await.unwrap();
+    assert!(matches!(
+        post_lift.outcomes.as_slice(),
+        [QuiesceStreamOutcome::ResumeHeld { .. }]
+    ));
+    assert_eq!(kernel.call_counts().2, resumes_before + 1);
 
     kernel.shutdown().await;
 }

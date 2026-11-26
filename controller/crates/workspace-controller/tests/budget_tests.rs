@@ -2584,3 +2584,301 @@ async fn reconciler_day1_month_turn_refreshed_annotations_and_optional_detached_
         let _ = fs::remove_dir_all(&root);
     }
 }
+
+/// End-to-end coupled `BudgetReconciler` + `QuiesceReconciler` proof (`#148`):
+/// a `usesKernel: true` Stream whose declaration stays `lifecycle: active` (`W6`) remains quiesced
+/// across repeated `QuiesceReconciler` ticks (including leader failover with an empty
+/// `BudgetStatusCache`) while budget suspension holds, then resumes cleanly once lifted.
+#[tokio::test]
+async fn coupled_budget_and_quiesce_reconcilers_never_oscillate_during_suspension() {
+    use std::path::PathBuf;
+    use workspace_controller::budget::KernelClientBudgetQuiesceOps;
+    use workspace_controller::gate::mtls::SpiffeMtlsConfig;
+    use workspace_controller::kernel_transport::KernelTransportConfig;
+    use workspace_controller::quiesce::{
+        KernelQuiesceClient, QuiesceAck, QuiesceConfig, QuiesceError, QuiesceReconciler,
+        QuiesceStreamOutcome, QuiesceStreamSnapshot, QuiesceStreamSource, StreamOpenStatus,
+    };
+
+    #[derive(Default)]
+    struct SharedKernelState {
+        quiesced: bool,
+        seq: u64,
+        quiesce_calls: usize,
+        resume_calls: usize,
+        open_calls: usize,
+    }
+
+    #[derive(Clone, Default)]
+    struct SharedKernelClient {
+        state: Arc<Mutex<SharedKernelState>>,
+    }
+
+    impl KernelQuiesceClient for SharedKernelClient {
+        async fn stream_quiesce(
+            &self,
+            _factory: &str,
+            stream: &str,
+        ) -> Result<QuiesceAck, QuiesceError> {
+            let mut st = self.state.lock().unwrap();
+            st.quiesce_calls += 1;
+            st.quiesced = true;
+            st.seq += 1;
+            Ok(QuiesceAck {
+                chain: format!("betrieb/{stream}"),
+                chain_seq: st.seq,
+            })
+        }
+
+        async fn stream_resume(
+            &self,
+            _factory: &str,
+            stream: &str,
+        ) -> Result<QuiesceAck, QuiesceError> {
+            let mut st = self.state.lock().unwrap();
+            st.resume_calls += 1;
+            st.quiesced = false;
+            st.seq += 1;
+            Ok(QuiesceAck {
+                chain: format!("betrieb/{stream}"),
+                chain_seq: st.seq,
+            })
+        }
+
+        async fn stream_open(
+            &self,
+            _factory: &str,
+            _stream: &str,
+        ) -> Result<StreamOpenStatus, QuiesceError> {
+            let mut st = self.state.lock().unwrap();
+            st.open_calls += 1;
+            Ok(StreamOpenStatus {
+                quiesced: st.quiesced,
+                runs: Vec::new(),
+                holds: Vec::new(),
+                timers: Vec::new(),
+                seq: st.seq,
+            })
+        }
+    }
+
+    #[derive(Clone)]
+    struct CoupledQuiesceSource {
+        cluster: Arc<Mutex<MockClusterState>>,
+        budget_cache: Option<BudgetStatusCache>,
+    }
+
+    impl QuiesceStreamSource for CoupledQuiesceSource {
+        async fn list_streams(&self) -> Result<Vec<QuiesceStreamSnapshot>, QuiesceError> {
+            let st = self.cluster.lock().unwrap();
+            Ok(st
+                .streams
+                .iter()
+                .map(|s| QuiesceStreamSnapshot {
+                    name: s.name.clone(),
+                    namespace: s.namespace.clone(),
+                    lifecycle: s.lifecycle,
+                    uses_kernel: s.uses_kernel,
+                })
+                .collect())
+        }
+
+        async fn get_stream(
+            &self,
+            stream: &StreamName,
+        ) -> Result<Option<QuiesceStreamSnapshot>, QuiesceError> {
+            let st = self.cluster.lock().unwrap();
+            Ok(st
+                .streams
+                .iter()
+                .find(|s| s.name == *stream)
+                .map(|s| QuiesceStreamSnapshot {
+                    name: s.name.clone(),
+                    namespace: s.namespace.clone(),
+                    lifecycle: s.lifecycle,
+                    uses_kernel: s.uses_kernel,
+                }))
+        }
+
+        async fn is_budget_suspended(&self, stream: &StreamName) -> Result<bool, QuiesceError> {
+            if self.budget_cache.as_ref().is_some_and(|c| {
+                c.get(stream)
+                    .is_some_and(|card| card.state == BudgetState::Suspended)
+            }) {
+                return Ok(true);
+            }
+            Ok(self
+                .cluster
+                .lock()
+                .unwrap()
+                .suspend_quotas
+                .contains_key(stream.as_str()))
+        }
+    }
+
+    let cluster = Arc::new(Mutex::new(MockClusterState::default()));
+    {
+        let mut st = cluster.lock().unwrap();
+        st.streams.push(BudgetStreamInfo {
+            name: StreamName::parse("alpha").unwrap(),
+            namespace: "stream-alpha".to_owned(),
+            lifecycle: Lifecycle::Active,
+            uses_kernel: true,
+            board_item: Some(17),
+            model_tokens_per_day: Some(10_000_000),
+            hosted_models_allowed: true,
+        });
+        st.synced_pods.insert("alpha".to_owned(), 2);
+        st.spend_cm_json = Some(spend_json_at(
+            "nordwerk-eu",
+            "2026-11",
+            "2026-11-26T12:00:00Z",
+            100_000,
+            0,
+        ));
+    }
+
+    let git = Arc::new(Mutex::new(MockGitState {
+        budgets_yaml: Some(sample_budgets_yaml("declarations", 100_000, None, None)),
+        ..Default::default()
+    }));
+    let kernel = SharedKernelClient::default();
+    let budget_cache = BudgetStatusCache::new();
+    let budget_reconciler = BudgetReconciler::new(
+        test_budget_config(),
+        MockCluster {
+            state: Arc::clone(&cluster),
+        },
+        MockGit {
+            state: Arc::clone(&git),
+        },
+        KernelClientBudgetQuiesceOps::new(kernel.clone()),
+        budget_cache.clone(),
+    );
+
+    let spiffe = SpiffeMtlsConfig::new(
+        PathBuf::from("svid.pem"),
+        PathBuf::from("svid.key"),
+        PathBuf::from("bundle.pem"),
+        "spiffe://nordwerk.example.org/core/workspace-controller",
+        "spiffe://nordwerk.example.org/core/kernel",
+    )
+    .unwrap();
+    let qcfg = QuiesceConfig::new(
+        DnsLabel::parse("nordwerk-eu", "installationName").unwrap(),
+        DnsLabel::parse("nordwerk", "factory").unwrap(),
+        "ws.nordwerk.example",
+        KernelTransportConfig::spiffe_mtls(
+            "https://127.0.0.1:18443",
+            spiffe,
+            Duration::from_secs(2),
+        )
+        .unwrap(),
+        Duration::from_secs(30),
+        Duration::from_millis(50),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let quiesce_reconciler = QuiesceReconciler::new(
+        qcfg.clone(),
+        CoupledQuiesceSource {
+            cluster: Arc::clone(&cluster),
+            budget_cache: Some(budget_cache.clone()),
+        },
+        kernel.clone(),
+    );
+
+    let now_nov26 = parse_rfc3339_utc_epoch_secs("2026-11-26T12:05:00Z").unwrap();
+
+    // 1. Before suspension, `QuiesceReconciler` marks active `alpha` as resumed.
+    let q0 = quiesce_reconciler.reconcile_all().await.unwrap();
+    assert!(matches!(
+        q0.outcomes.as_slice(),
+        [QuiesceStreamOutcome::Resumed { .. }]
+    ));
+    assert!(!kernel.state.lock().unwrap().quiesced);
+    assert_eq!(kernel.state.lock().unwrap().resume_calls, 1);
+
+    // 2. Spend is 100% -> `BudgetReconciler` creates suspend quota + calls `stream_quiesce`.
+    let s1 = budget_reconciler.reconcile_once(now_nov26).await.unwrap();
+    assert_eq!(s1.streams_suspended, 1);
+    assert!(kernel.state.lock().unwrap().quiesced);
+    assert_eq!(kernel.state.lock().unwrap().quiesce_calls, 1);
+    assert_eq!(
+        budget_cache
+            .get(&StreamName::parse("alpha").unwrap())
+            .unwrap()
+            .state,
+        BudgetState::Suspended
+    );
+
+    // 3. Repeated `QuiesceReconciler` ticks keep `alpha` quiesced with ZERO `stream_resume` calls.
+    for _ in 0..3 {
+        let q = quiesce_reconciler.reconcile_all().await.unwrap();
+        assert!(matches!(
+            q.outcomes.as_slice(),
+            [QuiesceStreamOutcome::SkippedBudgetSuspended {
+                lifecycle: Lifecycle::Active,
+                ..
+            }]
+        ));
+    }
+    assert!(kernel.state.lock().unwrap().quiesced);
+    assert_eq!(kernel.state.lock().unwrap().resume_calls, 1);
+
+    // 4. Fresh failover `QuiesceReconciler` with an EMPTY `BudgetStatusCache` reads durable
+    //    `workspace-budget-suspend` quota and ALSO stays quiesced with ZERO `stream_resume` calls.
+    let failover_quiesce = QuiesceReconciler::new(
+        qcfg,
+        CoupledQuiesceSource {
+            cluster: Arc::clone(&cluster),
+            budget_cache: Some(BudgetStatusCache::new()),
+        },
+        kernel.clone(),
+    );
+    let q_failover = failover_quiesce.reconcile_all().await.unwrap();
+    assert!(matches!(
+        q_failover.outcomes.as_slice(),
+        [QuiesceStreamOutcome::SkippedBudgetSuspended { .. }]
+    ));
+    assert!(kernel.state.lock().unwrap().quiesced);
+    assert_eq!(kernel.state.lock().unwrap().resume_calls, 1);
+
+    // 5. Four-eyes budget raise lifts suspension -> `BudgetReconciler` resumes & deletes quota,
+    //    and subsequent `QuiesceReconciler` ticks converge cleanly to resumed state.
+    let raise_block = concat!(
+        "      raiseApproval:\n",
+        "        requestedBy: \"acct-finops-1\"\n",
+        "        approvedBy: \"acct-lead-2\"\n",
+        "        approvedAt: \"2026-11-26\"\n",
+        "        reason: \"Approved month-end capacity raise\"\n",
+    );
+    git.lock().unwrap().budgets_yaml = Some(sample_budgets_yaml(
+        "declarations",
+        200_000,
+        None,
+        Some(raise_block),
+    ));
+    let s2 = budget_reconciler.reconcile_once(now_nov26).await.unwrap();
+    assert_eq!(s2.streams_lifted, 1);
+    assert!(!kernel.state.lock().unwrap().quiesced);
+    assert!(cluster.lock().unwrap().suspend_quotas.is_empty());
+
+    let q_after_lift = quiesce_reconciler.reconcile_all().await.unwrap();
+    assert!(matches!(
+        q_after_lift.outcomes.as_slice(),
+        [QuiesceStreamOutcome::Resumed {
+            lifecycle: Lifecycle::Active,
+            ..
+        }]
+    ));
+    let q_steady = quiesce_reconciler.reconcile_all().await.unwrap();
+    assert!(matches!(
+        q_steady.outcomes.as_slice(),
+        [QuiesceStreamOutcome::ResumeHeld {
+            lifecycle: Lifecycle::Active,
+            ..
+        }]
+    ));
+    assert!(!kernel.state.lock().unwrap().quiesced);
+}

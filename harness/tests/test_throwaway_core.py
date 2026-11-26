@@ -718,9 +718,7 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
             f"spiffe://{kv_inst['trustDomain']}/{kv_inst['controller']}",
         )
         ws_usage = {v["name"]: v["unit"] for v in ws_core["usageKinds"].values()}
-        for k, v in ws_usage.items():
-            self.assertEqual(kv_inst["usageKinds"].get(k), v)
-        self.assertEqual(kv_inst["usageKinds"].get("tokens"), "token")
+        self.assertEqual(kv_inst["usageKinds"], {**ws_usage, "tokens": "token"})
 
         # W1 (SPEC.md §8.5): exact {name, port} set parity between throwaway kernel-values.yaml
         # egress.adapters (sole throwaway-host writer) and installation-kernel.yaml core.adapters.declared.
@@ -2537,11 +2535,61 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
                     {"id": "key:regelautor/inv", "scheme": "ed25519", "public": pub_a, "kinds": ["rule-release"], "from": "2026-06-01T00:00:00Z", "until": "2026-06-01T00:00:00Z"},
                     "strictly later than from",
                 ),
+                (
+                    "lower-z.json",
+                    {"id": "key:regelautor/lowz", "scheme": "ed25519", "public": pub_a, "kinds": ["rule-release"], "from": "2026-01-01T00:00:00z"},
+                    "strict UTC RFC 3339",
+                ),
+                (
+                    "lower-t.json",
+                    {"id": "key:regelautor/lowt", "scheme": "ed25519", "public": pub_a, "kinds": ["rule-release"], "from": "2026-01-01t00:00:00Z"},
+                    "strict UTC RFC 3339",
+                ),
+                (
+                    "offset-plus.json",
+                    {"id": "key:regelautor/off", "scheme": "ed25519", "public": pub_a, "kinds": ["rule-release"], "from": "2026-01-01T00:00:00+00:00"},
+                    "strict UTC RFC 3339",
+                ),
+                (
+                    "ten-frac.json",
+                    {"id": "key:regelautor/frac10", "scheme": "ed25519", "public": pub_a, "kinds": ["rule-release"], "from": "2026-01-01T00:00:00.1234567890Z"},
+                    "strict UTC RFC 3339",
+                ),
+                (
+                    "non-ascii-digit.json",
+                    {"id": "key:regelautor/arabic", "scheme": "ed25519", "public": pub_a, "kinds": ["rule-release"], "from": "\u0662\u0660\u0662\u0666-01-01T00:00:00Z"},
+                    "strict UTC RFC 3339",
+                ),
+                (
+                    "inverted-nanos.json",
+                    {"id": "key:regelautor/invn", "scheme": "ed25519", "public": pub_a, "kinds": ["rule-release"], "from": "2026-06-01T00:00:00.000000002Z", "until": "2026-06-01T00:00:00.000000001Z"},
+                    "strictly later than from",
+                ),
             ):
                 p = td_path / fname
                 p.write_text(json.dumps(body), encoding="utf-8")
                 with self.assertRaisesRegex(ValueError, pat):
                     render_mod.load_extra_keys([p])
+
+            # Valid 9-digit nanosecond UTC timestamps with strictly increasing `until` pass cleanly.
+            valid_nanos = td_path / "valid-nanos.json"
+            valid_nanos.write_text(
+                json.dumps(
+                    {
+                        "id": "key:regelautor/nanos-ok",
+                        "scheme": "ed25519",
+                        "public": pub_a,
+                        "kinds": ["rule-release"],
+                        "from": "2026-06-01T00:00:00.000000001Z",
+                        "until": "2026-06-01T00:00:00.000000002Z",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            loaded_nanos = render_mod.load_extra_keys([valid_nanos])
+            self.assertEqual(len(loaded_nanos), 1)
+            self.assertEqual(loaded_nanos[0]["from"], "2026-06-01T00:00:00.000000001Z")
+            self.assertEqual(loaded_nanos[0]["until"], "2026-06-01T00:00:00.000000002Z")
 
         # Fail-closed rejections: colliding with node-1, non-rule-release kind, example-*, bad hex, >64 keys.
         for bad_keys, err_pat in (
@@ -2665,6 +2713,7 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
                 self.assertEqual(doc["kind"], "ConfigMap")
                 self.assertEqual(doc["metadata"]["namespace"], "ws-core")
                 self.assertEqual(doc["metadata"]["labels"]["app.kubernetes.io/component"], "wasm-modules")
+                self.assertEqual(doc["metadata"]["labels"]["app.kubernetes.io/instance"], "nexus-core")
 
             _, vo, _, _ = render_mod.build_core_artifacts(
                 base_kernel_values=self.kernel_vals,
@@ -2735,9 +2784,14 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
                     module_configmaps=bad_cms,
                 )
 
-        # core-up.sh uses server-side apply for module ConfigMaps (avoids etcd 1 MiB annotation bloat).
+        # core-up.sh uses server-side apply for module ConfigMaps (avoids etcd 1 MiB annotation bloat),
+        # waits for Deployment observedGeneration == generation and projected modules sources before
+        # pruning, scopes prune selector with app.kubernetes.io/instance, and uses pipe-free grep.
         core_up_src = (SCRIPTS_DIR / "core-up.sh").read_text(encoding="utf-8")
         self.assertIn("kubectl apply --server-side --field-manager=throwaway-core-modules", core_up_src)
+        self.assertIn("obs_gen != meta_gen", core_up_src)
+        self.assertIn("app.kubernetes.io/instance=${CORE_RELEASE}", core_up_src)
+        self.assertIn('if ! grep -Fxq -- "$existing_cm" <<< "$ACTIVE_MODULE_CMS"; then', core_up_src)
 
     def test_live_host_stack_honors_kernel_image_dir_override(self) -> None:
         stack_src = (REPO_ROOT / "harness" / "probes" / "live_host" / "stack.py").read_text(

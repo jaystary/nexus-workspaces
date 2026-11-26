@@ -1290,7 +1290,7 @@ async fn early_child_exit_while_leader_cancels_siblings_and_respawns_on_next_ren
              probeListenAddr: 127.0.0.1:0\n\
              leaseDurationSecs: 6\n\
              leaseRenewIntervalSecs: 1\n\
-             shutdownGraceSecs: 5\n",
+             shutdownGraceSecs: 10\n",
         ),
         |_| None,
     )
@@ -1312,7 +1312,7 @@ async fn early_child_exit_while_leader_cancels_siblings_and_respawns_on_next_ren
         if attempt == 0 {
             // Simulate a transient spawn failure: a task that exits early (N2). It exits only once
             // the first sibling runs; otherwise the supervisor may abort that sibling before its
-            // first poll and it never counts as started (the failure of #134).
+            // first poll and it never counts as started (the failure of #131/#134).
             let sibling = first_sibling.clone();
             tokio::spawn(async move {
                 wait_for(
@@ -1324,15 +1324,21 @@ async fn early_child_exit_while_leader_cancels_siblings_and_respawns_on_next_ren
             })
         } else {
             tokio::spawn(async move {
+                struct ActiveDropGuard(Arc<AtomicUsize>);
+                impl Drop for ActiveDropGuard {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::SeqCst);
+                        note_change();
+                    }
+                }
                 active.fetch_add(1, Ordering::SeqCst);
                 note_change();
+                let _active_guard = ActiveDropGuard(Arc::clone(&active));
                 while !*stop_rx.borrow() {
                     if stop_rx.changed().await.is_err() {
                         break;
                     }
                 }
-                active.fetch_sub(1, Ordering::SeqCst);
-                note_change();
             })
         }
     });

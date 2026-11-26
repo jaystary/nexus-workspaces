@@ -46,6 +46,8 @@ pub use reconciler::{
     QuiesceStreamSource, compute_exponential_backoff, parse_quiesce_stream_namespace,
 };
 
+use crate::budget::BudgetStatusCache;
+
 /// Spawns the leader-scoped Kubernetes `K5` kernel quiesce/resume reconciler task.
 ///
 /// Exits cleanly as soon as `shutdown_rx` signals `true` or closes (on `SIGTERM` or leadership
@@ -55,8 +57,27 @@ pub fn spawn_kube_quiesce_reconciler(
     config: QuiesceConfig,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Result<JoinHandle<()>, QuiesceError> {
+    spawn_kube_quiesce_reconciler_with_budget_gate(client, config, None, false, shutdown_rx)
+}
+
+/// Spawns the leader-scoped Kubernetes `K5` kernel quiesce/resume reconciler task with optional
+/// budget-suspension gating (`#148`, `SPEC.md` §9.8) so `usesKernel: true` Streams whose
+/// declaration remains `lifecycle: active` (`W6`) stay quiesced while suspended by
+/// [`crate::budget::BudgetReconciler`].
+pub fn spawn_kube_quiesce_reconciler_with_budget_gate(
+    client: kube::Client,
+    config: QuiesceConfig,
+    budget_status_cache: Option<BudgetStatusCache>,
+    check_budget_suspend_quota: bool,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Result<JoinHandle<()>, QuiesceError> {
     let kernel_client = HttpKernelQuiesceClient::from_transport_config(config.kernel_transport())?;
-    let source = KubeQuiesceStreamSource::new(client, config.clone());
+    let source = KubeQuiesceStreamSource::with_budget_suspension(
+        client,
+        config.clone(),
+        budget_status_cache,
+        check_budget_suspend_quota,
+    );
 
     tracing::info!(
         event = "quiesce_reconciler_started",
@@ -66,6 +87,7 @@ pub fn spawn_kube_quiesce_reconciler(
         resync_secs = config.resync_interval().as_secs(),
         initial_backoff_ms = config.initial_backoff().as_millis(),
         max_backoff_ms = config.max_backoff().as_millis(),
+        budget_suspension_gate = check_budget_suspend_quota,
     );
 
     let reconciler = QuiesceReconciler::new(config, source, kernel_client);

@@ -1021,12 +1021,7 @@ impl<T: TokenProvider> GitAdapter for ForgejoGitAdapter<T> {
             "/repos/{}/{}/raw/{encoded_path}?ref={encoded_branch}",
             self.config.owner, self.config.repo
         );
-        let limit = if repo_path == workspace_model::enterprise::KERNEL_GENERATED_REPO_PATH {
-            MAX_KERNEL_GENERATED_FILE_BYTES
-        } else {
-            MAX_DECLARATION_FILE_BYTES
-        };
-        let max_bytes = usize::try_from(limit).unwrap_or(1024 * 1024);
+        let max_bytes = usize::try_from(MAX_DECLARATION_FILE_BYTES).unwrap_or(1024 * 1024);
         let resp = self
             .send_request("get_branch_raw_file", "GET", &url_path, None, max_bytes)
             .await?;
