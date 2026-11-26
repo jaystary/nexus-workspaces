@@ -44,7 +44,7 @@ fi
 
 printf '==> [1/6] Ensuring pinned Cilium %s CNI and CiliumNetworkPolicy CRD are Ready (#123)\n' "$CILIUM_CHART_VERSION"
 kubectl get nodes >/dev/null
-FLANNEL_BACKEND="$(kubectl get nodes -o jsonpath='{.items[0].metadata.annotations.flannel\.alpha\.coreos\.com/backend-type}' 2>/dev/null || true)"
+FLANNEL_BACKEND="$(kubectl get nodes -o jsonpath='{.items[*].metadata.annotations.flannel\.alpha\.coreos\.com/backend-type}' 2>/dev/null || true)"
 if [ -n "$FLANNEL_BACKEND" ]; then
   printf 'error: node has flannel backend %q active (k3s embedded kube-router drops CiliumNetworkPolicy-only traffic); provision the k3s throwaway host with --flannel-backend=none --disable-network-policy (#123)\n' "$FLANNEL_BACKEND" >&2
   exit 1

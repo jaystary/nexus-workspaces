@@ -7,7 +7,7 @@
 #   - Layer 1 (lower precedence): `$declaration/kernel/enterprise.generated.yaml` from the
 #     declaration repository owns enterprise `declarations.*` (`authority`, `calls`, `capabilities`,
 #     `new_runs`, `rule_sets`, `rule_signatures`, `flow`, `four_eyes`, `duties`, `tables`,
-#     `bindings`, `adapters`, `inbound`, `views`) and `streams.reads`.
+#     `bindings`, `adapters`, `inbound`, `questions`, `views`) and `streams.reads`.
 #   - Layer 2 (this file, overlaid as `Application/kernel` `valuesObject`): owns installation
 #     coordinates, defence-in-depth pins (`input`, `imagePullPolicy`, `shutdown`, `edgeKeys`,
 #     `signer`, `secrets`, `objectStore`, `telemetry`, `serviceAccount`, `nodeSelector`,

@@ -2605,6 +2605,23 @@ fn check_enterprise_and_kernel_for_side(
             }
         }
 
+        if let Some(ref questions_factory) = kgen_doc.doc.questions_factory
+            && questions_factory != &inst.factory
+        {
+            push_side(
+                findings,
+                side,
+                kgen_doc,
+                "/declarations/questions/factory",
+                "kernel-questions-foreign-factory",
+                "W31",
+                format!(
+                    "`declarations.questions.factory` (`{questions_factory}`) must equal `installation.factory` (`{}`) (`SPEC.md` §8.4)",
+                    inst.factory
+                ),
+            );
+        }
+
         for call in &kgen_doc.doc.calls {
             let entry_ptr = join_index("/declarations/calls", call.index);
             let subj_ptr = join_pointer(&entry_ptr, "subject");
@@ -2628,8 +2645,9 @@ fn check_enterprise_and_kernel_for_side(
                 // `project`, `records`, `holds`, and `signals`; Factory-scoped `object_type` is
                 // checked below.
             } else {
-                match match_group_subject_against_scheme(&call.subject, &inst.identity.group_scheme)
-                {
+                match split_optional_unit_suffix(&call.subject).and_then(|(base, _)| {
+                    match_group_subject_against_scheme(base, &inst.identity.group_scheme)
+                }) {
                     None => push_side(
                         findings,
                         side,

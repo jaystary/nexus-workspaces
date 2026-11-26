@@ -929,7 +929,6 @@ fn kernel_values_schema_driven_forbidden_keys_and_publish_ceiling_stay_in_lockst
         "heal",
         "speculate",
         "windows",
-        "questions",
         "installed",
     ] {
         forbidden_decl.insert(extra.to_owned());
@@ -2642,7 +2641,7 @@ fn real_harbor_bind_output_be04939_passes_and_new_runs_guards_fail_closed() {
         rep_ok.findings
     );
 
-    // 3. Negative `declarations.new_runs` matrix matching `nexus_v2@60f28c5c` `config.rs:1114-1127`:
+    // 3. Negative `declarations.new_runs` matrix matching `nexus_v2@84a131fe` `config.rs:1114-1127`:
     //    null, deep null, non-mapping, whitespace key/value, unknown capability, undeclared
     //    version, and multi-version capability omitted from `new_runs` are all refused.
     for (doc, expected_code) in [
@@ -2808,11 +2807,27 @@ fn kernel_022_wave1_declarations_units_duties_inbound_and_rule_signatures() {
             "  inbound:\n",
             "    chain: \"eingang/{id}\"\n",
             "    task: \"betrieb\"\n",
+            "  questions:\n",
+            "    chain: \"entscheidung/{factory}/{question}\"\n",
+            "    factory: \"nordwerk\"\n",
+            "    min_holders: 3\n",
+            "    cuts: \"schnitt/{factory}/{capability}/{state}\"\n",
+            "    released:\n",
+            "      - declaration:\n",
+            "          kind: \"DecisionQuestion\"\n",
+            "          name: \"invoice-route\"\n",
+            "          version: \"1.0.0\"\n",
+            "        cases:\n",
+            "          - id: \"case-1\"\n",
             "  calls:\n",
             "    - subject: \"bearbeitung:invoicing\"\n",
             "      call: \"inbound\"\n",
             "      capability: \"\"\n",
             "      object_type: \"invoice-binding\"\n",
+            "    - subject: \"group:/nordwerk/versand/lead@dept-north\"\n",
+            "      call: \"project\"\n",
+            "      capability: \"invoicing\"\n",
+            "      object_type: \"\"\n",
             "  tables:\n",
             "    invoice:\n",
             "      table: \"public.invoices\"\n",
@@ -2893,6 +2908,87 @@ fn kernel_022_wave1_declarations_units_duties_inbound_and_rule_signatures() {
             "declarations:\n  authority:\n    capabilities: []\n    rows: []\nnodeSelector:\n  role: hacked\n",
             "kernel-generated-forbidden-key",
         ),
+        // Non-canonical base64 trailing bits in DSSE payload and signature (`dsse.rs:110-113`)
+        (
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  rule_signatures:\n    - payloadType: \"application/vnd.in-toto+json\"\n      payload: \"AB==\"\n      signatures:\n        - {keyid: \"k1\", sig: \"QUFBQQ==\"}\n",
+            "schema-invalid-format",
+        ),
+        (
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  rule_signatures:\n    - payloadType: \"application/vnd.in-toto+json\"\n      payload: \"eyJ0ZXN0IjoxfQ==\"\n      signatures:\n        - {keyid: \"k1\", sig: \"AAB=\"}\n",
+            "schema-invalid-format",
+        ),
+        // Duplicate keyid inside one DSSE envelope (`dsse.rs:148-163`)
+        (
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  rule_signatures:\n    - payloadType: \"application/vnd.in-toto+json\"\n      payload: \"eyJ0ZXN0IjoxfQ==\"\n      signatures:\n        - {keyid: \"k1\", sig: \"QUFBQQ==\"}\n        - {keyid: \"k1\", sig: \"QUFBQQ==\"}\n",
+            "schema-duplicate-entry",
+        ),
+        // Unit-scoped calls[] subject with invalid unit suffix (`@-bad` and `@a@b`)
+        (
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  calls:\n    - {subject: \"group:/nordwerk/versand/lead@-bad\", call: \"project\", capability: \"invoicing\", object_type: \"\"}\n",
+            "kernel-call-invalid-subject",
+        ),
+        (
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  calls:\n    - {subject: \"group:/nordwerk/versand/lead@a@b\", call: \"project\", capability: \"invoicing\", object_type: \"\"}\n",
+            "kernel-call-invalid-subject",
+        ),
+        // Duplicate account unit in declarations.authority.accounts[].units[]
+        (
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n    accounts:\n      - id: \"acct-1\"\n        units: [\"dept-north\", \"dept-north\"]\n        memberships: []\n",
+            "schema-duplicate-entry",
+        ),
+        // Duplicate unit id in declarations.authority.units[]
+        (
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n    units:\n      - id: \"org-root\"\n      - id: \"org-root\"\n",
+            "authority-duplicate-unit",
+        ),
+        // Unknown parent unit in declarations.authority.units[]
+        (
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n    units:\n      - id: \"dept-north\"\n        parent: \"missing-root\"\n",
+            "authority-unknown-unit",
+        ),
+        // Self-parent cycle in declarations.authority.units[]
+        (
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n    units:\n      - id: \"dept-north\"\n        parent: \"dept-north\"\n",
+            "authority-unit-cycle",
+        ),
+        // 2-node cycle in declarations.authority.units[]
+        (
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n    units:\n      - id: \"unit-a\"\n        parent: \"unit-b\"\n      - id: \"unit-b\"\n        parent: \"unit-a\"\n",
+            "authority-unit-cycle",
+        ),
+        // declarations.questions negative matrix (`nexus_v2` `config.rs:1579-1656`)
+        (
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  questions:\n    chain: \"entscheidung/{factory}/{question}\"\n    factory: \"other-factory\"\n    min_holders: 3\n    released: []\n",
+            "kernel-questions-foreign-factory",
+        ),
+        (
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  questions:\n    chain: \"entscheidung/{factory}/{question}\"\n    factory: \"nordwerk\"\n    min_holders: 3\n    released: []\n    extra: 1\n",
+            "schema-unknown-field",
+        ),
+        (
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  questions:\n    chain: \"entscheidung/{factory}/static\"\n    factory: \"nordwerk\"\n    min_holders: 3\n    released: []\n",
+            "schema-invalid-format",
+        ),
+        (
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  questions:\n    chain: \"entscheidung/{factory}/{question}\"\n    factory: \"nordwerk\"\n    min_holders: 0\n    released: []\n",
+            "schema-invalid-type",
+        ),
+        (
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  questions:\n    chain: \"entscheidung/{factory}/{question}\"\n    factory: \"nordwerk\"\n    min_holders: 3\n    cuts: \"schnitt/{factory}/{capability}\"\n    released: []\n",
+            "schema-invalid-format",
+        ),
+        (
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  questions:\n    chain: \"entscheidung/{factory}/{question}\"\n    factory: \"nordwerk\"\n    min_holders: 3\n    released:\n      - declaration: {kind: \"OtherKind\"}\n        cases: []\n",
+            "schema-invalid-const",
+        ),
+        (
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  questions:\n    chain: \"entscheidung/{factory}/{question}\"\n    factory: \"nordwerk\"\n    min_holders: 3\n    released:\n      - declaration: {kind: \"DecisionQuestion\"}\n        cases: [\"not-an-object\"]\n",
+            "schema-invalid-type",
+        ),
+        (
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  questions:\n    chain: \"entscheidung/{factory}/{question}\"\n    factory: \"nordwerk\"\n    min_holders: 3\n    cuts: null\n    released: []\n",
+            "kernel-generated-null-forbidden",
+        ),
     ] {
         let fx = W2Fixture::from_vocab("nordwerk");
         fx.write_head(
@@ -2902,4 +2998,28 @@ fn kernel_022_wave1_declarations_units_duties_inbound_and_rule_signatures() {
         fx.write_head(KERNEL_GENERATED_REPO_PATH, doc);
         assert_has_code(&fx.run_with_webhook_parity(), expected_code);
     }
+
+    // Duplicate account unit in enterprise/<enterprise>.yaml (`installation-binding.schema.json:116`)
+    let fx_dup_ent_unit = W2Fixture::from_vocab("nordwerk");
+    fx_dup_ent_unit.write_head(
+        "enterprise/nordwerk-ent.yaml",
+        concat!(
+            "schema: enterprise/v1\n",
+            "enterprise:\n",
+            "  capabilities:\n",
+            "    invoicing:\n",
+            "      stream: versand\n",
+            "  roles:\n",
+            "    lead:\n",
+            "      stream: versand\n",
+            "  accounts:\n",
+            "    - id: acct-1\n",
+            "      units: [dept-north, dept-north]\n",
+            "      memberships: []\n",
+        ),
+    );
+    assert_has_code(
+        &fx_dup_ent_unit.run_with_webhook_parity(),
+        "schema-duplicate-entry",
+    );
 }

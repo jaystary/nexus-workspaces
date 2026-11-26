@@ -62,6 +62,7 @@ pub const ALLOWED_KERNEL_GENERATED_DECLARATION_KEYS: &[&str] = &[
     "four_eyes",
     "duties",
     "inbound",
+    "questions",
     "tables",
 ];
 
@@ -203,6 +204,7 @@ pub struct KernelGeneratedFile {
     pub authority_membership_subjects: Vec<KernelAuthorityMembershipSubject>,
     pub capability_token_roles: Vec<KernelCapabilityTokenRole>,
     pub flow: Option<KernelFlowSpec>,
+    pub questions_factory: Option<String>,
     pub calls: Vec<KernelCallSpec>,
     pub adapters: BTreeMap<String, KernelAdapterSpec>,
     pub bindings: Vec<KernelBindingEntry>,
@@ -405,23 +407,58 @@ pub fn split_optional_unit_suffix(raw: &str) -> Option<(&str, Option<&str>)> {
     }
 }
 
-/// Validates standard RFC 4648 base64 with padding (`nexus_v2` `kernel-core/src/dsse.rs`).
+/// Validates canonical standard RFC 4648 base64 with padding (`nexus_v2` `kernel-core/src/dsse.rs:88-116`),
+/// rejecting padding outside the final quartet and non-zero trailing padding bits (e.g. `"AB=="`, `"AAB="`).
 #[must_use]
 pub fn is_valid_standard_base64(raw: &str) -> bool {
+    fn sextet(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+
     let bytes = raw.as_bytes();
     if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
         return false;
     }
-    let pad = if bytes.ends_with(b"==") {
-        2
-    } else if bytes.ends_with(b"=") {
-        1
-    } else {
-        0
-    };
-    let data = &bytes[..bytes.len() - pad];
-    data.iter()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+    let (chunks, rem) = bytes.as_chunks::<4>();
+    if !rem.is_empty() {
+        return false;
+    }
+    let last_idx = chunks.len() - 1;
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let pad = match chunk {
+            [_, _, b'=', b'='] => 2,
+            [_, _, _, b'='] => 1,
+            _ => 0,
+        };
+        if pad > 0 && idx != last_idx {
+            return false;
+        }
+        let mut n: u32 = 0;
+        for (j, &b) in chunk.iter().enumerate() {
+            let v = if j >= 4 - pad {
+                0
+            } else {
+                let Some(s) = sextet(b) else {
+                    return false;
+                };
+                s
+            };
+            n = (n << 6) | u32::from(v);
+        }
+        let [_, a, b, c] = n.to_be_bytes();
+        let decoded = [a, b, c];
+        if decoded[3 - pad..].iter().any(|&d| d != 0) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Validates a lowered authority processing or participant subject (`bearbeitung:<capability>[@<unit>]`
@@ -981,6 +1018,7 @@ pub fn validate_enterprise_binding_value(
                         let units_ptr = join_pointer(&item_ptr, "units");
                         match units_val.as_array() {
                             Some(u_items) => {
+                                let mut seen_units: BTreeSet<String> = BTreeSet::new();
                                 for (u_idx, u_item) in u_items.iter().enumerate() {
                                     let up = join_index(&units_ptr, u_idx);
                                     if let Some(u_str) =
@@ -1001,6 +1039,16 @@ pub fn validate_enterprise_binding_value(
                                                 format!(
                                                     "`{}` must be a valid organizational unit id (`nexus_v2` `N42`)",
                                                     display_ptr(&up)
+                                                ),
+                                            );
+                                        } else if !seen_units.insert(u_str.clone()) {
+                                            ctx.err_val(
+                                                &up,
+                                                "schema-duplicate-entry",
+                                                "schema",
+                                                format!(
+                                                    "duplicate unit id `{u_str}` in `{}` (`nexus_v2` `N42`)",
+                                                    display_ptr(&units_ptr)
                                                 ),
                                             );
                                         }
@@ -1317,17 +1365,19 @@ fn validate_enterprise_stream_map(
 ///
 /// Enforces:
 /// - Strict top-level (`declarations`, optional `streams.reads`) and `declarations` allow-lists
-///   (`authority`, `capabilities`, `new_runs`, `rule_sets`, `flow`, `calls`, `bindings`,
-///   `adapters`, `views`, `four_eyes`, `tables`), refusing all chart/infrastructure/installation
-///   and unemitted keys (`input`, `installationCalls`, `declarations.gate`, `declarations.svid`,
-///   `declarations.views_key`, `declarations.principles`, `declarations.duties`,
-///   `declarations.keys`, `declarations.publish`, etc.).
+///   (`authority`, `capabilities`, `new_runs`, `rule_sets`, `rule_signatures`, `flow`, `calls`,
+///   `bindings`, `adapters`, `views`, `four_eyes`, `duties`, `inbound`, `questions`, `tables`),
+///   refusing all chart/infrastructure/installation and unemitted keys (`input`, `installationCalls`,
+///   `nodeSelector`, `tolerations`, `affinity`, `topologySpreadConstraints`, `declarations.gate`,
+///   `declarations.svid`, `declarations.views_key`, `declarations.principles`, `declarations.keys`,
+///   `declarations.publish`, `declarations.windows`, etc.).
 /// - Exact YAML `null` rule (`SPEC.md` §8.4): deeply forbidden in `declarations.authority`,
-///   `declarations.new_runs`, `declarations.flow`, `declarations.adapters`, `declarations.calls`,
-///   `declarations.views`, `declarations.four_eyes`, `declarations.tables`, `streams`, on all
-///   top-level and direct child keys, and as bare `null` list elements; admitted strictly inside
-///   carried list-element payloads of `declarations.rule_sets[]`, `declarations.capabilities[]`,
-///   and `declarations.bindings[]`.
+///   `declarations.new_runs`, `declarations.rule_signatures`, `declarations.flow`,
+///   `declarations.adapters`, `declarations.calls`, `declarations.views`, `declarations.four_eyes`,
+///   `declarations.duties`, `declarations.inbound`, `declarations.questions`, `declarations.tables`,
+///   `streams`, on all top-level and direct child keys, and as bare `null` list elements; admitted
+///   strictly inside carried list-element payloads of `declarations.rule_sets[]`,
+///   `declarations.capabilities[]`, and `declarations.bindings[]`.
 /// - `declarations.authority` explicit `capabilities` and `rows` arrays, case-insensitive
 ///   `spiffe://` exclusion across all subject fields, unique non-empty optional `accounts[].forge`,
 ///   extracted `accounts[].memberships[].subject` entries for cross-file two-spelling validation,
@@ -1941,6 +1991,14 @@ pub fn validate_kernel_generated_value(
         );
     }
 
+    // 13. Optional `declarations.questions`: deeply zero `null`s, closed keys (`nexus_v2` `N43`).
+    let mut questions_factory = None;
+    if let Some(questions_val) = decl_obj.get("questions")
+        && !questions_val.is_null()
+    {
+        questions_factory = validate_questions_section(&mut ctx, questions_val);
+    }
+
     if ctx.findings.is_empty()
         && let Some((authority_value, authority_canonical_bytes)) = parsed_authority
     {
@@ -1952,6 +2010,7 @@ pub fn validate_kernel_generated_value(
                 authority_membership_subjects,
                 capability_token_roles,
                 flow,
+                questions_factory,
                 calls,
                 adapters,
                 bindings,
@@ -2635,6 +2694,7 @@ fn validate_rule_signatures_section(ctx: &mut EnterpriseValidatorCtx<'_>, sigs_v
             let sp = join_pointer(&ip, "signatures");
             match sigs_field.as_array() {
                 Some(sig_items) if !sig_items.is_empty() => {
+                    let mut seen_keyids: BTreeSet<String> = BTreeSet::new();
                     for (s_idx, sig_item) in sig_items.iter().enumerate() {
                         let sip = join_index(&sp, s_idx);
                         let Some(sig_obj) = ctx.require_object(sig_item, &sip) else {
@@ -2647,7 +2707,19 @@ fn validate_rule_signatures_section(ctx: &mut EnterpriseValidatorCtx<'_>, sigs_v
                             "schema-unknown-field",
                             "schema",
                         );
-                        let _ = ctx.require_trimmed_non_empty_string(sig_obj, &sip, "keyid");
+                        if let Some(keyid) =
+                            ctx.require_trimmed_non_empty_string(sig_obj, &sip, "keyid")
+                            && !seen_keyids.insert(keyid.clone())
+                        {
+                            ctx.err_val(
+                                &join_pointer(&sip, "keyid"),
+                                "schema-duplicate-entry",
+                                "schema",
+                                format!(
+                                    "duplicate `keyid` `{keyid}` within `{sp}` (`nexus_v2#238`)"
+                                ),
+                            );
+                        }
                         if let Some(sig) =
                             ctx.require_trimmed_non_empty_string(sig_obj, &sip, "sig")
                             && !is_valid_standard_base64(&sig)
@@ -2771,6 +2843,148 @@ fn validate_inbound_section(ctx: &mut EnterpriseValidatorCtx<'_>, inbound_val: &
             "`/declarations/inbound/task` must not contain template placeholders (`nexus_v2` `N20a`)",
         );
     }
+}
+
+fn validate_questions_section(
+    ctx: &mut EnterpriseValidatorCtx<'_>,
+    questions_val: &Value,
+) -> Option<String> {
+    let ptr = "/declarations/questions";
+    ctx.check_no_deep_null(questions_val, ptr);
+    let q_obj = ctx.require_object(questions_val, ptr)?;
+    ctx.check_closed_keys(
+        q_obj,
+        ptr,
+        &["chain", "factory", "min_holders", "released", "cuts"],
+        "schema-unknown-field",
+        "schema",
+    );
+
+    if let Some(chain) = ctx.require_trimmed_non_empty_string(q_obj, ptr, "chain") {
+        let rest = chain
+            .replacen("{factory}", "", 1)
+            .replacen("{question}", "", 1);
+        if !chain.contains("{factory}")
+            || !chain.contains("{question}")
+            || rest.contains(['{', '}'])
+        {
+            ctx.err_val(
+                "/declarations/questions/chain",
+                "schema-invalid-format",
+                "schema",
+                "`/declarations/questions/chain` must contain `{factory}` and `{question}` once each and no other placeholders (`nexus_v2` `N43`)",
+            );
+        }
+    }
+
+    let factory = ctx.require_trimmed_non_empty_string(q_obj, ptr, "factory");
+
+    if let Some(mh_val) = ctx.require_field(q_obj, ptr, "min_holders") {
+        let mh_ptr = "/declarations/questions/min_holders";
+        let valid = mh_val
+            .as_i64()
+            .is_some_and(|n| (1..=MAX_CANONICAL_SIGNED_INT).contains(&n));
+        if !valid {
+            ctx.err_val(
+                mh_ptr,
+                "schema-invalid-type",
+                "schema",
+                "`/declarations/questions/min_holders` must be an integer >= 1 within RFC 8785 range (`nexus_v2` `N43`)",
+            );
+        }
+    }
+
+    if let Some(cuts_val) = q_obj.get("cuts") {
+        let cuts_ptr = "/declarations/questions/cuts";
+        if let Some(cuts) = ctx.as_trimmed_non_empty_string(cuts_val, cuts_ptr) {
+            let rest = cuts
+                .replacen("{factory}", "", 1)
+                .replacen("{capability}", "", 1)
+                .replacen("{state}", "", 1);
+            if !cuts.contains("{factory}")
+                || !cuts.contains("{capability}")
+                || !cuts.contains("{state}")
+                || rest.contains(['{', '}'])
+            {
+                ctx.err_val(
+                    cuts_ptr,
+                    "schema-invalid-format",
+                    "schema",
+                    "`/declarations/questions/cuts` must contain `{factory}`, `{capability}`, and `{state}` once each and no other placeholders (`nexus_v2` `N32b`)",
+                );
+            }
+        }
+    }
+
+    if let Some(released_val) = ctx.require_field(q_obj, ptr, "released") {
+        let rel_ptr = "/declarations/questions/released";
+        match released_val.as_array() {
+            Some(items) => {
+                for (idx, item) in items.iter().enumerate() {
+                    let ip = join_index(rel_ptr, idx);
+                    let Some(r_obj) = ctx.require_object(item, &ip) else {
+                        continue;
+                    };
+                    ctx.check_closed_keys(
+                        r_obj,
+                        &ip,
+                        &["declaration", "cases"],
+                        "schema-unknown-field",
+                        "schema",
+                    );
+                    if let Some(decl_val) = ctx.require_field(r_obj, &ip, "declaration") {
+                        let dp = join_pointer(&ip, "declaration");
+                        if let Some(decl_obj) = ctx.require_object(decl_val, &dp)
+                            && let Some(kind_val) = ctx.require_field(decl_obj, &dp, "kind")
+                        {
+                            let kp = join_pointer(&dp, "kind");
+                            match kind_val.as_str() {
+                                Some("DecisionQuestion") => {}
+                                Some(_) => ctx.err_val(
+                                    &kp,
+                                    "schema-invalid-const",
+                                    "schema",
+                                    format!(
+                                        "`{kp}` must equal `DecisionQuestion` (`nexus_v2` `N43`)"
+                                    ),
+                                ),
+                                None => ctx.err_val(
+                                    &kp,
+                                    "schema-invalid-type",
+                                    "schema",
+                                    format!("`{kp}` must be a string"),
+                                ),
+                            }
+                        }
+                    }
+                    if let Some(cases_val) = ctx.require_field(r_obj, &ip, "cases") {
+                        let cp = join_pointer(&ip, "cases");
+                        match cases_val.as_array() {
+                            Some(cases) => {
+                                for (c_idx, case_item) in cases.iter().enumerate() {
+                                    let _ = ctx.require_object(case_item, &join_index(&cp, c_idx));
+                                }
+                            }
+                            None => ctx.err_val(
+                                &cp,
+                                "schema-invalid-type",
+                                "schema",
+                                format!("`{cp}` must be a YAML sequence"),
+                            ),
+                        }
+                    }
+                }
+            }
+            None => ctx.err_val(
+                rel_ptr,
+                "schema-invalid-type",
+                "schema",
+                "`/declarations/questions/released` must be a YAML sequence",
+            ),
+        }
+    }
+
+    factory
 }
 
 fn validate_authority_section(
@@ -2907,6 +3121,7 @@ fn validate_authority_section(
                         let up = join_pointer(&ip, "units");
                         match units_val.as_array() {
                             Some(u_items) => {
+                                let mut seen_units: BTreeSet<String> = BTreeSet::new();
                                 for (u_idx, u_item) in u_items.iter().enumerate() {
                                     let uip = join_index(&up, u_idx);
                                     if let Some(u_str) =
@@ -2932,6 +3147,16 @@ fn validate_authority_section(
                                                     display_ptr(&uip)
                                                 ),
                                             );
+                                        } else if !seen_units.insert(u_str.clone()) {
+                                            ctx.err_val(
+                                                &uip,
+                                                "schema-duplicate-entry",
+                                                "schema",
+                                                format!(
+                                                    "duplicate unit id `{u_str}` in `{}` (`nexus_v2` `N42`)",
+                                                    display_ptr(&up)
+                                                ),
+                                            );
                                         }
                                     }
                                 }
@@ -2951,6 +3176,7 @@ fn validate_authority_section(
                                 for (m_idx, m_item) in m_items.iter().enumerate() {
                                     let mip = join_index(&mp, m_idx);
                                     if let Some(m_obj) = ctx.require_object(m_item, &mip) {
+                                        // Defensive guard: `nexus_v2` lowers unit scoping into `subject` as `<subject>@<unit>`.
                                         check_subject_field_no_spiffe(ctx, m_obj, &mip, "unit");
                                         if let Some(subj_val) =
                                             ctx.require_field(m_obj, &mip, "subject")
@@ -3088,6 +3314,8 @@ fn validate_authority_section(
         let up = "/declarations/authority/units";
         match units_val.as_array() {
             Some(items) => {
+                let mut seen_ids: BTreeSet<String> = BTreeSet::new();
+                let mut parent_links: Vec<(String, String, String)> = Vec::new();
                 for (idx, item) in items.iter().enumerate() {
                     let ip = join_index(up, idx);
                     let Some(obj) = ctx.require_object(item, &ip) else {
@@ -3100,6 +3328,7 @@ fn validate_authority_section(
                         "schema-unknown-field",
                         "schema",
                     );
+                    let mut valid_id: Option<String> = None;
                     if let Some(id_str) = ctx.require_trimmed_non_empty_string(obj, &ip, "id") {
                         let id_ptr = join_pointer(&ip, "id");
                         if contains_spiffe_scheme_ci(&id_str) {
@@ -3122,6 +3351,17 @@ fn validate_authority_section(
                                     display_ptr(&id_ptr)
                                 ),
                             );
+                        } else if !seen_ids.insert(id_str.clone()) {
+                            ctx.err_val(
+                                &id_ptr,
+                                "authority-duplicate-unit",
+                                "W6",
+                                format!(
+                                    "duplicate organizational unit id `{id_str}` in `/declarations/authority/units` (`nexus_v2` `N42`)"
+                                ),
+                            );
+                        } else {
+                            valid_id = Some(id_str);
                         }
                     }
                     if let Some(parent_val) = obj.get("parent") {
@@ -3149,6 +3389,8 @@ fn validate_authority_section(
                                         display_ptr(&parent_ptr)
                                     ),
                                 );
+                            } else if let Some(ref unit_id) = valid_id {
+                                parent_links.push((unit_id.clone(), parent_str, parent_ptr));
                             }
                         }
                     }
@@ -3189,6 +3431,42 @@ fn validate_authority_section(
                                 }
                             }
                         }
+                    }
+                }
+                let mut parent_map: BTreeMap<&str, &str> = BTreeMap::new();
+                for (unit_id, parent_id, parent_ptr) in &parent_links {
+                    if !seen_ids.contains(parent_id) {
+                        ctx.err_val(
+                            parent_ptr,
+                            "authority-unknown-unit",
+                            "W6",
+                            format!(
+                                "`{}` references undeclared parent unit `{parent_id}` (`nexus_v2` `N42`)",
+                                display_ptr(parent_ptr)
+                            ),
+                        );
+                    } else {
+                        parent_map.insert(unit_id.as_str(), parent_id.as_str());
+                    }
+                }
+                for (unit_id, _, parent_ptr) in &parent_links {
+                    let mut at = unit_id.as_str();
+                    let mut steps = 0usize;
+                    while let Some(&next) = parent_map.get(at) {
+                        steps = steps.saturating_add(1);
+                        if steps > seen_ids.len() {
+                            ctx.err_val(
+                                parent_ptr,
+                                "authority-unit-cycle",
+                                "W6",
+                                format!(
+                                    "`{}` participates in an organizational unit parent cycle (`nexus_v2` `N42`)",
+                                    display_ptr(parent_ptr)
+                                ),
+                            );
+                            break;
+                        }
+                        at = next;
                     }
                 }
             }

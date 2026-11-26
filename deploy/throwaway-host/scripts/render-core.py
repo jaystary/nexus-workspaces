@@ -71,6 +71,7 @@ FACTORY_CALLS = frozenset(
         "stream-open",
         "stream-quiesce",
         "stream-resume",
+        "usage-export",
     }
 )
 FACTORY_TASK_CALLS = frozenset({"budget", "budgets", "usage-append"})
@@ -140,6 +141,7 @@ FORBIDDEN_LAYER2_DECL_KEYS = frozenset(
         "adapters",
         "duties",
         "inbound",
+        "questions",
         "views",
         "principles",
     }
