@@ -22,7 +22,7 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::{MicroTime, ObjectMeta};
 use k8s_openapi::jiff::Timestamp;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{Notify, oneshot, watch};
 use tokio::task::JoinHandle;
 use workspace_controller::gate::{FailClosedPreGateHook, PrGatePipeline, stop_webhook_server};
 use workspace_controller::git::{
@@ -208,10 +208,12 @@ impl LoopTracker {
                 impl Drop for ActiveDropGuard {
                     fn drop(&mut self) {
                         self.0.fetch_sub(1, Ordering::SeqCst);
+                        note_change();
                     }
                 }
                 t.starts.fetch_add(1, Ordering::SeqCst);
                 t.active.fetch_add(1, Ordering::SeqCst);
+                note_change();
                 let _active_guard = ActiveDropGuard(Arc::clone(&t.active));
                 while !*stop_rx.borrow() {
                     if stop_rx.changed().await.is_err() {
@@ -235,6 +237,7 @@ impl LeaderWorker for TrackedLeaderWorker {
         tokio::spawn(async move {
             t.starts.fetch_add(1, Ordering::SeqCst);
             t.active.fetch_add(1, Ordering::SeqCst);
+            note_change();
             while !*cancel_rx.borrow() {
                 if cancel_rx.changed().await.is_err() {
                     break;
@@ -242,6 +245,7 @@ impl LeaderWorker for TrackedLeaderWorker {
             }
             t.active.fetch_sub(1, Ordering::SeqCst);
             t.stops.fetch_add(1, Ordering::SeqCst);
+            note_change();
         })
     }
 }
@@ -371,15 +375,49 @@ async fn http_post_signed_webhook(
     (status, resp_body)
 }
 
-async fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if pred() {
-            return true;
+/// Woken on every change of a loop counter, so a wait follows the event instead of a wall-clock
+/// deadline that a loaded machine can miss (#134).
+static LOOP_CHANGED: Notify = Notify::const_new();
+
+fn note_change() {
+    LOOP_CHANGED.notify_waiters();
+}
+
+/// Hang guard only, far above any loaded run; the wait itself returns on the event (#134).
+const WAIT_BOUND: Duration = Duration::from_secs(60);
+
+/// Returns once `pred` holds, re-checked on every [`note_change`]; panics with `what` and the
+/// counters from `state` if it does not hold within [`WAIT_BOUND`].
+async fn wait_for(what: &str, mut pred: impl FnMut() -> bool, state: impl Fn() -> String) {
+    let waited = tokio::time::timeout(WAIT_BOUND, async {
+        loop {
+            let changed = LOOP_CHANGED.notified();
+            tokio::pin!(changed);
+            // Register before checking, so a change between the check and the await is not lost.
+            changed.as_mut().enable();
+            if pred() {
+                return;
+            }
+            changed.await;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    pred()
+    })
+    .await;
+    assert!(waited.is_ok(), "{what} ({})", state());
+}
+
+fn counts(trackers: &[&LoopTracker]) -> String {
+    trackers
+        .iter()
+        .map(|t| {
+            format!(
+                "starts={}, stops={}, active={}",
+                t.starts(),
+                t.stops(),
+                t.active()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 #[test]
@@ -915,16 +953,13 @@ async fn standalone_serve_boots_with_zero_kernel_config_handles_webhook_and_drai
     });
 
     let probe_addr = bound_rx.await.unwrap();
-    assert!(
-        wait_until(Duration::from_secs(3), || {
-            ws5_delivery.active() == 1
-                && ws6_identity.active() == 1
-                && ws7_rbac.active() == 1
-                && ws7_lifecycle.active() == 1
-        })
-        .await,
-        "all 4 standalone leader loops must start upon acquiring Lease"
-    );
+    let standalone_trackers = [&ws5_delivery, &ws6_identity, &ws7_rbac, &ws7_lifecycle];
+    wait_for(
+        "all 4 standalone leader loops must start upon acquiring Lease",
+        || standalone_trackers.iter().all(|t| t.active() == 1),
+        || counts(&standalone_trackers),
+    )
+    .await;
     let (hz_status, _) = http_get_status_and_body(probe_addr, "/healthz").await;
     let (rz_status, rz_body) = http_get_status_and_body(probe_addr, "/readyz").await;
     assert_eq!(hz_status, 200);
@@ -1036,13 +1071,12 @@ async fn full_six_loop_serve_boots_steps_down_reacquires_and_drains_cleanly() {
     let probe_addr = bound_rx.await.unwrap();
 
     // 1. All 6 leader loops start on leadership acquisition.
-    assert!(
-        wait_until(Duration::from_secs(3), || {
-            all_trackers.iter().all(|t| t.active() == 1)
-        })
-        .await,
-        "all 6 leader loops must start when Lease is acquired"
-    );
+    wait_for(
+        "all 6 leader loops must start when Lease is acquired",
+        || all_trackers.iter().all(|t| t.active() == 1),
+        || counts(&all_trackers),
+    )
+    .await;
     let (rz1_status, rz1_body) = http_get_status_and_body(probe_addr, "/readyz").await;
     assert_eq!(rz1_status, 200);
     assert!(rz1_body.contains("\"leader\":true"), "body={rz1_body}");
@@ -1060,15 +1094,16 @@ async fn full_six_loop_serve_boots_steps_down_reacquires_and_drains_cleanly() {
     //    standby `/readyz` clears the leader-scoped metering auth degradation so RollingUpdate
     //    never deadlocks while `/metrics` preserves the cumulative error counter.
     store.hijack_holder("other-replica-1");
-    assert!(
-        wait_until(Duration::from_secs(4), || {
+    wait_for(
+        "all 6 leader loops must cancel cleanly upon leadership loss",
+        || {
             all_trackers
                 .iter()
                 .all(|t| t.active() == 0 && t.stops() == 1)
-        })
-        .await,
-        "all 6 leader loops must cancel cleanly upon leadership loss"
-    );
+        },
+        || counts(&all_trackers),
+    )
+    .await;
     let (rz2_status, rz2_body) = http_get_status_and_body(probe_addr, "/readyz").await;
     assert_eq!(rz2_status, 200);
     assert!(rz2_body.contains("\"leader\":false"), "body={rz2_body}");
@@ -1079,15 +1114,16 @@ async fn full_six_loop_serve_boots_steps_down_reacquires_and_drains_cleanly() {
 
     // 3. Once the competing Lease holder releases, all 6 leader loops restart cleanly.
     store.release_holder();
-    assert!(
-        wait_until(Duration::from_secs(4), || {
+    wait_for(
+        "all 6 leader loops must respawn upon re-acquiring leadership",
+        || {
             all_trackers
                 .iter()
                 .all(|t| t.active() == 1 && t.starts() == 2)
-        })
-        .await,
-        "all 6 leader loops must respawn upon re-acquiring leadership"
-    );
+        },
+        || counts(&all_trackers),
+    )
+    .await;
     let (rz3_status, rz3_body) = http_get_status_and_body(probe_addr, "/readyz").await;
     assert_eq!(rz3_status, 200);
     assert!(rz3_body.contains("\"leader\":true"), "body={rz3_body}");
@@ -1267,22 +1303,36 @@ async fn early_child_exit_while_leader_cancels_siblings_and_respawns_on_next_ren
 
     let attempts_clone = Arc::clone(&transient_attempts);
     let active_clone = Arc::clone(&transient_active);
+    let first_sibling = sibling.clone();
     let transient_spawner: LeaderTaskSpawner = Box::new(move |mut stop_rx| {
         let attempts = Arc::clone(&attempts_clone);
         let active = Arc::clone(&active_clone);
         let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+        note_change();
         if attempt == 0 {
-            // Simulate a transient spawn failure returning an immediately-exiting task (N2).
-            tokio::spawn(async {})
+            // Simulate a transient spawn failure: a task that exits early (N2). It exits only once
+            // the first sibling runs; otherwise the supervisor may abort that sibling before its
+            // first poll and it never counts as started (the failure of #134).
+            let sibling = first_sibling.clone();
+            tokio::spawn(async move {
+                wait_for(
+                    "first sibling must start before the transient child exits",
+                    || sibling.starts() >= 1,
+                    || counts(&[&sibling]),
+                )
+                .await;
+            })
         } else {
             tokio::spawn(async move {
                 active.fetch_add(1, Ordering::SeqCst);
+                note_change();
                 while !*stop_rx.borrow() {
                     if stop_rx.changed().await.is_err() {
                         break;
                     }
                 }
                 active.fetch_sub(1, Ordering::SeqCst);
+                note_change();
             })
         }
     });
@@ -1304,22 +1354,27 @@ async fn early_child_exit_while_leader_cancels_siblings_and_respawns_on_next_ren
         .await
     });
 
-    // On attempt 0, the transient child exits immediately -> supervisor aborts sibling cleanly
+    // On attempt 0, the transient child exits early -> supervisor aborts the running sibling cleanly
     // and `ensure_leader_task_started` respawns the entire leader set on the next renewal tick!
-    assert!(
-        wait_until(Duration::from_secs(4), || {
+    wait_for(
+        "early child exit while leader must cancel siblings and respawn full set on next renewal",
+        || {
             transient_attempts.load(Ordering::SeqCst) >= 2
                 && transient_active.load(Ordering::SeqCst) == 1
                 && sibling.starts() >= 2
                 && sibling.active() == 1
-        })
-        .await,
-        "early child exit while leader must cancel siblings and respawn full set on next renewal (attempts={}, transient_active={}, sibling_starts={}, sibling_active={})",
-        transient_attempts.load(Ordering::SeqCst),
-        transient_active.load(Ordering::SeqCst),
-        sibling.starts(),
-        sibling.active(),
-    );
+        },
+        || {
+            format!(
+                "attempts={}, transient_active={}, sibling_starts={}, sibling_active={}",
+                transient_attempts.load(Ordering::SeqCst),
+                transient_active.load(Ordering::SeqCst),
+                sibling.starts(),
+                sibling.active(),
+            )
+        },
+    )
+    .await;
 
     let _ = shutdown_tx.send(());
     serve_task.await.unwrap().unwrap();
