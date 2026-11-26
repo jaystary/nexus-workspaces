@@ -188,9 +188,21 @@ def build_webhook_payload(
 
 
 def build_branch_protection_payload(
-    *, branch: str, status_context: str
+    *,
+    branch: str,
+    status_context: str,
+    extra_status_contexts: Sequence[str] = (),
 ) -> dict[str, Any]:
-    """Builds the complete Forgejo branch protection rule payload enforcing check + gate + up-to-date branch (including admins)."""
+    """Builds the complete Forgejo branch protection rule payload enforcing check + gate (+ optional extra contexts) + up-to-date branch (including admins)."""
+    contexts: list[str] = [f"{status_context}/check", f"{status_context}/gate"]
+    for raw_ctx in extra_status_contexts:
+        ctx = raw_ctx.strip()
+        if not ctx:
+            continue
+        if not STATUS_CONTEXT_RE.fullmatch(ctx):
+            raise ValueError(f"invalid extra status context {ctx!r}")
+        if ctx not in contexts:
+            contexts.append(ctx)
     return {
         "rule_name": branch,
         "apply_to_admins": True,
@@ -203,10 +215,7 @@ def build_branch_protection_payload(
         "merge_whitelist_usernames": [],
         "merge_whitelist_teams": [],
         "enable_status_check": True,
-        "status_check_contexts": [
-            f"{status_context}/check",
-            f"{status_context}/gate",
-        ],
+        "status_check_contexts": contexts,
         "required_approvals": 0,
         "enable_approvals_whitelist": False,
         "approvals_whitelist_username": [],
@@ -274,12 +283,20 @@ def reconcile_branch_protection(
     repo_slug: str,
     branch: str,
     status_context: str,
+    extra_status_contexts: Sequence[str] = (),
 ) -> str:
     """Idempotently creates or recreates Forgejo branch protection on `branch`.
 
-    Deletes and recreates any existing rule for `branch` so stale fields (such as
-    `enable_merge_whitelist` or `apply_to_admins: false`) cannot survive across re-runs.
+    Validates and builds the target payload BEFORE touching Forgejo so an invalid context can
+    never delete an existing branch protection rule and leave `branch` unprotected. Deletes and
+    recreates any existing rule for `branch` so stale fields (such as `enable_merge_whitelist`
+    or `apply_to_admins: false`) cannot survive across re-runs.
     """
+    payload = build_branch_protection_payload(
+        branch=branch,
+        status_context=status_context,
+        extra_status_contexts=extra_status_contexts,
+    )
     bp_path = f"/api/v1/repos/{repo_slug}/branch_protections"
     status, existing = api.request("GET", bp_path)
     if status != 200 or not isinstance(existing, list):
@@ -300,7 +317,6 @@ def reconcile_branch_protection(
         if d_status not in (200, 204):
             raise RuntimeError(f"DELETE {del_path} failed with HTTP {d_status}")
 
-    payload = build_branch_protection_payload(branch=branch, status_context=status_context)
     c_status, _ = api.request("POST", bp_path, payload)
     if c_status not in (200, 201):
         raise RuntimeError(f"POST {bp_path} failed with HTTP {c_status}")
@@ -330,6 +346,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--webhook-secret-file", required=True, type=Path)
     parser.add_argument("--token-file", required=True, type=Path)
     parser.add_argument("--status-context", default="workspace")
+    parser.add_argument(
+        "--extra-status-context",
+        action="append",
+        default=[],
+        help="Additional required commit status context(s) (repeatable or comma-separated, e.g. bind/drift)",
+    )
     parser.add_argument("--forgejo-url", default="", help="Direct Forgejo base URL (e.g. https://forgejo:3000)")
     parser.add_argument("--connect-host", default="127.0.0.1")
     parser.add_argument("--connect-port", type=int, default=0)
@@ -382,15 +404,28 @@ def main(argv: Sequence[str] | None = None) -> int:
         webhook_url=args.webhook_url,
         secret=secret,
     )
+    extra_contexts: list[str] = []
+    for raw_spec in args.extra_status_context:
+        for tok in raw_spec.split(","):
+            ctx = tok.strip()
+            if ctx and ctx not in extra_contexts:
+                extra_contexts.append(ctx)
+
     bp_action = reconcile_branch_protection(
         client,
         repo_slug=args.repo,
         branch=args.branch,
         status_context=args.status_context,
+        extra_status_contexts=extra_contexts,
     )
+    all_contexts = build_branch_protection_payload(
+        branch=args.branch,
+        status_context=args.status_context,
+        extra_status_contexts=extra_contexts,
+    )["status_check_contexts"]
     print(
         f"forgejo {args.repo}: webhook {hook_action} ({args.webhook_url}), "
-        f"branch protection {bp_action} ({args.branch}: {args.status_context}/check, {args.status_context}/gate)"
+        f"branch protection {bp_action} ({args.branch}: {', '.join(all_contexts)})"
     )
     return 0
 

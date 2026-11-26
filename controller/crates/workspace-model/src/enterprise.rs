@@ -235,6 +235,37 @@ pub struct KernelAdapterSpec {
     pub id: String,
 }
 
+/// Confined read-only mount prefix for `wasm-core/1` capability modules (`SPEC.md` §8.4).
+pub const WASM_MODULES_MOUNT_PREFIX: &str = "/var/run/nexus/modules/";
+
+/// Maximum byte length of a confined `wasm-core/1` module basename (`<name>.wasm`).
+pub const MAX_WASM_MODULE_BASENAME_LEN: usize = 128;
+
+/// Returns `true` iff `raw` matches `^/var/run/nexus/modules/[a-z0-9][a-z0-9._-]*\.wasm$` with
+/// no `..`, no nested path separators, and basename length `<= MAX_WASM_MODULE_BASENAME_LEN`.
+#[must_use]
+pub fn is_valid_confined_wasm_module_path(raw: &str) -> bool {
+    let Some(basename) = raw.strip_prefix(WASM_MODULES_MOUNT_PREFIX) else {
+        return false;
+    };
+    if basename.len() > MAX_WASM_MODULE_BASENAME_LEN || basename.contains("..") {
+        return false;
+    }
+    let Some(stem) = basename.strip_suffix(".wasm") else {
+        return false;
+    };
+    let bytes = stem.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 /// Validates `<enterprise>` filename stem (RFC 1035 DNS label, 1..=63 characters, `SPEC.md` §8.4).
 #[must_use]
 pub fn is_valid_enterprise_name(stem: &str) -> bool {
@@ -1382,7 +1413,9 @@ fn validate_enterprise_stream_map(
 ///   `spiffe://` exclusion across all subject fields, unique non-empty optional `accounts[].forge`,
 ///   extracted `accounts[].memberships[].subject` entries for cross-file two-spelling validation,
 ///   exact RFC 8785 canonical JSON serializability, and `<= 786,423` bytes cap on `head`.
-/// - `declarations.capabilities[]`: `carrier == "dispatch/1"`, no `module` key, and path-spelled
+/// - `declarations.capabilities[]`: `carrier == "dispatch/1"` with no `module` key, OR
+///   `carrier == "wasm-core/1"` with a required confined `module` path under
+///   `/var/run/nexus/modules/<safe-basename>.wasm` (no `..` or nested slashes), plus path-spelled
 ///   `<groupScheme>` roles on `consent.roles[]` and `ask` `roles[]` (refusing `group:` and
 ///   `spiffe://`).
 /// - `declarations.new_runs`: deeply zero `null`s, YAML mapping `{ <capability>: <version> }` of
@@ -1567,22 +1600,49 @@ pub fn validate_kernel_generated_value(
                                 .or_insert_with(|| ip.clone());
                         }
                     }
-                    if cap_obj.contains_key("module") {
-                        ctx.err_key(
-                            &join_pointer(&ip, "module"),
-                            "kernel-capability-module-forbidden",
-                            "W6",
-                            "`declarations.capabilities[].module` is forbidden until a digest-verified artifact contract exists (`SPEC.md` §8.4)",
-                        );
-                    }
                     match cap_obj.get("carrier").and_then(Value::as_str) {
-                        Some("dispatch/1") => {}
-                        _ => ctx.err_val(
-                            &join_pointer(&ip, "carrier"),
-                            "kernel-capability-invalid-carrier",
-                            "W6",
-                            "`declarations.capabilities[].carrier` must equal `dispatch/1` (`SPEC.md` §8.4)",
-                        ),
+                        Some("dispatch/1") => {
+                            if cap_obj.contains_key("module") {
+                                ctx.err_key(
+                                    &join_pointer(&ip, "module"),
+                                    "kernel-capability-module-forbidden",
+                                    "W6",
+                                    "`declarations.capabilities[].module` is forbidden on `dispatch/1` capabilities (`SPEC.md` §8.4)",
+                                );
+                            }
+                        }
+                        Some("wasm-core/1") => match cap_obj.get("module") {
+                            None => ctx.err_key(
+                                &ip,
+                                "kernel-capability-module-missing",
+                                "W6",
+                                "`declarations.capabilities[].module` is required for `wasm-core/1` capabilities and must lie under `/var/run/nexus/modules/` (`SPEC.md` §8.4)",
+                            ),
+                            Some(Value::String(path))
+                                if is_valid_confined_wasm_module_path(path) => {}
+                            Some(_) => ctx.err_val(
+                                &join_pointer(&ip, "module"),
+                                "kernel-capability-module-invalid",
+                                "W6",
+                                "`declarations.capabilities[].module` must match `^/var/run/nexus/modules/[a-z0-9][a-z0-9._-]*\\.wasm$` with no `..` or nested path (`SPEC.md` §8.4)",
+                            ),
+                        },
+                        _ => {
+                            if cap_obj.contains_key("module") {
+                                ctx.err_key(
+                                    &join_pointer(&ip, "module"),
+                                    "kernel-capability-module-forbidden",
+                                    "W6",
+                                    "`declarations.capabilities[].module` is only admitted on `wasm-core/1` capabilities (`SPEC.md` §8.4)",
+                                );
+                            }
+                            ctx.err_val(
+                                &join_pointer(&ip, "carrier"),
+                                "kernel-capability-invalid-carrier",
+                                "W6",
+                                "`declarations.capabilities[].carrier` must be `dispatch/1` or `wasm-core/1` (`SPEC.md` §8.4)",
+                            );
+                        }
                     }
                     collect_capability_token_roles(
                         &mut ctx,

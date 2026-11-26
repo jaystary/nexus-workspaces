@@ -90,7 +90,7 @@ impl Drop for ChildGuard {
 }
 
 // ---------------------------------------------------------------------------
-// Test 1: Pinned `nexus_v2` `84a131fe` (chart `0.2.2`) `openapi.json` + controller calls
+// Test 1: Pinned `nexus_v2` `e91d8e06` (chart `0.2.3`) `openapi.json` + controller calls
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -99,11 +99,11 @@ fn kernel_pin_and_gate_openapi_subset_match_serialized_dtos() {
     let pin: Value = serde_json::from_str(&pin_raw).unwrap();
     assert_eq!(
         pin["commit"].as_str(),
-        Some("84a131fefdb4e421f5f71ba495c3fcd6a28383c1")
+        Some("e91d8e064203493dc288b13484c86234a773a49c")
     );
-    assert_eq!(pin["short_commit"].as_str(), Some("84a131fe"));
-    assert_eq!(pin["pr"].as_u64(), Some(250));
-    assert_eq!(pin["chart"]["version"].as_str(), Some("0.2.2"));
+    assert_eq!(pin["short_commit"].as_str(), Some("e91d8e06"));
+    assert_eq!(pin["pr"].as_u64(), Some(259));
+    assert_eq!(pin["chart"]["version"].as_str(), Some("0.2.3"));
     assert_eq!(pin["openapi"]["routes_count"].as_u64(), Some(47));
     assert_eq!(
         pin["openapi"]["sha256"].as_str(),

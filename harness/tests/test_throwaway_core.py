@@ -354,18 +354,18 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
 
     def test_kernel_values_satisfies_nexus_v2_schema_and_contract(self) -> None:
         kv = self.kernel_vals
-        # Vendored values.schema.json checksum matches kernel-pin.json (`84a131fe`, chart `0.2.2`).
+        # Vendored values.schema.json checksum matches kernel-pin.json (`e91d8e06`, chart `0.2.3`).
         schema_sha = hashlib.sha256(KERNEL_VALUES_SCHEMA_FILE.read_bytes()).hexdigest()
         self.assertEqual(
             schema_sha,
             self.kernel_pin["chart"]["values_schema_sha256"],
             "fixtures/kernel-contract/kernel-values.schema.json SHA-256 drifted from kernel-pin.json",
         )
-        self.assertEqual(self.kernel_pin["short_commit"], "84a131fe")
+        self.assertEqual(self.kernel_pin["short_commit"], "e91d8e06")
         self.assertEqual(
-            self.kernel_pin["commit"], "84a131fefdb4e421f5f71ba495c3fcd6a28383c1"
+            self.kernel_pin["commit"], "e91d8e064203493dc288b13484c86234a773a49c"
         )
-        self.assertEqual(self.kernel_pin["chart"]["version"], "0.2.2")
+        self.assertEqual(self.kernel_pin["chart"]["version"], "0.2.3")
 
         # Layer-2 `kernel-values.yaml` omits Layer-1 enterprise keys (`streams`,
         # `declarations.authority`, `declarations.calls`) so Argo CD valuesObject never
@@ -394,6 +394,7 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
             "objectStore",
             "edgeKeys",
             "telemetry",
+            "modules",
             "callers",
             "egress",
         }
@@ -416,6 +417,7 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
             "secrets",
             "spire",
             "edgeKeys",
+            "modules",
             "callers",
             "egress",
         }
@@ -448,6 +450,7 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
         self.assertEqual(kv["topologySpreadConstraints"], [])
         self.assertIs(kv["edgeKeys"]["otherOrigin"], False)
         self.assertEqual(kv["secrets"]["viewsKey"], "")
+        self.assertEqual(kv["modules"], {"configMaps": []})
         self.assertIn("preStopSeconds", kv["shutdown"])
         self.assertIn("drainMs", kv["shutdown"])
 
@@ -506,6 +509,7 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
                 "host-memory": "mib-s",
                 "host-storage": "gib-h",
                 "host-node": "node-s",
+                "tokens": "token",
             },
         )
 
@@ -714,7 +718,9 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
             f"spiffe://{kv_inst['trustDomain']}/{kv_inst['controller']}",
         )
         ws_usage = {v["name"]: v["unit"] for v in ws_core["usageKinds"].values()}
-        self.assertEqual(ws_usage, kv_inst["usageKinds"])
+        for k, v in ws_usage.items():
+            self.assertEqual(kv_inst["usageKinds"].get(k), v)
+        self.assertEqual(kv_inst["usageKinds"].get("tokens"), "token")
 
         # W1 (SPEC.md §8.5): exact {name, port} set parity between throwaway kernel-values.yaml
         # egress.adapters (sole throwaway-host writer) and installation-kernel.yaml core.adapters.declared.
@@ -992,6 +998,7 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
             "input": "evil-input-override",
             "image": "evil.example.invalid/kernel@" + ZERO_DIGEST,
             "edgeKeys": {"otherOrigin": True},
+            "modules": {"configMaps": ["evil-module-cm"]},
             "installationCalls": [],
         }
         merged_01 = _helm_coalesce_tables(KERNEL_CHART_LAYER0_DEFAULTS, synthetic_layer1)
@@ -1019,6 +1026,7 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
         self.assertEqual(merged_012["input"], "")
         self.assertEqual(merged_012["image"], vals_harbor["image"])
         self.assertIs(merged_012["edgeKeys"]["otherOrigin"], False)
+        self.assertEqual(merged_012["modules"], {"configMaps": []})
         self.assertEqual(merged_012["installationCalls"], vals_harbor["installationCalls"])
         self.assertEqual(merged_012["declarations"]["gate"], vals_harbor["declarations"]["gate"])
         self.assertEqual(merged_012["declarations"]["publish"], vals_harbor["declarations"]["publish"])
@@ -2389,6 +2397,347 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
         self.assertIn('FORGEJO_ADMIN_TOKEN_FILE="${THROWAWAY_FORGEJO_ADMIN_TOKEN_FILE:-}"', core_up_text)
         self.assertNotIn("FORGEJO_ADMIN_TOKEN_FILE=\"${THROWAWAY_FORGEJO_ADMIN_TOKEN_FILE:-${CONTROLLER_GIT_TOKEN_FILE}}\"", core_up_text)
         self.assertIn("WARNING: [8/8] Skipping Forgejo webhook and branch protection", core_up_text)
+
+        # Optional extra status contexts (e.g. bind/drift) are appended cleanly and fail closed on invalid syntax.
+        bp_extra = cfg_mod.build_branch_protection_payload(
+            branch="main",
+            status_context="workspace",
+            extra_status_contexts=["bind/drift", "workspace/check", "bind/drift"],
+        )
+        self.assertEqual(
+            bp_extra["status_check_contexts"],
+            ["workspace/check", "workspace/gate", "bind/drift"],
+        )
+        with self.assertRaisesRegex(ValueError, "invalid extra status context"):
+            cfg_mod.build_branch_protection_payload(
+                branch="main",
+                status_context="workspace",
+                extra_status_contexts=["bad context with space"],
+            )
+        # Reconcile MUST fail BEFORE calling GET/DELETE so invalid extra contexts never delete existing protection.
+        calls_before = len(api.calls)
+        with self.assertRaisesRegex(ValueError, "invalid extra status context"):
+            cfg_mod.reconcile_branch_protection(
+                api,
+                repo_slug="harbor/declarations",
+                branch="main",
+                status_context="workspace",
+                extra_status_contexts=["bad context with space"],
+            )
+        self.assertEqual(len(api.calls), calls_before)
+        self.assertEqual(len(api.bps), 1)
+
+    def test_extra_rule_release_keys_merge_and_fail_closed(self) -> None:
+        render_mod = _load_render_core_module()
+        pub_a = "11" * 32
+        pub_b = "22" * 32
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            f1 = td_path / "trust-binding.json"
+            f1.write_text(
+                json.dumps(
+                    {
+                        "schema": "herkunft-trust/v1",
+                        "keys": [
+                            {
+                                "id": "key:regelautor/team-a-1",
+                                "scheme": "ed25519",
+                                "public": pub_a,
+                                "ownerRole": "regelautor",
+                                "kinds": ["rule-release"],
+                                "from": "2026-01-01T00:00:00Z",
+                                "until": "2028-01-01T00:00:00Z",
+                                "synthetic": True,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            f2 = td_path / "stage3-key.json"
+            f2.write_text(
+                json.dumps(
+                    {
+                        "schema": "herkunft-trust/v1",
+                        "keys": [
+                            {
+                                "id": "key:regelautor/team-b-1",
+                                "scheme": "ed25519",
+                                "public": pub_b,
+                                "kinds": ["rule-release"],
+                                "from": "2026-01-01T00:00:00Z",
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            loaded = render_mod.load_extra_keys([f1, f2])
+            self.assertEqual(len(loaded), 2)
+            # Non-CellKeyList metadata (ownerRole, synthetic) is stripped cleanly.
+            self.assertEqual(
+                set(loaded[0].keys()),
+                {"from", "id", "kinds", "public", "scheme", "until"},
+            )
+            self.assertEqual(
+                set(loaded[1].keys()),
+                {"from", "id", "kinds", "public", "scheme"},
+            )
+
+            _, vo, _, key_list_bytes = render_mod.build_core_artifacts(
+                base_kernel_values=self.kernel_vals,
+                base_installation_doc=self.inst_doc,
+                pub_hex=TEST_PUB_HEX,
+                chart_digest=TEST_CHART_DIGEST,
+                controller_digest=TEST_CTRL_DIGEST,
+                boundary_chart_digest=TEST_BOUNDARY_CHART_DIGEST,
+                vcluster_chart_digest=TEST_VCLUSTER_CHART_DIGEST,
+                vcluster_ring1_chart_digest=TEST_VCLUSTER_RING1_CHART_DIGEST,
+                extra_keys=loaded,
+            )
+            kblock = vo["declarations"]["keys"]
+            self.assertEqual(len(kblock["list"]["keys"]), 3)
+            self.assertEqual(
+                [k["id"] for k in kblock["list"]["keys"]],
+                ["node-1", "key:regelautor/team-a-1", "key:regelautor/team-b-1"],
+            )
+            self.assertEqual(
+                kblock["digest"],
+                "sha256:" + hashlib.sha256(key_list_bytes).hexdigest(),
+            )
+            self.assertEqual(json.loads(key_list_bytes.decode("utf-8")), kblock["list"])
+
+            # Duplicate key ID across files fails closed.
+            with self.assertRaisesRegex(ValueError, "duplicate extra key id"):
+                render_mod.load_extra_keys([f1, f1])
+
+            # Duplicate JSON object keys fail closed.
+            dup_json = td_path / "dup-json.json"
+            dup_json.write_text(
+                f'{{"id":"key:regelautor/dup","id":"key:regelautor/dup2","scheme":"ed25519","public":"{pub_a}","kinds":["rule-release"],"from":"2026-01-01T00:00:00Z"}}',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "duplicate JSON key"):
+                render_mod.load_extra_keys([dup_json])
+
+            # Explicit `until: null`, invalid calendar date, and `until <= from` fail closed.
+            for fname, body, pat in (
+                (
+                    "null-until.json",
+                    {"id": "key:regelautor/null-u", "scheme": "ed25519", "public": pub_a, "kinds": ["rule-release"], "from": "2026-01-01T00:00:00Z", "until": None},
+                    "must not be null",
+                ),
+                (
+                    "bad-cal.json",
+                    {"id": "key:regelautor/bad-cal", "scheme": "ed25519", "public": pub_a, "kinds": ["rule-release"], "from": "2026-02-30T00:00:00Z"},
+                    "valid calendar RFC 3339",
+                ),
+                (
+                    "inverted.json",
+                    {"id": "key:regelautor/inv", "scheme": "ed25519", "public": pub_a, "kinds": ["rule-release"], "from": "2026-06-01T00:00:00Z", "until": "2026-06-01T00:00:00Z"},
+                    "strictly later than from",
+                ),
+            ):
+                p = td_path / fname
+                p.write_text(json.dumps(body), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, pat):
+                    render_mod.load_extra_keys([p])
+
+        # Fail-closed rejections: colliding with node-1, non-rule-release kind, example-*, bad hex, >64 keys.
+        for bad_keys, err_pat in (
+            (
+                [
+                    {
+                        "id": "node-1",
+                        "scheme": "ed25519",
+                        "public": pub_a,
+                        "kinds": ["rule-release"],
+                        "from": "2026-01-01T00:00:00Z",
+                    }
+                ],
+                "collides with existing key id",
+            ),
+            (
+                [
+                    {
+                        "id": "key:regelautor/bad-kind",
+                        "scheme": "ed25519",
+                        "public": pub_a,
+                        "kinds": ["gate"],
+                        "from": "2026-01-01T00:00:00Z",
+                    }
+                ],
+                r"kinds must equal \['rule-release'\]",
+            ),
+            (
+                [
+                    {
+                        "id": "example-key",
+                        "scheme": "ed25519",
+                        "public": pub_a,
+                        "kinds": ["rule-release"],
+                        "from": "2026-01-01T00:00:00Z",
+                    }
+                ],
+                "example-",
+            ),
+            (
+                [
+                    {
+                        "id": "key:regelautor/bad-hex",
+                        "scheme": "ed25519",
+                        "public": "not-hex",
+                        "kinds": ["rule-release"],
+                        "from": "2026-01-01T00:00:00Z",
+                    }
+                ],
+                "64 lowercase hex",
+            ),
+            (
+                [
+                    {
+                        "id": f"key:regelautor/overflow-{i}",
+                        "scheme": "ed25519",
+                        "public": f"{i:064x}",
+                        "kinds": ["rule-release"],
+                        "from": "2026-01-01T00:00:00Z",
+                    }
+                    for i in range(64)
+                ],
+                "exceeding max 64",
+            ),
+        ):
+            with self.assertRaisesRegex(ValueError, err_pat):
+                render_mod.build_core_artifacts(
+                    base_kernel_values=self.kernel_vals,
+                    base_installation_doc=self.inst_doc,
+                    pub_hex=TEST_PUB_HEX,
+                    chart_digest=TEST_CHART_DIGEST,
+                    controller_digest=TEST_CTRL_DIGEST,
+                    boundary_chart_digest=TEST_BOUNDARY_CHART_DIGEST,
+                    vcluster_chart_digest=TEST_VCLUSTER_CHART_DIGEST,
+                    vcluster_ring1_chart_digest=TEST_VCLUSTER_RING1_CHART_DIGEST,
+                    extra_keys=bad_keys,
+                )
+
+    def test_makefile_exports_all_throwaway_acceptance_variables(self) -> None:
+        mk = MAKEFILE.read_text(encoding="utf-8")
+        for var in (
+            "THROWAWAY_GATE_RULES_FILE",
+            "THROWAWAY_EXTRA_KEYS_FILE",
+            "THROWAWAY_MODULES_DIR",
+            "THROWAWAY_FORGEJO_ADMIN_TOKEN_FILE",
+            "THROWAWAY_CONFIGURE_FORGEJO_HOOKS",
+            "THROWAWAY_GIT_STATUS_CONTEXT",
+            "THROWAWAY_EXTRA_STATUS_CONTEXTS",
+        ):
+            self.assertIn(f"export {var}", mk, f"Makefile must export {var}")
+
+    def test_wasm_module_configmaps_sharding_schema_and_fail_closed(self) -> None:
+        render_mod = _load_render_core_module()
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            mod_dir = td_path / "mods"
+            mod_dir.mkdir()
+            # Two 400 KiB valid wasm headers -> must split across 2 deterministic ConfigMaps (<= 700 KiB each).
+            payload_a = b"\x00asm\x01\x00\x00\x00" + (b"a" * (400 * 1024))
+            payload_b = b"\x00asm\x01\x00\x00\x00" + (b"b" * (400 * 1024))
+            payload_c = b"\x00asm\x01\x00\x00\x00" + (b"c" * 1024)
+            (mod_dir / "alpha-1.0.0.wasm").write_bytes(payload_a)
+            (mod_dir / "beta-2.0.0.wasm").write_bytes(payload_b)
+            (mod_dir / "gamma-3.0.0.wasm").write_bytes(payload_c)
+
+            names1, docs1 = render_mod.build_module_configmaps(
+                mod_dir, core_release="nexus-core", namespace="ws-core"
+            )
+            names2, docs2 = render_mod.build_module_configmaps(
+                mod_dir, core_release="nexus-core", namespace="ws-core"
+            )
+            self.assertEqual(names1, names2)
+            self.assertEqual(docs1, docs2)
+            self.assertEqual(len(names1), 2)
+            self.assertEqual(len(docs1), 2)
+            self.assertEqual(
+                sorted(k for doc in docs1 for k in doc["binaryData"]),
+                ["alpha-1.0.0.wasm", "beta-2.0.0.wasm", "gamma-3.0.0.wasm"],
+            )
+            for doc in docs1:
+                self.assertEqual(doc["kind"], "ConfigMap")
+                self.assertEqual(doc["metadata"]["namespace"], "ws-core")
+                self.assertEqual(doc["metadata"]["labels"]["app.kubernetes.io/component"], "wasm-modules")
+
+            _, vo, _, _ = render_mod.build_core_artifacts(
+                base_kernel_values=self.kernel_vals,
+                base_installation_doc=self.inst_doc,
+                pub_hex=TEST_PUB_HEX,
+                chart_digest=TEST_CHART_DIGEST,
+                controller_digest=TEST_CTRL_DIGEST,
+                boundary_chart_digest=TEST_BOUNDARY_CHART_DIGEST,
+                vcluster_chart_digest=TEST_VCLUSTER_CHART_DIGEST,
+                vcluster_ring1_chart_digest=TEST_VCLUSTER_RING1_CHART_DIGEST,
+                module_configmaps=names1,
+            )
+            self.assertEqual(vo["modules"], {"configMaps": names1})
+            effective = _helm_coalesce_tables(KERNEL_CHART_LAYER0_DEFAULTS, vo)
+            self.assertEqual(list(self.kernel_values_validator.iter_errors(effective)), [])
+
+            # Fail-closed rejections: empty dir, symlink, subdirectory, non-wasm magic, bad name, >700 KiB.
+            empty_dir = td_path / "empty"
+            empty_dir.mkdir()
+            with self.assertRaisesRegex(ValueError, "contains no .wasm"):
+                render_mod.build_module_configmaps(empty_dir)
+
+            bad_magic = td_path / "bad_magic"
+            bad_magic.mkdir()
+            (bad_magic / "bad-1.0.0.wasm").write_bytes(b"not-wasm")
+            with self.assertRaisesRegex(ValueError, "valid WebAssembly binary"):
+                render_mod.build_module_configmaps(bad_magic)
+
+            bad_name = td_path / "bad_name"
+            bad_name.mkdir()
+            (bad_name / "Upper.wasm").write_bytes(b"\x00asm\x01\x00\x00\x00")
+            with self.assertRaisesRegex(ValueError, "invalid wasm module filename"):
+                render_mod.build_module_configmaps(bad_name)
+
+            bad_sub = td_path / "bad_sub"
+            bad_sub.mkdir()
+            (bad_sub / "nested").mkdir()
+            with self.assertRaisesRegex(ValueError, "subdirectories are refused"):
+                render_mod.build_module_configmaps(bad_sub)
+
+            bad_sym = td_path / "bad_sym"
+            bad_sym.mkdir()
+            (bad_sym / "link-1.0.0.wasm").symlink_to(mod_dir / "gamma-3.0.0.wasm")
+            with self.assertRaisesRegex(ValueError, "symlinks are refused"):
+                render_mod.build_module_configmaps(bad_sym)
+
+            oversize = td_path / "oversize"
+            oversize.mkdir()
+            (oversize / "huge-1.0.0.wasm").write_bytes(b"\x00asm\x01\x00\x00\x00" + (b"x" * (701 * 1024)))
+            with self.assertRaisesRegex(ValueError, "exceeds single ConfigMap raw budget"):
+                render_mod.build_module_configmaps(oversize)
+
+        # Duplicate / invalid module ConfigMap names refused fail-closed in build_core_artifacts.
+        for bad_cms, pat in (
+            (["dup-cm", "dup-cm"], "duplicate module ConfigMap"),
+            (["BAD_UPPER"], "invalid module ConfigMap"),
+        ):
+            with self.assertRaisesRegex(ValueError, pat):
+                render_mod.build_core_artifacts(
+                    base_kernel_values=self.kernel_vals,
+                    base_installation_doc=self.inst_doc,
+                    pub_hex=TEST_PUB_HEX,
+                    chart_digest=TEST_CHART_DIGEST,
+                    controller_digest=TEST_CTRL_DIGEST,
+                    boundary_chart_digest=TEST_BOUNDARY_CHART_DIGEST,
+                    vcluster_chart_digest=TEST_VCLUSTER_CHART_DIGEST,
+                    vcluster_ring1_chart_digest=TEST_VCLUSTER_RING1_CHART_DIGEST,
+                    module_configmaps=bad_cms,
+                )
+
+        # core-up.sh uses server-side apply for module ConfigMaps (avoids etcd 1 MiB annotation bloat).
+        core_up_src = (SCRIPTS_DIR / "core-up.sh").read_text(encoding="utf-8")
+        self.assertIn("kubectl apply --server-side --field-manager=throwaway-core-modules", core_up_src)
 
     def test_live_host_stack_honors_kernel_image_dir_override(self) -> None:
         stack_src = (REPO_ROOT / "harness" / "probes" / "live_host" / "stack.py").read_text(

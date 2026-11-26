@@ -77,7 +77,8 @@ use workspace_model::validate::{
 };
 
 use crate::check::{
-    CheckReport, CheckStatus, MAX_DECLARATION_FILE_BYTES, verify_adapter_keys_ed25519,
+    CheckReport, CheckStatus, MAX_DECLARATION_FILE_BYTES, MAX_KERNEL_GENERATED_FILE_BYTES,
+    verify_adapter_keys_ed25519,
 };
 use crate::gate::client::{
     AuthorityChangeBody, AuthorityGateRequest, CellKeyList, CodeChangeBody, CodeGateRequest,
@@ -2819,9 +2820,14 @@ fn load_snapshot_tree(
                     ));
                     continue;
                 }
-                if let Some((value, spans)) =
-                    parse_entry_strict(&entry.content, &rel, side, &mut checked, findings)
-                {
+                if let Some((value, spans)) = parse_entry_strict_bounded(
+                    &entry.content,
+                    &rel,
+                    MAX_KERNEL_GENERATED_FILE_BYTES,
+                    side,
+                    &mut checked,
+                    findings,
+                ) {
                     let (doc, schema_findings) =
                         validate_kernel_generated_value(&value, &spans, &rel, side);
                     findings.extend(schema_findings);
@@ -3136,9 +3142,27 @@ fn parse_entry_strict(
     checked: &mut usize,
     findings: &mut Vec<ValidationFinding>,
 ) -> Option<(serde_json::Value, SpanMap)> {
+    parse_entry_strict_bounded(
+        content,
+        rel,
+        MAX_DECLARATION_FILE_BYTES,
+        side,
+        checked,
+        findings,
+    )
+}
+
+fn parse_entry_strict_bounded(
+    content: &TreeEntryContent,
+    rel: &str,
+    max_bytes: u64,
+    side: TreeSide,
+    checked: &mut usize,
+    findings: &mut Vec<ValidationFinding>,
+) -> Option<(serde_json::Value, SpanMap)> {
     let text = match content {
         TreeEntryContent::Utf8(s) => {
-            if s.len() as u64 > MAX_DECLARATION_FILE_BYTES {
+            if s.len() as u64 > max_bytes {
                 findings.push(ValidationFinding::new(
                     "declaration-too-large",
                     side,
@@ -3146,9 +3170,7 @@ fn parse_entry_strict(
                     1,
                     1,
                     "D20",
-                    format!(
-                        "declaration file exceeds maximum size of {MAX_DECLARATION_FILE_BYTES} bytes"
-                    ),
+                    format!("declaration file exceeds maximum size of {max_bytes} bytes"),
                 ));
                 return None;
             }
@@ -3162,9 +3184,7 @@ fn parse_entry_strict(
                 1,
                 1,
                 "D20",
-                format!(
-                    "declaration file exceeds maximum size of {MAX_DECLARATION_FILE_BYTES} bytes"
-                ),
+                format!("declaration file exceeds maximum size of {max_bytes} bytes"),
             ));
             return None;
         }

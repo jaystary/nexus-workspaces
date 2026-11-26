@@ -61,9 +61,16 @@ pub const RESERVED_ADAPTER_CONFIGMAPS: &[&str] = &[
     "kube-root-ca.crt",
 ];
 
-/// Valid `keys[].kinds[]` values matching `nexus_v2` `kernel-keys::Kind`.
-pub const VALID_ADAPTER_KEY_KINDS: &[&str] =
-    &["gate", "fact-block", "checkpoint", "report", "statement"];
+/// Valid `keys[].kinds[]` values matching `nexus_v2` `kernel-keys::Kind` (including `rule-release`
+/// from `nexus_v2#238` for DSSE-signed rule-set verification).
+pub const VALID_ADAPTER_KEY_KINDS: &[&str] = &[
+    "gate",
+    "fact-block",
+    "checkpoint",
+    "report",
+    "statement",
+    "rule-release",
+];
 
 /// Canonical encodings of the eight small-order (torsion) points on Ed25519 (order 1, 2, 4, 8)
 /// rejected by `ed25519_dalek::VerifyingKey::is_weak()` (RFC 8032 / `curve25519-dalek` `EIGHT_TORSION`).
@@ -1940,7 +1947,7 @@ pub fn validate_adapter_keys_json(
                             "adapter-keys-invalid-kind",
                             "W6",
                             format!(
-                                "keys.json `keys[{idx}].kinds[{ki}]` must be one of `gate`, `fact-block`, `checkpoint`, `report`, `statement`"
+                                "keys.json `keys[{idx}].kinds[{ki}]` must be one of `gate`, `fact-block`, `checkpoint`, `report`, `statement`, `rule-release`"
                             ),
                         ),
                     }

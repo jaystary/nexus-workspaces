@@ -166,7 +166,7 @@ impl Drop for W2Fixture {
     }
 }
 
-fn dir_entry_to_tree_entry(path: &Path, name: String) -> TreeFileEntry {
+fn dir_entry_to_tree_entry_bounded(path: &Path, name: String, max_bytes: u64) -> TreeFileEntry {
     let meta = fs::symlink_metadata(path).unwrap();
     if meta.file_type().is_symlink() {
         return TreeFileEntry {
@@ -180,7 +180,7 @@ fn dir_entry_to_tree_entry(path: &Path, name: String) -> TreeFileEntry {
     }
     match fs::read(path) {
         Ok(bytes) => match String::from_utf8(bytes) {
-            Ok(text) => TreeFileEntry::regular_utf8(name, text),
+            Ok(text) => TreeFileEntry::regular_utf8_with_limit(name, text, max_bytes),
             Err(_) => TreeFileEntry {
                 name,
                 kind: TreeEntryKind::File,
@@ -193,6 +193,14 @@ fn dir_entry_to_tree_entry(path: &Path, name: String) -> TreeFileEntry {
             content: TreeEntryContent::None,
         },
     }
+}
+
+fn dir_entry_to_tree_entry(path: &Path, name: String) -> TreeFileEntry {
+    dir_entry_to_tree_entry_bounded(
+        path,
+        name,
+        workspace_controller::check::MAX_DECLARATION_FILE_BYTES,
+    )
 }
 
 fn snapshot_from_dir(dir: &Path) -> DeclarationTreeSnapshot {
@@ -249,11 +257,23 @@ fn snapshot_from_dir(dir: &Path) -> DeclarationTreeSnapshot {
                 _ => None,
             };
             if let Some(vec) = target_vec {
+                let is_kernel_dir = name == "kernel";
                 let mut sub: Vec<_> = fs::read_dir(&path).unwrap().map(|e| e.unwrap()).collect();
                 sub.sort_by_key(|e| e.file_name());
                 for sub_e in sub {
                     let sub_name = sub_e.file_name().to_string_lossy().into_owned();
-                    vec.push(dir_entry_to_tree_entry(&sub_e.path(), sub_name));
+                    let limit = if is_kernel_dir
+                        && sub_name == workspace_model::enterprise::KERNEL_GENERATED_FILENAME
+                    {
+                        workspace_controller::check::MAX_KERNEL_GENERATED_FILE_BYTES
+                    } else {
+                        workspace_controller::check::MAX_DECLARATION_FILE_BYTES
+                    };
+                    vec.push(dir_entry_to_tree_entry_bounded(
+                        &sub_e.path(),
+                        sub_name,
+                        limit,
+                    ));
                 }
             }
         } else {
@@ -1513,19 +1533,92 @@ fn yaml_null_rules_spiffe_exclusion_unique_forge_and_authority_size_ceiling_enfo
 
 #[test]
 fn capabilities_flow_calls_adapters_and_cross_file_stream_guards_fail_closed() {
-    // 1. `carrier != "dispatch/1"` and `module` key refused.
-    let fx_carrier = W2Fixture::from_vocab("nordwerk");
-    fx_carrier.write_head(
+    // 1. Confined `wasm-core/1` carrier contract (`SPEC.md` §8.4):
+    //    - unknown carrier refused (`kernel-capability-invalid-carrier`)
+    //    - `wasm-core/1` without `module` refused (`kernel-capability-module-missing`)
+    //    - `wasm-core/1` with unconfined/traversal/nested/bad-ext `module` refused (`kernel-capability-module-invalid`)
+    //    - `dispatch/1` with `module` refused (`kernel-capability-module-forbidden`)
+    //    - `wasm-core/1` with strictly confined `/var/run/nexus/modules/<safe>.wasm` ADMITTED
+    //    - top-level `modules` in Layer 1 refused (`kernel-generated-forbidden-key`)
+    let fx_unknown_carrier = W2Fixture::from_vocab("nordwerk");
+    fx_unknown_carrier.write_head(
         "enterprise/nordwerk-ent.yaml",
         valid_nordwerk_enterprise_yaml(),
     );
-    fx_carrier.write_head(
+    fx_unknown_carrier.write_head(
+        KERNEL_GENERATED_REPO_PATH,
+        "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  capabilities:\n    - name: c1\n      carrier: \"native/1\"\n",
+    );
+    assert_has_code(
+        &fx_unknown_carrier.run_with_webhook_parity(),
+        "kernel-capability-invalid-carrier",
+    );
+
+    let fx_wasm_missing = W2Fixture::from_vocab("nordwerk");
+    fx_wasm_missing.write_head(
+        "enterprise/nordwerk-ent.yaml",
+        valid_nordwerk_enterprise_yaml(),
+    );
+    fx_wasm_missing.write_head(
         KERNEL_GENERATED_REPO_PATH,
         "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  capabilities:\n    - name: c1\n      carrier: \"wasm-core/1\"\n",
     );
     assert_has_code(
-        &fx_carrier.run_with_webhook_parity(),
-        "kernel-capability-invalid-carrier",
+        &fx_wasm_missing.run_with_webhook_parity(),
+        "kernel-capability-module-missing",
+    );
+
+    for bad_mod in [
+        "/etc/passwd",
+        "/var/run/nexus/modules/../svid/svid_key.pem",
+        "/var/run/nexus/modules/sub/cap-1.0.0.wasm",
+        "/var/run/nexus/modules/a..b.wasm",
+        "/var/run/nexus/modules/.hidden.wasm",
+        "/var/run/nexus/modules/Cap-1.0.0.wasm",
+        "/var/run/nexus/modules/cap-1.0.0.so",
+        "/var/run/nexus/modules/.wasm",
+        &format!("/var/run/nexus/modules/{}.wasm", "a".repeat(125)),
+    ] {
+        let fx_bad_wasm = W2Fixture::from_vocab("nordwerk");
+        fx_bad_wasm.write_head(
+            "enterprise/nordwerk-ent.yaml",
+            valid_nordwerk_enterprise_yaml(),
+        );
+        fx_bad_wasm.write_head(
+            KERNEL_GENERATED_REPO_PATH,
+            &format!(
+                "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  capabilities:\n    - name: c1\n      carrier: \"wasm-core/1\"\n      module: \"{bad_mod}\"\n"
+            ),
+        );
+        assert_has_code(
+            &fx_bad_wasm.run_with_webhook_parity(),
+            "kernel-capability-module-invalid",
+        );
+    }
+
+    let ent_no_adapters = "schema: enterprise/v1\nenterprise:\n  capabilities:\n    vertragsfrist:\n      stream: versand\n  roles:\n    stewards:\n      stream: versand\n";
+    let fx_wasm_ok = W2Fixture::from_vocab("nordwerk");
+    fx_wasm_ok.write_head("enterprise/nordwerk-ent.yaml", ent_no_adapters);
+    fx_wasm_ok.write_head(
+        KERNEL_GENERATED_REPO_PATH,
+        "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  capabilities:\n    - name: c1\n      version: \"7.4.0\"\n      carrier: \"wasm-core/1\"\n      module: \"/var/run/nexus/modules/leistungsanfrage-7.4.0.wasm\"\n",
+    );
+    let rep_wasm_ok = fx_wasm_ok.run_with_webhook_parity();
+    assert!(
+        rep_wasm_ok.is_ok(),
+        "confined wasm-core/1 module path must pass: {:?}",
+        rep_wasm_ok.findings
+    );
+
+    let fx_top_modules = W2Fixture::from_vocab("nordwerk");
+    fx_top_modules.write_head("enterprise/nordwerk-ent.yaml", ent_no_adapters);
+    fx_top_modules.write_head(
+        KERNEL_GENERATED_REPO_PATH,
+        "modules:\n  configMaps: [evil]\ndeclarations:\n  authority:\n    capabilities: []\n    rows: []\n",
+    );
+    assert_has_code(
+        &fx_top_modules.run_with_webhook_parity(),
+        "kernel-generated-forbidden-key",
     );
 
     let fx_mod = W2Fixture::from_vocab("nordwerk");
@@ -1540,6 +1633,47 @@ fn capabilities_flow_calls_adapters_and_cross_file_stream_guards_fail_closed() {
     assert_has_code(
         &fx_mod.run_with_webhook_parity(),
         "kernel-capability-module-forbidden",
+    );
+
+    // 1b. Size bounds: `kernel/enterprise.generated.yaml` > 1 MiB (<= 4 MiB) is admitted across
+    //     both offline check and webhook parity, while > 4 MiB fails closed (`declaration-too-large`)
+    //     and hand-authored `enterprise/<name>.yaml` remains strictly capped at 1 MiB.
+    let fx_large_kern = W2Fixture::from_vocab("nordwerk");
+    fx_large_kern.write_head("enterprise/nordwerk-ent.yaml", ent_no_adapters);
+    let padded_1_2_mib = format!(
+        "declarations:\n  authority:\n    capabilities: []\n    rows: []\n# {}\n",
+        "x".repeat(1_200_000)
+    );
+    fx_large_kern.write_head(KERNEL_GENERATED_REPO_PATH, &padded_1_2_mib);
+    let rep_large_kern = fx_large_kern.run_with_webhook_parity();
+    assert!(
+        rep_large_kern.is_ok(),
+        "1.2 MiB kernel/enterprise.generated.yaml must pass (<= 4 MiB): {:?}",
+        rep_large_kern.findings
+    );
+
+    let fx_huge_kern = W2Fixture::from_vocab("nordwerk");
+    fx_huge_kern.write_head("enterprise/nordwerk-ent.yaml", ent_no_adapters);
+    let padded_4_1_mib = format!(
+        "declarations:\n  authority:\n    capabilities: []\n    rows: []\n# {}\n",
+        "x".repeat(4 * 1024 * 1024 + 64)
+    );
+    fx_huge_kern.write_head(KERNEL_GENERATED_REPO_PATH, &padded_4_1_mib);
+    assert_has_code(
+        &fx_huge_kern.run_with_webhook_parity(),
+        "declaration-too-large",
+    );
+
+    let fx_huge_ent = W2Fixture::from_vocab("nordwerk");
+    let padded_ent_1_1_mib = format!(
+        "{}\n# {}\n",
+        valid_nordwerk_enterprise_yaml(),
+        "x".repeat(1024 * 1024 + 64)
+    );
+    fx_huge_ent.write_head("enterprise/nordwerk-ent.yaml", &padded_ent_1_1_mib);
+    assert_has_code(
+        &fx_huge_ent.run_with_webhook_parity(),
+        "declaration-too-large",
     );
 
     // 2. `flow.model` and ordered `flow.classes` exact equality.

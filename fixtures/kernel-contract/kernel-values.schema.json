@@ -8,6 +8,7 @@
     "name": {"type": "string", "pattern": "^$|^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$", "maxLength": 253},
     "required-name": {"type": "string", "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$", "maxLength": 253},
     "subdomain": {"type": "string", "pattern": "^$|^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$", "maxLength": 253},
+    "required-subdomain": {"type": "string", "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$", "maxLength": 253},
     "image": {"type": "string", "pattern": "^[a-z0-9]([-a-z0-9._]*[a-z0-9])?(:[0-9]+)?(/[a-z0-9]([-a-z0-9._]*[a-z0-9])?)*@sha256:[0-9a-f]{64}$"},
     "endpoint": {"type": "string", "pattern": "^$|^[a-z0-9]([-a-z0-9.]*[a-z0-9])?:[0-9]{1,5}$"},
     "peer": {
@@ -371,6 +372,19 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {"endpoint": {"type": "string", "pattern": "^$|^http://[^\\s]+$"}}
+    },
+    "modules": {
+      "$comment": "Feature: N56b (#258). Optional ConfigMaps holding compiled wasm-core/1 capability modules projected read-only at /var/run/nexus/modules on the node container.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["configMaps"],
+      "properties": {
+        "configMaps": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"$ref": "#/definitions/required-subdomain"}
+        }
+      }
     },
     "callers": {"type": "array", "items": {"$ref": "#/definitions/peer"}},
     "egress": {
