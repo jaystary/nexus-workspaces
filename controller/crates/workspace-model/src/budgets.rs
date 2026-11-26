@@ -265,6 +265,9 @@ pub fn utc_month_from_epoch_secs(epoch_secs: i64) -> String {
 /// epoch seconds without external date-crate dependencies.
 #[must_use]
 pub fn parse_rfc3339_utc_epoch_secs(raw: &str) -> Option<i64> {
+    if !raw.is_ascii() {
+        return None;
+    }
     let b = raw.as_bytes();
     if b.len() < 20 {
         return None;
@@ -1418,14 +1421,21 @@ pub struct EpicBudgetEvaluation {
     pub currency: BudgetCurrency,
     pub month: String,
     pub monthly_budget_cents: u64,
-    /// Tightest effective monthly money cap (`min(epic, shared allocation)`), recorded on
-    /// `ResourceQuota/workspace-budget-suspend` for the clean lift invariant (`SPEC.md` §9.8).
+    /// Optional shared `allocations[]` monthly ceiling for `allocation_key`, recorded alongside
+    /// `monthly_budget_cents` on `ResourceQuota/workspace-budget-suspend` so an allocation-only
+    /// raise lifts a shared-cap suspension cleanly (`SPEC.md` §9.8).
+    pub allocation_cap_cents: Option<u64>,
+    /// Tightest effective monthly money cap (`min(epic, shared allocation)`).
     pub effective_cap_cents: u64,
     pub spent_cents: u64,
     pub effective_remaining_cents: u64,
     pub provisional: bool,
     pub state: BudgetState,
     pub shared_cap_triggered: bool,
+    /// `true` when a shared `allocations[]` cap leaves equal or less remaining headroom than the
+    /// individual epic cap (so projected token caps must divide across all active Streams sharing
+    /// `allocation_key`).
+    pub shared_remaining_tighter: bool,
     pub incomplete_spend: bool,
 }
 
@@ -1492,10 +1502,12 @@ pub fn evaluate_epic_budget(
     let epic_state =
         evaluate_threshold_state(spent_cents, entry.monthly_budget_cents, budgets.thresholds);
 
+    let mut allocation_cap_cents = None;
     let mut effective_cap_cents = entry.monthly_budget_cents;
     let mut effective_remaining_cents = epic_remaining;
     let mut state = epic_state;
     let mut shared_cap_triggered = false;
+    let mut shared_remaining_tighter = false;
     let mut incomplete_spend = is_incomplete(target_board_repo, target_board_item);
 
     if let Some(shared) = budgets
@@ -1503,6 +1515,7 @@ pub fn evaluate_epic_budget(
         .iter()
         .find(|a| a.allocation_key == entry.allocation_key)
     {
+        allocation_cap_cents = Some(shared.monthly_budget_cents);
         effective_cap_cents = effective_cap_cents.min(shared.monthly_budget_cents);
         let mut shared_spent: u64 = 0;
         for other in &budgets.epics {
@@ -1520,6 +1533,9 @@ pub fn evaluate_epic_budget(
             shared.monthly_budget_cents,
             budgets.thresholds,
         );
+        if shared_remaining <= epic_remaining {
+            shared_remaining_tighter = true;
+        }
         effective_remaining_cents = effective_remaining_cents.min(shared_remaining);
         if shared_state > state {
             state = shared_state;
@@ -1544,12 +1560,14 @@ pub fn evaluate_epic_budget(
         currency: budgets.currency,
         month: now_utc_month.to_owned(),
         monthly_budget_cents: entry.monthly_budget_cents,
+        allocation_cap_cents,
         effective_cap_cents,
         spent_cents,
         effective_remaining_cents,
         provisional,
         state,
         shared_cap_triggered,
+        shared_remaining_tighter,
         incomplete_spend,
     })
 }
@@ -2115,6 +2133,19 @@ budgets:
         let bad_checked_at = m5_json.replace("2026-11-26T00:05:00Z", "not-a-timestamp");
         assert!(
             parse_and_validate_epic_spend_json(&bad_checked_at, "kestrel-eu", BudgetCurrency::Usd)
+                .is_err()
+        );
+
+        // Non-ASCII multi-byte UTF-8 timestamps must return None (never panic on byte slicing).
+        assert_eq!(parse_rfc3339_utc_epoch_secs("2026-11-26T00:00:éZ"), None);
+        assert_eq!(parse_rfc3339_utc_epoch_secs("2026-11-26T00:00:00é"), None);
+        assert_eq!(
+            parse_rfc3339_utc_epoch_secs("2026-11-26T00:00:00+00:é"),
+            None
+        );
+        let non_ascii_ts = m5_json.replace("2026-11-26T00:05:00Z", "2026-11-26T00:00:éZ");
+        assert!(
+            parse_and_validate_epic_spend_json(&non_ascii_ts, "kestrel-eu", BudgetCurrency::Usd)
                 .is_err()
         );
     }

@@ -26,7 +26,7 @@
 //!    - 80% spend -> posts ONE impersonal comment containing
 //!      `<!-- workspace-budget-warning:<inst>:<month>:<item> -->` with zero person names; second
 //!      tick AND a brand-new `BudgetReconciler` instance (restart/failover) post ZERO duplicates;
-//!    - 100% spend -> applies `AgentgatewayPolicy/workspace-stream-<name>-budget` (`429`), applies
+//!    - 100% spend -> applies `AgentgatewayPolicy/workspace-budget-stream-<name>` (`429`), applies
 //!      `ResourceQuota/workspace-budget-suspend` (`PriorityClass In [workspace-workload]`, `pods: 0`),
 //!      calls K5 `stream-quiesce` + K4 `stream-open` (`drained == false` holds pod deletion; once
 //!      `drained == true`, deletes synced workload pods while never touching control plane or PVCs),
@@ -1035,7 +1035,7 @@ fn test_budget_config() -> BudgetConfig {
             rls_service_name: "ratelimit".to_owned(),
             rls_service_port: 8081,
             rls_domain: "workspace-models".to_owned(),
-            installation_tokens_per_day: Some(50_000_000),
+            installation_tokens_per_day: 50_000_000,
         }),
     }
 }
@@ -1356,7 +1356,9 @@ async fn reconciler_enforces_79_80_idempotent_100_quiesce_projection_lift_and_mo
         0
     );
 
-    // 8. Foreign installation `mtd.json` fails closed with ZERO mutations!
+    // 8. R4: Foreign installation `mtd.json` logs a warning, flags `spend_snapshot_invalid`,
+    //    and enters `Stale` cleanly with ZERO enforcement mutations (no stops, no lifts) plus an
+    //    idempotent stale alert comment!
     cluster_state.lock().unwrap().spend_cm_json = Some(spend_json_at(
         "other-installation",
         "2026-12",
@@ -1364,9 +1366,23 @@ async fn reconciler_enforces_79_80_idempotent_100_quiesce_projection_lift_and_mo
         999_999,
         999_999,
     ));
-    let err = rec.reconcile_once(now_dec01).await.unwrap_err();
-    assert_eq!(err.code(), "budget-spend-snapshot-invalid");
+    let s_foreign = rec.reconcile_once(now_dec01).await.unwrap();
+    assert!(s_foreign.spend_snapshot_invalid);
+    assert_eq!(s_foreign.streams_suspended, 0);
+    assert_eq!(s_foreign.streams_lifted, 0);
     assert!(cluster_state.lock().unwrap().suspend_quotas.is_empty());
+    assert_eq!(
+        cache
+            .get(&StreamName::parse("alpha").unwrap())
+            .unwrap()
+            .state,
+        BudgetState::Stale
+    );
+    assert!(
+        git_state.lock().unwrap().comments[&("nordwerk/board".to_owned(), 17)]
+            .iter()
+            .any(|c| c.contains(&stale_comment_marker("nordwerk-eu", "2026-12", 17)))
+    );
 }
 
 #[tokio::test]
@@ -1694,7 +1710,8 @@ fn rendered_suspend_quota_and_gateway_budget_policy_manifests_match_spec() {
     let rec = SuspendQuotaRecord {
         month: "2026-11".to_owned(),
         epic: "nordwerk/board#17".to_owned(),
-        effective_cap_cents: 100_000,
+        epic_cap_cents: 100_000,
+        allocation_cap_cents: Some(150_000),
         budget_quiesced: true,
     };
     let quota = build_suspend_quota_manifest(&alpha, "nordwerk-eu", "ws.nordwerk.example", &rec);
@@ -1714,6 +1731,10 @@ fn rendered_suspend_quota_and_gateway_budget_policy_manifests_match_spec() {
         "100000"
     );
     assert_eq!(
+        quota["metadata"]["annotations"]["ws.nordwerk.example/budget-suspend-allocation-cap-cents"],
+        "150000"
+    );
+    assert_eq!(
         quota["metadata"]["annotations"]["ws.nordwerk.example/budget-suspend-quiesced"],
         "true"
     );
@@ -1729,7 +1750,7 @@ fn rendered_suspend_quota_and_gateway_budget_policy_manifests_match_spec() {
         rls_service_name: "ratelimit".to_owned(),
         rls_service_port: 8081,
         rls_domain: "workspace-models".to_owned(),
-        installation_tokens_per_day: Some(50_000_000),
+        installation_tokens_per_day: 50_000_000,
     };
     assert_eq!(
         budget_gateway_policy_name(&alpha),
@@ -1914,4 +1935,652 @@ async fn connect_server_displays_budget_status_without_person_names_or_js() {
 
     let _ = stop_tx.send(true);
     server.join(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn reconciler_day1_month_turn_refreshed_annotations_and_optional_detached_cleanup() {
+    use workspace_model::config::ControllerConfig;
+
+    let now_nov26 = parse_rfc3339_utc_epoch_secs("2026-11-26T09:00:00Z").unwrap();
+    let now_dec01 = parse_rfc3339_utc_epoch_secs("2026-12-01T00:05:00Z").unwrap();
+
+    // S12a: `BudgetConfig::from_controller_config_and_env` fails closed when gateway namespace is
+    // configured without `WORKSPACE_CONTROLLER_BUDGET_INSTALLATION_TOKENS_PER_DAY`.
+    let ctrl_cfg = ControllerConfig::from_yaml_and_env(None, |k| match k {
+        "WORKSPACE_CONTROLLER_NAMESPACE" => Some("ws-ctrl".to_owned()),
+        "WORKSPACE_CONTROLLER_HOLDER_IDENTITY" => Some("ctrl-0".to_owned()),
+        "WORKSPACE_CONTROLLER_INSTALLATION_NAME" => Some("nordwerk-eu".to_owned()),
+        _ => None,
+    })
+    .unwrap();
+    let missing_cap_err = BudgetConfig::from_controller_config_and_env(&ctrl_cfg, |k| match k {
+        "WORKSPACE_CONTROLLER_BUDGETS_REQUIRED" => Some("true".to_owned()),
+        "WORKSPACE_CONTROLLER_FACTORY_NAME" => Some("nordwerk".to_owned()),
+        "WORKSPACE_CONTROLLER_LABEL_PREFIX" => Some("ws.nordwerk.example".to_owned()),
+        "WORKSPACE_CONTROLLER_BOARD_REPO" => Some("nordwerk/board".to_owned()),
+        "WORKSPACE_CONTROLLER_GATEWAY_NAMESPACE" => Some("ws-core".to_owned()),
+        "WORKSPACE_CONTROLLER_BUDGET_TRUST_DOMAIN" => Some("nordwerk.example.org".to_owned()),
+        _ => None,
+    })
+    .unwrap_err();
+    assert_eq!(missing_cap_err.code(), "budget-config-invalid");
+    let valid_cfg = BudgetConfig::from_controller_config_and_env(&ctrl_cfg, |k| match k {
+        "WORKSPACE_CONTROLLER_BUDGETS_REQUIRED" => Some("true".to_owned()),
+        "WORKSPACE_CONTROLLER_FACTORY_NAME" => Some("nordwerk".to_owned()),
+        "WORKSPACE_CONTROLLER_LABEL_PREFIX" => Some("ws.nordwerk.example".to_owned()),
+        "WORKSPACE_CONTROLLER_BOARD_REPO" => Some("nordwerk/board".to_owned()),
+        "WORKSPACE_CONTROLLER_GATEWAY_NAMESPACE" => Some("ws-core".to_owned()),
+        "WORKSPACE_CONTROLLER_BUDGET_TRUST_DOMAIN" => Some("nordwerk.example.org".to_owned()),
+        "WORKSPACE_CONTROLLER_BUDGET_INSTALLATION_TOKENS_PER_DAY" => Some("50000000".to_owned()),
+        _ => None,
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        valid_cfg
+            .gateway
+            .as_ref()
+            .unwrap()
+            .installation_tokens_per_day,
+        50_000_000
+    );
+
+    // S10 + M14:
+    // - `alpha` (epic #17) starts suspended at 100% (100_000 / 100_000), then receives a partial
+    //   raise to 105_000 while spend rises to 110_000 (still >= 100%) -> suspend quota annotations
+    //   MUST refresh `effective_cap_cents` to 105_000 while preserving `budget_quiesced == true`.
+    // - `beta` (epic #18, cap 200_000) is at 99.5% (199_000 / 200_000) -> receives a
+    //   `ProjectedTokenCap` policy without pod suspension.
+    // - On UTC Day-1 (`2026-12-01T00:05:00Z`) when the publisher emits a fresh Day-1 snapshot
+    //   (`month: "2026-12"`, `throughDate: null`, `epics: []`), BOTH `alpha` (quota + 429 policy)
+    //   AND `beta` (stale Nov projected token-cap policy) MUST have their gateway policies deleted!
+    let cluster_state = Arc::new(Mutex::new(MockClusterState {
+        streams: vec![
+            BudgetStreamInfo {
+                name: StreamName::parse("alpha").unwrap(),
+                namespace: "stream-alpha".to_owned(),
+                lifecycle: Lifecycle::Active,
+                uses_kernel: true,
+                board_item: Some(17),
+                model_tokens_per_day: Some(10_000_000),
+                hosted_models_allowed: true,
+            },
+            BudgetStreamInfo {
+                name: StreamName::parse("beta").unwrap(),
+                namespace: "stream-beta".to_owned(),
+                lifecycle: Lifecycle::Active,
+                uses_kernel: false,
+                board_item: Some(18),
+                model_tokens_per_day: Some(10_000_000),
+                hosted_models_allowed: true,
+            },
+        ],
+        spend_cm_json: Some(spend_json("nordwerk-eu", "2026-11", 100_000, 199_000)),
+        synced_pods: BTreeMap::from([("alpha".to_owned(), 1)]),
+        ..Default::default()
+    }));
+    let git_state = Arc::new(Mutex::new(MockGitState {
+        budgets_yaml: Some(sample_budgets_yaml("enterprise", 100_000, None, None)),
+        comments: BTreeMap::new(),
+    }));
+    let quiesce_state = Arc::new(Mutex::new(MockQuiesceState {
+        drained: true,
+        ..Default::default()
+    }));
+    let cache = BudgetStatusCache::new();
+    let rec = BudgetReconciler::new(
+        test_budget_config(),
+        MockCluster {
+            state: Arc::clone(&cluster_state),
+        },
+        MockGit {
+            state: Arc::clone(&git_state),
+        },
+        MockQuiesce {
+            state: Arc::clone(&quiesce_state),
+        },
+        cache.clone(),
+    );
+
+    let s1 = rec.reconcile_once(now_nov26).await.unwrap();
+    assert_eq!(s1.streams_suspended, 1);
+    assert_eq!(s1.token_caps_projected, 1);
+    {
+        let st = cluster_state.lock().unwrap();
+        let q = st.suspend_quotas.get("alpha").unwrap();
+        assert_eq!(q.epic_cap_cents, 100_000);
+        assert_eq!(q.allocation_cap_cents, None);
+        assert!(q.budget_quiesced);
+        assert_eq!(
+            st.gateway_policies.get("alpha"),
+            Some(&(true, GatewayBudgetMode::Suspended429))
+        );
+        assert!(matches!(
+            st.gateway_policies.get("beta"),
+            Some(&(true, GatewayBudgetMode::ProjectedTokenCap(_)))
+        ));
+    }
+
+    // S10 / R5: partial budget raise (still >= 100%) updates `epic_cap_cents` on suspend quota.
+    let partial_raise = "      raiseApproval:\n        requestedBy: \"acct-lead\"\n        approvedBy: \"acct-fin\"\n        approvedAt: \"2026-11-26\"\n        reason: \"partial\"\n";
+    git_state.lock().unwrap().budgets_yaml = Some(sample_budgets_yaml(
+        "enterprise",
+        105_000,
+        None,
+        Some(partial_raise),
+    ));
+    cluster_state.lock().unwrap().spend_cm_json =
+        Some(spend_json("nordwerk-eu", "2026-11", 110_000, 199_000));
+    let _ = rec.reconcile_once(now_nov26).await.unwrap();
+    {
+        let st = cluster_state.lock().unwrap();
+        let q = st.suspend_quotas.get("alpha").unwrap();
+        assert_eq!(q.month, "2026-11");
+        assert_eq!(q.epic, "nordwerk/board#17");
+        assert_eq!(q.epic_cap_cents, 105_000);
+        assert!(q.budget_quiesced);
+    }
+
+    // R5: transient omission of epic #17 from `budgets.yaml` under `required == true` MUST
+    // preserve the existing suspend quota metadata instead of overwriting it with cap 0!
+    git_state.lock().unwrap().budgets_yaml = Some(
+        concat!(
+            "schema: workspaces/v1\n",
+            "budgets:\n",
+            "  singleWriter: enterprise\n",
+            "  monthReset: utc-calendar-month\n",
+            "  carryOver: false\n",
+            "  currency: EUR\n",
+            "  epics:\n",
+            "    - boardItem: 18\n",
+            "      allocationKey: \"ALLOC-18\"\n",
+            "      monthlyBudgetCents: 200000\n",
+        )
+        .to_owned(),
+    );
+    let _ = rec.reconcile_once(now_nov26).await.unwrap();
+    {
+        let st = cluster_state.lock().unwrap();
+        let q = st.suspend_quotas.get("alpha").unwrap();
+        assert_eq!(q.epic, "nordwerk/board#17");
+        assert_eq!(q.epic_cap_cents, 105_000);
+        assert!(q.budget_quiesced);
+    }
+    git_state.lock().unwrap().budgets_yaml = Some(sample_budgets_yaml(
+        "enterprise",
+        105_000,
+        None,
+        Some(partial_raise),
+    ));
+
+    // M14: fresh Day-1 snapshot (`month == "2026-12"`, `throughDate: null`, `epics: []`) lifts
+    // `alpha`'s suspend quota AND deletes BOTH `alpha`'s 429 policy and `beta`'s Nov token-cap policy!
+    cluster_state.lock().unwrap().spend_cm_json = Some(
+        serde_json::json!({
+            "schema": "workspace-epic-spend/v1",
+            "installation": "nordwerk-eu",
+            "month": "2026-12",
+            "asOf": "2026-12-01T00:02:00Z",
+            "checkedAt": "2026-12-01T00:02:00Z",
+            "throughDate": null,
+            "currency": "EUR",
+            "provisional": true,
+            "complete": true,
+            "refusedCalls": 0,
+            "epics": []
+        })
+        .to_string(),
+    );
+    let s_day1 = rec.reconcile_once(now_dec01).await.unwrap();
+    assert_eq!(s_day1.streams_lifted, 1);
+    {
+        let st = cluster_state.lock().unwrap();
+        assert!(st.suspend_quotas.is_empty());
+        assert!(
+            !st.gateway_policies.contains_key("alpha"),
+            "M14: Day-1 month turn must delete alpha's 429 gateway budget policy"
+        );
+        assert!(
+            !st.gateway_policies.contains_key("beta"),
+            "M14: Day-1 month turn must delete beta's stale projected token-cap policy"
+        );
+    }
+    assert_eq!(quiesce_state.lock().unwrap().resumed_streams, vec!["alpha"]);
+
+    // S12b: when `budgets.yaml` is removed while `required == false`, Detached Streams still get
+    // their lingering suspend quota and gateway budget policy deleted without calling K5 resume,
+    // while Sleeping Streams remain untouched.
+    let mut opt_cfg = test_budget_config();
+    opt_cfg.required = false;
+    let opt_cluster = Arc::new(Mutex::new(MockClusterState {
+        streams: vec![
+            BudgetStreamInfo {
+                name: StreamName::parse("det").unwrap(),
+                namespace: "stream-det".to_owned(),
+                lifecycle: Lifecycle::Detached,
+                uses_kernel: true,
+                board_item: Some(17),
+                model_tokens_per_day: Some(10_000_000),
+                hosted_models_allowed: true,
+            },
+            BudgetStreamInfo {
+                name: StreamName::parse("zzz").unwrap(),
+                namespace: "stream-zzz".to_owned(),
+                lifecycle: Lifecycle::Sleeping,
+                uses_kernel: true,
+                board_item: Some(17),
+                model_tokens_per_day: Some(10_000_000),
+                hosted_models_allowed: true,
+            },
+        ],
+        suspend_quotas: BTreeMap::from([
+            (
+                "det".to_owned(),
+                SuspendQuotaRecord {
+                    month: "2026-11".to_owned(),
+                    epic: "nordwerk/board#17".to_owned(),
+                    epic_cap_cents: 100_000,
+                    allocation_cap_cents: None,
+                    budget_quiesced: true,
+                },
+            ),
+            (
+                "zzz".to_owned(),
+                SuspendQuotaRecord {
+                    month: "2026-11".to_owned(),
+                    epic: "nordwerk/board#17".to_owned(),
+                    epic_cap_cents: 100_000,
+                    allocation_cap_cents: None,
+                    budget_quiesced: true,
+                },
+            ),
+        ]),
+        gateway_policies: BTreeMap::from([
+            ("det".to_owned(), (true, GatewayBudgetMode::Suspended429)),
+            ("zzz".to_owned(), (true, GatewayBudgetMode::Suspended429)),
+        ]),
+        ..Default::default()
+    }));
+    let opt_git = Arc::new(Mutex::new(MockGitState {
+        budgets_yaml: None,
+        comments: BTreeMap::new(),
+    }));
+    let opt_quiesce = Arc::new(Mutex::new(MockQuiesceState::default()));
+    let opt_rec = BudgetReconciler::new(
+        opt_cfg,
+        MockCluster {
+            state: Arc::clone(&opt_cluster),
+        },
+        MockGit {
+            state: Arc::clone(&opt_git),
+        },
+        MockQuiesce {
+            state: Arc::clone(&opt_quiesce),
+        },
+        BudgetStatusCache::new(),
+    );
+    let s_opt = opt_rec.reconcile_once(now_nov26).await.unwrap();
+    assert_eq!(s_opt.detached_cleaned, 1);
+    assert!(opt_quiesce.lock().unwrap().resumed_streams.is_empty());
+    {
+        let st = opt_cluster.lock().unwrap();
+        assert!(!st.suspend_quotas.contains_key("det"));
+        assert!(!st.gateway_policies.contains_key("det"));
+        assert!(st.suspend_quotas.contains_key("zzz"));
+        assert!(st.gateway_policies.contains_key("zzz"));
+    }
+
+    // S9: `workspace-controller check` refuses Stream pair `foo-hosted-deny` and
+    // `budget-stream-foo` (and tombstone counterparts) with `stream-object-name-collision`.
+    {
+        let fixtures = repo_root().join("fixtures");
+        let root = temp_dir("ws-budget-name-collision");
+        let base = root.join("base");
+        let head = root.join("head");
+        copy_tree(&fixtures.join("nordwerk"), &base);
+        copy_tree(&fixtures.join("nordwerk"), &head);
+        let template_stream = fs::read_to_string(head.join("streams/lagerplanung.yaml")).unwrap();
+        let make_stream = |stream_name: &str| {
+            template_stream
+                .replace("name: lagerplanung", &format!("name: {stream_name}"))
+                .replace("stream-lagerplanung", &format!("stream-{stream_name}"))
+        };
+        fs::write(
+            head.join("streams/foo-hosted-deny.yaml"),
+            make_stream("foo-hosted-deny"),
+        )
+        .unwrap();
+        fs::write(
+            head.join("streams/budget-stream-foo.yaml"),
+            make_stream("budget-stream-foo"),
+        )
+        .unwrap();
+        let report = run_check(&CheckArgs {
+            base,
+            head,
+            format: OutputFormat::Json,
+            u18_matrix: None,
+            host_k8s_minor: None,
+        })
+        .unwrap();
+        assert_eq!(report.status, CheckStatus::Failed);
+        assert!(
+            report.findings.iter().any(|f| {
+                f.code == "stream-object-name-collision"
+                    && f.message
+                        .contains("workspace-budget-stream-foo-hosted-deny")
+            }),
+            "expected budget-stream collision finding, got: {:?}",
+            report.findings
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // R6: Epic (cap 50k) suspended by shared allocation (cap 100k) MUST lift when ONLY the shared
+    // allocation cap is raised to 200k (while epic cap stays 50k), AND standby read-only observer
+    // handles invalid `mtd.json` cleanly by surfacing `Stale`/`Suspended` without returning Err!
+    {
+        let shared_budgets = |alloc_cap: u64| {
+            format!(
+                concat!(
+                    "schema: workspaces/v1\n",
+                    "budgets:\n",
+                    "  singleWriter: enterprise\n",
+                    "  monthReset: utc-calendar-month\n",
+                    "  carryOver: false\n",
+                    "  currency: EUR\n",
+                    "  allocations:\n",
+                    "    - allocationKey: \"ALLOC-SHARED\"\n",
+                    "      monthlyBudgetCents: {alloc_cap}\n",
+                    "  epics:\n",
+                    "    - boardItem: 17\n",
+                    "      allocationKey: \"ALLOC-SHARED\"\n",
+                    "      monthlyBudgetCents: 50000\n",
+                    "    - boardItem: 18\n",
+                    "      allocationKey: \"ALLOC-SHARED\"\n",
+                    "      monthlyBudgetCents: 80000\n",
+                ),
+                alloc_cap = alloc_cap
+            )
+        };
+        let r6_cluster = Arc::new(Mutex::new(MockClusterState {
+            streams: vec![
+                BudgetStreamInfo {
+                    name: StreamName::parse("alpha").unwrap(),
+                    namespace: "stream-alpha".to_owned(),
+                    lifecycle: Lifecycle::Active,
+                    uses_kernel: true,
+                    board_item: Some(17),
+                    model_tokens_per_day: Some(10_000_000),
+                    hosted_models_allowed: true,
+                },
+                BudgetStreamInfo {
+                    name: StreamName::parse("beta").unwrap(),
+                    namespace: "stream-beta".to_owned(),
+                    lifecycle: Lifecycle::Active,
+                    uses_kernel: false,
+                    board_item: Some(18),
+                    model_tokens_per_day: Some(10_000_000),
+                    hosted_models_allowed: true,
+                },
+            ],
+            // Real `publish.py` golden JSON payload shape (`workspace-epic-spend/v1`):
+            spend_cm_json: Some(
+                serde_json::json!({
+                    "schema": "workspace-epic-spend/v1",
+                    "installation": "nordwerk-eu",
+                    "factory": "nordwerk",
+                    "month": "2026-11",
+                    "currency": "EUR",
+                    "asOf": "2026-11-26T08:00:00Z",
+                    "checkedAt": "2026-11-26T08:05:00+00:00",
+                    "throughDate": "2026-11-25",
+                    "billThrough": "2026-11-25",
+                    "provisional": true,
+                    "snapshotId": "sha256:abcdef123456",
+                    "complete": true,
+                    "refusedCalls": 0,
+                    "computeCents": 80_000,
+                    "volumesCents": 10_000,
+                    "snapshotsCents": 0,
+                    "modelCents": 10_000,
+                    "totalCents": 100_000,
+                    "inputTokens": 2_000_000,
+                    "cachedInputTokens": 0,
+                    "outputTokens": 500_000,
+                    "exchangeRate": {
+                        "from": "USD",
+                        "to": "EUR",
+                        "rate": "0.920000",
+                        "source": "ecb-daily",
+                        "date": "2026-11-25"
+                    },
+                    "priceTable": {
+                        "currency": "EUR",
+                        "models": {
+                            "deepseek-v4-pro": {
+                                "inputNano": 1320,
+                                "cachedInputNano": 44,
+                                "outputNano": 3960,
+                                "source": "deepseek-api",
+                                "date": "2026-11-04"
+                            }
+                        }
+                    },
+                    "providerComparison": {"varianceCents": 0},
+                    "epics": [
+                        {
+                            "boardRepo": "nordwerk/board",
+                            "boardItem": 17,
+                            "workspaces": ["alpha"],
+                            "totalCents": 40_000,
+                            "computeCents": 30_000,
+                            "volumesCents": 5_000,
+                            "snapshotsCents": 0,
+                            "modelCents": 5_000,
+                            "inputTokens": 1_000_000,
+                            "cachedInputTokens": 0,
+                            "outputTokens": 250_000,
+                            "complete": true,
+                            "refusedCalls": 0
+                        },
+                        {
+                            "boardRepo": "nordwerk/board",
+                            "boardItem": 18,
+                            "workspaces": ["beta"],
+                            "totalCents": 60_000,
+                            "computeCents": 50_000,
+                            "volumesCents": 5_000,
+                            "snapshotsCents": 0,
+                            "modelCents": 5_000,
+                            "inputTokens": 1_000_000,
+                            "cachedInputTokens": 0,
+                            "outputTokens": 250_000,
+                            "complete": true,
+                            "refusedCalls": 0
+                        }
+                    ]
+                })
+                .to_string(),
+            ),
+            synced_pods: BTreeMap::from([("alpha".to_owned(), 1), ("beta".to_owned(), 1)]),
+            ..Default::default()
+        }));
+        let r6_git = Arc::new(Mutex::new(MockGitState {
+            budgets_yaml: Some(shared_budgets(100_000)),
+            comments: BTreeMap::new(),
+        }));
+        let r6_quiesce = Arc::new(Mutex::new(MockQuiesceState {
+            drained: true,
+            ..Default::default()
+        }));
+        let r6_cache = BudgetStatusCache::new();
+        let r6_rec = BudgetReconciler::new(
+            test_budget_config(),
+            MockCluster {
+                state: Arc::clone(&r6_cluster),
+            },
+            MockGit {
+                state: Arc::clone(&r6_git),
+            },
+            MockQuiesce {
+                state: Arc::clone(&r6_quiesce),
+            },
+            r6_cache.clone(),
+        );
+        let s_susp = r6_rec.reconcile_once(now_nov26).await.unwrap();
+        assert_eq!(s_susp.streams_suspended, 2);
+        {
+            let st = r6_cluster.lock().unwrap();
+            let qa = st.suspend_quotas.get("alpha").unwrap();
+            assert_eq!(qa.epic_cap_cents, 50_000);
+            assert_eq!(qa.allocation_cap_cents, Some(100_000));
+        }
+        // R4: malformed `mtd.json` keeps active suspension AND standby read-only observer returns Ok!
+        let saved_mtd = r6_cluster.lock().unwrap().spend_cm_json.clone();
+        r6_cluster.lock().unwrap().spend_cm_json = Some("{not-valid-json".to_owned());
+        let s_bad = r6_rec.reconcile_once(now_nov26).await.unwrap();
+        assert!(s_bad.spend_snapshot_invalid);
+        assert_eq!(s_bad.streams_lifted, 0);
+        let standby_cache = BudgetStatusCache::new();
+        let standby_rec = BudgetReconciler::new(
+            test_budget_config(),
+            MockCluster {
+                state: Arc::clone(&r6_cluster),
+            },
+            MockGit {
+                state: Arc::clone(&r6_git),
+            },
+            MockQuiesce {
+                state: Arc::clone(&r6_quiesce),
+            },
+            standby_cache.clone(),
+        );
+        assert_eq!(
+            standby_rec
+                .refresh_status_cache_readonly(now_nov26)
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            standby_cache
+                .get(&StreamName::parse("alpha").unwrap())
+                .unwrap()
+                .state,
+            BudgetState::Suspended
+        );
+        r6_cluster.lock().unwrap().spend_cm_json = saved_mtd;
+
+        // R6: Raise ONLY `ALLOC-SHARED` from 100k -> 101k (remaining shared = 1k split across 2
+        // active Streams = 500 cents each, strictly tighter than epic #17's 10k remaining!).
+        // Both `alpha` and `beta` MUST lift AND project tighter shared-divided token caps!
+        r6_git.lock().unwrap().budgets_yaml = Some(shared_budgets(101_000));
+        let s_lift = r6_rec.reconcile_once(now_nov26).await.unwrap();
+        assert_eq!(s_lift.streams_lifted, 2);
+        assert_eq!(s_lift.token_caps_projected, 2);
+        {
+            let st = r6_cluster.lock().unwrap();
+            assert!(st.suspend_quotas.is_empty());
+            // 500 cents at 3960 nano/tok => floor(500 * 10_000_000 / 3960) = 1_262_626 tokens.
+            assert_eq!(
+                st.gateway_policies.get("alpha"),
+                Some(&(true, GatewayBudgetMode::ProjectedTokenCap(1_262_626)))
+            );
+            assert_eq!(
+                st.gateway_policies.get("beta"),
+                Some(&(true, GatewayBudgetMode::ProjectedTokenCap(1_262_626)))
+            );
+        }
+    }
+
+    // R7 + issuer/appDomain collision checks in `workspace-controller check`:
+    {
+        let fixtures = repo_root().join("fixtures");
+        let root = temp_dir("ws-r7-and-issuer-overlap");
+        let base = root.join("base");
+        let head = root.join("head");
+        copy_tree(&fixtures.join("nordwerk"), &base);
+        copy_tree(&fixtures.join("nordwerk"), &head);
+        append_budgets_config(&base.join("installation.yaml"));
+        append_budgets_config(&head.join("installation.yaml"));
+        for dir in [&base, &head] {
+            for entry in fs::read_dir(dir.join("streams")).unwrap() {
+                set_stream_board_item(&entry.unwrap().path(), 17);
+            }
+        }
+        fs::write(
+            base.join("budgets.yaml"),
+            sample_budgets_yaml("enterprise", 100_000, None, None),
+        )
+        .unwrap();
+        // Change `installation.board.repo` AND raise epic #17 without `raiseApproval` -> refused!
+        let head_inst = fs::read_to_string(head.join("installation.yaml")).unwrap();
+        fs::write(
+            head.join("installation.yaml"),
+            format!("{head_inst}\n  board:\n    repo: nordwerk/other-board\n"),
+        )
+        .unwrap();
+        fs::write(
+            head.join("budgets.yaml"),
+            sample_budgets_yaml("enterprise", 250_000, None, None),
+        )
+        .unwrap();
+        let report_r7 = run_check(&CheckArgs {
+            base: base.clone(),
+            head: head.clone(),
+            format: OutputFormat::Json,
+            u18_matrix: None,
+            host_k8s_minor: None,
+        })
+        .unwrap();
+        assert_eq!(report_r7.status, CheckStatus::Failed);
+        assert!(
+            report_r7
+                .findings
+                .iter()
+                .any(|f| f.code == "budget-raise-approval-missing"),
+            "R7: changing installation.board.repo must not bypass W61: {:?}",
+            report_r7.findings
+        );
+
+        // Issuer host under `entry.appDomain` must be refused (`issuer-overlaps-app-domain`).
+        let issuer_inst = fs::read_to_string(base.join("installation.yaml"))
+            .unwrap()
+            .replace(
+                "https://id.nordwerk.example.org/realms/nordwerk",
+                "https://id.apps.nordwerk.example.org/realms/nordwerk",
+            );
+        fs::write(
+            head.join("installation.yaml"),
+            issuer_inst.replace(
+                "  entry:\n",
+                "  entry:\n    appDomain: apps.nordwerk.example.org\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            head.join("budgets.yaml"),
+            sample_budgets_yaml("enterprise", 100_000, None, None),
+        )
+        .unwrap();
+        let report_issuer = run_check(&CheckArgs {
+            base,
+            head,
+            format: OutputFormat::Json,
+            u18_matrix: None,
+            host_k8s_minor: None,
+        })
+        .unwrap();
+        assert_eq!(report_issuer.status, CheckStatus::Failed);
+        assert!(
+            report_issuer
+                .findings
+                .iter()
+                .any(|f| f.code == "issuer-overlaps-app-domain"),
+            "expected issuer-overlaps-app-domain, got: {:?}",
+            report_issuer.findings
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
 }

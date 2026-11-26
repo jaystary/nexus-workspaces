@@ -15,7 +15,7 @@
 //! - At `>= warnPercent` and `< suspendPercent` (e.g. 80%): posts exactly ONE idempotent Forgejo
 //!   issue comment containing `<!-- workspace-budget-warning:<installation>:<YYYY-MM>:<boardItem> -->`
 //!   with zero person names (checked against existing comment bodies on every tick/restart).
-//! - At `>= suspendPercent` (e.g. 100%): applies `AgentgatewayPolicy/workspace-stream-<name>-budget`
+//! - At `>= suspendPercent` (e.g. 100%): applies `AgentgatewayPolicy/workspace-budget-stream-<name>`
 //!   (`429`), applies `ResourceQuota/workspace-budget-suspend` (`PriorityClass In [workspace-workload]`,
 //!   `pods: "0"`), calls K5 `stream-quiesce` + K4 `stream-open` drain check for `usesKernel: true`
 //!   Streams before removing synced workload pods (`vcluster.loft.sh/managed-by: vc-<name>`) within
@@ -225,7 +225,7 @@ impl BudgetStatusCache {
     }
 }
 
-/// Optional gateway coordinates for `AgentgatewayPolicy/workspace-stream-<name>-budget` overrides
+/// Optional gateway coordinates for `AgentgatewayPolicy/workspace-budget-stream-<name>` overrides
 /// (populated when `installation.core` is present).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BudgetGatewayConfig {
@@ -234,10 +234,10 @@ pub struct BudgetGatewayConfig {
     pub rls_service_name: String,
     pub rls_service_port: u16,
     pub rls_domain: String,
-    /// Installation-wide daily model token cap (`installation.modelTokensPerDay`), preserved
+    /// Installation-wide daily model token cap (`installation.modelTokensPerDay`), always preserved
     /// alongside the projected per-Stream descriptor when rule-level overrides replace the
     /// route-level `rateLimit` block (`SPEC.md` §9.8).
-    pub installation_tokens_per_day: Option<u32>,
+    pub installation_tokens_per_day: u32,
 }
 
 /// Validated runtime configuration for [`BudgetReconciler`].
@@ -466,18 +466,20 @@ impl BudgetConfig {
                 }
                 let rls_domain = non_empty("WORKSPACE_CONTROLLER_BUDGET_RLS_DOMAIN")
                     .unwrap_or_else(|| "workspace-models".to_owned());
+                let raw_inst_tokens =
+                    non_empty("WORKSPACE_CONTROLLER_BUDGET_INSTALLATION_TOKENS_PER_DAY").ok_or(
+                        BudgetError::InvalidConfig {
+                            field: "installationTokensPerDay",
+                            reason: "WORKSPACE_CONTROLLER_BUDGET_INSTALLATION_TOKENS_PER_DAY is required when WORKSPACE_CONTROLLER_GATEWAY_NAMESPACE is set",
+                        },
+                    )?;
                 let installation_tokens_per_day =
-                    match non_empty("WORKSPACE_CONTROLLER_BUDGET_INSTALLATION_TOKENS_PER_DAY") {
-                        Some(raw) => {
-                            let cap =
-                                raw.parse::<u32>().map_err(|_| BudgetError::InvalidConfig {
-                                    field: "installationTokensPerDay",
-                                    reason: "must be an integer between 0 and 4294967295",
-                                })?;
-                            Some(cap)
-                        }
-                        None => None,
-                    };
+                    raw_inst_tokens
+                        .parse::<u32>()
+                        .map_err(|_| BudgetError::InvalidConfig {
+                            field: "installationTokensPerDay",
+                            reason: "must be an integer between 0 and 4294967295",
+                        })?;
                 Some(BudgetGatewayConfig {
                     gateway_namespace,
                     trust_domain,
@@ -520,7 +522,8 @@ pub fn budget_gateway_policy_name(stream: &StreamName) -> String {
 pub struct SuspendQuotaRecord {
     pub month: String,
     pub epic: String,
-    pub effective_cap_cents: u64,
+    pub epic_cap_cents: u64,
+    pub allocation_cap_cents: Option<u64>,
     pub budget_quiesced: bool,
 }
 
@@ -534,8 +537,8 @@ pub struct BudgetStreamInfo {
     pub board_item: Option<u64>,
     pub model_tokens_per_day: Option<u64>,
     /// Whether `stream.dataClass <= installation.hostedModelClearance` (mirrored from
-    /// `<labelPrefix>/hosted-models-allowed` on `Namespace/stream-<name>`, defaulting to `true`
-    /// when absent).
+    /// `<labelPrefix>/hosted-models-allowed` on `Namespace/stream-<name>`, defaulting fail-closed
+    /// to `false` when absent).
     pub hosted_models_allowed: bool,
 }
 
@@ -838,13 +841,13 @@ pub fn format_suspended_comment(installation: &str, eval: &EpicBudgetEvaluation)
     )
 }
 
-/// Formats the strictly impersonal model-calls-paused comment posted when an epic reports
-/// `complete: false` / `refusedCalls > 0` (`SPEC.md` §9.8).
+/// Formats the strictly impersonal model-calls-paused comment posted when an epic (or a sibling
+/// epic sharing its `allocationKey`) reports `complete: false` / `refusedCalls > 0` (`SPEC.md` §9.8).
 #[must_use]
 pub fn format_incomplete_comment(installation: &str, eval: &EpicBudgetEvaluation) -> String {
     let marker = incomplete_comment_marker(installation, &eval.month, eval.board_item);
     format!(
-        "Budget model-call pause active for epic #{} (allocation `{}`) in {}: the ledger reported unpriced or refused model usage calls (`complete: false`).\n\nGateway model routes return 429 fail-closed while non-model workload pods remain running and four-eyes budget raises stay permitted until the price table or metering records are corrected.\n\n{}",
+        "Budget model-call pause active for epic #{} (allocation `{}`) in {}: the ledger reported unpriced or refused model usage calls (`complete: false`) for this epic or a sibling epic sharing this allocation.\n\nGateway model routes return 429 fail-closed while non-model workload pods remain running and four-eyes budget raises stay permitted; model access resumes automatically once the price table or metering records are corrected or the UTC calendar month resets.\n\n{}",
         eval.board_item, eval.allocation_key, eval.month, marker
     )
 }
@@ -868,18 +871,41 @@ pub fn build_suspend_quota_manifest(
     label_prefix: &str,
     record: &SuspendQuotaRecord,
 ) -> serde_json::Value {
+    let mut annotations = serde_json::Map::new();
+    annotations.insert(
+        format!("{label_prefix}/budget-suspend-month"),
+        serde_json::Value::String(record.month.clone()),
+    );
+    annotations.insert(
+        format!("{label_prefix}/budget-suspend-epic"),
+        serde_json::Value::String(record.epic.clone()),
+    );
+    annotations.insert(
+        format!("{label_prefix}/budget-suspend-cap-cents"),
+        serde_json::Value::String(record.epic_cap_cents.to_string()),
+    );
+    if let Some(alloc_cap) = record.allocation_cap_cents {
+        annotations.insert(
+            format!("{label_prefix}/budget-suspend-allocation-cap-cents"),
+            serde_json::Value::String(alloc_cap.to_string()),
+        );
+    }
+    annotations.insert(
+        format!("{label_prefix}/budget-suspend-quiesced"),
+        serde_json::Value::String(if record.budget_quiesced {
+            "true".to_owned()
+        } else {
+            "false".to_owned()
+        }),
+    );
+
     json!({
         "apiVersion": "v1",
         "kind": "ResourceQuota",
         "metadata": {
             "name": BUDGET_SUSPEND_QUOTA_NAME,
             "namespace": stream.namespace(),
-            "annotations": {
-                format!("{label_prefix}/budget-suspend-month"): record.month,
-                format!("{label_prefix}/budget-suspend-epic"): record.epic,
-                format!("{label_prefix}/budget-suspend-cap-cents"): record.effective_cap_cents.to_string(),
-                format!("{label_prefix}/budget-suspend-quiesced"): if record.budget_quiesced { "true" } else { "false" },
-            },
+            "annotations": serde_json::Value::Object(annotations),
             "labels": {
                 "app.kubernetes.io/managed-by": "workspace-controller",
                 "app.kubernetes.io/component": "budget-suspension",
@@ -927,7 +953,7 @@ pub fn build_gateway_budget_policy_manifest(
         (GatewayBudgetMode::Suspended429, _)
         | (GatewayBudgetMode::IncompleteSpend429, _)
         | (GatewayBudgetMode::ProjectedTokenCap(0), _)
-        | (GatewayBudgetMode::ProjectedTokenCap(_), Some(0)) => {
+        | (GatewayBudgetMode::ProjectedTokenCap(_), 0) => {
             let reason = match mode {
                 GatewayBudgetMode::Suspended429 => "epic_budget_exceeded",
                 GatewayBudgetMode::IncompleteSpend429 => "epic_spend_incomplete",
@@ -956,22 +982,21 @@ pub fn build_gateway_budget_policy_manifest(
                 }
             })
         }
-        (GatewayBudgetMode::ProjectedTokenCap(cap), inst_cap) => {
+        (GatewayBudgetMode::ProjectedTokenCap(cap), inst_tokens) => {
             let limit_override = format!("{{\"unit\":\"day\",\"requestsPerUnit\":{cap}}}");
-            let mut descriptors = vec![json!({
-                "unit": "Tokens",
-                "entries": [
-                    {
-                        "name": "stream",
-                        "expression": stream_cel
-                    }
-                ],
-                "limitOverride": limit_override
-            })];
-            if let Some(inst_tokens) = inst_cap {
-                let inst_override =
-                    format!("{{\"unit\":\"day\",\"requestsPerUnit\":{inst_tokens}}}");
-                descriptors.push(json!({
+            let inst_override = format!("{{\"unit\":\"day\",\"requestsPerUnit\":{inst_tokens}}}");
+            let descriptors = vec![
+                json!({
+                    "unit": "Tokens",
+                    "entries": [
+                        {
+                            "name": "stream",
+                            "expression": stream_cel
+                        }
+                    ],
+                    "limitOverride": limit_override
+                }),
+                json!({
                     "unit": "Tokens",
                     "entries": [
                         {
@@ -980,8 +1005,8 @@ pub fn build_gateway_budget_policy_manifest(
                         }
                     ],
                     "limitOverride": inst_override
-                }));
-            }
+                }),
+            ];
             json!({
                 "authorization": {
                     "action": "Require",
@@ -1068,13 +1093,15 @@ pub struct BudgetReconcileSummary {
     pub pods_deleted: usize,
     pub detached_cleaned: usize,
     pub stream_errors: usize,
+    pub spend_snapshot_invalid: bool,
 }
 
 fn can_lift_suspension(
     quota: &SuspendQuotaRecord,
     now_utc_month: &str,
     current_epic_key: &str,
-    current_effective_cap_cents: u64,
+    current_epic_cap_cents: u64,
+    current_allocation_cap_cents: Option<u64>,
     spend_fresh_for_month_turn: bool,
     spend_fresh_current_month: bool,
 ) -> bool {
@@ -1086,8 +1113,18 @@ fn can_lift_suspension(
     if !quota.epic.is_empty() && quota.epic != current_epic_key && spend_fresh_current_month {
         return true;
     }
-    // 3. Declared effective monthly budget cap increased with fresh current-month telemetry.
-    if current_effective_cap_cents > quota.effective_cap_cents && spend_fresh_current_month {
+    // 3. Declared epic monthly budget cap increased with fresh current-month telemetry.
+    if current_epic_cap_cents > quota.epic_cap_cents && spend_fresh_current_month {
+        return true;
+    }
+    // 4. Shared `allocations[]` monthly ceiling increased (or was removed with four-eyes approval)
+    //    with fresh current-month telemetry confirming state is below suspension.
+    let alloc_cap_raised = match (quota.allocation_cap_cents, current_allocation_cap_cents) {
+        (Some(old_alloc), Some(new_alloc)) => new_alloc > old_alloc,
+        (Some(_), None) => true,
+        (None, _) => false,
+    };
+    if alloc_cap_raised && spend_fresh_current_month {
         return true;
     }
     false
@@ -1219,10 +1256,11 @@ where
                 .await?;
         }
         let mut persisted_record = record.clone();
-        // Record budget-owned quiesce ONLY when this stream is `active` and `usesKernel` (if
-        // already `draining`, lifecycle owns quiesce so lift must never resume it).
+        // Preserve existing budget-owned quiesce flag once set; otherwise set it ONLY when this
+        // stream is `active` and `usesKernel` (if already `draining`, lifecycle owns quiesce so
+        // lift must never resume it).
         persisted_record.budget_quiesced =
-            stream.uses_kernel && stream.lifecycle == Lifecycle::Active;
+            record.budget_quiesced || (stream.uses_kernel && stream.lifecycle == Lifecycle::Active);
         self.cluster
             .apply_suspend_quota(&stream.name, &persisted_record)
             .await?;
@@ -1317,14 +1355,23 @@ where
             )
             .await?
         {
-            Some(raw_json) => Some(
-                parse_and_validate_epic_spend_json(
-                    &raw_json,
-                    self.config.installation_name.as_str(),
-                    budgets.currency,
-                )
-                .map_err(|detail| BudgetError::InvalidSpendSnapshot { detail })?,
-            ),
+            Some(raw_json) => match parse_and_validate_epic_spend_json(
+                &raw_json,
+                self.config.installation_name.as_str(),
+                budgets.currency,
+            ) {
+                Ok(snap) => Some(snap),
+                Err(detail) => {
+                    tracing::warn!(
+                        event = "budget_spend_snapshot_invalid",
+                        task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                        month = %now_utc_month,
+                        error_code = "budget-spend-snapshot-invalid",
+                        detail = %detail,
+                    );
+                    None
+                }
+            },
             None => None,
         };
         let (fresh_for_month_turn, fresh_current_month) =
@@ -1361,7 +1408,8 @@ where
                     quota,
                     &now_utc_month,
                     &current_epic_key,
-                    eval.effective_cap_cents,
+                    eval.monthly_budget_cents,
+                    eval.allocation_cap_cents,
                     fresh_for_month_turn,
                     fresh_current_month,
                 ) {
@@ -1386,10 +1434,12 @@ where
         stream: &BudgetStreamInfo,
         budgets: &workspace_model::budgets::BudgetsSpec,
         spend_snapshot: Option<&workspace_model::budgets::EpicSpendSnapshot>,
+        spend_snapshot_invalid: bool,
         now_utc_month: &str,
         fresh_for_month_turn: bool,
         fresh_current_month: bool,
         active_streams_per_epic: &BTreeMap<u64, u64>,
+        active_streams_per_allocation: &BTreeMap<String, u64>,
         comments_checked: &mut BTreeSet<(String, u64, String)>,
         next_cache: &mut BTreeMap<StreamName, StreamBudgetCard>,
         summary: &mut BudgetReconcileSummary,
@@ -1427,16 +1477,22 @@ where
         });
         let Some(eval) = maybe_eval else {
             // Unbudgeted Stream (missing `boardItem` or epic omitted from `budgets.yaml`):
-            // fail closed under `required: true`, or lift any stranded suspension when
-            // `required: false` (`SPEC.md` §9.8).
+            // fail closed under `required: true` (preserving any prior suspend quota so a
+            // transient omission cannot overwrite its recorded cap with `0`), or lift any
+            // stranded suspension when `required: false` (`SPEC.md` §9.8).
             if stream.lifecycle != Lifecycle::Sleeping {
                 if self.config.required {
-                    let rec = SuspendQuotaRecord {
-                        month: now_utc_month.to_owned(),
-                        epic: "unbudgeted".to_owned(),
-                        effective_cap_cents: 0,
-                        budget_quiesced: false,
-                    };
+                    let rec = self
+                        .cluster
+                        .get_suspend_quota(&stream.name)
+                        .await?
+                        .unwrap_or(SuspendQuotaRecord {
+                            month: now_utc_month.to_owned(),
+                            epic: "unbudgeted".to_owned(),
+                            epic_cap_cents: 0,
+                            allocation_cap_cents: None,
+                            budget_quiesced: false,
+                        });
                     self.suspend_stream(stream, &rec, summary).await?;
                 } else {
                     if let Some(quota) = self.cluster.get_suspend_quota(&stream.name).await? {
@@ -1458,20 +1514,23 @@ where
         let current_epic_key = format!("{}#{}", eval.board_repo, eval.board_item);
         let existing_quota = self.cluster.get_suspend_quota(&stream.name).await?;
 
-        // Q-WS1: Stale (`mtd.json` absent, older than 48h, or >1 UTC month behind).
-        // Never auto-stop healthy Streams on publisher outage, never lift existing stops, hold
-        // existing gateway policies, display `stale` (or `suspended`) on Connect Page, and post
-        // one best-effort idempotent alert comment when stale telemetry is observed.
+        // Q-WS1 / R4: Stale (`mtd.json` absent, invalid/malformed, older than 48h, or >1 UTC
+        // month behind). Never auto-stop healthy Streams on publisher outage, never lift existing
+        // stops, hold existing gateway policies, display `stale` (or `suspended`) on Connect Page,
+        // and post one best-effort idempotent alert comment when stale or invalid telemetry is
+        // observed.
         if !fresh_for_month_turn {
             if eval.state == BudgetState::Suspended && stream.lifecycle != Lifecycle::Sleeping {
-                // Current-month snapshot ALREADY exceeded 100% -> keep fail-closed suspension.
+                // Current-month snapshot ALREADY exceeded 100% -> keep fail-closed suspension and
+                // stamp refreshed metadata while preserving budget-owned quiesce ownership.
                 next_cache.insert(stream.name.clone(), card);
-                let rec = existing_quota.unwrap_or(SuspendQuotaRecord {
+                let rec = SuspendQuotaRecord {
                     month: now_utc_month.to_owned(),
                     epic: current_epic_key,
-                    effective_cap_cents: eval.effective_cap_cents,
-                    budget_quiesced: false,
-                });
+                    epic_cap_cents: eval.monthly_budget_cents,
+                    allocation_cap_cents: eval.allocation_cap_cents,
+                    budget_quiesced: existing_quota.as_ref().is_some_and(|q| q.budget_quiesced),
+                };
                 self.suspend_stream(stream, &rec, summary).await?;
                 return Ok(());
             }
@@ -1482,7 +1541,7 @@ where
                 BudgetState::Stale
             };
             next_cache.insert(stream.name.clone(), card);
-            if spend_snapshot.is_some() || was_suspended {
+            if spend_snapshot.is_some() || spend_snapshot_invalid || was_suspended {
                 let marker = stale_comment_marker(
                     self.config.installation_name.as_str(),
                     now_utc_month,
@@ -1531,25 +1590,28 @@ where
                 if stream.lifecycle == Lifecycle::Sleeping {
                     return Ok(());
                 }
-                let rec = existing_quota.unwrap_or(SuspendQuotaRecord {
+                let rec = SuspendQuotaRecord {
                     month: now_utc_month.to_owned(),
                     epic: current_epic_key,
-                    effective_cap_cents: eval.effective_cap_cents,
-                    budget_quiesced: false,
-                });
+                    epic_cap_cents: eval.monthly_budget_cents,
+                    allocation_cap_cents: eval.allocation_cap_cents,
+                    budget_quiesced: existing_quota.as_ref().is_some_and(|q| q.budget_quiesced),
+                };
                 self.suspend_stream(stream, &rec, summary).await?;
             }
             BudgetState::ModelBlocked => {
                 // Q-WS2 (`complete: false` / `refusedCalls > 0`): fail closed on MODEL CALLS ONLY
                 // (`429`), keep non-model workload pods running, and still allow clean-invariant
                 // lifting of a prior 100%-spend pod suspension if a budget raise cleared it.
+                // If a prior pod suspension cannot be lifted yet, finish any pending pod drain.
                 let still_pod_suspended = if let Some(ref quota) = existing_quota {
                     if stream.lifecycle != Lifecycle::Sleeping
                         && can_lift_suspension(
                             quota,
                             now_utc_month,
                             &current_epic_key,
-                            eval.effective_cap_cents,
+                            eval.monthly_budget_cents,
+                            eval.allocation_cap_cents,
                             fresh_for_month_turn,
                             fresh_current_month,
                         )
@@ -1557,6 +1619,9 @@ where
                         self.lift_suspension(stream, quota, summary).await?;
                         false
                     } else {
+                        if stream.lifecycle != Lifecycle::Sleeping {
+                            self.suspend_stream(stream, quota, summary).await?;
+                        }
                         true
                     }
                 } else {
@@ -1585,7 +1650,10 @@ where
                 {
                     summary.warnings_posted = summary.warnings_posted.saturating_add(1);
                 }
-                if stream.lifecycle != Lifecycle::Sleeping && self.config.gateway.is_some() {
+                if !still_pod_suspended
+                    && stream.lifecycle != Lifecycle::Sleeping
+                    && self.config.gateway.is_some()
+                {
                     self.cluster
                         .apply_gateway_budget_policy(
                             &stream.name,
@@ -1602,7 +1670,8 @@ where
                         quota,
                         now_utc_month,
                         &current_epic_key,
-                        eval.effective_cap_cents,
+                        eval.monthly_budget_cents,
+                        eval.allocation_cap_cents,
                         fresh_for_month_turn,
                         fresh_current_month,
                     )
@@ -1643,25 +1712,40 @@ where
                     return Ok(());
                 }
 
-                if let Some(ref quota) = existing_quota {
+                let lifted_this_tick = if let Some(ref quota) = existing_quota {
                     self.lift_suspension(stream, quota, summary).await?;
-                }
+                    true
+                } else {
+                    false
+                };
 
                 // Intra-month gateway token-cap projection between daily statements (`W64`),
                 // dividing remaining budget conservatively across the epic's active/draining
-                // Streams (`SPEC.md` §9.8).
+                // Streams — or across all active/draining Streams sharing the same capped
+                // `allocationKey` when the shared allocation ceiling is tighter (`SPEC.md` §9.8).
                 if self.config.gateway.is_some() {
                     let month_turned = spend_snapshot.is_some_and(|s| s.month != now_utc_month);
+                    let fresh_day1 = spend_snapshot
+                        .is_some_and(|s| s.month == now_utc_month && s.through_date.is_none());
                     let active_price_table = if fresh_current_month {
                         spend_snapshot.and_then(|s| s.price_table.as_ref())
                     } else {
                         None
                     };
-                    let active_share_divisor = active_streams_per_epic
+                    let epic_share = active_streams_per_epic
                         .get(&eval.board_item)
                         .copied()
                         .unwrap_or(1)
                         .max(1);
+                    let active_share_divisor = if eval.shared_remaining_tighter {
+                        active_streams_per_allocation
+                            .get(&eval.allocation_key)
+                            .copied()
+                            .unwrap_or(epic_share)
+                            .max(epic_share)
+                    } else {
+                        epic_share
+                    };
                     let remaining_share_cents =
                         eval.effective_remaining_cents / active_share_divisor;
                     let projected = active_price_table.and_then(|pt| {
@@ -1681,7 +1765,11 @@ where
                             summary.token_caps_projected =
                                 summary.token_caps_projected.saturating_add(1);
                         }
-                        None if fresh_current_month || month_turned => {
+                        None if fresh_current_month
+                            || month_turned
+                            || lifted_this_tick
+                            || fresh_day1 =>
+                        {
                             let _ = self
                                 .cluster
                                 .delete_gateway_budget_policy(&stream.name)
@@ -1717,7 +1805,30 @@ where
             let streams = self.cluster.list_streams().await?;
             let mut summary = BudgetReconcileSummary::default();
             for stream in &streams {
-                if matches!(stream.lifecycle, Lifecycle::Detached | Lifecycle::Sleeping) {
+                if stream.lifecycle == Lifecycle::Sleeping {
+                    continue;
+                }
+                if stream.lifecycle == Lifecycle::Detached {
+                    let mut cleaned = false;
+                    if self.config.gateway.is_some()
+                        && matches!(
+                            self.cluster
+                                .delete_gateway_budget_policy(&stream.name)
+                                .await,
+                            Ok(true)
+                        )
+                    {
+                        cleaned = true;
+                    }
+                    if matches!(
+                        self.cluster.delete_suspend_quota(&stream.name).await,
+                        Ok(true)
+                    ) {
+                        cleaned = true;
+                    }
+                    if cleaned {
+                        summary.detached_cleaned = summary.detached_cleaned.saturating_add(1);
+                    }
                     continue;
                 }
                 if let Ok(Some(quota)) = self.cluster.get_suspend_quota(&stream.name).await {
@@ -1751,6 +1862,7 @@ where
         };
         let budgets = &budgets_doc.budgets;
 
+        let mut spend_snapshot_invalid = false;
         let spend_snapshot = match self
             .cluster
             .read_spend_config_map(
@@ -1759,14 +1871,24 @@ where
             )
             .await?
         {
-            Some(raw_json) => Some(
-                parse_and_validate_epic_spend_json(
-                    &raw_json,
-                    self.config.installation_name.as_str(),
-                    budgets.currency,
-                )
-                .map_err(|detail| BudgetError::InvalidSpendSnapshot { detail })?,
-            ),
+            Some(raw_json) => match parse_and_validate_epic_spend_json(
+                &raw_json,
+                self.config.installation_name.as_str(),
+                budgets.currency,
+            ) {
+                Ok(snap) => Some(snap),
+                Err(detail) => {
+                    spend_snapshot_invalid = true;
+                    tracing::warn!(
+                        event = "budget_spend_snapshot_invalid",
+                        task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                        month = %now_utc_month,
+                        error_code = "budget-spend-snapshot-invalid",
+                        detail = %detail,
+                    );
+                    None
+                }
+            },
             None => None,
         };
         let (fresh_for_month_turn, fresh_current_month) =
@@ -1774,16 +1896,32 @@ where
 
         let streams = self.cluster.list_streams().await?;
         let mut active_streams_per_epic: BTreeMap<u64, u64> = BTreeMap::new();
+        let mut active_streams_per_allocation: BTreeMap<String, u64> = BTreeMap::new();
         for stream in &streams {
             if matches!(stream.lifecycle, Lifecycle::Active | Lifecycle::Draining)
                 && let Some(item) = stream.board_item
             {
                 let entry = active_streams_per_epic.entry(item).or_insert(0);
                 *entry = entry.saturating_add(1);
+                if let Some(epic_entry) = budgets.epics.iter().find(|e| {
+                    e.board_item == item
+                        && e.board_repo
+                            .as_deref()
+                            .unwrap_or(&self.config.default_board_repo)
+                            == self.config.default_board_repo
+                }) {
+                    let alloc_entry = active_streams_per_allocation
+                        .entry(epic_entry.allocation_key.clone())
+                        .or_insert(0);
+                    *alloc_entry = alloc_entry.saturating_add(1);
+                }
             }
         }
 
-        let mut summary = BudgetReconcileSummary::default();
+        let mut summary = BudgetReconcileSummary {
+            spend_snapshot_invalid,
+            ..Default::default()
+        };
         let mut next_cache: BTreeMap<StreamName, StreamBudgetCard> = BTreeMap::new();
         let mut comments_checked: BTreeSet<(String, u64, String)> = BTreeSet::new();
 
@@ -1795,10 +1933,12 @@ where
                     stream,
                     budgets,
                     spend_snapshot.as_ref(),
+                    spend_snapshot_invalid,
                     &now_utc_month,
                     fresh_for_month_turn,
                     fresh_current_month,
                     &active_streams_per_epic,
+                    &active_streams_per_allocation,
                     &mut comments_checked,
                     &mut next_cache,
                     &mut summary,
@@ -1910,7 +2050,7 @@ impl BudgetClusterOps for KubeBudgetClusterOps {
                 .annotations
                 .as_ref()
                 .and_then(|anns| anns.get(&hosted_ann_key))
-                .is_none_or(|v| v != "false");
+                .is_some_and(|v| v == "true");
 
             out.push(BudgetStreamInfo {
                 name: stream_name,
@@ -1963,7 +2103,15 @@ impl BudgetClusterOps for KubeBudgetClusterOps {
         let month_key = format!("{}/budget-suspend-month", self.config.label_prefix);
         let epic_key = format!("{}/budget-suspend-epic", self.config.label_prefix);
         let cap_key = format!("{}/budget-suspend-cap-cents", self.config.label_prefix);
+        let alloc_cap_key = format!(
+            "{}/budget-suspend-allocation-cap-cents",
+            self.config.label_prefix
+        );
         let quiesced_key = format!("{}/budget-suspend-quiesced", self.config.label_prefix);
+        let allocation_cap_cents = anns.and_then(|a| a.get(&alloc_cap_key)).map(|v| {
+            // Fail closed on unparseable annotation so corrupted metadata cannot trigger a false lift.
+            v.parse::<u64>().unwrap_or(u64::MAX)
+        });
         Ok(Some(SuspendQuotaRecord {
             month: anns
                 .and_then(|a| a.get(&month_key))
@@ -1973,10 +2121,11 @@ impl BudgetClusterOps for KubeBudgetClusterOps {
                 .and_then(|a| a.get(&epic_key))
                 .cloned()
                 .unwrap_or_default(),
-            effective_cap_cents: anns
+            epic_cap_cents: anns
                 .and_then(|a| a.get(&cap_key))
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or(u64::MAX),
+            allocation_cap_cents,
             budget_quiesced: anns
                 .and_then(|a| a.get(&quiesced_key))
                 .is_some_and(|v| v == "true"),

@@ -152,6 +152,8 @@ fn check_applications(head: &DeclarationSet, findings: &mut Vec<ValidationFindin
         return;
     };
     let inst = &head_inst.doc.installation;
+    let issuer_host =
+        crate::quantities::url_host(&inst.identity.issuer).map(str::to_ascii_lowercase);
     if let Some(app_domain) = inst.entry.app_domain.as_deref() {
         let domain = inst.entry.domain.as_str();
         // Equal, parent or child: a Stream's application host would meet its API host or the connect page's.
@@ -167,6 +169,39 @@ fn check_applications(head: &DeclarationSet, findings: &mut Vec<ValidationFindin
                 "schema",
                 format!(
                     "`installation.entry.appDomain` `{app_domain}` must be neither `entry.domain` `{domain}` nor a parent or child of it"
+                ),
+            );
+        }
+        if let Some(ref ihost) = issuer_host
+            && (ihost == app_domain || ihost.ends_with(&format!(".{app_domain}")))
+        {
+            push_head(
+                findings,
+                head_inst,
+                "/installation/identity/issuer",
+                "issuer-overlaps-app-domain",
+                "W15",
+                format!(
+                    "`installation.identity.issuer` host `{ihost}` must not equal or lie under `installation.entry.appDomain` `{app_domain}` (`--whitelist-domain` must never trust a tenant subdomain)"
+                ),
+            );
+        }
+    }
+    if let (Some(connect), Some(ihost)) = (inst.connect.as_ref(), issuer_host.as_deref()) {
+        let default_connect_host = format!("connect.{}", inst.entry.domain);
+        let connect_host = connect
+            .hostname
+            .as_deref()
+            .unwrap_or(default_connect_host.as_str());
+        if ihost == connect_host {
+            push_head(
+                findings,
+                head_inst,
+                "/installation/identity/issuer",
+                "issuer-overlaps-connect-hostname",
+                "W15",
+                format!(
+                    "`installation.identity.issuer` host `{ihost}` must not equal Connect hostname `{connect_host}`"
                 ),
             );
         }
@@ -389,6 +424,7 @@ fn check_budgets(
         let currency_changed = base_b.doc.budgets.currency != head_b.doc.budgets.currency;
         let suspend_pct_raised = head_b.doc.budgets.thresholds.suspend_percent
             > base_b.doc.budgets.thresholds.suspend_percent;
+        let board_repo_changed = base_default_repo != default_repo;
 
         // Track head epics referenced by a non-detached Stream whose `boardItem` switched from a
         // lower-cap base epic (`SPEC.md` §9.8).
@@ -444,12 +480,26 @@ fn check_budgets(
                 .or(default_repo.as_deref())
                 .unwrap_or("");
             let key = (repo.to_owned(), h_epic.board_item);
-            let b_epic = base_epics.get(&key).copied();
+            let b_epic = base_epics.get(&key).copied().or_else(|| {
+                if h_epic.board_repo.is_none() && board_repo_changed {
+                    base_default_repo
+                        .as_deref()
+                        .and_then(|b_def| base_epics.get(&(b_def.to_owned(), h_epic.board_item)))
+                        .copied()
+                } else {
+                    None
+                }
+            });
             let reason_for_approval: Option<String> = if let Some(b_e) = b_epic {
                 if h_epic.monthly_budget_cents > b_e.monthly_budget_cents {
                     Some(format!(
                         "raising epic `{repo}`#{} `monthlyBudgetCents` from {} to {}",
                         h_epic.board_item, b_e.monthly_budget_cents, h_epic.monthly_budget_cents
+                    ))
+                } else if board_repo_changed && h_epic.board_repo.is_none() {
+                    Some(format!(
+                        "changing `installation.board.repo` for existing default-repo epic `{repo}`#{}",
+                        h_epic.board_item
                     ))
                 } else if currency_changed {
                     Some(format!(
@@ -795,6 +845,51 @@ fn check_names_and_tombstones(head: &DeclarationSet, findings: &mut Vec<Validati
                     "W6",
                     format!(
                         "Stream name `{name}` (`workspace-stream-{name}`) collides with `AgentgatewayPolicy/workspace-{colliding_stream}-hosted-deny` (`SPEC.md` §4.4)"
+                    ),
+                );
+            }
+            let colliding_budget_stream = format!("budget-stream-{inner}");
+            if seen_names.contains(colliding_budget_stream.as_str())
+                || head_tombstones.contains(colliding_budget_stream.as_str())
+            {
+                push_head(
+                    findings,
+                    &entry.loaded,
+                    "/stream/name",
+                    "stream-object-name-collision",
+                    "W6",
+                    format!(
+                        "Stream name `{name}` (`workspace-budget-stream-{name}`) collides with `AgentgatewayPolicy/workspace-{colliding_budget_stream}-hosted-deny` (`SPEC.md` §4.4)"
+                    ),
+                );
+            }
+        }
+        if has_core && let Some(inner) = name.strip_prefix("stream-") {
+            let colliding_deny = format!("{inner}-hosted-deny");
+            if head_tombstones.contains(colliding_deny.as_str()) {
+                push_head(
+                    findings,
+                    &entry.loaded,
+                    "/stream/name",
+                    "stream-object-name-collision",
+                    "W6",
+                    format!(
+                        "Stream name `{name}` (`workspace-{name}-hosted-deny`) collides with tombstoned Stream `{colliding_deny}` (`workspace-stream-{colliding_deny}`) (`SPEC.md` §4.4)"
+                    ),
+                );
+            }
+        }
+        if has_core && let Some(inner) = name.strip_prefix("budget-stream-") {
+            let colliding_deny = format!("{inner}-hosted-deny");
+            if head_tombstones.contains(colliding_deny.as_str()) {
+                push_head(
+                    findings,
+                    &entry.loaded,
+                    "/stream/name",
+                    "stream-object-name-collision",
+                    "W6",
+                    format!(
+                        "Stream name `{name}` (`workspace-{name}-hosted-deny`) collides with tombstoned Stream `{colliding_deny}` (`workspace-budget-stream-{colliding_deny}`) (`SPEC.md` §4.4)"
                     ),
                 );
             }

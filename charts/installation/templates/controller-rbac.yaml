@@ -13,7 +13,7 @@ Least-privilege Kubernetes identity and RBAC for `workspace-controller` (SPEC.md
   - Optional Namespace Role + RoleBinding in `<installation.core.gateway.service namespace>` (ONLY when
     both `installation.core` and `installation.budgets` are present):
       * WS-COST-6: `agentgateway.dev/agentgatewaypolicies` (`get`, `list`, `watch`, `create`, `update`,
-        `patch`, `delete`) for `AgentgatewayPolicy/workspace-stream-<name>-budget` overrides (429 / projected cap).
+        `patch`, `delete`) for `AgentgatewayPolicy/workspace-budget-stream-<name>` overrides (429 / projected cap).
   - Cluster-wide read-only ClusterRole + ClusterRoleBinding:
       * Strictly `get`/`list`/`watch` ONLY (zero write/delete verbs, zero Secrets, zero `*` wildcards,
         zero `cluster-admin`, zero delete on Namespace/PV/PVC per W37)

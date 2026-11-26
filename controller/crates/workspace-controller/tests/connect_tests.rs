@@ -1048,11 +1048,11 @@ async fn unified_portal_renders_role_gated_app_links_and_handles_paused_states()
     let mut orchard = sample_record("orchard", Lifecycle::Active, AccessMode::Gitops, true);
     orchard.applications = vec![
         ConnectStreamApplication {
-            service: "werkbank".to_owned(),
+            service: "board-ui".to_owned(),
             path: "/".to_owned(),
         },
         ConnectStreamApplication {
-            service: "werkbank-api".to_owned(),
+            service: "board-api".to_owned(),
             path: "/api/".to_owned(),
         },
     ];
@@ -1067,7 +1067,7 @@ async fn unified_portal_renders_role_gated_app_links_and_handles_paused_states()
 
     let mut birch = sample_record("birch", Lifecycle::Active, AccessMode::Gitops, true);
     birch.applications = vec![ConnectStreamApplication {
-        service: "werkbank".to_owned(),
+        service: "board-ui".to_owned(),
         path: "/".to_owned(),
     }];
     birch.application_roles = vec!["planung".to_owned()];
@@ -1214,7 +1214,7 @@ async fn unified_portal_renders_role_gated_app_links_and_handles_paused_states()
         streams: vec![{
             let mut s = sample_record("orchard", Lifecycle::Active, AccessMode::Gitops, true);
             s.applications = vec![ConnectStreamApplication {
-                service: "werkbank".to_owned(),
+                service: "board-ui".to_owned(),
                 path: "/".to_owned(),
             }];
             s.application_roles = vec!["planung".to_owned()];
@@ -1270,7 +1270,7 @@ async fn unified_portal_renders_role_gated_app_links_and_handles_paused_states()
     let mut bad_anns = std::collections::BTreeMap::new();
     bad_anns.insert(
         "ws.kestrel.example/applications-json".to_owned(),
-        r#"[{"service":"werkbank","path":"/oauth2/evil/"}]"#.to_owned(),
+        r#"[{"service":"board-ui","path":"/oauth2/evil/"}]"#.to_owned(),
     );
     bad_anns.insert(
         "ws.kestrel.example/application-roles-json".to_owned(),
