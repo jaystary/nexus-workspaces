@@ -1104,6 +1104,16 @@ async fn full_six_loop_serve_boots_steps_down_reacquires_and_drains_cleanly() {
         || counts(&all_trackers),
     )
     .await;
+    // `serve.rs` clears leader-scoped metering readiness degradation and sets `leader: false`
+    // immediately after `stop_leader_task` returns; wait for that probe transition before calling
+    // `/readyz` so multi-threaded scheduling cannot observe the pre-stepdown 503.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while probe_state.is_leader() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("probe_state must transition to standby (leader=false) promptly after leader drain");
     let (rz2_status, rz2_body) = http_get_status_and_body(probe_addr, "/readyz").await;
     assert_eq!(rz2_status, 200);
     assert!(rz2_body.contains("\"leader\":false"), "body={rz2_body}");
