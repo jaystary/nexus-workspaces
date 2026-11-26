@@ -1196,7 +1196,18 @@ class Probe:
         apply(self.apps_login_docs(stream))
         started = kubectl("rollout", "status", "deployment/apps-login", "-n", ns, "--timeout=180s", check=False, timeout=200)
         available = kubectl("get", "deployment/apps-login", "-n", ns, "-o", "jsonpath={.status.availableReplicas}", check=False).strip()
-        self.record("applications: the chart's login proxy starts with the declared identity CA and is available", available == "1", rollout=started.strip()[-400:])
+        why: dict[str, Any] = {}
+        if available != "1":
+            # The reason, kept in the evidence before teardown deletes the namespace.
+            pods = json.loads(kubectl("get", "pods", "-n", ns, "-l", "app.kubernetes.io/name=apps-login", "-o", "json", check=False) or "{}")
+            why["containers"] = [
+                {"pod": p["metadata"]["name"], "container": s["name"], "state": {k: {f: v.get(f) for f in ("reason", "message", "exitCode")} for k, v in (s.get("state") or {}).items() if k != "running"}}
+                for p in pods.get("items", [])
+                for s in (p.get("status", {}).get("initContainerStatuses") or []) + (p.get("status", {}).get("containerStatuses") or [])
+            ]
+            events = json.loads(kubectl("get", "events", "-n", ns, "--sort-by=.lastTimestamp", "-o", "json", check=False) or "{}")
+            why["events"] = [f"{e.get('type')} {e.get('reason')} {e['involvedObject'].get('name')}: {e.get('message')}" for e in events.get("items", [])[-20:]]
+        self.record("applications: the chart's login proxy starts with the declared identity CA and is available", available == "1", rollout=started.strip()[-400:], **why)
         kubectl("delete", "deployment/apps-login", "configmap/apps-login-ca", "-n", ns, "--ignore-not-found", "--wait=true")
         kubectl("label", "ns", ns, f"{h.label_prefix}/applications-")
         wait_for(f"{client_id} removed with the declaration", lambda: apps_client() is None, SETTLE_SECONDS)

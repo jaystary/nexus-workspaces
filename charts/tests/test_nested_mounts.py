@@ -103,8 +103,16 @@ def nested_in_read_only(pod: dict[str, Any]) -> list[str]:
         mounts = c.get("volumeMounts") or []
         for outer in filter(read_only, mounts):
             prefix = outer["mountPath"].rstrip("/") + "/"
-            found += [f"{c['name']}: {m['mountPath']} inside {outer['mountPath']}" for m in mounts if m["mountPath"].startswith(prefix)]
+            found += [f"{c['name']}: {m['mountPath']} inside {outer['mountPath']}" for m in mounts if (m["mountPath"].rstrip("/") + "/").startswith(prefix) and m["mountPath"].rstrip("/") + "/" != prefix]
     return found
+
+
+def file_in_mount(docs: list[dict[str, Any]], workload: str, container: str, volume: str, file: str) -> bool:
+    """Whether `file` (a CA flag's or variable's value) lies directly in `volume`'s mount of that container."""
+    pod = dict(pod_specs(docs))[workload]
+    c = next(c for c in pod["containers"] if c["name"] == container)
+    paths = [m["mountPath"].rstrip("/") for m in c.get("volumeMounts") or [] if m["name"] == volume]
+    return len(paths) == 1 and str(Path(file).parent) == paths[0]
 
 
 class NestedMountTests(unittest.TestCase):
@@ -130,9 +138,16 @@ class NestedMountTests(unittest.TestCase):
                             BOUNDARY_CHART, f"vc-{stream['stream']['name']}",
                             [with_ca(inst, declared), stream, {"loginProxyImage": PROXY_IMAGE}],
                         )
-                        seen |= self.assert_no_nested(label, docs)
+                        names = self.assert_no_nested(label, docs)
+                        seen |= names
+                        if declared and "Deployment/apps-login" in names:
+                            args = dict(pod_specs(docs))["Deployment/apps-login"]["containers"][0]["args"]
+                            ca_file = next(a.split("=", 1)[1] for a in args if a.startswith("--provider-ca-file="))
+                            self.assertTrue(file_in_mount(docs, "Deployment/apps-login", "oauth2-proxy", "identity-ca", ca_file), ca_file)
+                            seen.add("apps-login with CA")
         # The check saw the login proxy at all, so it cannot pass by rendering nothing.
         self.assertIn("Deployment/apps-login", seen)
+        self.assertIn("apps-login with CA", seen)
 
     def test_installation_workloads_mount_nothing_inside_a_read_only_mount(self) -> None:
         seen: set[str] = set()
@@ -156,6 +171,9 @@ class NestedMountTests(unittest.TestCase):
             with self.subTest(case=label):
                 docs = helm_template(chart, chart.name, [yaml.safe_load(values.read_text(encoding="utf-8"))] if values else [])
                 seen.setdefault(chart.name, set()).update(self.assert_no_nested(label, docs))
+                if chart == ADAPTER_CHART:
+                    env = {e["name"]: e.get("value") for e in next(c for c in dict(pod_specs(docs))["Deployment/binding-adapter"]["containers"] if c["name"] == "adapter")["env"]}
+                    self.assertTrue(file_in_mount(docs, "Deployment/binding-adapter", "adapter", "db-ca", env["PGSSLROOTCERT"]), env["PGSSLROOTCERT"])
         self.assertTrue(all(seen.values()), f"a chart rendered no pod: {seen}")
 
     def test_installation_refuses_controller_mount_paths_that_nest(self) -> None:
@@ -164,6 +182,10 @@ class NestedMountTests(unittest.TestCase):
             ("controller.kernelKeyList.mountPath", "/var/run/spire/svid/keys", "/var/run/spire/svid"),
             ("controller.spire.socketDir", "/var/run/spire/svid/sockets", "/var/run/spire/svid"),
             ("controller.kernelKeyList.mountPath", "/var/run/nexus/ca", "/var/run/nexus/ca/git"),
+            ("controller.kernelKeyList.mountPath", "/var/run/secrets/kubernetes.io", "/var/run/secrets/kubernetes.io/serviceaccount"),
+            ("controller.kernelKeyList.mountPath", "/var/run/secrets/kubernetes.io/serviceaccount", "/var/run/secrets/kubernetes.io/serviceaccount"),
+            # Formerly its own check ("must be distinct directories"): the socket and the SVID files never share a directory.
+            ("controller.spire.socketDir", "/var/run/spire/svid", "/var/run/spire/svid"),
         ):
             with self.subTest(key=key, path=path):
                 with self.assertRaises(AssertionError) as ctx:
@@ -192,6 +214,11 @@ class NestedMountTests(unittest.TestCase):
             {"name": "key", "mountPath": "/etc/x"}, {"name": "ca", "mountPath": "/etc/x/y"},
         ]
         self.assertEqual(nested_in_read_only(pod), [])
+        # A trailing slash on either path changes nothing.
+        pod["containers"][0]["volumeMounts"] = [
+            {"name": "ca", "mountPath": "/etc/x/"}, {"name": "key", "mountPath": "/etc/x/y/"}, {"name": "key", "mountPath": "/etc/x/"},
+        ]
+        self.assertEqual(nested_in_read_only(pod), ["proxy: /etc/x/y/ inside /etc/x/"])
 
 
 if __name__ == "__main__":
