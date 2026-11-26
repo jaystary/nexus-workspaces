@@ -323,7 +323,7 @@
             }
           }
         },
-        "description": "A port is unavailable; nothing irreversible happened (Invariant 4)."
+        "description": "A port is unavailable; nothing irreversible happened (Invariant 4). A call that comes while its journal does not answer is answered with `journal-unavailable` within 4 s and appends nothing (N52a)."
       },
       "Unverified": {
         "content": {

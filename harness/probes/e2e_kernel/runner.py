@@ -2041,6 +2041,7 @@ class DualPlaneE2eRunner:
                             "state": "APPROVED",
                             "commit_id": head_sha,
                             "dismissed": False,
+                            "official": True,
                             "stale": False,
                         }
                         for i in range(count)
@@ -2808,6 +2809,7 @@ class DualPlaneE2eRunner:
                             "state": "APPROVED",
                             "commit_id": sha_sleeping,
                             "dismissed": False,
+                            "official": True,
                             "stale": False,
                         }
                     ],

@@ -56,7 +56,7 @@ TEST_VCLUSTER_CHART_DIGEST = "sha256:" + ("5" * 64)
 TEST_VCLUSTER_RING1_CHART_DIGEST = "sha256:" + ("6" * 64)
 TEST_PUB_HEX = "ab" * 32
 
-# Minimal Layer-0 defaults supplied by `nexus_v2@60f28c5c` `kernel/deploy/values.yaml` for keys
+# Minimal Layer-0 defaults supplied by `nexus_v2@84a131fe` `kernel/deploy/values.yaml` for keys
 # deliberately omitted from Layer-2 `deploy/throwaway-host/kernel-values.yaml`.
 KERNEL_CHART_LAYER0_DEFAULTS: dict[str, Any] = {
     "streams": {"reads": []},
@@ -354,18 +354,18 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
 
     def test_kernel_values_satisfies_nexus_v2_schema_and_contract(self) -> None:
         kv = self.kernel_vals
-        # Vendored values.schema.json checksum matches kernel-pin.json (`60f28c5c`, chart `0.2.0`).
+        # Vendored values.schema.json checksum matches kernel-pin.json (`84a131fe`, chart `0.2.2`).
         schema_sha = hashlib.sha256(KERNEL_VALUES_SCHEMA_FILE.read_bytes()).hexdigest()
         self.assertEqual(
             schema_sha,
             self.kernel_pin["chart"]["values_schema_sha256"],
             "fixtures/kernel-contract/kernel-values.schema.json SHA-256 drifted from kernel-pin.json",
         )
-        self.assertEqual(self.kernel_pin["short_commit"], "60f28c5c")
+        self.assertEqual(self.kernel_pin["short_commit"], "84a131fe")
         self.assertEqual(
-            self.kernel_pin["commit"], "60f28c5c4b04dd9a89e27edf3c68471c289cec51"
+            self.kernel_pin["commit"], "84a131fefdb4e421f5f71ba495c3fcd6a28383c1"
         )
-        self.assertEqual(self.kernel_pin["chart"]["version"], "0.2.0")
+        self.assertEqual(self.kernel_pin["chart"]["version"], "0.2.2")
 
         # Layer-2 `kernel-values.yaml` omits Layer-1 enterprise keys (`streams`,
         # `declarations.authority`, `declarations.calls`) so Argo CD valuesObject never
@@ -382,6 +382,10 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
             "replicas",
             "port",
             "resources",
+            "nodeSelector",
+            "tolerations",
+            "affinity",
+            "topologySpreadConstraints",
             "shutdown",
             "serviceAccount",
             "migration",
@@ -402,6 +406,10 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
             "image",
             "imagePullPolicy",
             "input",
+            "nodeSelector",
+            "tolerations",
+            "affinity",
+            "topologySpreadConstraints",
             "shutdown",
             "serviceAccount",
             "migration",
@@ -427,26 +435,30 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
         self.assertNotIn(
             "svid",
             kv["declarations"],
-            "chart renders declarations.svid itself (nexus_v2@60f28c5c)",
+            "chart renders declarations.svid itself (nexus_v2@84a131fe)",
         )
 
         # Defence-in-depth pins (W2 / SPEC.md §8.4).
         self.assertEqual(kv["input"], "")
         self.assertEqual(kv["imagePullPolicy"], "IfNotPresent")
         self.assertEqual(kv["serviceAccount"], "")
+        self.assertEqual(kv["nodeSelector"], {})
+        self.assertEqual(kv["tolerations"], [])
+        self.assertEqual(kv["affinity"], {})
+        self.assertEqual(kv["topologySpreadConstraints"], [])
         self.assertIs(kv["edgeKeys"]["otherOrigin"], False)
         self.assertEqual(kv["secrets"]["viewsKey"], "")
         self.assertIn("preStopSeconds", kv["shutdown"])
         self.assertIn("drainMs", kv["shutdown"])
 
         # Validate effective values (Layer-0 chart defaults + Layer-2 kernel-values.yaml)
-        # directly against the vendored `nexus_v2@60f28c5c` `values.schema.json`.
+        # directly against the vendored `nexus_v2@84a131fe` `values.schema.json`.
         effective = _helm_coalesce_tables(KERNEL_CHART_LAYER0_DEFAULTS, kv)
         schema_errors = list(self.kernel_values_validator.iter_errors(effective))
         self.assertEqual(
             schema_errors,
             [],
-            "merged kernel-values.yaml failed nexus_v2@60f28c5c values.schema.json: "
+            "merged kernel-values.yaml failed nexus_v2@84a131fe values.schema.json: "
             + "; ".join(e.message for e in schema_errors),
         )
 
@@ -456,7 +468,7 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
         expected_kernel_digest = self.kernel_pin["binaries"]["image_manifest_digest"]
         self.assertEqual(
             expected_kernel_digest,
-            "sha256:c22e2b918bfffa9f087630df6f3c4c1cb92ca2a355ec7524b3a33205fab2b8f2",
+            "sha256:bfd7a6f571f98d269fbcedb8b280efa472ef8551c411661de1ae58d5386c1236",
         )
         self.assertEqual(
             kv["image"].split("@", 1)[1],
@@ -652,27 +664,27 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
             "values.schema.json must reject unknown top-level keys",
         )
 
-        # Chart 0.2.0 (nexus_v2#219) closed declarations, closed resources, and input-vs-factory guards.
+        # Chart 0.2.2 (nexus_v2#250) closed declarations, closed resources, and input-vs-factory guards.
         for forbidden_decl_member in ("installed", "speculate", "svid", "unknownMember"):
             bad_decl = copy.deepcopy(effective)
             bad_decl["declarations"][forbidden_decl_member] = {}
             self.assertTrue(
                 list(self.kernel_values_validator.iter_errors(bad_decl)),
-                f"chart 0.2.0 values.schema.json must reject declarations.{forbidden_decl_member}",
+                f"chart 0.2.2 values.schema.json must reject declarations.{forbidden_decl_member}",
             )
 
         bad_resources = copy.deepcopy(effective)
         bad_resources["resources"]["requests"]["ephemeral-storage"] = "1Gi"
         self.assertTrue(
             list(self.kernel_values_validator.iter_errors(bad_resources)),
-            "chart 0.2.0 values.schema.json must reject non-cpu/memory resources keys",
+            "chart 0.2.2 values.schema.json must reject non-cpu/memory resources keys",
         )
 
         bad_input_beside_factory = copy.deepcopy(effective)
         bad_input_beside_factory["input"] = "custom-input-configmap"
         self.assertTrue(
             list(self.kernel_values_validator.iter_errors(bad_input_beside_factory)),
-            "chart 0.2.0 values.schema.json must reject non-empty input beside installation.trustDomain/factory",
+            "chart 0.2.2 values.schema.json must reject non-empty input beside installation.trustDomain/factory",
         )
 
     def test_installation_and_stream_declarations_match_schemas_and_core(self) -> None:
@@ -1011,7 +1023,7 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
         self.assertEqual(merged_012["declarations"]["gate"], vals_harbor["declarations"]["gate"])
         self.assertEqual(merged_012["declarations"]["publish"], vals_harbor["declarations"]["publish"])
         self.assertEqual(merged_012["declarations"]["keys"], vals_harbor["declarations"]["keys"])
-        # Effective merged document is 100% valid against nexus_v2@60f28c5c values.schema.json:
+        # Effective merged document is 100% valid against nexus_v2@84a131fe values.schema.json:
         self.assertEqual(list(self.kernel_values_validator.iter_errors(merged_012)), [])
 
         # 4. Self-contained rendered harbor installation passes installation.schema.json with zero
@@ -1604,13 +1616,27 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
                     doraise=True,
                 )
 
-        # Verify base up.sh installs pinned Cilium 1.20.5 matching deps.txt (#123).
+        # Verify base up.sh installs digest-pinned Cilium 1.20.5 matching deps.txt (#123), fails
+        # closed if flannel/kube-router is active, enables L7 DNS proxy, and waits for
+        # cilium/cilium-operator rollout before waiting for the dynamically-installed CNP CRD.
         base_up_text = (SCRIPTS_DIR / "up.sh").read_text(encoding="utf-8")
+        self.assertIn(
+            "sha256:873a782bf1064b08fbb05f64c4ed50fcb66d6f05f981f817bddd91f038b69935",
+            base_up_text,
+        )
         self.assertIn(self.deps_pins["quay.io/cilium/cilium"].split("@", 1)[1], base_up_text)
         self.assertIn(self.deps_pins["quay.io/cilium/operator-generic"].split("@", 1)[1], base_up_text)
         self.assertIn(self.deps_pins["quay.io/cilium/cilium-envoy"].split("@", 1)[1], base_up_text)
+        self.assertIn("l7Proxy=true", base_up_text)
+        self.assertIn("dnsProxy.dnsRejectResponseCode=nameError", base_up_text)
+        self.assertIn("--flannel-backend=none --disable-network-policy", base_up_text)
         self.assertIn("crd/ciliumnetworkpolicies.cilium.io", base_up_text)
         self.assertIn("daemonset/cilium", base_up_text)
+        self.assertLess(
+            base_up_text.index("rollout status deployment/cilium-operator"),
+            base_up_text.index("wait --for=condition=Established"),
+            "up.sh must wait for cilium-operator rollout before waiting for CiliumNetworkPolicy CRD",
+        )
 
         # Verify core-up.sh registry proxy image matches deps.txt pin, enforces Cilium fail-closed
         # with zero no-Cilium fallback branches, pushes boundary + vcluster ring charts (#123),
@@ -1952,14 +1978,14 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
                 argparse.Namespace(
                     archive=tar_path,
                     repo="nexus/kernel-node",
-                    tag="60f28c5c",
+                    tag="84a131fe",
                     expected_digest=img_idx_dig,
                 ),
             )
             self.assertIn(("nexus/kernel-node", amd_dig), fake_rc.manifests)
             self.assertIn(("nexus/kernel-node", arm_dig), fake_rc.manifests)
-            self.assertIn(("nexus/kernel-node", "60f28c5c"), fake_rc.manifests)
-            top_mt, top_raw = fake_rc.manifests[("nexus/kernel-node", "60f28c5c")]
+            self.assertIn(("nexus/kernel-node", "84a131fe"), fake_rc.manifests)
+            top_mt, top_raw = fake_rc.manifests[("nexus/kernel-node", "84a131fe")]
             self.assertEqual(top_mt, "application/vnd.oci.image.index.v1+json")
             self.assertEqual("sha256:" + hashlib.sha256(top_raw).hexdigest(), img_idx_dig)
 
@@ -1970,7 +1996,7 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
                     argparse.Namespace(
                         archive=tar_path,
                         repo="nexus/kernel-node",
-                        tag="60f28c5c",
+                        tag="84a131fe",
                         expected_digest="sha256:" + "0" * 64,
                     ),
                 )
@@ -2363,6 +2389,12 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
         self.assertIn('FORGEJO_ADMIN_TOKEN_FILE="${THROWAWAY_FORGEJO_ADMIN_TOKEN_FILE:-}"', core_up_text)
         self.assertNotIn("FORGEJO_ADMIN_TOKEN_FILE=\"${THROWAWAY_FORGEJO_ADMIN_TOKEN_FILE:-${CONTROLLER_GIT_TOKEN_FILE}}\"", core_up_text)
         self.assertIn("WARNING: [8/8] Skipping Forgejo webhook and branch protection", core_up_text)
+
+    def test_live_host_stack_honors_kernel_image_dir_override(self) -> None:
+        stack_src = (REPO_ROOT / "harness" / "probes" / "live_host" / "stack.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn('os.environ.get("KERNEL_IMAGE_DIR")', stack_src)
 
 
 if __name__ == "__main__":

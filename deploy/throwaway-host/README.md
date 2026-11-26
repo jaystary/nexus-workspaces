@@ -39,11 +39,11 @@ Zero TLS private keys, passwords, Forgejo tokens, host IPv4 addresses, or real i
 
 ---
 
-## Pinned `nexus_v2` Baseline (`60f28c5c`, Chart `0.2.0`)
+## Pinned `nexus_v2` Baseline (`84a131fe`, Chart `0.2.2`)
 
-`deploy/throwaway-host/kernel-values.yaml` and `fixtures/kernel-contract/kernel-pin.json` pin `nexus_v2` commit `60f28c5c4b04dd9a89e27edf3c68471c289cec51` (PR `#219`, chart `0.2.0`, image tag `0.2.0-60f28c5`, multi-arch image index `sha256:c22e2b918bfffa9f087630df6f3c4c1cb92ca2a355ec7524b3a33205fab2b8f2`):
+`deploy/throwaway-host/kernel-values.yaml` and `fixtures/kernel-contract/kernel-pin.json` pin `nexus_v2` commit `84a131fefdb4e421f5f71ba495c3fcd6a28383c1` (PR `#250`, chart `0.2.2`, image tag `0.2.2-84a131f`, multi-arch image index `sha256:bfd7a6f571f98d269fbcedb8b280efa472ef8551c411661de1ae58d5386c1236`):
 
-- **Layer-2 defence-in-depth pins:** `input: ""`, `imagePullPolicy: IfNotPresent`, `shutdown`, `serviceAccount: ""`, `edgeKeys.otherOrigin: false`, `secrets.viewsKey: ""` (optional; set to `kern-views-key` when `THROWAWAY_ENABLE_VIEWS_KEY=1`), `forge.declarations`, `declarations.publish` (`authority/blobs`, `betrieb/authority`, `786423`), and `declarations.gate` carrying D21 + W2 + W1 file classes plus both `code` and `authority` rules.
+- **Layer-2 defence-in-depth pins:** `input: ""`, `imagePullPolicy: IfNotPresent`, `shutdown`, `serviceAccount: ""`, `nodeSelector: {}`, `tolerations: []`, `affinity: {}`, `topologySpreadConstraints: []`, `edgeKeys.otherOrigin: false`, `secrets.viewsKey: ""` (optional; set to `kern-views-key` when `THROWAWAY_ENABLE_VIEWS_KEY=1`), `forge.declarations`, `declarations.publish` (`authority/blobs`, `betrieb/authority`, `786423`), and `declarations.gate` carrying D21 + W2 + W1 file classes plus both `code` and `authority` rules.
 - **Layer-1 separation:** `kernel-values.yaml` deliberately omits `streams`, `declarations.authority`, and `declarations.calls` so Layer 2 never overwrites `$declaration/kernel/enterprise.generated.yaml`.
 - **Operator `installationCalls`:** Grants E2E acceptance operator rights (`checkpoint`, `checkpoint-proof`, `archive`, `budget`, `budgets`, `mode`, `set-mode`, `stream-open`, `flows`, `holds`, `signals`, plus per-capability `project`/`fold`/`records`/`release-history` and `c-<capability>` standing budget tasks when `THROWAWAY_OPERATOR_CAPABILITIES` is set).
 - **W1 `egress.adapters` sole writer (`SPEC.md` §8.5):** `kernel-values.yaml` defaults to `egress.adapters: []` (matching `installation-kernel.yaml` `core.adapters.declared: []`); when `THROWAWAY_ADAPTERS` is supplied (e.g. `bestand-adapter:8443`), `render-core.py` writes the exact matching `{name, port}` set into both `Application/kernel` `valuesObject` `egress.adapters` and the rendered `installation.core.adapters.declared` overlay.
@@ -52,17 +52,21 @@ Zero TLS private keys, passwords, Forgejo tokens, host IPv4 addresses, or real i
 
 ## Prerequisites & Pushing Images
 
-1. Bring up the base stack with the target trust domain (required first on a fresh host so Forgejo, Keycloak, and the in-cluster OCI registry exist before pushing images and creating the declaration repository; switching `THROWAWAY_TRUST_DOMAIN` on an existing host requires `THROWAWAY_TEARDOWN_BASE=1 make throwaway-acceptance-down` or `make throwaway-base-down` first because SPIRE Server persists its trust domain):
+0. **Host Kubernetes prerequisites (k3s + Cilium `1.20.5`, `#123`):**
+   - Start k3s with Flannel and the embedded `kube-router` network-policy controller disabled (`--flannel-backend=none --disable-network-policy`, keeping `kube-proxy`); `up.sh` refuses a node running Flannel because `kube-router` ignores `CiliumNetworkPolicy` and drops Cilium-only DNS and `kube-apiserver` traffic.
+   - Configure `/etc/rancher/k3s/registries.yaml` on the node to mirror `oci-registry.registry-sys.svc.cluster.local:5000` to `http://localhost:30500` (the throwaway pull-through proxy) so containerd resolves mirrored ring and adapter images under `installation.registry.url`.
+   - When running k3s inside a privileged container (e.g. `rancher/k3s:v1.35.10-k3s1`), run `mount --make-rshared /` inside the container before `make throwaway-base-up` (required for Cilium's `mount-bpf-fs` and `/var/run/netns` mounts; must be repeated after container restarts; not needed on VM hosts).
+1. Bring up the base stack with the target trust domain (required first on a fresh host so Cilium `1.20.5`, Forgejo, Keycloak, and the in-cluster OCI registry exist before pushing images and creating the declaration repository; switching `THROWAWAY_TRUST_DOMAIN` on an existing host requires `THROWAWAY_TEARDOWN_BASE=1 make throwaway-acceptance-down` or `make throwaway-base-down` first because SPIRE Server persists its trust domain):
    ```sh
    export KUBECONFIG=/path/to/throwaway-host.kubeconfig
    # Default trust domain (`throwaway.example.invalid`), or pass THROWAWAY_TRUST_DOMAIN=harbor.example:
    make throwaway-base-up
    ```
-2. Push the pinned `nexus_v2@60f28c5c` (`0.2.0-60f28c5`) kernel archive and package `workspace-controller` and `key-stand-in` into the in-cluster registry:
+2. Push the pinned `nexus_v2@84a131fe` (`0.2.2-84a131f`) kernel archive and package `workspace-controller` and `key-stand-in` into the in-cluster registry:
    ```sh
    COMMIT=$(python3 -c 'import json; print(json.load(open("fixtures/kernel-contract/kernel-pin.json"))["commit"])')
    IMG_DIGEST=$(python3 -c 'import json; print(json.load(open("fixtures/kernel-contract/kernel-pin.json"))["binaries"]["image_manifest_digest"])')
-   KERNEL_TAR="/opt/nexus-kernel-image/${COMMIT}/kernel.tar"
+   KERNEL_TAR="${KERNEL_IMAGE_DIR:-/opt/nexus-kernel-image/${COMMIT}}/kernel.tar"
 
    kubectl -n registry-sys get configmap registry-ca -o jsonpath='{.data.ca\.pem}' > /tmp/reg-ca.pem
    kubectl -n registry-sys port-forward svc/oci-registry 15000:5000 >/dev/null 2>&1 &

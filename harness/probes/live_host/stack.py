@@ -338,7 +338,7 @@ class Stack:
         self.plants = plants
         self.pin = json.loads(KERNEL_PIN.read_text(encoding="utf-8"))
         self.handover = Path(os.environ.get("KERNEL_HANDOVER_DIR") or Path(self.pin["binaries"]["handover_root"]) / self.pin["commit"])
-        self.image_dir = Path(self.pin["binaries"]["image_handover_root"]) / self.pin["commit"]
+        self.image_dir = Path(os.environ.get("KERNEL_IMAGE_DIR") or Path(self.pin["binaries"]["image_handover_root"]) / self.pin["commit"])
         ns, pre = host.namespace, host.prefix
         self.pg_names = [f"postgres.{ns}.svc.cluster.local", f"postgres.{ns}.svc", f"postgres.{ns}", "postgres"]
         self.repo_slug = f"{pre}org/declarations"

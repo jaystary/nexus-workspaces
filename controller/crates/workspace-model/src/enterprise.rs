@@ -53,12 +53,15 @@ pub const ALLOWED_KERNEL_GENERATED_DECLARATION_KEYS: &[&str] = &[
     "capabilities",
     "new_runs",
     "rule_sets",
+    "rule_signatures",
     "flow",
     "calls",
     "bindings",
     "adapters",
     "views",
     "four_eyes",
+    "duties",
+    "inbound",
     "tables",
 ];
 
@@ -367,21 +370,72 @@ pub fn has_group_prefix_ci(value: &str) -> bool {
     value.len() >= 6 && value.as_bytes()[..6].eq_ignore_ascii_case(b"group:")
 }
 
-/// Validates a lowered authority processing or participant subject (`bearbeitung:<capability>` or
-/// `beteiligte:<name>[@<unit>]`) emitted by `bind` in `declarations.authority` and
+/// Maximum byte length of an organizational unit identifier (`nexus_v2` `N42`, `authority.rs`).
+pub const UNIT_ID_MAX_LEN: usize = 128;
+
+/// Validates an organizational unit identifier (`nexus_v2` `N42`, `kernel-core/src/authority.rs`):
+/// non-empty, at most 128 bytes, first byte ASCII alphanumeric, all bytes ASCII alphanumeric or
+/// `-`, `_`, `.` (forbidding `@`, `/`, `:`, whitespace, quotes, and control characters).
+#[must_use]
+pub fn is_valid_unit_id(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let Some(first) = bytes.first() else {
+        return false;
+    };
+    bytes.len() <= UNIT_ID_MAX_LEN
+        && first.is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Splits an optional `@<unit>` organizational unit suffix (`nexus_v2` `N42`).
+///
+/// Returns `Some((raw, None))` when no `@` is present, `Some((base, Some(unit)))` when `@` is
+/// followed by a valid [`is_valid_unit_id`], or `None` when `@` is followed by an empty or
+/// malformed unit identifier (including a second `@`).
+#[must_use]
+pub fn split_optional_unit_suffix(raw: &str) -> Option<(&str, Option<&str>)> {
+    match raw.split_once('@') {
+        None => Some((raw, None)),
+        Some((base, unit)) if !base.is_empty() && is_valid_unit_id(unit) => {
+            Some((base, Some(unit)))
+        }
+        Some(_) => None,
+    }
+}
+
+/// Validates standard RFC 4648 base64 with padding (`nexus_v2` `kernel-core/src/dsse.rs`).
+#[must_use]
+pub fn is_valid_standard_base64(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return false;
+    }
+    let pad = if bytes.ends_with(b"==") {
+        2
+    } else if bytes.ends_with(b"=") {
+        1
+    } else {
+        0
+    };
+    let data = &bytes[..bytes.len() - pad];
+    data.iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+}
+
+/// Validates a lowered authority processing or participant subject (`bearbeitung:<capability>[@<unit>]`
+/// or `beteiligte:<name>[@<unit>]`) emitted by `bind` in `declarations.authority` and
 /// `declarations.calls` (`row_calls`, `SPEC.md` §8.4).
 #[must_use]
 pub fn is_valid_authority_row_subject(raw: &str) -> bool {
-    if let Some(cap) = raw.strip_prefix("bearbeitung:") {
-        return validate_rfc1035_label(cap, MAX_DNS_LABEL_LEN).is_ok();
-    }
-    if let Some(rest) = raw.strip_prefix("beteiligte:") {
-        return match rest.split_once('@') {
-            Some((name, unit)) => {
-                validate_rfc1035_label(name, MAX_DNS_LABEL_LEN).is_ok()
-                    && validate_rfc1035_label(unit, MAX_DNS_LABEL_LEN).is_ok()
-            }
-            None => validate_rfc1035_label(rest, MAX_DNS_LABEL_LEN).is_ok(),
+    if let Some(rest) = raw
+        .strip_prefix("bearbeitung:")
+        .or_else(|| raw.strip_prefix("beteiligte:"))
+    {
+        return match split_optional_unit_suffix(rest) {
+            Some((name, _)) => validate_rfc1035_label(name, MAX_DNS_LABEL_LEN).is_ok(),
+            None => false,
         };
     }
     false
@@ -931,14 +985,25 @@ pub fn validate_enterprise_binding_value(
                                     let up = join_index(&units_ptr, u_idx);
                                     if let Some(u_str) =
                                         ctx.as_trimmed_non_empty_string(u_item, &up)
-                                        && contains_spiffe_scheme_ci(&u_str)
                                     {
-                                        ctx.err_val(
-                                            &up,
-                                            "enterprise-spiffe-subject-forbidden",
-                                            "W6",
-                                            "`enterprise.accounts[].units[]` must not carry a `spiffe://` subject (`SPEC.md` §8.4)",
-                                        );
+                                        if contains_spiffe_scheme_ci(&u_str) {
+                                            ctx.err_val(
+                                                &up,
+                                                "enterprise-spiffe-subject-forbidden",
+                                                "W6",
+                                                "`enterprise.accounts[].units[]` must not carry a `spiffe://` subject (`SPEC.md` §8.4)",
+                                            );
+                                        } else if !is_valid_unit_id(&u_str) {
+                                            ctx.err_val(
+                                                &up,
+                                                "schema-invalid-format",
+                                                "schema",
+                                                format!(
+                                                    "`{}` must be a valid organizational unit id (`nexus_v2` `N42`)",
+                                                    display_ptr(&up)
+                                                ),
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -972,14 +1037,25 @@ pub fn validate_enterprise_binding_value(
                                         let unit_ptr = join_pointer(&mp, "unit");
                                         if let Some(unit_str) =
                                             ctx.as_trimmed_non_empty_string(unit_val, &unit_ptr)
-                                            && contains_spiffe_scheme_ci(&unit_str)
                                         {
-                                            ctx.err_val(
-                                                &unit_ptr,
-                                                "enterprise-spiffe-subject-forbidden",
-                                                "W6",
-                                                "`enterprise.accounts[].memberships[].unit` must not carry a `spiffe://` subject (`SPEC.md` §8.4)",
-                                            );
+                                            if contains_spiffe_scheme_ci(&unit_str) {
+                                                ctx.err_val(
+                                                    &unit_ptr,
+                                                    "enterprise-spiffe-subject-forbidden",
+                                                    "W6",
+                                                    "`enterprise.accounts[].memberships[].unit` must not carry a `spiffe://` subject (`SPEC.md` §8.4)",
+                                                );
+                                            } else if !is_valid_unit_id(&unit_str) {
+                                                ctx.err_val(
+                                                    &unit_ptr,
+                                                    "schema-invalid-format",
+                                                    "schema",
+                                                    format!(
+                                                        "`{}` must be a valid organizational unit id (`nexus_v2` `N42`)",
+                                                        display_ptr(&unit_ptr)
+                                                    ),
+                                                );
+                                            }
                                         }
                                     }
                                     let role = ctx.require_non_empty_string(m_obj, &mp, "role");
@@ -1612,9 +1688,10 @@ pub fn validate_kernel_generated_value(
     // 5. Optional `declarations.calls[]`: deeply zero `null`s, exact 4-field shape (`subject`,
     //    `call`, `capability`, `object_type`) — plus required non-empty capability `tasks`
     //    strictly for `budgets` — `group:` subjects (or `bearbeitung:`/`beteiligte:` row-read
-    //    subjects strictly for `project`/`records`/`holds`/`signals`), zero `spiffe://`, strict
-    //    enterprise call allow-list.
+    //    subjects strictly for `project`/`records`/`holds`/`signals`, or `bearbeitung:<cap>` for
+    //    `inbound`), zero `spiffe://`, strict enterprise call allow-list.
     let mut calls = Vec::new();
+    let mut has_inbound_call = false;
     if let Some(calls_val) = decl_obj.get("calls")
         && !calls_val.is_null()
     {
@@ -1628,6 +1705,7 @@ pub fn validate_kernel_generated_value(
                         continue;
                     };
                     let is_budgets = c_obj.get("call").and_then(Value::as_str) == Some("budgets");
+                    let is_inbound = c_obj.get("call").and_then(Value::as_str) == Some("inbound");
                     let allowed_call_fields: &[&str] = if is_budgets {
                         &["subject", "call", "capability", "object_type", "tasks"]
                     } else {
@@ -1658,13 +1736,23 @@ pub fn validate_kernel_generated_value(
                         capability.as_deref(),
                         object_type.as_deref(),
                     ) {
-                        let cap_scoped = !cap_str.is_empty() && ot_str.is_empty();
-                        let factory_scoped = cap_str.is_empty() && !ot_str.is_empty();
-                        call_allowed = (cap_scoped && ALLOWED_CAPABILITY_CALLS.contains(&call_str))
-                            || (factory_scoped && ALLOWED_FACTORY_CALLS.contains(&call_str));
-                        row_call_allowed = (cap_scoped
-                            && ALLOWED_ROW_CAPABILITY_CALLS.contains(&call_str))
-                            || (factory_scoped && ALLOWED_ROW_FACTORY_CALLS.contains(&call_str));
+                        if call_str == "inbound" {
+                            call_allowed =
+                                cap_str.is_empty() && is_trimmed_non_empty_printable(ot_str);
+                            if call_allowed {
+                                has_inbound_call = true;
+                            }
+                        } else {
+                            let cap_scoped = !cap_str.is_empty() && ot_str.is_empty();
+                            let factory_scoped = cap_str.is_empty() && !ot_str.is_empty();
+                            call_allowed = (cap_scoped
+                                && ALLOWED_CAPABILITY_CALLS.contains(&call_str))
+                                || (factory_scoped && ALLOWED_FACTORY_CALLS.contains(&call_str));
+                            row_call_allowed = (cap_scoped
+                                && ALLOWED_ROW_CAPABILITY_CALLS.contains(&call_str))
+                                || (factory_scoped
+                                    && ALLOWED_ROW_FACTORY_CALLS.contains(&call_str));
+                        }
                         if !call_allowed {
                             ctx.err_val(
                                 &join_pointer(&ip, "call"),
@@ -1683,8 +1771,20 @@ pub fn validate_kernel_generated_value(
                                 &join_pointer(&ip, "subject"),
                                 "kernel-call-spiffe-subject-forbidden",
                                 "W6",
-                                "`declarations.calls[].subject` must not be a `spiffe://` subject; only `group:` role subjects (or `bearbeitung:`/`beteiligte:` row-read subjects for `project`/`records`/`holds`/`signals`) are admitted (`SPEC.md` §8.4)",
+                                "`declarations.calls[].subject` must not be a `spiffe://` subject; only `group:` role subjects (or `bearbeitung:`/`beteiligte:` row-read subjects for `project`/`records`/`holds`/`signals`, or `bearbeitung:<capability>` for `inbound`) are admitted (`SPEC.md` §8.4)",
                             );
+                        } else if is_inbound {
+                            let ok = subj.strip_prefix("bearbeitung:").is_some_and(|cap| {
+                                validate_rfc1035_label(cap, MAX_DNS_LABEL_LEN).is_ok()
+                            });
+                            if !ok {
+                                ctx.err_val(
+                                    &join_pointer(&ip, "subject"),
+                                    "kernel-call-invalid-subject",
+                                    "W6",
+                                    "`declarations.calls[]` with `call: inbound` admits only `bearbeitung:<capability>` subjects (`SPEC.md` §8.4, `nexus_v2` `N20a`)",
+                                );
+                            }
                         } else if subj.starts_with("group:") && subj.len() > "group:".len() {
                             // Cross-file `validate.rs` checks exact `group:<groupScheme>`, factory, Stream, and role.
                         } else if is_valid_authority_row_subject(subj) {
@@ -1806,6 +1906,39 @@ pub fn validate_kernel_generated_value(
         && !tables_val.is_null()
     {
         validate_tables_section(&mut ctx, tables_val);
+    }
+
+    // 10. Optional `declarations.rule_signatures[]`: deeply zero `null`s, DSSE v1 envelopes (`nexus_v2#238`).
+    if let Some(sigs_val) = decl_obj.get("rule_signatures")
+        && !sigs_val.is_null()
+    {
+        validate_rule_signatures_section(&mut ctx, sigs_val);
+    }
+
+    // 11. Optional `declarations.duties`: deeply zero `null`s, per-action kernel duties (`nexus_v2` `N12a`).
+    if let Some(duties_val) = decl_obj.get("duties")
+        && !duties_val.is_null()
+    {
+        validate_duties_section(&mut ctx, duties_val);
+    }
+
+    // 12. Optional `declarations.inbound`: deeply zero `null`s, required whenever any `call: inbound`
+    //     exists in `declarations.calls` (`nexus_v2` `N20a`).
+    let has_inbound_section = if let Some(inbound_val) = decl_obj.get("inbound")
+        && !inbound_val.is_null()
+    {
+        validate_inbound_section(&mut ctx, inbound_val);
+        true
+    } else {
+        false
+    };
+    if has_inbound_call && !has_inbound_section {
+        ctx.err_val(
+            "/declarations/calls",
+            "kernel-inbound-missing-config",
+            "W6",
+            "`declarations.calls` declares `call: inbound`, which requires `declarations.inbound` (`SPEC.md` §8.4, `nexus_v2` `N20a`)",
+        );
     }
 
     if ctx.findings.is_empty()
@@ -2445,6 +2578,201 @@ fn validate_tables_section(ctx: &mut EnterpriseValidatorCtx<'_>, tables_val: &Va
     }
 }
 
+const ALLOWED_DUTY_NAMES: &[&str] = &["vier-augen", "datenschutz.fachdaten-person"];
+const DSSE_INTOTO_PAYLOAD_TYPE: &str = "application/vnd.in-toto+json";
+
+fn validate_rule_signatures_section(ctx: &mut EnterpriseValidatorCtx<'_>, sigs_val: &Value) {
+    let ptr = "/declarations/rule_signatures";
+    ctx.check_no_deep_null(sigs_val, ptr);
+    let Some(items) = sigs_val.as_array() else {
+        ctx.err_val(
+            ptr,
+            "schema-invalid-type",
+            "schema",
+            "`/declarations/rule_signatures` must be a YAML sequence",
+        );
+        return;
+    };
+    for (idx, item) in items.iter().enumerate() {
+        let ip = join_index(ptr, idx);
+        let Some(env_obj) = ctx.require_object(item, &ip) else {
+            continue;
+        };
+        ctx.check_closed_keys(
+            env_obj,
+            &ip,
+            &["payloadType", "payload", "signatures"],
+            "schema-unknown-field",
+            "schema",
+        );
+        if let Some(pt) = ctx.require_trimmed_non_empty_string(env_obj, &ip, "payloadType")
+            && pt != DSSE_INTOTO_PAYLOAD_TYPE
+        {
+            ctx.err_val(
+                &join_pointer(&ip, "payloadType"),
+                "schema-invalid-const",
+                "schema",
+                format!(
+                    "`{}` must equal `{DSSE_INTOTO_PAYLOAD_TYPE}` (`nexus_v2#238`)",
+                    join_pointer(&ip, "payloadType")
+                ),
+            );
+        }
+        if let Some(payload) = ctx.require_trimmed_non_empty_string(env_obj, &ip, "payload")
+            && !is_valid_standard_base64(&payload)
+        {
+            ctx.err_val(
+                &join_pointer(&ip, "payload"),
+                "schema-invalid-format",
+                "schema",
+                format!(
+                    "`{}` must be standard padded base64 (`nexus_v2#238`)",
+                    join_pointer(&ip, "payload")
+                ),
+            );
+        }
+        if let Some(sigs_field) = ctx.require_field(env_obj, &ip, "signatures") {
+            let sp = join_pointer(&ip, "signatures");
+            match sigs_field.as_array() {
+                Some(sig_items) if !sig_items.is_empty() => {
+                    for (s_idx, sig_item) in sig_items.iter().enumerate() {
+                        let sip = join_index(&sp, s_idx);
+                        let Some(sig_obj) = ctx.require_object(sig_item, &sip) else {
+                            continue;
+                        };
+                        ctx.check_closed_keys(
+                            sig_obj,
+                            &sip,
+                            &["keyid", "sig"],
+                            "schema-unknown-field",
+                            "schema",
+                        );
+                        let _ = ctx.require_trimmed_non_empty_string(sig_obj, &sip, "keyid");
+                        if let Some(sig) =
+                            ctx.require_trimmed_non_empty_string(sig_obj, &sip, "sig")
+                            && !is_valid_standard_base64(&sig)
+                        {
+                            ctx.err_val(
+                                &join_pointer(&sip, "sig"),
+                                "schema-invalid-format",
+                                "schema",
+                                format!(
+                                    "`{}` must be standard padded base64 (`nexus_v2#238`)",
+                                    join_pointer(&sip, "sig")
+                                ),
+                            );
+                        }
+                    }
+                }
+                Some(_) => ctx.err_val(
+                    &sp,
+                    "schema-empty-collection",
+                    "schema",
+                    format!("`{sp}` must contain at least one signature (`nexus_v2#238`)"),
+                ),
+                None => ctx.err_val(
+                    &sp,
+                    "schema-invalid-type",
+                    "schema",
+                    format!("`{sp}` must be a YAML sequence"),
+                ),
+            }
+        }
+    }
+}
+
+fn validate_duties_section(ctx: &mut EnterpriseValidatorCtx<'_>, duties_val: &Value) {
+    let ptr = "/declarations/duties";
+    ctx.check_no_deep_null(duties_val, ptr);
+    let Some(duties_map) = ctx.require_object(duties_val, ptr) else {
+        return;
+    };
+    for (action, list_val) in duties_map {
+        let ap = join_pointer(ptr, action);
+        if !is_trimmed_non_empty_printable(action) {
+            ctx.err_key(
+                &ap,
+                "schema-invalid-format",
+                "schema",
+                "`/declarations/duties` action names must be trimmed non-empty printable strings",
+            );
+        }
+        match list_val.as_array() {
+            Some(items) if !items.is_empty() => {
+                let mut seen = BTreeSet::new();
+                for (idx, item) in items.iter().enumerate() {
+                    let dp = join_index(&ap, idx);
+                    if let Some(duty) = ctx.as_trimmed_non_empty_string(item, &dp) {
+                        if !ALLOWED_DUTY_NAMES.contains(&duty.as_str()) {
+                            ctx.err_val(
+                                &dp,
+                                "schema-invalid-format",
+                                "schema",
+                                format!("unsupported duty `{duty}` at `{dp}` (`nexus_v2` `N12a`)"),
+                            );
+                        } else if !seen.insert(duty.clone()) {
+                            ctx.err_val(
+                                &dp,
+                                "schema-invalid-format",
+                                "schema",
+                                format!("duplicate duty `{duty}` at `{dp}` (`nexus_v2` `N12a`)"),
+                            );
+                        }
+                    }
+                }
+            }
+            Some(_) => ctx.err_val(
+                &ap,
+                "schema-empty-collection",
+                "schema",
+                format!("`{ap}` must declare at least one duty (`nexus_v2` `N12a`)"),
+            ),
+            None => ctx.err_val(
+                &ap,
+                "schema-invalid-type",
+                "schema",
+                format!("`{ap}` must be a YAML sequence"),
+            ),
+        }
+    }
+}
+
+fn validate_inbound_section(ctx: &mut EnterpriseValidatorCtx<'_>, inbound_val: &Value) {
+    let ptr = "/declarations/inbound";
+    ctx.check_no_deep_null(inbound_val, ptr);
+    let Some(inbound_obj) = ctx.require_object(inbound_val, ptr) else {
+        return;
+    };
+    ctx.check_closed_keys(
+        inbound_obj,
+        ptr,
+        &["chain", "task"],
+        "schema-unknown-field",
+        "schema",
+    );
+    if let Some(chain) = ctx.require_trimmed_non_empty_string(inbound_obj, ptr, "chain") {
+        let rest = chain.replacen("{id}", "", 1);
+        if !chain.contains("{id}") || rest.contains(['{', '}']) {
+            ctx.err_val(
+                "/declarations/inbound/chain",
+                "schema-invalid-format",
+                "schema",
+                "`/declarations/inbound/chain` must contain `{id}` exactly once and no other placeholders (`nexus_v2` `N20a`)",
+            );
+        }
+    }
+    if let Some(task) = ctx.require_trimmed_non_empty_string(inbound_obj, ptr, "task")
+        && task.contains(['{', '}'])
+    {
+        ctx.err_val(
+            "/declarations/inbound/task",
+            "schema-invalid-format",
+            "schema",
+            "`/declarations/inbound/task` must not contain template placeholders (`nexus_v2` `N20a`)",
+        );
+    }
+}
+
 fn validate_authority_section(
     ctx: &mut EnterpriseValidatorCtx<'_>,
     auth_val: &Value,
@@ -2573,9 +2901,49 @@ fn validate_authority_section(
                             }
                         }
                     }
-                    // Forward-compatible `nexus_v2#210` optional `accounts[].person` and `accounts[].units` fields.
+                    // `nexus_v2#210` / `#242` optional `accounts[].person` and `accounts[].units` fields.
                     check_subject_field_no_spiffe(ctx, obj, &ip, "person");
-                    check_subject_field_no_spiffe(ctx, obj, &ip, "units");
+                    if let Some(units_val) = obj.get("units") {
+                        let up = join_pointer(&ip, "units");
+                        match units_val.as_array() {
+                            Some(u_items) => {
+                                for (u_idx, u_item) in u_items.iter().enumerate() {
+                                    let uip = join_index(&up, u_idx);
+                                    if let Some(u_str) =
+                                        ctx.as_trimmed_non_empty_string(u_item, &uip)
+                                    {
+                                        if contains_spiffe_scheme_ci(&u_str) {
+                                            ctx.err_val(
+                                                &uip,
+                                                "authority-spiffe-subject-forbidden",
+                                                "W6",
+                                                format!(
+                                                    "`{}` must not carry a `spiffe://` subject (`SPEC.md` §8.4)",
+                                                    display_ptr(&uip)
+                                                ),
+                                            );
+                                        } else if !is_valid_unit_id(&u_str) {
+                                            ctx.err_val(
+                                                &uip,
+                                                "schema-invalid-format",
+                                                "schema",
+                                                format!(
+                                                    "`{}` must be a valid organizational unit id (`nexus_v2` `N42`)",
+                                                    display_ptr(&uip)
+                                                ),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            None => ctx.err_val(
+                                &up,
+                                "schema-invalid-type",
+                                "schema",
+                                format!("`{}` must be a YAML sequence", display_ptr(&up)),
+                            ),
+                        }
+                    }
                     if let Some(mem_val) = ctx.require_field(obj, &ip, "memberships") {
                         let mp = join_pointer(&ip, "memberships");
                         match mem_val.as_array() {
@@ -2722,9 +3090,104 @@ fn validate_authority_section(
             Some(items) => {
                 for (idx, item) in items.iter().enumerate() {
                     let ip = join_index(up, idx);
-                    if let Some(obj) = ctx.require_object(item, &ip) {
-                        for field in ["id", "name", "parent", "subject"] {
-                            check_subject_field_no_spiffe(ctx, obj, &ip, field);
+                    let Some(obj) = ctx.require_object(item, &ip) else {
+                        continue;
+                    };
+                    ctx.check_closed_keys(
+                        obj,
+                        &ip,
+                        &["id", "parent", "attributes"],
+                        "schema-unknown-field",
+                        "schema",
+                    );
+                    if let Some(id_str) = ctx.require_trimmed_non_empty_string(obj, &ip, "id") {
+                        let id_ptr = join_pointer(&ip, "id");
+                        if contains_spiffe_scheme_ci(&id_str) {
+                            ctx.err_val(
+                                &id_ptr,
+                                "authority-spiffe-subject-forbidden",
+                                "W6",
+                                format!(
+                                    "`{}` must not carry a `spiffe://` subject (`SPEC.md` §8.4)",
+                                    display_ptr(&id_ptr)
+                                ),
+                            );
+                        } else if !is_valid_unit_id(&id_str) {
+                            ctx.err_val(
+                                &id_ptr,
+                                "schema-invalid-format",
+                                "schema",
+                                format!(
+                                    "`{}` must be a valid organizational unit id (`nexus_v2` `N42`)",
+                                    display_ptr(&id_ptr)
+                                ),
+                            );
+                        }
+                    }
+                    if let Some(parent_val) = obj.get("parent") {
+                        let parent_ptr = join_pointer(&ip, "parent");
+                        if let Some(parent_str) =
+                            ctx.as_trimmed_non_empty_string(parent_val, &parent_ptr)
+                        {
+                            if contains_spiffe_scheme_ci(&parent_str) {
+                                ctx.err_val(
+                                    &parent_ptr,
+                                    "authority-spiffe-subject-forbidden",
+                                    "W6",
+                                    format!(
+                                        "`{}` must not carry a `spiffe://` subject (`SPEC.md` §8.4)",
+                                        display_ptr(&parent_ptr)
+                                    ),
+                                );
+                            } else if !is_valid_unit_id(&parent_str) {
+                                ctx.err_val(
+                                    &parent_ptr,
+                                    "schema-invalid-format",
+                                    "schema",
+                                    format!(
+                                        "`{}` must be a valid organizational unit id (`nexus_v2` `N42`)",
+                                        display_ptr(&parent_ptr)
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    if let Some(attrs_val) = obj.get("attributes") {
+                        let ap = join_pointer(&ip, "attributes");
+                        if let Some(attrs_map) = ctx.require_object(attrs_val, &ap) {
+                            for (k, v) in attrs_map {
+                                let kp = join_pointer(&ap, k);
+                                if !is_trimmed_non_empty_printable(k) {
+                                    ctx.err_key(
+                                        &kp,
+                                        "schema-invalid-format",
+                                        "schema",
+                                        "unit attribute key must be a trimmed non-empty printable string",
+                                    );
+                                }
+                                match v {
+                                    Value::String(_) => {
+                                        let _ = ctx.as_non_empty_string(v, &kp);
+                                    }
+                                    Value::Array(vals) => {
+                                        for (v_idx, item_v) in vals.iter().enumerate() {
+                                            let _ = ctx.as_non_empty_string(
+                                                item_v,
+                                                &join_index(&kp, v_idx),
+                                            );
+                                        }
+                                    }
+                                    _ => ctx.err_val(
+                                        &kp,
+                                        "schema-invalid-type",
+                                        "schema",
+                                        format!(
+                                            "`{}` must be a string or sequence of strings (`nexus_v2` `N42`)",
+                                            display_ptr(&kp)
+                                        ),
+                                    ),
+                                }
+                            }
                         }
                     }
                 }
@@ -2928,14 +3391,42 @@ mod tests {
 
         assert!(is_valid_authority_row_subject("bearbeitung:vertragsfrist"));
         assert!(is_valid_authority_row_subject(
+            "bearbeitung:vertragsfrist@fachbereich-betrieb"
+        ));
+        assert!(is_valid_authority_row_subject(
             "beteiligte:vertragsverantwortung"
         ));
         assert!(is_valid_authority_row_subject(
             "beteiligte:vertragsverantwortung-lesen@fachbereich-betrieb"
         ));
+        assert!(is_valid_authority_row_subject(
+            "beteiligte:pruefung@Dept_01.North"
+        ));
         assert!(!is_valid_authority_row_subject("bearbeitung:"));
+        assert!(!is_valid_authority_row_subject("bearbeitung:foo@"));
         assert!(!is_valid_authority_row_subject("beteiligte:foo@bar@baz"));
         assert!(!is_valid_authority_row_subject("/acme/billing/stewards"));
+
+        assert!(is_valid_unit_id("fachbereich-betrieb"));
+        assert!(is_valid_unit_id("Dept_01.North"));
+        assert!(!is_valid_unit_id(""));
+        assert!(!is_valid_unit_id("-bad"));
+        assert!(!is_valid_unit_id("a@b"));
+        assert!(!is_valid_unit_id("a/b"));
+        assert_eq!(
+            split_optional_unit_suffix("/acme/billing/lead@dept-1"),
+            Some(("/acme/billing/lead", Some("dept-1")))
+        );
+        assert_eq!(
+            split_optional_unit_suffix("/acme/billing/lead"),
+            Some(("/acme/billing/lead", None))
+        );
+        assert_eq!(split_optional_unit_suffix("/acme/billing/lead@"), None);
+        assert_eq!(split_optional_unit_suffix("/acme/billing/lead@a@b"), None);
+        assert!(is_valid_standard_base64("eyJ0ZXN0IjoxfQ=="));
+        assert!(!is_valid_standard_base64(""));
+        assert!(!is_valid_standard_base64("not-base64!"));
+        assert!(!is_valid_standard_base64("abc"));
 
         assert!(is_valid_capability_budget_task("c-vertragsfrist"));
         assert!(is_valid_capability_budget_task("c-dispatch-check"));

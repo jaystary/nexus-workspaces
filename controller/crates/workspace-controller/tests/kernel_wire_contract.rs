@@ -90,7 +90,7 @@ impl Drop for ChildGuard {
 }
 
 // ---------------------------------------------------------------------------
-// Test 1: Pinned `nexus_v2` `60f28c5c` (chart `0.2.0`) `openapi.json` + controller calls
+// Test 1: Pinned `nexus_v2` `84a131fe` (chart `0.2.2`) `openapi.json` + controller calls
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -99,15 +99,15 @@ fn kernel_pin_and_gate_openapi_subset_match_serialized_dtos() {
     let pin: Value = serde_json::from_str(&pin_raw).unwrap();
     assert_eq!(
         pin["commit"].as_str(),
-        Some("60f28c5c4b04dd9a89e27edf3c68471c289cec51")
+        Some("84a131fefdb4e421f5f71ba495c3fcd6a28383c1")
     );
-    assert_eq!(pin["short_commit"].as_str(), Some("60f28c5c"));
-    assert_eq!(pin["pr"].as_u64(), Some(219));
-    assert_eq!(pin["chart"]["version"].as_str(), Some("0.2.0"));
-    assert_eq!(pin["openapi"]["routes_count"].as_u64(), Some(46));
+    assert_eq!(pin["short_commit"].as_str(), Some("84a131fe"));
+    assert_eq!(pin["pr"].as_u64(), Some(250));
+    assert_eq!(pin["chart"]["version"].as_str(), Some("0.2.2"));
+    assert_eq!(pin["openapi"]["routes_count"].as_u64(), Some(47));
     assert_eq!(
         pin["openapi"]["sha256"].as_str(),
-        Some("99e88918c3c4baa587c9b433db7a15429e7d5b1b72a6dae2ea88e0fcb59cb2e4")
+        Some("070efb889a02831692f20acc8083dcfe21cce832e8f95bdda8b409fd815e4920")
     );
     let values_schema_bytes =
         fs::read(kernel_contract_dir().join("kernel-values.schema.json")).unwrap();
@@ -155,16 +155,16 @@ fn kernel_pin_and_gate_openapi_subset_match_serialized_dtos() {
     assert_sha256_ref("image_manifest_digest", img_digest);
     assert_eq!(
         img_digest,
-        "sha256:c22e2b918bfffa9f087630df6f3c4c1cb92ca2a355ec7524b3a33205fab2b8f2"
+        "sha256:bfd7a6f571f98d269fbcedb8b280efa472ef8551c411661de1ae58d5386c1236"
     );
     for (plat, expected_digest) in [
         (
             "linux/amd64",
-            "sha256:ba5a81139ddcefba80c9255d2916a76d4136c16a2d827ccbde03aaa4a34f280c",
+            "sha256:2789d775a2ea60e8750ab46f432331e82694dee2230da31d5fa745814b9ca035",
         ),
         (
             "linux/arm64",
-            "sha256:d71d7f45bf8d960d674a1bc17711852a19853b1e01092ce6bc519062d659d102",
+            "sha256:75335c6e51629cbcb8991dd3da68994e93401775f42eff3f2b1418e9c3900b30",
         ),
     ] {
         let plat_digest = pin["binaries"]["image_platform_digests"][plat]
@@ -1595,7 +1595,7 @@ async fn spawn_mock_https_forge(
 }
 
 #[tokio::test]
-#[ignore = "requires live compiled nexus_v2@60f28c5c binaries via KERNEL_HANDOVER_DIR or NEXUS_LIVE_KERNEL_NODE_BIN and NEXUS_LIVE_KEY_STAND_IN_BIN"]
+#[ignore = "requires live compiled nexus_v2@84a131fe binaries via KERNEL_HANDOVER_DIR or NEXUS_LIVE_KERNEL_NODE_BIN and NEXUS_LIVE_KEY_STAND_IN_BIN"]
 async fn live_kernel_node_gate_end_to_end() {
     let pin_raw = fs::read_to_string(kernel_contract_dir().join("kernel-pin.json")).unwrap();
     let pin: Value = serde_json::from_str(&pin_raw).unwrap();
@@ -1780,6 +1780,7 @@ async fn live_kernel_node_gate_end_to_end() {
             "state": "APPROVED",
             "commit_id": head_open,
             "dismissed": false,
+            "official": true,
             "stale": false
         }]),
     );
@@ -1847,6 +1848,7 @@ async fn live_kernel_node_gate_end_to_end() {
                 "state": "COMMENT",
                 "commit_id": head_paged,
                 "dismissed": false,
+                "official": true,
                 "stale": false
             })
         })
@@ -1857,6 +1859,7 @@ async fn live_kernel_node_gate_end_to_end() {
         "state": "APPROVED",
         "commit_id": head_paged,
         "dismissed": false,
+        "official": true,
         "stale": false
     }));
     forge_routes.insert(
@@ -1908,6 +1911,7 @@ async fn live_kernel_node_gate_end_to_end() {
             "state": "APPROVED",
             "commit_id": head_null_status,
             "dismissed": false,
+            "official": true,
             "stale": false
         }]),
     );

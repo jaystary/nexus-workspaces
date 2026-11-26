@@ -4,7 +4,7 @@
 
 Reads the committed throwaway templates (`kernel-values.yaml`, `installation-kernel.yaml`,
 `controller-values.yaml`), validates all parameterized Factory/trust-domain/operator/adapter inputs
-fail-closed against `nexus_v2` (`60f28c5c`, chart `0.2.0`) and `workspaces/v1` rules, and writes:
+fail-closed against `nexus_v2` (`84a131fe`, chart `0.2.2`) and `workspaces/v1` rules, and writes:
   1. `kernel-application.yaml`: multi-source Argo CD `Application/kernel` (Source 0 declaration repo
      `$declaration/kernel/enterprise.generated.yaml` beneath Source 1 OCI `nexus-kernel` chart
      `valuesObject`, matching `SPEC.md` §8.4 and E2E Property 6).
@@ -55,7 +55,7 @@ PINNED_IMAGE_REF_RE = re.compile(
 
 STREAM_PATTERN_PLACEHOLDER = "{stream}"
 
-# Call shapes matching `nexus_v2@60f28c5c` `kernel/crates/kernel-node/src/config.rs:623-725`.
+# Call shapes matching `nexus_v2@84a131fe` `kernel/crates/kernel-node/src/config.rs:623-725`.
 CELL_CALLS = frozenset({"archive", "checkpoint", "checkpoint-proof", "publish"})
 FACTORY_CALLS = frozenset(
     {
@@ -132,12 +132,14 @@ FORBIDDEN_LAYER2_DECL_KEYS = frozenset(
         "capabilities",
         "new_runs",
         "rule_sets",
+        "rule_signatures",
         "flow",
         "four_eyes",
         "tables",
         "bindings",
         "adapters",
         "duties",
+        "inbound",
         "views",
         "principles",
     }
@@ -493,7 +495,7 @@ def validate_installation_call(
     trust_domain: str,
     controller_spiffe_id: str,
 ) -> None:
-    """Validates one `installationCalls` entry against `nexus_v2@60f28c5c` `config.rs` and `_input.tpl`."""
+    """Validates one `installationCalls` entry against `nexus_v2@84a131fe` `config.rs` and `_input.tpl`."""
     if not isinstance(entry, Mapping):
         raise ValueError(f"installationCalls entry must be a mapping, got {type(entry).__name__}")
     subj = entry.get("subject")

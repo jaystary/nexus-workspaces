@@ -22,7 +22,9 @@ NS_ID="${THROWAWAY_NS_IDENTITY:-id-sys}"
 NS_DELIVERY="${THROWAWAY_NS_DELIVERY:-argocd-sys}"
 NS_OBS="${THROWAWAY_NS_OBSERVABILITY:-obs-sys}"
 CILIUM_CHART_VERSION="1.20.5"
+CILIUM_CHART_DIGEST="sha256:873a782bf1064b08fbb05f64c4ed50fcb66d6f05f981f817bddd91f038b69935"
 CILIUM_CHART_TGZ="${THROWAWAY_CILIUM_CHART_TGZ:-}"
+CILIUM_POD_CIDR="${THROWAWAY_CILIUM_POD_CIDR:-}"
 CILIUM_AGENT_DIGEST="sha256:aa72499f075ad729947ea91b026218aceba24f1a8e4534bf36b8368c7c561526"
 CILIUM_OPERATOR_DIGEST="sha256:c6e7de6665aa9701db86c4fe46828a75a0d167afe084a9ffb5bce34b2c4fa8c4"
 CILIUM_ENVOY_TAG="v1.39.6-1794557904-dee711ff0e84b106edd0abcdd71961af1b870359"
@@ -42,7 +44,12 @@ fi
 
 printf '==> [1/6] Ensuring pinned Cilium %s CNI and CiliumNetworkPolicy CRD are Ready (#123)\n' "$CILIUM_CHART_VERSION"
 kubectl get nodes >/dev/null
-CILIUM_CHART_REF="oci://quay.io/cilium/charts/cilium"
+FLANNEL_BACKEND="$(kubectl get nodes -o jsonpath='{.items[0].metadata.annotations.flannel\.alpha\.coreos\.com/backend-type}' 2>/dev/null || true)"
+if [ -n "$FLANNEL_BACKEND" ]; then
+  printf 'error: node has flannel backend %q active (k3s embedded kube-router drops CiliumNetworkPolicy-only traffic); provision the k3s throwaway host with --flannel-backend=none --disable-network-policy (#123)\n' "$FLANNEL_BACKEND" >&2
+  exit 1
+fi
+CILIUM_CHART_REF="oci://quay.io/cilium/charts/cilium:${CILIUM_CHART_VERSION}@${CILIUM_CHART_DIGEST}"
 CILIUM_HELM_ARGS=(
   upgrade --install cilium
 )
@@ -53,7 +60,7 @@ if [ -n "$CILIUM_CHART_TGZ" ]; then
   fi
   CILIUM_HELM_ARGS+=("$CILIUM_CHART_TGZ")
 else
-  CILIUM_HELM_ARGS+=("$CILIUM_CHART_REF" --version "$CILIUM_CHART_VERSION")
+  CILIUM_HELM_ARGS+=("$CILIUM_CHART_REF")
 fi
 CILIUM_HELM_ARGS+=(
   --namespace kube-system
@@ -70,12 +77,30 @@ CILIUM_HELM_ARGS+=(
   --set "envoy.image.tag=${CILIUM_ENVOY_TAG}"
   --set "envoy.image.digest=${CILIUM_ENVOY_DIGEST}"
   --set "envoy.image.useDigest=true"
+  --set "l7Proxy=true"
+  --set "kubeProxyReplacement=false"
+  --set "dnsProxy.dnsRejectResponseCode=nameError"
   --set "hubble.enabled=false"
 )
+if [ -n "$CILIUM_POD_CIDR" ]; then
+  CILIUM_HELM_ARGS+=(--set "ipam.operator.clusterPoolIPv4PodCIDRList[0]=${CILIUM_POD_CIDR}")
+else
+  NODE_POD_CIDR="$(kubectl get nodes -o jsonpath='{.items[0].spec.podCIDR}' 2>/dev/null || true)"
+  if [ -n "$NODE_POD_CIDR" ]; then
+    CILIUM_HELM_ARGS+=(--set "ipam.mode=kubernetes")
+  fi
+fi
 helm "${CILIUM_HELM_ARGS[@]}"
-kubectl wait --for=condition=Established --timeout="$WAIT_TIMEOUT" crd/ciliumnetworkpolicies.cilium.io
 kubectl -n kube-system rollout status daemonset/cilium --timeout="$WAIT_TIMEOUT"
 kubectl -n kube-system rollout status deployment/cilium-operator --timeout="$WAIT_TIMEOUT"
+for _ in $(seq 1 30); do
+  if kubectl get crd ciliumnetworkpolicies.cilium.io >/dev/null 2>&1; then
+    break
+  fi
+  sleep 2
+done
+kubectl wait --for=condition=Established --timeout="$WAIT_TIMEOUT" crd/ciliumnetworkpolicies.cilium.io
+kubectl wait --for=condition=Ready --timeout="$WAIT_TIMEOUT" nodes --all
 
 printf '==> [2/6] Applying pinned base CRDs (server-side)\n'
 for crd in "${CHART_DIR}/crds/"*.yaml; do

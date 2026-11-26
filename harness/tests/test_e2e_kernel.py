@@ -385,7 +385,7 @@ class TestE2eKernelOffline(unittest.TestCase):
                 base_ref="main",
                 base_sha="1" * 40,
                 head_sha="2" * 40,
-                reviews=[{"id": 1, "user": {"login": "rev"}, "state": "APPROVED", "commit_id": "2" * 40, "dismissed": False, "stale": False}],
+                reviews=[{"id": 1, "user": {"login": "rev"}, "state": "APPROVED", "commit_id": "2" * 40, "dismissed": False, "official": True, "stale": False}],
                 commits=[{"sha": "2" * 40, "commit": {"verification": {"verified": True}}}],
                 files=[{"filename": "streams/kn-1.yaml"}],
                 extra_statuses=[{"context": "ci", "status": "success"}],
