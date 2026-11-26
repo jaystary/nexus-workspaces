@@ -1,4 +1,5 @@
-"""Feature: WS-COST-6. Compare the pinned ledger producer and workspace consumer offline."""
+# Feature: WS-COST-6
+"""Compare the pinned ledger producer and workspace consumer offline."""
 
 import argparse
 import collections
@@ -14,13 +15,21 @@ import tempfile
 from datetime import datetime
 from fractions import Fraction
 from pathlib import Path
+from urllib.parse import urlsplit
+
+import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
 PRODUCER = "8fedd7280e53064070d22547d25ef4b8bc4a6a2d"
-BOARD = "meridian/declarations"
-INSTALLATION = "meridian-local"
-EPICS = {22: "atelier", 23: "studio"}
+TEMPLATE = ROOT / "fixtures/standalone"
+IDENTITY = yaml.safe_load((TEMPLATE / "installation.yaml").read_text())["installation"]
+BOARD = urlsplit(IDENTITY["git"]["declarationRepo"]).path.strip("/").removesuffix(".git")
+INSTALLATION = IDENTITY["name"]
+EPICS = {}
+for stream_file in sorted((TEMPLATE / "streams").glob("*.yaml")):
+    stream = yaml.safe_load(stream_file.read_text())["stream"]
+    EPICS[stream["boardItem"]] = stream["name"]
 KINDS = ("compute", "volumes", "snapshots", "model")
 NOVEMBER = "2026-11"
 CHECKED = "2026-11-30T23:59:59Z"
@@ -38,7 +47,7 @@ def read_producer(repo, dest):
     sys.path.insert(0, str(dest))
     publisher = importlib.import_module("publish")
     publisher.ledger.configure({
-        "installation": INSTALLATION, "factory": "meridian", "account": "0" * 12,
+        "installation": INSTALLATION, "factory": IDENTITY["factory"], "account": "0" * 12,
         "region": "eu-central-1", "natTyp": "t4g.nano", "deklaration": "local-fixture", "zeitplan": "daily",
     })
     return publisher
@@ -188,10 +197,9 @@ def ledger_observations(daily, mtd):
 def declaration_trees(directory, sample, doc):
     for side in ("base", "head"):
         tree = directory / side
-        template = ROOT / "fixtures/standalone"
-        shutil.copytree(template / "streams", tree / "streams")
-        shutil.copyfile(template / "tombstones.yaml", tree / "tombstones.yaml")
-        installation = (template / "installation.yaml").read_text()
+        shutil.copytree(TEMPLATE / "streams", tree / "streams")
+        shutil.copyfile(TEMPLATE / "tombstones.yaml", tree / "tombstones.yaml")
+        installation = (TEMPLATE / "installation.yaml").read_text()
         (tree / "installation.yaml").write_text(installation + "  budgets:\n    required: true\n")
         value = copy.deepcopy(doc)
         if side == "base" and "baseCap" in sample:
