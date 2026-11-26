@@ -12,8 +12,8 @@ gets 404 for that kubeconfig and 403 at the Stream's API; for this the controlle
 RBAC loop and connect page behind oauth2-proxy, and the probe stands in for the installation base
 with the Streams' groups and the connect page's client. A Stream's application login client
 (SPEC.md section 5.9, U32): created on the namespace's `applications` label, a person's browser
-login through it, removed with the label. The Keycloak admin password reaches only the admin
-pod, through its Secret reference.
+login through it, the chart's login proxy started with the realm's CA declared, removed with the
+label. The Keycloak admin password reaches only the admin pod, through its Secret reference.
 Everything the probe creates carries its marker label and is removed by `down`, which tries every
 step and lists what is left and what failed; a SIGTERM or SIGHUP runs the teardown too.
 `--plant-fault reuse-off` builds the controller with assertion reuse switched off, and
@@ -473,6 +473,28 @@ class Probe:
         doc = next(d for d in yaml.safe_load_all(out) if isinstance(d, dict) and d.get("kind") == "ConfigMap")
         doc["metadata"].setdefault("labels", {}).update(self.marker())
         return doc
+
+    def apps_login_docs(self, stream: str) -> list[dict[str, Any]]:
+        """The boundary chart's login proxy of the Stream with the realm's CA declared, as an installation
+        renders it (SPEC.md section 5.9); the sandbox drops its priority class and pool placement."""
+        h = self.h
+        vals = _build_chart_render_values(stream_name=stream, lifecycle="active", ring_defaults=load_ring_defaults(), enable_rewrite_hosts=False, entry_domain=h.entry_domain)
+        inst = vals["installation"]
+        inst["factory"] = h.installation
+        inst["entry"]["appDomain"] = h.app_domain
+        inst["identity"].update(issuer=h.issuer, groupClaim=GROUP_CLAIM, groupScheme=GROUP_SCHEME, certificateAuthority=self.ca_pem.decode())
+        vals["stream"].update(applications=[{"namespace": "default", "service": "probe-app", "port": 8080, "path": "/"}], applicationRoles=[h.access(stream)])
+        vals["loginProxyImage"] = deps_image("quay.io/oauth2-proxy/oauth2-proxy")
+        path = self.tmp / f"apps-{stream}.yaml"
+        path.write_text(yaml.safe_dump(vals, sort_keys=False), encoding="utf-8")
+        out = run(["helm", "template", f"vc-{stream}", str(BOUNDARY_CHART_DIR), "-s", "templates/applications.yaml", "-f", str(path)], timeout=60)
+        docs = [d for d in yaml.safe_load_all(out) if isinstance(d, dict) and d.get("kind") in ("ConfigMap", "Deployment")]
+        for d in docs:
+            d["metadata"].setdefault("labels", {}).update(self.marker())
+            if d["kind"] == "Deployment":
+                for key in ("priorityClassName", "nodeSelector", "tolerations"):
+                    d["spec"]["template"]["spec"].pop(key, None)
+        return docs
 
     def helm_vcluster(self, stream: str, values: Path) -> None:
         run(["helm", "upgrade", "--install", f"vc-{stream}", str(self.vcluster_chart()), "-n", Host.stream_ns(stream), "-f", str(values)], timeout=300)
@@ -1169,7 +1191,25 @@ class Probe:
             and Host.client_id(stream) not in claims.get("aud", []),
             result=login,
         )
-        kubectl("label", "ns", Host.stream_ns(stream), f"{h.label_prefix}/applications-")
+        # The chart's proxy itself, with the identity CA declared as in every installation of the base (#132).
+        ns = Host.stream_ns(stream)
+        apply(self.apps_login_docs(stream))
+        started = kubectl("rollout", "status", "deployment/apps-login", "-n", ns, "--timeout=180s", check=False, timeout=200)
+        available = kubectl("get", "deployment/apps-login", "-n", ns, "-o", "jsonpath={.status.availableReplicas}", check=False).strip()
+        why: dict[str, Any] = {}
+        if available != "1":
+            # The reason, kept in the evidence before teardown deletes the namespace.
+            pods = json.loads(kubectl("get", "pods", "-n", ns, "-l", "app.kubernetes.io/name=apps-login", "-o", "json", check=False) or "{}")
+            why["containers"] = [
+                {"pod": p["metadata"]["name"], "container": s["name"], "state": {k: {f: v.get(f) for f in ("reason", "message", "exitCode")} for k, v in (s.get("state") or {}).items() if k != "running"}}
+                for p in pods.get("items", [])
+                for s in (p.get("status", {}).get("initContainerStatuses") or []) + (p.get("status", {}).get("containerStatuses") or [])
+            ]
+            events = json.loads(kubectl("get", "events", "-n", ns, "--sort-by=.lastTimestamp", "-o", "json", check=False) or "{}")
+            why["events"] = [f"{e.get('type')} {e.get('reason')} {e['involvedObject'].get('name')}: {e.get('message')}" for e in events.get("items", [])[-20:]]
+        self.record("applications: the chart's login proxy starts with the declared identity CA and is available", available == "1", rollout=started.strip()[-400:], **why)
+        kubectl("delete", "deployment/apps-login", "configmap/apps-login-ca", "-n", ns, "--ignore-not-found", "--wait=true")
+        kubectl("label", "ns", ns, f"{h.label_prefix}/applications-")
         wait_for(f"{client_id} removed with the declaration", lambda: apps_client() is None, SETTLE_SECONDS)
         self.record("applications: removing the declaration removed the client", apps_client() is None)
 

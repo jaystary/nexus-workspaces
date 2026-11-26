@@ -202,7 +202,7 @@ spec:
             - {{ printf "--upstream=http://app-%s.%s.svc.cluster.local.:%d%s" $app.service $ns (int $app.port) $app.path | quote }}
             {{- end }}
             {{- if $hasCa }}
-            - --provider-ca-file=/var/run/apps-login/ca/ca.crt
+            - --provider-ca-file=/var/run/apps-login-ca/ca.crt
             - --use-system-trust-store=false
             {{- end }}
           ports:
@@ -252,7 +252,7 @@ spec:
               readOnly: true
             {{- if $hasCa }}
             - name: identity-ca
-              mountPath: /var/run/apps-login/ca
+              mountPath: /var/run/apps-login-ca
               readOnly: true
             {{- end }}
       volumes:

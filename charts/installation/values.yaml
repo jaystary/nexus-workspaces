@@ -169,6 +169,9 @@ controller:
   # - `csi-files`: mounts a file-materializing SPIFFE CSI driver (`spiffe.csi.cert-manager.io`)
   #   directly on `workspace-controller` without a sidecar (refuses `csi.spiffe.io` which only
   #   exposes a Unix domain socket).
+  # `spire.socketDir`, `spire.mountPath` and `kernelKeyList.mountPath` may neither equal nor lie inside
+  # one another or the pod's fixed mounts (`/var/run/nexus/...`, `/var/run/secrets/tokens`,
+  # `/etc/spiffe-helper`); the chart refuses them, as no mount point can be made inside a read-only mount.
   spire:
     mode: spiffe-helper
     csiDriver: csi.spiffe.io

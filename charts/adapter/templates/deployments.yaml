@@ -163,7 +163,7 @@ spec:
                   name: {{ $ad.databaseSecret.name | quote }}
                   key: {{ $ad.databaseSecret.key | quote }}
             - name: PGSSLROOTCERT
-              value: {{ printf "/etc/adapter/db-ca/%s" $ad.databaseCaConfigMap.key | quote }}
+              value: {{ printf "/etc/adapter-db-ca/%s" $ad.databaseCaConfigMap.key | quote }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -200,7 +200,7 @@ spec:
               mountPath: /var/run/adapter/svid
               readOnly: true
             - name: db-ca
-              mountPath: /etc/adapter/db-ca
+              mountPath: /etc/adapter-db-ca
               readOnly: true
       volumes:
         - name: spiffe-workload-socket
