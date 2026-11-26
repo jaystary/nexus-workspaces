@@ -362,6 +362,18 @@ OIDC Bearer JWT exchange once #92 lands.
     {{- fail (printf "controller.kernelKeyList.key must be a plain ConfigMap key filename, got %q" $keyListKey) -}}
   {{- end -}}
   {{- $keyListMount = include "installation.validateAbsPath" (dict "name" "controller.kernelKeyList.mountPath" "value" ($klCfg.mountPath | default "/var/run/nexus/kernel-keys")) -}}
+  {{- /* The runtime cannot create a mount point inside a read-only mount (#133): no configurable path may nest with another mount of the pod. */ -}}
+  {{- $mountPaths := dict "controller.spire.mountPath" $spireMount "controller.kernelKeyList.mountPath" $keyListMount "the webhook-secrets mount" "/var/run/nexus/webhook-secrets" "the oidc-sa-token mount" "/var/run/secrets/tokens" "the git-token mount" "/var/run/nexus/git-token" "the git-ca-bundle mount" "/var/run/nexus/ca/git" "the identity-ca-bundle mount" "/var/run/nexus/ca/identity" "the metrics-ca-bundle mount" "/var/run/nexus/ca/metrics" "the spiffe-helper-config mount" "/etc/spiffe-helper" -}}
+  {{- if eq $spireMode "spiffe-helper" -}}
+    {{- $_ := set $mountPaths "controller.spire.socketDir" $spireSocketDir -}}
+  {{- end -}}
+  {{- range $a, $pa := $mountPaths -}}
+    {{- range $b, $pb := $mountPaths -}}
+      {{- if and (ne $a $b) (hasPrefix "controller." $a) (or (eq $pa $pb) (hasPrefix (printf "%s/" $pa) $pb) (hasPrefix (printf "%s/" $pb) $pa)) -}}
+        {{- fail (printf "%s %q and %s %q nest: neither may equal or lie inside the other" $a $pa $b $pb) -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
 {{- end -}}
 {{- if and $hasCore (eq $spireMode "spiffe-helper") }}
 ---

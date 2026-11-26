@@ -6,7 +6,7 @@ W1 binding adapters (`kind: reference-pg` with `reference-adapter`).
 Verifies all five Proof H checks (a)-(e):
   (a) Host-provisioned `databaseSecret` (`ADAPTER_PG` / `POSTGRES_PASSWORD` via `secretKeyRef`),
       `databaseTlsSecret` (strictly on `reference-pg-db` `prepare-tls` initContainer), and
-      public `databaseCaConfigMap` mounted read-only at `/etc/adapter/db-ca` enforce PostgreSQL
+      public `databaseCaConfigMap` mounted read-only at `/etc/adapter-db-ca` enforce PostgreSQL
       TLS `sslmode=verify-full` with zero `secret` volume on `binding-adapter` and zero SPIFFE
       SVID / `csi.spiffe.io` on `reference-pg-db`.
   (b) `core.kernel` (`core.kernelSpiffeId`) TLS 1.3 HTTP/2 SPIFFE-mTLS call to
@@ -339,7 +339,7 @@ def verify_rendered_invariants(
     checks: list[ProbeCheck] = []
 
     # (a) Host-provisioned Secrets via secretKeyRef, databaseTlsSecret strictly on DB prepare-tls,
-    #     public databaseCaConfigMap at /etc/adapter/db-ca, zero secret volume on binding-adapter,
+    #     public databaseCaConfigMap at /etc/adapter-db-ca, zero secret volume on binding-adapter,
     #     zero SPIFFE SVID / csi.spiffe.io on reference-pg-db.
     ad_dep = a_by_kn.get(("Deployment", "binding-adapter"))
     db_dep = a_by_kn.get(("Deployment", "reference-pg-db"))
@@ -356,8 +356,8 @@ def verify_rendered_invariants(
         ad_envs = {e["name"]: e for e in ad_spec["containers"][0].get("env") or []}
         if (ad_envs.get("ADAPTER_PG", {}).get("valueFrom", {}).get("secretKeyRef") or {}).get("name") != cfg.db_secret_name:
             a_errors.append("ADAPTER_PG missing secretKeyRef to databaseSecret")
-        if ad_envs.get("PGSSLROOTCERT", {}).get("value") != "/etc/adapter/db-ca/ca.crt":
-            a_errors.append("PGSSLROOTCERT not wired to /etc/adapter/db-ca/ca.crt")
+        if ad_envs.get("PGSSLROOTCERT", {}).get("value") != "/etc/adapter-db-ca/ca.crt":
+            a_errors.append("PGSSLROOTCERT not wired to /etc/adapter-db-ca/ca.crt")
         db_envs = {e["name"]: e for e in db_spec["containers"][0].get("env") or []}
         if (db_envs.get("POSTGRES_PASSWORD", {}).get("valueFrom", {}).get("secretKeyRef") or {}).get("name") != cfg.db_secret_name:
             a_errors.append("POSTGRES_PASSWORD missing secretKeyRef to databaseSecret")

@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 # Feature: WS-UX-2, WS-UX-1
-"""No container mounts a volume inside another of its mounts that is read-only (issue #132).
+"""No container mounts a volume inside another of its mounts that is read-only (issues #132, #133).
 
 The container runtime creates each mount point in the container's root file system; inside a
 read-only mount it cannot (`mkdirat … read-only file system`) and the container never starts.
 Every workload of the boundary and installation charts is rendered with the identity CA declared
-and without, since some mounts exist only with a declared CA.
+and without, since some mounts exist only with a declared CA; every other chart of the repository
+that renders a pod is rendered with its CI values or its defaults. The installation chart refuses
+configurable controller mount paths that nest.
 """
 
 from __future__ import annotations
@@ -23,6 +25,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 FIXTURES_DIR = REPO_ROOT / "fixtures"
 BOUNDARY_CHART = REPO_ROOT / "charts" / "boundary"
 INSTALLATION_CHART = REPO_ROOT / "charts" / "installation"
+ADAPTER_CHART = REPO_ROOT / "charts" / "adapter"
 FIXTURE_SETS = ("nordwerk", "private-ca", "standalone", "suedlicht")
 CA_PEM = yaml.safe_load((FIXTURES_DIR / "private-ca" / "installation.yaml").read_text(encoding="utf-8"))["installation"][
     "identity"
@@ -142,6 +145,33 @@ class NestedMountTests(unittest.TestCase):
                     docs = helm_template(INSTALLATION_CHART, f"{fixture}-ctrl", [with_ca(inst, declared)], DIGEST_ARGS)
                     seen |= self.assert_no_nested(label, docs)
         self.assertIn("Deployment/workspace-controller", seen)
+
+    def test_other_charts_mount_nothing_inside_a_read_only_mount(self) -> None:
+        # charts/vcluster-values renders a values document and no pod; the others render pods.
+        cases = [(ADAPTER_CHART, f) for f in sorted((ADAPTER_CHART / "ci").glob("*-values.yaml"))]
+        cases += [(REPO_ROOT / "deploy" / name, None) for name in ("throwaway-host", "throwaway-gateway", "throwaway-snapshots")]
+        seen: dict[str, set[str]] = {}
+        for chart, values in cases:
+            label = f"{chart.name} {values.name if values else 'defaults'}"
+            with self.subTest(case=label):
+                docs = helm_template(chart, chart.name, [yaml.safe_load(values.read_text(encoding="utf-8"))] if values else [])
+                seen.setdefault(chart.name, set()).update(self.assert_no_nested(label, docs))
+        self.assertTrue(all(seen.values()), f"a chart rendered no pod: {seen}")
+
+    def test_installation_refuses_controller_mount_paths_that_nest(self) -> None:
+        inst = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "installation.yaml").read_text(encoding="utf-8"))
+        for key, path, other in (
+            ("controller.kernelKeyList.mountPath", "/var/run/spire/svid/keys", "/var/run/spire/svid"),
+            ("controller.spire.socketDir", "/var/run/spire/svid/sockets", "/var/run/spire/svid"),
+            ("controller.kernelKeyList.mountPath", "/var/run/nexus/ca", "/var/run/nexus/ca/git"),
+        ):
+            with self.subTest(key=key, path=path):
+                with self.assertRaises(AssertionError) as ctx:
+                    helm_template(INSTALLATION_CHART, "nordwerk-ctrl", [inst], DIGEST_ARGS + ["--set", f"{key}={path}"])
+                msg = str(ctx.exception)
+                self.assertIn(f'"{path}"', msg)
+                self.assertIn(f'"{other}"', msg)
+                self.assertIn("nest", msg)
 
     def test_the_check_finds_a_mount_inside_a_read_only_mount(self) -> None:
         pod = {
